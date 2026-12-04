@@ -1,16 +1,16 @@
 //! Settings → Your PC → PC helpers: the wellbeing and focus switches the
 //! cabin has, kept in the same files with the same defaults so the two apps
 //! agree. Focus help is `focusHelp` in `app.json` (off by default, written
-//! through `grokhub_core::app_json` so nothing else in the file is touched).
+//! through `nyx_core::app_json` so nothing else in the file is touched).
 //! Wind-down is `wind-down.json` and the daily rhythm is `rhythm.json`, both
-//! the cores' own files (`grokhub_core::{wind_down, rhythm}`).
+//! the cores' own files (`nyx_core::{wind_down, rhythm}`).
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
-use grokhub_core::rhythm::{self, hour_label, Rhythm};
-use grokhub_core::wind_down::{self, idle_label, IDLE_CHOICES};
+use nyx_core::rhythm::{self, hour_label, Rhythm};
+use nyx_core::wind_down::{self, idle_label, IDLE_CHOICES};
 use serde::Serialize;
 
 const FOCUS_KEY: &str = "focusHelp";
@@ -115,7 +115,7 @@ fn view(config_dir: &Path) -> PcHelpers {
     let tracker = wind_down::load(config_dir);
     let r = rhythm::load(&rhythm_path(config_dir));
     PcHelpers {
-        focus_help: grokhub_core::app_json::bool_or(config_dir, FOCUS_KEY, false),
+        focus_help: nyx_core::app_json::bool_or(config_dir, FOCUS_KEY, false),
         wind_down: tracker.on,
         auto_sleep_min: tracker.auto_sleep_min,
         sleep_choices: IDLE_CHOICES
@@ -138,7 +138,7 @@ fn view(config_dir: &Path) -> PcHelpers {
 pub fn set_switch(config_dir: &Path, key: &str, on: bool) -> Result<PcHelpers, String> {
     let _files = files();
     match key {
-        FOCUS_KEY => grokhub_core::app_json::patch(config_dir, &[(FOCUS_KEY, on.into())])?,
+        FOCUS_KEY => nyx_core::app_json::patch(config_dir, &[(FOCUS_KEY, on.into())])?,
         "windDown" => {
             let mut tracker = wind_down::load(config_dir);
             if on {

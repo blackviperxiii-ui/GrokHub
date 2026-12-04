@@ -1,5 +1,5 @@
 use super::*;
-use grokhub_core::know_me::Tag;
+use nyx_core::know_me::Tag;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
@@ -22,7 +22,7 @@ fn dir(label: &str) -> Dir {
     let root = std::env::temp_dir().join(format!(
         "grokhub-know-me-{label}-{}-{}",
         std::process::id(),
-        grokhub_core::now_ms()
+        nyx_core::now_ms()
     ));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).expect("dir");

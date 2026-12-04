@@ -4,7 +4,7 @@
 
 use std::sync::Mutex;
 
-use grokhub_core::fleet::MachineCard;
+use nyx_core::fleet::MachineCard;
 use serde::{Deserialize, Serialize};
 
 /// A card and how the page shows it.
@@ -25,8 +25,8 @@ pub fn local_card(id: &str, name: &str, now: u64) -> MachineCard {
         id: id.to_string(),
         name: name.to_string(),
         cpu_pct: cpu_pct(),
-        ram_mb: grokhub_agent::device::ram_mb(),
-        free_ram_mb: grokhub_agent::device::free_ram_now(),
+        ram_mb: nyx_agent::device::ram_mb(),
+        free_ram_mb: nyx_agent::device::free_ram_now(),
         app_version: crate::shell_update::version(),
         at_ms: now,
     }
@@ -39,9 +39,9 @@ static CPU_PREV: Mutex<Option<(u64, u64)>> = Mutex::new(None);
 fn cpu_pct() -> Option<u8> {
     let now = std::fs::read_to_string("/proc/stat")
         .ok()
-        .and_then(|t| grokhub_core::pc_health::parse_proc_stat_cpu(&t))?;
+        .and_then(|t| nyx_core::pc_health::parse_proc_stat_cpu(&t))?;
     let mut prev = CPU_PREV.lock().unwrap_or_else(|e| e.into_inner());
-    let pct = prev.and_then(|p| grokhub_core::pc_health::cpu_util_between(p, now));
+    let pct = prev.and_then(|p| nyx_core::pc_health::cpu_util_between(p, now));
     *prev = Some(now);
     pct
 }
@@ -84,7 +84,7 @@ pub fn machines(local: MachineCard, held: Vec<MachineCard>, now: u64) -> Vec<Mac
 #[serde(rename_all = "camelCase")]
 pub struct Usage {
     /// From Claude Code's local transcripts; `None` when it isn't installed.
-    pub claude: Option<grokhub_core::claude_usage::ClaudeUsage>,
+    pub claude: Option<nyx_core::claude_usage::ClaudeUsage>,
     /// From the rate-limit headers on the last signed-in Grok reply; `None`
     /// before one this run.
     pub grok: Option<GrokRoom>,
@@ -101,8 +101,8 @@ pub struct GrokRoom {
     pub seen_ms: u64,
 }
 
-impl From<grokhub_agent::plan_room::PlanRoom> for GrokRoom {
-    fn from(room: grokhub_agent::plan_room::PlanRoom) -> Self {
+impl From<nyx_agent::plan_room::PlanRoom> for GrokRoom {
+    fn from(room: nyx_agent::plan_room::PlanRoom) -> Self {
         Self {
             requests_left: room.requests_left,
             requests_limit: room.requests_limit,
@@ -120,13 +120,13 @@ impl From<grokhub_agent::plan_room::PlanRoom> for GrokRoom {
 /// in the home folder.
 pub fn claude_dir() -> Option<std::path::PathBuf> {
     let env = std::env::var("CLAUDE_CONFIG_DIR").ok();
-    grokhub_core::paths::user_home()
-        .map(|home| grokhub_core::claude_usage::claude_dir(env.as_deref(), &home))
+    nyx_core::paths::user_home()
+        .map(|home| nyx_core::claude_usage::claude_dir(env.as_deref(), &home))
 }
 
 /// The rows at `now`, with Claude Code's folder at `claude_dir`.
 pub fn usage(claude_dir: Option<&std::path::Path>, now: u64) -> Usage {
-    use grokhub_core::claude_usage;
+    use nyx_core::claude_usage;
     let claude = claude_dir
         .filter(|dir| dir.join("projects").is_dir())
         .map(|dir| {
@@ -138,7 +138,7 @@ pub fn usage(claude_dir: Option<&std::path::Path>, now: u64) -> Usage {
         });
     Usage {
         claude,
-        grok: grokhub_agent::plan_room::latest().map(GrokRoom::from),
+        grok: nyx_agent::plan_room::latest().map(GrokRoom::from),
     }
 }
 
@@ -294,7 +294,7 @@ mod tests {
 
     #[test]
     fn grok_room_says_when_the_window_resets() {
-        let room = grokhub_agent::plan_room::PlanRoom {
+        let room = nyx_agent::plan_room::PlanRoom {
             requests_left: Some(40),
             requests_limit: Some(50),
             tokens_left: None,
@@ -325,8 +325,8 @@ mod tests {
         assert_eq!(usage(None, 5).claude, None);
         let project = home.join(".claude/projects/my-app");
         std::fs::create_dir_all(&project).unwrap();
-        let now = grokhub_core::now_ms();
-        let at = grokhub_core::oauth::unix_ms_to_rfc3339(now - 60_000);
+        let now = nyx_core::now_ms();
+        let at = nyx_core::oauth::unix_ms_to_rfc3339(now - 60_000);
         std::fs::write(
             project.join("s.jsonl"),
             format!(

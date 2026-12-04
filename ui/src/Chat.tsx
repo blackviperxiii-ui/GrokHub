@@ -394,7 +394,7 @@ function runsBesideReply(line: string, remote?: boolean): boolean {
   return (/^\/(stop|undo)$/i.test(line) && !remote) || BESIDE_REPLY.test(line);
 }
 
-/** A scratch chat's id starts `shell-scratch-` (`grokhub_agent::scratch`):
+/** A scratch chat's id starts `shell-scratch-` (`nyx_agent::scratch`):
  * the engine reads no memory into it and writes none from it. */
 export function newConversationId(scratch = false): string {
   return `shell-${scratch ? "scratch-" : ""}${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
@@ -3342,7 +3342,7 @@ export function Chat({
     await deliver(text, files, true, undefined, false, undefined, replyTo);
   }
 
-  /** One tap rule per chip (`grokhub_core::ChipAction`): Go opens its page;
+  /** One tap rule per chip (`nyx_core::ChipAction`): Go opens its page;
    * Ask sends its text when the box is empty and adds it to what is typed
    * otherwise. A follow-up from a plan's reply plans again. */
   function tapChip(chip: QuickChip) {

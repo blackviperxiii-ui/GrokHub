@@ -1,5 +1,5 @@
 use super::*;
-use grokhub_core::UpdateKind;
+use nyx_core::UpdateKind;
 
 /// A test's scratch folder, removed when the test ends, pass or fail.
 struct Scratch(PathBuf);
@@ -21,7 +21,7 @@ fn scratch(name: &str) -> Scratch {
     let dir = std::env::temp_dir().join(format!(
         "grokhub-done-for-you-{name}-{}-{}",
         std::process::id(),
-        grokhub_core::now_ms()
+        nyx_core::now_ms()
     ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -33,7 +33,7 @@ const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 
 /// The wall clock: the spans these tests write carry it too.
 fn now() -> u64 {
-    grokhub_core::now_ms()
+    nyx_core::now_ms()
 }
 
 fn job(id: &str, name: &str, enabled: bool, streak: u32, error: &str) -> serde_json::Value {
@@ -120,7 +120,7 @@ fn ledger(dir: &Path) -> Vec<hx::Change> {
 }
 
 fn drain(dir: &Path) {
-    let _ = grokhub_agent::take_automation_changes();
+    let _ = nyx_agent::take_automation_changes();
     let _ = hx::take_self_changes(dir);
 }
 
@@ -128,8 +128,8 @@ fn auto(id: &str, enabled: bool, streak: u32, error: &str) -> Automation {
     serde_json::from_value(job(id, "Job", enabled, streak, error)).unwrap()
 }
 
-fn clock() -> grokhub_core::LocalClock {
-    grokhub_core::LocalClock {
+fn clock() -> nyx_core::LocalClock {
+    nyx_core::LocalClock {
         now_ms: now(),
         weekday: 1,
         hour: 9,
@@ -233,7 +233,7 @@ fn only_a_running_job_failing_5_times_for_its_own_reason_can_be_paused() {
     // one job has run into it so far. These are the lines the run loop and
     // the model client write.
     for error in [
-        grokhub_agent::BUSY_GAVE_UP,
+        nyx_agent::BUSY_GAVE_UP,
         "transport: error sending request for url (https://openrouter.ai/api/v1/chat)",
         "model stopped responding",
         "stream disconnected before it completed",
@@ -242,8 +242,8 @@ fn only_a_running_job_failing_5_times_for_its_own_reason_can_be_paused() {
         "rate limited: slow down",
         "HTTP 503: upstream connect error",
         "HTTP 402: payment required",
-        grokhub_agent::xai_keychain::EXPIRED,
-        grokhub_core::XAI_NEED_SIGNIN,
+        nyx_agent::xai_keychain::EXPIRED,
+        nyx_core::XAI_NEED_SIGNIN,
         "The system keychain is not available: no secret service",
         "https://auth.example/token: status code 503",
         "transport: dns failed for api.example",
@@ -261,7 +261,7 @@ fn only_a_running_job_failing_5_times_for_its_own_reason_can_be_paused() {
     }
     // The router's and sign-in's own lines, clipped the way a run stores them.
     for line in router_lines() {
-        let failed = grokhub_core::mark_automation_failed(auto("auto-a", true, 8, ""), line);
+        let failed = nyx_core::mark_automation_failed(auto("auto-a", true, 8, ""), line);
         assert_eq!(pausable(&[failed], true, &[]), None, "{line}");
     }
     // Words and numbers that only look like one are the job's own errors.
@@ -306,7 +306,7 @@ fn only_a_running_job_failing_5_times_for_its_own_reason_can_be_paused() {
 #[test]
 fn an_open_pass_pauses_the_job_and_posts_a_done_card_with_its_ledger_line() {
     let d = scratch("admit");
-    let _pin = grokhub_agent::perm::ConfigGuard::set(&*d);
+    let _pin = nyx_agent::perm::ConfigGuard::set(&*d);
     write_jobs(
         &d,
         &[
@@ -366,7 +366,7 @@ fn an_open_pass_pauses_the_job_and_posts_a_done_card_with_its_ledger_line() {
 #[test]
 fn each_miss_writes_one_ask_span_and_changes_nothing() {
     let d = scratch("misses");
-    let _pin = grokhub_agent::perm::ConfigGuard::set(&*d);
+    let _pin = nyx_agent::perm::ConfigGuard::set(&*d);
     write_jobs(&d, &[job("auto-sync", "Sync notes", true, 6, "disk full")]);
     set_on(&d, true).unwrap();
     let jobs = std::fs::read(d.join("automations.json")).unwrap();
@@ -395,19 +395,19 @@ fn each_miss_writes_one_ask_span_and_changes_nothing() {
     assert_eq!(held(&d, now(), 0), None);
 
     std::fs::write(
-        d.join(grokhub_core::desktop_mcp::HALT_STAMP_FILE),
-        (grokhub_desktop::process_started_ms() + 1_000).to_string(),
+        d.join(nyx_core::desktop_mcp::HALT_STAMP_FILE),
+        (nyx_desktop::process_started_ms() + 1_000).to_string(),
     )
     .unwrap();
     assert_eq!(tick(&d, false, false), None);
     assert_eq!(asks(&d).last().map(String::as_str), Some("halted"));
-    std::fs::remove_file(d.join(grokhub_core::desktop_mcp::HALT_STAMP_FILE)).unwrap();
+    std::fs::remove_file(d.join(nyx_core::desktop_mcp::HALT_STAMP_FILE)).unwrap();
 
     change_state(&d, |s| {
         for _ in 0..5 {
             s.budget.spend(
                 &crate::nudges::local_day(now(), 0),
-                grokhub_core::learn::Undo::OneClick,
+                nyx_core::learn::Undo::OneClick,
             );
         }
     });
@@ -483,7 +483,7 @@ fn a_miss_leaves_the_normal_card_with_a_pause_it_chip_and_a_paused_job_gets_none
 #[test]
 fn a_pass_that_pauses_the_job_takes_pause_it_off_its_failing_card() {
     let d = scratch("chip-retired");
-    let _pin = grokhub_agent::perm::ConfigGuard::set(&*d);
+    let _pin = nyx_agent::perm::ConfigGuard::set(&*d);
     write_jobs(&d, &[job("auto-sync", "Sync notes", true, 6, "disk full")]);
     set_on(&d, true).unwrap();
     // Held back until Pause it is tapped once: the normal card goes up with it.
@@ -508,7 +508,7 @@ fn a_pass_that_pauses_the_job_takes_pause_it_off_its_failing_card() {
 #[test]
 fn a_job_name_pulse_would_turn_down_still_gets_a_done_card() {
     let d = scratch("vague-name");
-    let _pin = grokhub_agent::perm::ConfigGuard::set(&*d);
+    let _pin = nyx_agent::perm::ConfigGuard::set(&*d);
     write_jobs(
         &d,
         &[job(
@@ -544,7 +544,7 @@ fn health_card(dir: &Path) -> UpdateCard {
 #[test]
 fn pause_it_pauses_once_teaches_the_approval_and_the_next_pass_can_act() {
     let d = scratch("tap");
-    let _pin = grokhub_agent::perm::ConfigGuard::set(&*d);
+    let _pin = nyx_agent::perm::ConfigGuard::set(&*d);
     write_jobs(&d, &[job("auto-sync", "Sync notes", true, 6, "disk full")]);
     let first = health_card(&d);
     assert_eq!(
@@ -588,7 +588,7 @@ fn pause_it_pauses_once_teaches_the_approval_and_the_next_pass_can_act() {
 #[test]
 fn a_card_that_stored_another_step_cannot_run_it() {
     let d = scratch("tampered");
-    let _pin = grokhub_agent::perm::ConfigGuard::set(&*d);
+    let _pin = nyx_agent::perm::ConfigGuard::set(&*d);
     write_jobs(&d, &[job("auto-sync", "Sync notes", true, 6, "disk full")]);
     let mut forged = health_card(&d);
     let id = forged.id.clone();
@@ -616,7 +616,7 @@ fn a_card_that_stored_another_step_cannot_run_it() {
 #[test]
 fn undo_on_the_card_turns_it_back_on_and_holds_the_next_pause() {
     let d = scratch("undo");
-    let _pin = grokhub_agent::perm::ConfigGuard::set(&*d);
+    let _pin = nyx_agent::perm::ConfigGuard::set(&*d);
     write_jobs(&d, &[job("auto-sync", "Sync notes", true, 6, "disk full")]);
     open(&d);
     let done = tick(&d, false, false).expect("a Done card");
@@ -667,7 +667,7 @@ fn undo_on_the_card_turns_it_back_on_and_holds_the_next_pause() {
 #[test]
 fn undo_refuses_a_newer_change_and_a_job_that_is_gone() {
     let d = scratch("refuse");
-    let _pin = grokhub_agent::perm::ConfigGuard::set(&*d);
+    let _pin = nyx_agent::perm::ConfigGuard::set(&*d);
     write_jobs(&d, &[job("auto-sync", "Sync notes", true, 6, "disk full")]);
     open(&d);
     let done = tick(&d, false, false).expect("a Done card");
@@ -712,7 +712,7 @@ fn undo_refuses_a_newer_change_and_a_job_that_is_gone() {
 #[test]
 fn undo_keeps_what_changed_while_the_job_was_paused() {
     let d = scratch("undo-keeps");
-    let _pin = grokhub_agent::perm::ConfigGuard::set(&*d);
+    let _pin = nyx_agent::perm::ConfigGuard::set(&*d);
     write_jobs(&d, &[job("auto-sync", "Sync notes", true, 6, "disk full")]);
     open(&d);
     let done = tick(&d, false, false).expect("a Done card");
@@ -753,7 +753,7 @@ fn undo_keeps_what_changed_while_the_job_was_paused() {
 #[test]
 fn turning_it_back_on_elsewhere_counts_as_the_same_undo() {
     let d = scratch("elsewhere");
-    let _pin = grokhub_agent::perm::ConfigGuard::set(&*d);
+    let _pin = nyx_agent::perm::ConfigGuard::set(&*d);
     write_jobs(
         &d,
         &[
@@ -789,7 +789,7 @@ fn turning_it_back_on_elsewhere_counts_as_the_same_undo() {
     assert_eq!(spans(&d).iter().filter(|s| s.decision == "undo").count(), 1);
 
     // The Automations page's switch.
-    let clock = grokhub_core::LocalClock {
+    let clock = nyx_core::LocalClock {
         now_ms: now(),
         weekday: 1,
         hour: 9,
@@ -804,7 +804,7 @@ fn turning_it_back_on_elsewhere_counts_as_the_same_undo() {
 #[test]
 fn turning_it_back_on_by_hand_counts_with_no_card_and_is_not_undone_next_pass() {
     let d = scratch("by-hand");
-    let _pin = grokhub_agent::perm::ConfigGuard::set(&*d);
+    let _pin = nyx_agent::perm::ConfigGuard::set(&*d);
     write_jobs(
         &d,
         &[
@@ -850,7 +850,7 @@ fn turning_it_back_on_by_hand_counts_with_no_card_and_is_not_undone_next_pass() 
 #[test]
 fn a_job_turned_back_on_outside_the_switch_is_heard_on_the_next_pass() {
     let d = scratch("outside");
-    let _pin = grokhub_agent::perm::ConfigGuard::set(&*d);
+    let _pin = nyx_agent::perm::ConfigGuard::set(&*d);
     write_jobs(&d, &[job("auto-sync", "Sync notes", true, 6, "disk full")]);
     open(&d);
     let done = tick(&d, false, false).expect("a Done card");
@@ -879,7 +879,7 @@ fn a_job_turned_back_on_outside_the_switch_is_heard_on_the_next_pass() {
 #[test]
 fn undo_on_a_card_whose_job_is_already_on_again_counts_once() {
     let d = scratch("already-on");
-    let _pin = grokhub_agent::perm::ConfigGuard::set(&*d);
+    let _pin = nyx_agent::perm::ConfigGuard::set(&*d);
     write_jobs(&d, &[job("auto-sync", "Sync notes", true, 6, "disk full")]);
     open(&d);
     let done = tick(&d, false, false).expect("a Done card");
@@ -901,7 +901,7 @@ fn undo_on_a_card_whose_job_is_already_on_again_counts_once() {
 #[test]
 fn an_undo_that_leaves_the_job_off_teaches_nothing() {
     let d = scratch("still-off");
-    let _pin = grokhub_agent::perm::ConfigGuard::set(&*d);
+    let _pin = nyx_agent::perm::ConfigGuard::set(&*d);
     write_jobs(&d, &[job("auto-sync", "Sync notes", true, 6, "disk full")]);
     open(&d);
     let done = tick(&d, false, false).expect("a Done card");
@@ -935,7 +935,7 @@ fn an_undo_that_leaves_the_job_off_teaches_nothing() {
 #[test]
 fn a_job_paused_twice_keeps_its_edits_when_settings_undoes_the_first_pause() {
     let d = scratch("twice");
-    let _pin = grokhub_agent::perm::ConfigGuard::set(&*d);
+    let _pin = nyx_agent::perm::ConfigGuard::set(&*d);
     write_jobs(&d, &[job("auto-sync", "Sync notes", true, 6, "disk full")]);
     open(&d);
     tick(&d, false, false).expect("first pause");
@@ -982,7 +982,7 @@ fn a_job_paused_twice_keeps_its_edits_when_settings_undoes_the_first_pause() {
 #[test]
 fn a_job_that_is_running_now_is_not_paused() {
     let d = scratch("running");
-    let _pin = grokhub_agent::perm::ConfigGuard::set(&*d);
+    let _pin = nyx_agent::perm::ConfigGuard::set(&*d);
     write_jobs(&d, &[job("auto-run", "Sync notes", true, 6, "disk full")]);
     open(&d);
     let held = crate::automations::Running::claim("auto-run").unwrap();
@@ -1067,7 +1067,7 @@ fn a_pause_record_stays_only_while_it_matters() {
 #[test]
 fn settings_undo_of_a_pause_whose_job_was_deleted_brings_it_back() {
     let d = scratch("deleted");
-    let _pin = grokhub_agent::perm::ConfigGuard::set(&*d);
+    let _pin = nyx_agent::perm::ConfigGuard::set(&*d);
     write_jobs(&d, &[job("auto-sync", "Sync notes", true, 6, "disk full")]);
     open(&d);
     tick(&d, false, false).expect("a Done card");
@@ -1083,7 +1083,7 @@ fn settings_undo_of_a_pause_whose_job_was_deleted_brings_it_back() {
 #[test]
 fn a_job_deleted_while_paused_keeps_its_record_until_settings_brings_it_back() {
     let d = scratch("deleted-then-other");
-    let _pin = grokhub_agent::perm::ConfigGuard::set(&*d);
+    let _pin = nyx_agent::perm::ConfigGuard::set(&*d);
     write_jobs(
         &d,
         &[
@@ -1110,7 +1110,7 @@ fn a_job_deleted_while_paused_keeps_its_record_until_settings_brings_it_back() {
 #[test]
 fn over_the_cap_the_pause_still_in_effect_is_kept() {
     let d = scratch("cap-current");
-    let _pin = grokhub_agent::perm::ConfigGuard::set(&*d);
+    let _pin = nyx_agent::perm::ConfigGuard::set(&*d);
     write_jobs(
         &d,
         &[
@@ -1146,14 +1146,14 @@ fn over_the_cap_the_pause_still_in_effect_is_kept() {
 #[test]
 fn stop_doing_this_turns_the_switch_off_and_teaches_nothing() {
     let d = scratch("stop");
-    let _pin = grokhub_agent::perm::ConfigGuard::set(&*d);
+    let _pin = nyx_agent::perm::ConfigGuard::set(&*d);
     write_jobs(&d, &[job("auto-sync", "Sync notes", true, 6, "disk full")]);
     open(&d);
     let done = tick(&d, false, false).expect("a Done card");
     let line = stop(&d).unwrap();
     assert!(line.starts_with("Turned off."), "{line}");
     assert_eq!(
-        grokhub_core::app_json::read(&d).unwrap().get(SWITCH_KEY),
+        nyx_core::app_json::read(&d).unwrap().get(SWITCH_KEY),
         Some(&json!(false))
     );
     assert!(spans(&d).iter().all(|s| s.decision != "never"));
@@ -1164,7 +1164,7 @@ fn stop_doing_this_turns_the_switch_off_and_teaches_nothing() {
 #[test]
 fn the_day_budget_survives_a_relaunch() {
     let d = scratch("budget");
-    let _pin = grokhub_agent::perm::ConfigGuard::set(&*d);
+    let _pin = nyx_agent::perm::ConfigGuard::set(&*d);
     let ids: Vec<String> = (0..6).map(|i| format!("auto-{i}")).collect();
     let jobs: Vec<serde_json::Value> = ids
         .iter()

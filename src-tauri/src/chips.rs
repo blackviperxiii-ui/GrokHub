@@ -1,5 +1,5 @@
 //! Quick chips in the shell: the cabin's engine, chip memory, ranker and log
-//! (`grokhub_core::chips`), so both apps suggest the same next steps.
+//! (`nyx_core::chips`), so both apps suggest the same next steps.
 //!
 //! Only what the page can do crosses to it. A chip asks (its text goes in the
 //! box or is sent) or goes (it opens a page). The cabin's one-tap chips
@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Mutex;
 
-use grokhub_core::{
+use nyx_core::{
     ChipAction, ChipClient, ChipInput, ChipMemory, ChipSignals, QuickChip, RankCtx,
 };
 use serde::{Deserialize, Serialize};
@@ -85,21 +85,21 @@ pub fn shell_view(nav: &str) -> Option<&'static str> {
 /// chip other than a game note (the shell has no `/sh`), or a page the shell
 /// doesn't have.
 pub fn wire(chip: &QuickChip, mode: &str) -> Option<Chip> {
-    if grokhub_core::retired_mode_value(&chip.value) || chip.id == grokhub_core::UNDO_CHIP_ID {
+    if nyx_core::retired_mode_value(&chip.value) || chip.id == nyx_core::UNDO_CHIP_ID {
         return None;
     }
-    let (action, view) = match grokhub_core::chip_action(chip) {
+    let (action, view) = match nyx_core::chip_action(chip) {
         ChipAction::Ask => (Tap::Ask, None),
         ChipAction::Go => (
             Tap::Go,
-            Some(grokhub_core::nav_from_chip_value(&chip.value).and_then(shell_view)?),
+            Some(nyx_core::nav_from_chip_value(&chip.value).and_then(shell_view)?),
         ),
         ChipAction::Review if note_for(chip).is_some() => (Tap::Note, None),
         ChipAction::Do | ChipAction::Review => return None,
     };
     let follow_up = chip
         .id
-        .starts_with(grokhub_core::chip_trailer::REPLY_CHIP_PREFIX);
+        .starts_with(nyx_core::chip_trailer::REPLY_CHIP_PREFIX);
     Some(Chip {
         id: chip.id.clone(),
         label: chip.label.clone(),
@@ -123,7 +123,7 @@ pub fn wire(chip: &QuickChip, mode: &str) -> Option<Chip> {
 
 /// The game a game-note chip is for.
 fn note_for(chip: &QuickChip) -> Option<u32> {
-    grokhub_core::game_companion::note_app_id(&chip.id)
+    nyx_core::game_companion::note_app_id(&chip.id)
 }
 
 /// The chips the page can show, in order.
@@ -178,7 +178,7 @@ pub fn save_follow_ups(dir: &Path, chat: &str, ups: Option<FollowUps>) -> Result
         }
     }
     let raw = serde_json::to_string(&all).map_err(|e| e.to_string())?;
-    grokhub_core::pulse_writer::write_atomic(&dir.join(FOLLOW_UPS_FILE), &raw)
+    nyx_core::pulse_writer::write_atomic(&dir.join(FOLLOW_UPS_FILE), &raw)
 }
 
 /// The chat's follow-ups while they still belong to its last reply.
@@ -196,12 +196,12 @@ pub fn user_turns(pairs: &[(String, String)]) -> usize {
 
 /// A chat's transcript for the chip engine: the chips block a reply ended
 /// with is not part of what was said.
-pub fn chat_pairs(info: &grokhub_agent::SessionInfo) -> Vec<(String, String)> {
-    grokhub_agent::transcript_pairs(info)
+pub fn chat_pairs(info: &nyx_agent::SessionInfo) -> Vec<(String, String)> {
+    nyx_agent::transcript_pairs(info)
         .into_iter()
         .map(|(role, text)| {
             if role == "assistant" {
-                let (shown, _) = grokhub_core::split_chip_trailer(&text);
+                let (shown, _) = nyx_core::split_chip_trailer(&text);
                 (role, shown)
             } else {
                 (role, text)
@@ -215,23 +215,23 @@ pub fn chat_pairs(info: &grokhub_agent::SessionInfo) -> Vec<(String, String)> {
 pub fn reply_chips(said: &str, reply: &str, block: &str, failed: bool) -> Vec<QuickChip> {
     // Small talk, feelings and hanging out never grow a chip, including one
     // the model wrote and the local fallback.
-    if grokhub_agent::route::intent::small_talk_turn(said) {
+    if nyx_agent::route::intent::small_talk_turn(said) {
         return Vec::new();
     }
     // A turn that ends on a "how do you want this" question waits for the
     // user's own words; a chip would answer for them.
-    if grokhub_core::amr::is_task_question(reply) {
+    if nyx_core::amr::is_task_question(reply) {
         return Vec::new();
     }
-    let chips = grokhub_core::parse_chip_trailer(block);
+    let chips = nyx_core::parse_chip_trailer(block);
     if !chips.is_empty() {
         return chips;
     }
     // An empty `<chips></chips>` means "nothing", not "invent some".
-    if grokhub_core::chip_block_empty(block) {
+    if nyx_core::chip_block_empty(block) {
         return Vec::new();
     }
-    grokhub_core::chips::reply_suggestions(said, reply, failed)
+    nyx_core::chips::reply_suggestions(said, reply, failed)
 }
 
 /// Whether a finished turn gets follow-ups. Btw asks only look, and a
@@ -267,7 +267,7 @@ pub struct RowAsk<'a> {
 /// ranker's notes (never saved) and the chips the page was given.
 #[derive(Default)]
 pub struct Rows {
-    ranked: Vec<grokhub_core::chip_rank::RankedChip>,
+    ranked: Vec<nyx_core::chip_rank::RankedChip>,
     shown: HashMap<String, Vec<QuickChip>>,
 }
 
@@ -291,11 +291,11 @@ fn client(remote: bool) -> ChipClient {
 /// fresh each time, so the cabin's own picks count here too.
 pub fn row(dir: &Path, rows: &Mutex<Rows>, ask: RowAsk<'_>) -> Vec<Chip> {
     let mut held = rows.lock().unwrap_or_else(|e| e.into_inner());
-    let mut mem = grokhub_core::load_chip_memory(dir);
+    let mut mem = nyx_core::load_chip_memory(dir);
     mem.ranker.last = std::mem::take(&mut held.ranked);
     let mut pool = pool(&mem, &ask);
     if ask.surface == CODE {
-        grokhub_core::swap_in_code_starters(&mut pool, ask.chat.is_empty());
+        nyx_core::swap_in_code_starters(&mut pool, ask.chat.is_empty());
     }
     // Only the open chat's row leans; Home and the palette stay as ranked.
     if ask.surface == COMPOSER {
@@ -307,7 +307,7 @@ pub fn row(dir: &Path, rows: &Mutex<Rows>, ask: RowAsk<'_>) -> Vec<Chip> {
         (ask.surface, ask.chat.len(), ask.hour, ask.follow_ups.len()).hash(&mut h);
         h.finish()
     };
-    let ranked = grokhub_core::rank_quick_chips(
+    let ranked = nyx_core::rank_quick_chips(
         &mut mem,
         pool,
         RankCtx {
@@ -316,7 +316,7 @@ pub fn row(dir: &Path, rows: &Mutex<Rows>, ask: RowAsk<'_>) -> Vec<Chip> {
             hour: ask.hour,
             now_ms: ask.now_ms,
             seed,
-            max: grokhub_core::CHIP_ROW_MAX,
+            max: nyx_core::CHIP_ROW_MAX,
         },
     );
     // Only chips the page can do are shown, logged and kept for the tap.
@@ -324,7 +324,7 @@ pub fn row(dir: &Path, rows: &Mutex<Rows>, ask: RowAsk<'_>) -> Vec<Chip> {
         .into_iter()
         .filter(|c| wire(c, ask.mode).is_some())
         .collect();
-    grokhub_core::log_chips_shown(
+    nyx_core::log_chips_shown(
         &mut mem,
         ask.surface,
         client(ask.remote),
@@ -335,7 +335,7 @@ pub fn row(dir: &Path, rows: &Mutex<Rows>, ask: RowAsk<'_>) -> Vec<Chip> {
     let out = wired(&shown, ask.mode);
     held.shown.insert(shown_key(ask.surface, ask.remote), shown);
     // Saved under the lock: a tap and a row never write over each other.
-    let _ = grokhub_core::save_chip_memory(dir, &mem);
+    let _ = nyx_core::save_chip_memory(dir, &mem);
     drop(held);
     out
 }
@@ -343,7 +343,7 @@ pub fn row(dir: &Path, rows: &Mutex<Rows>, ask: RowAsk<'_>) -> Vec<Chip> {
 fn pool(mem: &ChipMemory, ask: &RowAsk<'_>) -> Vec<QuickChip> {
     let last_slash = mem.last_slash.clone().unwrap_or_default();
     let last_surface = mem.last_surface.clone().unwrap_or_default();
-    grokhub_core::build_quick_chips(ChipInput {
+    nyx_core::build_quick_chips(ChipInput {
         chat: ask.chat,
         draft: ask.draft,
         ai_ready: ask.ai_ready,
@@ -357,7 +357,7 @@ fn pool(mem: &ChipMemory, ask: &RowAsk<'_>) -> Vec<QuickChip> {
         last_failed: false,
         hour: ask.hour,
         now_ms: ask.now_ms,
-        max: grokhub_core::CHIP_HARD_MAX,
+        max: nyx_core::CHIP_HARD_MAX,
         other_threads: &[],
         first_run: ask.first_run,
         last_slash: &last_slash,
@@ -368,7 +368,7 @@ fn pool(mem: &ChipMemory, ask: &RowAsk<'_>) -> Vec<QuickChip> {
         signals: ChipSignals {
             weekday: ask.weekday,
             quiet_hours: ask.quiet_hours,
-            connector_tools_unreachable: grokhub_agent::mcp::connected_service_names().is_empty(),
+            connector_tools_unreachable: nyx_agent::mcp::connected_service_names().is_empty(),
             ..ChipSignals::default()
         },
         extra: ask.extra,
@@ -424,7 +424,7 @@ fn leans_life(c: &QuickChip) -> bool {
 
 fn leans_coding(c: &QuickChip) -> bool {
     let blob = chip_blob(c);
-    c.kind == grokhub_core::ChipKind::Shell
+    c.kind == nyx_core::ChipKind::Shell
         || ["ship", "fix", "skill", "/sh"]
             .iter()
             .any(|w| blob.contains(w))
@@ -435,14 +435,14 @@ fn leans_coding(c: &QuickChip) -> bool {
 /// like a tap, so the two never write over each other.
 pub fn next_step(dir: &Path, rows: &Mutex<Rows>, surface: &str, now: u64) {
     let held = rows.lock().unwrap_or_else(|e| e.into_inner());
-    let mut mem = grokhub_core::load_chip_memory(dir);
+    let mut mem = nyx_core::load_chip_memory(dir);
     if mem.events.is_empty() {
         return;
     }
     mem.ranker.last = held.ranked.clone();
-    grokhub_core::log_chip_next_action(&mut mem, surface, ChipClient::App, now);
+    nyx_core::log_chip_next_action(&mut mem, surface, ChipClient::App, now);
     // Saved under the lock: a tap and a row never write over each other.
-    let _ = grokhub_core::save_chip_memory(dir, &mem);
+    let _ = nyx_core::save_chip_memory(dir, &mem);
     drop(held);
 }
 
@@ -466,22 +466,22 @@ pub fn outcome(
         .get(&key)
         .and_then(|row| row.iter().find(|c| c.id == id))
         .cloned()?;
-    let mut mem = grokhub_core::load_chip_memory(dir);
+    let mut mem = nyx_core::load_chip_memory(dir);
     mem.ranker.last = held.ranked.clone();
-    grokhub_core::log_chip_outcome(&mut mem, surface, client(remote), &chip, picked, now);
+    nyx_core::log_chip_outcome(&mut mem, surface, client(remote), &chip, picked, now);
     if picked {
-        grokhub_core::remember_chip_click(&mut mem, &chip, None, now, hour);
+        nyx_core::remember_chip_click(&mut mem, &chip, None, now, hour);
         // A live-state chip's label names a game or an app, not a habit.
-        if grokhub_core::quick_chip_intent(&chip).is_some() {
-            grokhub_core::remember_intent(&mut mem, &chip.label, &chip.value, now, hour, weekday);
+        if nyx_core::quick_chip_intent(&chip).is_some() {
+            nyx_core::remember_intent(&mut mem, &chip.label, &chip.value, now, hour, weekday);
         }
     } else {
-        grokhub_core::remember_chip_dismiss(&mut mem, &chip, now, hour);
+        nyx_core::remember_chip_dismiss(&mut mem, &chip, now, hour);
     }
     // The row was acted on: the next showing is a new one.
     held.shown.remove(&key);
     // Saved under the lock: a tap and a row never write over each other.
-    let _ = grokhub_core::save_chip_memory(dir, &mem);
+    let _ = nyx_core::save_chip_memory(dir, &mem);
     drop(held);
     Some(chip)
 }
@@ -489,15 +489,15 @@ pub fn outcome(
 /// Whether the reply's chips block goes in the chat's rules now: Settings
 /// → Suggestions is on and the block hasn't been losing to the local chips.
 pub fn trailer_on(dir: &Path, suggestions: bool, now_ms: u64) -> bool {
-    suggestions && grokhub_core::chip_trailer_on(&grokhub_core::load_chip_memory(dir), now_ms)
+    suggestions && nyx_core::chip_trailer_on(&nyx_core::load_chip_memory(dir), now_ms)
 }
 
 /// After a reply: takes the block out of the rules for a while when its
 /// chips keep losing.
 pub fn review_trailer(dir: &Path, now_ms: u64) {
-    let mut mem = grokhub_core::load_chip_memory(dir);
-    if grokhub_core::review_chip_trailer(&mut mem, now_ms) {
-        let _ = grokhub_core::save_chip_memory(dir, &mem);
+    let mut mem = nyx_core::load_chip_memory(dir);
+    if nyx_core::review_chip_trailer(&mut mem, now_ms) {
+        let _ = nyx_core::save_chip_memory(dir, &mem);
     }
 }
 
@@ -512,13 +512,13 @@ mod tests {
 
     #[test]
     fn a_game_note_chip_opens_the_note_dialog_and_a_guides_chip_stays_out() {
-        let hades = grokhub_core::steam::SteamGame {
+        let hades = nyx_core::steam::SteamGame {
             app_id: 7,
             name: "Hades".into(),
             last_played: 0,
             playtime_min: 0,
         };
-        let chips = grokhub_core::game_companion::chips(&hades, false);
+        let chips = nyx_core::game_companion::chips(&hades, false);
         let guides = chips.iter().find(|c| c.id == "game:guides:7").unwrap();
         assert_eq!(wire(guides, "chat"), None);
         let note = chips.iter().find(|c| c.id == "game:note:7").unwrap();
@@ -534,7 +534,7 @@ mod tests {
     }
     #[test]
     fn a_game_sessions_note_offers_lead_home_and_the_composer_as_note_taps() {
-        let game = |app_id, name: &str| grokhub_core::steam::SteamGame {
+        let game = |app_id, name: &str| nyx_core::steam::SteamGame {
             app_id,
             name: name.into(),
             last_played: 0,
@@ -613,7 +613,7 @@ mod tests {
 
     #[test]
     fn a_tired_in_play_note_chip_leaves_the_after_game_offer_its_own_shows() {
-        let hades = grokhub_core::steam::SteamGame {
+        let hades = nyx_core::steam::SteamGame {
             app_id: 7,
             name: "Hades".into(),
             last_played: 0,
@@ -720,9 +720,9 @@ mod tests {
         );
         // Past the tour the chat's app chips lead its row; Code still opens on code.
         let known = temp_dir("code-starters-known");
-        let mut mem = grokhub_core::load_chip_memory(&known);
+        let mut mem = nyx_core::load_chip_memory(&known);
         mem.last_surface = Some("home".into());
-        grokhub_core::save_chip_memory(&known, &mem).unwrap();
+        nyx_core::save_chip_memory(&known, &mem).unwrap();
         assert_eq!(labels(&known, CODE), starters);
         let chat = labels(&known, COMPOSER);
         assert_eq!(chat.len(), 3, "{chat:?}");
@@ -739,7 +739,7 @@ mod tests {
         let session = crate::game_companion::Session {
             playing: None,
             ended: Some((
-                grokhub_core::steam::SteamGame {
+                nyx_core::steam::SteamGame {
                     app_id: 7,
                     name: "Hades".into(),
                     last_played: 0,
@@ -808,12 +808,12 @@ mod tests {
         );
         // The log keeps each client's row: the browser's showing left the
         // desktop's open, and the hide closed the desktop's, not the browser's.
-        let events = grokhub_core::load_chip_memory(&dir).events;
+        let events = nyx_core::load_chip_memory(&dir).events;
         let clients: Vec<_> = events.iter().map(|e| e.client).collect();
         assert_eq!(clients, [ChipClient::App, ChipClient::Web]);
         assert!(matches!(
             events[0].outcome,
-            Some(grokhub_core::ChipOutcome::Dismissed { at: 3_000, .. })
+            Some(nyx_core::ChipOutcome::Dismissed { at: 3_000, .. })
         ));
         assert_eq!(events[1].outcome, None);
         let _ = std::fs::remove_dir_all(&dir);
@@ -824,7 +824,7 @@ mod tests {
         let session = crate::game_companion::Session {
             playing: None,
             ended: Some((
-                grokhub_core::steam::SteamGame {
+                nyx_core::steam::SteamGame {
                     app_id: 3,
                     name: "Crash Bandicoot".into(),
                     last_played: 0,
@@ -870,11 +870,11 @@ mod tests {
             false,
         );
         assert_eq!(tapped.map(|c| c.id), Some("game:note:after:3".to_string()));
-        assert!(grokhub_core::load_chip_memory(&dir).intents.is_empty());
+        assert!(nyx_core::load_chip_memory(&dir).intents.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    use grokhub_core::ChipKind;
+    use nyx_core::ChipKind;
 
     fn chip(id: &str, value: &str, kind: ChipKind) -> QuickChip {
         QuickChip {
@@ -892,7 +892,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "grokhub-shell-chips-{name}-{}-{}",
             std::process::id(),
-            grokhub_core::now_ms()
+            nyx_core::now_ms()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("temp dir");
@@ -917,7 +917,7 @@ mod tests {
         assert_eq!(wire(&chip("sh-1", "$ ls", ChipKind::Shell), "chat"), None);
         assert_eq!(
             wire(
-                &chip(grokhub_core::UNDO_CHIP_ID, "x", ChipKind::Chat),
+                &chip(nyx_core::UNDO_CHIP_ID, "x", ChipKind::Chat),
                 "chat"
             ),
             None
@@ -973,18 +973,18 @@ mod tests {
         assert_eq!(chips.len(), 1);
         assert!(chips[0]
             .id
-            .starts_with(grokhub_core::chip_trailer::REPLY_CHIP_PREFIX));
+            .starts_with(nyx_core::chip_trailer::REPLY_CHIP_PREFIX));
         // No block, and not small talk: the same local reading the shell used before.
         let local = reply_chips("how do I do this", "First... Second...", "", false);
         assert_eq!(
             local,
-            grokhub_core::chips::reply_suggestions("how do I do this", "First... Second...", false)
+            nyx_core::chips::reply_suggestions("how do I do this", "First... Second...", false)
         );
     }
 
     #[test]
     fn an_empty_block_and_a_sick_day_offer_no_chips() {
-        let (shown, block) = grokhub_core::split_chip_trailer("Same here.\n<chips>\n</chips>");
+        let (shown, block) = nyx_core::split_chip_trailer("Same here.\n<chips>\n</chips>");
         assert_eq!(shown, "Same here.");
         assert!(reply_chips("how do I do this", &shown, &block, false).is_empty());
         let feeling = "ask|I hope you are feeling better soon|feeling better";
@@ -1068,7 +1068,7 @@ mod tests {
             shown.iter().any(|c| c.id == "reply-1"),
             "the reply's chip ranks in the row: {shown:?}"
         );
-        let mem = grokhub_core::load_chip_memory(&dir);
+        let mem = nyx_core::load_chip_memory(&dir);
         assert_eq!(mem.events.len(), 1);
         assert_eq!(mem.events[0].surface, COMPOSER);
         // A chip the page never got is refused.
@@ -1095,15 +1095,15 @@ mod tests {
         )
         .unwrap();
         assert_eq!(picked.id, "reply-1");
-        let mem = grokhub_core::load_chip_memory(&dir);
+        let mem = nyx_core::load_chip_memory(&dir);
         assert!(matches!(
             mem.events[0].outcome,
-            Some(grokhub_core::ChipOutcome::Picked { .. })
+            Some(nyx_core::ChipOutcome::Picked { .. })
         ));
         // The next message notes how long the row stood, once.
         next_step(&dir, &rows, COMPOSER, 2_500);
         next_step(&dir, &rows, COMPOSER, 9_000);
-        let mem = grokhub_core::load_chip_memory(&dir);
+        let mem = nyx_core::load_chip_memory(&dir);
         assert_eq!(mem.events[0].next_at, Some(2_500));
         // The row was acted on, so the same id is not taken twice.
         assert_eq!(

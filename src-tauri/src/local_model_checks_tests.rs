@@ -1,8 +1,8 @@
 use super::*;
 use std::cell::RefCell;
 
-use grokhub_core::local_picker::CpuSimd;
-use grokhub_core::local_setup::model_by_id;
+use nyx_core::local_picker::CpuSimd;
+use nyx_core::local_setup::model_by_id;
 
 const NOW: u64 = 1_800_000_000_000;
 const TWELVE_B: &str = "gemma-4-12b-it-abliterated-q4_k";
@@ -12,7 +12,7 @@ fn temp_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "grokhub-shell-local-news-{name}-{}-{}",
         std::process::id(),
-        grokhub_core::now_ms()
+        nyx_core::now_ms()
     ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("temp dir");
@@ -105,7 +105,7 @@ fn no_installed_model_reads_nothing_and_says_so() {
 fn the_upgrade_posts_once_and_releases_wait_for_the_second_check() {
     let dir = turned_on("seed");
     let posted = RefCell::new(Vec::new());
-    let post = |card: grokhub_core::UpdateCard| {
+    let post = |card: nyx_core::UpdateCard| {
         posted.borrow_mut().push(card);
         Ok(true)
     };
@@ -181,7 +181,7 @@ fn switching_off_mid_check_posts_nothing() {
     let dir = turned_on("off");
     let run = run_check(&gaming_pc(&dir), &mut hugging_face);
     set_on(&dir, false).expect("off");
-    let post = |_: grokhub_core::UpdateCard| -> Result<bool, String> { panic!("posted while off") };
+    let post = |_: nyx_core::UpdateCard| -> Result<bool, String> { panic!("posted while off") };
     assert_eq!(finish(&dir, run, NOW, &post), "");
     assert_eq!(lm::load(&dir).suggested.len(), 0);
     let _ = std::fs::remove_dir_all(&dir);
@@ -198,7 +198,7 @@ fn off_by_default_and_check_now_needs_it_on() {
         }
     );
     let mut get = |url: &str| -> Result<String, String> { panic!("asked for {url}") };
-    let post = |_: grokhub_core::UpdateCard| -> Result<bool, String> { panic!("posted while off") };
+    let post = |_: nyx_core::UpdateCard| -> Result<bool, String> { panic!("posted while off") };
     assert_eq!(check_if_due(&dir, NOW, &gaming_pc, &mut get, &post), None);
     assert_eq!(
         check_now(&dir),
@@ -230,7 +230,7 @@ fn the_installed_model_is_the_added_catalog_file() {
 fn an_unread_list_says_so_and_the_next_read_still_seeds() {
     let dir = turned_on("unread");
     let posted = RefCell::new(Vec::new());
-    let post = |card: grokhub_core::UpdateCard| {
+    let post = |card: nyx_core::UpdateCard| {
         posted.borrow_mut().push(card.title);
         Ok(true)
     };
@@ -271,7 +271,7 @@ fn an_unread_list_says_so_and_the_next_read_still_seeds() {
 #[test]
 fn a_suggestion_that_could_not_be_posted_comes_back_next_week() {
     let dir = turned_on("postfail");
-    let broken = |_: grokhub_core::UpdateCard| -> Result<bool, String> {
+    let broken = |_: nyx_core::UpdateCard| -> Result<bool, String> {
         Err("pulse-feed.json: disk full".into())
     };
     assert_eq!(
@@ -281,7 +281,7 @@ fn a_suggestion_that_could_not_be_posted_comes_back_next_week() {
     assert!(lm::load(&dir).suggested.is_empty());
 
     let posted = RefCell::new(Vec::new());
-    let post = |card: grokhub_core::UpdateCard| {
+    let post = |card: nyx_core::UpdateCard| {
         posted.borrow_mut().push(card.title);
         Ok(true)
     };
@@ -301,7 +301,7 @@ fn a_suggestion_that_could_not_be_posted_comes_back_next_week() {
 fn off_and_on_again_does_not_post_the_same_upgrade_twice() {
     let dir = turned_on("offon");
     let posted = RefCell::new(0);
-    let post = |_: grokhub_core::UpdateCard| {
+    let post = |_: nyx_core::UpdateCard| {
         *posted.borrow_mut() += 1;
         Ok(true)
     };
@@ -324,7 +324,7 @@ fn off_and_on_again_does_not_post_the_same_upgrade_twice() {
 fn a_pick_is_saved_as_offered_before_it_is_posted() {
     let dir = turned_on("order");
     let seen_at_post = RefCell::new(Vec::new());
-    let post = |card: grokhub_core::UpdateCard| {
+    let post = |card: nyx_core::UpdateCard| {
         // Were the app to stop now, the next check wouldn't post it again.
         seen_at_post.borrow_mut().push(
             lm::load(&dir)
@@ -360,7 +360,7 @@ fn a_tick_that_arrives_mid_check_makes_the_running_one_look_again() {
 #[test]
 fn a_finished_check_sets_the_settings_note_itself() {
     let dir = turned_on("note");
-    let post = |_: grokhub_core::UpdateCard| Ok(true);
+    let post = |_: nyx_core::UpdateCard| Ok(true);
     assert_eq!(
         check_if_due(&dir, NOW, &gaming_pc, &mut hugging_face, &post).as_deref(),
         Some("Checked. 1 new for this PC.")

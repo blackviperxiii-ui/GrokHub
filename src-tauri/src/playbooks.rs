@@ -5,7 +5,7 @@
 
 use std::path::Path;
 
-use grokhub_agent::brain::playbook::{self as pb, Loaded, Source};
+use nyx_agent::brain::playbook::{self as pb, Loaded, Source};
 use serde::Serialize;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

@@ -3,12 +3,12 @@
 # (LU-06). The Tauri updater plugin reads it: one entry per platform that can
 # replace itself in place, each with the asset's download URL and its
 # minisign signature (base64 of the .minisig file, the plugin's format).
-#   linux-x86_64-appimage  grokhub-shell-vX.Y.Z-linux-amd64.AppImage
+#   linux-x86_64-appimage  nyx-agent-vX.Y.Z-linux-amd64.AppImage
 #   linux-x86_64           same AppImage (alias for no-bundle / older clients)
-#   linux-x86_64-deb       grokhub-shell-vX.Y.Z-linux-amd64.deb (installed
+#   linux-x86_64-deb       nyx-agent-vX.Y.Z-linux-amd64.deb (installed
 #                          through pkexec dpkg -i)
-#   windows-x86_64-nsis    GrokHub-Shell-Setup-X.Y.Z.exe
-#   darwin-aarch64-app     grokhub-shell-vX.Y.Z-macos-arm64.app.tar.gz, only
+#   windows-x86_64-nsis    Nyx-Agent-Setup-X.Y.Z.exe
+#   darwin-aarch64-app     nyx-agent-vX.Y.Z-macos-arm64.app.tar.gz, only
 #                          when the release built macOS (a per-merge beta
 #                          doesn't)
 # Fails unless the Linux and Windows assets and their .minisig files sit in
@@ -51,13 +51,13 @@ one() {
   fi
   entries+=("$1" "$(basename "$asset")" "$(base64 -w0 < "$asset.minisig")")
 }
-one linux-x86_64-appimage "grokhub-shell-v$ver-linux-amd64.AppImage"
+one linux-x86_64-appimage "nyx-agent-v$ver-linux-amd64.AppImage"
 # Same bytes and signature as -appimage: builds without a stamped bundle type
 # (and older updaters) look up linux-x86_64 before giving up.
-one linux-x86_64 "grokhub-shell-v$ver-linux-amd64.AppImage"
-one linux-x86_64-deb "grokhub-shell-v$ver-linux-amd64.deb"
-one windows-x86_64-nsis "GrokHub-Shell-Setup-$ver.exe"
-mac="grokhub-shell-v$ver-macos-arm64.app.tar.gz"
+one linux-x86_64 "nyx-agent-v$ver-linux-amd64.AppImage"
+one linux-x86_64-deb "nyx-agent-v$ver-linux-amd64.deb"
+one windows-x86_64-nsis "Nyx-Agent-Setup-$ver.exe"
+mac="nyx-agent-v$ver-macos-arm64.app.tar.gz"
 if [ -e "$dir/$mac" ]; then
   one darwin-aarch64-app "$mac"
 fi

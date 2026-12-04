@@ -1,5 +1,5 @@
 use super::*;
-use grokhub_core::scheduler_lease::{write_lease, LeaseOwner, SchedulerLease};
+use nyx_core::scheduler_lease::{write_lease, LeaseOwner, SchedulerLease};
 use std::cell::Cell;
 
 /// A Friday, 02:00 UTC.
@@ -9,7 +9,7 @@ fn dir(name: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!(
         "grokhub-helper-loop-{name}-{}-{}",
         std::process::id(),
-        grokhub_core::now_ms()
+        nyx_core::now_ms()
     ));
     std::fs::create_dir_all(&d).unwrap();
     d

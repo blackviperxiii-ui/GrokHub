@@ -201,8 +201,8 @@ class RealTree(unittest.TestCase):
 
     def test_the_check_sees_a_cross_package_read(self):
         root = os.path.normpath(os.path.join(HERE, "..", ".."))
-        # grokhub-core's guard tests read crates/; the check must say so.
-        hits = reaches_other_packages(root, "crates/grokhub-core", ["crates/grokhub-hub"])
+        # nyx-core's guard tests read crates/; the check must say so.
+        hits = reaches_other_packages(root, "crates/nyx-core", ["crates/nyx-hub"])
         self.assertTrue(any("reads above its package" in h for h in hits), hits)
 
 

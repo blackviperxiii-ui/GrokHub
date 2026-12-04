@@ -1,6 +1,6 @@
 # Efficiency bench baseline (LO-30)
 
-How to run it: `cargo run -p grokhub-agent --example efficiency_bench`. The bench is offline and scripted, so it needs no keys and no network. Set `GROKHUB_BENCH_DUMP=<dir>` to save every request body as JSON.
+How to run it: `cargo run -p nyx-agent --example efficiency_bench`. The bench is offline and scripted, so it needs no keys and no network. Set `GROKHUB_BENCH_DUMP=<dir>` to save every request body as JSON.
 
 Each scenario runs the real chat engine: the real system prompt, the full tool set and the app's unlimited step budget. A scripted model stands in for Grok or a local model, so the byte counts are what either one would be asked to read. The "est tokens" column is bytes divided by 4. "Stable prefix" is the share of each request's tools+input head that the next request repeats byte for byte. That is the part a provider prompt cache or a llama.cpp KV cache can reuse. "Recall" checks that facts planted early are still in the last request. Peak RSS is the process high-water mark so far, and it only grows.
 

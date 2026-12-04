@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
-use grokhub_core::game_profile::Profile;
-use grokhub_core::mods::{allowlist, Download, ModFile, Source};
+use nyx_core::game_profile::Profile;
+use nyx_core::mods::{allowlist, Download, ModFile, Source};
 use zip::write::{SimpleFileOptions, ZipWriter};
 
 use super::*;
@@ -275,7 +275,7 @@ fn manifest(key: &str, version: &str) -> Manifest {
         mod_key: key.into(),
         name: "Better Crops".into(),
         version: version.into(),
-        state: grokhub_core::mods::install::State::Installed,
+        state: nyx_core::mods::install::State::Installed,
         root: PathBuf::from("game"),
         files: Vec::new(),
         dirs: vec!["Mods/BetterCrops".into()],
@@ -310,7 +310,7 @@ fn each_file_offers_what_the_cabin_offers() {
     assert_eq!(
         offer(&steam, key, &[], true),
         Offer::Steam {
-            url: grokhub_core::mods::workshop::item_url("42")
+            url: nyx_core::mods::workshop::item_url("42")
         }
     );
     let old = [manifest(key, "1.0.0")];

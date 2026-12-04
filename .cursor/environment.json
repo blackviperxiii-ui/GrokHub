@@ -3,14 +3,14 @@
   "install": "./.cursor/install.sh",
   "terminals": [
     {
-      "name": "grokhub-hub",
-      "command": "GROKHUB_HUB_PORT=18766 cargo run -p grokhub-hub",
+      "name": "nyx-hub",
+      "command": "GROKHUB_HUB_PORT=18766 cargo run -p nyx-hub",
       "description": "Standalone LAN /v1 hub on port 18766 (GET /v1/health, POST /v1/pair, GET/PUT /v1/snapshot)."
     }
   ],
   "ports": [
     {
-      "name": "grokhub-hub",
+      "name": "nyx-hub",
       "port": 18766
     }
   ]

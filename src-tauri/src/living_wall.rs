@@ -1,7 +1,7 @@
 //! Living wall (Settings → Behavior): while the cabin is closed, Imagine
 //! paints a new cover for its gallery every few hours. Twenty stay; the
 //! oldest leaves first. Each cover is two low-quality 1k stills from a fixed
-//! seed (`grokhub_core::WALL_SEEDS`), so no model writes the prompts.
+//! seed (`nyx_core::WALL_SEEDS`), so no model writes the prompts.
 //!
 //! The switch is the cabin's `imagineWall` in app.json. It is off until the
 //! person turns it on; a file the cabin saved with it on keeps painting.
@@ -24,8 +24,8 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use grokhub_core::scheduler_lease::{read_lease, shell_may_fire};
-use grokhub_core::{WallGif, WallSeed};
+use nyx_core::scheduler_lease::{read_lease, shell_may_fire};
+use nyx_core::{WallGif, WallSeed};
 use serde::Serialize;
 use serde_json::json;
 
@@ -50,7 +50,7 @@ pub struct View {
 }
 
 pub fn is_on(config_dir: &Path) -> bool {
-    grokhub_core::app_json::bool_or(config_dir, KEY, false)
+    nyx_core::app_json::bool_or(config_dir, KEY, false)
 }
 
 pub fn view(config_dir: &Path) -> View {
@@ -60,7 +60,7 @@ pub fn view(config_dir: &Path) -> View {
 }
 
 pub fn set(config_dir: &Path, on: bool) -> Result<View, String> {
-    grokhub_core::app_json::patch(config_dir, &[(KEY, json!(on))])?;
+    nyx_core::app_json::patch(config_dir, &[(KEY, json!(on))])?;
     Ok(view(config_dir))
 }
 
@@ -134,7 +134,7 @@ pub fn look(cx: &Cx<'_>, paint: &Paint<'_>) -> Look {
         return Look::Held(Hold::Busy);
     }
     let settings = crate::settings::load(dir);
-    if grokhub_agent::scratch::is_scratch(&settings.last_chat) {
+    if nyx_agent::scratch::is_scratch(&settings.last_chat) {
         return Look::Held(Hold::Scratch);
     }
     if cx.now < cx.not_before {
@@ -145,7 +145,7 @@ pub fn look(cx: &Cx<'_>, paint: &Paint<'_>) -> Look {
     };
     let clock = crate::scheduler::local_clock(cx.now, offset);
     let quiet = crate::proactive::is_quiet(&settings.behavior, clock.hour, clock.minute);
-    if !grokhub_core::wall_can_paint(true, true, false, false, quiet, last_ms, cx.now) {
+    if !nyx_core::wall_can_paint(true, true, false, false, quiet, last_ms, cx.now) {
         return Look::Held(if quiet && last_ms != 0 {
             Hold::Quiet
         } else {
@@ -159,7 +159,7 @@ pub fn look(cx: &Cx<'_>, paint: &Paint<'_>) -> Look {
         return Look::Held(Hold::Making);
     };
     let taken: Vec<&str> = titles.iter().map(String::as_str).collect();
-    let seed = grokhub_core::pick_fresh_seed(cx.now, &taken);
+    let seed = nyx_core::pick_fresh_seed(cx.now, &taken);
     let id = format!("{:x}", cx.now);
     let painted = paint(seed, &id, &|| run.stopped()).and_then(|gif| {
         match crate::imagine::pin_cover(dir, gif.clone(), cx.now) {
@@ -178,7 +178,7 @@ pub fn look(cx: &Cx<'_>, paint: &Paint<'_>) -> Look {
         Err(err) => {
             let retry = cx
                 .now
-                .saturating_sub(grokhub_core::WALL_GIF_EVERY_MS)
+                .saturating_sub(nyx_core::WALL_GIF_EVERY_MS)
                 .saturating_add(RETRY_MS);
             let _ = crate::imagine::hold_wall(dir, retry.max(1));
             Look::Failed(err)
@@ -204,9 +204,9 @@ fn paint_here(
     stop: &dyn Fn() -> bool,
 ) -> Result<WallGif, String> {
     let (bearer, own) = crate::imagine::bearer()?;
-    let now = grokhub_core::now_ms();
+    let now = nyx_core::now_ms();
     let paint = |bearer: &str| {
-        let api = grokhub_agent::imagine_client(bearer);
+        let api = nyx_agent::imagine_client(bearer);
         crate::imagine::paint_cover(config_dir, api.as_ref(), stop, seed, id, now)
     };
     match paint(&bearer) {
@@ -230,7 +230,7 @@ where
             let mut not_before = 0;
             loop {
                 std::thread::sleep(EVERY);
-                let now = grokhub_core::now_ms();
+                let now = nyx_core::now_ms();
                 let cx = Cx {
                     config_dir: &config_dir,
                     pid: std::process::id(),

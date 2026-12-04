@@ -1,7 +1,7 @@
 //! Workboard in-card chat and the queue, in this app (the cabin's parity):
 //! Say sends a line to the card's agent in the card's own chat, Stop ends that
 //! chat's turn, and a queued card starts on its own once nothing else runs.
-//! The rules are `grokhub_core::work_chat`; this file keeps which chats belong
+//! The rules are `nyx_core::work_chat`; this file keeps which chats belong
 //! to cards, which of them run a turn now, and the queue's last word.
 //!
 //! A card's chat is an ordinary chat of this app (an id under
@@ -16,12 +16,12 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Mutex;
 
-use grokhub_core::wire::PermissionMode;
-use grokhub_core::work_chat::{self as wc, CardSay, QueueLook, QueueRunner};
-use grokhub_core::work_file::{board_stamp, read_board};
-use grokhub_core::work_resume::HOST_SHELL;
-use grokhub_core::work_run as wr;
-use grokhub_core::work_triage::{self as wt, QueueGate};
+use nyx_core::wire::PermissionMode;
+use nyx_core::work_chat::{self as wc, CardSay, QueueLook, QueueRunner};
+use nyx_core::work_file::{board_stamp, read_board};
+use nyx_core::work_resume::HOST_SHELL;
+use nyx_core::work_run as wr;
+use nyx_core::work_triage::{self as wt, QueueGate};
 use serde::Serialize;
 
 use crate::workboard::{self, Page};
@@ -78,8 +78,8 @@ pub(crate) fn keep_mode(chat: &str, mode: PermissionMode) {
 }
 
 /// `mode` for a turn in `chat`, no looser than a resumed card's kept mode.
-pub fn turn_mode(chat: &str, mode: grokhub_agent::PermMode) -> grokhub_agent::PermMode {
-    use grokhub_agent::PermMode as P;
+pub fn turn_mode(chat: &str, mode: nyx_agent::PermMode) -> nyx_agent::PermMode {
+    use nyx_agent::PermMode as P;
     let rank = |m: P| match m {
         P::Auto => 0,
         P::Always => 1,
@@ -119,12 +119,12 @@ pub fn turn_ended(config_dir: &Path, chat: &str, stop: &Result<String, String>) 
         return false;
     }
     let end = wc::turn_end(stop);
-    let now = grokhub_core::now_ms();
-    let settled = grokhub_core::work_file::update_board(&workboard::path(config_dir), |cards| {
+    let now = nyx_core::now_ms();
+    let settled = nyx_core::work_file::update_board(&workboard::path(config_dir), |cards| {
         Ok(wc::settle_card_chat(cards, chat, &end, now))
     });
     if let Ok((Some(id), _)) = settled {
-        let _ = grokhub_core::work_item::append_work_log(
+        let _ = nyx_core::work_item::append_work_log(
             &wr::work_dir(config_dir),
             &id,
             now,
@@ -252,7 +252,7 @@ impl Queue {
                 });
                 self.runner.started(&say.chat);
                 set_wait(None);
-                let _ = grokhub_core::work_item::append_work_log(
+                let _ = nyx_core::work_item::append_work_log(
                     &wr::work_dir(config_dir),
                     &id,
                     look.now,
@@ -277,7 +277,7 @@ pub fn new_chat_id(now: u64) -> String {
 }
 
 /// Any card waits in the queue (for the board's note).
-pub fn any_queued(cards: &[grokhub_core::BoardCard]) -> bool {
+pub fn any_queued(cards: &[nyx_core::BoardCard]) -> bool {
     cards.iter().any(wt::is_queued)
 }
 

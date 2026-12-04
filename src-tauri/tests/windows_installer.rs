@@ -18,4 +18,22 @@ fn the_windows_installer_hooks_file_is_where_the_config_points() {
         "{}",
         path.display()
     );
+    assert!(
+        text.contains("!macro NSIS_HOOK_POSTUNINSTALL"),
+        "{}",
+        path.display()
+    );
+    assert!(
+        text.contains(r#"WriteRegStr HKCU "Software\Classes\nyx""#),
+        "postinstall must register nyx:// scheme"
+    );
+    assert!(
+        text.contains(r#"WriteRegStr HKCU "Software\Classes\loadout""#),
+        "postinstall must register legacy loadout:// scheme"
+    );
+    assert!(
+        text.contains(r#"Delete "$INSTDIR\grokhub-shell.exe""#)
+            && text.contains(r#"Delete "$INSTDIR\grokhub-hub.exe""#),
+        "postinstall must clean up old binaries during in-place upgrade"
+    );
 }

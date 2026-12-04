@@ -7,8 +7,8 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use grokhub_core::net_log;
-use grokhub_core::scheduler_lease::{read_lease, shell_may_fire};
+use nyx_core::net_log;
+use nyx_core::scheduler_lease::{read_lease, shell_may_fire};
 
 /// Start the background prober.
 pub fn start(config_dir: PathBuf) {
@@ -24,7 +24,7 @@ pub fn start(config_dir: PathBuf) {
                     std::process::id(),
                     fails,
                     &net_log::probe,
-                    &grokhub_core::now_ms,
+                    &nyx_core::now_ms,
                     offset,
                 );
             }
@@ -73,7 +73,7 @@ pub fn turn_on(config_dir: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use grokhub_core::scheduler_lease::{write_lease, LeaseOwner, SchedulerLease};
+    use nyx_core::scheduler_lease::{write_lease, LeaseOwner, SchedulerLease};
 
     const NOW: u64 = 1_800_000_000_000;
 
@@ -81,7 +81,7 @@ mod tests {
         let d = std::env::temp_dir().join(format!(
             "grokhub-net-watch-{name}-{}-{}",
             std::process::id(),
-            grokhub_core::now_ms()
+            nyx_core::now_ms()
         ));
         std::fs::create_dir_all(&d).unwrap();
         d

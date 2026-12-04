@@ -1,4 +1,4 @@
-//! Focus help (`grokhub_core::focus_app`), opt-in under Settings → Your PC.
+//! Focus help (`nyx_core::focus_app`), opt-in under Settings → Your PC.
 //! When the window loses focus it reads, once and off the UI thread, the
 //! process name of the app that took it. When the shell is back in front, a
 //! known app puts one chip first in the composer row and one context line on
@@ -7,8 +7,8 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use grokhub_core::focus_app::{self, FocusApp};
-use grokhub_core::QuickChip;
+use nyx_core::focus_app::{self, FocusApp};
+use nyx_core::QuickChip;
 
 /// Let the other app finish taking focus before the one read.
 pub const READ_DELAY: Duration = Duration::from_millis(300);
@@ -39,7 +39,7 @@ impl FocusHelp {
             let slot = Arc::clone(&self.read);
             std::thread::spawn(move || {
                 std::thread::sleep(READ_DELAY);
-                let name = grokhub_desktop::foreground::foreground_process();
+                let name = nyx_desktop::foreground::foreground_process();
                 if let Ok(mut g) = slot.lock() {
                     *g = name;
                 }

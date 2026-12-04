@@ -58,7 +58,7 @@ const SHIP_FINDING = "ship-note.txt:1 the note has no date";
 const SHIP_KEY_FILE = "keys.txt";
 // The secret scan's own test shape; not a real key.
 const SHIP_KEY_LINE = 'token = "sk-abcdefghijklmnopqrstuv"';
-// The start of the review helper's persona (crates/grokhub-agent/src/review.rs).
+// The start of the review helper's persona (crates/nyx-agent/src/review.rs).
 const REVIEW_PERSONA_START = "You are the review helper.";
 // Where the stand-in for gh writes each command line it was started with.
 const GH_CALLS = "gh-calls.log";

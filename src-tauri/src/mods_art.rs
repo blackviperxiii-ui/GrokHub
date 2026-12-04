@@ -6,9 +6,9 @@ use std::path::Path;
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 use base64::Engine as _;
-use grokhub_agent::mods_net::ModsNet;
-use grokhub_core::mods::cache::icon_path;
-use grokhub_core::mods::fetch::IMAGE_CAP;
+use nyx_agent::mods_net::ModsNet;
+use nyx_core::mods::cache::icon_path;
+use nyx_core::mods::fetch::IMAGE_CAP;
 
 use crate::capabilities;
 use crate::{off_main, ShellState};
@@ -144,7 +144,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "loadout-mods-art-{name}-{}-{}",
             std::process::id(),
-            grokhub_core::now_ms()
+            nyx_core::now_ms()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("temp dir");

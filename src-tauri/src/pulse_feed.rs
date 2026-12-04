@@ -7,7 +7,7 @@
 //! there is something new to write about. Every model call spends one of the
 //! day's calls, counted on the person's own day.
 //!
-//! The same clock runs the idea writer (`grokhub_core::pulse_ideas`) after a
+//! The same clock runs the idea writer (`nyx_core::pulse_ideas`) after a
 //! feed run, at most once every six hours: Muse-style ideas from the
 //! person's open journal questions, interest topics, recent chats and feed
 //! posts.
@@ -20,13 +20,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use grokhub_agent::harness as hx;
-use grokhub_agent::{CancelToken, ContentPart, InputItem, ModelClient, ResponsesRequest};
-use grokhub_core::http;
-use grokhub_core::pulse::{self as pc};
-use grokhub_core::pulse_ideas::{self as pi, IdeasState};
-use grokhub_core::pulse_sources::{self as ps, CacheEntry, Fetched, SourceReq};
-use grokhub_core::pulse_writer::{self as pw, TasteKind, WriterState};
+use nyx_agent::harness as hx;
+use nyx_agent::{CancelToken, ContentPart, InputItem, ModelClient, ResponsesRequest};
+use nyx_core::http;
+use nyx_core::pulse::{self as pc};
+use nyx_core::pulse_ideas::{self as pi, IdeasState};
+use nyx_core::pulse_sources::{self as ps, CacheEntry, Fetched, SourceReq};
+use nyx_core::pulse_writer::{self as pw, TasteKind, WriterState};
 
 /// Cached post images, named by `pc::image_cache_name`.
 pub const IMAGES_DIR: &str = "pulse-images";
@@ -248,7 +248,7 @@ pub fn with_ideas_state<T>(
 pub fn note_clock(config_dir: &Path, hour: u32, minute: u32, now_ms: u64) -> Result<(), String> {
     let offset = pw::utc_offset_min(hour, minute, now_ms);
     // The learning engine counts habits in the same local hours.
-    grokhub_core::learn::hub::set_utc_offset_min(offset);
+    nyx_core::learn::hub::set_utc_offset_min(offset);
     with_state(config_dir, |s| s.utc_offset_min = Some(offset))
 }
 
@@ -260,10 +260,10 @@ fn is_clean_chat_signal(text: &str) -> bool {
 /// (`learned`, `continue_learning`, `why_saved`, `category`), pruning any
 /// legacy noisy `Memory` / `Chats` topics and excluding `is_raw_chat_noise_node`.
 pub(crate) fn sync_memory_interests(config_dir: &Path, now_ms: u64) -> pc::PulseMemoryContext {
-    let store = grokhub_core::amr::AmrStore::at(config_dir.join("amr"));
+    let store = nyx_core::amr::AmrStore::at(config_dir.join("amr"));
     let memory = pc::PulseMemoryContext::from_store(&store, now_ms);
     let _ = crate::interests::update(config_dir, |profile| {
-        use grokhub_core::interests::InterestSource;
+        use nyx_core::interests::InterestSource;
         let before = profile.topics.len();
         profile.topics.retain(|t| {
             t.pinned
@@ -336,14 +336,14 @@ pub fn wake_debounced(config_dir: &Path, now_ms: u64) {
 /// The store lock is held only while the cards are read. Returns how many
 /// downloads it asked for.
 pub(crate) fn fill_images(config_dir: &Path, net: &dyn Net, now_ms: u64) -> usize {
-    if grokhub_core::offline::enabled() {
+    if nyx_core::offline::enabled() {
         return 0;
     }
     let Ok(mut cards) = crate::pulse::cards(config_dir) else {
         return 0;
     };
     cards.retain(|c| {
-        c.status != grokhub_core::UpdateStatus::Dismissed
+        c.status != nyx_core::UpdateStatus::Dismissed
             && now_ms.saturating_sub(c.created_at) <= FILL_WINDOW_MS
     });
     cards.sort_by_key(|c| std::cmp::Reverse(c.created_at));
@@ -355,7 +355,7 @@ pub(crate) fn fill_images(config_dir: &Path, net: &dyn Net, now_ms: u64) -> usiz
             break;
         }
         if !seen.insert(url.as_str())
-            || !grokhub_core::public_http_url(url)
+            || !nyx_core::public_http_url(url)
             || dir.join(pc::image_cache_name(url)).is_file()
         {
             continue;
@@ -471,9 +471,9 @@ fn played_games(config_dir: &Path, steam_root: Option<&Path>) -> Vec<String> {
     let Some(root) = steam_root else {
         return Vec::new();
     };
-    let games = grokhub_core::steam::read_library(root);
-    let prefs = grokhub_core::steam::load_prefs(config_dir);
-    grokhub_core::steam::played_names(&games, &prefs, 8)
+    let games = nyx_core::steam::read_library(root);
+    let prefs = nyx_core::steam::load_prefs(config_dir);
+    nyx_core::steam::played_names(&games, &prefs, 8)
 }
 
 /// One idea run behind its six-hour gate. With nothing personal to go on
@@ -490,7 +490,7 @@ pub fn run_ideas(
         config_dir,
         model,
         client,
-        grokhub_core::steam::detect_root().as_deref(),
+        nyx_core::steam::detect_root().as_deref(),
         now_ms,
     )
 }
@@ -512,7 +512,7 @@ pub(crate) fn run_ideas_with_steam(
         .unwrap_or_default();
     let memory = sync_memory_interests(config_dir, now_ms);
     let profile =
-        grokhub_core::interests::load(&config_dir.join(grokhub_core::interests::FILE_NAME));
+        nyx_core::interests::load(&config_dir.join(nyx_core::interests::FILE_NAME));
     let chats: Vec<String> = state(config_dir)
         .taste_events
         .into_iter()
@@ -523,7 +523,7 @@ pub(crate) fn run_ideas_with_steam(
     let posts = pw::recent_titles(&cards);
     let existing: Vec<String> = cards
         .iter()
-        .filter(|c| c.kind == grokhub_core::UpdateKind::Idea)
+        .filter(|c| c.kind == nyx_core::UpdateKind::Idea)
         .map(|c| c.title.clone())
         .collect();
     let games = played_games(config_dir, steam_root);
@@ -616,13 +616,13 @@ fn write_post(
     crate::interests::sync_periodic(config_dir, games, now_ms)?;
     let memory = sync_memory_interests(config_dir, now_ms);
     let profile =
-        grokhub_core::interests::load(&config_dir.join(grokhub_core::interests::FILE_NAME));
+        nyx_core::interests::load(&config_dir.join(nyx_core::interests::FILE_NAME));
     let cache_path = config_dir.join(ps::CACHE_FILE);
     let mut cache = ps::load_cache(&cache_path);
-    let taste_store = grokhub_core::card_taste::load(config_dir);
+    let taste_store = nyx_core::card_taste::load(config_dir);
     let reactions_store =
-        grokhub_core::reactions::load(&config_dir.join(grokhub_core::reactions::FILE_NAME));
-    let signals = grokhub_core::card_taste::PulseSignals::from_stores(
+        nyx_core::reactions::load(&config_dir.join(nyx_core::reactions::FILE_NAME));
+    let signals = nyx_core::card_taste::PulseSignals::from_stores(
         &profile,
         &taste_store,
         &cache.source_bias,
@@ -639,7 +639,7 @@ fn write_post(
             reqs.push(req);
         }
     }
-    let probes = profile.probe_queries(grokhub_core::interests::PROBE_MAX);
+    let probes = profile.probe_queries(nyx_core::interests::PROBE_MAX);
     if !probes.is_empty() {
         for req in ps::related_requests(&settings, &probes, now_ms) {
             if !reqs.iter().any(|existing| existing.url == req.url) {
@@ -684,7 +684,7 @@ fn write_post(
     if picks.is_empty() {
         ps::save_cache(&cache_path, &cache)?;
         return Ok(Outcome::Nothing(
-            grokhub_core::update_feed::HONEST_EMPTY.into(),
+            nyx_core::update_feed::HONEST_EMPTY.into(),
         ));
     }
     let mut taste = taste_summary(config_dir, model, client, state, &mut cache, day, now_ms);
@@ -758,7 +758,7 @@ type PageRead = (String, Vec<String>);
 /// Read the top [`pw::PAGE_READS`] items' own pages and discussion comments
 /// before writing, so the writer has full article text and community context.
 fn read_pages(net: &dyn Net, research: &mut [pw::Research]) -> Vec<PageRead> {
-    if grokhub_core::offline::enabled() {
+    if nyx_core::offline::enabled() {
         return Vec::new();
     }
     let mut read = Vec::new();
@@ -828,7 +828,7 @@ fn cache_gallery(
         .find(|(url, _)| ps::canonical_url(url) == ps::canonical_url(page_url))
     {
         Some((_, gallery)) => wanted.extend(gallery.iter().cloned()),
-        None if grokhub_core::offline::enabled() => {}
+        None if nyx_core::offline::enabled() => {}
         None => {
             if let Ok(html) = net.page(page_url) {
                 wanted.extend(pc::gallery_images(&html, page_url));
@@ -884,7 +884,7 @@ pub(crate) fn ask_as(
         client,
         model,
         conversation_id,
-        grokhub_core::BACKGROUND_EFFORT,
+        nyx_core::BACKGROUND_EFFORT,
         messages,
     )
 }
@@ -951,7 +951,7 @@ fn tick(
     if !crate::capabilities::current().pulse {
         return;
     }
-    let now = grokhub_core::now_ms();
+    let now = nyx_core::now_ms();
     if now.saturating_sub(LAST_PRUNE_MS.load(Ordering::Relaxed)) >= PRUNE_EVERY_MS {
         LAST_PRUNE_MS.store(now, Ordering::Relaxed);
         prune_images(config_dir, now);
@@ -968,7 +968,7 @@ fn tick(
     if RUNNING.swap(true, Ordering::SeqCst) {
         return;
     }
-    let games = played_games(config_dir, grokhub_core::steam::detect_root().as_deref());
+    let games = played_games(config_dir, nyx_core::steam::detect_root().as_deref());
     let _ = run_once_with_games(
         config_dir,
         &model,
@@ -990,7 +990,7 @@ fn quiet_now(config_dir: &Path, state: &WriterState, now_ms: u64) -> bool {
         return false;
     }
     state.utc_offset_min.is_some_and(|offset| {
-        grokhub_core::quiet_hours_active(
+        nyx_core::quiet_hours_active(
             &pw::local_hm(now_ms, offset),
             &behavior.quiet_start,
             &behavior.quiet_end,
@@ -1000,7 +1000,7 @@ fn quiet_now(config_dir: &Path, state: &WriterState, now_ms: u64) -> bool {
 
 /// The live network, or the loopback mock when [`NET_ENV`] names one.
 pub(crate) fn net() -> Box<dyn Net> {
-    match grokhub_core::brand::env_var_compat("NYX_SHELL_PULSE_NET", NET_ENV)
+    match nyx_core::brand::env_var_compat("NYX_SHELL_PULSE_NET", NET_ENV)
         .and_then(|raw| LoopbackNet::new(&raw))
     {
         Some(mock) => Box::new(mock),
@@ -1118,17 +1118,17 @@ impl LiveNet {
     ) -> Result<Got, FetchErr> {
         let mut url = url.to_string();
         for hop in 0..=REDIRECTS_MAX {
-            if !grokhub_core::public_http_url(&url) {
+            if !nyx_core::public_http_url(&url) {
                 return Err(FetchErr::Gone("not a public address".into()));
             }
             hx::guard_quiet(
-                &grokhub_agent::perm::config_dir(),
+                &nyx_agent::perm::config_dir(),
                 &hx::EgressReq::new(&url, data),
             )
             .map_err(FetchErr::Later)?;
             let mut call = Self::agent()
                 .get(&url)
-                .header("user-agent", grokhub_agent::USER_AGENT)
+                .header("user-agent", nyx_agent::USER_AGENT)
                 .header("accept", accept);
             if hop == 0 {
                 if let Some(entry) = have {
@@ -1227,7 +1227,7 @@ impl Net for LiveNet {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use grokhub_agent::{ClientError, StreamEvent, TurnOutput};
+    use nyx_agent::{ClientError, StreamEvent, TurnOutput};
     use std::sync::Mutex as StdMutex;
 
     const NOW: u64 = 1_800_000_000_000;
@@ -1255,7 +1255,7 @@ mod tests {
             _sink: &mut dyn FnMut(StreamEvent),
         ) -> Result<TurnOutput, ClientError> {
             assert!(req.tools.is_empty() && !req.hosted_search);
-            let text: String = req.input.iter().map(grokhub_agent::message_text).collect();
+            let text: String = req.input.iter().map(nyx_agent::message_text).collect();
             self.seen.lock().unwrap().push(text);
             let reply = self
                 .replies
@@ -1325,26 +1325,26 @@ mod tests {
 
     struct Dirs {
         config: PathBuf,
-        _guard: grokhub_agent::perm::ConfigGuard,
+        _guard: nyx_agent::perm::ConfigGuard,
     }
 
     fn dirs(name: &str) -> Dirs {
         let config = std::env::temp_dir().join(format!(
             "grokhub-shell-feed-{name}-{}-{}",
             std::process::id(),
-            grokhub_core::now_ms()
+            nyx_core::now_ms()
         ));
         let _ = std::fs::remove_dir_all(&config);
         std::fs::create_dir_all(&config).expect("cfg");
-        let guard = grokhub_agent::perm::ConfigGuard::set(&config);
-        let mut profile = grokhub_core::interests::InterestProfile::default();
+        let guard = nyx_agent::perm::ConfigGuard::set(&config);
+        let mut profile = nyx_core::interests::InterestProfile::default();
         profile.add(
             "rust",
-            grokhub_core::interests::InterestSource::Explicit,
+            nyx_core::interests::InterestSource::Explicit,
             NOW,
         );
         std::fs::write(
-            config.join(grokhub_core::interests::FILE_NAME),
+            config.join(nyx_core::interests::FILE_NAME),
             serde_json::to_string(&profile).expect("json"),
         )
         .expect("interests");
@@ -1429,7 +1429,7 @@ mod tests {
         assert_eq!(
             run_once(&d.config, "grok-test", &again, &FakeNet, NOW + 3_600_000),
             Ok(Outcome::Nothing(
-                grokhub_core::update_feed::HONEST_EMPTY.into()
+                nyx_core::update_feed::HONEST_EMPTY.into()
             ))
         );
         assert!(again.seen.lock().unwrap().is_empty(), "no model call");
@@ -1458,7 +1458,7 @@ mod tests {
         assert_eq!(
             run_once(&d.config, "grok-test", &again, &FakeNet, NOW + 3_600_000),
             Ok(Outcome::Nothing(
-                grokhub_core::update_feed::HONEST_EMPTY.into()
+                nyx_core::update_feed::HONEST_EMPTY.into()
             ))
         );
         assert!(again.seen.lock().unwrap().is_empty(), "no model call");
@@ -1518,7 +1518,7 @@ mod tests {
     #[test]
     fn the_first_run_seeds_interests_from_memory() {
         let d = dirs("seed");
-        std::fs::remove_file(d.config.join(grokhub_core::interests::FILE_NAME)).expect("rm");
+        std::fs::remove_file(d.config.join(nyx_core::interests::FILE_NAME)).expect("rm");
         std::fs::create_dir_all(d.config.join("memory")).expect("memory");
         std::fs::write(d.config.join("memory").join("USER.md"), "Interests: Rust\n").expect("user");
         let client = Script::new(&[POST]);
@@ -1527,7 +1527,7 @@ mod tests {
             Ok(Outcome::Posted(_))
         ));
         let profile =
-            grokhub_core::interests::load(&d.config.join(grokhub_core::interests::FILE_NAME));
+            nyx_core::interests::load(&d.config.join(nyx_core::interests::FILE_NAME));
         assert!(profile.seeded);
         assert_eq!(profile.search_topics(), vec!["Rust".to_string()]);
         // Removed topics never come back: the seed runs once.
@@ -1683,7 +1683,7 @@ mod tests {
             vec!["https://four.example/hero.jpg".to_string()]
         );
         assert_eq!(
-            grokhub_core::card_report::report_more(card).as_deref(),
+            nyx_core::card_report::report_more(card).as_deref(),
             Some("- The article explains the whole story.\n\n200 points, 20 comments on Hacker News. · By Ada · Published Jan 15, 2027")
         );
     }
@@ -1714,7 +1714,7 @@ mod tests {
         // Its page was read only for the gallery, after writing, so its
         // author never became a fact.
         assert_eq!(
-            grokhub_core::card_report::report_more(card).as_deref(),
+            nyx_core::card_report::report_more(card).as_deref(),
             Some("- The article explains the whole story.\n\nScore 900 on r/rust · Published Jan 15, 2027")
         );
     }
@@ -1755,7 +1755,7 @@ mod tests {
         let reply = citing("https://four.example/rust");
         let client = Script::new(&[&reply]);
         let net = PageLog::default();
-        let _off = grokhub_core::offline::force_for_thread(true);
+        let _off = nyx_core::offline::force_for_thread(true);
         run_once(&d.config, "grok-test", &client, &net, NOW).expect("run");
         assert_eq!(*net.pages.lock().unwrap(), Vec::<String>::new());
     }
@@ -1800,7 +1800,7 @@ mod tests {
     #[test]
     fn no_interests_means_no_fetch_and_no_model_call() {
         let d = dirs("empty");
-        std::fs::remove_file(d.config.join(grokhub_core::interests::FILE_NAME)).expect("rm");
+        std::fs::remove_file(d.config.join(nyx_core::interests::FILE_NAME)).expect("rm");
         let client = Script::new(&[]);
         assert_eq!(
             run_once(&d.config, "grok-test", &client, &FakeNet, NOW),
@@ -1878,7 +1878,7 @@ mod tests {
     #[test]
     fn an_idea_run_with_nothing_personal_makes_no_call_and_keeps_the_gate_open() {
         let d = dirs("ideas-empty");
-        std::fs::remove_file(d.config.join(grokhub_core::interests::FILE_NAME)).expect("rm");
+        std::fs::remove_file(d.config.join(nyx_core::interests::FILE_NAME)).expect("rm");
         let client = Script::new(&[]);
         assert_eq!(
             run_ideas_with_steam(&d.config, "grok-test", &client, None, NOW),
@@ -2059,7 +2059,7 @@ mod tests {
             .open(&stray)
             .and_then(|f| f.set_modified(two_hours_ago))
             .expect("mtime");
-        let now = grokhub_core::now_ms();
+        let now = nyx_core::now_ms();
 
         assert!(!d.config.join("updates.json").exists());
         assert_eq!(prune_images(&d.config, now), 0);
@@ -2161,15 +2161,15 @@ mod tests {
     const CAPSULE_620: &str = "https://cdn.akamai.steamstatic.com/steam/apps/620/header.jpg";
 
     /// A release radar post for `app_id`, posted at `at`.
-    fn capsule_card(app_id: u32, at: u64) -> grokhub_core::UpdateCard {
-        let reminder = grokhub_core::release_radar::Reminder {
+    fn capsule_card(app_id: u32, at: u64) -> nyx_core::UpdateCard {
+        let reminder = nyx_core::release_radar::Reminder {
             name: format!("Game {app_id}"),
             date_ms: at,
         };
-        grokhub_core::release_radar::out_today_card(app_id, &reminder, at)
+        nyx_core::release_radar::out_today_card(app_id, &reminder, at)
     }
 
-    fn store(config: &Path, cards: &[grokhub_core::UpdateCard]) {
+    fn store(config: &Path, cards: &[nyx_core::UpdateCard]) {
         std::fs::write(
             config.join("updates.json"),
             serde_json::to_string(cards).expect("json"),
@@ -2337,7 +2337,7 @@ mod tests {
         ];
         let old = capsule_card(2, NOW - FILL_WINDOW_MS - 1);
         let mut dismissed = capsule_card(3, NOW - 60_000);
-        dismissed.status = grokhub_core::UpdateStatus::Dismissed;
+        dismissed.status = nyx_core::UpdateStatus::Dismissed;
         store(&d.config, &[printer, old, dismissed]);
         let net = Images::default();
         assert_eq!(fill_images(&d.config, &net, NOW), 0);
@@ -2351,7 +2351,7 @@ mod tests {
         store(&d.config, &[capsule_card(620, NOW - 3_600_000)]);
         let net = Images::default();
         {
-            let _off = grokhub_core::offline::force_for_thread(true);
+            let _off = nyx_core::offline::force_for_thread(true);
             assert_eq!(fill_images(&d.config, &net, NOW), 0);
         }
         assert_eq!(net.asked(), Vec::<String>::new());
@@ -2380,7 +2380,7 @@ mod tests {
                 .and_then(|f| f.set_modified(two_hours_ago))
                 .expect("mtime");
         }
-        assert_eq!(prune_images(&d.config, grokhub_core::now_ms()), 1);
+        assert_eq!(prune_images(&d.config, nyx_core::now_ms()), 1);
         assert!(named.is_file());
         assert!(!stray.exists());
     }
@@ -2430,35 +2430,35 @@ mod tests {
     #[test]
     fn note_chat_in_promotes_repeated_topics_and_probes_run() {
         let d = dirs("chat-promote-probes");
-        let mut profile = grokhub_core::interests::InterestProfile {
+        let mut profile = nyx_core::interests::InterestProfile {
             seeded: true,
             last_sync_ms: NOW,
             ..Default::default()
         };
         profile.add(
             "Rust",
-            grokhub_core::interests::InterestSource::Explicit,
+            nyx_core::interests::InterestSource::Explicit,
             NOW,
         );
         profile
             .graph
             .edges
-            .push(grokhub_core::interests::InterestEdge {
+            .push(nyx_core::interests::InterestEdge {
                 from: "Rust".into(),
                 to: "async closures".into(),
-                kind: grokhub_core::interests::EdgeKind::Related,
-                weight: grokhub_core::interests::EDGE_WEIGHT_PROBE,
+                kind: nyx_core::interests::EdgeKind::Related,
+                weight: nyx_core::interests::EDGE_WEIGHT_PROBE,
                 chat_ids: vec!["seed-1".into(), "seed-2".into()],
                 closed: false,
                 last_seen_ms: NOW,
             });
-        grokhub_core::interests::save(&d.config.join(grokhub_core::interests::FILE_NAME), &profile)
+        nyx_core::interests::save(&d.config.join(nyx_core::interests::FILE_NAME), &profile)
             .expect("interests");
 
         note_chat_in(&d.config, "chat-1", "Home espresso", NOW);
         note_chat_in(&d.config, "chat-2", "Home espresso", NOW + 1);
         let promoted =
-            grokhub_core::interests::load(&d.config.join(grokhub_core::interests::FILE_NAME));
+            nyx_core::interests::load(&d.config.join(nyx_core::interests::FILE_NAME));
         assert!(
             promoted.find("Home espresso").is_some(),
             "repeated chats promote into interests.json"
@@ -2544,8 +2544,8 @@ mod tests {
 
     #[test]
     fn noisy_chats_are_blocked_while_contextual_cards_seed_from_memory_and_ideas() {
-        use grokhub_core::amr::{remember_context, AmrStore, ContextCard, NodeType};
-        use grokhub_core::interests::{self, InterestProfile, InterestSource};
+        use nyx_core::amr::{remember_context, AmrStore, ContextCard, NodeType};
+        use nyx_core::interests::{self, InterestProfile, InterestSource};
 
         let d = dirs("contextual-memory-pulse");
         // Seed legacy polluted From-memory / From-chats topics in interests.json.

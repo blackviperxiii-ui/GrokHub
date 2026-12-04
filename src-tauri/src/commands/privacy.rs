@@ -73,7 +73,7 @@ pub(crate) fn with_defaults(
 #[tauri::command]
 pub(crate) async fn get_privacy(state: State<'_, ShellState>) -> Result<privacy::Page, String> {
     let dir = state.config_dir.clone();
-    off_main(move || privacy::page(&dir, privacy::keyring(&dir), grokhub_core::now_ms())).await
+    off_main(move || privacy::page(&dir, privacy::keyring(&dir), nyx_core::now_ms())).await
 }
 
 #[tauri::command]
@@ -87,7 +87,7 @@ pub(crate) async fn set_offline_only(
         Ok(privacy::page(
             &dir,
             privacy::keyring(&dir),
-            grokhub_core::now_ms(),
+            nyx_core::now_ms(),
         ))
     })
     .await?
@@ -151,7 +151,7 @@ pub(crate) async fn get_error_reports(
 pub(crate) async fn get_error_report(
     state: State<'_, ShellState>,
     id: String,
-) -> Result<grokhub_core::ErrorReport, String> {
+) -> Result<nyx_core::ErrorReport, String> {
     let dir = state.config_dir.clone();
     off_main(move || error_reports::get(&dir, &id)).await?
 }
@@ -162,7 +162,7 @@ pub(crate) fn report_error(
     category: String,
     message: String,
     stack: String,
-) -> Result<grokhub_core::ErrorReport, String> {
+) -> Result<nyx_core::ErrorReport, String> {
     error_reports::report(&state.config_dir, &category, &message, &stack)
 }
 
@@ -214,7 +214,7 @@ pub(crate) async fn change_files_folder(app: AppHandle) -> Result<privacy::Page,
             Ok(privacy::page(
                 &dir,
                 privacy::keyring(&dir),
-                grokhub_core::now_ms(),
+                nyx_core::now_ms(),
             ))
         })
         .await?
@@ -236,10 +236,10 @@ pub(crate) async fn export_chat(
     format: Option<String>,
 ) -> Result<export::Saved, String> {
     capabilities::needs(cfg!(desktop), "Saving a chat")?;
-    let format = grokhub_core::ChatExport::parse(format.as_deref().unwrap_or(""))
-        .ok_or(grokhub_core::EXPORT_FORMATS_HINT)?;
+    let format = nyx_core::ChatExport::parse(format.as_deref().unwrap_or(""))
+        .ok_or(nyx_core::EXPORT_FORMATS_HINT)?;
     let dir = state.config_dir.clone();
-    let now = grokhub_core::now_ms();
+    let now = nyx_core::now_ms();
     let offset = clock.at(now).utc_offset_min();
     let path =
         off_main(move || export::export_to_chats_as(&dir, &id, now, offset, format)).await??;
@@ -263,6 +263,6 @@ pub(crate) fn get_background(state: State<'_, ShellState>) -> Result<background:
     Ok(background::page(
         &list,
         &current(&state).behavior,
-        grokhub_core::now_ms(),
+        nyx_core::now_ms(),
     ))
 }

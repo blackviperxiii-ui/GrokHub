@@ -1,11 +1,11 @@
 //! Settings → General → Your browser: the agent may work in a browser the
 //! user already runs, signed in, but only on the sites they allow. The
-//! attach and its checks live in `grokhub_agent::mcp::BrowserAttach`; this
+//! attach and its checks live in `nyx_agent::mcp::BrowserAttach`; this
 //! is the page's side.
 
 use std::path::Path;
 
-use grokhub_agent::mcp::{loopback_endpoint, BrowserAttach};
+use nyx_agent::mcp::{loopback_endpoint, BrowserAttach};
 use serde::Serialize;
 
 /// The endpoint a Chromium browser serves with `--remote-debugging-port=9222`.

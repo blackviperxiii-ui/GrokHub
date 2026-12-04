@@ -4,7 +4,7 @@
 //! here a job runs only on Run now. The page says who fires jobs, the next one
 //! due, when each last ran, and the quiet hours saved in Behavior.
 
-use grokhub_core::Automation;
+use nyx_core::Automation;
 use serde::Serialize;
 
 use crate::settings::Behavior;
@@ -66,7 +66,7 @@ pub fn last_text(last_ms: Option<u64>, now_ms: u64) -> String {
 fn runner() -> String {
     format!(
         "{} runs automations on their schedule while it is open or in the tray.",
-        grokhub_core::brand::product_name()
+        nyx_core::brand::product_name()
     )
 }
 
@@ -101,7 +101,7 @@ pub fn page(list: &[Automation], behavior: &Behavior, now_ms: u64) -> Page {
                     (true, None) => "Not scheduled".into(),
                 },
                 last: last_text(a.last_run, now_ms),
-                health: grokhub_core::automation_health_line(a),
+                health: nyx_core::automation_health_line(a),
             })
             .collect(),
     }
@@ -197,7 +197,7 @@ mod tests {
             got.runner,
             format!(
                 "{} runs automations on their schedule while it is open or in the tray.",
-                grokhub_core::brand::product_name()
+                nyx_core::brand::product_name()
             )
         );
     }

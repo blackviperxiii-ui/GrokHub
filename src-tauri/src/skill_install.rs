@@ -1,4 +1,4 @@
-//! Deep-link handling for `loadout://skill/install?identifier=`.
+//! Deep-link handling for `nyx://skill/install?identifier=` (and legacy `loadout://`).
 //!
 //! Second-instance argv and cold-start args are parsed here; a confirm offer
 //! is emitted to the UI. Install itself waits for the user's approval.
@@ -12,19 +12,19 @@ use crate::ShellState;
 
 pub const OFFER_EVENT: &str = "skill-install://offer";
 
-static PENDING: Mutex<Option<grokhub_core::SkillInstallPreview>> = Mutex::new(None);
+static PENDING: Mutex<Option<nyx_core::SkillInstallPreview>> = Mutex::new(None);
 
-/// Walk argv for a `loadout://skill/install` URL (browser / OS scheme hand-off).
+/// Walk argv for a `nyx://skill/install` (or legacy `loadout://`) URL (browser / OS scheme hand-off).
 pub fn find_install_url(args: &[String]) -> Option<String> {
     args.iter()
-        .find(|a| grokhub_core::is_skill_install_url(a))
+        .find(|a| nyx_core::is_skill_install_url(a))
         .cloned()
 }
 
 /// Parse the URL, build a preview, store it, and tell the window.
 pub fn offer_from_url(app: &AppHandle, url: &str) -> Result<(), String> {
     let state = app.state::<ShellState>();
-    let identifier = grokhub_core::parse_skill_install_url(url)?;
+    let identifier = nyx_core::parse_skill_install_url(url)?;
     let preview = crate::skills::preview_install(&state.config_dir, &identifier)?;
     set_pending(Some(preview.clone()));
     let _ = app.emit(OFFER_EVENT, &preview);
@@ -33,15 +33,15 @@ pub fn offer_from_url(app: &AppHandle, url: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub fn set_pending(preview: Option<grokhub_core::SkillInstallPreview>) {
+pub fn set_pending(preview: Option<nyx_core::SkillInstallPreview>) {
     *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = preview;
 }
 
-pub fn take_pending() -> Option<grokhub_core::SkillInstallPreview> {
+pub fn take_pending() -> Option<nyx_core::SkillInstallPreview> {
     PENDING.lock().unwrap_or_else(|e| e.into_inner()).take()
 }
 
-pub fn peek_pending() -> Option<grokhub_core::SkillInstallPreview> {
+pub fn peek_pending() -> Option<nyx_core::SkillInstallPreview> {
     PENDING.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
@@ -66,7 +66,7 @@ pub fn setup_from_env(app: &AppHandle) {
 /// Destination folder shown in tests / UI copy helpers.
 #[allow(dead_code)]
 pub fn skills_dir(config_dir: &Path) -> std::path::PathBuf {
-    grokhub_core::skills_install_dir(config_dir)
+    nyx_core::skills_install_dir(config_dir)
 }
 
 #[cfg(test)]
@@ -74,13 +74,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn finds_loadout_url_among_argv() {
-        let args = vec![
+    fn finds_nyx_and_legacy_loadout_url_among_argv() {
+        let nyx_args = vec![
+            "--tray".into(),
+            "nyx://skill/install?identifier=library/weekly-meal-plan".into(),
+        ];
+        assert_eq!(
+            find_install_url(&nyx_args).as_deref(),
+            Some("nyx://skill/install?identifier=library/weekly-meal-plan")
+        );
+        let legacy_args = vec![
             "--tray".into(),
             "loadout://skill/install?identifier=library/weekly-meal-plan".into(),
         ];
         assert_eq!(
-            find_install_url(&args).as_deref(),
+            find_install_url(&legacy_args).as_deref(),
             Some("loadout://skill/install?identifier=library/weekly-meal-plan")
         );
         assert!(find_install_url(&["--autostart".into()]).is_none());

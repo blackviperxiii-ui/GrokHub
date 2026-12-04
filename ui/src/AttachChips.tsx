@@ -14,7 +14,7 @@ import {
 import { PRODUCT_NAME } from "./brand";
 import { inShell } from "./transport";
 
-/** The cabin's limit (`grokhub_core::attach::PENDING_ATTACH_MAX`). */
+/** The cabin's limit (`nyx_core::attach::PENDING_ATTACH_MAX`). */
 export const ATTACH_MAX = 10;
 /** The biggest file the desktop takes (`IMAGE_FILE_CAP`), checked before reading. */
 export const ATTACH_BYTES_MAX = 8 * 1024 * 1024;

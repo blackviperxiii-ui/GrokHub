@@ -7,8 +7,8 @@
 
 use std::path::{Path, PathBuf};
 
-use grokhub_core::screenshot_offer::pictures_dir;
-use grokhub_core::{
+use nyx_core::screenshot_offer::pictures_dir;
+use nyx_core::{
     dismiss_screenshot_offer, newest_in_watch_dirs, tick_screenshot_offer, watch_dirs,
     ScreenshotExplainSettings, ScreenshotOfferLedger, CHIP_LABEL, DISMISS_LABEL, EXPLAIN_PROMPT,
 };
@@ -67,7 +67,7 @@ fn save_ledger(config_dir: &Path, ledger: &ScreenshotOfferLedger) -> Result<(), 
 
 /// The switch as the cabin saved it. Absent or unreadable is off.
 pub fn enabled(config_dir: &Path) -> bool {
-    grokhub_core::app_json::read(config_dir)
+    nyx_core::app_json::read(config_dir)
         .ok()
         .and_then(|m| m.get(SETTING_KEY).cloned())
         .and_then(|v| serde_json::from_value::<ScreenshotExplainSettings>(v).ok())
@@ -93,7 +93,7 @@ fn offer_view(ledger: &ScreenshotOfferLedger, now_ms: u64) -> Option<Offer> {
 pub fn set_enabled(config_dir: &Path, on: bool, now_ms: u64) -> Result<View, String> {
     let value = serde_json::to_value(ScreenshotExplainSettings { enabled: on })
         .map_err(|e| e.to_string())?;
-    grokhub_core::app_json::patch(config_dir, &[(SETTING_KEY, value)])?;
+    nyx_core::app_json::patch(config_dir, &[(SETTING_KEY, value)])?;
     let mut ledger = load_ledger(config_dir);
     if !on && ledger.pending.is_some() {
         dismiss_screenshot_offer(&mut ledger);
@@ -142,7 +142,7 @@ pub fn check(config_dir: &Path, dirs: &[PathBuf], now_ms: u64) -> View {
 
 /// The folders the cabin watches on this computer.
 pub fn this_pc_dirs() -> Vec<PathBuf> {
-    let Some(home) = grokhub_core::user_home() else {
+    let Some(home) = nyx_core::user_home() else {
         return Vec::new();
     };
     let os = if cfg!(windows) {

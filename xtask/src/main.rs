@@ -188,26 +188,26 @@ fn check_reference_text(text: &str, version: &str) -> Result<(), String> {
 }
 
 const LOCK_PACKAGES: [&str; 7] = [
-    "grokhub-agent",
-    "grokhub-code",
-    "grokhub-core",
-    "grokhub-desktop",
-    "grokhub-fps-probe",
-    "grokhub-hub",
-    "grokhub-proto",
+    "nyx-agent",
+    "nyx-code",
+    "nyx-core",
+    "nyx-desktop",
+    "nyx-fps-probe",
+    "nyx-hub",
+    "nyx-proto",
 ];
 
 /// The Tauri shell (`src-tauri/`) is its own Cargo workspace, so its lockfile
 /// holds its own copies of the grokhub-* crates it builds on, plus the shell.
 const SHELL_LOCK_PACKAGES: [&str; 8] = [
-    "grokhub-agent",
-    "grokhub-code",
-    "grokhub-core",
-    "grokhub-desktop",
-    "grokhub-fps-probe",
-    "grokhub-hub",
-    "grokhub-proto",
-    "grokhub-shell",
+    "nyx-agent",
+    "nyx-code",
+    "nyx-core",
+    "nyx-desktop",
+    "nyx-fps-probe",
+    "nyx-hub",
+    "nyx-proto",
+    "nyx-shell",
 ];
 
 /// The shell's own version copies: its crate and the bundle version Tauri
@@ -216,7 +216,7 @@ const SHELL_TOML: &str = "src-tauri/Cargo.toml";
 const SHELL_CONF: &str = "src-tauri/tauri.conf.json";
 
 fn shell_toml_line(version: &str) -> String {
-    format!("[package]\nname = \"grokhub-shell\"\nversion = \"{version}\"\n")
+    format!("[package]\nname = \"nyx-shell\"\nversion = \"{version}\"\n")
 }
 
 fn shell_conf_line(version: &str) -> String {
@@ -473,7 +473,7 @@ fn changelog_text(
 /// uploads them.
 fn shell_artifacts(v: &str) -> String {
     format!(
-        "- Shell (Tauri): `grokhub-shell-v{v}-linux-amd64.deb`, `grokhub-shell-v{v}-linux-amd64.AppImage`, `GrokHub-Shell-Setup-{v}.exe` and `grokhub-shell-v{v}-macos-arm64.dmg`.\n"
+        "- Shell (Tauri): `nyx-agent-v{v}-linux-amd64.deb`, `nyx-agent-v{v}-linux-amd64.AppImage`, `Nyx-Agent-Setup-{v}.exe` and `nyx-agent-v{v}-macos-arm64.dmg`.\n"
     )
 }
 
@@ -582,9 +582,9 @@ mod tests {
     fn sample_reference(version: &str) -> String {
         format!(
             "**v{version}** — notes\n\
-             | Linux | `grokhub-shell-v*-linux-amd64.AppImage` | **v{version}** |\n\
-             | Windows | `GrokHub-Shell-Setup-*.exe` | **v{version}** |\n\
-             grokhub-shell --version # grokhub-shell X.Y.Z\n"
+             | Linux | `nyx-agent-v*-linux-amd64.AppImage` | **v{version}** |\n\
+             | Windows | `Nyx-Agent-Setup-*.exe` | **v{version}** |\n\
+             nyx-agent --version # nyx-agent X.Y.Z\n"
         )
     }
 
@@ -718,10 +718,10 @@ mod tests {
         bump_check(&fx.0).unwrap();
     }
 
-    /// Every grokhub-* package in the real lockfiles is one the bump rewrites,
+    /// Every nyx-* package in the real lockfiles is one the bump rewrites,
     /// so a new path dependency can't keep the old version and break --locked.
     #[test]
-    fn lock_lists_cover_every_grokhub_package_in_the_real_locks() {
+    fn lock_lists_cover_every_nyx_package_in_the_real_locks() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         for (rel, packages) in LOCKS {
             let lock = fs::read_to_string(root.join(rel))
@@ -731,7 +731,7 @@ mod tests {
                 .lines()
                 .filter_map(|l| l.strip_prefix("name = \""))
                 .filter_map(|l| l.strip_suffix('"'))
-                .filter(|name| name.starts_with("grokhub-"))
+                .filter(|name| name.starts_with("nyx-"))
                 .collect();
             found.sort_unstable();
             found.dedup();
@@ -744,11 +744,11 @@ mod tests {
         let fx = Fixture::new();
         fx.put(
             "src-tauri/Cargo.lock",
-            "[[package]]\nname = \"grokhub-agent\"\nversion = \"3.0.1\"\n",
+            "[[package]]\nname = \"nyx-agent\"\nversion = \"3.0.1\"\n",
         );
         assert_eq!(
             bump_check(&fx.0).unwrap_err(),
-            "src-tauri/Cargo.lock package grokhub-agent is not version 3.0.2"
+            "src-tauri/Cargo.lock package nyx-agent is not version 3.0.2"
         );
     }
 
@@ -833,18 +833,18 @@ mod tests {
         assert!(!fx.get("Cargo.lock").contains(OLD));
         assert_eq!(
             fx.get("src-tauri/Cargo.lock"),
-            "[[package]]\nname = \"grokhub-agent\"\nversion = \"3.1.0\"\n\n\
-             [[package]]\nname = \"grokhub-code\"\nversion = \"3.1.0\"\n\n\
-             [[package]]\nname = \"grokhub-core\"\nversion = \"3.1.0\"\n\n\
-             [[package]]\nname = \"grokhub-desktop\"\nversion = \"3.1.0\"\n\n\
-             [[package]]\nname = \"grokhub-fps-probe\"\nversion = \"3.1.0\"\n\n\
-             [[package]]\nname = \"grokhub-hub\"\nversion = \"3.1.0\"\n\n\
-             [[package]]\nname = \"grokhub-proto\"\nversion = \"3.1.0\"\n\n\
-             [[package]]\nname = \"grokhub-shell\"\nversion = \"3.1.0\"\n\n"
+            "[[package]]\nname = \"nyx-agent\"\nversion = \"3.1.0\"\n\n\
+             [[package]]\nname = \"nyx-code\"\nversion = \"3.1.0\"\n\n\
+             [[package]]\nname = \"nyx-core\"\nversion = \"3.1.0\"\n\n\
+             [[package]]\nname = \"nyx-desktop\"\nversion = \"3.1.0\"\n\n\
+             [[package]]\nname = \"nyx-fps-probe\"\nversion = \"3.1.0\"\n\n\
+             [[package]]\nname = \"nyx-hub\"\nversion = \"3.1.0\"\n\n\
+             [[package]]\nname = \"nyx-proto\"\nversion = \"3.1.0\"\n\n\
+             [[package]]\nname = \"nyx-shell\"\nversion = \"3.1.0\"\n\n"
         );
         assert_eq!(
             fx.get("src-tauri/Cargo.toml"),
-            "[package]\nname = \"grokhub-shell\"\nversion = \"3.1.0\"\nedition = \"2021\"\n"
+            "[package]\nname = \"nyx-shell\"\nversion = \"3.1.0\"\nedition = \"2021\"\n"
         );
         assert_eq!(
             fx.get("src-tauri/tauri.conf.json"),
@@ -869,9 +869,9 @@ mod tests {
         assert!(log.contains("## 3.0.2 — 2026-01-01"));
         assert!(log.contains(
             "- Plain line.\n\n\
-             - Shell (Tauri): `grokhub-shell-v3.1.0-linux-amd64.deb`, \
-             `grokhub-shell-v3.1.0-linux-amd64.AppImage`, `GrokHub-Shell-Setup-3.1.0.exe` \
-             and `grokhub-shell-v3.1.0-macos-arm64.dmg`.\n\
+             - Shell (Tauri): `nyx-agent-v3.1.0-linux-amd64.deb`, \
+             `nyx-agent-v3.1.0-linux-amd64.AppImage`, `Nyx-Agent-Setup-3.1.0.exe` \
+             and `nyx-agent-v3.1.0-macos-arm64.dmg`.\n\
              - Arch: the AUR recipe at `pkgver=3.1.0`.\n"
         ));
         for retired in ["grokhub-linux-v", "GrokHub-Setup-", "grokhub-windows-v"] {

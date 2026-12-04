@@ -5,12 +5,12 @@
 
 use std::path::Path;
 
-use grokhub_agent::harness::UndoAsk;
-use grokhub_agent::routine_consent::{self, Standing};
-use grokhub_agent::routine_fix;
-use grokhub_agent::routine_log;
-use grokhub_agent::routine_triggers::{self, Start};
-use grokhub_core::routine::{Routine, Trigger};
+use nyx_agent::harness::UndoAsk;
+use nyx_agent::routine_consent::{self, Standing};
+use nyx_agent::routine_fix;
+use nyx_agent::routine_log;
+use nyx_agent::routine_triggers::{self, Start};
+use nyx_core::routine::{Routine, Trigger};
 use serde::Serialize;
 use serde_json::Map;
 
@@ -190,7 +190,7 @@ fn find(config_dir: &Path, name: &str) -> Result<(std::path::PathBuf, Routine), 
 /// then isn't allowed, since they haven't seen its new steps.
 pub fn allow(config_dir: &Path, name: &str, hash: &str) -> Result<(), String> {
     let (_, r) = find(config_dir, name)?;
-    routine_consent::grant_seen(config_dir, &r, hash, grokhub_core::now_ms())
+    routine_consent::grant_seen(config_dir, &r, hash, nyx_core::now_ms())
 }
 
 pub fn revoke(config_dir: &Path, name: &str) -> Result<(), String> {
@@ -199,7 +199,7 @@ pub fn revoke(config_dir: &Path, name: &str) -> Result<(), String> {
 
 /// Undoes the newest saved change to routine `name`, from the person's click.
 pub fn undo(config_dir: &Path, name: &str) -> Result<String, String> {
-    grokhub_agent::routine_draft::undo(config_dir, name, UndoAsk::from_click())
+    nyx_agent::routine_draft::undo(config_dir, name, UndoAsk::from_click())
 }
 
 /// Applies routine `name`'s offered fix, from the person's click.

@@ -46,4 +46,5 @@ credentials.json
 __pycache__/
 
 # Tauri sidecar staged by scripts/stage-hub-sidecar.mjs
+src-tauri/nyx-hub-*
 src-tauri/grokhub-hub-*

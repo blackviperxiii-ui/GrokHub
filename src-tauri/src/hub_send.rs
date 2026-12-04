@@ -10,8 +10,8 @@
 
 use std::path::Path;
 
-use grokhub_agent::harness as hx;
-use grokhub_core::{now_ms, redact_for_share, state::Peer, HubMemoryFile, InhabitBundle};
+use nyx_agent::harness as hx;
+use nyx_core::{now_ms, redact_for_share, state::Peer, HubMemoryFile, InhabitBundle};
 use serde::Serialize;
 use serde_json::{json, Value};
 
@@ -91,7 +91,7 @@ fn target(hub: &HubPeers, send: &HubSend) -> Result<Option<Peer>, String> {
     let Some(found) = find_peer(&hub.peers, peer) else {
         return Err(format!("No paired computer is named {}.", peer.trim()));
     };
-    if grokhub_core::is_phone_name(&found.name) {
+    if nyx_core::is_phone_name(&found.name) {
         return Err(PHONE.into());
     }
     Ok(Some(found.clone()))
@@ -235,17 +235,17 @@ fn scrub(v: &mut Value) {
 
 /// The memory tabs, read from `config_dir`.
 fn memory_files(config_dir: &Path) -> Result<Vec<(&'static str, String, u64)>, String> {
-    let _config = grokhub_agent::perm::ConfigGuard::set(config_dir);
+    let _config = nyx_agent::perm::ConfigGuard::set(config_dir);
     crate::memory::tab_files()
 }
 
 /// `/sync`: the saved chats (newest first, scratch chats left out, tool
 /// steps left out), the memory tabs, skills, automations and the board,
 /// with keys, tokens and passwords masked.
-fn snapshot(config_dir: &Path, hub: &HubPeers) -> Result<grokhub_core::HubSnapshot, String> {
+fn snapshot(config_dir: &Path, hub: &HubPeers) -> Result<nyx_core::HubSnapshot, String> {
     let mut threads: Vec<Value> = crate::history::list(config_dir)
         .into_iter()
-        .filter(|row| !grokhub_agent::scratch::is_scratch(&row.id))
+        .filter(|row| !nyx_agent::scratch::is_scratch(&row.id))
         .take(40)
         .filter_map(|row| {
             let info = crate::history::saved(config_dir, &row.id).ok()?;
@@ -286,10 +286,10 @@ fn snapshot(config_dir: &Path, hub: &HubPeers) -> Result<grokhub_core::HubSnapsh
         .filter_map(|a| serde_json::to_value(a).ok())
         .collect();
     automations.iter_mut().for_each(scrub);
-    let cards = grokhub_core::work_file::read_board(&crate::workboard::path(config_dir))?;
+    let cards = nyx_core::work_file::read_board(&crate::workboard::path(config_dir))?;
     let mut board = json!({ "items": cards });
     scrub(&mut board);
-    Ok(grokhub_core::build_hub_snapshot(
+    Ok(nyx_core::build_hub_snapshot(
         &hub.device_id,
         &hub.device_name,
         now_ms(),
@@ -306,7 +306,7 @@ fn snapshot(config_dir: &Path, hub: &HubPeers) -> Result<grokhub_core::HubSnapsh
 /// passwords masked. Only SOUL.md is read of the memory tabs.
 fn hand_off(config_dir: &Path, hub: &HubPeers, peer: &Peer) -> Result<InhabitBundle, String> {
     let soul = {
-        let _config = grokhub_agent::perm::ConfigGuard::set(config_dir);
+        let _config = nyx_agent::perm::ConfigGuard::set(config_dir);
         redact_for_share(&crate::memory::tab_file("SOUL.md")?.0)
     };
     let goal = redact_for_share(&crate::slash_ops::goal_pin(config_dir));
@@ -324,7 +324,7 @@ fn hand_off(config_dir: &Path, hub: &HubPeers, peer: &Peer) -> Result<InhabitBun
         to_name: Some(peer.name.clone()),
         at: Some(now_ms()),
     };
-    if !grokhub_core::inhabit_bundle_usable(&bundle) {
+    if !nyx_core::inhabit_bundle_usable(&bundle) {
         return Err(NOTHING_TO_HAND.into());
     }
     Ok(bundle)
@@ -333,7 +333,7 @@ fn hand_off(config_dir: &Path, hub: &HubPeers, peer: &Peer) -> Result<InhabitBun
 #[cfg(test)]
 mod tests {
     use super::*;
-    use grokhub_agent::harness::{use_key_store_for, MemoryKeyStore};
+    use nyx_agent::harness::{use_key_store_for, MemoryKeyStore};
     use std::io::{Read, Write};
     use std::net::TcpStream;
     use std::path::PathBuf;
@@ -360,21 +360,21 @@ mod tests {
         std::fs::write(path, body).expect("write");
     }
 
-    fn say(role: &str, text: &str) -> grokhub_agent::InputItem {
-        grokhub_agent::InputItem::Message {
+    fn say(role: &str, text: &str) -> nyx_agent::InputItem {
+        nyx_agent::InputItem::Message {
             role: role.into(),
-            content: vec![grokhub_agent::ContentPart::InputText(text.into())],
+            content: vec![nyx_agent::ContentPart::InputText(text.into())],
         }
     }
 
     fn chat(cfg: &Path, id: &str, user: &str, reply: &str) {
-        let _guard = grokhub_agent::perm::ConfigGuard::set(cfg);
-        grokhub_agent::record_turn(
+        let _guard = nyx_agent::perm::ConfigGuard::set(cfg);
+        nyx_agent::record_turn(
             id,
             "/home/user/my-app",
             "grok-test",
             &[say("user", user), say("assistant", reply)],
-            &grokhub_agent::Usage::default(),
+            &nyx_agent::Usage::default(),
             "",
             user,
         )
@@ -538,7 +538,7 @@ mod tests {
         let (status, got) = call(port, "GET", "/v1/snapshot", &token, "");
         assert_eq!(status, 200);
         let snap = &got["snapshot"];
-        assert_eq!(snap["kind"], grokhub_core::HUB_KIND);
+        assert_eq!(snap["kind"], nyx_core::HUB_KIND);
         let threads = snap["threads"].as_array().expect("threads");
         assert_eq!(threads.len(), 1, "the scratch chat stays here: {threads:?}");
         assert_eq!(threads[0]["id"], "shell-harbor");

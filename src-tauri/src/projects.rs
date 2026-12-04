@@ -1,11 +1,11 @@
 //! `/project`: the shell's side of the project list the cabin keeps in
-//! `{config}/projects.json` (`grokhub_core::project` rows). A bind here writes
+//! `{config}/projects.json` (`nyx_core::project` rows). A bind here writes
 //! the same row the cabin reads, and the folder the chat works in is the
 //! bound project, as in the cabin.
 
 use std::path::{Path, PathBuf};
 
-use grokhub_core::{ProjectKind, ProjectNode};
+use nyx_core::{ProjectKind, ProjectNode};
 
 /// What each `/project` form asks for. Delete is two steps: `yes` makes it
 /// real.
@@ -59,7 +59,7 @@ pub fn load(config_dir: &Path) -> Result<Vec<ProjectNode>, String> {
         Err(e) => return Err(e.to_string()),
     };
     for url in nodes.iter_mut().filter_map(|n| n.remote_url.as_mut()) {
-        *url = grokhub_code::link::sanitize_remote_url(url);
+        *url = nyx_code::link::sanitize_remote_url(url);
     }
     Ok(nodes)
 }
@@ -68,7 +68,7 @@ pub fn load(config_dir: &Path) -> Result<Vec<ProjectNode>, String> {
 /// sees half a list and two writers never share a temp file.
 pub fn save(config_dir: &Path, nodes: &[ProjectNode]) -> Result<(), String> {
     let raw = serde_json::to_string(nodes).map_err(|e| e.to_string())?;
-    grokhub_core::work_file::write_private_atomic(&path(config_dir), raw.as_bytes())
+    nyx_core::work_file::write_private_atomic(&path(config_dir), raw.as_bytes())
 }
 
 /// Held for each load, change and save of the list, so two of them at once
@@ -82,7 +82,7 @@ fn edit_lock() -> std::sync::MutexGuard<'static, ()> {
 fn work_root() -> String {
     let home = std::env::var("HOME").ok();
     let profile = std::env::var("USERPROFILE").ok();
-    grokhub_core::cabin_work_root(cfg!(windows), home.as_deref(), profile.as_deref())
+    nyx_core::cabin_work_root(cfg!(windows), home.as_deref(), profile.as_deref())
 }
 
 fn home() -> Option<String> {
@@ -91,7 +91,7 @@ fn home() -> Option<String> {
 
 pub(crate) fn same_folder(a: &str, b: &str, home: Option<&str>) -> bool {
     let key = |p: &str| {
-        grokhub_core::normalize_host_path(&grokhub_core::expand_project_root(p, home))
+        nyx_core::normalize_host_path(&nyx_core::expand_project_root(p, home))
             .trim_end_matches('/')
             .to_string()
     };
@@ -137,19 +137,19 @@ pub fn run_in(
             format!("Project {bound}")
         })),
         Op::New(name) => {
-            let id = grokhub_core::uid("proj");
-            let i = grokhub_core::create_project(&mut nodes, &id, &name, None, work_root)
+            let id = nyx_core::uid("proj");
+            let i = nyx_core::create_project(&mut nodes, &id, &name, None, work_root)
                 .map_err(str::to_string)?;
             let dir = nodes[i].path.clone();
-            let label = grokhub_core::project_display_name(&nodes[i].name).to_string();
+            let label = nyx_core::project_display_name(&nodes[i].name).to_string();
             save(config_dir, &nodes)?;
             std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
             Ok(said(format!("Project {label}")))
         }
         Op::Bind(raw) => {
-            let p = grokhub_core::resolve_bind_path(&raw, bound, work_root, home);
+            let p = nyx_core::resolve_bind_path(&raw, bound, work_root, home);
             std::fs::create_dir_all(&p).map_err(|e| e.to_string())?;
-            grokhub_core::upsert_bound(&mut nodes, &p);
+            nyx_core::upsert_bound(&mut nodes, &p);
             save(config_dir, &nodes)?;
             Ok(Done {
                 text: format!("Bound {p}"),
@@ -160,13 +160,13 @@ pub fn run_in(
         Op::Room(name) => {
             // The cabin also ran a desktop-switch script here, which its own
             // project guard always blocked; only the bind is kept.
-            let plan = grokhub_core::plan_room(&name, home.unwrap_or("."));
+            let plan = nyx_core::plan_room(&name, home.unwrap_or("."));
             let p = Path::new(work_root)
                 .join(&plan.workspace)
                 .to_string_lossy()
                 .into_owned();
             std::fs::create_dir_all(&p).map_err(|e| e.to_string())?;
-            grokhub_core::upsert_bound(&mut nodes, &p);
+            nyx_core::upsert_bound(&mut nodes, &p);
             save(config_dir, &nodes)?;
             Ok(Done {
                 text: format!("Room {} → {p}", plan.slug),
@@ -181,13 +181,13 @@ pub fn run_in(
         }),
         Op::Rename(name) => {
             let id = selected(&nodes, bound, home).ok_or(SELECT_FIRST)?;
-            grokhub_core::rename_node(&mut nodes, &id, &name).map_err(str::to_string)?;
+            nyx_core::rename_node(&mut nodes, &id, &name).map_err(str::to_string)?;
             save(config_dir, &nodes)?;
             Ok(said(format!("Renamed {name}")))
         }
         Op::Folder(name) => {
-            let id = grokhub_core::uid("fold");
-            let i = grokhub_core::create_folder(&mut nodes, &id, &name, None)
+            let id = nyx_core::uid("fold");
+            let i = nyx_core::create_folder(&mut nodes, &id, &name, None)
                 .map_err(str::to_string)?;
             let label = nodes[i].name.clone();
             save(config_dir, &nodes)?;
@@ -196,7 +196,7 @@ pub fn run_in(
         Op::Move(folder) => {
             let id = selected(&nodes, bound, home).ok_or(SELECT_FIRST)?;
             if folder.eq_ignore_ascii_case("root") {
-                grokhub_core::add_to_folder(&mut nodes, &id, None).map_err(str::to_string)?;
+                nyx_core::add_to_folder(&mut nodes, &id, None).map_err(str::to_string)?;
                 save(config_dir, &nodes)?;
                 return Ok(said("Moved to Projects"));
             }
@@ -205,7 +205,7 @@ pub fn run_in(
                 .find(|n| n.kind == ProjectKind::Folder && n.name.eq_ignore_ascii_case(&folder))
                 .map(|n| n.id.clone())
                 .ok_or_else(|| format!("No folder named {folder}"))?;
-            grokhub_core::add_to_folder(&mut nodes, &id, Some(&fid)).map_err(str::to_string)?;
+            nyx_core::add_to_folder(&mut nodes, &id, Some(&fid)).map_err(str::to_string)?;
             save(config_dir, &nodes)?;
             Ok(said(format!("Moved to {folder}")))
         }
@@ -225,7 +225,7 @@ pub fn run_in(
                     )),
                 });
             }
-            let out = grokhub_core::drop_selected(&mut nodes, &id, bound);
+            let out = nyx_core::drop_selected(&mut nodes, &id, bound);
             if !out.dropped {
                 return Err("Project not found".into());
             }
@@ -311,7 +311,7 @@ fn listing_in(config_dir: &Path, bound: &str, home: Option<&str>) -> Result<Code
 }
 
 fn enrich_project(n: ProjectNode, bound: &str, home: Option<&str>) -> CodeProject {
-    let dir = grokhub_core::expand_project_root(&n.path, home);
+    let dir = nyx_core::expand_project_root(&n.path, home);
     let current = same_folder(&n.path, bound, home);
     let missing = !Path::new(&dir).is_dir();
     let mut remote_url = n.remote_url.clone();
@@ -323,11 +323,11 @@ fn enrich_project(n: ProjectNode, bound: &str, home: Option<&str>) -> CodeProjec
     if !missing && current {
         let path = Path::new(&dir);
         if remote_url.is_none() {
-            remote_url = grokhub_code::link::remote_url(path);
+            remote_url = nyx_code::link::remote_url(path);
         }
-        let has_beta = grokhub_code::link::has_beta(path);
-        let default_branch = grokhub_code::ship::default_branch(path);
-        let repo = grokhub_code::repo::repo(path);
+        let has_beta = nyx_code::link::has_beta(path);
+        let default_branch = nyx_code::ship::default_branch(path);
+        let repo = nyx_code::repo::repo(path);
         if repo.is_repo {
             active_branch = repo.branch.clone();
             sync = Some(CodeProjectSync {
@@ -336,8 +336,8 @@ fn enrich_project(n: ProjectNode, bound: &str, home: Option<&str>) -> CodeProjec
                 upstream: repo.upstream.clone(),
             });
         }
-        preferred_branch = Some(grokhub_agent::resolve_preferred_branch(
-            &grokhub_agent::RepoRulesInput {
+        preferred_branch = Some(nyx_agent::resolve_preferred_branch(
+            &nyx_agent::RepoRulesInput {
                 preferred_branch: n.preferred_branch.as_deref(),
                 has_beta,
                 default_branch: default_branch.as_deref(),
@@ -345,16 +345,16 @@ fn enrich_project(n: ProjectNode, bound: &str, home: Option<&str>) -> CodeProjec
                 ..Default::default()
             },
         ));
-        let bundle = grokhub_agent::discover_repo_rules(
+        let bundle = nyx_agent::discover_repo_rules(
             path,
-            grokhub_agent::RepoRulesInput {
+            nyx_agent::RepoRulesInput {
                 project_id: &n.id,
                 remote_url: remote_url.as_deref(),
                 preferred_branch: preferred_branch.as_deref(),
                 active_branch: active_branch.as_deref(),
                 default_branch: default_branch.as_deref(),
                 has_beta,
-                sync: sync.as_ref().map(|s| grokhub_agent::RepoSync {
+                sync: sync.as_ref().map(|s| nyx_agent::RepoSync {
                     ahead: s.ahead,
                     behind: s.behind,
                     upstream: s.upstream.clone(),
@@ -372,7 +372,7 @@ fn enrich_project(n: ProjectNode, bound: &str, home: Option<&str>) -> CodeProjec
     }
     CodeProject {
         id: n.id,
-        name: grokhub_core::project_display_name(&n.name).to_string(),
+        name: nyx_core::project_display_name(&n.name).to_string(),
         path: n.path,
         current,
         missing,
@@ -384,18 +384,18 @@ fn enrich_project(n: ProjectNode, bound: &str, home: Option<&str>) -> CodeProjec
     }
 }
 
-fn rule_kind_label(kind: grokhub_agent::RuleKind) -> &'static str {
+fn rule_kind_label(kind: nyx_agent::RuleKind) -> &'static str {
     match kind {
-        grokhub_agent::RuleKind::Agents => "agents",
-        grokhub_agent::RuleKind::Claude => "claude",
-        grokhub_agent::RuleKind::CursorRules => "cursorRules",
-        grokhub_agent::RuleKind::Contributing => "contributing",
-        grokhub_agent::RuleKind::PrTemplate => "prTemplate",
-        grokhub_agent::RuleKind::Codeowners => "codeowners",
-        grokhub_agent::RuleKind::Workflow => "workflow",
-        grokhub_agent::RuleKind::PreCommit => "preCommit",
-        grokhub_agent::RuleKind::CommitConvention => "commitConvention",
-        grokhub_agent::RuleKind::Other => "other",
+        nyx_agent::RuleKind::Agents => "agents",
+        nyx_agent::RuleKind::Claude => "claude",
+        nyx_agent::RuleKind::CursorRules => "cursorRules",
+        nyx_agent::RuleKind::Contributing => "contributing",
+        nyx_agent::RuleKind::PrTemplate => "prTemplate",
+        nyx_agent::RuleKind::Codeowners => "codeowners",
+        nyx_agent::RuleKind::Workflow => "workflow",
+        nyx_agent::RuleKind::PreCommit => "preCommit",
+        nyx_agent::RuleKind::CommitConvention => "commitConvention",
+        nyx_agent::RuleKind::Other => "other",
     }
 }
 
@@ -413,7 +413,7 @@ pub fn set_preferred_branch(
         .ok_or_else(|| "Project not found.".to_string())?;
     let branch = branch.map(str::trim).filter(|s| !s.is_empty());
     if let Some(b) = branch {
-        grokhub_code::ship::branch_ok(b)
+        nyx_code::ship::branch_ok(b)
             .map_err(|_| "That isn't a branch name git accepts.".to_string())?;
         node.preferred_branch = Some(b.to_string());
     } else {
@@ -437,7 +437,7 @@ pub fn set_remote_url(
     node.remote_url = url
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(grokhub_code::link::sanitize_remote_url);
+        .map(nyx_code::link::sanitize_remote_url);
     save(config_dir, &nodes)
 }
 
@@ -462,7 +462,7 @@ pub fn apply_link(
     };
     if let Some(url) = remote_url.map(str::trim).filter(|s| !s.is_empty()) {
         if force || node.remote_url.is_none() {
-            node.remote_url = Some(grokhub_code::link::sanitize_remote_url(url));
+            node.remote_url = Some(nyx_code::link::sanitize_remote_url(url));
         }
     }
     if let Some(b) = preferred_branch.map(str::trim).filter(|s| !s.is_empty()) {
@@ -482,8 +482,8 @@ pub fn create(config_dir: &Path, name: &str) -> Result<String, String> {
 fn create_in(config_dir: &Path, name: &str, work_root: &str) -> Result<String, String> {
     let _edit = edit_lock();
     let mut nodes = load(config_dir)?;
-    let id = grokhub_core::uid("proj");
-    let i = grokhub_core::create_project(&mut nodes, &id, name, None, work_root)
+    let id = nyx_core::uid("proj");
+    let i = nyx_core::create_project(&mut nodes, &id, name, None, work_root)
         .map_err(str::to_string)?;
     let dir = nodes[i].path.clone();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -499,7 +499,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "grokhub-shell-projects-{name}-{}-{}",
             std::process::id(),
-            grokhub_core::now_ms()
+            nyx_core::now_ms()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("temp dir");

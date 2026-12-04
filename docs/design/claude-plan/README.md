@@ -55,7 +55,7 @@ Sources: `code.claude.com/docs/en/cli-reference`, `/headless`,
 ## How a turn runs
 
 The chat worker already runs turns through the `Engine` trait
-(`crates/grokhub-agent/src/events.rs`). Today the worker holds only a
+(`crates/nyx-agent/src/events.rs`). Today the worker holds only a
 `NativeEngine` (`src-tauri/src/agent.rs`). A second engine,
 `ClaudePlanEngine`, starts `claude` for each turn and turns its stream into
 the same `AcpEvent`s the chat already shows:

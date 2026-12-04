@@ -16,7 +16,7 @@ import { createServer } from "node:http";
 
 const PORT = 4610;
 const MOCK_URL = `http://127.0.0.1:${PORT}/v1/responses`;
-const APP_ID = "dev.grokhub.shell";
+const APP_ID = "dev.nyxagent.shell";
 const REPORT = "phone-smoke.txt";
 // Keep in step with ui/src/phoneSmoke.ts.
 const PROMPT = "phone smoke: say hello";

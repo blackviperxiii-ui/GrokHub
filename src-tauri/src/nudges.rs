@@ -4,7 +4,7 @@
 //! disk, a crash spike, pending OS updates, a new controller or printer.
 //! Metadata only; nothing installs or deletes without the normal approval.
 //!
-//! The rules and the ledger are the cabin's (`grokhub_core::nudge_watchers`,
+//! The rules and the ledger are the cabin's (`nyx_core::nudge_watchers`,
 //! `nudge-watchers.json`), so a nudge fires once across both apps. Which
 //! watchers are on lives in the cabin's `app.json` (`nudgeWatchers`); every
 //! one is off until you turn it on, so this reads it and never writes it.
@@ -12,15 +12,15 @@
 
 use std::path::{Path, PathBuf};
 
-use grokhub_core::know_me::load_tags;
-use grokhub_core::nudge_watchers::{
+use nyx_core::know_me::load_tags;
+use nyx_core::nudge_watchers::{
     self as nw, CacheFolder, CrashCount, DiskSnap, GpuDriverSnap, NudgeLedger,
     NudgeWatcherSettings, OsUpdateSnap, PeripheralEvent, SteamNewsHit, TickInput, WatcherSnapshot,
     TICK_EVERY_MS,
 };
-use grokhub_core::pulse_sources as ps;
-use grokhub_core::scheduler_lease::{read_lease, shell_may_fire};
-use grokhub_core::UpdateCard;
+use nyx_core::pulse_sources as ps;
+use nyx_core::scheduler_lease::{read_lease, shell_may_fire};
+use nyx_core::UpdateCard;
 
 /// A settings file is small JSON; anything bigger is not one.
 const SETTINGS_CAP: u64 = 4 * 1024 * 1024;
@@ -98,7 +98,7 @@ const PROBE_CAP: u64 = 4 * 1024 * 1024;
 fn probe(cmd: &str, args: &[&str], timeout: std::time::Duration) -> Option<String> {
     let mut command = std::process::Command::new(cmd);
     command.args(args);
-    grokhub_core::proc_util::output_within(&mut command, timeout, PROBE_CAP)
+    nyx_core::proc_util::output_within(&mut command, timeout, PROBE_CAP)
 }
 
 fn dir_size_cap(path: &Path, cap_entries: usize) -> u64 {
@@ -246,11 +246,11 @@ fn steam_news(config_dir: &Path) -> Vec<SteamNewsHit> {
     let mut out = Vec::new();
     for entry in cache.entries.values() {
         for item in &entry.items {
-            if !grokhub_core::steam::is_news_feed(&item.url) {
+            if !nyx_core::steam::is_news_feed(&item.url) {
                 continue;
             }
             out.push(SteamNewsHit {
-                app_id: grokhub_core::steam::app_id_from_news_feed(&item.url).unwrap_or(0),
+                app_id: nyx_core::steam::app_id_from_news_feed(&item.url).unwrap_or(0),
                 game: item.source_name.clone(),
                 headline: item.title.clone(),
                 gid: format!("{}:{}", item.published_ms, item.title),
@@ -279,7 +279,7 @@ fn gpu_offer(config_dir: &Path) -> Option<(String, String)> {
 /// The main GPU's name and installed driver, from the hardware probes
 /// (nvidia-smi, vulkaninfo).
 fn main_gpu(home: &Path) -> Option<(String, String)> {
-    let profile = grokhub_agent::device::read_profile(home);
+    let profile = nyx_agent::device::read_profile(home);
     let gpu = profile.main_gpu()?;
     let installed = gpu.driver.trim();
     (!installed.is_empty()).then(|| (gpu.name.clone(), installed.to_string()))
@@ -304,7 +304,7 @@ fn gpu_driver(
 /// What the watchers look at, read from this machine. Only the watchers that
 /// are on are read, so an off one costs nothing.
 pub fn snapshot(config_dir: &Path, settings: &NudgeWatcherSettings) -> WatcherSnapshot {
-    let home = grokhub_core::paths::user_home().unwrap_or_default();
+    let home = nyx_core::paths::user_home().unwrap_or_default();
     let mut snap = WatcherSnapshot::default();
     if settings.steam_patch {
         snap.steam_news = steam_news(config_dir);
@@ -398,7 +398,7 @@ pub fn tick(
 pub fn dismissed(config_dir: &Path, card: &UpdateCard) {
     if let Some(meta) = &card.pulse.nudge_watcher {
         let mut ledger = load_ledger(config_dir);
-        nw::dismiss_snooze(&mut ledger, meta, grokhub_core::now_ms());
+        nw::dismiss_snooze(&mut ledger, meta, nyx_core::now_ms());
         let _ = save_ledger(config_dir, &ledger);
     }
 }
@@ -406,7 +406,7 @@ pub fn dismissed(config_dir: &Path, card: &UpdateCard) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use grokhub_core::scheduler_lease::{write_lease, LeaseOwner, SchedulerLease};
+    use nyx_core::scheduler_lease::{write_lease, LeaseOwner, SchedulerLease};
 
     const NOW: u64 = 1_800_000_000_000;
     const MIN: u64 = 60_000;
@@ -433,7 +433,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "grokhub-shell-nudges-{name}-{}-{}",
             std::process::id(),
-            grokhub_core::now_ms()
+            nyx_core::now_ms()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("temp dir");
@@ -591,7 +591,7 @@ mod tests {
             "snoozed a week from now: {until:?}"
         );
         // A card that is not a nudge changes nothing.
-        let plain = grokhub_core::idea_card("idea-src", "A post", "Some detail", NOW);
+        let plain = nyx_core::idea_card("idea-src", "A post", "Some detail", NOW);
         dismissed(&dir, &plain);
         assert_eq!(load_ledger(&dir), after);
         assert_eq!(meta.watcher, nw::WatcherId::DiskLow.key());
@@ -602,7 +602,7 @@ mod tests {
         use crate::pulse::Act;
         for act in [Act::Dismiss, Act::Delete, Act::Ignore] {
             let dir = temp_dir("pulse-act");
-            let _config = grokhub_agent::perm::ConfigGuard::set(dir.to_path_buf());
+            let _config = nyx_agent::perm::ConfigGuard::set(dir.to_path_buf());
             let card = tick_with(&dir, &disk_on(), &low_disk(), "2027-01-15", NOW)
                 .expect("tick")
                 .remove(0);
@@ -612,7 +612,7 @@ mod tests {
                 hour: 8,
                 minute: 1,
             };
-            let clicked = grokhub_core::now_ms();
+            let clicked = nyx_core::now_ms();
             crate::pulse::act(&dir, &card.id, act, &day, NOW + MIN).expect("act");
             let until = load_ledger(&dir).snoozed_until.get(&key).copied();
             assert!(

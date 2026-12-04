@@ -14,8 +14,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use grokhub_core::fleet::MachineCard;
-use grokhub_core::http;
+use nyx_core::fleet::MachineCard;
+use nyx_core::http;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -100,7 +100,7 @@ pub fn lan_address(raw: &str) -> Result<String, String> {
         .unwrap_or(text)
         .parse::<IpAddr>()
     {
-        SocketAddr::new(ip, grokhub_core::DEFAULT_PORT)
+        SocketAddr::new(ip, nyx_core::DEFAULT_PORT)
     } else {
         let (host, port_str) = if let Some(rest) = text.strip_prefix('[') {
             rest.split_once("]:").ok_or_else(|| {
@@ -298,7 +298,7 @@ pub fn start(config_dir: PathBuf, share: std::sync::Arc<crate::hub_share::HubSha
 
 /// This computer's card, sent now.
 pub fn send_now(config_dir: &Path, share: &crate::hub_share::HubShare) {
-    let now = grokhub_core::now_ms();
+    let now = nyx_core::now_ms();
     let (id, name, _) = share.fleet();
     send(config_dir, &crate::fleet::local_card(&id, &name, now), now);
 }
@@ -310,15 +310,15 @@ fn join_keychain_message(err: keyring::Error) -> String {
     format!("The system keychain is not available: {err}")
 }
 
-fn join_backend() -> grokhub_agent::keyring_blob::OsBackend {
-    grokhub_agent::keyring_blob::OsBackend::new(crate::credential::SERVICE, join_keychain_message)
+fn join_backend() -> nyx_agent::keyring_blob::OsBackend {
+    nyx_agent::keyring_blob::OsBackend::new(crate::credential::SERVICE, join_keychain_message)
 }
 
 fn load_token() -> Option<String> {
     if cfg!(test) {
         return TEST_TOKEN.lock().unwrap_or_else(|e| e.into_inner()).clone();
     }
-    match grokhub_agent::keyring_blob::get(&join_backend(), KEYRING_ACCOUNT) {
+    match nyx_agent::keyring_blob::get(&join_backend(), KEYRING_ACCOUNT) {
         Ok(Some(token)) if !token.trim().is_empty() => Some(token),
         _ => None,
     }
@@ -330,9 +330,9 @@ fn store_token(token: Option<&str>) -> Result<(), String> {
         return Ok(());
     }
     match token {
-        Some(token) => grokhub_agent::keyring_blob::set(&join_backend(), KEYRING_ACCOUNT, token)
+        Some(token) => nyx_agent::keyring_blob::set(&join_backend(), KEYRING_ACCOUNT, token)
             .map_err(|e| format!("Couldn't keep the pairing in the system keychain: {e}")),
-        None => grokhub_agent::keyring_blob::delete(&join_backend(), KEYRING_ACCOUNT)
+        None => nyx_agent::keyring_blob::delete(&join_backend(), KEYRING_ACCOUNT)
             .map_err(|e| format!("Couldn't remove the pairing from the system keychain: {e}")),
     }
 }
@@ -340,7 +340,7 @@ fn store_token(token: Option<&str>) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use grokhub_core::HubState;
+    use nyx_core::HubState;
     use std::sync::{Arc, Mutex};
 
     fn temp(tag: &str) -> PathBuf {
@@ -356,7 +356,7 @@ mod tests {
         st.device_name = "Desk".into();
         let code = st.rotate_pair().code;
         let state = Arc::new(Mutex::new(st));
-        let port = grokhub_hub::serve_background(state.clone(), 0).expect("bind");
+        let port = nyx_hub::serve_background(state.clone(), 0).expect("bind");
         (state, format!("http://127.0.0.1:{port}"), code)
     }
 
@@ -380,7 +380,7 @@ mod tests {
         );
         assert_eq!(
             lan_address("10.0.0.5"),
-            Ok(format!("10.0.0.5:{}", grokhub_core::DEFAULT_PORT))
+            Ok(format!("10.0.0.5:{}", nyx_core::DEFAULT_PORT))
         );
         assert_eq!(
             lan_address("8.8.8.8:18766"),
@@ -405,7 +405,7 @@ mod tests {
         assert_eq!(lan_address("[::1]:18766"), Ok("[::1]:18766".into()));
         assert_eq!(
             lan_address("::1"),
-            Ok(format!("[::1]:{}", grokhub_core::DEFAULT_PORT))
+            Ok(format!("[::1]:{}", nyx_core::DEFAULT_PORT))
         );
         assert_eq!(
             lan_address("[fd00::1]:18766"),

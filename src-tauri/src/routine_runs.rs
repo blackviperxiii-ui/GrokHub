@@ -8,12 +8,12 @@
 
 use std::path::{Path, PathBuf};
 
-use grokhub_agent::routine_run::{self, Ended, RunSpec};
-use grokhub_agent::routine_triggers::{self, Start};
-use grokhub_agent::routine_wake::{Brain, ModelBrain};
-use grokhub_agent::CancelToken;
-use grokhub_core::scheduler_lease::{headless_may_fire, read_lease, shell_may_fire, LeaseOwner};
-use grokhub_core::LocalClock;
+use nyx_agent::routine_run::{self, Ended, RunSpec};
+use nyx_agent::routine_triggers::{self, Start};
+use nyx_agent::routine_wake::{Brain, ModelBrain};
+use nyx_agent::CancelToken;
+use nyx_core::scheduler_lease::{headless_may_fire, read_lease, shell_may_fire, LeaseOwner};
+use nyx_core::LocalClock;
 use serde_json::Value;
 
 use crate::automations::RunResult;
@@ -104,7 +104,7 @@ pub(crate) fn run_in(
             text: String::new(),
             error: format!("The routine {} is already running.", start.name),
             stop: "error".into(),
-            delivery: grokhub_core::Delivery::NoDestination,
+            delivery: nyx_core::Delivery::NoDestination,
         };
     };
     let routed = route().ok();
@@ -112,7 +112,7 @@ pub(crate) fn run_in(
         Some((_, _, workspace, _)) => workspace.clone(),
         None => fallback_workspace
             .map(Path::to_path_buf)
-            .or_else(grokhub_core::paths::user_home)
+            .or_else(nyx_core::paths::user_home)
             .unwrap_or_else(|| config_dir.to_path_buf()),
     };
     let cancel = CancelToken::new();
@@ -122,9 +122,9 @@ pub(crate) fn run_in(
         model: model.clone(),
         conversation_id: format!("routine-{}", start.name),
     });
-    let _config = grokhub_agent::perm::ConfigGuard::set(config_dir);
+    let _config = nyx_agent::perm::ConfigGuard::set(config_dir);
     let stop = || false;
-    let consent = grokhub_agent::routine_consent::approver(config_dir, &start.routine);
+    let consent = nyx_agent::routine_consent::approver(config_dir, &start.routine);
     let report = routine_run::run(&RunSpec {
         routine: &start.routine,
         dir: &start.dir,
@@ -137,7 +137,7 @@ pub(crate) fn run_in(
         brain: brain.as_ref().map(|b| b as &dyn Brain),
         words,
     });
-    grokhub_agent::routine_log::record(config_dir, &start.routine, &start.why, &report);
+    nyx_agent::routine_log::record(config_dir, &start.routine, &start.why, &report);
     let text = report.text();
     match (&report.ended, routed) {
         // A replan comes only from a repair, which needs the route.
@@ -145,14 +145,14 @@ pub(crate) fn run_in(
             text: String::new(),
             error: text,
             stop: "error".into(),
-            delivery: grokhub_core::Delivery::NoDestination,
+            delivery: nyx_core::Delivery::NoDestination,
         },
         (Ended::Replan { .. }, Some((client, model, workspace, _))) => {
             let done = crate::unattended::run(crate::unattended::Job {
                 client,
                 model,
                 workspace,
-                session_id: format!("routine-{}-{}", start.name, grokhub_core::now_ms()),
+                session_id: format!("routine-{}-{}", start.name, nyx_core::now_ms()),
                 prompt: replan_prompt(start, &text),
                 // Fixed, so text in a step's output can't name the tool set.
                 tools_from: Some(String::new()),
@@ -164,14 +164,14 @@ pub(crate) fn run_in(
                 text: done.text,
                 error: done.error,
                 stop: REPLANNED.into(),
-                delivery: grokhub_core::Delivery::NoDestination,
+                delivery: nyx_core::Delivery::NoDestination,
             }
         }
         _ => RunResult {
             text,
             error: String::new(),
             stop: FINISHED.into(),
-            delivery: grokhub_core::Delivery::NoDestination,
+            delivery: nyx_core::Delivery::NoDestination,
         },
     }
 }

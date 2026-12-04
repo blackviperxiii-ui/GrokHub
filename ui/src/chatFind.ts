@@ -1,4 +1,4 @@
-// Find in this chat (Ctrl+F), ported from grokhub_core::chat_view
+// Find in this chat (Ctrl+F), ported from nyx_core::chat_view
 // (chat_find_rows, chat_find_step, chat_find_label), which stays the source
 // of truth. It searches the rows on screen: lines above "Show earlier" are
 // not loaded, so they are not searched.

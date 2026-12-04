@@ -83,7 +83,7 @@ pub(crate) async fn fetch_plugin_market(
 #[tauri::command]
 pub(crate) async fn get_skills(state: State<'_, ShellState>) -> Result<skills::Page, String> {
     let (dir, workspace) = (state.config_dir.clone(), workspace(&state));
-    let home = grokhub_core::user_home();
+    let home = nyx_core::user_home();
     off_main(move || skills::load(&dir, &workspace, home.as_deref())).await
 }
 
@@ -95,7 +95,7 @@ pub(crate) async fn set_skill_on(
     on: bool,
 ) -> Result<skills::Page, String> {
     let (dir, workspace) = (state.config_dir.clone(), workspace(&state));
-    let home = grokhub_core::user_home();
+    let home = nyx_core::user_home();
     off_main(move || skills::set_on(&dir, &workspace, home.as_deref(), &name, on)).await?
 }
 
@@ -107,7 +107,7 @@ pub(crate) async fn create_skill(
     what: String,
 ) -> Result<skills::Page, String> {
     let (dir, workspace) = (state.config_dir.clone(), workspace(&state));
-    let home = grokhub_core::user_home();
+    let home = nyx_core::user_home();
     off_main(move || skills::create(&dir, &workspace, home.as_deref(), &name, &what)).await?
 }
 
@@ -118,7 +118,7 @@ pub(crate) async fn get_skill_detail(
     name: String,
 ) -> Result<skills::Detail, String> {
     let (dir, workspace) = (state.config_dir.clone(), workspace(&state));
-    let home = grokhub_core::user_home();
+    let home = nyx_core::user_home();
     off_main(move || skills::detail(&dir, &workspace, home.as_deref(), &name)).await?
 }
 
@@ -132,7 +132,7 @@ pub(crate) async fn edit_skill(
     instructions: String,
 ) -> Result<skills::Page, String> {
     let (dir, workspace) = (state.config_dir.clone(), workspace(&state));
-    let home = grokhub_core::user_home();
+    let home = nyx_core::user_home();
     off_main(move || {
         skills::edit(
             &dir,
@@ -155,7 +155,7 @@ pub(crate) async fn open_skill_folder(
     name: String,
 ) -> Result<(), String> {
     let (dir, workspace) = (state.config_dir.clone(), workspace(&state));
-    let home = grokhub_core::user_home();
+    let home = nyx_core::user_home();
     off_main(move || {
         skills::folder(&dir, &workspace, home.as_deref(), source, &name)
             .and_then(|folder| skills::open_folder(&folder))
@@ -179,7 +179,7 @@ pub(crate) async fn install_skills_hub(
     description: String,
 ) -> Result<skills::HubInstall, String> {
     let (dir, workspace) = (state.config_dir.clone(), workspace(&state));
-    let home = grokhub_core::user_home();
+    let home = nyx_core::user_home();
     off_main(move || {
         skills::hub_install(
             &dir,
@@ -200,7 +200,7 @@ pub(crate) async fn get_skill_library(
     state: State<'_, ShellState>,
 ) -> Result<skills::LibraryPage, String> {
     let (dir, workspace) = (state.config_dir.clone(), workspace(&state));
-    let home = grokhub_core::user_home();
+    let home = nyx_core::user_home();
     off_main(move || skills::library(&dir, &workspace, home.as_deref())).await
 }
 
@@ -211,7 +211,7 @@ pub(crate) async fn install_library_skill(
     id: String,
 ) -> Result<skills::LibraryInstall, String> {
     let (dir, workspace) = (state.config_dir.clone(), workspace(&state));
-    let home = grokhub_core::user_home();
+    let home = nyx_core::user_home();
     off_main(move || skills::install_library_item(&dir, &workspace, home.as_deref(), &id)).await?
 }
 
@@ -222,7 +222,7 @@ pub(crate) async fn install_library_pack(
     pack_id: String,
 ) -> Result<skills::LibraryInstall, String> {
     let (dir, workspace) = (state.config_dir.clone(), workspace(&state));
-    let home = grokhub_core::user_home();
+    let home = nyx_core::user_home();
     off_main(move || skills::install_library_pack(&dir, &workspace, home.as_deref(), &pack_id))
         .await?
 }
@@ -232,7 +232,7 @@ pub(crate) async fn install_library_pack(
 pub(crate) async fn preview_skill_install(
     state: State<'_, ShellState>,
     identifier: String,
-) -> Result<grokhub_core::SkillInstallPreview, String> {
+) -> Result<nyx_core::SkillInstallPreview, String> {
     let dir = state.config_dir.clone();
     off_main(move || skills::preview_install(&dir, &identifier)).await?
 }
@@ -244,7 +244,7 @@ pub(crate) async fn confirm_skill_install(
     identifier: String,
 ) -> Result<skills::LinkInstall, String> {
     let (dir, workspace) = (state.config_dir.clone(), workspace(&state));
-    let home = grokhub_core::user_home();
+    let home = nyx_core::user_home();
     off_main(move || {
         let done = skills::confirm_install(&dir, &workspace, home.as_deref(), &identifier)?;
         skill_install::set_pending(None);
@@ -255,7 +255,7 @@ pub(crate) async fn confirm_skill_install(
 
 /// Pending deep-link offer (cold start may land before the UI listens).
 #[tauri::command]
-pub(crate) fn take_skill_install_offer() -> Option<grokhub_core::SkillInstallPreview> {
+pub(crate) fn take_skill_install_offer() -> Option<nyx_core::SkillInstallPreview> {
     skill_install::take_pending()
 }
 
@@ -265,7 +265,7 @@ pub(crate) async fn archive_skill(
     name: String,
 ) -> Result<skills::Page, String> {
     let (dir, workspace) = (state.config_dir.clone(), workspace(&state));
-    let home = grokhub_core::user_home();
+    let home = nyx_core::user_home();
     off_main(move || skills::archive(&dir, &workspace, home.as_deref(), &name)).await?
 }
 
@@ -275,7 +275,7 @@ pub(crate) async fn restore_skill(
     name: String,
 ) -> Result<skills::Page, String> {
     let (dir, workspace) = (state.config_dir.clone(), workspace(&state));
-    let home = grokhub_core::user_home();
+    let home = nyx_core::user_home();
     off_main(move || skills::restore(&dir, &workspace, home.as_deref(), &name)).await?
 }
 
@@ -286,7 +286,7 @@ pub(crate) async fn set_skill_pinned(
     pinned: bool,
 ) -> Result<skills::Page, String> {
     let (dir, workspace) = (state.config_dir.clone(), workspace(&state));
-    let home = grokhub_core::user_home();
+    let home = nyx_core::user_home();
     off_main(move || skills::set_pinned(&dir, &workspace, home.as_deref(), &name, pinned)).await?
 }
 
@@ -297,7 +297,7 @@ pub(crate) async fn set_skill_locked(
     locked: bool,
 ) -> Result<skills::Page, String> {
     let (dir, workspace) = (state.config_dir.clone(), workspace(&state));
-    let home = grokhub_core::user_home();
+    let home = nyx_core::user_home();
     off_main(move || skills::set_locked(&dir, &workspace, home.as_deref(), &name, locked)).await?
 }
 
@@ -307,7 +307,7 @@ pub(crate) async fn set_skill_curator_enabled(
     enabled: bool,
 ) -> Result<skills::Page, String> {
     let (dir, workspace) = (state.config_dir.clone(), workspace(&state));
-    let home = grokhub_core::user_home();
+    let home = nyx_core::user_home();
     off_main(move || skills::set_curator_enabled(&dir, &workspace, home.as_deref(), enabled))
         .await?
 }

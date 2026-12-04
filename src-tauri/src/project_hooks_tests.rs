@@ -10,7 +10,7 @@ impl Scratch {
         let root = std::env::temp_dir().join(format!(
             "grokhub-project-hooks-{tag}-{}-{}",
             std::process::id(),
-            grokhub_core::now_ms()
+            nyx_core::now_ms()
         ));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("ws").join(".git")).unwrap();
@@ -120,7 +120,7 @@ fn project_hooks_are_listed_but_do_not_run_until_the_folder_is_trusted() {
     // The chat's own check reads the same file.
     {
         let _config = ConfigGuard::set(&cfg);
-        assert!(grokhub_agent::folder_trusted(&ws));
+        assert!(nyx_agent::folder_trusted(&ws));
     }
 
     let page = set_trust(&cfg, &ws, Some(&home), false).unwrap();
@@ -270,7 +270,7 @@ fn a_plugin_hook_the_project_repeats_shows_as_the_plugins_and_running() {
         rows(untrusted),
         vec![("plugin", plugin_file.display().to_string(), true)]
     );
-    grokhub_agent::set_folder_trust(&ws, true).unwrap();
+    nyx_agent::set_folder_trust(&ws, true).unwrap();
     let trusted = page(
         &ws,
         Some(&home),

@@ -1,9 +1,9 @@
 //! The Imagine page: images, and short videos when chosen, from a prompt.
 //!
-//! Generation runs the chat's own media tool (`grokhub_agent::run_media_tool`):
+//! Generation runs the chat's own media tool (`nyx_agent::run_media_tool`):
 //! the same request builders, EgressGuard and download caps, so this page adds
 //! no HTTP client of its own. It signs the way the cabin did: Imagine's own
-//! sign-in first (`grokhub_agent::imagine_keychain`, the cabin's "Use a code",
+//! sign-in first (`nyx_agent::imagine_keychain`, the cabin's "Use a code",
 //! kept in the same keychain account), then chat's (Sign in with Grok, else
 //! the API key). A missing bearer for stills falls through to the on-device
 //! picture model when that kit is installed; otherwise the page asks to sign in.
@@ -18,10 +18,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use grokhub_agent::imagine_keychain::{self as own, Keychain};
-use grokhub_agent::xai_keychain::{Poll, SignIn, SignedIn, Started};
-use grokhub_agent::ImagineApi;
-use grokhub_core::{ImagineWall, WallGif, WallSeed};
+use nyx_agent::imagine_keychain::{self as own, Keychain};
+use nyx_agent::xai_keychain::{Poll, SignIn, SignedIn, Started};
+use nyx_agent::ImagineApi;
+use nyx_core::{ImagineWall, WallGif, WallSeed};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -108,7 +108,7 @@ fn wall_path(config_dir: &Path) -> PathBuf {
 
 fn key() -> Result<String, String> {
     crate::credential::load_key().map_err(|err| {
-        if err == grokhub_core::XAI_NEED_SIGNIN {
+        if err == nyx_core::XAI_NEED_SIGNIN {
             NEED_SIGNIN.to_string()
         } else {
             err
@@ -146,7 +146,7 @@ fn pick_bearer(
         Ok(Some(bearer)) => Ok((bearer, true)),
         Ok(None) => shared().map(|b| (b, false)),
         Err(ended) => shared().map(|b| (b, false)).map_err(|_| {
-            if ended == grokhub_core::IMAGINE_SIGN_IN_AGAIN {
+            if ended == nyx_core::IMAGINE_SIGN_IN_AGAIN {
                 SIGN_IN_ENDED.to_string()
             } else {
                 ended
@@ -179,7 +179,7 @@ fn lend(shared: impl FnOnce() -> Result<String, String>) -> Result<String, Strin
 /// one refused by xAI is sent once more with chat's bearer.
 pub struct ChatImagine;
 
-impl grokhub_agent::ImagineSource for ChatImagine {
+impl nyx_agent::ImagineSource for ChatImagine {
     fn ready(&self) -> bool {
         ready()
     }
@@ -200,7 +200,7 @@ pub fn ready() -> bool {
         && (own::signed_in(&Keychain).is_some()
             || crate::oauth::signed_in(&crate::oauth::Keychain).is_some()
             || crate::credential::load_key().is_ok()
-            || grokhub_agent::route::local_image::can_draw_here())
+            || nyx_agent::route::local_image::can_draw_here())
 }
 
 /// Imagine's own sign-in in progress. The device code stays here.
@@ -287,7 +287,7 @@ fn tiles(config_dir: &Path, wall: &ImagineWall) -> Vec<Tile> {
             let name = served_name(config_dir, &g.path_a)?;
             Some(Tile {
                 id: g.id.clone(),
-                video: grokhub_core::imagine_is_video_path(&name),
+                video: nyx_core::imagine_is_video_path(&name),
                 name,
                 title: g.title.clone(),
                 prompt: g.prompt.clone(),
@@ -312,13 +312,13 @@ pub fn load(config_dir: &Path, ready: bool) -> Result<Page, String> {
 fn friendly(err: &str) -> String {
     let err = err.trim();
     // Chat's both-ways setup line and on-device kit messages stay as written.
-    if err == grokhub_agent::route::local_image::NO_SOURCE
-        || err == grokhub_agent::route::local_image::NOT_SET_UP
-        || err == grokhub_agent::route::local_image::NEEDS_GUARD
-        || err == grokhub_agent::route::local_image::PAUSED
+    if err == nyx_agent::route::local_image::NO_SOURCE
+        || err == nyx_agent::route::local_image::NOT_SET_UP
+        || err == nyx_agent::route::local_image::NEEDS_GUARD
+        || err == nyx_agent::route::local_image::PAUSED
     {
         err.to_string()
-    } else if err == grokhub_core::XAI_NEED_SIGNIN
+    } else if err == nyx_core::XAI_NEED_SIGNIN
         || err.starts_with("HTTP 401")
         || err.starts_with("HTTP 403")
     {
@@ -367,7 +367,7 @@ pub fn generate(
 ) -> Result<Made, String> {
     let (tool, args) = tool_args(req)?;
     let dir = media_dir(config_dir);
-    let out = grokhub_agent::run_media_tool(tool, &args, api, stop, &dir);
+    let out = nyx_agent::run_media_tool(tool, &args, api, stop, &dir);
     if out.failed {
         return Err(friendly(&out.text));
     }
@@ -430,7 +430,7 @@ fn make_signed(
     signed: Result<(String, bool), String>,
 ) -> Result<Made, String> {
     let run = |bearer: &str| {
-        let api = grokhub_agent::imagine_client(bearer);
+        let api = nyx_agent::imagine_client(bearer);
         generate(config_dir, req, api.as_ref(), stop, now_ms)
     };
     match signed {
@@ -469,7 +469,7 @@ fn pin(
         while wall.gifs.iter().any(|g| g.id == format!("gen-{at:x}")) {
             at += 1;
         }
-        let mut gif = grokhub_core::wall_gif_from_generation(path, prompt, at, aspect);
+        let mut gif = nyx_core::wall_gif_from_generation(path, prompt, at, aspect);
         let ext = Path::new(path)
             .extension()
             .and_then(|e| e.to_str())
@@ -490,7 +490,7 @@ fn pin(
 fn keep(config_dir: &Path, mut wall: ImagineWall, now_ms: u64) -> Result<(), String> {
     let wdir = wall_dir(config_dir);
     let (kept, evicted) =
-        grokhub_core::wall_evict(std::mem::take(&mut wall.gifs), grokhub_core::WALL_GIF_MAX);
+        nyx_core::wall_evict(std::mem::take(&mut wall.gifs), nyx_core::WALL_GIF_MAX);
     wall.gifs = kept;
     wall.last_ms = now_ms;
     write_wall(config_dir, &wall)?;
@@ -555,7 +555,7 @@ pub fn paint_cover(
             "resolution": "1k",
             "quality": "low",
         });
-        let out = grokhub_agent::run_media_tool("image_generate", &args, api, stop, &wdir);
+        let out = nyx_agent::run_media_tool("image_generate", &args, api, stop, &wdir);
         if out.failed {
             return Err(friendly(&out.text));
         }
@@ -630,7 +630,7 @@ pub fn image(config_dir: &Path, name: &str) -> Result<String, String> {
 /// `path` as a data URL, up to the media file cap.
 fn data_url(path: &Path, mime: &str) -> Result<String, String> {
     let len = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
-    if len > grokhub_core::MEDIA_FILE_CAP {
+    if len > nyx_core::MEDIA_FILE_CAP {
         return Err("That file is too big to show.".into());
     }
     let bytes = std::fs::read(path).map_err(|_| "That file is gone.".to_string())?;
@@ -812,7 +812,7 @@ mod tests {
 
     struct Dirs {
         config: PathBuf,
-        _guard: grokhub_agent::perm::ConfigGuard,
+        _guard: nyx_agent::perm::ConfigGuard,
     }
 
     impl Drop for Dirs {
@@ -825,11 +825,11 @@ mod tests {
         let config = std::env::temp_dir().join(format!(
             "grokhub-shell-imagine-{name}-{}-{}",
             std::process::id(),
-            grokhub_core::now_ms()
+            nyx_core::now_ms()
         ));
         let _ = std::fs::remove_dir_all(&config);
         std::fs::create_dir_all(&config).expect("cfg");
-        let guard = grokhub_agent::perm::ConfigGuard::set(&config);
+        let guard = nyx_agent::perm::ConfigGuard::set(&config);
         Dirs {
             config,
             _guard: guard,
@@ -1037,7 +1037,7 @@ mod tests {
     fn a_wall_cover_is_two_low_1k_stills_in_the_wall_folder() {
         let d = dirs("cover");
         let api = FakeImagine::default();
-        let tall = grokhub_core::WALL_SEEDS.iter().find(|s| s.tall).unwrap();
+        let tall = nyx_core::WALL_SEEDS.iter().find(|s| s.tall).unwrap();
         let gif = paint_cover(&d.config, &api, &|| false, tall, "abc", NOW).unwrap();
         let posts = api.posts.lock().unwrap();
         assert_eq!(posts.len(), 2);
@@ -1065,7 +1065,7 @@ mod tests {
         );
         drop(posts);
 
-        let wide = grokhub_core::WALL_SEEDS.iter().find(|s| !s.tall).unwrap();
+        let wide = nyx_core::WALL_SEEDS.iter().find(|s| !s.tall).unwrap();
         let api = FakeImagine::default();
         paint_cover(&d.config, &api, &|| false, wide, "def", NOW).unwrap();
         assert_eq!(
@@ -1095,7 +1095,7 @@ mod tests {
     #[test]
     fn a_cover_keeps_one_frame_when_the_second_fails_and_none_when_the_first_does() {
         let d = dirs("cover-half");
-        let seed = &grokhub_core::WALL_SEEDS[0];
+        let seed = &nyx_core::WALL_SEEDS[0];
         let gif = paint_cover(
             &d.config,
             &SecondFails(FakeImagine::default()),
@@ -1122,7 +1122,7 @@ mod tests {
     #[test]
     fn stop_after_the_first_still_paints_no_cover_and_keeps_no_frame() {
         let d = dirs("cover-stopped");
-        let seed = &grokhub_core::WALL_SEEDS[0];
+        let seed = &nyx_core::WALL_SEEDS[0];
         let api = FakeImagine::default();
         // Stop lands once the first still has gone out.
         let stop = || !api.posts.lock().unwrap().is_empty();
@@ -1138,7 +1138,7 @@ mod tests {
         let wdir = wall_dir(&d.config);
         std::fs::create_dir_all(&wdir).unwrap();
         let mut wall = ImagineWall::default();
-        for i in 0..grokhub_core::WALL_GIF_MAX as u64 {
+        for i in 0..nyx_core::WALL_GIF_MAX as u64 {
             let file = wdir.join(format!("gen-{i}_a.png"));
             std::fs::write(&file, png()).unwrap();
             let path = file.display().to_string();
@@ -1166,7 +1166,7 @@ mod tests {
     #[test]
     fn offline_only_refuses_before_anything_is_sent() {
         let d = dirs("offline");
-        let _on = grokhub_core::offline::force_for_thread(true);
+        let _on = nyx_core::offline::force_for_thread(true);
         let api = FakeImagine::default();
         let err = generate(
             &d.config,
@@ -1176,7 +1176,7 @@ mod tests {
             NOW,
         )
         .unwrap_err();
-        assert_eq!(err, *grokhub_core::offline::OFFLINE_MSG);
+        assert_eq!(err, *nyx_core::offline::OFFLINE_MSG);
         assert!(api.posts.lock().unwrap().is_empty());
         assert_eq!(files(&media_dir(&d.config)), 0);
         assert!(!d.config.join(WALL_FILE).exists());
@@ -1185,7 +1185,7 @@ mod tests {
     #[test]
     fn a_missing_or_refused_key_asks_to_sign_in() {
         let d = dirs("signin");
-        let blocked = grokhub_agent::imagine_client("  ");
+        let blocked = nyx_agent::imagine_client("  ");
         let err = generate(
             &d.config,
             &req("a cabin", 1, Kind::Image),
@@ -1195,7 +1195,7 @@ mod tests {
         )
         .unwrap_err();
         // Signed out and no picture model: name both ways to set one up.
-        assert_eq!(err, grokhub_agent::route::local_image::NO_SOURCE);
+        assert_eq!(err, nyx_agent::route::local_image::NO_SOURCE);
         let refused = FakeImagine {
             fail: Some("HTTP 403 {\"error\":\"scope\"}"),
             ..Default::default()
@@ -1230,7 +1230,7 @@ mod tests {
         let signed_out = || Err(NEED_SIGNIN.to_string());
         let still = req("a cabin", 1, Kind::Image);
         let err = make_signed(&d.config, &still, &|| false, NOW, signed_out()).unwrap_err();
-        assert_eq!(err, grokhub_agent::route::local_image::NO_SOURCE);
+        assert_eq!(err, nyx_agent::route::local_image::NO_SOURCE);
         let video = req("a cabin", 1, Kind::Video);
         let err = make_signed(&d.config, &video, &|| false, NOW, signed_out()).unwrap_err();
         assert_eq!(err, NEED_SIGNIN);
@@ -1261,13 +1261,13 @@ mod tests {
             Ok(("chat".to_string(), false))
         );
         assert_eq!(
-            pick_bearer(Err(grokhub_core::IMAGINE_SIGN_IN_AGAIN.into()), || Ok(
+            pick_bearer(Err(nyx_core::IMAGINE_SIGN_IN_AGAIN.into()), || Ok(
                 "key".into()
             )),
             Ok(("key".to_string(), false))
         );
         assert_eq!(
-            pick_bearer(Err(grokhub_core::IMAGINE_SIGN_IN_AGAIN.into()), || Err(
+            pick_bearer(Err(nyx_core::IMAGINE_SIGN_IN_AGAIN.into()), || Err(
                 NEED_SIGNIN.into()
             )),
             Err("Your Imagine sign-in ended. Sign out, then sign in again.".to_string())
@@ -1508,7 +1508,7 @@ mod tests {
         let outside = std::env::temp_dir().join(format!(
             "grokhub-shell-outside-{}-{}.png",
             std::process::id(),
-            grokhub_core::now_ms()
+            nyx_core::now_ms()
         ));
         std::fs::write(&outside, png()).unwrap();
         let link = media.join("image-3-local.png");

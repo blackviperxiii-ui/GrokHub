@@ -2,15 +2,15 @@
 
 ## Owns
 - Opt-in local watchers that post one Pulse suggestion when metadata-only signals fire (game news, GPU driver offer, disk, crashes, OS packages, peripherals).
-- Pure rules in `crates/grokhub-core/src/nudge_watchers.rs`; Know me tags via `know_me.rs` when `know-me.json` exists.
+- Pure rules in `crates/nyx-core/src/nudge_watchers.rs`; Know me tags via `know_me.rs` when `know-me.json` exists.
 - Cabin collectors and Settings toggles in `nudge_watchers_ui.rs`; ledger in `nudge-watchers.json`.
 
 ## Quick commands
-- `cargo test -p grokhub-core nudge_watchers --locked -- --test-threads=1`
+- `cargo test -p nyx-core nudge_watchers --locked -- --test-threads=1`
 
 ## Key files
-- `crates/grokhub-core/src/nudge_watchers.rs`: detect, cooldown, daily cap, card shape.
-- `crates/grokhub-core/src/know_me.rs`: optional tag load.
+- `crates/nyx-core/src/nudge_watchers.rs`: detect, cooldown, daily cap, card shape.
+- `crates/nyx-core/src/know_me.rs`: optional tag load.
 - the retired cabin's nudge_watchers_ui.rs: tick_nudge_watchers, Settings UI.
 - the retired cabin's config.rs: `nudge_watchers` in `app.json`.
 
@@ -30,4 +30,4 @@
 - Steam patch nudges need a second news gid per app after the ledger seeds the first.
 
 ## See also
-- [grokhub-core](grokhub-core.md), app-module
+- [nyx-core](nyx-core.md), app-module

@@ -8,10 +8,10 @@
 
 use std::path::Path;
 
-use grokhub_agent::harness::weekly_review as wr;
-use grokhub_agent::harness::ChangeKind;
-use grokhub_core::self_review::{self as sr, CardTarget};
-use grokhub_core::UpdateCard;
+use nyx_agent::harness::weekly_review as wr;
+use nyx_agent::harness::ChangeKind;
+use nyx_core::self_review::{self as sr, CardTarget};
+use nyx_core::UpdateCard;
 
 pub const GONE: &str = "That card is gone. The page now shows what is left.";
 pub const NOT_WAITING: &str =
@@ -102,9 +102,9 @@ pub fn apply(config_dir: &Path, id: &str, now: u64) -> Result<String, String> {
     wr::remove_pending(config_dir, &card.source_id)?;
     let mut trial = done.trial.map(|v| wr::trial_card(&v));
     crate::pulse::edit_cards(config_dir, &mut |cards| {
-        let mut n = usize::from(grokhub_core::dismiss_update_at(cards, id, now));
+        let mut n = usize::from(nyx_core::dismiss_update_at(cards, id, now));
         if let Some(note) = trial.take() {
-            n += usize::from(grokhub_core::post_update(cards, note));
+            n += usize::from(nyx_core::post_update(cards, note));
         }
         n
     })?;

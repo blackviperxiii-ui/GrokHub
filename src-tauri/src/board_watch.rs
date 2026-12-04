@@ -6,10 +6,10 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use grokhub_agent::perm::ConfigGuard;
-use grokhub_agent::{ContentPart, InputItem, Usage};
-use grokhub_core::board_watch::{tick as tick_board_watch, StartOrder};
-use grokhub_core::ProjectKind;
+use nyx_agent::perm::ConfigGuard;
+use nyx_agent::{ContentPart, InputItem, Usage};
+use nyx_core::board_watch::{tick as tick_board_watch, StartOrder};
+use nyx_core::ProjectKind;
 
 /// Background poll. Does nothing until a saved config turns the watcher on.
 pub fn start(config_dir: PathBuf) {
@@ -22,21 +22,21 @@ pub fn start(config_dir: PathBuf) {
 }
 
 fn tick_once(config_dir: &Path) -> Duration {
-    let _pin = grokhub_agent::perm::ConfigGuard::set(config_dir);
+    let _pin = nyx_agent::perm::ConfigGuard::set(config_dir);
     let registry = crate::board_watch_cmd::registry();
     let tick = tick_board_watch(
         config_dir,
         &registry,
-        grokhub_core::now_ms(),
+        nyx_core::now_ms(),
         std::process::id(),
         &mut |order| start_code_session(config_dir, order),
     );
-    grokhub_core::board_watch_wait(&tick)
+    nyx_core::board_watch_wait(&tick)
 }
 
 /// Open a Code session for a claimed card. Ask only: no approval is granted.
 pub fn start_code_session(config_dir: &Path, order: &StartOrder) -> Result<String, String> {
-    if order.grants_approval() || !matches!(order.permission, grokhub_core::StartPermission::Ask) {
+    if order.grants_approval() || !matches!(order.permission, nyx_core::StartPermission::Ask) {
         return Err("board watcher never auto-approves".into());
     }
     let nodes = crate::projects::load(config_dir)?;
@@ -49,7 +49,7 @@ pub fn start_code_session(config_dir: &Path, order: &StartOrder) -> Result<Strin
     }
     let id = session_id(&order.card_key);
     let _config = ConfigGuard::set(config_dir);
-    grokhub_agent::record_turn(
+    nyx_agent::record_turn(
         &id,
         &project.path,
         "",
@@ -61,7 +61,7 @@ pub fn start_code_session(config_dir: &Path, order: &StartOrder) -> Result<Strin
         "",
         &order.title,
     )?;
-    grokhub_agent::rename_session(&id, &order.title)?;
+    nyx_agent::rename_session(&id, &order.title)?;
     crate::code_sessions::Folders::open(config_dir).bind(&id, Path::new(&project.path));
     Ok(id)
 }
@@ -78,13 +78,13 @@ fn session_id(card_key: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use grokhub_core::board_watch::{BoardCard, ProjectBoard};
+    use nyx_core::board_watch::{BoardCard, ProjectBoard};
 
     fn dir(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!(
             "grokhub-board-host-{name}-{}-{}",
             std::process::id(),
-            grokhub_core::now_ms()
+            nyx_core::now_ms()
         ));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
@@ -96,7 +96,7 @@ mod tests {
         std::fs::create_dir(&folder).unwrap();
         crate::projects::save(
             d,
-            &[grokhub_core::ProjectNode {
+            &[nyx_core::ProjectNode {
                 id: "proj-1".into(),
                 name: "Example".into(),
                 kind: ProjectKind::Project,
@@ -145,8 +145,8 @@ mod tests {
         let src = include_str!("board_watch.rs");
         assert!(src.contains("GithubBoard::live()"));
         assert!(src.contains("ObsidianBoard::live()"));
-        assert_eq!(grokhub_agent::board_github::DELIVERY, "poll");
-        assert_eq!(grokhub_agent::board_obsidian::DELIVERY, "poll");
+        assert_eq!(nyx_agent::board_github::DELIVERY, "poll");
+        assert_eq!(nyx_agent::board_obsidian::DELIVERY, "poll");
         for parts in [["Perm", "Mode"], ["Approve", "Always"]] {
             let needle: String = parts.into_iter().collect();
             assert!(!src.contains(&needle), "{needle} is in the shell watcher");

@@ -609,17 +609,17 @@ fn the_speed_test_waits_while_local_ai_is_switched_off() {
     let d = std::env::temp_dir().join(format!(
         "grokhub-shell-speed-off-{}-{}",
         std::process::id(),
-        grokhub_core::now_ms()
+        nyx_core::now_ms()
     ));
     std::fs::create_dir_all(&d).unwrap();
     std::fs::write(d.join("app.json"), r#"{"localModel":false}"#).unwrap();
-    grokhub_agent::route::host::sync(&d);
+    nyx_agent::route::host::sync(&d);
     assert_eq!(
         speed_test(&d),
         Err("Turn on Use Local AI on this computer first, then run the speed test.".to_string())
     );
     assert!(
-        !grokhub_agent::route::local::switched_on(),
+        !nyx_agent::route::local::switched_on(),
         "the router's local route stays off"
     );
     std::fs::write(d.join("app.json"), "{}").unwrap();
@@ -716,7 +716,7 @@ fn concurrent_saves_stay_consistent_and_preserve_case_distinct_notices() {
     let dir = std::env::temp_dir().join(format!(
         "grokhub-local-ai-concurrent-{}-{}",
         std::process::id(),
-        grokhub_core::now_ms()
+        nyx_core::now_ms()
     ));
     let _ = std::fs::remove_dir_all(&dir);
     let clamped = LocalAiConfig {
@@ -759,7 +759,7 @@ fn auto_switch_too_slow_defaults_off_and_applies_to_sidecar() {
     let dir = std::env::temp_dir().join(format!(
         "grokhub-local-ai-auto-switch-{}-{}",
         std::process::id(),
-        grokhub_core::now_ms()
+        nyx_core::now_ms()
     ));
     let _ = std::fs::remove_dir_all(&dir);
     let defaults = load(&dir);

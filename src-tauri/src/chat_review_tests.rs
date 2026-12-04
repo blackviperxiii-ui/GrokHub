@@ -1,10 +1,10 @@
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
 
-use grokhub_agent::harness::{self as hx, append_span, fixture_span, outcome_from_spans};
-use grokhub_agent::{ContentPart, InputItem, Usage};
-use grokhub_core::review_pass::{load_suggestions, SUGGESTIONS_FILE};
-use grokhub_core::{LocalClock, UpdateKind};
+use nyx_agent::harness::{self as hx, append_span, fixture_span, outcome_from_spans};
+use nyx_agent::{ContentPart, InputItem, Usage};
+use nyx_core::review_pass::{load_suggestions, SUGGESTIONS_FILE};
+use nyx_core::{LocalClock, UpdateKind};
 
 use super::*;
 
@@ -35,7 +35,7 @@ fn at(hour: u32) -> LocalClock {
 
 /// A saved chat where you said each of `asks`, each answered.
 fn chat(dir: &Path, id: &str, asks: &[&str]) {
-    let _config = grokhub_agent::perm::ConfigGuard::set(dir);
+    let _config = nyx_agent::perm::ConfigGuard::set(dir);
     let say = |role: &str, text: &str| InputItem::Message {
         role: role.into(),
         content: vec![ContentPart::InputText(text.into())],
@@ -44,7 +44,7 @@ fn chat(dir: &Path, id: &str, asks: &[&str]) {
         .iter()
         .flat_map(|a| [say("user", a), say("assistant", "Done.")])
         .collect();
-    grokhub_agent::record_turn(
+    nyx_agent::record_turn(
         id,
         "/home/user",
         "grok-test",
@@ -210,7 +210,7 @@ fn a_broken_suggestions_file_holds_without_a_call() {
 #[test]
 fn a_scratch_chat_is_never_read() {
     let d = temp_dir("scratch");
-    tidy_week(&d, &grokhub_agent::scratch::shell_id(true, "1"));
+    tidy_week(&d, &nyx_agent::scratch::shell_id(true, "1"));
     let model = Model::answering(TIDY_SKILL);
     assert_eq!(
         model.step(&d, TODAY, 21),
@@ -267,7 +267,7 @@ fn a_dismissed_or_turned_down_skill_does_not_come_back() {
     model.step(&d, TODAY, 21);
     let id = crate::pulse::cards(&d).unwrap()[0].id.clone();
     {
-        let _config = grokhub_agent::perm::ConfigGuard::set(&d);
+        let _config = nyx_agent::perm::ConfigGuard::set(&d);
         crate::pulse::act(&d, &id, crate::pulse::Act::Dismiss, &day(), NOW).unwrap();
     }
     assert!(skill_ideas(&d).is_empty());
@@ -296,7 +296,7 @@ fn add_skill_saves_it_and_takes_the_idea_off() {
     tidy_week(&d, "shell-1");
     Model::answering(TIDY_SKILL).step(&d, TODAY, 21);
     let id = crate::pulse::cards(&d).unwrap()[0].id.clone();
-    let _config = grokhub_agent::perm::ConfigGuard::set(&d);
+    let _config = nyx_agent::perm::ConfigGuard::set(&d);
     let page = crate::pulse::act(&d, &id, crate::pulse::Act::AddSkill, &day(), NOW).unwrap();
     assert!(page.ideas.iter().all(|g| g.ideas.is_empty()));
     let md = std::fs::read_to_string(d.join("skills/tidy-board/SKILL.md")).unwrap();
@@ -317,7 +317,7 @@ fn add_skill_leaves_a_skill_you_already_have() {
     let mine = d.join("skills/tidy-board");
     std::fs::create_dir_all(&mine).unwrap();
     std::fs::write(mine.join("SKILL.md"), "my own steps\n").unwrap();
-    let _config = grokhub_agent::perm::ConfigGuard::set(&d);
+    let _config = nyx_agent::perm::ConfigGuard::set(&d);
     assert_eq!(
         crate::pulse::act(&d, &id, crate::pulse::Act::AddSkill, &day(), NOW).unwrap_err(),
         "You already have a skill called tidy-board."
@@ -335,7 +335,7 @@ const PATCH: &str = "SUGGEST_SKILL_PATCH: weekly-report | every Friday | 1. open
 fn report_skill(dir: &Path) {
     let folder = dir.join("skills/weekly-report");
     std::fs::create_dir_all(&folder).unwrap();
-    let md = grokhub_core::render_skill_md(&grokhub_core::SkillMd {
+    let md = nyx_core::render_skill_md(&nyx_core::SkillMd {
         name: "weekly-report".into(),
         description: "a report".into(),
         instructions: REPORT_STEPS.into(),
@@ -370,7 +370,7 @@ fn report_run(dir: &Path) {
         false,
         at + 2,
     );
-    grokhub_core::outcome::append_outcome(dir, &o).unwrap();
+    nyx_core::outcome::append_outcome(dir, &o).unwrap();
 }
 
 #[test]
@@ -472,12 +472,12 @@ fn tool_calls_and_their_output_never_reach_the_digest() {
     let d = temp_dir("tools");
     tidy_week(&d, "shell-1");
     {
-        let _config = grokhub_agent::perm::ConfigGuard::set(&d);
+        let _config = nyx_agent::perm::ConfigGuard::set(&d);
         let say = |role: &str, text: &str| InputItem::Message {
             role: role.into(),
             content: vec![ContentPart::InputText(text.into())],
         };
-        grokhub_agent::record_turn(
+        nyx_agent::record_turn(
             "shell-2",
             "/home/user",
             "grok-test",
@@ -564,7 +564,7 @@ fn a_skill_you_turned_off_still_counts_as_one_you_have() {
         "---\nname: tidy-board\n---\n\nmy steps\n",
     )
     .unwrap();
-    grokhub_agent::set_skill_off_in(&d.join("skills"), "tidy-board", true).unwrap();
+    nyx_agent::set_skill_off_in(&d.join("skills"), "tidy-board", true).unwrap();
     tidy_week(&d, "shell-1");
     let seen = std::cell::RefCell::new(String::new());
     let call = |_: &str, digest: &str| {
@@ -594,9 +594,9 @@ fn add_skill_again_after_a_save_that_stuck_takes_the_idea_off() {
     Model::answering(TIDY_SKILL).step(&d, TODAY, 21);
     let card = crate::pulse::cards(&d).unwrap().remove(0);
     // An earlier Add saved the skill, but the card stayed up.
-    let md = grokhub_core::skill_from_suggestion(card.skill.as_ref().unwrap()).unwrap();
-    grokhub_agent::skill_write::save_skill(&d, &md).unwrap();
-    let _config = grokhub_agent::perm::ConfigGuard::set(&d);
+    let md = nyx_core::skill_from_suggestion(card.skill.as_ref().unwrap()).unwrap();
+    nyx_agent::skill_write::save_skill(&d, &md).unwrap();
+    let _config = nyx_agent::perm::ConfigGuard::set(&d);
     crate::pulse::act(&d, &card.id, crate::pulse::Act::AddSkill, &day(), NOW).unwrap();
     assert!(skill_ideas(&d).is_empty());
     assert!(

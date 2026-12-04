@@ -1,5 +1,5 @@
 use super::*;
-use grokhub_core::release_verify::ReleaseAsset;
+use nyx_core::release_verify::ReleaseAsset;
 
 fn v(s: &str) -> Version {
     Version::parse(s).expect("semver")

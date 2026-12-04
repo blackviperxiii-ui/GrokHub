@@ -2,7 +2,7 @@
 //! keys). `ui/src/paletteSynonyms.json` is the table the palette reads; this
 //! checks each word still finds the same row in the cabin's `filter_palette`.
 
-use grokhub_core::shortcuts::filter_palette;
+use nyx_core::shortcuts::filter_palette;
 use serde::Deserialize;
 
 #[derive(Deserialize)]

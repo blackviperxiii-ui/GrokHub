@@ -1,0 +1,1892 @@
+use super::super::local_scale;
+use super::*;
+
+fn m(id: &str) -> &'static LocalModel {
+    local_setup::model_by_id(id).expect("catalog model")
+}
+
+fn file(id: &str) -> PathBuf {
+    PathBuf::from("/models").join(m(id).file)
+}
+
+fn tmp(label: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "grokhub-swap-{label}-{}-{}",
+        std::process::id(),
+        super::super::local_sidecar::unix_ms()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+const BIG: &str = "gemma-4-12b-it-abliterated-q4_k";
+const MID: &str = "gemma-4-e4b-it-abliterated-q4_k";
+const SMALL: &str = "gemma-4-e2b-it-abliterated-q4_k";
+
+fn disk() -> Vec<(&'static LocalModel, PathBuf)> {
+    [BIG, MID, SMALL]
+        .iter()
+        .map(|id| (m(id), file(id)))
+        .collect()
+}
+
+fn now<'a>(home: &'a Path, on_disk: &'a [(&'static LocalModel, PathBuf)]) -> Now<'a> {
+    Now {
+        home,
+        loaded: None,
+        on_disk,
+        paired: &[],
+        loaded_paired: false,
+        refused: &[],
+        low_battery: false,
+        kept_loaded: false,
+        forced: false,
+        in_flight: 0,
+        background_in_flight: 0,
+        secs_since_swap: u64::MAX,
+        need: Need::Normal,
+        scale: Scale::default(),
+        task: None,
+        dynamic: true,
+        marks: &NO_MARKS,
+        chat: None,
+    }
+}
+
+static NO_MARKS: Marks = Marks::new();
+
+#[test]
+fn the_pick_runs_and_a_low_battery_swaps_to_the_smallest_model_and_back() {
+    let disk = disk();
+    let home = file(BIG);
+    let n = now(&home, &disk);
+    assert_eq!(
+        plan(n),
+        Plan::Load {
+            model: home.clone(),
+            stand_in: None
+        },
+        "nothing runs: the pick starts"
+    );
+    let running = Now {
+        loaded: Some((&home, None)),
+        ..n
+    };
+    assert_eq!(plan(running), Plan::Keep);
+
+    let low = Now {
+        low_battery: true,
+        ..running
+    };
+    assert_eq!(
+        plan(low),
+        Plan::Load {
+            model: file(SMALL),
+            stand_in: Some(StandIn::LowBattery)
+        }
+    );
+    let small = file(SMALL);
+    let on_small = Now {
+        loaded: Some((&small, Some(StandIn::LowBattery))),
+        ..low
+    };
+    assert_eq!(
+        plan(on_small),
+        Plan::Keep,
+        "it stays while the battery is low"
+    );
+    assert_eq!(
+        plan(Now {
+            low_battery: false,
+            ..on_small
+        }),
+        Plan::Later {
+            model: home.clone(),
+            stand_in: None
+        },
+        "the pick comes back once the battery is fine, after the reply on the small one"
+    );
+}
+
+#[test]
+fn a_model_in_use_kept_loaded_or_just_swapped_is_not_swapped() {
+    let disk = disk();
+    let home = file(BIG);
+    let low = Now {
+        loaded: Some((&home, None)),
+        low_battery: true,
+        ..now(&home, &disk)
+    };
+    assert_eq!(
+        plan(Now {
+            in_flight: 1,
+            ..low
+        }),
+        Plan::Keep,
+        "a request in flight keeps its model"
+    );
+    assert_eq!(
+        plan(Now {
+            in_flight: 1,
+            background_in_flight: 1,
+            ..low
+        }),
+        Plan::Keep,
+        "without an ask, background work in flight keeps its model too"
+    );
+    assert_eq!(
+        plan(Now {
+            secs_since_swap: SWAP_COOLDOWN_SECS - 1,
+            ..low
+        }),
+        Plan::Keep,
+        "no second swap inside the cooldown"
+    );
+    assert_eq!(
+        plan(Now {
+            kept_loaded: true,
+            ..low
+        }),
+        Plan::Keep
+    );
+    assert_eq!(
+        plan(Now {
+            forced: true,
+            ..low
+        }),
+        Plan::Keep
+    );
+    let smallest = file(SMALL);
+    assert_eq!(
+        plan(Now {
+            home: &smallest,
+            loaded: Some((&smallest, None)),
+            ..low
+        }),
+        Plan::Keep,
+        "nothing smaller than the pick is on disk"
+    );
+}
+
+#[test]
+fn a_pick_that_ran_out_of_memory_gets_the_largest_smaller_model_until_the_next_unload() {
+    let disk = disk();
+    let home = file(BIG);
+    assert_eq!(out_of_memory_stand_in(&home, &disk), Some(file(MID)));
+    assert_eq!(out_of_memory_stand_in(&file(SMALL), &disk), None);
+    assert_eq!(
+        out_of_memory_stand_in(Path::new("/x/custom.gguf"), &disk),
+        None
+    );
+    let mid = file(MID);
+    let standing = Now {
+        loaded: Some((&mid, Some(StandIn::OutOfMemory))),
+        ..now(&home, &disk)
+    };
+    assert_eq!(
+        plan(standing),
+        Plan::Keep,
+        "no retry of the start that failed"
+    );
+    assert_eq!(
+        plan(Now {
+            low_battery: true,
+            ..standing
+        }),
+        Plan::Load {
+            model: file(SMALL),
+            stand_in: Some(StandIn::LowBattery)
+        }
+    );
+}
+
+#[test]
+fn the_idle_timer_grows_after_quick_reloads_and_shrinks_after_late_ones() {
+    let base = 600;
+    assert_eq!(learn(600, base, 30), 1_200);
+    assert_eq!(learn(2_400, base, 5), LEARNED_MAX_SECS);
+    assert_eq!(
+        learn(1_200, base, 10 * 60),
+        1_200,
+        "an ordinary gap changes nothing"
+    );
+    assert_eq!(learn(1_200, base, RELOAD_LATE_SECS + 1), 600);
+    assert_eq!(
+        learn(600, base, RELOAD_LATE_SECS + 1),
+        600,
+        "never below the default"
+    );
+
+    let dir = tmp("learn");
+    let model = file(BIG);
+    assert_eq!(learned_secs(&dir, &model, base), base);
+    save_learned(&dir, &model, 1_200).unwrap();
+    save_learned(&dir, &file(SMALL), 2_400).unwrap();
+    assert_eq!(learned_secs(&dir, &model, base), 1_200);
+    assert_eq!(learned_secs(&dir, &file(SMALL), base), 2_400);
+}
+
+#[test]
+fn only_downloaded_chat_models_count_as_on_disk() {
+    let dir = tmp("disk");
+    let chat = m(MID);
+    std::fs::write(nyx_core::model_download::final_path(&dir, chat), b"x").unwrap();
+    let found = on_disk(&[dir.clone(), dir.join("missing")]);
+    assert_eq!(
+        found.iter().map(|(m, _)| m.id).collect::<Vec<_>>(),
+        vec![chat.id]
+    );
+}
+
+fn free_room() -> local_scale::Room {
+    local_scale::Room {
+        free_vram_mb: Some(16_000),
+        free_ram_mb: 32_000,
+        cpu_busy_pct: Some(10),
+        on_battery: false,
+        unified: false,
+    }
+}
+
+fn with_room(room: local_scale::Room) -> Scale {
+    Scale {
+        room: Some(room),
+        ..Scale::default()
+    }
+}
+
+#[test]
+fn a_hard_task_on_a_free_computer_steps_up_to_the_biggest_model_that_fits() {
+    let disk = disk();
+    let home = file(MID);
+    let hard = Now {
+        need: Need::Hard,
+        scale: with_room(free_room()),
+        ..now(&home, &disk)
+    };
+    assert_eq!(
+        plan(hard),
+        Plan::Load {
+            model: file(BIG),
+            stand_in: Some(StandIn::Performance)
+        },
+        "nothing runs: the bigger model starts at once"
+    );
+    assert_eq!(
+        plan(Now {
+            loaded: Some((&home, None)),
+            ..hard
+        }),
+        Plan::Later {
+            model: file(BIG),
+            stand_in: Some(StandIn::Performance)
+        },
+        "the pick runs: the reply starts on it and the bigger model loads after"
+    );
+    assert_eq!(
+        plan(Now {
+            need: Need::Normal,
+            ..hard
+        }),
+        Plan::Load {
+            model: home.clone(),
+            stand_in: None
+        },
+        "an everyday task gets the pick"
+    );
+    let busy = local_scale::Room {
+        cpu_busy_pct: Some(80),
+        ..free_room()
+    };
+    assert_eq!(
+        plan(Now {
+            scale: with_room(busy),
+            ..hard
+        }),
+        Plan::Load {
+            model: home.clone(),
+            stand_in: None
+        },
+        "a busy CPU gets no step up"
+    );
+    let battery = local_scale::Room {
+        on_battery: true,
+        ..free_room()
+    };
+    assert_eq!(
+        plan(Now {
+            scale: with_room(battery),
+            ..hard
+        }),
+        Plan::Load {
+            model: home.clone(),
+            stand_in: None
+        },
+        "on battery there is no step up"
+    );
+    let small = local_scale::Room {
+        free_vram_mb: Some(4_000),
+        free_ram_mb: 6_000,
+        ..free_room()
+    };
+    assert_eq!(
+        plan(Now {
+            scale: with_room(small),
+            ..hard
+        }),
+        Plan::Load {
+            model: home.clone(),
+            stand_in: None
+        },
+        "no bigger model fits with headroom"
+    );
+}
+
+#[test]
+fn a_bigger_model_stays_between_asks_and_steps_down_when_the_computer_gets_busy() {
+    let disk = disk();
+    let home = file(MID);
+    let big = file(BIG);
+    let on_big = Now {
+        loaded: Some((&big, Some(StandIn::Performance))),
+        scale: with_room(free_room()),
+        ..now(&home, &disk)
+    };
+    assert_eq!(plan(on_big), Plan::Keep, "a light ask in between keeps it");
+    let busy = local_scale::Room {
+        cpu_busy_pct: Some(80),
+        ..free_room()
+    };
+    assert_eq!(
+        plan(Now {
+            scale: with_room(busy),
+            ..on_big
+        }),
+        Plan::Load {
+            model: home.clone(),
+            stand_in: None
+        }
+    );
+    let scale = with_room(busy);
+    assert!(local_scale::step_down_due(m(BIG).run_mb, &scale));
+    assert!(!local_scale::step_down_due(
+        m(BIG).run_mb,
+        &with_room(free_room())
+    ));
+    assert!(
+        !local_scale::step_down_due(m(BIG).run_mb, &Scale::default()),
+        "no reading: it stays"
+    );
+}
+
+#[test]
+fn a_game_runs_the_lightest_model_and_saving_power_lightens_light_tasks() {
+    let disk = disk();
+    let home = file(BIG);
+    let gaming = Now {
+        need: Need::Hard,
+        scale: Scale {
+            gaming: true,
+            ..with_room(free_room())
+        },
+        ..now(&home, &disk)
+    };
+    assert_eq!(
+        plan(gaming),
+        Plan::Load {
+            model: file(SMALL),
+            stand_in: Some(StandIn::Gaming)
+        },
+        "a game gets the lightest model even for a hard task"
+    );
+    let saving = Now {
+        scale: Scale {
+            saving: true,
+            ..Scale::default()
+        },
+        ..now(&home, &disk)
+    };
+    assert_eq!(
+        plan(Now {
+            need: Need::Light,
+            ..saving
+        }),
+        Plan::Load {
+            model: file(SMALL),
+            stand_in: Some(StandIn::Lighter)
+        }
+    );
+    assert_eq!(
+        plan(saving),
+        Plan::Load {
+            model: file(SMALL),
+            stand_in: Some(StandIn::Lighter)
+        },
+        "an everyday task gets the largest model at half the pick or less"
+    );
+    assert_eq!(
+        plan(Now {
+            need: Need::Hard,
+            ..saving
+        }),
+        Plan::Load {
+            model: home.clone(),
+            stand_in: None
+        },
+        "a hard task keeps the pick"
+    );
+    assert_eq!(
+        plan(Now {
+            kept_loaded: true,
+            ..gaming
+        }),
+        Plan::Load {
+            model: home.clone(),
+            stand_in: None
+        },
+        "keep loaded holds the pick"
+    );
+}
+
+#[test]
+fn less_free_memory_than_the_pick_needs_runs_the_largest_model_that_fits() {
+    let disk = disk();
+    let home = file(BIG);
+    let tight = local_scale::Room {
+        free_vram_mb: None,
+        free_ram_mb: 9_000,
+        ..free_room()
+    };
+    assert_eq!(
+        plan(Now {
+            scale: with_room(tight),
+            ..now(&home, &disk)
+        }),
+        Plan::Load {
+            model: file(MID),
+            stand_in: Some(StandIn::Tight)
+        }
+    );
+}
+
+#[test]
+fn a_pick_that_fits_only_without_its_drafter_steps_down_to_a_pair_that_fits() {
+    let disk = disk();
+    let home = file(BIG);
+    // 11 GB free RAM: 8,800 MB usable.
+    let room = local_scale::Room {
+        free_vram_mb: None,
+        free_ram_mb: 11_000,
+        ..free_room()
+    };
+    // The 12B pair needs 9,477 MB; the E4B pair 6,288 fits.
+    let paired = Now {
+        scale: with_room(room),
+        paired: &[BIG, MID],
+        ..now(&home, &disk)
+    };
+    assert_eq!(
+        plan(paired),
+        Plan::Load {
+            model: file(MID),
+            stand_in: Some(StandIn::Tight)
+        }
+    );
+    // Without its drafter on disk the 12B alone (8,399 MB) fits.
+    assert_eq!(
+        plan(Now {
+            paired: &[],
+            ..paired
+        }),
+        Plan::Load {
+            model: home.clone(),
+            stand_in: None
+        }
+    );
+    // Stopping the running 12B frees its drafter too, so it stays.
+    assert_eq!(
+        plan(Now {
+            loaded: Some((&home, None)),
+            loaded_paired: true,
+            scale: with_room(local_scale::Room {
+                free_ram_mb: 1_000,
+                ..room
+            }),
+            ..paired
+        }),
+        Plan::Keep
+    );
+}
+
+#[test]
+fn the_planner_tries_a_pair_the_launch_may_load_and_leaves_the_call_to_it() {
+    let disk = disk();
+    let home = file(BIG);
+    // A 12 GB card with 11,000 MB free and 1,000 MB of RAM free: 11,800 MB
+    // usable. The 12B pair (9,477 MB at its default context) is over the
+    // launch's 8,800 MB GPU budget, but the launch may still load it at a
+    // shorter context, so the planner tries the pick.
+    let room = local_scale::Room {
+        free_vram_mb: Some(11_000),
+        free_ram_mb: 1_000,
+        ..free_room()
+    };
+    let n = Now {
+        scale: with_room(room),
+        paired: &[BIG, MID, SMALL],
+        ..now(&home, &disk)
+    };
+    assert_eq!(
+        plan(n),
+        Plan::Load {
+            model: home.clone(),
+            stand_in: None
+        }
+    );
+    // A 12B that runs without its drafter frees only itself (8,399 MB): with
+    // 1,000 MB free RAM and no VRAM reading the pair no longer fits.
+    let tight = local_scale::Room {
+        free_vram_mb: None,
+        free_ram_mb: 1_000,
+        ..free_room()
+    };
+    let running_alone = Now {
+        loaded: Some((&home, None)),
+        scale: with_room(tight),
+        paired: &[BIG, MID],
+        ..now(&home, &disk)
+    };
+    assert_eq!(
+        plan(running_alone),
+        Plan::Load {
+            model: file(MID),
+            stand_in: Some(StandIn::Tight)
+        }
+    );
+    assert_eq!(
+        plan(Now {
+            loaded_paired: true,
+            ..running_alone
+        }),
+        Plan::Keep
+    );
+}
+
+#[test]
+fn a_stand_in_for_a_refused_pair_stays_while_the_refusal_holds() {
+    let disk = disk();
+    let home = file(BIG);
+    // The planner thinks the 12B fits (no reading), but its launch refused
+    // the pair and the E4B stood in.
+    let refused = [home.clone()];
+    let n = Now {
+        loaded: Some((&file(MID), Some(StandIn::Tight))),
+        paired: &[BIG, MID],
+        ..now(&home, &disk)
+    };
+    assert_eq!(
+        plan(n),
+        Plan::Later {
+            model: home.clone(),
+            stand_in: None
+        },
+        "without the hold it reloads into the same refusal"
+    );
+    assert_eq!(
+        plan(Now {
+            refused: &refused,
+            ..n
+        }),
+        Plan::Keep
+    );
+}
+
+#[test]
+fn a_pair_hold_ends_on_a_new_governor_state_or_more_room_in_its_own_pool() {
+    use super::super::local_autoconfig::{FreeNow, GovState, PairRefusal, Pool};
+    let free = |vram: u64, ram: u64| FreeNow {
+        vram_free_mb: Some(vram),
+        ram_free_mb: Some(ram),
+    };
+    let on = |state: GovState, f: Option<FreeNow>| HoldNow { state, free: f };
+    // Refused on a GPU with 6,000 MB of VRAM and 10,000 MB of RAM free.
+    let gpu = Hold::Pair(PairRefusal {
+        pool: Pool::Vram,
+        free_mb: Some(6_000),
+        state: GovState::Normal,
+        on_gpu: true,
+    });
+    assert!(held(&gpu, &on(GovState::Normal, Some(free(6_000, 10_000)))));
+    assert!(held(&gpu, &on(GovState::Normal, None)), "no reading");
+    assert!(held(&gpu, &on(GovState::Normal, Some(free(8_047, 10_000)))));
+    assert!(!held(
+        &gpu,
+        &on(GovState::Normal, Some(free(8_048, 10_000)))
+    ));
+    // RAM grew but the pair needed VRAM: still held.
+    assert!(held(&gpu, &on(GovState::Normal, Some(free(6_000, 30_000)))));
+    // The governor state changed (Throttle back to Normal, say): released.
+    assert!(!held(
+        &gpu,
+        &on(GovState::Throttle, Some(free(6_000, 10_000)))
+    ));
+    assert!(!held(&gpu, &on(GovState::RampUp, None)));
+    // A GPU pair refused with no VRAM reading has no baseline: neither
+    // more RAM nor a later VRAM reading releases it; a new state does.
+    let blind = Hold::Pair(PairRefusal {
+        pool: Pool::Vram,
+        free_mb: None,
+        state: GovState::Normal,
+        on_gpu: true,
+    });
+    assert!(held(
+        &blind,
+        &on(GovState::Normal, Some(free(30_000, 60_000)))
+    ));
+    assert!(!held(&blind, &on(GovState::Throttle, None)));
+    // A pair sized in RAM (no GPU) is released by RAM.
+    let ram = Hold::Pair(PairRefusal {
+        pool: Pool::Ram,
+        free_mb: Some(10_000),
+        state: GovState::Normal,
+        on_gpu: false,
+    });
+    assert!(held(
+        &ram,
+        &on(GovState::Normal, Some(free(20_000, 12_047)))
+    ));
+    assert!(!held(&ram, &on(GovState::Normal, Some(free(0, 12_048)))));
+    // Out of memory holds until the next unload, whatever happens.
+    let oom = Hold::UntilUnload;
+    assert!(held(
+        &oom,
+        &on(GovState::Throttle, Some(free(90_000, 90_000)))
+    ));
+    let r = Refusals {
+        models: vec![(file(BIG), gpu), (file(MID), oom)],
+        since_ms: 0,
+    };
+    assert_eq!(
+        r.holding(&on(GovState::Normal, Some(free(6_000, 10_000)))),
+        vec![file(BIG), file(MID)]
+    );
+    assert_eq!(
+        r.holding(&on(GovState::Normal, Some(free(9_000, 10_000)))),
+        vec![file(MID)]
+    );
+}
+
+#[test]
+fn the_mode_label_follows_the_game_and_the_stand_in() {
+    let gaming = Scale {
+        gaming: true,
+        ..Scale::default()
+    };
+    assert_eq!(mode(None, &gaming, true), local_scale::Mode::Gaming);
+    assert_eq!(
+        mode(Some(StandIn::Performance), &Scale::default(), true),
+        local_scale::Mode::Performance
+    );
+    assert_eq!(
+        mode(Some(StandIn::Lighter), &Scale::default(), true),
+        local_scale::Mode::Balanced
+    );
+    assert_eq!(
+        mode(None, &Scale::default(), false),
+        local_scale::Mode::Fixed
+    );
+    assert_eq!(mode(None, &gaming, false), local_scale::Mode::Gaming);
+}
+
+const REASONER: &str = "deepseek-r1-0528-qwen3-8b-heretic-q4_k_m";
+
+fn task_disk() -> Vec<(&'static LocalModel, PathBuf)> {
+    [BIG, REASONER, SMALL]
+        .iter()
+        .map(|id| (m(id), file(id)))
+        .collect()
+}
+
+#[test]
+fn an_added_catalog_file_joins_on_disk_and_can_win_a_task() {
+    let dir = tmp("own-disk");
+    // Home is the big download; the added reasoner is smaller, so it may run
+    // without a room reading, and it beats the home on Reason.
+    let home_model = m(BIG);
+    let stronger = m(REASONER);
+    std::fs::write(
+        nyx_core::model_download::final_path(&dir, home_model),
+        b"x",
+    )
+    .unwrap();
+    let own_path = dir.join("added").join(stronger.file);
+    std::fs::create_dir_all(own_path.parent().unwrap()).unwrap();
+    std::fs::write(&own_path, b"own").unwrap();
+    let disk = with_own(
+        on_disk(std::slice::from_ref(&dir)),
+        std::slice::from_ref(&own_path),
+    );
+    assert_eq!(
+        disk.iter().map(|(m, _)| m.id).collect::<Vec<_>>(),
+        vec![home_model.id, stronger.id]
+    );
+    let home = nyx_core::model_download::final_path(&dir, home_model);
+    let n = Now {
+        task: Some(TaskKind::Reason),
+        ..now(&home, &disk)
+    };
+    assert_eq!(
+        plan(n),
+        Plan::Load {
+            model: own_path,
+            stand_in: Some(StandIn::BestFor(TaskKind::Reason))
+        },
+        "the added catalog file wins the reasoning task on merit"
+    );
+}
+
+#[test]
+fn with_dynamic_on_a_task_runs_on_the_model_best_at_it_and_chat_stays_on_the_pick() {
+    let disk = task_disk();
+    let home = file(BIG);
+    let n = Now {
+        task: Some(TaskKind::Reason),
+        ..now(&home, &disk)
+    };
+    assert_eq!(
+        plan(n),
+        Plan::Load {
+            model: file(REASONER),
+            stand_in: Some(StandIn::BestFor(TaskKind::Reason))
+        },
+        "nothing runs: the reasoner starts for a reasoning task"
+    );
+    let on_home = Now {
+        loaded: Some((&home, None)),
+        ..n
+    };
+    assert_eq!(
+        plan(on_home),
+        Plan::Later {
+            model: file(REASONER),
+            stand_in: Some(StandIn::BestFor(TaskKind::Reason))
+        },
+        "the pick runs: the reply stays on it and the reasoner loads when the chat is quiet"
+    );
+    let chat = Now {
+        task: Some(TaskKind::Chat),
+        ..on_home
+    };
+    assert_eq!(plan(chat), Plan::Keep, "everyday chat stays on the pick");
+    let off = Now {
+        dynamic: false,
+        ..on_home
+    };
+    assert_eq!(
+        plan(off),
+        Plan::Keep,
+        "Dynamic off: the pick answers everything"
+    );
+}
+
+#[test]
+fn a_model_picked_for_a_task_stays_for_chat_and_a_game_still_wins() {
+    let disk = task_disk();
+    let home = file(BIG);
+    let reasoner = file(REASONER);
+    let on_reasoner = Now {
+        loaded: Some((&reasoner, Some(StandIn::BestFor(TaskKind::Reason)))),
+        task: Some(TaskKind::Chat),
+        ..now(&home, &disk)
+    };
+    assert_eq!(plan(on_reasoner), Plan::Keep, "no reload back and forth");
+    let off = Now {
+        dynamic: false,
+        ..on_reasoner
+    };
+    assert_eq!(
+        plan(off),
+        Plan::Later {
+            model: home.clone(),
+            stand_in: None
+        },
+        "turning Dynamic off brings the (bigger) pick back once the chat is quiet"
+    );
+    let game = Now {
+        scale: Scale {
+            gaming: true,
+            ..Scale::default()
+        },
+        task: Some(TaskKind::Reason),
+        ..on_reasoner
+    };
+    assert_eq!(
+        plan(game),
+        Plan::Load {
+            model: file(SMALL),
+            stand_in: Some(StandIn::Gaming)
+        }
+    );
+}
+
+#[test]
+fn a_model_that_kept_missing_a_task_is_no_longer_picked_for_it() {
+    let disk = task_disk();
+    let home = file(BIG);
+    let mut marks = Marks::new();
+    marks.note(m(REASONER).id, TaskKind::Reason, false);
+    let n = Now {
+        loaded: Some((&home, None)),
+        task: Some(TaskKind::Reason),
+        marks: &marks,
+        ..now(&home, &disk)
+    };
+    assert_eq!(plan(n), Plan::Keep, "one miss puts it inside the margin");
+}
+
+#[test]
+fn the_row_says_what_the_task_model_is_for() {
+    assert_eq!(
+        StandIn::BestFor(TaskKind::Code).line(),
+        "Running a model that's stronger at coding than your pick. Turn off Dynamic to always use your pick."
+    );
+}
+
+#[test]
+fn background_work_keeps_whatever_is_loaded() {
+    let disk = disk();
+    let home = file(BIG);
+    let small = file(SMALL);
+    let base = Now {
+        need: Need::Background,
+        ..now(&home, &disk)
+    };
+    // The small stand-in stays, though the pick would come back for a chat.
+    let on_small = Now {
+        loaded: Some((&small, Some(StandIn::LowBattery))),
+        ..base
+    };
+    assert_eq!(plan(on_small), Plan::Keep);
+    assert_eq!(
+        plan(Now {
+            need: Need::Normal,
+            ..on_small
+        }),
+        Plan::Later {
+            model: home.clone(),
+            stand_in: None
+        }
+    );
+    // A low battery doesn't swap the loaded pick out for it either.
+    assert_eq!(
+        plan(Now {
+            loaded: Some((&home, None)),
+            low_battery: true,
+            ..base
+        }),
+        Plan::Keep
+    );
+}
+
+#[test]
+fn the_gaming_model_is_the_one_a_game_would_swap_to() {
+    let disk = disk();
+    let home = file(BIG);
+    let n = Now {
+        scale: Scale {
+            gaming: true,
+            ..Scale::default()
+        },
+        ..now(&home, &disk)
+    };
+    let Plan::Load { model, .. } = plan(n) else {
+        panic!("a game with nothing loaded starts a model");
+    };
+    assert_eq!(gaming_model(&home, &disk), Some(model));
+    assert_eq!(gaming_model(&file(SMALL), &disk), None, "nothing lighter");
+    assert_eq!(gaming_model(Path::new("/models/unknown.gguf"), &disk), None);
+}
+
+#[test]
+fn a_game_takes_the_lightest_gaming_safe_model_over_a_lighter_one_that_isnt() {
+    let safe = m(SMALL);
+    assert!(
+        safe.profile.gaming_safe,
+        "the catalog marks e2b gaming-safe"
+    );
+    let weak: &'static LocalModel = Box::leak(Box::new(LocalModel {
+        id: "weak",
+        file: "weak.gguf",
+        run_mb: 1_000,
+        profile: local_setup::LocalProfile {
+            gaming_safe: false,
+            ..safe.profile
+        },
+        ..*safe
+    }));
+    let disk = vec![
+        (weak, PathBuf::from("/models/weak.gguf")),
+        (safe, file(SMALL)),
+    ];
+    assert_eq!(gaming_below(m(BIG), &disk), Some(file(SMALL)));
+    assert_eq!(
+        gaming_below(m(BIG), &disk[..1]),
+        Some(PathBuf::from("/models/weak.gguf")),
+        "with no gaming-safe model, the lightest still stands in"
+    );
+}
+
+use super::super::local_scale::{chat_tier, helper_turn, Source, SpeedQuality};
+
+const PAIRED: &[&str] = &[BIG, MID, SMALL];
+
+#[test]
+fn a_speed_ask_loads_the_fastest_pair_that_fits_below_the_pick() {
+    let disk = disk();
+    let home = file(MID);
+    let n = Now {
+        scale: with_room(free_room()),
+        paired: PAIRED,
+        chat: Some((SpeedQuality::Speed, Source::Words)),
+        ..now(&home, &disk)
+    };
+    assert_eq!(
+        plan(n),
+        Plan::Load {
+            model: file(SMALL),
+            stand_in: Some(StandIn::Asked(SpeedQuality::Speed, Source::Words))
+        }
+    );
+    assert_eq!(
+        ask_outcome(&n),
+        Some(AskOutcome::Got(SpeedQuality::Speed, Source::Words))
+    );
+    // The pick already the smallest: it stays, and the ask says no faster
+    // model fits.
+    let small = file(SMALL);
+    let on_small = Now { home: &small, ..n };
+    assert_eq!(
+        plan(on_small),
+        Plan::Load {
+            model: small.clone(),
+            stand_in: None
+        }
+    );
+    assert_eq!(
+        ask_outcome(&on_small),
+        Some(AskOutcome::Refused(SpeedQuality::Speed, Refused::NoRoom))
+    );
+}
+
+#[test]
+fn a_performance_ask_loads_the_bigger_pair_now_past_the_cooldown_and_with_dynamic_off() {
+    let disk = disk();
+    let home = file(MID);
+    let n = Now {
+        loaded: Some((&home, None)),
+        loaded_paired: true,
+        scale: with_room(free_room()),
+        paired: PAIRED,
+        need: Need::Normal,
+        dynamic: false,
+        secs_since_swap: 5,
+        ..now(&home, &disk)
+    };
+    assert_eq!(plan(n), Plan::Keep, "no ask: the pick stays");
+    let asked = Now {
+        chat: Some((SpeedQuality::Quality, Source::Words)),
+        ..n
+    };
+    assert_eq!(
+        plan(asked),
+        Plan::Load {
+            model: file(BIG),
+            stand_in: Some(StandIn::Asked(SpeedQuality::Quality, Source::Words))
+        }
+    );
+    assert_eq!(
+        ask_outcome(&asked),
+        Some(AskOutcome::Got(SpeedQuality::Quality, Source::Words))
+    );
+    // On battery (not low) and with a busy CPU it still loads, at a usable
+    // speed on the GPU.
+    let battery = local_scale::Room {
+        on_battery: true,
+        cpu_busy_pct: Some(90),
+        ..free_room()
+    };
+    assert_eq!(
+        plan(Now {
+            scale: Scale {
+                saving: true,
+                room: Some(battery),
+                ..Scale::default()
+            },
+            ..asked
+        }),
+        Plan::Load {
+            model: file(BIG),
+            stand_in: Some(StandIn::Asked(SpeedQuality::Quality, Source::Words))
+        }
+    );
+    // In RAM alone the 12B runs at 3 tok/s, under the floor: no step up.
+    let ram_only = local_scale::Room {
+        free_vram_mb: None,
+        ..free_room()
+    };
+    let slow = Now {
+        loaded: None,
+        scale: with_room(ram_only),
+        ..asked
+    };
+    assert_eq!(
+        plan(slow),
+        Plan::Load {
+            model: home.clone(),
+            stand_in: None
+        }
+    );
+    assert_eq!(
+        ask_outcome(&slow),
+        Some(AskOutcome::Refused(SpeedQuality::Quality, Refused::NoRoom))
+    );
+}
+
+#[test]
+fn a_performance_ask_whose_pair_does_not_fit_stays_on_the_pick_and_says_so() {
+    let disk = disk();
+    let home = file(MID);
+    // 10,500 MB of VRAM: the 12B alone fits with headroom (10,447 MB), but
+    // not with its drafter (11,525 MB).
+    let room = local_scale::Room {
+        free_vram_mb: Some(10_500),
+        free_ram_mb: 0,
+        ..free_room()
+    };
+    let n = Now {
+        scale: with_room(room),
+        paired: PAIRED,
+        chat: Some((SpeedQuality::Quality, Source::Words)),
+        ..now(&home, &disk)
+    };
+    assert_eq!(
+        plan(n),
+        Plan::Load {
+            model: home.clone(),
+            stand_in: None
+        }
+    );
+    let ask = ask_outcome(&n);
+    assert_eq!(
+        ask,
+        Some(AskOutcome::Refused(SpeedQuality::Quality, Refused::NoRoom))
+    );
+    assert_eq!(
+        super::super::local_live::chat_line("Gemma 4 E4B", true, None, ask),
+        "Gemma 4 E4B"
+    );
+    // Without its drafter on disk the 12B loads alone.
+    assert_eq!(
+        plan(Now {
+            paired: &[MID, SMALL],
+            ..n
+        }),
+        Plan::Load {
+            model: file(BIG),
+            stand_in: Some(StandIn::Asked(SpeedQuality::Quality, Source::Words))
+        }
+    );
+}
+
+#[test]
+fn a_speed_ask_while_a_bigger_model_runs_loads_the_smaller_one_now() {
+    let disk = disk();
+    let home = file(MID);
+    let big = file(BIG);
+    let n = Now {
+        loaded: Some((&big, Some(StandIn::Performance))),
+        loaded_paired: true,
+        scale: with_room(free_room()),
+        paired: PAIRED,
+        need: Need::Hard,
+        secs_since_swap: 5,
+        ..now(&home, &disk)
+    };
+    assert_eq!(plan(n), Plan::Keep, "no ask: the bigger model stays");
+    assert_eq!(
+        plan(Now {
+            chat: Some((SpeedQuality::Speed, Source::Pin)),
+            ..n
+        }),
+        Plan::Load {
+            model: file(SMALL),
+            stand_in: Some(StandIn::Asked(SpeedQuality::Speed, Source::Pin))
+        }
+    );
+    // A chat set to Balance runs the pick, now.
+    let balance = Now {
+        chat: Some((SpeedQuality::Balanced, Source::Pin)),
+        ..n
+    };
+    assert_eq!(
+        plan(balance),
+        Plan::Load {
+            model: home.clone(),
+            stand_in: None
+        }
+    );
+    assert_eq!(
+        ask_outcome(&balance),
+        Some(AskOutcome::Got(SpeedQuality::Balanced, Source::Pin))
+    );
+}
+
+#[test]
+fn keep_loaded_a_low_battery_a_game_and_a_reply_in_flight_beat_an_ask() {
+    let disk = disk();
+    let home = file(MID);
+    let n = Now {
+        loaded: Some((&home, None)),
+        scale: with_room(free_room()),
+        paired: PAIRED,
+        chat: Some((SpeedQuality::Speed, Source::Pin)),
+        ..now(&home, &disk)
+    };
+    let kept = Now {
+        kept_loaded: true,
+        ..n
+    };
+    assert_eq!(plan(kept), Plan::Keep);
+    assert_eq!(
+        ask_outcome(&kept),
+        Some(AskOutcome::Refused(
+            SpeedQuality::Speed,
+            Refused::KeptLoaded
+        ))
+    );
+    let forced = Now { forced: true, ..n };
+    assert_eq!(plan(forced), Plan::Keep);
+    assert_eq!(
+        ask_outcome(&forced),
+        Some(AskOutcome::Refused(SpeedQuality::Speed, Refused::Forced))
+    );
+    let busy = Now { in_flight: 1, ..n };
+    assert_eq!(plan(busy), Plan::Keep);
+    assert_eq!(
+        ask_outcome(&busy),
+        Some(AskOutcome::Refused(
+            SpeedQuality::Speed,
+            Refused::Busy(Source::Pin)
+        ))
+    );
+    // The app's own background requests don't hold an ask back; another
+    // chat's reply beside them still does.
+    let helpers = Now {
+        in_flight: 2,
+        background_in_flight: 2,
+        ..n
+    };
+    assert_eq!(
+        plan(helpers),
+        Plan::Load {
+            model: file(SMALL),
+            stand_in: Some(StandIn::Asked(SpeedQuality::Speed, Source::Pin))
+        }
+    );
+    assert_eq!(
+        ask_outcome(&helpers),
+        Some(AskOutcome::Got(SpeedQuality::Speed, Source::Pin))
+    );
+    let beside = Now {
+        in_flight: 3,
+        background_in_flight: 2,
+        ..n
+    };
+    assert_eq!(plan(beside), Plan::Keep);
+    assert_eq!(
+        ask_outcome(&beside),
+        Some(AskOutcome::Refused(
+            SpeedQuality::Speed,
+            Refused::Busy(Source::Pin)
+        ))
+    );
+    let low = Now {
+        low_battery: true,
+        chat: Some((SpeedQuality::Quality, Source::Pin)),
+        ..n
+    };
+    assert_eq!(
+        plan(low),
+        Plan::Load {
+            model: file(SMALL),
+            stand_in: Some(StandIn::LowBattery)
+        }
+    );
+    assert_eq!(
+        ask_outcome(&low),
+        None,
+        "the low battery's own line says why"
+    );
+    let game = Now {
+        scale: Scale {
+            gaming: true,
+            ..with_room(free_room())
+        },
+        chat: Some((SpeedQuality::Quality, Source::Words)),
+        ..n
+    };
+    assert_eq!(
+        plan(game),
+        Plan::Load {
+            model: file(SMALL),
+            stand_in: Some(StandIn::Gaming)
+        }
+    );
+}
+
+#[test]
+fn words_in_the_turn_beat_the_chat_setting_and_helpers_and_length_asks_read_none() {
+    use SpeedQuality::{Balanced, Quality, Speed};
+    assert_eq!(
+        chat_tier("Think hard about this proof", false, false, Some(Speed)),
+        Some((Quality, Source::Words))
+    );
+    assert_eq!(
+        chat_tier("be quick: what's 2+2?", false, false, Some(Quality)),
+        Some((Speed, Source::Words))
+    );
+    assert_eq!(
+        chat_tier("what's 2+2?", false, false, Some(Balanced)),
+        Some((Balanced, Source::Pin))
+    );
+    assert_eq!(chat_tier("what's 2+2?", false, false, None), None);
+    assert_eq!(
+        chat_tier("Keep it short, please.", false, false, None),
+        None
+    );
+    assert_eq!(
+        chat_tier("Keep it short, please.", false, false, Some(Quality)),
+        Some((Quality, Source::Pin))
+    );
+    assert_eq!(
+        chat_tier("keep it short and keep it quick", false, false, None),
+        Some((Speed, Source::Words))
+    );
+    // Care-first reads no words; the setting still counts.
+    assert_eq!(chat_tier("be quick", true, false, None), None);
+    assert_eq!(
+        chat_tier("be quick", true, false, Some(Quality)),
+        Some((Quality, Source::Pin))
+    );
+    // A helper's brief is another model's text.
+    assert_eq!(chat_tier("Be quick. Think hard.", false, true, None), None);
+    assert!(helper_turn("chat:quick", "shell-a"));
+    assert!(helper_turn("chat:default", "shell-a/task-1"));
+    assert!(!helper_turn("chat:default", "shell-a"));
+}
+
+#[test]
+fn keep_it_short_alone_and_a_helpers_brief_swap_nothing() {
+    let disk = disk();
+    let home = file(MID);
+    let base = Now {
+        loaded: Some((&home, None)),
+        scale: with_room(free_room()),
+        paired: PAIRED,
+        ..now(&home, &disk)
+    };
+    let short = Now {
+        chat: chat_tier("Explain DNS. Keep it short.", false, false, None),
+        ..base
+    };
+    assert_eq!(plan(short), Plan::Keep);
+    let helper = Now {
+        chat: chat_tier(
+            "goal: be quick, list the files",
+            false,
+            helper_turn("chat:quick", "shell-a/task-1"),
+            None,
+        ),
+        ..base
+    };
+    assert_eq!(plan(helper), Plan::Keep);
+    let person = Now {
+        chat: chat_tier("Explain DNS, just quickly.", false, false, None),
+        ..base
+    };
+    assert_eq!(
+        plan(person),
+        Plan::Load {
+            model: file(SMALL),
+            stand_in: Some(StandIn::Asked(SpeedQuality::Speed, Source::Words))
+        }
+    );
+}
+
+#[test]
+fn the_mode_follows_the_tier_a_chat_asked_for_before_dynamic_off() {
+    let calm = Scale::default();
+    assert_eq!(
+        mode(
+            Some(StandIn::Asked(SpeedQuality::Quality, Source::Words)),
+            &calm,
+            false
+        ),
+        local_scale::Mode::Performance
+    );
+    assert_eq!(
+        mode(
+            Some(StandIn::Asked(SpeedQuality::Speed, Source::Pin)),
+            &calm,
+            false
+        ),
+        local_scale::Mode::Speed
+    );
+    assert_eq!(
+        local_scale::Mode::Speed.line(),
+        "Mode: Speed. A chat asked for speed, so the fastest model that fits answers it."
+    );
+    assert_eq!(
+        StandIn::Asked(SpeedQuality::Speed, Source::Pin).line(),
+        "Running a faster model than your pick because a chat is set to Speed. Other chats get your pick again."
+    );
+    assert_eq!(
+        StandIn::Asked(SpeedQuality::Quality, Source::Words).line(),
+        "Running a bigger model than your pick because a chat asked for Performance. Other chats get your pick again."
+    );
+}
+
+#[test]
+fn a_performance_ask_on_a_low_battery_loads_nothing_bigger_even_with_no_smaller_model() {
+    let disk = disk();
+    let home = file(SMALL);
+    let n = Now {
+        low_battery: true,
+        scale: with_room(free_room()),
+        paired: PAIRED,
+        chat: Some((SpeedQuality::Quality, Source::Words)),
+        ..now(&home, &disk)
+    };
+    assert_eq!(
+        plan(n),
+        Plan::Load {
+            model: home.clone(),
+            stand_in: None
+        }
+    );
+    let ask = ask_outcome(&n);
+    assert_eq!(
+        ask,
+        Some(AskOutcome::Refused(
+            SpeedQuality::Quality,
+            Refused::LowBattery
+        ))
+    );
+    assert_eq!(
+        super::super::local_live::chat_line("Gemma 4 E2B", true, None, ask),
+        "Gemma 4 E2B"
+    );
+    // A chat set to Performance, with the pick running: it stays.
+    let pinned = Now {
+        loaded: Some((&home, None)),
+        loaded_paired: true,
+        chat: Some((SpeedQuality::Quality, Source::Pin)),
+        ..n
+    };
+    assert_eq!(plan(pinned), Plan::Keep);
+    // Charged again, the same ask steps up.
+    assert_eq!(
+        plan(Now {
+            low_battery: false,
+            ..n
+        }),
+        Plan::Load {
+            model: file(BIG),
+            stand_in: Some(StandIn::Asked(SpeedQuality::Quality, Source::Words))
+        }
+    );
+}
+
+#[test]
+fn a_speed_ask_for_the_model_already_running_keeps_it_and_the_line_says_it_got_speed() {
+    let disk = disk();
+    let home = file(MID);
+    let small = file(SMALL);
+    // A light turn while saving power loaded E2B as a stand-in.
+    let saving = Now {
+        loaded: Some((&small, Some(StandIn::Lighter))),
+        loaded_paired: true,
+        scale: Scale {
+            saving: true,
+            ..with_room(free_room())
+        },
+        paired: PAIRED,
+        chat: Some((SpeedQuality::Speed, Source::Words)),
+        ..now(&home, &disk)
+    };
+    // Too little memory for the pick's pair: the walk loaded E2B. 700 MB
+    // free with E2B's pair (4,307 MB) resident leaves 5,007 MB: E4B's pair
+    // (6,288 MB) doesn't fit, E2B's does.
+    let tight = Now {
+        loaded: Some((&small, Some(StandIn::Tight))),
+        scale: with_room(local_scale::Room {
+            free_vram_mb: Some(700),
+            free_ram_mb: 0,
+            ..free_room()
+        }),
+        chat: Some((SpeedQuality::Speed, Source::Pin)),
+        ..saving
+    };
+    for (n, source) in [(saving, Source::Words), (tight, Source::Pin)] {
+        assert_eq!(plan(n), Plan::Keep, "{source:?}");
+        assert_eq!(target_model(&n), small, "{source:?}");
+        let ask = ask_outcome(&n).expect("an ask");
+        assert_eq!(ask, AskOutcome::Got(SpeedQuality::Speed, source));
+        let running = n.loaded.map(|(p, _)| p.to_path_buf());
+        let met = running == Some(target_model(&n));
+        let _because = match source {
+            Source::Words => "you asked for a quick answer",
+            Source::Pin => "this chat is set to it",
+        };
+        assert_eq!(
+            super::super::local_live::chat_line(
+                "Gemma 4 E2B",
+                true,
+                n.loaded.and_then(|(_, why)| why),
+                Some(super::super::local_live::settle(ask, met)),
+            ),
+            "Gemma 4 E2B"
+        );
+        assert!(met, "{source:?}: ask landed on the running model");
+    }
+}
+
+#[test]
+fn a_speed_ask_sizes_each_model_with_its_drafter() {
+    let disk = disk();
+    let home = file(MID);
+    // 4,100 MB of VRAM and no RAM to spare: E2B alone (3,888 MB) fits, its
+    // pair (4,307 MB) doesn't, nor E4B's (6,288 MB). No pair fits below
+    // the pick, so the plan leaves the pick to the launch's walk rather
+    // than load E2B without its draft.
+    let room = local_scale::Room {
+        free_vram_mb: Some(4_100),
+        free_ram_mb: 0,
+        ..free_room()
+    };
+    let n = Now {
+        scale: with_room(room),
+        paired: PAIRED,
+        chat: Some((SpeedQuality::Speed, Source::Words)),
+        ..now(&home, &disk)
+    };
+    assert_eq!(
+        plan(n),
+        Plan::Load {
+            model: home.clone(),
+            stand_in: None
+        }
+    );
+    assert_eq!(
+        ask_outcome(&n),
+        Some(AskOutcome::Refused(SpeedQuality::Speed, Refused::NoRoom))
+    );
+    // With no drafters on disk, E2B alone fits and loads for Speed.
+    assert_eq!(
+        plan(Now { paired: &[], ..n }),
+        Plan::Load {
+            model: file(SMALL),
+            stand_in: Some(StandIn::Asked(SpeedQuality::Speed, Source::Words))
+        }
+    );
+}
+
+#[test]
+fn a_side_answer_and_the_tell_main_text_read_no_tier_from_model_text() {
+    use super::super::intent::{side_prompt, tell_main_text};
+    let side = "shell-a~side-1";
+    assert!(helper_turn("chat:default", side));
+    assert!(!helper_turn("chat:default", "shell-a"));
+    let prompt = side_prompt("what's a mutex?", "fix the build", "Take your time reading");
+    assert_eq!(
+        chat_tier(&prompt, false, helper_turn("chat:default", side), None),
+        None
+    );
+    // The answer is the side model's words; the question is the person's.
+    let told = tell_main_text("what's a mutex?", "Take your time: think hard about locks.");
+    assert_eq!(chat_tier(&told, false, false, None), None);
+    assert_eq!(
+        chat_tier(&told, false, false, Some(SpeedQuality::Speed)),
+        Some((SpeedQuality::Speed, Source::Pin))
+    );
+    let quick = tell_main_text("be quick: what's a mutex?", "A lock. Think hard about it.");
+    assert_eq!(
+        chat_tier(&quick, false, false, None),
+        Some((SpeedQuality::Speed, Source::Words))
+    );
+}
+
+/// A GPU with `vram` MB free and no RAM to spare, so only the GPU counts.
+fn gpu_room(vram: u64) -> Scale {
+    with_room(local_scale::Room {
+        free_vram_mb: Some(vram),
+        free_ram_mb: 0,
+        ..free_room()
+    })
+}
+
+#[test]
+fn a_picture_loads_the_model_that_can_see_it_and_steps_down_when_it_cannot_fit() {
+    let disk = disk();
+    let home = file(MID);
+    let mid = file(MID);
+    let paired = [BIG, MID, SMALL];
+    // The E4B runs with its drafter; its projector is on disk, so is the
+    // E2B's, and the 12B's isn't.
+    let seeing = [MID, SMALL];
+    let running = Now {
+        loaded: Some((&mid, None)),
+        paired: &paired,
+        loaded_paired: true,
+        ..now(&home, &disk)
+    };
+    // Freeing the E4B pair (6,288) and 1,100 more fits it with its
+    // projector (7,375): the pick reloads with it.
+    assert_eq!(
+        vision_plan(
+            &Now {
+                scale: gpu_room(1_100),
+                ..running
+            },
+            &seeing
+        ),
+        Some(Plan::Load {
+            model: mid.clone(),
+            stand_in: None
+        })
+    );
+    // 500 more doesn't: the E2B with its drafter and projector (5,390) does.
+    let tight = Now {
+        scale: gpu_room(500),
+        ..running
+    };
+    assert_eq!(
+        vision_plan(&tight, &seeing),
+        Some(Plan::Load {
+            model: file(SMALL),
+            stand_in: Some(StandIn::Vision)
+        })
+    );
+    // A start refused the E2B: nothing left can see it.
+    let small = [file(SMALL)];
+    assert_eq!(
+        vision_plan(
+            &Now {
+                refused: &small,
+                ..tight
+            },
+            &seeing
+        ),
+        None
+    );
+    // Nothing else can see pictures, or nothing fits.
+    assert_eq!(vision_plan(&tight, &[MID]), None);
+    assert_eq!(vision_plan(&running, &[]), None);
+    let full = Now {
+        loaded: None,
+        scale: gpu_room(5_000),
+        ..running
+    };
+    assert_eq!(vision_plan(&full, &seeing), None);
+    // Without a room reading the launch decides: the pick loads its own.
+    assert_eq!(
+        vision_plan(&running, &seeing),
+        Some(Plan::Load {
+            model: mid.clone(),
+            stand_in: None
+        })
+    );
+    // A reply in flight keeps its model, past which a picture loads at once,
+    // inside the cooldown too.
+    assert_eq!(
+        vision_plan(
+            &Now {
+                in_flight: 1,
+                ..running
+            },
+            &seeing
+        ),
+        None
+    );
+    assert_eq!(
+        vision_plan(
+            &Now {
+                secs_since_swap: 5,
+                ..tight
+            },
+            &seeing
+        ),
+        Some(Plan::Load {
+            model: file(SMALL),
+            stand_in: Some(StandIn::Vision)
+        })
+    );
+}
+
+#[test]
+fn keep_loaded_a_forced_file_a_low_battery_and_a_game_keep_their_model_for_a_picture() {
+    let disk = disk();
+    let home = file(MID);
+    let mid = file(MID);
+    let running = Now {
+        loaded: Some((&mid, None)),
+        scale: gpu_room(0),
+        ..now(&home, &disk)
+    };
+    let kept = Now {
+        kept_loaded: true,
+        ..running
+    };
+    // The pick may load its own projector, and no other model loads.
+    assert_eq!(
+        vision_plan(&kept, &[MID, SMALL]),
+        Some(Plan::Load {
+            model: mid.clone(),
+            stand_in: None
+        })
+    );
+    assert_eq!(vision_plan(&kept, &[SMALL]), None);
+    let forced = Now {
+        forced: true,
+        ..running
+    };
+    assert_eq!(vision_plan(&forced, &[SMALL]), None);
+    // A game runs the lightest gaming model: only it may see.
+    let gaming = Now {
+        scale: Scale {
+            gaming: true,
+            ..Scale::default()
+        },
+        ..running
+    };
+    assert_eq!(
+        vision_plan(&gaming, &[MID, SMALL]),
+        Some(Plan::Load {
+            model: file(SMALL),
+            stand_in: Some(StandIn::Gaming)
+        })
+    );
+    assert_eq!(vision_plan(&gaming, &[MID]), None);
+    let low = Now {
+        low_battery: true,
+        ..running
+    };
+    assert_eq!(vision_plan(&low, &[MID]), None);
+    assert_eq!(
+        StandIn::Vision.line(),
+        "Running a model that can see the picture your pick can't. Your pick comes back once the chat is quiet."
+    );
+}
+
+#[test]
+fn explicit_adult_specialist_never_sticks_for_code_file_or_casual_turns() {
+    const QWEN_CODER: &str = "qwen3.6-35b-a3b-heretic-q4_k_m";
+    const HERMES_ADULT: &str = "nous-hermes4-14b-abliterated-q4_k_m";
+    let qwen = file(QWEN_CODER);
+    let hermes = file(HERMES_ADULT);
+    let on_disk = vec![
+        (m(QWEN_CODER), qwen.clone()),
+        (m(HERMES_ADULT), hermes.clone()),
+    ];
+
+    // Turn 1 (explicit): swaps immediately from Qwen3.6 35B to Hermes 4 14B.
+    let turn1 = Now {
+        loaded: Some((&qwen, None)),
+        secs_since_swap: 10,
+        task: Some(TaskKind::Adult),
+        ..now(&qwen, &on_disk)
+    };
+    assert_eq!(
+        plan(turn1),
+        Plan::Load {
+            model: hermes.clone(),
+            stand_in: Some(StandIn::BestFor(TaskKind::Adult)),
+        }
+    );
+
+    // Turn 2 (code): leaves Hermes 4 14B immediately for Qwen3.6 35B, even inside cooldown.
+    let turn2 = Now {
+        loaded: Some((&hermes, Some(StandIn::BestFor(TaskKind::Adult)))),
+        secs_since_swap: 10,
+        task: Some(TaskKind::Code),
+        ..now(&qwen, &on_disk)
+    };
+    assert_eq!(
+        plan(turn2),
+        Plan::Load {
+            model: qwen.clone(),
+            stand_in: None,
+        }
+    );
+
+    // Turn 3 (file task -> TaskKind::Code): stays on Qwen3.6 35B.
+    let turn3 = Now {
+        loaded: Some((&qwen, None)),
+        secs_since_swap: 10,
+        task: Some(TaskKind::Code),
+        ..now(&qwen, &on_disk)
+    };
+    assert_eq!(plan(turn3), Plan::Keep);
+
+    // Turn 4 (casual): also leaves Hermes immediately if Hermes was running, and stays on home otherwise.
+    let casual_after_hermes = Now {
+        loaded: Some((&hermes, Some(StandIn::BestFor(TaskKind::Adult)))),
+        secs_since_swap: 10,
+        task: Some(TaskKind::Chat),
+        ..now(&qwen, &on_disk)
+    };
+    assert_eq!(
+        plan(casual_after_hermes),
+        Plan::Load {
+            model: qwen.clone(),
+            stand_in: None,
+        }
+    );
+    let turn4 = Now {
+        loaded: Some((&qwen, None)),
+        secs_since_swap: 10,
+        task: Some(TaskKind::Chat),
+        ..now(&qwen, &on_disk)
+    };
+    assert_eq!(plan(turn4), Plan::Keep);
+}
+
+#[test]
+fn overlapping_guards_use_refcounts_and_coding_only_filters_chat_and_vision() {
+    let latch = RefLatch::new();
+    assert!(!latch.get());
+    latch.arm();
+    latch.arm();
+    assert!(latch.get());
+    latch.release();
+    assert!(latch.get(), "first release must leave outer hold active");
+    latch.release();
+    assert!(!latch.get(), "second release clears latch");
+    latch.release();
+    assert!(!latch.get(), "releasing at zero must not underflow");
+
+    let coding = local_setup::local_models()
+        .iter()
+        .find(|m| local_setup::use_case(m.id) == local_setup::UseCase::Coding)
+        .expect("catalog has a coding model");
+    let non_coding_fast = m(SMALL);
+    assert_ne!(
+        local_setup::use_case(non_coding_fast.id),
+        local_setup::UseCase::Coding
+    );
+    let home_model = m(BIG);
+    let on_disk = vec![
+        (home_model, file(BIG)),
+        (coding, PathBuf::from("/models").join(coding.file)),
+        (non_coding_fast, file(SMALL)),
+    ];
+    let home = file(BIG);
+    let mut ask = now(&home, &on_disk);
+    ask.scale.room = Some(free_room());
+    ask.chat = Some((SpeedQuality::Speed, Source::Words));
+
+    let got_unrestricted = chat_target(
+        &ask,
+        home_model,
+        SpeedQuality::Speed,
+        Source::Words,
+        0,
+        false,
+    );
+    assert_ne!(
+        got_unrestricted.as_ref().map(|(p, _)| p.clone()),
+        Some(file(BIG))
+    );
+    let got_coding_only = chat_target(
+        &ask,
+        home_model,
+        SpeedQuality::Speed,
+        Source::Words,
+        0,
+        true,
+    );
+    assert_ne!(
+        got_coding_only.as_ref().map(|(p, _)| p.clone()),
+        Some(file(SMALL)),
+        "coding_only must exclude non-coding speed stand-ins"
+    );
+
+    let tight = Now {
+        scale: Scale {
+            room: Some(Room {
+                free_vram_mb: Some(m(MID).run_mb + 2_000),
+                free_ram_mb: 16_000,
+                cpu_busy_pct: Some(5),
+                on_battery: false,
+                unified: false,
+            }),
+            ..Scale::default()
+        },
+        ..now(&home, &on_disk)
+    };
+    let seeing = [MID, SMALL];
+    assert!(vision_plan_with(&tight, &seeing, false).is_some());
+    assert_eq!(
+        vision_plan_with(&tight, &seeing, true),
+        None,
+        "coding_only must reject non-coding vision fallbacks"
+    );
+}
+
+#[test]
+fn an_18_plus_turn_leaves_a_plain_hermes_pick_for_the_abliterated_model_on_disk() {
+    // The chat's pick is a stock Hermes 4 file from outside the catalog: no
+    // abliterated mark, so it still refuses.
+    let hermes = PathBuf::from("/models/Hermes-4-14B-Q4_K_M.gguf");
+    assert!(!uncensored(&hermes));
+    assert!(uncensored(&file("nous-hermes4-14b-abliterated-q4_k_m")));
+    assert!(uncensored(Path::new("/models/Some-Model-14B-heretic.Q4_K_M.gguf")));
+    assert!(uncensored(Path::new("/models/Other-7B-Uncensored.gguf")));
+    let disk = disk();
+    let adult = Now {
+        loaded: Some((&hermes, None)),
+        task: Some(TaskKind::Adult),
+        ..now(&hermes, &disk)
+    };
+    assert_eq!(
+        plan(adult),
+        Plan::Load {
+            model: PathBuf::from(
+                "/models/Huihui-gemma-4-12B-it-qat-q4_0-unquantized-abliterated-Q4_K.gguf"
+            ),
+            stand_in: Some(StandIn::BestFor(TaskKind::Adult)),
+        },
+        "the best abliterated model at 18+ chat takes the turn"
+    );
+    // Keep loaded and Dynamic off still never leave an 18+ turn on it.
+    let kept = Now {
+        kept_loaded: true,
+        dynamic: false,
+        ..adult
+    };
+    assert_eq!(
+        target_model(&kept),
+        PathBuf::from("/models/Huihui-gemma-4-12B-it-qat-q4_0-unquantized-abliterated-Q4_K.gguf")
+    );
+    // A clean turn stays on the pick.
+    let chat = Now {
+        task: Some(TaskKind::Chat),
+        ..adult
+    };
+    assert_eq!(plan(chat), Plan::Keep);
+    // Nothing uncensored on disk: the planner can't help, and the route's
+    // plain notice answers instead (`adult::no_local_notice`).
+    assert!(!uncensored_ready(&hermes, &[]));
+    assert!(uncensored_ready(&file(BIG), &[]));
+}

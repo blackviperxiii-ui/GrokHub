@@ -8,8 +8,8 @@
 use std::path::Path;
 use std::sync::Mutex;
 
-use grokhub_core::action_mode::{action_mode, offer_shape, ActionMode};
-use grokhub_core::card_report::{add_receipt, card_headline, CardReceipt, FixOffer};
+use nyx_core::action_mode::{action_mode, offer_shape, ActionMode};
+use nyx_core::card_report::{add_receipt, card_headline, CardReceipt, FixOffer};
 use serde::Serialize;
 
 use crate::pulse;
@@ -319,7 +319,7 @@ fn write_receipt(config_dir: &Path, run: &LiveRun, now_ms: u64, undo: bool) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
-    use grokhub_core::card_report::{CardReport, OfferKind};
+    use nyx_core::card_report::{CardReport, OfferKind};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn dir(label: &str) -> std::path::PathBuf {
@@ -334,7 +334,7 @@ mod tests {
     }
 
     fn live_card(d: &Path) -> String {
-        let mut card = grokhub_core::suggestion_card(
+        let mut card = nyx_core::suggestion_card(
             "pulse:live",
             "GPU ran hot",
             "The fans can run full speed for a bit.",
@@ -421,7 +421,7 @@ mod tests {
         assert!(err.is_ok(), "{err:?}");
         close().expect("close");
 
-        let mut card = grokhub_core::suggestion_card("pulse:chat", "t", "b", 1);
+        let mut card = nyx_core::suggestion_card("pulse:chat", "t", "b", 1);
         card.id = "chat-1".into();
         card.pulse.report = Some(CardReport {
             found: "Ask me".into(),

@@ -133,7 +133,7 @@ export function shellKeys(caps: Capabilities, runners: CommandRunners): { keys: 
         : [],
     ),
     { keys: SETTINGS_KEYS, action: "Settings" },
-    // The chat's own keys, worded as grokhub_core::shortcuts words them. The
+    // The chat's own keys, worded as nyx_core::shortcuts words them. The
     // web app has no chat tabs to archive.
     { keys: "Ctrl+F", action: "Find in this chat (Enter next, Shift+Enter previous, Esc close)" },
     ...(caps.remote ? [] : [{ keys: "Ctrl+Shift+A", action: "Archive or unarchive this chat" }]),

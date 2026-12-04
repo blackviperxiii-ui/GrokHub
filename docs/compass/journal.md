@@ -4,12 +4,12 @@
 - Local-first decision backlog / experiment journal: open questions with options, evidence, next experiment, and statuses Open / Investigating / Ready to decide / Decided / Deferred / Abandoned.
 - Quiet dismissible due nudges, promote into a Workboard Todo, and promote into a mission: a chat linked by `mission_thread`.
 ## Quick commands
-- `cargo test -p grokhub-core journal::`
+- `cargo test -p nyx-core journal::`
 - `GROKHUB_CONFIG=$(mktemp -d) cargo test --manifest-path src-tauri/Cargo.toml journal -- --test-threads=1`
 ## Key files
-- `crates/grokhub-core/src/journal.rs`: model plus pure create / edit / search / defer / decide / abandon / evidence / promote / nudge helpers. `promote_to_mission` links a chat and returns a `MissionStart` (title, drafted first message); `mission_entry` finds the decision for a chat; `open_questions` feeds the systems brief.
-- `crates/grokhub-core/src/slash/mod.rs`: the `/journal` command.
-- `crates/grokhub-core/src/mission.rs`: where a promoted decision's `MissionStart` lands.
+- `crates/nyx-core/src/journal.rs`: model plus pure create / edit / search / defer / decide / abandon / evidence / promote / nudge helpers. `promote_to_mission` links a chat and returns a `MissionStart` (title, drafted first message); `mission_entry` finds the decision for a chat; `open_questions` feeds the systems brief.
+- `crates/nyx-core/src/slash/mod.rs`: the `/journal` command.
+- `crates/nyx-core/src/mission.rs`: where a promoted decision's `MissionStart` lands.
 ## Change recipe
 - New `JournalEntry` field: `#[serde(default)]` and skip_serializing_if; add a JSON round-trip unit test for a legacy `{}` row.
 - Keep the UI label **Journal**, never "Decisions" alone — the permission inbox already uses decisions_waiting.
