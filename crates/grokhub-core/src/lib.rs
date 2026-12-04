@@ -10,7 +10,6 @@ pub mod agent_team;
 pub mod amr;
 pub mod app_json;
 pub mod app_lock;
-pub mod appearance;
 pub mod at_context;
 pub mod attach;
 pub mod audio_check;
@@ -42,7 +41,6 @@ pub mod card_taste;
 pub mod catalog_update;
 pub mod channel;
 pub mod chat;
-pub mod chat_bubble;
 pub mod chat_job;
 pub mod chat_meta;
 pub mod chat_view;
@@ -63,7 +61,6 @@ pub mod connectivity;
 pub mod connector;
 pub mod consult;
 pub mod context;
-pub mod cursor_motion;
 pub mod daily_drop;
 pub mod desktop_entry;
 pub mod desktop_mcp;
@@ -78,7 +75,6 @@ pub mod eso_addon;
 pub mod export;
 pub mod factorio_mod;
 pub mod factorio_state;
-pub mod feel;
 pub mod file_watch;
 pub mod findings;
 pub mod fix_plan;
@@ -95,7 +91,6 @@ pub mod game_watch_elite;
 pub mod game_watch_gsi;
 pub mod game_watch_league;
 pub mod game_watch_minecraft;
-pub mod game_watch_pick;
 pub mod game_watch_poe;
 pub mod game_watch_rl;
 pub mod game_watch_store;
@@ -116,7 +111,6 @@ pub mod history;
 pub mod hobby_paths;
 pub mod home;
 pub mod home_assistant;
-pub mod host_cite;
 pub mod host_plan;
 pub mod host_safety;
 pub mod http;
@@ -126,8 +120,6 @@ pub mod hygiene;
 pub mod ideas;
 pub mod image_engine;
 pub mod imagine;
-pub mod imagine_auth;
-pub mod imagine_pick;
 pub use grokhub_proto::inhabit;
 pub mod ask_offers;
 pub mod board_watch;
@@ -257,7 +249,6 @@ pub mod thread_tab;
 pub mod tool_engine;
 pub mod tool_tags;
 pub mod trajectory;
-pub mod tui_gaps;
 pub mod turn_timeline;
 pub mod update_feed;
 pub mod usage;
@@ -294,10 +285,6 @@ pub mod xp;
 pub use amr::{
     AmrError, AmrStore, Edge, EdgeRel, LegacyMemory, MemoryBackend, MemoryEngine, Node, NodeDraft,
     NodeHit, NodeId, NodeType, AMR_SCHEMA,
-};
-pub use appearance::{
-    appearance_choices, appearance_hint, kde_prefers_dark, os_prefers_dark, parse_theme,
-    pick_theme, resolve_dark, resolve_palette, theme_id, theme_label, DarkPalette, ThemeChoice,
 };
 pub use ask_offers::{
     append_ask, automate_accept_seed, build_offer_card, clock_token, cluster_asks,
@@ -392,10 +379,6 @@ pub use chat::{
     BACKGROUND_EFFORT, CABIN_FAST_FALLBACK, CABIN_FAST_MODEL, DEFAULT_MODEL, REASONING_EFFORTS,
     XAI_BASE,
 };
-pub use chat_bubble::{
-    bubble_max_width, bubble_outer_height, bubble_outer_width, bubble_wrap_width,
-    clamp_bubble_outer, clamp_row_width, BUBBLE_MAX_FRAC, BUBBLE_PAD_X, BUBBLE_PAD_Y,
-};
 pub use chat_job::{
     apply_job_error, apply_stream_snapshot, chat_run_action, chat_run_dot_alpha, chat_run_hint,
     chat_run_label, chat_run_phase, chat_send_kind, chat_shows_thinking, chat_stream_is_visible,
@@ -476,12 +459,6 @@ pub use export::{
     chat_export_html, chat_export_json, chat_transcript_markdown, export_file_stem, html_escape,
     md_to_html, ChatExport, EXPORT_FORMATS_HINT,
 };
-pub use feel::{
-    clamp_rect_to_slot, feel_lift, feel_scale, felt_inside_slot, felt_rect, hover_alpha, hover_mix,
-    lerp_f32, lift_rgb, mix_channel, ALWAYS_SETTLE_SECS, BUTTON_LIFT, FOCUS_GROW, FOCUS_WASH,
-    GLOW_SETTLE_SECS, HOVER_EXPANSION, HOVER_SECS, HOVER_WASH, PRESS_EXPANSION, PRESS_SECS,
-    SELECT_SECS,
-};
 pub use frame::{encode_b64, frame_bytes, jpeg_data_url, store_frame, PresenceFrame, FRAME_CAP};
 pub use goal::{
     apply_status_updates, blend_thread_goal, compact_keep_pin, compact_keep_start_from,
@@ -527,7 +504,6 @@ pub use hobby_paths::{
     FILE_NAME as HOBBY_PATHS_FILE, SOURCE_PREFIX as HOBBY_PATH_SOURCE_PREFIX,
     TICK_EVERY_MS as HOBBY_PATH_TICK_EVERY_MS,
 };
-pub use host_cite::{host_status_line, last_host_line, summarize_write, unified_diff_cite};
 pub use host_plan::{
     approved_cmds, explain_host_risk, host_risk, move_step, parse_host_plan, plan_from_text,
     retain_held_plan, step_from_cmd, strip_host_cmd_line, HostPlanStep, HostRisk,
@@ -568,21 +544,6 @@ pub use imagine::{
     IMAGINE_ASPECTS, IMAGINE_IMAGE_MODELS, IMAGINE_QUALITIES, IMAGINE_STYLES, IMAGINE_TOOLBOX_PAD,
     IMAGINE_VIDEO_DURS, IMAGINE_VIDEO_MODELS, IMAGINE_VIDEO_RES, IMAGINE_WALL_GAP,
     MASK_PROMPT_NOTE, MAX_VIDEO_KEYFRAMES, WALL_GIF_EVERY_MS, WALL_GIF_MAX, WALL_SEEDS,
-};
-pub use imagine_auth::{
-    choose_imagine_bearer, ct_eq, imagine_access_usable, imagine_authorize_url, imagine_code_form,
-    imagine_device_form, imagine_device_poll_form, imagine_needs_refresh, imagine_oauth_preferred,
-    imagine_refresh_form, imagine_tokens_from_xai, keychain_unavailable_message, map_imagine_error,
-    merge_imagine_refresh, oauth_nonce, parse_imagine_discovery, parse_loopback_callback,
-    pkce_challenge, pkce_verifier, ImagineAuthorize, ImagineCred, ImagineCredKind,
-    ImagineEndpoints, ImagineMappedError, ImagineTokens, IMAGINE_KEY_REJECTED, IMAGINE_NEED_SIGNIN,
-    IMAGINE_NO_KEYCHAIN, IMAGINE_OAUTH_DENIED, IMAGINE_OAUTH_REFERRER, IMAGINE_OAUTH_SCOPE,
-    IMAGINE_RATE_LIMIT, IMAGINE_SIGN_IN_AGAIN, METER_API_KEY, METER_OAUTH, XAI_NEED_SIGNIN,
-    XAI_OAUTH_ACCOUNT, XAI_OAUTH_LEGACY_ACCOUNT,
-};
-pub use imagine_pick::{
-    imagine_asks_video, imagine_clip_for, imagine_still_for, imagine_tier, imagine_video_secs,
-    ImagineClip, ImagineStill, ImagineTier,
 };
 pub use inhabit::{can_inhabit, inhabit_bundle_usable, inhabit_ready, InhabitBundle};
 pub use journal::{
@@ -795,7 +756,6 @@ pub use trajectory::{
     trajectory_jsonl_line, yesterday_ms, TrajectoryEvent, TRAJECTORY_EXCERPT_CHARS,
     TRAJECTORY_MAX_BYTES,
 };
-pub use tui_gaps::{btw_queues_without_interrupt, BTW_LABEL, BTW_TIP_BODY, BTW_TIP_TITLE};
 pub use turn_timeline::{
     append_say, append_thought, append_tool, chunk_seam, decode_tool_rows, decode_turn,
     encode_turn, has_turn_label, label_holdback, last_say, live_reply_text, split_at_last_sentence,
@@ -879,6 +839,17 @@ pub use workboard::{
     take_card_notes_block, todo_task_line, upsert_inflight_card, BoardCard, BoardStatus,
     KanbanColumn, CARD_NOTES_MAX, FOLLOW_UP_REPORT_MAX,
 };
+pub use xai_signin::{
+    choose_imagine_bearer, ct_eq, imagine_access_usable, imagine_authorize_url, imagine_code_form,
+    imagine_device_form, imagine_device_poll_form, imagine_needs_refresh, imagine_oauth_preferred,
+    imagine_refresh_form, imagine_tokens_from_xai, keychain_unavailable_message, map_imagine_error,
+    merge_imagine_refresh, oauth_nonce, parse_imagine_discovery, parse_loopback_callback,
+    pkce_challenge, pkce_verifier, ImagineAuthorize, ImagineCred, ImagineCredKind,
+    ImagineEndpoints, ImagineMappedError, ImagineTokens, IMAGINE_KEY_REJECTED, IMAGINE_NEED_SIGNIN,
+    IMAGINE_NO_KEYCHAIN, IMAGINE_OAUTH_DENIED, IMAGINE_OAUTH_REFERRER, IMAGINE_OAUTH_SCOPE,
+    IMAGINE_RATE_LIMIT, IMAGINE_SIGN_IN_AGAIN, METER_API_KEY, METER_OAUTH, XAI_NEED_SIGNIN,
+    XAI_OAUTH_ACCOUNT, XAI_OAUTH_LEGACY_ACCOUNT,
+};
 pub use xai_signin::{choose_xai_bearer, delete_xai_oauth, load_xai_oauth, OAuthAccountStore};
 
 pub const PRESENCE_PUSH_MIN_MS: u64 = 400;
@@ -899,6 +870,19 @@ pub fn fill_random(buf: &mut [u8]) {
     if getrandom::fill(buf).is_err() {
         panic!("getrandom failed — refusing to mint a zero token");
     }
+}
+
+/// Constant-time byte-slice comparison. Different lengths still walk the longer
+/// side so neither length nor matching-prefix length leaks through timing.
+pub fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = a.len() ^ b.len();
+    let n = a.len().max(b.len());
+    for i in 0..n {
+        let x = if i < a.len() { a[i] } else { 0 };
+        let y = if i < b.len() { b[i] } else { 0 };
+        diff |= usize::from(x ^ y);
+    }
+    diff == 0
 }
 
 pub fn uid(prefix: &str) -> String {
@@ -991,5 +975,16 @@ mod tests {
         let s = serde_json::to_string(&disk).unwrap();
         assert!(!s.contains("data:image"));
         assert!(s.contains(&st.device_id));
+    }
+
+    #[test]
+    fn ct_eq_bytes_compares_full_length() {
+        assert!(ct_eq_bytes(b"", b""));
+        assert!(ct_eq_bytes(b"secret", b"secret"));
+        assert!(!ct_eq_bytes(b"secret", b"secrex"));
+        assert!(!ct_eq_bytes(b"secret", b"secret2"));
+        assert!(!ct_eq_bytes(b"secret2", b"secret"));
+        assert!(!ct_eq_bytes(b"", b"x"));
+        assert!(!ct_eq_bytes(b"x", b""));
     }
 }

@@ -47,16 +47,7 @@ pub fn pkce_challenge(verifier: &str) -> String {
 
 /// Constant-time compare. Different lengths still walk the longer side.
 pub fn ct_eq(a: &str, b: &str) -> bool {
-    let ab = a.as_bytes();
-    let bb = b.as_bytes();
-    let mut diff = ab.len() ^ bb.len();
-    let n = ab.len().max(bb.len());
-    for i in 0..n {
-        let x = if i < ab.len() { ab[i] } else { 0 };
-        let y = if i < bb.len() { bb[i] } else { 0 };
-        diff |= usize::from(x ^ y);
-    }
-    diff == 0
+    crate::ct_eq_bytes(a.as_bytes(), b.as_bytes())
 }
 
 /// Percent-encode everything but RFC 3986 unreserved characters.

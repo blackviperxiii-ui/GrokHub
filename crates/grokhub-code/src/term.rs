@@ -8,7 +8,10 @@
 //! This is a normal shell: a `git push` typed here is not checked by the Code
 //! tab's push guard (`code_ship.rs`), which covers the tab's own buttons.
 
-use grokhub_core::redact::{redact_held_secrets, redact_secret_words};
+use grokhub_core::redact::{
+    is_key_char, is_word_char, redact_held_secrets, redact_secret_words, BEARER_PREFIXES,
+    KEY_PREFIXES,
+};
 use serde::Serialize;
 use std::path::Path;
 
@@ -21,18 +24,6 @@ const HOLD_MAX: usize = 512;
 /// An unfinished key is held whole up to this length. A longer run with no
 /// break in it is no key, and is let out.
 const TOKEN_MAX: usize = 4096;
-/// What a key starts with. Keep in step with `grokhub_core::redact`.
-const KEY_PREFIXES: [&[u8]; 7] = [
-    b"sk-",
-    b"xai-",
-    b"ghp_",
-    b"github_pat_",
-    b"gho_",
-    b"ghu_",
-    b"ghs_",
-];
-/// The words whose next word is hidden.
-const BEARER_WORDS: [&[u8]; 2] = [b"Bearer ", b"bearer "];
 /// An escape sequence is looked for this far back from a cut.
 const ESCAPE_MAX: usize = 64;
 
@@ -66,9 +57,26 @@ fn utf8_safe_len(bytes: &[u8]) -> usize {
     }
 }
 
-/// A character a key can be made of (the same set the redactor reads).
-fn key_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'+' | b'/' | b'=')
+/// Where a key begins that is still unfinished at `cut`: a key prefix with
+/// nothing but key characters up to the cut, or the `Bearer` before them.
+fn open_key(hay: &[u8], cut: usize) -> Option<usize> {
+    let low = cut.saturating_sub(TOKEN_MAX);
+    let run = hay[low..cut]
+        .iter()
+        .rposition(|b| !is_key_char(*b as char))
+        .map_or(low, |i| low + i + 1);
+    if let Some(word) = BEARER_PREFIXES
+        .iter()
+        .map(|w| w.as_bytes())
+        .find(|w| hay[..run].ends_with(w))
+    {
+        return Some(run - word.len());
+    }
+    (run..cut).find(|&at| {
+        KEY_PREFIXES
+            .iter()
+            .any(|p| hay[at..cut].starts_with(p.as_bytes()))
+    })
 }
 
 /// Where a `needle` begins that starts before `cut` and runs past it, whole
@@ -79,20 +87,6 @@ fn straddling(hay: &[u8], cut: usize, needle: &[u8]) -> Option<usize> {
         let n = needle.len().min(hay.len() - at);
         hay[at..at + n] == needle[..n]
     })
-}
-
-/// Where a key begins that is still unfinished at `cut`: a key prefix with
-/// nothing but key characters up to the cut, or the `Bearer` before them.
-fn open_key(hay: &[u8], cut: usize) -> Option<usize> {
-    let low = cut.saturating_sub(TOKEN_MAX);
-    let run = hay[low..cut]
-        .iter()
-        .rposition(|b| !key_char(*b))
-        .map_or(low, |i| low + i + 1);
-    if let Some(word) = BEARER_WORDS.iter().find(|w| hay[..run].ends_with(w)) {
-        return Some(run - word.len());
-    }
-    (run..cut).find(|&at| KEY_PREFIXES.iter().any(|p| hay[at..cut].starts_with(p)))
 }
 
 /// The escape sequence at the start of `bytes` (`bytes[0]` is ESC): how long
@@ -118,12 +112,6 @@ fn open_escape(hay: &[u8], cut: usize) -> Option<usize> {
     let at = low + hay[low..cut].iter().rposition(|b| *b == 0x1b)?;
     let (len, whole) = escape_at(&hay[at..]);
     (at + len > cut || (!whole && at + len == hay.len())).then_some(at)
-}
-
-/// A character that joins a key prefix to the word before it. Keep in step
-/// with `grokhub_core::redact`.
-fn word_char(c: char) -> bool {
-    c.is_alphanumeric() || matches!(c, '-' | '_' | '.')
 }
 
 /// The token patterns on one stretch of text. With `glued`, the text shown
@@ -158,7 +146,7 @@ fn redact_shown(text: &str, held: &[String], glued: &mut bool) -> String {
     }
     let tail = redact_words(rest, *glued);
     if let Some(last) = tail.chars().next_back() {
-        *glued = word_char(last);
+        *glued = is_word_char(last);
     }
     out.push_str(&tail);
     out
@@ -196,8 +184,8 @@ impl Chunker {
                 .held
                 .iter()
                 .map(String::as_bytes)
-                .chain(KEY_PREFIXES)
-                .chain(BEARER_WORDS);
+                .chain(KEY_PREFIXES.iter().map(|s| s.as_bytes()))
+                .chain(BEARER_PREFIXES.iter().map(|s| s.as_bytes()));
             for needle in needles {
                 if let Some(at) = straddling(&self.pending, cut, needle) {
                     cut = at;

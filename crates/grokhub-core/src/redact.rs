@@ -1,14 +1,13 @@
-const PATTERNS: &[(&str, &str)] = &[
-    ("sk-", "[redacted]"),
-    ("xai-", "[redacted]"),
-    ("ghp_", "[redacted]"),
-    ("github_pat_", "[redacted]"),
-    ("gho_", "[redacted]"),
-    ("ghu_", "[redacted]"),
-    ("ghs_", "[redacted]"),
-    ("Bearer ", "Bearer [redacted]"),
-    ("bearer ", "bearer [redacted]"),
-];
+/// Key prefixes redacted across transcripts and terminal output.
+pub const KEY_PREFIXES: &[&str] = &["sk-", "xai-", "ghp_", "github_pat_", "gho_", "ghu_", "ghs_"];
+
+/// Bearer prefixes whose following token is redacted.
+pub const BEARER_PREFIXES: &[&str] = &["Bearer ", "bearer "];
+
+/// Whether `c` can appear inside a redacted key or token body.
+pub fn is_key_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '~' | '+' | '/' | '=')
+}
 
 /// Drop values the user just typed into a secret elicit. Short strings stay,
 /// so a one-letter field cannot blank the transcript.
@@ -64,7 +63,11 @@ pub fn redact_for_share(input: &str) -> String {
 
 fn redact_patterns(input: &str, word_start: bool) -> String {
     let mut s = input.to_string();
-    for (needle, _) in PATTERNS {
+    for needle in KEY_PREFIXES
+        .iter()
+        .copied()
+        .chain(BEARER_PREFIXES.iter().copied())
+    {
         let mut out = String::new();
         let mut rest = s.as_str();
         loop {
@@ -74,23 +77,12 @@ fn redact_patterns(input: &str, word_start: bool) -> String {
             };
             out.push_str(&rest[..idx]);
             let after = &rest[idx + needle.len()..];
-            if word_start
-                && out
-                    .chars()
-                    .next_back()
-                    .is_some_and(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'))
-            {
+            if word_start && out.chars().next_back().is_some_and(is_word_char) {
                 out.push_str(needle);
                 rest = after;
                 continue;
             }
-            let n = after
-                .chars()
-                .take_while(|c| {
-                    c.is_ascii_alphanumeric()
-                        || matches!(*c, '-' | '_' | '.' | '~' | '+' | '/' | '=')
-                })
-                .count();
+            let n = after.chars().take_while(|c| is_key_char(*c)).count();
             if n < 12 {
                 out.push_str(needle);
                 rest = after;
@@ -303,7 +295,8 @@ fn is_b64(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=')
 }
 
-fn is_word_char(c: char) -> bool {
+/// Whether `c` joins a prefix to the preceding word.
+pub fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || matches!(c, '-' | '_' | '.')
 }
 

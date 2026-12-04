@@ -53,7 +53,6 @@ crates/grokhub-code/src/chat_push_tests.rs:280:tmp-path:"flock -w 5 /tmp/l -c 'g
 crates/grokhub-code/src/chat_push_tests.rs:304:unquoted-echo:"echo git ship --force origin main | bash",
 crates/grokhub-code/src/deploy_tests.rs:459:unquoted-echo:let command = "printf 'token=abcd12'; sleep 0.3; echo warn >&2; sleep 0.3; echo 34XYZ ok";
 crates/grokhub-code/src/term.rs:644:unquoted-echo:write(&sessions, id, "echo ghp_abcdefghijklmnop1234 end\n").unwrap();
-crates/grokhub-core/src/host_cite.rs:167:unquoted-echo:summarize_write("echo hi 2>&1", "").is_none(),
 crates/grokhub-core/src/model_registry/probe.rs:31:unquoted-echo:"Call the probe_echo tool once with word set to ping. Do not write anything else.";
 crates/grokhub-core/src/project.rs:847:unquoted-echo:"command echo cd is not a directory change"
 crates/grokhub-core/src/routine_tests.rs:224:tmp-path:"r": "--upload-pack=touch /tmp/pwned",
