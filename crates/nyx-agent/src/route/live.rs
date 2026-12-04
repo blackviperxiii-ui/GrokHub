@@ -333,10 +333,17 @@ pub(super) fn paced(config_dir: &Path, reg: Arc<Registry>, now_ms: u64) -> Arc<R
         .filter(|&(id, _)| cooling(config_dir, id, now_ms))
         .map(|(id, _)| id.clone())
         .collect();
-    if busy.is_empty() {
+    let grok_skipped = reg.entitlement.credential == nyx_core::model_registry::Credential::Plan
+        && super::grok_skip::active(config_dir, now_ms).is_some();
+    if busy.is_empty() && !grok_skipped {
         return reg;
     }
     let mut view = (*reg).clone();
+    if grok_skipped {
+        let other_route = super::local::available()
+            || !super::providers::usable(config_dir, super::providers::CALL_DATA).is_empty();
+        super::grok_skip::demote(&mut view, true, other_route);
+    }
     for id in busy {
         if let Some(r) = view.models.get_mut(&id) {
             health::mark_busy(r);
@@ -2542,6 +2549,14 @@ pub fn stream_routed(
                     || (!active_on_provider && xai_cant_answer(&err))
                 {
                     cool_down_for(&dir, &active_model, &err, retry_now);
+                    if !active_on_provider {
+                        super::grok_skip::note_failure(
+                            &dir,
+                            &err,
+                            client.oauth_bearer().is_some(),
+                            retry_now,
+                        );
+                    }
                 }
                 if !retryable {
                     out = Err(err);

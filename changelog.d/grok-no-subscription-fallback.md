@@ -1,0 +1,2 @@
+- Router: a Grok account with no subscription or usage is skipped automatically, and chat falls back to API keys, then a local model, with no error in chat.
+- Chat: the signed-out screen no longer asks for a sign-in when a local model is set up. With none, it shows one dismissible card that offers a local model first, then Grok sign-in or an API key.
