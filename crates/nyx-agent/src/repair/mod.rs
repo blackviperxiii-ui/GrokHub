@@ -31,7 +31,7 @@ use crate::harness::{self, AccessMode, ConsentLedger, GateOutcome, Origin, Scope
 
 pub use apply::{
     gb_prompt, step_ok, Action, ApplyCtx, ApplyRun, ChecklistLine, StepMark, APPLY_TOOL,
-    CHECK_LINE, REPAIR_TOOL, RESTORE_TOOL, STEP_FAILED, STEP_OK, UNATTENDED, UNDO_TOOL,
+    CHECK_LINE, NOT_YET, REPAIR_TOOL, RESTORE_TOOL, STEP_FAILED, STEP_OK, UNATTENDED, UNDO_TOOL,
 };
 pub use crash_ask::{probes_for_named, program_in_ask};
 pub use drivers::{
@@ -588,11 +588,17 @@ pub(crate) fn tool_run(args: &Value) -> crate::tools::ToolOutput {
         subject: None,
     };
     let report = diagnose(&ctx, &probes);
-    crate::tools::ToolOutput::ok(model_text(&report))
+    let plans = plans_for(&report.findings, os, &on_path);
+    crate::tools::ToolOutput::ok(model_text_with_plans(&report, &plans))
 }
 
 /// What the model reads: the plain answer, then the redacted detail lines.
 pub fn model_text(report: &DiagnoseReport) -> String {
+    model_text_with_plans(report, &[])
+}
+
+/// Findings text plus the fix plans `plans_for` builds (still read-only).
+pub fn model_text_with_plans(report: &DiagnoseReport, plans: &[FixPlan]) -> String {
     let mut out = report_text(report);
     let details: Vec<&Finding> = report
         .findings
@@ -605,7 +611,106 @@ pub fn model_text(report: &DiagnoseReport) -> String {
             out.push_str(&format!("\n[{}] {}", f.probe.key(), f.detail));
         }
     }
+    if !plans.is_empty() {
+        out.push('\n');
+        out.push_str(&plans_model_text(plans));
+    }
     out
+}
+
+/// Plain fix-plan block: plan_id, what, steps with elevated and touches.
+pub fn plans_model_text(plans: &[FixPlan]) -> String {
+    let mut out = String::from("\nFix plans:");
+    for plan in plans {
+        out.push_str(&format!("\nplan_id: {}", plan.plan_id()));
+        out.push_str(&format!("\nWhat I'll do: {}", plan.what));
+        out.push_str("\nSteps:");
+        for (i, step) in plan.steps.iter().enumerate() {
+            let elevated = if step.elevated { "yes" } else { "no" };
+            let touches = if step.touches.is_empty() {
+                "none".to_string()
+            } else {
+                step.touches
+                    .iter()
+                    .map(|p| p.display().to_string().replace('\\', "/"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            out.push_str(&format!(
+                "\n{}. {} (elevated: {}; touches: {})",
+                i + 1,
+                step.plain,
+                elevated,
+                touches
+            ));
+        }
+    }
+    out
+}
+
+/// Schema for a repair tool that is registered but not wired yet (3.4b).
+pub(crate) fn stub_schema(name: &'static str, description: &str) -> Value {
+    let mut properties = serde_json::Map::new();
+    if name == APPLY_TOOL {
+        properties.insert(
+            "plan_id".into(),
+            json!({
+                "type": "string",
+                "description": "The plan_id from diagnose."
+            }),
+        );
+    } else if name == UNDO_TOOL {
+        properties.insert(
+            "run_id".into(),
+            json!({
+                "type": "string",
+                "description": "The apply run to undo."
+            }),
+        );
+    }
+    json!({
+        "type": "function",
+        "name": name,
+        "description": description,
+        "parameters": {
+            "type": "object",
+            "properties": properties,
+            "additionalProperties": false
+        }
+    })
+}
+
+pub(crate) fn restore_point_schema() -> Value {
+    stub_schema(
+        RESTORE_TOOL,
+        "Take a restore point before a repair. Not yet available.",
+    )
+}
+
+pub(crate) fn repair_step_schema() -> Value {
+    stub_schema(
+        REPAIR_TOOL,
+        "Run one repair step. Not yet available.",
+    )
+}
+
+pub(crate) fn repair_apply_schema() -> Value {
+    stub_schema(
+        APPLY_TOOL,
+        "Apply a diagnose fix plan by plan_id. Not yet available.",
+    )
+}
+
+pub(crate) fn repair_undo_schema() -> Value {
+    stub_schema(
+        UNDO_TOOL,
+        "Undo a repair apply run by run_id. Not yet available.",
+    )
+}
+
+/// The four repair tools refuse until 3.4b lands.
+pub(crate) fn stub_tool_run(_args: &Value) -> crate::tools::ToolOutput {
+    crate::tools::ToolOutput::ok(NOT_YET.to_string())
 }
 
 #[cfg(test)]

@@ -692,3 +692,114 @@ fn crash_history_reads_as_plain_findings() {
         vec!["bluetoothd has crashed: 20 or more crash dumps on record, from Sun 2026-11-08 13:02:11 CST. The likely cause of the newest is the program stopping itself after an error it couldn't recover from (SIGABRT)."]
     );
 }
+
+#[test]
+fn diagnose_model_text_includes_plan_id_and_steps_for_disk() {
+    let r = run(
+        "diag-plans-disk",
+        true,
+        Os::Linux,
+        &apt,
+        &[ProbeId::DiskUsage],
+    );
+    let plans = plans_for(&r.report.findings, Os::Linux, &apt);
+    assert_eq!(plans.len(), 1);
+    assert_eq!(plans[0].plan_id(), "disk_usage");
+    assert_eq!(
+        plans[0].what,
+        "I'll delete files your computer doesn't need to run anything, to free up space."
+    );
+    assert_eq!(plans[0].steps.len(), 1);
+    assert_eq!(
+        plans[0].steps[0].plain,
+        "Delete old copies of app installers kept after updates."
+    );
+    assert!(plans[0].steps[0].elevated);
+    assert!(plans[0].steps[0].touches.is_empty());
+    let text = model_text_with_plans(&r.report, &plans);
+    assert!(
+        text.contains("plan_id: disk_usage"),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "1. Delete old copies of app installers kept after updates. (elevated: yes; touches: none)"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains("What I'll do: I'll delete files your computer doesn't need to run anything, to free up space."),
+        "{text}"
+    );
+}
+
+#[test]
+fn repair_stub_tools_are_registered_and_return_not_yet() {
+    use crate::gate::{Gate, PermMode};
+    use crate::tools::registry::{self, LegacyPromptGuard};
+    use crate::tools::{dispatch, schemas_for, ToolCtx};
+    use serde_json::json;
+
+    assert_eq!(restore_point_schema()["name"], RESTORE_TOOL);
+    assert_eq!(repair_step_schema()["name"], REPAIR_TOOL);
+    assert_eq!(repair_apply_schema()["name"], APPLY_TOOL);
+    assert_eq!(repair_undo_schema()["name"], UNDO_TOOL);
+    assert_eq!(
+        repair_apply_schema()["parameters"]["properties"]["plan_id"]["type"],
+        "string"
+    );
+    assert_eq!(
+        repair_undo_schema()["parameters"]["properties"]["run_id"]["type"],
+        "string"
+    );
+
+    let session = "repair-stub-reg";
+    registry::begin_turn(session);
+    let _legacy = LegacyPromptGuard::set();
+    let gate = Gate {
+        mode: PermMode::Always,
+        readonly_session: false,
+        attended: true,
+        desktop: false,
+    };
+    let names: Vec<String> = schemas_for(&gate)
+        .iter()
+        .filter_map(|t| t["name"].as_str().map(str::to_string))
+        .collect();
+    for name in [RESTORE_TOOL, REPAIR_TOOL, APPLY_TOOL, UNDO_TOOL] {
+        assert!(
+            names.iter().any(|n| n == name),
+            "{name} missing from registry schemas: {names:?}"
+        );
+    }
+    drop(_legacy);
+
+    // Deferred mode still lists them (loadable by name).
+    registry::begin_turn(session);
+    for name in [RESTORE_TOOL, REPAIR_TOOL, APPLY_TOOL, UNDO_TOOL] {
+        let loaded = registry::run_load_tool_schema(&json!({ "name": name }));
+        assert!(!loaded.failed, "{name}: {}", loaded.text);
+        assert!(
+            loaded.text.contains(&format!("\"name\":\"{name}\""))
+                || loaded.text.contains(&format!("\"name\": \"{name}\"")),
+            "{name}: {}",
+            loaded.text
+        );
+    }
+
+    let workspace = test_dir("repair-stub-tools");
+    let stop = || false;
+    let ctx = ToolCtx {
+        workspace: &workspace,
+        desktop: None,
+        stop: &stop,
+        tasks: None,
+        owner: None,
+        session: Some(session),
+    };
+    for name in [RESTORE_TOOL, REPAIR_TOOL, APPLY_TOOL, UNDO_TOOL] {
+        let out = dispatch(&ctx, name, "{}");
+        assert!(!out.failed, "{name}: {}", out.text);
+        assert_eq!(out.text, NOT_YET);
+    }
+}
