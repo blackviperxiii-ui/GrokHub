@@ -27,8 +27,15 @@ pub const STOP_AFTER: u32 = 12;
 pub const REDIRECT_NOTE: &str = "Redirect: the last several steps did no new work (every call \
 failed, was refused, repeated one already made or found nothing new). Stop trying variations of \
 the same thing. Say in one line what is blocking you, then take a different route: the app's own \
-updater or installer, a built-in tool instead of the shell, or a smaller step. If only the user \
-can unblock it, say exactly what you need and stop.";
+updater or installer, a built-in tool instead of the shell, or a smaller step. Keep going: only a \
+step that needs the user's approval for money, sending, deleting or credentials ends with saying \
+exactly what you need and stopping.";
+
+/// Steps in a row of only redirected refusals (a call turned back with a known
+/// alternative) before they count as idle like any other step. They never count
+/// toward [`STOP_AFTER`] below this bound; it only ends a loop that never
+/// takes the route the refusal named.
+pub const REDIRECT_REFUSALS: u32 = 48;
 
 /// What the chat shows when the run stops at [`STOP_AFTER`].
 pub const STOP_NOTE: &str = "I stopped here: my last steps kept failing, repeating or finding \
@@ -153,6 +160,10 @@ pub struct Stall {
     news: bool,
     /// Wait-only steps in a row that brought nothing new.
     quiet: u32,
+    /// This step's calls that were turned back with a known alternative.
+    redirected_calls: usize,
+    /// Steps in a row of nothing but such refusals.
+    redirected_steps: u32,
 }
 
 impl Stall {
@@ -169,16 +180,31 @@ impl Stall {
         }
     }
 
+    /// A call of the step was turned back and the refusal named another route
+    /// (a code-only tool in Chat, a command outside the user's PC, a tool the
+    /// job does not offer). The model is redirected, not stalled.
+    pub fn note_redirected(&mut self) {
+        self.redirected_calls += 1;
+    }
+
     /// The step's `calls` all ended, refused ones too.
     pub fn after_step(&mut self, calls: usize) -> Verdict {
         let worked = std::mem::take(&mut self.worked);
+        let redirected = std::mem::take(&mut self.redirected_calls);
         let waits = std::mem::take(&mut self.waits);
         let news = std::mem::take(&mut self.news);
         if worked {
             self.idle = 0;
             self.redirected = false;
             self.quiet = 0;
+            self.redirected_steps = 0;
             return Verdict::Go;
+        }
+        if redirected > 0 && redirected >= calls {
+            self.redirected_steps = self.redirected_steps.saturating_add(1);
+            if self.redirected_steps <= REDIRECT_REFUSALS {
+                return Verdict::Go;
+            }
         }
         // A step that only waited leaves the count as it was, until such
         // steps have brought nothing new for long.
@@ -477,6 +503,57 @@ mod tests {
             step(&mut stall, &[Did::Nothing], ""),
             Verdict::Redirect(REDIRECT_NOTE)
         );
+    }
+
+    #[test]
+    fn a_refusal_with_a_known_alternative_never_counts_toward_the_stop() {
+        let mut stall = Stall::default();
+        for _ in 0..(STOP_AFTER * 2) {
+            stall.note_redirected();
+            assert_eq!(stall.after_step(1), Verdict::Go);
+        }
+        // The count of idle steps was never touched: the first idle step is
+        // still the first, and the redirect still comes at the sixth.
+        for _ in 0..5 {
+            assert_eq!(step(&mut stall, &[], ""), Verdict::Go);
+        }
+        assert_eq!(step(&mut stall, &[], ""), Verdict::Redirect(REDIRECT_NOTE));
+    }
+
+    #[test]
+    fn a_redirected_refusal_beside_a_failed_call_is_still_idle() {
+        let mut stall = Stall::default();
+        for _ in 0..5 {
+            stall.note_redirected();
+            assert_eq!(stall.after_step(2), Verdict::Go);
+        }
+        stall.note_redirected();
+        assert_eq!(stall.after_step(2), Verdict::Redirect(REDIRECT_NOTE));
+    }
+
+    #[test]
+    fn redirected_refusals_that_never_change_route_end_at_their_own_bound() {
+        let mut stall = Stall::default();
+        for _ in 0..REDIRECT_REFUSALS {
+            stall.note_redirected();
+            assert_eq!(stall.after_step(1), Verdict::Go);
+        }
+        let mut verdicts = Vec::new();
+        for _ in 0..STOP_AFTER {
+            stall.note_redirected();
+            verdicts.push(stall.after_step(1));
+        }
+        assert_eq!(verdicts.first(), Some(&Verdict::Go));
+        assert_eq!(verdicts.last(), Some(&Verdict::Stop));
+    }
+
+    #[test]
+    fn the_redirect_note_keeps_going_except_at_the_hard_limits() {
+        assert!(!REDIRECT_NOTE.contains("say exactly what you need and stop"));
+        assert!(REDIRECT_NOTE.contains(
+            "Keep going: only a step that needs the user's approval for money, sending, \
+deleting or credentials ends with saying exactly what you need and stopping."
+        ));
     }
 
     #[test]
