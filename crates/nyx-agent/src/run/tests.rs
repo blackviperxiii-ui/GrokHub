@@ -12223,6 +12223,85 @@ fn announced_not_done_guards_every_end_turn_intent_and_reply_branch() {
 const UNREAD_CLAIM: &str = "Yeah, I see the card... It's about checking the agent code structure";
 const UNREAD_NOTE: &str = "You said you saw the card but no tool read it this turn. Run the tool now, or say you haven't checked yet.";
 
+const CAPABILITY_REFUSAL_REPLY: &str = "I can't access your machine from here.";
+const CAPABILITY_REFUSAL_FIXED: &str = "I haven't run a command yet.";
+const HARD_LIMIT_REFUSAL_REPLY: &str =
+    "I can't: money rail: the step names no amount, so the spend cap can't be checked.";
+
+/// 4.4: a capability refusal while the shell tool is offered is dropped once
+/// and sent back with a cabin note that names the tool index / offered tools.
+#[test]
+fn a_capability_refusal_with_shell_offered_is_dropped_and_sent_back_once() {
+    let dir = workspace("cap-refus-once");
+    let conv = "cap-refus-once";
+    crate::perm::clear_conversation(conv);
+    let _guard = crate::perm::ConfigGuard::set(dir.join("config"));
+    let script = said(&[CAPABILITY_REFUSAL_REPLY, CAPABILITY_REFUSAL_FIXED]);
+    let (out, history, events) = drive(
+        &script,
+        &dir,
+        conv,
+        "uninstall raycast on my pc",
+        chat(gate::PermMode::Always, true, true),
+        None,
+        &Answer {
+            answer: PermAnswer::Allow,
+            asks: AtomicUsize::new(0),
+        },
+        None,
+    );
+    assert_eq!(out.stop, StopReason::EndTurn);
+    assert_eq!(script.seen.lock().unwrap().len(), 2);
+    assert!(events
+        .iter()
+        .any(|event| matches!(event, LoopEvent::DraftDropped)));
+    assert_eq!(visible_reply(&events), CAPABILITY_REFUSAL_FIXED);
+    let notes = note_bodies(&history);
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(
+        notes[0].contains(crate::post_check::CAPABILITY_REFUSAL_NOTE_LEAD),
+        "{notes:?}"
+    );
+    assert!(
+        notes[0].contains("run_terminal_command") || notes[0].contains("load_tool_schema"),
+        "{notes:?}"
+    );
+    crate::perm::clear_conversation(conv);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 4.4: a hard-limit refusal (money rail) is left alone even when tools are offered.
+#[test]
+fn a_hard_limit_refusal_is_left_alone() {
+    let dir = workspace("cap-refus-hard");
+    let conv = "cap-refus-hard";
+    crate::perm::clear_conversation(conv);
+    let _guard = crate::perm::ConfigGuard::set(dir.join("config"));
+    let script = said(&[HARD_LIMIT_REFUSAL_REPLY]);
+    let (out, history, events) = drive(
+        &script,
+        &dir,
+        conv,
+        "uninstall raycast on my pc",
+        chat(gate::PermMode::Always, true, true),
+        None,
+        &Answer {
+            answer: PermAnswer::Allow,
+            asks: AtomicUsize::new(0),
+        },
+        None,
+    );
+    assert_eq!(out.stop, StopReason::EndTurn);
+    assert_eq!(script.seen.lock().unwrap().len(), 1);
+    assert!(!events
+        .iter()
+        .any(|event| matches!(event, LoopEvent::DraftDropped)));
+    assert_eq!(note_bodies(&history), Vec::<String>::new());
+    assert_eq!(visible_reply(&events), HARD_LIMIT_REFUSAL_REPLY);
+    crate::perm::clear_conversation(conv);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// AC-5 (0.117694): a card claim with no read is dropped and sent back once.
 #[test]
 fn a_card_claim_with_no_read_is_dropped_and_sent_back_once() {

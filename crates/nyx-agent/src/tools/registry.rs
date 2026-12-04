@@ -245,6 +245,12 @@ fn current_index() -> String {
     }
 }
 
+/// The deferred tool index last frozen for this chat (name — blurb lines).
+/// Empty when no schemas were offered yet this session.
+pub(crate) fn deferred_index() -> String {
+    current_index()
+}
+
 fn loaded_names(session: &str) -> Vec<String> {
     loaded_by_session()
         .lock()
