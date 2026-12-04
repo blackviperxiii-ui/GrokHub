@@ -1,1 +1,0 @@
-- Fix: Grok OAuth accounts send the current Grok proxy token-auth and client-version headers instead of hitting 401 and falling back to an API team out-of-credits error, ignore console API team blocks while the Grok proxy is active, and preserve the `$0` personal API team spending-limit notice when fallback occurs.

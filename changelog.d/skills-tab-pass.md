@@ -1,1 +1,0 @@
-- Skills tab: a failed Skills Hub search shows only the error (no "No hub skills matched" line or stale hits), installs say "Installing…" on the button being used, a hub install refreshes the Skills Library, Save skill stays off until the name and what it does are filled in, the Skills Library says when it can't load, and archiving a skill closes its open Edit form.

@@ -1,1 +1,0 @@
-- The chat now says so once when this computer's model answers slowly (under 5 tokens a second) and points to a smaller model in Settings.

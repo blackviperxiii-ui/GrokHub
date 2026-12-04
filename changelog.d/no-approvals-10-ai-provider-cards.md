@@ -1,1 +1,0 @@
-- Change: adding an AI provider saves its key to the keyring at once, with no Save or Deny card, whether you paste the key or sign in with OpenRouter. The provider stays off until you press its Allow button, which grants its address at once with no second card. Revoke it in Settings → Permissions any time.

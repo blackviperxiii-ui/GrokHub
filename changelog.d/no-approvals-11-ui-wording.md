@@ -1,1 +1,0 @@
-- Change: the notifications switch now reads "Notify me when the agent finishes or is blocked", and the Playbooks, Automations and supervised-session notes no longer say risky steps wait for your OK. They run on their rails or are refused with the reason.

@@ -3377,7 +3377,7 @@ dependencies = [
 
 [[package]]
 name = "nyx-agent"
-version = "3.10.0"
+version = "3.11.0"
 dependencies = [
  "android-native-keyring-store",
  "apple-native-keyring-store",
@@ -3414,7 +3414,7 @@ dependencies = [
 
 [[package]]
 name = "nyx-code"
-version = "3.10.0"
+version = "3.11.0"
 dependencies = [
  "keyring",
  "nyx-agent",
@@ -3426,7 +3426,7 @@ dependencies = [
 
 [[package]]
 name = "nyx-core"
-version = "3.10.0"
+version = "3.11.0"
 dependencies = [
  "bzip2",
  "dirs 6.0.0",
@@ -3455,7 +3455,7 @@ dependencies = [
 
 [[package]]
 name = "nyx-desktop"
-version = "3.10.0"
+version = "3.11.0"
 dependencies = [
  "ashpd 0.13.13",
  "evdev",
@@ -3476,14 +3476,14 @@ dependencies = [
 
 [[package]]
 name = "nyx-fps-probe"
-version = "3.10.0"
+version = "3.11.0"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "nyx-hub"
-version = "3.10.0"
+version = "3.11.0"
 dependencies = [
  "base64 0.23.1",
  "image",
@@ -3499,7 +3499,7 @@ dependencies = [
 
 [[package]]
 name = "nyx-proto"
-version = "3.10.0"
+version = "3.11.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3507,7 +3507,7 @@ dependencies = [
 
 [[package]]
 name = "nyx-shell"
-version = "3.10.0"
+version = "3.11.0"
 dependencies = [
  "android-native-keyring-store",
  "base64 0.23.1",

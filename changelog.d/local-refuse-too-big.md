@@ -1,1 +1,0 @@
-- Local AI: a model whose smallest launch is bigger than this computer's total GPU memory and RAM now says so ("this model is too big for this computer") and stays off, instead of starting at 4096 tokens and crashing or thrashing.

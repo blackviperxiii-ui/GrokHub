@@ -1,1 +1,0 @@
-- Workboard: add `Try again` retry on initial load failure in `Workboard` and `BoardWatchPanel`, and close open card detail panels on `Escape`.

@@ -1,1 +1,0 @@
-- Local AI: add `--fit on` planner support, GGUF MoE expert-tensor byte measurement, SSD table/PLE loading (`--lazy-mode on --ple`), Windows ROCm embedding/env workarounds, Vulkan dGPU pinning, and auto CUDA/ROCm engine selection.

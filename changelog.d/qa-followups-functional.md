@@ -1,5 +1,0 @@
-- Fix: a casual Chat turn that sends no tools no longer tells the model to use `web_search` and the browser; the lookup rules are dropped with the tools.
-- Fix: secrets held to keep them out of a chat's text are now dropped when the chat is deleted and are capped (64 chats, 32 values each) instead of growing for the whole run.
-- Fix: on-device models that emit an unreadable tool call twice now give a clear error instead of showing raw tool markup as the reply; a required tool call no longer offers a plain-text reply.
-- Fix: Settings -> Privacy "Change files folder" and the game companion switch no longer block the app's async runtime.
-- Fix: the Skills page reads the removed-Chat-skills file once per refresh, not once per skill.

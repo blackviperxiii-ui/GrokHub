@@ -1,1 +1,0 @@
-- Local models: when a catalog update replaces a model you already installed, the app downloads and verifies the new one, then deletes the old files (a failed download keeps the old model working). Models dropped from the catalog that nothing is using are cleaned up completely, never your own custom models. The Models page shows a short note of what changed.

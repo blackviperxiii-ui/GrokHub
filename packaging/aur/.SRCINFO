@@ -1,6 +1,6 @@
 pkgbase = grokhub
 	pkgdesc = Nyx Agent: a gaming and PC companion desktop app, built with Tauri, and its LAN hub; no Electron
-	pkgver = 3.10.0
+	pkgver = 3.11.0
 	pkgrel = 1
 	url = https://github.com/blackviperxiii-ui/GrokHub
 	install = grokhub.install
@@ -21,7 +21,7 @@ pkgbase = grokhub
 	optdepends = llama-cpp: local model engine (alternative to in-app download)
 	options = !debug
 	options = !lto
-	source = grokhub::git+https://github.com/blackviperxiii-ui/GrokHub.git#tag=v3.10.0
+	source = grokhub::git+https://github.com/blackviperxiii-ui/GrokHub.git#tag=v3.11.0
 	sha256sums = SKIP
 
 pkgname = grokhub

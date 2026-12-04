@@ -1,3 +1,0 @@
-- Agents: every task has a Details button that opens its output, so a failed command's error is readable; the details window shows Loading and error states and refreshes while the task runs.
-- Agents: running tasks are listed first, Steer has a Send button, and Escape returns focus to Steer.
-- Agents: a queued job's "running" label no longer jumps to another job when the list changes, and the empty state says what shows up there.

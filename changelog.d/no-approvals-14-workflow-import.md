@@ -1,1 +1,0 @@
-- Workflows: importing a shared workflow file no longer needs the "I read every command" box. The file's commands still show before you press Import, a hard-class command not marked risky is still refused, and a risky one runs on its rail or is refused. The editor note and the command list now say that instead of "asks you every run".

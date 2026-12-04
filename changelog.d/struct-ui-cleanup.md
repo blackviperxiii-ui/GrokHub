@@ -1,1 +1,0 @@
-- UI: expand brand test glob to nested sources, route MCP app and Nyx calls through `api.ts`, extract `apiTypes.ts` and `viewRegistry.ts`, and remove render-time `setState` in `App.tsx`.

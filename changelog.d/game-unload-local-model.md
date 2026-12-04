@@ -1,2 +1,0 @@
-- Local AI: when a game starts, the on-device model is cut at once and frees its GPU, CPU and memory (CPU-only servers and requests in flight included), with a short notice on the Local AI status line.
-- Local AI: once the game has finished loading (free memory and GPU use hold steady), and only if you used the local model in the past hour and there is room, a light model for your last mode (Chat or Code) starts on the CPU beside the game; otherwise nothing loads.

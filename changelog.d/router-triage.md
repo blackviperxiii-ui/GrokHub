@@ -1,1 +1,0 @@
-- Local AI: a long message the router's rules cannot place gets one time-capped one-word check from the already-warm light model (1.5 s at most); if it is late or unclear the turn starts exactly as before. It never loads a model.

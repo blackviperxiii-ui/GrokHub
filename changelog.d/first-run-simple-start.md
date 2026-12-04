@@ -1,2 +1,0 @@
-- First run: the welcome is one screen with Get started and Not now. Get started sets the PC up with no questions and gets a helper that fits this PC (engine and model) in the background, with one progress line, Stop and Continue; nothing downloads unless you tap Get started.
-- Get to know you and the longer first-run wizard no longer pop up by themselves; Settings → Personal has them, with "Finish setting up" for the second.

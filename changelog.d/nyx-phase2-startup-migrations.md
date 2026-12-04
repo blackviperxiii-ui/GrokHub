@@ -1,1 +1,0 @@
-- Internals: rename default app config, work, models, keychain, autostart, env vars, and WoW/ESO/Factorio game addon identifiers to `Nyx Agent` / `NyxAgent`, with idempotent startup migrations and legacy fallbacks preserving existing user and game data.

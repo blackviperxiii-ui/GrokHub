@@ -1,1 +1,0 @@
-- Fix: Windows no longer pops up "Select an app to open" when Nyx Agent, a Code tab run or a test touches a file with no extension or no app for it. The agent gets a plain note to read or delete the file instead, and Open on a saved file points to Show in folder.
