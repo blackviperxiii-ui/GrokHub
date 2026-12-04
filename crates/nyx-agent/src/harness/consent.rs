@@ -593,16 +593,24 @@ impl ConsentLedger {
 }
 
 /// Revoke a grant. Returns false when no active grant has that id. Revoking
-/// only narrows, so it needs no click proof.
+/// only narrows, so it needs no click proof. The built-in `system_state`
+/// grant revokes by writing a revoked user line, which keeps it off.
 pub fn revoke_grant(config_dir: &Path, id: &str) -> Result<bool, String> {
     let ledger = ConsentLedger::load(config_dir);
     if let Some(why) = ledger.locked() {
         return Err(why.message());
     }
-    let Some(g) = ledger.active().find(|g| g.id == id).cloned() else {
+    let found = ledger.active().find(|g| g.id == id).cloned().or_else(|| {
+        let built_in = ledger.scope_grant(&Scope::SystemState)?;
+        (built_in.id == DEFAULT_SYSTEM_STATE_GRANT_ID && id == built_in.id).then(|| Grant {
+            by: "user".into(),
+            granted_at: now_ms(),
+            ..built_in.clone()
+        })
+    });
+    let Some(mut gone) = found else {
         return Ok(false);
     };
-    let mut gone = g;
     gone.revoked_at = Some(now_ms());
     append_line(config_dir, &gone)?;
     Ok(true)
@@ -685,6 +693,28 @@ mod tests {
         assert!(ConsentLedger::from_lines(apps)
             .scope_grant(&Scope::SystemState)
             .is_some());
+    }
+
+    #[test]
+    fn revoking_the_built_in_system_state_grant_writes_a_user_line_that_keeps_it_off() {
+        let (d, _g) = dir("revoke-default");
+        assert_eq!(revoke_grant(&d, "not-a-grant"), Ok(false));
+        assert_eq!(revoke_grant(&d, DEFAULT_SYSTEM_STATE_GRANT_ID), Ok(true));
+        let text = fs::read_to_string(consent_path(&d)).unwrap();
+        assert_eq!(text.lines().count(), 1, "{text}");
+        assert!(text.lines().all(is_sealed_line), "{text}");
+        let after = ConsentLedger::load(&d);
+        assert_eq!(after.all().len(), 1);
+        assert_eq!(after.active().count(), 0);
+        assert_eq!(after.scope_grant(&Scope::SystemState), None);
+        assert_eq!(revoke_grant(&d, DEFAULT_SYSTEM_STATE_GRANT_ID), Ok(false));
+        let again = grant_scope(&d, &Scope::SystemState, None, UserClick::from_click()).unwrap();
+        assert_eq!(
+            ConsentLedger::load(&d)
+                .scope_grant(&Scope::SystemState)
+                .map(|g| g.id.clone()),
+            Some(again.id)
+        );
     }
 
     #[test]

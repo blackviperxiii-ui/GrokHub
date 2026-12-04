@@ -139,8 +139,8 @@ pub use changes::{
 };
 pub use consent::{
     consent_path, grant_destination, grant_premium, grant_scope, revoke_grant, scope_excluded,
-    scope_refusal, ConsentLedger, Grant, Scope, UserClick, CONSENT_FILE, SCOPE_HARD_EXCLUDES,
-    SCOPE_KINDS,
+    scope_refusal, ConsentLedger, Grant, Scope, UserClick, CONSENT_FILE,
+    DEFAULT_SYSTEM_STATE_GRANT_ID, SCOPE_HARD_EXCLUDES, SCOPE_KINDS,
 };
 pub use cua::{
     check_cua_version, cua_as_desk, cua_manifest, cua_manifest_path, cua_platform, cua_serve_args,

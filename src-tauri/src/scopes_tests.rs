@@ -36,7 +36,7 @@ fn row<'a>(v: &'a ScopesView, kind: &str) -> &'a ScopeRow {
 }
 
 #[test]
-fn every_scope_starts_off() {
+fn every_scope_but_system_state_starts_off() {
     let config = dir("off");
     let v = view(&config, 1_000);
     let kinds: Vec<&str> = v.rows.iter().map(|r| r.kind.as_str()).collect();
@@ -51,7 +51,20 @@ fn every_scope_starts_off() {
             "system_state"
         ]
     );
-    assert!(v.rows.iter().all(|r| r.granted.is_empty()));
+    assert!(v
+        .rows
+        .iter()
+        .filter(|r| r.kind != "system_state")
+        .all(|r| r.granted.is_empty() && r.add.is_some()));
+    let system = row(&v, "system_state");
+    assert_eq!(system.add, None);
+    assert_eq!(system.granted.len(), 1);
+    assert_eq!(system.granted[0].id, "default-system-state");
+    assert_eq!(system.granted[0].title, "System state");
+    assert_eq!(
+        system.granted[0].hint,
+        "On by default. Disk, services, logs and updates. Read only."
+    );
     let apps = row(&v, "apps").add.clone().expect("allow row");
     assert_eq!(apps.title, "Installed apps");
     assert_eq!(
@@ -91,6 +104,46 @@ fn an_allowed_scope_round_trips_and_revokes() {
     );
     assert_eq!(revoke(&config, &id), "That grant is already gone.");
     assert!(row(&view(&config, 1), "apps").granted.is_empty());
+}
+
+#[test]
+fn system_state_on_by_default_can_be_turned_off_and_back_on() {
+    let config = dir("system-state");
+    assert_eq!(
+        allow(&config, None, "system_state", ""),
+        "System state is already allowed."
+    );
+    assert_eq!(
+        revoke(&config, "default-system-state"),
+        "System state revoked. It's off until you allow it again."
+    );
+    let v = view(&config, 1);
+    let system = row(&v, "system_state");
+    assert!(system.granted.is_empty());
+    assert_eq!(
+        system.add.as_ref().map(|a| a.hint.as_str()),
+        Some("Off. Disk, services, logs and updates. Read only.")
+    );
+    assert_eq!(
+        revoke(&config, "default-system-state"),
+        "That grant is already gone."
+    );
+    assert!(ConsentLedger::load(&config)
+        .scope_grant(&hx::Scope::SystemState)
+        .is_none());
+    assert_eq!(
+        allow(&config, None, "system_state", ""),
+        format!(
+            "System state allowed. {} learns from it on this computer. Revoke it here any time.",
+            nyx_core::brand::product_name()
+        )
+    );
+    let after = view(&config, nyx_core::now_ms());
+    assert_eq!(row(&after, "system_state").granted.len(), 1);
+    assert_ne!(
+        row(&after, "system_state").granted[0].id,
+        "default-system-state"
+    );
 }
 
 #[test]
