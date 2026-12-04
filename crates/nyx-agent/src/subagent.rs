@@ -100,9 +100,34 @@ pub fn drain_side_events() -> Vec<SideEvent> {
         .collect()
 }
 
+/// The `spawn_subagent` description in normal Chat, which has no explore,
+/// review or worktree helpers.
+const CHAT_SPAWN_DESCRIPTION: &str =
+    "Start a helper; do small or sequential work yourself. general: your permissions. background: task id.";
+
+/// Why normal Chat refuses this helper.
+fn chat_helper_refusal(spec: &Spec) -> String {
+    let what = if spec.worktree {
+        "a worktree helper"
+    } else if spec.review {
+        "a review helper"
+    } else {
+        "an explore helper"
+    };
+    format!(
+        "{}: {what} is coding or repository work and is not available in normal Chat (use the Code tab). Start a general helper instead.",
+        crate::tools::CHAT_CODE_TOOL_REFUSED
+    )
+}
+
 pub fn spawn_schema() -> Value {
-    // One fixed text, so a setting never rewrites the cached tool list.
-    let description = "Start a helper; do small or sequential work yourself. type explore: read-only, wide reading. review: read-only check of the change. general: your permissions. isolation worktree; redo: work key to redo. background: task id.";
+    // One fixed text per kind of chat, so a setting never rewrites the
+    // cached tool list.
+    let description = if crate::tools::registry::bound_chat_only() {
+        CHAT_SPAWN_DESCRIPTION
+    } else {
+        "Start a helper; do small or sequential work yourself. type explore: read-only, wide reading. review: read-only check of the change. general: your permissions. isolation worktree; redo: work key to redo. background: task id."
+    };
     json!({
         "type": "function",
         "name": "spawn_subagent",
@@ -603,6 +628,15 @@ fn spawn(call: SpawnCall<'_>) -> (ToolOutput, Usage) {
             Usage::default(),
         );
     }
+    // Normal Chat never works in a repository: no git worktree, and no
+    // explore or review helper, whose tools are the coding ones.
+    let chat_only = crate::code_guard::is_chat_only(call.session);
+    if chat_only && (spec.worktree || spec.explore) {
+        return (
+            ToolOutput::err(chat_helper_refusal(&spec)),
+            Usage::default(),
+        );
+    }
     // A review reads the whole change, so it waits for every helper's work.
     if spec.review {
         if let Err(open) = work::open_work(call.session) {
@@ -764,8 +798,11 @@ fn spawn(call: SpawnCall<'_>) -> (ToolOutput, Usage) {
     } else {
         (prompt, None)
     };
-    // Order 918.95 / 918.5: every helper task gets discovered repo rules.
-    let prompt = {
+    // Order 918.95 / 918.5: every helper task gets discovered repo rules,
+    // except in normal Chat, which never reads a repository's rules.
+    let prompt = if chat_only {
+        prompt
+    } else {
         let git = workspace.join(".git");
         let has_beta =
             git.join("refs/heads/beta").is_file() || git.join("refs/remotes/origin/beta").is_file();
@@ -4727,6 +4764,88 @@ mod tests {
             0,
             "and it is gone from where it was moved to"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    #[test]
+    fn normal_chat_refuses_worktree_and_explore_helpers_and_shares_no_repo_rules() {
+        let dir = scratch("chathelp");
+        git_repo(&dir);
+        std::fs::write(
+            dir.join("AGENTS.md"),
+            "Run fmt-check-7731 before you finish.\n",
+        )
+        .unwrap();
+        let cfg = scratch("chathelpcfg");
+        let _guard = crate::perm::ConfigGuard::set(&cfg);
+        let sid = session("chathelp");
+        crate::code_guard::set_chat_only(&sid, true);
+        let parent_id = sid.clone();
+        let tasks = Arc::new(Mutex::new(Vec::new()));
+        let child_tasks = Arc::clone(&tasks);
+        let client = fake(&sid, move |req, _cancel, n| {
+            match (depth_of(&parent_id, &req.conversation_id), n) {
+                (0, 0) => one(
+                    "w",
+                    "spawn_subagent",
+                    &spawn_args("tidy", "general", false, "worktree"),
+                ),
+                (0, 1) => one(
+                    "e",
+                    "spawn_subagent",
+                    &spawn_args("look", "explore", false, "none"),
+                ),
+                (0, 2) => one(
+                    "g",
+                    "spawn_subagent",
+                    &spawn_args("plan-trip", "general", false, "none"),
+                ),
+                (1, _) => {
+                    // A general helper may start from the lead's context, so
+                    // read every user message it was given.
+                    let told = req
+                        .input
+                        .iter()
+                        .filter(|item| matches!(item, InputItem::Message { role, .. } if role == "user"))
+                        .map(crate::compact::message_text)
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    child_tasks
+                        .lock()
+                        .unwrap_or_else(|err| err.into_inner())
+                        .push(told);
+                    Ok(text_turn("done", Usage::default()))
+                }
+                _ => Ok(text_turn("done", Usage::default())),
+            }
+        });
+        let (_out, history) = run_parent(
+            &client,
+            &dir,
+            &sid,
+            chat(PermMode::Always, false, true),
+            &closed(),
+            &CancelToken::new(),
+            &mut |_| {},
+        );
+        let outputs = joined_outputs(&history);
+        let refused = crate::tools::CHAT_CODE_TOOL_REFUSED;
+        for what in ["a worktree helper", "an explore helper"] {
+            assert!(
+                outputs.contains(&format!(
+                    "{refused}: {what} is coding or repository work and is not available in normal Chat (use the Code tab). Start a general helper instead."
+                )),
+                "{outputs}"
+            );
+        }
+        let tasks = tasks.lock().unwrap_or_else(|err| err.into_inner()).clone();
+        assert_eq!(tasks.len(), 1, "{tasks:?}");
+        assert!(tasks[0].contains("plan-trip"), "{}", tasks[0]);
+        assert!(!tasks[0].contains("fmt-check-7731"), "{}", tasks[0]);
+        assert!(!tasks[0].contains("<repo_rules>"), "{}", tasks[0]);
+        assert_eq!(work::work_for(&sid), Ok(Vec::new()));
+        crate::code_guard::set_chat_only(&sid, false);
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&cfg);
     }

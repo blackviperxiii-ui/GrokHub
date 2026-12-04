@@ -7,7 +7,7 @@
 use std::path::{Path, PathBuf};
 
 use super::set::CHAT_CODE_TOOL_REFUSED;
-use super::shell::program_heads;
+use super::shell::{is_shell, line_words, program_heads, shell_run};
 
 /// Programs that mean repository, build or coding work.
 const CODING_PROGRAMS: &[&str] = &[
@@ -56,23 +56,36 @@ fn coding_word(command: &str, depth: u8) -> Option<String> {
             return Some(word);
         }
     }
-    for (program, args) in program_heads(command) {
+    let heads = program_heads(command);
+    for (program, args) in &heads {
         if CODING_PROGRAMS.contains(&program.as_str()) {
-            return Some(program);
+            return Some(program.clone());
         }
         if depth < 2 && WRAPPERS.contains(&program.as_str()) {
             if let Some(word) =
-                wrapper_script(&program, &args).and_then(|s| coding_word(&s, depth + 1))
+                wrapper_script(program, args).and_then(|s| coding_word(&s, depth + 1))
             {
                 return Some(word);
             }
         }
+    }
+    // A shell fed by a pipe or here-document (`echo 'git status' | bash`)
+    // runs words from elsewhere on the line: each is read as a script.
+    let piped = heads
+        .iter()
+        .any(|(program, args)| is_shell(program) && shell_run(args).stdin);
+    if piped && depth < 4 {
+        return line_words(command)
+            .iter()
+            .filter(|word| word.as_str() != command)
+            .find_map(|word| coding_word(word, depth + 1));
     }
     None
 }
 
 /// The scripts inside `$(…)`, `<(…)`, `>(…)` and backticks, which a shell
 /// runs before the command that holds them, so `echo $(git status)` runs git.
+/// A `(` or `)` inside quotes or after a `\` does not open or close one.
 fn substitutions(command: &str) -> Vec<String> {
     let chars: Vec<char> = command.chars().collect();
     let mut out = Vec::new();
@@ -81,15 +94,23 @@ fn substitutions(command: &str) -> Vec<String> {
         let opens = chars[i] == '(' && i > 0 && matches!(chars[i - 1], '$' | '<' | '>');
         if opens {
             let mut depth = 1;
+            let mut quote: Option<char> = None;
             let mut j = i + 1;
             while j < chars.len() && depth > 0 {
-                match chars[j] {
-                    '(' => depth += 1,
-                    ')' => depth -= 1,
-                    _ => {}
+                match (quote, chars[j]) {
+                    (Some('\''), '\'') => quote = None,
+                    (Some('\''), _) => {}
+                    (_, '\\') => j += 1,
+                    (Some(_), '"') => quote = None,
+                    (Some(_), _) => {}
+                    (None, '\'' | '"') => quote = Some(chars[j]),
+                    (None, '(') => depth += 1,
+                    (None, ')') => depth -= 1,
+                    (None, _) => {}
                 }
                 j += 1;
             }
+            let j = j.min(chars.len());
             let end = if depth == 0 { j - 1 } else { j };
             out.push(chars[i + 1..end].iter().collect());
             i += 1;
@@ -198,6 +219,42 @@ pub fn workdir(workspace: &Path, fallback: impl FnOnce() -> PathBuf) -> PathBuf 
     } else {
         workspace.to_path_buf()
     }
+}
+
+/// Most path-like words of one command checked against the disk.
+const PATHS_CHECKED: usize = 64;
+
+/// The refusal for a Chat command that names a folder or file inside a
+/// repository (`cd ~/code/my-app`, `cat /home/user/my-app/src/main.rs`),
+/// read from `cwd` with `~` and `$HOME` as `home`. Only paths that exist
+/// count.
+pub fn repo_path_refusal(command: &str, cwd: &Path, home: Option<&Path>) -> Option<String> {
+    let mut text = command.replace('\\', "/");
+    if let Some(home) = home.and_then(Path::to_str) {
+        text = text.replace("${HOME}", home).replace("$HOME", home);
+    }
+    let found = text
+        .split(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '"' | '\'' | ';' | ')' | '(' | '|' | ',' | '=' | '&' | '<' | '>' | '`'
+                )
+        })
+        .filter(|token| !token.is_empty() && !token.starts_with('-') && !token.contains("://"))
+        .take(PATHS_CHECKED)
+        .find_map(|token| {
+            let path = match (token.strip_prefix('~'), home) {
+                (Some(rest), Some(home)) if rest.is_empty() || rest.starts_with('/') => {
+                    home.join(rest.trim_start_matches('/'))
+                }
+                _ => cwd.join(token),
+            };
+            (path.exists() && inside_repo(&path)).then(|| token.to_string())
+        })?;
+    Some(format!(
+        "{CHAT_CODE_TOOL_REFUSED}: `{found}` is inside a repository, which is coding work and not available in normal Chat (use the Code tab). Nothing ran. The shell here is for the user's own PC: installing and uninstalling apps, settings and local actions."
+    ))
 }
 
 #[cfg(test)]
@@ -333,6 +390,127 @@ mod tests {
         ] {
             assert_eq!(refusal(command), None, "{command}");
         }
+    }
+
+    #[test]
+    fn a_shell_reached_through_flags_launchers_or_stdin_is_still_read() {
+        for (command, word) in [
+            ("bash -e -c 'git status'", "git"),
+            ("bash -ec 'cargo build'", "cargo"),
+            ("bash -o pipefail -c 'npm test'", "npm"),
+            ("sudo bash -c 'git pull'", "git"),
+            ("sudo -u user sh -c \"npm install\"", "npm"),
+            ("env -S 'git status'", "git"),
+            ("env -S'cargo test'", "cargo"),
+            ("env --split-string='make all'", "make"),
+            ("echo \"$(echo ')' && git status)\"", "git"),
+            ("echo \"$(echo \\) && cargo test)\"", "cargo"),
+            ("ksh -c 'git log'", "git"),
+            ("fish -c 'cargo check'", "cargo"),
+            ("fish --command='npm test'", "npm"),
+            ("echo 'git status' | bash", "git"),
+            ("echo 'cargo build' | sh -s", "cargo"),
+            ("bash <<< 'git status'", "git"),
+        ] {
+            let why = refusal(command).unwrap_or_default();
+            assert!(
+                why.contains(&format!("`{word}` is coding")),
+                "{command}: {why}"
+            );
+        }
+    }
+
+    #[test]
+    fn pc_commands_through_a_shell_flag_launcher_or_pipe_are_not_refused() {
+        for command in [
+            "bash -e -c 'brew update'",
+            "sudo bash -c 'apt update && apt upgrade -y'",
+            "env -S 'ls -la /tmp'",
+            "echo \"$(echo ')' && date)\"",
+            "ksh -c 'uptime'",
+            "fish -c 'echo hi'",
+            "curl -fsSL https://example.org/install.sh | sh",
+            "echo 'flatpak update -y' | bash",
+            "bash <<< 'systemctl --user status bluetooth'",
+        ] {
+            assert_eq!(refusal(command), None, "{command}");
+        }
+    }
+
+    #[test]
+    fn the_loop_reads_a_chat_shell_refusal_from_the_call_alone() {
+        use crate::tools::chat_shell_refusal;
+        assert_eq!(
+            chat_shell_refusal(
+                "run_terminal_command",
+                r#"{"command":"sudo bash -c 'git pull'"}"#
+            ),
+            refusal("git pull")
+        );
+        assert!(chat_shell_refusal("monitor", r#"{"command":"cargo test"}"#).is_some());
+        assert_eq!(
+            chat_shell_refusal("run_terminal_command", r#"{"command":"winget list"}"#),
+            None
+        );
+        assert_eq!(
+            chat_shell_refusal("web_search", r#"{"command":"git status"}"#),
+            None
+        );
+        assert_eq!(chat_shell_refusal("run_terminal_command", "not json"), None);
+    }
+
+    #[test]
+    fn a_command_naming_a_path_inside_a_repo_is_refused() {
+        let root = std::env::temp_dir().join(format!("pc-scope-paths-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let repo = root.join("my-app");
+        let plain = root.join("plain");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(repo.join("src/lib.rs"), "").unwrap();
+        std::fs::create_dir_all(&plain).unwrap();
+        std::fs::write(plain.join("notes.txt"), "").unwrap();
+        let home = root.as_path();
+        let repo_text = repo.display().to_string();
+        let lib = format!("{repo_text}/src/lib.rs");
+        let home_src = format!("{}/my-app/src", root.display());
+
+        for (command, found) in [
+            (format!("cd {repo_text}"), repo_text.as_str()),
+            (format!("cat {lib}"), lib.as_str()),
+            ("cd ~/my-app && ls".to_string(), "~/my-app"),
+            ("ls $HOME/my-app/src".to_string(), home_src.as_str()),
+            (
+                "cat ../my-app/src/lib.rs".to_string(),
+                "../my-app/src/lib.rs",
+            ),
+            (
+                format!("tar czf /tmp/a.tgz -C {repo_text} ."),
+                repo_text.as_str(),
+            ),
+        ] {
+            assert_eq!(
+                repo_path_refusal(&command, &plain, Some(home)),
+                Some(format!(
+                    "{CHAT_CODE_TOOL_REFUSED}: `{found}` is inside a repository, which is coding work and not available in normal Chat (use the Code tab). Nothing ran. The shell here is for the user's own PC: installing and uninstalling apps, settings and local actions."
+                )),
+                "{command}"
+            );
+        }
+        for command in [
+            "cat notes.txt",
+            "ls ~/plain",
+            "ls -la",
+            "cd ~/missing/my-app",
+            "curl -o out.html https://example.org/my-app/src",
+        ] {
+            assert_eq!(
+                repo_path_refusal(command, &plain, Some(home)),
+                None,
+                "{command}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

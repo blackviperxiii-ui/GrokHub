@@ -24,8 +24,8 @@ use crate::{CancelToken, Engine, EngineParts, HaltCheck, ModelClient, NativeEngi
 
 use super::coding::results_path;
 use super::live::{
-    app_system_at, write_atomic, CallDeadline, Capped, Provider, RetryPolicy, Retrying,
-    ScriptedPermits, Trace, DEFAULT_CALL_TIMEOUT, TICKS_PER_USD,
+    write_atomic, CallDeadline, Capped, Provider, RetryPolicy, Retrying, ScriptedPermits, Trace,
+    DEFAULT_CALL_TIMEOUT, TICKS_PER_USD,
 };
 
 static SCRATCH_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -395,7 +395,12 @@ fn run_one_arm(
         workspace: ws.clone(),
         model: opts.model.clone(),
         effort,
-        system: app_system_at(&ws, &cfg, None),
+        // Workspace skills reach only a Code session's prompt; Chat never lists them.
+        system: crate::system_prompt_parts(
+            &nyx_core::cabin_rules::cabin_code_rules(false),
+            "",
+            &ws,
+        ),
         conversation_id: conversation_id.clone(),
         auth_kind: crate::AuthKind::ApiKey,
         max_turns: 0,

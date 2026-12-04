@@ -166,7 +166,7 @@ const LAUNCHERS: [(&str, &[&str]); 14] = [
         ],
     ),
     ("doas", &["-u", "-C"]),
-    ("env", &["-u", "-C", "-S", "--unset", "--chdir"]),
+    ("env", &["-u", "-C", "--unset", "--chdir"]),
     ("timeout", &["-s", "-k", "--signal", "--kill-after"]),
     ("nice", &["-n", "--adjustment"]),
     ("ionice", &["-c", "-n", "-p", "-P", "-u"]),
@@ -221,6 +221,15 @@ fn resolve_heads(words: &[String], depth: u8, out: &mut Vec<(String, Vec<String>
                 out.push((name, rest.to_vec()));
                 return;
             }
+            _ if is_shell(&name) => {
+                for script in shell_run(rest).scripts {
+                    for cmd in simple_commands(script) {
+                        resolve_heads(&cmd.words, depth + 1, out);
+                    }
+                }
+                out.push((name, rest.to_vec()));
+                return;
+            }
             _ => {}
         }
         let Some((_, valued)) = LAUNCHERS.iter().find(|(l, _)| *l == name) else {
@@ -233,6 +242,18 @@ fn resolve_heads(words: &[String], depth: u8, out: &mut Vec<(String, Vec<String>
             if arg == "--" {
                 i += 1;
                 break;
+            }
+            if name == "env" {
+                if let Some((payload, next)) = env_split_string(words, i) {
+                    // `env -S 'git status'` runs the words of its payload.
+                    let mut opened = vec![name.clone()];
+                    for cmd in split_commands(payload) {
+                        opened.extend(cmd.words);
+                    }
+                    opened.extend_from_slice(&words[next.min(words.len())..]);
+                    resolve_heads(&opened, depth + 1, out);
+                    return;
+                }
             }
             if arg.starts_with('-') && arg.len() > 1 {
                 i += 1 + usize::from(valued.contains(&arg.as_str()));
@@ -248,6 +269,18 @@ fn resolve_heads(words: &[String], depth: u8, out: &mut Vec<(String, Vec<String>
             }
         }
     }
+}
+
+/// `env`'s `-S` / `--split-string` payload at `words[i]`, and the index of
+/// the word after it.
+fn env_split_string(words: &[String], i: usize) -> Option<(&str, usize)> {
+    let arg = words.get(i)?;
+    if arg == "-S" || arg == "--split-string" {
+        return words.get(i + 1).map(|p| (p.as_str(), i + 2));
+    }
+    arg.strip_prefix("--split-string=")
+        .or_else(|| arg.strip_prefix("-S").filter(|p| !p.is_empty()))
+        .map(|p| (p, i + 1))
 }
 
 /// A program word as its lowercase name without folder or `.exe`/`.cmd`/`.bat`.
@@ -301,8 +334,103 @@ struct SimpleCommand {
     needs_shell: bool,
 }
 
-/// Programs that run a script given with `-c`.
-const SHELLS: [&str; 4] = ["bash", "sh", "zsh", "dash"];
+/// Programs that run a script given with `-c`, or read one from their input.
+const SHELLS: [&str; 12] = [
+    "bash", "sh", "zsh", "dash", "ksh", "mksh", "ash", "fish", "csh", "tcsh", "yash", "posh",
+];
+
+/// True when `name` (as [`program_heads`] gives it) is a POSIX-style shell.
+pub(crate) fn is_shell(name: &str) -> bool {
+    SHELLS.contains(&name)
+}
+
+/// What a shell runs, read from the words after its name.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct ShellRun<'a> {
+    /// Scripts given on the line: `-c '…'` (after any other flags, as in
+    /// `bash -e -c`), fish's `-C` / `--init-command`, and a `<<<` here-string.
+    pub scripts: Vec<&'a str>,
+    /// The shell reads its commands from a pipe (`… | bash`, `bash -s`):
+    /// no `-c`, no script file and no input redirect.
+    pub stdin: bool,
+}
+
+/// [`ShellRun`] for a shell given `args`.
+pub(crate) fn shell_run(args: &[String]) -> ShellRun<'_> {
+    let mut run = ShellRun::default();
+    let mut command = false;
+    let mut from_s = false;
+    let mut redirected = false;
+    let mut positional: Option<&str> = None;
+    let mut options = true;
+    let mut i = 0;
+    while let Some(arg) = args.get(i) {
+        i += 1;
+        if arg.starts_with('<') || arg.starts_with('>') || arg.starts_with("&>") {
+            let op_only = arg.chars().all(|c| matches!(c, '<' | '>' | '&'));
+            let operand = if op_only {
+                i += 1;
+                args.get(i - 1).map(String::as_str)
+            } else {
+                Some(arg.trim_start_matches(['<', '>', '&']))
+            };
+            if arg.starts_with("<<<") {
+                run.scripts.extend(operand);
+            }
+            if arg.starts_with('<') {
+                redirected = true;
+            }
+            continue;
+        }
+        if !options {
+            positional.get_or_insert(arg);
+            continue;
+        }
+        if arg == "--" || arg == "-" {
+            options = false;
+            continue;
+        }
+        if let Some(long) = arg.strip_prefix("--") {
+            match long.split_once('=') {
+                Some(("command" | "init-command", script)) => run.scripts.push(script),
+                Some(_) => {}
+                None if long == "command" => command = true,
+                None if long == "init-command" => {
+                    run.scripts.extend(args.get(i).map(String::as_str));
+                    i += 1;
+                }
+                None if matches!(long, "rcfile" | "init-file") => i += 1,
+                None => {}
+            }
+            continue;
+        }
+        let flags = arg.strip_prefix(['-', '+']).unwrap_or("");
+        if !flags.is_empty() && flags.chars().all(|c| c.is_ascii_alphabetic()) {
+            if arg.starts_with('-') {
+                command |= flags.contains('c');
+                from_s |= flags.contains('s');
+            }
+            // fish's `-C` takes a script; bash's (noclobber) takes nothing.
+            let fish_init = args.get(i).filter(|v| !v.starts_with('-'));
+            if let Some(script) = fish_init.filter(|_| flags.ends_with('C') && arg.starts_with('-'))
+            {
+                run.scripts.push(script);
+                i += 1;
+            } else if flags.ends_with(['o', 'O']) {
+                i += 1;
+            }
+            continue;
+        }
+        options = false;
+        positional = Some(arg);
+    }
+    if command {
+        run.scripts.extend(positional);
+    } else {
+        run.stdin = from_s || (positional.is_none() && !redirected);
+    }
+    run
+}
 
 /// `command` split on `&&`, `||`, `;`, `|`, `&` and newlines outside quotes,
 /// with each `bash -c '…'` script opened up into its own commands.
@@ -312,26 +440,29 @@ fn simple_commands(command: &str) -> Vec<SimpleCommand> {
     out
 }
 
+/// Every word of every simple command in `command`, quotes taken off.
+pub(crate) fn line_words(command: &str) -> Vec<String> {
+    simple_commands(command)
+        .into_iter()
+        .flat_map(|cmd| cmd.words)
+        .collect()
+}
+
 fn open_scripts(command: &str, depth: u8, out: &mut Vec<SimpleCommand>) {
     for cmd in split_commands(command) {
-        let script = cmd
+        let head = cmd
             .words
             .iter()
             .position(|w| !is_assignment(w))
             .filter(|_| depth < 3)
-            .filter(|&i| {
-                let leaf = cmd.words[i]
-                    .rsplit(['/', '\\'])
-                    .next()
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                let program = leaf.strip_suffix(".exe").unwrap_or(&leaf);
-                SHELLS.contains(&program) && cmd.words.get(i + 1).is_some_and(|f| is_c_flag(f))
-            })
-            .and_then(|i| cmd.words.get(i + 2));
-        match script {
-            Some(script) => open_scripts(script, depth + 1, out),
-            None => out.push(cmd),
+            .filter(|&i| is_shell(&program_name(&cmd.words[i])));
+        let scripts = head.map_or_else(Vec::new, |i| shell_run(&cmd.words[i + 1..]).scripts);
+        if scripts.is_empty() {
+            out.push(cmd);
+            continue;
+        }
+        for script in scripts {
+            open_scripts(script, depth + 1, out);
         }
     }
 }
@@ -404,12 +535,6 @@ fn is_assignment(word: &str) -> bool {
         name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
             && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
     })
-}
-
-/// `-c`, `-lc`, `-ic`: the flag that hands a shell its script.
-fn is_c_flag(word: &str) -> bool {
-    word.strip_prefix('-')
-        .is_some_and(|flags| flags.contains('c') && flags.chars().all(|c| c.is_ascii_alphabetic()))
 }
 
 /// The cabin tool a simple command runs, and its words after the name. The

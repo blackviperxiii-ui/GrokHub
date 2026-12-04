@@ -51,7 +51,7 @@ pub use registry::Settings as DeferredToolsSettings;
 #[cfg(test)]
 pub(crate) use schema_check::PLAIN_SCHEMA_ERROR;
 pub(crate) use schema_check::{schema_message, schema_miss};
-pub use set::is_code_only_tool;
+pub use set::{chat_code_tool_refusal, is_code_only_tool};
 pub use set::{
     schemas_for_job, tool_set_for_kind, tool_set_refusal, ToolSet, CHAT_CODE_TOOL_REFUSED,
     CODE_ONLY_TOOLS, PC_TOOLS, TOOL_SET_OUTSIDE,
@@ -341,10 +341,14 @@ pub(super) fn with_pc_scope(
     if let Some(why) = pc_scope::refusal(typed) {
         return ToolOutput::err(why);
     }
+    let home = nyx_core::paths::user_home();
     let dir = pc_scope::workdir(ctx.workspace, || {
-        let home = nyx_core::paths::user_home().map(|h| h.to_string_lossy().into_owned());
+        let home = home.as_ref().map(|h| h.to_string_lossy().into_owned());
         nyx_core::paths::ensure_chat_workspace("", cfg!(windows), home.as_deref(), None)
     });
+    if let Some(why) = pc_scope::repo_path_refusal(typed, &dir, home.as_deref()) {
+        return ToolOutput::err(why);
+    }
     if dir == ctx.workspace {
         return run(ctx, args);
     }
@@ -357,6 +361,17 @@ pub(super) fn with_pc_scope(
         session: ctx.session,
     };
     run(&chat_ctx, args)
+}
+
+/// Why normal Chat may not run this shell or monitor call at all (a coding
+/// or repo command), read from its words alone so the loop can refuse it
+/// before the gate. The repo-path check still runs at dispatch.
+pub(crate) fn chat_shell_refusal(name: &str, arguments: &str) -> Option<String> {
+    if !matches!(name, "run_terminal_command" | "monitor") {
+        return None;
+    }
+    let args: Value = serde_json::from_str(arguments).ok()?;
+    pc_scope::refusal(args.get("command")?.as_str()?)
 }
 
 /// Normal Chat's shell is for the user's own PC: a coding or repo command is
@@ -432,6 +447,9 @@ pub fn desk_flags(name: &str, gate: &Gate, desktop: Option<&dyn DesktopOps>) -> 
 }
 
 fn dispatch_readonly(ctx: &ToolCtx<'_>, name: &str, args: &Value) -> ToolOutput {
+    if ctx.session.is_some_and(crate::code_guard::is_chat_only) && set::is_code_only_tool(name) {
+        return ToolOutput::err(set::chat_code_tool_refusal(name));
+    }
     if name == show_panel::SHOW_PANEL {
         return show_panel::run(args);
     }
@@ -449,6 +467,7 @@ fn dispatch_readonly(ctx: &ToolCtx<'_>, name: &str, args: &Value) -> ToolOutput 
         repo_map::NAME => repo_map::run(ctx.workspace, args),
         "get_command_or_subagent_output" => control::output(ctx.tasks.as_ref(), args),
         "scheduler_list" => control::scheduler_list(),
+        // MCP connector search; `tool_search` below is the native deferred index.
         "search_tool" => crate::mcp::search_output(args),
         registry::TOOL_SEARCH => registry::run_tool_search(args),
         registry::LOAD_TOOL_SCHEMA => registry::run_load_tool_schema(args),

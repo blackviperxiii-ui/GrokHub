@@ -47,6 +47,7 @@ pub struct Settings {
 thread_local! {
     static SESSION: RefCell<Option<String>> = const { RefCell::new(None) };
     static LAST_INDEX: RefCell<String> = const { RefCell::new(String::new()) };
+    static LAST_GATE: std::cell::Cell<Option<Gate>> = const { std::cell::Cell::new(None) };
     static TEST_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
@@ -210,6 +211,30 @@ fn remember_index(index: &str) {
     }
 }
 
+/// The gate each chat was last offered tools under, keyed like
+/// [`indexes_by_session`].
+fn gates_by_session() -> std::sync::MutexGuard<'static, crate::lru_map::LruMap<Gate>> {
+    static MAP: Mutex<crate::lru_map::LruMap<Gate>> = Mutex::new(crate::lru_map::LruMap::new(256));
+    MAP.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn remember_gate(gate: &Gate) {
+    match current_session().filter(|s| !s.is_empty()) {
+        Some(session) => {
+            gates_by_session().insert(&session, *gate);
+        }
+        None => LAST_GATE.with(|cell| cell.set(Some(*gate))),
+    }
+}
+
+/// The gate this chat's tools were offered under, if they were.
+fn offered_gate() -> Option<Gate> {
+    match current_session().filter(|s| !s.is_empty()) {
+        Some(session) => gates_by_session().get(&session).copied(),
+        None => LAST_GATE.with(|cell| cell.get()),
+    }
+}
+
 fn current_index() -> String {
     match current_session().filter(|s| !s.is_empty()) {
         Some(session) => indexes_by_session()
@@ -363,6 +388,7 @@ fn upgrade_talk(session: &str) {
 }
 
 fn offer(gate: &Gate, cfg: Settings) -> Offer {
+    remember_gate(gate);
     let session = current_session().unwrap_or_default();
     let chat_only = crate::code_guard::is_chat_only(&session);
     if !cfg.enabled {
@@ -642,7 +668,7 @@ fn tool_search_schema(index: &str) -> Value {
                 },
                 "limit": {
                     "type": "integer",
-                    "description": "Max hits to return (default 20, max 50)."
+                    "description": format!("Max hits to return (default 20, max {MAX_SEARCH_HITS}).")
                 }
             },
             "required": ["query"],
@@ -675,6 +701,9 @@ fn load_tool_schema_schema(index: &str) -> Value {
     })
 }
 
+/// Most hits one `tool_search` returns.
+const MAX_SEARCH_HITS: u64 = 50;
+
 /// Search the deferred index the chat was last offered, merged with live MCP tools.
 pub fn run_tool_search(args: &Value) -> ToolOutput {
     let query = args
@@ -687,7 +716,7 @@ pub fn run_tool_search(args: &Value) -> ToolOutput {
         .get("limit")
         .and_then(|v| v.as_u64())
         .unwrap_or(20)
-        .clamp(1, 200) as usize;
+        .clamp(1, MAX_SEARCH_HITS) as usize;
     let cfg = settings(&crate::perm::config_dir());
     if !cfg.enabled {
         return ToolOutput::err(
@@ -696,13 +725,15 @@ pub fn run_tool_search(args: &Value) -> ToolOutput {
     }
     let mut index = current_index();
     if index.is_empty() {
-        // Tests (and a first call before schemas_for) rebuild a desktop-on index.
-        let gate = crate::gate::Gate {
-            mode: crate::gate::PermMode::Always,
-            readonly_session: false,
-            attended: true,
-            desktop: true,
-        };
+        // A first call before schemas_for: the chat's own gate when it was
+        // offered tools, or the narrowest one (read-only, nobody there, no
+        // desktop), never a wider list than the chat could have.
+        let gate = offered_gate().unwrap_or(Gate {
+            mode: crate::gate::PermMode::Auto,
+            readonly_session: true,
+            attended: false,
+            desktop: false,
+        });
         let session = current_session().unwrap_or_default();
         let chat_only = crate::code_guard::is_chat_only(&session);
         let talk = talk_shaped(&session, cfg);
@@ -773,9 +804,15 @@ pub fn run_load_tool_schema(args: &Value) -> ToolOutput {
     {
         return ToolOutput::err(super::set::chat_code_tool_refusal(name));
     }
+    // A read-only chat (plan mode, an ask) is never handed a write schema:
+    // the gate would refuse the call, so offering it only wastes a step.
+    let readonly = offered_gate().filter(|gate| gate.readonly_session);
     // KB-02/KB-04: the `work_*` tools are in neither the stable list nor the
     // index; they load by name only.
     if let Some(schema) = crate::self_manage::work::schema(name) {
+        if readonly.is_some() && !crate::self_manage::is_read(name) {
+            return ToolOutput::err(crate::gate::readonly_refusal(name));
+        }
         return finish_load(name, schema);
     }
     if crate::self_manage::self_tool(name).is_some() {
@@ -783,6 +820,9 @@ pub fn run_load_tool_schema(args: &Value) -> ToolOutput {
             return ToolOutput::err(format!(
                 "`{name}` is always available with its full schema; load_tool_schema is only for deferred tools"
             ));
+        }
+        if readonly.is_some() {
+            return ToolOutput::err(crate::gate::readonly_refusal(name));
         }
         return match self_rows().into_iter().find(|r| r.name == name) {
             Some(row) => finish_load(name, row.schema),
@@ -795,6 +835,15 @@ pub fn run_load_tool_schema(args: &Value) -> ToolOutput {
     let Some(def) = find_def(name) else {
         return ToolOutput::err(format!("unknown tool `{name}`"));
     };
+    if let Some(gate) = readonly {
+        let chat_only = bound_chat_only();
+        if !offered_defs(&gate, chat_only)
+            .iter()
+            .any(|d| d.name == name)
+        {
+            return ToolOutput::err(crate::gate::readonly_refusal(name));
+        }
+    }
     if !def.defer {
         // A Talk chat loads a demoted tool by upgrading: all of them land at once.
         let session = current_session().unwrap_or_default();
@@ -1171,14 +1220,77 @@ mod tests {
         let plan = profile(PermMode::Auto, true, true);
         begin_turn("conv-plan-work");
         let _ = schemas_for_settings(&plan, ON);
-        assert!(!run_load_tool_schema(&json!({"name": "work_add"})).failed);
+        assert_eq!(
+            run_load_tool_schema(&json!({"name": "work_add"})).text,
+            crate::gate::readonly_refusal("work_add")
+        );
         assert!(!run_load_tool_schema(&json!({"name": "work_list"})).failed);
         assert_eq!(names(&volatile_schemas(&plan, ON)), ["work_list"]);
         let chat = profile(PermMode::Auto, false, true);
+        let _ = schemas_for_settings(&chat, ON);
+        assert!(!run_load_tool_schema(&json!({"name": "work_add"})).failed);
         assert_eq!(
             names(&volatile_schemas(&chat, ON)),
-            ["work_add", "work_list"]
+            ["work_list", "work_add"]
         );
+    }
+
+    #[test]
+    fn tool_search_before_any_offer_searches_only_what_a_read_only_chat_sees() {
+        begin_turn("conv-search-unoffered");
+        let early = run_tool_search(&json!({"query": "scheduler_create"}));
+        assert!(
+            early
+                .text
+                .starts_with("No deferred tools matched `scheduler_create`"),
+            "{}",
+            early.text
+        );
+        begin_turn("conv-search-offered");
+        let _ = schemas_for_settings(&chat(false, true), ON);
+        let offered = run_tool_search(&json!({"query": "scheduler_create"}));
+        assert!(
+            offered.text.contains("scheduler_create"),
+            "{}",
+            offered.text
+        );
+    }
+
+    #[test]
+    fn tool_search_limit_is_capped_at_the_most_its_schema_names() {
+        assert_eq!(
+            tool_search_schema("")["parameters"]["properties"]["limit"]["description"],
+            "Max hits to return (default 20, max 50)."
+        );
+        begin_turn("conv-search-limit");
+        let _ = schemas_for_settings(&chat(false, true), ON);
+        let matching = live_merged_index(&current_index())
+            .lines()
+            .filter(|line| line.contains('_'))
+            .count();
+        let hits = run_tool_search(&json!({"query": "_", "limit": 500}));
+        assert_eq!(hits.text.lines().count(), matching.min(50), "{}", hits.text);
+    }
+
+    #[test]
+    fn a_read_only_chat_is_never_handed_a_write_schema() {
+        let plan = profile(PermMode::Auto, true, true);
+        begin_turn("conv-plan-load");
+        let _ = schemas_for_settings(&plan, ON);
+        for name in ["scheduler_create", "image_generate", "work_update"] {
+            assert_eq!(
+                run_load_tool_schema(&json!({ "name": name })).text,
+                crate::gate::readonly_refusal(name),
+                "{name}"
+            );
+        }
+        let writable = chat(false, true);
+        begin_turn("conv-writable-load");
+        let _ = schemas_for_settings(&writable, ON);
+        for name in ["scheduler_create", "image_generate", "work_update"] {
+            let loaded = run_load_tool_schema(&json!({ "name": name }));
+            assert!(!loaded.failed, "{name}: {}", loaded.text);
+        }
     }
 
     #[test]
@@ -1862,6 +1974,16 @@ mod tests {
                 crate::tools::set::chat_code_tool_refusal(forbidden)
             );
         }
+        // The host's own tool path (`tools::execute`) refuses them too.
+        for forbidden in ["read_file", "list_dir", "grep", "glob"] {
+            let out = crate::tools::execute(&dir, chat_session, forbidden, r#"{"path":"."}"#);
+            assert_eq!(
+                out.text,
+                crate::tools::set::chat_code_tool_refusal(forbidden)
+            );
+        }
+        let listed = crate::tools::execute(&dir, code_session, "list_dir", r#"{"path":"."}"#);
+        assert!(!listed.failed, "{}", listed.text);
 
         // Code session still receives coding tools.
         bind_session(code_session);

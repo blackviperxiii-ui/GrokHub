@@ -145,11 +145,13 @@ pub fn decode_resource(uri: &str, result: &Value) -> Result<(String, bool), Stri
     Ok((html, prefers_border))
 }
 
-/// Default CSP for an MCP App with no `_meta.ui.csp` (block network).
+/// Default CSP for an MCP App with no `_meta.ui.csp` (block network). An app
+/// ships as one HTML file, so inline script and style must run; `eval`
+/// stays off, as in the MCP Apps spec's own default.
 pub fn default_csp() -> String {
     [
         "default-src 'none'",
-        "script-src 'unsafe-inline' 'unsafe-eval'",
+        "script-src 'unsafe-inline'",
         "style-src 'unsafe-inline'",
         "img-src data: blob:",
         "font-src data:",
@@ -279,6 +281,16 @@ mod tests {
         });
         let err = decode_resource("ui://demo/app", &result).unwrap_err();
         assert!(err.contains(MIME), "{err}");
+    }
+
+    #[test]
+    fn default_csp_runs_inline_script_but_never_eval_or_the_network() {
+        assert_eq!(
+            default_csp(),
+            "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; \
+             img-src data: blob:; font-src data:; connect-src 'none'; frame-ancestors 'none'; \
+             base-uri 'none'; form-action 'none'"
+        );
     }
 
     #[test]

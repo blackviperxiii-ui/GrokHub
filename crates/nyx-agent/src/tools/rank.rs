@@ -9,14 +9,10 @@ pub const TOOL_CAP: usize = 40;
 
 /// Session kind used for ranking preference (never to deny connected tools).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)] // Remaining variants (Hangout, CardRun, Routine) are wired in Slice 2 / callers.
 pub enum SessionKind {
     Chat,
     Code,
-    Hangout,
-    CardRun,
     Helper,
-    Routine,
 }
 
 /// Ranking context derived from the user ask, active card, and session usage.
@@ -92,14 +88,11 @@ fn matches_connector(name: &str, connector: &str) -> bool {
 
 fn is_session_preferred(name: &str, kind: SessionKind) -> bool {
     match kind {
-        SessionKind::Code | SessionKind::Helper | SessionKind::Routine => matches!(
+        SessionKind::Code | SessionKind::Helper => matches!(
             name,
             "lsp" | "apply_patch" | "patch" | "subagent_wait" | "session_search"
         ),
-        SessionKind::CardRun => {
-            name.contains("__") || matches!(name, "work_get" | "work_update" | "work_list")
-        }
-        SessionKind::Chat | SessionKind::Hangout => matches!(
+        SessionKind::Chat => matches!(
             name,
             "image_generate" | "video_generate" | "show_panel" | "memory_search"
         ),
