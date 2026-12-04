@@ -285,6 +285,33 @@ impl Pairing {
     }
 }
 
+/// The device a verdict was measured on: the hardware label plus the engine
+/// build, so a new engine re-tests the pair instead of trusting a number it
+/// never produced.
+pub fn verdict_device(device: &str, tune_dir: &Path) -> String {
+    let build = tune_dir
+        .parent()
+        .and_then(nyx_core::runtime_download::installed_build);
+    match build {
+        Some(b) => format!("{device}|b{b}"),
+        None => device.to_string(),
+    }
+}
+
+/// Machines with this much RAM or less don't load an untested drafter.
+pub const LOW_RAM_MB: u64 = 8_192;
+
+/// Why an untested pair stays off this launch, if it does. Only a drafter on
+/// the GPU beside the whole model, on a machine with room to spare, may start
+/// before its speed test; the unattended test and a reply the user forced on
+/// load it regardless.
+fn hold_reason(p: &LocalProfile, on_gpu: Option<bool>) -> Option<&'static str> {
+    if on_gpu != Some(true) {
+        return Some("it would share the processor with the model");
+    }
+    (p.ram_mb <= LOW_RAM_MB).then_some("this computer has little memory")
+}
+
 /// Whether the model in `model` pairs: a drafter on disk the engine can run,
 /// with the same tokenizer, that no standing verdict turned off. It ignores
 /// the speed test's plain run, so that run is sized like its drafted one.
@@ -307,7 +334,7 @@ pub fn pairing(
         .as_ref()
         .and_then(|f| f.file_name())
         .map_or("mtp".to_string(), |f| f.to_string_lossy().into_owned());
-    let key = ld::verdict_key(device, &target, &drafter);
+    let key = ld::verdict_key(&verdict_device(device, tune_dir), &target, &drafter);
     // MTP heads are trained for this one model and carry no tokenizer of
     // their own, so only a separate small model needs the tokenizer check.
     let tokenizer_ok = match &c.meta {
@@ -385,8 +412,12 @@ pub fn plan_with(l: &Launch, pairing: Pairing) -> Plan {
         fits: on_gpu.is_some(),
         verdict: p.verdict,
     });
-    // A pending speed test runs with the drafter loaded: it times the pair
-    // against the model alone on its own.
+    // The speed test itself forces a verdict, so it still loads the pair and
+    // times it against the model alone.
+    let decision = match (decision, hold_reason(l.profile, on_gpu)) {
+        (Decision::NeedsTest, Some(why)) => Decision::Held(why),
+        (d, _) => d,
+    };
     let draft = matches!(decision, Decision::On | Decision::NeedsTest).then(|| DraftArgs {
         kind: p.cand.kind,
         model: p.cand.file.clone(),
@@ -570,7 +601,7 @@ pub fn tick_auto_test(config_dir: &Path, q: &ld::Quiet) {
     let timed = timed_model(&paths);
     let pick_refused = timed != paths.model || pair_wont_start(&paths);
     let needs = autoconfig::draft_plan_with(&paths.binary, &timed, fresh_free())
-        .is_some_and(|p| p.decision == Decision::NeedsTest);
+        .is_some_and(|p| matches!(p.decision, Decision::NeedsTest | Decision::Held(_)));
     // Then the model a game swaps to, timed in the gaming setup now, while
     // no game runs, so its drafter can join it during one.
     let gaming = (!needs)
@@ -578,7 +609,7 @@ pub fn tick_auto_test(config_dir: &Path, q: &ld::Quiet) {
         .flatten()
         .filter(|g| {
             autoconfig::gaming_draft_plan(&paths.binary, g)
-                .is_some_and(|p| p.decision == Decision::NeedsTest)
+                .is_some_and(|p| matches!(p.decision, Decision::NeedsTest | Decision::Held(_)))
         });
     // With the drafters settled, a model that hasn't had its refusal check
     // gets it next; a pick that can't start with its drafter waits.
