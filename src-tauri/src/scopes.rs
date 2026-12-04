@@ -239,12 +239,24 @@ pub fn view(config_dir: &Path, now: u64) -> ScopesView {
     let rows = hx::SCOPE_KINDS
         .iter()
         .map(|(kind, label)| {
+            let built_in = (*kind == "system_state")
+                .then(|| ledger.scope_grant(&hx::Scope::SystemState))
+                .flatten()
+                .filter(|g| g.id == hx::DEFAULT_SYSTEM_STATE_GRANT_ID);
             let granted: Vec<Granted> = ledger
                 .active()
+                .chain(built_in)
                 .filter(|g| g.destination.is_empty())
                 .filter(|g| g.source == *kind || g.source.starts_with(&format!("{kind}:")))
                 .map(|g| {
-                    let since = nyx_core::pulse::ago_label(g.granted_at, now);
+                    let on = if g.id == hx::DEFAULT_SYSTEM_STATE_GRANT_ID {
+                        "On by default.".to_string()
+                    } else {
+                        format!(
+                            "On since {}.",
+                            nyx_core::pulse::ago_label(g.granted_at, now)
+                        )
+                    };
                     let detail = g.source.strip_prefix("files:").map(str::to_string);
                     let rest = match &detail {
                         Some(dir) => middle_ellipsis(dir, PATH_HINT_CHARS),
@@ -253,7 +265,7 @@ pub fn view(config_dir: &Path, now: u64) -> ScopesView {
                     Granted {
                         id: g.id.clone(),
                         title: scope_label(&g.source),
-                        hint: format!("On since {since}. {rest}"),
+                        hint: format!("{on} {rest}"),
                         detail,
                         learned: learned(&g.source, &index.for_grant(&g.source)),
                     }
@@ -342,6 +354,7 @@ pub fn revoke(config_dir: &Path, id: &str) -> String {
     let ledger = ConsentLedger::load(config_dir);
     let label = ledger
         .active()
+        .chain(ledger.scope_grant(&hx::Scope::SystemState))
         .find(|g| g.id == id && g.destination.is_empty())
         .map(|g| scope_label(&g.source));
     let Some(label) = label else {

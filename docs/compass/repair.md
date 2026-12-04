@@ -27,6 +27,6 @@
 ## Non-obvious
 - Diagnose never elevates: a probe marked `needs_admin` (zypper verify) is skipped with "needs admin, skipped". Apt uses `dpkg --audit` because `apt-get check` takes the dpkg lock.
 - Findings are worded by the interpreter, so diagnose makes no model call. The first sentence never names a command.
-- Fix steps never type a password: elevated plans keep the raw command and an `elevated` flag; `repair/elevate.rs` calls `root_sh` / `admin_ps`. `Elevated::Dismissed` → `StepMark::Skipped`. macOS says not yet. `sudo -S` or `--stdin` is hard credentials. A failed snapshot step keeps going on the file backup. Undo can't roll a snapshot back. No `system_state` grant means zero probes and `SCOPE_ASK`.
+- Fix steps never type a password: elevated plans keep the raw command and an `elevated` flag; `repair/elevate.rs` calls `root_sh` / `admin_ps`. `Elevated::Dismissed` → `StepMark::Skipped`. macOS says not yet. `sudo -S` or `--stdin` is hard credentials. A failed snapshot step keeps going on the file backup. Undo can't roll a snapshot back. `system_state` is on with no grant step (`ConsentLedger::scope_grant` answers a built-in `default-system-state` grant, never a ledger line; Settings → Permissions can revoke it); a revoked `system_state` line, or a locked or damaged ledger, means zero probes and `SCOPE_ASK`.
 ## See also
 - [harness](harness.md), [slash](slash.md), [nyx-agent](nyx-agent.md)

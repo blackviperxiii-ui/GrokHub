@@ -1838,20 +1838,19 @@ mod tests {
     }
 
     #[test]
-    fn deferred_off_twenty_mcp_tools_are_all_offered() {
+    fn deferred_off_twenty_mcp_tools_yield_slots_to_the_preferred_chat_tools() {
         let dir = crate::harness::test_dir("registry-0-1291-ac3");
         let _cfg = crate::perm::ConfigGuard::set(&dir);
         let offered = with_mcp_tools(20, || {
             offered_with_deferred_off("conv-0-1291-ac3", "fix the typo in README")
         });
+        assert_eq!(offered.len(), 42, "{offered:?}");
+        for name in ["diagnose", "connection_add", "connection_disable"] {
+            assert!(offered.iter().any(|n| n == name), "{name}: {offered:?}");
+        }
         let mcp: Vec<&String> = offered.iter().filter(|n| n.contains("__")).collect();
-        assert_eq!(mcp.len(), 20, "{offered:?}");
-        assert!(
-            !offered
-                .iter()
-                .any(|n| n == "search_tool" || n == "use_tool"),
-            "{offered:?}"
-        );
+        assert_eq!(mcp.len(), 15, "{offered:?}");
+        assert_eq!(&offered[40..], ["search_tool", "use_tool"], "{offered:?}");
         let _ = std::fs::remove_dir_all(dir);
     }
 

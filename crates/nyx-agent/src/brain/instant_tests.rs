@@ -507,13 +507,33 @@ mod engine {
     }
 
     #[test]
-    fn diagnose_without_system_state_goes_to_the_model() {
+    fn diagnose_after_the_user_turned_system_state_off_goes_to_the_model() {
         let mut rig = rig("noscope");
         let _cfg = crate::perm::ConfigGuard::set(cfg(&rig.dir));
+        let grant = grant_scope(
+            &cfg(&rig.dir),
+            &Scope::SystemState,
+            None,
+            UserClick::from_click(),
+        )
+        .expect("grant");
+        assert_eq!(
+            crate::harness::revoke_grant(&cfg(&rig.dir), &grant.id),
+            Ok(true)
+        );
         let events = send(&mut rig.engine, "how much disk space do I have");
         assert_eq!(rig.client.requests(), 1);
         assert!(statuses(&events, "diagnose").is_empty(), "{events:?}");
         assert_eq!(reply(&events), "ok");
+    }
+
+    #[test]
+    fn diagnose_answers_with_no_model_request_and_no_grant_step() {
+        let mut rig = rig("default-scope");
+        let _cfg = crate::perm::ConfigGuard::set(cfg(&rig.dir));
+        let events = send(&mut rig.engine, "how much disk space do I have");
+        assert_eq!(rig.client.requests(), 0);
+        assert_eq!(statuses(&events, "diagnose"), ["in_progress", "completed"]);
     }
 
     #[test]

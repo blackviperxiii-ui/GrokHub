@@ -2,12 +2,19 @@ use std::cell::RefCell;
 use std::path::Path;
 
 use super::*;
-use crate::harness::{grant_scope, read_spans, test_dir, UserClick};
+use crate::harness::{grant_scope, read_spans, revoke_grant, test_dir, UserClick};
 
 const SESSION: &str = "chat-diag";
 
 fn granted(dir: &Path) -> ConsentLedger {
     grant_scope(dir, &Scope::SystemState, None, UserClick::from_click()).expect("grant");
+    ConsentLedger::load(dir)
+}
+
+fn opted_out(dir: &Path) -> ConsentLedger {
+    let grant =
+        grant_scope(dir, &Scope::SystemState, None, UserClick::from_click()).expect("grant");
+    assert_eq!(revoke_grant(dir, &grant.id), Ok(true));
     ConsentLedger::load(dir)
 }
 
@@ -74,7 +81,7 @@ fn run_about(
     let ledger = if grant {
         granted(&dir)
     } else {
-        ConsentLedger::load(&dir)
+        opted_out(&dir)
     };
     let calls = RefCell::new(Vec::new());
     let runner = |spec: &ProbeSpec| {
@@ -105,7 +112,39 @@ fn apt(bin: &str) -> bool {
 }
 
 #[test]
-fn no_system_state_grant_runs_zero_probes_and_posts_the_ask() {
+fn system_state_is_on_with_no_grant_step() {
+    let dir = test_dir("diag-default-scope");
+    let ledger = ConsentLedger::load(&dir);
+    assert_eq!(ledger.active().count(), 0);
+    let calls = RefCell::new(Vec::new());
+    let runner = |spec: &ProbeSpec| {
+        calls.borrow_mut().push(spec.command_line());
+        linux_answer(spec)
+    };
+    let ctx = DiagnoseCtx {
+        config_dir: &dir,
+        session_id: SESSION,
+        ledger: &ledger,
+        access: AccessMode::Supervised,
+        os: Os::Linux,
+        has_bin: &apt,
+        runner: &runner,
+        subject: None,
+    };
+    let report = diagnose(&ctx, &[]);
+    assert_eq!(report.ask, None);
+    assert_eq!(report.ran.len(), 8);
+    assert_eq!(calls.borrow().len(), 8);
+    let spans = read_spans(&dir, SESSION).unwrap();
+    assert_eq!(spans.len(), 8);
+    for span in &spans {
+        assert_eq!(span.decision, "allow", "{span:?}");
+        assert_eq!(span.consent_ref, "default-system-state");
+    }
+}
+
+#[test]
+fn a_user_who_turned_system_state_off_runs_zero_probes_and_posts_the_ask() {
     let r = run("diag-no-grant", false, Os::Linux, &apt, &[]);
     assert!(r.calls.is_empty(), "{:?}", r.calls);
     assert_eq!(r.report.ask.as_deref(), Some(SCOPE_ASK));
