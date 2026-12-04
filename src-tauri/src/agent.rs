@@ -2689,7 +2689,10 @@ mod tests {
         assert_eq!(run.result.join().expect("join"), Ok("end_turn".to_string()));
         assert!(no_card(&run.events));
         assert_eq!(
-            std::fs::read_to_string(workspace.join("ran.txt")).expect("ran"),
+            std::fs::read_to_string(workspace.join("ran.txt"))
+                .expect("ran")
+                .trim_start_matches('\u{feff}')
+                .replace("\r\n", "\n"),
             "ran\n"
         );
     }

@@ -450,16 +450,32 @@ pub fn measure_first_load(rt: &dyn LocalRuntime) -> Result<FirstLoadSpeed, Strin
     })
 }
 
+fn loopback_base(base: &str) -> bool {
+    let trimmed = base.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+        return false;
+    }
+    nyx_core::http::dialed_host(trimmed)
+        .as_deref()
+        .is_some_and(super::local_sidecar::is_loopback_host)
+}
+
 /// Run the first-load bench over HTTP against `llama-server`: one ignored
 /// warm-up turn followed by a ~1k-token prompt. Uses server `timings` when
 /// available and falls back to wall-clock timing otherwise.
 pub fn measure_first_load_http(base_url: &str, token: &str) -> Result<FirstLoadSpeed, String> {
+    let base = base_url.trim().trim_end_matches('/');
+    if !loopback_base(base) {
+        return Err("first-load bench URL must be loopback (127.0.0.1 / localhost / [::1])".into());
+    }
+    let url = format!("{base}/v1/chat/completions");
+    nyx_core::offline::check_url(&url).map_err(String::from)?;
     let agent = nyx_core::http::agent(nyx_core::http::Opts {
         connect: Duration::from_secs(5),
         read: Some(Duration::from_secs(180)),
         ..Default::default()
     });
-    let url = format!("{base_url}/v1/chat/completions");
     let auth = format!("Bearer {token}");
 
     let _ = agent
@@ -775,8 +791,26 @@ mod tests {
             )
             .expect("cached entry saved to disk");
         assert!((entry.decode_tok_s - speed.decode_tok_s).abs() < 1e-6);
-        assert_eq!(entry.prefill_tok_s, speed.prefill_tok_s);
+        let prefill_cached = entry.prefill_tok_s.expect("cached prefill_tok_s");
+        let prefill_measured = speed.prefill_tok_s.expect("measured prefill_tok_s");
+        assert!(
+            (prefill_cached - prefill_measured).abs() < 1e-6,
+            "prefill mismatch: cached={prefill_cached} measured={prefill_measured}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn measure_first_load_http_rejects_non_loopback_urls() {
+        for bad in [
+            "https://example.com",
+            "http://192.168.1.10:8080",
+            "http://127.0.0.1@evil.com:8080",
+            "ftp://127.0.0.1:8080",
+        ] {
+            let err = measure_first_load_http(bad, "tok").expect_err(bad);
+            assert!(err.contains("loopback"), "{bad}: {err}");
+        }
     }
 
     #[test]

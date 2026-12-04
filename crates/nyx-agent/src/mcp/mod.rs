@@ -1798,7 +1798,7 @@ fn call_qualified_inner(
         Err(err) => browser::launch_died(err).then(|| err.clone()),
         Ok(_) => None,
     };
-    if let Some(text) = died.filter(|_| playwright && allow_relaunch) {
+    if let Some(text) = died.filter(|_| playwright) {
         eprintln!("grokhub mcp `{}` browser launch died: {text}", rec.server);
         // The dead launch's text passes the same page check as any answer,
         // here and when the next call shows it as the server's error.
@@ -1806,7 +1806,7 @@ fn call_qualified_inner(
             .map_or_else(|why| why, rpc::clip);
         drop(conn);
         lock_slot(&slot).forget_conn(&shared, &text, false);
-        if browser::isolate(&rec.server) && restart(&rec.server).is_ok() {
+        if allow_relaunch && browser::isolate(&rec.server) && restart(&rec.server).is_ok() {
             return call_qualified_inner(rec, args, stop, false);
         }
         let mut out = fenced_error(&text);

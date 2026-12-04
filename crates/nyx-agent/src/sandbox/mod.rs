@@ -632,12 +632,19 @@ pub fn writable_roots(
     let config = config_dir
         .canonicalize()
         .unwrap_or_else(|_| config_dir.to_path_buf());
+    #[cfg(not(windows))]
     let mut wanted: Vec<PathBuf> = vec![
         std::env::temp_dir(),
         PathBuf::from("/tmp"),
         PathBuf::from("/var/tmp"),
         PathBuf::from("/dev"),
     ];
+    #[cfg(windows)]
+    let mut wanted: Vec<PathBuf> = {
+        let ws_temp = windows::workspace_temp_dir(workspace);
+        let _ = std::fs::create_dir_all(&ws_temp);
+        vec![ws_temp]
+    };
     if let Some(home) = home {
         for dir in CACHE_DIRS {
             let path = home.join(dir);
