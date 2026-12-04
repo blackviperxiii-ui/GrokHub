@@ -43,10 +43,10 @@ The route to a reply also depends on the chat accepting a local model with no si
 
 | Cut | How | Where it goes instead |
 | --- | --- | --- |
-| Welcome with four choices | One screen, one primary button ("Get started"). Skip and Escape stay. | A larger text size is still one click in Settings, Look & feel |
+| Welcome with four choices | One screen: "Get started" or "Not now". Escape stays. | A larger text size is still one click in Settings, Look & feel |
 | Setup questions (up to 8) | None asked on first run. Auto setup still tunes from the device and learns later | Settings, Auto setup |
 | "You're set up" summary | The first-run pass runs, the screen closes, and the corner note and Settings, Auto setup keep every change with its Undo | Corner note, Settings, Auto setup |
-| Get to know you (6 screens) | No longer opens by itself | Settings, Personal, "Help it get to know you" |
+| Get to know you (6 screens) | No longer opens by itself | Settings, Personal, "Get to know you" |
 | Finish setting up (7 screens) | No longer opens by itself | Settings, Personal, "Finish setting up" |
 | Hand-made local model (engine, pick, download) | A hardware-fitted model is chosen by the existing picker (`LocalAiView.picker.selected`), the engine and the model download start on their own, with one progress line and a Stop button | Settings, Local AI keeps every control |
 | "Sign in to start" as the only first thing | Left to the sign-in card; first run never asks for sign-in or a key | Settings, Account, as an optional extra |
@@ -64,7 +64,25 @@ The route to a reply also depends on the chat accepting a local model with no si
 | Local model | Automatic: engine, then the fitted model, with a progress line and Stop; resumes after a restart; never starts on an install that already has chats; never re-asks after Stop |
 | Terms on the path | 0 of the nine; the progress line says "Getting your helper ready on this PC" |
 
-Measured numbers go here when the PR that makes the cut lands.
+### After, measured (PR "First run: one welcome...")
+
+Counted from the code and the harness walk in that PR (a stubbed desktop with the real page, no real download).
+
+| Measure | Before (fastest) | After |
+| --- | --- | --- |
+| Screens before the main window | 7 | 1 (the welcome; "Checking this PC" is a moment on the same card, then it closes) |
+| Decisions offered | 11 | 2 buttons (Get started, Not now), plus an optional text size button |
+| Required decisions | 4 | 0 for the first-run flow itself (a reply with no sign-in waits on the router card) |
+| Clicks to the main window | 7 | 1 (Get started or Not now) |
+| Terms | 9 | 0 on the first-run path ("helper on this PC") |
+
+What the PR changed:
+
+- The welcome has Get started and Not now. Get started runs the device pass with no questions (`Pace::Instant`), closes the window by itself, and starts the helper download.
+- The questions, the "You're set up" summary and the Tailor it path are gone from first run. Changes the pass makes are still listed with Undo in Settings, Auto setup. An offer the pass makes (for example the tray on a battery PC) is not asked at first run; it comes back as a corner note on a later pass.
+- Get to know you and the longer wizard no longer open on their own (`auto={false}`); Settings, Personal opens them ("Get to know you", "Finish setting up").
+- The helper downloads only after Get started (or after a saved unfinished Get started on the next launch). Not now, an install that has chats, and an install that already has a model download nothing.
+- The progress line is one bar with Stop. A download that stops on its own is retried twice quietly (after 20 s and 2 min); a full disk is named plainly and not retried.
 
 ## Rails kept
 
