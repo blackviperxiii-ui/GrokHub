@@ -477,11 +477,15 @@ pub fn out_today_card(app_id: u32, r: &Reminder, now_ms: u64) -> UpdateCard {
     card
 }
 
+/// The saved radar. With no file yet the radar is on; once saved, its `on` stands.
 pub fn load(config_dir: &Path) -> Radar {
-    std::fs::read_to_string(config_dir.join(FILE_NAME))
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+    match std::fs::read_to_string(config_dir.join(FILE_NAME)) {
+        Ok(text) => serde_json::from_str(&text).unwrap_or_default(),
+        Err(_) => Radar {
+            on: true,
+            ..Radar::default()
+        },
+    }
 }
 
 pub fn save(config_dir: &Path, radar: &Radar) -> Result<(), String> {
@@ -844,5 +848,16 @@ mod tests {
             (posts_allowed(-5), posts_allowed(0), posts_allowed(9)),
             (0, 3, 5)
         );
+    }
+    #[test]
+    fn a_radar_with_no_file_is_on_and_a_saved_off_stays_off() {
+        let dir = std::env::temp_dir().join(format!("grokhub-radar-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(load(&dir).on);
+        let mut radar = load(&dir);
+        radar.on = false;
+        save(&dir, &radar).unwrap();
+        assert!(!load(&dir).on);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -205,17 +205,27 @@ pub fn act(config_dir: &Path, topic: &str, act: Act) -> Result<Page, String> {
 /// Most of a memory file seeding reads.
 const SEED_READ_CAP: u64 = 64 * 1024;
 
+fn read_memory_file(config_dir: &Path, name: &str) -> String {
+    use std::io::Read;
+    let mut text = String::new();
+    if let Ok(file) = std::fs::File::open(config_dir.join("memory").join(name)) {
+        let _ = file.take(SEED_READ_CAP).read_to_string(&mut text);
+    }
+    text
+}
+
+/// The Life and work answers as saved in the memory files, for choosing starter sources.
+pub(crate) fn setup_text(config_dir: &Path) -> String {
+    format!(
+        "{}\n{}",
+        read_memory_file(config_dir, "USER.md"),
+        read_memory_file(config_dir, "MEMORY.md")
+    )
+}
+
 fn read_seed_inputs(config_dir: &Path) -> (String, String, Vec<String>) {
-    let read = |name: &str| {
-        use std::io::Read;
-        let mut text = String::new();
-        if let Ok(file) = std::fs::File::open(config_dir.join("memory").join(name)) {
-            let _ = file.take(SEED_READ_CAP).read_to_string(&mut text);
-        }
-        text
-    };
-    let user_md = read("USER.md");
-    let memory_md = read("MEMORY.md");
+    let user_md = read_memory_file(config_dir, "USER.md");
+    let memory_md = read_memory_file(config_dir, "MEMORY.md");
     let saved_titles: Vec<String> = crate::pulse::cards(config_dir)
         .unwrap_or_default()
         .into_iter()

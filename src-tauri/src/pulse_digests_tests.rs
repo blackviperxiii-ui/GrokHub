@@ -156,26 +156,28 @@ fn sources_view_round_trips_through_app_json() {
     let dir = temp_config();
     let mut view = sources_view(&dir);
     assert!(view.ask_offers_enabled, "cabin default: ask offers on");
-    assert!(
-        !view.daily_drop.enabled,
-        "daily drop is off until turned on"
+    assert_eq!(
+        view.daily_drop,
+        DailyDropSettings::all_on(),
+        "daily drop and every source start on"
     );
-    assert!(!view.release_radar_on, "radar is off until turned on");
+    assert!(view.release_radar_on, "radar starts on");
     view.ask_offers_enabled = false;
-    view.daily_drop.enabled = true;
-    view.daily_drop.hacker_news = true;
+    view.daily_drop.enabled = false;
+    view.daily_drop.hacker_news = false;
     let saved = save_sources(&dir, view).expect("save sources");
     assert!(!saved.ask_offers_enabled);
-    assert!(saved.daily_drop.enabled);
-    assert!(saved.daily_drop.hacker_news);
+    assert!(!saved.daily_drop.enabled);
+    assert!(!saved.daily_drop.hacker_news);
+    assert!(saved.daily_drop.reddit);
     let reread = sources_view(&dir);
     assert!(!reread.ask_offers_enabled);
-    assert!(reread.daily_drop.enabled);
+    assert!(!reread.daily_drop.enabled);
     // The radar switch lives in its own file.
     let mut view = reread;
-    view.release_radar_on = true;
-    save_sources(&dir, view).expect("save radar on");
-    assert!(sources_view(&dir).release_radar_on);
+    view.release_radar_on = false;
+    save_sources(&dir, view).expect("save radar off");
+    assert!(!sources_view(&dir).release_radar_on);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
