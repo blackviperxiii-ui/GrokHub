@@ -158,6 +158,22 @@ printf '#[test]\nfn ok() {\n    let _ = "echo '\''2 tests failed'\''";\n}\n' \
 commit_pr
 run_guard pass "quoted multi-word echo in a test file passes"
 
+# ---- 22/27 baselines hold no line numbers: a shifted hit is not a new hit ---
+# crates/nyx-agent/src/elevate.rs holds one baselined `.output();` hit.
+fresh_pr
+mkdir -p "$W/crates/nyx-agent/src"
+printf '// a\n// b\nfn one() {\n    let _ = Command::new("x")\n        .output();\n}\n' \
+  >"$W/crates/nyx-agent/src/elevate.rs"
+commit_pr
+run_guard pass "a baselined unbounded-command hit at a new line number passes"
+
+fresh_pr
+mkdir -p "$W/crates/nyx-agent/src"
+printf 'fn one() {\n    let _ = Command::new("x")\n        .output();\n}\nfn two() {\n    let _ = Command::new("y")\n        .output();\n}\n' \
+  >"$W/crates/nyx-agent/src/elevate.rs"
+commit_pr
+run_guard fail "a repeat of a baselined unbounded-command snippet beyond its count fails"
+
 # ---- 24-sync-commands: unlisted sync command fails, reasoned/async pass --
 fresh_pr
 mkdir -p "$W/src-tauri/src"

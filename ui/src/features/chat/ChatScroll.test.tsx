@@ -1,6 +1,6 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Settings } from "./api";
+import type { Settings } from "../../api";
 
 const api = vi.hoisted(() => ({
   getStartChat: vi.fn(),
@@ -25,8 +25,8 @@ const api = vi.hoisted(() => ({
   getLiveWall: vi.fn(() => Promise.resolve(null)),
 }));
 
-vi.mock("./api", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("./api")>();
+vi.mock("../../api", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../api")>();
   return { ...actual, ...api };
 });
 vi.mock("./voiceSession", () => ({
@@ -39,7 +39,7 @@ vi.mock("./voiceSession", () => ({
   }),
 }));
 
-import { Chat } from "./Chat";
+import { Chat } from "../../Chat";
 
 const SETTINGS: Settings = {
   closeToTray: true,

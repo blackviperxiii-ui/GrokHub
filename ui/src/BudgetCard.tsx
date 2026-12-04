@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import "./Settings.css";
+import "./features/settings/Settings.css";
 import { answerBudgetCard, budgetCard, type BudgetCardData } from "./spendApi";
 
 /** How often an idle chat looks for a new budget card. */

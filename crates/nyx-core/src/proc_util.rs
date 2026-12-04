@@ -1,5 +1,6 @@
 //! Small child-process helpers: hide Windows consoles, read a SIGTERM exit,
-//! run a probe with a deadline, and run an automation check command.
+//! run a probe or a git/registry call with a deadline, and run an automation
+//! check command.
 
 use std::io::Read;
 use std::process::{Command, Stdio};
@@ -126,6 +127,70 @@ pub fn output_within(cmd: &mut Command, timeout: Duration, cap: u64) -> Option<S
         .then(|| String::from_utf8_lossy(&buf).into_owned())
 }
 
+/// What [`capture_within`] read from a command that ran to its end.
+#[derive(Debug)]
+pub struct Captured {
+    /// The command exited with status 0.
+    pub success: bool,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+/// Run `cmd` to its end like [`Command::output`], but kill it and return
+/// `None` when it does not exit and close both pipes within `timeout` or
+/// cannot start. Unlike [`output_within`] a non-zero exit still returns the
+/// output, so a caller can report stderr. Keeps at most `cap` bytes per
+/// stream; the pipes are drained on side threads so a full pipe can't stall
+/// the child.
+pub fn capture_within(cmd: &mut Command, timeout: Duration, cap: u64) -> Option<Captured> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    hide_windows_console(cmd);
+    let mut child = cmd.spawn().ok()?;
+    let stdout = drain_capped(child.stdout.take()?, cap);
+    let stderr = drain_capped(child.stderr.take()?, cap);
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) if start.elapsed() < timeout => {
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    let stdout = stdout
+        .recv_timeout(timeout.saturating_sub(start.elapsed()))
+        .ok()?;
+    let stderr = stderr
+        .recv_timeout(timeout.saturating_sub(start.elapsed()))
+        .ok()?;
+    Some(Captured {
+        success: status.success(),
+        stdout: String::from_utf8_lossy(&stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&stderr).into_owned(),
+    })
+}
+
+fn drain_capped<R: Read + Send + 'static>(
+    mut pipe: R,
+    cap: u64,
+) -> std::sync::mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = (&mut pipe).take(cap).read_to_end(&mut buf);
+        let _ = std::io::copy(&mut pipe, &mut std::io::sink());
+        let _ = tx.send(buf);
+    });
+    rx
+}
+
 /// SIGTERM (128+15). The GUI/leader kills `grok agent stdio` this way.
 pub fn is_sigterm_status(s: &str) -> bool {
     let l = s.to_ascii_lowercase();
@@ -179,6 +244,35 @@ mod tests {
         assert_eq!(out, None);
         assert!(
             start.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn capture_within_returns_both_streams_even_on_a_failed_exit() {
+        #[cfg(windows)]
+        let script = "echo out-text& echo err-text>&2& exit 3";
+        #[cfg(not(windows))]
+        let script = "echo out-text; echo err-text>&2; exit 3";
+        let out = capture_within(&mut shell(script), Duration::from_secs(10), 64)
+            .expect("the command ran to its end");
+        assert!(!out.success);
+        assert_eq!(out.stdout.trim(), "out-text");
+        assert_eq!(out.stderr.trim(), "err-text");
+    }
+
+    #[test]
+    fn capture_within_kills_a_stalled_command() {
+        #[cfg(windows)]
+        let stall = "ping -n 30 127.0.0.1 >NUL";
+        #[cfg(not(windows))]
+        let stall = "sleep 30";
+        let start = Instant::now();
+        let out = capture_within(&mut shell(stall), Duration::from_millis(300), 64);
+        assert!(out.is_none());
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
             "{:?}",
             start.elapsed()
         );

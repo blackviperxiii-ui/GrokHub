@@ -8,7 +8,7 @@ import {
 } from "./api";
 import { Toggle } from "./Toggle";
 import { StatusLine, useNote } from "./ui";
-import "./Workboard.css";
+import "./features/workboard/Workboard.css";
 
 export const AUTO_FIXES_HELP =
   "A switched-on kind of fix skips its tap. Each one only reads; anything that changes your computer still asks on its card.";

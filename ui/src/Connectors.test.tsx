@@ -33,7 +33,7 @@ vi.mock("./external", async (importOriginal) => ({
 }));
 
 import { Connectors, PAGE_TITLE } from "./Connectors";
-import { GITHUB_TOKEN_URL } from "./GithubTokenSignIn";
+import { GITHUB_TOKEN_URL } from "./features/connectors/GithubTokenSignIn";
 
 function row(over: Partial<ConnectorRow>): ConnectorRow {
   return {

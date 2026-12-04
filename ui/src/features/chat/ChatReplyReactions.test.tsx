@@ -1,6 +1,6 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { ChatEnvelope, ChatTab, ReactionEntry, ReplyRef, Settings, Transcript } from "./api";
+import type { ChatEnvelope, ChatTab, ReactionEntry, ReplyRef, Settings, Transcript } from "../../api";
 
 const api = vi.hoisted(() => ({
   handler: null as ((envelope: ChatEnvelope) => void) | null,
@@ -26,16 +26,16 @@ const api = vi.hoisted(() => ({
   chatTabSwitch: vi.fn<(id: string) => Promise<void>>(() => Promise.resolve()),
 }));
 
-vi.mock("./modelWait", () => ({
+vi.mock("../../modelWait", () => ({
   modelResume: vi.fn(() => Promise.resolve(null)),
   onModelBack: () => Promise.resolve(() => {}),
 }));
 
-vi.mock("./autoSetupApi", () => ({
+vi.mock("../../autoSetupApi", () => ({
   settingAsk: api.settingAsk,
 }));
 
-vi.mock("./api", () => ({
+vi.mock("../../api", () => ({
   getQueue: () => Promise.resolve({ todos: [], tasks: [] }),
   onTasksChanged: () => Promise.resolve(() => {}),
   workboardAddFromSession: () => Promise.resolve({ columns: [], archived: [], stamp: 1, swept: null, queueNote: null }),
@@ -138,7 +138,7 @@ vi.mock("./api", () => ({
   getNyxFace: vi.fn(() => Promise.resolve({ enabled: false, mood: "neutral", url: null })),
 }));
 
-import { applyEvent, Chat, type Item } from "./Chat";
+import { applyEvent, Chat, type Item } from "../../Chat";
 
 const SETTINGS: Settings = {
   closeToTray: true,

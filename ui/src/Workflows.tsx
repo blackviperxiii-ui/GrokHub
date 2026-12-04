@@ -15,7 +15,7 @@ import {
 } from "./api";
 import { PRODUCT_NAME } from "./brand";
 import { StatusLine, useNote } from "./ui";
-import "./Workboard.css";
+import "./features/workboard/Workboard.css";
 
 export const WORKFLOWS_NOTE =
   "Workflows put checked steps on a Workboard card: a step is done only when its check passes. Build your own, edit a copy of a built-in one, or share one as a file.";

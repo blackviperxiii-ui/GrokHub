@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import "./Settings.css";
+import "./features/settings/Settings.css";
 import {
   checkConnectors,
   connectGithubToken,
@@ -18,7 +18,7 @@ import { Channels } from "./Channels";
 import { ConnectorAdd } from "./ConnectorAdd";
 import { ConnectorKey } from "./ConnectorKey";
 import { Github } from "./Github";
-import { GithubTokenSignIn } from "./GithubTokenSignIn";
+import { GithubTokenSignIn } from "./features/connectors/GithubTokenSignIn";
 import { Hooks } from "./Hooks";
 import { PageShell } from "./LayoutPrimitives";
 import { ConfirmRow, PageHead, StatusLine, useNote } from "./ui";

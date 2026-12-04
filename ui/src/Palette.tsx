@@ -20,7 +20,7 @@ import { SECTION_LABELS, sections, type Section } from "./sections";
 import { PRODUCT_NAME } from "./brand";
 import { RAIL_SECTIONS, type RailPrefs, type RailSectionDef, type RailSectionId } from "./railPrefs";
 import { useModalFocus } from "./ui";
-import { VIEW_LABELS, hasPage, pageViews, views, type View } from "./viewRegistry";
+import { VIEW_LABELS, hasPage, pageViews, views, type View } from "./features/views/viewRegistry";
 
 export type { RailPrefs, RailSectionDef, RailSectionId, View };
 export { RAIL_SECTIONS, VIEW_LABELS, hasPage, pageViews, views };

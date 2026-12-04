@@ -23,7 +23,7 @@ import { PageShell } from "./LayoutPrimitives";
 import { Routines } from "./Routines";
 import { Toggle } from "./Toggle";
 import { ConfirmRow, PageHead } from "./ui";
-import "./Automations.css";
+import "./features/automations/Automations.css";
 
 export function resultLine(result: RunResult): string {
   if (result.error) return result.error;

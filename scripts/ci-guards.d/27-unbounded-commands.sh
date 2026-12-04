@@ -2,7 +2,7 @@
 # --- Unbounded child-process commands (ratchet) ------------------------------
 # Fails on any NEW bare `.output()` or `.status()` on a std::process::Command in
 # non-test Rust sources under src-tauri/src and crates/*/src outside the
-# baseline. Use nyx_core::proc_util::output_within (or bounded helper)
+# baseline (path:kind:snippet, no line numbers; repeats are counted). Use nyx_core::proc_util::output_within (or bounded helper)
 # so a stuck OS tool cannot wedge a thread or hold locks forever.
 BASELINE="scripts/ci-guards.d/baselines/27-unbounded-commands.txt"
 PY_BIN="${PYTHON:-$(command -v python3 || command -v python || true)}"
@@ -10,6 +10,7 @@ if [[ -z "$PY_BIN" ]]; then
   echo "ci-guards: python3/python is required for 27-unbounded-commands.sh" >&2
   fail=1
 elif "$PY_BIN" - "$BASELINE" <<'PY'
+import collections
 import pathlib
 import re
 import subprocess
@@ -68,30 +69,37 @@ for raw in listing.decode("utf-8", "surrogateescape").split("\0"):
                 matched = True
         if matched:
             snippet = s[:120].replace("\t", " ")
-            hits.append(f"{p}:{idx}:unbounded-command:{snippet}")
+            hits.append((f"{p}:unbounded-command:{snippet}", idx))
 
-current = set(hits)
-baseline = set()
+current = collections.Counter(key for key, _ in hits)
+line_numbers = collections.defaultdict(list)
+for key, lineno in hits:
+    line_numbers[key].append(lineno)
+baseline = collections.Counter()
 for line in baseline_path.read_text(encoding="utf-8").splitlines():
     line = line.strip()
     if not line or line.startswith("#"):
         continue
-    baseline.add(line)
+    baseline[line] += 1
 
-new = sorted(current - baseline)
+new = sorted((current - baseline).items())
 if new:
     print(
-        f"ci-guards: new unbounded std::process::Command .output()/.status() calls ({len(new)} new / {len(current)} total). "
+        f"ci-guards: new unbounded std::process::Command .output()/.status() calls ({sum(n for _, n in new)} new / {sum(current.values())} total). "
         "Use nyx_core::proc_util::output_within instead:",
         file=sys.stderr,
     )
-    for h in new:
-        print(f"  {h}", file=sys.stderr)
+    for key, extra in new:
+        where = ",".join(str(n) for n in line_numbers[key])
+        print(f"  {key} (+{extra}; lines {where})", file=sys.stderr)
     sys.exit(1)
 
-gone = len(baseline - current)
+cleared = baseline - current
+for key in sorted(cleared):
+    print(f"  cleared: {key}", file=sys.stderr)
+gone = sum(cleared.values())
 print(
-    f"ci-guards: unbounded-commands ok ({len(current)} hits, baseline {len(baseline)}"
+    f"ci-guards: unbounded-commands ok ({sum(current.values())} hits, baseline {sum(baseline.values())}"
     + (f", {gone} cleared — shrink the baseline" if gone else "")
     + ")"
 )

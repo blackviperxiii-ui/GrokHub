@@ -5,12 +5,19 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use nyx_core::local_profile::{Backend, Gpu, GpuVendor};
 
 use super::local_autoconfig::GovState;
+
+/// How long a `--help` or `--list-devices` probe may run before it is killed
+/// and read as no text.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Cap on each stream a probe keeps.
+const PROBE_CAP: u64 = 4 * 1024 * 1024;
 
 /// The option names in `--help` text: the dash-led names that start each
 /// option's line (`-ub, --ubatch-size N` gives `-ub` and `--ubatch-size`).
@@ -61,16 +68,15 @@ pub fn help_text(binary: &Path) -> Arc<str> {
         }
     }
     let mut cmd = Command::new(binary);
-    cmd.arg("--help").stdin(Stdio::null());
-    nyx_core::proc_util::hide_windows_console(&mut cmd);
-    let Ok(o) = cmd.output() else {
+    cmd.arg("--help");
+    let Some(o) = nyx_core::proc_util::capture_within(&mut cmd, PROBE_TIMEOUT, PROBE_CAP) else {
         return Arc::from("");
     };
-    let mut raw = String::from_utf8_lossy(&o.stdout).into_owned();
-    raw.push_str(&String::from_utf8_lossy(&o.stderr));
+    let mut raw = o.stdout;
+    raw.push_str(&o.stderr);
     let text: Arc<str> = raw.into();
     if let Some(k) = key {
-        if o.status.success() && !text.trim().is_empty() {
+        if o.success && !text.trim().is_empty() {
             if let Ok(mut c) = help_cache().lock() {
                 c.insert(k, text.clone());
             }
@@ -283,16 +289,15 @@ pub fn list_devices_text(binary: &Path) -> Arc<str> {
         }
     }
     let mut cmd = Command::new(binary);
-    cmd.arg("--list-devices").stdin(Stdio::null());
-    nyx_core::proc_util::hide_windows_console(&mut cmd);
-    let Ok(o) = cmd.output() else {
+    cmd.arg("--list-devices");
+    let Some(o) = nyx_core::proc_util::capture_within(&mut cmd, PROBE_TIMEOUT, PROBE_CAP) else {
         return Arc::from("");
     };
-    let mut raw = String::from_utf8_lossy(&o.stdout).into_owned();
-    raw.push_str(&String::from_utf8_lossy(&o.stderr));
+    let mut raw = o.stdout;
+    raw.push_str(&o.stderr);
     let text: Arc<str> = raw.into();
     if let Some(k) = key {
-        if o.status.success() && !text.trim().is_empty() {
+        if o.success && !text.trim().is_empty() {
             if let Ok(mut c) = list_devices_cache().lock() {
                 c.insert(k, text.clone());
             }

@@ -1,7 +1,7 @@
 import { Fragment, useEffect, useRef, useState } from "react";
 import type { DragEvent, PointerEvent, ReactNode } from "react";
 import type { DockLayout, DockPane } from "./api";
-import { DOCKABLE, VIEW_LABELS, isDockable, type View } from "./viewRegistry";
+import { DOCKABLE, VIEW_LABELS, isDockable, type View } from "./features/views/viewRegistry";
 
 export { DOCKABLE, isDockable };
 

@@ -2445,8 +2445,8 @@ fn warming_guard_resets_on_panic_and_failed_co_run_reports_failure() {
 #[test]
 fn user_models_dir_isolates_across_crate_boundaries_when_config_or_models_overridden() {
     let home = PathBuf::from("/real-home");
-    let custom_cfg = PathBuf::from("/tmp/isolated-cfg");
-    let custom_models = PathBuf::from("/tmp/isolated-models");
+    let custom_cfg = nyx_core::test_support::shell::tmp_dir("isolated-cfg");
+    let custom_models = nyx_core::test_support::shell::tmp_dir("isolated-models");
 
     // Cross-crate calls have is_test == false: overriding GROKHUB_CONFIG / NYX_CONFIG
     // must still isolate model discovery from host ~/nyx/models.

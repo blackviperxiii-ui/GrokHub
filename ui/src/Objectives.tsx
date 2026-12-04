@@ -4,7 +4,7 @@ import { Goals, TRY_AGAIN } from "./Goals";
 import { NO_STEPS, Weeks, XpBar } from "./xp";
 import { PageShell } from "./LayoutPrimitives";
 import { StatusLine, useNote } from "./ui";
-import "./Workboard.css";
+import "./features/workboard/Workboard.css";
 
 /** The tag at the end of a step's row, as the cabin's Objectives writes it. */
 export const STEP_TAGS: Record<StepStatus, string> = {
