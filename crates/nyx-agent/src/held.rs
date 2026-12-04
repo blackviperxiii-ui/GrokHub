@@ -4,17 +4,22 @@
 //! replaced with `[redacted]`: live on the page, and in the text and thoughts
 //! the chat saves. They are never written anywhere.
 
-use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
 use crate::run::LoopEvent;
 
 /// Values shorter than this aren't held: replacing them would mangle words.
 const MIN_CHARS: usize = 4;
+/// Chats that hold values at once. The one that held least recently drops
+/// first, so a long session of many chats can't grow this without end.
+const MAX_CHATS: usize = 64;
+/// Values held per chat; the oldest drops first.
+const MAX_VALUES: usize = 32;
 
-fn chats() -> &'static Mutex<HashMap<String, Vec<String>>> {
-    static MAP: OnceLock<Mutex<HashMap<String, Vec<String>>>> = OnceLock::new();
-    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+/// Chats with held values, least recently held first.
+fn chats() -> &'static Mutex<Vec<(String, Vec<String>)>> {
+    static MAP: OnceLock<Mutex<Vec<(String, Vec<String>)>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(Vec::new()))
 }
 
 /// Hold `value` for chat `session`. Short and repeated values are skipped.
@@ -24,16 +29,35 @@ pub fn hold_secret(session: &str, value: &str) {
         return;
     }
     let mut map = chats().lock().unwrap_or_else(|err| err.into_inner());
-    let held = map.entry(session.to_string()).or_default();
+    let mut held = match map.iter().position(|(id, _)| id == session) {
+        Some(at) => map.remove(at).1,
+        None => Vec::new(),
+    };
     if !held.iter().any(|v| v == value) {
         held.push(value.to_string());
+        if held.len() > MAX_VALUES {
+            held.remove(0);
+        }
     }
+    map.push((session.to_string(), held));
+    if map.len() > MAX_CHATS {
+        map.remove(0);
+    }
+}
+
+/// Drop everything held for chat `session`, when the chat is deleted.
+pub fn forget_session(session: &str) {
+    let mut map = chats().lock().unwrap_or_else(|err| err.into_inner());
+    map.retain(|(id, _)| id != session);
 }
 
 /// The values held for chat `session`, oldest first.
 pub fn held_secrets(session: &str) -> Vec<String> {
     let map = chats().lock().unwrap_or_else(|err| err.into_inner());
-    map.get(session).cloned().unwrap_or_default()
+    map.iter()
+        .find(|(id, _)| id == session)
+        .map(|(_, held)| held.clone())
+        .unwrap_or_default()
 }
 
 /// `text` with every value held for `session` replaced.
@@ -241,6 +265,38 @@ mod tests {
             "Saved [redacted] for you."
         );
         assert_eq!(redact("held-other-chat", TOKEN), TOKEN);
+    }
+
+    #[test]
+    fn held_values_are_bounded_per_chat_and_dropped_with_the_chat() {
+        let chat = "held-bounded-values";
+        for n in 0..(MAX_VALUES + 3) {
+            hold_secret(chat, &format!("value-{n:04}"));
+        }
+        let held = held_secrets(chat);
+        assert_eq!(held.len(), MAX_VALUES);
+        assert_eq!(held.first().map(String::as_str), Some("value-0003"));
+        assert_eq!(held.last().map(String::as_str), Some("value-0034"));
+        forget_session(chat);
+        assert_eq!(held_secrets(chat), Vec::<String>::new());
+        forget_session("held-never-held");
+    }
+
+    #[test]
+    fn the_chat_that_held_least_recently_drops_when_chats_pile_up() {
+        let first = "held-pile-first";
+        hold_secret(first, TOKEN);
+        for n in 0..MAX_CHATS {
+            hold_secret(&format!("held-pile-{n}"), TOKEN);
+        }
+        assert_eq!(held_secrets(first), Vec::<String>::new());
+        assert_eq!(
+            held_secrets(&format!("held-pile-{}", MAX_CHATS - 1)),
+            vec![TOKEN.to_string()]
+        );
+        for n in 0..MAX_CHATS {
+            forget_session(&format!("held-pile-{n}"));
+        }
     }
 
     #[test]

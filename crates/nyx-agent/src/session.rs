@@ -1066,6 +1066,7 @@ pub fn delete_session(id: &str) -> Result<(), String> {
     }
     crate::tasks::forget_session(&id);
     crate::session_tools::forget_session(&id);
+    crate::held::forget_session(&id);
     crate::lead::set_lead_session(&id, false);
     bump_history();
     Ok(())
@@ -4642,10 +4643,12 @@ mod tests {
         fs::write(&sidecar, "[]").unwrap();
         let _ = crate::session_tools::todos_for(id);
         crate::lead::set_lead_session(id, true);
+        crate::held::hold_secret(id, "sk-abcdefghijklmnopqrstuv");
 
         delete_session(id).unwrap();
         assert!(!sidecar.exists());
         assert!(!crate::lead::lead_on(id));
+        assert_eq!(crate::held::held_secrets(id), Vec::<String>::new());
         let _ = fs::remove_dir_all(&cfg);
     }
 }

@@ -200,14 +200,14 @@ pub(crate) async fn change_files_folder(app: AppHandle) -> Result<privacy::Page,
     #[cfg(desktop)]
     {
         use tauri_plugin_dialog::DialogExt;
-        let picked = app
-            .dialog()
-            .file()
-            .set_title("Where should your files go?")
-            .blocking_pick_folder()
-            .and_then(|p| p.into_path().ok());
         let dir = app.state::<ShellState>().config_dir.clone();
         off_main(move || {
+            let picked = app
+                .dialog()
+                .file()
+                .set_title("Where should your files go?")
+                .blocking_pick_folder()
+                .and_then(|p| p.into_path().ok());
             if let Some(folder) = picked {
                 privacy::set_files_folder(&dir, &folder)?;
             }
