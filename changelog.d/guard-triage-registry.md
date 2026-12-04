@@ -1,0 +1,1 @@
+- Chore: the router triage call to the on-device model is listed in the offline-only and egress coverage guards, so those checks pass again.
