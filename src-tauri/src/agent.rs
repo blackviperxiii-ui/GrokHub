@@ -3235,7 +3235,7 @@ mod tests {
         let (workspace, config) = (temp_dir("chat-iso-ws"), temp_dir("chat-iso-cfg"));
         std::fs::write(workspace.join("mine.txt"), "MINE-4242\n").expect("seed");
 
-        // Normal Chat (not bound as Code, lead = false) refuses write, read_file, and shell.
+        // Normal Chat (not bound as Code, lead = false) refuses write, read_file, and a coding shell command.
         for (id, tool, args) in [
             (
                 "chat-iso-write",
@@ -3250,7 +3250,7 @@ mod tests {
             (
                 "chat-iso-shell",
                 "run_terminal_command",
-                serde_json::json!({"command": "echo nope > ran.txt"}),
+                serde_json::json!({"command": "git status > ran.txt"}),
             ),
         ] {
             crate::code_agent::bind(&config, id, false);
@@ -3266,10 +3266,17 @@ mod tests {
             );
             assert_eq!(run.result.join().expect("join"), Ok("end_turn".to_string()));
             let out = client.tool_output().expect("refusal output");
-            let expected = format!(
-                "{}: `{tool}` is a coding/workspace tool and is not available in normal Chat (use the Code tab).",
-                grokhub_agent::CHAT_CODE_TOOL_REFUSED
-            );
+            let expected = if tool == "run_terminal_command" {
+                format!(
+                    "{}: `git` is coding or repository work and is not available in normal Chat (use the Code tab). Nothing ran. The shell here is for the user's own PC: installing and uninstalling apps, settings and local actions.",
+                    grokhub_agent::CHAT_CODE_TOOL_REFUSED
+                )
+            } else {
+                format!(
+                    "{}: `{tool}` is a coding/workspace tool and is not available in normal Chat (use the Code tab).",
+                    grokhub_agent::CHAT_CODE_TOOL_REFUSED
+                )
+            };
             assert_eq!(out, expected);
         }
         assert!(!workspace.join("nope.txt").exists());

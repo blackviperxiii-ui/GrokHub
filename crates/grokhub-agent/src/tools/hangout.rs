@@ -69,8 +69,36 @@ const COMMAND_ASK: &[&str] = &[
     "powershell",
 ];
 
+/// Words that ask for work on the user's own PC (apps and packages).
+const PC_WORDS: &[&str] = &[
+    "install",
+    "uninstall",
+    "reinstall",
+    "winget",
+    "brew",
+    "homebrew",
+    "flatpak",
+    "snap",
+    "chocolatey",
+];
+
+/// Phrases that put a task on the user's own computer.
+const PC_PHRASES: &[&str] = &[
+    "package manager",
+    "microsoft store",
+    "app store",
+    "on my pc",
+    "on my computer",
+    "on my mac",
+    "on my laptop",
+    "on this pc",
+    "on this computer",
+    "work on the pc",
+    "work on my pc",
+];
+
 /// True when the ask names an action that needs a tool: search, file, command,
-/// or image.
+/// PC task, or image.
 pub fn asks_for_action(text: &str) -> bool {
     let t = text.trim().to_lowercase();
     if t.is_empty() {
@@ -80,6 +108,12 @@ pub fn asks_for_action(text: &str) -> bool {
         return true;
     }
     if SEARCH_ASK.iter().any(|p| t.contains(p)) {
+        return true;
+    }
+    if PC_PHRASES.iter().any(|p| t.contains(p))
+        || t.split(|c: char| !c.is_alphanumeric())
+            .any(|w| PC_WORDS.contains(&w))
+    {
         return true;
     }
     if COMMAND_ASK.iter().any(|p| {
@@ -169,6 +203,14 @@ mod tests {
         assert!(asks_for_action("read the notes file"));
         assert!(asks_for_action("run a shell command to list files"));
         assert!(asks_for_action("draw me a red fox"));
+        assert!(!chat_only(
+            &brief(Intent::Chat),
+            "can you uninstall raycast for me"
+        ));
+        assert!(!chat_only(&brief(Intent::Chat), "lets work on the pc"));
+        assert!(asks_for_action("brew install firefox"));
+        assert!(!asks_for_action("my snapshot was lovely"));
+        assert!(!asks_for_action("I installed a mod yesterday lol"));
         assert!(!chat_only(
             &brief(Intent::Chat),
             "Nyx send me a picture of yourself"

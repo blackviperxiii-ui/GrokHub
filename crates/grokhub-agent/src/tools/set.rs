@@ -14,7 +14,7 @@ pub const TOOL_SET_OUTSIDE: &str = "tool_set_outside";
 /// Named refusal when a normal Chat session attempts a coding/repo/shell tool.
 pub const CHAT_CODE_TOOL_REFUSED: &str = "chat_code_tool_refused";
 
-/// Repo, filesystem, shell, and coding tools reserved for Code sessions and
+/// Repo, filesystem, and coding tools reserved for Code sessions and
 /// explicit workspace jobs — never offered to or runnable from normal Chat.
 pub const CODE_ONLY_TOOLS: &[&str] = &[
     "read_file",
@@ -23,10 +23,6 @@ pub const CODE_ONLY_TOOLS: &[&str] = &[
     "glob",
     "write",
     "search_replace",
-    "run_terminal_command",
-    "get_command_or_subagent_output",
-    "kill_command_or_subagent",
-    "monitor",
     "merge_subagent_work",
     "merge_work",
     "repo_map",
@@ -36,7 +32,17 @@ pub const CODE_ONLY_TOOLS: &[&str] = &[
     "board_cards",
 ];
 
-/// True when `name` is a coding/repo/file/shell tool excluded from normal Chat.
+/// The shell and its background-task controls. Normal Chat keeps them for the
+/// user's own PC (installing and uninstalling apps, settings, local actions),
+/// behind [`super::pc_scope`], which turns back coding and repo commands.
+pub const PC_TOOLS: &[&str] = &[
+    "run_terminal_command",
+    "get_command_or_subagent_output",
+    "kill_command_or_subagent",
+    "monitor",
+];
+
+/// True when `name` is a coding/repo/file tool excluded from normal Chat.
 pub fn is_code_only_tool(name: &str) -> bool {
     CODE_ONLY_TOOLS.contains(&name.trim())
 }

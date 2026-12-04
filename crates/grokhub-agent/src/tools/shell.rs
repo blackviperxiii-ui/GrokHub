@@ -18,10 +18,15 @@ const MARKER: &str = "\n\n... (output truncated) ...\n\n";
 const POLL: Duration = Duration::from_millis(20);
 
 pub fn schema() -> Value {
+    let description = if super::registry::bound_chat_only() {
+        super::pc_scope::PC_SHELL_DESCRIPTION
+    } else {
+        "Run a shell command in the workspace. Bash on Linux, PowerShell on Windows. timeout is milliseconds (default 120000, max 300000). Timeout may move it to the background; halt kills it."
+    };
     json!({
         "type": "function",
         "name": "run_terminal_command",
-        "description": "Run a shell command in the workspace. Bash on Linux, PowerShell on Windows. timeout is milliseconds (default 120000, max 300000). Timeout may move it to the background; halt kills it.",
+        "description": description,
         "parameters": {
             "type": "object",
             "properties": {
@@ -130,6 +135,34 @@ pub(crate) fn grabs_screen(command: &str) -> bool {
                     .iter()
                     .any(|w| matches!(w.as_str(), "x11grab" | "kmsgrab" | "gdigrab")))
     })
+}
+
+/// Each simple command of `command` as its program (lowercase, no folder or
+/// `.exe`) and the words after it, skipping `sudo`, `env`, `timeout` and
+/// leading `NAME=value` words. `bash -c '…'` scripts are opened up.
+pub(crate) fn program_heads(command: &str) -> Vec<(String, Vec<String>)> {
+    simple_commands(command)
+        .into_iter()
+        .filter_map(|cmd| {
+            let mut words = cmd.words.into_iter().skip_while(|w| {
+                is_assignment(w)
+                    || matches!(
+                        w.as_str(),
+                        "sudo" | "doas" | "env" | "timeout" | "nohup" | "time" | "command" | "exec"
+                    )
+                    || w.chars().all(|c| c.is_ascii_digit())
+            });
+            let first = words.next()?;
+            let leaf = first.rsplit(['/', '\\']).next().unwrap_or(&first).to_ascii_lowercase();
+            let name = leaf
+                .strip_suffix(".exe")
+                .or_else(|| leaf.strip_suffix(".cmd"))
+                .or_else(|| leaf.strip_suffix(".bat"))
+                .unwrap_or(&leaf)
+                .to_string();
+            Some((name, words.collect()))
+        })
+        .collect()
 }
 
 /// The tool call a command stands for when the whole command is one

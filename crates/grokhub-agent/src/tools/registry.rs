@@ -155,6 +155,11 @@ pub fn begin_turn(session: &str) {
         .or_default();
 }
 
+/// Whether the chat bound to this thread is a normal Chat session.
+pub(crate) fn bound_chat_only() -> bool {
+    current_session().is_some_and(|s| crate::code_guard::is_chat_only(&s))
+}
+
 fn current_session() -> Option<String> {
     SESSION.with(|cell| cell.borrow().clone())
 }
@@ -1733,6 +1738,69 @@ mod tests {
     }
 
     #[test]
+    fn chat_session_offers_the_shell_for_pc_tasks_but_turns_back_coding_commands() {
+        let dir = crate::harness::test_dir("registry-chat-pc-shell");
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        let chat_session = "conv-chat-pc-shell-test";
+        crate::code_guard::set_chat_only(chat_session, true);
+        let gate = Gate {
+            mode: crate::gate::PermMode::Auto,
+            readonly_session: false,
+            attended: true,
+            desktop: false,
+        };
+        let chat_defs = offered_defs(&gate, true);
+        let chat_names: Vec<&str> = chat_defs.iter().map(|d| d.name).collect();
+        for pc in crate::tools::PC_TOOLS {
+            assert!(chat_names.contains(pc), "chat must offer {pc}: {chat_names:?}");
+        }
+        bind_session(chat_session);
+        let shell = chat_defs
+            .iter()
+            .find(|d| d.name == "run_terminal_command")
+            .map(|d| (d.schema)()["description"].as_str().unwrap_or("").to_string())
+            .unwrap();
+        assert!(
+            shell.starts_with("Run a command on the user's own PC: install or uninstall apps"),
+            "{shell}"
+        );
+        assert!(shell.contains("Not for repository or code work"), "{shell}");
+
+        let stop = || false;
+        let ctx = crate::tools::ToolCtx {
+            workspace: &dir,
+            desktop: None,
+            stop: &stop,
+            tasks: None,
+            owner: None,
+            session: Some(chat_session),
+        };
+        let refused = crate::tools::dispatch_for_job(
+            &ctx,
+            "run_terminal_command",
+            r#"{"command":"git status"}"#,
+            None,
+        );
+        assert!(refused.failed);
+        assert!(
+            refused.text.starts_with(crate::tools::CHAT_CODE_TOOL_REFUSED),
+            "{}",
+            refused.text
+        );
+        assert!(refused.text.contains("`git` is coding or repository work"));
+
+        let ran = crate::tools::dispatch_for_job(
+            &ctx,
+            "run_terminal_command",
+            r#"{"command":"echo pc-task-ran-4242"}"#,
+            None,
+        );
+        assert!(!ran.failed, "{}", ran.text);
+        assert!(ran.text.contains("pc-task-ran-4242"), "{}", ran.text);
+        crate::code_guard::set_chat_only(chat_session, false);
+    }
+
+    #[test]
     fn chat_only_session_excludes_and_refuses_all_coding_tools_while_code_keeps_them() {
         let dir = crate::harness::test_dir("registry-chat-isolation");
         let _cfg = crate::perm::ConfigGuard::set(&dir);
@@ -1776,13 +1844,14 @@ mod tests {
             owner: None,
             session: Some(chat_session),
         };
-        for forbidden in ["run_terminal_command", "read_file", "write", "search_replace", "grep"] {
+        for forbidden in ["read_file", "write", "search_replace", "grep"] {
             let out = crate::tools::dispatch_for_job(&ctx, forbidden, "{}", None);
             assert!(out.failed, "dispatch must refuse {forbidden} in chat");
             assert_eq!(out.text, crate::tools::set::chat_code_tool_refusal(forbidden));
         }
 
         // Code session still receives coding tools.
+        bind_session(code_session);
         let code_defs = offered_defs(&gate, false);
         let code_names: Vec<&str> = code_defs.iter().map(|d| d.name).collect();
         for expected in ["read_file", "run_terminal_command", "search_replace", "grep"] {
@@ -1791,6 +1860,12 @@ mod tests {
                 "code session should expose {expected}: {code_names:?}"
             );
         }
+        let code_shell = code_defs
+            .iter()
+            .find(|d| d.name == "run_terminal_command")
+            .map(|d| (d.schema)()["description"].as_str().unwrap_or("").to_string())
+            .unwrap();
+        assert!(code_shell.starts_with("Run a shell command in the workspace."), "{code_shell}");
 
         crate::code_guard::set_chat_only(chat_session, false);
         crate::code_guard::set_chat_only(code_session, false);
