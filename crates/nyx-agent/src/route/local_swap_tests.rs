@@ -2277,7 +2277,7 @@ fn an_early_light_task_step_up_leaves_the_light_model_at_once() {
     };
     let stepped = light_start::early_step_up(light_coding, &miss).expect("no-tool miss steps up");
     assert_eq!(stepped.tier, Tier::Standard);
-    assert_eq!(stepped.escalated, true);
+    assert!(stepped.escalated);
     assert_eq!(
         plan(Now {
             loaded: Some((&small, Some(StandIn::StartLight))),

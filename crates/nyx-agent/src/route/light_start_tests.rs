@@ -504,8 +504,8 @@ fn a_light_task_miss_steps_up_at_once_instead_of_waiting_for_stall() {
     )
     .expect("a refusal on a light coding turn steps up");
     assert_eq!(refused.tier, Tier::Standard);
-    assert_eq!(refused.escalated, true);
-    assert_eq!(refused.weak, true);
+    assert!(refused.escalated);
+    assert!(refused.weak);
     assert_eq!(refused.class, TaskClass::Coding);
     assert_eq!(refused.pressure, Pressure::Starved);
     assert_eq!(refused.turn, 7);
@@ -554,8 +554,8 @@ fn a_light_task_miss_steps_up_at_once_instead_of_waiting_for_stall() {
     );
     let stepped = continuing().expect("the turn's start is kept");
     assert_eq!(stepped.tier, Tier::Standard);
-    assert_eq!(stepped.escalated, true);
-    assert_eq!(stepped.weak, true);
+    assert!(stepped.escalated);
+    assert!(stepped.weak);
     assert_eq!(stepped.class, TaskClass::Coding);
 }
 
