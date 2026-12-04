@@ -198,7 +198,8 @@ pub use plan_skills::{
 };
 pub use prompt::{
     apply_no_tool_prompt, assemble, chat_volatile_tail, code_skills_section, paths_block,
-    prompt_need_from_job, system_prompt, system_prompt_from_chat, system_prompt_parts,
+    prompt_need_from_job, system_prompt, system_prompt_chat_parts, system_prompt_from_chat,
+    system_prompt_parts,
     system_prompt_with, tool_set_from_job, AssembledPrompt, ChatTail, DynamicTail, PromptNeed,
     PromptProfile, DYNAMIC_BOUNDARY,
 };
@@ -234,8 +235,8 @@ pub use session_tools::{
 pub use skills::{
     active_always_on, active_builtin_bodies, builtin_names, builtin_text,
     discover as discover_skills, discover_all as discover_all_skills, heavy_skill_in_prompt,
-    invalidate_discover_cache, set_skill_off_in, skill_is_off_in, skill_name_key,
-    skill_quarantine_in, skills_off_in, Skill, SkillSource, BUILTIN_ALWAYS_ON,
+    invalidate_discover_cache, is_vstack_skill_name, set_skill_off_in, skill_is_off_in,
+    skill_name_key, skill_quarantine_in, skills_off_in, Skill, SkillSource, BUILTIN_ALWAYS_ON,
     BUILTIN_SKILL_BODIES,
 };
 pub use sse::SseParser;
@@ -261,11 +262,12 @@ pub use tools::mods::{set_host as set_mods_host, ModsOps};
 pub use tools::{
     brave_key_present, confine as confine_workspace, deferred_tools_enabled,
     deferred_tools_settings, dispatch_for_job, execute, fetch_public_markdown,
-    generative_ui_enabled, imagine_client, is_readonly, public_only_resolve, run_media_tool,
-    schemas_for, schemas_for_job, seal_brave_key, searxng_url_problem, tool_schemas,
-    tool_set_for_kind, tool_set_refusal, DeferredToolsSettings, DesktopOps, ImagineApi,
-    ImagineSource, ToolOutput, ToolSet, WebSearchBackend, WebSearchSettings, READ_ONLY_PHASE,
-    TOOL_SET_OUTSIDE, WEB_SEARCH_BACKENDS,
+    generative_ui_enabled, imagine_client, is_code_only_tool, is_readonly, public_only_resolve,
+    run_media_tool, schemas_for, schemas_for_job, seal_brave_key, searxng_url_problem,
+    tool_schemas, tool_set_for_kind, tool_set_refusal, DeferredToolsSettings, DesktopOps,
+    ImagineApi, ImagineSource, ToolOutput, ToolSet, WebSearchBackend, WebSearchSettings,
+    CHAT_CODE_TOOL_REFUSED, CODE_ONLY_TOOLS, READ_ONLY_PHASE, TOOL_SET_OUTSIDE,
+    WEB_SEARCH_BACKENDS,
 };
 pub use unattended::{run_unattended, UnattendedDone, UnattendedRun};
 pub use work::{

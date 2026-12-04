@@ -50,7 +50,11 @@ pub use registry::Settings as DeferredToolsSettings;
 #[cfg(test)]
 pub(crate) use schema_check::PLAIN_SCHEMA_ERROR;
 pub(crate) use schema_check::{schema_message, schema_miss};
-pub use set::{schemas_for_job, tool_set_for_kind, tool_set_refusal, ToolSet, TOOL_SET_OUTSIDE};
+pub use set::{
+    schemas_for_job, tool_set_for_kind, tool_set_refusal, ToolSet, CHAT_CODE_TOOL_REFUSED,
+    CODE_ONLY_TOOLS, TOOL_SET_OUTSIDE,
+};
+pub use set::is_code_only_tool;
 pub(crate) use web_fetch::{dial_host, parse_public_url};
 pub use web_fetch::{fetch_public_markdown, public_only_resolve};
 #[cfg(test)]
@@ -232,6 +236,11 @@ pub fn dispatch_for_job(
     // A tool that runs other tools here (a routine's steps) runs them in
     // this run, so they take its origin (`crate::web_origin`).
     let _run = crate::web_origin::RunScope::enter(ctx.session);
+    if let Some(session) = ctx.session {
+        if crate::code_guard::is_chat_only(session) && set::is_code_only_tool(name) {
+            return ToolOutput::err(set::chat_code_tool_refusal(name));
+        }
+    }
     if let Some(set) = set {
         if !set.allows(name) {
             return ToolOutput::err(set::tool_set_refusal(name));
@@ -404,7 +413,7 @@ fn dispatch_readonly(ctx: &ToolCtx<'_>, name: &str, args: &Value) -> ToolOutput 
         "search_tool" => crate::mcp::search_output(args),
         registry::TOOL_SEARCH => registry::run_tool_search(args),
         registry::LOAD_TOOL_SCHEMA => registry::run_load_tool_schema(args),
-        "skill" => crate::skills::tool_run(ctx.workspace, args),
+        "skill" => crate::skills::tool_run_for_session(ctx.workspace, ctx.session, args),
         "diagnose" => crate::repair::tool_run(args),
         local_ai::STATUS => local_ai::status(args),
         models_check::NAME => models_check::run(args),

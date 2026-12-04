@@ -80,6 +80,9 @@ pub fn tool_set_for_session(session: &str) -> ToolSet {
 /// True when this turn should use the lean coding profile: a local model on
 /// a Code tab session or a Task / Repair Brief.
 pub fn wants(session: &str, model: &str, brief: Option<&Brief>) -> bool {
+    if crate::code_guard::is_chat_only(session) {
+        return false;
+    }
     if let Some(on) = FORCE.with(Cell::get) {
         return on;
     }
@@ -184,6 +187,9 @@ pub fn prefer_notion_mcp_first(tools: &mut Vec<serde_json::Value>, ask: &str) {
 
 /// True when this on-device request is a coding turn (Code tab or Task/Repair).
 pub fn wants_on_device(session: &str) -> bool {
+    if crate::code_guard::is_chat_only(session) {
+        return false;
+    }
     if crate::code_guard::is_set(session) {
         return true;
     }

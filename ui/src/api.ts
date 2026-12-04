@@ -1530,8 +1530,18 @@ export type SlashEffect =
   /** `/sh <line>` or `$ <line>`: the Command page's checks on the line. */
   | { kind: "shell"; check: CommandBoxVerdict };
 
-export function slashHits(draft: string): Promise<SlashHit[]> {
-  return invoke<SlashHit[]>("slash_hits", { draft });
+export function slashHits(
+  draft: string,
+  opts?: { conversationId?: string; codeSession?: boolean },
+): Promise<SlashHit[]> {
+  if (!opts || (opts.conversationId === undefined && opts.codeSession === undefined)) {
+    return invoke<SlashHit[]>("slash_hits", { draft });
+  }
+  return invoke<SlashHit[]>("slash_hits", {
+    draft,
+    ...(opts.conversationId !== undefined ? { conversationId: opts.conversationId } : {}),
+    ...(opts.codeSession !== undefined ? { codeSession: opts.codeSession } : {}),
+  });
 }
 
 /** `conversationId` is the chat the line was typed in. */

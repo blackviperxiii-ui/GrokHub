@@ -689,6 +689,33 @@ pub fn system_prompt_parts(stable_rules: &str, volatile_tail: &str, workspace: &
     )
 }
 
+/// Cache-friendly system prompt for normal Chat sessions isolated from repo
+/// context: omits `<tools>` coding instructions, `AGENTS.md`/`CLAUDE.md`, repo
+/// `<facts>`, and workspace skills/plugins while keeping safety rules, lookup
+/// rules, conversational core, personality, and volatile tail intact.
+pub fn system_prompt_chat_parts(stable_rules: &str, volatile_tail: &str) -> String {
+    let mut prefix = fixed_prompt(false);
+    let rules = stable_rules.trim();
+    if !rules.is_empty() {
+        prefix.push_str("\n\n");
+        prefix.push_str(rules);
+    }
+    prefix.push_str("\n\n");
+    prefix.push_str(grokhub_core::cabin_rules::LOOKUP_RULES);
+    prefix.push_str("\n\n");
+    prefix.push_str(grokhub_core::conversation::CORE);
+    let suffix = DynamicTail {
+        volatile: volatile_tail.to_string(),
+        ..DynamicTail::default()
+    }
+    .render();
+    AssembledPrompt {
+        prefix: prefix.trim_end().to_string(),
+        suffix,
+    }
+    .render()
+}
+
 /// Chat prompt from a [`ChatTail`]: personality in the static prefix, the
 /// rest of the tail after [`DYNAMIC_BOUNDARY`]. When `tail.learned` is empty
 /// and AMR has active contextual cards, surfaces concise `learned` /
@@ -2003,6 +2030,56 @@ mod tests {
             rendered.contains("continue_learning: Check whether large refactors"),
             "{rendered}"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chat_system_prompt_excludes_repo_context_agents_and_host_shell_line() {
+        let dir = crate::harness::test_dir("prompt-chat-isolation");
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        let repo = dir.join("my-app");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::write(repo.join("AGENTS.md"), "SECRET_REPO_RULE_MARKER_12345").unwrap();
+        std::fs::write(repo.join("CLAUDE.md"), "CLAUDE_REPO_MARKER_67890").unwrap();
+        std::fs::create_dir_all(repo.join(".grok/skills/repo-only-skill")).unwrap();
+        std::fs::write(
+            repo.join(".grok/skills/repo-only-skill/SKILL.md"),
+            "---\nname: repo-only-skill\ndescription: Repo coding skill.\n---\nBody\n",
+        )
+        .unwrap();
+
+        let chat_base = grokhub_core::cabin_rules::cabin_chat_rules(true);
+        assert!(
+            !chat_base.contains("You can do what this computer can do: files, shell"),
+            "{chat_base}"
+        );
+        assert!(
+            chat_base.contains("Normal Chat is for conversation, lookups, media, and everyday help"),
+            "{chat_base}"
+        );
+
+        let chat_full = system_prompt_chat_parts(&chat_base, "");
+        assert!(!chat_full.contains("SECRET_REPO_RULE_MARKER_12345"), "{chat_full}");
+        assert!(!chat_full.contains("CLAUDE_REPO_MARKER_67890"), "{chat_full}");
+        assert!(!chat_full.contains("<agents>"), "{chat_full}");
+        assert!(!chat_full.contains("<facts>"), "{chat_full}");
+        assert!(!chat_full.contains("repo-only-skill"), "{chat_full}");
+        assert!(
+            !chat_full.contains("You can do what this computer can do: files, shell"),
+            "{chat_full}"
+        );
+
+        // Code surface keeps repo instructions & workspace skills.
+        let code_base = grokhub_core::cabin_rules::cabin_rules("");
+        assert!(
+            code_base.contains("You can do what this computer can do: files, shell"),
+            "{code_base}"
+        );
+        let code_full = system_prompt_parts(&code_base, "", &repo);
+        assert!(code_full.contains("SECRET_REPO_RULE_MARKER_12345"), "{code_full}");
+        assert!(code_full.contains("<agents>"), "{code_full}");
+        assert!(code_full.contains("repo-only-skill"), "{code_full}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

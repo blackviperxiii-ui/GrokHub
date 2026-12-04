@@ -66,6 +66,10 @@ static HEAVY_NO_DOWNGRADE: RefLatch = RefLatch::new();
 /// or stand in — never Hermes / general chat.
 static CODING_ONLY: RefLatch = RefLatch::new();
 
+/// When set (normal Chat loading a local model), coding-tagged models are
+/// excluded so Chat stays on light / standard non-coding local tiers only.
+static NON_CODING_ONLY: RefLatch = RefLatch::new();
+
 /// Pin or clear the heavy-skill no-silent-downgrade latch for this process.
 pub fn set_heavy_no_downgrade(on: bool) {
     HEAVY_NO_DOWNGRADE.set(on);
@@ -126,9 +130,47 @@ impl Drop for CodingOnlyGuard {
     }
 }
 
-/// True when this catalog row may run under the given `coding_only` flag.
+/// Pin or clear the Chat non-coding-only latch for this process.
+pub fn set_non_coding_only(on: bool) {
+    NON_CODING_ONLY.set(on);
+}
+
+/// True while normal Chat must stay on non-coding local models only.
+pub fn non_coding_only() -> bool {
+    NON_CODING_ONLY.get()
+}
+
+/// Clears this guard's hold on [`non_coding_only`] when dropped.
+pub struct NonCodingOnlyGuard(bool);
+
+impl NonCodingOnlyGuard {
+    pub fn arm(on: bool) -> Self {
+        if on {
+            NON_CODING_ONLY.arm();
+        }
+        Self(on)
+    }
+}
+
+impl Drop for NonCodingOnlyGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            NON_CODING_ONLY.release();
+        }
+    }
+}
+
+/// True when this catalog row may run under the given `only_coding` flag
+/// (and the process-wide `NON_CODING_ONLY` latch when `only_coding` is false).
 pub(super) fn coding_ok_for(m: &LocalModel, only_coding: bool) -> bool {
-    !only_coding || local_setup::use_case(m.id) == local_setup::UseCase::Coding
+    let is_coding = local_setup::use_case(m.id) == local_setup::UseCase::Coding;
+    if only_coding {
+        is_coding
+    } else if non_coding_only() {
+        !is_coding
+    } else {
+        true
+    }
 }
 
 /// True when this catalog row may run under the current coding-only latch.
@@ -487,6 +529,9 @@ fn stays_big(
         let (Some(m), Some(home)) = (catalog_for(running), catalog_for(n.home)) else {
             return false;
         };
+        if !coding_ok(m) {
+            return false;
+        }
         return n.dynamic
             && match n.scale.room {
                 Some(room) if m.run_mb > home.run_mb => {
@@ -504,6 +549,9 @@ fn stays_big(
     let (Some(room), Some(m)) = (n.scale.room, catalog_for(running)) else {
         return false;
     };
+    if !coding_ok(m) {
+        return false;
+    }
     !n.scale.gaming
         && !n.scale.saving
         && local_scale::performance_ready(&room)
@@ -573,6 +621,18 @@ fn target(n: &Now<'_>) -> (PathBuf, Option<StandIn>) {
             return (p.clone(), Some(StandIn::BestFor(TaskKind::Code)));
         }
         // No coding model on disk: keep home but mark Tight so the route pauses.
+        return (home_path, Some(StandIn::Tight));
+    }
+    // Normal Chat loading local: never pick a coding-tagged model.
+    if non_coding_only() && !coding_ok(home) {
+        if let Some((_, p)) = n
+            .on_disk
+            .iter()
+            .filter(|(m, _)| coding_ok(m))
+            .max_by_key(|(m, _)| m.run_mb)
+        {
+            return (p.clone(), Some(StandIn::BestFor(TaskKind::Chat)));
+        }
         return (home_path, Some(StandIn::Tight));
     }
     let smallest = || smallest_below(home, n.on_disk);

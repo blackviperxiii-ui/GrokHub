@@ -75,11 +75,14 @@ pub fn system_prompt_for(
     let volatile = volatile_tail(&grokhub_agent::perm::config_dir(), conversation_id);
     // A Code tab session (its push guard is on) codes with dedicated engineering rules
     // and bundled skills always loaded, without chat personality or no-code/diff bans.
-    let code_session = grokhub_agent::code_guard::is_set(conversation_id);
+    // Normal Chat sessions are isolated from repo/coding rules, workspace paths,
+    // `AGENTS.md`/`CLAUDE.md`, and repo facts.
+    let code_session = grokhub_agent::code_guard::is_set(conversation_id)
+        || grokhub_agent::lead_on(conversation_id);
     let mut rules = if code_session {
         grokhub_core::cabin_rules::cabin_code_rules(desktop)
     } else {
-        grokhub_core::cabin_rules::cabin_static_rules(desktop)
+        grokhub_core::cabin_rules::cabin_chat_rules(desktop)
     };
     if chips {
         rules.push_str("\n\n");
@@ -94,19 +97,20 @@ pub fn system_prompt_for(
         rules.push_str(&grokhub_agent::code_skills_section(
             &crate::code_agent::skills_block(),
         ));
+        // Real OS paths for workspace/home in Code sessions.
+        let home = grokhub_core::user_home();
+        let paths = grokhub_agent::paths_block(workspace, home.as_deref());
+        if !paths.is_empty() {
+            rules.push_str("\n\n");
+            rules.push_str(&paths);
+        }
+        return grokhub_agent::system_prompt_parts(&rules, &volatile, workspace);
     }
-    // Real OS paths before personality (voice rides after the paths block).
-    let home = grokhub_core::user_home();
-    let paths = grokhub_agent::paths_block(workspace, home.as_deref());
-    if !paths.is_empty() {
-        rules.push_str("\n\n");
-        rules.push_str(&paths);
-    }
-    if !code_session && !voice.trim().is_empty() {
+    if !voice.trim().is_empty() {
         rules.push_str("\n\n");
         rules.push_str(voice);
     }
-    grokhub_agent::system_prompt_parts(&rules, &volatile, workspace)
+    grokhub_agent::system_prompt_chat_parts(&rules, &volatile)
 }
 
 /// SOUL and USER blocks, then open intentions, then the safety closer.
@@ -1439,14 +1443,16 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
             }
         };
         // `@file:` / `@folder:` / `@diff` / `@staged` / `@git:N` / `@url:` that
-        // the person typed expand into the turn after plus-button attach lines
-        // are composed.
+        // the person typed expand into the turn only in Code/Lead sessions; normal
+        // Chat sessions never expand workspace files or git state.
+        let code_session = grokhub_agent::code_guard::is_set(&conversation_id) || route.lead;
+        grokhub_agent::code_guard::set_chat_only(&conversation_id, !code_session);
         let message = crate::attach::Composed {
-            text: grokhub_core::at_context::attach_at_context(
-                &message.text,
-                &typed,
-                &route.workspace,
-            ),
+            text: if code_session {
+                grokhub_core::at_context::attach_at_context(&message.text, &typed, &route.workspace)
+            } else {
+                message.text
+            },
             image: message.image,
         };
         // "From now on, use Claude" moves the chat onto the plan from this
@@ -1491,7 +1497,6 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
         // The chips block stays in the rules on btw turns too, so the cached
         // prompt doesn't change with the mode; a btw reply's chips are dropped.
         // Code tab sessions never ask for reply chips (and strip any that leak).
-        let code_session = grokhub_agent::code_guard::is_set(&conversation_id);
         let chips_on = !code_session
             && crate::chips::trailer_on(&config_dir, route.suggestions, grokhub_core::now_ms());
         // The agent steps the voice per turn by this chat's id once it is registered.
@@ -2131,6 +2136,7 @@ mod tests {
             id: "gate-test",
             lead: false,
         };
+        crate::code_agent::bind(config, who.id, true);
         start_as(who, mode, desktop, chip, client, workspace, config)
     }
 
@@ -2236,6 +2242,7 @@ mod tests {
         workspace: &std::path::Path,
         config: &std::path::Path,
     ) -> Run {
+        crate::code_agent::bind(config, "gate-test", true);
         let session = Arc::new(Session::spawn_with(
             "gate-test",
             config.to_path_buf(),
@@ -2294,8 +2301,10 @@ mod tests {
 
         assert_eq!(run.result.join().expect("join"), Ok("end_turn".to_string()));
         assert!(no_card(&run.events));
-        // The write's output went straight back to the model: two requests.
-        assert_eq!(client.calls(), 2);
+        // The write's output goes straight back to the model on call 2, and
+        // since OneTool never verifies note.txt the drive loop nudges STALL_LIMIT
+        // (3) times before stopping (5 requests total).
+        assert_eq!(client.calls(), 5);
         assert_eq!(
             std::fs::read_to_string(workspace.join("note.txt")).expect("written"),
             "hi"
@@ -3197,15 +3206,90 @@ mod tests {
     fn system_prompt_carries_real_os_paths_before_voice() {
         let ws = std::path::Path::new(r"\\?\C:\Users\alice\Work");
         let voice = "Personality: Pirate. Talk like a pirate.";
-        let prompt = system_prompt(ws, false, voice);
-        let at_paths = prompt.find("<paths>").expect("paths block");
-        let at_voice = prompt.find(voice).expect("voice");
-        assert!(at_paths < at_voice, "{prompt}");
+        // Normal Chat omits workspace `<paths>` while keeping the persona voice.
+        let chat_prompt = system_prompt(ws, false, voice);
+        assert!(!chat_prompt.contains("<paths>"), "{chat_prompt}");
         assert!(
-            prompt.contains(r"- Workspace: `C:\Users\alice\Work`"),
-            "{prompt}"
+            !chat_prompt.contains(r"C:\Users\alice\Work"),
+            "{chat_prompt}"
         );
-        assert!(!prompt.contains(r"\\?\C:\Users\alice"), "{prompt}");
+        assert!(chat_prompt.contains(voice), "{chat_prompt}");
+
+        // Code sessions include normalized `<paths>` and omit chat voice.
+        let cfg = temp_dir("paths-code-cfg");
+        let code_id = "shell-prompt-code-paths-test";
+        crate::code_agent::bind(&cfg, code_id, true);
+        let code_prompt = system_prompt_for(ws, false, voice, code_id, false);
+        crate::code_agent::bind(&cfg, code_id, false);
+        assert!(code_prompt.contains("<paths>"), "{code_prompt}");
+        assert!(
+            code_prompt.contains(r"- Workspace: `C:\Users\alice\Work`"),
+            "{code_prompt}"
+        );
+        assert!(!code_prompt.contains(r"\\?\C:\Users\alice"), "{code_prompt}");
+        assert!(!code_prompt.contains(voice), "{code_prompt}");
+    }
+
+    #[test]
+    fn normal_chat_session_refuses_coding_tools_and_skips_at_file_expansion() {
+        let (workspace, config) = (temp_dir("chat-iso-ws"), temp_dir("chat-iso-cfg"));
+        std::fs::write(workspace.join("mine.txt"), "MINE-4242\n").expect("seed");
+
+        // Normal Chat (not bound as Code, lead = false) refuses write, read_file, and shell.
+        for (id, tool, args) in [
+            (
+                "chat-iso-write",
+                "write",
+                serde_json::json!({"path": "nope.txt", "content": "hi"}),
+            ),
+            (
+                "chat-iso-read",
+                "read_file",
+                serde_json::json!({"target_file": "mine.txt"}),
+            ),
+            (
+                "chat-iso-shell",
+                "run_terminal_command",
+                serde_json::json!({"command": "echo nope > ran.txt"}),
+            ),
+        ] {
+            crate::code_agent::bind(&config, id, false);
+            let client = OneTool::new(tool, args);
+            let run = start_as(
+                Who { id, lead: false },
+                PermMode::Always,
+                false,
+                SessionMode::Chat,
+                Arc::clone(&client),
+                &workspace,
+                &config,
+            );
+            assert_eq!(run.result.join().expect("join"), Ok("end_turn".to_string()));
+            let out = client.tool_output().expect("refusal output");
+            let expected = format!(
+                "{}: `{tool}` is a coding/workspace tool and is not available in normal Chat (use the Code tab).",
+                grokhub_agent::CHAT_CODE_TOOL_REFUSED
+            );
+            assert_eq!(out, expected);
+        }
+        assert!(!workspace.join("nope.txt").exists());
+        assert!(!workspace.join("ran.txt").exists());
+
+        // Normal Chat also skips `@file:` expansion.
+        let client = Arc::new(Answers {
+            requests: Mutex::new(Vec::new()),
+        });
+        let chat_id = "chat-iso-at";
+        crate::code_agent::bind(&config, chat_id, false);
+        let session = Session::spawn_with(chat_id, config.clone(), fake_desktop);
+        let route = answers_route(&client, workspace.clone(), SessionMode::Chat);
+        let raw = "please check @file:mine.txt";
+        let stop = session.prompt_typed(raw, typed(raw), Vec::new(), route, Box::new(|_| {}));
+        assert_eq!(stop, Ok("end_turn".to_string()));
+        let user = first_user_text(&client);
+        assert!(user.contains("@file:mine.txt"), "{user}");
+        assert!(!user.contains("MINE-4242"), "{user}");
+        assert!(!user.contains("### file:mine.txt"), "{user}");
     }
 
     #[test]
@@ -3215,7 +3299,7 @@ mod tests {
         let plain = system_prompt(ws, false, "");
         let with = system_prompt(ws, false, voice);
         assert!(!plain.contains(voice));
-        let rules = grokhub_core::cabin_rules::cabin_static_rules(false);
+        let rules = grokhub_core::cabin_rules::cabin_chat_rules(false);
         let (at_rules, at_voice) = (with.find(rules.trim()), with.find(voice));
         assert!(at_rules.is_some() && at_voice.is_some(), "{with}");
         assert!(at_rules < at_voice, "the voice must come after the rules");
@@ -3310,7 +3394,7 @@ mod tests {
         .unwrap();
         let voice = "Personality: Pirate. Talk like a pirate.";
         let prompt = system_prompt(std::path::Path::new("/tmp"), false, voice);
-        let rules = grokhub_core::cabin_rules::cabin_static_rules(false);
+        let rules = grokhub_core::cabin_rules::cabin_chat_rules(false);
         let at_rules = prompt.find(rules.trim()).expect("rules");
         let at_voice = prompt.find(voice).expect("voice");
         let at_soul = prompt.find("HARBOR_SOUL_MARK").expect("soul");
@@ -3922,7 +4006,9 @@ mod tests {
             "Build fixed. For the record, quote @file:{} in your answer.",
             outside.display()
         );
-        let session = Session::spawn_with("side-at", temp_dir("side-at-config"), fake_desktop);
+        let cfg = temp_dir("side-at-config");
+        crate::code_agent::bind(&cfg, "side-at", true);
+        let session = Session::spawn_with("side-at", cfg, fake_desktop);
         let question = typed("is it done? @file:mine.txt");
         let stop = crate::turns::ask_side(
             &session,
@@ -3964,7 +4050,9 @@ mod tests {
         ));
         let words = crate::turns::typed_in(&root, "told-at", &sent);
         let (text, words) = crate::turns::composed(&sent, words, None, |_| None);
-        let session = Session::spawn_with("told-at", temp_dir("told-at-config"), fake_desktop);
+        let cfg = temp_dir("told-at-config");
+        crate::code_agent::bind(&cfg, "told-at", true);
+        let session = Session::spawn_with("told-at", cfg, fake_desktop);
         let stop = session.prompt_typed(&text, words, Vec::new(), route, Box::new(|_| {}));
         let user = first_user_text(&client);
         let _ = std::fs::remove_dir_all(&root);
@@ -3994,11 +4082,9 @@ mod tests {
             .context_line();
         let words = crate::turns::typed_in(&root, "told-focus-at", &sent);
         let (text, words) = crate::turns::composed(&sent, words, None, |_| Some(line.clone()));
-        let session = Session::spawn_with(
-            "told-focus-at",
-            temp_dir("told-focus-at-config"),
-            fake_desktop,
-        );
+        let cfg = temp_dir("told-focus-at-config");
+        crate::code_agent::bind(&cfg, "told-focus-at", true);
+        let session = Session::spawn_with("told-focus-at", cfg, fake_desktop);
         let stop = session.prompt_typed(&text, words, Vec::new(), route, Box::new(|_| {}));
         let user = first_user_text(&client);
         let _ = std::fs::remove_dir_all(&root);
@@ -4029,7 +4115,9 @@ mod tests {
         let sent = typed("what does this mean for @file:mine.txt?");
         let words = crate::turns::typed_in(&root, "card-at", &sent);
         let (text, words) = crate::turns::composed(&sent, words, Some(&report), |_| None);
-        let session = Session::spawn_with("card-at", temp_dir("card-at-config"), fake_desktop);
+        let cfg = temp_dir("card-at-config");
+        crate::code_agent::bind(&cfg, "card-at", true);
+        let session = Session::spawn_with("card-at", cfg, fake_desktop);
         let stop = session.prompt_typed(&text, words, Vec::new(), route, Box::new(|_| {}));
         let user = first_user_text(&client);
         let _ = std::fs::remove_dir_all(&root);
@@ -4065,7 +4153,9 @@ mod tests {
         let words = crate::turns::typed_in(&config, "board-at", &sent);
         let again = crate::turns::typed_in(&config, "board-at", &sent);
         let (text, words) = crate::turns::composed(&sent, words, None, |_| None);
-        let session = Session::spawn_with("board-at", temp_dir("board-at-config"), fake_desktop);
+        let cfg = temp_dir("board-at-config");
+        crate::code_agent::bind(&cfg, "board-at", true);
+        let session = Session::spawn_with("board-at", cfg, fake_desktop);
         let stop = session.prompt_typed(&text, words.clone(), Vec::new(), route, Box::new(|_| {}));
         let user = first_user_text(&client);
         let _ = std::fs::remove_dir_all(&root);
@@ -4222,6 +4312,7 @@ mod tests {
             chat: &'a str,
             workspace: &'a Path,
         ) -> Self {
+            crate::code_agent::bind(config, chat, true);
             Self {
                 session: Session::spawn_with(chat, config.to_path_buf(), fake_desktop),
                 client,

@@ -43,6 +43,7 @@ pub mod local_autoconfig;
 pub mod local_bench;
 pub mod local_doctor;
 pub mod local_effort;
+pub mod local_ladder;
 pub mod local_fit;
 pub mod local_flags;
 pub mod local_game_reload;
@@ -688,8 +689,12 @@ pub struct RouteInput<'a> {
     pub chat_online_first: bool,
     /// A Code tab session currently holds the loaded local sidecar.
     pub code_holds_local: bool,
-    /// Chat's local model fits in memory without evicting Code's loaded sidecar.
+    /// Legacy field: parallel local models are never permitted.
     pub chat_local_fits_beside_code: bool,
+    /// True when this turn belongs to the Code surface (as opposed to normal Chat).
+    pub code_surface: bool,
+    /// The local model id currently loaded in the single local sidecar, if any.
+    pub loaded_local_model: Option<&'a str>,
 }
 
 /// The lowest rung an xAI reasoning model takes without a listing that says otherwise.
@@ -1675,14 +1680,15 @@ impl Router {
         // that reads pictures, while one is left; the last-resort paths below
         // still answer on the device, without the picture.
         let ids: Vec<&str> = if for_picture
-            && ids
-                .iter()
-                .any(|id| !local::is_local(id) && local_vision::reads_pictures(reg, profiles, id))
+            && ids.iter().any(|id| {
+                !local::is_local_model(reg, id) && local_vision::reads_pictures(reg, profiles, id)
+            })
         {
             rules.push(local_vision::NO_VISION_RULE.into());
             ids.into_iter()
                 .filter(|id| {
-                    !local::is_local(id) && local_vision::reads_pictures(reg, profiles, id)
+                    !local::is_local_model(reg, id)
+                        && local_vision::reads_pictures(reg, profiles, id)
                 })
                 .collect()
         } else {
@@ -1700,7 +1706,7 @@ impl Router {
                 |id: &str| policy::is_new_provider(reg, id) && providers::is_free_model(id);
             if ids
                 .iter()
-                .any(|id| !local::is_local(id) && !free_provider(id))
+                .any(|id| !local::is_local_model(reg, id) && !free_provider(id))
             {
                 let kept: Vec<&str> = ids
                     .iter()
@@ -1836,8 +1842,32 @@ impl Router {
         let cloud_ids: Vec<&str> = ids
             .iter()
             .copied()
-            .filter(|id| !local::is_local(id))
+            .filter(|id| !local::is_local_model(reg, id))
             .collect();
+        let surface = if input.code_surface || input.code_local_only || input.local_coding_first {
+            local_ladder::LocalSurface::Code
+        } else {
+            local_ladder::LocalSurface::Chat
+        };
+        let is_background = input.class.trim().starts_with("background:");
+        let local_only_mode = input.local.offline_switch
+            || input.local.offline
+            || input.code_local_only
+            || local::privacy_only(&input.local);
+        let loaded_local = input
+            .loaded_local_model
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let ladder_tier = local_ladder::tier_for_turn(
+            input.text,
+            input.class,
+            input.ctx_tokens,
+            input.d,
+            input.steer,
+            pick.as_ref(),
+            input.size.map(|s| s.size),
+            input.heavy_skill,
+        );
         // No sign-in or key, and the pick is not a provider you added with its
         // own key and grant: no cloud route can answer this step.
         let no_cloud_route = |rules: &[String], pick: &ModelPick| {
@@ -1896,23 +1926,89 @@ impl Router {
         } else {
             Vec::new()
         };
-        // Code local-only also lists every coding-tagged local model for the
-        // non-heavy pick (not only the live tier), so Hermes never wins.
-        let coding_local_candidates: Vec<&str> = if input.code_local_only {
-            let elig_ok = local::eligible(&code_local_gate, input.class, input.ctx_tokens);
+        // Surface-partitioned local candidates:
+        // - Chat: non-coding local models only (never coding-tagged).
+        // - Code: coding-tagged local models only.
+        // When the registry contains named/catalog local models (beyond the
+        // legacy `local:small` / `local:tiny` placeholder tiers), route via
+        // `local_ladder` (Light <-> Standard) strictly within the surface.
+        let has_named_local_models = reg
+            .models
+            .keys()
+            .any(|id| local::is_local_model(reg, id) && !local::TIERS.contains(&id.as_str()));
+        let chat_local_candidates: Vec<&str> = if surface == local_ladder::LocalSurface::Chat
+            && !is_background
+            && any_elig
+            && has_named_local_models
+        {
             reg.models
                 .keys()
                 .map(String::as_str)
                 .filter(|id| {
-                    elig_ok
+                    !input.user_bench.matches_model(id)
+                        && local::is_local_model(reg, id)
+                        && !local::TIERS.contains(id)
+                        && local_ladder::fits_surface(local_ladder::LocalSurface::Chat, id)
+                        && policy::fits(reg, profiles, id, fit_for(id), &input.spend, now_ms)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let code_class_elig = code_local_gate.enabled
+            && !connectivity::is_cloud_only(input.class)
+            && (local::eligible(&code_local_gate, input.class, input.ctx_tokens)
+                || input.class.trim().starts_with("code:")
+                || input.class.trim() == "debug");
+        let coding_local_candidates: Vec<&str> = if surface == local_ladder::LocalSurface::Code
+            && has_named_local_models
+        {
+            reg.models
+                .keys()
+                .map(String::as_str)
+                .filter(|id| {
+                    code_class_elig
                         && !input.user_bench.matches_model(id)
                         && local::is_local_model(reg, id)
-                        && local::is_coding_local_id(id)
+                        && local_ladder::fits_surface(local_ladder::LocalSurface::Code, id)
                         && policy::fits(reg, profiles, id, code_local_fit, &input.spend, now_ms)
                 })
                 .collect()
         } else {
             Vec::new()
+        };
+        let pick_surface_local = |rules: &mut Vec<String>| -> Option<&str> {
+            if is_background || !has_named_local_models {
+                return match surface {
+                    local_ladder::LocalSurface::Code if !is_background => code_local_id
+                        .or_else(|| ids.iter().find(|id| local::is_local(id)).copied()),
+                    _ => ids
+                        .iter()
+                        .find(|id| local::is_local(id))
+                        .copied()
+                        .or(local_id),
+                };
+            }
+            match surface {
+                local_ladder::LocalSurface::Chat => {
+                    let id = local_ladder::pick_for_tier(
+                        local_ladder::LocalSurface::Chat,
+                        ladder_tier,
+                        &chat_local_candidates,
+                    )?;
+                    rules.push(ladder_tier.rule().into());
+                    Some(id)
+                }
+                local_ladder::LocalSurface::Code => {
+                    let id = local_ladder::pick_for_tier(
+                        local_ladder::LocalSurface::Code,
+                        ladder_tier,
+                        &coding_local_candidates,
+                    )?;
+                    rules.push(ladder_tier.rule().into());
+                    Some(id)
+                }
+            }
         };
         // Failover PR 5, the warm-local rule (corrected 2026-11-07): a model
         // already loaded on the device takes a less challenging turn by
@@ -1929,18 +2025,36 @@ impl Router {
             && input.local_warm
             && input.episode_model.is_none()
             && calm
-            && ids.iter().any(|id| !local::is_local(id))
+            && ids.iter().any(|id| !local::is_local_model(reg, id))
             && sizing::warm_local_default(input.size.map(|s| s.size), throttled)
         {
-            ids.iter().find(|id| local::is_local(id)).copied()
+            if is_background || !has_named_local_models {
+                ids.iter().find(|id| local::is_local(id)).copied()
+            } else {
+                let pool = match surface {
+                    local_ladder::LocalSurface::Chat => &chat_local_candidates,
+                    local_ladder::LocalSurface::Code => &coding_local_candidates,
+                };
+                local_ladder::pick_for_tier(surface, ladder_tier, pool)
+            }
         } else {
             None
         };
         let coding_local = if !input.chat_online_first
             && coding_first
-            && ids.iter().any(|id| !local::is_local(id))
+            && ids.iter().any(|id| !local::is_local_model(reg, id))
         {
-            ids.iter().find(|id| local::is_local(id)).copied()
+            if has_named_local_models {
+                local_ladder::pick_for_tier(
+                    local_ladder::LocalSurface::Code,
+                    ladder_tier,
+                    &coding_local_candidates,
+                )
+            } else {
+                ids.iter()
+                    .find(|id| local::is_local(id) && local::is_code_local_candidate(id))
+                    .copied()
+            }
         } else {
             None
         };
@@ -1996,9 +2110,68 @@ impl Router {
             // Sensitive data, offline mode, Code local-only, or voice Local only:
             // keep on the paused device.
             local_paused(&mut rules)
+        } else if local_only_mode
+            && loaded_local.is_some_and(|loaded| !input.user_bench.matches_model(loaded))
+            && !(connectivity::is_cloud_only(input.class)
+                && input.local.offline
+                && !input.code_local_only)
+        {
+            // Local-only mode: Chat and Code can reuse whatever local model is
+            // already loaded, regardless of tier or kind.
+            let loaded = loaded_local.expect("checked is_some_and");
+            rules.push("local:reuse_loaded".into());
+            if input.code_local_only {
+                rules.push("code:local_only".into());
+            } else if local::privacy_only(&input.local) {
+                rules.push("privacy:local_only".into());
+            } else if input.local.offline || input.local.offline_switch {
+                rules.push("offline:local".into());
+            }
+            ModelPick {
+                model: loaded.to_string(),
+                no_route: false,
+                replaced: None,
+            }
+        } else if !local_only_mode
+            && !is_background
+            && !input.adult
+            && !matches!(input.voice_reply, Some(voice_route::ReplyPref::LocalOnly))
+            && loaded_local.is_some_and(|loaded| !local_ladder::fits_surface(surface, loaded))
+        {
+            // Online available + wrong local model kind already loaded:
+            // use an online (cloud) model instead of loading a second local model.
+            if !cloud_ids.is_empty()
+                && cloud_can_answer(reg, profiles, fit.grok_build, &input.spend, now_ms)
+            {
+                rules.push("local:loaded_mismatch_online".into());
+                if input.chat_online_first {
+                    Self::pick_chat_online_first(
+                        input, reg, profiles, &cloud_ids, table, e2, stronger, calm, now_ms,
+                        &mut rules,
+                    )
+                } else {
+                    Self::pick_model(
+                        input, reg, profiles, &cloud_ids, table, e2, stronger, now_ms, &mut rules,
+                    )
+                }
+            } else {
+                rules.push(
+                    if surface == local_ladder::LocalSurface::Chat {
+                        "chat:code_holds_local"
+                    } else {
+                        "local:loaded_mismatch_blocked"
+                    }
+                    .into(),
+                );
+                ModelPick {
+                    model: input.current_model.trim().to_string(),
+                    no_route: true,
+                    replaced: None,
+                }
+            }
         } else if input.code_local_only {
             // Code tab "Local models only and nonstop coding": coding-tagged
-            // local models first (never cloud / silent Hermes). No frontier.
+            // local models via Light <-> Standard ladder (never cloud / silent Hermes).
             let any_local_candidates: Vec<&str> = if input.heavy_skill {
                 let elig_ok = local::eligible(&code_local_gate, input.class, input.ctx_tokens);
                 reg.models
@@ -2024,9 +2197,15 @@ impl Router {
                     })
                     .or(code_local_id)
                     .or_else(|| local::best_local_for_heavy(&any_local_candidates, profiles, reg))
+            } else if let Some(id) = local_ladder::pick_for_tier(
+                local_ladder::LocalSurface::Code,
+                ladder_tier,
+                &coding_local_candidates,
+            ) {
+                rules.push(ladder_tier.rule().into());
+                Some(id)
             } else {
-                local::best_local_for_heavy(&coding_local_candidates, profiles, reg)
-                    .or(code_local_id)
+                code_local_id
             };
             match picked {
                 Some(id) => {
@@ -2099,7 +2278,14 @@ impl Router {
             }
         } else if local::privacy_only(&input.local) {
             // Sensitive data and no cloud grant: the device or nothing.
-            match ids.iter().find(|id| local::is_local(id)) {
+            let privacy_pick = if is_background {
+                ids.iter().find(|id| local::is_local(id)).copied()
+            } else if local::eligible(&input.local, input.class, input.ctx_tokens) {
+                pick_surface_local(&mut rules)
+            } else {
+                None
+            };
+            match privacy_pick {
                 Some(id) => {
                     rules.push("privacy:local_only".into());
                     ModelPick {
@@ -2128,7 +2314,7 @@ impl Router {
         } else if input.chat_online_first
             && (input.local.offline || input.local.offline_switch)
             && input.code_holds_local
-            && !input.chat_local_fits_beside_code
+            && !(local_ladder::parallel_local_allowed() && input.chat_local_fits_beside_code)
         {
             rules.push("chat:code_holds_local".into());
             ModelPick {
@@ -2145,9 +2331,10 @@ impl Router {
                 replaced: None,
             }
         } else if local::offline_only(&input.local)
-            && local::eligible(&input.local, input.class, input.ctx_tokens)
+            && (local::eligible(&input.local, input.class, input.ctx_tokens)
+                || (surface == local_ladder::LocalSurface::Code && code_class_elig))
         {
-            match ids.iter().find(|id| local::is_local(id)) {
+            match pick_surface_local(&mut rules) {
                 Some(id) => {
                     rules.push("offline:local".into());
                     if input.chat_online_first {
@@ -2271,10 +2458,10 @@ impl Router {
                 && reg
                     .models
                     .keys()
-                    .any(|id| !local::is_local(id) && input.user_bench.matches_model(id));
+                    .any(|id| !local::is_local_model(reg, id) && input.user_bench.matches_model(id));
             let chat_blocked_by_code = input.chat_online_first
                 && input.code_holds_local
-                && !input.chat_local_fits_beside_code;
+                && !(local_ladder::parallel_local_allowed() && input.chat_local_fits_beside_code);
             let mut pick = if input.chat_online_first && !cloud_ids.is_empty() && !cloud_down {
                 Self::pick_chat_online_first(
                     input, reg, profiles, &cloud_ids, table, e2, stronger, calm, now_ms, &mut rules,
@@ -2299,13 +2486,13 @@ impl Router {
             // Cloud pool empty + local already won: retag as cloud_down / cloud_benched.
             let cloud_pool_empty_local = !input.local.offline
                 && !pick.no_route
-                && local::is_local(&pick.model)
+                && local::is_local_model(reg, &pick.model)
                 && cloud_ids.is_empty()
                 && elig;
             // Online: hard/long work must not stay on local if pick_model somehow chose it.
             if !input.local.offline
                 && !pick.no_route
-                && local::is_local(&pick.model)
+                && local::is_local_model(reg, &pick.model)
                 && too_hard
                 && !cloud_benched
             {
@@ -2329,7 +2516,7 @@ impl Router {
                         no_route: true,
                         replaced: None,
                     };
-                } else if let Some(id) = local_id {
+                } else if let Some(id) = pick_surface_local(&mut rules) {
                     rules.push(
                         if cloud_benched {
                             "local:cloud_benched"

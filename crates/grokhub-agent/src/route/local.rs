@@ -516,13 +516,15 @@ pub fn is_local(id: &str) -> bool {
 /// `needs: deep-tools` heavy skill without user confirmation.
 pub const HEAVY_SKILL_MIN_PARAMS_B: f64 = 30.0;
 
-/// True when `id` names an on-device model (either `local:*` or listed from
-/// `SourceKind::Local`).
+/// True when `id` names an on-device model (`local:*`, listed from
+/// `SourceKind::Local`, or matching a catalog local model id).
 pub fn is_local_model(reg: &grokhub_core::model_registry::Registry, id: &str) -> bool {
-    is_local(id)
+    let trimmed = id.trim();
+    is_local(trimmed)
         || reg
-            .get(id)
+            .get(trimmed)
             .is_some_and(|r| r.sources.contains(&SourceKind::Local))
+        || grokhub_core::local_setup::model_by_id(trimmed).is_some()
 }
 
 /// Extract parameter size in billions from a local model id (`gpt-oss:20b` -> 20.0,
@@ -1408,12 +1410,15 @@ pub(super) fn serve_request_noting(
     if needs_loading_note() {
         on_load();
     }
+    let is_code_turn = crate::code_guard::is_set(&req.conversation_id)
+        || crate::code_panel::call_code_local_only(&req.conversation_id, "");
+    let local_only_reuse = super::connectivity::state().prefer_local()
+        && super::local_sidecar::loaded().is_some();
+    let _non_coding = super::local_swap::NonCodingOnlyGuard::arm(!is_code_turn && !local_only_reuse);
     let Some(rt) = runtime() else {
         return Err(ClientError::Protocol(no_runtime_msg()));
     };
-    if crate::code_guard::is_set(&req.conversation_id)
-        || crate::code_panel::call_code_local_only(&req.conversation_id, "")
-    {
+    if is_code_turn {
         super::local_sidecar::set_holder(super::local_sidecar::SidecarHolder::Code);
     } else if class_norm == super::ask::CHAT_CLASS && !super::local_sidecar::code_holds_sidecar() {
         super::local_sidecar::set_holder(super::local_sidecar::SidecarHolder::Chat);

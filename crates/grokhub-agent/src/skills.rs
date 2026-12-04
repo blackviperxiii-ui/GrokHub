@@ -721,6 +721,86 @@ pub fn reminder(skills: &[Skill]) -> String {
     out
 }
 
+pub const CHAT_CODING_SKILL_REFUSED: &str =
+    "coding and vstack skills are only available in Code sessions";
+
+/// Whether a skill's source belongs to the coding/vstack/repo workspace set.
+pub fn is_coding_skill_source(source: SkillSource) -> bool {
+    matches!(
+        source,
+        SkillSource::Builtin | SkillSource::Project | SkillSource::Plugin
+    )
+}
+
+/// Whether `name` refers to `/vstack` or any bundled/synced built-in vstack skill.
+pub fn is_vstack_skill_name(name: &str) -> bool {
+    let key = normalize_name(name.trim().trim_start_matches('/'));
+    if key.is_empty() {
+        return false;
+    }
+    if key == "vstack" {
+        return true;
+    }
+    if BUILTIN_SKILL_BODIES
+        .iter()
+        .any(|(n, _)| normalize_name(n) == key)
+    {
+        return true;
+    }
+    active_builtin_bodies()
+        .iter()
+        .any(|(n, _)| normalize_name(n) == key)
+}
+
+/// Runs the `skill` tool while refusing vstack/coding skills in normal Chat sessions.
+pub fn tool_run_for_session(workspace: &Path, session: Option<&str>, args: &Value) -> ToolOutput {
+    if !session.is_some_and(crate::code_guard::is_chat_only) {
+        return tool_run(workspace, args);
+    }
+    let mut name = str_field(args, "name");
+    if name.is_empty() {
+        name = str_field(args, "skill");
+    }
+    if name.is_empty() {
+        return ToolOutput::err("name is required");
+    }
+    if is_vstack_skill_name(&name) {
+        return ToolOutput::err(format!("skill `{name}`: {CHAT_CODING_SKILL_REFUSED}"));
+    }
+    let want = normalize_name(&name);
+    let home = grokhub_core::user_home();
+    let plugin_dirs = crate::plugins::skill_dirs(workspace);
+    let skills = discover(workspace, home.as_deref(), &plugin_dirs);
+    let Some(skill) = skills.into_iter().find(|skill| {
+        skill.name == want || skill.name == name || normalize_name(&skill.name) == want
+    }) else {
+        let all = discover_all(workspace, home.as_deref(), &plugin_dirs);
+        if let Some(flagged) = all.into_iter().find(|skill| {
+            skill.name == want || skill.name == name || normalize_name(&skill.name) == want
+        }) {
+            if is_coding_skill_source(flagged.source) {
+                return ToolOutput::err(format!("skill `{name}`: {CHAT_CODING_SKILL_REFUSED}"));
+            }
+            if let Some(reason) = skill_quarantine_in(&cabin_skills_dir(), &flagged) {
+                return ToolOutput::err(format!("skill `{name}` is quarantined ({reason})"));
+            }
+        }
+        return ToolOutput::err(format!("unknown skill `{name}`"));
+    };
+    if is_coding_skill_source(skill.source) {
+        return ToolOutput::err(format!("skill `{name}`: {CHAT_CODING_SKILL_REFUSED}"));
+    }
+    let rel = {
+        let raw = str_field(args, "path");
+        if raw.is_empty() {
+            None
+        } else {
+            Some(raw)
+        }
+    };
+    render(&skill, rel.as_deref())
+}
+
 pub fn tool_run(workspace: &Path, args: &Value) -> ToolOutput {
     let mut name = str_field(args, "name");
     if name.is_empty() {
@@ -1986,6 +2066,61 @@ mod tests {
             Some("viper-mode")
         );
         assert_eq!(heavy_skill_in_prompt(&repo, "/tdd add test"), None);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn chat_only_session_blocks_vstack_and_coding_skills_but_allows_non_coding_cabin_skill() {
+        let root = scratch("chat-skill-gate");
+        let repo = root.join("repo");
+        let cfg = root.join("cfg");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::create_dir_all(cfg.join("skills/meal-planner")).unwrap();
+        fs::write(
+            cfg.join("skills/meal-planner/SKILL.md"),
+            "---\nname: meal-planner\ndescription: Plan weekly meals.\n---\nPlan healthy dinners.\n",
+        )
+        .unwrap();
+        let _guard = crate::perm::ConfigGuard::set(&cfg);
+        invalidate_discover_cache();
+
+        let chat_session = "conv-skill-gate-chat";
+        let code_session = "conv-skill-gate-code";
+        crate::code_guard::set_chat_only(chat_session, true);
+        crate::code_guard::set_chat_only(code_session, false);
+
+        for blocked in ["vstack", "vstack-help", "viper-mode", "tdd"] {
+            let out = tool_run_for_session(
+                &repo,
+                Some(chat_session),
+                &serde_json::json!({ "name": blocked }),
+            );
+            assert!(out.failed, "{blocked} must be refused in Chat");
+            assert_eq!(out.text, format!("skill `{blocked}`: {CHAT_CODING_SKILL_REFUSED}"));
+        }
+
+        // Non-coding Cabin skill still loads in Chat.
+        let ok_chat = tool_run_for_session(
+            &repo,
+            Some(chat_session),
+            &serde_json::json!({ "name": "meal-planner" }),
+        );
+        assert!(!ok_chat.failed, "non-coding skill should load in Chat: {}", ok_chat.text);
+        assert!(ok_chat.text.contains("Plan healthy dinners."), "{}", ok_chat.text);
+
+        // Code session still loads vstack skills.
+        for allowed in ["vstack-help", "viper-mode"] {
+            let ok_code = tool_run_for_session(
+                &repo,
+                Some(code_session),
+                &serde_json::json!({ "name": allowed }),
+            );
+            assert!(!ok_code.failed, "{allowed} should load in Code: {}", ok_code.text);
+            assert!(!ok_code.text.is_empty());
+        }
+
+        crate::code_guard::set_chat_only(chat_session, false);
+        crate::code_guard::set_chat_only(code_session, false);
         let _ = fs::remove_dir_all(&root);
     }
 }

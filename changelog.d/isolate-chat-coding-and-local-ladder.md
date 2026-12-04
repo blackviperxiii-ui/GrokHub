@@ -1,0 +1,2 @@
+- Chat & Code isolation: gate coding tools, workspace repo context (`AGENTS.md`/`CLAUDE.md`/`@file`), and `/vstack` / coding skills to Code sessions only while keeping non-coding commands and skills in normal Chat.
+- Local model routing: strictly partition local models by surface (non-coding light/standard for Chat, coding-tagged light/standard for Code), enforce single-model-at-a-time operation (reuse loaded model in local-only mode; fall back to online model on surface mismatch otherwise), and hot-swap bidirectionally between Light and Standard tiers within each surface.

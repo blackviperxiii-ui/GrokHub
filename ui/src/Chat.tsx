@@ -1824,7 +1824,7 @@ export function Chat({
   const ghostTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const attach = useAttachments(conversationId, { remote, active });
-  const { rows: slashRows, fresh: slashFresh } = useSlashHits(draft);
+  const { rows: slashRows, fresh: slashFresh } = useSlashHits(draft, embedded);
   const [slashAt, setSlashAt] = useState(0);
   // Escape hides the list until the draft changes.
   const [slashShut, setSlashShut] = useState<string | null>(null);
