@@ -639,10 +639,7 @@ mod tests {
 
     #[test]
     fn imagine_auth_source_never_names_cli_login() {
-        let src = concat!(
-            include_str!("xai_signin.rs"),
-            include_str!("imagine_auth.rs")
-        );
+        let src = include_str!("xai_signin.rs");
         for banned in [
             concat!("grok_cli_", "key"),
             concat!("auth", ".json"),

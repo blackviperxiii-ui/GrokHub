@@ -534,16 +534,16 @@ jobs:
         include:
           - target: aarch64-apple-darwin
             os: macos-latest
-            crates: -p grokhub-proto -p grokhub-core -p grokhub-hub -p grokhub-agent
+            crates: -p grokhub-proto -p grokhub-core -p grokhub-hub -p grokhub-agent -p grokhub-code -p grokhub-desktop
           - target: x86_64-apple-darwin
             os: macos-latest
-            crates: -p grokhub-proto -p grokhub-core -p grokhub-hub -p grokhub-agent
+            crates: -p grokhub-proto -p grokhub-core -p grokhub-hub -p grokhub-agent -p grokhub-code -p grokhub-desktop
           - target: aarch64-apple-ios
             os: macos-latest
-            crates: -p grokhub-proto -p grokhub-core -p grokhub-hub -p grokhub-agent
+            crates: -p grokhub-proto -p grokhub-core -p grokhub-hub -p grokhub-agent -p grokhub-code -p grokhub-desktop
           - target: aarch64-linux-android
             os: ubuntu-latest
-            crates: -p grokhub-proto -p grokhub-core -p grokhub-hub -p grokhub-agent
+            crates: -p grokhub-proto -p grokhub-core -p grokhub-hub -p grokhub-agent -p grokhub-code -p grokhub-desktop
           - target: wasm32-unknown-unknown
             os: ubuntu-latest
             crates: -p grokhub-proto

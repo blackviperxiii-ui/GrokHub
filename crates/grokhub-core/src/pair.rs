@@ -8,16 +8,9 @@ pub const PAIR_TTL_MS: u64 = 15 * 60 * 1000;
 /// hopeless against a caller that may keep guessing for the full TTL.
 pub const PAIR_MAX_TRIES: u32 = 10;
 
-/// Compare without leaking a match prefix through timing.
+/// Compare without leaking length or match prefix through timing.
 pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    crate::ct_eq_bytes(a, b)
 }
 
 pub fn normalize_code(c: &str) -> String {
