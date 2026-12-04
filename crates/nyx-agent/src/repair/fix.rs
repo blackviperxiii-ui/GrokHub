@@ -202,6 +202,14 @@ impl FixPlan {
         }
         all
     }
+
+    /// Stable id for `repair_apply { plan_id }`. Network findings share one plan.
+    pub fn plan_id(&self) -> &'static str {
+        match self.finding.probe {
+            ProbeId::NetworkLinks | ProbeId::Dns | ProbeId::NetTest => "network",
+            other => other.key(),
+        }
+    }
 }
 
 /// Classify one step through the gate (`Step::Repair`).

@@ -9688,6 +9688,10 @@ fn every_native_tools_card_line_is_the_argument_it_acts_on() {
             ALL,
         ),
         ("diagnose", r#"{"probes":["disk"],"command":"df -h"}"#, ALL),
+        ("restore_point", "{}", ALL),
+        ("repair_step", "{}", ALL),
+        ("repair_apply", r#"{"plan_id":"disk_usage"}"#, ALL),
+        ("repair_undo", r#"{"run_id":"run-1"}"#, ALL),
         ("local_ai_status", "{}", ALL),
         (
             "show_panel",
@@ -10003,7 +10007,7 @@ fn every_native_tools_card_line_is_the_argument_it_acts_on() {
     native.sort_unstable();
     native.dedup();
     assert_eq!(covered, native);
-    assert_eq!(native.len(), 85);
+    assert_eq!(native.len(), 89);
     assert!(!native.contains(&"enter_plan_mode"));
     assert!(!native.contains(&"exit_plan_mode"));
 }
