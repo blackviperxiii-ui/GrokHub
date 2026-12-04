@@ -706,3 +706,18 @@ fn foreground_only_sample_matches_deny_and_allow_keeps_background_game_or_gpu() 
         Some("another app is keeping the GPU busy")
     );
 }
+
+#[test]
+fn force_moves_up_past_the_streak_and_the_cooldown() {
+    let mut gov = Governor::new();
+    let game = Want {
+        level: Level::Unload,
+        reason: "a game is running",
+    };
+    assert_eq!(gov.observe_want(Some(game), 1_000), Some(Level::Unload));
+    gov.force(Level::Throttle, 2_000);
+    assert_eq!(gov.level, Level::Throttle);
+    // The game is still the target: the known-game step down applies again.
+    assert_eq!(gov.observe_want(Some(game), 3_000), Some(Level::Unload));
+    assert_eq!(gov.level, Level::Unload);
+}

@@ -164,6 +164,21 @@ pub fn set_holder(h: SidecarHolder) {
         SidecarHolder::Code => 2,
     };
     HOLDER.store(val, Ordering::SeqCst);
+    note_local_use(h, unix_ms());
+}
+
+/// The surface that last used the on-device model for the user, and when
+/// (unix ms). Unlike [`holder`] it survives a stop, so the guarded reload
+/// after a game knows what to bring back.
+static LAST_LOCAL_USE: Mutex<Option<(SidecarHolder, u64)>> = Mutex::new(None);
+
+pub(crate) fn note_local_use(mode: SidecarHolder, at_ms: u64) {
+    *LAST_LOCAL_USE.lock().unwrap_or_else(|e| e.into_inner()) = Some((mode, at_ms));
+}
+
+/// The surface and time of the user's last local-model request.
+pub fn last_local_use() -> Option<(SidecarHolder, u64)> {
+    *LAST_LOCAL_USE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 pub fn clear_holder() {
@@ -1483,7 +1498,7 @@ fn wait_for_speed_test(want: Want) {
         return;
     }
     // A keep-warm load waits too, but doesn't hurry the test along.
-    let counted = !matches!(want, Want::Warm(_));
+    let counted = !unprompted(want);
     if counted {
         WAITING.fetch_add(1, Ordering::SeqCst);
     }
@@ -1633,7 +1648,19 @@ enum Want {
     Request,
     /// A keep-warm load started under this [`WARM_GEN`].
     Warm(u64),
+    /// The guarded reload beside a game (see `local_game_reload`), started
+    /// under this [`WARM_GEN`]: it loads [`CO_RUN_PICK`] and nothing else.
+    CoRun(u64),
 }
+
+/// A load nobody is waiting on: neither a request nor a step the user sees.
+fn unprompted(want: Want) -> bool {
+    matches!(want, Want::Warm(_) | Want::CoRun(_))
+}
+
+/// The model the reload beside a game loads, chosen by
+/// `local_game_reload::lightest_for`.
+static CO_RUN_PICK: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 /// [`ensure_global`] for one request: the [`Busy`] guard is taken while the
 /// slot is still locked, so the governor can't stop the sidecar between the
@@ -1711,6 +1738,7 @@ fn load(config_dir: &Path, want: Want) -> Result<Busy, String> {
                 retire(dead);
                 (again, sees)
             }
+            running if matches!(want, Want::CoRun(_)) => (co_run_plan(running.is_some()), false),
             running => swap_plan(config_dir, &paths.model, running, want),
         };
         // A step up waits for a quiet chat, so a reply never sits through a
@@ -2398,12 +2426,13 @@ static PENDING_STEP_UP: Mutex<Option<StepUp>> = Mutex::new(None);
 fn want_need(want: Want) -> super::local_scale::Need {
     match want {
         Want::Warm(_) => *WARM_NEED.lock().expect("warm need"),
+        Want::CoRun(_) => super::local_scale::Need::Normal,
         Want::Any | Want::Request => super::local_scale::current_need(),
     }
 }
 
 fn note_chat_request(want: Want) {
-    if !matches!(want, Want::Warm(_)) && want_need(want) != super::local_scale::Need::Background {
+    if !unprompted(want) && want_need(want) != super::local_scale::Need::Background {
         super::local_habit::note_request(unix_secs());
     }
 }
@@ -2413,6 +2442,7 @@ fn note_chat_request(want: Want) {
 fn want_kind(want: Want) -> Option<TaskKind> {
     match want {
         Want::Warm(_) => *WARM_KIND.lock().expect("warm kind"),
+        Want::CoRun(_) => None,
         Want::Any | Want::Request => super::local_task::current_kind(),
     }
 }
@@ -2435,7 +2465,7 @@ static LAST_IDLE_UNLOAD: Mutex<Option<(PathBuf, u64)>> = Mutex::new(None);
 
 /// The catalog chat models on disk: downloads in the models folders, plus
 /// added files that match a catalog chat model so Auto can score them.
-fn on_disk(config_dir: &Path) -> Vec<(&'static LocalModel, PathBuf)> {
+pub(super) fn on_disk(config_dir: &Path) -> Vec<(&'static LocalModel, PathBuf)> {
     let dirs: Vec<PathBuf> = [user_models_dir(), Some(config_dir.join("models"))]
         .into_iter()
         .flatten()
@@ -2649,12 +2679,12 @@ fn swap_plan(
         marks: &marks,
         chat: want_chat(want),
     };
-    if !matches!(want, Want::Warm(_)) {
+    if !unprompted(want) {
         let ask = super::local_swap::ask_outcome(&now)
             .map(|a| (a, super::local_swap::target_model(&now)));
         ASK_OUTCOME.with(|o| o.set(ask));
     }
-    let picture = !matches!(want, Want::Warm(_))
+    let picture = !unprompted(want)
         && want_need(want) != super::local_scale::Need::Background
         && super::local_vision::wants_picture();
     if picture {
@@ -2736,7 +2766,7 @@ pub fn take_ask_outcome() -> Option<(super::local_swap::AskOutcome, PathBuf)> {
 /// A request plans for its chat's tier; a keep-warm load for none.
 fn want_chat(want: Want) -> Option<super::local_scale::ChatTier> {
     match want {
-        Want::Warm(_) => None,
+        Want::Warm(_) | Want::CoRun(_) => None,
         Want::Any | Want::Request => super::local_scale::current_chat(),
     }
 }
@@ -3018,9 +3048,18 @@ pub fn tick_governor() {
         return;
     }
     let mut slot = global_slot().lock().expect("sidecar global");
-    if contended && slot.as_ref().is_some_and(Sidecar::on_gpu) {
+    // Unloading for a game takes everything the model holds, on the CPU as
+    // well as the GPU, and does not wait for requests in flight.
+    let game_pause = paused && super::local_scale::gaming_reason(local_gov::reason());
+    if slot
+        .as_ref()
+        .is_some_and(|s| (contended && s.on_gpu()) || game_pause)
+    {
         cut_for_game(&mut slot);
         local_gov::clear_restart();
+        if game_pause {
+            local_gov::post_notice(super::local_game_reload::UNLOAD_NOTICE);
+        }
         if !paused {
             reload_in_background();
         }
@@ -3059,7 +3098,7 @@ fn cut_for_game(slot: &mut Option<Sidecar>) {
     retire(side);
     health::log(
         "stop",
-        Some(&format!("a game wanted the GPU; cut {cut} running")),
+        Some(&format!("a game wanted the machine; cut {cut} running")),
     );
 }
 
@@ -3268,6 +3307,71 @@ pub fn tick_keep_warm(config_dir: &Path, needed: bool) {
     });
 }
 
+/// What the reload beside a game does: start [`CO_RUN_PICK`] on the CPU when
+/// nothing runs, keep what runs otherwise.
+fn co_run_plan(running: bool) -> Plan {
+    let pick = CO_RUN_PICK.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    match pick {
+        Some(model) if !running => Plan::Load {
+            model,
+            stand_in: Some(super::local_swap::StandIn::Gaming),
+        },
+        _ => Plan::Keep,
+    }
+}
+
+/// The models on disk the reload beside a game picks among.
+pub fn reload_candidates(config_dir: &Path) -> Vec<(&'static LocalModel, PathBuf)> {
+    on_disk(config_dir)
+}
+
+/// A model is running or loading.
+pub fn is_loaded_or_loading() -> bool {
+    STARTING.load(Ordering::SeqCst)
+        || WARMING.load(Ordering::SeqCst)
+        || global_slot()
+            .lock()
+            .expect("sidecar global")
+            .as_ref()
+            .is_some_and(Sidecar::alive)
+}
+
+/// Load `model` in the background beside a running game, once its loading is
+/// read as finished (see `local_game_reload`). It starts on the CPU like
+/// every game-time model, logs the start, and posts the notice when it is up.
+/// Returns false when another load is already under way.
+pub fn reload_beside_game(config_dir: &Path, model: PathBuf, mode: SidecarHolder) -> bool {
+    if WARMING.swap(true, Ordering::SeqCst) {
+        return false;
+    }
+    *CO_RUN_PICK.lock().unwrap_or_else(|e| e.into_inner()) = Some(model.clone());
+    let dir = config_dir.to_path_buf();
+    let generation = WARM_GEN.load(Ordering::SeqCst);
+    std::thread::spawn(move || {
+        if load(&dir, Want::CoRun(generation)).is_ok() {
+            let name = model
+                .file_name()
+                .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+            health::log_to(
+                &dir,
+                "game_reload",
+                Some(&format!(
+                    "{name}: the lightest {} model that fits beside the game",
+                    match mode {
+                        SidecarHolder::Chat => "chat",
+                        SidecarHolder::Code => "coding",
+                    }
+                )),
+                None,
+            );
+            let label = super::local_swap::catalog_for(&model).map_or(name, |m| m.name.to_string());
+            local_gov::post_notice(&super::local_game_reload::loaded_notice(mode, &label));
+        }
+        WARMING.store(false, Ordering::SeqCst);
+    });
+    true
+}
+
 /// Why [`load`] refuses `want` now, checked under the slot lock: a keep-warm
 /// load is out of date once a stop came since it started or Local AI is off;
 /// a request is refused once Local AI is off or a stop is pending.
@@ -3281,6 +3385,10 @@ fn refused(want: Want) -> Option<&'static str> {
             Some("the warm-up was cancelled")
         }
         Want::Warm(_) => None,
+        Want::CoRun(g) if off || g != WARM_GEN.load(Ordering::SeqCst) => {
+            Some("the reload beside the game was cancelled")
+        }
+        Want::CoRun(_) => None,
     }
 }
 
@@ -5634,6 +5742,70 @@ mod tests {
         drop(turn);
         CUT_AT_MS.store(0, Ordering::SeqCst);
         local_gov::reset_for_test();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_game_cuts_a_cpu_only_turn_too_and_posts_a_notice() {
+        let _one = SLOT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        stop_global();
+        local_gov::reset_for_test();
+        let mut side = idle_child_sidecar(600, unix_secs());
+        side.bare_cpu = true;
+        *global_slot().lock().unwrap() = Some(side);
+        let pid = global_pid().unwrap();
+        let turn = busy();
+        local_gov::apply(
+            grokhub_core::local_governor::Level::Unload,
+            "a game is running",
+        );
+        tick_governor();
+        assert_eq!(global_pid(), None, "the CPU server went too");
+        assert!(!running(pid));
+        assert_eq!(
+            local_gov::notice().as_deref(),
+            Some(super::super::local_game_reload::UNLOAD_NOTICE)
+        );
+        drop(turn);
+        CUT_AT_MS.store(0, Ordering::SeqCst);
+        local_gov::reset_for_test();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_cpu_server_stays_up_when_the_pause_is_not_for_a_game() {
+        let _one = SLOT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        stop_global();
+        local_gov::reset_for_test();
+        let mut side = idle_child_sidecar(600, unix_secs());
+        side.bare_cpu = true;
+        *global_slot().lock().unwrap() = Some(side);
+        let pid = global_pid().unwrap();
+        let turn = busy();
+        local_gov::apply(
+            grokhub_core::local_governor::Level::Unload,
+            "the battery is low",
+        );
+        tick_governor();
+        assert_eq!(global_pid(), Some(pid), "a request in flight is waited for");
+        assert_eq!(local_gov::notice(), None);
+        drop(turn);
+        stop_global();
+        local_gov::reset_for_test();
+    }
+
+    #[test]
+    fn the_reload_beside_a_game_loads_its_pick_on_the_cpu_only_when_nothing_runs() {
+        let pick = PathBuf::from("/home/user/models/pick.gguf");
+        *CO_RUN_PICK.lock().unwrap() = Some(pick.clone());
+        assert!(matches!(
+            co_run_plan(false),
+            Plan::Load { model, stand_in: Some(super::super::local_swap::StandIn::Gaming) }
+                if model == pick
+        ));
+        assert!(matches!(co_run_plan(true), Plan::Keep));
+        *CO_RUN_PICK.lock().unwrap() = None;
+        assert!(matches!(co_run_plan(false), Plan::Keep));
     }
 
     #[cfg(unix)]

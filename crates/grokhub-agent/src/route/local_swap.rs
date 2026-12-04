@@ -162,7 +162,7 @@ impl Drop for NonCodingOnlyGuard {
 
 /// True when this catalog row may run under the given `only_coding` flag
 /// (and the process-wide `NON_CODING_ONLY` latch when `only_coding` is false).
-fn coding_ok_for(m: &LocalModel, only_coding: bool) -> bool {
+pub(super) fn coding_ok_for(m: &LocalModel, only_coding: bool) -> bool {
     let is_coding = local_setup::use_case(m.id) == local_setup::UseCase::Coding;
     if only_coding {
         is_coding

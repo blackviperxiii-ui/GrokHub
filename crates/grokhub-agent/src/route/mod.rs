@@ -46,6 +46,7 @@ pub mod local_effort;
 pub mod local_ladder;
 pub mod local_fit;
 pub mod local_flags;
+pub mod local_game_reload;
 pub mod local_gov;
 pub mod local_habit;
 pub mod local_harmony;

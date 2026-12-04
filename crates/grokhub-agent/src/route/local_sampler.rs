@@ -11,15 +11,34 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use grokhub_core::local_governor::{self as g, Governor, Level, Memory, Rules, Signals, Want};
 use grokhub_core::local_profile::Thermal;
 
+use super::local_game_reload::{self as reload, Decision, Facts, Hold, Phase, Sample, Tracker};
 use super::{local, local_autoconfig, local_gov, local_scale, local_sidecar, local_spec};
 
 /// Slow signals (power, heat, memory, the app lists) are read every this many samples.
 pub const SLOW_EVERY: u32 = 5;
+
+/// Reads how busy the GPU is with other apps' work (a percent), where this
+/// PC can tell. Set once by a shell that has a reader.
+type GpuProbe = Arc<dyn Fn() -> Option<u8> + Send + Sync>;
+
+static GPU_PROBE: Mutex<Option<GpuProbe>> = Mutex::new(None);
+
+/// A shell's GPU busy reader, read while a game runs to tell when it has
+/// finished loading.
+pub fn set_gpu_probe(probe: GpuProbe) {
+    *GPU_PROBE.lock().unwrap_or_else(|e| e.into_inner()) = Some(probe);
+}
+
+fn gpu_pct() -> Option<u8> {
+    let probe = GPU_PROBE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    probe.and_then(|p| p())
+}
 
 /// The governor and its rules, between samples.
 #[derive(Default)]
@@ -27,6 +46,20 @@ pub struct Sampler {
     gov: Governor,
     rules: Rules,
     tick: u32,
+    game: GameRun,
+}
+
+/// One game's course for the guarded reload.
+#[derive(Default)]
+struct GameRun {
+    tracker: Tracker,
+    phase: Option<Phase>,
+    /// A light model was started beside this game: the governor holds at
+    /// Throttle instead of Unload until the game ends.
+    co_run: bool,
+    /// One reload per game; a failed start is not retried every sample.
+    attempted: bool,
+    last_hold: Option<Hold>,
 }
 
 impl Sampler {
@@ -42,7 +75,7 @@ impl Sampler {
     /// The level these signals call for now, applied when it changes. A
     /// known game steps down at its first sample.
     pub fn observe(&mut self, s: &Signals, now_ms: u64) -> Option<Want> {
-        let want = g::target(s, &self.rules);
+        let want = g::target(s, &self.rules).map(|w| self.beside_game(w));
         if let Some(level) = self.gov.observe_want(want, now_ms) {
             local_gov::apply(level, want.map_or("normal use", |w| w.reason));
         } else if let Some(w) = want {
@@ -55,6 +88,19 @@ impl Sampler {
         want
     }
 
+    /// While a light model runs beside the game the governor holds at
+    /// Throttle: the same reason, so launches stay on the CPU.
+    fn beside_game(&self, w: Want) -> Want {
+        if self.game.co_run && w.level == Level::Unload && g::game_reason(w.reason) {
+            Want {
+                level: Level::Throttle,
+                reason: w.reason,
+            }
+        } else {
+            w
+        }
+    }
+
     /// Local AI is off or not installed: forget any pause so switching on
     /// starts normally, and keep the idle rule running (a speed test can
     /// load the model while the switch is off).
@@ -63,6 +109,7 @@ impl Sampler {
             self.gov = Governor::new();
             local_gov::apply(Level::Normal, "normal use");
         }
+        self.game = GameRun::default();
         local_sidecar::tick_idle_unload();
     }
 
@@ -94,12 +141,83 @@ impl Sampler {
         if let Some(room) = room {
             local_scale::set_room(room, now);
         }
+        self.tick_game_reload(config_dir, s, room, slow, now);
         local_sidecar::tick_scale(config_dir);
         local_sidecar::tick_keep_warm(config_dir, local::warm_wanted());
         local_sidecar::tick_idle_unload();
         if slow {
             local_sidecar::tick_prewarm(config_dir);
             local_spec::tick_auto_test(config_dir, &quiet(s, want.is_none()));
+        }
+    }
+}
+
+impl Sampler {
+    /// The guarded reload: read how the game's loading is going from the slow
+    /// readings, and once it has settled, bring back the lightest model for
+    /// what the user last did (see `local_game_reload`).
+    fn tick_game_reload(
+        &mut self,
+        config_dir: &Path,
+        s: &Signals,
+        room: Option<local_scale::Room>,
+        slow: bool,
+        now: u64,
+    ) {
+        if s.game != Some(true) {
+            if self.game.phase.is_some() {
+                self.game = GameRun::default();
+            }
+            return;
+        }
+        if !slow {
+            return;
+        }
+        let phase = self.game.tracker.observe(Sample {
+            at_ms: now,
+            game: true,
+            free_vram_mb: room.and_then(|r| r.free_vram_mb),
+            free_ram_mb: room.map(|r| r.free_ram_mb),
+            gpu_pct: gpu_pct(),
+        });
+        self.game.phase = Some(phase);
+        if self.game.co_run || self.game.attempted {
+            return;
+        }
+        let on_disk = local_sidecar::reload_candidates(config_dir);
+        let decision = reload::decide(&Facts {
+            enabled: self.rules.pause_for_games && self.rules.unload_for_games,
+            phase,
+            now_ms: now,
+            last_use: local_sidecar::last_local_use(),
+            loaded: local_sidecar::is_loaded_or_loading(),
+            room,
+            on_disk: &on_disk,
+        });
+        match decision {
+            Decision::Load { model, mode } => {
+                self.game.attempted = true;
+                self.game.co_run = true;
+                self.gov.force(Level::Throttle, now);
+                local_gov::apply(Level::Throttle, local_gov::reason());
+                if !local_sidecar::reload_beside_game(config_dir, model, mode) {
+                    self.game.co_run = false;
+                    self.game.attempted = false;
+                    self.gov.force(Level::Unload, now);
+                    local_gov::apply(Level::Unload, local_gov::reason());
+                }
+            }
+            Decision::Hold(hold) => {
+                if self.game.last_hold != Some(hold) {
+                    self.game.last_hold = Some(hold);
+                    crate::route::local_health::log_to(
+                        config_dir,
+                        "game_reload_held",
+                        Some(hold.words()),
+                        None,
+                    );
+                }
+            }
         }
     }
 }
