@@ -63,6 +63,7 @@ pub(super) fn execute_tool_batch(
     // written before the model saw any of their answers.
     let mut denied_in_reply: Option<String> = None;
     let batched_tools_on = tools::batch::settings(config_dir).enabled;
+    let chat_only_turn = input.depth == 0 && turn_is_chat_only(input.conversation_id, user_text);
     // A lookup typed into the shell runs as its own tool from here on;
     // the history above keeps the call as the model wrote it.
     let calls: Vec<FunctionCall> = raw_calls
@@ -123,7 +124,7 @@ pub(super) fn execute_tool_batch(
                 continue;
             }
         }
-        if batched_tools_on {
+        if batched_tools_on && !chat_only_turn {
             let run_len = tools::batch::batch_run_len(&calls, call_i);
             if run_len > 1 {
                 match run_readonly_tool_batch(
@@ -162,44 +163,46 @@ pub(super) fn execute_tool_batch(
                 }
             }
         }
-        if let Some(output) = replay_result(input.conversation_id, call) {
-            let id = tool_id(call);
-            let refused = output.failed;
-            emit_tool(on_event, &id, call, "in_progress", &call.arguments, None);
-            emit_tool(
-                on_event,
-                &id,
-                call,
-                if refused { "failed" } else { "completed" },
-                &output.text,
-                output.image_data_url.clone(),
-            );
-            if !refused {
-                skill_track.note_call(call);
-            }
-            if !refused && is_image_tool(&call.name) && output_produced_image(&output) {
-                state.image_produced_in_turn = true;
-            }
-            let stop = turn_should_stop(user_text, call, &output, &mut state.empty_searches);
-            if refused {
-                push_refusal(history, input.conversation_id, call, output);
-            } else {
-                push_output(history, input.conversation_id, call, output);
-            }
-            if let Some(reason) = stop {
-                call_i += 1;
-                abandon_calls(
-                    &calls,
-                    call_i,
-                    reason,
-                    history,
-                    input.conversation_id,
+        if !chat_only_turn {
+            if let Some(output) = replay_result(input.conversation_id, call) {
+                let id = tool_id(call);
+                let refused = output.failed;
+                emit_tool(on_event, &id, call, "in_progress", &call.arguments, None);
+                emit_tool(
                     on_event,
+                    &id,
+                    call,
+                    if refused { "failed" } else { "completed" },
+                    &output.text,
+                    output.image_data_url.clone(),
                 );
-                return BatchStepResult::Stop(StopReason::EndTurn);
+                if !refused {
+                    skill_track.note_call(call);
+                }
+                if !refused && is_image_tool(&call.name) && output_produced_image(&output) {
+                    state.image_produced_in_turn = true;
+                }
+                let stop = turn_should_stop(user_text, call, &output, &mut state.empty_searches);
+                if refused {
+                    push_refusal(history, input.conversation_id, call, output);
+                } else {
+                    push_output(history, input.conversation_id, call, output);
+                }
+                if let Some(reason) = stop {
+                    call_i += 1;
+                    abandon_calls(
+                        &calls,
+                        call_i,
+                        reason,
+                        history,
+                        input.conversation_id,
+                        on_event,
+                    );
+                    return BatchStepResult::Stop(StopReason::EndTurn);
+                }
+                call_i += 1;
+                continue;
             }
-            call_i += 1;
-            continue;
         }
         if let Some(outcome) = check_pre_gate_policy(
             input,

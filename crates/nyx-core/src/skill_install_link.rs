@@ -159,9 +159,11 @@ pub fn resolve_skill_install_identifier(
         }
         "skills-sh" | "skills.sh" | "skillssh" => {
             let path = rest.trim().trim_matches('/');
-            if path.split('/').count() < 3 {
-                return Err("skills-sh identifier must be skills-sh/<owner>/<repo>/<skill>".into());
-            }
+            validate_hub_path(
+                path,
+                3,
+                "skills-sh identifier must be skills-sh/<owner>/<repo>/<skill>",
+            )?;
             let leaf = path.rsplit('/').next().unwrap_or(path);
             Ok(SkillInstallTarget::Hub(HubHit {
                 source: HubSource::SkillsSh,
@@ -172,9 +174,7 @@ pub fn resolve_skill_install_identifier(
         }
         "github" => {
             let path = rest.trim().trim_matches('/');
-            if path.split('/').count() < 2 {
-                return Err("github identifier must be github/<owner>/<repo>[/path]".into());
-            }
+            validate_hub_path(path, 2, "github identifier must be github/<owner>/<repo>[/path]")?;
             let leaf = path.rsplit('/').next().unwrap_or(path);
             Ok(SkillInstallTarget::Hub(HubHit {
                 source: HubSource::GitHub,
@@ -203,6 +203,22 @@ pub fn resolve_skill_install_identifier(
             "Unknown install source `{other}`. Use clawhub/, skills-sh/, github/, library/, or bundle/."
         )),
     }
+}
+
+fn validate_hub_path(path: &str, min_segments: usize, usage: &str) -> Result<(), String> {
+    if path.contains(['\\', '?', '#'])
+        || path
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return Err(
+            "identifier path must not contain traversal, backslash, query, or fragment".into(),
+        );
+    }
+    if path.split('/').count() < min_segments {
+        return Err(usage.into());
+    }
+    Ok(())
 }
 
 fn split_qualified(id: &str) -> Result<(String, String), String> {
@@ -400,6 +416,35 @@ mod tests {
                 assert_eq!(h.id, "acme/skills/review");
             }
             other => panic!("expected hub, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_traversal_backslash_query_and_fragment_in_github_and_skills_sh() {
+        let root = Path::new("/tmp/unused-config");
+        for bad in [
+            "github/acme/.",
+            "github/acme/..",
+            "github/acme/../evil",
+            "github/acme/./review",
+            "github/acme//review",
+            "github/acme\\evil",
+            "github/acme/repo\\..\\evil",
+            "github/acme/repo?tab=1",
+            "github/acme/repo#section",
+            "skills-sh/acme/repo/.",
+            "skills-sh/acme/repo/..",
+            "skills-sh/../repo/skill",
+            "skills-sh/acme/./skill",
+            "skills-sh/acme//skill",
+            "skills-sh/acme/repo\\skill",
+            "skills-sh/acme/repo/skill?v=1",
+            "skills-sh/acme/repo/skill#top",
+        ] {
+            assert!(
+                resolve_skill_install_identifier(root, bad).is_err(),
+                "expected error for {bad}"
+            );
         }
     }
 }

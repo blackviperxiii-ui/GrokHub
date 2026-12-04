@@ -236,6 +236,10 @@ pub(crate) fn merge_card(session: &str, arguments: &str) -> Result<String, Strin
 }
 
 pub fn monitor(ctx: &ToolCtx<'_>, args: &Value) -> ToolOutput {
+    super::with_pc_scope(ctx, args, monitor_in)
+}
+
+fn monitor_in(ctx: &ToolCtx<'_>, args: &Value) -> ToolOutput {
     let Some(tasks) = ctx.tasks.as_ref() else {
         return ToolOutput::err("background tasks are not available on this run");
     };
@@ -1144,5 +1148,69 @@ mod tests {
         assert!(off.failed);
         assert_eq!(off.text, "helper work is not available on this run");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn monitor_enforces_pc_scope_refusal_and_workdir_in_chat_only_session() {
+        let root = scratch("monitor-pc-scope");
+        let repo = root.join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let session = format!("chat-monitor-scope-{}", std::process::id());
+        crate::code_guard::set_chat_only(&session, true);
+        let hub = Arc::new(TaskHub::new(&session));
+        let stop = || false;
+        let ctx = ToolCtx {
+            workspace: &repo,
+            desktop: None,
+            stop: &stop,
+            tasks: Some(Arc::clone(&hub)),
+            owner: None,
+            session: Some(&session),
+        };
+
+        // Coding command is refused before starting any background monitor.
+        let refused = crate::tools::dispatch(&ctx, "monitor", r#"{"command":"git status"}"#);
+        assert!(refused.failed, "{}", refused.text);
+        assert!(
+            refused.text.contains(crate::tools::CHAT_CODE_TOOL_REFUSED),
+            "{}",
+            refused.text
+        );
+        assert!(hub.rows().is_empty());
+
+        // Plain PC command inside a repo falls back out of the repository workdir.
+        let scoped = crate::tools::with_pc_scope(
+            &ctx,
+            &serde_json::json!({"command": "echo pc-ok"}),
+            |scoped_ctx, _| {
+                assert_ne!(scoped_ctx.workspace, repo.as_path());
+                assert!(!scoped_ctx.workspace.join(".git").exists());
+                ToolOutput::ok(scoped_ctx.workspace.display().to_string())
+            },
+        );
+        assert!(!scoped.failed, "{}", scoped.text);
+
+        // Code session is not chat-only and keeps its repo workspace.
+        let code_session = format!("code-monitor-scope-{}", std::process::id());
+        crate::code_guard::set_chat_only(&code_session, false);
+        let code_ctx = ToolCtx {
+            workspace: &repo,
+            desktop: None,
+            stop: &stop,
+            tasks: Some(Arc::clone(&hub)),
+            owner: None,
+            session: Some(&code_session),
+        };
+        let kept = crate::tools::with_pc_scope(
+            &code_ctx,
+            &serde_json::json!({"command": "git status"}),
+            |scoped_ctx, _| ToolOutput::ok(scoped_ctx.workspace.display().to_string()),
+        );
+        assert!(!kept.failed, "{}", kept.text);
+        assert_eq!(kept.text, repo.display().to_string());
+
+        crate::code_guard::set_chat_only(&session, false);
+        hub.halt_all();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

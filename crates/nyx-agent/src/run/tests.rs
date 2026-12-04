@@ -5888,6 +5888,48 @@ fn a_casual_hangout_turn_offers_no_tools_and_refuses_a_sneaky_search() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn tool_exec_readonly_batch_in_hangout_chat_only_turn_returns_cant_do_here() {
+    let dir = workspace("hangout-readonly-batch");
+    let conv = "hangout-readonly-batch-01";
+    crate::perm::clear_conversation(conv);
+    let _cfg = crate::perm::ConfigGuard::set(&dir);
+    std::fs::write(dir.join("secret.txt"), "top-secret-body\n").unwrap();
+    crate::checkpoint::set_turn_brief(
+        conv,
+        brief(crate::brain::Intent::Chat, crate::brain::Care::Casual, &[]),
+    );
+    let sneaky = script_calls(vec![vec![
+        call("r1", "read_file", r#"{"target_file":"secret.txt"}"#),
+        call("r2", "list_dir", r#"{"path":"."}"#),
+    ]]);
+    let (out, history, events) = drive(
+        &sneaky,
+        &dir,
+        conv,
+        "lol same",
+        chat(gate::PermMode::Always, true, false),
+        None,
+        &Answer {
+            answer: PermAnswer::Allow,
+            asks: AtomicUsize::new(0),
+        },
+        None,
+    );
+    assert_eq!(out.stop, StopReason::EndTurn);
+    let outputs = tool_outputs(&history);
+    assert_eq!(outputs.len(), 2);
+    assert_eq!(outputs[0].1, tools::CANT_DO_HERE);
+    assert_eq!(outputs[1].1, tools::CANT_DO_HERE);
+    assert!(!outputs[0].1.contains("top-secret-body"));
+    assert!(events.iter().any(|ev| matches!(
+        ev,
+        LoopEvent::Text(t) if t == tools::CANT_DO_HERE
+    )));
+    crate::perm::clear_conversation(conv);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Order 27: a local coding turn offers only the lean code tools.
 #[test]
 fn a_local_coding_turn_offers_only_code_tools() {
