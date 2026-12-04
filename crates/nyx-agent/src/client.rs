@@ -1406,28 +1406,33 @@ impl XaiClient {
                 let parsed = read_error_parts(resp);
                 let mut status_for_map = status;
                 let mut message = parsed.message;
-                if status == 402
-                    && self.auth_kind == AuthKind::OAuth
-                    && parsed
+                if status == 429
+                    && (parsed
                         .code
                         .as_deref()
-                        .is_some_and(crate::credit_guard::is_spending_limit_code)
+                        .is_some_and(|c| crate::credit_guard::credit_exhausted(429, c).is_some())
+                        || crate::credit_guard::credit_exhausted(429, &message).is_some())
                 {
+                    status_for_map = 402;
+                }
+                let is_spending_limit = parsed
+                    .code
+                    .as_deref()
+                    .is_some_and(crate::credit_guard::is_spending_limit_code)
+                    || message.to_ascii_lowercase().contains("spending limit");
+                if status_for_map == 402 && self.auth_kind == AuthKind::OAuth && is_spending_limit {
+                    let code = parsed
+                        .code
+                        .as_deref()
+                        .unwrap_or(crate::credit_guard::SPENDING_LIMIT_CODE);
                     message = crate::credit_guard::friendly_credit_notice(
                         &crate::credit_guard::CreditProvider::Xai,
-                        parsed.code.as_deref(),
+                        Some(code),
                         true,
                         None,
                         None,
                         false,
                     );
-                } else if status == 429
-                    && parsed
-                        .code
-                        .as_deref()
-                        .is_some_and(|c| crate::credit_guard::credit_exhausted(429, c).is_some())
-                {
-                    status_for_map = 402;
                 }
                 if self.auth_kind == AuthKind::OAuth
                     && crate::plan_room::plan_refusal(status_for_map, &message)
@@ -3436,5 +3441,52 @@ mod tests {
         );
         assert_eq!(calls, 0);
         assert_eq!(out.unwrap_err(), ClientError::IdleTimeout);
+    }
+
+    #[test]
+    fn oauth_429_wke_spending_limit_maps_to_payment_required_and_survives_sanitize() {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!(
+            "http://127.0.0.1:{}/v1/responses",
+            listener.local_addr().unwrap().port()
+        );
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = crate::route::local_sidecar::fake_server::read_http_request(&mut stream);
+                let body = r#"{"code":429,"error":"You ran out of credits. [WKE=personal-team-blocked:spending-limit]"}"#;
+                let resp = format!(
+                    "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        let client = XaiClient::new("oauth-tok", AuthKind::OAuth, Duration::from_secs(5))
+            .with_loopback_url(&url)
+            .unwrap();
+        let err = ModelClient::stream(
+            &client,
+            &grok_req("grok-4.3", None),
+            &CancelToken::new(),
+            &mut |_| {},
+        )
+        .unwrap_err();
+        match &err {
+            ClientError::PaymentRequired {
+                status: 402,
+                message,
+            } => {
+                assert!(message.contains("$0 spending limit"), "{message}");
+                assert!(!message.contains("[WKE="), "{message}");
+            }
+            other => panic!("expected PaymentRequired(402), got {other:?}"),
+        }
+        let sanitized = crate::credit_guard::sanitize_chat_error(&err.to_string());
+        assert!(sanitized.contains("$0 spending limit"), "{sanitized}");
+        assert!(
+            !sanitized.contains("Your Grok account is out of credits."),
+            "{sanitized}"
+        );
     }
 }

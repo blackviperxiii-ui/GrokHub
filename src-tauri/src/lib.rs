@@ -735,6 +735,10 @@ fn set_grok_cli_proxy(state: State<'_, ShellState>, on: bool) -> Result<Settings
     };
     settings::save(&state.config_dir, &next)?;
     nyx_agent::providers::grok_cli_proxy::set_enabled(on);
+    if on {
+        nyx_agent::providers::grok_cli_proxy::clear_pause();
+        nyx_agent::credit_guard::clear_credit_cooldown("xai:oauth");
+    }
     *state.settings.lock().unwrap_or_else(|e| e.into_inner()) = next.clone();
     Ok(view(&next))
 }

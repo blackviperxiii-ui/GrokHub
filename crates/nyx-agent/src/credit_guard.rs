@@ -55,6 +55,27 @@ pub fn is_spending_limit_code(code: &str) -> bool {
     low == SPENDING_LIMIT_CODE || low.contains("spending-limit") || low.contains("spending_limit")
 }
 
+fn split_wke(text: &str) -> (Option<String>, String) {
+    let Some(start) = text.find("[WKE=") else {
+        return (None, text.trim().to_string());
+    };
+    let rest = &text[start + "[WKE=".len()..];
+    let Some(end) = rest.find(']') else {
+        return (None, text.trim().to_string());
+    };
+    let code = rest[..end].trim();
+    let code = (!code.is_empty()).then(|| code.to_string());
+    let before = text[..start].trim();
+    let after = rest[end + 1..].trim();
+    let cleaned = match (before.is_empty(), after.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => before.to_string(),
+        (true, false) => after.to_string(),
+        (false, false) => format!("{before} {after}"),
+    };
+    (code, cleaned)
+}
+
 /// Parse flat (`{"code","error":"<string>"}`), nested (`{"error":{"code","message"}}`),
 /// or plain HTTP error bodies into `(code, clean_message)` with all secrets redacted and
 /// never returning raw `{` JSON syntax.
@@ -79,7 +100,7 @@ pub fn parse_error_body(raw: &str) -> ParsedApiError {
             .filter(|s| !s.is_empty())
             .map(str::to_string);
 
-        let message = val
+        let raw_message = val
             .pointer("/error/message")
             .and_then(Value::as_str)
             .or_else(|| val.get("error").and_then(Value::as_str))
@@ -87,11 +108,15 @@ pub fn parse_error_body(raw: &str) -> ParsedApiError {
             .or_else(|| val.get("detail").and_then(Value::as_str))
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| {
-                code.clone()
-                    .unwrap_or_else(|| "The provider returned an error.".to_string())
-            });
+            .unwrap_or_default();
+        let (wke_code, clean_message) = split_wke(raw_message);
+        let code = code.or(wke_code);
+        let message = if clean_message.is_empty() {
+            code.clone()
+                .unwrap_or_else(|| "The provider returned an error.".to_string())
+        } else {
+            clean_message
+        };
 
         return ParsedApiError {
             code,
@@ -106,9 +131,10 @@ pub fn parse_error_body(raw: &str) -> ParsedApiError {
         };
     }
 
+    let (wke_code, clean_message) = split_wke(json_slice);
     ParsedApiError {
-        code: None,
-        message: strip_braces_fallback(json_slice),
+        code: wke_code,
+        message: strip_braces_fallback(&clean_message),
     }
 }
 
@@ -298,6 +324,15 @@ pub fn friendly_credit_notice(
     out
 }
 
+fn is_already_friendly_credit_notice(text: &str) -> bool {
+    if text.contains('{') || text.contains("[WKE=") {
+        return false;
+    }
+    text.starts_with("Your Grok subscription doesn't cover")
+        || text.starts_with("Answered with ")
+        || (text.starts_with("Your ") && text.contains(" account is out of credits."))
+}
+
 /// Last-line sanitizer ensuring no raw JSON or `HTTP <n>: {...}` ever reaches chat UI.
 pub fn sanitize_chat_error(raw: &str) -> String {
     let redacted = nyx_core::redact_secrets(raw);
@@ -306,6 +341,9 @@ pub fn sanitize_chat_error(raw: &str) -> String {
         return "Something went wrong. Try again or check Settings.".to_string();
     }
     let after_http = strip_http_prefix(trimmed);
+    if is_already_friendly_credit_notice(after_http) {
+        return after_http.to_string();
+    }
     let looks_like_http_or_json = trimmed.starts_with('{')
         || after_http != trimmed
         || trimmed.contains("{\"")
@@ -324,14 +362,12 @@ pub fn sanitize_chat_error(raw: &str) -> String {
     if let Some(provider) = credit_exhausted(status, trimmed) {
         let is_limit = parsed.code.as_deref().is_some_and(is_spending_limit_code)
             || trimmed.to_ascii_lowercase().contains("spending limit");
-        return friendly_credit_notice(
-            &provider,
-            parsed.code.as_deref(),
-            is_limit,
-            None,
-            None,
-            false,
-        );
+        let code = parsed.code.as_deref().or(if is_limit {
+            Some(SPENDING_LIMIT_CODE)
+        } else {
+            None
+        });
+        return friendly_credit_notice(&provider, code, is_limit, None, None, false);
     }
     parsed.message
 }
@@ -496,5 +532,52 @@ mod tests {
         assert!(prefixed.contains("$0 spending limit"));
         let unknown_json = sanitize_chat_error(r#"upstream failed: {"detail":"bad"}"#);
         assert!(!unknown_json.contains('{'));
+    }
+
+    #[test]
+    fn sanitize_chat_error_preserves_oauth_spending_limit_notice_from_client_display() {
+        let notice = friendly_credit_notice(
+            &CreditProvider::Xai,
+            Some(SPENDING_LIMIT_CODE),
+            true,
+            Some("Personal"),
+            None,
+            false,
+        );
+        let display = crate::client::ClientError::PaymentRequired {
+            status: 402,
+            message: notice,
+        }
+        .to_string();
+        let out = sanitize_chat_error(&display);
+        assert!(!out.starts_with("HTTP 402:"), "{out}");
+        assert!(
+            out.contains("Your Grok subscription doesn't cover"),
+            "{out}"
+        );
+        assert!(out.contains("(Personal)"), "{out}");
+        assert!(out.contains("$0 spending limit"), "{out}");
+        assert!(
+            !out.contains("Your Grok account is out of credits."),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn parse_and_sanitize_extract_wke_spending_limit_code() {
+        let raw = r#"HTTP 429: {"code":429,"error":"You ran out of credits. [WKE=personal-team-blocked:spending-limit]"}"#;
+        let parsed = parse_error_body(raw);
+        assert_eq!(
+            parsed.code.as_deref(),
+            Some("personal-team-blocked:spending-limit")
+        );
+        assert!(!parsed.message.contains("[WKE="), "{}", parsed.message);
+
+        let sanitized = sanitize_chat_error(raw);
+        assert!(sanitized.contains("$0 spending limit"), "{sanitized}");
+        assert!(
+            !sanitized.contains("Your Grok account is out of credits."),
+            "{sanitized}"
+        );
     }
 }
