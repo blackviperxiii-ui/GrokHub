@@ -1,0 +1,3 @@
+- Chat's shell now runs python, node, npx, uvx, pip, docker and editors, and can read inside repositories; it refuses only commands that would change a git repository (commit, push, reset and other git or gh writes).
+- Chat's instructions now say runtimes and repository reads are fine and only git writes and code editing belong in a Code session.
+- Added a design note for Chat file tools on every surface and agent repair tools (docs/design/chat-tool-scope).
