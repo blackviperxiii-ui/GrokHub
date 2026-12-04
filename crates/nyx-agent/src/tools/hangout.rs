@@ -245,7 +245,7 @@ mod tests {
 
     #[test]
     fn the_rules_brief_of_a_pc_or_connector_ask_keeps_its_tools_even_mid_banter() {
-        let recent = vec!["lol".to_string(), "haha same".to_string()];
+        let recent = ["lol".to_string(), "haha same".to_string()];
         for ask in ["my PC is acting weird", "hook up Spotify"] {
             for history in [&[][..], &recent[..]] {
                 let read = crate::brain::rules(&crate::brain::BriefInput {
