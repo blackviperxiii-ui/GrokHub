@@ -1,0 +1,382 @@
+use super::*;
+
+fn turn<'a>(class: &'a str, text: &'a str) -> Turn<'a> {
+    Turn {
+        class,
+        text,
+        ..Turn::default()
+    }
+}
+
+fn room(cpu: Option<u8>, free_ram_mb: u64, on_battery: bool) -> Room {
+    Room {
+        free_vram_mb: None,
+        free_ram_mb,
+        cpu_busy_pct: cpu,
+        on_battery,
+        unified: false,
+    }
+}
+
+fn load(room: Room) -> Load {
+    Load {
+        room: Some(room),
+        ..Load::default()
+    }
+}
+
+#[test]
+fn rules_sort_turns_into_the_six_classes_without_a_model() {
+    let cases: &[(&str, &str, TaskClass, bool)] = &[
+        ("chat:default", "hey", TaskClass::Casual, false),
+        ("chat:default", "Thanks!", TaskClass::Casual, false),
+        ("chat:default", "good morning, how are you", TaskClass::Casual, false),
+        ("chat:default", "my cat is sick today", TaskClass::Casual, false),
+        ("chat:default", "what is the capital of France?", TaskClass::QuickQa, false),
+        ("chat:quick", "convert 5 miles to km", TaskClass::QuickQa, false),
+        (
+            "chat:default",
+            "Please summarize this article about the new tax rules for me",
+            TaskClass::Summarize,
+            false,
+        ),
+        (
+            "chat:default",
+            "rewrite this email so it sounds politer",
+            TaskClass::Summarize,
+            false,
+        ),
+        ("code:multi-file", "add a retry to the uploader", TaskClass::Coding, false),
+        (
+            "chat:default",
+            "why is this failing?\n```rust\nfn main() { let x: i32 = \"a\"; }\n```",
+            TaskClass::Coding,
+            false,
+        ),
+        ("desktop:click", "open the settings window", TaskClass::Agentic, false),
+        ("plan", "plan the launch", TaskClass::HardReasoning, false),
+        (
+            "chat:default",
+            "prove that the sum of two even numbers is even",
+            TaskClass::HardReasoning,
+            false,
+        ),
+    ];
+    for (class, text, want, ambiguous) in cases {
+        assert_eq!(
+            classify(&turn(class, text)),
+            Classified {
+                class: *want,
+                ambiguous: *ambiguous
+            },
+            "{class} / {text}"
+        );
+    }
+}
+
+#[test]
+fn a_session_a_picture_and_a_long_context_change_the_class() {
+    let coding = Turn {
+        coding: true,
+        ..turn("chat:default", "hello there")
+    };
+    assert_eq!(classify(&coding).class, TaskClass::Coding);
+    let long = Turn {
+        ctx_tokens: 9_000,
+        ..turn("chat:default", "ok")
+    };
+    assert_eq!(classify(&long).class, TaskClass::HardReasoning);
+    let picture = Turn {
+        picture: true,
+        ..turn("chat:default", "what is this")
+    };
+    assert_eq!(
+        classify(&picture),
+        Classified {
+            class: TaskClass::General,
+            ambiguous: true
+        }
+    );
+}
+
+#[test]
+fn a_long_message_without_cues_is_general_and_ambiguous() {
+    let text = "I have been going back and forth about whether to move to a new city next year, \
+                because the job there is better but my friends are here";
+    assert_eq!(
+        classify(&turn("chat:default", text)),
+        Classified {
+            class: TaskClass::General,
+            ambiguous: true
+        }
+    );
+    let mid = "can you help me pick between the red one and the blue one for my room please";
+    assert_eq!(
+        classify(&turn("chat:default", mid)),
+        Classified {
+            class: TaskClass::General,
+            ambiguous: false
+        }
+    );
+}
+
+#[test]
+fn pressure_reads_cpu_memory_battery_and_the_governor() {
+    let cases: &[(Load, Pressure, &str)] = &[
+        (load(room(Some(10), 16_000, false)), Pressure::Idle, "free and plugged in"),
+        (load(room(Some(35), 16_000, false)), Pressure::Idle, "35% is still free"),
+        (load(room(Some(36), 16_000, false)), Pressure::Normal, "just over free"),
+        (load(room(Some(59), 16_000, false)), Pressure::Normal, "just under busy"),
+        (load(room(Some(60), 16_000, false)), Pressure::Busy, "a build running"),
+        (load(room(Some(89), 16_000, false)), Pressure::Busy, "just under starved"),
+        (load(room(Some(90), 16_000, false)), Pressure::Starved, "pinned CPU"),
+        (load(room(Some(10), 16_000, true)), Pressure::Busy, "on battery"),
+        (load(room(Some(10), 7_000, false)), Pressure::Busy, "7000 MB free, 5600 usable"),
+        (load(room(Some(10), 3_500, false)), Pressure::Starved, "3500 MB free, 2800 usable"),
+        (load(room(None, 16_000, false)), Pressure::Normal, "no CPU reading"),
+        (
+            Load {
+                room: Some(room(Some(10), 16_000, false)),
+                gaming: true,
+                ..Load::default()
+            },
+            Pressure::Starved,
+            "a game",
+        ),
+        (
+            Load {
+                room: Some(room(Some(10), 16_000, false)),
+                saving: true,
+                ..Load::default()
+            },
+            Pressure::Busy,
+            "the governor throttles",
+        ),
+        (Load::default(), Pressure::Normal, "no reading at all"),
+    ];
+    for (l, want, why) in cases {
+        assert_eq!(pressure(l), *want, "{why}");
+    }
+}
+
+#[test]
+fn the_models_own_cpu_does_not_make_the_machine_busy() {
+    let l = Load {
+        room: Some(room(Some(95), 16_000, false)),
+        own_cpu: true,
+        ..Load::default()
+    };
+    assert_eq!(pressure(&l), Pressure::Normal);
+    let starved_ram = Load {
+        room: Some(room(Some(95), 2_000, false)),
+        own_cpu: true,
+        ..Load::default()
+    };
+    assert_eq!(
+        pressure(&starved_ram),
+        Pressure::Starved,
+        "memory still counts"
+    );
+}
+
+#[test]
+fn the_class_by_pressure_matrix_holds_literal_tiers() {
+    use Pressure::{Busy, Idle, Normal, Starved};
+    use Tier::{Heavy, Light, Standard};
+    let matrix: &[(TaskClass, [Tier; 4])] = &[
+        (TaskClass::Casual, [Light, Light, Light, Light]),
+        (TaskClass::QuickQa, [Light, Light, Light, Light]),
+        (TaskClass::Summarize, [Standard, Standard, Light, Light]),
+        (TaskClass::General, [Standard, Standard, Light, Light]),
+        (TaskClass::Coding, [Heavy, Standard, Standard, Light]),
+        (TaskClass::Agentic, [Heavy, Standard, Standard, Light]),
+        (TaskClass::HardReasoning, [Heavy, Standard, Standard, Light]),
+    ];
+    for (class, tiers) in matrix {
+        for (p, want) in [Idle, Normal, Busy, Starved].into_iter().zip(tiers) {
+            assert_eq!(
+                tier_for(*class, p),
+                *want,
+                "{} at {}",
+                class.label(),
+                p.label()
+            );
+        }
+    }
+}
+
+#[test]
+fn a_retry_steps_the_tier_up_once_and_a_starved_machine_stops_at_standard() {
+    let casual = Classified {
+        class: TaskClass::Casual,
+        ambiguous: false,
+    };
+    let s = start_for(casual, Pressure::Normal, true, 120, 7);
+    assert_eq!((s.tier, s.escalated), (Tier::Standard, true));
+    let s = start_for(casual, Pressure::Normal, false, 120, 7);
+    assert_eq!((s.tier, s.escalated), (Tier::Light, false));
+    let coding = Classified {
+        class: TaskClass::Coding,
+        ambiguous: false,
+    };
+    let s = start_for(coding, Pressure::Normal, true, 120, 7);
+    assert_eq!((s.tier, s.escalated), (Tier::Heavy, true));
+    let s = start_for(casual, Pressure::Starved, true, 0, 7);
+    assert_eq!((s.tier, s.escalated), (Tier::Standard, true));
+    let s = start_for(coding, Pressure::Starved, true, 0, 7);
+    assert_eq!(
+        (s.tier, s.escalated),
+        (Tier::Standard, true),
+        "starved and retried: one step, not past Standard"
+    );
+}
+
+#[test]
+fn message_kinds_follow_the_words() {
+    let cases: &[(&str, MessageKind)] = &[
+        ("thanks!", MessageKind::Closing),
+        ("ok thank you", MessageKind::Closing),
+        ("that's all for today", MessageKind::Closing),
+        ("thanks, can you also fix the second one?", MessageKind::Question),
+        ("who cares", MessageKind::Rhetorical),
+        ("why not just use a spreadsheet, right?", MessageKind::Rhetorical),
+        ("what is the capital of France", MessageKind::Question),
+        ("does it run on Windows", MessageKind::Question),
+        ("I moved to a new flat last week", MessageKind::Statement),
+        ("", MessageKind::Statement),
+    ];
+    for (text, want) in cases {
+        assert_eq!(message_kind(text), *want, "{text}");
+    }
+}
+
+#[test]
+fn the_grace_window_follows_the_message_activity_and_pressure() {
+    use MessageKind::{Closing, Question, Rhetorical, Statement};
+    use Pressure::{Busy, Idle, Normal, Starved};
+    let cases: &[(MessageKind, usize, Pressure, u64)] = &[
+        (Statement, 0, Normal, 120),
+        (Question, 0, Normal, 240),
+        (Rhetorical, 0, Normal, 60),
+        (Closing, 0, Normal, 20),
+        (Question, 3, Normal, 360),
+        (Statement, 2, Idle, 120),
+        (Statement, 3, Idle, 180),
+        (Question, 0, Busy, 120),
+        (Question, 3, Busy, 180),
+        (Closing, 0, Busy, 10),
+        (Question, 5, Starved, 0),
+        (Statement, 0, Starved, 0),
+    ];
+    for (kind, turns, p, want) in cases {
+        assert_eq!(
+            grace_secs(*kind, *turns, *p),
+            *want,
+            "{kind:?}, {turns} recent turns, {p:?}"
+        );
+    }
+}
+
+#[test]
+fn retry_cues_and_repeats_are_seen() {
+    assert!(retry_cue("No, that's wrong, try again"));
+    assert!(retry_cue("you misunderstood the question"));
+    assert!(!retry_cue("thanks, that worked"));
+}
+
+#[test]
+fn a_repeated_message_is_a_retry_and_activity_counts_recent_turns() {
+    let t0 = 10_000_000_000u64;
+    let first = begin_turn(t0, "unique opener for the retry test 4471");
+    assert!(!first.retry);
+    let again = begin_turn(t0 + 1_000, "unique opener for the retry test 4471");
+    assert!(again.retry, "the same message twice in a row is a retry");
+    assert_eq!(again.turn, first.turn + 1);
+    assert_eq!(
+        again.last_kind,
+        MessageKind::Statement,
+        "the opener was a statement"
+    );
+    let later = begin_turn(t0 + ACTIVE_WINDOW_MS + 60_000, "what is a cat?");
+    assert_eq!(later.recent_turns, 0, "older turns no longer count as activity");
+    assert!(!later.retry);
+    let next = begin_turn(t0 + ACTIVE_WINDOW_MS + 61_000, "and a dog?");
+    assert_eq!(next.last_kind, MessageKind::Question);
+    assert_eq!(next.recent_turns, 1);
+}
+
+fn sample_start(turn: u64) -> Start {
+    start_for(
+        Classified {
+            class: TaskClass::Casual,
+            ambiguous: false,
+        },
+        Pressure::Busy,
+        false,
+        60,
+        turn,
+    )
+}
+
+#[test]
+fn a_decision_line_names_the_class_and_the_machine_but_not_the_words() {
+    let d = Decision {
+        at_ms: 1_700_000_000_000,
+        start: sample_start(3),
+        model: "gemma-4-e2b-it-abliterated-q4_k",
+        reason: "a light model for a quick turn",
+        free_mb: Some(9_000),
+        cpu_pct: Some(71),
+        on_battery: false,
+    };
+    assert_eq!(
+        d.line(),
+        r#"{"ambiguous":false,"at":1700000000000,"battery":false,"class":"casual","cpu_pct":71,"escalated":false,"free_mb":9000,"model":"gemma-4-e2b-it-abliterated-q4_k","pressure":"busy","reason":"a light model for a quick turn","tier":"light"}"#
+    );
+}
+
+#[test]
+fn the_log_keeps_a_week_and_writes_a_turns_model_once() {
+    let dir = std::env::temp_dir().join(format!("grokhub-routing-log-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let day = 24 * 60 * 60 * 1_000u64;
+    let now = 100 * day;
+    let mk = |at_ms: u64, turn: u64, model: &'static str| Decision {
+        at_ms,
+        start: sample_start(turn),
+        model,
+        reason: "the Settings pick",
+        free_mb: None,
+        cpu_pct: None,
+        on_battery: false,
+    };
+    log_decision(&dir, &mk(now - 8 * day, 90_001, "old"));
+    log_decision(&dir, &mk(now, 90_002, "small"));
+    log_decision(&dir, &mk(now, 90_002, "small"));
+    log_decision(&dir, &mk(now + 1, 90_002, "big"));
+    log_decision(&dir, &mk(now + 2, 90_003, "big"));
+    let text = std::fs::read_to_string(dir.join(LOG_FILE)).unwrap();
+    let models: Vec<String> = text
+        .lines()
+        .map(|l| {
+            let v: serde_json::Value = serde_json::from_str(l).unwrap();
+            v["model"].as_str().unwrap().to_string()
+        })
+        .collect();
+    assert_eq!(
+        models,
+        ["small", "big", "big"],
+        "the week-old line was dropped; the repeat of one model on one turn wasn't written"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_start_guard_scopes_to_the_thread_and_restores() {
+    assert_eq!(current(), None);
+    {
+        let _g = StartGuard::set(Some(sample_start(1)));
+        assert_eq!(current().map(|s| s.tier), Some(Tier::Light));
+    }
+    assert_eq!(current(), None);
+}

@@ -37,6 +37,7 @@ pub mod intent;
 pub mod knn;
 pub mod ladder;
 pub mod learn;
+pub mod light_start;
 pub mod live;
 pub mod local;
 pub mod local_autoconfig;
