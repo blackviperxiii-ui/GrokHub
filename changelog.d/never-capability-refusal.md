@@ -1,0 +1,2 @@
+- A chat that misreads a PC or connector ask no longer ends in "I can't do that here": the first step keeps its tools unless the line is clear small talk, and a tool call on a chat-only step re-runs it with tools on.
+- A refusal that names another route (a tool not offered, a code-only tool in Chat, a command `pc_scope` turns back) no longer counts toward the stall stop, and the redirect note no longer tells the model to stop and ask.

@@ -13,7 +13,7 @@ use super::events::{
     emit_tool, emit_tool_with_app, stop_for_halt, stop_with_note, tool_id, usage_pending,
 };
 use super::job_tools::turn_tool_set;
-use super::prepare::{turn_is_chat_only, SkillTurnTracker};
+use super::prepare::SkillTurnTracker;
 use super::repeats::{
     escalate_on_stall, failed_check_ran, note_repeat, repeat_key, Repeats, REPEAT_LIMIT,
 };
@@ -65,7 +65,6 @@ pub(super) fn execute_tool_batch(
     // written before the model saw any of their answers.
     let mut denied_in_reply: Option<String> = None;
     let batched_tools_on = tools::batch::settings(config_dir).enabled;
-    let chat_only_turn = input.depth == 0 && turn_is_chat_only(input.conversation_id, user_text);
     // A lookup typed into the shell runs as its own tool from here on;
     // the history above keeps the call as the model wrote it.
     let calls: Vec<FunctionCall> = raw_calls
@@ -126,7 +125,7 @@ pub(super) fn execute_tool_batch(
                 continue;
             }
         }
-        if batched_tools_on && !chat_only_turn {
+        if batched_tools_on {
             let run_len = tools::batch::batch_run_len(&calls, call_i);
             if run_len > 1 {
                 match run_readonly_tool_batch(
@@ -165,53 +164,49 @@ pub(super) fn execute_tool_batch(
                 }
             }
         }
-        if !chat_only_turn {
-            if let Some(output) = replay_result(input.conversation_id, call) {
-                let id = tool_id(call);
-                let refused = output.failed;
-                emit_tool(on_event, &id, call, "in_progress", &call.arguments, None);
-                emit_tool(
-                    on_event,
-                    &id,
-                    call,
-                    if refused { "failed" } else { "completed" },
-                    &output.text,
-                    output.image_data_url.clone(),
-                );
-                if !refused {
-                    skill_track.note_call(call);
-                }
-                if !refused && is_image_tool(&call.name) && output_produced_image(&output) {
-                    state.image_produced_in_turn = true;
-                }
-                let stop = turn_should_stop(user_text, call, &output, &mut state.empty_searches);
-                if refused {
-                    push_refusal(history, input.conversation_id, call, output);
-                } else {
-                    push_output(history, input.conversation_id, call, output);
-                }
-                if let Some(reason) = stop {
-                    call_i += 1;
-                    abandon_calls(
-                        &calls,
-                        call_i,
-                        reason,
-                        history,
-                        input.conversation_id,
-                        on_event,
-                    );
-                    return BatchStepResult::Stop(StopReason::EndTurn);
-                }
-                call_i += 1;
-                continue;
+        if let Some(output) = replay_result(input.conversation_id, call) {
+            let id = tool_id(call);
+            let refused = output.failed;
+            emit_tool(on_event, &id, call, "in_progress", &call.arguments, None);
+            emit_tool(
+                on_event,
+                &id,
+                call,
+                if refused { "failed" } else { "completed" },
+                &output.text,
+                output.image_data_url.clone(),
+            );
+            if !refused {
+                skill_track.note_call(call);
             }
+            if !refused && is_image_tool(&call.name) && output_produced_image(&output) {
+                state.image_produced_in_turn = true;
+            }
+            let stop = turn_should_stop(user_text, call, &output, &mut state.empty_searches);
+            if refused {
+                push_refusal(history, input.conversation_id, call, output);
+            } else {
+                push_output(history, input.conversation_id, call, output);
+            }
+            if let Some(reason) = stop {
+                call_i += 1;
+                abandon_calls(
+                    &calls,
+                    call_i,
+                    reason,
+                    history,
+                    input.conversation_id,
+                    on_event,
+                );
+                return BatchStepResult::Stop(StopReason::EndTurn);
+            }
+            call_i += 1;
+            continue;
         }
         if let Some(outcome) = check_pre_gate_policy(
             input,
             user_text,
             call,
-            &calls,
-            &mut call_i,
             &state.repeats,
             state.image_produced_in_turn,
             &state.shell_image_cmds,
@@ -223,8 +218,10 @@ pub(super) fn execute_tool_batch(
                     call_i += 1;
                     continue;
                 }
-                PreGateOutcome::EndTurn => {
-                    return BatchStepResult::Stop(StopReason::EndTurn);
+                PreGateOutcome::Redirected => {
+                    state.stall.note_redirected();
+                    call_i += 1;
+                    continue;
                 }
             }
         }
@@ -501,7 +498,8 @@ pub(super) fn execute_tool_batch(
 
 enum PreGateOutcome {
     RefusedAndContinue,
-    EndTurn,
+    /// Turned back with the route to take named in the refusal.
+    Redirected,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -509,8 +507,6 @@ fn check_pre_gate_policy(
     input: &LoopIn<'_>,
     user_text: &str,
     call: &FunctionCall,
-    calls: &[FunctionCall],
-    call_i: &mut usize,
     repeats: &Repeats,
     image_produced_in_turn: bool,
     shell_image_cmds: &HashSet<String>,
@@ -535,22 +531,6 @@ fn check_pre_gate_policy(
         refuse_call(IMAGE_NOT_ASKED, history, on_event);
         return Some(PreGateOutcome::RefusedAndContinue);
     }
-    // Order 0.5: a casual Hangout turn never runs tools. One plain
-    // refusal, then the rest of the batch is abandoned (no retry).
-    if input.depth == 0 && turn_is_chat_only(input.conversation_id, user_text) {
-        refuse_call(tools::CANT_DO_HERE, history, on_event);
-        on_event(LoopEvent::Text(tools::CANT_DO_HERE.to_string()));
-        *call_i += 1;
-        abandon_calls(
-            calls,
-            *call_i,
-            tools::CANT_DO_HERE,
-            history,
-            input.conversation_id,
-            on_event,
-        );
-        return Some(PreGateOutcome::EndTurn);
-    }
     if input.depth == 0
         && nyx_core::small_talk::is_greeting(user_text)
         && crate::harness::creates_automation(&call.name, &call.arguments)
@@ -562,7 +542,7 @@ fn check_pre_gate_policy(
     // and takes no backup or snapshot.
     if let Some(refusal) = scope_refusal(input, call) {
         refuse_call(&refusal, history, on_event);
-        return Some(PreGateOutcome::RefusedAndContinue);
+        return Some(PreGateOutcome::Redirected);
     }
     // Before the gate: a request that would be refused after a yes
     // (a helper's, or one for work the lead may not merge) must not

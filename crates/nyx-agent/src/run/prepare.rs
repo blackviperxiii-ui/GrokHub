@@ -149,7 +149,8 @@ pub(super) fn holds_outside_text(history: &[InputItem]) -> bool {
     })
 }
 
-/// Order 0.5: this Hangout turn is chat-only (no tools offered).
+/// Order 0.5: this Hangout turn is small talk, so its first step offers no
+/// tools. A tool call on such a turn re-runs the step with tools on.
 pub(super) fn turn_is_chat_only(conversation_id: &str, user_text: &str) -> bool {
     // A Code tab turn is never small talk.
     !crate::code_guard::is_set(conversation_id)
@@ -454,7 +455,7 @@ pub(super) fn build_step_request(
     crate::image_budget::apply_image_budget(&mut wire);
     // Order 0.5: casual Hangout sends no tools unless this ask is an
     // action or the Brief is a task. A missing Brief keeps today's list.
-    let chat_only = turn_is_chat_only(input.conversation_id, user_text);
+    let chat_only = !state.tools_forced && turn_is_chat_only(input.conversation_id, user_text);
     let turn_brief = crate::checkpoint::turn_brief(input.conversation_id);
     let model_now = state
         .step_model
