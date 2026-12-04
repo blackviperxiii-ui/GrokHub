@@ -1906,8 +1906,8 @@ mod scope_tests {
     }
 
     #[test]
-    fn a_chat_coding_command_is_refused_before_the_judge_sees_it() {
-        let args = r#"{"command":"cargo build"}"#;
+    fn a_chat_repo_write_is_refused_before_the_judge_sees_it() {
+        let args = r#"{"command":"git push origin main"}"#;
         let (history, requests) = run_chat_call("shell", "run_terminal_command", args);
         let refusal = tools::chat_shell_refusal("run_terminal_command", args).unwrap();
         assert!(output_of(&history).contains(&refusal), "{history:?}");

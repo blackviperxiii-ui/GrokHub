@@ -326,45 +326,25 @@ fn run_desktop<'a>(ctx: &ToolCtx<'a>) -> Option<&'a dyn DesktopOps> {
     ctx.desktop.filter(|_| allowed())
 }
 
-/// Normal Chat's shell and monitor are for the user's own PC: a coding or
-/// repo command is turned back, and a command never starts inside a repository.
+/// Normal Chat's shell and monitor run anything but a git repository write,
+/// which is turned back before it runs.
 pub(super) fn with_pc_scope(
     ctx: &ToolCtx<'_>,
     args: &Value,
     run: impl FnOnce(&ToolCtx<'_>, &Value) -> ToolOutput,
 ) -> ToolOutput {
-    if !ctx.session.is_some_and(crate::code_guard::is_chat_only) {
-        return run(ctx, args);
+    if ctx.session.is_some_and(crate::code_guard::is_chat_only) {
+        let typed = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
+        if let Some(why) = pc_scope::refusal(typed) {
+            return ToolOutput::err(why);
+        }
     }
-    let typed = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
-    if let Some(why) = pc_scope::refusal(typed) {
-        return ToolOutput::err(why);
-    }
-    let home = nyx_core::paths::user_home();
-    let dir = pc_scope::workdir(ctx.workspace, || {
-        let home = home.as_ref().map(|h| h.to_string_lossy().into_owned());
-        nyx_core::paths::ensure_chat_workspace("", cfg!(windows), home.as_deref(), None)
-    });
-    if let Some(why) = pc_scope::repo_path_refusal(typed, &dir, home.as_deref()) {
-        return ToolOutput::err(why);
-    }
-    if dir == ctx.workspace {
-        return run(ctx, args);
-    }
-    let chat_ctx = ToolCtx {
-        workspace: &dir,
-        desktop: ctx.desktop,
-        stop: ctx.stop,
-        tasks: ctx.tasks.clone(),
-        owner: ctx.owner,
-        session: ctx.session,
-    };
-    run(&chat_ctx, args)
+    run(ctx, args)
 }
 
-/// Why normal Chat may not run this shell or monitor call at all (a coding
-/// or repo command), read from its words alone so the loop can refuse it
-/// before the gate. The repo-path check still runs at dispatch.
+/// Why normal Chat may not run this shell or monitor call at all (a git
+/// repository write), read from its words alone so the loop can refuse it
+/// before the gate.
 pub(crate) fn chat_shell_refusal(name: &str, arguments: &str) -> Option<String> {
     if !matches!(name, "run_terminal_command" | "monitor") {
         return None;
@@ -373,8 +353,7 @@ pub(crate) fn chat_shell_refusal(name: &str, arguments: &str) -> Option<String> 
     pc_scope::refusal(args.get("command")?.as_str()?)
 }
 
-/// Normal Chat's shell is for the user's own PC: a coding or repo command is
-/// turned back, and a command never starts inside a repository.
+/// Normal Chat's shell runs anything but a git repository write.
 fn run_shell(ctx: &ToolCtx<'_>, args: &Value) -> ToolOutput {
     with_pc_scope(ctx, args, run_shell_in)
 }

@@ -3238,7 +3238,7 @@ mod tests {
         let (workspace, config) = (temp_dir("chat-iso-ws"), temp_dir("chat-iso-cfg"));
         std::fs::write(workspace.join("mine.txt"), "MINE-4242\n").expect("seed");
 
-        // Normal Chat (not bound as Code, lead = false) refuses write, read_file, and a coding shell command.
+        // Normal Chat (not bound as Code, lead = false) refuses write, read_file, and a git repository write.
         for (id, tool, args) in [
             (
                 "chat-iso-write",
@@ -3253,7 +3253,7 @@ mod tests {
             (
                 "chat-iso-shell",
                 "run_terminal_command",
-                serde_json::json!({"command": "git status > ran.txt"}),
+                serde_json::json!({"command": "git commit -am wip > ran.txt"}),
             ),
         ] {
             crate::code_agent::bind(&config, id, false);
@@ -3271,7 +3271,7 @@ mod tests {
             let out = client.tool_output().expect("refusal output");
             let expected = if tool == "run_terminal_command" {
                 format!(
-                    "{}: `git` is coding or repository work and is not available in normal Chat (use the Code tab). Nothing ran. The shell here is for the user's own PC: installing and uninstalling apps, settings and local actions.",
+                    "{}: `git commit` would change a git repository, which Chat doesn't do. Nothing ran. Reading a repository works here (git status, log, diff, show, gh pr view); commits, pushes, resets and other repository changes belong to a Code session.",
                     nyx_agent::CHAT_CODE_TOOL_REFUSED
                 )
             } else {
