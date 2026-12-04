@@ -510,8 +510,10 @@ pub struct Start {
     pub class: TaskClass,
     pub tier: Tier,
     pub pressure: Pressure,
-    /// A retry or a "that's wrong" raised the tier a step.
+    /// A retry, a "that's wrong" or a weak last answer raised the tier a step.
     pub escalated: bool,
+    /// The step came from the last answer falling short (see [`weak_answer`]).
+    pub weak: bool,
     /// The turn the rules could not place on their own.
     pub ambiguous: bool,
     /// How long a model above Light stays for this turn (see [`grace_secs`]).
@@ -520,16 +522,18 @@ pub struct Start {
     pub turn: u64,
 }
 
-/// The tier for a classified turn at `pressure`, one step up on a retry.
+/// The tier for a classified turn at `pressure`, one step up on a retry or
+/// when the last answer was weak.
 pub fn start_for(
     c: Classified,
     pressure: Pressure,
     retry: bool,
+    weak: bool,
     grace_secs: u64,
     turn: u64,
 ) -> Start {
     let base = tier_for(c.class, pressure);
-    let tier = if retry {
+    let tier = if retry || weak {
         base.step_up(pressure)
     } else {
         base
@@ -539,10 +543,72 @@ pub fn start_for(
         tier,
         pressure,
         escalated: tier != base,
+        weak: weak && !retry && tier != base,
         ambiguous: c.ambiguous,
         grace_secs,
         turn,
     }
+}
+
+/// How long after a weak answer the next turn still starts a tier up.
+pub const WEAK_WINDOW_MS: u64 = 10 * 60 * 1_000;
+
+/// A reply's parts that [`weak_answer`] reads.
+#[derive(Debug, Clone, Copy)]
+pub struct Reply<'a> {
+    pub text: &'a str,
+    pub has_calls: bool,
+    pub out_of_budget: bool,
+}
+
+const UNSURE_OPENERS: &[&str] = &[
+    "i don't know",
+    "i do not know",
+    "i'm not sure",
+    "i am not sure",
+    "i'm unable",
+    "i am unable",
+    "i couldn't",
+    "i could not",
+    "i can't help",
+    "i cannot help",
+    "sorry, i don't",
+    "sorry, i can't",
+];
+
+/// A reply that cut off with nothing, said nothing, refused, opened by giving
+/// up, repeated itself, or was a few characters for a long ask. A turn that
+/// called a tool is a step, not an answer. Rules only: no model reads it.
+pub fn weak_answer(user_text: &str, r: &Reply<'_>) -> bool {
+    if r.has_calls {
+        return false;
+    }
+    let t = r.text.trim();
+    if r.out_of_budget || t.is_empty() || nyx_core::local_refusal::is_refusal(t) {
+        return true;
+    }
+    let len = t.chars().count();
+    let lower = t.to_lowercase();
+    if len <= 160 && UNSURE_OPENERS.iter().any(|o| lower.starts_with(o)) {
+        return true;
+    }
+    if len < 12 && user_text.trim().chars().count() >= 120 {
+        return true;
+    }
+    let sentences: Vec<&str> = t
+        .split(['.', '!', '?', '\n'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut unique = sentences.clone();
+    unique.sort_unstable();
+    unique.dedup();
+    sentences.len() >= 4 && unique.len() * 4 <= sentences.len()
+}
+
+/// Remember how the answer to the turn in progress went, for the next turn.
+pub fn note_reply(now_ms: u64, weak: bool) {
+    TURNS.lock().unwrap_or_else(|e| e.into_inner()).weak_at = weak.then_some(now_ms);
 }
 
 const RETRY_CUES: &[&str] = &[
@@ -578,6 +644,7 @@ struct TurnLog {
     last_fp: Option<u64>,
     last_logged: Option<(u64, String)>,
     last_start: Option<Start>,
+    weak_at: Option<u64>,
 }
 
 static TURNS: Mutex<TurnLog> = Mutex::new(TurnLog {
@@ -587,6 +654,7 @@ static TURNS: Mutex<TurnLog> = Mutex::new(TurnLog {
     last_fp: None,
     last_logged: None,
     last_start: None,
+    weak_at: None,
 });
 
 fn fingerprint(text: &str) -> u64 {
@@ -607,23 +675,44 @@ pub struct TurnInfo {
     pub recent_turns: usize,
     /// This message repeats the last one or pushes back on its answer.
     pub retry: bool,
+    /// The last answer fell short (see [`weak_answer`]) a short while ago.
+    pub weak: bool,
+}
+
+fn read_turn(log: &TurnLog, now_ms: u64, text: &str) -> TurnInfo {
+    let recent = log
+        .at_ms
+        .iter()
+        .filter(|at| now_ms.saturating_sub(**at) <= ACTIVE_WINDOW_MS)
+        .count();
+    TurnInfo {
+        turn: log.turn + 1,
+        last_kind: log.last_kind.unwrap_or(MessageKind::Statement),
+        recent_turns: recent,
+        retry: retry_cue(text)
+            || (!text.trim().is_empty() && log.last_fp == Some(fingerprint(text))),
+        weak: log
+            .weak_at
+            .is_some_and(|at| now_ms.saturating_sub(at) <= WEAK_WINDOW_MS),
+    }
+}
+
+/// What came before a message that is not a person's own turn (a helper's
+/// step), without counting it as one.
+pub fn peek_turn(now_ms: u64, text: &str) -> TurnInfo {
+    let log = TURNS.lock().unwrap_or_else(|e| e.into_inner());
+    TurnInfo {
+        turn: log.turn,
+        ..read_turn(&log, now_ms, text)
+    }
 }
 
 /// Record a new user turn and say what came before it.
 pub fn begin_turn(now_ms: u64, text: &str) -> TurnInfo {
     let mut log = TURNS.lock().unwrap_or_else(|e| e.into_inner());
     let fp = fingerprint(text);
-    let recent = log
-        .at_ms
-        .iter()
-        .filter(|at| now_ms.saturating_sub(**at) <= ACTIVE_WINDOW_MS)
-        .count();
-    let info = TurnInfo {
-        turn: log.turn + 1,
-        last_kind: log.last_kind.unwrap_or(MessageKind::Statement),
-        recent_turns: recent,
-        retry: retry_cue(text) || (!text.trim().is_empty() && log.last_fp == Some(fp)),
-    };
+    let info = read_turn(&log, now_ms, text);
+    log.weak_at = None;
     log.turn = info.turn;
     log.at_ms.push_back(now_ms);
     while log.at_ms.len() > TURN_LOG {
@@ -632,6 +721,11 @@ pub fn begin_turn(now_ms: u64, text: &str) -> TurnInfo {
     log.last_kind = Some(message_kind(text));
     log.last_fp = Some(fp);
     info
+}
+
+#[cfg(test)]
+pub(super) fn reset_turns() {
+    *TURNS.lock().unwrap_or_else(|e| e.into_inner()) = TurnLog::default();
 }
 
 /// Keep `start` as the turn's: the tool steps that follow it run on it.
@@ -702,6 +796,7 @@ impl Decision<'_> {
             "model": self.model,
             "reason": self.reason,
             "escalated": self.start.escalated,
+            "weak": self.start.weak,
             "ambiguous": self.start.ambiguous,
         })
         .to_string()
