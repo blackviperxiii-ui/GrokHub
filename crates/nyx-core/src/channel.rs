@@ -632,7 +632,7 @@ mod tests {
         std::fs::write(
             &harness,
             format!(
-                "#!/usr/bin/env bash\nset -euo pipefail\nGROKHUB_CONFIG=\"{cfg}\"\nexport GROKHUB_CONFIG\n{block}\n",
+                "#!/usr/bin/env bash\nset -euo pipefail\nCONFIG_DIR=\"{cfg}\"\n{block}\n",
                 cfg = cfg.display()
             ),
         )
