@@ -232,39 +232,6 @@ pub(crate) async fn get_storage(
     crate::off_main(move || view(&dir, home().as_deref(), previous_root().as_deref())).await
 }
 
-/// Change…: the system folder picker. Nothing changes when it's closed.
-#[tauri::command]
-pub(crate) async fn storage_change(
-    app: tauri::AppHandle,
-    state: tauri::State<'_, crate::ShellState>,
-) -> Result<Answer, String> {
-    let dir = state.config_dir.clone();
-    #[cfg(desktop)]
-    {
-        use tauri_plugin_dialog::DialogExt;
-        let start = user_files::files_root(&dir);
-        let picked = crate::off_main(move || {
-            app.dialog()
-                .file()
-                .set_title("Where should your files go?")
-                .set_directory(start)
-                .blocking_pick_folder()
-                .and_then(|p| p.into_path().ok())
-        })
-        .await?;
-        crate::off_main(move || {
-            let status = picked.map(|p| change(&dir, &p)).unwrap_or_default();
-            answer(&dir, status)
-        })
-        .await
-    }
-    #[cfg(not(desktop))]
-    {
-        let _ = app;
-        Ok(answer(&dir, String::new()))
-    }
-}
-
 #[tauri::command]
 pub(crate) async fn storage_reset(
     state: tauri::State<'_, crate::ShellState>,
