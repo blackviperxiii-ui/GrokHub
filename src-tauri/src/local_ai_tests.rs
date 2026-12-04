@@ -87,7 +87,11 @@ fn a_t1_laptop_preselects_e2b_and_hides_what_cant_run() {
         why(&picker, "Gemma 4 12B"),
         "Needs 8.2 GB of memory; this PC has 6 GB."
     );
-    let e2b = &picker.models[0];
+    let e2b = picker
+        .models
+        .iter()
+        .find(|r| r.id == "gemma-4-e2b-it-abliterated-q4_k")
+        .expect("the E2B row is listed");
     assert_eq!(
         (e2b.size.as_str(), e2b.quant.as_str(), e2b.tok_s.as_str()),
         ("3.2 GB", "Q4_K", "about 7 tok/s")
@@ -583,7 +587,7 @@ fn optional_makers_follow_the_defaults_and_are_never_preselected() {
         apple(16_384),
     ] {
         let (_, selected, picker) = page(&m);
-        assert_eq!(picker.models.iter().filter(|r| r.optional).count(), 21);
+        assert_eq!(picker.models.iter().filter(|r| r.optional).count(), 23);
         assert!(!picker.models.iter().any(|r| r.optional && r.preselected));
         assert!(!ls::model_by_id(&selected).is_some_and(|x| x.optional));
         // Within a bucket, no optional row sits above a default one.
