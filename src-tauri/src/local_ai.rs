@@ -319,6 +319,26 @@ impl Machine {
     }
 }
 
+/// The speed tests' machine key for this reading, the same one the engine
+/// files its first-load measurement under: the live hardware profile's when
+/// there is one, else the one this reading gives.
+pub fn bench_machine_key(m: &Machine) -> String {
+    bench_key_from(m, nyx_agent::route::local_autoconfig::profile().as_ref())
+}
+
+fn bench_key_from(m: &Machine, live: Option<&lp::LocalProfile>) -> String {
+    if let Some(p) = live {
+        return nyx_agent::route::local_bench::machine_key_for_profile(p);
+    }
+    let main = m.gpus.iter().max_by_key(|g| g.vram_mb);
+    nyx_agent::route::local_bench::machine_key(
+        main.map_or("cpu", |g| g.name.as_str()),
+        m.gpus.iter().map(|g| g.vram_mb).sum(),
+        m.ram_mb.unwrap_or(0),
+        m.disk_kind,
+    )
+}
+
 /// What detection couldn't see, in words. `env` reads environment variables.
 pub fn limits(m: &Machine, os: &str, env: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
     let mut out = Vec::new();
@@ -909,7 +929,7 @@ fn view_with(
     // A restart must still honor Advanced: apply before the page is painted.
     apply(&config);
     let p = machine.profile();
-    let bench = BenchCache::load(config_dir);
+    let bench = BenchCache::load_for(config_dir, &bench_machine_key(machine));
     let picker = picker(&p, &bench, found, &config);
     let mut status = status(
         &p,

@@ -339,6 +339,19 @@ impl BenchCache {
         out
     }
 
+    /// [`Self::load`], less every measurement taken on another machine. An
+    /// entry with no machine (an older file) is kept: its origin is unknown.
+    pub fn load_for(config_dir: &Path, machine: &str) -> Self {
+        Self::load(config_dir).for_machine(machine)
+    }
+
+    /// The entries measured on `machine`, plus the ones with no machine.
+    pub fn for_machine(mut self, machine: &str) -> Self {
+        self.entries
+            .retain(|_, e| e.machine.as_deref().is_none_or(|m| m == machine));
+        self
+    }
+
     /// Saves the cache atomically under `local/bench_cache_v2.json` without
     /// deleting any legacy file.
     pub fn save(&self, config_dir: &Path) -> Result<(), String> {
