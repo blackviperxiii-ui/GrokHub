@@ -65,8 +65,8 @@ pub static CABIN_CODE_RULES: std::sync::LazyLock<&'static str> = std::sync::Lazy
     crate::brand::filled(rules)
 });
 
-/// Standing rules for normal Chat sessions: conversational assistant without
-/// shell/repo/file coding instructions (coding and workspace work belongs in the Code tab).
+/// Standing rules for normal Chat sessions: the assistant on this computer, which
+/// leaves changing a git repository and editing code to a Code session.
 pub static CABIN_CHAT_RULES: std::sync::LazyLock<&'static str> = std::sync::LazyLock::new(|| {
     let rules: &'static str = Box::leak(format!(
         "You are the assistant on {HOST_PLACE} through {{product}}. \

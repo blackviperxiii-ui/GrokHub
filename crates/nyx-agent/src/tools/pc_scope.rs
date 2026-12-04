@@ -41,7 +41,8 @@ const GIT_READS: &[&str] = &[
 
 /// git verbs that only read when every argument is a flag and none of
 /// [`LISTING_WRITE_FLAGS`] is there (`git branch -a`, `git tag --list`).
-const GIT_LISTINGS: &[&str] = &["branch", "tag", "remote", "stash", "worktree", "submodule"];
+/// `git stash` is not one: alone or with flags it saves the work away.
+const GIT_LISTINGS: &[&str] = &["branch", "tag", "remote", "worktree", "submodule"];
 
 /// Flags that turn a listing verb into a write.
 const LISTING_WRITE_FLAGS: &[&str] = &[
@@ -53,7 +54,6 @@ const LISTING_WRITE_FLAGS: &[&str] = &[
     "-C",
     "-f",
     "-u",
-    "-a",
     "-s",
     "-e",
     "--delete",
@@ -183,17 +183,23 @@ fn repo_write(command: &str, depth: u8) -> Option<String> {
 /// The call as `program verb` when this program and its words would change
 /// a repository. `git-commit` is read as `git commit`.
 fn writes_repo(program: &str, args: &[String]) -> Option<String> {
+    // A subshell's `)` stays on its last word: `(git push)` reads `push)`.
+    let program = program.trim_end_matches(')');
+    let args: Vec<String> = args
+        .iter()
+        .map(|w| w.trim_end_matches(')').to_owned())
+        .collect();
     if GIT_FRONT_ENDS.contains(&program) {
         return Some(program.to_string());
     }
     if let Some(verb) = program.strip_prefix("git-") {
         let mut words = vec![verb.to_string()];
-        words.extend_from_slice(args);
+        words.extend(args);
         return git_write(&words);
     }
     match program {
-        "git" => git_write(args),
-        "gh" => gh_write(args),
+        "git" => git_write(&args),
+        "gh" => gh_write(&args),
         _ => None,
     }
 }
@@ -213,19 +219,25 @@ fn git_write(args: &[String]) -> Option<String> {
             && rest
                 .first()
                 .is_none_or(|w| w == "show" || w.starts_with('-')))
+        || (verb == "stash" && rest.first().is_some_and(|w| w == "list" || w == "show"))
         || (verb == "config" && config_reads(rest))
         || (GIT_LISTINGS.contains(&verb.as_str()) && listing_reads(rest));
     (!reads).then(|| format!("git {verb}"))
 }
 
 fn listing_reads(rest: &[String]) -> bool {
-    let flags_only = rest
+    if rest
         .iter()
-        .all(|w| w.starts_with('-') && !LISTING_WRITE_FLAGS.contains(&w.as_str()));
+        .any(|w| LISTING_WRITE_FLAGS.contains(&w.as_str()))
+    {
+        return false;
+    }
+    let lists = rest.iter().any(|w| w == "-l" || w == "--list");
+    let flags_only = rest.iter().all(|w| w.starts_with('-'));
     let read_word = rest
         .first()
         .is_some_and(|w| LISTING_READS.contains(&w.as_str()));
-    flags_only || read_word
+    lists || flags_only || read_word
 }
 
 fn config_reads(rest: &[String]) -> bool {
@@ -253,7 +265,8 @@ fn gh_write(args: &[String]) -> Option<String> {
         }
     }
     let first = *words.first()?;
-    let second = words.get(1).copied();
+    // `gh api` takes a path, not a subcommand, and is refused whatever it names.
+    let second = words.get(1).copied().filter(|_| first != "api");
     let reads = GH_READS.contains(&first)
         || (first == "auth" && second == Some("status"))
         || second.is_some_and(|w| GH_SECOND_READS.contains(&w));
@@ -459,6 +472,7 @@ mod tests {
             "git remote -v",
             "git remote get-url origin",
             "git stash list",
+            "git stash show -p",
             "git reflog",
             "git config --get user.name",
             "git config user.name",
@@ -498,6 +512,7 @@ mod tests {
             ("git remote add up https://example.org/x.git", "git remote"),
             ("git stash", "git stash"),
             ("git stash pop", "git stash"),
+            ("git stash -u", "git stash"),
             ("git config user.name Someone", "git config"),
             ("git config --unset user.name", "git config"),
             ("git reflog expire --all", "git reflog"),
@@ -610,6 +625,8 @@ mod tests {
             "for d in a b; do git -C $d status; done",
             "sudo -u user git log -1",
             "eval 'cargo build'",
+            "(git status)",
+            "(cd /tmp && git log -1)",
         ] {
             assert_eq!(refusal(command), None, "{command}");
         }
