@@ -1,1 +1,0 @@
-- Local AI: audit of the existing auto-tuning with measured CPU thread scaling, plus a `tuning_matrix` example that prints the planner's launch for fixed machines (no tuning change).

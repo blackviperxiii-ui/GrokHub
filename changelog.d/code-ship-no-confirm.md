@@ -1,1 +1,0 @@
-- Code tab: Push, Open PR, test runs and deploys run on the click with no confirm; the ship Ask mode, the "always asks" text and the test/deploy first-run confirm are gone. The rails still refuse main, the default branch and protected branches, force-pushes and branch deletes, and a saved old `mode` loads and is ignored.

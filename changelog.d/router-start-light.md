@@ -1,1 +1,0 @@
-- Local AI: the automatic router now starts a chat turn on the lightest model that can answer it, from the kind of task and how busy the machine is (memory, CPU, battery, a game), keeps a warm model through a grace window, and steps up silently on a retry or a task that needs more. Decisions go to a local-only routing log.

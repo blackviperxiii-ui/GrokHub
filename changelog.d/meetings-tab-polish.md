@@ -1,3 +1,0 @@
-- Fix: on the Meetings tab, unsaved live notes are no longer wiped when you send a Talk or speech line, and End meeting saves unsaved notes first so they are not lost.
-- Fix: on the Meetings tab, emptying the search box clears the old hits, "No matches" names the phrase that was searched, a failed load shows Try again and clears its error once it loads, and Allow stays off until the page has loaded.
-- Meetings tab: past meetings show when they ran and for how long, Copy action items says Copied, disabled buttons say which Allow they need, the empty state points to Start once Join and Record are on, and the consent rows wrap on a phone.

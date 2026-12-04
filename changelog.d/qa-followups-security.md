@@ -1,6 +1,0 @@
-- Fix: links the app opens in your browser now need a real host and no embedded login, and `obsidian://open` links with stray quotes, spaces or control characters are refused.
-- Fix: a hub lookup can no longer probe for the sealed marker through an id with path separators.
-- Fix: the release workflow's checkouts no longer leave the repository token in the git config, and a CI guard keeps it that way.
-- Fix: a skill install link clicked on macOS now reaches the running app (`nyx://` and `loadout://` are registered in the app bundle).
-- Fix: the Nyx Agent config folder is also kept out of file indexing grants and rewind snapshots.
-- Chore: removed the unused Pulse sources commands and a dead skills-folder helper.

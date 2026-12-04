@@ -1,1 +1,0 @@
-- Local AI: when a local model's answer falls short (empty, cut off, a refusal, a give-up line or a loop), the automatic router starts the next turn on a stronger model for a while instead of staying light.

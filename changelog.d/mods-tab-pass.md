@@ -1,6 +1,0 @@
-- Fix: when the Mods page can't read this PC's games it says "Couldn't read the games on this PC." with the reason and a Retry. Before, it showed only the raw error and had no way back short of leaving the page.
-- Fix: View on a For you card opens that mod's drawer. Before, it only switched to the game's list, where the mod often wasn't on the first page.
-- Fix: the mod drawer says "on Nexus Mods" when the source names no author (before: "by  on Nexus Mods"), shows why the app won't install for the game even when the source lists no files, and says "<source> lists no files for this mod." instead of showing nothing.
-- Fix: a failed read on the Installed tab offers Retry and no longer stays on screen after picking another game.
-- Fix: on a phone the open mod's drawer stacks above the list instead of pushing the page sideways; on narrow desktops it shrinks before the page scrolls sideways.
-- Escape closes the mod drawer, and changing the source closes a drawer that belonged to the old source.

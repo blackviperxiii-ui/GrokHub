@@ -1,1 +1,0 @@
-- Settings: surface CLI proxy toggle errors, add Back and Try again controls on initial load error, submit the xAI API key on Enter, guard capability-gated sections on `goTo`, add Back and desktop version to remote Settings, expand Command Palette `SECTION_WORDS`, and support `Home`/`End` keyboard navigation in Settings nav lists.

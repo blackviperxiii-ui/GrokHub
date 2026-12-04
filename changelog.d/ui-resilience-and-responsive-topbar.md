@@ -1,5 +1,0 @@
-- Chat, Automations and every Settings page now contain a render error to the page itself, so the top bar, rail and Settings menus stay usable and offer Try again.
-- Narrow windows: the top bar wraps onto a second row, so there is no sideways scroll and the window buttons are never cut off.
-- Model Library, Pulse, Automations, Connectors and Memory no longer crash when an older or partial payload leaves a field out.
-- Local AI setup: pressing Continue right after Stop resumes the setup, and Not now no longer restarts it on the next launch. Playbooks has a Try again button when it fails to load.
-- Pictures for Nyx load on demand instead of all at start-up, and a dependency security update (`cross-spawn`).

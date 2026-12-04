@@ -1,2 +1,0 @@
-- Fix: the Command line page says "Project folder not available" instead of "Reading the project folder…" forever when the folder can't be read; the box keeps focus while a line is checked; Esc closes the first-run ask.
-- Command line: the up arrow now reaches commands remembered from earlier sessions, down returns to the half-typed line, remembered commands click back into the box, and Enter during text composition no longer runs the line.

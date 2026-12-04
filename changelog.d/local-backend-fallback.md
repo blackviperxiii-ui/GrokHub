@@ -1,1 +1,0 @@
-- Local AI: when a GPU backend crashes while loading (and the CPU then starts), or its first speed test is under half of what the CPU should do, GrokHub remembers it for two weeks and the next start uses the next backend the engine carries, then the CPU. A new GPU, driver or engine tries it again.

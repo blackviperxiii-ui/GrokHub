@@ -1,1 +1,0 @@
-- Core hygiene: remove dead retired cabin modules from `grokhub-core`, unify constant-time equality and terminal secret-prefix redaction helpers, and cover `grokhub-code` and `grokhub-desktop` in CI cross-checks and version guards.

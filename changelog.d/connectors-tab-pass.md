@@ -1,1 +1,0 @@
-- MCPs & Connectors: add `Try again` retry on initial connector load failure, report error-state `connectGithubToken` rows as errors, hide `Sign out` and `Disconnect…` in remote browser mode, and dismiss `ConnectorAdd` on `Escape`.
