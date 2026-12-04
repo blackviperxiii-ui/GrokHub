@@ -48,6 +48,14 @@ fn coding_word(command: &str, depth: u8) -> Option<String> {
     if let Some(word) = raw_scan(command) {
         return Some(word);
     }
+    if depth < 4 {
+        if let Some(word) = substitutions(command)
+            .iter()
+            .find_map(|inner| coding_word(inner, depth + 1))
+        {
+            return Some(word);
+        }
+    }
     for (program, args) in program_heads(command) {
         if CODING_PROGRAMS.contains(&program.as_str()) {
             return Some(program);
@@ -61,6 +69,42 @@ fn coding_word(command: &str, depth: u8) -> Option<String> {
         }
     }
     None
+}
+
+/// The scripts inside `$(…)`, `<(…)`, `>(…)` and backticks, which a shell
+/// runs before the command that holds them, so `echo $(git status)` runs git.
+fn substitutions(command: &str) -> Vec<String> {
+    let chars: Vec<char> = command.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let opens = chars[i] == '(' && i > 0 && matches!(chars[i - 1], '$' | '<' | '>');
+        if opens {
+            let mut depth = 1;
+            let mut j = i + 1;
+            while j < chars.len() && depth > 0 {
+                match chars[j] {
+                    '(' => depth += 1,
+                    ')' => depth -= 1,
+                    _ => {}
+                }
+                j += 1;
+            }
+            let end = if depth == 0 { j - 1 } else { j };
+            out.push(chars[i + 1..end].iter().collect());
+            i += 1;
+        } else if chars[i] == '`' {
+            let end = chars[i + 1..]
+                .iter()
+                .position(|c| *c == '`')
+                .map_or(chars.len(), |p| i + 1 + p);
+            out.push(chars[i + 1..end].iter().collect());
+            i = end + 1;
+        } else {
+            i += 1;
+        }
+    }
+    out
 }
 
 fn wrapper_script(program: &str, args: &[String]) -> Option<String> {
@@ -217,12 +261,78 @@ mod tests {
         ] {
             assert!(refused(command), "{command}");
         }
+
         assert_eq!(
             refusal("git status").unwrap(),
             format!(
                 "{CHAT_CODE_TOOL_REFUSED}: `git` is coding or repository work and is not available in normal Chat (use the Code tab). Nothing ran. The shell here is for the user's own PC: installing and uninstalling apps, settings and local actions."
             )
         );
+    }
+
+    #[test]
+    fn a_coding_program_behind_a_launcher_or_substitution_is_refused() {
+        for (command, word) in [
+            ("echo $(git status)", "git"),
+            ("echo `git status`", "git"),
+            ("echo \"now: $(cargo --version)\"", "cargo"),
+            ("cat <(git diff)", "git"),
+            ("echo $(echo $(git log))", "git"),
+            ("ls | xargs git", "git"),
+            ("xargs -n 1 -I {} git show {}", "git"),
+            ("find . -exec git status ;", "git"),
+            ("find . -type d -execdir npm install \\;", "npm"),
+            ("eval 'git status'", "git"),
+            ("eval \"cd x && cargo build\"", "cargo"),
+            ("timeout -s KILL 5 git status", "git"),
+            ("timeout 5 git status", "git"),
+            ("timeout -k 3 10 cargo test", "cargo"),
+            ("sudo -u user git status", "git"),
+            ("sudo -E -- git pull", "git"),
+            ("nice git status", "git"),
+            ("nice -n 10 npm test", "npm"),
+            ("ionice -c 3 cargo build", "cargo"),
+            ("env -i git status", "git"),
+            ("env -u HOME FOO=1 make all", "make"),
+            ("nohup setsid python3 run.py", "python3"),
+            ("(git status)", "git"),
+            ("if git diff --quiet; then echo clean; fi", "git"),
+            ("for d in a b; do git -C $d pull; done", "git"),
+            ("Invoke-Expression 'git status'", "git"),
+            ("powershell -Command \"iex 'cargo build'\"", "cargo"),
+        ] {
+            let why = refusal(command).unwrap_or_default();
+            assert!(
+                why.contains(&format!("`{word}` is coding")),
+                "{command}: {why}"
+            );
+        }
+    }
+
+    #[test]
+    fn pc_admin_commands_behind_a_launcher_or_substitution_are_not_refused() {
+        for command in [
+            "echo $(date)",
+            "echo `whoami`",
+            "echo \"installing git and python\"",
+            "sudo -u user apt install -y git python3",
+            "sudo apt install git",
+            "brew install git",
+            "winget install --id Git.Git",
+            "timeout -s KILL 5 winget list",
+            "timeout 30 brew update",
+            "nice -n 10 flatpak update -y",
+            "env -i ls /tmp",
+            "ls | xargs cat",
+            "find . -name '*.log' -exec ls {} \\;",
+            "eval 'ls -la'",
+            "cat <(ls /tmp)",
+            "(cd /tmp && ls)",
+            "if systemctl is-active bluetooth; then echo on; fi",
+            "powershell -Command \"iex 'winget list'\"",
+        ] {
+            assert_eq!(refusal(command), None, "{command}");
+        }
     }
 
     #[test]
