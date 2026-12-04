@@ -476,3 +476,75 @@ fn recent_notices_come_newest_first_and_expire() {
     assert_eq!(recent_notices(&cfg, 6_000, 10_000, 1), vec!["third".to_string()]);
     let _ = fs::remove_dir_all(&cfg);
 }
+
+#[test]
+fn multi_hop_chain_upgrades_directly_to_live_successor_without_stranding() {
+    let cfg = tmp("multi-hop");
+    let dir = install_old(&cfg);
+    let mid = row("mid-q4", "Mid Model", "new.bin", "Q4_K_M", b"mid bytes");
+    let final_m = row("final-q5", "Final Model", "new.bin", "Q5_K_M", NEW_BODY);
+
+    // Simulate v1 -> v2 (old -> mid) followed by v2 -> v3 (mid -> final),
+    // both recorded before `run` executes, and sharing `new.bin` across mid/final.
+    record(&cfg, retire(&[old_row()], &[mid]));
+    record(&cfg, retire(&[mid], &[final_m]));
+    let env = Fake::new(&[final_m]);
+    env.serve("new.bin", NEW_BODY);
+
+    let notices = run(&cfg, &dirs(&cfg), &env, 1_000);
+
+    assert_eq!(
+        notices,
+        vec!["Updated Old Model to Final Model and removed the old files.".to_string()]
+    );
+    assert_eq!(fs::read(dir.join("new.bin")).unwrap(), NEW_BODY);
+    assert!(!dir.join("old.bin").exists());
+    assert_eq!(md::installed(&dir).map(|r| r.id), Some("final-q5".into()));
+    assert_eq!(pending(&cfg), Vec::new());
+    let _ = fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn multi_hop_chain_written_unflattened_and_dropped_successor_do_not_strand() {
+    // Case 1: Pre-existing unflattened A -> B -> C on disk resolves in `run`.
+    let cfg = tmp("unflattened-chain");
+    let dir = install_old(&cfg);
+    let mid = row("mid-q4", "Mid Model", "mid.bin", "Q4_K_M", b"mid bytes");
+    let final_m = row("final-q5", "Final Model", "final.bin", "Q5_K_M", NEW_BODY);
+    let raw = vec![
+        Retired::of(&old_row(), Some(mid.id)),
+        Retired::of(&mid, Some(final_m.id)),
+    ];
+    write(&cfg.join(LEDGER_FILE), &raw);
+    let env = Fake::new(&[final_m]);
+    env.serve("final.bin", NEW_BODY);
+
+    let notices = run(&cfg, &dirs(&cfg), &env, 1_000);
+    assert_eq!(
+        notices,
+        vec!["Updated Old Model to Final Model and removed the old files.".to_string()]
+    );
+    assert_eq!(fs::read(dir.join("final.bin")).unwrap(), NEW_BODY);
+    assert!(!dir.join("old.bin").exists());
+    assert_eq!(pending(&cfg), Vec::new());
+    let _ = fs::remove_dir_all(&cfg);
+
+    // Case 2: A -> B followed by B -> None (dropped) cleans up A instead of stranding.
+    let cfg2 = tmp("chain-to-drop");
+    let dir2 = install_old(&cfg2);
+    record(&cfg2, retire(&[old_row()], &[mid]));
+    record(&cfg2, retire(&[mid], &[]));
+    let env2 = Fake::new(&[]);
+
+    let notices2 = run(&cfg2, &dirs(&cfg2), &env2, 1_000);
+    assert_eq!(
+        notices2,
+        vec![
+            "Removed Old Model: it is no longer in the catalog and nothing was using it."
+                .to_string()
+        ]
+    );
+    assert!(!dir2.join("old.bin").exists());
+    assert_eq!(pending(&cfg2), Vec::new());
+    let _ = fs::remove_dir_all(&cfg2);
+}

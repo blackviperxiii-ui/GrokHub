@@ -230,4 +230,77 @@ mod game_reload {
         assert!(!sampler.game.attempted);
         local_gov::reset_for_test();
     }
+
+    #[test]
+    fn reload_beside_game_returning_false_does_not_reset_attempted_or_retry_every_10s() {
+        let _lock = local_gov::test_lock();
+        local_gov::reset_for_test();
+        let dir = dir_with_light_model("game-reload-false");
+        let base = now_ms();
+        note_local_use(SidecarHolder::Chat, base - 60_000);
+        let mut sampler = Sampler::new();
+        start_game(&mut sampler, &dir, base);
+        let s = game_signals();
+
+        sampler.game.attempted = true;
+        sampler.game.co_run = true;
+        sampler.gov.force(Level::Throttle, base + 30_000);
+        local_gov::apply(Level::Throttle, local_gov::reason());
+        sampler.finish_co_run_start(false, &s, base + 30_000);
+
+        assert!(!sampler.game.co_run);
+        assert!(
+            sampler.game.attempted,
+            "a refused reload must stay marked attempted so it does not retry every 10s"
+        );
+        assert_eq!(local_gov::level(), Level::Unload);
+
+        for i in 4..8u64 {
+            sampler.tick_game_reload(&dir, &s, Some(room(20_000)), true, base + i * 10_000);
+            assert!(!sampler.game.co_run);
+            assert!(sampler.game.attempted);
+            assert_eq!(local_gov::level(), Level::Unload);
+        }
+        local_gov::reset_for_test();
+    }
+
+    #[test]
+    fn failed_async_co_run_load_clears_co_run_and_restores_unload() {
+        let _lock = local_gov::test_lock();
+        local_gov::reset_for_test();
+        let dir = dir_with_light_model("game-reload-async-fail");
+        let base = now_ms();
+        note_local_use(SidecarHolder::Chat, base - 60_000);
+        let mut sampler = Sampler::new();
+        start_game(&mut sampler, &dir, base);
+        let s = game_signals();
+
+        for i in 0..4u64 {
+            sampler.tick_game_reload(&dir, &s, Some(room(20_000)), true, base + i * 10_000);
+        }
+        assert!(sampler.game.co_run);
+        assert!(sampler.game.attempted);
+        assert_eq!(local_gov::level(), Level::Throttle);
+
+        // Wait for the spawned `Want::CoRun` thread to fail (no runtime binary in `dir`).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while local_sidecar::is_loaded_or_loading() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            !local_sidecar::is_loaded_or_loading(),
+            "WARMING must clear once the async load finishes"
+        );
+
+        // Next sample (even fast) sees the failure and restores Unload without retrying.
+        sampler.tick_game_reload(&dir, &s, Some(room(20_000)), false, base + 32_000);
+        assert!(!sampler.game.co_run);
+        assert!(sampler.game.attempted);
+        assert_eq!(local_gov::level(), Level::Unload);
+
+        sampler.tick_game_reload(&dir, &s, Some(room(20_000)), true, base + 40_000);
+        assert!(!sampler.game.co_run);
+        assert_eq!(local_gov::level(), Level::Unload);
+        local_gov::reset_for_test();
+    }
 }

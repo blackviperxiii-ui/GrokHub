@@ -130,6 +130,36 @@ static LAST_DONE_SECS: AtomicU64 = AtomicU64::new(0);
 static LAST_NEEDED_SECS: AtomicU64 = AtomicU64::new(0);
 /// A keep-warm load is running on its own thread.
 static WARMING: AtomicBool = AtomicBool::new(false);
+/// The background reload beside a game (`Want::CoRun`) failed before loading a
+/// model; cleared once [`super::local_sampler`] consumes it or a new attempt starts.
+static CO_RUN_FAILED: AtomicBool = AtomicBool::new(false);
+
+/// Resets [`WARMING`] on drop so panics or early returns never strand it `true`.
+struct WarmingGuard;
+
+impl Drop for WarmingGuard {
+    fn drop(&mut self) {
+        WARMING.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Marks a `Want::CoRun` background reload as failed on drop unless `ok` is set.
+struct CoRunGuard {
+    ok: bool,
+}
+
+impl Drop for CoRunGuard {
+    fn drop(&mut self) {
+        if !self.ok {
+            *CO_RUN_PICK.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            CO_RUN_FAILED.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+pub(super) fn take_co_run_failed() -> bool {
+    CO_RUN_FAILED.swap(false, Ordering::SeqCst)
+}
 /// Set when Local AI is turned off while a request runs: the sidecar stops as
 /// soon as the last request in flight finishes instead of after the idle timeout.
 static STOP_PENDING: AtomicBool = AtomicBool::new(false);
@@ -2404,8 +2434,10 @@ fn reload_in_background() {
     if WARMING.swap(true, Ordering::SeqCst) {
         return;
     }
+    let warming = WarmingGuard;
     let generation = WARM_GEN.load(Ordering::SeqCst);
     std::thread::spawn(move || {
+        let _warming = warming;
         if load(&dir, Want::Warm(generation)).is_ok() {
             health::log_to(
                 &dir,
@@ -2414,7 +2446,6 @@ fn reload_in_background() {
                 None,
             );
         }
-        WARMING.store(false, Ordering::SeqCst);
     });
 }
 
@@ -2970,6 +3001,7 @@ pub fn tick_scale(config_dir: &Path) {
         PENDING_STEP_UP.lock().expect("pending step up").take();
         return;
     }
+    let warming = WarmingGuard;
     PENDING_STEP_UP.lock().expect("pending step up").take();
     *WARM_NEED.lock().expect("warm need") = need;
     *WARM_KIND.lock().expect("warm kind") = kind;
@@ -2990,12 +3022,12 @@ pub fn tick_scale(config_dir: &Path) {
         "stepped up for a hard task"
     };
     std::thread::spawn(move || {
+        let _warming = warming;
         if load(&dir, Want::Warm(generation)).is_ok() {
             health::log_to(&dir, "warm", Some(why), None);
         }
         *WARM_NEED.lock().expect("warm need") = super::local_scale::Need::Normal;
         *WARM_KIND.lock().expect("warm kind") = None;
-        WARMING.store(false, Ordering::SeqCst);
     });
 }
 
@@ -3314,13 +3346,14 @@ pub fn tick_keep_warm(config_dir: &Path, needed: bool) {
     if loaded || WARMING.swap(true, Ordering::SeqCst) {
         return;
     }
+    let warming = WarmingGuard;
     let dir = config_dir.to_path_buf();
     let generation = WARM_GEN.load(Ordering::SeqCst);
     std::thread::spawn(move || {
+        let _warming = warming;
         if load(&dir, Want::Warm(generation)).is_ok() {
             health::log_to(&dir, "warm", Some("covering for the cloud"), None);
         }
-        WARMING.store(false, Ordering::SeqCst);
     });
 }
 
@@ -3361,11 +3394,17 @@ pub fn reload_beside_game(config_dir: &Path, model: PathBuf, mode: SidecarHolder
     if WARMING.swap(true, Ordering::SeqCst) {
         return false;
     }
+    let warming = WarmingGuard;
+    CO_RUN_FAILED.store(false, Ordering::SeqCst);
     *CO_RUN_PICK.lock().unwrap_or_else(|e| e.into_inner()) = Some(model.clone());
     let dir = config_dir.to_path_buf();
     let generation = WARM_GEN.load(Ordering::SeqCst);
     std::thread::spawn(move || {
+        let _warming = warming;
+        // Declare after `_warming` so `co_run` marks failure before `WARMING` clears.
+        let mut co_run = CoRunGuard { ok: false };
         if load(&dir, Want::CoRun(generation)).is_ok() {
+            co_run.ok = true;
             let name = model
                 .file_name()
                 .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
@@ -3384,7 +3423,6 @@ pub fn reload_beside_game(config_dir: &Path, model: PathBuf, mode: SidecarHolder
             let label = super::local_swap::catalog_for(&model).map_or(name, |m| m.name.to_string());
             local_gov::post_notice(&super::local_game_reload::loaded_notice(mode, &label));
         }
-        WARMING.store(false, Ordering::SeqCst);
     });
     true
 }

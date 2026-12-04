@@ -37,6 +37,38 @@ pub(crate) fn dirs(config_dir: &Path) -> Dirs {
     }
 }
 
+fn sidecar_uses_any(
+    model: &Path,
+    launch: Option<&nyx_agent::route::local_autoconfig::LaunchArgs>,
+    files: &[PathBuf],
+) -> bool {
+    files.iter().any(|f| f == model)
+        || launch.is_some_and(|la| {
+            la.draft
+                .as_ref()
+                .and_then(|d| d.model.as_ref())
+                .is_some_and(|d| files.iter().any(|f| f == d))
+                || la
+                    .projector
+                    .as_ref()
+                    .is_some_and(|p| files.iter().any(|f| f == &p.file))
+        })
+}
+
+fn release_with(
+    resident: &local_sidecar::Resident,
+    files: &[PathBuf],
+    unload: impl FnOnce(&Path) -> bool,
+) -> bool {
+    if resident.starting {
+        return false;
+    }
+    match &resident.chat {
+        Some(c) if sidecar_uses_any(&c.model, c.launch.as_ref(), files) => unload(&c.model),
+        _ => true,
+    }
+}
+
 impl Env for App<'_> {
     fn fetch(&self) -> &dyn Fetch {
         &self.fetch
@@ -51,8 +83,15 @@ impl Env for App<'_> {
     }
 
     fn in_use(&self, files: &[PathBuf]) -> bool {
-        let loaded = local_sidecar::loaded();
-        if loaded.as_ref().is_some_and(|l| files.contains(&l.model)) {
+        let resident = local_sidecar::resident();
+        if resident.starting {
+            return true;
+        }
+        if resident
+            .chat
+            .as_ref()
+            .is_some_and(|c| sidecar_uses_any(&c.model, c.launch.as_ref(), files))
+        {
             return true;
         }
         if local_sidecar::find_model(self.config_dir).is_some_and(|m| files.contains(&m)) {
@@ -61,16 +100,13 @@ impl Env for App<'_> {
         // A drafter's pairing isn't tracked per file: while a model is
         // loaded, drafters stay.
         let drafters = local_engine::drafters_dir(self.config_dir);
-        loaded.is_some() && files.iter().any(|f| f.starts_with(&drafters))
+        resident.chat.is_some() && files.iter().any(|f| f.starts_with(&drafters))
     }
 
     fn release(&self, files: &[PathBuf]) -> bool {
-        match local_sidecar::loaded() {
-            Some(l) if files.contains(&l.model) => {
-                local_sidecar::unload_for_opts("model replaced by a catalog update", &l.model, true)
-            }
-            _ => true,
-        }
+        release_with(&local_sidecar::resident(), files, |model| {
+            local_sidecar::unload_for_opts("model replaced by a catalog update", model, true)
+        })
     }
 
     fn free_mb(&self, dir: &Path) -> Option<u64> {

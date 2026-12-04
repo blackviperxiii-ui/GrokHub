@@ -23,6 +23,15 @@ const REDIRECTS_MAX: usize = 4;
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
 
+/// Resets [`RUNNING`] on drop so panics never leave catalog refresh wedged.
+struct RunningGuard;
+
+impl Drop for RunningGuard {
+    fn drop(&mut self) {
+        RUNNING.store(false, Ordering::SeqCst);
+    }
+}
+
 /// The newest release on a channel (`shell_update::find_release` live).
 pub(crate) type Find<'a> = &'a dyn Fn(&Path, Channel) -> Result<Release, String>;
 
@@ -39,20 +48,26 @@ pub fn start(config_dir: PathBuf) {
 
 /// One look when a day has passed, one at a time, only where local models run.
 pub fn tick(dir: &Path, now: u64) {
+    tick_with(|| {
+        let find = |dir: &Path, channel: Channel| crate::shell_update::find_release(dir, channel);
+        let mut get = |url: &str, cap: u64| download(dir, url, cap);
+        match run(dir, now, &find, &mut get) {
+            Ok(Some(v)) => eprintln!("model catalog: saved version {v}, used from the next start"),
+            Ok(None) => {}
+            Err(why) => eprintln!("model catalog: not updated: {why}"),
+        }
+        for note in crate::model_lifecycle::run(dir, now) {
+            eprintln!("model catalog: {note}");
+        }
+    });
+}
+
+fn tick_with(work: impl FnOnce()) {
     if !crate::capabilities::current().local_ai || RUNNING.swap(true, Ordering::SeqCst) {
         return;
     }
-    let find = |dir: &Path, channel: Channel| crate::shell_update::find_release(dir, channel);
-    let mut get = |url: &str, cap: u64| download(dir, url, cap);
-    match run(dir, now, &find, &mut get) {
-        Ok(Some(v)) => eprintln!("model catalog: saved version {v}, used from the next start"),
-        Ok(None) => {}
-        Err(why) => eprintln!("model catalog: not updated: {why}"),
-    }
-    for note in crate::model_lifecycle::run(dir, now) {
-        eprintln!("model catalog: {note}");
-    }
-    RUNNING.store(false, Ordering::SeqCst);
+    let _running = RunningGuard;
+    work();
 }
 
 /// [`tick`] with the network passed in. `Ok(Some(v))` when catalog `v` was

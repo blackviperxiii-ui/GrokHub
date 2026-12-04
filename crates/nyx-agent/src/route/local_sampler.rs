@@ -110,6 +110,7 @@ impl Sampler {
             local_gov::apply(Level::Normal, "normal use");
         }
         self.game = GameRun::default();
+        let _ = local_sidecar::take_co_run_failed();
         local_sidecar::tick_idle_unload();
     }
 
@@ -167,8 +168,13 @@ impl Sampler {
         if s.game != Some(true) {
             if self.game.phase.is_some() {
                 self.game = GameRun::default();
+                let _ = local_sidecar::take_co_run_failed();
             }
             return;
+        }
+        if self.game.co_run && local_sidecar::take_co_run_failed() {
+            self.game.co_run = false;
+            self.revert_from_co_run(s, now);
         }
         if !slow {
             return;
@@ -200,12 +206,8 @@ impl Sampler {
                 self.game.co_run = true;
                 self.gov.force(Level::Throttle, now);
                 local_gov::apply(Level::Throttle, local_gov::reason());
-                if !local_sidecar::reload_beside_game(config_dir, model, mode) {
-                    self.game.co_run = false;
-                    self.game.attempted = false;
-                    self.gov.force(Level::Unload, now);
-                    local_gov::apply(Level::Unload, local_gov::reason());
-                }
+                let started = local_sidecar::reload_beside_game(config_dir, model, mode);
+                self.finish_co_run_start(started, s, now);
             }
             Decision::Hold(hold) => {
                 if self.game.last_hold != Some(hold) {
@@ -219,6 +221,21 @@ impl Sampler {
                 }
             }
         }
+    }
+
+    fn finish_co_run_start(&mut self, started: bool, s: &Signals, now: u64) {
+        if !started {
+            self.game.co_run = false;
+            self.revert_from_co_run(s, now);
+        }
+    }
+
+    fn revert_from_co_run(&mut self, s: &Signals, now: u64) {
+        let want = g::target(s, &self.rules);
+        let level = want.map_or(Level::Unload, |w| w.level);
+        let reason = want.map_or(local_gov::reason(), |w| w.reason);
+        self.gov.force(level, now);
+        local_gov::apply(level, reason);
     }
 }
 

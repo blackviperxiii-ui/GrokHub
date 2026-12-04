@@ -370,12 +370,16 @@ pub struct Reminder {
     pub date_ms: u64,
 }
 
+fn default_on() -> bool {
+    true
+}
+
 /// What the radar remembers: when it last looked, what it already posted,
 /// and the release-day reminders.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Radar {
-    #[serde(default)]
+    #[serde(default = "default_on")]
     pub on: bool,
     #[serde(default)]
     pub last_check_ms: u64,
@@ -387,6 +391,18 @@ pub struct Radar {
     /// id, not a position: the list is rebuilt and re-sorted every day.
     #[serde(default)]
     pub next_seed: Option<u32>,
+}
+
+impl Default for Radar {
+    fn default() -> Self {
+        Self {
+            on: true,
+            last_check_ms: 0,
+            posted: BTreeSet::new(),
+            reminders: BTreeMap::new(),
+            next_seed: None,
+        }
+    }
 }
 
 impl Radar {
@@ -479,13 +495,10 @@ pub fn out_today_card(app_id: u32, r: &Reminder, now_ms: u64) -> UpdateCard {
 
 /// The saved radar. With no file yet the radar is on; once saved, its `on` stands.
 pub fn load(config_dir: &Path) -> Radar {
-    match std::fs::read_to_string(config_dir.join(FILE_NAME)) {
-        Ok(text) => serde_json::from_str(&text).unwrap_or_default(),
-        Err(_) => Radar {
-            on: true,
-            ..Radar::default()
-        },
-    }
+    std::fs::read_to_string(config_dir.join(FILE_NAME))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
 }
 
 pub fn save(config_dir: &Path, radar: &Radar) -> Result<(), String> {
@@ -858,6 +871,27 @@ mod tests {
         radar.on = false;
         save(&dir, &radar).unwrap();
         assert!(!load(&dir).on);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_radar_with_partial_or_corrupt_json_keeps_on_true() {
+        let dir =
+            std::env::temp_dir().join(format!("grokhub-radar-partial-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        std::fs::write(dir.join(FILE_NAME), "{}").unwrap();
+        assert!(load(&dir).on);
+
+        std::fs::write(dir.join(FILE_NAME), r#"{"lastCheckMs":1234}"#).unwrap();
+        let partial = load(&dir);
+        assert!(partial.on);
+        assert_eq!(partial.last_check_ms, 1234);
+
+        std::fs::write(dir.join(FILE_NAME), "not json").unwrap();
+        assert!(load(&dir).on);
+
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

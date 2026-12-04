@@ -18,7 +18,7 @@
 //! through, every hour, so a download that failed or a model in use is tried
 //! again later, also after a restart. Each result is a one-line notice.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -221,6 +221,46 @@ pub fn pending(config_dir: &Path) -> Vec<Retired> {
     read(&config_dir.join(LEDGER_FILE))
 }
 
+/// Follow multi-hop `replaced_by` chains inside `list` so intermediate retired
+/// hops never strand entries. When `live` is given, only targets present in the
+/// live catalog stay `Some`; missing targets or dead-end cycles resolve to
+/// `None` so [`run`] falls back to clean-up.
+fn resolve_chains(list: &mut [Retired], live: Option<&dyn Fn(&str) -> bool>) {
+    let by_id: BTreeMap<String, Option<String>> = list
+        .iter()
+        .map(|e| (e.id.clone(), e.replaced_by.clone()))
+        .collect();
+    for e in list.iter_mut() {
+        let Some(mut cur) = e.replaced_by.clone() else {
+            continue;
+        };
+        let mut visited = BTreeSet::new();
+        visited.insert(e.id.clone());
+        let resolved = loop {
+            if live.is_some_and(|is_live| is_live(&cur)) {
+                break Some(cur);
+            }
+            match by_id.get(&cur) {
+                Some(Some(next)) if next == &cur => {
+                    break live.is_none().then_some(cur);
+                }
+                Some(Some(next)) => {
+                    if !visited.insert(next.clone()) {
+                        break None;
+                    }
+                    cur = next.clone();
+                }
+                Some(None) => break None,
+                None => break live.is_none().then_some(cur),
+            }
+        };
+        if resolved != e.replaced_by {
+            e.replaced_by = resolved;
+            e.told = false;
+        }
+    }
+}
+
 /// Add `entries` to the list; a model already on it is updated.
 pub fn record(config_dir: &Path, entries: Vec<Retired>) {
     if entries.is_empty() {
@@ -233,6 +273,7 @@ pub fn record(config_dir: &Path, entries: Vec<Retired>) {
             None => all.push(e),
         }
     }
+    resolve_chains(&mut all, None);
     write(&config_dir.join(LEDGER_FILE), &all);
 }
 
@@ -442,25 +483,44 @@ fn failed(e: &Retired, new: &LocalModel, why: &str) -> Step {
     )))
 }
 
+fn already_live_successor(dir: &Path, e: &Retired, new: &LocalModel) -> bool {
+    e.id != new.id
+        && recorded(dir).is_some_and(|rec| rec.id == new.id)
+        && md::complete(dir, new)
+}
+
 fn replace(config_dir: &Path, dirs: &Dirs, env: &dyn Env, e: &Retired, new_id: &str) -> Step {
+    let Some(new) = env.lookup(new_id) else {
+        return clean_up(config_dir, dirs, env, e);
+    };
     let old_bases: Vec<PathBuf> = dirs.of(e.folder);
     let installed: Vec<(usize, &PathBuf)> = old_bases
         .iter()
         .enumerate()
-        .filter(|(_, d)| e.files.first().is_some_and(|f| d.join(f).is_file()))
+        .filter(|(_, d)| {
+            e.files.first().is_some_and(|f| d.join(f).is_file())
+                && !already_live_successor(d, e, new)
+        })
         .collect();
-    let Some(new) = env.lookup(new_id) else {
-        return Step::Keep(None);
-    };
     if installed.is_empty() {
+        let wanted = files_of(new);
+        let gone: Vec<String> = e
+            .files
+            .iter()
+            .filter(|f| !wanted.contains(f) && !env.keeps(e.folder, f))
+            .cloned()
+            .collect();
         for dir in &old_bases {
-            let wanted = files_of(new);
-            remove_files(dir, &e.files, |rel, _| {
-                wanted.iter().any(|w| w == rel) || env.keeps(e.folder, rel)
-            });
+            remove_files(dir, &gone, |_, _| false);
             let _ = fs::remove_dir_all(staging_dir(dir, &e.id));
         }
-        prune_refs(config_dir, &old_bases[0], Some(&e.id), &e.files);
+        let same_id = e.id == new.id;
+        prune_refs(
+            config_dir,
+            &old_bases[0],
+            (!same_id).then_some(&e.id[..]),
+            &gone,
+        );
         return Step::Gone(None);
     }
     let new_files = files_of(new);
@@ -557,6 +617,7 @@ pub fn run(config_dir: &Path, dirs: &Dirs, env: &dyn Env, now_ms: u64) -> Vec<St
         return Vec::new();
     }
     let before = list.clone();
+    resolve_chains(&mut list, Some(&|id| env.lookup(id).is_some()));
     let mut notices = Vec::new();
     list.retain_mut(|e| {
         let step = match e.replaced_by.clone() {
