@@ -19,6 +19,7 @@ use super::local_gov;
 use super::local_health as health;
 use super::local_swap::Plan;
 use nyx_core::local_draft as ld;
+use nyx_core::local_profile::Backend;
 use nyx_core::local_setup::LocalModel;
 use nyx_core::local_skills::TaskKind;
 
@@ -998,6 +999,8 @@ fn start_planned(
     let mut bare_cpu = launch.is_none() && local_gov::gpu_contended();
     // The first start's error, kept when the CPU retry fails too.
     let mut gpu_err: Option<String> = None;
+    // The backend that start used, for the record kept when the CPU ran.
+    let mut gpu_backend: Option<Backend> = None;
     // The drafter came off after it stopped a start (see below).
     let mut dropped_draft = false;
     // Whether the projector alone kept the last start from running (see
@@ -1044,6 +1047,7 @@ fn start_planned(
                 // The router sizes local turns by the context this server
                 // really has, not a fixed default.
                 if let Some(l) = launch.as_ref() {
+                    autoconfig::note_started(l);
                     super::local::set_ctx_cap(u64::from(l.ctx));
                     // When Ollama is up, prefer its effective num_ctx (Modelfile
                     // or GGUF), never above this server's window.
@@ -1059,6 +1063,10 @@ fn start_planned(
                 );
                 if let Some(why) = gpu_err.as_deref() {
                     health::log("gpu_fallback", Some(why));
+                    if let (Some(b), Some(p)) = (gpu_backend, autoconfig::profile()) {
+                        let why: String = why.chars().take(200).collect();
+                        autoconfig::note_backend_failed(&p, b, &why);
+                    }
                 }
                 if dropped_draft {
                     super::local_spec::draft_broke_start();
@@ -1138,7 +1146,10 @@ fn start_planned(
         if gpu_err.is_none() && retry_on_cpu(&err, &log, launch.as_ref(), bare_cpu) {
             gpu_err = Some(err);
             match launch.as_ref() {
-                Some(l) => launch = Some(autoconfig::on_cpu(l)),
+                Some(l) => {
+                    gpu_backend = Some(l.backend);
+                    launch = Some(autoconfig::on_cpu(l));
+                }
                 None => bare_cpu = true,
             }
             continue;

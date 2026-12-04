@@ -1270,6 +1270,39 @@ pub fn pair_refusal(override_ngl: Option<u32>, a: &LaunchArgs, on_gpu: bool) -> 
     }
 }
 
+/// A model that can't run on this computer at all, as a start reports it.
+pub const NO_FIT: &str = "this model is too big for this computer";
+
+/// The least memory the model needs: its file and the shortest context at q4.
+/// `Some((need_mb, have_mb))` when that is more than the GPU memory and RAM
+/// the computer has in total (not just free right now), so no setting or
+/// closing of other apps could make it run. A mixture-of-experts model, or
+/// one with its embeddings kept on disk, can run past its memory, so it is
+/// never counted here.
+pub fn too_big_for_machine(p: &LocalProfile, meta: &GgufMeta, on_disk: bool) -> Option<(u64, u64)> {
+    if meta.is_moe() || on_disk {
+        return None;
+    }
+    let need = need_mb(meta, 4_096, KvType::Q4, 1);
+    let plan = p.device_plan();
+    let have = if plan.unified() {
+        p.ram_mb.max(plan.vram_mb())
+    } else {
+        p.ram_mb + plan.vram_mb()
+    };
+    (need > have).then_some((need, have))
+}
+
+/// [`NO_FIT`] with the numbers, in GB.
+pub fn no_fit_message((need_mb, have_mb): (u64, u64)) -> String {
+    let gb = |mb: u64| mb.div_ceil(1_024);
+    format!(
+        "{NO_FIT}: it needs about {} GB and this computer has {} GB of memory; pick a smaller model",
+        gb(need_mb),
+        have_mb / 1_024
+    )
+}
+
 /// A planned launch, its `autotune.json` key and folder.
 pub type Planned = (LaunchArgs, String, PathBuf);
 
@@ -1293,11 +1326,15 @@ pub fn launch_with(
         key,
         dir,
         refusal,
+        too_big,
         ..
     }) = planned(binary, model, free)
     else {
         return Ok(None);
     };
+    if let Some(sizes) = too_big {
+        return Err(no_fit_message(sizes));
+    }
     if let Some(r) = refusal {
         if let Ok(mut last) = LAST_REFUSAL.lock() {
             *last = Some((model.to_path_buf(), r));
@@ -1433,6 +1470,8 @@ struct Planning {
     /// Where a vision launch that doesn't fit was sized, for the hold that
     /// keeps a picture turn from tearing down the running model for it again.
     projector_refusal: Option<PairRefusal>,
+    /// The model can't fit this computer's total memory: (needed, installed) MB.
+    too_big: Option<(u64, u64)>,
 }
 
 fn planned(binary: &Path, model: &Path, free: Option<FreeNow>) -> Option<Planning> {
@@ -1476,6 +1515,9 @@ pub fn vision_launch_with(
     let Some(p) = planned_as(binary, model, free, false, Some(&projector)) else {
         return Ok(None);
     };
+    if let Some(sizes) = p.too_big {
+        return Err(no_fit_message(sizes));
+    }
     if !p.projector_fits {
         return Err(PROJECTOR_NO_ROOM.into());
     }
@@ -1524,8 +1566,61 @@ fn backend_for(p: &LocalProfile, binary: &Path) -> Backend {
     let files = engine_files(binary);
     let files: Vec<&str> = files.iter().map(String::as_str).collect();
     let available = local_profile::engine_backends(&files);
-    // The speed test gates backends once card 5.3 caches it; until then the engine decides.
-    local_profile::choose_backend(p, &available, &|_| true)
+    let dir = tune_dir();
+    let build = dir
+        .as_deref()
+        .and_then(Path::parent)
+        .and_then(nyx_core::runtime_download::installed_build);
+    let now = nyx_core::now_ms();
+    // A backend that crashed or tested far slower than the CPU is skipped
+    // (see `local_backend`), so the next one the engine carries is chosen.
+    local_profile::choose_backend(p, &available, &|b| {
+        dir.as_deref().is_none_or(|d| {
+            !super::local_backend::failed(d, &super::local_backend::key(p, build, b), now)
+        })
+    })
+}
+
+/// The backend and placement of the start that is running now.
+static LAST_START: Mutex<Option<(Backend, Placement)>> = Mutex::new(None);
+
+/// Record the launch that just came up, for [`note_slow_gpu`].
+pub fn note_started(l: &LaunchArgs) {
+    if let Ok(mut last) = LAST_START.lock() {
+        *last = Some((l.backend, l.placement));
+    }
+}
+
+/// After the first-load bench: when the model ran wholly on a GPU backend and
+/// decoded under half of what the catalog says the CPU does, remember that
+/// backend as failed so the next start plans on the next one, then the CPU.
+/// Returns the reason it recorded.
+pub fn note_slow_gpu(model: &Path, decode_tok_s: f64) -> Option<String> {
+    let (backend, placement) = (*LAST_START.lock().ok()?)?;
+    if placement != Placement::Gpu {
+        return None;
+    }
+    let cpu_est = catalog_model_for(model)?.tok_s.cpu;
+    let why = super::local_backend::too_slow_for_a_gpu(backend, decode_tok_s, cpu_est)?;
+    let p = profile()?;
+    note_backend_failed(&p, backend, &why);
+    Some(why)
+}
+
+/// Remember that `backend` failed on this machine and engine, so the next
+/// launch plans on the next backend. `Cpu` has no verdict. Best effort.
+pub fn note_backend_failed(p: &LocalProfile, backend: Backend, why: &str) {
+    if backend == Backend::Cpu {
+        return;
+    }
+    let Some(dir) = tune_dir() else {
+        return;
+    };
+    let build = dir
+        .parent()
+        .and_then(nyx_core::runtime_download::installed_build);
+    let key = super::local_backend::key(p, build, backend);
+    let _ = super::local_backend::mark_failed(&dir, &key, why, nyx_core::now_ms());
 }
 
 /// The hardware read, and where `autotune.json` lives.
@@ -1714,6 +1809,7 @@ fn planned_as(
             }
         });
     let projector_refusal = (!projector_fits).then(|| refusal_of(&p, &args, state, now));
+    let too_big = too_big_for_machine(&p, &meta, ple.is_some());
     Some(Planning {
         args,
         plan,
@@ -1722,6 +1818,7 @@ fn planned_as(
         refusal,
         projector_fits,
         projector_refusal,
+        too_big,
     })
 }
 
