@@ -1,7 +1,7 @@
 // Auto setup (src-tauri/src/auto_setup.rs): the app sets itself up for this
 // PC and the person, and keeps tuning. Desktop only: the web app and the
 // tests get `null` and show nothing.
-import type { Theme } from "./api";
+import type { Theme } from "./apiTypes";
 import { applyTheme } from "./theme";
 import { call, inShell } from "./transport";
 

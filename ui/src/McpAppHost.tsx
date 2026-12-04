@@ -2,7 +2,7 @@
  * in a sandboxed iframe and talks to this page over postMessage JSON-RPC:
  * ui/initialize, tool-input / tool-result, tools/call, ui/open-link. */
 import { useEffect, useRef, useState } from "react";
-import { convertFileSrc, call as invoke, inShell } from "./transport";
+import { mcpAppCallTool, mcpAppFrameUrl, mcpAppInitialize } from "./api";
 import { PRODUCT_NAME } from "./brand";
 import { openExternal, externalUrlOk } from "./external";
 
@@ -26,7 +26,7 @@ const PROTOCOL = "2026-01-26";
  * mcp_app_frame.rs): a `srcdoc` frame would inherit this page's CSP, which
  * blocks the app's inline script. It asks for the app's HTML when it loads. */
 function frameUrl(): string {
-  return inShell() ? convertFileSrc("frame", "mcp-app") : "/mcp-app-frame";
+  return mcpAppFrameUrl();
 }
 
 export function McpAppHost({ id, app }: { id: string; app: McpAppPayload }) {
@@ -89,12 +89,7 @@ export function McpAppHost({ id, app }: { id: string; app: McpAppPayload }) {
           let hostInfo = { name: PRODUCT_NAME, version: "0" };
           let hostCapabilities = { serverTools: {}, serverResources: {} };
           try {
-            const init = await invoke<{
-              protocolVersion: string;
-              hostInfo: { name: string; version: string };
-              hostCapabilities: { serverTools: object; serverResources: object };
-              hostContext: object;
-            }>("mcp_app_initialize");
+            const init = await mcpAppInitialize();
             if (!stillHere()) return;
             hostInfo = init.hostInfo;
             hostCapabilities = init.hostCapabilities;
@@ -151,11 +146,7 @@ export function McpAppHost({ id, app }: { id: string; app: McpAppPayload }) {
           const params = (msg.params ?? {}) as { name?: string; arguments?: unknown };
           const name = typeof params.name === "string" ? params.name : "";
           try {
-            const result = await invoke<unknown>("mcp_app_call_tool", {
-              server: app.server,
-              name,
-              arguments: params.arguments ?? {},
-            });
+            const result = await mcpAppCallTool(app.server, name, params.arguments ?? {});
             if (!stillHere()) return;
             reply({ id: msg.id ?? null, result });
             setStatus("");

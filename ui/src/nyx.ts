@@ -5,19 +5,9 @@
 import { useEffect, useRef, useState } from "react";
 import { NYX_ANIM_BASE } from "./brand";
 import type { Item } from "./Chat";
-import { call } from "./transport";
+import { nyxLook as apiNyxLook, nyxTiles, type Mood, type NyxLook } from "./api";
 
-export { NYX_ANIM_BASE };
-
-/** What the chat can be doing. The shell watches no games, so no Gaming. */
-export type Mood = "working" | "doctor" | "reading" | "writing" | "thinking" | "hanging-out";
-
-/** One set of poses as repo paths (`brand/nyx/actions/coding/2.jpg`). */
-export interface NyxLook {
-  set: string;
-  poses: string[];
-  explicit: boolean;
-}
+export { NYX_ANIM_BASE, nyxTiles, type Mood, type NyxLook };
 
 /** Animated clip URLs for a Nyx card (AV1 WebM primary, H.264 MP4 fallback). */
 export interface NyxClip {
@@ -95,12 +85,7 @@ export function lookArgs(activity: string): { tool?: string; mood?: Mood } {
 
 /** The desktop's set for the voice in use; null when that voice has no art. */
 export function nyxLook(activity: string): Promise<(NyxLook & { mood: Mood }) | null> {
-  return call<(NyxLook & { mood: Mood }) | null>("nyx_look", lookArgs(activity));
-}
-
-/** Settings → Personality's picture paths, by preset id. Desktop only. */
-export function nyxTiles(ids: string[]): Promise<Record<string, string>> {
-  return call<Record<string, string>>("nyx_tiles", { ids });
+  return apiNyxLook(lookArgs(activity));
 }
 
 /** Which pose of a set shows. The first time a set comes on it shows its

@@ -2,12 +2,16 @@
 // app the same commands run on the paired desktop (./transport).
 import {
   call as invoke,
+  convertFileSrc,
   currentWebview,
   GAP_EVENT,
   inShell,
   subscribe,
   type UnlistenFn,
 } from "./transport";
+import type { ModRow, Mood, NyxLook, RunResult, StageOutcome, Staged, Theme } from "./apiTypes";
+
+export type { ModRow, Mood, NyxLook, RunResult, StageOutcome, Staged, Theme };
 
 /** How chat handles tools that change things (the cabin's permission mode). */
 export type Approvals = "auto" | "always";
@@ -422,9 +426,6 @@ export function clearProfilePicture(): Promise<Profile> {
   return invoke<Profile>("clear_profile_picture");
 }
 
-export type Theme =
-  "system" | "dark" | "ops-dark" | "oled-black" | "soft-charcoal" | "light";
-
 export function setTheme(theme: Theme): Promise<Settings> {
   return invoke<Settings>("set_theme", { theme });
 }
@@ -600,24 +601,6 @@ export function tellMain(
   answer: string,
 ): Promise<Told> {
   return invoke<Told>("tell_main", { conversationId, question, answer });
-}
-
-/** A file waiting on the composer (src-tauri/src/attach.rs). */
-export interface Staged {
-  /** The copy in the chat's folder; send it back with the message. */
-  path: string;
-  name: string;
-  kind: "image" | "text" | "document";
-  /** "Picture shot.png", "File notes.md". */
-  label: string;
-  /** The note when the chat's model can't read it; it won't send. */
-  status: string | null;
-}
-
-/** One picked or dropped file: staged, or why not. */
-export interface StageOutcome {
-  staged: Staged | null;
-  error: string | null;
 }
 
 /** A pasted or dropped file's bytes, as base64. */
@@ -1213,12 +1196,6 @@ export interface AutomationRow {
   wait: string;
   /** Delivery · run · completion line; empty while clear. */
   lifecycle: string;
-}
-
-export interface RunResult {
-  text: string;
-  error: string;
-  stop: string;
 }
 
 /** The local wall clock, so next-run times read in the user's own zone. */
@@ -6899,22 +6876,6 @@ export interface ModGamesView {
   offline: boolean;
 }
 
-/** One mod in a list. */
-export interface ModRow {
-  id: string;
-  name: string;
-  author: string;
-  summary: string;
-  downloads: number;
-  likes: number;
-  /** Unix seconds, 0 when the source didn't say. */
-  updated: number;
-  /** The mod's page on the web. */
-  pageUrl: string;
-  iconUrl: string | null;
-  categories: string[];
-}
-
 export interface ModPage {
   mods: ModRow[];
   page: number;
@@ -6993,3 +6954,33 @@ export type PanelElement =
   | { type: "button"; label: string; action: string }
   | { type: "input"; id: string; label: string; placeholder?: string; value?: string }
   | { type: "progress"; label: string; value: number };
+
+export interface McpAppInitializeResult {
+  protocolVersion: string;
+  hostInfo: { name: string; version: string };
+  hostCapabilities: { serverTools: object; serverResources: object };
+  hostContext: object;
+}
+
+/** Frame URL for an MCP App sandbox: custom protocol inside Tauri, web route in browser. */
+export function mcpAppFrameUrl(): string {
+  return inShell() ? convertFileSrc("frame", "mcp-app") : "/mcp-app-frame";
+}
+
+export function mcpAppInitialize(): Promise<McpAppInitializeResult> {
+  return invoke<McpAppInitializeResult>("mcp_app_initialize");
+}
+
+export function mcpAppCallTool(server: string, name: string, args: unknown): Promise<unknown> {
+  return invoke<unknown>("mcp_app_call_tool", { server, name, arguments: args });
+}
+
+/** The desktop's set for the voice in use; null when that voice has no art. */
+export function nyxLook(args: { tool?: string; mood?: Mood }): Promise<(NyxLook & { mood: Mood }) | null> {
+  return invoke<(NyxLook & { mood: Mood }) | null>("nyx_look", args);
+}
+
+/** Settings → Personality's picture paths, by preset id. Desktop only. */
+export function nyxTiles(ids: string[]): Promise<Record<string, string>> {
+  return invoke<Record<string, string>>("nyx_tiles", { ids });
+}

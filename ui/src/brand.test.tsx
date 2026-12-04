@@ -13,7 +13,7 @@ import { Pair } from "./Pair";
 import indexHtml from "../index.html?raw";
 
 // Every UI source except tests and brand.ts itself.
-const sources = import.meta.glob<string>(["./*.ts", "./*.tsx", "!./*.test.*", "!./brand.ts"], {
+const sources = import.meta.glob<string>(["./**/*.{ts,tsx}", "!./**/*.test.*", "!./brand.ts"], {
   query: "?raw",
   import: "default",
   eager: true,
