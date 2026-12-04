@@ -213,7 +213,7 @@ fn takes_text_edits(input: &LoopIn<'_>) -> bool {
 
 pub(super) enum StepOutcome {
     Ready {
-        turn: TurnOutput,
+        turn: Box<TurnOutput>,
         last_assistant: String,
         turn_request: String,
     },
@@ -569,7 +569,7 @@ pub(super) fn stream_and_decode_step(
     }
 
     StepOutcome::Ready {
-        turn,
+        turn: Box::new(turn),
         last_assistant,
         turn_request,
     }

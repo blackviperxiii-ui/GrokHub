@@ -1,0 +1,1 @@
+- Local AI: the model list's measured speeds now come only from this computer's own speed tests, so a copied settings folder or a changed GPU can't show another machine's number.

@@ -779,3 +779,29 @@ fn auto_switch_too_slow_defaults_off_and_applies_to_sidecar() {
     apply(&LocalAiConfig::default());
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn the_machine_reading_files_bench_speeds_under_the_key_the_engine_uses() {
+    let gpus = vec![gpu("NVIDIA GeForce RTX 4070", 12_282)];
+    let m = machine(gpus.clone(), 32_768);
+    let live = lp::LocalProfile {
+        os: "linux",
+        arch: "x86_64",
+        gpus,
+        cpu: lp::CpuInfo::new(16, 8, 0, CpuSimd::Avx2),
+        ram_mb: 32_768,
+        free_ram_mb: Some(24_000),
+        power: lp::PowerInfo::default(),
+        thermal: lp::Thermal::Nominal,
+        free_disk_mb: 500_000,
+        disk_kind: lp::DiskKind::Unknown,
+        ram_speed_mhz: None,
+    };
+    let key = "NVIDIA GeForce RTX 4070:12282:32768:Unknown";
+    assert_eq!(bench_key_from(&m, None), key);
+    assert_eq!(bench_key_from(&m, Some(&live)), key);
+    assert_eq!(
+        bench_key_from(&machine(Vec::new(), 8_192), None),
+        "cpu:0:8192:Unknown"
+    );
+}

@@ -1934,9 +1934,8 @@ mod tests {
 
     #[test]
     fn the_powershell_script_for_cargo_test_is_the_prelude_the_command_and_the_exit_epilogue() {
-        let expected = concat!(
-            "$GrokHubUtf8 = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = $GrokHubUtf8; $PSDefaultParameterValues['Out-File:Encoding'] = 'utf8'; $ProgressPreference = 'SilentlyContinue'; try { [Console]::OutputEncoding = $GrokHubUtf8 } catch {}; try { [Console]::InputEncoding = $GrokHubUtf8 } catch {}\n",
-        );
+        let expected =
+            "$GrokHubUtf8 = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = $GrokHubUtf8; $PSDefaultParameterValues['Out-File:Encoding'] = 'utf8'; $ProgressPreference = 'SilentlyContinue'; try { [Console]::OutputEncoding = $GrokHubUtf8 } catch {}; try { [Console]::InputEncoding = $GrokHubUtf8 } catch {}\n";
         let epilogue = concat!(
             "cargo test\n",
             "$GrokHubOk = $?; $GrokHubCode = $global:LASTEXITCODE; $GrokHubErr = if ($Error.Count -gt 0) { $Error[0] } else { $null }\n",

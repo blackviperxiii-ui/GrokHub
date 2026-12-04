@@ -1243,7 +1243,7 @@ fn best_uncensored(n: &Now<'_>) -> Option<PathBuf> {
         n.on_disk
             .iter()
             .filter(|(m, p)| m.uncensored() && coding_ok(m) && !n.refused.contains(p))
-            .filter(|(m, _)| !only_fitting || fits_now(*m))
+            .filter(|(m, _)| !only_fitting || fits_now(m))
             .max_by(|(a, _), (b, _)| {
                 local_skills::skill(a, TaskKind::Adult)
                     .cmp(&local_skills::skill(b, TaskKind::Adult))

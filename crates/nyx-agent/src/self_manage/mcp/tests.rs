@@ -346,8 +346,10 @@ fn a_token_connection_runs_with_no_park_and_the_token_never_shows() {
     let _pin = crate::perm::ConfigGuard::set(&cabin);
     let token = "sk-abcdefghijklmnopqrstuv";
     let mut server = SelfServer::new(&cabin);
-    let mut io = FakeIo::default();
-    io.secret = Some(token.into());
+    let mut io = FakeIo {
+        secret: Some(token.into()),
+        ..Default::default()
+    };
     init(&mut server, &mut io, true);
     let (ok, text) = call(
         &mut server,

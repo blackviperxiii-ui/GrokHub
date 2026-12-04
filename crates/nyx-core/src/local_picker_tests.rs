@@ -848,3 +848,49 @@ fn legacy_bench_json_loads_without_deleting_legacy_files() {
     assert_eq!(e.prefill_tok_s, None);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_bench_cache_for_one_machine_never_returns_another_machines_speed() {
+    let mut bench = BenchCache::new();
+    bench.insert_measured(
+        "old-gpu:8192:16384:ssd",
+        "qwen",
+        Some(9000),
+        40.0,
+        Some(900.0),
+    );
+    bench.insert_measured("this-pc:0:8192:ssd", "qwen", Some(8000), 6.0, Some(60.0));
+    bench.insert("legacy".into(), 12.0);
+
+    // Without a machine the newest engine build wins, whichever PC it was on.
+    assert_eq!(bench.get("qwen"), Some(40.0));
+
+    let here = bench.clone().for_machine("this-pc:0:8192:ssd");
+    assert_eq!(here.get("qwen"), Some(6.0));
+    assert_eq!(here.get("legacy"), Some(12.0));
+    assert_eq!(here.len(), 2);
+
+    let other = bench.for_machine("another-pc:0:4096:hdd");
+    assert_eq!(other.get("qwen"), None);
+    assert_eq!(other.get("legacy"), Some(12.0));
+}
+
+#[test]
+fn load_for_reads_only_this_machines_file_entries() {
+    let dir = std::env::temp_dir().join(format!("bench-scope-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut bench = BenchCache::new();
+    bench.insert_measured("a:0:8192:ssd", "m", None, 11.0, None);
+    bench.insert_measured("b:0:8192:ssd", "m", None, 22.0, None);
+    bench.save(&dir).unwrap();
+    assert_eq!(
+        BenchCache::load_for(&dir, "a:0:8192:ssd").get("m"),
+        Some(11.0)
+    );
+    assert_eq!(
+        BenchCache::load_for(&dir, "b:0:8192:ssd").get("m"),
+        Some(22.0)
+    );
+    assert_eq!(BenchCache::load_for(&dir, "c:0:8192:ssd").get("m"), None);
+    let _ = std::fs::remove_dir_all(&dir);
+}

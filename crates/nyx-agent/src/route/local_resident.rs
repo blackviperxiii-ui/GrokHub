@@ -903,7 +903,7 @@ mod tests {
 
     #[test]
     fn try_reserve_decline_keeps_prev_hold_until_reserve_after_gives_up() {
-        let _one = crate::perm::ConfigGuard::set(&crate::harness::test_dir("res-prev"));
+        let _one = crate::perm::ConfigGuard::set(crate::harness::test_dir("res-prev"));
         super::super::local_scale::clear_room();
         super::super::local_scale::set_room(
             Room {
