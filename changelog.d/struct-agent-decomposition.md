@@ -1,0 +1,1 @@
+- Decompose `grokhub-agent` turn loop (`run/`) and extract inline test suites for `run` and `local_sidecar`, unifying shared config-directory resolution onto `perm::shared_config_dir`.

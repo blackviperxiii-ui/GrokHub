@@ -1,0 +1,747 @@
+//! Agent loop. Turns stop when the model stops calling tools and the goal
+//! checklist has nothing open ([`crate::drive`]), or at the caller's turn cap
+//! (`max_turns` 0 means none).
+
+mod compact;
+mod events;
+mod finalize;
+mod job_tools;
+mod prepare;
+mod repeats;
+mod stream;
+mod tool_exec;
+
+use std::collections::{HashSet, VecDeque};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use crate::gate::{Gate, PermitWait};
+use crate::tasks::TaskHub;
+use crate::tools::DesktopOps;
+use crate::{CancelToken, InputItem, ModelClient, Usage};
+
+#[allow(unused_imports)]
+pub(crate) use events::{emit_panel, emit_tool, emit_tool_with_app};
+pub(crate) use job_tools::{bind_narrower_tool_set, has_job_tool_set};
+pub use job_tools::{bind_job_tool_set, clear_job_tool_set, JobToolSetGuard};
+#[allow(unused_imports)]
+pub(crate) use tool_exec::{push_output, push_refusal};
+
+#[cfg(test)]
+pub(crate) use crate::route::handoff::RESUME_NOTE;
+
+#[cfg(test)]
+use compact::{own_start, settle};
+#[cfg(test)]
+use events::user_message;
+#[cfg(test)]
+use job_tools::bound_job_tool_set;
+#[cfg(test)]
+use prepare::{holds_outside_text, hosted_for_step, scrub_turn_labels};
+#[cfg(test)]
+use repeats::escalate_on_stall;
+#[cfg(test)]
+use stream::{promote_written_calls, MAX_RESUMES};
+#[cfg(test)]
+use tool_exec::{action_line, is_image_tool, may_call_image_tool};
+
+/// The refusal when the model tries to add an automation on a turn that
+/// was only a greeting ("good morning", "hey"): a hello is not a job.
+pub const GREETING_NO_AUTOMATION: &str =
+    "Not added: the user only said hello, so no automation was made. \
+Reply to the greeting. Offer an automation only when they ask for one.";
+/// What a call that already ran [`repeats::REPEAT_LIMIT`] times gets back instead of running.
+pub const REPEAT_REPLAN: &str = "not run: the same call already ran twice. Stop repeating it. \
+Re-read the goal, say in one line what you tried, then pick a different approach \
+(another tool, another route or a smaller sub-step) and go on.";
+/// Told to the user after two searches in one turn come back empty.
+pub const SEARCH_EMPTY_STOP: &str =
+    "I stopped searching. Two searches in this turn came back with nothing.";
+/// What a later tool call gets once the picture the user asked for is done.
+pub const REQUEST_DONE: &str = "not run: that request is already done.";
+/// Order 0.095: image tools only run when this turn clearly asks for a picture.
+pub const IMAGE_NOT_ASKED: &str =
+    "not run: no picture was asked for. Call image_generate only when the user asks for an image or picture.";
+/// Tool calls from a length-truncated model reply are failed unexecuted.
+pub const TRUNCATED_TOOL: &str =
+    "not run: your reply was cut off at the output limit; resend smaller steps";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StopReason {
+    EndTurn,
+    Cancelled,
+    Halted,
+    MaxTurns,
+    Error(String),
+}
+
+/// Cut-off replies in a row before the run stops instead of asking again.
+pub const TRUNCATED_STREAK_LIMIT: u32 = 3;
+
+/// Replies in a row whose tool-call arguments don't parse that the model gets
+/// to try again before the run stops. Each one sees the parse error.
+pub const BAD_ARGS_RETRIES: u32 = 2;
+/// What each call of the reply that runs out of retries gets back.
+pub const BAD_ARGS_TOOL: &str =
+    "not run: three replies in a row sent tool arguments that were not a JSON object";
+const BAD_ARGS_STOP: &str = "I stopped here: my tool calls kept coming out garbled. \
+Say continue and I'll try again.";
+
+const TRUNCATED_STOP: &str = "I stopped here: my last three replies were cut off at the output \
+limit before they finished. Say continue and I'll go on in smaller steps.";
+
+/// Shown when a busy model still couldn't answer after the turn's resumes.
+pub const BUSY_GAVE_UP: &str = "The model is too busy to answer right now, so I stopped after several tries. Send it again in a minute, or pick another model.";
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum LoopEvent {
+    Text(String),
+    Thought(String),
+    Tool {
+        id: String,
+        name: String,
+        status: String,
+        detail: String,
+        image: Option<String>,
+    },
+    Usage(Usage),
+    /// Context meter for the usage event that follows.
+    Meter {
+        used: u64,
+        limit: u64,
+    },
+    Compact {
+        started: bool,
+        usage: Usage,
+        error: Option<String>,
+        /// Set on the finish of a compaction xAI's server ran.
+        server: Option<grokhub_core::wire::CompactDetail>,
+    },
+    Permission {
+        id: String,
+        name: String,
+        action: String,
+        reason: String,
+        /// A hard-class step: only a person at this computer may allow it.
+        hard: bool,
+    },
+    Elicit(crate::mcp::ElicitView),
+    /// A background command, monitor, or subagent row for the existing Tasks list.
+    Task {
+        id: String,
+        title: String,
+        done: bool,
+    },
+    /// Plan text for the existing plan card. `replace` is always true on the wire.
+    Plan(String),
+    /// Live todo list snapshot emitted whenever `todo_write` or workflow seeding runs.
+    Todos(Vec<crate::session_tools::TodoItem>),
+    /// A findings card body ([`grokhub_core::findings::Findings::to_body`]),
+    /// shown after the reply.
+    Findings(String),
+    /// A panel `show_panel` drew, whole, for the chat to show. The tool row
+    /// is clipped, so the spec travels on its own. `id` is the call's.
+    Panel {
+        id: String,
+        spec: serde_json::Value,
+    },
+    /// An MCP App view to host in a sandboxed iframe. `id` is the tool call's.
+    McpApp {
+        id: String,
+        app: crate::mcp::McpAppView,
+    },
+    /// The current attempt's text is dropped. The host cuts the reply back to
+    /// its length before that attempt. Emitted before a repair continue whose
+    /// attempt made no tool call.
+    DraftDropped,
+    /// Grounding check on the final reply: cites repo paths that failed verification.
+    /// When `replaced_text` is `Some`, a heavy skill reply was replaced with that message.
+    Unverified {
+        paths: Vec<String>,
+        replaced_text: Option<String>,
+    },
+    /// Undo-send hold on call `id`: `state` is holding, sent, undone or
+    /// stopped; `seconds` is the window the bar counts down.
+    SendHold {
+        id: String,
+        label: String,
+        state: String,
+        seconds: u64,
+    },
+}
+
+/// Maximum pending mid-turn steering interjections buffered per turn.
+pub const MAX_STEER_QUEUE: usize = 32;
+
+#[derive(Clone)]
+pub struct SteerQueue {
+    inner: Arc<Mutex<VecDeque<String>>>,
+}
+
+impl SteerQueue {
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(VecDeque::new())),
+        }
+    }
+
+    pub fn push(&self, text: impl Into<String>) {
+        let _ = self.try_push(text);
+    }
+
+    /// Enqueue a non-empty steering interjection, bounded by [`MAX_STEER_QUEUE`].
+    /// Returns `false` if `text` is blank; drops the oldest queued item if full.
+    pub fn try_push(&self, text: impl Into<String>) -> bool {
+        let text = text.into();
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let mut queue = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if queue.len() >= MAX_STEER_QUEUE {
+            queue.pop_front();
+        }
+        queue.push_back(trimmed.to_string());
+        true
+    }
+
+    pub fn len(&self) -> usize {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+    }
+
+    pub fn drain(&self) -> Vec<String> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+            .collect()
+    }
+}
+
+impl Default for SteerQueue {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub trait HaltCheck {
+    fn halted(&self) -> bool;
+}
+
+pub struct LoopIn<'a> {
+    pub client: &'a dyn ModelClient,
+    pub workspace: &'a Path,
+    pub model: &'a str,
+    pub effort: Option<&'a str>,
+    pub system: &'a str,
+    pub conversation_id: &'a str,
+    pub max_turns: u32,
+    /// Already counted this session. Events and the returned total include it.
+    pub usage_base: Usage,
+    pub cancel: &'a CancelToken,
+    pub steer: &'a SteerQueue,
+    pub halt: &'a dyn HaltCheck,
+    pub gate: Gate,
+    pub desktop: Option<&'a dyn DesktopOps>,
+    pub permits: &'a dyn PermitWait,
+    /// `None` keeps gate v0. The native engine passes the loaded policy.
+    pub perms: Option<&'a crate::perm::Policy>,
+    /// Model context window. `0` disables auto-compact.
+    pub context_length: u64,
+    /// Background commands and monitors for this session. `None` in tests that do not spawn.
+    pub tasks: Option<Arc<TaskHub>>,
+    /// 0 is the root run. A child of a child is 2 and cannot spawn.
+    pub depth: u32,
+    /// Set on a subagent so commands it starts die with it.
+    pub agent_id: Option<&'a str>,
+    /// Shared with worker threads. `None` refuses `spawn_subagent`.
+    pub shared_client: Option<Arc<dyn ModelClient + Send + Sync>>,
+    pub shared_permits: Option<Arc<dyn PermitWait + Send + Sync>>,
+    pub shared_desktop: Option<Arc<dyn DesktopOps + Send + Sync>>,
+}
+
+pub struct LoopOut {
+    pub stop: StopReason,
+    pub usage: Usage,
+    /// A summary replaced older history. The caller records a compaction marker.
+    pub compacted: bool,
+    /// After a compaction, what became of this turn's own items.
+    pub turn: Option<TurnKept>,
+    /// What the run's own calls did, for a helper's result.
+    pub(crate) kept: Kept,
+}
+
+/// What a run's own calls did, kept past every way the run ends.
+#[derive(Debug, Default)]
+pub(crate) struct Kept {
+    /// Files `write` and `search_replace` changed, first changed first.
+    pub(crate) modified_paths: Vec<String>,
+    /// The changes no check has covered yet.
+    pub(crate) fresh: crate::checkpoint::Fresh,
+    /// The run's tool calls with how each ended, refused ones too.
+    pub(crate) ran: Vec<crate::post_check::Ran>,
+    /// The unchecked changes a helper was already sent back to check.
+    pub(crate) noted: Vec<String>,
+}
+
+/// What compactions did to a turn's own items, which no earlier saved turn
+/// holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TurnKept {
+    /// Where the ones still in the history start.
+    pub from: usize,
+    /// Asks and replies of the turn that compactions folded away.
+    pub folded: usize,
+}
+
+/// Mutable per-turn state threaded across the loop stages inside [`run_turn`].
+struct TurnState {
+    usage: Usage,
+    gate: Gate,
+    ask_at: usize,
+    compacted_once: Option<TurnKept>,
+    last_tools: Vec<serde_json::Value>,
+    turns_since_compact: u32,
+    overflow_compacted: bool,
+    recalled: bool,
+    nested_agents: crate::prompt::NestedAgents,
+    repeats: repeats::Repeats,
+    empty_searches: u32,
+    image_produced_in_turn: bool,
+    shell_image_cmds: HashSet<String>,
+    breaker: crate::denials::Breaker,
+    stop_hook_active: bool,
+    truncated_streak: u32,
+    bad_args_streak: u32,
+    text_edit_retries: u32,
+    schema_repairs: u32,
+    stall: crate::stall::Stall,
+    stall_tracker: crate::stall::StallTracker,
+    step_model: Option<String>,
+    nonstop_guard: Option<crate::code_panel::NonstopGuard>,
+    edited_files_in_turn: HashSet<String>,
+    pushback: bool,
+    drive: Option<crate::drive::Drive>,
+    evidence: usize,
+    after_empty: bool,
+    credit_noted: bool,
+    unbacked_noted: bool,
+    announced_noted: bool,
+    unread_noted: bool,
+    announced_repair: bool,
+    require_tool_next: bool,
+    handback_noted: bool,
+    mcp_miss_noted: bool,
+    last_step_failed: bool,
+    missed_mcp_server: Option<String>,
+    pushed_unchecked: Vec<String>,
+    casual: bool,
+    post_mark: Option<(usize, Option<crate::post_check::Ran>)>,
+    post_notes: usize,
+    cited: Vec<String>,
+    close_continued: bool,
+    close_steps: Vec<String>,
+    close_surfaced: bool,
+    written_handled: bool,
+    edit_verify: crate::edit_verify::EditVerifyState,
+    verify_escalated: bool,
+    read_ledger: crate::grounding::ReadLedger,
+    heavy_skill_active: bool,
+    brief: Option<crate::brain::Brief>,
+    checkpoint_at: usize,
+    checkpoint_due: Vec<String>,
+    progress: Option<crate::checkpoint::Progress>,
+    step_ended: Option<std::time::Instant>,
+    turns: u32,
+    resumes: u32,
+    hook_noted: Option<(usize, String, usize)>,
+    turn_budget: crate::turn_budget::TurnBudget,
+    guard_key: String,
+    trimmed: bool,
+    prompt_mark: Option<(u64, usize)>,
+}
+
+impl TurnState {
+    fn new(
+        input: &LoopIn<'_>,
+        user_text: &str,
+        chat_only_turn: bool,
+        style: Option<grokhub_core::talk::TalkStyle>,
+        recalled: bool,
+        ask_at: usize,
+    ) -> Self {
+        let code_panel_cfg = crate::code_panel::session_settings(input.conversation_id);
+        let code_panel_nonstop = code_panel_cfg
+            .as_ref()
+            .is_some_and(|(_, _, s)| s.local_only_nonstop);
+        let nonstop_guard = code_panel_cfg
+            .as_ref()
+            .filter(|(_, _, s)| s.local_only_nonstop)
+            .map(|_| crate::code_panel::NonstopGuard::new(grokhub_core::now_ms()));
+        let pushback = input.depth == 0 && crate::drive::is_pushback(user_text);
+        let drive = (input.depth == 0 && !input.conversation_id.is_empty()).then(|| {
+            let todos = crate::session_tools::todos_for(input.conversation_id);
+            if code_panel_nonstop || pushback || crate::brain::is_go_on(user_text) {
+                crate::drive::Drive::resumed(&todos)
+            } else {
+                crate::drive::Drive::new(&todos)
+            }
+        });
+        let mut brief = drive
+            .as_ref()
+            .and_then(|_| crate::checkpoint::turn_brief(input.conversation_id));
+        if pushback {
+            let mut updated = brief.unwrap_or_else(|| crate::brain::Brief {
+                intent: crate::brain::Intent::Task,
+                care: crate::brain::Care::Careful,
+                domain: "general".into(),
+                by: "rules".into(),
+                confidence: 100,
+                ..Default::default()
+            });
+            updated.intent = crate::brain::Intent::Task;
+            brief = Some(updated);
+        }
+        let progress = drive
+            .as_ref()
+            .filter(|_| style.is_some_and(grokhub_core::talk::TalkStyle::progress_notes))
+            .map(|_| {
+                crate::checkpoint::Progress::new(&crate::session_tools::todos_for(
+                    input.conversation_id,
+                ))
+            });
+        let turn_budget = crate::turn_budget::TurnBudget::new(
+            (input.depth == 0)
+                .then(|| crate::turn_budget::for_ask(&crate::perm::config_dir(), user_text))
+                .flatten(),
+        );
+        Self {
+            usage: input.usage_base.clone(),
+            gate: input.gate,
+            ask_at,
+            compacted_once: None,
+            last_tools: Vec::new(),
+            turns_since_compact: 0,
+            overflow_compacted: false,
+            recalled,
+            nested_agents: crate::prompt::NestedAgents::new(input.workspace),
+            repeats: repeats::Repeats::default(),
+            empty_searches: 0,
+            image_produced_in_turn: false,
+            shell_image_cmds: HashSet::new(),
+            breaker: crate::denials::Breaker::default(),
+            stop_hook_active: false,
+            truncated_streak: 0,
+            bad_args_streak: 0,
+            text_edit_retries: 0,
+            schema_repairs: 0,
+            stall: crate::stall::Stall::default(),
+            stall_tracker: crate::stall::StallTracker::default(),
+            step_model: None,
+            nonstop_guard,
+            edited_files_in_turn: HashSet::new(),
+            pushback,
+            drive,
+            evidence: 0,
+            after_empty: input.depth == 0 && crate::voice_session::after_empty(input.conversation_id),
+            credit_noted: false,
+            unbacked_noted: false,
+            announced_noted: false,
+            unread_noted: false,
+            announced_repair: false,
+            require_tool_next: false,
+            handback_noted: false,
+            mcp_miss_noted: false,
+            last_step_failed: false,
+            missed_mcp_server: None,
+            pushed_unchecked: Vec::new(),
+            casual: input.depth == 0 && crate::route::intent::casual_turn(user_text),
+            post_mark: None,
+            post_notes: 0,
+            cited: Vec::new(),
+            close_continued: false,
+            close_steps: Vec::new(),
+            close_surfaced: false,
+            written_handled: false,
+            edit_verify: crate::edit_verify::EditVerifyState::default(),
+            verify_escalated: false,
+            read_ledger: crate::grounding::ReadLedger::default(),
+            heavy_skill_active: !chat_only_turn
+                && crate::skills::heavy_skill_in_prompt(input.workspace, user_text).is_some(),
+            brief,
+            checkpoint_at: 0,
+            checkpoint_due: Vec::new(),
+            progress,
+            step_ended: None,
+            turns: 0,
+            resumes: 0,
+            hook_noted: None,
+            turn_budget,
+            guard_key: crate::prefix_guard::run_key(
+                input.conversation_id,
+                input.depth,
+                input.agent_id,
+            ),
+            trimmed: false,
+            prompt_mark: None,
+        }
+    }
+}
+
+fn finish(
+    input: &LoopIn<'_>,
+    stop: StopReason,
+    usage: Usage,
+    compacted: Option<TurnKept>,
+    fire: bool,
+) -> LoopOut {
+    if fire {
+        let event = match &stop {
+            StopReason::EndTurn => "Stop",
+            StopReason::Error(_) => "StopFailure",
+            StopReason::Cancelled | StopReason::Halted | StopReason::MaxTurns => "StopCancelled",
+        };
+        let _ = crate::hooks::on_stop(input.conversation_id, input.workspace, event, true);
+    }
+    LoopOut {
+        stop,
+        usage,
+        compacted: compacted.is_some(),
+        turn: compacted,
+        kept: Kept::default(),
+    }
+}
+
+pub fn run_loop(
+    input: &LoopIn<'_>,
+    history: &mut Vec<InputItem>,
+    user_text: &str,
+    image: Option<&str>,
+    on_event: &mut dyn FnMut(LoopEvent),
+) -> LoopOut {
+    let kept = Kept {
+        fresh: crate::checkpoint::Fresh::for_conversation(input.conversation_id),
+        ..Kept::default()
+    };
+    run_loop_from(input, history, user_text, image, kept, on_event)
+}
+
+/// [`run_loop`], going on from `kept`, what an earlier run of the same
+/// conversation did: this run's calls check that record's changes or add to it.
+pub(crate) fn run_loop_from(
+    input: &LoopIn<'_>,
+    history: &mut Vec<InputItem>,
+    user_text: &str,
+    image: Option<&str>,
+    mut kept: Kept,
+    on_event: &mut dyn FnMut(LoopEvent),
+) -> LoopOut {
+    // Every way out of a turn (Stop, Halt, a denied step, an error) can leave
+    // calls of the last batch unanswered. Pair them on the way in, for chats
+    // saved like that, and on the way out, so no provider ever sees a call
+    // without its output.
+    crate::client::pair_orphan_calls(history);
+    for line in crate::mcp::take_orphans(input.conversation_id) {
+        on_event(LoopEvent::Tool {
+            id: "mcp-task".into(),
+            name: "mcp".into(),
+            status: "failed".into(),
+            detail: line,
+            image: None,
+        });
+    }
+    // Failover PR 7: a new run starts with a clean hand-off chain.
+    crate::route::handoff::begin(input.conversation_id);
+    let _stall_route =
+        (input.depth == 0).then(|| crate::route::escalate::TurnScope::begin(input.conversation_id));
+    // Deleting a message from the chat waits until this reply is done.
+    let _replying =
+        (input.depth == 0).then(|| crate::session::mark_replying(input.conversation_id));
+    let mut skill_track = prepare::SkillTurnTracker::default();
+    let mut out = run_turn(
+        input,
+        history,
+        user_text,
+        image,
+        &mut kept,
+        &mut skill_track,
+        on_event,
+    );
+    skill_track.flush(&crate::perm::config_dir(), &out);
+    if input.depth == 0
+        && matches!(out.stop, StopReason::EndTurn)
+        && !crate::scratch::is_scratch(input.conversation_id)
+    {
+        crate::memory::note_recall_used(history);
+    }
+    out.kept = kept;
+    crate::client::pair_orphan_calls(history);
+    out
+}
+
+fn run_turn(
+    input: &LoopIn<'_>,
+    history: &mut Vec<InputItem>,
+    user_text: &str,
+    image: Option<&str>,
+    kept: &mut Kept,
+    skill_track: &mut prepare::SkillTurnTracker,
+    on_event: &mut dyn FnMut(LoopEvent),
+) -> LoopOut {
+    let (mut state, _trace, _recall) =
+        match prepare::prepare_turn_context(input, history, user_text, image, on_event) {
+            Ok(ctx) => ctx,
+            Err(stop) => return finish(input, stop, input.usage_base.clone(), None, true),
+        };
+    let ask_at = state.ask_at;
+    loop {
+        if input.max_turns != 0 && state.turns >= input.max_turns {
+            return finish(
+                input,
+                StopReason::MaxTurns,
+                state.usage,
+                state.compacted_once,
+                true,
+            );
+        }
+        state.turns = state.turns.saturating_add(1);
+        skill_track.turns = state.turns;
+        let turn_top = crate::timing::lap("loop:pre_request");
+        if input.cancel.is_cancelled() {
+            return finish(
+                input,
+                StopReason::Cancelled,
+                state.usage,
+                state.compacted_once,
+                true,
+            );
+        }
+        if events::stop_for_halt(input) {
+            return finish(
+                input,
+                StopReason::Halted,
+                state.usage,
+                state.compacted_once,
+                true,
+            );
+        }
+        events::inject_notices(input, history);
+        if let Some(tasks) = &input.tasks {
+            let extra = tasks.take_usage();
+            if events::usage_pending(&extra) {
+                state.usage.add(&extra);
+                events::emit_usage(on_event, &state.usage, history, input.context_length);
+            }
+        }
+        let config_dir = crate::perm::config_dir();
+        if let Some(stop) = compact::maybe_compact_before_step(
+            input,
+            history,
+            &config_dir,
+            ask_at,
+            &kept.modified_paths,
+            &mut state,
+            on_event,
+        ) {
+            return finish(input, stop, state.usage, state.compacted_once, true);
+        }
+        let prepared = match prepare::build_step_request(input, history, user_text, &mut state) {
+            Ok(prepared) => prepared,
+            Err(stop) => return finish(input, stop, state.usage, state.compacted_once, true),
+        };
+        drop(turn_top);
+        if let Some(t) = state.step_ended {
+            crate::timing::record("loop:step_gap", t.elapsed());
+        }
+        let (turn, last_assistant, turn_request) = match stream::stream_and_decode_step(
+            input,
+            history,
+            user_text,
+            ask_at,
+            &kept.modified_paths,
+            prepared,
+            &mut state,
+            on_event,
+        ) {
+            stream::StepOutcome::Ready {
+                turn,
+                last_assistant,
+                turn_request,
+            } => (turn, last_assistant, turn_request),
+            stream::StepOutcome::RetryStep => continue,
+            stream::StepOutcome::Stop(stop) => {
+                return finish(input, stop, state.usage, state.compacted_once, true);
+            }
+        };
+        if turn.calls.is_empty() {
+            match finalize::handle_empty_reply(
+                input,
+                history,
+                user_text,
+                &last_assistant,
+                kept,
+                &mut state,
+                on_event,
+            ) {
+                finalize::EmptyReplyOutcome::ContinueStep => continue,
+                finalize::EmptyReplyOutcome::Finish(stop, fire) => {
+                    return finish(input, stop, state.usage, state.compacted_once, fire);
+                }
+            }
+        }
+        let (calls_len, denied_in_reply, batch_schema_repair, batch_schema_plain, step_ran_start) =
+            match tool_exec::execute_tool_batch(
+                input,
+                history,
+                user_text,
+                &turn.calls,
+                &turn_request,
+                &config_dir,
+                kept,
+                skill_track,
+                &mut state,
+                on_event,
+            ) {
+                tool_exec::BatchStepResult::Done {
+                    calls_len,
+                    denied_in_reply,
+                    batch_schema_repair,
+                    batch_schema_plain,
+                    step_ran_start,
+                } => (
+                    calls_len,
+                    denied_in_reply,
+                    batch_schema_repair,
+                    batch_schema_plain,
+                    step_ran_start,
+                ),
+                tool_exec::BatchStepResult::Stop(stop) => {
+                    return finish(input, stop, state.usage, state.compacted_once, true);
+                }
+            };
+        if let Some(stop) = repeats::after_tool_batch(
+            input,
+            history,
+            calls_len,
+            denied_in_reply,
+            batch_schema_repair,
+            batch_schema_plain,
+            step_ran_start,
+            &kept.ran,
+            &mut state,
+            on_event,
+        ) {
+            return finish(input, stop, state.usage, state.compacted_once, true);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
