@@ -56,7 +56,7 @@ pub const PROVIDERS_FILE: &str = "providers.json";
 /// Span and park-card tool name for a provider call.
 pub const PROVIDER_TOOL: &str = "model.provider";
 /// The OS keyring service the keys live under (account = provider id).
-pub const KEY_SERVICE: &str = "GrokHub provider keys";
+pub const KEY_SERVICE: &str = grokhub_core::brand::KEY_SERVICE_PROVIDERS;
 /// What a provider call carries: chat plus memory, like every native model call.
 pub const CALL_DATA: &[DataClass] = &[DataClass::Chat, DataClass::Personal];
 /// The same with the step's data marked sensitive.

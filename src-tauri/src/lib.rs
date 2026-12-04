@@ -9880,9 +9880,10 @@ fn phone_home(app: &tauri::App) -> tauri::Result<()> {
     let data = app.path().app_data_dir()?;
     std::fs::create_dir_all(&data)?;
     // SAFETY: first thing in setup, before any of the app's own threads
-    // start or anything reads HOME / GROKHUB_CONFIG.
+    // start or anything reads HOME / NYX_CONFIG / GROKHUB_CONFIG.
     unsafe {
         std::env::set_var("HOME", &data);
+        std::env::set_var("NYX_CONFIG", data.join("config"));
         std::env::set_var("GROKHUB_CONFIG", data.join("config"));
     }
     Ok(())
@@ -9942,6 +9943,10 @@ pub fn run() {
         .setup(|app| {
             #[cfg(mobile)]
             phone_home(app)?;
+            #[cfg(desktop)]
+            {
+                let _ = grokhub_core::paths::migrate_startup_dirs();
+            }
             let config_dir = grokhub_agent::perm::config_dir();
             startup_timing::init_log(&config_dir);
             startup_timing::mark("setup_begin");

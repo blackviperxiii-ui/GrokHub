@@ -68,7 +68,9 @@ pub fn loopback_override(raw: Option<&str>) -> Option<String> {
 
 /// The real endpoint with the saved credential, or the loopback mock in tests.
 fn target() -> Result<Target, String> {
-    if let Some(url) = loopback_override(std::env::var(TEST_URL_ENV).ok().as_deref()) {
+    if let Some(url) = loopback_override(
+        grokhub_core::brand::env_var_compat("NYX_SHELL_STT_URL", TEST_URL_ENV).as_deref(),
+    ) {
         return Ok(Target {
             url,
             bearer: crate::credential::LOOPBACK_TEST_BEARER.into(),
@@ -171,7 +173,10 @@ pub(crate) fn stt_env(config_dir: &Path, models: &Path, chat: &str) -> VoiceEnv 
     let need = chat_need(config_dir, chat);
     let parakeet = ve::installed(config_dir) && ve::speech_model(models).is_some();
     VoiceEnv {
-        loopback_override: loopback_override(std::env::var(TEST_URL_ENV).ok().as_deref()).is_some(),
+        loopback_override: loopback_override(
+            grokhub_core::brand::env_var_compat("NYX_SHELL_STT_URL", TEST_URL_ENV).as_deref(),
+        )
+        .is_some(),
         offline_only: grokhub_core::offline::enabled(),
         net: connectivity::state(),
         local_enabled: local::switched_on(),

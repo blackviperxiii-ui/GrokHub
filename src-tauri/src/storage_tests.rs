@@ -63,7 +63,7 @@ fn the_view_names_each_folder_and_the_models() {
         v.models.line,
         format!(
             "Local models: {}",
-            home.join("GrokHub").join("models").display()
+            home.join("NyxAgent").join("models").display()
         )
     );
     assert_eq!(v.waiting, None);
@@ -166,7 +166,7 @@ fn open_knows_each_folder_and_refuses_others() {
     assert!(d.join("files/Reports").is_dir());
     assert_eq!(
         folder_for(&config, Some(&home), "models").expect("models"),
-        home.join("GrokHub/models")
+        home.join("NyxAgent/models")
     );
     assert_eq!(
         folder_for(&config, Some(&home), "Secrets").unwrap_err(),

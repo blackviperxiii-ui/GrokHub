@@ -349,11 +349,11 @@ pub fn engine_binary_available(config_dir: &Path) -> bool {
     find_engine(config_dir).is_some()
 }
 
-/// The engine to run: `GROKHUB_LLAMA_SERVER`, the app's own in
+/// The engine to run: `NYX_LLAMA_SERVER` / `GROKHUB_LLAMA_SERVER`, the app's own in
 /// `{config}/bin`, then `PATH`. An engine from env or `PATH` is skipped when
 /// its `--version` is below [`ENGINE_FLOOR`] (see [`refused_engine`]).
 pub fn find_engine(config_dir: &Path) -> Option<PathBuf> {
-    std::env::var_os("GROKHUB_LLAMA_SERVER")
+    crate::brand::env_var_os_compat("NYX_LLAMA_SERVER", "GROKHUB_LLAMA_SERVER")
         .map(PathBuf::from)
         .filter(|p| p.is_file() && outside_engine_ok(p))
         .or_else(|| engine_installed(config_dir).then(|| server_path(config_dir)))

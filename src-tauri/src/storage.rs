@@ -28,7 +28,7 @@ fn remember_previous(before: PathBuf, now: &Path) {
     }
 }
 
-/// Where on-device models go: `~/GrokHub/models`.
+/// Where on-device models go: `~/NyxAgent/models`.
 pub fn models_dir(home: Option<&Path>) -> PathBuf {
     home.map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."))
@@ -46,7 +46,12 @@ pub fn older_spots(home: Option<&Path>, previous: Option<&Path>) -> Vec<(PathBuf
             UserFolder::Recordings,
         ));
         spots.push((
-            home.join(format!("{}-Work", grokhub_core::brand::INTERNAL_ID))
+            home.join(grokhub_core::brand::WORK_DIR_NAME)
+                .join("imagine"),
+            UserFolder::Images,
+        ));
+        spots.push((
+            home.join(grokhub_core::brand::LEGACY_WORK_DIR_NAME)
                 .join("imagine"),
             UserFolder::Images,
         ));

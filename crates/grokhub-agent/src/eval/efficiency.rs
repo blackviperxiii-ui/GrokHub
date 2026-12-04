@@ -739,7 +739,9 @@ fn run_scenarios(keep: impl Fn(&str) -> bool) -> Vec<BenchRow> {
         }
         let wall = start.elapsed().as_millis();
         let bodies = rec.bodies();
-        if let Some(out) = std::env::var_os("GROKHUB_BENCH_DUMP") {
+        if let Some(out) =
+            grokhub_core::brand::env_var_os_compat("NYX_BENCH_DUMP", "GROKHUB_BENCH_DUMP")
+        {
             let out = Path::new(&out);
             let _ = std::fs::create_dir_all(out);
             let _ = std::fs::write(

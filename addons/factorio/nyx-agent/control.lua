@@ -1,9 +1,9 @@
--- Loadout stats. Listens to a few game events and writes a summary to
--- script-output/loadout/state.json on each connected player's own computer.
+-- Nyx Agent stats. Listens to a few game events and writes a summary to
+-- script-output/nyx-agent/state.json on each connected player's own computer.
 -- It adds no entities, recipes, settings or GUI and changes nothing in the
 -- game. The only state it keeps is a death count per player.
 
-local FILE = "loadout/state.json"
+local FILE = "nyx-agent/state.json"
 local EVERY = 60 * 60 * 5 -- five minutes of game ticks
 local ITEMS = {
   "iron-plate",

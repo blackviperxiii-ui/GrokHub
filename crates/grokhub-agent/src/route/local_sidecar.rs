@@ -1249,8 +1249,8 @@ fn paths_stamp(config_dir: &Path) -> PathsStamp {
     }
     PathsStamp {
         env: [
-            std::env::var_os("GROKHUB_LLAMA_SERVER"),
-            std::env::var_os("GROKHUB_LOCAL_MODEL"),
+            grokhub_core::brand::env_var_os_compat("NYX_LLAMA_SERVER", "GROKHUB_LLAMA_SERVER"),
+            grokhub_core::brand::env_var_os_compat("NYX_LOCAL_MODEL", "GROKHUB_LOCAL_MODEL"),
             std::env::var_os("PATH"),
         ],
         mtimes: looked.into_iter().map(mtime).collect(),
@@ -1273,7 +1273,7 @@ pub fn find_binary(config_dir: &Path) -> Option<PathBuf> {
 
 /// The model file the runtime would load (see [`resolve_paths`]).
 pub fn find_model(config_dir: &Path) -> Option<PathBuf> {
-    std::env::var_os("GROKHUB_LOCAL_MODEL")
+    grokhub_core::brand::env_var_os_compat("NYX_LOCAL_MODEL", "GROKHUB_LOCAL_MODEL")
         .map(PathBuf::from)
         .filter(|p| p.is_file())
         .or_else(|| resolve_model_file(config_dir))
@@ -1340,12 +1340,25 @@ pub fn runtime(config_dir: &Path) -> Runtime {
     }
 }
 
+fn user_models_dir_in(home: &Path) -> PathBuf {
+    let new_dir = home
+        .join(grokhub_core::brand::INTERNAL_ID)
+        .join("models");
+    let legacy_dir = home
+        .join(grokhub_core::brand::LEGACY_INTERNAL_ID)
+        .join("models");
+    if new_dir.exists() || !legacy_dir.exists() {
+        new_dir
+    } else {
+        legacy_dir
+    }
+}
+
 fn user_models_dir() -> Option<PathBuf> {
-    Some(
-        grokhub_core::paths::user_home()?
-            .join("GrokHub")
-            .join("models"),
-    )
+    if cfg!(test) {
+        return None;
+    }
+    Some(user_models_dir_in(&grokhub_core::paths::user_home()?))
 }
 
 /// Model files the user added in Settings → Local AI (`ownFiles` in
@@ -1947,7 +1960,9 @@ fn start_or_stand_in(
     if vision {
         // Keep loaded and a forced file keep the pick: only it may load its
         // projector.
-        let pick_only = keep_loaded() || std::env::var_os("GROKHUB_LOCAL_MODEL").is_some();
+        let pick_only = keep_loaded()
+            || grokhub_core::brand::env_var_os_compat("NYX_LOCAL_MODEL", "GROKHUB_LOCAL_MODEL")
+                .is_some();
         let (found, refused) = start_seeing(config_dir, home, &paths, planned, pick_only);
         holds = refused;
         if let Some(started) = found {
@@ -2668,7 +2683,8 @@ fn swap_plan(
         refused: &refused,
         low_battery: super::local::low_battery(),
         kept_loaded: keep_loaded(),
-        forced: std::env::var_os("GROKHUB_LOCAL_MODEL").is_some(),
+        forced: grokhub_core::brand::env_var_os_compat("NYX_LOCAL_MODEL", "GROKHUB_LOCAL_MODEL")
+            .is_some(),
         in_flight: in_flight(),
         background_in_flight: background_in_flight(),
         secs_since_swap: unix_secs().saturating_sub(LAST_SWAP_SECS.load(Ordering::SeqCst)),
@@ -2787,7 +2803,8 @@ fn best_model_for(config_dir: &Path, home: &Path, kind: TaskKind) -> Option<Path
         refused: &[],
         low_battery: super::local::low_battery(),
         kept_loaded: keep_loaded(),
-        forced: std::env::var_os("GROKHUB_LOCAL_MODEL").is_some(),
+        forced: grokhub_core::brand::env_var_os_compat("NYX_LOCAL_MODEL", "GROKHUB_LOCAL_MODEL")
+            .is_some(),
         in_flight: 0,
         background_in_flight: 0,
         secs_since_swap: u64::MAX,
@@ -6178,5 +6195,20 @@ mod tests {
 
         set_auto_switch_too_slow(false);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn user_models_dir_prefers_nyxagent_and_falls_back_to_legacy_grokhub() {
+        let root = crate::harness::test_dir("user-models-dir");
+        let new_dir = root.join("NyxAgent").join("models");
+        let legacy_dir = root.join("GrokHub").join("models");
+
+        assert_eq!(user_models_dir_in(&root), new_dir);
+
+        std::fs::create_dir_all(&legacy_dir).unwrap();
+        assert_eq!(user_models_dir_in(&root), legacy_dir);
+
+        std::fs::create_dir_all(&new_dir).unwrap();
+        assert_eq!(user_models_dir_in(&root), new_dir);
     }
 }

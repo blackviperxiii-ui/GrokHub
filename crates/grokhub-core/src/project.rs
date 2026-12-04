@@ -322,8 +322,8 @@ pub fn resolve_acp_cwd(project_dir: &str, home: Option<&str>, work_root: &str) -
         return work;
     }
     match home.filter(|h| !h.is_empty()) {
-        Some(h) => format!("{}/GrokHub-Work", h.trim_end_matches('/')),
-        None => "GrokHub-Work".into(),
+        Some(h) => format!("{}/{}", h.trim_end_matches('/'), crate::brand::WORK_DIR_NAME),
+        None => crate::brand::WORK_DIR_NAME.into(),
     }
 }
 
@@ -543,7 +543,7 @@ pub fn project_name_from_path(p: &str) -> String {
 /// What a project is called on screen. The default work folder keeps its
 /// `GrokHub-Work` name on disk so nobody's files move; it shows as Work.
 pub fn project_display_name(name: &str) -> &str {
-    if name == "GrokHub-Work" {
+    if name == crate::brand::WORK_DIR_NAME || name == crate::brand::LEGACY_WORK_DIR_NAME {
         "Work"
     } else {
         name
@@ -1195,7 +1195,7 @@ mod tests {
         );
         assert_eq!(
             resolve_acp_cwd("", Some("/home/j"), ""),
-            "/home/j/GrokHub-Work"
+            "/home/j/NyxAgent-Work"
         );
         assert_ne!(
             resolve_acp_cwd("", Some("/home/j"), "/home/j/GrokHub-Work"),

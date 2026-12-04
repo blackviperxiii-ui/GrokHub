@@ -20,7 +20,7 @@
 !define LOADOUT_PREV_MANUKEY "Software\Loadout"
 !define LOADOUT_PREV_UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${LOADOUT_PREV_NAME}"
 ; Start at login keeps this value name (grokhub_core::brand::AUTOSTART_NAME).
-!define LOADOUT_RUN_NAME "Loadout"
+!define LOADOUT_RUN_NAME "Nyx Agent"
 
 ; Before the publisher was set to Loadout, Tauri took it from the bundle
 ; identifier, so installs remember their folder under this key.
@@ -104,12 +104,15 @@
   DeleteRegKey /ifempty HKCU "${LOADOUT_OLD_PRODUCTKEY}"
   DeleteRegKey /ifempty HKCU "${LOADOUT_OLD_MANUKEY}"
 
-  ; Start at login keeps the path it was switched on from, under either name.
+  ; Start at login keeps the path it was switched on from, migrating legacy Run keys.
   ReadRegStr $R0 HKCU "${LOADOUT_RUN_KEY}" "${LOADOUT_RUN_NAME}"
   ReadRegStr $R1 HKCU "${LOADOUT_RUN_KEY}" "${LOADOUT_OLD_NAME}"
+  ReadRegStr $R2 HKCU "${LOADOUT_RUN_KEY}" "${LOADOUT_PREV_NAME}"
   ${If} $R0 != ""
   ${OrIf} $R1 != ""
+  ${OrIf} $R2 != ""
     DeleteRegValue HKCU "${LOADOUT_RUN_KEY}" "${LOADOUT_OLD_NAME}"
+    DeleteRegValue HKCU "${LOADOUT_RUN_KEY}" "${LOADOUT_PREV_NAME}"
     WriteRegStr HKCU "${LOADOUT_RUN_KEY}" "${LOADOUT_RUN_NAME}" '"$INSTDIR\${MAINBINARYNAME}.exe" --autostart'
   ${EndIf}
 

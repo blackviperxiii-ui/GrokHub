@@ -100,7 +100,11 @@ _rpc_out = sys.stdout
 
 try:
     import resource
-    _limit = int(os.environ.get("LOADOUT_PTC_MEM_BYTES", "536870912"))
+    _limit = int(
+        os.environ.get("NYX_PTC_MEM_BYTES")
+        or os.environ.get("LOADOUT_PTC_MEM_BYTES")
+        or "536870912"
+    )
     _soft, _hard = resource.getrlimit(resource.RLIMIT_AS)
     if _hard == resource.RLIM_INFINITY or _hard >= _limit:
         resource.setrlimit(resource.RLIMIT_AS, (_limit, _hard))
@@ -253,6 +257,7 @@ fn spawn_sandboxed_python(cwd: &Path) -> Result<Child, String> {
     };
 
     cmd.current_dir(cwd)
+        .env("NYX_PTC_MEM_BYTES", MEMORY_LIMIT_BYTES.to_string())
         .env("LOADOUT_PTC_MEM_BYTES", MEMORY_LIMIT_BYTES.to_string())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -602,5 +607,11 @@ print("HIT_CAP" if hit else "NO_CAP")
     fn read_bounded_stderr_caps_oversized_output() {
         let long = "x".repeat(64);
         assert_eq!(read_bounded_stderr(long.as_bytes(), 16).len(), 16);
+    }
+
+    #[test]
+    fn python_harness_accepts_both_nyx_and_loadout_mem_env() {
+        assert!(PYTHON_HARNESS.contains("NYX_PTC_MEM_BYTES"));
+        assert!(PYTHON_HARNESS.contains("LOADOUT_PTC_MEM_BYTES"));
     }
 }

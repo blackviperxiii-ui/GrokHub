@@ -386,12 +386,14 @@ fn guard_forms(place: &Place, kinds: &[Guarded]) -> Vec<GuardForm> {
             push(root, base, tail, *what);
         }
         for dir in CONFIG_UNDER_HOME {
-            let mut dir: Vec<&str> = dir.to_vec();
-            dir.push(crate::brand::INTERNAL_ID);
-            let mut base = base.clone();
-            base.extend(named(&dir));
-            for (tail, what) in CONFIG_GUARDS {
-                push(root, &base, tail, *what);
+            for id in [crate::brand::NEW_INTERNAL_ID, crate::brand::LEGACY_INTERNAL_ID] {
+                let mut dir_parts: Vec<&str> = dir.to_vec();
+                dir_parts.push(id);
+                let mut base = base.clone();
+                base.extend(named(&dir_parts));
+                for (tail, what) in CONFIG_GUARDS {
+                    push(root, &base, tail, *what);
+                }
             }
         }
     }
@@ -1176,7 +1178,9 @@ impl<'p> Lexer<'p> {
             "APPDATA" => env("APPDATA").or_else(|| under_home("AppData/Roaming")),
             "LOCALAPPDATA" => env("LOCALAPPDATA").or_else(|| under_home("AppData/Local")),
             "XDG_CONFIG_HOME" => env("XDG_CONFIG_HOME").or_else(|| under_home(".config")),
-            "GROKHUB_CONFIG" | "XDG_DATA_HOME" | "TMPDIR" | "TEMP" | "TMP" => env(name),
+            "NYX_CONFIG" | "GROKHUB_CONFIG" | "XDG_DATA_HOME" | "TMPDIR" | "TEMP" | "TMP" => {
+                env(name)
+            }
             _ => None,
         }
     }

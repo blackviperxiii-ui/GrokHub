@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use grokhub_core::desktop_mcp::{CastStream, EisRegion};
 
-const SERVICE: &str = "GrokHub";
+const SERVICE: &str = grokhub_core::brand::INTERNAL_ID;
 const ACCOUNT: &str = "desktop-portal-restore";
 const TOKEN_RETRY: &str = "KDE asked again because the monitors changed.";
 

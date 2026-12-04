@@ -1,13 +1,14 @@
-//! The Nyx Agent addon for The Elder Scrolls Online (`addons/eso/Loadout/`),
+//! The Nyx Agent addon for The Elder Scrolls Online (`addons/eso/NyxAgent/`),
 //! built into the app, and what it saved.
 //!
 //! The addon only listens to ZeniMax's public addon events and writes the
-//! `LoadoutDB` saved variable (see its README). The app installs it into a
-//! server folder's `AddOns/Loadout` (`live` for NA, `liveeu` for EU) when the
+//! `NyxAgentDB` saved variable (see its README). The app installs it into a
+//! server folder's `AddOns/NyxAgent` (`live` for NA, `liveeu` for EU) when the
 //! user clicks Install, keeps that copy in step with the version built in,
-//! and removes only that folder on Remove. A `Nyx Agent` folder this app
-//! didn't write is never touched. `SavedVariables/Loadout.lua` is read as
-//! data with the WoW saved-variables parser and never run.
+//! migrates legacy `Loadout` / `Nyx Agent` copies written by older versions of
+//! this app, and removes only app-owned folders on Remove. A folder this app
+//! didn't write is never touched. `SavedVariables/NyxAgent.lua` (and legacy
+//! `Loadout.lua`) is read as data with the WoW saved-variables parser and never run.
 
 use std::path::{Path, PathBuf};
 
@@ -20,14 +21,18 @@ pub const APP_ID: u32 = 306130;
 pub const NAME: &str = "The Elder Scrolls Online";
 
 /// The repo copy, built in.
-pub const MANIFEST: &str = include_str!("../../../addons/eso/Loadout/Loadout.txt");
-pub const LUA: &str = include_str!("../../../addons/eso/Loadout/Loadout.lua");
+pub const MANIFEST: &str = include_str!("../../../addons/eso/NyxAgent/NyxAgent.txt");
+pub const LUA: &str = include_str!("../../../addons/eso/NyxAgent/NyxAgent.lua");
 
-pub const FOLDER: &str = "Nyx Agent";
-const MANIFEST_FILE: &str = "Loadout.txt";
-const LUA_FILE: &str = "Loadout.lua";
+pub const FOLDER: &str = "NyxAgent";
+const MANIFEST_FILE: &str = "NyxAgent.txt";
+const LUA_FILE: &str = "NyxAgent.lua";
 /// The manifest line that marks a copy this app wrote.
-const MARK: &str = "## X-Loadout-App:";
+const MARK: &str = "## X-Nyx-App:";
+const LEGACY_MARK: &str = "## X-Loadout-App:";
+const LEGACY_FOLDERS: &[&str] = &["Loadout", "Nyx Agent"];
+const LEGACY_MANIFEST_FILE: &str = "Loadout.txt";
+const LEGACY_LUA_FILE: &str = "Loadout.lua";
 /// Biggest saved-variables file read.
 const MAX_SAVED: u64 = 4 * 1024 * 1024;
 /// The server folders under `Elder Scrolls Online`.
@@ -110,35 +115,86 @@ impl AddonState {
     }
 }
 
-pub fn state(server_dir: &Path) -> AddonState {
-    let dir = addon_dir(server_dir);
+#[derive(Debug, PartialEq, Eq)]
+enum DirKind {
+    Missing,
+    Foreign,
+    Owned {
+        version: String,
+        has_current_manifest: bool,
+    },
+}
+
+fn inspect_dir(dir: &Path) -> DirKind {
     if !dir.exists() {
-        return AddonState::NotInstalled;
+        return DirKind::Missing;
     }
-    let Ok(manifest) = std::fs::read_to_string(dir.join(MANIFEST_FILE)) else {
-        return AddonState::Foreign;
-    };
-    if field(&manifest, MARK).is_none() {
-        return AddonState::Foreign;
+    for manifest_name in [MANIFEST_FILE, LEGACY_MANIFEST_FILE] {
+        let Ok(manifest) = std::fs::read_to_string(dir.join(manifest_name)) else {
+            continue;
+        };
+        let owned = field(&manifest, MARK).is_some() || field(&manifest, LEGACY_MARK).is_some();
+        if owned {
+            let version = field(&manifest, "## Version:").unwrap_or("0").to_owned();
+            let has_current_manifest =
+                manifest_name == MANIFEST_FILE && field(&manifest, MARK).is_some();
+            return DirKind::Owned {
+                version,
+                has_current_manifest,
+            };
+        }
     }
-    let version = field(&manifest, "## Version:").unwrap_or("0").to_owned();
-    if version_key(&version) < version_key(bundled_version()) {
-        AddonState::Outdated { version }
-    } else {
-        AddonState::Current { version }
+    DirKind::Foreign
+}
+
+pub fn state(server_dir: &Path) -> AddonState {
+    match inspect_dir(&addon_dir(server_dir)) {
+        DirKind::Foreign => AddonState::Foreign,
+        DirKind::Owned {
+            version,
+            has_current_manifest,
+        } => {
+            if !has_current_manifest || version_key(&version) < version_key(bundled_version()) {
+                AddonState::Outdated { version }
+            } else {
+                AddonState::Current { version }
+            }
+        }
+        DirKind::Missing => {
+            for legacy in LEGACY_FOLDERS {
+                if let DirKind::Owned { version, .. } =
+                    inspect_dir(&server_dir.join("AddOns").join(legacy))
+                {
+                    return AddonState::Outdated { version };
+                }
+            }
+            AddonState::NotInstalled
+        }
     }
 }
 
 fn write_file(path: &Path, text: &str) -> Result<(), String> {
-    let tmp = path.with_extension("loadout-tmp");
+    let tmp = path.with_extension("nyx-tmp");
     std::fs::write(&tmp, text)
         .and_then(|()| std::fs::rename(&tmp, path))
         .map_err(|e| format!("Couldn't write {}: {e}", path.display()))
 }
 
+fn remove_owned_files(dir: &Path, files: &[&str]) -> Result<(), String> {
+    for f in files {
+        let p = dir.join(f);
+        if p.exists() {
+            std::fs::remove_file(&p)
+                .map_err(|e| format!("Couldn't remove {}: {e}", p.display()))?;
+        }
+    }
+    let _ = std::fs::remove_dir(dir);
+    Ok(())
+}
+
 /// Install (or update) the built-in addon into one server folder.
 pub fn install(server_dir: &Path) -> Result<(), String> {
-    if state(server_dir) == AddonState::Foreign {
+    if inspect_dir(&addon_dir(server_dir)) == DirKind::Foreign {
         return Err(format!(
             "{} already holds an addon named {FOLDER} that Nyx Agent didn't install, so it was left alone.",
             addon_dir(server_dir).display()
@@ -151,30 +207,65 @@ pub fn install(server_dir: &Path) -> Result<(), String> {
     std::fs::create_dir_all(&dir).map_err(|e| format!("Couldn't create {}: {e}", dir.display()))?;
     write_file(&dir.join(LUA_FILE), LUA)?;
     // The manifest goes last: a folder with the mark is a complete copy.
-    write_file(&dir.join(MANIFEST_FILE), MANIFEST)
+    write_file(&dir.join(MANIFEST_FILE), MANIFEST)?;
+    for old in [LEGACY_MANIFEST_FILE, LEGACY_LUA_FILE] {
+        let p = dir.join(old);
+        if p.exists() {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+    for legacy in LEGACY_FOLDERS {
+        let legacy_dir = server_dir.join("AddOns").join(legacy);
+        if matches!(inspect_dir(&legacy_dir), DirKind::Owned { .. }) {
+            let _ = remove_owned_files(
+                &legacy_dir,
+                &[
+                    MANIFEST_FILE,
+                    LUA_FILE,
+                    LEGACY_MANIFEST_FILE,
+                    LEGACY_LUA_FILE,
+                ],
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Remove this app's copy. Saved data in `SavedVariables` stays.
 pub fn remove(server_dir: &Path) -> Result<(), String> {
-    match state(server_dir) {
-        AddonState::NotInstalled => Ok(()),
-        AddonState::Foreign => Err(format!(
+    let dir = addon_dir(server_dir);
+    if inspect_dir(&dir) == DirKind::Foreign {
+        return Err(format!(
             "{} is an addon Nyx Agent didn't install, so it was left alone.",
-            addon_dir(server_dir).display()
-        )),
-        AddonState::Current { .. } | AddonState::Outdated { .. } => {
-            let dir = addon_dir(server_dir);
-            for f in [MANIFEST_FILE, LUA_FILE] {
-                let p = dir.join(f);
-                if p.exists() {
-                    std::fs::remove_file(&p)
-                        .map_err(|e| format!("Couldn't remove {}: {e}", p.display()))?;
-                }
-            }
-            let _ = std::fs::remove_dir(&dir);
-            Ok(())
+            dir.display()
+        ));
+    }
+    if matches!(inspect_dir(&dir), DirKind::Owned { .. }) {
+        remove_owned_files(
+            &dir,
+            &[
+                MANIFEST_FILE,
+                LUA_FILE,
+                LEGACY_MANIFEST_FILE,
+                LEGACY_LUA_FILE,
+            ],
+        )?;
+    }
+    for legacy in LEGACY_FOLDERS {
+        let legacy_dir = server_dir.join("AddOns").join(legacy);
+        if matches!(inspect_dir(&legacy_dir), DirKind::Owned { .. }) {
+            remove_owned_files(
+                &legacy_dir,
+                &[
+                    MANIFEST_FILE,
+                    LUA_FILE,
+                    LEGACY_MANIFEST_FILE,
+                    LEGACY_LUA_FILE,
+                ],
+            )?;
         }
     }
+    Ok(())
 }
 
 /// Bring an installed, older copy up to the built-in version.
@@ -213,11 +304,12 @@ fn u(v: &Value, k: &str) -> Option<u64> {
         .or_else(|| n.as_f64().filter(|f| *f >= 0.0).map(|f| f as u64))
 }
 
-/// The characters in a `Loadout.lua` saved-variables file, newest first.
+/// The characters in a `NyxAgent.lua` (or legacy `Loadout.lua`) saved-variables file, newest first.
 pub fn parse_characters(text: &str) -> Vec<EsoCharacter> {
     let globals = crate::wow_saved::parse_saved(text);
     let Some(chars) = globals
-        .get("LoadoutDB")
+        .get("NyxAgentDB")
+        .or_else(|| globals.get("LoadoutDB"))
         .and_then(|db| db.get("characters"))
         .and_then(Value::as_object)
     else {
@@ -244,16 +336,25 @@ pub fn parse_characters(text: &str) -> Vec<EsoCharacter> {
     out
 }
 
-/// What the addon saved in one server folder, size-capped.
+/// What the addon saved in one server folder, size-capped. Reads both
+/// `NyxAgent.lua` and legacy `Loadout.lua`, keeping the newest snapshot per
+/// character name.
 pub fn read_characters(server_dir: &Path) -> Vec<EsoCharacter> {
-    let path = server_dir.join("SavedVariables").join("Loadout.lua");
-    match std::fs::metadata(&path) {
-        Ok(m) if m.is_file() && m.len() <= MAX_SAVED => {}
-        _ => return Vec::new(),
+    let mut all = Vec::new();
+    for file in [LUA_FILE, LEGACY_LUA_FILE] {
+        let path = server_dir.join("SavedVariables").join(file);
+        match std::fs::metadata(&path) {
+            Ok(m) if m.is_file() && m.len() <= MAX_SAVED => {}
+            _ => continue,
+        }
+        if let Ok(t) = std::fs::read_to_string(&path) {
+            all.extend(parse_characters(&t));
+        }
     }
-    std::fs::read_to_string(&path)
-        .map(|t| parse_characters(&t))
-        .unwrap_or_default()
+    all.sort_by(|a, b| b.seen.cmp(&a.seen).then_with(|| a.name.cmp(&b.name)));
+    let mut seen_names = std::collections::HashSet::new();
+    all.retain(|c| seen_names.insert(c.name.clone()));
+    all
 }
 
 /// `12,345`.
@@ -404,11 +505,11 @@ mod tests {
 
     #[test]
     fn the_built_in_addon_declares_its_saved_variable_and_stays_read_only() {
-        assert_eq!(field(MANIFEST, "## SavedVariables:"), Some("LoadoutDB"));
+        assert_eq!(field(MANIFEST, "## SavedVariables:"), Some("NyxAgentDB"));
         assert_eq!(bundled_version(), "1.0.0");
         assert!(field(MANIFEST, MARK).is_some());
         assert!(MANIFEST.lines().any(|l| l.trim() == LUA_FILE));
-        assert!(LUA.contains("LoadoutDB"));
+        assert!(LUA.contains("NyxAgentDB"));
         for banned in [
             "SendChatMessage",
             "StartChatInput",
@@ -422,7 +523,7 @@ mod tests {
             "zo_callLater",
             "SLASH_COMMANDS",
         ] {
-            assert!(!LUA.contains(banned), "Loadout.lua uses {banned}");
+            assert!(!LUA.contains(banned), "NyxAgent.lua uses {banned}");
         }
     }
 
@@ -445,7 +546,7 @@ mod tests {
     }
 
     #[test]
-    fn a_foreign_loadout_folder_is_never_touched() {
+    fn a_foreign_nyxagent_folder_is_never_touched() {
         let live = tmp("foreign").join("live");
         let dir = addon_dir(&live);
         std::fs::create_dir_all(&dir).unwrap();
@@ -457,6 +558,48 @@ mod tests {
             std::fs::read_to_string(dir.join(MANIFEST_FILE)).unwrap(),
             "## Title: Someone else's\n"
         );
+    }
+
+    #[test]
+    fn legacy_loadout_and_half_renamed_folders_migrate_and_merge_saved_vars() {
+        let live = tmp("legacy-eso").join("live");
+        let legacy = live.join("AddOns/Loadout");
+        let half = live.join("AddOns/Nyx Agent");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::create_dir_all(&half).unwrap();
+        std::fs::write(legacy.join("Loadout.lua"), "-- old").unwrap();
+        std::fs::write(
+            legacy.join("Loadout.txt"),
+            "## Version: 0.9.0\n## X-Loadout-App: 1\n",
+        )
+        .unwrap();
+        std::fs::write(half.join("Loadout.lua"), "-- half").unwrap();
+        std::fs::write(
+            half.join("Loadout.txt"),
+            "## Version: 1.0.0\n## X-Loadout-App: 1\n",
+        )
+        .unwrap();
+        assert!(matches!(state(&live), AddonState::Outdated { .. }));
+        assert_eq!(sync(&live), Ok(true));
+        assert!(matches!(state(&live), AddonState::Current { .. }));
+        assert!(live.join("AddOns/NyxAgent/NyxAgent.txt").is_file());
+        assert!(!legacy.exists());
+        assert!(!half.exists());
+
+        // Legacy SavedVariables/Loadout.lua + new NyxAgent.lua merge newest-first.
+        let saved = live.join("SavedVariables");
+        std::fs::create_dir_all(&saved).unwrap();
+        std::fs::write(saved.join("Loadout.lua"), SAVED).unwrap();
+        std::fs::write(
+            saved.join("NyxAgent.lua"),
+            r#"NyxAgentDB = { ["characters"] = { ["8796093022208"] = { ["name"] = "Testknight", ["level"] = 50, ["champion"] = 900, ["seen"] = 1794000000 } } }"#,
+        )
+        .unwrap();
+        let chars = read_characters(&live);
+        assert_eq!(chars.len(), 2);
+        assert_eq!(chars[0].name, "Testknight");
+        assert_eq!(chars[0].champion, Some(900));
+        assert_eq!(chars[1].name, "Testalt");
     }
 
     #[test]

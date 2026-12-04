@@ -11,8 +11,7 @@ pub const TEST_URL_ENV: &str = "GROKHUB_SHELL_RESPONSES_URL";
 pub const LOOPBACK_TEST_BEARER: &str = "loopback-test";
 
 pub fn test_responses_url() -> Option<String> {
-    std::env::var(TEST_URL_ENV)
-        .ok()
+    grokhub_core::brand::env_var_compat("NYX_SHELL_RESPONSES_URL", TEST_URL_ENV)
         .or_else(phone_smoke_url)
         .map(|raw| raw.trim().to_string())
         .filter(|raw| !raw.is_empty())

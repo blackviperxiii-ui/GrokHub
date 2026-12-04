@@ -1000,8 +1000,7 @@ fn quiet_now(config_dir: &Path, state: &WriterState, now_ms: u64) -> bool {
 
 /// The live network, or the loopback mock when [`NET_ENV`] names one.
 pub(crate) fn net() -> Box<dyn Net> {
-    match std::env::var(NET_ENV)
-        .ok()
+    match grokhub_core::brand::env_var_compat("NYX_SHELL_PULSE_NET", NET_ENV)
         .and_then(|raw| LoopbackNet::new(&raw))
     {
         Some(mock) => Box::new(mock),

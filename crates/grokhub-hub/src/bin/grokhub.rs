@@ -70,7 +70,7 @@ fn main() -> ExitCode {
     let exe = std::env::current_exe().ok();
     let target = target_path(
         exe.as_deref().and_then(Path::parent),
-        std::env::var_os(TARGET_ENV).map(PathBuf::from),
+        grokhub_core::brand::env_var_os_compat("NYX_SHIM_TARGET", TARGET_ENV).map(PathBuf::from),
     );
     match Command::new(&target).args(&args).status() {
         Ok(status) => ExitCode::from(exit_byte(status.code())),

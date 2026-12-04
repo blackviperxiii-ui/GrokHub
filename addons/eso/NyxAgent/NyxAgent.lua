@@ -1,16 +1,16 @@
--- Loadout companion addon for The Elder Scrolls Online.
+-- Nyx Agent companion addon for The Elder Scrolls Online.
 --
--- Records a few facts about your own characters into the LoadoutDB saved
--- variable so the Loadout desktop app can show them: level, champion
+-- Records a few facts about your own characters into the NyxAgentDB saved
+-- variable so the Nyx Agent desktop app can show them: level, champion
 -- points, class, race, zone, gold, play time, deaths and achievements. It
 -- only listens to ZeniMax's public addon events and reads public API
 -- values. It shows nothing, sends no chat, automates nothing and changes
 -- nothing in the game.
 --
 -- ESO writes saved variables to disk only on logout, quit or /reloadui, so
--- that is when Loadout sees new data.
+-- that is when Nyx Agent sees new data.
 
-local NAME = "Loadout"
+local NAME = "NyxAgent"
 local ADDON_VERSION = "1.0.0"
 local MAX_EVENTS = 100
 
@@ -27,8 +27,8 @@ local function safe(fn, ...)
 end
 
 local function db()
-  LoadoutDB = LoadoutDB or {}
-  local d = LoadoutDB
+  NyxAgentDB = NyxAgentDB or {}
+  local d = NyxAgentDB
   d.schema = 1
   d.addon = ADDON_VERSION
   d.characters = d.characters or {}

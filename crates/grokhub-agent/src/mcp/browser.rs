@@ -131,7 +131,9 @@ fn agent_defaults(
         out.extend(attach.args(&profile.with_file_name(ATTACHED_OUTPUT)));
         return out;
     }
-    let headed = env("GROKHUB_BROWSER_HEADED").is_some_and(|value| is_set(&value));
+    let headed = env("NYX_BROWSER_HEADED")
+        .or_else(|| env("GROKHUB_BROWSER_HEADED"))
+        .is_some_and(|value| is_set(&value));
     if !headed && !has_flag(args, env, "headless") {
         out.push("--headless".into());
     }
