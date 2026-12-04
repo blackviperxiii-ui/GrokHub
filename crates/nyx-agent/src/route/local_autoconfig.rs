@@ -384,6 +384,32 @@ pub fn gaming_launch(prev: &LaunchArgs) -> LaunchArgs {
     }
 }
 
+/// Most cores a CPU-only launch takes while the machine is in use: past four,
+/// decode runs into memory bandwidth, so the rest stay with the app.
+const CPU_ONLY_FULL_CORES: u32 = 4;
+
+/// Threads for a launch on `p_cores` physical cores. With a GPU doing the
+/// work the CPU only feeds it, so it takes half of them. A CPU-only launch is
+/// the compute, and decode speed scales with its threads (about 7.5, 14, 19
+/// and 24 tok/s on 1 to 4 cores of a small model), so it takes every core up
+/// to four and three quarters of the rest.
+pub fn launch_threads(p_cores: u32, state: GovState, cpu_only: bool) -> u32 {
+    let p_cores = p_cores.max(1);
+    let normal = if !cpu_only {
+        p_cores / 2
+    } else if p_cores <= CPU_ONLY_FULL_CORES {
+        p_cores
+    } else {
+        p_cores * 3 / 4
+    };
+    match state {
+        GovState::RampUp => p_cores,
+        GovState::Normal => normal.max(1),
+        GovState::Throttle if cpu_only => (normal / 2).max(1),
+        GovState::Throttle => (p_cores / 4).max(1),
+    }
+}
+
 /// Context sizes tried, biggest first.
 const CTX_STEPS: [u32; 6] = [131_072, 65_536, 32_768, 16_384, 8_192, 4_096];
 /// Target context window for local coding models in [`GovState::Normal`].
@@ -701,12 +727,7 @@ fn autoconfig_beside(
     };
     let rocm_table = cfg!(target_os = "windows") && backend == Backend::Rocm && ple.is_some();
     let experts_mb = (meta.expert_bytes > 0).then(|| meta.expert_mb().min(meta.file_mb));
-    let p_cores = p.cpu.p_cores.max(1);
-    let threads = match state {
-        GovState::RampUp => p_cores,
-        GovState::Normal => (p_cores / 2).max(1),
-        GovState::Throttle => (p_cores / 4).max(1),
-    };
+    let threads = launch_threads(p.cpu.p_cores, state, placement == Placement::Cpu);
     let threads = o
         .threads
         .map_or(threads, |t| t.clamp(1, p.cpu.logical.max(1)));
