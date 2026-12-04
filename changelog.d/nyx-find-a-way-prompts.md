@@ -1,0 +1,1 @@
+- Nyx Agent prompts: a blocked step now means find another tool, install what is missing or take another route and keep going, instead of explaining and stopping; an admin prompt is met by rerunning behind the automatic backup or as its own admin command. Money, sending, deleting and credential limits are unchanged.
