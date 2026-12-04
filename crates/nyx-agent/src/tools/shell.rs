@@ -137,36 +137,131 @@ pub(crate) fn grabs_screen(command: &str) -> bool {
     })
 }
 
-/// Each simple command of `command` as its program (lowercase, no folder or
-/// `.exe`) and the words after it, skipping `sudo`, `env`, `timeout` and
-/// leading `NAME=value` words. `bash -c '…'` scripts are opened up.
+/// Each program a command runs, as its name (lowercase, no folder or
+/// `.exe`) and the words after it: every simple command, `bash -c '…'`
+/// scripts opened up, and the program behind a launcher. `sudo -u user git`,
+/// `timeout -s KILL 5 git`, `env -i git`, `nice git`, `xargs git`,
+/// `find . -exec git … ;` and `eval 'git …'` all name `git` too. Leading
+/// `NAME=value` words and shell keywords (`do`, `then`, a subshell's `(`) are
+/// skipped.
 pub(crate) fn program_heads(command: &str) -> Vec<(String, Vec<String>)> {
-    simple_commands(command)
-        .into_iter()
-        .filter_map(|cmd| {
-            let mut words = cmd.words.into_iter().skip_while(|w| {
-                is_assignment(w)
-                    || matches!(
-                        w.as_str(),
-                        "sudo" | "doas" | "env" | "timeout" | "nohup" | "time" | "command" | "exec"
-                    )
-                    || w.chars().all(|c| c.is_ascii_digit())
-            });
-            let first = words.next()?;
-            let leaf = first
-                .rsplit(['/', '\\'])
-                .next()
-                .unwrap_or(&first)
-                .to_ascii_lowercase();
-            let name = leaf
-                .strip_suffix(".exe")
-                .or_else(|| leaf.strip_suffix(".cmd"))
-                .or_else(|| leaf.strip_suffix(".bat"))
-                .unwrap_or(&leaf)
-                .to_string();
-            Some((name, words.collect()))
-        })
-        .collect()
+    let mut out = Vec::new();
+    for cmd in simple_commands(command) {
+        resolve_heads(&cmd.words, 0, &mut out);
+    }
+    out
+}
+
+/// Words a shell puts in front of a command without being it.
+const COMMAND_PREFIXES: [&str; 12] = [
+    "if", "then", "else", "elif", "do", "while", "until", "!", "(", "{", "builtin", "command",
+];
+
+/// Launchers and the options of theirs that take a value in the next word.
+const LAUNCHERS: [(&str, &[&str]); 14] = [
+    (
+        "sudo",
+        &[
+            "-u", "-g", "-h", "-p", "-C", "-D", "-R", "-T", "-U", "-r", "-t",
+        ],
+    ),
+    ("doas", &["-u", "-C"]),
+    ("env", &["-u", "-C", "-S", "--unset", "--chdir"]),
+    ("timeout", &["-s", "-k", "--signal", "--kill-after"]),
+    ("nice", &["-n", "--adjustment"]),
+    ("ionice", &["-c", "-n", "-p", "-P", "-u"]),
+    ("nohup", &[]),
+    ("time", &["-f", "-o", "--format", "--output"]),
+    ("exec", &["-a"]),
+    ("setsid", &[]),
+    ("stdbuf", &["-i", "-o", "-e"]),
+    (
+        "xargs",
+        &["-I", "-i", "-n", "-P", "-d", "-L", "-s", "-E", "-a", "-l"],
+    ),
+    ("watch", &["-n", "-d"]),
+    ("chronic", &[]),
+];
+
+fn resolve_heads(words: &[String], depth: u8, out: &mut Vec<(String, Vec<String>)>) {
+    let mut i = 0;
+    while let Some(word) = words.get(i) {
+        let bare = word.trim_start_matches(['(', '{']);
+        if is_assignment(word) || COMMAND_PREFIXES.contains(&bare) || bare.is_empty() {
+            i += 1;
+            continue;
+        }
+        let name = program_name(bare);
+        let rest = &words[i + 1..];
+        if depth >= 4 {
+            out.push((name, rest.to_vec()));
+            return;
+        }
+        match name.as_str() {
+            "eval" | "invoke-expression" | "iex" => {
+                for cmd in simple_commands(&rest.join(" ")) {
+                    resolve_heads(&cmd.words, depth + 1, out);
+                }
+                out.push((name, rest.to_vec()));
+                return;
+            }
+            "find" => {
+                let mut k = 0;
+                while let Some(flag) = rest.get(k) {
+                    k += 1;
+                    if matches!(flag.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir") {
+                        let end = rest[k..]
+                            .iter()
+                            .position(|w| matches!(w.as_str(), ";" | "+"))
+                            .map_or(rest.len(), |p| k + p);
+                        resolve_heads(&rest[k..end], depth + 1, out);
+                        k = end;
+                    }
+                }
+                out.push((name, rest.to_vec()));
+                return;
+            }
+            _ => {}
+        }
+        let Some((_, valued)) = LAUNCHERS.iter().find(|(l, _)| *l == name) else {
+            out.push((name, rest.to_vec()));
+            return;
+        };
+        i += 1;
+        let mut positional_left = usize::from(name == "timeout");
+        while let Some(arg) = words.get(i) {
+            if arg == "--" {
+                i += 1;
+                break;
+            }
+            if arg.starts_with('-') && arg.len() > 1 {
+                i += 1 + usize::from(valued.contains(&arg.as_str()));
+            } else if is_assignment(arg) && name == "env" {
+                i += 1;
+            } else if positional_left > 0
+                || (arg.chars().all(|c| c.is_ascii_digit()) && name != "xargs")
+            {
+                positional_left = positional_left.saturating_sub(1);
+                i += 1;
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+/// A program word as its lowercase name without folder or `.exe`/`.cmd`/`.bat`.
+fn program_name(word: &str) -> String {
+    let leaf = word
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(word)
+        .to_ascii_lowercase();
+    leaf.strip_suffix(".exe")
+        .or_else(|| leaf.strip_suffix(".cmd"))
+        .or_else(|| leaf.strip_suffix(".bat"))
+        .unwrap_or(&leaf)
+        .to_string()
 }
 
 /// The tool call a command stands for when the whole command is one
