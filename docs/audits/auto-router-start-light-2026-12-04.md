@@ -61,7 +61,12 @@ Not measured here. This box has no GPU and no GGUF files, so real warm-up, swap,
 
 - Time-capped light-model triage for ambiguous or likely-hard turns.
 - A heavier model pre-loading in the background with a handoff.
-- Mid-conversation escalation on a weak answer, not only a retry.
 - Quiet-hours unload and re-warm.
 - Enforcing the grace window on the idle swap-back timer.
 - Measured warm-up, swap, first-token and handoff figures.
+
+## Step 1: escalation on a weak answer
+
+After each final reply (no tool calls left) `light_start::weak_answer` judges it with rules only, no model: empty, cut off by the token budget, a refusal (`nyx_core::local_refusal::is_refusal`), a short "I don't know" / "I'm unable" opener (160 characters or fewer), under 12 characters to a 120-character ask, or a loop (four or more sentences, a quarter or fewer unique). `note_reply` records the time; the next new person turn within `WEAK_WINDOW_MS` (10 minutes) starts one tier up through the same `step_up` a retry uses, and the decision line carries `"weak": true` with `escalated`. The mark is used once. A good short reply, or one that made tool calls, is never weak. Helper turns (titles, summaries) read the log without bumping the turn counter, so they neither use up nor reset the mark.
+
+Not measured: the share of real replies the detector flags. The opener list and the length limits are starting values with literal tests.
