@@ -71,7 +71,7 @@
 # tier's reference GPU, where it fits), `gaming_safe` (light and capable
 # enough to run beside a game) and `estimate` (fields nobody has measured;
 # list one in `measured` once it is). CI fails when they are stale.
-version = 10
+version = 11
 
 [[model]]
 id = "gpt-oss-120b-heretic-v2-mxfp4"
@@ -104,7 +104,7 @@ disk_mb = 62_341
 fit = true
 needs_avx2 = true
 min_budget = { gpu = 8_192, unified = 65_536, cpu = 65_536 }
-tok_s = { gpu = 18, unified = 16, cpu = 8 }
+tok_s = { gpu = 10, unified = 16, cpu = 8 }
 [[model]]
 id = "qwen3.8-flash-next-abliterated-iq4_xs"
 name = "Qwen3.8-Flash-Next"
@@ -134,7 +134,7 @@ fit = true
 needs_avx2 = true
 min_llama_build = 12_233
 min_budget = { gpu = 8_192, unified = 53_248, cpu = 53_248 }
-tok_s = { gpu = 22, unified = 20, cpu = 10 }
+tok_s = { gpu = 10, unified = 20, cpu = 10 }
 
 [[model.shards]]
 file = "Qwen3.8-Flash-Next-Uncensored-AD-3.86bpw-IQ4_XS-00001-of-00003.gguf"

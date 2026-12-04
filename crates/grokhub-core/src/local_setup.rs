@@ -1592,7 +1592,7 @@ bytes = 9
     #[test]
     fn big_rows_stay_outside_the_standard_26_model_cap() {
         let (v_base, catalog) = parse_catalog(CATALOG_TOML).expect("bundled catalog loads");
-        assert_eq!(v_base, 10);
+        assert_eq!(v_base, 11);
         assert!(
             standard_models_in(&catalog).count() <= STANDARD_MODEL_CAP,
             "standard chat models stay within the 26-model cap"
