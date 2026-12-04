@@ -8,7 +8,7 @@ export const NOTE_SAVED = "Saved. It shows on the card next time you launch it."
 export const NOTE_REMOVED = "Removed. The next launch card has no note.";
 /** How long the status line a save leaves stays under the row. */
 export const NOTE_STATUS_MS = 6_000;
-/** The note's limit, as the companion keeps it (`grokhub_core::game_companion` NOTE_CHARS). */
+/** The note's limit, as the companion keeps it (`nyx_core::game_companion` NOTE_CHARS). */
 export const NOTE_CHARS = 500;
 
 /** The status line a note dialog leaves under the row; it goes on its own. */

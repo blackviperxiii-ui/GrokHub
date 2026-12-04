@@ -19,7 +19,7 @@
 !define LOADOUT_PREV_PRODUCTKEY "Software\Loadout\Loadout"
 !define LOADOUT_PREV_MANUKEY "Software\Loadout"
 !define LOADOUT_PREV_UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${LOADOUT_PREV_NAME}"
-; Start at login keeps this value name (grokhub_core::brand::AUTOSTART_NAME).
+; Start at login keeps this value name (nyx_core::brand::AUTOSTART_NAME).
 !define LOADOUT_RUN_NAME "Nyx Agent"
 
 ; Before the publisher was set to Loadout, Tauri took it from the bundle
@@ -60,9 +60,12 @@
   ${AndIf} $CmdLineInstallDir == ""
   ${AndIf} $R0 == ""
   ${AndIf} $R1 != ""
-  ${AndIf} ${FileExists} "$R1\${MAINBINARYNAME}.exe"
+  ${If} ${FileExists} "$R1\${MAINBINARYNAME}.exe"
+  ${OrIf} ${FileExists} "$R1\grokhub-shell.exe"
+  ${OrIf} ${FileExists} "$R1\Loadout.exe"
     StrCpy $INSTDIR $R1
     SetOutPath $INSTDIR
+  ${EndIf}
   ${EndIf}
 !macroend
 
@@ -78,6 +81,25 @@
     !insertmacro SetShortcutTarget "${LOADOUT_PINS}\${LOADOUT_OLD_NAME}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"
     !insertmacro SetLnkAppUserModelId "${LOADOUT_PINS}\${LOADOUT_OLD_NAME}.lnk"
   ${EndIf}
+  ${If} ${FileExists} "${LOADOUT_PINS}\${LOADOUT_PREV_NAME}.lnk"
+    !insertmacro SetShortcutTarget "${LOADOUT_PINS}\${LOADOUT_PREV_NAME}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"
+    !insertmacro SetLnkAppUserModelId "${LOADOUT_PINS}\${LOADOUT_PREV_NAME}.lnk"
+  ${EndIf}
+
+  ; Register nyx:// and legacy loadout:// URL protocol handlers for the current user.
+  WriteRegStr HKCU "Software\Classes\nyx" "" "URL:Nyx Agent Protocol"
+  WriteRegStr HKCU "Software\Classes\nyx" "URL Protocol" ""
+  WriteRegStr HKCU "Software\Classes\nyx\DefaultIcon" "" '"$INSTDIR\${MAINBINARYNAME}.exe",0'
+  WriteRegStr HKCU "Software\Classes\nyx\shell\open\command" "" '"$INSTDIR\${MAINBINARYNAME}.exe" "%1"'
+  WriteRegStr HKCU "Software\Classes\loadout" "" "URL:Nyx Agent Protocol"
+  WriteRegStr HKCU "Software\Classes\loadout" "URL Protocol" ""
+  WriteRegStr HKCU "Software\Classes\loadout\DefaultIcon" "" '"$INSTDIR\${MAINBINARYNAME}.exe",0'
+  WriteRegStr HKCU "Software\Classes\loadout\shell\open\command" "" '"$INSTDIR\${MAINBINARYNAME}.exe" "%1"'
+
+  ; Remove pre-rename executables if upgrading in place inside the same folder.
+  Delete "$INSTDIR\grokhub-shell.exe"
+  Delete "$INSTDIR\grokhub-hub.exe"
+  Delete "$INSTDIR\Loadout.exe"
 
   ; Tauri stores InstallLocation in quotes; Apps & features and tools that
   ; read it expect a bare path.
@@ -128,7 +150,9 @@
   ${If} $R0 != $INSTDIR
   ${AndIf} ${FileExists} "$R0\${MAINBINARYNAME}.exe"
     Delete "$R0\${MAINBINARYNAME}.exe"
+    Delete "$R0\grokhub-shell.exe"
     Delete "$R0\grokhub-hub.exe"
+    Delete "$R0\nyx-hub.exe"
     Delete "$R0\uninstall.exe"
     RMDir "$R0"
     ${IfNot} ${FileExists} "$R0\${MAINBINARYNAME}.exe"
@@ -137,4 +161,9 @@
       DeleteRegKey /ifempty SHCTX "${LOADOUT_OLD_MANUKEY}"
     ${EndIf}
   ${EndIf}
+!macroend
+
+!macro NSIS_HOOK_POSTUNINSTALL
+  DeleteRegKey HKCU "Software\Classes\nyx"
+  DeleteRegKey HKCU "Software\Classes\loadout"
 !macroend

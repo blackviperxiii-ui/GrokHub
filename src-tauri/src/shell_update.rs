@@ -15,10 +15,10 @@ use std::io::Read;
 use std::path::Path;
 use std::time::Duration;
 
-use grokhub_core::release_verify::{
+use nyx_core::release_verify::{
     download_url_ok, parse_releases, pick_release, releases_api, Release, RELEASE_PUBKEY,
 };
-use grokhub_core::{Channel, CHANNEL_BETA_SINCE, CHANNEL_RECEIPT};
+use nyx_core::{Channel, CHANNEL_BETA_SINCE, CHANNEL_RECEIPT};
 use semver::Version;
 use serde::Serialize;
 
@@ -77,7 +77,7 @@ pub fn channel(config_dir: &Path) -> Channel {
 pub fn set_channel(config_dir: &Path, channel: Channel) -> Result<(), String> {
     // A model catalog saved from the old channel's releases mustn't outlive it.
     if self::channel(config_dir) != channel {
-        grokhub_core::catalog_update::forget(config_dir);
+        nyx_core::catalog_update::forget(config_dir);
     }
     std::fs::create_dir_all(config_dir).map_err(|e| format!("channel receipt: {e}"))?;
     std::fs::write(config_dir.join(CHANNEL_RECEIPT), channel.receipt())
@@ -189,7 +189,7 @@ pub fn not_updatable_note(os: &str, config_dir: &Path, channel: Channel, exe: &P
 fn not_ours(what: &str) -> String {
     format!(
         "the update {what} isn't from {}'s GitHub releases",
-        grokhub_core::brand::product_name()
+        nyx_core::brand::product_name()
     )
 }
 
@@ -213,11 +213,11 @@ pub fn updater_pubkey() -> Option<String> {
 /// The newest release on `channel`, read from GitHub behind the egress guard.
 pub fn find_release(config_dir: &Path, channel: Channel) -> Result<Release, String> {
     let url = releases_api(channel);
-    grokhub_agent::harness::guard_quiet(
+    nyx_agent::harness::guard_quiet(
         config_dir,
-        &grokhub_agent::harness::EgressReq::new(url, &[]),
+        &nyx_agent::harness::EgressReq::new(url, &[]),
     )?;
-    let agent = grokhub_core::http::agent(grokhub_core::http::Opts {
+    let agent = nyx_core::http::agent(nyx_core::http::Opts {
         connect: Duration::from_secs(20),
         overall: Some(Duration::from_secs(60)),
         public_only: true,
@@ -225,7 +225,7 @@ pub fn find_release(config_dir: &Path, channel: Channel) -> Result<Release, Stri
     });
     let resp = agent
         .get(url)
-        .header("user-agent", grokhub_agent::USER_AGENT)
+        .header("user-agent", nyx_agent::USER_AGENT)
         .header("accept", "application/vnd.github+json")
         .call()
         .map_err(|e| match e.status() {
@@ -292,7 +292,7 @@ pub mod plugin {
 
     /// The update the channel's newest release offers this build, if any.
     pub async fn check(app: &AppHandle, config_dir: &Path) -> Result<Option<Update>, String> {
-        grokhub_core::offline::refuse()?;
+        nyx_core::offline::refuse()?;
         let ch = channel(config_dir);
         let dir = config_dir.to_path_buf();
         let release = tauri::async_runtime::spawn_blocking(move || find_release(&dir, ch))
@@ -337,9 +337,9 @@ pub mod plugin {
             if !download_url_ok(link, name) {
                 return Err(not_ours("download"));
             }
-            grokhub_agent::harness::guard_quiet(
+            nyx_agent::harness::guard_quiet(
                 config_dir,
-                &grokhub_agent::harness::EgressReq::new(link, &[]),
+                &nyx_agent::harness::EgressReq::new(link, &[]),
             )?;
         }
         Ok(update)

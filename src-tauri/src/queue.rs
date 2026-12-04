@@ -5,7 +5,7 @@
 use std::path::Path;
 use std::sync::Mutex;
 
-use grokhub_agent::{
+use nyx_agent::{
     By, Counts, Ended, Held, Resume, TaskProgress, TaskRow, TaskState, Work, WorkState,
 };
 use serde::Serialize;
@@ -240,13 +240,13 @@ fn helper_work(work: &Work, live: bool, tree_kept: bool) -> Option<HelperWork> {
         title: work.title.clone(),
         state,
         partial: state != WorkStatus::Running && work.ended != Some(Ended::Done),
-        ended: grokhub_agent::how_ended(work.ended.as_ref()),
+        ended: nyx_agent::how_ended(work.ended.as_ref()),
         files: work.files.clone(),
         counts: work.counts,
         ignored: work.ignored.clone(),
         conflicts,
         why: why.map(why_kind),
-        why_text: why.map(grokhub_agent::why_held),
+        why_text: why.map(nyx_agent::why_held),
         skipped: work.skipped.clone(),
         path: work.tree.display().to_string(),
         tree_kept,
@@ -408,8 +408,8 @@ pub struct ReviewView {
 
 /// The session's review record as the page shows it.
 fn review_view(conversation_id: &str) -> Result<Option<ReviewView>, String> {
-    use grokhub_core::findings::{Findings, Severity};
-    let Some(review) = grokhub_agent::review::review_for(conversation_id)? else {
+    use nyx_core::findings::{Findings, Severity};
+    let Some(review) = nyx_agent::review::review_for(conversation_id)? else {
         return Ok(None);
     };
     let card = Findings::parse(&review.body).ok_or("the review's findings could not be read")?;
@@ -482,11 +482,11 @@ pub fn status(row: &TaskRow) -> Status {
 /// and background tasks. A chat that never started a task has none, and
 /// looking does not open a task hub for it.
 pub fn queue(config_dir: &Path, conversation_id: &str) -> Queue {
-    let _config = grokhub_agent::perm::ConfigGuard::set(config_dir);
-    let hub = grokhub_agent::session_is_live(conversation_id)
-        .then(|| grokhub_agent::hub_for(conversation_id));
+    let _config = nyx_agent::perm::ConfigGuard::set(config_dir);
+    let hub = nyx_agent::session_is_live(conversation_id)
+        .then(|| nyx_agent::hub_for(conversation_id));
     let rows = hub.as_ref().map(|hub| hub.rows()).unwrap_or_default();
-    let (records, work_error) = match grokhub_agent::work_for(conversation_id) {
+    let (records, work_error) = match nyx_agent::work_for(conversation_id) {
         Ok(records) => (records, None),
         Err(err) => (Vec::new(), Some(err)),
     };
@@ -495,10 +495,10 @@ pub fn queue(config_dir: &Path, conversation_id: &str) -> Queue {
         Ok(review) => (review, None),
         Err(err) => (None, Some(err)),
     };
-    let now_ms = grokhub_core::now_ms();
+    let now_ms = nyx_core::now_ms();
     let needs_you = crate::helper_asks::needs_you(conversation_id);
     let working = crate::helper_asks::in_turn(conversation_id);
-    let todos = grokhub_agent::todos_for(conversation_id)
+    let todos = nyx_agent::todos_for(conversation_id)
         .into_iter()
         .map(|todo| {
             // A task that has not started is not an ended helper's.
@@ -552,10 +552,10 @@ pub fn queue(config_dir: &Path, conversation_id: &str) -> Queue {
 /// that started the task: its result still waits there.
 pub fn detail(conversation_id: &str, task_id: &str) -> Result<TaskDetail, String> {
     let id = task_id.trim();
-    if !grokhub_agent::session_is_live(conversation_id) {
+    if !nyx_agent::session_is_live(conversation_id) {
         return Err(format!("task {id} not found"));
     }
-    let peek = grokhub_agent::hub_for(conversation_id).peek(id)?;
+    let peek = nyx_agent::hub_for(conversation_id).peek(id)?;
     Ok(TaskDetail {
         steps: peek.steps,
         result: peek.result,
@@ -568,13 +568,13 @@ pub fn detail(conversation_id: &str, task_id: &str) -> Result<TaskDetail, String
 pub fn stop(conversation_id: &str, task_id: Option<&str>) -> Result<(), String> {
     match task_id.map(str::trim).filter(|id| !id.is_empty()) {
         Some(id) => {
-            if !grokhub_agent::session_is_live(conversation_id) {
+            if !nyx_agent::session_is_live(conversation_id) {
                 return Err(format!("task {id} not found"));
             }
-            grokhub_agent::hub_for(conversation_id).kill(id).map(|_| ())
+            nyx_agent::hub_for(conversation_id).kill(id).map(|_| ())
         }
         None => {
-            grokhub_agent::halt_session(conversation_id);
+            nyx_agent::halt_session(conversation_id);
             Ok(())
         }
     }
@@ -588,7 +588,7 @@ pub fn steer(conversation_id: &str, task_id: &str, text: &str) -> Result<(), Str
     if text.trim().is_empty() {
         return Err("type what the helper should do".into());
     }
-    if grokhub_agent::steer_task(conversation_id, id, text) {
+    if nyx_agent::steer_task(conversation_id, id, text) {
         Ok(())
     } else {
         Err(format!("helper {id} is not running"))
@@ -600,8 +600,8 @@ pub fn steer(conversation_id: &str, task_id: &str, text: &str) -> Result<(), Str
 /// error: the row says how it ended. An error is a refusal that changed
 /// nothing.
 pub fn merge_work(config_dir: &Path, conversation_id: &str, key: &str) -> Result<(), String> {
-    let _config = grokhub_agent::perm::ConfigGuard::set(config_dir);
-    grokhub_agent::merge_work(conversation_id, key.trim(), By::Person).map(|_| ())
+    let _config = nyx_agent::perm::ConfigGuard::set(config_dir);
+    nyx_agent::merge_work(conversation_id, key.trim(), By::Person).map(|_| ())
 }
 
 /// Tasks → Finish merge (`finish`) or Put files back, for a merge that
@@ -612,20 +612,20 @@ pub fn resume_work(
     key: &str,
     finish: bool,
 ) -> Result<(), String> {
-    let _config = grokhub_agent::perm::ConfigGuard::set(config_dir);
+    let _config = nyx_agent::perm::ConfigGuard::set(config_dir);
     let how = if finish {
         Resume::Finish
     } else {
         Resume::PutBack
     };
-    grokhub_agent::resume_work(conversation_id, key.trim(), how).map(|_| ())
+    nyx_agent::resume_work(conversation_id, key.trim(), how).map(|_| ())
 }
 
 /// Tasks → Discard, or Delete worktree for merged work whose worktree was
 /// kept.
 pub fn discard_work(config_dir: &Path, conversation_id: &str, key: &str) -> Result<(), String> {
-    let _config = grokhub_agent::perm::ConfigGuard::set(config_dir);
-    grokhub_agent::discard_work(conversation_id, key.trim()).map(|_| ())
+    let _config = nyx_agent::perm::ConfigGuard::set(config_dir);
+    nyx_agent::discard_work(conversation_id, key.trim()).map(|_| ())
 }
 
 #[cfg(test)]
@@ -637,7 +637,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "gh-queue-{tag}-{}-{}",
             std::process::id(),
-            grokhub_core::now_ms()
+            nyx_core::now_ms()
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -672,7 +672,7 @@ mod tests {
     #[test]
     fn a_session_with_a_todo_call_lists_it() {
         let cfg = scratch("todo");
-        let id = format!("queue-todo-{}", grokhub_core::now_ms());
+        let id = format!("queue-todo-{}", nyx_core::now_ms());
         let todos = serde_json::json!({
             "todos": [
                 {"id": "a", "content": "Read the spec", "status": "completed"},
@@ -681,17 +681,17 @@ mod tests {
         })
         .to_string();
         {
-            let _config = grokhub_agent::perm::ConfigGuard::set(&cfg);
-            grokhub_agent::record_turn(
+            let _config = nyx_agent::perm::ConfigGuard::set(&cfg);
+            nyx_agent::record_turn(
                 &id,
                 "/home/user/my-app",
                 "grok-4",
-                &[grokhub_agent::InputItem::FunctionCall {
+                &[nyx_agent::InputItem::FunctionCall {
                     call_id: "call-1".into(),
                     name: "todo_write".into(),
                     arguments: todos,
                 }],
-                &grokhub_agent::Usage::default(),
+                &nyx_agent::Usage::default(),
                 "API credits",
                 "plan it",
             )
@@ -856,7 +856,7 @@ mod tests {
         stopped.ended = Some(Ended::Stopped);
         stopped.ignored = vec!["target/".into()];
         stopped.skipped = vec!["notes.md".into()];
-        stopped.landing = Some(grokhub_agent::Landing {
+        stopped.landing = Some(nyx_agent::Landing {
             before: "c1".into(),
             merged: "c2".into(),
             paths: vec!["src/a.rs".into()],
@@ -1292,17 +1292,17 @@ mod tests {
 
     /// A session file whose one turn wrote these to-dos.
     fn save_todos(cfg: &Path, id: &str, todos: serde_json::Value) {
-        let _config = grokhub_agent::perm::ConfigGuard::set(cfg);
-        grokhub_agent::record_turn(
+        let _config = nyx_agent::perm::ConfigGuard::set(cfg);
+        nyx_agent::record_turn(
             id,
             "/home/user/my-app",
             "grok-4",
-            &[grokhub_agent::InputItem::FunctionCall {
+            &[nyx_agent::InputItem::FunctionCall {
                 call_id: "call-1".into(),
                 name: "todo_write".into(),
                 arguments: serde_json::json!({ "todos": todos }).to_string(),
             }],
-            &grokhub_agent::Usage::default(),
+            &nyx_agent::Usage::default(),
             "API credits",
             "go",
         )
@@ -1312,7 +1312,7 @@ mod tests {
     #[test]
     fn a_relaunched_chat_lists_its_work_and_marks_its_tasks_not_merged() {
         let cfg = scratch("work");
-        let id = format!("queue-work-{}", grokhub_core::now_ms());
+        let id = format!("queue-work-{}", nyx_core::now_ms());
         save_todos(
             &cfg,
             &id,
@@ -1337,7 +1337,7 @@ mod tests {
             ],
         );
         let queue = queue(&cfg, &id);
-        assert!(!grokhub_agent::session_is_live(&id), "looking opens no hub");
+        assert!(!nyx_agent::session_is_live(&id), "looking opens no hub");
         assert_eq!(queue.tasks, Vec::<Task>::new());
         assert_eq!(queue.work_error, None);
         let states: Vec<(&str, TodoState)> = queue
@@ -1382,7 +1382,7 @@ mod tests {
     #[test]
     fn an_unreadable_work_list_is_an_error_line_and_no_rows() {
         let cfg = scratch("work-error");
-        let id = format!("queue-work-error-{}", grokhub_core::now_ms());
+        let id = format!("queue-work-error-{}", nyx_core::now_ms());
         save_todos(
             &cfg,
             &id,
@@ -1418,7 +1418,7 @@ mod tests {
     #[test]
     fn a_relaunched_chat_lists_its_review_with_blockers_first() {
         let cfg = scratch("review");
-        let id = format!("queue-review-{}", grokhub_core::now_ms());
+        let id = format!("queue-review-{}", nyx_core::now_ms());
         save_review(
             &cfg,
             &id,
@@ -1436,7 +1436,7 @@ mod tests {
             .to_string(),
         );
         // No hub, no tasks: the record alone is what a relaunch has.
-        assert!(!grokhub_agent::session_is_live(&id));
+        assert!(!nyx_agent::session_is_live(&id));
         let queue = queue(&cfg, &id);
         assert_eq!(queue.review_error, None);
         assert_eq!(
@@ -1474,7 +1474,7 @@ mod tests {
             })
         );
         // A review of a change too long to show whole says so.
-        let cut = format!("queue-review-cut-{}", grokhub_core::now_ms());
+        let cut = format!("queue-review-cut-{}", nyx_core::now_ms());
         save_review(
             &cfg,
             &cut,
@@ -1504,7 +1504,7 @@ mod tests {
             })
         );
         // A blocker the person waived is named by its place.
-        let waived = format!("queue-review-waived-{}", grokhub_core::now_ms());
+        let waived = format!("queue-review-waived-{}", nyx_core::now_ms());
         save_review(
             &cfg,
             &waived,
@@ -1539,7 +1539,7 @@ mod tests {
     #[test]
     fn a_chat_says_whether_a_turn_of_it_runs_now() {
         let cfg = scratch("working");
-        let id = format!("queue-working-{}", grokhub_core::now_ms());
+        let id = format!("queue-working-{}", nyx_core::now_ms());
         assert!(!queue(&cfg, &id).working);
         crate::helper_asks::turn_started(&id);
         let during = queue(&cfg, &id);
@@ -1558,7 +1558,7 @@ mod tests {
     #[test]
     fn an_unreadable_review_is_an_error_line_and_never_not_reviewed() {
         let cfg = scratch("review-error");
-        let id = format!("queue-review-error-{}", grokhub_core::now_ms());
+        let id = format!("queue-review-error-{}", nyx_core::now_ms());
         save_review(&cfg, &id, r#"{"project": "#);
         let queue = queue(&cfg, &id);
         assert_eq!(queue.review, None);
@@ -1580,7 +1580,7 @@ mod tests {
     #[test]
     fn a_queue_with_no_work_has_an_empty_list_and_no_error_key() {
         let cfg = scratch("no-work");
-        let id = format!("queue-no-work-{}", grokhub_core::now_ms());
+        let id = format!("queue-no-work-{}", nyx_core::now_ms());
         assert_eq!(
             serde_json::to_string(&queue(&cfg, &id)).unwrap(),
             r#"{"todos":[],"tasks":[],"work":[],"jobs":[]}"#
@@ -1591,7 +1591,7 @@ mod tests {
     #[test]
     fn a_click_on_work_this_chat_does_not_have_is_refused() {
         let cfg = scratch("refused");
-        let id = format!("queue-refused-{}", grokhub_core::now_ms());
+        let id = format!("queue-refused-{}", nyx_core::now_ms());
         assert_eq!(
             merge_work(&cfg, &id, " zzzz-0000 "),
             Err("there is no helper work zzzz-0000 in this chat".into())
@@ -1637,7 +1637,7 @@ mod tests {
     #[test]
     fn a_live_session_shows_each_tasks_helper_and_state() {
         let cfg = scratch("lead-tasks");
-        let id = format!("queue-lead-{}", grokhub_core::now_ms());
+        let id = format!("queue-lead-{}", nyx_core::now_ms());
         let todos = serde_json::json!({
             "todos": [
                 {"id": "task-1", "content": "Add the parser", "status": "in_progress"},
@@ -1647,23 +1647,23 @@ mod tests {
         })
         .to_string();
         {
-            let _config = grokhub_agent::perm::ConfigGuard::set(&cfg);
-            grokhub_agent::record_turn(
+            let _config = nyx_agent::perm::ConfigGuard::set(&cfg);
+            nyx_agent::record_turn(
                 &id,
                 "/home/user/my-app",
                 "grok-4",
-                &[grokhub_agent::InputItem::FunctionCall {
+                &[nyx_agent::InputItem::FunctionCall {
                     call_id: "call-1".into(),
                     name: "todo_write".into(),
                     arguments: todos,
                 }],
-                &grokhub_agent::Usage::default(),
+                &nyx_agent::Usage::default(),
                 "API credits",
                 "go",
             )
             .unwrap();
         }
-        let hub = grokhub_agent::hub_for(&id);
+        let hub = nyx_agent::hub_for(&id);
         hub.register_agent(None, "task-1: Add the parser", Arc::new(|| {}), "")
             .unwrap();
         hub.register_agent(None, "task-2: Add the page", Arc::new(|| {}), "")
@@ -1708,18 +1708,18 @@ mod tests {
         );
         assert_eq!(queue.todos[1].state, TodoState::Review);
         crate::helper_asks::turn_ended(&id);
-        grokhub_agent::forget_session(&id);
+        nyx_agent::forget_session(&id);
         let _ = std::fs::remove_dir_all(&cfg);
     }
 
     #[test]
     fn tasks_show_running_or_failed_and_stop_halts_them() {
         let cfg = scratch("tasks");
-        let id = format!("queue-tasks-{}", grokhub_core::now_ms());
+        let id = format!("queue-tasks-{}", nyx_core::now_ms());
         assert_eq!(queue(&cfg, &id).tasks, Vec::<Task>::new());
-        assert!(!grokhub_agent::session_is_live(&id), "looking opens no hub");
+        assert!(!nyx_agent::session_is_live(&id), "looking opens no hub");
 
-        let hub = grokhub_agent::hub_for(&id);
+        let hub = nyx_agent::hub_for(&id);
         hub.register_agent(None, "Index the repo", Arc::new(|| {}), "")
             .unwrap();
         hub.register_agent(None, "failed to fetch the docs", Arc::new(|| {}), "")
@@ -1756,7 +1756,7 @@ mod tests {
                 task("s3", "Sum the logs", Status::Done, false),
             ]
         );
-        grokhub_agent::forget_session(&id);
+        nyx_agent::forget_session(&id);
         let _ = std::fs::remove_dir_all(&cfg);
     }
 
@@ -1833,8 +1833,8 @@ mod tests {
 
     #[test]
     fn details_show_a_helpers_result_and_leave_it_for_the_session() {
-        let id = format!("queue-detail-{}", grokhub_core::now_ms());
-        let hub = grokhub_agent::hub_for(&id);
+        let id = format!("queue-detail-{}", nyx_core::now_ms());
+        let hub = nyx_agent::hub_for(&id);
         hub.register_agent(None, "task-1: Add the parser", Arc::new(|| {}), "")
             .unwrap();
         assert_eq!(
@@ -1861,19 +1861,19 @@ mod tests {
             detail(&id, "s9"),
             Err("No task with id s9 was started in this chat. The ids started in this chat are: s1.".into())
         );
-        grokhub_agent::forget_session(&id);
+        nyx_agent::forget_session(&id);
     }
 
     #[test]
     fn a_stop_in_a_chat_with_no_tasks_names_the_task() {
-        let id = format!("queue-none-{}", grokhub_core::now_ms());
+        let id = format!("queue-none-{}", nyx_core::now_ms());
         assert_eq!(stop(&id, Some("t1")), Err("task t1 not found".into()));
     }
 
     #[test]
     fn a_queued_job_shows_with_its_prompt_and_thread() {
         let cfg = scratch("jobs");
-        let id = format!("queue-jobs-{}", grokhub_core::now_ms());
+        let id = format!("queue-jobs-{}", nyx_core::now_ms());
         let job = Job {
             title: "Summarize the logs".into(),
             status: "queued".into(),

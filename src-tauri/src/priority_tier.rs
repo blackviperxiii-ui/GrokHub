@@ -10,7 +10,7 @@ use std::path::Path;
 use serde::Serialize;
 use serde_json::json;
 
-pub const KEY: &str = grokhub_agent::PRIORITY_SERVICE_TIER_KEY;
+pub const KEY: &str = nyx_agent::PRIORITY_SERVICE_TIER_KEY;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -19,7 +19,7 @@ pub struct View {
 }
 
 pub fn is_on(config_dir: &Path) -> bool {
-    grokhub_core::app_json::bool_or(config_dir, KEY, false)
+    nyx_core::app_json::bool_or(config_dir, KEY, false)
 }
 
 pub fn view(config_dir: &Path) -> View {
@@ -29,7 +29,7 @@ pub fn view(config_dir: &Path) -> View {
 }
 
 pub fn set(config_dir: &Path, on: bool) -> Result<View, String> {
-    grokhub_core::app_json::patch(config_dir, &[(KEY, json!(on))])?;
+    nyx_core::app_json::patch(config_dir, &[(KEY, json!(on))])?;
     Ok(view(config_dir))
 }
 
@@ -41,7 +41,7 @@ mod tests {
         let d = std::env::temp_dir().join(format!(
             "grokhub-priority-tier-{tag}-{}-{}",
             std::process::id(),
-            grokhub_core::now_ms()
+            nyx_core::now_ms()
         ));
         std::fs::create_dir_all(&d).unwrap();
         d

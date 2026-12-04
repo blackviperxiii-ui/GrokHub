@@ -6,7 +6,7 @@ if [[ "${GROKHUB_CATALOG_HF_HEAD:-1}" == "0" ]]; then
   echo "ci-guards: catalog HF HEAD skipped (GROKHUB_CATALOG_HF_HEAD=0)"
 elif [[ ! -f scripts/catalog-hf-head.sh ]]; then
   echo "ci-guards: catalog HF HEAD skipped (scripts/catalog-hf-head.sh missing)"
-elif [[ ! -f crates/grokhub-core/data/local_catalog.toml ]]; then
+elif [[ ! -f crates/nyx-core/data/local_catalog.toml ]]; then
   echo "ci-guards: catalog HF HEAD skipped (local_catalog.toml missing)"
 else
   if ! bash scripts/catalog-hf-head.sh; then

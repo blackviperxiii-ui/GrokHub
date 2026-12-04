@@ -1,15 +1,15 @@
 //! Frame rate for Home's Frame Rate tile in the shell. The OS counts the
 //! frames (display flips on Linux, present events on Windows; see
-//! `grokhub_agent::indexers::display_fps`), never the game. A background
+//! `nyx_agent::indexers::display_fps`), never the game. A background
 //! thread reads the counter once a second while Home asks for the tile and
 //! closes it shortly after Home stops asking.
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use grokhub_agent::indexers::display_fps::setup::{self, Outcome};
-use grokhub_agent::indexers::display_fps::{FlipCounter, FpsBlock};
-use grokhub_core::home::text::{FpsRead, FpsSetup};
+use nyx_agent::indexers::display_fps::setup::{self, Outcome};
+use nyx_agent::indexers::display_fps::{FlipCounter, FpsBlock};
+use nyx_core::home::text::{FpsRead, FpsSetup};
 
 const TICK: Duration = Duration::from_secs(1);
 /// Home polls this tile every couple of seconds; stop a little after that.

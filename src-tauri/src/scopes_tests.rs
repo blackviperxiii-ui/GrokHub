@@ -1,5 +1,5 @@
 use super::*;
-use grokhub_agent::harness::{use_key_store_for, MemoryKeyStore};
+use nyx_agent::harness::{use_key_store_for, MemoryKeyStore};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -22,7 +22,7 @@ fn dir(name: &str) -> Dir {
     let root = std::env::temp_dir().join(format!(
         "grokhub-scopes-{name}-{}-{}",
         std::process::id(),
-        grokhub_core::now_ms()
+        nyx_core::now_ms()
     ));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).expect("dir");
@@ -69,14 +69,14 @@ fn an_allowed_scope_round_trips_and_revokes() {
         allow(&config, Some(home), "apps", ""),
         format!(
             "Installed apps allowed. {} learns from it on this computer. Revoke it here any time.",
-            grokhub_core::brand::product_name()
+            nyx_core::brand::product_name()
         )
     );
     assert_eq!(
         allow(&config, Some(home), "apps", ""),
         "Installed apps is already allowed."
     );
-    let v = view(&config, grokhub_core::now_ms());
+    let v = view(&config, nyx_core::now_ms());
     let apps = row(&v, "apps");
     assert_eq!(apps.granted.len(), 1);
     assert_eq!(apps.granted[0].title, "Installed apps");
@@ -101,10 +101,10 @@ fn a_folder_is_named_by_its_last_part_and_more_can_be_added() {
         allow(&config, Some(home), "files", "/srv/notes/"),
         format!(
             "Files in notes allowed. {} learns from it on this computer. Revoke it here any time.",
-            grokhub_core::brand::product_name()
+            nyx_core::brand::product_name()
         )
     );
-    let v = view(&config, grokhub_core::now_ms());
+    let v = view(&config, nyx_core::now_ms());
     let files = row(&v, "files");
     assert_eq!(files.granted[0].title, "Files in notes");
     assert_eq!(files.granted[0].detail.as_deref(), Some("/srv/notes"));
@@ -148,7 +148,7 @@ fn mail_has_no_reader_and_says_so() {
         row(&v, "mail").add.as_ref().map(|a| a.hint.clone()),
         Some(format!(
             "Off. Not read yet: {} has no mail reader, so allowing it reads nothing today.",
-            grokhub_core::brand::product_name()
+            nyx_core::brand::product_name()
         ))
     );
     assert_eq!(
@@ -164,10 +164,10 @@ fn a_browser_grant_names_the_browser_and_offers_another() {
         allow(&config, None, "browser_history", "brave"),
         format!(
             "Browser history (Brave) allowed. {} learns from it on this computer. Revoke it here any time.",
-            grokhub_core::brand::product_name()
+            nyx_core::brand::product_name()
         )
     );
-    let v = view(&config, grokhub_core::now_ms());
+    let v = view(&config, nyx_core::now_ms());
     let b = row(&v, "browser_history");
     assert_eq!(b.granted[0].title, "Browser history (Brave)");
     assert_eq!(
@@ -206,8 +206,8 @@ fn a_locked_ledger_grants_nothing() {
     assert_eq!(allow(&config, None, "mail", ""), v.locked.clone().unwrap());
 }
 
-fn fact(id: &str, line: &str) -> grokhub_agent::indexers::IndexedFact {
-    grokhub_agent::indexers::IndexedFact {
+fn fact(id: &str, line: &str) -> nyx_agent::indexers::IndexedFact {
+    nyx_agent::indexers::IndexedFact {
         id: id.into(),
         line: line.into(),
     }
@@ -242,7 +242,7 @@ fn learned_lists_three_facts_then_and_n_more_with_forget_these() {
 
 #[test]
 fn learned_says_why_nothing_shows() {
-    let product = grokhub_core::brand::product_name();
+    let product = nyx_core::brand::product_name();
     // No reader: the row's hint says so, nothing more under it.
     assert_eq!(learned("mail", &[]), Learned::default());
     assert_eq!(
@@ -280,7 +280,7 @@ fn a_new_grant_shows_nothing_learned_and_forget_keeps_it_allowed() {
 /// to the model. The row lists the paused fact while it is there.
 #[test]
 fn forget_these_takes_a_paused_fact_too_and_resume_brings_nothing_back() {
-    use grokhub_core::amr::{pause_node, NodeDraft, NodeType, Sensitivity};
+    use nyx_core::amr::{pause_node, NodeDraft, NodeType, Sensitivity};
     let config = dir("forget-paused");
     allow(&config, Some(Path::new("/home/you")), "apps", "");
     let g = row(&view(&config, 2_000), "apps").granted[0].clone();

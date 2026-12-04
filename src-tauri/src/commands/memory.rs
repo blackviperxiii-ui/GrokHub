@@ -129,7 +129,7 @@ pub(crate) fn add_personal_fact(
 #[tauri::command]
 pub(crate) async fn export_personal() -> Result<String, String> {
     off_main(|| {
-        let dir = grokhub_core::diagnostics::downloads_dir()
+        let dir = nyx_core::diagnostics::downloads_dir()
             .ok_or_else(|| "Couldn't find your Downloads folder.".to_string())?;
         memory::export_to(&dir)
     })
@@ -139,7 +139,7 @@ pub(crate) async fn export_personal() -> Result<String, String> {
 /// The memory map's graph: nodes and the edges between them. Desktop only,
 /// like the wiki: it is not a web command.
 #[tauri::command]
-pub(crate) async fn memory_graph() -> Result<grokhub_core::amr::MemoryGraph, String> {
+pub(crate) async fn memory_graph() -> Result<nyx_core::amr::MemoryGraph, String> {
     off_main(memory::graph).await?
 }
 

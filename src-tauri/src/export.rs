@@ -10,7 +10,7 @@
 //! browser's command list.
 
 use crate::history::{self, Role, Transcript};
-use grokhub_core::user_files::{self, UserFolder};
+use nyx_core::user_files::{self, UserFolder};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -80,7 +80,7 @@ pub fn file_name(title: &str, now_ms: u64, offset_min: i32) -> String {
         title,
         now_ms,
         offset_min,
-        grokhub_core::ChatExport::Markdown,
+        nyx_core::ChatExport::Markdown,
     )
 }
 
@@ -89,13 +89,13 @@ pub fn file_name_as(
     title: &str,
     now_ms: u64,
     offset_min: i32,
-    format: grokhub_core::ChatExport,
+    format: nyx_core::ChatExport,
 ) -> String {
     let ext = format.file_name().rsplit('.').next().unwrap_or("md");
-    let stem = grokhub_core::export_file_stem(title);
+    let stem = nyx_core::export_file_stem(title);
     let local = (now_ms as i64 + i64::from(offset_min) * 60_000).max(0) as u64;
     // "2026-11-06T14:15:00Z"
-    let at = grokhub_core::oauth::unix_ms_to_rfc3339(local);
+    let at = nyx_core::oauth::unix_ms_to_rfc3339(local);
     let digits = |s: &str| s.chars().filter(char::is_ascii_digit).collect::<String>();
     let day = digits(at.get(..10).unwrap_or(""));
     let time = digits(at.get(11..16).unwrap_or(""));
@@ -121,12 +121,12 @@ pub fn markdown(t: &Transcript) -> String {
         };
         (role, text.as_str())
     });
-    grokhub_core::chat_transcript_markdown(&t.title, pairs)
+    nyx_core::chat_transcript_markdown(&t.title, pairs)
 }
 
 /// The chat in `format`: Markdown as [`markdown`], a standalone page for
 /// HTML, or the whole transcript as JSON.
-pub fn render(t: &Transcript, format: grokhub_core::ChatExport, now_ms: u64) -> String {
+pub fn render(t: &Transcript, format: nyx_core::ChatExport, now_ms: u64) -> String {
     let rows: Vec<(&str, String)> = t
         .lines
         .iter()
@@ -139,17 +139,17 @@ pub fn render(t: &Transcript, format: grokhub_core::ChatExport, now_ms: u64) -> 
         .collect();
     let pairs = rows.iter().map(|(role, text)| (*role, text.as_str()));
     match format {
-        grokhub_core::ChatExport::Markdown => markdown(t),
-        grokhub_core::ChatExport::Html => {
+        nyx_core::ChatExport::Markdown => markdown(t),
+        nyx_core::ChatExport::Html => {
             let footer = format!(
                 "Exported from {} {}",
-                grokhub_core::brand::product_name(),
+                nyx_core::brand::product_name(),
                 env!("CARGO_PKG_VERSION")
             );
-            grokhub_core::chat_export_html(&t.title, pairs, &footer)
+            nyx_core::chat_export_html(&t.title, pairs, &footer)
         }
-        grokhub_core::ChatExport::Json => {
-            grokhub_core::chat_export_json(&t.title, &t.id, pairs, now_ms)
+        nyx_core::ChatExport::Json => {
+            nyx_core::chat_export_json(&t.title, &t.id, pairs, now_ms)
         }
     }
 }
@@ -168,7 +168,7 @@ pub fn export_into(
         dir,
         now_ms,
         offset_min,
-        grokhub_core::ChatExport::Markdown,
+        nyx_core::ChatExport::Markdown,
     )
 }
 
@@ -179,7 +179,7 @@ pub fn export_into_as(
     dir: &Path,
     now_ms: u64,
     offset_min: i32,
-    format: grokhub_core::ChatExport,
+    format: nyx_core::ChatExport,
 ) -> Result<PathBuf, String> {
     let t = transcript(config_dir, id)?;
     let name = file_name_as(&t.title, now_ms, offset_min, format);
@@ -196,8 +196,8 @@ fn transcript(config_dir: &Path, id: &str) -> Result<Transcript, String> {
         return Err(history::NOT_SHELL.into());
     }
     let saved = {
-        let _config = grokhub_agent::perm::ConfigGuard::set(config_dir);
-        grokhub_agent::session_file(id.trim()).is_ok_and(|p| p.is_file())
+        let _config = nyx_agent::perm::ConfigGuard::set(config_dir);
+        nyx_agent::session_file(id.trim()).is_ok_and(|p| p.is_file())
     };
     if !saved {
         return Err(NOTHING_YET.into());
@@ -222,7 +222,7 @@ pub fn export_to_chats(
         id,
         now_ms,
         offset_min,
-        grokhub_core::ChatExport::Markdown,
+        nyx_core::ChatExport::Markdown,
     )
 }
 
@@ -232,7 +232,7 @@ pub fn export_to_chats_as(
     id: &str,
     now_ms: u64,
     offset_min: i32,
-    format: grokhub_core::ChatExport,
+    format: nyx_core::ChatExport,
 ) -> Result<PathBuf, String> {
     // Read the chat first, so an empty one doesn't make the folder.
     transcript(config_dir, id)?;
@@ -288,7 +288,7 @@ pub fn open(saves: &Saves, token: &str) -> Result<(), String> {
 /// such a file is never handed to the OS opener. Show in folder still works.
 pub(crate) fn no_chooser(path: &std::path::Path) -> Result<(), String> {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
-    match grokhub_core::open_guard::open_refusal_here(&name) {
+    match nyx_core::open_guard::open_refusal_here(&name) {
         Some(_) => Err(no_app_message(&name)),
         None => Ok(()),
     }
@@ -315,7 +315,7 @@ mod tests {
         let d = std::env::temp_dir().join(format!(
             "grokhub-shell-export-{tag}-{}-{}",
             std::process::id(),
-            grokhub_core::now_ms()
+            nyx_core::now_ms()
         ));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();

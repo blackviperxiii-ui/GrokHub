@@ -1,10 +1,10 @@
 //! Objectives → My goals in the shell (desktop, web and phone): the same
 //! `objectives.json` and page rows as the desktop app, read and changed
-//! through `grokhub-core::objectives`.
+//! through `nyx-core::objectives`.
 
 use std::path::Path;
 
-use grokhub_core::objectives::{self, Board, FollowUp, GoalAct, GoalCard, KnownGame, TurnGoals};
+use nyx_core::objectives::{self, Board, FollowUp, GoalAct, GoalCard, KnownGame, TurnGoals};
 use serde::Serialize;
 
 /// The page after a press, with the words to show when an Add was refused.
@@ -72,7 +72,7 @@ pub fn read_chat_turn(config_dir: &Path, chat: &str, said: &str, reply: &str) ->
     if !objectives::worth_a_look(said, reply) {
         return None;
     }
-    let now = grokhub_core::now_ms();
+    let now = nyx_core::now_ms();
     read_turn_with(config_dir, chat, said, reply, &library(), now).1
 }
 
@@ -108,9 +108,9 @@ fn known(library: &Library) -> Vec<KnownGame<'_>> {
 
 /// The installed Steam library, or nothing when Steam isn't found.
 pub fn library() -> Library {
-    grokhub_core::steam::detect_root()
+    nyx_core::steam::detect_root()
         .map(|root| {
-            grokhub_core::steam::read_library(&root)
+            nyx_core::steam::read_library(&root)
                 .into_iter()
                 .map(|g| (g.name, g.app_id))
                 .collect()
@@ -209,7 +209,7 @@ mod tests {
 
     #[test]
     fn the_page_shows_osrs_levels_the_player_allowed_as_checked() {
-        use grokhub_core::osrs_hiscores::{self as osrs, OsrsSaved, OsrsStats, Skill};
+        use nyx_core::osrs_hiscores::{self as osrs, OsrsSaved, OsrsStats, Skill};
         let d = dir("osrs");
         let add = GoalAct::Add {
             text: "99 fishing in osrs".into(),

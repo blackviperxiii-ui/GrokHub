@@ -1,4 +1,4 @@
-//! Runs the router's registry upkeep (`grokhub_agent::route::upkeep`) on one
+//! Runs the router's registry upkeep (`nyx_agent::route::upkeep`) on one
 //! background thread for the life of the app: without it the router has no
 //! on-device tier or added provider to pick from. What it has to tell (a
 //! plan lost models, new models joined) goes on Home as an update card.
@@ -6,9 +6,9 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use grokhub_agent::route::heal::HealMsg;
-use grokhub_agent::route::upkeep::{SignIn, Upkeep};
-use grokhub_core::model_registry::Credential;
+use nyx_agent::route::heal::HealMsg;
+use nyx_agent::route::upkeep::{SignIn, Upkeep};
+use nyx_core::model_registry::Credential;
 
 use crate::{credential, oauth};
 
@@ -20,10 +20,10 @@ pub fn start(config_dir: PathBuf) {
     let started = std::thread::Builder::new()
         .name("router-upkeep".into())
         .spawn(move || {
-            let mut upkeep = Upkeep::new(grokhub_core::now_ms());
+            let mut upkeep = Upkeep::new(nyx_core::now_ms());
             loop {
-                let ran = upkeep.tick(&config_dir, grokhub_core::now_ms(), &sign_in());
-                post(&config_dir, &ran.notices, grokhub_core::now_ms());
+                let ran = upkeep.tick(&config_dir, nyx_core::now_ms(), &sign_in());
+                post(&config_dir, &ran.notices, nyx_core::now_ms());
                 std::thread::sleep(BEAT);
             }
         });
@@ -55,8 +55,8 @@ fn post(config_dir: &Path, notices: &[HealMsg], now_ms: u64) -> usize {
     crate::pulse::edit_cards(config_dir, &mut |cards| {
         notices
             .iter()
-            .map(|m| grokhub_core::router_update_card(&m.key, &m.title, &m.text, now_ms))
-            .filter(|card| grokhub_core::post_update(cards, card.clone()))
+            .map(|m| nyx_core::router_update_card(&m.key, &m.title, &m.text, now_ms))
+            .filter(|card| nyx_core::post_update(cards, card.clone()))
             .count()
     })
     .unwrap_or(0)

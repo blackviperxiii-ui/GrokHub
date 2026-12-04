@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Copies the Tauri shell's bundles from src-tauri/target/release/bundle into
 # dist-release/ under their release names (cross-platform recode, Phase 6):
-#   grokhub-shell-vX.Y.Z-linux-amd64.deb / .AppImage
-#   GrokHub-Shell-Setup-X.Y.Z.exe
-#   grokhub-shell-vX.Y.Z-macos-arm64.dmg
-#   grokhub-shell-vX.Y.Z-macos-arm64.app.tar.gz (the .app, for the updater)
+#   nyx-agent-vX.Y.Z-linux-amd64.deb / .AppImage
+#   Nyx-Agent-Setup-X.Y.Z.exe
+#   nyx-agent-vX.Y.Z-macos-arm64.dmg
+#   nyx-agent-vX.Y.Z-macos-arm64.app.tar.gz (the .app, for the updater)
 # Fails unless exactly one bundle of each kind exists for the VERSION.
 #
 #   scripts/name-shell-bundles.sh Linux|Windows|macOS
@@ -33,14 +33,14 @@ copy() {
 
 case "$os" in
   Linux)
-    copy deb amd64.deb "grokhub-shell-v$ver-linux-amd64.deb"
-    copy appimage amd64.AppImage "grokhub-shell-v$ver-linux-amd64.AppImage"
+    copy deb amd64.deb "nyx-agent-v$ver-linux-amd64.deb"
+    copy appimage amd64.AppImage "nyx-agent-v$ver-linux-amd64.AppImage"
     ;;
   Windows)
-    copy nsis x64-setup.exe "GrokHub-Shell-Setup-$ver.exe"
+    copy nsis x64-setup.exe "Nyx-Agent-Setup-$ver.exe"
     ;;
   macOS)
-    copy dmg aarch64.dmg "grokhub-shell-v$ver-macos-arm64.dmg"
+    copy dmg aarch64.dmg "nyx-agent-v$ver-macos-arm64.dmg"
     # The updater swaps the .app for this archive, whose top folder is the
     # .app itself.
     shopt -s nullglob
@@ -50,8 +50,8 @@ case "$os" in
       echo "name-shell-bundles: want one $bundle/macos/*.app, found ${#apps[@]}" >&2
       exit 1
     fi
-    tar -czf "$out/grokhub-shell-v$ver-macos-arm64.app.tar.gz" -C "$bundle/macos" "$(basename "${apps[0]}")"
-    echo "name-shell-bundles: grokhub-shell-v$ver-macos-arm64.app.tar.gz"
+    tar -czf "$out/nyx-agent-v$ver-macos-arm64.app.tar.gz" -C "$bundle/macos" "$(basename "${apps[0]}")"
+    echo "name-shell-bundles: nyx-agent-v$ver-macos-arm64.app.tar.gz"
     ;;
   *)
     echo "name-shell-bundles: unknown OS $os" >&2

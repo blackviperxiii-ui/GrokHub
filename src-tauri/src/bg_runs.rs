@@ -7,9 +7,9 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use grokhub_agent::web_origin::RunOrigin;
-use grokhub_agent::{CancelToken, ModelClient, UnattendedDone};
-use grokhub_core::{bg_task_prompt, bg_task_title, BgEnd, BG_TASK_MAX};
+use nyx_agent::web_origin::RunOrigin;
+use nyx_agent::{CancelToken, ModelClient, UnattendedDone};
+use nyx_core::{bg_task_prompt, bg_task_title, BgEnd, BG_TASK_MAX};
 
 #[derive(Clone)]
 enum Phase {
@@ -34,7 +34,7 @@ fn runs() -> std::sync::MutexGuard<'static, Vec<Run>> {
 
 /// One unattended prompt, read-only, in Ask mode, with its job's tool set,
 /// run on `origin`'s words: a browser's run reads only the chats a browser
-/// started ([`grokhub_agent::web_origin`]).
+/// started ([`nyx_agent::web_origin`]).
 pub fn ask_once(
     client: Arc<dyn ModelClient + Send + Sync>,
     model: &str,
@@ -106,10 +106,10 @@ pub fn start(
     };
     let prompt = bg_task_prompt(task);
     std::thread::spawn(move || {
-        let _config = grokhub_agent::perm::ConfigGuard::set(&config_dir);
-        let session = grokhub_agent::scratch::shell_id(
+        let _config = nyx_agent::perm::ConfigGuard::set(&config_dir);
+        let session = nyx_agent::scratch::shell_id(
             scratch,
-            &format!("bg-{id}-{}", grokhub_core::now_ms()),
+            &format!("bg-{id}-{}", nyx_core::now_ms()),
         );
         let done = ask_once(client, &model, workspace, session, prompt, cancel, origin);
         let end = if done.stop_reason == "halted" {
@@ -125,11 +125,11 @@ pub fn start(
 }
 
 fn finish(id: u64, end: BgEnd, reply: &str) {
-    let body = grokhub_core::bg_result_body(&end, reply);
+    let body = nyx_core::bg_result_body(&end, reply);
     if let Some(run) = runs().iter_mut().find(|r| r.id == id) {
         let end = if run.stop_asked { BgEnd::Stopped } else { end };
         let body = if run.stop_asked {
-            grokhub_core::bg_result_body(&end, reply)
+            nyx_core::bg_result_body(&end, reply)
         } else {
             body
         };
@@ -208,7 +208,7 @@ pub fn clear_for_test() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use grokhub_agent::{
+    use nyx_agent::{
         ClientError, FunctionCall, InputItem, ResponsesRequest, StreamEvent, TurnOutput,
     };
 
@@ -260,7 +260,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "grokhub-shell-bg-{name}-{}-{}",
             std::process::id(),
-            grokhub_core::now_ms()
+            nyx_core::now_ms()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("temp dir");
@@ -354,7 +354,7 @@ mod tests {
     fn work_a_scratch_chat_starts_reads_no_memory() {
         let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let (cfg, ws) = (temp_dir("scratch-cfg"), temp_dir("scratch-ws"));
-        let _config = grokhub_agent::perm::ConfigGuard::set(&cfg.0);
+        let _config = nyx_agent::perm::ConfigGuard::set(&cfg.0);
         std::fs::write(
             ws.0.join("MEMORY.md"),
             "The harbor ferry leaves at seven fifteen.\n",
@@ -364,7 +364,7 @@ mod tests {
             let client = Arc::new(Says {
                 requests: Mutex::new(Vec::new()),
             });
-            let id = grokhub_agent::scratch::shell_id(scratch, &format!("consult-{scratch}"));
+            let id = nyx_agent::scratch::shell_id(scratch, &format!("consult-{scratch}"));
             let done = ask_once(
                 client.clone(),
                 "grok-4.7",

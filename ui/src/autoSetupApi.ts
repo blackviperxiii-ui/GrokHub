@@ -5,7 +5,7 @@ import type { Theme } from "./apiTypes";
 import { applyTheme } from "./theme";
 import { call, inShell } from "./transport";
 
-/** A setting on the shared list, as `grokhub_core::autotune::settings::Key`. */
+/** A setting on the shared list, as `nyx_core::autotune::settings::Key`. */
 export type Key =
   | "textSize"
   | "reduceMotion"

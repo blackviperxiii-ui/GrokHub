@@ -2,16 +2,16 @@
 
 ## Owns
 - First-class Home Assistant path: list entities, read state, list services, call services over the REST API with explicit consent and a keychain token. MCP remains available separately; this is not an MCP-only workaround.
-- Pure validation, formatting, and HTTP in `crates/grokhub-core/src/home_assistant.rs`; chat tools in `crates/grokhub-agent/src/tools/home_assistant.rs`; shell I/O in `src-tauri/src/home_assistant.rs` and Settings → PC helpers (`ui/src/PcFiles.tsx`).
+- Pure validation, formatting, and HTTP in `crates/nyx-core/src/home_assistant.rs`; chat tools in `crates/nyx-agent/src/tools/home_assistant.rs`; shell I/O in `src-tauri/src/home_assistant.rs` and Settings → PC helpers (`ui/src/PcFiles.tsx`).
 
 ## Quick commands
-- `cargo test -p grokhub-core home_assistant --locked`
-- `cargo test -p grokhub-agent home_assistant --locked`
+- `cargo test -p nyx-core home_assistant --locked`
+- `cargo test -p nyx-agent home_assistant --locked`
 - `cargo test -p grokhub-shell home_assistant --locked`
 
 ## Key files
-- `crates/grokhub-core/src/home_assistant.rs`: settings shape, URL/entity gates, blocked domains, REST helpers.
-- `crates/grokhub-agent/src/tools/home_assistant.rs`: host trait and the four tools.
+- `crates/nyx-core/src/home_assistant.rs`: settings shape, URL/entity gates, blocked domains, REST helpers.
+- `crates/nyx-agent/src/tools/home_assistant.rs`: host trait and the four tools.
 - `src-tauri/src/home_assistant.rs`: `app.json` + keychain + host registration.
 - `ui/src/PcFiles.tsx`: consent toggle, address, token, test connection.
 

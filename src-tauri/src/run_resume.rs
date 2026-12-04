@@ -15,11 +15,11 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use grokhub_agent::{CancelToken, ModelClient};
-use grokhub_core::work_item::{append_work_log, clip_line, CHECKPOINT_BLOCKER_MAX};
-use grokhub_core::work_resume::{self as res, AutoResume, ResumeSession};
-use grokhub_core::work_run::{self as wr, RunEnd};
-use grokhub_core::{BoardCard, WorkKind};
+use nyx_agent::{CancelToken, ModelClient};
+use nyx_core::work_item::{append_work_log, clip_line, CHECKPOINT_BLOCKER_MAX};
+use nyx_core::work_resume::{self as res, AutoResume, ResumeSession};
+use nyx_core::work_run::{self as wr, RunEnd};
+use nyx_core::{BoardCard, WorkKind};
 use serde::Serialize;
 
 use crate::automations::{RunResult, Running};
@@ -84,7 +84,7 @@ fn read_card(config_dir: &Path, id: &str) -> Result<BoardCard, String> {
 /// A resume taken: the card is in Doing, and the run goes with [`run`].
 pub struct Prepared {
     pub card_id: String,
-    automation: Option<grokhub_core::Automation>,
+    automation: Option<nyx_core::Automation>,
     pub session_id: String,
     /// Continue that session's file.
     pub resume: bool,
@@ -104,7 +104,7 @@ pub struct Prepared {
 /// in when that is stricter. `intact` says whether a session file still reads.
 /// `auto` spends the interruption's one auto-resume, and refuses a card whose
 /// automation is turned off. `others` counts the `/bg` runs going now: with
-/// resumed runs they share [`grokhub_core::BG_TASK_MAX`].
+/// resumed runs they share [`nyx_core::BG_TASK_MAX`].
 pub fn prepare(
     config_dir: &Path,
     id: &str,
@@ -155,7 +155,7 @@ pub fn prepare(
         let block = res::resume_block(c);
         // A card whose words a paired browser wrote resumes as a browser's
         // run, read with the words the block carries.
-        let gate = gate.with_origin(grokhub_agent::web_origin::card_origin(config_dir, id));
+        let gate = gate.with_origin(nyx_agent::web_origin::card_origin(config_dir, id));
         let session = c
             .checkpoint
             .as_ref()
@@ -213,10 +213,10 @@ impl Live {
         if all.contains_key(id) {
             return Err("That run is already going.".into());
         }
-        if others + all.len() >= grokhub_core::BG_TASK_MAX {
+        if others + all.len() >= nyx_core::BG_TASK_MAX {
             return Err(format!(
                 "{} background tasks are already running. /bg stop stops them.",
-                grokhub_core::BG_TASK_MAX
+                nyx_core::BG_TASK_MAX
             ));
         }
         let stop = CancelToken::new();
@@ -243,7 +243,7 @@ pub fn run(
     model: &str,
     workspace: std::path::PathBuf,
 ) -> RunResult {
-    let _config = grokhub_agent::perm::ConfigGuard::set(config_dir);
+    let _config = nyx_agent::perm::ConfigGuard::set(config_dir);
     let done = unattended::run(unattended::Job {
         client,
         model: model.to_string(),
@@ -260,14 +260,14 @@ pub fn run(
         text: done.text,
         error: done.error,
         stop: done.stop_reason,
-        delivery: grokhub_core::Delivery::NoDestination,
+        delivery: nyx_core::Delivery::NoDestination,
     };
     let end = end_of(&result);
     match (&job.automation, &end) {
         (Some(auto), RunEnd::Done | RunEnd::Failed(_)) => {
             // The report is the run's words: a browser's when its gate or
             // its session is one.
-            let session = grokhub_agent::web_origin::of_in(config_dir, Some(&job.session_id));
+            let session = nyx_agent::web_origin::of_in(config_dir, Some(&job.session_id));
             let ran = crate::automations::BoardRun {
                 job: auto,
                 asked: &auto.instructions,
@@ -293,11 +293,11 @@ fn end_of(done: &RunResult) -> RunEnd {
 /// A background card's end, as its first run settles it. A card you moved
 /// out of Doing on this attempt meanwhile keeps where you put it.
 fn settle(config_dir: &Path, id: &str, attempt: u32, end: &RunEnd, text: &str) {
-    let now = grokhub_core::now_ms();
+    let now = nyx_core::now_ms();
     let settled = wr::edit_board_file(&wr::board_path(config_dir), now, |cards| {
         let c = cards.iter_mut().find(|c| {
             c.id == id
-                && c.status == grokhub_core::BoardStatus::InProgress
+                && c.status == nyx_core::BoardStatus::InProgress
                 && c.checkpoint.as_ref().map(|cp| cp.attempt) == Some(attempt)
         })?;
         let cut = res::interrupt_failed(c, end, now);
@@ -394,7 +394,7 @@ pub fn auto_failed(config_dir: &Path, id: &str, why: &str, now: u64) {
 
 /// Still Blocked on an interruption whose auto-resume is unspent.
 fn awaits_auto(c: &BoardCard) -> bool {
-    c.status == grokhub_core::BoardStatus::Blocked
+    c.status == nyx_core::BoardStatus::Blocked
         && c.run_state
             .interrupted
             .as_ref()
@@ -408,7 +408,7 @@ pub fn waits(card: &BoardCard, bg_live: usize, desktop_control: bool, game: Opti
     card.automation
         .as_deref()
         .is_some_and(crate::automations::is_running)
-        || bg_live + live_count() >= grokhub_core::BG_TASK_MAX
+        || bg_live + live_count() >= nyx_core::BG_TASK_MAX
         || (res::resume_touches_desktop(card, desktop_control) && game.is_some())
 }
 

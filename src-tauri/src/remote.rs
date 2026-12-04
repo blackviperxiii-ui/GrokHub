@@ -52,7 +52,7 @@ pub const IDLE: Duration = Duration::from_secs(30 * 60);
 pub fn refused() -> String {
     format!(
         "The web app can't do that. Use {} on your computer.",
-        grokhub_core::brand::product_name()
+        nyx_core::brand::product_name()
     )
 }
 pub const NOT_YOURS: &str = "That chat isn't open in this browser.";
@@ -369,7 +369,7 @@ struct Pairing {
 impl Pairing {
     fn new(now: Instant) -> Self {
         Self {
-            code: grokhub_core::new_token(),
+            code: nyx_core::new_token(),
             used: now,
             browsers: Default::default(),
         }
@@ -719,7 +719,7 @@ fn accept_loop(server: &Server, job: &Job) {
                 503,
                 &json!({
                     "ok": false,
-                    "error": format!("{} is busy. Try again.", grokhub_core::brand::product_name())
+                    "error": format!("{} is busy. Try again.", nyx_core::brand::product_name())
                 }),
             );
             continue;
@@ -785,7 +785,7 @@ fn handle(mut req: Request, job: &Job, slot: Slot) {
         let mut live = live(&job.pairing, &job.streams, &job.chats, now);
         let paired = live.admit(auth.as_deref(), now);
         if paired {
-            live.browsers.saw(&agent, grokhub_core::now_ms());
+            live.browsers.saw(&agent, nyx_core::now_ms());
         }
         paired
     };
@@ -2350,7 +2350,7 @@ mod tests {
         );
         assert!(access.devices().browsers.is_empty());
 
-        let before = grokhub_core::now_ms();
+        let before = nyx_core::now_ms();
         assert_eq!(
             call_as(port, "get_settings", &code, FIREFOX_ANDROID, "").0,
             200
@@ -2364,7 +2364,7 @@ mod tests {
         );
         let window = r#"{"conversationId":"window-1","text":"hi"}"#;
         call_as(port, "send_chat", &code, FIREFOX_ANDROID, window);
-        let after = grokhub_core::now_ms();
+        let after = nyx_core::now_ms();
 
         let devices = access.devices();
         assert!(devices.on);
@@ -2438,7 +2438,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "grokhub-devices-{}-{}",
             std::process::id(),
-            grokhub_core::now_ms()
+            nyx_core::now_ms()
         ));
         let access = WebAccess::default();
         let view = access
@@ -2539,10 +2539,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "grokhub-web-companion-{}-{}",
             std::process::id(),
-            grokhub_core::now_ms()
+            nyx_core::now_ms()
         ));
         std::fs::create_dir_all(&dir).expect("mkdir");
-        let node = grokhub_hub::node_host::NodeHost::start(
+        let node = nyx_hub::node_host::NodeHost::start(
             &dir.join("companions.json"),
             IpAddr::V4(Ipv4Addr::LOCALHOST),
             0,

@@ -1,7 +1,7 @@
 use super::*;
-use grokhub_core::downloads_tidy::{FileInfo, Kind};
-use grokhub_core::print_alerts::{PrintState, PrinterStatus};
-use grokhub_core::scheduler_lease::{write_lease, LeaseOwner, SchedulerLease};
+use nyx_core::downloads_tidy::{FileInfo, Kind};
+use nyx_core::print_alerts::{PrintState, PrinterStatus};
+use nyx_core::scheduler_lease::{write_lease, LeaseOwner, SchedulerLease};
 use std::cell::{Cell, RefCell};
 
 const NOW: u64 = 1_800_000_000_000;
@@ -10,7 +10,7 @@ fn dir(name: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!(
         "grokhub-pc-files-run-{name}-{}-{}",
         std::process::id(),
-        grokhub_core::now_ms()
+        nyx_core::now_ms()
     ));
     std::fs::create_dir_all(&d).unwrap();
     d
@@ -365,7 +365,7 @@ fn git_runs_with_no_console_window_and_no_stdin() {
     let start = src.find("fn run_git(").expect("run_git");
     let body = &src[start..start + src[start..].find("\n}\n").expect("end of run_git")];
     assert!(
-        body.contains("grokhub_core::proc_util::hide_windows_console(&mut cmd);"),
+        body.contains("nyx_core::proc_util::hide_windows_console(&mut cmd);"),
         "{body}"
     );
     assert!(body.contains(".stdin(Stdio::null())"), "{body}");
@@ -444,7 +444,7 @@ fn a_webcam_frame_is_cached_by_its_snapshot_url() {
         format!("http://{}/webcam/?action=snapshot", printer.endpoint)
     );
     let stored = std::fs::read(
-        crate::pulse_feed::images_dir(&c).join(grokhub_core::pulse::image_cache_name(&url)),
+        crate::pulse_feed::images_dir(&c).join(nyx_core::pulse::image_cache_name(&url)),
     )
     .unwrap();
     assert_eq!(stored, frame);

@@ -1,9 +1,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use grokhub_agent::harness::{use_key_store_for, MemoryKeyStore};
-use grokhub_agent::indexers::paths::HostOs;
-use grokhub_core::scheduler_lease::{write_lease, LeaseOwner, SchedulerLease};
+use nyx_agent::harness::{use_key_store_for, MemoryKeyStore};
+use nyx_agent::indexers::paths::HostOs;
+use nyx_core::scheduler_lease::{write_lease, LeaseOwner, SchedulerLease};
 
 use super::*;
 
@@ -31,7 +31,7 @@ fn dir(name: &str) -> Dir {
     let root = std::env::temp_dir().join(format!(
         "shell-indexers-{name}-{}-{}",
         std::process::id(),
-        grokhub_core::now_ms()
+        nyx_core::now_ms()
     ));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
@@ -127,7 +127,7 @@ fn open_chat(config: &Path, id: &str) {
 }
 
 fn facts(config: &Path) -> usize {
-    grokhub_agent::indexers::ScopeIndex::load(config)
+    nyx_agent::indexers::ScopeIndex::load(config)
         .facts
         .values()
         .map(Vec::len)
@@ -192,33 +192,33 @@ fn each_hold_reads_nothing() {
         look(&mut driver, &config, NOON, true, false),
         Step::Held(Hold::Busy)
     );
-    open_chat(&config, &grokhub_agent::scratch::shell_id(true, "1"));
+    open_chat(&config, &nyx_agent::scratch::shell_id(true, "1"));
     assert_eq!(
         look(&mut driver, &config, NOON, false, false),
         Step::Held(Hold::Scratch)
     );
     // Back in a plain chat, even with the scratch chat's turn saved last.
     {
-        let _config = grokhub_agent::perm::ConfigGuard::set(&*config);
-        let say = |role: &str, text: &str| grokhub_agent::InputItem::Message {
+        let _config = nyx_agent::perm::ConfigGuard::set(&*config);
+        let say = |role: &str, text: &str| nyx_agent::InputItem::Message {
             role: role.into(),
-            content: vec![grokhub_agent::ContentPart::InputText(text.into())],
+            content: vec![nyx_agent::ContentPart::InputText(text.into())],
         };
-        grokhub_agent::record_turn(
-            &grokhub_agent::scratch::shell_id(true, "1"),
+        nyx_agent::record_turn(
+            &nyx_agent::scratch::shell_id(true, "1"),
             HOME,
             "grok-test",
             &[say("user", "try this"), say("assistant", "Done.")],
-            &grokhub_agent::Usage::default(),
+            &nyx_agent::Usage::default(),
             "",
             "try this",
         )
         .unwrap();
     }
-    open_chat(&config, &grokhub_agent::scratch::shell_id(false, "1"));
+    open_chat(&config, &nyx_agent::scratch::shell_id(false, "1"));
 
     std::fs::write(
-        config.join(grokhub_core::desktop_mcp::HALT_STAMP_FILE),
+        config.join(nyx_core::desktop_mcp::HALT_STAMP_FILE),
         (NOON - 60_000).to_string(),
     )
     .unwrap();
@@ -226,7 +226,7 @@ fn each_hold_reads_nothing() {
         look(&mut driver, &config, NOON, false, false),
         Step::Held(Hold::Halted)
     );
-    std::fs::remove_file(config.join(grokhub_core::desktop_mcp::HALT_STAMP_FILE)).unwrap();
+    std::fs::remove_file(config.join(nyx_core::desktop_mcp::HALT_STAMP_FILE)).unwrap();
 
     write_lease(
         &config,
@@ -241,7 +241,7 @@ fn each_hold_reads_nothing() {
         look(&mut driver, &config, NOON, false, false),
         Step::Held(Hold::CabinOpen)
     );
-    std::fs::remove_file(config.join(grokhub_core::scheduler_lease::LEASE_FILE)).unwrap();
+    std::fs::remove_file(config.join(nyx_core::scheduler_lease::LEASE_FILE)).unwrap();
 
     let dirs = dirs(&config);
     let no_clock = driver.step(

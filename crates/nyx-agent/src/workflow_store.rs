@@ -1,0 +1,290 @@
+//! Workflows on disk. The shipped ones come from
+//! `nyx_core::workflow::BUILTIN`; the user's live in `{config}/workflows/`
+//! as `<id>.toml`, and one with a shipped id replaces it, like playbooks.
+//! Every one passes the shape check and the hard-class lock: a hard-class
+//! command must be marked risky, and a risky one runs behind its rail (backed
+//! up first, or refused) every time, whatever a shared file says.
+
+use std::path::{Path, PathBuf};
+
+use nyx_core::pulse_writer::write_atomic;
+use nyx_core::workflow::share::{self, GateCommand};
+use nyx_core::workflow::{self as wf, Template};
+
+use crate::workflow_gate::lock_check;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    Shipped,
+    /// The user's copy of a shipped workflow (Reset puts the shipped one back).
+    Edited,
+    Yours,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Loaded {
+    pub template: Template,
+    pub source: Source,
+}
+
+/// What an import would bring in, shown before the person says yes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Preview {
+    pub template: Template,
+    pub commands: Vec<GateCommand>,
+}
+
+/// `{config}/workflows`
+pub fn dir(config_dir: &Path) -> PathBuf {
+    config_dir.join("workflows")
+}
+
+fn file_for(config_dir: &Path, id: &str) -> PathBuf {
+    dir(config_dir).join(format!("{id}.toml"))
+}
+
+/// Parse, check the shape and the hard-class lock.
+pub fn parse(text: &str) -> Result<Template, String> {
+    let t = wf::parse(text)?;
+    lock_check(&t)?;
+    Ok(t)
+}
+
+/// The shipped workflows with the user's on top, by id, and the user files
+/// that were refused, each naming the file and why.
+pub fn load(config_dir: &Path) -> (Vec<Loaded>, Vec<String>) {
+    let mut out: Vec<Loaded> = wf::builtins()
+        .into_iter()
+        .filter(|t| lock_check(t).is_ok())
+        .map(|t| Loaded {
+            template: t,
+            source: Source::Shipped,
+        })
+        .collect();
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir(config_dir))
+        .map(|rd| {
+            rd.flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|e| e == "toml"))
+                .collect()
+        })
+        .unwrap_or_default();
+    files.sort();
+    let mut problems = Vec::new();
+    for path in files {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let t = match parse(&text) {
+            Ok(t) => t,
+            Err(e) => {
+                problems.push(format!("{name}: {e}"));
+                continue;
+            }
+        };
+        if name != format!("{}.toml", t.id) {
+            problems.push(format!(
+                "{name}: its id is `{}`; name the file {}.toml",
+                t.id, t.id
+            ));
+            continue;
+        }
+        match out.iter_mut().find(|l| l.template.id == t.id) {
+            Some(l) => {
+                *l = Loaded {
+                    template: t,
+                    source: Source::Edited,
+                }
+            }
+            None => out.push(Loaded {
+                template: t,
+                source: Source::Yours,
+            }),
+        }
+    }
+    (out, problems)
+}
+
+/// The workflow called `id`, the user's copy first.
+pub fn find(config_dir: &Path, id: &str) -> Option<Template> {
+    load(config_dir)
+        .0
+        .into_iter()
+        .find(|l| l.template.id == id)
+        .map(|l| l.template)
+}
+
+/// Save the editor's template as `{config}/workflows/<id>.toml`: its vars
+/// filled from its gates, then the shape check and the hard-class lock.
+pub fn save(config_dir: &Path, t: Template) -> Result<Template, String> {
+    let t = share::finish(t)?;
+    lock_check(&t)?;
+    write_atomic(&file_for(config_dir, &t.id), &share::export(&t)?)?;
+    Ok(t)
+}
+
+/// Remove the user's file: an edited shipped workflow goes back to the
+/// shipped one, and one of the user's own is gone.
+pub fn reset(config_dir: &Path, id: &str) -> Result<(), String> {
+    if !nyx_core::playbook::id_ok(id) || id.len() > wf::ID_MAX {
+        return Err(format!("`{id}` is not a valid workflow id"));
+    }
+    let path = file_for(config_dir, id);
+    if !path.exists() {
+        return Err(format!("`{id}` has no copy of yours to reset"));
+    }
+    std::fs::remove_file(path).map_err(|e| e.to_string())
+}
+
+/// The file a share sends: the workflow as one TOML file.
+pub fn export(config_dir: &Path, id: &str) -> Result<String, String> {
+    let t = find(config_dir, id).ok_or_else(|| format!("There is no workflow called {id}."))?;
+    share::export(&t)
+}
+
+/// Read a shared file without saving it: the template and every command a
+/// gate would run. A hard-class command not marked risky is refused here.
+pub fn preview(text: &str) -> Result<Preview, String> {
+    let template = parse(text)?;
+    let commands = share::commands(&template);
+    Ok(Preview { template, commands })
+}
+
+/// Save a shared file as one of yours. Its commands run on their rails like
+/// any other gate. It never replaces a workflow you already have.
+pub fn import(config_dir: &Path, text: &str) -> Result<Template, String> {
+    let p = preview(text)?;
+    if find(config_dir, &p.template.id).is_some() {
+        return Err(format!(
+            "You already have a workflow called `{}`. Change the id in the file, or reset yours first.",
+            p.template.id
+        ));
+    }
+    save(config_dir, p.template)
+}
+
+#[cfg(test)]
+mod tests {
+    use nyx_core::workflow::{Gate, Retry, TemplateStep};
+
+    use super::*;
+    use crate::harness::test_dir;
+
+    fn cleanup(run: &str, risky: bool) -> Template {
+        Template {
+            id: "tidy-downloads".into(),
+            name: "Tidy downloads".into(),
+            summary: "Clear out old downloads and check the space came back.".into(),
+            retry: Retry::default(),
+            vars: vec![],
+            steps: vec![
+                TemplateStep {
+                    name: "Clean up".into(),
+                    done_when: "The old folder is gone.".into(),
+                    gate: Gate::Command {
+                        run: run.into(),
+                        expect: String::new(),
+                        risky,
+                        stays_up_s: 0,
+                    },
+                },
+                TemplateStep {
+                    name: "Done".into(),
+                    done_when: "You checked the space.".into(),
+                    gate: Gate::Human {
+                        ask: "Is the space back?".into(),
+                    },
+                },
+            ],
+        }
+    }
+
+    fn text(t: &Template) -> String {
+        share::export(t).unwrap()
+    }
+
+    #[test]
+    fn an_exported_template_imports_to_the_same_template() {
+        let from = test_dir("wf-store-from");
+        let to = test_dir("wf-store-to");
+        let saved = save(&from, cleanup("rm -rf ~/Downloads/old", true)).unwrap();
+        let file = export(&from, "tidy-downloads").unwrap();
+        let back = import(&to, &file).unwrap();
+        assert_eq!(back, saved);
+        assert_eq!(find(&to, "tidy-downloads"), Some(saved));
+    }
+
+    #[test]
+    fn a_hard_class_command_not_marked_risky_is_refused_on_import() {
+        let to = test_dir("wf-store-hard");
+        let file = text(&cleanup("rm -rf ~/Downloads/old", false));
+        let refused = "step \"Clean up\" is a hard-class action (Delete) and must be marked risky; it runs behind its rail or not at all";
+        assert_eq!(preview(&file).unwrap_err(), refused);
+        assert_eq!(import(&to, &file).unwrap_err(), refused);
+        assert!(!dir(&to).join("tidy-downloads.toml").exists());
+    }
+
+    #[test]
+    fn an_import_that_runs_commands_lists_them_and_saves_with_no_yes() {
+        let to = test_dir("wf-store-yes");
+        let file = text(&cleanup("rm -rf ~/Downloads/old", true));
+        let p = preview(&file).unwrap();
+        assert_eq!(
+            p.commands,
+            [GateCommand {
+                step: "Clean up".into(),
+                run: "rm -rf ~/Downloads/old".into(),
+                risky: true
+            }]
+        );
+        let saved = import(&to, &file).unwrap();
+        assert_eq!(saved.id, "tidy-downloads");
+        assert_eq!(
+            find(&to, "tidy-downloads"),
+            Some(cleanup("rm -rf ~/Downloads/old", true))
+        );
+    }
+
+    #[test]
+    fn an_import_never_replaces_a_workflow_you_have() {
+        let to = test_dir("wf-store-dupe");
+        let mut t = cleanup("rm -rf ~/Downloads/old", true);
+        t.id = "default".into();
+        assert_eq!(
+            import(&to, &text(&t)).unwrap_err(),
+            "You already have a workflow called `default`. Change the id in the file, or reset yours first."
+        );
+    }
+
+    #[test]
+    fn your_copy_of_a_shipped_workflow_replaces_it_until_reset() {
+        let cfg = test_dir("wf-store-edit");
+        let mut t = find(&cfg, "app-update").unwrap();
+        t.retry = Retry {
+            max: 5,
+            backoff_s: 10,
+        };
+        save(&cfg, t).unwrap();
+        let (all, problems) = load(&cfg);
+        assert!(problems.is_empty());
+        let edited = all.iter().find(|l| l.template.id == "app-update").unwrap();
+        assert_eq!(edited.source, Source::Edited);
+        assert_eq!(edited.template.retry.max, 5);
+        reset(&cfg, "app-update").unwrap();
+        assert_eq!(find(&cfg, "app-update").unwrap().retry.max, 2);
+    }
+
+    #[test]
+    fn reset_rejects_path_traversal_ids() {
+        let cfg = test_dir("wf-store-traversal");
+        let outside = cfg.join("outside.toml");
+        std::fs::write(&outside, "keep = true\n").unwrap();
+        assert!(reset(&cfg, "../outside").is_err());
+        assert!(reset(&cfg, "/tmp/anything").is_err());
+        assert!(outside.exists(), "outside .toml file must not be deleted");
+    }
+}

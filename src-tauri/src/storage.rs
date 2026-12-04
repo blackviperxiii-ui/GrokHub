@@ -8,7 +8,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use grokhub_core::user_files::{self, BringOver, UserFolder};
+use nyx_core::user_files::{self, BringOver, UserFolder};
 use serde::Serialize;
 
 /// The files folder before a Change or Reset since the app started, so its
@@ -32,7 +32,7 @@ fn remember_previous(before: PathBuf, now: &Path) {
 pub fn models_dir(home: Option<&Path>) -> PathBuf {
     home.map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."))
-        .join(grokhub_core::brand::INTERNAL_ID)
+        .join(nyx_core::brand::INTERNAL_ID)
         .join("models")
 }
 
@@ -42,16 +42,16 @@ pub fn older_spots(home: Option<&Path>, previous: Option<&Path>) -> Vec<(PathBuf
     let mut spots = Vec::new();
     if let Some(home) = home {
         spots.push((
-            grokhub_core::screen_record::old_recordings_root(home),
+            nyx_core::screen_record::old_recordings_root(home),
             UserFolder::Recordings,
         ));
         spots.push((
-            home.join(grokhub_core::brand::WORK_DIR_NAME)
+            home.join(nyx_core::brand::WORK_DIR_NAME)
                 .join("imagine"),
             UserFolder::Images,
         ));
         spots.push((
-            home.join(grokhub_core::brand::LEGACY_WORK_DIR_NAME)
+            home.join(nyx_core::brand::LEGACY_WORK_DIR_NAME)
                 .join("imagine"),
             UserFolder::Images,
         ));
@@ -214,7 +214,7 @@ pub struct Answer {
 }
 
 fn home() -> Option<PathBuf> {
-    grokhub_core::paths::user_home()
+    nyx_core::paths::user_home()
 }
 
 fn answer(config: &Path, status: String) -> Answer {

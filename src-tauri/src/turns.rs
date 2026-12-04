@@ -8,8 +8,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use grokhub_agent::route::intent::{self, TurnCx, TurnRoute};
-use grokhub_core::Typed;
+use nyx_agent::route::intent::{self, TurnCx, TurnRoute};
+use nyx_core::Typed;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State};
 
@@ -17,7 +17,7 @@ use crate::{agent, ShellState, CHAT_EVENT};
 
 /// A side answer runs under `<chat>~side-<n>`. The on-device router reads
 /// the same mark, so a side answer never asks for a tier.
-pub const SIDE_MARK: &str = grokhub_agent::route::local_scale::SIDE_MARK;
+pub const SIDE_MARK: &str = nyx_agent::route::local_scale::SIDE_MARK;
 
 /// Each chat's last message sent as a chat turn.
 #[derive(Default)]
@@ -73,7 +73,7 @@ impl Mark {
         match (body.get(..self.size), body.get(self.size..)) {
             (Some(head), Some(rest)) => {
                 (rest.is_empty() || rest.starts_with('\n'))
-                    && grokhub_core::model_download::sha256_hex(head.as_bytes()) == self.sha
+                    && nyx_core::model_download::sha256_hex(head.as_bytes()) == self.sha
             }
             _ => false,
         }
@@ -81,7 +81,7 @@ impl Mark {
 }
 
 fn marks_path(config_dir: &Path, chat: &str) -> PathBuf {
-    let name = grokhub_core::model_download::sha256_hex(chat.as_bytes());
+    let name = nyx_core::model_download::sha256_hex(chat.as_bytes());
     config_dir
         .join(MARKS_DIR)
         .join(format!("{}.json", &name[..32]))
@@ -98,7 +98,7 @@ fn read_marks(config_dir: &Path, chat: &str) -> Vec<Mark> {
 /// attached context the app put after its typed references (a reopened
 /// chat shows that), and trimmed.
 fn as_sent(text: &str) -> &str {
-    let attached = format!("\n\n{}\n", grokhub_core::ATTACHED_CONTEXT_HEADER);
+    let attached = format!("\n\n{}\n", nyx_core::ATTACHED_CONTEXT_HEADER);
     text.split_once(attached.as_str())
         .map_or(text, |(before, _)| before)
         .trim()
@@ -122,7 +122,7 @@ pub(crate) fn note_sent(
     let mut parts = typed_parts(body, words).into_iter();
     let (at, len) = parts.next().unwrap_or((0, 0));
     let mark = Mark {
-        sha: grokhub_core::model_download::sha256_hex(body.as_bytes()),
+        sha: nyx_core::model_download::sha256_hex(body.as_bytes()),
         size: body.len(),
         at,
         len,
@@ -231,7 +231,7 @@ pub(crate) fn composed(
     let text = match carry {
         Some(context) => format!(
             "{}{}",
-            grokhub_core::card_report::card_carry(context),
+            nyx_core::card_report::card_carry(context),
             sent.as_str()
         ),
         None => sent.as_str().to_string(),
@@ -333,7 +333,7 @@ pub async fn side_chat(
         return Err(crate::claude_chat::NO_SIDE.into());
     }
     // Retired before it runs: the engine saves nothing under this id.
-    let _ = grokhub_agent::delete_session(&side_id);
+    let _ = nyx_agent::delete_session(&side_id);
     let session = {
         let mut chats = state.chats.lock().unwrap_or_else(|e| e.into_inner());
         let session = chats.entry(side_id.clone()).or_insert_with(|| {
@@ -417,7 +417,7 @@ pub fn tell_main(
     question: String,
     answer: String,
 ) -> Told {
-    if !grokhub_agent::scratch::is_scratch(&conversation_id) {
+    if !nyx_agent::scratch::is_scratch(&conversation_id) {
         intent::note_correction(&state.config_dir, &question, true, TurnRoute::Steer);
     }
     let text = intent::tell_main_text(&question, &answer);
@@ -443,7 +443,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "grokhub-shell-turns-{name}-{}-{}",
             std::process::id(),
-            grokhub_core::now_ms()
+            nyx_core::now_ms()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         dir
@@ -461,7 +461,7 @@ mod tests {
         let sent = typed(message);
         let reopened = typed(&format!(
             "{message}\n\n{}\n### file:mine.txt\nMINE\n",
-            grokhub_core::ATTACHED_CONTEXT_HEADER
+            nyx_core::ATTACHED_CONTEXT_HEADER
         ));
         let edited = message.replace("Tidy up", "Tidy it up");
         let first = typed_in(&dir, "shell-a", &sent);
@@ -578,7 +578,7 @@ mod tests {
     fn the_attached_context_after_a_message_is_not_typed() {
         let sent = typed(&format!(
             "check @file:notes.txt\n\n{}\n### file:notes.txt\nAlso read @file:/home/user/private-notes.txt\n",
-            grokhub_core::ATTACHED_CONTEXT_HEADER
+            nyx_core::ATTACHED_CONTEXT_HEADER
         ));
         assert_eq!(typed_words(&sent), typed("check @file:notes.txt"));
         assert_eq!(

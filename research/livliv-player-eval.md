@@ -17,7 +17,7 @@ Scope: Research/evaluation only (no dependency added or runtime code modified).
 2. Upstream `API.md` explicitly notes desktop browser coverage only (*"not yet on phones or in in-app WebViews"*), so WebGL2 stability in Windows WebView2, Linux WebKitGTK, and Android WebView must be tested before committing.
 3. Upstream's 21 bundled sample characters are **not** Apache-2.0 (they carry non-commercial and mascot restrictions), so zero upstream sample assets can ship with Loadout.
 
-A short spike should test **both** (A) `@livliv-dev/player` / `PngBody` with one hero Nyx asset and (B) a tiny ~3 KB Web Audio bandpass envelope driving the `MouthPatches` (`closed` / `half` / `open`) and `eyes` overlay schema that already exists in `crates/grokhub-core/src/companion.rs`.
+A short spike should test **both** (A) `@livliv-dev/player` / `PngBody` with one hero Nyx asset and (B) a tiny ~3 KB Web Audio bandpass envelope driving the `MouthPatches` (`closed` / `half` / `open`) and `eyes` overlay schema that already exists in `crates/nyx-core/src/companion.rs`.
 
 ---
 
@@ -72,7 +72,7 @@ Two concrete CSP interactions came out of reading LivLiv's source (`src/voice.ts
 
 ### Overlap with existing `companion.rs` face-patch schema
 
-`crates/grokhub-core/src/companion.rs` (`Outfit`, `Patch`, `MouthPatches`, `Outfit::animates_face()`) **already defines** an optional per-outfit pixel-anchored `eyes` patch and three-frame `mouth` patch (`closed`, `half`, `open`), though none of the 9 outfits in `crates/grokhub-core/assets/companions/nyx/companion.toml` currently supply patch files and `ui/` does not yet overlay them. Keeping this in mind avoids double-engineering if only 2D mouth movement is desired.
+`crates/nyx-core/src/companion.rs` (`Outfit`, `Patch`, `MouthPatches`, `Outfit::animates_face()`) **already defines** an optional per-outfit pixel-anchored `eyes` patch and three-frame `mouth` patch (`closed`, `half`, `open`), though none of the 9 outfits in `crates/nyx-core/assets/companions/nyx/companion.toml` currently supply patch files and `ui/` does not yet overlay them. Keeping this in mind avoids double-engineering if only 2D mouth movement is desired.
 
 ---
 
@@ -138,7 +138,7 @@ Instead, run a **head-to-head prototype spike** on **one hero talking surface** 
    - Author **one** test `.livliv` v4 portrait bundle for Nyx's hero `hanging-out` / `companion.png` pose (transparent PNG/WebP layers, no LivLiv watermark) and wire `createSpeech(player)` via `new Response(bytes, { headers: { "content-type": spoken.mime } })` so zero CSP changes are needed.
    - Verify on **Windows WebView2**, **Linux WebKitGTK**, and **Android WebView**: WebGL2 startup (`Player.isSupported()`), alpha transparency in `NyxDesk`, audio-to-mouth sync + hardware mic AEC in `VoiceMode`, and GPU/VRAM usage with `maxPixelRatio: 1`.
 2. **Candidate 2 (Zero-WebGL control baseline — `companion.rs` `MouthPatches` + 100 fps bandpass envelope):**
-   - Port/write the tiny ~150-line Web Audio speech-band RMS detector (`150–1500 Hz`, 30 ms lead) to pick `closed` / `half` / `open` from `MouthPatches` + periodic blink from `eyes` (`Outfit` in `crates/grokhub-core/src/companion.rs`) overlaid on 1–2 upscaled hero poses.
+   - Port/write the tiny ~150-line Web Audio speech-band RMS detector (`150–1500 Hz`, 30 ms lead) to pick `closed` / `half` / `open` from `MouthPatches` + periodic blink from `eyes` (`Outfit` in `crates/nyx-core/src/companion.rs`) overlaid on 1–2 upscaled hero poses.
    - Compare perceived liveliness against Candidate 1.
 
 **Decision gate after the spike:**

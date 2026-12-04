@@ -1,6 +1,6 @@
 use super::*;
-use grokhub_core::card_report::{CardReport, CardSubject, FixOffer, OfferKind};
-use grokhub_core::proactive::{self as pro, Candidate, CandidateSource, ProactiveRoute};
+use nyx_core::card_report::{CardReport, CardSubject, FixOffer, OfferKind};
+use nyx_core::proactive::{self as pro, Candidate, CandidateSource, ProactiveRoute};
 use std::cell::Cell;
 use std::path::PathBuf;
 
@@ -27,7 +27,7 @@ fn scratch(name: &str) -> Scratch {
     let dir = std::env::temp_dir().join(format!(
         "grokhub-auto-fixes-{name}-{}-{}",
         std::process::id(),
-        grokhub_core::now_ms()
+        nyx_core::now_ms()
     ));
     std::fs::create_dir_all(&dir).unwrap();
     Scratch(dir)
@@ -36,7 +36,7 @@ fn scratch(name: &str) -> Scratch {
 /// A crash card for `program`, as the crash watcher writes it.
 fn crash_card(id: &str, program: &str) -> UpdateCard {
     let mut card =
-        grokhub_core::suggestion_card("nudge:crash", "Crashes", "It keeps crashing", NOW - MIN);
+        nyx_core::suggestion_card("nudge:crash", "Crashes", "It keeps crashing", NOW - MIN);
     card.id = id.into();
     card.pulse.report = Some(CardReport {
         found: format!("{program} crashed 4 times today"),
@@ -101,7 +101,7 @@ fn every_switch_starts_off() {
                 label: "Pause an automation that keeps failing".into(),
                 note: format!(
                     "Changes a {} setting, not your computer. Only after 5 failed runs in a row, and only after you've tapped Pause it once yourself. A card says what it did, with Undo.",
-                    grokhub_core::brand::product_name()
+                    nyx_core::brand::product_name()
                 ),
                 held: None,
             },
@@ -177,7 +177,7 @@ fn a_switched_on_look_runs_once_and_its_receipt_lands_on_the_card() {
     );
     // The page shows it in the card's report.
     let stored = crate::pulse::cards(&d).unwrap();
-    let more = grokhub_core::card_report::report_more(&stored[0]).unwrap();
+    let more = nyx_core::card_report::report_more(&stored[0]).unwrap();
     assert!(
         more.ends_with(
             "**Checked bluetoothd's crash history**\n- The Bluetooth service stopped 4 times."
@@ -250,7 +250,7 @@ fn due_card(due_in: Option<u64>) -> UpdateCard {
 #[test]
 fn a_reminder_goes_out_only_when_on_and_due_within_the_hour() {
     let soon = due_card(Some(30 * MIN));
-    let title = grokhub_core::pulse::i_can_title(&soon);
+    let title = nyx_core::pulse::i_can_title(&soon);
     assert!(!title.is_empty());
     assert_eq!(reminder(&soon, NOW, true), Some(title));
     // Off by default: no notice.
@@ -267,7 +267,7 @@ fn a_reminder_goes_out_only_when_on_and_due_within_the_hour() {
 
 #[test]
 fn the_crash_watchers_own_card_gets_its_look_when_switched_on() {
-    use grokhub_core::nudge_watchers::{CrashCount, NudgeWatcherSettings, WatcherSnapshot};
+    use nyx_core::nudge_watchers::{CrashCount, NudgeWatcherSettings, WatcherSnapshot};
     let d = scratch("watcher");
     set_fix(&d, "crashCheck", true).unwrap();
     let settings = NudgeWatcherSettings {

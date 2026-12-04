@@ -2,7 +2,7 @@
 //! redacted debug bundle, the page previews it, Save writes the zip to the
 //! Diagnostics folder (never uploaded), and Copy summary gives the same
 //! redaction line the cabin shows. Everything is redacted by
-//! `grokhub_core::redact_for_diagnostics`, the cabin's own redactor; this file
+//! `nyx_core::redact_for_diagnostics`, the cabin's own redactor; this file
 //! has none of its own. The two switches are the cabin's `app.json` keys
 //! (`diagnosticsMode`, `diagnosticsIncludeLogs`). Chat text goes in only when
 //! a chat is picked; with none picked the bundle holds the app facts and
@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::SystemTime;
 
-use grokhub_core::{
+use nyx_core::{
     diagnostics_markdown, diagnostics_preview_lines, diagnostics_redaction_summary,
     redact_for_diagnostics, redact_turn, redacted_log_tail, DiagnosticsExport, DiagnosticsToolCall,
     DiagnosticsTurn,
@@ -114,7 +114,7 @@ pub fn set(config_dir: &Path, mode: bool, include_logs: bool) -> Result<Page, St
     map.insert(MODE_KEY.into(), json!(mode));
     map.insert(LOGS_KEY.into(), json!(include_logs));
     let body = serde_json::to_string_pretty(&app).map_err(|e| e.to_string())?;
-    grokhub_core::pulse_writer::write_atomic(&path, &body)?;
+    nyx_core::pulse_writer::write_atomic(&path, &body)?;
     if !mode {
         pending_take(config_dir);
     }
@@ -147,7 +147,7 @@ fn group_turns(lines: &[history::Line]) -> Vec<Group> {
         match line.role {
             Role::User => {
                 raw += 1;
-                if !grokhub_core::is_workload_user(&line.text) {
+                if !nyx_core::is_workload_user(&line.text) {
                     out.push(Group {
                         turn: out.len() as u32 + 1,
                         raw_first: raw,
@@ -183,22 +183,22 @@ fn group_turns(lines: &[history::Line]) -> Vec<Group> {
 fn service_status(has_key: bool, config_dir: &Path) -> Vec<String> {
     // A provider key or a model on this PC can answer without xAI — same
     // sources as `ai_ready`, minus the xAI sign-in/key already in `has_key`.
-    let other_ai = grokhub_agent::route::local::installed()
-        || !grokhub_agent::route::providers::usable(
+    let other_ai = nyx_agent::route::local::installed()
+        || !nyx_agent::route::providers::usable(
             config_dir,
-            grokhub_agent::route::providers::call_data(false),
+            nyx_agent::route::providers::call_data(false),
         )
         .is_empty();
-    let mut doctor = grokhub_core::doctor_lines(
+    let mut doctor = nyx_core::doctor_lines(
         has_key,
         other_ai,
         config_dir.join("memory").is_dir(),
-        grokhub_core::HUB_KIND,
+        nyx_core::HUB_KIND,
     );
     doctor.extend(
-        grokhub_agent::config_warnings()
+        nyx_agent::config_warnings()
             .into_iter()
-            .map(|text| grokhub_core::DoctorLine { ok: false, text }),
+            .map(|text| nyx_core::DoctorLine { ok: false, text }),
     );
     doctor
         .into_iter()
@@ -246,14 +246,14 @@ pub fn build(
     let spans = if id.is_empty() {
         Vec::new()
     } else {
-        grokhub_agent::harness::read_spans(config_dir, &id).unwrap_or_default()
+        nyx_agent::harness::read_spans(config_dir, &id).unwrap_or_default()
     };
     for group in group_turns(&lines) {
         let raw = group.raw_first..=group.raw_last;
         let mut turn = DiagnosticsTurn {
             turn: group.turn,
             user_text: group.user.clone(),
-            final_reply: grokhub_core::turn_says(&group.assistant)
+            final_reply: nyx_core::turn_says(&group.assistant)
                 .unwrap_or_else(|| group.assistant.clone()),
             raw_saved_turn: group.assistant.clone(),
             // The model the chat was saved with. Which provider answered a
@@ -321,7 +321,7 @@ pub fn preview(
     has_key: bool,
     chat: Option<&str>,
 ) -> Result<Preview, String> {
-    let home = grokhub_core::user_home().and_then(|p| p.into_os_string().into_string().ok());
+    let home = nyx_core::user_home().and_then(|p| p.into_os_string().into_string().ok());
     preview_for(config_dir, version, has_key, chat, home.as_deref())
 }
 
@@ -352,11 +352,11 @@ fn preview_for(
 /// Writes exactly the bundle the preview showed.
 pub fn save(config_dir: &Path) -> Result<Saved, String> {
     let export = pending_take(config_dir).ok_or(NOTHING_PENDING)?;
-    let path = grokhub_core::diagnostics_zip_path_in(config_dir, SystemTime::now())?;
-    let path = grokhub_core::write_diagnostics_zip(&path, &export)?;
-    let place = grokhub_core::diagnostics_place(config_dir, &path);
+    let path = nyx_core::diagnostics_zip_path_in(config_dir, SystemTime::now())?;
+    let path = nyx_core::write_diagnostics_zip(&path, &export)?;
+    let place = nyx_core::diagnostics_place(config_dir, &path);
     Ok(Saved {
-        status: grokhub_core::diagnostics_saved_status(&path, place),
+        status: nyx_core::diagnostics_saved_status(&path, place),
         path: path.display().to_string(),
     })
 }

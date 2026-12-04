@@ -1,4 +1,4 @@
-//! New local model suggestions (`grokhub_core::local_model_news`), opt-in
+//! New local model suggestions (`nyx_core::local_model_news`), opt-in
 //! under Settings → Pulse. Once a week, off the main thread: read this PC's
 //! hardware and the local model it runs, score the catalog, and read
 //! huihui-ai's newest abliterated GGUF repos on Hugging Face (public API, no
@@ -10,10 +10,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use grokhub_core::local_model_news::{self as lm, Suggestion};
-use grokhub_core::local_picker::{BenchCache, Profile};
-use grokhub_core::local_setup::{local_models, LocalModel};
-use grokhub_core::pulse_sources as ps;
+use nyx_core::local_model_news::{self as lm, Suggestion};
+use nyx_core::local_picker::{BenchCache, Profile};
+use nyx_core::local_setup::{local_models, LocalModel};
+use nyx_core::pulse_sources as ps;
 
 const TICK: Duration = Duration::from_secs(10 * 60);
 
@@ -138,7 +138,7 @@ pub(crate) fn run_check(
 /// The catalog chat model the local engine runs, by its file name. A model
 /// file the catalog doesn't list gives `None`: there is nothing to compare.
 pub(crate) fn installed_model(config_dir: &Path) -> Option<&'static LocalModel> {
-    let path = grokhub_agent::route::local_sidecar::find_model(config_dir)?;
+    let path = nyx_agent::route::local_sidecar::find_model(config_dir)?;
     let name = path.file_name()?;
     local_models()
         .iter()
@@ -168,7 +168,7 @@ fn bias(dir: &Path) -> i32 {
 
 /// Posts one card: `Ok(true)` added, `Ok(false)` refused on purpose (the
 /// same card is already there), `Err` when the feed couldn't be read or saved.
-pub(crate) type Post<'a> = &'a dyn Fn(grokhub_core::UpdateCard) -> Result<bool, String>;
+pub(crate) type Post<'a> = &'a dyn Fn(nyx_core::UpdateCard) -> Result<bool, String>;
 
 /// Fold a check in: post the new cards and say what happened. Returns the
 /// note, empty when the source was switched off while the check ran.
@@ -233,7 +233,7 @@ pub fn start(config_dir: PathBuf) {
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_secs(60));
         loop {
-            tick(&config_dir, grokhub_core::now_ms());
+            tick(&config_dir, nyx_core::now_ms());
             std::thread::sleep(TICK);
         }
     });
@@ -254,7 +254,7 @@ pub fn tick(dir: &Path, now: u64) {
         if !RUNNING.end() {
             break;
         }
-        now = grokhub_core::now_ms();
+        now = nyx_core::now_ms();
     }
 }
 
@@ -334,7 +334,7 @@ pub fn check_now(dir: &Path) -> Result<LocalModelNews, String> {
         set_note(CHECKING);
     }
     let dir_owned = dir.to_path_buf();
-    std::thread::spawn(move || tick(&dir_owned, grokhub_core::now_ms()));
+    std::thread::spawn(move || tick(&dir_owned, nyx_core::now_ms()));
     Ok(status(dir))
 }
 

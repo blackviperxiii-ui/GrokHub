@@ -637,16 +637,16 @@ pub fn is_code_only_skill(row: &crate::skills::Row) -> bool {
         crate::skills::Source::Builtin
             | crate::skills::Source::Project
             | crate::skills::Source::Plugin
-    ) || grokhub_agent::is_vstack_skill_name(&row.name)
+    ) || nyx_agent::is_vstack_skill_name(&row.name)
 }
 
 /// Whether a skill bundle belongs to vstack / coding skills (Code sessions only).
-pub fn is_code_only_bundle(bundle: &grokhub_core::SkillBundle) -> bool {
+pub fn is_code_only_bundle(bundle: &nyx_core::SkillBundle) -> bool {
     bundle.slug().eq_ignore_ascii_case("backend-dev")
         || bundle
             .skills
             .iter()
-            .any(|s| grokhub_agent::is_vstack_skill_name(s))
+            .any(|s| nyx_agent::is_vstack_skill_name(s))
 }
 
 /// Like [`hits`], and when `skills` is set includes every enabled loaded
@@ -669,7 +669,7 @@ pub fn hits_with(draft: &str, remote: bool, skills: Option<HitsCtx<'_>>) -> Vec<
     if let Some(cx) = skills {
         push_skill_hits(&mut out, &needle, cx);
     }
-    for cabin in grokhub_core::filter_slash_hits(t, &[]) {
+    for cabin in nyx_core::filter_slash_hits(t, &[]) {
         let word = cabin.cmd.split_whitespace().next().unwrap_or("");
         if find(word).is_some() || out.iter().any(|h| h.cmd == cabin.cmd) {
             continue;
@@ -725,7 +725,7 @@ fn push_skill_hits(out: &mut Vec<Hit>, needle: &str, cx: HitsCtx<'_>) {
             disabled: None,
         });
     }
-    for bundle in grokhub_core::list_bundles(cx.config_dir) {
+    for bundle in nyx_core::list_bundles(cx.config_dir) {
         if !cx.code_session && is_code_only_bundle(&bundle) {
             continue;
         }
@@ -793,8 +793,8 @@ pub fn parse(line: &str, remote: bool) -> Result<Action, String> {
         other => other.to_string(),
     };
     if word == "/connections" {
-        return match grokhub_core::parse_slash(line) {
-            Some(grokhub_core::Slash::ConnectionChanges) => Ok(Action::Op(Op::ConnectionChanges)),
+        return match nyx_core::parse_slash(line) {
+            Some(nyx_core::Slash::ConnectionChanges) => Ok(Action::Op(Op::ConnectionChanges)),
             _ => Err("Use /connections changes.".into()),
         };
     }
@@ -806,15 +806,15 @@ pub fn parse(line: &str, remote: bool) -> Result<Action, String> {
             && slug
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-            && grokhub_core::parse_slash(line).is_none();
+            && nyx_core::parse_slash(line).is_none();
         if skillish {
             return Ok(Action::Op(Op::SkillBundle {
                 slug: slug.to_string(),
                 args: rest.to_string(),
             }));
         }
-        if grokhub_core::parse_slash(line).is_some()
-            || !grokhub_core::filter_slash_hits(&word, &[]).is_empty()
+        if nyx_core::parse_slash(line).is_some()
+            || !nyx_core::filter_slash_hits(&word, &[]).is_empty()
         {
             return Err(format!("{word} is not in this app."));
         }
@@ -843,11 +843,11 @@ pub fn parse(line: &str, remote: bool) -> Result<Action, String> {
         },
         "/connectors" => Effect::Open { view: "connectors" },
         "/import" => Effect::Import,
-        "/export" => match grokhub_core::ChatExport::parse(rest) {
-            Some(grokhub_core::ChatExport::Markdown) => Effect::Export,
-            Some(grokhub_core::ChatExport::Html) => Effect::ExportAs { format: "html" },
-            Some(grokhub_core::ChatExport::Json) => Effect::ExportAs { format: "json" },
-            None => return Err(grokhub_core::EXPORT_FORMATS_HINT.into()),
+        "/export" => match nyx_core::ChatExport::parse(rest) {
+            Some(nyx_core::ChatExport::Markdown) => Effect::Export,
+            Some(nyx_core::ChatExport::Html) => Effect::ExportAs { format: "html" },
+            Some(nyx_core::ChatExport::Json) => Effect::ExportAs { format: "json" },
+            None => return Err(nyx_core::EXPORT_FORMATS_HINT.into()),
         },
         "/retry" => Effect::Retry,
         "/undo" => Effect::Undo,
@@ -902,7 +902,7 @@ const FORGET_USAGE: &str = "Use /forget <topic>, or /forget to empty MEMORY.md."
 /// one of them. The ones that change anything are refused in a paired browser
 /// and answer with a question first; the same line with `yes` runs them.
 fn more(line: &str, word: &str, rest: &str, remote: bool) -> Option<Result<Action, String>> {
-    use grokhub_core::Slash;
+    use nyx_core::Slash;
     let mine = |op: Op| Some(Ok(Action::Op(op)));
     let on_computer = || Some(Err(format!("{word} works on your computer.")));
     match word {
@@ -924,7 +924,7 @@ fn more(line: &str, word: &str, rest: &str, remote: bool) -> Option<Result<Actio
         "/memory" if rest.is_empty() => None,
         "/memory" => {
             let (line, yes) = split_yes(line);
-            match grokhub_core::parse_slash(&line) {
+            match nyx_core::parse_slash(&line) {
                 Some(Slash::MemoryShow) => {
                     Some(Ok(Action::Effect(Effect::Open { view: "memory" })))
                 }
@@ -950,7 +950,7 @@ fn more(line: &str, word: &str, rest: &str, remote: bool) -> Option<Result<Actio
             args: rest.to_string(),
         }),
         "/skills" if rest.is_empty() => None,
-        "/skills" => match grokhub_core::parse_slash(line) {
+        "/skills" => match nyx_core::parse_slash(line) {
             Some(Slash::SkillChanges) => mine(Op::SkillChanges),
             Some(Slash::SkillUndo(_) | Slash::SkillRestore(_)) if remote => on_computer(),
             Some(Slash::SkillUndo(name)) => mine(Op::SkillUndo(name)),
@@ -958,7 +958,7 @@ fn more(line: &str, word: &str, rest: &str, remote: bool) -> Option<Result<Actio
             _ => Some(Ok(Action::Effect(Effect::Open { view: "skills" }))),
         },
         "/automations" if rest.is_empty() => None,
-        "/automations" => match grokhub_core::parse_slash(line) {
+        "/automations" => match nyx_core::parse_slash(line) {
             Some(Slash::AutomationChanges) => mine(Op::AutomationChanges),
             _ => Some(Err("Use /automations changes.".into())),
         },
@@ -1058,7 +1058,7 @@ fn extras(word: &str, rest: &str) -> Option<Result<Action, String>> {
 
 /// The catalog model `/download` names, by id or by name, any case.
 fn download_model(named: &str) -> Result<Effect, String> {
-    grokhub_core::local_setup::local_models()
+    nyx_core::local_setup::local_models()
         .iter()
         .find(|m| m.id.eq_ignore_ascii_case(named) || m.name.eq_ignore_ascii_case(named))
         .map(|m| Effect::DownloadModel {
@@ -1077,9 +1077,9 @@ const PROJECT_USAGE: &str =
 /// the registry the cabin parses with.
 fn op(line: &str, word: &str) -> Result<Op, String> {
     use crate::projects::Op as P;
-    use grokhub_core::Slash;
+    use nyx_core::Slash;
     let (line, yes) = split_yes(line);
-    let parsed = grokhub_core::parse_slash(&line);
+    let parsed = nyx_core::parse_slash(&line);
     Ok(match parsed {
         Some(Slash::Rename(title)) => Op::Rename(title),
         Some(Slash::Pin) => Op::Pin,
@@ -1412,17 +1412,17 @@ mod tests {
         assert_eq!(hit[0].disabled, None);
     }
 
-    fn workspace(name: &str) -> (std::path::PathBuf, grokhub_agent::perm::ConfigGuard) {
+    fn workspace(name: &str) -> (std::path::PathBuf, nyx_agent::perm::ConfigGuard) {
         let root = std::env::temp_dir().join(format!(
             "grokhub-shell-slash-{name}-{}-{}",
             std::process::id(),
-            grokhub_core::now_ms()
+            nyx_core::now_ms()
         ));
         let _ = std::fs::remove_dir_all(&root);
         let (config, ws) = (root.join("cfg"), root.join("ws"));
         std::fs::create_dir_all(&config).expect("cfg");
         std::fs::create_dir_all(&ws).expect("ws");
-        (ws, grokhub_agent::perm::ConfigGuard::set(&config))
+        (ws, nyx_agent::perm::ConfigGuard::set(&config))
     }
 
     #[test]
@@ -1459,12 +1459,12 @@ mod tests {
         use crate::projects::Op as P;
         // The cabin's own fixtures: each line parses to this `Slash` there.
         assert_eq!(
-            grokhub_core::parse_slash("/pin"),
-            Some(grokhub_core::Slash::Pin)
+            nyx_core::parse_slash("/pin"),
+            Some(nyx_core::Slash::Pin)
         );
         assert_eq!(
-            grokhub_core::parse_slash("/delete"),
-            Some(grokhub_core::Slash::Delete)
+            nyx_core::parse_slash("/delete"),
+            Some(nyx_core::Slash::Delete)
         );
         assert_eq!(op_of("/rename Pier light"), Op::Rename("Pier light".into()));
         assert_eq!(op_of("/title Pier light"), Op::Rename("Pier light".into()));
@@ -2136,7 +2136,7 @@ mod tests {
             Err("/plugins works on your computer.".into())
         );
         let mid =
-            grokhub_core::local_setup::model_by_id("gemma-4-12b-it-abliterated-q4_k").unwrap();
+            nyx_core::local_setup::model_by_id("gemma-4-12b-it-abliterated-q4_k").unwrap();
         let get = Ok(Action::Effect(Effect::DownloadModel {
             id: mid.id.into(),
             name: mid.name.into(),
@@ -2217,18 +2217,18 @@ mod tests {
     ) -> (
         std::path::PathBuf,
         std::path::PathBuf,
-        grokhub_agent::perm::ConfigGuard,
+        nyx_agent::perm::ConfigGuard,
     ) {
         let root = std::env::temp_dir().join(format!(
             "grokhub-shell-slash-hits-{name}-{}-{}",
             std::process::id(),
-            grokhub_core::now_ms()
+            nyx_core::now_ms()
         ));
         let _ = std::fs::remove_dir_all(&root);
         let (config, ws) = (root.join("cfg"), root.join("ws"));
         std::fs::create_dir_all(&config).expect("cfg");
         std::fs::create_dir_all(&ws).expect("ws");
-        let guard = grokhub_agent::perm::ConfigGuard::set(&config);
+        let guard = nyx_agent::perm::ConfigGuard::set(&config);
         (config, ws, guard)
     }
 
@@ -2378,7 +2378,7 @@ mod tests {
             "---\nname: off-skill\ndescription: Switched off skill\n---\n\n# off-skill\n\n## Steps\nnone\n",
         )
         .expect("skill");
-        grokhub_agent::set_skill_off_in(&config.join("skills"), "off-skill", true).expect("off");
+        nyx_agent::set_skill_off_in(&config.join("skills"), "off-skill", true).expect("off");
         let off = hits_with("/off", false, Some(code_ctx));
         assert!(
             !cmds(&off).contains(&"/off-skill"),

@@ -3134,7 +3134,7 @@ export function setMissionDone(
   });
 }
 
-/** One goal row on Objectives (grokhub-core objectives::GoalCard). */
+/** One goal row on Objectives (nyx-core objectives::GoalCard). */
 export interface GoalCard {
   id: string;
   /** "Old School RuneScape · 99 Fishing". */
@@ -3150,7 +3150,7 @@ export interface GoalCard {
   doneOn?: string;
 }
 
-/** A gentle follow-up on a goal left a few days (grokhub-core objectives::FollowUp). */
+/** A gentle follow-up on a goal left a few days (nyx-core objectives::FollowUp). */
 export interface FollowUp {
   id: string;
   /** "Elden Ring · Finish". */
@@ -4179,7 +4179,7 @@ export function resetPlaybook(id: string): Promise<PlaybookPage> {
   return invoke<PlaybookPage>("reset_playbook", { id });
 }
 
-/** A workflow's gate (grokhub_core::workflow::Gate). `{name}` in a text is a
+/** A workflow's gate (nyx_core::workflow::Gate). `{name}` in a text is a
  * value the card fills in. */
 export type WorkflowGate =
   | { kind: "command"; run: string; expect?: string; risky?: boolean; stays_up_s?: number }
@@ -4256,7 +4256,7 @@ export function importWorkflow(text: string): Promise<WorkflowLibrary> {
   return invoke<WorkflowLibrary>("workflow_import", { text });
 }
 
-/** Settings → Privacy & data → What the app learned (grokhub_core::learn::view). */
+/** Settings → Privacy & data → What the app learned (nyx_core::learn::view). */
 export type LearnedStage =
   "watching" | "suggesting" | "acting" | "measuring" | "wrong" | "pinned";
 
@@ -4298,7 +4298,7 @@ export interface LearnedDecision {
 
 export type TrustGoal = "cheapest" | "fastest" | "quiet" | "best_quality";
 
-/** One area's dial and its scoreboard line (grokhub_core::learn::score). */
+/** One area's dial and its scoreboard line (nyx_core::learn::score). */
 export interface TrustRow {
   area: TrustArea;
   label: string;
@@ -4312,7 +4312,7 @@ export interface TrustRow {
   resting: boolean;
 }
 
-/** The decision engine's side of the page (grokhub_core::learn::decide). */
+/** The decision engine's side of the page (nyx_core::learn::decide). */
 export interface LearnedTrust {
   dials: TrustRow[];
   /** What matters most to the user, first to last. */
@@ -5071,7 +5071,7 @@ export interface CommitPlan {
 }
 
 /** Whether the session's change could be committed
- * (crates/grokhub-code/src/commit.rs). */
+ * (crates/nyx-code/src/commit.rs). */
 export interface ShipStatus {
   /** One sentence for each thing in the way; empty when nothing is. */
   blocked: string[];
@@ -6699,7 +6699,7 @@ export function getAiModels(): Promise<AiModelsView> {
   return invoke<AiModelsView>("get_ai_models");
 }
 
-/** Claude Code on this computer (src/claude_plan.rs in grokhub-agent); desktop only.
+/** Claude Code on this computer (src/claude_plan.rs in nyx-agent); desktop only.
  * Only the sign-in kind is read, never a credential. */
 export type ClaudePlan =
   | { state: "missing" }
@@ -6950,7 +6950,7 @@ export function modsIcon(url: string): Promise<string | null> {
   return invoke<string | null>("mods_icon", { url });
 }
 
-/** grokhub_core::panel_spec: what show_panel draws. Plain text only; a
+/** nyx_core::panel_spec: what show_panel draws. Plain text only; a
  * button names an action id, never a link or a command. */
 export interface PanelSpec {
   title?: string;

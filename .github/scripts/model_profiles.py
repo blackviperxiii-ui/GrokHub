@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Keep the built-in model profiles current (stdlib only).
 
-The profiles live in crates/grokhub-core/data/model_profiles.toml and ship
+The profiles live in crates/nyx-core/data/model_profiles.toml and ship
 with the app (see docs/model-profiles.md). This script compares them with
 OpenRouter's public model list, which needs no key:
 
@@ -26,7 +26,7 @@ import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
-PROFILES = os.path.join(ROOT, "crates", "grokhub-core", "data", "model_profiles.toml")
+PROFILES = os.path.join(ROOT, "crates", "nyx-core", "data", "model_profiles.toml")
 LISTING_URL = "https://openrouter.ai/api/v1/models"
 SCHEMA = 1
 

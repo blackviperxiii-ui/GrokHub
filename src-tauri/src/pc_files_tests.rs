@@ -1,11 +1,11 @@
 use super::*;
-use grokhub_core::print_alerts::PrinterKind;
+use nyx_core::print_alerts::PrinterKind;
 
 fn dir(name: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!(
         "grokhub-pc-files-{name}-{}-{}",
         std::process::id(),
-        grokhub_core::now_ms()
+        nyx_core::now_ms()
     ));
     std::fs::create_dir_all(&d).unwrap();
     d
@@ -29,7 +29,7 @@ fn every_switch_defaults_off_and_the_printer_camera_is_its_own_opt_in() {
 fn each_switch_round_trips_in_the_cabins_app_json_keys() {
     let d = dir("roundtrip");
     std::fs::write(
-        grokhub_core::app_json::path(&d),
+        nyx_core::app_json::path(&d),
         r#"{"quietStart":"23:00","futureKey":{"a":[1,2]}}"#,
     )
     .unwrap();
@@ -41,14 +41,14 @@ fn each_switch_round_trips_in_the_cabins_app_json_keys() {
         "netLog",
     ] {
         let on = set_switch(&d, key, true).unwrap();
-        let map = grokhub_core::app_json::read(&d).unwrap();
+        let map = nyx_core::app_json::read(&d).unwrap();
         assert_eq!(map[key], json!(true), "{key} is written under its own key");
         assert!(switch_on(&d, key));
         drop(on);
         set_switch(&d, key, false).unwrap();
         assert!(!switch_on(&d, key));
     }
-    let map = grokhub_core::app_json::read(&d).unwrap();
+    let map = nyx_core::app_json::read(&d).unwrap();
     assert_eq!(map["quietStart"], json!("23:00"));
     assert_eq!(map["futureKey"], json!({"a": [1, 2]}));
 }
@@ -66,7 +66,7 @@ fn the_internet_log_switch_also_flips_the_log_files_own_flag() {
 fn print_alerts_and_camera_save_as_the_cabins_object() {
     let d = dir("print");
     set_switch(&d, "printAlerts", true).unwrap();
-    let map = grokhub_core::app_json::read(&d).unwrap();
+    let map = nyx_core::app_json::read(&d).unwrap();
     assert_eq!(
         map["printAlerts"],
         json!({"enabled": true, "camera": false})
@@ -181,7 +181,7 @@ fn the_csv_export_never_replaces_an_earlier_one_the_same_day() {
     let d = dir("csv");
     // Files go under a folder of this test's own, never the real Reports.
     let root = dir("csv-files").join("my-files");
-    grokhub_core::user_files::set_files_root(&d, &root).unwrap();
+    nyx_core::user_files::set_files_root(&d, &root).unwrap();
     let now = 1_800_000_000_000;
     let first = export_net_csv(&d, now).unwrap();
     let second = export_net_csv(&d, now).unwrap();

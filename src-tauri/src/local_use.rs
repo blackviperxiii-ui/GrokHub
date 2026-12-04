@@ -10,7 +10,7 @@
 
 use std::path::Path;
 
-use grokhub_agent::route::local_sidecar;
+use nyx_agent::route::local_sidecar;
 use serde::Serialize;
 use serde_json::json;
 
@@ -49,7 +49,7 @@ fn set_up(config_dir: &Path) -> bool {
 
 /// Whether the switch is on: a missing or unreadable app.json counts as on.
 pub fn is_on(config_dir: &Path) -> bool {
-    grokhub_agent::route::host::read(config_dir).local_model
+    nyx_agent::route::host::read(config_dir).local_model
 }
 
 pub fn view(config_dir: &Path) -> LocalUseView {
@@ -60,8 +60,8 @@ pub fn view(config_dir: &Path) -> LocalUseView {
 /// in flight finish, then stops the loaded model so it frees its memory; on
 /// cancels that stop. Other app.json keys stay as they are.
 pub fn set(config_dir: &Path, on: bool) -> Result<LocalUseView, String> {
-    grokhub_core::app_json::patch(config_dir, &[(KEY, json!(on))])?;
-    grokhub_agent::route::host::sync(config_dir);
+    nyx_core::app_json::patch(config_dir, &[(KEY, json!(on))])?;
+    nyx_agent::route::host::sync(config_dir);
     if on {
         local_sidecar::cancel_pending_stop();
     } else {

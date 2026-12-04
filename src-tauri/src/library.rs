@@ -20,8 +20,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
-use grokhub_agent::harness as hx;
-use grokhub_core::steam::{self, CoverKind, Vdf};
+use nyx_agent::harness as hx;
+use nyx_core::steam::{self, CoverKind, Vdf};
 use serde::{Deserialize, Serialize};
 
 /// Where covers are kept, under the config folder.
@@ -334,13 +334,13 @@ impl ArtNet for LiveNet {
 /// everything off this computer under Offline only), dialed through the
 /// public-only resolver, with no redirects and a size cap.
 pub fn store_get(config_dir: &Path, url: &str) -> Fetched {
-    if !grokhub_core::public_http_url(url) {
+    if !nyx_core::public_http_url(url) {
         return Fetched::Failed("not a public address".into());
     }
     if let Err(why) = hx::guard_quiet(config_dir, &hx::EgressReq::new(url, &[])) {
         return Fetched::Failed(why);
     }
-    let agent = grokhub_core::http::agent(grokhub_core::http::Opts {
+    let agent = nyx_core::http::agent(nyx_core::http::Opts {
         redirects: 0,
         overall: Some(FETCH_TIMEOUT),
         public_only: true,
@@ -348,7 +348,7 @@ pub fn store_get(config_dir: &Path, url: &str) -> Fetched {
     });
     let resp = match agent
         .get(url)
-        .header("user-agent", grokhub_agent::USER_AGENT)
+        .header("user-agent", nyx_agent::USER_AGENT)
         .call()
     {
         Ok(resp) => resp,
@@ -556,7 +556,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "grokhub-shell-library-{name}-{}-{}",
             std::process::id(),
-            grokhub_core::now_ms()
+            nyx_core::now_ms()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("temp dir");
@@ -807,10 +807,10 @@ mod tests {
     #[test]
     fn the_art_fetch_sends_nothing_under_offline_only() {
         let config = temp("offline");
-        let _on = grokhub_core::offline::force_for_thread(true);
+        let _on = nyx_core::offline::force_for_thread(true);
         assert_eq!(
             store_get(&config, WIDE_620),
-            Fetched::Failed(grokhub_core::offline::OFFLINE_MSG.to_string())
+            Fetched::Failed(nyx_core::offline::OFFLINE_MSG.to_string())
         );
         let _ = std::fs::remove_dir_all(config);
     }

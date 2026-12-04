@@ -6,12 +6,12 @@ post_install() {
 
   Nyx Agent (desktop app)
 
-  Run:    grokhub-shell
-  Hub:    grokhub-hub (systemctl --user enable --now grokhub-hub)
+  Run:    nyx-agent
+  Hub:    nyx-hub (systemctl --user enable --now nyx-hub)
   Menu:   Applications → Nyx Agent
   Sign-in: first launch Get Started (SuperGrok OAuth)
 
-  Config: ~/.config/GrokHub
+  Config: ~/.config/NyxAgent
   Halt on the tray stops the running turn.
 
 EOF

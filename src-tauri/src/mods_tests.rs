@@ -1,11 +1,11 @@
 use super::*;
 
-use grokhub_core::mods::allowlist::UNKNOWN_REASON;
-use grokhub_core::mods::{Fetch, Keys, Reply, Request, SourceError};
-use grokhub_core::steam::SteamGame;
+use nyx_core::mods::allowlist::UNKNOWN_REASON;
+use nyx_core::mods::{Fetch, Keys, Reply, Request, SourceError};
+use nyx_core::steam::SteamGame;
 
 const SEARCH: &str =
-    include_str!("../../crates/grokhub-core/tests/fixtures/mods/modrinth_search.json");
+    include_str!("../../crates/nyx-core/tests/fixtures/mods/modrinth_search.json");
 const NOW: u64 = 1_800_000_000;
 
 /// Answers every Modrinth search with the fixture and counts what it was asked.
@@ -260,12 +260,12 @@ fn tests_never_build_a_dialing_client() {
 
 #[test]
 fn mod_row_serializes_nexus_skyui_icon_url_and_drops_blank_urls() {
-    let page = grokhub_core::mods::nexus::parse_search(
-        grokhub_core::mods::GameKey::Nexus {
+    let page = nyx_core::mods::nexus::parse_search(
+        nyx_core::mods::GameKey::Nexus {
             domain: "skyrimspecialedition",
             game_id: 1704,
         },
-        include_bytes!("../../crates/grokhub-core/tests/fixtures/mods/nexus_search.json"),
+        include_bytes!("../../crates/nyx-core/tests/fixtures/mods/nexus_search.json"),
     )
     .expect("parse fixture");
     let row = mod_row(&page.mods[0]);

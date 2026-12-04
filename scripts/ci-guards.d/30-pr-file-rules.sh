@@ -77,12 +77,12 @@ grokhub_lock_versions() {
 import sys
 text = open(sys.argv[1], encoding="utf-8").read().splitlines()
 want = {
-    "grokhub-agent",
-    "grokhub-code",
-    "grokhub-core",
-    "grokhub-desktop",
-    "grokhub-hub",
-    "grokhub-proto",
+    "nyx-agent",
+    "nyx-code",
+    "nyx-core",
+    "nyx-desktop",
+    "nyx-hub",
+    "nyx-proto",
 }
 out = []
 i = 0

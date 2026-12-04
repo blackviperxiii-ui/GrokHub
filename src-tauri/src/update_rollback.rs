@@ -75,7 +75,7 @@ fn load(config_dir: &Path) -> Option<Pending> {
 
 fn save(config_dir: &Path, p: &Pending) -> Result<(), String> {
     let text = serde_json::to_string_pretty(p).map_err(|e| e.to_string())?;
-    grokhub_core::pulse_writer::write_atomic(&pending_path(config_dir), &text)
+    nyx_core::pulse_writer::write_atomic(&pending_path(config_dir), &text)
 }
 
 fn forget(config_dir: &Path, p: Option<&Pending>) {

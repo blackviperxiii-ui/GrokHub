@@ -1,6 +1,6 @@
 use super::*;
-use grokhub_agent::harness::{use_key_store_for, MemoryKeyStore};
-use grokhub_agent::route::providers::{
+use nyx_agent::harness::{use_key_store_for, MemoryKeyStore};
+use nyx_agent::route::providers::{
     use_transport_for, use_vault_for, HttpReply, MemoryVault, ProviderTransport,
 };
 use std::path::PathBuf;
@@ -54,7 +54,7 @@ fn dir(name: &str) -> (Dir, Arc<KeyWire>) {
     let root = std::env::temp_dir().join(format!(
         "grokhub-openrouter-sign-in-{name}-{}-{}",
         std::process::id(),
-        grokhub_core::now_ms()
+        nyx_core::now_ms()
     ));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).expect("dir");
@@ -308,10 +308,10 @@ fn a_code_openrouter_refuses_saves_nothing() {
 fn offline_only_opens_no_page() {
     let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
     let (config, wire) = dir("offline");
-    let _on = grokhub_core::offline::force_for_thread(true);
+    let _on = nyx_core::offline::force_for_thread(true);
     let opened = Arc::new(Mutex::new(Vec::new()));
     let err = start(&config, approving("good-code", opened.clone())).unwrap_err();
-    assert_eq!(err, *grokhub_core::offline::OFFLINE_MSG);
+    assert_eq!(err, *nyx_core::offline::OFFLINE_MSG);
     assert!(opened.lock().unwrap().is_empty());
     assert!(wire.0.lock().unwrap().is_empty());
     assert_eq!(wait().unwrap_err(), NO_SIGN_IN);

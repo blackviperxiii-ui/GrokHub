@@ -220,8 +220,8 @@ fn make_main(config_dir: &Path, store: &mut Store, now_ms: u64) -> Result<String
         stamp += 1;
     };
     {
-        let _config = grokhub_agent::perm::ConfigGuard::set(config_dir);
-        grokhub_agent::rename_session(&id, MAIN_TITLE)?;
+        let _config = nyx_agent::perm::ConfigGuard::set(config_dir);
+        nyx_agent::rename_session(&id, MAIN_TITLE)?;
     }
     // A deleted id is never written again in this run, so prove the file is there.
     history::saved(config_dir, &id)?;
@@ -569,13 +569,13 @@ fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use grokhub_agent::perm::ConfigGuard;
+    use nyx_agent::perm::ConfigGuard;
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "grokhub-shell-chat-tabs-{name}-{}-{}",
             std::process::id(),
-            grokhub_core::now_ms()
+            nyx_core::now_ms()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("temp dir");
@@ -623,7 +623,7 @@ mod tests {
     fn soft_delete_then_restore_within_window() {
         let config = temp_dir("trash");
         write_session(&config, "shell-trash-a", "Gone soon", 1_000);
-        let now = grokhub_core::now_ms();
+        let now = nyx_core::now_ms();
 
         let gone = soft_delete_tab(&config, "shell-trash-a", now).expect("soft delete");
         assert_eq!(gone.deleted_at, Some(now));
@@ -805,7 +805,7 @@ mod tests {
         // A turn on Main, as a send writes it.
         {
             let _guard = ConfigGuard::set(&config);
-            grokhub_agent::record_turn(
+            nyx_agent::record_turn(
                 &old,
                 "/home/user",
                 "test",
@@ -898,8 +898,8 @@ mod tests {
         // Bind the code session's cwd to a project and stamp the Code mark
         // so History tags it (cwd alone is not enough — Hangout stays Hangout).
         {
-            let _config = grokhub_agent::perm::ConfigGuard::set(&config);
-            let path = grokhub_agent::session_file("shell-code").expect("path");
+            let _config = nyx_agent::perm::ConfigGuard::set(&config);
+            let path = nyx_agent::session_file("shell-code").expect("path");
             let raw = std::fs::read_to_string(&path).expect("read");
             let mut lines: Vec<serde_json::Value> = raw
                 .lines()
@@ -917,10 +917,10 @@ mod tests {
         crate::code_sessions::mark_for_test(&config, "shell-code");
         crate::projects::save(
             &config,
-            &[grokhub_core::ProjectNode {
+            &[nyx_core::ProjectNode {
                 id: "p1".into(),
                 name: "Pier".into(),
-                kind: grokhub_core::ProjectKind::Project,
+                kind: nyx_core::ProjectKind::Project,
                 path: pier.to_string_lossy().into(),
                 parent: None,
                 open: true,
@@ -952,7 +952,7 @@ mod tests {
     fn tag_project(config: &Path, id: &str, project_id: &str, folder: &Path) {
         {
             let _config = ConfigGuard::set(config);
-            let path = grokhub_agent::session_file(id).expect("path");
+            let path = nyx_agent::session_file(id).expect("path");
             let raw = std::fs::read_to_string(&path).expect("read");
             let mut lines: Vec<serde_json::Value> = raw
                 .lines()
@@ -970,10 +970,10 @@ mod tests {
         crate::code_sessions::mark_for_test(config, id);
         crate::projects::save(
             config,
-            &[grokhub_core::ProjectNode {
+            &[nyx_core::ProjectNode {
                 id: project_id.into(),
                 name: "Pier".into(),
-                kind: grokhub_core::ProjectKind::Project,
+                kind: nyx_core::ProjectKind::Project,
                 path: folder.to_string_lossy().into(),
                 parent: None,
                 open: true,

@@ -2,12 +2,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
-use grokhub_agent::episode::lessons::{self, Lesson};
-use grokhub_agent::CancelToken;
-use grokhub_agent::{ClientError, ContentPart, InputItem, ResponsesRequest, StreamEvent};
-use grokhub_agent::{TurnOutput, Usage};
-use grokhub_core::amr::{AmrStore, NodeDraft, NodeType, Sensitivity};
-use grokhub_core::scheduler_lease::{write_lease, LeaseOwner, SchedulerLease};
+use nyx_agent::episode::lessons::{self, Lesson};
+use nyx_agent::CancelToken;
+use nyx_agent::{ClientError, ContentPart, InputItem, ResponsesRequest, StreamEvent};
+use nyx_agent::{TurnOutput, Usage};
+use nyx_core::amr::{AmrStore, NodeDraft, NodeType, Sensitivity};
+use nyx_core::scheduler_lease::{write_lease, LeaseOwner, SchedulerLease};
 
 use super::*;
 
@@ -41,7 +41,7 @@ fn run(dir: &Path, now: u64, offset: i32, busy: bool, state: &mut NightState) ->
 
 /// One learned note, updated at `at`.
 fn note(store: &AmrStore, id: &str, node_type: NodeType, body: &str, confidence: f32, at: u64) {
-    let stamp = grokhub_core::oauth::unix_ms_to_rfc3339(at);
+    let stamp = nyx_core::oauth::unix_ms_to_rfc3339(at);
     store
         .remember(&NodeDraft {
             id: id.into(),
@@ -59,8 +59,8 @@ fn note(store: &AmrStore, id: &str, node_type: NodeType, body: &str, confidence:
 }
 
 fn store(dir: &Path) -> AmrStore {
-    let _config = grokhub_agent::perm::ConfigGuard::set(dir);
-    let store = grokhub_agent::amr_store();
+    let _config = nyx_agent::perm::ConfigGuard::set(dir);
+    let store = nyx_agent::amr_store();
     store.init().unwrap();
     store
 }
@@ -190,7 +190,7 @@ fn a_halt_skips_the_night_and_a_later_send_does_not_bring_it_back() {
     app_json(&d, "{\"memory_backend\":\"amr\"}\n");
     repeat_notes(&d);
     std::fs::write(
-        d.join(grokhub_core::desktop_mcp::HALT_STAMP_FILE),
+        d.join(nyx_core::desktop_mcp::HALT_STAMP_FILE),
         (AT_3AM - MIN).to_string(),
     )
     .unwrap();
@@ -210,7 +210,7 @@ fn a_halt_skips_the_night_and_a_later_send_does_not_bring_it_back() {
 #[test]
 fn the_halt_hold_ends_after_its_minutes_or_at_zero_lasts() {
     let d = temp_dir("hold");
-    let stamp = d.join(grokhub_core::desktop_mcp::HALT_STAMP_FILE);
+    let stamp = d.join(nyx_core::desktop_mcp::HALT_STAMP_FILE);
     assert!(!halted(&d, AT_3AM), "no stamp, no hold");
     std::fs::write(&stamp, (AT_3AM - 5 * MIN).to_string()).unwrap();
     assert!(halted(&d, AT_3AM));
@@ -227,19 +227,19 @@ fn only_a_message_you_send_ends_the_hold() {
     let d = temp_dir("sent");
     app_json(&d, "{\"heartbeat\":{\"haltHoldMin\":0}}\n");
     std::fs::write(
-        d.join(grokhub_core::desktop_mcp::HALT_STAMP_FILE),
+        d.join(nyx_core::desktop_mcp::HALT_STAMP_FILE),
         (AT_3AM - 5 * MIN).to_string(),
     )
     .unwrap();
     // A turn saved after the Halt (a halted reply, an automation) is not a send.
     {
-        let _config = grokhub_agent::perm::ConfigGuard::set(&d);
+        let _config = nyx_agent::perm::ConfigGuard::set(&d);
         let say = |role: &str, text: &str| InputItem::Message {
             role: role.into(),
             content: vec![ContentPart::InputText(text.into())],
         };
-        grokhub_agent::record_turn(
-            &grokhub_agent::scratch::shell_id(false, "1"),
+        nyx_agent::record_turn(
+            &nyx_agent::scratch::shell_id(false, "1"),
             "/home/user",
             "grok-test",
             &[say("user", "check the feed"), say("assistant", "Stopped.")],
@@ -387,7 +387,7 @@ fn an_open_cabin_or_no_clock_runs_nothing() {
     .unwrap();
     let mut state = NightState::default();
     assert_eq!(run(&d, AT_3AM, 0, false, &mut state), Look::CabinOpen);
-    std::fs::remove_file(d.join(grokhub_core::scheduler_lease::LEASE_FILE)).unwrap();
+    std::fs::remove_file(d.join(nyx_core::scheduler_lease::LEASE_FILE)).unwrap();
     assert_eq!(
         look(&d, PID, AT_3AM, None, false, &no_model, &mut state),
         Look::NoClock
@@ -567,8 +567,8 @@ fn the_model_dreams_under_bar_guess_writes_nothing_and_wipe_takes_the_card_off()
             Some("No new guesses. no lesson applied. reflect_min_confidence 0.70".to_string())
         )]
     );
-    let _config = grokhub_agent::perm::ConfigGuard::set(&d);
-    assert!(grokhub_core::amr::memory_rows(&store)
+    let _config = nyx_agent::perm::ConfigGuard::set(&d);
+    assert!(nyx_core::amr::memory_rows(&store)
         .0
         .iter()
         .all(|row| !row.proposed && !row.text.contains("Quillfeather")));
@@ -724,7 +724,7 @@ fn slash_dream_names_its_report_by_your_day_and_never_waits_on_the_night() {
     let d = temp_dir("slash");
     app_json(&d, "{\"memory_backend\":\"amr\"}\n");
     repeat_notes(&d);
-    let _config = grokhub_agent::perm::ConfigGuard::set(&d);
+    let _config = nyx_agent::perm::ConfigGuard::set(&d);
     {
         // The night holds the dream through its model call.
         let _night = crate::memory::DREAM.lock().unwrap();
@@ -743,7 +743,7 @@ fn slash_dream_names_its_report_by_your_day_and_never_waits_on_the_night() {
     // UTC+14 and UTC-12 are always on different days.
     let mut days = Vec::new();
     for offset in [840, -720] {
-        let now = grokhub_core::now_ms();
+        let now = nyx_core::now_ms();
         let at = crate::scheduler::local_clock(now, offset);
         crate::scheduler::note_ui_clock(
             crate::automations::Clock {
@@ -794,7 +794,7 @@ fn the_chat_review_runs_before_the_dream_and_the_dream_waits_a_look() {
     app_json(&d, "{\"memory_backend\":\"amr\"}\n");
     repeat_notes(&d);
     {
-        let _config = grokhub_agent::perm::ConfigGuard::set(&d);
+        let _config = nyx_agent::perm::ConfigGuard::set(&d);
         let say = |role: &str, text: &str| InputItem::Message {
             role: role.into(),
             content: vec![ContentPart::InputText(text.into())],
@@ -813,8 +813,8 @@ fn the_chat_review_runs_before_the_dream_and_the_dream_waits_a_look() {
             .iter()
             .flat_map(|a| [say("user", a), say("assistant", "Done.")])
             .collect();
-        grokhub_agent::record_turn(
-            &grokhub_agent::scratch::shell_id(false, "1"),
+        nyx_agent::record_turn(
+            &nyx_agent::scratch::shell_id(false, "1"),
             "/home/user",
             "grok-test",
             &items,
@@ -914,7 +914,7 @@ fn a_heartbeat_pace_that_is_off_spends_no_review_call() {
 }
 
 fn seed_review_turns(d: &Path, id: &str, count: usize) {
-    let _config = grokhub_agent::perm::ConfigGuard::set(d);
+    let _config = nyx_agent::perm::ConfigGuard::set(d);
     let say = |role: &str, text: &str| InputItem::Message {
         role: role.into(),
         content: vec![ContentPart::InputText(text.into())],
@@ -927,8 +927,8 @@ fn seed_review_turns(d: &Path, id: &str, count: usize) {
             ]
         })
         .collect();
-    grokhub_agent::record_turn(
-        &grokhub_agent::scratch::shell_id(false, id),
+    nyx_agent::record_turn(
+        &nyx_agent::scratch::shell_id(false, id),
         "/home/user",
         "grok-test",
         &items,

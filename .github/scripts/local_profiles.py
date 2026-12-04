@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Fill in the derived profile fields of the on-device catalog (stdlib only).
 
-Each chat row of crates/grokhub-core/data/local_catalog.toml states its
+Each chat row of crates/nyx-core/data/local_catalog.toml states its
 parameter counts (`params_b`, `active_b`) and trained context (`ctx_max`) by
 hand. This script derives the rest, so a new row needs only those three:
 
@@ -32,7 +32,7 @@ import tomllib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
-CATALOG = os.path.join(ROOT, "crates", "grokhub-core", "data", "local_catalog.toml")
+CATALOG = os.path.join(ROOT, "crates", "nyx-core", "data", "local_catalog.toml")
 
 # Reference GPU per tier: (VRAM MiB, memory bandwidth GB/s).
 # T1 RTX 4050 laptop 6 GB, T2 RTX 4060 Ti 8 GB, T3 RX 9070 XT 16 GB, T4 RTX 4090 24 GB.

@@ -1,14 +1,14 @@
 //! Battle.net games on this computer for the Library page.
 //!
 //! Detection reads the same Agent `product.db` (and Wine prefixes) as the
-//! cabin through `grokhub_core::battlenet`. Play hands a checked
+//! cabin through `nyx_core::battlenet`. Play hands a checked
 //! `battlenet://{product}/` URI to the OS, the same scheme Battle.net's
 //! agent registers. Open folder shows the install. API sign-in stays on
 //! the credentials card (`battlenet_api`); nothing here talks to Blizzard.
 
 use std::path::Path;
 
-use grokhub_core::battlenet::{self as core, BnetGame};
+use nyx_core::battlenet::{self as core, BnetGame};
 use serde::Serialize;
 
 /// One Battle.net game tile.

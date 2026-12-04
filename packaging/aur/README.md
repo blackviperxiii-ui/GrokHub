@@ -1,4 +1,4 @@
-# GrokHub — Arch Linux packaging
+# Nyx Agent — Arch Linux packaging
 
 Nyx Agent is built with Tauri. The desktop app and the LAN hub, built from source. No Electron.
 
@@ -10,7 +10,7 @@ rustup default stable
 git clone https://github.com/blackviperxiii-ui/GrokHub.git
 cd GrokHub
 ./scripts/install.sh --user --from-source
-grokhub-shell
+nyx-agent
 ```
 
 `install.sh --user --from-source` builds and installs the desktop app and hub. First launch is Get Started, which signs in with SuperGrok OAuth.
@@ -24,7 +24,7 @@ cd packaging
 makepkg -si
 ```
 
-`packaging/aur/PKGBUILD` builds the release tag `v<pkgver>` from GitHub. Both run the same steps as `install.sh`: `cargo build -p grokhub-hub`, `npm ci --prefix ui`, then `tauri build --no-bundle`. `build()` needs the network for cargo and npm downloads.
+`packaging/aur/PKGBUILD` builds the release tag `v<pkgver>` from GitHub. Both run the same steps as `install.sh`: `cargo build -p nyx-hub`, `npm ci --prefix ui`, then `tauri build --no-bundle`. `build()` needs the network for cargo and npm downloads.
 
 After editing the AUR `PKGBUILD` recipe (depends, desc, …), refresh the committed `.SRCINFO`:
 
@@ -40,9 +40,9 @@ For on-device models, install optional `llama-cpp` from extra (`pacman -S llama-
 
 | Path | Role |
 |------|------|
-| `/usr/bin/grokhub-shell` | Desktop app |
-| `/usr/bin/grokhub-hub` | Standalone LAN hub |
-| `/usr/bin/grokhub` | Renamed-binary shim: forwards `--mcp-*`, `--doctor` and the other headless flags to `grokhub-hub` |
-| `/usr/share/applications/grokhub-shell.desktop` | App menu |
-| `/usr/lib/systemd/user/grokhub-hub.service` | Hub user unit: `systemctl --user enable --now grokhub-hub` |
-| `~/.config/GrokHub` | Config + memory (`app.json`, `projects.json`, `secrets.json`) |
+| `/usr/bin/nyx-agent` | Desktop app |
+| `/usr/bin/nyx-hub` | Standalone LAN hub |
+| `/usr/bin/grokhub` | Renamed-binary shim: forwards `--mcp-*`, `--doctor` and the other headless flags to `nyx-hub` |
+| `/usr/share/applications/nyx-agent.desktop` | App menu |
+| `/usr/lib/systemd/user/nyx-hub.service` | Hub user unit: `systemctl --user enable --now nyx-hub` |
+| `~/.config/NyxAgent` | Config + memory (`app.json`, `projects.json`, `secrets.json`) |

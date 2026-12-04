@@ -1,7 +1,7 @@
 //! The checks on a session's change before it can be committed, as the Tasks
 //! panel reads them, and the clicks that act on them: Commit and Waive, then
 //! Push and Open PR for the commit made there. The checks and the steps
-//! themselves are `grokhub_code::commit`'s and `grokhub_code::push`'s; this
+//! themselves are `nyx_code::commit`'s and `nyx_code::push`'s; this
 //! adds what only the shell knows, which is whether a turn of the session
 //! runs now. While one runs, nothing is committed, waived, pushed or opened.
 
@@ -132,12 +132,12 @@ mod tests {
         let base = std::env::temp_dir().join(format!(
             "gh-ship-gate-{}-{}",
             std::process::id(),
-            grokhub_core::now_ms()
+            nyx_core::now_ms()
         ));
         // A folder with no repository: the read stops before the keychain.
         let folder = base.join("plain");
         std::fs::create_dir_all(&folder).unwrap();
-        let chat = format!("ship-gate-{}", grokhub_core::now_ms());
+        let chat = format!("ship-gate-{}", nyx_core::now_ms());
         let read = || {
             status(
                 &base.join("cfg"),
@@ -174,12 +174,12 @@ mod tests {
         let base = std::env::temp_dir().join(format!(
             "gh-ship-gate-act-{}-{}",
             std::process::id(),
-            grokhub_core::now_ms()
+            nyx_core::now_ms()
         ));
         let folder = base.join("plain");
         std::fs::create_dir_all(&folder).unwrap();
         let cfg = base.join("cfg");
-        let chat = format!("ship-gate-act-{}", grokhub_core::now_ms());
+        let chat = format!("ship-gate-act-{}", nyx_core::now_ms());
         let commit_it = || {
             commit(
                 &cfg,
@@ -218,12 +218,12 @@ mod tests {
         let base = std::env::temp_dir().join(format!(
             "gh-ship-gate-push-{}-{}",
             std::process::id(),
-            grokhub_core::now_ms()
+            nyx_core::now_ms()
         ));
         let folder = base.join("plain");
         std::fs::create_dir_all(&folder).unwrap();
         let cfg = base.join("cfg");
-        let chat = format!("ship-gate-push-{}", grokhub_core::now_ms());
+        let chat = format!("ship-gate-push-{}", nyx_core::now_ms());
         let none = "Commit the change here first: only the commit made here is pushed.";
         crate::helper_asks::turn_started(&chat);
         for action in [Action::Push, Action::Pr] {

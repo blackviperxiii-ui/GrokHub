@@ -5,7 +5,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-CATALOG="${1:-$ROOT/crates/grokhub-core/data/local_catalog.toml}"
+CATALOG="${1:-$ROOT/crates/nyx-core/data/local_catalog.toml}"
 
 if [[ ! -f "$CATALOG" ]]; then
   echo "catalog-hf-head: missing $CATALOG" >&2

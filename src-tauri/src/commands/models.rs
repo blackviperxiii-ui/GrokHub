@@ -23,9 +23,9 @@ pub(crate) async fn get_ai_models(
 /// credential. Desktop only; the browser never reaches it.
 #[cfg(desktop)]
 #[tauri::command]
-pub(crate) async fn claude_plan_status() -> Result<grokhub_agent::claude_plan::ClaudePlan, String> {
+pub(crate) async fn claude_plan_status() -> Result<nyx_agent::claude_plan::ClaudePlan, String> {
     capabilities::needs(capabilities::current().local_ai, "AI models")?;
-    off_main(grokhub_agent::claude_plan::detect).await
+    off_main(nyx_agent::claude_plan::detect).await
 }
 
 /// Settings' Allow for chats on the Claude plan, and which chats use it.

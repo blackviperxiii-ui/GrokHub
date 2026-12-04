@@ -9,9 +9,9 @@ This page is the protocol. The code is in:
 
 | Part | File |
 | --- | --- |
-| Paired list and consent rules | `crates/grokhub-core/src/companion_nodes.rs` |
-| Host: pairing, relay, MCP endpoint | `crates/grokhub-hub/src/node_host.rs` |
-| Companion program (`grokhub-hub node`) | `crates/grokhub-hub/src/node_client.rs` |
+| Paired list and consent rules | `crates/nyx-core/src/companion_nodes.rs` |
+| Host: pairing, relay, MCP endpoint | `crates/nyx-hub/src/node_host.rs` |
+| Companion program (`grokhub-hub node`) | `crates/nyx-hub/src/node_client.rs` |
 | The app: Devices → Companions, connections, events | `src-tauri/src/companions.rs`, `ui/src/Devices.tsx` |
 
 ## How it fits together
@@ -183,7 +183,7 @@ when the companion doesn't answer within 120 seconds.
 A companion lists it only when it can transcribe.
 
 `canvas_show` takes a panel spec, the same declarative JSON the app's
-`show_panel` tool uses (`crates/grokhub-core/src/panel_spec.rs`): headings,
+`show_panel` tool uses (`crates/nyx-core/src/panel_spec.rs`): headings,
 text, lists, tables, key-value rows, buttons, inputs and progress. It never
 carries HTML or script, so a panel can't run code on the companion.
 `canvas_clear` takes `{}`.

@@ -28,6 +28,6 @@ Web access only proxies the five companion client routes (`/node/v1/pair`, `/hel
 - `/node/v1/next` releases its in-flight concurrency slot (`drop(slot)`) before long-polling so active companions do not starve Web access UI calls.
 
 ### 4. Two-Yes Consent Parity
-Browser companions share `grokhub_core::companion_nodes::Book` and the exact pair -> approve -> per-capability rules:
+Browser companions share `nyx_core::companion_nodes::Book` and the exact pair -> approve -> per-capability rules:
 1. Pairing (`platform: "browser"`) yields an unapproved record; `/next` returns `{ ok: true, pending: true }` and zero tools can run until the desktop user clicks Approve under **Devices -> Companions**.
 2. Browser companions advertise nothing until the browser user opts in to specific capabilities (`camera`, `location`, `talk`, `canvas`), and only the intersection of browser offers and desktop `allowed` switches is callable via `tools/list` and `tools/call`.

@@ -1,5 +1,5 @@
 // Reply Markdown for the shell: a port of the cabin's parser in
-// crates/grokhub-core/src/md.rs (md_blocks, md_spans, md_link_ok, code_tokens),
+// crates/nyx-core/src/md.rs (md_blocks, md_spans, md_link_ok, code_tokens),
 // so both apps agree on what a table, a numbered list or a link is. It returns
 // plain data; Markdown.tsx turns that into React elements, never HTML strings.
 // md.fixtures.json holds the Rust parser's output for the same inputs, and
@@ -30,7 +30,7 @@ export type MdSpan =
 
 export type CodeTok = "plain" | "keyword" | "str" | "comment" | "number";
 
-/** The cabin's TEXT_FILE_CAP (crates/grokhub-core/src/attach.rs), in UTF-8 bytes. */
+/** The cabin's TEXT_FILE_CAP (crates/nyx-core/src/attach.rs), in UTF-8 bytes. */
 export const TEXT_FILE_CAP = 64 * 1024;
 
 // Rust's char classes, by Unicode property, so the two parsers split the same way.

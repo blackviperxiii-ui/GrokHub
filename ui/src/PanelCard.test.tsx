@@ -10,7 +10,7 @@ const EVERY: PanelSpec = {
   elements: [
     { type: "heading", level: 2, text: "Linux CI" },
     { type: "text", text: "Two crates failed to compile." },
-    { type: "list", ordered: true, items: ["grokhub-agent", "grokhub-core"] },
+    { type: "list", ordered: true, items: ["nyx-agent", "nyx-core"] },
     { type: "list", ordered: false, items: ["E0425"] },
     { type: "table", headers: ["Item", "Before", "After"], rows: [["latency", "120ms", "95ms"]] },
     { type: "table", headers: [], rows: [] },
@@ -30,8 +30,8 @@ describe("PanelCard", () => {
     const [ordered, plain] = within(card).getAllByRole("list");
     expect(ordered.tagName).toBe("OL");
     expect(within(ordered).getAllByRole("listitem").map((li) => li.textContent)).toEqual([
-      "grokhub-agent",
-      "grokhub-core",
+      "nyx-agent",
+      "nyx-core",
     ]);
     expect(plain.tagName).toBe("UL");
     // A table with no headers is skipped, as in the cabin.

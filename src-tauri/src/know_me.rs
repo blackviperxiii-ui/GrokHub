@@ -3,13 +3,13 @@
 //! know about you" with Delete on each tag and Wipe all. Tags that are
 //! interests join Pulse's topics as "From your PC"; deleting a tag takes its
 //! topic out again unless you added it yourself. The state is the cabin's own
-//! `know-me.json` (`grokhub_core::know_me`), so both apps show the same tags.
+//! `know-me.json` (`nyx_core::know_me`), so both apps show the same tags.
 //! The scan runs here on Scan now, or when Know me is turned on.
 
 use std::path::Path;
 
-use grokhub_core::interests::{InterestProfile, InterestSource};
-use grokhub_core::know_me::{self, KnowMe, Scan, ScanInput, Signal};
+use nyx_core::interests::{InterestProfile, InterestSource};
+use nyx_core::know_me::{self, KnowMe, Scan, ScanInput, Signal};
 use serde::Serialize;
 
 pub const INTRO: &str = "Learn your games, hobbies and setup from names and counts on this computer, never file contents, browser data, mail, messages or keys. Only the tags below are kept.";
@@ -83,7 +83,7 @@ pub fn view(config_dir: &Path, now_ms: u64) -> KnowMeView {
             .collect();
         format!(
             "Last scan {}: looked at {}.",
-            grokhub_core::pulse::ago_label(log.at_ms, now_ms),
+            nyx_core::pulse::ago_label(log.at_ms, now_ms),
             parts.join(", ")
         )
     });
@@ -116,7 +116,7 @@ pub fn set_on(config_dir: &Path, on: bool) -> Result<bool, String> {
     state.on = on;
     save(config_dir, &state)?;
     if !on {
-        library_facts(config_dir, &[], false, grokhub_core::now_ms());
+        library_facts(config_dir, &[], false, nyx_core::now_ms());
     }
     Ok(on)
 }
@@ -127,7 +127,7 @@ pub fn set_signal(config_dir: &Path, id: &str, on: bool) -> Result<(), String> {
     state.set_signal(signal, on);
     save(config_dir, &state)?;
     if signal == Signal::Games && !on {
-        library_facts(config_dir, &[], false, grokhub_core::now_ms());
+        library_facts(config_dir, &[], false, nyx_core::now_ms());
     }
     Ok(())
 }
@@ -191,7 +191,7 @@ pub fn wipe(
     let mut state = load(config_dir);
     state.wipe();
     save(config_dir, &state)?;
-    library_facts(config_dir, &[], false, grokhub_core::now_ms());
+    library_facts(config_dir, &[], false, nyx_core::now_ms());
     interests(&mut |profile| {
         let from_pc: Vec<String> = profile
             .topics
@@ -210,7 +210,7 @@ pub fn wipe(
 
 /// The scan's inputs from this computer, as the cabin reads them.
 fn scan_input(config_dir: &Path) -> ScanInput {
-    let home = grokhub_core::paths::user_home().unwrap_or_else(|| std::path::PathBuf::from("."));
+    let home = nyx_core::paths::user_home().unwrap_or_else(|| std::path::PathBuf::from("."));
     let path_dirs = std::env::var_os("PATH")
         .map(|p| std::env::split_paths(&p).collect())
         .unwrap_or_default();
@@ -225,8 +225,8 @@ fn scan_input(config_dir: &Path) -> ScanInput {
                 .push(std::path::PathBuf::from(dir).join("Microsoft/Windows/Start Menu/Programs"));
         }
     }
-    let games = grokhub_core::steam::detect_root()
-        .map(|root| grokhub_core::steam::read_library(&root))
+    let games = nyx_core::steam::detect_root()
+        .map(|root| nyx_core::steam::read_library(&root))
         .unwrap_or_default();
     let machine = crate::local_ai::read_machine(config_dir);
     let gpu = machine
@@ -255,7 +255,7 @@ fn scan_now(config_dir: &Path) -> Result<(), String> {
         return Ok(());
     }
     let input = scan_input(config_dir);
-    let now = grokhub_core::now_ms();
+    let now = nyx_core::now_ms();
     library_facts(config_dir, &input.games, state.enabled(Signal::Games), now);
     let scan = know_me::scan(&state, &input);
     apply(config_dir, scan, now, |f| {
@@ -266,8 +266,8 @@ fn scan_now(config_dir: &Path) -> Result<(), String> {
 /// About you's "Plays X" facts from the Steam library's playtime. They follow
 /// Know me's Game library switch: off, Know me off or Wipe all empties them.
 /// A failed write leaves the facts as they were; the scan still runs.
-fn library_facts(config_dir: &Path, games: &[grokhub_core::steam::SteamGame], on: bool, now: u64) {
-    if let Err(e) = grokhub_agent::indexers::write_library_facts(config_dir, games, on, now) {
+fn library_facts(config_dir: &Path, games: &[nyx_core::steam::SteamGame], on: bool, now: u64) {
+    if let Err(e) = nyx_agent::indexers::write_library_facts(config_dir, games, on, now) {
         eprintln!("know me: library facts not written: {e}");
     }
 }
@@ -281,7 +281,7 @@ pub struct Answer {
 
 fn answer(config_dir: &Path, status: Result<String, String>) -> Answer {
     Answer {
-        view: view(config_dir, grokhub_core::now_ms()),
+        view: view(config_dir, nyx_core::now_ms()),
         status: status.unwrap_or_else(|e| e),
     }
 }
@@ -291,7 +291,7 @@ pub(crate) async fn get_know_me(
     state: tauri::State<'_, crate::ShellState>,
 ) -> Result<KnowMeView, String> {
     let dir = state.config_dir.clone();
-    crate::off_main(move || view(&dir, grokhub_core::now_ms())).await
+    crate::off_main(move || view(&dir, nyx_core::now_ms())).await
 }
 
 #[tauri::command]

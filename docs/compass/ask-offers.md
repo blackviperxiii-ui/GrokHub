@@ -2,15 +2,15 @@
 
 ## Owns
 - Local clustering of the user's own typed asks by intent (`same_topic`) and hour, then one Pulse Automate / Skill offer after `OFFER_MIN_COUNT` hits.
-- Pure rules in `crates/grokhub-core/src/ask_offers.rs`; shell Pulse tick in `src-tauri/src/pulse_digests.rs`. Asks stay in `{config}/ask-offers.json`.
+- Pure rules in `crates/nyx-core/src/ask_offers.rs`; shell Pulse tick in `src-tauri/src/pulse_digests.rs`. Asks stay in `{config}/ask-offers.json`.
 
 ## Quick commands
-- `cargo test -p grokhub-core ask_offers --locked -- --test-threads=1`
+- `cargo test -p nyx-core ask_offers --locked -- --test-threads=1`
 - `GROKHUB_CONFIG=$(mktemp -d) cargo test --manifest-path src-tauri/Cargo.toml ask_offer -- --test-threads=1`
 
 ## Key files
-- `crates/grokhub-core/src/ask_offers.rs`: `append_ask`, `cluster_asks`, `offer_preview`, `build_offer_card`, `tick`, `dismiss_cluster`.
-- `crates/grokhub-core/src/pulse.rs`: where the offer cards meet the Pulse feed.
+- `crates/nyx-core/src/ask_offers.rs`: `append_ask`, `cluster_asks`, `offer_preview`, `build_offer_card`, `tick`, `dismiss_cluster`.
+- `crates/nyx-core/src/pulse.rs`: where the offer cards meet the Pulse feed.
 - Hooks: `chat_ui.rs` (send_from_composer), `feed_ui.rs` (accept_automate_offer), `pulse_ui.rs` (pulse_dismiss).
 
 ## Change recipe

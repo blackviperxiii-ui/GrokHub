@@ -1,7 +1,7 @@
 use super::*;
 use std::sync::Mutex;
 
-use grokhub_agent::{
+use nyx_agent::{
     ClientError, FunctionCall, InputItem, ResponsesRequest, StreamEvent, TurnOutput,
 };
 
@@ -9,7 +9,7 @@ fn temp_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "grokhub-shell-unattended-{name}-{}-{}",
         std::process::id(),
-        grokhub_core::now_ms()
+        nyx_core::now_ms()
     ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("temp dir");
@@ -63,7 +63,7 @@ fn run_job_with(
         temp_dir(&format!("{name}-cfg")),
         temp_dir(&format!("{name}-ws")),
     );
-    let _config = grokhub_agent::perm::ConfigGuard::set(&config);
+    let _config = nyx_agent::perm::ConfigGuard::set(&config);
     let client = Arc::new(WantsToWrite {
         requests: Mutex::new(Vec::new()),
     });
@@ -154,7 +154,7 @@ fn a_tools_line_leans_the_set_like_the_cabins_jobs() {
     let (lean, _) = run_job("lean", "NEED_SHELL\ntidy the notes", gate);
     let full = tool_names(&full.requests.lock().expect("requests")[0]);
     let lean = tool_names(&lean.requests.lock().expect("requests")[0]);
-    let allowed = grokhub_agent::ToolSet::background().with_tool("shell");
+    let allowed = nyx_agent::ToolSet::background().with_tool("shell");
     assert!(lean.iter().all(|n| allowed.allows(n)), "{lean:?}");
     assert!(lean.iter().any(|n| n == "run_terminal_command"), "{lean:?}");
     // The full set has tools the lean one leaves out.
@@ -173,7 +173,7 @@ fn a_resumed_automation_keeps_the_tools_its_instructions_declare() {
     let (full, _) = run_job("unbound", block, gate);
     let lean = tool_names(&lean.requests.lock().expect("requests")[0]);
     let full = tool_names(&full.requests.lock().expect("requests")[0]);
-    let allowed = grokhub_agent::ToolSet::background().with_tool("shell");
+    let allowed = nyx_agent::ToolSet::background().with_tool("shell");
     assert!(lean.iter().all(|n| allowed.allows(n)), "{lean:?}");
     assert!(lean.len() < full.len(), "{} vs {}", lean.len(), full.len());
 }
@@ -227,12 +227,12 @@ fn each_desktop_step_reads_the_saved_switch_again() {
     save_desktop_control(&config, false);
     let off = desk.call("click", &args);
     assert!(off.failed);
-    assert_eq!(off.text, *grokhub_core::desktop_mcp::OFF_MSG);
+    assert_eq!(off.text, *nyx_core::desktop_mcp::OFF_MSG);
     assert_eq!(desk.hint("click", &args), args);
     // A look reads the screen too, and nobody is there to ask.
     let look = desk.look(&serde_json::json!({}));
     assert!(look.failed);
-    assert_eq!(look.text, *grokhub_core::desktop_mcp::OFF_MSG);
+    assert_eq!(look.text, *nyx_core::desktop_mcp::OFF_MSG);
     assert_eq!(*calls.lock().expect("calls"), ["click"]);
     // And back on: the next step goes through again.
     save_desktop_control(&config, true);
@@ -290,7 +290,7 @@ impl ModelClient for Flips {
 #[test]
 fn switching_desktop_control_off_stops_a_running_jobs_next_desktop_steps() {
     let (config, workspace) = (temp_dir("flip-cfg"), temp_dir("flip-ws"));
-    let _config = grokhub_agent::perm::ConfigGuard::set(&config);
+    let _config = nyx_agent::perm::ConfigGuard::set(&config);
     save_desktop_control(&config, true);
     let flip = config.clone();
     let client = Arc::new(Flips {
@@ -324,7 +324,7 @@ fn switching_desktop_control_off_stops_a_running_jobs_next_desktop_steps() {
             _ => None,
         })
         .collect();
-    let off = grokhub_core::desktop_mcp::OFF_MSG.to_string();
+    let off = nyx_core::desktop_mcp::OFF_MSG.to_string();
     assert_eq!(outputs, [off.clone(), off.clone(), off]);
 }
 
@@ -335,9 +335,9 @@ fn desktop_steps(name: &str, session: &str, gate: RunGate) -> Vec<String> {
         temp_dir(&format!("{name}-cfg")),
         temp_dir(&format!("{name}-ws")),
     );
-    let _config = grokhub_agent::perm::ConfigGuard::set(&config);
+    let _config = nyx_agent::perm::ConfigGuard::set(&config);
     save_desktop_control(&config, true);
-    grokhub_agent::web_origin::note_chat(&config, "shell-web-chat-u1").expect("web chat");
+    nyx_agent::web_origin::note_chat(&config, "shell-web-chat-u1").expect("web chat");
     let client = Arc::new(Flips {
         requests: Mutex::new(Vec::new()),
         calls: vec![("click", r#"{"x":10,"y":10}"#), ("look_at_screen", "{}")],
@@ -373,7 +373,7 @@ fn desktop_steps(name: &str, session: &str, gate: RunGate) -> Vec<String> {
 fn a_browsers_run_gets_no_desktop_with_control_on() {
     let on = RunGate::scheduled(PermMode::Always, true, None);
     let none = [
-        grokhub_core::desktop_mcp::OFF_MSG.to_string(),
+        nyx_core::desktop_mcp::OFF_MSG.to_string(),
         "There is no screen to look at here.".to_string(),
     ];
     let pid = std::process::id();

@@ -7,8 +7,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use grokhub_agent::HomeAssistantOps;
-use grokhub_core::home_assistant as ha;
+use nyx_agent::HomeAssistantOps;
+use nyx_core::home_assistant as ha;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -41,8 +41,8 @@ fn keychain_message(err: keyring::Error) -> String {
 }
 
 #[cfg(not(test))]
-fn backend() -> grokhub_agent::keyring_blob::OsBackend {
-    grokhub_agent::keyring_blob::OsBackend::new(crate::credential::SERVICE, keychain_message)
+fn backend() -> nyx_agent::keyring_blob::OsBackend {
+    nyx_agent::keyring_blob::OsBackend::new(crate::credential::SERVICE, keychain_message)
 }
 
 #[cfg(test)]
@@ -54,7 +54,7 @@ fn load_token() -> Option<String> {
         TEST_TOKEN.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
     #[cfg(not(test))]
-    match grokhub_agent::keyring_blob::get(&backend(), ha::KEYRING_ACCOUNT) {
+    match nyx_agent::keyring_blob::get(&backend(), ha::KEYRING_ACCOUNT) {
         Ok(Some(t)) if !t.trim().is_empty() => Some(t),
         _ => None,
     }
@@ -71,16 +71,16 @@ fn store_token(token: Option<&str>) -> Result<(), String> {
     #[cfg(not(test))]
     match token {
         Some(t) if !t.trim().is_empty() => {
-            grokhub_agent::keyring_blob::set(&backend(), ha::KEYRING_ACCOUNT, t.trim())
+            nyx_agent::keyring_blob::set(&backend(), ha::KEYRING_ACCOUNT, t.trim())
                 .map_err(|e| format!("Couldn't save the Home Assistant token: {e}"))
         }
-        _ => grokhub_agent::keyring_blob::delete(&backend(), ha::KEYRING_ACCOUNT)
+        _ => nyx_agent::keyring_blob::delete(&backend(), ha::KEYRING_ACCOUNT)
             .map_err(|e| format!("Couldn't remove the Home Assistant token: {e}")),
     }
 }
 
 pub fn load_settings(config_dir: &Path) -> ha::HomeAssistantSettings {
-    grokhub_core::app_json::read(config_dir)
+    nyx_core::app_json::read(config_dir)
         .ok()
         .and_then(|m| m.get(ha::SETTINGS_KEY).cloned())
         .and_then(|v| serde_json::from_value(v).ok())
@@ -89,12 +89,12 @@ pub fn load_settings(config_dir: &Path) -> ha::HomeAssistantSettings {
 
 fn save_settings(config_dir: &Path, settings: &ha::HomeAssistantSettings) -> Result<(), String> {
     if settings.is_default() {
-        grokhub_core::app_json::edit(config_dir, |map| {
+        nyx_core::app_json::edit(config_dir, |map| {
             map.remove(ha::SETTINGS_KEY);
         })
     } else {
         let value = serde_json::to_value(settings).map_err(|e| e.to_string())?;
-        grokhub_core::app_json::patch(config_dir, &[(ha::SETTINGS_KEY, value)])
+        nyx_core::app_json::patch(config_dir, &[(ha::SETTINGS_KEY, value)])
     }
 }
 
@@ -166,7 +166,7 @@ impl Host {
     fn credentials(&self) -> Result<(ha::HomeAssistantSettings, String), String> {
         let settings = load_settings(&self.config);
         if !settings.enabled {
-            return Err(grokhub_agent::HOME_ASSISTANT_OFF.into());
+            return Err(nyx_agent::HOME_ASSISTANT_OFF.into());
         }
         if !settings.ready_for_tools() {
             return Err(
@@ -214,11 +214,11 @@ pub fn refresh_host(config_dir: &Path) {
     let settings = load_settings(config_dir);
     let has_token = load_token().is_some();
     if settings.ready_for_tools() && has_token {
-        grokhub_agent::set_home_assistant_host(Arc::new(Host {
+        nyx_agent::set_home_assistant_host(Arc::new(Host {
             config: config_dir.to_path_buf(),
         }));
     } else {
-        grokhub_agent::clear_home_assistant_host();
+        nyx_agent::clear_home_assistant_host();
     }
 }
 

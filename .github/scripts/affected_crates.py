@@ -31,7 +31,7 @@ IGNORED_PREFIXES = ("docs/", "screenshots/", "research/", "ui/", "changelog.d/")
 # Packages with tests that read other packages' files from disk. Tested by
 # test_affected_crates.py against the real tree: a package outside this list
 # whose Rust code reaches above its own directory fails that test.
-SCANNERS = ("grokhub-core", "grokhub-agent", "xtask")
+SCANNERS = ("nyx-core", "nyx-agent", "xtask")
 
 
 def packages(metadata):

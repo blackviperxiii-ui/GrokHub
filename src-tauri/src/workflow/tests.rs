@@ -1,9 +1,9 @@
 use std::path::PathBuf;
 
-use grokhub_agent::harness::APPROVAL_TTL;
-use grokhub_core::test_support::shell::fail_with;
-use grokhub_core::workflow::{GateKind, Verdict};
-use grokhub_core::{BoardStatus, StepStatus};
+use nyx_agent::harness::APPROVAL_TTL;
+use nyx_core::test_support::shell::fail_with;
+use nyx_core::workflow::{GateKind, Verdict};
+use nyx_core::{BoardStatus, StepStatus};
 
 use super::*;
 
@@ -13,7 +13,7 @@ fn temp_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "loadout-shell-workflow-{name}-{}-{}",
         std::process::id(),
-        grokhub_core::now_ms()
+        nyx_core::now_ms()
     ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("temp dir");
@@ -181,7 +181,7 @@ fn advance_restarts_a_blocked_workflow() {
         blocked.body.as_deref(),
         Some("I hit a wall here. Test is blocked: exit 1. It needs you. ⛔")
     );
-    assert!(grokhub_core::update_feed::card_needs_you(blocked));
+    assert!(nyx_core::update_feed::card_needs_you(blocked));
     let p = advance(&dir, &id, at).unwrap();
     assert_eq!(
         (p.steps[2].status, p.steps[2].attempts),

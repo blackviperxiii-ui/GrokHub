@@ -76,7 +76,7 @@ The `changes` job looks up the cache key `ci-nightly-green-<beta sha>`. If the k
 
 ## Live eval (offline by default)
 
-`cargo run -p grokhub-agent --example eval -- --live` is opt-in. It needs
+`cargo run -p nyx-agent --example eval -- --live` is opt-in. It needs
 `GROKHUB_EVAL_API_KEY` and `--budget-usd` with `0 < amount <= 0.20`, and every
 model call is held under that dollar/token cap. Default PR CI, the merge
 queue, and push builds never pass `--live` or set that key: they stay on the

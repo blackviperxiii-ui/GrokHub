@@ -2,8 +2,8 @@ use super::*;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
-use grokhub_agent::{ClientError, ModelClient, ResponsesRequest, StreamEvent, TurnOutput};
-use grokhub_core::scheduler_lease::{write_lease, SchedulerLease};
+use nyx_agent::{ClientError, ModelClient, ResponsesRequest, StreamEvent, TurnOutput};
+use nyx_core::scheduler_lease::{write_lease, SchedulerLease};
 use serde_json::json;
 
 const MIN: u64 = 60_000;
@@ -13,17 +13,17 @@ fn temp(tag: &str) -> PathBuf {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     // Grants are sealed with the learned-tier key: a test keyring.
-    grokhub_agent::harness::use_key_store_for(
+    nyx_agent::harness::use_key_store_for(
         &dir,
-        std::sync::Arc::new(grokhub_agent::harness::MemoryKeyStore::new()),
+        std::sync::Arc::new(nyx_agent::harness::MemoryKeyStore::new()),
     );
     dir
 }
 
 fn save(config: &Path, v: Value) {
-    let dir = grokhub_core::routine::routines_dir(config).join(v["name"].as_str().unwrap());
+    let dir = nyx_core::routine::routines_dir(config).join(v["name"].as_str().unwrap());
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join(grokhub_core::routine::FILE), v.to_string()).unwrap();
+    std::fs::write(dir.join(nyx_core::routine::FILE), v.to_string()).unwrap();
 }
 
 fn no_route() -> Result<Route, String> {
@@ -116,7 +116,7 @@ fn a_due_timer_runs_with_no_model_and_reports_as_a_routine() {
     );
     // A run that went as planned asked the model nothing.
     assert_eq!(client.asked.lock().unwrap().len(), 0);
-    let s = grokhub_agent::routine_log::stats(&config);
+    let s = nyx_agent::routine_log::stats(&config);
     assert_eq!((s["notes"].runs, s["notes"].model_calls), (1, 0));
     let last = s["notes"].last.as_ref().unwrap();
     assert_eq!((last.why.as_str(), last.ok), ("timer", true));
@@ -194,7 +194,7 @@ fn an_allowed_routine_writes_and_an_edit_stops_it_again() {
         routine_triggers::for_webhook(&config, "w").unwrap().1
     };
     let r = write("one");
-    grokhub_agent::routine_consent::grant(&config, &r, 1).unwrap();
+    nyx_agent::routine_consent::grant(&config, &r, 1).unwrap();
     let route = route_in(scripted(&[]), &config);
     let fired = webhook(&config, "w", &json!({}), &route).unwrap();
     assert_eq!(fired.result.stop, FINISHED, "{}", fired.result.error);
