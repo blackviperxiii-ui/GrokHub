@@ -497,10 +497,16 @@ describe("Code tab", () => {
     expect(chat).toHaveTextContent(/session shell-new-\d+/);
   });
 
-  it("shows a load error", async () => {
-    api.codeRepo.mockRejectedValue("git isn't installed or couldn't start");
+  it("shows a load error and a Try again button that recovers", async () => {
+    api.codeRepo.mockRejectedValueOnce("git isn't installed or couldn't start").mockResolvedValueOnce(repo({ files: [] }));
     render(<Code shown onOpenSettings={() => {}} />);
-    expect(await screen.findByRole("status")).toHaveTextContent("git isn't installed");
+    const status = await screen.findByRole("status");
+    expect(status).toHaveTextContent("git isn't installed");
+    expect(status).toHaveClass("status--error");
+
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByText(/No changes since the last commit/)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Try again" })).not.toBeInTheDocument();
   });
 
   const BUILTINS: CodeBuiltin[] = [

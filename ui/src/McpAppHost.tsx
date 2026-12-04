@@ -1,7 +1,7 @@
 /** In-chat host for an MCP App (`text/html;profile=mcp-app`). The HTML runs
  * in a sandboxed iframe and talks to this page over postMessage JSON-RPC:
  * ui/initialize, tool-input / tool-result, tools/call, ui/open-link. */
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { mcpAppCallTool, mcpAppFrameUrl, mcpAppInitialize } from "./api";
 import { PRODUCT_NAME } from "./brand";
 import { openExternal, externalUrlOk } from "./external";
@@ -207,6 +207,10 @@ export function McpAppHost({ id, app }: { id: string; app: McpAppPayload }) {
     }
   }
 
+  const onRpcRequest = useEffectEvent((msg: Extract<JsonRpc, { method: string }>) => {
+    void handleRequest(msg);
+  });
+
   useEffect(() => {
     function onMessage(ev: MessageEvent) {
       const win = frame.current?.contentWindow;
@@ -216,12 +220,12 @@ export function McpAppHost({ id, app }: { id: string; app: McpAppPayload }) {
       const msg = ev.data as JsonRpc;
       if (msg.jsonrpc !== "2.0") return;
       if ("method" in msg && typeof msg.method === "string" && msg.method) {
-        void handleRequest(msg);
+        onRpcRequest(msg);
       }
     }
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
-  });
+  }, []);
 
   return (
     <div

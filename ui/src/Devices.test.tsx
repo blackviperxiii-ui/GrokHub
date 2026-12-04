@@ -432,4 +432,16 @@ describe("Devices", () => {
     expect(api.joinHub).toHaveBeenCalledWith("http://192.168.1.20:18766", "123456");
     expect(await screen.findByRole("button", { name: "Leave" })).toBeInTheDocument();
   });
+
+  it("shows Couldn't load and Try again on initial getDevices failure and recovers on click", async () => {
+    api.getDevices.mockRejectedValueOnce("Cannot reach devices").mockResolvedValueOnce(ON);
+    api.getShare.mockResolvedValue(SHARE_OFF_VIEW);
+    render(<Devices onOpenWebAccess={() => {}} />);
+    expect(await screen.findByRole("status")).toHaveTextContent("Cannot reach devices");
+    expect(screen.getByLabelText("Web access")).toHaveTextContent("Couldn't load");
+
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByLabelText("Web access")).toHaveTextContent("On");
+    expect(screen.queryByRole("button", { name: "Try again" })).not.toBeInTheDocument();
+  });
 });

@@ -423,7 +423,6 @@
 
 .workboard.page-shell .work-head {
   gap: var(--space-8);
-  width: 100%;
   border-radius: var(--radius-xs);
 }
 

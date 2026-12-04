@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useEffectEvent, useRef, useState } from "react";
 import {
   getFeedPrompt,
   getPulse,
@@ -26,7 +26,7 @@ import { SavedPage } from "./SavedPage";
 import { FixWindow } from "./PulseFix";
 import { LiveWindow } from "./PulseLive";
 import { PageShell } from "./LayoutPrimitives";
-import { StatusLine, useNote } from "./ui";
+import { StatusLine, useModalFocus, useNote } from "./ui";
 import "./Workboard.css";
 
 export const FEED_EMPTY = "No posts yet. Tell me what your feed should cover with Edit feed instructions.";
@@ -61,6 +61,22 @@ function Instructions({ onClose, onSaved }: { onClose: () => void; onSaved: () =
   const [text, setText] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const box = useRef<HTMLDivElement>(null);
+  const cancel = useRef<HTMLButtonElement>(null);
+  useModalFocus(box);
+  const closeOnEscape = useEffectEvent(onClose);
+
+  useEffect(() => {
+    cancel.current?.focus();
+  }, []);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") closeOnEscape();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
 
   // Runs each time Pulse shows; text typed here and not saved stays.
   useEffect(() => {
@@ -84,7 +100,13 @@ function Instructions({ onClose, onSaved }: { onClose: () => void; onSaved: () =
   }
 
   return (
-    <div className="card feed-instructions" role="dialog" aria-label="Edit feed instructions">
+    <div
+      ref={box}
+      className="card feed-instructions"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Edit feed instructions"
+    >
       <label htmlFor="feed-prompt">{PROMPT_LABEL}</label>
       <textarea
         id="feed-prompt"
@@ -99,7 +121,7 @@ function Instructions({ onClose, onSaved }: { onClose: () => void; onSaved: () =
         </p>
       )}
       <div className="card-buttons">
-        <button type="button" className="quiet" onClick={onClose}>
+        <button ref={cancel} type="button" className="quiet" onClick={onClose}>
           Cancel
         </button>
         <button type="button" className="wb-primary-btn" disabled={saving || text === null} onClick={() => void save()}>
@@ -210,6 +232,7 @@ export function Pulse({
   const acting = useRef(false);
   /** The first look failed and no page has loaded since. */
   const [loadFailed, setLoadFailed] = useState(false);
+  const [retrying, setRetrying] = useState(false);
   const [retries, setRetries] = useState(0);
   const failedLoad = useRef(false);
 
@@ -225,6 +248,26 @@ export function Pulse({
     },
     [clear],
   );
+
+  const retryLoad = useCallback(() => {
+    setRetrying(true);
+    clear();
+    getPulse()
+      .then(
+        (next) => {
+          if (!closed.current) landed(next);
+        },
+        (err) => {
+          if (closed.current) return;
+          fail(err);
+          failedLoad.current = true;
+          setLoadFailed(true);
+        },
+      )
+      .finally(() => {
+        if (!closed.current) setRetrying(false);
+      });
+  }, [clear, fail, landed]);
 
   useEffect(() => {
     closed.current = false;
@@ -474,9 +517,16 @@ export function Pulse({
         />
       )}
       <StatusLine note={note} />
+      {loadFailed && page === null && (
+        <div className="card-buttons">
+          <button type="button" disabled={retrying} onClick={retryLoad}>
+            {retrying ? "Retrying…" : "Try again"}
+          </button>
+        </div>
+      )}
       {tab === "saved" && <SavedPage onError={fail} />}
       {tab === "feed" && (
-        <ul className="rows feed" aria-busy={page === null} ref={feedList}>
+        <ul className="rows feed" aria-busy={page === null && !loadFailed} ref={feedList}>
           {page === null && (!note || loadFailed) && <SkeletonRows />}
           {page?.feed.slice(0, shown).map((post, i) => (
             <Fragment key={post.id}>
