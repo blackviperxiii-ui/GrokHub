@@ -416,7 +416,7 @@ pub fn call_model(
                     || rule == "code:local_only:heavy_stand_in"
             });
             local_live::note_under_bar(&call.conversation_id, under_bar);
-            local::serve(&call.class, &text, cancel)
+            local::serve_model(&call.class, Some(&sent.model), &text, cancel)
         } else if on_provider {
             let span_id = format!("{session_key}:{now}:{attempt}");
             providers::call_model(
@@ -1668,11 +1668,23 @@ impl Router {
             .map(String::as_str)
             .filter(|id| !input.user_bench.matches_model(id))
             .filter(|id| {
-                !local::is_local(id)
-                    || local::admits(&input.local, id, input.class, input.ctx_tokens)
-                    || ((warm_chat || input.adult)
-                        && local::admits(&warm_gate, id, input.class, input.ctx_tokens))
-                    || (coding_first && local::admits_coding(&warm_gate, id, input.ctx_tokens))
+                if local::is_local(id) {
+                    local::admits(&input.local, id, input.class, input.ctx_tokens)
+                        || ((warm_chat || input.adult)
+                            && local::admits(&warm_gate, id, input.class, input.ctx_tokens))
+                        || (coding_first && local::admits_coding(&warm_gate, id, input.ctx_tokens))
+                } else if local::is_local_model(reg, id) {
+                    local::eligible(&input.local, input.class, input.ctx_tokens)
+                        || ((warm_chat || input.adult)
+                            && local::eligible(&warm_gate, input.class, input.ctx_tokens))
+                        || (coding_first
+                            && local::is_coding_local_id(id)
+                            && warm_gate.enabled
+                            && !warm_gate.hard_tool
+                            && input.ctx_tokens <= local::ctx_cap())
+                } else {
+                    true
+                }
             })
             .filter(|id| policy::fits(reg, profiles, id, fit_for(id), &input.spend, now_ms))
             .collect();
@@ -1732,13 +1744,13 @@ impl Router {
                     .iter()
                     .copied()
                     .filter(|id| {
-                        local::is_local(id)
+                        local::is_local_model(reg, id)
                             || (reg.get(id).and_then(|r| r.meta.card.tier.as_deref()) == Some(tier)
                                 && in_auto_pool(reg, id)
                                 && auto_ok(reg, profiles, input.lane(), id))
                     })
                     .collect();
-                if kept.iter().all(|id| local::is_local(id)) {
+                if kept.iter().all(|id| local::is_local_model(reg, id)) {
                     rules.push(AGENT_TIER_MISSING_RULE.into());
                     ids
                 } else {

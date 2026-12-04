@@ -1045,6 +1045,23 @@ pub fn tier_meta(id: &str) -> ModelMeta {
     }
 }
 
+pub fn catalog_model_meta(m: &nyx_core::local_setup::LocalModel) -> ModelMeta {
+    let c = caps();
+    ModelMeta {
+        id: m.id.into(),
+        context_length: Some(u64::from(m.ctx_default).max(c.context).max(LOCAL_CTX_CAP)),
+        efforts: Some(Vec::new()),
+        tool_calling: Some(true),
+        prices: Prices {
+            prompt: Some(0),
+            cached: Some(0),
+            completion: Some(0),
+            ..Prices::default()
+        },
+        ..ModelMeta::default()
+    }
+}
+
 impl CatalogSource for LocalSource {
     fn kind(&self) -> SourceKind {
         SourceKind::Local
@@ -1054,10 +1071,19 @@ impl CatalogSource for LocalSource {
         if !available() {
             return Err("the local model is off".into());
         }
-        Ok(Listing::new(
-            SourceKind::Local,
-            TIERS.iter().map(|t| tier_meta(t)).collect(),
-        ))
+        let mut models: Vec<ModelMeta> = TIERS.iter().map(|t| tier_meta(t)).collect();
+        let allow_disk = !cfg!(test)
+            || crate::perm::config_pinned()
+            || nyx_core::paths::env_config_dir().is_some()
+            || test_runtime().is_none();
+        if allow_disk && let Some(dir) = config_dir() {
+            for (m, _) in super::local_sidecar::on_disk(&dir) {
+                if !models.iter().any(|existing| existing.id == m.id) {
+                    models.push(catalog_model_meta(m));
+                }
+            }
+        }
+        Ok(Listing::new(SourceKind::Local, models))
     }
 }
 
@@ -1150,13 +1176,20 @@ pub trait LocalRuntime: Send + Sync {
 
 /// The installed runtime: test fake, else HTTP client to a loopback sidecar.
 pub fn runtime() -> Option<Arc<dyn LocalRuntime>> {
+    runtime_for(None, false)
+}
+
+fn runtime_for(
+    requested_model: Option<&str>,
+    allow_loaded_reuse: bool,
+) -> Option<Arc<dyn LocalRuntime>> {
     if !available() {
         return None;
     }
     if let Some(rt) = test_runtime() {
         return Some(rt);
     }
-    let busy = ensure_production_runtime()?;
+    let busy = ensure_production_runtime_for(requested_model, allow_loaded_reuse)?;
     super::local_http::from_global_sidecar(busy)
 }
 
@@ -1182,21 +1215,30 @@ pub fn warm_runtime() -> Option<Arc<dyn LocalRuntime>> {
 /// on-device server, or switch the model file it is serving. A server already
 /// serving that file stays up between turns and the note stays quiet. Idle
 /// unload still uses the timeout from Settings.
+#[cfg(test)]
 pub(crate) fn needs_loading_note() -> bool {
+    needs_loading_note_for(None)
+}
+
+pub(crate) fn needs_loading_note_for(requested_model: Option<&str>) -> bool {
     if let Some(rt) = test_runtime() {
         return !rt.warmed();
     }
     let Some(dir) = config_dir() else {
         return true;
     };
-    super::local_sidecar::will_start_or_switch(&dir)
+    super::local_sidecar::will_start_or_switch_for(&dir, requested_model)
 }
 
 /// Start the sidecar if needed; the guard marks this caller's request in
 /// flight for as long as it holds the runtime.
-fn ensure_production_runtime() -> Option<super::local_sidecar::Busy> {
+fn ensure_production_runtime_for(
+    requested_model: Option<&str>,
+    allow_loaded_reuse: bool,
+) -> Option<super::local_sidecar::Busy> {
     let dir = config_dir()?;
-    match super::local_sidecar::acquire_for_request(&dir) {
+    match super::local_sidecar::acquire_for_request_model(&dir, requested_model, allow_loaded_reuse)
+    {
         Ok(busy) => {
             set_bootstrap_error(None);
             Some(busy)
@@ -1291,7 +1333,17 @@ const CLASS_LABELS: &[&str] = &["routine", "needs_attention", "sensitive"];
 /// Answer one local call on the device. No network, no egress line. A heavy
 /// background step first waits (up to [`HEAVY_WAIT`]) for RampUp; Stop ends the wait.
 pub fn serve(class: &str, text: &str, cancel: &CancelToken) -> Result<TurnOutput, ClientError> {
-    serve_within(class, text, HEAVY_WAIT, cancel)
+    serve_within_model(class, None, text, HEAVY_WAIT, cancel)
+}
+
+/// [`serve`] honoring an explicit routed model pick when one was selected.
+pub(crate) fn serve_model(
+    class: &str,
+    model: Option<&str>,
+    text: &str,
+    cancel: &CancelToken,
+) -> Result<TurnOutput, ClientError> {
+    serve_within_model(class, model, text, HEAVY_WAIT, cancel)
 }
 
 /// The task kind a device turn picks its model for. A typed chat turn
@@ -1405,17 +1457,27 @@ pub(super) fn serve_request_noting(
             Some(_) => {}
         }
     }
-    // After the turn's model choice is set, so a switch is the same one the
-    // load is about to make. The note is sent before that load waits.
-    if needs_loading_note() {
+    // Arm surface guards BEFORE checking needs_loading_note_for so the
+    // loading note and runtime acquisition observe the exact same swap plan.
+    let code_local_only = crate::code_panel::call_code_local_only(&req.conversation_id, "");
+    let is_code_turn = crate::code_guard::is_set(&req.conversation_id) || code_local_only;
+    let loaded_matches_req = super::local_sidecar::loaded()
+        .is_some_and(|l| super::local_sidecar::model_matches_id(&l.model, &req.model));
+    let local_only_reuse = loaded_matches_req
+        || ((super::connectivity::state().prefer_local() || nyx_core::offline::enabled())
+            && super::local_sidecar::loaded().is_some()
+            && TIERS.contains(&req.model.trim()));
+    let _non_coding =
+        super::local_swap::NonCodingOnlyGuard::arm(!is_code_turn && !local_only_reuse);
+    let _coding_only =
+        super::local_swap::CodingOnlyGuard::arm(code_local_only && !local_only_reuse);
+    // After the turn's model choice and surface guards are set, so a switch is
+    // the same one the load is about to make. The note is sent before that
+    // load waits.
+    if needs_loading_note_for(Some(&req.model)) {
         on_load();
     }
-    let is_code_turn = crate::code_guard::is_set(&req.conversation_id)
-        || crate::code_panel::call_code_local_only(&req.conversation_id, "");
-    let local_only_reuse = super::connectivity::state().prefer_local()
-        && super::local_sidecar::loaded().is_some();
-    let _non_coding = super::local_swap::NonCodingOnlyGuard::arm(!is_code_turn && !local_only_reuse);
-    let Some(rt) = runtime() else {
+    let Some(rt) = runtime_for(Some(&req.model), local_only_reuse) else {
         return Err(ClientError::Protocol(no_runtime_msg()));
     };
     if is_code_turn {
@@ -1538,18 +1600,30 @@ fn note_task_reply(kind: Option<TaskKind>, out: &Result<TurnOutput, String>, can
     super::local_task::note_reply(&crate::perm::app_config_dir(), &model, kind, ok);
 }
 
+#[cfg(test)]
 pub(crate) fn serve_within(
     class: &str,
     text: &str,
     heavy_wait: std::time::Duration,
     cancel: &CancelToken,
 ) -> Result<TurnOutput, ClientError> {
-    serve_within_at(class, text, None, heavy_wait, cancel)
+    serve_within_model(class, None, text, heavy_wait, cancel)
+}
+
+fn serve_within_model(
+    class: &str,
+    requested_model: Option<&str>,
+    text: &str,
+    heavy_wait: std::time::Duration,
+    cancel: &CancelToken,
+) -> Result<TurnOutput, ClientError> {
+    serve_within_at(class, requested_model, text, None, heavy_wait, cancel)
 }
 
 /// [`serve_within`] with the turn's reasoning effort, which only chat uses.
 fn serve_within_at(
     class: &str,
+    requested_model: Option<&str>,
     text: &str,
     effort: Option<&str>,
     heavy_wait: std::time::Duration,
@@ -1568,7 +1642,7 @@ fn serve_within_at(
             Some(_) => {}
         }
     }
-    let Some(rt) = runtime() else {
+    let Some(rt) = runtime_for(requested_model, false) else {
         return Err(ClientError::Protocol(no_runtime_msg()));
     };
     let class = class_row(class).map(|r| r.class).unwrap_or(class);
@@ -1807,5 +1881,31 @@ mod w3_tests {
         };
         let err = serve_request("chat:default", &req, &cancel).unwrap_err();
         assert!(matches!(err, ClientError::Cancelled), "{err:?}");
+    }
+
+    #[test]
+    fn needs_loading_note_reflects_test_runtime_warm_state() {
+        struct WarmRt(bool);
+        impl LocalRuntime for WarmRt {
+            fn classify(&self, _: &str, labels: &[&str]) -> Result<Value, String> {
+                Ok(serde_json::json!({"label": labels[0], "score": 0.9}))
+            }
+            fn summarize(&self, _: &str, _: u32) -> Result<Value, String> {
+                Ok(serde_json::json!({"summary": "ok"}))
+            }
+            fn difficulty(&self, _: &str) -> Result<Value, String> {
+                Ok(serde_json::json!({"d": 0.2}))
+            }
+            fn warmed(&self) -> bool {
+                self.0
+            }
+        }
+        let _cold = ForceOn::with(Some(Arc::new(WarmRt(false))));
+        assert!(needs_loading_note());
+        assert!(needs_loading_note_for(Some("local:small")));
+        drop(_cold);
+        let _warm = ForceOn::with(Some(Arc::new(WarmRt(true))));
+        assert!(!needs_loading_note());
+        assert!(!needs_loading_note_for(Some("local:small")));
     }
 }

@@ -51,6 +51,7 @@ fn now<'a>(home: &'a Path, on_disk: &'a [(&'static LocalModel, PathBuf)]) -> Now
         dynamic: true,
         marks: &NO_MARKS,
         chat: None,
+        explicit_pick: false,
     }
 }
 
@@ -1889,4 +1890,211 @@ fn an_18_plus_turn_leaves_a_plain_hermes_pick_for_the_abliterated_model_on_disk(
     // plain notice answers instead (`adult::no_local_notice`).
     assert!(!uncensored_ready(&hermes, &[]));
     assert!(uncensored_ready(&file(BIG), &[]));
+}
+
+#[test]
+fn coding_only_and_non_coding_only_override_kept_loaded_and_respect_hardware_and_safety_gates() {
+    const CODING_BIG: &str = "qwen3-coder-30b-a3b-heretic-q4_k_m";
+    const CODING_SMALL: &str = "openai-gpt-oss-20b-heretic-mxfp4_moe";
+    let coding_big = file(CODING_BIG);
+    let coding_small = file(CODING_SMALL);
+    let chat_big = file(BIG);
+    let chat_small = file(SMALL);
+    let on_disk = vec![
+        (m(CODING_BIG), coding_big.clone()),
+        (m(CODING_SMALL), coding_small.clone()),
+        (m(BIG), chat_big.clone()),
+        (m(SMALL), chat_small.clone()),
+    ];
+
+    // 1. non_coding_only() with coding home + kept_loaded: must NEVER leak coding home.
+    {
+        let _g = NonCodingOnlyGuard::arm(true);
+        let kept_coding_home = Now {
+            kept_loaded: true,
+            ..now(&coding_big, &on_disk)
+        };
+        assert_eq!(
+            plan(kept_coding_home),
+            Plan::Load {
+                model: chat_big.clone(),
+                stand_in: Some(StandIn::BestFor(TaskKind::Chat)),
+            }
+        );
+
+        // Non-coding home stays untouched under non_coding_only().
+        assert_eq!(
+            plan(Now {
+                kept_loaded: true,
+                ..now(&chat_big, &on_disk)
+            }),
+            Plan::Load {
+                model: chat_big.clone(),
+                stand_in: None,
+            }
+        );
+
+        // Hardware/safety gates still apply when replacing coding home:
+        // (a) low_battery picks smallest non-coding model.
+        assert_eq!(
+            plan(Now {
+                low_battery: true,
+                ..now(&coding_big, &on_disk)
+            }),
+            Plan::Load {
+                model: chat_small.clone(),
+                stand_in: Some(StandIn::LowBattery),
+            }
+        );
+        // (b) gaming picks gaming-safe non-coding model.
+        assert_eq!(
+            plan(Now {
+                scale: Scale {
+                    gaming: true,
+                    ..Scale::default()
+                },
+                ..now(&coding_big, &on_disk)
+            }),
+            Plan::Load {
+                model: chat_small.clone(),
+                stand_in: Some(StandIn::Gaming),
+            }
+        );
+        // (c) tight room + refused skip oversized / refused non-coding candidates.
+        let tight_room = Room {
+            free_vram_mb: Some(m(SMALL).run_mb + 256),
+            free_ram_mb: 1_000,
+            ..Room::default()
+        };
+        assert_eq!(
+            plan(Now {
+                scale: Scale {
+                    room: Some(tight_room),
+                    ..Scale::default()
+                },
+                ..now(&coding_big, &on_disk)
+            }),
+            Plan::Load {
+                model: chat_small.clone(),
+                stand_in: Some(StandIn::BestFor(TaskKind::Chat)),
+            }
+        );
+        let refused_big = [chat_big.clone()];
+        assert_eq!(
+            plan(Now {
+                refused: &refused_big,
+                ..now(&coding_big, &on_disk)
+            }),
+            Plan::Load {
+                model: chat_small.clone(),
+                stand_in: Some(StandIn::BestFor(TaskKind::Chat)),
+            }
+        );
+
+        // (d) Forbidden running model swaps immediately even inside SWAP_COOLDOWN_SECS.
+        assert_eq!(
+            plan(Now {
+                loaded: Some((&coding_big, Some(StandIn::OutOfMemory))),
+                secs_since_swap: 5,
+                ..now(&chat_big, &on_disk)
+            }),
+            Plan::Load {
+                model: chat_big.clone(),
+                stand_in: None,
+            }
+        );
+
+        // (e) No non-coding model on disk -> Tight (sidecar refuses loading coding_big).
+        let coding_only_disk = vec![(m(CODING_BIG), coding_big.clone())];
+        assert_eq!(
+            plan(Now {
+                kept_loaded: true,
+                ..now(&coding_big, &coding_only_disk)
+            }),
+            Plan::Load {
+                model: coding_big.clone(),
+                stand_in: Some(StandIn::Tight),
+            }
+        );
+    }
+
+    // 2. coding_only() with non-coding home + kept_loaded: must NEVER leak non-coding home.
+    {
+        let _g = CodingOnlyGuard::arm(true);
+        assert_eq!(
+            plan(Now {
+                kept_loaded: true,
+                ..now(&chat_big, &on_disk)
+            }),
+            Plan::Load {
+                model: coding_big.clone(),
+                stand_in: Some(StandIn::BestFor(TaskKind::Code)),
+            }
+        );
+        let refused_big = [coding_big.clone()];
+        assert_eq!(
+            plan(Now {
+                refused: &refused_big,
+                ..now(&chat_big, &on_disk)
+            }),
+            Plan::Load {
+                model: coding_small.clone(),
+                stand_in: Some(StandIn::BestFor(TaskKind::Code)),
+            }
+        );
+        assert_eq!(
+            plan(Now {
+                low_battery: true,
+                ..now(&chat_big, &on_disk)
+            }),
+            Plan::Load {
+                model: coding_small.clone(),
+                stand_in: Some(StandIn::LowBattery),
+            }
+        );
+    }
+}
+
+#[test]
+fn explicit_ladder_pick_hot_swaps_past_cooldown_and_guards_are_thread_local() {
+    let disk = disk();
+    let big = file(BIG);
+    let small = file(SMALL);
+
+    // Explicit ladder pick swaps Light -> Standard and Standard -> Light immediately
+    // even inside SWAP_COOLDOWN_SECS and without waiting for Plan::Later.
+    assert_eq!(
+        plan(Now {
+            loaded: Some((&small, None)),
+            secs_since_swap: 5,
+            explicit_pick: true,
+            ..now(&big, &disk)
+        }),
+        Plan::Load {
+            model: big.clone(),
+            stand_in: None,
+        }
+    );
+    assert_eq!(
+        plan(Now {
+            loaded: Some((&big, None)),
+            secs_since_swap: 5,
+            explicit_pick: true,
+            ..now(&small, &disk)
+        }),
+        Plan::Load {
+            model: small.clone(),
+            stand_in: None,
+        }
+    );
+
+    // Thread-local isolation: guards armed on this thread must not leak to another thread.
+    let _c = CodingOnlyGuard::arm(true);
+    let _nc = NonCodingOnlyGuard::arm(true);
+    assert!(coding_only());
+    assert!(non_coding_only());
+    let seen_on_worker = std::thread::spawn(|| (coding_only(), non_coding_only()))
+        .join()
+        .unwrap();
+    assert_eq!(seen_on_worker, (false, false));
 }

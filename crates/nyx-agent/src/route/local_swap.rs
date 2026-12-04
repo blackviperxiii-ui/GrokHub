@@ -56,19 +56,41 @@ impl RefLatch {
     }
 }
 
+// When set (Code tab local-only), only `use_case = coding` models may run
+// or stand in — never Hermes / general chat. Thread-local so concurrent
+// requests and governor background ticks never cross-contaminate.
+thread_local! {
+    static CODING_ONLY: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static NON_CODING_ONLY: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn latch_set(slot: &'static std::thread::LocalKey<std::cell::Cell<usize>>, on: bool) {
+    slot.with(|c| {
+        if on {
+            c.set(c.get().max(1));
+        } else {
+            c.set(0);
+        }
+    });
+}
+
+fn latch_get(slot: &'static std::thread::LocalKey<std::cell::Cell<usize>>) -> bool {
+    slot.with(|c| c.get() > 0)
+}
+
+fn latch_arm(slot: &'static std::thread::LocalKey<std::cell::Cell<usize>>) {
+    slot.with(|c| c.set(c.get().saturating_add(1)));
+}
+
+fn latch_release(slot: &'static std::thread::LocalKey<std::cell::Cell<usize>>) {
+    slot.with(|c| c.set(c.get().saturating_sub(1)));
+}
+
 /// When set, a `needs: deep-tools` heavy skill is running without a
 /// same-capability sibling on disk; swap down on capacity (`StandIn::Tight`)
 /// and fail-closed on OOM (`StandIn::OutOfMemory`) are refused so the task
 /// routes cleanly instead of running a weaker model.
 static HEAVY_NO_DOWNGRADE: RefLatch = RefLatch::new();
-
-/// When set (Code tab local-only), only `use_case = coding` models may run
-/// or stand in — never Hermes / general chat.
-static CODING_ONLY: RefLatch = RefLatch::new();
-
-/// When set (normal Chat loading a local model), coding-tagged models are
-/// excluded so Chat stays on light / standard non-coding local tiers only.
-static NON_CODING_ONLY: RefLatch = RefLatch::new();
 
 /// Pin or clear the heavy-skill no-silent-downgrade latch for this process.
 pub fn set_heavy_no_downgrade(on: bool) {
@@ -100,14 +122,14 @@ impl Drop for HeavyNoDowngradeGuard {
     }
 }
 
-/// Pin or clear the Code-tab coding-only latch for this process.
+/// Pin or clear the Code-tab coding-only latch for this thread.
 pub fn set_coding_only(on: bool) {
-    CODING_ONLY.set(on);
+    latch_set(&CODING_ONLY, on);
 }
 
 /// True while Code local-only must stay on coding-tagged models.
 pub fn coding_only() -> bool {
-    CODING_ONLY.get()
+    latch_get(&CODING_ONLY)
 }
 
 /// Clears this guard's hold on [`coding_only`] when dropped.
@@ -116,7 +138,7 @@ pub struct CodingOnlyGuard(bool);
 impl CodingOnlyGuard {
     pub fn arm(on: bool) -> Self {
         if on {
-            CODING_ONLY.arm();
+            latch_arm(&CODING_ONLY);
         }
         Self(on)
     }
@@ -125,19 +147,19 @@ impl CodingOnlyGuard {
 impl Drop for CodingOnlyGuard {
     fn drop(&mut self) {
         if self.0 {
-            CODING_ONLY.release();
+            latch_release(&CODING_ONLY);
         }
     }
 }
 
-/// Pin or clear the Chat non-coding-only latch for this process.
+/// Pin or clear the Chat non-coding-only latch for this thread.
 pub fn set_non_coding_only(on: bool) {
-    NON_CODING_ONLY.set(on);
+    latch_set(&NON_CODING_ONLY, on);
 }
 
 /// True while normal Chat must stay on non-coding local models only.
 pub fn non_coding_only() -> bool {
-    NON_CODING_ONLY.get()
+    latch_get(&NON_CODING_ONLY)
 }
 
 /// Clears this guard's hold on [`non_coding_only`] when dropped.
@@ -146,7 +168,7 @@ pub struct NonCodingOnlyGuard(bool);
 impl NonCodingOnlyGuard {
     pub fn arm(on: bool) -> Self {
         if on {
-            NON_CODING_ONLY.arm();
+            latch_arm(&NON_CODING_ONLY);
         }
         Self(on)
     }
@@ -155,13 +177,17 @@ impl NonCodingOnlyGuard {
 impl Drop for NonCodingOnlyGuard {
     fn drop(&mut self) {
         if self.0 {
-            NON_CODING_ONLY.release();
+            latch_release(&NON_CODING_ONLY);
         }
     }
 }
 
-/// True when this catalog row may run under the given `only_coding` flag
-/// (and the process-wide `NON_CODING_ONLY` latch when `only_coding` is false).
+/// True when `m` is permitted under `only_coding` (or under `non_coding_only()`
+/// when `only_coding` is false).
+///
+/// Note the semantics: when `non_coding_only()` is active and `only_coding` is
+/// `false`, this returns `true` for non-coding models (`!is_coding`) and
+/// `false` for coding models.
 pub(super) fn coding_ok_for(m: &LocalModel, only_coding: bool) -> bool {
     let is_coding = local_setup::use_case(m.id) == local_setup::UseCase::Coding;
     if only_coding {
@@ -173,9 +199,24 @@ pub(super) fn coding_ok_for(m: &LocalModel, only_coding: bool) -> bool {
     }
 }
 
-/// True when this catalog row may run under the current coding-only latch.
+/// True when this catalog row is permitted under the active surface latch.
 fn coding_ok(m: &LocalModel) -> bool {
     coding_ok_for(m, coding_only())
+}
+
+/// True when a model file path is permitted under the active surface latch.
+pub(crate) fn path_allowed(file: &Path) -> bool {
+    if let Some(m) = catalog_for(file) {
+        return coding_ok(m);
+    }
+    let is_coding = super::local_autoconfig::is_coding_model(file);
+    if coding_only() {
+        is_coding
+    } else if non_coding_only() {
+        !is_coding
+    } else {
+        true
+    }
 }
 
 /// Why a model other than the Settings pick runs.
@@ -349,6 +390,10 @@ pub struct Now<'a> {
     /// reply in flight, Keep loaded, a forced file, a low battery and a game
     /// still win.
     pub chat: Option<ChatTier>,
+    /// An explicit per-turn pick (e.g. from `local_ladder` via `LocalSource`):
+    /// hot-swaps immediately past swap cooldown and quiet-chat deferral while
+    /// still enforcing hardware, refusal, and surface constraints.
+    pub explicit_pick: bool,
 }
 
 /// Why a refused model isn't tried again yet.
@@ -446,35 +491,37 @@ pub fn plan(n: Now<'_>) -> Plan {
             stand_in,
         };
     };
+    let running_forbidden = !n.forced && !path_allowed(running);
     let settled = running == target
         // The stand-in for a pick that ran out of memory stays until the next
         // unload, so a request doesn't retry a start that just failed. So
         // does what runs for a model a start refused, even where this
-        // planner thought it fits.
-        || (why == Some(StandIn::OutOfMemory) && stand_in.is_none())
+        // planner thought it fits. Never keep a model forbidden by the active
+        // surface constraint (`coding_only` / `non_coding_only`).
+        || (!running_forbidden && why == Some(StandIn::OutOfMemory) && stand_in.is_none())
         || n.refused.contains(&target)
-        || stays_big(&n, running, why, stand_in);
+        || (!running_forbidden && stays_big(&n, running, why, stand_in));
     // A chat's ask is the person's own word: it skips the cooldown, the wait
     // for a quiet chat and the app's own background requests, but never
-    // swaps a model mid-reply. Entering or leaving the 18+ specialist swaps
-    // right away too so explicit chat never sticks to coding, file or casual
-    // turns.
+    // swaps a model mid-reply. Entering or leaving the 18+ specialist, an
+    // explicit ladder pick, or replacing a surface-forbidden running model
+    // swaps right away too.
     let asked = n.chat.is_some();
     let leaving_adult =
         why == Some(StandIn::BestFor(TaskKind::Adult)) && n.task != Some(TaskKind::Adult);
     let entering_adult = stand_in == Some(StandIn::BestFor(TaskKind::Adult))
         && why != Some(StandIn::BestFor(TaskKind::Adult));
     let adult_boundary = leaving_adult || entering_adult;
-    let busy = if asked {
+    let immediate_swap = asked || adult_boundary || n.explicit_pick || running_forbidden;
+    let busy = if asked || n.explicit_pick || running_forbidden {
         replies_in_flight(&n)
     } else {
         n.in_flight
     };
-    if settled || busy > 0 || (!asked && !adult_boundary && n.secs_since_swap < SWAP_COOLDOWN_SECS)
-    {
+    if settled || busy > 0 || (!immediate_swap && n.secs_since_swap < SWAP_COOLDOWN_SECS) {
         return Plan::Keep;
     }
-    if asked || adult_boundary {
+    if immediate_swap {
         return Plan::Load {
             model: target,
             stand_in,
@@ -513,7 +560,7 @@ fn stays_big(
     why: Option<StandIn>,
     target_why: Option<StandIn>,
 ) -> bool {
-    if n.chat.is_some() || target_why.is_some() || n.scale.gaming {
+    if n.chat.is_some() || n.explicit_pick || target_why.is_some() || n.scale.gaming {
         return false;
     }
     if let Some(StandIn::BestFor(prev)) = why {
@@ -563,28 +610,134 @@ fn stays_big(
 fn smallest_below(
     home: &LocalModel,
     on_disk: &[(&'static LocalModel, PathBuf)],
+    refused: &[PathBuf],
 ) -> Option<PathBuf> {
     on_disk
         .iter()
-        .filter(|(m, _)| m.run_mb < home.run_mb && coding_ok(m))
+        .filter(|(m, p)| m.run_mb < home.run_mb && coding_ok(m) && !refused.contains(p))
         .min_by_key(|(m, _)| m.run_mb)
         .map(|(_, p)| p.clone())
 }
 
 /// What a game swaps `home` for: the smallest model on disk below it that
 /// its profile marks gaming-safe, else the smallest below it.
-fn gaming_below(home: &LocalModel, on_disk: &[(&'static LocalModel, PathBuf)]) -> Option<PathBuf> {
+fn gaming_below_unrefused(
+    home: &LocalModel,
+    on_disk: &[(&'static LocalModel, PathBuf)],
+    refused: &[PathBuf],
+) -> Option<PathBuf> {
     on_disk
         .iter()
-        .filter(|(m, _)| m.run_mb < home.run_mb && m.profile.gaming_safe && coding_ok(m))
+        .filter(|(m, p)| {
+            m.run_mb < home.run_mb && m.profile.gaming_safe && coding_ok(m) && !refused.contains(p)
+        })
         .min_by_key(|(m, _)| m.run_mb)
         .map(|(_, p)| p.clone())
-        .or_else(|| smallest_below(home, on_disk))
+        .or_else(|| smallest_below(home, on_disk, refused))
+}
+
+#[cfg(test)]
+fn gaming_below(home: &LocalModel, on_disk: &[(&'static LocalModel, PathBuf)]) -> Option<PathBuf> {
+    gaming_below_unrefused(home, on_disk, &[])
 }
 
 /// The model a game would swap `home` for, if one is on disk.
 pub fn gaming_model(home: &Path, on_disk: &[(&'static LocalModel, PathBuf)]) -> Option<PathBuf> {
-    gaming_below(catalog_for(home)?, on_disk)
+    gaming_below_unrefused(catalog_for(home)?, on_disk, &[])
+}
+
+/// Choose a surface-eligible replacement when `home` is rejected by
+/// `coding_only()` or `non_coding_only()`. Routes every candidate through
+/// `fits()`, `n.refused`, `n.low_battery`, `n.scale.gaming`, `chat_target`,
+/// `best_for`, `Performance`, and `saving` rather than bypassing hardware or
+/// safety gates.
+fn surface_fallback_target(n: &Now<'_>, home_path: PathBuf) -> (PathBuf, Option<StandIn>) {
+    let surface_stand_in = if coding_only() {
+        StandIn::BestFor(TaskKind::Code)
+    } else {
+        StandIn::BestFor(TaskKind::Chat)
+    };
+    let resident = n
+        .loaded
+        .and_then(|(p, _)| catalog_for(p))
+        .map_or(0, |m| nyx_core::local_draft::pair_mb(m, n.loaded_paired));
+    let eligible: Vec<(&'static LocalModel, PathBuf)> = n
+        .on_disk
+        .iter()
+        .filter(|(m, p)| {
+            coding_ok(m)
+                && !n.refused.contains(p)
+                && n.scale
+                    .room
+                    .is_none_or(|room| fits(n, m, &room, resident, 0))
+        })
+        .cloned()
+        .collect();
+    if eligible.is_empty() {
+        return (home_path, Some(StandIn::Tight));
+    }
+    if n.low_battery {
+        if let Some((_, p)) = eligible.iter().min_by_key(|(m, _)| m.run_mb) {
+            return (p.clone(), Some(StandIn::LowBattery));
+        }
+    }
+    if n.scale.gaming {
+        if let Some((_, p)) = eligible
+            .iter()
+            .filter(|(m, _)| m.profile.gaming_safe)
+            .min_by_key(|(m, _)| m.run_mb)
+            .or_else(|| eligible.iter().min_by_key(|(m, _)| m.run_mb))
+        {
+            return (p.clone(), Some(StandIn::Gaming));
+        }
+    }
+    if n.kept_loaded {
+        if let Some((running, _)) = n.loaded {
+            if eligible.iter().any(|(_, p)| p == running) {
+                return (running.to_path_buf(), Some(surface_stand_in));
+            }
+        }
+        let (_, p) = eligible
+            .iter()
+            .max_by_key(|(m, _)| m.run_mb)
+            .expect("non-empty eligible");
+        return (p.clone(), Some(surface_stand_in));
+    }
+    let (eff_home, eff_path) = eligible
+        .iter()
+        .max_by_key(|(m, _)| m.run_mb)
+        .expect("non-empty eligible")
+        .clone();
+    if let Some((tier, source)) = n.chat {
+        if let Some((p, why)) = chat_target(n, eff_home, tier, source, resident, coding_only()) {
+            return (p, why.or(Some(surface_stand_in)));
+        }
+    } else if n.dynamic {
+        if let Some(kind) = n.task {
+            if let Some((p, why)) = best_for(n, eff_home, kind, resident) {
+                return (p, why.or(Some(surface_stand_in)));
+            }
+        }
+    }
+    if n.chat.is_none() && n.scale.saving && n.dynamic {
+        let lighter = match n.need {
+            Need::Hard => None,
+            Need::Light | Need::Background => eligible
+                .iter()
+                .min_by_key(|(m, _)| m.run_mb)
+                .filter(|(_, p)| *p != eff_path)
+                .map(|(_, p)| p.clone()),
+            Need::Normal => eligible
+                .iter()
+                .filter(|(m, _)| m.run_mb * 2 <= eff_home.run_mb)
+                .max_by_key(|(m, _)| m.run_mb)
+                .map(|(_, p)| p.clone()),
+        };
+        if let Some(p) = lighter {
+            return (p, Some(StandIn::Lighter));
+        }
+    }
+    (eff_path, Some(surface_stand_in))
 }
 
 /// The model this request should run on, and why when it isn't the pick.
@@ -598,57 +751,43 @@ fn target(n: &Now<'_>) -> (PathBuf, Option<StandIn>) {
     // mark) hands it to the best uncensored model on disk, even with Keep
     // loaded or Dynamic off. With none on disk the route says so first
     // (`super::adult::no_local_notice`).
-    if n.task == Some(TaskKind::Adult) && !uncensored(n.home) {
+    if n.task == Some(TaskKind::Adult) && (!uncensored(n.home) || !path_allowed(n.home)) {
         if let Some(p) = best_uncensored(n) {
             return (p, Some(StandIn::BestFor(TaskKind::Adult)));
         }
     }
+    let surface_restricted = coding_only() || non_coding_only();
+    let home_cat = catalog_for(n.home);
+    let home_allowed = match home_cat {
+        Some(h) => coding_ok(h),
+        None => !surface_restricted || path_allowed(n.home),
+    };
+    // Enforce coding_only() and non_coding_only() BEFORE the kept_loaded
+    // early return so surface boundaries never leak a disallowed pick.
+    if !home_allowed {
+        return surface_fallback_target(n, home_path);
+    }
     if n.kept_loaded {
         return (home_path, None);
     }
-    let Some(home) = catalog_for(n.home) else {
+    let Some(home) = home_cat else {
         return (home_path, None);
     };
-    // Code local-only: if Settings pick is not coding, step to the best
-    // coding model on disk that fits; never stay on Hermes silently.
-    if coding_only() && !coding_ok(home) {
-        if let Some((_, p)) = n
-            .on_disk
-            .iter()
-            .filter(|(m, _)| coding_ok(m))
-            .max_by_key(|(m, _)| m.run_mb)
-        {
-            return (p.clone(), Some(StandIn::BestFor(TaskKind::Code)));
-        }
-        // No coding model on disk: keep home but mark Tight so the route pauses.
-        return (home_path, Some(StandIn::Tight));
-    }
-    // Normal Chat loading local: never pick a coding-tagged model.
-    if non_coding_only() && !coding_ok(home) {
-        if let Some((_, p)) = n
-            .on_disk
-            .iter()
-            .filter(|(m, _)| coding_ok(m))
-            .max_by_key(|(m, _)| m.run_mb)
-        {
-            return (p.clone(), Some(StandIn::BestFor(TaskKind::Chat)));
-        }
-        return (home_path, Some(StandIn::Tight));
-    }
-    let smallest = || smallest_below(home, n.on_disk);
+    let smallest = || smallest_below(home, n.on_disk, n.refused);
     if n.low_battery {
         if let Some(p) = smallest() {
             return (p, Some(StandIn::LowBattery));
         }
     }
     if n.scale.gaming {
-        return gaming_below(home, n.on_disk)
+        return gaming_below_unrefused(home, n.on_disk, n.refused)
             .map_or((home_path, None), |p| (p, Some(StandIn::Gaming)));
     }
     // Stopping what runs frees its drafter too, when it loaded one.
-    let resident = n.loaded.and_then(|(p, _)| catalog_for(p)).map_or(0, |m| {
-        nyx_core::local_draft::pair_mb(m, n.loaded_paired)
-    });
+    let resident = n
+        .loaded
+        .and_then(|(p, _)| catalog_for(p))
+        .map_or(0, |m| nyx_core::local_draft::pair_mb(m, n.loaded_paired));
     // A chat's tier replaces the automatic pick (the task's best model, a
     // step up for hard work, a lighter one while saving power); only the
     // walk down for a pick that doesn't fit is left after it.
@@ -674,7 +813,7 @@ fn target(n: &Now<'_>) -> (PathBuf, Option<StandIn>) {
             let bigger = n
                 .on_disk
                 .iter()
-                .filter(|(m, _)| m.run_mb > home.run_mb && coding_ok(m))
+                .filter(|(m, p)| m.run_mb > home.run_mb && coding_ok(m) && !n.refused.contains(p))
                 .filter(|(m, _)| fits(n, m, &room, resident, local_scale::HEADROOM_MB))
                 .filter(|(m, _)| {
                     speed(n, m, &room, resident) >= local_scale::PERFORMANCE_FLOOR_TOK_S
@@ -695,7 +834,7 @@ fn target(n: &Now<'_>) -> (PathBuf, Option<StandIn>) {
             let fitting = n
                 .on_disk
                 .iter()
-                .filter(|(m, _)| m.run_mb < home.run_mb && coding_ok(m))
+                .filter(|(m, p)| m.run_mb < home.run_mb && coding_ok(m) && !n.refused.contains(p))
                 .filter(|(m, _)| fits(n, m, &room, resident, 0))
                 .max_by_key(|(m, _)| m.run_mb);
             if let Some((_, p)) = fitting {
@@ -713,7 +852,9 @@ fn target(n: &Now<'_>) -> (PathBuf, Option<StandIn>) {
             Need::Normal => n
                 .on_disk
                 .iter()
-                .filter(|(m, _)| m.run_mb * 2 <= home.run_mb && coding_ok(m))
+                .filter(|(m, p)| {
+                    m.run_mb * 2 <= home.run_mb && coding_ok(m) && !n.refused.contains(p)
+                })
                 .max_by_key(|(m, _)| m.run_mb)
                 .map(|(_, p)| p.clone()),
         };
@@ -750,7 +891,11 @@ fn chat_target(
             };
             n.on_disk
                 .iter()
-                .filter(|(m, _)| m.run_mb <= home.run_mb && coding_ok_for(m, only_coding))
+                .filter(|(m, p)| {
+                    m.run_mb <= home.run_mb
+                        && coding_ok_for(m, only_coding)
+                        && !n.refused.contains(p)
+                })
                 .filter(|(m, _)| room.is_none_or(|r| fits(n, m, &r, resident, 0)))
                 .max_by(|(a, _), (b, _)| rate(a).cmp(&rate(b)).then(b.run_mb.cmp(&a.run_mb)))?
         }
@@ -761,7 +906,11 @@ fn chat_target(
             let room = room?;
             n.on_disk
                 .iter()
-                .filter(|(m, _)| m.run_mb > home.run_mb && coding_ok_for(m, only_coding))
+                .filter(|(m, p)| {
+                    m.run_mb > home.run_mb
+                        && coding_ok_for(m, only_coding)
+                        && !n.refused.contains(p)
+                })
                 .filter(|(m, _)| fits(n, m, &room, resident, local_scale::HEADROOM_MB))
                 .filter(|(m, _)| {
                     speed(n, m, &room, resident) >= local_scale::PERFORMANCE_FLOOR_TOK_S
@@ -823,9 +972,10 @@ fn vision_plan_with(n: &Now<'_>, seeing: &[&'static str], only_coding: bool) -> 
     }
     let t = catalog_for(&target)?;
     // Stopping what runs frees its drafter too, when it loaded one.
-    let resident = n.loaded.and_then(|(p, _)| catalog_for(p)).map_or(0, |m| {
-        nyx_core::local_draft::pair_mb(m, n.loaded_paired)
-    });
+    let resident = n
+        .loaded
+        .and_then(|(p, _)| catalog_for(p))
+        .map_or(0, |m| nyx_core::local_draft::pair_mb(m, n.loaded_paired));
     let fits = |m: &LocalModel| {
         n.scale
             .room
@@ -958,7 +1108,7 @@ fn best_for(
     let (best, best_path) = n
         .on_disk
         .iter()
-        .filter(|(m, _)| m.id != home.id && coding_ok(m))
+        .filter(|(m, p)| m.id != home.id && coding_ok(m) && !n.refused.contains(p))
         .filter(|(m, _)| may_run(n, home, m, room, resident))
         .max_by(|(a, _), (b, _)| {
             task_score(n, a, kind)
@@ -1033,9 +1183,10 @@ pub fn uncensored(file: &Path) -> bool {
 /// room now when the room is known, else any; on a tie the lighter one.
 fn best_uncensored(n: &Now<'_>) -> Option<PathBuf> {
     // Starting it frees what runs now.
-    let resident = n.loaded.and_then(|(p, _)| catalog_for(p)).map_or(0, |m| {
-        nyx_core::local_draft::pair_mb(m, n.loaded_paired)
-    });
+    let resident = n
+        .loaded
+        .and_then(|(p, _)| catalog_for(p))
+        .map_or(0, |m| nyx_core::local_draft::pair_mb(m, n.loaded_paired));
     let fits_now = |m: &LocalModel| {
         n.scale
             .room
@@ -1045,7 +1196,7 @@ fn best_uncensored(n: &Now<'_>) -> Option<PathBuf> {
     let pick = |only_fitting: bool| {
         n.on_disk
             .iter()
-            .filter(|(m, _)| m.uncensored())
+            .filter(|(m, p)| m.uncensored() && coding_ok(m) && !n.refused.contains(p))
             .filter(|(m, _)| !only_fitting || fits_now(*m))
             .max_by(|(a, _), (b, _)| {
                 local_skills::skill(a, TaskKind::Adult)
