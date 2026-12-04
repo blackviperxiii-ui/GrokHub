@@ -1296,13 +1296,37 @@ fn a_pair_that_does_not_fit_is_refused_and_one_that_does_loads_its_drafter() {
         (gaming.ngl, gaming.cpu_only, gaming.ctx, gaming.kv),
         (0, true, 4_096, KvType::Q8)
     );
+    assert_eq!(gaming.draft, None, "untested heads wait during a game");
+    nyx_core::local_draft::save_verdict(
+        &dir,
+        &nyx_core::local_draft::verdict_key(
+            &local_spec::verdict_device(local_spec::GAMING_DEVICE, &dir),
+            G12B_FILE,
+            G12B_MTP,
+        ),
+        nyx_core::local_draft::Verdict {
+            keep: true,
+            acceptance: 0.6,
+            gain: 1.3,
+            retest_at: None,
+        },
+    )
+    .unwrap();
+    set_gaming_test(true);
+    let gaming = launch_for(&binary, &model);
+    set_gaming_test(false);
+    let (gaming, _, _) = gaming.unwrap().expect("planned");
     assert_eq!(gaming.draft.map(|d| d.on_gpu), Some(false));
     // A standing verdict against the heads: the model loads alone, and the
     // planner no longer counts the drafter.
     let device = "NVIDIA GeForce RTX";
     nyx_core::local_draft::save_verdict(
         &dir,
-        &nyx_core::local_draft::verdict_key(device, G12B_FILE, G12B_MTP),
+        &nyx_core::local_draft::verdict_key(
+            &local_spec::verdict_device(device, &dir),
+            G12B_FILE,
+            G12B_MTP,
+        ),
         nyx_core::local_draft::Verdict {
             keep: false,
             acceptance: 0.2,

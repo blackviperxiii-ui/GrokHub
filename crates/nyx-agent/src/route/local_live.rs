@@ -183,6 +183,9 @@ pub fn lines(l: &LocalLive) -> Vec<String> {
             Decision::NeedsTest => format!(
                 "Draft model: {drafter} is on; its speed test is pending and runs on its own when the computer is idle."
             ),
+            Decision::Held(why) => format!(
+                "Draft model: {drafter} is held back until its speed test passes, because {why}; the test runs on its own when the computer is idle."
+            ),
             Decision::NoRoom => format!(
                 "Draft model: {drafter} doesn't fit beside the model, so a smaller model runs."
             ),

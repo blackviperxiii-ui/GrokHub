@@ -59,7 +59,7 @@ Not measured here. This box has no GPU and no GGUF files, so real warm-up, swap,
 
 ## Not in PR 1 (next PRs)
 
-- A heavier model pre-loading in the background with a handoff.
+- A second server loading beside the running one, with a handoff (decided against, see Step 5).
 - Measured warm-up, swap, first-token and handoff figures.
 
 ## Step 1: escalation on a weak answer
@@ -89,3 +89,15 @@ Not done here: a window auto-detected from usage patterns. With no saved window 
 Deterministic fallback: triage only runs when a server is up, idle and not starting or paused (`local_sidecar::idle_endpoint`, `try_lock`, never waits) and the warm model is the lightest on disk. It never loads, swaps or waits for a model. A late reply, an error, an empty reply, a first word that is not exactly one of the six labels, or any of the gates failing leaves the classifier's result untouched (`light_start::after_triage`), so the turn starts as it did before this step. The answer can place a turn in a class but cannot mark it Agentic (that comes from the route class). The decision line gains `"triaged": true|false`; it never holds the user's words.
 
 Not measured: how often the label agrees with a bigger model, and the real latency of the one-word call (the cap is a ceiling, not a measurement).
+
+## Step 5: background pre-load of a heavier model, with a handoff
+
+Not built, on purpose. The card asked for it only if it stayed small, and a true handoff does not.
+
+What already covers the cost of a step up:
+- A step up above the light tier loads the Settings pick (or the Performance model for hard work). `local_sidecar::tick_prewarm` already reads the pick, its drafter, the game stand-in and the last task's best model into the OS cache once a minute whenever that file is not the one running, so the load after a weak answer or a retry reads from memory, not the disk. `WARM_LOAD_PCT` already lets a task pick load at once when most of its file is cached.
+- A step up that is not urgent already loads in the background once the chat is quiet (`tick_scale`, `PENDING_STEP_UP`), and `local_swap::plan` returns `Later` so a reply in hand never sits through a reload.
+
+What a true handoff (start the heavy server beside the light one, switch the slot when it answers, retire the light one) would add: a second live server in the sidecar, a "preloading" flag that the request path, the idle unload, the governor, a game stop, the quiet-hours unload and the swap-back tick all have to honor, a leak path if the app stops mid-load, and memory for both models at once (about 3.9 GB plus 8.4 GB for the catalog's 2B and 12B). It would touch the load path every other step relies on, and its gain cannot be measured on this box, so it stays out until figures from real hardware show the read-from-cache load is still too slow.
+
+Not measured: the load time of a pick read from cache against one read from disk, and the first-token time after a handoff. These stay catalog-derived estimates in the Measured figures section.

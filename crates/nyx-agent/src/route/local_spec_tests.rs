@@ -379,7 +379,11 @@ const G12B_MTP: &str = "Huihui-gemma-4-12B-it-abliterated-MTP-BF16.gguf";
 #[test]
 fn a_matching_catalog_drafter_loads_with_the_model_before_and_after_the_speed_test() {
     let rig = Rig::new("pair", G12B_FILE, Some((G12B_MTP, VOCAB)));
-    let key = "NVIDIA GeForce RTX|Huihui-gemma-4-12B-it-qat-q4_0-unquantized-abliterated-Q4_K.gguf|Huihui-gemma-4-12B-it-abliterated-MTP-BF16.gguf";
+    let key = format!(
+        "{}|{G12B_FILE}|{G12B_MTP}",
+        verdict_device("NVIDIA GeForce RTX", &rig.dir)
+    );
+    let key = key.as_str();
     let heads = DraftArgs {
         kind: DraftKind::Mtp,
         model: Some(rig.dir.join("drafters").join(G12B_MTP)),
@@ -490,7 +494,11 @@ fn a_community_model_pairs_with_any_drafter_that_tokenizes_the_same() {
     assert_eq!(p.name.as_deref(), Some("someone-e2b.gguf"));
     assert_eq!(
         p.key.as_deref(),
-        Some("NVIDIA GeForce RTX|my-gemma-finetune.Q5_K_M.gguf|someone-e2b.gguf")
+        Some(format!(
+            "{}|my-gemma-finetune.Q5_K_M.gguf|someone-e2b.gguf",
+            verdict_device("NVIDIA GeForce RTX", &rig.dir)
+        ))
+        .as_deref()
     );
 }
 
@@ -503,7 +511,11 @@ fn mtp_heads_draft_without_a_second_file() {
     assert_eq!(p.name.as_deref(), Some("the model's own prediction heads"));
     assert_eq!(
         p.key.as_deref(),
-        Some("NVIDIA GeForce RTX|Huihui-gemma-4-12B-it-qat-q4_0-unquantized-abliterated-Q4_K.gguf|mtp")
+        Some(format!(
+            "{}|{G12B_FILE}|mtp",
+            verdict_device("NVIDIA GeForce RTX", &rig.dir)
+        ))
+        .as_deref()
     );
     // An engine without draft-mtp can't use them.
     rig.flags.kinds.retain(|k| k != "draft-mtp");
@@ -709,7 +721,11 @@ fn a_drafter_in_another_download_folder_still_pairs() {
 #[test]
 fn live_replies_that_keep_few_guesses_turn_the_drafter_off_until_a_retest() {
     let rig = Rig::new("live", G12B_FILE, Some((G12B_MTP, VOCAB)));
-    let key = "NVIDIA GeForce RTX|Huihui-gemma-4-12B-it-qat-q4_0-unquantized-abliterated-Q4_K.gguf|Huihui-gemma-4-12B-it-abliterated-MTP-BF16.gguf";
+    let key = format!(
+        "{}|{G12B_FILE}|{G12B_MTP}",
+        verdict_device("NVIDIA GeForce RTX", &rig.dir)
+    );
+    let key = key.as_str();
     let keep = Verdict {
         keep: true,
         acceptance: 0.6,
@@ -817,16 +833,27 @@ fn a_game_runs_the_pair_on_the_cpu_and_keeps_its_own_speed_test() {
             device,
         })
     };
-    // Throttle no longer turns the drafter off: the pair runs in RAM.
+    // A pair that would share the processor with the model waits for its
+    // own speed test instead of loading untested.
+    const SHARES_CPU: &str = "it would share the processor with the model";
     let throttled = at("cpu");
-    assert_eq!(throttled.decision, Decision::NeedsTest);
-    assert_eq!(throttled.draft.map(|d| d.on_gpu), Some(false));
+    assert_eq!(throttled.decision, Decision::Held(SHARES_CPU));
+    assert_eq!(throttled.draft, None);
     let first = at(GAMING_DEVICE);
-    assert_eq!(first.decision, Decision::NeedsTest, "no gaming verdict yet");
+    assert_eq!(first.decision, Decision::Held(SHARES_CPU));
+    assert_eq!(first.draft, None, "no gaming verdict yet");
+    set_force(Some(true));
+    let timed = at(GAMING_DEVICE);
+    set_force(None);
     assert_eq!(
-        first.draft.as_ref().map(|d| d.on_gpu),
+        timed.decision,
+        Decision::On,
+        "the speed test loads the pair"
+    );
+    assert_eq!(
+        timed.draft.map(|d| d.on_gpu),
         Some(false),
-        "the untested pair runs together, off the GPU"
+        "the untested pair is timed together, off the GPU"
     );
     let key = first.key.expect("verdict key");
     assert!(key.starts_with("cpu-gaming|"), "{key}");
@@ -903,4 +930,48 @@ fn forget_on_drop_clears_running_status_on_early_exit() {
         assert!(draft_status().is_some());
     }
     assert_eq!(draft_status(), None);
+}
+
+#[test]
+fn an_untested_pair_waits_for_its_speed_test_unless_it_sits_on_a_gpu_with_memory_to_spare() {
+    let mut rig = Rig::new("held", G12B_FILE, Some((G12B_MTP, VOCAB)));
+    let gpu = rig.plan(GovState::Normal);
+    assert_eq!(gpu.decision, Decision::NeedsTest, "64 GB and the GPU");
+    assert!(gpu.draft.is_some());
+    rig.p.ram_mb = LOW_RAM_MB;
+    let small = rig.plan(GovState::Normal);
+    assert_eq!(
+        small.decision,
+        Decision::Held("this computer has little memory")
+    );
+    assert_eq!(small.draft, None);
+    let key = small.key.clone().expect("the test still has its key");
+    let keep = Verdict {
+        keep: true,
+        acceptance: 0.6,
+        gain: 1.3,
+        retest_at: None,
+    };
+    ld::save_verdict(&rig.dir, &key, keep).unwrap();
+    let tested = rig.plan(GovState::Normal);
+    assert_eq!(tested.decision, Decision::On);
+    assert!(
+        tested.draft.is_some(),
+        "a passed test drafts on a small machine"
+    );
+}
+
+#[test]
+fn a_verdict_from_another_engine_build_is_not_trusted() {
+    let rig = Rig::new("build", G12B_FILE, Some((G12B_MTP, VOCAB)));
+    let other = format!("NVIDIA GeForce RTX|b1|{G12B_FILE}|{G12B_MTP}");
+    let keep = Verdict {
+        keep: false,
+        acceptance: 0.1,
+        gain: 0.8,
+        retest_at: None,
+    };
+    ld::save_verdict(&rig.dir, &other, keep).unwrap();
+    assert_eq!(rig.plan(GovState::Normal).decision, Decision::NeedsTest);
+    assert!(verdict_device("NVIDIA GeForce RTX", &rig.dir).starts_with("NVIDIA GeForce RTX|b"));
 }
