@@ -1,0 +1,1 @@
+- Connectors the app adds for you now open your browser to sign in, allow the new host for your own ask (logged, with a block list for known-bad hosts), and check themselves after the add: reload, list tools, one read-only probe, and one repair before reporting.
