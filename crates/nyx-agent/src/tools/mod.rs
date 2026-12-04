@@ -21,6 +21,7 @@ pub(crate) mod media;
 mod models_check;
 pub(crate) mod mods;
 pub(crate) mod output_budget;
+mod pc_scope;
 pub(crate) mod ports;
 pub(crate) mod preference;
 pub(crate) mod ptc;
@@ -52,7 +53,7 @@ pub(crate) use schema_check::PLAIN_SCHEMA_ERROR;
 pub(crate) use schema_check::{schema_message, schema_miss};
 pub use set::{
     schemas_for_job, tool_set_for_kind, tool_set_refusal, ToolSet, CHAT_CODE_TOOL_REFUSED,
-    CODE_ONLY_TOOLS, TOOL_SET_OUTSIDE,
+    CODE_ONLY_TOOLS, PC_TOOLS, TOOL_SET_OUTSIDE,
 };
 pub use set::is_code_only_tool;
 pub(crate) use web_fetch::{dial_host, parse_public_url};
@@ -326,7 +327,35 @@ fn run_desktop<'a>(ctx: &ToolCtx<'a>) -> Option<&'a dyn DesktopOps> {
     ctx.desktop.filter(|_| allowed())
 }
 
+/// Normal Chat's shell is for the user's own PC: a coding or repo command is
+/// turned back, and a command never starts inside a repository.
 fn run_shell(ctx: &ToolCtx<'_>, args: &Value) -> ToolOutput {
+    if !ctx.session.is_some_and(crate::code_guard::is_chat_only) {
+        return run_shell_in(ctx, args);
+    }
+    let typed = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
+    if let Some(why) = pc_scope::refusal(typed) {
+        return ToolOutput::err(why);
+    }
+    let dir = pc_scope::workdir(ctx.workspace, || {
+        let home = nyx_core::paths::user_home().map(|h| h.to_string_lossy().into_owned());
+        nyx_core::paths::ensure_chat_workspace("", cfg!(windows), home.as_deref(), None)
+    });
+    if dir == ctx.workspace {
+        return run_shell_in(ctx, args);
+    }
+    let chat_ctx = ToolCtx {
+        workspace: &dir,
+        desktop: ctx.desktop,
+        stop: ctx.stop,
+        tasks: ctx.tasks.clone(),
+        owner: ctx.owner,
+        session: ctx.session,
+    };
+    run_shell_in(&chat_ctx, args)
+}
+
+fn run_shell_in(ctx: &ToolCtx<'_>, args: &Value) -> ToolOutput {
     let typed = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
     if let Some(why) = shell::names_a_tool(typed) {
         return ToolOutput::err(why);

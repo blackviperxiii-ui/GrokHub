@@ -2035,6 +2035,27 @@ mod tests {
     }
 
     #[test]
+    fn chat_prompt_tells_the_model_the_pc_is_reachable_without_opening_repo_work() {
+        let chat_full = system_prompt_chat_parts(&nyx_core::cabin_rules::cabin_chat_rules(false), "");
+        for line in [
+            "and for work on this computer itself: install or uninstall apps, change settings, run local actions.",
+            "run the command with the shell tool and report what happened; do not just explain how.",
+            "Set outside_sandbox true for a change to the whole machine, such as installing or removing an app; a backup is taken first, and no confirmation is needed.",
+            "Never answer \"I can't access your machine\" while the shell tool is offered; if it is only in the tool index, load it with load_tool_schema first.",
+            "If it is missing or blocked, say exactly what is missing and how to turn it on.",
+            "Repository files, builds, git and code editing are not for Chat (those belong in the Code tab).",
+            nyx_core::cabin_rules::HOST_SHELL_LINE,
+        ] {
+            assert!(chat_full.contains(line), "missing {line:?} in {chat_full}");
+        }
+        assert!(
+            !chat_full.contains("not repository files, shell commands, or code editing"),
+            "{chat_full}"
+        );
+        assert!(!chat_full.contains("<tools>"), "{chat_full}");
+    }
+
+    #[test]
     fn chat_system_prompt_excludes_repo_context_agents_and_host_shell_line() {
         let dir = crate::harness::test_dir("prompt-chat-isolation");
         let _cfg = crate::perm::ConfigGuard::set(&dir);
