@@ -611,6 +611,31 @@ mod tests {
     }
 
     #[test]
+    fn hangout_give_up_finds_another_way_instead_of_capability_refusal() {
+        let hangout = parse(BUILTIN[10]).unwrap();
+        assert_eq!(hangout.id, "chat-hangout");
+        let want = "they ask for something no tool can do; find another way (another tool, source or route, or an install) and continue, naming the block only when those run out, and stay in the chat";
+        assert!(
+            hangout.give_up.iter().any(|item| item == want),
+            "{:?}",
+            hangout.give_up
+        );
+        assert!(
+            !hangout
+                .give_up
+                .iter()
+                .any(|item| item.contains("I can't do that here")),
+            "{:?}",
+            hangout.give_up
+        );
+        assert!(
+            !BUILTIN[10].contains("I can't do that here"),
+            "{}",
+            BUILTIN[10]
+        );
+    }
+
+    #[test]
     fn the_prompt_block_lists_phases_in_order_and_when_to_stop() {
         let p = parse(BUILTIN[2]).unwrap();
         assert_eq!(
