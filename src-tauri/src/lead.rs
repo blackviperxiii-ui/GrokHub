@@ -108,7 +108,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "grokhub-shell-lead-{name}-{}-{}",
             std::process::id(),
-            grokhub_core::now_ms()
+            nyx_core::now_ms()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("temp dir");
@@ -221,8 +221,8 @@ mod tests {
         let mode = first_mode(None, true).expect("a lead's mode");
         assert_eq!(
             crate::agent::shell_gate(settings.approvals.mode(), false, mode),
-            grokhub_agent::Gate {
-                mode: grokhub_agent::PermMode::Always,
+            nyx_agent::Gate {
+                mode: nyx_agent::PermMode::Always,
                 readonly_session: false,
                 attended: true,
                 desktop: false,
@@ -235,8 +235,8 @@ mod tests {
     #[test]
     fn only_the_leads_own_plan_events_are_kept() {
         for mode in [SessionMode::Chat, SessionMode::Btw] {
-            let gate = crate::agent::shell_gate(grokhub_agent::PermMode::Always, false, mode);
-            let tools = grokhub_agent::schemas_for(&gate);
+            let gate = crate::agent::shell_gate(nyx_agent::PermMode::Always, false, mode);
+            let tools = nyx_agent::schemas_for(&gate);
             let names: Vec<&str> = tools
                 .iter()
                 .filter_map(|tool| tool.get("name").and_then(|name| name.as_str()))

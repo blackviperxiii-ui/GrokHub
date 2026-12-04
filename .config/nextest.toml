@@ -22,7 +22,7 @@ failure-output = "immediate-final"
 # it (beta 15177917 and 309cb4db); one at a time they answer in time. The
 # helper test in subagent.rs starts the same stub.
 # No package() in these filters: src-tauri, its own workspace, reads this
-# file too and has no grokhub-agent member, so nextest would refuse it there.
+# file too and has no nyx-agent member, so nextest would refuse it there.
 [[profile.default.overrides]]
 filter = 'test(/^tools::lsp::tests::/) | test(=subagent::tests::a_helpers_language_server_stops_when_the_helper_ends)'
 test-group = 'serial'

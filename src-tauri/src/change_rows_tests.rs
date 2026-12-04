@@ -1,5 +1,5 @@
 use super::*;
-use grokhub_agent::harness::{self as hx, Origin};
+use nyx_agent::harness::{self as hx, Origin};
 use std::path::PathBuf;
 
 const V1: &str = "---\nname: weekly-report\n---\n\n# weekly-report\n\n## Steps\nopen the sheet\n";
@@ -25,7 +25,7 @@ fn dir(label: &str) -> Dir {
     let root = std::env::temp_dir().join(format!(
         "grokhub-change-rows-{label}-{}-{}",
         std::process::id(),
-        grokhub_core::now_ms()
+        nyx_core::now_ms()
     ));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(root.join("skills")).expect("skills dir");
@@ -60,7 +60,7 @@ fn nothing_changed_shows_no_groups() {
         v.heading,
         format!(
             "What {} changed on its own",
-            grokhub_core::brand::product_name()
+            nyx_core::brand::product_name()
         )
     );
     assert_eq!(v.groups, Vec::new());
@@ -71,7 +71,7 @@ fn nothing_changed_shows_no_groups() {
 fn a_self_made_skill_shows_undo_and_keep() {
     let root = dir("row");
     record(&root, V1);
-    let v = view(&root, grokhub_core::now_ms());
+    let v = view(&root, nyx_core::now_ms());
     assert_eq!(v.groups.len(), 1);
     assert_eq!(v.groups[0].kind, "skill");
     assert_eq!(v.groups[0].title, "Skills");
@@ -95,7 +95,7 @@ fn undo_then_restore_round_trips_through_the_ledger() {
         "Removed weekly-report: it was new. Its text is kept, and /skills restore weekly-report brings it back."
     );
     assert_eq!(skill_text(&root), None);
-    let v = view(&root, grokhub_core::now_ms());
+    let v = view(&root, nyx_core::now_ms());
     let row = &v.groups[0].rows[0];
     assert_eq!(row.act, changes::Act::Restore);
     assert!(!row.keep);
@@ -127,7 +127,7 @@ fn keep_takes_the_keep_pill_away_and_leaves_the_file() {
         "Kept the skill weekly-report."
     );
     assert_eq!(skill_text(&root).as_deref(), Some(V1));
-    let v = view(&root, grokhub_core::now_ms());
+    let v = view(&root, nyx_core::now_ms());
     assert!(!v.groups[0].rows[0].keep);
 }
 

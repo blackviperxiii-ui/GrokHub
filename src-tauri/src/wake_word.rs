@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
-use grokhub_core::{
+use nyx_core::{
     effective_phrases, effective_stop, set_default_profile, set_enabled, set_mic_consent,
     set_phrases, set_routes, set_stop_phrases, WakeAction, WakeConfig, WakeListener, WakePhase,
     WakeRoute, MIC_OFF,

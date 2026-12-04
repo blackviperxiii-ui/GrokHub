@@ -1,5 +1,5 @@
 use crate::settings::Approvals;
-use grokhub_core::autotune::{GpuFact, OsLook};
+use nyx_core::autotune::{GpuFact, OsLook};
 
 use super::*;
 
@@ -54,7 +54,7 @@ fn temp_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "grokhub-shell-auto-{name}-{}-{}",
         std::process::id(),
-        grokhub_core::now_ms()
+        nyx_core::now_ms()
     ));
     let _ = std::fs::remove_dir_all(&dir);
     dir

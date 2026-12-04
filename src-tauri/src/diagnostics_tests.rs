@@ -1,6 +1,6 @@
 use super::*;
-use grokhub_agent::perm::ConfigGuard;
-use grokhub_agent::{ContentPart, InputItem, Usage};
+use nyx_agent::perm::ConfigGuard;
+use nyx_agent::{ContentPart, InputItem, Usage};
 use std::path::PathBuf;
 
 /// The cabin's own test shapes: none of these may reach the bundle.
@@ -19,7 +19,7 @@ fn temp_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "grokhub-shell-diag-{name}-{}-{}",
         std::process::id(),
-        grokhub_core::now_ms()
+        nyx_core::now_ms()
     ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("temp dir");
@@ -40,7 +40,7 @@ fn seed_chat(config: &Path, id: &str) {
         "my key is {XAI_KEY} and {PAIRING}, mail {EMAIL}, file {HOME}/notes/todo.txt\n{AWS_KEY} {GH_TOKEN}\n{PEM}"
     );
     let reply = format!("Saw {BEARER} at {HOME}/notes. Done.");
-    grokhub_agent::record_turn(
+    nyx_agent::record_turn(
         id,
         HOME,
         "grok-test",
@@ -311,7 +311,7 @@ fn a_private_key_that_starts_before_the_part_of_the_log_read_is_still_hidden() {
 
 #[test]
 fn a_key_a_step_result_or_error_is_cut_inside_is_still_hidden() {
-    use grokhub_agent::harness::{append_span, AccessMode, Span};
+    use nyx_agent::harness::{append_span, AccessMode, Span};
     let config = temp_dir("stepcut");
     seed_chat(&config, "shell-cut");
     // The 160-character result cap and the 200-character error cap both fall

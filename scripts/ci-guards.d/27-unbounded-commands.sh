@@ -2,7 +2,7 @@
 # --- Unbounded child-process commands (ratchet) ------------------------------
 # Fails on any NEW bare `.output()` or `.status()` on a std::process::Command in
 # non-test Rust sources under src-tauri/src and crates/*/src outside the
-# baseline. Use grokhub_core::proc_util::output_within (or bounded helper)
+# baseline. Use nyx_core::proc_util::output_within (or bounded helper)
 # so a stuck OS tool cannot wedge a thread or hold locks forever.
 BASELINE="scripts/ci-guards.d/baselines/27-unbounded-commands.txt"
 PY_BIN="${PYTHON:-$(command -v python3 || command -v python || true)}"
@@ -27,9 +27,9 @@ listing = subprocess.run(
         "-z",
         "--",
         "src-tauri/src",
-        "crates/grokhub-core/src",
-        "crates/grokhub-agent/src",
-        "crates/grokhub-desktop/src",
+        "crates/nyx-core/src",
+        "crates/nyx-agent/src",
+        "crates/nyx-desktop/src",
     ],
     check=True,
     stdout=subprocess.PIPE,
@@ -82,7 +82,7 @@ new = sorted(current - baseline)
 if new:
     print(
         f"ci-guards: new unbounded std::process::Command .output()/.status() calls ({len(new)} new / {len(current)} total). "
-        "Use grokhub_core::proc_util::output_within instead:",
+        "Use nyx_core::proc_util::output_within instead:",
         file=sys.stderr,
     )
     for h in new:

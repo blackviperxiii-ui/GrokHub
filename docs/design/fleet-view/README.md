@@ -8,11 +8,11 @@ order. It ships before any code.
 ## Machines
 
 **What exists.** The hub already knows its paired peers: `Peer { id, name,
-token, last_seen }` (`crates/grokhub-core/src/state.rs`). `/v1/status` returns
+token, last_seen }` (`crates/nyx-core/src/state.rs`). `/v1/status` returns
 each peer as `{id, name, role}`, and every authed call moves `last_seen`. No
 peer reports its CPU, memory or version. The local machine's CPU comes from
 `/proc/stat` (`src-tauri/src/pc_health.rs`, only while a game runs), and its
-memory from `grokhub_agent::device::{ram_mb, free_ram_mb}`. The app's version
+memory from `nyx_agent::device::{ram_mb, free_ram_mb}`. The app's version
 is `shell_update::version()`, and `check_shell_update` knows the newest
 release.
 
@@ -72,7 +72,7 @@ tokens, with no gray fills.
 Each step is its own PR into `beta`.
 
 1. **This note.**
-2. **Machine cards.** The card type and its staleness (`grokhub-core`
+2. **Machine cards.** The card type and its staleness (`nyx-core`
    `fleet`), `POST` and `GET /v1/fleet` on the hub, and this computer's card
    (CPU on Linux, memory, version) through the `fleet_machines` command.
 3. **Join a hub.** Devices → Join another computer pairs this computer

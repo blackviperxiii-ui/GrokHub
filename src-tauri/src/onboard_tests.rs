@@ -6,15 +6,15 @@ use super::*;
 /// 2026-01-02 00:00 UTC.
 const NOW: u64 = 1_767_312_000_000;
 
-fn temp(tag: &str) -> (PathBuf, grokhub_agent::perm::ConfigGuard) {
+fn temp(tag: &str) -> (PathBuf, nyx_agent::perm::ConfigGuard) {
     let dir = std::env::temp_dir().join(format!(
         "gh-tauri-onboard-{tag}-{}-{}",
         std::process::id(),
-        grokhub_core::now_ms()
+        nyx_core::now_ms()
     ));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(dir.join("memory")).unwrap();
-    let guard = grokhub_agent::perm::ConfigGuard::set(&dir);
+    let guard = nyx_agent::perm::ConfigGuard::set(&dir);
     (dir, guard)
 }
 
@@ -138,7 +138,7 @@ fn fixture_home(tag: &str) -> PathBuf {
     let home = std::env::temp_dir().join(format!(
         "gh-tauri-oc-home-{tag}-{}-{}",
         std::process::id(),
-        grokhub_core::now_ms()
+        nyx_core::now_ms()
     ));
     let ws = home.join(".openclaw").join("workspace");
     fs::create_dir_all(&ws).unwrap();
@@ -245,7 +245,7 @@ const FINISHED: &str = "{\"stage\":\"done\",\"step\":\"done\"}\n";
 
 /// A profile whose Get to know you is finished, holding the person's own
 /// three files.
-fn finished(tag: &str) -> (PathBuf, grokhub_agent::perm::ConfigGuard) {
+fn finished(tag: &str) -> (PathBuf, nyx_agent::perm::ConfigGuard) {
     let (dir, guard) = temp(tag);
     for (name, body) in [
         ("USER.md", OWN_USER),

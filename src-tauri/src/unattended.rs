@@ -17,12 +17,12 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use grokhub_agent::web_origin::RunOrigin;
-use grokhub_agent::{
+use nyx_agent::web_origin::RunOrigin;
+use nyx_agent::{
     AuthKind, CancelToken, DesktopOps, Gate, ModelClient, PermMode, ToolOutput, UnattendedDone,
     UnattendedRun,
 };
-use grokhub_core::wire::PermissionMode;
+use nyx_core::wire::PermissionMode;
 
 /// What an unattended run may do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,7 +70,7 @@ impl RunGate {
             mode: self.mode,
             readonly_session: self.readonly,
             attended: false,
-            desktop: self.desktop && grokhub_agent::web_origin::desktop_allowed(self.origin),
+            desktop: self.desktop && nyx_agent::web_origin::desktop_allowed(self.origin),
         }
     }
 
@@ -102,7 +102,7 @@ impl RunGate {
 /// Why the desktop is off for a run now: a game or an anti-cheat holds it.
 #[cfg(desktop)]
 pub fn game_hold() -> Option<String> {
-    grokhub_desktop::game_guard::peek().blocks(grokhub_core::game_guard::Guarded::DesktopControl)
+    nyx_desktop::game_guard::peek().blocks(nyx_core::game_guard::Guarded::DesktopControl)
 }
 
 /// Phones have no desktop tools to hold.
@@ -128,16 +128,16 @@ pub struct Job {
 }
 
 pub fn run(job: Job) -> UnattendedDone {
-    let set = grokhub_agent::tool_set_from_job(job.tools_from.as_deref().unwrap_or(&job.prompt));
-    let _set = grokhub_agent::bind_job_tool_set(job.session_id.clone(), set);
+    let set = nyx_agent::tool_set_from_job(job.tools_from.as_deref().unwrap_or(&job.prompt));
+    let _set = nyx_agent::bind_job_tool_set(job.session_id.clone(), set);
     // The folder whose settings hold the switch: the caller pins it.
-    let config_dir = grokhub_agent::perm::config_dir();
+    let config_dir = nyx_agent::perm::config_dir();
     // The run starts here with its origin, which its helpers, its routine
     // steps and the jobs it writes take on. A session that started as a
     // browser's (a browser's chat, or a resumed browser run) stays one. A
     // browser run that can't be kept on file as one doesn't start.
     if let Err(error) =
-        grokhub_agent::web_origin::start_run(&config_dir, &job.session_id, job.gate.origin)
+        nyx_agent::web_origin::start_run(&config_dir, &job.session_id, job.gate.origin)
     {
         return UnattendedDone {
             text: String::new(),
@@ -153,7 +153,7 @@ pub fn run(job: Job) -> UnattendedDone {
             elicit_cards: 0,
         };
     }
-    let origin = grokhub_agent::web_origin::of_in(&config_dir, Some(&job.session_id));
+    let origin = nyx_agent::web_origin::of_in(&config_dir, Some(&job.session_id));
     let gate = job.gate.with_origin(origin).gate();
     let desktop_ops = gate.desktop.then(|| {
         Box::new(SavedSwitch {
@@ -162,7 +162,7 @@ pub fn run(job: Job) -> UnattendedDone {
         }) as Box<dyn DesktopOps>
     });
     let system = crate::agent::system_prompt(&job.workspace, gate.desktop, "");
-    grokhub_agent::run_unattended(UnattendedRun {
+    nyx_agent::run_unattended(UnattendedRun {
         client: job.client,
         workspace: job.workspace,
         model: job.model,
@@ -208,7 +208,7 @@ impl DesktopOps for SavedSwitch {
 
     fn call(&self, name: &str, args: &serde_json::Value) -> ToolOutput {
         if !self.on() {
-            return ToolOutput::err(*grokhub_core::desktop_mcp::OFF_MSG);
+            return ToolOutput::err(*nyx_core::desktop_mcp::OFF_MSG);
         }
         self.inner.call(name, args)
     }
@@ -225,7 +225,7 @@ impl DesktopOps for SavedSwitch {
     /// nothing off the screen either.
     fn look(&self, args: &serde_json::Value) -> ToolOutput {
         if !self.on() {
-            return ToolOutput::err(*grokhub_core::desktop_mcp::OFF_MSG);
+            return ToolOutput::err(*nyx_core::desktop_mcp::OFF_MSG);
         }
         self.inner.look(args)
     }

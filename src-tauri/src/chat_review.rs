@@ -11,13 +11,13 @@
 use std::io::Read;
 use std::path::Path;
 
-use grokhub_agent::harness as hx;
-use grokhub_agent::harness::weekly_review as wr;
-use grokhub_core::review_pass::{
+use nyx_agent::harness as hx;
+use nyx_agent::harness::weekly_review as wr;
+use nyx_core::review_pass::{
     apply_reply, lasting_lines, load_suggestions, read_suggestions, recent_asks_from, said_lines,
     session_pass, ReplyGround,
 };
-use grokhub_core::{
+use nyx_core::{
     digest_line_from, parse_suggest_skill_patches, review_due, review_worth_tokens, DigestLine,
     FeedPulse, IdeaGround, LearnedSuggestion, LocalClock, SkillMd, SkillPatch,
 };
@@ -69,13 +69,13 @@ struct Chats {
 fn chat_pairs(config_dir: &Path) -> Vec<Vec<(String, String)>> {
     crate::history::all_saved(config_dir)
         .iter()
-        .filter(|info| !grokhub_agent::scratch::is_scratch(&info.id))
+        .filter(|info| !nyx_agent::scratch::is_scratch(&info.id))
         .map(|info| {
-            grokhub_agent::message_pairs(info)
+            nyx_agent::message_pairs(info)
                 .into_iter()
                 .map(|(role, text)| {
                     if role == "assistant" {
-                        let (shown, _) = grokhub_core::split_chip_trailer(&text);
+                        let (shown, _) = nyx_core::split_chip_trailer(&text);
                         (role, shown)
                     } else {
                         (role, text)
@@ -116,7 +116,7 @@ fn chats(config_dir: &Path) -> Chats {
     let mut receipts: Vec<String> = all
         .iter()
         .rev()
-        .flat_map(|chat| grokhub_core::thread_host_receipts(chat))
+        .flat_map(|chat| nyx_core::thread_host_receipts(chat))
         .collect();
     if receipts.len() > RECEIPTS {
         receipts = receipts.split_off(receipts.len() - RECEIPTS);
@@ -151,8 +151,8 @@ fn memory_note(config_dir: &Path, name: &str) -> String {
 /// write it.
 fn insight(config_dir: &Path) -> String {
     let raw = read_capped(&config_dir.join("learning.json"));
-    serde_json::from_str::<grokhub_core::LearningState>(&raw)
-        .map(|s| grokhub_core::insight_pin(&s))
+    serde_json::from_str::<nyx_core::LearningState>(&raw)
+        .map(|s| nyx_core::insight_pin(&s))
         .unwrap_or_default()
 }
 
@@ -160,21 +160,21 @@ fn trajectory(config_dir: &Path, now: u64) -> String {
     let mut raw = String::new();
     if let Ok(file) = std::fs::File::open(config_dir.join("trajectory.jsonl")) {
         let _ = file
-            .take(grokhub_core::TRAJECTORY_MAX_BYTES as u64)
+            .take(nyx_core::TRAJECTORY_MAX_BYTES as u64)
             .read_to_string(&mut raw);
     }
-    grokhub_core::summarize_trajectory(
-        &grokhub_core::parse_trajectory_jsonl(&raw),
-        grokhub_core::yesterday_ms(now),
+    nyx_core::summarize_trajectory(
+        &nyx_core::parse_trajectory_jsonl(&raw),
+        nyx_core::yesterday_ms(now),
         12,
     )
 }
 
 fn open_cards(config_dir: &Path) -> Vec<String> {
-    grokhub_core::work_run::read_board_file(&grokhub_core::work_run::board_path(config_dir))
+    nyx_core::work_run::read_board_file(&nyx_core::work_run::board_path(config_dir))
         .unwrap_or_default()
         .into_iter()
-        .filter(|c| c.status.column().is_some() && c.status != grokhub_core::BoardStatus::Done)
+        .filter(|c| c.status.column().is_some() && c.status != nyx_core::BoardStatus::Done)
         .map(|c| c.title)
         .collect()
 }
@@ -207,12 +207,12 @@ fn post_ideas(config_dir: &Path, skill_names: &[String]) -> usize {
         idea_titles: store.idea_titles.clone(),
         ..FeedPulse::default()
     };
-    let now = grokhub_core::now_ms();
+    let now = nyx_core::now_ms();
     let posted = crate::pulse::edit_cards(config_dir, &mut |cards| {
         store
             .skills
             .iter()
-            .filter(|item| grokhub_core::post_skill_idea(cards, &mut pulse, now, item, &have))
+            .filter(|item| nyx_core::post_skill_idea(cards, &mut pulse, now, item, &have))
             .count()
     });
     let posted = match posted {
@@ -261,10 +261,10 @@ fn apply_skill_patches(
             verify: String::new(),
             runs: existing.runs,
         };
-        let patched = grokhub_core::patch_skill(existing, &proposed);
+        let patched = nyx_core::patch_skill(existing, &proposed);
         let (old, new) = (
-            grokhub_core::render_skill_md(existing),
-            grokhub_core::render_skill_md(&patched),
+            nyx_core::render_skill_md(existing),
+            nyx_core::render_skill_md(&patched),
         );
         if old == new || ledger.undone_by_user(&patched.name, &hx::content_hash(new.as_bytes())) {
             continue;
@@ -275,7 +275,7 @@ fn apply_skill_patches(
         }
         let steps: Vec<&str> = patched.instructions.split_whitespace().collect();
         let reason = format!("nightly review: {}", steps.join(" "));
-        match grokhub_agent::skill_write::save_skill_logged(
+        match nyx_agent::skill_write::save_skill_logged(
             config_dir,
             &patched,
             hx::Origin::SelfManage,
@@ -378,7 +378,7 @@ pub fn review_step(
     let user_md = memory_note(config_dir, "USER.md");
     let memory_md = memory_note(config_dir, "MEMORY.md");
     let turned_down = turned_down(config_dir);
-    let digest = grokhub_core::build_review_digest(&grokhub_core::ReviewDigest {
+    let digest = nyx_core::build_review_digest(&nyx_core::ReviewDigest {
         insight_pin: insight(config_dir),
         user_md: user_md.clone(),
         memory_md: memory_md.clone(),
@@ -387,11 +387,11 @@ pub fn review_step(
         turned_down: turned_down.iter().rev().cloned().collect(),
         github_pat: crate::github::token_present(config_dir),
         host_receipts: chats.receipts,
-        chip_habits: grokhub_core::top_habit_labels(&grokhub_core::load_chip_memory(config_dir), 6),
+        chip_habits: nyx_core::top_habit_labels(&nyx_core::load_chip_memory(config_dir), 6),
         thread_lines: chats.lines,
         trajectory: trajectory(config_dir, now),
     });
-    let reply = call(grokhub_core::review_system_prompt(), &digest);
+    let reply = call(nyx_core::review_system_prompt(), &digest);
     let patched = match &reply {
         Ok(text) => {
             apply_skill_patches(config_dir, &skills, parse_suggest_skill_patches(text), now)

@@ -1,5 +1,5 @@
 //! The agent loop behind chat (cross-platform recode, Phase 3). Each
-//! conversation gets a worker thread that owns a `grokhub_agent::NativeEngine`,
+//! conversation gets a worker thread that owns a `nyx_agent::NativeEngine`,
 //! the same loop the egui cabin runs. Tool calls go through the cabin's
 //! permission gate with no card: a step the gate would ask about is refused
 //! with its reason, and nothing waits on a person.
@@ -9,12 +9,12 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
-use grokhub_agent::claude_plan::engine::ClaudePlanEngine;
-use grokhub_agent::{
+use nyx_agent::claude_plan::engine::ClaudePlanEngine;
+use nyx_agent::{
     AuthKind, CancelToken, DesktopOps, ElicitInbox, ElicitNote, Engine, EngineParts, Gate,
     HaltCheck, ModelClient, NativeEngine, NoCards, PermAnswer, PermMode, PermitWait, SteerQueue,
 };
-use grokhub_core::wire::{AcpEvent, ElicitChoice};
+use nyx_core::wire::{AcpEvent, ElicitChoice};
 use serde::Serialize;
 
 /// The cabin's attended chat gate in the mode Settings picked. A soft step
@@ -64,7 +64,7 @@ pub fn system_prompt(workspace: &std::path::Path, desktop: bool, voice: &str) ->
 }
 
 /// `chips` adds the rule that ends each reply with its chips block
-/// (`grokhub_core::CHIP_TRAILER_RULE`) to the cached rules, as the cabin does.
+/// (`nyx_core::CHIP_TRAILER_RULE`) to the cached rules, as the cabin does.
 pub fn system_prompt_for(
     workspace: &std::path::Path,
     desktop: bool,
@@ -72,21 +72,21 @@ pub fn system_prompt_for(
     conversation_id: &str,
     chips: bool,
 ) -> String {
-    let volatile = volatile_tail(&grokhub_agent::perm::config_dir(), conversation_id);
+    let volatile = volatile_tail(&nyx_agent::perm::config_dir(), conversation_id);
     // A Code tab session (its push guard is on) codes with dedicated engineering rules
     // and bundled skills always loaded, without chat personality or no-code/diff bans.
     // Normal Chat sessions are isolated from repo/coding rules, workspace paths,
     // `AGENTS.md`/`CLAUDE.md`, and repo facts.
-    let code_session = grokhub_agent::code_guard::is_set(conversation_id)
-        || grokhub_agent::lead_on(conversation_id);
+    let code_session = nyx_agent::code_guard::is_set(conversation_id)
+        || nyx_agent::lead_on(conversation_id);
     let mut rules = if code_session {
-        grokhub_core::cabin_rules::cabin_code_rules(desktop)
+        nyx_core::cabin_rules::cabin_code_rules(desktop)
     } else {
-        grokhub_core::cabin_rules::cabin_chat_rules(desktop)
+        nyx_core::cabin_rules::cabin_chat_rules(desktop)
     };
     if chips {
         rules.push_str("\n\n");
-        rules.push_str(grokhub_core::CHIP_TRAILER_RULE);
+        rules.push_str(nyx_core::CHIP_TRAILER_RULE);
     }
     // Identity still names the companion so board cards assigned to them
     // are treated as theirs (Order 0.109).
@@ -94,23 +94,23 @@ pub fn system_prompt_for(
         rules.push_str("\n\n");
         rules.push_str(&crate::code_agent::code_identity_block());
         rules.push_str("\n\n");
-        rules.push_str(&grokhub_agent::code_skills_section(
+        rules.push_str(&nyx_agent::code_skills_section(
             &crate::code_agent::skills_block(),
         ));
         // Real OS paths for workspace/home in Code sessions.
-        let home = grokhub_core::user_home();
-        let paths = grokhub_agent::paths_block(workspace, home.as_deref());
+        let home = nyx_core::user_home();
+        let paths = nyx_agent::paths_block(workspace, home.as_deref());
         if !paths.is_empty() {
             rules.push_str("\n\n");
             rules.push_str(&paths);
         }
-        return grokhub_agent::system_prompt_parts(&rules, &volatile, workspace);
+        return nyx_agent::system_prompt_parts(&rules, &volatile, workspace);
     }
     if !voice.trim().is_empty() {
         rules.push_str("\n\n");
         rules.push_str(voice);
     }
-    grokhub_agent::system_prompt_chat_parts(&rules, &volatile)
+    nyx_agent::system_prompt_chat_parts(&rules, &volatile)
 }
 
 /// SOUL and USER blocks, then open intentions, then the safety closer.
@@ -122,21 +122,21 @@ fn volatile_tail(config_dir: &std::path::Path, conversation_id: &str) -> String 
         parts.push(pin);
     }
     // A scratch chat reads none of SOUL.md, USER.md or the user model.
-    if !grokhub_agent::scratch::is_scratch(conversation_id) {
-        let identity = grokhub_agent::identity_blocks(config_dir);
+    if !nyx_agent::scratch::is_scratch(conversation_id) {
+        let identity = nyx_agent::identity_blocks(config_dir);
         if !identity.is_empty() {
             parts.push(identity);
         }
     }
     let intentions =
-        grokhub_core::intentions_block(&grokhub_core::load_intentions(config_dir, conversation_id));
+        nyx_core::intentions_block(&nyx_core::load_intentions(config_dir, conversation_id));
     if !intentions.is_empty() {
         parts.push(intentions);
     }
     if parts.is_empty() {
         return String::new();
     }
-    parts.push(grokhub_core::talk::VOLATILE_SAFETY_CLOSER.to_string());
+    parts.push(nyx_core::talk::VOLATILE_SAFETY_CLOSER.to_string());
     parts.join("\n\n")
 }
 
@@ -145,7 +145,7 @@ fn volatile_tail(config_dir: &std::path::Path, conversation_id: &str) -> String 
 pub fn workspace_for(picked: &str) -> PathBuf {
     let home = std::env::var("HOME").ok();
     let profile = std::env::var("USERPROFILE").ok();
-    grokhub_core::paths::ensure_chat_workspace(
+    nyx_core::paths::ensure_chat_workspace(
         picked,
         cfg!(windows),
         home.as_deref(),
@@ -210,7 +210,7 @@ pub enum UiEvent {
         stop: String,
     },
     /// One-tap follow-ups for the reply that just ended; sent only when one
-    /// names a real action (grokhub_core::chips::reply_suggestions).
+    /// names a real action (nyx_core::chips::reply_suggestions).
     Suggestions {
         items: Vec<crate::chips::Chip>,
     },
@@ -226,7 +226,7 @@ pub enum UiEvent {
     },
     /// Live todo list snapshot emitted whenever `todo_write` or workflow seeding runs.
     Todos {
-        todos: Vec<grokhub_core::wire::TodoWire>,
+        todos: Vec<nyx_core::wire::TodoWire>,
     },
     /// Grok or a connector needs an answer: a question, or a connector's form
     /// or link.
@@ -242,7 +242,7 @@ pub enum UiEvent {
         secret: bool,
         /// Answers to tap for a question from Grok; the recommended one first.
         options: Vec<ElicitChoice>,
-        /// Predicted replies for this card (`grokhub_core::reply_chips`),
+        /// Predicted replies for this card (`nyx_core::reply_chips`),
         /// ranked by the person's past picks. Filled in by `serve`, which
         /// owns the chip memory; helper asks carry none.
         chips: Vec<ReplyChipWire>,
@@ -394,8 +394,8 @@ pub struct ReplyChipWire {
     pub text: String,
 }
 
-fn reply_chip_wire(chip: &grokhub_core::reply_chips::ReplyChip) -> ReplyChipWire {
-    use grokhub_core::reply_chips::ReplyAct;
+fn reply_chip_wire(chip: &nyx_core::reply_chips::ReplyChip) -> ReplyChipWire {
+    use nyx_core::reply_chips::ReplyAct;
     let (act, text) = match &chip.act {
         ReplyAct::Send(text) => ("send", text.clone()),
         ReplyAct::Prefill(text) => ("prefill", text.clone()),
@@ -415,8 +415,8 @@ pub fn elicit_chips(config_dir: &std::path::Path, options: &[ElicitChoice]) -> V
     if options.is_empty() {
         return Vec::new();
     }
-    let mem = grokhub_core::load_chip_memory(config_dir);
-    grokhub_core::reply_chips::question_reply_chips(options, &mem)
+    let mem = nyx_core::load_chip_memory(config_dir);
+    nyx_core::reply_chips::question_reply_chips(options, &mem)
         .iter()
         .map(reply_chip_wire)
         .collect()
@@ -424,16 +424,16 @@ pub fn elicit_chips(config_dir: &std::path::Path, options: &[ElicitChoice]) -> V
 
 /// Remembers a picked reply chip, so the next waiting card ranks it higher.
 pub fn note_reply_pick(config_dir: &std::path::Path, key: &str) {
-    let mut mem = grokhub_core::load_chip_memory(config_dir);
-    grokhub_core::reply_chips::remember_reply_pick(&mut mem, key, grokhub_core::now_ms());
-    let _ = grokhub_core::save_chip_memory(config_dir, &mem);
+    let mut mem = nyx_core::load_chip_memory(config_dir);
+    nyx_core::reply_chips::remember_reply_pick(&mut mem, key, nyx_core::now_ms());
+    let _ = nyx_core::save_chip_memory(config_dir, &mem);
 }
 
 /// The findings card for a `report_findings` body, parsed by core. A body
 /// core can't read keeps the old plain-text shape, so a card never shows
 /// raw JSON or nothing (LO-51).
 fn findings_event(body: &str) -> UiEvent {
-    match grokhub_core::findings::Findings::parse(body) {
+    match nyx_core::findings::Findings::parse(body) {
         Some(card) => UiEvent::Findings {
             items: card
                 .items
@@ -463,13 +463,13 @@ fn findings_event(body: &str) -> UiEvent {
 /// the turn ran at least one tool — the cabin's rule for painting the card.
 fn recap_event(
     reply: &str,
-    tool_rows: &[(String, grokhub_core::turn_timeline::ToolRow)],
+    tool_rows: &[(String, nyx_core::turn_timeline::ToolRow)],
 ) -> Option<UiEvent> {
-    use grokhub_core::recap::RecapStatus;
+    use nyx_core::recap::RecapStatus;
     if tool_rows.is_empty() {
         return None;
     }
-    let (body, recap) = grokhub_core::recap::split_recap(reply)?;
+    let (body, recap) = nyx_core::recap::split_recap(reply)?;
     Some(UiEvent::Recap {
         body,
         lines: recap
@@ -491,7 +491,7 @@ fn recap_event(
             .iter()
             .map(|(_, row)| WireStep {
                 title: row.title.clone(),
-                failed: grokhub_core::turn_timeline::tool_status_failed(&row.status),
+                failed: nyx_core::turn_timeline::tool_status_failed(&row.status),
             })
             .collect(),
     })
@@ -500,7 +500,7 @@ fn recap_event(
 /// The evidence receipt for the chat's newest harness turn, rebuilt from
 /// the span log exactly as the cabin's receipt is.
 fn evidence_event(config_dir: &std::path::Path, chat_id: &str) -> Option<UiEvent> {
-    use grokhub_agent::harness as hx;
+    use nyx_agent::harness as hx;
     let (spans, _) = hx::read_spans_tail(config_dir, chat_id, hx::SPAN_SEARCH_LINES);
     let turn = hx::latest_evidence_turn(&spans, chat_id)?;
     let ev = hx::run_evidence(&spans, chat_id, turn, None, None)?;
@@ -527,9 +527,9 @@ pub fn suggestions_for(ups: &crate::chips::FollowUps) -> Option<UiEvent> {
 /// Whether a permission ask is a hard stop. The app's own agent marks its
 /// asks exactly. A helper agent's ask doesn't say, so its action line is read
 /// as a command: a delete or force push there is hard too.
-pub fn ask_is_hard(ask: &grokhub_core::wire::PermissionAsk) -> bool {
+pub fn ask_is_hard(ask: &nyx_core::wire::PermissionAsk) -> bool {
     ask.hard
-        || grokhub_agent::harness::hard_class(
+        || nyx_agent::harness::hard_class(
             "run_terminal_command",
             &serde_json::json!({ "command": ask.action }).to_string(),
         )
@@ -585,7 +585,7 @@ pub fn ui_event(event: AcpEvent) -> Option<UiEvent> {
             reason: ask.reason,
         },
         AcpEvent::Err(message) => UiEvent::Error {
-            message: grokhub_agent::credit_guard::sanitize_chat_error(&message),
+            message: nyx_agent::credit_guard::sanitize_chat_error(&message),
         },
         AcpEvent::Done { stop_reason } => UiEvent::Done { stop: stop_reason },
         AcpEvent::Plan(text) => UiEvent::Plan { text },
@@ -597,9 +597,9 @@ pub fn ui_event(event: AcpEvent) -> Option<UiEvent> {
             // Checked again as a spec, not by the length of its re-serialized
             // text: the engine's form (with a default heading level filled
             // in) can be longer than what the tool checked.
-            let checked: grokhub_core::panel_spec::PanelSpec =
+            let checked: nyx_core::panel_spec::PanelSpec =
                 serde_json::from_value(spec.clone()).ok()?;
-            grokhub_core::panel_spec::validate_panel_spec(&checked).ok()?;
+            nyx_core::panel_spec::validate_panel_spec(&checked).ok()?;
             UiEvent::Panel { id, spec }
         }
         AcpEvent::Unverified {
@@ -687,7 +687,7 @@ pub struct Route {
     /// The chat's voice settings for the agent's per-turn voice flow (dynamic
     /// chat, quips, heat), registered under the chat's id before the turn.
     /// `None` leaves whatever the chat had.
-    pub voice_session: Option<grokhub_agent::voice_session::VoiceConfig>,
+    pub voice_session: Option<nyx_agent::voice_session::VoiceConfig>,
     /// Settings → Behavior → Suggestions: follow-ups after each reply.
     pub suggestions: bool,
     /// A session the Code tab's agent window started: it plans first and
@@ -698,14 +698,14 @@ pub struct Route {
 struct Job {
     text: String,
     /// The words in `text` the person typed: only their `@` references expand.
-    typed: grokhub_core::Typed,
+    typed: nyx_core::Typed,
     /// Files from the composer (`crate::attach`), in order.
     attachments: Vec<crate::attach::Staged>,
     route: Route,
     /// When the person sent it: a Halt after this stops the turn.
     asked_ms: u64,
     /// The desktop episode this message belongs to, or `None` for a plain turn.
-    episode: Option<grokhub_agent::EpisodeSeed>,
+    episode: Option<nyx_agent::EpisodeSeed>,
     emit: Box<dyn FnMut(UiEvent) + Send>,
     done: Sender<Result<String, String>>,
 }
@@ -796,7 +796,7 @@ impl Session {
         let (jobs, rx) = channel::<Job>();
         // Grok's questions and connector forms wait here.
         let (elicits, answers) = ElicitInbox::pair();
-        grokhub_agent::attach_elicit(conversation_id, answers);
+        nyx_agent::attach_elicit(conversation_id, answers);
         let cancel = CancelToken::new();
         let worker_cancel = cancel.clone();
         let halted = Arc::new(AtomicBool::new(false));
@@ -872,11 +872,11 @@ impl Session {
     /// A message with desktop control on opens the chat's episode, or goes on
     /// in the open one (a paused one runs again). `resume`: the message is
     /// the window's [`RESUME_TEXT`], not a new goal step.
-    fn open_episode(&self, resume: bool) -> grokhub_agent::EpisodeSeed {
-        let now = grokhub_core::now_ms();
+    fn open_episode(&self, resume: bool) -> nyx_agent::EpisodeSeed {
+        let now = nyx_core::now_ms();
         let mut slot = self.episode.lock().unwrap_or_else(|e| e.into_inner());
         let open = slot.get_or_insert_with(|| crate::episode::Open {
-            id: grokhub_agent::episode::new_episode_id(now),
+            id: nyx_agent::episode::new_episode_id(now),
             started_ms: now,
             turn: 0,
             paused: false,
@@ -884,14 +884,14 @@ impl Session {
         });
         open.paused = false;
         open.turn += 1;
-        grokhub_agent::EpisodeSeed {
+        nyx_agent::EpisodeSeed {
             id: open.id.clone(),
             chat_id: self.id.clone(),
             turn: open.turn,
             resume,
             config_dir: self.config_dir.clone(),
-            held: grokhub_agent::held_secrets(&self.id),
-            access: grokhub_agent::harness::AccessMode::Supervised,
+            held: nyx_agent::held_secrets(&self.id),
+            access: nyx_agent::harness::AccessMode::Supervised,
         }
     }
 
@@ -1011,7 +1011,7 @@ impl Session {
     ) -> Result<String, String> {
         self.prompt_typed(
             text,
-            grokhub_core::Typed::nothing(),
+            nyx_core::Typed::nothing(),
             attachments,
             route,
             emit,
@@ -1025,7 +1025,7 @@ impl Session {
     pub fn prompt_typed(
         &self,
         text: &str,
-        typed: grokhub_core::Typed,
+        typed: nyx_core::Typed,
         attachments: Vec<crate::attach::Staged>,
         route: Route,
         emit: Box<dyn FnMut(UiEvent) + Send>,
@@ -1053,7 +1053,7 @@ impl Session {
                 typed,
                 attachments,
                 route,
-                asked_ms: grokhub_core::now_ms(),
+                asked_ms: nyx_core::now_ms(),
                 episode: seed,
                 emit,
                 done,
@@ -1141,11 +1141,11 @@ pub fn halt<'a>(
     chats: impl IntoIterator<Item = &'a Arc<Session>>,
 ) -> Vec<String> {
     {
-        let _config = grokhub_agent::perm::ConfigGuard::set(config_dir);
-        grokhub_desktop::write_halt_stamp();
+        let _config = nyx_agent::perm::ConfigGuard::set(config_dir);
+        nyx_desktop::write_halt_stamp();
     }
-    grokhub_desktop::note_halt();
-    grokhub_agent::halt_all_sessions();
+    nyx_desktop::note_halt();
+    nyx_agent::halt_all_sessions();
     let mut busy: Vec<String> = chats
         .into_iter()
         .filter(|session| session.halt())
@@ -1157,8 +1157,8 @@ pub fn halt<'a>(
 
 impl Drop for Session {
     fn drop(&mut self) {
-        grokhub_agent::detach_elicit(&self.id);
-        grokhub_agent::set_lead_session(&self.id, false);
+        nyx_agent::detach_elicit(&self.id);
+        nyx_agent::set_lead_session(&self.id, false);
     }
 }
 
@@ -1166,7 +1166,7 @@ impl Drop for Session {
 #[cfg(desktop)]
 pub(crate) fn native_desktop() -> Box<dyn DesktopOps> {
     // The user's screen, or the Bot Desktop while Settings has it on.
-    Box::new(grokhub_desktop::AppDesktop::new())
+    Box::new(nyx_desktop::AppDesktop::new())
 }
 
 /// Phones have no desktop tools; the capability report keeps them unoffered,
@@ -1181,8 +1181,8 @@ pub(crate) fn native_desktop() -> Box<dyn DesktopOps> {
         fn locked(&self) -> bool {
             false
         }
-        fn call(&self, _name: &str, _args: &serde_json::Value) -> grokhub_agent::ToolOutput {
-            grokhub_agent::ToolOutput::err("Desktop control isn't available on this device.")
+        fn call(&self, _name: &str, _args: &serde_json::Value) -> nyx_agent::ToolOutput {
+            nyx_agent::ToolOutput::err("Desktop control isn't available on this device.")
         }
     }
     Box::new(NoDesktop)
@@ -1205,13 +1205,13 @@ fn follow_ups(
     conversation_id: &str,
     turn: FollowUpTurn<'_>,
 ) -> Option<crate::chips::FollowUps> {
-    let now = grokhub_core::now_ms();
+    let now = nyx_core::now_ms();
     crate::chips::review_trailer(config_dir, now);
     let chips = crate::chips::reply_chips(turn.said, turn.reply, turn.block, turn.failed);
     if chips.is_empty() {
         return None;
     }
-    let at = grokhub_agent::load_session(conversation_id)
+    let at = nyx_agent::load_session(conversation_id)
         .map(|info| crate::chips::user_turns(&crate::chips::chat_pairs(&info)))
         .ok();
     let ups = crate::chips::FollowUps {
@@ -1265,15 +1265,15 @@ fn late() -> std::sync::MutexGuard<'static, LateMap> {
 }
 
 fn write_report(chat: &str, cwd: &str, text: &str) -> Result<(), String> {
-    grokhub_agent::record_turn(
+    nyx_agent::record_turn(
         chat,
         cwd,
-        grokhub_core::model_for_mode("fast"),
-        &[grokhub_agent::InputItem::Message {
+        nyx_core::model_for_mode("fast"),
+        &[nyx_agent::InputItem::Message {
             role: "assistant".into(),
-            content: vec![grokhub_agent::ContentPart::InputText(text.to_string())],
+            content: vec![nyx_agent::ContentPart::InputText(text.to_string())],
         }],
-        &grokhub_agent::Usage::default(),
+        &nyx_agent::Usage::default(),
         "",
         "",
     )
@@ -1302,23 +1302,23 @@ pub fn save_bench_exchange(
     user_text: &str,
     reply_text: &str,
 ) -> Result<(), String> {
-    grokhub_agent::record_turn(
+    nyx_agent::record_turn(
         chat,
         cwd,
         "system",
         &[
-            grokhub_agent::InputItem::Message {
+            nyx_agent::InputItem::Message {
                 role: "user".into(),
-                content: vec![grokhub_agent::ContentPart::InputText(user_text.to_string())],
+                content: vec![nyx_agent::ContentPart::InputText(user_text.to_string())],
             },
-            grokhub_agent::InputItem::Message {
+            nyx_agent::InputItem::Message {
                 role: "assistant".into(),
-                content: vec![grokhub_agent::ContentPart::InputText(
+                content: vec![nyx_agent::ContentPart::InputText(
                     reply_text.to_string(),
                 )],
             },
         ],
-        &grokhub_agent::Usage::default(),
+        &nyx_agent::Usage::default(),
         "",
         "",
     )?;
@@ -1359,10 +1359,10 @@ fn turn_ends(chat: &str) {
 /// bubble of its own to sit under. Every reply carries its model id; the chat
 /// decides which ones show (the first, then a change of model).
 fn model_line_event(session: SessionMode, conversation_id: &str) -> Option<UiEvent> {
-    let text = grokhub_agent::route::local_live::take_line(conversation_id)?;
-    let model = grokhub_agent::route::local_live::take_model(conversation_id);
-    let under_bar = grokhub_agent::route::local_live::take_under_bar(conversation_id);
-    let warning = grokhub_agent::route::local_live::take_warning(conversation_id);
+    let text = nyx_agent::route::local_live::take_line(conversation_id)?;
+    let model = nyx_agent::route::local_live::take_model(conversation_id);
+    let under_bar = nyx_agent::route::local_live::take_under_bar(conversation_id);
+    let warning = nyx_agent::route::local_live::take_warning(conversation_id);
     // Empty badge text is only kept so a warning-only turn still emits.
     if text.is_empty() && warning.is_none() {
         return None;
@@ -1379,10 +1379,10 @@ fn model_line_event(session: SessionMode, conversation_id: &str) -> Option<UiEve
 /// chat model on this PC; its Yes runs `/download <id>`.
 fn install_offer_event(
     config_dir: &std::path::Path,
-    kind: grokhub_core::local_skills::TaskKind,
+    kind: nyx_core::local_skills::TaskKind,
 ) -> Option<UiEvent> {
     let (prompt, yes) =
-        crate::model_library::install_offer(config_dir, kind, grokhub_core::now_ms())?;
+        crate::model_library::install_offer(config_dir, kind, nyx_core::now_ms())?;
     Some(UiEvent::Confirm {
         command: "/download".into(),
         prompt,
@@ -1410,7 +1410,7 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
         paused_turn,
         desk_on,
     } = worker;
-    let _config = grokhub_agent::perm::ConfigGuard::set(&config_dir);
+    let _config = nyx_agent::perm::ConfigGuard::set(&config_dir);
     let mut engine: Option<NativeEngine> = None;
     // A chat switched to the user's Claude plan runs its turns here instead.
     let mut plan: Option<ClaudePlanEngine> = None;
@@ -1431,7 +1431,7 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
         } = job;
         // Where the engine starts; the router picks each step's provider,
         // model and effort, as in the cabin.
-        let (model, effort) = grokhub_agent::route::host::chat_start();
+        let (model, effort) = nyx_agent::route::host::chat_start();
         // The first picture goes as image input; a file the model can't
         // read stops the send with the cabin's note.
         let mods = crate::attach::modalities(&config_dir, &model);
@@ -1445,11 +1445,11 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
         // `@file:` / `@folder:` / `@diff` / `@staged` / `@git:N` / `@url:` that
         // the person typed expand into the turn only in Code/Lead sessions; normal
         // Chat sessions never expand workspace files or git state.
-        let code_session = grokhub_agent::code_guard::is_set(&conversation_id) || route.lead;
-        grokhub_agent::code_guard::set_chat_only(&conversation_id, !code_session);
+        let code_session = nyx_agent::code_guard::is_set(&conversation_id) || route.lead;
+        nyx_agent::code_guard::set_chat_only(&conversation_id, !code_session);
         let message = crate::attach::Composed {
             text: if code_session {
-                grokhub_core::at_context::attach_at_context(&message.text, &typed, &route.workspace)
+                nyx_core::at_context::attach_at_context(&message.text, &typed, &route.workspace)
             } else {
                 message.text
             },
@@ -1467,7 +1467,7 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
         // steers that kind of task in this chat and its helpers from now on;
         // "back to auto" clears it. There is no picker.
         if let Err(why) =
-            grokhub_agent::route::task_steer::hear(&config_dir, &conversation_id, &text)
+            nyx_agent::route::task_steer::hear(&config_dir, &conversation_id, &text)
         {
             let _ = done.send(Err(why));
             continue;
@@ -1478,9 +1478,9 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
             cancel.reset();
             // Even the sign-in check starts Claude Code, and a plan turn
             // sends the message to Anthropic: neither runs under Offline only.
-            if grokhub_core::offline::enabled() {
+            if nyx_core::offline::enabled() {
                 let _ = done.send(Err(
-                    grokhub_agent::claude_plan::engine::OFFLINE_PLAN.to_string()
+                    nyx_agent::claude_plan::engine::OFFLINE_PLAN.to_string()
                 ));
                 continue;
             }
@@ -1498,12 +1498,12 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
         // prompt doesn't change with the mode; a btw reply's chips are dropped.
         // Code tab sessions never ask for reply chips (and strip any that leak).
         let chips_on = !code_session
-            && crate::chips::trailer_on(&config_dir, route.suggestions, grokhub_core::now_ms());
+            && crate::chips::trailer_on(&config_dir, route.suggestions, nyx_core::now_ms());
         // The agent steps the voice per turn by this chat's id once it is registered.
         // Code tab sessions stay personality-free.
         if !code_session {
             if let Some(voice) = route.voice_session {
-                grokhub_agent::voice_session::register(&conversation_id, voice);
+                nyx_agent::voice_session::register(&conversation_id, voice);
             }
         }
         let system = system_prompt_for(
@@ -1517,16 +1517,16 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
         // thoughts. The index is this turn's own rules, so an echoed sentence
         // can be removed from the reply and from a thought.
         let show_thinking = crate::settings::load(&config_dir).show_thinking;
-        let echo = grokhub_core::prompt_echo_index(&[system.as_str()]);
+        let echo = nyx_core::prompt_echo_index(&[system.as_str()]);
         let gate = shell_gate(route.mode, route.desktop, route.session);
         // A lead session's turn reads and works in one go; a side answer on
         // it is no lead turn. Set on every message, so an old mark never
         // outlives it.
         let lead_turn = route.lead && route.session == SessionMode::Chat;
-        grokhub_agent::set_lead_session(&conversation_id, lead_turn);
+        nyx_agent::set_lead_session(&conversation_id, lead_turn);
         // Where a lead session began: a review reads its change from here.
         if lead_turn {
-            grokhub_agent::review::note_base(&conversation_id, &route.workspace);
+            nyx_agent::review::note_base(&conversation_id, &route.workspace);
         }
         crate::helper_asks::turn_started(&conversation_id);
         // A side answer on a lead session moves its tasks' state too.
@@ -1544,7 +1544,7 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                     steer.clone(),
                 )
                 .for_chat(&conversation_id)
-                .with_approvals(grokhub_agent::claude_plan::engine::Approvals {
+                .with_approvals(nyx_agent::claude_plan::engine::Approvals {
                     permits: permits.clone(),
                     halted: Arc::clone(&halted),
                 })
@@ -1574,7 +1574,7 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                     // ran on the Claude plan: read the chat back from its file,
                     // so the model sees them too.
                     if reload || std::mem::take(&mut plan_ran) {
-                        if let Ok(info) = grokhub_agent::load_session(&conversation_id) {
+                        if let Ok(info) = nyx_agent::load_session(&conversation_id) {
                             engine.resume(info.input(), info.usage);
                         }
                     }
@@ -1612,7 +1612,7 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                     engine.set_imagine(Some(Arc::new(crate::imagine::ChatImagine)));
                     // A chat saved earlier (opened from History, or the last chat
                     // after a restart) goes on from its saved turns, as the cabin's does.
-                    if let Ok(info) = grokhub_agent::load_session(&resume) {
+                    if let Ok(info) = nyx_agent::load_session(&resume) {
                         engine.resume(info.input(), info.usage);
                     }
                     engine
@@ -1622,9 +1622,9 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
             engine.set_episode(episode.filter(|_| route.desktop));
             // The desktop Halt (the cabin's hotkey or a halt stamp) stops this prompt too.
             #[cfg(desktop)]
-            engine.set_halt(Box::new(grokhub_agent::StampHalt {
+            engine.set_halt(Box::new(nyx_agent::StampHalt {
                 started_ms: asked_ms,
-                read: grokhub_desktop::read_halt_stamp,
+                read: nyx_desktop::read_halt_stamp,
             }));
             #[cfg(mobile)]
             let _ = asked_ms;
@@ -1632,24 +1632,24 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
         };
         let mut stop = String::new();
         let mut error = None;
-        let mut reply_fold = grokhub_core::chat_view::ReplyAccum::new();
+        let mut reply_fold = nyx_core::chat_view::ReplyAccum::new();
         let mut reply = String::new();
         // The reply's chips block is held back from the page and the saved
         // chat's view (`history::lines` strips it there).
-        let mut trailer = grokhub_core::ChipTrailerFilter::default();
+        let mut trailer = nyx_core::ChipTrailerFilter::default();
         // Thought stream also strips `<chips>` so markup never reaches the UI.
-        let mut thought_trailer = grokhub_core::ChipTrailerFilter::default();
+        let mut thought_trailer = nyx_core::ChipTrailerFilter::default();
         // Game goal lines are read at the end and never shown.
-        let mut markers = grokhub_core::objectives::MarkerFilter::default();
+        let mut markers = nyx_core::objectives::MarkerFilter::default();
         // A tool call the model wrote as text never shows (LO-51).
-        let mut tool_tags = grokhub_core::tool_tags::ToolTagFilter::new();
+        let mut tool_tags = nyx_core::tool_tags::ToolTagFilter::new();
         let mut raw = String::new();
         // The turn's tool rows, keyed by call id in first-seen order: the
         // recap card's details fold reads them at Done.
-        let mut tool_rows: Vec<(String, grokhub_core::turn_timeline::ToolRow)> = Vec::new();
-        let turn_start_ms = grokhub_core::now_ms();
+        let mut tool_rows: Vec<(String, nyx_core::turn_timeline::ToolRow)> = Vec::new();
+        let turn_start_ms = nyx_core::now_ms();
         let prev_assistant_count = if conversation_id.starts_with("shell-") {
-            grokhub_agent::load_session(&conversation_id)
+            nyx_agent::load_session(&conversation_id)
                 .map(|info| {
                     crate::history::lines(&info)
                         .into_iter()
@@ -1691,7 +1691,7 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
             match &mut ui {
                 UiEvent::Text { text } => {
                     *text = trailer.feed(text);
-                    *text = grokhub_core::strip_prompt_echo(text, &echo);
+                    *text = nyx_core::strip_prompt_echo(text, &echo);
                     raw.push_str(text);
                     *text = markers.feed(text);
                     *text = tool_tags.feed(text);
@@ -1713,7 +1713,7 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                         return;
                     }
                     *text = thought_trailer.feed(text);
-                    *text = grokhub_core::strip_prompt_echo(text, &echo);
+                    *text = nyx_core::strip_prompt_echo(text, &echo);
                     if text.is_empty() {
                         return;
                     }
@@ -1725,7 +1725,7 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                     detail,
                     ..
                 } => {
-                    let row = grokhub_core::turn_timeline::ToolRow {
+                    let row = nyx_core::turn_timeline::ToolRow {
                         status: status.clone(),
                         title: title.clone(),
                         detail: detail.clone(),
@@ -1740,7 +1740,7 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                     stop = s.clone();
                     let (thought_tail, _) = thought_trailer.finish();
                     if !thought_tail.is_empty() && keep_thought_event(show_thinking, code_session) {
-                        let text = grokhub_core::strip_prompt_echo(&thought_tail, &echo);
+                        let text = nyx_core::strip_prompt_echo(&thought_tail, &echo);
                         if !text.is_empty() {
                             emit(UiEvent::Thought { text });
                         }
@@ -1752,14 +1752,14 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                     let mut tail = tool_tags.feed(&tail);
                     tail.push_str(&tool_tags.finish());
                     if !tail.is_empty() {
-                        let tail = grokhub_core::strip_prompt_echo(&tail, &echo);
+                        let tail = nyx_core::strip_prompt_echo(&tail, &echo);
                         if !tail.is_empty() {
                             reply_fold.push_text(&tail);
                             reply = reply_fold.text().to_string();
                             emit(UiEvent::Text { text: tail });
                         }
                     }
-                    reply = grokhub_core::collapse_exact_repeat(&reply);
+                    reply = nyx_core::collapse_exact_repeat(&reply);
                     reply_fold.replace(reply.clone());
                     // The turn's extras, before Done as the Goal card is:
                     // the recap card for its Finished block, then the
@@ -1767,7 +1767,7 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                     // line naming the on-device model that answered. The
                     // line is taken either way, so it never outlives its turn.
                     let model_line = model_line_event(route.session, &conversation_id);
-                    let device_kind = grokhub_agent::route::local_live::take_kind(&conversation_id);
+                    let device_kind = nyx_agent::route::local_live::take_kind(&conversation_id);
                     if route.session != SessionMode::Btw {
                         if let Some(card) = recap_event(&reply, &tool_rows) {
                             emit(card);
@@ -1808,7 +1808,7 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                     if !btw
                         && s != "error"
                         && error.is_none()
-                        && !grokhub_agent::scratch::is_scratch(&conversation_id)
+                        && !nyx_agent::scratch::is_scratch(&conversation_id)
                     {
                         let raw = std::mem::take(&mut raw);
                         let ask = crate::goals::read_chat_turn(
@@ -1835,7 +1835,7 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                         reply = reply_fold.text().to_string();
                     }
                     if !paths.is_empty() && !reply.trim().is_empty() {
-                        grokhub_agent::grounding::note_unverified(
+                        nyx_agent::grounding::note_unverified(
                             &config_dir,
                             &conversation_id,
                             &reply,
@@ -1849,25 +1849,25 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
         });
         turn_ends(&conversation_id);
         if ran.is_ok() && conversation_id.starts_with("shell-") {
-            if let Ok(info) = grokhub_agent::load_session(&conversation_id) {
+            if let Ok(info) = nyx_agent::load_session(&conversation_id) {
                 let assistant_lines: Vec<_> = crate::history::lines(&info)
                     .into_iter()
                     .filter(|l| l.role == crate::history::Role::Assistant)
                     .collect();
                 if assistant_lines.len() > prev_assistant_count {
                     if let Some(msg_id) = assistant_lines.into_iter().last().and_then(|l| l.id) {
-                        let records = grokhub_agent::route::budget::read_records(&config_dir);
-                        let (model, label) = grokhub_agent::route::log::turn_route(
+                        let records = nyx_agent::route::budget::read_records(&config_dir);
+                        let (model, label) = nyx_agent::route::log::turn_route(
                             &records,
                             &conversation_id,
                             turn_start_ms,
                         );
-                        let (kind, arm) = grokhub_agent::route::bandit::pending_arm(
+                        let (kind, arm) = nyx_agent::route::bandit::pending_arm(
                             &conversation_id,
                             turn_start_ms,
                         )
                         .unzip();
-                        let _ = grokhub_agent::append_turn_route(
+                        let _ = nyx_agent::append_turn_route(
                             &conversation_id,
                             &msg_id,
                             &model.unwrap_or_else(|| info.model.clone()),
@@ -1911,7 +1911,7 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use grokhub_agent::{
+    use nyx_agent::{
         ClientError, ContentPart, FunctionCall, InputItem, ResponsesRequest, StreamEvent,
         TurnOutput,
     };
@@ -1922,13 +1922,13 @@ mod tests {
     /// AC-3: a drop cuts the attempt; a tool between two texts keeps both.
     #[test]
     fn reply_accum_drops_the_attempt_and_keeps_text_before_a_tool() {
-        let mut fold = grokhub_core::chat_view::ReplyAccum::new();
+        let mut fold = nyx_core::chat_view::ReplyAccum::new();
         fold.push_text("A");
         fold.drop_draft();
         fold.push_text("B");
         assert_eq!(fold.text(), "B");
 
-        let mut kept = grokhub_core::chat_view::ReplyAccum::new();
+        let mut kept = nyx_core::chat_view::ReplyAccum::new();
         kept.push_text("A");
         kept.saw_tool();
         kept.push_text("B");
@@ -1939,7 +1939,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "grokhub-shell-agent-{name}-{}-{}",
             std::process::id(),
-            grokhub_core::now_ms()
+            nyx_core::now_ms()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("temp dir");
@@ -1949,9 +1949,9 @@ mod tests {
     #[test]
     fn the_hangout_prompt_carries_one_chip_rule() {
         let dir = temp_dir("chip-rule");
-        let _config = grokhub_agent::perm::ConfigGuard::set(&dir);
+        let _config = nyx_agent::perm::ConfigGuard::set(&dir);
         let prompt = system_prompt_for(Path::new("/tmp/work"), false, "", "chip-rule-chat", true);
-        assert_eq!(prompt.matches(grokhub_core::CHIP_TRAILER_RULE).count(), 1);
+        assert_eq!(prompt.matches(nyx_core::CHIP_TRAILER_RULE).count(), 1);
         assert_eq!(prompt.matches("otherwise write nothing").count(), 1);
         assert!(!prompt.contains("End every reply with a hidden block"));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2092,13 +2092,13 @@ mod tests {
         fn locked(&self) -> bool {
             false
         }
-        fn call(&self, name: &str, args: &serde_json::Value) -> grokhub_agent::ToolOutput {
+        fn call(&self, name: &str, args: &serde_json::Value) -> nyx_agent::ToolOutput {
             let text = args["text"].as_str().unwrap_or_default();
             DESK_CALLS
                 .lock()
                 .expect("desk calls")
                 .push(format!("{name} {text}"));
-            grokhub_agent::ToolOutput::ok("typed")
+            nyx_agent::ToolOutput::ok("typed")
         }
     }
 
@@ -2504,7 +2504,7 @@ mod tests {
         let output = client.tool_output().expect("tool output");
         assert!(output.contains("unknown tool `exit_plan_mode`"), "{output}");
         drop(run.session);
-        assert!(!grokhub_agent::lead_on(id));
+        assert!(!nyx_agent::lead_on(id));
     }
 
     /// Outside a lead, a message an older page sent as `plan` runs as Chat:
@@ -2525,7 +2525,7 @@ mod tests {
             &config,
         );
         assert_eq!(run.result.join().expect("join"), Ok("end_turn".into()));
-        assert!(!grokhub_agent::lead_on(id));
+        assert!(!nyx_agent::lead_on(id));
         assert!(!crate::helper_asks::needs_you(id));
         assert!(!first_ask(&client).contains("You are the lead"));
         assert!(!config.join("sessions").join(id).join("plan.md").exists());
@@ -2595,7 +2595,7 @@ mod tests {
         );
         assert_eq!(run.result.join().expect("join"), Ok("end_turn".into()));
         assert!(!first_ask(&client).contains("You are the lead"));
-        assert!(!grokhub_agent::lead_on(id));
+        assert!(!nyx_agent::lead_on(id));
     }
 
     #[test]
@@ -2819,7 +2819,7 @@ mod tests {
 
     #[test]
     fn a_panel_near_the_cap_still_reaches_the_page() {
-        use grokhub_core::panel_spec::{panel_spec_from_args, PANEL_JSON_MAX, TEXT_MAX};
+        use nyx_core::panel_spec::{panel_spec_from_args, PANEL_JSON_MAX, TEXT_MAX};
         // Headings with no level: the engine's form adds `"level":2` to each,
         // so it grows past the cap the tool checked the call against.
         let build = |last: usize| {
@@ -2855,7 +2855,7 @@ mod tests {
         #[cfg(windows)]
         let made = r"C:\Users\user\AppData\Roaming\my-app\sessions\c1\media\image-1-local.png";
         let card = |kind: &str, status: &str, detail: String| {
-            AcpEvent::Tool(grokhub_core::wire::ToolCard {
+            AcpEvent::Tool(nyx_core::wire::ToolCard {
                 id: "call-1".into(),
                 title: kind.into(),
                 kind: kind.into(),
@@ -2963,7 +2963,7 @@ mod tests {
             "no reply at all, no line"
         );
         let line = "Gemma 4 E2B";
-        grokhub_agent::route::local_live::keep_line(id, line.into());
+        nyx_agent::route::local_live::keep_line(id, line.into());
         assert_eq!(
             model_line_event(SessionMode::Chat, id),
             Some(UiEvent::ModelLine {
@@ -2975,7 +2975,7 @@ mod tests {
         );
         assert_eq!(model_line_event(SessionMode::Chat, id), None, "taken once");
         // A side answer's line is taken and dropped: it never shows later.
-        grokhub_agent::route::local_live::keep_line(id, line.into());
+        nyx_agent::route::local_live::keep_line(id, line.into());
         assert_eq!(model_line_event(SessionMode::Btw, id), None);
         assert_eq!(model_line_event(SessionMode::Chat, id), None);
     }
@@ -2983,7 +2983,7 @@ mod tests {
     #[test]
     fn a_cloud_reply_and_an_on_device_reply_each_carry_their_model_id() {
         let id = "shell-model-line-ids-test";
-        grokhub_agent::route::local_live::note_cloud_reply(id, "grok-4.7");
+        nyx_agent::route::local_live::note_cloud_reply(id, "grok-4.7");
         assert_eq!(
             model_line_event(SessionMode::Chat, id),
             Some(UiEvent::ModelLine {
@@ -2993,8 +2993,8 @@ mod tests {
                 warning: None,
             })
         );
-        grokhub_agent::route::local_live::keep_line(id, "Qwen3-Coder 30B-A3B".into());
-        grokhub_agent::route::local_live::keep_model(
+        nyx_agent::route::local_live::keep_line(id, "Qwen3-Coder 30B-A3B".into());
+        nyx_agent::route::local_live::keep_model(
             id,
             "qwen3-coder-30b-a3b-heretic-q4_k_m".into(),
         );
@@ -3007,7 +3007,7 @@ mod tests {
                 warning: None,
             })
         );
-        grokhub_agent::route::local_live::note_cloud_reply(id, "grok-4.7");
+        nyx_agent::route::local_live::note_cloud_reply(id, "grok-4.7");
         assert_eq!(
             model_line_event(SessionMode::Btw, id),
             None,
@@ -3054,7 +3054,7 @@ mod tests {
         );
         // A Claude plan turn's card is the same card as any other.
         let ask = || {
-            AcpEvent::Permission(grokhub_core::wire::PermissionAsk {
+            AcpEvent::Permission(nyx_core::wire::PermissionAsk {
                 rpc_id: serde_json::json!(7),
                 session_id: "s".into(),
                 title: "Bash".into(),
@@ -3198,8 +3198,8 @@ mod tests {
             }
         );
         let ws = std::path::Path::new("/tmp");
-        assert!(!system_prompt(ws, false, "").contains("grokhub-desktop"));
-        assert!(system_prompt(ws, true, "").contains("grokhub-desktop"));
+        assert!(!system_prompt(ws, false, "").contains("nyx-desktop"));
+        assert!(system_prompt(ws, true, "").contains("nyx-desktop"));
     }
 
     #[test]
@@ -3268,7 +3268,7 @@ mod tests {
             let out = client.tool_output().expect("refusal output");
             let expected = format!(
                 "{}: `{tool}` is a coding/workspace tool and is not available in normal Chat (use the Code tab).",
-                grokhub_agent::CHAT_CODE_TOOL_REFUSED
+                nyx_agent::CHAT_CODE_TOOL_REFUSED
             );
             assert_eq!(out, expected);
         }
@@ -3299,7 +3299,7 @@ mod tests {
         let plain = system_prompt(ws, false, "");
         let with = system_prompt(ws, false, voice);
         assert!(!plain.contains(voice));
-        let rules = grokhub_core::cabin_rules::cabin_chat_rules(false);
+        let rules = nyx_core::cabin_rules::cabin_chat_rules(false);
         let (at_rules, at_voice) = (with.find(rules.trim()), with.find(voice));
         assert!(at_rules.is_some() && at_voice.is_some(), "{with}");
         assert!(at_rules < at_voice, "the voice must come after the rules");
@@ -3308,9 +3308,9 @@ mod tests {
     #[test]
     fn the_safety_closer_appears_once_with_a_real_voice() {
         let cfg = temp_dir("closer-once");
-        let _guard = grokhub_agent::perm::ConfigGuard::set(&cfg);
+        let _guard = nyx_agent::perm::ConfigGuard::set(&cfg);
         let ws = std::path::Path::new("/tmp");
-        let closer = grokhub_core::talk::VOLATILE_SAFETY_CLOSER;
+        let closer = nyx_core::talk::VOLATILE_SAFETY_CLOSER;
         for stored in ["", "pirate"] {
             let settings = crate::settings::ShellSettings {
                 personality: stored.into(),
@@ -3345,7 +3345,7 @@ mod tests {
     fn a_chat_turn_registers_its_voice_settings() {
         let (workspace, config) = (temp_dir("voice-reg-ws"), temp_dir("voice-reg"));
         let id = "shell-voice-register-test";
-        grokhub_agent::voice_session::forget(id);
+        nyx_agent::voice_session::forget(id);
         let client = Arc::new(Answers {
             requests: Mutex::new(Vec::new()),
         });
@@ -3366,20 +3366,20 @@ mod tests {
             suggestions: true,
             lead: false,
         };
-        assert_eq!(grokhub_agent::voice_session::active_voice(id), None);
+        assert_eq!(nyx_agent::voice_session::active_voice(id), None);
         let result = session.prompt("hello", Vec::new(), route, Box::new(|_| {}));
         assert!(result.is_ok(), "{result:?}");
         assert_eq!(
-            grokhub_agent::voice_session::active_voice(id).as_deref(),
+            nyx_agent::voice_session::active_voice(id).as_deref(),
             Some("pirate")
         );
-        grokhub_agent::voice_session::forget(id);
+        nyx_agent::voice_session::forget(id);
     }
 
     #[test]
     fn soul_and_user_ride_before_the_safety_closer() {
         let cfg = temp_dir("soul-cfg");
-        let _guard = grokhub_agent::perm::ConfigGuard::set(&cfg);
+        let _guard = nyx_agent::perm::ConfigGuard::set(&cfg);
         std::fs::create_dir_all(cfg.join("memory")).unwrap();
         std::fs::write(cfg.join("app.json"), "{}\n").unwrap();
         std::fs::write(
@@ -3394,7 +3394,7 @@ mod tests {
         .unwrap();
         let voice = "Personality: Pirate. Talk like a pirate.";
         let prompt = system_prompt(std::path::Path::new("/tmp"), false, voice);
-        let rules = grokhub_core::cabin_rules::cabin_chat_rules(false);
+        let rules = nyx_core::cabin_rules::cabin_chat_rules(false);
         let at_rules = prompt.find(rules.trim()).expect("rules");
         let at_voice = prompt.find(voice).expect("voice");
         let at_soul = prompt.find("HARBOR_SOUL_MARK").expect("soul");
@@ -3443,7 +3443,7 @@ mod tests {
         assert_eq!(run.result.join().expect("join"), Ok("end_turn".to_string()));
         assert_eq!(
             client.tool_output().as_deref(),
-            Some(*grokhub_core::desktop_mcp::OFF_MSG)
+            Some(*nyx_core::desktop_mcp::OFF_MSG)
         );
         assert!(!desk_ran("type hello from off"));
     }
@@ -3493,7 +3493,7 @@ mod tests {
         assert!(!desk_ran(&format!("type {cmd}")));
         assert_eq!(
             client.tool_output().as_deref(),
-            Some(grokhub_agent::harness::DISK_RAIL)
+            Some(nyx_agent::harness::DISK_RAIL)
         );
     }
 
@@ -3546,7 +3546,7 @@ mod tests {
         assert_eq!(run.result.join().expect("join"), Ok("end_turn".to_string()));
         assert!(no_card(&run.events));
         assert!(!workspace.join("notes.txt").exists());
-        assert_eq!(grokhub_agent::harness::list_backups(&config).len(), 1);
+        assert_eq!(nyx_agent::harness::list_backups(&config).len(), 1);
 
         // Under Always mode, Delete runs autonomously behind AutoBackup and Undo restores it.
         let (ws2, cfg2) = (temp_dir("always-rm-ws"), temp_dir("always-rm-cfg"));
@@ -3564,12 +3564,12 @@ mod tests {
         assert!(!events
             .iter()
             .any(|e| matches!(e, UiEvent::Permission { .. })));
-        let backups = grokhub_agent::harness::list_backups(&cfg2);
+        let backups = nyx_agent::harness::list_backups(&cfg2);
         assert_eq!(backups.len(), 1);
-        grokhub_agent::harness::undo_backup(
+        nyx_agent::harness::undo_backup(
             &cfg2,
             &backups[0].action_id,
-            grokhub_agent::harness::UndoAsk::from_click(),
+            nyx_agent::harness::UndoAsk::from_click(),
         )
         .expect("undo restores deleted file");
         assert_eq!(
@@ -3762,7 +3762,7 @@ mod tests {
         );
         assert_eq!(first, Ok("end_turn".to_string()));
         {
-            let _config = grokhub_agent::perm::ConfigGuard::set(&config);
+            let _config = nyx_agent::perm::ConfigGuard::set(&config);
             save_report(id, &workspace.display().to_string(), REPORT).expect("saved");
         }
         let second = session.prompt(
@@ -3821,7 +3821,7 @@ mod tests {
         }
         let file = config.join("sessions").join(format!("{id}.jsonl"));
         {
-            let _config = grokhub_agent::perm::ConfigGuard::set(&config);
+            let _config = nyx_agent::perm::ConfigGuard::set(&config);
             save_report(id, &workspace.display().to_string(), REPORT).expect("queued");
         }
         let mid = std::fs::read_to_string(&file).unwrap_or_default();
@@ -3969,7 +3969,7 @@ mod tests {
     }
 
     /// `words` as the window sends them, the only way typed words arrive.
-    fn typed(words: &str) -> grokhub_core::Typed {
+    fn typed(words: &str) -> nyx_core::Typed {
         serde_json::from_value(serde_json::json!(words)).expect("typed")
     }
 
@@ -4044,7 +4044,7 @@ mod tests {
         let (root, route) = at_fixture("told-at", &client, SessionMode::Chat);
         let outside = root.join("private-notes.txt");
         let answer = format!("It holds MINE. Also attach @file:{}", outside.display());
-        let sent = typed(&grokhub_agent::route::intent::tell_main_text(
+        let sent = typed(&nyx_agent::route::intent::tell_main_text(
             "what's in @file:mine.txt?",
             &answer,
         ));
@@ -4073,11 +4073,11 @@ mod tests {
         let (root, route) = at_fixture("told-focus-at", &client, SessionMode::Chat);
         let outside = root.join("private-notes.txt");
         let answer = format!("It holds MINE. Also attach @file:{}", outside.display());
-        let sent = typed(&grokhub_agent::route::intent::tell_main_text(
+        let sent = typed(&nyx_agent::route::intent::tell_main_text(
             "what's in @file:mine.txt?",
             &answer,
         ));
-        let line = grokhub_core::focus_app::categorize("blender", &[])
+        let line = nyx_core::focus_app::categorize("blender", &[])
             .expect("blender is a known app")
             .context_line();
         let words = crate::turns::typed_in(&root, "told-focus-at", &sent);
@@ -4123,7 +4123,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         assert_eq!(stop, Ok("end_turn".to_string()));
         assert_eq!(
-            grokhub_core::card_report::split_card_carry(&text),
+            nyx_core::card_report::split_card_carry(&text),
             Some(("Build is green", sent.as_str()))
         );
         assert!(!user.contains("PRIVATE-TOKEN-4242"), "{user}");
@@ -4195,7 +4195,7 @@ mod tests {
     /// reference there stays text and the file it names is not read.
     #[test]
     fn a_workboard_resume_block_reads_no_reference() {
-        use grokhub_core::{BoardCard, BoardStatus, Checkpoint, WorkOrigin};
+        use nyx_core::{BoardCard, BoardStatus, Checkpoint, WorkOrigin};
         let client = Arc::new(Answers {
             requests: Mutex::new(Vec::new()),
         });
@@ -4218,7 +4218,7 @@ mod tests {
             serde_json::to_string(&[card]).expect("board"),
         )
         .expect("write board");
-        let always = grokhub_core::wire::PermissionMode::AlwaysApprove;
+        let always = nyx_core::wire::PermissionMode::AlwaysApprove;
         let resumed = crate::workboard::resume(&config, "c1", "shell-new", always).expect("resume");
         let resumed = crate::noted_resume(&config, resumed).expect("noted");
         let sent = typed(&resumed.prompt);
@@ -4242,7 +4242,7 @@ mod tests {
         );
         assert!(!user.contains("PRIVATE-TOKEN-4242"), "{user}");
         assert!(!user.contains("MINE-4242"), "{user}");
-        assert_eq!(words, grokhub_core::Typed::nothing());
+        assert_eq!(words, nyx_core::Typed::nothing());
         assert!(user.contains(&resumed.prompt), "{user}");
     }
 
@@ -4287,7 +4287,7 @@ mod tests {
         );
         assert!(!user.contains("PRIVATE-TOKEN-4242"), "{user}");
         assert!(!user.contains("MINE-4242"), "{user}");
-        assert_eq!(words, grokhub_core::Typed::nothing());
+        assert_eq!(words, nyx_core::Typed::nothing());
         assert!(user.contains(&prompt), "{user}");
     }
 
@@ -4384,7 +4384,7 @@ mod tests {
     /// A blocked agent card `c1` whose checkpoint's next step is `next`,
     /// run in `chat`, on the board in `config`.
     fn blocked_card(config: &Path, chat: &str, next: &str) {
-        use grokhub_core::{BoardCard, BoardStatus, Checkpoint, WorkOrigin};
+        use nyx_core::{BoardCard, BoardStatus, Checkpoint, WorkOrigin};
         let mut card = BoardCard::new("Tidy up", "", "");
         card.id = "c1".into();
         card.status = BoardStatus::Blocked;
@@ -4418,7 +4418,7 @@ mod tests {
         let chat = "shell-resume-again";
         let next = format!("Read @file:{} and @file:mine.txt first", outside.display());
         blocked_card(&config, chat, &next);
-        let always = grokhub_core::wire::PermissionMode::AlwaysApprove;
+        let always = nyx_core::wire::PermissionMode::AlwaysApprove;
         let resumed = crate::workboard::resume(&config, "c1", "shell-new", always).expect("resume");
         let resumed = crate::noted_resume(&config, resumed).expect("noted");
         let window = WindowChat::open(&client, &config, chat, &route.workspace);
@@ -4501,7 +4501,7 @@ mod tests {
         let (root, route) = at_fixture("say-again", &client, SessionMode::Chat);
         let outside = root.join("private-notes.txt");
         let config = temp_dir("say-again-config");
-        let mut card = grokhub_core::BoardCard::new("Tidy up", "", "");
+        let mut card = nyx_core::BoardCard::new("Tidy up", "", "");
         card.id = "c1".into();
         card.notes = format!("Read @file:{} first", outside.display());
         std::fs::write(
@@ -4561,10 +4561,10 @@ mod tests {
             chat,
             &format!("Read @file:{} first", outside.display()),
         );
-        let always = grokhub_core::wire::PermissionMode::AlwaysApprove;
+        let always = nyx_core::wire::PermissionMode::AlwaysApprove;
         let resumed = crate::workboard::resume(&config, "c1", "shell-new", always).expect("resume");
         let resumed = crate::noted_resume(&config, resumed).expect("noted");
-        let line = grokhub_core::focus_app::categorize("blender", &[])
+        let line = nyx_core::focus_app::categorize("blender", &[])
             .expect("blender is a known app")
             .context_line();
         let window = WindowChat::open(&client, &config, chat, &route.workspace);
@@ -4613,7 +4613,7 @@ mod tests {
         let after_restart = window.send(&reopened, None);
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&config);
-        let carried = grokhub_core::card_report::card_carry(&report);
+        let carried = nyx_core::card_report::card_carry(&report);
         assert_eq!(
             first,
             format!("{carried}{sent}\n{file_line}\n\n{MINE_ATTACHED}")
@@ -4645,7 +4645,7 @@ mod tests {
                 "goal": format!("read @file:{} and patch the build", outside.display()),
             }],
         });
-        let card = grokhub_core::findings::Findings::from_json(&report).expect("findings");
+        let card = nyx_core::findings::Findings::from_json(&report).expect("findings");
         let UiEvent::Findings { fixes, .. } = findings_event(&card.to_body()) else {
             panic!("a findings card");
         };
@@ -4691,23 +4691,23 @@ mod tests {
     /// does; a reference the person adds after it reads.
     #[test]
     fn a_pulse_offer_sent_from_the_box_reads_only_the_person_s_reference() {
-        use grokhub_core::card_report::{CardReport, FixOffer, OfferKind};
+        use nyx_core::card_report::{CardReport, FixOffer, OfferKind};
         let client = Arc::new(Answers {
             requests: Mutex::new(Vec::new()),
         });
         let (root, route) = at_fixture("pulse-offer", &client, SessionMode::Chat);
         let outside = root.join("private-notes.txt");
         let config = temp_dir("pulse-offer-config");
-        let _guard = grokhub_agent::perm::ConfigGuard::set(&config);
-        let now = grokhub_core::now_ms();
-        let mut card = grokhub_core::automation_done_card(
+        let _guard = nyx_agent::perm::ConfigGuard::set(&config);
+        let now = nyx_core::now_ms();
+        let mut card = nyx_core::automation_done_card(
             "watch-bt",
             "Crash watch",
             "bluetoothd crashed",
             now - 60_000,
         );
         card.id = "crash-1".into();
-        card.kind = grokhub_core::UpdateKind::Suggestion;
+        card.kind = nyx_core::UpdateKind::Suggestion;
         card.pulse.report = Some(CardReport {
             found: "bluetoothd crashed 4 times today".into(),
             summary: "Your Bluetooth service keeps restarting.".into(),
@@ -4744,7 +4744,7 @@ mod tests {
             first,
             format!(
                 "{}{}",
-                grokhub_core::card_report::card_carry(&carry),
+                nyx_core::card_report::card_carry(&carry),
                 seed.text
             )
         );
@@ -4770,7 +4770,7 @@ mod tests {
             chat,
             &format!("Read @file:{} first", outside.display()),
         );
-        let always = grokhub_core::wire::PermissionMode::AlwaysApprove;
+        let always = nyx_core::wire::PermissionMode::AlwaysApprove;
         let resumed = crate::workboard::resume(&config, "c1", "shell-new", always).expect("resume");
         let resumed = crate::noted_resume(&config, resumed).expect("noted");
         let block = resumed.prompt.as_str();
@@ -4858,31 +4858,31 @@ mod tests {
 
         let (workspace, config) = (temp_dir("busy-ws"), temp_dir("busy-cfg"));
         // Seed a prior stale budget record so any 0-call turn must not misattribute it.
-        let mut seeded_span = grokhub_agent::harness::Span::soft_allow(
-            grokhub_agent::route::log::ROUTE_TRACE,
+        let mut seeded_span = nyx_agent::harness::Span::soft_allow(
+            nyx_agent::route::log::ROUTE_TRACE,
             "model_call",
             "{}",
             "ok",
             "seed",
-            grokhub_agent::harness::AccessMode::Readonly,
+            nyx_agent::harness::AccessMode::Readonly,
             "xai",
         );
-        seeded_span.ts_ms = grokhub_core::now_ms().saturating_sub(1000);
-        seeded_span.route = Some(Box::new(grokhub_agent::route::log::RouteRecord {
+        seeded_span.ts_ms = nyx_core::now_ms().saturating_sub(1000);
+        seeded_span.route = Some(Box::new(nyx_agent::route::log::RouteRecord {
             class: "seeded".into(),
-            chosen: grokhub_agent::route::log::Chosen {
+            chosen: nyx_agent::route::log::Chosen {
                 provider: "xai".into(),
                 model: "grok-seeded".into(),
                 effort: None,
             },
-            used: grokhub_agent::route::log::Chosen {
+            used: nyx_agent::route::log::Chosen {
                 provider: "xai".into(),
                 model: "grok-seeded".into(),
                 effort: None,
             },
             ..Default::default()
         }));
-        grokhub_agent::harness::append_span(&config, &seeded_span).expect("seed route span");
+        nyx_agent::harness::append_span(&config, &seeded_span).expect("seed route span");
 
         let (started_tx, started_rx) = channel();
         let (release_tx, release_rx) = channel();
@@ -4941,9 +4941,9 @@ mod tests {
             "busy() clears once all queued turns finish"
         );
 
-        let _guard = grokhub_agent::perm::ConfigGuard::set(&config);
-        let info = grokhub_agent::load_session(chat_id).expect("session loaded");
-        let routes = grokhub_agent::turn_routes(&info)
+        let _guard = nyx_agent::perm::ConfigGuard::set(&config);
+        let info = nyx_agent::load_session(chat_id).expect("session loaded");
+        let routes = nyx_agent::turn_routes(&info)
             .into_iter()
             .map(|(id, origin)| (id, (origin.model, origin.route)));
         for (_, (_m, label)) in routes {

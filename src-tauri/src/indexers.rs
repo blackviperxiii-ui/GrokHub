@@ -1,6 +1,6 @@
 //! The local indexers, while the cabin is closed: the scopes allowed in
 //! Settings → Permissions are read on a low-priority thread, one scope a
-//! look, each at most every 10 minutes (`grokhub_agent::indexers::Scheduler`,
+//! look, each at most every 10 minutes (`nyx_agent::indexers::Scheduler`,
 //! which also stops on battery, in quiet hours and while private data is
 //! locked). Facts land sealed in the memory repo, and Permissions shows them.
 //!
@@ -14,12 +14,12 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use grokhub_agent::indexers::fs::{IndexFs, RealFs};
-use grokhub_agent::indexers::paths::PlatformDirs;
-use grokhub_agent::indexers::power::{OsPower, PowerSource};
-use grokhub_agent::indexers::system_state::{OsProbe, SystemProbe};
-use grokhub_agent::indexers::{Scheduler, TickEnv, TickOutcome};
-use grokhub_core::scheduler_lease::{read_lease, shell_may_fire};
+use nyx_agent::indexers::fs::{IndexFs, RealFs};
+use nyx_agent::indexers::paths::PlatformDirs;
+use nyx_agent::indexers::power::{OsPower, PowerSource};
+use nyx_agent::indexers::system_state::{OsProbe, SystemProbe};
+use nyx_agent::indexers::{Scheduler, TickEnv, TickOutcome};
+use nyx_core::scheduler_lease::{read_lease, shell_may_fire};
 
 /// How often the thread looks. The scheduler's rescan time bounds real reads.
 const EVERY: Duration = Duration::from_secs(60);
@@ -90,7 +90,7 @@ impl Driver {
         }
         // The chat Chat has open, as the window last set it.
         let settings = crate::settings::load(cx.config_dir);
-        if grokhub_agent::scratch::is_scratch(&settings.last_chat) {
+        if nyx_agent::scratch::is_scratch(&settings.last_chat) {
             return Step::Held(Hold::Scratch);
         }
         let clock = crate::scheduler::local_clock(cx.now, offset);
@@ -117,7 +117,7 @@ where
     let _ = std::thread::Builder::new()
         .name("indexers".into())
         .spawn(move || {
-            grokhub_agent::indexers::power::lower_thread_priority();
+            nyx_agent::indexers::power::lower_thread_priority();
             let dirs = PlatformDirs::from_env();
             let mut driver = Driver::default();
             loop {
@@ -125,7 +125,7 @@ where
                 let cx = Cx {
                     config_dir: &config_dir,
                     pid: std::process::id(),
-                    now: grokhub_core::now_ms(),
+                    now: nyx_core::now_ms(),
                     offset_min: crate::scheduler::utc_offset(),
                     busy: busy(),
                 };

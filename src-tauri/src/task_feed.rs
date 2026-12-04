@@ -51,7 +51,7 @@ pub fn touch(chat: &str) {
 /// The chats to nudge this tick: the shell's own and the agent's, sorted,
 /// each once.
 pub fn take() -> Vec<String> {
-    merge(feed().take(), grokhub_agent::drain_task_changes())
+    merge(feed().take(), nyx_agent::drain_task_changes())
 }
 
 fn merge(shell: Vec<String>, agent: Vec<String>) -> Vec<String> {

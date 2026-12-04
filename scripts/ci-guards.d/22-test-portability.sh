@@ -5,7 +5,7 @@
 #      bare word on its own line — see #2370),
 #   2) a hardcoded `/tmp/` path,
 #   3) an assert that hand-joins path parts with `/` via format! or "+ \"/\" +".
-# Approved path: grokhub_core::test_support::shell ({echo_line, fail_with, tmp_*}).
+# Approved path: nyx_core::test_support::shell ({echo_line, fail_with, tmp_*}).
 # Baseline lists today's hits; only new ones fail. Shrink the baseline when
 # you clean a hit up.
 BASELINE="scripts/ci-guards.d/baselines/22-test-portability.txt"
@@ -112,7 +112,7 @@ if new:
     print(
         "ci-guards: new Windows-unsafe test patterns "
         f"({len(new)} new / {len(current)} total). "
-        "Use grokhub_core::test_support::shell "
+        "Use nyx_core::test_support::shell "
         "(echo_line, fail_with, tmp_dir/tmp_path), or raise the baseline "
         f"in {baseline_path} with a reason:",
         file=sys.stderr,

@@ -65,7 +65,7 @@ BFCL-V4 and TAU2 rows, 262,144 context),
 [gpt-oss-20b card](https://huggingface.co/openai/gpt-oss-20b),
 [Ministral 3 14B card](https://huggingface.co/mistralai/Ministral-3-14B-Instruct-2512),
 [official BFCL V4 board CSV](https://gorilla.cs.berkeley.edu/data_overall.csv).
-`run_mb` is from `crates/grokhub-core/data/local_catalog.toml` in this repo.
+`run_mb` is from `crates/nyx-core/data/local_catalog.toml` in this repo.
 
 What the table does not say, stated plainly:
 
@@ -108,7 +108,7 @@ Everything below is an offline script a maintainer runs by hand.
 
 Local logs hold little. The trajectory file keeps only the commands, pass or fail, and a
 200-character excerpt with secrets redacted (`TRAJECTORY_EXCERPT_CHARS`, `clip_excerpt`
-in `crates/grokhub-core/src/trajectory.rs`), and rotates at 2 MiB. `outcomes.jsonl` and
+in `crates/nyx-core/src/trajectory.rs`), and rotates at 2 MiB. `outcomes.jsonl` and
 the run metrics hold per-task results and tokens, with no reply text. `PRIVACY.md`
 says the app has no telemetry and data stays on the computer. **These logs are not
 training-grade**: they lack tool arguments, tool results and full replies.
@@ -118,7 +118,7 @@ training-grade**: they lack tool arguments, tool results and full replies.
 1. **Synthetic tasks (default).** Run Loadout-style tasks against an online model
    through the router's planner/executor path, in a throwaway workspace and config, with
    the existing live eval harness
-   (`crates/grokhub-agent/src/eval/live.rs`: fresh workspace per try, cost cap
+   (`crates/nyx-agent/src/eval/live.rs`: fresh workspace per try, cost cap
    `MAX_BUDGET_USD` of $5 per run). No user data enters the set. The harness already
    scores each try with literal checks (`all`, `any`, `none`, `file_after`, required
    tool calls), so "correct" is machine-decided.
@@ -143,7 +143,7 @@ Keep a trajectory only if all of these hold:
 ### Redaction
 
 Reuse what exists: `redact_secrets` and `redact_for_share`
-(`crates/grokhub-core/src/redact.rs`) and `redact_pii` (`crates/grokhub-core/src/pii.rs`,
+(`crates/nyx-core/src/redact.rs`) and `redact_pii` (`crates/nyx-core/src/pii.rs`,
 emails, phones, cards, SSN-shaped numbers, street addresses). Add what is missing:
 home-folder paths rewritten to `/home/user`, and a name list. Synthetic tasks only
 contain invented names, so the name list matters for source 2 alone. Then fail closed:
@@ -257,7 +257,7 @@ takes the GPU for hours, so it cannot overlap with gaming.
   Adapters can load at scale 0 and be switched on later, so one server serves both arms.
 - **Harness:** the live eval already has a `LocalClient` that sends every call to the
   local model server with tools included
-  (`crates/grokhub-agent/src/eval/live_shape.rs`), and 38 tasks, 20 of them in the
+  (`crates/nyx-agent/src/eval/live_shape.rs`), and 38 tasks, 20 of them in the
   regression set (`live_tests.rs`). Keep these 38 **out of the training pool**: generate
   training tasks from separate templates, so the eval stays held out.
 - **Metrics:** pass@1 and pass^k per task (the harness's own report), tool-call schema

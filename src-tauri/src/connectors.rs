@@ -7,8 +7,8 @@
 use std::path::Path;
 use std::sync::Mutex;
 
-use grokhub_agent::mcp::{self, DoctorRow, SignIn};
-use grokhub_core::mcp_catalog::{self, Catalog, CatalogAuth, CatalogEntry};
+use nyx_agent::mcp::{self, DoctorRow, SignIn};
+use nyx_core::mcp_catalog::{self, Catalog, CatalogAuth, CatalogEntry};
 use serde::{Deserialize, Serialize};
 
 /// One tool on a connector, for the per-tool on/off switch.
@@ -407,7 +407,7 @@ pub fn connect_github(workspace: &Path, name: &str, token: &str) -> Result<Chang
     {
         return Err(format!("{name} isn't the GitHub connector."));
     }
-    let config = grokhub_agent::perm::config_dir();
+    let config = nyx_agent::perm::config_dir();
     crate::github::save_token(&config, token)?;
     match mcp::restart(name) {
         Ok(()) => Ok(Changed {
@@ -447,13 +447,13 @@ pub fn save_key(workspace: &Path, name: &str, key: &str) -> Result<Changed, Stri
 #[cfg(test)]
 mod tests {
     use super::*;
-    use grokhub_agent::harness as hx;
+    use nyx_agent::harness as hx;
     use std::path::PathBuf;
 
     struct Dirs {
         workspace: PathBuf,
         config: PathBuf,
-        _guard: grokhub_agent::perm::ConfigGuard,
+        _guard: nyx_agent::perm::ConfigGuard,
     }
 
     impl Drop for Dirs {
@@ -467,13 +467,13 @@ mod tests {
         let root = std::env::temp_dir().join(format!(
             "grokhub-shell-mcp-{name}-{}-{}",
             std::process::id(),
-            grokhub_core::now_ms()
+            nyx_core::now_ms()
         ));
         let _ = std::fs::remove_dir_all(&root);
         let (config, workspace) = (root.join("cfg"), root.join("ws"));
         std::fs::create_dir_all(&config).expect("cfg");
         std::fs::create_dir_all(&workspace).expect("ws");
-        let guard = grokhub_agent::perm::ConfigGuard::set(&config);
+        let guard = nyx_agent::perm::ConfigGuard::set(&config);
         std::fs::write(
             mcp::config_file(),
             serde_json::json!({ "mcpServers": servers }).to_string(),
@@ -561,7 +561,7 @@ mod tests {
             disconnect(&d.workspace, "gone"),
             Err(format!(
                 "gone isn't one of {}'s connections",
-                grokhub_core::brand::product_name()
+                nyx_core::brand::product_name()
             ))
         );
     }
@@ -811,7 +811,7 @@ mod tests {
 
     #[test]
     fn a_saved_connectors_token_finishes_the_github_row() {
-        use grokhub_agent::route::providers::{
+        use nyx_agent::route::providers::{
             set_named_key, use_vault_for, MemoryVault, NamedKey,
         };
         let github = current_catalog()

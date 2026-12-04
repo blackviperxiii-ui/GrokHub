@@ -9,9 +9,9 @@
 use std::path::Path;
 use std::sync::Mutex;
 
-use grokhub_agent::plan_room;
-use grokhub_agent::route::budget::{self, Budget, BudgetNotes, NudgeFacts, NudgeGate};
-use grokhub_core::model_registry::store::load_registry;
+use nyx_agent::plan_room;
+use nyx_agent::route::budget::{self, Budget, BudgetNotes, NudgeFacts, NudgeGate};
+use nyx_core::model_registry::store::load_registry;
 use serde::Serialize;
 
 /// Settings → Account when xAI's plan gate refused the sign-in.
@@ -139,7 +139,7 @@ pub fn answer(config_dir: &Path, key: &str, primary: bool, now: u64) -> Result<A
             notes.save(config_dir);
             said(&format!(
                 "Not now. {} won't bring this up for 30 days.",
-                grokhub_core::brand::product_name()
+                nyx_core::brand::product_name()
             ))
         }
     })
@@ -180,14 +180,14 @@ pub fn plan_note_now() -> Option<String> {
     plan_note(
         plan_room::refused_since(),
         plan_room::latest().as_ref(),
-        grokhub_core::now_ms(),
+        nyx_core::now_ms(),
     )
 }
 
 /// Billing team / blocked state summary shown in Settings → Account from fields xAI
 /// actually returned (never guesses a team name).
 pub fn billing_note_for(
-    quota: &grokhub_core::model_registry::quota::XaiQuota,
+    quota: &nyx_core::model_registry::quota::XaiQuota,
     has_oauth: bool,
     has_api_key: bool,
 ) -> Option<String> {
@@ -220,7 +220,7 @@ pub fn billing_note_for(
 
 /// Load `quota.json` from `config_dir` and format [`billing_note_for`].
 pub fn billing_note(config_dir: &Path, has_oauth: bool, has_api_key: bool) -> Option<String> {
-    let q = grokhub_core::model_registry::store::load_quota(config_dir).xai;
+    let q = nyx_core::model_registry::store::load_quota(config_dir).xai;
     billing_note_for(&q, has_oauth, has_api_key)
 }
 

@@ -13,8 +13,8 @@
 
 use std::path::Path;
 
-use grokhub_core::redact::holds_secret;
-use grokhub_core::HostRisk;
+use nyx_core::redact::holds_secret;
+use nyx_core::HostRisk;
 use serde::{Deserialize, Serialize};
 
 use crate::code_ship::{self, Blocked, CodeShip, Facts, Host, Pr};
@@ -54,7 +54,7 @@ pub struct Repo {
 }
 
 /// The chat message that asks the agent to run `command`.
-pub use grokhub_core::shell_line::prompt as agent_prompt;
+pub use nyx_core::shell_line::prompt as agent_prompt;
 
 /// Reads `line` against the host checks. `project_root` is the bound
 /// project; `home` expands `~` in paths.
@@ -77,10 +77,10 @@ fn refusal(command: &str, project_root: &str, home: Option<&str>, repo: &Repo) -
     if command.contains(['\n', '\r']) {
         return Some(ONE_LINE.into());
     }
-    if let Some(why) = grokhub_core::forbidden_reason(command) {
+    if let Some(why) = nyx_core::forbidden_reason(command) {
         return Some(format!("That doesn't run: {why}."));
     }
-    if grokhub_core::project::host_cmd_leaves_project_in(command, project_root, home) {
+    if nyx_core::project::host_cmd_leaves_project_in(command, project_root, home) {
         return Some(OUTSIDE.into());
     }
     push_refusal(command, repo)
@@ -267,7 +267,7 @@ pub fn remembered(config_dir: &Path, repo_key: &str) -> Vec<String> {
 pub fn remember(config_dir: &Path, repo_key: &str, command: &str) -> Result<(), String> {
     let command = command.trim();
     if command.is_empty()
-        || grokhub_core::host_risk(command) == HostRisk::Destructive
+        || nyx_core::host_risk(command) == HostRisk::Destructive
         || holds_secret(command)
     {
         return Ok(());

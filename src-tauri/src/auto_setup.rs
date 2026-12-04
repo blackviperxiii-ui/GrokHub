@@ -1,5 +1,5 @@
 //! Auto setup in the desktop app. The shared settings list
-//! (`grokhub_core::autotune`) maps onto `shell.json` here: the first-run
+//! (`nyx_core::autotune`) maps onto `shell.json` here: the first-run
 //! questions and summary, a pass at launch, back from a break and when the PC
 //! changes, one note at a time (what changed, with Undo, or an offer), the
 //! Settings → Auto setup page, and chat asks like "make the text bigger".
@@ -12,15 +12,15 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use grokhub_core::autotune::chat::{self as auto_chat, SettingAsk};
-use grokhub_core::autotune::plan::{self, Change, Moment};
-use grokhub_core::autotune::questions::{self, Pace, Qid};
-use grokhub_core::autotune::rules::Signals;
-use grokhub_core::autotune::settings::{
+use nyx_core::autotune::chat::{self as auto_chat, SettingAsk};
+use nyx_core::autotune::plan::{self, Change, Moment};
+use nyx_core::autotune::questions::{self, Pace, Qid};
+use nyx_core::autotune::rules::Signals;
+use nyx_core::autotune::settings::{
     self as auto_settings, describe, lower_first, Key, Target, Value,
 };
-use grokhub_core::autotune::store::{self as auto_store, AutoStore, JournalLine};
-use grokhub_core::autotune::DeviceProfile;
+use nyx_core::autotune::store::{self as auto_store, AutoStore, JournalLine};
+use nyx_core::autotune::DeviceProfile;
 use serde::{Deserialize, Serialize};
 
 use crate::settings::{ShellSettings, Theme};
@@ -326,7 +326,7 @@ impl Tuner<'_> {
             device,
             answers: self.store().answers.clone(),
             // What the learning engine saw of how the app is used.
-            usage: grokhub_core::learn::hub::auto_usage(grokhub_core::now_ms()),
+            usage: nyx_core::learn::hub::auto_usage(nyx_core::now_ms()),
             current,
         }
     }
@@ -334,10 +334,10 @@ impl Tuner<'_> {
     /// One pass of the engine.
     pub fn pass_on(&mut self, device: DeviceProfile, moment: Moment) {
         let signals = self.signals(device);
-        let now = grokhub_core::now_ms();
+        let now = nyx_core::now_ms();
         let before = self.store().clone();
         let p = plan::plan_pass(&signals, self.store(), moment, now);
-        let p = grokhub_core::learn::hub::weigh_setup(p, moment, now);
+        let p = nyx_core::learn::hub::weigh_setup(p, moment, now);
         let made: Vec<Change> = p
             .apply
             .iter()
@@ -436,7 +436,7 @@ impl Tuner<'_> {
             Key::TextSize,
             from,
             to,
-            grokhub_core::now_ms(),
+            nyx_core::now_ms(),
         );
         self.keep(&[line]);
     }
@@ -510,7 +510,7 @@ impl Tuner<'_> {
 
     /// Put a setting back; it is the person's from then on.
     fn undo(&mut self, key: Key) -> Option<Value> {
-        let (back, line) = self.store().undo(key, grokhub_core::now_ms())?;
+        let (back, line) = self.store().undo(key, nyx_core::now_ms())?;
         self.set(key, &back);
         self.keep(&[line]);
         self.session.made.retain(|c| c.key != key);
@@ -538,14 +538,14 @@ impl Tuner<'_> {
         if !self.set(c.key, &c.to) {
             return;
         }
-        let line = plan::accept(self.store(), &c, grokhub_core::now_ms());
+        let line = plan::accept(self.store(), &c, nyx_core::now_ms());
         self.keep(&[line]);
         self.session.made.push(c);
     }
 
     fn dismiss(&mut self, key: Key) {
         if let Some(c) = self.offer(key) {
-            self.store().dismiss(c.rule, grokhub_core::now_ms());
+            self.store().dismiss(c.rule, nyx_core::now_ms());
             self.keep(&[]);
         } else if self.session.note.as_ref().is_some_and(|c| c.key == key) {
             // OK on a change: it stays.
@@ -600,7 +600,7 @@ impl Tuner<'_> {
         if !self.set(key, &to) {
             return cant(key);
         }
-        let line = plan::user_set(self.store(), key, from, to.clone(), grokhub_core::now_ms());
+        let line = plan::user_set(self.store(), key, from, to.clone(), nyx_core::now_ms());
         self.keep(&[line]);
         auto_chat::done_reply(key, &to, clock)
     }

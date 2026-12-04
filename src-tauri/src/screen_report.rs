@@ -8,8 +8,8 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use grokhub_agent::{CancelToken, ContentPart, InputItem, ModelClient, ResponsesRequest};
-use grokhub_core::screen_record as sr;
+use nyx_agent::{CancelToken, ContentPart, InputItem, ModelClient, ResponsesRequest};
+use nyx_core::screen_record as sr;
 use std::io::Read;
 
 /// The longest edge a still is sent at. A 4K grab is scaled down first.
@@ -65,7 +65,7 @@ fn local_only(title: &str, dir: &Path, why: &str) -> Finished {
 /// `None` for a file that is too big, isn't a PNG or JPEG, or claims more
 /// pixels than a picture may have.
 fn still_url(path: &Path) -> Option<String> {
-    let cap = grokhub_core::attach::IMAGE_FILE_CAP;
+    let cap = nyx_core::attach::IMAGE_FILE_CAP;
     let mut bytes = Vec::new();
     std::fs::File::open(path)
         .and_then(|f| f.take(cap + 1).read_to_end(&mut bytes))
@@ -74,7 +74,7 @@ fn still_url(path: &Path) -> Option<String> {
         return None;
     }
     let (w, h) = crate::attach::image_size(&bytes)?;
-    if !grokhub_core::image_pixels_ok(w, h) {
+    if !nyx_core::image_pixels_ok(w, h) {
         return None;
     }
     let img = image::load_from_memory(&bytes).ok()?;
@@ -87,7 +87,7 @@ fn still_url(path: &Path) -> Option<String> {
     image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, SEND_QUALITY)
         .encode_image(&img.to_rgb8())
         .ok()?;
-    Some(grokhub_core::jpeg_data_url(&out))
+    Some(nyx_core::jpeg_data_url(&out))
 }
 
 /// The keyframes that go: spread over the recording, first and last
@@ -107,7 +107,7 @@ pub fn vision_request(note: &str, secs: u64, stills: &[String]) -> ResponsesRequ
 
 /// `messages` with the stills after the user's words, on the fast model.
 fn stills_request(messages: Vec<(String, String)>, stills: &[String]) -> ResponsesRequest {
-    let model = grokhub_core::model_for_mode("fast");
+    let model = nyx_core::model_for_mode("fast");
     let mut input = Vec::new();
     for (role, text) in messages {
         let mut content = vec![ContentPart::InputText(text)];
@@ -119,7 +119,7 @@ fn stills_request(messages: Vec<(String, String)>, stills: &[String]) -> Respons
     ResponsesRequest {
         text_format: None,
         model: model.to_string(),
-        effort: grokhub_core::quick_effort(model).map(Into::into),
+        effort: nyx_core::quick_effort(model).map(Into::into),
         input,
         conversation_id: "screen-record".into(),
         tools: Vec::new(),
@@ -178,7 +178,7 @@ pub fn read_steps(
     frames: &[PathBuf],
     client: impl FnOnce() -> Client,
     cancel: &CancelToken,
-) -> Result<Vec<grokhub_core::watch_learn::WatchedStep>, String> {
+) -> Result<Vec<nyx_core::watch_learn::WatchedStep>, String> {
     if cancel.is_cancelled() {
         return Err(HALTED_FIRST.into());
     }
@@ -190,10 +190,10 @@ pub fn read_steps(
     if cancel.is_cancelled() {
         return Err(HALTED_FIRST.into());
     }
-    let messages = grokhub_core::watch_learn::steps_messages(note, secs, stills.len());
+    let messages = nyx_core::watch_learn::steps_messages(note, secs, stills.len());
     match client.stream(&stills_request(messages, &stills), cancel, &mut |_| {}) {
         _ if cancel.is_cancelled() => Err(HALTED.into()),
-        Ok(out) => Ok(grokhub_core::watch_learn::parse_steps(&out.text)),
+        Ok(out) => Ok(nyx_core::watch_learn::parse_steps(&out.text)),
         Err(e) => Err(e.to_string()),
     }
 }
@@ -219,14 +219,14 @@ pub fn frames_in(dir: &Path) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use grokhub_agent::{ClientError, StreamEvent, TurnOutput};
+    use nyx_agent::{ClientError, StreamEvent, TurnOutput};
     use std::sync::{Arc, Mutex};
 
     fn scratch(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "gh-screenreport-{tag}-{}-{}",
             std::process::id(),
-            grokhub_core::now_ms()
+            nyx_core::now_ms()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -312,7 +312,7 @@ mod tests {
         let asked = asked.lock().unwrap();
         assert_eq!(asked.len(), 1, "one call");
         let req = &asked[0];
-        assert_eq!(req.model, grokhub_core::model_for_mode("fast"));
+        assert_eq!(req.model, nyx_core::model_for_mode("fast"));
         assert_eq!(req.conversation_id, "screen-record");
         assert!(req.tools.is_empty() && !req.hosted_search);
         let InputItem::Message { role, content } = &req.input[1] else {
@@ -432,24 +432,24 @@ mod tests {
         let dir = scratch("offline");
         let cfg = dir.join("cfg");
         std::fs::create_dir_all(&cfg).unwrap();
-        let _config = grokhub_agent::perm::ConfigGuard::set(&cfg);
-        let _offline = grokhub_core::offline::force_for_thread(true);
+        let _config = nyx_agent::perm::ConfigGuard::set(&cfg);
+        let _offline = nyx_core::offline::force_for_thread(true);
         let frames = frames(&dir, 2);
         let client = || {
-            Ok(Box::new(grokhub_agent::XaiClient::new(
+            Ok(Box::new(nyx_agent::XaiClient::new(
                 "sk-abcdefghijklmnopqrstuv",
-                grokhub_agent::AuthKind::ApiKey,
+                nyx_agent::AuthKind::ApiKey,
                 Duration::from_secs(5),
             )) as Box<dyn ModelClient>)
         };
         let got = diagnose("t", "", 2, &dir, &frames, client, &CancelToken::new());
-        let offline = grokhub_core::offline::refuse().unwrap_err();
+        let offline = nyx_core::offline::refuse().unwrap_err();
         assert_eq!(
             got.summary,
             format!("Saved on this computer, not diagnosed: {offline}")
         );
         assert!(
-            grokhub_agent::harness::read_egress(&cfg).is_empty(),
+            nyx_agent::harness::read_egress(&cfg).is_empty(),
             "nothing left, nothing logged"
         );
         let _ = std::fs::remove_dir_all(&dir);

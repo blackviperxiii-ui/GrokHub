@@ -1,9 +1,9 @@
-# GrokHub systemd user units
+# Nyx Agent systemd user units
 
 ## Start at login
 
 The app starts at login through its own switch: **Settings → Start at login**
-(on Linux this writes an autostart entry that runs `grokhub-shell --autostart`,
+(on Linux this writes an autostart entry that runs `nyx-agent --autostart`,
 which opens in the tray). It needs no systemd unit.
 
 `scripts/install.sh --user` moves an old cabin install over: when the cabin's
@@ -16,10 +16,10 @@ Optional. Use this when a box should keep `/v1` up without the app open.
 
 ```bash
 mkdir -p ~/.config/systemd/user
-cp packaging/systemd/grokhub-hub.service ~/.config/systemd/user/
+cp packaging/systemd/nyx-hub.service ~/.config/systemd/user/
 systemctl --user daemon-reload
-systemctl --user enable --now grokhub-hub.service
+systemctl --user enable --now nyx-hub.service
 ```
 
-Requires `grokhub-hub` on `PATH` (`~/.local/bin` or `/usr/bin`).
+Requires `nyx-hub` on `PATH` (`~/.local/bin` or `/usr/bin`).
 Halt on the tray stops the running turn.

@@ -3,28 +3,28 @@
 //! release radar, hobby learning paths, repeated-ask offers and one-time
 //! helper offers.
 //!
-//! Every builder lives in `grokhub_core`; this module is the shell's glue.
+//! Every builder lives in `nyx_core`; this module is the shell's glue.
 //! It runs from the feed clock (one call in `pulse_feed::tick`), behind the
 //! scheduler lease: while the cabin's lease is fresh the shell writes
 //! nothing, and each digest reads the same state file the cabin writes, so
 //! a slot the cabin already filled is skipped here. Settings are the
 //! cabin's own `app.json` keys, read and patched through
-//! `grokhub_core::app_json`, so both apps share one set of switches.
+//! `nyx_core::app_json`, so both apps share one set of switches.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use grokhub_core::app_json;
-use grokhub_core::ask_offers::{self as ao, AskOfferLedger, AskOfferSettings};
-use grokhub_core::daily_drop::DailyDropSettings;
-use grokhub_core::governor::{self, DailyDropRefreshCtx};
-use grokhub_core::hobby_paths::{self as hp, HobbyPathSettings};
-use grokhub_core::organs::LocalClock;
-use grokhub_core::pulse_sources::{self as ps};
-use grokhub_core::release_radar::{self as rr};
-use grokhub_core::scheduler_lease::{read_lease, shell_may_fire};
-use grokhub_core::update_feed::{self as feed, UpdateCard, UpdateKind, UpdateStatus};
-use grokhub_core::{day_brief as db, systems_brief as sb, week_recap as wr};
+use nyx_core::app_json;
+use nyx_core::ask_offers::{self as ao, AskOfferLedger, AskOfferSettings};
+use nyx_core::daily_drop::DailyDropSettings;
+use nyx_core::governor::{self, DailyDropRefreshCtx};
+use nyx_core::hobby_paths::{self as hp, HobbyPathSettings};
+use nyx_core::organs::LocalClock;
+use nyx_core::pulse_sources::{self as ps};
+use nyx_core::release_radar::{self as rr};
+use nyx_core::scheduler_lease::{read_lease, shell_may_fire};
+use nyx_core::update_feed::{self as feed, UpdateCard, UpdateKind, UpdateStatus};
+use nyx_core::{day_brief as db, systems_brief as sb, week_recap as wr};
 use serde::{Deserialize, Serialize};
 
 use crate::pulse_feed;
@@ -48,7 +48,7 @@ struct Switches {
     helper_dismissed: Vec<String>,
     downloads_tidy: bool,
     dream_hour: u32,
-    skill_curator: grokhub_core::SkillCuratorSettings,
+    skill_curator: nyx_core::SkillCuratorSettings,
 }
 
 fn switches(config_dir: &Path) -> Switches {
@@ -74,8 +74,8 @@ fn switches(config_dir: &Path) -> Switches {
             .and_then(|v| v.as_u64())
             .map(|h| h.min(23) as u32)
             .unwrap_or(3),
-        skill_curator: grokhub_core::SkillCuratorSettings::from_app_value(
-            map.get(grokhub_core::SKILL_CURATOR_SETTINGS_KEY),
+        skill_curator: nyx_core::SkillCuratorSettings::from_app_value(
+            map.get(nyx_core::SKILL_CURATOR_SETTINGS_KEY),
         ),
     };
     if map.get("dreamHour").is_none() {
@@ -109,13 +109,13 @@ fn build_ctx(config_dir: &Path, now: u64) -> Ctx {
     let offset = crate::pulse_feed::state(config_dir)
         .utc_offset_min
         .unwrap_or(0);
-    let clock = grokhub_core::LocalClock::at_offset(now, offset);
+    let clock = nyx_core::LocalClock::at_offset(now, offset);
     let day = local_day(now, offset);
     let behavior = crate::settings::load(config_dir).behavior;
     let quiet = !behavior.quiet_start.is_empty()
         && !behavior.quiet_end.is_empty()
-        && grokhub_core::quiet_hours_active(
-            &grokhub_core::pulse_writer::local_hm(now, offset),
+        && nyx_core::quiet_hours_active(
+            &nyx_core::pulse_writer::local_hm(now, offset),
             &behavior.quiet_start,
             &behavior.quiet_end,
         );
@@ -128,10 +128,10 @@ fn build_ctx(config_dir: &Path, now: u64) -> Ctx {
     }
 }
 
-fn tone(config_dir: &Path) -> grokhub_core::personality::Personality {
+fn tone(config_dir: &Path) -> nyx_core::personality::Personality {
     let settings = crate::settings::load(config_dir);
-    grokhub_core::personality::gated(
-        grokhub_core::personality::lookup(
+    nyx_core::personality::gated(
+        nyx_core::personality::lookup(
             &crate::personality::dir(config_dir),
             &settings.personality,
         ),
@@ -141,7 +141,7 @@ fn tone(config_dir: &Path) -> grokhub_core::personality::Personality {
 
 fn category_scores(config_dir: &Path) -> Vec<(String, i32, bool)> {
     let reactions =
-        grokhub_core::reactions::load(&config_dir.join(grokhub_core::reactions::FILE_NAME));
+        nyx_core::reactions::load(&config_dir.join(nyx_core::reactions::FILE_NAME));
     reactions
         .categories
         .iter()
@@ -149,9 +149,9 @@ fn category_scores(config_dir: &Path) -> Vec<(String, i32, bool)> {
         .collect()
 }
 
-fn memory_context(ctx: &Ctx) -> grokhub_core::pulse::PulseMemoryContext {
-    let store = grokhub_core::amr::AmrStore::at(ctx.config_dir.join("amr"));
-    grokhub_core::pulse::PulseMemoryContext::from_store(&store, ctx.now)
+fn memory_context(ctx: &Ctx) -> nyx_core::pulse::PulseMemoryContext {
+    let store = nyx_core::amr::AmrStore::at(ctx.config_dir.join("amr"));
+    nyx_core::pulse::PulseMemoryContext::from_store(&store, ctx.now)
 }
 
 fn cards(ctx: &Ctx) -> Vec<UpdateCard> {
@@ -237,7 +237,7 @@ enum Gather {
 impl Gather {
     fn matches(self, card: &UpdateCard) -> bool {
         match self {
-            Self::Watchers => grokhub_core::nudge_watchers::is_nudge_watcher_card(card),
+            Self::Watchers => nyx_core::nudge_watchers::is_nudge_watcher_card(card),
             Self::GameNews => is_game_news_card(card),
             Self::Prints => {
                 card.source_id.starts_with("print:") || card.source_id.starts_with("printer:")
@@ -262,7 +262,7 @@ fn is_game_news_card(card: &UpdateCard) -> bool {
     if card.source_id.starts_with("source:steam-wishlist:") {
         return true;
     }
-    if let Some((cat, _)) = grokhub_core::reactions::card_category_tag(card) {
+    if let Some((cat, _)) = nyx_core::reactions::card_category_tag(card) {
         if cat == "game news" {
             return true;
         }
@@ -276,7 +276,7 @@ fn is_game_news_card(card: &UpdateCard) -> bool {
 fn gather_cards(all: &[UpdateCard], kind: Gather, now: u64) -> Vec<db::DayBriefSeed> {
     let mut out = Vec::new();
     for card in all {
-        if !grokhub_core::pulse::pulse_visible(card, now) || !kind.matches(card) {
+        if !nyx_core::pulse::pulse_visible(card, now) || !kind.matches(card) {
             continue;
         }
         let title = card.title.trim();
@@ -290,7 +290,7 @@ fn gather_cards(all: &[UpdateCard], kind: Gather, now: u64) -> Vec<db::DayBriefS
             .filter(|p| !p.trim().is_empty())
             .or_else(|| card.details.clone())
             .unwrap_or_else(|| format!("Look into: {title}"));
-        let category = grokhub_core::reactions::card_category_tag(card)
+        let category = nyx_core::reactions::card_category_tag(card)
             .map(|(c, _)| c)
             .unwrap_or_else(|| kind.default_category().to_string());
         out.push(db::DayBriefSeed::new(title, body, prompt, category).from_card(card.id.clone()));
@@ -301,7 +301,7 @@ fn gather_cards(all: &[UpdateCard], kind: Gather, now: u64) -> Vec<db::DayBriefS
 fn day_brief(ctx: &Ctx) -> usize {
     let path = ctx.config_dir.join(db::FILE_NAME);
     let mut state = load_map(&path);
-    let rhythm = grokhub_core::rhythm::load(&ctx.config_dir.join(grokhub_core::rhythm::FILE_NAME));
+    let rhythm = nyx_core::rhythm::load(&ctx.config_dir.join(nyx_core::rhythm::FILE_NAME));
     if !db::day_brief_due(
         map_str(&state, "lastDay").as_deref(),
         &ctx.day,
@@ -315,7 +315,7 @@ fn day_brief(ctx: &Ctx) -> usize {
     let all = cards(ctx);
     let memory = memory_context(ctx);
     let next_step = memory.continue_learning_entries.first().map(|(cat, goal)| {
-        let title = grokhub_core::pulse::clip_label(goal, 70);
+        let title = nyx_core::pulse::clip_label(goal, 70);
         db::DayBriefSeed::new(
             title,
             format!("Active continue-learning thread ({cat}): {goal}"),
@@ -361,7 +361,7 @@ fn day_brief(ctx: &Ctx) -> usize {
     card.pulse.report = Some(brief.card_report());
     card.prompt = brief.primary_prompt();
     card.pulse.because = Some("Start my day brief".into());
-    grokhub_core::hold_if_quiet(&mut card, ctx.quiet);
+    nyx_core::hold_if_quiet(&mut card, ctx.quiet);
     post_digest(ctx, card, Some(db::CARD_SOURCE_PREFIX), None) as usize
 }
 
@@ -379,12 +379,12 @@ fn systems_brief(ctx: &Ctx, sw: &Switches) -> usize {
     ) {
         return 0;
     }
-    let outcomes = grokhub_core::outcome::read_outcomes(&ctx.config_dir);
-    let skill_stats = grokhub_core::self_review::skill_stats(&outcomes, ctx.now, sb::week_ms());
+    let outcomes = nyx_core::outcome::read_outcomes(&ctx.config_dir);
+    let skill_stats = nyx_core::self_review::skill_stats(&outcomes, ctx.now, sb::week_ms());
     let autos = crate::automations::load(&ctx.config_dir).unwrap_or_default();
     let automation_health: Vec<String> = autos
         .iter()
-        .filter_map(grokhub_core::automation_health_line)
+        .filter_map(nyx_core::automation_health_line)
         .collect();
     let all = cards(ctx);
     let digest_titles: Vec<String> = all
@@ -433,7 +433,7 @@ fn systems_brief(ctx: &Ctx, sw: &Switches) -> usize {
     card.details = Some(md);
     card.body = Some(brief.card_body());
     card.pulse.report = Some(brief.card_report());
-    grokhub_core::hold_if_quiet(&mut card, ctx.quiet);
+    nyx_core::hold_if_quiet(&mut card, ctx.quiet);
     post_digest(ctx, card, None, Some(&brief.source_id())) as usize
 }
 
@@ -444,8 +444,8 @@ fn skill_curator_weekly(ctx: &Ctx, sw: &Switches) -> usize {
     if !sw.skill_curator.enabled {
         return 0;
     }
-    let store = grokhub_core::load_store(&ctx.config_dir);
-    if !grokhub_core::curator_report_due(
+    let store = nyx_core::load_store(&ctx.config_dir);
+    if !nyx_core::curator_report_due(
         (!store.last_report_day.is_empty()).then_some(store.last_report_day.as_str()),
         &ctx.day,
         &ctx.clock,
@@ -454,24 +454,24 @@ fn skill_curator_weekly(ctx: &Ctx, sw: &Switches) -> usize {
         return 0;
     }
     let Some(report) =
-        grokhub_agent::skill_curator::weekly_pass(&ctx.config_dir, &ctx.day, ctx.now)
+        nyx_agent::skill_curator::weekly_pass(&ctx.config_dir, &ctx.day, ctx.now)
     else {
         return 0;
     };
     let md = report.render();
     let mut card = feed::digest_card(
         &report.source_id(),
-        grokhub_core::SKILL_CURATOR_CARD_TITLE,
+        nyx_core::SKILL_CURATOR_CARD_TITLE,
         &report.card_body(),
         ctx.now,
     );
     card.details = Some(md);
     card.body = Some(report.card_body());
-    grokhub_core::hold_if_quiet(&mut card, ctx.quiet);
+    nyx_core::hold_if_quiet(&mut card, ctx.quiet);
     post_digest(
         ctx,
         card,
-        Some(grokhub_core::SKILL_CURATOR_CARD_PREFIX),
+        Some(nyx_core::SKILL_CURATOR_CARD_PREFIX),
         None,
     ) as usize
 }
@@ -483,7 +483,7 @@ fn week_recap(ctx: &Ctx) -> usize {
     let path = ctx.config_dir.join(wr::FILE_NAME);
     let mut state = load_map(&path);
     let week_key = wr::week_key_from_day(&ctx.day, ctx.clock.weekday);
-    let rhythm = grokhub_core::rhythm::load(&ctx.config_dir.join(grokhub_core::rhythm::FILE_NAME));
+    let rhythm = nyx_core::rhythm::load(&ctx.config_dir.join(nyx_core::rhythm::FILE_NAME));
     if !wr::week_recap_due(
         map_str(&state, "lastWeek").as_deref(),
         &week_key,
@@ -494,9 +494,9 @@ fn week_recap(ctx: &Ctx) -> usize {
     ) {
         return 0;
     }
-    let games: Vec<wr::GamePlayed> = match grokhub_core::steam::detect_root() {
+    let games: Vec<wr::GamePlayed> = match nyx_core::steam::detect_root() {
         Some(root) => {
-            let library = grokhub_core::steam::read_library(&root);
+            let library = nyx_core::steam::read_library(&root);
             let rows: Vec<(String, u64, u64)> = library
                 .iter()
                 .map(|g| (g.name.clone(), g.last_played, g.playtime_min))
@@ -505,7 +505,7 @@ fn week_recap(ctx: &Ctx) -> usize {
         }
         None => Vec::new(),
     };
-    let outcomes = grokhub_core::outcome::read_outcomes(&ctx.config_dir);
+    let outcomes = nyx_core::outcome::read_outcomes(&ctx.config_dir);
     let top_tasks = wr::top_tasks_from_outcomes(&outcomes, ctx.now);
     let scores = category_scores(&ctx.config_dir);
     let top_cat = wr::top_reaction_category(&scores);
@@ -514,7 +514,7 @@ fn week_recap(ctx: &Ctx) -> usize {
         top_tasks.first().map(|t| t.label.as_str()),
     );
     let memory = memory_context(ctx);
-    let mut learned = grokhub_core::learn::hub::score_lines(ctx.now);
+    let mut learned = nyx_core::learn::hub::score_lines(ctx.now);
     for (cat, goal) in &memory.continue_learning_entries {
         if learned.len() >= wr::LEARNED_CAP {
             break;
@@ -555,7 +555,7 @@ fn week_recap(ctx: &Ctx) -> usize {
     card.details = Some(md);
     card.body = Some(recap.card_body());
     card.pulse.report = Some(recap.card_report());
-    grokhub_core::hold_if_quiet(&mut card, ctx.quiet);
+    nyx_core::hold_if_quiet(&mut card, ctx.quiet);
     post_digest(ctx, card, Some(wr::CARD_SOURCE_PREFIX), None) as usize
 }
 
@@ -569,7 +569,7 @@ fn daily_drop(ctx: &Ctx, sw: &Switches) -> usize {
     }
     let path = ctx.config_dir.join("daily_drop.json");
     let mut file = load_map(&path);
-    let mut ledger: grokhub_core::daily_drop::DailyDropLedger = file
+    let mut ledger: nyx_core::daily_drop::DailyDropLedger = file
         .get("ledger")
         .and_then(|v| serde_json::from_value(v.clone()).ok())
         .unwrap_or_default();
@@ -581,7 +581,7 @@ fn daily_drop(ctx: &Ctx, sw: &Switches) -> usize {
         .collect();
     let _ = crate::pulse_feed::sync_memory_interests(&ctx.config_dir, ctx.now);
     let profile =
-        grokhub_core::interests::load(&ctx.config_dir.join(grokhub_core::interests::FILE_NAME));
+        nyx_core::interests::load(&ctx.config_dir.join(nyx_core::interests::FILE_NAME));
     let ranked = ps::rank_with(
         &items,
         &profile,
@@ -638,13 +638,13 @@ fn release_radar(ctx: &Ctx) -> usize {
     }
     let mut library: Vec<(u32, String)> = Vec::new();
     let mut owned: BTreeSet<u32> = BTreeSet::new();
-    if let Some(root) = grokhub_core::steam::detect_root() {
-        let mut games = grokhub_core::steam::read_library(&root);
+    if let Some(root) = nyx_core::steam::detect_root() {
+        let mut games = nyx_core::steam::read_library(&root);
         games.sort_by_key(|g| std::cmp::Reverse(g.playtime_min));
         owned = games.iter().map(|g| g.app_id).collect();
         library = games.into_iter().map(|g| (g.app_id, g.name)).collect();
     }
-    let wishlist = grokhub_core::steam_wishlist::load(&ctx.config_dir);
+    let wishlist = nyx_core::steam_wishlist::load(&ctx.config_dir);
     let wished: Vec<(u32, String)> = wishlist
         .apps
         .iter()
@@ -688,7 +688,7 @@ fn hobby_paths(ctx: &Ctx, sw: &Switches) -> usize {
     }
     let path = ctx.config_dir.join(hp::FILE_NAME);
     let mut ledger = hp::load_ledger(&path);
-    let know_me = grokhub_core::know_me::load_tags(&ctx.config_dir);
+    let know_me = nyx_core::know_me::load_tags(&ctx.config_dir);
     let out = hp::tick(hp::TickInput {
         settings: &sw.hobby_paths,
         ledger: &mut ledger,
@@ -700,7 +700,7 @@ fn hobby_paths(ctx: &Ctx, sw: &Switches) -> usize {
     let _ = hp::save_ledger(&path, &ledger);
     let mut posted = 0;
     for mut card in out.cards {
-        grokhub_core::hold_if_quiet(&mut card, ctx.quiet);
+        nyx_core::hold_if_quiet(&mut card, ctx.quiet);
         posted += post(ctx, card) as usize;
     }
     posted
@@ -732,7 +732,7 @@ pub fn note_ask(config_dir: &Path, text: &str, now_ms: u64) {
     let offset = crate::pulse_feed::state(config_dir)
         .utc_offset_min
         .unwrap_or(0);
-    let clock = grokhub_core::LocalClock::at_offset(now_ms, offset);
+    let clock = nyx_core::LocalClock::at_offset(now_ms, offset);
     let mut ledger = load_ask_ledger(config_dir);
     ao::append_ask(&mut ledger, text, clock.hour, clock.weekday, now_ms);
     save_ask_ledger(config_dir, &ledger);
@@ -819,7 +819,7 @@ impl HelperOffer {
             HelperOffer::Tidy => {
                 format!(
                     "Once a week I look at Downloads and suggest old installers, big old archives and duplicates. {} moves them when you say so, and you can restore them from the Recycle Bin.",
-                    grokhub_core::brand::product_name()
+                    nyx_core::brand::product_name()
                 )
             }
         }
@@ -827,7 +827,7 @@ impl HelperOffer {
 
     fn on(self, config_dir: &Path, sw: &Switches) -> bool {
         match self {
-            HelperOffer::WindDown => grokhub_core::wind_down::load(config_dir).on,
+            HelperOffer::WindDown => nyx_core::wind_down::load(config_dir).on,
             HelperOffer::Tidy => sw.downloads_tidy,
         }
     }
@@ -913,9 +913,9 @@ pub fn save_sources(config_dir: &Path, view: SourcesView) -> Result<SourcesView,
 pub fn apply_helper_accept(config_dir: &Path, offer: HelperOffer) -> Result<(), String> {
     match offer {
         HelperOffer::WindDown => {
-            let mut tracker = grokhub_core::wind_down::load(config_dir);
+            let mut tracker = nyx_core::wind_down::load(config_dir);
             tracker.on = true;
-            grokhub_core::wind_down::save(config_dir, &tracker)
+            nyx_core::wind_down::save(config_dir, &tracker)
         }
         HelperOffer::Tidy => app_json::patch(
             config_dir,

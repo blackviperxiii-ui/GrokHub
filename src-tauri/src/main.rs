@@ -7,25 +7,25 @@ fn main() {
     // `--fps-probe` only counts flips; every other path drops whatever
     // capabilities the exec gave first, so the shell never runs privileged.
     let mut argv = std::env::args().skip(1);
-    if argv.next().as_deref() == Some(grokhub_fps_probe::PROBE_ARG) && argv.next().is_none() {
-        std::process::exit(grokhub_fps_probe::run_probe());
+    if argv.next().as_deref() == Some(nyx_fps_probe::PROBE_ARG) && argv.next().is_none() {
+        std::process::exit(nyx_fps_probe::run_probe());
     }
-    grokhub_fps_probe::drop_privileges();
+    nyx_fps_probe::drop_privileges();
     // Print and leave before the single-instance plugin, which would hand
     // these to an already running shell.
     if let Some(text) = cli_reply(std::env::args()) {
         print!("{text}");
         return;
     }
-    grokhub_shell::startup_timing::mark_process_start();
+    nyx_shell::startup_timing::mark_process_start();
     #[cfg(desktop)]
     match std::env::args().nth(1).as_deref() {
-        Some(grokhub_shell::AUTOMATIONS_ARG) => grokhub_shell::run_automations(),
-        Some(INSTALL_ARG) => finish(grokhub_shell::headless_service::install()),
-        Some(REMOVE_ARG) => finish(grokhub_shell::headless_service::remove()),
+        Some(nyx_shell::AUTOMATIONS_ARG) => nyx_shell::run_automations(),
+        Some(INSTALL_ARG) => finish(nyx_shell::headless_service::install()),
+        Some(REMOVE_ARG) => finish(nyx_shell::headless_service::remove()),
         _ => {}
     }
-    grokhub_shell::run()
+    nyx_shell::run()
 }
 
 /// Set up, or remove, the login service that runs automations with the app
@@ -121,7 +121,7 @@ mod tests {
         let body = main.split("fn main() {").nth(1).expect("main");
         assert!(
             body.find("cli_reply(").expect("cli_reply")
-                < body.find("grokhub_shell::run()").expect("run"),
+                < body.find("nyx_shell::run()").expect("run"),
             "--version must answer before the app and its single-instance hand-off start"
         );
     }

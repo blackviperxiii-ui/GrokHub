@@ -8,13 +8,13 @@
 use std::path::Path;
 use std::sync::Mutex;
 
-use grokhub_agent::elevate::{self, Elevated};
-use grokhub_agent::repair::driver_update::{self as du, DriverCheck, DriverRecord};
-use grokhub_agent::repair::{
+use nyx_agent::elevate::{self, Elevated};
+use nyx_agent::repair::driver_update::{self as du, DriverCheck, DriverRecord};
+use nyx_agent::repair::{
     self, DriverBlock, Os, PackageManager, ProbeId, ProbeRun, Rollback, SnapshotBackend,
     VerifiedDriver,
 };
-use grokhub_core::home::updates::{
+use nyx_core::home::updates::{
     self as up, Drivers, Found, Offer, Sources, UpdateItem, UpdatesPage, WayBack,
 };
 
@@ -53,8 +53,8 @@ pub fn read(config_dir: &Path, loadout_newer: Option<String>, updatable: bool) -
         version: crate::shell_update::version(),
         loadout_newer,
         loadout_updatable: updatable,
-        steam: grokhub_core::steam::detect_root()
-            .map(|r| grokhub_core::steam::games_needing_update(&r)),
+        steam: nyx_core::steam::detect_root()
+            .map(|r| nyx_core::steam::games_needing_update(&r)),
         system,
         apps: cfg!(windows).then(|| apps(os, &has)),
         windows: Some(if cfg!(windows) {
@@ -286,7 +286,7 @@ fn windows_update() -> Found {
 
 #[cfg(desktop)]
 fn gaming() -> bool {
-    let g = grokhub_desktop::game_guard::peek();
+    let g = nyx_desktop::game_guard::peek();
     g.gaming || g.anticheat.is_some()
 }
 

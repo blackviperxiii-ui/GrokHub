@@ -1,0 +1,30 @@
+[package]
+name = "nyx-hub"
+version.workspace = true
+rust-version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "LAN hub HTTP server — /v1 contract for paired computers"
+publish = false
+
+[dependencies]
+nyx-core = { path = "../nyx-core" }
+# The headless tools (`--mcp-self`, `--mcp-desktop`, `--mcp-cua`, `--mcp-bridge`,
+# `--doctor`, `--askpass`, `bench local`). Already in the workspace; no new
+# third-party crates.
+nyx-agent = { path = "../nyx-agent" }
+nyx-desktop = { path = "../nyx-desktop" }
+# `node`: companion photos are scaled down and sent as MCP image content.
+# Both already in the workspace.
+base64 = "0.23"
+image = { workspace = true }
+keyring = { workspace = true }
+serde.workspace = true
+serde_json.workspace = true
+tiny_http = "0.12"
+
+[build-dependencies]
+winresource = { version = "0.1", default-features = false }
+
+[lints]
+workspace = true

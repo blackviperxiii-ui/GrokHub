@@ -15,14 +15,14 @@
 
 use std::path::{Path, PathBuf};
 
-use grokhub_agent::route::{
+use nyx_agent::route::{
     local_autoconfig, local_gov, local_live, local_perf, local_sidecar, local_task,
 };
-use grokhub_core::local_discover::{self, FoundModel, Source};
-use grokhub_core::local_governor::{Level, Rules};
-use grokhub_core::local_picker::{self, BenchCache, Bucket, CpuSimd, Memory, Pick, Profile};
-use grokhub_core::local_profile::{self as lp, Gpu};
-use grokhub_core::local_setup::{self as ls, LocalModel};
+use nyx_core::local_discover::{self, FoundModel, Source};
+use nyx_core::local_governor::{Level, Rules};
+use nyx_core::local_picker::{self, BenchCache, Bucket, CpuSimd, Memory, Pick, Profile};
+use nyx_core::local_profile::{self as lp, Gpu};
+use nyx_core::local_setup::{self as ls, LocalModel};
 use serde::{Deserialize, Serialize};
 
 use crate::local_engine::{self, DraftOffer, DraftProgress, EngineInfo};
@@ -349,7 +349,7 @@ pub fn limits(m: &Machine, os: &str, env: &dyn Fn(&str) -> Option<String>) -> Ve
         out.push(format!(
             "On Wayland {} can't see which app is fullscreen, so Pause while gaming only \
              sees games it can detect.",
-            grokhub_core::brand::product_name()
+            nyx_core::brand::product_name()
         ));
     }
     out
@@ -485,7 +485,7 @@ fn file_row_from(f: &FoundModel, seen: &[String]) -> FileRow {
 
 /// The models folder keeps its `GrokHub` name on disk; it shows by the brand.
 static FOLDER_SOURCE: std::sync::LazyLock<String> =
-    std::sync::LazyLock::new(|| format!("{} models", grokhub_core::brand::product_name()));
+    std::sync::LazyLock::new(|| format!("{} models", nyx_core::brand::product_name()));
 
 fn source_name(s: Source) -> &'static str {
     match s {
@@ -680,7 +680,7 @@ pub fn unload_now(config_dir: &Path) -> LocalAiView {
 }
 
 fn run(cmd: &str, args: &[&str]) -> Option<String> {
-    grokhub_agent::device::run(cmd, args)
+    nyx_agent::device::run(cmd, args)
 }
 
 pub(crate) fn read_gpus() -> (Vec<Gpu>, GpuReader) {
@@ -718,7 +718,7 @@ fn ram_mb() -> Option<u64> {
 
 #[cfg(windows)]
 fn ram_mb() -> Option<u64> {
-    grokhub_agent::device::ram_mb()
+    nyx_agent::device::ram_mb()
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
@@ -733,7 +733,7 @@ pub(crate) fn free_disk_mb(dir: &Path) -> Option<u64> {
 
 #[cfg(windows)]
 pub(crate) fn free_disk_mb(dir: &Path) -> Option<u64> {
-    grokhub_agent::device::free_disk_mb(dir)
+    nyx_agent::device::free_disk_mb(dir)
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -743,8 +743,8 @@ pub(crate) fn free_disk_mb(_dir: &Path) -> Option<u64> {
 
 pub(crate) fn models_dir() -> Option<PathBuf> {
     Some(
-        grokhub_core::paths::user_home()?
-            .join(grokhub_core::brand::INTERNAL_ID)
+        nyx_core::paths::user_home()?
+            .join(nyx_core::brand::INTERNAL_ID)
             .join("models"),
     )
 }
@@ -775,15 +775,15 @@ pub fn read_machine(config_dir: &Path) -> Machine {
         ram_mb: ram_mb(),
         free_disk_mb: free_disk_mb(&disk_existing),
         simd: CpuSimd::detect(),
-        llama_build: grokhub_core::runtime_download::manifest_for_host()
+        llama_build: nyx_core::runtime_download::manifest_for_host()
             .and_then(|m| local_picker::build_number(&m.version)),
-        disk_kind: grokhub_agent::device::disk_kind(&disk_existing),
-        ram_speed_mhz: grokhub_agent::device::ram_speed_mhz(),
+        disk_kind: nyx_agent::device::disk_kind(&disk_existing),
+        ram_speed_mhz: nyx_agent::device::ram_speed_mhz(),
     }
 }
 
 fn found_models(config_dir: &Path) -> Vec<FoundModel> {
-    let Some(home) = grokhub_core::paths::user_home() else {
+    let Some(home) = nyx_core::paths::user_home() else {
         return Vec::new();
     };
     let ollama = std::env::var("OLLAMA_MODELS").ok();
@@ -800,7 +800,7 @@ fn found_models(config_dir: &Path) -> Vec<FoundModel> {
     for f in &mut out {
         if f.blocked.is_some()
             && let Some(root) = dirs.iter().find(|d| f.path.starts_with(d))
-            && let Ok(q) = grokhub_core::gguf_scan::quarantine(&f.path, root)
+            && let Ok(q) = nyx_core::gguf_scan::quarantine(&f.path, root)
         {
             f.path = q;
         }
@@ -830,7 +830,7 @@ fn found_models(config_dir: &Path) -> Vec<FoundModel> {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            let why = grokhub_core::gguf_scan::scan_file(&p)
+            let why = nyx_core::gguf_scan::scan_file(&p)
                 .err()
                 .unwrap_or_else(|| "Blocked: quarantined model file.".into());
             out.push(FoundModel {
@@ -933,9 +933,9 @@ pub fn model_file(path: &str, seen: &[String]) -> Result<FileRow, String> {
     if !meta.is_file() {
         return Err(format!("{} isn't a file.", path.display()));
     }
-    if let Err(why) = grokhub_core::gguf_scan::scan_file(&path) {
+    if let Err(why) = nyx_core::gguf_scan::scan_file(&path) {
         if let Some(root) = models_dir().filter(|d| path.starts_with(d)) {
-            let _ = grokhub_core::gguf_scan::quarantine(&path, &root);
+            let _ = nyx_core::gguf_scan::quarantine(&path, &root);
         }
         return Err(why);
     }
@@ -952,7 +952,7 @@ pub fn speed_test(config_dir: &Path) -> Result<String, String> {
     if local_sidecar::resolve_paths(config_dir).is_none() {
         return Err("Set up a local engine and model first, then run the speed test.".into());
     }
-    grokhub_agent::route::local_bench::run_for_ui()
+    nyx_agent::route::local_bench::run_for_ui()
 }
 
 /// Why the speed test won't run while Use Local AI on this computer is off.

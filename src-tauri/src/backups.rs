@@ -7,7 +7,7 @@
 
 use std::path::Path;
 
-use grokhub_agent::harness::{list_backups, undo_backup, UndoAsk};
+use nyx_agent::harness::{list_backups, undo_backup, UndoAsk};
 use serde::Serialize;
 use tauri::State;
 
@@ -100,7 +100,7 @@ pub(crate) async fn undo_action_backup(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use grokhub_agent::harness::{snapshot_paths, HardClass};
+    use nyx_agent::harness::{snapshot_paths, HardClass};
 
     #[test]
     fn list_and_undo_action_backup_restores_file() {

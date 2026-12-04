@@ -1,0 +1,17 @@
+[Desktop Entry]
+Type=Application
+Version=1.5
+Name=Nyx Agent
+GenericName=Gaming and PC companion
+Comment=Nyx Agent: built with Tauri
+Exec=nyx-agent %u
+TryExec=nyx-agent
+Icon=grokhub
+Terminal=false
+Categories=Utility;Development;Network;
+Keywords=nyx;loadout;gaming;pc;ai;agent;grok;chat;tauri;
+MimeType=x-scheme-handler/nyx;x-scheme-handler/loadout;
+StartupNotify=true
+StartupWMClass=nyx-agent
+SingleMainWindow=true
+X-KDE-DBUS-Restricted-Interfaces=org.kde.KWin.ScreenShot2

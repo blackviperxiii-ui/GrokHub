@@ -5,15 +5,15 @@
 //! skills are listed read-only: they are not edited, deleted, or switched
 //! off from this page, and they have no folder on disk to open.
 //! Creating and editing cabin skills happens here too, through the write
-//! path both apps share (`grokhub_agent::skill_write`), and a skill's
+//! path both apps share (`nyx_agent::skill_write`), and a skill's
 //! verify script never runs from here.
 
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use grokhub_agent::perm::ConfigGuard;
-use grokhub_agent::{plugins, SkillSource};
+use nyx_agent::perm::ConfigGuard;
+use nyx_agent::{plugins, SkillSource};
 use serde::{Deserialize, Serialize};
 
 /// A SKILL.md bigger than this is not a skill anyone wrote by hand.
@@ -111,15 +111,15 @@ fn cabin_row_from_dir(
     skills_dir: &Path,
     dir: &Path,
     archived: bool,
-    curator: Option<&grokhub_core::CuratorRow>,
+    curator: Option<&nyx_core::CuratorRow>,
     curator_enabled: bool,
 ) -> Option<(Row, PathBuf)> {
     let raw = read_capped(&dir.join("SKILL.md"))?;
-    if !grokhub_core::skill_safe(&raw) {
+    if !nyx_core::skill_safe(&raw) {
         return None;
     }
-    let skill = grokhub_core::parse_skill_md(&raw);
-    let meta = grokhub_core::parse_skill_meta(&raw);
+    let skill = nyx_core::parse_skill_md(&raw);
+    let meta = nyx_core::parse_skill_meta(&raw);
     let name = skill.name.trim().to_string();
     if name.is_empty() {
         return None;
@@ -132,7 +132,7 @@ fn cabin_row_from_dir(
     let quarantined = if archived {
         None
     } else {
-        grokhub_core::verify_and_record_skill(skills_dir, &name, &raw).summary()
+        nyx_core::verify_and_record_skill(skills_dir, &name, &raw).summary()
     };
     let (views, uses, patches, last_used_ms, pinned, locked, lifecycle) = if let Some(c) = curator {
         (
@@ -163,7 +163,7 @@ fn cabin_row_from_dir(
         Row {
             on: !archived
                 && quarantined.is_none()
-                && !grokhub_agent::skill_is_off_in(skills_dir, &name),
+                && !nyx_agent::skill_is_off_in(skills_dir, &name),
             quarantined,
             category: meta.category,
             tags: meta.tags,
@@ -192,10 +192,10 @@ fn cabin_row_from_dir(
 /// skills under `skills/.archived/` are listed too for one-click restore.
 fn cabin_rows(config_dir: &Path) -> Vec<(Row, PathBuf)> {
     let skills_dir = config_dir.join("skills");
-    let now = grokhub_core::now_ms();
-    let curator_enabled = grokhub_agent::skill_curator::settings(config_dir).enabled;
-    let curator_rows = grokhub_agent::skill_curator::rows(config_dir, now);
-    let by_id: std::collections::BTreeMap<String, grokhub_core::CuratorRow> = curator_rows
+    let now = nyx_core::now_ms();
+    let curator_enabled = nyx_agent::skill_curator::settings(config_dir).enabled;
+    let curator_rows = nyx_agent::skill_curator::rows(config_dir, now);
+    let by_id: std::collections::BTreeMap<String, nyx_core::CuratorRow> = curator_rows
         .into_iter()
         .map(|r| (r.skill_id.clone(), r))
         .collect();
@@ -209,7 +209,7 @@ fn cabin_rows(config_dir: &Path) -> Vec<(Row, PathBuf)> {
             }
             let key = name
                 .as_deref()
-                .map(grokhub_core::skill_dir_name)
+                .map(nyx_core::skill_dir_name)
                 .unwrap_or_default();
             if let Some(row) =
                 cabin_row_from_dir(&skills_dir, &dir, false, by_id.get(&key), curator_enabled)
@@ -218,13 +218,13 @@ fn cabin_rows(config_dir: &Path) -> Vec<(Row, PathBuf)> {
             }
         }
     }
-    let archived_root = grokhub_core::archived_dir(&skills_dir);
+    let archived_root = nyx_core::archived_dir(&skills_dir);
     if let Ok(dirs) = fs::read_dir(&archived_root) {
         for dir in dirs.flatten() {
             let dir = dir.path();
             let key = dir
                 .file_name()
-                .map(|n| grokhub_core::skill_dir_name(&n.to_string_lossy()))
+                .map(|n| nyx_core::skill_dir_name(&n.to_string_lossy()))
                 .unwrap_or_default();
             if let Some(row) =
                 cabin_row_from_dir(&skills_dir, &dir, true, by_id.get(&key), curator_enabled)
@@ -265,7 +265,7 @@ fn gather(config_dir: &Path, workspace: &Path, home: Option<&Path>) -> Vec<(Row,
         .collect();
     // Off skills too, so the page can switch one back on.
     let found =
-        grokhub_agent::discover_all_skills(workspace, home, &plugins::skill_dirs(workspace));
+        nyx_agent::discover_all_skills(workspace, home, &plugins::skill_dirs(workspace));
     let skills_dir = config_dir.join("skills");
     for skill in found {
         // The cabin rows above read the same folder with its trigger.
@@ -274,15 +274,15 @@ fn gather(config_dir: &Path, workspace: &Path, home: Option<&Path>) -> Vec<(Row,
         }
         let source = Source::of(skill.source);
         let dir = (source != Source::Builtin).then_some(skill.dir.clone());
-        let quarantined = grokhub_agent::skill_quarantine_in(&skills_dir, &skill);
+        let quarantined = nyx_agent::skill_quarantine_in(&skills_dir, &skill);
         let meta = read_capped(&skill.path)
-            .map(|raw| grokhub_core::parse_skill_meta(&raw))
+            .map(|raw| nyx_core::parse_skill_meta(&raw))
             .unwrap_or_default();
         out.push((
             Row {
                 on: quarantined.is_none()
                     && (source == Source::Builtin
-                        || !grokhub_agent::skill_is_off_in(&skills_dir, &skill.name)),
+                        || !nyx_agent::skill_is_off_in(&skills_dir, &skill.name)),
                 quarantined,
                 category: meta.category,
                 tags: meta.tags,
@@ -343,7 +343,7 @@ pub fn set_on(
             return Err(format!("{name} is quarantined ({reason})."));
         }
     }
-    grokhub_agent::set_skill_off_in(&config_dir.join("skills"), name, !on)
+    nyx_agent::set_skill_off_in(&config_dir.join("skills"), name, !on)
         .map_err(|e| e.to_string())?;
     Ok(load(config_dir, workspace, home))
 }
@@ -385,16 +385,16 @@ fn cabin_skill(
     workspace: &Path,
     home: Option<&Path>,
     name: &str,
-) -> Result<(grokhub_core::SkillMd, PathBuf), String> {
+) -> Result<(nyx_core::SkillMd, PathBuf), String> {
     let (_, dir) = gather(config_dir, workspace, home)
         .into_iter()
         .find(|(row, _)| row.source == Source::Cabin && row.name == name)
         .ok_or_else(|| format!("{name} isn't one of this computer's skills."))?;
     let dir = dir.ok_or_else(|| format!("{name} has no folder to edit."))?;
     let raw = read_capped(&dir.join("SKILL.md"))
-        .filter(|raw| grokhub_core::skill_safe(raw))
+        .filter(|raw| nyx_core::skill_safe(raw))
         .ok_or_else(|| format!("{name} couldn't be read back."))?;
-    let skill = grokhub_core::parse_skill_md(&raw);
+    let skill = nyx_core::parse_skill_md(&raw);
     if skill.name.trim().is_empty() {
         return Err(format!("{name} couldn't be read back."));
     }
@@ -409,7 +409,7 @@ pub fn detail(
     name: &str,
 ) -> Result<Detail, String> {
     let (skill, _) = cabin_skill(config_dir, workspace, home, name)?;
-    let _ = grokhub_agent::skill_curator::record_view(config_dir, &skill.name);
+    let _ = nyx_agent::skill_curator::record_view(config_dir, &skill.name);
     Ok(Detail {
         name: skill.name,
         description: skill.description,
@@ -426,12 +426,12 @@ pub fn archive(
     name: &str,
 ) -> Result<Page, String> {
     let _ = load(config_dir, workspace, home);
-    grokhub_agent::skill_curator::archive_skill(
+    nyx_agent::skill_curator::archive_skill(
         config_dir,
         name,
-        grokhub_agent::harness::Origin::User,
+        nyx_agent::harness::Origin::User,
         "archived from the Skills page",
-        grokhub_core::now_ms(),
+        nyx_core::now_ms(),
     )?;
     Ok(load(config_dir, workspace, home))
 }
@@ -443,10 +443,10 @@ pub fn restore(
     home: Option<&Path>,
     name: &str,
 ) -> Result<Page, String> {
-    grokhub_agent::skill_curator::restore_skill(
+    nyx_agent::skill_curator::restore_skill(
         config_dir,
         name,
-        grokhub_agent::harness::Origin::User,
+        nyx_agent::harness::Origin::User,
         "restored from the Skills page",
     )?;
     Ok(load(config_dir, workspace, home))
@@ -459,7 +459,7 @@ pub fn set_pinned(
     name: &str,
     pinned: bool,
 ) -> Result<Page, String> {
-    grokhub_agent::skill_curator::pin(config_dir, name, pinned)?;
+    nyx_agent::skill_curator::pin(config_dir, name, pinned)?;
     Ok(load(config_dir, workspace, home))
 }
 
@@ -470,7 +470,7 @@ pub fn set_locked(
     name: &str,
     locked: bool,
 ) -> Result<Page, String> {
-    grokhub_agent::skill_curator::lock(config_dir, name, locked)?;
+    nyx_agent::skill_curator::lock(config_dir, name, locked)?;
     Ok(load(config_dir, workspace, home))
 }
 
@@ -481,14 +481,14 @@ pub fn set_curator_enabled(
     home: Option<&Path>,
     enabled: bool,
 ) -> Result<Page, String> {
-    let settings = grokhub_agent::skill_curator::settings(config_dir);
+    let settings = nyx_agent::skill_curator::settings(config_dir);
     let value = serde_json::json!({
         "enabled": enabled,
         "staleDays": settings.stale_days,
     });
-    grokhub_core::app_json::patch(
+    nyx_core::app_json::patch(
         config_dir,
-        &[(grokhub_core::SKILL_CURATOR_SETTINGS_KEY, value)],
+        &[(nyx_core::SKILL_CURATOR_SETTINGS_KEY, value)],
     )?;
     Ok(load(config_dir, workspace, home))
 }
@@ -501,7 +501,7 @@ pub fn create(
     name: &str,
     what: &str,
 ) -> Result<Page, String> {
-    grokhub_agent::skill_write::new_skill(config_dir, name, what)?;
+    nyx_agent::skill_write::new_skill(config_dir, name, what)?;
     Ok(load(config_dir, workspace, home))
 }
 
@@ -517,7 +517,7 @@ pub struct HubHit {
 
 /// Search public skill registries (ClawHub, SkillsSH, GitHub, well-known).
 pub fn hub_search(query: &str) -> Result<Vec<HubHit>, String> {
-    grokhub_core::search_hub(query).map(|hits| {
+    nyx_core::search_hub(query).map(|hits| {
         hits.into_iter()
             .map(|h| HubHit {
                 source: h.source.as_str().to_string(),
@@ -546,16 +546,16 @@ pub fn hub_install(
     name: &str,
     description: &str,
 ) -> Result<HubInstall, String> {
-    let source = grokhub_core::HubSource::parse(source)
+    let source = nyx_core::HubSource::parse(source)
         .ok_or_else(|| format!("Unknown Skills Hub source `{source}`"))?;
-    let hit = grokhub_core::HubHit {
+    let hit = nyx_core::HubHit {
         source,
         id: id.to_string(),
         name: name.to_string(),
         description: description.to_string(),
     };
     let skills_dir = config_dir.join("skills");
-    let done = grokhub_core::install_hub_skill(&skills_dir, &hit)?;
+    let done = nyx_core::install_hub_skill(&skills_dir, &hit)?;
     let note = match &done.quarantined {
         Some(reason) => format!(
             "Installed {} — quarantined ({reason}). Chat won't use it until the skill is cleaned up.",
@@ -619,17 +619,17 @@ fn installed_skill_keys(
     load(config_dir, workspace, home)
         .rows
         .into_iter()
-        .map(|row| grokhub_agent::skill_name_key(&row.name))
+        .map(|row| nyx_agent::skill_name_key(&row.name))
         .collect()
 }
 
 fn is_library_skill_installed(
     skills_dir: &Path,
     installed_keys: &BTreeSet<String>,
-    item: &grokhub_core::LibrarySkill,
+    item: &nyx_core::LibrarySkill,
 ) -> bool {
-    installed_keys.contains(&grokhub_agent::skill_name_key(item.name))
-        || installed_keys.contains(&grokhub_agent::skill_name_key(item.id))
+    installed_keys.contains(&nyx_agent::skill_name_key(item.name))
+        || installed_keys.contains(&nyx_agent::skill_name_key(item.id))
         || skills_dir.join(item.id).join("SKILL.md").is_file()
 }
 
@@ -638,8 +638,8 @@ pub fn library(config_dir: &Path, workspace: &Path, home: Option<&Path>) -> Libr
     let skills_dir = config_dir.join("skills");
     let installed_keys = installed_skill_keys(config_dir, workspace, home);
     let mut categories = BTreeSet::new();
-    let mut items = Vec::with_capacity(grokhub_core::library_skills().len());
-    for skill in grokhub_core::library_skills() {
+    let mut items = Vec::with_capacity(nyx_core::library_skills().len());
+    for skill in nyx_core::library_skills() {
         categories.insert(skill.category.to_string());
         let installed = is_library_skill_installed(&skills_dir, &installed_keys, skill);
         items.push(LibraryItem {
@@ -655,7 +655,7 @@ pub fn library(config_dir: &Path, workspace: &Path, home: Option<&Path>) -> Libr
             installed,
         });
     }
-    let packs = grokhub_core::library_packs()
+    let packs = nyx_core::library_packs()
         .iter()
         .map(|pack| {
             let pack_items: Vec<&LibraryItem> =
@@ -686,18 +686,18 @@ pub fn install_library_item(
     home: Option<&Path>,
     id: &str,
 ) -> Result<LibraryInstall, String> {
-    let item = grokhub_core::library_skill_by_id(id)
+    let item = nyx_core::library_skill_by_id(id)
         .ok_or_else(|| format!("Unknown library skill `{id}`"))?;
     let skills_dir = config_dir.join("skills");
-    grokhub_agent::harness::record_skill_change(
+    nyx_agent::harness::record_skill_change(
         config_dir,
         &skills_dir,
         item.id,
-        grokhub_agent::harness::Origin::User,
+        nyx_agent::harness::Origin::User,
         "installed from Skills Library",
-        || grokhub_core::install_library_skill(&skills_dir, item).map(|_| ()),
+        || nyx_core::install_library_skill(&skills_dir, item).map(|_| ()),
     )?;
-    grokhub_agent::invalidate_discover_cache();
+    nyx_agent::invalidate_discover_cache();
     Ok(LibraryInstall {
         page: load(config_dir, workspace, home),
         library: library(config_dir, workspace, home),
@@ -712,30 +712,30 @@ pub fn install_library_pack(
     home: Option<&Path>,
     pack_id: &str,
 ) -> Result<LibraryInstall, String> {
-    let pack = grokhub_core::library_pack_by_id(pack_id)
+    let pack = nyx_core::library_pack_by_id(pack_id)
         .ok_or_else(|| format!("Unknown skill pack `{pack_id}`"))?;
     let skills_dir = config_dir.join("skills");
     let existing = installed_skill_keys(config_dir, workspace, home);
     let mut added = 0usize;
     let reason = format!("installed {} pack from Skills Library", pack.name);
-    for item in grokhub_core::library_skills()
+    for item in nyx_core::library_skills()
         .iter()
         .filter(|s| s.pack.eq_ignore_ascii_case(pack.id))
     {
         if is_library_skill_installed(&skills_dir, &existing, item) {
             continue;
         }
-        grokhub_agent::harness::record_skill_change(
+        nyx_agent::harness::record_skill_change(
             config_dir,
             &skills_dir,
             item.id,
-            grokhub_agent::harness::Origin::User,
+            nyx_agent::harness::Origin::User,
             &reason,
-            || grokhub_core::install_library_skill(&skills_dir, item).map(|_| ()),
+            || nyx_core::install_library_skill(&skills_dir, item).map(|_| ()),
         )?;
         added += 1;
     }
-    grokhub_agent::invalidate_discover_cache();
+    nyx_agent::invalidate_discover_cache();
     let note = if added == 0 {
         format!("{} is already installed.", pack.name)
     } else {
@@ -752,8 +752,8 @@ pub fn install_library_pack(
 pub fn preview_install(
     config_dir: &Path,
     identifier: &str,
-) -> Result<grokhub_core::SkillInstallPreview, String> {
-    grokhub_core::preview_skill_install(config_dir, identifier)
+) -> Result<nyx_core::SkillInstallPreview, String> {
+    nyx_core::preview_skill_install(config_dir, identifier)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -761,7 +761,7 @@ pub fn preview_install(
 pub struct LinkInstall {
     pub page: Page,
     pub note: String,
-    pub preview: grokhub_core::SkillInstallPreview,
+    pub preview: nyx_core::SkillInstallPreview,
 }
 
 /// Install after the user approved the confirm dialog. Every path runs the
@@ -772,13 +772,13 @@ pub fn confirm_install(
     home: Option<&Path>,
     identifier: &str,
 ) -> Result<LinkInstall, String> {
-    let preview = grokhub_core::preview_skill_install(config_dir, identifier)?;
-    let target = grokhub_core::resolve_skill_install_identifier(config_dir, identifier)?;
+    let preview = nyx_core::preview_skill_install(config_dir, identifier)?;
+    let target = nyx_core::resolve_skill_install_identifier(config_dir, identifier)?;
     let note = match target {
-        grokhub_core::SkillInstallTarget::Hub(hit) => {
+        nyx_core::SkillInstallTarget::Hub(hit) => {
             let skills_dir = config_dir.join("skills");
-            let done = grokhub_core::install_hub_skill(&skills_dir, &hit)?;
-            grokhub_agent::invalidate_discover_cache();
+            let done = nyx_core::install_hub_skill(&skills_dir, &hit)?;
+            nyx_agent::invalidate_discover_cache();
             match &done.quarantined {
                 Some(reason) => format!(
                     "Installed {} — quarantined ({reason}). Chat won't use it until the skill is cleaned up.",
@@ -787,51 +787,51 @@ pub fn confirm_install(
                 None => format!("Installed {}. Chat can use it.", done.name),
             }
         }
-        grokhub_core::SkillInstallTarget::Library { id, .. } => {
-            let item = grokhub_core::library_skill_by_id(&id)
+        nyx_core::SkillInstallTarget::Library { id, .. } => {
+            let item = nyx_core::library_skill_by_id(&id)
                 .ok_or_else(|| format!("Unknown library skill `{id}`"))?;
             let skills_dir = config_dir.join("skills");
-            grokhub_agent::harness::record_skill_change(
+            nyx_agent::harness::record_skill_change(
                 config_dir,
                 &skills_dir,
                 item.id,
-                grokhub_agent::harness::Origin::User,
+                nyx_agent::harness::Origin::User,
                 "installed from loadout://skill/install link",
-                || grokhub_core::install_library_skill(&skills_dir, item).map(|_| ()),
+                || nyx_core::install_library_skill(&skills_dir, item).map(|_| ()),
             )?;
-            grokhub_agent::invalidate_discover_cache();
+            nyx_agent::invalidate_discover_cache();
             format!("Installed {}. Chat can use it.", item.name)
         }
-        grokhub_core::SkillInstallTarget::Bundle(bundle) => {
-            grokhub_core::write_bundle_yaml(config_dir, &bundle)?;
+        nyx_core::SkillInstallTarget::Bundle(bundle) => {
+            nyx_core::write_bundle_yaml(config_dir, &bundle)?;
             // Bundles that list library skills install each through the scanner.
             let skills_dir = config_dir.join("skills");
             let mut added = 0usize;
             for skill_name in &bundle.skills {
-                if let Some(item) = grokhub_core::library_skill_by_id(skill_name).or_else(|| {
-                    grokhub_core::library_skills().iter().find(|s| {
-                        grokhub_agent::skill_name_key(s.name)
-                            == grokhub_agent::skill_name_key(skill_name)
-                            || grokhub_agent::skill_name_key(s.id)
-                                == grokhub_agent::skill_name_key(skill_name)
+                if let Some(item) = nyx_core::library_skill_by_id(skill_name).or_else(|| {
+                    nyx_core::library_skills().iter().find(|s| {
+                        nyx_agent::skill_name_key(s.name)
+                            == nyx_agent::skill_name_key(skill_name)
+                            || nyx_agent::skill_name_key(s.id)
+                                == nyx_agent::skill_name_key(skill_name)
                     })
                 }) {
                     let existing = installed_skill_keys(config_dir, workspace, home);
                     if is_library_skill_installed(&skills_dir, &existing, item) {
                         continue;
                     }
-                    grokhub_agent::harness::record_skill_change(
+                    nyx_agent::harness::record_skill_change(
                         config_dir,
                         &skills_dir,
                         item.id,
-                        grokhub_agent::harness::Origin::User,
+                        nyx_agent::harness::Origin::User,
                         "installed from skill bundle link",
-                        || grokhub_core::install_library_skill(&skills_dir, item).map(|_| ()),
+                        || nyx_core::install_library_skill(&skills_dir, item).map(|_| ()),
                     )?;
                     added += 1;
                 }
             }
-            grokhub_agent::invalidate_discover_cache();
+            nyx_agent::invalidate_discover_cache();
             if added == 0 {
                 format!(
                     "Saved bundle {}. /{} loads its {} skills.",
@@ -873,10 +873,10 @@ pub fn edit(
     skill.description = description.trim().to_string();
     skill.trigger = trigger.trim().to_string();
     skill.instructions = instructions.trim().to_string();
-    grokhub_agent::skill_write::save_skill_logged(
+    nyx_agent::skill_write::save_skill_logged(
         config_dir,
         &skill,
-        grokhub_agent::harness::Origin::User,
+        nyx_agent::harness::Origin::User,
         "edited on the Skills tab",
     )?;
     Ok(load(config_dir, workspace, home))
@@ -892,7 +892,7 @@ fn move_to_name_folder(
     row_name: &str,
     skill_name: &str,
 ) -> Result<(), String> {
-    let want = grokhub_agent::skill_write::skill_folder(config_dir, skill_name);
+    let want = nyx_agent::skill_write::skill_folder(config_dir, skill_name);
     if want.exists() {
         // The same folder (a case-only difference on macOS or Windows) is fine.
         if fs::canonicalize(&want).ok() == fs::canonicalize(dir).ok() {
@@ -981,7 +981,7 @@ mod tests {
         );
         write(
             &cfg.join("skills/ship/SKILL.md"),
-            grokhub_core::render_skill_md(&grokhub_core::SkillMd {
+            nyx_core::render_skill_md(&nyx_core::SkillMd {
                 name: "ship".into(),
                 description: "Cut a release".into(),
                 slash: "/ship".into(),
@@ -1225,7 +1225,7 @@ mod tests {
         );
         // The file on disk is the one the cabin would write.
         let raw = fs::read_to_string(cfg.join("skills/clip-trimmer/SKILL.md")).unwrap();
-        let parsed = grokhub_core::parse_skill_md(&raw);
+        let parsed = nyx_core::parse_skill_md(&raw);
         assert_eq!(parsed.slash, "/clip-trimmer");
         assert_eq!(
             parsed.instructions.trim(),
@@ -1254,9 +1254,9 @@ mod tests {
             &ws.join(".grok/skills/lint-fix/SKILL.md"),
             skill("lint-fix", "Fix lint warnings").as_bytes(),
         );
-        grokhub_agent::skill_write::save_skill(
+        nyx_agent::skill_write::save_skill(
             &cfg,
-            &grokhub_core::SkillMd {
+            &nyx_core::SkillMd {
                 name: "flash-pi".into(),
                 description: "write an image".into(),
                 slash: "/flash".into(),
@@ -1281,7 +1281,7 @@ mod tests {
         .expect("edit");
         assert_eq!(find(&page, "flash-pi").description, "write a new image");
 
-        let after = grokhub_core::parse_skill_md(
+        let after = nyx_core::parse_skill_md(
             &fs::read_to_string(cfg.join("skills/flash-pi/SKILL.md")).unwrap(),
         );
         assert_eq!(after.description, "write a new image");
@@ -1325,7 +1325,7 @@ mod tests {
             .collect();
         assert_eq!(cabin, [("my_notes", "Keep better notes")]);
         assert!(!cfg.join("skills/my_notes").exists());
-        let after = grokhub_core::parse_skill_md(
+        let after = nyx_core::parse_skill_md(
             &fs::read_to_string(cfg.join("skills/my-notes/SKILL.md")).unwrap(),
         );
         assert_eq!(after.description, "Keep better notes");
@@ -1414,7 +1414,7 @@ mod tests {
             12
         );
 
-        let lock = grokhub_core::load_skill_lock(&cfg.join("skills"));
+        let lock = nyx_core::load_skill_lock(&cfg.join("skills"));
         assert!(lock.entries.len() >= 12);
         assert!(lock.entries.values().all(|e| !e.quarantined));
 
@@ -1442,7 +1442,7 @@ mod tests {
             .expect("confirm install");
         assert_eq!(done.note, "Installed Weekly Meal Plan. Chat can use it.");
         assert!(cfg.join("skills/weekly-meal-plan/SKILL.md").is_file());
-        let lock = grokhub_core::load_skill_lock(&cfg.join("skills"));
+        let lock = nyx_core::load_skill_lock(&cfg.join("skills"));
         assert!(
             lock.entries.contains_key("weekly-meal-plan"),
             "scanner lock records the installed skill"

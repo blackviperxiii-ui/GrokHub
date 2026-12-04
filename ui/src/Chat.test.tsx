@@ -238,7 +238,7 @@ function chip(id: string, label: string, value: string, over: Partial<QuickChip>
 }
 
 /** Holds sendChat open until `finish` is called, like a turn in flight. */
-/** `grokhub_core::shell_line::prompt("git status")`. */
+/** `nyx_core::shell_line::prompt("git status")`. */
 const GIT_STATUS_PROMPT =
   "Run this shell command in the project folder, exactly as written and once, " +
   "then show me what it printed and its exit code. Don't change it or run " +

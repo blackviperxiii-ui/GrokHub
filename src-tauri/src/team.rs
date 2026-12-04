@@ -4,7 +4,7 @@
 
 use std::path::Path;
 
-use grokhub_core::agent_team::{self, Profile, Team, TeamFile};
+use nyx_core::agent_team::{self, Profile, Team, TeamFile};
 use serde::Serialize;
 
 #[derive(Debug, PartialEq, Serialize)]
@@ -65,7 +65,7 @@ pub fn remove_team(config: &Path, id: &str) -> Result<Page, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use grokhub_core::agent_team::Kind;
+    use nyx_core::agent_team::Kind;
 
     fn scratch(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("grokhub-team-{name}-{}", std::process::id()));

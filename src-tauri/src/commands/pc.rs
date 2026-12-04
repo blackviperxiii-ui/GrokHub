@@ -18,7 +18,7 @@ pub(crate) async fn get_screenshot_offer(
     let dir = state.config_dir.clone();
     off_main(move || {
         let dirs = screenshot_offer::this_pc_dirs();
-        screenshot_offer::check(&dir, &dirs, grokhub_core::now_ms())
+        screenshot_offer::check(&dir, &dirs, nyx_core::now_ms())
     })
     .await
 }
@@ -30,7 +30,7 @@ pub(crate) async fn set_screenshot_explain(
     on: bool,
 ) -> Result<screenshot_offer::View, String> {
     let dir = state.config_dir.clone();
-    off_main(move || screenshot_offer::set_enabled(&dir, on, grokhub_core::now_ms())).await?
+    off_main(move || screenshot_offer::set_enabled(&dir, on, nyx_core::now_ms())).await?
 }
 
 /// The screenshot chip's Not now.
@@ -53,7 +53,7 @@ pub(crate) async fn explain_screenshot_offer(
         let state = app.state::<ShellState>();
         let dir = state.config_dir.clone();
         let mods = model_mods(&state);
-        screenshot_offer::explain(&dir, grokhub_core::now_ms(), |path| {
+        screenshot_offer::explain(&dir, nyx_core::now_ms(), |path| {
             stage_paths(
                 &state.trays,
                 &dir,
@@ -89,7 +89,7 @@ pub(crate) async fn composer_ghost_suggest(
     let dir = state.config_dir.clone();
     off_main(move || {
         let (client, _) = model_client()?;
-        let model = grokhub_agent::DEFAULT_MODEL.to_string();
+        let model = nyx_agent::DEFAULT_MODEL.to_string();
         composer_ghost::suggest(&dir, &draft, &client, &model)
     })
     .await?
@@ -282,5 +282,5 @@ pub(crate) async fn pc_speed_test(state: State<'_, ShellState>) -> Result<f64, S
 #[tauri::command]
 pub(crate) async fn pc_net_csv(state: State<'_, ShellState>) -> Result<String, String> {
     let dir = state.config_dir.clone();
-    off_main(move || pc_files::export_net_csv(&dir, grokhub_core::now_ms())).await?
+    off_main(move || pc_files::export_net_csv(&dir, nyx_core::now_ms())).await?
 }

@@ -5,7 +5,7 @@
 use std::path::Path;
 
 use base64::Engine as _;
-use grokhub_core::work_file::read_board;
+use nyx_core::work_file::read_board;
 
 use crate::workboard;
 
@@ -34,7 +34,7 @@ pub fn evidence_image(config_dir: &Path, id: &str, path: &str) -> Result<String,
         .steps
         .iter()
         .flat_map(|s| &s.proof)
-        .filter(|p| p.kind == grokhub_core::workflow::GateKind::ScreenshotDiff)
+        .filter(|p| p.kind == nyx_core::workflow::GateKind::ScreenshotDiff)
         .flat_map(|p| &p.evidence)
         .any(|e| e == path);
     if !listed {
@@ -71,8 +71,8 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
-    use grokhub_core::workflow::{GateKind, Proof, Verdict};
-    use grokhub_core::WorkStep;
+    use nyx_core::workflow::{GateKind, Proof, Verdict};
+    use nyx_core::WorkStep;
 
     const PNG: &[u8] = b"\x89PNG\r\n\x1a\nrest";
 
@@ -80,7 +80,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "loadout-shell-proof-{name}-{}-{}",
             std::process::id(),
-            grokhub_core::now_ms()
+            nyx_core::now_ms()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("temp dir");
@@ -92,7 +92,7 @@ mod tests {
         workboard::add(dir, "Shot", "").unwrap();
         let evidence = file.display().to_string();
         let (id, _) = workboard::change(dir, |cards| {
-            let mut step = WorkStep::new("Shot", grokhub_core::StepStatus::Done);
+            let mut step = WorkStep::new("Shot", nyx_core::StepStatus::Done);
             step.proof = vec![Proof::new(
                 GateKind::ScreenshotDiff,
                 Verdict::Pass,
@@ -151,7 +151,7 @@ mod tests {
         workboard::add(&dir, "File", "").unwrap();
         let evidence = shot.display().to_string();
         let (id, _) = workboard::change(&dir, |cards| {
-            let mut step = WorkStep::new("File", grokhub_core::StepStatus::Done);
+            let mut step = WorkStep::new("File", nyx_core::StepStatus::Done);
             step.proof = vec![
                 Proof::new(GateKind::FileExists, Verdict::Pass, "found", "file")
                     .with_evidence(vec![evidence]),

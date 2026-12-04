@@ -1,11 +1,11 @@
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 
-use grokhub_agent::harness::WeeklyPass;
-use grokhub_core::outcome::{self as oc, OutcomeResult, TaskOutcome};
-use grokhub_core::scheduler_lease::{write_lease, LeaseOwner, SchedulerLease};
-use grokhub_core::self_review::{CodeIdea, RankedProposal};
-use grokhub_core::{UpdateCard, UpdateKind};
+use nyx_agent::harness::WeeklyPass;
+use nyx_core::outcome::{self as oc, OutcomeResult, TaskOutcome};
+use nyx_core::scheduler_lease::{write_lease, LeaseOwner, SchedulerLease};
+use nyx_core::self_review::{CodeIdea, RankedProposal};
+use nyx_core::{UpdateCard, UpdateKind};
 
 use super::*;
 
@@ -65,7 +65,7 @@ fn skill_run(dir: &Path, skill: &str, k: u64, ok: bool, at: u64) {
 fn write_skill(dir: &Path, name: &str, steps: &str) {
     let folder = dir.join("skills").join(name);
     std::fs::create_dir_all(&folder).unwrap();
-    let md = grokhub_core::render_skill_md(&grokhub_core::SkillMd {
+    let md = nyx_core::render_skill_md(&nyx_core::SkillMd {
         name: name.into(),
         description: "a report".into(),
         instructions: steps.into(),

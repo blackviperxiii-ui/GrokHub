@@ -5,12 +5,12 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use grokhub_agent::board_github::GithubBoard;
-use grokhub_agent::board_notion::{BoardPick, NotionBoard, NotionCall};
-use grokhub_agent::board_obsidian::ObsidianBoard;
-use grokhub_agent::perm::ConfigGuard;
-use grokhub_core::board_watch::{card_of_session, open_cards, queue_write, Registry, StartedCard};
-use grokhub_core::{
+use nyx_agent::board_github::GithubBoard;
+use nyx_agent::board_notion::{BoardPick, NotionBoard, NotionCall};
+use nyx_agent::board_obsidian::ObsidianBoard;
+use nyx_agent::perm::ConfigGuard;
+use nyx_core::board_watch::{card_of_session, open_cards, queue_write, Registry, StartedCard};
+use nyx_core::{
     load_board_watch, queue_board_write, set_board_watch_enabled, upsert_board_project,
     BoardActivity, BoardState, ProjectBoard,
 };
@@ -63,7 +63,7 @@ struct PickerCall;
 
 impl NotionCall for PickerCall {
     fn call(&self, tool: &str, args: &Value) -> Result<Value, String> {
-        grokhub_agent::mcp::notion_picker_call(tool, args)
+        nyx_agent::mcp::notion_picker_call(tool, args)
     }
 }
 
@@ -108,7 +108,7 @@ fn view_from(
             .map(|row| row.assignee_kind.clone())
             .unwrap_or_else(|| "select".into()),
         providers: providers(),
-        activities: grokhub_core::board_watch_activities(config_dir),
+        activities: nyx_core::board_watch_activities(config_dir),
         cards,
     })
 }
@@ -141,10 +141,10 @@ pub fn save(
         let obsidian = input.provider == "obsidian";
         let mut board_id = board_id.to_string();
         if github {
-            grokhub_agent::board_github::parse_board_id(&board_id)?;
+            nyx_agent::board_github::parse_board_id(&board_id)?;
         }
         if obsidian {
-            board_id = grokhub_agent::board_obsidian::require_board(&board_id)?
+            board_id = nyx_agent::board_obsidian::require_board(&board_id)?
                 .to_string_lossy()
                 .into_owned();
         }
@@ -226,7 +226,7 @@ pub fn mark(
         &input.card_id,
         state,
         None,
-        grokhub_core::now_ms(),
+        nyx_core::now_ms(),
     )?;
     view(config_dir, workspace)
 }
@@ -260,10 +260,10 @@ pub fn list_boards(provider: &str, query: &str) -> Result<Vec<BoardPick>, String
 
 pub(crate) fn registry() -> Registry {
     let mut registry = Registry::new();
-    registry.insert(Arc::new(grokhub_agent::board_notion::NotionBoard::live()));
-    registry.insert(Arc::new(grokhub_agent::board_github::GithubBoard::live()));
+    registry.insert(Arc::new(nyx_agent::board_notion::NotionBoard::live()));
+    registry.insert(Arc::new(nyx_agent::board_github::GithubBoard::live()));
     registry.insert(Arc::new(
-        grokhub_agent::board_obsidian::ObsidianBoard::live(),
+        nyx_agent::board_obsidian::ObsidianBoard::live(),
     ));
     registry
 }
@@ -284,7 +284,7 @@ pub fn pr_opened(config_dir: &Path, session: &str, gh_output: &str) {
                 &registry(),
                 &session,
                 &gh_output,
-                grokhub_core::now_ms(),
+                nyx_core::now_ms(),
             );
         });
 }
@@ -345,7 +345,7 @@ pub async fn board_watch_mark(
     let dir = workspace(&state);
     let config = state.config_dir.clone();
     off_main(move || {
-        let _pin = grokhub_agent::perm::ConfigGuard::set(&config);
+        let _pin = nyx_agent::perm::ConfigGuard::set(&config);
         mark(&config, &dir, &registry(), input)
     })
     .await?
@@ -359,14 +359,14 @@ pub async fn board_watch_boards(provider: String, query: String) -> Result<Vec<B
 #[cfg(test)]
 mod tests {
     use super::*;
-    use grokhub_core::board_watch::{BoardCard, ClaimProof};
-    use grokhub_core::ProjectKind;
+    use nyx_core::board_watch::{BoardCard, ClaimProof};
+    use nyx_core::ProjectKind;
 
     fn dir(name: &str) -> std::path::PathBuf {
         let d = std::env::temp_dir().join(format!(
             "grokhub-board-ui-{name}-{}-{}",
             std::process::id(),
-            grokhub_core::now_ms()
+            nyx_core::now_ms()
         ));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
@@ -376,7 +376,7 @@ mod tests {
     fn project(config: &Path, folder: &Path) {
         crate::projects::save(
             config,
-            &[grokhub_core::ProjectNode {
+            &[nyx_core::ProjectNode {
                 id: "proj-1".into(),
                 name: "Example".into(),
                 kind: ProjectKind::Project,
@@ -463,11 +463,11 @@ mod tests {
         let err = save(&config, &folder, input(true)).unwrap_err();
         assert_eq!(err, "Open a project first.");
         assert!(!view(&config, &folder).unwrap().enabled);
-        grokhub_agent::route::providers::use_vault_for(
+        nyx_agent::route::providers::use_vault_for(
             &config,
-            std::sync::Arc::new(grokhub_agent::route::providers::MemoryVault::default()),
+            std::sync::Arc::new(nyx_agent::route::providers::MemoryVault::default()),
         );
-        let _pin = grokhub_agent::perm::ConfigGuard::set(&config);
+        let _pin = nyx_agent::perm::ConfigGuard::set(&config);
         let boards = list_boards("github", "Example").unwrap_err();
         assert_eq!(boards, "Save a GitHub token first.");
         assert!(list_boards("github", " ").unwrap().is_empty());
@@ -508,7 +508,7 @@ mod tests {
     #[derive(Default)]
     struct Recorder(std::sync::Mutex<Vec<String>>);
 
-    impl grokhub_core::BoardProvider for Recorder {
+    impl nyx_core::BoardProvider for Recorder {
         fn id(&self) -> &str {
             "notion"
         }
@@ -555,8 +555,8 @@ mod tests {
         let recorder = std::sync::Arc::new(Recorder::default());
         let mut registry = Registry::new();
         registry.insert(recorder.clone());
-        let now = grokhub_core::now_ms();
-        let seen = grokhub_core::tick_board_watch(&config, &registry, now, 7, &mut |_| {
+        let now = nyx_core::now_ms();
+        let seen = nyx_core::tick_board_watch(&config, &registry, now, 7, &mut |_| {
             Ok("shell-board-1".into())
         });
         assert_eq!(seen.started.len(), 1);

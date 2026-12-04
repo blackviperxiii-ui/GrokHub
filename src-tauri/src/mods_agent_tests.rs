@@ -2,8 +2,8 @@ use super::*;
 
 use std::sync::Mutex;
 
-use grokhub_core::mods::install::State as InstallState;
-use grokhub_core::mods::{Fetch, Keys, Reply, Request, SourceError};
+use nyx_core::mods::install::State as InstallState;
+use nyx_core::mods::{Fetch, Keys, Reply, Request, SourceError};
 
 use crate::mods_install::{requested_view, Offer};
 
@@ -12,7 +12,7 @@ const NOW: u64 = 1_800_000_000;
 fn fixture(name: &str) -> String {
     std::fs::read_to_string(
         Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../crates/grokhub-core/tests/fixtures/mods")
+            .join("../crates/nyx-core/tests/fixtures/mods")
             .join(name),
     )
     .unwrap()
@@ -251,7 +251,7 @@ fn installed_lists_ours_then_what_else_the_game_has() {
         detail: "in mods".into(),
         link: None,
     };
-    let app = grokhub_core::brand::product_name();
+    let app = nyx_core::brand::product_name();
     assert_eq!(
         installed_text(mc, &[ours], &[other]),
         format!("- Sodium 0.6.0 (installed by {app}). Offline play only.\n- OptiFine (in mods)")

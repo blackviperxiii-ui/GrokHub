@@ -16,7 +16,7 @@ pieces build on what the app already has.
 | Home | The agent's own config folder, `{config}/agents/<id>/`. |
 | Task | One piece of work one agent asked another to do, with a state (A2A `TaskState`). |
 
-Profiles and teams live in `{config}/agent-team.json` (`grokhub_core::agent_team::TeamFile`).
+Profiles and teams live in `{config}/agent-team.json` (`nyx_core::agent_team::TeamFile`).
 
 ## Isolation model
 
@@ -75,7 +75,7 @@ the hard floor and the sandbox). A customer profile can't be saved with
   `share_with` lists its device id. To that computer, any other agent looks
   missing. Its turn runs read only and unattended, with only `read_file`,
   `list_dir`, `grep` and `glob`, under the automation origin, and the
-  message is fenced as outside text (`grokhub_agent::answer_peer`). The
+  message is fenced as outside text (`nyx_agent::answer_peer`). The
   turn is a scratch session, so it never reads the person's memory and
   writes none. Its system prompt leaves out the person's own `AGENTS.md` and
   `CLAUDE.md` layers, environment facts, skills and plugins. The computer
@@ -85,7 +85,7 @@ the hard floor and the sandbox). A customer profile can't be saved with
 
 ## A2A shapes
 
-`grokhub_core::a2a` holds the protocol shapes, serialized as in A2A v1.0:
+`nyx_core::a2a` holds the protocol shapes, serialized as in A2A v1.0:
 
 - `Message` (`messageId`, `contextId`, `taskId`, `role` `ROLE_USER` or
   `ROLE_AGENT`, `parts`, `metadata`), `Part` (`{"text"}` or `{"data",
@@ -108,7 +108,7 @@ unless `includeArtifacts` is set.
 
 ## The hub's agent door
 
-`grokhub_hub::A2aDoor` serves `/a2a/v1` on the app's hub, behind the hub's
+`nyx_hub::A2aDoor` serves `/a2a/v1` on the app's hub, behind the hub's
 pairing token, while sharing is on, never to a web page (`Origin` header).
 `GET /a2a/v1` lists the agents shared with the calling computer, `GET
 /a2a/v1/<id>` gives one's card, and `POST /a2a/v1/<id>` takes JSON-RPC. An

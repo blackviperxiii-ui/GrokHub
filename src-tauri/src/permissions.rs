@@ -5,7 +5,7 @@
 
 use std::path::Path;
 
-use grokhub_agent::perm::{self, Action, ConfigGuard};
+use nyx_agent::perm::{self, Action, ConfigGuard};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,7 +64,7 @@ fn page(config_dir: &Path, workspace: &Path) -> Page {
             .map(row)
             .collect(),
         grants: perm::load_grants(config_dir, workspace),
-        folder_trusted: grokhub_agent::folder_trusted(workspace),
+        folder_trusted: nyx_agent::folder_trusted(workspace),
     }
 }
 

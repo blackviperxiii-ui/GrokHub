@@ -161,7 +161,7 @@ export const COMPANIONS_NOTE =
   "A companion is a phone or another computer that lends this app what it has: its camera, screen, location, text messages, voice, a panel to show things on, and its own MCP servers and skills. It lends only what you allow here, and each use asks first like any other tool.";
 export const COMPANIONS_OFF = "Off. Start companions to pair a phone or another computer.";
 export const COMPANION_STEP = "On the companion, run:";
-export const NO_OFFERS = "It offers nothing yet. On the companion, run grokhub-hub node offer camera,location (or what it should lend).";
+export const NO_OFFERS = "It offers nothing yet. On the companion, run nyx-hub node offer camera,location (or what it should lend).";
 export const COMPANION_REFRESH_MS = 5_000;
 
 /** What each offer is called on the page. */
@@ -186,7 +186,7 @@ const PLATFORMS: Record<string, string> = {
 
 /** What the person types on the companion to pair it. */
 export function pairCommand(view: Companions): string {
-  return `grokhub-hub node pair ${view.address || "<this computer's address>"} ${view.code}`;
+  return `nyx-hub node pair ${view.address || "<this computer's address>"} ${view.code}`;
 }
 
 /** "Android · Online · Paired 5 min ago". */

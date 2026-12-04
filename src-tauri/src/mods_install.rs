@@ -3,7 +3,7 @@
 //! for a click on the sheet that lists each file to add, replace, delete or
 //! restore. Downloads, hashing and unpacking run off the main thread, and the
 //! game must be closed both when the plan is made and right before the first
-//! write. The core does every write ([`grokhub_core::mods::install`]); the
+//! write. The core does every write ([`nyx_core::mods::install`]); the
 //! anti-cheat rules judge each plan before the sheet shows it. Desktop only
 //! (`capabilities::mods`).
 
@@ -11,14 +11,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::SystemTime;
 
-use grokhub_agent::mods_net::ModsNet;
-use grokhub_core::game_profile::Profile;
-use grokhub_core::mods::anticheat::Screen;
-use grokhub_core::mods::install::{
+use nyx_agent::mods_net::ModsNet;
+use nyx_core::game_profile::Profile;
+use nyx_core::mods::anticheat::Screen;
+use nyx_core::mods::install::{
     self as engine, Installer, Layout, Manifest, ModInfo, Plan, Removal,
 };
-use grokhub_core::mods::rail::{installed_mods, ModGame};
-use grokhub_core::mods::{
+use nyx_core::mods::rail::{installed_mods, ModGame};
+use nyx_core::mods::{
     archive, managers, Download, Entry, ModFile, ModSummary, Request, Source,
 };
 use serde::Serialize;
@@ -234,7 +234,7 @@ fn staging_for(config: &Path, key: &str) -> PathBuf {
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
         .collect();
-    grokhub_core::mods::cache::mods_dir(config)
+    nyx_core::mods::cache::mods_dir(config)
         .join("staging")
         .join(slug)
 }
@@ -250,7 +250,7 @@ pub fn recover_once(config: &Path) -> Vec<String> {
         w.recovered = true;
     }
     let lines = engine::recover(config);
-    let _ = std::fs::remove_dir_all(grokhub_core::mods::cache::mods_dir(config).join("staging"));
+    let _ = std::fs::remove_dir_all(nyx_core::mods::cache::mods_dir(config).join("staging"));
     lines
 }
 
@@ -271,11 +271,11 @@ pub struct Target {
 fn processes_now() -> Vec<(String, String)> {
     #[cfg(target_os = "linux")]
     {
-        grokhub_desktop::game_guard::processes().unwrap_or_default()
+        nyx_desktop::game_guard::processes().unwrap_or_default()
     }
     #[cfg(windows)]
     {
-        grokhub_desktop::game_guard::process_names()
+        nyx_desktop::game_guard::process_names()
             .unwrap_or_default()
             .into_iter()
             .map(|(_, name)| (name, String::new()))
@@ -290,7 +290,7 @@ fn processes_now() -> Vec<(String, String)> {
 fn service_names() -> Vec<String> {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
-        grokhub_desktop::game_guard::service_names()
+        nyx_desktop::game_guard::service_names()
     }
     #[cfg(any(target_os = "android", target_os = "ios"))]
     {
@@ -326,14 +326,14 @@ pub fn running_line(
 ) -> Option<String> {
     let close = || Some(format!("Close {name} first."));
     if wow {
-        return grokhub_core::battlenet::wow_running(procs).and(close());
+        return nyx_core::battlenet::wow_running(procs).and(close());
     }
     if let Some(id) = app_id {
         #[cfg(windows)]
-        if grokhub_desktop::game_guard::steam_running_app() == Some(id) {
+        if nyx_desktop::game_guard::steam_running_app() == Some(id) {
             return close();
         }
-        if grokhub_core::game_companion::running_from_cmdlines(procs) == Some(id) {
+        if nyx_core::game_companion::running_from_cmdlines(procs) == Some(id) {
             return close();
         }
     }
@@ -358,7 +358,7 @@ pub fn running_line(
 fn app_data() -> (Option<PathBuf>, Option<PathBuf>) {
     let roaming = std::env::var_os("APPDATA")
         .map(PathBuf::from)
-        .or_else(|| grokhub_core::user_home().map(|h| h.join(".config")));
+        .or_else(|| nyx_core::user_home().map(|h| h.join(".config")));
     let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
     (roaming, local)
 }
@@ -367,13 +367,13 @@ fn app_data() -> (Option<PathBuf>, Option<PathBuf>) {
 pub fn game_dir(game: &ModGame, steam_root: Option<&Path>) -> Option<PathBuf> {
     let entry = game.entry;
     match (entry.steam_app_id, steam_root) {
-        (Some(id), Some(root)) => grokhub_core::steam::install_dir(root, id),
+        (Some(id), Some(root)) => nyx_core::steam::install_dir(root, id),
         _ if entry.id == "wow" => game.installs.iter().find_map(|i| {
-            grokhub_core::battlenet::wow_flavors(i)
+            nyx_core::battlenet::wow_flavors(i)
                 .first()
                 .map(|f| f.dir(i))
         }),
-        _ if entry.id == "minecraft" => grokhub_core::mods::rail::minecraft_dir(),
+        _ if entry.id == "minecraft" => nyx_core::mods::rail::minecraft_dir(),
         _ => None,
     }
     .filter(|d| d.is_dir())
@@ -390,7 +390,7 @@ pub fn root_of(layout: Layout, game_dir: &Path) -> PathBuf {
 
 /// Why the app won't install for a game at all, before any folder is read.
 pub fn layout_for(entry: &Entry) -> Result<Layout, String> {
-    let app = grokhub_core::brand::product_name();
+    let app = nyx_core::brand::product_name();
     let layout =
         engine::layout(entry.id).ok_or(format!("{app} doesn't install mods for this game yet."))?;
     match layout {
@@ -406,12 +406,12 @@ pub fn target(game: &ModGame) -> Result<Target, String> {
     let layout = layout_for(entry)?;
     let steam_root = entry
         .steam_app_id
-        .and_then(|_| grokhub_core::steam::detect_root());
+        .and_then(|_| nyx_core::steam::detect_root());
     let wow = entry.id == "wow";
     let game_dir = game_dir(game, steam_root.as_deref()).ok_or_else(|| {
         format!(
             "{} couldn't find {}'s folder on this PC.",
-            grokhub_core::brand::product_name(),
+            nyx_core::brand::product_name(),
             entry.name
         )
     })?;
@@ -428,7 +428,7 @@ pub fn target(game: &ModGame) -> Result<Target, String> {
         ));
     }
     let build = match (entry.steam_app_id, steam_root.as_deref()) {
-        (Some(id), Some(r)) => grokhub_core::steam::build_id(r, id),
+        (Some(id), Some(r)) => nyx_core::steam::build_id(r, id),
         _ => None,
     };
     let (name, app_id, dir) = (entry.name.to_string(), entry.steam_app_id, game_dir.clone());
@@ -466,7 +466,7 @@ pub enum Offer {
 pub fn offer(f: &ModFile, key: &str, installed: &[Manifest], blocked: bool) -> Offer {
     if let Download::Steam(id) = f.download {
         return Offer::Steam {
-            url: grokhub_core::mods::workshop::item_url(&id.to_string()),
+            url: nyx_core::mods::workshop::item_url(&id.to_string()),
         };
     }
     if blocked {
@@ -681,7 +681,7 @@ pub fn prepare(
         build: t.build.clone(),
     };
     let mut plan = engine::plan(config, entry.id, &t.root, &unpacked, &placed, &info)?;
-    match grokhub_core::mods::anticheat::screen(&plan, entry, profile) {
+    match nyx_core::mods::anticheat::screen(&plan, entry, profile) {
         Screen::Clear => {}
         Screen::OfflineOnly(note) => plan.offline_only = Some(note),
         Screen::Refused(why) => return Err(why),
@@ -696,7 +696,7 @@ pub fn prepare(
             format!(
                 "{} publishes no hash {} can check for this file.",
                 source.label(),
-                grokhub_core::brand::product_name()
+                nyx_core::brand::product_name()
             )
         }),
         running: t.running.clone(),
@@ -739,7 +739,7 @@ pub fn confirm(config: &Path, token: u64) -> Result<String, String> {
         } => {
             let check = || running();
             let inst = Installer::new(config, &check);
-            let now = grokhub_core::now_ms();
+            let now = nyx_core::now_ms();
             let done = if update {
                 inst.update(&plan, now).map(|(_, m)| m)
             } else {
@@ -803,7 +803,7 @@ pub fn remove_sheet(
         .ok_or_else(|| {
             format!(
                 "That mod isn't installed by {}.",
-                grokhub_core::brand::product_name()
+                nyx_core::brand::product_name()
             )
         })?;
     let idle = || None;
@@ -820,7 +820,7 @@ pub fn remove_sheet(
 
 /// The browser download for `p` in `downloads`, if it is there.
 pub fn find_download(downloads: &Path, p: &Pickup) -> Option<PathBuf> {
-    grokhub_core::mods::pickup::find(downloads, &p.file_name, p.size, p.since)
+    nyx_core::mods::pickup::find(downloads, &p.file_name, p.size, p.since)
 }
 
 // ------------------------------------------------------------ installed
@@ -881,7 +881,7 @@ pub fn installed_view(ours: Vec<Manifest>, others: Vec<OtherRow>) -> InstalledVi
 // ------------------------------------------------------------ commands
 
 fn game_of(game: &str) -> Result<ModGame, String> {
-    let rail = mods::rail_now(grokhub_core::now_ms());
+    let rail = mods::rail_now(nyx_core::now_ms());
     rail.games
         .iter()
         .find(|g| g.entry.id == game)
@@ -889,7 +889,7 @@ fn game_of(game: &str) -> Result<ModGame, String> {
         .ok_or_else(|| {
             format!(
                 "{} doesn't mod that game.",
-                grokhub_core::brand::product_name()
+                nyx_core::brand::product_name()
             )
         })
 }
@@ -902,7 +902,7 @@ fn file_of(
     file: &str,
 ) -> Result<ModFile, String> {
     let got = mods::client(config)
-        .files(game, source, id, grokhub_core::now_ms())
+        .files(game, source, id, nyx_core::now_ms())
         .map_err(|e| e.line())?;
     got.value
         .into_iter()
@@ -963,7 +963,7 @@ fn plan_job(
                 say(format!("Downloading {}…", f.file_name));
                 let dest = staging.join("download");
                 let req = Request::get(source, url.clone())
-                    .header("User-Agent", &grokhub_core::mods::modrinth::user_agent());
+                    .header("User-Agent", &nyx_core::mods::modrinth::user_agent());
                 ModsNet::new(config.to_path_buf(), true)
                     .download(&req, &dest)
                     .map_err(|e| e.line())?;
@@ -971,7 +971,7 @@ fn plan_job(
             }
         };
         say("Checking the download…".into());
-        let profile = grokhub_core::game_profile::profile(
+        let profile = nyx_core::game_profile::profile(
             game.entry.protection,
             Some(&t.game_dir),
             &service_names(),
@@ -1008,8 +1008,8 @@ pub(crate) async fn mods_files(
     capabilities::needs(capabilities::current().mods, "Mods")?;
     let dir = state.config_dir.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let (g, src) = mods::game_source(&mods::rail_now(grokhub_core::now_ms()), &game, &source)?;
-        if grokhub_core::offline::enabled() {
+        let (g, src) = mods::game_source(&mods::rail_now(nyx_core::now_ms()), &game, &source)?;
+        if nyx_core::offline::enabled() {
             return Ok(DrawerView {
                 files: Vec::new(),
                 blocked: None,
@@ -1019,7 +1019,7 @@ pub(crate) async fn mods_files(
             });
         }
         let client = mods::client(&dir);
-        let now = grokhub_core::now_ms();
+        let now = nyx_core::now_ms();
         let detail = client.detail(&game, src, &id, now);
         let files = client.files(&game, src, &id, now);
         let note = match (&detail, &files) {
@@ -1131,7 +1131,7 @@ pub(crate) async fn mods_pickup_download(
             .clone()
             .filter(|p| p.is_for(&game, &key))
             .ok_or("Download it on the site first.")?;
-        let found = grokhub_core::mods::pickup::downloads_folder()
+        let found = nyx_core::mods::pickup::downloads_folder()
             .and_then(|d| find_download(&d, &p))
             .ok_or_else(|| {
                 format!(
@@ -1236,7 +1236,7 @@ pub(crate) async fn mods_installed(
     tauri::async_runtime::spawn_blocking(move || {
         let recovered = recover_once(&dir);
         let g = game_of(&game)?;
-        let others = installed_mods(&g, grokhub_core::steam::detect_root().as_deref())
+        let others = installed_mods(&g, nyx_core::steam::detect_root().as_deref())
             .into_iter()
             .map(|r| OtherRow {
                 name: r.name,

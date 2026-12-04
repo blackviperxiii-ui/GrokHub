@@ -5,7 +5,7 @@
 //! open chat's checklist with level, XP and weeks in a row.
 //!
 //! The layout, the catalog and the mission and XP sums are the cabin's own
-//! (`grokhub_core::home`, `mission`, `xp`, `outcome`). A missing or broken
+//! (`nyx_core::home`, `mission`, `xp`, `outcome`). A missing or broken
 //! layout shows the default and is left alone until Edit Home saves one
 //! ([`save_pick`]), the same file the cabin writes. The other write here is
 //! Accept as done (and its Undo) on Objectives, an `accepted` or `undo` line
@@ -13,13 +13,13 @@
 
 use std::path::Path;
 
-use grokhub_core::home::{
+use nyx_core::home::{
     lookup, place_slots, HomeLayout, HomePick, ModuleSize, SlotId, TileView, HOME_LAYOUT_FILE,
     HOME_LAYOUT_VERSION, HOME_PRESETS, REGISTRY,
 };
-use grokhub_core::mission::{MissionCheckStatus, MissionSeed, MissionView};
-use grokhub_core::outcome::{self as oc, OutcomeResult, OutcomeSignals, TaskOutcome};
-use grokhub_core::LocalClock;
+use nyx_core::mission::{MissionCheckStatus, MissionSeed, MissionView};
+use nyx_core::outcome::{self as oc, OutcomeResult, OutcomeSignals, TaskOutcome};
+use nyx_core::LocalClock;
 use serde::Serialize;
 
 use crate::capabilities::Capabilities;
@@ -125,7 +125,7 @@ pub fn catalog(config_dir: &Path) -> Catalog {
 pub fn save_pick(config_dir: &Path, pick: &HomePick) -> Result<(), String> {
     let layout = load_layout(config_dir).with_pick(pick);
     let text = serde_json::to_string_pretty(&layout).map_err(|e| e.to_string())?;
-    grokhub_core::pulse_writer::write_atomic(&config_dir.join(HOME_LAYOUT_FILE), &text)
+    nyx_core::pulse_writer::write_atomic(&config_dir.join(HOME_LAYOUT_FILE), &text)
         .map_err(|_| "Couldn't save Home. Try again.".to_string())
 }
 
@@ -206,7 +206,7 @@ pub struct Mission {
 }
 
 /// Level, title, XP and this week, as the cabin shows them.
-pub type Xp = grokhub_core::xp::XpSummary;
+pub type Xp = nyx_core::xp::XpSummary;
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -260,11 +260,11 @@ pub fn mission_page(
     });
     let open = projected
         .as_ref()
-        .map(|(id, view, _)| grokhub_core::xp::OpenChat {
+        .map(|(id, view, _)| nyx_core::xp::OpenChat {
             id,
             items: &view.checklist,
         });
-    let xp = grokhub_core::xp::refresh(config_dir, open, now, offset_min);
+    let xp = nyx_core::xp::refresh(config_dir, open, now, offset_min);
     MissionPage {
         mission: projected.map(|(id, view, accepted)| mission(id, &view, accepted)),
         xp,
@@ -399,7 +399,7 @@ pub enum Tile {
         xp: Xp,
         /// A follow-up on a goal left a few days, with "Plan it" under it.
         #[serde(skip_serializing_if = "Option::is_none")]
-        follow_up: Option<grokhub_core::objectives::FollowUp>,
+        follow_up: Option<nyx_core::objectives::FollowUp>,
     },
     #[serde(rename_all = "camelCase")]
     Streak {
@@ -564,8 +564,8 @@ fn chat_todos(config_dir: &Path, id: &str) -> (String, Todos) {
     let title = history::load(config_dir, id, 1)
         .map(|t| t.title)
         .unwrap_or_default();
-    let _config = grokhub_agent::perm::ConfigGuard::set(config_dir);
-    let todos = grokhub_agent::todos_for(id)
+    let _config = nyx_agent::perm::ConfigGuard::set(config_dir);
+    let todos = nyx_agent::todos_for(id)
         .into_iter()
         .map(|t| (t.id, t.content, t.status))
         .collect();
@@ -694,7 +694,7 @@ fn personality_tile(src: &Sources<'_>) -> Tile {
         dir,
         &s.personality,
         s.adults_on(),
-        grokhub_core::companion::Mood::HangingOut,
+        nyx_core::companion::Mood::HangingOut,
     )
     .and_then(|look| look.poses.into_iter().next());
     Tile::Personality { name, picture }
@@ -708,7 +708,7 @@ fn up_next_tile(src: &Sources<'_>) -> Tile {
     }
     let Some(page) = crate::home_tiles::steam_library_snapshot() else {
         return Tile::View {
-            view: grokhub_core::home::TileView::warming("Scanning Steam library…"),
+            view: nyx_core::home::TileView::warming("Scanning Steam library…"),
         };
     };
     Tile::UpNext {
@@ -813,7 +813,7 @@ pub fn layout_page(src: &Sources<'_>) -> Page {
                 size: size_key(slot.size()),
                 name: entry.map(|e| e.name.to_string()).unwrap_or_default(),
                 purpose: entry.map(|e| e.purpose.to_string()).unwrap_or_default(),
-                refresh_secs: grokhub_core::home::refresh_secs(&module),
+                refresh_secs: nyx_core::home::refresh_secs(&module),
                 module,
                 tile,
             }
@@ -829,7 +829,7 @@ pub fn layout_page(src: &Sources<'_>) -> Page {
 }
 
 fn glance(src: &Sources<'_>) -> Glance {
-    let _config = grokhub_agent::perm::ConfigGuard::set(src.config_dir);
+    let _config = nyx_agent::perm::ConfigGuard::set(src.config_dir);
     let notes = memory::load(src.workspace).ok();
     let rows = connectors::list(src.workspace);
     let on: Vec<_> = rows.iter().filter(|r| r.enabled).collect();
@@ -895,7 +895,7 @@ pub(crate) async fn get_home_slot(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use grokhub_core::home::HomePreset;
+    use nyx_core::home::HomePreset;
     use std::fs;
     use std::path::PathBuf;
 
@@ -906,7 +906,7 @@ mod tests {
         let d = std::env::temp_dir().join(format!(
             "grokhub-shell-home-{tag}-{}-{}",
             std::process::id(),
-            grokhub_core::now_ms()
+            nyx_core::now_ms()
         ));
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
@@ -1009,7 +1009,7 @@ mod tests {
 
     #[test]
     fn every_catalog_module_gets_a_real_tile() {
-        use grokhub_core::home::{TileState, REGISTRY};
+        use nyx_core::home::{TileState, REGISTRY};
         for id in [
             "objectives",
             "recent_chats",

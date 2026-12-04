@@ -6,9 +6,9 @@
 
 use std::path::{Path, PathBuf};
 
-use grokhub_agent::workflow_store::{self as store, Source};
-use grokhub_core::workflow::share::GateCommand;
-use grokhub_core::workflow::Template;
+use nyx_agent::workflow_store::{self as store, Source};
+use nyx_core::workflow::share::GateCommand;
+use nyx_core::workflow::Template;
 use serde::Serialize;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -66,7 +66,7 @@ pub fn reset(config_dir: &Path, id: &str) -> Result<Page, String> {
 pub fn export(config_dir: &Path, id: &str, to: &Path) -> Result<PathBuf, String> {
     let text = store::export(config_dir, id)?;
     let path = to.join(format!("{id}.workflow.toml"));
-    grokhub_core::pulse_writer::write_atomic(&path, &text)?;
+    nyx_core::pulse_writer::write_atomic(&path, &text)?;
     Ok(path)
 }
 
@@ -118,7 +118,7 @@ pub(crate) async fn workflow_export(
 ) -> Result<String, String> {
     let dir = state.config_dir.clone();
     crate::off_main(move || {
-        let to = grokhub_core::diagnostics::downloads_dir()
+        let to = nyx_core::diagnostics::downloads_dir()
             .ok_or_else(|| "Couldn't find your Downloads folder.".to_string())?;
         export(&dir, &id, &to).map(|p| p.display().to_string())
     })
@@ -147,7 +147,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "gh-shell-wf-lib-{tag}-{}-{}",
             std::process::id(),
-            grokhub_core::now_ms()
+            nyx_core::now_ms()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();

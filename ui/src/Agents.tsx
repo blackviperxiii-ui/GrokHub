@@ -304,7 +304,7 @@ export function secretPlace(hit: SecretHit): string {
 
 /** How the app is told a flagged line is allowed: `path:line@<tree id>`.
  * The tree id names every file's content, so the Allow holds only while the
- * folder is what the person looked at (crates/grokhub-code/src/commit.rs). */
+ * folder is what the person looked at (crates/nyx-code/src/commit.rs). */
 export function allowKey(hit: SecretHit, tree: string): string {
   return `${secretPlace(hit)}@${tree}`;
 }

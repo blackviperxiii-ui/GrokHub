@@ -27,7 +27,7 @@ fn ctx(dir: &Path, now: u64) -> Ctx {
     Ctx {
         config_dir: dir.to_path_buf(),
         now,
-        clock: grokhub_core::LocalClock::at_offset(now, 0),
+        clock: nyx_core::LocalClock::at_offset(now, 0),
         day: local_day(now, 0),
         quiet: false,
     }
@@ -86,12 +86,12 @@ fn week_recap_posts_once_on_sunday_night() {
 fn fresh_cabin_lease_silences_the_shell() {
     let dir = temp_config();
     // Another process holds a fresh lease: the shell must stay out.
-    let lease = grokhub_core::scheduler_lease::SchedulerLease {
-        owner: grokhub_core::scheduler_lease::LeaseOwner::Cabin,
+    let lease = nyx_core::scheduler_lease::SchedulerLease {
+        owner: nyx_core::scheduler_lease::LeaseOwner::Cabin,
         pid: std::process::id() + 1,
         beat_ms: WED_8AM,
     };
-    grokhub_core::scheduler_lease::write_lease(&dir, &lease).expect("write lease");
+    nyx_core::scheduler_lease::write_lease(&dir, &lease).expect("write lease");
     assert_eq!(run_due(&dir, WED_8AM), 0);
     assert!(live_cards(&dir).is_empty());
     let _ = std::fs::remove_dir_all(&dir);
@@ -206,7 +206,7 @@ fn helper_offer_accept_and_dismiss_paths() {
 
 #[test]
 fn digests_surface_contextual_continue_learning_and_exclude_raw_chat_noise() {
-    use grokhub_core::amr::{remember_context, AmrStore, ContextCard, NodeType};
+    use nyx_core::amr::{remember_context, AmrStore, ContextCard, NodeType};
 
     let dir = temp_config();
     let store = AmrStore::at(dir.join("amr"));

@@ -8,27 +8,27 @@ use crate::{
 };
 
 /// Settings → Privacy & data → What the app learned: the learning engine's
-/// beliefs as lines (`grokhub_core::learn::view`), the same ones the cabin's
+/// beliefs as lines (`nyx_core::learn::view`), the same ones the cabin's
 /// `/learned` prints.
 #[tauri::command]
-pub(crate) async fn get_learned() -> Result<grokhub_core::learn::view::View, String> {
-    off_main(|| grokhub_core::learn::hub::view(grokhub_core::now_ms())).await
+pub(crate) async fn get_learned() -> Result<nyx_core::learn::view::View, String> {
+    off_main(|| nyx_core::learn::hub::view(nyx_core::now_ms())).await
 }
 
 /// Any button on the page, a trust dial included. Saved at once; the list comes
 /// back as it is after.
 #[tauri::command]
 pub(crate) async fn learned_act(
-    act: grokhub_core::learn::view::Act,
-) -> Result<grokhub_core::learn::view::View, String> {
-    off_main(move || grokhub_core::learn::view::act(act, grokhub_core::now_ms())).await?
+    act: nyx_core::learn::view::Act,
+) -> Result<nyx_core::learn::view::View, String> {
+    off_main(move || nyx_core::learn::view::act(act, nyx_core::now_ms())).await?
 }
 
 /// The fault report, and backup and move: one of the page's four `/learned`
 /// lines, answered with the text the cabin's chat shows. Nothing is sent.
 #[tauri::command]
 pub(crate) async fn learned_say(line: String) -> Result<String, String> {
-    off_main(move || grokhub_core::learn::view::page_say(&line, grokhub_core::now_ms())).await?
+    off_main(move || nyx_core::learn::view::page_say(&line, nyx_core::now_ms())).await?
 }
 
 #[tauri::command]
@@ -85,7 +85,7 @@ pub(crate) async fn get_pulse(
 ) -> Result<pulse::Page, String> {
     capabilities::needs(capabilities::current().pulse, "Pulse")?;
     let dir = state.config_dir.clone();
-    off_main(move || pulse::load(&dir, day.as_ref(), grokhub_core::now_ms())).await?
+    off_main(move || pulse::load(&dir, day.as_ref(), nyx_core::now_ms())).await?
 }
 
 /// Keeps a card's report for its chat's next message and hands back the rest.
@@ -108,7 +108,7 @@ pub(crate) async fn pulse_discuss(
 ) -> Result<pulse::Seed, String> {
     capabilities::needs(capabilities::current().pulse, "Pulse")?;
     let dir = state.config_dir.clone();
-    let seed = off_main(move || pulse::discuss(&dir, &id, grokhub_core::now_ms())).await??;
+    let seed = off_main(move || pulse::discuss(&dir, &id, nyx_core::now_ms())).await??;
     Ok(card_seed(&state, seed))
 }
 
@@ -122,7 +122,7 @@ pub(crate) async fn pulse_offer(
 ) -> Result<pulse::Seed, String> {
     capabilities::needs(capabilities::current().pulse, "Pulse")?;
     let dir = state.config_dir.clone();
-    let seed = off_main(move || pulse::offer(&dir, &id, index, grokhub_core::now_ms())).await??;
+    let seed = off_main(move || pulse::offer(&dir, &id, index, nyx_core::now_ms())).await??;
     Ok(card_seed(&state, seed))
 }
 
@@ -135,7 +135,7 @@ pub(crate) async fn pulse_live_open(
 ) -> Result<pulse_live::LiveView, String> {
     capabilities::needs(capabilities::current().pulse, "Pulse")?;
     let dir = state.config_dir.clone();
-    off_main(move || pulse_live::open(&dir, &id, index, grokhub_core::now_ms())).await?
+    off_main(move || pulse_live::open(&dir, &id, index, nyx_core::now_ms())).await?
 }
 
 #[tauri::command]
@@ -151,7 +151,7 @@ pub(crate) async fn pulse_live_allow(
 ) -> Result<pulse_live::LiveView, String> {
     capabilities::needs(capabilities::current().pulse, "Pulse")?;
     let dir = state.config_dir.clone();
-    off_main(move || pulse_live::start(&dir, grokhub_core::now_ms())).await?
+    off_main(move || pulse_live::start(&dir, nyx_core::now_ms())).await?
 }
 
 /// Kept for the page: no step of a live fix waits for an OK.
@@ -174,7 +174,7 @@ pub(crate) async fn pulse_live_undo(
 ) -> Result<pulse_live::LiveView, String> {
     capabilities::needs(capabilities::current().pulse, "Pulse")?;
     let dir = state.config_dir.clone();
-    off_main(move || pulse_live::undo(&dir, grokhub_core::now_ms())).await?
+    off_main(move || pulse_live::undo(&dir, nyx_core::now_ms())).await?
 }
 
 #[tauri::command]
@@ -192,7 +192,7 @@ pub(crate) async fn pulse_remind(
 ) -> Result<pulse::Reminded, String> {
     capabilities::needs(capabilities::current().pulse, "Pulse")?;
     let dir = state.config_dir.clone();
-    off_main(move || pulse::remind(&dir, &id, &day, grokhub_core::now_ms())).await?
+    off_main(move || pulse::remind(&dir, &id, &day, nyx_core::now_ms())).await?
 }
 
 #[tauri::command]
@@ -269,7 +269,7 @@ pub(crate) async fn pulse_act(
 ) -> Result<pulse::Page, String> {
     capabilities::needs(capabilities::current().pulse, "Pulse")?;
     let dir = state.config_dir.clone();
-    off_main(move || pulse::act(&dir, &id, act, &day, grokhub_core::now_ms())).await?
+    off_main(move || pulse::act(&dir, &id, act, &day, nyx_core::now_ms())).await?
 }
 
 /// What a weekly self-review card's Apply did, and the page after it.
@@ -291,7 +291,7 @@ pub(crate) async fn pulse_review_apply(
     capabilities::needs(capabilities::current().pulse, "Pulse")?;
     let dir = state.config_dir.clone();
     off_main(move || {
-        let now = grokhub_core::now_ms();
+        let now = nyx_core::now_ms();
         // A no-route wait's Retry now: check again now; the card stays.
         if model_wait::is_wait_card(&dir, &id)? {
             let line = if model_wait::retry_now(now) {
@@ -320,7 +320,7 @@ pub(crate) async fn pulse_pause_automation(
     capabilities::needs(capabilities::current().pulse, "Pulse")?;
     let dir = state.config_dir.clone();
     off_main(move || {
-        let now = grokhub_core::now_ms();
+        let now = nyx_core::now_ms();
         let line = done_for_you::pause_from_card(&dir, &id, now)?;
         let page = pulse::load(&dir, Some(&day), now)?;
         Ok(ReviewDone { line, page })
@@ -339,7 +339,7 @@ pub(crate) async fn pulse_done_undo(
     let dir = state.config_dir.clone();
     off_main(move || {
         let line = done_for_you::undo(&dir, &id)?;
-        let page = pulse::load(&dir, Some(&day), grokhub_core::now_ms())?;
+        let page = pulse::load(&dir, Some(&day), nyx_core::now_ms())?;
         Ok(ReviewDone { line, page })
     })
     .await?
@@ -355,7 +355,7 @@ pub(crate) async fn pulse_done_stop(
     let dir = state.config_dir.clone();
     off_main(move || {
         let line = done_for_you::stop(&dir)?;
-        let page = pulse::load(&dir, Some(&day), grokhub_core::now_ms())?;
+        let page = pulse::load(&dir, Some(&day), nyx_core::now_ms())?;
         Ok(ReviewDone { line, page })
     })
     .await?
@@ -371,7 +371,7 @@ pub(crate) async fn pulse_review_issue(
     capabilities::needs(capabilities::current().pulse, "Pulse")?;
     let dir = state.config_dir.clone();
     off_main(move || {
-        let home = grokhub_core::user_home().map(|h| h.to_string_lossy().into_owned());
+        let home = nyx_core::user_home().map(|h| h.to_string_lossy().into_owned());
         Ok(self_improve::IssueText {
             text: review_cards::issue(&dir, &id, home.as_deref())?,
             copied: self_improve::issue_copied(),

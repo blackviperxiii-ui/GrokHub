@@ -30,7 +30,7 @@ pub(crate) async fn imagine_generate(
     };
     off_main(move || {
         let run = imagine::start()?;
-        imagine::make(&dir, &req, &|| run.stopped(), grokhub_core::now_ms()).map(|mut made| {
+        imagine::make(&dir, &req, &|| run.stopped(), nyx_core::now_ms()).map(|mut made| {
             made.page = imagine::with_account(made.page);
             made
         })
@@ -107,7 +107,7 @@ pub(crate) async fn save_chat_media_to_library(
     prompt: String,
 ) -> Result<imagine::Tile, String> {
     let dir = state.config_dir.clone();
-    off_main(move || imagine::save_to_library(&dir, &path, &prompt, grokhub_core::now_ms())).await?
+    off_main(move || imagine::save_to_library(&dir, &path, &prompt, nyx_core::now_ms())).await?
 }
 
 /// Library → Artifacts: images, videos, files and links from every shell chat.

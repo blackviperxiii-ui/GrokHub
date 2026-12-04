@@ -156,7 +156,7 @@ through `route::call_model`.
   goes. The child process is not a
   `ureq` call, so it gets its own row in the egress coverage list.
 - **Backup first.** Because AGY edits files, the tool takes the pre-action
-  backup (Order 0.1172, `crates/grokhub-agent/src/harness/backup.rs`) of the
+  backup (Order 0.1172, `crates/nyx-agent/src/harness/backup.rs`) of the
   folder, or a git worktree when the folder is a repo, before launch. Undo
   restores it. If a backup cannot be made, the tool refuses.
 - **Chat.** Show a Work-tree row while it runs (elapsed time, step count from
@@ -212,7 +212,7 @@ Suggested sizes only; routing follows whatever split is current.
 
 | # | Card | Size | Notes |
 |---|---|---|---|
-| A | `agy` runner: detect, version check, fixed argv builder, `stream-json` parser, result type | S | New module under `crates/grokhub-agent/src/`. Tests drive a fake `agy` script that prints recorded events. Pins the allow-list and the no-Argon rule. |
+| A | `agy` runner: detect, version check, fixed argv builder, `stream-json` parser, result type | S | New module under `crates/nyx-agent/src/`. Tests drive a fake `agy` script that prints recorded events. Pins the allow-list and the no-Argon rule. |
 | B | `hand_to_antigravity` tool: gate step class, folder-scoped approval, egress consent, backup, cancel and timeout | M | Depends on A and the 0.1172 backup. Needs the user's decision on the approval wording. |
 | C | Chat card: running row, result card, changed files with Undo | S-M | `ui/src/features/<name>/` per the repo layout rules. |
 | D | Coder runbook: worktree `agy -p` flow | S | Docs and a small script on the box; no product code. |

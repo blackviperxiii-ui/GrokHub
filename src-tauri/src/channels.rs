@@ -13,14 +13,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use grokhub_agent::channels_email::EmailLink;
-use grokhub_agent::channels_net::{
+use nyx_agent::channels_email::EmailLink;
+use nyx_agent::channels_net::{
     self, DiscordLink, SignalLink, SlackLink, TelegramLink, POLL_WAIT_S, TELEGRAM_TOKEN_REFUSED,
 };
-use grokhub_agent::harness::DataClass;
-use grokhub_agent::keyring_blob::Backend;
-use grokhub_core::msg_channels::{self, ChannelKind, DmTrust};
-use grokhub_core::{msg_email, msg_signal, msg_telegram};
+use nyx_agent::harness::DataClass;
+use nyx_agent::keyring_blob::Backend;
+use nyx_core::msg_channels::{self, ChannelKind, DmTrust};
+use nyx_core::{msg_email, msg_signal, msg_telegram};
 use serde::Serialize;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -228,7 +228,7 @@ pub fn view(config_dir: &Path, store: &dyn Backend, status: Option<String>) -> C
         })
         .collect();
     let trust = DmTrust::load(config_dir);
-    let now = grokhub_core::now_ms();
+    let now = nyx_core::now_ms();
     let pending = trust
         .pending
         .iter()
@@ -324,7 +324,7 @@ fn telegram_loop(
 ) {
     let mut backoff = Duration::from_secs(1);
     while !stop.load(Ordering::SeqCst) {
-        match link.poll(config_dir, POLL_WAIT_S, grokhub_core::now_ms()) {
+        match link.poll(config_dir, POLL_WAIT_S, nyx_core::now_ms()) {
             Ok(polled) => {
                 *problem.lock().unwrap_or_else(|e| e.into_inner()) = polled.unsent.last().cloned();
                 backoff = Duration::from_secs(1);
@@ -530,7 +530,7 @@ pub fn disconnect(
 /// Approve the code a stranger was sent: from now on their messages count.
 pub fn approve(config_dir: &Path, store: &dyn Backend, code: &str) -> Result<ChannelsView, String> {
     let mut trust = DmTrust::load(config_dir);
-    let approved = trust.approve(code, grokhub_core::now_ms());
+    let approved = trust.approve(code, nyx_core::now_ms());
     // A wrong code still counts toward the limit, so save either way.
     trust.save(config_dir)?;
     let pending = approved?;
@@ -609,7 +609,7 @@ pub fn telegram_qr(config_dir: &Path, store: &dyn Backend) -> Result<StartQr, St
     let token = channels_net::load_token(store, ChannelKind::Telegram)?
         .ok_or_else(|| "Connect Telegram first, then show the QR code.".to_string())?;
     let bot = TelegramLink::new(&token)?.check(config_dir)?;
-    start_qr(config_dir, &bot, grokhub_core::now_ms())
+    start_qr(config_dir, &bot, nyx_core::now_ms())
 }
 
 /// The link for `bot` is saved before it is shown, so any QR the page shows
@@ -662,7 +662,7 @@ pub fn signal_link_finish(config_dir: &Path, store: &dyn Backend) -> Result<Chan
         .unwrap_or_else(|e| e.into_inner())
         .take()
         .ok_or("Show the QR code first, then scan it.")?;
-    let device = grokhub_core::brand::product_name();
+    let device = nyx_core::brand::product_name();
     let linked = SignalLink::daemon(&config.daemon)?.finish_link(config_dir, &uri, device)?;
     check_linked(&config, &linked)?;
     connect(config_dir, store, ChannelKind::Signal, &config.saved())
@@ -756,7 +756,7 @@ mod tests {
             std::env::temp_dir().join(format!("grokhub-shell-channels-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let store = MemoryStore::default();
-        let now = grokhub_core::now_ms();
+        let now = nyx_core::now_ms();
         let mut trust = DmTrust::default();
         trust.inbound(ChannelKind::Telegram, "777", "@user", now);
         trust.save(&dir).unwrap();

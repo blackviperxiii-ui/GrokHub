@@ -1,0 +1,593 @@
+//! Model streaming, tag folding, retry/failover handling, and text-call promotion.
+
+use crate::tools;
+use crate::{
+    CancelToken, ClientError, ContentPart, FunctionCall, InputItem, StreamEvent, TurnOutput,
+};
+
+use super::compact::{run_compact_pass, CompactPass};
+use super::events::{cabin_note, drop_failed_draft, emit_tool, emit_usage, stop_with_note, tool_id};
+use super::prepare::PreparedRequest;
+use super::{
+    LoopEvent, LoopIn, StopReason, TurnKept, BAD_ARGS_RETRIES, BAD_ARGS_STOP, BAD_ARGS_TOOL,
+    BUSY_GAVE_UP, TRUNCATED_STOP, TRUNCATED_STREAK_LIMIT, TRUNCATED_TOOL,
+};
+
+/// Times one turn picks itself back up after a busy or dropped model.
+pub(super) const MAX_RESUMES: u32 = 2;
+
+/// HTTP 400 or 422: the provider refused what was sent, which a bad tool
+/// schema can cause.
+fn refused_over_a_schema(err: &ClientError) -> bool {
+    matches!(err, ClientError::Protocol(m) if m.starts_with("HTTP 400") || m.starts_with("HTTP 422"))
+}
+
+/// The model couldn't answer for a reason that clears: busy, rate limited,
+/// stalled, dropped or cut off. A refused key, a bad request, a cancel or a
+/// prompt too long never resumes.
+fn resumable(err: &ClientError) -> bool {
+    !err.is_context_length()
+        && (err.is_retryable() || matches!(err, ClientError::IdleTimeout | ClientError::CutOff(_)))
+}
+
+/// The error the chat shows once the turn has stopped. A model still busy
+/// after its resumes reads as a plain sentence, not the provider's raw body,
+/// and never as a retry still under way (the chat would wait on it forever).
+fn final_error(err: &ClientError) -> String {
+    match err {
+        ClientError::RateLimited { .. } | ClientError::Server { .. } if resumable(err) => {
+            BUSY_GAVE_UP.into()
+        }
+        _ => err.to_string(),
+    }
+}
+
+fn resume_thought(attempt: u32) -> String {
+    if attempt <= 1 {
+        "The model was busy, so I'm picking this back up where it stopped.".into()
+    } else {
+        "Still busy, so I'm trying another route.".into()
+    }
+}
+
+/// A short, cancellable pause before the step goes again: 2 s, then 5 s.
+fn resume_wait(attempt: u32, cancel: &CancelToken) -> bool {
+    let secs = if attempt <= 1 { 2 } else { 5 };
+    let wait = if cfg!(test) {
+        std::time::Duration::from_millis(5)
+    } else {
+        std::time::Duration::from_secs(secs)
+    };
+    let slice = std::time::Duration::from_millis(50);
+    let start = std::time::Instant::now();
+    while start.elapsed() < wait {
+        if cancel.is_cancelled() {
+            return false;
+        }
+        std::thread::sleep(slice.min(wait));
+    }
+    !cancel.is_cancelled()
+}
+
+fn rate_wait_note(wait: std::time::Duration) -> String {
+    let secs = wait.as_secs_f64().ceil().max(1.0) as u64;
+    format!("\n\nGrok is busy right now, trying again in {secs} s.\n\n")
+}
+
+/// Trail span: a Grok request was billed past xAI's long-context price step.
+fn record_price_step(conversation_id: &str, model: &str, input_tokens: u64) {
+    let args = serde_json::json!({"model": model, "input_tokens": input_tokens}).to_string();
+    let reason = "prompt at or over the 200k long-context price step";
+    let span = crate::harness::Span::deny(conversation_id, "price_step", &args, reason, "soft")
+        .in_turn(conversation_id, 0);
+    let _ = crate::harness::append_span(&crate::perm::config_dir(), &span);
+}
+
+/// Trail span for a length-truncated model reply (`turn_truncated`).
+fn record_turn_truncated(conversation_id: &str, reason: Option<&str>, streak: u32) {
+    let reason = reason.unwrap_or("max_output_tokens");
+    let args = serde_json::json!({
+        "reason": reason,
+        "streak": streak,
+    })
+    .to_string();
+    let span = crate::harness::Span::deny(conversation_id, "turn_truncated", &args, reason, "soft")
+        .in_turn(conversation_id, 0);
+    let _ = crate::harness::append_span(&crate::perm::config_dir(), &span);
+}
+
+/// A casual turn's held thinking, shown once its sentence is done.
+fn flush_thoughts(
+    thoughts: &mut Option<nyx_core::conversation::CasualThoughts>,
+    on_event: &mut dyn FnMut(LoopEvent),
+) {
+    let rest = thoughts.as_mut().map(|t| t.finish()).unwrap_or_default();
+    if !rest.is_empty() {
+        on_event(LoopEvent::Thought(rest));
+    }
+}
+
+/// Fold Hermes-style think tags out of a content delta into Thought vs Text.
+#[allow(clippy::too_many_arguments)]
+fn emit_content_delta(
+    text: &str,
+    think_tags: &mut nyx_core::ThinkTagFold,
+    thoughts: &mut Option<nyx_core::conversation::CasualThoughts>,
+    tool_tags: &mut nyx_core::tool_tags::ToolTagFilter,
+    shown: &mut String,
+    held_text: &mut String,
+    hold_stream: bool,
+    on_event: &mut dyn FnMut(LoopEvent),
+) {
+    emit_think_tag_out(
+        think_tags.push(text),
+        thoughts,
+        tool_tags,
+        shown,
+        held_text,
+        hold_stream,
+        on_event,
+    );
+}
+
+fn emit_think_tag_out(
+    out: nyx_core::ThinkTagOut,
+    thoughts: &mut Option<nyx_core::conversation::CasualThoughts>,
+    tool_tags: &mut nyx_core::tool_tags::ToolTagFilter,
+    shown: &mut String,
+    held_text: &mut String,
+    hold_stream: bool,
+    on_event: &mut dyn FnMut(LoopEvent),
+) {
+    if !out.thought.is_empty() {
+        match thoughts.as_mut() {
+            Some(t) => {
+                let keep = t.push(&out.thought);
+                if !keep.is_empty() {
+                    on_event(LoopEvent::Thought(keep));
+                }
+            }
+            None => on_event(LoopEvent::Thought(out.thought)),
+        }
+    }
+    if out.body.is_empty() {
+        return;
+    }
+    flush_thoughts(thoughts, on_event);
+    let visible = tool_tags.feed(&out.body);
+    if visible.is_empty() {
+        return;
+    }
+    shown.push_str(&visible);
+    if hold_stream {
+        held_text.push_str(&visible);
+    } else {
+        on_event(LoopEvent::Text(visible));
+    }
+}
+
+/// Names on the tool list this turn actually sent.
+fn offered_tool_names(tools: &[serde_json::Value]) -> Vec<String> {
+    tools
+        .iter()
+        .filter_map(|tool| {
+            let function = tool.get("function").unwrap_or(tool);
+            function
+                .get("name")
+                .and_then(|name| name.as_str())
+                .map(str::to_string)
+        })
+        .collect()
+}
+
+/// Written tags whose names this turn offered, in order, as real calls.
+pub(super) fn promote_written_calls(text: &str, offered: &[String]) -> Vec<FunctionCall> {
+    nyx_core::tool_tags::written_calls(text)
+        .into_iter()
+        .filter(|call| offered.iter().any(|name| name == &call.name))
+        .enumerate()
+        .map(|(i, call)| FunctionCall {
+            call_id: format!("written-{i}"),
+            name: call.name,
+            arguments: if call.body.trim().is_empty() {
+                "{}".to_string()
+            } else {
+                call.body
+            },
+        })
+        .collect()
+}
+
+/// The model that answered this step routes with `tool_adapter = "text"`, so
+/// an edit block in its reply is an edit. A native-tool model edits through
+/// calls, and the same block in its reply is only shown, never written.
+fn takes_text_edits(input: &LoopIn<'_>) -> bool {
+    let model = crate::route::handoff::last_served(input.conversation_id)
+        .unwrap_or_else(|| input.model.to_string());
+    let (reg, profiles) = crate::route::live::snapshot(&crate::perm::app_config_dir());
+    crate::route::policy::effective_tool_adapter(&model, reg.get(&model), profiles.get(&model))
+        == "text"
+}
+
+pub(super) enum StepOutcome {
+    Ready {
+        turn: TurnOutput,
+        last_assistant: String,
+        turn_request: String,
+    },
+    RetryStep,
+    Stop(StopReason),
+}
+
+/// Streams one model step, applies tag/stream filtering, handles recoverable
+/// errors (context overflow, bare MCP schema, busy failover), and normalizes
+/// truncation, bad JSON args, written calls, and text-edit blocks.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn stream_and_decode_step(
+    input: &LoopIn<'_>,
+    history: &mut Vec<InputItem>,
+    user_text: &str,
+    ask_at: usize,
+    modified_paths: &[String],
+    mut prepared: PreparedRequest,
+    state: &mut super::TurnState,
+    on_event: &mut dyn FnMut(LoopEvent),
+) -> StepOutcome {
+    // What the chat showed of this reply, kept if the reply fails partway.
+    let mut shown = String::new();
+    let mut held_text = String::new();
+    let mut tool_tags = nyx_core::tool_tags::ToolTagFilter::new();
+    let mut thoughts = state
+        .casual
+        .then(|| nyx_core::conversation::CasualThoughts::new(user_text));
+    // Hermes 4 (and similar) put `<think>` in content; fold those into the
+    // Thought panel even when the tags split across chunks or never close.
+    let mut think_tags = nyx_core::ThinkTagFold::new();
+    let streamed = crate::route::live::stream_routed(
+        input.client,
+        &prepared.req,
+        input.cancel,
+        &mut |ev| match ev {
+            StreamEvent::TextDelta(text) => {
+                emit_content_delta(
+                    &text,
+                    &mut think_tags,
+                    &mut thoughts,
+                    &mut tool_tags,
+                    &mut shown,
+                    &mut held_text,
+                    prepared.hold_stream,
+                    &mut *on_event,
+                );
+            }
+            StreamEvent::ReasoningDelta(text) => match thoughts.as_mut() {
+                Some(t) => {
+                    let keep = t.push(&text);
+                    if !keep.is_empty() {
+                        on_event(LoopEvent::Thought(keep));
+                    }
+                }
+                None => on_event(LoopEvent::Thought(text)),
+            },
+            StreamEvent::RateWait(wait) => on_event(LoopEvent::Thought(rate_wait_note(wait))),
+        },
+        prepared.class,
+    );
+    emit_think_tag_out(
+        think_tags.finish(),
+        &mut thoughts,
+        &mut tool_tags,
+        &mut shown,
+        &mut held_text,
+        prepared.hold_stream,
+        &mut *on_event,
+    );
+    let tag_tail = tool_tags.finish();
+    if !tag_tail.is_empty() {
+        shown.push_str(&tag_tail);
+        if prepared.hold_stream {
+            held_text.push_str(&tag_tail);
+        } else {
+            on_event(LoopEvent::Text(tag_tail));
+        }
+    }
+    flush_thoughts(&mut thoughts, &mut *on_event);
+    if prepared.hold_stream && !held_text.is_empty() {
+        on_event(LoopEvent::Text(std::mem::take(&mut held_text)));
+    }
+    // The stored request this reply came from, for its calls' safety events.
+    let turn_request = crate::harness::replay::last_request();
+    // A fork of this chat starts from exactly what went out. The request
+    // is done with, so its input and tools move there instead of a copy.
+    if prepared.remember {
+        crate::subagent::remember_request(
+            input.conversation_id,
+            input.model,
+            std::mem::take(&mut prepared.req.input),
+            std::mem::take(&mut prepared.req.tools),
+        );
+    }
+    let mut turn = match streamed {
+        Ok(turn) => {
+            // Failover PR 7: the step landed; its failures stop
+            // shadowing the next step's hand-off packet.
+            crate::route::handoff::clear_chain(input.conversation_id);
+            state.overflow_compacted = false;
+            if turn.usage.input_tokens > 0 {
+                // A request that still went over (one huge message, a failed
+                // compact) is logged so the cost isn't a surprise.
+                if crate::compact::price_step_model(input.model)
+                    && turn.usage.input_tokens >= crate::compact::XAI_PRICE_STEP_TOKENS
+                {
+                    record_price_step(
+                        input.conversation_id,
+                        input.model,
+                        turn.usage.input_tokens,
+                    );
+                }
+                if let Some(sent) = history.get(..prepared.sent_len) {
+                    crate::compact::log_blob_sizes_once(sent, turn.usage.input_tokens);
+                }
+                state.prompt_mark = Some((turn.usage.input_tokens, prepared.sent_len));
+            }
+            turn
+        }
+        Err(ClientError::Cancelled) => {
+            return StepOutcome::Stop(StopReason::Cancelled);
+        }
+        Err(err) if err.is_context_length() => {
+            if state.overflow_compacted {
+                return StepOutcome::Stop(StopReason::Error(
+                    crate::compact::CONTEXT_STILL_TOO_LARGE.into(),
+                ));
+            }
+            match run_compact_pass(
+                input,
+                history,
+                state.compacted_once.map_or(ask_at, |kept| kept.from),
+                modified_paths,
+                &state.last_tools,
+                &mut state.usage,
+                on_event,
+            ) {
+                CompactPass::Ok {
+                    turn_from, folded, ..
+                } => {
+                    state.compacted_once = Some(TurnKept {
+                        from: turn_from,
+                        folded: state.compacted_once.map_or(0, |kept| kept.folded) + folded,
+                    });
+                    state.stall.forget_seen();
+                    state.turns_since_compact = 0;
+                    state.overflow_compacted = true;
+                    return StepOutcome::RetryStep;
+                }
+                CompactPass::Cancelled => {
+                    return StepOutcome::Stop(StopReason::Cancelled);
+                }
+                CompactPass::Failed => {
+                    return StepOutcome::Stop(StopReason::Error(err.to_string()));
+                }
+            }
+        }
+        Err(err) => {
+            // A provider that refuses one MCP tool's schema would fail
+            // every turn: offer that tool bare and send the step again.
+            if shown.is_empty()
+                && refused_over_a_schema(&err)
+                && crate::mcp::bare_schema_named_in(input.conversation_id, &err.to_string())
+            {
+                state.turns = state.turns.saturating_sub(1);
+                return StepOutcome::RetryStep;
+            }
+            // A reply cut off partway stays as the chat showed it, so the
+            // next turn knows what was already said.
+            if !shown.trim().is_empty() {
+                history.push(InputItem::Message {
+                    role: "assistant".into(),
+                    content: vec![ContentPart::InputText(nyx_core::strip_turn_labels(
+                        &shown,
+                    ))],
+                });
+            }
+            // A busy, stalled or dropped model doesn't end the turn: the
+            // same step goes again on the next route (the failed model
+            // cools down), with every tool result so far, and no "continue"
+            // from them.
+            if state.resumes < MAX_RESUMES && resumable(&err) {
+                state.resumes += 1;
+                // Failover PR 7: the hand-off packet goes in as one
+                // cabin note — who stopped and why, who already failed
+                // this step, who wrote what is above. Only when the
+                // step did some work: a step that produced nothing is
+                // resent exactly as it was, no note added.
+                let tool_results = history
+                    .iter()
+                    .filter(|i| matches!(i, InputItem::FunctionCallOutput { .. }))
+                    .count();
+                let open_items = crate::session_tools::todos_for(input.conversation_id)
+                    .iter()
+                    .filter(|t| matches!(t.status.as_str(), "pending" | "in_progress"))
+                    .count();
+                // The goal rides along, so the next model never asks
+                // what it was doing.
+                let (last_ask, attempts) = crate::route::handoff::goal_facts(history);
+                if let Some(packet) = crate::route::handoff::packet(
+                    input.conversation_id,
+                    &err,
+                    crate::route::handoff::PacketFacts {
+                        partial_kept: !shown.trim().is_empty(),
+                        tool_results,
+                        compacted: state.compacted_once.is_some(),
+                        open_items,
+                        last_ask,
+                        attempts,
+                    },
+                ) {
+                    history.push(cabin_note(&packet));
+                }
+                on_event(LoopEvent::Thought(resume_thought(state.resumes)));
+                if !resume_wait(state.resumes, input.cancel) {
+                    return StepOutcome::Stop(StopReason::Cancelled);
+                }
+                state.turns = state.turns.saturating_sub(1);
+                return StepOutcome::RetryStep;
+            }
+            return StepOutcome::Stop(StopReason::Error(final_error(&err)));
+        }
+    };
+
+    state.step_ended = Some(std::time::Instant::now());
+    state.turns_since_compact = state.turns_since_compact.saturating_add(1);
+    state.usage.add(&turn.usage);
+    emit_usage(on_event, &state.usage, history, input.context_length);
+    // Close-check reads this after the reply is stored on the history.
+    let last_assistant = turn.text.clone();
+    for url in &turn.sources {
+        if !state.cited.contains(url) {
+            state.cited.push(url.clone());
+        }
+    }
+    // xAI's sealed reasoning goes first, as it came: the next request sends it
+    // back so the model keeps its working and the prompt cache keeps matching.
+    history.extend(turn.reasoning_items.iter().cloned());
+    if !turn.text.is_empty() {
+        // Strip Hermes `<think>` (and THINKING:) so stored assistant text
+        // never paints raw tags; the panel already got them as Thoughts.
+        let text = nyx_core::collapse_exact_repeat(&nyx_core::strip_known_prompt_echo(
+            &nyx_core::strip_thinking(&nyx_core::tool_tags::strip_tool_tags(
+                &nyx_core::strip_turn_labels(&turn.text),
+            )),
+        ));
+        if !text.is_empty() {
+            history.push(InputItem::Message {
+                role: "assistant".into(),
+                content: vec![ContentPart::InputText(text)],
+            });
+        }
+    }
+    if let Some(reason) = state.nonstop_guard.as_ref().and_then(|g| {
+        g.check_repetition_cut(&turn.text, &current_nonstop_where(input.conversation_id))
+    }) {
+        on_event(LoopEvent::Findings(reason.status_card_body()));
+        stop_with_note(history, on_event, reason.summary_line());
+        return StepOutcome::Stop(StopReason::MaxTurns);
+    }
+    if turn.truncated {
+        if turn.out_of_budget() {
+            // E14: the reasoning spent the budget and left no answer.
+            crate::route::ladder::note_out_of_budget();
+        }
+        state.truncated_streak = state.truncated_streak.saturating_add(1);
+        record_turn_truncated(
+            input.conversation_id,
+            turn.truncate_reason.as_deref(),
+            state.truncated_streak,
+        );
+        for call in &turn.calls {
+            history.push(InputItem::FunctionCall {
+                call_id: call.call_id.clone(),
+                name: call.name.clone(),
+                arguments: call.arguments.clone(),
+            });
+            emit_tool(
+                on_event,
+                &tool_id(call),
+                call,
+                "failed",
+                TRUNCATED_TOOL,
+                None,
+            );
+            // Do not note a tool error: truncation is not a failed tool run.
+            history.push(InputItem::FunctionCallOutput {
+                call_id: call.call_id.clone(),
+                output: TRUNCATED_TOOL.into(),
+            });
+        }
+        if state.truncated_streak >= TRUNCATED_STREAK_LIMIT {
+            stop_with_note(history, on_event, TRUNCATED_STOP.to_string());
+            return StepOutcome::Stop(StopReason::MaxTurns);
+        }
+        return StepOutcome::RetryStep;
+    }
+    state.truncated_streak = 0;
+    if turn
+        .calls
+        .iter()
+        .any(|call| !tools::args_parse(&call.arguments))
+    {
+        state.bad_args_streak = state.bad_args_streak.saturating_add(1);
+    } else {
+        state.bad_args_streak = 0;
+    }
+    if state.bad_args_streak > BAD_ARGS_RETRIES {
+        for call in &turn.calls {
+            history.push(InputItem::FunctionCall {
+                call_id: call.call_id.clone(),
+                name: call.name.clone(),
+                arguments: call.arguments.clone(),
+            });
+            emit_tool(
+                on_event,
+                &tool_id(call),
+                call,
+                "failed",
+                BAD_ARGS_TOOL,
+                None,
+            );
+            history.push(InputItem::FunctionCallOutput {
+                call_id: call.call_id.clone(),
+                output: BAD_ARGS_TOOL.into(),
+            });
+        }
+        stop_with_note(history, on_event, BAD_ARGS_STOP.to_string());
+        return StepOutcome::Stop(StopReason::MaxTurns);
+    }
+    if turn.calls.is_empty() && !turn.text.is_empty() {
+        let offered = offered_tool_names(&state.last_tools);
+        let promoted = promote_written_calls(&turn.text, &offered);
+        if !promoted.is_empty() {
+            turn.calls = promoted;
+        }
+    }
+    if turn.calls.is_empty() && !turn.text.is_empty() && takes_text_edits(input) {
+        let parsed_edits = crate::text_edit::parse_text_edits(&turn.text);
+        if !parsed_edits.is_empty() {
+            match crate::text_edit::validate_exact_searches(input.workspace, &parsed_edits) {
+                Ok(()) => {
+                    turn.calls = crate::text_edit::to_function_calls(&parsed_edits);
+                    state.text_edit_retries = 0;
+                }
+                Err(why) => {
+                    state.text_edit_retries = state.text_edit_retries.saturating_add(1);
+                    if state.text_edit_retries <= BAD_ARGS_RETRIES {
+                        drop_failed_draft(history, on_event, &last_assistant);
+                        history.push(cabin_note(&why));
+                        return StepOutcome::RetryStep;
+                    }
+                    stop_with_note(history, on_event, why);
+                    return StepOutcome::Stop(StopReason::MaxTurns);
+                }
+            }
+        }
+    }
+
+    StepOutcome::Ready {
+        turn,
+        last_assistant,
+        turn_request,
+    }
+}
+
+/// Human-readable location for nonstop stop status cards (AC-4).
+fn current_nonstop_where(conversation_id: &str) -> String {
+    let todos = crate::session_tools::todos_for(conversation_id);
+    if let Some(active) = todos
+        .iter()
+        .find(|t| t.status == "in_progress")
+        .or_else(|| todos.iter().find(|t| t.status == "pending"))
+    {
+        return format!("task `{}` ({})", active.id, active.content);
+    }
+    "active coding step".to_string()
+}

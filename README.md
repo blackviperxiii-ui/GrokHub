@@ -27,7 +27,7 @@ Nyx Agent (formerly Loadout and GrokHub) is built with Tauri. It runs on your co
 
 ## Features
 
-- **Native agent loop and Code tab** — Multi-step coding, file editing, integrated PTY terminal, and research powered by Nyx Agent's Rust engine ([`crates/grokhub-agent`](crates/grokhub-agent) and [`crates/grokhub-code`](crates/grokhub-code)).
+- **Native agent loop and Code tab** — Multi-step coding, file editing, integrated PTY terminal, and research powered by Nyx Agent's Rust engine ([`crates/nyx-agent`](crates/nyx-agent) and [`crates/nyx-code`](crates/nyx-code)).
 - **Permission-gated desktop and shell tools** — Configurable approval modes (`Ask`, `Auto`, `Always`), OS-level command sandboxing, and mandatory confirmation cards before spending money, sending messages, deleting files, or touching credentials.
 - **Pulse** — Personal feed and proactive cards surfacing local watch alerts, PC health checks, Steam game news, daily briefs, and one-tap suggestions.
 - **Automations and loops** — Natural-language scheduled jobs (such as `"every weekday at 9am ..."`) and recurring interval checks driven by a background heartbeat.
@@ -110,7 +110,7 @@ grokhub-shell --autostart                         # start in the tray when Close
 grokhub-hub --oauth                               # SuperGrok device-code sign-in
 grokhub-hub --doctor                              # check sandbox, tools, and config health
 ui/node_modules/.bin/tauri dev                    # run the desktop app from source (after npm ci --prefix ui)
-GROKHUB_HUB_PORT=18766 cargo run -p grokhub-hub   # run the standalone LAN sync hub
+GROKHUB_HUB_PORT=18766 cargo run -p nyx-hub   # run the standalone LAN sync hub
 ```
 
 ### Beta Channel
@@ -147,13 +147,13 @@ cargo test --manifest-path src-tauri/Cargo.toml --locked
 |------|------|
 | [`src-tauri/`](src-tauri) | Tauri 2 desktop and mobile shell workspace (`grokhub-shell`) |
 | [`ui/`](ui) | React 19, TypeScript, and Vite frontend (`grokhub-shell-ui`) |
-| [`crates/grokhub-core/`](crates/grokhub-core) | Shared config, `amr` memory store, model router, HTTP facade, and slash parser |
-| [`crates/grokhub-agent/`](crates/grokhub-agent) | Native agent loop, tool execution, OS sandboxes, approval gate, and model clients |
-| [`crates/grokhub-code/`](crates/grokhub-code) | Code tab backend (repository view, file operations, PTY terminal, and push guard) |
-| [`crates/grokhub-desktop/`](crates/grokhub-desktop) | Desktop computer-use and MCP server tools |
-| [`crates/grokhub-hub/`](crates/grokhub-hub) | Standalone LAN `/v1` sync and pairing hub (`grokhub-hub`) |
-| [`crates/grokhub-proto/`](crates/grokhub-proto) | Portable wire types (`wasm32`-compatible, no I/O) |
-| [`crates/grokhub-fps-probe/`](crates/grokhub-fps-probe) | Lightweight frame-rate probe binary (`loadout-fps-probe`) |
+| [`crates/nyx-core/`](crates/nyx-core) | Shared config, `amr` memory store, model router, HTTP facade, and slash parser |
+| [`crates/nyx-agent/`](crates/nyx-agent) | Native agent loop, tool execution, OS sandboxes, approval gate, and model clients |
+| [`crates/nyx-code/`](crates/nyx-code) | Code tab backend (repository view, file operations, PTY terminal, and push guard) |
+| [`crates/nyx-desktop/`](crates/nyx-desktop) | Desktop computer-use and MCP server tools |
+| [`crates/nyx-hub/`](crates/nyx-hub) | Standalone LAN `/v1` sync and pairing hub (`grokhub-hub`) |
+| [`crates/nyx-proto/`](crates/nyx-proto) | Portable wire types (`wasm32`-compatible, no I/O) |
+| [`crates/nyx-fps-probe/`](crates/nyx-fps-probe) | Lightweight frame-rate probe binary (`loadout-fps-probe`) |
 | [`xtask/`](xtask) | Release version lockstep and changelog tooling (`cargo xtask bump --check`) |
 
 ## Documentation

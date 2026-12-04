@@ -2068,176 +2068,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "grokhub-agent"
-version = "3.10.0"
-dependencies = [
- "android-native-keyring-store",
- "apple-native-keyring-store",
- "base64 0.23.1",
- "globset",
- "grokhub-core",
- "grokhub-fps-probe",
- "ignore",
- "image",
- "keyring",
- "keyring-core",
- "libc",
- "mxc-sdk",
- "rcgen",
- "regex",
- "ring",
- "rusqlite",
- "rustls",
- "serde",
- "serde_json",
- "sha1",
- "sha2 0.11.1",
- "tree-sitter",
- "tree-sitter-go",
- "tree-sitter-javascript",
- "tree-sitter-python",
- "tree-sitter-rust",
- "tree-sitter-typescript",
- "tungstenite",
- "webpki-roots 1.0.12",
- "windows-sys 0.61.2",
- "zeroize",
-]
-
-[[package]]
-name = "grokhub-code"
-version = "3.10.0"
-dependencies = [
- "grokhub-agent",
- "grokhub-core",
- "keyring",
- "portable-pty",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "grokhub-core"
-version = "3.10.0"
-dependencies = [
- "bzip2",
- "dirs 7.0.0",
- "flate2",
- "getrandom 0.4.3",
- "grokhub-proto",
- "hex",
- "libc",
- "minisign-verify",
- "qrcode",
- "quick-xml 0.42.0",
- "regex",
- "rusqlite",
- "serde",
- "serde_json",
- "sha1",
- "sha2 0.11.1",
- "tar",
- "toml 1.2.2+spec-1.1.0",
- "ureq",
- "url",
- "windows",
- "windows-sys 0.61.2",
- "zip",
-]
-
-[[package]]
-name = "grokhub-desktop"
-version = "3.10.0"
-dependencies = [
- "ashpd 0.13.13",
- "evdev",
- "grokhub-agent",
- "grokhub-core",
- "image",
- "keyring",
- "reis",
- "rustix 1.1.6",
- "serde_json",
- "tokio",
- "windows",
- "windows-sys 0.61.2",
- "x11rb 0.14.0",
- "xcap",
- "zbus 5.19.0",
-]
-
-[[package]]
-name = "grokhub-fps-probe"
-version = "3.10.0"
-dependencies = [
- "libc",
-]
-
-[[package]]
-name = "grokhub-hub"
-version = "3.10.0"
-dependencies = [
- "base64 0.23.1",
- "grokhub-agent",
- "grokhub-core",
- "grokhub-desktop",
- "image",
- "keyring",
- "serde",
- "serde_json",
- "tiny_http",
- "winresource",
-]
-
-[[package]]
-name = "grokhub-proto"
-version = "3.10.0"
-dependencies = [
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "grokhub-shell"
-version = "3.10.0"
-dependencies = [
- "android-native-keyring-store",
- "base64 0.23.1",
- "chrono",
- "grokhub-agent",
- "grokhub-code",
- "grokhub-core",
- "grokhub-desktop",
- "grokhub-fps-probe",
- "grokhub-hub",
- "image",
- "keyring",
- "keyring-core",
- "minisign-verify",
- "rcgen",
- "rustls",
- "semver",
- "serde",
- "serde_json",
- "tauri",
- "tauri-build",
- "tauri-plugin-autostart",
- "tauri-plugin-dialog",
- "tauri-plugin-global-shortcut",
- "tauri-plugin-notification",
- "tauri-plugin-opener",
- "tauri-plugin-single-instance",
- "tauri-plugin-updater",
- "tauri-plugin-window-state",
- "tiny_http",
- "tokio",
- "tokio-rustls",
- "tungstenite",
- "webkit2gtk",
- "zip",
-]
-
-[[package]]
 name = "gtk"
 version = "0.18.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3543,6 +3373,176 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "nyx-agent"
+version = "3.10.0"
+dependencies = [
+ "android-native-keyring-store",
+ "apple-native-keyring-store",
+ "base64 0.23.1",
+ "globset",
+ "ignore",
+ "image",
+ "keyring",
+ "keyring-core",
+ "libc",
+ "mxc-sdk",
+ "nyx-core",
+ "nyx-fps-probe",
+ "rcgen",
+ "regex",
+ "ring",
+ "rusqlite",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2 0.11.1",
+ "tree-sitter",
+ "tree-sitter-go",
+ "tree-sitter-javascript",
+ "tree-sitter-python",
+ "tree-sitter-rust",
+ "tree-sitter-typescript",
+ "tungstenite",
+ "webpki-roots 1.0.12",
+ "windows-sys 0.61.2",
+ "zeroize",
+]
+
+[[package]]
+name = "nyx-code"
+version = "3.10.0"
+dependencies = [
+ "keyring",
+ "nyx-agent",
+ "nyx-core",
+ "portable-pty",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nyx-core"
+version = "3.10.0"
+dependencies = [
+ "bzip2",
+ "dirs 6.0.0",
+ "flate2",
+ "getrandom 0.4.3",
+ "hex",
+ "libc",
+ "minisign-verify",
+ "nyx-proto",
+ "qrcode",
+ "quick-xml 0.42.0",
+ "regex",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2 0.11.1",
+ "tar",
+ "toml 1.2.2+spec-1.1.0",
+ "ureq",
+ "url",
+ "windows",
+ "windows-sys 0.61.2",
+ "zip",
+]
+
+[[package]]
+name = "nyx-desktop"
+version = "3.10.0"
+dependencies = [
+ "ashpd 0.13.13",
+ "evdev",
+ "image",
+ "keyring",
+ "nyx-agent",
+ "nyx-core",
+ "reis",
+ "rustix 1.1.6",
+ "serde_json",
+ "tokio",
+ "windows",
+ "windows-sys 0.61.2",
+ "x11rb 0.14.0",
+ "xcap",
+ "zbus 5.19.0",
+]
+
+[[package]]
+name = "nyx-fps-probe"
+version = "3.10.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
+name = "nyx-hub"
+version = "3.10.0"
+dependencies = [
+ "base64 0.23.1",
+ "image",
+ "keyring",
+ "nyx-agent",
+ "nyx-core",
+ "nyx-desktop",
+ "serde",
+ "serde_json",
+ "tiny_http",
+ "winresource",
+]
+
+[[package]]
+name = "nyx-proto"
+version = "3.10.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nyx-shell"
+version = "3.10.0"
+dependencies = [
+ "android-native-keyring-store",
+ "base64 0.23.1",
+ "chrono",
+ "image",
+ "keyring",
+ "keyring-core",
+ "minisign-verify",
+ "nyx-agent",
+ "nyx-code",
+ "nyx-core",
+ "nyx-desktop",
+ "nyx-fps-probe",
+ "nyx-hub",
+ "rcgen",
+ "rustls",
+ "semver",
+ "serde",
+ "serde_json",
+ "tauri",
+ "tauri-build",
+ "tauri-plugin-autostart",
+ "tauri-plugin-dialog",
+ "tauri-plugin-global-shortcut",
+ "tauri-plugin-notification",
+ "tauri-plugin-opener",
+ "tauri-plugin-single-instance",
+ "tauri-plugin-updater",
+ "tauri-plugin-window-state",
+ "tiny_http",
+ "tokio",
+ "tokio-rustls",
+ "tungstenite",
+ "webkit2gtk",
+ "zip",
 ]
 
 [[package]]

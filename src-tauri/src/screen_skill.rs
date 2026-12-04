@@ -8,9 +8,9 @@
 use std::path::Path;
 use std::sync::Mutex;
 
-use grokhub_agent::CancelToken;
-use grokhub_core::screen_record as sr;
-use grokhub_core::SkillMd;
+use nyx_agent::CancelToken;
+use nyx_core::screen_record as sr;
+use nyx_core::SkillMd;
 
 use crate::screen_record::Reporter;
 
@@ -122,7 +122,7 @@ fn learn(config_dir: &Path, chat: &str, reporter: Reporter) -> Result<String, St
     let call = crate::screen_record::begin_call(&cancel, stills, "Reading the steps from");
     let config_dir = config_dir.to_path_buf();
     std::thread::spawn(move || {
-        let _config = grokhub_agent::perm::ConfigGuard::set(&config_dir);
+        let _config = nyx_agent::perm::ConfigGuard::set(&config_dir);
         let steps = crate::screen_report::read_steps(
             &rec.note,
             rec.secs,
@@ -160,8 +160,8 @@ const UNSAVABLE: &str = "Found the steps, but they can't be kept as a skill: a s
 
 /// The draft for `steps`, named from the note, or from the first step when
 /// the note gives no usable name (say, a note in another script).
-fn draft_of(note: &str, steps: &[grokhub_core::watch_learn::WatchedStep]) -> Option<SkillMd> {
-    use grokhub_core::watch_learn::skill_draft;
+fn draft_of(note: &str, steps: &[nyx_core::watch_learn::WatchedStep]) -> Option<SkillMd> {
+    use nyx_core::watch_learn::skill_draft;
     skill_draft(note, steps).or_else(|| skill_draft("", steps))
 }
 
@@ -190,17 +190,17 @@ fn save(config_dir: &Path, n: u64) -> Result<String, String> {
         let at = d.kept.iter().position(|(id, _)| *id == n).ok_or(GONE)?;
         d.kept.remove(at).1
     };
-    let file = grokhub_agent::skill_write::skill_folder(config_dir, &draft.name).join("SKILL.md");
+    let file = nyx_agent::skill_write::skill_folder(config_dir, &draft.name).join("SKILL.md");
     if file.exists() {
         return Err(format!(
             "There's already a skill called {}. Rename or delete it on the Skills tab, then send /record --skill again.",
             draft.name
         ));
     }
-    grokhub_agent::skill_write::save_skill_logged(
+    nyx_agent::skill_write::save_skill_logged(
         config_dir,
         &draft,
-        grokhub_agent::harness::Origin::User,
+        nyx_agent::harness::Origin::User,
         "saved from a screen recording",
     )?;
     let asks = if draft.pitfalls.contains("is a hard step on replay") {

@@ -4,7 +4,7 @@ fn dir(label: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "grokhub-shell-episode-{label}-{}-{}",
         std::process::id(),
-        grokhub_core::now_ms()
+        nyx_core::now_ms()
     ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("temp dir");
@@ -279,12 +279,12 @@ fn a_locked_screen_an_oversized_picture_or_a_failed_shot_never_reach_the_page() 
 fn a_frame_carries_the_time_it_was_set_and_clearing_drops_both() {
     let slot = FrameSlot::default();
     assert_eq!(slot.stamped(), None);
-    let before = grokhub_core::now_ms();
+    let before = nyx_core::now_ms();
     slot.set(Some("data:image/png;base64,AAAA".into()));
     let (frame, at) = slot.stamped().expect("a frame");
     assert_eq!(frame, "data:image/png;base64,AAAA");
     assert!(
-        at >= before && at <= grokhub_core::now_ms(),
+        at >= before && at <= nyx_core::now_ms(),
         "{at} vs {before}"
     );
     assert_eq!(slot.get().as_deref(), Some("data:image/png;base64,AAAA"));
@@ -297,7 +297,7 @@ fn the_watcher_emits_when_the_panel_changes_and_marks_a_closed_episode_ended() {
     let d = dir("watch");
     let open = Open {
         id: "ep-1".into(),
-        started_ms: grokhub_core::now_ms(),
+        started_ms: nyx_core::now_ms(),
         turn: 1,
         paused: false,
         cua: false,
@@ -526,7 +526,7 @@ fn the_watcher_sends_a_picture_once_and_then_says_it_is_the_same() {
     let d = dir("watch-frame");
     let open = Open {
         id: "ep-1".into(),
-        started_ms: grokhub_core::now_ms(),
+        started_ms: nyx_core::now_ms(),
         turn: 1,
         paused: false,
         cua: false,
@@ -644,17 +644,22 @@ fn the_tap_refuses_input_once_the_switch_is_off() {
 
 #[test]
 fn the_hub_is_found_next_to_the_app_or_in_the_package_lib_dir() {
-    let me = Path::new("/usr/bin/loadout");
+    let me = Path::new("/usr/bin/nyx-agent");
     assert_eq!(
         hub_candidates(me, false),
         vec![
+            PathBuf::from("/usr/bin/nyx-hub"),
+            PathBuf::from("/usr/bin/../lib/nyx-agent/nyx-hub"),
             PathBuf::from("/usr/bin/grokhub-hub"),
             PathBuf::from("/usr/bin/../lib/loadout/grokhub-hub"),
         ]
     );
     assert_eq!(
-        hub_candidates(Path::new("C:/Apps/Loadout/loadout.exe"), true),
-        vec![PathBuf::from("C:/Apps/Loadout/grokhub-hub.exe")]
+        hub_candidates(Path::new("C:/Apps/Nyx Agent/nyx-agent.exe"), true),
+        vec![
+            PathBuf::from("C:/Apps/Nyx Agent/nyx-hub.exe"),
+            PathBuf::from("C:/Apps/Nyx Agent/grokhub-hub.exe"),
+        ]
     );
     assert!(hub_candidates(Path::new("/"), false).is_empty());
 }
@@ -673,11 +678,11 @@ fn the_askpass_server_starts_only_with_a_hub_path_on_linux() {
 #[test]
 fn with_the_hub_there_the_askpass_server_starts_and_shell_commands_get_its_helper() {
     let d = dir("askpass");
-    let _cfg = grokhub_agent::perm::ConfigGuard::set(&d);
+    let _cfg = nyx_agent::perm::ConfigGuard::set(&d);
     let hub = d.join("grokhub-hub");
     std::fs::write(&hub, "").expect("hub");
     assert!(start_askpass(Some(hub.clone())));
-    let env = grokhub_agent::sudo_pass::shell_env();
+    let env = nyx_agent::sudo_pass::shell_env();
     assert_eq!(env[0].0, "SUDO_ASKPASS");
     let script = PathBuf::from(&env[0].1);
     let helper_dir = script.parent().expect("helper dir");
@@ -703,7 +708,7 @@ fn the_shell_starts_askpass_with_the_bundled_hub_and_registers_cua_with_it() {
     assert_eq!(setup, 2, "setup starts the askpass server exactly once");
     let episode = include_str!("episode.rs");
     assert!(
-        episode.contains("grokhub_agent::sudo_pass::install(exe)"),
+        episode.contains("nyx_agent::sudo_pass::install(exe)"),
         "the askpass helper is the bundled grokhub-hub path"
     );
 }
@@ -713,9 +718,9 @@ fn the_shell_starts_askpass_with_the_bundled_hub_and_registers_cua_with_it() {
 fn cua_on_shows_the_hub_with_mcp_cua_and_either_switch_off_removes_it() {
     let hub = PathBuf::from("/opt/loadout/grokhub-hub");
     assert!(sync_cua(true, true, Some(hub)));
-    let row = grokhub_agent::mcp::doctor()
+    let row = nyx_agent::mcp::doctor()
         .into_iter()
-        .find(|r| r.name == grokhub_core::CUA_MCP_SERVER)
+        .find(|r| r.name == nyx_core::CUA_MCP_SERVER)
         .expect("the Cua gate row");
     assert_eq!(row.detail, "/opt/loadout/grokhub-hub --mcp-cua");
     assert!(!sync_cua(
@@ -728,28 +733,28 @@ fn cua_on_shows_the_hub_with_mcp_cua_and_either_switch_off_removes_it() {
         false,
         Some(PathBuf::from("/opt/loadout/grokhub-hub"))
     ));
-    assert!(grokhub_agent::mcp::doctor()
+    assert!(nyx_agent::mcp::doctor()
         .into_iter()
-        .all(|r| r.name != grokhub_core::CUA_MCP_SERVER));
+        .all(|r| r.name != nyx_core::CUA_MCP_SERVER));
 }
 
 #[test]
-fn the_linux_bundles_list_grokhub_hub_beside_the_fps_probe() {
+fn the_linux_bundles_list_nyx_hub_beside_the_fps_probe() {
     let conf: serde_json::Value =
         serde_json::from_str(include_str!("../tauri.conf.json")).expect("tauri.conf.json");
     for kind in ["deb", "appimage"] {
         let files = &conf["bundle"]["linux"][kind]["files"];
         assert_eq!(
-            files["/usr/lib/loadout/grokhub-hub"], "../target/hub/release/grokhub-hub",
+            files["/usr/lib/nyx-agent/nyx-hub"], "../target/hub/release/nyx-hub",
             "{kind} bundle"
         );
         assert_eq!(
-            files["/usr/lib/loadout/fps-probe"], "../target/fps-probe/release/loadout-fps-probe",
+            files["/usr/lib/nyx-agent/fps-probe"], "../target/fps-probe/release/nyx-agent-fps-probe",
             "{kind} bundle"
         );
     }
     let script = include_str!("../../scripts/shell-fps-probe.mjs");
-    assert!(script.contains("[\"grokhub-hub\", \"hub\"]"));
+    assert!(script.contains("[\"nyx-hub\", \"hub\"]"));
 }
 
 /// Two steps share a tool and redacted args (typed text is kept as its

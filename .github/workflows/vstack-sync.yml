@@ -1,6 +1,6 @@
 name: vstack-sync
 # Daily: when vstack has a release newer than the one the built-in skills are
-# pinned to (crates/grokhub-agent/assets/skills/vstack.json), sync the skills
+# pinned to (crates/nyx-agent/assets/skills/vstack.json), sync the skills
 # to it and open a PR to beta titled "vstack sync: vX.Y.Z". No secrets needed.
 # Schedules fire from the default branch, so the job checks out beta itself.
 on:
@@ -71,7 +71,7 @@ jobs:
           base=$(git rev-parse --short HEAD)
           python3 .github/scripts/vstack_sync.py sync --tag "$TAG" --summary body.md
           python3 .github/scripts/vstack_sync.py check
-          if [[ -z "$(git status --porcelain -- crates/grokhub-agent)" ]]; then
+          if [[ -z "$(git status --porcelain -- crates/nyx-agent)" ]]; then
             echo "Nothing changed."; exit 0
           fi
           printf -- '- Built-in skills: the bundled vstack skills now come from vstack %s.\n' "$TAG" \
@@ -79,7 +79,7 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git switch -c "$branch"
-          git add -A crates/grokhub-agent changelog.d
+          git add -A crates/nyx-agent changelog.d
           git commit -m "vstack sync: $TAG"
           # After the commit, so new upstream files and the commit are scanned.
           python3 scripts/pii-guard/pii_guard.py HEAD~1

@@ -463,12 +463,12 @@ fn redact_values(command: &str) -> String {
         if value_char(c) {
             run.push(c);
         } else {
-            out.push_str(&grokhub_core::redact_for_share(&run));
+            out.push_str(&nyx_core::redact_for_share(&run));
             run.clear();
             out.push(c);
         }
     }
-    out.push_str(&grokhub_core::redact_for_share(&run));
+    out.push_str(&nyx_core::redact_for_share(&run));
     out
 }
 

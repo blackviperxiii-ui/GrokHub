@@ -24,11 +24,11 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use grokhub_core::{
+use nyx_core::{
     hub_pair_url, load_hub_state, now_ms, pair::pair_code_is_live, pair::start_hub_rotates_pair,
     save_hub_state, state::Peer, HubSnapshot, HubState, InhabitBundle, DEFAULT_PORT,
 };
-use grokhub_hub::A2aDoor;
+use nyx_hub::A2aDoor;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -156,7 +156,7 @@ impl HubShare {
             door: Some(door),
             ..Self::with(
                 config_dir,
-                grokhub_hub::serve_lan_with,
+                nyx_hub::serve_lan_with,
                 crate::remote::lan_ip,
             )
         }
@@ -170,7 +170,7 @@ impl HubShare {
             _port: u16,
             door: Option<Arc<A2aDoor>>,
         ) -> Result<u16, String> {
-            grokhub_hub::serve_background_with(state, 0, door)
+            nyx_hub::serve_background_with(state, 0, door)
         }
         fn none() -> Option<IpAddr> {
             None
@@ -212,7 +212,7 @@ impl HubShare {
                 let want = lock(&self.hub).port;
                 let want = if want == 0 { DEFAULT_PORT } else { want };
                 let port = (self.bind)(self.hub.clone(), want, self.door.clone()).map_err(|e| {
-                    if grokhub_core::pair::lan_bind_in_use(&e) {
+                    if nyx_core::pair::lan_bind_in_use(&e) {
                         format!(
                             "Port {want} is already in use. Stop the other hub on this computer, then try again."
                         )
@@ -351,7 +351,7 @@ impl HubShare {
 
     /// This hub's id and name, and the last machine card from each paired
     /// computer. Memory only.
-    pub fn fleet(&self) -> (String, String, Vec<grokhub_core::fleet::MachineCard>) {
+    pub fn fleet(&self) -> (String, String, Vec<nyx_core::fleet::MachineCard>) {
         let st = lock(&self.hub);
         (
             st.device_id.clone(),
@@ -365,9 +365,9 @@ impl HubShare {
     /// newer rows). Memory only; the merge is slow, so call it off the main
     /// thread.
     pub fn publish(&self, snap: HubSnapshot) -> Result<(), String> {
-        grokhub_core::swap_hub_snapshot(&self.hub, |held| {
+        nyx_core::swap_hub_snapshot(&self.hub, |held| {
             let merged = match held.and_then(|v| HubSnapshot::deserialize(v).ok()) {
-                Some(held) => grokhub_core::merge_hub_snapshots(&snap, &held),
+                Some(held) => nyx_core::merge_hub_snapshots(&snap, &held),
                 None => snap.clone(),
             };
             serde_json::to_value(&merged).map_err(|e| e.to_string())
@@ -423,7 +423,7 @@ impl HubShare {
 pub struct DeviceGlance {
     pub sharing: bool,
     /// The newest frame as a `data:image/...;base64,` URL, checked by
-    /// [`grokhub_core::store_frame`]; `None` when there is none.
+    /// [`nyx_core::store_frame`]; `None` when there is none.
     pub frame: Option<String>,
 }
 
@@ -437,7 +437,7 @@ pub fn device_glance(
     frames.sort_by_key(|f| std::cmp::Reverse(f.1));
     let frame = frames
         .into_iter()
-        .find_map(|(url, at)| grokhub_core::store_frame(&url, at))
+        .find_map(|(url, at)| nyx_core::store_frame(&url, at))
         .map(|f| f.data_url);
     if !sharing && frame.is_none() {
         return None;
@@ -448,8 +448,8 @@ pub fn device_glance(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use grokhub_core::a2a::Outcome;
-    use grokhub_core::agent_team::{Kind, Profile, TeamFile, VERSION};
+    use nyx_core::a2a::Outcome;
+    use nyx_core::agent_team::{Kind, Profile, TeamFile, VERSION};
     use std::io::{Read, Write};
     use std::net::TcpStream;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
@@ -460,7 +460,7 @@ mod tests {
         _port: u16,
         door: Option<Arc<A2aDoor>>,
     ) -> Result<u16, String> {
-        grokhub_hub::serve_background_with(state, 0, door)
+        nyx_hub::serve_background_with(state, 0, door)
     }
 
     fn no_lan() -> Option<IpAddr> {
@@ -487,7 +487,7 @@ mod tests {
         // Not an image, or past the cap: as if no frame came.
         let huge = format!(
             "data:image/png;base64,{}",
-            "A".repeat(grokhub_core::FRAME_CAP)
+            "A".repeat(nyx_core::FRAME_CAP)
         );
         assert_eq!(
             device_glance(
@@ -647,7 +647,7 @@ mod tests {
         let share = HubShare::with(&dir, loopback, no_lan);
         // The cabin pairs a computer and syncs after this app launched.
         let mut theirs = HubState::empty();
-        theirs.peers.push(grokhub_core::state::Peer {
+        theirs.peers.push(nyx_core::state::Peer {
             id: "desk-2".into(),
             name: "Desk".into(),
             token: "t-desk".into(),
@@ -698,7 +698,7 @@ mod tests {
         let dir = temp("stale");
         let path = dir.join("hub-state.json");
         let mut before = HubState::empty();
-        before.peers.push(grokhub_core::state::Peer {
+        before.peers.push(nyx_core::state::Peer {
             id: "desk-2".into(),
             name: "Desk".into(),
             token: "t-desk".into(),
@@ -727,7 +727,7 @@ mod tests {
 
     fn desk_saved(path: &Path) {
         let mut before = HubState::empty();
-        before.peers.push(grokhub_core::state::Peer {
+        before.peers.push(nyx_core::state::Peer {
             id: "desk-2".into(),
             name: "Desk".into(),
             token: "t-desk".into(),
@@ -737,7 +737,7 @@ mod tests {
     }
 
     fn snap(thread: &str, at: u64) -> HubSnapshot {
-        grokhub_core::build_hub_snapshot(
+        nyx_core::build_hub_snapshot(
             "home-1",
             "Home",
             at,
@@ -845,7 +845,7 @@ mod tests {
         let share = HubShare::with(&dir, loopback, no_lan);
         let on = share.start().unwrap();
         assert!(!on.paired_since_code);
-        for _ in 0..grokhub_core::pair::PAIR_MAX_TRIES {
+        for _ in 0..nyx_core::pair::PAIR_MAX_TRIES {
             assert_eq!(pair(on.port, "AAAAAA", "Laptop").0, 403);
         }
         let burned = share.view();
@@ -974,8 +974,8 @@ mod tests {
         canceled: AtomicUsize,
     }
 
-    impl grokhub_hub::PeerTurns for Desk {
-        fn run(&self, ask: grokhub_hub::PeerAsk) -> Outcome {
+    impl nyx_hub::PeerTurns for Desk {
+        fn run(&self, ask: nyx_hub::PeerAsk) -> Outcome {
             self.started.fetch_add(1, SeqCst);
             while self.hold.load(SeqCst) {
                 if ask.cancel.is_cancelled() {

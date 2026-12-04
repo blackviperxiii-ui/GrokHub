@@ -5,7 +5,7 @@
 # JSON and other secrets are chunked. A bare set_password outside that file
 # fails CI.
 keyring_set_hits=$(git grep -n 'set_password' -- '*.rs' \
-  ':(exclude)crates/grokhub-agent/src/keyring_blob.rs' || true)
+  ':(exclude)crates/nyx-agent/src/keyring_blob.rs' || true)
 if [[ -n "$keyring_set_hits" ]]; then
   echo "ci-guards: set_password must only appear in keyring_blob.rs (chunked writes):" >&2
   echo "$keyring_set_hits" >&2

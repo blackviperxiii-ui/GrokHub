@@ -22,13 +22,13 @@ chmod +x "$TMP/shim/cargo" "$TMP/shim/git"
 "$REAL_GIT" init -q --bare -b beta "$TMP/origin.git"
 "$REAL_GIT" clone -q "$TMP/origin.git" "$TMP/work" 2>/dev/null
 W="$TMP/work"
-mkdir -p "$W/scripts" "$W/crates/grokhub-core/src/slash"
+mkdir -p "$W/scripts" "$W/crates/nyx-core/src/slash"
 cp "$SRC/scripts/ci-guards.sh" "$W/scripts/ci-guards.sh"
 cp -r "$SRC/scripts/ci-guards.d" "$W/scripts/ci-guards.d"
 cp "$SRC/scripts/aur-srcinfo.py" "$W/scripts/aur-srcinfo.py"
-printf 'fn main() {}\n' >"$W/crates/grokhub-core/src/slash/mod.rs"
+printf 'fn main() {}\n' >"$W/crates/nyx-core/src/slash/mod.rs"
 printf '[workspace.package]\nversion = "1.0.0"\n\n[workspace.dependencies]\n' >"$W/Cargo.toml"
-printf 'name = "grokhub-core"\nversion = "1.0.0"\n' >"$W/Cargo.lock"
+printf 'name = "nyx-core"\nversion = "1.0.0"\n' >"$W/Cargo.lock"
 printf '1.0.0\n' >"$W/VERSION"
 mkdir -p "$W/packaging/aur"
 printf 'pkgname=grokhub\npkgver=1.0.0\npkgdesc="Old"\n' >"$W/packaging/PKGBUILD"
@@ -138,23 +138,23 @@ commit_pr() {
 }
 
 fresh_pr
-printf '// harmless\n' >>"$W/crates/grokhub-core/src/slash/mod.rs"
+printf '// harmless\n' >>"$W/crates/nyx-core/src/slash/mod.rs"
 commit_pr
 run_guard pass "baseline harmless PR passes"
 
 # ---- 22-test-portability: unquoted multi-word echo vs quoted --------------
 # The fixture copies the real baseline; only *new* hits fail the ratchet.
 fresh_pr
-mkdir -p "$W/crates/grokhub-core/src"
+mkdir -p "$W/crates/nyx-core/src"
 printf '#[test]\nfn bad() {\n    let _ = "echo 2 tests failed";\n}\n' \
-  >"$W/crates/grokhub-core/src/port_tests.rs"
+  >"$W/crates/nyx-core/src/port_tests.rs"
 commit_pr
 run_guard fail "unquoted multi-word echo in a test file fails"
 
 fresh_pr
-mkdir -p "$W/crates/grokhub-core/src"
+mkdir -p "$W/crates/nyx-core/src"
 printf '#[test]\nfn ok() {\n    let _ = "echo '\''2 tests failed'\''";\n}\n' \
-  >"$W/crates/grokhub-core/src/port_tests.rs"
+  >"$W/crates/nyx-core/src/port_tests.rs"
 commit_pr
 run_guard pass "quoted multi-word echo in a test file passes"
 
@@ -339,12 +339,12 @@ commit_pr
 LABELS=dependencies run_guard fail "Cargo.lock without grokhub versions fails"
 
 fresh_pr
-printf 'name = "grokhub-core"\nversion = "1.0.0"\n\nname = "grokhub-proto"\nversion = "1.0.0"\n' >"$W/Cargo.lock"
+printf 'name = "nyx-core"\nversion = "1.0.0"\n\nname = "nyx-proto"\nversion = "1.0.0"\n' >"$W/Cargo.lock"
 commit_pr
 LABELS=dependencies run_guard pass "new grokhub crate at the current version passes"
 
 fresh_pr
-printf 'name = "grokhub-core"\nversion = "1.0.1"\n' >"$W/Cargo.lock"
+printf 'name = "nyx-core"\nversion = "1.0.1"\n' >"$W/Cargo.lock"
 commit_pr
 LABELS=dependencies run_guard fail "grokhub-* lock version bump without release fails"
 
@@ -476,7 +476,7 @@ commit_pr
 run_guard fail "a global keyboard hook in src-tauri fails"
 
 fresh_pr
-printf 'use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;\n' >"$W/crates/grokhub-core/src/peek.rs"
+printf 'use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;\n' >"$W/crates/nyx-core/src/peek.rs"
 commit_pr
 run_guard fail "an anti-cheat API on line 1 of a file fails"
 
@@ -514,27 +514,27 @@ commit_pr
 run_guard fail "a missing linux job is rejected"
 
 fresh_pr
-printf 'const A: &str = include_str!("../../../../README.md");\n' >>"$W/crates/grokhub-core/src/slash/mod.rs"
+printf 'const A: &str = include_str!("../../../../README.md");\n' >>"$W/crates/nyx-core/src/slash/mod.rs"
 commit_pr
 run_guard fail "embedding the root README, outside the embedded filter, fails"
 
 fresh_pr
-printf 'const A: &str = include_str!("../../../../docs/guide.txt");\n' >>"$W/crates/grokhub-core/src/slash/mod.rs"
+printf 'const A: &str = include_str!("../../../../docs/guide.txt");\n' >>"$W/crates/nyx-core/src/slash/mod.rs"
 commit_pr
 run_guard fail "embedding a file under docs/ fails"
 
 fresh_pr
-printf 'const A: &[u8] = include_bytes!(\n    "../../../../screenshots/home.png"\n);\n' >>"$W/crates/grokhub-core/src/slash/mod.rs"
+printf 'const A: &[u8] = include_bytes!(\n    "../../../../screenshots/home.png"\n);\n' >>"$W/crates/nyx-core/src/slash/mod.rs"
 commit_pr
 run_guard fail "embedding a screenshot with the path on the next line fails"
 
 fresh_pr
-printf 'const A: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../README.md"));\n' >>"$W/crates/grokhub-core/src/slash/mod.rs"
+printf 'const A: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../README.md"));\n' >>"$W/crates/nyx-core/src/slash/mod.rs"
 commit_pr
 run_guard fail "embedding Markdown through a computed path fails"
 
 fresh_pr
-printf 'const A: &str = include_str!("prompt.md");\nconst B: &str = include_str!("../../../../PRIVACY.md");\n' >>"$W/crates/grokhub-core/src/slash/mod.rs"
+printf 'const A: &str = include_str!("prompt.md");\nconst B: &str = include_str!("../../../../PRIVACY.md");\n' >>"$W/crates/nyx-core/src/slash/mod.rs"
 commit_pr
 run_guard pass "embedding Markdown under crates/ and the root PRIVACY.md passes"
 
@@ -556,7 +556,7 @@ commit_pr
 run_guard fail "an embedded filter without docs/eval/, which a test reads when it runs, is rejected"
 
 fresh_pr
-printf 'const A: &str = include_str!("../../../../docs/eval/golden.md");\n' >>"$W/crates/grokhub-core/src/slash/mod.rs"
+printf 'const A: &str = include_str!("../../../../docs/eval/golden.md");\n' >>"$W/crates/nyx-core/src/slash/mod.rs"
 commit_pr
 run_guard pass "embedding a file under docs/eval/, which the embedded filter covers, passes"
 
@@ -578,12 +578,12 @@ run_guard fail "a rust output that ignores the embedded filter is rejected"
 # The Rust jobs and the test picker skip ui/ and changelog.d/, so crates may
 # not embed from there; the shell (src-tauri/) may.
 fresh_pr
-printf 'const A: &str = include_str!("../../../../ui/src/paletteSynonyms.json");\n' >>"$W/crates/grokhub-core/src/slash/mod.rs"
+printf 'const A: &str = include_str!("../../../../ui/src/paletteSynonyms.json");\n' >>"$W/crates/nyx-core/src/slash/mod.rs"
 commit_pr
 run_guard fail "a crate embedding a file under ui/ fails"
 
 fresh_pr
-printf 'const A: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../changelog.d/x.txt"));\n' >>"$W/crates/grokhub-core/src/slash/mod.rs"
+printf 'const A: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../changelog.d/x.txt"));\n' >>"$W/crates/nyx-core/src/slash/mod.rs"
 commit_pr
 run_guard fail "a crate embedding from changelog.d/ through a computed path fails"
 
@@ -594,17 +594,17 @@ commit_pr
 run_guard pass "the shell embedding a file under ui/ passes"
 
 fresh_pr
-printf 'const A: &str = include_str!(concat!(\n    env!("CARGO_MANIFEST_DIR"),\n    "/../../ui/src/paletteSynonyms.json"\n));\n' >>"$W/crates/grokhub-core/src/slash/mod.rs"
+printf 'const A: &str = include_str!(concat!(\n    env!("CARGO_MANIFEST_DIR"),\n    "/../../ui/src/paletteSynonyms.json"\n));\n' >>"$W/crates/nyx-core/src/slash/mod.rs"
 commit_pr
 run_guard fail "a crate embedding from ui/ through a computed path rustfmt split over lines fails"
 
 fresh_pr
-printf 'const A: &str = include_str!(concat!(\n    env!("CARGO_MANIFEST_DIR"),\n    "/../../README.md"\n));\n' >>"$W/crates/grokhub-core/src/slash/mod.rs"
+printf 'const A: &str = include_str!(concat!(\n    env!("CARGO_MANIFEST_DIR"),\n    "/../../README.md"\n));\n' >>"$W/crates/nyx-core/src/slash/mod.rs"
 commit_pr
 run_guard fail "embedding Markdown through a computed path rustfmt split over lines fails"
 
 fresh_pr
-printf 'const A: &str = include_str!(concat!(env!("OUT_DIR"), "/gui/strings.txt"));\n' >>"$W/crates/grokhub-core/src/slash/mod.rs"
+printf 'const A: &str = include_str!(concat!(env!("OUT_DIR"), "/gui/strings.txt"));\n' >>"$W/crates/nyx-core/src/slash/mod.rs"
 commit_pr
 run_guard pass "a computed path with gui/ in it is not taken for ui/"
 
@@ -664,7 +664,7 @@ mv "$TMP/guards.bak" "$W/scripts/ci-guards.d"
 
 fresh_pr
 "$REAL_GIT" -C "$W" remote remove origin
-printf '// x\n' >>"$W/crates/grokhub-core/src/slash/mod.rs"
+printf '// x\n' >>"$W/crates/nyx-core/src/slash/mod.rs"
 commit_pr
 run_guard fail "unresolvable merge-base fails"
 "$REAL_GIT" -C "$W" remote add origin "$TMP/origin.git"

@@ -1,5 +1,5 @@
 /** A shell line sent to the agent (`/sh`, `$ ` and the Command page) goes as
- * the message `grokhub_core::shell_line::prompt` builds; the chat shows the
+ * the message `nyx_core::shell_line::prompt` builds; the chat shows the
  * line itself. This reads that message back, the same way the engine does
  * for a reopened chat. */
 const ASK =

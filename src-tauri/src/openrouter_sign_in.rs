@@ -18,7 +18,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use grokhub_agent::route::providers;
+use nyx_agent::route::providers;
 use serde::Serialize;
 
 use crate::ai_models::{self, AiModelsView};
@@ -92,7 +92,7 @@ fn start_within(
     wait: Duration,
 ) -> Result<SignInStarted, String> {
     // Offline only: no page, no port and no thread.
-    grokhub_core::offline::check_url(providers::OPENROUTER_BASE).map_err(String::from)?;
+    nyx_core::offline::check_url(providers::OPENROUTER_BASE).map_err(String::from)?;
     let mut slot = SIGN_IN.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(running) = slot.as_ref() {
         if !running.flow.is_finished() {
@@ -113,7 +113,7 @@ fn start_within(
     let flow = std::thread::spawn({
         let stop = stop.clone();
         move || {
-            let _pin = grokhub_agent::perm::ConfigGuard::set(config.clone());
+            let _pin = nyx_agent::perm::ConfigGuard::set(config.clone());
             let launch = |url: &str| {
                 let opened = if sign_in_page_ok(url) {
                     open(url)

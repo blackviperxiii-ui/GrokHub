@@ -8,17 +8,17 @@ fn temp(tag: &str) -> PathBuf {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     // Grants are sealed with the learned-tier key: a test keyring.
-    grokhub_agent::harness::use_key_store_for(
+    nyx_agent::harness::use_key_store_for(
         &dir,
-        std::sync::Arc::new(grokhub_agent::harness::MemoryKeyStore::new()),
+        std::sync::Arc::new(nyx_agent::harness::MemoryKeyStore::new()),
     );
     dir
 }
 
 fn save(config: &Path, v: Value) {
-    let dir = grokhub_core::routine::routines_dir(config).join(v["name"].as_str().unwrap());
+    let dir = nyx_core::routine::routines_dir(config).join(v["name"].as_str().unwrap());
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join(grokhub_core::routine::FILE), v.to_string()).unwrap();
+    std::fs::write(dir.join(nyx_core::routine::FILE), v.to_string()).unwrap();
 }
 
 fn no_route() -> Result<Route, String> {
@@ -122,7 +122,7 @@ fn allow_revoke_and_off_show_on_the_row() {
         row(&rows(&config), "greet").consent,
         Some(Consent::NotAllowed)
     );
-    grokhub_agent::routine_triggers::set_on(&config, "greet", false).unwrap();
+    nyx_agent::routine_triggers::set_on(&config, "greet", false).unwrap();
     assert!(!row(&rows(&config), "greet").on);
     assert_eq!(
         allow(&config, "nope", &seen),
@@ -194,7 +194,7 @@ fn a_routine_already_running_is_not_started_twice() {
     let _held = crate::automations::Running::claim("routine:greet").unwrap();
     let second = run_now(&config, "greet", &no_route).unwrap();
     assert_eq!(second.error, "The routine greet is already running.");
-    assert_eq!(grokhub_agent::routine_log::read(&config), Vec::new());
+    assert_eq!(nyx_agent::routine_log::read(&config), Vec::new());
 }
 
 #[test]
@@ -205,7 +205,7 @@ fn undo_takes_back_a_saved_routine() {
         "steps": [{ "id": "look", "tool": "list_dir", "args": { "target_directory": "." } }]
     }))
     .unwrap();
-    grokhub_agent::routine_draft::save(&config, &r, "test").unwrap();
+    nyx_agent::routine_draft::save(&config, &r, "test").unwrap();
     assert_eq!(rows(&config).len(), 1);
     assert_eq!(
         undo(&config, "saved").unwrap(),
@@ -222,8 +222,8 @@ fn a_repeated_repair_shows_as_a_fix_to_apply() {
         "steps": [{ "id": "read", "tool": "read_file", "args": { "target_file": "notes.txt" } }]
     }))
     .unwrap();
-    grokhub_agent::routine_draft::save(&config, &r, "test").unwrap();
-    let fix = grokhub_agent::routine_run::Fix {
+    nyx_agent::routine_draft::save(&config, &r, "test").unwrap();
+    let fix = nyx_agent::routine_run::Fix {
         step: "read".into(),
         args: json!({ "target_file": "in/notes.txt" })
             .as_object()
@@ -231,9 +231,9 @@ fn a_repeated_repair_shows_as_a_fix_to_apply() {
             .clone(),
     };
     for at_ms in 0..3 {
-        grokhub_agent::routine_log::append(
+        nyx_agent::routine_log::append(
             &config,
-            &grokhub_agent::routine_log::RunRow {
+            &nyx_agent::routine_log::RunRow {
                 name: "notes".into(),
                 at_ms,
                 why: "timer".into(),

@@ -208,7 +208,7 @@ fn build(
     let mut rows = permissions;
     rows.extend(elicits);
     rows.extend(
-        grokhub_agent::harness::send_hold::unsent(config_dir)
+        nyx_agent::harness::send_hold::unsent(config_dir)
             .into_iter()
             .map(|held| Decision {
                 id: held.id,
@@ -229,7 +229,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "grokhub-shell-inbox-{name}-{}-{}",
             std::process::id(),
-            grokhub_core::now_ms()
+            nyx_core::now_ms()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("temp dir");
@@ -281,7 +281,7 @@ mod tests {
         assert_eq!(rows[0].kind, "permission");
         assert!(rows[0].hard);
         // A helper agent's ask doesn't say: its command line is read instead.
-        let helper = |action: &str| grokhub_core::wire::PermissionAsk {
+        let helper = |action: &str| nyx_core::wire::PermissionAsk {
             rpc_id: serde_json::Value::Null,
             session_id: "s".into(),
             title: "run_command".into(),

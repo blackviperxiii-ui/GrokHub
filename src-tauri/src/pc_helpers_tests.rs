@@ -1,11 +1,11 @@
 use super::*;
-use grokhub_core::LocalClock;
+use nyx_core::LocalClock;
 
 fn dir(name: &str) -> std::path::PathBuf {
     let d = std::env::temp_dir().join(format!(
         "grokhub-pc-helpers-{name}-{}-{}",
         std::process::id(),
-        grokhub_core::now_ms()
+        nyx_core::now_ms()
     ));
     std::fs::create_dir_all(&d).unwrap();
     d
@@ -54,7 +54,7 @@ fn every_switch_round_trips_in_the_cabins_files() {
     assert!(!set_switch(&d, "rhythm", false).unwrap().rhythm);
     assert!(set_switch(&d, "rhythmGames", true).unwrap().rhythm_games);
     // The cabin reads the same files.
-    assert!(grokhub_core::app_json::bool_or(&d, "focusHelp", false));
+    assert!(nyx_core::app_json::bool_or(&d, "focusHelp", false));
     assert!(wind_down::load(&d).on);
     let r = rhythm::load(&d.join("rhythm.json"));
     assert!(!r.on && r.games_on);
@@ -82,7 +82,7 @@ fn focus_help_leaves_the_rest_of_app_json_alone() {
     )
     .unwrap();
     set_switch(&d, "focusHelp", true).unwrap();
-    let map = grokhub_core::app_json::read(&d).unwrap();
+    let map = nyx_core::app_json::read(&d).unwrap();
     assert_eq!(map["quietStart"], "22:30");
     assert_eq!(map["suggestions"], true);
     assert_eq!(map["focusHelp"], true);

@@ -11,7 +11,7 @@ fn the_models_folders_end_with_the_default_one_under_the_config_folder() {
 
 #[test]
 fn nothing_listed_means_nothing_runs_and_no_notice() {
-    let cfg = std::env::temp_dir().join(format!("grokhub-lifecycle-app-{}", grokhub_core::new_token()));
+    let cfg = std::env::temp_dir().join(format!("grokhub-lifecycle-app-{}", nyx_core::new_token()));
     std::fs::create_dir_all(&cfg).unwrap();
     assert_eq!(run(&cfg, 1_000), Vec::<String>::new());
     assert_eq!(notices(&cfg, 1_000), Vec::<String>::new());

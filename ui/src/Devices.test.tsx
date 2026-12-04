@@ -90,9 +90,9 @@ const PIXEL_YES = { ...PIXEL_PENDING, approved: true, allowed: ["camera"] };
 
 describe("companions", () => {
   it("says the command to pair and each companion's state", () => {
-    expect(pairCommand(COMPANIONS_ON)).toBe("grokhub-hub node pair 192.168.1.20 ABC-123");
+    expect(pairCommand(COMPANIONS_ON)).toBe("nyx-hub node pair 192.168.1.20 ABC-123");
     expect(pairCommand({ ...COMPANIONS_ON, address: "" })).toBe(
-      "grokhub-hub node pair <this computer's address> ABC-123",
+      "nyx-hub node pair <this computer's address> ABC-123",
     );
     expect(companionLine(PIXEL_PENDING, NOW)).toBe("Android · Waiting for your yes · Paired 5 min ago");
     expect(companionLine(PIXEL_YES, NOW)).toBe("Android · Online · Paired 5 min ago");
@@ -164,7 +164,7 @@ describe("Devices", () => {
     await userEvent.click(within(card).getByRole("button", { name: "Start companions" }));
     expect(api.startCompanions).toHaveBeenCalledTimes(1);
     expect(within(card).getByLabelText("Companion pairing code")).toHaveTextContent("ABC-123");
-    expect(within(card).getByText("grokhub-hub node pair 192.168.1.20 ABC-123")).toBeInTheDocument();
+    expect(within(card).getByText("nyx-hub node pair 192.168.1.20 ABC-123")).toBeInTheDocument();
     expect(within(card).getByRole("button", { name: "Stop companions" })).toBeEnabled();
   });
 

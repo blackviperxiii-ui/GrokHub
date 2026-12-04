@@ -1,23 +1,23 @@
-//! A login service for `grokhub-shell --automations`, so scheduled
+//! A login service for `nyx-agent --automations`, so scheduled
 //! automations keep firing after the app is closed: a systemd user unit on
 //! Linux, a launchd agent on macOS, and a logon task on Windows. Each runs
 //! as the signed-in user, never as root, and restarts the run if it stops.
 //!
-//! `grokhub-shell --install-automations` sets it up and starts it now;
+//! `nyx-agent --install-automations` sets it up and starts it now;
 //! `--remove-automations` stops and removes it. The open app still takes the
-//! jobs over while it runs ([`grokhub_core::scheduler_lease`]).
+//! jobs over while it runs ([`nyx_core::scheduler_lease`]).
 
 use std::path::{Path, PathBuf};
 
 use crate::AUTOMATIONS_ARG;
 
 /// The systemd unit's file name.
-pub const UNIT: &str = "grokhub-automations.service";
+pub const UNIT: &str = "nyx-automations.service";
 /// The launchd agent's label (and file name, with `.plist`).
-pub const LABEL: &str = "dev.grokhub.shell.automations";
+pub const LABEL: &str = "dev.nyxagent.shell.automations";
 /// The Windows logon task's name.
 pub fn task() -> &'static str {
-    grokhub_core::brand::filled("{product} automations")
+    nyx_core::brand::filled("{product} automations")
 }
 
 /// The systemd user unit that runs `exe --automations`.
@@ -34,7 +34,7 @@ pub fn systemd_unit(exe: &Path) -> String {
          \n\
          [Install]\n\
          WantedBy=default.target\n",
-        grokhub_core::brand::product_name(),
+        nyx_core::brand::product_name(),
         systemd_quoted(&exe.to_string_lossy())
     )
 }
@@ -127,7 +127,7 @@ fn service_file_in(home: &Path, xdg_config: Option<&std::ffi::OsStr>) -> Option<
 
 /// Whether the login service is set up for this user.
 pub fn installed() -> Result<bool, String> {
-    let home = grokhub_core::paths::user_home().ok_or("Couldn't find your home folder.")?;
+    let home = nyx_core::paths::user_home().ok_or("Couldn't find your home folder.")?;
     match service_file(&home) {
         Some(file) => Ok(file.is_file()),
         None => Ok(run("schtasks", &["/Query", "/TN", task()]).is_ok()),
@@ -138,7 +138,7 @@ pub fn installed() -> Result<bool, String> {
 /// was done.
 pub fn install() -> Result<String, String> {
     let exe = std::env::current_exe().map_err(|e| format!("Couldn't find this app: {e}"))?;
-    let home = grokhub_core::paths::user_home().ok_or("Couldn't find your home folder.")?;
+    let home = nyx_core::paths::user_home().ok_or("Couldn't find your home folder.")?;
     match service_file(&home) {
         Some(file) => {
             let text = if cfg!(target_os = "macos") {
@@ -183,7 +183,7 @@ pub fn install() -> Result<String, String> {
 
 /// Stops the service and removes it. Nothing set up is not an error.
 pub fn remove() -> Result<String, String> {
-    let home = grokhub_core::paths::user_home().ok_or("Couldn't find your home folder.")?;
+    let home = nyx_core::paths::user_home().ok_or("Couldn't find your home folder.")?;
     match service_file(&home) {
         Some(file) => {
             if cfg!(target_os = "macos") {
@@ -211,7 +211,7 @@ pub fn remove() -> Result<String, String> {
 fn run(program: &str, args: &[&str]) -> Result<(), String> {
     let mut cmd = std::process::Command::new(program);
     cmd.args(args);
-    grokhub_core::proc_util::hide_windows_console(&mut cmd);
+    nyx_core::proc_util::hide_windows_console(&mut cmd);
     let out = cmd
         .output()
         .map_err(|e| format!("Couldn't run {program}: {e}"))?;
@@ -230,20 +230,20 @@ mod tests {
     #[test]
     fn the_systemd_unit_runs_the_app_headless_and_restarts_it() {
         assert_eq!(
-            systemd_unit(Path::new("/home/user/Apps/My App 100%/grokhub-shell")),
+            systemd_unit(Path::new("/home/user/Apps/My App 100%/nyx-agent")),
             format!(
                 "[Unit]\n\
                  Description={} scheduled automations (no window)\n\
                  After=network-online.target\n\
                  \n\
                  [Service]\n\
-                 ExecStart=\"/home/user/Apps/My App 100%%/grokhub-shell\" --automations\n\
+                 ExecStart=\"/home/user/Apps/My App 100%%/nyx-agent\" --automations\n\
                  Restart=on-failure\n\
                  RestartSec=30\n\
                  \n\
                  [Install]\n\
                  WantedBy=default.target\n",
-                grokhub_core::brand::product_name()
+                nyx_core::brand::product_name()
             )
         );
         assert_eq!(systemd_quoted(r#"a"b\c"#), r#"a\"b\\c"#);
@@ -252,11 +252,11 @@ mod tests {
     #[test]
     fn the_launchd_agent_names_the_app_and_the_flag() {
         let plist = launchd_plist(Path::new(
-            "/Applications/A&B.app/Contents/MacOS/grokhub-shell",
+            "/Applications/A&B.app/Contents/MacOS/nyx-agent",
         ));
-        assert!(plist.contains("\t<string>dev.grokhub.shell.automations</string>\n"));
+        assert!(plist.contains("\t<string>dev.nyxagent.shell.automations</string>\n"));
         assert!(plist.contains(
-            "\t\t<string>/Applications/A&amp;B.app/Contents/MacOS/grokhub-shell</string>\n\t\t<string>--automations</string>\n"
+            "\t\t<string>/Applications/A&amp;B.app/Contents/MacOS/nyx-agent</string>\n\t\t<string>--automations</string>\n"
         ));
         assert!(plist.contains("\t<key>RunAtLoad</key>\n\t<true/>\n"));
     }
@@ -264,13 +264,13 @@ mod tests {
     #[test]
     fn the_windows_task_runs_at_logon_with_limited_rights() {
         assert_eq!(
-            schtasks_create(Path::new(r"C:\Program Files\My App\grokhub-shell.exe")),
+            schtasks_create(Path::new(r"C:\Program Files\My App\nyx-agent.exe")),
             [
                 "/Create",
                 "/TN",
-                format!("{} automations", grokhub_core::brand::product_name()).as_str(),
+                format!("{} automations", nyx_core::brand::product_name()).as_str(),
                 "/TR",
-                r#""C:\Program Files\My App\grokhub-shell.exe" --automations"#,
+                r#""C:\Program Files\My App\nyx-agent.exe" --automations"#,
                 "/SC",
                 "ONLOGON",
                 "/RL",
@@ -287,7 +287,7 @@ mod tests {
         assert_eq!(
             service_file_in(home, None),
             Some(PathBuf::from(
-                "/home/user/.config/systemd/user/grokhub-automations.service"
+                "/home/user/.config/systemd/user/nyx-automations.service"
             ))
         );
         assert_eq!(
@@ -297,7 +297,7 @@ mod tests {
         assert_eq!(
             service_file_in(home, Some(std::ffi::OsStr::new("/home/user/cfg"))),
             Some(PathBuf::from(
-                "/home/user/cfg/systemd/user/grokhub-automations.service"
+                "/home/user/cfg/systemd/user/nyx-automations.service"
             ))
         );
     }

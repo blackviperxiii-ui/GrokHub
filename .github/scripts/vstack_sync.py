@@ -7,8 +7,8 @@
 
 `newer` prints the newest vX.Y.Z tag upstream when it is newer than the pinned
 tag, and nothing otherwise. `sync` reads one tag from a vstack git repository
-(`--src`, or a fresh shallow clone), rewrites crates/grokhub-agent/assets/skills/
-from it, and regenerates CREDITS.md and crates/grokhub-agent/src/builtin_skills.rs.
+(`--src`, or a fresh shallow clone), rewrites crates/nyx-agent/assets/skills/
+from it, and regenerates CREDITS.md and crates/nyx-agent/src/builtin_skills.rs.
 The same tag always gives the same files. `check` needs no network: it fails
 when the bundle, CREDITS.md or builtin_skills.rs no longer match vstack.json.
 
@@ -28,7 +28,7 @@ import sys
 import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-AGENT = os.path.join(ROOT, "crates", "grokhub-agent")
+AGENT = os.path.join(ROOT, "crates", "nyx-agent")
 ASSETS = os.path.join(AGENT, "assets", "skills")
 MANIFEST = os.path.join(ASSETS, "vstack.json")
 CREDITS = os.path.join(ASSETS, "CREDITS.md")

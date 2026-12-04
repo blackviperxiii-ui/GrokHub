@@ -2,15 +2,15 @@
 
 ## Owns
 - Opt-in LAN discovery and read-only polling of Moonraker/Klipper and OctoPrint printers; Pulse + OS notify on finish, fail, pause, or filament runout; optional camera snapshot; pause/cancel/resume gated by the hard approval card.
-- Pure parsers and transition rules in `crates/grokhub-core/src/print_alerts.rs`; cabin I/O in `print_alerts_ui.rs`.
+- Pure parsers and transition rules in `crates/nyx-core/src/print_alerts.rs`; cabin I/O in `print_alerts_ui.rs`.
 
 ## Quick commands
-- `cargo test -p grokhub-core print_alerts --locked -- --test-threads=1`
+- `cargo test -p nyx-core print_alerts --locked -- --test-threads=1`
 
 ## Key files
-- `crates/grokhub-core/src/print_alerts.rs`: parse, `observe`, `alert_card`, control paths.
-- `crates/grokhub-core/src/pulse.rs`: alert cards land in the Pulse feed.
-- `crates/grokhub-core/src/update_feed.rs`: feed wiring that names print alerts.
+- `crates/nyx-core/src/print_alerts.rs`: parse, `observe`, `alert_card`, control paths.
+- `crates/nyx-core/src/pulse.rs`: alert cards land in the Pulse feed.
+- `crates/nyx-core/src/update_feed.rs`: feed wiring that names print alerts.
 
 ## Change recipe
 - New printer API: add a pure parse fn + fixture test, then a cabin fetch branch.
