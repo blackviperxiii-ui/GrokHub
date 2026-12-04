@@ -373,6 +373,32 @@ pub fn take_under_bar(conversation_id: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Under this many tokens a second a reply reads slower than most people
+/// read, and the picker rates the model Slow.
+pub const SLOW_TOK_S: f64 = 5.0;
+
+/// The model the slow hint was last said for, so a chat sees it once per
+/// loaded model and not under every reply.
+static SLOW_SAID: Mutex<Option<String>> = Mutex::new(None);
+
+/// The plain line for a model answering at `tok_s`.
+pub fn slow_line(tok_s: f64) -> String {
+    format!(
+        "This computer's model is answering slowly, about {tok_s:.1} tokens a second. A smaller model in Settings will feel quicker."
+    )
+}
+
+/// [`slow_line`] when `model`'s reply ran under [`SLOW_TOK_S`] and `said`
+/// doesn't already hold `model`; it then holds it.
+fn slow_hint(said: &mut Option<String>, model: &str, tok_s: Option<f64>) -> Option<String> {
+    let t = tok_s.filter(|t| *t > 0.0 && *t < SLOW_TOK_S)?;
+    if said.as_deref() == Some(model) {
+        return None;
+    }
+    *said = Some(model.to_string());
+    Some(slow_line(t))
+}
+
 pub fn take_warning(conversation_id: &str) -> Option<String> {
     WARN_LINE.lock().ok()?.remove(conversation_id)
 }
@@ -411,6 +437,13 @@ pub fn note_reply(conversation_id: &str, ask: Option<(AskOutcome, PathBuf)>) {
         conversation_id,
         chat_line_with_reason(&name, draft, l.stand_in, ask, None),
     );
+    let slow = SLOW_SAID
+        .lock()
+        .ok()
+        .and_then(|mut said| slow_hint(&mut said, &name, local_spec::reply_stats().0));
+    if let (Some(line), Ok(mut warns)) = (slow, WARN_LINE.lock()) {
+        warns.entry(conversation_id.to_string()).or_insert(line);
+    }
     if let Ok(mut kinds) = LAST_KIND.lock() {
         match super::local_task::current_kind() {
             Some(kind) => kinds.insert(conversation_id.to_string(), kind),
@@ -1030,5 +1063,21 @@ mod tests {
         note_step_here("voice-c1", false, false);
         assert!(!runs_here("voice-c1"));
         assert!(runs_here("voice-c2"));
+    }
+
+    #[test]
+    fn a_slow_reply_says_so_once_per_model() {
+        let mut said = None;
+        assert_eq!(super::slow_hint(&mut said, "Gemma 4 12B", None), None);
+        assert_eq!(super::slow_hint(&mut said, "Gemma 4 12B", Some(5.0)), None);
+        assert_eq!(super::slow_hint(&mut said, "Gemma 4 12B", Some(41.3)), None);
+        assert_eq!(said, None, "a fast reply says nothing and keeps nothing");
+        assert_eq!(
+            super::slow_hint(&mut said, "Gemma 4 12B", Some(3.2)).as_deref(),
+            Some("This computer's model is answering slowly, about 3.2 tokens a second. A smaller model in Settings will feel quicker.")
+        );
+        assert_eq!(super::slow_hint(&mut said, "Gemma 4 12B", Some(2.0)), None);
+        assert!(super::slow_hint(&mut said, "Qwen3 8B", Some(4.9)).is_some());
+        assert_eq!(said.as_deref(), Some("Qwen3 8B"));
     }
 }
