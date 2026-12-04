@@ -294,6 +294,8 @@ pub fn dispatch_for_job(
         local_ai::SELFTEST => local_ai::selftest(&args),
         mods::PREPARE => mods::run(name, &args),
         home_assistant::CALL_SERVICE => home_assistant::run(name, &args),
+        crate::repair::APPLY_TOOL => crate::repair::apply_tool_run(&args),
+        crate::repair::UNDO_TOOL => crate::repair::undo_tool_run(&args),
         "web_fetch" => web_fetch::run_with_ports(&args, ctx.workspace),
         "web_search" => web_search::run_with_ports(&args, ctx.stop),
         "image_generate" | "image_edit" | "video_generate" | "video_edit" | "video_extend" => {
@@ -451,10 +453,9 @@ fn dispatch_readonly(ctx: &ToolCtx<'_>, name: &str, args: &Value) -> ToolOutput 
         registry::LOAD_TOOL_SCHEMA => registry::run_load_tool_schema(args),
         "skill" => crate::skills::tool_run_for_session(ctx.workspace, ctx.session, args),
         "diagnose" => crate::repair::tool_run(args),
-        crate::repair::RESTORE_TOOL
-        | crate::repair::REPAIR_TOOL
-        | crate::repair::APPLY_TOOL
-        | crate::repair::UNDO_TOOL => crate::repair::stub_tool_run(args),
+        crate::repair::RESTORE_TOOL | crate::repair::REPAIR_TOOL => {
+            crate::repair::stub_tool_run(args)
+        }
         local_ai::STATUS => local_ai::status(args),
         models_check::NAME => models_check::run(args),
         session_search::NAME => session_search::run(ctx.session, args),

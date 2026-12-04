@@ -2,8 +2,8 @@
 //! runs a fixed list of read-only probes and answers in plain words.
 //! Spike-9 fixes what it found: `fix` drafts a plain-language plan per
 //! finding with every step classified by rules, `restore` takes a restore
-//! point, and `apply` hands soft steps to Grok Build one at a time, parks hard
-//! ones, never runs hard-floor ones, re-checks, and undoes.
+//! point, and `apply` hands soft steps to Grok Build one at a time; hard rails
+//! refuse (never park), hard-floor ones never run, then re-checks and undoes.
 //!
 //! Every probe goes through `harness::decide` twice: `Step::Scope` for
 //! `system_state` (nothing runs without the user's grant), then the probe's
@@ -16,6 +16,7 @@ mod apply;
 mod crash_ask;
 pub mod driver_update;
 mod drivers;
+mod elevate;
 mod fans;
 mod fix;
 mod interpret;
@@ -30,9 +31,11 @@ use serde_json::{json, Value};
 use crate::harness::{self, AccessMode, ConsentLedger, GateOutcome, Origin, Scope, Span, Step};
 
 pub use apply::{
-    gb_prompt, step_ok, Action, ApplyCtx, ApplyRun, ChecklistLine, StepMark, APPLY_TOOL,
-    CHECK_LINE, NOT_YET, REPAIR_TOOL, RESTORE_TOOL, STEP_FAILED, STEP_OK, UNATTENDED, UNDO_TOOL,
+    checklist_text, gb_prompt, get_run, run_soft, step_ok, store_run, take_run, Action, ApplyCtx,
+    ApplyRun, ChecklistLine, StepMark, APPLY_TOOL, CHECK_LINE, MAC_NOT_YET, NOT_YET, REPAIR_TOOL,
+    RESTORE_TOOL, STEP_FAILED, STEP_OK, UNATTENDED, UNDO_TOOL,
 };
+pub use elevate::{run as elevate_run, step_mark as elevate_mark, step_reply as elevate_reply};
 pub use crash_ask::{probes_for_named, program_in_ask};
 pub use drivers::{
     apt_versions, candidate_spec, driver_plan, driver_rollback_plan, driver_updated,
@@ -697,20 +700,129 @@ pub(crate) fn repair_step_schema() -> Value {
 pub(crate) fn repair_apply_schema() -> Value {
     stub_schema(
         APPLY_TOOL,
-        "Apply a diagnose fix plan by plan_id. Not yet available.",
+        "Apply a diagnose fix plan by plan_id: restore point, each step, re-check. Needs you at the computer and System state permission.",
     )
 }
 
 pub(crate) fn repair_undo_schema() -> Value {
     stub_schema(
         UNDO_TOOL,
-        "Undo a repair apply run by run_id. Not yet available.",
+        "Undo a repair apply run by run_id: put backed-up files back.",
     )
 }
 
-/// The four repair tools refuse until 3.4b lands.
+/// restore_point / repair_step stay stubs until a later slice.
 pub(crate) fn stub_tool_run(_args: &Value) -> crate::tools::ToolOutput {
     crate::tools::ToolOutput::ok(NOT_YET.to_string())
+}
+
+/// `repair_apply { plan_id }`: begin an ApplyRun, drive next_action, return
+/// checklist + result. Refuses when unattended, on Mac, or without system_state.
+pub(crate) fn apply_tool_run(args: &Value) -> crate::tools::ToolOutput {
+    if cfg!(target_os = "macos") {
+        return crate::tools::ToolOutput::ok(MAC_NOT_YET.to_string());
+    }
+    let plan_id = args
+        .get("plan_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if plan_id.is_empty() {
+        return crate::tools::ToolOutput::err("repair_apply needs a plan_id from diagnose.");
+    }
+    let attended = crate::mcp::attended();
+    if !attended {
+        return crate::tools::ToolOutput::ok((*UNATTENDED).to_string());
+    }
+    let config_dir = crate::perm::config_dir();
+    let ledger = ConsentLedger::load(&config_dir);
+    if !decide_scope(&ledger).is_allow() {
+        return crate::tools::ToolOutput::ok(SCOPE_ASK.to_string());
+    }
+    let os = Os::current();
+    let turn = harness::read_turn_context(&config_dir);
+    let session = if turn.chat_id.is_empty() {
+        "native".to_string()
+    } else {
+        turn.chat_id
+    };
+    let access = AccessMode::parse(&turn.access).unwrap_or(AccessMode::Supervised);
+    let ctx_diag = DiagnoseCtx {
+        config_dir: &config_dir,
+        session_id: &session,
+        ledger: &ledger,
+        access: AccessMode::Readonly,
+        os,
+        has_bin: &on_path,
+        runner: &run_spec,
+        subject: None,
+    };
+    let report = diagnose(&ctx_diag, &[]);
+    let plans = plans_for(&report.findings, os, &on_path);
+    let Some(plan) = plans.into_iter().find(|p| p.plan_id() == plan_id) else {
+        return crate::tools::ToolOutput::ok(format!(
+            "No fix plan with plan_id \"{plan_id}\". Run diagnose first, then use a plan_id it listed."
+        ));
+    };
+    let apply_ctx = ApplyCtx {
+        config_dir: &config_dir,
+        session_id: &session,
+        os,
+        attended,
+        access,
+        has_bin: &on_path,
+    };
+    let verify = |probe: ProbeId| {
+        diagnose(
+            &DiagnoseCtx {
+                config_dir: &config_dir,
+                session_id: &session,
+                ledger: &ledger,
+                access: AccessMode::Readonly,
+                os,
+                has_bin: &on_path,
+                runner: &run_spec,
+                subject: None,
+            },
+            &[probe],
+        )
+    };
+    match ApplyRun::drive(
+        &apply_ctx,
+        plan,
+        &elevate::run,
+        &run_soft,
+        &verify,
+    ) {
+        Ok((_run, text)) => crate::tools::ToolOutput::ok(text),
+        Err(why) => crate::tools::ToolOutput::ok(why),
+    }
+}
+
+/// `repair_undo { run_id }`: put the backed-up files back.
+pub(crate) fn undo_tool_run(args: &Value) -> crate::tools::ToolOutput {
+    if cfg!(target_os = "macos") {
+        return crate::tools::ToolOutput::ok(MAC_NOT_YET.to_string());
+    }
+    let run_id = args
+        .get("run_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if run_id.is_empty() {
+        return crate::tools::ToolOutput::err("repair_undo needs a run_id from repair_apply.");
+    }
+    if !crate::mcp::attended() {
+        return crate::tools::ToolOutput::ok((*UNATTENDED).to_string());
+    }
+    let Some(mut run) = take_run(run_id) else {
+        return crate::tools::ToolOutput::ok(format!(
+            "No apply run with run_id \"{run_id}\". Apply a plan first, then undo with the run_id it returned."
+        ));
+    };
+    let text = run.undo(crate::harness::UndoAsk::from_typing());
+    store_run(run);
+    crate::tools::ToolOutput::ok(text)
 }
 
 #[cfg(test)]

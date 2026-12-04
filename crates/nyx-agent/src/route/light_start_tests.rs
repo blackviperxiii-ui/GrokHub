@@ -452,21 +452,111 @@ fn a_good_short_or_tool_calling_reply_is_not_weak() {
     );
 }
 
+fn weak_miss(text: &str) -> Reply<'_> {
+    Reply {
+        text,
+        has_calls: false,
+        out_of_budget: false,
+    }
+}
+
+fn tool_step() -> Reply<'static> {
+    Reply {
+        text: "",
+        has_calls: true,
+        out_of_budget: false,
+    }
+}
+
 #[test]
 fn a_weak_answer_lifts_the_next_turn_once_and_only_for_a_while() {
     let _s = serial();
     let t0 = 20_000_000_000u64;
     begin_turn(t0, "weak flow opener 9913");
-    note_reply(t0 + 1_000, true);
+    note_reply(t0 + 1_000, "weak flow opener 9913", &weak_miss(""));
     let next = begin_turn(t0 + 2_000, "weak flow second 9913");
     assert!(next.weak, "the turn after a weak answer");
     assert!(!next.retry);
-    note_reply(t0 + 3_000, false);
+    note_reply(t0 + 3_000, "weak flow second 9913", &weak_miss("Paris."));
     let after = begin_turn(t0 + 4_000, "weak flow third 9913");
     assert!(!after.weak, "a good answer clears it");
-    note_reply(t0 + 5_000, true);
+    note_reply(t0 + 5_000, "weak flow third 9913", &weak_miss(""));
     let late = begin_turn(t0 + 5_000 + WEAK_WINDOW_MS + 1, "weak flow fourth 9913");
     assert!(!late.weak, "ten minutes later it no longer counts");
+}
+
+#[test]
+fn a_light_task_miss_steps_up_at_once_instead_of_waiting_for_stall() {
+    let light_coding = Start {
+        class: TaskClass::Coding,
+        tier: Tier::Light,
+        pressure: Pressure::Starved,
+        escalated: false,
+        weak: false,
+        ambiguous: false,
+        triaged: false,
+        grace_secs: 0,
+        turn: 7,
+    };
+    let refused = early_step_up(
+        light_coding,
+        &weak_miss("I'm sorry, but I can't help with that request."),
+    )
+    .expect("a refusal on a light coding turn steps up");
+    assert_eq!(refused.tier, Tier::Standard);
+    assert_eq!(refused.escalated, true);
+    assert_eq!(refused.weak, true);
+    assert_eq!(refused.class, TaskClass::Coding);
+    assert_eq!(refused.pressure, Pressure::Starved);
+    assert_eq!(refused.turn, 7);
+
+    let no_tools = early_step_up(light_coding, &weak_miss("I'll edit the file now."))
+        .expect("no tool call on a light coding turn steps up");
+    assert_eq!(
+        (no_tools.tier, no_tools.escalated, no_tools.weak),
+        (Tier::Standard, true, true)
+    );
+
+    assert_eq!(
+        early_step_up(light_coding, &tool_step()),
+        None,
+        "a tool call means the light model is working"
+    );
+
+    let casual = Start {
+        class: TaskClass::Casual,
+        ..light_coding
+    };
+    assert_eq!(
+        early_step_up(casual, &weak_miss("")),
+        None,
+        "casual talk stays light even with no tools"
+    );
+
+    let already = Start {
+        tier: Tier::Standard,
+        ..light_coding
+    };
+    assert_eq!(
+        early_step_up(already, &weak_miss("")),
+        None,
+        "only a Light start early-steps"
+    );
+
+    let _s = serial();
+    let t0 = 40_000_000_000u64;
+    begin_turn(t0, "fix the compile error in main.rs");
+    remember(light_coding);
+    note_reply(
+        t0 + 10,
+        "fix the compile error in main.rs",
+        &weak_miss("I can't do that."),
+    );
+    let stepped = continuing().expect("the turn's start is kept");
+    assert_eq!(stepped.tier, Tier::Standard);
+    assert_eq!(stepped.escalated, true);
+    assert_eq!(stepped.weak, true);
+    assert_eq!(stepped.class, TaskClass::Coding);
 }
 
 #[test]

@@ -1,0 +1,1 @@
+- Repair apply and undo: `repair_apply` drives ApplyRun (restore point, steps, re-check); elevated steps use pkexec/UAC; `repair_undo` restores the run.

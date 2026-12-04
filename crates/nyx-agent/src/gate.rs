@@ -36,8 +36,6 @@ const READONLY: &[&str] = &[
     "diagnose",
     "restore_point",
     "repair_step",
-    "repair_apply",
-    "repair_undo",
     "local_ai_status",
     "models_check",
     "session_search",
@@ -76,6 +74,9 @@ const CONTROL: &[&str] = &[
     // holds it (see `decide_with`); anywhere else it is a soft step like a
     // command.
     "run_tool_script",
+    // Apply / undo a diagnose fix plan (attended, system_state).
+    "repair_apply",
+    "repair_undo",
 ];
 const DESKTOP: &[&str] = &[
     "screenshot",

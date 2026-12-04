@@ -773,7 +773,7 @@ fn diagnose_model_text_includes_plan_id_and_steps_for_disk() {
 }
 
 #[test]
-fn repair_stub_tools_are_registered_and_return_not_yet() {
+fn repair_tools_are_registered_and_apply_undo_are_wired() {
     use crate::gate::{Gate, PermMode};
     use crate::tools::registry::{self, LegacyPromptGuard};
     use crate::tools::{dispatch, schemas_for, ToolCtx};
@@ -791,8 +791,16 @@ fn repair_stub_tools_are_registered_and_return_not_yet() {
         repair_undo_schema()["parameters"]["properties"]["run_id"]["type"],
         "string"
     );
+    assert!(
+        !repair_apply_schema()["description"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Not yet available"),
+        "{}",
+        repair_apply_schema()["description"]
+    );
 
-    let session = "repair-stub-reg";
+    let session = "repair-tools-reg";
     registry::begin_turn(session);
     let _legacy = LegacyPromptGuard::set();
     let gate = Gate {
@@ -813,7 +821,6 @@ fn repair_stub_tools_are_registered_and_return_not_yet() {
     }
     drop(_legacy);
 
-    // Deferred mode still lists them (loadable by name).
     registry::begin_turn(session);
     for name in [RESTORE_TOOL, REPAIR_TOOL, APPLY_TOOL, UNDO_TOOL] {
         let loaded = registry::run_load_tool_schema(&json!({ "name": name }));
@@ -836,9 +843,17 @@ fn repair_stub_tools_are_registered_and_return_not_yet() {
         owner: None,
         session: Some(session),
     };
-    for name in [RESTORE_TOOL, REPAIR_TOOL, APPLY_TOOL, UNDO_TOOL] {
+    // restore_point / repair_step stay stubs; apply/undo need args and refuse
+    // when nobody is at the computer (dispatch has no elicit hook).
+    for name in [RESTORE_TOOL, REPAIR_TOOL] {
         let out = dispatch(&ctx, name, "{}");
         assert!(!out.failed, "{name}: {}", out.text);
         assert_eq!(out.text, NOT_YET);
     }
+    let apply = dispatch(&ctx, APPLY_TOOL, r#"{"plan_id":"disk_usage"}"#);
+    assert!(!apply.failed, "{}", apply.text);
+    assert_eq!(apply.text, *UNATTENDED);
+    let undo = dispatch(&ctx, UNDO_TOOL, r#"{"run_id":"missing"}"#);
+    assert!(!undo.failed, "{}", undo.text);
+    assert_eq!(undo.text, *UNATTENDED);
 }
