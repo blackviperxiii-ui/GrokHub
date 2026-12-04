@@ -327,11 +327,15 @@ fn run_desktop<'a>(ctx: &ToolCtx<'a>) -> Option<&'a dyn DesktopOps> {
     ctx.desktop.filter(|_| allowed())
 }
 
-/// Normal Chat's shell is for the user's own PC: a coding or repo command is
-/// turned back, and a command never starts inside a repository.
-fn run_shell(ctx: &ToolCtx<'_>, args: &Value) -> ToolOutput {
+/// Normal Chat's shell and monitor are for the user's own PC: a coding or
+/// repo command is turned back, and a command never starts inside a repository.
+pub(super) fn with_pc_scope(
+    ctx: &ToolCtx<'_>,
+    args: &Value,
+    run: impl FnOnce(&ToolCtx<'_>, &Value) -> ToolOutput,
+) -> ToolOutput {
     if !ctx.session.is_some_and(crate::code_guard::is_chat_only) {
-        return run_shell_in(ctx, args);
+        return run(ctx, args);
     }
     let typed = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
     if let Some(why) = pc_scope::refusal(typed) {
@@ -342,7 +346,7 @@ fn run_shell(ctx: &ToolCtx<'_>, args: &Value) -> ToolOutput {
         nyx_core::paths::ensure_chat_workspace("", cfg!(windows), home.as_deref(), None)
     });
     if dir == ctx.workspace {
-        return run_shell_in(ctx, args);
+        return run(ctx, args);
     }
     let chat_ctx = ToolCtx {
         workspace: &dir,
@@ -352,7 +356,13 @@ fn run_shell(ctx: &ToolCtx<'_>, args: &Value) -> ToolOutput {
         owner: ctx.owner,
         session: ctx.session,
     };
-    run_shell_in(&chat_ctx, args)
+    run(&chat_ctx, args)
+}
+
+/// Normal Chat's shell is for the user's own PC: a coding or repo command is
+/// turned back, and a command never starts inside a repository.
+fn run_shell(ctx: &ToolCtx<'_>, args: &Value) -> ToolOutput {
+    with_pc_scope(ctx, args, run_shell_in)
 }
 
 fn run_shell_in(ctx: &ToolCtx<'_>, args: &Value) -> ToolOutput {

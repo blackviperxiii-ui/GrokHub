@@ -53,17 +53,9 @@ fn coding_word(command: &str, depth: u8) -> Option<String> {
             return Some(program);
         }
         if depth < 2 && WRAPPERS.contains(&program.as_str()) {
-            let script = args
-                .iter()
-                .position(|w| {
-                    matches!(
-                        w.to_ascii_lowercase().as_str(),
-                        "-command" | "-c" | "/c" | "/k"
-                    )
-                })
-                .and_then(|i| args.get(i + 1..))
-                .map(|rest| rest.join(" "));
-            if let Some(word) = script.and_then(|s| coding_word(&s, depth + 1)) {
+            if let Some(word) =
+                wrapper_script(&program, &args).and_then(|s| coding_word(&s, depth + 1))
+            {
                 return Some(word);
             }
         }
@@ -71,12 +63,65 @@ fn coding_word(command: &str, depth: u8) -> Option<String> {
     None
 }
 
+fn wrapper_script(program: &str, args: &[String]) -> Option<String> {
+    if let Some(i) = args.iter().position(|w| {
+        matches!(
+            w.to_ascii_lowercase().as_str(),
+            "-command" | "-c" | "/c" | "/k"
+        )
+    }) {
+        return args.get(i + 1..).map(|rest| rest.join(" "));
+    }
+    if !matches!(program, "powershell" | "pwsh") {
+        return None;
+    }
+    // PowerShell defaults to -Command for the first positional argument after flags.
+    let mut i = 0;
+    while let Some(arg) = args.get(i) {
+        let lower = arg.to_ascii_lowercase();
+        if matches!(lower.as_str(), "-file" | "-f") {
+            return None;
+        }
+        if matches!(
+            lower.as_str(),
+            "-executionpolicy"
+                | "-ep"
+                | "-ex"
+                | "-windowstyle"
+                | "-w"
+                | "-inputformat"
+                | "-if"
+                | "-outputformat"
+                | "-of"
+                | "-psconsolefile"
+                | "-settingsfile"
+                | "-configurationname"
+                | "-workingdirectory"
+                | "-wd"
+                | "-version"
+        ) {
+            i += 2;
+            continue;
+        }
+        if lower.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    args.get(i..)
+        .filter(|rest| !rest.is_empty())
+        .map(|rest| rest.join(" "))
+}
+
 /// Paths in the raw text, read with `\` as a folder separator: a `.git`
 /// folder, a repo marker file, or a coding program's `.exe` by path. The
 /// word splitter treats `\` as an escape, so Windows paths need this pass.
 fn raw_scan(command: &str) -> Option<String> {
     let text = command.replace('\\', "/").to_ascii_lowercase();
-    for token in text.split(|c: char| c.is_whitespace() || c == '"' || c == '\'') {
+    for token in text
+        .split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ';' | ')' | '(' | '|' | ','))
+    {
         if token.split('/').any(|part| part == ".git") {
             return Some(".git".into());
         }
@@ -126,6 +171,8 @@ mod tests {
             "winget list raycast",
             "Get-AppxPackage *raycast* | Remove-AppxPackage",
             "powershell -NoProfile -Command \"winget uninstall Raycast\"",
+            "powershell -NoProfile \"winget list\"",
+            "powershell -NoProfile -File install-app.ps1",
             "brew uninstall --cask raycast",
             "brew install --cask firefox",
             "sudo apt remove -y raycast",
@@ -150,11 +197,21 @@ mod tests {
             "sudo git pull",
             "FOO=1 make all",
             "bash -c 'cargo build'",
+            "bash.exe -c \"git status\"",
+            "\"C:/Program Files/Git/bin/bash.exe\" -c \"cargo check\"",
             "powershell -Command \"git log\"",
+            "powershell \"git status\"",
+            "powershell -NoProfile \"git status\"",
+            "powershell -ExecutionPolicy Bypass \"npm install\"",
+            "pwsh -NoProfile \"cargo test\"",
             "pwsh -c \"cargo check\"",
             "cat .git/config",
             "type C:\\work\\repo\\.git\\HEAD",
             "cat AGENTS.md",
+            "cat Cargo.toml; echo done",
+            "(cat package.json)",
+            "cat AGENTS.md|head",
+            "echo x,tsconfig.json,y",
             "python3 build.py",
             "C:\\Program Files\\Git\\cmd\\git.exe status",
         ] {

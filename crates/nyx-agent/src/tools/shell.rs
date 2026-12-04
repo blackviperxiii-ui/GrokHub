@@ -221,7 +221,12 @@ fn open_scripts(command: &str, depth: u8, out: &mut Vec<SimpleCommand>) {
             .position(|w| !is_assignment(w))
             .filter(|_| depth < 3)
             .filter(|&i| {
-                let program = cmd.words[i].rsplit('/').next().unwrap_or("");
+                let leaf = cmd.words[i]
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let program = leaf.strip_suffix(".exe").unwrap_or(&leaf);
                 SHELLS.contains(&program) && cmd.words.get(i + 1).is_some_and(|f| is_c_flag(f))
             })
             .and_then(|i| cmd.words.get(i + 2));
@@ -1625,6 +1630,14 @@ mod tests {
                 "{typed}: {why}"
             );
         }
+        assert_eq!(
+            super::program_heads("bash.exe -c \"git status\""),
+            vec![("git".to_string(), vec!["status".to_string()])]
+        );
+        assert_eq!(
+            super::program_heads(r#"C:/Git/bin/BASH.EXE -c "cargo test""#),
+            vec![("cargo".to_string(), vec!["test".to_string()])]
+        );
         // A real program whose name only contains a tool's name still runs.
         for real in [
             "./web_search.sh best ssd",
