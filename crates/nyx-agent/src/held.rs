@@ -17,8 +17,10 @@ const MAX_CHATS: usize = 64;
 const MAX_VALUES: usize = 32;
 
 /// Chats with held values, least recently held first.
-fn chats() -> &'static Mutex<Vec<(String, Vec<String>)>> {
-    static MAP: OnceLock<Mutex<Vec<(String, Vec<String>)>>> = OnceLock::new();
+type Held = Vec<(String, Vec<String>)>;
+
+fn chats() -> &'static Mutex<Held> {
+    static MAP: OnceLock<Mutex<Held>> = OnceLock::new();
     MAP.get_or_init(|| Mutex::new(Vec::new()))
 }
 
