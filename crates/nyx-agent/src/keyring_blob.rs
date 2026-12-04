@@ -545,7 +545,9 @@ mod tests {
             Some("console-new")
         );
         delete_with_migration(&new, &legacy, "shell-console-key").unwrap();
-        assert!(get_with_migration(&new, &legacy, "shell-console-key").unwrap().is_none());
+        assert!(get_with_migration(&new, &legacy, "shell-console-key")
+            .unwrap()
+            .is_none());
         assert!(get(&legacy, "shell-console-key").unwrap().is_none());
     }
 }

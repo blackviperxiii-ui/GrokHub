@@ -1316,13 +1316,10 @@ mod tests {
             listed,
             guard: guard_path(&board),
         }));
-        let seen = nyx_core::board_watch::tick(
-            &watch,
-            &registry,
-            nyx_core::now_ms(),
-            7,
-            &mut |_| panic!("started a card another watcher holds"),
-        );
+        let seen =
+            nyx_core::board_watch::tick(&watch, &registry, nyx_core::now_ms(), 7, &mut |_| {
+                panic!("started a card another watcher holds")
+            });
         assert_eq!(seen.errors, vec!["Obsidian board is busy.".to_string()]);
         let text = fs::read_to_string(&board).unwrap();
         assert_eq!(cards_in(&text, "In Progress"), won);

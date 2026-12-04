@@ -12,9 +12,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use nyx_core::{
-    host_name_blocked, ip_blocked, public_only_resolve as core_public_only_resolve,
-};
+use nyx_core::{host_name_blocked, ip_blocked, public_only_resolve as core_public_only_resolve};
 
 use super::html_md;
 use super::ToolOutput;

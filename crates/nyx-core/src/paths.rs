@@ -139,7 +139,10 @@ pub fn migrate_startup_dirs_in(
     let old_cfg = legacy_default_config_dir_in(windows, appdata.clone(), home.clone());
     let new_cfg = default_config_dir_in(windows, appdata, home.clone());
     let config = migrate_dir_with_backup(&old_cfg, &new_cfg).unwrap_or_else(|err| {
-        eprintln!("startup config migration skipped ({}): {err}", old_cfg.display());
+        eprintln!(
+            "startup config migration skipped ({}): {err}",
+            old_cfg.display()
+        );
         DirMigration::NothingToMigrate
     });
     // Work and models directories can hold large repos and multi-GB model weights,
@@ -233,7 +236,13 @@ fn default_config_dir_in(
     appdata: Option<std::ffi::OsString>,
     home: Option<PathBuf>,
 ) -> PathBuf {
-    default_config_dir_for(crate::brand::INTERNAL_ID, ".nyxagent", windows, appdata, home)
+    default_config_dir_for(
+        crate::brand::INTERNAL_ID,
+        ".nyxagent",
+        windows,
+        appdata,
+        home,
+    )
 }
 
 fn legacy_default_config_dir_in(
@@ -443,11 +452,7 @@ mod tests {
             PathBuf::from(".nyxagent")
         );
         assert_eq!(
-            legacy_default_config_dir_in(
-                false,
-                None,
-                Some(PathBuf::from("/home/user"))
-            ),
+            legacy_default_config_dir_in(false, None, Some(PathBuf::from("/home/user"))),
             PathBuf::from("/home/user").join(".config").join("GrokHub")
         );
         assert_eq!(
@@ -662,7 +667,11 @@ mod tests {
         assert_eq!(report.work, DirMigration::Moved);
         assert_eq!(report.models, DirMigration::Moved);
         assert!(!old_cfg.exists());
-        assert!(home.join(".config").join("GrokHub.pre-nyx-backup").join("settings.json").is_file());
+        assert!(home
+            .join(".config")
+            .join("GrokHub.pre-nyx-backup")
+            .join("settings.json")
+            .is_file());
         assert_eq!(
             std::fs::read_to_string(new_cfg.join("settings.json")).unwrap(),
             r#"{"theme":"ops"}"#
@@ -706,18 +715,21 @@ mod tests {
             false,
         );
         assert_eq!(both.config, DirMigration::KeptExistingNew);
-        assert_eq!(std::fs::read_to_string(old_win_cfg.join("a.txt")).unwrap(), "old");
-        assert_eq!(std::fs::read_to_string(new_win_cfg.join("b.txt")).unwrap(), "new");
+        assert_eq!(
+            std::fs::read_to_string(old_win_cfg.join("a.txt")).unwrap(),
+            "old"
+        );
+        assert_eq!(
+            std::fs::read_to_string(new_win_cfg.join("b.txt")).unwrap(),
+            "new"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn migrate_startup_dirs_in_skips_all_folders_when_env_config_override_is_set() {
-        let root = std::env::temp_dir().join(format!(
-            "gh-startup-override-{}",
-            std::process::id()
-        ));
+        let root = std::env::temp_dir().join(format!("gh-startup-override-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let home = root.join("home");
         let old_cfg = home.join(".config").join("GrokHub");

@@ -218,7 +218,13 @@ fn a_drafter_fits_beside_a_moe_with_experts_in_ram() {
     );
     assert!(pair.fit);
     assert_eq!(
-        (pair.ngl, pair.all_layers, pair.n_cpu_moe, pair.fallback_offload, pair.ctx),
+        (
+            pair.ngl,
+            pair.all_layers,
+            pair.n_cpu_moe,
+            pair.fallback_offload,
+            pair.ctx
+        ),
         (31, 31, None, Some((31, Some(24))), 16_384)
     );
     assert_eq!(fits(&card, &moe, &pair, GovState::Normal, &e2b), Some(true));

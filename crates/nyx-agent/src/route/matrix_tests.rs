@@ -7,9 +7,7 @@ use std::sync::Arc;
 
 use serde_json::{json, Value};
 
-use nyx_core::model_registry::profile::{
-    write_profile, EffortTiming, ModelProfile, ProbeResult,
-};
+use nyx_core::model_registry::profile::{write_profile, EffortTiming, ModelProfile, ProbeResult};
 use nyx_core::model_registry::store::save_registry;
 use nyx_core::model_registry::{Credential, Listing, ModelMeta, Registry, SourceKind};
 

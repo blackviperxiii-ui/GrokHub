@@ -1679,11 +1679,7 @@ pub fn route_record(
 pub fn start_effort(class: &str) -> Option<String> {
     let row = class_row(class)?;
     let e = EFFORT_LADDER[Band::of(row, 0).start];
-    Some(
-        nyx_core::parse_reasoning_effort(e)
-            .unwrap_or(e)
-            .to_string(),
-    )
+    Some(nyx_core::parse_reasoning_effort(e).unwrap_or(e).to_string())
 }
 
 /// The passive-health line for one call, or `None` when it says nothing about the model.

@@ -211,10 +211,7 @@ fn folder_facts(config_dir: &Path, facts: &mut Vec<String>) {
         }
         if let Some(rec) = nyx_core::model_download::installed(&dir) {
             facts.push(format!("Last finished download there: {}.", rec.file));
-        } else if dir
-            .join(nyx_core::model_download::INSTALLED_FILE)
-            .is_file()
-        {
+        } else if dir.join(nyx_core::model_download::INSTALLED_FILE).is_file() {
             facts.push(
                 "The download record there names a file that's gone or a different size.".into(),
             );

@@ -367,8 +367,7 @@ pub struct Scale {
 
 /// The governor's reasons that mean another app wants the GPU.
 pub fn gaming_reason(reason: &str) -> bool {
-    nyx_core::local_governor::game_reason(reason)
-        || reason == "another app is keeping the GPU busy"
+    nyx_core::local_governor::game_reason(reason) || reason == "another app is keeping the GPU busy"
 }
 
 /// [`Scale`] from the governor's level and reason and the live room.

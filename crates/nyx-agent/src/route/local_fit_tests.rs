@@ -30,8 +30,7 @@ fn chat_id() -> String {
 /// The real chat prompt: the composed system and every tool a chat offers.
 fn real_request(history: Vec<InputItem>) -> ResponsesRequest {
     let ws = crate::harness::test_dir("local-fit");
-    let voice =
-        nyx_core::personality::builtin(nyx_core::personality::DEFAULT_ID).prompt_block();
+    let voice = nyx_core::personality::builtin(nyx_core::personality::DEFAULT_ID).prompt_block();
     let system = crate::system_prompt_parts(
         &nyx_core::cabin_rules::cabin_static_rules(false),
         &voice,

@@ -2598,11 +2598,7 @@ mod pc_health_tests {
     #[test]
     fn home_buttons_and_chips_never_sort_as_small_talk() {
         let mut asks: Vec<&str> = nyx_core::home::BUTTON_ASKS.to_vec();
-        asks.extend(
-            nyx_core::chips::SEED_CHIPS
-                .iter()
-                .map(|(_, label)| *label),
-        );
+        asks.extend(nyx_core::chips::SEED_CHIPS.iter().map(|(_, label)| *label));
         for ask in asks {
             let b = sort(ask);
             assert_eq!(b.by, "rules", "{ask}: {b:?}");

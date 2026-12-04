@@ -64,8 +64,7 @@ fn two_chat_turns_keep_one_server() {
     clear_paths_cache();
     let paths = resolve_paths(&dir).expect("the test engine and model");
     let _on = crate::route::local::ForceOn::with(None);
-    let _need =
-        super::super::local_scale::NeedGuard::set(super::super::local_scale::Need::Normal);
+    let _need = super::super::local_scale::NeedGuard::set(super::super::local_scale::Need::Normal);
     let mut planted = idle_child_sidecar(600, unix_secs());
     planted.model = paths.model.clone();
     planted.binary = paths.binary.clone();
@@ -544,9 +543,8 @@ fn an_ask_waits_for_background_work_then_stops_waiting_at_the_deadline() {
     let _one = SLOT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
     stop_global();
     let helper = {
-        let _bg = super::super::local_scale::NeedGuard::set(
-            super::super::local_scale::Need::Background,
-        );
+        let _bg =
+            super::super::local_scale::NeedGuard::set(super::super::local_scale::Need::Background);
         busy()
     };
     let began = Instant::now();
@@ -1543,8 +1541,7 @@ fn fake_server_health_and_chat_contract() {
         "wrong",
         Duration::from_secs(1)
     ));
-    let rt =
-        super::super::local_http::HttpLocalRuntime::new(fake.base_url(), fake.token.clone());
+    let rt = super::super::local_http::HttpLocalRuntime::new(fake.base_url(), fake.token.clone());
     let v = rt
         .classify("hello", &["routine", "sensitive"])
         .expect("classify");
@@ -1759,8 +1756,7 @@ fn an_added_model_file_loads_when_it_is_the_only_one_or_scores_best() {
     // An old Settings pick is no longer read.
     std::fs::write(
         dir.join("local_ai.json"),
-        serde_json::json!({ "localModel": { "selected": own.display().to_string() } })
-            .to_string(),
+        serde_json::json!({ "localModel": { "selected": own.display().to_string() } }).to_string(),
     )
     .unwrap();
     assert_ne!(resolve_model_file(&dir), Some(own.clone()));
@@ -1864,8 +1860,7 @@ fn running(pid: u32) -> bool {
         .args(["-o", "stat=", "-p", &pid.to_string()])
         .output()
         .is_ok_and(|out| {
-            out.status.success()
-                && !String::from_utf8_lossy(&out.stdout).trim().starts_with('Z')
+            out.status.success() && !String::from_utf8_lossy(&out.stdout).trim().starts_with('Z')
         })
 }
 
@@ -1944,10 +1939,7 @@ fn a_game_cuts_a_running_gpu_turn_at_once_and_says_why() {
     *global_slot().lock().unwrap() = Some(idle_child_sidecar(600, unix_secs()));
     let pid = global_pid().unwrap();
     let turn = busy();
-    local_gov::apply(
-        nyx_core::local_governor::Level::Unload,
-        "a game is running",
-    );
+    local_gov::apply(nyx_core::local_governor::Level::Unload, "a game is running");
     let began = Instant::now();
     tick_governor();
     assert_eq!(global_pid(), None, "cut with a request still in flight");
@@ -1973,10 +1965,7 @@ fn a_game_cuts_a_cpu_only_turn_too_and_posts_a_notice() {
     *global_slot().lock().unwrap() = Some(side);
     let pid = global_pid().unwrap();
     let turn = busy();
-    local_gov::apply(
-        nyx_core::local_governor::Level::Unload,
-        "a game is running",
-    );
+    local_gov::apply(nyx_core::local_governor::Level::Unload, "a game is running");
     tick_governor();
     assert_eq!(global_pid(), None, "the CPU server went too");
     assert!(!running(pid));
@@ -2353,8 +2342,7 @@ fn spawn_refuses_and_quarantines_hostile_non_catalog_gguf() {
     let model = dir.join("evil-non-catalog.gguf");
     std::fs::write(&model, &gguf).unwrap();
 
-    let err =
-        spawn_llama(&bin, &model, "127.0.0.1", 8080, "tok", None, false, false).unwrap_err();
+    let err = spawn_llama(&bin, &model, "127.0.0.1", 8080, "tok", None, false, false).unwrap_err();
     assert_eq!(err, "Blocked: 8 bytes sit after the last tensor.");
     assert!(!model.exists());
     assert!(dir.join("quarantine/evil-non-catalog.gguf").exists());
@@ -2374,10 +2362,8 @@ fn auto_switch_too_slow_activates_smaller_downloaded_model_only_when_enabled() {
     let models = dir.join("models");
     std::fs::create_dir_all(&models).unwrap();
 
-    let big =
-        nyx_core::local_setup::model_by_id("gemma-4-12b-it-abliterated-q4_k").expect("12b");
-    let small =
-        nyx_core::local_setup::model_by_id("gemma-4-e4b-it-abliterated-q4_k").expect("e4b");
+    let big = nyx_core::local_setup::model_by_id("gemma-4-12b-it-abliterated-q4_k").expect("12b");
+    let small = nyx_core::local_setup::model_by_id("gemma-4-e4b-it-abliterated-q4_k").expect("e4b");
     let big_path = nyx_core::model_download::final_path(&models, big);
     let small_path = nyx_core::model_download::final_path(&models, small);
     std::fs::write(&big_path, b"big").unwrap();

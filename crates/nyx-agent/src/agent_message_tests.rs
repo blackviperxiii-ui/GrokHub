@@ -242,9 +242,7 @@ fn an_agent_follows_the_playbook_that_fits_its_message_among_those_it_lists() {
 /// both priced so Auto may send them.
 fn two_models(config: &Path) {
     use nyx_core::model_registry::store::save_registry;
-    use nyx_core::model_registry::{
-        Credential, Listing, ModelMeta, Prices, Registry, SourceKind,
-    };
+    use nyx_core::model_registry::{Credential, Listing, ModelMeta, Prices, Registry, SourceKind};
     let meta = |id: &str| ModelMeta {
         id: id.into(),
         tool_calling: Some(true),

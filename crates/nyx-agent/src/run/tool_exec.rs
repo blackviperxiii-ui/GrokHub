@@ -14,7 +14,9 @@ use super::events::{
 };
 use super::job_tools::turn_tool_set;
 use super::prepare::{turn_is_chat_only, SkillTurnTracker};
-use super::repeats::{escalate_on_stall, failed_check_ran, note_repeat, repeat_key, Repeats, REPEAT_LIMIT};
+use super::repeats::{
+    escalate_on_stall, failed_check_ran, note_repeat, repeat_key, Repeats, REPEAT_LIMIT,
+};
 use super::{
     LoopEvent, LoopIn, StopReason, GREETING_NO_AUTOMATION, IMAGE_NOT_ASKED, REQUEST_DONE,
     SEARCH_EMPTY_STOP,
@@ -316,16 +318,14 @@ pub(super) fn execute_tool_batch(
             did_for_nonstop = did;
             note_repeat(&mut state.repeats, input.workspace, call, &output, did);
             state.stall.note(did, &output);
-            if let Some(step) = state
-                .stall_tracker
-                .note_call(&call.name, &call.arguments, did, &output)
+            if let Some(step) =
+                state
+                    .stall_tracker
+                    .note_call(&call.name, &call.arguments, did, &output)
             {
-                if let crate::stall::RecoveryStep::Blocked(msg) = escalate_on_stall(
-                    &mut state.stall_tracker,
-                    step,
-                    input,
-                    &mut state.step_model,
-                ) {
+                if let crate::stall::RecoveryStep::Blocked(msg) =
+                    escalate_on_stall(&mut state.stall_tracker, step, input, &mut state.step_model)
+                {
                     stall_blocked = Some(msg);
                 }
             }
@@ -413,12 +413,9 @@ pub(super) fn execute_tool_batch(
         if let Some(trip) = nonstop_trip {
             if state.stall_tracker.rung() == rung_before_call {
                 let step = state.stall_tracker.note_external(&trip.cause());
-                if let crate::stall::RecoveryStep::Blocked(msg) = escalate_on_stall(
-                    &mut state.stall_tracker,
-                    step,
-                    input,
-                    &mut state.step_model,
-                ) {
+                if let crate::stall::RecoveryStep::Blocked(msg) =
+                    escalate_on_stall(&mut state.stall_tracker, step, input, &mut state.step_model)
+                {
                     stall_blocked = Some(msg);
                 }
             }
@@ -520,13 +517,14 @@ fn check_pre_gate_policy(
     history: &mut Vec<InputItem>,
     on_event: &mut dyn FnMut(LoopEvent),
 ) -> Option<PreGateOutcome> {
-    let refuse_call = |msg: &str, history: &mut Vec<InputItem>, on_event: &mut dyn FnMut(LoopEvent)| {
-        let output = ToolOutput::err(msg);
-        let id = tool_id(call);
-        emit_tool(on_event, &id, call, "in_progress", &call.arguments, None);
-        emit_tool(on_event, &id, call, "failed", &output.text, None);
-        push_refusal(history, input.conversation_id, call, output);
-    };
+    let refuse_call =
+        |msg: &str, history: &mut Vec<InputItem>, on_event: &mut dyn FnMut(LoopEvent)| {
+            let output = ToolOutput::err(msg);
+            let id = tool_id(call);
+            emit_tool(on_event, &id, call, "in_progress", &call.arguments, None);
+            emit_tool(on_event, &id, call, "failed", &output.text, None);
+            push_refusal(history, input.conversation_id, call, output);
+        };
 
     if image_produced_in_turn && is_image_tool(&call.name) {
         refuse_call(REQUEST_DONE, history, on_event);

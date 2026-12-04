@@ -855,9 +855,7 @@ fn noted(
 }
 
 /// Every request is sent with `any_status`, so a 4xx/5xx comes back as an answer.
-fn reply(
-    r: Result<nyx_core::http::Response, nyx_core::http::Error>,
-) -> Result<HttpReply, String> {
+fn reply(r: Result<nyx_core::http::Response, nyx_core::http::Error>) -> Result<HttpReply, String> {
     let resp = noted(r)?;
     let status = resp.status();
     let headers = resp.headers();
@@ -1771,8 +1769,7 @@ impl AnthropicStream {
 /// An `error` event on the stream, as the client's own error classes:
 /// the HTTP layer never saw these, the stream itself carried them.
 fn anthropic_stream_error(e: &Value) -> ClientError {
-    let message =
-        nyx_core::redact_secrets(e["message"].as_str().unwrap_or("the stream failed"));
+    let message = nyx_core::redact_secrets(e["message"].as_str().unwrap_or("the stream failed"));
     match e["type"].as_str().unwrap_or("") {
         "overloaded_error" => ClientError::Server {
             status: 529,
@@ -2201,8 +2198,7 @@ pub fn policy_refusal(status: u16, message: &str) -> bool {
 }
 
 /// OpenRouter's own free router, a model id like any other.
-pub const OPENROUTER_FREE_ROUTER: &str =
-    nyx_core::model_registry::discover::OPENROUTER_FREE_ROUTER;
+pub const OPENROUTER_FREE_ROUTER: &str = nyx_core::model_registry::discover::OPENROUTER_FREE_ROUTER;
 
 /// A free tier on OpenRouter: a `:free` variant or its free router. Takes the
 /// wire model (`google/x:free`) or the registry id (`openrouter/google/x:free`).

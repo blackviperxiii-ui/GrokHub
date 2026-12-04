@@ -664,8 +664,7 @@ fn autoconfig_beside(
     let (computed_ngl, computed_n_cpu_moe) = offload(meta, gpu_left, ctx, kv, seqs);
     let fit = gpu_mb > 0
         && o.ngl.is_none()
-        && (beside.catalog.is_some_and(|m| m.fit)
-            || (meta.is_moe() && meta.file_mb > gpu_mb));
+        && (beside.catalog.is_some_and(|m| m.fit) || (meta.is_moe() && meta.file_mb > gpu_mb));
     let (ngl, n_cpu_moe, fallback_offload, placement) = if fit {
         let p = if computed_n_cpu_moe.is_some() || computed_ngl < all_layers {
             Placement::Split

@@ -22,8 +22,8 @@ use crate::{CancelToken, InputItem, ModelClient, Usage};
 
 #[allow(unused_imports)]
 pub(crate) use events::{emit_panel, emit_tool, emit_tool_with_app};
-pub(crate) use job_tools::{bind_narrower_tool_set, has_job_tool_set};
 pub use job_tools::{bind_job_tool_set, clear_job_tool_set, JobToolSetGuard};
+pub(crate) use job_tools::{bind_narrower_tool_set, has_job_tool_set};
 #[allow(unused_imports)]
 pub(crate) use tool_exec::{push_output, push_refusal};
 
@@ -450,7 +450,8 @@ impl TurnState {
             pushback,
             drive,
             evidence: 0,
-            after_empty: input.depth == 0 && crate::voice_session::after_empty(input.conversation_id),
+            after_empty: input.depth == 0
+                && crate::voice_session::after_empty(input.conversation_id),
             credit_noted: false,
             unbacked_noted: false,
             announced_noted: false,

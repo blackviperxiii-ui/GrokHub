@@ -865,7 +865,8 @@ OtherAddonDB = nil
         assert_eq!(saved.events.first().map(|e| e.kind.as_str()), Some("level"));
 
         // Merging NyxAgent.lua + legacy Loadout.lua keeps newest record without duplicating.
-        let merge_root = std::env::temp_dir().join(format!("loadout-saved-merge-{}", std::process::id()));
+        let merge_root =
+            std::env::temp_dir().join(format!("loadout-saved-merge-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&merge_root);
         let sv = merge_root.join("WTF/Account/ACC1/SavedVariables");
         std::fs::create_dir_all(&sv).unwrap();

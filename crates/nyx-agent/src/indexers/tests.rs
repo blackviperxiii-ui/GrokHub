@@ -325,10 +325,7 @@ fn a_folder_grant_writes_one_games_summary_and_reads_no_file() {
     assert_eq!(fx.nodes(), 1);
     let node = &store.nodes_from(nyx_core::amr::FILES_ROLLUP_SOURCE)[0];
     assert_eq!(node.profile.evidence, 2);
-    assert_eq!(
-        node.profile.category,
-        Some(nyx_core::amr::Category::Games)
-    );
+    assert_eq!(node.profile.category, Some(nyx_core::amr::Category::Games));
     assert_eq!(node.confidence, 0.95, "0.9 plus one evidence step");
 }
 
@@ -550,10 +547,7 @@ fn a_history_grant_writes_topic_summaries_and_no_site() {
         let out = sched.tick(&fx.env(now, false, &power));
         assert_eq!(ran(&out), counts, "{out:?}");
         assert_eq!(fx.nodes(), 3);
-        assert_eq!(
-            summaries(&fx, nyx_core::amr::HISTORY_ROLLUP_SOURCE),
-            want
-        );
+        assert_eq!(summaries(&fx, nyx_core::amr::HISTORY_ROLLUP_SOURCE), want);
     }
     assert_eq!(
         ScopeIndex::load(&fx.cfg)

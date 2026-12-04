@@ -1966,10 +1966,8 @@ mod tests {
         let resume = "Resuming workboard card w-1 \"Fix the tray icon\" after a restart, from its checkpoint.\n\
              Goal: Fix the blurry tray icon\nNext: Patch the DPI scaling\nRefs: src/tray.rs\n\
              Pick up at Next and do not redo done steps.";
-        let turn = nyx_core::skill::apply_skill_follow(
-            "Thanks, where is my save folder?",
-            Some(resume),
-        );
+        let turn =
+            nyx_core::skill::apply_skill_follow("Thanks, where is my save folder?", Some(resume));
         assert_eq!(own_words(&turn), "Thanks, where is my save folder?");
         let skill = nyx_core::skill::SkillMd {
             name: "tidy".into(),

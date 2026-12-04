@@ -6,9 +6,7 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use nyx_core::model_registry::cost_class::CostClass;
-use nyx_core::model_registry::profile::{
-    write_profile, EffortTiming, ModelProfile, ProbeResult,
-};
+use nyx_core::model_registry::profile::{write_profile, EffortTiming, ModelProfile, ProbeResult};
 use nyx_core::model_registry::store::save_registry;
 use nyx_core::model_registry::{
     CallStatus, Credential, Listing, ModelMeta, ModelState, Observation, Prices, Registry,
@@ -922,13 +920,12 @@ fn only_five_old_tables_are_kept() {
         t.built_at = i as u64;
         save_table(&dir, &mut t, "test").unwrap();
     }
-    let olds: Vec<String> =
-        std::fs::read_dir(nyx_core::model_registry::store::models_dir(&dir))
-            .unwrap()
-            .flatten()
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|n| n.starts_with("routing_table.v"))
-            .collect();
+    let olds: Vec<String> = std::fs::read_dir(nyx_core::model_registry::store::models_dir(&dir))
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("routing_table.v"))
+        .collect();
     assert_eq!(olds.len(), 5, "{olds:?}");
     assert!(
         olds.contains(&"routing_table.v8.json".to_string())

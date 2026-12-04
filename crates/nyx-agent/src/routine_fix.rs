@@ -204,8 +204,7 @@ pub fn proposal(config_dir: &Path, r: &Routine) -> Option<Proposal> {
         let passed = match fixes.checked.get(&k) {
             Some(passed) => *passed,
             None => {
-                let passed =
-                    replay_gate(config_dir, r, &fix, &patched, nyx_core::now_ms()).is_ok();
+                let passed = replay_gate(config_dir, r, &fix, &patched, nyx_core::now_ms()).is_ok();
                 fixes.checked.insert(k, passed);
                 let _ = store(config_dir, &fixes);
                 passed

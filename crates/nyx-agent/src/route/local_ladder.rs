@@ -356,11 +356,19 @@ mod tests {
             Some(CODE_STANDARD)
         );
         assert_eq!(
-            pick_for_tier(LocalSurface::Chat, LocalTier::Light, &[CODE_LIGHT, CODE_STANDARD]),
+            pick_for_tier(
+                LocalSurface::Chat,
+                LocalTier::Light,
+                &[CODE_LIGHT, CODE_STANDARD]
+            ),
             None
         );
         assert_eq!(
-            pick_for_tier(LocalSurface::Code, LocalTier::Light, &[CHAT_LIGHT, CHAT_STANDARD]),
+            pick_for_tier(
+                LocalSurface::Code,
+                LocalTier::Light,
+                &[CHAT_LIGHT, CHAT_STANDARD]
+            ),
             None
         );
     }
@@ -378,8 +386,15 @@ mod tests {
         // Turn 1: casual prompt -> Light non-coding local model.
         let inp1 = base_input("chat:default", false, "hi there", 0.2, gate.clone());
         let r1 = Router::choose(&inp1, &reg, &profiles, &table, 10);
-        assert_eq!((r1.provider.as_str(), r1.model.as_str()), ("local", CHAT_LIGHT));
-        assert!(r1.rule_ids.contains(&"local:ladder:light".into()), "{:?}", r1.rule_ids);
+        assert_eq!(
+            (r1.provider.as_str(), r1.model.as_str()),
+            ("local", CHAT_LIGHT)
+        );
+        assert!(
+            r1.rule_ids.contains(&"local:ladder:light".into()),
+            "{:?}",
+            r1.rule_ids
+        );
 
         // Turn 2: harder reasoning prompt -> hot-swap up to Standard non-coding local model.
         let mut inp2 = base_input(
@@ -391,7 +406,10 @@ mod tests {
         );
         inp2.steer = ladder::Steer::Harder;
         let r2 = Router::choose(&inp2, &reg, &profiles, &table, 20);
-        assert_eq!((r2.provider.as_str(), r2.model.as_str()), ("local", CHAT_STANDARD));
+        assert_eq!(
+            (r2.provider.as_str(), r2.model.as_str()),
+            ("local", CHAT_STANDARD)
+        );
         assert!(
             r2.rule_ids.contains(&"local:ladder:standard".into()),
             "{:?}",
@@ -401,8 +419,15 @@ mod tests {
         // Turn 3: simple follow-up -> hot-swap back down to Light non-coding local model.
         let inp3 = base_input("chat:default", false, "thanks!", 0.1, gate.clone());
         let r3 = Router::choose(&inp3, &reg, &profiles, &table, 30);
-        assert_eq!((r3.provider.as_str(), r3.model.as_str()), ("local", CHAT_LIGHT));
-        assert!(r3.rule_ids.contains(&"local:ladder:light".into()), "{:?}", r3.rule_ids);
+        assert_eq!(
+            (r3.provider.as_str(), r3.model.as_str()),
+            ("local", CHAT_LIGHT)
+        );
+        assert!(
+            r3.rule_ids.contains(&"local:ladder:light".into()),
+            "{:?}",
+            r3.rule_ids
+        );
 
         // When ONLY coding local models are installed (and none is currently loaded),
         // Chat must NEVER pick a coding model in local-only mode.
@@ -411,7 +436,10 @@ mod tests {
         let r4 = Router::choose(&inp4, &coding_only_reg, &profiles, &table, 40);
         assert_ne!(r4.model.as_str(), CODE_LIGHT);
         assert_ne!(r4.model.as_str(), CODE_STANDARD);
-        assert!(r4.no_route, "chat with only coding local models should not load one: {r4:?}");
+        assert!(
+            r4.no_route,
+            "chat with only coding local models should not load one: {r4:?}"
+        );
     }
 
     #[test]
@@ -425,10 +453,23 @@ mod tests {
         gate.offline_switch = true;
 
         // Light coding turn.
-        let inp1 = base_input("code:edit-small", true, "rename foo to bar", 0.2, gate.clone());
+        let inp1 = base_input(
+            "code:edit-small",
+            true,
+            "rename foo to bar",
+            0.2,
+            gate.clone(),
+        );
         let r1 = Router::choose(&inp1, &reg, &profiles, &table, 10);
-        assert_eq!((r1.provider.as_str(), r1.model.as_str()), ("local", CODE_LIGHT));
-        assert!(r1.rule_ids.contains(&"local:ladder:light".into()), "{:?}", r1.rule_ids);
+        assert_eq!(
+            (r1.provider.as_str(), r1.model.as_str()),
+            ("local", CODE_LIGHT)
+        );
+        assert!(
+            r1.rule_ids.contains(&"local:ladder:light".into()),
+            "{:?}",
+            r1.rule_ids
+        );
 
         // Hard coding turn escalates to Standard coding model.
         let mut inp2 = base_input(
@@ -440,7 +481,10 @@ mod tests {
         );
         inp2.steer = ladder::Steer::Harder;
         let r2 = Router::choose(&inp2, &reg, &profiles, &table, 20);
-        assert_eq!((r2.provider.as_str(), r2.model.as_str()), ("local", CODE_STANDARD));
+        assert_eq!(
+            (r2.provider.as_str(), r2.model.as_str()),
+            ("local", CODE_STANDARD)
+        );
         assert!(
             r2.rule_ids.contains(&"local:ladder:standard".into()),
             "{:?}",
@@ -450,8 +494,15 @@ mod tests {
         // Calm follow-up drops back to Light coding model.
         let inp3 = base_input("code:edit-small", true, "fix typo in comment", 0.15, gate);
         let r3 = Router::choose(&inp3, &reg, &profiles, &table, 30);
-        assert_eq!((r3.provider.as_str(), r3.model.as_str()), ("local", CODE_LIGHT));
-        assert!(r3.rule_ids.contains(&"local:ladder:light".into()), "{:?}", r3.rule_ids);
+        assert_eq!(
+            (r3.provider.as_str(), r3.model.as_str()),
+            ("local", CODE_LIGHT)
+        );
+        assert!(
+            r3.rule_ids.contains(&"local:ladder:light".into()),
+            "{:?}",
+            r3.rule_ids
+        );
     }
 
     #[test]
@@ -467,7 +518,10 @@ mod tests {
         chat_local_only.local.offline_switch = true;
         chat_local_only.loaded_local_model = Some(CODE_LIGHT);
         let r = Router::choose(&chat_local_only, &reg, &profiles, &table, 10);
-        assert_eq!((r.provider.as_str(), r.model.as_str()), ("local", CODE_LIGHT));
+        assert_eq!(
+            (r.provider.as_str(), r.model.as_str()),
+            ("local", CODE_LIGHT)
+        );
         assert!(
             r.rule_ids.contains(&"local:reuse_loaded".into()),
             "{:?}",
@@ -494,7 +548,10 @@ mod tests {
         code_mismatch.local.offline_switch = false;
         code_mismatch.loaded_local_model = Some(CHAT_STANDARD);
         let r = Router::choose(&code_mismatch, &reg, &profiles, &table, 30);
-        assert_eq!((r.provider.as_str(), r.model.as_str()), ("xai", CLOUD_MODEL));
+        assert_eq!(
+            (r.provider.as_str(), r.model.as_str()),
+            ("xai", CLOUD_MODEL)
+        );
         assert!(
             r.rule_ids.contains(&"local:loaded_mismatch_online".into()),
             "{:?}",
@@ -508,7 +565,10 @@ mod tests {
         chat_mismatch.local_warm = true;
         chat_mismatch.loaded_local_model = Some(CODE_STANDARD);
         let r = Router::choose(&chat_mismatch, &reg, &profiles, &table, 40);
-        assert_eq!((r.provider.as_str(), r.model.as_str()), ("xai", CLOUD_MODEL));
+        assert_eq!(
+            (r.provider.as_str(), r.model.as_str()),
+            ("xai", CLOUD_MODEL)
+        );
         assert!(
             r.rule_ids.contains(&"local:loaded_mismatch_online".into()),
             "{:?}",

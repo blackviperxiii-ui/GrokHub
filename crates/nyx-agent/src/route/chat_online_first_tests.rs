@@ -6,9 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
 
-use nyx_core::model_registry::profile::{
-    write_profile, EffortTiming, ModelProfile, ProbeResult,
-};
+use nyx_core::model_registry::profile::{write_profile, EffortTiming, ModelProfile, ProbeResult};
 use nyx_core::model_registry::quota::{OpenRouterQuota, OpenRouterState, QuotaLedger};
 use nyx_core::model_registry::store::{save_quota, save_registry};
 use nyx_core::model_registry::{Credential, Listing, ModelMeta, Prices, Registry, SourceKind};

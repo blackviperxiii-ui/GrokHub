@@ -325,9 +325,7 @@ fn main() {
             if let Some(why) = &report.stopped {
                 eprintln!("[{effort}] stopped early: {why}");
             }
-            arms.push(nyx_agent::EffortArmMetrics::from_report(
-                effort, &report,
-            ));
+            arms.push(nyx_agent::EffortArmMetrics::from_report(effort, &report));
         }
         let sweep = nyx_agent::EffortSweepReport {
             model: opts.model.clone(),
@@ -358,11 +356,8 @@ fn main() {
         skill_opts.call_timeout = opts.call_timeout;
         skill_opts.retry = opts.retry;
         skill_opts.deadline = opts.deadline;
-        let report = nyx_agent::run_skill_ablation_with(
-            client,
-            &skill_opts,
-            budget,
-            &mut |so_far, last| {
+        let report =
+            nyx_agent::run_skill_ablation_with(client, &skill_opts, budget, &mut |so_far, last| {
                 eprintln!(
                     "try {}: {} [{}] {}",
                     so_far.attempts.len(),
@@ -375,8 +370,7 @@ fn main() {
                     let _ = nyx_agent::write_live_atomic(md, body.as_bytes());
                     let _ = nyx_agent::write_skill_ablation_results(so_far, md);
                 }
-            },
-        );
+            });
         if let Some(why) = &report.stopped {
             eprintln!("stopped early: {why}");
         }
@@ -484,10 +478,8 @@ fn keychain_backend() -> nyx_agent::keyring_blob::OsBackend {
 
 impl nyx_core::OAuthAccountStore for ReadOnlyKeychain {
     fn load_account(&self, account: &str) -> Result<Option<nyx_core::ImagineTokens>, String> {
-        Ok(
-            nyx_agent::keyring_blob::get(&keychain_backend(), account)?
-                .and_then(|raw| serde_json::from_str(&raw).ok()),
-        )
+        Ok(nyx_agent::keyring_blob::get(&keychain_backend(), account)?
+            .and_then(|raw| serde_json::from_str(&raw).ok()))
     }
 
     fn save_account(&self, _: &str, _: &nyx_core::ImagineTokens) -> Result<(), String> {

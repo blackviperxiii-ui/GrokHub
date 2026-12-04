@@ -353,9 +353,7 @@ mod tests {
         let mut st = (header.len() as u64).to_le_bytes().to_vec();
         st.extend_from_slice(header.as_bytes());
         st.extend_from_slice(&data);
-        std::sync::Arc::new(
-            nyx_core::static_embed::StaticModel::from_parts(&vocab, &st).unwrap(),
-        )
+        std::sync::Arc::new(nyx_core::static_embed::StaticModel::from_parts(&vocab, &st).unwrap())
     }
 
     /// With an embedding model (HX-12), recall finds the five paraphrases by
@@ -412,11 +410,10 @@ mod tests {
             confidence: 0.9,
             revive: false,
         };
-        let old = nyx_core::amr::remember_line(&store, &fact("graphics card is a GTX 1080"), 1)
-            .unwrap();
+        let old =
+            nyx_core::amr::remember_line(&store, &fact("graphics card is a GTX 1080"), 1).unwrap();
         let new =
-            nyx_core::amr::remember_line(&store, &fact("graphics card is an RTX 4080"), 2)
-                .unwrap();
+            nyx_core::amr::remember_line(&store, &fact("graphics card is an RTX 4080"), 2).unwrap();
         store
             .link(new.id(), old.id(), nyx_core::amr::EdgeRel::Supersedes)
             .unwrap();
@@ -441,11 +438,9 @@ mod tests {
     #[ignore = "needs the 30 MB model on disk (GROKHUB_EMBED_DIR)"]
     fn real_embedding_model_recall_set() {
         let dir = std::env::var_os("GROKHUB_EMBED_DIR").expect("GROKHUB_EMBED_DIR");
-        let model = nyx_core::static_embed::StaticModel::load(
-            &crate::memory_embed::MODEL,
-            Path::new(&dir),
-        )
-        .unwrap();
+        let model =
+            nyx_core::static_embed::StaticModel::load(&crate::memory_embed::MODEL, Path::new(&dir))
+                .unwrap();
         crate::memory_embed::set_test_model(Some(std::sync::Arc::new(model)));
         let results = run();
         let negative = run_negative();

@@ -11,9 +11,7 @@ use std::path::{Path, PathBuf};
 
 use nyx_core::model_registry::cost_class::{probe_class, CostClass};
 use nyx_core::model_registry::probe::{Onboarding, ProbeLogLine};
-use nyx_core::model_registry::profile::{
-    read_profile, write_profile, ModelProfile, ProbeResult,
-};
+use nyx_core::model_registry::profile::{read_profile, write_profile, ModelProfile, ProbeResult};
 use nyx_core::model_registry::store::{
     append_line, load_registry, onboarding_path, probe_log_path, read_json, save_registry,
     take_observations, write_json,
@@ -147,8 +145,8 @@ fn onboard(
     }
     // A failed probe is retried after a day (a `changed` event retries it sooner).
     for (id, p) in nyx_core::model_registry::profile::read_profiles(config_dir) {
-        let due = now_ms.saturating_sub(p.built_at)
-            >= nyx_core::model_registry::probe::PROBE_RETRY_MS;
+        let due =
+            now_ms.saturating_sub(p.built_at) >= nyx_core::model_registry::probe::PROBE_RETRY_MS;
         if p.probe.status == "failed"
             && due
             && reg.get(&id).is_some_and(|r| r.state.routable())

@@ -610,7 +610,10 @@ fn list_window(list: &[String], run_index: u64) -> impl Iterator<Item = &String>
     let (start, take) = if len <= LIST_PER_RUN {
         (0, len)
     } else {
-        ((run_index as usize).wrapping_mul(LIST_PER_RUN) % len, LIST_PER_RUN)
+        (
+            (run_index as usize).wrapping_mul(LIST_PER_RUN) % len,
+            LIST_PER_RUN,
+        )
     };
     (0..take).map(move |i| &list[(start + i) % len])
 }

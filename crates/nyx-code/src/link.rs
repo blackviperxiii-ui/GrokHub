@@ -300,9 +300,7 @@ fn clone_dest(work_root: &Path, name: &str, url: &str) -> Dest {
             return Dest::Reuse(cand);
         }
     }
-    Dest::Clone(
-        free.unwrap_or_else(|| work_root.join(format!("{name}-{}", nyx_core::now_ms()))),
-    )
+    Dest::Clone(free.unwrap_or_else(|| work_root.join(format!("{name}-{}", nyx_core::now_ms()))))
 }
 
 /// Query names whose value is a credential (`?access_token=…`).

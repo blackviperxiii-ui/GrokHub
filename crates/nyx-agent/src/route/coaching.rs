@@ -74,10 +74,8 @@ pub fn coaching_brief(
         nodes
             .iter()
             .filter(|n| {
-                let habits = nyx_core::learn::habit::extract_context_habits(
-                    std::slice::from_ref(n),
-                    now_ms,
-                );
+                let habits =
+                    nyx_core::learn::habit::extract_context_habits(std::slice::from_ref(n), now_ms);
                 !habits.is_empty() && habits.iter().all(|h| e.beliefs().allows_context_habit(h))
             })
             .cloned()

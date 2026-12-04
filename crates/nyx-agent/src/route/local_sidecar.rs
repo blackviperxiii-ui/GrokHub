@@ -506,11 +506,8 @@ fn base_args_for(
     if let Some(row) = catalog
         && let Some(file) = row.template_file
     {
-        let path = nyx_core::local_setup::resolve_vetted_template(
-            file,
-            row.template_sha256,
-            config_dir,
-        )?;
+        let path =
+            nyx_core::local_setup::resolve_vetted_template(file, row.template_sha256, config_dir)?;
         args.push("--chat-template-file".into());
         args.push(path.display().to_string());
     }
@@ -550,8 +547,7 @@ fn verify_model_before_launch(model: &Path) -> Result<(), String> {
         && model.is_file()
         && let Err(why) = nyx_core::gguf_scan::scan_file(model)
     {
-        let root =
-            nyx_core::model_registry::store::models_dir(&nyx_core::paths::config_dir());
+        let root = nyx_core::model_registry::store::models_dir(&nyx_core::paths::config_dir());
         let qroot = if model.starts_with(&root) {
             root.as_path()
         } else {
@@ -1371,9 +1367,7 @@ pub fn runtime(config_dir: &Path) -> Runtime {
 }
 
 fn user_models_dir_in(home: &Path) -> PathBuf {
-    let new_dir = home
-        .join(nyx_core::brand::INTERNAL_ID)
-        .join("models");
+    let new_dir = home.join(nyx_core::brand::INTERNAL_ID).join("models");
     let legacy_dir = home
         .join(nyx_core::brand::LEGACY_INTERNAL_ID)
         .join("models");
@@ -3553,7 +3547,10 @@ pub fn tick_keep_warm(config_dir: &Path, needed: bool) {
 /// What the reload beside a game does: start [`CO_RUN_PICK`] on the CPU when
 /// nothing runs, keep what runs otherwise.
 fn co_run_plan(running: bool) -> Plan {
-    let pick = CO_RUN_PICK.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let pick = CO_RUN_PICK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     match pick {
         Some(model) if !running => Plan::Load {
             model,

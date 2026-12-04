@@ -43,7 +43,6 @@ pub mod local_autoconfig;
 pub mod local_bench;
 pub mod local_doctor;
 pub mod local_effort;
-pub mod local_ladder;
 pub mod local_fit;
 pub mod local_flags;
 pub mod local_game_reload;
@@ -54,6 +53,7 @@ pub mod local_health;
 pub mod local_http;
 pub mod local_image;
 pub mod local_kv;
+pub mod local_ladder;
 pub mod local_live;
 pub mod local_perf;
 pub mod local_pin;
@@ -1134,18 +1134,16 @@ impl Router {
             .iter()
             .copied()
             .filter(|id| {
-                reg.get(id).is_some_and(|r| {
-                    r.route() == nyx_core::model_registry::Route::OpenRouterFree
-                })
+                reg.get(id)
+                    .is_some_and(|r| r.route() == nyx_core::model_registry::Route::OpenRouterFree)
             })
             .collect();
         let openrouter_paid: Vec<&str> = openrouter_all
             .iter()
             .copied()
             .filter(|id| {
-                reg.get(id).is_some_and(|r| {
-                    r.route() == nyx_core::model_registry::Route::OpenRouterPaid
-                })
+                reg.get(id)
+                    .is_some_and(|r| r.route() == nyx_core::model_registry::Route::OpenRouterPaid)
             })
             .collect();
         let non_openrouter: Vec<&str> = cloud_ids
@@ -1694,8 +1692,7 @@ impl Router {
         let ids: Vec<&str> = if for_picture
             && ids.iter().any(|id| {
                 !local::is_local_model(reg, id) && local_vision::reads_pictures(reg, profiles, id)
-            })
-        {
+            }) {
             rules.push(local_vision::NO_VISION_RULE.into());
             ids.into_iter()
                 .filter(|id| {
@@ -1972,28 +1969,28 @@ impl Router {
             && (local::eligible(&code_local_gate, input.class, input.ctx_tokens)
                 || input.class.trim().starts_with("code:")
                 || input.class.trim() == "debug");
-        let coding_local_candidates: Vec<&str> = if surface == local_ladder::LocalSurface::Code
-            && has_named_local_models
-        {
-            reg.models
-                .keys()
-                .map(String::as_str)
-                .filter(|id| {
-                    code_class_elig
-                        && !input.user_bench.matches_model(id)
-                        && local::is_local_model(reg, id)
-                        && local_ladder::fits_surface(local_ladder::LocalSurface::Code, id)
-                        && policy::fits(reg, profiles, id, code_local_fit, &input.spend, now_ms)
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let coding_local_candidates: Vec<&str> =
+            if surface == local_ladder::LocalSurface::Code && has_named_local_models {
+                reg.models
+                    .keys()
+                    .map(String::as_str)
+                    .filter(|id| {
+                        code_class_elig
+                            && !input.user_bench.matches_model(id)
+                            && local::is_local_model(reg, id)
+                            && local_ladder::fits_surface(local_ladder::LocalSurface::Code, id)
+                            && policy::fits(reg, profiles, id, code_local_fit, &input.spend, now_ms)
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
         let pick_surface_local = |rules: &mut Vec<String>| -> Option<&str> {
             if is_background || !has_named_local_models {
                 return match surface {
-                    local_ladder::LocalSurface::Code if !is_background => code_local_id
-                        .or_else(|| ids.iter().find(|id| local::is_local(id)).copied()),
+                    local_ladder::LocalSurface::Code if !is_background => {
+                        code_local_id.or_else(|| ids.iter().find(|id| local::is_local(id)).copied())
+                    }
                     _ => ids
                         .iter()
                         .find(|id| local::is_local(id))
@@ -2467,10 +2464,9 @@ impl Router {
             let cloud_down = !cloud_can_answer(reg, profiles, fit.grok_build, &input.spend, now_ms);
             let cloud_benched = !input.user_bench.is_empty()
                 && cloud_ids.is_empty()
-                && reg
-                    .models
-                    .keys()
-                    .any(|id| !local::is_local_model(reg, id) && input.user_bench.matches_model(id));
+                && reg.models.keys().any(|id| {
+                    !local::is_local_model(reg, id) && input.user_bench.matches_model(id)
+                });
             let chat_blocked_by_code = input.chat_online_first
                 && input.code_holds_local
                 && !(local_ladder::parallel_local_allowed() && input.chat_local_fits_beside_code);
@@ -3589,8 +3585,7 @@ mod tests {
         assert_eq!(route.span_id, rec.span_ref());
         assert_eq!(route.reason, "balanced · Low: an independent check.");
         let health =
-            std::fs::read_to_string(nyx_core::model_registry::store::health_path(&dir))
-                .unwrap();
+            std::fs::read_to_string(nyx_core::model_registry::store::health_path(&dir)).unwrap();
         assert_eq!(health.lines().count(), 14);
         let _ = std::fs::remove_dir_all(dir);
     }

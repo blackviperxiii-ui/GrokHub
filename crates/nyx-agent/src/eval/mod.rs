@@ -1162,8 +1162,7 @@ fn imagine_native() -> (&'static str, u32) {
 /// Build the Imagine generation body. `api` is not called.
 pub fn build_imagine_request(api: &dyn ImagineApi) -> Result<Value, String> {
     let _ = api;
-    let expect =
-        nyx_core::imagine_generation_body(IMAGINE_PROMPT, "", 1, "1k", "1:1", "", "url");
+    let expect = nyx_core::imagine_generation_body(IMAGINE_PROMPT, "", 1, "1k", "1:1", "", "url");
     let body = crate::tools::dry_imagine_body(&imagine_args())?;
     if body != expect {
         return Err("imagine body did not match the media builder".into());

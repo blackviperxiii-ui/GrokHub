@@ -321,7 +321,10 @@ pub fn parse_vulkan_devices(output: &str) -> Vec<(String, String)> {
 }
 
 fn norm_tokens(s: &str) -> Vec<String> {
-    let cleaned = s.to_ascii_lowercase().replace("(tm)", " ").replace("(r)", " ");
+    let cleaned = s
+        .to_ascii_lowercase()
+        .replace("(tm)", " ")
+        .replace("(r)", " ");
     let name_part = cleaned.split('(').next().unwrap_or(&cleaned);
     name_part
         .split(|c: char| !c.is_ascii_alphanumeric())

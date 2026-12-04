@@ -22,16 +22,8 @@ const DIRECT: &[&str] = &["XaiClient::", "api.x.ai"];
 
 /// Files allowed to reach xAI directly: path, count, and why.
 const ALLOWED: &[(&str, usize, &str)] = &[
-    (
-        "crates/nyx-agent/examples/live_eval.rs",
-        2,
-        "dev eval tool",
-    ),
-    (
-        "crates/nyx-agent/src/client.rs",
-        4,
-        "the xAI chat adapter",
-    ),
+    ("crates/nyx-agent/examples/live_eval.rs", 2, "dev eval tool"),
+    ("crates/nyx-agent/src/client.rs", 4, "the xAI chat adapter"),
     (
         "crates/nyx-agent/src/harness/egress_coverage.rs",
         9,

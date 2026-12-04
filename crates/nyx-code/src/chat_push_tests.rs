@@ -19,8 +19,7 @@ fn hard(command: &str) -> Option<nyx_agent::harness::HardClass> {
     )
 }
 
-const SHIP: Option<nyx_agent::harness::HardClass> =
-    Some(nyx_agent::harness::HardClass::Ship);
+const SHIP: Option<nyx_agent::harness::HardClass> = Some(nyx_agent::harness::HardClass::Ship);
 
 fn not_own(verb: &str) -> String {
     format!(

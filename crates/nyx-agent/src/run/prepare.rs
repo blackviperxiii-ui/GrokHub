@@ -361,7 +361,9 @@ pub(super) fn prepare_turn_context(
     match crate::hooks::on_user_prompt(input.conversation_id, input.workspace, user_text) {
         crate::hooks::PromptHook::Block { reason } => {
             history.pop();
-            return Err(StopReason::Error(format!("Prompt blocked by hook: {reason}")));
+            return Err(StopReason::Error(format!(
+                "Prompt blocked by hook: {reason}"
+            )));
         }
         crate::hooks::PromptHook::Continue { context } if !context.is_empty() => {
             if let Some(InputItem::Message { content, .. }) = history.last_mut() {
@@ -454,11 +456,15 @@ pub(super) fn build_step_request(
     // action or the Brief is a task. A missing Brief keeps today's list.
     let chat_only = turn_is_chat_only(input.conversation_id, user_text);
     let turn_brief = crate::checkpoint::turn_brief(input.conversation_id);
-    let model_now = state.step_model.as_deref().unwrap_or(input.model).to_string();
+    let model_now = state
+        .step_model
+        .as_deref()
+        .unwrap_or(input.model)
+        .to_string();
     // Order 27: local coding turns get the lean code-tool set (and lean
     // prompt). Hangout chat-only still wins with an empty list.
-    let lean_coding = !chat_only
-        && tools::coding::wants(input.conversation_id, &model_now, turn_brief.as_ref());
+    let lean_coding =
+        !chat_only && tools::coding::wants(input.conversation_id, &model_now, turn_brief.as_ref());
     if chat_only {
         crate::prompt::apply_no_tool_prompt(&mut wire);
     } else if lean_coding {

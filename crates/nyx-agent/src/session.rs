@@ -1298,8 +1298,7 @@ fn remap_post_compaction_metadata(records: &mut Vec<Record>, id_map: &HashMap<St
                 Record::Item(InputItem::Message { role, content }) if role == "user" => {
                     for part in content.iter_mut() {
                         if let ContentPart::InputText(txt) = part {
-                            let (maybe_reply, tail) =
-                                nyx_core::chat_meta::parse_reply_context(txt);
+                            let (maybe_reply, tail) = nyx_core::chat_meta::parse_reply_context(txt);
                             if let Some(mut reply) = maybe_reply {
                                 if let Some(next_target) = id_map.get(&reply.id) {
                                     if next_target != &reply.id {

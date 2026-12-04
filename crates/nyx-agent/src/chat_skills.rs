@@ -303,17 +303,27 @@ mod tests {
 
     #[test]
     fn small_local_skills_wait_for_the_user() {
-        assert!(body("explain-clearly").unwrap().contains("Then wait for the user"));
+        assert!(body("explain-clearly")
+            .unwrap()
+            .contains("Then wait for the user"));
         assert!(body("brainstorm").unwrap().contains("Stop and ask"));
-        assert!(body("write-and-edit").unwrap().contains("at most three short bullets"));
+        assert!(body("write-and-edit")
+            .unwrap()
+            .contains("at most three short bullets"));
         for (name, line) in [
             ("study-buddy", "Stop and wait for the answer."),
             ("quiz-and-flashcards", "Stop and wait for the answer."),
             ("trivia-night", "Stop and wait for the answer."),
             ("scene-partner", "stop and wait."),
-            ("twenty-questions-and-word-games", "then stop and wait for the reply."),
+            (
+                "twenty-questions-and-word-games",
+                "then stop and wait for the reply.",
+            ),
             ("story-partner", "about 100 to 150 words, then stop"),
-            ("outline-anything", "Stop and ask what to move, cut, or expand."),
+            (
+                "outline-anything",
+                "Stop and ask what to move, cut, or expand.",
+            ),
             ("writing-coach", "Stop and wait."),
         ] {
             assert!(body(name).unwrap().contains(line), "{name}");
@@ -322,10 +332,18 @@ mod tests {
 
     #[test]
     fn care_skills_keep_their_safety_lines() {
-        assert!(body("workout-planner").unwrap().contains("check with a clinician first"));
-        assert!(body("money-literacy").unwrap().contains("education, not financial, tax, or legal advice"));
-        assert!(body("journal-and-reflect").unwrap().contains("local emergency or crisis services"));
-        assert!(body("roast-and-banter").unwrap().contains("never at body, health, family, race, religion, gender"));
+        assert!(body("workout-planner")
+            .unwrap()
+            .contains("check with a clinician first"));
+        assert!(body("money-literacy")
+            .unwrap()
+            .contains("education, not financial, tax, or legal advice"));
+        assert!(body("journal-and-reflect")
+            .unwrap()
+            .contains("local emergency or crisis services"));
+        assert!(body("roast-and-banter")
+            .unwrap()
+            .contains("never at body, health, family, race, religion, gender"));
         assert!(body("story-partner").unwrap().contains("involving minors"));
     }
 

@@ -5534,7 +5534,8 @@ mod tests {
             )
         );
         // A long path keeps its file name.
-        let long = "crates/nyx-agent/assets/skills/chrome-extensions/references/extensions/api-calling.md";
+        let long =
+            "crates/nyx-agent/assets/skills/chrome-extensions/references/extensions/api-calling.md";
         let mut deep = crate::run::Kept::default();
         deep.modified_paths.push(long.into());
         deep.fresh

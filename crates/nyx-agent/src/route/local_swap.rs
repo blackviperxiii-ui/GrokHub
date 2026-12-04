@@ -1211,10 +1211,7 @@ fn best_uncensored(n: &Now<'_>) -> Option<PathBuf> {
 /// An 18+ turn has an uncensored chat model to run on: the pick is one, or
 /// one is on disk.
 pub fn uncensored_ready(home: &Path, on_disk: &[(&'static LocalModel, PathBuf)]) -> bool {
-    uncensored(home)
-        || on_disk
-            .iter()
-            .any(|(m, p)| m.uncensored() && p.is_file())
+    uncensored(home) || on_disk.iter().any(|(m, p)| m.uncensored() && p.is_file())
 }
 
 pub(crate) fn catalog_for(file: &Path) -> Option<&'static LocalModel> {

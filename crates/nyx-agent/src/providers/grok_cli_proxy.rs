@@ -401,8 +401,7 @@ pub(crate) mod tests {
     }
 
     fn temp_config() -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("grokhub-proxy-test-{}", nyx_core::now_ms()));
+        let dir = std::env::temp_dir().join(format!("grokhub-proxy-test-{}", nyx_core::now_ms()));
         let _ = std::fs::create_dir_all(&dir);
         dir
     }

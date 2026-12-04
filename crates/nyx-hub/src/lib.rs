@@ -301,14 +301,8 @@ mod tests {
             parse_args(&args(&["nyx-hub", "routine", "undo", "x"])),
             Launch::RoutineManage
         );
-        assert_eq!(
-            parse_args(&args(&["nyx-hub", "routine"])),
-            Launch::Serve
-        );
-        assert_eq!(
-            parse_args(&args(&["nyx-hub", "node", "run"])),
-            Launch::Node
-        );
+        assert_eq!(parse_args(&args(&["nyx-hub", "routine"])), Launch::Serve);
+        assert_eq!(parse_args(&args(&["nyx-hub", "node", "run"])), Launch::Node);
         // Allow seals its grant with the keyring key, so the CLI needs the
         // keyring like a routine run does.
         assert!(parse_args(&args(&["nyx-hub", "routine", "allow", "x"])).uses_os_stores());
@@ -337,10 +331,7 @@ mod tests {
             parse_args(&args(&["nyx-hub", "--mcp-desktop"])),
             Launch::McpDesktop
         );
-        assert_eq!(
-            parse_args(&args(&["nyx-hub", "--mcp-cua"])),
-            Launch::McpCua
-        );
+        assert_eq!(parse_args(&args(&["nyx-hub", "--mcp-cua"])), Launch::McpCua);
         assert_eq!(
             parse_args(&args(&["nyx-hub", "--mcp-bridge"])),
             Launch::McpBridge
@@ -353,14 +344,8 @@ mod tests {
             parse_args(&args(&["nyx-hub", "--doctor", "--fix"])),
             Launch::Doctor { fix: true }
         );
-        assert_eq!(
-            parse_args(&args(&["nyx-hub", "--oauth"])),
-            Launch::OAuth
-        );
-        assert_eq!(
-            parse_args(&args(&["nyx-hub", "--update"])),
-            Launch::Update
-        );
+        assert_eq!(parse_args(&args(&["nyx-hub", "--oauth"])), Launch::OAuth);
+        assert_eq!(parse_args(&args(&["nyx-hub", "--update"])), Launch::Update);
         assert_eq!(
             parse_args(&args(&["nyx-hub", "--help", "--doctor"])),
             Launch::Help

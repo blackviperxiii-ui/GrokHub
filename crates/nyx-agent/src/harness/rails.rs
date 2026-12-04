@@ -399,10 +399,8 @@ fn money(subject: Subject<'_>) -> Option<Result<(), String>> {
             let Some(cents) = payment_cents(name, arguments) else {
                 return Some(Err(NO_TOOL_AMOUNT.into()));
             };
-            let spent = spend_log::spent_within_day(
-                &nyx_core::paths::config_dir(),
-                nyx_core::now_ms(),
-            );
+            let spent =
+                spend_log::spent_within_day(&nyx_core::paths::config_dir(), nyx_core::now_ms());
             Some(cents.and_then(|cents| within_caps(cents, spent)))
         }
         Subject::Shell { .. } | Subject::Desk { .. } => Some(Err(NO_TOOL_AMOUNT.into())),
@@ -452,11 +450,7 @@ fn dollars(cents: u64) -> String {
 /// has run without failing.
 pub fn note_spend(name: &str, arguments: &str) {
     if let Some(Ok(cents)) = payment_cents(name, arguments) {
-        let _ = spend_log::record(
-            &nyx_core::paths::config_dir(),
-            nyx_core::now_ms(),
-            cents,
-        );
+        let _ = spend_log::record(&nyx_core::paths::config_dir(), nyx_core::now_ms(), cents);
     }
 }
 
