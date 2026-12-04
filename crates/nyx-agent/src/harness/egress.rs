@@ -420,7 +420,10 @@ const BLOCKED_CONNECTOR_SERVICES: &[(&str, &str)] = &[
     ("oast.online", "a security-testing callback service"),
     ("oast.fun", "a security-testing callback service"),
     ("oast.me", "a security-testing callback service"),
-    ("burpcollaborator.net", "a security-testing callback service"),
+    (
+        "burpcollaborator.net",
+        "a security-testing callback service",
+    ),
     ("canarytokens.com", "a tripwire service"),
     ("nip.io", "a name that points at any address"),
     ("sslip.io", "a name that points at any address"),
@@ -949,7 +952,10 @@ mod tests {
             ("", Some("it has no host name")),
             ("10.0.0.5", Some("it is a raw address, not a service name")),
             ("[::1]", Some("it is a raw address, not a service name")),
-            ("intranet", Some("it is a bare name, not a public service name")),
+            (
+                "intranet",
+                Some("it is a bare name, not a public service name"),
+            ),
             (
                 "files.corp",
                 Some("it is a name that only resolves inside a network"),

@@ -229,16 +229,7 @@ fn elicit_result(answer: ElicitAnswer) -> Value {
 }
 
 fn ask(server: &str, id: &Value, params: &Value) -> ElicitAnswer {
-    let attended = HOOK.with(|slot| {
-        let ptr = slot.get();
-        if ptr.is_null() {
-            false
-        } else {
-            // SAFETY: the frame lives on this thread's stack for the whole `with_elicit` body.
-            unsafe { (*ptr).attended }
-        }
-    });
-    if !attended {
+    if !attended() {
         return ElicitAnswer::Decline;
     }
     let view = view_for(server, id, params);

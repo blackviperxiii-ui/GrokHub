@@ -522,7 +522,11 @@ fn verify_after_add(name: &str, label: &str, signed_in: bool) -> String {
             connected = crate::mcp::reload(Some(name)).map(|_| ());
             match &connected {
                 Err(after) if wrong_path(after) => {
-                    let _ = set_url(name, from.as_deref().unwrap_or_default(), "put the connection url back");
+                    let _ = set_url(
+                        name,
+                        from.as_deref().unwrap_or_default(),
+                        "put the connection url back",
+                    );
                     break;
                 }
                 _ => fixes.push(format!("the server answers at {url}")),
@@ -865,7 +869,11 @@ mod tests {
         let log = crate::harness::read_egress(&root);
         assert_eq!(log.len(), 1);
         assert_eq!(
-            (log[0].dest.as_str(), log[0].basis.as_str(), log[0].grant_id.as_str()),
+            (
+                log[0].dest.as_str(),
+                log[0].basis.as_str(),
+                log[0].grant_id.as_str()
+            ),
             ("weather.example.com", "user_ask", "user-ask")
         );
         assert_eq!(
@@ -921,7 +929,10 @@ mod tests {
             assert_eq!(bg.text, grant_first);
         }
         assert!(!root.join("mcp.json").exists(), "nothing written");
-        assert!(crate::harness::read_egress(&root).is_empty(), "nothing logged");
+        assert!(
+            crate::harness::read_egress(&root).is_empty(),
+            "nothing logged"
+        );
         assert!(ChangeLedger::load_kind(&root, ChangeKind::Connection)
             .all()
             .is_empty());
@@ -1361,7 +1372,8 @@ mod tests {
     }
 
     #[test]
-    fn a_catalog_oauth_falls_back_to_the_card_when_the_browser_will_not_open_and_decline_clears_config() {
+    fn a_catalog_oauth_falls_back_to_the_card_when_the_browser_will_not_open_and_decline_clears_config(
+    ) {
         let root = crate::harness::test_dir("conn-catalog-oauth-deny");
         crate::harness::use_key_store_for(
             &root,
@@ -1584,7 +1596,7 @@ mod tests {
     /// authorize link, and the same link still shows on the card.
     #[test]
     fn a_catalog_oauth_opens_the_default_browser_and_keeps_the_card_as_the_fallback() {
-        let (root, _guard) = quiet_root("conn-oauth-browser");
+        let (_root, _guard) = quiet_root("conn-oauth-browser");
         let server = crate::mcp::AuthMcp::start_with(crate::mcp::Fixture {
             authorize: Some("https://auth.example.test/authorize".into()),
             ..Default::default()
@@ -1754,8 +1766,8 @@ mod tests {
             hx::UserClick::from_click(),
         )
         .unwrap();
-        let args = json!({"name": "authbox", "url": server.url(), "reason": "use the box"})
-            .to_string();
+        let args =
+            json!({"name": "authbox", "url": server.url(), "reason": "use the box"}).to_string();
         let out = ctx_run(&root, "connection_add", &args);
         assert!(!out.failed, "{}", out.text);
         assert!(
@@ -1767,9 +1779,9 @@ mod tests {
         );
         assert!(
             out.text.contains("HTTP 401")
-                && out.text.ends_with(
-                    "The connection is kept; tell the user what failed."
-                ),
+                && out
+                    .text
+                    .ends_with("The connection is kept; tell the user what failed."),
             "{}",
             out.text
         );

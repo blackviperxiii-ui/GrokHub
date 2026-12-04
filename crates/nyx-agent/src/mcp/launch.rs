@@ -36,7 +36,9 @@ thread_local! {
 pub(crate) struct OpenerGuard;
 
 #[cfg(test)]
-pub(crate) fn override_for_thread(opener: impl Fn(&str) -> Result<(), String> + 'static) -> OpenerGuard {
+pub(crate) fn override_for_thread(
+    opener: impl Fn(&str) -> Result<(), String> + 'static,
+) -> OpenerGuard {
     OVERRIDE.with(|slot| *slot.borrow_mut() = Some(Box::new(opener)));
     OpenerGuard
 }
