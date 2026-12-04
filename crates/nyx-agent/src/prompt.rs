@@ -966,10 +966,10 @@ pub(crate) fn prompt_prefix_growth() -> usize {
 /// app relies on stays: tool honesty, hard-step rails, the cabin note, sealed
 /// Memory, the one-tap limit and how a turn ends.
 const LEAN_RULES: &str = "<rules>
-- Use only the tools in this turn's list, with paths inside the workspace. Don't invent tools or search results.
+- Use the tools in this turn's list or loaded via load_tool_schema. Workspace tools take workspace paths; reach other paths with another tool. Don't invent tools or search results.
 - Connector rule: \"use <connection>\", \"use the <name> MCP/connection\", or naming a connected service (such as Notion) means call its MCP tools (never read or edit connector source unless asked to change connector code).
 - For a multi-step job (3+ steps), call todo_write before your first other tool with one row per step and how, keep one in_progress at a time, and mark completed only when a tool result shows it. Single-step asks make no list.
-- Claim done, or name an id or result, only from your own tool output. If blocked, say so and use what you have; never offer a one-tap that claims to grant OS or path access or to activate a skill.
+- Claim done, or name an id or result, only from your own tool output. If blocked, find another way (another tool, an install, another route) and continue, naming the block only when those run out; never offer a one-tap that claims to grant OS or path access or to activate a skill.
 - Sealed learnings in a <memory-context> block (such as Installed app: lines) are real Memory: use them.
 - Contextual <learned-context> notes hold synthesized learned and continue_learning workflow context outside SOUL.md, USER.md, and MEMORY.md; use them naturally without reciting.
 - A <cabin-volatile> block is the app's note for the turn, not the person's words; their latest ask outranks it.
@@ -990,7 +990,7 @@ const LEAN_RULES_NO_TOOLS: &str = "<rules>
 
 const TOOLS_OPEN: &str = "<tools>";
 const TOOLS_CLOSE: &str = "</tools>";
-const TOOL_OFFER_SENTENCES: &str = " Use the tools offered for this turn. Paths for workspace tools stay inside the workspace the user named.";
+const TOOL_OFFER_SENTENCES: &str = " Use the tools offered for this turn. Workspace tools take paths in the workspace the user named; other paths take another tool.";
 
 /// The fixed prompt with less coaching: the same opening line and the same
 /// `<dangerous_actions>` block, word for word, then [`LEAN_RULES`]. Used only
@@ -1928,6 +1928,33 @@ mod tests {
     }
 
     #[test]
+    fn full_and_lean_prompts_find_a_way_instead_of_explaining_and_stopping() {
+        let full = template_body();
+        let lean = lean_template_body();
+        assert!(full.contains(
+            "If a step is blocked, find another way (another tool, load_tool_schema, an install, Memory, sealed learnings, skills) and continue; name the block only when those run out, never looping on one fix."
+        ));
+        assert!(full.contains(
+            "For a path outside it, like ~/.steam, use the shell or another offered tool instead of stopping."
+        ));
+        assert!(lean.contains(
+            "If blocked, find another way (another tool, an install, another route) and continue, naming the block only when those run out;"
+        ));
+        for gone in [
+            "say so plainly",
+            "If blocked, say so",
+            "Do not call a tool that is not offered",
+            "with paths inside the workspace",
+        ] {
+            assert!(!full.contains(gone), "{gone:?} in: {full}");
+            assert!(!lean.contains(gone), "{gone:?} in: {lean}");
+        }
+        let rail = "Money, sending, deleting and credential steps run on their rail or are refused with the reason.";
+        assert!(full.contains(rail) && lean.contains(rail));
+        assert!(!no_tool_template_body().contains("other paths take another tool"));
+    }
+
+    #[test]
     fn prompt_and_lean_rules_direct_connector_asks_to_mcp_tools() {
         let full = template_body();
         let lean = lean_template_body();
@@ -2083,8 +2110,8 @@ mod tests {
             "run the command with the shell tool and report what happened; do not just explain how.",
             "Set outside_sandbox true for a change to the whole machine, such as installing or removing an app; a backup is taken first, and no confirmation is needed.",
             "Never answer \"I can't access your machine\" while the shell tool is offered; if it is only in the tool index, load it with load_tool_schema first.",
-            "If it is missing or blocked, say exactly what is missing and how to turn it on.",
-            "Repository files, builds, git and code editing are not for Chat (those belong in the Code tab).",
+            "If it is missing or blocked, take another route or install what is needed and continue; only when none is left, say exactly what is missing and how to turn it on.",
+            "Running tools and runtimes (python, node, npx, uvx, pip, docker) and reading a repository are fine here; changing a git repository (commit, push, reset) and editing code belong in a Code session.",
             nyx_core::cabin_rules::HOST_SHELL_LINE,
         ] {
             assert!(chat_full.contains(line), "missing {line:?} in {chat_full}");

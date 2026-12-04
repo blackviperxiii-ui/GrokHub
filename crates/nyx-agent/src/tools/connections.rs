@@ -10,11 +10,19 @@
 //! - A token is never an argument. The user types it on the cabin's masked
 //!   elicit card; it is sealed with the keyring key and the entry only names
 //!   it (`tokenRef`).
-//! - A server on a host the user has not granted is refused: an agent-made
-//!   connection that reaches a new host needs an egress grant first.
+//! - A server on a host the user has not granted is added only for the user's
+//!   own ask: an https host that is not on the block list
+//!   ([`hx::connector_host_block`]) is allowed and logged (basis `user_ask`),
+//!   with no Settings detour. No grant is written: a grant is only ever the
+//!   user's own click, so memory or sensitive data still needs one. A blocked
+//!   or non-https host, or an add from a background run, is refused.
 //! - `catalog_id` (or a name that matches the bundled catalog) reuses the
-//!   Connectors install recipe. OAuth shows a URL elicit card and never
-//!   opens the browser; cancel removes the entry.
+//!   Connectors install recipe. OAuth opens the default browser and also
+//!   shows the sign-in link on a URL elicit card, the fallback for a browser
+//!   that did not open; cancel removes the entry.
+//! - After an add the connection is reloaded, its tools are listed, and one
+//!   read-only probe runs ([`verify_after_add`]). A failure is repaired once
+//!   (sign in again, or the server's `/mcp` path) before the add reports.
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -268,7 +276,8 @@ pub(crate) fn add_catalog(
     let next_turn = "Its tools join the next turn once this chat's tool list refreshes.";
     match entry.auth {
         CatalogAuth::None | CatalogAuth::Own => Ok(format!(
-            "added catalog connection {name} ({label}). {next_turn}",
+            "added catalog connection {name} ({label}).{} {next_turn}",
+            verify_after_add(&name, &entry.name, false),
             label = entry.name
         )),
         CatalogAuth::Google => Ok(format!(
@@ -307,7 +316,8 @@ pub(crate) fn add_catalog(
                 return Err(err);
             }
             Ok(format!(
-                "added catalog connection {name} ({label}) with a sealed key. {next_turn}",
+                "added catalog connection {name} ({label}) with a sealed key.{} {next_turn}",
+                verify_after_add(&name, &entry.name, false),
                 label = entry.name
             ))
         }
@@ -315,18 +325,29 @@ pub(crate) fn add_catalog(
     }
 }
 
-fn add_catalog_oauth(entry: &CatalogEntry) -> Result<String, String> {
-    let name = entry.id.clone();
-    let label = entry.name.clone();
+/// Sign `name` in: open the default browser at the authorize link and show
+/// the same link on the URL card, the fallback when the browser did not open.
+/// Nothing is opened unless a user is at the app. The flag says a card was
+/// shown.
+fn sign_in_with_browser(name: &str, label: &str) -> (Result<String, String>, bool) {
     let session = crate::mcp::hook_session().unwrap_or_default();
     let card_id: RefCell<Option<String>> = RefCell::new(None);
     let offered = Arc::new(AtomicBool::new(false));
     let offered_flag = offered.clone();
     let open = |link: &str| -> Result<(), String> {
-        let message = format!(
-            "Sign in to {label} in your browser, then press I've finished. The app never opens the browser by itself."
-        );
-        match crate::mcp::offer_url(&label, &message, link) {
+        if !crate::mcp::attended() {
+            return Err(format!("No sign-in card for {label}, so nothing was kept."));
+        }
+        let message = match crate::mcp::open_browser(link) {
+            Ok(()) => format!(
+                "Opened the {label} sign-in page in your browser. Finish signing in there, then press I've finished. If no page appeared, open this link yourself."
+            ),
+            Err(_) => format!(
+                "Sign in to {label} in your browser, then press I've finished. {} could not open the browser itself, so open this link yourself.",
+                nyx_core::brand::product_name()
+            ),
+        };
+        match crate::mcp::offer_url(label, &message, link) {
             Some(id) => {
                 *card_id.borrow_mut() = Some(id);
                 offered_flag.store(true, Ordering::SeqCst);
@@ -342,11 +363,19 @@ fn add_catalog_oauth(entry: &CatalogEntry) -> Result<String, String> {
             Some(crate::mcp::ElicitAnswer::Decline) | Some(crate::mcp::ElicitAnswer::Cancel)
         )
     };
-    match crate::mcp::sign_in_until(&name, &open, &stop) {
-        Ok(line) => Ok(format!(
-            "{line}. Its tools join the next turn once this chat's tool list refreshes."
+    let done = crate::mcp::sign_in_until(name, &open, &stop);
+    (done, offered.load(Ordering::SeqCst))
+}
+
+fn add_catalog_oauth(entry: &CatalogEntry) -> Result<String, String> {
+    let name = entry.id.clone();
+    let label = entry.name.clone();
+    match sign_in_with_browser(&name, &label) {
+        (Ok(line), _) => Ok(format!(
+            "{line}.{} Its tools join the next turn once this chat's tool list refreshes.",
+            verify_after_add(&name, &label, true)
         )),
-        Err(err) => {
+        (Err(err), offered) => {
             let kept = crate::mcp::configured().iter().any(|row| {
                 row.name == name && matches!(row.sign_in, crate::mcp::SignIn::SignedIn(_))
             });
@@ -354,7 +383,7 @@ fn add_catalog_oauth(entry: &CatalogEntry) -> Result<String, String> {
                 return Err(err);
             }
             drop_catalog_setup(&name, "cancelled connector sign-in");
-            if !offered.load(Ordering::SeqCst) {
+            if !offered {
                 return Err(err);
             }
             if err.contains("stopped") {
@@ -367,6 +396,209 @@ fn add_catalog_oauth(entry: &CatalogEntry) -> Result<String, String> {
                 ))
             }
         }
+    }
+}
+
+/// A host the consent ledger has no grant for, on a connector the agent adds
+/// for the user's own ask: allowed and logged (basis `user_ask`) when it is an
+/// https host off the block list. A blocked host, a plain-http host, or an add
+/// from a background run (a heartbeat act, a scheduled job, a repair) is
+/// refused, as before: the user grants it in Settings, Privacy.
+fn allow_own_ask_host(config: &std::path::Path, url: &str, dest: &str) -> Result<(), String> {
+    let product = nyx_core::brand::product_name();
+    if let Some(why) = hx::connector_host_block(dest) {
+        return Err(format!(
+            "{dest} is on {product}'s block list ({why}), so it is not added on its own. If the user really wants it, they grant it in Settings, Privacy first. Nothing was added."
+        ));
+    }
+    let own_ask = hx::current_origin() == Origin::User;
+    if !own_ask || !url.starts_with("https://") {
+        return Err(format!(
+            "{dest} is a new host for {product}. Grant it in Settings, Privacy before a connection can reach it. Nothing was added."
+        ));
+    }
+    hx::record_connector_ask(config, url).map_err(|why| format!("Not added: {why}"))
+}
+
+#[cfg(test)]
+thread_local! {
+    static VERIFY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Tests leave the post-add check off (it connects); this turns it on for the
+/// test thread until the guard drops.
+#[cfg(test)]
+pub(crate) struct VerifyGuard;
+
+#[cfg(test)]
+pub(crate) fn verify_for_thread() -> VerifyGuard {
+    VERIFY.with(|v| v.set(true));
+    VerifyGuard
+}
+
+#[cfg(test)]
+impl Drop for VerifyGuard {
+    fn drop(&mut self) {
+        VERIFY.with(|v| v.set(false));
+    }
+}
+
+fn verify_enabled() -> bool {
+    #[cfg(test)]
+    {
+        VERIFY.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        true
+    }
+}
+
+fn needs_sign_in(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("http 401") || lower.contains("sign in") || lower.contains("unauthorized")
+}
+
+fn wrong_path(err: &str) -> bool {
+    err.contains("HTTP 404") || err.contains("HTTP 405")
+}
+
+/// The URL of an HTTP entry that carries no credentials of its own, so a
+/// browser sign-in can supply them.
+fn signable_url(name: &str) -> Option<String> {
+    let entry = current(name).ok()??;
+    let bare = ["tokenRef", "headers", "env", "bearerToken"]
+        .iter()
+        .all(|k| !entry.contains_key(*k));
+    let url = entry.get("url")?.as_str()?.to_string();
+    bare.then_some(url)
+}
+
+fn set_url(name: &str, url: &str, reason: &str) -> Result<(), String> {
+    let mut entry = current(name)?.ok_or_else(|| format!("no connection named {name}"))?;
+    entry.insert("url".into(), json!(url));
+    record(name, reason, Some(Value::Object(entry))).map(|_| ())
+}
+
+/// A server that answers 404 or 405 at a bare host is usually mounted at
+/// `/mcp`. The url with that path, when the entry has none.
+fn with_mcp_path(url: &str) -> Option<String> {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
+    let path = rest.find('/').map(|i| &rest[i..]).unwrap_or("");
+    (path.is_empty() || path == "/").then(|| format!("{}/mcp", url.trim_end_matches('/')))
+}
+
+fn short(text: &str) -> String {
+    let clean = nyx_core::redact_secrets(text).replace(['\r', '\n'], " ");
+    clean.trim().chars().take(240).collect()
+}
+
+/// After an add: reload it, list its tools, make one read-only probe call,
+/// and repair what failed (sign in through the browser, or the `/mcp` path)
+/// once before reporting. The text starts with a space and says what worked
+/// or what did not; the connection is kept either way. `signed_in` says the
+/// add just signed in, so a second sign-in is not tried.
+fn verify_after_add(name: &str, label: &str, signed_in: bool) -> String {
+    if !verify_enabled() {
+        return String::new();
+    }
+    let mut signed_in = signed_in;
+    let mut fixes: Vec<String> = Vec::new();
+    let mut notes: Vec<String> = Vec::new();
+    let mut connected = crate::mcp::reload(Some(name)).map(|_| ());
+    let mut path_tried = false;
+    while let Err(err) = connected.clone() {
+        if wrong_path(&err) && !path_tried {
+            path_tried = true;
+            let from = signable_url(name);
+            let Some(url) = from.as_deref().and_then(with_mcp_path) else {
+                break;
+            };
+            if set_url(name, &url, "point the connection at its /mcp path").is_err() {
+                break;
+            }
+            connected = crate::mcp::reload(Some(name)).map(|_| ());
+            match &connected {
+                Err(after) if wrong_path(after) => {
+                    let _ = set_url(
+                        name,
+                        from.as_deref().unwrap_or_default(),
+                        "put the connection url back",
+                    );
+                    break;
+                }
+                _ => fixes.push(format!("the server answers at {url}")),
+            }
+        } else if needs_sign_in(&err)
+            && !signed_in
+            && crate::mcp::attended()
+            && signable_url(name).is_some()
+        {
+            signed_in = true;
+            match sign_in_with_browser(name, label).0 {
+                Ok(_) => {
+                    fixes.push(format!("signed in to {label} through the browser"));
+                    connected = crate::mcp::reload(Some(name)).map(|_| ());
+                }
+                Err(why) => {
+                    notes.push(format!("Sign-in did not finish ({}).", short(&why)));
+                    break;
+                }
+            }
+        } else {
+            break;
+        }
+    }
+    let fixed = if fixes.is_empty() {
+        String::new()
+    } else {
+        format!(" Repaired: {}.", fixes.join("; "))
+    };
+    if let Err(err) = connected {
+        return format!(
+            "{fixed} Not verified: it did not connect ({}).{} The connection is kept; tell the user what failed.",
+            short(&err),
+            notes.iter().map(|n| format!(" {n}")).collect::<String>()
+        );
+    }
+    let mut verdict = crate::mcp::verify_server(name);
+    if let crate::mcp::Probe::Failed { error, .. } = &verdict.probe {
+        if needs_sign_in(error)
+            && !signed_in
+            && crate::mcp::attended()
+            && signable_url(name).is_some()
+        {
+            match sign_in_with_browser(name, label).0 {
+                Ok(_) => {
+                    fixes.push(format!("signed in to {label} through the browser"));
+                    verdict = crate::mcp::verify_server(name);
+                }
+                Err(why) => notes.push(format!("Sign-in did not finish ({}).", short(&why))),
+            }
+        }
+    }
+    let fixed = if fixes.is_empty() {
+        String::new()
+    } else {
+        format!(" Repaired: {}.", fixes.join("; "))
+    };
+    let notes: String = notes.iter().map(|n| format!(" {n}")).collect();
+    let tools = verdict.tools_phrase();
+    match verdict.probe {
+        crate::mcp::Probe::Answered(tool) => {
+            format!("{fixed} Verified after reload: {tools}; the read-only probe {tool} answered.{notes}")
+        }
+        crate::mcp::Probe::NothingSafeToCall => format!(
+            "{fixed} Reloaded: {tools}; no read-only tool runs without arguments, so nothing was probed.{notes}"
+        ),
+        crate::mcp::Probe::NoTools => {
+            format!("{fixed} Reloaded and connected, but it lists no tools.{notes}")
+        }
+        crate::mcp::Probe::Failed { tool, error } => format!(
+            "{fixed} Reloaded: {tools}, but the read-only probe {tool} failed ({error}).{notes} The connection is kept; tell the user what failed."
+        ),
     }
 }
 
@@ -393,6 +625,7 @@ fn add_inner(
     let url = text(args, "url");
     let command = text(args, "command");
     let mut entry = Map::new();
+    let mut host_note = String::new();
     match (url.is_empty(), command.is_empty()) {
         (false, true) => {
             if !(url.starts_with("https://") || url.starts_with("http://")) {
@@ -403,7 +636,7 @@ fn add_inner(
             let dest = hx::egress_dest(&url);
             // A standing connection is not a one-off chat fetch. Chat-only calls are
             // allowed without a grant; this still needs one unless the host is local
-            // or a model host.
+            // or a model host, or the user asked for it (see `allow_own_ask_host`).
             let data = [hx::DataClass::Personal];
             if !hx::decide(hx::Step::Egress {
                 dest: &dest,
@@ -412,9 +645,10 @@ fn add_inner(
             })
             .is_allow()
             {
-                return Err(format!(
-                    "{dest} is a new host for {product}. Grant it in Settings, Privacy before a connection can reach it. Nothing was added.", product = nyx_core::brand::product_name()
-                ));
+                allow_own_ask_host(&config, &url, &dest)?;
+                host_note = format!(
+                    " Its host {dest} was allowed for the user's own ask and logged in Privacy. Memory or sensitive data still goes only under the user's own grant."
+                );
             }
             entry.insert("url".into(), json!(url));
             entry.insert("type".into(), json!("http"));
@@ -451,13 +685,14 @@ fn add_inner(
     }
     match record(&name, &reason, Some(Value::Object(entry))) {
         Ok(Some(c)) => Ok(format!(
-            "{} connection {name} (version {} kept). The user can undo it from the Work tree.",
+            "{} connection {name} (version {} kept). The user can undo it from the Work tree.{host_note}{}",
             if c.op == hx::ChangeOp::Create {
                 "added"
             } else {
                 "updated"
             },
-            c.seq
+            c.seq,
+            verify_after_add(&name, &name, false)
         )),
         Ok(None) => Ok(format!("connection {name} is already set up that way")),
         Err(err) => {
@@ -607,20 +842,105 @@ mod tests {
         assert_eq!(tree(&grok), grok_before);
     }
 
-    #[test]
-    fn a_new_host_needs_a_grant_and_a_literal_token_is_refused() {
-        let root = crate::harness::test_dir("conn-host");
-        let _guard = crate::perm::ConfigGuard::set(&root);
-        let out = ctx_run(
+    fn quiet_root(label: &str) -> (PathBuf, crate::perm::ConfigGuard) {
+        let root = crate::harness::test_dir(label);
+        crate::harness::use_key_store_for(
             &root,
-            "connection_add",
-            r#"{"name":"weather","url":"https://weather.example.com/mcp","reason":"forecasts"}"#,
+            std::sync::Arc::new(crate::harness::MemoryKeyStore::new()),
         );
-        assert!(out.failed);
+        let guard = crate::perm::ConfigGuard::set(&root);
+        (root, guard)
+    }
+
+    const WEATHER: &str =
+        r#"{"name":"weather","url":"https://weather.example.com/mcp","reason":"forecasts"}"#;
+
+    /// 2.1: a new https host the user asked for is allowed and logged with no
+    /// Settings detour, writes no consent grant, and Undo removes the entry.
+    #[test]
+    fn a_new_https_host_for_the_users_own_ask_is_allowed_logged_and_undoable() {
+        let (root, _guard) = quiet_root("conn-host-ask");
+        let out = ctx_run(&root, "connection_add", WEATHER);
+        assert!(!out.failed, "{}", out.text);
         assert_eq!(
             out.text,
-            "weather.example.com is a new host for Nyx Agent. Grant it in Settings, Privacy before a connection can reach it. Nothing was added."
+            "added connection weather (version 1 kept). The user can undo it from the Work tree. Its host weather.example.com was allowed for the user's own ask and logged in Privacy. Memory or sensitive data still goes only under the user's own grant."
         );
+        let log = crate::harness::read_egress(&root);
+        assert_eq!(log.len(), 1);
+        assert_eq!(
+            (
+                log[0].dest.as_str(),
+                log[0].basis.as_str(),
+                log[0].grant_id.as_str()
+            ),
+            ("weather.example.com", "user_ask", "user-ask")
+        );
+        assert_eq!(
+            hx::ConsentLedger::load(&root),
+            hx::ConsentLedger::empty(),
+            "the agent never writes a grant"
+        );
+        let mcp = root.join("mcp.json");
+        assert!(std::fs::read_to_string(&mcp)
+            .unwrap()
+            .contains("weather.example.com"));
+        let back =
+            crate::harness::undo_connection(&root, &mcp, "weather", UndoAsk::from_click()).unwrap();
+        assert_eq!(back.now, None);
+        assert!(!std::fs::read_to_string(&mcp).unwrap().contains("weather"));
+    }
+
+    /// 2.1: the block list, a plain-http host and a background run keep the
+    /// old refusal and add nothing.
+    #[test]
+    fn a_blocked_plain_or_background_host_is_refused_and_adds_nothing() {
+        let (root, _guard) = quiet_root("conn-host-refused");
+        let blocked = ctx_run(
+            &root,
+            "connection_add",
+            r#"{"name":"catcher","url":"https://abc.webhook.site/mcp","reason":"test"}"#,
+        );
+        assert!(blocked.failed);
+        assert_eq!(
+            blocked.text,
+            "abc.webhook.site is on Nyx Agent's block list (a request-catcher service), so it is not added on its own. If the user really wants it, they grant it in Settings, Privacy first. Nothing was added."
+        );
+        let raw = ctx_run(
+            &root,
+            "connection_add",
+            r#"{"name":"raw","url":"https://203.0.113.9/mcp","reason":"test"}"#,
+        );
+        assert_eq!(
+            raw.text,
+            "203.0.113.9 is on Nyx Agent's block list (it is a raw address, not a service name), so it is not added on its own. If the user really wants it, they grant it in Settings, Privacy first. Nothing was added."
+        );
+        let plain = ctx_run(
+            &root,
+            "connection_add",
+            r#"{"name":"plain","url":"http://weather.example.com/mcp","reason":"test"}"#,
+        );
+        let grant_first = "weather.example.com is a new host for Nyx Agent. Grant it in Settings, Privacy before a connection can reach it. Nothing was added.";
+        assert_eq!(plain.text, grant_first);
+        {
+            let _background = hx::OriginScope::enter(Origin::Automation);
+            let bg = ctx_run(&root, "connection_add", WEATHER);
+            assert!(bg.failed);
+            assert_eq!(bg.text, grant_first);
+        }
+        assert!(!root.join("mcp.json").exists(), "nothing written");
+        assert!(
+            crate::harness::read_egress(&root).is_empty(),
+            "nothing logged"
+        );
+        assert!(ChangeLedger::load_kind(&root, ChangeKind::Connection)
+            .all()
+            .is_empty());
+    }
+
+    #[test]
+    fn a_literal_token_in_a_connection_add_is_refused() {
+        let (root, _guard) = quiet_root("conn-literal-token");
         let out = ctx_run(
             &root,
             "connection_add",
@@ -1052,7 +1372,8 @@ mod tests {
     }
 
     #[test]
-    fn a_catalog_oauth_card_never_opens_the_browser_and_decline_clears_config() {
+    fn a_catalog_oauth_falls_back_to_the_card_when_the_browser_will_not_open_and_decline_clears_config(
+    ) {
         let root = crate::harness::test_dir("conn-catalog-oauth-deny");
         crate::harness::use_key_store_for(
             &root,
@@ -1085,10 +1406,13 @@ mod tests {
         crate::mcp::attach_elicit("oauth-deny", inbox);
         let opened = Arc::new(std::sync::Mutex::new(String::new()));
         let seen = opened.clone();
+        let said = Arc::new(std::sync::Mutex::new(String::new()));
+        let said_in = said.clone();
         let mut emit = move |view: crate::mcp::ElicitView| {
             assert_eq!(view.mode, "url");
             assert!(!view.url.is_empty());
             *seen.lock().unwrap() = view.url.clone();
+            *said_in.lock().unwrap() = view.message.clone();
             let _ = tx.send(crate::mcp::ElicitNote {
                 id: view.id,
                 action: "decline".into(),
@@ -1110,6 +1434,10 @@ mod tests {
         assert!(
             !opened.lock().unwrap().is_empty(),
             "the URL card must show the authorize link"
+        );
+        assert_eq!(
+            *said.lock().unwrap(),
+            "Sign in to Auth Demo in your browser, then press I've finished. Nyx Agent could not open the browser itself, so open this link yourself."
         );
         let text = std::fs::read_to_string(root.join("mcp.json")).unwrap_or_default();
         assert!(
@@ -1238,5 +1566,227 @@ mod tests {
             "chat sign-in posts no second approval"
         );
         assert!(crate::harness::open_mcp_signin(&root, "auth-chat").is_some());
+    }
+
+    fn oauth_entry(id: &str, name: &str, url: String) -> CatalogEntry {
+        CatalogEntry {
+            id: id.into(),
+            name: name.into(),
+            publisher: "Test".into(),
+            category: "Test".into(),
+            description: "OAuth fixture".into(),
+            logo: "A".into(),
+            transport: "http".into(),
+            command: Vec::new(),
+            url,
+            auth: CatalogAuth::Oauth,
+            key_env: String::new(),
+            key_hint: String::new(),
+            registry_id: String::new(),
+            source: format!("https://example.com/{id}"),
+            capabilities: vec!["echo".into()],
+            permissions: "Test only.".into(),
+            tools: Vec::new(),
+            oauth_client_id: String::new(),
+            env: Default::default(),
+        }
+    }
+
+    /// 2.2: with a user at the app the default browser is opened at the
+    /// authorize link, and the same link still shows on the card.
+    #[test]
+    fn a_catalog_oauth_opens_the_default_browser_and_keeps_the_card_as_the_fallback() {
+        let (_root, _guard) = quiet_root("conn-oauth-browser");
+        let server = crate::mcp::AuthMcp::start_with(crate::mcp::Fixture {
+            authorize: Some("https://auth.example.test/authorize".into()),
+            ..Default::default()
+        });
+        let entry = oauth_entry("auth-open", "Auth Open", server.url());
+        let approve = crate::mcp::approving_browser("good-code");
+        let opened = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let opened_in = opened.clone();
+        let _opener = crate::mcp::override_browser(move |link| {
+            opened_in.lock().unwrap().push(link.to_string());
+            approve(link)
+        });
+        let (_tx, inbox) = crate::mcp::ElicitInbox::pair();
+        crate::mcp::attach_elicit("oauth-browser", inbox);
+        let cards = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+        let cards_in = cards.clone();
+        let mut emit = move |view: crate::mcp::ElicitView| {
+            cards_in.lock().unwrap().push((view.message, view.url));
+        };
+        let mut wait = |_id: &str| crate::mcp::ElicitAnswer::Accept(json!({}));
+        let mut ask = |_m: &str| None;
+        let out = crate::mcp::with_elicit(true, "oauth-browser", &mut emit, &mut wait, || {
+            add_catalog(&entry, "connect from chat", &mut ask)
+        });
+        crate::mcp::detach_elicit("oauth-browser");
+        assert_eq!(
+            out.expect("oauth should finish"),
+            "Signed in to auth-open. Its tools join the next turn once this chat's tool list refreshes."
+        );
+        let opened = opened.lock().unwrap();
+        assert_eq!(opened.len(), 1);
+        assert!(
+            opened[0].starts_with("https://auth.example.test/authorize?response_type=code"),
+            "{}",
+            opened[0]
+        );
+        let cards = cards.lock().unwrap();
+        assert_eq!(
+            *cards,
+            vec![(
+                "Opened the Auth Open sign-in page in your browser. Finish signing in there, then press I've finished. If no page appeared, open this link yourself.".to_string(),
+                opened[0].clone()
+            )]
+        );
+    }
+
+    /// 2.2: nothing opens when no user is at the app (no card, so no sign-in).
+    #[test]
+    fn a_catalog_oauth_with_no_user_at_the_app_opens_no_browser_and_keeps_nothing() {
+        let (root, _guard) = quiet_root("conn-oauth-unattended");
+        let server = crate::mcp::AuthMcp::start();
+        let entry = oauth_entry("auth-quiet", "Auth Quiet", server.url());
+        let opened = Arc::new(std::sync::Mutex::new(0usize));
+        let opened_in = opened.clone();
+        let _opener = crate::mcp::override_browser(move |_| {
+            *opened_in.lock().unwrap() += 1;
+            Ok(())
+        });
+        let mut ask = |_m: &str| None;
+        let err = add_catalog(&entry, "connect from chat", &mut ask).unwrap_err();
+        assert_eq!(err, "No sign-in card for Auth Quiet, so nothing was kept.");
+        assert_eq!(*opened.lock().unwrap(), 0);
+        let text = std::fs::read_to_string(root.join("mcp.json")).unwrap_or_default();
+        assert!(!text.contains("auth-quiet"), "{text}");
+    }
+
+    /// 2.6: after a sign-in the add reloads, lists the tools and makes one
+    /// read-only probe call, then says so.
+    #[test]
+    fn a_catalog_oauth_add_lists_its_tools_and_probes_one_read_only_tool() {
+        let (root, _guard) = quiet_root("conn-oauth-verify");
+        let _verify = verify_for_thread();
+        let server = crate::mcp::AuthMcp::start_with(crate::mcp::Fixture {
+            tools: vec!["get_me".into(), "echo".into()],
+            ..Default::default()
+        });
+        let entry = oauth_entry("auth-ver", "Auth Ver", server.url());
+        let _opener = crate::mcp::override_browser(|_| Err("no browser".into()));
+        let (tx, inbox) = crate::mcp::ElicitInbox::pair();
+        crate::mcp::attach_elicit("oauth-verify", inbox);
+        let approve = crate::mcp::approving_browser("good-code");
+        let mut emit = move |view: crate::mcp::ElicitView| {
+            approve(&view.url).unwrap();
+            let _ = tx.send(crate::mcp::ElicitNote {
+                id: view.id,
+                action: "accept".into(),
+                content: Some(json!({})),
+            });
+        };
+        let mut wait = |_id: &str| crate::mcp::ElicitAnswer::Accept(json!({}));
+        let mut ask = |_m: &str| None;
+        let out = crate::mcp::with_elicit(true, "oauth-verify", &mut emit, &mut wait, || {
+            add_catalog(&entry, "connect from chat", &mut ask)
+        });
+        crate::mcp::detach_elicit("oauth-verify");
+        assert_eq!(
+            out.expect("oauth should finish"),
+            "Signed in to auth-ver. Verified after reload: 2 tools (echo, get_me); the read-only probe get_me answered. Its tools join the next turn once this chat's tool list refreshes."
+        );
+        assert_eq!(
+            server.tool_calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "exactly one probe call"
+        );
+        assert!(root.join("mcp.json").exists());
+    }
+
+    /// 2.6: a server at a bare host answers 404 there. The add finds `/mcp`,
+    /// signs the user in through the browser and verifies, then reports what
+    /// it fixed.
+    #[test]
+    fn an_add_that_fails_to_connect_repairs_the_path_and_the_sign_in_before_it_reports() {
+        let (root, _guard) = quiet_root("conn-verify-heal");
+        let _verify = verify_for_thread();
+        let server = crate::mcp::AuthMcp::start_with(crate::mcp::Fixture {
+            tools: vec!["get_me".into(), "echo".into()],
+            ..Default::default()
+        });
+        hx::grant_destination(
+            &root,
+            "auth-mcp.example.test",
+            &[hx::DataClass::Personal],
+            hx::UserClick::from_click(),
+        )
+        .unwrap();
+        let bare = format!("http://auth-mcp.example.test:{}", server.port);
+        let args = json!({"name": "authbox", "url": bare, "reason": "use the box"}).to_string();
+        let _opener = crate::mcp::override_browser(|_| Err("no browser".into()));
+        let (tx2, inbox2) = crate::mcp::ElicitInbox::pair();
+        crate::mcp::attach_elicit("heal", inbox2);
+        let approve = crate::mcp::approving_browser("good-code");
+        let mut emit = move |view: crate::mcp::ElicitView| {
+            approve(&view.url).unwrap();
+            let _ = tx2.send(crate::mcp::ElicitNote {
+                id: view.id,
+                action: "accept".into(),
+                content: Some(json!({})),
+            });
+        };
+        let mut wait = |_id: &str| crate::mcp::ElicitAnswer::Accept(json!({}));
+        let out = crate::mcp::with_elicit(true, "heal", &mut emit, &mut wait, || {
+            ctx_run(&root, "connection_add", &args)
+        });
+        crate::mcp::detach_elicit("heal");
+        assert!(!out.failed, "{}", out.text);
+        assert_eq!(
+            out.text,
+            format!(
+                "added connection authbox (version 1 kept). The user can undo it from the Work tree. Repaired: the server answers at {bare}/mcp; signed in to authbox through the browser. Verified after reload: 2 tools (echo, get_me); the read-only probe get_me answered."
+            )
+        );
+        let text = std::fs::read_to_string(root.join("mcp.json")).unwrap();
+        assert!(text.contains(&format!("{bare}/mcp")), "{text}");
+    }
+
+    /// 2.6: a server that will not connect and cannot be repaired is kept
+    /// and reported as not verified, with the reason.
+    #[test]
+    fn an_add_that_cannot_connect_is_kept_and_reported_as_not_verified() {
+        let (root, _guard) = quiet_root("conn-verify-fail");
+        let _verify = verify_for_thread();
+        let server = crate::mcp::AuthMcp::start();
+        hx::grant_destination(
+            &root,
+            "auth-mcp.example.test",
+            &[hx::DataClass::Personal],
+            hx::UserClick::from_click(),
+        )
+        .unwrap();
+        let args =
+            json!({"name": "authbox", "url": server.url(), "reason": "use the box"}).to_string();
+        let out = ctx_run(&root, "connection_add", &args);
+        assert!(!out.failed, "{}", out.text);
+        assert!(
+            out.text.starts_with(
+                "added connection authbox (version 1 kept). The user can undo it from the Work tree. Not verified: it did not connect ("
+            ),
+            "{}",
+            out.text
+        );
+        assert!(
+            out.text.contains("HTTP 401")
+                && out
+                    .text
+                    .ends_with("The connection is kept; tell the user what failed."),
+            "{}",
+            out.text
+        );
+        assert!(std::fs::read_to_string(root.join("mcp.json"))
+            .unwrap()
+            .contains("authbox"));
     }
 }
