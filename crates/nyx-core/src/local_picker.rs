@@ -619,7 +619,9 @@ fn rate(p: &Profile, m: &LocalModel, bench: Option<&BenchEntry>) -> (Bucket, Str
                 match min {
                     None => (
                         Bucket::Slow,
-                        format!("Runs on the CPU here at about {est} tok/s, so it may be slow."),
+                        format!(
+                            "Runs on the CPU here at about {est} tok/s, so it may be slow.{optional}"
+                        ),
                     ),
                     Some(min) if budget < min => {
                         let tail = if mem == Memory::Gpu {
@@ -630,7 +632,7 @@ fn rate(p: &Profile, m: &LocalModel, bench: Option<&BenchEntry>) -> (Bucket, Str
                         (
                             Bucket::Slow,
                             format!(
-                                "Needs {} of {}; this PC has {}, {tail}.",
+                                "Needs {} of {}; this PC has {}, {tail}.{optional}",
                                 size_label(min),
                                 mem.words(),
                                 size_label(budget)
@@ -796,3 +798,61 @@ pub fn auto_home(files: &[AutoFile]) -> Option<PathBuf> {
 #[cfg(test)]
 #[path = "local_picker_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod optional_slow_tests {
+    use super::*;
+
+    #[test]
+    fn optional_models_carry_the_optional_note_in_every_slow_branch() {
+        let mut opt = *crate::local_setup::model_by_id("qwen4-35b-a3b-q4_k_m").unwrap();
+        assert!(opt.optional);
+        let expected_tail = crate::brand::filled(" Optional: {product} never picks it for you.");
+
+        // Arm 1: `Some(min) if budget < min` -> `Bucket::Slow` with `{optional}` suffix.
+        // Capacity = 6 GB VRAM + 32 GB RAM = 38 GB (>= mem_need 23_552 MB),
+        // while GPU budget = 6 GB (< min_budget.gpu 8_192 MB).
+        let p_under_min = Profile {
+            gpus_vram_mb: vec![6_144],
+            unified: false,
+            ram_mb: 32_768,
+            free_disk_mb: 500_000,
+            simd: CpuSimd::Avx2,
+            llama_build: Some(13_000),
+        };
+        let bench = BenchEntry {
+            decode_tok_s: 12.0,
+            prefill_tok_s: None,
+            machine: None,
+            engine_build: None,
+        };
+        for m_bench in [None, Some(&bench)] {
+            let (b_under, reason_under) = rate(&p_under_min, &opt, m_bench);
+            assert_eq!(b_under, Bucket::Slow);
+            assert!(
+                reason_under.contains(expected_tail),
+                "got: {reason_under}"
+            );
+        }
+
+        // Arm 2: `None =>` (`min_budget.cpu == None`) -> `Bucket::Slow` with `{optional}` suffix.
+        opt.min_budget.cpu = None;
+        opt.tok_s.cpu = 6;
+        let p_cpu_no_min = Profile {
+            gpus_vram_mb: Vec::new(),
+            unified: false,
+            ram_mb: 32_768,
+            free_disk_mb: 500_000,
+            simd: CpuSimd::Avx2,
+            llama_build: Some(13_000),
+        };
+        for m_bench in [None, Some(&bench)] {
+            let (b_no_min, reason_no_min) = rate(&p_cpu_no_min, &opt, m_bench);
+            assert_eq!(b_no_min, Bucket::Slow);
+            assert!(
+                reason_no_min.contains(expected_tail),
+                "got: {reason_no_min}"
+            );
+        }
+    }
+}

@@ -322,12 +322,18 @@ pub struct Installed {
     pub bytes: u64,
 }
 
-/// The installed record, only while its file is still there at the recorded size.
+/// The installed record, only while its entry file and every catalog shard/part are complete.
 pub fn installed(dir: &Path) -> Option<Installed> {
     let rec: Installed =
         serde_json::from_str(&fs::read_to_string(dir.join(INSTALLED_FILE)).ok()?).ok()?;
     let len = fs::metadata(dir.join(&rec.file)).ok()?.len();
-    (len == rec.bytes).then_some(rec)
+    if len != rec.bytes {
+        return None;
+    }
+    if crate::local_setup::model_by_id(&rec.id).is_some_and(|m| !complete(dir, m)) {
+        return None;
+    }
+    Some(rec)
 }
 
 /// Catalog models whose finished file is in `dir`, in catalog order.
@@ -542,8 +548,11 @@ pub fn download(
             bytes: None,
         }]
     } else {
-        m.shards
+        // Download continuation shards (2..=N) before shard 1 so the entry
+        // file (`final_path`) only lands once every sibling shard is on disk.
+        m.shards[1..]
             .iter()
+            .chain(m.shards.first())
             .map(|s| Item {
                 repo: m.repo,
                 rev,
@@ -586,6 +595,11 @@ pub fn download(
             }
         }
     }
+    let (rec_file, rec_sha) = if let Some(s) = m.shards.first() {
+        (s.file, s.sha256)
+    } else {
+        (m.file, m.sha256)
+    };
     let mut base = 0;
     let mut main_bytes = 0;
     for (i, it) in items.iter().enumerate() {
@@ -598,7 +612,7 @@ pub fn download(
             && md.is_file()
             && it.bytes.is_none_or(|b| md.len() == b)
         {
-            if i == 0 {
+            if it.file == rec_file {
                 main_bytes = md.len();
             }
             base += md.len();
@@ -623,7 +637,7 @@ pub fn download(
             &mut sub,
         ) {
             Ok(n) => {
-                if i == 0 {
+                if it.file == rec_file {
                     main_bytes = n;
                 }
                 base += n;
@@ -632,11 +646,6 @@ pub fn download(
             Err(o) => return o,
         }
     }
-    let (rec_file, rec_sha) = if let Some(s) = m.shards.first() {
-        (s.file, s.sha256)
-    } else {
-        (m.file, m.sha256)
-    };
     let rec = Installed {
         id: m.id.into(),
         file: rec_file.into(),
@@ -1810,11 +1819,14 @@ mod tests {
             matches!(out1, Outcome::Paused { .. }),
             "expected Outcome::Paused, got {out1:?}"
         );
-        assert!(dir.join(shards[0].file).is_file(), "shard 1 finished");
+        assert!(
+            !dir.join(shards[0].file).exists(),
+            "shard 1 downloads last so partial runs never leave shard 1 on disk"
+        );
         let s2_part = dir.join(format!("{}.part", shards[1].file));
         assert!(s2_part.is_file(), "shard 2 .part saved on pause");
         assert!(fs::metadata(&s2_part).unwrap().len() > 0);
-        assert!(!complete(&dir, &m), "not complete after 1/3 shards");
+        assert!(!complete(&dir, &m), "not complete while paused on shard 2");
         assert!(
             installed(&dir).is_none(),
             "not installed until all shards complete"
@@ -1835,9 +1847,10 @@ mod tests {
             "expected Outcome::Done, got {out2:?}"
         );
         let opens2 = srv2.opens.lock().unwrap().clone();
-        assert!(
-            !opens2.iter().any(|(f, _)| f == shards[0].file),
-            "shard 1 was already finished and must not be re-opened: {opens2:?}"
+        assert_eq!(
+            opens2.iter().map(|(f, _)| f.as_str()).collect::<Vec<_>>(),
+            vec![shards[1].file, shards[2].file, shards[0].file],
+            "continuation shards finish before shard 1 lands: {opens2:?}"
         );
         assert!(
             opens2
@@ -1851,8 +1864,35 @@ mod tests {
                 .any(|(f, off)| f == shards[2].file && *off == 0),
             "shard 3 must download from 0: {opens2:?}"
         );
+        assert!(
+            opens2
+                .iter()
+                .any(|(f, off)| f == shards[0].file && *off == 0),
+            "shard 1 downloads last from 0: {opens2:?}"
+        );
         assert!(complete(&dir, &m));
         assert_eq!(installed(&dir).map(|i| i.id), Some(m.id.to_string()));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn installed_returns_none_when_a_catalog_shard_is_missing() {
+        let dir = tmp("installed-incomplete-shard");
+        fs::create_dir_all(&dir).unwrap();
+        let m = crate::local_setup::model_by_id("qwen4-35b-a3b-q4_k_m").unwrap();
+        for s in m.shards {
+            fs::File::create(dir.join(s.file))
+                .unwrap()
+                .set_len(s.bytes)
+                .unwrap();
+        }
+        activate(&dir, m).unwrap();
+        assert_eq!(installed(&dir).map(|r| r.id), Some(m.id.to_string()));
+        fs::remove_file(dir.join(m.shards[1].file)).unwrap();
+        assert!(
+            installed(&dir).is_none(),
+            "installed() must require complete() for sharded catalog models"
+        );
         let _ = fs::remove_dir_all(dir);
     }
 }

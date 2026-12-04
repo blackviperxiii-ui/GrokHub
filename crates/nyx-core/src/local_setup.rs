@@ -764,6 +764,17 @@ impl LocalModel {
     pub fn disk_shard(&self) -> Option<&'static ModelShard> {
         self.shards.iter().find(|s| s.place == ShardPlace::Disk)
     }
+
+    /// Whether `file_name` is this model's entry file (`file` or first shard).
+    pub fn matches_entry_file(&self, file_name: &str) -> bool {
+        (!self.file.is_empty() && self.file == file_name)
+            || self.shards.first().is_some_and(|s| s.file == file_name)
+    }
+
+    /// Whether `file_name` belongs to this model (`file` or any shard).
+    pub fn owns_file(&self, file_name: &str) -> bool {
+        self.matches_entry_file(file_name) || self.shards.iter().any(|s| s.file == file_name)
+    }
 }
 
 /// What a model file's name says when its safety training was removed. The
@@ -784,7 +795,7 @@ pub fn name_says_uncensored(file_name: &str) -> bool {
 pub fn file_is_uncensored(file_name: &str) -> bool {
     local_models()
         .iter()
-        .find(|m| m.file == file_name)
+        .find(|m| m.matches_entry_file(file_name))
         .is_some_and(LocalModel::uncensored)
         || name_says_uncensored(file_name)
 }
@@ -1143,26 +1154,37 @@ mod tests {
     }
 
     #[test]
-    fn the_catalog_stays_inside_25_uncensored_chat_models() {
+    fn the_catalog_stays_inside_26_standard_chat_models_and_checks_big_rows() {
         let all = local_models();
         assert_eq!(all.len(), 56, "catalog parsed");
         let chat: Vec<_> = standard_models().map(|m| m.id).collect();
         assert_eq!(
             chat.len(),
             STANDARD_MODEL_CAP,
-            "the drafters, speech, picture and guard models don't count"
+            "the big, drafter, speech, picture and guard models don't count"
         );
-        // Every model that writes replies is uncensored (abliterated, or
-        // Heretic's refusal-direction removal); a speech or image model only
-        // reads or draws, so it has no refusals to remove.
-        // The one exception is the publisher's own Qwen4 draft heads, offered
-        // beside the unrestricted community build (see `qwen4_rows_*`).
-        const OFFICIAL_STOCK: &[&str] = &["qwen4-35b-a3b-mtp"];
+        // Every model that writes replies (`chat`, `big`, `drafter`) is
+        // uncensored (abliterated, or Heretic's refusal-direction removal); a
+        // speech or image model only reads or draws, so it has no refusals to
+        // remove. The one exception is the publisher's own Qwen4 builds and
+        // draft heads, offered beside the unrestricted community build.
+        const OFFICIAL_STOCK: &[&str] = &[
+            "qwen4-35b-a3b-q8_0",
+            "qwen4-35b-a3b-q4_k_m",
+            "qwen4-35b-a3b-mtp",
+        ];
         for m in all
             .iter()
-            .filter(|m| matches!(m.kind, ModelKind::Chat | ModelKind::Drafter))
-            .filter(|m| !OFFICIAL_STOCK.contains(&m.id))
+            .filter(|m| matches!(m.kind, ModelKind::Chat | ModelKind::Big | ModelKind::Drafter))
         {
+            // No row claims vision: a picture is read only once the
+            // projector is on disk, and the router loads it then.
+            assert!(!m.badges.contains(&"vision"), "{}", m.id);
+            if OFFICIAL_STOCK.contains(&m.id) {
+                assert!(m.abliterated.is_none(), "{}", m.id);
+                assert_eq!(m.uploader, Some("ggml-org"), "{}", m.id);
+                continue;
+            }
             let a = m
                 .abliterated
                 .unwrap_or_else(|| panic!("{} must be an uncensored build", m.id));
@@ -1172,9 +1194,17 @@ mod tests {
                 m.id,
                 a.method
             );
-            // No row claims vision: a picture is read only once the
-            // projector is on disk, and the router loads it then.
-            assert!(!m.badges.contains(&"vision"), "{}", m.id);
+        }
+        // Any explicit `disk_mb` must stay in lockstep with `total_download_mb`.
+        for m in all.iter() {
+            if let Some(disk_mb) = m.disk_mb {
+                assert_eq!(
+                    disk_mb,
+                    total_download_mb(m),
+                    "{}: disk_mb drifted from total_download_mb",
+                    m.id
+                );
+            }
         }
         // The defaults stay huihui-ai's Gemma 4 builds.
         for m in all.iter().filter(|m| m.is_chat() && !m.optional) {

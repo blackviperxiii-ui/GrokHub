@@ -134,6 +134,26 @@ static WARMING: AtomicBool = AtomicBool::new(false);
 /// The background reload beside a game (`Want::CoRun`) failed before loading a
 /// model; cleared once [`super::local_sampler`] consumes it or a new attempt starts.
 static CO_RUN_FAILED: AtomicBool = AtomicBool::new(false);
+static CO_RUN_THREAD: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
+
+#[cfg(test)]
+static SLOT_TESTS: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+pub(crate) fn test_lock() -> std::sync::MutexGuard<'static, ()> {
+    SLOT_TESTS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+pub(crate) fn join_co_run_for_test() {
+    let handle = CO_RUN_THREAD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    if let Some(h) = handle {
+        let _ = h.join();
+    }
+}
 
 /// Resets [`WARMING`] on drop so panics or early returns never strand it `true`.
 struct WarmingGuard;
@@ -723,7 +743,7 @@ fn spawn_llama(
     // A planned launch can save and restore its KV cache (see `local_kv`),
     // and a cold one wholly on the GPU with RAM short skips the page cache.
     if let Some(l) = launch {
-        let file_mb = std::fs::metadata(model).map_or(0, |m| m.len()) / (1024 * 1024);
+        let file_mb = nyx_core::gguf::model_bytes(model) / (1024 * 1024);
         let facts = super::local_warm::LoadFacts {
             whole_on_gpu: l.whole_on_gpu(),
             mlock: l.mlock && l.ple.is_none(),
@@ -947,11 +967,11 @@ fn load_bytes(model: &Path, launch: Option<&LaunchArgs>) -> u64 {
     let len = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.len());
     let drafter = launch
         .and_then(|l| l.draft.as_ref()?.model.as_deref())
-        .map_or(0, len);
+        .map_or(0, nyx_core::gguf::model_bytes);
     let projector = launch
         .and_then(|l| l.projector.as_ref())
         .map_or(0, |v| len(&v.file));
-    len(model) + drafter + projector
+    nyx_core::gguf::model_bytes(model) + drafter + projector
 }
 
 /// The error for a start planned as `prev` that ran out of memory;
@@ -1003,6 +1023,8 @@ fn start_planned(
     let mut gpu_backend: Option<Backend> = None;
     // The drafter came off after it stopped a start (see below).
     let mut dropped_draft = false;
+    // `after_oom` shed the drafter for this launch only.
+    let mut shed_draft_oom = false;
     // Whether the projector alone kept the last start from running (see
     // below).
     let mut blame = ProjectorBlame::default();
@@ -1070,6 +1092,8 @@ fn start_planned(
                 }
                 if dropped_draft {
                     super::local_spec::draft_broke_start();
+                } else if shed_draft_oom {
+                    super::local_spec::draft_shed_for_memory();
                 }
                 // The same launch ran without the projector, so this engine
                 // won't load it with this model (beside its drafter, when it
@@ -1164,7 +1188,12 @@ fn start_planned(
         };
         attempt += 1;
         match autoconfig::after_oom(prev, attempt) {
-            Retry::Again(next) => launch = Some(*next),
+            Retry::Again(next) => {
+                if prev.draft.is_some() && next.draft.is_none() {
+                    shed_draft_oom = true;
+                }
+                launch = Some(*next);
+            }
             Retry::SmallerModel => {
                 let smaller = autoconfig::catalog_model_for(&paths.model)
                     .and_then(|m| autoconfig::next_smaller(m.id))
@@ -1510,11 +1539,7 @@ fn resolve_model_file(config_dir: &Path) -> Option<PathBuf> {
         }
     }
     for path in own_files(config_dir) {
-        let model = path.file_name().and_then(|n| n.to_str()).and_then(|name| {
-            nyx_core::local_setup::local_models()
-                .iter()
-                .find(|m| m.is_chat() && m.file == name)
-        });
+        let model = super::local_swap::catalog_for(&path).filter(|m| m.is_chat());
         push_auto_file(&mut files, &mut seen, path, model);
     }
     if let Some(p) = nyx_core::local_picker::auto_home(&files) {
@@ -1537,7 +1562,7 @@ fn push_auto_file(
     if !path.is_file() || helper_gguf(&path) || !seen.insert(path.clone()) {
         return;
     }
-    let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    let bytes = nyx_core::gguf::model_bytes(&path);
     files.push(nyx_core::local_picker::AutoFile {
         path,
         model,
@@ -1563,8 +1588,7 @@ pub fn helper_gguf(path: &Path) -> bool {
     };
     name.to_ascii_lowercase().contains("mmproj")
         || local_models().iter().any(|m| {
-            matches!(m.kind, ModelKind::Drafter | ModelKind::VisionProjector)
-                && m.file.eq_ignore_ascii_case(name)
+            matches!(m.kind, ModelKind::Drafter | ModelKind::VisionProjector) && m.owns_file(name)
         })
 }
 
@@ -3833,7 +3857,11 @@ pub fn reload_beside_game(config_dir: &Path, model: PathBuf, mode: SidecarHolder
     *CO_RUN_PICK.lock().unwrap_or_else(|e| e.into_inner()) = Some(model.clone());
     let dir = config_dir.to_path_buf();
     let generation = WARM_GEN.load(Ordering::SeqCst);
-    std::thread::spawn(move || {
+    let mut slot = CO_RUN_THREAD.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(prev) = slot.take() {
+        let _ = prev.join();
+    }
+    let handle = std::thread::spawn(move || {
         let _warming = warming;
         // Declare after `_warming` so `co_run` marks failure before `WARMING` clears.
         let mut co_run = CoRunGuard { ok: false };
@@ -3858,6 +3886,7 @@ pub fn reload_beside_game(config_dir: &Path, model: PathBuf, mode: SidecarHolder
             local_gov::post_notice(&super::local_game_reload::loaded_notice(mode, &label));
         }
     });
+    *slot = Some(handle);
     true
 }
 

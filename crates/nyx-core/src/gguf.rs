@@ -532,10 +532,102 @@ pub fn parse_scan_info(r: &mut impl Read, file_bytes: u64) -> Result<GgufScanInf
     parse_inner(r, file_bytes, true)
 }
 
+/// Ordered sibling shard paths for a split GGUF filename (`<stem>-DDDDD-of-DDDDD.gguf`),
+/// or `None` when `path` does not follow llama.cpp's split-shard naming.
+pub fn split_shard_paths(path: &Path) -> Option<Vec<std::path::PathBuf>> {
+    let name = path.file_name()?.to_str()?;
+    let (stem, ext) = name.rsplit_once('.')?;
+    if !ext.eq_ignore_ascii_case("gguf") || stem.len() < 15 {
+        return None;
+    }
+    let suffix_start = stem.len() - 15;
+    if !stem.is_char_boundary(suffix_start) {
+        return None;
+    }
+    let (prefix, tail) = stem.split_at(suffix_start);
+    if prefix.is_empty() || !tail.starts_with('-') || &tail[6..10] != "-of-" {
+        return None;
+    }
+    let idx_str = &tail[1..6];
+    let cnt_str = &tail[10..15];
+    if !idx_str.bytes().all(|b| b.is_ascii_digit())
+        || !cnt_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let idx: u32 = idx_str.parse().ok()?;
+    let count: u32 = cnt_str.parse().ok()?;
+    if count < 2 || idx == 0 || idx > count || count > 99_999 {
+        return None;
+    }
+    let parent = path.parent();
+    Some(
+        (1..=count)
+            .map(|i| {
+                let shard = format!("{prefix}-{i:05}-of-{count:05}.{ext}");
+                match parent {
+                    Some(p) if !p.as_os_str().is_empty() => p.join(shard),
+                    _ => std::path::PathBuf::from(shard),
+                }
+            })
+            .collect(),
+    )
+}
+
+/// Existing shard files on disk for `path` (all present split shards in order,
+/// or `vec![path]` for a single-file GGUF).
+pub fn existing_shards(path: &Path) -> Vec<std::path::PathBuf> {
+    if let Some(shards) = split_shard_paths(path) {
+        let found: Vec<_> = shards.into_iter().filter(|p| p.is_file()).collect();
+        if !found.is_empty() {
+            return found;
+        }
+    }
+    if path.is_file() {
+        vec![path.to_path_buf()]
+    } else {
+        Vec::new()
+    }
+}
+
+/// Total bytes on disk across `path` and any present sibling GGUF shards.
+pub fn model_bytes(path: &Path) -> u64 {
+    let shards = existing_shards(path);
+    if shards.is_empty() {
+        std::fs::metadata(path).map_or(0, |m| m.len())
+    } else {
+        shards
+            .iter()
+            .map(|p| std::fs::metadata(p).map_or(0, |m| m.len()))
+            .sum()
+    }
+}
+
 pub fn read_meta(path: &Path) -> Result<GgufMeta, String> {
     let f = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let bytes = f.metadata().map(|m| m.len()).unwrap_or(0);
-    parse_meta(&mut BufReader::new(f), bytes)
+    let shard1_bytes = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let mut meta = parse_meta(&mut BufReader::new(f), shard1_bytes)?;
+    if let Some(shards) = split_shard_paths(path) {
+        let mut total_bytes = 0u64;
+        for shard in &shards {
+            if shard == path {
+                total_bytes = total_bytes.saturating_add(shard1_bytes);
+                continue;
+            }
+            let Ok(sf) = File::open(shard) else {
+                continue;
+            };
+            let s_bytes = sf.metadata().map(|m| m.len()).unwrap_or(0);
+            total_bytes = total_bytes.saturating_add(s_bytes);
+            if meta.is_moe()
+                && let Ok(info) = parse_scan_info(&mut BufReader::new(sf), s_bytes)
+            {
+                meta.expert_bytes = meta.expert_bytes.saturating_add(info.meta.expert_bytes);
+            }
+        }
+        meta.file_mb = total_bytes / (1_024 * 1_024);
+    }
+    Ok(meta)
 }
 
 pub fn read_scan_info(path: &Path) -> Result<GgufScanInfo, String> {
@@ -919,5 +1011,51 @@ mod tests {
         let meta = parse_meta(&mut raw.as_slice(), 100 * 1_024 * 1_024).unwrap();
         assert_eq!(meta.expert_bytes, 4_320);
         assert!(meta.is_moe());
+    }
+
+    #[test]
+    fn split_gguf_sums_all_shards_and_scans_continuation_experts() {
+        let dir = std::env::temp_dir().join(format!("gh-gguf-split-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Shard 1: metadata only (0 tensors), like Qwen4-35B-A3B shard 00001-of-00002.
+        let s1 = dir.join("model-00001-of-00002.gguf");
+        let h1 = Header::new()
+            .text("general.architecture", "qwen3moe")
+            .u32("qwen3moe.block_count", 2)
+            .u32("qwen3moe.context_length", 32_768)
+            .u32("qwen3moe.attention.head_count", 16)
+            .u32("qwen3moe.attention.head_count_kv", 4)
+            .u32("qwen3moe.embedding_length", 2_048)
+            .u32("qwen3moe.expert_count", 64);
+        std::fs::write(&s1, h1.bytes()).unwrap();
+
+        // Shard 2: continuation header + routed expert tensor + padding to 4 MiB.
+        let s2 = dir.join("model-00002-of-00002.gguf");
+        let h2 = Header::new().u32("split.no", 1).u32("split.count", 2);
+        let mut raw2 = b"GGUF".to_vec();
+        raw2.extend(3u32.to_le_bytes());
+        raw2.extend(1u64.to_le_bytes()); // 1 tensor
+        raw2.extend(h2.1.to_le_bytes());
+        raw2.extend(&h2.0);
+        let tname = "blk.0.ffn_gate_exps.weight";
+        raw2.extend((tname.len() as u64).to_le_bytes());
+        raw2.extend(tname.as_bytes());
+        raw2.extend(2u32.to_le_bytes());
+        raw2.extend(256u64.to_le_bytes());
+        raw2.extend(1_024u64.to_le_bytes()); // 1024 Q4_K blocks = 147_456 bytes
+        raw2.extend(12u32.to_le_bytes());
+        raw2.extend(0u64.to_le_bytes());
+        raw2.resize(4 * 1_024 * 1_024, 0);
+        std::fs::write(&s2, &raw2).unwrap();
+
+        let expected_bytes = h1.bytes().len() as u64 + raw2.len() as u64;
+        assert_eq!(model_bytes(&s1), expected_bytes);
+        assert_eq!(existing_shards(&s1), vec![s1.clone(), s2]);
+        let meta = read_meta(&s1).unwrap();
+        assert_eq!(meta.file_mb, expected_bytes / (1_024 * 1_024));
+        assert_eq!(meta.expert_bytes, 1_024 * 144);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
