@@ -11,12 +11,14 @@ mod elicit;
 mod headers;
 mod http;
 mod idem;
+mod launch;
 mod names;
 mod oauth;
 #[cfg(test)]
 mod readonly_tests;
 mod rpc;
 mod stdio;
+mod verify;
 
 pub use config::{
     config_file, import_documents, import_paths, is_desktop_server, load_servers, load_servers_for,
@@ -26,13 +28,17 @@ pub use elicit::{
     alias_elicit, attach_elicit, detach_elicit, unalias_elicit, ElicitInbox, ElicitNote, ElicitView,
 };
 pub(crate) use elicit::{
-    ask_secret, hook_session, offer_url, try_take_elicit, wait_elicit, ElicitAnswer,
+    ask_secret, attended, hook_session, offer_url, try_take_elicit, wait_elicit, ElicitAnswer,
 };
 
 #[cfg(test)]
-pub(crate) use oauth::tests::{approving_browser, AuthMcp};
+pub(crate) use oauth::tests::{approving_browser, AuthMcp, Fixture};
 
 pub(crate) use elicit::with_elicit;
+pub(crate) use launch::open_browser;
+pub(crate) use verify::{check as verify_server, Probe};
+#[cfg(test)]
+pub(crate) use launch::override_for_thread as override_browser;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
