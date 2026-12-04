@@ -1748,6 +1748,94 @@ pub fn unread_data(reply: &str, ran: &[Ran]) -> Vec<Finding> {
     out
 }
 
+/// Kind for a final reply that refuses a capability while a tool or route existed.
+pub const CAPABILITY_REFUSAL: &str = "capability_refusal";
+
+/// Cabin note lead when a capability refusal is sent back once with the tool index.
+pub const CAPABILITY_REFUSAL_NOTE_LEAD: &str = "You refused this ask, but a tool or route for it was offered this turn (or listed in the tool index). Call it now — if it is only in the index, load_tool_schema first — then do the work. Do not say you lack access. Hard limits only: money, sending, deleting, credentials, or Fix that needs you at the computer.";
+
+const REFUSAL_PHRASES: &[&str] = &[
+    "i can't",
+    "i cannot",
+    "i don't have access",
+    "i do not have access",
+    "not available in",
+];
+
+/// True hard-limit markers: rails, hard floor, and attended-only repair.
+const HARD_LIMIT_MARKERS: &[&str] = &[
+    "money rail:",
+    "send rail:",
+    "credentials rail:",
+    "hard floor:",
+    "at the computer",
+];
+
+fn normalize_reply(reply: &str) -> String {
+    reply.to_lowercase().replace('\u{2019}', "'")
+}
+
+/// The reply uses a capability-refusal phrase ("I can't", "I don't have access",
+/// "not available in").
+pub fn capability_refusal(reply: &str) -> bool {
+    let s = normalize_reply(reply);
+    REFUSAL_PHRASES.iter().any(|p| s.contains(p))
+}
+
+/// The reply already names a hard limit (money, send, credentials, hard floor,
+/// or Fix that needs the user at the computer). Those stay; they are not
+/// re-prompted.
+pub fn hard_limit_refusal(reply: &str) -> bool {
+    let s = normalize_reply(reply);
+    HARD_LIMIT_MARKERS.iter().any(|m| s.contains(m))
+}
+
+/// A tool was offered this turn, or the deferred tool index listed a route.
+pub fn tool_route_existed(offered: &[String], index: &str) -> bool {
+    !offered.is_empty() || !index.trim().is_empty()
+}
+
+/// Cabin note that re-prompts once with the offered tools and deferred index.
+pub fn capability_refusal_note(offered: &[String], index: &str) -> String {
+    let mut body = String::from(CAPABILITY_REFUSAL_NOTE_LEAD);
+    body.push_str("\n\nTools / index:\n");
+    if !offered.is_empty() {
+        body.push_str("already offered: ");
+        body.push_str(&offered.join(", "));
+        body.push('\n');
+    }
+    let trimmed = index.trim();
+    if !trimmed.is_empty() {
+        const INDEX_CAP: usize = 4_000;
+        if trimmed.len() > INDEX_CAP {
+            body.push_str(&trimmed[..INDEX_CAP]);
+            body.push_str("\n…");
+        } else {
+            body.push_str(trimmed);
+        }
+    }
+    body
+}
+
+/// Like [`unread_data`]: one finding when a capability refusal has a tool or
+/// route, and is not a hard-limit refusal. The detail is the cabin note.
+pub fn capability_refusal_finding(
+    reply: &str,
+    offered: &[String],
+    index: &str,
+) -> Option<Finding> {
+    if !capability_refusal(reply)
+        || hard_limit_refusal(reply)
+        || !tool_route_existed(offered, index)
+    {
+        return None;
+    }
+    Some(Finding {
+        kind: CAPABILITY_REFUSAL,
+        detail: capability_refusal_note(offered, index),
+    })
+}
+
 fn kinds_has(found: &[Finding], kind: &str) -> bool {
     found.iter().any(|f| f.kind == kind)
 }
@@ -2328,5 +2416,58 @@ mod tests {
     #[test]
     fn a_read_of_the_file_reply_from_a_real_read_is_unchanged() {
         assert!(unread_data("I read probe.txt: 3 lines.", &[tool("read_file", true)]).is_empty());
+    }
+
+    #[test]
+    fn a_capability_refusal_with_a_tool_is_a_finding() {
+        let offered = vec!["run_terminal_command".into()];
+        let found = capability_refusal_finding(
+            "I can't access your machine from here.",
+            &offered,
+            "",
+        )
+        .expect("refusal with shell offered");
+        assert_eq!(found.kind, CAPABILITY_REFUSAL);
+        assert!(found.detail.contains(CAPABILITY_REFUSAL_NOTE_LEAD));
+        assert!(found.detail.contains("already offered: run_terminal_command"));
+        assert!(found.detail.contains("load_tool_schema"));
+    }
+
+    #[test]
+    fn a_capability_refusal_with_only_the_index_is_a_finding() {
+        let found = capability_refusal_finding(
+            "I don't have access to your files.",
+            &[],
+            "web_fetch — fetch a page\nload_tool_schema — load a deferred tool",
+        )
+        .expect("refusal with index");
+        assert_eq!(found.kind, CAPABILITY_REFUSAL);
+        assert!(found.detail.contains("web_fetch — fetch a page"));
+    }
+
+    #[test]
+    fn hard_limit_and_no_tool_refusals_are_not_findings() {
+        let offered = vec!["run_terminal_command".into()];
+        assert!(capability_refusal_finding(
+            "I can't: money rail: the step names no amount, so the spend cap can't be checked.",
+            &offered,
+            "",
+        )
+        .is_none());
+        assert!(capability_refusal_finding(
+            "Fixing needs you at the computer, so I didn't change anything. Open Nyx Agent and press Fix it yourself.",
+            &offered,
+            "",
+        )
+        .is_none());
+        assert!(capability_refusal_finding(
+            "I can't access your machine from here.",
+            &[],
+            "",
+        )
+        .is_none());
+        assert!(capability_refusal_finding("Here is the result.", &offered, "").is_none());
+        assert!(capability_refusal("not available in this chat"));
+        assert!(capability_refusal("I cannot reach that path"));
     }
 }

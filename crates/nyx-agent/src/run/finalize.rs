@@ -114,6 +114,24 @@ pub(super) fn handle_empty_reply(
             }
         }
     }
+    // Same once-then-keep shape as unread: a capability refusal ("I can't",
+    // "I don't have access", "not available in") while a tool or route
+    // existed is dropped and sent back once with the tool index. Hard-limit
+    // refusals (money, send, credentials, hard floor, attended-only repair)
+    // are left alone.
+    if input.depth == 0 && !state.capability_refus_noted {
+        let offered = offered_tool_names(&state.last_tools);
+        let index = crate::tools::registry::deferred_index();
+        if let Some(finding) =
+            crate::post_check::capability_refusal_finding(last_assistant, &offered, &index)
+        {
+            state.capability_refus_noted = true;
+            crate::route::ladder::note_low_check();
+            drop_failed_draft(history, on_event, last_assistant);
+            history.push(cabin_note(&finding.detail));
+            return EmptyReplyOutcome::ContinueStep;
+        }
+    }
     // Item 24: the reply's totals, test counts, claimed commits,
     // pushes and edits, and what it says the checks found meet
     // this run's results. Again after more calls ran, so a reply
@@ -370,6 +388,20 @@ pub(super) fn handle_empty_reply(
         );
     }
     EmptyReplyOutcome::Finish(StopReason::EndTurn, state.stop_hook_active)
+}
+
+/// Names on the tool list this turn actually sent.
+fn offered_tool_names(tools: &[serde_json::Value]) -> Vec<String> {
+    tools
+        .iter()
+        .filter_map(|tool| {
+            let function = tool.get("function").unwrap_or(tool);
+            function
+                .get("name")
+                .and_then(|name| name.as_str())
+                .map(str::to_string)
+        })
+        .collect()
 }
 
 enum VerifyStep {

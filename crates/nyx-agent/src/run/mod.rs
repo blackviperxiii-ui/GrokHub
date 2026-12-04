@@ -335,6 +335,8 @@ struct TurnState {
     unbacked_noted: bool,
     announced_noted: bool,
     unread_noted: bool,
+    /// A capability-refusal reply was sent back once with the tool index.
+    capability_refus_noted: bool,
     announced_repair: bool,
     require_tool_next: bool,
     /// A chat-only turn whose model reached for a tool: the step ran again
@@ -459,6 +461,7 @@ impl TurnState {
             unbacked_noted: false,
             announced_noted: false,
             unread_noted: false,
+            capability_refus_noted: false,
             announced_repair: false,
             require_tool_next: false,
             tools_forced: false,
