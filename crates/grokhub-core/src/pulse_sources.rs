@@ -179,7 +179,10 @@ pub fn check_due(last_run_ms: u64, now_ms: u64, every_ms: u64, just_opened: bool
 }
 
 /// Most entries one source list holds.
-pub const LIST_MAX: usize = 30;
+pub const LIST_MAX: usize = 300;
+/// Entries of one source list a single check reads. A longer list is read in
+/// turns, so a big starter list never makes one check slow.
+pub const LIST_PER_RUN: usize = 16;
 /// Interest topics searched on Hacker News, Reddit and Web search per run.
 pub const TOPIC_QUERIES: usize = 3;
 /// Most results kept from one DuckDuckGo Lite page.
@@ -589,6 +592,29 @@ pub fn topic_queries(topics: &[String], run_index: u64) -> Vec<String> {
     out
 }
 
+/// What a post from this entry says it came from.
+pub fn source_name(kind: SourceKind, entry: &str) -> String {
+    match kind {
+        SourceKind::HackerNews => "Hacker News".into(),
+        SourceKind::Reddit => format!("r/{entry}"),
+        SourceKind::WebSearch => "Web search".into(),
+        SourceKind::GithubReleases => format!("{entry} on GitHub"),
+        SourceKind::YouTube => "YouTube".into(),
+        SourceKind::Rss => crate::pulse::source_host(entry).unwrap_or_else(|| "RSS".into()),
+    }
+}
+
+/// The part of a long list this check reads, wrapping around the end.
+fn list_window(list: &[String], run_index: u64) -> impl Iterator<Item = &String> {
+    let len = list.len();
+    let (start, take) = if len <= LIST_PER_RUN {
+        (0, len)
+    } else {
+        ((run_index as usize).wrapping_mul(LIST_PER_RUN) % len, LIST_PER_RUN)
+    };
+    (0..take).map(move |i| &list[(start + i) % len])
+}
+
 /// Every fetch for one run. `topics` strongest first, muted ones already left out.
 /// `run_index` rotates which weaker topics are searched (`topic_queries`).
 pub fn requests(s: &SourceSettings, topics: &[String], now_ms: u64) -> Vec<SourceReq> {
@@ -619,11 +645,11 @@ pub fn requests_for(
         }
     }
     if s.reddit {
-        for sub in &s.subreddits {
+        for sub in list_window(&s.subreddits, run_index) {
             out.push(SourceReq {
                 kind: SourceKind::Reddit,
                 url: format!("https://www.reddit.com/r/{sub}/hot.json?limit=15&raw_json=1"),
-                name: format!("r/{sub}"),
+                name: source_name(SourceKind::Reddit, sub),
                 topic: None,
             });
         }
@@ -650,31 +676,31 @@ pub fn requests_for(
         }
     }
     if s.github {
-        for repo in &s.repos {
+        for repo in list_window(&s.repos, run_index) {
             out.push(SourceReq {
                 kind: SourceKind::GithubReleases,
                 url: format!("https://github.com/{repo}/releases.atom"),
-                name: format!("{repo} on GitHub"),
+                name: source_name(SourceKind::GithubReleases, repo),
                 topic: None,
             });
         }
     }
     if s.youtube {
-        for id in &s.channels {
+        for id in list_window(&s.channels, run_index) {
             out.push(SourceReq {
                 kind: SourceKind::YouTube,
                 url: format!("https://www.youtube.com/feeds/videos.xml?channel_id={id}"),
-                name: "YouTube".into(),
+                name: source_name(SourceKind::YouTube, id),
                 topic: None,
             });
         }
     }
     if s.rss {
-        for url in &s.feeds {
+        for url in list_window(&s.feeds, run_index) {
             out.push(SourceReq {
                 kind: SourceKind::Rss,
                 url: url.clone(),
-                name: crate::pulse::source_host(url).unwrap_or_else(|| "RSS".into()),
+                name: source_name(SourceKind::Rss, url),
                 topic: None,
             });
         }
@@ -2510,6 +2536,48 @@ mod tests {
                 Some("https://b.thumbs.redditmedia.com/t.jpg?a=1&b=2"),
             ]
         );
+    }
+
+    #[test]
+    fn a_long_feed_list_is_read_in_turns_that_cover_every_entry() {
+        let mut s = SourceSettings::default();
+        for i in 0..40 {
+            s.feeds.push(format!("https://site{i}.test/feed"));
+        }
+        let feeds_in = |run: u64| -> Vec<String> {
+            requests_for(&s, &[], run, NOW)
+                .into_iter()
+                .filter(|r| r.kind == SourceKind::Rss)
+                .map(|r| r.url)
+                .collect()
+        };
+        let first = feeds_in(0);
+        assert_eq!(first.len(), LIST_PER_RUN);
+        assert_eq!(first[0], "https://site0.test/feed");
+        assert_eq!(first[15], "https://site15.test/feed");
+        assert_eq!(feeds_in(1)[0], "https://site16.test/feed");
+        let third = feeds_in(2);
+        assert_eq!(third[7], "https://site39.test/feed");
+        assert_eq!(third[8], "https://site0.test/feed");
+        let mut seen: Vec<String> = (0..5).flat_map(feeds_in).collect();
+        seen.sort();
+        seen.dedup();
+        assert_eq!(seen.len(), 40);
+    }
+
+    #[test]
+    fn a_short_feed_list_is_read_whole_every_time() {
+        let s = SourceSettings {
+            feeds: vec!["https://a.test/feed".into(), "https://b.test/feed".into()],
+            ..SourceSettings::default()
+        };
+        for run in 0..3 {
+            let n = requests_for(&s, &[], run, NOW)
+                .into_iter()
+                .filter(|r| r.kind == SourceKind::Rss)
+                .count();
+            assert_eq!(n, 2);
+        }
     }
 
     #[test]

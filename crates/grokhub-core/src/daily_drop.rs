@@ -24,8 +24,8 @@ pub const RECENT_URL_MAX: usize = 400;
 /// Titles kept for same-story dedupe alongside URLs.
 pub const RECENT_TITLE_MAX: usize = 80;
 
-/// Settings → Dreambeans → Daily drop. Off until the user turns it on; each source
-/// stays off until opted in.
+/// The daily drop switches. Off in the type's default; a missing `dailyDrop` entry in
+/// `app.json` is read as [`DailyDropSettings::all_on`], and one that is saved stays as saved.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DailyDropSettings {
@@ -46,6 +46,19 @@ pub struct DailyDropSettings {
 }
 
 impl DailyDropSettings {
+    /// Everything on: what a fresh install runs with now that Pulse manages its own sources.
+    pub fn all_on() -> Self {
+        Self {
+            enabled: true,
+            hacker_news: true,
+            reddit: true,
+            web_search: true,
+            github: true,
+            youtube: true,
+            rss: true,
+        }
+    }
+
     pub fn on(&self, kind: SourceKind) -> bool {
         match kind {
             SourceKind::HackerNews => self.hacker_news,
@@ -509,5 +522,13 @@ mod tests {
         let el = eligible_ranked(&s, &rows);
         assert_eq!(el.len(), 1);
         assert_eq!(el[0].item.kind, SourceKind::Reddit);
+    }
+
+    #[test]
+    fn all_on_turns_the_feature_and_every_source_on() {
+        let all = DailyDropSettings::all_on();
+        assert!(all.active());
+        assert!(SourceKind::ALL.iter().all(|k| all.on(*k)));
+        assert!(!DailyDropSettings::default().active());
     }
 }

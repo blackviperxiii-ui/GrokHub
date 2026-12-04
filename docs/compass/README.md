@@ -22,6 +22,7 @@ The format follows Meta's "compass, not encyclopedia" write-up (Engineering at M
 | [pc-health](pc-health.md) | Opt-in PC health while gaming: temps, throttle flags, post-session tips |
 | [learn](learn.md) | `crates/grokhub-core/src/learn/`: the learning engine's signal stream, beliefs, confidence ladder and files |
 | [ask-offers](ask-offers.md) | Repeated local asks → one Automate / Skill offer (intent × hour) |
+| [pulse-auto](pulse-auto.md) | Pulse runs itself: the interests box and the sources behind it update on their own, plus the free starter list |
 | [print-alerts](print-alerts.md) | Command Centre card 60: LAN 3D printer finish/fail Pulse alerts |
 | [home-assistant](home-assistant.md) | Order 973: first-class Home Assistant list/read/control with consent |
 | [hobby-paths](hobby-paths.md) | Know me hobby learning paths: opt-in tips, progress, Pulse cards |

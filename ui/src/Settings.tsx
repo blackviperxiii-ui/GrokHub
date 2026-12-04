@@ -34,7 +34,6 @@ import { KnowMe } from "./KnowMe";
 import { PcHealth } from "./PcHealth";
 import { ProfileSettings } from "./Profile";
 import { PulseAuto } from "./PulseAuto";
-import { PulseSources } from "./PulseSources";
 import { AiModels } from "./AiModels";
 import { LocalAi } from "./LocalAi";
 import { Permissions } from "./Permissions";
@@ -363,7 +362,6 @@ export function Settings({
             {section === "pulse" && caps.pulse && <SteamPulseSources />}
             {section === "pulse" && caps.pulse && caps.localAi && <LocalModelsSource />}
             {section === "pulse" && caps.pulse && <KnowMe />}
-            {section === "pulse" && caps.pulse && <PulseSources />}
             {section === "pulse" && caps.pulse && <PulseAuto />}
             {section === "pulse" && caps.pulse && <PcHealth />}
             {section === "localAi" && caps.localAi && (

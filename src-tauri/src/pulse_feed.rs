@@ -619,6 +619,7 @@ fn write_post(
         grokhub_core::interests::load(&config_dir.join(grokhub_core::interests::FILE_NAME));
     let cache_path = config_dir.join(ps::CACHE_FILE);
     let mut cache = ps::load_cache(&cache_path);
+    let _ = crate::pulse_auto::run(config_dir, &profile, &cache.source_bias);
     let taste_store = grokhub_core::card_taste::load(config_dir);
     let reactions_store =
         grokhub_core::reactions::load(&config_dir.join(grokhub_core::reactions::FILE_NAME));
@@ -1797,15 +1798,41 @@ mod tests {
         assert_eq!(state(&d.config).note, pw::NO_SOURCE);
     }
 
+    struct CountNet(std::sync::Mutex<Vec<String>>);
+
+    impl Net for CountNet {
+        fn source(&self, req: &SourceReq, _have: Option<&CacheEntry>) -> Fetched {
+            self.0.lock().unwrap().push(req.url.clone());
+            Fetched::Failed("offline".into())
+        }
+
+        fn page(&self, _url: &str) -> Result<String, String> {
+            Err("offline".into())
+        }
+
+        fn image(&self, _url: &str) -> Result<Vec<u8>, FetchErr> {
+            Err(FetchErr::Later("offline".into()))
+        }
+    }
+
     #[test]
-    fn no_interests_means_no_fetch_and_no_model_call() {
+    fn no_interests_still_reads_the_starter_sources_and_makes_no_model_call() {
         let d = dirs("empty");
         std::fs::remove_file(d.config.join(grokhub_core::interests::FILE_NAME)).expect("rm");
         let client = Script::new(&[]);
+        let net = CountNet(Default::default());
         assert_eq!(
-            run_once(&d.config, "grok-test", &client, &FakeNet, NOW),
-            Ok(Outcome::Nothing(NOTHING_TO_READ.into()))
+            run_once(&d.config, "grok-test", &client, &net, NOW),
+            Ok(Outcome::Nothing(
+                grokhub_core::update_feed::HONEST_EMPTY.into()
+            ))
         );
+        let urls = net.0.lock().unwrap().clone();
+        assert!(
+            urls.len() >= 16,
+            "a fresh install reads a spread of starter feeds: {urls:?}"
+        );
+        assert!(client.seen.lock().unwrap().is_empty(), "no model call");
     }
 
     const IDEAS: &str = r#"[{"title":"Rust 1.99 upgrade plan","description":"I can check which of your crates need changes for Rust 1.99.","emoji":"🦀","category":"productivity","action":"check my crates for Rust 1.99 upgrade work"},{"title":"Cheap flights","description":"Here are flights.","emoji":"✈️","category":"shopping","action":"find cheap flights"}]"#;

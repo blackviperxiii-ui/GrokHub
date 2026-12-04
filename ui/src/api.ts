@@ -4398,45 +4398,6 @@ export function interestAct(
   return invoke<InterestPage>("interest_act", { topic, act });
 }
 
-/** Settings → Pulse → Sources (src-tauri/src/pulse_digests.rs). */
-export interface DailyDropSettings {
-  enabled: boolean;
-  hackerNews: boolean;
-  reddit: boolean;
-  webSearch: boolean;
-  github: boolean;
-  youtube: boolean;
-  rss: boolean;
-}
-
-/** Kept as stored; no Settings control reads or changes it. */
-export interface HobbyPathSettings {
-  printing3d?: boolean;
-  modeling3d?: boolean;
-  rust?: boolean;
-  gameModding?: boolean;
-  digitalArt?: boolean;
-  cad?: boolean;
-  dailyMax?: number;
-}
-
-export interface PulseSourcesView {
-  dailyDrop: DailyDropSettings;
-  askOffersEnabled: boolean;
-  hobbyPaths: HobbyPathSettings;
-  releaseRadarOn: boolean;
-}
-
-export function getPulseSources(): Promise<PulseSourcesView> {
-  return invoke<PulseSourcesView>("get_pulse_sources");
-}
-
-export function savePulseSources(
-  view: PulseSourcesView,
-): Promise<PulseSourcesView> {
-  return invoke<PulseSourcesView>("save_pulse_sources", { view });
-}
-
 /** Settings → Permissions (src-tauri/src/permissions.rs). */
 export type RuleKind = "allow" | "ask" | "deny";
 
