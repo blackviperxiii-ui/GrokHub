@@ -1270,6 +1270,39 @@ pub fn pair_refusal(override_ngl: Option<u32>, a: &LaunchArgs, on_gpu: bool) -> 
     }
 }
 
+/// A model that can't run on this computer at all, as a start reports it.
+pub const NO_FIT: &str = "this model is too big for this computer";
+
+/// The least memory the model needs: its file and the shortest context at q4.
+/// `Some((need_mb, have_mb))` when that is more than the GPU memory and RAM
+/// the computer has in total (not just free right now), so no setting or
+/// closing of other apps could make it run. A mixture-of-experts model, or
+/// one with its embeddings kept on disk, can run past its memory, so it is
+/// never counted here.
+pub fn too_big_for_machine(p: &LocalProfile, meta: &GgufMeta, on_disk: bool) -> Option<(u64, u64)> {
+    if meta.is_moe() || on_disk {
+        return None;
+    }
+    let need = need_mb(meta, 4_096, KvType::Q4, 1);
+    let plan = p.device_plan();
+    let have = if plan.unified() {
+        p.ram_mb.max(plan.vram_mb())
+    } else {
+        p.ram_mb + plan.vram_mb()
+    };
+    (need > have).then_some((need, have))
+}
+
+/// [`NO_FIT`] with the numbers, in GB.
+pub fn no_fit_message((need_mb, have_mb): (u64, u64)) -> String {
+    let gb = |mb: u64| mb.div_ceil(1_024);
+    format!(
+        "{NO_FIT}: it needs about {} GB and this computer has {} GB of memory; pick a smaller model",
+        gb(need_mb),
+        have_mb / 1_024
+    )
+}
+
 /// A planned launch, its `autotune.json` key and folder.
 pub type Planned = (LaunchArgs, String, PathBuf);
 
@@ -1293,11 +1326,15 @@ pub fn launch_with(
         key,
         dir,
         refusal,
+        too_big,
         ..
     }) = planned(binary, model, free)
     else {
         return Ok(None);
     };
+    if let Some(sizes) = too_big {
+        return Err(no_fit_message(sizes));
+    }
     if let Some(r) = refusal {
         if let Ok(mut last) = LAST_REFUSAL.lock() {
             *last = Some((model.to_path_buf(), r));
@@ -1433,6 +1470,8 @@ struct Planning {
     /// Where a vision launch that doesn't fit was sized, for the hold that
     /// keeps a picture turn from tearing down the running model for it again.
     projector_refusal: Option<PairRefusal>,
+    /// The model can't fit this computer's total memory: (needed, installed) MB.
+    too_big: Option<(u64, u64)>,
 }
 
 fn planned(binary: &Path, model: &Path, free: Option<FreeNow>) -> Option<Planning> {
@@ -1476,6 +1515,9 @@ pub fn vision_launch_with(
     let Some(p) = planned_as(binary, model, free, false, Some(&projector)) else {
         return Ok(None);
     };
+    if let Some(sizes) = p.too_big {
+        return Err(no_fit_message(sizes));
+    }
     if !p.projector_fits {
         return Err(PROJECTOR_NO_ROOM.into());
     }
@@ -1767,6 +1809,7 @@ fn planned_as(
             }
         });
     let projector_refusal = (!projector_fits).then(|| refusal_of(&p, &args, state, now));
+    let too_big = too_big_for_machine(&p, &meta, ple.is_some());
     Some(Planning {
         args,
         plan,
@@ -1775,6 +1818,7 @@ fn planned_as(
         refusal,
         projector_fits,
         projector_refusal,
+        too_big,
     })
 }
 

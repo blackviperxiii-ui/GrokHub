@@ -2073,3 +2073,99 @@ fn a_whole_gpu_run_far_slower_than_the_cpu_marks_its_backend_failed() {
     forget_profile();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_model_bigger_than_the_computers_whole_memory_is_too_big() {
+    let small = machine(
+        vec![],
+        8_192,
+        Some(6_000),
+        CpuInfo::new(8, 4, 0, CpuSimd::Avx2),
+    );
+    let huge = GgufMeta {
+        file_mb: 40_000,
+        ..dense_12b()
+    };
+    // 40,000 MB file + 4,096-token q4 KV + 512 + 32 MB of buffers.
+    let (need, have) = too_big_for_machine(&small, &huge, false).expect("too big");
+    assert_eq!(have, 8_192);
+    assert_eq!(need, 40_000 + kv_mb_for(&huge, 4_096, KvType::Q4, 1) + 544);
+    assert_eq!(
+        no_fit_message((need, have)),
+        format!(
+            "this model is too big for this computer: it needs about {} GB and this computer has 8 GB of memory; pick a smaller model",
+            need.div_ceil(1_024)
+        )
+    );
+}
+
+#[test]
+fn the_gpu_and_the_ram_add_up_but_a_unified_pool_counts_once() {
+    let model = GgufMeta {
+        file_mb: 30_000,
+        ..dense_12b()
+    };
+    // A discrete card adds its VRAM to the RAM; an APU's shared pool is
+    // counted once, so halving it leaves too little.
+    assert_eq!(too_big_for_machine(&rtx_4070_laptop(), &model, false), None);
+    let mut apu = machine(
+        vec![Gpu {
+            unified: true,
+            ..gpu(GpuVendor::Amd, "AMD Radeon 890M", 32_768, None)
+        }],
+        32_768,
+        Some(24_000),
+        CpuInfo::new(16, 8, 0, CpuSimd::Avx2),
+    );
+    assert_eq!(too_big_for_machine(&apu, &model, false), None);
+    apu.ram_mb = 16_384;
+    apu.gpus[0].vram_mb = 16_384;
+    let (_, have) = too_big_for_machine(&apu, &model, false).expect("too big");
+    assert_eq!(have, 16_384);
+}
+
+#[test]
+fn an_expert_model_or_one_with_disk_embeddings_is_never_called_too_big() {
+    let small = machine(
+        vec![],
+        8_192,
+        Some(6_000),
+        CpuInfo::new(8, 4, 0, CpuSimd::Avx2),
+    );
+    let huge = GgufMeta {
+        file_mb: 40_000,
+        ..dense_12b()
+    };
+    assert_eq!(too_big_for_machine(&small, &huge, true), None);
+    let moe = GgufMeta {
+        expert_count: 128,
+        expert_bytes: 30_000 << 20,
+        ..huge
+    };
+    assert_eq!(too_big_for_machine(&small, &moe, false), None);
+}
+
+#[test]
+fn a_launch_that_cannot_fit_is_refused_instead_of_started_at_4096_q4() {
+    let _one = LIVE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let root = std::env::temp_dir().join(format!("grokhub-too-big-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("bin")).unwrap();
+    let binary = root.join("bin").join("llama-server");
+    std::fs::write(&binary, b"").unwrap();
+    let model = root.join("tiny.gguf");
+    std::fs::write(&model, tiny_gguf()).unwrap();
+    let tiny = machine(vec![], 256, Some(200), CpuInfo::new(4, 4, 0, CpuSimd::Avx2));
+    set_profile(tiny, root.join("local"));
+    let err = launch_for(&binary, &model).expect_err("refused");
+    assert!(
+        err.starts_with("this model is too big for this computer: it needs about "),
+        "{err}"
+    );
+    assert!(
+        err.ends_with("and this computer has 0 GB of memory; pick a smaller model"),
+        "{err}"
+    );
+    forget_profile();
+    let _ = std::fs::remove_dir_all(root);
+}
