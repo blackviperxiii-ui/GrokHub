@@ -2352,3 +2352,43 @@ fn the_idle_timer_leaves_alone_what_is_already_light_or_fixed() {
         assert_eq!(swap_back(&s), None, "{what}");
     }
 }
+
+#[test]
+fn sharded_catalog_for_with_own_and_on_disk_require_complete_shards() {
+    let dir = crate::harness::test_dir("swap-sharded-complete");
+    let m_qwen4 = nyx_core::local_setup::model_by_id("qwen4-35b-a3b-q4_k_m").unwrap();
+    let s1 = dir.join(m_qwen4.shards[0].file);
+
+    assert_eq!(catalog_for(&s1).map(|m| m.id), Some(m_qwen4.id));
+
+    // Only shard 1 present: neither on_disk nor with_own may treat it as ready.
+    std::fs::File::create(&s1)
+        .unwrap()
+        .set_len(m_qwen4.shards[0].bytes)
+        .unwrap();
+    assert!(
+        on_disk(std::slice::from_ref(&dir)).is_empty(),
+        "incomplete sharded download must not enter on_disk"
+    );
+    assert!(
+        with_own(Vec::new(), std::slice::from_ref(&s1)).is_empty(),
+        "with_own must reject shard 1 when continuation shards are missing"
+    );
+
+    // All shards present with exact catalog byte lengths: both on_disk and with_own accept it.
+    for s in &m_qwen4.shards[1..] {
+        std::fs::File::create(dir.join(s.file))
+            .unwrap()
+            .set_len(s.bytes)
+            .unwrap();
+    }
+    let found = on_disk(std::slice::from_ref(&dir));
+    assert_eq!(found.len(), 1);
+    assert_eq!((found[0].0.id, &found[0].1), (m_qwen4.id, &s1));
+
+    let own = with_own(Vec::new(), std::slice::from_ref(&s1));
+    assert_eq!(own.len(), 1);
+    assert_eq!((own[0].0.id, &own[0].1), (m_qwen4.id, &s1));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+

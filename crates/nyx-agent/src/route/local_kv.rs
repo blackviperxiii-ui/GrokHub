@@ -75,7 +75,12 @@ pub fn snapshot_name(model: &Path, model_len: u64, engine_len: u64, a: &LaunchAr
 /// [`snapshot_name`] for a server started from `binary` and `model`.
 fn name_for(binary: &Path, model: &Path, a: &LaunchArgs) -> Option<String> {
     let len = |p: &Path| std::fs::metadata(p).map(|m| m.len()).ok();
-    Some(snapshot_name(model, len(model)?, len(binary)?, a))
+    let model_len = if model.is_file() {
+        Some(nyx_core::gguf::model_bytes(model))
+    } else {
+        None
+    };
+    Some(snapshot_name(model, model_len?, len(binary)?, a))
 }
 
 fn slot_call(base_url: &str, token: &str, action: &str, file: &str) -> Result<Value, String> {

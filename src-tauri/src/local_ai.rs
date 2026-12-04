@@ -460,7 +460,7 @@ fn row(p: &Profile, x: &Pick, bench: &BenchCache) -> ModelRow {
     ModelRow {
         id: m.id.into(),
         name: m.name.into(),
-        size: ls::size_label(m.download_mb),
+        size: ls::size_label(ls::total_download_mb(m)),
         quant: m.quant.into(),
         ctx: m.ctx_default,
         tok_s: speed(p, m, bench),
@@ -480,7 +480,7 @@ pub fn file_row(path: &Path, bytes: u64, source: &'static str, seen: &[String]) 
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let third_party = !ls::local_models().iter().any(|m| m.file == name);
+    let third_party = !ls::local_models().iter().any(|m| m.owns_file(&name));
     let abliterated = ls::file_is_uncensored(&name);
     let shown = path.display().to_string();
     FileRow {

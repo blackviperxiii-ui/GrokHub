@@ -48,7 +48,13 @@ vi.mock("./LocalAi", () => ({
 vi.mock("./AiModels", () => ({ AiModels: () => <p>AI models panel</p> }));
 vi.mock("./WebAccess", () => ({ WebAccess: () => <p>Web access panel</p> }));
 vi.mock("./Labs", () => ({ Labs: () => <p>Labs panel</p> }));
-vi.mock("./Personality", () => ({ Personality: () => <p>Personality panel</p> }));
+const personality = vi.hoisted(() => ({ throws: false }));
+vi.mock("./Personality", () => ({
+  Personality: () => {
+    if (personality.throws) throw new Error("personality blew up");
+    return <p>Personality panel</p>;
+  },
+}));
 vi.mock("./Playbooks", () => ({ Playbooks: () => <p>Playbooks panel</p> }));
 vi.mock("./Workflows", () => ({ Workflows: () => <p>Workflows panel</p> }));
 vi.mock("./Interests", () => ({ Interests: () => <p>Interests panel</p> }));
@@ -170,6 +176,27 @@ describe("Settings", () => {
     for (const fn of Object.values(api)) fn.mockReset();
     api.getSettings.mockResolvedValue(shape({}));
     api.getAutostart.mockResolvedValue(false);
+    personality.throws = false;
+  });
+
+  it("a section that throws keeps both menus, and another section still opens", async () => {
+    personality.throws = true;
+    const quiet = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      render(<Settings caps={DESKTOP} />);
+      await screen.findByLabelText("Let Nyx Agent control the desktop");
+      await openSection("Personality");
+      expect(await screen.findByRole("alert")).toHaveTextContent("This page hit a snag: personality blew up");
+      expect(screen.getByRole("navigation", { name: "Settings categories" })).toBeInTheDocument();
+      expect(sideMenu()).toBeInTheDocument();
+
+      personality.throws = false;
+      await openSection("Appearance");
+      expect(screen.queryByRole("alert")).toBeNull();
+      expect(screen.getByRole("region", { name: "Appearance" })).toBeInTheDocument();
+    } finally {
+      quiet.mockRestore();
+    }
   });
 
   it("General saves desktop control, keeping what Defaults and Behavior saved", async () => {

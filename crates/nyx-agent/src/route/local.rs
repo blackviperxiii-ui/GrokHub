@@ -689,7 +689,7 @@ pub fn is_coding_local_id(id: &str) -> bool {
         .any(|m| {
             let cat = coding_key(m.id);
             let name = coding_key(m.name);
-            let file = coding_key(m.file);
+            let file = coding_key(m.shards.first().map_or(m.file, |s| s.file));
             // Stock gpt-oss builds suffered Harmony tool-call parse failures;
             // only the heretic/uncensored gpt-oss row qualifies for coding routing.
             if cat.contains("gptoss") && !nyx_core::local_setup::file_is_uncensored(bare) {
@@ -1528,15 +1528,6 @@ pub(super) fn serve_request_noting(
         super::local_vision::note_waited();
     }
     super::local_sidecar::take_ask_outcome();
-    if heavy(class_norm, tokens) && super::local_gov::level() != Level::RampUp {
-        match super::local_gov::wait_for_ramp_up(HEAVY_WAIT, &|| cancel.is_cancelled()) {
-            None => return Err(ClientError::Cancelled),
-            Some(Level::Unload) => {
-                return Err(ClientError::Protocol(LOCAL_PAUSED_MSG.into()));
-            }
-            Some(_) => {}
-        }
-    }
     // Arm surface guards BEFORE checking needs_loading_note_for so the
     // loading note and runtime acquisition observe the exact same swap plan.
     let code_local_only = crate::code_panel::call_code_local_only(&req.conversation_id, "");

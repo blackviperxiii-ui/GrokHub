@@ -262,9 +262,9 @@ pub fn projector_mem(
     }
 }
 
-/// Megabytes in a file on disk, or 0.
+/// Megabytes in a file (or split GGUF shard set) on disk, or 0.
 fn file_mb(p: &Path) -> u64 {
-    std::fs::metadata(p).map_or(0, |m| m.len() / (1024 * 1024))
+    nyx_core::gguf::model_bytes(p) / (1024 * 1024)
 }
 
 /// The loaded chat server as an entry.

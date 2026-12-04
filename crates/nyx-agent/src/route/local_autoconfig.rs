@@ -380,10 +380,33 @@ fn gaming_test() -> bool {
 /// [`on_cpu`] for Gaming mode: half the threads (at least two), so the
 /// game keeps the GPU and most of the CPU.
 pub fn gaming_launch(prev: &LaunchArgs) -> LaunchArgs {
-    let threads = (prev.cpu_threads / 2).max(2).min(prev.cpu_threads.max(1));
+    gaming_launch_in(prev, GovState::Normal, None)
+}
+
+/// [`gaming_launch`] aware of the governor `state` that built `prev` and any
+/// explicit `threads` override: under [`GovState::Throttle`], `prev.cpu_threads`
+/// was already halved by [`launch_threads`], so it is not halved a second time.
+pub fn gaming_launch_in(
+    prev: &LaunchArgs,
+    state: GovState,
+    pinned_threads: Option<u32>,
+) -> LaunchArgs {
+    let threads = if let Some(t) = pinned_threads {
+        t.max(1)
+    } else if state == GovState::Throttle {
+        prev.cpu_threads.max(2).min(prev.cpu_threads.max(1))
+    } else {
+        (prev.cpu_threads / 2).max(2).min(prev.cpu_threads.max(1))
+    };
     LaunchArgs {
         threads,
-        threads_batch: prev.threads_batch.map(|t| (t / 2).max(threads)),
+        threads_batch: prev.threads_batch.map(|t| {
+            if state == GovState::Throttle {
+                t.max(threads)
+            } else {
+                (t / 2).max(threads)
+            }
+        }),
         ..on_cpu(prev)
     }
 }
@@ -832,19 +855,38 @@ pub enum Retry {
     SmallerModel,
 }
 
-/// After the `attempt`th out-of-memory failure: 10% fewer GPU layers (for
-/// MoE, 10% more layers' experts in RAM), up to [`MAX_OOM_RETRIES`] times,
-/// then the next smaller model. A model with a drafter goes straight to a
-/// smaller model: the pair never splits, and fewer layers leave no room for
-/// the drafter anyway.
+/// After the `attempt`th out-of-memory failure: shed a draft model first, drop
+/// `--fit on`, shrink large context windows, then step down GPU layers (for
+/// MoE, step more layers' experts into RAM), up to [`MAX_OOM_RETRIES`] times
+/// before asking for a smaller model.
 pub fn after_oom(prev: &LaunchArgs, attempt: u8) -> Retry {
-    if attempt > MAX_OOM_RETRIES || prev.draft.is_some() {
+    if attempt > MAX_OOM_RETRIES {
         return Retry::SmallerModel;
+    }
+    if prev.draft.is_some() {
+        return Retry::Again(Box::new(LaunchArgs {
+            draft: None,
+            ..prev.clone()
+        }));
     }
     if prev.fit {
         return Retry::Again(Box::new(fallback_from_fit(prev)));
     }
+    if prev.ctx > PARTIAL_CTX_CAP {
+        return Retry::Again(Box::new(LaunchArgs {
+            ctx: (prev.ctx / 2).max(4_096),
+            kv: KvType::Q4,
+            ..prev.clone()
+        }));
+    }
     if prev.ngl == 0 {
+        if prev.ctx > 4_096 || prev.kv != KvType::Q4 {
+            return Retry::Again(Box::new(LaunchArgs {
+                ctx: (prev.ctx / 2).max(4_096),
+                kv: KvType::Q4,
+                ..prev.clone()
+            }));
+        }
         return Retry::SmallerModel;
     }
     let blocks = prev.all_layers.saturating_sub(1);
@@ -1289,10 +1331,16 @@ pub const NO_FIT: &str = "this model is too big for this computer";
 /// one with its embeddings kept on disk, can run past its memory, so it is
 /// never counted here.
 pub fn too_big_for_machine(p: &LocalProfile, meta: &GgufMeta, on_disk: bool) -> Option<(u64, u64)> {
-    if meta.is_moe() || on_disk {
-        return None;
-    }
-    let need = need_mb(meta, 4_096, KvType::Q4, 1);
+    let weights_mb = if meta.is_moe() {
+        let experts = expert_share_mb(meta);
+        let active = (experts.saturating_mul(2) / u64::from(meta.expert_count.max(2))).max(1);
+        meta.file_mb.saturating_sub(experts) + active
+    } else if on_disk {
+        meta.file_mb / 2
+    } else {
+        meta.file_mb
+    };
+    let need = weights_mb + kv_mb_for(meta, 4_096, KvType::Q4, 1) + overhead_mb(4_096);
     let plan = p.device_plan();
     let have = if plan.unified() {
         p.ram_mb.max(plan.vram_mb())
@@ -1304,11 +1352,11 @@ pub fn too_big_for_machine(p: &LocalProfile, meta: &GgufMeta, on_disk: bool) -> 
 
 /// [`NO_FIT`] with the numbers, in GB.
 pub fn no_fit_message((need_mb, have_mb): (u64, u64)) -> String {
-    let gb = |mb: u64| mb.div_ceil(1_024);
+    let gb = |mb: u64| (mb + 512) / 1_024;
+    let have = gb(have_mb);
+    let need = gb(need_mb).max(if need_mb > have_mb { have + 1 } else { 0 });
     format!(
-        "{NO_FIT}: it needs about {} GB and this computer has {} GB of memory; pick a smaller model",
-        gb(need_mb),
-        have_mb / 1_024
+        "{NO_FIT}: it needs about {need} GB and this computer has {have} GB of memory; pick a smaller model"
     )
 }
 
@@ -1688,9 +1736,9 @@ fn planned_as(
     // Plan against the memory free right now, not the probe's at setup.
     let now = free.unwrap_or_else(|| probe.as_ref().map(|f| f()).unwrap_or_default());
     let p = with_free_now(p, now);
-    let meta = gguf::read_meta(model).ok()?;
+    let mut meta = gguf::read_meta(model).ok()?;
     let backend = backend_for(&p, binary);
-    let bytes = std::fs::metadata(model).map(|m| m.len()).unwrap_or(0);
+    let bytes = gguf::model_bytes(model);
     let key = tune_key(model, bytes, &p, backend);
     let flags = local_spec::help_flags(binary);
     let device = device_label(&p, backend);
@@ -1700,6 +1748,18 @@ fn planned_as(
     let projector_mb = projector.map_or(0, |v| v.mb);
     let coding = is_coding_model(model);
     let catalog = catalog_model_for(model);
+    if let Some(cat) = catalog {
+        let disk_shard_mb = cat
+            .shards
+            .iter()
+            .filter(|s| s.place == local_setup::ShardPlace::Disk)
+            .map(|s| s.bytes)
+            .sum::<u64>()
+            / (1_024 * 1_024);
+        if disk_shard_mb > 0 && meta.file_mb > disk_shard_mb {
+            meta.file_mb -= disk_shard_mb;
+        }
+    }
     let ple = catalog.and_then(|m| m.disk_shard()).map(|s| {
         model
             .parent()
@@ -1776,7 +1836,7 @@ fn planned_as(
             args.ctx = ram.ctx;
             args.kv = ram.kv;
         }
-        args = gaming_launch(&args);
+        args = gaming_launch_in(&args, state, o.threads);
         plan = launch(&args, local_spec::GAMING_DEVICE, pairing);
         args.draft = plan.draft.clone().map(Box::new);
     }
@@ -1873,9 +1933,9 @@ pub fn is_coding_model(model: &Path) -> bool {
 /// The catalog row for a model file, for [`next_smaller`].
 pub fn catalog_model_for(model: &Path) -> Option<&'static LocalModel> {
     let name = model.file_name()?.to_str()?;
-    local_setup::local_models().iter().find(|m| {
-        (!m.file.is_empty() && m.file == name) || m.shards.first().is_some_and(|s| s.file == name)
-    })
+    local_setup::local_models()
+        .iter()
+        .find(|m| m.matches_entry_file(name))
 }
 
 #[cfg(test)]

@@ -1,0 +1,2 @@
+- Fix multi-shard GGUF sizing, MoE expert byte scanning across continuation shards, mlock/KV/page-cache accounting, sharded catalog matching, and shard-1-last download completion checks across Local AI and router autoconfig.
+- Shed draft models and oversize context windows on out-of-memory retries before stepping down to a smaller model, guard `too_big_for_machine` for large MoE/PLE models, and avoid halving CPU threads twice when launching beside a game under governor throttle.

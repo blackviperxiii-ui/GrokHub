@@ -86,6 +86,34 @@ mod game_reload {
     use nyx_core::local_setup;
 
     const GRANITE: &str = "ibm-granite4.2-3b-heretic-q4_k_m";
+    const BASE_MS: u64 = 1_000_000_000;
+
+    struct ReloadTestGuard {
+        _gov: std::sync::MutexGuard<'static, ()>,
+        _sidecar: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl ReloadTestGuard {
+        fn lock() -> Self {
+            let gov = local_gov::test_lock();
+            let sidecar = local_sidecar::test_lock();
+            local_sidecar::join_co_run_for_test();
+            let _ = local_sidecar::take_co_run_failed();
+            local_gov::reset_for_test();
+            Self {
+                _gov: gov,
+                _sidecar: sidecar,
+            }
+        }
+    }
+
+    impl Drop for ReloadTestGuard {
+        fn drop(&mut self) {
+            local_sidecar::join_co_run_for_test();
+            let _ = local_sidecar::take_co_run_failed();
+            local_gov::reset_for_test();
+        }
+    }
 
     fn dir_with_light_model(name: &str) -> PathBuf {
         let dir = crate::harness::test_dir(name);
@@ -112,22 +140,20 @@ mod game_reload {
     }
 
     fn start_game(sampler: &mut Sampler, dir: &Path, base: u64) {
-        sampler.step(dir, &game_signals(), Some(room(20_000)));
-        sampler.observe(&game_signals(), base);
+        sampler.step_at(dir, &game_signals(), Some(room(20_000)), base);
         assert_eq!(local_gov::level(), Level::Unload);
     }
 
     #[test]
     fn a_settled_game_with_room_and_recent_use_starts_a_light_model_beside_it() {
-        let _lock = local_gov::test_lock();
-        local_gov::reset_for_test();
+        let _guard = ReloadTestGuard::lock();
         let dir = dir_with_light_model("game-reload-on");
-        let base = now_ms();
+        let base = BASE_MS;
         note_local_use(SidecarHolder::Chat, base - 60_000);
         let mut sampler = Sampler::new();
         start_game(&mut sampler, &dir, base);
         let s = game_signals();
-        for i in 0..3u64 {
+        for i in 1..3u64 {
             sampler.tick_game_reload(&dir, &s, Some(room(20_000)), true, base + i * 10_000);
             assert!(!sampler.game.co_run, "still loading at {}s", i * 10);
         }
@@ -138,15 +164,13 @@ mod game_reload {
         // The sampler's own next game sample keeps it at Throttle.
         sampler.observe(&s, base + 32_000);
         assert_eq!(local_gov::level(), Level::Throttle);
-        local_gov::reset_for_test();
     }
 
     #[test]
     fn nothing_starts_while_free_memory_is_still_moving() {
-        let _lock = local_gov::test_lock();
-        local_gov::reset_for_test();
+        let _guard = ReloadTestGuard::lock();
         let dir = dir_with_light_model("game-reload-loading");
-        let base = now_ms();
+        let base = BASE_MS;
         note_local_use(SidecarHolder::Chat, base - 60_000);
         let mut sampler = Sampler::new();
         start_game(&mut sampler, &dir, base);
@@ -155,39 +179,41 @@ mod game_reload {
             .into_iter()
             .enumerate()
         {
-            sampler.tick_game_reload(&dir, &s, Some(room(free)), true, base + i as u64 * 10_000);
+            sampler.tick_game_reload(
+                &dir,
+                &s,
+                Some(room(free)),
+                true,
+                base + (i as u64 + 1) * 10_000,
+            );
         }
         assert!(!sampler.game.co_run);
         assert!(!sampler.game.attempted);
         assert_eq!(local_gov::level(), Level::Unload);
-        local_gov::reset_for_test();
     }
 
     #[test]
     fn nothing_starts_when_the_last_local_use_was_over_an_hour_ago() {
-        let _lock = local_gov::test_lock();
-        local_gov::reset_for_test();
+        let _guard = ReloadTestGuard::lock();
         let dir = dir_with_light_model("game-reload-stale");
-        let base = now_ms();
+        let base = BASE_MS;
         note_local_use(SidecarHolder::Chat, base - 3_600_001);
         let mut sampler = Sampler::new();
         start_game(&mut sampler, &dir, base);
         let s = game_signals();
-        for i in 0..6u64 {
+        for i in 1..6u64 {
             sampler.tick_game_reload(&dir, &s, Some(room(20_000)), true, base + i * 10_000);
         }
         assert!(!sampler.game.co_run);
         assert_eq!(sampler.game.last_hold, Some(Hold::NoRecentUse));
         assert_eq!(local_gov::level(), Level::Unload);
-        local_gov::reset_for_test();
     }
 
     #[test]
     fn nothing_starts_when_the_games_setting_is_off() {
-        let _lock = local_gov::test_lock();
-        local_gov::reset_for_test();
+        let _guard = ReloadTestGuard::lock();
         let dir = dir_with_light_model("game-reload-off");
-        let base = now_ms();
+        let base = BASE_MS;
         note_local_use(SidecarHolder::Chat, base - 60_000);
         for rules in [
             Rules {
@@ -208,35 +234,32 @@ mod game_reload {
             assert!(!sampler.game.co_run);
             assert_eq!(sampler.game.last_hold, Some(Hold::Off));
         }
-        local_gov::reset_for_test();
     }
 
     #[test]
     fn the_game_ending_clears_the_hold_at_throttle() {
-        let _lock = local_gov::test_lock();
-        local_gov::reset_for_test();
+        let _guard = ReloadTestGuard::lock();
         let dir = dir_with_light_model("game-reload-end");
-        let base = now_ms();
+        let base = BASE_MS;
         note_local_use(SidecarHolder::Chat, base - 60_000);
         let mut sampler = Sampler::new();
         start_game(&mut sampler, &dir, base);
         let s = game_signals();
-        for i in 0..4u64 {
+        for i in 1..4u64 {
             sampler.tick_game_reload(&dir, &s, Some(room(20_000)), true, base + i * 10_000);
         }
         assert!(sampler.game.co_run);
+        local_sidecar::join_co_run_for_test();
         sampler.tick_game_reload(&dir, &Signals::default(), None, false, base + 40_000);
         assert!(!sampler.game.co_run);
         assert!(!sampler.game.attempted);
-        local_gov::reset_for_test();
     }
 
     #[test]
     fn reload_beside_game_returning_false_does_not_reset_attempted_or_retry_every_10s() {
-        let _lock = local_gov::test_lock();
-        local_gov::reset_for_test();
+        let _guard = ReloadTestGuard::lock();
         let dir = dir_with_light_model("game-reload-false");
-        let base = now_ms();
+        let base = BASE_MS;
         note_local_use(SidecarHolder::Chat, base - 60_000);
         let mut sampler = Sampler::new();
         start_game(&mut sampler, &dir, base);
@@ -261,32 +284,27 @@ mod game_reload {
             assert!(sampler.game.attempted);
             assert_eq!(local_gov::level(), Level::Unload);
         }
-        local_gov::reset_for_test();
     }
 
     #[test]
     fn failed_async_co_run_load_clears_co_run_and_restores_unload() {
-        let _lock = local_gov::test_lock();
-        local_gov::reset_for_test();
+        let _guard = ReloadTestGuard::lock();
         let dir = dir_with_light_model("game-reload-async-fail");
-        let base = now_ms();
+        let base = BASE_MS;
         note_local_use(SidecarHolder::Chat, base - 60_000);
         let mut sampler = Sampler::new();
         start_game(&mut sampler, &dir, base);
         let s = game_signals();
 
-        for i in 0..4u64 {
+        for i in 1..4u64 {
             sampler.tick_game_reload(&dir, &s, Some(room(20_000)), true, base + i * 10_000);
         }
         assert!(sampler.game.co_run);
         assert!(sampler.game.attempted);
         assert_eq!(local_gov::level(), Level::Throttle);
 
-        // Wait for the spawned `Want::CoRun` thread to fail (no runtime binary in `dir`).
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while local_sidecar::is_loaded_or_loading() && std::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+        // Deterministically join the spawned `Want::CoRun` thread (no runtime binary in `dir`).
+        local_sidecar::join_co_run_for_test();
         assert!(
             !local_sidecar::is_loaded_or_loading(),
             "WARMING must clear once the async load finishes"
@@ -301,6 +319,5 @@ mod game_reload {
         sampler.tick_game_reload(&dir, &s, Some(room(20_000)), true, base + 40_000);
         assert!(!sampler.game.co_run);
         assert_eq!(local_gov::level(), Level::Unload);
-        local_gov::reset_for_test();
     }
 }

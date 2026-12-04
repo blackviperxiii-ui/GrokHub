@@ -636,12 +636,6 @@ pub const SLASH_COMMANDS: &[SlashDef] = &[
         run_on_pick: true,
     },
     SlashDef {
-        cmd: "/worktree",
-        hint: "Next chat in a git worktree",
-        insert: "/worktree",
-        run_on_pick: true,
-    },
-    SlashDef {
         cmd: "/room",
         hint: "Speak the room — stage a project",
         insert: "/room ",
@@ -649,7 +643,7 @@ pub const SLASH_COMMANDS: &[SlashDef] = &[
     },
     SlashDef {
         cmd: "/dream",
-        hint: "Imagine last night’s job",
+        hint: "Dream over your memory now",
         insert: "/dream",
         run_on_pick: true,
     },
@@ -918,11 +912,10 @@ mod tests {
         );
         assert_eq!(parse_slash("/memory dream"), Some(Slash::MemoryDream));
         assert_eq!(parse_slash("/memory prune"), Some(Slash::MemoryPrune));
-        assert_eq!(
-            parse_slash("/dream"),
-            Some(Slash::Dream),
-            "/dream stays the Imagine prompt"
-        );
+        assert_eq!(parse_slash("/dream"), Some(Slash::Dream));
+        assert!(SLASH_COMMANDS
+            .iter()
+            .any(|d| d.cmd == "/dream" && d.hint == "Dream over your memory now"));
         assert_eq!(parse_slash("/recall pi"), Some(Slash::Recall("pi".into())));
         assert_eq!(
             parse_slash("/forget wifi"),
@@ -964,6 +957,10 @@ mod tests {
             Some(Slash::Workflow("review".into()))
         );
         assert_eq!(parse_slash("/worktree"), Some(Slash::Worktree));
+        assert!(
+            !SLASH_COMMANDS.iter().any(|d| d.cmd == "/worktree"),
+            "chats don't run in worktrees, so the picker doesn't offer it"
+        );
         let extra = grok_command_hits(&["create-skill".into(), "help".into()]);
         assert!(extra.iter().any(|h| h.cmd == "/create-skill"));
         assert!(!extra.iter().any(|h| h.cmd == "/help"));

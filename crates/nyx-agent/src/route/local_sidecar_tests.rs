@@ -243,8 +243,8 @@ fn a_server_that_exited_reads_ready_and_is_reaped() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The tests below share the process-wide slot; `cargo test` runs them on threads.
-static SLOT_TESTS: Mutex<()> = Mutex::new(());
+/// The tests below share the process-wide slot with `local_sampler_tests`.
+use super::SLOT_TESTS;
 
 #[test]
 fn keep_warm_holds_the_model_while_needed_and_unloads_after_the_timeout() {

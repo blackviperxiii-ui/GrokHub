@@ -35,44 +35,56 @@ mod unix {
     use std::path::Path;
 
     pub fn resident_pct(path: &Path) -> Option<u8> {
-        let file = std::fs::File::open(path).ok()?;
-        let len = usize::try_from(file.metadata().ok()?.len()).ok()?;
-        if len == 0 {
-            return None;
-        }
         // SAFETY: sysconf has no preconditions.
         let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).ok()?;
         if page == 0 {
             return None;
         }
-        // SAFETY: a read-only shared map of an open file; the result is
-        // checked against MAP_FAILED and unmapped below.
-        let addr = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                len,
-                libc::PROT_READ,
-                libc::MAP_SHARED,
-                file.as_raw_fd(),
-                0,
-            )
-        };
-        if addr == libc::MAP_FAILED {
+        let shards = nyx_core::gguf::existing_shards(path);
+        if shards.is_empty() {
             return None;
         }
-        let pages = len.div_ceil(page);
-        let mut vec = vec![0u8; pages];
-        // SAFETY: `addr..addr+len` is the mapping made above and `vec` holds
-        // one byte per page of it (macOS types the bytes as `c_char`).
-        let ok = unsafe { libc::mincore(addr, len, vec.as_mut_ptr().cast()) } == 0;
-        // SAFETY: unmaps exactly the mapping made above.
-        unsafe { libc::munmap(addr, len) };
-        if !ok {
+        let mut total_resident = 0usize;
+        let mut total_pages = 0usize;
+        for shard in &shards {
+            let file = std::fs::File::open(shard).ok()?;
+            let len = usize::try_from(file.metadata().ok()?.len()).ok()?;
+            if len == 0 {
+                continue;
+            }
+            // SAFETY: a read-only shared map of an open file; the result is
+            // checked against MAP_FAILED and unmapped below.
+            let addr = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    len,
+                    libc::PROT_READ,
+                    libc::MAP_SHARED,
+                    file.as_raw_fd(),
+                    0,
+                )
+            };
+            if addr == libc::MAP_FAILED {
+                return None;
+            }
+            let pages = len.div_ceil(page);
+            let mut vec = vec![0u8; pages];
+            // SAFETY: `addr..addr+len` is the mapping made above and `vec` holds
+            // one byte per page of it (macOS types the bytes as `c_char`).
+            let ok = unsafe { libc::mincore(addr, len, vec.as_mut_ptr().cast()) } == 0;
+            // SAFETY: unmaps exactly the mapping made above.
+            unsafe { libc::munmap(addr, len) };
+            if !ok {
+                return None;
+            }
+            // Bit 0 is "in core" on both (MINCORE_INCORE on macOS).
+            total_resident += vec.iter().filter(|b| **b & 1 == 1).count();
+            total_pages += pages;
+        }
+        if total_pages == 0 {
             return None;
         }
-        // Bit 0 is "in core" on both (MINCORE_INCORE on macOS).
-        let resident = vec.iter().filter(|b| **b & 1 == 1).count();
-        u8::try_from(resident * 100 / pages).ok()
+        u8::try_from(total_resident * 100 / total_pages).ok()
     }
 }
 
@@ -109,21 +121,46 @@ mod windows {
     const RANDOM_ACCESS: u32 = 0x1000_0000;
 
     pub fn resident_pct(path: &Path) -> Option<u8> {
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(RANDOM_ACCESS)
-            .open(path)
-            .ok()?;
-        let len = file.metadata().ok()?.len();
-        if len < 4096 * super::SAMPLES {
+        let shards = nyx_core::gguf::existing_shards(path);
+        if shards.is_empty() {
+            return None;
+        }
+        let mut opened = Vec::with_capacity(shards.len());
+        let mut total_len = 0u64;
+        for shard in &shards {
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(RANDOM_ACCESS)
+                .open(shard)
+                .ok()?;
+            let len = file.metadata().ok()?.len();
+            if len > 0 {
+                opened.push((file, len));
+                total_len = total_len.saturating_add(len);
+            }
+        }
+        if total_len < 4096 * super::SAMPLES {
             return None;
         }
         let mut buf = [0u8; 4096];
         let mut times = Vec::with_capacity(super::SAMPLES as usize);
         for i in 0..super::SAMPLES {
+            let mut target = super::sample_offset(i, total_len);
+            let mut hit = None;
+            for (file, len) in &opened {
+                if target + 4096 <= *len {
+                    hit = Some((file, target));
+                    break;
+                }
+                if target < *len {
+                    hit = (*len >= 4096).then_some((file, (*len - 4096) & !4095));
+                    break;
+                }
+                target -= *len;
+            }
+            let (file, off) = hit?;
             let began = Instant::now();
-            file.seek_read(&mut buf, super::sample_offset(i, len))
-                .ok()?;
+            file.seek_read(&mut buf, off).ok()?;
             times.push(u64::try_from(began.elapsed().as_micros()).unwrap_or(u64::MAX));
         }
         super::cached_share(&times)
@@ -317,6 +354,17 @@ mod tests {
         std::fs::write(&file, vec![7u8; 64 * 1024]).expect("write");
         let pct = resident_pct(&file).expect("the kernel reports residency");
         assert!(pct > 50, "freshly written pages sit in the cache: {pct}%");
+
+        let s1 = dir.join("split-00001-of-00002.gguf");
+        let s2 = dir.join("split-00002-of-00002.gguf");
+        std::fs::write(&s1, vec![1u8; 8 * 1024]).expect("write s1");
+        std::fs::write(&s2, vec![2u8; 64 * 1024]).expect("write s2");
+        let split_pct = resident_pct(&s1).expect("split residency across shards");
+        assert!(
+            split_pct > 50,
+            "freshly written split shards sit in the cache: {split_pct}%"
+        );
+
         assert_eq!(resident_pct(&dir.join("missing")), None);
         let _ = std::fs::remove_dir_all(&dir);
     }

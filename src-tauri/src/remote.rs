@@ -106,7 +106,6 @@ pub const WEB_COMMANDS: &[&str] = &[
     "run_slash",
     "forget_memory_row",
     "approve_memory_row",
-    "reject_memory_row",
     "set_memory_writes",
     "pause_memory_row",
     "add_personal_fact",
@@ -1300,7 +1299,6 @@ mod tests {
             "edit_memory_row",
             "forget_memory_row",
             "approve_memory_row",
-            "reject_memory_row",
             "set_memory_writes",
             "pause_memory_row",
             "add_personal_fact",
@@ -1630,7 +1628,7 @@ mod tests {
     /// its own handler list, so a new one is refused the day it is added.
     #[test]
     fn only_the_reviewed_commands_are_on_the_web_list() {
-        const REVIEWED: [&str; 108] = [
+        const REVIEWED: [&str; 107] = [
             "add_automation",
             "add_memory",
             "add_personal_fact",
@@ -1702,7 +1700,6 @@ mod tests {
             "pulse_why",
             "quick_chips",
             "reflect_memory",
-            "reject_memory_row",
             "remove_attachment",
             "remove_automation",
             "reply_pick",

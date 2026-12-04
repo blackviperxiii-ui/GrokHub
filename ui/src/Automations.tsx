@@ -32,7 +32,7 @@ export function resultLine(result: RunResult): string {
 
 /** Row copy for a script-first check: command plus onChange / noAgent gate. */
 export function checkLine(row: AutomationRow): string | null {
-  const cmd = row.checkCommand.trim();
+  const cmd = (row.checkCommand ?? "").trim();
   if (!cmd) return null;
   const bits = [`checks \`${cmd}\` first`];
   if (row.gate.onChange) bits.push("only when it changes");
@@ -42,13 +42,13 @@ export function checkLine(row: AutomationRow): string | null {
 
 /** Row copy for a condition or event-stream wait. */
 export function waitLine(row: AutomationRow): string | null {
-  const w = row.wait.trim();
+  const w = (row.wait ?? "").trim();
   return w || null;
 }
 
 /** Row copy for delivery / run / completion. */
 export function lifecycleLine(row: AutomationRow): string | null {
-  const line = row.lifecycle.trim();
+  const line = (row.lifecycle ?? "").trim();
   return line || null;
 }
 
