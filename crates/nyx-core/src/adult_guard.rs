@@ -614,7 +614,7 @@ fn replace_words(hay: &str, needle: &str, with: &str) -> String {
     let mut out = String::with_capacity(hay.len());
     let mut rest = hay;
     let forms = [needle.to_string(), needle.replace(' ', "-")];
-    'scan: while !rest.is_empty() {
+    'scan: while let Some(c) = rest.chars().next() {
         let before_ok = out.chars().last().is_none_or(|c| !c.is_alphanumeric());
         if before_ok {
             for form in &forms {
@@ -627,7 +627,6 @@ fn replace_words(hay: &str, needle: &str, with: &str) -> String {
                 }
             }
         }
-        let c = rest.chars().next().expect("not empty");
         out.push(c);
         rest = &rest[c.len_utf8()..];
     }
