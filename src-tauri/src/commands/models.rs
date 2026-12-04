@@ -1,0 +1,397 @@
+//! AI provider, OpenRouter sign-in, Local AI, and model library IPC commands.
+
+use tauri::{AppHandle, State};
+
+#[cfg(desktop)]
+use crate::claude_chat;
+use crate::{
+    ai_models, capabilities, local_ai, local_engine, local_use, model_library, off_main, opener,
+    openrouter_sign_in, prompt_tidy, ShellState,
+};
+
+#[tauri::command]
+pub(crate) async fn get_ai_models(
+    state: State<'_, ShellState>,
+) -> Result<ai_models::AiModelsView, String> {
+    capabilities::needs(capabilities::current().local_ai, "AI models")?;
+    let dir = state.config_dir.clone();
+    off_main(move || ai_models::view(&dir, "")).await
+}
+
+/// Settings → AI models → Claude (your plan): whether Claude Code is on this
+/// computer and how it's signed in. Only the sign-in kind is read, never a
+/// credential. Desktop only; the browser never reaches it.
+#[cfg(desktop)]
+#[tauri::command]
+pub(crate) async fn claude_plan_status() -> Result<grokhub_agent::claude_plan::ClaudePlan, String> {
+    capabilities::needs(capabilities::current().local_ai, "AI models")?;
+    off_main(grokhub_agent::claude_plan::detect).await
+}
+
+/// Settings' Allow for chats on the Claude plan, and which chats use it.
+#[cfg(desktop)]
+#[tauri::command]
+pub(crate) async fn claude_plan_chats(
+    state: State<'_, ShellState>,
+) -> Result<claude_chat::ClaudeChats, String> {
+    capabilities::needs(capabilities::current().local_ai, "AI models")?;
+    let dir = state.config_dir.clone();
+    off_main(move || claude_chat::read(&dir)).await
+}
+
+/// Settings' Allow (or revoke) for chats on the Claude plan.
+#[cfg(desktop)]
+#[tauri::command]
+pub(crate) async fn set_claude_plan_allowed(
+    state: State<'_, ShellState>,
+    on: bool,
+) -> Result<claude_chat::ClaudeChats, String> {
+    capabilities::needs(capabilities::current().local_ai, "AI models")?;
+    let dir = state.config_dir.clone();
+    off_main(move || claude_chat::set_allowed(&dir, on)).await?
+}
+
+/// Saves a new provider (still off) and its key to the keyring.
+#[tauri::command]
+pub(crate) async fn add_ai_provider(
+    state: State<'_, ShellState>,
+    base_url: String,
+    key: String,
+) -> Result<ai_models::AiModelsView, String> {
+    capabilities::needs(capabilities::current().local_ai, "AI models")?;
+    let dir = state.config_dir.clone();
+    off_main(move || ai_models::add(&dir, &base_url, &key)).await?
+}
+
+/// Opens OpenRouter's sign-in page in the browser, or hands back the link of
+/// the one that waits. The key it brings back is saved like a pasted one
+/// (`wait_openrouter_sign_in`).
+#[tauri::command]
+pub(crate) async fn start_openrouter_sign_in(
+    state: State<'_, ShellState>,
+) -> Result<openrouter_sign_in::SignInStarted, String> {
+    capabilities::needs(capabilities::current().local_ai, "AI models")?;
+    let dir = state.config_dir.clone();
+    off_main(move || openrouter_sign_in::start(&dir, opener::open)).await?
+}
+
+/// Waits for the browser sign-in to end: the page with the key saved, or why
+/// it wasn't.
+#[tauri::command]
+pub(crate) async fn wait_openrouter_sign_in() -> Result<ai_models::AiModelsView, String> {
+    capabilities::needs(capabilities::current().local_ai, "AI models")?;
+    off_main(openrouter_sign_in::wait).await?
+}
+
+/// A browser sign-in a page that just loaded picks up: one that waits.
+#[tauri::command]
+pub(crate) async fn openrouter_sign_in_status() -> Result<openrouter_sign_in::SignInStatus, String>
+{
+    capabilities::needs(capabilities::current().local_ai, "AI models")?;
+    off_main(openrouter_sign_in::status).await
+}
+
+/// Stops a browser sign-in that waits: its port closes and nothing is saved.
+#[tauri::command]
+pub(crate) async fn stop_openrouter_sign_in() -> Result<(), String> {
+    off_main(openrouter_sign_in::stop).await
+}
+
+/// Allows a provider's destination so Auto can use its models.
+#[tauri::command]
+pub(crate) async fn allow_ai_provider(
+    state: State<'_, ShellState>,
+    id: String,
+) -> Result<ai_models::AiModelsView, String> {
+    capabilities::needs(capabilities::current().local_ai, "AI models")?;
+    let dir = state.config_dir.clone();
+    off_main(move || ai_models::allow(&dir, &id)).await?
+}
+
+#[tauri::command]
+pub(crate) async fn remove_ai_provider(
+    state: State<'_, ShellState>,
+    id: String,
+) -> Result<ai_models::AiModelsView, String> {
+    capabilities::needs(capabilities::current().local_ai, "AI models")?;
+    let dir = state.config_dir.clone();
+    off_main(move || ai_models::remove_provider(&dir, &id)).await?
+}
+
+#[tauri::command]
+pub(crate) async fn save_ai_spend(
+    state: State<'_, ShellState>,
+    cap: u32,
+    ceiling: u32,
+) -> Result<ai_models::AiModelsView, String> {
+    capabilities::needs(capabilities::current().local_ai, "AI models")?;
+    let dir = state.config_dir.clone();
+    off_main(move || {
+        ai_models::save_spend(&dir, cap, ceiling)?;
+        Ok::<_, String>(ai_models::view(&dir, "Saved."))
+    })
+    .await?
+}
+
+#[tauri::command]
+pub(crate) async fn bench_ai_model(
+    state: State<'_, ShellState>,
+    target: String,
+) -> Result<ai_models::AiModelsView, String> {
+    capabilities::needs(capabilities::current().local_ai, "AI models")?;
+    let dir = state.config_dir.clone();
+    off_main(move || ai_models::bench_model(&dir, &target)).await?
+}
+
+#[tauri::command]
+pub(crate) async fn unbench_ai_model(
+    state: State<'_, ShellState>,
+    id: String,
+) -> Result<ai_models::AiModelsView, String> {
+    capabilities::needs(capabilities::current().local_ai, "AI models")?;
+    let dir = state.config_dir.clone();
+    off_main(move || ai_models::unbench_model(&dir, &id)).await?
+}
+
+/// Settings → AI models → Web search: the backend and SearXNG URL.
+#[tauri::command]
+pub(crate) async fn save_web_search(
+    state: State<'_, ShellState>,
+    backend: String,
+    searxng_url: String,
+) -> Result<ai_models::AiModelsView, String> {
+    capabilities::needs(capabilities::current().local_ai, "AI models")?;
+    let dir = state.config_dir.clone();
+    off_main(move || ai_models::save_web_search(&dir, &backend, &searxng_url)).await?
+}
+
+/// Settings → AI models → Web search: the Brave Search key, to the keyring.
+#[tauri::command]
+pub(crate) async fn save_brave_key(
+    state: State<'_, ShellState>,
+    key: String,
+) -> Result<ai_models::AiModelsView, String> {
+    capabilities::needs(capabilities::current().local_ai, "AI models")?;
+    let dir = state.config_dir.clone();
+    off_main(move || ai_models::save_brave_key(&dir, &key)).await?
+}
+
+#[tauri::command]
+pub(crate) async fn revoke_ai_premium(
+    state: State<'_, ShellState>,
+    id: String,
+) -> Result<ai_models::AiModelsView, String> {
+    capabilities::needs(capabilities::current().local_ai, "AI models")?;
+    let dir = state.config_dir.clone();
+    off_main(move || ai_models::revoke_premium(&dir, &id)).await?
+}
+
+#[tauri::command]
+pub(crate) async fn get_local_ai(
+    state: State<'_, ShellState>,
+) -> Result<local_ai::LocalAiView, String> {
+    capabilities::needs(capabilities::current().local_ai, "Local AI")?;
+    let dir = state.config_dir.clone();
+    off_main(move || local_ai::refreshed(&dir)).await
+}
+
+#[tauri::command]
+pub(crate) async fn save_local_ai(
+    state: State<'_, ShellState>,
+    config: local_ai::LocalAiConfig,
+) -> Result<local_ai::LocalAiView, String> {
+    capabilities::needs(capabilities::current().local_ai, "Local AI")?;
+    let dir = state.config_dir.clone();
+    off_main(move || local_ai::save_view(&dir, config)).await?
+}
+
+#[tauri::command]
+pub(crate) async fn reset_local_ai(
+    state: State<'_, ShellState>,
+) -> Result<local_ai::LocalAiView, String> {
+    capabilities::needs(capabilities::current().local_ai, "Local AI")?;
+    let dir = state.config_dir.clone();
+    off_main(move || local_ai::reset(&dir)).await?
+}
+
+#[tauri::command]
+pub(crate) async fn check_model_file(
+    state: State<'_, ShellState>,
+    path: String,
+) -> Result<local_ai::FileRow, String> {
+    capabilities::needs(capabilities::current().local_ai, "Local AI")?;
+    let dir = state.config_dir.clone();
+    off_main(move || local_ai::check_file(&dir, &path)).await?
+}
+
+#[tauri::command]
+pub(crate) async fn set_local_dynamic(
+    state: State<'_, ShellState>,
+    on: bool,
+) -> Result<local_ai::LocalAiView, String> {
+    capabilities::needs(capabilities::current().local_ai, "Local AI")?;
+    let dir = state.config_dir.clone();
+    off_main(move || local_ai::set_dynamic(&dir, on)).await?
+}
+
+/// Settings → Local AI → Use Local AI on this computer.
+#[tauri::command]
+pub(crate) async fn set_local_use(
+    state: State<'_, ShellState>,
+    on: bool,
+) -> Result<local_ai::LocalAiView, String> {
+    capabilities::needs(capabilities::current().local_ai, "Local AI")?;
+    let dir = state.config_dir.clone();
+    off_main(move || {
+        local_use::set(&dir, on)?;
+        Ok(local_ai::refreshed(&dir))
+    })
+    .await?
+}
+
+/// Settings → Local AI → Tidy typos on this computer.
+#[tauri::command]
+pub(crate) async fn set_prompt_tidy(
+    state: State<'_, ShellState>,
+    on: bool,
+) -> Result<local_ai::LocalAiView, String> {
+    capabilities::needs(capabilities::current().local_ai, "Local AI")?;
+    let dir = state.config_dir.clone();
+    off_main(move || {
+        prompt_tidy::set(&dir, on)?;
+        Ok(local_ai::refreshed(&dir))
+    })
+    .await?
+}
+
+#[tauri::command]
+pub(crate) async fn set_local_keep_loaded(
+    state: State<'_, ShellState>,
+    on: bool,
+) -> Result<local_ai::LocalAiView, String> {
+    capabilities::needs(capabilities::current().local_ai, "Local AI")?;
+    let dir = state.config_dir.clone();
+    off_main(move || local_ai::set_keep_loaded(&dir, on)).await
+}
+
+#[tauri::command]
+pub(crate) async fn unload_local_model(
+    state: State<'_, ShellState>,
+) -> Result<local_ai::LocalAiView, String> {
+    capabilities::needs(capabilities::current().local_ai, "Local AI")?;
+    let dir = state.config_dir.clone();
+    off_main(move || local_ai::unload_now(&dir)).await
+}
+
+#[tauri::command]
+pub(crate) async fn get_model_library(
+    state: State<'_, ShellState>,
+) -> Result<model_library::LibraryView, String> {
+    capabilities::needs(capabilities::current().local_ai, "Local AI")?;
+    let dir = state.config_dir.clone();
+    off_main(move || model_library::view(&dir)).await
+}
+
+#[tauri::command]
+pub(crate) async fn download_models(
+    app: AppHandle,
+    state: State<'_, ShellState>,
+    ids: Vec<String>,
+) -> Result<model_library::LibraryView, String> {
+    capabilities::needs(capabilities::current().local_ai, "Local AI")?;
+    let dir = state.config_dir.clone();
+    off_main(move || model_library::download(app, dir, ids)).await?
+}
+
+#[tauri::command]
+pub(crate) fn pause_model_downloads() -> Result<(), String> {
+    model_library::pause()
+}
+
+#[tauri::command]
+pub(crate) async fn remove_library_model(
+    state: State<'_, ShellState>,
+    id: String,
+) -> Result<model_library::LibraryView, String> {
+    capabilities::needs(capabilities::current().local_ai, "Local AI")?;
+    let dir = state.config_dir.clone();
+    off_main(move || model_library::remove(&dir, &id)).await?
+}
+
+#[tauri::command]
+pub(crate) async fn remove_retired_model(
+    state: State<'_, ShellState>,
+    file: String,
+) -> Result<model_library::LibraryView, String> {
+    capabilities::needs(capabilities::current().local_ai, "Local AI")?;
+    let dir = state.config_dir.clone();
+    off_main(move || model_library::remove_retired(&dir, &file)).await?
+}
+
+#[tauri::command]
+pub(crate) async fn search_hf_gguf(
+    query: String,
+    limit: Option<usize>,
+) -> Result<Vec<model_library::HfHit>, String> {
+    capabilities::needs(capabilities::current().local_ai, "Local AI")?;
+    off_main(move || model_library::search_hf(&query, limit.unwrap_or(20))).await?
+}
+
+#[tauri::command]
+pub(crate) async fn list_hf_gguf_files(
+    state: State<'_, ShellState>,
+    repo: String,
+) -> Result<Vec<model_library::HfFileRow>, String> {
+    capabilities::needs(capabilities::current().local_ai, "Local AI")?;
+    let dir = state.config_dir.clone();
+    off_main(move || model_library::hf_files(&dir, &repo)).await?
+}
+
+#[tauri::command]
+pub(crate) async fn download_hf_gguf(
+    state: State<'_, ShellState>,
+    repo: String,
+    path: String,
+) -> Result<String, String> {
+    capabilities::needs(capabilities::current().local_ai, "Local AI")?;
+    let dir = state.config_dir.clone();
+    off_main(move || model_library::download_hf(&dir, &repo, &path)).await?
+}
+
+#[tauri::command]
+pub(crate) async fn run_local_speed_test(state: State<'_, ShellState>) -> Result<String, String> {
+    capabilities::needs(capabilities::current().local_ai, "Local AI")?;
+    let dir = state.config_dir.clone();
+    off_main(move || local_ai::speed_test(&dir)).await?
+}
+
+#[tauri::command]
+pub(crate) fn start_local_engine_download(
+    app: AppHandle,
+    state: State<'_, ShellState>,
+) -> Result<local_engine::EngineInfo, String> {
+    capabilities::needs(capabilities::current().local_ai, "Local AI")?;
+    local_engine::start_engine(app, state.config_dir.clone())
+}
+
+#[tauri::command]
+pub(crate) fn cancel_local_engine_download() -> Result<(), String> {
+    capabilities::needs(capabilities::current().local_ai, "Local AI")?;
+    local_engine::cancel_engine()
+}
+
+#[tauri::command]
+pub(crate) fn start_local_drafter_download(
+    app: AppHandle,
+    state: State<'_, ShellState>,
+    target_id: String,
+) -> Result<Option<local_engine::DraftOffer>, String> {
+    capabilities::needs(capabilities::current().local_ai, "Local AI")?;
+    local_engine::start_drafter(app, state.config_dir.clone(), target_id)
+}
+
+#[tauri::command]
+pub(crate) fn cancel_local_drafter_download() -> Result<(), String> {
+    capabilities::needs(capabilities::current().local_ai, "Local AI")?;
+    local_engine::cancel_drafter()
+}

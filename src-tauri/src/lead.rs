@@ -254,7 +254,7 @@ mod tests {
         let chat = include_str!("../../ui/src/Chat.tsx");
         let api = include_str!("../../ui/src/api.ts");
         let approvals = include_str!("../../ui/src/approvals.ts");
-        let shell = include_str!("lib.rs");
+        let shell = crate::all_command_sources();
         let remote = include_str!("remote.rs");
         for (file, text, gone) in [
             ("Modes.tsx", modes, "Approve plan"),
@@ -265,7 +265,7 @@ mod tests {
             ("api.ts", api, "answer_permission"),
             ("api.ts", api, r#"export type Approvals = "ask""#),
             ("approvals.ts", approvals, "Ask me first"),
-            ("lib.rs", shell, "fn answer_permission"),
+            ("lib.rs + commands/*.rs", &shell, "fn answer_permission"),
             ("remote.rs", remote, "\"answer_permission\""),
         ] {
             assert!(!text.contains(gone), "{file} still has {gone:?}");

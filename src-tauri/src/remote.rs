@@ -1598,7 +1598,7 @@ mod tests {
             .expect("the handler list in lib.rs");
         let code: Vec<&str> = handlers
             .split(',')
-            .map(str::trim)
+            .map(|name| name.trim().rsplit("::").next().unwrap_or(""))
             .filter(|name| name.starts_with("code_") || name.ends_with("_code_ship"))
             .collect();
         // The list was really read: the commands that run things are in it.
@@ -1837,7 +1837,6 @@ mod tests {
             "open_files_folder",
             "change_files_folder",
             "get_storage",
-            "storage_change",
             "storage_reset",
             "storage_bring_over",
             "storage_open",
