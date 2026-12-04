@@ -504,6 +504,17 @@ pub fn grace_secs(last: MessageKind, recent_turns: usize, pressure: Pressure) ->
     }
 }
 
+/// How long a model above Light may sit idle after a turn's last reply before
+/// the timer steps back down: the turn's grace window, none once the machine
+/// is Starved, halved once it turned Busy since the turn began.
+pub fn swap_back_after(start: &Start, live: Pressure) -> u64 {
+    match (live, start.pressure) {
+        (Pressure::Starved, _) => 0,
+        (Pressure::Busy, Pressure::Idle | Pressure::Normal) => start.grace_secs / 2,
+        _ => start.grace_secs,
+    }
+}
+
 /// What the router decided to start a turn with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Start {
@@ -722,6 +733,10 @@ pub fn begin_turn(now_ms: u64, text: &str) -> TurnInfo {
     log.last_fp = Some(fp);
     info
 }
+
+/// Tests that read or write the process-wide turn log take this first.
+#[cfg(test)]
+pub(super) static TURN_TESTS: Mutex<()> = Mutex::new(());
 
 #[cfg(test)]
 pub(super) fn reset_turns() {

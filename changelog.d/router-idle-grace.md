@@ -1,0 +1,1 @@
+- Local AI: once a big local model has sat idle past the router's grace window, it is swapped back to the lightest model in the background, so the next quick message finds a light model warm.
