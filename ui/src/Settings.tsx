@@ -241,7 +241,7 @@ export function Settings({
 
   if (!settings) {
     return (
-      <PageShell className="settings">
+      <PageShell className="settings-page settings">
         {onClose && (
           <header className="settings-top">
             <button type="button" className="settings-back" onClick={onClose}>
@@ -535,7 +535,7 @@ function RemoteSettings({
   backTo?: string;
 }) {
   return (
-    <section className="settings" aria-label="Settings">
+    <PageShell as="section" className="settings-page" aria-label="Settings">
       {onClose && (
         <header className="settings-top">
           <button type="button" className="settings-back" onClick={onClose}>
@@ -544,23 +544,27 @@ function RemoteSettings({
           <span className="settings-title">Settings</span>
         </header>
       )}
-      <p className="note">{REMOTE_NOTE}</p>
-      <dl>
-        <dt>xAI API key</dt>
-        <dd>{settings.hasApiKey ? "Saved on your computer." : "Not set yet."}</dd>
-        <dt>Grok sign-in</dt>
-        <dd>{settings.signedIn ? "Signed in on your computer." : "Not signed in."}</dd>
-        <dt>Version</dt>
-        <dd>{settings.version}</dd>
-      </dl>
-      <h2>{SECTION_LABELS.defaults}</h2>
-      <Defaults settings={settings} readOnly />
-      <h2>{SECTION_LABELS.behavior}</h2>
-      <Behavior tray readOnly />
-      <h2>{SECTION_LABELS.privacy}</h2>
-      <Privacy readOnly />
-      <h2>{SECTION_LABELS.background}</h2>
-      <Background />
-    </section>
+      <div className="settings-pane">
+        <div className="settings">
+          <p className="note">{REMOTE_NOTE}</p>
+          <dl>
+            <dt>xAI API key</dt>
+            <dd>{settings.hasApiKey ? "Saved on your computer." : "Not set yet."}</dd>
+            <dt>Grok sign-in</dt>
+            <dd>{settings.signedIn ? "Signed in on your computer." : "Not signed in."}</dd>
+            <dt>Version</dt>
+            <dd>{settings.version}</dd>
+          </dl>
+          <h2>{SECTION_LABELS.defaults}</h2>
+          <Defaults settings={settings} readOnly />
+          <h2>{SECTION_LABELS.behavior}</h2>
+          <Behavior tray readOnly />
+          <h2>{SECTION_LABELS.privacy}</h2>
+          <Privacy readOnly />
+          <h2>{SECTION_LABELS.background}</h2>
+          <Background />
+        </div>
+      </div>
+    </PageShell>
   );
 }

@@ -180,4 +180,16 @@ describe("McpAppHost", () => {
     expect(container.querySelector(".mcp-app-status")).toBeNull();
     expect(post).not.toHaveBeenCalled();
   });
+
+  it("registers the window message listener once across rerenders", () => {
+    const addSpy = vi.spyOn(window, "addEventListener");
+    const { rerender } = render(<McpAppHost id="call-1" app={APP} />);
+    const callsAfterMount = addSpy.mock.calls.filter(([type]) => type === "message").length;
+    expect(callsAfterMount).toBe(1);
+
+    rerender(<McpAppHost id="call-1" app={{ ...APP, toolInput: { warehouse: "munich" } }} />);
+    const callsAfterRerender = addSpy.mock.calls.filter(([type]) => type === "message").length;
+    expect(callsAfterRerender).toBe(1);
+    addSpy.mockRestore();
+  });
 });

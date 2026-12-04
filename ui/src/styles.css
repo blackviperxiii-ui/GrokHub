@@ -471,6 +471,12 @@
   box-sizing: border-box;
 }
 
+html,
+body,
+#root {
+  height: 100%;
+}
+
 body {
   margin: 0;
   font-size: var(--font-body);
@@ -704,7 +710,7 @@ select:focus-visible {
 .app {
   display: flex;
   flex-direction: column;
-  height: 100vh;
+  height: 100%;
   padding: 0 var(--page-pad) 12px;
   gap: 12px;
 }
@@ -2814,7 +2820,13 @@ button.md-copy {
   display: flex;
   flex-direction: column;
   gap: 16px;
+  width: 100%;
   max-width: 520px;
+  min-width: 0;
+}
+
+.settings code {
+  overflow-wrap: anywhere;
 }
 
 .settings form,
@@ -4038,6 +4050,7 @@ button.danger:hover:not(:disabled):not([role="menuitem"]) {
 
 .settings dd {
   margin: 0;
+  min-width: 0;
   overflow-wrap: anywhere;
 }
 
@@ -10238,11 +10251,11 @@ fieldset.channel label {
     right: auto;
     bottom: auto;
     z-index: auto;
-    width: 168px;
+    width: auto;
     height: auto;
     max-height: 100%;
     min-height: 0;
-    flex: 0 0 168px;
+    flex: 0 0 auto;
     flex-direction: column;
     flex-wrap: nowrap;
     justify-content: flex-start;
@@ -10269,20 +10282,26 @@ fieldset.channel label {
     display: inline-flex;
   }
 
+  .rail.rail-advanced .rail-mode,
+  .rail.rail-advanced .rail-section-label,
+  .rail.rail-advanced .rail-more-count {
+    display: none;
+  }
+
   .rail.rail-advanced button:not(.rail-mode-btn):not(.rail-section-toggle) {
-    width: 100%;
+    width: 40px;
     height: 36px;
-    justify-content: flex-start;
-    gap: 8px;
-    padding: 0 8px;
+    justify-content: center;
+    gap: 0;
+    padding: 0;
   }
 
   .rail.rail-advanced .rail-label {
-    position: static;
-    width: auto;
-    height: auto;
-    overflow: visible;
-    clip-path: none;
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
     white-space: nowrap;
   }
 
@@ -10420,7 +10439,7 @@ fieldset.channel label {
 
 /* Order 0.064: shared fluid full-window layout primitives and Core page rules. */
 .views {
-  container: views / inline-size;
+  container: views / size;
 }
 
 .views > div:not([hidden]) {
@@ -10514,6 +10533,10 @@ fieldset.channel label {
   flex: 1 1 auto;
   min-width: 0;
   min-height: 0;
+}
+
+.chat-frame.page-shell .log {
+  padding-top: 12px;
 }
 
 @container page (min-width: 1800px) {
@@ -11302,11 +11325,13 @@ fieldset.channel label {
   border: 1px solid var(--border);
   box-shadow: var(--elev-1);
   opacity: 0;
+  visibility: hidden;
   transform: translateY(2px);
   pointer-events: none;
   transition:
     opacity var(--t-fast) var(--ease-out),
-    transform var(--t-fast) var(--ease-out);
+    transform var(--t-fast) var(--ease-out),
+    visibility 0s linear var(--t-fast);
   flex: none;
   z-index: 4;
 }
@@ -11336,8 +11361,10 @@ fieldset.channel label {
 .msg-block.actions-open .msg-actions,
 .msg-actions.picker-open {
   opacity: 1;
+  visibility: visible;
   transform: translateY(0);
   pointer-events: auto;
+  transition-delay: 0s;
 }
 
 @media (hover: none) {
@@ -11348,6 +11375,7 @@ fieldset.channel label {
   .msg-actions {
     position: static;
     opacity: 1;
+    visibility: visible;
     transform: none;
     pointer-events: auto;
   }
@@ -12020,6 +12048,120 @@ fieldset.channel label {
   overflow-x: auto;
   max-width: 100%;
   white-space: pre-wrap;
+}
+
+/* Narrow phone viewports (<=480px): keep content uncrushed beside compact rail. */
+@media (max-width: 480px) {
+  :root {
+    --page-pad: 12px;
+  }
+
+  .app-body {
+    gap: 8px;
+  }
+
+  .card.feed-card {
+    padding: 12px 16px;
+  }
+
+  .feed-head {
+    flex-wrap: wrap;
+  }
+
+  .feed-title {
+    flex: 1 1 160px;
+  }
+
+  .settings dl {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 4px;
+  }
+
+  .settings dt {
+    margin-top: 4px;
+  }
+}
+
+/* Short / 200%-zoomed viewports: keep Chat composer reachable and non-overlapping. */
+@media (max-height: 500px) {
+  .app {
+    gap: 4px;
+    padding-bottom: 4px;
+  }
+
+  .topbar {
+    padding-top: 4px;
+    padding-bottom: 4px;
+  }
+}
+
+@container views (max-height: 460px) {
+  .chat-frame.page-shell > .chat {
+    gap: 4px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+
+  .chat-frame.page-shell .chat-tabs {
+    padding-bottom: 4px;
+  }
+
+  .chat-frame.page-shell .chat-tabs-row {
+    min-height: 26px;
+  }
+
+  .chat-frame.page-shell .chat-tab,
+  .chat-frame.page-shell .chat-tab-plus,
+  .chat-frame.page-shell .chat-tab-tools {
+    height: 24px;
+  }
+
+  .chat-frame.page-shell .hangout-header {
+    padding: 2px 2px 4px;
+  }
+
+  .chat-frame.page-shell .hangout-copy p {
+    display: none;
+  }
+
+  .chat-frame.page-shell .hangout-mode {
+    height: 24px;
+  }
+
+  .chat-frame.page-shell .activity-density {
+    display: none;
+  }
+
+  .chat-frame.page-shell .log {
+    min-height: 88px;
+    padding-top: 12px;
+    gap: 8px;
+  }
+
+  .chat-frame.page-shell .composer {
+    gap: 4px;
+  }
+
+  .chat-frame.page-shell .composer textarea {
+    min-height: 36px;
+    padding: 8px 12px;
+  }
+
+  .chat-frame.page-shell .composer :is(.attach-plus, .mic, .voice-mode, button) {
+    min-height: 34px;
+    height: 34px;
+    padding-block: 4px;
+  }
+
+  .chat-frame.page-shell .chip-row {
+    margin: 2px 0;
+  }
+
+  .chat-frame.page-shell .quick-chip,
+  .chat-frame.page-shell .quick-chip-hide {
+    min-height: 30px;
+    font-size: var(--font-caption);
+  }
 }
 
 

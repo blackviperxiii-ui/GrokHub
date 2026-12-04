@@ -1,4 +1,4 @@
-import { useEffect, useEffectEvent, useState, type FormEvent } from "react";
+import { useEffect, useEffectEvent, useRef, useState, type FormEvent } from "react";
 import { App } from "./App";
 import { inShell, onPairChange, pair, paired } from "./transport";
 import { LOGO_MARK_URL, PRODUCT_NAME } from "./brand";
@@ -38,6 +38,10 @@ export function Pair({ onPaired }: { onPaired: () => void }) {
   const [code, setCode] = useState("");
   // A pairing link starts connecting as the screen opens, so it starts busy.
   const [busy, setBusy] = useState(linkHasCode);
+  const busyRef = useRef(busy);
+  useEffect(() => {
+    busyRef.current = busy;
+  }, [busy]);
   const [note, setNote] = useState<string | null>(null);
 
   function attempt(value: string): Promise<void> {
@@ -53,11 +57,20 @@ export function Pair({ onPaired }: { onPaired: () => void }) {
     void attempt(value);
   }
 
-  // Only once, on the first render: the link's code is gone after it is taken.
+  // On mount and on same-tab `#code=` navigation: the link's code is gone after it is taken.
   const pairFromLink = useEffectEvent((value: string) => void attempt(value));
+  const reconnectFromLink = useEffectEvent((value: string) => {
+    if (!busyRef.current) connect(value);
+  });
   useEffect(() => {
     const fromLink = takeCodeFromLink();
     if (fromLink) pairFromLink(fromLink);
+    function onHashChange() {
+      const next = takeCodeFromLink();
+      if (next) reconnectFromLink(next);
+    }
+    window.addEventListener("hashchange", onHashChange);
+    return () => window.removeEventListener("hashchange", onHashChange);
   }, []);
 
   function submit(event: FormEvent) {

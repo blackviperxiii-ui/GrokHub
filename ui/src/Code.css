@@ -68,19 +68,12 @@
 
 .code-tab.page-shell .code-side-tabs {
   display: flex;
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
   align-items: center;
   gap: var(--space-2);
-  overflow-x: auto;
-  overscroll-behavior-x: contain;
-  scrollbar-width: none;
-  padding: var(--space-2) var(--space-2) var(--space-4);
-  margin: calc(-1 * var(--space-2));
+  padding: 0 0 var(--space-4);
+  margin: 0;
   border-block-end: 1px solid var(--border);
-}
-
-.code-tab.page-shell .code-side-tabs::-webkit-scrollbar {
-  display: none;
 }
 
 .code-tab.page-shell .code-side-tabs [role="tab"] {
@@ -88,8 +81,8 @@
   flex: none;
   white-space: nowrap;
   min-block-size: 32px;
-  padding: var(--space-4) var(--space-8);
-  letter-spacing: 0.08em;
+  padding: var(--space-4) 6px;
+  letter-spacing: 0.04em;
   border: 1px solid transparent;
   border-radius: var(--radius-sm);
   background: transparent;
@@ -117,7 +110,7 @@
 .code-tab.page-shell .code-side-tabs [role="tab"][aria-selected="true"]::after {
   content: "";
   position: absolute;
-  inset-inline: var(--space-8);
+  inset-inline: 6px;
   inset-block-end: 0;
   border-block-end: 2px solid var(--amber);
   pointer-events: none;

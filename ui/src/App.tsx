@@ -84,6 +84,7 @@ import {
   emptyLayout,
   focusPage,
   focusedPage,
+  sameLayout,
 } from "./Dock";
 import {
   NON_DOCKABLE_VIEWS,
@@ -653,8 +654,16 @@ export function App() {
     );
   }, [view]);
   // The layout is kept in shell.json as it changes, like the cabin kept its.
+  const lastSavedDockLayout = useRef<DockLayout | null>(null);
   useEffect(() => {
-    if (!dockOn) return;
+    if (!dockOn) {
+      lastSavedDockLayout.current = null;
+      return;
+    }
+    if (lastSavedDockLayout.current && sameLayout(lastSavedDockLayout.current, syncedDockLayout)) {
+      return;
+    }
+    lastSavedDockLayout.current = syncedDockLayout;
     void saveDockLayout(syncedDockLayout).catch(() => {});
   }, [dockOn, syncedDockLayout]);
   // F6 walks pane focus, Shift+F6 back.

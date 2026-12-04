@@ -54,6 +54,7 @@ import { CodeShip } from "./CodeShip";
 import { CodeRevert } from "./CodeRevert";
 import { inShell } from "./transport";
 import { VstackSyncBar } from "./VstackSync";
+import { StatusLine, useNote } from "./ui";
 import { DiffView, readDiffLayout, writeDiffLayout } from "./features/diff/DiffView";
 import { DIFF_RANGES, type DiffLayout, type DiffRange } from "./features/diff/diffModel";
 import "./Code.css";
@@ -687,7 +688,7 @@ function CodeWorkspace({
   const [builtins, setBuiltins] = useState<CodeBuiltin[] | null>(null);
   const [skillQuery, setSkillQuery] = useState("");
   const [openSkill, setOpenSkill] = useState<CodeBuiltin | null>(null);
-  const [note, setNote] = useState<string | null>(null);
+  const { note, fail: failNote, clear: clearNote } = useNote();
   const [busy, setBusy] = useState(false);
   const [command, setCommand] = useState("");
   const [running, setRunning] = useState(false);
@@ -745,7 +746,7 @@ function CodeWorkspace({
 
   const load = useCallback(async () => {
     setBusy(true);
-    setNote(null);
+    clearNote();
     setRefreshes((n) => n + 1);
     try {
       const [next, skills] = await Promise.all([codeRepo(), codeBuiltins()]);
@@ -753,11 +754,11 @@ function CodeWorkspace({
       setOpenSkill((open) => (open && skills.some((s) => s.name === open.name) ? skills.find((s) => s.name === open.name) ?? null : null));
       await showRepo(next);
     } catch (err) {
-      setNote(String(err));
+      failNote(err);
     } finally {
       setBusy(false);
     }
-  }, [showRepo]);
+  }, [clearNote, failNote, showRepo]);
 
   // Runs each time the tab shows. A command typed over the planned one stays;
   // untouched, the box takes the fresh plan.
@@ -772,30 +773,30 @@ function CodeWorkspace({
     if (shipped === 0) return;
     codeRepo().then(
       (next) => void showRepo(next),
-      (err) => setNote(String(err)),
+      failNote,
     );
-  }, [shipped, showRepo]);
+  }, [shipped, showRepo, failNote]);
 
   // A finished agent turn changed what the turn and branch ranges list.
   useEffect(() => {
     if (agentBusy || rangeNow.current === "uncommitted") return;
     codeRepo().then(
       (next) => void showRepo(next),
-      (err) => setNote(String(err)),
+      failNote,
     );
-  }, [agentBusy, showRepo]);
+  }, [agentBusy, showRepo, failNote]);
 
   useEffect(() => {
     codeRepo().then(
       (next) => void showRepo(next),
-      (err) => setNote(String(err)),
+      failNote,
     );
-    codeBuiltins().then(setBuiltins, (err) => setNote(String(err)));
+    codeBuiltins().then(setBuiltins, failNote);
     codeTestPlan().then(
       (plan) => showPlan(plan),
-      (err) => setNote(String(err)),
+      failNote,
     );
-  }, [showRepo]);
+  }, [showRepo, failNote]);
 
   useEffect(() => {
     let gone = false;
@@ -817,7 +818,7 @@ function CodeWorkspace({
   }, []);
 
   async function open(path: string) {
-    setNote(null);
+    clearNote();
     const pick = ++picked.current;
     try {
       const next = await fetchDiff(path);
@@ -828,7 +829,7 @@ function CodeWorkspace({
       diffAsk.current += 1;
       setDiff(next);
     } catch (err) {
-      if (pick === picked.current) setNote(String(err));
+      if (pick === picked.current) failNote(err);
     }
   }
 
@@ -852,7 +853,7 @@ function CodeWorkspace({
   async function requestRun() {
     const trimmed = command.trim();
     if (!trimmed || running) return;
-    setNote(null);
+    clearNote();
     setCommand(trimmed);
     await doRun(trimmed);
   }
@@ -947,7 +948,7 @@ function CodeWorkspace({
         <h3>{CODE_BUILTINS}</h3>
         <VstackSyncBar
           onSynced={() => {
-            codeBuiltins().then(setBuiltins, (err) => setNote(String(err)));
+            codeBuiltins().then(setBuiltins, failNote);
           }}
         />
         <div className="card-buttons">
@@ -959,10 +960,13 @@ function CodeWorkspace({
             onChange={(event) => setSkillQuery(event.target.value)}
           />
         </div>
-        {note && (
-          <p className="note" role="status">
-            {note}
-          </p>
+        <StatusLine note={note} />
+        {!builtins && note && (
+          <div className="card-buttons">
+            <button type="button" onClick={() => void load()} disabled={busy}>
+              {busy ? "Retrying…" : "Try again"}
+            </button>
+          </div>
         )}
         {!builtins && !note && <p className="empty">Loading skills…</p>}
         {builtins && builtins.length === 0 && <p className="empty">No built-in skills in this project.</p>}
@@ -1025,10 +1029,13 @@ function CodeWorkspace({
           )}
         </div>
       </header>
-      {note && (
-        <p className="note" role="status">
-          {note}
-        </p>
+      <StatusLine note={note} />
+      {repo === null && note && (
+        <div className="card-buttons">
+          <button type="button" onClick={() => void load()} disabled={busy}>
+            {busy ? "Retrying…" : "Try again"}
+          </button>
+        </div>
       )}
       {repo === null && !note && <p className="empty">Loading the workspace…</p>}
       {repo && !repo.isRepo && <p className="empty">{CODE_NOT_REPO}</p>}

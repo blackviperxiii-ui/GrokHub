@@ -18,7 +18,7 @@ export function emptyLayout(): DockLayout {
   return { panes: [{ tabs: ["chat"], active: 0, share: 1000, id: "pane-1" }], focused: 0 };
 }
 
-function sameLayout(a: DockLayout, b: DockLayout): boolean {
+export function sameLayout(a: DockLayout, b: DockLayout): boolean {
   return (
     a.focused === b.focused &&
     a.panes.length === b.panes.length &&

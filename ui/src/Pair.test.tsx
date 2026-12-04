@@ -110,4 +110,22 @@ describe("Pair", () => {
     expect(transport.pair).toHaveBeenCalledWith("pair-ok-123");
     expect(onPaired).toHaveBeenCalledTimes(1);
   });
+
+  it("pairs on same-tab hashchange navigation to #code= after a prior failure", async () => {
+    const onPaired = vi.fn();
+    transport.pair.mockRejectedValueOnce(new Error("refused")).mockResolvedValueOnce();
+    render(<Pair onPaired={onPaired} />);
+
+    await userEvent.type(screen.getByLabelText("Pairing code"), "bad-code");
+    await userEvent.click(screen.getByRole("button", { name: "Connect" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("refused");
+
+    window.history.replaceState(null, "", "/#code=pair-fresh");
+    window.dispatchEvent(new HashChangeEvent("hashchange"));
+
+    await waitFor(() => expect(onPaired).toHaveBeenCalledTimes(1));
+    expect(transport.pair).toHaveBeenLastCalledWith("pair-fresh");
+    expect(window.location.hash).toBe("");
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
 });

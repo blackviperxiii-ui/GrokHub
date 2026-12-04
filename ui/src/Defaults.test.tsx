@@ -130,4 +130,9 @@ describe("Defaults", () => {
     expect(screen.queryByRole("switch")).toBeNull();
     expect(screen.queryByRole("textbox")).toBeNull();
   });
+
+  it("readOnly falls back cleanly if approvals is an unexpected value like ask", () => {
+    render(<Defaults settings={shape({ approvals: "ask" as Settings["approvals"] })} readOnly />);
+    expect(screen.getByText("ask")).toBeInTheDocument();
+  });
 });

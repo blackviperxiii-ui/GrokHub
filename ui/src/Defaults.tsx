@@ -44,7 +44,7 @@ export function Defaults({
           <code>{settings.workspacePath}</code>
         </dd>
         <dt>{APPROVALS_LABEL}</dt>
-        <dd>{APPROVALS[settings.approvals].label}</dd>
+        <dd>{APPROVALS[settings.approvals]?.label ?? settings.approvals}</dd>
         <dt>{SHOW_THINKING}</dt>
         <dd>{settings.showThinking ? "On" : "Off"}</dd>
       </dl>
@@ -110,7 +110,7 @@ export function Defaults({
           ))}
         </select>
       </label>
-      <p className={approvals === "always" ? "note warn" : "note"}>{APPROVALS[approvals].note}</p>
+      <p className={approvals === "always" ? "note warn" : "note"}>{APPROVALS[approvals]?.note ?? ""}</p>
       <Toggle
         checked={thinking}
         onChange={(next) => {

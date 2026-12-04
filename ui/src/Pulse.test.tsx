@@ -1438,4 +1438,33 @@ describe("Pulse", () => {
     expect(await screen.findByText("Could not read the saved list.")).toBeInTheDocument();
     expect(screen.queryByRole("list", { name: "Saved" })).not.toBeInTheDocument();
   });
+
+  it("shows a Try again button on initial load failure and loads posts when clicked", async () => {
+    api.getPulse.mockRejectedValueOnce("The Pulse store is busy.").mockResolvedValueOnce(PAGE);
+    render(<Pulse onRun={() => {}} />);
+    expect(await screen.findByText("The Pulse store is busy.")).toBeInTheDocument();
+    const retry = screen.getByRole("button", { name: "Try again" });
+    await userEvent.click(retry);
+    expect(await screen.findByRole("listitem", { name: TITLE })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Try again" })).not.toBeInTheDocument();
+  });
+
+  it("Edit feed instructions traps Tab inside the dialog, closes on Escape, and restores focus", async () => {
+    api.getPulse.mockResolvedValue(PAGE);
+    api.getFeedPrompt.mockResolvedValue({ text: "Rust news", isDefault: false, note: "" });
+    render(<Pulse onRun={() => {}} />);
+    const openBtn = await screen.findByRole("button", { name: "Edit feed instructions" });
+    await userEvent.click(openBtn);
+    const dialog = await screen.findByRole("dialog", { name: "Edit feed instructions" });
+    await vi.waitFor(() => expect(within(dialog).getByLabelText("What should your feed cover?")).toHaveValue("Rust news"));
+
+    for (let i = 0; i < 6; i += 1) {
+      await userEvent.tab();
+      expect(dialog.contains(document.activeElement)).toBe(true);
+    }
+
+    await userEvent.keyboard("{Escape}");
+    expect(screen.queryByRole("dialog", { name: "Edit feed instructions" })).not.toBeInTheDocument();
+    expect(document.activeElement).toBe(openBtn);
+  });
 });

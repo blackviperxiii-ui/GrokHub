@@ -398,7 +398,10 @@ export function Devices({
   const [share, setShare] = useState<Share | null>(null);
   const [task, setTask] = useState("");
   const [devices, setDevices] = useState<Shape | null>(null);
-  const { note, ok, fail } = useNote();
+  const { note, ok, fail, clear } = useNote();
+  const [devicesError, setDevicesError] = useState(false);
+  const [shareError, setShareError] = useState(false);
+  const [retrying, setRetrying] = useState(false);
   const [busy, setBusy] = useState(false);
   const [now, setNow] = useState(() => Date.now());
   const devicesGenRef = useRef(0);
@@ -412,10 +415,14 @@ export function Devices({
         (next) => {
           if (!live || gen !== devicesGenRef.current) return;
           setDevices(next);
+          setDevicesError(false);
           setNow(Date.now());
         },
         (err) => {
-          if (live && gen === devicesGenRef.current) fail(err);
+          if (live && gen === devicesGenRef.current) {
+            setDevicesError(true);
+            fail(err);
+          }
         },
       );
     }
@@ -433,10 +440,16 @@ export function Devices({
       const gen = shareGenRef.current;
       getShare().then(
         (next) => {
-          if (live && gen === shareGenRef.current) setShare(next);
+          if (live && gen === shareGenRef.current) {
+            setShare(next);
+            setShareError(false);
+          }
         },
         (err) => {
-          if (live && gen === shareGenRef.current) fail(err);
+          if (live && gen === shareGenRef.current) {
+            setShareError(true);
+            fail(err);
+          }
         },
       );
     }
@@ -447,6 +460,39 @@ export function Devices({
       window.clearInterval(timer);
     };
   }, [fail]);
+
+  async function retryLoad() {
+    setRetrying(true);
+    clear();
+    const dGen = ++devicesGenRef.current;
+    const sGen = ++shareGenRef.current;
+    try {
+      const [dRes, sRes] = await Promise.allSettled([getDevices(), getShare()]);
+      let firstErr: unknown = null;
+      if (dGen === devicesGenRef.current) {
+        if (dRes.status === "fulfilled") {
+          setDevices(dRes.value);
+          setDevicesError(false);
+          setNow(Date.now());
+        } else {
+          setDevicesError(true);
+          firstErr = dRes.reason;
+        }
+      }
+      if (sGen === shareGenRef.current) {
+        if (sRes.status === "fulfilled") {
+          setShare(sRes.value);
+          setShareError(false);
+        } else {
+          setShareError(true);
+          firstErr ??= sRes.reason;
+        }
+      }
+      if (firstErr !== null) fail(firstErr);
+    } finally {
+      setRetrying(false);
+    }
+  }
 
   async function shareStep(step: () => Promise<Share>) {
     const gen = ++shareGenRef.current;
@@ -487,6 +533,14 @@ export function Devices({
   return (
     <PageShell className="devices" aria-label="Devices">
       <PageHead title="Devices" />
+      <StatusLine note={note} />
+      {(devicesError || shareError) && (devices === null || share === null) && (
+        <div className="card-buttons">
+          <button type="button" disabled={retrying} onClick={() => void retryLoad()}>
+            {retrying ? "Retrying…" : "Try again"}
+          </button>
+        </div>
+      )}
       <div className="devices-overview">
         <div className="card device" aria-label="This computer">
           <div className="card-title">{devices?.computer ?? "This computer"}</div>
@@ -495,7 +549,9 @@ export function Devices({
         </div>
         <div className="card device" aria-label="Web access">
           <div className="card-title">Web access</div>
-          <div className="card-status">{devices === null ? "Checking…" : devices.on ? "On" : "Off"}</div>
+          <div className="card-status">
+            {devices === null ? (devicesError ? "Couldn't load" : "Checking…") : devices.on ? "On" : "Off"}
+          </div>
           <div className="card-buttons">
             <button type="button" className="quiet" onClick={onOpenWebAccess}>
               Open Web access settings
@@ -509,7 +565,13 @@ export function Devices({
         <div className="card device" aria-label="Share">
           <div className="card-title">Sharing</div>
           <div className="card-status">
-            {share === null ? "Checking…" : share.on ? `On, port ${share.port}` : SHARE_OFF}
+            {share === null
+              ? shareError
+                ? "Couldn't load"
+                : "Checking…"
+              : share.on
+                ? `On, port ${share.port}`
+                : SHARE_OFF}
           </div>
           {share?.on && share.code && (
             <>
@@ -581,7 +643,6 @@ export function Devices({
       <section className="devices-section" aria-label="Paired browsers section">
         <h2>Paired browsers</h2>
         <p className="note">{DEVICES_NOTE}</p>
-        <StatusLine note={note} />
         {devices && !devices.on && <p className="empty">{OFF_NOTE}</p>}
         {devices?.on && devices.browsers.length === 0 && <p className="empty">{NONE_PAIRED}</p>}
         {devices?.on && devices.browsers.length > 0 && (
