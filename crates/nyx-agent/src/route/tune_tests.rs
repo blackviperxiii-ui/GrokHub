@@ -659,10 +659,12 @@ fn unjudged_snapshots_do_not_trigger_pass_drop_or_pricier_promotion() {
     assert_eq!(unjudged.judged_n, 0);
     assert!(!unjudged.quality_fell(&judged));
 
-    let mut cand = Candidate::default();
-    cand.class = "chat:default".into();
-    cand.stage = Stage::Canary;
-    cand.cost_rise_pct = Some(10.0);
+    let cand = Candidate {
+        class: "chat:default".into(),
+        stage: Stage::Canary,
+        cost_rise_pct: Some(10.0),
+        ..Default::default()
+    };
     let mut canary_steps = vec![
         Step {
             at: 3,
