@@ -5,8 +5,8 @@
 
 use std::path::Path;
 
-use grokhub_agent::perm::ConfigGuard;
-use grokhub_agent::plugins::{self, MarketEntry, PluginInfo};
+use nyx_agent::perm::ConfigGuard;
+use nyx_agent::plugins::{self, MarketEntry, PluginInfo};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -82,7 +82,7 @@ pub enum Act {
     Remove,
 }
 
-/// The summary's line prefixes (`grokhub_agent::plugins` `summary_of`) and
+/// The summary's line prefixes (`nyx_agent::plugins` `summary_of`) and
 /// the label each one shows under.
 const LABELS: [(&str, &str, bool); 7] = [
     ("skills: ", "Skills", false),

@@ -11,8 +11,8 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
-use grokhub_core::net_log::{self, NetLog};
-use grokhub_core::print_alerts::{self as pa, PrintAlertsLedger, SavedPrinter};
+use nyx_core::net_log::{self, NetLog};
+use nyx_core::print_alerts::{self as pa, PrintAlertsLedger, SavedPrinter};
 use serde::Serialize;
 use serde_json::{json, Value};
 
@@ -67,7 +67,7 @@ pub struct FilesHelpers {
 }
 
 fn strings(config_dir: &Path, key: &str) -> Vec<String> {
-    grokhub_core::app_json::read(config_dir)
+    nyx_core::app_json::read(config_dir)
         .ok()
         .and_then(|m| m.get(key).cloned())
         .and_then(|v| serde_json::from_value::<Vec<String>>(v).ok())
@@ -83,7 +83,7 @@ pub fn important_folders(config_dir: &Path) -> Vec<String> {
 }
 
 pub fn models_folder(config_dir: &Path) -> String {
-    grokhub_core::app_json::read(config_dir)
+    nyx_core::app_json::read(config_dir)
         .ok()
         .and_then(|m| {
             m.get(MODELS_FOLDER)
@@ -95,12 +95,12 @@ pub fn models_folder(config_dir: &Path) -> String {
 
 /// A switch in `app.json`; every one defaults to off.
 pub fn switch_on(config_dir: &Path, key: &str) -> bool {
-    grokhub_core::app_json::bool_or(config_dir, key, false)
+    nyx_core::app_json::bool_or(config_dir, key, false)
 }
 
 /// The print-alert switches: (watch, camera). The camera is its own opt-in.
 pub fn print_switches(config_dir: &Path) -> pa::PrintAlertsSettings {
-    grokhub_core::app_json::read(config_dir)
+    nyx_core::app_json::read(config_dir)
         .ok()
         .and_then(|m| m.get(PRINT_ALERTS).cloned())
         .and_then(|v| serde_json::from_value(v).ok())
@@ -121,7 +121,7 @@ pub fn load_ledger(config_dir: &Path) -> PrintAlertsLedger {
 pub fn save_ledger(config_dir: &Path, ledger: &PrintAlertsLedger) -> Result<(), String> {
     let text = serde_json::to_string_pretty(ledger).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(config_dir).map_err(|e| e.to_string())?;
-    grokhub_core::pulse_writer::write_atomic(&ledger_path(config_dir), &text)
+    nyx_core::pulse_writer::write_atomic(&ledger_path(config_dir), &text)
 }
 
 pub fn read(config_dir: &Path) -> FilesHelpers {
@@ -176,7 +176,7 @@ pub fn set_switch(config_dir: &Path, key: &str, on: bool) -> Result<FilesHelpers
     let _files = files();
     match key {
         k if SWITCHES.contains(&k) => {
-            grokhub_core::app_json::patch(config_dir, &[(k, on.into())])?;
+            nyx_core::app_json::patch(config_dir, &[(k, on.into())])?;
             if k == "netLog" {
                 // The log file carries the switch too, so the tiles see it.
                 let mut log = net_log::load(config_dir);
@@ -191,7 +191,7 @@ pub fn set_switch(config_dir: &Path, key: &str, on: bool) -> Result<FilesHelpers
             } else {
                 s.camera = on;
             }
-            grokhub_core::app_json::patch(
+            nyx_core::app_json::patch(
                 config_dir,
                 &[(
                     PRINT_ALERTS,
@@ -235,7 +235,7 @@ pub fn set_folders(config_dir: &Path, key: &str, list: &[String]) -> Result<File
     }
     let clean = clean_folders(list)?;
     let _files = files();
-    grokhub_core::app_json::patch(config_dir, &[(key, json!(clean))])?;
+    nyx_core::app_json::patch(config_dir, &[(key, json!(clean))])?;
     Ok(view(config_dir))
 }
 
@@ -246,7 +246,7 @@ pub fn set_models_folder(config_dir: &Path, folder: &str) -> Result<FilesHelpers
         clean_folders(&[folder.to_string()])?;
     }
     let _files = files();
-    grokhub_core::app_json::patch(config_dir, &[(MODELS_FOLDER, json!(folder))])?;
+    nyx_core::app_json::patch(config_dir, &[(MODELS_FOLDER, json!(folder))])?;
     Ok(view(config_dir))
 }
 
@@ -342,14 +342,14 @@ pub fn export_net_csv(config_dir: &Path, now_ms: u64) -> Result<String, String> 
     let name = format!("internet-log-{}.csv", &net_log::iso_utc(now_ms)[..10]);
     let csv = log.csv(now_ms);
     let reports =
-        grokhub_core::user_files::folder(config_dir, grokhub_core::user_files::UserFolder::Reports);
+        nyx_core::user_files::folder(config_dir, nyx_core::user_files::UserFolder::Reports);
     let mut first_err = None;
     for dir in [reports, Ok(config_dir.to_path_buf())] {
-        match dir.and_then(|d| grokhub_core::user_files::write_new_file(&d, &name, csv.as_bytes()))
+        match dir.and_then(|d| nyx_core::user_files::write_new_file(&d, &name, csv.as_bytes()))
         {
             Ok(path) => return Ok(path.to_string_lossy().into_owned()),
             Err(e) => {
-                first_err.get_or_insert_with(|| grokhub_core::user_files::plain_io_error(&e));
+                first_err.get_or_insert_with(|| nyx_core::user_files::plain_io_error(&e));
             }
         }
     }

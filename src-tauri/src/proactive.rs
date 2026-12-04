@@ -1,7 +1,7 @@
 //! The shell's proactive engine (cross-platform parity with the cabin's
 //! `proactive_ui.rs`). While the cabin is closed, a tick every 15 minutes
 //! looks at the board, the automations and the cards already on Pulse, runs
-//! the same rules (`grokhub_core::proactive`), and posts the cards the shared
+//! the same rules (`nyx_core::proactive`), and posts the cards the shared
 //! budget allows. Nothing runs without your click: a card's action still goes
 //! through the normal approvals.
 //!
@@ -19,10 +19,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use grokhub_agent::harness as hx;
-use grokhub_core::proactive::{self as pro, Candidate, ProactiveBudget};
-use grokhub_core::scheduler_lease::{read_lease, shell_may_fire};
-use grokhub_core::UpdateCard;
+use nyx_agent::harness as hx;
+use nyx_core::proactive::{self as pro, Candidate, ProactiveBudget};
+use nyx_core::scheduler_lease::{read_lease, shell_may_fire};
+use nyx_core::UpdateCard;
 
 /// The budget file, shared with the cabin.
 pub const BUDGET_FILE: &str = "proactive.json";
@@ -66,19 +66,19 @@ fn save_budget(config_dir: &Path, budget: &ProactiveBudget) -> Result<(), String
 /// Open board cards as the engine sees them: blocked, a report not opened, or
 /// a card with a due time (Pulse reminders and "due within a day" offers).
 pub fn work_items(config_dir: &Path) -> Vec<pro::WorkItem> {
-    let cards = grokhub_core::work_file::read_board(&crate::workboard::path(config_dir))
+    let cards = nyx_core::work_file::read_board(&crate::workboard::path(config_dir))
         .unwrap_or_default();
     cards
         .iter()
         .filter_map(|c| {
             if matches!(
                 c.status,
-                grokhub_core::BoardStatus::Done | grokhub_core::BoardStatus::Dismissed
+                nyx_core::BoardStatus::Done | nyx_core::BoardStatus::Dismissed
             ) {
                 return None;
             }
-            let blocked = c.status == grokhub_core::BoardStatus::Blocked;
-            let fresh_report = c.status == grokhub_core::BoardStatus::FollowUp && c.fresh;
+            let blocked = c.status == nyx_core::BoardStatus::Blocked;
+            let fresh_report = c.status == nyx_core::BoardStatus::FollowUp && c.fresh;
             let due_at = c.due_at;
             (blocked || fresh_report || due_at.is_some()).then(|| pro::WorkItem {
                 title: c.title.clone(),
@@ -137,8 +137,8 @@ impl pro::GrantedSource for Listed {
 /// Goal follow-ups due now. A last "I'll stop asking" line is written as
 /// gone out instead (it shows on Home and Objectives).
 fn goal_follow_ups(config_dir: &Path, now_ms: u64) -> Vec<Candidate> {
-    grokhub_core::objectives::change(config_dir, |o| {
-        grokhub_core::objectives::follow_up_candidates(o, now_ms)
+    nyx_core::objectives::change(config_dir, |o| {
+        nyx_core::objectives::follow_up_candidates(o, now_ms)
     })
     .map(|(_, out)| out)
     .unwrap_or_default()
@@ -165,12 +165,12 @@ fn gather(
     granted: &[&str],
 ) -> Vec<Candidate> {
     let work = work_items(config_dir);
-    let health: Vec<grokhub_core::AutomationAlert> = crate::automations::load(config_dir)
+    let health: Vec<nyx_core::AutomationAlert> = crate::automations::load(config_dir)
         .unwrap_or_default()
         .iter()
         // A paused job is not failing anyone: no health card for it.
         .filter(|a| a.enabled)
-        .filter_map(grokhub_core::automation_alert)
+        .filter_map(nyx_core::automation_alert)
         .collect();
     let watch = pro::Watch {
         cards,
@@ -181,7 +181,7 @@ fn gather(
     };
     let ranked =
         pro::ProactiveEngine::new(Arc::new(move || now_ms)).gather(&watch, sources, granted);
-    grokhub_core::reactions::load(&config_dir.join(grokhub_core::reactions::FILE_NAME))
+    nyx_core::reactions::load(&config_dir.join(nyx_core::reactions::FILE_NAME))
         .weigh(ranked)
 }
 
@@ -218,7 +218,7 @@ fn look(
 ) -> Result<Vec<UpdateCard>, String> {
     let on_page = crate::pulse::cards(config_dir)?;
     let ranked = gather(config_dir, &on_page, now_ms, sources, granted);
-    let rhythm = grokhub_core::rhythm::load(&config_dir.join(grokhub_core::rhythm::FILE_NAME));
+    let rhythm = nyx_core::rhythm::load(&config_dir.join(nyx_core::rhythm::FILE_NAME));
     let quiet = quiet || rhythm.holds(&ranked, hour);
     // The budget lock is never held across a Pulse store call: a click's
     // feedback takes the store first and the budget second.
@@ -241,15 +241,15 @@ fn look(
             continue;
         };
         // The cabin may have opened while this tick read its inputs.
-        if !shell_may_fire(read_lease(config_dir).as_ref(), pid, grokhub_core::now_ms()) {
+        if !shell_may_fire(read_lease(config_dir).as_ref(), pid, nyx_core::now_ms()) {
             break;
         }
         let card = pro::proactive_card(c, route, now_ms);
         match crate::pulse::add_post(config_dir, card.clone()) {
             Ok(true) => {
                 if c.source == pro::CandidateSource::Objectives {
-                    let _ = grokhub_core::objectives::change(config_dir, |o| {
-                        grokhub_core::objectives::posted_follow_up(o, &c.topic, now_ms)
+                    let _ = nyx_core::objectives::change(config_dir, |o| {
+                        nyx_core::objectives::posted_follow_up(o, &c.topic, now_ms)
                     });
                 }
                 posted.push(card);
@@ -362,12 +362,12 @@ pub fn start(
         std::thread::sleep(FIRST_LOOK);
         loop {
             if let Some(offset) = crate::scheduler::utc_offset() {
-                let now = grokhub_core::now_ms();
+                let now = nyx_core::now_ms();
                 let clock = crate::scheduler::local_clock(now, offset);
                 let behavior = crate::settings::load(&config_dir).behavior;
                 let quiet = is_quiet(&behavior, clock.hour, clock.minute);
                 // A game running counts as busy: nothing proactive goes up mid-game.
-                if !grokhub_desktop::game_guard::peek().gaming {
+                if !nyx_desktop::game_guard::peek().gaming {
                     // Read busy and the route only when the switch is on.
                     if crate::done_for_you::on(&config_dir) {
                         crate::done_for_you::tick_one(
@@ -403,8 +403,8 @@ pub fn start(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use grokhub_core::scheduler_lease::{write_lease, LeaseOwner, SchedulerLease};
-    use grokhub_core::{BoardCard, BoardStatus};
+    use nyx_core::scheduler_lease::{write_lease, LeaseOwner, SchedulerLease};
+    use nyx_core::{BoardCard, BoardStatus};
 
     const NOW: u64 = 1_800_000_000_000;
     const MIN: u64 = 60_000;
@@ -430,7 +430,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "grokhub-shell-proactive-{name}-{}-{}",
             std::process::id(),
-            grokhub_core::now_ms()
+            nyx_core::now_ms()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("temp dir");
@@ -461,7 +461,7 @@ mod tests {
         card.id = "b1".into();
         card.title = "Renew the domain".into();
         card.status = BoardStatus::Blocked;
-        grokhub_core::work_file::write_board(&crate::workboard::path(dir), &[card])
+        nyx_core::work_file::write_board(&crate::workboard::path(dir), &[card])
             .expect("write board");
     }
 
@@ -500,7 +500,7 @@ mod tests {
         card.id = "due-1".into();
         card.status = BoardStatus::Todo;
         card.due_at = Some(due);
-        grokhub_core::work_file::write_board(&crate::workboard::path(&dir), &[card])
+        nyx_core::work_file::write_board(&crate::workboard::path(&dir), &[card])
             .expect("write board");
         let items = work_items(&dir);
         assert_eq!(items.len(), 1);
@@ -594,7 +594,7 @@ mod tests {
     fn a_deleted_or_ignored_card_does_not_come_back_on_the_next_look() {
         for act in [crate::pulse::Act::Delete, crate::pulse::Act::Ignore] {
             let dir = temp_dir("removed");
-            let _config = grokhub_agent::perm::ConfigGuard::set(dir.to_path_buf());
+            let _config = nyx_agent::perm::ConfigGuard::set(dir.to_path_buf());
             posted_then(&dir, act);
             let budget = load_budget(&dir);
             assert_eq!(budget.dismiss_streak, 1, "{act:?}");
@@ -608,7 +608,7 @@ mod tests {
             let live: Vec<UpdateCard> = crate::pulse::cards(&dir)
                 .expect("cards")
                 .into_iter()
-                .filter(|c| c.status != grokhub_core::UpdateStatus::Dismissed)
+                .filter(|c| c.status != nyx_core::UpdateStatus::Dismissed)
                 .collect();
             assert_eq!(live, Vec::new(), "{act:?}");
             assert_eq!(load_budget(&dir).shown, vec![NOW], "{act:?}");
@@ -618,7 +618,7 @@ mod tests {
     #[test]
     fn not_interested_mutes_the_topic_for_a_week_and_costs_no_more_budget() {
         let dir = temp_dir("dislike");
-        let _config = grokhub_agent::perm::ConfigGuard::set(dir.to_path_buf());
+        let _config = nyx_agent::perm::ConfigGuard::set(dir.to_path_buf());
         posted_then(&dir, crate::pulse::Act::Dislike);
         for later in [20 * MIN, 40 * MIN] {
             assert_eq!(
@@ -636,7 +636,7 @@ mod tests {
     #[test]
     fn a_snoozed_card_is_left_alone_until_it_is_back_and_counts_as_no_dismissal() {
         let dir = temp_dir("snooze");
-        let _config = grokhub_agent::perm::ConfigGuard::set(dir.to_path_buf());
+        let _config = nyx_agent::perm::ConfigGuard::set(dir.to_path_buf());
         let card = posted_then(&dir, crate::pulse::Act::Snooze);
         assert_eq!(
             tick(&dir, PID, NOW + 20 * MIN, false, 8).expect("tick"),
@@ -657,7 +657,7 @@ mod tests {
     #[test]
     fn a_card_set_to_remind_later_is_left_alone_until_then() {
         let dir = temp_dir("remind");
-        let _config = grokhub_agent::perm::ConfigGuard::set(dir.to_path_buf());
+        let _config = nyx_agent::perm::ConfigGuard::set(dir.to_path_buf());
         blocked_board(&dir);
         let card = tick(&dir, PID, NOW, false, 8).expect("tick").remove(0);
         crate::pulse::remind(&dir, &card.id, &day(), NOW + MIN).expect("remind");
@@ -678,7 +678,7 @@ mod tests {
         let card = tick(&dir, PID, NOW, false, 8).expect("tick").remove(0);
         // The cabin's Delete: a tombstone on the page, and the budget not told.
         let mut cards = crate::pulse::cards(&dir).expect("cards");
-        assert!(grokhub_core::dismiss_update_at(
+        assert!(nyx_core::dismiss_update_at(
             &mut cards,
             &card.id,
             NOW + MIN
@@ -700,11 +700,11 @@ mod tests {
     #[test]
     fn a_click_that_fails_teaches_the_budget_nothing_and_the_retry_counts_once() {
         let dir = temp_dir("failed-click");
-        let _config = grokhub_agent::perm::ConfigGuard::set(dir.to_path_buf());
+        let _config = nyx_agent::perm::ConfigGuard::set(dir.to_path_buf());
         blocked_board(&dir);
         let card = tick(&dir, PID, NOW, false, 8).expect("tick").remove(0);
         // Card taste cannot be saved: a folder sits where its file goes.
-        let taste = grokhub_core::card_taste::path(&dir);
+        let taste = nyx_core::card_taste::path(&dir);
         std::fs::create_dir_all(taste.join("in-the-way")).expect("folder");
         let click = || {
             crate::pulse::act(
@@ -770,7 +770,7 @@ mod tests {
     #[test]
     fn a_card_that_is_not_proactive_teaches_nothing() {
         let dir = temp_dir("plain");
-        let plain = grokhub_core::idea_card("idea-src", "A post", "Some detail", NOW);
+        let plain = nyx_core::idea_card("idea-src", "A post", "Some detail", NOW);
         card_acted(&dir, &plain, Feedback::Dismiss, NOW);
         assert!(!budget_path(&dir).exists());
     }
@@ -841,11 +841,11 @@ mod tests {
 
     /// A tracked Elden Ring goal, last touched at `at`.
     fn elden_ring_goal(dir: &Path, at: u64) {
-        let mut o = grokhub_core::objectives::Objectives::default();
+        let mut o = nyx_core::objectives::Objectives::default();
         o.add(
-            grokhub_core::objectives::parse_goal(
+            nyx_core::objectives::parse_goal(
                 "finish elden ring",
-                &[grokhub_core::objectives::KnownGame {
+                &[nyx_core::objectives::KnownGame {
                     name: "Elden Ring",
                     steam_app_id: Some(1_245_620),
                     source: None,
@@ -854,7 +854,7 @@ mod tests {
             at,
         )
         .expect("add goal");
-        grokhub_core::objectives::save(dir, &o).expect("save goals");
+        nyx_core::objectives::save(dir, &o).expect("save goals");
     }
 
     #[test]
@@ -869,10 +869,10 @@ mod tests {
             "Want to pick a night for your next Elden Ring session?"
         );
         assert!(posted[0].idea_action().starts_with("Help me pick a night"));
-        let saved = grokhub_core::objectives::load(&dir);
+        let saved = nyx_core::objectives::load(&dir);
         assert_eq!(saved.goals[0].nudges.len(), 1, "written as gone out");
         assert_eq!(
-            grokhub_core::objectives::shown_follow_up(&saved, later).map(|f| f.line),
+            nyx_core::objectives::shown_follow_up(&saved, later).map(|f| f.line),
             Some(posted[0].title.clone()),
             "and it shows on Home"
         );
@@ -880,7 +880,7 @@ mod tests {
             .expect("again")
             .is_empty());
         assert_eq!(
-            grokhub_core::objectives::load(&dir).goals[0].nudges.len(),
+            nyx_core::objectives::load(&dir).goals[0].nudges.len(),
             1
         );
     }
@@ -889,16 +889,16 @@ mod tests {
     fn a_category_you_quieted_posts_nothing() {
         let dir = temp_dir("quieted");
         blocked_board(&dir);
-        let mut learned = grokhub_core::reactions::Reactions::default();
-        for _ in 0..grokhub_core::reactions::QUIET_AFTER_IGNORES {
+        let mut learned = nyx_core::reactions::Reactions::default();
+        for _ in 0..nyx_core::reactions::QUIET_AFTER_IGNORES {
             learned.record(
-                grokhub_core::reactions::Outcome::Ignored,
+                nyx_core::reactions::Outcome::Ignored,
                 "coding next step",
                 "proactive",
                 NOW,
             );
         }
-        grokhub_core::reactions::save(&dir.join(grokhub_core::reactions::FILE_NAME), &learned)
+        nyx_core::reactions::save(&dir.join(nyx_core::reactions::FILE_NAME), &learned)
             .expect("save reactions");
         assert!(tick(&dir, PID, NOW, false, 8).expect("tick").is_empty());
         assert!(crate::pulse::cards(&dir).expect("cards").is_empty());

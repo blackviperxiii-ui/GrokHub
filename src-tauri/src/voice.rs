@@ -1,5 +1,5 @@
 //! Push to talk and voice-mode speech-to-text: uses the shared voice router
-//! ([`grokhub_agent::route::voice_route`]) to pick between xAI (Grok Voice 3
+//! ([`nyx_agent::route::voice_route`]) to pick between xAI (Grok Voice 3
 //! over OAuth sign-in or API key) and on-device engines (`sherpa-onnx`
 //! Parakeet or `whisper` on PATH).
 //!
@@ -11,13 +11,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use grokhub_agent::harness as hx;
-use grokhub_agent::route::local_resident::{reserve, Kind, Mem};
-use grokhub_agent::route::voice_route::{self, SpeechSource, StageKind, StagePlan, VoiceEnv};
-use grokhub_agent::route::{connectivity, host, local, local_live};
-use grokhub_core::runtime_download as rd;
-use grokhub_core::voice::{parse_stt_text, pcm_from_capture, stt_multipart, stt_url, SttRedact};
-use grokhub_core::voice_engine as ve;
+use nyx_agent::harness as hx;
+use nyx_agent::route::local_resident::{reserve, Kind, Mem};
+use nyx_agent::route::voice_route::{self, SpeechSource, StageKind, StagePlan, VoiceEnv};
+use nyx_agent::route::{connectivity, host, local, local_live};
+use nyx_core::runtime_download as rd;
+use nyx_core::voice::{parse_stt_text, pcm_from_capture, stt_multipart, stt_url, SttRedact};
+use nyx_core::voice_engine as ve;
 
 /// Points transcribe at a local mock STT server, for tests only. Only a
 /// plain-http loopback URL counts; anything else is ignored.
@@ -68,7 +68,9 @@ pub fn loopback_override(raw: Option<&str>) -> Option<String> {
 
 /// The real endpoint with the saved credential, or the loopback mock in tests.
 fn target() -> Result<Target, String> {
-    if let Some(url) = loopback_override(std::env::var(TEST_URL_ENV).ok().as_deref()) {
+    if let Some(url) = loopback_override(
+        nyx_core::brand::env_var_compat("NYX_SHELL_STT_URL", TEST_URL_ENV).as_deref(),
+    ) {
         return Ok(Target {
             url,
             bearer: crate::credential::LOOPBACK_TEST_BEARER.into(),
@@ -171,15 +173,18 @@ pub(crate) fn stt_env(config_dir: &Path, models: &Path, chat: &str) -> VoiceEnv 
     let need = chat_need(config_dir, chat);
     let parakeet = ve::installed(config_dir) && ve::speech_model(models).is_some();
     VoiceEnv {
-        loopback_override: loopback_override(std::env::var(TEST_URL_ENV).ok().as_deref()).is_some(),
-        offline_only: grokhub_core::offline::enabled(),
+        loopback_override: loopback_override(
+            nyx_core::brand::env_var_compat("NYX_SHELL_STT_URL", TEST_URL_ENV).as_deref(),
+        )
+        .is_some(),
+        offline_only: nyx_core::offline::enabled(),
         net: connectivity::state(),
         local_enabled: local::switched_on(),
         local_ai_capable: local_ai_capable(),
         local_ready: hearing_ready(parakeet, whisper_path().is_some(), need),
         local_warm: local::warm_runtime().is_some(),
         has_xai_auth: stt_bearer().is_ok(),
-        xai_recently_failed: voice_route::xai_in_cooldown(StageKind::Stt, grokhub_core::now_ms()),
+        xai_recently_failed: voice_route::xai_in_cooldown(StageKind::Stt, nyx_core::now_ms()),
         chat_here: need.here,
         chat_must_stay: need.must_stay,
     }
@@ -295,11 +300,11 @@ fn transcribe_with_env(
                         Ok(text) => return Ok(heard(*source, fell_back, "", text)),
                         Err(err) if err == EMPTY => return Err(err),
                         Err(err) => {
-                            if !env.loopback_override && err != *grokhub_core::offline::OFFLINE_MSG
+                            if !env.loopback_override && err != *nyx_core::offline::OFFLINE_MSG
                             {
                                 voice_route::note_xai_failure(
                                     StageKind::Stt,
-                                    grokhub_core::now_ms(),
+                                    nyx_core::now_ms(),
                                 );
                             }
                             let has_local_after = sources[idx + 1..].contains(&SpeechSource::Local);
@@ -514,7 +519,7 @@ pub fn transcribe_at(config_dir: &Path, wav: &[u8], to: &Target) -> Result<Strin
         &hx::EgressReq::new(&to.url, &[hx::DataClass::Chat]),
     )?;
     let body = stt_multipart(wav, "voice.wav", BOUNDARY, stt_redact(config_dir).as_ref());
-    let agent = grokhub_core::http::agent(grokhub_core::http::Opts {
+    let agent = nyx_core::http::agent(nyx_core::http::Opts {
         overall: Some(TIMEOUT),
         redirects: 0,
         ..Default::default()
@@ -526,18 +531,18 @@ pub fn transcribe_at(config_dir: &Path, wav: &[u8], to: &Target) -> Result<Strin
             "content-type",
             &format!("multipart/form-data; boundary={BOUNDARY}"),
         )
-        .header("user-agent", grokhub_agent::USER_AGENT)
+        .header("user-agent", nyx_agent::USER_AGENT)
         .send_bytes(&body)
         .map_err(|err| match err {
-            grokhub_core::http::Error::Status { code: 401, .. }
-            | grokhub_core::http::Error::Status { code: 403, .. } => {
+            nyx_core::http::Error::Status { code: 401, .. }
+            | nyx_core::http::Error::Status { code: 403, .. } => {
                 "xAI didn't accept the Grok sign-in or API key. Check Settings → Account."
                     .to_string()
             }
-            grokhub_core::http::Error::Status { code, .. } => {
+            nyx_core::http::Error::Status { code, .. } => {
                 format!("Speech to text failed (HTTP {code}).")
             }
-            grokhub_core::http::Error::Transport { .. } => {
+            nyx_core::http::Error::Transport { .. } => {
                 "Couldn't reach xAI for speech to text.".to_string()
             }
         })?;
@@ -562,7 +567,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "grokhub-shell-voice-{name}-{}-{}",
             std::process::id(),
-            grokhub_core::now_ms()
+            nyx_core::now_ms()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("temp dir");
@@ -778,11 +783,11 @@ mod tests {
 
     #[test]
     fn offline_only_refuses_with_the_core_note() {
-        let _off = grokhub_core::offline::force_for_thread(true);
+        let _off = nyx_core::offline::force_for_thread(true);
         let config = temp_dir("offline");
         assert_eq!(
             transcribe_at(&config, &wav(1_600), &at(&stt_url())),
-            Err(grokhub_core::offline::OFFLINE_MSG.to_string())
+            Err(nyx_core::offline::OFFLINE_MSG.to_string())
         );
     }
 
@@ -842,7 +847,7 @@ mod tests {
 
     #[test]
     fn offline_local_only_transcribe_blocks_without_touching_network() {
-        let _off = grokhub_core::offline::force_for_thread(true);
+        let _off = nyx_core::offline::force_for_thread(true);
         let config = temp_dir("local-only-off");
         voice_route::write(
             &config,
@@ -863,8 +868,8 @@ mod tests {
     /// the models folder. The engine is a script that answers with the mode
     /// of the clip it was given (`stat` is GNU's, so it only runs on Linux).
     fn fake_hearing(config: &Path) -> PathBuf {
-        use grokhub_core::local_setup::ModelKind;
-        use grokhub_core::model_download as md;
+        use nyx_core::local_setup::ModelKind;
+        use nyx_core::model_download as md;
         let models = config.join("models");
         let sherpa = &ve::SHERPA;
         let program = sherpa.program_path(config);
@@ -880,7 +885,7 @@ mod tests {
             std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         std::fs::write(sherpa.dir(config).join("version.txt"), sherpa.version).unwrap();
-        let model = grokhub_core::local_setup::local_models()
+        let model = nyx_core::local_setup::local_models()
             .iter()
             .find(|m| m.kind == ModelKind::SpeechToText)
             .unwrap();
@@ -944,7 +949,7 @@ mod tests {
 
     #[test]
     fn without_room_beside_the_chat_model_hearing_declines_and_never_goes_to_xai() {
-        use grokhub_agent::route::local_scale::{set_room, Room};
+        use nyx_agent::route::local_scale::{set_room, Room};
         voice_route::clear_failures();
         let config = temp_dir("hear-no-room");
         let models = fake_hearing(&config);
@@ -955,7 +960,7 @@ mod tests {
             on_battery: false,
             unified: false,
         };
-        set_room(room, grokhub_core::now_ms());
+        set_room(room, nyx_core::now_ms());
         let got = transcribe_with_env(
             None,
             &voice_route::VoiceRouteConfig::default(),
@@ -972,9 +977,9 @@ mod tests {
         );
         assert!(!voice_route::xai_in_cooldown(
             StageKind::Stt,
-            grokhub_core::now_ms()
+            nyx_core::now_ms()
         ));
-        assert!(!grokhub_agent::route::local_resident::held());
+        assert!(!nyx_agent::route::local_resident::held());
         assert_eq!(clips_left(), 0);
     }
 
@@ -1016,7 +1021,7 @@ mod tests {
     #[test]
     fn a_chat_reads_as_here_from_its_newest_step_and_keeps_its_mic_off_xai() {
         let config = temp_dir("need-here");
-        grokhub_agent::route::local_live::note_step_here("need-c1", true, false);
+        nyx_agent::route::local_live::note_step_here("need-c1", true, false);
         assert_eq!(
             chat_need(&config, "need-c1"),
             ChatNeed {
@@ -1025,7 +1030,7 @@ mod tests {
             }
         );
         assert!(!chat_may_stream(&config, "need-c1"));
-        grokhub_agent::route::local_live::note_step_here("need-c2", false, true);
+        nyx_agent::route::local_live::note_step_here("need-c2", false, true);
         assert_eq!(
             chat_need(&config, "need-c2"),
             ChatNeed {
@@ -1088,7 +1093,7 @@ mod tests {
 
     #[test]
     fn whisper_declines_without_room_beside_the_chat_model() {
-        use grokhub_agent::route::local_scale::{set_room, Room};
+        use nyx_agent::route::local_scale::{set_room, Room};
         let room = Room {
             free_vram_mb: None,
             free_ram_mb: 512,
@@ -1096,7 +1101,7 @@ mod tests {
             on_battery: false,
             unified: false,
         };
-        set_room(room, grokhub_core::now_ms());
+        set_room(room, nyx_core::now_ms());
         let got = hear_with_whisper(
             Path::new("/nonexistent/whisper"),
             &wav(16_000),
@@ -1107,7 +1112,7 @@ mod tests {
             got,
             Err("The on-device speech engine needs about 2 GB of free memory, and this computer doesn't have it right now.".to_string())
         );
-        assert!(!grokhub_agent::route::local_resident::held());
+        assert!(!nyx_agent::route::local_resident::held());
         assert_eq!(clips_left(), 0);
     }
 }

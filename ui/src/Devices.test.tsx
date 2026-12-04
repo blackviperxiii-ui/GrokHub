@@ -90,9 +90,9 @@ const PIXEL_YES = { ...PIXEL_PENDING, approved: true, allowed: ["camera"] };
 
 describe("companions", () => {
   it("says the command to pair and each companion's state", () => {
-    expect(pairCommand(COMPANIONS_ON)).toBe("grokhub-hub node pair 192.168.1.20 ABC-123");
+    expect(pairCommand(COMPANIONS_ON)).toBe("nyx-hub node pair 192.168.1.20 ABC-123");
     expect(pairCommand({ ...COMPANIONS_ON, address: "" })).toBe(
-      "grokhub-hub node pair <this computer's address> ABC-123",
+      "nyx-hub node pair <this computer's address> ABC-123",
     );
     expect(companionLine(PIXEL_PENDING, NOW)).toBe("Android · Waiting for your yes · Paired 5 min ago");
     expect(companionLine(PIXEL_YES, NOW)).toBe("Android · Online · Paired 5 min ago");
@@ -164,7 +164,7 @@ describe("Devices", () => {
     await userEvent.click(within(card).getByRole("button", { name: "Start companions" }));
     expect(api.startCompanions).toHaveBeenCalledTimes(1);
     expect(within(card).getByLabelText("Companion pairing code")).toHaveTextContent("ABC-123");
-    expect(within(card).getByText("grokhub-hub node pair 192.168.1.20 ABC-123")).toBeInTheDocument();
+    expect(within(card).getByText("nyx-hub node pair 192.168.1.20 ABC-123")).toBeInTheDocument();
     expect(within(card).getByRole("button", { name: "Stop companions" })).toBeEnabled();
   });
 
@@ -416,5 +416,32 @@ describe("Devices", () => {
     await userEvent.click(button);
     expect(run).toHaveBeenCalledWith("tidy my downloads");
     expect(screen.getByLabelText("Task for this PC")).toHaveValue("");
+  });
+
+  it("submits Join another computer when Enter is pressed in the code input", async () => {
+    api.getDevices.mockResolvedValue(OFF);
+    api.getHubJoin.mockResolvedValue({ joined: null, lastSentAt: null, lastError: null });
+    api.joinHub.mockResolvedValue({
+      joined: { hubId: "hub-1", hubName: "Desk", address: "http://192.168.1.20:18766", joinedAt: 1_700_000_000_000 },
+      lastSentAt: null,
+      lastError: null,
+    });
+    render(<Devices onOpenWebAccess={() => {}} />);
+    await userEvent.type(await screen.findByLabelText("Other computer's address"), "http://192.168.1.20:18766");
+    await userEvent.type(screen.getByLabelText("Other computer's code"), "123456{Enter}");
+    expect(api.joinHub).toHaveBeenCalledWith("http://192.168.1.20:18766", "123456");
+    expect(await screen.findByRole("button", { name: "Leave" })).toBeInTheDocument();
+  });
+
+  it("shows Couldn't load and Try again on initial getDevices failure and recovers on click", async () => {
+    api.getDevices.mockRejectedValueOnce("Cannot reach devices").mockResolvedValueOnce(ON);
+    api.getShare.mockResolvedValue(SHARE_OFF_VIEW);
+    render(<Devices onOpenWebAccess={() => {}} />);
+    expect(await screen.findByRole("status")).toHaveTextContent("Cannot reach devices");
+    expect(screen.getByLabelText("Web access")).toHaveTextContent("Couldn't load");
+
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByLabelText("Web access")).toHaveTextContent("On");
+    expect(screen.queryByRole("button", { name: "Try again" })).not.toBeInTheDocument();
   });
 });

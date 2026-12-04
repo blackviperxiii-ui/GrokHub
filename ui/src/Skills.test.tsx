@@ -21,6 +21,10 @@ const api = vi.hoisted(() => ({
   openSkillFolder:
     vi.fn<(source: SkillSource, name: string) => Promise<void>>(),
   setSkillOn: vi.fn<(name: string, on: boolean) => Promise<SkillPage>>(),
+  archiveSkill: vi.fn<(name: string) => Promise<SkillPage>>(),
+  restoreSkill: vi.fn<(name: string) => Promise<SkillPage>>(),
+  removeChatSkill: vi.fn<(name: string) => Promise<SkillPage>>(),
+  restoreChatSkill: vi.fn<(name: string) => Promise<SkillPage>>(),
   createSkill: vi.fn<(name: string, what: string) => Promise<SkillPage>>(),
   getSkillDetail: vi.fn<(name: string) => Promise<SkillDetail>>(),
   editSkill: vi.fn<
@@ -45,6 +49,7 @@ import {
   SKILL_GROUPS,
   SKILL_OFF_NOTE,
   Skills,
+  SKILLS_LIBRARY_FAILED,
   SKILLS_EMPTY,
   SKILLS_HUB_NOTE,
   SKILLS_LIBRARY_NOTE,
@@ -611,6 +616,202 @@ describe("Skills", () => {
     expect(
       await within(lib).findByRole("button", { name: "Pack installed" }),
     ).toBeDisabled();
+  });
+
+  it("Save skill stays off until both the name and what it does are filled in", async () => {
+    api.getSkills.mockResolvedValue({ rows: ROWS });
+    render(<Skills onUse={() => {}} onOpenConnectors={() => {}} />);
+
+    await screen.findByRole("listitem", { name: "deploy-site" });
+    await userEvent.click(screen.getByRole("button", { name: "New skill" }));
+    const form = screen.getByRole("form", { name: "New skill" });
+    const save = within(form).getByRole("button", { name: "Save skill" });
+    expect(save).toBeDisabled();
+    await userEvent.type(within(form).getByLabelText("Name"), "Clip Trimmer");
+    expect(save).toBeDisabled();
+    await userEvent.type(within(form).getByLabelText("What it should do"), "   ");
+    expect(save).toBeDisabled();
+    await userEvent.type(within(form).getByLabelText("What it should do"), "Trim clips");
+    expect(save).toBeEnabled();
+  });
+
+  it("a failed Skills Hub search shows only the error, not a no-match line or old hits", async () => {
+    api.getSkills.mockResolvedValue({ rows: ROWS });
+    api.searchSkillsHub
+      .mockResolvedValueOnce([
+        { source: "clawhub", id: "a", name: "a-skill", description: "" },
+      ])
+      .mockRejectedValueOnce("Couldn't reach ClawHub: offline");
+    render(<Skills onUse={() => {}} onOpenConnectors={() => {}} />);
+
+    await screen.findByRole("listitem", { name: "deploy-site" });
+    await userEvent.type(screen.getByLabelText("Search Skills Hub"), "a");
+    await userEvent.click(screen.getByRole("button", { name: "Search Hub" }));
+    await screen.findByRole("list", { name: "Skills Hub results" });
+    await userEvent.click(screen.getByRole("button", { name: "Search Hub" }));
+    expect(await screen.findByRole("status")).toHaveTextContent(
+      "Couldn't reach ClawHub: offline",
+    );
+    expect(screen.queryByText("No hub skills matched that search.")).toBeNull();
+    expect(screen.queryByRole("list", { name: "Skills Hub results" })).toBeNull();
+  });
+
+  it("an install in flight says Installing… on that button only, and a hub install refreshes the library", async () => {
+    api.getSkills.mockResolvedValue({ rows: ROWS });
+    api.getSkillLibrary.mockResolvedValue({
+      packs: [],
+      categories: ["Home & Meals"],
+      items: [
+        {
+          id: "weekly-meal-plan",
+          name: "Weekly Meal Plan",
+          description: "Plan meals.",
+          category: "Home & Meals",
+          tags: [],
+          pack: "everyday-life",
+          trigger: "plan meals",
+          instructions: "1. Plan.",
+          pitfalls: "",
+          installed: false,
+        },
+      ],
+    });
+    api.searchSkillsHub.mockResolvedValue([
+      { source: "clawhub", id: "a", name: "a-skill", description: "" },
+      { source: "clawhub", id: "b", name: "b-skill", description: "" },
+    ]);
+    let finish: (value: SkillsHubInstall) => void = () => {};
+    api.installSkillsHub.mockReturnValue(
+      new Promise<SkillsHubInstall>((resolve) => {
+        finish = resolve;
+      }),
+    );
+    render(<Skills onUse={() => {}} onOpenConnectors={() => {}} />);
+
+    await screen.findByRole("listitem", { name: "deploy-site" });
+    await userEvent.type(screen.getByLabelText("Search Skills Hub"), "skill");
+    await userEvent.click(screen.getByRole("button", { name: "Search Hub" }));
+    const hub = await screen.findByRole("list", { name: "Skills Hub results" });
+    await userEvent.click(
+      within(within(hub).getByRole("listitem", { name: "a-skill" })).getByRole(
+        "button",
+      ),
+    );
+    expect(
+      within(within(hub).getByRole("listitem", { name: "a-skill" })).getByRole(
+        "button",
+      ),
+    ).toHaveTextContent("Installing…");
+    expect(
+      within(within(hub).getByRole("listitem", { name: "b-skill" })).getByRole(
+        "button",
+      ),
+    ).toHaveTextContent("Install");
+    expect(
+      within(within(hub).getByRole("listitem", { name: "b-skill" })).getByRole(
+        "button",
+      ),
+    ).toBeDisabled();
+    expect(api.getSkillLibrary).toHaveBeenCalledTimes(1);
+
+    finish({ page: { rows: ROWS }, note: "Installed a-skill. Chat can use it." });
+    expect(
+      await screen.findByText("Installed a-skill. Chat can use it."),
+    ).toBeInTheDocument();
+    expect(api.getSkillLibrary).toHaveBeenCalledTimes(2);
+  });
+
+  it("says when the Skills Library can't load, and Refresh brings it back", async () => {
+    api.getSkills.mockResolvedValue({ rows: ROWS });
+    api.getSkillLibrary
+      .mockRejectedValueOnce("offline")
+      .mockResolvedValueOnce({
+        packs: [],
+        categories: ["Home & Meals"],
+        items: [
+          {
+            id: "weekly-meal-plan",
+            name: "Weekly Meal Plan",
+            description: "Plan meals.",
+            category: "Home & Meals",
+            tags: [],
+            pack: "everyday-life",
+            trigger: "plan meals",
+            instructions: "1. Plan.",
+            pitfalls: "",
+            installed: false,
+          },
+        ],
+      });
+    render(<Skills onUse={() => {}} onOpenConnectors={() => {}} />);
+
+    expect(await screen.findByText(SKILLS_LIBRARY_FAILED)).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    expect(
+      await screen.findByRole("region", { name: "Skills Library" }),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(SKILLS_LIBRARY_FAILED)).toBeNull();
+  });
+
+  it("archiving a skill closes its open Edit form, and Restore doesn't bring it back", async () => {
+    const archivedRow = { ...ROWS[0], archived: true };
+    api.getSkills.mockResolvedValue({ rows: ROWS });
+    api.getSkillDetail.mockResolvedValue({
+      name: "deploy-site",
+      description: "Ship the site",
+      trigger: "deploy the site",
+      instructions: "1. build",
+    });
+    api.archiveSkill.mockResolvedValue({ rows: [archivedRow, ...ROWS.slice(1)] });
+    api.restoreSkill.mockResolvedValue({ rows: ROWS });
+    render(<Skills onUse={() => {}} onOpenConnectors={() => {}} />);
+
+    const deploy = await screen.findByRole("listitem", { name: "deploy-site" });
+    await userEvent.click(within(deploy).getByRole("button", { name: "Edit" }));
+    await screen.findByRole("form", { name: "Edit deploy-site" });
+    await userEvent.click(within(deploy).getByRole("button", { name: "Archive" }));
+    expect(api.archiveSkill).toHaveBeenCalledWith("deploy-site");
+    await userEvent.click(await screen.findByRole("button", { name: "Restore" }));
+    expect(api.restoreSkill).toHaveBeenCalledWith("deploy-site");
+    await screen.findByRole("listitem", { name: "deploy-site" });
+    expect(screen.queryByRole("form", { name: "Edit deploy-site" })).toBeNull();
+  });
+
+  it("removes one Chat skill with no confirm, lists it under Removed, and restores just that one", async () => {
+    const chatRows = [
+      row({ name: "summarize", description: "Summarize: short.", trigger: "/summarize", source: "chat", folder: "" }),
+      row({ name: "brainstorm", description: "Brainstorm: ideas.", trigger: "/brainstorm", source: "chat", folder: "" }),
+    ];
+    const afterRemove = [{ ...chatRows[0], on: false, removed: true }, chatRows[1]];
+    api.getSkills.mockResolvedValue({ rows: chatRows });
+    api.removeChatSkill.mockResolvedValue({ rows: afterRemove });
+    api.restoreChatSkill.mockResolvedValue({ rows: chatRows });
+    render(<Skills onUse={() => {}} onOpenConnectors={() => {}} />);
+
+    const summarize = await screen.findByRole("listitem", { name: "summarize" });
+    expect(within(summarize).queryByRole("checkbox")).toBeNull();
+    expect(screen.queryByRole("button", { name: /remove all|restore all/i })).toBeNull();
+    await userEvent.click(within(summarize).getByRole("button", { name: "Remove" }));
+    expect(api.removeChatSkill).toHaveBeenCalledWith("summarize");
+    expect(screen.queryByRole("dialog")).toBeNull();
+
+    const removed = await screen.findByRole("list", { name: "Removed Chat skills" });
+    expect(within(removed).getAllByRole("listitem").map((i) => i.getAttribute("aria-label"))).toEqual(["summarize"]);
+    expect(screen.getAllByRole("listitem", { name: "brainstorm" })).toHaveLength(1);
+    await userEvent.click(within(removed).getByRole("button", { name: "Restore" }));
+    expect(api.restoreChatSkill).toHaveBeenCalledWith("summarize");
+    expect(api.restoreSkill).not.toHaveBeenCalled();
+    expect(await screen.findByRole("listitem", { name: "summarize" })).toBeInTheDocument();
+    expect(screen.queryByRole("list", { name: "Removed Chat skills" })).toBeNull();
+  });
+
+  it("hides Remove on Chat skills in remote web mode", async () => {
+    api.getSkills.mockResolvedValue({
+      rows: [row({ name: "summarize", source: "chat", folder: "", trigger: "/summarize" })],
+    });
+    render(<Skills onUse={() => {}} onOpenConnectors={() => {}} remote />);
+    await screen.findByRole("listitem", { name: "summarize" });
+    expect(screen.queryByRole("button", { name: "Remove" })).toBeNull();
   });
 
   it("hides Skills Library in remote web mode", async () => {

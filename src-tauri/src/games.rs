@@ -1,37 +1,35 @@
 //! Per-game companion screens for the Library slot (cards 712–713).
 //!
-//! Thin wrappers over `grokhub_core::{wow_addon, wow_saved, game_watch_wow,
+//! Thin wrappers over `nyx_core::{wow_addon, wow_saved, game_watch_wow,
 //! gw2_api, eso_addon, osrs_hiscores, battlenet, destiny_api, game_watch_poe,
 //! game_watch_elite, factorio_mod, factorio_state, stardew_saves,
 //! game_watch_minecraft, game_watch_rl}`. View models mirror the cabin's
-//! wording. API keys go through a credentials park into the OS keychain and
-//! never appear in a response or cache file.
+//! wording. A typed API key goes straight into the OS keychain and never
+//! appears in a response or cache file.
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime};
 
-use grokhub_agent::harness::{self as hx, ParkRequest};
-use grokhub_core::battlenet::{self as bnet, BnetGame, WowFlavor};
-use grokhub_core::brand;
-use grokhub_core::destiny_api::{
+use nyx_agent::harness as hx;
+use nyx_core::battlenet::{self as bnet, BnetGame, WowFlavor};
+use nyx_core::brand;
+use nyx_core::destiny_api::{
     self as d2, Call, DestinyProfile, FetchError as D2FetchError, SendError as D2SendError,
 };
-use grokhub_core::eso_addon::{self as eso, AddonState as EsoAddonState};
-use grokhub_core::factorio_mod::{self as fmod, ModState as FactorioModState};
-use grokhub_core::factorio_state::{self as fstate, FactorioState};
-use grokhub_core::game_watch_elite as elite;
-use grokhub_core::game_watch_minecraft as mc;
-use grokhub_core::game_watch_poe::{self as poe, PoeGame};
-use grokhub_core::game_watch_rl as rl;
-use grokhub_core::game_watch_wow as wow_watch;
-use grokhub_core::gw2_api::{self as gw2, FetchError, GetError, Gw2Account};
-use grokhub_core::osrs_hiscores::{self as osrs, AccountType, OsrsSaved, OsrsStats};
-use grokhub_core::stardew_saves as stardew;
-use grokhub_core::wow_addon::{self as wow_addon, AddonState as WowAddonState};
-use grokhub_core::wow_saved::{self, WowSaved};
+use nyx_core::eso_addon::{self as eso, AddonState as EsoAddonState};
+use nyx_core::factorio_mod::{self as fmod, ModState as FactorioModState};
+use nyx_core::factorio_state::{self as fstate, FactorioState};
+use nyx_core::game_watch_elite as elite;
+use nyx_core::game_watch_minecraft as mc;
+use nyx_core::game_watch_poe::{self as poe, PoeGame};
+use nyx_core::game_watch_rl as rl;
+use nyx_core::game_watch_wow as wow_watch;
+use nyx_core::gw2_api::{self as gw2, FetchError, GetError, Gw2Account};
+use nyx_core::osrs_hiscores::{self as osrs, AccountType, OsrsSaved, OsrsStats};
+use nyx_core::stardew_saves as stardew;
+use nyx_core::wow_addon::{self as wow_addon, AddonState as WowAddonState};
+use nyx_core::wow_saved::{self, WowSaved};
 use serde::Serialize;
 
 use crate::credential;
@@ -46,9 +44,6 @@ const WOW_EMPTY_SAVED: &str =
     "Log in, then /reload or log out: WoW saves addon data then, and it shows here.";
 const FACTORIO_WARNING: &str = "Any mod moves a save to Factorio's modded achievement track, so Steam achievements stop for saves played with it, and in multiplayer every player needs it. Best for single-player. Factorio asks you to enable it after install.";
 const MINECRAFT_LAUNCHER_APP_ID: u32 = 1672970;
-
-/// How long a GW2 key card waits before it counts as Deny.
-pub const KEY_CARD_WAIT: Duration = hx::APPROVAL_TTL;
 
 // --- WoW -------------------------------------------------------------------
 
@@ -363,8 +358,8 @@ fn gw2_keychain_message(err: keyring::Error) -> String {
     format!("The system keychain is not available: {err}")
 }
 
-fn gw2_backend() -> grokhub_agent::keyring_blob::OsBackend {
-    grokhub_agent::keyring_blob::OsBackend::new(credential::SERVICE, gw2_keychain_message)
+fn gw2_backend() -> nyx_agent::keyring_blob::OsBackend {
+    nyx_agent::keyring_blob::OsBackend::new(credential::SERVICE, gw2_keychain_message)
 }
 
 fn gw2_load_key() -> Option<String> {
@@ -374,7 +369,7 @@ fn gw2_load_key() -> Option<String> {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
     }
-    match grokhub_agent::keyring_blob::get(&gw2_backend(), GW2_KEYRING_ACCOUNT) {
+    match nyx_agent::keyring_blob::get(&gw2_backend(), GW2_KEYRING_ACCOUNT) {
         Ok(Some(k)) if !k.trim().is_empty() => Some(k),
         _ => None,
     }
@@ -387,9 +382,9 @@ fn gw2_store_key(key: Option<&str>) -> Result<(), String> {
         return Ok(());
     }
     match key {
-        Some(k) => grokhub_agent::keyring_blob::set(&gw2_backend(), GW2_KEYRING_ACCOUNT, k.trim())
+        Some(k) => nyx_agent::keyring_blob::set(&gw2_backend(), GW2_KEYRING_ACCOUNT, k.trim())
             .map_err(|e| format!("Couldn't save the Guild Wars 2 key: {e}")),
-        None => grokhub_agent::keyring_blob::delete(&gw2_backend(), GW2_KEYRING_ACCOUNT)
+        None => nyx_agent::keyring_blob::delete(&gw2_backend(), GW2_KEYRING_ACCOUNT)
             .map_err(|e| format!("Couldn't remove the Guild Wars 2 key: {e}")),
     }
 }
@@ -409,8 +404,8 @@ pub fn gw2_view(config_dir: &Path, now_ms: u64) -> Gw2View {
     }
 }
 
-fn gw2_api_agent() -> grokhub_core::http::Agent {
-    grokhub_core::http::agent(grokhub_core::http::Opts {
+fn gw2_api_agent() -> nyx_core::http::Agent {
+    nyx_core::http::agent(nyx_core::http::Opts {
         connect: Duration::from_secs(8),
         overall: Some(Duration::from_secs(20)),
         redirects: 0,
@@ -436,7 +431,7 @@ fn gw2_api_get(config_dir: &Path, url: &str, key: &str) -> Result<String, GetErr
         .header("authorization", &format!("Bearer {key}"))
         .call()
         .map_err(|e| match e {
-            grokhub_core::http::Error::Status {
+            nyx_core::http::Error::Status {
                 code, retry_after, ..
             } => GetError::Status {
                 code,
@@ -503,109 +498,19 @@ pub fn gw2_refresh_offline_row(config_dir: &Path, now_ms: u64) -> Gw2View {
     v
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Gw2KeyCard {
-    pub id: String,
-    pub action: String,
-}
-
-type Gw2Waiter = (PathBuf, JoinHandle<Result<(), String>>);
-static GW2_KEY_WAITERS: Mutex<Option<HashMap<String, Gw2Waiter>>> = Mutex::new(None);
-
-/// Post the credentials card; Approve seals the key into the keychain.
-pub fn gw2_start_key(config_dir: &Path, key: String) -> Result<Gw2KeyCard, String> {
-    let key = key.trim().to_string();
+/// Save a typed GW2 key to the keychain at once, then read the account.
+pub fn gw2_save_key(config_dir: &Path, key: &str, now_ms: u64) -> Result<Gw2View, String> {
+    let key = key.trim();
     if key.is_empty() {
         return Err("Type the Guild Wars 2 API key first.".into());
     }
-    if !gw2::looks_like_key(&key) {
+    if !gw2::looks_like_key(key) {
         return Err("That doesn't look like a Guild Wars 2 API key.".into());
     }
-    let id = format!("gw2-key-{}", grokhub_core::pkce::oauth_nonce());
-    let action = "Save the Guild Wars 2 API key".to_string();
-    hx::post_park(
-        config_dir,
-        &ParkRequest {
-            id: id.clone(),
-            path: "E".into(),
-            tool: "game_gw2".into(),
-            action: action.clone(),
-            class: "credentials".into(),
-            ts_ms: grokhub_core::now_ms(),
-        },
-    )?;
-    let waiter = std::thread::spawn({
-        let (id, config) = (id.clone(), config_dir.to_path_buf());
-        move || {
-            let _pin = grokhub_agent::perm::ConfigGuard::set(config.clone());
-            let ok = hx::wait_park(
-                &config,
-                &id,
-                KEY_CARD_WAIT,
-                Duration::from_millis(100),
-                &mut || false,
-            );
-            if !ok {
-                return Err("Nothing saved. The Guild Wars 2 key was denied.".into());
-            }
-            gw2_store_key(Some(&key))
-        }
-    });
-    GW2_KEY_WAITERS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get_or_insert_with(HashMap::new)
-        .insert(id.clone(), (config_dir.to_path_buf(), waiter));
-    Ok(Gw2KeyCard { id, action })
-}
-
-/// Save or Deny on the GW2 credentials card.
-pub fn gw2_answer_key(
-    config_dir: &Path,
-    id: &str,
-    approve: bool,
-    now_ms: u64,
-) -> Result<Gw2View, String> {
-    let (park_dir, waiter) = GW2_KEY_WAITERS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get_or_insert_with(HashMap::new)
-        .remove(id)
-        .ok_or("That key card is closed. Type the key again.")?;
-    hx::answer_park(&park_dir, id, approve)?;
-    let status = match waiter.join() {
-        Ok(Ok(())) => {
-            if approve {
-                "Key saved. Reading your account...".to_string()
-            } else {
-                "Nothing saved. The Guild Wars 2 key was denied.".to_string()
-            }
-        }
-        Ok(Err(err)) => err,
-        Err(_) => "Nothing saved.".to_string(),
-    };
-    let mut view = if approve && gw2_load_key().is_some() {
-        match gw2_refresh(config_dir, now_ms) {
-            Ok(mut v) => {
-                if v.note.is_empty() {
-                    v.note = status;
-                }
-                v
-            }
-            Err(_) => {
-                let mut v = gw2_view(config_dir, now_ms);
-                v.note = status;
-                v
-            }
-        }
-    } else {
-        let mut v = gw2_view(config_dir, now_ms);
-        v.note = status;
-        v
-    };
-    if !approve {
-        view.has_key = gw2_load_key().is_some();
+    gw2_store_key(Some(key))?;
+    let mut view = gw2_refresh(config_dir, now_ms).unwrap_or_else(|_| gw2_view(config_dir, now_ms));
+    if view.note.is_empty() {
+        view.note = "Key saved. Reading your account...".into();
     }
     Ok(view)
 }
@@ -717,7 +622,7 @@ pub fn eso_addon_action(server_dir: &Path, install: bool) -> Result<EsoView, Str
         Ok(()) => "Removed.".into(),
         Err(e) => return Err(e),
     };
-    let mut view = eso_view(grokhub_core::steam::detect_root().as_deref());
+    let mut view = eso_view(nyx_core::steam::detect_root().as_deref());
     // Re-scan including this dir if detection missed a fixture path.
     if !view.servers.iter().any(|s| Path::new(&s.dir) == server_dir) {
         let mut dirs: Vec<PathBuf> = view.servers.iter().map(|s| PathBuf::from(&s.dir)).collect();
@@ -821,8 +726,8 @@ pub fn osrs_forget(config_dir: &Path, now_ms: u64) -> Result<OsrsView, String> {
     Ok(view)
 }
 
-fn osrs_api_agent() -> grokhub_core::http::Agent {
-    grokhub_core::http::agent(grokhub_core::http::Opts {
+fn osrs_api_agent() -> nyx_core::http::Agent {
+    nyx_core::http::agent(nyx_core::http::Opts {
         connect: Duration::from_secs(8),
         overall: Some(Duration::from_secs(20)),
         redirects: 0,
@@ -839,11 +744,11 @@ fn osrs_fetch(config_dir: &Path, name: &str, kind: AccountType) -> Result<OsrsSt
     hx::guard_quiet(config_dir, &hx::EgressReq::new(&url, &[]))
         .map_err(|_| OSRS_OFFLINE.to_string())?;
     let resp = osrs_api_agent().get(&url).call().map_err(|e| match e {
-        grokhub_core::http::Error::Status { code: 404, .. } => format!(
+        nyx_core::http::Error::Status { code: 404, .. } => format!(
             "Jagex's {} hiscores have no player named {name}. If you changed your name, enter the new one.",
             kind.label().to_lowercase()
         ),
-        grokhub_core::http::Error::Status { code, .. } => {
+        nyx_core::http::Error::Status { code, .. } => {
             format!(
                 "The hiscores answered {code}; {} tries again later.",
                 brand::product_name()
@@ -857,7 +762,7 @@ fn osrs_fetch(config_dir: &Path, name: &str, kind: AccountType) -> Result<OsrsSt
         &mut text,
     )
     .map_err(|_| "The hiscores answer didn't arrive whole.".to_string())?;
-    osrs::parse(&text, grokhub_core::now_ms())
+    osrs::parse(&text, nyx_core::now_ms())
         .ok_or_else(|| "The hiscores sent something unexpected.".into())
 }
 
@@ -944,8 +849,8 @@ fn destiny_keychain_message(err: keyring::Error) -> String {
     format!("The system keychain is not available: {err}")
 }
 
-fn destiny_backend() -> grokhub_agent::keyring_blob::OsBackend {
-    grokhub_agent::keyring_blob::OsBackend::new(credential::SERVICE, destiny_keychain_message)
+fn destiny_backend() -> nyx_agent::keyring_blob::OsBackend {
+    nyx_agent::keyring_blob::OsBackend::new(credential::SERVICE, destiny_keychain_message)
 }
 
 fn destiny_load_key() -> Option<String> {
@@ -955,7 +860,7 @@ fn destiny_load_key() -> Option<String> {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
     }
-    match grokhub_agent::keyring_blob::get(&destiny_backend(), D2_KEYRING_ACCOUNT) {
+    match nyx_agent::keyring_blob::get(&destiny_backend(), D2_KEYRING_ACCOUNT) {
         Ok(Some(k)) if !k.trim().is_empty() => Some(k),
         _ => None,
     }
@@ -969,10 +874,10 @@ fn destiny_store_key(key: Option<&str>) -> Result<(), String> {
     }
     match key {
         Some(k) => {
-            grokhub_agent::keyring_blob::set(&destiny_backend(), D2_KEYRING_ACCOUNT, k.trim())
+            nyx_agent::keyring_blob::set(&destiny_backend(), D2_KEYRING_ACCOUNT, k.trim())
                 .map_err(|e| format!("Couldn't save the Destiny 2 key: {e}"))
         }
-        None => grokhub_agent::keyring_blob::delete(&destiny_backend(), D2_KEYRING_ACCOUNT)
+        None => nyx_agent::keyring_blob::delete(&destiny_backend(), D2_KEYRING_ACCOUNT)
             .map_err(|e| format!("Couldn't remove the Destiny 2 key: {e}")),
     }
 }
@@ -1024,8 +929,8 @@ pub fn destiny_view(config_dir: &Path, now_ms: u64) -> DestinyView {
     }
 }
 
-fn destiny_api_agent() -> grokhub_core::http::Agent {
-    grokhub_core::http::agent(grokhub_core::http::Opts {
+fn destiny_api_agent() -> nyx_core::http::Agent {
+    nyx_core::http::agent(nyx_core::http::Opts {
         connect: Duration::from_secs(8),
         overall: Some(Duration::from_secs(20)),
         redirects: 0,
@@ -1051,7 +956,7 @@ fn destiny_api_send(config_dir: &Path, call: &Call, key: &str) -> Result<String,
     };
     let resp = match answer {
         Ok(resp) => resp,
-        Err(grokhub_core::http::Error::Status {
+        Err(nyx_core::http::Error::Status {
             code,
             body,
             retry_after,
@@ -1134,94 +1039,21 @@ pub fn destiny_refresh_offline_row(config_dir: &Path, now_ms: u64) -> DestinyVie
     v
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DestinyKeyCard {
-    pub id: String,
-    pub action: String,
-}
-
-type D2Waiter = (PathBuf, JoinHandle<Result<(), String>>);
-static D2_KEY_WAITERS: Mutex<Option<HashMap<String, D2Waiter>>> = Mutex::new(None);
-
-pub fn destiny_start_key(config_dir: &Path, key: String) -> Result<DestinyKeyCard, String> {
-    let key = key.trim().to_string();
+/// Save a typed Bungie.net key to the keychain at once.
+pub fn destiny_save_key(config_dir: &Path, key: &str, now_ms: u64) -> Result<DestinyView, String> {
+    let key = key.trim();
     if key.is_empty() {
         return Err("Type the Bungie.net API key first.".into());
     }
-    if !d2::looks_like_key(&key) {
+    if !d2::looks_like_key(key) {
         return Err(
             "That doesn't look like a Bungie.net API key: it's 32 letters and numbers on your application page."
                 .into(),
         );
     }
-    let id = format!("destiny-key-{}", grokhub_core::pkce::oauth_nonce());
-    let action = "Save the Bungie.net API key".to_string();
-    hx::post_park(
-        config_dir,
-        &ParkRequest {
-            id: id.clone(),
-            path: "E".into(),
-            tool: "game_destiny".into(),
-            action: action.clone(),
-            class: "credentials".into(),
-            ts_ms: grokhub_core::now_ms(),
-        },
-    )?;
-    let waiter = std::thread::spawn({
-        let (id, config) = (id.clone(), config_dir.to_path_buf());
-        move || {
-            let _pin = grokhub_agent::perm::ConfigGuard::set(config.clone());
-            let ok = hx::wait_park(
-                &config,
-                &id,
-                KEY_CARD_WAIT,
-                Duration::from_millis(100),
-                &mut || false,
-            );
-            if !ok {
-                return Err("Nothing saved. The Bungie.net key was denied.".into());
-            }
-            destiny_store_key(Some(&key))
-        }
-    });
-    D2_KEY_WAITERS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get_or_insert_with(HashMap::new)
-        .insert(id.clone(), (config_dir.to_path_buf(), waiter));
-    Ok(DestinyKeyCard { id, action })
-}
-
-pub fn destiny_answer_key(
-    config_dir: &Path,
-    id: &str,
-    approve: bool,
-    now_ms: u64,
-) -> Result<DestinyView, String> {
-    let (park_dir, waiter) = D2_KEY_WAITERS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get_or_insert_with(HashMap::new)
-        .remove(id)
-        .ok_or("That key card is closed. Type the key again.")?;
-    hx::answer_park(&park_dir, id, approve)?;
-    let status = match waiter.join() {
-        Ok(Ok(())) => {
-            if approve {
-                "Key saved.".to_string()
-            } else {
-                "Nothing saved. The Bungie.net key was denied.".to_string()
-            }
-        }
-        Ok(Err(err)) => err,
-        Err(_) => "Nothing saved.".to_string(),
-    };
+    destiny_store_key(Some(key))?;
     let mut view = destiny_view(config_dir, now_ms);
-    view.note = status;
-    if !approve {
-        view.has_key = destiny_load_key().is_some();
-    }
+    view.note = "Key saved.".into();
     Ok(view)
 }
 
@@ -1297,7 +1129,7 @@ pub fn poe_view_from(steam_root: Option<&Path>, app_id: u32) -> PoeView {
         };
     };
     let mut watcher = poe::PoeWatcher::new(poe::logs_dir(&install), game);
-    let _ = watcher.poll(grokhub_core::now_ms());
+    let _ = watcher.poll(nyx_core::now_ms());
     let session = watcher.session();
     if session.is_empty() {
         PoeView {
@@ -1322,7 +1154,7 @@ pub fn poe_view_from(steam_root: Option<&Path>, app_id: u32) -> PoeView {
 }
 
 pub fn poe_view(app_id: u32) -> PoeView {
-    poe_view_from(grokhub_core::steam::detect_root().as_deref(), app_id)
+    poe_view_from(nyx_core::steam::detect_root().as_deref(), app_id)
 }
 
 // --- Elite Dangerous -------------------------------------------------------
@@ -1353,7 +1185,7 @@ pub fn elite_view_from(steam_root: Option<&Path>, journal_dir: Option<&Path>) ->
         };
     };
     let mut watcher = elite::EliteWatcher::new(dir);
-    let _ = watcher.poll(grokhub_core::now_ms());
+    let _ = watcher.poll(nyx_core::now_ms());
     let session = watcher.session();
     if session.is_empty() {
         EliteView {
@@ -1376,7 +1208,7 @@ pub fn elite_view_from(steam_root: Option<&Path>, journal_dir: Option<&Path>) ->
 }
 
 pub fn elite_view() -> EliteView {
-    elite_view_from(grokhub_core::steam::detect_root().as_deref(), None)
+    elite_view_from(nyx_core::steam::detect_root().as_deref(), None)
 }
 
 // --- Factorio --------------------------------------------------------------
@@ -1509,7 +1341,7 @@ pub fn stardew_view_from(steam_root: Option<&Path>) -> StardewView {
 }
 
 pub fn stardew_view() -> StardewView {
-    stardew_view_from(grokhub_core::steam::detect_root().as_deref())
+    stardew_view_from(nyx_core::steam::detect_root().as_deref())
 }
 
 // --- Minecraft -------------------------------------------------------------

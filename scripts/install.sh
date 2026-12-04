@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install the Tauri shell (grokhub-shell).
+# Install the Tauri shell (nyx-agent).
 #
 # By default this downloads the prebuilt app from the GitHub release, checks
 # SHA256SUMS against its minisign signature and the download against
@@ -14,12 +14,13 @@
 #   --version vX.Y.Z  that release instead of the newest one
 #   --from-dir DIR    release files already downloaded to DIR (SHA256SUMS,
 #                     SHA256SUMS.minisig and the app): same checks, no network
-#   --from-source     build the shell and grokhub-hub from this clone
+#   --from-source     build the shell and nyx-hub from this clone
 #                     instead (needs Rust, npm and webkit2gtk-4.1)
 #   --app shell       the Tauri shell, the only app since the egui cabin was
 #                     retired
-# The channel is remembered in $GROKHUB_CONFIG/channel (the install receipt),
-# so a plain ./scripts/install.sh --user and the in-app Update stay on it.
+# The channel is remembered in $NYX_CONFIG/channel (falling back to
+# $GROKHUB_CONFIG/channel, else ~/.config/NyxAgent/channel), so a plain
+# ./scripts/install.sh --user and the in-app Update stay on it.
 set -euo pipefail
 
 # Piped into bash there is no script file and no clone.
@@ -135,7 +136,7 @@ while [[ $# -gt 0 ]]; do
   shift
 done
 
-CONFIG_DIR="${GROKHUB_CONFIG:-$HOME/.config/GrokHub}"
+CONFIG_DIR="${NYX_CONFIG:-${GROKHUB_CONFIG:-$HOME/.config/NyxAgent}}"
 RECEIPT="$CONFIG_DIR/channel"
 SWITCH=0
 if [[ -n "$CHANNEL" ]]; then
@@ -280,12 +281,18 @@ fetch() {
 }
 
 install_prebuilt() {
-  local os arch pattern asset want got
+  local os arch pattern legacy_pattern asset want got
   os="$(uname -s)"
   arch="$(uname -m)"
   case "$os/$arch" in
-    Linux/x86_64) pattern='grokhub-shell-v[^ ]*-linux-amd64[.]AppImage' ;;
-    Darwin/arm64) pattern='grokhub-shell-v[^ ]*-macos-arm64[.]dmg' ;;
+    Linux/x86_64)
+      pattern='nyx-agent-v[^ ]*-linux-amd64[.]AppImage'
+      legacy_pattern='grokhub-shell-v[^ ]*-linux-amd64[.]AppImage'
+      ;;
+    Darwin/arm64)
+      pattern='nyx-agent-v[^ ]*-macos-arm64[.]dmg'
+      legacy_pattern='grokhub-shell-v[^ ]*-macos-arm64[.]dmg'
+      ;;
     *) die "there is no prebuilt app for $os $arch yet; run scripts/install.sh --from-source in a clone" ;;
   esac
   can_check_signatures || die "$(signature_tool_hint)"
@@ -308,6 +315,9 @@ install_prebuilt() {
   minisig_ok "$WORK/SHA256SUMS" "$WORK/SHA256SUMS.minisig" ||
     die "SHA256SUMS isn't signed by the release key; nothing was installed"
   read -r want asset < <(grep -E "^[0-9a-f]{64}  $pattern\$" "$WORK/SHA256SUMS" | head -n1) || true
+  if [[ -z "${asset:-}" ]]; then
+    read -r want asset < <(grep -E "^[0-9a-f]{64}  $legacy_pattern\$" "$WORK/SHA256SUMS" | head -n1) || true
+  fi
   [[ -n "${asset:-}" ]] || die "that release has no prebuilt app for $os $arch; run scripts/install.sh --from-source in a clone"
   fetch "$asset"
   got="$(sha256_of "$WORK/$asset")"
@@ -329,20 +339,21 @@ install_prebuilt() {
 
 # The AppImage is the program; it replaces itself when it updates.
 place_appimage() {
-  local bin="$PREFIX/bin/grokhub-shell"
+  local bin="$PREFIX/bin/nyx-agent"
   mkdir -p "$PREFIX/bin"
   # Copy beside the old one, then rename over it, so a failed copy never
   # leaves a half-written app.
-  install -m755 "$1" "$PREFIX/bin/.grokhub-shell.new"
-  mv -f "$PREFIX/bin/.grokhub-shell.new" "$bin"
-  local entry="$PREFIX/share/applications/grokhub-shell.desktop"
-  if [[ -n "$ROOT" && -f "$ROOT/packaging/grokhub-shell.desktop" ]]; then
-    install_desktop_entry "$ROOT/packaging/grokhub-shell.desktop" "$entry" "$bin"
+  install -m755 "$1" "$PREFIX/bin/.nyx-agent.new"
+  mv -f "$PREFIX/bin/.nyx-agent.new" "$bin"
+  local entry="$PREFIX/share/applications/nyx-agent.desktop"
+  if [[ -n "$ROOT" && -f "$ROOT/packaging/nyx-agent.desktop" ]]; then
+    install_desktop_entry "$ROOT/packaging/nyx-agent.desktop" "$entry" "$bin"
   else
     mkdir -p "$(dirname "$entry")"
-    printf '[Desktop Entry]\nType=Application\nName=Loadout\nExec=%s\nTryExec=%s\nIcon=grokhub\nCategories=Utility;\nTerminal=false\n' \
+    printf '[Desktop Entry]\nType=Application\nName=Nyx Agent\nExec=%s %%u\nTryExec=%s\nIcon=grokhub\nMimeType=x-scheme-handler/nyx;x-scheme-handler/loadout;\nCategories=Utility;\nTerminal=false\n' \
       "$bin" "$bin" >"$entry"
   fi
+  rm -f "$PREFIX/share/applications/grokhub-shell.desktop"
   if [[ -n "$ROOT" && -f "$ROOT/packaging/grokhub.svg" ]]; then
     install -Dm644 "$ROOT/packaging/grokhub.svg" "$PREFIX/share/icons/hicolor/scalable/apps/grokhub.svg"
   fi
@@ -484,7 +495,7 @@ fi
 # PKGBUILDs). After `cd "$ROOT"` above, a relative value resolves against
 # the clone root.
 [[ -z "${CARGO_TARGET_DIR:-}" ]] || export CARGO_TARGET_DIR="$(realpath -m "$CARGO_TARGET_DIR")"
-GROKHUB_CHANNEL="$CHANNEL" cargo build --release --locked -p grokhub-hub
+GROKHUB_CHANNEL="$CHANNEL" cargo build --release --locked -p nyx-hub
 TARGET="${CARGO_TARGET_DIR:-$ROOT/target}"
 # src-tauri is its own workspace, so its build lands in src-tauri/target
 # unless CARGO_TARGET_DIR points both builds at one folder.
@@ -492,15 +503,16 @@ npm ci --prefix "$ROOT/ui"
 GROKHUB_CHANNEL="$CHANNEL" "$ROOT/ui/node_modules/.bin/tauri" build --no-bundle -- --locked
 SHELL_TARGET="${CARGO_TARGET_DIR:-$ROOT/src-tauri/target}"
 
-install -Dm755 "$TARGET/release/grokhub-hub" "$PREFIX/bin/grokhub-hub"
+install -Dm755 "$TARGET/release/nyx-hub" "$PREFIX/bin/nyx-hub"
 # The renamed-binary shim: old `grokhub --mcp-*` / `--doctor` configs keep
 # working for at least one release. It replaces an old cabin binary here.
 install -Dm755 "$TARGET/release/grokhub" "$PREFIX/bin/grokhub"
-install -Dm755 "$SHELL_TARGET/release/grokhub-shell" "$PREFIX/bin/grokhub-shell"
+install -Dm755 "$SHELL_TARGET/release/nyx-agent" "$PREFIX/bin/nyx-agent"
 install_desktop_entry \
-  "$ROOT/packaging/grokhub-shell.desktop" \
-  "$PREFIX/share/applications/grokhub-shell.desktop" \
-  "$PREFIX/bin/grokhub-shell"
+  "$ROOT/packaging/nyx-agent.desktop" \
+  "$PREFIX/share/applications/nyx-agent.desktop" \
+  "$PREFIX/bin/nyx-agent"
+rm -f "$PREFIX/share/applications/grokhub-shell.desktop"
 if command -v update-desktop-database >/dev/null 2>&1; then
   update-desktop-database "$PREFIX/share/applications" >/dev/null 2>&1 || true
 fi
@@ -538,21 +550,21 @@ move_cabin_login() {
   if [[ ! -f "$entry" ]]; then
     mkdir -p "$(dirname "$entry")"
     printf '[Desktop Entry]\nType=Application\nVersion=1.0\nName=%s\nComment=%s startup script\nExec=%s --autostart\nStartupNotify=false\nTerminal=false' \
-      "$product" "$product" "$PREFIX/bin/grokhub-shell" >"$entry"
+      "$product" "$product" "$PREFIX/bin/nyx-agent" >"$entry"
   fi
   echo "moved start at login from the cabin to the shell ($entry)"
 }
 
 if [[ "$SYSTEM" -eq 0 ]]; then
-  install -Dm644 "$ROOT/packaging/systemd/grokhub-hub.service" \
-    "$HOME/.config/systemd/user/grokhub-hub.service"
+  install -Dm644 "$ROOT/packaging/systemd/nyx-hub.service" \
+    "$HOME/.config/systemd/user/nyx-hub.service"
   # The shell starts at login through its own Settings switch (the autostart
   # plugin), so it gets no unit here.
 fi
 
 # Overlay-safe package install. Never fail the overlay if sudo/pkg is
 # missing. Never call sudo without a TTY; remember a declined prompt.
-PKG_SKIP_FILE="${GROKHUB_CONFIG:-$HOME/.config/GrokHub}/skip-pkg-prompt"
+PKG_SKIP_FILE="$CONFIG_DIR/skip-pkg-prompt"
 try_pkgs() {
   local kind="$1"
   shift
@@ -610,7 +622,8 @@ fi
 
 if command -v systemctl >/dev/null && [[ "$SYSTEM" -eq 0 ]]; then
   systemctl --user daemon-reload >/dev/null 2>&1 || true
-  systemctl --user enable --now grokhub-hub.service >/dev/null 2>&1 || true
+  systemctl --user disable --now grokhub-hub.service >/dev/null 2>&1 || true
+  systemctl --user enable --now nyx-hub.service >/dev/null 2>&1 || true
 fi
 
 move_cabin_login
@@ -624,8 +637,8 @@ if [[ "$SWITCH" -eq 1 ]]; then
   rm -f "$CONFIG_DIR/channel.beta-since"
 fi
 
-echo "installed $PREFIX/bin/grokhub-shell (channel $CHANNEL)"
-echo "installed $PREFIX/bin/grokhub-hub"
+echo "installed $PREFIX/bin/nyx-agent (channel $CHANNEL)"
+echo "installed $PREFIX/bin/nyx-hub"
 echo "installed $PREFIX/bin/grokhub (renamed-binary shim)"
 if [[ "$SYSTEM" -eq 0 ]]; then
   echo "ensure $PREFIX/bin is on PATH"

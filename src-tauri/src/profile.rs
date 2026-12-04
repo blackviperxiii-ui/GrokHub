@@ -58,12 +58,12 @@ pub fn shown_name(saved: &str, grok_name: Option<&str>, user_md: &str) -> String
     if !saved.is_empty() {
         return saved;
     }
-    if let Some(name) = grok_name.map(|n| grokhub_core::greeting_name("", n)) {
+    if let Some(name) = grok_name.map(|n| nyx_core::greeting_name("", n)) {
         if !name.is_empty() {
             return name;
         }
     }
-    let from_memory = grokhub_core::greeting_name(user_md, "");
+    let from_memory = nyx_core::greeting_name(user_md, "");
     if from_memory.is_empty() {
         "You".into()
     } else {
@@ -77,7 +77,7 @@ fn user_md(config_dir: &Path) -> String {
     };
     let mut text = String::new();
     let _ = file
-        .take(grokhub_core::TEXT_FILE_CAP as u64)
+        .take(nyx_core::TEXT_FILE_CAP as u64)
         .read_to_string(&mut text);
     text
 }
@@ -88,10 +88,10 @@ fn picture(config_dir: &Path, set: bool) -> Option<String> {
     }
     let file = std::fs::File::open(config_dir.join(PICTURE_FILE)).ok()?;
     let mut bytes = Vec::new();
-    file.take(grokhub_core::IMAGE_FILE_CAP + 1)
+    file.take(nyx_core::IMAGE_FILE_CAP + 1)
         .read_to_end(&mut bytes)
         .ok()?;
-    if bytes.len() as u64 > grokhub_core::IMAGE_FILE_CAP
+    if bytes.len() as u64 > nyx_core::IMAGE_FILE_CAP
         || crate::attach::image_mime(&bytes) != Some("image/png")
     {
         return None;
@@ -104,7 +104,7 @@ fn picture(config_dir: &Path, set: bool) -> Option<String> {
 
 /// The profile now. `grok_name` is the Sign in with Grok name, if any.
 pub fn load(config_dir: &Path, grok_name: Option<&str>) -> Profile {
-    let app = grokhub_core::app_json::read(config_dir).unwrap_or_default();
+    let app = nyx_core::app_json::read(config_dir).unwrap_or_default();
     let text = |key: &str| {
         app.get(key)
             .and_then(Value::as_str)
@@ -129,7 +129,7 @@ pub fn load(config_dir: &Path, grok_name: Option<&str>) -> Profile {
 /// Save the name; a blank one removes it, so the Grok name shows again.
 pub fn set_name(config_dir: &Path, name: &str) -> Result<(), String> {
     let name = clip_name(name);
-    grokhub_core::app_json::edit(config_dir, |map| {
+    nyx_core::app_json::edit(config_dir, |map| {
         if name.is_empty() {
             map.remove(NAME_KEY);
         } else {
@@ -144,7 +144,7 @@ fn avatar(bytes: &[u8]) -> Result<Vec<u8>, String> {
     use image::ImageDecoder;
     let (w, h) = crate::attach::image_size(bytes).ok_or(NOT_AN_IMAGE)?;
     // The header is checked before any decode: a small file can claim 50k by 50k.
-    if !grokhub_core::image_pixels_ok(w, h) {
+    if !nyx_core::image_pixels_ok(w, h) {
         return Err(TOO_BIG.into());
     }
     let mut decoder = image::ImageReader::new(std::io::Cursor::new(bytes))
@@ -180,17 +180,17 @@ fn avatar(bytes: &[u8]) -> Result<Vec<u8>, String> {
 pub fn install_picture(config_dir: &Path, src: &Path) -> Result<(), String> {
     let file = std::fs::File::open(src).map_err(|_| CANT_READ)?;
     let len = file.metadata().map_err(|_| CANT_READ)?.len();
-    if len > grokhub_core::IMAGE_FILE_CAP {
+    if len > nyx_core::IMAGE_FILE_CAP {
         return Err(TOO_BIG.into());
     }
     if len == 0 {
         return Err(NOT_AN_IMAGE.into());
     }
     let mut bytes = Vec::new();
-    file.take(grokhub_core::IMAGE_FILE_CAP + 1)
+    file.take(nyx_core::IMAGE_FILE_CAP + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| CANT_READ)?;
-    if bytes.len() as u64 > grokhub_core::IMAGE_FILE_CAP {
+    if bytes.len() as u64 > nyx_core::IMAGE_FILE_CAP {
         return Err(TOO_BIG.into());
     }
     let png = avatar(&bytes)?;
@@ -201,13 +201,13 @@ pub fn install_picture(config_dir: &Path, src: &Path) -> Result<(), String> {
     std::fs::write(&tmp, &png)
         .and_then(|()| std::fs::rename(&tmp, &dest))
         .map_err(|e| format!("Couldn't save the picture: {e}"))?;
-    grokhub_core::app_json::patch(config_dir, &[(PICTURE_KEY, json!(dest.to_string_lossy()))])
+    nyx_core::app_json::patch(config_dir, &[(PICTURE_KEY, json!(dest.to_string_lossy()))])
 }
 
 /// Remove the picture: the key first, then the file.
 pub fn clear_picture(config_dir: &Path) -> Result<(), String> {
     let _io = FILE_IO.lock().unwrap_or_else(|e| e.into_inner());
-    grokhub_core::app_json::edit(config_dir, |map| {
+    nyx_core::app_json::edit(config_dir, |map| {
         map.remove(PICTURE_KEY);
     })?;
     match std::fs::remove_file(config_dir.join(PICTURE_FILE)) {

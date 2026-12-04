@@ -1,4 +1,4 @@
-//! Tauri commands for a card's gated workflow ([`grokhub_core::workflow`]):
+//! Tauri commands for a card's gated workflow ([`nyx_core::workflow`]):
 //! the shipped workflows, putting one on a card, moving it on, running the
 //! current step's check, and reading the steps with their proof and the
 //! card's log. A check runs off the board lock (a command or a review can take
@@ -8,17 +8,17 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use grokhub_agent::board_github::LiveGithub;
-use grokhub_agent::harness::GateOutcome;
-use grokhub_agent::web_origin;
-use grokhub_agent::workflow_gate::{self as wg, GateCtx, GateRun, Who};
-use grokhub_agent::workflow_store;
-use grokhub_core::work_file::read_board;
-use grokhub_core::work_item::append_work_log;
-use grokhub_core::work_run::work_dir;
-use grokhub_core::workflow::checkin::{self, CheckIn};
-use grokhub_core::workflow::{self as wf, CardWorkflow, Gate, Outcome, Proof, Template};
-use grokhub_core::{BoardCard, WorkLogEvent, WorkStep};
+use nyx_agent::board_github::LiveGithub;
+use nyx_agent::harness::GateOutcome;
+use nyx_agent::web_origin;
+use nyx_agent::workflow_gate::{self as wg, GateCtx, GateRun, Who};
+use nyx_agent::workflow_store;
+use nyx_core::work_file::read_board;
+use nyx_core::work_item::append_work_log;
+use nyx_core::work_run::work_dir;
+use nyx_core::workflow::checkin::{self, CheckIn};
+use nyx_core::workflow::{self as wf, CardWorkflow, Gate, Outcome, Proof, Template};
+use nyx_core::{BoardCard, WorkLogEvent, WorkStep};
 use serde::Serialize;
 
 use crate::workboard;
@@ -86,10 +86,10 @@ fn template(config_dir: &Path, id: &str) -> Result<Template, String> {
 }
 
 /// The voice check-ins speak in: the active personality, as chat uses it.
-fn voice(config_dir: &Path) -> grokhub_core::personality::Personality {
+fn voice(config_dir: &Path) -> nyx_core::personality::Personality {
     let settings = crate::settings::load(config_dir);
-    grokhub_core::personality::gated(
-        grokhub_core::personality::lookup(
+    nyx_core::personality::gated(
+        nyx_core::personality::lookup(
             &crate::personality::dir(config_dir),
             &settings.personality,
         ),
@@ -100,15 +100,15 @@ fn voice(config_dir: &Path) -> grokhub_core::personality::Personality {
 /// A Blocked workflow goes to Pulse's needs-you list, through the feed every
 /// failed run already uses.
 fn post_blocked(config_dir: &Path, id: &str, title: &str, text: &str, now: u64) {
-    let mut card = grokhub_core::update_feed::automation_failed_card(
+    let mut card = nyx_core::update_feed::automation_failed_card(
         &format!("workflow:{id}"),
         title,
         text,
         now,
     );
-    card.action = Some(grokhub_core::update_feed::UpdateAction::OpenWorkboard);
+    card.action = Some(nyx_core::update_feed::UpdateAction::OpenWorkboard);
     let _ = crate::pulse::edit_cards(config_dir, &mut |cards| {
-        usize::from(grokhub_core::post_update(cards, card.clone()))
+        usize::from(nyx_core::post_update(cards, card.clone()))
     });
 }
 
@@ -244,21 +244,21 @@ fn review(
         &state.config_dir,
     )?;
     let reviewer = Who {
-        session: grokhub_agent::scratch::shell_id(true, &format!("review-{id}-{now}")),
+        session: nyx_agent::scratch::shell_id(true, &format!("review-{id}-{now}")),
         model: wg::reviewer_model(&j.doer.model, wanted)?,
     };
     wg::reviewer_check(&j.doer, &reviewer)?;
-    let _config = grokhub_agent::perm::ConfigGuard::set(&state.config_dir);
+    let _config = nyx_agent::perm::ConfigGuard::set(&state.config_dir);
     let done = crate::bg_runs::ask_once(
         route.client,
         &reviewer.model,
         route.workspace,
         reviewer.session.clone(),
         wg::review_prompt(&j.title, &j.name, &j.done_when, ask, &j.work),
-        grokhub_agent::CancelToken::new(),
+        nyx_agent::CancelToken::new(),
         web_origin::card_origin(&state.config_dir, id),
     );
-    let _ = grokhub_agent::delete_session(&done.session_id);
+    let _ = nyx_agent::delete_session(&done.session_id);
     if done.text.trim().is_empty() {
         return Ok(Ran::Wait(if done.error.is_empty() {
             "the reviewer sent nothing back".into()
@@ -296,7 +296,7 @@ fn run_check(
         }
         Gate::Reviewer { ask, model } => review(&j, ask, model)?,
         gate => {
-            let _config = grokhub_agent::perm::ConfigGuard::set(config_dir);
+            let _config = nyx_agent::perm::ConfigGuard::set(config_dir);
             let ctx = GateCtx {
                 cwd: workspace,
                 github: &LiveGithub,
@@ -385,7 +385,7 @@ pub(crate) async fn workflow_attach(
     vars: BTreeMap<String, String>,
 ) -> Result<Pipeline, String> {
     let dir = state.config_dir.clone();
-    crate::off_main(move || attach(&dir, &id, &template, &vars, grokhub_core::now_ms())).await?
+    crate::off_main(move || attach(&dir, &id, &template, &vars, nyx_core::now_ms())).await?
 }
 
 #[tauri::command]
@@ -394,7 +394,7 @@ pub(crate) async fn workflow_advance(
     id: String,
 ) -> Result<Pipeline, String> {
     let dir = state.config_dir.clone();
-    crate::off_main(move || advance(&dir, &id, grokhub_core::now_ms())).await?
+    crate::off_main(move || advance(&dir, &id, nyx_core::now_ms())).await?
 }
 
 #[tauri::command]
@@ -406,7 +406,7 @@ pub(crate) async fn workflow_run_gate(
     crate::off_main(move || {
         use tauri::Manager;
         let state = app.state::<crate::ShellState>();
-        let now = grokhub_core::now_ms();
+        let now = nyx_core::now_ms();
         let workspace = crate::agent::workspace_for(&crate::current(&state).workspace);
         let review = |j: &Job, ask: &str, model: &str| review(&state, &id, j, ask, model, now);
         run_check(&state.config_dir, &workspace, &id, answer, now, &review)

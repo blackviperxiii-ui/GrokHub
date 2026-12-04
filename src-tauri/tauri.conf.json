@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Nyx Agent",
-  "version": "3.10.0",
-  "identifier": "dev.grokhub.shell",
+  "version": "3.11.0",
+  "identifier": "dev.nyxagent.shell",
   "build": {
     "frontendDist": "../ui/dist",
     "devUrl": "http://localhost:5173",
@@ -40,8 +40,8 @@
     "linux": {
       "appimage": {
         "files": {
-          "/usr/lib/loadout/fps-probe": "../target/fps-probe/release/loadout-fps-probe",
-          "/usr/lib/loadout/grokhub-hub": "../target/hub/release/grokhub-hub"
+          "/usr/lib/nyx-agent/fps-probe": "../target/fps-probe/release/nyx-agent-fps-probe",
+          "/usr/lib/nyx-agent/nyx-hub": "../target/hub/release/nyx-hub"
         }
       },
       "deb": {
@@ -49,8 +49,8 @@
         "replaces": ["loadout", "grokhub-shell"],
         "provides": ["loadout"],
         "files": {
-          "/usr/lib/loadout/fps-probe": "../target/fps-probe/release/loadout-fps-probe",
-          "/usr/lib/loadout/grokhub-hub": "../target/hub/release/grokhub-hub"
+          "/usr/lib/nyx-agent/fps-probe": "../target/fps-probe/release/nyx-agent-fps-probe",
+          "/usr/lib/nyx-agent/nyx-hub": "../target/hub/release/nyx-hub"
         }
       }
     },

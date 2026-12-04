@@ -105,7 +105,6 @@ ui/src/CodeTerminal.tsx
 ui/src/colors.test.ts
 ui/src/CommandBox.test.tsx
 ui/src/CommandBox.tsx
-ui/src/commandText.ts
 ui/src/composerGhost.test.ts
 ui/src/composerGhost.ts
 ui/src/ConnectorAdd.test.tsx
@@ -296,8 +295,6 @@ ui/src/PulseAuto.tsx
 ui/src/PulseFix.tsx
 ui/src/PulseLive.test.tsx
 ui/src/PulseLive.tsx
-ui/src/PulseSources.test.tsx
-ui/src/PulseSources.tsx
 ui/src/Rail.test.tsx
 ui/src/Rail.tsx
 ui/src/railPrefs.test.ts

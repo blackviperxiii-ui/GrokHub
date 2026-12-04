@@ -5,19 +5,9 @@
 import { useEffect, useRef, useState } from "react";
 import { NYX_ANIM_BASE } from "./brand";
 import type { Item } from "./Chat";
-import { call } from "./transport";
+import { nyxLook as apiNyxLook, nyxTiles, type Mood, type NyxLook } from "./api";
 
-export { NYX_ANIM_BASE };
-
-/** What the chat can be doing. The shell watches no games, so no Gaming. */
-export type Mood = "working" | "doctor" | "reading" | "writing" | "thinking" | "hanging-out";
-
-/** One set of poses as repo paths (`brand/nyx/actions/coding/2.jpg`). */
-export interface NyxLook {
-  set: string;
-  poses: string[];
-  explicit: boolean;
-}
+export { NYX_ANIM_BASE, nyxTiles, type Mood, type NyxLook };
 
 /** Animated clip URLs for a Nyx card (AV1 WebM primary, H.264 MP4 fallback). */
 export interface NyxClip {
@@ -48,9 +38,9 @@ export const MOOD_LABEL: Record<Mood, string> = {
   "hanging-out": "Hanging out",
 };
 
-// Every picture of hers, by URL. Only the URLs are in the script; a picture
-// loads when an <img> shows it. The gaming set never shows in the shell, so
-// it is left out of the bundle.
+// Every picture of hers, by loader. A picture's URL is fetched on first use,
+// so the entry script carries no list of them. The gaming set never shows in
+// the shell, so it is left out of the bundle.
 const ART = import.meta.glob<string>(
   [
     "../../brand/nyx/**/*.jpg",
@@ -58,12 +48,35 @@ const ART = import.meta.glob<string>(
     "!../../brand/nyx/actions/gaming/**",
     "!../../brand/nyx-gaming.jpg",
   ],
-  { query: "?url", import: "default", eager: true },
+  { query: "?url", import: "default" },
 );
 
 /** The bundled URL for a repo path, or null for anything not bundled. */
-export function artUrl(path: string): string | null {
-  return Object.hasOwn(ART, `../../${path}`) ? ART[`../../${path}`] : null;
+export async function artUrl(path: string): Promise<string | null> {
+  const key = `../../${path}`;
+  if (!Object.hasOwn(ART, key)) return null;
+  try {
+    return await ART[key]();
+  } catch {
+    return null;
+  }
+}
+
+/** `artUrl` for a picture a component shows; null until it has loaded. */
+export function useArtUrl(path: string | null | undefined): string | null {
+  const [got, setGot] = useState<{ path: string; url: string | null } | null>(null);
+  useEffect(() => {
+    if (!path) return;
+    let live = true;
+    void artUrl(path).then((url) => {
+      if (live) setGot({ path, url });
+    });
+    return () => {
+      live = false;
+    };
+  }, [path]);
+  // The last picture stays up while the next one loads.
+  return path ? (got?.url ?? null) : null;
 }
 
 /** Streamed WebM/MP4 clip URLs for a Nyx card repo path, or null if not a Nyx card. */
@@ -95,12 +108,7 @@ export function lookArgs(activity: string): { tool?: string; mood?: Mood } {
 
 /** The desktop's set for the voice in use; null when that voice has no art. */
 export function nyxLook(activity: string): Promise<(NyxLook & { mood: Mood }) | null> {
-  return call<(NyxLook & { mood: Mood }) | null>("nyx_look", lookArgs(activity));
-}
-
-/** Settings → Personality's picture paths, by preset id. Desktop only. */
-export function nyxTiles(ids: string[]): Promise<Record<string, string>> {
-  return call<Record<string, string>>("nyx_tiles", { ids });
+  return apiNyxLook(lookArgs(activity));
 }
 
 /** Which pose of a set shows. The first time a set comes on it shows its
@@ -139,7 +147,7 @@ export function useNyx(activity: string, refresh: unknown = null): NyxShown | nu
         }
         const i = cycle.current.pick(look.set, look.mood, look.poses.length);
         const path = look.poses[i];
-        const url = artUrl(path);
+        const url = await artUrl(path);
         if (live) setShown(url ? { url, path, set: look.set, mood: look.mood } : null);
       } catch {
         if (live) setShown(null);
@@ -165,7 +173,7 @@ export function useNyxTiles(ids: string[] | null, gate: boolean): Record<string,
         const paths = await nyxTiles(key ? key.split("\n") : []);
         const next: Record<string, NyxTileMedia> = {};
         for (const [id, path] of Object.entries(paths)) {
-          const url = artUrl(path);
+          const url = await artUrl(path);
           if (url) next[id] = { url, path };
         }
         if (live) setTiles(next);

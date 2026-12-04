@@ -5,7 +5,7 @@ fn temp_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "grokhub-shell-zoom-{name}-{}-{}",
         std::process::id(),
-        grokhub_core::now_ms()
+        nyx_core::now_ms()
     ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("sessions")).expect("temp dir");
@@ -554,23 +554,23 @@ fn a_chat_that_isnt_the_apps_is_refused() {
 
 #[test]
 fn turns_saved_by_the_engine_carry_their_time_into_the_groups() {
-    use grokhub_agent::{ContentPart, InputItem, Usage};
+    use nyx_agent::{ContentPart, InputItem, Usage};
     let dir = temp_dir("engine");
     let id = "shell-zoom-e";
     let msg = |role: &str, text: &str| InputItem::Message {
         role: role.into(),
         content: vec![ContentPart::InputText(text.into())],
     };
-    let before = grokhub_core::now_ms();
+    let before = nyx_core::now_ms();
     {
         let _config = ConfigGuard::set(&dir);
         for (ask, reply) in [("lisbon trip", "Sure."), ("lisbon hotels", "Two.")] {
             let items = [msg("user", ask), msg("assistant", reply)];
-            grokhub_agent::record_turn(id, "/work", "grok-4.3", &items, &Usage::default(), "", ask)
+            nyx_agent::record_turn(id, "/work", "grok-4.3", &items, &Usage::default(), "", ask)
                 .unwrap();
         }
     }
-    let after = grokhub_core::now_ms();
+    let after = nyx_core::now_ms();
     let zoom = zoom_with(&dir, id, None).unwrap();
     assert_eq!(zoom.groups.len(), 1, "{:?}", zoom.groups);
     let group = &zoom.groups[0];

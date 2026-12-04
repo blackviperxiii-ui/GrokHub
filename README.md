@@ -27,12 +27,12 @@ Nyx Agent (formerly Loadout and GrokHub) is built with Tauri. It runs on your co
 
 ## Features
 
-- **Native agent loop and Code tab** — Multi-step coding, file editing, integrated PTY terminal, and research powered by Nyx Agent's Rust engine ([`crates/grokhub-agent`](crates/grokhub-agent) and [`crates/grokhub-code`](crates/grokhub-code)).
+- **Native agent loop and Code tab** — Multi-step coding, file editing, integrated PTY terminal, and research powered by Nyx Agent's Rust engine ([`crates/nyx-agent`](crates/nyx-agent) and [`crates/nyx-code`](crates/nyx-code)).
 - **Permission-gated desktop and shell tools** — Configurable approval modes (`Ask`, `Auto`, `Always`), OS-level command sandboxing, and mandatory confirmation cards before spending money, sending messages, deleting files, or touching credentials.
 - **Pulse** — Personal feed and proactive cards surfacing local watch alerts, PC health checks, Steam game news, daily briefs, and one-tap suggestions.
 - **Automations and loops** — Natural-language scheduled jobs (such as `"every weekday at 9am ..."`) and recurring interval checks driven by a background heartbeat.
 - **Local memory and optional on-device AI** — Persistent notes (`MEMORY.md` and the `amr/` SQLite FTS5 graph store) plus optional local model fallback when offline or handling sensitive data.
-- **Voice, Imagine, and device sync** — Open-mic voice sessions with spoken replies, Grok Imagine image and video generation, LAN sync via `grokhub-hub`, and paired browser web access.
+- **Voice, Imagine, and device sync** — Open-mic voice sessions with spoken replies, Grok Imagine image and video generation, LAN sync via `nyx-hub`, and paired browser web access.
 - **Privacy first** — No telemetry; chats, memory, and keys stay on your computer. See [PRIVACY.md](PRIVACY.md).
 
 ## Getting Started
@@ -41,9 +41,9 @@ Nyx Agent (formerly Loadout and GrokHub) is built with Tauri. It runs on your co
 
 Download the installer or bundle for your platform from the [latest GitHub release](https://github.com/blackviperxiii-ui/GrokHub/releases/latest):
 
-- **Windows (x86_64):** download and run the `GrokHub-Shell-Setup` installer (`GrokHub-Shell-Setup-*.exe`).
-- **Linux (x86_64):** download the `.AppImage` or `.deb` (`grokhub-shell-v*-linux-amd64.AppImage` or `.deb`).
-- **macOS (Apple silicon):** download `grokhub-shell-v*-macos-arm64.dmg` from tagged or nightly releases (unsigned; right-click the app and choose **Open** on first launch).
+- **Windows (x86_64):** download and run the `Nyx-Agent-Setup` installer (`Nyx-Agent-Setup-*.exe`).
+- **Linux (x86_64):** download the `.AppImage` or `.deb` (`nyx-agent-v*-linux-amd64.AppImage` or `.deb`).
+- **macOS (Apple silicon):** download `nyx-agent-v*-macos-arm64.dmg` from tagged or nightly releases (unsigned; right-click the app and choose **Open** on first launch).
 
 Every release includes `SHA256SUMS` and `SHA256SUMS.minisig` signed with [`packaging/minisign.pub`](packaging/minisign.pub):
 
@@ -68,7 +68,7 @@ Prerequisites:
     sudo apt-get install -y git pkg-config nodejs npm libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libgtk-3-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libgl1-mesa-dev libwayland-dev libasound2-dev
     ```
 
-Install the prebuilt app with nothing to compile (Linux x86_64 gets the self-updating AppImage in `~/.local/bin/grokhub-shell`, an Apple silicon Mac gets the app in `~/Applications`). The script checks `SHA256SUMS` against the release's minisign key, and the download against `SHA256SUMS`, before it installs anything:
+Install the prebuilt app with nothing to compile (Linux x86_64 gets the self-updating AppImage in `~/.local/bin/nyx-agent`, an Apple silicon Mac gets the app in `~/Applications`). The script checks `SHA256SUMS` against the release's minisign key, and the download against `SHA256SUMS`, before it installs anything:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/blackviperxiii-ui/GrokHub/main/scripts/install.sh | bash
@@ -80,7 +80,7 @@ On Windows, in PowerShell:
 irm https://raw.githubusercontent.com/blackviperxiii-ui/GrokHub/main/scripts/install.ps1 | iex
 ```
 
-Or build from a clone on Linux (`~/.local/bin/grokhub-shell` and `~/.local/bin/grokhub-hub`; the packages above are needed only for this):
+Or build from a clone on Linux (`~/.local/bin/nyx-agent` and `~/.local/bin/nyx-hub`; the packages above are needed only for this):
 
 ```bash
 git clone https://github.com/blackviperxiii-ui/GrokHub.git
@@ -91,7 +91,7 @@ cd GrokHub
 Build the Tauri desktop shell directly on Linux, Windows, or macOS:
 
 ```bash
-node scripts/stage-hub-sidecar.mjs   # stages grokhub-hub on Windows and macOS; no-op on Linux
+node scripts/stage-hub-sidecar.mjs   # stages nyx-hub on Windows and macOS; no-op on Linux
 npm ci --prefix ui
 ui/node_modules/.bin/tauri build -- --locked
 ```
@@ -100,17 +100,17 @@ ui/node_modules/.bin/tauri build -- --locked
 
 ### First Launch
 
-Launch `grokhub-shell` (or open **Nyx Agent** from your system launcher) and connect your SuperGrok account in **Settings → Account** via device-code OAuth, or configure an xAI API key. Closing the window keeps Nyx Agent running in the system tray so scheduled jobs, Pulse watches, and updates continue in the background.
+Launch `nyx-agent` (or open **Nyx Agent** from your system launcher). The first screen is **Welcome to Nyx Agent** with **Get started** or **Not now**: Get started sets up the PC helpers and downloads a local model in the background, with no sign-in prompt. To use a hosted model later, connect your SuperGrok account in **Settings → Account** via device-code OAuth, or configure an xAI API key. Closing the window keeps Nyx Agent running in the system tray so scheduled jobs, Pulse watches, and updates continue in the background.
 
 ### CLI and Launch Modes
 
 ```bash
-grokhub-shell                                     # launch the Tauri desktop app
-grokhub-shell --autostart                         # start in the tray when Close to tray is on (also --agent, --tray)
-grokhub-hub --oauth                               # SuperGrok device-code sign-in
-grokhub-hub --doctor                              # check sandbox, tools, and config health
+nyx-agent                                         # launch the Tauri desktop app
+nyx-agent --autostart                             # start in the tray when Close to tray is on (also --agent, --tray)
+nyx-hub --oauth                                   # SuperGrok device-code sign-in
+nyx-hub --doctor                                  # check sandbox, tools, and config health
 ui/node_modules/.bin/tauri dev                    # run the desktop app from source (after npm ci --prefix ui)
-GROKHUB_HUB_PORT=18766 cargo run -p grokhub-hub   # run the standalone LAN sync hub
+GROKHUB_HUB_PORT=18766 cargo run -p nyx-hub   # run the standalone LAN sync hub
 ```
 
 ### Beta Channel
@@ -124,7 +124,7 @@ GROKHUB_HUB_PORT=18766 cargo run -p grokhub-hub   # run the standalone LAN sync 
 
 ### Development Checks
 
-Run tests and linters with an isolated config directory so local runs do not touch `~/.config/GrokHub`:
+Run tests and linters with an isolated config directory so local runs do not touch `~/.config/NyxAgent`:
 
 ```bash
 GROKHUB_CONFIG="$(mktemp -d)" cargo test --workspace --locked
@@ -132,28 +132,29 @@ cargo clippy --workspace --all-targets -- -D warnings
 npm ci --prefix ui
 npm --prefix ui run lint
 npm --prefix ui test
+npm --prefix ui run build
 cargo test --manifest-path src-tauri/Cargo.toml --locked
 ```
 
 ## Configuration
 
-- **Config directory:** `~/.config/GrokHub` on Linux (override with `GROKHUB_CONFIG`), holding `shell.json`, `app.json`, `automations.json`, `loops.json`, `objectives.json`, `memory/MEMORY.md`, and `amr/`.
-- **Credentials:** stored in the OS keychain (`GrokHub` service) and `secrets.json` (`0600` permissions on Unix, user-only DACL on Windows). Nyx Agent never reads, copies, or modifies `~/.grok/auth.json`.
+- **Config directory:** `~/.config/NyxAgent` on Linux (override with `GROKHUB_CONFIG`; migrates from `~/.config/GrokHub`), holding `shell.json`, `app.json`, `automations.json`, `loops.json`, `objectives.json`, `memory/MEMORY.md`, and `amr/`.
+- **Credentials:** stored in the OS keychain (`NyxAgent` / legacy `GrokHub` service) and `secrets.json` (`0600` permissions on Unix, user-only DACL on Windows). Nyx Agent never reads, copies, or modifies `~/.grok/auth.json`.
 - **Feature switches:** optional `<name>.toml` files in the config directory (such as `shell_sandbox.toml`, `compaction.toml`, and `history_trim.toml`); malformed keys fall back to defaults and surface in `--doctor`.
 
 ## Architecture
 
 | Path | Role |
 |------|------|
-| [`src-tauri/`](src-tauri) | Tauri 2 desktop and mobile shell workspace (`grokhub-shell`) |
+| [`src-tauri/`](src-tauri) | Tauri 2 desktop and mobile shell workspace (`nyx-shell`, bin `nyx-agent`) |
 | [`ui/`](ui) | React 19, TypeScript, and Vite frontend (`grokhub-shell-ui`) |
-| [`crates/grokhub-core/`](crates/grokhub-core) | Shared config, `amr` memory store, model router, HTTP facade, and slash parser |
-| [`crates/grokhub-agent/`](crates/grokhub-agent) | Native agent loop, tool execution, OS sandboxes, approval gate, and model clients |
-| [`crates/grokhub-code/`](crates/grokhub-code) | Code tab backend (repository view, file operations, PTY terminal, and push guard) |
-| [`crates/grokhub-desktop/`](crates/grokhub-desktop) | Desktop computer-use and MCP server tools |
-| [`crates/grokhub-hub/`](crates/grokhub-hub) | Standalone LAN `/v1` sync and pairing hub (`grokhub-hub`) |
-| [`crates/grokhub-proto/`](crates/grokhub-proto) | Portable wire types (`wasm32`-compatible, no I/O) |
-| [`crates/grokhub-fps-probe/`](crates/grokhub-fps-probe) | Lightweight frame-rate probe binary (`loadout-fps-probe`) |
+| [`crates/nyx-core/`](crates/nyx-core) | Shared config, `amr` memory store, model router, HTTP facade, and slash parser |
+| [`crates/nyx-agent/`](crates/nyx-agent) | Native agent loop, tool execution, OS sandboxes, approval gate, and model clients |
+| [`crates/nyx-code/`](crates/nyx-code) | Code tab backend (repository view, file operations, PTY terminal, and push guard) |
+| [`crates/nyx-desktop/`](crates/nyx-desktop) | Desktop computer-use and MCP server tools |
+| [`crates/nyx-hub/`](crates/nyx-hub) | Standalone LAN `/v1` sync and pairing hub (`nyx-hub`) |
+| [`crates/nyx-proto/`](crates/nyx-proto) | Portable wire types (`wasm32`-compatible, no I/O) |
+| [`crates/nyx-fps-probe/`](crates/nyx-fps-probe) | Lightweight frame-rate probe binary (`nyx-agent-fps-probe`) |
 | [`xtask/`](xtask) | Release version lockstep and changelog tooling (`cargo xtask bump --check`) |
 
 ## Documentation

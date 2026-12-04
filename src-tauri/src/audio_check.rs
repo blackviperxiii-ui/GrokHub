@@ -6,7 +6,7 @@
 //! lands on a Pulse card that names the input, as the cabin's did.
 
 use crate::screen_record::{push_event, Event, Line};
-use grokhub_core::audio_check as ac;
+use nyx_core::audio_check as ac;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Instant;
@@ -64,7 +64,7 @@ fn finish(
 ) -> Event {
     match done {
         Ok((input, report)) => {
-            let mut card = grokhub_core::audio_check_card(
+            let mut card = nyx_core::audio_check_card(
                 &input,
                 &report.card_title,
                 &report.summary,
@@ -72,10 +72,10 @@ fn finish(
                 now,
             );
             // The full report opens under the card, with Fix it when it has steps.
-            card.pulse.report = Some(grokhub_core::fix_plan::diagnosis_report(
+            card.pulse.report = Some(nyx_core::fix_plan::diagnosis_report(
                 &report.card_title,
                 &report.text,
-                &grokhub_core::fix_plan::from_audio(&report),
+                &nyx_core::fix_plan::from_audio(&report),
             ));
             if let Err(why) = crate::pulse::add_post(config_dir, card) {
                 eprintln!("audio check card: {why}");
@@ -133,7 +133,7 @@ fn start_on(
     std::thread::spawn(move || {
         let done = run_check(&want, list_devices, record_clip);
         *live() = None;
-        push_event(finish(&dir, &chat, done, grokhub_core::now_ms()));
+        push_event(finish(&dir, &chat, done, nyx_core::now_ms()));
     });
     Ok(format!(
         "Checking your audio: finding the input, then listening for {} seconds. Talk or play something at your usual loudness. The clip stays in memory and isn't saved or sent.",
@@ -328,14 +328,14 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "grokhub-shell-audio-card-{name}-{}-{}",
             std::process::id(),
-            grokhub_core::now_ms()
+            nyx_core::now_ms()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
 
-    fn audio_cards(dir: &Path) -> Vec<grokhub_core::UpdateCard> {
+    fn audio_cards(dir: &Path) -> Vec<nyx_core::UpdateCard> {
         crate::pulse::cards(dir)
             .unwrap()
             .into_iter()
@@ -348,7 +348,7 @@ mod tests {
     #[test]
     fn a_finished_check_posts_a_card_naming_the_device() {
         let dir = temp("posts");
-        let _config = grokhub_agent::perm::ConfigGuard::set(&dir);
+        let _config = nyx_agent::perm::ConfigGuard::set(&dir);
         let done = run_check("", devices, |_| Ok((48_000, clipped_pcm())));
         let text = done.as_ref().unwrap().1.text.clone();
         assert_eq!(
@@ -374,7 +374,7 @@ mod tests {
         );
         assert_eq!(
             card.action,
-            Some(grokhub_core::UpdateAction::OpenSession {
+            Some(nyx_core::UpdateAction::OpenSession {
                 thread_id: "chat-1".into()
             })
         );
@@ -415,7 +415,7 @@ mod tests {
     #[test]
     fn a_second_check_of_the_same_input_folds_into_its_card() {
         let dir = temp("again");
-        let _config = grokhub_agent::perm::ConfigGuard::set(&dir);
+        let _config = nyx_agent::perm::ConfigGuard::set(&dir);
         finish(
             &dir,
             "chat-1",
@@ -449,7 +449,7 @@ mod tests {
         assert!(report.offers.is_empty(), "{:?}", report.offers);
         assert_eq!(
             cards[0].action,
-            Some(grokhub_core::UpdateAction::OpenSession {
+            Some(nyx_core::UpdateAction::OpenSession {
                 thread_id: "chat-2".into()
             })
         );

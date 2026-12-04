@@ -9,12 +9,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use grokhub_agent::route::local_sidecar;
-use grokhub_core::local_draft as ld;
-use grokhub_core::local_setup::{self as ls, LocalModel};
-use grokhub_core::model_download::{self as md, Control, Progress};
-use grokhub_core::runtime_download::{self as rd, Manifest, Outcome as EngineOutcome};
-use grokhub_core::ssrf::runtime_download_url_ok;
+use nyx_agent::route::local_sidecar;
+use nyx_core::local_draft as ld;
+use nyx_core::local_setup::{self as ls, LocalModel};
+use nyx_core::model_download::{self as md, Control, Progress};
+use nyx_core::runtime_download::{self as rd, Manifest, Outcome as EngineOutcome};
+use nyx_core::ssrf::runtime_download_url_ok;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter};
 
@@ -188,7 +188,7 @@ fn offer_for_dirs(config_dir: &Path, dirs: &[PathBuf], m: &LocalModel) -> Option
             "{} makes {}'s replies come faster. {} keeps it on only where the speed test finds it helps.",
             d.name,
             m.name,
-            grokhub_core::brand::product_name()
+            nyx_core::brand::product_name()
         ),
         button,
         target_id: m.id.into(),
@@ -208,6 +208,20 @@ pub fn draft_offers(config_dir: &Path) -> Vec<DraftOffer> {
         .filter(|m| m.is_chat())
         .filter_map(|m| offer_for(config_dir, m))
         .collect()
+}
+
+fn host_manifest() -> (Option<Manifest>, Option<&'static str>) {
+    static SELECTED: OnceLock<(Option<Manifest>, Option<&'static str>)> = OnceLock::new();
+    SELECTED
+        .get_or_init(|| {
+            let gpus = nyx_agent::route::local_autoconfig::profile()
+                .map(|p| p.gpus)
+                .unwrap_or_else(|| crate::local_ai::read_gpus().0);
+            rd::selected_manifest_for_host(&gpus)
+                .map(|(m, n)| (Some(m), n))
+                .unwrap_or((None, None))
+        })
+        .clone()
 }
 
 pub fn engine_info(config_dir: &Path) -> EngineInfo {
@@ -233,24 +247,31 @@ pub fn engine_info(config_dir: &Path) -> EngineInfo {
     });
 
     if ready && !downloading {
-        let version = rd::manifest_for_host()
+        let (manifest, note) = host_manifest();
+        let version = manifest
             .map(|m| m.version)
             .unwrap_or_else(|| "installed".into());
+        let mut hint = format!(
+            "llama-server is ready at {}",
+            rd::server_path(config_dir).display()
+        );
+        if let Some(note) = note {
+            hint.push_str(" · ");
+            hint.push_str(note);
+        }
         return EngineInfo {
             state: "ready".into(),
             version,
             size_label: String::new(),
-            hint: format!(
-                "llama-server is ready at {}",
-                rd::server_path(config_dir).display()
-            ),
+            hint,
             button: String::new(),
             progress: None,
             error: None,
         };
     }
 
-    let Some(manifest) = rd::manifest_for_host() else {
+    let (manifest_opt, note) = host_manifest();
+    let Some(manifest) = manifest_opt else {
         return EngineInfo {
             state: "noBuild".into(),
             version: String::new(),
@@ -262,15 +283,18 @@ pub fn engine_info(config_dir: &Path) -> EngineInfo {
         };
     };
 
+    let note_suffix = note.map(|n| format!(" · {n}")).unwrap_or_default();
+
     if downloading {
         return EngineInfo {
             state: "downloading".into(),
             version: manifest.version.clone(),
             size_label: ls::size_label(manifest.asset.size / MIB),
             hint: format!(
-                "llama.cpp {} · from {}",
+                "llama.cpp {} · from {}{}",
                 manifest.version,
-                manifest.asset.source_host().unwrap_or("github.com")
+                manifest.asset.source_host().unwrap_or("github.com"),
+                note_suffix
             ),
             button: "Cancel".into(),
             progress,
@@ -296,10 +320,11 @@ pub fn engine_info(config_dir: &Path) -> EngineInfo {
         version: manifest.version.clone(),
         size_label: ls::size_label(manifest.asset.size / MIB),
         hint: format!(
-            "llama.cpp {} · {} · from {}",
+            "llama.cpp {} · {} · from {}{}",
             manifest.version,
             ls::size_label(manifest.asset.size / MIB),
-            manifest.asset.source_host().unwrap_or("github.com")
+            manifest.asset.source_host().unwrap_or("github.com"),
+            note_suffix
         ),
         button,
         progress: None,
@@ -330,9 +355,9 @@ pub fn draft_progress() -> Option<DraftProgress> {
 /// The engine archive download; `download_engine` names each asset's URL.
 pub(crate) struct HttpEngineFetch;
 
-fn runtime_agent() -> grokhub_core::http::Agent {
+fn runtime_agent() -> nyx_core::http::Agent {
     // Redirects are followed by hand so every hop is checked; public IPs only.
-    grokhub_core::http::agent(grokhub_core::http::Opts {
+    nyx_core::http::agent(nyx_core::http::Opts {
         connect: Duration::from_secs(20),
         read: Some(Duration::from_secs(120)),
         redirects: 0,
@@ -344,11 +369,11 @@ fn runtime_agent() -> grokhub_core::http::Agent {
 impl rd::Fetch for HttpEngineFetch {
     fn open(&self, url: &str, offset: u64) -> Result<md::Opened, String> {
         let range = format!("bytes={offset}-");
-        let mut headers = vec![("user-agent", grokhub_agent::USER_AGENT)];
+        let mut headers = vec![("user-agent", nyx_agent::USER_AGENT)];
         if offset > 0 {
             headers.push(("range", range.as_str()));
         }
-        let resp = grokhub_core::http::get_following(
+        let resp = nyx_core::http::get_following(
             &runtime_agent(),
             url,
             &headers,
@@ -394,7 +419,7 @@ fn model_download_url_ok(url: &str) -> Result<(), String> {
     let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
     let host = host.rsplit_once(':').map_or(host, |(h, _)| h);
     let name = host.trim_end_matches('.').to_ascii_lowercase();
-    if grokhub_core::ssrf::host_name_blocked(&name) {
+    if nyx_core::ssrf::host_name_blocked(&name) {
         return Err(format!("model download host {host} is not allowed"));
     }
     let allowed = MODEL_DOWNLOAD_HOSTS
@@ -411,8 +436,8 @@ fn model_download_url_ok(url: &str) -> Result<(), String> {
 /// Like [`runtime_agent`]: no automatic redirects, public addresses only.
 /// A public-only agent never dials an env proxy (the proxy, not the Hub,
 /// would reach the public-only resolver).
-fn hf_agent() -> grokhub_core::http::Agent {
-    grokhub_core::http::agent(grokhub_core::http::Opts {
+fn hf_agent() -> nyx_core::http::Agent {
+    nyx_core::http::agent(nyx_core::http::Opts {
         connect: Duration::from_secs(15),
         read: Some(Duration::from_secs(60)),
         redirects: 0,
@@ -423,12 +448,12 @@ fn hf_agent() -> grokhub_core::http::Agent {
 
 /// GET `url`, following redirects by hand so every hop passes
 /// [`model_download_url_ok`]. A `range` goes to every hop, the CDN too.
-fn hf_get(url: &str, range: Option<&str>) -> Result<grokhub_core::http::Response, String> {
-    let mut headers = vec![("user-agent", grokhub_agent::USER_AGENT)];
+fn hf_get(url: &str, range: Option<&str>) -> Result<nyx_core::http::Response, String> {
+    let mut headers = vec![("user-agent", nyx_agent::USER_AGENT)];
     if let Some(range) = range {
         headers.push(("range", range));
     }
-    grokhub_core::http::get_following(
+    nyx_core::http::get_following(
         &hf_agent(),
         url,
         &headers,
@@ -459,7 +484,11 @@ impl md::Fetch for HfFetch {
     }
 
     fn sha256(&self, repo: &str, file: &str) -> Result<String, String> {
-        md::sha256_lookup(repo, file, &mut |url| {
+        self.sha256_at(repo, "main", file)
+    }
+
+    fn sha256_at(&self, repo: &str, rev: &str, file: &str) -> Result<String, String> {
+        md::sha256_lookup_at(repo, rev, file, &mut |url| {
             let resp = hf_get(url, None)?;
             let link = resp.header("link").map(str::to_owned);
             let mut body = String::new();
@@ -471,14 +500,23 @@ impl md::Fetch for HfFetch {
     }
 }
 
-fn outcome_message(manifest: &Manifest, out: &EngineOutcome) -> String {
+fn outcome_message(manifest: &Manifest, note: Option<&str>, out: &EngineOutcome) -> String {
     match out {
-        EngineOutcome::Done { bytes, server } => format!(
-            "Installed llama.cpp {} ({}) at {}",
-            manifest.version,
-            ls::size_label(bytes / MIB),
-            server.display()
-        ),
+        EngineOutcome::Done { bytes, server } => match note {
+            Some(note) => format!(
+                "Installed llama.cpp {} ({}) at {} · {}",
+                manifest.version,
+                ls::size_label(bytes / MIB),
+                server.display(),
+                note
+            ),
+            None => format!(
+                "Installed llama.cpp {} ({}) at {}",
+                manifest.version,
+                ls::size_label(bytes / MIB),
+                server.display()
+            ),
+        },
         EngineOutcome::Paused { done } => format!(
             "Paused llama.cpp {} at {}. Resume picks up where it stopped.",
             manifest.version,
@@ -558,7 +596,8 @@ pub fn start_engine(app: AppHandle, config_dir: PathBuf) -> Result<EngineInfo, S
     if rd::engine_binary_available(&config_dir) {
         return Ok(engine_info(&config_dir));
     }
-    let manifest = rd::manifest_for_host().ok_or_else(|| {
+    let (manifest, note) = host_manifest();
+    let manifest = manifest.ok_or_else(|| {
         "There's no llama.cpp build for this computer. Install llama-server and put it on PATH, or set GROKHUB_LLAMA_SERVER to its path.".to_string()
     })?;
     let Some(busy) = Busy::claim(&ENGINE_BUSY) else {
@@ -631,7 +670,7 @@ pub fn start_engine(app: AppHandle, config_dir: PathBuf) -> Result<EngineInfo, S
                 },
             );
         });
-        let message = outcome_message(&man, &out);
+        let message = outcome_message(&man, note, &out);
         let (state_name, error) = match &out {
             EngineOutcome::Done { .. } => {
                 local_sidecar::stop_global();
@@ -954,7 +993,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "gh-shell-drafter-resume-{}-{}",
             std::process::id(),
-            grokhub_core::now_ms()
+            nyx_core::now_ms()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();

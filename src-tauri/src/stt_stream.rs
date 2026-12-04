@@ -16,8 +16,8 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use grokhub_agent::harness as hx;
-use grokhub_core::stt_stream::{parse_stt_event, SttEvent, SttTurn, TurnStep, FINALIZE};
+use nyx_agent::harness as hx;
+use nyx_core::stt_stream::{parse_stt_event, SttEvent, SttTurn, TurnStep, FINALIZE};
 use tungstenite::client::IntoClientRequest;
 use tungstenite::stream::MaybeTlsStream;
 use tungstenite::Message;
@@ -122,26 +122,28 @@ pub struct StreamTarget {
 /// preferred/pinned, `chat` runs on this computer, or no credential is
 /// ready. Like the upload, the socket dials direct.
 pub fn target_for(config_dir: &Path, chat: &str) -> Option<StreamTarget> {
-    if let Some(url) = ws_loopback_override(std::env::var(TEST_WS_ENV).ok().as_deref()) {
+    if let Some(url) = ws_loopback_override(
+        nyx_core::brand::env_var_compat("NYX_SHELL_STT_WS_URL", TEST_WS_ENV).as_deref(),
+    ) {
         return Some(StreamTarget {
             url,
             bearer: crate::credential::LOOPBACK_TEST_BEARER.into(),
         });
     }
-    let cfg = grokhub_agent::route::voice_route::read(config_dir);
+    let cfg = nyx_agent::route::voice_route::read(config_dir);
     let models = crate::voice::models_dir(config_dir);
     let env = crate::voice::stt_env(config_dir, &models, chat);
-    let plan = grokhub_agent::route::voice_route::plan_stage(
+    let plan = nyx_agent::route::voice_route::plan_stage(
         &cfg,
-        grokhub_agent::route::voice_route::StageKind::Stt,
+        nyx_agent::route::voice_route::StageKind::Stt,
         &env,
     );
     if !crate::voice::streams_to_xai(&plan, &env) {
         return None;
     }
     Some(StreamTarget {
-        url: grokhub_core::stt_stream::stt_stream_url_with(
-            &[grokhub_core::brand::product_name(), "Grok"],
+        url: nyx_core::stt_stream::stt_stream_url_with(
+            &[nyx_core::brand::product_name(), "Grok"],
             crate::voice::stt_redact(config_dir).as_ref(),
         ),
         bearer: crate::voice::stt_bearer().ok()?,
@@ -156,7 +158,7 @@ pub fn open(config_dir: &Path, to: &StreamTarget) -> Option<SttLink> {
         &to.url,
         &to.bearer,
         &GATE,
-        grokhub_core::offline::enabled,
+        nyx_core::offline::enabled,
     )
 }
 
@@ -248,7 +250,7 @@ fn connect(url: &str, bearer: &str, gate: &Gate) -> Result<Socket, String> {
     req.headers_mut()
         .insert("authorization", header(&format!("Bearer {bearer}"))?);
     req.headers_mut()
-        .insert("user-agent", header(grokhub_agent::USER_AGENT)?);
+        .insert("user-agent", header(nyx_agent::USER_AGENT)?);
     let uri = req.uri();
     let host = uri.host().ok_or("speech stream: no host")?.to_string();
     let tls = uri.scheme_str() == Some("wss");
@@ -264,7 +266,7 @@ fn connect(url: &str, bearer: &str, gate: &Gate) -> Result<Socket, String> {
         .map_err(|e| e.to_string())?;
     let connector = if tls {
         Some(tungstenite::Connector::Rustls(
-            grokhub_agent::ws_tls_config()?,
+            nyx_agent::ws_tls_config()?,
         ))
     } else {
         None

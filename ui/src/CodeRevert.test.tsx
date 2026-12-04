@@ -98,4 +98,26 @@ describe("Code tab → Roll back", () => {
     render(<CodeRevert />);
     expect(await screen.findByText(REVERT_EMPTY)).toBeInTheDocument();
   });
+
+  it("clears an open revert confirmation when refreshKey changes", async () => {
+    const user = userEvent.setup();
+    api.codeRevertList.mockResolvedValue([
+      { sha: "aaaaaaa1", short: "aaaaaaa", subject: "First", merge: false },
+    ]);
+    api.codeRevertPlan.mockResolvedValue({
+      sha: "aaaaaaa1",
+      short: "aaaaaaa",
+      subject: "First",
+      branch: "fix/a",
+      revertCommand: "git revert aaaaaaa1",
+      pushCommand: "git push",
+      blocked: null,
+    });
+    const { rerender } = render(<CodeRevert refreshKey={0} />);
+    await user.click(await screen.findByRole("button", { name: "Revert aaaaaaa" }));
+    expect(screen.getByRole("group", { name: REVERT_CONFIRM })).toBeInTheDocument();
+
+    rerender(<CodeRevert refreshKey={1} />);
+    expect(screen.queryByRole("group", { name: REVERT_CONFIRM })).toBeNull();
+  });
 });

@@ -1,4 +1,4 @@
-//! Windows and macOS bundle `grokhub-hub` as a Tauri sidecar
+//! Windows and macOS bundle `nyx-hub` as a Tauri sidecar
 //! (`bundle.externalBin` in the platform configs); Linux ships it as a deb
 //! and AppImage file. Tauri installs a sidecar next to the app binary with the
 //! target triple dropped, which is the first place `episode::hub_exe` looks.
@@ -6,25 +6,25 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use grokhub_shell::episode::hub_candidates;
+use nyx_shell::episode::hub_candidates;
 
 #[test]
 fn the_windows_and_macos_sidecar_sits_where_the_hub_lookup_checks_first() {
-    // NSIS installer: `<install dir>\grokhub-hub.exe` beside the app.
+    // NSIS installer: `<install dir>\nyx-hub.exe` beside the app.
     assert_eq!(
         hub_candidates(
-            Path::new("C:/Program Files/Loadout/grokhub-shell.exe"),
+            Path::new("C:/Program Files/Nyx Agent/nyx-agent.exe"),
             true
         )[0],
-        PathBuf::from("C:/Program Files/Loadout/grokhub-hub.exe")
+        PathBuf::from("C:/Program Files/Nyx Agent/nyx-hub.exe")
     );
-    // macOS app bundle: `Contents/MacOS/grokhub-hub` beside the app binary.
+    // macOS app bundle: `Contents/MacOS/nyx-hub` beside the app binary.
     assert_eq!(
         hub_candidates(
-            Path::new("/Applications/Loadout.app/Contents/MacOS/grokhub-shell"),
+            Path::new("/Applications/Nyx Agent.app/Contents/MacOS/nyx-agent"),
             false
         )[0],
-        PathBuf::from("/Applications/Loadout.app/Contents/MacOS/grokhub-hub")
+        PathBuf::from("/Applications/Nyx Agent.app/Contents/MacOS/nyx-hub")
     );
 }
 
@@ -43,13 +43,13 @@ fn only_windows_and_macos_declare_the_hub_sidecar() {
         let conf: serde_json::Value = serde_json::from_str(conf).expect(name);
         assert_eq!(
             conf["bundle"]["externalBin"],
-            serde_json::json!(["grokhub-hub"]),
+            serde_json::json!(["nyx-hub"]),
             "{name} config"
         );
     }
 }
 
-const STAGE_NAME: &str = "      - name: Stage the grokhub-hub sidecar";
+const STAGE_NAME: &str = "      - name: Stage the nyx-hub sidecar";
 const STAGE_IF: &str = "        if: runner.os != 'Linux'";
 
 /// The lines of one job in a workflow: from its `  <job>:` line up to the next
@@ -82,7 +82,7 @@ fn runs_cargo_or_tauri(line: &str) -> bool {
 #[test]
 fn the_stage_script_writes_the_path_tauri_checks_and_ci_runs_it_before_cargo() {
     let script = include_str!("../../scripts/stage-hub-sidecar.mjs");
-    assert!(script.contains(r#"path.join(root, "src-tauri", `grokhub-hub-${host}${exe}`)"#));
+    assert!(script.contains(r#"path.join(root, "src-tauri", `nyx-hub-${host}${exe}`)"#));
     // The release build runs in src-tauri's own workspace and target folder,
     // so the shell build after it reuses the crates they share. The binary it
     // copies is deleted first, so CARGO_BUILD_TARGET or build.target sending
@@ -91,9 +91,9 @@ fn the_stage_script_writes_the_path_tauri_checks_and_ci_runs_it_before_cargo() {
     // holds.
     assert!(script.contains(r#""--manifest-path", path.join(root, "src-tauri", "Cargo.toml"),"#));
     assert!(script.contains(r#"path.join(root, "src-tauri", "target")"#));
-    assert!(script.contains(r#"path.join(targetDir, "release", `grokhub-hub${exe}`)"#));
+    assert!(script.contains(r#"path.join(targetDir, "release", `nyx-hub${exe}`)"#));
     assert!(script.contains("rmSync(from, { force: true });"));
-    assert!(script.contains(r#"path.join(targetDir, "debug", `grokhub-hub${exe}`)"#));
+    assert!(script.contains(r#"path.join(targetDir, "debug", `nyx-hub${exe}`)"#));
     for (name, workflow, job, first_cargo) in [
         (
             "ci.yml",
@@ -358,13 +358,13 @@ fn the_shell_filter_names_every_crate_the_shell_builds_and_every_file_these_test
     assert_eq!(
         reached.iter().map(String::as_str).collect::<Vec<_>>(),
         [
-            "grokhub-agent",
-            "grokhub-code",
-            "grokhub-core",
-            "grokhub-desktop",
-            "grokhub-fps-probe",
-            "grokhub-hub",
-            "grokhub-proto",
+            "nyx-agent",
+            "nyx-code",
+            "nyx-core",
+            "nyx-desktop",
+            "nyx-fps-probe",
+            "nyx-hub",
+            "nyx-proto",
         ]
     );
 
@@ -378,7 +378,7 @@ fn the_shell_filter_names_every_crate_the_shell_builds_and_every_file_these_test
     }
     for entry in [
         // The sidecar that scripts/stage-hub-sidecar.mjs builds into the bundles.
-        "crates/grokhub-hub/**",
+        "crates/nyx-hub/**",
         // The files this test file reads from outside src-tauri.
         "Cargo.toml",
         ".github/workflows/ci.yml",

@@ -2,7 +2,7 @@
 
 Nov 5, 2026. Replaces `docs/superpowers/specs/2026-08-14-quick-chips-design.md`.
 
-Quick chips are the few next steps Loadout offers under the chat box, on Home and in the empty command palette. One engine in `grokhub-core` feeds every surface in both apps: the egui cabin and the desktop and web shell. No setting tunes it, no model is picked for it, and it never makes a model call of its own.
+Quick chips are the few next steps Loadout offers under the chat box, on Home and in the empty command palette. One engine in `nyx-core` feeds every surface in both apps: the egui cabin and the desktop and web shell. No setting tunes it, no model is picked for it, and it never makes a model call of its own.
 
 ## What a person sees
 

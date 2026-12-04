@@ -1,6 +1,6 @@
 // Automations → Routines: saved routines and their runs (src-tauri/src/routines_page.rs).
 import { call } from "./transport";
-import type { RunResult } from "./api";
+import type { RunResult } from "./features/api-types/apiTypes";
 
 export type RoutineConsent = "read_only" | "allowed" | "edited" | "not_allowed";
 

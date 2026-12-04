@@ -1,5 +1,5 @@
 // The "Sources" list at the end of a web-search reply, ported from
-// grokhub_core::reply_sources (split_sources), which stays the source of
+// nyx_core::reply_sources (split_sources), which stays the source of
 // truth; replySources.fixtures.json holds what the Rust code returns. The
 // model ends the answer with a `Sources:` heading and one link per line (or
 // the links on the heading's own line); the chat shows them as chips with the
@@ -148,7 +148,7 @@ function listUrl(text: string): string | null {
   return ok ? url : null;
 }
 
-/** grokhub_core::pulse::source_host: the lowercase host without `www.`. */
+/** nyx_core::pulse::source_host: the lowercase host without `www.`. */
 export function sourceHost(url: string): string | null {
   const rest = url.startsWith("https://") ? url.slice(8) : url.startsWith("http://") ? url.slice(7) : null;
   if (rest === null) return null;

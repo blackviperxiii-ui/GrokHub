@@ -12,7 +12,7 @@ import {
 } from "./selfImproveApi";
 import { Toggle } from "./Toggle";
 import { ConfirmRow, StatusLine, useNote } from "./ui";
-import "./Workboard.css";
+import "./features/workboard/Workboard.css";
 
 export const QUIET_ROW = "Quiet self-review";
 export const QUIET_HINT =

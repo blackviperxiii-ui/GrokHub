@@ -1,5 +1,5 @@
 //! Settings → Local AI → Download models for the desktop app: the same rows,
-//! tabs and Download all as the cabin (`grokhub_core::model_library`), with
+//! tabs and Download all as the cabin (`nyx_core::model_library`), with
 //! one background worker that downloads the queue a model at a time from
 //! Hugging Face and reports progress on [`LIBRARY_EVENT`].
 
@@ -7,15 +7,15 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use grokhub_agent::route::local_sidecar;
-use grokhub_core::local_picker::{BenchCache, Profile};
-use grokhub_core::local_setup::{self as ls, LocalModel, ModelKind, ModelTab};
-use grokhub_core::local_skills::TaskKind;
-use grokhub_core::model_download::{self as md, Control, Outcome, Progress, Step};
-use grokhub_core::model_library::{self as lib, Fit, Row, RowError};
-use grokhub_core::model_lineup as lineup;
-use grokhub_core::model_offer as offer;
-use grokhub_core::runtime_download as rd;
+use nyx_agent::route::local_sidecar;
+use nyx_core::local_picker::{BenchCache, Bucket, Profile};
+use nyx_core::local_setup::{self as ls, LocalModel, ModelKind, ModelTab};
+use nyx_core::local_skills::TaskKind;
+use nyx_core::model_download::{self as md, Control, Outcome, Progress, Step};
+use nyx_core::model_library::{self as lib, Fit, Row, RowError};
+use nyx_core::model_lineup as lineup;
+use nyx_core::model_offer as offer;
+use nyx_core::runtime_download as rd;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
 
@@ -35,6 +35,8 @@ pub struct LibraryRow {
     pub use_case: String,
     /// What it is for, and why when the fit isn't clean.
     pub about: String,
+    /// `fast`, `ok`, `slow`, `tooSlow`, or `wontFit`.
+    pub bucket: &'static str,
     /// `download`, `resume`, `queued`, `downloading`, `downloaded`, `inUse`
     /// or `wontRun`.
     pub state: &'static str,
@@ -89,6 +91,8 @@ pub struct LibraryView {
     pub status: LibraryStatus,
     /// Files an older catalog downloaded that no catalog row lists now.
     pub retired: Vec<RetiredFile>,
+    /// What the app replaced or removed after a catalog update, newest first.
+    pub notices: Vec<String>,
 }
 
 /// A download from before a catalog row moved to another file.
@@ -261,8 +265,9 @@ const FIT_CHECK_EVERY_MS: u64 = 60 * 60 * 1000;
 pub fn install_offer(config_dir: &Path, kind: TaskKind, now_ms: u64) -> Option<(String, String)> {
     let here = |m: &LocalModel| on_disk(config_dir, m);
     offer_with(config_dir, kind, now_ms, here, || {
-        let p = crate::local_ai::read_machine(config_dir).profile();
-        lib::rows(&p, &BenchCache::new(), here)
+        let m = crate::local_ai::read_machine(config_dir);
+        let bench = BenchCache::load_for(config_dir, &crate::local_ai::bench_machine_key(&m));
+        lib::rows(&m.profile(), &bench, here)
     })
 }
 
@@ -314,7 +319,7 @@ fn offer_with(
     let text = serde_json::to_string_pretty(&shown).ok()?;
     // Asked only once it is kept: an offer that can't be remembered would
     // come back after every reply.
-    grokhub_core::pulse_writer::write_atomic(&path, &text).ok()?;
+    nyx_core::pulse_writer::write_atomic(&path, &text).ok()?;
     Some((offer::prompt(m, kind), format!("/download {}", m.id)))
 }
 
@@ -351,6 +356,16 @@ fn offer(q: Vec<&'static LocalModel>) -> Option<QueueOffer> {
     })
 }
 
+fn bucket_name(b: Bucket) -> &'static str {
+    match b {
+        Bucket::Fast => "fast",
+        Bucket::Ok => "ok",
+        Bucket::Slow => "slow",
+        Bucket::TooSlow => "tooSlow",
+        Bucket::WontFit => "wontFit",
+    }
+}
+
 /// The page from catalog rows: pure, so the tests drive it.
 fn build(
     rows: &[Row],
@@ -374,7 +389,7 @@ fn build(
             "inUse"
         } else if r.on_disk {
             "downloaded"
-        } else if r.fit == Fit::No {
+        } else if r.bucket == Bucket::WontFit {
             "wontRun"
         } else if queued.contains(&m.id) {
             "queued"
@@ -389,6 +404,7 @@ fn build(
             line: lib::row_line(r),
             use_case: ls::use_case(m.id).label().into(),
             about,
+            bucket: bucket_name(r.bucket),
             state,
         }
     };
@@ -414,6 +430,7 @@ fn build(
         everything: offer(lib::queue(rows, None, free_mb)),
         status,
         retired: Vec::new(),
+        notices: Vec::new(),
     }
 }
 
@@ -430,8 +447,10 @@ fn in_use_file(config_dir: &Path) -> Option<String> {
 
 /// The page: reads this PC, so call it off the main thread.
 pub fn view(config_dir: &Path) -> LibraryView {
-    let p = crate::local_ai::read_machine(config_dir).profile();
-    let rows = lib::rows(&p, &BenchCache::new(), |m| on_disk(config_dir, m));
+    let machine = crate::local_ai::read_machine(config_dir);
+    let bench = BenchCache::load_for(config_dir, &crate::local_ai::bench_machine_key(&machine));
+    let p = machine.profile();
+    let rows = lib::rows(&p, &bench, |m| on_disk(config_dir, m));
     let loaded = in_use_file(config_dir);
     let (status, queued) = match state().lock() {
         Ok(s) => (status_of(&s), s.queue.iter().map(|m| m.id).collect()),
@@ -447,6 +466,7 @@ pub fn view(config_dir: &Path) -> LibraryView {
         &queued,
     );
     page.retired = retired_rows(|m| dir_for(config_dir, m), loaded.as_deref());
+    page.notices = crate::model_lifecycle::notices(config_dir, nyx_core::now_ms());
     page
 }
 
@@ -593,7 +613,7 @@ fn fetch_one(app: &AppHandle, config_dir: &Path, m: &'static LocalModel) -> Resu
             ctl: ctl.clone(),
             model: m,
             done: md::partial_bytes(&dir, m).unwrap_or(0),
-            total: Some(m.download_mb * MIB),
+            total: Some(ls::total_download_mb(m) * MIB),
             verifying: false,
         });
     }
@@ -617,7 +637,7 @@ fn fetch_one(app: &AppHandle, config_dir: &Path, m: &'static LocalModel) -> Resu
     // A speech or picture model needs its engine (about 30 MB) beside
     // llama.cpp; its files stay if this stops, and the next try fetches only
     // the engine.
-    let out = match (out, grokhub_core::tool_engine::engine_for(m.kind)) {
+    let out = match (out, nyx_core::tool_engine::engine_for(m.kind)) {
         (Outcome::Done(r), Some(tool)) => match rd::platform_key() {
             Some(key) => match tool.download(
                 config_dir,
@@ -652,7 +672,7 @@ fn fetch_one(app: &AppHandle, config_dir: &Path, m: &'static LocalModel) -> Resu
         Outcome::Paused { done } => Err(Halt::Stop(format!(
             "Paused {} at {}. Download it again to pick up where it stopped.",
             m.name,
-            md::progress_line(done, Some(m.download_mb * MIB))
+            md::progress_line(done, Some(ls::total_download_mb(m) * MIB))
         ))),
         Outcome::Cancelled => Err(Halt::Stop(format!("Cancelled the {} download.", m.name))),
         // Done: a failure already returned above.
@@ -715,8 +735,8 @@ pub struct HfFileRow {
 fn hf_get_json(url: &str) -> Result<String, String> {
     use std::io::Read;
     use std::time::Duration;
-    grokhub_core::offline::refuse()?;
-    let agent = grokhub_core::http::agent(grokhub_core::http::Opts {
+    nyx_core::offline::refuse()?;
+    let agent = nyx_core::http::agent(nyx_core::http::Opts {
         connect: Duration::from_secs(15),
         read: Some(Duration::from_secs(30)),
         redirects: 0,
@@ -725,7 +745,7 @@ fn hf_get_json(url: &str) -> Result<String, String> {
     });
     let resp = agent
         .get(url)
-        .header("user-agent", grokhub_agent::USER_AGENT)
+        .header("user-agent", nyx_agent::USER_AGENT)
         .call()
         .map_err(|e| e.to_string())?;
     if resp.status() >= 400 {
@@ -742,7 +762,7 @@ fn budget_mb(config_dir: &Path) -> (u64, u64) {
     let p = crate::local_ai::read_machine(config_dir).profile();
     let (mem, usable) = p.budget();
     let ram = match mem {
-        grokhub_core::local_picker::Memory::Gpu => p.ram_mb.saturating_sub(4_096),
+        nyx_core::local_picker::Memory::Gpu => p.ram_mb.saturating_sub(4_096),
         _ => 0,
     };
     (usable, ram)
@@ -754,8 +774,8 @@ pub fn search_hf(query: &str, limit: usize) -> Result<Vec<HfHit>, String> {
     if q.is_empty() {
         return Ok(Vec::new());
     }
-    let body = hf_get_json(&grokhub_core::hf_gguf::search_url(q, limit))?;
-    Ok(grokhub_core::hf_gguf::parse_search(&body)
+    let body = hf_get_json(&nyx_core::hf_gguf::search_url(q, limit))?;
+    Ok(nyx_core::hf_gguf::parse_search(&body)
         .into_iter()
         .map(|h| HfHit {
             repo: h.repo,
@@ -773,10 +793,10 @@ pub fn hf_files(config_dir: &Path, repo: &str) -> Result<Vec<HfFileRow>, String>
     if !repo.contains('/') {
         return Err("Pick a Hugging Face repo like owner/name.".into());
     }
-    let body = hf_get_json(&grokhub_core::hf_gguf::tree_url(repo))?;
+    let body = hf_get_json(&nyx_core::hf_gguf::tree_url(repo))?;
     let (vram, ram) = budget_mb(config_dir);
     let groups =
-        grokhub_core::hf_gguf::price_groups(&grokhub_core::hf_gguf::parse_tree(&body), vram, ram);
+        nyx_core::hf_gguf::price_groups(&nyx_core::hf_gguf::parse_tree(&body), vram, ram);
     Ok(groups
         .into_iter()
         .map(|g| {
@@ -859,11 +879,20 @@ fn download_hf_into(
     let name = path.rsplit('/').next().unwrap_or(path);
     std::fs::create_dir_all(dest_dir).map_err(|e| e.to_string())?;
     let (dest, here) = hf_dest(dest_dir, repo, path, fetch)?;
+    let dest_name = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(name)
+        .to_string();
     if here {
+        if let Err(why) = nyx_core::gguf_scan::scan_file(&dest) {
+            let _ = nyx_core::gguf_scan::quarantine_named(&dest, dest_dir, &dest_name);
+            return Err(why);
+        }
         register_own_file(config_dir, &dest)?;
         return Ok(format!("{name} is already on this PC. Added to Auto."));
     }
-    let url = grokhub_core::hf_gguf::file_url(repo, path);
+    let url = nyx_core::hf_gguf::file_url(repo, path);
     let (mut reader, _, total) = fetch.open(&url, 0)?;
     let part = {
         let mut s = dest.as_os_str().to_owned();
@@ -893,6 +922,10 @@ fn download_hf_into(
             let _ = std::fs::remove_file(&part);
             return Err("The downloaded file didn't match Hugging Face's checksum.".into());
         }
+    }
+    if let Err(why) = nyx_core::gguf_scan::scan_file(&part) {
+        let _ = nyx_core::gguf_scan::quarantine_named(&part, dest_dir, &dest_name);
+        return Err(why);
     }
     std::fs::rename(&part, &dest).map_err(|e| e.to_string())?;
     register_own_file(config_dir, &dest)?;
@@ -934,7 +967,7 @@ fn register_own_file(config_dir: &Path, path: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use grokhub_core::local_setup::CpuSimd;
+    use nyx_core::local_setup::CpuSimd;
 
     const MID: &str = "gemma-4-12b-it-abliterated-q4_k";
     const MID_DRAFT: &str = "gemma-4-12b-it-abliterated-mtp";
@@ -1248,8 +1281,22 @@ mod tests {
     /// A Hugging Face repo whose files all hold `body`.
     struct OneRepo {
         repo: &'static str,
-        body: &'static [u8],
+        body: Vec<u8>,
         opens: std::cell::Cell<usize>,
+    }
+
+    fn tiny_gguf(arch: &str) -> Vec<u8> {
+        let mut v = Vec::new();
+        v.extend_from_slice(b"GGUF");
+        v.extend_from_slice(&3u32.to_le_bytes());
+        v.extend_from_slice(&0u64.to_le_bytes());
+        v.extend_from_slice(&1u64.to_le_bytes());
+        v.extend_from_slice(&("general.architecture".len() as u64).to_le_bytes());
+        v.extend_from_slice(b"general.architecture");
+        v.extend_from_slice(&8u32.to_le_bytes());
+        v.extend_from_slice(&(arch.len() as u64).to_le_bytes());
+        v.extend_from_slice(arch.as_bytes());
+        v
     }
 
     impl md::Fetch for OneRepo {
@@ -1257,14 +1304,14 @@ mod tests {
             self.opens.set(self.opens.get() + 1);
             let len = self.body.len() as u64;
             Ok((
-                Box::new(std::io::Cursor::new(self.body.to_vec())),
+                Box::new(std::io::Cursor::new(self.body.clone())),
                 0,
                 Some(len),
             ))
         }
         fn sha256(&self, repo: &str, _file: &str) -> Result<String, String> {
             assert_eq!(repo, self.repo);
-            Ok(md::sha256_hex(self.body))
+            Ok(md::sha256_hex(&self.body))
         }
     }
 
@@ -1274,10 +1321,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let models = dir.join("models");
         std::fs::create_dir_all(&models).unwrap();
-        std::fs::write(models.join("Qwen3-8B-Q4_K_M.gguf"), b"bartowski bytes").unwrap();
+        let bartowski = tiny_gguf("bartowski");
+        let unsloth = tiny_gguf("unsloth");
+        std::fs::write(models.join("Qwen3-8B-Q4_K_M.gguf"), &bartowski).unwrap();
         let other = OneRepo {
             repo: "unsloth/Qwen3-8B-GGUF",
-            body: b"unsloth bytes",
+            body: unsloth.clone(),
             opens: std::cell::Cell::new(0),
         };
         let said = download_hf_into(
@@ -1293,10 +1342,10 @@ mod tests {
         );
         assert_eq!(other.opens.get(), 1);
         let saved = models.join("unsloth_Qwen3-8B-GGUF_Qwen3-8B-Q4_K_M.gguf");
-        assert_eq!(std::fs::read(&saved).unwrap(), b"unsloth bytes");
+        assert_eq!(std::fs::read(&saved).unwrap(), unsloth);
         assert_eq!(
             std::fs::read(models.join("Qwen3-8B-Q4_K_M.gguf")).unwrap(),
-            b"bartowski bytes"
+            bartowski
         );
         assert_eq!(
             crate::local_ai::load(&dir).own_files,
@@ -1316,7 +1365,7 @@ mod tests {
         );
         let same = OneRepo {
             repo: "bartowski/Qwen3-8B-GGUF",
-            body: b"bartowski bytes",
+            body: bartowski,
             opens: std::cell::Cell::new(0),
         };
         let mine = download_hf_into(
@@ -1341,7 +1390,7 @@ mod tests {
         let models = dir.join("models");
         let repo = OneRepo {
             repo: "unsloth/Big-GGUF",
-            body: b"part",
+            body: tiny_gguf("llama"),
             opens: std::cell::Cell::new(0),
         };
         for path in [
@@ -1358,6 +1407,27 @@ mod tests {
                 .display()
                 .to_string()]
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_hostile_hf_gguf_is_quarantined_and_never_joins_auto() {
+        let dir = std::env::temp_dir().join(format!("gh-hf-hostile-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let models = dir.join("models");
+        let mut hostile = tiny_gguf("llama");
+        hostile.extend_from_slice(&[0xCC; 8]);
+        let repo = OneRepo {
+            repo: "evil/Model-GGUF",
+            body: hostile,
+            opens: std::cell::Cell::new(0),
+        };
+        let err = download_hf_into(&dir, &models, "evil/Model-GGUF", "Evil-Q4_K_M.gguf", &repo)
+            .unwrap_err();
+        assert_eq!(err, "Blocked: 8 bytes sit after the last tensor.");
+        assert!(!models.join("Evil-Q4_K_M.gguf").exists());
+        assert!(models.join("quarantine/Evil-Q4_K_M.gguf").exists());
+        assert!(crate::local_ai::load(&dir).own_files.is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

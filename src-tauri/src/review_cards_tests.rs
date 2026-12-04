@@ -1,8 +1,8 @@
 use std::path::{Path, PathBuf};
 
-use grokhub_agent::harness::weekly_review::{self as wr, Budget, ProposalCard};
-use grokhub_agent::harness::{self as hx, Origin};
-use grokhub_core::{SkillMd, UpdateCard, UpdateStatus};
+use nyx_agent::harness::weekly_review::{self as wr, Budget, ProposalCard};
+use nyx_agent::harness::{self as hx, Origin};
+use nyx_core::{SkillMd, UpdateCard, UpdateStatus};
 
 use super::*;
 
@@ -41,7 +41,7 @@ fn live(dir: &Path) -> Vec<String> {
 }
 
 fn idea_card() -> ProposalCard {
-    wr::code_idea_card(&grokhub_core::self_review::CodeIdea {
+    wr::code_idea_card(&nyx_core::self_review::CodeIdea {
         slug: "faster-export".into(),
         title: "Faster export".into(),
         problem: "Export waits on the disk".into(),
@@ -51,7 +51,7 @@ fn idea_card() -> ProposalCard {
 
 #[test]
 fn the_buttons_read_like_the_cabins() {
-    let mk = |source: &str| grokhub_core::suggestion_card(source, "t", "b", 1);
+    let mk = |source: &str| nyx_core::suggestion_card(source, "t", "b", 1);
     assert_eq!(label(&mk("self-review:patch:report")), "Apply change");
     assert_eq!(label(&mk("self-review:draft:report")), "Apply change");
     assert_eq!(label(&mk("self-review:snippet:be-brief")), "Apply change");
@@ -97,7 +97,7 @@ fn save_idea_keeps_it_and_the_card_is_done() {
 #[test]
 fn a_chat_note_goes_on_trial_and_a_trial_note_lands() {
     let dir = temp_dir("note");
-    let note = wr::snippet_card(&grokhub_core::self_review::RankedProposal {
+    let note = wr::snippet_card(&nyx_core::self_review::RankedProposal {
         skill: "be-brief".into(),
         snippet: true,
         title: "Be brief".into(),
@@ -138,7 +138,7 @@ fn a_patch_the_replay_refuses_keeps_the_card_with_the_reason() {
     let before = std::fs::read(&path).unwrap();
     let card = wr::patch_card(
         &v1,
-        &grokhub_core::self_review::RankedProposal {
+        &nyx_core::self_review::RankedProposal {
             skill: "weekly-report".into(),
             snippet: false,
             title: "Use the keyboard".into(),
@@ -187,7 +187,7 @@ fn revert_puts_the_version_before_back_through_the_ledger() {
     )
     .unwrap();
     assert!(std::fs::read_to_string(&path).unwrap().contains("3. wait"));
-    let card = wr::revert_card(&grokhub_core::self_review::RevertCandidate {
+    let card = wr::revert_card(&nyx_core::self_review::RevertCandidate {
         skill: "weekly-report".into(),
         version: 1,
         before: (4, 4),
@@ -209,9 +209,9 @@ fn a_gone_card_or_an_ordinary_card_has_nothing_to_apply() {
     let dir = temp_dir("gone");
     assert_eq!(apply(&dir, "nope", NOW), Err(GONE.to_string()));
     crate::pulse::edit_cards(&dir, &mut |cards| {
-        usize::from(grokhub_core::post_update(
+        usize::from(nyx_core::post_update(
             cards,
-            grokhub_core::suggestion_card("help:disk", "Disk is full", "", NOW),
+            nyx_core::suggestion_card("help:disk", "Disk is full", "", NOW),
         ))
     })
     .unwrap();

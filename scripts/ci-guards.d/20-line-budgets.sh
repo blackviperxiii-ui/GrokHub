@@ -19,4 +19,4 @@ budget() {
   fi
 }
 
-budget "crates/grokhub-core/src/slash/mod.rs" 1650
+budget "crates/nyx-core/src/slash/mod.rs" 1650

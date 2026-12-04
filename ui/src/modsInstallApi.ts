@@ -1,6 +1,6 @@
 // Mods 2 of 2 (src-tauri/src/mods_install.rs): a mod's files, the install
 // sheet, uninstall and updates. Desktop only.
-import type { ModRow } from "./api";
+import type { ModRow } from "./features/api-types/apiTypes";
 import { call, inShell, subscribe, type UnlistenFn } from "./transport";
 
 /** Progress lines for the one install at a time. */

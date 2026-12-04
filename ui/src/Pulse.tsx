@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useEffectEvent, useRef, useState } from "react";
 import {
   getFeedPrompt,
   getPulse,
@@ -26,8 +26,8 @@ import { SavedPage } from "./SavedPage";
 import { FixWindow } from "./PulseFix";
 import { LiveWindow } from "./PulseLive";
 import { PageShell } from "./LayoutPrimitives";
-import { StatusLine, useNote } from "./ui";
-import "./Workboard.css";
+import { StatusLine, useModalFocus, useNote } from "./ui";
+import "./features/workboard/Workboard.css";
 
 export const FEED_EMPTY = "No posts yet. Tell me what your feed should cover with Edit feed instructions.";
 export const IDEAS_EMPTY = "Nothing for you yet. I'll add one when I spot something worth doing.";
@@ -48,6 +48,8 @@ export const PAGE_SIZE = 10;
 /** A dwell counts after the row stays this visible for this long, straight. */
 export const DWELL_MS = 8000;
 export const DWELL_RATIO = 0.6;
+/** After the first look fails, how soon Pulse tries again. */
+export const LOAD_RETRY_MS = 5000;
 /** After a save, how often and how many times to look for the new post. */
 const POLL_MS = 4000;
 const POLL_TRIES = 8;
@@ -59,11 +61,27 @@ function Instructions({ onClose, onSaved }: { onClose: () => void; onSaved: () =
   const [text, setText] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const box = useRef<HTMLDivElement>(null);
+  const cancel = useRef<HTMLButtonElement>(null);
+  useModalFocus(box);
+  const closeOnEscape = useEffectEvent(onClose);
+
+  useEffect(() => {
+    cancel.current?.focus();
+  }, []);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") closeOnEscape();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
 
   // Runs each time Pulse shows; text typed here and not saved stays.
   useEffect(() => {
     getFeedPrompt().then(
-      (p) => setText((now) => now ?? p.text),
+      (p) => setText((now) => now ?? p?.text ?? ""),
       (err) => setError(String(err)),
     );
   }, []);
@@ -82,7 +100,13 @@ function Instructions({ onClose, onSaved }: { onClose: () => void; onSaved: () =
   }
 
   return (
-    <div className="card feed-instructions" role="dialog" aria-label="Edit feed instructions">
+    <div
+      ref={box}
+      className="card feed-instructions"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Edit feed instructions"
+    >
       <label htmlFor="feed-prompt">{PROMPT_LABEL}</label>
       <textarea
         id="feed-prompt"
@@ -97,7 +121,7 @@ function Instructions({ onClose, onSaved }: { onClose: () => void; onSaved: () =
         </p>
       )}
       <div className="card-buttons">
-        <button type="button" className="quiet" onClick={onClose}>
+        <button ref={cancel} type="button" className="quiet" onClick={onClose}>
           Cancel
         </button>
         <button type="button" className="wb-primary-btn" disabled={saving || text === null} onClick={() => void save()}>
@@ -206,16 +230,72 @@ export function Pulse({
   const closed = useRef(false);
   /** A tap in flight: a background look must not overwrite its page. */
   const acting = useRef(false);
+  /** The first look failed and no page has loaded since. */
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [retrying, setRetrying] = useState(false);
+  const [retries, setRetries] = useState(0);
+  const failedLoad = useRef(false);
+
+  /** A look that found the page: the first-look error, if any, goes with it. */
+  const landed = useCallback(
+    (next: PulsePage) => {
+      setPage(next);
+      if (failedLoad.current) {
+        failedLoad.current = false;
+        setLoadFailed(false);
+        clear();
+      }
+    },
+    [clear],
+  );
+
+  const retryLoad = useCallback(() => {
+    setRetrying(true);
+    clear();
+    getPulse()
+      .then(
+        (next) => {
+          if (!closed.current) landed(next);
+        },
+        (err) => {
+          if (closed.current) return;
+          fail(err);
+          failedLoad.current = true;
+          setLoadFailed(true);
+        },
+      )
+      .finally(() => {
+        if (!closed.current) setRetrying(false);
+      });
+  }, [clear, fail, landed]);
 
   useEffect(() => {
     closed.current = false;
-    getPulse().then(setPage, fail);
+    getPulse().then(landed, (err) => {
+      fail(err);
+      failedLoad.current = true;
+      setLoadFailed(true);
+    });
     const timers = polls.current;
     return () => {
       closed.current = true;
       timers.forEach(clearTimeout);
     };
-  }, [fail]);
+  }, [fail, landed]);
+
+  // A first look that failed tries again by itself.
+  useEffect(() => {
+    if (!loadFailed) return;
+    const retry = setTimeout(() => {
+      getPulse().then(
+        (next) => {
+          if (!closed.current) landed(next);
+        },
+        () => setRetries((n) => n + 1),
+      );
+    }, LOAD_RETRY_MS);
+    return () => clearTimeout(retry);
+  }, [loadFailed, retries, landed]);
 
   // New posts land in the background; look once a minute while Pulse is open.
   useEffect(() => {
@@ -223,13 +303,13 @@ export function Pulse({
       if (acting.current || document.visibilityState === "hidden") return;
       getPulse().then(
         (next) => {
-          if (!acting.current) setPage(next);
+          if (!acting.current) landed(next);
         },
         () => {},
       );
     }, REFRESH_MS);
     return () => clearInterval(every);
-  }, []);
+  }, [landed]);
 
   const total = page?.feed.length ?? 0;
   const today = page?.today ?? 0;
@@ -437,10 +517,17 @@ export function Pulse({
         />
       )}
       <StatusLine note={note} />
+      {loadFailed && page === null && (
+        <div className="card-buttons">
+          <button type="button" disabled={retrying} onClick={retryLoad}>
+            {retrying ? "Retrying…" : "Try again"}
+          </button>
+        </div>
+      )}
       {tab === "saved" && <SavedPage onError={fail} />}
       {tab === "feed" && (
-        <ul className="rows feed" aria-busy={page === null} ref={feedList}>
-          {page === null && !note && <SkeletonRows />}
+        <ul className="rows feed" aria-busy={page === null && !loadFailed} ref={feedList}>
+          {page === null && (!note || loadFailed) && <SkeletonRows />}
           {page?.feed.slice(0, shown).map((post, i) => (
             <Fragment key={post.id}>
               <FeedCard

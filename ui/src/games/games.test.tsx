@@ -31,8 +31,7 @@ const api = vi.hoisted(() => ({
   gameWowAddon: vi.fn(),
   gameGw2: vi.fn(),
   gameGw2Refresh: vi.fn(),
-  gameGw2StartKey: vi.fn(),
-  gameGw2AnswerKey: vi.fn(),
+  gameGw2SaveKey: vi.fn(),
   gameGw2RemoveKey: vi.fn(),
   gameEso: vi.fn(),
   gameEsoAddon: vi.fn(),
@@ -42,8 +41,7 @@ const api = vi.hoisted(() => ({
   gameOsrsRefresh: vi.fn(),
   gameDestiny: vi.fn(),
   gameDestinyRefresh: vi.fn(),
-  gameDestinyStartKey: vi.fn(),
-  gameDestinyAnswerKey: vi.fn(),
+  gameDestinySaveKey: vi.fn(),
   gameDestinySaveName: vi.fn(),
   gameDestinyRemove: vi.fn(),
   gamePoe: vi.fn(),
@@ -209,15 +207,14 @@ describe("Gw2", () => {
     for (const k of [
       "gameGw2",
       "gameGw2Refresh",
-      "gameGw2StartKey",
-      "gameGw2AnswerKey",
+      "gameGw2SaveKey",
       "gameGw2RemoveKey",
     ] as const) {
       api[k].mockReset();
     }
   });
 
-  it("empty state asks for a key; Save posts the credentials card", async () => {
+  it("empty state asks for a key; Save key saves it at once with no Save or Deny card", async () => {
     api.gameGw2.mockResolvedValue({
       status:
         "Guild Wars 2: add a read-only API key to read your account through ArenaNet's official API.",
@@ -226,11 +223,7 @@ describe("Gw2", () => {
       note: "",
       keyHint: "Make a key at account.arena.net under Applications.",
     });
-    api.gameGw2StartKey.mockResolvedValue({
-      id: "gw2-key-1",
-      action: "Save the Guild Wars 2 API key",
-    });
-    api.gameGw2AnswerKey.mockResolvedValue({
+    api.gameGw2SaveKey.mockResolvedValue({
       status: "Guild Wars 2: key saved, nothing read yet.",
       hasKey: true,
       accountLine: null,
@@ -245,10 +238,12 @@ describe("Gw2", () => {
       "ABCDEF01-2345-6789-ABCD-EF0123456789ABCDEF01-2345-6789-ABCD-EF0123456789";
     await userEvent.type(screen.getByLabelText("Guild Wars 2 API key"), key);
     await userEvent.click(screen.getByRole("button", { name: "Save key" }));
-    expect(api.gameGw2StartKey).toHaveBeenCalledWith(key);
-    expect(await screen.findByText(/Save the Guild Wars 2 API key\?/)).toBeVisible();
-    await userEvent.click(screen.getByRole("button", { name: "Save" }));
-    expect(api.gameGw2AnswerKey).toHaveBeenCalledWith("gw2-key-1", true);
+    expect(api.gameGw2SaveKey).toHaveBeenCalledWith(key);
+    expect(await screen.findByText("Key saved. Reading your account...")).toBeVisible();
+    expect(screen.getByText("Guild Wars 2: key saved, nothing read yet.")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Save" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Deny" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Remove key" })).toBeVisible();
   });
 });
 
@@ -348,8 +343,7 @@ describe("Destiny", () => {
     for (const k of [
       "gameDestiny",
       "gameDestinyRefresh",
-      "gameDestinyStartKey",
-      "gameDestinyAnswerKey",
+      "gameDestinySaveKey",
       "gameDestinySaveName",
       "gameDestinyRemove",
     ] as const) {
@@ -374,6 +368,31 @@ describe("Destiny", () => {
     expect(await screen.findByText(/add your own Bungie.net API key/)).toBeVisible();
     expect(screen.getByLabelText("Bungie.net API key")).toBeVisible();
     expect(screen.getByLabelText("Bungie Name")).toBeVisible();
+  });
+
+  it("Save key saves the Bungie.net key at once with no Save or Deny card", async () => {
+    const empty = {
+      status:
+        "Destiny 2: add your own Bungie.net API key and Bungie Name to read your public profile.",
+      hasKey: false,
+      hasName: false,
+      bungieName: null,
+      profileLine: null,
+      note: "",
+      howTo: "Register an application at bungie.net.",
+      keyHint: "From your Bungie.net application page.",
+      nameHint: "Your name with its code, like Guardian#1234.",
+    };
+    api.gameDestiny.mockResolvedValue(empty);
+    api.gameDestinySaveKey.mockResolvedValue({ ...empty, hasKey: true, note: "Key saved." });
+    render(<Destiny />);
+    const field = await screen.findByLabelText("Bungie.net API key");
+    await userEvent.type(field, "0123456789abcdef0123456789abcdef");
+    await userEvent.click(screen.getByRole("button", { name: "Save key" }));
+    expect(api.gameDestinySaveKey).toHaveBeenCalledWith("0123456789abcdef0123456789abcdef");
+    expect(await screen.findByText("Key saved.")).toBeVisible();
+    expect(screen.queryByLabelText("Bungie.net API key")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Deny" })).toBeNull();
   });
 });
 

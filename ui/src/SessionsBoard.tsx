@@ -9,7 +9,7 @@ import {
   type SessionsTile,
 } from "./api";
 import { openExternal } from "./external";
-import "./Code.css";
+import "./features/code/Code.css";
 
 export const SESSIONS_EMPTY =
   "No conversations match this board yet. Chats from the last 72 hours land here by rules and pins.";

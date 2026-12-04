@@ -4,8 +4,8 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use grokhub_agent::episode::JUDGE_SYSTEM;
-use grokhub_agent::{
+use nyx_agent::episode::JUDGE_SYSTEM;
+use nyx_agent::{
     CancelToken, ClientError, ContentPart, DesktopOps, FunctionCall, InputItem, ModelClient,
     PermMode, ResponsesRequest, StreamEvent, ToolOutput, TurnOutput,
 };
@@ -63,7 +63,7 @@ impl ModelClient for Model {
     ) -> Result<TurnOutput, ClientError> {
         if first_text(req) == *JUDGE_SYSTEM {
             JUDGED.lock().expect("judged").push(
-                serde_json::to_string(&grokhub_agent::responses_body(req)).unwrap_or_default(),
+                serde_json::to_string(&nyx_agent::responses_body(req)).unwrap_or_default(),
             );
             return Ok(TurnOutput {
                 text: "VERIFY_OK".into(),
@@ -160,7 +160,7 @@ fn config(label: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "grokhub-shell-episode-run-{label}-{}-{}",
         std::process::id(),
-        grokhub_core::now_ms()
+        nyx_core::now_ms()
     ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("config dir");
@@ -213,7 +213,7 @@ fn panel_of(cfg: &std::path::Path, open: &crate::episode::Open) -> crate::episod
 fn markers(cfg: &std::path::Path, id: &str) -> Vec<(String, String)> {
     spans(cfg, id)
         .into_iter()
-        .filter(|s| s.tool == grokhub_agent::episode::EPISODE_TOOL)
+        .filter(|s| s.tool == nyx_agent::episode::EPISODE_TOOL)
         .filter(|s| matches!(s.decision.as_str(), "begin" | "end"))
         .map(|s| (s.decision, s.result))
         .collect()
@@ -225,10 +225,10 @@ fn goal_steps(cfg: &std::path::Path, id: &str) -> Vec<(String, String, String)> 
         .into_iter()
         .filter(|s| matches!(s.decision.as_str(), "allow" | "park" | "approve" | "deny"))
         .filter(|s| {
-            use grokhub_agent::harness::{RECOVERY_TOOL, REPLY_TOOL, VERIFY_TOOL};
+            use nyx_agent::harness::{RECOVERY_TOOL, REPLY_TOOL, VERIFY_TOOL};
             !matches!(
                 s.tool.as_str(),
-                grokhub_agent::episode::EPISODE_TOOL | VERIFY_TOOL | REPLY_TOOL | RECOVERY_TOOL
+                nyx_agent::episode::EPISODE_TOOL | VERIFY_TOOL | REPLY_TOOL | RECOVERY_TOOL
             )
         })
         .map(|s| (s.tool, s.decision, s.goal_step))
@@ -237,7 +237,7 @@ fn goal_steps(cfg: &std::path::Path, id: &str) -> Vec<(String, String, String)> 
 
 /// The id of the chat's first episode, read from its spans.
 fn episode_id(cfg: &std::path::Path) -> String {
-    grokhub_agent::harness::read_spans(cfg, CHAT)
+    nyx_agent::harness::read_spans(cfg, CHAT)
         .expect("spans")
         .into_iter()
         .find(|s| !s.episode.is_empty())
@@ -246,7 +246,7 @@ fn episode_id(cfg: &std::path::Path) -> String {
 }
 
 fn park_files(cfg: &std::path::Path) -> Vec<String> {
-    let mut names: Vec<String> = std::fs::read_dir(grokhub_agent::harness::park_dir(cfg))
+    let mut names: Vec<String> = std::fs::read_dir(cfg.join("harness").join("park"))
         .map(|rd| {
             rd.flatten()
                 .map(|e| e.file_name().to_string_lossy().into_owned())
@@ -260,8 +260,8 @@ fn park_files(cfg: &std::path::Path) -> Vec<String> {
 /// The tests share the fixture's statics, so they run one at a time.
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
-fn spans(config: &std::path::Path, id: &str) -> Vec<grokhub_agent::harness::Span> {
-    grokhub_agent::harness::read_spans(config, CHAT)
+fn spans(config: &std::path::Path, id: &str) -> Vec<nyx_agent::harness::Span> {
+    nyx_agent::harness::read_spans(config, CHAT)
         .expect("spans")
         .into_iter()
         .filter(|s| s.episode == id)
@@ -294,7 +294,7 @@ fn an_episode_runs_observe_act_verify_for_two_steps_and_closes_verified() {
     );
     // The episode closed with the verified end; the panel reads two steps.
     assert!(session.episode().is_none());
-    let all = grokhub_agent::harness::read_spans(&cfg, CHAT).expect("spans");
+    let all = nyx_agent::harness::read_spans(&cfg, CHAT).expect("spans");
     let id = all
         .iter()
         .find(|s| !s.episode.is_empty())
@@ -333,13 +333,13 @@ fn a_send_step_waits_for_an_ok_in_always_and_a_deny_ends_it_with_nothing_sent() 
         Ok("episode_verified".to_string()),
         "the send rail refuses without parking a card"
     );
-    assert!(grokhub_agent::harness::pending_parks(&cfg).is_empty());
+    assert!(!cfg.join("harness").join("park").exists());
     assert!(
         !desk_calls().iter().any(|c| c == "click Send"),
         "nothing was sent by click Send: {:?}",
         desk_calls()
     );
-    let all = grokhub_agent::harness::read_spans(&cfg, CHAT).expect("spans");
+    let all = nyx_agent::harness::read_spans(&cfg, CHAT).expect("spans");
     let id = all
         .iter()
         .find(|s| !s.episode.is_empty())
@@ -398,7 +398,7 @@ fn halt_mid_episode_stops_before_the_next_step_and_closes_it() {
         .count();
     assert_eq!(clicks, 1, "{:?}", desk_calls());
     assert!(session.episode().is_none());
-    let last = grokhub_agent::harness::read_spans(&cfg, CHAT)
+    let last = nyx_agent::harness::read_spans(&cfg, CHAT)
         .expect("spans")
         .into_iter()
         .last()
@@ -445,25 +445,18 @@ fn pause_keeps_the_episode_open_and_stop_ends_it_leaving_an_old_card_alone() {
     // A card an older build left, then Stop with nothing running: it ends and
     // the card is neither taken back nor denied.
     let card = format!("epk-{}-9", open.id);
-    grokhub_agent::harness::post_park(
-        &cfg,
-        &grokhub_agent::harness::ParkRequest {
-            id: card.clone(),
-            path: "E".into(),
-            tool: "click".into(),
-            action: "Click Send".into(),
-            class: "send".into(),
-            ts_ms: 1,
-        },
+    let park = cfg.join("harness").join("park");
+    std::fs::create_dir_all(&park).expect("park dir");
+    std::fs::write(
+        park.join(format!("{card}.json")),
+        format!(
+            r#"{{"id":"{card}","path":"E","tool":"click","action":"Click Send","class":"send","ts_ms":1}}"#
+        ),
     )
     .expect("park");
     assert!(session.stop_episode());
     assert!(session.episode().is_none());
-    let left: Vec<String> = grokhub_agent::harness::pending_parks(&cfg)
-        .into_iter()
-        .map(|p| p.id)
-        .collect();
-    assert_eq!(left, vec![card]);
+    assert_eq!(park_files(&cfg), vec![format!("{card}.json")]);
     assert!(!spans(&cfg, &open.id)
         .iter()
         .any(|s| s.decision == "deny" && s.approval_class == "send"));
@@ -492,7 +485,7 @@ fn desktop_control_off_runs_a_plain_turn_with_no_episode() {
     assert_eq!(stop, Ok("end_turn".to_string()));
     assert!(session.episode().is_none());
     assert!(desk_calls().is_empty());
-    assert!(grokhub_agent::harness::read_spans(&cfg, CHAT)
+    assert!(nyx_agent::harness::read_spans(&cfg, CHAT)
         .expect("spans")
         .iter()
         .all(|s| s.episode.is_empty()));
@@ -562,7 +555,7 @@ fn a_hard_step_is_refused_with_no_card_and_the_goal_is_kept() {
         .collect();
     assert_eq!(
         refused,
-        vec![grokhub_agent::harness::BACKUP_RAIL.to_string()]
+        vec![nyx_agent::harness::BACKUP_RAIL.to_string()]
     );
     assert_eq!(
         markers(&cfg, &id),
@@ -599,7 +592,7 @@ fn after_a_refused_step_the_next_message_is_its_own_goal() {
         Box::new(|_| {}),
     );
     assert_eq!(second, Ok("episode_verified".to_string()));
-    let steps: Vec<(String, String)> = grokhub_agent::harness::read_spans(&cfg, CHAT)
+    let steps: Vec<(String, String)> = nyx_agent::harness::read_spans(&cfg, CHAT)
         .expect("spans")
         .into_iter()
         .filter(|s| s.tool == "click" && matches!(s.decision.as_str(), "allow" | "deny"))
@@ -695,7 +688,7 @@ fn a_session_armed_after_halt_refuses_its_hard_step_with_no_card() {
         refused,
         vec![(
             "click".to_string(),
-            grokhub_agent::harness::BACKUP_RAIL.to_string()
+            nyx_agent::harness::BACKUP_RAIL.to_string()
         )]
     );
 }
@@ -807,7 +800,7 @@ fn a_hinted_delete_click_is_refused_with_no_card_and_no_waiting_line() {
         vec![(
             "click".to_string(),
             "delete".to_string(),
-            grokhub_agent::harness::BACKUP_RAIL.to_string()
+            nyx_agent::harness::BACKUP_RAIL.to_string()
         )]
     );
     assert!(
@@ -859,20 +852,29 @@ fn the_switch_going_off_ends_an_idle_session_and_disarms_an_armed_chat() {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     reset();
     let cfg = config("switch-off-idle");
-    let session = Session::spawn_with(CHAT, cfg.clone(), fixture);
+    let session = Arc::new(Session::spawn_with(CHAT, cfg.clone(), fixture));
     session.arm_episode(true);
     assert!(!session.desktop_off(), "armed, but nothing was open");
     assert!(!session.episode_armed());
     session.arm_episode(true);
-    let model = Model::new(vec![Act::Delete, Act::Done]);
+    let pauser = Arc::clone(&session);
+    let model = Arc::new(Model {
+        script: vec![Act::Click, Act::Click, Act::Done],
+        calls: AtomicUsize::new(0),
+        on_call: Box::new(move |n| {
+            if n == 1 {
+                assert!(pauser.pause_episode());
+            }
+        }),
+    });
     let first = session.prompt(
         GOAL,
         Vec::new(),
         route(model, PermMode::Always),
         Box::new(|_| {}),
     );
-    assert_eq!(first, Ok("end_turn".to_string()));
-    let open = session.episode().expect("it waits on the card");
+    assert_eq!(first, Ok("cancelled".to_string()));
+    let open = session.episode().expect("a paused episode stays open");
     assert!(session.desktop_off());
     assert!(session.episode().is_none());
     assert!(!session.episode_armed());
@@ -910,16 +912,28 @@ fn a_chat_on_a_desktop_turn_or_session_says_so() {
     let plain = session.prompt("hello again", Vec::new(), off, Box::new(|_| {}));
     assert_eq!(plain, Ok("end_turn".to_string()));
     assert_eq!(*during.lock().expect("saw"), vec![true, false]);
-    // Armed, and then open on a card: on the desktop between messages too.
+    // Armed, and then paused mid-session: on the desktop between messages too.
     session.arm_episode(true);
     assert!(session.on_desktop());
+    let pauser = Arc::clone(&session);
     let waits = session.prompt(
         GOAL,
         Vec::new(),
-        route(Model::new(vec![Act::Delete, Act::Done]), PermMode::Always),
+        route(
+            Arc::new(Model {
+                script: vec![Act::Click, Act::Click, Act::Done],
+                calls: AtomicUsize::new(0),
+                on_call: Box::new(move |n| {
+                    if n == 1 {
+                        assert!(pauser.pause_episode());
+                    }
+                }),
+            }),
+            PermMode::Always,
+        ),
         Box::new(|_| {}),
     );
-    assert_eq!(waits, Ok("end_turn".to_string()));
+    assert_eq!(waits, Ok("cancelled".to_string()));
     assert!(session.episode().is_some());
     assert!(session.on_desktop());
     assert!(session.stop_episode());
@@ -1026,7 +1040,7 @@ fn a_stop_from_the_composer_after_a_pause_ends_the_session() {
             Box::new(|_| {}),
         );
         assert_eq!(stop, Ok("cancelled".to_string()), "{label}");
-        let all = grokhub_agent::harness::read_spans(&cfg, CHAT).expect("spans");
+        let all = nyx_agent::harness::read_spans(&cfg, CHAT).expect("spans");
         let end = all.last().expect("a span");
         assert_eq!(
             (

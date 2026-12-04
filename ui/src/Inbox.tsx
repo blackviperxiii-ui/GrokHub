@@ -56,7 +56,6 @@ export function Inbox({ onOpenChat }: { onOpenChat: (chatId: string) => void }) 
   }
 
   function chatLabel(row: Decision): string {
-    if (row.kind === "park") return "Desktop session";
     return titles[row.chatId] || "Chat";
   }
 

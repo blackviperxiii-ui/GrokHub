@@ -8,7 +8,7 @@
 //!   (`weekly_review::claim_week`) before it starts, so a cabin opened later
 //!   sees the night as done.
 //!
-//! The pass itself is `grokhub_agent::harness::weekly_review`: revert and
+//! The pass itself is `nyx_agent::harness::weekly_review`: revert and
 //! draft cards first, then one routed model call for skill patches, chat
 //! notes, code ideas and a Brain tweak, at most five cards in all. Quiet mode
 //! (`selfImproveQuiet` in `app.json`) logs instead of posting. Cards land in
@@ -17,12 +17,12 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use grokhub_agent::harness::weekly_review::{self as wr, Budget, ProposalCard, TweakDone};
-use grokhub_agent::harness::{self as hx, WeeklyPass};
-use grokhub_agent::ModelClient;
-use grokhub_core::scheduler_lease::{read_lease, shell_may_fire};
-use grokhub_core::self_review as sr;
-use grokhub_core::UpdateCard;
+use nyx_agent::harness::weekly_review::{self as wr, Budget, ProposalCard, TweakDone};
+use nyx_agent::harness::{self as hx, WeeklyPass};
+use nyx_agent::ModelClient;
+use nyx_core::scheduler_lease::{read_lease, shell_may_fire};
+use nyx_core::self_review as sr;
+use nyx_core::UpdateCard;
 
 /// How often the thread looks.
 const TICK: Duration = Duration::from_secs(5 * 60);
@@ -44,7 +44,7 @@ pub enum Look {
 
 /// The cabin's dream hour from `app.json` (`dreamHour`, 0–23).
 pub fn dream_hour(config_dir: &Path) -> u32 {
-    grokhub_core::app_json::read(config_dir)
+    nyx_core::app_json::read(config_dir)
         .ok()
         .and_then(|m| m.get("dreamHour").and_then(|v| v.as_u64()))
         .map(|h| h.min(23) as u32)
@@ -53,7 +53,7 @@ pub fn dream_hour(config_dir: &Path) -> u32 {
 
 /// The model the cabin uses for the weekly call.
 fn weekly_model() -> String {
-    grokhub_core::model_for_mode("balanced").to_string()
+    nyx_core::model_for_mode("balanced").to_string()
 }
 
 /// Start the thread. `client` is asked for a model client only when the
@@ -66,7 +66,7 @@ where
         .name("self-review".into())
         .spawn(move || loop {
             std::thread::sleep(TICK);
-            let now = grokhub_core::now_ms();
+            let now = nyx_core::now_ms();
             let offset = crate::scheduler::utc_offset()
                 .or_else(|| crate::pulse_feed::state(&config_dir).utc_offset_min);
             let _ = look(
@@ -83,7 +83,7 @@ where
                         stats,
                         brain,
                         now,
-                        &grokhub_agent::CancelToken::new(),
+                        &nyx_agent::CancelToken::new(),
                     )
                     .map_err(|e| format!("{e:?}"))
                 },
@@ -119,7 +119,7 @@ pub fn look(
     if !wr::claim_week(config_dir, &today, &clock, dream_hour(config_dir)) {
         return Look::NotDue;
     }
-    let quiet = grokhub_core::app_json::bool_or(config_dir, crate::self_improve::QUIET_KEY, false);
+    let quiet = nyx_core::app_json::bool_or(config_dir, crate::self_improve::QUIET_KEY, false);
     let posted = run_pass(config_dir, now, &today, quiet, call, store);
     Look::Ran { posted }
 }
@@ -133,7 +133,7 @@ pub fn run_pass(
     call: &Call<'_>,
     store: &Store<'_>,
 ) -> usize {
-    let outcomes = grokhub_core::outcome::read_outcomes(config_dir);
+    let outcomes = nyx_core::outcome::read_outcomes(config_dir);
     let skills = wr::cabin_skills(&config_dir.join("skills"));
     let mut budget = Budget::new(quiet, today);
     let mut posted = post_all(
@@ -147,7 +147,7 @@ pub fn run_pass(
     let stats = sr::skill_stats(&outcomes, now, sr::WEEK_MS);
     let brain = hx::brain_ask(
         config_dir,
-        &grokhub_core::run_metrics::read_runs(config_dir),
+        &nyx_core::run_metrics::read_runs(config_dir),
         now,
     );
     if !wr::wants_model(&budget, &stats, brain.is_some()) {
@@ -199,7 +199,7 @@ fn post_all(
     store(&mut |feed: &mut Vec<UpdateCard>| {
         let mut n = 0;
         for note in notes.take().unwrap_or_default() {
-            n += usize::from(grokhub_core::post_update(feed, note));
+            n += usize::from(nyx_core::post_update(feed, note));
         }
         for card in cards.take().unwrap_or_default() {
             n += usize::from(wr::post_card(config_dir, feed, budget, card, now));
@@ -215,7 +215,7 @@ pub(crate) fn local_day(now: u64, offset_min: i32) -> String {
     let local = (now as i64)
         .saturating_add(i64::from(offset_min) * 60_000)
         .max(0);
-    grokhub_core::model_registry::quota::utc_day_key(local as u64)
+    nyx_core::model_registry::quota::utc_day_key(local as u64)
 }
 
 #[cfg(test)]

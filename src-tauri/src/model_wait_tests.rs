@@ -25,11 +25,11 @@ fn fresh(name: &str) -> (std::sync::MutexGuard<'static, ()>, Scratch) {
     (guard, Scratch(dir))
 }
 
-fn wait_cards(dir: &Path) -> Vec<grokhub_core::UpdateCard> {
+fn wait_cards(dir: &Path) -> Vec<nyx_core::UpdateCard> {
     crate::pulse::cards(dir)
         .unwrap()
         .into_iter()
-        .filter(grokhub_core::is_model_wait_card)
+        .filter(nyx_core::is_model_wait_card)
         .collect()
 }
 
@@ -80,7 +80,7 @@ fn a_no_route_turn_waits_on_a_named_card_and_resumes_once_when_a_model_answers()
 #[test]
 fn an_offline_turn_with_no_local_model_resumes_with_the_reconnect_note() {
     let (_g, dir) = fresh("offline");
-    let why = grokhub_agent::route::local::offline_pause_text("runtime missing");
+    let why = nyx_agent::route::local::offline_pause_text("runtime missing");
     assert!(turn_failed(
         &dir.0,
         "chat-9",
@@ -98,7 +98,7 @@ fn an_offline_turn_with_no_local_model_resumes_with_the_reconnect_note() {
 #[test]
 fn a_budget_pause_or_other_failure_is_not_a_wait() {
     let (_g, dir) = fresh("not-a-wait");
-    let budget = *grokhub_agent::route::budget::BUDGET_PAUSE_MSG;
+    let budget = *nyx_agent::route::budget::BUDGET_PAUSE_MSG;
     assert!(!turn_failed(&dir.0, "chat-1", "hi", budget, NOW));
     assert!(!turn_failed(
         &dir.0,

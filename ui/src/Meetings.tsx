@@ -13,6 +13,9 @@ import { PageHead, StatusLine, useNote } from "./ui";
 
 export const MEETINGS_EMPTY =
   "No past meetings yet. Allow Join and Record, start a meeting, follow notes, and use Talk.";
+export const MEETINGS_EMPTY_READY = "No past meetings yet. Start one above and it will show up here.";
+export const JOIN_NEEDED = "Allow Join above to start a meeting.";
+export const RECORD_NEEDED = "Allow Record above to save notes, Talk and speech lines.";
 
 export const JOIN_HINT =
   `Off until you allow it. Lets you start a meeting session in ${PRODUCT_NAME}. Nothing joins Meet, Zoom, or Teams for you.`;
@@ -42,6 +45,17 @@ function kindLabel(kind: string): string {
   }
 }
 
+function when(ms: number): string {
+  return new Date(ms).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+}
+
+/** "Dec 1, 2026, 12:00 PM · 45 min"; a meeting with no end time shows only the start. */
+export function meetingWhen(startedMs: number, endedMs: number | null): string {
+  if (endedMs == null || endedMs < startedMs) return when(startedMs);
+  const mins = Math.round((endedMs - startedMs) / 60000);
+  return `${when(startedMs)} · ${mins < 1 ? "under a minute" : `${mins} min`}`;
+}
+
 function LineList({ lines }: { lines: MeetingRow["transcript"] }) {
   if (lines.length === 0) return <p className="empty">No transcript lines yet.</p>;
   return (
@@ -59,6 +73,7 @@ function LineList({ lines }: { lines: MeetingRow["transcript"] }) {
 }
 
 function ActionItemList({ items }: { items: NonNullable<MeetingRow["actionItems"]> }) {
+  const [copy, setCopy] = useState<"idle" | "copied" | "failed">("idle");
   if (items.length === 0) {
     return <p className="empty">No action items.</p>;
   }
@@ -83,11 +98,24 @@ function ActionItemList({ items }: { items: NonNullable<MeetingRow["actionItems"
       <button
         type="button"
         onClick={() => {
-          void navigator.clipboard?.writeText(copyText).catch(() => {});
+          const write = navigator.clipboard?.writeText(copyText);
+          if (!write) {
+            setCopy("failed");
+            return;
+          }
+          write.then(
+            () => setCopy("copied"),
+            () => setCopy("failed"),
+          );
         }}
       >
         Copy action items
       </button>
+      {copy !== "idle" && (
+        <span className="hint" role="status">
+          {copy === "copied" ? " Copied." : " Could not copy."}
+        </span>
+      )}
     </div>
   );
 }
@@ -122,6 +150,8 @@ export function Meetings() {
   const [query, setQuery] = useState("");
   const { note, ok, fail } = useNote();
   const [busy, setBusy] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  const searched = page?.query ?? "";
 
   useEffect(() => {
     let live = true;
@@ -131,6 +161,7 @@ export function Meetings() {
         setPage(got);
         setNotes(got.live?.liveNotes ?? "");
         setQuery(got.query);
+        ok(null);
       },
       (err) => {
         if (live) fail(err);
@@ -139,21 +170,19 @@ export function Meetings() {
     return () => {
       live = false;
     };
-  }, [fail]);
+  }, [fail, ok, attempt]);
 
-  async function run(work: () => Promise<MeetingsPage>, done?: string) {
+  async function run(work: () => Promise<MeetingsPage>, done?: string): Promise<MeetingsPage | null> {
     setBusy(true);
     try {
       const got = await work();
       setPage(got);
-      setNotes(got.live?.liveNotes ?? notes);
-      setQuery(got.query || query);
       ok(done ?? null);
-      return true;
+      return got;
     } catch (err) {
       fail(err);
-      await getMeetings(query).then(setPage, () => {});
-      return false;
+      await getMeetings(searched).then(setPage, () => {});
+      return null;
     } finally {
       setBusy(false);
     }
@@ -161,13 +190,13 @@ export function Meetings() {
 
   async function allowJoin(e: MouseEvent, on: boolean) {
     if (!pointer(e) || busy) return;
-    await run(() => meetingsAct({ kind: "setJoin", on }, query), on ? "Join allowed." : "Join revoked.");
+    await run(() => meetingsAct({ kind: "setJoin", on }, searched), on ? "Join allowed." : "Join revoked.");
   }
 
   async function allowRecord(e: MouseEvent, on: boolean) {
     if (!pointer(e) || busy) return;
     await run(
-      () => meetingsAct({ kind: "setRecord", on }, query),
+      () => meetingsAct({ kind: "setRecord", on }, searched),
       on ? "Record allowed." : "Record revoked.",
     );
   }
@@ -175,7 +204,7 @@ export function Meetings() {
   async function setRedactPii(on: boolean) {
     if (busy) return;
     await run(
-      () => meetingsAct({ kind: "setRedactPii", on }, query),
+      () => meetingsAct({ kind: "setRedactPii", on }, searched),
       on ? "PII redaction on." : "PII redaction off.",
     );
   }
@@ -183,7 +212,7 @@ export function Meetings() {
   async function start(event: FormEvent) {
     event.preventDefault();
     if (busy) return;
-    if (await run(() => meetingsAct({ kind: "start", title }, query), "Meeting live.")) {
+    if (await run(() => meetingsAct({ kind: "start", title }, searched), "Meeting live.")) {
       setTitle("");
       setNotes("");
     }
@@ -192,13 +221,14 @@ export function Meetings() {
   async function saveNotes(event: FormEvent) {
     event.preventDefault();
     if (busy) return;
-    await run(() => meetingsAct({ kind: "followNotes", notes }, query), "Notes updated.");
+    const got = await run(() => meetingsAct({ kind: "followNotes", notes }, searched), "Notes updated.");
+    if (got) setNotes(got.live?.liveNotes ?? notes);
   }
 
   async function sendTalk(event: FormEvent) {
     event.preventDefault();
     if (!talk.trim() || busy) return;
-    if (await run(() => meetingsAct({ kind: "talk", text: talk }, query), "Talk saved.")) {
+    if (await run(() => meetingsAct({ kind: "talk", text: talk }, searched), "Talk saved.")) {
       setTalk("");
     }
   }
@@ -208,7 +238,7 @@ export function Meetings() {
     if (!speechText.trim() || busy) return;
     if (
       await run(
-        () => meetingsAct({ kind: "speech", speaker: speechWho, text: speechText }, query),
+        () => meetingsAct({ kind: "speech", speaker: speechWho, text: speechText }, searched),
         "Speech saved.",
       )
     ) {
@@ -217,8 +247,13 @@ export function Meetings() {
   }
 
   async function endMeeting() {
-    if (busy) return;
-    await run(() => meetingsAct({ kind: "end" }, query), "Meeting ended.");
+    if (busy || !page?.live) return;
+    const unsaved = page.consent.record && notes.trim() !== page.live.liveNotes.trim();
+    const got = await run(async () => {
+      if (unsaved) await meetingsAct({ kind: "followNotes", notes }, searched);
+      return meetingsAct({ kind: "end" }, searched);
+    }, "Meeting ended.");
+    if (got) setNotes("");
   }
 
   async function search(event: FormEvent) {
@@ -227,6 +262,15 @@ export function Meetings() {
     await run(() => meetingsAct({ kind: "search", query }, query));
   }
 
+  function editQuery(value: string) {
+    setQuery(value);
+    if (!value.trim()) {
+      setPage((p) => (p && (p.hits.length > 0 || p.query) ? { ...p, hits: [], query: "" } : p));
+    }
+  }
+
+  const loaded = page !== null;
+
   return (
     <PageShell className="meetings journal" aria-label="Meetings">
       <PageHead title="Meetings">
@@ -234,8 +278,8 @@ export function Meetings() {
       </PageHead>
 
       <div className="rows" role="group" aria-label="Privacy and consent">
-        <div className="consent-row" style={{ display: "flex", gap: 12, alignItems: "center" }}>
-          <div style={{ flex: 1 }}>
+        <div className="consent-row" style={{ display: "flex", gap: 12, alignItems: "center", flexWrap: "wrap" }}>
+          <div style={{ flex: "1 1 220px" }}>
             <strong>Join</strong>
             <p className="hint" style={{ margin: 0 }}>
               {JOIN_HINT}
@@ -246,13 +290,13 @@ export function Meetings() {
               Revoke
             </button>
           ) : (
-            <button type="button" disabled={busy} onClick={(e) => void allowJoin(e, true)}>
+            <button type="button" disabled={busy || !loaded} onClick={(e) => void allowJoin(e, true)}>
               Allow
             </button>
           )}
         </div>
-        <div className="consent-row" style={{ display: "flex", gap: 12, alignItems: "center" }}>
-          <div style={{ flex: 1 }}>
+        <div className="consent-row" style={{ display: "flex", gap: 12, alignItems: "center", flexWrap: "wrap" }}>
+          <div style={{ flex: "1 1 220px" }}>
             <strong>Record</strong>
             <p className="hint" style={{ margin: 0 }}>
               {RECORD_HINT}
@@ -263,7 +307,7 @@ export function Meetings() {
               Revoke
             </button>
           ) : (
-            <button type="button" disabled={busy} onClick={(e) => void allowRecord(e, true)}>
+            <button type="button" disabled={busy || !loaded} onClick={(e) => void allowRecord(e, true)}>
               Allow
             </button>
           )}
@@ -283,6 +327,11 @@ export function Meetings() {
       </div>
 
       <StatusLine note={note} />
+      {page === null && note?.error && (
+        <button type="button" onClick={() => setAttempt((n) => n + 1)}>
+          Try again
+        </button>
+      )}
 
       {!page?.live && (
         <form className="journal-add" onSubmit={(e) => void start(e)}>
@@ -297,6 +346,7 @@ export function Meetings() {
           <button type="submit" disabled={busy || !page?.consent.join}>
             Start meeting
           </button>
+          {page && !page.consent.join && <p className="hint">{JOIN_NEEDED}</p>}
         </form>
       )}
 
@@ -305,9 +355,10 @@ export function Meetings() {
           <h3>
             Live · {page.live.title}
           </h3>
+          {!page.consent.record && <p className="hint">{RECORD_NEEDED}</p>}
           <form className="journal-add" onSubmit={(e) => void saveNotes(e)}>
             <label>
-              Live notes (follow)
+              Live notes
               <textarea
                 value={notes}
                 rows={4}
@@ -316,7 +367,7 @@ export function Meetings() {
               />
             </label>
             <button type="submit" disabled={busy || !page.consent.record}>
-              Update notes
+              Save notes
             </button>
           </form>
           <form className="journal-add" onSubmit={(e) => void sendTalk(e)}>
@@ -366,21 +417,21 @@ export function Meetings() {
           <input
             value={query}
             placeholder="Find a decision, name, or phrase"
-            onChange={(e) => setQuery(e.target.value)}
+            onChange={(e) => editQuery(e.target.value)}
           />
         </label>
         <button type="submit" disabled={busy || !query.trim()}>
           Search
         </button>
       </form>
-      {page && query.trim() && page.hits.length === 0 && (
-        <p className="empty">No matches.</p>
+      {page && searched.trim() && page.hits.length === 0 && (
+        <p className="empty">No matches for “{searched.trim()}”.</p>
       )}
       {page && <HitList hits={page.hits} />}
 
       {page === null && !note && <p className="empty">Loading meetings…</p>}
       {page && !page.live && page.past.length === 0 && page.hits.length === 0 && (
-        <p className="empty">{MEETINGS_EMPTY}</p>
+        <p className="empty">{page.consent.join && page.consent.record ? MEETINGS_EMPTY_READY : MEETINGS_EMPTY}</p>
       )}
       {page && page.past.length > 0 && (
         <div aria-label="Past meetings">
@@ -388,6 +439,7 @@ export function Meetings() {
           {page.past.map((m) => (
             <article key={m.id}>
               <h4>{m.title}</h4>
+              <p className="hint">{meetingWhen(m.startedMs, m.endedMs)}</p>
               <LineList lines={m.transcript} />
               <ActionItemList items={m.actionItems ?? []} />
             </article>

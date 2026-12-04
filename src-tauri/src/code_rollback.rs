@@ -2,7 +2,7 @@
 //! revert would run, and run it (always confirmed) through the push guard.
 
 use crate::{current, off_main, workspace, ShellState};
-use grokhub_code::rollback;
+use nyx_code::rollback;
 use tauri::State;
 
 /// Code tab: the newest commits on the checked-out branch.

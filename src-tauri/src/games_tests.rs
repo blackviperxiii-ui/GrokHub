@@ -6,7 +6,7 @@ fn temp(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "grokhub-games-{name}-{}-{}",
         std::process::id(),
-        grokhub_core::now_ms()
+        nyx_core::now_ms()
     ));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("temp");
@@ -42,7 +42,7 @@ fn wow_view_lists_flavors_and_empty_saved() {
         view.flavors[0].addon_line,
         format!(
             "{} addon not installed",
-            grokhub_core::brand::product_name()
+            nyx_core::brand::product_name()
         )
     );
     assert_eq!(view.flavors[0].action.as_deref(), Some("Install addon"));
@@ -84,7 +84,7 @@ fn wow_install_and_remove_addon_updates_the_row() {
     let mid = wow_view_from(&games, true, None, SystemTime::UNIX_EPOCH);
     assert!(mid.flavors[0]
         .addon_line
-        .starts_with(&format!("{} addon ", grokhub_core::brand::product_name())));
+        .starts_with(&format!("{} addon ", nyx_core::brand::product_name())));
     assert_eq!(mid.flavors[0].action.as_deref(), Some("Remove addon"));
 
     wow_addon::remove(&WowFlavor::Retail.dir(&install)).expect("remove");
@@ -93,7 +93,7 @@ fn wow_install_and_remove_addon_updates_the_row() {
         after.flavors[0].addon_line,
         format!(
             "{} addon not installed",
-            grokhub_core::brand::product_name()
+            nyx_core::brand::product_name()
         )
     );
     let _ = fs::remove_dir_all(&root);
@@ -133,25 +133,26 @@ fn gw2_status_and_offline_row() {
 }
 
 #[test]
-fn gw2_credentials_card_save_and_deny() {
+fn gw2_key_saves_at_once_with_no_card() {
     let dir = temp("gw2-card");
-    let _pin = grokhub_agent::perm::ConfigGuard::set(dir.clone());
+    let _pin = nyx_agent::perm::ConfigGuard::set(dir.clone());
     *TEST_GW2_KEY.lock().unwrap() = None;
 
-    let bad = gw2_start_key(&dir, "hunter2".into());
-    assert!(bad.unwrap_err().contains("doesn't look like"));
+    let bad = gw2_save_key(&dir, "hunter2", 0);
+    assert_eq!(
+        bad.unwrap_err(),
+        "That doesn't look like a Guild Wars 2 API key."
+    );
+    let empty = gw2_save_key(&dir, "   ", 0);
+    assert_eq!(empty.unwrap_err(), "Type the Guild Wars 2 API key first.");
+    assert!(TEST_GW2_KEY.lock().unwrap().is_none());
+    assert!(!dir.join("harness").join("park").exists());
 
     let key = "ABCDEF01-2345-6789-ABCD-EF0123456789ABCDEF01-2345-6789-ABCD-EF0123456789";
-    let card = gw2_start_key(&dir, key.into()).expect("card");
-    assert_eq!(card.action, "Save the Guild Wars 2 API key");
-    let denied = gw2_answer_key(&dir, &card.id, false, 0).expect("deny");
-    assert!(denied.note.contains("denied") || denied.note.contains("Nothing saved"));
-    assert!(!denied.has_key);
-
-    let card = gw2_start_key(&dir, key.into()).expect("card2");
-    let saved = gw2_answer_key(&dir, &card.id, true, 0).expect("save");
+    let saved = gw2_save_key(&dir, &format!("  {key}  "), 0).expect("save");
     assert!(saved.has_key);
-    assert!(TEST_GW2_KEY.lock().unwrap().is_some());
+    assert_eq!(TEST_GW2_KEY.lock().unwrap().as_deref(), Some(key));
+    assert!(!dir.join("harness").join("park").exists());
 
     let removed = gw2_remove_key(&dir, 0).expect("remove");
     assert!(!removed.has_key);
@@ -244,7 +245,7 @@ fn destiny_status_key_name_and_offline_row() {
     assert!(empty.status.contains("your own Bungie.net API key"));
     assert!(!empty.has_key);
     assert!(!empty.has_name);
-    assert!(empty.how_to.contains(grokhub_core::brand::product_name()));
+    assert!(empty.how_to.contains(nyx_core::brand::product_name()));
 
     *TEST_D2_KEY.lock().unwrap() = Some("0123456789abcdef0123456789abcdef".into());
     destiny_store_name(&dir, Some("Tester#0042")).expect("name");
@@ -277,25 +278,25 @@ fn destiny_status_key_name_and_offline_row() {
 }
 
 #[test]
-fn destiny_credentials_card_and_name() {
+fn destiny_key_saves_at_once_with_no_card_and_name() {
     let dir = temp("d2-card");
-    let _pin = grokhub_agent::perm::ConfigGuard::set(dir.clone());
+    let _pin = nyx_agent::perm::ConfigGuard::set(dir.clone());
     *TEST_D2_KEY.lock().unwrap() = None;
 
-    let bad = destiny_start_key(&dir, "hunter2".into());
-    assert!(bad.unwrap_err().contains("doesn't look like"));
+    let bad = destiny_save_key(&dir, "hunter2", 0);
+    assert_eq!(
+        bad.unwrap_err(),
+        "That doesn't look like a Bungie.net API key: it's 32 letters and numbers on your application page."
+    );
+    assert!(TEST_D2_KEY.lock().unwrap().is_none());
+    assert!(!dir.join("harness").join("park").exists());
 
     let key = "0123456789abcdef0123456789abcdef";
-    let card = destiny_start_key(&dir, key.into()).expect("card");
-    assert_eq!(card.action, "Save the Bungie.net API key");
-    let denied = destiny_answer_key(&dir, &card.id, false, 0).expect("deny");
-    assert!(denied.note.contains("denied") || denied.note.contains("Nothing saved"));
-    assert!(!denied.has_key);
-
-    let card = destiny_start_key(&dir, key.into()).expect("card2");
-    let saved = destiny_answer_key(&dir, &card.id, true, 0).expect("save");
+    let saved = destiny_save_key(&dir, key, 0).expect("save");
     assert!(saved.has_key);
-    assert!(TEST_D2_KEY.lock().unwrap().is_some());
+    assert_eq!(saved.note, "Key saved.");
+    assert_eq!(TEST_D2_KEY.lock().unwrap().as_deref(), Some(key));
+    assert!(!dir.join("harness").join("park").exists());
 
     let named = destiny_save_name(&dir, "Tester#42", 0);
     assert!(named.unwrap_err().contains("four-digit"));
@@ -399,5 +400,5 @@ fn rocket_league_how_to_when_port_closed() {
     assert!(view.how_to);
     assert_eq!(view.ini_line, "PacketSendRate=30");
     assert!(view.status.contains("PacketSendRate=30"));
-    assert!(view.status.contains(grokhub_core::brand::product_name()));
+    assert!(view.status.contains(nyx_core::brand::product_name()));
 }

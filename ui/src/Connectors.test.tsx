@@ -12,11 +12,11 @@ const api = vi.hoisted(() => ({
   setConnectorEnabled: vi.fn<(name: string, on: boolean) => Promise<ConnectorsChanged>>(),
   setConnectorToolEnabled: vi.fn<(name: string, tool: string, on: boolean) => Promise<ConnectorsChanged>>(),
   signInConnector: vi.fn<(name: string) => Promise<ConnectorsChanged>>(),
+  connectGithubToken: vi.fn<(name: string, token: string) => Promise<ConnectorsChanged>>(),
   connectorCatalog: vi.fn(),
   addCatalogConnector: vi.fn(),
   addConnectorConfig: vi.fn(),
   saveConnectorKey: vi.fn(),
-  answerConnectorKey: vi.fn(),
   getHooks: vi.fn<() => Promise<HooksPage>>(),
   setHooksTrust: vi.fn<(trusted: boolean) => Promise<HooksPage>>(),
   getGithub: vi.fn<() => Promise<GithubView>>(),
@@ -26,7 +26,14 @@ const api = vi.hoisted(() => ({
 
 vi.mock("./api", () => api);
 
+const ext = vi.hoisted(() => ({ openExternal: vi.fn<(url: string) => Promise<void>>() }));
+vi.mock("./external", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./external")>()),
+  ...ext,
+}));
+
 import { Connectors, PAGE_TITLE } from "./Connectors";
+import { GITHUB_TOKEN_URL } from "./features/connectors/GithubTokenSignIn";
 
 function row(over: Partial<ConnectorRow>): ConnectorRow {
   return {
@@ -37,6 +44,8 @@ function row(over: Partial<ConnectorRow>): ConnectorRow {
     detail: "node fake-mcp.mjs",
     account: "",
     needsSignIn: false,
+    tokenSignIn: false,
+    browserSignIn: true,
     keyHint: null,
     canDisconnect: true,
     enabled: true,
@@ -48,6 +57,8 @@ function row(over: Partial<ConnectorRow>): ConnectorRow {
 describe("Connectors", () => {
   beforeEach(() => {
     for (const fn of Object.values(api)) fn.mockReset();
+    ext.openExternal.mockReset();
+    ext.openExternal.mockResolvedValue(undefined);
     api.getHooks.mockResolvedValue({ folder: "/home/user/my-app", trusted: false, projectHooks: 0, rows: [], status: "" });
     api.getGithub.mockResolvedValue({ tokenSet: false, status: "" });
   });
@@ -78,6 +89,14 @@ describe("Connectors", () => {
     const tools = within(box).getByRole("list", { name: "box tools" });
     expect(within(tools).getByRole("switch", { name: "box search on" })).toBeChecked();
     expect(within(tools).getByRole("switch", { name: "box create on" })).not.toBeChecked();
+  });
+
+  it("lists a server whose payload has no tool rows", async () => {
+    api.listConnectors.mockResolvedValue([row({ toolRows: undefined } as unknown as Partial<ConnectorRow>)]);
+    render(<Connectors />);
+    const box = await screen.findByRole("listitem", { name: "box" });
+    expect(box).toHaveTextContent("node fake-mcp.mjs");
+    expect(within(box).queryByRole("list", { name: "box tools" })).toBeNull();
   });
 
   it("turns one tool off for chat", async () => {
@@ -160,11 +179,10 @@ describe("Connectors", () => {
     expect(screen.getByRole("listitem", { name: "linear" })).toBeInTheDocument();
   });
 
-  it("gives a token server a token box and its card instead of a dead Sign in", async () => {
+  it("gives a token server a token box that saves at once instead of a dead Sign in", async () => {
     const hint = "Create a fine-grained personal access token.";
     api.listConnectors.mockResolvedValue([row({ name: "exa", detail: "https://mcp.example.com/exa", keyHint: hint })]);
-    api.saveConnectorKey.mockResolvedValue({ id: "mcp-key-exa-1", name: "exa", action: "Save its API key (exa)" });
-    api.answerConnectorKey.mockResolvedValue({
+    api.saveConnectorKey.mockResolvedValue({
       status: "Saved exa's key",
       rows: [row({ name: "exa", detail: "https://mcp.example.com/exa" })],
     });
@@ -182,10 +200,8 @@ describe("Connectors", () => {
     await userEvent.type(field, "fake_token_for_tests");
     await userEvent.click(save);
     expect(api.saveConnectorKey).toHaveBeenCalledWith("exa", "fake_token_for_tests");
-    const card = await within(exa).findByRole("group", { name: "Save the exa key?" });
-    expect(api.answerConnectorKey).not.toHaveBeenCalled();
-    await userEvent.click(within(card).getByRole("button", { name: "Save" }));
-    expect(api.answerConnectorKey).toHaveBeenCalledWith("mcp-key-exa-1", true);
+    expect(api.saveConnectorKey).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("group", { name: "Save the exa key?" })).not.toBeInTheDocument();
     expect(await screen.findByRole("status")).toHaveTextContent("Saved exa's key");
     const saved = screen.getByRole("listitem", { name: "exa" });
     expect(saved).not.toHaveTextContent("Needs a token.");
@@ -208,6 +224,97 @@ describe("Connectors", () => {
     expect(api.signInConnector).toHaveBeenCalledTimes(1);
     expect(api.signInConnector).toHaveBeenCalledWith("github");
     expect(await screen.findByRole("status")).toHaveTextContent("Signed in to github");
+  });
+
+  const GITHUB_MCP = "http https://api.githubcopilot.com/mcp/";
+
+  function githubRow(over: Partial<ConnectorRow>): ConnectorRow {
+    return row({
+      name: "github",
+      detail: GITHUB_MCP,
+      status: "error",
+      error: "GitHub needs a token: paste one on its row under MCPs & Connectors",
+      needsSignIn: true,
+      tokenSignIn: true,
+      browserSignIn: false,
+      ...over,
+    });
+  }
+
+  it("gives the GitHub row a token path instead of a Sign in that can only fail", async () => {
+    api.listConnectors.mockResolvedValue([githubRow({})]);
+    api.connectGithubToken.mockResolvedValue({
+      status: "Saved the token and connected github",
+      rows: [githubRow({ status: "connected", tools: 3, error: "", needsSignIn: false })],
+    });
+    render(<Connectors />);
+
+    const github = await screen.findByRole("listitem", { name: "github" });
+    expect(within(github).queryByRole("button", { name: "Sign in" })).not.toBeInTheDocument();
+    expect(GITHUB_TOKEN_URL).toBe("https://github.com/settings/tokens/new?description=Nyx%20Agent&scopes=repo,read:org");
+    await userEvent.click(within(github).getByRole("button", { name: "Create token" }));
+    expect(ext.openExternal).toHaveBeenCalledWith(GITHUB_TOKEN_URL);
+
+    const save = within(github).getByRole("button", { name: "Save and connect" });
+    expect(save).toBeDisabled();
+    await userEvent.type(within(github).getByLabelText("Paste a GitHub token to connect"), "ghp_FAKE0000");
+    await userEvent.click(save);
+    expect(api.connectGithubToken).toHaveBeenCalledTimes(1);
+    expect(api.connectGithubToken).toHaveBeenCalledWith("github", "ghp_FAKE0000");
+    expect(await screen.findByRole("status")).toHaveTextContent("Saved the token and connected github");
+    const connected = await screen.findByRole("listitem", { name: "github" });
+    expect(connected).toHaveTextContent("Connected · 3 tools");
+    expect(within(connected).queryByLabelText("Paste a GitHub token to connect")).not.toBeInTheDocument();
+  });
+
+  it("keeps the GitHub token box when GitHub turns the token down", async () => {
+    api.listConnectors.mockResolvedValue([githubRow({})]);
+    api.connectGithubToken.mockRejectedValue(
+      new Error("GitHub turned that token down. Check that it hasn't expired and was made with the repo scope, then paste it again."),
+    );
+    api.checkConnectors.mockResolvedValue([githubRow({})]);
+    render(<Connectors />);
+
+    const github = await screen.findByRole("listitem", { name: "github" });
+    await userEvent.type(within(github).getByLabelText("Paste a GitHub token to connect"), "ghp_FAKE0001");
+    await userEvent.click(within(github).getByRole("button", { name: "Save and connect" }));
+    const status = await screen.findByRole("status");
+    expect(status).toHaveTextContent("GitHub turned that token down.");
+    expect(status).toHaveClass("status--error");
+    expect(api.checkConnectors).toHaveBeenCalledTimes(1);
+    const again = await screen.findByRole("listitem", { name: "github" });
+    expect(within(again).getByLabelText("Paste a GitHub token to connect")).toHaveValue("");
+  });
+
+  it("a revoked Notion grant shows Sign in again on the row and signs in without a stuck error", async () => {
+    const revoked = "notion: sign in again (OAuth grant revoked). Use Sign in on its row under MCPs & Connectors";
+    api.listConnectors.mockResolvedValue([
+      row({ name: "notion", status: "error", error: revoked, account: "Signed in to notion", needsSignIn: false }),
+    ]);
+    api.signInConnector.mockResolvedValue({
+      status: "Signed in to notion",
+      rows: [
+        row({
+          name: "notion",
+          status: "connected",
+          tools: 2,
+          account: "Signed in to notion",
+          toolRows: [{ name: "notion-search", enabled: true }],
+        }),
+      ],
+    });
+    render(<Connectors />);
+
+    const notion = await screen.findByRole("listitem", { name: "notion" });
+    expect(notion).toHaveTextContent("Not connected");
+    expect(notion).toHaveTextContent(revoked);
+    expect(notion).toHaveTextContent("Needs a sign-in.");
+    await userEvent.click(within(notion).getByRole("button", { name: "Sign in again" }));
+    expect(api.signInConnector).toHaveBeenCalledWith("notion");
+    const fixed = await screen.findByRole("listitem", { name: "notion" });
+    expect(fixed).toHaveTextContent("Connected · 2 tools");
+    expect(fixed).not.toHaveTextContent("sign in again");
+    expect(within(fixed).queryByRole("button", { name: "Sign in again" })).not.toBeInTheDocument();
   });
 
   it("offers sign out when signed in and Sign in when it needs one", async () => {
@@ -322,17 +429,47 @@ describe("Connectors", () => {
   });
 
   it("the web remote lists and checks but adds and switches nothing", async () => {
-    api.listConnectors.mockResolvedValue([row({ name: "notion", needsSignIn: true })]);
+    api.listConnectors.mockResolvedValue([row({ name: "notion", needsSignIn: true, account: "user@example.com" })]);
     render(<Connectors remote />);
     const notion = await screen.findByRole("listitem", { name: "notion" });
     expect(screen.queryByRole("button", { name: "Add…" })).not.toBeInTheDocument();
     expect(within(notion).queryByRole("switch")).not.toBeInTheDocument();
     expect(within(notion).queryByRole("button", { name: "Sign in" })).not.toBeInTheDocument();
+    expect(within(notion).queryByRole("button", { name: "Sign out" })).not.toBeInTheDocument();
+    expect(within(notion).queryByRole("button", { name: "Disconnect…" })).not.toBeInTheDocument();
     expect(screen.getByText(/Add, sign in and switch connectors in Nyx Agent on your computer/)).toBeInTheDocument();
     expect(screen.queryByRole("region", { name: "Hooks" })).not.toBeInTheDocument();
     expect(api.getHooks).not.toHaveBeenCalled();
     expect(screen.queryByRole("region", { name: "GitHub" })).not.toBeInTheDocument();
     expect(api.getGithub).not.toHaveBeenCalled();
+  });
+
+  it("shows Try again when initial connector load fails and recovers on retry", async () => {
+    api.listConnectors
+      .mockRejectedValueOnce("mcp.json is unreadable")
+      .mockResolvedValueOnce([row({ name: "notion" })]);
+    render(<Connectors />);
+    expect(await screen.findByRole("status")).toHaveTextContent("mcp.json is unreadable");
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByRole("listitem", { name: "notion" })).toBeInTheDocument();
+  });
+
+  it("surfaces error state when connectGithubToken returns an error row", async () => {
+    const ghRow = row({
+      name: "github",
+      status: "error",
+      needsSignIn: true,
+      tokenSignIn: true,
+      browserSignIn: false,
+      error: "401 Unauthorized",
+    });
+    api.listConnectors.mockResolvedValue([ghRow]);
+    api.connectGithubToken.mockResolvedValue({ rows: [ghRow], status: "Token saved." });
+    render(<Connectors />);
+    const input = await screen.findByLabelText("Paste a GitHub token to connect");
+    await userEvent.type(input, "ghp_invalidtoken123456{Enter}");
+    expect(await screen.findByRole("status")).toHaveTextContent("401 Unauthorized");
+    expect(screen.getByRole("status")).toHaveClass("status--error");
   });
 
   it("shows this folder's hooks under the connectors on the computer", async () => {

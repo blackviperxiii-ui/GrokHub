@@ -1,0 +1,653 @@
+//! SOUL and USER for the volatile prompt tail.
+//!
+//! The stable cabin rules stay byte-stable for the prefix cache. These blocks
+//! sit after voice and notes and before the safety closer. USER is the best
+//! active user-model rows per category when AMR is on, otherwise USER.md. A `proposed` tag
+//! and a superseded row stay out. Every byte is redacted before the cap.
+
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::Path;
+
+use nyx_core::amr::{
+    best_per_category, memory_rows, user_md_view, AmrStore, USER_MD_HEAD, USER_PER_CATEGORY,
+};
+
+/// SOUL.md after redaction, about 1.5 KB.
+pub const SOUL_BYTE_CAP: usize = 1_536;
+
+/// USER block after redaction, inside the 2–4 KB band.
+pub const USER_BYTE_CAP: usize = 3_072;
+
+/// Capped, redacted SOUL and USER blocks. Empty when both files are missing
+/// and AMR has no active user-model row.
+pub fn identity_blocks(config_dir: &Path) -> String {
+    let soul = soul_block(config_dir);
+    let user = user_block(config_dir);
+    let mut parts = Vec::new();
+    if !soul.is_empty() {
+        parts.push(format!("<soul>\n{soul}\n</soul>"));
+    }
+    if !user.is_empty() {
+        parts.push(format!("<user>\n{user}\n</user>"));
+    }
+    parts.join("\n\n")
+}
+
+fn soul_block(config_dir: &Path) -> String {
+    let path = config_dir.join("memory").join("SOUL.md");
+    let raw = read_capped(&path, SOUL_BYTE_CAP.saturating_mul(4).max(SOUL_BYTE_CAP));
+    let sanitized = nyx_core::learn_notes::sanitize_soul_markdown(&raw);
+    prepare(&sanitized, SOUL_BYTE_CAP)
+}
+
+fn user_block(config_dir: &Path) -> String {
+    if crate::memory::amr_enabled_at(config_dir) {
+        let lines = active_user_lines(config_dir);
+        if !lines.is_empty() {
+            return prepare(&lines.join("\n"), USER_BYTE_CAP);
+        }
+    }
+    file_block(config_dir, "USER.md", USER_BYTE_CAP)
+}
+
+/// The best facts per category ([`best_per_category`]: confidence ×
+/// recency, at most [`USER_PER_CATEGORY`] each, round robin), whole lines
+/// only, until the next would pass [`USER_BYTE_CAP`], then listed under
+/// their Personal group headings. Not every row.
+fn active_user_lines(config_dir: &Path) -> Vec<String> {
+    let store = user_store(config_dir);
+    let (rows, _) = memory_rows(&store);
+    let best = best_per_category(
+        rows,
+        nyx_core::now_ms(),
+        crate::memory::HALF_LIFE_SECS,
+        USER_PER_CATEGORY,
+    );
+    let mut used = 0usize;
+    let mut picked: Vec<(nyx_core::amr::PersonalGroup, String)> = Vec::new();
+    for row in best {
+        let text = row.text.trim().to_string();
+        if text.is_empty()
+            || nyx_core::learn_notes::is_imperative_task_prompt(&text)
+            || nyx_core::learn_notes::is_noisy_chat_chatter(&text)
+            || picked.iter().any(|(_, t)| *t == text)
+        {
+            continue;
+        }
+        let cost = text.len() + 3;
+        if used + cost > USER_BYTE_CAP {
+            continue;
+        }
+        used += cost;
+        picked.push((row.group(), text));
+    }
+    let mut out = Vec::new();
+    for group in nyx_core::amr::PersonalGroup::ALL {
+        let items: Vec<&str> = picked
+            .iter()
+            .filter(|(g, _)| *g == group)
+            .map(|(_, t)| t.as_str())
+            .collect();
+        if items.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(String::new());
+        }
+        out.push(format!("{}:", group.label()));
+        for item in items {
+            out.push(format!("- {item}"));
+        }
+    }
+    out
+}
+
+/// Bring `{config}/memory/USER.md` up to date as the generated, read-only
+/// view of the facts ([`user_md_view`]) while AMR is on. Call it after a
+/// batch of writes. A hand-written (or missing) USER.md is left alone while
+/// no fact would go in, and is copied to `USER.md.prev` (the tab's Restore
+/// copy) before it is first replaced. With AMR off, or a USER.md that is a
+/// link, nothing is written. True when the file changed.
+pub fn write_user_md(config_dir: &Path) -> Result<bool, String> {
+    if !crate::memory::amr_enabled_at(config_dir) {
+        return Ok(false);
+    }
+    let dir = config_dir.join("memory");
+    let path = dir.join("USER.md");
+    if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Ok(false);
+    }
+    let (rows, _) = memory_rows(&user_store(config_dir));
+    let view = user_md_view(&rows);
+    let current = fs::read_to_string(&path).unwrap_or_default();
+    if current == view {
+        return Ok(false);
+    }
+    let generated = current.starts_with(USER_MD_HEAD);
+    if !generated && !rows.iter().any(|r| r.in_use() && !r.sensitivity.sealed()) {
+        return Ok(false);
+    }
+    if !generated && !current.trim().is_empty() {
+        fs::write(dir.join("USER.md.prev"), &current).map_err(|e| e.to_string())?;
+    }
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let tmp = dir.join("USER.md.tmp");
+    fs::write(&tmp, &view).map_err(|e| e.to_string())?;
+    fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
+fn user_store(config_dir: &Path) -> AmrStore {
+    crate::memory::amr_store_at(config_dir)
+}
+
+fn file_block(config_dir: &Path, name: &str, cap: usize) -> String {
+    let path = config_dir.join("memory").join(name);
+    let raw = read_capped(&path, cap.saturating_mul(4).max(cap));
+    prepare(&raw, cap)
+}
+
+fn prepare(text: &str, cap: usize) -> String {
+    let (redacted, _) = nyx_core::redact_recall(text);
+    clip_str(redacted.trim(), cap).trim().to_string()
+}
+
+fn read_capped(path: &Path, cap: usize) -> String {
+    let Ok(file) = File::open(path) else {
+        return String::new();
+    };
+    let mut buf = Vec::new();
+    if file.take(cap as u64).read_to_end(&mut buf).is_err() {
+        return String::new();
+    }
+    while !buf.is_empty() && std::str::from_utf8(&buf).is_err() {
+        buf.pop();
+    }
+    String::from_utf8(buf).unwrap_or_default()
+}
+
+fn clip_str(text: &str, max_bytes: usize) -> String {
+    crate::episode::clip_bytes(text, max_bytes).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::perm::ConfigGuard;
+    use nyx_core::amr::{propose_line, remember_line, EdgeRel, LineWrite, Noted};
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_cfg(tag: &str) -> (std::path::PathBuf, ConfigGuard) {
+        let n = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("gh-id-{tag}-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("memory")).unwrap();
+        let guard = ConfigGuard::set(&dir);
+        (dir, guard)
+    }
+
+    /// A node file as an older build left it on disk, written straight to
+    /// `nodes/` (the collection gate refuses these lines today). `extra` is
+    /// more frontmatter, each line ending in a newline.
+    fn raw_node(dir: &Path, id: &str, source: &str, tags: &str, extra: &str, body: &str) {
+        let text = format!(
+            "---\nid: {id}\ntype: fact\ncreated: 2026-12-01T00:00:00Z\nupdated: 2026-12-01T00:00:00Z\nsource: {source}\nconfidence: 0.9\ntags: [{tags}]\n{extra}---\n{body}\n"
+        );
+        fs::write(dir.join("amr").join("nodes").join(format!("{id}.md")), text).unwrap();
+    }
+
+    /// A row an older build left `proposed`; and a guess under the bar now
+    /// writes nothing.
+    fn legacy_proposed(dir: &Path, store: &AmrStore, text: &str) {
+        assert_eq!(
+            propose_line(store, text, "chat:t", 1),
+            Ok(Noted::Skipped("below the confidence bar"))
+        );
+        raw_node(dir, "fact-legacy-proposed", "chat:t", "proposed", "", text);
+    }
+
+    fn line<'a>(text: &'a str) -> LineWrite<'a> {
+        LineWrite {
+            text,
+            source: "user",
+            tags: Vec::new(),
+            confidence: 0.9,
+            revive: false,
+        }
+    }
+
+    #[test]
+    fn caps_bound_soul_and_user_and_redact_the_block() {
+        let (dir, _guard) = temp_cfg("caps");
+        fs::write(dir.join("memory").join("SOUL.md"), "S".repeat(8_000)).unwrap();
+        let user = format!(
+            "keeps a paper chart and mail harbor.keeper@example.com\n{}",
+            "U".repeat(8_000)
+        );
+        fs::write(dir.join("memory").join("USER.md"), user).unwrap();
+        fs::write(dir.join("app.json"), "{}\n").unwrap();
+        let block = identity_blocks(&dir);
+        let soul = block
+            .split("<soul>\n")
+            .nth(1)
+            .unwrap()
+            .split("\n</soul>")
+            .next()
+            .unwrap();
+        let user = block
+            .split("<user>\n")
+            .nth(1)
+            .unwrap()
+            .split("\n</user>")
+            .next()
+            .unwrap();
+        assert!(soul.len() <= SOUL_BYTE_CAP, "{}", soul.len());
+        assert_eq!(soul.len(), SOUL_BYTE_CAP);
+        assert!(user.len() <= USER_BYTE_CAP, "{}", user.len());
+        assert!(user.contains("[email]"), "{user}");
+        assert!(!user.contains("harbor.keeper@example.com"), "{user}");
+    }
+
+    #[test]
+    fn proposed_and_superseded_rows_stay_out_and_amr_beats_user_md() {
+        let (dir, _guard) = temp_cfg("rows");
+        fs::write(dir.join("app.json"), "{\"memory_backend\":\"amr\"}\n").unwrap();
+        fs::write(
+            dir.join("memory").join("USER.md"),
+            "from the markdown file only\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("memory").join("SOUL.md"),
+            "HARBOR_SOUL_MARK speaks plainly\n",
+        )
+        .unwrap();
+        let store = crate::memory::amr_store_at(&dir);
+        store.init().unwrap();
+        legacy_proposed(&dir, &store, "prefers secret triangles");
+        let old = remember_line(&store, &line("keeps a paper notebook"), 1).unwrap();
+        let new = remember_line(&store, &line("keeps a slate board"), 2).unwrap();
+        store.link(new.id(), old.id(), EdgeRel::Supersedes).unwrap();
+        let block = identity_blocks(&dir);
+        assert!(block.contains("HARBOR_SOUL_MARK"), "{block}");
+        assert!(block.contains("keeps a slate board"), "{block}");
+        assert!(!block.contains("paper notebook"), "{block}");
+        assert!(!block.contains("secret triangles"), "{block}");
+        assert!(!block.contains("from the markdown file only"), "{block}");
+        assert!(!block.contains("a guess, not used"), "{block}");
+        // A line paused on Personal leaves the block until it is used again.
+        let paused = remember_line(&store, &line("rides a blue bike"), 3).unwrap();
+        assert!(identity_blocks(&dir).contains("rides a blue bike"));
+        nyx_core::amr::pause_node(&store, paused.id(), true).unwrap();
+        let block = identity_blocks(&dir);
+        assert!(!block.contains("rides a blue bike"), "{block}");
+        nyx_core::amr::pause_node(&store, paused.id(), false).unwrap();
+        assert!(identity_blocks(&dir).contains("rides a blue bike"));
+    }
+
+    #[test]
+    fn omitted_backend_uses_user_md_and_writes_off_keeps_an_approved_line() {
+        let (dir, _guard) = temp_cfg("legacy-user");
+        fs::write(dir.join("app.json"), "{}\n").unwrap();
+        fs::write(dir.join("memory").join("USER.md"), "keeps a paper chart\n").unwrap();
+        let block = identity_blocks(&dir);
+        assert!(block.contains("keeps a paper chart"), "{block}");
+        assert!(!block.contains("<soul>"), "{block}");
+
+        fs::write(dir.join("app.json"), "{\"memory_backend\":\"amr\"}\n").unwrap();
+        let store = crate::memory::amr_store_at(&dir);
+        store.init().unwrap();
+        remember_line(&store, &line("keeps a slate board"), 1).unwrap();
+        legacy_proposed(&dir, &store, "prefers secret triangles");
+        crate::memory::set_memory_writes(false).unwrap();
+        let block = identity_blocks(&dir);
+        assert!(block.contains("keeps a slate board"), "{block}");
+        assert!(!block.contains("secret triangles"), "{block}");
+        assert!(!block.contains("paper chart"), "{block}");
+    }
+
+    #[test]
+    fn added_identity_tokens_stay_under_1500_at_p95() {
+        let (dir, _guard) = temp_cfg("budget");
+        fs::write(dir.join("app.json"), "{}\n").unwrap();
+        let mut tokens = Vec::new();
+        for n in 0..20 {
+            let (soul, user) = if n == 0 {
+                ("speaks plainly".to_string(), "keeps a chart\n".to_string())
+            } else {
+                (
+                    "S".repeat(8_000),
+                    format!("keeps a chart {}\n", "U".repeat(8_000)),
+                )
+            };
+            fs::write(dir.join("memory").join("SOUL.md"), soul).unwrap();
+            fs::write(dir.join("memory").join("USER.md"), user).unwrap();
+            let block = std::hint::black_box(identity_blocks(&dir));
+            tokens.push(crate::tokens::estimate_tokens(&block));
+        }
+        tokens.sort();
+        let p50 = tokens[tokens.len() / 2];
+        let p95_idx = ((tokens.len() as f64) * 0.95).ceil() as usize - 1;
+        let p95 = tokens[p95_idx];
+        let max = *tokens.last().unwrap();
+        assert!(
+            p95 < 1_500 && max < 1_500,
+            "p50 {p50} p95 {p95} max {max} samples {}",
+            tokens.len()
+        );
+        println!(
+            "identity_tokens p50 {p50} p95 {p95} max {max} samples {}",
+            tokens.len()
+        );
+    }
+
+    #[test]
+    fn identity_read_p50_stays_within_ten_percent_or_the_noise_floor() {
+        let (full, _guard) = temp_cfg("lat-full");
+        let empty = full
+            .parent()
+            .unwrap()
+            .join(format!("gh-id-lat-empty-{}", std::process::id()));
+        fs::create_dir_all(&empty).unwrap();
+        fs::write(full.join("app.json"), "{}\n").unwrap();
+        fs::write(full.join("memory").join("SOUL.md"), "S".repeat(8_000)).unwrap();
+        fs::write(
+            full.join("memory").join("USER.md"),
+            format!("keeps a chart\n{}", "U".repeat(8_000)),
+        )
+        .unwrap();
+        let grown_check = identity_blocks(&full);
+        let base_check = identity_blocks(&empty);
+        assert!(grown_check.contains("<soul>"), "{grown_check}");
+        assert!(base_check.is_empty(), "{base_check}");
+        const SAMPLES: usize = 31;
+        let mut base = Vec::with_capacity(SAMPLES);
+        let mut grown = Vec::with_capacity(SAMPLES);
+        for _ in 0..SAMPLES {
+            let start = std::time::Instant::now();
+            std::hint::black_box(identity_blocks(&empty));
+            base.push(start.elapsed().as_secs_f64() * 1000.0);
+            let start = std::time::Instant::now();
+            std::hint::black_box(identity_blocks(&full));
+            grown.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
+        base.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        grown.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let base_ms = base[SAMPLES / 2];
+        let grown_ms = grown[SAMPLES / 2];
+        let ratio = if base_ms == 0.0 {
+            1.0
+        } else {
+            grown_ms / base_ms
+        };
+        let gap = grown_ms - base_ms;
+        // Empty-dir baseline does almost no IO, so the +10% ratio is meaningless
+        // there. Accept a small absolute gap (Windows CI saw ~2.3 ms).
+        assert!(
+            ratio <= 1.10 || gap <= 5.0,
+            "p50 {grown_ms:.3} ms vs {base_ms:.3} ms ratio {ratio:.3} gap {gap:.3} ms"
+        );
+        println!(
+            "identity_latency p50 {grown_ms:.3} ms vs baseline {base_ms:.3} ms ratio {ratio:.3} gap {gap:.3} ms samples {SAMPLES}"
+        );
+    }
+    #[test]
+    fn file_history_and_system_lines_never_reach_the_user_block() {
+        let (dir, _guard) = temp_cfg("file-grant");
+        fs::write(dir.join("app.json"), "{\"memory_backend\":\"amr\"}\n").unwrap();
+        let store = crate::memory::amr_store_at(&dir);
+        store.init().unwrap();
+        // Lines an older build wrote: the gate refuses them now, so they go
+        // straight to disk, as a store from before the cleanup holds them.
+        for (id, source, body) in [
+            (
+                "scope-file-1",
+                "scope:files:/x",
+                "File SteamLibrary/steamapps/common/Call of Duty HQ/zone/a.ff · 42 KB · modified 2026-11-24",
+            ),
+            (
+                "scope-file-2",
+                "scope:files:/x",
+                "File Games/World of Warcraft/Data/0001.idx · 8 KB · modified 2026-11-24",
+            ),
+            (
+                "scope-file-3",
+                "scope:files:/x",
+                "File Games/World of Warcraft/Data/0002.idx · 8 KB · modified 2026-11-24",
+            ),
+            (
+                "scope-system-1",
+                "scope:system_state",
+                "System on 2026-12-01: disk C: is 16% used, 1.6 TB free",
+            ),
+            (
+                "scope-history-1",
+                "scope:browser_history:firefox",
+                "Visited fixture-docs.test 10 times in Firefox, last on 2026-10-06",
+            ),
+            (
+                "scope-history-2",
+                "scope:browser_history:firefox",
+                "Visited fixture-news.test 2 times in Firefox, last on 2026-10-04",
+            ),
+            ("scope-apps-1", "scope:apps", "Installed app: Steam"),
+        ] {
+            raw_node(&dir, id, source, "", "", body);
+        }
+        // A games fact now, not at the epoch: games go stale a year unseen.
+        let now = nyx_core::now_ms();
+        remember_line(&store, &line("Plays World of Warcraft"), now).unwrap();
+        let block = identity_blocks(&dir);
+        assert!(
+            block.contains("About you:\n- Plays World of Warcraft"),
+            "{block}"
+        );
+        for never in [
+            "SteamLibrary",
+            "Installed app: Steam",
+            ".idx",
+            "disk C:",
+            "Visited",
+            "fixture-docs.test",
+        ] {
+            assert!(!block.contains(never), "{never} in {block}");
+        }
+        assert_eq!(store.node_file_count(), 8, "hidden, never deleted");
+        let ids: Vec<String> = ["scope-file-1", "scope-file-2", "scope-file-3"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(crate::indexers::forget_facts(&dir, &ids), Ok(3));
+        let history: Vec<String> = ["scope-history-1", "scope-history-2"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(crate::indexers::forget_facts(&dir, &history), Ok(2));
+    }
+
+    /// The USER block holds the best facts per category by confidence ×
+    /// recency, not every row: eight facts about the user give their five
+    /// most confident, and the one games fact still gets its place.
+    #[test]
+    fn the_user_block_keeps_the_best_facts_per_category_not_every_row() {
+        let (dir, _guard) = temp_cfg("best");
+        fs::write(dir.join("app.json"), "{\"memory_backend\":\"amr\"}\n").unwrap();
+        let store = crate::memory::amr_store_at(&dir);
+        store.init().unwrap();
+        let now = nyx_core::now_ms();
+        let facts = [
+            ("Keeps a slate board", 0.95),
+            ("Rides a blue bike", 0.9),
+            ("Drinks oolong tea", 0.85),
+            ("Bakes sourdough bread", 0.8),
+            ("Grows basil indoors", 0.75),
+            ("Collects brass compasses", 0.6),
+            ("Sketches lighthouses", 0.55),
+            ("Knits wool scarves", 0.5),
+        ];
+        for (text, confidence) in facts {
+            let w = LineWrite {
+                confidence,
+                ..line(text)
+            };
+            remember_line(&store, &w, now).unwrap();
+        }
+        let low = LineWrite {
+            confidence: 0.5,
+            ..line("Plays World of Warcraft")
+        };
+        remember_line(&store, &low, now).unwrap();
+        let block = identity_blocks(&dir);
+        for kept in [
+            "Keeps a slate board",
+            "Rides a blue bike",
+            "Drinks oolong tea",
+            "Bakes sourdough bread",
+            "Grows basil indoors",
+            "Plays World of Warcraft",
+        ] {
+            assert!(block.contains(kept), "{kept} missing from {block}");
+        }
+        for dropped in [
+            "Collects brass compasses",
+            "Sketches lighthouses",
+            "Knits wool scarves",
+        ] {
+            assert!(!block.contains(dropped), "{dropped} in {block}");
+        }
+        let user = block.split("<user>\n").nth(1).unwrap();
+        assert!(
+            user.len() <= USER_BYTE_CAP + "\n</user>".len(),
+            "{}",
+            user.len()
+        );
+    }
+
+    /// AC-5: a fact superseded by a near-duplicate and a habit unseen for
+    /// 181 days leave the USER block; a habit seen 179 days ago stays.
+    #[test]
+    fn superseded_and_stale_facts_leave_the_user_block() {
+        let (dir, _guard) = temp_cfg("stale");
+        fs::write(dir.join("app.json"), "{\"memory_backend\":\"amr\"}\n").unwrap();
+        let store = crate::memory::amr_store_at(&dir);
+        store.init().unwrap();
+        let now = nyx_core::now_ms();
+        remember_line(&store, &line("Plays WoW"), now).unwrap();
+        remember_line(&store, &line("Plays World of Warcraft"), now + 1).unwrap();
+        let day = 24 * 60 * 60 * 1000;
+        let seen = |days: u64| {
+            format!(
+                "category: habits\nlast_seen: {}\n",
+                nyx_core::oauth::unix_ms_to_rfc3339(now - days * day)
+            )
+        };
+        raw_node(
+            &dir,
+            "fact-chess",
+            "chat:t",
+            "",
+            &seen(181),
+            "Plays chess on Sundays",
+        );
+        raw_node(
+            &dir,
+            "fact-run",
+            "chat:t",
+            "",
+            &seen(179),
+            "Runs every morning",
+        );
+        let block = identity_blocks(&dir);
+        assert!(block.contains("Plays World of Warcraft"), "{block}");
+        assert!(block.contains("Runs every morning"), "{block}");
+        assert!(!block.contains("Plays WoW"), "{block}");
+        assert!(!block.contains("chess"), "{block}");
+        assert_eq!(store.node_file_count(), 4, "hidden, never deleted");
+    }
+
+    /// AC-10: after the AC-6 writes, `{config}/memory/USER.md` is the facts
+    /// under category headings, starting with the "Generated from About you"
+    /// line. The hand-written file it replaces is kept as `USER.md.prev`, and
+    /// is left alone while no fact would go in. With AMR off nothing is written.
+    #[test]
+    fn user_md_is_generated_from_the_facts_and_a_hand_written_one_is_kept() {
+        let (dir, _guard) = temp_cfg("user-md");
+        let user_md = dir.join("memory").join("USER.md");
+        let hand = "# User\n\n- Call me Sam\n";
+        fs::write(&user_md, hand).unwrap();
+        let store = user_store(&dir);
+        store.init().unwrap();
+        assert_eq!(write_user_md(&dir), Ok(false), "no fact yet");
+        assert_eq!(fs::read_to_string(&user_md).unwrap(), hand);
+        let now = nyx_core::now_ms();
+        for text in [
+            "Plays World of Warcraft",
+            "Has an RTX 4080",
+            "Likes roguelikes",
+        ] {
+            remember_line(&store, &line(text), now).unwrap();
+        }
+        assert_eq!(write_user_md(&dir), Ok(true));
+        assert_eq!(
+            fs::read_to_string(&user_md).unwrap(),
+            "Generated from About you. Change a fact on Personal; edits here are replaced.\n\n\
+             # User\n\n\
+             ## Games\n\n- Plays World of Warcraft\n\n\
+             ## Hardware\n\n- Has an RTX 4080\n\n\
+             ## About you\n\n- Likes roguelikes\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("memory").join("USER.md.prev")).unwrap(),
+            hand
+        );
+        assert_eq!(write_user_md(&dir), Ok(false), "already up to date");
+
+        fs::write(dir.join("app.json"), "{\"memory_backend\":\"files\"}\n").unwrap();
+        remember_line(&store, &line("Runs every morning"), now).unwrap();
+        assert_eq!(write_user_md(&dir), Ok(false));
+        assert!(!fs::read_to_string(&user_md)
+            .unwrap()
+            .contains("Runs every morning"));
+    }
+
+    #[test]
+    fn soul_block_strips_legacy_imperative_prompts_and_keeps_valid_tone() {
+        let (dir, _guard) = temp_cfg("soul-sanitize");
+        fs::write(dir.join("app.json"), "{}\n").unwrap();
+        let polluted = "\
+# Soul\n\n\
+- Tone: playful. Light jokes, still helpful.\n\
+- Don't just plan — actually investigate my machine now with your tools. Summarize when done.\n\
+- Don't just plan — drive the desktop now with computer-use. Summarize when done.\n\
+- QA check: reply with just the word ok.\n\
+- Run the shell command ls -la\n";
+        fs::write(dir.join("memory").join("SOUL.md"), polluted).unwrap();
+        let block = identity_blocks(&dir);
+        assert!(
+            block.contains("Tone: playful. Light jokes, still helpful."),
+            "{block}"
+        );
+        assert!(!block.contains("just plan"), "{block}");
+        assert!(!block.contains("computer-use"), "{block}");
+        assert!(!block.contains("your tools"), "{block}");
+        assert!(!block.contains("QA check"), "{block}");
+        assert!(!block.contains("shell command"), "{block}");
+
+        // A SOUL.md with only polluted lines under a heading emits no <soul> block.
+        fs::write(
+            dir.join("memory").join("SOUL.md"),
+            "# Soul\n\n- Don't just plan — drive the desktop now with computer-use. Summarize when done.\n",
+        )
+        .unwrap();
+        let empty_after_sanitize = identity_blocks(&dir);
+        assert!(
+            !empty_after_sanitize.contains("<soul>"),
+            "{empty_after_sanitize}"
+        );
+    }
+}

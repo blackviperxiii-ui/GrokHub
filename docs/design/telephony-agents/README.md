@@ -1,6 +1,6 @@
 # Telephony & Phone-Number Agents
 
-Design note for Loadout phone-number and voice-agent integration (`grokhub_core::telephony` and `grokhub_agent::telephony_net`).
+Design note for Loadout phone-number and voice-agent integration (`nyx_core::telephony` and `nyx_agent::telephony_net`).
 
 ## Overview
 
@@ -10,8 +10,8 @@ Telephony integration lets Loadout place and receive phone calls through configu
 
 | Component | Responsibility | Location |
 | --- | --- | --- |
-| Protocol, consent & retention | Config schema, E.164 & URL validation, inbound/outbound authorization, constant-time webhook verification, PII redaction, bounded transcript persistence & pruning | `crates/grokhub-core/src/telephony.rs` |
-| Secrets, egress & HTTP transport | OS keychain credential storage, offline & egress guards, outbound call creation, authenticated inbound webhook handling | `crates/grokhub-agent/src/telephony_net.rs` |
+| Protocol, consent & retention | Config schema, E.164 & URL validation, inbound/outbound authorization, constant-time webhook verification, PII redaction, bounded transcript persistence & pruning | `crates/nyx-core/src/telephony.rs` |
+| Secrets, egress & HTTP transport | OS keychain credential storage, offline & egress guards, outbound call creation, authenticated inbound webhook handling | `crates/nyx-agent/src/telephony_net.rs` |
 
 ## Consent & Security Model
 
@@ -22,7 +22,7 @@ Telephony integration lets Loadout place and receive phone calls through configu
 3. **Inbound authorization (`authorize_inbound`)**:
    - Webhook requests must authenticate against a non-empty OS-keychain webhook secret via constant-time comparison (`verify_webhook_secret`).
    - Callers must be E.164-valid and match `inbound.allowed_callers` unless `inbound.allow_unknown_callers` is explicitly enabled.
-4. **Network safety**: Outbound requests check `grokhub_core::offline::refuse()` and `guard_quiet(..., DataClass::Chat)` before dialing, with redirect following disabled (`redirects: 0`). API keys never leave the OS keychain into disk config files.
+4. **Network safety**: Outbound requests check `nyx_core::offline::refuse()` and `guard_quiet(..., DataClass::Chat)` before dialing, with redirect following disabled (`redirects: 0`). API keys never leave the OS keychain into disk config files.
 
 ## Call Audio & Transcript Privacy / Retention
 

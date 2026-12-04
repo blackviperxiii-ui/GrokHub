@@ -27,7 +27,7 @@ fn ctx(dir: &Path, now: u64) -> Ctx {
     Ctx {
         config_dir: dir.to_path_buf(),
         now,
-        clock: grokhub_core::LocalClock::at_offset(now, 0),
+        clock: nyx_core::LocalClock::at_offset(now, 0),
         day: local_day(now, 0),
         quiet: false,
     }
@@ -86,12 +86,12 @@ fn week_recap_posts_once_on_sunday_night() {
 fn fresh_cabin_lease_silences_the_shell() {
     let dir = temp_config();
     // Another process holds a fresh lease: the shell must stay out.
-    let lease = grokhub_core::scheduler_lease::SchedulerLease {
-        owner: grokhub_core::scheduler_lease::LeaseOwner::Cabin,
+    let lease = nyx_core::scheduler_lease::SchedulerLease {
+        owner: nyx_core::scheduler_lease::LeaseOwner::Cabin,
         pid: std::process::id() + 1,
         beat_ms: WED_8AM,
     };
-    grokhub_core::scheduler_lease::write_lease(&dir, &lease).expect("write lease");
+    nyx_core::scheduler_lease::write_lease(&dir, &lease).expect("write lease");
     assert_eq!(run_due(&dir, WED_8AM), 0);
     assert!(live_cards(&dir).is_empty());
     let _ = std::fs::remove_dir_all(&dir);
@@ -152,34 +152,6 @@ fn three_repeated_asks_make_one_offer() {
 }
 
 #[test]
-fn sources_view_round_trips_through_app_json() {
-    let dir = temp_config();
-    let mut view = sources_view(&dir);
-    assert!(view.ask_offers_enabled, "cabin default: ask offers on");
-    assert!(
-        !view.daily_drop.enabled,
-        "daily drop is off until turned on"
-    );
-    assert!(!view.release_radar_on, "radar is off until turned on");
-    view.ask_offers_enabled = false;
-    view.daily_drop.enabled = true;
-    view.daily_drop.hacker_news = true;
-    let saved = save_sources(&dir, view).expect("save sources");
-    assert!(!saved.ask_offers_enabled);
-    assert!(saved.daily_drop.enabled);
-    assert!(saved.daily_drop.hacker_news);
-    let reread = sources_view(&dir);
-    assert!(!reread.ask_offers_enabled);
-    assert!(reread.daily_drop.enabled);
-    // The radar switch lives in its own file.
-    let mut view = reread;
-    view.release_radar_on = true;
-    save_sources(&dir, view).expect("save radar on");
-    assert!(sources_view(&dir).release_radar_on);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
 fn helper_offer_accept_and_dismiss_paths() {
     let dir = temp_config();
     let c = ctx(&dir, WED_8AM);
@@ -206,7 +178,7 @@ fn helper_offer_accept_and_dismiss_paths() {
 
 #[test]
 fn digests_surface_contextual_continue_learning_and_exclude_raw_chat_noise() {
-    use grokhub_core::amr::{remember_context, AmrStore, ContextCard, NodeType};
+    use nyx_core::amr::{remember_context, AmrStore, ContextCard, NodeType};
 
     let dir = temp_config();
     let store = AmrStore::at(dir.join("amr"));

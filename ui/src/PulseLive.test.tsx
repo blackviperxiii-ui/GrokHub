@@ -130,4 +130,26 @@ describe("PulseLive", () => {
     expect(api.pulseLiveClose).toHaveBeenCalled();
     expect(onClose).toHaveBeenCalled();
   });
+  it("a finished fix offers Done as the main button and Undo fix as a quiet one", async () => {
+    const onClose = vi.fn();
+    api.pulseLiveClose.mockResolvedValue();
+    render(
+      <LiveWindow
+        initial={view({
+          phase: "done",
+          primary: UNDO_FIX,
+          canUndo: true,
+          result: "Finished.",
+          steps: [{ plain: "Save each fan's setting.", mark: "done" }],
+        })}
+        onClose={onClose}
+      />,
+    );
+    const done = screen.getByRole("button", { name: "Done" });
+    expect(done).toHaveClass("wb-primary-btn");
+    expect(screen.getByRole("button", { name: UNDO_FIX })).toHaveClass("quiet");
+    await userEvent.click(done);
+    expect(api.pulseLiveClose).toHaveBeenCalledTimes(1);
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
 });

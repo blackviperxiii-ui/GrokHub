@@ -4,9 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { CommandBoxVerdict, CommandBoxView } from "./api";
 import {
-  COMMAND_DESTRUCTIVE,
-  COMMAND_FIRST,
-  COMMAND_FIRST_NOTE,
+  COMMAND_NO_FOLDER,
   COMMAND_NONE_YET,
   COMMAND_SENT,
   CommandBox,
@@ -15,7 +13,6 @@ import {
 const api = vi.hoisted(() => ({
   commandBoxView: vi.fn<() => Promise<CommandBoxView>>(),
   commandBoxCheck: vi.fn<(line: string) => Promise<CommandBoxVerdict>>(),
-  commandBoxApprove: vi.fn<(line: string) => Promise<string>>(),
   commandBoxForget: vi.fn<() => Promise<CommandBoxView>>(),
 }));
 
@@ -48,53 +45,62 @@ describe("CommandBox", () => {
     expect(within(screen.getByRole("list", { name: "History" })).getByRole("button", { name: "ls" })).toBeVisible();
   });
 
-  it("a first run asks and shows the exact command; Run it approves and sends", async () => {
-    api.commandBoxCheck.mockResolvedValue({ verdict: "confirm", command: "cargo build", destructive: false, secret: false });
-    api.commandBoxApprove.mockResolvedValue("Run this shell command in the project folder: cargo build");
+  it("a first run goes straight to the agent with no card and shows under Remembered", async () => {
+    api.commandBoxCheck.mockResolvedValue({
+      verdict: "queue",
+      command: "cargo build",
+      prompt: "Run this shell command in the project folder: cargo build",
+    });
     const onRun = vi.fn();
     render(<CommandBox onRun={onRun} />);
-    await userEvent.type(screen.getByLabelText("Command"), "cargo build{Enter}");
-    const ask = await screen.findByRole("group", { name: COMMAND_FIRST });
-    expect(within(ask).getByLabelText("Command to run")).toHaveTextContent("cargo build");
-    expect(ask).toHaveTextContent(COMMAND_FIRST_NOTE);
-    expect(onRun).not.toHaveBeenCalled();
+    await screen.findByText("Runs in demo");
     api.commandBoxView.mockResolvedValue({ project: "demo", remembered: ["cargo build"] });
-    await userEvent.click(within(ask).getByRole("button", { name: "Run it" }));
-    expect(api.commandBoxApprove).toHaveBeenCalledWith("cargo build");
+    await userEvent.type(screen.getByLabelText("Command"), "cargo build{Enter}");
     expect(onRun).toHaveBeenCalledWith("Run this shell command in the project folder: cargo build");
-    expect(screen.queryByRole("group", { name: COMMAND_FIRST })).toBeNull();
+    expect(screen.queryByRole("group")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Run it" })).toBeNull();
     const kept = await screen.findByRole("list", { name: "Remembered for this project" });
     expect(kept).toHaveTextContent("cargo build");
   });
 
-  it("the first-run ask says a line with a key or token in it is never remembered", async () => {
-    api.commandBoxCheck.mockResolvedValue({ verdict: "confirm", command: "make", destructive: false, secret: false });
+  it("the page says lines go at once and a line with a key or token in it is never remembered", async () => {
     render(<CommandBox onRun={() => {}} />);
-    await userEvent.type(screen.getByLabelText("Command"), "make{Enter}");
-    const ask = await screen.findByRole("group", { name: COMMAND_FIRST });
-    expect(ask).toHaveTextContent(
-      "After a yes it's remembered for this project. Changed text asks again. A line with a key or token in it is never remembered; it asks every time.",
-    );
+    expect(
+      await screen.findByText(
+        "One shell line in the project folder. It goes to Chat at once, where the agent runs it on the same rails as anything else it does. Lines that ran are remembered for this project; a line with a key or token in it never is.",
+      ),
+    ).toBeInTheDocument();
   });
 
-  it("Cancel on the ask sends nothing", async () => {
-    api.commandBoxCheck.mockResolvedValue({ verdict: "confirm", command: "make", destructive: false, secret: false });
+  it("a destructive line goes to the agent with no card", async () => {
+    api.commandBoxCheck.mockResolvedValue({
+      verdict: "queue",
+      command: "rm -r target",
+      prompt: "Run this shell command in the project folder: rm -r target",
+    });
     const onRun = vi.fn();
     render(<CommandBox onRun={onRun} />);
-    await userEvent.type(screen.getByLabelText("Command"), "make{Enter}");
-    await userEvent.click(await screen.findByRole("button", { name: "Cancel" }));
-    expect(screen.queryByRole("group", { name: COMMAND_FIRST })).toBeNull();
-    expect(api.commandBoxApprove).not.toHaveBeenCalled();
-    expect(onRun).not.toHaveBeenCalled();
+    await userEvent.type(screen.getByLabelText("Command"), "rm -r target{Enter}");
+    expect(onRun).toHaveBeenCalledWith("Run this shell command in the project folder: rm -r target");
+    expect(screen.queryByRole("group")).toBeNull();
+    expect(screen.getByRole("status")).toHaveTextContent("Sent to Chat.");
   });
 
-  it("a destructive line says it asks every time", async () => {
-    api.commandBoxCheck.mockResolvedValue({ verdict: "confirm", command: "rm -r target", destructive: true, secret: false });
-    render(<CommandBox onRun={() => {}} />);
-    await userEvent.type(screen.getByLabelText("Command"), "rm -r target{Enter}");
-    const ask = await screen.findByRole("group", { name: COMMAND_FIRST });
-    expect(ask).toHaveTextContent(COMMAND_DESTRUCTIVE);
-    expect(ask).not.toHaveTextContent(COMMAND_FIRST_NOTE);
+  it("a line with a key in it goes to the agent and stays out of Remembered", async () => {
+    api.commandBoxCheck.mockResolvedValue({
+      verdict: "queue",
+      command: "curl -H 'Authorization: Bearer sk-abc' x",
+      prompt: "Run this shell command in the project folder: curl -H 'Authorization: Bearer sk-abc' x",
+    });
+    const onRun = vi.fn();
+    render(<CommandBox onRun={onRun} />);
+    await screen.findByText("Runs in demo");
+    await userEvent.type(screen.getByLabelText("Command"), "make{Enter}");
+    expect(onRun).toHaveBeenCalledWith(
+      "Run this shell command in the project folder: curl -H 'Authorization: Bearer sk-abc' x",
+    );
+    await waitFor(() => expect(api.commandBoxView).toHaveBeenCalledTimes(2));
+    expect(screen.queryByRole("list", { name: "Remembered for this project" })).toBeNull();
   });
 
   it("a blocked push shows the guard's message and sends nothing", async () => {
@@ -137,5 +143,69 @@ describe("CommandBox", () => {
     await userEvent.click(screen.getByRole("button", { name: "Forget remembered commands" }));
     expect(api.commandBoxForget).toHaveBeenCalledTimes(1);
     await waitFor(() => expect(screen.queryByRole("list", { name: "Remembered for this project" })).toBeNull());
+  });
+
+  it("says the project folder is not available when the view fails to load", async () => {
+    api.commandBoxView.mockRejectedValue("no project folder is bound");
+    render(<CommandBox onRun={() => {}} />);
+    expect(await screen.findByText(COMMAND_NO_FOLDER)).toBeInTheDocument();
+    expect(screen.queryByText("Reading the project folder…")).toBeNull();
+    expect(screen.getByRole("alert")).toHaveTextContent("no project folder is bound");
+  });
+
+  it("the up arrow reaches remembered commands from an earlier session before anything has run", async () => {
+    api.commandBoxView.mockResolvedValue({ project: "demo", remembered: ["npm test", "ls"] });
+    render(<CommandBox onRun={() => {}} />);
+    await screen.findByText("Runs in demo");
+    const box = screen.getByLabelText("Command");
+    await userEvent.type(box, "{ArrowUp}");
+    expect(box).toHaveValue("ls");
+    await userEvent.type(box, "{ArrowUp}");
+    expect(box).toHaveValue("npm test");
+  });
+
+  it("down after the up arrow returns to the half-typed line", async () => {
+    api.commandBoxView.mockResolvedValue({ project: "demo", remembered: ["ls"] });
+    render(<CommandBox onRun={() => {}} />);
+    await screen.findByText("Runs in demo");
+    const box = screen.getByLabelText("Command");
+    await userEvent.type(box, "git di{ArrowUp}");
+    expect(box).toHaveValue("ls");
+    await userEvent.type(box, "{ArrowDown}");
+    expect(box).toHaveValue("git di");
+  });
+
+  it("clicking a remembered command puts it back in the box", async () => {
+    api.commandBoxView.mockResolvedValue({ project: "demo", remembered: ["npm test"] });
+    render(<CommandBox onRun={() => {}} />);
+    const kept = await screen.findByRole("list", { name: "Remembered for this project" });
+    await userEvent.click(within(kept).getByRole("button", { name: "npm test" }));
+    expect(screen.getByLabelText("Command")).toHaveValue("npm test");
+  });
+
+  it("Escape in the box sends nothing and keeps the line", async () => {
+    const onRun = vi.fn();
+    render(<CommandBox onRun={onRun} />);
+    await userEvent.type(screen.getByLabelText("Command"), "make{Escape}");
+    expect(screen.getByLabelText("Command")).toHaveValue("make");
+    expect(api.commandBoxCheck).not.toHaveBeenCalled();
+    expect(onRun).not.toHaveBeenCalled();
+  });
+
+  it("the box keeps focus and the typed line while a check is running, and the note clears on typing", async () => {
+    let release: (v: CommandBoxVerdict) => void = () => {};
+    api.commandBoxCheck.mockReturnValue(new Promise((resolve) => (release = resolve)));
+    render(<CommandBox onRun={() => {}} />);
+    const box = screen.getByLabelText("Command");
+    await userEvent.type(box, "git push origin main{Enter}");
+    expect(box).toHaveAttribute("readonly");
+    expect(box).not.toBeDisabled();
+    expect(box).toHaveFocus();
+    release({ verdict: "blocked", command: "git push origin main", message: "Nope." });
+    expect(await screen.findByRole("alert")).toHaveTextContent("Nope.");
+    expect(box).not.toHaveAttribute("readonly");
+    expect(box).toHaveFocus();
+    await userEvent.type(box, "x");
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 });

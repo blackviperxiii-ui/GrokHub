@@ -9,8 +9,8 @@
 
 use std::path::Path;
 
-use grokhub_agent::harness::{self as hx, ConsentLedger, UserClick};
-use grokhub_agent::indexers::{self as idx, IndexedFact, ScopeIndex};
+use nyx_agent::harness::{self as hx, ConsentLedger, UserClick};
+use nyx_agent::indexers::{self as idx, IndexedFact, ScopeIndex};
 use serde::Serialize;
 
 /// Browsers the history row offers: (scope id, name the user reads).
@@ -35,11 +35,11 @@ pub const NO_FOLDER_DIALOG: &str =
     "No folder dialog opened on this computer. Type the folder's path instead.";
 
 pub fn heading() -> String {
-    format!("What {} can read", grokhub_core::brand::product_name())
+    format!("What {} can read", nyx_core::brand::product_name())
 }
 
 pub fn note() -> &'static str {
-    grokhub_core::brand::filled("Each is off until you allow it here. What you allow is read on this computer only, sealed, and never on battery or in quiet hours. Screen access is \"Let {product} control the desktop\" in Settings → Defaults.")
+    nyx_core::brand::filled("Each is off until you allow it here. What you allow is read on this computer only, sealed, and never on battery or in quiet hours. Screen access is \"Let {product} control the desktop\" in Settings → Defaults.")
 }
 
 /// Placeholder in the folder field, in this OS's shape.
@@ -54,7 +54,7 @@ pub const fn folder_hint_for(os: hx::KeyringOs) -> &'static str {
 fn no_reader(what: &str) -> String {
     format!(
         "Not read yet: {} has no {what} reader, so allowing it reads nothing today.",
-        grokhub_core::brand::product_name()
+        nyx_core::brand::product_name()
     )
 }
 
@@ -167,7 +167,7 @@ pub struct Learned {
 }
 
 pub fn learned(source: &str, facts: &[IndexedFact]) -> Learned {
-    let product = grokhub_core::brand::product_name();
+    let product = nyx_core::brand::product_name();
     let reader = hx::Scope::parse(source).is_some_and(|s| idx::has_reader(&s));
     // The row's hint already says nothing reads it; the cabin says it twice.
     if !reader {
@@ -244,7 +244,7 @@ pub fn view(config_dir: &Path, now: u64) -> ScopesView {
                 .filter(|g| g.destination.is_empty())
                 .filter(|g| g.source == *kind || g.source.starts_with(&format!("{kind}:")))
                 .map(|g| {
-                    let since = grokhub_core::pulse::ago_label(g.granted_at, now);
+                    let since = nyx_core::pulse::ago_label(g.granted_at, now);
                     let detail = g.source.strip_prefix("files:").map(str::to_string);
                     let rest = match &detail {
                         Some(dir) => middle_ellipsis(dir, PATH_HINT_CHARS),
@@ -328,9 +328,9 @@ pub fn allow(config_dir: &Path, home: Option<&Path>, kind: &str, value: &str) ->
         return format!("{label} is already allowed.");
     }
     match hx::grant_scope(config_dir, &scope, home, UserClick::from_click()) {
-        Ok(_) if grokhub_agent::indexers::has_reader(&scope) => format!(
+        Ok(_) if nyx_agent::indexers::has_reader(&scope) => format!(
             "{label} allowed. {} learns from it on this computer. Revoke it here any time.",
-            grokhub_core::brand::product_name()
+            nyx_core::brand::product_name()
         ),
         Ok(_) => format!("{label} allowed. Nothing reads it yet. Revoke it here any time."),
         Err(e) => format!("Not allowed: {e}"),
@@ -400,7 +400,7 @@ pub(crate) async fn get_scopes(
     state: tauri::State<'_, crate::ShellState>,
 ) -> Result<ScopesView, String> {
     let dir = state.config_dir.clone();
-    crate::off_main(move || view(&dir, grokhub_core::now_ms())).await
+    crate::off_main(move || view(&dir, nyx_core::now_ms())).await
 }
 
 #[tauri::command]
@@ -413,7 +413,7 @@ pub(crate) async fn allow_scope(
     crate::off_main(move || {
         let status = allow(&dir, home_dir().as_deref(), &kind, &value);
         Answer {
-            view: view(&dir, grokhub_core::now_ms()),
+            view: view(&dir, nyx_core::now_ms()),
             status,
         }
     })
@@ -429,7 +429,7 @@ pub(crate) async fn revoke_scope(
     crate::off_main(move || {
         let status = revoke(&dir, &id);
         Answer {
-            view: view(&dir, grokhub_core::now_ms()),
+            view: view(&dir, nyx_core::now_ms()),
             status,
         }
     })
@@ -445,7 +445,7 @@ pub(crate) async fn forget_scope_facts(
     crate::off_main(move || {
         let status = forget(&dir, &id);
         Answer {
-            view: view(&dir, grokhub_core::now_ms()),
+            view: view(&dir, nyx_core::now_ms()),
             status,
         }
     })
@@ -461,7 +461,7 @@ pub(crate) async fn pick_scope_folder(app: tauri::AppHandle) -> Result<Option<St
         use tauri_plugin_dialog::DialogExt;
         let title = format!(
             "Choose a folder {} may read",
-            grokhub_core::brand::product_name()
+            nyx_core::brand::product_name()
         );
         let picked = crate::off_main(move || {
             app.dialog()

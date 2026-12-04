@@ -19,13 +19,13 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use grokhub_agent::harness as hx;
-use grokhub_agent::route::voice_route::{
+use nyx_agent::harness as hx;
+use nyx_agent::route::voice_route::{
     self, SpeechSource, StageKind, StagePlan, VoiceEnv, VoiceRouteConfig,
 };
-use grokhub_core::voice_engine as ve;
-use grokhub_core::voice_live::{Heard, OpenMic, ReplyVoice};
-use grokhub_core::voice_turn::{s16le, wav, RATE};
+use nyx_core::voice_engine as ve;
+use nyx_core::voice_live::{Heard, OpenMic, ReplyVoice};
+use nyx_core::voice_turn::{s16le, wav, RATE};
 use serde::Serialize;
 
 use crate::stt_stream::{SttLink, SttNews};
@@ -131,7 +131,7 @@ static EPOCHS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(
 /// How much audio before a start the stream gets: the detector's pre-roll
 /// plus its longest onset window (talking over the end of a reply).
 const RECENT_MS: u32 =
-    grokhub_core::voice_turn::PRE_ROLL_MS + grokhub_core::voice_turn::BARGE_IN_WINDOW_MS;
+    nyx_core::voice_turn::PRE_ROLL_MS + nyx_core::voice_turn::BARGE_IN_WINDOW_MS;
 
 impl Live {
     /// [`Live::new_for`] in no chat, for tests.
@@ -431,7 +431,7 @@ impl Live {
     pub fn reply_finish(&mut self, whole: &str) -> Vec<String> {
         match self.reply.take() {
             Some(mut r) => r.finish(whole),
-            None => ReplyVoice::new().finish(&grokhub_core::voice_tts_script(whole)),
+            None => ReplyVoice::new().finish(&nyx_core::voice_tts_script(whole)),
         }
     }
 
@@ -479,7 +479,7 @@ struct TtsTarget {
 
 /// The loopback mock in tests, else xAI with Grok sign-in or the saved API key.
 fn tts_target() -> Option<TtsTarget> {
-    let test = std::env::var(TEST_TTS_ENV).ok();
+    let test = nyx_core::brand::env_var_compat("NYX_SHELL_TTS_URL", TEST_TTS_ENV);
     if let Some(url) = crate::voice::loopback_override(test.as_deref()) {
         return Some(TtsTarget {
             url,
@@ -488,7 +488,7 @@ fn tts_target() -> Option<TtsTarget> {
     }
     let bearer = crate::voice::stt_bearer().ok()?;
     Some(TtsTarget {
-        url: grokhub_core::tts_url(),
+        url: nyx_core::tts_url(),
         bearer,
     })
 }
@@ -496,21 +496,21 @@ fn tts_target() -> Option<TtsTarget> {
 /// The router's facts for speaking in `chat` (empty: no chat, reads as online).
 fn tts_env(config_dir: &Path, models: &Path, chat: &str) -> VoiceEnv {
     let need = crate::voice::chat_need(config_dir, chat);
-    grokhub_agent::route::host::sync(config_dir);
-    grokhub_agent::route::connectivity::sync_from_core();
+    nyx_agent::route::host::sync(config_dir);
+    nyx_agent::route::connectivity::sync_from_core();
     VoiceEnv {
         loopback_override: crate::voice::loopback_override(
-            std::env::var(TEST_TTS_ENV).ok().as_deref(),
+            nyx_core::brand::env_var_compat("NYX_SHELL_TTS_URL", TEST_TTS_ENV).as_deref(),
         )
         .is_some(),
-        offline_only: grokhub_core::offline::enabled(),
-        net: grokhub_agent::route::connectivity::state(),
-        local_enabled: grokhub_agent::route::local::switched_on(),
+        offline_only: nyx_core::offline::enabled(),
+        net: nyx_agent::route::connectivity::state(),
+        local_enabled: nyx_agent::route::local::switched_on(),
         local_ai_capable: crate::voice::local_ai_capable(),
         local_ready: ve::tts_installed(config_dir) && ve::voice_model(models).is_some(),
-        local_warm: grokhub_agent::route::local::warm_runtime().is_some(),
+        local_warm: nyx_agent::route::local::warm_runtime().is_some(),
         has_xai_auth: crate::voice::stt_bearer().is_ok(),
-        xai_recently_failed: voice_route::xai_in_cooldown(StageKind::Tts, grokhub_core::now_ms()),
+        xai_recently_failed: voice_route::xai_in_cooldown(StageKind::Tts, nyx_core::now_ms()),
         chat_here: need.here,
         chat_must_stay: need.must_stay,
     }
@@ -593,11 +593,11 @@ fn speak_with_env(
                             }
                             Err(err) => {
                                 if !env.loopback_override
-                                    && err != *grokhub_core::offline::OFFLINE_MSG
+                                    && err != *nyx_core::offline::OFFLINE_MSG
                                 {
                                     voice_route::note_xai_failure(
                                         StageKind::Tts,
-                                        grokhub_core::now_ms(),
+                                        nyx_core::now_ms(),
                                     );
                                 }
                                 let has_local_after =
@@ -648,9 +648,9 @@ fn speak_xai(config_dir: &Path, to: &TtsTarget, voice: &str, text: &str) -> Resu
         config_dir,
         &hx::EgressReq::new(&to.url, &[hx::DataClass::Chat]),
     )?;
-    let body = serde_json::to_vec(&grokhub_core::tts_request_body(text, voice))
+    let body = serde_json::to_vec(&nyx_core::tts_request_body(text, voice))
         .map_err(|e| e.to_string())?;
-    let agent = grokhub_core::http::agent(grokhub_core::http::Opts {
+    let agent = nyx_core::http::agent(nyx_core::http::Opts {
         overall: Some(TTS_TIMEOUT),
         redirects: 0,
         ..Default::default()
@@ -659,18 +659,18 @@ fn speak_xai(config_dir: &Path, to: &TtsTarget, voice: &str, text: &str) -> Resu
         .post(&to.url)
         .header("authorization", &format!("Bearer {}", to.bearer))
         .header("content-type", "application/json")
-        .header("user-agent", grokhub_agent::USER_AGENT)
+        .header("user-agent", nyx_agent::USER_AGENT)
         .send_bytes(&body)
         .map_err(|err| match err {
-            grokhub_core::http::Error::Status { code: 401, .. }
-            | grokhub_core::http::Error::Status { code: 403, .. } => {
+            nyx_core::http::Error::Status { code: 401, .. }
+            | nyx_core::http::Error::Status { code: 403, .. } => {
                 "xAI didn't accept the Grok sign-in or API key. Check Settings → Account."
                     .to_string()
             }
-            grokhub_core::http::Error::Status { code, .. } => {
+            nyx_core::http::Error::Status { code, .. } => {
                 format!("Text to speech failed (HTTP {code}).")
             }
-            grokhub_core::http::Error::Transport { .. } => {
+            nyx_core::http::Error::Transport { .. } => {
                 "Couldn't reach xAI for text to speech.".to_string()
             }
         })?;
@@ -735,9 +735,9 @@ fn speak_on_device(
     }
     // The voice doesn't unload the chat model: that would reload it on every
     // turn. Without room beside it, the piece isn't spoken.
-    let Ok(_speaking) = grokhub_agent::route::local_resident::reserve(
-        grokhub_agent::route::local_resident::Kind::Speech,
-        grokhub_agent::route::local_resident::Mem::ram(model.run_mb),
+    let Ok(_speaking) = nyx_agent::route::local_resident::reserve(
+        nyx_agent::route::local_resident::Kind::Speech,
+        nyx_agent::route::local_resident::Mem::ram(model.run_mb),
         false,
     ) else {
         return Some(Err(no_room_to_speak(model.run_mb)));

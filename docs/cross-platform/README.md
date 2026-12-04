@@ -1,7 +1,7 @@
 # Cross-platform recode (Tauri 2 + React + TS)
 
 Goal: GrokHub on Windows, macOS, Linux, iOS, Android and the web. The Rust
-crates (`grokhub-core`, `grokhub-agent`, `grokhub-hub`) stay and sit behind
+crates (`nyx-core`, `nyx-agent`, `grokhub-hub`) stay and sit behind
 Tauri commands. Nyx Agent is built with Tauri; the egui cabin is retired.
 
 Phase 0 started from `beta` @ `f0a5c7a` (2026-10-23).
@@ -69,18 +69,18 @@ types-and-protocol crate with no I/O, which both `grokhub-hub` and the web build
 use.
 
 `target_os` cfgs: 113 across the workspace. Most are in
-`grokhub-desktop` (wayland, lib, apps) and stay desktop-only.
-In `grokhub-agent` they sit in `sudo_pass.rs`, `tools/shell.rs`,
+`nyx-desktop` (wayland, lib, apps) and stay desktop-only.
+In `nyx-agent` they sit in `sudo_pass.rs`, `tools/shell.rs`,
 `indexers/{power,paths}.rs`, `harness/{backend,at_rest}.rs`,
 `route/local_perf.rs` and `brain/playbook.rs`.
 
 ## Phase 1 status
 
-- `crates/grokhub-proto` holds the hub wire types (`hub_sync`, `inhabit`,
+- `crates/nyx-proto` holds the hub wire types (`hub_sync`, `inhabit`,
   `HUB_KIND`) with no I/O and builds for `wasm32-unknown-unknown`.
-  `grokhub-core` re-exports them at their old paths.
-- With the C toolchains in place, the Rust code in `grokhub-core`,
-  `grokhub-hub` and `grokhub-agent` already passes clippy for both macOS
+  `nyx-core` re-exports them at their old paths.
+- With the C toolchains in place, the Rust code in `nyx-core`,
+  `grokhub-hub` and `nyx-agent` already passes clippy for both macOS
   targets, `aarch64-apple-ios` and `aarch64-linux-android`. The one fix was for
   iOS: `apple-native-keyring-store` needs its `protected` feature there.
 - CI job `cross-check` runs that clippy matrix on macOS and Ubuntu (NDK)
@@ -88,7 +88,7 @@ In `grokhub-agent` they sit in `sudo_pass.rs`, `tools/shell.rs`,
 - Android keyring (Order 966): keyring's `v1` facade still has no Android
   store, so phone builds depend on `android-native-keyring-store` +
   `keyring-core` behind `cfg(target_os = "android")`. Startup calls
-  `grokhub_agent::keyring_blob::ensure_android_store()` (SharedPreferences
+  `nyx_agent::keyring_blob::ensure_android_store()` (SharedPreferences
   sealed with the OS Keystore) before `use_os_keyring`, and `OsBackend`
   reads/writes through `keyring_core::Entry` on Android only.
 
@@ -101,7 +101,7 @@ The shell lives in `src-tauri/` (Rust, package `grokhub-shell`) and `ui/`
 system libraries. `cargo xtask bump` keeps the grokhub-* versions in that
 lockfile in step, and `bump --check` fails if they drift.
 
-- Chat streams one reply per turn through `grokhub_agent::XaiClient` and shows
+- Chat streams one reply per turn through `nyx_agent::XaiClient` and shows
   each text piece as it arrives. Stop keeps the partial reply. (Phase 3a
   replaced this with the agent loop, below.)
 - Settings: model and close-to-tray in `shell.json` in the GrokHub config
@@ -143,7 +143,7 @@ doesn't exist" (`.exe` on Windows). On Linux the script does nothing.
 
 Phase 3 lands in slices, each its own PR into `beta`.
 
-**3a, agent loop with approvals.** Chat runs `grokhub_agent::NativeEngine`,
+**3a, agent loop with approvals.** Chat runs `nyx_agent::NativeEngine`,
 the loop the egui cabin uses, on one worker thread per conversation
 (`src-tauri/src/agent.rs`).
 
@@ -188,7 +188,7 @@ app shows in both.
 - Scheduled jobs fire from the shell (`src-tauri/src/scheduler.rs`, desktop
   only) with the window open or in the tray, but only while the cabin is
   closed. The cabin writes a beat to `{config}/scheduler-lease.json`
-  (`{owner, pid, beat_ms}`, `grokhub_core::scheduler_lease`) every 30 s from
+  (`{owner, pid, beat_ms}`, `nyx_core::scheduler_lease`) every 30 s from
   its pulse. A beat under 90 s old keeps the shell from firing, so the cabin
   keeps priority while it is open. Otherwise the shell beats as `shell` (a
   second shell process defers to it) and checks for due jobs every 30 s.
@@ -200,7 +200,7 @@ app shows in both.
   goes to the window as `automations://ran` (the chat notice, the Activity
   Dock and the row's reply).
 - A job with a check command runs that command first
-  (`grokhub_core::run_night_check_command`); the shell fires only when the
+  (`nyx_core::run_night_check_command`); the shell fires only when the
   receipt passes (`skip_night_check_receipt`), the same gate the cabin uses.
 - The scheduler needs the local time. The window reports its clock at start
   and every 5 minutes (`set_scheduler_clock`); a paired browser does not,
@@ -228,7 +228,7 @@ config folder's `memory/MEMORY.md`, project notes in the work folder's
   (chat remembered something), nothing is written and the page reloads.
 - Secrets are redacted before anything is written, and the page says when that
   happened. Files over 1 MB or not plain text are refused.
-- Search runs `grokhub_agent::search_memory`, the same index and scope recall
+- Search runs `nyx_agent::search_memory`, the same index and scope recall
   uses: this work folder's notes and the global notes, never another folder's.
 - When the cabin's AMR store is on, the page says recall does not read these
   files.
@@ -254,7 +254,7 @@ approve, the cabin's three permission modes.
 
 **3e, Connectors.** A Connectors page lists the MCP servers in the same
 `mcp.json` the cabin and chat use (`src-tauri/src/connectors.rs` over
-`grokhub_agent::mcp`).
+`nyx_agent::mcp`).
 
 - Opening the page reads the entries without starting any. Check all starts
   each enabled server and pings it, off the main thread, and shows connected
@@ -283,7 +283,7 @@ approve, the cabin's three permission modes.
   the question is answered.
 
 **3f, Pulse.** A Pulse page shows the cabin's Feed and Ideas from the same
-`updates.json`, ranked by the same rules (`grokhub_core::pulse`), with the
+`updates.json`, ranked by the same rules (`nyx_core::pulse`), with the
 Pulse ledger (`memory/pulse-ledger.md`) as input (`src-tauri/src/pulse.rs`).
 
 - Feed opens first, one column of cards, newest first, ten at a time with
@@ -297,7 +297,7 @@ Pulse ledger (`memory/pulse-ledger.md`) as input (`src-tauri/src/pulse.rs`).
   writer's prompt. The writer posts at once, and the page checks for the new
   post every few seconds for half a minute.
 - The shell writes its own posts (`src-tauri/src/pulse_feed.rs`, the rules in
-  `grokhub_core::pulse_writer`). `GROKHUB_SHELL_PULSE_NET` points its source,
+  `nyx_core::pulse_writer`). `GROKHUB_SHELL_PULSE_NET` points its source,
   page and image fetches at a loopback mock for the smoke tests; any other
   host is ignored.
 - Ideas are rows, not cards: a 44 px icon (the same bundled emoji set),
@@ -311,7 +311,7 @@ Pulse ledger (`memory/pulse-ledger.md`) as input (`src-tauri/src/pulse.rs`).
   next idea run writes more in its spirit, and the topics it names gain
   weight) and Not interested (the idea goes, its topics lose weight, and it
   is kept as turned down so it does not come back).
-- The shell writes its own ideas (`grokhub_core::pulse_ideas`, run from
+- The shell writes its own ideas (`nyx_core::pulse_ideas`, run from
   `pulse_feed.rs` after a feed run, at most once every six hours) from the
   open journal questions, interest topics, recent chats and recent feed
   posts. A written idea retires after 14 days unless it was edited.
@@ -335,7 +335,7 @@ Pulse ledger (`memory/pulse-ledger.md`) as input (`src-tauri/src/pulse.rs`).
   shows a post, sends Love, checks the idea menu and a row click.
 
 **3g, computer-use.** The desktop tools moved into a shared
-`crates/grokhub-desktop` crate (#859). The shell's chat now uses them through
+`crates/nyx-desktop` crate (#859). The shell's chat now uses them through
 the same hard gate as the cabin (`src-tauri/src/agent.rs`).
 
 - Settings → Let Grok control the desktop is off by default. While it's off,
@@ -358,12 +358,12 @@ the same hard gate as the cabin (`src-tauri/src/agent.rs`).
   Halt only listens and stops; it never types or clicks. Phones and the web
   app don't get it (`halt_desktop` is not in `remote::WEB_COMMANDS`).
 - The shell is the crate's host: its config folder, its switch, and on Linux
-  the lock-screen and click-target readers in `grokhub-desktop/src/screen.rs`
-  (the AT-SPI walk now lives in `grokhub_core::ATSPI_PY` for both apps).
+  the lock-screen and click-target readers in `nyx-desktop/src/screen.rs`
+  (the AT-SPI walk now lives in `nyx_core::ATSPI_PY` for both apps).
 - Desktop episodes (the cabin's observe, act, verify loop) run in the shell
   (`src-tauri/src/episode.rs`, `ui/src/Episode.tsx`). The "Supervised desktop
   session" switch above the composer (shown while desktop control is on) arms
-  the chat; its next messages then run through `grokhub_agent::episode`, the
+  the chat; its next messages then run through `nyx_agent::episode`, the
   cabin's own kernel, with the same hard gate and spans (`path E`). A hard-class
   step (delete, send, money, credentials) parks for an OK in every approvals
   mode, Always included; Allow and Deny answer the park file the kernel reads.
@@ -423,7 +423,7 @@ the same hard gate as the cabin (`src-tauri/src/agent.rs`).
   checks a saved chat from the run, searches, and reopens the row in Chat.
 
 **3i, the Code tab.** A Code page for the project folder. Its logic is the
-`grokhub-code` crate (`crates/grokhub-code`), which the egui cabin's Code tab
+`nyx-code` crate (`crates/nyx-code`), which the egui cabin's Code tab
 uses too; the shell wraps it in the `code_*` commands
 (`src-tauri/src/lib.rs`) and the pages in `ui/src/Code*.tsx`.
 
@@ -433,23 +433,15 @@ uses too; the shell wraps it in the `code_*` commands
 - Read only: the branch, up to 500 changed files, one file's diff (the first
   256 KB), and the built-in skills with what overrides them. Review puts a
   prompt in Chat that asks the agent to look over the uncommitted changes.
-- What asks first:
-  - Tests. The first run of a command shows the exact command and asks.
-    After a yes, the same command text runs without asking in that project
-    until it changes or Settings → Code forgets it.
-  - Deploy. Off until it is turned on for the project in Settings → Code.
-    Ask mode shows the command and asks every time. Auto-beta runs a deploy
-    confirmed once without asking until its command changes; Forget makes
-    the next one ask.
-  - Push and Open PR. Ask mode (the default) shows the command and asks
-    every time. Auto-beta skips the ask only for a branch made in the Code
-    tab, on GitHub, when the repo's default branch could be read and the
-    branch has no PR yet or one into the PR base (`beta` unless changed). A
-    yes counts only for the command on the card: if the branch changed
-    since, nothing runs.
-  - Deleting a secret.
-  - New branch, an editor save and opening the terminal don't ask.
-- What is always refused, in either mode:
+- What runs with no confirm:
+  - Tests, Deploy, Push and Open PR run on the click; the rails below
+    decide what can run. Deploy is off until it is turned on for the
+    project in Settings → Code. A click runs only the command the section
+    showed: if the branch or the deploy command changed since, nothing
+    runs. A `mode` saved by an older build loads and is ignored.
+  - New branch, an editor save and opening the terminal.
+- What asks first: committing, reverting a commit and deleting a secret.
+- What is always refused:
   - A push of `main`, of the repo's default branch (read from the local
     `origin/HEAD`), or of a branch protected in Settings → Code.
   - A force-push, and deleting a branch. The app builds every git and gh
@@ -457,7 +449,7 @@ uses too; the shell wraps it in the `code_*` commands
   - A push from a detached HEAD, with no `origin` remote, or of a branch
     name git wouldn't take as a plain name (one that starts with `-`, for
     one). A host other than GitHub is refused until it is turned on in
-    Settings, and then always asks. A PR opens on GitHub only, and not when
+    Settings. A PR opens on GitHub only, and not when
     the branch already has one open.
   - In the editor: a path outside the project (`..`, a link that leads out,
     a link whose target is missing), anything in `.git`, a file over 512 KB
@@ -468,7 +460,7 @@ uses too; the shell wraps it in the `code_*` commands
     `TERM`, `GIT_TERMINAL_PROMPT`, anything starting `LD_` or `DYLD_`).
   - A second test run or deploy while one is running.
 - Git hooks do not run. The app's own push and new-branch calls run git with
-  hooks and fsmonitor off (`grokhub_core::git_cmd`), so a repo's `pre-push`
+  hooks and fsmonitor off (`nyx_core::git_cmd`), so a repo's `pre-push`
   hook is passed over. The command on the confirm card is the git command
   without those switches. A rejected push is reported, never retried.
 - Stop, beside a running test or deploy, ends the run and everything it
@@ -505,7 +497,7 @@ uses too; the shell wraps it in the `code_*` commands
   only), editor save (path and size) and terminal opening or closing, never
   what was typed or shown. The tab lists this project's newest 50. Test
   runs are not in it.
-- Tests: Rust tests in `crates/grokhub-code` cover the push guard and its
+- Tests: Rust tests in `crates/nyx-code` cover the push guard and its
   commands, the remembered test and deploy commands, Stop, the secret store
   and the redactors, the editor's path rules and the terminal.
   `no_code_tab_command_is_a_web_command` (`src-tauri/src/remote.rs`) reads
@@ -535,7 +527,7 @@ connectors only.
 **4b, phone builds.** The shell builds for Android and iOS.
 
 - `run()` is the mobile entry point. The tray, the window restore and
-  computer-use are `cfg(desktop)`, and phones never build `grokhub-desktop`.
+  computer-use are `cfg(desktop)`, and phones never build `nyx-desktop`.
   A phone app has no usable home folder (Android sets none), so at startup
   `HOME` and `GROKHUB_CONFIG` point into the app's data folder.
 - Smoke build: `VITE_PHONE_SMOKE=1` and `--features phone-smoke`, which points
@@ -656,7 +648,7 @@ report).
 - `cargo xtask bump` keeps the shell in step with `VERSION`: the
   `grokhub-shell` crate in `src-tauri/Cargo.toml`, the bundle `version` in
   `src-tauri/tauri.conf.json`, and every grokhub-* entry in
-  `src-tauri/Cargo.lock` (grokhub-desktop and grokhub-shell were missing).
+  `src-tauri/Cargo.lock` (nyx-desktop and grokhub-shell were missing).
   `--check` fails when any copy drifts. The shell moved from 0.1.0 to the
   cabin's 3.1.0 so the two report one version.
 - Each new `CHANGELOG.md` section gets a `Shell (Tauri)` artifact line:

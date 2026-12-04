@@ -1,11 +1,11 @@
 //! Meetings page (Order 976): the same `meetings.json` store as
-//! `grokhub_core::meetings`, so consent, live notes, Talk, and search stay
+//! `nyx_core::meetings`, so consent, live notes, Talk, and search stay
 //! local to this computer.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
-use grokhub_core::{
+use nyx_core::{
     append_speech, end_meeting, extract_action_items, follow_notes, search_transcripts,
     set_join_consent, set_record_consent, set_redact_pii, start_meeting, talk, Meeting,
     MeetingStatus, MeetingsStore, TranscriptHit,
@@ -105,7 +105,7 @@ pub enum Act {
     Search { query: String },
 }
 
-fn line_view(line: &grokhub_core::TranscriptLine) -> LineView {
+fn line_view(line: &nyx_core::TranscriptLine) -> LineView {
     LineView {
         id: line.id.clone(),
         at_ms: line.at_ms,

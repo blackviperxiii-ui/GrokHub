@@ -8,13 +8,13 @@
 //! The switch is `selfImproveQuiet` in `app.json` and the log and ideas are
 //! the cabin's `self_review.json`, so both apps read the same. This module
 //! only reads that file. A revert goes through
-//! `grokhub_agent::harness::revert_version` with the click's `UndoAsk`.
+//! `nyx_agent::harness::revert_version` with the click's `UndoAsk`.
 
 use std::path::Path;
 
-use grokhub_agent::harness::{self as hx, VersionStatus};
-use grokhub_core::run_metrics::{self, DomainRow};
-use grokhub_core::self_review::{self as sr, QuietEntry};
+use nyx_agent::harness::{self as hx, VersionStatus};
+use nyx_core::run_metrics::{self, DomainRow};
+use nyx_core::self_review::{self as sr, QuietEntry};
 use serde::{Deserialize, Serialize};
 use tauri::State;
 
@@ -109,7 +109,7 @@ pub fn history_rows(versions: &[hx::Version], now: u64) -> Vec<HistoryRow> {
         let newest = !versions[i + 1..]
             .iter()
             .any(|o| o.kind == v.kind && o.id == v.id);
-        let mut hint = format!("{} · {}", v.diff, grokhub_core::pulse::ago_label(v.at, now));
+        let mut hint = format!("{} · {}", v.diff, nyx_core::pulse::ago_label(v.at, now));
         if !v.note.is_empty() {
             hint = format!("{} · {hint}", v.note);
         }
@@ -143,7 +143,7 @@ pub fn domain_block(rows: &[DomainRow]) -> Option<String> {
 }
 
 pub fn view(config_dir: &Path, now: u64) -> SelfImproveView {
-    let quiet = grokhub_core::app_json::bool_or(config_dir, QUIET_KEY, false);
+    let quiet = nyx_core::app_json::bool_or(config_dir, QUIET_KEY, false);
     let file = review_file(config_dir);
     let domains = run_metrics::domain_rows(&run_metrics::read_runs(config_dir));
     SelfImproveView {
@@ -196,7 +196,7 @@ pub fn issue(config_dir: &Path, title: &str, home: Option<&str>) -> Result<Strin
 pub fn issue_copied() -> String {
     format!(
         "Issue copied. Paste it on GitHub yourself; {} sent nothing.",
-        grokhub_core::brand::product_name()
+        nyx_core::brand::product_name()
     )
 }
 
@@ -209,7 +209,7 @@ pub struct IssueText {
 
 #[tauri::command]
 pub(crate) fn get_self_improve(state: State<'_, ShellState>) -> SelfImproveView {
-    view(&state.config_dir, grokhub_core::now_ms())
+    view(&state.config_dir, nyx_core::now_ms())
 }
 
 #[tauri::command]
@@ -217,8 +217,8 @@ pub(crate) fn set_self_improve_quiet(
     state: State<'_, ShellState>,
     on: bool,
 ) -> Result<SelfImproveView, String> {
-    grokhub_core::app_json::patch(&state.config_dir, &[(QUIET_KEY, on.into())])?;
-    Ok(view(&state.config_dir, grokhub_core::now_ms()))
+    nyx_core::app_json::patch(&state.config_dir, &[(QUIET_KEY, on.into())])?;
+    Ok(view(&state.config_dir, nyx_core::now_ms()))
 }
 
 #[tauri::command]
@@ -226,7 +226,7 @@ pub(crate) fn self_improve_revert(
     state: State<'_, ShellState>,
     version: String,
 ) -> Result<String, String> {
-    revert(&state.config_dir, &version, grokhub_core::now_ms())
+    revert(&state.config_dir, &version, nyx_core::now_ms())
 }
 
 #[tauri::command]
@@ -234,7 +234,7 @@ pub(crate) fn self_improve_issue(
     state: State<'_, ShellState>,
     title: String,
 ) -> Result<IssueText, String> {
-    let home = grokhub_core::user_home().map(|h| h.to_string_lossy().into_owned());
+    let home = nyx_core::user_home().map(|h| h.to_string_lossy().into_owned());
     Ok(IssueText {
         text: issue(&state.config_dir, &title, home.as_deref())?,
         copied: issue_copied(),

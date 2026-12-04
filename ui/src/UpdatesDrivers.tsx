@@ -28,17 +28,47 @@ export function itemLine(item: UpdateItem): string {
  * per kind, one offer each. Nothing runs until a tap. */
 export function UpdatesDrivers() {
   const [page, setPage] = useState<UpdatesPage | null>(null);
+  const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState<string | null>(null);
-  const { note, ok, fail } = useNote();
+  const { note, ok, fail, clear } = useNote();
 
   useEffect(() => {
-    getUpdatesPage().then(setPage, fail);
+    let live = true;
+    getUpdatesPage().then(
+      (next) => {
+        if (!live) return;
+        setPage(next);
+        setLoading(false);
+      },
+      (err) => {
+        if (!live) return;
+        fail(err);
+        setLoading(false);
+      },
+    );
+    return () => {
+      live = false;
+    };
   }, [fail]);
 
-  const read = useCallback(() => {
-    setPage(null);
-    getUpdatesPage().then(setPage, fail);
-  }, [fail]);
+  const read = useCallback(
+    (clearNote = false) => {
+      setPage(null);
+      setLoading(true);
+      if (clearNote) clear();
+      getUpdatesPage().then(
+        (next) => {
+          setPage(next);
+          setLoading(false);
+        },
+        (err) => {
+          fail(err);
+          setLoading(false);
+        },
+      );
+    },
+    [fail, clear],
+  );
 
   async function take(group: UpdateGroup) {
     const offer = group.offer;
@@ -63,10 +93,12 @@ export function UpdatesDrivers() {
     <PageShell className="updates-page" aria-label="Updates & Drivers">
       <PageHead title="Updates & Drivers" />
       <div className="card">
-        <div className="card-title">{page?.headline ?? "Checking what's waiting…"}</div>
+        <div className="card-title">
+          {page?.headline ?? (loading ? "Checking what's waiting…" : "Couldn't check for updates.")}
+        </div>
         {page?.driver && <div className="card-detail-line">{page.driver}</div>}
         <div className="card-buttons">
-          <button type="button" className="quiet" onClick={read} disabled={page === null}>
+          <button type="button" className="quiet" onClick={() => read(true)} disabled={loading || busy !== null}>
             Check again
           </button>
         </div>

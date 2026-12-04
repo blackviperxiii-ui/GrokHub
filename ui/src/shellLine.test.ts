@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { shellCommandOf, shownText } from "./shellLine";
 
-/** The exact message `grokhub_core::shell_line::prompt("git status")` builds. */
+/** The exact message `nyx_core::shell_line::prompt("git status")` builds. */
 const GIT_STATUS =
   "Run this shell command in the project folder, exactly as written and once, " +
   "then show me what it printed and its exit code. Don't change it or run " +

@@ -4,7 +4,7 @@
 //! beat is stale (the cabin runs the same helpers when it is open), the same
 //! rule as `net_watch`. Nothing is read while both helpers are off.
 //!
-//! GPU busy comes from `grokhub_desktop::signals` (nvidia-smi / AMD sysfs /
+//! GPU busy comes from `nyx_desktop::signals` (nvidia-smi / AMD sysfs /
 //! Windows PDH), with this process left out of the total. A PC that still
 //! can't see a game, fullscreen or GPU signal stays blind and the Settings
 //! page says so. The one-time set-up card isn't posted here: the page offers
@@ -13,9 +13,9 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use grokhub_core::rhythm;
-use grokhub_core::scheduler_lease::{read_lease, shell_may_fire};
-use grokhub_core::wind_down::{self, Busy, Machine, Step};
+use nyx_core::rhythm;
+use nyx_core::scheduler_lease::{read_lease, shell_may_fire};
+use nyx_core::wind_down::{self, Busy, Machine, Step};
 use tauri::{AppHandle, Manager};
 
 const EVERY: Duration = Duration::from_secs(60);
@@ -35,7 +35,7 @@ pub fn start(config_dir: PathBuf, app: AppHandle) {
         .name("pc-helpers".into())
         .spawn(move || loop {
             std::thread::sleep(EVERY);
-            let now = grokhub_core::now_ms();
+            let now = nyx_core::now_ms();
             let offset = crate::scheduler::utc_offset().unwrap_or(0);
             let focused = app
                 .webview_windows()
@@ -48,14 +48,14 @@ pub fn start(config_dir: PathBuf, app: AppHandle) {
                 offset,
                 focused,
                 &read_machine,
-                &grokhub_desktop::signals::sleep_pc,
+                &nyx_desktop::signals::sleep_pc,
             );
         });
 }
 
 /// One fresh reading of this PC, blocking on the OS readers.
 pub fn read_machine() -> Machine {
-    use grokhub_desktop::signals;
+    use nyx_desktop::signals;
     let external_gpu_pct = signals::external_gpu_pct(Some(std::process::id()));
     // Fullscreen is Windows-only in `signals`. When the GPU reader answered,
     // treat a missing fullscreen as clear so Linux can sleep once GPU and

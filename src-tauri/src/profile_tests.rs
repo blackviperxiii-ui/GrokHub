@@ -4,7 +4,7 @@ fn dir(tag: &str) -> std::path::PathBuf {
     let d = std::env::temp_dir().join(format!(
         "grokhub-shell-profile-{tag}-{}-{}",
         std::process::id(),
-        grokhub_core::now_ms()
+        nyx_core::now_ms()
     ));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).expect("temp dir");
@@ -135,7 +135,7 @@ fn files_that_are_not_pictures_are_refused_and_nothing_is_written() {
     std::fs::write(&empty, b"").unwrap();
     assert_eq!(install_picture(&d, &empty), Err(NOT_AN_IMAGE.to_string()));
     let big = d.join("big.png");
-    std::fs::write(&big, vec![0u8; grokhub_core::IMAGE_FILE_CAP as usize + 1]).unwrap();
+    std::fs::write(&big, vec![0u8; nyx_core::IMAGE_FILE_CAP as usize + 1]).unwrap();
     assert_eq!(install_picture(&d, &big), Err(TOO_BIG.to_string()));
     // A tiny PNG whose header claims 50000 by 50000.
     let mut bomb = png(1, 1);

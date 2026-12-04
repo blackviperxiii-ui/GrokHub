@@ -108,5 +108,15 @@ describe("onArrowFocus", () => {
     // Up and Down belong to a column, not this row.
     await userEvent.keyboard("{ArrowDown}");
     expect(screen.getByRole("button", { name: "Three" })).toHaveFocus();
+
+    // Home and End jump to the ends and reveal them.
+    group.scrollLeft = 280;
+    await userEvent.keyboard("{Home}");
+    expect(screen.getByRole("button", { name: "One" })).toHaveFocus();
+    expect(scrollTo).toHaveBeenLastCalledWith({ left: 0, behavior: "smooth" });
+    group.scrollLeft = 0;
+    await userEvent.keyboard("{End}");
+    expect(screen.getByRole("button", { name: "Four" })).toHaveFocus();
+    expect(scrollTo).toHaveBeenLastCalledWith({ left: 280, behavior: "smooth" });
   });
 });

@@ -2,8 +2,8 @@
 
 The router starts every cloud model from a profile, so it doesn't have to learn each one from scratch. Live measurement then adjusts the priors as calls come in.
 
-- **Cloud models:** `crates/grokhub-core/data/model_profiles.toml`, compiled into the app.
-- **Local models:** `crates/grokhub-core/data/local_catalog.toml` (skills and badges), updated through the signed catalog feed.
+- **Cloud models:** `crates/nyx-core/data/model_profiles.toml`, compiled into the app.
+- **Local models:** `crates/nyx-core/data/local_catalog.toml` (skills and badges), updated through the signed catalog feed.
 
 ## What a row holds
 
@@ -60,7 +60,7 @@ Direct xAI prices and windows come only from the xAI API listing, or from the pr
 
 ## Local models
 
-Every on-device chat model in `crates/grokhub-core/data/local_catalog.toml` carries a profile too, read into `LocalModel::profile`:
+Every on-device chat model in `crates/nyx-core/data/local_catalog.toml` carries a profile too, read into `LocalModel::profile`:
 
 - `params_b`, `active_b`: billions of parameters, all and active per token (they differ for a mixture of experts).
 - `ctx_max`: the context window it was trained for, known before the download.

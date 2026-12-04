@@ -17,6 +17,7 @@ import {
   type HelperWork,
   type Queue,
   type QueueProgress,
+  type QueueTask,
   type Review,
   type ReviewFinding,
   type SecretHit,
@@ -30,7 +31,7 @@ import { StatusTracker, statusFromWork } from "./Progress";
 import { TaskDetailWindow } from "./TaskDetail";
 import { inShell } from "./transport";
 import { PageHead, useModalFocus } from "./ui";
-import "./Workboard.css";
+import "./features/workboard/Workboard.css";
 
 /** How often the page reads the queue again while it is on screen. */
 export const POLL_MS = 2000;
@@ -42,7 +43,7 @@ export const LIVE_FALLBACK_MS = 15000;
 export const AGENTS_NO_CHAT =
   "No chat open yet. Send a message in Chat, and its to-dos and background tasks show up here.";
 
-export const AGENTS_EMPTY = "No jobs yet. Queued work from this chat shows up here.";
+export const AGENTS_EMPTY = "Nothing running. Background tasks and to-dos from this chat show up here.";
 
 /** The Code tab's Helpers panel, in the Editor window's Helpers tab. */
 export const TASKS_NOTE = "The lead's tasks and helpers for this session.";
@@ -262,7 +263,6 @@ export const CHECKS_BLOCKED = "In the way of a commit:";
 export const CHECKS_PASS = "Every check passes.";
 /** A test run that wrote to the project does not count for the change. */
 export const TESTS_CHANGED_FILES = "The tests changed files; run them again.";
-export const TEST_RUN_QUESTION = "Run the tests?";
 
 /** The tests check in one line, with the exact command. */
 export function testsLine(tests: TestsCheck): string {
@@ -304,7 +304,7 @@ export function secretPlace(hit: SecretHit): string {
 
 /** How the app is told a flagged line is allowed: `path:line@<tree id>`.
  * The tree id names every file's content, so the Allow holds only while the
- * folder is what the person looked at (crates/grokhub-code/src/commit.rs). */
+ * folder is what the person looked at (crates/nyx-code/src/commit.rs). */
 export function allowKey(hit: SecretHit, tree: string): string {
   return `${secretPlace(hit)}@${tree}`;
 }
@@ -423,6 +423,11 @@ function WorkConfirm({
   );
 }
 
+/** A helper has a model or progress; a command or a monitor has neither. */
+function isHelper(task: QueueTask): boolean {
+  return !!(task.model || task.progress);
+}
+
 /** A job waiting on the Queue (src-tauri/src/queue.rs `Job`, the cabin's
  * `AgentJob`). Run sends its prompt to Chat as a normal turn. */
 export interface QueuedJob {
@@ -438,6 +443,12 @@ export interface QueuedJob {
 export function queuedJobs(queue: Queue | null): QueuedJob[] {
   const jobs = (queue as { jobs?: unknown } | null)?.jobs;
   return Array.isArray(jobs) ? (jobs as QueuedJob[]) : [];
+}
+
+/** What names a queued job across reads, so a job that left the list does
+ * not hand its "running" to the one that took its place. */
+function jobKey(job: QueuedJob): string {
+  return JSON.stringify([job.threadId, job.title, job.prompt]);
 }
 
 /** The open chat's to-dos and background tasks, each task with a Stop, and
@@ -474,8 +485,8 @@ export function Agents({
   const [queue, setQueue] = useState<Queue | null>(null);
   const [note, setNote] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
-  /** Jobs started from here, by position, shown as running (the cabin's Run). */
-  const [started, setStarted] = useState<number[]>([]);
+  /** Jobs started from here, by {@link jobKey}, shown as running (the cabin's Run). */
+  const [started, setStarted] = useState<string[]>([]);
   /** The helper whose details window is open. */
   const [detail, setDetail] = useState<string | null>(null);
   /** The live helper whose Steer box is open, and what is typed in it. */
@@ -497,8 +508,6 @@ export function Agents({
   const [shipNote, setShipNote] = useState<string | null>(null);
   /** Counts the reads the person or a test run asked for. */
   const [shipAsk, setShipAsk] = useState(0);
-  /** The test command a confirm window asks about. */
-  const [testAsk, setTestAsk] = useState<string | null>(null);
   const [testing, setTesting] = useState(false);
   /** How the last test run from this panel ended. */
   const [testSaid, setTestSaid] = useState<string | null>(null);
@@ -534,7 +543,6 @@ export function Agents({
     setAskedOn(null);
     setShip(null);
     setShipNote(null);
-    setTestAsk(null);
     setTestSaid(null);
     setWaiveAsk(null);
     setAllowed([]);
@@ -762,26 +770,16 @@ export function Agents({
     }
   }
 
-  /** Runs the session's test command in its folder. The first run of a
-   * command asks with the exact command. */
-  async function runTests(confirmed?: string) {
+  /** Runs the session's test command in its folder, with no confirm. */
+  async function runTests() {
     if (!conversationId || testing) return;
     const id = conversationId;
-    setTestAsk(null);
     setTestSaid(null);
     setTesting(true);
     try {
-      let command = confirmed;
-      if (command === undefined) {
-        const plan = await codeTestPlan(null, id);
-        if (onScreen.current !== id) return;
-        if (plan.needsConfirm) {
-          setTestAsk(plan.command);
-          return;
-        }
-        command = plan.command;
-      }
-      const result = await codeTestRun(command, confirmed !== undefined, id);
+      const plan = await codeTestPlan(null, id);
+      if (onScreen.current !== id) return;
+      const result = await codeTestRun(plan.command, id);
       if (onScreen.current !== id) return;
       setTestSaid(
         result.changedFiles ? TESTS_CHANGED_FILES : result.exit === 0 ? "Tests passed." : `Tests exited with ${result.exit}.`,
@@ -853,7 +851,8 @@ export function Agents({
     }
   }
 
-  const tasks = queue?.tasks ?? [];
+  // What still runs comes first, so a long list never buries it.
+  const tasks = [...(queue?.tasks ?? [])].sort((a, b) => Number(b.live) - Number(a.live));
   const todos = queue?.todos ?? [];
   const jobs = onRun ? queuedJobs(queue) : [];
   const work = queue?.work ?? [];
@@ -905,8 +904,11 @@ export function Agents({
   // Beside the agent window the lead's tasks come first, then what runs for them.
   const hubTitle = onOpenChat ? "Tasks" : "Helpers and commands";
 
-  function run(i: number, job: QueuedJob) {
-    setStarted((now) => (now.includes(i) ? now : [...now, i]));
+  const shownTask = detail ? tasks.find((task) => task.id === detail) : undefined;
+
+  function run(job: QueuedJob) {
+    const key = jobKey(job);
+    setStarted((now) => (now.includes(key) ? now : [...now, key]));
     onRun?.(job.prompt, job.threadId);
   }
 
@@ -984,9 +986,9 @@ export function Agents({
             {jobs.map((job, i) => (
               <li key={`${i}-${job.title}`} className="card agent" aria-label={job.title}>
                 <div className="card-title">{job.title}</div>
-                <div className="card-status">{started.includes(i) ? "running" : job.status}</div>
+                <div className="card-status">{started.includes(jobKey(job)) ? "running" : job.status}</div>
                 <div className="card-buttons">
-                  <button type="button" className="quiet" onClick={() => run(i, job)}>
+                  <button type="button" className="quiet" onClick={() => run(job)}>
                     Run
                   </button>
                 </div>
@@ -1027,6 +1029,7 @@ export function Agents({
             {tasks.map((task) => {
               const progress = progressOf(task.id);
               const made = workOf(task.id);
+              const helper = isHelper(task);
               return (
                 <li
                   key={task.id}
@@ -1051,44 +1054,41 @@ export function Agents({
                     </div>
                   )}
                   {made && <div className="card-status task-work">{made}</div>}
-                  {(task.live || progress) && (
-                    <div className="card-buttons">
-                      {task.live && desktop && (
-                        <button
-                          type="button"
-                          className="quiet"
-                          aria-expanded={steering === task.id}
-                          disabled={busy !== null}
-                          onClick={() => {
-                            setSteering(steering === task.id ? null : task.id);
-                            setSteerText("");
-                          }}
-                        >
-                          Steer
-                        </button>
-                      )}
-                      {task.live && (
-                        <button
-                          type="button"
-                          className="quiet danger"
-                          disabled={busy !== null}
-                          onClick={() => void stop(task.id)}
-                        >
-                          {busy === task.id ? "Stopping…" : "Stop"}
-                        </button>
-                      )}
-                      {progress && (
-                        <button
-                          type="button"
-                          className="quiet"
-                          aria-label={`Helper ${task.id} details`}
-                          onClick={() => setDetail(task.id)}
-                        >
-                          Details
-                        </button>
-                      )}
-                    </div>
-                  )}
+                  <div className="card-buttons">
+                    {task.live && desktop && (
+                      <button
+                        type="button"
+                        className="quiet"
+                        data-steer={task.id}
+                        aria-expanded={steering === task.id}
+                        disabled={busy !== null}
+                        onClick={() => {
+                          setSteering(steering === task.id ? null : task.id);
+                          setSteerText("");
+                        }}
+                      >
+                        Steer
+                      </button>
+                    )}
+                    {task.live && (
+                      <button
+                        type="button"
+                        className="quiet danger"
+                        disabled={busy !== null}
+                        onClick={() => void stop(task.id)}
+                      >
+                        {busy === task.id ? "Stopping…" : "Stop"}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="quiet"
+                      aria-label={`${helper ? "Helper" : "Task"} ${task.id} details`}
+                      onClick={() => setDetail(task.id)}
+                    >
+                      Details
+                    </button>
+                  </div>
                   {task.live && desktop && steering === task.id && (
                     <form
                       className="agent-steer"
@@ -1105,9 +1105,15 @@ export function Agents({
                         disabled={busy === `steer:${task.id}`}
                         onChange={(event) => setSteerText(event.target.value)}
                         onKeyDown={(event) => {
-                          if (event.key === "Escape") setSteering(null);
+                          if (event.key === "Escape") {
+                            setSteering(null);
+                            section.current?.querySelector<HTMLElement>(`[data-steer="${task.id}"]`)?.focus();
+                          }
                         }}
                       />
+                      <button type="submit" disabled={busy !== null || !steerText.trim()}>
+                        {busy === `steer:${task.id}` ? "Sending…" : "Send"}
+                      </button>
                     </form>
                   )}
                 </li>
@@ -1494,17 +1500,6 @@ export function Agents({
           onClose={() => setAsk(null)}
         />
       )}
-      {testAsk !== null && (
-        <WorkConfirm
-          question={TEST_RUN_QUESTION}
-          text={testAsk}
-          yes="Run"
-          no="Cancel"
-          danger={false}
-          onConfirm={() => void runTests(testAsk)}
-          onClose={() => setTestAsk(null)}
-        />
-      )}
       {waiveAsk !== null && review?.atMs === waiveAsk.atMs && review.findings[waiveAsk.at] && (
         // Shown only while the review on screen is the one Waive was pressed
         // in: a new review closes it.
@@ -1529,8 +1524,14 @@ export function Agents({
           onClose={() => setCommitAsk(null)}
         />
       )}
-      {panel && conversationId && detail && (
-        <TaskDetailWindow conversationId={conversationId} taskId={detail} onClose={() => setDetail(null)} />
+      {conversationId && detail && (
+        <TaskDetailWindow
+          conversationId={conversationId}
+          taskId={detail}
+          label={`${shownTask && isHelper(shownTask) ? "Helper" : "Task"} ${detail}`}
+          live={!!shownTask?.live}
+          onClose={() => setDetail(null)}
+        />
       )}
     </section>
   );

@@ -8,9 +8,9 @@
 use std::path::Path;
 use std::sync::Mutex;
 
-use grokhub_core::pc_health::{self as ph, GameSession, ObserveOut, PcHealthLedger, SensorSample};
-use grokhub_core::pc_health_advice as advice;
-use grokhub_core::{PcHealthSettings, UpdateCard};
+use nyx_core::pc_health::{self as ph, GameSession, ObserveOut, PcHealthLedger, SensorSample};
+use nyx_core::pc_health_advice as advice;
+use nyx_core::{PcHealthSettings, UpdateCard};
 use serde::Serialize;
 
 /// The cabin's `app.json` key.
@@ -51,7 +51,7 @@ pub fn set_enabled(config_dir: &Path, on: bool) -> Result<View, String> {
     let mut saved = settings(config_dir);
     saved.enabled = on;
     let value = serde_json::to_value(&saved).map_err(|e| e.to_string())?;
-    grokhub_core::app_json::patch(config_dir, &[(KEY, value)])?;
+    nyx_core::app_json::patch(config_dir, &[(KEY, value)])?;
     Ok(view(config_dir))
 }
 
@@ -137,7 +137,7 @@ fn session_ended(
     match serde_json::to_string_pretty(&ledger) {
         Ok(text) => {
             if let Err(why) =
-                grokhub_core::pulse_writer::write_atomic(&ledger_path(config_dir), &text)
+                nyx_core::pulse_writer::write_atomic(&ledger_path(config_dir), &text)
             {
                 eprintln!("pc health ledger: {why}");
             }
@@ -162,7 +162,7 @@ pub fn start(dir: std::path::PathBuf) {
                 &dir,
                 &settings(&dir),
                 crate::capabilities::current().pulse,
-                grokhub_core::now_ms(),
+                nyx_core::now_ms(),
                 sensors::collect,
             );
             if let Some(card) = card {
@@ -183,14 +183,14 @@ pub fn start(_dir: std::path::PathBuf) {}
 mod sensors {
     use super::Probe;
     #[cfg(target_os = "linux")]
-    use grokhub_core::pc_health::{
+    use nyx_core::pc_health::{
         cpu_util_between, parse_amdgpu_busy, parse_cpuinfo_mhz, parse_hwmon_temp_milli,
         parse_proc_stat_cpu, temps_from_hwmon,
     };
     #[cfg(any(target_os = "linux", windows))]
-    use grokhub_core::pc_health::{game_running, nvidia_max_util, parse_nvidia_sensor_csv};
+    use nyx_core::pc_health::{game_running, nvidia_max_util, parse_nvidia_sensor_csv};
     #[cfg(any(target_os = "linux", windows))]
-    use grokhub_core::SensorSample;
+    use nyx_core::SensorSample;
 
     /// A sensor command that hasn't answered by now is killed, and that
     /// reading counts as none.
@@ -218,7 +218,7 @@ mod sensors {
     fn probe_cmd(cmd: &str, args: &[&str]) -> Option<String> {
         let mut c = std::process::Command::new(cmd);
         c.args(args);
-        grokhub_core::proc_util::output_within(&mut c, PROBE_TIMEOUT, 1024 * 1024)
+        nyx_core::proc_util::output_within(&mut c, PROBE_TIMEOUT, 1024 * 1024)
     }
 
     /// The hottest NVIDIA card's temp, use and clock, and the busiest card's
@@ -237,7 +237,7 @@ mod sensors {
 
     #[cfg(target_os = "linux")]
     fn linux(now: u64, cpu_prev: Option<(u64, u64)>) -> Probe {
-        let procs = grokhub_desktop::game_guard::processes().unwrap_or_default();
+        let procs = nyx_desktop::game_guard::processes().unwrap_or_default();
         let mut sample = SensorSample {
             at_ms: now,
             game_label: super::game_label(&procs),
@@ -277,7 +277,7 @@ mod sensors {
     fn windows(now: u64) -> Probe {
         let mut sample = SensorSample {
             at_ms: now,
-            game_label: grokhub_desktop::game_guard::windows_game_label(),
+            game_label: nyx_desktop::game_guard::windows_game_label(),
             ..Default::default()
         };
         let mut busiest = None;
@@ -287,7 +287,7 @@ mod sensors {
             sample.gpu_clock_mhz = Some(c);
             busiest = max_u;
         }
-        let game_up = grokhub_desktop::game_guard::windows_game() == Some(true)
+        let game_up = nyx_desktop::game_guard::windows_game() == Some(true)
             || game_running(&[], busiest.or(sample.gpu_util_pct));
         Probe {
             game_up,
@@ -366,7 +366,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "grokhub-shell-pc-health-{tag}-{}-{}",
             std::process::id(),
-            grokhub_core::now_ms()
+            nyx_core::now_ms()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -496,7 +496,7 @@ mod tests {
     #[test]
     fn a_finished_game_saves_the_session_and_posts_one_card_its_options_can_read() {
         let dir = temp("posts");
-        let _config = grokhub_agent::perm::ConfigGuard::set(&dir);
+        let _config = nyx_agent::perm::ConfigGuard::set(&dir);
         let mut watch = Watch::default();
         let card = session(&mut watch, &dir, &on(), 1_000_000, 70.0).expect("a card");
         assert!(

@@ -2,7 +2,7 @@
 // suggested apps (MCP Connectors), skills, local-model offer, IDE import,
 // sandbox confirmation (never turns it off), first task, and a short tour.
 import { useCallback, useEffect, useRef, useState } from "react";
-import "./Settings.css";
+import "./features/settings/Settings.css";
 import {
   addCatalogConnector,
   connectorCatalog,
@@ -50,10 +50,13 @@ const SKILL_HINTS = ["how", "viper-mode", "tdd", "verify-this", "land-it", "qa-w
 
 export function FirstRunV2({
   after,
+  auto = true,
   onAsk,
 }: {
   /** True once Auto Setup's first-run window is closed. */
   after: boolean;
+  /** False: never opens by itself; only Settings opens it. */
+  auto?: boolean;
   /** Send a first chat message (opens Chat). */
   onAsk: (text: string) => void;
 }) {
@@ -79,7 +82,7 @@ export function FirstRunV2({
 
   // Wait until Get to know you is no longer pending.
   useEffect(() => {
-    if (!after) return;
+    if (!after || !auto) return;
     let live = true;
     onboard({ act: "view" }).then(
       (reply) => {
@@ -94,7 +97,7 @@ export function FirstRunV2({
     return () => {
       live = false;
     };
-  }, [after]);
+  }, [after, auto]);
 
   useEffect(() => {
     const onOpen = (e: Event) => {
@@ -119,7 +122,7 @@ export function FirstRunV2({
 
   // When Get to know you closes (skip/save), re-check so this wizard can open.
   useEffect(() => {
-    if (!after || !onboardPending) return;
+    if (!after || !auto || !onboardPending) return;
     const timer = window.setInterval(() => {
       onboard({ act: "view" }).then(
         (reply) => {
@@ -130,7 +133,7 @@ export function FirstRunV2({
       );
     }, 800);
     return () => window.clearInterval(timer);
-  }, [after, onboardPending]);
+  }, [after, auto, onboardPending]);
 
   useEffect(() => {
     if (shown) box.current?.focus();
@@ -475,7 +478,7 @@ export function FirstRunV2({
 function LocalOffer({ view }: { view: LocalAiView | null }) {
   if (view === null) return <p className="note">Checking this PC…</p>;
   const can =
-    view.picker.models.some((m) => m.bucket === "recommended" || m.bucket === "maySlow") ||
+    view.picker.models.some((m) => m.bucket === "fast" || m.bucket === "ok" || m.bucket === "slow") ||
     view.engine.state === "ready" ||
     view.engine.state === "missing" ||
     view.status.state !== "Not set up";

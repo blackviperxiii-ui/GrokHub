@@ -2,12 +2,13 @@
 # workspace so the main workspace's Linux and Windows jobs never need the
 # webview system libraries. See docs/cross-platform/README.md.
 [package]
-name = "grokhub-shell"
-version = "3.10.0"
+name = "nyx-shell"
+version = "3.11.0"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"
 publish = false
+default-run = "nyx-agent"
 
 [workspace]
 
@@ -17,11 +18,11 @@ publish = false
 collapsible_if = "allow"
 
 [lib]
-name = "grokhub_shell"
+name = "nyx_shell"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [[bin]]
-name = "grokhub-shell"
+name = "nyx-agent"
 path = "src/main.rs"
 
 [features]
@@ -34,12 +35,12 @@ phone-smoke = []
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-grokhub-core = { path = "../crates/grokhub-core" }
-grokhub-agent = { path = "../crates/grokhub-agent" }
-grokhub-fps-probe = { path = "../crates/grokhub-fps-probe" }
+nyx-core = { path = "../crates/nyx-core" }
+nyx-agent = { path = "../crates/nyx-agent" }
+nyx-fps-probe = { path = "../crates/nyx-fps-probe" }
 # The Code tab's logic (repo view, runs, push guard, secrets, deploys, files,
 # terminal), shared with the cabin.
-grokhub-code = { path = "../crates/grokhub-code" }
+nyx-code = { path = "../crates/nyx-code" }
 tauri = { version = "2", features = ["tray-icon"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -74,9 +75,9 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
 
 # Computer-use runs on the desktop OSes only; phones never build it.
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
-grokhub-desktop = { path = "../crates/grokhub-desktop" }
+nyx-desktop = { path = "../crates/nyx-desktop" }
 # Devices → Start share runs the LAN hub in the app (hub_share.rs).
-grokhub-hub = { path = "../crates/grokhub-hub" }
+nyx-hub = { path = "../crates/nyx-hub" }
 # The composer's + button opens the system file picker (open only).
 tauri-plugin-dialog = "2.8.4"
 # Desktop basics (os_extras.rs): one running copy, the window's place and size,

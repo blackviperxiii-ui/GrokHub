@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { findLabel, findRows, findStep, itemText } from "./chatFind";
 
-// The literal cases of grokhub_core::chat_view's chat_find tests.
+// The literal cases of nyx_core::chat_view's chat_find tests.
 describe("Find in this chat", () => {
   it("finds rows ignoring case, and a blank query finds nothing", () => {
     const rows = ["Fix the Build", "nothing here", "build again", "BUILD"];

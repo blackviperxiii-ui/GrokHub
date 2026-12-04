@@ -98,37 +98,36 @@ export function ElicitCard({
         </p>
       ) : (
         <>
-          {options.length > 0 &&
-            (chips.length > 0 ? (
-              <ReplyChips chips={chips} onPick={pickChip} />
-            ) : (
-              <div className="answer-options" role="group" aria-label="Options">
-                {options.map((option) => (
-                  <button
-                    key={option.label}
-                    type="button"
-                    className={option.recommended ? "choice" : "choice quiet"}
-                    onClick={() => {
-                      setPicked(option.label);
-                      onAnswer("accept", option.label);
-                    }}
-                  >
-                    <span className="choice-label">
-                      {option.label}
-                      {option.recommended && (
-                        <>
-                          {" "}
-                          <span className="badge">Recommended</span>
-                        </>
-                      )}
-                    </span>
-                    {option.description && (
-                      <span className="choice-detail">{option.description}</span>
+          {chips.length > 0 ? (
+            <ReplyChips chips={chips} onPick={pickChip} />
+          ) : options.length > 0 ? (
+            <div className="answer-options" role="group" aria-label="Options">
+              {options.map((option) => (
+                <button
+                  key={option.label}
+                  type="button"
+                  className={option.recommended ? "choice" : "choice quiet"}
+                  onClick={() => {
+                    setPicked(option.label);
+                    onAnswer("accept", option.label);
+                  }}
+                >
+                  <span className="choice-label">
+                    {option.label}
+                    {option.recommended && (
+                      <>
+                        {" "}
+                        <span className="badge">Recommended</span>
+                      </>
                     )}
-                  </button>
-                ))}
-              </div>
-            ))}
+                  </span>
+                  {option.description && (
+                    <span className="choice-detail">{option.description}</span>
+                  )}
+                </button>
+              ))}
+            </div>
+          ) : null}
           <form className="card-buttons" onSubmit={send}>
             {item.fieldName && (
               <input

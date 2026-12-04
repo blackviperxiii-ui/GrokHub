@@ -231,6 +231,23 @@ export function BoardWatchPanel({ refresh = 0 }: Props) {
           {error}
         </p>
       )}
+      {!view && error && (
+        <button
+          type="button"
+          className="quiet"
+          onClick={() => {
+            setError(null);
+            boardWatchView().then(
+              (next) => {
+                if (next) apply(next);
+              },
+              (err) => setError(String(err)),
+            );
+          }}
+        >
+          Try again
+        </button>
+      )}
       {view && draft && (
         <>
           <div className="code-settings-card">

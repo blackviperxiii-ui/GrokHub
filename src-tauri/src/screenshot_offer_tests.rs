@@ -8,7 +8,7 @@ fn scratch(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "gh-shot-offer-{tag}-{}-{}",
         std::process::id(),
-        grokhub_core::now_ms()
+        nyx_core::now_ms()
     ));
     fs::create_dir_all(&dir).unwrap();
     dir

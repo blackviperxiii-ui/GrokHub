@@ -39,7 +39,25 @@ export function PcHelpers() {
     }
   }
 
-  if (!page) return <p className="note">{note ?? "Loading…"}</p>;
+  const retry = () => {
+    setNote(null);
+    void getPcHelpers().then(setPage, (err) => setNote(String(err)));
+  };
+
+  if (!page) {
+    return (
+      <div className="behavior" role="group" aria-label="PC helpers">
+        <p className="note">{note ?? "Loading…"}</p>
+        {note && (
+          <div className="card-buttons">
+            <button type="button" className="quiet" onClick={retry}>
+              Try again
+            </button>
+          </div>
+        )}
+      </div>
+    );
+  }
   const flip = (key: PcHelperKey) => (on: boolean) => void save(setPcHelper(key, on));
 
   return (

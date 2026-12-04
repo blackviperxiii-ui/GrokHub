@@ -1,4 +1,4 @@
-//! The Mods page: this PC's moddable games ([`grokhub_core::mods::rail`]),
+//! The Mods page: this PC's moddable games ([`nyx_core::mods::rail`]),
 //! search and browse per game over the sources the allowlist names, each
 //! game's New finds, and For you. Desktop only (`capabilities::mods`).
 //!
@@ -16,12 +16,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-use grokhub_agent::mods_net::{mod_keys, ModsNet};
-use grokhub_core::mods::allowlist::Source;
-use grokhub_core::mods::discover::{self, GameRef, Store};
-use grokhub_core::mods::rail::{self, ModGame, Rail, POOLS};
-use grokhub_core::mods::suggest::{self, Play, Prefs, Suggestion, Why};
-use grokhub_core::mods::{Browse, ModClient, ModSummary, Page, Query};
+use nyx_agent::mods_net::{mod_keys, ModsNet};
+use nyx_core::mods::allowlist::Source;
+use nyx_core::mods::discover::{self, GameRef, Store};
+use nyx_core::mods::rail::{self, ModGame, Rail, POOLS};
+use nyx_core::mods::suggest::{self, Play, Prefs, Suggestion, Why};
+use nyx_core::mods::{Browse, ModClient, ModSummary, Page, Query};
 use serde::Serialize;
 
 /// The rail is read again after this long (Battle.net's scan is not free).
@@ -127,7 +127,7 @@ pub struct ForYouRow {
 pub fn offline_note() -> String {
     format!(
         "Offline only is on, so this is what {} saw last.",
-        grokhub_core::brand::product_name()
+        nyx_core::brand::product_name()
     )
 }
 
@@ -135,7 +135,7 @@ pub fn offline_note() -> String {
 pub fn no_finds() -> String {
     format!(
         "No new finds yet. {} checks for new mods every day and lists them here.",
-        grokhub_core::brand::product_name()
+        nyx_core::brand::product_name()
     )
 }
 
@@ -178,10 +178,10 @@ pub fn rail_now(now_ms: u64) -> Rail {
             return rail.clone();
         }
     }
-    let steam = grokhub_core::steam::detect_root()
-        .map(|root| grokhub_core::steam::read_library(&root))
+    let steam = nyx_core::steam::detect_root()
+        .map(|root| nyx_core::steam::read_library(&root))
         .unwrap_or_default();
-    let bnet = grokhub_core::battlenet::detect();
+    let bnet = nyx_core::battlenet::detect();
     let fresh = rail::mod_rail(&steam, &bnet, rail::minecraft_dir().is_some());
     state().rail = Some((now_ms, fresh.clone()));
     fresh
@@ -196,7 +196,7 @@ pub fn game_source(rail: &Rail, game: &str, source: &str) -> Result<(ModGame, So
         .ok_or_else(|| {
             format!(
                 "{} doesn't mod that game.",
-                grokhub_core::brand::product_name()
+                nyx_core::brand::product_name()
             )
         })?;
     let s = Source::from_id(source)
@@ -391,7 +391,7 @@ pub fn for_you(
         },
         |game, source, q| client.cached_search(game, source, q),
         |game, pool| {
-            let installs = grokhub_core::mods::install::installed(config_dir, Some(game.entry.id));
+            let installs = nyx_core::mods::install::installed(config_dir, Some(game.entry.id));
             rail::have(game, installs, steam_root, pool)
         },
         adult_ok,

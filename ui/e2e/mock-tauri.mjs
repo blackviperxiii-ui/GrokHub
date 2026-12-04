@@ -474,20 +474,6 @@ const EMPTY_LOCAL_AI = {
   tidy: { on: false, available: false, hint: "Off. Set up a local engine and model first." },
 };
 
-const EMPTY_PULSE_SOURCES = {
-  dailyDrop: {
-    enabled: false,
-    hackerNews: false,
-    reddit: false,
-    webSearch: false,
-    github: false,
-    youtube: false,
-    rss: false,
-  },
-  askOffersEnabled: false,
-  hobbyPaths: { tips: false, projects: false },
-  releaseRadarOn: false,
-};
 const EMPTY_PULSE_AUTO = {
   fixes: [],
   reminders: false,
@@ -514,19 +500,14 @@ const EMPTY_KNOW_ME = { on: false, signals: [], lastScan: null, tags: [] };
 const EMPTY_KNOW_ME_ANSWER = { view: EMPTY_KNOW_ME, status: "" };
 
 const EMPTY_CODE_SHIP = {
-  mode: "ask",
   autoBase: "beta",
   hosts: { github: true, other: false },
   extraProtected: ["main"],
   activityKeep: 2000,
 };
-const EMPTY_CODE_TEST = { command: null };
 const EMPTY_CODE_DEPLOY = {
   deployEnabled: false,
   command: "",
-  needsConfirm: true,
-  remembered: null,
-  mode: "ask",
   blocked: "Deploy is off for this project. Turn it on in Settings → Code.",
 };
 const EMPTY_CODE_SECRETS = { names: [] };
@@ -543,7 +524,6 @@ const EMPTY_CODE_REPO = {
 const EMPTY_CODE_PROJECTS = { bound: "/home/user/GrokHub", projects: [] };
 const EMPTY_CODE_TEST_PLAN = {
   command: "cargo test --workspace --locked",
-  needsConfirm: false,
   remembered: "cargo test --workspace --locked",
 };
 const EMPTY_MODEL_LIBRARY = {
@@ -558,6 +538,7 @@ const EMPTY_MODEL_LIBRARY = {
   everything: null,
   status: { job: null, queued: 0, message: null, errors: {}, running: false },
   retired: [],
+  notices: [],
 };
 
 const LIBRARY_GAMES = {
@@ -615,13 +596,11 @@ export function initScript(theme = "ops-dark") {
     // A fresh install: no name or picture saved, no Grok sign-in.
     profile: { name: "", shownName: "You", initial: "Y", picture: null },
     localAi: EMPTY_LOCAL_AI,
-    pulseSources: EMPTY_PULSE_SOURCES,
     pulseAuto: EMPTY_PULSE_AUTO,
     steamPulse: EMPTY_STEAM_PULSE,
     knowMe: EMPTY_KNOW_ME,
     knowMeAnswer: EMPTY_KNOW_ME_ANSWER,
     codeShip: EMPTY_CODE_SHIP,
-    codeTest: EMPTY_CODE_TEST,
     codeDeploy: EMPTY_CODE_DEPLOY,
     codeSecrets: EMPTY_CODE_SECRETS,
     modelLibrary: EMPTY_MODEL_LIBRARY,
@@ -757,6 +736,9 @@ export function initScript(theme = "ops-dark") {
         case "save_personality":
         case "delete_personality":
           return fix.personality;
+        case "get_feed_prompt":
+        case "save_feed_prompt":
+          return { text: "" };
         case "get_playbooks":
         case "reset_playbook":
         case "delete_playbook":
@@ -855,9 +837,10 @@ export function initScript(theme = "ops-dark") {
         case "learned_act":
           return fix.learned;
         case "openrouter_sign_in_status":
-          return { waiting: null, card: null };
+          return { waiting: null };
         case "get_ai_models":
-        case "answer_ai_models_card":
+        case "add_ai_provider":
+        case "allow_ai_provider":
         case "remove_ai_provider":
         case "save_ai_spend":
         case "save_web_search":
@@ -873,8 +856,6 @@ export function initScript(theme = "ops-dark") {
         case "set_prompt_tidy":
         case "unload_local_model":
           return fix.localAi;
-        case "get_pulse_sources":
-          return fix.pulseSources;
         case "get_pulse_auto":
         case "set_pulse_auto_fix":
         case "set_proactive_reminders":
@@ -1015,7 +996,6 @@ export function initScript(theme = "ops-dark") {
         case "list_web_hosts":
         case "list_labs":
         case "list_interests":
-        case "list_pulse_sources":
         case "list_steam_sources":
         case "list_devices":
         case "list_library":
@@ -1068,11 +1048,7 @@ export function initScript(theme = "ops-dark") {
         case "get_code_ship":
         case "save_code_ship":
           return fix.codeShip;
-        case "code_test_remembered":
-        case "code_test_forget":
-          return fix.codeTest;
         case "code_deploy_plan":
-        case "code_deploy_forget":
           return fix.codeDeploy;
         case "code_deploy_save":
           return fix.codeDeploy;

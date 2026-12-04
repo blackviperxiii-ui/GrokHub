@@ -7,8 +7,8 @@
 
 use std::path::Path;
 
-use grokhub_agent::harness::ChangeKind;
-use grokhub_agent::perm::ConfigGuard;
+use nyx_agent::harness::ChangeKind;
+use nyx_agent::perm::ConfigGuard;
 
 use crate::slash::{Effect, Op};
 use crate::{history, projects};
@@ -26,6 +26,8 @@ pub struct Ctx<'a> {
     pub bound: &'a str,
     /// Which chats a paired browser may see; `None` on this computer.
     pub owned: Option<&'a dyn Fn(&str) -> bool>,
+    /// True only for Code sessions; normal Chat refuses vstack / coding skills & bundles.
+    pub code_session: bool,
 }
 
 /// An effect, and the folder the chat works in afterwards when it changed
@@ -61,12 +63,12 @@ fn chat<'a>(cx: &Ctx<'a>) -> Result<&'a str, String> {
     Ok(id)
 }
 
-fn saved(cx: &Ctx, id: &str) -> Result<grokhub_agent::SessionInfo, String> {
+fn saved(cx: &Ctx, id: &str) -> Result<nyx_agent::SessionInfo, String> {
     if !id.starts_with(history::PREFIX) {
         return Err(history::NOT_SHELL.into());
     }
     let _config = ConfigGuard::set(cx.config_dir);
-    grokhub_agent::load_session(id).map_err(|_| NO_CHAT.to_string())
+    nyx_agent::load_session(id).map_err(|_| NO_CHAT.to_string())
 }
 
 pub fn run(op: Op, cx: &Ctx) -> Result<Applied, String> {
@@ -132,19 +134,19 @@ pub fn run(op: Op, cx: &Ctx) -> Result<Applied, String> {
         },
         Op::Context => {
             let info = saved(cx, chat(cx)?)?;
-            let pairs = grokhub_agent::transcript_pairs(&info);
-            let turns = grokhub_core::visible_turn_count(&pairs);
-            let tokens = grokhub_core::estimate_messages(&pairs);
+            let pairs = nyx_agent::transcript_pairs(&info);
+            let turns = nyx_core::visible_turn_count(&pairs);
+            let tokens = nyx_core::estimate_messages(&pairs);
             notice(format!(
                 "{turns} {} · {tokens} tokens · {}%",
                 if turns == 1 { "turn" } else { "turns" },
-                grokhub_core::context_percent(tokens, grokhub_core::CONTEXT_BUDGET_TOKENS)
+                nyx_core::context_percent(tokens, nyx_core::CONTEXT_BUDGET_TOKENS)
             ))
         }
         Op::Usage => {
             let info = saved(cx, chat(cx)?)?;
             let u = &info.usage;
-            let line = grokhub_agent::usage_label(
+            let line = nyx_agent::usage_label(
                 u.input_tokens,
                 u.output_tokens,
                 u.reasoning_tokens,
@@ -161,17 +163,17 @@ pub fn run(op: Op, cx: &Ctx) -> Result<Applied, String> {
         Op::RewindList => {
             let id = chat(cx)?;
             let _config = ConfigGuard::set(cx.config_dir);
-            notice(grokhub_agent::format_steps(id))
+            notice(nyx_agent::format_steps(id))
         }
         Op::RewindStep(n) => {
             let id = chat(cx)?;
             let _config = ConfigGuard::set(cx.config_dir);
-            notice(grokhub_agent::restore_step(id, n)?)
+            notice(nyx_agent::restore_step(id, n)?)
         }
         Op::RewindFiles { yes } => {
             let id = chat(cx)?;
             let _config = ConfigGuard::set(cx.config_dir);
-            let steps = grokhub_agent::list_steps(id);
+            let steps = nyx_agent::list_steps(id);
             let last = steps
                 .last()
                 .ok_or("No agent file checkpoints yet. Edit a file in this chat first.")?;
@@ -185,7 +187,7 @@ pub fn run(op: Op, cx: &Ctx) -> Result<Applied, String> {
                     "/rewind files yes",
                 );
             }
-            notice(grokhub_agent::restore_step(id, last.step)?)
+            notice(nyx_agent::restore_step(id, last.step)?)
         }
         Op::Recall(query) => {
             let _config = ConfigGuard::set(cx.config_dir);
@@ -227,9 +229,9 @@ pub fn run(op: Op, cx: &Ctx) -> Result<Applied, String> {
         }
         Op::Learned(rest) => {
             let _config = ConfigGuard::set(cx.config_dir);
-            notice(grokhub_core::learn::view::run(
+            notice(nyx_core::learn::view::run(
                 &rest,
-                grokhub_core::now_ms(),
+                nyx_core::now_ms(),
             ))
         }
         Op::Learn => {
@@ -247,9 +249,12 @@ pub fn run(op: Op, cx: &Ctx) -> Result<Applied, String> {
         }
         Op::Skill(name) => {
             let _config = ConfigGuard::set(cx.config_dir);
-            let home = grokhub_core::user_home();
+            let home = nyx_core::user_home();
             let page = crate::skills::load(cx.config_dir, &work, home.as_deref());
             let want = name.trim().trim_start_matches('/');
+            if !cx.code_session && nyx_agent::is_vstack_skill_name(want) {
+                return Err(format!("/{want} is only available in Code."));
+            }
             let row = page.rows.iter().find(|r| {
                 r.name.eq_ignore_ascii_case(want)
                     || r.trigger
@@ -258,20 +263,33 @@ pub fn run(op: Op, cx: &Ctx) -> Result<Applied, String> {
                         .eq_ignore_ascii_case(want)
             });
             match row {
+                Some(r) if !cx.code_session && crate::slash::is_code_only_skill(r) => {
+                    Err(format!("/{} is only available in Code.", r.name))
+                }
+                Some(r) if cx.code_session && r.source == crate::skills::Source::Chat => {
+                    Err(format!("/{} is only available in Chat.", r.name))
+                }
+                Some(r) if r.removed => Err(format!(
+                    "{} was removed. Restore it in Skills.",
+                    r.name
+                )),
                 Some(r) if r.on => Ok(Applied {
                     effect: Effect::Mode {
                         mode: "chat",
-                        text: Some(grokhub_core::skill_use_in_chat_prompt(&r.trigger, &r.name)),
+                        text: Some(nyx_core::skill_use_in_chat_prompt(&r.trigger, &r.name)),
                     },
                     workspace: None,
                 }),
                 Some(r) => Err(format!("{} is switched off. Turn it on in Skills.", r.name)),
                 None => {
-                    if let Some(bundle) = grokhub_core::bundle_by_slug(cx.config_dir, want) {
+                    if let Some(bundle) = nyx_core::bundle_by_slug(cx.config_dir, want) {
+                        if !cx.code_session && crate::slash::is_code_only_bundle(&bundle) {
+                            return Err(format!("/{} is only available in Code.", bundle.slug()));
+                        }
                         Ok(Applied {
                             effect: Effect::Mode {
                                 mode: "chat",
-                                text: Some(grokhub_core::bundle_load_prompt(&bundle, "")),
+                                text: Some(nyx_core::bundle_load_prompt(&bundle, "")),
                             },
                             workspace: None,
                         })
@@ -283,19 +301,25 @@ pub fn run(op: Op, cx: &Ctx) -> Result<Applied, String> {
         }
         Op::SkillBundle { slug, args } => {
             let _config = ConfigGuard::set(cx.config_dir);
+            let want = slug.trim().trim_start_matches('/');
+            if !cx.code_session && nyx_agent::is_vstack_skill_name(want) {
+                return Err(format!("/{want} is only available in Code."));
+            }
             // (1) skill bundle, (2) loaded skill (respect on), (3) Unknown command.
-            if let Some(bundle) = grokhub_core::bundle_by_slug(cx.config_dir, &slug) {
+            if let Some(bundle) = nyx_core::bundle_by_slug(cx.config_dir, &slug) {
+                if !cx.code_session && crate::slash::is_code_only_bundle(&bundle) {
+                    return Err(format!("/{} is only available in Code.", bundle.slug()));
+                }
                 return Ok(Applied {
                     effect: Effect::Mode {
                         mode: "chat",
-                        text: Some(grokhub_core::bundle_load_prompt(&bundle, &args)),
+                        text: Some(nyx_core::bundle_load_prompt(&bundle, &args)),
                     },
                     workspace: None,
                 });
             }
-            let home = grokhub_core::user_home();
+            let home = nyx_core::user_home();
             let page = crate::skills::load(cx.config_dir, &work, home.as_deref());
-            let want = slug.trim().trim_start_matches('/');
             let row = page.rows.iter().find(|r| {
                 r.name.eq_ignore_ascii_case(want)
                     || r.trigger
@@ -304,13 +328,23 @@ pub fn run(op: Op, cx: &Ctx) -> Result<Applied, String> {
                         .eq_ignore_ascii_case(want)
             });
             match row {
+                Some(r) if !cx.code_session && crate::slash::is_code_only_skill(r) => {
+                    Err(format!("/{} is only available in Code.", r.name))
+                }
+                Some(r) if cx.code_session && r.source == crate::skills::Source::Chat => {
+                    Err(format!("/{} is only available in Chat.", r.name))
+                }
+                Some(r) if r.removed => Err(format!(
+                    "{} was removed. Restore it in Skills.",
+                    r.name
+                )),
                 Some(r) if r.on => {
                     let slash = if r.trigger.trim().starts_with('/') {
                         r.trigger.trim().to_string()
                     } else {
                         format!("/{}", r.name)
                     };
-                    let mut prompt = grokhub_core::skill_use_in_chat_prompt(&slash, &r.name);
+                    let mut prompt = nyx_core::skill_use_in_chat_prompt(&slash, &r.name);
                     let args = args.trim();
                     if !args.is_empty() {
                         prompt = format!("{prompt} {args}");
@@ -330,17 +364,17 @@ pub fn run(op: Op, cx: &Ctx) -> Result<Applied, String> {
         Op::SkillChanges => notice(crate::changes::report(
             cx.config_dir,
             ChangeKind::Skill,
-            grokhub_core::now_ms(),
+            nyx_core::now_ms(),
         )),
         Op::ConnectionChanges => notice(crate::changes::report(
             cx.config_dir,
             ChangeKind::Connection,
-            grokhub_core::now_ms(),
+            nyx_core::now_ms(),
         )),
         Op::AutomationChanges => notice(crate::changes::report(
             cx.config_dir,
             ChangeKind::Automation,
-            grokhub_core::now_ms(),
+            nyx_core::now_ms(),
         )),
         Op::SkillUndo(name) => notice(crate::changes::undo(
             cx.config_dir,
@@ -409,8 +443,8 @@ fn set_goal_pin(config_dir: &Path, pin: &str) -> Result<(), String> {
     if std::fs::read_to_string(&path).is_ok_and(|raw| raw.trim().is_empty()) {
         let _ = std::fs::remove_file(&path);
     }
-    grokhub_core::app_json::patch(config_dir, &[("goalPin", serde_json::json!(pin))]).map_err(|e| {
-        match grokhub_core::app_json::read(config_dir) {
+    nyx_core::app_json::patch(config_dir, &[("goalPin", serde_json::json!(pin))]).map_err(|e| {
+        match nyx_core::app_json::read(config_dir) {
             Err(_) => "The settings file can't be read, so it was left as it is.".to_string(),
             Ok(_) => e,
         }
@@ -432,7 +466,7 @@ fn goal(config_dir: &Path, arg: &str) -> Result<String, String> {
         set_goal_pin(config_dir, "")?;
         return Ok("Goal cleared".into());
     }
-    if grokhub_core::redact_secret_words(arg) != arg {
+    if nyx_core::redact_secret_words(arg) != arg {
         return Err("A goal can't hold a key or password, so nothing was pinned.".into());
     }
     let pin: String = arg.chars().take(GOAL_PIN_MAX).collect();
@@ -445,8 +479,8 @@ fn goal(config_dir: &Path, arg: &str) -> Result<String, String> {
 /// under the same consent gate the cabin uses. When "System state" is off
 /// nothing runs and the answer says how to allow it.
 fn diagnose(config_dir: &Path, session: Option<&str>) -> String {
-    use grokhub_agent::harness as hx;
-    use grokhub_agent::repair;
+    use nyx_agent::harness as hx;
+    use nyx_agent::repair;
     let ledger = hx::ConsentLedger::load(config_dir);
     let ctx = repair::DiagnoseCtx {
         config_dir,
@@ -464,15 +498,15 @@ fn diagnose(config_dir: &Path, session: Option<&str>) -> String {
 /// `/privacy`: the grants that are on and what left this computer in the
 /// last week, by destination. No content: the ledger and the log hold none.
 fn privacy_text(config_dir: &Path) -> String {
-    use grokhub_agent::harness as hx;
-    let now = grokhub_core::now_ms();
+    use nyx_agent::harness as hx;
+    let now = nyx_core::now_ms();
     let ledger = hx::ConsentLedger::load(config_dir);
     let mut out = vec![
         "/privacy — what leaves this computer".to_string(),
         String::new(),
         format!(
             "Allowed by default: {} (chats and memory in model prompts), and chat text elsewhere, logged below. Sending your memory anywhere else waits for your OK: a hard card, or a grant in Settings → Permissions.",
-            grokhub_core::DEFAULT_CONNECTOR_HOSTS.join(", ")
+            nyx_core::DEFAULT_CONNECTOR_HOSTS.join(", ")
         ),
         String::new(),
         "Grants".to_string(),
@@ -487,7 +521,7 @@ fn privacy_text(config_dir: &Path) -> String {
         };
         out.push(format!(
             "- {what}: on since {}",
-            grokhub_core::pulse::ago_label(g.granted_at, now)
+            nyx_core::pulse::ago_label(g.granted_at, now)
         ));
     }
     if !any {
@@ -534,17 +568,17 @@ fn health_text(config_dir: &Path) -> String {
     let failed: Vec<String> = automations
         .iter()
         .filter_map(|a| {
-            grokhub_core::automation_health_line(a)
+            nyx_core::automation_health_line(a)
                 .map(|line| format!("Automation {}: {line}", a.name))
         })
         .collect();
-    let input = grokhub_core::health::HealthInput {
+    let input = nyx_core::health::HealthInput {
         cabin_update: None,
         failed,
         checked: automations.len(),
-        last_dream: grokhub_core::amr::latest_dream(&config_dir.join("amr")),
+        last_dream: nyx_core::amr::latest_dream(&config_dir.join("amr")),
     };
-    grokhub_core::health::health_block(&input).replace(
+    nyx_core::health::health_block(&input).replace(
         "Updates: none pending.",
         "Updates: Settings → Updates checks for a new version.",
     )
@@ -565,7 +599,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!(
             "grokhub-shell-slash2-{name}-{}-{}",
             std::process::id(),
-            grokhub_core::now_ms()
+            nyx_core::now_ms()
         ));
         let _ = std::fs::remove_dir_all(&root);
         let (config, ws) = (root.join("cfg"), root.join("ws"));
@@ -578,8 +612,15 @@ mod tests {
         }
     }
 
-    fn go(h: &Home, line: &str) -> Result<Effect, String> {
+    fn go_in(h: &Home, line: &str, code_session: bool) -> Result<Effect, String> {
         let action = slash::parse(line, false)?;
+        if !code_session {
+            if let Some(word) = slash::command_word(line) {
+                if slash::is_code_only_command(&word) {
+                    return Err(format!("{word} is only available in Code."));
+                }
+            }
+        }
         match action {
             Action::Op(op) => {
                 let bound = h.ws.display().to_string();
@@ -590,12 +631,21 @@ mod tests {
                         conversation_id: None,
                         bound: &bound,
                         owned: None,
+                        code_session,
                     },
                 )
                 .map(|a| a.effect)
             }
             other => slash::apply(other, &h.ws),
         }
+    }
+
+    fn go(h: &Home, line: &str) -> Result<Effect, String> {
+        go_in(h, line, false)
+    }
+
+    fn go_code(h: &Home, line: &str) -> Result<Effect, String> {
+        go_in(h, line, true)
     }
 
     fn text(effect: Result<Effect, String>) -> String {
@@ -618,6 +668,7 @@ mod tests {
                     conversation_id: Some(&main),
                     bound: &bound,
                     owned: None,
+                    code_session: false,
                 },
             )
             .map(|a| a.effect);
@@ -652,7 +703,7 @@ mod tests {
         let h = home("forget");
         crate::memory::add(&h.ws, "the harbor light is green", true).expect("add");
         crate::memory::add(&h.ws, "tea at four", true).expect("add");
-        let file = grokhub_agent::global_memory_path();
+        let file = nyx_agent::global_memory_path();
 
         let asked = go(&h, "/forget harbor").expect("asks");
         let Effect::Confirm { prompt, yes } = asked else {
@@ -694,7 +745,7 @@ mod tests {
         );
         assert_eq!(text(go(&h, "/forget --yes")), "Forgot MEMORY.md");
         assert_eq!(
-            std::fs::read_to_string(grokhub_agent::global_memory_path()).expect("read"),
+            std::fs::read_to_string(nyx_agent::global_memory_path()).expect("read"),
             ""
         );
         assert_eq!(text(go(&h, "/forget")), "MEMORY.md is already empty.");
@@ -708,7 +759,7 @@ mod tests {
             "Remembered in workspace MEMORY.md"
         );
         crate::memory::add(&h.ws, "tea at four", false).expect("add");
-        let file = grokhub_agent::workspace_memory_path(&h.ws);
+        let file = nyx_agent::workspace_memory_path(&h.ws);
 
         assert_eq!(
             go(&h, "/forget ferry"),
@@ -747,7 +798,7 @@ mod tests {
         crate::memory::add(&h.ws, "one", true).expect("add");
         crate::memory::add(&h.ws, "the ferry leaves at nine", false).expect("add");
         crate::memory::add(&h.ws, "tea at four", false).expect("add");
-        let file = grokhub_agent::workspace_memory_path(&h.ws);
+        let file = nyx_agent::workspace_memory_path(&h.ws);
         assert_eq!(
             go(&h, "/forget"),
             Ok(Effect::Confirm {
@@ -769,13 +820,13 @@ mod tests {
     #[test]
     fn forget_previews_a_learned_note_and_leaves_no_copy_behind() {
         let h = home("forget-learned");
-        let store = grokhub_agent::amr_store();
+        let store = nyx_agent::amr_store();
         store.init().expect("init");
-        grokhub_core::amr::add_fact(
+        nyx_core::amr::add_fact(
             &store,
             "likes jazz",
-            grokhub_core::amr::PersonalGroup::Likes,
-            grokhub_core::now_ms(),
+            nyx_core::amr::PersonalGroup::Likes,
+            nyx_core::now_ms(),
         )
         .expect("fact");
         assert_eq!(
@@ -815,18 +866,18 @@ mod tests {
     #[test]
     fn prune_asks_with_the_notes_it_would_retire_and_keeps_them_until_yes() {
         let h = home("prune-old");
-        let store = grokhub_agent::amr_store();
+        let store = nyx_agent::amr_store();
         store.init().expect("init");
-        let old = grokhub_core::now_ms() - 200 * 86_400_000;
-        let id = grokhub_core::amr::add_fact(
+        let old = nyx_core::now_ms() - 200 * 86_400_000;
+        let id = nyx_core::amr::add_fact(
             &store,
             "maybe likes jazz",
-            grokhub_core::amr::PersonalGroup::Likes,
+            nyx_core::amr::PersonalGroup::Likes,
             old,
         )
         .expect("fact");
         let _ = id;
-        let before = grokhub_core::amr::memory_rows(&store).0.len();
+        let before = nyx_core::amr::memory_rows(&store).0.len();
         match go(&h, "/memory prune").expect("plan") {
             Effect::Confirm { prompt, yes } => {
                 assert!(prompt.starts_with("Retire "), "{prompt}");
@@ -838,7 +889,7 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
-        assert_eq!(grokhub_core::amr::memory_rows(&store).0.len(), before);
+        assert_eq!(nyx_core::amr::memory_rows(&store).0.len(), before);
     }
 
     #[test]
@@ -910,9 +961,13 @@ mod tests {
     }
 
     #[test]
-    fn backend_dev_bundle_loads_its_three_skills_at_once() {
+    fn backend_dev_bundle_loads_in_code_and_is_refused_in_chat() {
         let h = home("backend-dev-bundle");
-        match go(&h, "/backend-dev refactor the auth middleware") {
+        assert_eq!(
+            go(&h, "/backend-dev refactor the auth middleware"),
+            Err("/backend-dev is only available in Code.".to_string())
+        );
+        match go_code(&h, "/backend-dev refactor the auth middleware") {
             Ok(Effect::Mode { mode, text }) => {
                 assert_eq!(mode, "chat");
                 let body = text.expect("bundle prompt");
@@ -929,9 +984,45 @@ mod tests {
     }
 
     #[test]
-    fn slash_skill_slug_loads_builtin_and_keeps_args() {
+    fn vstack_and_builtin_coding_skills_are_gated_to_code_only() {
         let h = home("slash-skill-slug");
-        match go(&h, "/qa-walkthrough") {
+        // Chat cannot invoke /vstack, /vstack-help, /qa-walkthrough, /arena, or /skill viper-mode.
+        assert_eq!(
+            go(&h, "/vstack"),
+            Err("/vstack is only available in Code.".to_string())
+        );
+        assert_eq!(
+            go(&h, "/vstack-help"),
+            Err("/vstack-help is only available in Code.".to_string())
+        );
+        assert_eq!(
+            go(&h, "/qa-walkthrough"),
+            Err("/qa-walkthrough is only available in Code.".to_string())
+        );
+        assert_eq!(
+            go(&h, "/arena"),
+            Err("/arena is only available in Code.".to_string())
+        );
+        assert_eq!(
+            go(&h, "/skill viper-mode"),
+            Err("/viper-mode is only available in Code.".to_string())
+        );
+        assert_eq!(
+            go(&h, "/skill vstack"),
+            Err("/vstack is only available in Code.".to_string())
+        );
+
+        // Code can invoke /vstack, /qa-walkthrough (with args), and /arena.
+        match go_code(&h, "/vstack how do I pick a playbook") {
+            Ok(Effect::Mode { mode, text }) => {
+                assert_eq!(mode, "chat");
+                let body = text.expect("vstack prompt");
+                assert!(body.contains("vstack-help"), "{body}");
+                assert!(body.contains("how do I pick a playbook"), "{body}");
+            }
+            other => panic!("{other:?}"),
+        }
+        match go_code(&h, "/qa-walkthrough") {
             Ok(Effect::Mode { mode, text }) => {
                 assert_eq!(mode, "chat");
                 let body = text.expect("skill prompt");
@@ -942,7 +1033,7 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
-        match go(&h, "/qa-walkthrough check the Code tab") {
+        match go_code(&h, "/qa-walkthrough check the Code tab") {
             Ok(Effect::Mode { mode, text }) => {
                 assert_eq!(mode, "chat");
                 let body = text.expect("skill prompt");
@@ -953,7 +1044,7 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
-        match go(&h, "/arena") {
+        match go_code(&h, "/arena") {
             Ok(Effect::Mode { mode, text }) => {
                 assert_eq!(mode, "chat");
                 let body = text.expect("skill prompt");
@@ -969,6 +1060,30 @@ mod tests {
             go(&h, "/not-a-real-skill"),
             Err("Unknown command /not-a-real-skill. Type /help for the list.".into())
         );
+    }
+
+    #[test]
+    fn chat_skills_run_in_chat_are_refused_in_code_and_a_removed_one_says_so() {
+        let h = home("slash-chat-skill");
+        match go(&h, "/summarize the meeting notes") {
+            Ok(Effect::Mode { mode, text }) => {
+                assert_eq!(mode, "chat");
+                let body = text.expect("skill prompt");
+                assert!(body.contains("the meeting notes"), "{body}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            go_code(&h, "/summarize"),
+            Err("/summarize is only available in Chat.".to_string())
+        );
+        crate::skills::remove_chat(&h.config, &h.ws, None, "summarize").expect("remove");
+        assert_eq!(
+            go(&h, "/summarize"),
+            Err("summarize was removed. Restore it in Skills.".to_string())
+        );
+        crate::skills::restore_chat(&h.config, &h.ws, None, "summarize").expect("restore");
+        assert!(go(&h, "/summarize").is_ok());
     }
 
     #[test]
@@ -1031,7 +1146,7 @@ mod tests {
         // that read before the other wrote and saved after it would put the
         // other's key back to the round before.
         let saved = || {
-            let app = grokhub_core::app_json::read(dir).expect("app.json parses");
+            let app = nyx_core::app_json::read(dir).expect("app.json parses");
             (
                 app.get("goalPin")
                     .and_then(|v| v.as_str())
@@ -1051,7 +1166,7 @@ mod tests {
                 });
                 s.spawn(|| {
                     go.wait();
-                    grokhub_core::app_json::patch(dir, &[("focusStep", serde_json::json!(round))])
+                    nyx_core::app_json::patch(dir, &[("focusStep", serde_json::json!(round))])
                         .expect("patch");
                 });
             });
@@ -1147,7 +1262,7 @@ mod tests {
     #[test]
     fn diagnose_asks_first_when_system_state_is_off_and_runs_nothing() {
         let h = home("diag");
-        assert_eq!(text(go(&h, "/diagnose")), grokhub_agent::repair::SCOPE_ASK);
+        assert_eq!(text(go(&h, "/diagnose")), nyx_agent::repair::SCOPE_ASK);
     }
 
     #[test]

@@ -15,14 +15,14 @@
 
 use std::path::{Path, PathBuf};
 
-use grokhub_agent::route::{
+use nyx_agent::route::{
     local_autoconfig, local_gov, local_live, local_perf, local_sidecar, local_task,
 };
-use grokhub_core::local_discover::{self, FoundModel, Source};
-use grokhub_core::local_governor::{Level, Rules};
-use grokhub_core::local_picker::{self, BenchCache, Bucket, CpuSimd, Memory, Pick, Profile};
-use grokhub_core::local_profile::{self as lp, Gpu};
-use grokhub_core::local_setup::{self as ls, LocalModel};
+use nyx_core::local_discover::{self, FoundModel, Source};
+use nyx_core::local_governor::{Level, Rules};
+use nyx_core::local_picker::{self, BenchCache, Bucket, CpuSimd, Memory, Pick, Profile};
+use nyx_core::local_profile::{self as lp, Gpu};
+use nyx_core::local_setup::{self as ls, LocalModel};
 use serde::{Deserialize, Serialize};
 
 use crate::local_engine::{self, DraftOffer, DraftProgress, EngineInfo};
@@ -78,6 +78,9 @@ pub struct LocalAiConfig {
     pub use_idle_time: bool,
     /// Local AI slows down on battery.
     pub throttle_on_battery: bool,
+    /// Switch to a smaller, faster model on disk when measured decode falls
+    /// below 2.0 tok/s. Off by default.
+    pub auto_switch_too_slow: bool,
     pub manual: Manual,
     /// Model files the user added (`.gguf` paths). Auto scores them on merit
     /// (size, speed) alongside downloaded catalog models.
@@ -92,6 +95,7 @@ impl Default for LocalAiConfig {
             pause_for_games: true,
             use_idle_time: true,
             throttle_on_battery: true,
+            auto_switch_too_slow: false,
             manual: Manual::default(),
             own_files: Vec::new(),
             notice_seen: Vec::new(),
@@ -249,6 +253,7 @@ pub fn apply(config: &LocalAiConfig) {
     let secs = config.idle_unload_secs();
     local_perf::set_idle_unload_secs(Some(secs));
     local_sidecar::set_idle_unload_secs(secs);
+    local_sidecar::set_auto_switch_too_slow(config.auto_switch_too_slow);
 }
 
 fn save_locked(config_dir: &Path, config: &LocalAiConfig) -> Result<(), String> {
@@ -290,6 +295,8 @@ pub struct Machine {
     pub free_disk_mb: Option<u64>,
     pub simd: CpuSimd,
     pub llama_build: Option<u32>,
+    pub disk_kind: lp::DiskKind,
+    pub ram_speed_mhz: Option<u32>,
 }
 
 impl Machine {
@@ -310,6 +317,26 @@ impl Machine {
             llama_build: self.llama_build,
         }
     }
+}
+
+/// The speed tests' machine key for this reading, the same one the engine
+/// files its first-load measurement under: the live hardware profile's when
+/// there is one, else the one this reading gives.
+pub fn bench_machine_key(m: &Machine) -> String {
+    bench_key_from(m, nyx_agent::route::local_autoconfig::profile().as_ref())
+}
+
+fn bench_key_from(m: &Machine, live: Option<&lp::LocalProfile>) -> String {
+    if let Some(p) = live {
+        return nyx_agent::route::local_bench::machine_key_for_profile(p);
+    }
+    let main = m.gpus.iter().max_by_key(|g| g.vram_mb);
+    nyx_agent::route::local_bench::machine_key(
+        main.map_or("cpu", |g| g.name.as_str()),
+        m.gpus.iter().map(|g| g.vram_mb).sum(),
+        m.ram_mb.unwrap_or(0),
+        m.disk_kind,
+    )
 }
 
 /// What detection couldn't see, in words. `env` reads environment variables.
@@ -342,7 +369,7 @@ pub fn limits(m: &Machine, os: &str, env: &dyn Fn(&str) -> Option<String>) -> Ve
         out.push(format!(
             "On Wayland {} can't see which app is fullscreen, so Pause while gaming only \
              sees games it can detect.",
-            grokhub_core::brand::product_name()
+            nyx_core::brand::product_name()
         ));
     }
     out
@@ -350,9 +377,11 @@ pub fn limits(m: &Machine, os: &str, env: &dyn Fn(&str) -> Option<String>) -> Ve
 
 fn bucket_name(b: Bucket) -> &'static str {
     match b {
-        Bucket::Recommended => "recommended",
-        Bucket::MaySlow => "maySlow",
-        Bucket::Hidden => "hidden",
+        Bucket::Fast => "fast",
+        Bucket::Ok => "ok",
+        Bucket::Slow => "slow",
+        Bucket::TooSlow => "tooSlow",
+        Bucket::WontFit => "wontFit",
     }
 }
 
@@ -388,6 +417,10 @@ pub struct ModelRow {
     pub tok_s: String,
     pub license: String,
     pub badges: Vec<String>,
+    /// Its safety training was removed: the one tag every 18+ path goes by
+    /// (`local_setup::file_is_uncensored`). Hermes 4 14B shows it only as the
+    /// abliterated build.
+    pub uncensored: bool,
     pub bucket: &'static str,
     pub reason: String,
     pub preselected: bool,
@@ -408,6 +441,8 @@ pub struct FileRow {
     pub abliterated: bool,
     /// Picking it shows the notice first: a third-party file not yet seen.
     pub needs_notice: bool,
+    /// Why the GGUF safety scanner blocked this file, if any.
+    pub blocked: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -425,12 +460,13 @@ fn row(p: &Profile, x: &Pick, bench: &BenchCache) -> ModelRow {
     ModelRow {
         id: m.id.into(),
         name: m.name.into(),
-        size: ls::size_label(m.download_mb),
+        size: ls::size_label(ls::total_download_mb(m)),
         quant: m.quant.into(),
         ctx: m.ctx_default,
         tok_s: speed(p, m, bench),
         license: m.license.into(),
         badges: m.badges.iter().map(|b| b.to_string()).collect(),
+        uncensored: m.uncensored(),
         bucket: bucket_name(x.bucket),
         reason: x.reason.clone(),
         preselected: x.preselected,
@@ -438,17 +474,14 @@ fn row(p: &Profile, x: &Pick, bench: &BenchCache) -> ModelRow {
     }
 }
 
-const ABLITERATED: [&str; 3] = ["abliterat", "uncensor", "decensor"];
-
 /// A model file the user found or named.
 pub fn file_row(path: &Path, bytes: u64, source: &'static str, seen: &[String]) -> FileRow {
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let third_party = !ls::local_models().iter().any(|m| m.file == name);
-    let lower = name.to_ascii_lowercase();
-    let abliterated = ABLITERATED.iter().any(|w| lower.contains(w));
+    let third_party = !ls::local_models().iter().any(|m| m.owns_file(&name));
+    let abliterated = ls::file_is_uncensored(&name);
     let shown = path.display().to_string();
     FileRow {
         // Every catalog build is abliterated, so a first-time pick of one sees
@@ -460,12 +493,19 @@ pub fn file_row(path: &Path, bytes: u64, source: &'static str, seen: &[String]) 
         source,
         third_party,
         abliterated,
+        blocked: None,
     }
+}
+
+fn file_row_from(f: &FoundModel, seen: &[String]) -> FileRow {
+    let mut r = file_row(&f.path, f.bytes, source_name(f.source), seen);
+    r.blocked = f.blocked.clone();
+    r
 }
 
 /// The models folder keeps its `GrokHub` name on disk; it shows by the brand.
 static FOLDER_SOURCE: std::sync::LazyLock<String> =
-    std::sync::LazyLock::new(|| format!("{} models", grokhub_core::brand::product_name()));
+    std::sync::LazyLock::new(|| format!("{} models", nyx_core::brand::product_name()));
 
 fn source_name(s: Source) -> &'static str {
     match s {
@@ -485,7 +525,13 @@ pub fn picker(
     let picks = local_picker::score(p, ls::local_models(), bench);
     let mut models: Vec<ModelRow> = Vec::new();
     // In each bucket the defaults come first, then the optional makers.
-    for bucket in [Bucket::Recommended, Bucket::MaySlow, Bucket::Hidden] {
+    for bucket in [
+        Bucket::Fast,
+        Bucket::Ok,
+        Bucket::Slow,
+        Bucket::TooSlow,
+        Bucket::WontFit,
+    ] {
         for optional in [false, true] {
             models.extend(
                 picks
@@ -497,7 +543,7 @@ pub fn picker(
     }
     let on_this_pc = found
         .iter()
-        .map(|f| file_row(&f.path, f.bytes, source_name(f.source), &config.notice_seen))
+        .map(|f| file_row_from(f, &config.notice_seen))
         .collect();
     let selected = models
         .iter()
@@ -654,10 +700,10 @@ pub fn unload_now(config_dir: &Path) -> LocalAiView {
 }
 
 fn run(cmd: &str, args: &[&str]) -> Option<String> {
-    grokhub_agent::device::run(cmd, args)
+    nyx_agent::device::run(cmd, args)
 }
 
-fn read_gpus() -> (Vec<Gpu>, GpuReader) {
+pub(crate) fn read_gpus() -> (Vec<Gpu>, GpuReader) {
     let nvidia = run(
         "nvidia-smi",
         &[
@@ -692,7 +738,7 @@ fn ram_mb() -> Option<u64> {
 
 #[cfg(windows)]
 fn ram_mb() -> Option<u64> {
-    grokhub_agent::device::ram_mb()
+    nyx_agent::device::ram_mb()
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
@@ -707,7 +753,7 @@ pub(crate) fn free_disk_mb(dir: &Path) -> Option<u64> {
 
 #[cfg(windows)]
 pub(crate) fn free_disk_mb(dir: &Path) -> Option<u64> {
-    grokhub_agent::device::free_disk_mb(dir)
+    nyx_agent::device::free_disk_mb(dir)
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -717,8 +763,8 @@ pub(crate) fn free_disk_mb(_dir: &Path) -> Option<u64> {
 
 pub(crate) fn models_dir() -> Option<PathBuf> {
     Some(
-        grokhub_core::paths::user_home()?
-            .join(grokhub_core::brand::INTERNAL_ID)
+        nyx_core::paths::user_home()?
+            .join(nyx_core::brand::INTERNAL_ID)
             .join("models"),
     )
 }
@@ -741,20 +787,23 @@ pub fn read_machine(config_dir: &Path) -> Machine {
         read_gpus()
     };
     let disk_dir = models_dir().unwrap_or_else(|| config_dir.join("models"));
+    let disk_existing = existing(&disk_dir);
     Machine {
         gpus,
         reader,
         unified,
         ram_mb: ram_mb(),
-        free_disk_mb: free_disk_mb(&existing(&disk_dir)),
+        free_disk_mb: free_disk_mb(&disk_existing),
         simd: CpuSimd::detect(),
-        llama_build: grokhub_core::runtime_download::manifest_for_host()
+        llama_build: nyx_core::runtime_download::manifest_for_host()
             .and_then(|m| local_picker::build_number(&m.version)),
+        disk_kind: nyx_agent::device::disk_kind(&disk_existing),
+        ram_speed_mhz: nyx_agent::device::ram_speed_mhz(),
     }
 }
 
 fn found_models(config_dir: &Path) -> Vec<FoundModel> {
-    let Some(home) = grokhub_core::paths::user_home() else {
+    let Some(home) = nyx_core::paths::user_home() else {
         return Vec::new();
     };
     let ollama = std::env::var("OLLAMA_MODELS").ok();
@@ -762,12 +811,59 @@ fn found_models(config_dir: &Path) -> Vec<FoundModel> {
         .into_iter()
         .flatten()
         .collect();
-    local_discover::discover(&home, ollama.as_deref(), &dirs)
+    let mut out: Vec<FoundModel> = local_discover::discover(&home, ollama.as_deref(), &dirs)
         .into_iter()
         // Drafters and vision projectors pair with a model; they aren't one
         // to chat with, and loading one as the model stops the engine.
         .filter(|f| !local_sidecar::helper_gguf(&f.path))
-        .collect()
+        .collect();
+    for f in &mut out {
+        if f.blocked.is_some()
+            && let Some(root) = dirs.iter().find(|d| f.path.starts_with(d))
+            && let Ok(q) = nyx_core::gguf_scan::quarantine(&f.path, root)
+        {
+            f.path = q;
+        }
+    }
+    for root in &dirs {
+        let qdir = root.join("quarantine");
+        let Ok(entries) = std::fs::read_dir(&qdir) else {
+            continue;
+        };
+        let mut entries: Vec<_> = entries.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for e in entries {
+            let p = e.path();
+            if !p.is_file()
+                || !p
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
+            {
+                continue;
+            }
+            if out.iter().any(|f| f.path == p) {
+                continue;
+            }
+            let bytes = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+            let name = p
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let why = nyx_core::gguf_scan::scan_file(&p)
+                .err()
+                .unwrap_or_else(|| "Blocked: quarantined model file.".into());
+            out.push(FoundModel {
+                name,
+                path: p,
+                bytes,
+                source: Source::Folder,
+                sha256: None,
+                blocked: Some(why),
+            });
+        }
+    }
+    out
 }
 
 pub fn max_threads() -> u32 {
@@ -805,16 +901,37 @@ fn with_files_added_since(config_dir: &Path, mut page: LocalAiConfig) -> LocalAi
 
 /// Everything the page shows. Runs the hardware readers.
 pub fn view(config_dir: &Path) -> LocalAiView {
+    let machine = read_machine(config_dir);
+    let found = found_models(config_dir);
+    let set_up = local_sidecar::resolve_paths(config_dir).is_some();
+    view_with(
+        config_dir,
+        &machine,
+        &found,
+        local_engine::engine_info(config_dir),
+        set_up,
+        |selected| local_engine::draft_offer(config_dir, selected),
+        local_engine::draft_offers(config_dir),
+    )
+}
+
+fn view_with(
+    config_dir: &Path,
+    machine: &Machine,
+    found: &[FoundModel],
+    engine: EngineInfo,
+    set_up: bool,
+    draft_offer: impl FnOnce(&str) -> Option<DraftOffer>,
+    draft_offers: Vec<DraftOffer>,
+) -> LocalAiView {
     let config = load(config_dir).clamped(max_threads());
     note_shown(config_dir, &config.own_files);
     // A restart must still honor Advanced: apply before the page is painted.
     apply(&config);
-    let machine = read_machine(config_dir);
     let p = machine.profile();
-    let bench = BenchCache::new();
-    let picker = picker(&p, &bench, &found_models(config_dir), &config);
-    let set_up = local_sidecar::resolve_paths(config_dir).is_some();
-    let status = status(
+    let bench = BenchCache::load_for(config_dir, &bench_machine_key(machine));
+    let picker = picker(&p, &bench, found, &config);
+    let mut status = status(
         &p,
         &picker,
         &bench,
@@ -823,13 +940,16 @@ pub fn view(config_dir: &Path) -> LocalAiView {
         local_gov::level(),
         local_gov::reason(),
     );
-    let selected = picker.selected.as_str();
+    if let Some(notice) = local_gov::notice().filter(|_| set_up && status.state != "Off") {
+        status.reason = format!("{}. {notice}", status.reason);
+    }
+    let draft_offer = draft_offer(picker.selected.as_str());
     let env = |k: &str| std::env::var(k).ok();
     LocalAiView {
-        limits: limits(&machine, std::env::consts::OS, &env),
-        engine: local_engine::engine_info(config_dir),
-        draft_offer: local_engine::draft_offer(config_dir, selected),
-        draft_offers: local_engine::draft_offers(config_dir),
+        limits: limits(machine, std::env::consts::OS, &env),
+        engine,
+        draft_offer,
+        draft_offers,
         draft_progress: local_engine::draft_progress(),
         running: running(config_dir, crate::local_use::is_on(config_dir)),
         local_use: crate::local_use::view(config_dir),
@@ -854,6 +974,12 @@ pub fn model_file(path: &str, seen: &[String]) -> Result<FileRow, String> {
     if !meta.is_file() {
         return Err(format!("{} isn't a file.", path.display()));
     }
+    if let Err(why) = nyx_core::gguf_scan::scan_file(&path) {
+        if let Some(root) = models_dir().filter(|d| path.starts_with(d)) {
+            let _ = nyx_core::gguf_scan::quarantine(&path, &root);
+        }
+        return Err(why);
+    }
     Ok(file_row(&path, meta.len(), "Model file", seen))
 }
 
@@ -867,7 +993,7 @@ pub fn speed_test(config_dir: &Path) -> Result<String, String> {
     if local_sidecar::resolve_paths(config_dir).is_none() {
         return Err("Set up a local engine and model first, then run the speed test.".into());
     }
-    grokhub_agent::route::local_bench::run_for_ui()
+    nyx_agent::route::local_bench::run_for_ui()
 }
 
 /// Why the speed test won't run while Use Local AI on this computer is off.
@@ -876,7 +1002,16 @@ pub const SPEED_TEST_LOCAL_OFF: &str =
 
 /// Saves the page's choices, clamped, and reads the page again.
 pub fn save_view(config_dir: &Path, config: LocalAiConfig) -> Result<LocalAiView, String> {
-    let before = local_sidecar::find_model(config_dir);
+    save_view_with(config_dir, config, true, refreshed)
+}
+
+fn save_view_with(
+    config_dir: &Path,
+    config: LocalAiConfig,
+    watch_model_change: bool,
+    refresh: impl FnOnce(&Path) -> LocalAiView,
+) -> Result<LocalAiView, String> {
+    let before = watch_model_change.then(|| local_sidecar::find_model(config_dir));
     {
         let _held = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let config = with_files_added_since(config_dir, config);
@@ -884,10 +1019,53 @@ pub fn save_view(config_dir: &Path, config: LocalAiConfig) -> Result<LocalAiView
     }
     // A newly added (or removed) model file loads on the next request, not
     // after a restart.
-    if local_sidecar::find_model(config_dir) != before {
+    if let Some(before) = before
+        && local_sidecar::find_model(config_dir) != before
+    {
         local_sidecar::stop_global();
     }
-    Ok(refreshed(config_dir))
+    Ok(refresh(config_dir))
+}
+
+#[cfg(test)]
+pub(crate) fn view_isolated(config_dir: &Path) -> LocalAiView {
+    let machine = Machine {
+        gpus: Vec::new(),
+        reader: GpuReader::None,
+        unified: false,
+        ram_mb: Some(16_384),
+        free_disk_mb: Some(100_000),
+        simd: CpuSimd::Avx2,
+        llama_build: None,
+        disk_kind: lp::DiskKind::Unknown,
+        ram_speed_mhz: None,
+    };
+    let engine = EngineInfo {
+        state: "missing".into(),
+        version: String::new(),
+        size_label: String::new(),
+        hint: String::new(),
+        button: String::new(),
+        progress: None,
+        error: None,
+    };
+    view_with(
+        config_dir,
+        &machine,
+        &[],
+        engine,
+        false,
+        |_| None,
+        Vec::new(),
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn save_view_isolated(
+    config_dir: &Path,
+    config: LocalAiConfig,
+) -> Result<LocalAiView, String> {
+    save_view_with(config_dir, config, false, view_isolated)
 }
 
 /// Reset Advanced: the tuning and app lists go back to the defaults; the

@@ -103,9 +103,13 @@ describe("PcHelpers", () => {
     expect(screen.getByRole("switch", { name: "Help with the app I was just in" })).toHaveAttribute("aria-checked", "false");
   });
 
-  it("says why it could not load", async () => {
-    api.getPcHelpers.mockRejectedValue("locked");
+  it("says why it could not load and recovers with Try again", async () => {
+    api.getPcHelpers.mockRejectedValueOnce("locked");
+    api.getPcHelpers.mockResolvedValueOnce(FRESH);
     render(<PcHelpers />);
     expect(await screen.findByText("locked")).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByRole("switch", { name: "Help with the app I was just in" })).toBeVisible();
+    expect(api.getPcHelpers).toHaveBeenCalledTimes(2);
   });
 });

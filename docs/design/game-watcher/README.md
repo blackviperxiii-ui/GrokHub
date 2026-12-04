@@ -8,8 +8,8 @@ A small local watcher that reads a game's own event feed while the user plays. P
 
 It builds on what already exists:
 
-- `grokhub_core::game_companion` knows which Steam game is running (Linux launch wrapper or `registry.vdf`, Windows `RunningAppID`).
-- `grokhub_core::steam::SteamGame` carries `playtime_min`, the input for picking which game to support first.
+- `nyx_core::game_companion` knows which Steam game is running (Linux launch wrapper or `registry.vdf`, Windows `RunningAppID`).
+- `nyx_core::steam::SteamGame` carries `playtime_min`, the input for picking which game to support first.
 - `pc_health` already samples during a game session and posts one Pulse card after it, which is the same session shape.
 
 ## Event sources
@@ -47,14 +47,14 @@ game feed ──> adapter ──> events ──> timeline (in memory, then disk 
 
 ## Proof of concept
 
-`crates/grokhub-core/src/game_watch.rs`:
+`crates/nyx-core/src/game_watch.rs`:
 
 - `parse_cs2(body)` reads the GSI fields the watcher needs: map phase, round, round phase, winning team, the player's team, team scores, and kills and deaths.
 - `cs2_events(prev, next)` diffs two snapshots into events. A repeat snapshot adds nothing, the first snapshot is only a baseline, and a match end needs a real map phase before it and the player's side.
 - `pointers(timeline)` has two rules: three rounds lost in a row, and dying in the first 20 seconds in at least 3 of the last 5 rounds. Each fires once per time its condition turns true, with the event time it fired at.
 - `recap(timeline)` gives the score (from `MatchEnd` when present), K/D and longest win streak.
 
-Run: `cargo test -p grokhub-core --lib game_watch`.
+Run: `cargo test -p nyx-core --lib game_watch`.
 
 Adapters on the same events (also not wired in yet):
 

@@ -28,8 +28,7 @@ const api = vi.hoisted(() => ({
   gameWowAddon: vi.fn(),
   gameGw2: vi.fn(),
   gameGw2Refresh: vi.fn(),
-  gameGw2StartKey: vi.fn(),
-  gameGw2AnswerKey: vi.fn(),
+  gameGw2SaveKey: vi.fn(),
   gameGw2RemoveKey: vi.fn(),
   gameEso: vi.fn(),
   gameEsoAddon: vi.fn(),
@@ -39,8 +38,7 @@ const api = vi.hoisted(() => ({
   gameOsrsRefresh: vi.fn(),
   gameDestiny: vi.fn(),
   gameDestinyRefresh: vi.fn(),
-  gameDestinyStartKey: vi.fn(),
-  gameDestinyAnswerKey: vi.fn(),
+  gameDestinySaveKey: vi.fn(),
   gameDestinySaveName: vi.fn(),
   gameDestinyRemove: vi.fn(),
   gamePoe: vi.fn(),
@@ -347,6 +345,19 @@ describe("Library", () => {
     expect(api.libraryPlay).toHaveBeenCalledWith(1145360);
     expect(api.libraryPlay).toHaveBeenCalledTimes(1);
     expect(await screen.findByRole("status")).toHaveTextContent("Asked Steam to start Hades.");
+  });
+
+  it("drops the last Play message when another game is picked", async () => {
+    api.getLibrary.mockResolvedValue({ steamFound: true, games: GAMES });
+    api.libraryPlay.mockResolvedValue("Asked Steam to start Hades.");
+    render(<Library />);
+    await userEvent.click(await screen.findByRole("button", { name: "Hades" }));
+    const detail = within(screen.getByRole("complementary", { name: "Game details" }));
+    await userEvent.click(detail.getByRole("button", { name: "Play" }));
+    expect(await screen.findByText("Asked Steam to start Hades.")).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "Portal 2" }));
+    expect(screen.queryByText("Asked Steam to start Hades.")).not.toBeInTheDocument();
+    expect(detail.getByRole("heading", { name: "Portal 2" })).toBeVisible();
   });
 
   it("Play asks Battle.net to start the picked game", async () => {

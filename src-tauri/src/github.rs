@@ -6,8 +6,8 @@ use std::io::Read;
 use std::path::Path;
 use std::time::Duration;
 
-use grokhub_agent::harness as hx;
-use grokhub_agent::route::providers::{named_key, set_named_key, NamedKey};
+use nyx_agent::harness as hx;
+use nyx_agent::route::providers::{named_key, set_named_key, NamedKey};
 use serde::{Deserialize, Serialize};
 
 /// The token's keyring entry, which no AI provider can share.
@@ -113,7 +113,7 @@ pub(crate) fn run_at(
     let url = format!("{base}{}", tool.path());
     // The request carries the token and nothing from a chat.
     hx::guard_quiet(config_dir, &hx::EgressReq::new(&url, &[]))?;
-    let agent = grokhub_core::http::agent(grokhub_core::http::Opts {
+    let agent = nyx_core::http::agent(nyx_core::http::Opts {
         overall: Some(TIMEOUT),
         redirects: 0,
         public_only,
@@ -124,7 +124,7 @@ pub(crate) fn run_at(
         .header("authorization", &format!("Bearer {}", token.as_str()))
         .header("accept", "application/vnd.github+json")
         .header("x-github-api-version", "2022-11-28")
-        .header("user-agent", grokhub_agent::USER_AGENT)
+        .header("user-agent", nyx_agent::USER_AGENT)
         .call()
         .map_err(refused)?;
     // A redirect is not followed: the token goes to api.github.com only.
@@ -147,9 +147,9 @@ pub(crate) fn run_at(
     })
 }
 
-fn refused(err: grokhub_core::http::Error) -> String {
+fn refused(err: nyx_core::http::Error) -> String {
     match err {
-        grokhub_core::http::Error::Status {
+        nyx_core::http::Error::Status {
             code: 401, body, ..
         } => {
             format!(
@@ -157,10 +157,10 @@ fn refused(err: grokhub_core::http::Error) -> String {
                 with_message(401, &body)
             )
         }
-        grokhub_core::http::Error::Status { code, body, .. } => {
+        nyx_core::http::Error::Status { code, body, .. } => {
             format!("GitHub refused this ({}).", with_message(code, &body))
         }
-        grokhub_core::http::Error::Transport { .. } => "Couldn't reach GitHub.".into(),
+        nyx_core::http::Error::Transport { .. } => "Couldn't reach GitHub.".into(),
     }
 }
 

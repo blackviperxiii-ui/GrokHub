@@ -8,10 +8,13 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 /// Config + workspace the composer's `/` list needs to show loaded skills.
+#[derive(Clone, Copy)]
 pub struct HitsCtx<'a> {
     pub config_dir: &'a Path,
     pub workspace: &'a Path,
     pub home: Option<&'a Path>,
+    /// True only for Code sessions; normal Chat hides vstack / coding skills & commands.
+    pub code_session: bool,
 }
 
 /// Greyed rows from the full command list carry this reason: the app has
@@ -30,6 +33,8 @@ pub struct ShellCmd {
     pub run_on_pick: bool,
     /// Only the window on this computer can run it.
     pub desktop_only: bool,
+    /// Only Code tab sessions can see and run this command.
+    pub code_only: bool,
 }
 
 const fn row(cmd: &'static str, hint: &'static str, insert: &'static str) -> ShellCmd {
@@ -39,6 +44,7 @@ const fn row(cmd: &'static str, hint: &'static str, insert: &'static str) -> She
         insert,
         run_on_pick: insert.len() == cmd.len(),
         desktop_only: false,
+        code_only: false,
     }
 }
 
@@ -220,11 +226,22 @@ pub const SHELL_SLASH: &[ShellCmd] = &[
         )
     },
     row("/skill", "Run a skill…", "/skill "),
-    row(
-        "/backend-dev",
-        "Load tdd, land-it, and follow-through together",
-        "/backend-dev ",
-    ),
+    ShellCmd {
+        code_only: true,
+        ..row(
+            "/vstack",
+            "Guide to vstack coding skills and playbooks",
+            "/vstack ",
+        )
+    },
+    ShellCmd {
+        code_only: true,
+        ..row(
+            "/backend-dev",
+            "Load tdd, land-it, and follow-through together",
+            "/backend-dev ",
+        )
+    },
     row("/skills", "Open Skills", "/skills"),
     row(
         "/skills changes",
@@ -294,7 +311,6 @@ pub const SHELL_SLASH: &[ShellCmd] = &[
     row("/inspect", "Open Connectors: tools and servers", "/inspect"),
     row("/hooks", "Open Connectors", "/hooks"),
     row("/workflow", "Workflows", "/workflow"),
-    row("/worktree", "Worktrees", "/worktree"),
     row("/view-plan", "Show a saved plan", "/view-plan"),
     row(
         "/always-approve",
@@ -465,15 +481,8 @@ pub enum Effect {
     /// computer (the Yes of the card that offers a better model for a task).
     DownloadModel { id: String, name: String },
     /// `/sh <line>` or `$ <line>`: the Command page's checks on the line. A
-    /// queued line goes to the agent; a confirm asks with its own Yes.
+    /// queued line goes to the agent at once.
     Shell { check: crate::command_box::Verdict },
-    /// `/sync` or `/inhabit` with no standing grant: a card whose Send asks
-    /// the hub on its own call, so typing a line can't stand in for it.
-    HubAsk {
-        send: HubSend,
-        prompt: String,
-        note: String,
-    },
 }
 
 /// What `/sync` and `/inhabit` hand to the computers paired with this hub.
@@ -615,24 +624,51 @@ pub fn hits(draft: &str, remote: bool) -> Vec<Hit> {
     hits_with(draft, remote, None)
 }
 
+/// Whether `word` (e.g. `"/vstack"`, `"/backend-dev"`) is a Code-only command.
+pub fn is_code_only_command(word: &str) -> bool {
+    find(word).is_some_and(|c| c.code_only)
+}
+
+/// Whether a loaded skill row belongs to vstack / coding skills (Code sessions only).
+pub fn is_code_only_skill(row: &crate::skills::Row) -> bool {
+    matches!(
+        row.source,
+        crate::skills::Source::Builtin
+            | crate::skills::Source::Project
+            | crate::skills::Source::Plugin
+    ) || nyx_agent::is_vstack_skill_name(&row.name)
+}
+
+/// Whether a skill bundle belongs to vstack / coding skills (Code sessions only).
+pub fn is_code_only_bundle(bundle: &nyx_core::SkillBundle) -> bool {
+    bundle.slug().eq_ignore_ascii_case("backend-dev")
+        || bundle
+            .skills
+            .iter()
+            .any(|s| nyx_agent::is_vstack_skill_name(s))
+}
+
 /// Like [`hits`], and when `skills` is set includes every enabled loaded
 /// skill and skill bundle as a selectable row (deduped against `SHELL_SLASH`).
+/// Normal Chat (`code_session == false`) excludes `/vstack`, vstack built-in
+/// skills, project/plugin coding skills, and coding bundles.
 pub fn hits_with(draft: &str, remote: bool, skills: Option<HitsCtx<'_>>) -> Vec<Hit> {
     let t = draft.trim_start();
     if !t.starts_with('/') || t.split_whitespace().count() > 1 || t.ends_with(' ') {
         return Vec::new();
     }
     let needle = t.to_ascii_lowercase();
+    let code_session = skills.is_some_and(|cx| cx.code_session);
     let mut out: Vec<Hit> = SHELL_SLASH
         .iter()
-        .filter(|c| c.cmd.starts_with(&needle))
+        .filter(|c| (!c.code_only || code_session) && c.cmd.starts_with(&needle))
         .map(|c| shell_hit(c, remote))
         .collect();
     let with_skills = skills.is_some();
     if let Some(cx) = skills {
         push_skill_hits(&mut out, &needle, cx);
     }
-    for cabin in grokhub_core::filter_slash_hits(t, &[]) {
+    for cabin in nyx_core::filter_slash_hits(t, &[]) {
         let word = cabin.cmd.split_whitespace().next().unwrap_or("");
         if find(word).is_some() || out.iter().any(|h| h.cmd == cabin.cmd) {
             continue;
@@ -660,6 +696,12 @@ fn push_skill_hits(out: &mut Vec<Hit>, needle: &str, cx: HitsCtx<'_>) {
         if !row.on {
             continue;
         }
+        if !cx.code_session && is_code_only_skill(row) {
+            continue;
+        }
+        if cx.code_session && row.source == crate::skills::Source::Chat {
+            continue;
+        }
         let cmd = format!("/{}", row.name);
         let lower = cmd.to_ascii_lowercase();
         if !lower.starts_with(needle) {
@@ -682,7 +724,10 @@ fn push_skill_hits(out: &mut Vec<Hit>, needle: &str, cx: HitsCtx<'_>) {
             disabled: None,
         });
     }
-    for bundle in grokhub_core::list_bundles(cx.config_dir) {
+    for bundle in nyx_core::list_bundles(cx.config_dir) {
+        if !cx.code_session && is_code_only_bundle(&bundle) {
+            continue;
+        }
         let cmd = format!("/{}", bundle.slug());
         let lower = cmd.to_ascii_lowercase();
         if !lower.starts_with(needle) {
@@ -706,11 +751,16 @@ fn push_skill_hits(out: &mut Vec<Hit>, needle: &str, cx: HitsCtx<'_>) {
     }
 }
 
-/// The `/help` text: the shell's commands, one per line.
+/// The `/help` text: the shell's commands, one per line (Chat default omits Code-only rows).
 pub fn help() -> String {
+    help_for(false)
+}
+
+/// The `/help` text for either normal Chat (`code_session = false`) or Code (`code_session = true`).
+pub fn help_for(code_session: bool) -> String {
     let mut lines: Vec<String> = SHELL_SLASH
         .iter()
-        .filter(|c| !c.cmd.contains(' '))
+        .filter(|c| !c.cmd.contains(' ') && (!c.code_only || code_session))
         .map(|c| format!("{} — {}", c.insert.trim_end(), c.hint.trim_end_matches('…')))
         .collect();
     lines.push("Greyed commands in the / menu say why they don't run here.".into());
@@ -742,10 +792,16 @@ pub fn parse(line: &str, remote: bool) -> Result<Action, String> {
         other => other.to_string(),
     };
     if word == "/connections" {
-        return match grokhub_core::parse_slash(line) {
-            Some(grokhub_core::Slash::ConnectionChanges) => Ok(Action::Op(Op::ConnectionChanges)),
+        return match nyx_core::parse_slash(line) {
+            Some(nyx_core::Slash::ConnectionChanges) => Ok(Action::Op(Op::ConnectionChanges)),
             _ => Err("Use /connections changes.".into()),
         };
+    }
+    // Not in the list: it only says why it's gone.
+    if word == "/worktree" {
+        return Ok(Action::Effect(Effect::Notice {
+            text: WORKTREE_GONE.into(),
+        }));
     }
     let Some(cmd) = find(&word) else {
         // Unknown `/<slug>`: skill bundles and loaded skills (hyphenated or
@@ -755,15 +811,15 @@ pub fn parse(line: &str, remote: bool) -> Result<Action, String> {
             && slug
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-            && grokhub_core::parse_slash(line).is_none();
+            && nyx_core::parse_slash(line).is_none();
         if skillish {
             return Ok(Action::Op(Op::SkillBundle {
                 slug: slug.to_string(),
                 args: rest.to_string(),
             }));
         }
-        if grokhub_core::parse_slash(line).is_some()
-            || !grokhub_core::filter_slash_hits(&word, &[]).is_empty()
+        if nyx_core::parse_slash(line).is_some()
+            || !nyx_core::filter_slash_hits(&word, &[]).is_empty()
         {
             return Err(format!("{word} is not in this app."));
         }
@@ -792,11 +848,11 @@ pub fn parse(line: &str, remote: bool) -> Result<Action, String> {
         },
         "/connectors" => Effect::Open { view: "connectors" },
         "/import" => Effect::Import,
-        "/export" => match grokhub_core::ChatExport::parse(rest) {
-            Some(grokhub_core::ChatExport::Markdown) => Effect::Export,
-            Some(grokhub_core::ChatExport::Html) => Effect::ExportAs { format: "html" },
-            Some(grokhub_core::ChatExport::Json) => Effect::ExportAs { format: "json" },
-            None => return Err(grokhub_core::EXPORT_FORMATS_HINT.into()),
+        "/export" => match nyx_core::ChatExport::parse(rest) {
+            Some(nyx_core::ChatExport::Markdown) => Effect::Export,
+            Some(nyx_core::ChatExport::Html) => Effect::ExportAs { format: "html" },
+            Some(nyx_core::ChatExport::Json) => Effect::ExportAs { format: "json" },
+            None => return Err(nyx_core::EXPORT_FORMATS_HINT.into()),
         },
         "/retry" => Effect::Retry,
         "/undo" => Effect::Undo,
@@ -851,7 +907,7 @@ const FORGET_USAGE: &str = "Use /forget <topic>, or /forget to empty MEMORY.md."
 /// one of them. The ones that change anything are refused in a paired browser
 /// and answer with a question first; the same line with `yes` runs them.
 fn more(line: &str, word: &str, rest: &str, remote: bool) -> Option<Result<Action, String>> {
-    use grokhub_core::Slash;
+    use nyx_core::Slash;
     let mine = |op: Op| Some(Ok(Action::Op(op)));
     let on_computer = || Some(Err(format!("{word} works on your computer.")));
     match word {
@@ -873,7 +929,7 @@ fn more(line: &str, word: &str, rest: &str, remote: bool) -> Option<Result<Actio
         "/memory" if rest.is_empty() => None,
         "/memory" => {
             let (line, yes) = split_yes(line);
-            match grokhub_core::parse_slash(&line) {
+            match nyx_core::parse_slash(&line) {
                 Some(Slash::MemoryShow) => {
                     Some(Ok(Action::Effect(Effect::Open { view: "memory" })))
                 }
@@ -890,12 +946,16 @@ fn more(line: &str, word: &str, rest: &str, remote: bool) -> Option<Result<Actio
         "/learned" => mine(Op::Learned(rest.to_string())),
         "/skill" if rest.is_empty() => Some(Err("Type the skill's name after /skill.".into())),
         "/skill" => mine(Op::Skill(rest.to_string())),
+        "/vstack" => mine(Op::SkillBundle {
+            slug: "vstack-help".into(),
+            args: rest.to_string(),
+        }),
         "/backend-dev" => mine(Op::SkillBundle {
             slug: "backend-dev".into(),
             args: rest.to_string(),
         }),
         "/skills" if rest.is_empty() => None,
-        "/skills" => match grokhub_core::parse_slash(line) {
+        "/skills" => match nyx_core::parse_slash(line) {
             Some(Slash::SkillChanges) => mine(Op::SkillChanges),
             Some(Slash::SkillUndo(_) | Slash::SkillRestore(_)) if remote => on_computer(),
             Some(Slash::SkillUndo(name)) => mine(Op::SkillUndo(name)),
@@ -903,7 +963,7 @@ fn more(line: &str, word: &str, rest: &str, remote: bool) -> Option<Result<Actio
             _ => Some(Ok(Action::Effect(Effect::Open { view: "skills" }))),
         },
         "/automations" if rest.is_empty() => None,
-        "/automations" => match grokhub_core::parse_slash(line) {
+        "/automations" => match nyx_core::parse_slash(line) {
             Some(Slash::AutomationChanges) => mine(Op::AutomationChanges),
             _ => Some(Err("Use /automations changes.".into())),
         },
@@ -963,9 +1023,6 @@ fn extras(word: &str, rest: &str) -> Option<Result<Action, String>> {
         "/workflow" => fx(Effect::Notice {
             text: WORKFLOWS_GONE.into(),
         }),
-        "/worktree" => fx(Effect::Notice {
-            text: WORKTREE_GONE.into(),
-        }),
         "/view-plan" => fx(Effect::ViewPlan),
         "/always-approve" | "/auto" => fx(Effect::OpenNote {
             view: "settings",
@@ -1003,7 +1060,7 @@ fn extras(word: &str, rest: &str) -> Option<Result<Action, String>> {
 
 /// The catalog model `/download` names, by id or by name, any case.
 fn download_model(named: &str) -> Result<Effect, String> {
-    grokhub_core::local_setup::local_models()
+    nyx_core::local_setup::local_models()
         .iter()
         .find(|m| m.id.eq_ignore_ascii_case(named) || m.name.eq_ignore_ascii_case(named))
         .map(|m| Effect::DownloadModel {
@@ -1022,9 +1079,9 @@ const PROJECT_USAGE: &str =
 /// the registry the cabin parses with.
 fn op(line: &str, word: &str) -> Result<Op, String> {
     use crate::projects::Op as P;
-    use grokhub_core::Slash;
+    use nyx_core::Slash;
     let (line, yes) = split_yes(line);
-    let parsed = grokhub_core::parse_slash(&line);
+    let parsed = nyx_core::parse_slash(&line);
     Ok(match parsed {
         Some(Slash::Rename(title)) => Op::Rename(title),
         Some(Slash::Pin) => Op::Pin,
@@ -1357,17 +1414,17 @@ mod tests {
         assert_eq!(hit[0].disabled, None);
     }
 
-    fn workspace(name: &str) -> (std::path::PathBuf, grokhub_agent::perm::ConfigGuard) {
+    fn workspace(name: &str) -> (std::path::PathBuf, nyx_agent::perm::ConfigGuard) {
         let root = std::env::temp_dir().join(format!(
             "grokhub-shell-slash-{name}-{}-{}",
             std::process::id(),
-            grokhub_core::now_ms()
+            nyx_core::now_ms()
         ));
         let _ = std::fs::remove_dir_all(&root);
         let (config, ws) = (root.join("cfg"), root.join("ws"));
         std::fs::create_dir_all(&config).expect("cfg");
         std::fs::create_dir_all(&ws).expect("ws");
-        (ws, grokhub_agent::perm::ConfigGuard::set(&config))
+        (ws, nyx_agent::perm::ConfigGuard::set(&config))
     }
 
     #[test]
@@ -1404,12 +1461,12 @@ mod tests {
         use crate::projects::Op as P;
         // The cabin's own fixtures: each line parses to this `Slash` there.
         assert_eq!(
-            grokhub_core::parse_slash("/pin"),
-            Some(grokhub_core::Slash::Pin)
+            nyx_core::parse_slash("/pin"),
+            Some(nyx_core::Slash::Pin)
         );
         assert_eq!(
-            grokhub_core::parse_slash("/delete"),
-            Some(grokhub_core::Slash::Delete)
+            nyx_core::parse_slash("/delete"),
+            Some(nyx_core::Slash::Delete)
         );
         assert_eq!(op_of("/rename Pier light"), Op::Rename("Pier light".into()));
         assert_eq!(op_of("/title Pier light"), Op::Rename("Pier light".into()));
@@ -1996,7 +2053,7 @@ mod tests {
             apply(Action::Hub(HubSend::Sync), std::path::Path::new(".")),
             Err("That needs this computer's hub.".into())
         );
-        // The card's Send names what goes, in the shape the chat sends back.
+        // What goes keeps its wire shape.
         assert_eq!(
             serde_json::to_value(HubSend::Inhabit { peer: "d-1".into() }).unwrap(),
             serde_json::json!({ "what": "inhabit", "peer": "d-1" })
@@ -2021,7 +2078,6 @@ mod tests {
             "/inspect",
             "/hooks",
             "/workflow",
-            "/worktree",
             "/view-plan",
             "/always-approve",
             "/auto",
@@ -2037,6 +2093,13 @@ mod tests {
             assert_eq!(hit.disabled, None, "{cmd}");
         }
         assert!(help().contains("/palette — Command palette"));
+        assert!(
+            !help().contains("/worktree"),
+            "it only answers that it's gone"
+        );
+        assert!(hits("/worktree", false)
+            .iter()
+            .all(|h| h.cmd != "/worktree"));
     }
 
     #[test]
@@ -2081,7 +2144,7 @@ mod tests {
             Err("/plugins works on your computer.".into())
         );
         let mid =
-            grokhub_core::local_setup::model_by_id("gemma-4-12b-it-abliterated-q4_k").unwrap();
+            nyx_core::local_setup::model_by_id("gemma-4-12b-it-abliterated-q4_k").unwrap();
         let get = Ok(Action::Effect(Effect::DownloadModel {
             id: mid.id.into(),
             name: mid.name.into(),
@@ -2162,65 +2225,171 @@ mod tests {
     ) -> (
         std::path::PathBuf,
         std::path::PathBuf,
-        grokhub_agent::perm::ConfigGuard,
+        nyx_agent::perm::ConfigGuard,
     ) {
         let root = std::env::temp_dir().join(format!(
             "grokhub-shell-slash-hits-{name}-{}-{}",
             std::process::id(),
-            grokhub_core::now_ms()
+            nyx_core::now_ms()
         ));
         let _ = std::fs::remove_dir_all(&root);
         let (config, ws) = (root.join("cfg"), root.join("ws"));
         std::fs::create_dir_all(&config).expect("cfg");
         std::fs::create_dir_all(&ws).expect("ws");
-        let guard = grokhub_agent::perm::ConfigGuard::set(&config);
+        let guard = nyx_agent::perm::ConfigGuard::set(&config);
         (config, ws, guard)
     }
 
     #[test]
-    fn hits_list_synced_skills_and_exclude_disabled() {
-        let (config, ws, _guard) = hits_home("skills");
-        let ctx = HitsCtx {
+    fn chat_skills_are_listed_in_chat_not_code_and_removed_ones_drop_out() {
+        let (config, ws, _guard) = hits_home("chat-skills");
+        let chat_ctx = HitsCtx {
             config_dir: &config,
             workspace: &ws,
             home: None,
+            code_session: false,
         };
-        let qa = hits_with(
-            "/qa",
-            false,
-            Some(HitsCtx {
-                config_dir: &config,
-                workspace: &ws,
-                home: None,
-            }),
+        let code_ctx = HitsCtx {
+            code_session: true,
+            ..chat_ctx
+        };
+        assert_eq!(
+            cmds(&hits_with("/game", false, Some(chat_ctx))),
+            vec!["/game-master"]
         );
+        assert_eq!(
+            cmds(&hits_with("/game", false, Some(code_ctx))),
+            Vec::<&str>::new()
+        );
+        assert_eq!(
+            cmds(&hits_with("/summ", false, Some(chat_ctx))),
+            vec!["/summarize"]
+        );
+        assert_eq!(
+            cmds(&hits_with("/trip", false, Some(chat_ctx))),
+            vec!["/trip-planner"]
+        );
+        assert_eq!(
+            cmds(&hits_with("/trip", false, Some(code_ctx))),
+            Vec::<&str>::new()
+        );
+        assert_eq!(
+            cmds(&hits_with("/roast", false, Some(chat_ctx))),
+            vec!["/roast-and-banter"]
+        );
+        crate::skills::remove_chat(&config, &ws, None, "game-master").expect("remove");
+        assert_eq!(
+            cmds(&hits_with("/game", false, Some(chat_ctx))),
+            Vec::<&str>::new()
+        );
+        crate::skills::restore_chat(&config, &ws, None, "game-master").expect("restore");
+        assert_eq!(
+            cmds(&hits_with("/game", false, Some(chat_ctx))),
+            vec!["/game-master"]
+        );
+    }
+
+    #[test]
+    fn hits_list_synced_skills_in_code_and_gate_vstack_out_of_chat() {
+        let (config, ws, _guard) = hits_home("skills");
+        let chat_ctx = HitsCtx {
+            config_dir: &config,
+            workspace: &ws,
+            home: None,
+            code_session: false,
+        };
+        let code_ctx = HitsCtx {
+            config_dir: &config,
+            workspace: &ws,
+            home: None,
+            code_session: true,
+        };
+
+        // Normal Chat: /vstack, /vstack-help, /viper-mode, /qa-walkthrough, /arena, /architect,
+        // and /backend-dev are absent from the command list and autocomplete.
+        let chat_all = hits_with("/", false, Some(chat_ctx));
+        let chat_all_cmds = cmds(&chat_all);
+        for forbidden in [
+            "/vstack",
+            "/vstack-help",
+            "/viper-mode",
+            "/qa-walkthrough",
+            "/arena",
+            "/architect",
+            "/backend-dev",
+        ] {
+            assert!(
+                !chat_all_cmds.contains(&forbidden),
+                "normal Chat must not list {forbidden}: {chat_all_cmds:?}"
+            );
+        }
+        assert_eq!(
+            cmds(&hits_with("/vstack", false, Some(chat_ctx))),
+            Vec::<&str>::new()
+        );
+        assert_eq!(
+            cmds(&hits_with("/qa", false, Some(chat_ctx))),
+            Vec::<&str>::new()
+        );
+        assert_eq!(
+            cmds(&hits_with("/backend", false, Some(chat_ctx))),
+            Vec::<&str>::new()
+        );
+        // Non-coding commands stay available in Chat.
+        for kept in [
+            "/help",
+            "/new",
+            "/clear",
+            "/remember",
+            "/memory",
+            "/imagine",
+        ] {
+            assert!(
+                chat_all_cmds.contains(&kept),
+                "normal Chat must keep {kept}: {chat_all_cmds:?}"
+            );
+        }
+
+        // Code session: /vstack and all vstack coding skills are present in the command list.
+        let code_vstack = hits_with("/vstack", false, Some(code_ctx));
+        assert!(
+            cmds(&code_vstack).contains(&"/vstack"),
+            "expected /vstack in Code: {code_vstack:?}"
+        );
+        assert!(
+            cmds(&code_vstack).contains(&"/vstack-help"),
+            "expected /vstack-help in Code: {code_vstack:?}"
+        );
+        let qa = hits_with("/qa", false, Some(code_ctx));
         assert!(
             cmds(&qa).contains(&"/qa-walkthrough"),
             "expected /qa-walkthrough in {qa:?}"
         );
-
-        let ar = hits_with(
-            "/ar",
-            false,
-            Some(HitsCtx {
-                config_dir: &config,
-                workspace: &ws,
-                home: None,
-            }),
-        );
+        let ar = hits_with("/ar", false, Some(code_ctx));
         assert!(cmds(&ar).contains(&"/arena"), "expected /arena in {ar:?}");
         assert!(
             cmds(&ar).contains(&"/architect"),
             "expected /architect in {ar:?}"
         );
 
-        // Built-in /backend-dev stays a single SHELL_SLASH row (no bundle dup).
-        let be = hits_with("/backend", false, Some(ctx));
+        // Built-in /backend-dev stays a single SHELL_SLASH row in Code (no bundle dup).
+        let be = hits_with("/backend", false, Some(code_ctx));
         assert_eq!(
             be.iter().filter(|h| h.cmd == "/backend-dev").count(),
             1,
             "{be:?}"
         );
+
+        // A user's own non-coding Cabin skill stays available in normal Chat unless switched off.
+        let custom_dir = config.join("skills").join("daily-brief");
+        std::fs::create_dir_all(&custom_dir).expect("dir");
+        std::fs::write(
+            custom_dir.join("SKILL.md"),
+            "---\nname: daily-brief\ndescription: Summarize my morning notes\n---\n\n# daily-brief\n",
+        )
+        .expect("skill");
+        let custom_chat = hits_with("/daily", false, Some(chat_ctx));
+        assert_eq!(cmds(&custom_chat), vec!["/daily-brief"]);
 
         let off_dir = config.join("skills").join("off-skill");
         std::fs::create_dir_all(&off_dir).expect("dir");
@@ -2229,16 +2398,8 @@ mod tests {
             "---\nname: off-skill\ndescription: Switched off skill\n---\n\n# off-skill\n\n## Steps\nnone\n",
         )
         .expect("skill");
-        grokhub_agent::set_skill_off_in(&config.join("skills"), "off-skill", true).expect("off");
-        let off = hits_with(
-            "/off",
-            false,
-            Some(HitsCtx {
-                config_dir: &config,
-                workspace: &ws,
-                home: None,
-            }),
-        );
+        nyx_agent::set_skill_off_in(&config.join("skills"), "off-skill", true).expect("off");
+        let off = hits_with("/off", false, Some(code_ctx));
         assert!(
             !cmds(&off).contains(&"/off-skill"),
             "disabled skill must not appear: {off:?}"

@@ -53,7 +53,7 @@ class Facts(unittest.TestCase):
         self.assertEqual(mp._cents("-1"), None)
 
     def test_the_repo_fixture_parses(self):
-        path = os.path.join(mp.ROOT, "crates", "grokhub-core", "tests", "fixtures", "openrouter_models.json")
+        path = os.path.join(mp.ROOT, "crates", "nyx-core", "tests", "fixtures", "openrouter_models.json")
         if not os.path.exists(path):
             self.skipTest("fixture moved")
         with open(path, encoding="utf-8") as fh:

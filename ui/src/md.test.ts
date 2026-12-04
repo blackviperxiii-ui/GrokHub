@@ -3,7 +3,7 @@ import fixtures from "./md.fixtures.json";
 import { codeTokens, displayText, mdBlocks, mdLines, mdLinkOk, mdSpans, TEXT_FILE_CAP } from "./md";
 
 // md.fixtures.json is the Rust parser's output (src-tauri/src/md_fixtures.rs),
-// so these fail when the port drifts from grokhub_core::md.
+// so these fail when the port drifts from nyx_core::md.
 describe("the TypeScript parser matches the core parser", () => {
   it("has the fixtures, not an empty table", () => {
     expect(fixtures.cases.length).toBeGreaterThanOrEqual(30);

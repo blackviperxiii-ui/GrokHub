@@ -1,5 +1,5 @@
-//! Achievement nudges (`grokhub_core::steam_achievements`) and wishlist sale
-//! alerts (`grokhub_core::steam_wishlist`) on the shell, so Home's
+//! Achievement nudges (`nyx_core::steam_achievements`) and wishlist sale
+//! alerts (`nyx_core::steam_wishlist`) on the shell, so Home's
 //! Achievements and Deals tiles turn on in place and fill without the
 //! desktop app. Same files, same SteamID seal and same checks as the
 //! desktop app's Pulse sources: the SteamID is the account signed in to
@@ -9,15 +9,15 @@
 //! while switched on. Cards land in the same Pulse store the feed reads.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use grokhub_agent::harness::LearnedVault;
-use grokhub_core::amr::Sealer as _;
-use grokhub_core::pulse_sources::{self as ps, Fetched, SourceKind, SourceReq};
-use grokhub_core::steam_achievements as sa;
-use grokhub_core::steam_wishlist as sw;
+use nyx_agent::harness::LearnedVault;
+use nyx_core::amr::Sealer as _;
+use nyx_core::pulse_sources::{self as ps, Fetched, SourceKind, SourceReq};
+use nyx_core::steam_achievements as sa;
+use nyx_core::steam_wishlist as sw;
 
 const TICK: Duration = Duration::from_secs(10 * 60);
 /// After a wishlist check Steam didn't answer, the next try waits this long
@@ -95,7 +95,7 @@ pub fn start(config_dir: PathBuf) {
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_secs(60));
         loop {
-            tick(&config_dir, grokhub_core::now_ms());
+            tick(&config_dir, nyx_core::now_ms());
             std::thread::sleep(TICK);
         }
     });
@@ -103,20 +103,30 @@ pub fn start(config_dir: PathBuf) {
 
 /// Runs whichever check is on and due. One run at a time.
 pub fn tick(dir: &Path, now: u64) {
-    if !crate::capabilities::current().pulse || RUNNING.swap(true, Ordering::SeqCst) {
+    if !crate::capabilities::current().pulse {
         return;
     }
-    let post = |card| crate::pulse::add_post(dir, card).unwrap_or(false);
-    wishlist(dir, now, &mut get, &post);
-    achievements(dir, now, &mut get, &post);
-    RUNNING.store(false, Ordering::SeqCst);
+    one_run(|| {
+        let post = |card| crate::pulse::add_post(dir, card).unwrap_or(false);
+        wishlist(dir, now, &mut get, &post);
+        achievements(dir, now, &mut get, &post);
+    });
+}
+
+/// Runs `run` unless a run is already going. The flag clears even when `run`
+/// panics, so one bad check never stops every later tick.
+fn one_run(run: impl FnOnce()) {
+    let Some(_running) = crate::local_engine::Busy::claim(&RUNNING) else {
+        return;
+    };
+    run();
 }
 
 fn wishlist(
     dir: &Path,
     now: u64,
     get: &mut dyn FnMut(&str) -> Result<String, String>,
-    post: &dyn Fn(grokhub_core::UpdateCard) -> bool,
+    post: &dyn Fn(nyx_core::UpdateCard) -> bool,
 ) {
     let list = sw::load(dir);
     let failed_at = WISH_FAILED_MS.lock().map(|t| *t).unwrap_or(0);
@@ -139,7 +149,7 @@ fn wishlist(
 pub fn finish_wishlist(
     dir: &Path,
     run: sw::Run,
-    post: &dyn Fn(grokhub_core::UpdateCard) -> bool,
+    post: &dyn Fn(nyx_core::UpdateCard) -> bool,
 ) -> String {
     let saved = sw::load(dir);
     if let Some(why) = run.error {
@@ -169,7 +179,7 @@ fn achievements(
     dir: &Path,
     now: u64,
     get: &mut dyn FnMut(&str) -> Result<String, String>,
-    post: &dyn Fn(grokhub_core::UpdateCard) -> bool,
+    post: &dyn Fn(nyx_core::UpdateCard) -> bool,
 ) {
     let mut tracker = sa::load(dir);
     if !tracker.due(now) {
@@ -181,7 +191,7 @@ fn achievements(
     // Counted as a check either way; a failure shortens the wait.
     tracker.last_check_ms = now;
     let _ = sa::save(dir, &tracker);
-    let root = grokhub_core::steam::detect_root();
+    let root = nyx_core::steam::detect_root();
     let games = sa::games_to_check(dir, root.as_deref());
     let run = sa::run_check(&games, id, get);
     set_note("achievements", finish_achievements(dir, run, now, post));
@@ -192,7 +202,7 @@ pub fn finish_achievements(
     dir: &Path,
     run: sa::Run,
     now: u64,
-    post: &dyn Fn(grokhub_core::UpdateCard) -> bool,
+    post: &dyn Fn(nyx_core::UpdateCard) -> bool,
 ) -> String {
     let mut tracker = sa::load(dir);
     if !tracker.on {
@@ -214,7 +224,7 @@ pub fn finish_achievements(
     let picks = tracker.check(run.picks, run.private, allowed, now);
     let added = picks.iter().filter(|n| post(n.card(now))).count();
     let _ = sa::save(dir, &tracker);
-    grokhub_core::objectives::refresh_from_games(dir, now);
+    nyx_core::objectives::refresh_from_games(dir, now);
     if run.private {
         PRIVATE.to_string()
     } else {
@@ -227,7 +237,7 @@ fn account(dir: &Path) -> Result<u64, String> {
     if let Some(id) = open_steam_id(dir) {
         return Ok(id);
     }
-    let root = grokhub_core::steam::detect_root()
+    let root = nyx_core::steam::detect_root()
         .ok_or("Steam isn't installed on this PC, so there's nothing to check yet.")?;
     let local = sw::local_accounts(&root);
     let id = sw::pick_account(&local, sw::most_recent_account(&root)).ok_or(if local.is_empty() {
@@ -289,7 +299,7 @@ fn has_id(dir: &Path) -> bool {
 }
 
 fn can_use_local() -> bool {
-    grokhub_core::steam::detect_root()
+    nyx_core::steam::detect_root()
         .map(|root| sw::local_accounts(&root).len() == 1)
         .unwrap_or(false)
 }
@@ -357,7 +367,7 @@ pub fn set_threshold(dir: &Path, key: &str) -> Result<SteamPulse, String> {
 /// Never returns the ID. `draft` empty + `use_local` uses the single local account.
 pub fn save_id(dir: &Path, draft: &str, use_local: bool) -> Result<SteamPulse, String> {
     let id = if use_local {
-        let root = grokhub_core::steam::detect_root()
+        let root = nyx_core::steam::detect_root()
             .ok_or("Steam isn't installed on this PC, so there's nothing to check yet.")?;
         let local = sw::local_accounts(&root);
         match local.as_slice() {
@@ -434,7 +444,7 @@ pub fn check_now(dir: &Path, module: &str) -> Result<SteamPulse, String> {
         _ => return Err("That source has no check here.".into()),
     }
     let dir_owned = dir.to_path_buf();
-    std::thread::spawn(move || tick(&dir_owned, grokhub_core::now_ms()));
+    std::thread::spawn(move || tick(&dir_owned, nyx_core::now_ms()));
     Ok(pulse_status(dir))
 }
 
@@ -502,7 +512,7 @@ pub fn turn(dir: &Path, module: &str, on: bool) -> Result<String, String> {
         }
     }
     let dir = dir.to_path_buf();
-    std::thread::spawn(move || tick(&dir, grokhub_core::now_ms()));
+    std::thread::spawn(move || tick(&dir, nyx_core::now_ms()));
     Ok(line.into())
 }
 
@@ -510,6 +520,17 @@ pub fn turn(dir: &Path, module: &str, on: bool) -> Result<String, String> {
 mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    #[test]
+    fn a_panicking_run_never_stops_later_ticks() {
+        let panicked = std::panic::catch_unwind(|| one_run(|| panic!("a bad pass")));
+        assert!(panicked.is_err());
+        assert!(!RUNNING.load(std::sync::atomic::Ordering::SeqCst));
+        let mut ran = false;
+        one_run(|| ran = true);
+        assert!(ran, "the next tick runs");
+        assert!(!RUNNING.load(std::sync::atomic::Ordering::SeqCst));
+    }
 
     fn dir(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("steam-checks-{name}-{}", std::process::id()));
@@ -542,7 +563,7 @@ mod tests {
         )
         .unwrap();
         let posted = RefCell::new(Vec::new());
-        let post = |c: grokhub_core::UpdateCard| {
+        let post = |c: nyx_core::UpdateCard| {
             posted.borrow_mut().push(c.title);
             true
         };

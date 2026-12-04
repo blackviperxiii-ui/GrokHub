@@ -2,7 +2,7 @@ import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { pulseFix, type FixKind, type FixView, type PulseVerdict } from "./api";
 import { PRODUCT_NAME } from "./brand";
 import { useModalFocus } from "./ui";
-import "./Workboard.css";
+import "./features/workboard/Workboard.css";
 
 /** The note at the foot of the options window. */
 export const READ_ONLY_NOTE = `${PRODUCT_NAME} only reads sensors. It never changes fans, clocks or drivers, and never touches a game.`;

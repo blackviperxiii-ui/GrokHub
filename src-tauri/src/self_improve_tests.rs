@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
-use grokhub_agent::harness::{self as hx, VersionStatus};
-use grokhub_core::run_metrics::DomainRow;
+use nyx_agent::harness::{self as hx, VersionStatus};
+use nyx_core::run_metrics::DomainRow;
 
 use super::*;
 
@@ -136,7 +136,7 @@ fn the_view_reads_the_cabins_files() {
     );
     assert_eq!(v.domains, None);
 
-    grokhub_core::app_json::patch(&dir, &[(QUIET_KEY, true.into())]).unwrap();
+    nyx_core::app_json::patch(&dir, &[(QUIET_KEY, true.into())]).unwrap();
     let v = view(&dir, NOW);
     assert!(v.quiet);
     assert_eq!(
@@ -201,7 +201,7 @@ fn an_issue_leaves_out_the_home_folder_and_emails() {
         issue_copied(),
         format!(
             "Issue copied. Paste it on GitHub yourself; {} sent nothing.",
-            grokhub_core::brand::product_name()
+            nyx_core::brand::product_name()
         )
     );
     let _ = std::fs::remove_dir_all(&dir);

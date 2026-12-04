@@ -211,13 +211,13 @@ jobs:
               - 'rustfmt.toml'
               - 'rust-toolchain.toml'
               - '.cargo/**'
-              - 'crates/grokhub-core/**'
-              - 'crates/grokhub-agent/**'
-              - 'crates/grokhub-code/**'
-              - 'crates/grokhub-desktop/**'
-              - 'crates/grokhub-fps-probe/**'
-              - 'crates/grokhub-hub/**'
-              - 'crates/grokhub-proto/**'
+              - 'crates/nyx-core/**'
+              - 'crates/nyx-agent/**'
+              - 'crates/nyx-code/**'
+              - 'crates/nyx-desktop/**'
+              - 'crates/nyx-fps-probe/**'
+              - 'crates/nyx-hub/**'
+              - 'crates/nyx-proto/**'
               - 'Cargo.toml'
               - 'scripts/shell-fps-probe.mjs'
               - 'scripts/stage-hub-sidecar.mjs'
@@ -416,9 +416,9 @@ jobs:
       # run in parallel. nextest skips doctests; `cargo test --doc` runs them.
       - run: cargo nextest run ${{ steps.pick.outputs.pkgs }} --locked --profile ci
       - run: cargo test --doc ${{ steps.pick.outputs.pkgs }} --locked
-      - run: cargo build -p grokhub-hub
+      - run: cargo build -p nyx-hub
       - name: Hub and shim binaries exist
-        run: test -x target/debug/grokhub-hub && test -x target/debug/grokhub
+        run: test -x target/debug/nyx-hub && test -x target/debug/grokhub
 
   linux:
     needs: [changes, linux-clippy, linux-tests, shell-lint]
@@ -523,7 +523,7 @@ jobs:
   # Cross-platform recode, Phase 1 (docs/cross-platform/README.md): the
   # non-UI crates must stay portable to the Tauri targets. Check-only (clippy,
   # no tests, no bundles). macOS and iOS need Apple's toolchain, Android needs
-  # the runner's NDK for ring and bundled SQLite. grokhub-proto is the wasm
+  # the runner's NDK for ring and bundled SQLite. nyx-proto is the wasm
   # piece the web client will share.
   cross-check:
     needs: changes
@@ -534,19 +534,19 @@ jobs:
         include:
           - target: aarch64-apple-darwin
             os: macos-latest
-            crates: -p grokhub-proto -p grokhub-core -p grokhub-hub -p grokhub-agent
+            crates: -p nyx-proto -p nyx-core -p nyx-hub -p nyx-agent -p nyx-code -p nyx-desktop
           - target: x86_64-apple-darwin
             os: macos-latest
-            crates: -p grokhub-proto -p grokhub-core -p grokhub-hub -p grokhub-agent
+            crates: -p nyx-proto -p nyx-core -p nyx-hub -p nyx-agent -p nyx-code -p nyx-desktop
           - target: aarch64-apple-ios
             os: macos-latest
-            crates: -p grokhub-proto -p grokhub-core -p grokhub-hub -p grokhub-agent
+            crates: -p nyx-proto -p nyx-core -p nyx-hub -p nyx-agent -p nyx-code -p nyx-desktop
           - target: aarch64-linux-android
             os: ubuntu-latest
-            crates: -p grokhub-proto -p grokhub-core -p grokhub-hub -p grokhub-agent
+            crates: -p nyx-proto -p nyx-core -p nyx-hub -p nyx-agent -p nyx-code -p nyx-desktop
           - target: wasm32-unknown-unknown
             os: ubuntu-latest
-            crates: -p grokhub-proto
+            crates: -p nyx-proto
     name: cross-check (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
@@ -576,7 +576,7 @@ jobs:
       # rest of this job.
       - name: Sandbox tests (macOS)
         if: matrix.target == 'aarch64-apple-darwin'
-        run: cargo test --locked -p grokhub-agent --lib sandbox
+        run: cargo test --locked -p nyx-agent --lib sandbox
 
   # The Tauri desktop shell (src-tauri/ + ui/, cross-platform Phase 2). It is
   # its own Cargo workspace, so only this job needs the webview libraries.
@@ -654,7 +654,7 @@ jobs:
           driver=webkit2gtk-driver
           apt-cache policy "$driver" | grep -q 'Candidate: [0-9]' || driver=webkitgtk-webdriver
           sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev "$driver" xvfb
-      # Windows and macOS bundle grokhub-hub as a sidecar
+      # Windows and macOS bundle nyx-hub as a sidecar
       # (src-tauri/tauri.{windows,macos}.conf.json). Tauri's build script
       # checks the staged binary exists, so it goes in before any src-tauri
       # cargo step. Linux ships it as a package file instead.
@@ -662,7 +662,7 @@ jobs:
       # (they do not need it). Beta pushes pass --profile dev so the build
       # reuses target/debug from the windows-test cache. Tags, nightly and
       # manual runs keep the release profile because they still bundle.
-      - name: Stage the grokhub-hub sidecar
+      - name: Stage the nyx-hub sidecar
         if: runner.os != 'Linux'
         shell: bash
         run: |
@@ -762,7 +762,7 @@ jobs:
         env:
           SMOKE_WEB: "1"
           SMOKE_SHOTS: smoke-shots
-        run: xvfb-run -a -s "-screen 0 1280x900x24" node ui/e2e/smoke.mjs src-tauri/target/debug/grokhub-shell
+        run: xvfb-run -a -s "-screen 0 1280x900x24" node ui/e2e/smoke.mjs src-tauri/target/debug/nyx-agent
       # msedgedriver must match the WebView2 runtime the shell runs on, which
       # can differ from the runner's Edge, so fetch the driver for that version.
       - name: msedgedriver for WebView2
@@ -779,7 +779,7 @@ jobs:
         if: matrix.part == 'build' && runner.os == 'Windows'
         env:
           SMOKE_SHOTS: smoke-shots
-        run: node ui/e2e/smoke.mjs src-tauri/target/debug/grokhub-shell.exe
+        run: node ui/e2e/smoke.mjs src-tauri/target/debug/nyx-agent.exe
       # One screenshot per walked screen, for the parity walk.
       - name: Smoke screenshots
         if: always() && matrix.part == 'build' && runner.os != 'macOS'
@@ -1018,11 +1018,11 @@ jobs:
           shared-key: windows-release
           cache-on-failure: true
           save-if: ${{ github.event_name == 'push' || inputs.nightly == true }}
-      - run: cargo build --release --locked -p grokhub-hub
+      - run: cargo build --release --locked -p nyx-hub
       - name: Hub binary exists
         shell: pwsh
         run: |
-          if (-not (Test-Path target/release/grokhub-hub.exe)) { throw 'missing grokhub-hub.exe' }
+          if (-not (Test-Path target/release/nyx-hub.exe)) { throw 'missing nyx-hub.exe' }
       - name: No Electron leftover
         shell: pwsh
         run: |

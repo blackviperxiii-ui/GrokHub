@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use grokhub_core::{
+use nyx_core::{
     ingest, user_home, ErrorCategory, ErrorReport, HealAction, HealExecutor, HealOutcome,
     IngestInput, ReportStore,
 };
@@ -82,8 +82,8 @@ fn reset_corrupt_settings(config_dir: &Path) -> Result<(), String> {
         std::fs::copy(&backup, &app).map_err(|e| e.to_string())?;
         return Ok(());
     }
-    let _ = grokhub_core::recovered::quarantine(&app, grokhub_core::recovered::RESTORED_DEFAULTS);
-    grokhub_core::pulse_writer::write_atomic(&app, "{\n}\n")
+    let _ = nyx_core::recovered::quarantine(&app, nyx_core::recovered::RESTORED_DEFAULTS);
+    nyx_core::pulse_writer::write_atomic(&app, "{\n}\n")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -136,7 +136,7 @@ pub fn report(
         category,
         message: message.into(),
         stack: stack.into(),
-        occurred_at_ms: grokhub_core::now_ms(),
+        occurred_at_ms: nyx_core::now_ms(),
         app_version: shell_update::version(),
         commit: commit_short(),
         os: std::env::consts::OS.into(),
@@ -165,8 +165,8 @@ pub fn export(config_dir: &Path, save: bool) -> Result<Export, String> {
         }
         let stamp = std::time::SystemTime::now();
         let zip_path =
-            grokhub_core::diagnostics::diagnostics_zip_path_in(config_dir, stamp).map(|p| {
-                let name = format!("error-reports-{}.zip", grokhub_core::now_ms());
+            nyx_core::diagnostics::diagnostics_zip_path_in(config_dir, stamp).map(|p| {
+                let name = format!("error-reports-{}.zip", nyx_core::now_ms());
                 p.with_file_name(name)
             })?;
         if let Some(parent) = zip_path.parent() {
@@ -210,7 +210,8 @@ fn parse_category(raw: &str) -> Result<ErrorCategory, String> {
 }
 
 fn commit_short() -> String {
-    option_env!("GROKHUB_SHELL_COMMIT")
+    option_env!("NYX_SHELL_COMMIT")
+        .or(option_env!("GROKHUB_SHELL_COMMIT"))
         .or(option_env!("GIT_COMMIT"))
         .unwrap_or("unknown")
         .chars()
@@ -236,7 +237,7 @@ mod tests {
 
     #[test]
     fn report_redacts_and_stores_locally() {
-        let dir = std::env::temp_dir().join(format!("gh-err-{}", grokhub_core::now_ms()));
+        let dir = std::env::temp_dir().join(format!("gh-err-{}", nyx_core::now_ms()));
         std::fs::create_dir_all(&dir).unwrap();
         let row = report(
             &dir,
@@ -259,7 +260,7 @@ mod tests {
 
     #[test]
     fn corrupt_settings_reset_uses_backup_only() {
-        let dir = std::env::temp_dir().join(format!("gh-err-set-{}", grokhub_core::now_ms()));
+        let dir = std::env::temp_dir().join(format!("gh-err-set-{}", nyx_core::now_ms()));
         std::fs::create_dir_all(&dir).unwrap();
         let app = dir.join("app.json");
         std::fs::write(&app, "not-json{{{").unwrap();
@@ -274,7 +275,7 @@ mod tests {
     /// file with guard values is left alone.
     #[test]
     fn heal_refuses_to_loosen_safety_guards_and_keeps_literal_values() {
-        let dir = std::env::temp_dir().join(format!("gh-err-safe-{}", grokhub_core::now_ms()));
+        let dir = std::env::temp_dir().join(format!("gh-err-safe-{}", nyx_core::now_ms()));
         std::fs::create_dir_all(&dir).unwrap();
 
         let shell_body = "{\n  \"approvals\": \"ask\",\n  \"desktopControl\": false\n}\n";
@@ -288,7 +289,7 @@ mod tests {
         std::fs::write(&app, app_body).unwrap();
 
         assert_eq!(
-            grokhub_core::playbook(ErrorCategory::Settings),
+            nyx_core::playbook(ErrorCategory::Settings),
             &[HealAction::ResetCorruptSettings]
         );
 
@@ -297,7 +298,7 @@ mod tests {
             last: Vec::new(),
         };
         let (attempts, outcome) =
-            grokhub_core::run_playbook(ErrorCategory::Settings, &mut healer, 1_000, None);
+            nyx_core::run_playbook(ErrorCategory::Settings, &mut healer, 1_000, None);
         assert_eq!(outcome, HealOutcome::Healed);
         assert_eq!(healer.last, vec![HealAction::ResetCorruptSettings]);
         assert_eq!(attempts.len(), 1);
@@ -331,7 +332,7 @@ mod tests {
 
     #[test]
     fn markdown_export_has_no_chat_toggle_fields() {
-        let md = grokhub_core::report_markdown(&ErrorReport {
+        let md = nyx_core::report_markdown(&ErrorReport {
             id: "er-1".into(),
             fingerprint: "fp".into(),
             category: ErrorCategory::Other,

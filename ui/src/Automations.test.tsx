@@ -106,6 +106,13 @@ describe("Automations", () => {
     ).toBe("checks `uptime` first, without AI");
   });
 
+  it("row copy survives a payload that leaves its strings out", () => {
+    const partial = row({ checkCommand: undefined, wait: null, lifecycle: undefined } as unknown as Partial<AutomationRow>);
+    expect(checkLine(partial)).toBeNull();
+    expect(waitLine(partial)).toBeNull();
+    expect(lifecycleLine(partial)).toBeNull();
+  });
+
   it("waitLine and lifecycleLine show wait and phases", () => {
     expect(waitLine(row({}))).toBeNull();
     expect(waitLine(row({ wait: "waits until `file:/tmp/ready`" }))).toBe(
@@ -503,6 +510,32 @@ describe("Automations edit and schedule", () => {
     pathInput.focus();
     await userEvent.keyboard("{Escape}");
     expect(within(bpCard).queryByLabelText("Disk watch Path")).toBeNull();
+  });
+
+  it("offers Try again when initial load fails and recovers on retry", async () => {
+    api.listAutomations
+      .mockRejectedValueOnce("automations.json is unreadable")
+      .mockResolvedValueOnce([row({ id: "a-ok", name: "Morning brief" })]);
+    render(<Automations />);
+    expect(await screen.findByRole("alert")).toHaveTextContent("automations.json is unreadable");
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByRole("listitem", { name: "Morning brief" })).toBeInTheDocument();
+  });
+
+  it("disables Add while an automation is being created to prevent duplicates", async () => {
+    let resolveAdd: (rows: AutomationRow[]) => void = () => {};
+    api.listAutomations.mockResolvedValue([]);
+    api.addAutomation.mockImplementation(
+      () => new Promise<AutomationRow[]>((resolve) => (resolveAdd = resolve)),
+    );
+    render(<Automations />);
+    const input = await screen.findByLabelText("New automation");
+    await userEvent.type(input, "every day at 8am check disk");
+    await userEvent.click(screen.getByRole("button", { name: "Add" }));
+    expect(screen.getByRole("button", { name: "Adding…" })).toBeDisabled();
+    expect(api.addAutomation).toHaveBeenCalledTimes(1);
+    resolveAdd([row({ id: "a-disk", name: "Disk check" })]);
+    expect(await screen.findByRole("listitem", { name: "Disk check" })).toBeInTheDocument();
   });
 });
 

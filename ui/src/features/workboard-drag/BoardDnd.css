@@ -7,7 +7,7 @@
 }
 
 .workboard.page-shell .card.board-card:has(> .card-grip) .work-head {
-  padding-right: var(--space-24);
+  margin-right: var(--space-24);
 }
 
 .workboard.page-shell .card-grip {

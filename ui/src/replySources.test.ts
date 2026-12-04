@@ -4,7 +4,7 @@ import { sourceHost, splitSources } from "./replySources";
 
 // replySources.fixtures.json is the Rust split's output
 // (src-tauri/src/reply_sources_fixtures.rs), so these fail when the port
-// drifts from grokhub_core::reply_sources.
+// drifts from nyx_core::reply_sources.
 describe("the TypeScript Sources split matches the core split", () => {
   it("has the fixtures, not an empty table", () => {
     expect(fixtures.cases.length).toBeGreaterThanOrEqual(45);

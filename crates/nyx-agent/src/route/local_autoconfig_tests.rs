@@ -1,0 +1,2368 @@
+use super::*;
+use nyx_core::local_picker::CpuSimd;
+use nyx_core::local_profile::{CpuInfo, Gpu, GpuVendor, PowerInfo, Thermal};
+
+fn gpu(vendor: GpuVendor, name: &str, vram_mb: u64, free: Option<u64>) -> Gpu {
+    Gpu {
+        vendor,
+        name: name.into(),
+        vram_mb,
+        free_vram_mb: free,
+        integrated: false,
+        unified: false,
+        driver: "580.95.05".into(),
+    }
+}
+
+fn machine(gpus: Vec<Gpu>, ram_mb: u64, free_ram_mb: Option<u64>, cpu: CpuInfo) -> LocalProfile {
+    LocalProfile {
+        os: "linux",
+        arch: "x86_64",
+        gpus,
+        cpu,
+        ram_mb,
+        free_ram_mb,
+        power: PowerInfo::default(),
+        thermal: Thermal::Nominal,
+        free_disk_mb: 500_000,
+        disk_kind: nyx_core::local_profile::DiskKind::Unknown,
+        ram_speed_mhz: None,
+    }
+}
+
+fn rtx_4070_laptop() -> LocalProfile {
+    machine(
+        vec![gpu(
+            GpuVendor::Nvidia,
+            "NVIDIA GeForce RTX 4070",
+            12_282,
+            Some(11_500),
+        )],
+        32_768,
+        Some(24_000),
+        CpuInfo::new(16, 8, 0, CpuSimd::Avx2),
+    )
+}
+
+/// Gemma-4-12B-shaped: 48 layers, 8 KV heads of 256.
+fn dense_12b() -> GgufMeta {
+    GgufMeta {
+        arch: "gemma4".into(),
+        block_count: 48,
+        context_length: 131_072,
+        embedding_length: 3_840,
+        head_count: 16,
+        head_count_kv: 8,
+        key_length: 256,
+        value_length: 256,
+        expert_count: 0,
+        expert_bytes: 0,
+        file_mb: 7_039,
+        tokenizer: None,
+        nextn_layers: 0,
+        sliding_window: 0,
+        swa_pattern: vec![],
+        kv_heads: vec![],
+        key_length_swa: 0,
+        value_length_swa: 0,
+    }
+}
+
+fn dense_4b() -> GgufMeta {
+    GgufMeta {
+        block_count: 36,
+        head_count_kv: 4,
+        file_mb: 5_088,
+        ..dense_12b()
+    }
+}
+
+fn moe_26b() -> GgufMeta {
+    GgufMeta {
+        block_count: 30,
+        context_length: 262_144,
+        expert_count: 128,
+        file_mb: 16_018,
+        ..dense_12b()
+    }
+}
+
+fn dense_31b() -> GgufMeta {
+    GgufMeta {
+        block_count: 60,
+        context_length: 262_144,
+        head_count_kv: 16,
+        file_mb: 17_821,
+        ..dense_12b()
+    }
+}
+
+fn amd_16gb_desktop() -> LocalProfile {
+    machine(
+        vec![gpu(GpuVendor::Amd, "AMD Radeon GPU", 16_304, None)],
+        59_392,
+        Some(40_000),
+        CpuInfo::new(32, 16, 0, CpuSimd::Avx2),
+    )
+}
+
+#[test]
+fn kv_cache_size_follows_layers_heads_and_type() {
+    assert_eq!(kv_mb(&dense_12b(), 16_384, KvType::Q8), 3_264);
+    assert_eq!(kv_mb(&dense_12b(), 8_192, KvType::Q4), 864);
+    assert_eq!(kv_mb(&dense_31b(), 32_768, KvType::Q8), 16_320);
+}
+
+/// [`dense_12b`] with Gemma-style sliding windows: five of every six layers
+/// see only the last 1,024 tokens.
+fn swa_12b() -> GgufMeta {
+    GgufMeta {
+        sliding_window: 1_024,
+        swa_pattern: nyx_core::gguf::every_nth_full(6, 48),
+        ..dense_12b()
+    }
+}
+
+#[test]
+fn sliding_window_layers_cost_their_window_and_each_extra_slot_one_more() {
+    // 40 window layers at 1,536 cells and 8 full layers at 32k, against
+    // 6,528 MB with every layer at the full context.
+    assert_eq!(kv_mb(&swa_12b(), 32_768, KvType::Q8), 1_343);
+    assert_eq!(kv_mb(&dense_12b(), 32_768, KvType::Q8), 6_528);
+    // Four slots in one pool: 4 x 1,024 + 512 window cells.
+    assert_eq!(kv_mb_for(&swa_12b(), 32_768, KvType::Q8, 4), 1_853);
+    // Full layers don't grow with slots.
+    assert_eq!(kv_mb_for(&dense_12b(), 32_768, KvType::Q8, 4), 6_528);
+    assert_eq!(swa_cells(1_024, 1, 32_768), 1_536);
+    assert_eq!(swa_cells(1_000, 1, 32_768), 1_536);
+    assert_eq!(swa_cells(1_024, 4, 32_768), 4_608);
+    assert_eq!(swa_cells(1_024, 1, 1_024), 1_024);
+    assert_eq!(swa_cells(0, 2, 8_192), 512);
+}
+
+#[test]
+fn a_sliding_window_12b_on_a_12_gb_gpu_gets_twice_the_context_at_q8_and_two_slots() {
+    let a = autoconfig(
+        &rtx_4070_laptop(),
+        &swa_12b(),
+        Backend::Cuda,
+        GovState::Normal,
+        &Overrides::default(),
+        None,
+    );
+    assert_eq!(
+        (a.ngl, a.ctx, a.kv, a.run.seqs()),
+        (49, 16_384, KvType::Q8, 2)
+    );
+    assert_eq!(a.run.slots.kv_unified, Some(true));
+    // The same card with every layer at the full context stops at 8k.
+    let dense = autoconfig(
+        &rtx_4070_laptop(),
+        &dense_12b(),
+        Backend::Cuda,
+        GovState::Normal,
+        &Overrides::default(),
+        None,
+    );
+    assert_eq!((dense.ctx, dense.run.seqs()), (8_192, 1));
+}
+
+#[test]
+fn a_12_gb_gpu_keeps_the_whole_12b_on_the_gpu_with_q4_kv() {
+    let a = autoconfig(
+        &rtx_4070_laptop(),
+        &dense_12b(),
+        Backend::Cuda,
+        GovState::Normal,
+        &Overrides::default(),
+        None,
+    );
+    assert_eq!(
+        a,
+        LaunchArgs {
+            backend: Backend::Cuda,
+            fit: false,
+            placement: Placement::Gpu,
+            ngl: 49,
+            all_layers: 49,
+            n_cpu_moe: None,
+            experts_mb: None,
+            fallback_offload: None,
+            ctx: 8_192,
+            kv: KvType::Q4,
+            threads: 4,
+            cpu_threads: 6,
+            threads_batch: None,
+            flash_attn: true,
+            mlock: true,
+            ple: None,
+            rocm_table: false,
+            device: None,
+            tensor_split: None,
+            draft: None,
+            cpu_only: false,
+            run: run_with_slots(1),
+            projector: None,
+        }
+    );
+    assert_eq!(
+        a.to_args().join(" "),
+        "-ngl 49 -c 8192 --threads 4 --cache-type-k q4_0 --cache-type-v q4_0 --flash-attn on --load-mode mmap+mlock --parallel 1 --no-kv-unified --cache-prompt"
+    );
+}
+
+#[test]
+fn throttle_halves_the_budget_and_offloads_part_of_the_layers() {
+    let a = autoconfig(
+        &rtx_4070_laptop(),
+        &dense_12b(),
+        Backend::Cuda,
+        GovState::Throttle,
+        &Overrides::default(),
+        None,
+    );
+    assert_eq!((a.ngl, a.ctx, a.kv, a.threads), (24, 8_192, KvType::Q8, 2));
+}
+
+#[test]
+fn a_cpu_only_launch_uses_every_core_up_to_four_and_most_of_the_rest() {
+    let threads = |phys: u32, state| {
+        let p = machine(
+            vec![],
+            16_384,
+            None,
+            CpuInfo::new(phys * 2, phys, 0, CpuSimd::Avx2),
+        );
+        autoconfig(
+            &p,
+            &dense_4b(),
+            Backend::Cpu,
+            state,
+            &Overrides::default(),
+            None,
+        )
+        .threads
+    };
+    let normal: Vec<u32> = [2, 4, 8, 16]
+        .iter()
+        .map(|&c| threads(c, GovState::Normal))
+        .collect();
+    assert_eq!(normal, [2, 4, 6, 12]);
+    let throttle: Vec<u32> = [2, 4, 8, 16]
+        .iter()
+        .map(|&c| threads(c, GovState::Throttle))
+        .collect();
+    assert_eq!(throttle, [1, 2, 3, 6]);
+    assert_eq!(threads(8, GovState::RampUp), 8);
+}
+
+#[test]
+fn a_gpu_launch_keeps_half_the_cores() {
+    let threads = |state| {
+        autoconfig(
+            &rtx_4070_laptop(),
+            &dense_4b(),
+            Backend::Cuda,
+            state,
+            &Overrides::default(),
+            None,
+        )
+        .threads
+    };
+    assert_eq!(threads(GovState::Normal), 4);
+    assert_eq!(threads(GovState::Throttle), 2);
+    assert_eq!(launch_threads(1, GovState::Normal, false), 1);
+}
+
+#[test]
+fn cpu_only_runs_no_gpu_layers_and_keeps_context_short() {
+    let p = machine(vec![], 16_384, None, CpuInfo::new(8, 4, 0, CpuSimd::Avx2));
+    let a = autoconfig(
+        &p,
+        &dense_4b(),
+        Backend::Cpu,
+        GovState::Normal,
+        &Overrides::default(),
+        None,
+    );
+    assert_eq!(
+        (a.ngl, a.ctx, a.kv, a.threads, a.flash_attn, a.mlock),
+        (0, 8_192, KvType::Q8, 4, true, false)
+    );
+    // A q8_0 V cache needs flash attention on, or llama-server won't load.
+    assert!(a.to_args().windows(2).any(|w| w == ["--flash-attn", "on"]));
+}
+
+#[test]
+fn moe_on_a_16_gb_gpu_keeps_every_layer_and_moves_experts_to_ram() {
+    let p = amd_16gb_desktop();
+    let a = autoconfig(
+        &p,
+        &moe_26b(),
+        Backend::Rocm,
+        GovState::Normal,
+        &Overrides::default(),
+        None,
+    );
+    assert!(a.fit);
+    assert_eq!(a.placement, Placement::Split);
+    assert_eq!(
+        (
+            a.ngl,
+            a.n_cpu_moe,
+            a.fallback_offload,
+            a.ctx,
+            a.kv,
+            a.threads
+        ),
+        (31, None, Some((31, Some(14))), 16_384, KvType::Q8, 8)
+    );
+    assert_eq!(
+        a.to_args().join(" "),
+        "--fit on -c 16384 --threads 8 --cache-type-k q8_0 --cache-type-v q8_0 --flash-attn on --load-mode mmap+mlock --parallel 2 --kv-unified --cache-prompt"
+    );
+    let fb = fallback_from_fit(&a);
+    assert_eq!(
+        (fb.fit, fb.placement, fb.ngl, fb.n_cpu_moe),
+        (false, Placement::Split, 31, Some(14))
+    );
+    // Idle: 90% of memory, every P-core, all threads for prompt batches.
+    let r = autoconfig(
+        &p,
+        &moe_26b(),
+        Backend::Rocm,
+        GovState::RampUp,
+        &Overrides::default(),
+        None,
+    );
+    assert!(r.fit);
+    assert_eq!(
+        (r.fallback_offload, r.threads, r.threads_batch),
+        (Some((31, Some(10))), 16, Some(32))
+    );
+}
+
+#[test]
+fn apple_unified_memory_offloads_every_layer_when_it_fits() {
+    let mac = LocalProfile {
+        os: "macos",
+        arch: "aarch64",
+        gpus: vec![Gpu {
+            unified: true,
+            ..gpu(GpuVendor::Apple, "Apple M3 Pro", 22_937, None)
+        }],
+        ..machine(
+            vec![],
+            32_768,
+            Some(20_000),
+            CpuInfo::new(12, 12, 6, CpuSimd::Neon),
+        )
+    };
+    let a = autoconfig(
+        &mac,
+        &moe_26b(),
+        Backend::Metal,
+        GovState::Normal,
+        &Overrides::default(),
+        None,
+    );
+    assert_eq!(
+        (a.ngl, a.n_cpu_moe, a.ctx, a.kv, a.threads),
+        (31, None, 8_192, KvType::Q8, 3)
+    );
+}
+
+#[test]
+fn two_gpus_split_the_31b_by_vram() {
+    let p = machine(
+        vec![
+            gpu(GpuVendor::Nvidia, "RTX 4090", 24_576, None),
+            gpu(GpuVendor::Nvidia, "RTX 4090", 24_576, None),
+        ],
+        131_072,
+        Some(100_000),
+        CpuInfo::new(32, 16, 0, CpuSimd::Avx2),
+    );
+    let a = autoconfig(
+        &p,
+        &dense_31b(),
+        Backend::Cuda,
+        GovState::Normal,
+        &Overrides::default(),
+        None,
+    );
+    assert_eq!((a.ngl, a.ctx, a.kv), (61, 32_768, KvType::Q8));
+    let args = a.to_args().join(" ");
+    assert!(
+        args.contains("--split-mode layer --tensor-split 24576,24576"),
+        "{args}"
+    );
+}
+
+#[test]
+fn overrides_are_clamped_to_the_model_and_the_cpu() {
+    let a = autoconfig(
+        &rtx_4070_laptop(),
+        &dense_12b(),
+        Backend::Cuda,
+        GovState::Normal,
+        &Overrides {
+            ngl: Some(200),
+            ctx: Some(4_096),
+            threads: Some(99),
+            kv: None,
+        },
+        None,
+    );
+    assert_eq!((a.ngl, a.ctx, a.kv, a.threads), (49, 4_096, KvType::Q8, 16));
+}
+
+#[test]
+fn a_drafter_is_reserved_before_the_context_is_sized() {
+    // A 12 GB card with 12,000 MB free: 9,600 MB to plan for.
+    let p = machine(
+        vec![gpu(
+            GpuVendor::Nvidia,
+            "NVIDIA GeForce RTX 3060",
+            12_288,
+            Some(12_000),
+        )],
+        32_768,
+        Some(24_000),
+        CpuInfo::new(16, 8, 0, CpuSimd::Avx2),
+    );
+    let meta = dense_12b();
+    // The 12B's MTP heads file: one layer, 822 MB.
+    let heads = GgufMeta {
+        block_count: 1,
+        file_mb: 822,
+        ..dense_12b()
+    };
+    let plan = |reserve: Option<&GgufMeta>| {
+        autoconfig(
+            &p,
+            &meta,
+            Backend::Cuda,
+            GovState::Normal,
+            &Overrides::default(),
+            reserve,
+        )
+    };
+    let alone = plan(None);
+    let paired = plan(Some(&heads));
+    // The context shrinks so the pair stays whole on the GPU.
+    assert_eq!((alone.ngl, alone.ctx, alone.kv), (49, 8_192, KvType::Q8));
+    assert_eq!((paired.ngl, paired.ctx, paired.kv), (49, 4_096, KvType::Q4));
+    assert_eq!(
+        local_spec::fits(&p, &meta, &alone, GovState::Normal, &heads),
+        None
+    );
+    assert_eq!(
+        local_spec::fits(&p, &meta, &paired, GovState::Normal, &heads),
+        Some(true)
+    );
+    // An E2B-sized draft model can't fit beside the whole 12B on this card at
+    // any context: the plan can't keep the pair, and the launch is refused.
+    let e2b = GgufMeta {
+        block_count: 35,
+        embedding_length: 1_536,
+        head_count: 8,
+        head_count_kv: 1,
+        file_mb: 3_100,
+        ..dense_12b()
+    };
+    let split = plan(Some(&e2b));
+    assert_eq!((split.ngl, split.ctx), (11, 16_384));
+    assert_eq!(
+        local_spec::fits(&p, &meta, &split, GovState::Normal, &e2b),
+        None
+    );
+}
+
+#[test]
+fn out_of_memory_backs_off_three_times_then_asks_for_a_smaller_model() {
+    let a = LaunchArgs {
+        ctx: PARTIAL_CTX_CAP,
+        ..autoconfig(
+            &rtx_4070_laptop(),
+            &dense_12b(),
+            Backend::Cuda,
+            GovState::Normal,
+            &Overrides::default(),
+            None,
+        )
+    };
+    let mut ngls = Vec::new();
+    let mut cur = a.clone();
+    for attempt in 1..=3 {
+        match after_oom(&cur, attempt) {
+            Retry::Again(next) => {
+                ngls.push(next.ngl);
+                cur = *next;
+            }
+            Retry::SmallerModel => panic!("gave up at attempt {attempt}"),
+        }
+    }
+    assert_eq!(ngls, [44, 39, 35]);
+    assert_eq!(after_oom(&cur, 4), Retry::SmallerModel);
+    let cpu = LaunchArgs {
+        ngl: 0,
+        ctx: 4_096,
+        kv: KvType::Q4,
+        ..cur.clone()
+    };
+    assert_eq!(after_oom(&cpu, 1), Retry::SmallerModel);
+    // A CPU launch with a larger context shrinks context and KV first before giving up.
+    let cpu_big_ctx = LaunchArgs {
+        ngl: 0,
+        ctx: 32_768,
+        kv: KvType::Q8,
+        ..cur
+    };
+    let Retry::Again(shrunk_cpu) = after_oom(&cpu_big_ctx, 1) else {
+        panic!("expected context shrink before SmallerModel");
+    };
+    assert_eq!((shrunk_cpu.ctx, shrunk_cpu.kv), (16_384, KvType::Q4));
+
+    // A launch with a drafter sheds the drafter on attempt 1 so the main model
+    // can fit without dropping down to a smaller model prematurely.
+    let drafted = LaunchArgs {
+        draft: Some(Box::new(DraftArgs {
+            kind: nyx_core::local_draft::DraftKind::Simple,
+            model: Some(PathBuf::from("drafters/e2b.gguf")),
+            on_gpu: true,
+            flags: Default::default(),
+        })),
+        ..a.clone()
+    };
+    let Retry::Again(shed) = after_oom(&drafted, 1) else {
+        panic!("expected drafter shed on first OOM");
+    };
+    assert!(shed.draft.is_none());
+    assert_eq!(shed.ngl, drafted.ngl);
+    // The GPU crashed: the pair moves to the CPU together.
+    let cpu = on_cpu(&drafted);
+    assert_eq!((cpu.ngl, cpu.cpu_only), (0, true));
+    assert_eq!(
+        cpu.draft.map(|d| (d.model, d.on_gpu)),
+        Some((Some(PathBuf::from("drafters/e2b.gguf")), false))
+    );
+
+    let moe = autoconfig(
+        &amd_16gb_desktop(),
+        &moe_26b(),
+        Backend::Rocm,
+        GovState::Normal,
+        &Overrides::default(),
+        None,
+    );
+    // First OOM drops `--fit on` to the computed fallback (31, Some(14)),
+    // second OOM steps MoE offload to (31, Some(17)).
+    let step1 = match after_oom(&moe, 1) {
+        Retry::Again(next) => {
+            assert!(!next.fit);
+            assert_eq!((next.ngl, next.n_cpu_moe), (31, Some(14)));
+            *next
+        }
+        Retry::SmallerModel => panic!("MoE gave up on fit fallback"),
+    };
+    match after_oom(&step1, 2) {
+        Retry::Again(next) => assert_eq!((next.ngl, next.n_cpu_moe), (31, Some(17))),
+        Retry::SmallerModel => panic!("MoE gave up"),
+    }
+
+    assert!(oom_in_log("ggml_backend_cuda_buffer_type_alloc_buffer: allocating 9000 MiB on device 0: cudaMalloc failed: out of memory"));
+    assert!(oom_in_log("ggml_vulkan: Device memory allocation of size 1 failed. vk::Device::allocateMemory: ErrorOutOfDeviceMemory"));
+    assert!(!oom_in_log(
+        "main: server is listening on http://127.0.0.1:8080"
+    ));
+
+    assert_eq!(
+        next_smaller("gemma-4-26b-a4b-it-abliterated-q4_k").map(|m| m.name),
+        Some("Gemma 4 12B")
+    );
+    assert_eq!(
+        next_smaller("gemma-4-31b-it-abliterated-q4_k").map(|m| m.name),
+        Some("Gemma 4 26B-A4B")
+    );
+    assert_eq!(next_smaller("gemma-4-e2b-it-abliterated-q4_k"), None);
+    assert_eq!(
+        catalog_model_for(Path::new(
+            "/m/Huihui-gemma-4-E4B-it-qat-q4_0-unquantized-abliterated-Q4_K.gguf"
+        ))
+        .map(|m| m.id),
+        Some("gemma-4-e4b-it-abliterated-q4_k")
+    );
+    // A stock Gemma 4 file from the older catalog runs as an unknown model.
+    assert_eq!(
+        catalog_model_for(Path::new("/m/gemma-4-E4B-it-Q4_K_M.gguf")),
+        None
+    );
+    assert_eq!(next_smaller("gemma-4-31b-it-q4_k_m"), None);
+}
+
+#[test]
+fn autotune_records_cap_the_next_plan_per_model_device_and_driver() {
+    let dir = std::env::temp_dir().join(format!("grokhub-autotune-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let p = rtx_4070_laptop();
+    let key = tune_key(
+        Path::new("/m/gemma-4-12B-it-Q4_K_M.gguf"),
+        7_381_382_944,
+        &p,
+        Backend::Cuda,
+    );
+    assert_eq!(
+        key,
+        "gemma-4-12B-it-Q4_K_M.gguf:7381382944|NVIDIA GeForce RTX 4070|CUDA|580.95.05"
+    );
+    assert_eq!(
+        tune_key(Path::new("/m/x.gguf"), 1, &p, Backend::Cpu),
+        "x.gguf:1|cpu|CPU|580.95.05"
+    );
+    assert!(load_tuned(&dir).is_empty());
+    let t = Tuned {
+        ngl: 39,
+        n_cpu_moe: None,
+        ctx: 8_192,
+        kv: KvType::Q4,
+        cpu_only: false,
+        clean: 0,
+    };
+    save_tuned(&dir, &key, &t).unwrap();
+    assert_eq!(load_tuned(&dir).get(&key), Some(&t));
+    let fresh = autoconfig(
+        &p,
+        &dense_12b(),
+        Backend::Cuda,
+        GovState::RampUp,
+        &Overrides::default(),
+        None,
+    );
+    let capped = apply_tuned(fresh.clone(), &t);
+    assert_eq!((capped.ngl, capped.ctx, capped.kv), (39, 8_192, KvType::Q4));
+    assert_eq!(capped.threads, fresh.threads);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+fn tiny_gguf() -> Vec<u8> {
+    let mut kv = Vec::new();
+    let mut put_key = |k: &str, t: u32| {
+        kv.extend((k.len() as u64).to_le_bytes());
+        kv.extend(k.as_bytes());
+        kv.extend(t.to_le_bytes());
+    };
+    put_key("general.architecture", 8);
+    kv.extend(5u64.to_le_bytes());
+    kv.extend(b"llama");
+    for (k, v) in [
+        ("llama.block_count", 16u32),
+        ("llama.context_length", 8_192),
+        ("llama.embedding_length", 2_048),
+        ("llama.attention.head_count", 32),
+        ("llama.attention.head_count_kv", 8),
+    ] {
+        kv.extend((k.len() as u64).to_le_bytes());
+        kv.extend(k.as_bytes());
+        kv.extend(4u32.to_le_bytes());
+        kv.extend(v.to_le_bytes());
+    }
+    let mut out = b"GGUF".to_vec();
+    out.extend(3u32.to_le_bytes());
+    out.extend(0u64.to_le_bytes());
+    out.extend(6u64.to_le_bytes());
+    out.extend(kv);
+    out
+}
+
+#[test]
+fn launch_for_reads_the_header_the_engine_and_the_stored_profile() {
+    let _one = LIVE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let root = std::env::temp_dir().join(format!("grokhub-launch-for-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("bin")).unwrap();
+    let binary = root.join("bin").join("llama-server");
+    std::fs::write(&binary, b"").unwrap();
+    std::fs::write(root.join("bin").join("libggml-cuda.so"), b"").unwrap();
+    let model = root.join("tiny.gguf");
+    std::fs::write(&model, tiny_gguf()).unwrap();
+
+    assert_eq!(
+        launch_for(&binary, &model),
+        Ok(None),
+        "no hardware read yet"
+    );
+    set_profile(rtx_4070_laptop(), root.join("local"));
+    let (args, key, dir) = launch_for(&binary, &model).unwrap().expect("planned");
+    assert_eq!(args.backend, Backend::Cuda);
+    assert_eq!((args.ngl, args.ctx, args.kv), (17, 8_192, KvType::Q8));
+    assert!(key.starts_with("tiny.gguf:"), "{key}");
+    assert_eq!(dir, root.join("local"));
+    // A file that isn't GGUF falls back to the one-shot defaults.
+    std::fs::write(&model, b"not gguf").unwrap();
+    assert_eq!(launch_for(&binary, &model), Ok(None));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn an_igpu_only_machine_offloads_into_shared_ram_on_vulkan() {
+    let igpu = Gpu {
+        integrated: true,
+        ..gpu(GpuVendor::Intel, "Intel iGPU", 0, None)
+    };
+    let p = machine(
+        vec![igpu],
+        32_768,
+        Some(24_000),
+        CpuInfo::new(12, 6, 0, CpuSimd::Avx2),
+    );
+    assert_eq!(
+        budgets(&p, Backend::Vulkan, GovState::Normal),
+        (9_600, 9_600)
+    );
+    assert_eq!(budgets(&p, Backend::Cpu, GovState::Normal), (0, 19_200));
+    let a = autoconfig(
+        &p,
+        &dense_4b(),
+        Backend::Vulkan,
+        GovState::Normal,
+        &Overrides::default(),
+        None,
+    );
+    assert_eq!(a.ngl, 37, "every layer fits in the iGPU's half");
+    // No GPU at all on a GPU backend still runs on the CPU.
+    let bare = machine(
+        vec![],
+        32_768,
+        Some(24_000),
+        CpuInfo::new(12, 6, 0, CpuSimd::Avx2),
+    );
+    assert_eq!(
+        budgets(&bare, Backend::Vulkan, GovState::Normal),
+        (0, 19_200)
+    );
+}
+
+#[test]
+fn a_remembered_cpu_fallback_keeps_the_next_start_off_the_gpu() {
+    let dir = std::env::temp_dir().join(format!("gh-tune-cpu-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let gpu = autoconfig(
+        &rtx_4070_laptop(),
+        &dense_12b(),
+        Backend::Cuda,
+        GovState::Normal,
+        &Overrides::default(),
+        None,
+    );
+    assert!(gpu.ngl > 0 && !gpu.cpu_only);
+    let t = Tuned {
+        ngl: 0,
+        n_cpu_moe: None,
+        ctx: gpu.ctx,
+        kv: gpu.kv,
+        cpu_only: true,
+        clean: 0,
+    };
+    save_tuned(&dir, "k", &t).unwrap();
+    let next = apply_tuned(gpu, load_tuned(&dir).get("k").unwrap());
+    assert!(next.cpu_only);
+    assert_eq!((next.ngl, next.backend), (0, Backend::Cpu));
+    // Records written before this field read as GPU launches.
+    let old: Tuned = serde_json::from_str(r#"{"ngl":39,"ctx":8192,"kv":"q4"}"#).unwrap();
+    assert!(!old.cpu_only);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_launch_is_sized_to_the_memory_a_game_leaves_free_and_grows_back_after() {
+    let p = rtx_4070_laptop();
+    // Nothing read: the profile stands.
+    assert_eq!(with_free_now(p.clone(), FreeNow::default()), p);
+    // A game holds most of the card: the plan sees 3 GB free, not the 11.5 GB
+    // the setup probe saw, and RAM follows the live read too.
+    let game = with_free_now(
+        p.clone(),
+        FreeNow {
+            vram_free_mb: Some(3_000),
+            ram_free_mb: Some(10_000),
+        },
+    );
+    assert_eq!(game.gpus[0].free_vram_mb, Some(3_000));
+    assert_eq!(game.free_ram_mb, Some(10_000));
+    let (gpu_before, _) = budgets(&p, Backend::Cuda, GovState::Throttle);
+    let (gpu_game, ram_game) = budgets(&game, Backend::Cuda, GovState::Throttle);
+    assert_eq!((gpu_before, gpu_game, ram_game), (5_750, 1_500, 5_000));
+    // Fewer layers on the GPU and a short context, instead of an OOM start.
+    let full = autoconfig(
+        &p,
+        &dense_12b(),
+        Backend::Cuda,
+        GovState::Normal,
+        &Overrides::default(),
+        None,
+    );
+    let shared = autoconfig(
+        &game,
+        &dense_12b(),
+        Backend::Cuda,
+        GovState::Throttle,
+        &Overrides::default(),
+        None,
+    );
+    assert_eq!(full.ngl, full.all_layers);
+    assert!(shared.ngl < shared.all_layers, "{shared:?}");
+    assert!(shared.ctx <= 8_192 && shared.ctx >= 4_096, "{shared:?}");
+    // The game took much more than the launch planned for: relaunch; a small
+    // wobble does not.
+    assert!(vram_dropped(11_500, 3_000));
+    assert!(!vram_dropped(11_500, 9_000));
+    assert!(!vram_dropped(0, 0));
+    // Two cards share the live read in proportion to their size.
+    let two = machine(
+        vec![
+            gpu(GpuVendor::Nvidia, "A", 24_000, Some(20_000)),
+            gpu(GpuVendor::Nvidia, "B", 12_000, Some(10_000)),
+        ],
+        65_536,
+        Some(40_000),
+        CpuInfo::new(32, 16, 0, CpuSimd::Avx2),
+    );
+    let two = with_free_now(
+        two,
+        FreeNow {
+            vram_free_mb: Some(9_000),
+            ram_free_mb: None,
+        },
+    );
+    assert_eq!(
+        (
+            two.gpus[0].free_vram_mb,
+            two.gpus[1].free_vram_mb,
+            two.free_ram_mb
+        ),
+        (Some(6_000), Some(3_000), Some(40_000))
+    );
+}
+
+#[test]
+fn the_vram_baseline_is_taken_with_our_model_loaded_so_loading_it_never_reads_as_a_game() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static FREE: AtomicU64 = AtomicU64::new(0);
+    set_free_probe(Arc::new(|| FreeNow {
+        vram_free_mb: Some(FREE.load(Ordering::SeqCst)),
+        ram_free_mb: None,
+    }));
+    // 7.5 GB free before launch; planning never sets the baseline.
+    FREE.store(7_500, Ordering::SeqCst);
+    if let Ok(mut l) = live().lock() {
+        l.launch_free_vram_mb = None;
+    }
+    assert!(
+        !vram_dropped_since_launch(),
+        "no baseline before the model is resident"
+    );
+    // The model took 3.3 GB: that is the baseline, not a drop.
+    FREE.store(4_200, Ordering::SeqCst);
+    mark_resident();
+    assert!(!vram_dropped_since_launch());
+    FREE.store(3_500, Ordering::SeqCst);
+    assert!(!vram_dropped_since_launch(), "a small dip stays");
+    // A game took most of what was left.
+    FREE.store(1_200, Ordering::SeqCst);
+    assert!(vram_dropped_since_launch());
+    // A new launch starts: the old model's baseline no longer counts.
+    clear_resident();
+    assert!(!vram_dropped_since_launch());
+    reset_free_probe();
+}
+
+fn whole_gpu_12b() -> LaunchArgs {
+    LaunchArgs {
+        backend: Backend::Vulkan,
+        fit: false,
+        placement: Placement::Gpu,
+        ngl: 49,
+        all_layers: 49,
+        n_cpu_moe: None,
+        experts_mb: None,
+        fallback_offload: None,
+        ctx: 16_384,
+        kv: KvType::Q8,
+        threads: 8,
+        cpu_threads: 8,
+        threads_batch: Some(16),
+        flash_attn: true,
+        mlock: false,
+        ple: None,
+        rocm_table: false,
+        device: None,
+        tensor_split: None,
+        draft: None,
+        cpu_only: false,
+        run: Default::default(),
+        projector: None,
+    }
+}
+
+#[test]
+fn a_whole_gpu_launch_that_only_changes_threads_is_the_same_launch() {
+    let running = whole_gpu_12b();
+    assert!(same_launch(&running, &running.clone()));
+    let fewer_threads = LaunchArgs {
+        threads: 4,
+        threads_batch: None,
+        ..whole_gpu_12b()
+    };
+    assert!(same_launch(&running, &fewer_threads));
+    let shorter = LaunchArgs {
+        ctx: 8_192,
+        ..whole_gpu_12b()
+    };
+    assert!(!same_launch(&running, &shorter));
+    // Part of it on the CPU: threads do the work there, so they matter.
+    let partial = LaunchArgs {
+        ngl: 30,
+        placement: Placement::Split,
+        ..whole_gpu_12b()
+    };
+    let partial_fewer = LaunchArgs {
+        threads: 4,
+        ..partial.clone()
+    };
+    assert!(!same_launch(&partial, &partial_fewer));
+}
+
+#[test]
+fn a_launch_needs_its_gpu_weights_kv_and_buffers_on_the_gpu_and_the_rest_in_ram() {
+    assert_eq!(
+        launch_need_mb(&dense_12b(), &whole_gpu_12b()),
+        (10_943, 512)
+    );
+    let moe = LaunchArgs {
+        ngl: 31,
+        all_layers: 31,
+        n_cpu_moe: Some(10),
+        placement: Placement::Split,
+        ctx: 8_192,
+        ..whole_gpu_12b()
+    };
+    assert_eq!(launch_need_mb(&moe_26b(), &moe), (13_342, 4_784));
+    let cpu = on_cpu(&whole_gpu_12b());
+    assert_eq!(launch_need_mb(&dense_12b(), &cpu), (0, 10_943));
+}
+
+#[test]
+fn a_second_server_fits_beside_only_with_a_margin_and_a_known_reading() {
+    let free = |vram: Option<u64>, ram: Option<u64>| FreeNow {
+        vram_free_mb: vram,
+        ram_free_mb: ram,
+    };
+    assert!(fits_beside(free(Some(12_100), Some(3_000)), (11_000, 512)));
+    assert!(!fits_beside(free(Some(12_099), Some(3_000)), (11_000, 512)));
+    assert!(!fits_beside(free(None, Some(3_000)), (11_000, 512)));
+    assert!(!fits_beside(free(Some(20_000), Some(2_600)), (11_000, 512)));
+    assert!(fits_beside(free(None, Some(14_100)), (0, 10_943)));
+    assert!(!fits_beside(free(None, Some(14_000)), (0, 10_943)));
+}
+
+#[test]
+fn the_running_models_own_memory_is_added_back_for_a_fresh_plan() {
+    let before = FreeNow {
+        vram_free_mb: Some(8_000),
+        ram_free_mb: Some(30_000),
+    };
+    let resident = FreeNow {
+        vram_free_mb: Some(4_000),
+        ram_free_mb: Some(29_000),
+    };
+    let own = taken(before, resident);
+    assert_eq!(
+        own,
+        FreeNow {
+            vram_free_mb: Some(4_000),
+            ram_free_mb: Some(1_000),
+        }
+    );
+    let now = FreeNow {
+        vram_free_mb: Some(3_000),
+        ram_free_mb: None,
+    };
+    assert_eq!(
+        with_own(now, own),
+        FreeNow {
+            vram_free_mb: Some(7_000),
+            ram_free_mb: None,
+        }
+    );
+    assert_eq!(taken(FreeNow::default(), resident), FreeNow::default());
+}
+
+/// Tests that set the global profile run one at a time.
+static LIVE_TESTS: Mutex<()> = Mutex::new(());
+
+#[cfg(unix)]
+#[test]
+fn a_model_kept_up_under_throttle_gets_the_sharing_flags_its_engine_knows() {
+    use std::os::unix::fs::PermissionsExt;
+    let _one = LIVE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let root = std::env::temp_dir().join(format!("grokhub-throttle-flags-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("bin")).unwrap();
+    let binary = root.join("bin").join("llama-server");
+    std::fs::write(
+        &binary,
+        "#!/bin/sh\necho '--prio N   priority'\necho '--poll <0...100>   polling'\necho '-ub,   --ubatch-size N   ubatch'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(root.join("bin").join("libggml-cuda.so"), b"").unwrap();
+    let model = root.join("tiny.gguf");
+    std::fs::write(&model, tiny_gguf()).unwrap();
+    set_profile(rtx_4070_laptop(), root.join("local"));
+    set_state(GovState::Normal);
+    let (normal, _, _) = launch_for(&binary, &model).unwrap().expect("planned");
+    // Normal is tuned (one slot at 8k, no drafter); Throttle never is.
+    let tag = normal.run.tune.clone().expect("tuned");
+    assert_eq!(tag.arm.label(), "np1-plain-ub512");
+    assert_eq!(
+        normal.run,
+        super::super::local_flags::RunFlags {
+            tune: Some(tag),
+            ..Default::default()
+        }
+    );
+    set_state(GovState::Throttle);
+    let (shared, _, _) = launch_for(&binary, &model).unwrap().expect("planned");
+    set_state(GovState::Normal);
+    assert_eq!(shared.run.poll, Some(0));
+    assert_eq!(shared.run.prio, Some(-1));
+    assert_eq!(shared.run.ubatch, Some(128));
+    assert_eq!(shared.run.vk_nodes_per_submit, None, "CUDA, not Vulkan");
+    assert!(shared.run.low_priority);
+    assert_eq!(shared.run.tune, None);
+    let args = shared.to_args();
+    assert!(args.windows(2).any(|w| w == ["--poll", "0"]));
+    assert!(args.windows(2).any(|w| w == ["--prio", "-1"]));
+    assert!(args.windows(2).any(|w| w == ["--ubatch-size", "128"]));
+    // Later tests start with no hardware read.
+    if let Ok(mut l) = live().lock() {
+        l.profile = None;
+        l.tune_dir = None;
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn an_out_of_memory_cap_grows_back_a_step_after_two_clean_starts() {
+    let dir = crate::harness::test_dir("autotune-grow");
+    let capped = Tuned {
+        ngl: 30,
+        n_cpu_moe: Some(12),
+        ctx: 16_384,
+        kv: KvType::Q8,
+        cpu_only: false,
+        clean: 0,
+    };
+    save_tuned(&dir, "k", &capped).unwrap();
+    clean_start(&dir, "k", 31).unwrap();
+    assert_eq!(load_tuned(&dir).get("k").map(|t| t.clean), Some(1));
+    clean_start(&dir, "k", 31).unwrap();
+    assert_eq!(
+        load_tuned(&dir).get("k"),
+        Some(&Tuned {
+            ngl: 31,
+            n_cpu_moe: Some(9),
+            ctx: 32_768,
+            kv: KvType::Q8,
+            cpu_only: false,
+            clean: 0,
+        })
+    );
+    // Once nothing is capped any more, the record goes.
+    let near = Tuned {
+        ngl: 31,
+        n_cpu_moe: None,
+        ctx: 65_536,
+        kv: KvType::Q8,
+        cpu_only: false,
+        clean: 1,
+    };
+    save_tuned(&dir, "k", &near).unwrap();
+    clean_start(&dir, "k", 31).unwrap();
+    assert_eq!(load_tuned(&dir).get("k"), None);
+    // A GPU crash record stays: a clean CPU start says nothing about the GPU.
+    let crashed = Tuned {
+        cpu_only: true,
+        ..capped
+    };
+    save_tuned(&dir, "c", &crashed).unwrap();
+    clean_start(&dir, "c", 31).unwrap();
+    clean_start(&dir, "c", 31).unwrap();
+    assert_eq!(load_tuned(&dir).get("c"), Some(&crashed));
+}
+
+/// The 12B's file and its catalog MTP heads, as they sit on disk (for the
+/// unix-only pair rig).
+#[cfg(unix)]
+const G12B_FILE: &str = "Huihui-gemma-4-12B-it-qat-q4_0-unquantized-abliterated-Q4_K.gguf";
+#[cfg(unix)]
+const G12B_MTP: &str = "Huihui-gemma-4-12B-it-abliterated-MTP-BF16.gguf";
+
+/// An NVIDIA card with `free_vram_mb` free and `free_ram_mb` of RAM free.
+fn card(free_vram_mb: u64, free_ram_mb: u64) -> LocalProfile {
+    machine(
+        vec![gpu(
+            GpuVendor::Nvidia,
+            "NVIDIA GeForce RTX",
+            8_192,
+            Some(free_vram_mb),
+        )],
+        32_768,
+        Some(free_ram_mb),
+        CpuInfo::new(16, 8, 0, CpuSimd::Avx2),
+    )
+}
+
+/// A folder with an engine that lists the draft flags, the 12B (a tiny
+/// header) and its MTP heads in `drafters/`.
+#[cfg(unix)]
+fn pair_rig(label: &str) -> (PathBuf, PathBuf, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let root = std::env::temp_dir().join(format!("grokhub-{label}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("bin")).unwrap();
+    std::fs::create_dir_all(root.join("drafters")).unwrap();
+    let binary = root.join("bin").join("llama-server");
+    std::fs::write(
+        &binary,
+        "#!/bin/sh\ncat <<'EOF'\n--spec-draft-n-max N   number of tokens to draft\n--spec-draft-ngl, -ngld, --gpu-layers-draft, --n-gpu-layers-draft N\n--spec-draft-model, -md, --model-draft FNAME\n--spec-type none,draft-simple,draft-eagle3,draft-mtp,draft-dflash\nEOF\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(root.join("bin").join("libggml-cuda.so"), b"").unwrap();
+    let model = root.join(G12B_FILE);
+    std::fs::write(&model, tiny_gguf()).unwrap();
+    std::fs::write(root.join("drafters").join(G12B_MTP), tiny_gguf()).unwrap();
+    (root, binary, model)
+}
+
+/// Settings reads no drafter until a launch says what runs.
+#[cfg(unix)]
+fn forget_draft_status() {
+    local_spec::launched(
+        &local_spec::Plan {
+            decision: nyx_core::local_draft::Decision::NeedsTest,
+            draft: None,
+            key: None,
+            name: None,
+        },
+        Path::new("/home/user"),
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_pair_that_does_not_fit_is_refused_and_one_that_does_loads_its_drafter() {
+    use nyx_core::local_draft::Decision;
+    let _one = LIVE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let (root, binary, model) = pair_rig("pair-launch");
+    let heads = root.join("drafters").join(G12B_MTP);
+    let before = local_spec::Plan {
+        decision: Decision::On,
+        draft: None,
+        key: None,
+        name: Some("what ran before".into()),
+    };
+    local_spec::launched(&before, &root);
+    // 1,000 MB of VRAM free plans for 800: the pair needs 1,160 at the
+    // shortest context, so the launch is refused and nothing is launched.
+    set_profile(card(1_000, 24_000), root.join("local"));
+    set_free_probe(Arc::new(|| FreeNow {
+        vram_free_mb: Some(1_000),
+        ram_free_mb: Some(24_000),
+    }));
+    assert_eq!(launch_for(&binary, &model), Err(PAIR_NO_ROOM.to_string()));
+    // The refusal keeps where the launch sized the pair and what was free
+    // there, for the hold; it is taken once, and only for that model.
+    assert_eq!(take_refusal(&root.join("other.gguf")), None);
+    assert_eq!(
+        take_refusal(&model),
+        Some(PairRefusal {
+            pool: Pool::Vram,
+            free_mb: Some(1_000),
+            state: GovState::Normal,
+            on_gpu: true,
+        })
+    );
+    assert_eq!(take_refusal(&model), None);
+    // Without a VRAM reading the GPU pair has no baseline: more free RAM
+    // can't release it, only an unload or a new governor state.
+    set_free_probe(Arc::new(|| FreeNow {
+        vram_free_mb: None,
+        ram_free_mb: Some(24_000),
+    }));
+    assert_eq!(launch_for(&binary, &model), Err(PAIR_NO_ROOM.to_string()));
+    assert_eq!(
+        take_refusal(&model),
+        Some(PairRefusal {
+            pool: Pool::Vram,
+            free_mb: None,
+            state: GovState::Normal,
+            on_gpu: true,
+        })
+    );
+    // A resident pair whose own 1,000 MB of VRAM leaves 1,000 free reads
+    // as no room against the probe alone, and fits once its own memory is
+    // added back, as a fresh start of it (or a speed test) would see.
+    let probe = |vram: u64| {
+        set_free_probe(Arc::new(move || FreeNow {
+            vram_free_mb: Some(vram),
+            ram_free_mb: Some(24_000),
+        }));
+    };
+    probe(2_000);
+    clear_resident();
+    probe(1_000);
+    mark_resident();
+    assert_eq!(
+        draft_plan(&binary, &model).map(|p| p.decision),
+        Some(Decision::NoRoom)
+    );
+    assert_eq!(
+        draft_plan_with(&binary, &model, Some(replan_free())).map(|p| p.decision),
+        Some(Decision::NeedsTest)
+    );
+    // With nothing loaded, that pick's pair can't start, so the refusal
+    // check leaves the running model alone though no start refused it yet.
+    let paths = super::super::local_sidecar::SidecarPaths {
+        binary: binary.clone(),
+        model: model.clone(),
+    };
+    assert!(local_spec::pair_wont_start(&paths));
+    probe(1_600);
+    assert!(
+        !local_spec::pair_wont_start(&paths),
+        "1,600 MB fits the pair"
+    );
+    reset_free_probe();
+    assert_eq!(replan_for(&binary, &model), None);
+    assert_eq!(
+        local_spec::draft_status(),
+        Some(("what ran before".to_string(), Decision::On))
+    );
+    // 1,563 MB free plans for 1,250: alone the model takes 8,192 tokens at
+    // q8 (712 MB), but the pair (1,424) fits only at 4,096 (1,224), so the
+    // context shrinks and the heads load beside it on the GPU.
+    set_profile(card(1_563, 24_000), root.join("local"));
+    let (args, key, dir) = launch_for(&binary, &model).unwrap().expect("planned");
+    assert_eq!(
+        (args.ngl, args.all_layers, args.ctx, args.kv),
+        (17, 17, 4_096, KvType::Q8)
+    );
+    let draft = args.draft.clone().expect("the pair loads together");
+    assert_eq!(
+        (draft.kind, draft.model.as_deref(), draft.on_gpu),
+        (
+            nyx_core::local_draft::DraftKind::Mtp,
+            Some(heads.as_path()),
+            true
+        )
+    );
+    assert_eq!(
+        local_spec::draft_status(),
+        Some(("Gemma 4 12B draft model".to_string(), Decision::NeedsTest))
+    );
+    // The planner sees the same pair.
+    let g12b = local_setup::model_by_id("gemma-4-12b-it-abliterated-q4_k").unwrap();
+    assert_eq!(
+        pair_view(&binary, &[(g12b, model.clone())]),
+        vec!["gemma-4-12b-it-abliterated-q4_k"]
+    );
+    // An older out-of-memory record capped the layers: a pair ignores the
+    // cap (it would refuse it on every launch) but keeps the context cap.
+    let capped = Tuned {
+        ngl: 10,
+        n_cpu_moe: None,
+        ctx: 4_096,
+        kv: KvType::Q8,
+        cpu_only: false,
+        clean: 0,
+    };
+    save_tuned(&dir, &key, &capped).unwrap();
+    let (paired, _, _) = launch_for(&binary, &model).unwrap().expect("planned");
+    assert_eq!((paired.ngl, paired.ctx), (17, 4_096));
+    // The Settings GPU layers override is what refuses it, and says so.
+    set_overrides(Overrides {
+        ngl: Some(10),
+        ..Overrides::default()
+    });
+    assert_eq!(
+        launch_for(&binary, &model),
+        Err(format!("{PAIR_NO_ROOM}, because {PAIR_OVERRIDE}"))
+    );
+    set_overrides(Overrides::default());
+    // In the gaming setup the pair moves to RAM: 1,563 MB free plans for
+    // 1,250 there too, so the context shrinks before the tier does.
+    std::fs::remove_file(dir.join(AUTOTUNE_FILE)).unwrap();
+    set_profile(card(6_000, 1_563), root.join("local"));
+    let (gpu, _, _) = launch_for(&binary, &model).unwrap().expect("planned");
+    assert_eq!((gpu.ctx, gpu.kv), (8_192, KvType::Q8));
+    set_gaming_test(true);
+    let gaming = launch_for(&binary, &model);
+    set_gaming_test(false);
+    let (gaming, _, _) = gaming.unwrap().expect("planned");
+    assert_eq!(
+        (gaming.ngl, gaming.cpu_only, gaming.ctx, gaming.kv),
+        (0, true, 4_096, KvType::Q8)
+    );
+    assert_eq!(gaming.draft, None, "untested heads wait during a game");
+    nyx_core::local_draft::save_verdict(
+        &dir,
+        &nyx_core::local_draft::verdict_key(
+            &local_spec::verdict_device(local_spec::GAMING_DEVICE, &dir),
+            G12B_FILE,
+            G12B_MTP,
+        ),
+        nyx_core::local_draft::Verdict {
+            keep: true,
+            acceptance: 0.6,
+            gain: 1.3,
+            retest_at: None,
+        },
+    )
+    .unwrap();
+    set_gaming_test(true);
+    let gaming = launch_for(&binary, &model);
+    set_gaming_test(false);
+    let (gaming, _, _) = gaming.unwrap().expect("planned");
+    assert_eq!(gaming.draft.map(|d| d.on_gpu), Some(false));
+    // A standing verdict against the heads: the model loads alone, and the
+    // planner no longer counts the drafter.
+    let device = "NVIDIA GeForce RTX";
+    nyx_core::local_draft::save_verdict(
+        &dir,
+        &nyx_core::local_draft::verdict_key(
+            &local_spec::verdict_device(device, &dir),
+            G12B_FILE,
+            G12B_MTP,
+        ),
+        nyx_core::local_draft::Verdict {
+            keep: false,
+            acceptance: 0.2,
+            gain: 0.9,
+            retest_at: None,
+        },
+    )
+    .unwrap();
+    let (alone, _, _) = launch_for(&binary, &model).unwrap().expect("planned");
+    assert_eq!((alone.ctx, alone.draft), (8_192, None));
+    assert_eq!(
+        pair_view(&binary, &[(g12b, model.clone())]),
+        Vec::<&str>::new()
+    );
+    forget_draft_status();
+    if let Ok(mut l) = live().lock() {
+        l.profile = None;
+        l.tune_dir = None;
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_pair_refusal_names_the_gpu_layers_override_only_when_it_is_why() {
+    let whole = LaunchArgs {
+        ngl: 17,
+        all_layers: 17,
+        ..autoconfig(
+            &card(6_000, 24_000),
+            &dense_12b(),
+            Backend::Cuda,
+            GovState::Normal,
+            &Overrides::default(),
+            None,
+        )
+    };
+    let because = "there isn't room for the model and its draft model together, because the GPU layers override keeps part of the model off the GPU";
+    assert_eq!(pair_refusal(Some(10), &whole, true), because);
+    assert_eq!(pair_refusal(Some(17), &whole, true), PAIR_NO_ROOM);
+    assert_eq!(pair_refusal(None, &whole, true), PAIR_NO_ROOM);
+    assert_eq!(
+        pair_refusal(Some(10), &whole, false),
+        PAIR_NO_ROOM,
+        "the pair runs in RAM"
+    );
+}
+
+fn projector(off_gpu_flag: bool) -> Option<Box<ProjectorArgs>> {
+    Some(Box::new(ProjectorArgs {
+        file: PathBuf::from("/home/user/models/mmproj.gguf"),
+        mb: 1_083,
+        off_gpu_flag,
+    }))
+}
+
+#[test]
+fn a_projector_loads_with_mmproj_and_stays_off_the_gpu_with_the_model() {
+    let gpu = LaunchArgs {
+        projector: projector(true),
+        ..whole_gpu_12b()
+    };
+    let a = gpu.to_args();
+    let at = a.iter().position(|x| x == "--mmproj").expect("--mmproj");
+    assert_eq!(a[at + 1], "/home/user/models/mmproj.gguf");
+    assert!(!a.contains(&"--no-mmproj-offload".to_string()), "{a:?}");
+    // On the CPU the picture encoder would still start the GPU backend.
+    let cpu = on_cpu(&gpu).to_args();
+    assert!(cpu.contains(&"--no-mmproj-offload".to_string()), "{cpu:?}");
+    assert!(cpu.contains(&"--mmproj".to_string()));
+    let no_layers = LaunchArgs {
+        ngl: 0,
+        ..gpu.clone()
+    }
+    .to_args();
+    assert!(no_layers.contains(&"--no-mmproj-offload".to_string()));
+    // An engine without the flag never gets it.
+    let older = LaunchArgs {
+        projector: projector(false),
+        ..on_cpu(&gpu)
+    };
+    assert!(!older.to_args().contains(&"--no-mmproj-offload".to_string()));
+    assert!(!whole_gpu_12b().to_args().contains(&"--mmproj".to_string()));
+}
+
+#[test]
+fn a_projector_takes_its_file_and_a_seventh_more() {
+    assert_eq!(projector_mb(986_833_408), 1_083);
+    assert_eq!(projector_mb(175_115_776), 193);
+    assert_eq!(projector_mb(0), 0);
+    // The catalog's projector rows say the same.
+    for m in local_setup::local_models()
+        .iter()
+        .filter(|m| m.kind == local_setup::ModelKind::VisionProjector)
+    {
+        assert_eq!(
+            projector_mb(m.download_mb * 1024 * 1024),
+            m.run_mb,
+            "{}",
+            m.id
+        );
+    }
+}
+
+#[test]
+fn a_projector_comes_out_of_the_room_before_the_layers_and_the_context() {
+    // A 12 GB card with 12,000 MB free: 9,600 MB to plan for.
+    let p = machine(
+        vec![gpu(
+            GpuVendor::Nvidia,
+            "NVIDIA GeForce RTX 3060",
+            12_288,
+            Some(12_000),
+        )],
+        32_768,
+        Some(24_000),
+        CpuInfo::new(16, 8, 0, CpuSimd::Avx2),
+    );
+    let meta = dense_12b();
+    let heads = GgufMeta {
+        block_count: 1,
+        file_mb: 822,
+        ..dense_12b()
+    };
+    let plan = |drafter: Option<&GgufMeta>, projector_mb: u64| {
+        autoconfig_beside(
+            &p,
+            &meta,
+            Backend::Cuda,
+            GovState::Normal,
+            &Overrides::default(),
+            Beside {
+                drafter,
+                projector_mb,
+                coding: false,
+                ..Default::default()
+            },
+        )
+    };
+    // Alone the 12B keeps 8k whole on the GPU. A 1,311 MB projector leaves
+    // no whole-GPU room at 8k, so, like any model alone, it keeps its
+    // context and moves layers to RAM instead.
+    let alone = plan(None, 0);
+    assert_eq!((alone.ngl, alone.ctx), (49, 8_192));
+    let plain = autoconfig(
+        &p,
+        &meta,
+        Backend::Cuda,
+        GovState::Normal,
+        &Overrides::default(),
+        None,
+    );
+    assert_eq!(alone, plain);
+    let seeing = plan(None, 1_311);
+    assert_eq!(
+        (seeing.ngl, seeing.ctx, seeing.kv),
+        (30, 16_384, KvType::Q8)
+    );
+    // With its drafter too there is no whole-GPU room left, so the drafter's
+    // check refuses the pair once the projector is counted in it.
+    let pair = plan(Some(&heads), 1_311);
+    let with = LaunchArgs {
+        projector: Some(Box::new(ProjectorArgs {
+            file: PathBuf::from("/home/user/models/mmproj.gguf"),
+            mb: 1_311,
+            off_gpu_flag: true,
+        })),
+        ..pair.clone()
+    };
+    assert_eq!(
+        local_spec::fits(&p, &meta, &with, GovState::Normal, &heads),
+        None
+    );
+    assert_eq!(
+        local_spec::pair_need_mb(&meta, &with, &heads),
+        local_spec::pair_need_mb(&meta, &pair, &heads) + 1_311
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_warm_relaunch_never_starts_a_projector_beside_the_running_server() {
+    let _one = LIVE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let root = std::env::temp_dir().join(format!("grokhub-warm-vision-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let model = root.join("tiny.gguf");
+    std::fs::write(&model, tiny_gguf()).unwrap();
+    set_free_probe(Arc::new(|| FreeNow {
+        vram_free_mb: Some(64_000),
+        ram_free_mb: Some(64_000),
+    }));
+    let next = whole_gpu_12b();
+    assert!(warm_fits(&model, &next));
+    let seeing = LaunchArgs {
+        projector: projector(true),
+        ..next
+    };
+    assert!(!warm_fits(&model, &seeing));
+    reset_free_probe();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// [`pair_rig`] with an engine that also lists the projector flags, and the
+/// 12B's projector (`mb` MiB, sparse) beside the model.
+#[cfg(unix)]
+fn vision_rig(label: &str, mb: u64) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let (root, binary, model) = pair_rig(label);
+    std::fs::write(
+        &binary,
+        "#!/bin/sh\ncat <<'EOF'\n--spec-draft-n-max N   number of tokens to draft\n--spec-draft-ngl, -ngld, --gpu-layers-draft, --n-gpu-layers-draft N\n--spec-draft-model, -md, --model-draft FNAME\n--spec-type none,draft-simple,draft-eagle3,draft-mtp,draft-dflash\n-mm,   --mmproj FILE                    path to a multimodal projector file\n--mmproj-offload, --no-mmproj-offload   whether to enable GPU offloading for multimodal projector\nEOF\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let file = root.join("mmproj-Huihui-gemma-4-12B-it-abliterated-BF16.gguf");
+    std::fs::File::create(&file)
+        .unwrap()
+        .set_len(mb * 1024 * 1024)
+        .unwrap();
+    (root, binary, model, file)
+}
+
+#[cfg(unix)]
+#[test]
+fn a_vision_launch_counts_its_projector_and_never_leaves_a_pair_refusal() {
+    let _one = LIVE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let (root, binary, model, file) = vision_rig("vision-launch", 200);
+    let probe = |vram: u64| {
+        set_free_probe(Arc::new(move || FreeNow {
+            vram_free_mb: Some(vram),
+            ram_free_mb: Some(24_000),
+        }));
+    };
+    // 1,600 MB free plans for 1,280: the pair (1,160 at the shortest
+    // context) fits, and the pair with a 230 MB projector doesn't.
+    set_profile(card(1_600, 24_000), root.join("local"));
+    probe(1_600);
+    let (alone, _, _) = launch_for(&binary, &model)
+        .unwrap()
+        .expect("the pair plans");
+    assert!(alone.draft.is_some() && alone.projector.is_none());
+    assert_eq!(
+        vision_launch_with(&binary, &model, None),
+        Err(PROJECTOR_NO_ROOM.to_string())
+    );
+    // The pair itself fits, so nothing holds it.
+    assert_eq!(take_refusal(&model), None);
+    // The check a picture turn makes before it stops anything says the same,
+    // and where it was sized, for its own hold.
+    assert_eq!(
+        vision_fit(&binary, &model, None),
+        Err(Some(PairRefusal {
+            pool: Pool::Vram,
+            free_mb: Some(1_600),
+            state: GovState::Normal,
+            on_gpu: true,
+        }))
+    );
+    assert_eq!(take_refusal(&model), None);
+    probe(4_000);
+    assert_eq!(vision_fit(&binary, &model, None), Ok(()));
+    let (seeing, _, _) = vision_launch_with(&binary, &model, None)
+        .unwrap()
+        .expect("planned");
+    assert_eq!(
+        seeing.projector.as_deref(),
+        Some(&ProjectorArgs {
+            file: file.clone(),
+            mb: 230,
+            off_gpu_flag: true,
+        })
+    );
+    assert!(seeing.draft.is_some(), "the drafter stays with its model");
+    // An engine that refused this projector with this model is not asked again.
+    super::super::local_vision::note_refused(&binary, &model);
+    assert_eq!(
+        vision_launch_with(&binary, &model, None),
+        Err(NO_PROJECTOR.to_string())
+    );
+    assert_eq!(vision_view(&binary, &[]), Vec::<&str>::new());
+    assert_eq!(vision_fit(&binary, &model, None), Err(None));
+    std::fs::remove_file(
+        root.join("local")
+            .join(super::super::local_vision::REFUSED_FILE),
+    )
+    .unwrap();
+    std::fs::remove_file(&file).unwrap();
+    assert_eq!(
+        vision_launch_with(&binary, &model, None),
+        Err(NO_PROJECTOR.to_string())
+    );
+    reset_free_probe();
+    forget_profile();
+    forget_draft_status();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+fn gpu_16gb_profile() -> LocalProfile {
+    machine(
+        vec![gpu(
+            GpuVendor::Nvidia,
+            "NVIDIA GeForce RTX 4060 Ti 16GB",
+            16_384,
+            Some(16_384),
+        )],
+        32_768,
+        Some(24_000),
+        CpuInfo::new(16, 8, 0, CpuSimd::Avx2),
+    )
+}
+
+fn coding_36l(file_mb: u64) -> GgufMeta {
+    GgufMeta {
+        arch: "qwen3moe".into(),
+        block_count: 36,
+        context_length: 131_072,
+        embedding_length: 2_048,
+        head_count: 16,
+        head_count_kv: 4,
+        key_length: 128,
+        value_length: 128,
+        expert_count: 128,
+        expert_bytes: 0,
+        file_mb,
+        tokenizer: None,
+        nextn_layers: 0,
+        sliding_window: 0,
+        swa_pattern: vec![],
+        kv_heads: vec![],
+        key_length_swa: 0,
+        value_length_swa: 0,
+    }
+}
+
+#[test]
+fn coding_model_on_16gb_normal_reaches_64k_with_q4_kv_and_flash_attn() {
+    let p = gpu_16gb_profile();
+    let m = coding_36l(10_500);
+    let o = Overrides::default();
+
+    let non_coding = autoconfig(&p, &m, Backend::Cuda, GovState::Normal, &o, None);
+    assert_eq!(
+        (non_coding.ngl, non_coding.ctx, non_coding.kv),
+        (37, 32_768, KvType::Q8)
+    );
+
+    let coding = autoconfig_coding(&p, &m, Backend::Cuda, GovState::Normal, &o, None);
+    assert_eq!(coding.ngl, 37);
+    assert_eq!(coding.ctx, 65_536);
+    assert_eq!(coding.kv, KvType::Q4);
+    assert!(coding.flash_attn);
+
+    let (gpu_budget, _) = budgets(&p, Backend::Cuda, GovState::Normal);
+    let seqs = coding.run.seqs();
+    assert!(need_mb(&m, coding.ctx, coding.kv, seqs) <= gpu_budget);
+
+    let flags = coding.to_args();
+    for pair in [
+        ["-c", "65536"],
+        ["--cache-type-k", "q4_0"],
+        ["--cache-type-v", "q4_0"],
+        ["--flash-attn", "on"],
+    ] {
+        assert!(
+            flags.windows(2).any(|w| w == pair),
+            "missing {:?} in {flags:?}",
+            pair
+        );
+    }
+}
+
+#[test]
+fn coding_model_on_16gb_keeps_q8_when_64k_fits_in_q8() {
+    let p = gpu_16gb_profile();
+    let m = coding_36l(9_500);
+    let a = autoconfig_coding(
+        &p,
+        &m,
+        Backend::Cuda,
+        GovState::Normal,
+        &Overrides::default(),
+        None,
+    );
+    assert_eq!((a.ngl, a.ctx, a.kv), (37, 65_536, KvType::Q8));
+}
+
+#[test]
+fn coding_model_drops_to_single_slot_to_fit_64k_on_16gb() {
+    let p = gpu_16gb_profile();
+    let m = GgufMeta {
+        file_mb: 10_750,
+        ..swa_12b()
+    };
+    let a = autoconfig_coding(
+        &p,
+        &m,
+        Backend::Cuda,
+        GovState::Normal,
+        &Overrides::default(),
+        None,
+    );
+    assert_eq!((a.ngl, a.ctx, a.kv), (49, 65_536, KvType::Q4));
+    assert_eq!(a.run.seqs(), 1);
+}
+
+#[test]
+fn coding_model_respects_throttle_and_manual_overrides() {
+    let p = gpu_16gb_profile();
+    let m = coding_36l(9_500);
+
+    let throttled = autoconfig_coding(
+        &p,
+        &m,
+        Backend::Cuda,
+        GovState::Throttle,
+        &Overrides::default(),
+        None,
+    );
+    assert_eq!(throttled.ctx, 8_192);
+
+    let manual = Overrides {
+        ctx: Some(16_384),
+        kv: Some(KvType::Q8),
+        ..Overrides::default()
+    };
+    let pinned = autoconfig_coding(&p, &m, Backend::Cuda, GovState::Normal, &manual, None);
+    assert_eq!((pinned.ctx, pinned.kv), (16_384, KvType::Q8));
+}
+
+#[test]
+fn is_coding_model_matches_catalog_coding_models() {
+    assert!(is_coding_model(Path::new(
+        "Huihui-Qwen3.6-35B-A3B-abliterated-ggml-model-Q2_K.gguf"
+    )));
+    assert!(is_coding_model(Path::new(
+        "Qwen3-Coder-30B-A3B-Instruct-Heretic.Q4_K_M.gguf"
+    )));
+    assert!(is_coding_model(Path::new(
+        "gpt-oss-20b-heretic-ara-v3.MXFP4_MOE.gguf"
+    )));
+    assert!(!is_coding_model(Path::new(
+        "Qwen2.5-Coder-7B-Instruct-heretic.Q4_K_M.gguf"
+    )));
+    assert!(!is_coding_model(Path::new(
+        "Qwen3.5-9B-Ultra-Uncensored-Heretic-Q4_K_M.gguf"
+    )));
+}
+
+#[test]
+fn apply_tuned_preserves_n_cpu_moe_when_ngl_is_at_least_tuned() {
+    let mut args = autoconfig(
+        &rtx_4070_laptop(),
+        &dense_12b(),
+        Backend::Cuda,
+        GovState::Normal,
+        &Overrides::default(),
+        None,
+    );
+    args.n_cpu_moe = None;
+    let tuned = Tuned {
+        ngl: args.ngl,
+        n_cpu_moe: Some(12),
+        ctx: args.ctx,
+        kv: args.kv,
+        cpu_only: false,
+        clean: 0,
+    };
+    let out = apply_tuned(args.clone(), &tuned);
+    assert_eq!(out.n_cpu_moe, Some(12));
+
+    let fewer_layers = Tuned {
+        ngl: args.ngl + 4,
+        ..tuned
+    };
+    assert_eq!(apply_tuned(args, &fewer_layers).n_cpu_moe, None);
+}
+
+#[test]
+fn s4_ac1_fit_on_for_big_catalog_and_fallback_drops_fit_to_explicit_offload() {
+    let p = gpu_16gb_profile();
+    let m = coding_36l(24_000);
+    let mut big = *nyx_core::local_setup::local_models()
+        .iter()
+        .find(|row| row.is_chat())
+        .unwrap();
+    big.kind = nyx_core::local_setup::ModelKind::Big;
+    big.fit = true;
+    big.file = "qwen3moe";
+    let mut args = autoconfig_beside(
+        &p,
+        &m,
+        Backend::Cuda,
+        GovState::Normal,
+        &Overrides::default(),
+        Beside {
+            catalog: Some(&big),
+            ..Default::default()
+        },
+    );
+    assert!(args.fit);
+    assert_eq!(args.placement, Placement::Split);
+    assert_eq!(args.ngl, 37);
+    assert_eq!(args.n_cpu_moe, None);
+    assert!(args.fallback_offload.is_some());
+
+    let flags = args.to_args();
+    assert!(flags.windows(2).any(|w| w == ["--fit", "on"]));
+    assert!(!flags.iter().any(|f| f == "-ngl" || f == "--n-cpu-moe"));
+
+    // Whole-on-GPU checks must treat fit+Split as split, not whole-on-GPU.
+    assert!(!args.whole_on_gpu());
+    args.experts_mb = Some(19_200);
+    // Uses fallback_offload's (fb_ngl=37, fb_moe=23) share: 19,200 * 23 / 37 = 11,935 MiB.
+    assert_eq!(
+        crate::route::local_resident::ram_share(m.file_mb, Some(&args), false, false),
+        11_935
+    );
+    assert_eq!(
+        crate::route::local_live::place_of(Some(&args), false),
+        crate::route::local_live::Place::Split {
+            on_gpu: 37,
+            all: 37,
+        }
+    );
+
+    let fb = fallback_from_fit(&args);
+    assert!(!fb.fit);
+    assert_eq!(fb.placement, Placement::Split);
+    let fb_flags = fb.to_args();
+    assert!(!fb_flags.iter().any(|f| f == "--fit"));
+    assert!(fb_flags.windows(2).any(|w| w == ["-ngl", "37"]));
+    assert!(fb_flags.iter().any(|f| f == "--n-cpu-moe"));
+}
+
+#[test]
+fn s4_ac2_measured_expert_bytes_beat_80pct_heuristic_for_large_moe() {
+    // 48 layers, 1,200 MiB/layer experts (57,600 MiB) + 3,000 MiB dense = 60,600 MiB.
+    // On a 15,360 MiB GPU (Normal 80% = 12,288 MiB), the old 80% heuristic saw
+    // 12,120 MiB dense and failed the dense check; measured expert_bytes sees
+    // 3,000 MiB dense and gives explicit --n-cpu-moe offload.
+    let p = machine(
+        vec![gpu(
+            GpuVendor::Nvidia,
+            "NVIDIA GeForce RTX 4080",
+            15_360,
+            Some(15_360),
+        )],
+        98_304,
+        Some(80_000),
+        CpuInfo::new(16, 8, 0, CpuSimd::Avx2),
+    );
+    let m = GgufMeta {
+        arch: "qwen3moe".into(),
+        block_count: 48,
+        context_length: 131_072,
+        embedding_length: 4_096,
+        head_count: 32,
+        head_count_kv: 4,
+        key_length: 128,
+        value_length: 128,
+        expert_count: 128,
+        expert_bytes: 57_600 * 1_024 * 1_024,
+        file_mb: 60_600,
+        tokenizer: None,
+        nextn_layers: 0,
+        sliding_window: 0,
+        swa_pattern: vec![],
+        kv_heads: vec![],
+        key_length_swa: 0,
+        value_length_swa: 0,
+    };
+    let a = autoconfig(
+        &p,
+        &m,
+        Backend::Cuda,
+        GovState::Normal,
+        &Overrides::default(),
+        None,
+    );
+    assert!(a.fit);
+    assert_eq!(a.experts_mb, Some(57_600));
+    // Budget 12,288 MiB - (KV 816 MiB @ 16K Q8, 2 slots + overhead 640 MiB) = 10,832 MiB room.
+    // 10,832 - 3,000 dense = 7,832 MiB / 1,200 MiB/layer = 6 layers on GPU -> 42 in RAM.
+    assert_eq!(a.fallback_offload, Some((49, Some(42))));
+    let fb = fallback_from_fit(&a);
+    assert_eq!((fb.ngl, fb.n_cpu_moe), (49, Some(42)));
+}
+
+#[test]
+fn s4_ac3_disk_shard_emits_lazy_mmap_ple_and_never_mlock() {
+    let mut a = whole_gpu_12b();
+    a.mlock = true;
+    let ple = nyx_core::test_support::shell::tmp_path("big-ple", "big-ple.gguf");
+    a.ple = Some(ple.clone());
+    let flags = a.to_args();
+    assert_eq!(
+        flags,
+        vec![
+            "-ngl",
+            "49",
+            "-c",
+            "16384",
+            "--threads",
+            "8",
+            "--cache-type-k",
+            "q8_0",
+            "--cache-type-v",
+            "q8_0",
+            "--flash-attn",
+            "on",
+            "--threads-batch",
+            "16",
+            "--load-mode",
+            "mmap",
+            "--lazy-mode",
+            "on",
+            "--ple",
+            ple.display().to_string().as_str(),
+            "--cache-prompt",
+        ]
+    );
+    assert!(!flags.iter().any(|f| f == "mmap+mlock"));
+}
+
+#[cfg(unix)]
+#[test]
+fn s4_ac5_planned_as_pins_vulkan_dgpu_only_when_igpu_also_present() {
+    let _one = LIVE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = std::env::temp_dir().join(format!("gh-ac5-vk-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("local")).unwrap();
+    let bin = dir.join("llama-server");
+    let model = dir.join("model.gguf");
+    std::fs::write(&model, tiny_gguf()).unwrap();
+    std::fs::write(dir.join("libggml-vulkan.so"), b"").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(
+            &bin,
+            "#!/bin/sh\nif [ \"$1\" = \"--list-devices\" ]; then\n  printf 'Available devices:\\n  Vulkan0: AMD Radeon(TM) Graphics (512 MiB, 512 MiB free)\\n  Vulkan1: AMD Radeon RX 9070 XT (16384 MiB, 16000 MiB free)\\n'\nelse\n  printf '%s\\n' --fit --device --flash-attn --load-mode --parallel --kv-unified --cache-prompt\nfi\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let both = machine(
+        vec![
+            Gpu {
+                integrated: true,
+                ..gpu(GpuVendor::Amd, "AMD Radeon(TM) Graphics", 512, Some(512))
+            },
+            gpu(
+                GpuVendor::Amd,
+                "AMD Radeon RX 9070 XT",
+                16_384,
+                Some(16_000),
+            ),
+        ],
+        32_768,
+        Some(24_000),
+        CpuInfo::new(16, 8, 0, CpuSimd::Avx2),
+    );
+    set_profile(both, dir.join("local"));
+    let pinned = planned_as(&bin, &model, None, false, None).expect("plans");
+    assert_eq!(pinned.args.backend, Backend::Vulkan);
+    assert_eq!(pinned.args.device.as_deref(), Some("Vulkan1"));
+    assert!(pinned
+        .args
+        .to_args()
+        .windows(2)
+        .any(|w| w == ["--device", "Vulkan1"]));
+
+    let dgpu_only = machine(
+        vec![gpu(
+            GpuVendor::Amd,
+            "AMD Radeon RX 9070 XT",
+            16_384,
+            Some(16_000),
+        )],
+        32_768,
+        Some(24_000),
+        CpuInfo::new(16, 8, 0, CpuSimd::Avx2),
+    );
+    set_profile(dgpu_only, dir.join("local"));
+    let unpinned = planned_as(&bin, &model, None, false, None).expect("plans");
+    assert_eq!(unpinned.args.backend, Backend::Vulkan);
+    assert_eq!(unpinned.args.device, None);
+    assert!(!unpinned.args.to_args().iter().any(|f| f == "--device"));
+
+    forget_profile();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_backend_is_skipped_on_the_next_launch_until_it_expires() {
+    let _one = LIVE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = std::env::temp_dir().join(format!("gh-backend-skip-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("local")).unwrap();
+    let bin = dir.join("llama-server");
+    std::fs::write(&bin, b"").unwrap();
+    std::fs::write(dir.join("libggml-vulkan.so"), b"").unwrap();
+    std::fs::write(dir.join("libggml-cuda.so"), b"").unwrap();
+    let p = rtx_4070_laptop();
+    set_profile(p.clone(), dir.join("local"));
+
+    assert_eq!(backend_for(&p, &bin), Backend::Cuda);
+    note_backend_failed(&p, Backend::Cuda, "the CUDA GPU backend failed");
+    assert_eq!(backend_for(&p, &bin), Backend::Vulkan);
+    note_backend_failed(
+        &p,
+        Backend::Vulkan,
+        "Vulkan measured 3.0 tok/s, under half the CPU's 20",
+    );
+    assert_eq!(backend_for(&p, &bin), Backend::Cpu);
+
+    let verdicts = super::super::local_backend::load(&dir.join("local"));
+    assert_eq!(verdicts.len(), 2);
+    let mut newer_driver = p.clone();
+    newer_driver.gpus[0].driver = "581.10".into();
+    assert_eq!(backend_for(&newer_driver, &bin), Backend::Cuda);
+
+    note_backend_failed(&p, Backend::Cpu, "never stored");
+    assert_eq!(
+        super::super::local_backend::load(&dir.join("local")).len(),
+        2
+    );
+
+    forget_profile();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_whole_gpu_run_far_slower_than_the_cpu_marks_its_backend_failed() {
+    let _one = LIVE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = std::env::temp_dir().join(format!("gh-backend-slow-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("local")).unwrap();
+    set_profile(rtx_4070_laptop(), dir.join("local"));
+    let m = local_setup::local_models()
+        .iter()
+        .find(|m| !m.file.is_empty() && m.tok_s.cpu >= 4)
+        .expect("a catalog model with a CPU estimate");
+    let model = std::path::PathBuf::from(m.file);
+    let mut l = autoconfig(
+        &rtx_4070_laptop(),
+        &dense_4b(),
+        Backend::Vulkan,
+        GovState::default(),
+        &Overrides::default(),
+        None,
+    );
+    l.placement = Placement::Gpu;
+    note_started(&l);
+
+    let fast = f64::from(m.tok_s.cpu);
+    assert_eq!(note_slow_gpu(&model, fast), None);
+    let slow = fast / 2.0 - 0.1;
+    assert!(note_slow_gpu(&model, slow).is_some_and(|w| w.starts_with("Vulkan measured")));
+    assert_eq!(
+        super::super::local_backend::load(&dir.join("local")).len(),
+        1
+    );
+
+    l.placement = Placement::Split;
+    note_started(&l);
+    assert_eq!(note_slow_gpu(&model, 0.1), None);
+
+    forget_profile();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_model_bigger_than_the_computers_whole_memory_is_too_big() {
+    let small = machine(
+        vec![],
+        8_192,
+        Some(6_000),
+        CpuInfo::new(8, 4, 0, CpuSimd::Avx2),
+    );
+    let huge = GgufMeta {
+        file_mb: 40_000,
+        ..dense_12b()
+    };
+    // 40,000 MB file + 4,096-token q4 KV + 512 + 32 MB of buffers.
+    let (need, have) = too_big_for_machine(&small, &huge, false).expect("too big");
+    assert_eq!(have, 8_192);
+    assert_eq!(need, 40_000 + kv_mb_for(&huge, 4_096, KvType::Q4, 1) + 544);
+    assert_eq!(
+        no_fit_message((need, have)),
+        format!(
+            "this model is too big for this computer: it needs about {} GB and this computer has 8 GB of memory; pick a smaller model",
+            (need + 512) / 1_024
+        )
+    );
+    assert_eq!(
+        no_fit_message((8_193, 8_191)),
+        "this model is too big for this computer: it needs about 9 GB and this computer has 8 GB of memory; pick a smaller model"
+    );
+    assert_eq!(
+        no_fit_message((9_200, 7_950)),
+        "this model is too big for this computer: it needs about 9 GB and this computer has 8 GB of memory; pick a smaller model"
+    );
+}
+
+#[test]
+fn the_gpu_and_the_ram_add_up_but_a_unified_pool_counts_once() {
+    let model = GgufMeta {
+        file_mb: 30_000,
+        ..dense_12b()
+    };
+    // A discrete card adds its VRAM to the RAM; an APU's shared pool is
+    // counted once, so halving it leaves too little.
+    assert_eq!(too_big_for_machine(&rtx_4070_laptop(), &model, false), None);
+    let mut apu = machine(
+        vec![Gpu {
+            unified: true,
+            ..gpu(GpuVendor::Amd, "AMD Radeon 890M", 32_768, None)
+        }],
+        32_768,
+        Some(24_000),
+        CpuInfo::new(16, 8, 0, CpuSimd::Avx2),
+    );
+    assert_eq!(too_big_for_machine(&apu, &model, false), None);
+    apu.ram_mb = 16_384;
+    apu.gpus[0].vram_mb = 16_384;
+    let (_, have) = too_big_for_machine(&apu, &model, false).expect("too big");
+    assert_eq!(have, 16_384);
+}
+
+#[test]
+fn oversized_moe_and_ple_models_are_rejected_on_small_ram_while_fitting_bigger_machines() {
+    let small = machine(
+        vec![],
+        8_192,
+        Some(6_000),
+        CpuInfo::new(8, 4, 0, CpuSimd::Avx2),
+    );
+    let mid = machine(
+        vec![],
+        24_576,
+        Some(20_000),
+        CpuInfo::new(16, 8, 0, CpuSimd::Avx2),
+    );
+    let huge_ple = GgufMeta {
+        file_mb: 40_000,
+        ..dense_12b()
+    };
+    assert!(
+        too_big_for_machine(&small, &huge_ple, true).is_some(),
+        "40 GB PLE model still needs ~20 GB of resident weights and cannot fit in 8 GB"
+    );
+    assert_eq!(too_big_for_machine(&mid, &huge_ple, true), None);
+
+    let moe = GgufMeta {
+        file_mb: 40_000,
+        expert_count: 128,
+        expert_bytes: 30_000 << 20,
+        ..dense_12b()
+    };
+    assert!(
+        too_big_for_machine(&small, &moe, false).is_some(),
+        "40 GB MoE with 10 GB dense trunk + active experts + KV exceeds 8 GB"
+    );
+    assert_eq!(too_big_for_machine(&mid, &moe, false), None);
+}
+
+#[test]
+fn a_launch_that_cannot_fit_is_refused_instead_of_started_at_4096_q4() {
+    let _one = LIVE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let root = std::env::temp_dir().join(format!("grokhub-too-big-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("bin")).unwrap();
+    let binary = root.join("bin").join("llama-server");
+    std::fs::write(&binary, b"").unwrap();
+    let model = root.join("tiny.gguf");
+    std::fs::write(&model, tiny_gguf()).unwrap();
+    let tiny = machine(vec![], 256, Some(200), CpuInfo::new(4, 4, 0, CpuSimd::Avx2));
+    set_profile(tiny, root.join("local"));
+    let err = launch_for(&binary, &model).expect_err("refused");
+    assert!(
+        err.starts_with("this model is too big for this computer: it needs about "),
+        "{err}"
+    );
+    assert!(
+        err.ends_with("and this computer has 0 GB of memory; pick a smaller model"),
+        "{err}"
+    );
+    forget_profile();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_cpu_retry_after_a_gpu_crash_takes_the_cpu_plans_threads_not_the_gpus() {
+    let p = rtx_4070_laptop();
+    let gpu = autoconfig(
+        &p,
+        &dense_12b(),
+        Backend::Cuda,
+        GovState::Normal,
+        &Overrides::default(),
+        None,
+    );
+    assert_eq!(
+        (gpu.threads, gpu.cpu_threads),
+        (4, 6),
+        "8 cores feed the GPU with 4 and run the CPU with 6"
+    );
+    let retry = on_cpu(&gpu);
+    assert_eq!((retry.cpu_only, retry.threads), (true, 6));
+    let planned_cpu = autoconfig(
+        &p,
+        &dense_12b(),
+        Backend::Cpu,
+        GovState::Normal,
+        &Overrides::default(),
+        None,
+    );
+    assert_eq!(planned_cpu.threads, retry.threads);
+    let gaming = gaming_launch(&gpu);
+    assert_eq!(
+        gaming.threads, 3,
+        "half of the CPU plan's 6, not of the GPU's 4"
+    );
+    let set = Overrides {
+        threads: Some(5),
+        ..Overrides::default()
+    };
+    let pinned = autoconfig(
+        &p,
+        &dense_12b(),
+        Backend::Cuda,
+        GovState::Normal,
+        &set,
+        None,
+    );
+    assert_eq!(on_cpu(&pinned).threads, 5, "a threads setting still wins");
+}
+
+#[test]
+fn gaming_launch_under_throttle_does_not_halve_cpu_threads_twice() {
+    let desktop_16p = machine(
+        vec![gpu(GpuVendor::Nvidia, "RTX 4080", 16_384, Some(15_000))],
+        65_536,
+        Some(56_000),
+        CpuInfo::new(32, 16, 0, CpuSimd::Avx2),
+    );
+    let throttled = autoconfig(
+        &desktop_16p,
+        &dense_12b(),
+        Backend::Cuda,
+        GovState::Throttle,
+        &Overrides::default(),
+        None,
+    );
+    assert_eq!(
+        throttled.cpu_threads, 6,
+        "16 P-cores reserve 4 -> 12 normal -> 6 under GovState::Throttle"
+    );
+    let gaming = gaming_launch_in(&throttled, GovState::Throttle, None);
+    assert_eq!(
+        (gaming.cpu_only, gaming.threads),
+        (true, 6),
+        "gaming_launch_in must not halve 6 down to 3 a second time"
+    );
+    let pinned = gaming_launch_in(&throttled, GovState::Throttle, Some(10));
+    assert_eq!(pinned.threads, 10);
+}
+
+#[test]
+fn split_gguf_metadata_only_first_shard_sizes_total_bytes_and_disables_mlock() {
+    let dir = std::env::temp_dir().join(format!("grokhub-split-ac-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let s1 = dir.join("Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf");
+    let s2 = dir.join("Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf");
+    std::fs::write(&s1, tiny_gguf()).unwrap();
+    std::fs::File::create(&s2)
+        .unwrap()
+        .set_len(20_000 * 1_024 * 1_024)
+        .unwrap();
+
+    let meta = gguf::read_meta(&s1).unwrap();
+    assert_eq!(meta.file_mb, 20_000);
+    let p = machine(
+        vec![gpu(GpuVendor::Nvidia, "RTX 4090", 24_576, Some(22_000))],
+        32_768,
+        Some(24_000),
+        CpuInfo::new(16, 8, 0, CpuSimd::Avx2),
+    );
+    let args = autoconfig(
+        &p,
+        &meta,
+        Backend::Cuda,
+        GovState::Normal,
+        &Overrides::default(),
+        None,
+    );
+    assert!(
+        !args.mlock,
+        "24 GB free RAM < 2 * 20 GB split GGUF must never enable mlock"
+    );
+    let key_a = tune_key(&s1, gguf::model_bytes(&s1), &p, Backend::Cuda);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&s2)
+        .unwrap()
+        .set_len(21_000 * 1_024 * 1_024)
+        .unwrap();
+    let key_b = tune_key(&s1, gguf::model_bytes(&s1), &p, Backend::Cuda);
+    assert_ne!(
+        key_a, key_b,
+        "changing shard 2 size must invalidate tune_key"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+

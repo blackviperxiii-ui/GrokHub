@@ -6,7 +6,6 @@ import {
   forgetGrant,
   getHubSendGrant,
   getPermissions,
-  rememberGrant,
   removePermissionRule,
   type HubSendGrant,
   type PermissionPage,
@@ -15,33 +14,35 @@ import {
 import { Scopes } from "./Scopes";
 
 export const RULES_NOTE =
-  "Deny wins over ask, and ask wins over allow. Dangerous commands still ask, including after Allow always.";
+  "Deny blocks a command; Allow lets it run with nobody here. Deny wins. Risky steps keep their backup and undo either way.";
 export const RULE_HINT =
   "Bash(git *), Read(src/**), Edit(src/**), WebFetch(domain:example.com), MCPTool(server__*)";
 export const UNTRUSTED_RULES =
   "Its allow rules apply only after you trust this folder under Connectors → Hooks.";
-export const GRANTS_NOTE = "Allow always for this project. Dangerous commands are not stored.";
+export const GRANTS_NOTE =
+  "Allowed earlier for this project. New ones go in as an Allow rule above.";
 export const HUB_GRANT_NOTE =
-  "/sync and /inhabit share chats and memory with paired computers. Allow every time skips the ask until you choose Ask each time; Ask each time also drops anything already published.";
+  "/sync and /inhabit share chats and memory with paired computers. They send only while this is on Allow every time; Off also drops anything already published.";
 export const ALLOW_EVERY_TIME = "Allow every time";
-export const ASK_EACH_TIME = "Ask each time";
+export const ASK_EACH_TIME = "Off";
 
+// Nothing asks first any more, so a new rule is Allow or Deny. Ask rules
+// saved before still load, show and can be removed.
 const KINDS: { value: RuleKind; label: string }[] = [
   { value: "allow", label: "Allow" },
-  { value: "ask", label: "Ask" },
   { value: "deny", label: "Deny" },
 ];
 
 const LABEL: Record<RuleKind, string> = { allow: "Allow", ask: "Ask", deny: "Deny" };
 
 /** Settings → Permissions: command rules for every project, and this
- * project's remembered grants, from the same files the gate reads. */
+ * project's remembered grants (shown only while any are left), from the same
+ * files the gate reads. */
 export function Permissions() {
   const [page, setPage] = useState<PermissionPage | null>(null);
   const [hub, setHub] = useState<HubSendGrant | null>(null);
   const [rule, setRule] = useState("");
   const [kind, setKind] = useState<RuleKind>("allow");
-  const [grant, setGrant] = useState("");
   const [note, setNote] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -84,12 +85,6 @@ export function Permissions() {
     event.preventDefault();
     if (!rule.trim() || busy) return;
     if (await run(() => addPermissionRule(rule, kind), `Saved: ${LABEL[kind]} ${rule.trim()}.`)) setRule("");
-  }
-
-  async function remember(event: FormEvent) {
-    event.preventDefault();
-    if (!grant.trim() || busy) return;
-    if (await run(() => rememberGrant(grant), `Remembered ${grant.trim()} for this project.`)) setGrant("");
   }
 
   return (
@@ -148,18 +143,18 @@ export function Permissions() {
       )}
       {page && page.imported.length > 0 && (
         <>
-          <p className="note">
-            From .claude/settings.json. Read only.{page.folderTrusted ? "" : ` ${UNTRUSTED_RULES}`}
-          </p>
-          <ul className="rows" aria-label="Project rules">
-            {page.imported.map((r, i) => (
-              <li key={`${i}-${r.rule}`} className="card" aria-label={`${LABEL[r.action]} ${r.rule}`}>
-                <div className="card-title">
-                  <span className={`badge rule-${r.action}`}>{LABEL[r.action]}</span> <code>{r.rule}</code>
-                </div>
-              </li>
-            ))}
-          </ul>
+            <p className="note">
+              From .claude/settings.json. Read only.{page.folderTrusted ? "" : ` ${UNTRUSTED_RULES}`}
+            </p>
+            <ul className="rows" aria-label="Project rules">
+              {page.imported.map((r, i) => (
+                <li key={`${i}-${r.rule}`} className="card" aria-label={`${LABEL[r.action]} ${r.rule}`}>
+                  <div className="card-title">
+                    <span className={`badge rule-${r.action}`}>{LABEL[r.action]}</span> <code>{r.rule}</code>
+                  </div>
+                </li>
+              ))}
+            </ul>
         </>
       )}
       {hub && (
@@ -193,19 +188,10 @@ export function Permissions() {
           </div>
         </section>
       )}
-      <h2>Remembered commands</h2>
-      <p className="note">{GRANTS_NOTE}</p>
-      <form className="labs-row" onSubmit={(e) => void remember(e)}>
-        <label>
-          Command
-          <input value={grant} placeholder="cargo build" onChange={(e) => setGrant(e.target.value)} />
-        </label>
-        <button type="submit" disabled={busy || !grant.trim()}>
-          Remember
-        </button>
-      </form>
-      {page && page.grants.length === 0 && <p className="empty">No remembered commands for this project.</p>}
       {page && page.grants.length > 0 && (
+        <>
+        <h2>Remembered commands</h2>
+        <p className="note">{GRANTS_NOTE}</p>
         <ul className="rows" aria-label="Remembered commands">
           {page.grants.map((g) => (
             <li key={g} className="card" aria-label={g}>
@@ -225,6 +211,7 @@ export function Permissions() {
             </li>
           ))}
         </ul>
+        </>
       )}
       <Scopes />
     </div>

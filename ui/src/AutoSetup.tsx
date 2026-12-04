@@ -1,7 +1,7 @@
 // Auto setup on the page: the first-run window, the note in the corner,
 // Settings → Auto setup, and Settings → Appearance's text size and motion.
 import { useCallback, useEffect, useRef, useState } from "react";
-import { autoSetup, TEXT_STEPS, type Act, type AutoReply, type Line, type Note } from "./autoSetupApi";
+import { autoSetup, TEXT_STEPS, type Act, type AutoReply, type Note } from "./autoSetupApi";
 import { PRODUCT_NAME } from "./brand";
 import { Toggle } from "./Toggle";
 import { useModalFocus } from "./ui";
@@ -15,7 +15,6 @@ export const NOTE_MS = 20 * 1000;
 
 export const WELCOME = `${PRODUCT_NAME} can set itself up for this PC and for you. It changes nothing you can't undo.`;
 export const CHECKING = "Checking this PC…";
-export const SUMMARY = "Here's what I set up. Undo puts any of it back.";
 export const PAGE_NOTE = `${PRODUCT_NAME} sets these for this PC and you, and keeps tuning them. Undo puts one back and leaves it to you.`;
 
 /** Auto setup for the window: a look at launch, every few minutes and on the
@@ -66,15 +65,36 @@ export function useAutoSetup() {
   return { reply, note, act, closeNote: () => setNote(null) };
 }
 
-/** The first-run window: welcome, a few questions, then what it set. */
-export function FirstRun({ reply, act }: { reply: AutoReply; act: (a: Act) => void }) {
+/** What the welcome says about the helper before it downloads. */
+export function helperLine(size: string) {
+  return size
+    ? `It also gets a helper for this PC (about ${size}), so you can chat right away with no account. That happens in the background.`
+    : "It also gets a helper for this PC, so you can chat right away with no account. That happens in the background.";
+}
+
+/** The first-run window: one welcome with Get started or Not now. Get started
+ * sets the PC up with no questions, then the window closes by itself. */
+export function FirstRun({
+  reply,
+  act,
+  helperSize,
+  onGetStarted,
+}: {
+  reply: AutoReply;
+  act: (a: Act) => void;
+  /** The helper's download size; null when nothing would download, undefined while read. */
+  helperSize?: string | null;
+  onGetStarted?: () => void;
+}) {
   const [started, setStarted] = useState(false);
   const box = useRef<HTMLDivElement>(null);
   useModalFocus(box);
+  const done = started && reply.summary;
+  useEffect(() => {
+    if (done) act({ act: "finish" });
+  }, [done, act]);
   let body;
-  if (reply.summary) {
-    body = <Summary reply={reply} act={act} />;
-  } else if (reply.question) {
+  if (reply.question) {
     const q = reply.question;
     body = (
       <>
@@ -93,13 +113,14 @@ export function FirstRun({ reply, act }: { reply: AutoReply; act: (a: Act) => vo
         </div>
       </>
     );
-  } else if (started) {
+  } else if (started || reply.summary) {
     body = <h2 id="first-run-title">{CHECKING}</h2>;
   } else {
     body = (
       <>
         <h2 id="first-run-title">Welcome to {PRODUCT_NAME}</h2>
         <p>{WELCOME}</p>
+        {typeof helperSize === "string" && <p>{helperLine(helperSize)}</p>}
         <div className="first-run-bigger">
           <button type="button" className="first-run-big" onClick={() => act({ act: "bigger" })}>
             Make things bigger
@@ -108,26 +129,17 @@ export function FirstRun({ reply, act }: { reply: AutoReply; act: (a: Act) => vo
         </div>
         <div className="first-run-foot">
           <button type="button" className="chip" onClick={() => act({ act: "finish" })}>
-            Skip setup
-          </button>
-          <button
-            type="button"
-            className="chip"
-            onClick={() => {
-              setStarted(true);
-              act({ act: "start", pace: "detailed" });
-            }}
-          >
-            Tailor it (about 30 s)
+            Not now
           </button>
           <button
             type="button"
             onClick={() => {
               setStarted(true);
-              act({ act: "start", pace: "quick" });
+              onGetStarted?.();
+              act({ act: "start", pace: "instant" });
             }}
           >
-            Just set it up
+            Get started
           </button>
         </div>
       </>
@@ -148,43 +160,6 @@ export function FirstRun({ reply, act }: { reply: AutoReply; act: (a: Act) => vo
         {body}
       </div>
     </div>
-  );
-}
-
-function Summary({ reply, act }: { reply: AutoReply; act: (a: Act) => void }) {
-  const nothing = reply.made.length === 0 && reply.offered.length === 0;
-  return (
-    <>
-      <h2 id="first-run-title">You're set up</h2>
-      <p>{nothing ? "Everything already suits this PC." : SUMMARY}</p>
-      <ul className="first-run-list">
-        {reply.made.map((l) => (
-          <LineRow key={l.key} line={l} button="Undo" onPress={() => act({ act: "undo", key: l.key })} />
-        ))}
-        {reply.offered.map((l) => (
-          <LineRow key={l.key} line={l} button="Yes" onPress={() => act({ act: "accept", key: l.key })} />
-        ))}
-      </ul>
-      <div className="first-run-foot">
-        <button type="button" onClick={() => act({ act: "finish" })}>
-          Done
-        </button>
-      </div>
-    </>
-  );
-}
-
-function LineRow({ line, button, onPress }: { line: Line; button: string; onPress: () => void }) {
-  return (
-    <li>
-      <span>
-        <strong>{line.text}</strong>
-        <span className="note">{line.reason}</span>
-      </span>
-      <button type="button" className="chip" aria-label={`${button}: ${line.text}`} onClick={onPress}>
-        {button}
-      </button>
-    </li>
   );
 }
 
@@ -241,7 +216,27 @@ export function AutoSetupPage() {
 
   useEffect(() => run({ act: "view" }), []);
 
-  if (!reply) return <p className="note">{note ?? "Loading…"}</p>;
+  if (!reply) {
+    return (
+      <div className="auto-setup" role="group" aria-label="Auto setup">
+        <p className="note">{note ?? "Loading…"}</p>
+        {note && (
+          <div className="card-buttons">
+            <button
+              type="button"
+              className="quiet"
+              onClick={() => {
+                setNote(null);
+                run({ act: "view" });
+              }}
+            >
+              Try again
+            </button>
+          </div>
+        )}
+      </div>
+    );
+  }
   return (
     <div className="auto-setup" role="group" aria-label="Auto setup">
       <p className="note">{PAGE_NOTE}</p>

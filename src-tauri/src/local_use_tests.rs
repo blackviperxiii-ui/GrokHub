@@ -1,12 +1,12 @@
 use super::*;
 
-use grokhub_agent::route::local;
+use nyx_agent::route::local;
 
 fn dir(tag: &str) -> std::path::PathBuf {
     let d = std::env::temp_dir().join(format!(
         "grokhub-shell-local-use-{tag}-{}-{}",
         std::process::id(),
-        grokhub_core::now_ms()
+        nyx_core::now_ms()
     ));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).expect("temp dir");
@@ -54,7 +54,7 @@ fn an_older_apps_saved_off_can_be_switched_back_on() {
         r#"{"localModel":false,"promptCleanup":true,"focusHelp":true}"#,
     )
     .unwrap();
-    grokhub_agent::route::host::sync(&d);
+    nyx_agent::route::host::sync(&d);
     assert!(!local::switched_on(), "the old off reaches the router");
     assert!(!local::prompt_cleanup());
     assert_eq!(view(&d), view_of(false, set_up(&d)));
