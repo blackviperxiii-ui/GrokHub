@@ -144,13 +144,13 @@ describe("PoseCycle", () => {
 });
 
 describe("artUrl", () => {
-  it("bundles her pictures and nothing else", () => {
-    expect(artUrl("brand/nyx/defaults/pirate/1.jpg")).toContain("pirate/1.jpg");
-    expect(artUrl("brand/nyx-working.jpg")).toContain("nyx-working.jpg");
-    expect(artUrl("brand/nyx-gaming.jpg")).toBeNull();
-    expect(artUrl("brand/nyx/actions/gaming/2.jpg")).toBeNull();
-    expect(artUrl("brand/logo-mark.svg")).toBeNull();
-    expect(artUrl("../../etc/passwd")).toBeNull();
+  it("bundles her pictures and nothing else", async () => {
+    expect(await artUrl("brand/nyx/defaults/pirate/1.jpg")).toContain("pirate/1.jpg");
+    expect(await artUrl("brand/nyx-working.jpg")).toContain("nyx-working.jpg");
+    expect(await artUrl("brand/nyx-gaming.jpg")).toBeNull();
+    expect(await artUrl("brand/nyx/actions/gaming/2.jpg")).toBeNull();
+    expect(await artUrl("brand/logo-mark.svg")).toBeNull();
+    expect(await artUrl("../../etc/passwd")).toBeNull();
   });
 });
 

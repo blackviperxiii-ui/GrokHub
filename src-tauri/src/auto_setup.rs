@@ -157,6 +157,8 @@ pub struct Session {
     launched: bool,
     generation: u64,
     started: bool,
+    /// The first-run pass saved setup as done; the window stays until Finish.
+    setup_kept: bool,
     asked: Vec<Qid>,
     question: Option<Qid>,
     shown_at: Option<Instant>,
@@ -297,14 +299,18 @@ impl Tuner<'_> {
             .get_or_insert_with(|| auto_store::load(&dir))
     }
 
-    /// Keep the store and its history lines.
-    fn keep(&mut self, lines: &[JournalLine]) {
+    /// Keep the store and its history lines. A failed write drops the copy
+    /// held here, so the next act reads what is really on disk.
+    fn keep(&mut self, lines: &[JournalLine]) -> Result<(), String> {
         let copy = self.store().clone();
-        let _ = std::fs::create_dir_all(&self.dir);
-        let _ = auto_store::save(&self.dir, &copy);
-        if !lines.is_empty() {
-            let _ = auto_store::append_journal(&self.dir, lines);
+        let kept = std::fs::create_dir_all(&self.dir)
+            .map_err(|e| e.to_string())
+            .and_then(|()| auto_store::save(&self.dir, &copy))
+            .and_then(|()| auto_store::append_journal(&self.dir, lines));
+        if kept.is_err() {
+            self.session.store = None;
         }
+        kept.map_err(|e| format!("Auto setup couldn't save its changes: {e}"))
     }
 
     /// The first-run window shows until it's done, unless the profile
@@ -314,7 +320,7 @@ impl Tuner<'_> {
             Some(had) => had,
             None => *self.session.had_chats.insert((self.has_chats)()),
         };
-        !had && !self.store().setup_done
+        !had && (!self.store().setup_done || self.session.setup_kept)
     }
 
     fn signals(&mut self, device: DeviceProfile) -> Signals {
@@ -332,7 +338,7 @@ impl Tuner<'_> {
     }
 
     /// One pass of the engine.
-    pub fn pass_on(&mut self, device: DeviceProfile, moment: Moment) {
+    pub fn pass_on(&mut self, device: DeviceProfile, moment: Moment) -> Result<(), String> {
         let signals = self.signals(device);
         let now = nyx_core::now_ms();
         let before = self.store().clone();
@@ -346,14 +352,21 @@ impl Tuner<'_> {
             .collect();
         let mut lines = p.took_over;
         lines.extend(plan::apply(self.store(), &made, moment, now));
+        // The first-run changes and the end of the first run are saved
+        // together: closing the app before Finish never brings the window
+        // back over changes it already made.
+        if moment == Moment::FirstRun && !self.store().setup_done {
+            self.store().setup_done = true;
+            self.session.setup_kept = true;
+        }
         // A pass that changed nothing writes nothing.
         if !lines.is_empty() || *self.store() != before {
-            self.keep(&lines);
+            self.keep(&lines)?;
         }
         if moment == Moment::FirstRun {
             self.session.made = made;
             self.session.offered = p.suggest;
-            return;
+            return Ok(());
         }
         let changed = made.into_iter().find(|c| c.key.spec().visible);
         let offer = changed.is_none();
@@ -361,87 +374,86 @@ impl Tuner<'_> {
             self.session.note = Some(c);
             self.session.note_offer = offer;
         }
+        Ok(())
     }
 
-    pub fn act(&mut self, act: Act) -> Option<String> {
+    /// Runs one act. An error means its record could not be saved, so the
+    /// caller must not save `shell.json` or claim the first run is over.
+    pub fn act(&mut self, act: Act) -> Result<Option<String>, String> {
         match act {
             Act::View => {}
-            Act::Pass { back } => self.look(back),
-            Act::Bigger => self.bigger(),
-            Act::Start { pace } => self.start(pace),
-            Act::Answer { id, value } => self.answer(id, value.as_deref()),
-            Act::Finish => self.finish(),
+            Act::Pass { back } => self.look(back)?,
+            Act::Bigger => self.bigger()?,
+            Act::Start { pace } => self.start(pace)?,
+            Act::Answer { id, value } => self.answer(id, value.as_deref())?,
+            Act::Finish => self.finish()?,
             Act::Undo { key } => {
-                self.undo(key);
+                self.undo(key)?;
             }
-            Act::Accept { key } => self.accept(key),
-            Act::Dismiss { key } => self.dismiss(key),
-            Act::Set { key, value } => return Some(self.user_set(key, value)),
+            Act::Accept { key } => self.accept(key)?,
+            Act::Dismiss { key } => self.dismiss(key)?,
+            Act::Set { key, value } => return self.user_set(key, value).map(Some),
             Act::HandBack { key } => {
                 self.store().manage_again(key);
-                self.keep(&[]);
+                self.keep(&[])?;
             }
             Act::HandBackAll => {
                 self.store().manage_all_again();
-                self.keep(&[]);
+                self.keep(&[])?;
             }
             Act::Forget => {
-                let _ = auto_store::forget(&self.dir);
+                auto_store::forget(&self.dir)?;
                 self.session.store = Some(AutoStore {
                     // Forgetting doesn't bring the first-run window back.
                     setup_done: true,
                     ..AutoStore::default()
                 });
-                self.keep(&[]);
+                self.keep(&[])?;
             }
             Act::Chat { text } => return self.chat(&text),
         }
-        None
+        Ok(None)
     }
 
     /// A pass at launch, when the PC changed, or back from a long break.
     /// None while the first-run window is open: it runs its own.
-    fn look(&mut self, back: bool) {
+    fn look(&mut self, back: bool) -> Result<(), String> {
         if self.first_run() {
-            return;
+            return Ok(());
         }
         let Some(device) = self.device.clone() else {
-            return;
+            return Ok(());
         };
         if !self.session.launched {
             self.session.launched = true;
             self.session.generation = self.generation;
-            self.pass_on(device, Moment::Launch);
+            self.pass_on(device, Moment::Launch)
         } else if self.generation != self.session.generation {
             self.session.generation = self.generation;
-            self.pass_on(device, Moment::Event);
+            self.pass_on(device, Moment::Event)
         } else if back {
-            self.pass_on(device, Moment::BackFromIdle);
+            self.pass_on(device, Moment::BackFromIdle)
+        } else {
+            Ok(())
         }
     }
 
     // ---- First run --------------------------------------------------------
 
-    fn bigger(&mut self) {
+    fn bigger(&mut self) -> Result<(), String> {
         let from = self.get(Key::TextSize);
         let to = from
             .as_ref()
             .and_then(|v| auto_chat::step_text(v, 1))
             .unwrap_or(Value::Pct(auto_settings::TEXT_STEPS[0]));
         if from.as_ref() == Some(&to) || !self.set(Key::TextSize, &to) {
-            return;
+            return Ok(());
         }
-        let line = plan::user_set(
-            self.store(),
-            Key::TextSize,
-            from,
-            to,
-            nyx_core::now_ms(),
-        );
-        self.keep(&[line]);
+        let line = plan::user_set(self.store(), Key::TextSize, from, to, nyx_core::now_ms());
+        self.keep(&[line])
     }
 
-    fn start(&mut self, pace: Pace) {
+    fn start(&mut self, pace: Pace) -> Result<(), String> {
         let store = self.store();
         store.pace = pace;
         if pace == Pace::Detailed {
@@ -451,10 +463,10 @@ impl Tuner<'_> {
         self.session.started = true;
         self.session.summary = false;
         self.session.asked.clear();
-        self.next_question();
+        self.next_question()
     }
 
-    fn next_question(&mut self) {
+    fn next_question(&mut self) -> Result<(), String> {
         let device = self.device.clone().unwrap_or_default();
         let pace = self.store().pace;
         let signals = self.signals(device.clone());
@@ -465,15 +477,16 @@ impl Tuner<'_> {
             }
             None => {
                 self.session.question = None;
-                self.pass_on(device, Moment::FirstRun);
+                self.pass_on(device, Moment::FirstRun)?;
                 self.session.summary = true;
             }
         }
+        Ok(())
     }
 
-    fn answer(&mut self, id: Qid, value: Option<&str>) {
+    fn answer(&mut self, id: Qid, value: Option<&str>) -> Result<(), String> {
         if self.session.question != Some(id) {
-            return;
+            return Ok(());
         }
         let ms = self
             .session
@@ -489,14 +502,15 @@ impl Tuner<'_> {
         }
         self.session.asked.push(id);
         self.session.question = None;
-        self.next_question();
+        self.next_question()
     }
 
-    fn finish(&mut self) {
+    fn finish(&mut self) -> Result<(), String> {
         self.store().setup_done = true;
-        self.keep(&[]);
+        self.keep(&[])?;
         let s = &mut *self.session;
         s.started = false;
+        s.setup_kept = false;
         s.summary = false;
         s.question = None;
         s.made.clear();
@@ -504,20 +518,23 @@ impl Tuner<'_> {
         // The first-run pass counts as this launch's.
         s.launched = true;
         s.generation = self.generation;
+        Ok(())
     }
 
     // ---- Undo, yes and not now -------------------------------------------
 
     /// Put a setting back; it is the person's from then on.
-    fn undo(&mut self, key: Key) -> Option<Value> {
-        let (back, line) = self.store().undo(key, nyx_core::now_ms())?;
+    fn undo(&mut self, key: Key) -> Result<Option<Value>, String> {
+        let Some((back, line)) = self.store().undo(key, nyx_core::now_ms()) else {
+            return Ok(None);
+        };
         self.set(key, &back);
-        self.keep(&[line]);
+        self.keep(&[line])?;
         self.session.made.retain(|c| c.key != key);
         if self.session.note.as_ref().is_some_and(|c| c.key == key) {
             self.session.note = None;
         }
-        Some(back)
+        Ok(Some(back))
     }
 
     fn offer(&mut self, key: Key) -> Option<Change> {
@@ -531,51 +548,59 @@ impl Tuner<'_> {
         None
     }
 
-    fn accept(&mut self, key: Key) {
+    fn accept(&mut self, key: Key) -> Result<(), String> {
         let Some(c) = self.offer(key) else {
-            return;
+            return Ok(());
         };
         if !self.set(c.key, &c.to) {
-            return;
+            return Ok(());
         }
         let line = plan::accept(self.store(), &c, nyx_core::now_ms());
-        self.keep(&[line]);
+        self.keep(&[line])?;
         self.session.made.push(c);
+        Ok(())
     }
 
-    fn dismiss(&mut self, key: Key) {
+    fn dismiss(&mut self, key: Key) -> Result<(), String> {
         if let Some(c) = self.offer(key) {
             self.store().dismiss(c.rule, nyx_core::now_ms());
-            self.keep(&[]);
+            self.keep(&[])?;
         } else if self.session.note.as_ref().is_some_and(|c| c.key == key) {
             // OK on a change: it stays.
             self.session.note = None;
         }
+        Ok(())
     }
 
     // ---- Chat and Settings ------------------------------------------------
 
     /// "make the text bigger", "dark mode", "undo that", "why is the text so
     /// big?": answered here without a model call.
-    fn chat(&mut self, text: &str) -> Option<String> {
+    fn chat(&mut self, text: &str) -> Result<Option<String>, String> {
         if self.first_run() {
-            return None;
+            return Ok(None);
         }
         let clock = self.clock_12h();
-        Some(match auto_chat::read_setting_ask(text)? {
-            SettingAsk::Set(key, to) => self.user_set(key, to),
+        let Some(ask) = auto_chat::read_setting_ask(text) else {
+            return Ok(None);
+        };
+        let said = match ask {
+            SettingAsk::Set(key, to) => self.user_set(key, to)?,
             SettingAsk::Step(key, dir) => {
                 let Some(cur) = self.get(key) else {
-                    return Some(cant(key));
+                    return Ok(Some(cant(key)));
                 };
                 match auto_chat::step_text(&cur, dir) {
-                    Some(to) => self.user_set(key, to),
+                    Some(to) => self.user_set(key, to)?,
                     None => already(key, &cur, clock),
                 }
             }
             SettingAsk::Undo => {
-                let key = self.store().last_undoable();
-                match key.and_then(|k| self.undo(k).map(|v| (k, v))) {
+                let undone = match self.store().last_undoable() {
+                    Some(k) => self.undo(k)?.map(|v| (k, v)),
+                    None => None,
+                };
+                match undone {
                     Some((k, back)) => auto_chat::done_reply(k, &back, clock),
                     None => "There's nothing for me to undo.".into(),
                 }
@@ -584,25 +609,26 @@ impl Tuner<'_> {
                 let now = self.get(key);
                 auto_chat::why_reply(self.store(), key, now.as_ref(), clock)
             }
-        })
+        };
+        Ok(Some(said))
     }
 
     /// A setting the person asked for: theirs from now on.
-    fn user_set(&mut self, key: Key, to: Value) -> String {
+    fn user_set(&mut self, key: Key, to: Value) -> Result<String, String> {
         let clock = self.clock_12h();
         let from = self.get(key);
         if from.is_none() {
-            return cant(key);
+            return Ok(cant(key));
         }
         if from.as_ref() == Some(&to) {
-            return already(key, &to, clock);
+            return Ok(already(key, &to, clock));
         }
         if !self.set(key, &to) {
-            return cant(key);
+            return Ok(cant(key));
         }
         let line = plan::user_set(self.store(), key, from, to.clone(), nyx_core::now_ms());
-        self.keep(&[line]);
-        auto_chat::done_reply(key, &to, clock)
+        self.keep(&[line])?;
+        Ok(auto_chat::done_reply(key, &to, clock))
     }
 
     pub fn reply(&mut self, said: Option<String>) -> Reply {

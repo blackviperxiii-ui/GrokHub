@@ -106,6 +106,13 @@ describe("Automations", () => {
     ).toBe("checks `uptime` first, without AI");
   });
 
+  it("row copy survives a payload that leaves its strings out", () => {
+    const partial = row({ checkCommand: undefined, wait: null, lifecycle: undefined } as unknown as Partial<AutomationRow>);
+    expect(checkLine(partial)).toBeNull();
+    expect(waitLine(partial)).toBeNull();
+    expect(lifecycleLine(partial)).toBeNull();
+  });
+
   it("waitLine and lifecycleLine show wait and phases", () => {
     expect(waitLine(row({}))).toBeNull();
     expect(waitLine(row({ wait: "waits until `file:/tmp/ready`" }))).toBe(

@@ -1,1 +1,0 @@
-- Local AI engine updated to llama.cpp b12963. An engine from `GROKHUB_LLAMA_SERVER` or `PATH` older than b11996 is skipped with a plain reason ("This llama.cpp build is bNNNNN; the app needs b11996 or newer for safe model loading.") and the app uses its own engine instead; an own engine marked below b11996 is downloaded again.

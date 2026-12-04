@@ -545,6 +545,8 @@ mod repo {
     use std::path::{Path, PathBuf};
     use std::process::Command;
 
+    /// git with no global or system config: a signing key or hook set
+    /// there would make each commit slow or fail.
     fn sh_git(dir: &Path, args: &[&str]) -> String {
         let out = Command::new("git")
             .args([
@@ -553,10 +555,16 @@ mod repo {
                 "-c",
                 "user.email=t@example.invalid",
                 "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "tag.gpgsign=false",
+                "-c",
                 "init.defaultBranch=main",
             ])
             .args(args)
             .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
             .output()
             .unwrap();
         assert!(
@@ -640,6 +648,8 @@ mod repo {
             .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
             .env("GIT_COMMITTER_NAME", "t")
             .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
             .output()
             .unwrap()
     }
@@ -659,6 +669,8 @@ mod repo {
             .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
             .env("GIT_COMMITTER_NAME", "t")
             .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
             .stdin(std::process::Stdio::null())
             .output()
             .unwrap()

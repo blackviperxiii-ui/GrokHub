@@ -658,6 +658,15 @@ describe("Pulse", () => {
     }
   });
 
+  it("opens the feed instructions when the saved prompt comes back empty", async () => {
+    api.getPulse.mockResolvedValue(PAGE);
+    api.getFeedPrompt.mockResolvedValue(null as unknown as FeedPrompt);
+    render(<Pulse onRun={() => {}} />);
+    await screen.findByRole("listitem", { name: TITLE });
+    await userEvent.click(screen.getByRole("button", { name: "Edit feed instructions" }));
+    expect(await screen.findByLabelText("What should your feed cover?")).toHaveValue("");
+  });
+
   it("stops looking for the new post when Pulse closes", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     try {

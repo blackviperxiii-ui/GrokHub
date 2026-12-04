@@ -24,9 +24,21 @@ pub fn url_ok(url: &str) -> bool {
         })
 }
 
+/// An `obsidian://open?…` link to a note, the one app link the UI makes
+/// (from a Markdown file link). Other Obsidian actions run commands.
+pub fn note_ok(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower.strip_prefix("obsidian://open?").is_some_and(|rest| {
+        !rest.is_empty()
+            && !url
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '<' | '>'))
+    })
+}
+
 /// Hand the URL to the platform's opener as one argument, never a shell string.
 pub fn open(url: &str) -> Result<(), String> {
-    if !url_ok(url) {
+    if !url_ok(url) && !note_ok(url) {
         return Err("That link can't be opened.".into());
     }
     #[cfg(target_os = "windows")]
@@ -62,7 +74,18 @@ pub fn open(url: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::url_ok;
+    use super::{note_ok, url_ok};
+
+    #[test]
+    fn only_obsidian_note_links_pass_as_notes() {
+        assert!(note_ok("obsidian://open?path=%2Fa.md"));
+        assert!(note_ok("OBSIDIAN://open?vault=v&file=a"));
+        assert!(!note_ok("obsidian://open?"));
+        assert!(!note_ok("obsidian://open?path=a b"));
+        assert!(!note_ok("obsidian://open?path=\"x"));
+        assert!(!note_ok("obsidian://advanced-uri?commandid=x"));
+        assert!(!note_ok("https://example.com/a"));
+    }
 
     #[test]
     fn only_plain_web_pages_pass() {

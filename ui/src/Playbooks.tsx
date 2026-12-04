@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useState, type FormEvent } from "react";
 import {
   duplicatePlaybook,
   getPlaybooks,
@@ -34,12 +34,17 @@ export function Playbooks() {
   const [page, setPage] = useState<PlaybookPage | null>(null);
   const [draft, setDraft] = useState<{ id: string; name: string; text: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const { note, ok, fail } = useNote();
+  const { note, ok, fail, clear } = useNote();
   const [busy, setBusy] = useState(false);
 
-  useEffect(() => {
+  const load = useCallback(() => {
+    clear();
     getPlaybooks().then(setPage, fail);
-  }, [fail]);
+  }, [clear, fail]);
+
+  useEffect(() => {
+    load();
+  }, [load]);
 
   function open(row: PlaybookRow) {
     setDraft({ id: row.id, name: row.name, text: row.text });
@@ -127,6 +132,11 @@ export function Playbooks() {
           Skipped {problem}
         </p>
       ))}
+      {page === null && note?.error && (
+        <button type="button" className="quiet" onClick={load}>
+          Try again
+        </button>
+      )}
       {page === null && !note && (
         <div className="wb-skel-grid" aria-busy="true">
           <span className="sr-only">Loading playbooks…</span>

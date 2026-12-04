@@ -12166,3 +12166,33 @@ fieldset.channel label {
 
 
 
+
+/* Phones and narrow panes: the brand, the spacer and the window buttons keep
+   the first row, and every other top-bar control wraps onto a second row, so
+   nothing is pushed past the right edge or clipped. */
+@media (max-width: 600px) {
+  .topbar {
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    row-gap: 0;
+  }
+
+  .topbar::before {
+    content: "";
+    order: 0;
+    flex: 0 0 100%;
+    height: 4px;
+  }
+
+  .topbar > .brand-mark {
+    order: -3;
+  }
+
+  .topbar > .topbar-fill {
+    order: -2;
+  }
+
+  .topbar > .window-controls {
+    order: -1;
+  }
+}

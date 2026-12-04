@@ -100,7 +100,7 @@ ui/node_modules/.bin/tauri build -- --locked
 
 ### First Launch
 
-Launch `nyx-agent` (or open **Nyx Agent** from your system launcher) and connect your SuperGrok account in **Settings → Account** via device-code OAuth, or configure an xAI API key. Closing the window keeps Nyx Agent running in the system tray so scheduled jobs, Pulse watches, and updates continue in the background.
+Launch `nyx-agent` (or open **Nyx Agent** from your system launcher). The first screen is **Welcome to Nyx Agent** with **Get started** or **Not now**: Get started sets up the PC helpers and downloads a local model in the background, with no sign-in prompt. To use a hosted model later, connect your SuperGrok account in **Settings → Account** via device-code OAuth, or configure an xAI API key. Closing the window keeps Nyx Agent running in the system tray so scheduled jobs, Pulse watches, and updates continue in the background.
 
 ### CLI and Launch Modes
 
@@ -132,6 +132,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 npm ci --prefix ui
 npm --prefix ui run lint
 npm --prefix ui test
+npm --prefix ui run build
 cargo test --manifest-path src-tauri/Cargo.toml --locked
 ```
 

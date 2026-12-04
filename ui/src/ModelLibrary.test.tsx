@@ -132,6 +132,14 @@ describe("ModelLibrary", () => {
     expect(within(section).queryByRole("button")).toBeNull();
   });
 
+  it("renders when the payload leaves notices out", async () => {
+    const { notices: _notices, ...older } = library();
+    api.getModelLibrary.mockResolvedValue(older as unknown as LibraryView);
+    render(<ModelLibrary />);
+    expect(await screen.findByRole("button", { name: "Download lineup" })).toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "Recent model changes" })).toBeNull();
+  });
+
   it("shows no change list when nothing was replaced", async () => {
     api.getModelLibrary.mockResolvedValue(library());
     render(<ModelLibrary />);
