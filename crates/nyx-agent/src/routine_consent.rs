@@ -7,7 +7,7 @@
 //! parks it) is never pre-approved and is refused on every unattended run.
 //!
 //! The store is `{config}/routines/consent.json`. Only the person grants
-//! consent: from `grokhub-hub routine allow` on a terminal, or a click in the
+//! consent: from `nyx-hub routine allow` on a terminal, or a click in the
 //! app. No model reply and no routine step reaches [`grant`]. Each grant is
 //! sealed with the learned-tier key in the OS keyring
 //! ([`crate::harness::seal_with`]), so a grant written into the file any
@@ -302,12 +302,12 @@ impl Approve for Consented {
     }
 }
 
-/// `grokhub-hub routine allow|revoke|undo <name>`. Allow shows each change
+/// `nyx-hub routine allow|revoke|undo <name>`. Allow shows each change
 /// step and asks on the terminal. Undo takes back the routine's newest save.
 /// Exit 0 when done, 1 on a no (or nothing to undo), 2 on a bad call.
 pub fn run_cli(args: &[String], config_dir: &Path) -> i32 {
     let (Some(verb), Some(name), None) = (args.first(), args.get(1), args.get(2)) else {
-        eprintln!("usage: grokhub-hub routine allow|revoke|undo <name>");
+        eprintln!("usage: nyx-hub routine allow|revoke|undo <name>");
         return 2;
     };
     if verb == "undo" {

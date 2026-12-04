@@ -1,13 +1,13 @@
 # Nyx Agent
 
-Nyx Agent is built with Tauri (`grokhub-shell`) and ships with its LAN hub (`grokhub-hub`). No Electron. The cross-platform plan is in [`docs/cross-platform/README.md`](cross-platform/README.md). One repo, one `main`, one version.
+Nyx Agent is built with Tauri (`nyx-agent`) and ships with its LAN hub (`nyx-hub`). No Electron. The cross-platform plan is in [`docs/cross-platform/README.md`](cross-platform/README.md). One repo, one `main`, one version.
 
 **v3.10.0** — The Nyx Agent look: one brand file names the app and its companion, Nyx becomes the default personality for new installs, Ops Dark, OLED Black and Soft Charcoal themes arrive, Nyx Agent's chat home gets a dock, Pulse reflows from side-by-side to one column and can follow your Steam library's game news, and the shell gets an Activity Dock for running chats, approvals and automation runs.
 
 | Platform | Artifact | Latest |
 |----------|----------|--------|
-| **Linux** (x86_64) | `grokhub-shell-v*-linux-amd64.AppImage`, `.deb`, Arch recipe in [`packaging/aur/`](../packaging/aur/) | **v3.10.0** |
-| **Windows** (x86_64) | `GrokHub-Shell-Setup-*.exe` | **v3.10.0** |
+| **Linux** (x86_64) | `nyx-agent-v*-linux-amd64.AppImage`, `.deb`, Arch recipe in [`packaging/aur/`](../packaging/aur/) | **v3.10.0** |
+| **Windows** (x86_64) | `Nyx-Agent-Setup-*.exe` | **v3.10.0** |
 
 Windows vs Linux in Nyx Agent is `cfg(windows)` / `cfg(unix)`. The older [GrokHub-Windows](https://github.com/blackviperxiii-ui/GrokHub-Windows) fork is an archive source — new Nyx Agent work lands here.
 
@@ -20,7 +20,7 @@ git clone https://github.com/blackviperxiii-ui/GrokHub.git
 cd GrokHub
 cargo test --workspace
 ./scripts/install.sh --user     # the Tauri shell + hub (needs nodejs, npm, webkit2gtk-4.1)
-grokhub-shell
+nyx-agent
 ```
 
 Or without installing:
@@ -32,7 +32,7 @@ cargo run -p nyx-hub -- --doctor
 GROKHUB_HUB_PORT=18766 cargo run -p nyx-hub
 ```
 
-The tray icon is there from launch. Closing the window hides it to the tray while Settings → Behavior → **Close to tray** is on (the default); with it off, closing quits. The tray menu shows the local AI status, **Halt**, **Show Nyx Agent**, the Nyx on desktop switch, and **Quit**, and a left click on the icon shows the window. A start at login (`grokhub-shell --autostart`, also `--agent` or `--tray`) stays in the tray when Close to tray is on. Jobs and the hub keep running while the window is hidden.
+The tray icon is there from launch. Closing the window hides it to the tray while Settings → Behavior → **Close to tray** is on (the default); with it off, closing quits. The tray menu shows the local AI status, **Halt**, **Show Nyx Agent**, the Nyx on desktop switch, and **Quit**, and a left click on the icon shows the window. A start at login (`nyx-agent --autostart`, also `--agent` or `--tray`) stays in the tray when Close to tray is on. Jobs and the hub keep running while the window is hidden.
 
 Chat runs on Nyx Agent's own native engine (`crates/nyx-agent`), signed in with Nyx Agent's SuperGrok device-code OAuth (`grokhub --oauth`, or Settings → **Account**). Nothing spawns the Grok Build CLI, and Nyx Agent never reads or writes `~/.grok/auth.json`. When the permission pill is Ask, tool calls show Allow / Deny cards from the native gate. MCP elicitation (form or URL) asks in the same chat. An MCP call that isn't read-only or marked idempotent carries an `idempotency-key` in `_meta`; resending the same call within ten minutes reuses that key, and when an answer is lost mid-call the model is told the call may have run and to check first. On Windows, shell commands run PowerShell with UTF-8 in and out, and a command too long for one command line runs from a temporary script that deletes itself. On Linux and macOS a command over 128 KB is turned back with a note to put the long part in a file. MCP servers start connecting in the background when Nyx Agent opens, side by side, so the first chat doesn't wait on them. A chat's MCP tools stay fixed for the rest of a turn; a server that connects meanwhile joins at the end of the list on the next message. Night and loop runs inherit that same PermissionMode pill. Under Ask they fail closed, because nobody is there to answer a card: the gate refuses writes, shell, and desktop tools. `/send` and `/bg` runs are always read only (see Background tasks). A side question asked while a run works gets its own read-only answer beside it, on a throwaway copy of the chat that History never lists; the run keeps going. Bound project is the workspace; unbound uses `~/GrokHub-Work` (never the process cwd). `/update` opens Home's Updates & Drivers page; the app's own channel and self-update live in Settings → About → Updates. `/context` and `/usage` show the native session's tokens (including reasoning); `/usage` also totals today's spend. `/compact` talks to Grok. Halt stops the native turn. Truncated replies and transient 5xx retries stay on the same turn. A reply that drops after part of it showed isn't sent again: the turn stops with what showed, and that text stays in the chat's history. Stop ends a waiting reply within a second. A quiet stream counts as stalled after 120 s, or 300 s at high and xhigh effort. A 429 waits at most 30 s and the thinking line says so; calls to each model are paced under xAI's per-second limit, which halves after a 429 and recovers as calls succeed. The same tool call with the same arguments runs at most twice; a file edit resets that count. Credit-limit errors offer Try Again. Chats from the old Grok Build CLI under `~/.grok` still show in History and open read-only (`crates/nyx-core/src/cli_history.rs`).
 
@@ -58,9 +58,9 @@ Imagine stills use dedicated **`grok-imagine-image-2.0`** (falls back to `grok-i
 
 Settings → **Account** is Super Grok device-code OAuth only — **Connect** / **Sign out** (or `grokhub --oauth`). Tokens live in `~/.config/GrokHub/secrets.json` (mode 0600; Windows user-only DACL), never in markdown. Settings → Appearance is **Dark**, **Light**, or **System**. Settings → Behavior holds close-to-tray, the living wall, and one **quiet hours** dropdown (Off / common windows). Picking a window saves it. Settings → **Cabin defaults** pins the chat model, reasoning effort, Ask or Auto, and Chat / Plan / btw in `app.json`, plus **Always collapse**. Auto model saves an empty pin. Always is not written from that page. Close-to-tray still hides the cabin; the desktop tip is once, and only when quiet hours allow it. GitHub PAT is not a Settings page — the connector owns that.
 
-The release bundles (AppImage, `.deb`, `GrokHub-Shell-Setup`), `scripts/install.sh` and the PKGBUILDs install only the desktop app and the hub. None of them installs, signs in, or updates the Grok Build CLI, and the app never runs it.
+The release bundles (AppImage, `.deb`, `Nyx-Agent-Setup`), `scripts/install.sh` and the PKGBUILDs install only the desktop app and the hub. None of them installs, signs in, or updates the Grok Build CLI, and the app never runs it.
 
-Settings → About → **Updates** holds the channel (**Stable** or **Beta**), **Check now**, and **Install <version> and restart** when that channel has a newer build. The app also looks every 2 hours while it runs. The AppImage, a prebuilt user install under `…/bin` outside `/usr` (the Arch/CachyOS path from `scripts/install.sh` without `--from-source`), a `.deb` under `/usr`, Windows, and a macOS `.app` update themselves: each release's `latest.json` points at them (including a plain `linux-x86_64` AppImage alias), signed with the release key (`packaging/minisign.pub`), and nothing installs until you click. A copy built by `scripts/install.sh --from-source` into a `bin` folder outside `/usr`, whose `source` receipt names the clone, says to run `scripts/install.sh --channel <channel>` there with the options it was installed with; that fetches, moves to the channel's branch and rebuilds. An AUR or other package under `/usr` that is not the `.deb` build says to use the package manager. `grokhub-hub --update` prints how to update the copy it is running from.
+Settings → About → **Updates** holds the channel (**Stable** or **Beta**), **Check now**, and **Install <version> and restart** when that channel has a newer build. The app also looks every 2 hours while it runs. The AppImage, a prebuilt user install under `…/bin` outside `/usr` (the Arch/CachyOS path from `scripts/install.sh` without `--from-source`), a `.deb` under `/usr`, Windows, and a macOS `.app` update themselves: each release's `latest.json` points at them (including a plain `linux-x86_64` AppImage alias), signed with the release key (`packaging/minisign.pub`), and nothing installs until you click. A copy built by `scripts/install.sh --from-source` into a `bin` folder outside `/usr`, whose `source` receipt names the clone, says to run `scripts/install.sh --channel <channel>` there with the options it was installed with; that fetches, moves to the channel's branch and rebuilds. An AUR or other package under `/usr` that is not the `.deb` build says to use the package manager. `nyx-hub --update` prints how to update the copy it is running from.
 
 Settings → **About** is the app name, tagline, version and, in the desktop app, the Updates panel. It does not list today's usage buckets (`/usage` still does).
 
@@ -68,11 +68,11 @@ Chat runs on the native engine on this desktop (full filesystem and shell; Grok 
 
 | Binary | Crate | Job |
 |--------|-------|-----|
-| `grokhub-shell` | `src-tauri` | The desktop app (Tauri) |
-| `grokhub-hub` | `crates/nyx-hub` | Standalone LAN `/v1` hub (port **18766**) and the headless modes (`--mcp-*`, `--doctor`, `--oauth`, `--update`) |
-| `grokhub` | `crates/nyx-hub` | Renamed-binary shim: forwards the headless modes to `grokhub-hub` for one more release |
+| `nyx-agent` | `src-tauri` | The desktop app (Tauri; package `nyx-shell`) |
+| `nyx-hub` | `crates/nyx-hub` | Standalone LAN `/v1` hub (port **18766**) and the headless modes (`--mcp-*`, `--doctor`, `--oauth`, `--update`) |
+| `grokhub` | `crates/nyx-hub` | Renamed-binary shim: forwards the headless modes to `nyx-hub` for one more release |
 
-Config and memory: `~/.config/GrokHub` (`app.json`, `projects.json`, `updates.json`, `suggestions.json`, `secrets.json` mode 0600 / Windows user-only DACL, `memory/SOUL.md`, `USER.md`, `MEMORY.md`). `/recall` reads those memory files when `app.json` omits `memory_backend` or sets `"legacy"`. A new install with no `app.json` uses `"memory_backend": "amr"` and still reads legacy `MEMORY.md` alongside `amr/nodes`. Set `"memory_backend": "legacy"` to stay on the old files only.
+Config and memory: `~/.config/NyxAgent` (migrated from `~/.config/GrokHub`; `app.json`, `projects.json`, `updates.json`, `suggestions.json`, `secrets.json` mode 0600 / Windows user-only DACL, `memory/SOUL.md`, `USER.md`, `MEMORY.md`). `/recall` reads those memory files when `app.json` omits `memory_backend` or sets `"legacy"`. A new install with no `app.json` uses `"memory_backend": "amr"` and still reads legacy `MEMORY.md` alongside `amr/nodes`. Set `"memory_backend": "legacy"` to stay on the old files only.
 
 ## Channels: stable and beta
 
@@ -85,14 +85,14 @@ There are two channels. **Stable** is `main`, where releases are cut. **Beta** i
 ```bash
 ./scripts/install.sh --user --channel beta     # fetch origin, check out beta, build, install
 ./scripts/install.sh --user --channel stable   # back to main
-grokhub-shell --version                        # grokhub-shell X.Y.Z
+nyx-agent --version                            # nyx-agent X.Y.Z
 ```
 
 `--channel` fetches `origin`, checks out the branch (creating a local tracking branch the first time, and fast-forwarding it after that), then builds and installs. Stable follows `main`, not the latest release tag, so a clone build can carry fixes that aren't tagged yet; the app's own Updates page installs tagged releases instead. The switch refuses to run over uncommitted changes, and it stops instead of resetting when your local branch has commits that aren't on `origin`.
 
 The channel is saved to `~/.config/GrokHub/channel` (or `$GROKHUB_CONFIG/channel`), next to the `source` receipt; the app's Updates switch and `install.sh --channel` write the same file. A plain `./scripts/install.sh --user` keeps the saved channel and doesn't move git: it builds the checkout when that is the channel's branch, and refuses (naming `--channel`) when the checkout is on the other channel's branch, for example right after you switch channels in the app. `./scripts/install.sh --dry-run` prints the channel, branch, and receipt it would use, and exits.
 
-The beta label comes from `src-tauri/build.rs`, which reads the branch and beta N from git at build time. A beta build is labeled `X.Y.Z-beta.N`, where N is the commit count since the newest stable `vX.Y.Z` tag (`git rev-list --count <tag>..HEAD`). Shallow clones without tags fall back to `beta.0` until you `git fetch --tags`. The Cargo version itself never changes for a beta label, so `grokhub-shell --version` prints the plain `X.Y.Z` and Settings → About shows the labeled one. A build made without git is labeled from `GROKHUB_CHANNEL` alone (which `install.sh` always sets), so a beta one shows `X.Y.Z-beta.0`; with neither, it shows the plain version.
+The beta label comes from `src-tauri/build.rs`, which reads the branch and beta N from git at build time. A beta build is labeled `X.Y.Z-beta.N`, where N is the commit count since the newest stable `vX.Y.Z` tag (`git rev-list --count <tag>..HEAD`). Shallow clones without tags fall back to `beta.0` until you `git fetch --tags`. The Cargo version itself never changes for a beta label, so `nyx-agent --version` prints the plain `X.Y.Z` and Settings → About shows the labeled one. A build made without git is labeled from `NYX_CHANNEL` / `GROKHUB_CHANNEL` alone (which `install.sh` always sets), so a beta one shows `X.Y.Z-beta.0`; with neither, it shows the plain version.
 
 Limits: building a channel from a clone is Linux-only; Windows gets Beta from the signed pre-releases. Beta stays on until you switch back to Stable.
 
@@ -194,9 +194,9 @@ Nyx Agent embeds the hub when you start share. For a headless box:
 
 ```bash
 mkdir -p ~/.config/systemd/user
-cp packaging/systemd/grokhub-hub.service ~/.config/systemd/user/
+cp packaging/systemd/nyx-hub.service ~/.config/systemd/user/
 systemctl --user daemon-reload
-systemctl --user enable --now grokhub-hub.service
+systemctl --user enable --now nyx-hub.service
 ```
 
 ## Devices (other computers)
@@ -217,12 +217,12 @@ Pair code `ABC-234`. Devices paints a real LAN IPv4 (`http://192.168.x.x:18766`)
 
 | Path | Role |
 |------|------|
-| `~/.local/bin/grokhub-shell` | User install (`./scripts/install.sh --user`) |
-| `/usr/bin/grokhub-shell` | System install, `.deb` or makepkg |
-| `~/.config/GrokHub` | Linux user data (`app.json`, `projects.json`, `secrets.json`, memory) |
-| `%APPDATA%\GrokHub` | Windows user data |
+| `~/.local/bin/nyx-agent` | User install (`./scripts/install.sh --user`) |
+| `/usr/bin/nyx-agent` | System install, `.deb` or makepkg |
+| `~/.config/NyxAgent` | Linux user data (`app.json`, `projects.json`, `secrets.json`, memory) |
+| `%APPDATA%\NyxAgent` | Windows user data |
 
-Release builds come from `.github/workflows/release.yml`, which runs `tauri build` and names the bundles with `scripts/name-shell-bundles.sh`: the Linux AppImage and `.deb`, the Windows NSIS installer `GrokHub-Shell-Setup-<version>.exe`, and, on tags and nightly builds, the macOS `.dmg`. A `vX.Y.Z` tag publishes them as a release; each push to `beta`, the nightly beta build and a `vX.Y.Z-beta.N` tag publish them as a pre-release named `v<version>-beta.<N>`, as described under the two channels above.
+Release builds come from `.github/workflows/release.yml`, which runs `tauri build` and names the bundles with `scripts/name-shell-bundles.sh`: the Linux AppImage and `.deb`, the Windows NSIS installer `Nyx-Agent-Setup-<version>.exe`, and, on tags and nightly builds, the macOS `.dmg`. A `vX.Y.Z` tag publishes them as a release; each push to `beta`, the nightly beta build and a `vX.Y.Z-beta.N` tag publish them as a pre-release named `v<version>-beta.<N>`, as described under the two channels above.
 
 Every release and pre-release also carries `SHA256SUMS` (the SHA-256 of each file) and `SHA256SUMS.minisig`, a [minisign](https://jedisct1.github.io/minisign/) signature of it. The public key is [`packaging/minisign.pub`](../packaging/minisign.pub); the private key exists only as the `MINISIGN_SECRET_KEY` Actions secret. To check a download by hand:
 
@@ -239,17 +239,17 @@ Arch notes: [`packaging/README-ARCH.md`](../packaging/README-ARCH.md).
 
 ```bash
 # From a clone (./scripts/install.sh --user)
-systemctl --user disable --now grokhub-hub.service
-rm -f ~/.config/systemd/user/grokhub-hub.service
-rm -f ~/.local/bin/grokhub-shell ~/.local/bin/grokhub-hub ~/.local/bin/grokhub
-rm -f ~/.local/share/applications/grokhub-shell.desktop
-rm -f ~/.local/share/applications/grokhub-shell-dev.desktop   # only if a build-folder KWin fix created it
-rm -f ~/.local/share/applications/grokhub-hub.desktop         # only if a hub MCP KWin fix created it
+systemctl --user disable --now nyx-hub.service
+rm -f ~/.config/systemd/user/nyx-hub.service
+rm -f ~/.local/bin/nyx-agent ~/.local/bin/nyx-hub ~/.local/bin/grokhub
+rm -f ~/.local/share/applications/nyx-agent.desktop
+rm -f ~/.local/share/applications/nyx-agent-dev.desktop     # only if a build-folder KWin fix created it
+rm -f ~/.local/share/applications/nyx-hub.desktop           # only if a hub MCP KWin fix created it
 rm -f ~/.local/share/applications/grokhub.desktop             # leftover cabin menu entry, if any
-rm -f ~/.config/autostart/Loadout.desktop   # only if Start at login was on
+rm -f ~/.config/autostart/"Nyx Agent.desktop"                 # only if Start at login was on
 # Arch package (makepkg -si)
 sudo pacman -R grokhub
-# optional: rm -rf ~/.config/GrokHub
+# optional: rm -rf ~/.config/NyxAgent
 ```
 
 ## Development

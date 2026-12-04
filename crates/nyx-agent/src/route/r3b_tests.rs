@@ -1670,7 +1670,7 @@ fn openrouter_sign_in_buys_a_key_with_pkce_and_saves_nothing_itself() {
     assert!(
         link.contains("%2Fcallback&code_challenge=")
             && link.contains("&code_challenge_method=S256&state=")
-            && link.ends_with("&key_label=Nyx Agent"),
+            && link.ends_with("&key_label=Nyx%20Agent"),
         "{link}"
     );
     let sent = wire.0.lock().unwrap().clone();
