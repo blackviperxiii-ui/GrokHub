@@ -539,6 +539,9 @@ pub const LIVE_OFF: &str = "too few of the draft model's guesses were kept in yo
 /// Why drafting stopped after the drafter kept the model from starting.
 pub const START_OFF: &str = "the draft model kept this model from starting, so it runs alone";
 
+/// Why drafting was dropped for this start after memory ran short.
+pub const OOM_OFF: &str = "memory ran short at launch, so the draft model was left off this time";
+
 /// The model only started once its drafter came off: that pair stays off
 /// until the retest ([`ld::RETEST_SECS`]), and Settings says why.
 pub fn draft_broke_start() {
@@ -560,6 +563,18 @@ pub fn draft_broke_start() {
             retest_at: Some(now_secs() + ld::RETEST_SECS),
         },
     );
+}
+
+/// `after_oom` shed the drafter so the main model could fit: mark the live
+/// status `Off` without writing a persistent verdict so a later start with
+/// freer memory can pair again.
+pub fn draft_shed_for_memory() {
+    if let Ok(mut r) = running().lock() {
+        if let Some((_, d)) = r.status.as_mut() {
+            *d = Decision::Off(OOM_OFF);
+        }
+        r.key = None;
+    }
 }
 
 /// When the unattended speed test may look again, and what it said last.

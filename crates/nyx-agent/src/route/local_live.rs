@@ -98,7 +98,7 @@ pub fn snapshot(config_dir: &Path) -> LocalLive {
         .file_name()
         .map(|f| f.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let row = local_setup::local_models().iter().find(|m| m.file == file);
+    let row = super::local_swap::catalog_for(&l.model);
     let (tok_s, kept) = local_spec::reply_stats();
     let busy = local_sidecar::in_flight() > 0;
     let idle = local_sidecar::secs_since_use();
@@ -106,9 +106,10 @@ pub fn snapshot(config_dir: &Path) -> LocalLive {
         model: Some(row.map_or(file.clone(), |m| m.name.to_string())),
         quant: row.map(|m| m.quant.to_string()),
         place: Some(place_of(l.launch.as_ref(), l.bare_cpu)),
-        size_mb: std::fs::metadata(&l.model)
-            .ok()
-            .map(|m| m.len() / (1024 * 1024)),
+        size_mb: l
+            .model
+            .is_file()
+            .then(|| nyx_core::gguf::model_bytes(&l.model) / (1024 * 1024)),
         ctx: l.launch.as_ref().map(|a| a.ctx),
         busy,
         tok_s,

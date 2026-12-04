@@ -650,7 +650,22 @@ mod tests {
 
     fn install(models: &Path, id: &str) {
         let m = nyx_core::local_setup::model_by_id(id).unwrap();
-        std::fs::write(nyx_core::model_download::final_path(models, m), b"gguf").unwrap();
+        if !m.shards.is_empty() {
+            for s in m.shards {
+                std::fs::File::create(models.join(s.file))
+                    .unwrap()
+                    .set_len(s.bytes)
+                    .unwrap();
+            }
+        } else {
+            std::fs::write(nyx_core::model_download::final_path(models, m), b"gguf").unwrap();
+        }
+        for p in m.parts {
+            std::fs::File::create(models.join(p.file))
+                .unwrap()
+                .set_len(p.bytes)
+                .unwrap();
+        }
     }
 
     fn listed_ids() -> Vec<String> {

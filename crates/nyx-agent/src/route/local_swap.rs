@@ -1301,7 +1301,9 @@ pub fn uncensored_ready(home: &Path, on_disk: &[(&'static LocalModel, PathBuf)])
 
 pub(crate) fn catalog_for(file: &Path) -> Option<&'static LocalModel> {
     let name = file.file_name()?.to_str()?;
-    local_setup::local_models().iter().find(|m| m.file == name)
+    local_setup::local_models()
+        .iter()
+        .find(|m| m.matches_entry_file(name))
 }
 
 /// The chat models downloaded into `dirs`, with their files.
@@ -1311,9 +1313,8 @@ pub fn on_disk(dirs: &[PathBuf]) -> Vec<(&'static LocalModel, PathBuf)> {
         .filter(|m| m.is_chat())
         .filter_map(|m| {
             dirs.iter()
-                .map(|d| nyx_core::model_download::final_path(d, m))
-                .find(|p| p.is_file())
-                .map(|p| (m, p))
+                .find(|d| nyx_core::model_download::complete(d, m))
+                .map(|d| (m, nyx_core::model_download::final_path(d, m)))
         })
         .collect()
 }
@@ -1330,6 +1331,14 @@ pub fn with_own(
             continue;
         };
         if !m.is_chat() {
+            continue;
+        }
+        if !m.shards.is_empty()
+            && !m
+                .shards
+                .iter()
+                .all(|s| path.parent().is_some_and(|d| d.join(s.file).is_file()))
+        {
             continue;
         }
         if disk.iter().any(|(c, p)| c.id == m.id || p == path) {

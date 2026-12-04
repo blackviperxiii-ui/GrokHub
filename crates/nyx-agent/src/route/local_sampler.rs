@@ -133,6 +133,17 @@ impl Sampler {
     /// (`None` keeps the last). Reloads the rules from `governor.json` on
     /// the slow tick.
     pub fn step(&mut self, config_dir: &Path, s: &Signals, room: Option<local_scale::Room>) {
+        self.step_at(config_dir, s, room, now_ms());
+    }
+
+    /// [`Self::step`] at an explicit monotonic/unix `now` timestamp in ms.
+    pub fn step_at(
+        &mut self,
+        config_dir: &Path,
+        s: &Signals,
+        room: Option<local_scale::Room>,
+        now: u64,
+    ) {
         let slow = self.slow();
         if slow {
             self.rules = std::fs::read_to_string(config_dir.join("local").join("governor.json"))
@@ -140,7 +151,6 @@ impl Sampler {
                 .unwrap_or_default();
         }
         self.tick = self.tick.wrapping_add(1);
-        let now = now_ms();
         let want = self.observe(s, now);
         // Sharing the GPU with a game: when it takes much more VRAM than was
         // free with the model loaded, relaunch into what is left. What this

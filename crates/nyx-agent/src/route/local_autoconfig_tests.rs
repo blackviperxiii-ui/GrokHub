@@ -481,14 +481,17 @@ fn a_drafter_is_reserved_before_the_context_is_sized() {
 
 #[test]
 fn out_of_memory_backs_off_three_times_then_asks_for_a_smaller_model() {
-    let a = autoconfig(
-        &rtx_4070_laptop(),
-        &dense_12b(),
-        Backend::Cuda,
-        GovState::Normal,
-        &Overrides::default(),
-        None,
-    );
+    let a = LaunchArgs {
+        ctx: PARTIAL_CTX_CAP,
+        ..autoconfig(
+            &rtx_4070_laptop(),
+            &dense_12b(),
+            Backend::Cuda,
+            GovState::Normal,
+            &Overrides::default(),
+            None,
+        )
+    };
     let mut ngls = Vec::new();
     let mut cur = a.clone();
     for attempt in 1..=3 {
@@ -502,9 +505,27 @@ fn out_of_memory_backs_off_three_times_then_asks_for_a_smaller_model() {
     }
     assert_eq!(ngls, [44, 39, 35]);
     assert_eq!(after_oom(&cur, 4), Retry::SmallerModel);
-    let cpu = LaunchArgs { ngl: 0, ..cur };
+    let cpu = LaunchArgs {
+        ngl: 0,
+        ctx: 4_096,
+        kv: KvType::Q4,
+        ..cur.clone()
+    };
     assert_eq!(after_oom(&cpu, 1), Retry::SmallerModel);
-    // A launch with a drafter never drops it: a smaller model runs instead.
+    // A CPU launch with a larger context shrinks context and KV first before giving up.
+    let cpu_big_ctx = LaunchArgs {
+        ngl: 0,
+        ctx: 32_768,
+        kv: KvType::Q8,
+        ..cur
+    };
+    let Retry::Again(shrunk_cpu) = after_oom(&cpu_big_ctx, 1) else {
+        panic!("expected context shrink before SmallerModel");
+    };
+    assert_eq!((shrunk_cpu.ctx, shrunk_cpu.kv), (16_384, KvType::Q4));
+
+    // A launch with a drafter sheds the drafter on attempt 1 so the main model
+    // can fit without dropping down to a smaller model prematurely.
     let drafted = LaunchArgs {
         draft: Some(Box::new(DraftArgs {
             kind: nyx_core::local_draft::DraftKind::Simple,
@@ -514,12 +535,11 @@ fn out_of_memory_backs_off_three_times_then_asks_for_a_smaller_model() {
         })),
         ..a.clone()
     };
-    assert_eq!(after_oom(&drafted, 1), Retry::SmallerModel);
-    let cpu_drafted = LaunchArgs {
-        ngl: 0,
-        ..drafted.clone()
+    let Retry::Again(shed) = after_oom(&drafted, 1) else {
+        panic!("expected drafter shed on first OOM");
     };
-    assert_eq!(after_oom(&cpu_drafted, 1), Retry::SmallerModel);
+    assert!(shed.draft.is_none());
+    assert_eq!(shed.ngl, drafted.ngl);
     // The GPU crashed: the pair moves to the CPU together.
     let cpu = on_cpu(&drafted);
     assert_eq!((cpu.ngl, cpu.cpu_only), (0, true));
@@ -2121,8 +2141,16 @@ fn a_model_bigger_than_the_computers_whole_memory_is_too_big() {
         no_fit_message((need, have)),
         format!(
             "this model is too big for this computer: it needs about {} GB and this computer has 8 GB of memory; pick a smaller model",
-            need.div_ceil(1_024)
+            (need + 512) / 1_024
         )
+    );
+    assert_eq!(
+        no_fit_message((8_193, 8_191)),
+        "this model is too big for this computer: it needs about 9 GB and this computer has 8 GB of memory; pick a smaller model"
+    );
+    assert_eq!(
+        no_fit_message((9_200, 7_950)),
+        "this model is too big for this computer: it needs about 9 GB and this computer has 8 GB of memory; pick a smaller model"
     );
 }
 
@@ -2152,24 +2180,40 @@ fn the_gpu_and_the_ram_add_up_but_a_unified_pool_counts_once() {
 }
 
 #[test]
-fn an_expert_model_or_one_with_disk_embeddings_is_never_called_too_big() {
+fn oversized_moe_and_ple_models_are_rejected_on_small_ram_while_fitting_bigger_machines() {
     let small = machine(
         vec![],
         8_192,
         Some(6_000),
         CpuInfo::new(8, 4, 0, CpuSimd::Avx2),
     );
-    let huge = GgufMeta {
+    let mid = machine(
+        vec![],
+        24_576,
+        Some(20_000),
+        CpuInfo::new(16, 8, 0, CpuSimd::Avx2),
+    );
+    let huge_ple = GgufMeta {
         file_mb: 40_000,
         ..dense_12b()
     };
-    assert_eq!(too_big_for_machine(&small, &huge, true), None);
+    assert!(
+        too_big_for_machine(&small, &huge_ple, true).is_some(),
+        "40 GB PLE model still needs ~20 GB of resident weights and cannot fit in 8 GB"
+    );
+    assert_eq!(too_big_for_machine(&mid, &huge_ple, true), None);
+
     let moe = GgufMeta {
+        file_mb: 40_000,
         expert_count: 128,
         expert_bytes: 30_000 << 20,
-        ..huge
+        ..dense_12b()
     };
-    assert_eq!(too_big_for_machine(&small, &moe, false), None);
+    assert!(
+        too_big_for_machine(&small, &moe, false).is_some(),
+        "40 GB MoE with 10 GB dense trunk + active experts + KV exceeds 8 GB"
+    );
+    assert_eq!(too_big_for_machine(&mid, &moe, false), None);
 }
 
 #[test]
@@ -2243,3 +2287,82 @@ fn a_cpu_retry_after_a_gpu_crash_takes_the_cpu_plans_threads_not_the_gpus() {
     );
     assert_eq!(on_cpu(&pinned).threads, 5, "a threads setting still wins");
 }
+
+#[test]
+fn gaming_launch_under_throttle_does_not_halve_cpu_threads_twice() {
+    let desktop_16p = machine(
+        vec![gpu(GpuVendor::Nvidia, "RTX 4080", 16_384, Some(15_000))],
+        65_536,
+        Some(56_000),
+        CpuInfo::new(32, 16, 0, CpuSimd::Avx2),
+    );
+    let throttled = autoconfig(
+        &desktop_16p,
+        &dense_12b(),
+        Backend::Cuda,
+        GovState::Throttle,
+        &Overrides::default(),
+        None,
+    );
+    assert_eq!(
+        throttled.cpu_threads, 6,
+        "16 P-cores reserve 4 -> 12 normal -> 6 under GovState::Throttle"
+    );
+    let gaming = gaming_launch_in(&throttled, GovState::Throttle, None);
+    assert_eq!(
+        (gaming.cpu_only, gaming.threads),
+        (true, 6),
+        "gaming_launch_in must not halve 6 down to 3 a second time"
+    );
+    let pinned = gaming_launch_in(&throttled, GovState::Throttle, Some(10));
+    assert_eq!(pinned.threads, 10);
+}
+
+#[test]
+fn split_gguf_metadata_only_first_shard_sizes_total_bytes_and_disables_mlock() {
+    let dir = std::env::temp_dir().join(format!("grokhub-split-ac-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let s1 = dir.join("Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf");
+    let s2 = dir.join("Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf");
+    std::fs::write(&s1, tiny_gguf()).unwrap();
+    std::fs::File::create(&s2)
+        .unwrap()
+        .set_len(20_000 * 1_024 * 1_024)
+        .unwrap();
+
+    let meta = gguf::read_meta(&s1).unwrap();
+    assert_eq!(meta.file_mb, 20_000);
+    let p = machine(
+        vec![gpu(GpuVendor::Nvidia, "RTX 4090", 24_576, Some(22_000))],
+        32_768,
+        Some(24_000),
+        CpuInfo::new(16, 8, 0, CpuSimd::Avx2),
+    );
+    let args = autoconfig(
+        &p,
+        &meta,
+        Backend::Cuda,
+        GovState::Normal,
+        &Overrides::default(),
+        None,
+    );
+    assert!(
+        !args.mlock,
+        "24 GB free RAM < 2 * 20 GB split GGUF must never enable mlock"
+    );
+    let key_a = tune_key(&s1, gguf::model_bytes(&s1), &p, Backend::Cuda);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&s2)
+        .unwrap()
+        .set_len(21_000 * 1_024 * 1_024)
+        .unwrap();
+    let key_b = tune_key(&s1, gguf::model_bytes(&s1), &p, Backend::Cuda);
+    assert_ne!(
+        key_a, key_b,
+        "changing shard 2 size must invalidate tune_key"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
