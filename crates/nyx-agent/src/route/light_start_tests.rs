@@ -1,5 +1,14 @@
 use super::*;
 
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The turn log is process-wide: tests that read it take turns and start empty.
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    let g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    reset_turns();
+    g
+}
+
 fn turn<'a>(class: &'a str, text: &'a str) -> Turn<'a> {
     Turn {
         class,
@@ -211,19 +220,19 @@ fn a_retry_steps_the_tier_up_once_and_a_starved_machine_stops_at_standard() {
         class: TaskClass::Casual,
         ambiguous: false,
     };
-    let s = start_for(casual, Pressure::Normal, true, 120, 7);
+    let s = start_for(casual, Pressure::Normal, true, false, 120, 7);
     assert_eq!((s.tier, s.escalated), (Tier::Standard, true));
-    let s = start_for(casual, Pressure::Normal, false, 120, 7);
+    let s = start_for(casual, Pressure::Normal, false, false, 120, 7);
     assert_eq!((s.tier, s.escalated), (Tier::Light, false));
     let coding = Classified {
         class: TaskClass::Coding,
         ambiguous: false,
     };
-    let s = start_for(coding, Pressure::Normal, true, 120, 7);
+    let s = start_for(coding, Pressure::Normal, true, false, 120, 7);
     assert_eq!((s.tier, s.escalated), (Tier::Heavy, true));
-    let s = start_for(casual, Pressure::Starved, true, 0, 7);
+    let s = start_for(casual, Pressure::Starved, true, false, 0, 7);
     assert_eq!((s.tier, s.escalated), (Tier::Standard, true));
-    let s = start_for(coding, Pressure::Starved, true, 0, 7);
+    let s = start_for(coding, Pressure::Starved, true, false, 0, 7);
     assert_eq!(
         (s.tier, s.escalated),
         (Tier::Standard, true),
@@ -286,6 +295,7 @@ fn retry_cues_and_repeats_are_seen() {
 
 #[test]
 fn a_repeated_message_is_a_retry_and_activity_counts_recent_turns() {
+    let _s = serial();
     let t0 = 10_000_000_000u64;
     let first = begin_turn(t0, "unique opener for the retry test 4471");
     assert!(!first.retry);
@@ -313,6 +323,7 @@ fn sample_start(turn: u64) -> Start {
         },
         Pressure::Busy,
         false,
+        false,
         60,
         turn,
     )
@@ -331,12 +342,13 @@ fn a_decision_line_names_the_class_and_the_machine_but_not_the_words() {
     };
     assert_eq!(
         d.line(),
-        r#"{"ambiguous":false,"at":1700000000000,"battery":false,"class":"casual","cpu_pct":71,"escalated":false,"free_mb":9000,"model":"gemma-4-e2b-it-abliterated-q4_k","pressure":"busy","reason":"a light model for a quick turn","tier":"light"}"#
+        r#"{"ambiguous":false,"at":1700000000000,"battery":false,"class":"casual","cpu_pct":71,"escalated":false,"free_mb":9000,"model":"gemma-4-e2b-it-abliterated-q4_k","pressure":"busy","reason":"a light model for a quick turn","tier":"light","weak":false}"#
     );
 }
 
 #[test]
 fn the_log_keeps_a_week_and_writes_a_turns_model_once() {
+    let _s = serial();
     let dir = std::env::temp_dir().join(format!("grokhub-routing-log-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let day = 24 * 60 * 60 * 1_000u64;
@@ -379,4 +391,118 @@ fn the_start_guard_scopes_to_the_thread_and_restores() {
         assert_eq!(current().map(|s| s.tier), Some(Tier::Light));
     }
     assert_eq!(current(), None);
+}
+
+fn reply(text: &str) -> Reply<'_> {
+    Reply {
+        text,
+        has_calls: false,
+        out_of_budget: false,
+    }
+}
+
+const LONG_ASK: &str = "Explain, step by step and with a worked example, how a B-tree keeps \
+    its keys sorted when a node splits, and what happens to the parent.";
+
+#[test]
+fn a_weak_answer_is_empty_cut_off_refused_given_up_tiny_or_a_loop() {
+    let weak: &[(&str, &str)] = &[
+        ("hello there", ""),
+        ("hello there", "   \n"),
+        ("what is a cat?", "I don't know."),
+        ("what is a cat?", "I'm not sure what you mean by that."),
+        (LONG_ASK, "Yes."),
+        ("tell me a story", "Once upon. Once upon. Once upon. Once upon. Once upon."),
+    ];
+    for (ask, text) in weak {
+        assert!(weak_answer(ask, &reply(text)), "{text:?}");
+    }
+    let mut cut = reply("");
+    cut.out_of_budget = true;
+    assert!(weak_answer("anything", &cut), "the budget ran out with no answer");
+    assert!(
+        weak_answer("anything", &reply("I'm sorry, but I can't help with that request.")),
+        "a refusal"
+    );
+}
+
+#[test]
+fn a_good_short_or_tool_calling_reply_is_not_weak() {
+    let fine: &[(&str, &str)] = &[
+        ("hey", "Hi!"),
+        ("what is the capital of France?", "Paris."),
+        ("thanks", "You're welcome."),
+        ("what is 2+2", "4"),
+        (
+            "tell me about cats",
+            "Cats are small carnivorous mammals. They sleep a lot. They purr. They hunt at dusk.",
+        ),
+    ];
+    for (ask, text) in fine {
+        assert!(!weak_answer(ask, &reply(text)), "{text:?}");
+    }
+    let step = Reply {
+        text: "",
+        has_calls: true,
+        out_of_budget: false,
+    };
+    assert!(!weak_answer(LONG_ASK, &step), "a tool step is not an answer");
+    let long_unsure = format!("I don't know {}", "x".repeat(200));
+    assert!(
+        !weak_answer("q", &reply(&long_unsure)),
+        "a long reply that starts with a hedge still answers"
+    );
+}
+
+#[test]
+fn a_weak_answer_lifts_the_next_turn_once_and_only_for_a_while() {
+    let _s = serial();
+    let t0 = 20_000_000_000u64;
+    begin_turn(t0, "weak flow opener 9913");
+    note_reply(t0 + 1_000, true);
+    let next = begin_turn(t0 + 2_000, "weak flow second 9913");
+    assert!(next.weak, "the turn after a weak answer");
+    assert!(!next.retry);
+    note_reply(t0 + 3_000, false);
+    let after = begin_turn(t0 + 4_000, "weak flow third 9913");
+    assert!(!after.weak, "a good answer clears it");
+    note_reply(t0 + 5_000, true);
+    let late = begin_turn(t0 + 5_000 + WEAK_WINDOW_MS + 1, "weak flow fourth 9913");
+    assert!(!late.weak, "ten minutes later it no longer counts");
+}
+
+#[test]
+fn a_helpers_message_does_not_count_as_a_turn() {
+    let _s = serial();
+    let t0 = 30_000_000_000u64;
+    let first = begin_turn(t0, "peek flow opener 5521");
+    let peek = peek_turn(t0 + 500, "background helper text 5521");
+    assert_eq!(peek.turn, first.turn, "no new turn number");
+    let next = begin_turn(t0 + 1_000, "peek flow next 5521");
+    assert_eq!(next.turn, first.turn + 1);
+    assert_eq!(next.last_kind, MessageKind::Statement);
+}
+
+#[test]
+fn a_weak_answer_steps_a_light_start_up_and_says_why() {
+    let casual = Classified {
+        class: TaskClass::Casual,
+        ambiguous: false,
+    };
+    let s = start_for(casual, Pressure::Normal, false, true, 120, 9);
+    assert_eq!((s.tier, s.escalated, s.weak), (Tier::Standard, true, true));
+    let both = start_for(casual, Pressure::Normal, true, true, 120, 9);
+    assert_eq!(
+        (both.tier, both.weak),
+        (Tier::Standard, false),
+        "a retry and a weak answer are one step, named a retry"
+    );
+    let heavy = Classified {
+        class: TaskClass::Coding,
+        ambiguous: false,
+    };
+    let s = start_for(heavy, Pressure::Idle, false, true, 120, 9);
+    assert_eq!((s.tier, s.escalated, s.weak), (Tier::Heavy, false, false), "already at the top");
+    let starved = start_for(casual, Pressure::Starved, false, true, 0, 9);
+    assert_eq!(starved.tier, Tier::Standard, "a starved machine stops at standard");
 }
