@@ -229,16 +229,7 @@ fn elicit_result(answer: ElicitAnswer) -> Value {
 }
 
 fn ask(server: &str, id: &Value, params: &Value) -> ElicitAnswer {
-    let attended = HOOK.with(|slot| {
-        let ptr = slot.get();
-        if ptr.is_null() {
-            false
-        } else {
-            // SAFETY: the frame lives on this thread's stack for the whole `with_elicit` body.
-            unsafe { (*ptr).attended }
-        }
-    });
-    if !attended {
+    if !attended() {
         return ElicitAnswer::Decline;
     }
     let view = view_for(server, id, params);
@@ -307,12 +298,10 @@ pub(crate) fn ask_secret(server: &str, message: &str, title: &str) -> Option<Str
     }
 }
 
-/// Show a sign-in link on the cabin's URL elicit card without waiting. The
-/// agent never opens the browser; the user clicks the link. Returns the card
-/// id so a later [`try_take_elicit`] can see Decline / Cancel. `None` when
-/// unattended or there is no elicit hook.
-pub(crate) fn offer_url(server: &str, message: &str, url: &str) -> Option<String> {
-    let attended = HOOK.with(|slot| {
+/// A user is at the app for this run: the cabin's elicit hook is set and
+/// marked attended. Automations and background runs are not.
+pub(crate) fn attended() -> bool {
+    HOOK.with(|slot| {
         let ptr = slot.get();
         if ptr.is_null() {
             false
@@ -320,8 +309,15 @@ pub(crate) fn offer_url(server: &str, message: &str, url: &str) -> Option<String
             // SAFETY: the frame lives on this thread's stack for the whole `with_elicit` body.
             unsafe { (*ptr).attended }
         }
-    });
-    if !attended {
+    })
+}
+
+/// Show a sign-in link on the cabin's URL elicit card without waiting. The
+/// link is the fallback for a browser that did not open on its own. Returns
+/// the card id so a later [`try_take_elicit`] can see Decline / Cancel. `None`
+/// when unattended or there is no elicit hook.
+pub(crate) fn offer_url(server: &str, message: &str, url: &str) -> Option<String> {
+    if !attended() {
         return None;
     }
     let nanos = std::time::SystemTime::now()
