@@ -1138,13 +1138,18 @@ async fn start_grok_sign_in(state: State<'_, ShellState>) -> Result<oauth::Start
 #[tauri::command]
 async fn poll_grok_sign_in(state: State<'_, ShellState>) -> Result<oauth::Poll, String> {
     let flow = Arc::clone(&state.sign_in);
-    off_main(move || flow.poll(&oauth::Keychain)).await?
+    let poll = off_main(move || flow.poll(&oauth::Keychain)).await??;
+    if matches!(poll, oauth::Poll::Ready { .. }) {
+        nyx_agent::route::grok_skip::clear(&state.config_dir);
+    }
+    Ok(poll)
 }
 
 #[tauri::command]
 fn grok_sign_out(state: State<'_, ShellState>) -> Result<SettingsView, String> {
     state.sign_in.cancel();
     oauth::sign_out(&oauth::Keychain)?;
+    nyx_agent::route::grok_skip::clear(&state.config_dir);
     Ok(view(&current(&state)))
 }
 
@@ -1174,8 +1179,13 @@ fn model_client() -> Result<(XaiClient, AuthKind), String> {
             .with_loopback_url(&url)?;
         return Ok((client, AuthKind::ApiKey));
     }
-    let oauth_cooled =
-        nyx_agent::credit_guard::in_credit_cooldown("xai:oauth", nyx_core::now_ms());
+    let now = nyx_core::now_ms();
+    // A skipped Grok account hands the turn to the saved API key when there is
+    // one; with none, the router passes it over for a provider or Local AI.
+    let oauth_cooled = nyx_agent::credit_guard::in_credit_cooldown("xai:oauth", now)
+        || (nyx_agent::route::grok_skip::active(&nyx_agent::perm::app_config_dir(), now)
+            .is_some()
+            && credential::load_key().is_ok());
     signed_client_with_cooldown(
         oauth_cooled,
         || oauth::bearer(&oauth::Keychain),
