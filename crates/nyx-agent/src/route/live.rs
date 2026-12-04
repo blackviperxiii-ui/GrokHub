@@ -3059,4 +3059,138 @@ mod card_964_tests {
         assert_eq!(peek_step(&ck, t), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn plan_credential_with_active_cli_proxy_ignores_console_team_blocked() {
+        use nyx_core::model_registry::profile::ModelProfile;
+        use nyx_core::model_registry::quota::{
+            OpenRouterQuota, OpenRouterState, QuotaLedger, XaiQuota,
+        };
+        use nyx_core::model_registry::store::{load_quota, save_quota, save_registry};
+        use nyx_core::model_registry::{Credential, Listing, ModelMeta, Prices, Registry, SourceKind};
+
+        let _proxy_guard = crate::providers::grok_cli_proxy::tests::test_lock();
+        crate::providers::grok_cli_proxy::clear_pause();
+        crate::providers::grok_cli_proxy::set_enabled(true);
+
+        let dir = crate::harness::test_dir("plan-proxy-team-blocked");
+        super::super::providers::use_vault_for(
+            &dir,
+            Arc::new(super::super::providers::MemoryVault::default()),
+        );
+        let now = 1_794_052_800_000;
+        super::super::providers::add_provider(
+            &dir,
+            "https://openrouter.ai/api/v1",
+            "sk-abcdefghijklmnopqrstuv",
+            now,
+        )
+        .unwrap();
+        crate::harness::grant_destination(
+            &dir,
+            "openrouter.ai",
+            super::super::providers::CALL_DATA,
+            crate::harness::UserClick::from_click(),
+        )
+        .unwrap();
+
+        let xai_meta = ModelMeta {
+            id: "grok-4.7".into(),
+            context_length: Some(256_000),
+            prices: Prices {
+                prompt: Some(70_000),
+                completion: Some(350_000),
+                ..Prices::default()
+            },
+            efforts: Some(vec!["low".into(), "medium".into(), "high".into()]),
+            tool_calling: Some(true),
+            ..ModelMeta::default()
+        };
+        let or_meta = ModelMeta {
+            id: "openrouter/vendor/paid".into(),
+            context_length: Some(128_000),
+            prices: Prices {
+                prompt: Some(1_000),
+                completion: Some(5_000),
+                ..Prices::default()
+            },
+            efforts: Some(vec!["low".into(), "medium".into(), "high".into()]),
+            tool_calling: Some(true),
+            ..ModelMeta::default()
+        };
+        let mut reg = Registry::default();
+        reg.entitlement.credential = Credential::Plan;
+        reg.apply_refresh(
+            &[
+                Listing::new(SourceKind::XaiApi, vec![xai_meta.clone()]),
+                Listing::new(SourceKind::OpenAiCompatible, vec![or_meta.clone()]),
+            ],
+            &[],
+            1,
+        );
+        save_registry(&dir, &reg).unwrap();
+        for meta in [xai_meta, or_meta] {
+            let mut p = ModelProfile::build(&meta, nyx_core::model_registry::profile::ProbeResult::default(), 1);
+            let _ = nyx_core::model_registry::profile::write_profile(&dir, &mut p);
+        }
+        save_quota(
+            &dir,
+            &QuotaLedger {
+                xai: XaiQuota {
+                    team_blocked: Some(true),
+                    checked_at_ms: now,
+                    ..XaiQuota::default()
+                },
+                openrouter: OpenRouterQuota {
+                    state: OpenRouterState::Paid,
+                    is_free_tier: Some(false),
+                    ..OpenRouterQuota::default()
+                },
+                ..QuotaLedger::default()
+            },
+        )
+        .unwrap();
+
+        let call = RouteCall {
+            provider: super::super::PROVIDER_XAI,
+            class: "repair:diagnose",
+            model: "grok-4.7",
+            session: "s-plan-proxy",
+            episode: "e-plan-proxy",
+            text: "fix the auth check",
+            needs_tools: true,
+            providers: true,
+            ..RouteCall::default()
+        };
+
+        let active = decide(&dir, &call, now);
+        assert_eq!(active.route.model, "grok-4.7", "{:?}", active.route.rule_ids);
+        assert!(
+            !active.route.rule_ids.iter().any(|r| r == "score:quota:xai"),
+            "{:?}",
+            active.route.rule_ids
+        );
+        assert_eq!(load_quota(&dir).xai.team_blocked, Some(true));
+
+        crate::providers::grok_cli_proxy::set_enabled(false);
+        let disabled = decide(&dir, &call, now + 10);
+        assert!(
+            disabled.route.rule_ids.iter().any(|r| r == "score:quota:xai"),
+            "{:?}",
+            disabled.route.rule_ids
+        );
+
+        crate::providers::grok_cli_proxy::set_enabled(true);
+        crate::providers::grok_cli_proxy::note_trip(now + 20);
+        let paused = decide(&dir, &call, now + 30);
+        assert!(
+            paused.route.rule_ids.iter().any(|r| r == "score:quota:xai"),
+            "{:?}",
+            paused.route.rule_ids
+        );
+
+        crate::providers::grok_cli_proxy::clear_pause();
+        crate::providers::grok_cli_proxy::set_enabled(true);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

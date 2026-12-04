@@ -354,7 +354,7 @@ impl ModelClient for GrokCliProxyClient {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
@@ -362,6 +362,10 @@ mod tests {
     use std::sync::Arc;
 
     static TEST_GUARD: Mutex<()> = Mutex::new(());
+
+    pub(crate) fn test_lock() -> std::sync::MutexGuard<'static, ()> {
+        TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
     fn reset_state() {
         clear_pause();
@@ -594,6 +598,144 @@ mod tests {
             "{err2:?}"
         );
         assert!(!is_paused(nyx_core::now_ms()));
+        reset_state();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proxy_request_sends_required_token_auth_version_and_model_headers() {
+        let _lock = test_lock();
+        reset_state();
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+        let captured: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_bg = Arc::clone(&captured);
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut content_len = 0usize;
+                let mut headers = Vec::new();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':') {
+                        let k = name.trim().to_ascii_lowercase();
+                        let v = value.trim().to_string();
+                        if k == "content-length" {
+                            content_len = v.parse().unwrap_or(0);
+                        }
+                        headers.push((k, v));
+                    }
+                }
+                if content_len > 0 {
+                    let mut sink = vec![0u8; content_len];
+                    let _ = reader.read_exact(&mut sink);
+                }
+                *captured_bg.lock().unwrap() = headers;
+                let body = "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":1,\"output_tokens\":1},\"output\":[]}}\n\n";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let dir = temp_config();
+        let client = GrokCliProxyClient::new("oauth-tok-test", &dir, Duration::from_secs(5))
+            .with_loopback_base(&format!("http://{addr}"))
+            .unwrap();
+        let out = client.try_stream(&sample_req(), &CancelToken::new(), &mut |_| {});
+        assert!(out.is_ok(), "{out:?}");
+
+        let headers = captured.lock().unwrap().clone();
+        let has = |k: &str, v: &str| {
+            headers
+                .iter()
+                .any(|(hk, hv)| hk == k && hv.eq_ignore_ascii_case(v))
+        };
+        assert!(has("authorization", "Bearer oauth-tok-test"), "{headers:?}");
+        assert!(has("x-xai-token-auth", "xai-grok-cli"), "{headers:?}");
+        assert!(
+            has("x-authenticateresponse", "authenticate-response"),
+            "{headers:?}"
+        );
+        assert!(has("x-grok-client-version", "1.0.45"), "{headers:?}");
+        assert!(has("x-grok-client-identifier", "grok-shell"), "{headers:?}");
+        assert!(has("x-grok-client-mode", "interactive"), "{headers:?}");
+        assert!(has("x-grok-model-override", "grok-4.3"), "{headers:?}");
+        assert!(
+            !headers.iter().any(|(k, _)| k == "x-grok-cli-version"),
+            "legacy header must not be sent: {headers:?}"
+        );
+
+        reset_state();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leading_blank_sse_line_does_not_trip_pause_and_stamps_reasoning_model() {
+        let _lock = test_lock();
+        reset_state();
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+        let sse_rest = concat!(
+            "data: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"rs_1\",\"summary\":[],\"type\":\"reasoning\",\"status\":\"completed\",\"encrypted_content\":\"enc-1\"}}\n\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":1,\"output_tokens\":1},\"output\":[]}}\n\n",
+        );
+        let total_len = 2 + sse_rest.len();
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut content_len = 0usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                    break;
+                }
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    content_len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            if content_len > 0 {
+                let mut discard = vec![0u8; content_len];
+                let _ = std::io::Read::read_exact(&mut reader, &mut discard);
+            }
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {total_len}\r\nConnection: close\r\n\r\n\r\n"
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.flush();
+            std::thread::sleep(Duration::from_millis(20));
+            let _ = stream.write_all(sse_rest.as_bytes());
+            let _ = stream.flush();
+        });
+        let base = format!("http://{addr}");
+        let dir = temp_config();
+        let client = GrokCliProxyClient::new("oauth-tok-test", &dir, Duration::from_secs(5))
+            .with_loopback_base(&base)
+            .unwrap();
+        let turn = client
+            .try_stream(&sample_req(), &CancelToken::new(), &mut |_| {})
+            .expect("leading blank SSE line should still succeed");
+        assert!(!is_paused(nyx_core::now_ms()));
+        assert_eq!(turn.text, "ok");
+        assert!(
+            matches!(
+                turn.reasoning_items.as_slice(),
+                [crate::InputItem::Reasoning { model, .. }] if model == "grok-4.3"
+            ),
+            "expected reasoning item stamped with sent model, got {:?}",
+            turn.reasoning_items
+        );
+
         reset_state();
         let _ = std::fs::remove_dir_all(&dir);
     }

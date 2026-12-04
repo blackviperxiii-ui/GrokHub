@@ -497,4 +497,48 @@ mod tests {
         let unknown_json = sanitize_chat_error(r#"upstream failed: {"detail":"bad"}"#);
         assert!(!unknown_json.contains('{'));
     }
+
+    #[test]
+    fn sanitize_chat_error_preserves_oauth_spending_limit_notice_from_client_display() {
+        let notice = friendly_credit_notice(
+            &CreditProvider::Xai,
+            Some(SPENDING_LIMIT_CODE),
+            true,
+            Some("Personal"),
+            None,
+            false,
+        );
+        let display = crate::client::ClientError::PaymentRequired {
+            status: 402,
+            message: notice,
+        }
+        .to_string();
+        let out = sanitize_chat_error(&display);
+        assert!(!out.starts_with("HTTP 402:"), "{out}");
+        assert!(
+            out.contains("Your Grok subscription doesn't cover"),
+            "{out}"
+        );
+        assert!(out.contains("(Personal)"), "{out}");
+        assert!(out.contains("$0 spending limit"), "{out}");
+        assert!(!out.contains("Your Grok account is out of credits."), "{out}");
+    }
+
+    #[test]
+    fn parse_and_sanitize_extract_wke_spending_limit_code() {
+        let raw = r#"HTTP 429: {"code":429,"error":"You ran out of credits. [WKE=personal-team-blocked:spending-limit]"}"#;
+        let parsed = parse_error_body(raw);
+        assert_eq!(
+            parsed.code.as_deref(),
+            Some("personal-team-blocked:spending-limit")
+        );
+        assert!(!parsed.message.contains("[WKE="), "{}", parsed.message);
+
+        let sanitized = sanitize_chat_error(raw);
+        assert!(sanitized.contains("$0 spending limit"), "{sanitized}");
+        assert!(
+            !sanitized.contains("Your Grok account is out of credits."),
+            "{sanitized}"
+        );
+    }
 }
