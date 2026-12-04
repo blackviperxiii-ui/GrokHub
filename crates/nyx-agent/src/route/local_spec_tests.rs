@@ -276,7 +276,45 @@ fn tmp(label: &str) -> PathBuf {
     d
 }
 
+static HOME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+struct HomeGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    prev_home: Option<std::ffi::OsString>,
+    prev_profile: Option<std::ffi::OsString>,
+}
+
+impl HomeGuard {
+    fn set(home: &Path) -> Self {
+        let lock = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_home = std::env::var_os("HOME");
+        let prev_profile = std::env::var_os("USERPROFILE");
+        unsafe { std::env::set_var("HOME", home) };
+        unsafe { std::env::set_var("USERPROFILE", home) };
+        Self {
+            _lock: lock,
+            prev_home,
+            prev_profile,
+        }
+    }
+}
+
+impl Drop for HomeGuard {
+    fn drop(&mut self) {
+        for (name, prev) in [
+            ("HOME", self.prev_home.take()),
+            ("USERPROFILE", self.prev_profile.take()),
+        ] {
+            match prev {
+                Some(v) => unsafe { std::env::set_var(name, v) },
+                None => unsafe { std::env::remove_var(name) },
+            }
+        }
+    }
+}
+
 struct Rig {
+    _home: HomeGuard,
     dir: PathBuf,
     model: PathBuf,
     meta: GgufMeta,
@@ -288,6 +326,7 @@ struct Rig {
 impl Rig {
     fn new(label: &str, model_file: &str, drafter: Option<(&str, &[&str])>) -> Self {
         let dir = tmp(label);
+        let home = HomeGuard::set(&dir);
         let model = dir.join(model_file);
         write_gguf(&model, "gemma4", VOCAB, 0);
         if let Some((file, vocab)) = drafter {
@@ -298,6 +337,7 @@ impl Rig {
         let p = machine(vec![nvidia(24_576, 23_000)], 65_536, 48_000);
         let a = args(&p, &meta, Backend::Cuda, GovState::Normal);
         Rig {
+            _home: home,
             dir,
             model,
             meta,

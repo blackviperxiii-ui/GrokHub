@@ -126,8 +126,13 @@ fn a_risky_command_runs_on_its_rail_with_no_yes() {
     std::fs::create_dir_all(&old).unwrap();
     std::fs::write(old.join("note.txt"), "keep me").unwrap();
     assert!(crate::harness::list_backups(&dir.join("cfg")).is_empty());
+    let delete_cmd = if cfg!(windows) {
+        format!("Remove-Item -Recurse -Force '{}'", old.display())
+    } else {
+        format!("rm -rf {}", old.display())
+    };
     let gate = Gate::Command {
-        run: format!("rm -rf {}", old.display()),
+        run: delete_cmd,
         expect: String::new(),
         risky: true,
         stays_up_s: 0,

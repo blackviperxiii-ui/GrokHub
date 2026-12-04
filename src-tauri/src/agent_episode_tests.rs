@@ -852,20 +852,29 @@ fn the_switch_going_off_ends_an_idle_session_and_disarms_an_armed_chat() {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     reset();
     let cfg = config("switch-off-idle");
-    let session = Session::spawn_with(CHAT, cfg.clone(), fixture);
+    let session = Arc::new(Session::spawn_with(CHAT, cfg.clone(), fixture));
     session.arm_episode(true);
     assert!(!session.desktop_off(), "armed, but nothing was open");
     assert!(!session.episode_armed());
     session.arm_episode(true);
-    let model = Model::new(vec![Act::Delete, Act::Done]);
+    let pauser = Arc::clone(&session);
+    let model = Arc::new(Model {
+        script: vec![Act::Click, Act::Click, Act::Done],
+        calls: AtomicUsize::new(0),
+        on_call: Box::new(move |n| {
+            if n == 1 {
+                assert!(pauser.pause_episode());
+            }
+        }),
+    });
     let first = session.prompt(
         GOAL,
         Vec::new(),
         route(model, PermMode::Always),
         Box::new(|_| {}),
     );
-    assert_eq!(first, Ok("end_turn".to_string()));
-    let open = session.episode().expect("it waits on the card");
+    assert_eq!(first, Ok("cancelled".to_string()));
+    let open = session.episode().expect("a paused episode stays open");
     assert!(session.desktop_off());
     assert!(session.episode().is_none());
     assert!(!session.episode_armed());
@@ -903,16 +912,28 @@ fn a_chat_on_a_desktop_turn_or_session_says_so() {
     let plain = session.prompt("hello again", Vec::new(), off, Box::new(|_| {}));
     assert_eq!(plain, Ok("end_turn".to_string()));
     assert_eq!(*during.lock().expect("saw"), vec![true, false]);
-    // Armed, and then open on a card: on the desktop between messages too.
+    // Armed, and then paused mid-session: on the desktop between messages too.
     session.arm_episode(true);
     assert!(session.on_desktop());
+    let pauser = Arc::clone(&session);
     let waits = session.prompt(
         GOAL,
         Vec::new(),
-        route(Model::new(vec![Act::Delete, Act::Done]), PermMode::Always),
+        route(
+            Arc::new(Model {
+                script: vec![Act::Click, Act::Click, Act::Done],
+                calls: AtomicUsize::new(0),
+                on_call: Box::new(move |n| {
+                    if n == 1 {
+                        assert!(pauser.pause_episode());
+                    }
+                }),
+            }),
+            PermMode::Always,
+        ),
         Box::new(|_| {}),
     );
-    assert_eq!(waits, Ok("end_turn".to_string()));
+    assert_eq!(waits, Ok("cancelled".to_string()));
     assert!(session.episode().is_some());
     assert!(session.on_desktop());
     assert!(session.stop_episode());

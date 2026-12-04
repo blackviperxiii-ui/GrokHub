@@ -881,15 +881,36 @@ fn with_files_added_since(config_dir: &Path, mut page: LocalAiConfig) -> LocalAi
 
 /// Everything the page shows. Runs the hardware readers.
 pub fn view(config_dir: &Path) -> LocalAiView {
+    let machine = read_machine(config_dir);
+    let found = found_models(config_dir);
+    let set_up = local_sidecar::resolve_paths(config_dir).is_some();
+    view_with(
+        config_dir,
+        &machine,
+        &found,
+        local_engine::engine_info(config_dir),
+        set_up,
+        |selected| local_engine::draft_offer(config_dir, selected),
+        local_engine::draft_offers(config_dir),
+    )
+}
+
+fn view_with(
+    config_dir: &Path,
+    machine: &Machine,
+    found: &[FoundModel],
+    engine: EngineInfo,
+    set_up: bool,
+    draft_offer: impl FnOnce(&str) -> Option<DraftOffer>,
+    draft_offers: Vec<DraftOffer>,
+) -> LocalAiView {
     let config = load(config_dir).clamped(max_threads());
     note_shown(config_dir, &config.own_files);
     // A restart must still honor Advanced: apply before the page is painted.
     apply(&config);
-    let machine = read_machine(config_dir);
     let p = machine.profile();
     let bench = BenchCache::load(config_dir);
-    let picker = picker(&p, &bench, &found_models(config_dir), &config);
-    let set_up = local_sidecar::resolve_paths(config_dir).is_some();
+    let picker = picker(&p, &bench, found, &config);
     let mut status = status(
         &p,
         &picker,
@@ -902,13 +923,13 @@ pub fn view(config_dir: &Path) -> LocalAiView {
     if let Some(notice) = local_gov::notice().filter(|_| set_up && status.state != "Off") {
         status.reason = format!("{}. {notice}", status.reason);
     }
-    let selected = picker.selected.as_str();
+    let draft_offer = draft_offer(picker.selected.as_str());
     let env = |k: &str| std::env::var(k).ok();
     LocalAiView {
-        limits: limits(&machine, std::env::consts::OS, &env),
-        engine: local_engine::engine_info(config_dir),
-        draft_offer: local_engine::draft_offer(config_dir, selected),
-        draft_offers: local_engine::draft_offers(config_dir),
+        limits: limits(machine, std::env::consts::OS, &env),
+        engine,
+        draft_offer,
+        draft_offers,
         draft_progress: local_engine::draft_progress(),
         running: running(config_dir, crate::local_use::is_on(config_dir)),
         local_use: crate::local_use::view(config_dir),
@@ -961,7 +982,16 @@ pub const SPEED_TEST_LOCAL_OFF: &str =
 
 /// Saves the page's choices, clamped, and reads the page again.
 pub fn save_view(config_dir: &Path, config: LocalAiConfig) -> Result<LocalAiView, String> {
-    let before = local_sidecar::find_model(config_dir);
+    save_view_with(config_dir, config, true, refreshed)
+}
+
+fn save_view_with(
+    config_dir: &Path,
+    config: LocalAiConfig,
+    watch_model_change: bool,
+    refresh: impl FnOnce(&Path) -> LocalAiView,
+) -> Result<LocalAiView, String> {
+    let before = watch_model_change.then(|| local_sidecar::find_model(config_dir));
     {
         let _held = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let config = with_files_added_since(config_dir, config);
@@ -969,10 +999,53 @@ pub fn save_view(config_dir: &Path, config: LocalAiConfig) -> Result<LocalAiView
     }
     // A newly added (or removed) model file loads on the next request, not
     // after a restart.
-    if local_sidecar::find_model(config_dir) != before {
+    if let Some(before) = before
+        && local_sidecar::find_model(config_dir) != before
+    {
         local_sidecar::stop_global();
     }
-    Ok(refreshed(config_dir))
+    Ok(refresh(config_dir))
+}
+
+#[cfg(test)]
+pub(crate) fn view_isolated(config_dir: &Path) -> LocalAiView {
+    let machine = Machine {
+        gpus: Vec::new(),
+        reader: GpuReader::None,
+        unified: false,
+        ram_mb: Some(16_384),
+        free_disk_mb: Some(100_000),
+        simd: CpuSimd::Avx2,
+        llama_build: None,
+        disk_kind: lp::DiskKind::Unknown,
+        ram_speed_mhz: None,
+    };
+    let engine = EngineInfo {
+        state: "missing".into(),
+        version: String::new(),
+        size_label: String::new(),
+        hint: String::new(),
+        button: String::new(),
+        progress: None,
+        error: None,
+    };
+    view_with(
+        config_dir,
+        &machine,
+        &[],
+        engine,
+        false,
+        |_| None,
+        Vec::new(),
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn save_view_isolated(
+    config_dir: &Path,
+    config: LocalAiConfig,
+) -> Result<LocalAiView, String> {
+    save_view_with(config_dir, config, false, view_isolated)
 }
 
 /// Reset Advanced: the tuning and app lists go back to the defaults; the

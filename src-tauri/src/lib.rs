@@ -42,6 +42,7 @@ mod code_rollback;
 mod code_sessions;
 mod commands;
 mod model_lifecycle;
+#[cfg(test)]
 pub(crate) use commands::code::code_resume_noted;
 pub mod command_box;
 #[cfg(desktop)]
