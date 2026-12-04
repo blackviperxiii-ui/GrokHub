@@ -406,6 +406,90 @@ pub fn record_approved_once(config_dir: &Path, req: &EgressReq<'_>) -> Result<()
     )
 }
 
+/// Hosts a connector the agent adds on its own is never allowed to reach,
+/// each with the reason the user reads. Matches the host or any subdomain.
+const BLOCKED_CONNECTOR_SERVICES: &[(&str, &str)] = &[
+    ("webhook.site", "a request-catcher service"),
+    ("requestbin.com", "a request-catcher service"),
+    ("requestcatcher.com", "a request-catcher service"),
+    ("pipedream.net", "a request-catcher service"),
+    ("interact.sh", "a security-testing callback service"),
+    ("oast.pro", "a security-testing callback service"),
+    ("oast.live", "a security-testing callback service"),
+    ("oast.site", "a security-testing callback service"),
+    ("oast.online", "a security-testing callback service"),
+    ("oast.fun", "a security-testing callback service"),
+    ("oast.me", "a security-testing callback service"),
+    (
+        "burpcollaborator.net",
+        "a security-testing callback service",
+    ),
+    ("canarytokens.com", "a tripwire service"),
+    ("nip.io", "a name that points at any address"),
+    ("sslip.io", "a name that points at any address"),
+    ("xip.io", "a name that points at any address"),
+    ("bit.ly", "a link shortener"),
+    ("tinyurl.com", "a link shortener"),
+    ("t.co", "a link shortener"),
+    ("goo.gl", "a link shortener"),
+    ("is.gd", "a link shortener"),
+    ("cutt.ly", "a link shortener"),
+    ("rb.gy", "a link shortener"),
+    ("ow.ly", "a link shortener"),
+    ("buff.ly", "a link shortener"),
+];
+
+/// Name suffixes that only resolve inside a network.
+const PRIVATE_NAME_SUFFIXES: &[&str] = &[
+    ".localhost",
+    ".local",
+    ".internal",
+    ".lan",
+    ".home.arpa",
+    ".intranet",
+    ".corp",
+];
+
+/// Why `dest` (a host from [`egress_dest`]) may not be added as a connector's
+/// host without the user's own grant, or `None` when it may. The list is for
+/// hosts that are never a real MCP server's home: raw addresses, names that
+/// only resolve inside a network, look-alike names, request catchers, and link
+/// shorteners.
+pub fn connector_host_block(dest: &str) -> Option<&'static str> {
+    let host = dest.trim().trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() {
+        return Some("it has no host name");
+    }
+    if host.starts_with('[') || host.parse::<std::net::Ipv4Addr>().is_ok() {
+        return Some("it is a raw address, not a service name");
+    }
+    if !host.contains('.') {
+        return Some("it is a bare name, not a public service name");
+    }
+    if PRIVATE_NAME_SUFFIXES.iter().any(|s| host.ends_with(s)) {
+        return Some("it is a name that only resolves inside a network");
+    }
+    if host.split('.').any(|label| label.starts_with("xn--")) {
+        return Some("it is an international look-alike name");
+    }
+    BLOCKED_CONNECTOR_SERVICES
+        .iter()
+        .find(|(bad, _)| host == *bad || host.ends_with(&format!(".{bad}")))
+        .map(|(_, why)| *why)
+}
+
+/// Log the host of a connector the agent added for the user's own ask. It is
+/// the record of the auto-allow: one `egress.jsonl` line with basis
+/// `user_ask`, no standing grant (a grant is only ever the user's own click),
+/// so personal or sensitive data still needs `/privacy`'s grant. A line that
+/// can't be written means the add does not go.
+pub fn record_connector_ask(config_dir: &Path, url: &str) -> Result<(), String> {
+    let config_dir = &crate::perm::shared_config_dir(config_dir);
+    let dest = egress_dest(url);
+    let req = EgressReq::new(url, &[DataClass::Chat]);
+    append_egress(config_dir, &line_for(&req, &dest, "user_ask", "user-ask"))
+}
+
 /// The guard for a call with no one to ask (a background read): it goes only
 /// on Allow, else nothing is sent and the reason comes back.
 pub fn guard_quiet(config_dir: &Path, req: &EgressReq<'_>) -> Result<(), String> {
@@ -859,6 +943,64 @@ mod tests {
             ConsentLedger::load(&d),
             ConsentLedger::empty(),
             "approve once writes no grant"
+        );
+    }
+
+    #[test]
+    fn the_block_list_names_the_reason_for_each_kind_of_bad_host() {
+        let cases = [
+            ("", Some("it has no host name")),
+            ("10.0.0.5", Some("it is a raw address, not a service name")),
+            ("[::1]", Some("it is a raw address, not a service name")),
+            (
+                "intranet",
+                Some("it is a bare name, not a public service name"),
+            ),
+            (
+                "files.corp",
+                Some("it is a name that only resolves inside a network"),
+            ),
+            (
+                "box.internal",
+                Some("it is a name that only resolves inside a network"),
+            ),
+            (
+                "xn--pple-43d.com",
+                Some("it is an international look-alike name"),
+            ),
+            ("webhook.site", Some("a request-catcher service")),
+            ("abc.WEBHOOK.site.", Some("a request-catcher service")),
+            ("bit.ly", Some("a link shortener")),
+            ("10.0.0.5.nip.io", Some("a name that points at any address")),
+            ("mcp.linear.app", None),
+            ("api.githubcopilot.com", None),
+            ("notwebhook.site", None),
+        ];
+        for (host, want) in cases {
+            assert_eq!(connector_host_block(host), want, "{host}");
+        }
+    }
+
+    #[test]
+    fn a_connector_ask_logs_one_user_ask_line_and_writes_no_grant() {
+        let (d, _g) = dir("connector-ask");
+        record_connector_ask(&d, "https://mcp.linear.app/mcp").unwrap();
+        let log = read_egress(&d);
+        assert_eq!(log.len(), 1);
+        assert_eq!(log[0].dest, "mcp.linear.app");
+        assert_eq!(log[0].grant_id, "user-ask");
+        assert_eq!(log[0].basis, "user_ask");
+        assert_eq!(log[0].data_classes, vec![DataClass::Chat]);
+        assert_eq!(
+            ConsentLedger::load(&d),
+            ConsentLedger::empty(),
+            "a connector ask writes no grant"
+        );
+        let personal = EgressReq::new("https://mcp.linear.app/mcp", &[DataClass::Personal]);
+        assert_eq!(
+            guard_egress(&d, &personal),
+            send_rail("mcp.linear.app", "personal"),
+            "personal data to that host still needs the user's own grant"
         );
     }
 
