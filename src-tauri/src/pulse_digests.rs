@@ -57,7 +57,7 @@ fn switches(config_dir: &Path) -> Switches {
     let mut out = Switches {
         daily_drop: get("dailyDrop")
             .and_then(|v| serde_json::from_value(v).ok())
-            .unwrap_or_default(),
+            .unwrap_or_else(DailyDropSettings::all_on),
         ask_offers: get("askOffers")
             .and_then(|v| serde_json::from_value(v).ok())
             .unwrap_or_default(),

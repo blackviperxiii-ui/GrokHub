@@ -159,6 +159,7 @@ pub mod proactive;
 pub mod project_hooks;
 pub mod projects;
 pub mod pulse;
+pub mod pulse_auto;
 pub mod pulse_digests;
 pub mod pulse_feed;
 pub mod pulse_live;

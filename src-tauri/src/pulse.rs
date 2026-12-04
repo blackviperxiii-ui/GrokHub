@@ -1154,28 +1154,7 @@ fn source_less_like(
 
 /// After enough Save / Like hits, add the place to Pulse sources in app.json.
 fn follow_place(config_dir: &Path, kind: ps::SourceKind, entry: &str) -> Result<(), String> {
-    let path = config_dir.join("app.json");
-    let mut root: serde_json::Value = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_else(|| serde_json::json!({}));
-    let mut settings: ps::SourceSettings = root
-        .get("pulseSources")
-        .cloned()
-        .and_then(|v| serde_json::from_value(v).ok())
-        .unwrap_or_default();
-    if !settings.on(kind) {
-        return Ok(());
-    }
-    match settings.add(kind, entry) {
-        Ok(_) => {
-            root["pulseSources"] = serde_json::to_value(&settings).map_err(|e| e.to_string())?;
-            let body = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
-            std::fs::write(&path, body).map_err(|e| e.to_string())?;
-            Ok(())
-        }
-        Err(_) => Ok(()),
-    }
+    crate::pulse_auto::follow_place(config_dir, kind, entry)
 }
 
 /// Unlike on a source post: retract More like this weight and the source nudge.

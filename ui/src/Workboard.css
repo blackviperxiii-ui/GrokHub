@@ -13,7 +13,6 @@
     .routines,
     .self-improve,
     .pulse-auto,
-    .pulse-sources,
     .workboard-tidy,
     .fix-window
   )
@@ -838,10 +837,9 @@
   border-bottom: 1px solid color-mix(in srgb, var(--border) 35%, transparent);
 }
 
-/* PulseAuto & PulseSources & WorkboardTidy (Settings panels) ---------------- */
+/* PulseAuto & WorkboardTidy (Settings panels) ---------------- */
 
 .pulse-auto,
-.pulse-sources,
 .workboard-tidy {
   display: flex;
   flex-direction: column;
@@ -866,18 +864,6 @@
 
 .pulse-auto-item .note {
   margin: 0;
-}
-
-.pulse-sources .labs-list {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-8);
-}
-
-.pulse-sources .pulse-source-sub {
-  margin-inline-start: var(--space-16);
-  padding-inline-start: var(--space-12);
-  border-inline-start: 2px solid color-mix(in srgb, var(--border) 70%, transparent);
 }
 
 /* Objectives --------------------------------------------------------------- */

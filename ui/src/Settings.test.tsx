@@ -52,7 +52,6 @@ vi.mock("./Personality", () => ({ Personality: () => <p>Personality panel</p> })
 vi.mock("./Playbooks", () => ({ Playbooks: () => <p>Playbooks panel</p> }));
 vi.mock("./Workflows", () => ({ Workflows: () => <p>Workflows panel</p> }));
 vi.mock("./Interests", () => ({ Interests: () => <p>Interests panel</p> }));
-vi.mock("./PulseSources", () => ({ PulseSources: () => <p>Pulse sources panel</p> }));
 vi.mock("./PulseAuto", () => ({ PulseAuto: () => <p>Pulse fixes panel</p> }));
 vi.mock("./PcHealth", () => ({ PcHealth: () => <p>PC health panel</p> }));
 vi.mock("./PcHelpers", () => ({ PcHelpers: () => <p>PC helpers panel</p> }));
