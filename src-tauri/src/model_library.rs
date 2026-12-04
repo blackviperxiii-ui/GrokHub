@@ -265,8 +265,9 @@ const FIT_CHECK_EVERY_MS: u64 = 60 * 60 * 1000;
 pub fn install_offer(config_dir: &Path, kind: TaskKind, now_ms: u64) -> Option<(String, String)> {
     let here = |m: &LocalModel| on_disk(config_dir, m);
     offer_with(config_dir, kind, now_ms, here, || {
-        let p = crate::local_ai::read_machine(config_dir).profile();
-        lib::rows(&p, &BenchCache::load(config_dir), here)
+        let m = crate::local_ai::read_machine(config_dir);
+        let bench = BenchCache::load_for(config_dir, &crate::local_ai::bench_machine_key(&m));
+        lib::rows(&m.profile(), &bench, here)
     })
 }
 
@@ -446,10 +447,10 @@ fn in_use_file(config_dir: &Path) -> Option<String> {
 
 /// The page: reads this PC, so call it off the main thread.
 pub fn view(config_dir: &Path) -> LibraryView {
-    let p = crate::local_ai::read_machine(config_dir).profile();
-    let rows = lib::rows(&p, &BenchCache::load(config_dir), |m| {
-        on_disk(config_dir, m)
-    });
+    let machine = crate::local_ai::read_machine(config_dir);
+    let bench = BenchCache::load_for(config_dir, &crate::local_ai::bench_machine_key(&machine));
+    let p = machine.profile();
+    let rows = lib::rows(&p, &bench, |m| on_disk(config_dir, m));
     let loaded = in_use_file(config_dir);
     let (status, queued) = match state().lock() {
         Ok(s) => (status_of(&s), s.queue.iter().map(|m| m.id).collect()),
