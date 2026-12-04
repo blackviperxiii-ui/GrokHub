@@ -1,0 +1,1 @@
+- Docs: the reference and compass pages now match the shipped app (Cabin defaults, first run, composer, Pulse tabs, local model catalog), and the README first-launch and check steps match it too.

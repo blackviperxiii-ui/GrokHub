@@ -1,4 +1,5 @@
-import { Activity, Component, lazy, Suspense, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { Activity, lazy, Suspense, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { PageBoundary } from "./features/page-boundary/PageBoundary";
 import {
   CORE_ONLY,
   getCapabilities,
@@ -128,29 +129,6 @@ const UpdatesDrivers = lazy(VIEW_LOADERS.updates);
 
 /** How often the window tells the scheduler its clock. */
 const CLOCK_SHARE_MS = 5 * 60 * 1000;
-
-class PageBoundary extends Component<{ shown?: boolean; children: ReactNode }, { error: Error | null }> {
-  state: { error: Error | null } = { error: null };
-
-  static getDerivedStateFromError(error: Error): { error: Error } {
-    return { error };
-  }
-
-  render() {
-    if (this.state.error) {
-      if (this.props.shown === false) return null;
-      return (
-        <div role="alert" className="card">
-          <p>This page hit a snag: {this.state.error.message || "Unexpected error"}</p>
-          <button type="button" className="quiet" onClick={() => this.setState({ error: null })}>
-            Try again
-          </button>
-        </div>
-      );
-    }
-    return this.props.children;
-  }
-}
 
 /** A page that stays mounted once it has opened. Hidden, it keeps its state
  * (a half-typed form stays) and its effects stop; they run again when it
@@ -797,68 +775,72 @@ export function App() {
         // listeners would stop and a reply landing meanwhile would be lost.
         return (
           <div key="chat" hidden={!shown}>
-            <Chat
-              onOpenSettings={() => setView("settings")}
-              onSignIn={() => run({ kind: "settings", section: "account" })}
-              onOpenView={openView}
-              onOpenSection={(section) =>
-                // `/plugins` lands on the Marketplace, where plugins moved from Labs.
-                section === "labs" && openView("marketplace") ? undefined : run({ kind: "settings", section })
-              }
-              onOpenPalette={() => setPalette("all")}
-              prefill={prefill}
-              open={open}
-              deleted={deleted}
-              clear={clear}
-              onConversation={setChatSession}
-              active={active}
-              remote={Boolean(caps.remote)}
-              grokSignIn={Boolean(caps.grokSignIn)}
-              side={
-                <ChatSide
-                  active={active}
-                  conversationId={chatSession}
-                  pulse={Boolean(caps.pulse)}
-                  remote={Boolean(caps.remote)}
-                  onOpen={openView}
-                />
-              }
-              left={
-                <ChatLeft
-                  active={active}
-                  conversationId={chatSession}
-                  onOpen={openView}
-                  onOpenChat={openSaved}
-                />
-              }
-              snapshot={<ChatSnapshot active={active} onOpen={openView} />}
-              tuned={auto.reply}
-            />
+            <PageBoundary shown={shown}>
+              <Chat
+                onOpenSettings={() => setView("settings")}
+                onSignIn={() => run({ kind: "settings", section: "account" })}
+                onOpenView={openView}
+                onOpenSection={(section) =>
+                  // `/plugins` lands on the Marketplace, where plugins moved from Labs.
+                  section === "labs" && openView("marketplace") ? undefined : run({ kind: "settings", section })
+                }
+                onOpenPalette={() => setPalette("all")}
+                prefill={prefill}
+                open={open}
+                deleted={deleted}
+                clear={clear}
+                onConversation={setChatSession}
+                active={active}
+                remote={Boolean(caps.remote)}
+                grokSignIn={Boolean(caps.grokSignIn)}
+                side={
+                  <ChatSide
+                    active={active}
+                    conversationId={chatSession}
+                    pulse={Boolean(caps.pulse)}
+                    remote={Boolean(caps.remote)}
+                    onOpen={openView}
+                  />
+                }
+                left={
+                  <ChatLeft
+                    active={active}
+                    conversationId={chatSession}
+                    onOpen={openView}
+                    onOpenChat={openSaved}
+                  />
+                }
+                snapshot={<ChatSnapshot active={active} onOpen={openView} />}
+                tuned={auto.reply}
+              />
+            </PageBoundary>
           </div>
         );
       case "automations":
         return (
           <div key="automations" hidden={!shown}>
-            <Automations
-              active={active}
-              onStarted={(id, name) =>
-                setActivity((now) => ({
-                  ...pruneActivity(now, Date.now()),
-                  [`run:${id}`]: routineStarted(id, name, Date.now()),
-                }))
-              }
-              onFinished={(run) => {
-                notifyRun(run);
-                setActivity((now) => {
-                  const key = `run:${run.id}`;
-                  const item = now[key] ?? routineStarted(run.id, run.name, Date.now());
-                  return {
+            <PageBoundary shown={shown}>
+              <Automations
+                active={active}
+                onStarted={(id, name) =>
+                  setActivity((now) => ({
                     ...pruneActivity(now, Date.now()),
-                    [key]: routineFinished(item, run.ok, run.text, Date.now()),
-                  };
-                });
-              }}
-            />
+                    [`run:${id}`]: routineStarted(id, name, Date.now()),
+                  }))
+                }
+                onFinished={(run) => {
+                  notifyRun(run);
+                  setActivity((now) => {
+                    const key = `run:${run.id}`;
+                    const item = now[key] ?? routineStarted(run.id, run.name, Date.now());
+                    return {
+                      ...pruneActivity(now, Date.now()),
+                      [key]: routineFinished(item, run.ok, run.text, Date.now()),
+                    };
+                  });
+                }}
+              />
+            </PageBoundary>
           </div>
         );
       case "home":

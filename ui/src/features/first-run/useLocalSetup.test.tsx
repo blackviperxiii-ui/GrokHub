@@ -179,6 +179,48 @@ describe("useLocalSetup", () => {
     );
   });
 
+  it("Continue while the stopped attempt is still settling starts the setup again", async () => {
+    const { result } = start();
+    await waitFor(() => expect(result.current.size).toBe("4.7 GB"));
+    let release: (v: LocalAiView) => void = () => {};
+    api.getLocalAi.mockImplementationOnce(
+      () => new Promise<LocalAiView>((resolve) => (release = resolve)),
+    );
+    act(() => result.current.begin());
+    await waitFor(() => expect(api.getLocalAi).toHaveBeenCalledTimes(2));
+    act(() => result.current.stop());
+    expect(result.current.phase).toEqual({ kind: "stopped" });
+    act(() => result.current.resume());
+    expect(loadSaved()).toBe("pending");
+    expect(result.current.phase).toEqual({ kind: "working", pct: null });
+    expect(api.startLocalEngineDownload).not.toHaveBeenCalled();
+    await act(async () => release(view("missing")));
+    await waitFor(() =>
+      expect(api.startLocalEngineDownload).toHaveBeenCalledTimes(1),
+    );
+    expect(result.current.phase).toEqual({ kind: "working", pct: null });
+    expect(loadSaved()).toBe("pending");
+  });
+
+  it("Not now forgets a pending setup so the next launch does not restart it", async () => {
+    api.getLocalAi.mockResolvedValue(view("ready"));
+    api.downloadModels.mockResolvedValue(
+      library("download", {
+        errors: {
+          "gemma-e4b": { step: "free space", message: "m", detail: "d" },
+        },
+      }),
+    );
+    const { result } = start();
+    act(() => result.current.begin());
+    await waitFor(() => expect(result.current.phase.kind).toBe("trouble"));
+    expect(localStorage.getItem(STORAGE_KEY)).toBe("pending");
+    act(() => result.current.dismiss());
+    expect(result.current.phase).toEqual({ kind: "idle" });
+    expect(localStorage.getItem(STORAGE_KEY)).toBeNull();
+    expect(loadSaved()).toBeNull();
+  });
+
   it("names a full disk plainly and does not retry it", async () => {
     api.getLocalAi.mockResolvedValue(view("ready"));
     api.downloadModels.mockResolvedValue(

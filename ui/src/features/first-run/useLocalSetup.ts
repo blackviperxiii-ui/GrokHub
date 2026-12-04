@@ -16,6 +16,7 @@ import {
 } from "../../api";
 import {
   GAVE_UP,
+  clearSaved,
   RETRY_DELAYS_MS,
   engineShare,
   loadSaved,
@@ -85,6 +86,7 @@ export function useLocalSetup({
   const library = useRef<LibraryStatus | null>(null);
   const running = useRef(false);
   const stopRequested = useRef(false);
+  const resumeQueued = useRef(false);
   const retries = useRef(0);
   const retryTimer = useRef<number | undefined>(undefined);
   const again = useRef<() => void>(() => {});
@@ -191,7 +193,14 @@ export function useLocalSetup({
   }, [halted]);
 
   const run = useCallback(async () => {
-    if (running.current) return;
+    if (running.current) {
+      // Continue after Stop, while the stopped attempt is still settling.
+      if (stopRequested.current) {
+        resumeQueued.current = true;
+        setPhase({ kind: "working", pct: null });
+      }
+      return;
+    }
     running.current = true;
     stopRequested.current = false;
     window.clearTimeout(retryTimer.current);
@@ -205,6 +214,12 @@ export function useLocalSetup({
           : { trouble: "download" };
     } finally {
       running.current = false;
+    }
+    if (resumeQueued.current) {
+      resumeQueued.current = false;
+      retries.current = 0;
+      again.current();
+      return;
     }
     if (outcome === "stopped") {
       halt();
@@ -256,6 +271,7 @@ export function useLocalSetup({
 
   const stop = useCallback(() => {
     stopRequested.current = true;
+    resumeQueued.current = false;
     window.clearTimeout(retryTimer.current);
     save("stopped");
     setPhase({ kind: "stopped" });
@@ -269,7 +285,11 @@ export function useLocalSetup({
     void run();
   }, [run]);
 
-  const dismiss = useCallback(() => setPhase({ kind: "idle" }), []);
+  const dismiss = useCallback(() => {
+    window.clearTimeout(retryTimer.current);
+    clearSaved();
+    setPhase({ kind: "idle" });
+  }, []);
 
   return { phase, size, begin, stop, resume, dismiss };
 }

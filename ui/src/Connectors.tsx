@@ -220,9 +220,9 @@ export function Connectors({ remote = false }: { remote?: boolean }) {
               {wantsSignIn && <div className="card-status">{SIGN_IN_NOTE}</div>}
               {row.keyHint !== null && <div className="card-status">{TOKEN_NOTE}</div>}
               {row.error && <div className="card-health">{row.error}</div>}
-              {!remote && row.toolRows.length > 0 && (
+              {!remote && (row.toolRows?.length ?? 0) > 0 && (
                 <ul className="connector-tools" aria-label={`${row.name} tools`}>
-                  {row.toolRows.map((tool) => (
+                  {row.toolRows?.map((tool) => (
                     <li key={tool.name}>
                       <label className="switch">
                         <span>{tool.name}</span>

@@ -68,6 +68,7 @@ import { WorkboardTidy } from "./WorkboardTidy";
 import { LOGO_MARK_URL, PRODUCT_NAME, TAGLINE } from "./brand";
 import { PageShell } from "./LayoutPrimitives";
 import { StatusLine, useNote } from "./ui";
+import { PageBoundary } from "./features/page-boundary/PageBoundary";
 
 export const DESKTOP_NOTE =
   `${PRODUCT_NAME} can see your screen, click and type. A step it can't undo is refused; sending, paying and passwords stay on their rails. Nothing waits for your OK.`;
@@ -311,67 +312,69 @@ export function Settings({
             <h1>{SECTION_LABELS[section]}</h1>
           </header>
           <section className="settings" aria-label={SECTION_LABELS[section]}>
-            {section === "general" && general()}
-            {section === "account" && account()}
-            <StatusLine note={note} className="note" />
-            {section === "defaults" && <Defaults settings={loaded} onSaved={setSettings} />}
-            {section === "behavior" && (
-              <Behavior
-                tray={caps.tray}
-                onCloseToTray={(closeToTray) => setSettings({ ...loaded, closeToTray })}
-                dock={
-                  inShell()
-                    ? { on: loaded.dockPanels, onToggle: (on) => void flip(() => setDockPanels(on)) }
-                    : null
-                }
-              />
-            )}
-            {section === "behavior" && <ScreenshotExplain />}
-            {section === "behavior" && caps.pulse && (
-              <GameCompanionSetting
-                notifications={Boolean(loaded.notifications && caps.notifications)}
-              />
-            )}
-            {section === "behavior" && <GameWatch />}
-            {section === "behavior" && <LivingWall />}
-            {section === "behavior" && <MemoryRetention />}
-            {section === "behavior" && <ChatArchive />}
-            {section === "behavior" && <WorkboardTidy />}
-            {section === "appearance" && (
-              <Appearance
-                theme={loaded.theme}
-                textSize={Boolean(caps.autoSetup)}
-                onSaved={(theme) => setSettings({ ...loaded, theme })}
-              />
-            )}
-            {section === "personality" && <Personality />}
-            {section === "playbooks" && (
-              <>
-                <Playbooks />
-                <Workflows />
-              </>
-            )}
-            {section === "permissions" && <Permissions />}
-            {section === "privacy" && <Privacy />}
-            {section === "privacy" && <Learned />}
-            {section === "background" && <Background />}
-            {section === "autoSetup" && caps.autoSetup && <AutoSetupPage />}
-            {section === "pcHelpers" && caps.autoSetup && <PcHelpers />}
-            {section === "code" && caps.code && <CodeSettings />}
-            {section === "pulse" && caps.pulse && <Interests />}
-            {section === "pulse" && caps.pulse && <SteamPulseSources />}
-            {section === "pulse" && caps.pulse && caps.localAi && <LocalModelsSource />}
-            {section === "pulse" && caps.pulse && <KnowMe />}
-            {section === "pulse" && caps.pulse && <PulseAuto />}
-            {section === "pulse" && caps.pulse && <PcHealth />}
-            {section === "localAi" && caps.localAi && (
-              <LocalAi focus={modelFocus && goToN !== undefined ? { id: modelFocus, n: goToN } : undefined} />
-            )}
-            {section === "aiModels" && caps.localAi && <AiModels />}
-            {section === "webAccess" && caps.webAccess && <WebAccess />}
-            {section === "labs" && caps.plugins && <Labs />}
-            {section === "errorReports" && <ErrorReports />}
-            {section === "about" && <About version={loaded.version} />}
+            <PageBoundary key={section}>
+              {section === "general" && general()}
+              {section === "account" && account()}
+              <StatusLine note={note} className="note" />
+              {section === "defaults" && <Defaults settings={loaded} onSaved={setSettings} />}
+              {section === "behavior" && (
+                <Behavior
+                  tray={caps.tray}
+                  onCloseToTray={(closeToTray) => setSettings({ ...loaded, closeToTray })}
+                  dock={
+                    inShell()
+                      ? { on: loaded.dockPanels, onToggle: (on) => void flip(() => setDockPanels(on)) }
+                      : null
+                  }
+                />
+              )}
+              {section === "behavior" && <ScreenshotExplain />}
+              {section === "behavior" && caps.pulse && (
+                <GameCompanionSetting
+                  notifications={Boolean(loaded.notifications && caps.notifications)}
+                />
+              )}
+              {section === "behavior" && <GameWatch />}
+              {section === "behavior" && <LivingWall />}
+              {section === "behavior" && <MemoryRetention />}
+              {section === "behavior" && <ChatArchive />}
+              {section === "behavior" && <WorkboardTidy />}
+              {section === "appearance" && (
+                <Appearance
+                  theme={loaded.theme}
+                  textSize={Boolean(caps.autoSetup)}
+                  onSaved={(theme) => setSettings({ ...loaded, theme })}
+                />
+              )}
+              {section === "personality" && <Personality />}
+              {section === "playbooks" && (
+                <>
+                  <Playbooks />
+                  <Workflows />
+                </>
+              )}
+              {section === "permissions" && <Permissions />}
+              {section === "privacy" && <Privacy />}
+              {section === "privacy" && <Learned />}
+              {section === "background" && <Background />}
+              {section === "autoSetup" && caps.autoSetup && <AutoSetupPage />}
+              {section === "pcHelpers" && caps.autoSetup && <PcHelpers />}
+              {section === "code" && caps.code && <CodeSettings />}
+              {section === "pulse" && caps.pulse && <Interests />}
+              {section === "pulse" && caps.pulse && <SteamPulseSources />}
+              {section === "pulse" && caps.pulse && caps.localAi && <LocalModelsSource />}
+              {section === "pulse" && caps.pulse && <KnowMe />}
+              {section === "pulse" && caps.pulse && <PulseAuto />}
+              {section === "pulse" && caps.pulse && <PcHealth />}
+              {section === "localAi" && caps.localAi && (
+                <LocalAi focus={modelFocus && goToN !== undefined ? { id: modelFocus, n: goToN } : undefined} />
+              )}
+              {section === "aiModels" && caps.localAi && <AiModels />}
+              {section === "webAccess" && caps.webAccess && <WebAccess />}
+              {section === "labs" && caps.plugins && <Labs />}
+              {section === "errorReports" && <ErrorReports />}
+              {section === "about" && <About version={loaded.version} />}
+            </PageBoundary>
           </section>
         </div>
         <aside className="settings-side">

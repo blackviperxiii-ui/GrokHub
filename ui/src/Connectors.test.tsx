@@ -91,6 +91,14 @@ describe("Connectors", () => {
     expect(within(tools).getByRole("switch", { name: "box create on" })).not.toBeChecked();
   });
 
+  it("lists a server whose payload has no tool rows", async () => {
+    api.listConnectors.mockResolvedValue([row({ toolRows: undefined } as unknown as Partial<ConnectorRow>)]);
+    render(<Connectors />);
+    const box = await screen.findByRole("listitem", { name: "box" });
+    expect(box).toHaveTextContent("node fake-mcp.mjs");
+    expect(within(box).queryByRole("list", { name: "box tools" })).toBeNull();
+  });
+
   it("turns one tool off for chat", async () => {
     api.listConnectors.mockResolvedValue([
       row({

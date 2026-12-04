@@ -150,7 +150,7 @@ export function rowMeta(row: MemoryRow): string {
   if (row.paused) bits.push("Paused, not used");
   else if (row.proposed) bits.push("A guess, not used");
   bits.push(row.source);
-  const day = row.updated.slice(0, 10);
+  const day = (row.updated ?? "").slice(0, 10);
   if (day) bits.push(day);
   return bits.join(" · ");
 }

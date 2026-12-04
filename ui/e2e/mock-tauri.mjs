@@ -538,6 +538,7 @@ const EMPTY_MODEL_LIBRARY = {
   everything: null,
   status: { job: null, queued: 0, message: null, errors: {}, running: false },
   retired: [],
+  notices: [],
 };
 
 const LIBRARY_GAMES = {
@@ -735,6 +736,9 @@ export function initScript(theme = "ops-dark") {
         case "save_personality":
         case "delete_personality":
           return fix.personality;
+        case "get_feed_prompt":
+        case "save_feed_prompt":
+          return { text: "" };
         case "get_playbooks":
         case "reset_playbook":
         case "delete_playbook":
@@ -992,7 +996,6 @@ export function initScript(theme = "ops-dark") {
         case "list_web_hosts":
         case "list_labs":
         case "list_interests":
-        case "list_pulse_sources":
         case "list_steam_sources":
         case "list_devices":
         case "list_library":

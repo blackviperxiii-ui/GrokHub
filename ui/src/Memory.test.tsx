@@ -1,7 +1,7 @@
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { MemoryFiles, MemoryHit, MemoryNotes, ReflectResult } from "./api";
+import type { MemoryFiles, MemoryHit, MemoryNotes, MemoryRow, ReflectResult } from "./api";
 
 const api = vi.hoisted(() => ({
   getMemory: vi.fn<() => Promise<MemoryNotes>>(),
@@ -69,7 +69,7 @@ vi.mock("./MemoryMap", () => ({
   ),
 }));
 
-import { Memory } from "./Memory";
+import { Memory, rowMeta } from "./Memory";
 
 function memFiles(over: Partial<MemoryFiles> = {}): MemoryFiles {
   return {
@@ -173,6 +173,11 @@ describe("Memory", () => {
   beforeEach(() => {
     for (const fn of Object.values(api)) fn.mockReset();
     api.getMemoryFiles.mockResolvedValue(memFiles());
+  });
+
+  it("rowMeta leaves the date out when a row has none", () => {
+    expect(rowMeta({ ...DOG, updated: undefined } as unknown as MemoryRow)).toBe("you wrote it");
+    expect(rowMeta(DOG as MemoryRow)).toBe("you wrote it · 2026-11-01");
   });
 
   it("shows SOUL USER MEMORY tabs with Reflect and Restore", async () => {

@@ -407,10 +407,10 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
           )}
         </div>
       )}
-      {view.notices.length > 0 && (
+      {(view.notices?.length ?? 0) > 0 && (
         <section className="local-library-notices" aria-label="Recent model changes">
           <ul>
-            {view.notices.map((line) => (
+            {view.notices?.map((line) => (
               <li key={line} className="note">
                 {line}
               </li>

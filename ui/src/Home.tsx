@@ -29,7 +29,7 @@ import { PcSheet } from "./PcSheet";
 import { openExternal } from "./external";
 import { PageShell } from "./LayoutPrimitives";
 import { NyxCard } from "./NyxCard";
-import { artUrl } from "./nyx";
+import { useArtUrl } from "./nyx";
 import type { View } from "./Palette";
 import type { Section } from "./sections";
 import { NO_STEPS, Weeks, XpBar } from "./xp";
@@ -297,6 +297,31 @@ function Go({ label, onClick, children }: { label: string; onClick: () => void; 
   );
 }
 
+function PersonalityTile({
+  tile,
+  remote,
+  onOpen,
+}: {
+  tile: Extract<HomeTile, { kind: "personality" }>;
+  remote: boolean;
+  onOpen: () => void;
+}) {
+  const url = useArtUrl(tile.picture);
+  const inner = (
+    <>
+      {url && <NyxCard className="home-nyx" url={url} path={tile.picture} draggable={false} />}
+      <span className="home-strong">{tile.name || "Default voice"}</span>
+    </>
+  );
+  return remote ? (
+    <div className="home-stack">{inner}</div>
+  ) : (
+    <Go label="Open Personality settings" onClick={onOpen}>
+      {inner}
+    </Go>
+  );
+}
+
 function body(
   tile: HomeTile,
   slot: HomeSlot,
@@ -407,22 +432,8 @@ function body(
         </div>
       );
     }
-    case "personality": {
-      const url = tile.picture ? artUrl(tile.picture) : null;
-      const inner = (
-        <>
-          {url && <NyxCard className="home-nyx" url={url} path={tile.picture} draggable={false} />}
-          <span className="home-strong">{tile.name || "Default voice"}</span>
-        </>
-      );
-      return remote ? (
-        <div className="home-stack">{inner}</div>
-      ) : (
-        <Go label="Open Personality settings" onClick={() => go.onSettings("personality")}>
-          {inner}
-        </Go>
-      );
-    }
+    case "personality":
+      return <PersonalityTile tile={tile} remote={remote} onOpen={() => go.onSettings("personality")} />;
     case "upNext":
       return (
         <Go label="Open Library" onClick={() => go.onOpen("library")}>

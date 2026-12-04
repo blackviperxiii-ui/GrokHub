@@ -71,8 +71,8 @@ describe("NyxDesk", () => {
     const figure = () => container.querySelector(".nyx-desk-figure")?.outerHTML ?? "";
     await waitFor(() => expect(figure()).toContain("nyx-hanging-out"));
     act(() => heard?.(state({ outfit: "working", outfitFile: "brand/nyx-working.jpg" })));
+    await waitFor(() => expect(figure()).not.toContain("nyx-hanging-out"));
     expect(figure()).toContain("nyx-working");
-    expect(figure()).not.toContain("nyx-hanging-out");
   });
 
   it("glows with the chat's voice and stills with reduce motion, live", async () => {
@@ -176,8 +176,8 @@ describe("NyxDesk", () => {
   it("drags her once a left press on her moves, and a press alone closes her menu", async () => {
     const { container } = render(<NyxDesk />);
     await screen.findByLabelText("Nyx");
-    const figure = container.querySelector(".nyx-desk-figure");
-    if (!figure) throw new Error("no figure");
+    await waitFor(() => expect(container.querySelector(".nyx-desk-figure")).not.toBeNull());
+    const figure = container.querySelector(".nyx-desk-figure")!;
     await userEvent.pointer({ keys: "[MouseRight]", target: figure });
     const menu = await screen.findByRole("menu");
     // A left press on the menu neither drags nor closes it.

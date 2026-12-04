@@ -81,7 +81,7 @@ function Instructions({ onClose, onSaved }: { onClose: () => void; onSaved: () =
   // Runs each time Pulse shows; text typed here and not saved stays.
   useEffect(() => {
     getFeedPrompt().then(
-      (p) => setText((now) => now ?? p.text),
+      (p) => setText((now) => now ?? p?.text ?? ""),
       (err) => setError(String(err)),
     );
   }, []);
