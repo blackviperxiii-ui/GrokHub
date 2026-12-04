@@ -1884,7 +1884,12 @@ mod tests {
             shell.starts_with("Run a command on the user's own PC: install or uninstall apps"),
             "{shell}"
         );
-        assert!(shell.contains("Not for repository or code work"), "{shell}");
+        assert!(
+            shell.contains(
+                "changing one (commit, push, reset and other git writes) is a Code session's job"
+            ),
+            "{shell}"
+        );
 
         let stop = || false;
         let ctx = crate::tools::ToolCtx {
@@ -1898,7 +1903,7 @@ mod tests {
         let refused = crate::tools::dispatch_for_job(
             &ctx,
             "run_terminal_command",
-            r#"{"command":"git status"}"#,
+            r#"{"command":"git push"}"#,
             None,
         );
         assert!(refused.failed);
@@ -1909,7 +1914,9 @@ mod tests {
             "{}",
             refused.text
         );
-        assert!(refused.text.contains("`git` is coding or repository work"));
+        assert!(refused
+            .text
+            .contains("`git push` would change a git repository"));
 
         let ran = crate::tools::dispatch_for_job(
             &ctx,
