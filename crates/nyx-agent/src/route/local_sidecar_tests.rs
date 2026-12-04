@@ -709,6 +709,7 @@ fn gpu_launch() -> LaunchArgs {
         ctx: 8192,
         kv: autoconfig::KvType::Q8,
         threads: 4,
+        cpu_threads: 4,
         threads_batch: None,
         flash_attn: true,
         mlock: false,
@@ -726,7 +727,8 @@ fn gpu_launch() -> LaunchArgs {
 #[test]
 fn gaming_runs_the_model_on_the_cpu_with_half_the_threads() {
     let g = autoconfig::gaming_launch(&LaunchArgs {
-        threads: 16,
+        threads: 4,
+        cpu_threads: 16,
         threads_batch: Some(16),
         ..gpu_launch()
     });
@@ -1358,6 +1360,7 @@ fn llama_command_passes_api_key_only_in_child_environment() {
         ctx: 4096,
         kv: autoconfig::KvType::Q8,
         threads: 2,
+        cpu_threads: 2,
         threads_batch: None,
         flash_attn: false,
         mlock: false,
@@ -1423,6 +1426,7 @@ fn s4_ac4_rocm_table_emits_token_embd_cpu_override_and_windows_env() {
         ctx: 16_384,
         kv: autoconfig::KvType::Q8,
         threads: 8,
+        cpu_threads: 8,
         threads_batch: None,
         flash_attn: true,
         mlock: true,

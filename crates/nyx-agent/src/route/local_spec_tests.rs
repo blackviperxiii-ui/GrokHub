@@ -620,6 +620,7 @@ fn every_launch_flag_is_live_in(help: &str) {
         ctx: 16_384,
         kv: KvType::Q8,
         threads: 8,
+        cpu_threads: 8,
         threads_batch: Some(16),
         flash_attn: true,
         mlock: true,
