@@ -856,6 +856,7 @@ pub const TRUSTED_UPLOADERS: &[&str] = &[
     "llmfan46",
     "TrevorJS",
     "ggml-org",
+    "IsValorum",
 ];
 
 /// Validate that every new row (`kind == Big`, `added_after >= 8`, or in a
@@ -1144,7 +1145,7 @@ mod tests {
     #[test]
     fn the_catalog_stays_inside_25_uncensored_chat_models() {
         let all = local_models();
-        assert_eq!(all.len(), 49, "catalog parsed");
+        assert_eq!(all.len(), 56, "catalog parsed");
         let chat: Vec<_> = standard_models().map(|m| m.id).collect();
         assert_eq!(
             chat.len(),
@@ -1154,9 +1155,13 @@ mod tests {
         // Every model that writes replies is uncensored (abliterated, or
         // Heretic's refusal-direction removal); a speech or image model only
         // reads or draws, so it has no refusals to remove.
+        // The one exception is the publisher's own Qwen4 draft heads, offered
+        // beside the unrestricted community build (see `qwen4_rows_*`).
+        const OFFICIAL_STOCK: &[&str] = &["qwen4-35b-a3b-mtp"];
         for m in all
             .iter()
             .filter(|m| matches!(m.kind, ModelKind::Chat | ModelKind::Drafter))
+            .filter(|m| !OFFICIAL_STOCK.contains(&m.id))
         {
             let a = m
                 .abliterated
@@ -1204,11 +1209,17 @@ mod tests {
             .iter()
             .filter(|m| m.kind == ModelKind::VisionProjector)
             .collect();
-        assert_eq!(projectors.len(), 5);
+        assert_eq!(projectors.len(), 7);
         for v in &projectors {
             let t = model_by_id(v.pairs_with.unwrap()).unwrap();
             assert_eq!(t.projector, Some(v.id), "{}", v.id);
-            assert_eq!(v.remote_name(), "mmproj-model-bf16.gguf", "{}", v.id);
+            // Qwen4's repos ship the projector as `mmproj-Qwen4-35B-A3B-Q8_0.gguf`.
+            let remote = if v.id.starts_with("qwen4-35b-a3b-") {
+                "mmproj-Qwen4-35B-A3B-Q8_0.gguf"
+            } else {
+                "mmproj-model-bf16.gguf"
+            };
+            assert_eq!(v.remote_name(), remote, "{}", v.id);
             // Every folder scan skips a file led by `mmproj`.
             assert!(v.file.starts_with("mmproj-"), "{}", v.file);
         }
@@ -1595,12 +1606,12 @@ bytes = 9
     #[test]
     fn big_rows_stay_outside_the_standard_26_model_cap() {
         let (v_base, catalog) = parse_catalog(CATALOG_TOML).expect("bundled catalog loads");
-        assert_eq!(v_base, 11);
+        assert_eq!(v_base, 12);
         assert!(
             standard_models_in(&catalog).count() <= STANDARD_MODEL_CAP,
             "standard chat models stay within the 26-model cap"
         );
-        assert_eq!(big_models_in(&catalog).count(), 2);
+        assert_eq!(big_models_in(&catalog).count(), 5);
         for m in big_models_in(&catalog) {
             assert_eq!(m.kind, ModelKind::Big);
             assert!(m.is_chat());
@@ -1618,7 +1629,7 @@ bytes = 9
             standard_models_in(&combined).count() <= STANDARD_MODEL_CAP,
             "standard chat models stay within the 26-model cap"
         );
-        assert_eq!(big_models_in(&combined).count(), 4);
+        assert_eq!(big_models_in(&combined).count(), 7);
     }
 
     #[test]
@@ -1786,7 +1797,7 @@ place = "disk"
 
         // AC-2: both Big rows stay outside STANDARD_MODEL_CAP (26) and pass TRUSTED_UPLOADERS.
         assert_eq!(standard_models().count(), STANDARD_MODEL_CAP);
-        assert_eq!(big_models().count(), 2);
+        assert_eq!(big_models().count(), 5);
         for big in big_models() {
             assert!(big.optional, "{} must stay optional", big.id);
             let owner = big.repo.split('/').next().unwrap_or("");
@@ -1816,6 +1827,111 @@ place = "disk"
         assert_eq!(
             gpt.license_url,
             Some("https://www.apache.org/licenses/LICENSE-2.0")
+        );
+    }
+
+    #[test]
+    fn qwen4_rows_pin_official_and_unrestricted_builds() {
+        let q4 = model_by_id("qwen4-35b-a3b-q4_k_m").expect("official Q4_K_M row");
+        let q8 = model_by_id("qwen4-35b-a3b-q8_0").expect("official Q8_0 row");
+        let un = model_by_id("qwen4-35b-a3b-miniplus-abliterated").expect("unrestricted row");
+        for m in [q4, q8, un] {
+            assert_eq!(m.kind, ModelKind::Big, "{}", m.id);
+            assert_eq!(m.min_llama_build, Some(12_969), "{}", m.id);
+            assert!(m.optional, "{} is offered, never picked for the user", m.id);
+            assert_eq!(m.license, "Apache-2.0", "{}", m.id);
+            assert!(m.shards.iter().all(|s| s.place == ShardPlace::Mem));
+            assert!(m.shards.iter().all(|s| s.sha256.len() == 64));
+        }
+        // The lowest acceptable quant leads; the step-up needs more room.
+        assert_eq!((q4.quant, q8.quant), ("Q4_K_M", "Q8_0"));
+        assert_eq!((q4.run_mb, q8.run_mb), (23_552, 39_680));
+        assert_eq!(q4.min_budget.unified, Some(24_576));
+        assert_eq!(q8.min_budget.unified, Some(40_960));
+        assert_eq!(total_download_mb(q4), 31_374);
+        assert_eq!(total_download_mb(q8), 46_734);
+        assert_eq!(total_download_mb(un), 25_496);
+        assert!(model_by_id("qwen4-35b-a3b-q2_k").is_none(), "Q2_K is not acceptable");
+        // Official builds are the publisher's own weights; the community
+        // build says so and is the only uncensored one.
+        assert_eq!((q4.uploader, q8.uploader), (Some("ggml-org"), Some("ggml-org")));
+        assert!(!q4.uncensored() && !q8.uncensored());
+        assert!(!file_is_uncensored(q4.shards[0].file));
+        assert_eq!(un.uploader, Some("IsValorum"));
+        assert!(un.uncensored());
+        assert!(file_is_uncensored(un.shards[0].file));
+        assert!(un.badges.contains(&"community"));
+        assert!(!q4.badges.contains(&"community"));
+        assert_eq!(
+            q4.shards[1].sha256,
+            "5adee87dac6970b651dae0221d822f8ffbe99f3dbd49b9f654c750ae091a0634"
+        );
+        assert_eq!(
+            un.shards[0].sha256,
+            "d1a0765317ef646c04ec6610346028574c6649511d4535c9b1d19305f817cab8"
+        );
+    }
+
+    #[test]
+    fn qwen4_drafters_and_projectors_pair_one_to_one_with_distinct_local_files() {
+        for (chat, mtp, mmproj) in [
+            ("qwen4-35b-a3b-q4_k_m", "qwen4-35b-a3b-mtp", "qwen4-35b-a3b-mmproj"),
+            (
+                "qwen4-35b-a3b-miniplus-abliterated",
+                "qwen4-35b-a3b-miniplus-mtp",
+                "qwen4-35b-a3b-miniplus-mmproj",
+            ),
+        ] {
+            let m = model_by_id(chat).unwrap();
+            assert_eq!((m.drafter, m.projector), (Some(mtp), Some(mmproj)));
+            let d = model_by_id(mtp).unwrap();
+            let v = model_by_id(mmproj).unwrap();
+            assert_eq!((d.kind, d.pairs_with), (ModelKind::Drafter, Some(chat)));
+            assert_eq!((v.kind, v.pairs_with), (ModelKind::VisionProjector, Some(chat)));
+            assert_eq!(d.remote_name(), "mtp-Qwen4-35B-A3B-Q4_0.gguf");
+            assert_eq!(v.remote_name(), "mmproj-Qwen4-35B-A3B-Q8_0.gguf");
+            assert_ne!(v.file, v.remote_name());
+            assert_eq!(d.min_llama_build, Some(12_969));
+        }
+        // Both sets share one folder, so no local file name repeats.
+        let files: Vec<&str> = ["qwen4-35b-a3b-mtp", "qwen4-35b-a3b-miniplus-mtp"]
+            .iter()
+            .chain(&["qwen4-35b-a3b-mmproj", "qwen4-35b-a3b-miniplus-mmproj"])
+            .map(|id| model_by_id(id).unwrap().file)
+            .collect();
+        assert_eq!(
+            files,
+            [
+                "mtp-Qwen4-35B-A3B-Q4_0.gguf",
+                "mtp-Qwen4-35B-A3B-miniplus-Q4_0.gguf",
+                "mmproj-Qwen4-35B-A3B-official-Q8_0.gguf",
+                "mmproj-Qwen4-35B-A3B-miniplus-Q8_0.gguf"
+            ]
+        );
+        // The Q8_0 step-up has no paired heads or projector yet.
+        let q8 = model_by_id("qwen4-35b-a3b-q8_0").unwrap();
+        assert_eq!((q8.drafter, q8.projector), (None, None));
+        assert_eq!(
+            model_by_id("qwen4-35b-a3b-mmproj").unwrap().sha256,
+            "a9a7a9f782a7865bf7df063814d0c7914d4c726979c397f9bcad7bd8a79cc491"
+        );
+        assert_eq!(
+            model_by_id("qwen4-35b-a3b-mtp").unwrap().sha256,
+            "8dd9648352fd1f95c83998acac8850aa993dc24ced00209708212c1aa08a35a1"
+        );
+    }
+
+    #[test]
+    fn qwen4_rows_download_from_their_pinned_revision() {
+        assert_eq!(
+            crate::model_download::download_url(model_by_id("qwen4-35b-a3b-mtp").unwrap()),
+            "https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/06c1bf24df22f0045948928730f4ac8169a81f30/mtp-Qwen4-35B-A3B-Q4_0.gguf"
+        );
+        assert_eq!(
+            crate::model_download::download_url(
+                model_by_id("qwen4-35b-a3b-miniplus-mmproj").unwrap()
+            ),
+            "https://huggingface.co/IsValorum/Qwen4-35B-A3B-VAL-APEX-MiniPlus-V3-Abliterated-GGUF/resolve/3a2f7bdf89ee1bac6d346e378c4fe89d31467ffe/mmproj-Qwen4-35B-A3B-Q8_0.gguf"
         );
     }
 }

@@ -20,7 +20,7 @@ const B11602_HELP: &str = "\
 const B12017_HELP: &str =
     include_str!("../../../nyx-core/tests/fixtures/llama_server_help_b12017.txt");
 
-/// The whole `llama-server --help` of the pinned llama.cpp b12963.
+/// The whole `llama-server --help` of llama.cpp b12963; the pinned b12977 prints the same text.
 const B12963_HELP: &str =
     include_str!("../../../nyx-core/tests/fixtures/llama_server_help_b12963.txt");
 

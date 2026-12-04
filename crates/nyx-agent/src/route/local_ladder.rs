@@ -644,4 +644,55 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    const QWEN4: &str = "qwen4-35b-a3b-q4_k_m";
+    const QWEN4_UNRESTRICTED: &str = "qwen4-35b-a3b-miniplus-abliterated";
+
+    fn install(models: &Path, id: &str) {
+        let m = nyx_core::local_setup::model_by_id(id).unwrap();
+        std::fs::write(nyx_core::model_download::final_path(models, m), b"gguf").unwrap();
+    }
+
+    fn listed_ids() -> Vec<String> {
+        let _on = local::ForceOn::with(Some(Arc::new(FakeRt)));
+        let listing = local::LocalSource.fetch().expect("LocalSource fetch");
+        listing.models.iter().map(|m| m.id.clone()).collect()
+    }
+
+    #[test]
+    fn qwen4_joins_the_ladder_once_downloaded_and_the_unrestricted_build_only_when_opted_in() {
+        let dir = crate::harness::test_dir("ladder-qwen4");
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        let models = dir.join("models");
+        std::fs::create_dir_all(&models).unwrap();
+        for id in [CHAT_LIGHT, CHAT_STANDARD] {
+            install(&models, id);
+        }
+
+        let ids = listed_ids();
+        assert!(!ids.iter().any(|i| i.starts_with("qwen4-")), "{ids:?}");
+
+        install(&models, QWEN4);
+        let ids = listed_ids();
+        assert!(ids.iter().any(|i| i == QWEN4), "{ids:?}");
+        assert!(!ids.iter().any(|i| i == QWEN4_UNRESTRICTED), "{ids:?}");
+
+        let cands = [CHAT_LIGHT, CHAT_STANDARD, QWEN4];
+        assert_eq!(
+            pick_for_tier(LocalSurface::Chat, LocalTier::Light, &cands),
+            Some(CHAT_LIGHT)
+        );
+        assert_eq!(
+            pick_for_tier(LocalSurface::Chat, LocalTier::Standard, &cands),
+            Some(QWEN4)
+        );
+        assert!(!fits_surface(LocalSurface::Code, QWEN4));
+        assert!(!fits_surface(LocalSurface::Chat, "qwen4-35b-a3b-mtp"));
+        assert!(!fits_surface(LocalSurface::Chat, "qwen4-35b-a3b-mmproj"));
+
+        install(&models, QWEN4_UNRESTRICTED);
+        let ids = listed_ids();
+        assert!(ids.iter().any(|i| i == QWEN4_UNRESTRICTED), "{ids:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

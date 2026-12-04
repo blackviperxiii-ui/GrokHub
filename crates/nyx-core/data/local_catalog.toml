@@ -28,7 +28,10 @@
 # QAT abliterated GGUFs (Q4_K quants of Google's QAT q4_0 unquantized weights),
 # each pinned by hash. The ids say abliterated, so a stock Gemma file already on
 # disk never matches a row. The banned-ask check (`adult_guard.rs` and the
-# agent's route screen) runs in front of these like any other model.
+# agent's route screen) runs in front of these like any other model. The one
+# exception is the official Qwen4-35B-A3B set (`qwen4-35b-a3b-q4_k_m`,
+# `-q8_0`, `-mtp`, `-mmproj`): the publisher's own weights, offered beside the
+# unrestricted community build of the same model.
 #
 # `use_case` is the job a row is for, shown in Download models:
 # general-chat, coding, reasoning, vision, image-gen, video-gen, or voice.
@@ -71,7 +74,7 @@
 # tier's reference GPU, where it fits), `gaming_safe` (light and capable
 # enough to run beside a game) and `estimate` (fields nobody has measured;
 # list one in `measured` once it is). CI fails when they are stale.
-version = 11
+version = 12
 
 [[model]]
 id = "gpt-oss-120b-heretic-v2-mxfp4"
@@ -153,6 +156,55 @@ file = "Qwen3.8-Flash-Next-Uncensored-AD-3.86bpw-IQ4_XS-00003-of-00003.gguf"
 sha256 = "9e54ff562ca5165fe202a07d4350579b027fbecec492f2094d4db1bc1fe0f718"
 bytes = 32_000_153_792
 place = "disk"
+
+[[model]]
+id = "qwen4-35b-a3b-q8_0"
+name = "Qwen4-35B-A3B (Q8_0)"
+repo = "ggml-org/Qwen4-35B-A3B-GGUF"
+revision = "06c1bf24df22f0045948928730f4ac8169a81f30"
+uploader = "ggml-org"
+evidence = "none"
+quant = "Q8_0"
+license = "Apache-2.0"
+license_url = "https://www.apache.org/licenses/LICENSE-2.0"
+kind = "big"
+use_case = "reasoning"
+optional = true
+badges = ["tools", "moe", "reasoning"]
+skills = { quality = 84, chat = 82, code = 88, reason = 86, write = 78, long = 88, adult = 35 }
+tier = "T4"
+route = "local:small"
+ctx_default = 16_384
+params_b = 35
+active_b = 3
+ctx_max = 1_048_576
+run_mb = 39_680 # 37.6 GB resident per the publisher + ~320 KV + compute
+mem_mb = 39_680
+disk_mb = 46_734
+fit = true
+needs_avx2 = true
+min_llama_build = 12_969
+min_budget = { gpu = 12_288, unified = 40_960, cpu = 40_960 }
+tok_s = { gpu = 35, unified = 25, cpu = 12 }
+
+[[model.shards]]
+file = "Qwen4-35B-A3B-Q8_0-00001-of-00003.gguf"
+sha256 = "b03df4acf9c15005f646f0fe5800e08f6612d8e91542037c5efec740752afe97"
+bytes = 10_948_032
+place = "mem"
+
+[[model.shards]]
+file = "Qwen4-35B-A3B-Q8_0-00002-of-00003.gguf"
+sha256 = "3c4409015f3c39342f41797094ba5d0789c4001c8cf5ad0162292f9737146ff7"
+bytes = 42_619_392_576
+place = "mem"
+
+[[model.shards]]
+file = "Qwen4-35B-A3B-Q8_0-00003-of-00003.gguf"
+sha256 = "1711040e2f336c3772a028c25efd184327278ee07461ae4f2e913da883f15a8d"
+bytes = 6_373_625_248
+place = "mem"
+
 [[model]]
 id = "nvidia-nemotron3.5-lightning-30b-a3b-heretic-q4_k_m"
 name = "NVIDIA Nemotron 3.5 Lightning 30B-A3B"
@@ -181,6 +233,117 @@ min_budget = { gpu = 8192, unified = 24576, cpu = 24576 }
 tok_s = { gpu = 45, unified = 30, cpu = 22 }
 gaming_safe = false
 estimate = ["params_b", "active_b", "ctx_max"]
+# Qwen4-35B-A3B (Apache-2.0 multimodal MoE: 35B total, 3B active, 1M context).
+# It needs llama.cpp b12969 or newer (`qwen4_moe`), so every row below is
+# hidden ("Needs llama.cpp b12969 or newer") on an older engine; the pinned
+# engine (b12977) runs it.
+# Its 20B-parameter n-gram table is loaded lazily by the engine and stays in
+# shard 2, so every shard is `mem` and `run_mb` counts the resident part only.
+# The official rows are the publisher's own build and are not abliterated; the
+# community row after them is the unrestricted one. All are `optional`: first-run
+# and the lineup never preselect or download them. Once a row is downloaded it
+# joins the Auto pool like any other installed model; downloading the
+# unrestricted row is the only opt-in it needs.
+
+[[model]]
+id = "qwen4-35b-a3b-q4_k_m"
+name = "Qwen4-35B-A3B"
+repo = "ggml-org/Qwen4-35B-A3B-GGUF"
+revision = "06c1bf24df22f0045948928730f4ac8169a81f30"
+uploader = "ggml-org"
+evidence = "none"
+quant = "Q4_K_M"
+license = "Apache-2.0"
+license_url = "https://www.apache.org/licenses/LICENSE-2.0"
+kind = "big"
+use_case = "reasoning"
+optional = true
+drafter = "qwen4-35b-a3b-mtp"
+projector = "qwen4-35b-a3b-mmproj"
+badges = ["tools", "moe", "reasoning"]
+skills = { quality = 82, chat = 80, code = 86, reason = 84, write = 76, long = 88, adult = 35 }
+tier = "T4"
+route = "local:small"
+ctx_default = 16_384
+params_b = 35
+active_b = 3
+ctx_max = 1_048_576
+run_mb = 23_552 # 21.9 GB resident per the publisher + ~320 KV (10 full-attn layers x 2 KV x hd256 at 16K) + compute
+mem_mb = 23_552
+disk_mb = 31_374
+fit = true
+needs_avx2 = true
+min_llama_build = 12_969
+min_budget = { gpu = 8_192, unified = 24_576, cpu = 24_576 }
+tok_s = { gpu = 50, unified = 35, cpu = 18 }
+
+[[model.shards]]
+file = "Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf"
+sha256 = "3541f3a49fa532033534566924d059f408365636fb0bb7e43743e3a1868e972c"
+bytes = 10_948_032
+place = "mem"
+
+[[model.shards]]
+file = "Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf"
+sha256 = "5adee87dac6970b651dae0221d822f8ffbe99f3dbd49b9f654c750ae091a0634"
+bytes = 27_989_660_224
+place = "mem"
+
+[[model.shards]]
+file = "Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf"
+sha256 = "70d8ede707bb6c36bdd91c3d728b76378e61a991177cdcc7b65bee70dde5f5e7"
+bytes = 4_897_230_240
+place = "mem"
+
+[[model]]
+id = "qwen4-35b-a3b-mtp"
+name = "Qwen4-35B-A3B MTP heads"
+repo = "ggml-org/Qwen4-35B-A3B-GGUF"
+revision = "06c1bf24df22f0045948928730f4ac8169a81f30"
+uploader = "ggml-org"
+file = "mtp-Qwen4-35B-A3B-Q4_0.gguf"
+sha256 = "8dd9648352fd1f95c83998acac8850aa993dc24ced00209708212c1aa08a35a1"
+download_mb = 1_020
+quant = "Q4_0"
+license = "Apache-2.0"
+kind = "drafter"
+use_case = "reasoning"
+pairs_with = "qwen4-35b-a3b-q4_k_m"
+badges = []
+tier = "T4"
+route = "local:small"
+ctx_default = 16_384
+run_mb = 1_251
+needs_avx2 = true
+min_llama_build = 12_969
+min_budget = {}
+tok_s = { gpu = 0, unified = 0, cpu = 0 }
+
+[[model]]
+id = "qwen4-35b-a3b-mmproj"
+name = "Qwen4-35B-A3B vision projector"
+repo = "ggml-org/Qwen4-35B-A3B-GGUF"
+revision = "06c1bf24df22f0045948928730f4ac8169a81f30"
+uploader = "ggml-org"
+file = "mmproj-Qwen4-35B-A3B-official-Q8_0.gguf"
+remote_file = "mmproj-Qwen4-35B-A3B-Q8_0.gguf"
+sha256 = "a9a7a9f782a7865bf7df063814d0c7914d4c726979c397f9bcad7bd8a79cc491"
+download_mb = 586
+quant = "Q8_0"
+license = "Apache-2.0"
+kind = "vision-projector"
+use_case = "vision"
+pairs_with = "qwen4-35b-a3b-q4_k_m"
+badges = []
+tier = "T4"
+route = "local:small"
+ctx_default = 16_384
+run_mb = 673
+needs_avx2 = true
+min_llama_build = 12_969
+min_budget = {}
+tok_s = { gpu = 0, unified = 0, cpu = 0 }
+
 [[model]]
 id = "qwen3.6-35b-a3b-heretic-q4_k_m"
 name = "Qwen3.6 35B-A3B"
@@ -361,6 +524,102 @@ tok_s = { gpu = 60, unified = 50, cpu = 6 }
 tok_s_tier = { T4 = 172 }
 gaming_safe = false
 estimate = ["params_b", "active_b", "ctx_max", "tok_s_tier"]
+[[model]]
+id = "qwen4-35b-a3b-miniplus-abliterated"
+name = "Qwen4-35B-A3B unrestricted (community build)"
+repo = "IsValorum/Qwen4-35B-A3B-VAL-APEX-MiniPlus-V3-Abliterated-GGUF"
+revision = "3a2f7bdf89ee1bac6d346e378c4fe89d31467ffe"
+uploader = "IsValorum"
+evidence = "published" # Card reports refusal and KL numbers against the stock model
+quant = "APEX MiniPlus"
+license = "Apache-2.0"
+license_url = "https://www.apache.org/licenses/LICENSE-2.0"
+kind = "big"
+use_case = "reasoning"
+optional = true
+drafter = "qwen4-35b-a3b-miniplus-mtp"
+projector = "qwen4-35b-a3b-miniplus-mmproj"
+abliterated = { by = "IsValorum", method = "abliteration" }
+badges = ["tools", "moe", "reasoning", "community"]
+skills = { quality = 78, chat = 76, code = 80, reason = 78, write = 74, long = 84, adult = 80 }
+tier = "T4"
+route = "local:small"
+ctx_default = 16_384
+params_b = 35
+active_b = 3
+ctx_max = 1_048_576
+run_mb = 16_384 # 14509 first shard (the n-gram table in shard 2 is lazy) + ~320 KV + compute
+mem_mb = 16_384
+disk_mb = 24_902
+fit = true
+needs_avx2 = true
+min_llama_build = 12_969
+min_budget = { gpu = 8_192, unified = 18_432, cpu = 18_432 }
+tok_s = { gpu = 50, unified = 35, cpu = 18 }
+
+[[model.shards]]
+file = "Qwen4-35B-A3B-VAL-APEX-MiniPlus-V3-Abliterated-00001-of-00002.gguf"
+sha256 = "d1a0765317ef646c04ec6610346028574c6649511d4535c9b1d19305f817cab8"
+bytes = 15_214_042_336
+place = "mem"
+
+[[model.shards]]
+file = "Qwen4-35B-A3B-VAL-APEX-MiniPlus-V3-Abliterated-00002-of-00002.gguf"
+sha256 = "ba7b81e4ee53e260f81c2d85a48acc4ee0c27c92d7cdd7df4e256eca2598f691"
+bytes = 11_520_258_240
+place = "mem"
+
+[[model]]
+id = "qwen4-35b-a3b-miniplus-mtp"
+name = "Qwen4-35B-A3B unrestricted MTP heads"
+repo = "IsValorum/Qwen4-35B-A3B-VAL-APEX-MiniPlus-V3-Abliterated-GGUF"
+revision = "3a2f7bdf89ee1bac6d346e378c4fe89d31467ffe"
+uploader = "IsValorum"
+file = "mtp-Qwen4-35B-A3B-miniplus-Q4_0.gguf"
+remote_file = "mtp-Qwen4-35B-A3B-Q4_0.gguf"
+sha256 = "db3a5d0bd58151bc320e6796820eb7af000eb69975fd4bc48b4f1bf092d2bf81"
+download_mb = 1_146
+quant = "Q4_0"
+license = "Apache-2.0"
+kind = "drafter"
+use_case = "reasoning"
+pairs_with = "qwen4-35b-a3b-miniplus-abliterated"
+abliterated = { by = "IsValorum", method = "abliteration" }
+badges = []
+tier = "T4"
+route = "local:small"
+ctx_default = 16_384
+run_mb = 1_405
+needs_avx2 = true
+min_llama_build = 12_969
+min_budget = {}
+tok_s = { gpu = 0, unified = 0, cpu = 0 }
+
+[[model]]
+id = "qwen4-35b-a3b-miniplus-mmproj"
+name = "Qwen4-35B-A3B unrestricted vision projector"
+repo = "IsValorum/Qwen4-35B-A3B-VAL-APEX-MiniPlus-V3-Abliterated-GGUF"
+revision = "3a2f7bdf89ee1bac6d346e378c4fe89d31467ffe"
+uploader = "IsValorum"
+file = "mmproj-Qwen4-35B-A3B-miniplus-Q8_0.gguf"
+remote_file = "mmproj-Qwen4-35B-A3B-Q8_0.gguf"
+sha256 = "4deae93a9b73748020afcaebf80363e22b77a9a261b1d84b6c29b1861fc46d88"
+download_mb = 586
+quant = "Q8_0"
+license = "Apache-2.0"
+kind = "vision-projector"
+use_case = "vision"
+pairs_with = "qwen4-35b-a3b-miniplus-abliterated"
+badges = []
+tier = "T4"
+route = "local:small"
+ctx_default = 16_384
+run_mb = 673
+needs_avx2 = true
+min_llama_build = 12_969
+min_budget = {}
+tok_s = { gpu = 0, unified = 0, cpu = 0 }
+
 [[model]]
 id = "mistral-small3.2-24b-heretic-q4_k_m"
 name = "Mistral Small 3.2 24B"
