@@ -266,6 +266,13 @@ pub fn run(op: Op, cx: &Ctx) -> Result<Applied, String> {
                 Some(r) if !cx.code_session && crate::slash::is_code_only_skill(r) => {
                     Err(format!("/{} is only available in Code.", r.name))
                 }
+                Some(r) if cx.code_session && r.source == crate::skills::Source::Chat => {
+                    Err(format!("/{} is only available in Chat.", r.name))
+                }
+                Some(r) if r.removed => Err(format!(
+                    "{} was removed. Restore it in Skills.",
+                    r.name
+                )),
                 Some(r) if r.on => Ok(Applied {
                     effect: Effect::Mode {
                         mode: "chat",
@@ -324,6 +331,13 @@ pub fn run(op: Op, cx: &Ctx) -> Result<Applied, String> {
                 Some(r) if !cx.code_session && crate::slash::is_code_only_skill(r) => {
                     Err(format!("/{} is only available in Code.", r.name))
                 }
+                Some(r) if cx.code_session && r.source == crate::skills::Source::Chat => {
+                    Err(format!("/{} is only available in Chat.", r.name))
+                }
+                Some(r) if r.removed => Err(format!(
+                    "{} was removed. Restore it in Skills.",
+                    r.name
+                )),
                 Some(r) if r.on => {
                     let slash = if r.trigger.trim().starts_with('/') {
                         r.trigger.trim().to_string()
@@ -1046,6 +1060,30 @@ mod tests {
             go(&h, "/not-a-real-skill"),
             Err("Unknown command /not-a-real-skill. Type /help for the list.".into())
         );
+    }
+
+    #[test]
+    fn chat_skills_run_in_chat_are_refused_in_code_and_a_removed_one_says_so() {
+        let h = home("slash-chat-skill");
+        match go(&h, "/summarize the meeting notes") {
+            Ok(Effect::Mode { mode, text }) => {
+                assert_eq!(mode, "chat");
+                let body = text.expect("skill prompt");
+                assert!(body.contains("the meeting notes"), "{body}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            go_code(&h, "/summarize"),
+            Err("/summarize is only available in Chat.".to_string())
+        );
+        crate::skills::remove_chat(&h.config, &h.ws, None, "summarize").expect("remove");
+        assert_eq!(
+            go(&h, "/summarize"),
+            Err("summarize was removed. Restore it in Skills.".to_string())
+        );
+        crate::skills::restore_chat(&h.config, &h.ws, None, "summarize").expect("restore");
+        assert!(go(&h, "/summarize").is_ok());
     }
 
     #[test]

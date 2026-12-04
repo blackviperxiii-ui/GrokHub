@@ -40,6 +40,9 @@ pub enum SkillSource {
     /// `{GROKHUB_CONFIG}/skills` — same store as self-manage `skill_list`.
     Cabin,
     Plugin,
+    /// Preloaded Chat skill (`assets/chat-skills/`), Chat sessions only. Overridden
+    /// by any same-name project, user, cabin, or plugin skill.
+    Chat,
     /// Shipped with the app (`assets/skills/`). Overridden by any same-name
     /// project, user, cabin, or plugin skill.
     Builtin,
@@ -52,6 +55,7 @@ impl SkillSource {
             Self::User => "user",
             Self::Cabin => "cabin",
             Self::Plugin => "plugin",
+            Self::Chat => "chat",
             Self::Builtin => "builtin",
         }
     }
@@ -318,6 +322,32 @@ pub fn builtin_names() -> Vec<&'static str> {
     BUILTIN_SKILL_BODIES.iter().map(|(n, _)| *n).collect()
 }
 
+/// `(name, description)` of a preloaded Chat skill's text.
+#[cfg(test)]
+pub(crate) fn parse_chat_skill(folder: &str, text: &str) -> Option<(String, String)> {
+    parse_skill(text, Some(folder)).map(|p| (p.name, p.description))
+}
+
+fn chat_skills() -> Vec<Skill> {
+    let mut out = Vec::with_capacity(crate::chat_skills::CHAT_SKILLS.len());
+    for (folder, text) in crate::chat_skills::CHAT_SKILLS {
+        let Some(parsed) = parse_skill(text, Some(folder)) else {
+            continue;
+        };
+        let dir = PathBuf::from(format!("chat:{folder}"));
+        out.push(Skill {
+            weight: SkillWeight::Light,
+            name: parsed.name,
+            description: parsed.description,
+            allowed_tools: parsed.allowed_tools,
+            source: SkillSource::Chat,
+            path: dir.join("SKILL.md"),
+            dir,
+        });
+    }
+    out
+}
+
 /// Built-in vstack skills that perform multi-file exploration, board/card
 /// work, or Notion Command Center work and require the heavy-skill gate
 /// (upstream `assets/skills/` remains unmodified so
@@ -572,20 +602,41 @@ pub fn set_skill_off_in(skills_dir: &Path, name: &str, off: bool) -> std::io::Re
 /// Scan a non-builtin skill's `SKILL.md`, record its SHA-256 and verdict in
 /// `skills_dir/.skill-lock.json`, and return the quarantine reason if flagged.
 pub fn skill_quarantine_in(skills_dir: &Path, skill: &Skill) -> Option<String> {
-    if skill.source == SkillSource::Builtin {
+    if matches!(skill.source, SkillSource::Builtin | SkillSource::Chat) {
         return None;
     }
     let text = fs::read_to_string(&skill.path).ok()?;
     grokhub_core::verify_and_record_skill(skills_dir, &skill.name, &text).summary()
 }
 
+/// The skills a Code session or background job can load. Preloaded Chat
+/// skills are never in this list.
 pub fn discover(workspace: &Path, home: Option<&Path>, plugin_dirs: &[PathBuf]) -> Vec<Skill> {
+    discover_for(workspace, home, plugin_dirs, false)
+}
+
+/// The skills a normal Chat session can load: [`discover`] plus the preloaded
+/// Chat skills the user has not removed.
+pub fn discover_chat(workspace: &Path, home: Option<&Path>, plugin_dirs: &[PathBuf]) -> Vec<Skill> {
+    discover_for(workspace, home, plugin_dirs, true)
+}
+
+fn discover_for(
+    workspace: &Path,
+    home: Option<&Path>,
+    plugin_dirs: &[PathBuf],
+    chat: bool,
+) -> Vec<Skill> {
     let mut skills = discover_all(workspace, home, plugin_dirs);
     // A skill switched off on the Skills tab never loads. Checked past the
     // cache so a switch takes hold on the next turn. Built-ins can't be off.
     let skills_dir = cabin_skills_dir();
     let off = skills_off_in(&skills_dir);
+    let removed = crate::chat_skills::removed_in(&skills_dir);
     skills.retain(|s| {
+        if s.source == SkillSource::Chat {
+            return chat && !removed.contains(&normalize_name(&s.name));
+        }
         if s.source == SkillSource::Builtin {
             return true;
         }
@@ -669,6 +720,13 @@ fn discover_uncached(workspace: &Path, home: Option<&Path>, plugin_dirs: &[PathB
         let rank = 20_000u32.saturating_add(u32::try_from(i).unwrap_or(u32::MAX));
         push_skill_root(&mut found, dir, SkillSource::Plugin, rank);
     }
+    for skill in chat_skills() {
+        found.push(Found {
+            rank: 25_000,
+            path: skill.path.display().to_string(),
+            skill,
+        });
+    }
     // Built-ins last: a same-name project/user/cabin/plugin skill wins.
     for skill in builtin_skills() {
         found.push(Found {
@@ -721,6 +779,19 @@ pub fn reminder(skills: &[Skill]) -> String {
     out
 }
 
+/// The Chat prompt's list of preloaded Chat skills the user still has.
+pub fn chat_reminder() -> String {
+    crate::chat_skills::reminder(&cabin_skills_dir())
+}
+
+pub const CODE_CHAT_SKILL_REFUSED: &str = crate::chat_skills::CHAT_SKILL_REFUSED;
+
+fn removed_chat_skill_err(name: &str) -> ToolOutput {
+    ToolOutput::err(format!(
+        "skill `{name}` was removed. Restore it from the Skills page."
+    ))
+}
+
 pub const CHAT_CODING_SKILL_REFUSED: &str =
     "coding and vstack skills are only available in Code sessions";
 
@@ -770,7 +841,7 @@ pub fn tool_run_for_session(workspace: &Path, session: Option<&str>, args: &Valu
     let want = normalize_name(&name);
     let home = grokhub_core::user_home();
     let plugin_dirs = crate::plugins::skill_dirs(workspace);
-    let skills = discover(workspace, home.as_deref(), &plugin_dirs);
+    let skills = discover_chat(workspace, home.as_deref(), &plugin_dirs);
     let Some(skill) = skills.into_iter().find(|skill| {
         skill.name == want || skill.name == name || normalize_name(&skill.name) == want
     }) else {
@@ -778,6 +849,9 @@ pub fn tool_run_for_session(workspace: &Path, session: Option<&str>, args: &Valu
         if let Some(flagged) = all.into_iter().find(|skill| {
             skill.name == want || skill.name == name || normalize_name(&skill.name) == want
         }) {
+            if flagged.source == SkillSource::Chat {
+                return removed_chat_skill_err(&name);
+            }
             if is_coding_skill_source(flagged.source) {
                 return ToolOutput::err(format!("skill `{name}`: {CHAT_CODING_SKILL_REFUSED}"));
             }
@@ -820,6 +894,9 @@ pub fn tool_run(workspace: &Path, args: &Value) -> ToolOutput {
         if let Some(flagged) = all.into_iter().find(|skill| {
             skill.name == want || skill.name == name || normalize_name(&skill.name) == want
         }) {
+            if flagged.source == SkillSource::Chat {
+                return ToolOutput::err(format!("skill `{name}`: {CODE_CHAT_SKILL_REFUSED}"));
+            }
             if let Some(reason) = skill_quarantine_in(&cabin_skills_dir(), &flagged) {
                 return ToolOutput::err(format!("skill `{name}` is quarantined ({reason})"));
             }
@@ -837,7 +914,26 @@ pub fn tool_run(workspace: &Path, args: &Value) -> ToolOutput {
     render(&skill, rel.as_deref())
 }
 
+fn render_chat(skill: &Skill, rel: Option<&str>) -> ToolOutput {
+    let Some(text) = crate::chat_skills::body(&skill.name) else {
+        return ToolOutput::err(format!("unknown chat skill `{}`", skill.name));
+    };
+    let body = clip_chars(&skill_body(text), BODY_CAP);
+    if rel.is_some_and(|r| r.strip_prefix("./").unwrap_or(r) != "SKILL.md") {
+        return ToolOutput::err("path is not available");
+    }
+    ToolOutput::ok(format!(
+        "<skill name=\"{}\" source=\"chat\" path=\"{}\">\n{}\n</skill>\nFiles:\n- SKILL.md\n",
+        skill.name,
+        skill.path.display(),
+        body
+    ))
+}
+
 fn render(skill: &Skill, rel: Option<&str>) -> ToolOutput {
+    if skill.source == SkillSource::Chat {
+        return render_chat(skill, rel);
+    }
     let synced_disk = skill.source == SkillSource::Builtin && regular_file(&skill.path);
     let body = if skill.source == SkillSource::Builtin {
         if synced_disk {
@@ -2121,6 +2217,135 @@ mod tests {
 
         crate::code_guard::set_chat_only(chat_session, false);
         crate::code_guard::set_chat_only(code_session, false);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    const WAVE_ONE: [&str; 8] = [
+        "write-and-edit",
+        "summarize",
+        "cited-research",
+        "explain-clearly",
+        "day-and-week-planner",
+        "brainstorm",
+        "recipe-and-meals",
+        "game-master",
+    ];
+
+    fn names_of(skills: &[Skill], source: SkillSource) -> Vec<String> {
+        let mut names: Vec<String> = skills
+            .iter()
+            .filter(|s| s.source == source)
+            .map(|s| s.name.clone())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn chat_skills_load_in_chat_only_and_never_in_code() {
+        let root = scratch("chat-skills-split");
+        let repo = root.join("repo");
+        let cfg = root.join("cfg");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::create_dir_all(&cfg).unwrap();
+        let _guard = crate::perm::ConfigGuard::set(&cfg);
+        invalidate_discover_cache();
+
+        let mut want: Vec<String> = WAVE_ONE.iter().map(|s| s.to_string()).collect();
+        want.sort();
+        let chat = discover_chat(&repo, None, &[]);
+        assert_eq!(names_of(&chat, SkillSource::Chat), want);
+        let code = discover(&repo, None, &[]);
+        assert_eq!(names_of(&code, SkillSource::Chat), Vec::<String>::new());
+        assert!(!reminder(&code).contains("write-and-edit"));
+
+        let chat_session = "conv-chat-skills-chat";
+        let code_session = "conv-chat-skills-code";
+        crate::code_guard::set_chat_only(chat_session, true);
+        crate::code_guard::set_chat_only(code_session, false);
+
+        let ok = tool_run_for_session(
+            &repo,
+            Some(chat_session),
+            &serde_json::json!({ "name": "summarize" }),
+        );
+        assert!(!ok.failed, "{}", ok.text);
+        assert!(ok.text.contains("source=\"chat\""), "{}", ok.text);
+        assert!(ok.text.contains("TL;DR"), "{}", ok.text);
+
+        let denied = tool_run_for_session(
+            &repo,
+            Some(code_session),
+            &serde_json::json!({ "name": "summarize" }),
+        );
+        assert!(denied.failed);
+        assert_eq!(
+            denied.text,
+            "skill `summarize`: chat skills are only available in Chat"
+        );
+        let denied = tool_run(&repo, &serde_json::json!({ "name": "game-master" }));
+        assert_eq!(
+            denied.text,
+            "skill `game-master`: chat skills are only available in Chat"
+        );
+
+        let vstack = tool_run_for_session(
+            &repo,
+            Some(chat_session),
+            &serde_json::json!({ "name": "tdd" }),
+        );
+        assert_eq!(vstack.text, format!("skill `tdd`: {CHAT_CODING_SKILL_REFUSED}"));
+
+        crate::code_guard::set_chat_only(chat_session, false);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn removed_chat_skill_stays_removed_and_restores_one_at_a_time() {
+        let root = scratch("chat-skills-removed");
+        let repo = root.join("repo");
+        let cfg = root.join("cfg");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::create_dir_all(&cfg).unwrap();
+        let _guard = crate::perm::ConfigGuard::set(&cfg);
+        invalidate_discover_cache();
+        let chat_session = "conv-chat-skills-removed";
+        crate::code_guard::set_chat_only(chat_session, true);
+
+        crate::chat_skills::set_removed_in(&cfg.join("skills"), "brainstorm", true).unwrap();
+        // A fresh discovery, as after an app update or a new default-pack install.
+        invalidate_discover_cache();
+        let names = names_of(&discover_chat(&repo, None, &[]), SkillSource::Chat);
+        assert_eq!(names.len(), 7);
+        assert!(!names.contains(&"brainstorm".to_string()));
+
+        let gone = tool_run_for_session(
+            &repo,
+            Some(chat_session),
+            &serde_json::json!({ "name": "brainstorm" }),
+        );
+        assert!(gone.failed);
+        assert_eq!(
+            gone.text,
+            "skill `brainstorm` was removed. Restore it from the Skills page."
+        );
+        let kept = tool_run_for_session(
+            &repo,
+            Some(chat_session),
+            &serde_json::json!({ "name": "summarize" }),
+        );
+        assert!(!kept.failed, "{}", kept.text);
+
+        crate::chat_skills::set_removed_in(&cfg.join("skills"), "brainstorm", false).unwrap();
+        let back = tool_run_for_session(
+            &repo,
+            Some(chat_session),
+            &serde_json::json!({ "name": "brainstorm" }),
+        );
+        assert!(!back.failed, "{}", back.text);
+        assert_eq!(names_of(&discover_chat(&repo, None, &[]), SkillSource::Chat).len(), 8);
+
+        crate::code_guard::set_chat_only(chat_session, false);
         let _ = fs::remove_dir_all(&root);
     }
 }

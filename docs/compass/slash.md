@@ -32,3 +32,4 @@
 - `/rewind step` / `/rewind step <n>` (`Slash::RewindStep`) lists or restores `file_checkpoint` steps for the thread's grok_session; bare `/rewind` stays N/A on native.
 ## See also
 - [amr](amr.md), [grokhub-agent](grokhub-agent.md). Desktop `src-tauri/src/slash.rs` runs /imagine, /journal, /learn, /mcps, /plugins, /resume. `/learn` reflects; `/learn chat|url|folder|.pdf` drafts a skill via `learn_skill` (scanner + Confirm). /download starts a catalog model or opens Local AI.
+- Preloaded Chat skills (`Source::Chat` rows in `src-tauri/src/skills.rs`) are slash hits in Chat only: the skill-hit builder in `slash.rs` skips them in a Code session, and `slash_ops.rs` answers a Chat skill typed in Code with "only available in Chat" and a removed one with "was removed. Restore it in Skills."

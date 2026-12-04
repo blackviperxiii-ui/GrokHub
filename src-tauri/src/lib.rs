@@ -7097,6 +7097,8 @@ pub fn run() {
             commands::skills::edit_skill,
             commands::skills::archive_skill,
             commands::skills::restore_skill,
+            commands::skills::remove_chat_skill,
+            commands::skills::restore_chat_skill,
             commands::skills::set_skill_pinned,
             commands::skills::set_skill_locked,
             commands::skills::set_skill_curator_enabled,

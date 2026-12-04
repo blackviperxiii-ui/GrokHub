@@ -1,7 +1,9 @@
 //! The Skills page (shell parity with the cabin's Skills page): the skills
 //! chat can use, each with an on/off switch. Cabin skills are
 //! `{config}/skills/*/SKILL.md`; the rest come from the native engine's own
-//! discovery (project, user, plugin, and built-in vstack skills). Built-in
+//! discovery (project, user, plugin, and built-in vstack skills). The
+//! preloaded Chat skills are listed too, each with its own Remove and Restore
+//! and no switch and no pack control. Built-in
 //! skills are listed read-only: they are not edited, deleted, or switched
 //! off from this page, and they have no folder on disk to open.
 //! Creating and editing cabin skills happens here too, through the write
@@ -26,6 +28,7 @@ pub enum Source {
     Project,
     User,
     Plugin,
+    Chat,
     Builtin,
 }
 
@@ -36,6 +39,7 @@ impl Source {
             SkillSource::Project => Self::Project,
             SkillSource::User => Self::User,
             SkillSource::Plugin => Self::Plugin,
+            SkillSource::Chat => Self::Chat,
             SkillSource::Builtin => Self::Builtin,
         }
     }
@@ -53,6 +57,10 @@ pub struct Row {
     pub folder: String,
     /// Off: chat won't load it until it is switched back on.
     pub on: bool,
+    /// A preloaded Chat skill the user removed. Listed so Restore can bring it
+    /// back; chat won't load it.
+    #[serde(default)]
+    pub removed: bool,
     /// Present when the static SKILL.md scanner quarantined this skill.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quarantined: Option<String>,
@@ -164,6 +172,7 @@ fn cabin_row_from_dir(
             on: !archived
                 && quarantined.is_none()
                 && !grokhub_agent::skill_is_off_in(skills_dir, &name),
+            removed: false,
             quarantined,
             category: meta.category,
             tags: meta.tags,
@@ -273,7 +282,9 @@ fn gather(config_dir: &Path, workspace: &Path, home: Option<&Path>) -> Vec<(Row,
             continue;
         }
         let source = Source::of(skill.source);
-        let dir = (source != Source::Builtin).then_some(skill.dir.clone());
+        let dir = (!matches!(source, Source::Builtin | Source::Chat)).then_some(skill.dir.clone());
+        let removed = source == Source::Chat
+            && grokhub_agent::chat_skills::is_removed_in(&skills_dir, &skill.name);
         let quarantined = grokhub_agent::skill_quarantine_in(&skills_dir, &skill);
         let meta = read_capped(&skill.path)
             .map(|raw| grokhub_core::parse_skill_meta(&raw))
@@ -281,8 +292,10 @@ fn gather(config_dir: &Path, workspace: &Path, home: Option<&Path>) -> Vec<(Row,
         out.push((
             Row {
                 on: quarantined.is_none()
-                    && (source == Source::Builtin
+                    && !removed
+                    && (matches!(source, Source::Builtin | Source::Chat)
                         || !grokhub_agent::skill_is_off_in(&skills_dir, &skill.name)),
+                removed,
                 quarantined,
                 category: meta.category,
                 tags: meta.tags,
@@ -338,6 +351,11 @@ pub fn set_on(
     if row.source == Source::Builtin {
         return Err(format!("{name} is built in and stays read-only."));
     }
+    if row.source == Source::Chat {
+        return Err(format!(
+            "{name} is a Chat skill. Remove or restore it from its own row."
+        ));
+    }
     if on {
         if let Some(reason) = &row.quarantined {
             return Err(format!("{name} is quarantined ({reason})."));
@@ -345,6 +363,49 @@ pub fn set_on(
     }
     grokhub_agent::set_skill_off_in(&config_dir.join("skills"), name, !on)
         .map_err(|e| e.to_string())?;
+    Ok(load(config_dir, workspace, home))
+}
+
+/// Remove one preloaded Chat skill, then list again. Only that skill goes: the
+/// rest of the Chat skills stay, and the removal sticks across app updates.
+pub fn remove_chat(
+    config_dir: &Path,
+    workspace: &Path,
+    home: Option<&Path>,
+    name: &str,
+) -> Result<Page, String> {
+    set_chat_removed(config_dir, workspace, home, name, true)
+}
+
+/// Bring one removed Chat skill back, then list again.
+pub fn restore_chat(
+    config_dir: &Path,
+    workspace: &Path,
+    home: Option<&Path>,
+    name: &str,
+) -> Result<Page, String> {
+    set_chat_removed(config_dir, workspace, home, name, false)
+}
+
+fn set_chat_removed(
+    config_dir: &Path,
+    workspace: &Path,
+    home: Option<&Path>,
+    name: &str,
+    removed: bool,
+) -> Result<Page, String> {
+    let page = load(config_dir, workspace, home);
+    let Some(row) = page
+        .rows
+        .iter()
+        .find(|row| row.source == Source::Chat && row.name == name)
+    else {
+        return Err(format!("{name} isn't a Chat skill."));
+    };
+    if row.removed == removed {
+        return Ok(page);
+    }
+    grokhub_agent::chat_skills::set_removed_in(&config_dir.join("skills"), name, removed)?;
     Ok(load(config_dir, workspace, home))
 }
 
@@ -1045,7 +1106,7 @@ mod tests {
         assert!(page
             .rows
             .iter()
-            .filter(|r| r.source != Source::Builtin)
+            .filter(|r| !matches!(r.source, Source::Builtin | Source::Chat))
             .all(|r| r.on));
 
         // The engine also finds the cabin folder; it is listed once.
@@ -1083,6 +1144,68 @@ mod tests {
             "switching a built-in off must not write it to the off list: {off}"
         );
         assert!(set_on(&cfg, &ws, Some(&home), "no-such-skill", false).is_err());
+    }
+
+    fn chat_names(page: &Page, removed: bool) -> Vec<&str> {
+        page.rows
+            .iter()
+            .filter(|r| r.source == Source::Chat && r.removed == removed)
+            .map(|r| r.name.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn chat_skills_list_remove_and_restore_one_at_a_time() {
+        let root = scratch("chat-skills");
+        let (cfg, home, ws) = (root.join("cfg"), root.join("home"), root.join("ws"));
+        let page = load(&cfg, &ws, Some(&home));
+        let mut kept = chat_names(&page, false);
+        kept.sort_unstable();
+        assert_eq!(
+            kept,
+            [
+                "brainstorm",
+                "cited-research",
+                "day-and-week-planner",
+                "explain-clearly",
+                "game-master",
+                "recipe-and-meals",
+                "summarize",
+                "write-and-edit",
+            ]
+        );
+        let row = find(&page, "summarize");
+        assert!(row.on);
+        assert_eq!(row.folder, "");
+        assert_eq!(row.trigger, "Use the summarize skill.");
+
+        let page = remove_chat(&cfg, &ws, Some(&home), "summarize").expect("remove");
+        assert_eq!(chat_names(&page, true), ["summarize"]);
+        assert_eq!(chat_names(&page, false).len(), 7);
+        assert!(!find(&page, "summarize").on);
+
+        // A later load, as after an update or a fresh default-pack install,
+        // still lists it removed.
+        let page = load(&cfg, &ws, Some(&home));
+        assert_eq!(chat_names(&page, true), ["summarize"]);
+        assert_eq!(
+            fs::read_to_string(cfg.join("skills/.chat-removed")).unwrap(),
+            "summarize\n"
+        );
+
+        let page = restore_chat(&cfg, &ws, Some(&home), "summarize").expect("restore");
+        assert_eq!(chat_names(&page, true), Vec::<&str>::new());
+        assert!(find(&page, "summarize").on);
+
+        assert_eq!(
+            remove_chat(&cfg, &ws, Some(&home), "viper-mode").unwrap_err(),
+            "viper-mode isn't a Chat skill."
+        );
+        assert_eq!(
+            set_on(&cfg, &ws, Some(&home), "brainstorm", false).unwrap_err(),
+            "brainstorm is a Chat skill. Remove or restore it from its own row."
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1145,7 +1268,7 @@ mod tests {
         let names: Vec<&str> = page
             .rows
             .iter()
-            .filter(|r| r.source != Source::Builtin)
+            .filter(|r| !matches!(r.source, Source::Builtin | Source::Chat))
             .map(|r| r.name.as_str())
             .collect();
         assert_eq!(names, ["good"]);

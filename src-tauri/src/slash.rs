@@ -700,6 +700,9 @@ fn push_skill_hits(out: &mut Vec<Hit>, needle: &str, cx: HitsCtx<'_>) {
         if !cx.code_session && is_code_only_skill(row) {
             continue;
         }
+        if cx.code_session && row.source == crate::skills::Source::Chat {
+            continue;
+        }
         let cmd = format!("/{}", row.name);
         let lower = cmd.to_ascii_lowercase();
         if !lower.starts_with(needle) {
@@ -2227,6 +2230,43 @@ mod tests {
         std::fs::create_dir_all(&ws).expect("ws");
         let guard = grokhub_agent::perm::ConfigGuard::set(&config);
         (config, ws, guard)
+    }
+
+    #[test]
+    fn chat_skills_are_listed_in_chat_not_code_and_removed_ones_drop_out() {
+        let (config, ws, _guard) = hits_home("chat-skills");
+        let chat_ctx = HitsCtx {
+            config_dir: &config,
+            workspace: &ws,
+            home: None,
+            code_session: false,
+        };
+        let code_ctx = HitsCtx {
+            code_session: true,
+            ..chat_ctx
+        };
+        assert_eq!(
+            cmds(&hits_with("/game", false, Some(chat_ctx))),
+            vec!["/game-master"]
+        );
+        assert_eq!(
+            cmds(&hits_with("/game", false, Some(code_ctx))),
+            Vec::<&str>::new()
+        );
+        assert_eq!(
+            cmds(&hits_with("/summ", false, Some(chat_ctx))),
+            vec!["/summarize"]
+        );
+        crate::skills::remove_chat(&config, &ws, None, "game-master").expect("remove");
+        assert_eq!(
+            cmds(&hits_with("/game", false, Some(chat_ctx))),
+            Vec::<&str>::new()
+        );
+        crate::skills::restore_chat(&config, &ws, None, "game-master").expect("restore");
+        assert_eq!(
+            cmds(&hits_with("/game", false, Some(chat_ctx))),
+            vec!["/game-master"]
+        );
     }
 
     #[test]

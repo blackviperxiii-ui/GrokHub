@@ -10,6 +10,8 @@ import {
   installLibrarySkill,
   installSkillsHub,
   openSkillFolder,
+  removeChatSkill,
+  restoreChatSkill,
   restoreSkill,
   searchSkillsHub,
   setSkillCuratorEnabled,
@@ -43,6 +45,7 @@ export const SKILL_GROUPS: { source: SkillSource; label: string }[] = [
   { source: "project", label: "Project skills" },
   { source: "user", label: "User skills" },
   { source: "plugin", label: "Plugin skills" },
+  { source: "chat", label: "Chat skills" },
   { source: "builtin", label: "Built-in (vstack)" },
 ];
 
@@ -229,6 +232,24 @@ export function Skills({
     }
   }
 
+  async function removeChatRow(row: SkillRow) {
+    try {
+      setRows((await removeChatSkill(row.name)).rows);
+      ok(`Removed ${row.name}. Restore it below anytime.`);
+    } catch (err) {
+      fail(err);
+    }
+  }
+
+  async function restoreChatRow(row: SkillRow) {
+    try {
+      setRows((await restoreChatSkill(row.name)).rows);
+      ok(`Restored ${row.name}.`);
+    } catch (err) {
+      fail(err);
+    }
+  }
+
   async function pinRow(row: SkillRow, pinned: boolean) {
     try {
       setRows((await setSkillPinned(row.name, pinned)).rows);
@@ -370,7 +391,10 @@ export function Skills({
   const curatorOn =
     rows?.some((r) => r.source === "cabin" && r.curatorEnabled) ?? true;
   const archivedShown = shown.filter((r) => r.source === "cabin" && r.archived);
-  const activeShown = shown.filter((r) => !(r.source === "cabin" && r.archived));
+  const removedChatShown = shown.filter((r) => r.source === "chat" && r.removed);
+  const activeShown = shown.filter(
+    (r) => !(r.source === "cabin" && r.archived) && !(r.source === "chat" && r.removed),
+  );
 
   return (
     <PageShell className="skills" aria-label="Skills">
@@ -664,7 +688,10 @@ export function Skills({
                   {!row.on && (
                     <div className="card-status">{SKILL_OFF_NOTE}</div>
                   )}
-                  {!remote && !row.archived && row.source !== "builtin" && (
+                  {!remote &&
+                    !row.archived &&
+                    row.source !== "builtin" &&
+                    row.source !== "chat" && (
                     <Toggle
                       checked={row.on}
                       onChange={(on) => void switchSkill(row, on)}
@@ -695,6 +722,15 @@ export function Skills({
                     {row.on && (
                       <button type="button" onClick={() => onUse(row.trigger)}>
                         Use
+                      </button>
+                    )}
+                    {!remote && row.source === "chat" && (
+                      <button
+                        type="button"
+                        className="quiet"
+                        onClick={() => void removeChatRow(row)}
+                      >
+                        Remove
                       </button>
                     )}
                     {!remote && row.source === "cabin" && (
@@ -776,6 +812,30 @@ export function Skills({
           </div>
         );
       })}
+      {!remote && removedChatShown.length > 0 && (
+        <div className="skill-group" aria-label="Removed Chat skills">
+          <h3>Removed Chat skills</h3>
+          <ul className="rows" aria-label="Removed Chat skills">
+            {removedChatShown.map((row) => (
+              <li
+                key={`removed:${row.name}`}
+                className="card skill"
+                aria-label={row.name}
+              >
+                <div className="card-title">{row.name}</div>
+                {row.description && (
+                  <div className="card-status">{row.description}</div>
+                )}
+                <div className="card-buttons">
+                  <button type="button" onClick={() => void restoreChatRow(row)}>
+                    Restore
+                  </button>
+                </div>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
       {!remote && archivedShown.length > 0 && (
         <div className="skill-group" aria-label="Archived skills">
           <h3>Archived</h3>
