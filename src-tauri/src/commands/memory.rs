@@ -92,14 +92,6 @@ pub(crate) fn approve_memory_row(
 }
 
 #[tauri::command]
-pub(crate) fn reject_memory_row(
-    state: State<'_, ShellState>,
-    id: String,
-) -> Result<memory::Notes, String> {
-    memory::reject_row(&workspace(&state), &id)
-}
-
-#[tauri::command]
 pub(crate) fn set_memory_writes(
     state: State<'_, ShellState>,
     on: bool,

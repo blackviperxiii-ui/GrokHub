@@ -311,7 +311,6 @@ pub const SHELL_SLASH: &[ShellCmd] = &[
     row("/inspect", "Open Connectors: tools and servers", "/inspect"),
     row("/hooks", "Open Connectors", "/hooks"),
     row("/workflow", "Workflows", "/workflow"),
-    row("/worktree", "Worktrees", "/worktree"),
     row("/view-plan", "Show a saved plan", "/view-plan"),
     row(
         "/always-approve",
@@ -798,6 +797,12 @@ pub fn parse(line: &str, remote: bool) -> Result<Action, String> {
             _ => Err("Use /connections changes.".into()),
         };
     }
+    // Not in the list: it only says why it's gone.
+    if word == "/worktree" {
+        return Ok(Action::Effect(Effect::Notice {
+            text: WORKTREE_GONE.into(),
+        }));
+    }
     let Some(cmd) = find(&word) else {
         // Unknown `/<slug>`: skill bundles and loaded skills (hyphenated or
         // single-word). `slash_ops` resolves bundle → skill → Unknown command.
@@ -1017,9 +1022,6 @@ fn extras(word: &str, rest: &str) -> Option<Result<Action, String>> {
         "/inspect" | "/hooks" => open("connectors"),
         "/workflow" => fx(Effect::Notice {
             text: WORKFLOWS_GONE.into(),
-        }),
-        "/worktree" => fx(Effect::Notice {
-            text: WORKTREE_GONE.into(),
         }),
         "/view-plan" => fx(Effect::ViewPlan),
         "/always-approve" | "/auto" => fx(Effect::OpenNote {
@@ -2076,7 +2078,6 @@ mod tests {
             "/inspect",
             "/hooks",
             "/workflow",
-            "/worktree",
             "/view-plan",
             "/always-approve",
             "/auto",
@@ -2092,6 +2093,13 @@ mod tests {
             assert_eq!(hit.disabled, None, "{cmd}");
         }
         assert!(help().contains("/palette — Command palette"));
+        assert!(
+            !help().contains("/worktree"),
+            "it only answers that it's gone"
+        );
+        assert!(hits("/worktree", false)
+            .iter()
+            .all(|h| h.cmd != "/worktree"));
     }
 
     #[test]

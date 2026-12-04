@@ -407,6 +407,8 @@ mod repo {
     use super::*;
     use std::process::Command;
 
+    /// git with no global or system config: a signing key or hook set
+    /// there would make each commit slow or fail.
     fn sh_git(dir: &Path, args: &[&str]) -> String {
         let out = Command::new("git")
             .args([
@@ -415,10 +417,16 @@ mod repo {
                 "-c",
                 "user.email=t@example.invalid",
                 "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "tag.gpgsign=false",
+                "-c",
                 "init.defaultBranch=main",
             ])
             .args(args)
             .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
             .output()
             .unwrap();
         assert!(

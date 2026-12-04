@@ -337,19 +337,6 @@ pub fn approve_row(workspace: &Path, id: &str) -> Result<Notes, String> {
     load(workspace)
 }
 
-/// Drop a proposed line.
-pub fn reject_row(workspace: &Path, id: &str) -> Result<Notes, String> {
-    let store = open_store()?;
-    nyx_core::amr::reject_node(
-        &store,
-        id,
-        nyx_core::amr::UserForget::from_click(),
-        nyx_core::now_ms(),
-    )
-    .map_err(|err| err.to_string())?;
-    load(workspace)
-}
-
 /// Keep a line but stop using it (`paused`), or use it again. A paused line
 /// also leaves a Pulse card an earlier build's nightly dream posted quoting
 /// it.
