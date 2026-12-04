@@ -80,7 +80,7 @@ fn a_build_without_a_flag_never_gets_it() {
     );
 }
 
-/// The pinned engine's own `--help` (b12963), and the build pinned before it.
+/// The pinned engine's own `--help` (b12963, byte for byte the same as the pinned b12977), and the build pinned before it.
 const PINNED_HELP: &str =
     include_str!("../../../nyx-core/tests/fixtures/llama_server_help_b12963.txt");
 const B12017_HELP: &str =

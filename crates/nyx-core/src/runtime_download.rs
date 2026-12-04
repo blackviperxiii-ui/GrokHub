@@ -934,11 +934,11 @@ mod tests {
         let _off = crate::offline::force_for_thread(true);
         assert_eq!(
             manifest_for_key("linux-x86_64").map(|m| m.version),
-            Some("b12963".to_string())
+            Some("b12977".to_string())
         );
         assert_eq!(
             variant_for_key("linux-x86_64", "cuda").map(|(m, _)| m.version),
-            Some("b12963".to_string())
+            Some("b12977".to_string())
         );
         // Downloading it is still refused.
         let m = manifest_for_key("linux-x86_64").unwrap();
@@ -957,20 +957,20 @@ mod tests {
     fn manifest_parses_and_every_url_is_https_and_allowlisted() {
         validate_manifest_urls().expect("manifest");
         let m = manifest_for_key("linux-x86_64").expect("linux asset");
-        assert_eq!(m.version, "b12963");
+        assert_eq!(m.version, "b12977");
         assert!(m.asset.url.starts_with("https://github.com/"));
-        assert_eq!(m.asset.size, 36_503_186);
+        assert_eq!(m.asset.size, 36_505_403);
         // x86_64 gets the Vulkan build (GPU when a driver loads, CPU otherwise).
         assert_eq!(
             m.asset.archive_file_name(),
-            "llama-b12963-bin-ubuntu-vulkan-x64.tar.gz"
+            "llama-b12977-bin-ubuntu-vulkan-x64.tar.gz"
         );
         let w = manifest_for_key("windows-x86_64").expect("windows asset");
         assert_eq!(
             w.asset.archive_file_name(),
-            "llama-b12963-bin-win-vulkan-x64.zip"
+            "llama-b12977-bin-win-vulkan-x64.zip"
         );
-        assert_eq!(w.asset.size, 38_595_205);
+        assert_eq!(w.asset.size, 38_599_391);
         // Arm gets the Vulkan builds too; Macs get Metal (Apple Silicon) or CPU (Intel).
         let names: Vec<String> = [
             "linux-aarch64",
@@ -984,33 +984,33 @@ mod tests {
         assert_eq!(
             names,
             [
-                "llama-b12963-bin-ubuntu-vulkan-arm64.tar.gz",
-                "llama-b12963-bin-win-vulkan-arm64.zip",
-                "llama-b12963-bin-macos-arm64.tar.gz",
-                "llama-b12963-bin-macos-x64.tar.gz",
+                "llama-b12977-bin-ubuntu-vulkan-arm64.tar.gz",
+                "llama-b12977-bin-win-vulkan-arm64.zip",
+                "llama-b12977-bin-macos-arm64.tar.gz",
+                "llama-b12977-bin-macos-x64.tar.gz",
             ]
         );
     }
 
     #[test]
-    fn every_platform_and_variant_is_pinned_to_the_b12963_release_files() {
+    fn every_platform_and_variant_is_pinned_to_the_b12977_release_files() {
         for (key, file) in [
-            ("windows-x86_64", "llama-b12963-bin-win-vulkan-x64.zip"),
-            ("windows-aarch64", "llama-b12963-bin-win-vulkan-arm64.zip"),
-            ("linux-x86_64", "llama-b12963-bin-ubuntu-vulkan-x64.tar.gz"),
+            ("windows-x86_64", "llama-b12977-bin-win-vulkan-x64.zip"),
+            ("windows-aarch64", "llama-b12977-bin-win-vulkan-arm64.zip"),
+            ("linux-x86_64", "llama-b12977-bin-ubuntu-vulkan-x64.tar.gz"),
             (
                 "linux-aarch64",
-                "llama-b12963-bin-ubuntu-vulkan-arm64.tar.gz",
+                "llama-b12977-bin-ubuntu-vulkan-arm64.tar.gz",
             ),
-            ("macos-aarch64", "llama-b12963-bin-macos-arm64.tar.gz"),
-            ("macos-x86_64", "llama-b12963-bin-macos-x64.tar.gz"),
+            ("macos-aarch64", "llama-b12977-bin-macos-arm64.tar.gz"),
+            ("macos-x86_64", "llama-b12977-bin-macos-x64.tar.gz"),
         ] {
             let m = manifest_for_key(key).expect(key);
-            assert_eq!(m.version, "b12963", "{key}");
+            assert_eq!(m.version, "b12977", "{key}");
             assert_eq!(m.asset.archive_file_name(), file, "{key}");
             assert_eq!(
                 m.asset.url,
-                format!("https://github.com/ggml-org/llama.cpp/releases/download/b12963/{file}")
+                format!("https://github.com/ggml-org/llama.cpp/releases/download/b12977/{file}")
             );
         }
         for (key, backend, files) in [
@@ -1018,7 +1018,7 @@ mod tests {
                 "windows-x86_64",
                 "cuda",
                 vec![
-                    "llama-b12963-bin-win-cuda-12.4-x64.zip",
+                    "llama-b12977-bin-win-cuda-12.4-x64.zip",
                     "cudart-llama-bin-win-cuda-12.4-x64.zip",
                 ],
             ),
@@ -1026,18 +1026,18 @@ mod tests {
                 "linux-x86_64",
                 "cuda",
                 vec![
-                    "llama-b12963-bin-ubuntu-cuda-12.8-x64.tar.gz",
-                    "cudart-llama-b12963-bin-ubuntu-cuda-12.8-x64.tar.gz",
+                    "llama-b12977-bin-ubuntu-cuda-12.8-x64.tar.gz",
+                    "cudart-llama-b12977-bin-ubuntu-cuda-12.8-x64.tar.gz",
                 ],
             ),
             (
                 "windows-x86_64",
                 "rocm",
-                vec!["llama-b12963-bin-win-rocm-10.0-x64.zip"],
+                vec!["llama-b12977-bin-win-rocm-10.0-x64.zip"],
             ),
         ] {
             let (m, _) = variant_for_key(key, backend).expect(backend);
-            assert_eq!(m.version, "b12963", "{key} {backend}");
+            assert_eq!(m.version, "b12977", "{key} {backend}");
             let names: Vec<String> = m.assets().map(|a| a.archive_file_name()).collect();
             assert_eq!(names, files, "{key} {backend}");
         }
@@ -1051,9 +1051,9 @@ mod tests {
             Err("This llama.cpp build is b11995; the app needs b11996 or newer for safe model loading.".to_string())
         );
         assert_eq!(engine_ok("b11996"), Ok(()));
-        assert_eq!(engine_ok("b12963"), Ok(()));
+        assert_eq!(engine_ok("b12977"), Ok(()));
         assert_eq!(
-            engine_ok(&manifest_for_host().map_or("b12963".into(), |m| m.version)),
+            engine_ok(&manifest_for_host().map_or("b12977".into(), |m| m.version)),
             Ok(())
         );
         // What `llama-server --version` prints, old and new layouts.
@@ -1087,7 +1087,7 @@ mod tests {
         mark("b11602");
         assert!(!engine_installed(&dir));
         assert_eq!(find_engine(&dir).filter(|p| p.starts_with(&dir)), None);
-        mark("b12963");
+        mark("b12977");
         assert!(engine_installed(&dir));
         assert!(find_engine(&dir).is_some());
         let _ = fs::remove_dir_all(dir);

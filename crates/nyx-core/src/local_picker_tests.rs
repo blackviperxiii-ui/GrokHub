@@ -474,7 +474,7 @@ fn the_catalog_is_huihui_ai_abliterated_gemma_4_all_pinned() {
             m.id
         );
         assert!(m.download_mb > 0 && m.run_mb > m.download_mb, "{}", m.id);
-        assert!(m.min_llama_build.is_none_or(|b| b <= 12_963), "{}", m.id);
+        assert!(m.min_llama_build.is_none_or(|b| b <= 12_977), "{}", m.id);
     }
     // The defaults the picker chooses from stay the five Gemma 4 builds.
     let models: Vec<&LocalModel> = all.into_iter().filter(|m| !m.optional).collect();
@@ -550,7 +550,7 @@ fn the_catalog_is_huihui_ai_abliterated_gemma_4_all_pinned() {
     // The pinned engine is new enough for every row, and its x86 builds carry
     // the AVX-only CPU variants.
     let pinned = crate::runtime_download::manifest_for_key("linux-x86_64").expect("pinned");
-    assert_eq!(build_number(&pinned.version), Some(12_963));
+    assert_eq!(build_number(&pinned.version), Some(12_977));
 }
 
 #[test]
@@ -893,4 +893,108 @@ fn load_for_reads_only_this_machines_file_entries() {
     );
     assert_eq!(BenchCache::load_for(&dir, "c:0:8192:ssd").get("m"), None);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+const QWEN4_ROWS: [&str; 3] = [
+    "qwen4-35b-a3b-q4_k_m",
+    "qwen4-35b-a3b-q8_0",
+    "qwen4-35b-a3b-miniplus-abliterated",
+];
+
+fn qwen4(p: &Profile) -> Vec<(&'static str, Bucket, bool)> {
+    score(p, local_models(), &BenchCache::new())
+        .into_iter()
+        .filter(|x| QWEN4_ROWS.contains(&x.model.id))
+        .map(|x| (x.model.id, x.bucket, x.preselected))
+        .collect()
+}
+
+fn qwen4_ready(p: Profile) -> Profile {
+    Profile {
+        llama_build: Some(12_969),
+        ..p
+    }
+}
+
+#[test]
+fn qwen4_rows_are_hidden_until_the_engine_has_qwen4_moe() {
+    let p = Profile {
+        llama_build: Some(12_963),
+        ..gpu(&[24_576], 65_536)
+    };
+    for x in score(&p, local_models(), &BenchCache::new())
+        .into_iter()
+        .filter(|x| x.model.id.starts_with("qwen4-35b-a3b-"))
+    {
+        assert_eq!(x.bucket, H, "{}", x.model.id);
+        assert!(
+            x.reason
+                .starts_with("Needs llama.cpp b12969 or newer; this engine is b12963."),
+            "{}: {}",
+            x.model.id,
+            x.reason
+        );
+    }
+}
+
+#[test]
+fn qwen4_rows_follow_the_hardware_once_the_engine_is_new_enough() {
+    // 16 GB of RAM and no GPU: the 22 GB resident set does not fit.
+    for (id, bucket, _) in qwen4(&qwen4_ready(cpu_only(16_384))) {
+        assert_eq!(bucket, H, "{id}");
+    }
+    // 32 GB of RAM: the Q4_K_M and the unrestricted build fit, the Q8_0 does not.
+    let got = qwen4(&qwen4_ready(cpu_only(32_768)));
+    assert_eq!(
+        got.iter().map(|(id, b, _)| (*id, *b)).collect::<Vec<_>>(),
+        vec![
+            ("qwen4-35b-a3b-q8_0", H),
+            ("qwen4-35b-a3b-q4_k_m", R),
+            ("qwen4-35b-a3b-miniplus-abliterated", R),
+        ]
+    );
+    // 64 GB of RAM: all three fit.
+    for (id, bucket, _) in qwen4(&qwen4_ready(cpu_only(65_536))) {
+        assert_ne!(bucket, H, "{id}");
+    }
+}
+
+#[test]
+fn qwen4_rows_are_never_preselected_for_first_run() {
+    for ram in [32_768, 65_536, 131_072] {
+        for p in [
+            qwen4_ready(cpu_only(ram)),
+            qwen4_ready(gpu(&[24_576], ram)),
+            Profile {
+                simd: CpuSimd::Neon,
+                ..qwen4_ready(apple(ram))
+            },
+        ] {
+            for (id, _, preselected) in qwen4(&p) {
+                assert!(!preselected, "{id} at {ram} MB");
+            }
+            assert!(
+                pre(&score(&p, local_models(), &BenchCache::new()))
+                    .is_none_or(|n| !n.starts_with("Qwen4")),
+            );
+        }
+    }
+}
+
+#[test]
+fn the_pinned_engine_runs_qwen4_so_its_rows_show_on_a_big_enough_machine() {
+    let pinned = crate::runtime_download::manifest_for_key("linux-x86_64")
+        .expect("pinned engine")
+        .version;
+    assert_eq!(pinned, "b12977");
+    let p = Profile {
+        llama_build: build_number(&pinned),
+        ..cpu_only(65_536)
+    };
+    let got = qwen4(&p);
+    assert_eq!(got.len(), 3);
+    for (id, bucket, preselected) in got {
+        assert_ne!(bucket, H, "{id}");
+        assert!(!preselected, "{id}");
+    }
 }

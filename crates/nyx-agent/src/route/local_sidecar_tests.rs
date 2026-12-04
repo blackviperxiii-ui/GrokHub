@@ -791,7 +791,7 @@ fn a_drafter_or_vision_projector_file_is_never_the_chat_model() {
             .iter()
             .filter(|m| m.kind == ModelKind::VisionProjector)
             .count(),
-        5
+        7
     );
     for m in helpers {
         assert!(helper_gguf(&dir.join(m.file)), "{}", m.file);

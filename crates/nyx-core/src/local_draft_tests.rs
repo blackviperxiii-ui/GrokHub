@@ -27,7 +27,7 @@ const B11602_HELP: &str = "\
 /// The whole `llama-server --help` of llama.cpp b12017 (pinned before b12963).
 const B12017_HELP: &str = include_str!("../tests/fixtures/llama_server_help_b12017.txt");
 
-/// The whole `llama-server --help` of the pinned llama.cpp b12963.
+/// The whole `llama-server --help` of llama.cpp b12963; the pinned b12977 prints the same text.
 const B12963_HELP: &str = include_str!("../tests/fixtures/llama_server_help_b12963.txt");
 
 /// An older engine, before `--spec-*`.
@@ -272,7 +272,8 @@ fn every_gemma_pairs_with_its_own_mtp_heads() {
         .filter(|p| p.target.id.starts_with("qwen3.6-"))
         .map(|p| (p.target.id, p.drafter.id))
         .collect();
-    assert_eq!(others.len(), 6, "{others:?}");
+    // Six, plus the two Qwen4-35B-A3B builds, which draft with their own MTP heads.
+    assert_eq!(others.len(), 8, "{others:?}");
     assert_eq!(simple.len(), 5, "{others:?}");
     assert_eq!(
         mtp,
@@ -677,4 +678,32 @@ fn concurrent_verdict_saves_keep_all_entries() {
     let all = load_verdicts(&dir);
     assert_eq!(all.len(), 8);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn qwen4_pairs_use_their_own_mtp_heads_only_when_the_engine_runs_mtp() {
+    for (shard, mtp, mtp_mb) in [
+        (
+            "Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf",
+            "qwen4-35b-a3b-mtp",
+            1_251,
+        ),
+        (
+            "Qwen4-35B-A3B-VAL-APEX-MiniPlus-V3-Abliterated-00001-of-00002.gguf",
+            "qwen4-35b-a3b-miniplus-mtp",
+            1_405,
+        ),
+    ] {
+        let pair = pair_for_file(shard).expect("the first shard names the pair");
+        assert_eq!((pair.drafter.id, pair.kind), (mtp, DraftKind::Mtp));
+        assert_eq!(pair_mb(pair.target, true), pair.target.run_mb + mtp_mb);
+        assert_eq!(pair_mb(pair.target, false), pair.target.run_mb);
+    }
+    let mtp_engine = parse_help(
+        "-md,   --model-draft FNAME   draft model\n\
+         --spec-type none,draft-simple,draft-mtp   speculative type\n",
+    );
+    assert!(mtp_engine.supports(DraftKind::Mtp));
+    let old_engine = parse_help("-md,   --model-draft FNAME   draft model\n");
+    assert!(!old_engine.supports(DraftKind::Mtp));
 }

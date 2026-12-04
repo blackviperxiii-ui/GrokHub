@@ -1,0 +1,1 @@
+- Local AI engine updated to llama.cpp b12977, which runs Qwen4 models (needs b12969 or newer). Every platform and GPU variant is pinned to the b12977 release files by size and SHA-256.
