@@ -62,6 +62,10 @@ nyx-hub --help\n"
     )
 }
 
+fn should_migrate_startup_dirs(launch: Launch) -> bool {
+    !matches!(launch, Launch::Version | Launch::Help)
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     // `sudo`'s helper: answer it and leave before anything else starts.
@@ -69,11 +73,11 @@ fn main() {
         std::process::exit(nyx_agent::sudo_pass::client(socket));
     }
     let launch = parse_args(&args);
+    if should_migrate_startup_dirs(launch) {
+        let _ = nyx_core::paths::migrate_startup_dirs();
+    }
     if launch.uses_os_stores() {
         use_os_stores();
-    }
-    if matches!(launch, Launch::Serve) {
-        let _ = nyx_core::paths::migrate_startup_dirs();
     }
     match launch {
         Launch::Version => {
@@ -249,6 +253,29 @@ mod tests {
                 Some(v) => std::env::set_var("GROKHUB_HUB_PORT", v),
                 None => std::env::remove_var("GROKHUB_HUB_PORT"),
             }
+        }
+    }
+
+    #[test]
+    fn startup_dir_migration_runs_for_operational_subcommands_only() {
+        assert!(!should_migrate_startup_dirs(Launch::Version));
+        assert!(!should_migrate_startup_dirs(Launch::Help));
+        for launch in [
+            Launch::Serve,
+            Launch::McpSelf,
+            Launch::McpDesktop,
+            Launch::McpCua,
+            Launch::McpBridge,
+            Launch::Doctor { fix: false },
+            Launch::Doctor { fix: true },
+            Launch::Update,
+            Launch::OAuth,
+            Launch::BenchLocal,
+            Launch::RoutineRun,
+            Launch::RoutineManage,
+            Launch::Node,
+        ] {
+            assert!(should_migrate_startup_dirs(launch), "{launch:?}");
         }
     }
 }

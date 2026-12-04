@@ -777,6 +777,42 @@ fn windows_reg_run_command(args: &[&str]) -> Option<String> {
     nyx_core::proc_util::output_within(&mut cmd, std::time::Duration::from_secs(2), 16 * 1024)
 }
 
+/// Extract the string data column from a `reg query <key> /v <value>` output
+/// line matching `value_name`, ignoring the key header and value name column.
+#[cfg(any(windows, test))]
+fn windows_reg_query_value<'a>(body: &'a str, value_name: &str) -> Option<&'a str> {
+    for raw in body.lines() {
+        let line = raw.trim();
+        let Some(prefix) = line.as_bytes().get(..value_name.len()) else {
+            continue;
+        };
+        if !prefix.eq_ignore_ascii_case(value_name.as_bytes()) {
+            continue;
+        }
+        let after_name = &line[value_name.len()..];
+        let rest = after_name.trim_start_matches([' ', '\t']);
+        if rest.len() == after_name.len() {
+            continue;
+        }
+        let Some(ws) = rest.find([' ', '\t']) else {
+            continue;
+        };
+        let ty = &rest[..ws];
+        let data = rest[ws..].trim();
+        if (ty.eq_ignore_ascii_case("REG_SZ") || ty.eq_ignore_ascii_case("REG_EXPAND_SZ"))
+            && !data.is_empty()
+        {
+            return Some(data);
+        }
+    }
+    None
+}
+
+#[cfg(any(windows, test))]
+fn windows_autostart_entry_owned(body: &str, value_name: &str) -> bool {
+    windows_reg_query_value(body, value_name).is_some_and(autostart_entry_owned)
+}
+
 #[cfg(windows)]
 fn migrate_windows_autostart(enable_new: impl FnMut() -> Result<(), String>) {
     let mut enable_new = enable_new;
@@ -788,7 +824,7 @@ fn migrate_windows_autostart(enable_new: impl FnMut() -> Result<(), String>) {
         let Some(body) = windows_reg_run_command(&["query", RUN_KEY, "/v", legacy_name]) else {
             continue;
         };
-        if !autostart_entry_owned(&body) {
+        if !windows_autostart_entry_owned(&body, legacy_name) {
             continue;
         }
         if enable_new().is_ok() {
@@ -807,7 +843,7 @@ fn remove_legacy_windows_autostart() {
         let Some(body) = windows_reg_run_command(&["query", RUN_KEY, "/v", legacy_name]) else {
             continue;
         };
-        if autostart_entry_owned(&body) {
+        if windows_autostart_entry_owned(&body, legacy_name) {
             let _ = windows_reg_run_command(&["delete", RUN_KEY, "/v", legacy_name, "/f"]);
         }
     }
@@ -1310,5 +1346,29 @@ mod tests {
         assert!(old_desktop.is_file());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn windows_reg_autostart_ownership_ignores_value_name_column() {
+        let foreign_loadout = "HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\r\n    Loadout    REG_SZ    \"C:\\Program Files\\ForeignApp\\foreign.exe\" --minimized\r\n";
+        assert!(!windows_autostart_entry_owned(foreign_loadout, "Loadout"));
+
+        let foreign_grokhub_shell = "HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\r\n    GrokHub Shell    REG_SZ    \"C:\\Program Files\\Other\\other.exe\"\r\n";
+        assert!(!windows_autostart_entry_owned(
+            foreign_grokhub_shell,
+            "GrokHub Shell"
+        ));
+
+        let owned_loadout = "HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\r\n    Loadout    REG_SZ    \"C:\\Users\\alice\\AppData\\Local\\Loadout\\Loadout.exe\"\r\n";
+        assert!(windows_autostart_entry_owned(owned_loadout, "Loadout"));
+
+        let owned_grokhub = "HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\r\n    GrokHub Shell    REG_SZ    \"C:\\Users\\alice\\AppData\\Local\\GrokHub Shell\\grokhub-shell.exe\" --autostart\r\n";
+        assert!(windows_autostart_entry_owned(
+            owned_grokhub,
+            "GrokHub Shell"
+        ));
+
+        let non_string = "HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\r\n    Loadout    REG_DWORD    0x1\r\n";
+        assert!(!windows_autostart_entry_owned(non_string, "Loadout"));
     }
 }

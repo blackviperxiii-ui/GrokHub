@@ -36,4 +36,13 @@ fn the_windows_installer_hooks_file_is_where_the_config_points() {
             && text.contains(r#"Delete "$INSTDIR\grokhub-hub.exe""#),
         "postinstall must clean up old binaries during in-place upgrade"
     );
+    assert!(
+        text.contains(r#"${AndIf} ${FileExists} "$R0\grokhub-shell.exe""#)
+            && text.contains(r#"${IfNot} ${FileExists} "$R0\grokhub-shell.exe""#),
+        "postinstall must check grokhub-shell.exe when retiring pre-Loadout GrokHub Shell installs"
+    );
+    assert!(
+        !text.contains(r#"${FileExists} "$R0\${MAINBINARYNAME}.exe""#),
+        "postinstall must not check nyx-agent.exe when retiring GrokHub Shell installs"
+    );
 }
