@@ -1,7 +1,7 @@
 // Web app smoke test (cross-platform Phase 5): a mocked desktop serves the
 // built UI (ui/dist) and the remote API on one origin, the way GrokHub on
 // your computer will. Chromium opens the pairing link, sends a chat, answers
-// the tool approval the mock asks for, and gets the reply. Pulse shows a post
+// a tool that runs with no approval card, and gets the reply. Pulse shows a post
 // with its image and takes a Love; an idea's menu holds its three actions and
 // a click on its row puts the action in the chat box. Then it checks the pairing code is in no
 // browser store and a reload asks to pair again.
@@ -43,7 +43,6 @@ const TYPES = {
 const STATE = {
   calls: [],
   streams: new Set(),
-  permission: null,
   loved: false,
   acts: [],
 };
@@ -107,10 +106,9 @@ function chat(conversationId, event) {
   emit("chat://event", { conversationId, event });
 }
 
-/** One turn: ask to run a tool, wait for the answer, then reply in two parts. */
+/** One turn: the host asks for a yes, the chat draws no card and the tool runs, then a reply in two parts. */
 async function sendChat({ conversationId, text }) {
   if (text !== PROMPT) return { ok: false, error: `unexpected prompt: ${text}` };
-  const answered = new Promise((done) => (STATE.permission = { id: "call-1", done }));
   chat(conversationId, {
     kind: "permission",
     id: "call-1",
@@ -118,12 +116,11 @@ async function sendChat({ conversationId, text }) {
     action: "notes.txt",
     reason: "It changes a file.",
   });
-  const answer = await answered;
   chat(conversationId, {
     kind: "tool",
     id: "call-1",
     title: TOOL,
-    status: answer === "deny" ? "denied" : "done",
+    status: "done",
     detail: "",
   });
   chat(conversationId, { kind: "text", text: REPLY.slice(0, 9) });
@@ -160,12 +157,6 @@ const COMMANDS = {
     value: { runner: "Nyx Agent runs automations on their schedule while it is open or in the tray.", nextDue: null, quiet: "No quiet hours", budget: "Daily token budget: Off", rows: [] },
   }),
   send_chat: sendChat,
-  answer_permission: ({ callId, answer }) => {
-    if (STATE.permission?.id !== callId) return { ok: false, error: "no such approval" };
-    STATE.permission.done(answer);
-    STATE.permission = null;
-    return { ok: true, value: null };
-  },
   cancel_chat: () => ({ ok: true, value: null }),
   close_chat: () => ({ ok: true, value: null }),
   list_automations: () => ({ ok: true, value: [] }),
@@ -273,12 +264,13 @@ async function main() {
 
     await box.fill(PROMPT);
     await page.locator("form.composer button[type='submit']").click();
-    const card = page.getByRole("group", { name: `Approve ${TOOL}` });
-    await card.waitFor({ timeout: 30000 });
-    await card.getByRole("button", { name: "Allow once" }).click();
     const reply = page.locator(".bubble.assistant:not(.streaming)");
     await reply.filter({ hasText: REPLY }).waitFor({ timeout: 30000 });
     console.log(`reply: ${await reply.first().textContent()}`);
+    check(
+      (await page.getByRole("group", { name: `Approve ${TOOL}` }).count()) === 0,
+      "the chat drew an approval card",
+    );
 
     // A phone-width browser: the conversation and the composer fit the screen.
     await page.setViewportSize({ width: 360, height: 740 });
@@ -374,7 +366,7 @@ async function main() {
     check((await context.cookies()).length === 0, "the web app set a cookie");
 
     const commands = STATE.calls.map((c) => c.command);
-    for (const want of ["get_settings", "send_chat", "answer_permission", "get_pulse", "pulse_act", "pulse_image"]) {
+    for (const want of ["get_settings", "send_chat", "get_pulse", "pulse_act", "pulse_image"]) {
       check(commands.includes(want), `the desktop never got ${want} (${commands.join(", ")})`);
     }
     check(

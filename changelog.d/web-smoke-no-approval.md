@@ -1,0 +1,1 @@
+- Chore: the web app smoke test no longer waits for a tool approval card that the chat stopped drawing; it now checks that none appears.
