@@ -1,0 +1,1 @@
+- Local AI: on a computer with no usable GPU the local model now uses every core up to four (and three quarters of the rest) instead of half of them, which measured about 1.7x faster replies on a 4-core machine; machines with a GPU are unchanged.
