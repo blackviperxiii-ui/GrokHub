@@ -163,7 +163,12 @@ pub fn search_unsealed(config_dir: &Path, query: &str) -> Result<String, String>
         return Ok("no matches".into());
     }
     // Exact id of a sealed-only node: refuse, do not open.
-    if sealed_path(&nodes_dir, raw).is_file() && !plain_path(&nodes_dir, raw).is_file() {
+    // Only a bare node id is probed: a query with a separator or NUL would
+    // otherwise tell whether a file exists elsewhere under the config dir.
+    if is_bare_id(raw)
+        && sealed_path(&nodes_dir, raw).is_file()
+        && !plain_path(&nodes_dir, raw).is_file()
+    {
         return Err(SEALED_DENIED.into());
     }
     let hits = collect_plain_hits(&AmrStore::at(config_dir.join("amr")), &query);
@@ -175,6 +180,10 @@ pub fn search_unsealed(config_dir: &Path, query: &str) -> Result<String, String>
         out.push_str(&format!("{id}\t{line}\n"));
     }
     Ok(out.trim_end().to_string())
+}
+
+fn is_bare_id(id: &str) -> bool {
+    !id.is_empty() && !id.contains(['/', '\\', '\0'])
 }
 
 fn plain_path(nodes_dir: &Path, id: &str) -> PathBuf {
@@ -469,6 +478,21 @@ mod tests {
             search_unsealed(&dir, "fact-secret").unwrap_err(),
             SEALED_DENIED
         );
+
+        // A query shaped like a path is never probed: it can't tell whether a
+        // sealed file exists.
+        for probe in [
+            "../nodes/fact-secret",
+            "..\\nodes\\fact-secret",
+            "./fact-secret",
+            "fact-secret\0",
+        ] {
+            assert_eq!(
+                search_unsealed(&dir, probe).as_deref(),
+                Ok("no matches"),
+                "{probe:?}"
+            );
+        }
 
         // Plaintext stuffed into a .sealed file is still refused (never read).
         fs::write(

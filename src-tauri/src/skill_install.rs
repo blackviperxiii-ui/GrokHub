@@ -3,7 +3,6 @@
 //! Second-instance argv and cold-start args are parsed here; a confirm offer
 //! is emitted to the UI. Install itself waits for the user's approval.
 
-use std::path::Path;
 use std::sync::Mutex;
 
 use tauri::{AppHandle, Emitter, Manager};
@@ -61,12 +60,6 @@ pub fn handle_args(app: &AppHandle, args: &[String]) -> bool {
 pub fn setup_from_env(app: &AppHandle) {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let _ = handle_args(app, &args);
-}
-
-/// Destination folder shown in tests / UI copy helpers.
-#[allow(dead_code)]
-pub fn skills_dir(config_dir: &Path) -> std::path::PathBuf {
-    nyx_core::skills_install_dir(config_dir)
 }
 
 #[cfg(test)]

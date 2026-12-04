@@ -3,7 +3,7 @@
 use tauri::State;
 
 use crate::{
-    capabilities, done_for_you, interests, model_wait, off_main, pulse, pulse_digests, pulse_live,
+    capabilities, done_for_you, interests, model_wait, off_main, pulse, pulse_live,
     review_cards, self_improve, ShellState,
 };
 
@@ -29,25 +29,6 @@ pub(crate) async fn learned_act(
 #[tauri::command]
 pub(crate) async fn learned_say(line: String) -> Result<String, String> {
     off_main(move || nyx_core::learn::view::page_say(&line, nyx_core::now_ms())).await?
-}
-
-#[tauri::command]
-pub(crate) async fn get_pulse_sources(
-    state: State<'_, ShellState>,
-) -> Result<pulse_digests::SourcesView, String> {
-    capabilities::needs(capabilities::current().pulse, "Pulse")?;
-    let dir = state.config_dir.clone();
-    off_main(move || Ok(pulse_digests::sources_view(&dir))).await?
-}
-
-#[tauri::command]
-pub(crate) async fn save_pulse_sources(
-    state: State<'_, ShellState>,
-    view: pulse_digests::SourcesView,
-) -> Result<pulse_digests::SourcesView, String> {
-    capabilities::needs(capabilities::current().pulse, "Pulse")?;
-    let dir = state.config_dir.clone();
-    off_main(move || pulse_digests::save_sources(&dir, view)).await?
 }
 
 #[tauri::command]

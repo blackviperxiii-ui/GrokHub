@@ -21,25 +21,42 @@ fn names_in_literals(src: &str, name: &str) -> Vec<String> {
         .collect()
 }
 
+fn rust_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+    for entry in std::fs::read_dir(dir).expect("src dir") {
+        let path = entry.expect("entry").path();
+        if path.is_dir() {
+            rust_files(&path, out);
+        } else {
+            out.push(path);
+        }
+    }
+}
+
 #[test]
 fn shell_strings_take_the_name_from_brand_json() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut hits = Vec::new();
-    // The shell's own sources and the Code tab's shared crate it shows.
+    // The shell's own sources (feature folders too) and the Code tab's shared
+    // crate it shows.
+    let mut files = Vec::new();
     for dir in [root.join("src"), root.join("../crates/nyx-code/src")] {
-        for entry in std::fs::read_dir(&dir).expect("src dir") {
-            let path = entry.expect("entry").path();
-            let file = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            // Tests quote what the shell shows, and this file names what it bans.
-            if !file.ends_with(".rs") || file.ends_with("_tests.rs") || file == "brand_guard.rs" {
-                continue;
-            }
-            let src = std::fs::read_to_string(&path).expect("read");
-            let shipped = src.find("#[cfg(test)]").map_or(src.as_str(), |at| &src[..at]);
-            for name in ["GrokHub", nyx_core::brand::product_name()] {
-                for line in names_in_literals(shipped, name) {
-                    hits.push(format!("{file}: {line}"));
-                }
+        rust_files(&dir, &mut files);
+    }
+    for path in files {
+        let file = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        // Tests quote what the shell shows, and this file names what it bans.
+        if !file.ends_with(".rs")
+            || file.ends_with("_tests.rs")
+            || file == "tests.rs"
+            || file == "brand_guard.rs"
+        {
+            continue;
+        }
+        let src = std::fs::read_to_string(&path).expect("read");
+        let shipped = src.find("#[cfg(test)]").map_or(src.as_str(), |at| &src[..at]);
+        for name in ["GrokHub", nyx_core::brand::product_name()] {
+            for line in names_in_literals(shipped, name) {
+                hits.push(format!("{file}: {line}"));
             }
         }
     }

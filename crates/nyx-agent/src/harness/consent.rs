@@ -102,6 +102,7 @@ pub const SCOPE_HARD_EXCLUDES: &[&str] = &[
     ".aws",
     ".kube",
     ".config/GrokHub",
+    ".config/NyxAgent",
     ".grok",
     "secrets.json",
     "Cookies",
@@ -695,6 +696,7 @@ mod tests {
         );
         assert_eq!(ledger.scope_grant(&Scope::Calendar), None);
         assert!(scope_excluded("/home/me/.mozilla/firefox/x/Cookies"));
+        assert!(scope_excluded("/home/me/.config/NyxAgent/secrets.json"));
         assert!(!scope_excluded("/home/me/Documents/notes.md"));
         assert_eq!(
             Scope::parse("browser_history:firefox"),

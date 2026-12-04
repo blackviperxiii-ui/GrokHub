@@ -25,7 +25,6 @@ use nyx_core::release_radar::{self as rr};
 use nyx_core::scheduler_lease::{read_lease, shell_may_fire};
 use nyx_core::update_feed::{self as feed, UpdateCard, UpdateKind, UpdateStatus};
 use nyx_core::{day_brief as db, systems_brief as sb, week_recap as wr};
-use serde::{Deserialize, Serialize};
 
 use crate::pulse_feed;
 
@@ -851,61 +850,6 @@ fn helper_offers(ctx: &Ctx, sw: &Switches) -> usize {
         posted += post(ctx, card) as usize;
     }
     posted
-}
-
-// ---------------------------------------------------------------------------
-// Pulse sources settings for the Tauri settings page: the cabin's rows,
-// the cabin's defaults, the cabin's storage.
-
-/// The digest and offer switches as the settings page paints them.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SourcesView {
-    pub daily_drop: DailyDropSettings,
-    pub ask_offers_enabled: bool,
-    pub hobby_paths: HobbyPathSettings,
-    pub release_radar_on: bool,
-}
-
-pub fn sources_view(config_dir: &Path) -> SourcesView {
-    let sw = switches(config_dir);
-    SourcesView {
-        daily_drop: sw.daily_drop,
-        ask_offers_enabled: sw.ask_offers.enabled,
-        hobby_paths: sw.hobby_paths,
-        release_radar_on: rr::load(config_dir).on,
-    }
-}
-
-pub fn save_sources(config_dir: &Path, view: SourcesView) -> Result<SourcesView, String> {
-    let current = switches(config_dir);
-    let ask = AskOfferSettings {
-        enabled: view.ask_offers_enabled,
-        daily_max: current.ask_offers.daily_max,
-    };
-    app_json::patch(
-        config_dir,
-        &[
-            (
-                "dailyDrop",
-                serde_json::to_value(&view.daily_drop).map_err(|e| e.to_string())?,
-            ),
-            (
-                "askOffers",
-                serde_json::to_value(&ask).map_err(|e| e.to_string())?,
-            ),
-            (
-                "hobbyPaths",
-                serde_json::to_value(&view.hobby_paths).map_err(|e| e.to_string())?,
-            ),
-        ],
-    )?;
-    let mut radar = rr::load(config_dir);
-    if radar.on != view.release_radar_on {
-        radar.on = view.release_radar_on;
-        rr::save(config_dir, &radar)?;
-    }
-    Ok(sources_view(config_dir))
 }
 
 /// Accept on a helper offer card: flip the helper's own switch, the same
