@@ -1,0 +1,1 @@
+- Repair works out of the box: desktop control is on by default on computers that support it (an existing install moves to on once, and a later choice to turn it off stays), read-only system-state checks need no grant (revoking it in Settings still turns it off), and Chat now prefers the diagnose, desktop, terminal, connection and tool search tools when it has to pick a few.

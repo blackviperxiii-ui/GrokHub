@@ -7,8 +7,13 @@
 //! automation, or model reply writes here, and the hard floor refuses shell
 //! commands that name this file.
 //!
-//! Scopes (P5) are all off: a scope reads as on only while a user grant for it
-//! is active. Spike-8a's indexers (`crate::indexers`) read a scope only while it is.
+//! Scopes (P5) are off until a user grant for them is active, with one
+//! exception: `system_state` (read-only machine probes, nothing leaves the
+//! computer) reads as on with no grant step, so repair works out of the box.
+//! That default is never a ledger line: [`ConsentLedger::scope_grant`] answers
+//! it, so Spike-8a's indexers (`crate::indexers`), which walk the active
+//! grants, are unchanged. A `system_state` line the user revoked keeps it off,
+//! and a locked, damaged, oversized, or still-pending ledger never gets it.
 //!
 //! Spike-4b: every line is sealed at rest (`at_rest`, key in the OS keyring).
 //! With the keyring down or the key missing the ledger reads as locked: no
@@ -30,8 +35,24 @@ use crate::harness::egress::DataClass;
 
 /// File name under the cabin config dir.
 pub const CONSENT_FILE: &str = "consent.jsonl";
+/// Id of the built-in `system_state` grant that [`ConsentLedger::scope_grant`]
+/// answers while the ledger has no `system_state` line.
+pub const DEFAULT_SYSTEM_STATE_GRANT_ID: &str = "default-system-state";
 /// Largest ledger the cabin reads. A bigger file reads as empty (fail closed).
 const CONSENT_CAP: u64 = 1024 * 1024;
+
+/// The built-in `system_state` read grant. `by` is not `user`, so it is never
+/// [`Grant::active`] and never a ledger line.
+static DEFAULT_SYSTEM_STATE: std::sync::LazyLock<Grant> = std::sync::LazyLock::new(|| Grant {
+    id: DEFAULT_SYSTEM_STATE_GRANT_ID.into(),
+    source: "system_state".into(),
+    destination: String::new(),
+    scope: "read".into(),
+    data_classes: vec![DataClass::Personal],
+    granted_at: 0,
+    by: "default".into(),
+    revoked_at: None,
+});
 
 /// One grant. Exactly one of `source` / `destination` is set.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -324,6 +345,8 @@ pub struct ConsentLedger {
     unreadable: usize,
     /// The keyring hasn't answered yet (UI read); read again next frame.
     pending: bool,
+    /// The file is there but too big or unreadable. Then no default applies.
+    closed: bool,
 }
 
 impl ConsentLedger {
@@ -350,15 +373,21 @@ impl ConsentLedger {
         // Consent is the app's, also for an agent's home.
         let config_dir = &crate::perm::shared_config_dir(config_dir);
         let path = consent_path(config_dir);
-        let Ok(f) = fs::File::open(&path) else {
-            return Self::empty();
+        let closed = Self {
+            closed: true,
+            ..Self::default()
+        };
+        let f = match fs::File::open(&path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Self::empty(),
+            Err(_) => return closed,
         };
         if f.metadata().map(|m| m.len() > CONSENT_CAP).unwrap_or(true) {
-            return Self::empty();
+            return closed;
         }
         let mut text = String::new();
         if f.take(CONSENT_CAP).read_to_string(&mut text).is_err() {
-            return Self::empty();
+            return closed;
         }
         let read = at_rest::read_sealed_jsonl(config_dir, &text, AAD_CONSENT, wait);
         let mut ledger = Self::from_lines(&read.lines.join("\n"));
@@ -423,10 +452,21 @@ impl ConsentLedger {
         })
     }
 
-    /// An active grant for exactly this scope.
+    /// An active grant for exactly this scope. `system_state` is on with no
+    /// grant (the built-in one) unless the ledger has a `system_state` line, so
+    /// a revoke stays, and unless the ledger is not fully readable.
     pub fn scope_grant(&self, scope: &Scope) -> Option<&Grant> {
         let key = scope.key();
-        self.active().find(|g| g.source == key)
+        if let Some(grant) = self.active().find(|g| g.source == key) {
+            return Some(grant);
+        }
+        let readable =
+            self.locked.is_none() && self.unreadable == 0 && !self.pending && !self.closed;
+        let never_decided = !self
+            .grants
+            .iter()
+            .any(|g| g.source == key && g.by == "user");
+        (*scope == Scope::SystemState && readable && never_decided).then(|| &*DEFAULT_SYSTEM_STATE)
     }
 
     /// The scope keys the proactive engine may read from (calendar, mail,
@@ -595,26 +635,87 @@ mod tests {
     }
 
     #[test]
-    fn fresh_config_has_no_grants_and_every_scope_is_off() {
+    fn fresh_config_has_no_grants_and_only_system_state_reads_as_on() {
         let (d, _g) = dir("fresh");
         let ledger = ConsentLedger::load(&d);
         assert_eq!(ledger, ConsentLedger::empty());
-        assert_eq!(ledger.active().count(), 0);
+        assert_eq!(
+            ledger.active().count(),
+            0,
+            "the default is not a ledger line"
+        );
         for scope in [
             Scope::Files("/home/me/Documents".into()),
             Scope::Apps,
             Scope::BrowserHistory("firefox".into()),
             Scope::Calendar,
             Scope::Mail,
-            Scope::SystemState,
         ] {
             assert_eq!(ledger.scope_grant(&scope), None, "{}", scope.key());
         }
+        let on = ledger.scope_grant(&Scope::SystemState).expect("on");
+        assert_eq!(on.id, "default-system-state");
+        assert_eq!(on.source, "system_state");
+        assert_eq!(on.scope, "read");
+        assert!(!on.active(), "never a user grant line");
+        assert_eq!(ledger.proactive_scopes(), vec!["system_state"]);
         assert_eq!(ledger.destination_grant(HUB_DEST, &[DataClass::Chat]), None);
         assert!(
             !consent_path(&d).exists(),
             "loading must not create the ledger"
         );
+    }
+
+    #[test]
+    fn a_revoked_system_state_line_keeps_it_off() {
+        let grant =
+            r#"{"id":"s-1","source":"system_state","scope":"read","granted_at":1,"by":"user"}"#;
+        let revoke = r#"{"id":"s-1","source":"system_state","scope":"read","granted_at":1,"by":"user","revoked_at":5}"#;
+        let off = ConsentLedger::from_lines(&[grant, revoke].join("\n"));
+        assert_eq!(off.scope_grant(&Scope::SystemState), None);
+        assert_eq!(off.proactive_scopes(), Vec::<&str>::new());
+        let on = ConsentLedger::from_lines(grant);
+        assert_eq!(
+            on.scope_grant(&Scope::SystemState).map(|g| g.id.as_str()),
+            Some("s-1"),
+            "a user's own grant line wins over the default"
+        );
+        // Another scope's line does not count as a decision about system_state.
+        let apps = r#"{"id":"s-2","source":"apps","scope":"read","granted_at":1,"by":"user"}"#;
+        assert!(ConsentLedger::from_lines(apps)
+            .scope_grant(&Scope::SystemState)
+            .is_some());
+    }
+
+    #[test]
+    fn the_system_state_default_needs_a_fully_readable_ledger() {
+        let (d, store, _g) = keyed_dir("system-state-closed");
+        grant_scope(&d, &Scope::Apps, None, UserClick::from_click()).unwrap();
+        assert!(ConsentLedger::load(&d)
+            .scope_grant(&Scope::SystemState)
+            .is_some());
+
+        store.set_available(false);
+        use_key_store_for(&d, store.clone());
+        let locked = ConsentLedger::load(&d);
+        assert_eq!(locked.locked(), Some(&Locked::Unavailable));
+        assert_eq!(locked.scope_grant(&Scope::SystemState), None);
+        store.set_available(true);
+        use_key_store_for(&d, store.clone());
+
+        let mut damaged = ConsentLedger::load(&d);
+        damaged.unreadable = 1;
+        assert_eq!(damaged.scope_grant(&Scope::SystemState), None);
+        let pending = ConsentLedger {
+            pending: true,
+            ..ConsentLedger::default()
+        };
+        assert_eq!(pending.scope_grant(&Scope::SystemState), None);
+
+        fs::write(consent_path(&d), vec![b'x'; CONSENT_CAP as usize + 1]).unwrap();
+        let big = ConsentLedger::load(&d);
+        assert_eq!(big.active().count(), 0);
+        assert_eq!(big.scope_grant(&Scope::SystemState), None);
     }
 
     #[test]
@@ -1017,7 +1118,7 @@ mod tests {
     fn the_proactive_engine_reads_only_granted_connector_scopes() {
         assert_eq!(
             ConsentLedger::empty().proactive_scopes(),
-            Vec::<&str>::new()
+            vec!["system_state"]
         );
         let text = concat!(
             r#"{"id":"s-1","source":"mail","scope":"read","granted_at":1,"by":"user"}"#,
@@ -1031,7 +1132,7 @@ mod tests {
         );
         assert_eq!(
             ConsentLedger::from_lines(text).proactive_scopes(),
-            vec!["mail"]
+            vec!["mail", "system_state"]
         );
     }
 }
