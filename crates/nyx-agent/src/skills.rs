@@ -2220,17 +2220,6 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    const WAVE_ONE: [&str; 8] = [
-        "write-and-edit",
-        "summarize",
-        "cited-research",
-        "explain-clearly",
-        "day-and-week-planner",
-        "brainstorm",
-        "recipe-and-meals",
-        "game-master",
-    ];
-
     fn names_of(skills: &[Skill], source: SkillSource) -> Vec<String> {
         let mut names: Vec<String> = skills
             .iter()
@@ -2251,7 +2240,11 @@ mod tests {
         let _guard = crate::perm::ConfigGuard::set(&cfg);
         invalidate_discover_cache();
 
-        let mut want: Vec<String> = WAVE_ONE.iter().map(|s| s.to_string()).collect();
+        let mut want: Vec<String> = crate::chat_skills::CHAT_SKILLS
+            .iter()
+            .map(|(n, _)| n.to_string())
+            .collect();
+        assert_eq!(want.len(), 28);
         want.sort();
         let chat = discover_chat(&repo, None, &[]);
         assert_eq!(names_of(&chat, SkillSource::Chat), want);
@@ -2316,7 +2309,7 @@ mod tests {
         // A fresh discovery, as after an app update or a new default-pack install.
         invalidate_discover_cache();
         let names = names_of(&discover_chat(&repo, None, &[]), SkillSource::Chat);
-        assert_eq!(names.len(), 7);
+        assert_eq!(names.len(), 27);
         assert!(!names.contains(&"brainstorm".to_string()));
 
         let gone = tool_run_for_session(
@@ -2343,7 +2336,7 @@ mod tests {
             &serde_json::json!({ "name": "brainstorm" }),
         );
         assert!(!back.failed, "{}", back.text);
-        assert_eq!(names_of(&discover_chat(&repo, None, &[]), SkillSource::Chat).len(), 8);
+        assert_eq!(names_of(&discover_chat(&repo, None, &[]), SkillSource::Chat).len(), 28);
 
         crate::code_guard::set_chat_only(chat_session, false);
         let _ = fs::remove_dir_all(&root);
