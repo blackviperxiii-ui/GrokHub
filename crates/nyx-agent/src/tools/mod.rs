@@ -46,7 +46,6 @@ pub(crate) mod web_search;
 pub(crate) mod workspace_tools;
 mod write;
 
-pub use hangout::CANT_DO_HERE;
 pub use registry::Settings as DeferredToolsSettings;
 #[cfg(test)]
 pub(crate) use schema_check::PLAIN_SCHEMA_ERROR;
