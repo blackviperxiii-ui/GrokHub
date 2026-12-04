@@ -2,7 +2,7 @@
 
 ## Done
 
-- [x] Workspace `crates/grokhub-core` + `crates/grokhub-hub` + `crates/grokhub-app`
+- [x] Workspace `crates/nyx-core` + `crates/nyx-hub` + `crates/grokhub-app`
 - [x] Core + hub HTTP + cabin host/config tests
 - [x] Native `grokhub` cabin (egui)
 - [x] Hub as a library + `grokhub-hub` CLI
@@ -17,5 +17,5 @@
 
 ## Next (sibling / later)
 
-- [ ] UniFFI bindings on `grokhub-core` for Grok-Hub-Android
+- [ ] UniFFI bindings on `nyx-core` for Grok-Hub-Android
 - [ ] Windows build of the same `grokhub` binary

@@ -53,5 +53,7 @@ export function chatTabApiStubs() {
     setPriorityServiceTier: () => Promise.reject("unknown command set_priority_service_tier"),
     uiReady: () => Promise.resolve(),
     getHomeSlot: () => Promise.reject(new Error("get_home_slot not mocked")),
+    nyxLook: () => Promise.resolve(null),
+    nyxTiles: () => Promise.resolve({}),
   };
 }

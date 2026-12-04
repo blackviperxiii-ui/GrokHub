@@ -19,6 +19,14 @@ export function CodeSecrets() {
   const valueField = useRef<HTMLInputElement>(null);
   const cancel = useCardFocus<HTMLButtonElement>(deleting);
 
+  function loadSecrets() {
+    setNote(null);
+    codeSecretList().then(
+      (list) => setNames(list.names),
+      (err) => setNote(String(err)),
+    );
+  }
+
   useEffect(() => {
     codeSecretList().then(
       (list) => setNames(list.names),
@@ -81,6 +89,11 @@ export function CodeSecrets() {
       <h3>{SECRETS_TITLE}</h3>
       <p className="note">{SECRETS_NOTE}</p>
       {names === null && !note && <p className="empty">Loading…</p>}
+      {names === null && note && (
+        <button type="button" className="quiet" onClick={loadSecrets}>
+          Try again
+        </button>
+      )}
       {names !== null &&
         (names.length === 0 ? (
           <p className="empty">{SECRETS_NONE}</p>
@@ -108,7 +121,17 @@ export function CodeSecrets() {
           </ul>
         ))}
       {deleting && (
-        <div className="card confirm-window" role="group" aria-label={`Delete ${deleting}?`}>
+        <div
+          className="card confirm-window"
+          role="group"
+          aria-label={`Delete ${deleting}?`}
+          onKeyDown={(e) => {
+            if (e.key === "Escape" && !busy) {
+              e.preventDefault();
+              setDeleting(null);
+            }
+          }}
+        >
           <p>
             Delete <code>{deleting}</code>?
           </p>

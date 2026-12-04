@@ -2,6 +2,7 @@ import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Capabilities, Settings as Shape } from "./api";
+import settingsSource from "./Settings.tsx?raw";
 
 const api = vi.hoisted(() => ({
   getSettings: vi.fn<() => Promise<Shape>>(),
@@ -24,6 +25,7 @@ const api = vi.hoisted(() => ({
   setAutostart: vi.fn<(on: boolean) => Promise<boolean>>(),
   setSummonHotkey: vi.fn<(on: boolean) => Promise<Shape>>(),
   setNotifications: vi.fn<(on: boolean) => Promise<Shape>>(),
+  setGrokCliProxy: vi.fn<(on: boolean) => Promise<Shape>>(),
   getHaltKeys: vi.fn(() => Promise.resolve({ global: true })),
 }));
 
@@ -46,11 +48,16 @@ vi.mock("./LocalAi", () => ({
 vi.mock("./AiModels", () => ({ AiModels: () => <p>AI models panel</p> }));
 vi.mock("./WebAccess", () => ({ WebAccess: () => <p>Web access panel</p> }));
 vi.mock("./Labs", () => ({ Labs: () => <p>Labs panel</p> }));
-vi.mock("./Personality", () => ({ Personality: () => <p>Personality panel</p> }));
+const personality = vi.hoisted(() => ({ throws: false }));
+vi.mock("./Personality", () => ({
+  Personality: () => {
+    if (personality.throws) throw new Error("personality blew up");
+    return <p>Personality panel</p>;
+  },
+}));
 vi.mock("./Playbooks", () => ({ Playbooks: () => <p>Playbooks panel</p> }));
 vi.mock("./Workflows", () => ({ Workflows: () => <p>Workflows panel</p> }));
 vi.mock("./Interests", () => ({ Interests: () => <p>Interests panel</p> }));
-vi.mock("./PulseSources", () => ({ PulseSources: () => <p>Pulse sources panel</p> }));
 vi.mock("./PulseAuto", () => ({ PulseAuto: () => <p>Pulse fixes panel</p> }));
 vi.mock("./PcHealth", () => ({ PcHealth: () => <p>PC health panel</p> }));
 vi.mock("./PcHelpers", () => ({ PcHelpers: () => <p>PC helpers panel</p> }));
@@ -71,6 +78,9 @@ vi.mock("./GameCompanionSetting", () => ({
 vi.mock("./LivingWall", () => ({ LivingWall: () => <p>Living wall row</p> }));
 vi.mock("./PriorityServiceTier", () => ({
   PriorityServiceTier: () => <p>Priority service tier row</p>,
+}));
+vi.mock("./BotDesktop", () => ({
+  BotDesktop: () => <p>Bot desktop row</p>,
 }));
 vi.mock("./SteamPulseSources", () => ({ SteamPulseSources: () => <p>Steam Pulse sources</p> }));
 vi.mock("./LocalModelsSource", () => ({ LocalModelsSource: () => <p>Local models source</p> }));
@@ -166,6 +176,27 @@ describe("Settings", () => {
     for (const fn of Object.values(api)) fn.mockReset();
     api.getSettings.mockResolvedValue(shape({}));
     api.getAutostart.mockResolvedValue(false);
+    personality.throws = false;
+  });
+
+  it("a section that throws keeps both menus, and another section still opens", async () => {
+    personality.throws = true;
+    const quiet = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      render(<Settings caps={DESKTOP} />);
+      await screen.findByLabelText("Let Nyx Agent control the desktop");
+      await openSection("Personality");
+      expect(await screen.findByRole("alert")).toHaveTextContent("This page hit a snag: personality blew up");
+      expect(screen.getByRole("navigation", { name: "Settings categories" })).toBeInTheDocument();
+      expect(sideMenu()).toBeInTheDocument();
+
+      personality.throws = false;
+      await openSection("Appearance");
+      expect(screen.queryByRole("alert")).toBeNull();
+      expect(screen.getByRole("region", { name: "Appearance" })).toBeInTheDocument();
+    } finally {
+      quiet.mockRestore();
+    }
   });
 
   it("General saves desktop control, keeping what Defaults and Behavior saved", async () => {
@@ -182,9 +213,7 @@ describe("Settings", () => {
     expect(screen.queryByLabelText(/keeps Nyx Agent in the tray/)).toBeNull();
 
     await openSection("Defaults");
-    await userEvent.type(screen.getByLabelText("Work folder"), "/work");
-    await userEvent.selectOptions(screen.getByLabelText("When the AI wants to change things"), "always");
-    await userEvent.click(screen.getByRole("button", { name: "Save defaults" }));
+    await userEvent.type(screen.getByLabelText("Work folder"), "/work{Enter}");
     expect(api.saveDefaults).toHaveBeenCalledWith("/work", "always", false, false);
     await openSection("Behavior");
     await userEvent.click(screen.getByRole("button", { name: "Behavior panel" }));
@@ -357,7 +386,7 @@ describe("Settings", () => {
     render(<Settings caps={BASICS} />);
 
     const hotkey = await screen.findByLabelText(/from anywhere with Ctrl\+Shift\+Space/);
-    const notify = screen.getByLabelText(/Notify me when the agent needs an OK/);
+    const notify = screen.getByLabelText(/Notify me when the agent finishes or is blocked/);
     expect(hotkey).not.toBeChecked();
     expect(notify).toBeChecked();
 
@@ -379,11 +408,16 @@ describe("Settings", () => {
     expect(hotkey).not.toBeChecked();
   });
 
+  it("names no OK the agent waits for in its notify label or anywhere else on the page", () => {
+    expect(settingsSource).toContain("Notify me when the agent finishes or is blocked while");
+    expect(settingsSource).not.toContain("needs an OK");
+  });
+
   it("hides each switch its capability leaves off", async () => {
     render(<Settings caps={{ ...BASICS, summonHotkey: false }} />);
     expect(await screen.findByLabelText("Start Nyx Agent when you sign in")).toBeInTheDocument();
     expect(screen.queryByLabelText(/from anywhere with/)).toBeNull();
-    expect(screen.getByLabelText(/Notify me when the agent needs an OK/)).toBeInTheDocument();
+    expect(screen.getByLabelText(/Notify me when the agent finishes or is blocked/)).toBeInTheDocument();
   });
 
   it("shows a keychain error instead of hanging", async () => {
@@ -656,5 +690,89 @@ describe("Settings", () => {
     expect(await screen.findByText("disk full")).toBeVisible();
     expect(document.documentElement.dataset.theme).toBeUndefined();
     expect(screen.getByRole("button", { name: "System" })).toHaveAttribute("aria-pressed", "true");
+  });
+
+  it("shows Back and Try again when initial settings load fails, and recovers on retry", async () => {
+    const onClose = vi.fn();
+    api.getSettings.mockRejectedValueOnce("settings file unreadable").mockResolvedValueOnce(shape({}));
+    render(<Settings caps={DESKTOP} onClose={onClose} backTo="Chat" />);
+
+    expect(await screen.findByText("settings file unreadable")).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Back to Chat" }));
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByLabelText("Let Nyx Agent control the desktop")).toBeInTheDocument();
+    expect(screen.queryByText("settings file unreadable")).toBeNull();
+  });
+
+  it("submits the API key when Enter is pressed in the input", async () => {
+    api.setApiKey.mockResolvedValue(shape({ hasApiKey: true }));
+    render(<Settings caps={DESKTOP} />);
+    await openSection("Account");
+
+    const input = await screen.findByLabelText("API key");
+    await userEvent.type(input, "sk-enterkey1234567890{Enter}");
+
+    expect(api.setApiKey).toHaveBeenCalledWith("sk-enterkey1234567890");
+    expect(await screen.findByText("A key is saved.")).toBeInTheDocument();
+  });
+
+  it("falls back to General when goTo targets a section unavailable on this device", async () => {
+    render(<Settings caps={PHONE} goTo={{ section: "autoSetup", n: 1 }} />);
+    expect(await screen.findByRole("heading", { level: 1, name: "General" })).toBeInTheDocument();
+    expect(screen.getByText(GENERAL_EMPTY)).toBeInTheDocument();
+  });
+
+  it("RemoteSettings shows desktop version and renders a Back button when onClose is provided", async () => {
+    const onClose = vi.fn();
+    api.getSettings.mockResolvedValue(shape({ version: "3.10.0" }));
+    render(<Settings caps={WEB} onClose={onClose} backTo="Chat" />);
+
+    expect(await screen.findByText("3.10.0")).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Back to Chat" }));
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("surfaces errors when toggling the Grok CLI proxy fails", async () => {
+    api.getSettings.mockResolvedValue(
+      shape({
+        signedIn: { name: "User", email: "user@example.com" },
+        grokCliProxy: true,
+      }),
+    );
+    api.setGrokCliProxy.mockRejectedValue("proxy toggle failed");
+    render(<Settings caps={{ ...DESKTOP, grokSignIn: true }} />);
+    await openSection("Account");
+
+    const proxyCheckbox = await screen.findByRole("checkbox", { name: /CLI proxy/i });
+    await userEvent.click(proxyCheckbox);
+    expect(api.setGrokCliProxy).toHaveBeenCalledWith(false);
+    expect(await screen.findByText("proxy toggle failed")).toBeVisible();
+  });
+
+  it("shows Priority service tier only when an xAI API key is saved", async () => {
+    const { unmount } = render(<Settings caps={DESKTOP} />);
+    await openSection("Account");
+    expect(await screen.findByText("No key saved yet.")).toBeInTheDocument();
+    expect(screen.queryByText("Priority service tier row")).toBeNull();
+    unmount();
+
+    api.getSettings.mockResolvedValue(shape({ hasApiKey: true }));
+    render(<Settings caps={DESKTOP} />);
+    await openSection("Account");
+    expect(await screen.findByText("A key is saved.")).toBeInTheDocument();
+    expect(screen.getByText("Priority service tier row")).toBeInTheDocument();
+  });
+
+  it("shows Bot Desktop only when desktop control is on", async () => {
+    const { unmount } = render(<Settings caps={DESKTOP} />);
+    expect(await screen.findByLabelText("Let Nyx Agent control the desktop")).toBeInTheDocument();
+    expect(screen.queryByText("Bot desktop row")).toBeNull();
+    unmount();
+
+    api.getSettings.mockResolvedValue(shape({ desktopControl: true }));
+    render(<Settings caps={DESKTOP} />);
+    expect(await screen.findByText("Bot desktop row")).toBeInTheDocument();
   });
 });

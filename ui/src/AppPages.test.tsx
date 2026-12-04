@@ -18,6 +18,7 @@ const api = vi.hoisted(() => ({
   sentTo: [] as string[],
   getCapabilities: vi.fn<() => Promise<Capabilities>>(),
   getSettings: vi.fn<() => Promise<Settings>>(),
+  saveDockLayout: vi.fn(() => Promise.resolve({} as Settings)),
   getMemory: vi.fn<() => Promise<MemoryNotes>>(),
   getStartChat: vi.fn<() => Promise<null>>(),
   // False for a plain browser, true for the desktop app's own window.
@@ -42,7 +43,7 @@ vi.mock("./api", async () => {
   WEB: { ...api.CORE_ONLY, pulse: true, remote: true },
   getCapabilities: api.getCapabilities,
   getSettings: api.getSettings,
-  saveDockLayout: () => Promise.resolve(settings()),
+  saveDockLayout: api.saveDockLayout,
   setDockPanels: () => Promise.resolve(settings()),
   getMemory: api.getMemory,
   getMemoryFiles: () =>
@@ -135,6 +136,7 @@ describe("App pages with dockable panels", () => {
     api.sentTo.length = 0;
     api.getCapabilities.mockReset().mockResolvedValue(api.CORE_ONLY);
     api.getSettings.mockReset().mockResolvedValue(settings());
+    api.saveDockLayout.mockReset().mockResolvedValue(settings());
     api.getMemory.mockReset();
     api.getStartChat.mockReset().mockResolvedValue(null);
     api.shell = false;
@@ -169,6 +171,30 @@ describe("App pages with dockable panels", () => {
     expect(screen.getByRole("tab", { name: "Automations" })).toBeInTheDocument();
     await waitFor(() => expect(screen.getByRole("tab", { name: "Skills" })).toBeInTheDocument());
   });
+
+  it("does not re-fire saveDockLayout IPC on unrelated re-renders when layout content is unchanged", async () => {
+    api.shell = true;
+    api.getSettings.mockResolvedValue(
+      settings({
+        dockPanels: true,
+        dockLayout: {
+          panes: [{ id: "pane-1", tabs: ["chat"], active: 0, share: 1000 }],
+          focused: 0,
+        },
+      }),
+    );
+    const { container } = render(<App />);
+    await waitFor(() => expect(container.querySelectorAll(".dock-pane")).toHaveLength(1));
+    await waitFor(() => expect(api.saveDockLayout).toHaveBeenCalledTimes(1));
+
+    // Trigger an unrelated Chat event (re-renders App) without changing dock layout.
+    await act(async () => {
+      for (const handler of api.chatHandlers) {
+        handler({ conversationId: "shell-1", event: { kind: "text", text: "ping" } });
+      }
+    });
+    expect(api.saveDockLayout).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("App pages", () => {
@@ -177,6 +203,7 @@ describe("App pages", () => {
     api.sentTo.length = 0;
     api.getCapabilities.mockReset().mockResolvedValue(api.CORE_ONLY);
     api.getSettings.mockReset().mockResolvedValue(settings());
+    api.saveDockLayout.mockReset().mockResolvedValue(settings());
     api.getMemory.mockReset();
     api.getStartChat.mockReset().mockResolvedValue(null);
     api.shell = false;

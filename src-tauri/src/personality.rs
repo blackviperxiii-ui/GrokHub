@@ -4,8 +4,8 @@
 
 use std::path::{Path, PathBuf};
 
-use grokhub_agent::voice_session::VoiceConfig;
-use grokhub_core::personality::{self, Emoji, Heat, Personality, Verbosity};
+use nyx_agent::voice_session::VoiceConfig;
+use nyx_core::personality::{self, Emoji, Heat, Personality, Verbosity};
 use serde::{Deserialize, Serialize};
 
 use crate::settings::ShellSettings;
@@ -155,7 +155,7 @@ pub fn speaks_18_plus(config_dir: &Path, settings: &ShellSettings) -> bool {
 /// The xAI voice spoken replies use: the stored default's voice hint when it
 /// names a voice xAI has, else the default voice (as the cabin picks it).
 pub fn speech_voice(config_dir: &Path, settings: &ShellSettings) -> &'static str {
-    grokhub_core::tts_voice(home(config_dir, settings).voice_hint.as_deref())
+    nyx_core::tts_voice(home(config_dir, settings).voice_hint.as_deref())
 }
 
 /// The block a chat's system prompt carries for the stored default. With 18+
@@ -255,7 +255,7 @@ mod tests {
         let page = load(&cfg, &with("", false));
         assert_eq!(page.current, "nyx");
         assert_eq!(page.presets[0].id, "nyx");
-        assert_eq!(page.presets[0].name, grokhub_core::brand::companion_name());
+        assert_eq!(page.presets[0].name, nyx_core::brand::companion_name());
         assert!(page.presets.iter().all(|p| p.id != "default"));
         // A profile saved on the retired "default" preset shows Nyx in use.
         assert_eq!(load(&cfg, &with("default", false)).current, "nyx");
@@ -309,7 +309,7 @@ mod tests {
         assert!(default_voice.starts_with("Personality: Nyx. "));
         assert!(default_voice.contains("not sycophantic"));
         // The closer rides once, at the end of the whole tail (agent.rs).
-        assert!(!default_voice.contains(grokhub_core::talk::VOLATILE_SAFETY_CLOSER));
+        assert!(!default_voice.contains(nyx_core::talk::VOLATILE_SAFETY_CLOSER));
         assert_eq!(voice(&cfg, &with("default", false)), default_voice);
         let pirate = voice(&cfg, &with("pirate", false));
         assert_eq!(pirate, personality::builtin("pirate").prompt_block());

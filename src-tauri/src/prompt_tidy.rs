@@ -50,7 +50,7 @@ fn hint(on: bool, set_up: bool, local_model: bool) -> &'static str {
 
 /// Whether a local engine and model are on disk.
 fn set_up(config_dir: &Path) -> bool {
-    grokhub_agent::route::local_sidecar::resolve_paths(config_dir).is_some()
+    nyx_agent::route::local_sidecar::resolve_paths(config_dir).is_some()
 }
 
 pub fn view(config_dir: &Path) -> TidyView {
@@ -58,7 +58,7 @@ pub fn view(config_dir: &Path) -> TidyView {
 }
 
 fn view_with(config_dir: &Path, set_up: bool) -> TidyView {
-    let routing = grokhub_agent::route::host::read(config_dir);
+    let routing = nyx_agent::route::host::read(config_dir);
     TidyView {
         on: routing.prompt_cleanup,
         available: set_up && routing.local_model,
@@ -73,14 +73,14 @@ pub fn set(config_dir: &Path, on: bool) -> Result<TidyView, String> {
 }
 
 fn set_with(config_dir: &Path, on: bool, set_up: bool) -> Result<TidyView, String> {
-    if on && !grokhub_agent::route::host::read(config_dir).local_model {
+    if on && !nyx_agent::route::host::read(config_dir).local_model {
         return Err(NEEDS_LOCAL.into());
     }
     if on && !set_up {
         return Err(NOT_SET_UP.into());
     }
-    grokhub_core::app_json::patch(config_dir, &[(KEY, json!(on))])?;
-    grokhub_agent::route::host::sync(config_dir);
+    nyx_core::app_json::patch(config_dir, &[(KEY, json!(on))])?;
+    nyx_agent::route::host::sync(config_dir);
     Ok(view_with(config_dir, set_up))
 }
 

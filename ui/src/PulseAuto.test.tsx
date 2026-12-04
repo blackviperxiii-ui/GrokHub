@@ -28,8 +28,7 @@ const CRASH_NOTE =
 const PAUSE = "Pause an automation that keeps failing";
 const PAUSE_NOTE =
   "Changes a GrokHub setting, not your computer. Only after 5 failed runs in a row.";
-const HELD =
-  'Waiting: "When the AI wants to change things" is on "Ask me first".';
+const HELD = "Waiting: tap Pause it on a failing automation's Pulse card once first.";
 
 function shape(crash: boolean, reminders: boolean, pause = false): Shape {
   return {

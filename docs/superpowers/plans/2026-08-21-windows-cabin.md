@@ -24,8 +24,8 @@
 | File | Responsibility |
 |------|----------------|
 | `/home/user/src/GrokHub-Windows/` | New git repo; all later tasks run here |
-| `crates/grokhub-core/src/paths.rs` | `user_home()` HOME/USERPROFILE |
-| `crates/grokhub-core/src/project.rs` | Windows-absolute path expansion |
+| `crates/nyx-core/src/paths.rs` | `user_home()` HOME/USERPROFILE |
+| `crates/nyx-core/src/project.rs` | Windows-absolute path expansion |
 | `crates/grokhub-app/src/config.rs` | `%APPDATA%\GrokHub` |
 | `crates/grokhub-acp/src/locate.rs` | `grok.exe` locate + doctor hint |
 | `crates/grokhub-app/src/host.rs` | PowerShell host + `Path::is_absolute` cites |
@@ -47,7 +47,7 @@
 
 **Interfaces:**
 - Consumes: Linux repo at `/home/user/src/Grok-Hub` committed `HEAD` (includes this plan + the Windows spec). Working-tree dirty files must not be copied.
-- Produces: git repo `/home/user/src/GrokHub-Windows` on `main`, `cargo test -p grokhub-core` green on Linux.
+- Produces: git repo `/home/user/src/GrokHub-Windows` on `main`, `cargo test -p nyx-core` green on Linux.
 
 - [ ] **Step 1: Confirm source commit has the spec and this plan, and WIP is unstaged**
 
@@ -77,7 +77,7 @@ git -c user.name='Maintainer' -c user.email='blackviperxiii-ui@users.noreply.git
 
 - [ ] **Step 3: Baseline tests on the copy (Linux host)**
 
-Run: `cd /home/user/src/GrokHub-Windows && cargo test --locked -p grokhub-core -p grokhub-acp --offline 2>/dev/null || cargo test --locked -p grokhub-core -p grokhub-acp`
+Run: `cd /home/user/src/GrokHub-Windows && cargo test --locked -p nyx-core -p grokhub-acp --offline 2>/dev/null || cargo test --locked -p nyx-core -p grokhub-acp`
 
 Expected: PASS (existing tests).
 
@@ -88,18 +88,18 @@ Expected: PASS (existing tests).
 ### Task 2: `user_home` and Windows config dir
 
 **Files:**
-- Create: `crates/grokhub-core/src/paths.rs`
-- Modify: `crates/grokhub-core/src/lib.rs` (add `pub mod paths;` and `pub use paths::user_home;`)
-- Modify: `crates/grokhub-core/src/project.rs` (`expand_host_path_token_in` absolute check)
+- Create: `crates/nyx-core/src/paths.rs`
+- Modify: `crates/nyx-core/src/lib.rs` (add `pub mod paths;` and `pub use paths::user_home;`)
+- Modify: `crates/nyx-core/src/project.rs` (`expand_host_path_token_in` absolute check)
 - Modify: `crates/grokhub-app/src/config.rs` (`dirs_fallback`)
-- Test: `crates/grokhub-core/src/paths.rs` (inline `#[cfg(test)]`)
+- Test: `crates/nyx-core/src/paths.rs` (inline `#[cfg(test)]`)
 - Test: `crates/grokhub-app/src/config.rs` existing tests plus one Windows-shaped fallback
 
 **Interfaces:**
 - Consumes: none
 - Produces: `pub fn user_home() -> Option<PathBuf>` — `HOME` then `USERPROFILE`. `config::config_dir()` on Windows is `%APPDATA%\GrokHub` when `GROKHUB_CONFIG` is unset. `expand_host_path_token_in` treats `Path::new(tok).is_absolute()` as absolute (so `C:\foo` works).
 
-- [ ] **Step 1: Write the failing tests in `crates/grokhub-core/src/paths.rs`**
+- [ ] **Step 1: Write the failing tests in `crates/nyx-core/src/paths.rs`**
 
 ```rust
 #[cfg(test)]
@@ -143,13 +143,13 @@ fn expand_project_root_keeps_windows_drive_paths() {
 
 - [ ] **Step 2: Run tests to verify they fail**
 
-Run: `cargo test --locked -p grokhub-core -- user_home_prefers_home_then_userprofile expand_project_root_keeps_windows_drive_paths`
+Run: `cargo test --locked -p nyx-core -- user_home_prefers_home_then_userprofile expand_project_root_keeps_windows_drive_paths`
 
 Expected: FAIL compiling `user_home` not found / assertion on `C:\` currently rewritten or rejected because `starts_with('/')` is false and `~` rules do not apply — `expand_host_path_token_in` returns `None` so `expand_project_root` returns the token unchanged. If it already returns `C:\Users\user\proj` unchanged, the test PASSES early; then keep it as a regression lock and still add `user_home`.
 
 - [ ] **Step 3: Implement**
 
-`crates/grokhub-core/src/paths.rs`:
+`crates/nyx-core/src/paths.rs`:
 
 ```rust
 use std::path::PathBuf;
@@ -190,7 +190,7 @@ fn dirs_fallback() -> PathBuf {
             }
         }
     }
-    if let Some(home) = grokhub_core::user_home() {
+    if let Some(home) = nyx_core::user_home() {
         return home.join(".config/GrokHub");
     }
     PathBuf::from(".grokhub")
@@ -199,14 +199,14 @@ fn dirs_fallback() -> PathBuf {
 
 - [ ] **Step 4: Run tests**
 
-Run: `cargo test --locked -p grokhub-core -- user_home_prefers_home_then_userprofile expand_project_root_keeps_windows_drive_paths`
+Run: `cargo test --locked -p nyx-core -- user_home_prefers_home_then_userprofile expand_project_root_keeps_windows_drive_paths`
 
 Expected: PASS. Also `cargo test --locked -p grokhub-app config::tests -- --test-threads=1` still PASS.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/grokhub-core/src/paths.rs crates/grokhub-core/src/lib.rs crates/grokhub-core/src/project.rs crates/grokhub-app/src/config.rs
+git add crates/nyx-core/src/paths.rs crates/nyx-core/src/lib.rs crates/nyx-core/src/project.rs crates/grokhub-app/src/config.rs
 git commit -m "feat: Windows user home and %APPDATA% config dir"
 ```
 
@@ -219,7 +219,7 @@ git commit -m "feat: Windows user home and %APPDATA% config dir"
 - Test: `crates/grokhub-acp/src/locate.rs` `mod tests`
 
 **Interfaces:**
-- Consumes: `grokhub_core::user_home`
+- Consumes: `nyx_core::user_home`
 - Produces: `which(name)` also tries `name.exe` on Windows. `find_grok_scan` order: `GROKHUB_GROK`, PATH `grok`/`grok.exe`, `{user_home}/.grok/bin/grok.exe` (and `grok` on Unix), `{current_exe_dir}/grok.exe`. `grok_home()` is `{user_home}/.grok`. `cabin_grok_home()` is `{config-equivalent}/grok-home` using the same dir as cabin config: Windows `%APPDATA%\GrokHub\grok-home`, else `{user_home}/.config/GrokHub/grok-home`. `doctor_missing_hint()` is `"Grok Build CLI missing — install from x.ai/cli"` on Unix and `"Grok Build CLI missing — irm https://x.ai/cli/install.ps1 | iex"` on Windows.
 
 - [ ] **Step 1: Write failing tests**
@@ -343,7 +343,7 @@ fn find_grok_scan() -> Option<PathBuf> {
     if let Some(p) = which("grok") {
         return Some(p);
     }
-    let home = grokhub_core::user_home()?;
+    let home = nyx_core::user_home()?;
     let p = home.join(".grok").join("bin").join(grok_bin_name());
     if p.is_file() {
         return Some(p);
@@ -360,7 +360,7 @@ fn find_grok_scan() -> Option<PathBuf> {
 }
 
 pub fn grok_home() -> Option<PathBuf> {
-    Some(grokhub_core::user_home()?.join(".grok"))
+    Some(nyx_core::user_home()?.join(".grok"))
 }
 
 pub fn cabin_grok_home() -> Option<PathBuf> {
@@ -375,7 +375,7 @@ fn cabin_config_root() -> Option<PathBuf> {
         let app = std::env::var_os("APPDATA")?;
         return Some(PathBuf::from(app).join("GrokHub"));
     }
-    Some(grokhub_core::user_home()?.join(".config/GrokHub"))
+    Some(nyx_core::user_home()?.join(".config/GrokHub"))
 }
 
 pub fn doctor_missing_hint() -> &'static str {
@@ -413,7 +413,7 @@ git commit -m "feat: locate grok.exe from PATH, %USERPROFILE%\\.grok\\bin, and i
 - Test: `crates/grokhub-app/src/host.rs` `mod tests`
 
 **Interfaces:**
-- Consumes: `grokhub_core::user_home` for `host_working_dir` HOME fallback
+- Consumes: `nyx_core::user_home` for `host_working_dir` HOME fallback
 - Produces: `run_host_stream` spawns `bash -lc` on Unix and `powershell.exe -NoProfile -Command` on Windows. `resolve_host_cite_path` uses `Path::is_absolute()` instead of `starts_with('/')`. `kill_host` unix process-group kill stays `#[cfg(unix)]`.
 
 - [ ] **Step 1: Gate existing bash test; add Windows echo test**
@@ -448,7 +448,7 @@ fn resolve_host_cite_path_keeps_windows_absolute() {
 }
 ```
 
-Change `host_working_dir` / cite tests to use `grokhub_core::user_home()` instead of `env::var("HOME")`.
+Change `host_working_dir` / cite tests to use `nyx_core::user_home()` instead of `env::var("HOME")`.
 
 - [ ] **Step 2: Run tests**
 
@@ -476,9 +476,9 @@ Replace the `Command::new("bash")` block in `run_host_stream` with:
 `resolve_host_cite_path`:
 
 ```rust
-    let expanded = grokhub_core::expand_project_root(
+    let expanded = nyx_core::expand_project_root(
         cited,
-        grokhub_core::user_home()
+        nyx_core::user_home()
             .as_ref()
             .and_then(|p| p.to_str()),
     );
@@ -487,7 +487,7 @@ Replace the `Command::new("bash")` block in `run_host_stream` with:
     }
 ```
 
-`host_working_dir` HOME arg: `grokhub_core::user_home().as_ref().and_then(|p| p.to_str())`.
+`host_working_dir` HOME arg: `nyx_core::user_home().as_ref().and_then(|p| p.to_str())`.
 
 - [ ] **Step 4: Run tests**
 
@@ -861,7 +861,7 @@ Set-Location $Root
 if (-not (Test-Path 'Cargo.toml')) { throw "run from repo root" }
 $Ver = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches.Groups[1].Value
 if (-not $Ver) { throw "version missing" }
-cargo build --release --locked -p grokhub-app -p grokhub-hub
+cargo build --release --locked -p grokhub-app -p nyx-hub
 if (-not (Test-Path 'target/release/grokhub.exe')) { throw "missing grokhub.exe" }
 if (-not (Test-Path 'target/release/grokhub-hub.exe')) { throw "missing grokhub-hub.exe" }
 $Stage = Join-Path $Root 'packaging/windows/stage'
@@ -958,7 +958,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --workspace --locked
-      - run: cargo build --release --locked -p grokhub-app -p grokhub-hub
+      - run: cargo build --release --locked -p grokhub-app -p nyx-hub
       - name: Cabin binaries exist
         shell: pwsh
         run: |

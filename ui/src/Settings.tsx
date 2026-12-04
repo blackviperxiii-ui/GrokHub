@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import "./Settings.css";
+import "./features/settings/Settings.css";
 import {
   clearApiKey,
   getHaltKeys,
@@ -34,7 +34,6 @@ import { KnowMe } from "./KnowMe";
 import { PcHealth } from "./PcHealth";
 import { ProfileSettings } from "./Profile";
 import { PulseAuto } from "./PulseAuto";
-import { PulseSources } from "./PulseSources";
 import { AiModels } from "./AiModels";
 import { LocalAi } from "./LocalAi";
 import { Permissions } from "./Permissions";
@@ -57,6 +56,7 @@ import {
   categories,
   categoryOf,
   categorySections,
+  sections,
   type Section,
 } from "./sections";
 import { Toggle } from "./Toggle";
@@ -68,6 +68,7 @@ import { WorkboardTidy } from "./WorkboardTidy";
 import { LOGO_MARK_URL, PRODUCT_NAME, TAGLINE } from "./brand";
 import { PageShell } from "./LayoutPrimitives";
 import { StatusLine, useNote } from "./ui";
+import { PageBoundary } from "./features/page-boundary/PageBoundary";
 
 export const DESKTOP_NOTE =
   `${PRODUCT_NAME} can see your screen, click and type. A step it can't undo is refused; sending, paying and passwords stay on their rails. Nothing waits for your OK.`;
@@ -109,7 +110,9 @@ export function Settings({
   const [autostart, setAutostartShown] = useState<boolean | null>(null);
   const [key, setKey] = useState("");
   const { note, ok, fail, clear } = useNote();
-  const [section, setSection] = useState<Section>(goTo?.section ?? "general");
+  const available = sections(caps);
+  const pickSection = (wanted?: Section): Section => (wanted && available.includes(wanted) ? wanted : "general");
+  const [section, setSection] = useState<Section>(() => pickSection(goTo?.section));
   const tabs = useRef<HTMLElement>(null);
   const page = useRef<HTMLDivElement>(null);
   const pane = useRef<HTMLDivElement>(null);
@@ -124,7 +127,7 @@ export function Settings({
   const [modelFocus, setModelFocus] = useState(goTo?.model);
   if (goTo && goTo.n !== goToN) {
     setGoToN(goTo.n);
-    setSection(goTo.section);
+    setSection(pickSection(goTo.section));
     setModelFocus(goTo.model);
     clear();
   }
@@ -133,6 +136,11 @@ export function Settings({
   useEffect(() => {
     getSettings().then(setSettings, fail);
   }, [fail]);
+
+  function retryLoad() {
+    clear();
+    getSettings().then(setSettings, fail);
+  }
 
   // Auto setup saves settings (approvals among them) on its own, so after a
   // visit there the copy here is read again before anything writes it back.
@@ -234,9 +242,22 @@ export function Settings({
 
   if (!settings) {
     return (
-      <PageShell className="settings">
+      <PageShell className="settings-page settings">
+        {onClose && (
+          <header className="settings-top">
+            <button type="button" className="settings-back" onClick={onClose}>
+              <span aria-hidden="true">←</span> {backTo ? `Back to ${backTo}` : "Back"}
+            </button>
+            <span className="settings-title">Settings</span>
+          </header>
+        )}
         {note ? (
-          <StatusLine note={note} className="note" />
+          <>
+            <StatusLine note={note} className="note" />
+            <button type="button" onClick={retryLoad}>
+              Try again
+            </button>
+          </>
         ) : (
           <p className="note settings-loading" role="status">
             Loading settings…
@@ -246,7 +267,7 @@ export function Settings({
     );
   }
 
-  if (caps.remote) return <RemoteSettings settings={settings} />;
+  if (caps.remote) return <RemoteSettings settings={settings} onClose={onClose} backTo={backTo} />;
 
   const loaded = settings;
 
@@ -291,68 +312,69 @@ export function Settings({
             <h1>{SECTION_LABELS[section]}</h1>
           </header>
           <section className="settings" aria-label={SECTION_LABELS[section]}>
-            {section === "general" && general()}
-            {section === "account" && account()}
-            <StatusLine note={note} className="note" />
-            {section === "defaults" && <Defaults settings={loaded} onSaved={setSettings} />}
-            {section === "behavior" && (
-              <Behavior
-                tray={caps.tray}
-                onCloseToTray={(closeToTray) => setSettings({ ...loaded, closeToTray })}
-                dock={
-                  inShell()
-                    ? { on: loaded.dockPanels, onToggle: (on) => void flip(() => setDockPanels(on)) }
-                    : null
-                }
-              />
-            )}
-            {section === "behavior" && <ScreenshotExplain />}
-            {section === "behavior" && caps.pulse && (
-              <GameCompanionSetting
-                notifications={Boolean(loaded.notifications && caps.notifications)}
-              />
-            )}
-            {section === "behavior" && <GameWatch />}
-            {section === "behavior" && <LivingWall />}
-            {section === "behavior" && <MemoryRetention />}
-            {section === "behavior" && <ChatArchive />}
-            {section === "behavior" && <WorkboardTidy />}
-            {section === "appearance" && (
-              <Appearance
-                theme={loaded.theme}
-                textSize={Boolean(caps.autoSetup)}
-                onSaved={(theme) => setSettings({ ...loaded, theme })}
-              />
-            )}
-            {section === "personality" && <Personality />}
-            {section === "playbooks" && (
-              <>
-                <Playbooks />
-                <Workflows />
-              </>
-            )}
-            {section === "permissions" && <Permissions />}
-            {section === "privacy" && <Privacy />}
-            {section === "privacy" && <Learned />}
-            {section === "background" && <Background />}
-            {section === "autoSetup" && <AutoSetupPage />}
-            {section === "pcHelpers" && caps.autoSetup && <PcHelpers />}
-            {section === "code" && caps.code && <CodeSettings />}
-            {section === "pulse" && caps.pulse && <Interests />}
-            {section === "pulse" && caps.pulse && <SteamPulseSources />}
-            {section === "pulse" && caps.pulse && caps.localAi && <LocalModelsSource />}
-            {section === "pulse" && caps.pulse && <KnowMe />}
-            {section === "pulse" && caps.pulse && <PulseSources />}
-            {section === "pulse" && caps.pulse && <PulseAuto />}
-            {section === "pulse" && caps.pulse && <PcHealth />}
-            {section === "localAi" && caps.localAi && (
-              <LocalAi focus={modelFocus && goToN !== undefined ? { id: modelFocus, n: goToN } : undefined} />
-            )}
-            {section === "aiModels" && caps.localAi && <AiModels />}
-            {section === "webAccess" && caps.webAccess && <WebAccess />}
-            {section === "labs" && caps.plugins && <Labs />}
-            {section === "errorReports" && <ErrorReports />}
-            {section === "about" && <About version={loaded.version} />}
+            <PageBoundary key={section}>
+              {section === "general" && general()}
+              {section === "account" && account()}
+              <StatusLine note={note} className="note" />
+              {section === "defaults" && <Defaults settings={loaded} onSaved={setSettings} />}
+              {section === "behavior" && (
+                <Behavior
+                  tray={caps.tray}
+                  onCloseToTray={(closeToTray) => setSettings({ ...loaded, closeToTray })}
+                  dock={
+                    inShell()
+                      ? { on: loaded.dockPanels, onToggle: (on) => void flip(() => setDockPanels(on)) }
+                      : null
+                  }
+                />
+              )}
+              {section === "behavior" && <ScreenshotExplain />}
+              {section === "behavior" && caps.pulse && (
+                <GameCompanionSetting
+                  notifications={Boolean(loaded.notifications && caps.notifications)}
+                />
+              )}
+              {section === "behavior" && <GameWatch />}
+              {section === "behavior" && <LivingWall />}
+              {section === "behavior" && <MemoryRetention />}
+              {section === "behavior" && <ChatArchive />}
+              {section === "behavior" && <WorkboardTidy />}
+              {section === "appearance" && (
+                <Appearance
+                  theme={loaded.theme}
+                  textSize={Boolean(caps.autoSetup)}
+                  onSaved={(theme) => setSettings({ ...loaded, theme })}
+                />
+              )}
+              {section === "personality" && <Personality />}
+              {section === "playbooks" && (
+                <>
+                  <Playbooks />
+                  <Workflows />
+                </>
+              )}
+              {section === "permissions" && <Permissions />}
+              {section === "privacy" && <Privacy />}
+              {section === "privacy" && <Learned />}
+              {section === "background" && <Background />}
+              {section === "autoSetup" && caps.autoSetup && <AutoSetupPage />}
+              {section === "pcHelpers" && caps.autoSetup && <PcHelpers />}
+              {section === "code" && caps.code && <CodeSettings />}
+              {section === "pulse" && caps.pulse && <Interests />}
+              {section === "pulse" && caps.pulse && <SteamPulseSources />}
+              {section === "pulse" && caps.pulse && caps.localAi && <LocalModelsSource />}
+              {section === "pulse" && caps.pulse && <KnowMe />}
+              {section === "pulse" && caps.pulse && <PulseAuto />}
+              {section === "pulse" && caps.pulse && <PcHealth />}
+              {section === "localAi" && caps.localAi && (
+                <LocalAi focus={modelFocus && goToN !== undefined ? { id: modelFocus, n: goToN } : undefined} />
+              )}
+              {section === "aiModels" && caps.localAi && <AiModels />}
+              {section === "webAccess" && caps.webAccess && <WebAccess />}
+              {section === "labs" && caps.plugins && <Labs />}
+              {section === "errorReports" && <ErrorReports />}
+              {section === "about" && <About version={loaded.version} />}
+            </PageBoundary>
           </section>
         </div>
         <aside className="settings-side">
@@ -388,7 +410,7 @@ export function Settings({
         </Toggle>
         {settings?.desktopControl && <p className="note warn">{DESKTOP_NOTE}</p>}
         {globalHalt !== null && <p className="note">{globalHalt ? HALT_KEYS_NOTE : HALT_KEYS_LOCAL}</p>}
-        <BotDesktop />
+        {settings?.desktopControl && <BotDesktop />}
         <BrowserAttach />
         {onThisComputer}
       </>
@@ -423,7 +445,7 @@ export function Settings({
             checked={loaded.notifications}
             onChange={(on) => void flip(() => setNotifications(on))}
           >
-            Notify me when the agent needs an OK or finishes while {PRODUCT_NAME} is in the background
+            Notify me when the agent finishes or is blocked while {PRODUCT_NAME} is in the background
           </Toggle>
         )}
       </div>
@@ -446,17 +468,21 @@ export function Settings({
             billingNote={loaded.billingNote}
             grokCliProxy={loaded.grokCliProxy}
             grokCliProxyPaused={loaded.grokCliProxyPaused}
-            onToggleCliProxy={(on) => {
-              void setGrokCliProxy(on).then(setSettings, () => {});
-            }}
+            onToggleCliProxy={(on) => void flip(() => setGrokCliProxy(on))}
             onChange={setSettings}
           />
         )}
-        <PriorityServiceTier />
+        {loaded.hasApiKey && <PriorityServiceTier />}
         <div className="key">
           <h2>{caps.grokSignIn ? "Or use an xAI API key" : "xAI API key"}</h2>
           <p>{loaded.hasApiKey ? "A key is saved." : "No key saved yet."}</p>
-          <div className="key-row">
+          <form
+            className="key-row"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void saveKey();
+            }}
+          >
             <input
               type="password"
               aria-label="API key"
@@ -465,7 +491,7 @@ export function Settings({
               value={key}
               onChange={(e) => setKey(e.target.value)}
             />
-            <button type="button" onClick={saveKey} disabled={!key.trim()}>
+            <button type="submit" disabled={!key.trim()}>
               Save key
             </button>
             {loaded.hasApiKey && (
@@ -473,7 +499,7 @@ export function Settings({
                 Remove key
               </button>
             )}
-          </div>
+          </form>
         </div>
       </>
     );
@@ -502,24 +528,46 @@ export const REMOTE_NOTE =
   `You're using ${PRODUCT_NAME} on your computer from this browser. Change settings and the API key there.`;
 
 /** The web app shows the desktop's settings but can't change them. */
-function RemoteSettings({ settings }: { settings: Shape }) {
+function RemoteSettings({
+  settings,
+  onClose,
+  backTo,
+}: {
+  settings: Shape;
+  onClose?: () => void;
+  backTo?: string;
+}) {
   return (
-    <section className="settings" aria-label="Settings">
-      <p className="note">{REMOTE_NOTE}</p>
-      <dl>
-        <dt>xAI API key</dt>
-        <dd>{settings.hasApiKey ? "Saved on your computer." : "Not set yet."}</dd>
-        <dt>Grok sign-in</dt>
-        <dd>{settings.signedIn ? "Signed in on your computer." : "Not signed in."}</dd>
-      </dl>
-      <h2>{SECTION_LABELS.defaults}</h2>
-      <Defaults settings={settings} readOnly />
-      <h2>{SECTION_LABELS.behavior}</h2>
-      <Behavior tray readOnly />
-      <h2>{SECTION_LABELS.privacy}</h2>
-      <Privacy readOnly />
-      <h2>{SECTION_LABELS.background}</h2>
-      <Background />
-    </section>
+    <PageShell as="section" className="settings-page" aria-label="Settings">
+      {onClose && (
+        <header className="settings-top">
+          <button type="button" className="settings-back" onClick={onClose}>
+            <span aria-hidden="true">←</span> {backTo ? `Back to ${backTo}` : "Back"}
+          </button>
+          <span className="settings-title">Settings</span>
+        </header>
+      )}
+      <div className="settings-pane">
+        <div className="settings">
+          <p className="note">{REMOTE_NOTE}</p>
+          <dl>
+            <dt>xAI API key</dt>
+            <dd>{settings.hasApiKey ? "Saved on your computer." : "Not set yet."}</dd>
+            <dt>Grok sign-in</dt>
+            <dd>{settings.signedIn ? "Signed in on your computer." : "Not signed in."}</dd>
+            <dt>Version</dt>
+            <dd>{settings.version}</dd>
+          </dl>
+          <h2>{SECTION_LABELS.defaults}</h2>
+          <Defaults settings={settings} readOnly />
+          <h2>{SECTION_LABELS.behavior}</h2>
+          <Behavior tray readOnly />
+          <h2>{SECTION_LABELS.privacy}</h2>
+          <Privacy readOnly />
+          <h2>{SECTION_LABELS.background}</h2>
+          <Background />
+        </div>
+      </div>
+    </PageShell>
   );
 }

@@ -1,4 +1,4 @@
-import type { StageOutcome } from "./api";
+import type { StageOutcome } from "./features/api-types/apiTypes";
 import { call as invoke } from "./transport";
 
 /** Explain was tapped after the file was moved or deleted. */

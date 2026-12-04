@@ -1,6 +1,7 @@
 // How the model's thinking folds in a chat, as the cabin drew it
-// (grokhub_core::chat_view). A thought starts open unless Always collapse is
-// on or this chat already folded its thoughts. Collapse folds every thought
+// (nyx_core::chat_view). A thought starts open unless a stored legacy
+// alwaysCollapseThoughts value (no Settings toggle any more) is on or this
+// chat already folded its thoughts. Collapse folds every thought
 // in the chat and keeps new ones folded; Expand opens just the one.
 import type { Item } from "./Chat";
 
@@ -14,7 +15,7 @@ export const THOUGHT_ROW_LABEL = "Thought";
 export const COLLAPSE = "Collapse";
 export const EXPAND = "Expand";
 
-/** Thoughts start folded when Always collapse is on or this chat folded them. */
+/** Thoughts start folded when the legacy stored value is on or this chat folded them. */
 export function startsCollapsed(always: boolean, chatFolded: boolean): boolean {
   return always || chatFolded;
 }

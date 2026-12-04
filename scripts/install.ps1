@@ -38,7 +38,13 @@ function Fail([string]$Why) {
     throw $Why
 }
 
-$ConfigDir = if ($env:GROKHUB_CONFIG) { $env:GROKHUB_CONFIG } else { Join-Path $env:APPDATA 'GrokHub' }
+$ConfigDir = if ($env:NYX_CONFIG -and $env:NYX_CONFIG.Trim()) {
+    $env:NYX_CONFIG.Trim()
+} elseif ($env:GROKHUB_CONFIG -and $env:GROKHUB_CONFIG.Trim()) {
+    $env:GROKHUB_CONFIG.Trim()
+} else {
+    Join-Path $env:APPDATA 'NyxAgent'
+}
 $Receipt = Join-Path $ConfigDir 'channel'
 $Switch = [bool]$Channel
 if (-not $Channel) {
@@ -125,7 +131,7 @@ try {
     if ($LASTEXITCODE -ne 0) { Fail "SHA256SUMS isn't signed by the release key; nothing was installed" }
 
     $line = Get-Content -LiteralPath $sums |
-        Where-Object { $_ -match '^[0-9a-f]{64}  GrokHub-Shell-Setup-[^ ]+\.exe$' } |
+        Where-Object { $_ -match '^[0-9a-f]{64}  (Nyx-Agent-Setup|GrokHub-Shell-Setup)-[^ ]+\.exe$' } |
         Select-Object -First 1
     if (-not $line) { Fail "that release has no Windows installer" }
     $want, $asset = $line -split '  ', 2

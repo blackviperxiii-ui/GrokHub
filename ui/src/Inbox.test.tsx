@@ -25,12 +25,12 @@ const PERMISSION: Decision = {
   hard: false,
 };
 
-const PARK: Decision = {
-  id: "park-1",
-  kind: "park",
-  chatId: "",
-  what: "Delete the file report.txt",
-  hard: true,
+const UNSENT: Decision = {
+  id: "held-1",
+  kind: "unsent",
+  chatId: "chat-1",
+  what: "Not sent: Reply to Sam",
+  hard: false,
 };
 
 describe("Inbox", () => {
@@ -47,22 +47,20 @@ describe("Inbox", () => {
   });
 
   it("shows the needs-attention line and answers a row through its card's path", async () => {
-    api.decisionInbox.mockResolvedValue([PERMISSION, PARK]);
+    api.decisionInbox.mockResolvedValue([PERMISSION, UNSENT]);
     const onOpenChat = vi.fn();
     render(<Inbox onOpenChat={onOpenChat} />);
     expect(await screen.findByText("2 things need a decision. Everything else is on track.")).toBeVisible();
     await userEvent.click(screen.getByRole("button", { name: /2 things need a decision/ }));
     expect(screen.getByText("run_command: cargo test")).toBeVisible();
-    expect(screen.getByText("Port fix")).toBeVisible();
-    expect(screen.getByText("Delete the file report.txt")).toBeVisible();
-    expect(screen.getByText("Desktop session")).toBeVisible();
+    expect(screen.getAllByText("Port fix")).toHaveLength(2);
+    expect(screen.getByText("Not sent: Reply to Sam")).toBeVisible();
     // No Always anywhere in the inbox.
     expect(screen.queryByRole("button", { name: /always/i })).toBeNull();
-    const approves = screen.getAllByRole("button", { name: "Approve" });
-    await userEvent.click(approves[0]);
+    await userEvent.click(screen.getByRole("button", { name: "Approve" }));
     await waitFor(() => expect(api.answerInbox).toHaveBeenCalledWith("chat-1", "c1", "permission", true));
-    await userEvent.click(approves[1]);
-    await waitFor(() => expect(api.answerInbox).toHaveBeenCalledWith("", "park-1", "park", true));
+    await userEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    await waitFor(() => expect(api.answerInbox).toHaveBeenCalledWith("chat-1", "held-1", "unsent", true));
   });
 
   it("an elicit row opens its chat, and its Deny cancels the ask", async () => {

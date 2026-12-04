@@ -5,15 +5,15 @@
 - Notion uses the signed-in connector. GitHub polls with the saved token (`DELIVERY`). Obsidian reads a kanban file in a vault the user picks. The toggle in `board-watch.json` defaults off. A start is `StartOrder` with `StartPermission::Ask`.
 
 ## Quick commands
-- `cargo test -p grokhub-core board_watch --locked -- --test-threads=1`
-- `cargo test -p grokhub-agent board_ --locked -- --test-threads=1`
+- `cargo test -p nyx-core board_watch --locked -- --test-threads=1`
+- `cargo test -p nyx-agent board_ --locked -- --test-threads=1`
 - `cargo test --manifest-path src-tauri/Cargo.toml board_watch --locked -- --test-threads=1`
 
 ## Key files
-- `crates/grokhub-core/src/board_watch.rs`: `tick_board_watch`, `upsert_project`, `set_enabled`.
-- `crates/grokhub-agent/src/board_notion.rs` (`NotionBoard`), `crates/grokhub-agent/src/board_github.rs` (`GithubBoard`), and `crates/grokhub-agent/src/board_obsidian.rs` (`ObsidianBoard`).
-- `crates/grokhub-agent/src/mcp/mod.rs`: `notion_board_call`, `notion_picker_call`.
-- `src-tauri/src/board_watch_cmd.rs` saves the Code tab config. `ui/src/BoardWatchPanel.tsx` shows it. The Code agent reads that same `ProjectBoard` with `board_cards` (`crates/grokhub-agent/src/tools/board_cards.rs`); it does not write the board.
+- `crates/nyx-core/src/board_watch.rs`: `tick_board_watch`, `upsert_project`, `set_enabled`.
+- `crates/nyx-agent/src/board_notion.rs` (`NotionBoard`), `crates/nyx-agent/src/board_github.rs` (`GithubBoard`), and `crates/nyx-agent/src/board_obsidian.rs` (`ObsidianBoard`).
+- `crates/nyx-agent/src/mcp/mod.rs`: `notion_board_call`, `notion_picker_call`.
+- `src-tauri/src/board_watch_cmd.rs` saves the Code tab config. `ui/src/BoardWatchPanel.tsx` shows it. The Code agent reads that same `ProjectBoard` with `board_cards` (`crates/nyx-agent/src/tools/board_cards.rs`); it does not write the board.
 
 ## Change recipe
 - New provider: implement `BoardProvider`, `registry.insert`, and run `exercise_contract`.
@@ -32,4 +32,4 @@
 - Toggle off leaves a claimed card. A failed write is queued and retried. Obsidian claims with `LOCK_MARK`.
 
 ## See also
-- [grokhub-core](grokhub-core.md), [grokhub-agent](grokhub-agent.md)
+- [nyx-core](nyx-core.md), [nyx-agent](nyx-agent.md)

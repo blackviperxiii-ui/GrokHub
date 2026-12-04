@@ -8,7 +8,7 @@
 
 use std::path::Path;
 
-use grokhub_core::work_item::{
+use nyx_core::work_item::{
     clip_line, CHECKPOINT_BLOCKER_MAX, CHECKPOINT_GOAL_MAX, CHECKPOINT_NEXT_MAX,
 };
 use serde::{Deserialize, Serialize};
@@ -128,7 +128,7 @@ pub fn left_off(plan: &str, todos: &[(&str, &str)], blocker: &str, ask: &str) ->
         goal,
         next,
         blocker: clip_line(
-            &grokhub_core::redact::redact_secrets(blocker),
+            &nyx_core::redact::redact_secrets(blocker),
             CHECKPOINT_BLOCKER_MAX,
         ),
     };
@@ -137,11 +137,11 @@ pub fn left_off(plan: &str, todos: &[(&str, &str)], blocker: &str, ask: &str) ->
 
 /// First user ask text from a saved Code tab session, or empty.
 pub fn first_ask(config_dir: &Path, conversation_id: &str) -> String {
-    let _config = grokhub_agent::perm::ConfigGuard::set(config_dir);
-    let Ok(info) = grokhub_agent::load_session(conversation_id) else {
+    let _config = nyx_agent::perm::ConfigGuard::set(config_dir);
+    let Ok(info) = nyx_agent::load_session(conversation_id) else {
         return String::new();
     };
-    for (role, text) in grokhub_agent::shown_pairs(&info) {
+    for (role, text) in nyx_agent::shown_pairs(&info) {
         if role == "user" {
             let text = text.trim();
             if !text.is_empty() {
@@ -169,7 +169,7 @@ pub fn record(config_dir: &Path, conversation_id: &str, blocker: Option<&str>) {
     };
     let plan = lead::read_plan(config_dir, conversation_id).unwrap_or_default();
     let ask = first_ask(config_dir, conversation_id);
-    let todos = grokhub_agent::todos_for(conversation_id);
+    let todos = nyx_agent::todos_for(conversation_id);
     let pairs: Vec<(&str, &str)> = todos
         .iter()
         .map(|todo| (todo.status.as_str(), todo.content.as_str()))
@@ -192,9 +192,9 @@ mod tests {
 
     fn temp_dir(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "grokhub-code-keep-{name}-{}-{}",
+            "nyx-code-keep-{name}-{}-{}",
             std::process::id(),
-            grokhub_core::now_ms()
+            nyx_core::now_ms()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("temp dir");

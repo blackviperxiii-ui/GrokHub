@@ -11,7 +11,7 @@ import {
 import { CheckTimeline } from "./CheckTimeline";
 import { ExternalLink } from "./ui";
 import { PILL_LABEL, gatePill, railState, triesLabel, type WorkflowCard } from "./WorkflowRail";
-import "./Code.css";
+import "./features/code/Code.css";
 
 export type Evidence =
   | { kind: "link"; href: string }

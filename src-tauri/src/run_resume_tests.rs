@@ -1,10 +1,10 @@
 use super::*;
 use std::path::PathBuf;
 
-use grokhub_agent::{ClientError, PermMode, ResponsesRequest, StreamEvent, TurnOutput};
-use grokhub_core::wire::PermissionMode;
-use grokhub_core::work_resume::InterruptCause;
-use grokhub_core::{BoardStatus, WorkStep};
+use nyx_agent::{ClientError, PermMode, ResponsesRequest, StreamEvent, TurnOutput};
+use nyx_core::wire::PermissionMode;
+use nyx_core::work_resume::InterruptCause;
+use nyx_core::{BoardStatus, WorkStep};
 
 const NOW: u64 = 1_800_000_000_000;
 const HOUR: u64 = 60 * 60 * 1000;
@@ -13,7 +13,7 @@ fn temp_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "grokhub-shell-run-resume-{name}-{}-{}",
         std::process::id(),
-        grokhub_core::now_ms()
+        nyx_core::now_ms()
     ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("temp dir");
@@ -23,19 +23,19 @@ fn temp_dir(name: &str) -> PathBuf {
 /// A card the shell ran in `mode` on session `s-1` and grok-4.7, cut by a restart.
 fn interrupted(id: &str, kind: WorkKind, mode: PermissionMode) -> BoardCard {
     let mut c = BoardCard::new(&format!("Card {id}"), "", "");
-    c.origin = Some(grokhub_core::WorkOrigin::Agent);
+    c.origin = Some(nyx_core::WorkOrigin::Agent);
     c.id = id.to_string();
     c.status = BoardStatus::InProgress;
     c.run = true;
     c.steps = vec![
         WorkStep {
             text: "Fetch the feed".into(),
-            status: grokhub_core::StepStatus::Done,
+            status: nyx_core::StepStatus::Done,
             ..Default::default()
         },
         WorkStep {
             text: "Write the digest".into(),
-            status: grokhub_core::StepStatus::Doing,
+            status: nyx_core::StepStatus::Doing,
             ..Default::default()
         },
     ];
@@ -58,7 +58,7 @@ fn card(dir: &Path, id: &str) -> BoardCard {
 }
 
 fn notes(dir: &Path, id: &str) -> Vec<String> {
-    grokhub_core::work_item::read_work_log(&wr::work_dir(dir), id)
+    nyx_core::work_item::read_work_log(&wr::work_dir(dir), id)
         .into_iter()
         .map(|e| e.text)
         .collect()
@@ -68,7 +68,7 @@ const ALWAYS: RunGate = RunGate {
     mode: PermMode::Always,
     readonly: false,
     desktop: false,
-    origin: grokhub_agent::web_origin::RunOrigin::Window,
+    origin: nyx_agent::web_origin::RunOrigin::Window,
 };
 
 fn intact_s1(session: &str) -> bool {
@@ -323,7 +323,7 @@ fn an_auto_resume_waits_for_room_and_for_a_game_to_end() {
     let bg = interrupted("b-1", WorkKind::Background, PermissionMode::Ask);
     let desk = interrupted("e-1", WorkKind::Episode, PermissionMode::Ask);
     assert!(!waits(&bg, 0, false, None));
-    assert!(waits(&bg, grokhub_core::BG_TASK_MAX, false, None));
+    assert!(waits(&bg, nyx_core::BG_TASK_MAX, false, None));
     // A game holds the desktop: only a run that may drive it waits.
     assert!(!waits(&bg, 0, false, Some("A game is running")));
     assert!(waits(&bg, 0, true, Some("A game is running")));
@@ -516,7 +516,7 @@ fn a_run_whose_card_you_moved_leaves_it_where_you_put_it() {
 /// the desktop.
 #[test]
 fn a_card_a_browser_wrote_resumes_without_the_desktop() {
-    use grokhub_agent::web_origin::{mark_card, CardPart, RunOrigin};
+    use nyx_agent::web_origin::{mark_card, CardPart, RunOrigin};
     let dir = temp_dir("web-card");
     let always = PermissionMode::AlwaysApprove;
     seed(

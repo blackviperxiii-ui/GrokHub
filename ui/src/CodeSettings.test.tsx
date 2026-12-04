@@ -2,11 +2,10 @@ import { Activity } from "react";
 import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { CODE_SETTINGS_NONE, CodeSettings, DEPLOY_SETTINGS_NONE, SHIP_MODE_ASK, SHIP_MODE_AUTO, SHIP_SETTINGS_RULES } from "./CodeSettings";
+import { CODE_SETTINGS_NOTE, CodeSettings, DEPLOY_SETTINGS_NOTE, SHIP_SETTINGS_RULES } from "./CodeSettings";
+import codeSettingsSource from "./CodeSettings.tsx?raw";
 
 const api = vi.hoisted(() => ({
-  codeTestRemembered: vi.fn<() => Promise<{ command: string | null }>>(),
-  codeTestForget: vi.fn<() => Promise<{ command: string | null }>>(),
   getCodeShip: vi.fn(),
   saveCodeShip: vi.fn(),
   codeSecretList: vi.fn(() => Promise.resolve({ names: [] as string[] })),
@@ -14,7 +13,6 @@ const api = vi.hoisted(() => ({
   codeSecretDelete: vi.fn(),
   codeDeployPlan: vi.fn(),
   codeDeploySave: vi.fn(),
-  codeDeployForget: vi.fn(),
   vstackSyncStatus: vi.fn(),
   vstackSyncNow: vi.fn(),
 }));
@@ -22,7 +20,6 @@ const api = vi.hoisted(() => ({
 vi.mock("./api", () => api);
 
 const SHIP = {
-  mode: "ask" as const,
   autoBase: "beta",
   hosts: { github: true, other: false },
   extraProtected: ["main"],
@@ -32,9 +29,6 @@ const SHIP = {
 const DEPLOY_OFF = {
   deployEnabled: false,
   command: "",
-  needsConfirm: true,
-  remembered: null as string | null,
-  mode: "ask" as const,
   blocked: "Deploy is off for this project. Turn it on in Settings → Code.",
 };
 
@@ -64,12 +58,9 @@ const settle = () => act(() => new Promise<void>((done) => setTimeout(done, 0)))
 
 describe("Settings → Code", () => {
   beforeEach(() => {
-    api.codeTestRemembered.mockReset();
-    api.codeTestForget.mockReset();
     api.getCodeShip.mockReset();
     api.codeDeployPlan.mockReset();
     api.codeDeploySave.mockReset();
-    api.codeDeployForget.mockReset();
     api.vstackSyncStatus.mockReset();
     api.vstackSyncNow.mockReset();
     api.codeDeployPlan.mockResolvedValue(DEPLOY_OFF);
@@ -80,58 +71,40 @@ describe("Settings → Code", () => {
     api.saveCodeShip.mockImplementation((ship: typeof SHIP) => Promise.resolve(ship));
   });
 
-  it("shows the remembered command and forgets it when the toggle is turned off", async () => {
-    api.codeTestRemembered.mockResolvedValue({ command: "cargo test" });
-    api.codeTestForget.mockResolvedValue({ command: null });
+  it("has no ask mode, no always-asks text and no remember toggles", async () => {
     render(<CodeSettings />);
-    expect(await screen.findByText(/Remembered command/)).toHaveTextContent("cargo test");
-    const toggle = screen.getByRole("switch", { name: "Remember this project's test command" });
-    expect(toggle).toHaveAttribute("aria-checked", "true");
-    await userEvent.click(toggle);
-    expect(api.codeTestForget).toHaveBeenCalledTimes(1);
-    expect(await screen.findByText(CODE_SETTINGS_NONE)).toBeInTheDocument();
-    expect(screen.getByRole("switch", { name: "Remember this project's test command" })).toHaveAttribute(
-      "aria-checked",
-      "false",
-    );
+    expect(await screen.findByText(SHIP_SETTINGS_RULES)).toBeInTheDocument();
+    expect(screen.getByText(CODE_SETTINGS_NOTE)).toBeInTheDocument();
+    expect(screen.getByText(DEPLOY_SETTINGS_NOTE)).toBeInTheDocument();
+    expect(screen.queryAllByRole("radio")).toEqual([]);
+    expect(screen.queryByRole("switch", { name: "Remember this project's test command" })).toBeNull();
+    expect(screen.queryByRole("switch", { name: "Remember this project's deploy command" })).toBeNull();
+    expect(document.body).not.toHaveTextContent(/always asks/i);
   });
 
-  it("leaves the forget toggle off and disabled when nothing is remembered", async () => {
-    api.codeTestRemembered.mockResolvedValue({ command: null });
-    render(<CodeSettings />);
-    expect(await screen.findByText(CODE_SETTINGS_NONE)).toBeInTheDocument();
-    const toggle = screen.getByRole("switch", { name: "Remember this project's test command" });
-    expect(toggle).toHaveAttribute("aria-checked", "false");
-    expect(toggle).toBeDisabled();
+  it("the source has no Ask mode and no always-asks text", () => {
+    expect(codeSettingsSource).not.toContain("Ask before every push and PR");
+    expect(codeSettingsSource).not.toContain("(always asks)");
   });
 
-  it("saves the push mode, PR base and protected branches", async () => {
-    api.codeTestRemembered.mockResolvedValue({ command: null });
+  it("saves the PR base, protected branches and other hosts", async () => {
     render(<CodeSettings />);
-    const ask = await screen.findByRole("radio", { name: SHIP_MODE_ASK });
-    expect(ask).toBeChecked();
-    expect(screen.getByText(SHIP_SETTINGS_RULES)).toBeInTheDocument();
-    await userEvent.click(screen.getByRole("radio", { name: SHIP_MODE_AUTO }));
-    expect(api.saveCodeShip).toHaveBeenLastCalledWith({ ...SHIP, mode: "autoBeta" });
-    expect(await screen.findByRole("radio", { name: SHIP_MODE_AUTO })).toBeChecked();
-    const extra = screen.getByRole("textbox", { name: "Also protected" });
+    const extra = await screen.findByRole("textbox", { name: "Also protected" });
     await userEvent.clear(extra);
     await userEvent.type(extra, "main, release");
     await userEvent.click(screen.getByRole("button", { name: "Save" }));
-    expect(api.saveCodeShip).toHaveBeenLastCalledWith({ ...SHIP, mode: "autoBeta", extraProtected: ["main", "release"] });
-    const other = screen.getByRole("switch", { name: "Push to git hosts other than GitHub (always asks)" });
+    expect(api.saveCodeShip).toHaveBeenLastCalledWith({ ...SHIP, extraProtected: ["main", "release"] });
+    const other = screen.getByRole("switch", { name: "Push to git hosts other than GitHub" });
     expect(other).toHaveAttribute("aria-checked", "false");
     await userEvent.click(other);
     expect(api.saveCodeShip).toHaveBeenLastCalledWith({
       ...SHIP,
-      mode: "autoBeta",
       extraProtected: ["main", "release"],
       hosts: { github: true, other: true },
     });
   });
 
   it("keeps a typed PR base and protected list when the page shows again", async () => {
-    api.codeTestRemembered.mockResolvedValue({ command: null });
     const view = render(<Shown shown />);
     const base = await screen.findByRole("textbox", { name: "PR base" });
     await userEvent.clear(base);
@@ -139,18 +112,16 @@ describe("Settings → Code", () => {
     const extra = screen.getByRole("textbox", { name: "Also protected" });
     await userEvent.clear(extra);
     await userEvent.type(extra, "release");
-    api.getCodeShip.mockResolvedValue({ ...SHIP, mode: "autoBeta", autoBase: "next", extraProtected: ["main", "stable"] });
+    api.getCodeShip.mockResolvedValue({ ...SHIP, autoBase: "next", extraProtected: ["main", "stable"] });
     view.rerender(<Shown shown={false} />);
     view.rerender(<Shown shown />);
     await waitFor(() => expect(api.getCodeShip).toHaveBeenCalledTimes(2));
     await settle();
     expect(screen.getByRole("textbox", { name: "PR base" })).toHaveValue("develop");
     expect(screen.getByRole("textbox", { name: "Also protected" })).toHaveValue("release");
-    expect(screen.getByRole("radio", { name: SHIP_MODE_AUTO })).toBeChecked();
   });
 
   it("an untouched PR base and protected list take the fresh values when the page shows again", async () => {
-    api.codeTestRemembered.mockResolvedValue({ command: null });
     const view = render(<Shown shown />);
     expect(await screen.findByRole("textbox", { name: "PR base" })).toHaveValue("beta");
     expect(screen.getByRole("textbox", { name: "Also protected" })).toHaveValue("main");
@@ -162,7 +133,6 @@ describe("Settings → Code", () => {
   });
 
   it("keeps a typed deploy command when the page shows again", async () => {
-    api.codeTestRemembered.mockResolvedValue({ command: null });
     const on = { ...DEPLOY_OFF, deployEnabled: true, command: "npm run deploy", blocked: null };
     api.codeDeployPlan.mockResolvedValue(on);
     const view = render(<Shown shown />);
@@ -170,18 +140,16 @@ describe("Settings → Code", () => {
     expect(box).toHaveValue("npm run deploy");
     await userEvent.clear(box);
     await userEvent.type(box, "make deploy-staging");
-    api.codeDeployPlan.mockResolvedValue({ ...on, command: "npm run release", remembered: "npm run release" });
+    api.codeDeployPlan.mockResolvedValue({ ...on, command: "npm run release" });
     view.rerender(<Shown shown={false} />);
     view.rerender(<Shown shown />);
     await waitFor(() => expect(api.codeDeployPlan).toHaveBeenCalledTimes(2));
     await settle();
     expect(screen.getByRole("textbox", { name: "Deploy command" })).toHaveValue("make deploy-staging");
-    expect(screen.getByText("npm run release")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Save deploy command" })).toBeEnabled();
   });
 
   it("an untouched deploy command takes the fresh one when the page shows again", async () => {
-    api.codeTestRemembered.mockResolvedValue({ command: null });
     const on = { ...DEPLOY_OFF, deployEnabled: true, command: "npm run deploy", blocked: null };
     api.codeDeployPlan.mockResolvedValue(on);
     const view = render(<Shown shown />);
@@ -194,45 +162,31 @@ describe("Settings → Code", () => {
   });
 
   it("shows why a PR base was refused", async () => {
-    api.codeTestRemembered.mockResolvedValue({ command: null });
     api.saveCodeShip.mockRejectedValue("The PR base can't be main: main is never pushed to.");
     render(<CodeSettings />);
     const base = await screen.findByRole("textbox", { name: "PR base" });
     await userEvent.clear(base);
-    await userEvent.type(base, "main");
-    await userEvent.click(screen.getByRole("button", { name: "Save" }));
+    await userEvent.type(base, "main{Enter}");
     expect(await screen.findByText("The PR base can't be main: main is never pushed to.")).toBeInTheDocument();
   });
-  it("deploy is off by default, and turning it on saves the typed command", async () => {
-    api.codeTestRemembered.mockResolvedValue({ command: null });
-    api.codeDeploySave.mockResolvedValue({ deployEnabled: true, command: "npm run deploy" });
+
+  it("hides deploy command controls while deploy is off, then shows and saves them on Enter when turned on", async () => {
+    api.codeDeploySave.mockResolvedValue({ deployEnabled: true, command: "" });
     render(<CodeSettings />);
     const toggle = await screen.findByRole("switch", { name: "Let the Code tab deploy this project" });
     expect(toggle).toHaveAttribute("aria-checked", "false");
-    api.codeDeployPlan.mockResolvedValue({ ...DEPLOY_OFF, deployEnabled: true, command: "npm run deploy", blocked: null });
-    await userEvent.type(screen.getByRole("textbox", { name: "Deploy command" }), "npm run deploy");
+    expect(screen.queryByRole("textbox", { name: "Deploy command" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Save deploy command" })).toBeNull();
+    api.codeDeployPlan.mockResolvedValue({ ...DEPLOY_OFF, deployEnabled: true, command: "", blocked: null });
     await userEvent.click(toggle);
+    expect(api.codeDeploySave).toHaveBeenLastCalledWith(true, "");
+    const cmd = await screen.findByRole("textbox", { name: "Deploy command" });
+    api.codeDeployPlan.mockResolvedValue({ ...DEPLOY_OFF, deployEnabled: true, command: "npm run deploy", blocked: null });
+    await userEvent.type(cmd, "npm run deploy{Enter}");
     expect(api.codeDeploySave).toHaveBeenLastCalledWith(true, "npm run deploy");
-    expect(await screen.findByRole("switch", { name: "Let the Code tab deploy this project" })).toHaveAttribute(
-      "aria-checked",
-      "true",
-    );
-  });
-
-  it("shows the remembered deploy command and forgets it when the toggle is turned off", async () => {
-    api.codeTestRemembered.mockResolvedValue({ command: null });
-    const on = { ...DEPLOY_OFF, deployEnabled: true, command: "npm run deploy", blocked: null };
-    api.codeDeployPlan.mockResolvedValue({ ...on, remembered: "npm run deploy" });
-    api.codeDeployForget.mockResolvedValue({ ...on, remembered: null });
-    render(<CodeSettings />);
-    expect(await screen.findByText(/Remembered command/)).toHaveTextContent("Remembered command: npm run deploy");
-    await userEvent.click(screen.getByRole("switch", { name: "Remember this project's deploy command" }));
-    expect(api.codeDeployForget).toHaveBeenCalledTimes(1);
-    expect(await screen.findByText(DEPLOY_SETTINGS_NONE)).toBeInTheDocument();
   });
 
   it("shows vstack version/commit, last sync state, and runs manual Sync now", async () => {
-    api.codeTestRemembered.mockResolvedValue({ command: null });
     api.vstackSyncNow.mockResolvedValue({
       ...VSTACK_DEFAULT,
       source: "synced",

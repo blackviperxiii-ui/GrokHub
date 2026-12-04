@@ -1,11 +1,11 @@
 //! Workboard (shell parity): the cabin's kanban of cards from the same
-//! `workboard.json`, with the same `grokhub_core::workboard` types and rules,
+//! `workboard.json`, with the same `nyx_core::workboard` types and rules,
 //! so a card added or moved in either shows in both. Work puts the card's
 //! first message in the main chat box and moves the card to Doing; nothing
 //! is sent for you. Each card also has its own chat (Say, Stop), and queued
 //! cards start on their own once nothing else runs (`card_chat.rs`).
 //!
-//! Every change goes through `grokhub_core::work_file`: the one board lock
+//! Every change goes through `nyx_core::work_file`: the one board lock
 //! that the cabin, the shell and the agent's `work_*` tools all take, a
 //! re-read under it, and the per-card merge (the higher `rev` wins), so no
 //! writer loses another's change. A file that does not parse is an error and
@@ -23,17 +23,17 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use grokhub_agent::web_origin::{self, CardPart, RunOrigin};
-use grokhub_core::scheduler_lease::{lease_fresh, read_lease, LeaseOwner};
-use grokhub_core::work_file::{
+use nyx_agent::web_origin::{self, CardPart, RunOrigin};
+use nyx_core::scheduler_lease::{lease_fresh, read_lease, LeaseOwner};
+use nyx_core::work_file::{
     board_stamp, delete_archived_board, read_board, read_tidy, read_work_log_tail,
     set_auto_delete_days, sweep_board, update_board, TidyRun,
 };
-use grokhub_core::work_item::{remove_work_log, DAY_MS, IDLE_ARCHIVE_MS, SWEEP_EVERY_MS};
-use grokhub_core::work_resume as res;
-use grokhub_core::work_triage::{self as wt, end_rank, in_column};
-use grokhub_core::workflow::{GateKind, Verdict};
-use grokhub_core::{
+use nyx_core::work_item::{remove_work_log, DAY_MS, IDLE_ARCHIVE_MS, SWEEP_EVERY_MS};
+use nyx_core::work_resume as res;
+use nyx_core::work_triage::{self as wt, end_rank, in_column};
+use nyx_core::workflow::{GateKind, Verdict};
+use nyx_core::{
     BoardCard, BoardStatus, KanbanColumn, StepStatus, WorkKind, WorkLogEvent, WorkOrigin,
 };
 use serde::{Deserialize, Serialize};
@@ -179,7 +179,7 @@ pub struct Card {
     pub due_at: Option<u64>,
     /// The card as one mission (Doing or Blocked): checklist, status and
     /// header, projected from its steps, checkpoint and newest outcome.
-    pub mission: Option<grokhub_core::MissionView>,
+    pub mission: Option<nyx_core::MissionView>,
     /// The gated workflow it runs; none on a plain card.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workflow: Option<WorkflowFace>,
@@ -475,7 +475,7 @@ fn swept_for(config_dir: &Path, cards: &[BoardCard]) -> Option<Swept> {
 }
 
 /// The notice line for a sweep, as the cabin's bell words it.
-pub fn sweep_text(report: &grokhub_core::SweepReport) -> Option<String> {
+pub fn sweep_text(report: &nyx_core::SweepReport) -> Option<String> {
     let done = report.archived_done.len();
     let idle = report.archived_idle.len();
     let plural = |n: usize| if n == 1 { "card" } else { "cards" };
@@ -535,7 +535,7 @@ pub fn start_sweeper(config_dir: PathBuf) {
     std::thread::spawn(move || {
         let mut first = true;
         loop {
-            if sweep_tick(&config_dir, grokhub_core::now_ms(), first).is_ok() {
+            if sweep_tick(&config_dir, nyx_core::now_ms(), first).is_ok() {
                 first = false;
             }
             std::thread::sleep(SWEEP_LOOK);
@@ -549,10 +549,10 @@ pub fn undo_sweep(config_dir: &Path) -> Result<Page, String> {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(config_dir);
-    let now = grokhub_core::now_ms();
+    let now = nyx_core::now_ms();
     let ((), page) = change(config_dir, |cards| {
         for id in note.iter().flat_map(|n| &n.ids) {
-            grokhub_core::restore_work_card(cards, id, now);
+            nyx_core::restore_work_card(cards, id, now);
         }
         Ok(())
     })?;
@@ -580,7 +580,7 @@ pub fn delete_archived(config_dir: &Path, days: u32) -> Result<Page, String> {
         &path,
         &work_dir(config_dir),
         u64::from(days) * DAY_MS,
-        grokhub_core::now_ms(),
+        nyx_core::now_ms(),
     )?;
     Ok(page(config_dir, &cards, board_stamp(&path)))
 }
@@ -632,7 +632,7 @@ fn page(config_dir: &Path, cards: &[BoardCard], stamp: u64) -> Page {
         stamp,
         swept: swept_for(config_dir, cards),
         queue_note: (crate::card_chat::any_queued(cards)
-            && !cabin_open(config_dir, grokhub_core::now_ms()))
+            && !cabin_open(config_dir, nyx_core::now_ms()))
         .then(crate::card_chat::queue_wait)
         .flatten(),
     }
@@ -659,7 +659,7 @@ pub fn active_card_pin(config_dir: &Path, conversation_id: &str) -> Option<Strin
         return None;
     }
     let cards = read_board(&board_path).ok()?;
-    grokhub_core::active_card_for_thread(&cards, conversation_id).map(grokhub_core::card_pin_block)
+    nyx_core::active_card_for_thread(&cards, conversation_id).map(nyx_core::card_pin_block)
 }
 
 /// The file's mtime, so the view reloads only after a save.
@@ -689,7 +689,7 @@ pub fn add(config_dir: &Path, title: &str, detail: &str) -> Result<Page, String>
 }
 
 /// [`add`], with the words from `by`: a paired browser's card is marked as
-/// its words before it is saved ([`grokhub_agent::web_origin`]).
+/// its words before it is saved ([`nyx_agent::web_origin`]).
 pub fn add_by(config_dir: &Path, title: &str, detail: &str, by: RunOrigin) -> Result<Page, String> {
     if title.trim().is_empty() {
         return Err("Type a title first.".into());
@@ -745,7 +745,7 @@ fn replace_left_off(cards: &mut [BoardCard], id: &str, part: CardPart) {
     let Some(c) = cards.iter_mut().find(|c| c.id == id) else {
         return;
     };
-    let (title, next) = (c.title.clone(), grokhub_core::work_run::next_step(&c.steps));
+    let (title, next) = (c.title.clone(), nyx_core::work_run::next_step(&c.steps));
     let Some(cp) = c.checkpoint.as_mut() else {
         return;
     };
@@ -785,7 +785,7 @@ fn apply(cards: &mut Vec<BoardCard>, id: &str, act: &Act, now: u64) -> Result<bo
             changed
         }
         Act::Notes { notes } => {
-            let notes = grokhub_core::clean_card_notes(notes);
+            let notes = nyx_core::clean_card_notes(notes);
             let changed = cards[i].notes != notes;
             cards[i].notes = notes;
             changed
@@ -866,9 +866,9 @@ fn apply(cards: &mut Vec<BoardCard>, id: &str, act: &Act, now: u64) -> Result<bo
                 false
             }
         }
-        Act::Archive => grokhub_core::archive_work_card(cards, id, now),
-        Act::Restore => grokhub_core::restore_work_card(cards, id, now),
-        Act::Delete => grokhub_core::delete_work_card(cards, id),
+        Act::Archive => nyx_core::archive_work_card(cards, id, now),
+        Act::Restore => nyx_core::restore_work_card(cards, id, now),
+        Act::Delete => nyx_core::delete_work_card(cards, id),
     };
     // A change you made is yours, so the sweep leaves the card.
     let yours = matches!(
@@ -889,7 +889,7 @@ fn apply(cards: &mut Vec<BoardCard>, id: &str, act: &Act, now: u64) -> Result<bo
             | Act::Due { .. }
     );
     if changed && yours {
-        grokhub_core::mark_touched(cards, id, now);
+        nyx_core::mark_touched(cards, id, now);
     }
     Ok(changed)
 }
@@ -901,7 +901,7 @@ pub fn act(config_dir: &Path, id: &str, act: Act) -> Result<Page, String> {
 /// [`act`], by `by`. A paired browser's write of a card's words marks that
 /// part before it is saved. A person's save of a part here (Unblock clears
 /// what it waits on) takes off the mark it saw, so a browser's write that
-/// lands after it keeps its mark ([`grokhub_agent::web_origin::card_saved_here`]),
+/// lands after it keeps its mark ([`nyx_agent::web_origin::card_saved_here`]),
 /// and replaces what a browser wrote with it ([`replace_left_off`]).
 pub fn act_by(config_dir: &Path, id: &str, act: Act, by: RunOrigin) -> Result<Page, String> {
     if let Act::Edit { title, .. } = &act {
@@ -915,7 +915,7 @@ pub fn act_by(config_dir: &Path, id: &str, act: Act, by: RunOrigin) -> Result<Pa
             writes(&act).or(matches!(act, Act::Unblock).then_some(CardPart::Blocker))
         }
     };
-    let now = grokhub_core::now_ms();
+    let now = nyx_core::now_ms();
     let ((changed, seen, pre_thread, post_thread), page) = change(config_dir, |cards| {
         let pre_thread = cards
             .iter()
@@ -943,18 +943,18 @@ pub fn act_by(config_dir: &Path, id: &str, act: Act, by: RunOrigin) -> Result<Pa
         Act::ToggleStep { index, done } if changed => {
             if let Some(conv) = post_thread.as_deref() {
                 let status = if *done { "completed" } else { "pending" };
-                let _ = grokhub_agent::set_todo_status(conv, *index, status);
+                let _ = nyx_agent::set_todo_status(conv, *index, status);
             }
         }
         Act::Cancel => {
             if let Some(conv) = pre_thread.as_deref() {
-                grokhub_agent::cancel_session(conv);
-                let _ = grokhub_agent::cancel_open_todos(conv);
+                nyx_agent::cancel_session(conv);
+                let _ = nyx_agent::cancel_open_todos(conv);
             }
         }
         Act::Archive | Act::Delete => {
             if let Some(conv) = pre_thread.as_deref() {
-                let _ = grokhub_agent::cancel_open_todos(conv);
+                let _ = nyx_agent::cancel_open_todos(conv);
             }
         }
         _ => {}
@@ -968,22 +968,22 @@ pub fn act_by(config_dir: &Path, id: &str, act: Act, by: RunOrigin) -> Result<Pa
 /// Like [`work`], optionally binding the card to `conversation_id` so the run's
 /// todos mirror onto the card automatically.
 pub fn work_in(config_dir: &Path, id: &str, conversation_id: Option<&str>) -> Result<Work, String> {
-    let now = grokhub_core::now_ms();
+    let now = nyx_core::now_ms();
     let bind = conversation_id
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
     let session_rows = bind
         .as_deref()
-        .map(grokhub_agent::todos_for)
+        .map(nyx_agent::todos_for)
         .unwrap_or_default();
     let ((prompt, card_snapshot), page) = change(config_dir, |cards| {
         let i = find(cards, id)?;
         // Agent: do this → Now. A card in Done or Blocked still opens its chat.
         if wt::assign_now(cards, id).is_ok() {
-            grokhub_core::mark_touched(cards, id, now);
+            nyx_core::mark_touched(cards, id, now);
         }
-        let prompt = grokhub_core::card_work_prompt(&cards[i]);
+        let prompt = nyx_core::card_work_prompt(&cards[i]);
         let to_doing = cards[i].status != BoardStatus::Done
             && cards[i].automation.is_none()
             && cards[i].status.column() != Some(KanbanColumn::Doing);
@@ -999,7 +999,7 @@ pub fn work_in(config_dir: &Path, id: &str, conversation_id: Option<&str>) -> Re
                 .iter()
                 .map(|t| (t.content.clone(), t.status.clone(), t.how.clone()))
                 .collect();
-            grokhub_core::work_run::mirror_todo_rows(c, &pairs, now);
+            nyx_core::work_run::mirror_todo_rows(c, &pairs, now);
         }
         if to_doing {
             c.status = BoardStatus::InProgress;
@@ -1011,7 +1011,7 @@ pub fn work_in(config_dir: &Path, id: &str, conversation_id: Option<&str>) -> Re
     if session_rows.is_empty() && !card_snapshot.steps.is_empty() {
         if let Some(ref conv) = bind {
             if card_snapshot.thread_id.as_deref() == Some(conv.as_str()) {
-                grokhub_agent::seed_session_from_card(conv, &card_snapshot);
+                nyx_agent::seed_session_from_card(conv, &card_snapshot);
             }
         }
     }
@@ -1029,14 +1029,14 @@ pub fn sync_session_todos(
     if conv.is_empty() {
         return Ok(false);
     }
-    let now = grokhub_core::now_ms();
+    let now = nyx_core::now_ms();
     let (changed, _) = change(config_dir, |cards| {
         let mut any = false;
         for c in cards
             .iter_mut()
             .filter(|c| c.status != BoardStatus::Dismissed && c.thread_id.as_deref() == Some(conv))
         {
-            if grokhub_core::work_run::mirror_todo_rows(c, todos, now) {
+            if nyx_core::work_run::mirror_todo_rows(c, todos, now) {
                 any = true;
             }
         }
@@ -1055,11 +1055,11 @@ pub fn add_from_session(
     if conv.is_empty() {
         return Err("Conversation id is required.".into());
     }
-    let todos = grokhub_agent::todos_for(conv);
+    let todos = nyx_agent::todos_for(conv);
     if todos.is_empty() {
         return Err("This session has no to-dos to add yet.".into());
     }
-    let session_title = grokhub_agent::load_session(conv)
+    let session_title = nyx_agent::load_session(conv)
         .ok()
         .map(|info| info.title)
         .filter(|t| !t.trim().is_empty());
@@ -1078,13 +1078,13 @@ pub fn add_from_session(
     let all_done = todos
         .iter()
         .all(|t| matches!(t.status.as_str(), "completed" | "cancelled"));
-    let now = grokhub_core::now_ms();
+    let now = nyx_core::now_ms();
     let (_, page) = change(config_dir, |cards| {
         if let Some(existing) = cards
             .iter_mut()
             .find(|c| c.status != BoardStatus::Dismissed && c.thread_id.as_deref() == Some(conv))
         {
-            grokhub_core::work_run::mirror_todo_rows(existing, &pairs, now);
+            nyx_core::work_run::mirror_todo_rows(existing, &pairs, now);
             existing.touched = true;
             return Ok(());
         }
@@ -1103,7 +1103,7 @@ pub fn add_from_session(
         new.thread_id = Some(conv.to_string());
         new.status = target_status;
         new.rank = end_rank(cards, target_col);
-        grokhub_core::work_run::mirror_todo_rows(&mut new, &pairs, now);
+        nyx_core::work_run::mirror_todo_rows(&mut new, &pairs, now);
         cards.push(new);
         Ok(())
     })?;
@@ -1127,13 +1127,13 @@ pub(crate) async fn session_toggle_todo(
     conversation_id: String,
     index: usize,
     done: bool,
-) -> Result<Vec<grokhub_agent::TodoItem>, String> {
+) -> Result<Vec<nyx_agent::TodoItem>, String> {
     use tauri::Emitter as _;
     let dir = state.config_dir.clone();
     let conv = conversation_id.clone();
     let rows = crate::off_main(move || {
         let status = if done { "completed" } else { "pending" };
-        let rows = grokhub_agent::set_todo_status(&conv, index, status)?;
+        let rows = nyx_agent::set_todo_status(&conv, index, status)?;
         let pairs: Vec<(String, String, Option<String>)> = rows
             .iter()
             .map(|t| (t.content.clone(), t.status.clone(), t.how.clone()))
@@ -1142,9 +1142,9 @@ pub(crate) async fn session_toggle_todo(
         Ok::<_, String>(rows)
     })
     .await??;
-    let wire: Vec<grokhub_core::wire::TodoWire> = rows
+    let wire: Vec<nyx_core::wire::TodoWire> = rows
         .iter()
-        .map(|t| grokhub_core::wire::TodoWire {
+        .map(|t| nyx_core::wire::TodoWire {
             id: t.id.clone(),
             content: t.content.clone(),
             status: t.status.clone(),
@@ -1221,7 +1221,7 @@ pub fn make_recurring(
     config_dir: &Path,
     id: &str,
     choice: usize,
-    clock: grokhub_core::LocalClock,
+    clock: nyx_core::LocalClock,
     by: crate::automations::RunOrigin,
 ) -> Result<Page, String> {
     let ((seed, words), _) = update_board(&path(config_dir), |cards| {
@@ -1263,10 +1263,10 @@ pub fn resume(
     config_dir: &Path,
     id: &str,
     new_conversation: &str,
-    mode: grokhub_core::wire::PermissionMode,
+    mode: nyx_core::wire::PermissionMode,
 ) -> Result<Resume, String> {
-    use grokhub_core::work_run as wr;
-    let now = grokhub_core::now_ms();
+    use nyx_core::work_run as wr;
+    let now = nyx_core::now_ms();
     let ((conversation_id, prompt, same, attempt, kept, card_snapshot), page) =
         change(config_dir, |cards| {
             let i = find(cards, id)?;
@@ -1290,8 +1290,8 @@ pub fn resume(
             start_card_run(config_dir, cards, id, &conversation)?;
             // The block names the cut, so it is built before the resume clears it.
             let prompt = res::resume_block(&cards[i]);
-            grokhub_core::mark_touched(cards, id, now);
-            grokhub_core::resume_inflight_card(cards, id, &conversation);
+            nyx_core::mark_touched(cards, id, now);
+            nyx_core::resume_inflight_card(cards, id, &conversation);
             let c = &mut cards[i];
             let kept = res::resume_mode(&c.run_state.mode, mode);
             res::begin_resume(c, now);
@@ -1308,8 +1308,8 @@ pub fn resume(
                 c.clone(),
             ))
         })?;
-    if !card_snapshot.steps.is_empty() && grokhub_agent::todos_for(&conversation_id).is_empty() {
-        grokhub_agent::seed_session_from_card(&conversation_id, &card_snapshot);
+    if !card_snapshot.steps.is_empty() && nyx_agent::todos_for(&conversation_id).is_empty() {
+        nyx_agent::seed_session_from_card(&conversation_id, &card_snapshot);
     }
     // Its turn's end settles the card, and that turn runs no looser than kept.
     crate::card_chat::note_card_chat(&conversation_id);
@@ -1321,7 +1321,7 @@ pub fn resume(
     };
     let log = |kind: &str, text: &str| {
         let _ =
-            grokhub_core::work_item::append_work_log(&work_dir(config_dir), id, now, kind, text);
+            nyx_core::work_item::append_work_log(&work_dir(config_dir), id, now, kind, text);
     };
     log(wr::LOG_NOTE, note);
     log(wr::LOG_START, &format!("attempt {attempt}"));
@@ -1336,14 +1336,14 @@ pub fn resume(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use grokhub_core::work_item::append_work_log;
-    use grokhub_core::{Checkpoint, WorkStep};
+    use nyx_core::work_item::append_work_log;
+    use nyx_core::{Checkpoint, WorkStep};
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "grokhub-shell-board-{name}-{}-{}",
             std::process::id(),
-            grokhub_core::now_ms()
+            nyx_core::now_ms()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("temp dir");
@@ -1653,11 +1653,11 @@ mod tests {
         assert!(moved[0].rev > cabin_base[0].rev);
 
         // The cabin edits b from its stale copy and saves through the merge.
-        let base = grokhub_core::work_item::board_base(&cabin_base);
+        let base = nyx_core::work_item::board_base(&cabin_base);
         let mut mine = cabin_base.clone();
         mine[1].notes = "check the cable".into();
-        grokhub_core::work_item::stamp_changes(&mut mine, &base, 1);
-        let merged = grokhub_core::work_item::merge_cards(&base, &mine, &moved);
+        nyx_core::work_item::stamp_changes(&mut mine, &base, 1);
+        let merged = nyx_core::work_item::merge_cards(&base, &mine, &moved);
         cabin_writes(&config, &merged);
 
         let b = load(&config).unwrap();
@@ -1679,7 +1679,7 @@ mod tests {
         assert!(add(&dir, "New", "").is_err());
         assert!(act(&dir, "w-1", Act::Archive).is_err());
         assert!(work(&dir, "w-1").is_err());
-        let ask = grokhub_core::wire::PermissionMode::Ask;
+        let ask = nyx_core::wire::PermissionMode::Ask;
         assert!(resume(&dir, "w-1", "shell-x", ask).is_err());
         assert_eq!(
             std::fs::read_to_string(path(&dir)).expect("kept"),
@@ -1704,7 +1704,7 @@ mod tests {
     #[test]
     fn the_shell_sweep_archives_without_a_model_and_undo_restores() {
         let dir = temp_dir("sweep");
-        let now = grokhub_core::now_ms();
+        let now = nyx_core::now_ms();
         let mut agent = board_card("agent", BoardStatus::Done);
         agent.origin = Some(WorkOrigin::Agent);
         agent.created_ms = now - 2 * DAY_MS;
@@ -1752,9 +1752,9 @@ mod tests {
 
     #[test]
     fn the_shell_leaves_the_sweep_to_an_open_cabin() {
-        use grokhub_core::scheduler_lease::{write_lease, SchedulerLease};
+        use nyx_core::scheduler_lease::{write_lease, SchedulerLease};
         let dir = temp_dir("sweep-cabin");
-        let now = grokhub_core::now_ms();
+        let now = nyx_core::now_ms();
         let mut agent = board_card("agent", BoardStatus::Done);
         agent.origin = Some(WorkOrigin::Agent);
         agent.created_ms = now - 2 * DAY_MS;
@@ -1785,7 +1785,7 @@ mod tests {
     #[test]
     fn bulk_delete_takes_archived_cards_and_logs_and_never_the_board() {
         let dir = temp_dir("bulk");
-        let now = grokhub_core::now_ms();
+        let now = nyx_core::now_ms();
         let archived = |id: &str, ago: u64| {
             let mut c = board_card(id, BoardStatus::Dismissed);
             c.archived_ms = now - ago;
@@ -2001,7 +2001,7 @@ mod tests {
                 huge,
             ],
         );
-        let always = grokhub_core::wire::PermissionMode::AlwaysApprove;
+        let always = nyx_core::wire::PermissionMode::AlwaysApprove;
         let r = resume(&config, "p", "shell-new", always).unwrap();
         assert_eq!(
             (r.conversation_id.as_str(), r.background),
@@ -2036,7 +2036,7 @@ mod tests {
         );
         // Its resume turn runs no looser than the card's kept mode, though
         // Approvals is Always; a kept `ask` reads as Auto.
-        use grokhub_agent::PermMode;
+        use nyx_agent::PermMode;
         assert_eq!(
             crate::card_chat::turn_mode("shell-p", PermMode::Always),
             PermMode::Auto
@@ -2074,7 +2074,7 @@ mod tests {
         );
         let long = resume(&config, "h", "shell-h", always).unwrap().prompt;
         assert!(
-            long.len() <= grokhub_core::work_resume::RESUME_BLOCK_MAX,
+            long.len() <= nyx_core::work_resume::RESUME_BLOCK_MAX,
             "{}",
             long.len()
         );
@@ -2243,7 +2243,7 @@ mod tests {
 
     #[test]
     fn a_queued_card_shows_why_it_waits_until_the_cabin_opens() {
-        use grokhub_core::scheduler_lease::{write_lease, SchedulerLease};
+        use nyx_core::scheduler_lease::{write_lease, SchedulerLease};
         let config = temp_dir("queue");
         let mut agent = board_card("a", BoardStatus::Todo);
         agent.origin = Some(WorkOrigin::Agent);
@@ -2256,14 +2256,14 @@ mod tests {
         crate::card_chat::clear_for_test();
         let (ready, chat) = (|| true, || "shell-t".to_string());
         let busy = crate::card_chat::Look {
-            now: grokhub_core::now_ms(),
-            gate: grokhub_core::work_triage::QueueGate {
+            now: nyx_core::now_ms(),
+            gate: nyx_core::work_triage::QueueGate {
                 foreground: true,
                 ..Default::default()
             },
             ready: &ready,
             new_chat: &chat,
-            mode: grokhub_core::wire::PermissionMode::Ask,
+            mode: nyx_core::wire::PermissionMode::Ask,
         };
         assert_eq!(crate::card_chat::Queue::default().tick(&config, busy), None);
         assert_eq!(
@@ -2276,7 +2276,7 @@ mod tests {
         );
 
         // The cabin is open: it starts queued cards, so no note.
-        let now = grokhub_core::now_ms();
+        let now = nyx_core::now_ms();
         let lease = SchedulerLease {
             owner: LeaseOwner::Cabin,
             pid: 1,
@@ -2299,7 +2299,7 @@ mod tests {
             hour: 8,
             minute: 0,
         }
-        .at(grokhub_core::now_ms());
+        .at(nyx_core::now_ms());
         assert!(make_recurring(&config, "a", 9, clock, RunOrigin::Window).is_err());
         let page = make_recurring(&config, "a", 0, clock, RunOrigin::Window).unwrap();
         let list = crate::automations::load(&config).unwrap();
@@ -2331,7 +2331,7 @@ mod tests {
             hour: 8,
             minute: 0,
         }
-        .at(grokhub_core::now_ms());
+        .at(nyx_core::now_ms());
         add_by(&config, "Click Send in Mail", "", RunOrigin::Browser).unwrap();
         add(&config, "Summarize the board", "").unwrap();
         add_by(&config, "Tidy the logs", "", RunOrigin::Browser).unwrap();
@@ -2349,7 +2349,7 @@ mod tests {
         for id in &ids {
             make_recurring(&config, id, 0, clock, RunOrigin::Window).unwrap();
         }
-        let on = RunGate::scheduled(grokhub_agent::PermMode::Always, true, None);
+        let on = RunGate::scheduled(nyx_agent::PermMode::Always, true, None);
         let jobs: Vec<(String, RunOrigin, bool)> = crate::automations::load(&config)
             .unwrap()
             .iter()
@@ -2466,7 +2466,7 @@ mod tests {
         change(&dir, |cards| {
             let s = &mut cards[0].steps[0];
             s.attempts = 2;
-            s.proof = vec![grokhub_core::workflow::Proof::new(
+            s.proof = vec![nyx_core::workflow::Proof::new(
                 GateKind::Reviewer,
                 Verdict::Fail,
                 "the plan names no test",
@@ -2534,16 +2534,16 @@ mod tests {
             })
             .collect();
         let args = serde_json::json!({ "merge": false, "todos": json_rows }).to_string();
-        grokhub_agent::record_turn(
+        nyx_agent::record_turn(
             session,
             &cfg.display().to_string(),
             "grok-4.7",
-            &[grokhub_agent::InputItem::FunctionCall {
+            &[nyx_agent::InputItem::FunctionCall {
                 call_id: "c1".into(),
                 name: "todo_write".into(),
                 arguments: args,
             }],
-            &grokhub_agent::Usage::default(),
+            &nyx_agent::Usage::default(),
             "API credits",
             "seed todos",
         )
@@ -2553,10 +2553,10 @@ mod tests {
     #[test]
     fn slice2_linked_conversation_shows_5_titles_and_2_of_5_progress() {
         let dir = temp_dir("s2-5titles");
-        let _guard = grokhub_agent::perm::ConfigGuard::set(&dir);
+        let _guard = nyx_agent::perm::ConfigGuard::set(&dir);
         let page = add(&dir, "Ship todos sync", "").unwrap();
         let card_id = lane(&page, Lane::Todo)[0].id.clone();
-        let conv = format!("shell-s2-{}", grokhub_core::now_ms());
+        let conv = format!("shell-s2-{}", nyx_core::now_ms());
         let worked = work_in(&dir, &card_id, Some(&conv)).unwrap();
         assert_eq!(
             lane(&worked.page, Lane::Doing)[0].chat.as_deref(),
@@ -2615,8 +2615,8 @@ mod tests {
     #[test]
     fn slice2_checking_row_on_card_flips_session_and_session_flips_card() {
         let dir = temp_dir("s2-bidir");
-        let _guard = grokhub_agent::perm::ConfigGuard::set(&dir);
-        let conv = format!("shell-s2-bidir-{}", grokhub_core::now_ms());
+        let _guard = nyx_agent::perm::ConfigGuard::set(&dir);
+        let conv = format!("shell-s2-bidir-{}", nyx_core::now_ms());
         seed_session_todos(
             &dir,
             &conv,
@@ -2652,11 +2652,11 @@ mod tests {
             .find(|c| c.id == card_id)
             .unwrap();
         assert_eq!(updated.progress, [3, 5]);
-        let sess_rows = grokhub_agent::todos_for(&conv);
+        let sess_rows = nyx_agent::todos_for(&conv);
         assert_eq!(sess_rows[2].status, "completed");
 
         // Flipping row 4 (index 3) in the session flips the linked card step to done.
-        let sess_rows = grokhub_agent::set_todo_status(&conv, 3, "completed").unwrap();
+        let sess_rows = nyx_agent::set_todo_status(&conv, 3, "completed").unwrap();
         let pairs: Vec<(String, String, Option<String>)> = sess_rows
             .iter()
             .map(|t| (t.content.clone(), t.status.clone(), t.how.clone()))
@@ -2675,8 +2675,8 @@ mod tests {
     #[test]
     fn slice2_cancelling_card_cancels_open_session_rows() {
         let dir = temp_dir("s2-cancel");
-        let _guard = grokhub_agent::perm::ConfigGuard::set(&dir);
-        let conv = format!("shell-s2-cancel-{}", grokhub_core::now_ms());
+        let _guard = nyx_agent::perm::ConfigGuard::set(&dir);
+        let conv = format!("shell-s2-cancel-{}", nyx_core::now_ms());
         seed_session_todos(
             &dir,
             &conv,
@@ -2698,7 +2698,7 @@ mod tests {
         assert_eq!(card.steps[1].status, "skipped");
         assert_eq!(card.steps[2].status, "skipped");
 
-        let sess = grokhub_agent::todos_for(&conv);
+        let sess = nyx_agent::todos_for(&conv);
         assert_eq!(sess[0].status, "completed");
         assert_eq!(sess[1].status, "cancelled");
         assert_eq!(sess[2].status, "cancelled");
@@ -2708,8 +2708,8 @@ mod tests {
     #[test]
     fn slice2_unlinking_card_leaves_both_copies_intact() {
         let dir = temp_dir("s2-unlink");
-        let _guard = grokhub_agent::perm::ConfigGuard::set(&dir);
-        let conv = format!("shell-s2-unlink-{}", grokhub_core::now_ms());
+        let _guard = nyx_agent::perm::ConfigGuard::set(&dir);
+        let conv = format!("shell-s2-unlink-{}", nyx_core::now_ms());
         seed_session_todos(
             &dir,
             &conv,
@@ -2731,7 +2731,7 @@ mod tests {
             .unwrap();
         assert!(card.chat.is_none());
         assert_eq!(card.steps.len(), 5);
-        assert_eq!(grokhub_agent::todos_for(&conv).len(), 5);
+        assert_eq!(nyx_agent::todos_for(&conv).len(), 5);
 
         // Checking row 5 on the unlinked card no longer flips the session row.
         act(
@@ -2743,14 +2743,14 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(grokhub_agent::todos_for(&conv)[4].status, "pending");
+        assert_eq!(nyx_agent::todos_for(&conv)[4].status, "pending");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn card_run_system_prompt_pins_title_and_acceptance_across_off_goal_turn() {
         let dir = temp_dir("card-pin-prompt");
-        let _cfg = grokhub_agent::perm::ConfigGuard::set(&dir);
+        let _cfg = nyx_agent::perm::ConfigGuard::set(&dir);
         let conv = "chat-card-pin-1";
         let page = add(&dir, "Ship Order 0.1197 Slice 2", "Keep the agent on the card").unwrap();
         let card_id = lane(&page, Lane::Todo)[0].id.clone();
@@ -2782,7 +2782,7 @@ mod tests {
     #[test]
     fn work_in_seeds_session_todos_from_card_steps() {
         let dir = temp_dir("work-in-seeds-todos");
-        let conv = format!("chat-seed-{}", grokhub_core::now_ms());
+        let conv = format!("chat-seed-{}", nyx_core::now_ms());
         let page = add(&dir, "Seeded Card", "").unwrap();
         let card_id = lane(&page, Lane::Todo)[0].id.clone();
         change(&dir, |cards| {
@@ -2797,7 +2797,7 @@ mod tests {
         .unwrap();
 
         let _work = work_in(&dir, &card_id, Some(&conv)).unwrap();
-        let todos = grokhub_agent::todos_for(&conv);
+        let todos = nyx_agent::todos_for(&conv);
         assert_eq!(todos.len(), 3, "{todos:?}");
         assert_eq!(todos[0].content, "Step 1");
         assert_eq!(todos[0].status, "in_progress");

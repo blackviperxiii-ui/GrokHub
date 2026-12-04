@@ -19,10 +19,10 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use grokhub_agent::ModelClient;
-use grokhub_core::amr::{dream_report_path, ModelDreamOpts, MODEL_DREAM_OUTPUT_TOKEN_CAP};
-use grokhub_core::scheduler_lease::{read_lease, shell_may_fire};
-use grokhub_core::{
+use nyx_agent::ModelClient;
+use nyx_core::amr::{dream_report_path, ModelDreamOpts, MODEL_DREAM_OUTPUT_TOKEN_CAP};
+use nyx_core::scheduler_lease::{read_lease, shell_may_fire};
+use nyx_core::{
     ActOutcome, HeartbeatPace, HeartbeatThrottle, PaceGate, ProactiveAct, PACE_NORMAL,
 };
 
@@ -105,7 +105,7 @@ where
             let mut state = NightState::default();
             loop {
                 std::thread::sleep(TICK);
-                let now = grokhub_core::now_ms();
+                let now = nyx_core::now_ms();
                 let offset = crate::scheduler::utc_offset()
                     .or_else(|| crate::pulse_feed::state(&config_dir).utc_offset_min);
                 let look = look(
@@ -146,7 +146,7 @@ pub fn look(
     let Some(offset) = offset_min else {
         return Look::NoClock;
     };
-    let _config = grokhub_agent::perm::ConfigGuard::set(config_dir);
+    let _config = nyx_agent::perm::ConfigGuard::set(config_dir);
     let clock = crate::scheduler::local_clock(now, offset);
     let hour = crate::self_review::dream_hour(config_dir);
     let due = clock.hour >= hour;
@@ -154,7 +154,7 @@ pub fn look(
     let mut lessons = false;
     if due && state.lessons_day.as_deref() != Some(today.as_str()) {
         state.lessons_day = Some(today.clone());
-        lessons = grokhub_agent::episode::lessons::dream_store(config_dir, now).is_ok();
+        lessons = nyx_agent::episode::lessons::dream_store(config_dir, now).is_ok();
     }
     // Respect the heartbeat pace (off, day/hour caps, backoff, min interval),
     // as in the cabin. Busy and Halt already held or return before this.
@@ -194,7 +194,7 @@ pub fn look(
 fn review_tonight(
     config_dir: &Path,
     today: &str,
-    clock: &grokhub_core::LocalClock,
+    clock: &nyx_core::LocalClock,
     hour: u32,
     now: u64,
     model: &Model<'_>,
@@ -206,7 +206,7 @@ fn review_tonight(
         called.set(true);
         crate::pulse_feed::ask_as(
             client.as_ref(),
-            grokhub_core::model_for_mode("balanced"),
+            nyx_core::model_for_mode("balanced"),
             "background:review",
             &[
                 ("system".to_string(), system.to_string()),
@@ -234,10 +234,10 @@ fn review_tonight(
 
 /// Tonight's dream over the pinned config folder's memory repo.
 fn dream_tonight(config_dir: &Path, today: &str, now: u64, model: &Model<'_>) -> Dream {
-    if !grokhub_agent::amr_enabled() {
+    if !nyx_agent::amr_enabled() {
         return Dream::Legacy;
     }
-    if !grokhub_agent::memory_writes_enabled() {
+    if !nyx_agent::memory_writes_enabled() {
         return Dream::WritesOff;
     }
     // Held through the model call too, so `/dream` says one is running
@@ -245,7 +245,7 @@ fn dream_tonight(config_dir: &Path, today: &str, now: u64, model: &Model<'_>) ->
     let _one = crate::memory::DREAM
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let store = grokhub_agent::amr_store();
+    let store = nyx_agent::amr_store();
     if dream_report_path(&store, today).is_file() {
         return Dream::AlreadyDone;
     }
@@ -254,7 +254,7 @@ fn dream_tonight(config_dir: &Path, today: &str, now: u64, model: &Model<'_>) ->
     }
     let opts = crate::memory::dream_opts(Some(today));
     // Signed out, the model pass is skipped and the plain dream runs.
-    let client = grokhub_agent::dream_model_enabled()
+    let client = nyx_agent::dream_model_enabled()
         .then(model)
         .and_then(Result::ok);
     let Some(client) = client else {
@@ -267,10 +267,10 @@ fn dream_tonight(config_dir: &Path, today: &str, now: u64, model: &Model<'_>) ->
         enabled: true,
         output_token_cap: MODEL_DREAM_OUTPUT_TOKEN_CAP,
     };
-    match grokhub_agent::sleep_dream(
+    match nyx_agent::sleep_dream(
         client.as_ref(),
-        &grokhub_agent::CancelToken::new(),
-        grokhub_agent::DEFAULT_MODEL,
+        &nyx_agent::CancelToken::new(),
+        nyx_agent::DEFAULT_MODEL,
         config_dir,
         &store,
         now,
@@ -305,7 +305,7 @@ fn last_send(config_dir: &Path) -> Option<u64> {
 /// `haltHoldMin` minutes after the stamp (`heartbeat` in `app.json`, 15 by
 /// default; 0 holds until you send), or until you send a message after it.
 pub(crate) fn halted(config_dir: &Path, now: u64) -> bool {
-    let Some(stamp) = grokhub_core::desktop_mcp::read_halt_stamp_in(config_dir) else {
+    let Some(stamp) = nyx_core::desktop_mcp::read_halt_stamp_in(config_dir) else {
         return false;
     };
     halt_holds(stamp, last_send(config_dir), &pace(config_dir), now)
@@ -323,7 +323,7 @@ fn halt_holds(stamp: u64, sent: Option<u64>, pace: &HeartbeatPace, now: u64) -> 
 
 /// The cabin's `heartbeat` pace from `app.json`; the default when missing.
 fn pace(config_dir: &Path) -> HeartbeatPace {
-    grokhub_core::app_json::read(config_dir)
+    nyx_core::app_json::read(config_dir)
         .ok()
         .and_then(|m| m.get("heartbeat").cloned())
         .and_then(|v| serde_json::from_value(v).ok())

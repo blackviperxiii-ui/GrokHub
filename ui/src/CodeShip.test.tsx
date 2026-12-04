@@ -1,20 +1,20 @@
 import "@testing-library/jest-dom/vitest";
 import { Activity } from "react";
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { CodeActivityEntry, CodeShipPlan } from "./api";
 
 const api = vi.hoisted(() => ({
   codeShipPlan: vi.fn<(action: "push" | "pr", conversationId?: string) => Promise<CodeShipPlan>>(),
-  codeShipRun: vi.fn<(action: "push" | "pr", confirmed: boolean, command?: string | null, conversationId?: string) => Promise<{ command: string; exit: number; output: string; summary: string }>>(),
+  codeShipRun: vi.fn<(action: "push" | "pr", command?: string | null, conversationId?: string) => Promise<{ command: string; exit: number; output: string; summary: string }>>(),
   codeNewBranch: vi.fn<(name: string, conversationId?: string) => Promise<string>>(),
   codeActivity: vi.fn<(conversationId?: string) => Promise<CodeActivityEntry[]>>(),
 }));
 
 vi.mock("./api", () => api);
 
-import { CodeShip, SHIP_CONFIRM_PR, SHIP_CONFIRM_PUSH, SHIP_NO_ACTIVITY, SHIP_RULES, SHIP_SKIPS_HOOK } from "./CodeShip";
+import { CodeShip, SHIP_NOTE, SHIP_NO_ACTIVITY, SHIP_RULES, SHIP_SKIPS_HOOK } from "./CodeShip";
 
 function plan(action: "push" | "pr", over: Partial<CodeShipPlan> = {}): CodeShipPlan {
   return {
@@ -24,9 +24,7 @@ function plan(action: "push" | "pr", over: Partial<CodeShipPlan> = {}): CodeShip
       action === "push"
         ? "git push --porcelain origin HEAD:refs/heads/code/fix"
         : "gh pr create --base beta --head code/fix --fill",
-    needsConfirm: true,
     blocked: null,
-    mode: "ask",
     autoBase: "beta",
     appMade: true,
     prUrl: null,
@@ -63,30 +61,22 @@ describe("Code tab → Push and PR", () => {
     });
   });
 
-  it("in the agent window every call names the session, and a push asks even when the plan needs no confirm", async () => {
+  it("in the agent window every call names the session, and push and PR run with no confirm", async () => {
     const sha = "4444444444444444444444444444444444444444";
     const command = `git push --porcelain --no-recurse-submodules --no-signed origin ${sha}:refs/heads/code/fix`;
-    api.codeShipPlan.mockImplementation((action) =>
-      Promise.resolve(action === "push" ? plan("push", { command, needsConfirm: false }) : plan("pr")),
-    );
+    api.codeShipPlan.mockImplementation((action) => Promise.resolve(action === "push" ? plan("push", { command }) : plan("pr")));
     api.codeShipRun.mockResolvedValue({ command, exit: 0, output: "", summary: "Pushed 44444444 to code/fix on origin." });
     api.codeNewBranch.mockResolvedValue("code/two");
     render(<CodeShip conversationId="shell-c1" />);
 
     await userEvent.click(await screen.findByRole("button", { name: "Push code/fix" }));
-    const card = await screen.findByRole("group", { name: SHIP_CONFIRM_PUSH });
-    expect(within(card).getByLabelText("Command to run")).toHaveTextContent(command);
-    expect(api.codeShipRun).not.toHaveBeenCalled();
-    await userEvent.click(within(card).getByRole("button", { name: "Push" }));
-    expect(api.codeShipRun.mock.calls).toEqual([["push", true, command, "shell-c1"]]);
     expect(await screen.findByText("Pushed 44444444 to code/fix on origin.")).toBeInTheDocument();
+    expect(api.codeShipRun.mock.calls).toEqual([["push", command, "shell-c1"]]);
 
-    // The PR asks with its command and Cancel runs nothing.
     await userEvent.click(screen.getByRole("button", { name: "Open PR into beta" }));
-    const pr = await screen.findByRole("group", { name: SHIP_CONFIRM_PR });
-    expect(within(pr).getByLabelText("Command to run")).toHaveTextContent("gh pr create --base beta --head code/fix --fill");
-    await userEvent.click(within(pr).getByRole("button", { name: "Cancel" }));
-    expect(api.codeShipRun).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(api.codeShipRun).toHaveBeenCalledTimes(2));
+    expect(api.codeShipRun.mock.calls[1]).toEqual(["pr", "gh pr create --base beta --head code/fix --fill", "shell-c1"]);
+    expect(screen.queryByRole("group", { name: /\?$/ })).toBeNull();
 
     // The commit made in the Tasks panel is pushed on its own branch, so the
     // card offers no other: a new branch would leave the commit behind.
@@ -107,45 +97,32 @@ describe("Code tab → Push and PR", () => {
     expect(screen.getByLabelText("New branch")).toBeInTheDocument();
   });
 
-  it("says on the push card when the repo's pre-push hook will not run", async () => {
+  it("says when the repo's pre-push hook will not run", async () => {
     api.codeShipPlan.mockResolvedValue(plan("push", { skipsHook: true }));
     render(<CodeShip />);
-    await userEvent.click(await screen.findByRole("button", { name: "Push" }));
-    const card = await screen.findByRole("group", { name: SHIP_CONFIRM_PUSH });
-    expect(within(card).getByText(SHIP_SKIPS_HOOK)).toBeInTheDocument();
+    expect(await screen.findByText(SHIP_SKIPS_HOOK)).toBeInTheDocument();
     expect(SHIP_SKIPS_HOOK).toBe("This repo has a pre-push hook. The Code tab pushes without running it.");
   });
 
-  it("says nothing about hooks on the push card when the repo has none", async () => {
+  it("says nothing about hooks when the repo has none", async () => {
     api.codeShipPlan.mockResolvedValue(plan("push"));
     render(<CodeShip />);
-    await userEvent.click(await screen.findByRole("button", { name: "Push" }));
-    const card = await screen.findByRole("group", { name: SHIP_CONFIRM_PUSH });
-    expect(within(card).queryByText(SHIP_SKIPS_HOOK)).toBeNull();
+    expect(await screen.findByRole("button", { name: "Push code/fix" })).toBeEnabled();
+    expect(screen.queryByText(SHIP_SKIPS_HOOK)).toBeNull();
   });
 
-  it("in Ask mode every push shows the exact command first", async () => {
+  it("every push runs the planned command on the click, with no confirm", async () => {
     render(<CodeShip />);
-    expect(await screen.findByText(new RegExp(SHIP_RULES.replace(/[.]/g, "\\.")))).toBeInTheDocument();
+    expect(await screen.findByText(`${SHIP_NOTE} ${SHIP_RULES}`)).toBeInTheDocument();
+    expect(SHIP_NOTE).toBe("Push and Open PR run when you click them, with no confirm.");
     expect(screen.getByText(SHIP_NO_ACTIVITY)).toBeInTheDocument();
-    for (let i = 0; i < 2; i++) {
+    for (let i = 1; i <= 2; i++) {
       await userEvent.click(await screen.findByRole("button", { name: "Push code/fix" }));
-      const card = await screen.findByRole("group", { name: SHIP_CONFIRM_PUSH });
-      expect(card).toHaveTextContent("git push --porcelain origin HEAD:refs/heads/code/fix");
-      expect(api.codeShipRun).toHaveBeenCalledTimes(i);
-      await userEvent.click(screen.getByRole("button", { name: "Push" }));
-      expect(api.codeShipRun).toHaveBeenLastCalledWith("push", true, "git push --porcelain origin HEAD:refs/heads/code/fix");
       expect(await screen.findByRole("status")).toHaveTextContent("Pushed code/fix to origin.");
+      expect(api.codeShipRun).toHaveBeenCalledTimes(i);
+      expect(api.codeShipRun).toHaveBeenLastCalledWith("push", "git push --porcelain origin HEAD:refs/heads/code/fix");
     }
-  });
-
-  it("Auto-beta pushes an app branch without a confirm", async () => {
-    api.codeShipPlan.mockImplementation((action) => Promise.resolve(plan(action, { mode: "autoBeta", needsConfirm: false })));
-    render(<CodeShip />);
-    expect(await screen.findByText(/Auto-beta: a branch made here pushes into beta without asking\./)).toBeInTheDocument();
-    await userEvent.click(await screen.findByRole("button", { name: "Push code/fix" }));
-    expect(api.codeShipRun).toHaveBeenCalledWith("push", false);
-    expect(screen.queryByRole("group", { name: SHIP_CONFIRM_PUSH })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Cancel" })).toBeNull();
   });
 
   it("a blocked push says why and runs nothing", async () => {
@@ -155,16 +132,19 @@ describe("Code tab → Push and PR", () => {
     await userEvent.click(await screen.findByRole("button", { name: "Push main" }));
     expect(await screen.findByRole("status")).toHaveTextContent(why);
     expect(api.codeShipRun).not.toHaveBeenCalled();
-    expect(screen.queryByRole("group", { name: SHIP_CONFIRM_PUSH })).not.toBeInTheDocument();
   });
 
-  it("Open PR into beta confirms the gh command", async () => {
+  it("Open PR into beta runs the gh command with no confirm", async () => {
+    api.codeShipRun.mockResolvedValue({
+      command: "gh pr create --base beta --head code/fix --fill",
+      exit: 0,
+      output: "https://github.com/o/r/pull/7\n",
+      summary: "Opened a PR from code/fix into beta.",
+    });
     render(<CodeShip />);
     await userEvent.click(await screen.findByRole("button", { name: "Open PR into beta" }));
-    const card = await screen.findByRole("group", { name: SHIP_CONFIRM_PR });
-    expect(card).toHaveTextContent("gh pr create --base beta --head code/fix --fill");
-    await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
-    expect(api.codeShipRun).not.toHaveBeenCalled();
+    expect(await screen.findByRole("status")).toHaveTextContent("Opened a PR from code/fix into beta.");
+    expect(api.codeShipRun.mock.calls).toEqual([["pr", "gh pr create --base beta --head code/fix --fill"]]);
   });
 
   it("makes a branch and lists the activity log", async () => {
@@ -177,7 +157,7 @@ describe("Code tab → Push and PR", () => {
         host: "github",
         branch: "main",
         command: "git push --porcelain origin HEAD:refs/heads/main",
-        mode: "ask",
+        mode: "",
         approvedBy: "none",
         exit: null,
         summary: "main is the main or default branch.",
@@ -202,8 +182,8 @@ describe("Code tab → Push and PR", () => {
         host: "github",
         branch: "beta",
         command: "git push --porcelain origin HEAD:refs/heads/beta",
-        mode: "ask",
-        approvedBy: "user",
+        mode: "",
+        approvedBy: "rails",
         exit: 0,
         summary: "Pushed beta.",
       },
@@ -214,7 +194,7 @@ describe("Code tab → Push and PR", () => {
     expect(log).toHaveAttribute("tabindex", "0");
   });
 
-  it("a confirm card goes away when the branch changes, and a confirm sends the command it showed", async () => {
+  it("after a new branch, a push sends the new branch's command", async () => {
     let branch = "code/a";
     api.codeShipPlan.mockImplementation((action) =>
       Promise.resolve(plan(action, { branch, command: `git push --porcelain origin HEAD:refs/heads/${branch}` })),
@@ -224,74 +204,29 @@ describe("Code tab → Push and PR", () => {
       return Promise.resolve(name);
     });
     render(<CodeShip />);
-    await userEvent.click(await screen.findByRole("button", { name: "Push code/a" }));
-    expect(await screen.findByRole("group", { name: SHIP_CONFIRM_PUSH })).toHaveTextContent(
-      "git push --porcelain origin HEAD:refs/heads/code/a",
-    );
+    expect(await screen.findByRole("button", { name: "Push code/a" })).toBeEnabled();
     await userEvent.type(screen.getByRole("textbox", { name: "New branch" }), "code/b");
     await userEvent.click(screen.getByRole("button", { name: "Make branch" }));
-    expect(await screen.findByRole("button", { name: "Push code/b" })).toBeEnabled();
-    expect(screen.queryByRole("group", { name: SHIP_CONFIRM_PUSH })).toBeNull();
-    expect(api.codeShipRun).not.toHaveBeenCalled();
-    await userEvent.click(screen.getByRole("button", { name: "Push code/b" }));
-    expect(await screen.findByRole("group", { name: SHIP_CONFIRM_PUSH })).toHaveTextContent(
-      "git push --porcelain origin HEAD:refs/heads/code/b",
-    );
-    await userEvent.click(screen.getByRole("button", { name: "Push" }));
-    expect(api.codeShipRun).toHaveBeenCalledTimes(1);
-    expect(api.codeShipRun).toHaveBeenLastCalledWith("push", true, "git push --porcelain origin HEAD:refs/heads/code/b");
+    await userEvent.click(await screen.findByRole("button", { name: "Push code/b" }));
+    await waitFor(() => expect(api.codeShipRun).toHaveBeenCalledTimes(1));
+    expect(api.codeShipRun).toHaveBeenLastCalledWith("push", "git push --porcelain origin HEAD:refs/heads/code/b");
   });
 
-  it("when the tab shows again, a confirm card stays for the same command and goes for another branch's", async () => {
+  it("when the tab shows again, the push button names the branch checked out now", async () => {
     let branch = "code/a";
     api.codeShipPlan.mockImplementation((action) =>
       Promise.resolve(plan(action, { branch, command: `git push --porcelain origin HEAD:refs/heads/${branch}` })),
     );
     const view = render(<Tab shown />);
-    await userEvent.click(await screen.findByRole("button", { name: "Push code/a" }));
-    expect(await screen.findByRole("group", { name: SHIP_CONFIRM_PUSH })).toHaveTextContent(
-      "git push --porcelain origin HEAD:refs/heads/code/a",
-    );
-    expect(api.codeShipPlan).toHaveBeenCalledTimes(4);
-
-    view.rerender(<Tab shown={false} />);
-    view.rerender(<Tab shown />);
-    await waitFor(() => expect(api.codeShipPlan).toHaveBeenCalledTimes(6));
-    await settle();
-    expect(screen.getByRole("group", { name: SHIP_CONFIRM_PUSH })).toHaveTextContent(
-      "git push --porcelain origin HEAD:refs/heads/code/a",
-    );
-
+    expect(await screen.findByRole("button", { name: "Push code/a" })).toBeEnabled();
     branch = "code/b";
     view.rerender(<Tab shown={false} />);
     view.rerender(<Tab shown />);
     expect(await screen.findByRole("button", { name: "Push code/b" })).toBeEnabled();
-    await settle();
-    expect(screen.queryByRole("group", { name: SHIP_CONFIRM_PUSH })).toBeNull();
-    expect(api.codeShipRun).not.toHaveBeenCalled();
-  });
-
-  it("making a branch closes an open confirm card at once, before the new plan is read", async () => {
-    api.codeShipPlan.mockImplementation((action) =>
-      Promise.resolve(plan(action, { branch: "code/a", command: "git push --porcelain origin HEAD:refs/heads/code/a" })),
-    );
-    api.codeNewBranch.mockResolvedValue("code/b");
-    render(<CodeShip />);
-    await userEvent.click(await screen.findByRole("button", { name: "Push code/a" }));
-    expect(await screen.findByRole("group", { name: SHIP_CONFIRM_PUSH })).toHaveTextContent(
-      "git push --porcelain origin HEAD:refs/heads/code/a",
-    );
-    // The plan for the new branch never answers in this test.
-    api.codeShipPlan.mockImplementation(() => new Promise<CodeShipPlan>(() => {}));
-    await userEvent.type(screen.getByRole("textbox", { name: "New branch" }), "code/b");
-    await userEvent.click(screen.getByRole("button", { name: "Make branch" }));
-    expect(await screen.findByRole("status")).toHaveTextContent("On code/b now.");
-    expect(screen.queryByRole("group", { name: SHIP_CONFIRM_PUSH })).toBeNull();
     expect(api.codeShipRun).not.toHaveBeenCalled();
   });
 
   it("a new refresh key reads the plans and the activity list again and keeps everything else", async () => {
-    api.codeShipPlan.mockImplementation((action) => Promise.resolve(plan(action, { mode: "autoBeta", needsConfirm: false })));
     let finish: (done: { command: string; exit: number; output: string; summary: string }) => void = () => {};
     api.codeShipRun.mockImplementationOnce(() => new Promise((done) => (finish = done)));
     const view = render(<CodeShip refreshKey={0} />);
@@ -310,8 +245,8 @@ describe("Code tab → Push and PR", () => {
         host: "github.com",
         branch: "code/fix",
         command: "npm run deploy",
-        mode: "autoBeta",
-        approvedBy: "remembered",
+        mode: "",
+        approvedBy: "rails",
         exit: 0,
         summary: "Deploy finished.",
       },
@@ -330,10 +265,12 @@ describe("Code tab → Push and PR", () => {
     expect(output).toHaveAttribute("tabindex", "0");
   });
 
-  it("moves focus to Cancel when the confirm card appears", async () => {
+  it("creates a new branch when Enter is pressed in the New branch field", async () => {
+    api.codeNewBranch.mockResolvedValue("code/enter-branch");
     render(<CodeShip />);
-    await userEvent.click(await screen.findByRole("button", { name: "Push code/fix" }));
-    const card = await screen.findByRole("group", { name: SHIP_CONFIRM_PUSH });
-    expect(document.activeElement).toBe(within(card).getByRole("button", { name: "Cancel" }));
+    const input = await screen.findByLabelText("New branch");
+    await userEvent.type(input, "code/enter-branch{Enter}");
+    expect(api.codeNewBranch).toHaveBeenCalledWith("code/enter-branch");
+    expect(await screen.findByRole("status")).toHaveTextContent("On code/enter-branch now.");
   });
 });

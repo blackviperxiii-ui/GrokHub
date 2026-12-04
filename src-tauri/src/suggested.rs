@@ -5,11 +5,11 @@
 use std::path::Path;
 use std::sync::Mutex;
 
-use grokhub_core::review_pass::{
+use nyx_core::review_pass::{
     automation_from_seed, load_suggestions, merge_suggested_autos, read_suggestions,
     save_suggestions, seed_running, SuggestedTile,
 };
-use grokhub_core::{Automation, LocalClock, SuggestionStore};
+use nyx_core::{Automation, LocalClock, SuggestionStore};
 
 /// One read-modify-write of `suggestions.json` at a time.
 static STORE: Mutex<()> = Mutex::new(());
@@ -45,7 +45,7 @@ pub fn suggested(config_dir: &Path) -> Vec<SuggestedTile> {
 /// anyway while its job runs.
 fn dismiss(config_dir: &Path, seed: &str) {
     if let Err(e) = with_suggestions(config_dir, |s| {
-        grokhub_core::dismiss_accepted_auto(s, seed, "")
+        nyx_core::dismiss_accepted_auto(s, seed, "")
     }) {
         eprintln!("suggested: {e}");
     }
@@ -93,7 +93,7 @@ mod tests {
         let d = std::env::temp_dir().join(format!(
             "shell-suggested-{name}-{}-{}",
             std::process::id(),
-            grokhub_core::now_ms()
+            nyx_core::now_ms()
         ));
         std::fs::create_dir_all(&d).unwrap();
         d
@@ -152,7 +152,7 @@ mod tests {
     fn a_learned_tile_shows_first_and_leaves_once_added() {
         let d = dir("learned");
         std::fs::write(
-            d.join(grokhub_core::review_pass::SUGGESTIONS_FILE),
+            d.join(nyx_core::review_pass::SUGGESTIONS_FILE),
             r#"{"last_review_day":"2026-10-06","autos":[{"kind":"auto","title":"Inbox sweep","body":"Every day at 8.","seed":"every day at 8, sweep the inbox"}]}"#,
         )
         .unwrap();
@@ -174,7 +174,7 @@ mod tests {
     #[test]
     fn a_suggestions_file_that_cannot_be_read_is_never_replaced() {
         let d = dir("broken");
-        let path = d.join(grokhub_core::review_pass::SUGGESTIONS_FILE);
+        let path = d.join(nyx_core::review_pass::SUGGESTIONS_FILE);
         let broken = r#"{"autos":[{"kind":"widget","title":"Inbox sweep","body":"b"}]}"#;
         std::fs::write(&path, broken).unwrap();
         // The page still lists the built-in tiles, and Add still saves.
@@ -186,14 +186,14 @@ mod tests {
         let fresh = dir("none");
         add_suggested(&fresh, "/loop 1d replay the last desktop task", clock()).unwrap();
         assert!(!fresh
-            .join(grokhub_core::review_pass::SUGGESTIONS_FILE)
+            .join(nyx_core::review_pass::SUGGESTIONS_FILE)
             .exists());
     }
 
     #[test]
     fn a_change_to_a_broken_suggestions_file_is_refused() {
         let d = dir("refused");
-        let path = d.join(grokhub_core::review_pass::SUGGESTIONS_FILE);
+        let path = d.join(nyx_core::review_pass::SUGGESTIONS_FILE);
         std::fs::write(&path, "{ not json").unwrap();
         let said = with_suggestions(&d, |s| s.last_review_day = Some("2026-10-07".into()));
         assert!(said.unwrap_err().starts_with("suggestions.json: "));
@@ -210,7 +210,7 @@ mod tests {
     fn a_suggestions_file_that_cannot_be_written_still_saves_the_job() {
         let d = dir("unwritable");
         let learned = r#"{"autos":[{"kind":"auto","title":"Inbox sweep","body":"b","seed":"every day at 8, sweep the inbox"}]}"#;
-        std::fs::write(d.join(grokhub_core::review_pass::SUGGESTIONS_FILE), learned).unwrap();
+        std::fs::write(d.join(nyx_core::review_pass::SUGGESTIONS_FILE), learned).unwrap();
         // The temp file the save writes through is a folder, so the save fails.
         std::fs::create_dir_all(
             d.join(format!("suggestions.{}.tmp", std::process::id()))
@@ -221,7 +221,7 @@ mod tests {
         assert_eq!(list[0].name, "sweep the inbox");
         assert_eq!(crate::automations::load(&d).unwrap().len(), 1);
         assert_eq!(
-            std::fs::read_to_string(d.join(grokhub_core::review_pass::SUGGESTIONS_FILE)).unwrap(),
+            std::fs::read_to_string(d.join(nyx_core::review_pass::SUGGESTIONS_FILE)).unwrap(),
             learned,
             "the save failed"
         );

@@ -1,5 +1,5 @@
 //! Settings → Bot Desktop: the desktop tools work on a private screen of
-//! their own (`grokhub_desktop::bot_desktop`), so the user's cursor, keys
+//! their own (`nyx_desktop::bot_desktop`), so the user's cursor, keys
 //! and windows stay theirs. Linux only, with Xvnc or Xvfb installed. The
 //! switch is kept in `shell.json` and the screen starts again at launch.
 
@@ -25,13 +25,13 @@ pub struct BotDesktopView {
 /// names it for the Cua child.
 #[cfg(desktop)]
 pub fn dir(config_dir: &Path) -> std::path::PathBuf {
-    config_dir.join(grokhub_desktop::BOT_DESKTOP_DIR)
+    config_dir.join(nyx_desktop::BOT_DESKTOP_DIR)
 }
 
 #[cfg(target_os = "linux")]
 mod imp {
     use super::*;
-    use grokhub_desktop::bot_desktop::{self, Server};
+    use nyx_desktop::bot_desktop::{self, Server};
 
     pub fn view(on: bool, problem: Option<String>) -> BotDesktopView {
         let display = bot_desktop::shared().map(|d| d.display_name());
@@ -160,7 +160,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn the_switch_starts_and_stops_the_screen() {
-        if grokhub_desktop::bot_desktop::Server::installed().is_none() {
+        if nyx_desktop::bot_desktop::Server::installed().is_none() {
             eprintln!("skipped: no Xvnc or Xvfb");
             return;
         }

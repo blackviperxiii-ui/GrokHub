@@ -22,7 +22,7 @@ import { useNyxTiles } from "./nyx";
 import { PRODUCT_NAME } from "./brand";
 
 export const PERSONALITY_NOTE =
-  "How replies sound in chat. Tone only: approvals, warnings and facts stay plain in every personality.";
+  "How replies sound in chat. Tone only: warnings and facts stay plain in every personality.";
 export const TONE_RULES_MAX = 600;
 export const ADULTS_ONLY = "Adults-only personalities";
 export const ADULTS_ONLY_HINT =
@@ -256,7 +256,7 @@ export function Personality() {
           <div className="card-title">Edit {saved?.name ?? draft.name}</div>
           <p className="note">
             Saved as personalities/{draft.id}.toml in {PRODUCT_NAME}'s settings folder.
-            Tone only: approvals and safety rules still come after it.
+            Tone only: safety rules still come after it.
           </p>
           <label>
             Name
@@ -320,14 +320,6 @@ export function Personality() {
           <div className="card-buttons">
             <button type="submit" disabled={busy}>
               Save
-            </button>
-            <button
-              type="button"
-              className="quiet"
-              disabled={busy || !saved}
-              onClick={() => saved && setDraft(draftOf(saved))}
-            >
-              Reset
             </button>
             <button
               type="button"

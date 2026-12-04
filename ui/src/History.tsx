@@ -4,13 +4,16 @@ import {
   useRef,
   useState,
   type FormEvent,
+  type KeyboardEvent,
 } from "react";
 import {
   cancelDeleteAll,
+  chatTabRestoreDeleted,
+  chatTabSoftDelete,
   deleteAllChats,
-  deleteChat,
   exportChat,
   listChats,
+  listDeletedChats,
   listReadOnlyChats,
   pinChat,
   renameChat,
@@ -18,6 +21,7 @@ import {
   searchSteps,
   viewReadOnlyChat,
   type ChatRow,
+  type ChatTab,
   type DeleteAllResult,
   type ProjectNode,
   type ReadOnlyRow,
@@ -29,7 +33,7 @@ import { isCodeSession } from "./CodeProjects";
 import { SavedCard } from "./SavedCard";
 import { Menu, MenuItem } from "./Menu";
 import { PageShell } from "./LayoutPrimitives";
-import { ConfirmRow, PageHead, StatusLine, useDismiss, useNote } from "./ui";
+import { PageHead, StatusLine, useDismiss, useNote } from "./ui";
 import { groupOf, whenLabel, type Group } from "./when";
 
 /** Project sessions live in the Code Editor Projects tab, not here. */
@@ -45,6 +49,18 @@ export const SEARCH_DELAY_MS = 250;
 export const HISTORY_EMPTY =
   "No saved chats yet. Chats you start here show up on this page.";
 export const HISTORY_NO_HITS = "No chats match that.";
+
+/** A search lists at most this many chats (`SEARCH_CAP` in
+ * src-tauri/src/history.rs). */
+export const SEARCH_CAP = 200;
+
+/** Under a search that hit the cap, so a missing chat isn't taken as gone. */
+export const HISTORY_CAPPED = `Showing the first ${SEARCH_CAP} matches. Type more to narrow the search.`;
+
+/** Delete moves a chat to the tab strip's Recently deleted, where it stays
+ * for 30 days; this line offers Undo. */
+export const movedLine = (title: string) =>
+  `Moved ${title} to Recently deleted.`;
 
 /** Delete all's window: a second click inside it deletes. Like the cabin's. */
 export const DELETE_ALL_ARM_MS = 5000;
@@ -173,12 +189,13 @@ function ChatMenu({
 
 /** The shell's saved chats with search. Pinned chats list first, then the
  * rest by day. Code project sessions are not listed: they live in the
- * Editor Projects tab. Grok CLI and cabin chats list read only below. A
- * click opens a chat in Chat; the menu pins, renames, exports or deletes
- * it (Delete asks first). Delete all asks twice: the first click arms it
- * for a few seconds and shows how many chats the app will delete, which
- * is every chat, whatever a search lists. `onDeleted` is called once for
- * each chat that was deleted. */
+ * Editor Projects tab, and chats in Recently deleted are left out. Grok
+ * CLI and cabin chats list read only below. A click opens a chat in Chat;
+ * the menu pins, renames, exports or deletes it (Delete moves it to
+ * Recently deleted at once, with Undo). Delete all asks twice: the first
+ * click arms it for a few seconds and shows how many chats the app will
+ * delete, which is every chat, whatever a search lists. `onDeleted` is
+ * called once for each chat that was deleted. */
 export function History({
   onOpen,
   onDeleted,
@@ -197,7 +214,13 @@ export function History({
     id: string;
     title: string;
   } | null>(null);
-  const [asking, setAsking] = useState<string | null>(null);
+  // Chats in Recently deleted: still saved, so the app lists them, but
+  // History leaves them out like the tab strip does.
+  const [trash, setTrash] = useState<ReadonlySet<string>>(() => new Set());
+  // The chat Delete just moved to Recently deleted, for Undo.
+  const [undo, setUndo] = useState<{ id: string; title: string } | null>(
+    null,
+  );
   const [busy, setBusy] = useState(false);
   const [saved, setSaved] = useState<SavedFile | null>(null);
   const [viewing, setViewing] = useState<Transcript | null>(null);
@@ -216,8 +239,15 @@ export function History({
     const current = (fn: () => void) => {
       if (n === asked.current) fn();
     };
-    (text ? searchChats(text) : listChats()).then(
-      (found) => current(() => setRows(found)),
+    Promise.all([
+      text ? searchChats(text) : listChats(),
+      listDeletedChats().catch((): ChatTab[] => []),
+    ]).then(
+      ([found, trashed]) =>
+        current(() => {
+          setTrash(new Set(trashed.map((tab) => tab.id)));
+          setRows(found);
+        }),
       (err) => current(() => fail(err)),
     );
     listReadOnlyChats(text).then(
@@ -266,9 +296,19 @@ export function History({
   function saveName(event: FormEvent) {
     event.preventDefault();
     if (!renaming) return;
-    const { id, title } = renaming;
+    const { id } = renaming;
+    const title = renaming.title.trim();
     setRenaming(null);
+    // The same name again changes nothing, so it asks the app for nothing.
+    if (!title || rows?.find((r) => r.id === id)?.title === title) return;
     void act(() => renameChat(id, title));
+  }
+
+  function renameKey(event: KeyboardEvent<HTMLInputElement>) {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      setRenaming(null);
+    }
   }
 
   async function saveCopy(id: string) {
@@ -281,12 +321,22 @@ export function History({
     }
   }
 
-  function remove(id: string) {
-    setAsking(null);
+  /** Delete runs at once: the chat goes to Recently deleted (kept 30 days),
+   * and Undo brings it back, so nothing asks first. */
+  function remove(id: string, title: string) {
+    setUndo(null);
     void act(async () => {
-      await deleteChat(id);
+      await chatTabSoftDelete(id);
       onDeleted(id);
+      setUndo({ id, title });
     });
+  }
+
+  function restore() {
+    if (!undo) return;
+    const { id } = undo;
+    setUndo(null);
+    void act(async () => void (await chatTabRestoreDeleted(id)));
   }
 
   function disarm() {
@@ -310,6 +360,7 @@ export function History({
       if (result.state === "deleted") {
         window.clearTimeout(armTimer.current);
         setArmedCount(null);
+        setUndo(null);
         for (const id of result.ids ?? []) onDeleted(id);
         stopped = result.error;
         return;
@@ -350,6 +401,7 @@ export function History({
             aria-label="Chat name"
             value={renaming.title}
             autoFocus
+            onKeyDown={renameKey}
             onChange={(e) => setRenaming({ id: row.id, title: e.target.value })}
           />
           <button type="submit" disabled={!renaming.title.trim()}>
@@ -384,30 +436,28 @@ export function History({
             onPin={() => void act(async () => void (await pinChat(row.id)))}
             onRename={() => setRenaming({ id: row.id, title: row.title })}
             onExport={() => void saveCopy(row.id)}
-            onDelete={() => setAsking(row.id)}
+            onDelete={() => remove(row.id, row.title)}
           />
         </div>
-      )}
-      {asking === row.id && (
-        <ConfirmRow
-          question={`Delete ${row.title}?`}
-          action="Delete"
-          busy={busy}
-          onConfirm={() => remove(row.id)}
-          onCancel={() => setAsking(null)}
-        />
       )}
     </li>
   );
 
   const all = rows ?? [];
+  const live = all.filter((r) => !trash.has(r.id));
   // Code project sessions stay in the Editor Projects tab; Chat History
   // only lists Hangout chats (and pinned ones that are not project-bound).
-  const hangout = all.filter((r) => !isCodeSession(r));
+  const hangout = live.filter((r) => !isCodeSession(r));
   const pinned = hangout.filter((r) => r.pinned);
   const rest = hangout.filter((r) => !r.pinned);
-  const codeSessionCount = all.filter(isCodeSession).length;
+  const codeSessionCount = live.filter(isCodeSession).length;
   const searching = query.trim() !== "";
+  const nothing =
+    rows !== null &&
+    hangout.length === 0 &&
+    codeSessionCount === 0 &&
+    readOnly.length === 0 &&
+    steps.length === 0;
   const sourceLabel = (r: ReadOnlyRow) =>
     r.source === "cli" ? "Grok CLI" : "Older chat";
 
@@ -449,14 +499,26 @@ export function History({
       {armed && (
         <p className="history-note" role="alert">
           Click again to delete every chat and its saved files
+          {trash.size > 0 ? ", Recently deleted included" : ""}
           {searching ? ", not only the chats this search lists" : ""}. This
           can't be undone.
         </p>
       )}
+      {undo && (
+        <p className="status status--ok" role="status">
+          {movedLine(undo.title)}{" "}
+          <button type="button" className="quiet" onClick={restore}>
+            Undo
+          </button>
+        </p>
+      )}
       <StatusLine note={note} />
+      {searching && all.length >= SEARCH_CAP && (
+        <p className="note">{HISTORY_CAPPED}</p>
+      )}
       {saved && <SavedCard saved={saved} onClose={() => setSaved(null)} />}
       {rows === null && !note && <p className="empty">Loading chats…</p>}
-      {rows?.length === 0 && readOnly.length === 0 && steps.length === 0 && (
+      {nothing && (
         <p className="empty">{searching ? HISTORY_NO_HITS : HISTORY_EMPTY}</p>
       )}
       {pinned.length > 0 && (
@@ -486,9 +548,10 @@ export function History({
         <section className="history-group" aria-label="Tool steps">
           <h3>Tool steps</h3>
           <ul className="rows">
-            {steps.map((step) => (
+            {steps.map((step, n) => (
               <li
-                key={`${step.chat}:${step.turn}:${step.line}`}
+                // One turn can repeat a step's line word for word.
+                key={`${step.chat}:${step.turn}:${n}`}
                 className="card chat-row"
                 aria-label={step.line}
               >

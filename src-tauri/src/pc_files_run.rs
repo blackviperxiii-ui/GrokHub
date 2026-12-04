@@ -14,16 +14,16 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use grokhub_core::backup_nudge::{self as bn, Reminder};
-use grokhub_core::code_resume::{self as cr, RepoStatus};
-use grokhub_core::downloads_tidy::{self as dt, Finding};
-use grokhub_core::http;
-use grokhub_core::model_drop::{self as md, Slicer};
-use grokhub_core::print_alerts::{
+use nyx_core::backup_nudge::{self as bn, Reminder};
+use nyx_core::code_resume::{self as cr, RepoStatus};
+use nyx_core::downloads_tidy::{self as dt, Finding};
+use nyx_core::http;
+use nyx_core::model_drop::{self as md, Slicer};
+use nyx_core::print_alerts::{
     self as pa, alert_card, identify_api, parse_moonraker_status, parse_octoprint_job, PrinterKind,
     PrinterStatus, SavedPrinter,
 };
-use grokhub_core::scheduler_lease::{read_lease, shell_may_fire};
+use nyx_core::scheduler_lease::{read_lease, shell_may_fire};
 use serde::Serialize;
 
 use crate::pc_files;
@@ -61,7 +61,7 @@ fn home() -> PathBuf {
 }
 
 fn downloads() -> PathBuf {
-    grokhub_core::downloads_dir().unwrap_or_else(|| home().join("Downloads"))
+    nyx_core::downloads_dir().unwrap_or_else(|| home().join("Downloads"))
 }
 
 /// Where installed apps leave a name: Start Menu shortcuts on Windows,
@@ -131,7 +131,7 @@ pub fn tidy_review() -> Vec<TidyRow> {
     rows(&scan_dir(
         &downloads(),
         &app_roots(),
-        grokhub_core::now_ms(),
+        nyx_core::now_ms(),
     ))
 }
 
@@ -142,7 +142,7 @@ pub fn tidy_trash(names: &[String]) -> Result<TidyDone, String> {
         &downloads(),
         &app_roots(),
         names,
-        &grokhub_desktop::trash_paths,
+        &nyx_desktop::trash_paths,
     )
 }
 
@@ -152,7 +152,7 @@ pub fn trash_from(
     names: &[String],
     trash: &dyn Fn(&[PathBuf]) -> Result<(), String>,
 ) -> Result<TidyDone, String> {
-    let found = scan_dir(dir, roots, grokhub_core::now_ms());
+    let found = scan_dir(dir, roots, nyx_core::now_ms());
     let picked: Vec<&Finding> = found
         .iter()
         .filter(|f| names.contains(&f.file.name))
@@ -200,7 +200,7 @@ fn detect_slicers() -> Vec<Slicer> {
             home().join(".local/share/flatpak/app"),
             PathBuf::from("/var/lib/flatpak/app"),
         ];
-        md::linux_slicers(&grokhub_core::runtime_download::find_on_path, &flatpak)
+        md::linux_slicers(&nyx_core::runtime_download::find_on_path, &flatpak)
     }
 }
 
@@ -243,9 +243,9 @@ fn models_tick(
 /// One read-only git call. The shell is a windows-subsystem app, so a git
 /// started without `hide_windows_console` would flash a console window.
 fn run_git(args: &[&str]) -> Option<String> {
-    let mut cmd = grokhub_core::git_cmd::git();
+    let mut cmd = nyx_core::git_cmd::git();
     cmd.args(args).stdin(Stdio::null()).stderr(Stdio::null());
-    grokhub_core::proc_util::hide_windows_console(&mut cmd);
+    nyx_core::proc_util::hide_windows_console(&mut cmd);
     let out = cmd.output().ok()?;
     out.status
         .success()
@@ -274,7 +274,7 @@ pub struct ResumeRow {
 pub fn resume_rows(config_dir: &Path) -> Vec<ResumeRow> {
     let repos = scan_repos(
         &pc_files::code_folders(config_dir),
-        grokhub_core::now_ms() / 1000,
+        nyx_core::now_ms() / 1000,
     );
     repos
         .iter()
@@ -333,11 +333,11 @@ pub fn speed_test(config_dir: &Path) -> Result<f64, String> {
     if !pc_files::switch_on(config_dir, "netLog") {
         return Err("Turn the internet log on first.".into());
     }
-    grokhub_core::offline::refuse()?;
-    let client = grokhub_core::connectivity::default_http_client();
+    nyx_core::offline::refuse()?;
+    let client = nyx_core::connectivity::default_http_client();
     let start = std::time::Instant::now();
     let resp = client
-        .get(grokhub_core::net_log::SPEED_URL)
+        .get(nyx_core::net_log::SPEED_URL)
         .timeout(Duration::from_secs(60))
         .any_status()
         .call()
@@ -348,11 +348,11 @@ pub fn speed_test(config_dir: &Path) -> Result<f64, String> {
     let bytes =
         std::io::copy(&mut resp.into_reader(), &mut std::io::sink()).map_err(|e| e.to_string())?;
     let ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let mut log = grokhub_core::net_log::load(config_dir);
+    let mut log = nyx_core::net_log::load(config_dir);
     let mbps = log
-        .note_speed(bytes, ms, grokhub_core::now_ms())
+        .note_speed(bytes, ms, nyx_core::now_ms())
         .ok_or("The test finished too fast to measure.")?;
-    grokhub_core::net_log::save(config_dir, &log)?;
+    nyx_core::net_log::save(config_dir, &log)?;
     Ok(mbps)
 }
 
@@ -480,7 +480,7 @@ fn cache_snapshot(config_dir: &Path, agent: &http::Agent, saved: &SavedPrinter) 
     resp.into_reader()
         // One byte over the cap, so `store_image` refuses a larger frame
         // instead of keeping its first 4 MiB.
-        .take(grokhub_core::pulse::IMAGE_MAX_BYTES as u64 + 1)
+        .take(nyx_core::pulse::IMAGE_MAX_BYTES as u64 + 1)
         .read_to_end(&mut buf)
         .ok()?;
     // No minimum size: a small or dark webcam frame is still the frame.
@@ -541,7 +541,7 @@ pub fn start(config_dir: PathBuf) {
                 beat(
                     &config_dir,
                     std::process::id(),
-                    grokhub_core::now_ms(),
+                    nyx_core::now_ms(),
                     &mut run,
                 );
             }

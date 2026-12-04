@@ -42,8 +42,6 @@ import {
   onTasksChanged,
   readTurn,
   replyPick,
-  commandBoxApprove,
-  hubSendApprove,
   runSlash,
   saveChatMediaToLibrary,
   sendChat,
@@ -56,7 +54,6 @@ import {
   type ChatEvent,
   type ElicitAction,
   type HangoutMode,
-  type HubSend,
   type ImagineKind,
   type ImagineTile,
   type ReactionEntry,
@@ -104,7 +101,6 @@ import { Orb, orbFor, orbLabel } from "./Orb";
 import { activityOf, useNyx } from "./nyx";
 import { PRODUCT_NAME } from "./brand";
 import { isShellLine, isSlashCommand, SlashMenu, useSlashHits } from "./SlashMenu";
-import { COMMAND_DESTRUCTIVE, COMMAND_FIRST } from "./commandText";
 import { shownText } from "./shellLine";
 import {
   acceptSuggestion,
@@ -137,6 +133,7 @@ import { deskLook, deskSpeaker, leaveDesk, updateDesk } from "./nyxLife";
 import { modelResume, onModelBack, type ModelResume } from "./modelWait";
 import { BudgetCard } from "./BudgetCard";
 import { DeviceGlanceRow } from "./DeviceGlance";
+import { useSignedOutCard } from "./features/signed-out/SignedOutCard";
 import { PanelCard, panelActionText } from "./PanelCard";
 import { McpAppHost } from "./McpAppHost";
 import { ChatFindBar } from "./ChatFindBar";
@@ -168,7 +165,7 @@ import {
   usedToolsLabel,
   type ToolRow,
 } from "./toolsUsed";
-import { MessageActionBar, ReactionPills } from "./EmojiPicker";
+import { MessageActionBar, ReactionPills } from "./features/chat/EmojiPicker";
 
 export type Item =
   /** `sent` is what went to the model when the bubble shows something else:
@@ -225,12 +222,6 @@ export type Item =
   | { kind: "saved"; saved: SavedFile }
   /** A destructive slash command asks first; Yes runs `yes`. */
   | { kind: "confirm"; command: string; prompt: string; yes: string }
-  /** A `/sh` or `$ ` line asks first. Its Yes is the Command page's, which
-   * runs the checks again; no typed line can stand in for it. */
-  | { kind: "shell"; line: string; destructive: boolean; secret: boolean }
-  /** `/sync` or `/inhabit` asks before anything leaves this computer. Its
-   * Send is the hub's own command, which checks again. */
-  | { kind: "hub"; command: string; send: HubSend; prompt: string; note: string }
   /** A show_panel panel. Dismissed stays in the list, so the same panel
    * sent again stays hidden; a changed one comes back. */
   | (Extract<ChatEvent, { kind: "panel" }> & { dismissed?: boolean })
@@ -317,39 +308,6 @@ export const CHAT_EMPTY = `Ask ${PRODUCT_NAME} anything.`;
 /** The Code tab's agent window, before its first message. */
 export const AGENT_EMPTY = "Tell the agent what to build or fix in this project.";
 export const AGENT_PLACEHOLDER = "Message the agent";
-export const SIGNED_OUT =
-  `${PRODUCT_NAME} chats with your xAI API key. It's kept in this device's keychain, never in a file.`;
-export const SIGNED_OUT_GROK =
-  `Sign in with your Grok account, or add an xAI API key. Either one is kept in this device's keychain, never in a file.`;
-export const SIGNED_OUT_KEY_HINT = "No key yet? Make one at console.x.ai.";
-export const SIGNED_OUT_REMOTE =
-  `${PRODUCT_NAME} on your computer isn't signed in yet. Sign in there, then chat here.`;
-
-/** One primary sign-in button and one hint, on every platform. The web app
- * signs in on the computer, so it only says so. */
-function SignedOut({
-  remote,
-  grok,
-  onSignIn,
-}: {
-  remote: boolean;
-  /** This device offers Sign in with Grok. */
-  grok: boolean;
-  onSignIn: () => void;
-}) {
-  if (remote) return <p className="empty">{SIGNED_OUT_REMOTE}</p>;
-  return (
-    <div className="signed-out" role="region" aria-label="Sign in">
-      <h2>Sign in to start</h2>
-      <p>{grok ? SIGNED_OUT_GROK : SIGNED_OUT}</p>
-      <button type="button" onClick={onSignIn}>
-        {grok ? "Sign in with Grok" : "Add your API key"}
-      </button>
-      <p className="note">{SIGNED_OUT_KEY_HINT}</p>
-    </div>
-  );
-}
-
 /** A saved chat's lines as the log shows them. */
 export function itemsFrom(transcript: Transcript): Item[] {
   return transcript.lines.map((line): Item => {
@@ -393,14 +351,6 @@ function stillBusy(now: string | null) {
 const BESIDE_REPLY = /^\/(bg|background|send|consult)(\s|$)/i;
 /** Every other slash line typed during a reply stays in the box with this. */
 export const SLASH_WAITS = "That command waits for the reply. /stop ends it.";
-/** A `/sh` card's question for a line that asks every time. */
-export const SHELL_ASK = "Run this command?";
-/** Under a `/sh` card: where the line runs, and that it is remembered. */
-export const SHELL_NOTE =
-  "It goes to the agent, which runs it in the project folder with the usual approvals. After a yes, this exact line runs without asking here again.";
-/** Under a `/sh` card for a line with a key or token in it. */
-export const SHELL_SECRET =
-  "This line has a key or token in it. It goes to the model and stays in this chat, so it asks every time.";
 /** The web app has no /stop. */
 export const SLASH_WAITS_REMOTE = "That command waits for the reply.";
 /** Enter again on a slash line whose answer is still out. */
@@ -412,7 +362,7 @@ function runsBesideReply(line: string, remote?: boolean): boolean {
   return (/^\/(stop|undo)$/i.test(line) && !remote) || BESIDE_REPLY.test(line);
 }
 
-/** A scratch chat's id starts `shell-scratch-` (`grokhub_agent::scratch`):
+/** A scratch chat's id starts `shell-scratch-` (`nyx_agent::scratch`):
  * the engine reads no memory into it and writes none from it. */
 export function newConversationId(scratch = false): string {
   return `shell-${scratch ? "scratch-" : ""}${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
@@ -1301,47 +1251,6 @@ function LogItem({
           <p className="card-detail-line plain">{item.text}</p>
         </div>
       );
-    case "shell":
-      return (
-        <div className="card notice slash-notice" role="group" aria-label="/sh asks first">
-          <span className="card-title">/sh</span>
-          <p className="card-detail-line plain">{item.destructive || item.secret ? SHELL_ASK : COMMAND_FIRST}</p>
-          <pre className="card-detail-line">
-            <code>$ {item.line}</code>
-          </pre>
-          <p className="card-detail-line plain">
-            {item.secret ? SHELL_SECRET : item.destructive ? COMMAND_DESTRUCTIVE : SHELL_NOTE}
-          </p>
-          <div className="card-buttons">
-            <button
-              type="button"
-              className={item.destructive ? "quiet danger" : "quiet"}
-              onClick={() => onConfirm(item, true)}
-            >
-              Run
-            </button>
-            <button type="button" onClick={() => onConfirm(item, false)}>
-              Cancel
-            </button>
-          </div>
-        </div>
-      );
-    case "hub":
-      return (
-        <div className="card notice slash-notice" role="group" aria-label={`${item.command} asks first`}>
-          <span className="card-title">{item.command}</span>
-          <p className="card-detail-line plain">{item.prompt}</p>
-          <p className="card-detail-line plain">{item.note}</p>
-          <div className="card-buttons">
-            <button type="button" className="quiet" onClick={() => onConfirm(item, true)}>
-              Send
-            </button>
-            <button type="button" onClick={() => onConfirm(item, false)}>
-              Cancel
-            </button>
-          </div>
-        </div>
-      );
     case "confirm":
       return (
         <div className="card notice slash-notice" role="group" aria-label={`${item.command} asks first`}>
@@ -1883,7 +1792,7 @@ export function Chat({
   const ghostTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const attach = useAttachments(conversationId, { remote, active });
-  const { rows: slashRows, fresh: slashFresh } = useSlashHits(draft);
+  const { rows: slashRows, fresh: slashFresh } = useSlashHits(draft, embedded);
   const [slashAt, setSlashAt] = useState(0);
   // Escape hides the list until the draft changes.
   const [slashShut, setSlashShut] = useState<string | null>(null);
@@ -1901,6 +1810,13 @@ export function Chat({
     turn: followed,
     busy,
     active,
+  });
+  const signedOutCard = useSignedOutCard({
+    active: items.length === 0 && !busy && !!settings && !settings.hasApiKey && !settings.signedIn,
+    remote,
+    grok: grokSignIn,
+    onSignIn,
+    onOpenLocalAi: () => (onOpenSection ? onOpenSection("localAi") : onOpenSettings()),
   });
   // Nyx's pose follows what the chat does, not each chunk of text.
   const activity = activityOf(items, busy);
@@ -2126,7 +2042,7 @@ export function Chat({
    * as the next message instead. */
   async function steerIn(text: string) {
     const here = conversationId;
-    const took = busyHere ? await steerChat(here, text).catch(() => false) : false;
+    const took = busyHere ? await Promise.resolve(steerChat(here, text)).catch(() => false) : false;
     if (took) {
       if (openNow.current === here) setItems((now) => [...now, { kind: "user", text, steered: true }]);
       return;
@@ -3102,46 +3018,6 @@ export function Chat({
     setNextUp((now) => ({ text: prompt, n: (now?.n ?? 0) + 1, as: "chat", shown: `$ ${line}` }));
   }
 
-  /** Run on a `/sh` card: the checks run again in this chat's folder. */
-  async function settleShell(item: Extract<Item, { kind: "shell" }>, yes: boolean) {
-    if (yes && busyRef.current) {
-      setError(SLASH_WAITS);
-      return;
-    }
-    setItems((now) => now.filter((it) => it !== item));
-    if (!yes) {
-      setItems((now) => [...now, { kind: "slash", command: "/sh", text: "Cancelled. Nothing ran." }]);
-      return;
-    }
-    const from = conversationId;
-    try {
-      sendShell(await commandBoxApprove(item.line, from), item.line, from);
-    } catch (err) {
-      if (openNow.current === from)
-        setItems((now) => [...now, { kind: "slash", command: "/sh", text: String(err) }]);
-    }
-  }
-
-  /** Send on a `/sync` or `/inhabit` card. The reply is not touched, so it
-   * does not wait for one. A chat opened meanwhile still says what happened,
-   * on the line under the box. */
-  async function settleHub(item: Extract<Item, { kind: "hub" }>, yes: boolean) {
-    setItems((now) => now.filter((it) => it !== item));
-    if (!yes) {
-      setItems((now) => [...now, { kind: "slash", command: item.command, text: "Cancelled. Nothing was sent." }]);
-      return;
-    }
-    const from = conversationId;
-    let text: string;
-    try {
-      text = await hubSendApprove(item.send);
-    } catch (err) {
-      text = String(err);
-    }
-    if (openNow.current === from) setItems((now) => [...now, { kind: "slash", command: item.command, text }]);
-    else setAck(`${item.command}: ${text}`);
-  }
-
   /** Runs a slash line and applies what it did. `box` is what the box held
    * when the line was sent, and `files` what was attached to it. */
   async function slash(line: string, box = line, files: typeof attach.files = []) {
@@ -3342,20 +3218,9 @@ export function Chat({
       case "shell": {
         const check = effect.check;
         if (check.verdict === "queue") sendShell(check.prompt, check.command, conversationId);
-        else if (check.verdict === "confirm")
-          setItems((now) => [
-            ...now,
-            { kind: "shell", line: check.command, destructive: check.destructive, secret: check.secret },
-          ]);
         else setItems((now) => [...now, { kind: "slash", command: "/sh", text: check.message }]);
         break;
       }
-      case "hubAsk":
-        setItems((now) => [
-          ...now,
-          { kind: "hub", command, send: effect.send, prompt: effect.prompt, note: effect.note },
-        ]);
-        break;
       default: {
         const _unhandled: never = effect;
         return _unhandled;
@@ -3365,14 +3230,6 @@ export function Chat({
 
   /** Yes runs the command's own `yes` line; Cancel drops the question. */
   function settleConfirm(item: Item, yes: boolean) {
-    if (item.kind === "shell") {
-      void settleShell(item, yes);
-      return;
-    }
-    if (item.kind === "hub") {
-      void settleHub(item, yes);
-      return;
-    }
     if (item.kind !== "confirm") return;
     setItems((now) => now.filter((it) => it !== item));
     if (yes) void slash(item.yes);
@@ -3460,7 +3317,7 @@ export function Chat({
     await deliver(text, files, true, undefined, false, undefined, replyTo);
   }
 
-  /** One tap rule per chip (`grokhub_core::ChipAction`): Go opens its page;
+  /** One tap rule per chip (`nyx_core::ChipAction`): Go opens its page;
    * Ask sends its text when the box is empty and adds it to what is typed
    * otherwise. A follow-up from a plan's reply plans again. */
   function tapChip(chip: QuickChip) {
@@ -3774,11 +3631,8 @@ export function Chat({
           logAtEnd.current = atLogEnd(el);
         }}
       >
-        {items.length === 0 && !busy && settings && !settings.hasApiKey && !settings.signedIn ? (
-          <SignedOut remote={remote} grok={grokSignIn} onSignIn={onSignIn} />
-        ) : (
-          items.length === 0 &&
-          !busy && (
+        {signedOutCard ??
+          (items.length === 0 && !busy && (
             <div className="nyx-empty">
               {nyx && <NyxFace url={nyx.url} size={96} />}
               <p className="empty">{embedded ? AGENT_EMPTY : CHAT_EMPTY}</p>
@@ -3791,8 +3645,7 @@ export function Chat({
                 <DeviceGlanceRow active={active} onOpen={() => onOpenView("devices")} />
               )}
             </div>
-          )
-        )}
+          ))}
         {earlier > 0 && (
           <button
             type="button"

@@ -72,7 +72,7 @@ impl Cert {
         let cert = Cert::make(hosts)?;
         let save = |e: std::io::Error| format!("Couldn't save the web access certificate: {e}");
         std::fs::create_dir_all(&dir).map_err(save)?;
-        grokhub_core::state::write_private_synced(&dir.join("key.pem"), cert.key_pem.as_bytes())
+        nyx_core::state::write_private_synced(&dir.join("key.pem"), cert.key_pem.as_bytes())
             .map_err(|e| format!("Couldn't save the web access certificate: {e}"))?;
         std::fs::write(dir.join("cert.pem"), &cert.cert_pem).map_err(save)?;
         std::fs::write(dir.join("hosts"), &wanted).map_err(save)?;
@@ -90,7 +90,7 @@ impl Cert {
     /// SHA-256 of the certificate, as browsers show it: `AB:CD:…`.
     pub fn fingerprint(&self) -> Result<String, String> {
         let (cert, _) = self.der()?;
-        let hex = grokhub_core::model_download::sha256_hex(cert.as_ref()).to_uppercase();
+        let hex = nyx_core::model_download::sha256_hex(cert.as_ref()).to_uppercase();
         Ok(hex
             .as_bytes()
             .chunks(2)
@@ -371,7 +371,7 @@ mod tests {
         assert_eq!(print.len(), 32 * 3 - 1);
         assert_eq!(
             print.replace(':', ""),
-            grokhub_core::model_download::sha256_hex(der.as_ref()).to_uppercase()
+            nyx_core::model_download::sha256_hex(der.as_ref()).to_uppercase()
         );
     }
 

@@ -11,7 +11,7 @@
 
 use std::path::{Path, PathBuf};
 
-use grokhub_core::msg_channels::{self, ChannelKind};
+use nyx_core::msg_channels::{self, ChannelKind};
 use serde_json::{json, Value};
 
 /// How many finished records `channels/done/` keeps.
@@ -102,7 +102,7 @@ fn finish(
     record["problem"] = json!(problem);
     record["doneMs"] = json!(now_ms);
     let dir = done_dir(config_dir);
-    let _ = grokhub_core::pulse_writer::write_atomic(&dir.join(name), &record.to_string());
+    let _ = nyx_core::pulse_writer::write_atomic(&dir.join(name), &record.to_string());
     let mut kept: Vec<PathBuf> = std::fs::read_dir(&dir)
         .map(|rd| rd.flatten().map(|e| e.path()).collect())
         .unwrap_or_default();
@@ -203,7 +203,7 @@ pub fn drain_with(
             .ok()
             .and_then(|t| serde_json::from_str(&t).ok())
             .unwrap_or_else(|| json!({}));
-        let now = grokhub_core::now_ms();
+        let now = nyx_core::now_ms();
         let (answer, problem) = match prompt_for(&record) {
             None => (
                 String::new(),
@@ -249,7 +249,7 @@ pub fn drain_with(
             record,
             &answer,
             problem,
-            grokhub_core::now_ms(),
+            nyx_core::now_ms(),
         );
         let _ = std::fs::remove_file(&claimed);
         handled += 1;
@@ -275,7 +275,7 @@ pub fn recent(config_dir: &Path, limit: usize) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use grokhub_core::msg_channels::Forwarded;
+    use nyx_core::msg_channels::Forwarded;
 
     fn temp(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("grokhub-inbox-{tag}-{}", std::process::id()));

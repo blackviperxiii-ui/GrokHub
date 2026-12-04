@@ -2,7 +2,7 @@
 //!
 //! While Settings → Let Grok control the desktop is on, a message opens an
 //! episode on its chat: the engine's observe, act, verify kernel
-//! (`grokhub_agent::episode`) runs the steps, every step goes through the
+//! (`nyx_agent::episode`) runs the steps, every step goes through the
 //! same hard gate, and a hard-class step (delete, send, money, credentials)
 //! runs on its rail, runs behind an auto-backup, or is refused with a plain
 //! reason. Nothing waits on an OK. This file is the shell's side: the panel's
@@ -14,9 +14,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use grokhub_agent::episode as ep;
-use grokhub_agent::harness as hx;
-use grokhub_agent::{DesktopOps, ToolOutput};
+use nyx_agent::episode as ep;
+use nyx_agent::harness as hx;
+use nyx_agent::{DesktopOps, ToolOutput};
 use serde::Serialize;
 
 /// The page's channel for the episode panel.
@@ -96,7 +96,7 @@ pub fn is_step(s: &hx::Span, id: &str) -> bool {
 }
 
 fn one_line(text: &str, cap: usize) -> String {
-    grokhub_core::redact_secrets(text)
+    nyx_core::redact_secrets(text)
         .replace('\n', " ")
         .chars()
         .take(cap)
@@ -244,7 +244,7 @@ pub fn ended_panel(
         chat,
         &open.id,
         open.started_ms,
-        grokhub_core::now_ms(),
+        nyx_core::now_ms(),
         frame,
         false,
         open.cua,
@@ -275,7 +275,7 @@ impl DesktopOps for Switched {
 
     fn call(&self, name: &str, args: &serde_json::Value) -> ToolOutput {
         if !self.on.load(Ordering::SeqCst) {
-            return ToolOutput::err(*grokhub_core::desktop_mcp::OFF_MSG);
+            return ToolOutput::err(*nyx_core::desktop_mcp::OFF_MSG);
         }
         self.inner.call(name, args)
     }
@@ -311,7 +311,7 @@ impl FrameSlot {
 
     pub fn set(&self, frame: Option<String>) {
         *self.0.lock().unwrap_or_else(|e| e.into_inner()) =
-            frame.map(|f| (f, grokhub_core::now_ms()));
+            frame.map(|f| (f, nyx_core::now_ms()));
     }
 }
 
@@ -413,7 +413,7 @@ pub fn watch(
                 chat,
                 &seen.id,
                 seen.started_ms,
-                grokhub_core::now_ms(),
+                nyx_core::now_ms(),
                 frame(),
                 seen.paused,
                 seen.cua,
@@ -443,22 +443,25 @@ pub fn watch(
     }
 }
 
-/// Where the bundled `grokhub-hub` can be, best first, for an app at `me`:
-/// next to the app (Windows, macOS, a plain folder), then `../lib/loadout/`
-/// (the deb and AppImage layout, `/usr/bin/loadout` beside
-/// `/usr/lib/loadout/grokhub-hub`).
+/// Where the bundled `nyx-hub` (or legacy `grokhub-hub`) can be, best first,
+/// for an app at `me`: next to the app (Windows, macOS, a plain folder), then
+/// `../lib/nyx-agent/` (and legacy `../lib/loadout/` on Linux).
 pub fn hub_candidates(me: &Path, windows: bool) -> Vec<PathBuf> {
-    let name = if windows {
-        "grokhub-hub.exe"
+    let (primary, legacy) = if windows {
+        ("nyx-hub.exe", "grokhub-hub.exe")
     } else {
-        "grokhub-hub"
+        ("nyx-hub", "grokhub-hub")
     };
     let Some(dir) = me.parent() else {
         return Vec::new();
     };
-    let mut found = vec![dir.join(name)];
+    let mut found = vec![dir.join(primary)];
     if !windows {
-        found.push(dir.join("../lib/loadout").join(name));
+        found.push(dir.join("../lib/nyx-agent").join(primary));
+    }
+    found.push(dir.join(legacy));
+    if !windows {
+        found.push(dir.join("../lib/loadout").join(legacy));
     }
     found
 }
@@ -478,7 +481,7 @@ pub fn hub_exe() -> Option<PathBuf> {
 #[cfg(desktop)]
 pub fn start_askpass(hub: Option<PathBuf>) -> bool {
     match hub {
-        Some(exe) if cfg!(target_os = "linux") => grokhub_agent::sudo_pass::install(exe).is_ok(),
+        Some(exe) if cfg!(target_os = "linux") => nyx_agent::sudo_pass::install(exe).is_ok(),
         _ => false,
     }
 }
@@ -487,17 +490,17 @@ pub fn start_askpass(hub: Option<PathBuf>) -> bool {
 /// only where Cua runs (Linux and macOS), with desktop control and `cuaDriver` both on, and only when
 /// the hub binary is there. Returns whether it is registered.
 pub fn sync_cua(desktop_control: bool, cua_flag: bool, hub: Option<PathBuf>) -> bool {
-    let wanted = grokhub_agent::harness::ComputerUseBackend::selected(cua_flag, desktop_control)
-        == grokhub_agent::harness::ComputerUseBackend::CuaDriver;
+    let wanted = nyx_agent::harness::ComputerUseBackend::selected(cua_flag, desktop_control)
+        == nyx_agent::harness::ComputerUseBackend::CuaDriver;
     let exe = hub.filter(|_| wanted);
     let on = exe.is_some();
-    grokhub_agent::mcp::set_cabin_cua(exe);
+    nyx_agent::mcp::set_cabin_cua(exe);
     on
 }
 
 /// Whether this chat's steps run through the Cua gate right now.
 pub fn cua_in_use(config_dir: &Path) -> bool {
-    grokhub_agent::harness::cua_platform(std::env::consts::OS, std::env::consts::ARCH).is_ok()
+    nyx_agent::harness::cua_platform(std::env::consts::OS, std::env::consts::ARCH).is_ok()
         && cua_flag(config_dir)
         && hub_exe().is_some()
 }

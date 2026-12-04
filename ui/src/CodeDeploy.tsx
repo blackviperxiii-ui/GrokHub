@@ -1,41 +1,32 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { codeDeployPlan, codeDeployRun, codeRunStop, onCodeDeployRun, type CodeDeployPlan } from "./api";
-import { useCardFocus } from "./ui";
 
 export const DEPLOY_TITLE = "Deploy";
-export const DEPLOY_CONFIRM = "Run this deploy command?";
+export const DEPLOY_NOTE = "Deploy runs this project's command when you click it, with no confirm.";
 export const DEPLOY_OFF = "Deploy is off for this project. Turn it on in Settings → Code.";
 export const DEPLOY_STOPPED = "Deploy stopped.";
 export const DEPLOY_RULES = "Your project's secrets are set as environment variables for the run and hidden in the output and the activity list.";
 
-/** The Code tab's deploy section: one button, and a confirm card that shows the exact command. */
+/** The Code tab's deploy section: one button that runs the project's deploy command. */
 export function CodeDeploy({ onDeployed }: { onDeployed?: () => void }) {
   const [plan, setPlan] = useState<CodeDeployPlan | null>(null);
-  const [confirming, setConfirming] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [note, setNote] = useState<string | null>(null);
   const [log, setLog] = useState("");
   const [stopping, setStopping] = useState(false);
   // True from a press on Stop until the next run starts.
   const stopAsked = useRef(false);
-  const cancel = useCardFocus<HTMLButtonElement>(confirming);
-
-  const show = useCallback((next: CodeDeployPlan) => {
-    setPlan(next);
-    // A card for a command that would no longer run goes away, so nobody confirms the old one.
-    setConfirming((open) => (open && next.deployEnabled && !next.blocked && next.command === open ? open : null));
-  }, []);
 
   const refresh = useCallback(async () => {
     const next = await codeDeployPlan();
-    show(next);
+    setPlan(next);
     return next;
-  }, [show]);
+  }, []);
 
-  // Runs each time the tab shows, so a card left open for a command changed in Settings goes too.
+  // Runs each time the tab shows, so a command changed in Settings shows here too.
   useEffect(() => {
-    codeDeployPlan().then(show, (err) => setNote(String(err)));
-  }, [show]);
+    codeDeployPlan().then(setPlan, (err) => setNote(String(err)));
+  }, []);
 
   useEffect(() => {
     let gone = false;
@@ -65,24 +56,19 @@ export function CodeDeploy({ onDeployed }: { onDeployed?: () => void }) {
         setNote(next.blocked);
         return;
       }
-      if (next.needsConfirm) {
-        setConfirming(next.command);
-        return;
-      }
-      await run(next.command, false);
+      await run(next.command);
     } catch (err) {
       setNote(String(err));
     }
   }
 
-  async function run(command: string, confirmed: boolean) {
-    setConfirming(null);
+  async function run(command: string) {
     setBusy(true);
     setLog("");
     setNote(null);
     stopAsked.current = false;
     try {
-      const done = await codeDeployRun(command, confirmed);
+      const done = await codeDeployRun(command);
       setLog(done.output + (done.cut ? "\n… cut here; the output is too long to show in full." : ""));
       const stopped = stopAsked.current && done.exit !== 0;
       setNote(done.exit === 0 ? "Deploy finished." : stopped ? DEPLOY_STOPPED : `Deploy exited with ${done.exit}.`);
@@ -113,14 +99,10 @@ export function CodeDeploy({ onDeployed }: { onDeployed?: () => void }) {
   }
 
   const off = plan !== null && !plan.deployEnabled;
-  const modeNote =
-    plan?.mode === "autoBeta"
-      ? "Auto-beta: a remembered deploy runs without asking, and asks again if its command changes."
-      : "Ask: every deploy shows the exact command first.";
   return (
     <div className="code-deploy" role="group" aria-label={DEPLOY_TITLE}>
       <h3>{DEPLOY_TITLE}</h3>
-      <p className="note">{off ? DEPLOY_OFF : `${modeNote} ${DEPLOY_RULES}`}</p>
+      <p className="note">{off ? DEPLOY_OFF : `${DEPLOY_NOTE} ${DEPLOY_RULES}`}</p>
       <div className="card-buttons">
         <button type="button" onClick={() => void start()} disabled={busy || !plan || off}>
           {busy ? "Deploying…" : "Deploy"}
@@ -131,22 +113,6 @@ export function CodeDeploy({ onDeployed }: { onDeployed?: () => void }) {
           </button>
         )}
       </div>
-      {confirming && (
-        <div className="card confirm-window" role="group" aria-label={DEPLOY_CONFIRM}>
-          <p>{DEPLOY_CONFIRM}</p>
-          <pre className="code-command" aria-label="Command to run">
-            {confirming}
-          </pre>
-          <div className="card-buttons">
-            <button type="button" onClick={() => void run(confirming, true)} disabled={busy}>
-              Deploy
-            </button>
-            <button ref={cancel} type="button" className="quiet" onClick={() => setConfirming(null)} disabled={busy}>
-              Cancel
-            </button>
-          </div>
-        </div>
-      )}
       {note && (
         <p className="note" role="status">
           {note}

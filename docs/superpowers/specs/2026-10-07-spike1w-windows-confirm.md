@@ -1,7 +1,7 @@
 # Spike-1W: Windows confirm
 
 Run date 2026-10-07. Roadmap row Spike-1W, owner decision D3 (Windows uses the
-same `harness::decide` gate as Linux, on the shipped `grokhub-desktop` MCP:
+same `harness::decide` gate as Linux, on the shipped `nyx-desktop` MCP:
 xcap + SendInput in `crates/grokhub-app/src/desktop_mcp/windows.rs`; no UIA
 backend).
 
@@ -35,7 +35,7 @@ backend).
 
 ## GB built-in CU vs path A (Notepad, one line, save to `%TEMP%\spike1w\note.txt`)
 
-| Metric | GB built-in CU (Ask) | GB → `grokhub-desktop` path A |
+| Metric | GB built-in CU (Ask) | GB → `nyx-desktop` path A |
 |--------|----------------------|-------------------------------|
 | Success (of 10) | not measured | not measured |
 | Median wall time per step | not measured | not measured |
@@ -49,7 +49,7 @@ backend).
    exact strings (`ctrl+alt+delete`), but the backend parses `Alt+Ctrl+Del`,
    `control+alt+delete` and `ctrl_l+alt_l+Delete` into the same press. Those
    ran soft. The gate now reads the combo with
-   `grokhub_core::desktop_mcp::parse_key_combo`, the parser the backend uses.
+   `nyx_core::desktop_mcp::parse_key_combo`, the parser the backend uses.
    Test: `key_combos_gate_in_any_order_and_alias`.
 2. **PowerShell launch flags with values.** `head_at` skipped only `-`
    flags after `powershell` / `pwsh`, so in

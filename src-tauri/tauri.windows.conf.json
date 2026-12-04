@@ -2,7 +2,7 @@
   "$schema": "https://schema.tauri.app/config/2",
   "bundle": {
     "publisher": "Nyx Agent",
-    "externalBin": ["grokhub-hub"],
+    "externalBin": ["nyx-hub"],
     "windows": {
       "nsis": {
         "installerHooks": "windows/installer-hooks.nsh"

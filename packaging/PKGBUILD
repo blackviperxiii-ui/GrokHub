@@ -1,6 +1,6 @@
 # Local makepkg from a clone (not the AUR source PKGBUILD).
 pkgname=grokhub
-pkgver=3.10.0
+pkgver=3.11.0
 pkgrel=1
 pkgdesc="Nyx Agent: a gaming and PC companion desktop app, built with Tauri, and its LAN hub; no Electron"
 arch=('x86_64')
@@ -28,7 +28,7 @@ build() {
   [[ -z "${CARGO_TARGET_DIR:-}" ]] || export CARGO_TARGET_DIR="$(realpath -m "$CARGO_TARGET_DIR")"
   # The same steps as scripts/install.sh. src-tauri is its own workspace, so
   # the shell lands in src-tauri/target unless CARGO_TARGET_DIR is set.
-  cargo build --release --locked -p grokhub-hub
+  cargo build --release --locked -p nyx-hub
   npm ci --prefix ui
   ui/node_modules/.bin/tauri build --no-bundle -- --locked
 }
@@ -38,17 +38,17 @@ package() {
   [[ -z "${CARGO_TARGET_DIR:-}" ]] || export CARGO_TARGET_DIR="$(realpath -m "$CARGO_TARGET_DIR")"
   local hub="${CARGO_TARGET_DIR:-target}/release"
   local shell="${CARGO_TARGET_DIR:-src-tauri/target}/release"
-  install -Dm755 "$shell/grokhub-shell" "$pkgdir/usr/bin/grokhub-shell"
-  install -Dm755 "$hub/grokhub-hub" "$pkgdir/usr/bin/grokhub-hub"
+  install -Dm755 "$shell/nyx-agent" "$pkgdir/usr/bin/nyx-agent"
+  install -Dm755 "$hub/nyx-hub" "$pkgdir/usr/bin/nyx-hub"
   # The renamed-binary shim: old `grokhub --mcp-*` / `--doctor` configs keep
   # working for at least one release.
   install -Dm755 "$hub/grokhub" "$pkgdir/usr/bin/grokhub"
   # Menus and KWin match the entry by its Exec path, so it is absolute.
   install -dm755 "$pkgdir/usr/share/applications"
-  sed -e 's|^Exec=grokhub-shell\( %u\)\?$|Exec=/usr/bin/grokhub-shell %u|' \
-      -e 's|^TryExec=grokhub-shell$|TryExec=/usr/bin/grokhub-shell|' \
-      packaging/grokhub-shell.desktop >"$pkgdir/usr/share/applications/grokhub-shell.desktop"
-  chmod 644 "$pkgdir/usr/share/applications/grokhub-shell.desktop"
+  sed -e 's|^Exec=nyx-agent\( %u\)\?$|Exec=/usr/bin/nyx-agent %u|' \
+      -e 's|^TryExec=nyx-agent$|TryExec=/usr/bin/nyx-agent|' \
+      packaging/nyx-agent.desktop >"$pkgdir/usr/share/applications/nyx-agent.desktop"
+  chmod 644 "$pkgdir/usr/share/applications/nyx-agent.desktop"
   install -Dm644 packaging/grokhub.svg \
     "$pkgdir/usr/share/icons/hicolor/scalable/apps/grokhub.svg"
   # One install per icon, so the package never records the build user as
@@ -61,8 +61,8 @@ package() {
   # The unit's ExecStart names the user install (~/.local/bin); a package
   # puts the hub in /usr/bin.
   install -dm755 "$pkgdir/usr/lib/systemd/user"
-  sed -e 's|^ExecStart=%h/.local/bin/grokhub-hub$|ExecStart=/usr/bin/grokhub-hub|' \
-      packaging/systemd/grokhub-hub.service >"$pkgdir/usr/lib/systemd/user/grokhub-hub.service"
-  chmod 644 "$pkgdir/usr/lib/systemd/user/grokhub-hub.service"
+  sed -e 's|^ExecStart=%h/.local/bin/nyx-hub$|ExecStart=/usr/bin/nyx-hub|' \
+      packaging/systemd/nyx-hub.service >"$pkgdir/usr/lib/systemd/user/nyx-hub.service"
+  chmod 644 "$pkgdir/usr/lib/systemd/user/nyx-hub.service"
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/grokhub/LICENSE"
 }

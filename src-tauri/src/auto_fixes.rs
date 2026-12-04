@@ -17,11 +17,11 @@
 use std::path::Path;
 use std::sync::Mutex;
 
-use grokhub_agent::harness as hx;
-use grokhub_agent::repair;
-use grokhub_core::auto_fix::{auto_offer, AutoFixes, FixType};
-use grokhub_core::card_report::{add_receipt, CardReceipt, SubjectKind};
-use grokhub_core::UpdateCard;
+use nyx_agent::harness as hx;
+use nyx_agent::repair;
+use nyx_core::auto_fix::{auto_offer, AutoFixes, FixType};
+use nyx_core::card_report::{add_receipt, CardReceipt, SubjectKind};
+use nyx_core::UpdateCard;
 use serde::Serialize;
 use serde_json::json;
 
@@ -75,7 +75,7 @@ fn fix_id(fix: FixType) -> String {
 
 /// The kinds of fix switched on. A missing, broken or unknown value is all off.
 pub fn fixes(config_dir: &Path) -> AutoFixes {
-    grokhub_core::app_json::read(config_dir)
+    nyx_core::app_json::read(config_dir)
         .ok()
         .and_then(|m| m.get(FIXES_KEY).cloned())
         .and_then(|v| serde_json::from_value(v).ok())
@@ -83,7 +83,7 @@ pub fn fixes(config_dir: &Path) -> AutoFixes {
 }
 
 pub fn reminders_on(config_dir: &Path) -> bool {
-    grokhub_core::app_json::bool_or(config_dir, REMINDERS_KEY, false)
+    nyx_core::app_json::bool_or(config_dir, REMINDERS_KEY, false)
 }
 
 pub fn view(config_dir: &Path) -> View {
@@ -105,7 +105,7 @@ pub fn view(config_dir: &Path) -> View {
             note: crate::done_for_you::switch_note(),
             held: crate::done_for_you::held(
                 config_dir,
-                grokhub_core::now_ms(),
+                nyx_core::now_ms(),
                 crate::done_for_you::utc_offset(),
             ),
         },
@@ -120,12 +120,12 @@ pub fn set_fix(config_dir: &Path, id: &str, on: bool) -> Result<View, String> {
     let mut all = fixes(config_dir);
     all.set(fix, on);
     let value = serde_json::to_value(&all).map_err(|e| e.to_string())?;
-    grokhub_core::app_json::patch(config_dir, &[(FIXES_KEY, value)])?;
+    nyx_core::app_json::patch(config_dir, &[(FIXES_KEY, value)])?;
     Ok(view(config_dir))
 }
 
 pub fn set_reminders(config_dir: &Path, on: bool) -> Result<View, String> {
-    grokhub_core::app_json::patch(config_dir, &[(REMINDERS_KEY, json!(on))])?;
+    nyx_core::app_json::patch(config_dir, &[(REMINDERS_KEY, json!(on))])?;
     Ok(view(config_dir))
 }
 
@@ -232,8 +232,8 @@ pub fn crash_look(config_dir: &Path, name: &repair::ProgramName) -> repair::Diag
 pub fn reminder(card: &UpdateCard, now_ms: u64, on: bool) -> Option<String> {
     card.pulse.proactive.as_ref()?;
     let due = card.pulse.due_at?;
-    (on && due >= now_ms && due - now_ms < grokhub_core::proactive::NOTIFY_DUE_MS)
-        .then(|| grokhub_core::pulse::i_can_title(card))
+    (on && due >= now_ms && due - now_ms < nyx_core::proactive::NOTIFY_DUE_MS)
+        .then(|| nyx_core::pulse::i_can_title(card))
 }
 
 #[cfg(test)]

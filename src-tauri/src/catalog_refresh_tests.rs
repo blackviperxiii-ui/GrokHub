@@ -5,7 +5,7 @@ fn temp_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "grokhub-shell-catalog-{name}-{}-{}",
         std::process::id(),
-        grokhub_core::now_ms()
+        nyx_core::now_ms()
     ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("temp dir");
@@ -109,7 +109,7 @@ fn downloads_go_only_to_githubs_release_hosts() {
 #[test]
 fn offline_only_skips_the_look_without_counting_it() {
     let dir = temp_dir("offline");
-    let _offline = grokhub_core::offline::force_for_thread(true);
+    let _offline = nyx_core::offline::force_for_thread(true);
     let never = |_: &Path, _: Channel| -> Result<Release, String> {
         panic!("no lookup while Offline only is on")
     };
@@ -148,4 +148,22 @@ fn at_start_a_catalog_from_another_channel_is_dropped() {
     tidy(&dir);
     assert!(!cu::dir(&dir).join(cu::FILE).exists());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn running_guard_resets_running_even_when_tick_panics() {
+    RUNNING.store(false, Ordering::SeqCst);
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        tick_with(|| panic!("simulated panic in catalog_refresh::tick"));
+    }));
+    assert!(panicked.is_err());
+    assert!(
+        !RUNNING.load(Ordering::SeqCst),
+        "RunningGuard must reset RUNNING on panic"
+    );
+
+    let mut ran_after = false;
+    tick_with(|| ran_after = true);
+    assert!(ran_after, "tick must run again after a panicked tick");
+    assert!(!RUNNING.load(Ordering::SeqCst));
 }

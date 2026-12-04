@@ -8,7 +8,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use grokhub_core::user_files::{self, BringOver, UserFolder};
+use nyx_core::user_files::{self, BringOver, UserFolder};
 use serde::Serialize;
 
 /// The files folder before a Change or Reset since the app started, so its
@@ -28,11 +28,11 @@ fn remember_previous(before: PathBuf, now: &Path) {
     }
 }
 
-/// Where on-device models go: `~/GrokHub/models`.
+/// Where on-device models go: `~/NyxAgent/models`.
 pub fn models_dir(home: Option<&Path>) -> PathBuf {
     home.map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."))
-        .join(grokhub_core::brand::INTERNAL_ID)
+        .join(nyx_core::brand::INTERNAL_ID)
         .join("models")
 }
 
@@ -42,11 +42,16 @@ pub fn older_spots(home: Option<&Path>, previous: Option<&Path>) -> Vec<(PathBuf
     let mut spots = Vec::new();
     if let Some(home) = home {
         spots.push((
-            grokhub_core::screen_record::old_recordings_root(home),
+            nyx_core::screen_record::old_recordings_root(home),
             UserFolder::Recordings,
         ));
         spots.push((
-            home.join(format!("{}-Work", grokhub_core::brand::INTERNAL_ID))
+            home.join(nyx_core::brand::WORK_DIR_NAME)
+                .join("imagine"),
+            UserFolder::Images,
+        ));
+        spots.push((
+            home.join(nyx_core::brand::LEGACY_WORK_DIR_NAME)
                 .join("imagine"),
             UserFolder::Images,
         ));
@@ -209,7 +214,7 @@ pub struct Answer {
 }
 
 fn home() -> Option<PathBuf> {
-    grokhub_core::paths::user_home()
+    nyx_core::paths::user_home()
 }
 
 fn answer(config: &Path, status: String) -> Answer {
@@ -225,39 +230,6 @@ pub(crate) async fn get_storage(
 ) -> Result<StorageView, String> {
     let dir = state.config_dir.clone();
     crate::off_main(move || view(&dir, home().as_deref(), previous_root().as_deref())).await
-}
-
-/// Change…: the system folder picker. Nothing changes when it's closed.
-#[tauri::command]
-pub(crate) async fn storage_change(
-    app: tauri::AppHandle,
-    state: tauri::State<'_, crate::ShellState>,
-) -> Result<Answer, String> {
-    let dir = state.config_dir.clone();
-    #[cfg(desktop)]
-    {
-        use tauri_plugin_dialog::DialogExt;
-        let start = user_files::files_root(&dir);
-        let picked = crate::off_main(move || {
-            app.dialog()
-                .file()
-                .set_title("Where should your files go?")
-                .set_directory(start)
-                .blocking_pick_folder()
-                .and_then(|p| p.into_path().ok())
-        })
-        .await?;
-        crate::off_main(move || {
-            let status = picked.map(|p| change(&dir, &p)).unwrap_or_default();
-            answer(&dir, status)
-        })
-        .await
-    }
-    #[cfg(not(desktop))]
-    {
-        let _ = app;
-        Ok(answer(&dir, String::new()))
-    }
 }
 
 #[tauri::command]

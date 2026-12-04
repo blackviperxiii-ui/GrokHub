@@ -51,7 +51,7 @@ import {
   laneOf,
   type DragTarget,
 } from "./features/workboard-drag/dragTargets";
-import "./Workboard.css";
+import "./features/workboard/Workboard.css";
 
 export type WorkboardKind = "cards" | "sessions";
 
@@ -156,6 +156,17 @@ export function Workboard({
     return () => window.clearInterval(timer);
   }, []);
 
+  function reloadWorkboard() {
+    noteClear();
+    getWorkboard().then(
+      (next) => {
+        setPage(next);
+        setNow(Date.now());
+      },
+      noteFail,
+    );
+  }
+
   useEffect(() => {
     getWorkboard().then(
       (next) => {
@@ -165,6 +176,19 @@ export function Workboard({
       noteFail,
     );
   }, [noteFail]);
+
+  useEffect(() => {
+    if (!open) return;
+    function onKey(e: KeyboardEvent) {
+      if (e.key !== "Escape" || e.defaultPrevented) return;
+      const target = e.target as HTMLElement | null;
+      if (target?.closest("[role='menu'], [role='listbox'], select")) return;
+      e.preventDefault();
+      setOpen(null);
+    }
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [open]);
 
   useEffect(() => {
     if (page) onCards?.(cardsByChat(page));
@@ -384,6 +408,11 @@ export function Workboard({
             </div>
           ))}
         </div>
+      )}
+      {page === null && note && (
+        <button type="button" className="quiet" onClick={reloadWorkboard}>
+          Try again
+        </button>
       )}
       {page && total === 0 && (
         <div className="wb-empty-state">

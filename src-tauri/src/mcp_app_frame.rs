@@ -44,11 +44,11 @@ mod tests {
     /// The page finds the frame by these names; they must match.
     #[test]
     fn the_chat_page_loads_the_frame_by_these_names() {
-        let host = include_str!("../../ui/src/McpAppHost.tsx");
+        let host = include_str!("../../ui/src/api.ts");
         assert!(
             host.contains(&format!("convertFileSrc(\"frame\", \"{SCHEME}\")")),
-            "McpAppHost.tsx"
+            "ui/src/api.ts"
         );
-        assert!(host.contains(&format!("\"{PATH}\"")), "McpAppHost.tsx");
+        assert!(host.contains(&format!("\"{PATH}\"")), "ui/src/api.ts");
     }
 }

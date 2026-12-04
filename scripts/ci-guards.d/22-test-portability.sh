@@ -5,11 +5,13 @@
 #      bare word on its own line — see #2370),
 #   2) a hardcoded `/tmp/` path,
 #   3) an assert that hand-joins path parts with `/` via format! or "+ \"/\" +".
-# Approved path: grokhub_core::test_support::shell ({echo_line, fail_with, tmp_*}).
-# Baseline lists today's hits; only new ones fail. Shrink the baseline when
+# Approved path: nyx_core::test_support::shell ({echo_line, fail_with, tmp_*}).
+# Baseline lists today's hits as path:kind:snippet (no line numbers, so edits
+# above a hit do not drift it; a repeated line is counted); only new ones fail. Shrink the baseline when
 # you clean a hit up.
 BASELINE="scripts/ci-guards.d/baselines/22-test-portability.txt"
 if python3 - "$BASELINE" <<'PY'
+import collections
 import pathlib
 import re
 import subprocess
@@ -37,9 +39,13 @@ for raw in listing.decode("utf-8", "surrogateescape").split("\0"):
         test_rs.append(p)
 
 # echo <tok> <tok...> with no leading quote after echo (inside a string).
-# Requires at least two bare words after `echo`.
+# Requires at least two bare words after `echo`. Skips `echo` that cmd.exe
+# itself parses (`cmd /c "echo ..."`, no PowerShell in between) and `echo`
+# used as an English verb in prose ("not echo raw text").
 ECHO_UNQUOTED = re.compile(
     r"""(?x)
+    (?<!/c\ ")(?<!/C\ ")
+    (?<!\bnot\ )(?<!\bor\ )(?<!\bto\ )
     echo\s+
     (?!['"`])
     ([A-Za-z0-9_./${}-]+)
@@ -74,7 +80,7 @@ for path in all_rs:
             continue
         if ECHO_UNQUOTED.search(line):
             snippet = stripped[:120].replace("\t", " ")
-            hits.append(f"{path}:{i}:unquoted-echo:{snippet}")
+            hits.append((f"{path}:unquoted-echo:{snippet}", i))
 
 for path in test_rs:
     for i, line in enumerate(read_lines(path), 1):
@@ -88,10 +94,12 @@ for path in test_rs:
             kinds.append("hand-joined-path")
         for kind in kinds:
             snippet = stripped[:120].replace("\t", " ")
-            hits.append(f"{path}:{i}:{kind}:{snippet}")
+            hits.append((f"{path}:{kind}:{snippet}", i))
 
-hits.sort()
-current = set(hits)
+current = collections.Counter(key for key, _ in hits)
+line_numbers = collections.defaultdict(list)
+for key, lineno in hits:
+    line_numbers[key].append(lineno)
 
 if not baseline_path.is_file():
     print(
@@ -100,31 +108,35 @@ if not baseline_path.is_file():
     )
     sys.exit(2)
 
-baseline = set()
+baseline = collections.Counter()
 for line in baseline_path.read_text(encoding="utf-8").splitlines():
     line = line.strip()
     if not line or line.startswith("#"):
         continue
-    baseline.add(line)
+    baseline[line] += 1
 
-new = sorted(current - baseline)
+new = sorted((current - baseline).items())
 if new:
     print(
         "ci-guards: new Windows-unsafe test patterns "
-        f"({len(new)} new / {len(current)} total). "
-        "Use grokhub_core::test_support::shell "
+        f"({sum(n for _, n in new)} new / {sum(current.values())} total). "
+        "Use nyx_core::test_support::shell "
         "(echo_line, fail_with, tmp_dir/tmp_path), or raise the baseline "
         f"in {baseline_path} with a reason:",
         file=sys.stderr,
     )
-    for h in new:
-        print(f"  {h}", file=sys.stderr)
+    for key, extra in new:
+        where = ",".join(str(n) for n in line_numbers[key])
+        print(f"  {key} (+{extra}; lines {where})", file=sys.stderr)
     sys.exit(1)
 
-gone = len(baseline - current)
+cleared = baseline - current
+for key in sorted(cleared):
+    print(f"  cleared: {key}", file=sys.stderr)
+gone = sum(cleared.values())
 print(
     f"ci-guards: test-portability ok "
-    f"({len(current)} hits, baseline {len(baseline)}"
+    f"({sum(current.values())} hits, baseline {sum(baseline.values())}"
     + (f", {gone} cleared — shrink the baseline" if gone else "")
     + ")"
 )

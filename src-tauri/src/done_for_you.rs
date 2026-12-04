@@ -16,11 +16,11 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use grokhub_agent::harness::{self as hx, AccessMode, ChangeKind};
-use grokhub_core::card_report::{add_receipt, CardReceipt};
-use grokhub_core::proactive_auto::{AccessTier, AutoBudget, CeilingCtx, CeilingMiss, PillMode};
-use grokhub_core::update_feed::DoneForYou;
-use grokhub_core::{AutoAct, AutoCandidate, Automation, UpdateCard};
+use nyx_agent::harness::{self as hx, AccessMode, ChangeKind};
+use nyx_core::card_report::{add_receipt, CardReceipt};
+use nyx_core::proactive_auto::{AccessTier, AutoBudget, CeilingCtx, CeilingMiss, PillMode};
+use nyx_core::update_feed::DoneForYou;
+use nyx_core::{AutoAct, AutoCandidate, Automation, UpdateCard};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -43,8 +43,8 @@ pub const SWITCH_LABEL: &str = "Pause an automation that keeps failing";
 /// The switch's note in Settings → Pulse.
 pub fn switch_note() -> String {
     format!(
-        "Changes a {} setting, not your computer. Only after {PAUSE_AFTER} failed runs in a row, only when \"When the AI wants to change things\" isn't \"Ask me first\", and only after you've tapped Pause it once yourself. A card says what it did, with Undo.",
-        grokhub_core::brand::product_name()
+        "Changes a {} setting, not your computer. Only after {PAUSE_AFTER} failed runs in a row, and only after you've tapped Pause it once yourself. A card says what it did, with Undo.",
+        nyx_core::brand::product_name()
     )
 }
 /// The receipt a Pause it tap leaves on the card.
@@ -164,11 +164,11 @@ fn change_state<T>(config_dir: &Path, f: impl FnOnce(&mut State) -> T) -> T {
 }
 
 pub fn on(config_dir: &Path) -> bool {
-    grokhub_core::app_json::bool_or(config_dir, SWITCH_KEY, false)
+    nyx_core::app_json::bool_or(config_dir, SWITCH_KEY, false)
 }
 
 pub fn set_on(config_dir: &Path, on: bool) -> Result<(), String> {
-    grokhub_core::app_json::patch(config_dir, &[(SWITCH_KEY, json!(on))])
+    nyx_core::app_json::patch(config_dir, &[(SWITCH_KEY, json!(on))])
 }
 
 /// Error phrases that point at the account, the key, the model or the
@@ -228,19 +228,19 @@ fn words(text: &str) -> Vec<String> {
 
 /// Whole lines the router, the run loop and sign-in write when no model can
 /// answer. A job's error is clipped to its first line and
-/// [`grokhub_core::AUTO_ERROR_CHARS`], so the start of each line is enough.
+/// [`nyx_core::AUTO_ERROR_CHARS`], so the start of each line is enough.
 fn router_lines() -> [&'static str; 9] {
-    use grokhub_agent::route::local;
+    use nyx_agent::route::local;
     [
-        *grokhub_agent::route::live::NO_ROUTE_MSG,
+        *nyx_agent::route::live::NO_ROUTE_MSG,
         local::OFFLINE_NO_LOCAL_MSG,
         local::LOCAL_PAUSED_MSG,
         local::NO_RUNTIME_MSG,
         local::START_FAILED_HEAD,
-        grokhub_agent::route::providers::POLICY_REFUSED,
-        grokhub_agent::BUSY_GAVE_UP,
-        grokhub_agent::xai_keychain::EXPIRED,
-        grokhub_core::XAI_NEED_SIGNIN,
+        nyx_agent::route::providers::POLICY_REFUSED,
+        nyx_agent::BUSY_GAVE_UP,
+        nyx_agent::xai_keychain::EXPIRED,
+        nyx_core::XAI_NEED_SIGNIN,
     ]
 }
 
@@ -373,8 +373,8 @@ fn pill(config_dir: &Path) -> PillMode {
 /// Phones have no Halt and never run a pass.
 #[cfg(desktop)]
 fn halted(config_dir: &Path) -> bool {
-    grokhub_core::desktop_mcp::read_halt_stamp_in(config_dir)
-        .is_some_and(|at| at > grokhub_desktop::process_started_ms())
+    nyx_core::desktop_mcp::read_halt_stamp_in(config_dir)
+        .is_some_and(|at| at > nyx_desktop::process_started_ms())
 }
 
 #[cfg(not(desktop))]
@@ -430,7 +430,7 @@ pub fn tick_one(
     busy: bool,
     route_ok: bool,
 ) -> Option<UpdateCard> {
-    use grokhub_core::scheduler_lease::{read_lease, shell_may_fire};
+    use nyx_core::scheduler_lease::{read_lease, shell_may_fire};
     if !on(config_dir) || !shell_may_fire(read_lease(config_dir).as_ref(), pid, now_ms) {
         return None;
     }
@@ -471,7 +471,7 @@ pub fn tick_one(
         let still = pausable(&list, route_ok, &paused)
             .filter(|a| a.id == job.id && !crate::automations::is_running(&a.id))?
             .clone();
-        let _pin = grokhub_agent::perm::ConfigGuard::set(config_dir);
+        let _pin = nyx_agent::perm::ConfigGuard::set(config_dir);
         let run = hx::run_auto_act(config_dir, config_dir, &act, &mind, AccessMode::Supervised);
         if let hx::AutoRun::Done { change, .. } = &run {
             note_paused(config_dir, &list, &still, change.seq, &c.key);
@@ -504,7 +504,7 @@ pub fn tick_one(
 }
 
 fn done_card(title: &str, why: &str, id: &str, seq: u64, key: &str, now_ms: u64) -> UpdateCard {
-    grokhub_core::update_feed::done_for_you_card(
+    nyx_core::update_feed::done_for_you_card(
         title,
         why,
         DoneForYou {
@@ -530,7 +530,7 @@ fn card_words(c: &AutoCandidate, a: &Automation, now_ms: u64) -> Option<(String,
         "Undo turns it back on.".to_string(),
     );
     [named, plain].into_iter().find(|(title, why)| {
-        grokhub_core::update_feed::names_its_item(&done_card(title, why, &a.id, 0, &c.key, now_ms))
+        nyx_core::update_feed::names_its_item(&done_card(title, why, &a.id, 0, &c.key, now_ms))
     })
 }
 
@@ -618,7 +618,7 @@ pub fn pause_from_card(config_dir: &Path, card_id: &str, now_ms: u64) -> Result<
         if !job.enabled {
             return Err("That automation is already paused.".to_string());
         }
-        let _pin = grokhub_agent::perm::ConfigGuard::set(config_dir);
+        let _pin = nyx_agent::perm::ConfigGuard::set(config_dir);
         let run = hx::run_offered_step(
             config_dir,
             config_dir,
@@ -785,7 +785,7 @@ pub fn stop(config_dir: &Path) -> Result<String, String> {
     set_on(config_dir, false)?;
     Ok(format!(
         "Turned off. {} won't pause automations on its own.",
-        grokhub_core::brand::product_name()
+        nyx_core::brand::product_name()
     ))
 }
 
@@ -809,21 +809,18 @@ pub fn held(config_dir: &Path, now_ms: u64, offset_min: i32) -> Option<String> {
         value: 0.6,
         confidence: 0.85,
         reversibility: 1.0,
-        undo: grokhub_core::learn::Undo::OneClick,
+        undo: nyx_core::learn::Undo::OneClick,
         evidence: f64::from(PAUSE_AFTER),
         summary: String::new(),
         offer: String::new(),
         why: String::new(),
     };
-    let miss = grokhub_core::proactive_auto::ceiling_allows(&template, &ctx).err()?;
+    let miss = nyx_core::proactive_auto::ceiling_allows(&template, &ctx).err()?;
     held_line(miss)
 }
 
 fn held_line(miss: CeilingMiss) -> Option<String> {
     let line = match miss {
-        CeilingMiss::Pill => {
-            "Waiting: \"When the AI wants to change things\" is on \"Ask me first\"."
-        }
         CeilingMiss::NoHistory => {
             "Waiting: tap Pause it on a failing automation's Pulse card once first."
         }
@@ -833,7 +830,7 @@ fn held_line(miss: CeilingMiss) -> Option<String> {
         CeilingMiss::Halted => {
             return Some(format!(
                 "Waiting: Halt is on. It starts again after {} restarts.",
-                grokhub_core::brand::product_name()
+                nyx_core::brand::product_name()
             ))
         }
         CeilingMiss::Budget => "Waiting: it already paused 5 automations today.",

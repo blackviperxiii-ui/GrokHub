@@ -11,7 +11,7 @@ const api = vi.hoisted(() => ({
 }));
 vi.mock("./api", () => api);
 
-import { HomeEdit, place } from "./HomeEdit";
+import { HomeEdit, PICK_BIG, place } from "./HomeEdit";
 
 const MISSION: HomePick = { preset: "mission_control", large: "objectives", medium: ["pc_loadout", ""], small: ["up_next", null, null, null] };
 const STREAMER: HomePick = {
@@ -85,6 +85,19 @@ describe("Edit Home", () => {
     expect(names).toEqual(["Objectives", "Clips", "PC Rig"]);
     const small = screen.getByRole("combobox", { name: "Small tile 2" });
     expect(small.querySelector("option")?.textContent).toBe("Nothing here");
+  });
+
+  it("moving the Big tile's module away asks for a new Big tile and holds Save until one is picked", async () => {
+    render(<HomeEdit onDone={vi.fn()} />);
+    await userEvent.selectOptions(await screen.findByRole("combobox", { name: "Middle tile 2" }), "objectives");
+    const big = screen.getByRole("combobox", { name: "Big tile" });
+    expect(big).toHaveValue("");
+    expect(screen.getByRole("option", { name: PICK_BIG })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+    await userEvent.selectOptions(big, "clips");
+    expect(screen.queryByRole("option", { name: PICK_BIG })).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(api.setHomeLayout).toHaveBeenCalledWith({ ...MISSION, preset: "custom", large: "clips", medium: ["pc_loadout", "objectives"] });
   });
 
   it("keeps an unsaved pick when the editor shows again", async () => {

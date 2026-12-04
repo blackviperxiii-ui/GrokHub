@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
-import "./Settings.css";
+import "./features/settings/Settings.css";
 import {
   checkConnectors,
+  connectGithubToken,
   disconnectConnector,
   listConnectors,
   restartConnector,
@@ -17,6 +18,7 @@ import { Channels } from "./Channels";
 import { ConnectorAdd } from "./ConnectorAdd";
 import { ConnectorKey } from "./ConnectorKey";
 import { Github } from "./Github";
+import { GithubTokenSignIn } from "./features/connectors/GithubTokenSignIn";
 import { Hooks } from "./Hooks";
 import { PageShell } from "./LayoutPrimitives";
 import { ConfirmRow, PageHead, StatusLine, useNote } from "./ui";
@@ -35,6 +37,9 @@ export const TOKEN_NOTE = "Needs a token. This server takes a pasted token, not 
 export const REMOTE_NOTE = `Add, sign in and switch connectors in ${PRODUCT_NAME} on your computer.`;
 
 export const PAGE_TITLE = "MCPs & Connectors";
+
+/** The error a revoked or expired sign-in leaves on a row. */
+const SIGN_IN_AGAIN = /sign in again/i;
 
 export function statusLine(row: ConnectorRow): string {
   switch (row.status) {
@@ -60,6 +65,11 @@ export function Connectors({ remote = false }: { remote?: boolean }) {
   const [busy, setBusy] = useState<string | null>(null);
   const [asking, setAsking] = useState<string | null>(null);
   const [adding, setAdding] = useState(false);
+
+  function reload() {
+    clear();
+    listConnectors().then(setRows, fail);
+  }
 
   useEffect(() => {
     listConnectors().then(setRows, fail);
@@ -112,6 +122,27 @@ export function Connectors({ remote = false }: { remote?: boolean }) {
     }
   }
 
+  async function connectGithub(name: string, token: string) {
+    setBusy(name);
+    setAsking(null);
+    try {
+      const changed = await connectGithubToken(name, token);
+      setRows(changed.rows);
+      const mine = changed.rows.find((row) => row.name === name);
+      if (mine?.status === "error") fail(mine.error || changed.status);
+      else ok(changed.status);
+    } catch (err) {
+      fail(err);
+      try {
+        setRows(await checkConnectors());
+      } catch {
+        // The status line already names the failure.
+      }
+    } finally {
+      setBusy(null);
+    }
+  }
+
   return (
     <PageShell className="connectors" aria-label={PAGE_TITLE}>
       <PageHead title={PAGE_TITLE} />
@@ -143,131 +174,151 @@ export function Connectors({ remote = false }: { remote?: boolean }) {
       )}
       <StatusLine note={note} />
       {rows === null && !note && <p className="empty">Loading connectors…</p>}
+      {rows === null && note && (
+        <button type="button" className="quiet" onClick={reload}>
+          Try again
+        </button>
+      )}
       {rows?.length === 0 && <p className="empty">{remote ? REMOTE_EMPTY : CONNECTORS_EMPTY}</p>}
       <ul className="rows">
-        {rows?.map((row) => (
-          <li key={row.name} className="card connector" aria-label={row.name}>
-            <div className="connector-head">
-              <div className="card-title">{row.name}</div>
-              {!remote && row.canDisconnect && (
-                <label className="switch">
-                  <input
-                    type="checkbox"
-                    role="switch"
-                    aria-label={`${row.name} on`}
-                    checked={row.enabled}
-                    disabled={busy !== null}
-                    onChange={(e) => {
-                      const on = e.target.checked;
-                      void act(row.name, () => setConnectorEnabled(row.name, on));
-                    }}
-                  />
-                </label>
-              )}
-            </div>
-            <div className="connector-status-row">
-              <span
-                className={`connector-pill connector-pill--${row.status === "connected" ? "connected" : row.status === "error" ? "error" : "idle"}`}
-              >
-                <span className="connector-dot" aria-hidden="true" />
-                {statusLine(row)}
-              </span>
-              {row.account && <span className="card-status">{row.account}</span>}
-            </div>
-            <div className="card-detail-line">{row.detail}</div>
-            {row.needsSignIn && <div className="card-status">{SIGN_IN_NOTE}</div>}
-            {row.keyHint !== null && <div className="card-status">{TOKEN_NOTE}</div>}
-            {row.error && <div className="card-health">{row.error}</div>}
-            {!remote && row.toolRows.length > 0 && (
-              <ul className="connector-tools" aria-label={`${row.name} tools`}>
-                {row.toolRows.map((tool) => (
-                  <li key={tool.name}>
-                    <label className="switch">
-                      <span>{tool.name}</span>
-                      <input
-                        type="checkbox"
-                        role="switch"
-                        aria-label={`${row.name} ${tool.name} on`}
-                        checked={tool.enabled}
-                        disabled={busy !== null || !row.enabled}
-                        onChange={(e) => {
-                          const on = e.target.checked;
-                          void act(row.name, () => setConnectorToolEnabled(row.name, tool.name, on));
-                        }}
-                      />
-                    </label>
-                  </li>
-                ))}
-              </ul>
-            )}
-            {!remote && row.keyHint !== null && asking !== row.name && (
-              <ConnectorKey
-                server={row.name}
-                label={`${row.name} token`}
-                hint={row.keyHint || "Token"}
-                saveLabel="Save token"
-                disabled={busy !== null}
-                onChanged={(changed) => {
-                  setRows(changed.rows);
-                  ok(changed.status);
-                }}
-                onError={fail}
-              />
-            )}
-            {asking === row.name ? (
-              <ConfirmRow
-                question={`Disconnect ${row.name}?`}
-                detail={DISCONNECT_DETAIL}
-                action="Disconnect"
-                busy={busy !== null}
-                onConfirm={() => void act(row.name, () => disconnectConnector(row.name))}
-                onCancel={() => setAsking(null)}
-              />
-            ) : (
-              <div className="card-buttons">
-                {row.status !== "disabled" && (
-                  <button
-                    type="button"
-                    className={!remote && row.needsSignIn && row.enabled ? "quiet" : undefined}
-                    disabled={busy !== null}
-                    onClick={() => void act(row.name, () => restartConnector(row.name))}
-                  >
-                    {busy === row.name ? "Reconnecting…" : "Reconnect"}
-                  </button>
-                )}
-                {!remote && row.needsSignIn && row.enabled && (
-                  <button
-                    type="button"
-                    disabled={busy !== null}
-                    onClick={() => void signIn(row.name)}
-                  >
-                    {busy === row.name ? "Waiting for the browser…" : "Sign in"}
-                  </button>
-                )}
-                {row.account && (
-                  <button
-                    type="button"
-                    className="quiet"
-                    disabled={busy !== null}
-                    onClick={() => void act(row.name, () => signOutConnector(row.name))}
-                  >
-                    Sign out
-                  </button>
-                )}
-                {row.canDisconnect && (
-                  <button
-                    type="button"
-                    className="quiet connector-disconnect"
-                    disabled={busy !== null}
-                    onClick={() => setAsking(row.name)}
-                  >
-                    Disconnect…
-                  </button>
+        {rows?.map((row) => {
+          // A sign-in the server threw away (revoked grant) still reads as
+          // signed in until the next check; the error says to sign in again.
+          const staleSignIn = row.account !== "" && SIGN_IN_AGAIN.test(row.error);
+          const wantsSignIn = row.needsSignIn || staleSignIn;
+          const wantsToken = row.tokenSignIn && (row.needsSignIn || row.status === "error");
+          return (
+            <li key={row.name} className="card connector" aria-label={row.name}>
+              <div className="connector-head">
+                <div className="card-title">{row.name}</div>
+                {!remote && row.canDisconnect && (
+                  <label className="switch">
+                    <input
+                      type="checkbox"
+                      role="switch"
+                      aria-label={`${row.name} on`}
+                      checked={row.enabled}
+                      disabled={busy !== null}
+                      onChange={(e) => {
+                        const on = e.target.checked;
+                        void act(row.name, () => setConnectorEnabled(row.name, on));
+                      }}
+                    />
+                  </label>
                 )}
               </div>
-            )}
-          </li>
-        ))}
+              <div className="connector-status-row">
+                <span
+                  className={`connector-pill connector-pill--${row.status === "connected" ? "connected" : row.status === "error" ? "error" : "idle"}`}
+                >
+                  <span className="connector-dot" aria-hidden="true" />
+                  {statusLine(row)}
+                </span>
+                {row.account && <span className="card-status">{row.account}</span>}
+              </div>
+              <div className="card-detail-line">{row.detail}</div>
+              {wantsSignIn && <div className="card-status">{SIGN_IN_NOTE}</div>}
+              {row.keyHint !== null && <div className="card-status">{TOKEN_NOTE}</div>}
+              {row.error && <div className="card-health">{row.error}</div>}
+              {!remote && (row.toolRows?.length ?? 0) > 0 && (
+                <ul className="connector-tools" aria-label={`${row.name} tools`}>
+                  {row.toolRows?.map((tool) => (
+                    <li key={tool.name}>
+                      <label className="switch">
+                        <span>{tool.name}</span>
+                        <input
+                          type="checkbox"
+                          role="switch"
+                          aria-label={`${row.name} ${tool.name} on`}
+                          checked={tool.enabled}
+                          disabled={busy !== null || !row.enabled}
+                          onChange={(e) => {
+                            const on = e.target.checked;
+                            void act(row.name, () => setConnectorToolEnabled(row.name, tool.name, on));
+                          }}
+                        />
+                      </label>
+                    </li>
+                  ))}
+                </ul>
+              )}
+              {!remote && row.keyHint !== null && asking !== row.name && (
+                <ConnectorKey
+                  server={row.name}
+                  label={`${row.name} token`}
+                  hint={row.keyHint || "Token"}
+                  saveLabel="Save token"
+                  disabled={busy !== null}
+                  onChanged={(changed) => {
+                    setRows(changed.rows);
+                    ok(changed.status);
+                  }}
+                  onError={fail}
+                />
+              )}
+              {!remote && row.enabled && wantsToken && asking !== row.name && (
+                <GithubTokenSignIn
+                  name={row.name}
+                  busy={busy !== null}
+                  onConnect={(token) => void connectGithub(row.name, token)}
+                  onError={fail}
+                />
+              )}
+              {asking === row.name ? (
+                <ConfirmRow
+                  question={`Disconnect ${row.name}?`}
+                  detail={DISCONNECT_DETAIL}
+                  action="Disconnect"
+                  busy={busy !== null}
+                  onConfirm={() => void act(row.name, () => disconnectConnector(row.name))}
+                  onCancel={() => setAsking(null)}
+                />
+              ) : (
+                <div className="card-buttons">
+                  {row.status !== "disabled" && (
+                    <button
+                      type="button"
+                      className={!remote && wantsSignIn && row.browserSignIn && row.enabled ? "quiet" : undefined}
+                      disabled={busy !== null}
+                      onClick={() => void act(row.name, () => restartConnector(row.name))}
+                    >
+                      {busy === row.name ? "Reconnecting…" : "Reconnect"}
+                    </button>
+                  )}
+                  {!remote && wantsSignIn && row.browserSignIn && row.enabled && (
+                    <button
+                      type="button"
+                      disabled={busy !== null}
+                      onClick={() => void signIn(row.name)}
+                    >
+                      {busy === row.name ? "Waiting for the browser…" : staleSignIn ? "Sign in again" : "Sign in"}
+                    </button>
+                  )}
+                  {!remote && row.account && (
+                    <button
+                      type="button"
+                      className="quiet"
+                      disabled={busy !== null}
+                      onClick={() => void act(row.name, () => signOutConnector(row.name))}
+                    >
+                      Sign out
+                    </button>
+                  )}
+                  {!remote && row.canDisconnect && (
+                    <button
+                      type="button"
+                      className="quiet connector-disconnect"
+                      disabled={busy !== null}
+                      onClick={() => setAsking(row.name)}
+                    >
+                      Disconnect…
+                    </button>
+                  )}
+                </div>
+              )}
+            </li>
+          );
+        })}
       </ul>
       {!remote && <Github />}
       {!remote && <Channels />}

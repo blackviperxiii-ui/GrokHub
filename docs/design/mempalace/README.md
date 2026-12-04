@@ -28,12 +28,12 @@ MemPalace is an open-source memory layer for AI assistants. It mines conversatio
 
 Everything is local Rust over files and SQLite, with no extra process:
 
-- **Legacy notes** (`grokhub_agent::memory`): global and per-workspace `MEMORY.md`, plus a pre-compaction flush file, indexed in `{config}/memory/index.sqlite` with SQLite FTS5. The markdown files are the truth and the index can be deleted and rebuilt. Recall score is BM25 times a 30-day half-life decay. Injected recall is fenced as untrusted and capped at 4 KB / about 1,024 tokens.
-- **Agent Memory Repo** (`grokhub_core::amr`, the default backend on new installs): one markdown node per fact, preference, decision, routine, person or project under `{config}/amr/nodes/`, edges in `edges.jsonl`, and an FTS5 index over plain nodes. Corrections add `supersedes` / `contradicts` edges. `forget` leaves a tombstone. Secrets are redacted on write.
+- **Legacy notes** (`nyx_agent::memory`): global and per-workspace `MEMORY.md`, plus a pre-compaction flush file, indexed in `{config}/memory/index.sqlite` with SQLite FTS5. The markdown files are the truth and the index can be deleted and rebuilt. Recall score is BM25 times a 30-day half-life decay. Injected recall is fenced as untrusted and capped at 4 KB / about 1,024 tokens.
+- **Agent Memory Repo** (`nyx_core::amr`, the default backend on new installs): one markdown node per fact, preference, decision, routine, person or project under `{config}/amr/nodes/`, edges in `edges.jsonl`, and an FTS5 index over plain nodes. Corrections add `supersedes` / `contradicts` edges. `forget` leaves a tombstone. Secrets are redacted on write.
 - **Sealing:** personal or sensitive nodes are stored sealed (AEAD, key in the OS keyring) and are only indexed in memory once unlocked. A locked keyring pauses writes instead of writing plain text.
-- **What gets kept:** `grokhub_core::learn_notes` writes a chat line only when it states a lasting fact, corrects the agent, or asks to be remembered. Raw chat is never piled into memory on purpose.
+- **What gets kept:** `nyx_core::learn_notes` writes a chat line only when it states a lasting fact, corrects the agent, or asks to be remembered. Raw chat is never piled into memory on purpose.
 - **Consent:** core memory lines from a turn are proposed for approval, not written straight in. A `memory_writes` switch turns writes off.
-- **Testing:** a LongMemEval-style recall eval runs on local fixtures (`grokhub_agent::eval::longmem`).
+- **Testing:** a LongMemEval-style recall eval runs on local fixtures (`nyx_agent::eval::longmem`).
 
 There are no embeddings anywhere in memory today; recall is lexical only.
 
@@ -79,7 +79,7 @@ That is weeks of work and an ongoing upkeep cost, for a recall gain we can get m
 
 ## Recommendation: borrow ideas
 
-Skip MemPalace as a dependency. Take these ideas into `grokhub_core::amr` and `grokhub_agent::memory`, each as its own small change:
+Skip MemPalace as a dependency. Take these ideas into `nyx_core::amr` and `nyx_agent::memory`, each as its own small change:
 
 1. **Hybrid recall.** Keep FTS5 and add an optional vector score from the `llama-server` sidecar's embeddings endpoint, only while the on-device model is on. Store vectors next to the index, rebuildable from the node files, and only for plain nodes (sealed nodes stay in-memory only, as their FTS index does). Record which embedder built them and rebuild on a mismatch, as MemPalace does.
 2. **Validity windows.** Give fact and relation nodes `valid_from` / `valid_to`, so "lives in X" can end without a tombstone and recall can answer "what was true then".

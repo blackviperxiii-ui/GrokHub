@@ -1,17 +1,16 @@
 //! Settings → AI models → Sign in with OpenRouter. OpenRouter's browser
 //! PKCE flow (`providers::openrouter_key`, a 127.0.0.1 callback) buys a new
-//! key, and the key lands on the same credentials card as a pasted one: it
-//! is saved only on Save, and the provider stays off until its own Allow
-//! card. The key goes from the sign-in thread straight to that card's
-//! waiter; it is never returned, shown or logged.
+//! key, and the key is saved to the keyring the same way as a pasted one.
+//! The provider stays off until its Allow button. The key goes from the
+//! sign-in thread straight to the keyring; it is never returned, shown or
+//! logged.
 //!
 //! A browser that doesn't open still finishes: the page shows the link to
 //! open by hand, and the callback completes the sign-in. One sign-in runs at
 //! a time. A page that comes back while it waits picks it up again
 //! ([`status`] on load, and [`start`] hands back the same link), and only the
-//! newest [`wait`] gets its card, so a page that was left never takes it. A
-//! card a reloaded page never saw is still in [`status`]. [`stop`] ends it
-//! early.
+//! newest [`wait`] gets the result. A page reloaded after the key was saved
+//! sees the provider in its list. [`stop`] ends it early.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -19,10 +18,10 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use grokhub_agent::route::providers;
+use nyx_agent::route::providers;
 use serde::Serialize;
 
-use crate::ai_models::{self, Card};
+use crate::ai_models::{self, AiModelsView};
 
 /// Wait for a sign-in with no answer from the browser.
 pub const SIGN_IN_WAIT: Duration = Duration::from_secs(300);
@@ -54,23 +53,18 @@ struct Running {
     /// What [`start`] first said, for a page that picks the sign-in up again.
     started: SignInStarted,
     stop: Arc<AtomicBool>,
-    /// Ends with the key card, or why there is none.
-    flow: JoinHandle<Result<Card, String>>,
+    /// Ends with the page once the key is saved, or why it wasn't.
+    flow: JoinHandle<Result<AiModelsView, String>>,
 }
 
 static SIGN_IN: Mutex<Option<Running>> = Mutex::new(None);
 /// The newest [`wait`]; an older one ends with [`WAITED_ELSEWHERE`].
 static NEWEST_WAIT: AtomicU64 = AtomicU64::new(0);
-/// The last card a [`wait`] handed out, for a page reloaded before it showed.
-static LAST_CARD: Mutex<Option<Card>> = Mutex::new(None);
-
-/// What a page that just loaded picks up: a sign-in that waits, or the card
-/// of one that ended and is still unanswered.
+/// What a page that just loaded picks up: a sign-in that waits.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SignInStatus {
     pub waiting: Option<SignInStarted>,
-    pub card: Option<Card>,
 }
 
 /// Only OpenRouter's own sign-in page opens from this flow.
@@ -98,7 +92,7 @@ fn start_within(
     wait: Duration,
 ) -> Result<SignInStarted, String> {
     // Offline only: no page, no port and no thread.
-    grokhub_core::offline::check_url(providers::OPENROUTER_BASE).map_err(String::from)?;
+    nyx_core::offline::check_url(providers::OPENROUTER_BASE).map_err(String::from)?;
     let mut slot = SIGN_IN.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(running) = slot.as_ref() {
         if !running.flow.is_finished() {
@@ -109,11 +103,9 @@ fn start_within(
             };
         }
     }
-    // A sign-in that ended with nobody waiting: its card has no page left.
+    // A sign-in that ended with nobody waiting: its key is already saved.
     if let Some(ended) = slot.take() {
-        if let Ok(Ok(card)) = ended.flow.join() {
-            let _ = ai_models::answer(&card.id, false);
-        }
+        let _ = ended.flow.join();
     }
     let (tell, told) = mpsc::channel::<(String, Result<(), String>)>();
     let stop = Arc::new(AtomicBool::new(false));
@@ -121,7 +113,7 @@ fn start_within(
     let flow = std::thread::spawn({
         let stop = stop.clone();
         move || {
-            let _pin = grokhub_agent::perm::ConfigGuard::set(config.clone());
+            let _pin = nyx_agent::perm::ConfigGuard::set(config.clone());
             let launch = |url: &str| {
                 let opened = if sign_in_page_ok(url) {
                     open(url)
@@ -135,11 +127,11 @@ fn start_within(
             };
             let stopped = || stop.load(Ordering::SeqCst);
             let key = providers::openrouter_key(&config, &launch, wait, &stopped)?;
-            // Stopped while the key was on its way: no card for a page that left.
+            // Stopped while the key was on its way: nothing is saved.
             if stopped() {
                 return Err(STOPPED.into());
             }
-            ai_models::start_add(&config, providers::OPENROUTER_BASE, key.to_string())
+            ai_models::add(&config, providers::OPENROUTER_BASE, &key)
         }
     });
     match told.recv_timeout(START_WAIT) {
@@ -178,12 +170,10 @@ fn start_within(
     }
 }
 
-/// Wait for the sign-in to end: the credentials card for the new key (same
-/// as a pasted key; nothing is saved until Save), or why there is none. A
-/// newer wait takes over, and this one ends with [`WAITED_ELSEWHERE`]. With
-/// no sign-in left, a card an older wait took and nobody answered is handed
-/// over again.
-pub fn wait() -> Result<Card, String> {
+/// Wait for the sign-in to end: the page with the new key saved (same as a
+/// pasted key), or why it wasn't. A newer wait takes over, and this one ends
+/// with [`WAITED_ELSEWHERE`].
+pub fn wait() -> Result<AiModelsView, String> {
     let me = NEWEST_WAIT.fetch_add(1, Ordering::SeqCst) + 1;
     loop {
         {
@@ -192,18 +182,13 @@ pub fn wait() -> Result<Card, String> {
                 return Err(WAITED_ELSEWHERE.into());
             }
             match slot.as_ref() {
-                // An older wait took the card first, for a page that is gone.
-                None => return open_card().ok_or_else(|| NO_SIGN_IN.into()),
+                None => return Err(NO_SIGN_IN.into()),
                 Some(running) if running.flow.is_finished() => {
                     let ended = slot.take().ok_or(NO_SIGN_IN)?;
-                    let card = ended
+                    return ended
                         .flow
                         .join()
                         .unwrap_or_else(|_| Err("The sign-in stopped.".into()));
-                    if let Ok(card) = &card {
-                        *LAST_CARD.lock().unwrap_or_else(|e| e.into_inner()) = Some(card.clone());
-                    }
-                    return card;
                 }
                 Some(_) => {}
             }
@@ -213,7 +198,7 @@ pub fn wait() -> Result<Card, String> {
 }
 
 /// A sign-in to pick up on load: one that waits (or ended with nobody
-/// waiting; [`wait`] hands it over), or a card still unanswered.
+/// waiting; [`wait`] hands it over).
 pub fn status() -> SignInStatus {
     let waiting = SIGN_IN
         .lock()
@@ -221,22 +206,10 @@ pub fn status() -> SignInStatus {
         .as_ref()
         .filter(|running| !running.stop.load(Ordering::SeqCst))
         .map(|running| running.started.clone());
-    SignInStatus {
-        waiting,
-        card: open_card(),
-    }
+    SignInStatus { waiting }
 }
 
-/// The last card a wait handed out, while it is still unanswered.
-fn open_card() -> Option<Card> {
-    LAST_CARD
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone()
-        .filter(|card| ai_models::card_open(&card.id))
-}
-
-/// Stop the sign-in that waits: its port closes and no card is posted. The
+/// Stop the sign-in that waits: its port closes and nothing is saved. The
 /// page's [`wait`] ends with [`STOPPED`]. Nothing to stop is fine.
 pub fn stop() {
     if let Some(running) = SIGN_IN.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {

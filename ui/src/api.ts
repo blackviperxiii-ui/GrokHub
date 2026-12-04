@@ -2,12 +2,16 @@
 // app the same commands run on the paired desktop (./transport).
 import {
   call as invoke,
+  convertFileSrc,
   currentWebview,
   GAP_EVENT,
   inShell,
   subscribe,
   type UnlistenFn,
 } from "./transport";
+import type { ModRow, Mood, NyxLook, RunResult, StageOutcome, Staged, Theme } from "./features/api-types/apiTypes";
+
+export type { ModRow, Mood, NyxLook, RunResult, StageOutcome, Staged, Theme };
 
 /** How chat handles tools that change things (the cabin's permission mode). */
 export type Approvals = "auto" | "always";
@@ -27,8 +31,9 @@ export interface Settings {
   /** The folder the agent actually works in. */
   workspacePath: string;
   approvals: Approvals;
-  /** Settings → Defaults → Always collapse: thoughts start folded in every
-   * chat. Missing from a desktop older than the setting. */
+  /** Legacy stored value only: the Always collapse toggle left Settings in
+   * settings-slim-1, but an older saved value still reads here. Missing from a
+   * desktop older than the setting. */
   alwaysCollapseThoughts?: boolean;
   /** Settings → Defaults → Show thinking. Off hides Hangout thought cards.
    * Missing from a desktop older than the setting, which reads as off. */
@@ -152,8 +157,8 @@ export interface ReplyChipData {
 export interface Decision {
   id: string;
   /** "unsent": a held send the app closed on; it never left. */
-  kind: "permission" | "elicit" | "park" | "unsent";
-  /** The chat the ask belongs to; empty for a harness park. */
+  kind: "permission" | "elicit" | "unsent";
+  /** The chat the ask belongs to. */
   chatId: string;
   what: string;
   hard: boolean;
@@ -422,9 +427,6 @@ export function clearProfilePicture(): Promise<Profile> {
   return invoke<Profile>("clear_profile_picture");
 }
 
-export type Theme =
-  "system" | "dark" | "ops-dark" | "oled-black" | "soft-charcoal" | "light";
-
 export function setTheme(theme: Theme): Promise<Settings> {
   return invoke<Settings>("set_theme", { theme });
 }
@@ -600,24 +602,6 @@ export function tellMain(
   answer: string,
 ): Promise<Told> {
   return invoke<Told>("tell_main", { conversationId, question, answer });
-}
-
-/** A file waiting on the composer (src-tauri/src/attach.rs). */
-export interface Staged {
-  /** The copy in the chat's folder; send it back with the message. */
-  path: string;
-  name: string;
-  kind: "image" | "text" | "document";
-  /** "Picture shot.png", "File notes.md". */
-  label: string;
-  /** The note when the chat's model can't read it; it won't send. */
-  status: string | null;
-}
-
-/** One picked or dropped file: staged, or why not. */
-export interface StageOutcome {
-  staged: Staged | null;
-  error: string | null;
 }
 
 /** A pasted or dropped file's bytes, as base64. */
@@ -1215,12 +1199,6 @@ export interface AutomationRow {
   lifecycle: string;
 }
 
-export interface RunResult {
-  text: string;
-  error: string;
-  stop: string;
-}
-
 /** The local wall clock, so next-run times read in the user's own zone. */
 export function wallClock(now: Date = new Date()) {
   return {
@@ -1528,16 +1506,20 @@ export type SlashEffect =
   /** `/download <model>`: that model's download starts on this computer. */
   | { kind: "downloadModel"; id: string; name: string }
   /** `/sh <line>` or `$ <line>`: the Command page's checks on the line. */
-  | { kind: "shell"; check: CommandBoxVerdict }
-  /** `/sync` or `/inhabit <computer>`: a send to a paired computer asks
-   * first. Its Send is `hubSendApprove`, which checks again. */
-  | { kind: "hubAsk"; send: HubSend; prompt: string; note: string };
+  | { kind: "shell"; check: CommandBoxVerdict };
 
-/** What `/sync` or `/inhabit` sends. `peer` is the paired computer's id. */
-export type HubSend = { what: "sync" } | { what: "inhabit"; peer: string };
-
-export function slashHits(draft: string): Promise<SlashHit[]> {
-  return invoke<SlashHit[]>("slash_hits", { draft });
+export function slashHits(
+  draft: string,
+  opts?: { conversationId?: string; codeSession?: boolean },
+): Promise<SlashHit[]> {
+  if (!opts || (opts.conversationId === undefined && opts.codeSession === undefined)) {
+    return invoke<SlashHit[]>("slash_hits", { draft });
+  }
+  return invoke<SlashHit[]>("slash_hits", {
+    draft,
+    ...(opts.conversationId !== undefined ? { conversationId: opts.conversationId } : {}),
+    ...(opts.codeSession !== undefined ? { codeSession: opts.codeSession } : {}),
+  });
 }
 
 /** `conversationId` is the chat the line was typed in. */
@@ -1793,6 +1775,10 @@ export interface ConnectorRow {
   account: string;
   /** A server that signs in through the browser and isn't signed in yet. */
   needsSignIn: boolean;
+  /** The GitHub row: it signs in with a pasted GitHub token. */
+  tokenSignIn: boolean;
+  /** False when the browser Sign in can't start (GitHub with no client id). */
+  browserSignIn: boolean;
   /** Set when the server takes a pasted token and none is saved: where to
    * get one. Such a row has no browser sign-in. */
   keyHint: string | null;
@@ -1853,13 +1839,6 @@ export interface CatalogView {
   note: string | null;
 }
 
-/** A key waiting on its approval card. */
-export interface KeyCard {
-  id: string;
-  name: string;
-  action: string;
-}
-
 /** `refresh` reads the official registry; only from the Refresh click. */
 export function connectorCatalog(refresh = false): Promise<CatalogView> {
   return invoke<CatalogView>("connector_catalog", { refresh });
@@ -1901,16 +1880,14 @@ export function signInConnector(name: string): Promise<ConnectorsChanged> {
   return invoke<ConnectorsChanged>("sign_in_connector", { name });
 }
 
-/** Posts the approval card; nothing is saved until `answerConnectorKey`. */
-export function saveConnectorKey(name: string, key: string): Promise<KeyCard> {
-  return invoke<KeyCard>("save_connector_key", { name, key });
+/** The GitHub row: saves the pasted token in the keyring and connects with it. */
+export function connectGithubToken(name: string, token: string): Promise<ConnectorsChanged> {
+  return invoke<ConnectorsChanged>("connect_github_token", { name, token });
 }
 
-export function answerConnectorKey(
-  id: string,
-  approve: boolean,
-): Promise<ConnectorsChanged> {
-  return invoke<ConnectorsChanged>("answer_connector_key", { id, approve });
+/** Seals the key in the OS keyring at once; there is no card. */
+export function saveConnectorKey(name: string, key: string): Promise<ConnectorsChanged> {
+  return invoke<ConnectorsChanged>("save_connector_key", { name, key });
 }
 
 /** One Feed post: something that happened or was found. */
@@ -3158,7 +3135,7 @@ export function setMissionDone(
   });
 }
 
-/** One goal row on Objectives (grokhub-core objectives::GoalCard). */
+/** One goal row on Objectives (nyx-core objectives::GoalCard). */
 export interface GoalCard {
   id: string;
   /** "Old School RuneScape · 99 Fishing". */
@@ -3174,7 +3151,7 @@ export interface GoalCard {
   doneOn?: string;
 }
 
-/** A gentle follow-up on a goal left a few days (grokhub-core objectives::FollowUp). */
+/** A gentle follow-up on a goal left a few days (nyx-core objectives::FollowUp). */
 export interface FollowUp {
   id: string;
   /** "Elden Ring · Finish". */
@@ -3214,7 +3191,7 @@ export interface YourWeek {
 
 export type GoalAct =
   | { act: "add"; text: string }
-  | { act: "bump" | "done" | "drop" | "track" | "notNow"; id: string };
+  | { act: "bump" | "done" | "drop" | "restore" | "track" | "notNow"; id: string };
 
 export interface GoalsSaved {
   board: GoalBoard;
@@ -3243,10 +3220,13 @@ export interface LocalManual {
   denyApps: string[];
 }
 
+export type LocalBucket = "fast" | "ok" | "slow" | "tooSlow" | "wontFit";
+
 export interface LocalAiConfig {
   pauseForGames: boolean;
   useIdleTime: boolean;
   throttleOnBattery: boolean;
+  autoSwitchTooSlow: boolean;
   manual: LocalManual;
   /** Model files the user added (.gguf paths); Auto loads the first one on
    * disk when no downloaded model is there. */
@@ -3264,7 +3244,9 @@ export interface LocalModelRow {
   tokS: string;
   license: string;
   badges: string[];
-  bucket: "recommended" | "maySlow" | "hidden";
+  /** Safety training removed: the tag every 18+ path goes by. */
+  uncensored: boolean;
+  bucket: LocalBucket;
   reason: string;
   preselected: boolean;
   optional: boolean;
@@ -3278,6 +3260,7 @@ export interface LocalFileRow {
   thirdParty: boolean;
   abliterated: boolean;
   needsNotice: boolean;
+  blocked?: string | null;
 }
 
 /** `state_word` and the not-set-up line in `local_ai.rs`. */
@@ -3452,6 +3435,7 @@ export interface LibraryRow {
   /** Catalog job: General chat, Coding, Reasoning, Vision, Image gen, Video gen, or Voice. */
   useCase: string;
   about: string;
+  bucket?: LocalBucket;
   state: LibraryRowState;
 }
 
@@ -3493,6 +3477,8 @@ export interface LibraryView {
   status: LibraryStatus;
   /** Files an older catalog downloaded that no row lists now. */
   retired: RetiredModelFile[];
+  /** What the app replaced or removed after a catalog update, newest first. */
+  notices: string[];
 }
 
 /** A download from before a catalog row moved to another file. */
@@ -4194,7 +4180,7 @@ export function resetPlaybook(id: string): Promise<PlaybookPage> {
   return invoke<PlaybookPage>("reset_playbook", { id });
 }
 
-/** A workflow's gate (grokhub_core::workflow::Gate). `{name}` in a text is a
+/** A workflow's gate (nyx_core::workflow::Gate). `{name}` in a text is a
  * value the card fills in. */
 export type WorkflowGate =
   | { kind: "command"; run: string; expect?: string; risky?: boolean; stays_up_s?: number }
@@ -4267,11 +4253,11 @@ export function previewWorkflowImport(text: string): Promise<WorkflowImportPrevi
   return invoke<WorkflowImportPreview>("workflow_import_preview", { text });
 }
 
-export function importWorkflow(text: string, approved: boolean): Promise<WorkflowLibrary> {
-  return invoke<WorkflowLibrary>("workflow_import", { text, approved });
+export function importWorkflow(text: string): Promise<WorkflowLibrary> {
+  return invoke<WorkflowLibrary>("workflow_import", { text });
 }
 
-/** Settings → Privacy & data → What the app learned (grokhub_core::learn::view). */
+/** Settings → Privacy & data → What the app learned (nyx_core::learn::view). */
 export type LearnedStage =
   "watching" | "suggesting" | "acting" | "measuring" | "wrong" | "pinned";
 
@@ -4313,7 +4299,7 @@ export interface LearnedDecision {
 
 export type TrustGoal = "cheapest" | "fastest" | "quiet" | "best_quality";
 
-/** One area's dial and its scoreboard line (grokhub_core::learn::score). */
+/** One area's dial and its scoreboard line (nyx_core::learn::score). */
 export interface TrustRow {
   area: TrustArea;
   label: string;
@@ -4327,7 +4313,7 @@ export interface TrustRow {
   resting: boolean;
 }
 
-/** The decision engine's side of the page (grokhub_core::learn::decide). */
+/** The decision engine's side of the page (nyx_core::learn::decide). */
 export interface LearnedTrust {
   dials: TrustRow[];
   /** What matters most to the user, first to last. */
@@ -4411,39 +4397,6 @@ export function interestAct(
   act: InterestAct,
 ): Promise<InterestPage> {
   return invoke<InterestPage>("interest_act", { topic, act });
-}
-
-/** Settings → Pulse → Sources (src-tauri/src/pulse_digests.rs). */
-export interface DailyDropSettings {
-  enabled: boolean;
-  hackerNews: boolean;
-  reddit: boolean;
-  webSearch: boolean;
-  github: boolean;
-  youtube: boolean;
-  rss: boolean;
-}
-
-export interface HobbyPathSettings {
-  tips: boolean;
-  projects: boolean;
-}
-
-export interface PulseSourcesView {
-  dailyDrop: DailyDropSettings;
-  askOffersEnabled: boolean;
-  hobbyPaths: HobbyPathSettings;
-  releaseRadarOn: boolean;
-}
-
-export function getPulseSources(): Promise<PulseSourcesView> {
-  return invoke<PulseSourcesView>("get_pulse_sources");
-}
-
-export function savePulseSources(
-  view: PulseSourcesView,
-): Promise<PulseSourcesView> {
-  return invoke<PulseSourcesView>("save_pulse_sources", { view });
 }
 
 /** Settings → Permissions (src-tauri/src/permissions.rs). */
@@ -4626,7 +4579,7 @@ export function onUpdateAvailable(
 }
 
 /** The Skills page (src-tauri/src/skills.rs), including read-only built-in vstack skills. */
-export type SkillSource = "cabin" | "project" | "user" | "plugin" | "builtin";
+export type SkillSource = "cabin" | "project" | "user" | "plugin" | "builtin" | "chat";
 
 export interface SkillRow {
   name: string;
@@ -4638,6 +4591,8 @@ export interface SkillRow {
   folder: string;
   /** False when it's switched off: it stays listed but chat won't use it. */
   on: boolean;
+  /** A preloaded Chat skill the user removed; it stays listed so it can be restored. */
+  removed?: boolean;
   quarantined?: string;
   category?: string;
   tags?: string[];
@@ -4712,6 +4667,16 @@ export function archiveSkill(name: string): Promise<SkillPage> {
 /** Restore an archived cabin skill in one click. Desktop only. */
 export function restoreSkill(name: string): Promise<SkillPage> {
   return invoke<SkillPage>("restore_skill", { name });
+}
+
+/** Remove one preloaded Chat skill (no confirm; restore brings it back). Desktop only. */
+export function removeChatSkill(name: string): Promise<SkillPage> {
+  return invoke<SkillPage>("remove_chat_skill", { name });
+}
+
+/** Restore one removed Chat skill. Desktop only. */
+export function restoreChatSkill(name: string): Promise<SkillPage> {
+  return invoke<SkillPage>("restore_chat_skill", { name });
 }
 
 export function setSkillPinned(name: string, pinned: boolean): Promise<SkillPage> {
@@ -5068,7 +5033,7 @@ export interface CommitPlan {
 }
 
 /** Whether the session's change could be committed
- * (crates/grokhub-code/src/commit.rs). */
+ * (crates/nyx-code/src/commit.rs). */
 export interface ShipStatus {
   /** One sentence for each thing in the way; empty when nothing is. */
   blocked: string[];
@@ -5466,11 +5431,6 @@ export interface Gw2View {
   keyHint: string;
 }
 
-export interface Gw2KeyCard {
-  id: string;
-  action: string;
-}
-
 export interface EsoServerRow {
   dir: string;
   label: string;
@@ -5516,12 +5476,9 @@ export function gameGw2Refresh(): Promise<Gw2View> {
   return invoke<Gw2View>("game_gw2_refresh");
 }
 
-export function gameGw2StartKey(key: string): Promise<Gw2KeyCard> {
-  return invoke<Gw2KeyCard>("game_gw2_start_key", { key });
-}
-
-export function gameGw2AnswerKey(id: string, approve: boolean): Promise<Gw2View> {
-  return invoke<Gw2View>("game_gw2_answer_key", { id, approve });
+/** Saves the key to the keychain at once, then reads the account. */
+export function gameGw2SaveKey(key: string): Promise<Gw2View> {
+  return invoke<Gw2View>("game_gw2_save_key", { key });
 }
 
 export function gameGw2RemoveKey(): Promise<Gw2View> {
@@ -5562,11 +5519,6 @@ export interface DestinyView {
   howTo: string;
   keyHint: string;
   nameHint: string;
-}
-
-export interface DestinyKeyCard {
-  id: string;
-  action: string;
 }
 
 export interface PoeView {
@@ -5623,12 +5575,9 @@ export function gameDestinyRefresh(): Promise<DestinyView> {
   return invoke<DestinyView>("game_destiny_refresh");
 }
 
-export function gameDestinyStartKey(key: string): Promise<DestinyKeyCard> {
-  return invoke<DestinyKeyCard>("game_destiny_start_key", { key });
-}
-
-export function gameDestinyAnswerKey(id: string, approve: boolean): Promise<DestinyView> {
-  return invoke<DestinyView>("game_destiny_answer_key", { id, approve });
+/** Saves the key to the keychain at once. */
+export function gameDestinySaveKey(key: string): Promise<DestinyView> {
+  return invoke<DestinyView>("game_destiny_save_key", { key });
 }
 
 export function gameDestinySaveName(name: string): Promise<DestinyView> {
@@ -6172,10 +6121,10 @@ export function codeBuiltins(): Promise<CodeBuiltin[]> {
   return invoke<CodeBuiltin[]>("code_builtins");
 }
 
-/** Code tab: the test command to show, and whether the first run still needs a confirm. */
+/** Code tab: the test command to show. A run needs no confirm. */
 export interface CodeTestPlan {
   command: string;
-  needsConfirm: boolean;
+  /** The test command last run in this project. */
   remembered: string | null;
 }
 
@@ -6188,11 +6137,6 @@ export interface CodeTestResult {
   /** The run changed a file of the project, so it does not count as a run of
    * the change that is there now. */
   changedFiles: boolean;
-}
-
-/** Settings → Code: the remembered test command for this project, if any. */
-export interface CodeTestRemembered {
-  command: string | null;
 }
 
 /** A redacted chunk of test output, or the end of the run. */
@@ -6209,20 +6153,8 @@ export function codeTestPlan(command?: string | null, conversationId?: string): 
 }
 
 /** With `conversationId`, in the folder that session works in. */
-export function codeTestRun(
-  command: string,
-  confirmed: boolean,
-  conversationId?: string,
-): Promise<CodeTestResult> {
-  return invoke<CodeTestResult>("code_test_run", { command, confirmed, conversationId: conversationId ?? null });
-}
-
-export function codeTestRemembered(): Promise<CodeTestRemembered> {
-  return invoke<CodeTestRemembered>("code_test_remembered");
-}
-
-export function codeTestForget(): Promise<CodeTestRemembered> {
-  return invoke<CodeTestRemembered>("code_test_forget");
+export function codeTestRun(command: string, conversationId?: string): Promise<CodeTestResult> {
+  return invoke<CodeTestResult>("code_test_run", { command, conversationId: conversationId ?? null });
 }
 
 /** The Command page: the project folder's name and the lines it remembers. */
@@ -6231,11 +6163,10 @@ export interface CommandBoxView {
   remembered: string[];
 }
 
-/** What the Command page does with a line: queue it to the agent now, ask
- * first (a first run, or a destructive or keyed line every time), or refuse it. */
+/** What the Command page does with a line: queue it to the agent now, or
+ * refuse it. */
 export type CommandBoxVerdict =
   | { verdict: "queue"; command: string; prompt: string }
-  | { verdict: "confirm"; command: string; destructive: boolean; secret: boolean }
   | { verdict: "blocked"; command: string; message: string };
 
 export function commandBoxView(): Promise<CommandBoxView> {
@@ -6244,19 +6175,6 @@ export function commandBoxView(): Promise<CommandBoxView> {
 
 export function commandBoxCheck(line: string): Promise<CommandBoxVerdict> {
   return invoke<CommandBoxVerdict>("command_box_check", { line });
-}
-
-/** The yes on a first run: the checks run again, and the agent's message
- * comes back. A chat's `/sh` line names its chat, so it is checked in that
- * chat's folder. */
-export function commandBoxApprove(line: string, conversationId?: string): Promise<string> {
-  return invoke<string>("command_box_approve", { line, conversationId });
-}
-
-/** Send on a `/sync` or `/inhabit` card: the checks run again before
- * anything leaves this computer, and the line to show comes back. */
-export function hubSendApprove(send: HubSend): Promise<string> {
-  return invoke<string>("hub_send_approve", { send });
 }
 
 export function commandBoxForget(): Promise<CommandBoxView> {
@@ -6348,11 +6266,10 @@ export function onCodeTerm(
   return subscribe<CodeTermChunk>("code-term", handler);
 }
 
-/** Settings → Code → Pushes and PRs (`shell.json` → `codeShip`). */
-export type CodeShipMode = "ask" | "autoBeta";
+/** Settings → Code → Pushes and PRs (`shell.json` → `codeShip`). Nothing
+ * asks: the rails decide. */
 export interface CodeShipSettings {
-  mode: CodeShipMode;
-  /** The only PR base Auto-beta works with, and the base of "Open PR into". */
+  /** The base of "Open PR into". */
   autoBase: string;
   hosts: { github: boolean; other: boolean };
   /** Protected on top of main and the repo's default branch. */
@@ -6362,14 +6279,12 @@ export interface CodeShipSettings {
 
 export type CodeShipAction = "push" | "pr";
 
-/** What a push or "Open PR into" would run, and whether it asks first. */
+/** What a push or "Open PR into" would run, or why it won't. */
 export interface CodeShipPlan {
   action: CodeShipAction;
   branch: string | null;
   command: string;
-  needsConfirm: boolean;
   blocked: string | null;
-  mode: CodeShipMode;
   autoBase: string;
   appMade: boolean;
   prUrl: string | null;
@@ -6403,15 +6318,17 @@ export interface CodeActivityEntry {
   host: string;
   branch: string;
   command: string;
+  /** Empty. Lines written by older builds hold `ask` or `autoBeta`. */
   mode: string;
-  approvedBy: "user" | "autoBeta" | "remembered" | "none";
+  /** `rails`: ran with no confirm. `autoBeta` and `remembered` are from older builds. */
+  approvedBy: "rails" | "user" | "autoBeta" | "remembered" | "none";
   exit: number | null;
   summary: string;
 }
 
 /** The session a push card belongs to: the agent window's Tasks panel,
- * which pushes the commit made there, always asks, and works in that
- * session's folder. Left out, the Code tab's own card. */
+ * which pushes the commit made there and works in that session's folder.
+ * Left out, the Code tab's own card. */
 function forSession(conversationId?: string): { conversationId?: string } {
   return conversationId === undefined ? {} : { conversationId };
 }
@@ -6420,16 +6337,14 @@ export function codeShipPlan(action: CodeShipAction, conversationId?: string): P
   return invoke<CodeShipPlan>("code_ship_plan", { action, ...forSession(conversationId) });
 }
 
-/** `command` is the command the confirm card showed; the app refuses when it would now run a different one. */
+/** Runs with no confirm. `command` is the command the page showed; the app refuses when it would now run a different one. */
 export function codeShipRun(
   action: CodeShipAction,
-  confirmed: boolean,
   command?: string | null,
   conversationId?: string,
 ): Promise<CodeShipped> {
   return invoke<CodeShipped>("code_ship_run", {
     action,
-    confirmed,
     command: command ?? null,
     ...forSession(conversationId),
   });
@@ -6480,14 +6395,10 @@ export function codeSecretDelete(
   return invoke<CodeSecretList>("code_secret_delete", { name, confirmed });
 }
 
-/** Code tab and Settings → Code: this project's deploy command and whether it asks first. */
+/** Code tab and Settings → Code: this project's deploy command. A deploy needs no confirm. */
 export interface CodeDeployPlan {
   deployEnabled: boolean;
   command: string;
-  needsConfirm: boolean;
-  /** The command currently remembered for this project, if any. */
-  remembered: string | null;
-  mode: CodeShipMode;
   /** Why a deploy can't run now, if it can't. */
   blocked: string | null;
 }
@@ -6512,16 +6423,9 @@ export function codeDeploySave(
   });
 }
 
-export function codeDeployForget(): Promise<CodeDeployPlan> {
-  return invoke<CodeDeployPlan>("code_deploy_forget");
-}
-
-/** Run the deploy. `command` is the text the person was shown; the shell refuses if it changed. */
-export function codeDeployRun(
-  command: string,
-  confirmed: boolean,
-): Promise<CodeTestResult> {
-  return invoke<CodeTestResult>("code_deploy_run", { command, confirmed });
+/** Run the deploy, with no confirm. `command` is the text the person was shown; the shell refuses if it changed. */
+export function codeDeployRun(command: string): Promise<CodeTestResult> {
+  return invoke<CodeTestResult>("code_deploy_run", { command });
 }
 
 /** Code tab Settings panel (src-tauri/src/code_panel_cmd.rs). */
@@ -6753,19 +6657,11 @@ export interface AiModelsView {
   status: string;
 }
 
-/** A card waiting for Save/Allow or Deny. It never holds a key. */
-export interface AiModelsCard {
-  id: string;
-  kind: "key" | "allow";
-  provider: string;
-  action: string;
-}
-
 export function getAiModels(): Promise<AiModelsView> {
   return invoke<AiModelsView>("get_ai_models");
 }
 
-/** Claude Code on this computer (src/claude_plan.rs in grokhub-agent); desktop only.
+/** Claude Code on this computer (src/claude_plan.rs in nyx-agent); desktop only.
  * Only the sign-in kind is read, never a credential. */
 export type ClaudePlan =
   | { state: "missing" }
@@ -6805,12 +6701,12 @@ export function setClaudePlanAllowed(on: boolean): Promise<ClaudeChats> {
 }
 
 
-/** Posts the key's approval card; nothing is saved until `answerAiModelsCard`. */
+/** Saves a new provider (still off) and its key to the keyring. */
 export function addAiProvider(
   baseUrl: string,
   key: string,
-): Promise<AiModelsCard> {
-  return invoke<AiModelsCard>("add_ai_provider", { baseUrl, key });
+): Promise<AiModelsView> {
+  return invoke<AiModelsView>("add_ai_provider", { baseUrl, key });
 }
 
 /** OpenRouter's sign-in page reached the browser; `opened` false means open `url` by hand. */
@@ -6820,20 +6716,19 @@ export interface OpenRouterSignIn {
   why: string;
 }
 
-/** Opens OpenRouter's sign-in page, or hands back the one that waits. Nothing is saved; the key comes back on a card. */
+/** Opens OpenRouter's sign-in page, or hands back the one that waits. The key it brings back is saved like a pasted one. */
 export function startOpenRouterSignIn(): Promise<OpenRouterSignIn> {
   return invoke<OpenRouterSignIn>("start_openrouter_sign_in");
 }
 
-/** Waits for the browser sign-in to end: the key card, or why there is none. */
-export function waitOpenRouterSignIn(): Promise<AiModelsCard> {
-  return invoke<AiModelsCard>("wait_openrouter_sign_in");
+/** Waits for the browser sign-in to end: the page with the key saved, or why it wasn't. */
+export function waitOpenRouterSignIn(): Promise<AiModelsView> {
+  return invoke<AiModelsView>("wait_openrouter_sign_in");
 }
 
-/** What a page that just loaded picks up: a sign-in that waits, or its unanswered card. */
+/** What a page that just loaded picks up: a sign-in that waits. */
 export interface OpenRouterSignInStatus {
   waiting: OpenRouterSignIn | null;
-  card: AiModelsCard | null;
 }
 
 export function openRouterSignInStatus(): Promise<OpenRouterSignInStatus> {
@@ -6845,15 +6740,9 @@ export function stopOpenRouterSignIn(): Promise<void> {
   return invoke<void>("stop_openrouter_sign_in");
 }
 
-export function allowAiProvider(id: string): Promise<AiModelsCard> {
-  return invoke<AiModelsCard>("allow_ai_provider", { id });
-}
-
-export function answerAiModelsCard(
-  id: string,
-  approve: boolean,
-): Promise<AiModelsView> {
-  return invoke<AiModelsView>("answer_ai_models_card", { id, approve });
+/** Allows a provider's destination so Auto can use its models. */
+export function allowAiProvider(id: string): Promise<AiModelsView> {
+  return invoke<AiModelsView>("allow_ai_provider", { id });
 }
 
 export function removeAiProvider(id: string): Promise<AiModelsView> {
@@ -6961,22 +6850,6 @@ export interface ModGamesView {
   offline: boolean;
 }
 
-/** One mod in a list. */
-export interface ModRow {
-  id: string;
-  name: string;
-  author: string;
-  summary: string;
-  downloads: number;
-  likes: number;
-  /** Unix seconds, 0 when the source didn't say. */
-  updated: number;
-  /** The mod's page on the web. */
-  pageUrl: string;
-  iconUrl: string | null;
-  categories: string[];
-}
-
 export interface ModPage {
   mods: ModRow[];
   page: number;
@@ -7039,7 +6912,7 @@ export function modsIcon(url: string): Promise<string | null> {
   return invoke<string | null>("mods_icon", { url });
 }
 
-/** grokhub_core::panel_spec: what show_panel draws. Plain text only; a
+/** nyx_core::panel_spec: what show_panel draws. Plain text only; a
  * button names an action id, never a link or a command. */
 export interface PanelSpec {
   title?: string;
@@ -7055,3 +6928,33 @@ export type PanelElement =
   | { type: "button"; label: string; action: string }
   | { type: "input"; id: string; label: string; placeholder?: string; value?: string }
   | { type: "progress"; label: string; value: number };
+
+export interface McpAppInitializeResult {
+  protocolVersion: string;
+  hostInfo: { name: string; version: string };
+  hostCapabilities: { serverTools: object; serverResources: object };
+  hostContext: object;
+}
+
+/** Frame URL for an MCP App sandbox: custom protocol inside Tauri, web route in browser. */
+export function mcpAppFrameUrl(): string {
+  return inShell() ? convertFileSrc("frame", "mcp-app") : "/mcp-app-frame";
+}
+
+export function mcpAppInitialize(): Promise<McpAppInitializeResult> {
+  return invoke<McpAppInitializeResult>("mcp_app_initialize");
+}
+
+export function mcpAppCallTool(server: string, name: string, args: unknown): Promise<unknown> {
+  return invoke<unknown>("mcp_app_call_tool", { server, name, arguments: args });
+}
+
+/** The desktop's set for the voice in use; null when that voice has no art. */
+export function nyxLook(args: { tool?: string; mood?: Mood }): Promise<(NyxLook & { mood: Mood }) | null> {
+  return invoke<(NyxLook & { mood: Mood }) | null>("nyx_look", args);
+}
+
+/** Settings → Personality's picture paths, by preset id. Desktop only. */
+export function nyxTiles(ids: string[]): Promise<Record<string, string>> {
+  return invoke<Record<string, string>>("nyx_tiles", { ids });
+}

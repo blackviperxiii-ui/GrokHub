@@ -31,7 +31,7 @@ const api = vi.hoisted(() => ({
   shipCommit: vi.fn<(conversationId: string, message: string, allowed: string[], command: string) => Promise<Committed>>(),
   shipWaive: vi.fn<(conversationId: string, tree: string, atMs: number, index: number) => Promise<Queue>>(),
   codeTestPlan: vi.fn<(command?: string | null, conversationId?: string) => Promise<CodeTestPlan>>(),
-  codeTestRun: vi.fn<(command: string, confirmed: boolean, conversationId?: string) => Promise<CodeTestResult>>(),
+  codeTestRun: vi.fn<(command: string, conversationId?: string) => Promise<CodeTestResult>>(),
   codeShipPlan: vi.fn<(action: CodeShipAction, conversationId?: string) => Promise<CodeShipPlan>>(),
   codeShipRun:
     vi.fn<
@@ -260,9 +260,7 @@ function pushPlan(action: CodeShipAction, over: Partial<CodeShipPlan> = {}): Cod
     action,
     branch: "work/one",
     command: action === "push" ? PUSH_COMMAND : PR_COMMAND,
-    needsConfirm: true,
     blocked: null,
-    mode: "ask",
     autoBase: "beta",
     appMade: false,
     prUrl: null,
@@ -697,9 +695,9 @@ describe("Agents", () => {
 
     const helpers = await screen.findByRole("list", { name: "Helpers and commands" });
     expect(within(helpers).getAllByRole("listitem").map((row) => row.textContent)).toEqual([
-      "task-1: Add the parserDone · s1Ready to merge · 3 files",
-      "task-2: Add the pageDone · s2No changes",
-      "task-3: Build itDone · s3",
+      "task-1: Add the parserDone · s1Ready to merge · 3 filesDetails",
+      "task-2: Add the pageDone · s2No changesDetails",
+      "task-3: Build itDone · s3Details",
     ]);
   });
 
@@ -1476,47 +1474,37 @@ describe("Agents", () => {
     expect(within(scan).getByText("and 3 more")).toBeInTheDocument();
   });
 
-  it("the first Run of a test command asks with the exact command, then runs it in the session", async () => {
+  it("Run runs a new test command in the session on the first click, with no ask", async () => {
     api.getQueue.mockResolvedValue(LEAD_QUEUE);
     api.shipStatus.mockResolvedValue(SHIP_BLOCKED);
-    api.codeTestPlan.mockResolvedValue({ command: "cargo test", needsConfirm: true, remembered: null });
+    api.codeTestPlan.mockResolvedValue({ command: "cargo test", remembered: null });
     api.codeTestRun.mockResolvedValue({ command: "cargo test", exit: 0, output: "ok\n", cut: false, changedFiles: false });
     render(<Agents conversationId="shell-c1" live onAsk={() => {}} />);
 
-    await userEvent.click(await screen.findByRole("button", { name: "Run" }));
-    const ask = await screen.findByRole("alertdialog", { name: "Run the tests?" });
-    expect(within(ask).getByText("cargo test")).toBeInTheDocument();
-    expect(api.codeTestPlan.mock.calls).toEqual([[null, "shell-c1"]]);
-    expect(api.codeTestRun).not.toHaveBeenCalled();
-    // Cancel runs nothing.
-    await userEvent.click(within(ask).getByRole("button", { name: "Cancel" }));
-    expect(screen.queryByRole("alertdialog")).toBeNull();
-    expect(api.codeTestRun).not.toHaveBeenCalled();
-
-    await userEvent.click(screen.getByRole("button", { name: "Run" }));
+    const run = await screen.findByRole("button", { name: "Run" });
     api.shipStatus.mockResolvedValue(SHIP_READY);
-    await userEvent.click(
-      within(await screen.findByRole("alertdialog", { name: "Run the tests?" })).getByRole("button", { name: "Run" }),
-    );
-    expect(api.codeTestRun.mock.calls).toEqual([["cargo test", true, "shell-c1"]]);
+    await userEvent.click(run);
     const tests = within(screen.getByRole("list", { name: "Checks" })).getByRole("listitem", { name: "Tests" });
     expect(await within(tests).findByText("Tests passed.")).toBeInTheDocument();
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(api.codeTestPlan.mock.calls).toEqual([[null, "shell-c1"]]);
+    expect(api.codeTestRun.mock.calls).toEqual([["cargo test", "shell-c1"]]);
     // The checks are read again after the run.
     expect(await within(tests).findByText("Passed: cargo test")).toBeInTheDocument();
     expect(api.shipStatus).toHaveBeenCalledTimes(2);
   });
 
-  it("a remembered test command runs with no ask, and a failed or file-changing run says so", async () => {
+  it("a failed or file-changing test run says so", async () => {
     api.getQueue.mockResolvedValue(LEAD_QUEUE);
     api.shipStatus.mockResolvedValue(SHIP_BLOCKED);
-    api.codeTestPlan.mockResolvedValue({ command: "cargo test", needsConfirm: false, remembered: "cargo test" });
+    api.codeTestPlan.mockResolvedValue({ command: "cargo test", remembered: "cargo test" });
     api.codeTestRun.mockResolvedValue({ command: "cargo test", exit: 3, output: "", cut: false, changedFiles: false });
     render(<Agents conversationId="shell-c1" live onAsk={() => {}} />);
 
     await userEvent.click(await screen.findByRole("button", { name: "Run" }));
     expect(await screen.findByText("Tests exited with 3.")).toBeInTheDocument();
     expect(screen.queryByRole("alertdialog")).toBeNull();
-    expect(api.codeTestRun.mock.calls).toEqual([["cargo test", false, "shell-c1"]]);
+    expect(api.codeTestRun.mock.calls).toEqual([["cargo test", "shell-c1"]]);
 
     api.codeTestRun.mockResolvedValue({ command: "cargo test", exit: 0, output: "", cut: false, changedFiles: true });
     await userEvent.click(screen.getByRole("button", { name: "Run" }));
@@ -1880,15 +1868,14 @@ describe("Agents", () => {
     expect(screen.getByText("and 3 more")).toBeInTheDocument();
   });
 
-  it("after the commit, Push asks with the exact command of the commit made here and pushes in the session", async () => {
+  it("after the commit, Push pushes the commit made here in the session, with no confirm", async () => {
     const clean: Review = { ...REVIEW, findings: [{ severity: "info", text: "README:1 reads well" }], blockers: 0 };
     api.getQueue.mockResolvedValue({ ...LEAD_QUEUE, review: clean });
     api.shipStatus.mockResolvedValue(SHIP_COMMITTED);
-    // Even a plan that says no confirm is asked about here.
     api.codeShipPlan.mockImplementation((action) =>
       Promise.resolve(
         action === "push"
-          ? pushPlan("push", { needsConfirm: false })
+          ? pushPlan("push")
           : pushPlan("pr", { blocked: "Push the commit first: the pull request is opened for it." }),
       ),
     );
@@ -1908,15 +1895,12 @@ describe("Agents", () => {
     ]);
     expect(api.codeActivity.mock.calls).toEqual([["shell-c1"]]);
     await userEvent.click(push);
-    const card = await screen.findByRole("group", { name: "Push this branch?" });
-    expect(within(card).getByLabelText("Command to run")).toHaveTextContent(PUSH_COMMAND);
-    expect(api.codeShipRun).not.toHaveBeenCalled();
-    await userEvent.click(within(card).getByRole("button", { name: "Push" }));
-    expect(api.codeShipRun.mock.calls).toEqual([["push", true, PUSH_COMMAND, "shell-c1"]]);
     expect(await screen.findByText("Pushed 44444444 to work/one on origin.")).toBeInTheDocument();
+    expect(api.codeShipRun.mock.calls).toEqual([["push", PUSH_COMMAND, "shell-c1"]]);
+    expect(screen.queryByRole("group", { name: "Push this branch?" })).toBeNull();
   });
 
-  it("Open PR in the Tasks panel says why it waits, then asks with the gh command, and Cancel opens nothing", async () => {
+  it("Open PR in the Tasks panel says why it waits, then runs the gh command with no confirm", async () => {
     const clean: Review = { ...REVIEW, findings: [{ severity: "info", text: "README:1 reads well" }], blockers: 0 };
     api.getQueue.mockResolvedValue({ ...LEAD_QUEUE, review: clean });
     api.shipStatus.mockResolvedValue(SHIP_COMMITTED);
@@ -1929,14 +1913,20 @@ describe("Agents", () => {
     expect(await screen.findByText("Push the commit first: the pull request is opened for it.")).toBeInTheDocument();
     expect(screen.queryByRole("group", { name: "Open this PR?" })).toBeNull();
 
-    // Once the push went through, the PR asks with the exact command.
-    api.codeShipPlan.mockImplementation((action) => Promise.resolve(pushPlan(action)));
-    await userEvent.click(screen.getByRole("button", { name: "Open PR into beta" }));
-    const card = await screen.findByRole("group", { name: "Open this PR?" });
-    expect(within(card).getByLabelText("Command to run")).toHaveTextContent(PR_COMMAND);
-    await userEvent.click(within(card).getByRole("button", { name: "Cancel" }));
-    expect(screen.queryByRole("group", { name: "Open this PR?" })).toBeNull();
     expect(api.codeShipRun).not.toHaveBeenCalled();
+
+    // Once the push went through, the PR runs with the planned command.
+    api.codeShipPlan.mockImplementation((action) => Promise.resolve(pushPlan(action)));
+    api.codeShipRun.mockResolvedValue({
+      command: PR_COMMAND,
+      exit: 0,
+      output: "https://github.com/o/r/pull/7\n",
+      summary: "Opened a PR from work/one into beta.",
+    });
+    await userEvent.click(screen.getByRole("button", { name: "Open PR into beta" }));
+    expect(await screen.findByText("Opened a PR from work/one into beta.")).toBeInTheDocument();
+    expect(api.codeShipRun.mock.calls).toEqual([["pr", PR_COMMAND, "shell-c1"]]);
+    expect(screen.queryByRole("group", { name: "Open this PR?" })).toBeNull();
     expect(api.codeShipPlan.mock.calls.every(([, id]) => id === "shell-c1")).toBe(true);
   });
 
@@ -2103,10 +2093,10 @@ describe("Agents", () => {
     ]);
     const hub = screen.getByRole("list", { name: "Helpers and commands" });
     expect(within(hub).getAllByRole("listitem").map((row) => row.textContent)).toEqual([
-      "cargo test --workspaceRunning · t1SteerStop",
+      "cargo test --workspaceRunning · t1SteerStopDetails",
       "failed to fetch the docsFailed · s2Step 3: read_file · 1.2k tokens · 2m 5sRan on grok-4.7 · quality · High: debugging.SteerStopDetails",
-      "npm run buildFailed · t3",
-      "Monitor: build logDone · m4",
+      "npm run buildFailed · t3Details",
+      "Monitor: build logDone · m4Details",
     ]);
     expect(within(hub).getByRole("listitem", { name: "failed to fetch the docs" })).toHaveAttribute(
       "data-model",
@@ -2116,7 +2106,10 @@ describe("Agents", () => {
     expect(route).toHaveClass("task-route");
     expect(route).toHaveAttribute("data-effort", "high");
     expect(screen.getAllByRole("button", { name: /details$/ }).map((b) => b.getAttribute("aria-label"))).toEqual([
+      "Task t1 details",
       "Helper s2 details",
+      "Task t3 details",
+      "Task m4 details",
     ]);
   });
 
@@ -2192,18 +2185,105 @@ describe("Agents", () => {
 
     await userEvent.click(await screen.findByRole("button", { name: "Helper s2 details" }));
     const dialog = await screen.findByRole("dialog", { name: "Helper s2" });
-    expect(await within(dialog).findByRole("status")).toHaveTextContent("task s2 not found");
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent("task s2 not found");
     expect(within(dialog).queryByRole("region", { name: "Result" })).toBeNull();
+    expect(within(dialog).queryByText("Loading…")).toBeNull();
   });
 
-  it("the Agents page shows no progress line and no Details", async () => {
+  it("the details window says Loading… until the first read answers", async () => {
     api.getQueue.mockResolvedValue(PROGRESS_QUEUE);
+    let answer: (detail: TaskDetail) => void = () => {};
+    api.getTaskDetail.mockReturnValue(new Promise<TaskDetail>((resolve) => (answer = resolve)));
+    render(<Agents conversationId="shell-c1" />);
+
+    await userEvent.click(await screen.findByRole("button", { name: "Helper s2 details" }));
+    const dialog = await screen.findByRole("dialog", { name: "Helper s2" });
+    expect(within(dialog).getByRole("status")).toHaveTextContent("Loading…");
+    await act(async () => answer({ steps: ["shell"], result: "ok" }));
+    expect(within(dialog).queryByText("Loading…")).toBeNull();
+    expect(within(dialog).getByRole("region", { name: "Result" }).textContent).toBe("ok");
+  });
+
+  it("a running task's details window reads again every 2 seconds, a finished task's does not", async () => {
+    vi.useFakeTimers();
+    api.getQueue.mockResolvedValue(QUEUE);
+    api.getTaskDetail
+      .mockResolvedValueOnce({ steps: [], result: "building" })
+      .mockResolvedValue({ steps: [], result: "built" });
+    render(<Agents conversationId="shell-c1" onOpenChat={() => {}} />);
+    await act(async () => {});
+
+    const live = screen.getByRole("button", { name: "Task t1 details" });
+    await act(async () => live.click());
+    expect(api.getTaskDetail).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("dialog", { name: "Task t1" })).toBeInTheDocument();
+    expect(screen.getByRole("region", { name: "Result" }).textContent).toBe("building");
+    await act(async () => {
+      vi.advanceTimersByTime(2000);
+    });
+    expect(api.getTaskDetail).toHaveBeenCalledTimes(2);
+    expect(screen.getByRole("region", { name: "Result" }).textContent).toBe("built");
+
+    await act(async () => screen.getByRole("button", { name: "Close" }).click());
+    api.getTaskDetail.mockClear();
+    await act(async () => screen.getByRole("button", { name: "Task t3 details" }).click());
+    await act(async () => {
+      vi.advanceTimersByTime(6000);
+    });
+    expect(api.getTaskDetail).toHaveBeenCalledTimes(1);
+  });
+
+  it("the Agents page shows no progress line, and a Details on every task, a command's included", async () => {
+    api.getQueue.mockResolvedValue(PROGRESS_QUEUE);
+    api.getTaskDetail.mockResolvedValue({ steps: [], result: "npm ERR! code 1" });
     render(<Agents conversationId="shell-c1" onOpenChat={() => {}} />);
 
     const row = await screen.findByRole("listitem", { name: "failed to fetch the docs" });
-    expect(row.textContent).toBe("failed to fetch the docsFailed · s2SteerStop");
-    expect(screen.queryByRole("button", { name: "Helper s2 details" })).toBeNull();
+    expect(row.textContent).toBe("failed to fetch the docsFailed · s2SteerStopDetails");
     expect(document.querySelector(".task-progress")).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Task t3 details" }));
+    expect(api.getTaskDetail).toHaveBeenCalledWith("shell-c1", "t3");
+    const dialog = await screen.findByRole("dialog", { name: "Task t3" });
+    expect(await within(dialog).findByText("npm ERR! code 1")).toBeInTheDocument();
+  });
+
+  it("a running task is listed before the ones that ended", async () => {
+    api.getQueue.mockResolvedValue({
+      todos: [],
+      tasks: [
+        { id: "t1", title: "npm run build", status: "failed", live: false },
+        { id: "t2", title: "cargo test", status: "done", live: false },
+        { id: "t3", title: "npm run dev", status: "running", live: true },
+      ],
+    });
+    render(<Agents conversationId="shell-c1" onOpenChat={() => {}} />);
+
+    const tasks = await screen.findByRole("list", { name: "Tasks" });
+    expect(within(tasks).getAllByRole("listitem").map((row) => row.getAttribute("aria-label"))).toEqual([
+      "npm run dev",
+      "npm run build",
+      "cargo test",
+    ]);
+  });
+
+  it("Steer has a Send button that stays off until words are typed, and Escape puts focus back on Steer", async () => {
+    api.getQueue.mockResolvedValue(QUEUE);
+    api.steerTask.mockResolvedValue(QUEUE);
+    render(<Agents conversationId="shell-c1" onOpenChat={() => {}} />);
+
+    const row = await screen.findByRole("listitem", { name: "cargo test --workspace" });
+    await userEvent.click(within(row).getByRole("button", { name: "Steer" }));
+    const send = within(row).getByRole("button", { name: "Send" });
+    expect(send).toBeDisabled();
+    await userEvent.type(within(row).getByRole("textbox"), "use release");
+    expect(send).toBeEnabled();
+    await userEvent.click(send);
+    expect(api.steerTask).toHaveBeenCalledWith("shell-c1", "t1", "use release");
+
+    await userEvent.click(within(row).getByRole("button", { name: "Steer" }));
+    await userEvent.keyboard("{Escape}");
+    expect(within(row).queryByRole("textbox")).toBeNull();
+    expect(within(row).getByRole("button", { name: "Steer" })).toHaveFocus();
   });
 
   it("a queued job shows with Run, and Run sends its prompt in its chat and shows it running", async () => {
@@ -2222,6 +2302,23 @@ describe("Agents", () => {
     expect(onRun).toHaveBeenCalledTimes(1);
     expect(onRun).toHaveBeenCalledWith("Summarize today's build logs", "shell-t7");
     expect(within(row).getByText("running")).toBeInTheDocument();
+  });
+
+  it("a job that leaves the queue does not hand its running label to the next one", async () => {
+    const first = { title: "Summarize the logs", status: "queued", prompt: "p1", threadId: "" };
+    const second = { title: "Write the notes", status: "queued", prompt: "p2", threadId: "" };
+    api.getQueue.mockResolvedValue({ tasks: [], todos: [], jobs: [first, second] } as Queue);
+    render(<Agents conversationId="shell-c1" onOpenChat={() => {}} onRun={() => {}} />);
+    const row = await screen.findByRole("listitem", { name: "Summarize the logs" });
+    await userEvent.click(within(row).getByRole("button", { name: "Run" }));
+    expect(within(row).getByText("running")).toBeInTheDocument();
+
+    api.getQueue.mockResolvedValue({ tasks: [], todos: [], jobs: [second] } as Queue);
+    await waitFor(() => expect(screen.queryByRole("listitem", { name: "Summarize the logs" })).toBeNull(), {
+      timeout: 4000,
+    });
+    const next = screen.getByRole("listitem", { name: "Write the notes" });
+    expect(within(next).getByText("queued")).toBeInTheDocument();
   });
 
   it("an empty queue (as in practice) shows no Queued list, and the Code panel never shows jobs", async () => {

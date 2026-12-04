@@ -11,16 +11,17 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
-use grokhub_agent::channels_email::EmailLink;
-use grokhub_agent::channels_net::{
+use nyx_agent::channels_email::EmailLink;
+use nyx_agent::channels_net::{
     self, DiscordLink, SignalLink, SlackLink, TelegramLink, POLL_WAIT_S, TELEGRAM_TOKEN_REFUSED,
 };
-use grokhub_agent::harness::DataClass;
-use grokhub_agent::keyring_blob::Backend;
-use grokhub_core::msg_channels::{self, ChannelKind, DmTrust};
-use grokhub_core::{msg_email, msg_signal, msg_telegram};
+use nyx_agent::harness::DataClass;
+use nyx_agent::keyring_blob::Backend;
+use nyx_core::msg_channels::{self, ChannelKind, DmTrust};
+use nyx_core::{msg_email, msg_signal, msg_telegram};
 use serde::Serialize;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -186,12 +187,24 @@ struct Worker {
     stop: Arc<AtomicBool>,
     running: Arc<AtomicBool>,
     problem: Arc<Mutex<Option<String>>>,
+    thread: JoinHandle<()>,
 }
 
 static WORKERS: Mutex<BTreeMap<ChannelKind, Worker>> = Mutex::new(BTreeMap::new());
 
+/// Workers asked to stop whose thread may still be finishing a long poll.
+static STOPPING: Mutex<BTreeMap<ChannelKind, JoinHandle<()>>> = Mutex::new(BTreeMap::new());
+
+/// How long a new worker waits for the one it replaces: a long poll's wait
+/// and a little more for the reply.
+const STOP_WAIT: Duration = Duration::from_secs(POLL_WAIT_S + 10);
+
 fn workers() -> std::sync::MutexGuard<'static, BTreeMap<ChannelKind, Worker>> {
     WORKERS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn stopping() -> std::sync::MutexGuard<'static, BTreeMap<ChannelKind, JoinHandle<()>>> {
+    STOPPING.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// The page as it is now. `store` says which bots have a token.
@@ -228,7 +241,7 @@ pub fn view(config_dir: &Path, store: &dyn Backend, status: Option<String>) -> C
         })
         .collect();
     let trust = DmTrust::load(config_dir);
-    let now = grokhub_core::now_ms();
+    let now = nyx_core::now_ms();
     let pending = trust
         .pending
         .iter()
@@ -324,7 +337,7 @@ fn telegram_loop(
 ) {
     let mut backoff = Duration::from_secs(1);
     while !stop.load(Ordering::SeqCst) {
-        match link.poll(config_dir, POLL_WAIT_S, grokhub_core::now_ms()) {
+        match link.poll(config_dir, POLL_WAIT_S, nyx_core::now_ms()) {
             Ok(polled) => {
                 *problem.lock().unwrap_or_else(|e| e.into_inner()) = polled.unsent.last().cloned();
                 backoff = Duration::from_secs(1);
@@ -342,15 +355,25 @@ fn telegram_loop(
     }
 }
 
-/// Start `kind`'s worker with `token`, after any running one stops.
+/// Start `kind`'s worker with `token`, after any running one stops. Called
+/// off the main thread: it can wait out a long poll in flight.
 fn start(config_dir: &Path, kind: ChannelKind, token: &str) -> Result<(), String> {
     stop(kind);
+    let before = stopping().remove(&kind);
+    if let Some(before) = before {
+        if !wait_out(before, STOP_WAIT) {
+            eprintln!(
+                "channels: the last {} worker is still busy; starting anyway",
+                name(kind)
+            );
+        }
+    }
     let stop_flag = Arc::new(AtomicBool::new(false));
     let running = Arc::new(AtomicBool::new(true));
     let problem = Arc::new(Mutex::new(None));
     let dir: PathBuf = config_dir.to_path_buf();
     let (s, r, p) = (stop_flag.clone(), running.clone(), problem.clone());
-    match kind {
+    let thread = match kind {
         ChannelKind::Telegram => {
             let link = TelegramLink::new(token)?;
             std::thread::Builder::new()
@@ -359,7 +382,7 @@ fn start(config_dir: &Path, kind: ChannelKind, token: &str) -> Result<(), String
                     telegram_loop(&dir, link, &s, &p);
                     r.store(false, Ordering::SeqCst);
                 })
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| e.to_string())?
         }
         ChannelKind::Discord => {
             let mut link = DiscordLink::new(token)?;
@@ -371,7 +394,7 @@ fn start(config_dir: &Path, kind: ChannelKind, token: &str) -> Result<(), String
                     }
                     r.store(false, Ordering::SeqCst);
                 })
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| e.to_string())?
         }
         ChannelKind::Slack => {
             let mut link = SlackLink::new(token)?;
@@ -383,7 +406,7 @@ fn start(config_dir: &Path, kind: ChannelKind, token: &str) -> Result<(), String
                     }
                     r.store(false, Ordering::SeqCst);
                 })
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| e.to_string())?
         }
         ChannelKind::Signal => {
             let mut link = SignalLink::new(token)?;
@@ -398,7 +421,7 @@ fn start(config_dir: &Path, kind: ChannelKind, token: &str) -> Result<(), String
                     }
                     r.store(false, Ordering::SeqCst);
                 })
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| e.to_string())?
         }
         ChannelKind::Email => {
             let link = EmailLink::new(token)?;
@@ -413,25 +436,44 @@ fn start(config_dir: &Path, kind: ChannelKind, token: &str) -> Result<(), String
                     }
                     r.store(false, Ordering::SeqCst);
                 })
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| e.to_string())?
         }
-    }
+    };
     workers().insert(
         kind,
         Worker {
             stop: stop_flag,
             running,
             problem,
+            thread,
         },
     );
     Ok(())
 }
 
-/// Ask `kind`'s worker to stop. A long poll in flight ends on its own.
+/// Ask `kind`'s worker to stop. A long poll in flight ends on its own; the
+/// next [`start`] waits for it.
 fn stop(kind: ChannelKind) {
-    if let Some(worker) = workers().remove(&kind) {
-        worker.stop.store(true, Ordering::SeqCst);
+    let Some(worker) = workers().remove(&kind) else {
+        return;
+    };
+    worker.stop.store(true, Ordering::SeqCst);
+    stopping().insert(kind, worker.thread);
+}
+
+/// Waits up to `limit` for a stopped worker's thread to end, so two pollers
+/// never read one bot at once (Telegram answers a second long poll with a
+/// conflict). False when it is still going; it then ends on its own.
+fn wait_out(thread: JoinHandle<()>, limit: Duration) -> bool {
+    let until = Instant::now() + limit;
+    while !thread.is_finished() {
+        if Instant::now() >= until {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
+    let _ = thread.join();
+    true
 }
 
 /// A quit step: every worker is asked to stop.
@@ -530,7 +572,7 @@ pub fn disconnect(
 /// Approve the code a stranger was sent: from now on their messages count.
 pub fn approve(config_dir: &Path, store: &dyn Backend, code: &str) -> Result<ChannelsView, String> {
     let mut trust = DmTrust::load(config_dir);
-    let approved = trust.approve(code, grokhub_core::now_ms());
+    let approved = trust.approve(code, nyx_core::now_ms());
     // A wrong code still counts toward the limit, so save either way.
     trust.save(config_dir)?;
     let pending = approved?;
@@ -609,7 +651,7 @@ pub fn telegram_qr(config_dir: &Path, store: &dyn Backend) -> Result<StartQr, St
     let token = channels_net::load_token(store, ChannelKind::Telegram)?
         .ok_or_else(|| "Connect Telegram first, then show the QR code.".to_string())?;
     let bot = TelegramLink::new(&token)?.check(config_dir)?;
-    start_qr(config_dir, &bot, grokhub_core::now_ms())
+    start_qr(config_dir, &bot, nyx_core::now_ms())
 }
 
 /// The link for `bot` is saved before it is shown, so any QR the page shows
@@ -662,7 +704,7 @@ pub fn signal_link_finish(config_dir: &Path, store: &dyn Backend) -> Result<Chan
         .unwrap_or_else(|e| e.into_inner())
         .take()
         .ok_or("Show the QR code first, then scan it.")?;
-    let device = grokhub_core::brand::product_name();
+    let device = nyx_core::brand::product_name();
     let linked = SignalLink::daemon(&config.daemon)?.finish_link(config_dir, &uri, device)?;
     check_linked(&config, &linked)?;
     connect(config_dir, store, ChannelKind::Signal, &config.saved())
@@ -708,6 +750,44 @@ pub fn set_asks(
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn a_stopped_worker_is_waited_out_before_its_replacement() {
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let ended = Arc::new(AtomicBool::new(false));
+        let (s, e) = (stop_flag.clone(), ended.clone());
+        let thread = std::thread::spawn(move || {
+            while !s.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            // The reply to the last long poll still on its way.
+            std::thread::sleep(Duration::from_millis(150));
+            e.store(true, Ordering::SeqCst);
+        });
+        workers().insert(
+            ChannelKind::Slack,
+            Worker {
+                stop: stop_flag,
+                running: Arc::new(AtomicBool::new(true)),
+                problem: Arc::new(Mutex::new(None)),
+                thread,
+            },
+        );
+        stop(ChannelKind::Slack);
+        assert!(!workers().contains_key(&ChannelKind::Slack));
+        assert!(!ended.load(Ordering::SeqCst), "stop alone doesn't wait");
+        let before = stopping()
+            .remove(&ChannelKind::Slack)
+            .expect("kept to wait on");
+        assert!(wait_out(before, Duration::from_secs(5)));
+        assert!(ended.load(Ordering::SeqCst), "the old worker ended first");
+
+        let stuck = std::thread::spawn(|| std::thread::sleep(Duration::from_millis(400)));
+        assert!(
+            !wait_out(stuck, Duration::from_millis(50)),
+            "a stuck one is left"
+        );
+    }
 
     #[derive(Default)]
     struct MemoryStore(Mutex<BTreeMap<String, String>>);
@@ -756,7 +836,7 @@ mod tests {
             std::env::temp_dir().join(format!("grokhub-shell-channels-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let store = MemoryStore::default();
-        let now = grokhub_core::now_ms();
+        let now = nyx_core::now_ms();
         let mut trust = DmTrust::default();
         trust.inbound(ChannelKind::Telegram, "777", "@user", now);
         trust.save(&dir).unwrap();

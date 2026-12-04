@@ -1,10 +1,9 @@
 import { useEffect, useState } from "react";
 import {
   gameGw2,
-  gameGw2AnswerKey,
   gameGw2Refresh,
   gameGw2RemoveKey,
-  gameGw2StartKey,
+  gameGw2SaveKey,
   type Gw2View,
 } from "../api";
 
@@ -12,7 +11,6 @@ export function Gw2() {
   const [view, setView] = useState<Gw2View | null>(null);
   const [draft, setDraft] = useState("");
   const [busy, setBusy] = useState(false);
-  const [cardId, setCardId] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
 
   useEffect(() => {
@@ -42,18 +40,12 @@ export function Gw2() {
     }
   }
 
-  async function saveKey() {
-    setBusy(true);
-    setErr(null);
-    try {
-      const card = await gameGw2StartKey(draft);
-      setCardId(card.id);
+  function saveKey() {
+    void wrap(async () => {
+      const v = await gameGw2SaveKey(draft);
       setDraft("");
-    } catch (e) {
-      setErr(String(e));
-    } finally {
-      setBusy(false);
-    }
+      return v;
+    });
   }
 
   if (err && !view) {
@@ -88,41 +80,10 @@ export function Gw2() {
             />
           </label>
           <p className="card-status">{view.keyHint}</p>
-          <button type="button" disabled={busy || !draft.trim()} onClick={() => void saveKey()}>
+          <button type="button" disabled={busy || !draft.trim()} onClick={saveKey}>
             Save key
           </button>
         </>
-      )}
-      {cardId && (
-        <div className="game-screen-actions" role="group" aria-label="Save the Guild Wars 2 API key">
-          <p className="card-status">Save the Guild Wars 2 API key?</p>
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() =>
-              void wrap(async () => {
-                const v = await gameGw2AnswerKey(cardId, true);
-                setCardId(null);
-                return v;
-              })
-            }
-          >
-            Save
-          </button>
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() =>
-              void wrap(async () => {
-                const v = await gameGw2AnswerKey(cardId, false);
-                setCardId(null);
-                return v;
-              })
-            }
-          >
-            Deny
-          </button>
-        </div>
       )}
       {view.note && (
         <p className="note" role="status">

@@ -20,14 +20,14 @@ Each phase is one small PR, and no code starts until this note is approved.
 
 Several script-first pieces already ship. Each covers one path.
 
-- **Script-first automations.** In `grokhub_core::automation_check`, a
+- **Script-first automations.** In `nyx_core::automation_check`, a
   job's check command runs first, and its `CheckGate` picks the next step:
   - wait for the next slot;
   - wait with no model call when `on_change` sees the same output;
   - finish with the output alone (`no_agent`);
   - or wake the model with only what the check printed.
 
-  `grokhub_agent::check_decide` adds one cheap judge call that is
+  `nyx_agent::check_decide` adds one cheap judge call that is
   schema-constrained. A reply that doesn't parse falls back to the full
   turn. `blueprint_catalog.rs` seeds common jobs.
 - **Triggers are timers, webhooks and chat.**
@@ -44,7 +44,7 @@ Several script-first pieces already ship. Each covers one path.
   - A skill (`{config}/skills/*/SKILL.md`) is instructions that the model
     reads and then plans from.
   - Save as skill (`screen_skill.rs`) turns a screen recording into one.
-  - `grokhub_core::recipe` already keeps a *desktop* replay: a screen size
+  - `nyx_core::recipe` already keeps a *desktop* replay: a screen size
     plus a list of `ComputerOp`s that replays without the model.
   - Skill patches pass the dry-run replay gate in `harness/self_improve.rs`.
   - Every write goes through the ChangeLedger, so it can be undone.
@@ -104,7 +104,7 @@ works the way `/skills undo` does.
 |---|---|---|
 | `tool` | One registered tool, with arguments from the template. | none |
 | `script` | A file in the routine's folder, in the PTC sandbox. | none |
-| `desktop` | A saved desktop recipe (`grokhub_core::recipe`). | none |
+| `desktop` | A saved desktop recipe (`nyx_core::recipe`). | none |
 | `expect` | A fixed check on an earlier output: exit code, regex, JSON path, number compare. Picks the next step or `done`. | none |
 | `ask` | A decision point: one schema-constrained call that returns a named branch or input values. | small |
 
@@ -217,7 +217,7 @@ In steady state there is no resident model.
 | `harness::approval::decide`, `HardClass`, egress guard | Every step, unchanged. |
 | `route/policy.rs`, `route/local.rs` | Two class aliases; local serves fill and branch only. |
 | `tools/ptc.rs` sandbox | Runs `script` steps. |
-| `grokhub_core::recipe` | Runs `desktop` steps. |
+| `nyx_core::recipe` | Runs `desktop` steps. |
 | ChangeLedger, Save as skill | How routines are saved and undone. |
 | `self_improve.rs` replay gate | Checks proposed routine fixes. |
 | `channels/inbox/` (#2106) | Webhook and chat triggers. |
@@ -243,7 +243,7 @@ In steady state there is no resident model.
 
 ## Phase 1 notes
 
-Phase 1 (`grokhub_core::routine`) took the proposed JSON format (decision 1).
+Phase 1 (`nyx_core::routine`) took the proposed JSON format (decision 1).
 It also settles these details of the format:
 
 - A `desktop` step holds its replay inline, as `{ "screen": …, "ops": […] }`,
@@ -266,7 +266,7 @@ It also settles these details of the format:
 
 ## Phase 2 notes
 
-Phase 2 (`grokhub_agent::routine_run`) runs steps with no model.
+Phase 2 (`nyx_agent::routine_run`) runs steps with no model.
 
 - **Gate.** Each `tool`, `script` and `desktop` call goes through
   `gate::decide_with`, as a model's call does:
@@ -290,7 +290,7 @@ Phase 2 (`grokhub_agent::routine_run`) runs steps with no model.
 
 ## Phase 3 notes
 
-Phase 3 (`grokhub_agent::routine_wake`) wakes the model at three points.
+Phase 3 (`nyx_agent::routine_wake`) wakes the model at three points.
 Each call has a fixed schema (`routine_fill`, `routine_branch`,
 `routine_repair`) and uses low effort with no tools. A failed call, or a
 reply that doesn't parse, stops the run with a plain message and never
@@ -320,7 +320,7 @@ guesses.
 ## Phase 4 notes
 
 Phase 4 starts routines without a person typing a command. Part one
-(`grokhub_agent::routine_triggers` and the `run_routine` tool) holds the
+(`nyx_agent::routine_triggers` and the `run_routine` tool) holds the
 logic; part two wires it into the app's scheduler and webhook inbox.
 
 - **State.** `routines/state.json` keeps each routine's next timer slot and
@@ -356,7 +356,7 @@ logic; part two wires it into the app's scheduler and webhook inbox.
 
 ## Phase 5 notes
 
-Part one (`grokhub_agent::routine_consent`) is decision 2, as proposed.
+Part one (`nyx_agent::routine_consent`) is decision 2, as proposed.
 
 - **Change steps.** A tool step whose tool isn't read-only, and every
   desktop step. Script steps run in the read-only sandbox, so they need no
@@ -373,7 +373,7 @@ Part one (`grokhub_agent::routine_consent`) is decision 2, as proposed.
   takes it back. The Routines page (phase 6) adds the same as a click. No
   model reply or routine step reaches `grant`.
 
-Part two (`grokhub_agent::routine_draft` and the `save_routine` tool) is
+Part two (`nyx_agent::routine_draft` and the `save_routine` tool) is
 Save as routine.
 
 - **Source.** The chat session's last recorded turn: the calls after its
@@ -401,7 +401,7 @@ Save as routine.
 Decision 4 as proposed: automations stay separate. The Routines list is its
 own section on the Automations page, under the automations, not a new view.
 
-- **Runs.** `grokhub_agent::routine_log` keeps one line per run in
+- **Runs.** `nyx_agent::routine_log` keeps one line per run in
   `routines/runs.jsonl` (the newest 2,000): when, what started it (`timer`,
   a file's path, `webhook <hook>`, `chat`, `run now`, `terminal`), whether
   it finished, its model calls, and its last line, clipped and with secrets
@@ -423,7 +423,7 @@ own section on the Automations page, under the automations, not a new view.
 
 ## Phase 7 notes
 
-`grokhub_agent::routine_fix`. The skill replay gate in `self_improve.rs`
+`nyx_agent::routine_fix`. The skill replay gate in `self_improve.rs`
 replays a skill's recorded run against two versions of its `SKILL.md`, so
 it doesn't fit a routine. Routines get their own gate in the same shape:
 dry run only, and a span in the self-review session for every verdict.
@@ -450,7 +450,7 @@ dry run only, and a span in the self-review session for every verdict.
 
 Each phase is one PR into `beta`, with tests that assert literal results.
 
-1. **Format.** `grokhub_core::routine`: types, parser, validator (unknown
+1. **Format.** `nyx_core::routine`: types, parser, validator (unknown
    tools, bad templates, missing inputs, steps that can't be reached) and
    template fill. Pure, with no runner.
 2. **Runner.** `tool`, `script`, `desktop` and `expect` steps, each through

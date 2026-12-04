@@ -4,7 +4,7 @@
 
 use std::path::Path;
 
-use grokhub_core::amr::PersonalGroup;
+use nyx_core::amr::PersonalGroup;
 use serde::Serialize;
 
 /// Bigger than this is not a notes file; the editor refuses it.
@@ -101,7 +101,7 @@ pub struct Hit {
 fn linked() -> String {
     format!(
         "This MEMORY.md is a link to another file. {} does not follow it.",
-        grokhub_core::brand::product_name()
+        nyx_core::brand::product_name()
     )
 }
 
@@ -120,16 +120,16 @@ fn read(path: &Path) -> Result<String, String> {
 
 pub fn load(workspace: &Path) -> Result<Notes, String> {
     // Every Personal change ends here: USER.md follows the facts.
-    let _ = grokhub_agent::write_user_md(&grokhub_agent::perm::config_dir());
-    let global = grokhub_agent::global_memory_path();
-    let local = grokhub_agent::workspace_memory_path(workspace);
+    let _ = nyx_agent::write_user_md(&nyx_agent::perm::config_dir());
+    let global = nyx_agent::global_memory_path();
+    let local = nyx_agent::workspace_memory_path(workspace);
     Ok(Notes {
         global: read(&global)?,
         workspace: read(&local)?,
         global_path: global.display().to_string(),
         workspace_path: local.display().to_string(),
-        amr: grokhub_agent::amr_enabled(),
-        writes_on: grokhub_agent::memory_writes_enabled(),
+        amr: nyx_agent::amr_enabled(),
+        writes_on: nyx_agent::memory_writes_enabled(),
         rows: learned_rows(),
         cleanup: cleanup_notice(),
         noise_count: raw_chat_noise_count(),
@@ -139,10 +139,10 @@ pub fn load(workspace: &Path) -> Result<Notes, String> {
 
 fn cleanup_notice() -> Option<Cleanup> {
     let notice =
-        grokhub_core::amr::migration_notice(&grokhub_agent::amr_store(), grokhub_core::now_ms())?;
+        nyx_core::amr::migration_notice(&nyx_agent::amr_store(), nyx_core::now_ms())?;
     Some(Cleanup {
         cleaned: notice.cleaned,
-        undo_until: grokhub_core::oauth::unix_ms_to_rfc3339(notice.undo_until_ms)
+        undo_until: nyx_core::oauth::unix_ms_to_rfc3339(notice.undo_until_ms)
             .chars()
             .take(10)
             .collect(),
@@ -158,19 +158,19 @@ struct NoiseCleanupState {
 }
 
 fn raw_chat_noise_count() -> usize {
-    let store = grokhub_agent::amr_store();
+    let store = nyx_agent::amr_store();
     if !store.is_initialized() {
         return 0;
     }
-    let (rows, _) = grokhub_core::amr::memory_rows(&store);
+    let (rows, _) = nyx_core::amr::memory_rows(&store);
     rows.iter()
         .filter_map(|row| store.live_node(&row.id))
-        .filter(grokhub_core::amr::is_raw_chat_noise_node)
+        .filter(nyx_core::amr::is_raw_chat_noise_node)
         .count()
 }
 
 fn noise_cleanup_notice() -> Option<Cleanup> {
-    let store = grokhub_agent::amr_store();
+    let store = nyx_agent::amr_store();
     let text = std::fs::read_to_string(store.root().join("noise_cleanup.json")).ok()?;
     let state: NoiseCleanupState = serde_json::from_str(&text).ok()?;
     let done_ms = state.done_ms?;
@@ -178,13 +178,13 @@ fn noise_cleanup_notice() -> Option<Cleanup> {
         return None;
     }
     let undo_until_ms =
-        done_ms.saturating_add(grokhub_core::amr::BACKUP_KEEP_DAYS * 24 * 60 * 60 * 1000);
-    if grokhub_core::now_ms() >= undo_until_ms {
+        done_ms.saturating_add(nyx_core::amr::BACKUP_KEEP_DAYS * 24 * 60 * 60 * 1000);
+    if nyx_core::now_ms() >= undo_until_ms {
         return None;
     }
     Some(Cleanup {
         cleaned: state.archived_ids.len(),
-        undo_until: grokhub_core::oauth::unix_ms_to_rfc3339(undo_until_ms)
+        undo_until: nyx_core::oauth::unix_ms_to_rfc3339(undo_until_ms)
             .chars()
             .take(10)
             .collect(),
@@ -196,7 +196,7 @@ fn noise_cleanup_notice() -> Option<Cleanup> {
 /// `MEMORY.md`, or `USER.md`.
 pub fn clean_raw_chat_noise(workspace: &Path) -> Result<NoiseCleanupResult, String> {
     let store = open_store()?;
-    let report = grokhub_core::amr::purge_raw_chat_noise(&store, grokhub_core::now_ms())
+    let report = nyx_core::amr::purge_raw_chat_noise(&store, nyx_core::now_ms())
         .map_err(|err| err.to_string())?;
     let message = match (report.cleaned, report.locked) {
         (0, 0) => "No raw chat quote cards found in Personal contextual memory. SOUL.md, MEMORY.md, and USER.md were not touched.".into(),
@@ -228,7 +228,7 @@ pub fn clean_raw_chat_noise(workspace: &Path) -> Result<NoiseCleanupResult, Stri
 /// contextual cards without altering `SOUL.md`, `MEMORY.md`, or `USER.md`.
 pub fn restore_raw_chat_noise(workspace: &Path) -> Result<Notes, String> {
     let store = open_store()?;
-    if !grokhub_core::amr::undo_raw_chat_noise_cleanup(&store, grokhub_core::now_ms())
+    if !nyx_core::amr::undo_raw_chat_noise_cleanup(&store, nyx_core::now_ms())
         .map_err(|err| err.to_string())?
     {
         return Err("The raw chat cleanup can't be undone any more.".into());
@@ -246,7 +246,7 @@ pub(crate) async fn undo_profile_cleanup(
     let work = crate::workspace(&state);
     crate::off_main(move || {
         let store = open_store()?;
-        if !grokhub_core::amr::undo_profile_migration(&store, grokhub_core::now_ms())
+        if !nyx_core::amr::undo_profile_migration(&store, nyx_core::now_ms())
             .map_err(|err| err.to_string())?
         {
             return Err("The cleanup can't be undone any more.".into());
@@ -277,8 +277,8 @@ pub(crate) async fn undo_raw_chat_noise(
 }
 
 fn learned_rows() -> Vec<Row> {
-    let store = grokhub_agent::amr_store();
-    let (rows, _) = grokhub_core::amr::memory_rows(&store);
+    let store = nyx_agent::amr_store();
+    let (rows, _) = nyx_core::amr::memory_rows(&store);
     rows.into_iter()
         .map(|row| Row {
             group: row.group().label().to_string(),
@@ -302,8 +302,8 @@ fn learned_rows() -> Vec<Row> {
         .collect()
 }
 
-fn open_store() -> Result<grokhub_core::amr::AmrStore, String> {
-    let store = grokhub_agent::amr_store();
+fn open_store() -> Result<nyx_core::amr::AmrStore, String> {
+    let store = nyx_agent::amr_store();
     store.init().map_err(|err| err.to_string())?;
     Ok(store)
 }
@@ -311,7 +311,7 @@ fn open_store() -> Result<grokhub_core::amr::AmrStore, String> {
 /// Replace a learned line with the user's words.
 pub fn edit_row(workspace: &Path, id: &str, text: &str) -> Result<Notes, String> {
     let store = open_store()?;
-    grokhub_core::amr::edit_node(&store, id, text, grokhub_core::now_ms())
+    nyx_core::amr::edit_node(&store, id, text, nyx_core::now_ms())
         .map_err(|err| err.to_string())?;
     load(workspace)
 }
@@ -319,11 +319,11 @@ pub fn edit_row(workspace: &Path, id: &str, text: &str) -> Result<Notes, String>
 /// Forget a learned line because the user asked.
 pub fn forget_row(workspace: &Path, id: &str) -> Result<Notes, String> {
     let store = open_store()?;
-    grokhub_core::amr::forget_node(
+    nyx_core::amr::forget_node(
         &store,
         id,
-        grokhub_core::amr::UserForget::from_click(),
-        grokhub_core::now_ms(),
+        nyx_core::amr::UserForget::from_click(),
+        nyx_core::now_ms(),
     )
     .map_err(|err| err.to_string())?;
     load(workspace)
@@ -332,21 +332,8 @@ pub fn forget_row(workspace: &Path, id: &str) -> Result<Notes, String> {
 /// Activate a proposed line.
 pub fn approve_row(workspace: &Path, id: &str) -> Result<Notes, String> {
     let store = open_store()?;
-    grokhub_core::amr::approve_node(&store, id, grokhub_core::now_ms())
+    nyx_core::amr::approve_node(&store, id, nyx_core::now_ms())
         .map_err(|err| err.to_string())?;
-    load(workspace)
-}
-
-/// Drop a proposed line.
-pub fn reject_row(workspace: &Path, id: &str) -> Result<Notes, String> {
-    let store = open_store()?;
-    grokhub_core::amr::reject_node(
-        &store,
-        id,
-        grokhub_core::amr::UserForget::from_click(),
-        grokhub_core::now_ms(),
-    )
-    .map_err(|err| err.to_string())?;
     load(workspace)
 }
 
@@ -359,7 +346,7 @@ pub fn pause_row(workspace: &Path, id: &str, paused: bool) -> Result<Notes, Stri
         .then(|| learned_rows().into_iter().find(|row| row.id == id))
         .flatten()
         .map(|row| row.text);
-    grokhub_core::amr::pause_node(&store, id, paused).map_err(|err| err.to_string())?;
+    nyx_core::amr::pause_node(&store, id, paused).map_err(|err| err.to_string())?;
     if let Some(text) = text {
         drop_dream_cards(Some(&text))?;
     }
@@ -379,10 +366,10 @@ fn drop_dream_cards(quoting: Option<&str>) -> Result<(), String> {
         let rest = rest.strip_suffix('…').unwrap_or(rest);
         !line.is_empty() && !rest.is_empty() && (rest.starts_with(&line) || line.starts_with(rest))
     };
-    crate::pulse::edit_cards(&grokhub_agent::perm::config_dir(), &mut |cards| {
+    crate::pulse::edit_cards(&nyx_agent::perm::config_dir(), &mut |cards| {
         let before = cards.len();
         cards.retain(|card| {
-            card.source_id != grokhub_core::amr::MORNING_CARD_SOURCE
+            card.source_id != nyx_core::amr::MORNING_CARD_SOURCE
                 || quoting.is_some_and(|line| {
                     !card.body.as_deref().is_some_and(|body| quotes(body, line))
                 })
@@ -402,29 +389,29 @@ pub fn add_fact(workspace: &Path, text: &str, group: &str) -> Result<Notes, Stri
         return Err("Write the line first.".into());
     }
     let store = open_store()?;
-    grokhub_core::amr::add_fact(&store, text, *group, grokhub_core::now_ms())
+    nyx_core::amr::add_fact(&store, text, *group, nyx_core::now_ms())
         .map_err(|err| err.to_string())?;
     load(workspace)
 }
 
 /// The export file's name: dated, so a second export never replaces the first.
 fn export_name(now_ms: u64) -> String {
-    let day: String = grokhub_core::oauth::unix_ms_to_rfc3339(now_ms)
+    let day: String = nyx_core::oauth::unix_ms_to_rfc3339(now_ms)
         .chars()
         .take(10)
         .collect();
     format!(
         "{} - what it knows about you {day}.md",
-        grokhub_core::brand::product_name()
+        nyx_core::brand::product_name()
     )
 }
 
 /// Everything learned about the user, as one readable file in `dir`.
 /// Returns where it went.
 pub fn export_to(dir: &Path) -> Result<String, String> {
-    let store = grokhub_agent::amr_store();
-    let now = grokhub_core::now_ms();
-    let text = grokhub_core::amr::personal_export(&store, now);
+    let store = nyx_agent::amr_store();
+    let now = nyx_core::now_ms();
+    let text = nyx_core::amr::personal_export(&store, now);
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let path = dir.join(export_name(now));
     std::fs::write(&path, text).map_err(|e| e.to_string())?;
@@ -434,18 +421,18 @@ pub fn export_to(dir: &Path) -> Result<String, String> {
 /// Bring the Obsidian-friendly wiki of the plain memory up to date
 /// (`amr/wiki/`). Returns the page's line. Private lines never get a page.
 pub fn export_wiki() -> Result<String, String> {
-    wiki_line(&grokhub_agent::amr_store())
+    wiki_line(&nyx_agent::amr_store())
 }
 
 /// The memory as a graph for the Memory page's map: live nodes, newest
 /// first, with their edges. A private line comes back with no words.
-pub fn graph() -> Result<grokhub_core::amr::MemoryGraph, String> {
-    grokhub_agent::amr_store()
-        .graph(grokhub_core::amr::GRAPH_NODE_CAP)
+pub fn graph() -> Result<nyx_core::amr::MemoryGraph, String> {
+    nyx_agent::amr_store()
+        .graph(nyx_core::amr::GRAPH_NODE_CAP)
         .map_err(|e| format!("{e:?}"))
 }
 
-fn wiki_line(store: &grokhub_core::amr::AmrStore) -> Result<String, String> {
+fn wiki_line(store: &nyx_core::amr::AmrStore) -> Result<String, String> {
     let done = store.export_wiki().map_err(|e| format!("{e:?}"))?;
     let pages = match done.pages {
         1 => "1 page".to_string(),
@@ -499,12 +486,12 @@ pub fn wipe(workspace: &Path) -> Result<Wiped, String> {
         Err(std::sync::TryLockError::WouldBlock) => return Err(WIPE_WHILE_DREAMING.into()),
     };
     // Held through emptying the notes and deleting their copies.
-    let held = grokhub_agent::lock_notes()?;
+    let held = nyx_agent::lock_notes()?;
     let store = open_store()?;
     let report =
-        grokhub_core::amr::wipe_user_model(&store, grokhub_core::amr::UserForget::from_click())
+        nyx_core::amr::wipe_user_model(&store, nyx_core::amr::UserForget::from_click())
             .map_err(|err| err.to_string())?;
-    let dir = grokhub_agent::global_memory_path()
+    let dir = nyx_agent::global_memory_path()
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_default();
@@ -515,12 +502,12 @@ pub fn wipe(workspace: &Path) -> Result<Wiped, String> {
             std::fs::write(&path, format!("# {name}\n")).map_err(|e| e.to_string())?;
         }
     }
-    grokhub_agent::drop_global_copies(&held)?;
+    nyx_agent::drop_global_copies(&held)?;
     drop(held);
     drop_dream_cards(None)?;
     // Pulse's "From memory" topics were copied out of the notes just emptied.
-    crate::interests::update(&grokhub_agent::perm::config_dir(), |p| {
-        p.drop_source(grokhub_core::interests::InterestSource::Memory)
+    crate::interests::update(&nyx_agent::perm::config_dir(), |p| {
+        p.drop_source(nyx_core::interests::InterestSource::Memory)
     })?;
     Ok(Wiped {
         removed: report.removed,
@@ -531,7 +518,7 @@ pub fn wipe(workspace: &Path) -> Result<Wiped, String> {
 
 /// The memory off switch. On removes the key. Returns the notes as they read now.
 pub fn set_writes(workspace: &Path, on: bool) -> Result<Notes, String> {
-    grokhub_agent::set_memory_writes(on)?;
+    nyx_agent::set_memory_writes(on)?;
     load(workspace)
 }
 
@@ -552,18 +539,18 @@ pub fn save(
     base: &str,
 ) -> Result<(Notes, bool), String> {
     let path = if global {
-        grokhub_agent::global_memory_path()
+        nyx_agent::global_memory_path()
     } else {
-        grokhub_agent::workspace_memory_path(workspace)
+        nyx_agent::workspace_memory_path(workspace)
     };
     // Held from the stale-edit check through the write, so a dream's
     // write-back can't land between them.
-    let _held = grokhub_agent::lock_notes()?;
+    let _held = nyx_agent::lock_notes()?;
     if read(&path)? != base {
         return Err(CHANGED.into());
     }
-    let stored = grokhub_core::redact_secrets(text);
-    if !stored.is_empty() && !grokhub_core::is_plain_text(&stored) {
+    let stored = nyx_core::redact_secrets(text);
+    if !stored.is_empty() && !nyx_core::is_plain_text(&stored) {
         return Err("Notes must be plain text.".into());
     }
     let redacted = stored != text;
@@ -612,14 +599,14 @@ pub fn add(workspace: &Path, text: &str, global: bool) -> Result<String, String>
     } else {
         text.trim().to_string()
     };
-    grokhub_agent::remember(workspace, &line)
+    nyx_agent::remember(workspace, &line)
 }
 
 pub fn search(workspace: &Path, query: &str) -> Result<Vec<Hit>, String> {
     if query.trim().is_empty() {
         return Ok(Vec::new());
     }
-    Ok(grokhub_agent::search_memory(workspace, query)?
+    Ok(nyx_agent::search_memory(workspace, query)?
         .into_iter()
         .map(|hit| Hit {
             scope: hit.scope,
@@ -670,7 +657,7 @@ pub fn recall(workspace: &Path, query: &str) -> Result<String, String> {
 /// would remove by running for real on the copy. Gone when dropped.
 struct Trial {
     root: std::path::PathBuf,
-    store: grokhub_core::amr::AmrStore,
+    store: nyx_core::amr::AmrStore,
 }
 
 impl Drop for Trial {
@@ -726,13 +713,13 @@ fn sweep_trials(config: &Path, now: std::time::SystemTime) {
 
 fn trial() -> Result<Trial, String> {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let config = grokhub_agent::perm::config_dir();
+    let config = nyx_agent::perm::config_dir();
     std::fs::create_dir_all(&config).map_err(|e| e.to_string())?;
     sweep_trials(&config, std::time::SystemTime::now());
     let root = config.join(format!(
         "{TRIAL_PREFIX}{}-{}-{}",
         std::process::id(),
-        grokhub_core::now_ms(),
+        nyx_core::now_ms(),
         NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
     // A new folder only the owner can open; a name already taken is an error.
@@ -756,8 +743,8 @@ fn trial() -> Result<Trial, String> {
         let _ = std::fs::remove_dir_all(&root);
         return Err(err.to_string());
     }
-    let vault = grokhub_agent::harness::LearnedVault::new(&config);
-    let store = grokhub_core::amr::AmrStore::at(amr).with_sealer(std::sync::Arc::new(vault));
+    let vault = nyx_agent::harness::LearnedVault::new(&config);
+    let store = nyx_core::amr::AmrStore::at(amr).with_sealer(std::sync::Arc::new(vault));
     Ok(Trial { root, store })
 }
 
@@ -771,12 +758,12 @@ pub enum Plan {
 }
 
 fn global_notes() -> Result<String, String> {
-    read(&grokhub_agent::global_memory_path())
+    read(&nyx_agent::global_memory_path())
 }
 
 /// The project's own notes, where `/remember` files a line.
 fn project_notes(workspace: &Path) -> Result<String, String> {
-    read(&grokhub_agent::workspace_memory_path(workspace))
+    read(&nyx_agent::workspace_memory_path(workspace))
 }
 
 fn count_lines(text: &str) -> usize {
@@ -799,7 +786,7 @@ fn without_topic(text: &str, topic: &str) -> (String, Vec<String>) {
     let mut gone = Vec::new();
     for line in text.split_inclusive('\n') {
         let bare = line.trim_end_matches(['\n', '\r']);
-        if !bare.trim().is_empty() && grokhub_core::forget_topic(bare, topic).is_empty() {
+        if !bare.trim().is_empty() && nyx_core::forget_topic(bare, topic).is_empty() {
             gone.push(clip(bare));
         } else {
             kept.push_str(line);
@@ -835,13 +822,13 @@ struct ForgetHits {
 /// learned lines come from running the forget on a throwaway copy.
 fn forget_hits(workspace: &Path, topic: &str) -> Result<ForgetHits, String> {
     let mut learned = Vec::new();
-    if grokhub_agent::amr_enabled() {
+    if nyx_agent::amr_enabled() {
         let trial = trial()?;
         let gone = trial
             .store
             .forget_matching(topic)
             .map_err(|e| e.to_string())?;
-        let (rows, _) = grokhub_core::amr::memory_rows(&grokhub_agent::amr_store());
+        let (rows, _) = nyx_core::amr::memory_rows(&nyx_agent::amr_store());
         for id in &gone.forgotten {
             if let Some(row) = rows.iter().find(|r| &r.id == id) {
                 learned.push(clip(&row.text));
@@ -849,14 +836,14 @@ fn forget_hits(workspace: &Path, topic: &str) -> Result<ForgetHits, String> {
         }
     }
     let before = global_notes()?;
-    let after = grokhub_core::forget_topic(&before, topic);
+    let after = nyx_core::forget_topic(&before, topic);
     let global = before
         .lines()
         .filter(|l| !l.trim().is_empty() && !after.lines().any(|k| k == *l))
         .map(clip)
         .collect();
     let (_, project) = without_topic(&project_notes(workspace)?, topic);
-    let session = grokhub_agent::session_lines_about(topic)
+    let session = nyx_agent::session_lines_about(topic)
         .iter()
         .map(|line| clip(line))
         .collect();
@@ -929,14 +916,14 @@ pub fn forget_plan(workspace: &Path, topic: Option<&str>) -> Result<Plan, String
 /// session memory, where a chat's own words go before it compacts. With no
 /// topic the global file is emptied.
 pub fn forget(workspace: &Path, topic: Option<&str>) -> Result<String, String> {
-    let path = grokhub_agent::global_memory_path();
+    let path = nyx_agent::global_memory_path();
     // Held from the first read of the notes through the last write, so a
     // dream of MEMORY.md that read them before writes its rewrite first (and
     // this reads that), or finds them changed and leaves them be.
-    let held = grokhub_agent::lock_notes()?;
+    let held = nyx_agent::lock_notes()?;
     let Some(topic) = topic.map(str::trim).filter(|t| !t.is_empty()) else {
         let before = read(&path)?;
-        grokhub_agent::note_forgotten_lines(&held, &dropped_lines(&before, ""))?;
+        nyx_agent::note_forgotten_lines(&held, &dropped_lines(&before, ""))?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
@@ -946,14 +933,14 @@ pub fn forget(workspace: &Path, topic: Option<&str>) -> Result<String, String> {
     // Both files are read before anything changes: one this can't read (a
     // link, not text) stops the command with nothing half done.
     let before = read(&path)?;
-    let local = grokhub_agent::workspace_memory_path(workspace);
+    let local = nyx_agent::workspace_memory_path(workspace);
     let local_before = read(&local)?;
     let (local_after, local_gone) = without_topic(&local_before, topic);
     // Session memory reads all its files before it writes any, so one it
     // can't read also stops the command here with nothing changed.
-    let session_gone = grokhub_agent::forget_session_topic(&held, topic)?;
+    let session_gone = nyx_agent::forget_session_topic(&held, topic)?;
     let mut parts = Vec::new();
-    if grokhub_agent::amr_enabled() {
+    if nyx_agent::amr_enabled() {
         let store = open_store()?;
         let done = store.forget_matching(topic).map_err(|e| e.to_string())?;
         let n = done.forgotten.len();
@@ -965,12 +952,12 @@ pub fn forget(workspace: &Path, topic: Option<&str>) -> Result<String, String> {
             parts.push(format!("{} private not checked", done.locked));
         }
     }
-    let after = grokhub_core::forget_topic(&before, topic);
+    let after = nyx_core::forget_topic(&before, topic);
     // Kept in the same record session memory keeps, before the lines leave:
     // a Restore of an older copy (`MEMORY.md.prev`) then leaves them out.
     let mut gone = dropped_lines(&before, &after);
     gone.extend(dropped_lines(&local_before, &local_after));
-    grokhub_agent::note_forgotten_lines(&held, &gone)?;
+    nyx_agent::note_forgotten_lines(&held, &gone)?;
     #[cfg(test)]
     tests::forget_step();
     if after != before {
@@ -1016,7 +1003,7 @@ const DEFAULT_RETENTION: u32 = 90;
 const DEFAULT_ARCHIVE: u32 = 14;
 
 fn app_u32(key: &str, snake: &str, default: u32) -> u32 {
-    let path = grokhub_agent::perm::config_dir().join("app.json");
+    let path = nyx_agent::perm::config_dir().join("app.json");
     let Ok(text) = std::fs::read_to_string(path) else {
         return default;
     };
@@ -1031,7 +1018,7 @@ fn app_u32(key: &str, snake: &str, default: u32) -> u32 {
 }
 
 fn app_bool(key: &str, default: bool) -> bool {
-    let path = grokhub_agent::perm::config_dir().join("app.json");
+    let path = nyx_agent::perm::config_dir().join("app.json");
     std::fs::read_to_string(path)
         .ok()
         .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
@@ -1040,7 +1027,7 @@ fn app_bool(key: &str, default: bool) -> bool {
 }
 
 fn patch_app(pairs: &[(&str, serde_json::Value)]) -> Result<(), String> {
-    grokhub_core::app_json::patch(&grokhub_agent::perm::config_dir(), pairs)
+    nyx_core::app_json::patch(&nyx_agent::perm::config_dir(), pairs)
 }
 
 fn retention_label(days: u32) -> String {
@@ -1131,10 +1118,10 @@ pub fn set_archive(days: u32) -> Result<ArchiveSetting, String> {
 }
 
 fn memory_dir() -> std::path::PathBuf {
-    grokhub_agent::global_memory_path()
+    nyx_agent::global_memory_path()
         .parent()
         .map(Path::to_path_buf)
-        .unwrap_or_else(|| grokhub_agent::perm::config_dir().join("memory"))
+        .unwrap_or_else(|| nyx_agent::perm::config_dir().join("memory"))
 }
 
 fn tab_path(name: &str) -> Result<std::path::PathBuf, String> {
@@ -1193,7 +1180,7 @@ fn prev_exists(name: &str) -> bool {
 
 pub fn load_files() -> Result<MemoryFiles, String> {
     // The USER.md tab shows the facts as they are now.
-    let _ = grokhub_agent::write_user_md(&grokhub_agent::perm::config_dir());
+    let _ = nyx_agent::write_user_md(&nyx_agent::perm::config_dir());
     let soul = tab_path("SOUL.md")?;
     let user = tab_path("USER.md")?;
     let memory = tab_path("MEMORY.md")?;
@@ -1202,7 +1189,7 @@ pub fn load_files() -> Result<MemoryFiles, String> {
     let raw_lines = if raw_tidy_done {
         Vec::new()
     } else {
-        grokhub_core::learn_notes::raw_chat_lines(&memory_body, MEMORY_SEED)
+        nyx_core::learn_notes::raw_chat_lines(&memory_body, MEMORY_SEED)
     };
     // Nothing from the old reflect: never offer again for lines the user writes.
     if raw_lines.is_empty() && !raw_tidy_done {
@@ -1227,16 +1214,16 @@ pub fn load_files() -> Result<MemoryFiles, String> {
 /// Save one Memory tab. `base` is the editor's starting text (stale-edit check).
 pub fn save_file(name: &str, text: &str, base: &str) -> Result<(MemoryFiles, bool), String> {
     let path = tab_path(name)?;
-    let _held = grokhub_agent::lock_notes()?;
+    let _held = nyx_agent::lock_notes()?;
     let now = read(&path)?;
-    if name == "USER.md" && now.starts_with(grokhub_core::amr::USER_MD_HEAD) {
+    if name == "USER.md" && now.starts_with(nyx_core::amr::USER_MD_HEAD) {
         return Err(GENERATED.into());
     }
     if now != base {
         return Err(CHANGED.into());
     }
-    let stored = grokhub_core::redact_secrets(text);
-    if !stored.is_empty() && !grokhub_core::is_plain_text(&stored) {
+    let stored = nyx_core::redact_secrets(text);
+    if !stored.is_empty() && !nyx_core::is_plain_text(&stored) {
         return Err("Notes must be plain text.".into());
     }
     let redacted = stored != text;
@@ -1256,12 +1243,12 @@ pub fn save_file(name: &str, text: &str, base: &str) -> Result<(MemoryFiles, boo
 pub fn restore_file(name: &str) -> Result<MemoryFiles, String> {
     let path = tab_path(name)?;
     let prev_path = memory_dir().join(format!("{name}.prev"));
-    let held = grokhub_agent::lock_notes()?;
+    let held = nyx_agent::lock_notes()?;
     let prev = read(&prev_path)?;
     if prev.is_empty() {
         return Err(format!("no {name}.prev"));
     }
-    let prev = grokhub_agent::without_forgotten_lines(&held, &prev, &read(&path)?)?;
+    let prev = nyx_agent::without_forgotten_lines(&held, &prev, &read(&path)?)?;
     // Restore replaces the current body; keep a .prev of what was open first.
     write_notes_file(&path, &prev)?;
     load_files()
@@ -1269,7 +1256,7 @@ pub fn restore_file(name: &str) -> Result<MemoryFiles, String> {
 
 /// Move `pulse:` ledger lines still in MEMORY.md into `memory/pulse-ledger.md`.
 pub fn tidy_ledger() -> Result<MemoryFiles, String> {
-    use grokhub_core::pulse::{merge_ledger, split_ledger, LEDGER_FILE};
+    use nyx_core::pulse::{merge_ledger, split_ledger, LEDGER_FILE};
     let memory_path = tab_path("MEMORY.md")?;
     let ledger_path = memory_dir().join(LEDGER_FILE);
     if memory_path
@@ -1283,7 +1270,7 @@ pub fn tidy_ledger() -> Result<MemoryFiles, String> {
     {
         return load_files();
     }
-    let _held = grokhub_agent::lock_notes()?;
+    let _held = nyx_agent::lock_notes()?;
     let memory = read(&memory_path)?;
     if !memory.contains("pulse:") {
         return load_files();
@@ -1323,14 +1310,14 @@ pub fn apply_raw_tidy() -> Result<MemoryFiles, String> {
     {
         return Err("MEMORY.md is too large to tidy here. Nothing was changed.".into());
     }
-    let _held = grokhub_agent::lock_notes()?;
+    let _held = nyx_agent::lock_notes()?;
     let body = read(&path)?;
-    let lines = grokhub_core::learn_notes::raw_chat_lines(&body, MEMORY_SEED);
+    let lines = nyx_core::learn_notes::raw_chat_lines(&body, MEMORY_SEED);
     patch_app(&[(RAW_TIDY_KEY, true.into())])?;
     if lines.is_empty() {
         return load_files();
     }
-    let next = grokhub_core::learn_notes::without_lines(&body, &lines);
+    let next = nyx_core::learn_notes::without_lines(&body, &lines);
     write_notes_file(&path, &next)?;
     load_files()
 }
@@ -1346,7 +1333,7 @@ pub struct ReflectResult {
 }
 
 fn reflect_boundary_note() -> String {
-    if grokhub_agent::amr_enabled() {
+    if nyx_agent::amr_enabled() {
         "Personal contextual cards stay in local AMR memory, separate from SOUL.md (voice), MEMORY.md (manual notes), and USER.md (generated profile).".into()
     } else {
         "Reflect updated notes without changing SOUL.md voice rules.".into()
@@ -1365,16 +1352,16 @@ pub fn reflect(config_dir: &Path, chat_id: Option<&str>) -> Result<ReflectResult
 
 /// The model Reflect asks first: the signed-in one online, else Local AI when
 /// it runs. `None` leaves the chats to the rules.
-fn reflect_client(config_dir: &Path) -> Option<(grokhub_agent::XaiClient, &'static str)> {
+fn reflect_client(config_dir: &Path) -> Option<(nyx_agent::XaiClient, &'static str)> {
     if let Ok((client, _)) = crate::model_client() {
         let client = crate::with_service_tier(client, config_dir);
-        return Some((client, grokhub_agent::DEFAULT_MODEL));
+        return Some((client, nyx_agent::DEFAULT_MODEL));
     }
-    grokhub_agent::route::local::available().then(|| {
+    nyx_agent::route::local::available().then(|| {
         // No xAI bearer, so the router answers on the local route.
         let idle = std::time::Duration::from_secs(120);
         let client =
-            grokhub_agent::XaiClient::new(String::new(), grokhub_agent::AuthKind::ApiKey, idle);
+            nyx_agent::XaiClient::new(String::new(), nyx_agent::AuthKind::ApiKey, idle);
         (client, "Local AI")
     })
 }
@@ -1384,9 +1371,9 @@ fn reflect_client(config_dir: &Path) -> Option<(grokhub_agent::XaiClient, &'stat
 fn reflect_with(
     config_dir: &Path,
     chat_id: Option<&str>,
-    client: impl FnOnce() -> Option<(grokhub_agent::XaiClient, &'static str)>,
+    client: impl FnOnce() -> Option<(nyx_agent::XaiClient, &'static str)>,
 ) -> Result<ReflectResult, String> {
-    if !grokhub_agent::memory_writes_enabled() {
+    if !nyx_agent::memory_writes_enabled() {
         return Ok(ReflectResult {
             status: "Not learning from chats. Nothing new is saved.".into(),
             diff: String::new(),
@@ -1394,7 +1381,7 @@ fn reflect_with(
             files: load_files()?,
         });
     }
-    if chat_id.is_some_and(grokhub_agent::scratch::is_scratch) {
+    if chat_id.is_some_and(nyx_agent::scratch::is_scratch) {
         return Ok(ReflectResult {
             status: "Scratch — no reflect".into(),
             diff: String::new(),
@@ -1406,21 +1393,21 @@ fn reflect_with(
     let store = open_store()?;
     let has_chats = sessions
         .iter()
-        .any(|info| !grokhub_agent::scratch::is_scratch(&info.id));
+        .any(|info| !nyx_agent::scratch::is_scratch(&info.id));
     let reader = if has_chats { client() } else { None };
-    let cancel = grokhub_agent::CancelToken::new();
+    let cancel = nyx_agent::CancelToken::new();
     let model = reader
         .as_ref()
-        .map(|(client, label)| grokhub_agent::ReflectModel {
+        .map(|(client, label)| nyx_agent::ReflectModel {
             client,
             cancel: &cancel,
-            model: grokhub_agent::DEFAULT_MODEL,
+            model: nyx_agent::DEFAULT_MODEL,
             label,
         });
-    let pass = grokhub_agent::reflect_sessions(&store, &sessions, grokhub_core::now_ms(), model)
+    let pass = nyx_agent::reflect_sessions(&store, &sessions, nyx_core::now_ms(), model)
         .map_err(|err| err.to_string())?;
     let mut diff = pass.diff();
-    if !grokhub_agent::amr_enabled() {
+    if !nyx_agent::amr_enabled() {
         let notes_diff = reflect_into_notes(&pass.facts)?;
         if !notes_diff.is_empty() {
             diff = [diff, notes_diff]
@@ -1441,23 +1428,23 @@ fn reflect_with(
 /// The notes backend's copy of Reflect: rule-matched `facts` into USER.md,
 /// SOUL.md and MEMORY.md. Returns the files' diff.
 fn reflect_into_notes(facts: &[String]) -> Result<String, String> {
-    let day: String = grokhub_core::oauth::unix_ms_to_rfc3339(grokhub_core::now_ms())
+    let day: String = nyx_core::oauth::unix_ms_to_rfc3339(nyx_core::now_ms())
         .chars()
         .take(10)
         .collect();
     let notes: Vec<_> = facts
         .iter()
-        .filter_map(|m| grokhub_core::learn_notes::note_from_message(m))
+        .filter_map(|m| nyx_core::learn_notes::note_from_message(m))
         .collect();
     if notes.is_empty() {
         return Ok(String::new());
     }
     let mut diffs = Vec::new();
-    let held = grokhub_agent::lock_notes()?;
+    let held = nyx_agent::lock_notes()?;
     for file in [
-        grokhub_core::learn_notes::NoteFile::User,
-        grokhub_core::learn_notes::NoteFile::Soul,
-        grokhub_core::learn_notes::NoteFile::Memory,
+        nyx_core::learn_notes::NoteFile::User,
+        nyx_core::learn_notes::NoteFile::Soul,
+        nyx_core::learn_notes::NoteFile::Memory,
     ] {
         if !notes.iter().any(|n| n.file == file) {
             continue;
@@ -1465,7 +1452,7 @@ fn reflect_into_notes(facts: &[String]) -> Result<String, String> {
         let name = file.file_name();
         let path = tab_path(name)?;
         let current = read(&path)?;
-        let edit = grokhub_core::learn_notes::apply_notes(&current, file, &notes, &day);
+        let edit = nyx_core::learn_notes::apply_notes(&current, file, &notes, &day);
         if edit.diff.is_empty() {
             continue;
         }
@@ -1480,16 +1467,16 @@ const PRUNE_OFF: &str = "Memory retention runs in memory repo mode only.";
 
 /// `/memory prune` without a yes: the notes retention would retire.
 pub fn prune_plan() -> Result<Plan, String> {
-    if !grokhub_agent::amr_enabled() {
+    if !nyx_agent::amr_enabled() {
         return Ok(Plan::Nothing(PRUNE_OFF.into()));
     }
     let trial = trial()?;
     let report = trial
         .store
         .prune_stale(
-            grokhub_core::now_ms(),
+            nyx_core::now_ms(),
             retention_days(),
-            grokhub_core::amr::DREAM_STALE_BELOW,
+            nyx_core::amr::DREAM_STALE_BELOW,
         )
         .map_err(|e| e.to_string())?;
     if report.retired.is_empty() {
@@ -1510,15 +1497,15 @@ pub fn prune_plan() -> Result<Plan, String> {
 
 /// `/memory prune yes`: run retention now.
 pub fn prune() -> Result<String, String> {
-    if !grokhub_agent::amr_enabled() {
+    if !nyx_agent::amr_enabled() {
         return Ok(PRUNE_OFF.into());
     }
     let store = open_store()?;
     store
         .prune_stale(
-            grokhub_core::now_ms(),
+            nyx_core::now_ms(),
             retention_days(),
-            grokhub_core::amr::DREAM_STALE_BELOW,
+            nyx_core::amr::DREAM_STALE_BELOW,
         )
         .map(|report| report.status_line())
         .map_err(|e| format!("Memory retention didn't run: {e}"))
@@ -1526,12 +1513,12 @@ pub fn prune() -> Result<String, String> {
 
 /// `/memory dream`: the newest dream report under a "What changed" block.
 pub fn dream_report(config_dir: &Path) -> String {
-    use grokhub_core::what_changed as wc;
-    match grokhub_core::amr::latest_dream(&config_dir.join("amr")) {
+    use nyx_core::what_changed as wc;
+    match nyx_core::amr::latest_dream(&config_dir.join("amr")) {
         Some((_, text)) => wc::with_block(&wc::from_dream(&text), &text),
         None => format!(
             "No dream yet. {} dreams once a night after the review, in memory repo mode.",
-            grokhub_core::brand::product_name()
+            nyx_core::brand::product_name()
         ),
     }
 }
@@ -1546,15 +1533,15 @@ const USER_MD_CAP: u64 = 1024 * 1024;
 /// the stale cutoff (0 keeps everything), USER.md as it is now (its first
 /// 1 MiB; none yet reads as empty, so every confident preference is
 /// proposed), and the report named `date` (`None` uses the UTC date).
-pub(crate) fn dream_opts(date: Option<&str>) -> grokhub_core::amr::DreamOpts {
+pub(crate) fn dream_opts(date: Option<&str>) -> nyx_core::amr::DreamOpts {
     use std::io::Read;
     let days = retention_days();
-    let user = grokhub_agent::global_memory_path().with_file_name("USER.md");
+    let user = nyx_agent::global_memory_path().with_file_name("USER.md");
     let mut bytes = Vec::new();
     if let Ok(file) = std::fs::File::open(&user) {
         let _ = file.take(USER_MD_CAP).read_to_end(&mut bytes);
     }
-    grokhub_core::amr::DreamOpts {
+    nyx_core::amr::DreamOpts {
         date: date.map(str::to_string),
         ttl_days: if days == 0 { u64::MAX } else { days },
         user_md: Some(String::from_utf8_lossy(&bytes).into_owned()),
@@ -1579,7 +1566,7 @@ fn local_today(_config_dir: &Path, _now: u64) -> Option<String> {
 /// `/dream`: one dream pass now over the learned notes (merge repeats, retire
 /// unsure ones, propose missing preferences), then its report.
 pub fn dream_now(config_dir: &Path) -> Result<String, String> {
-    if !grokhub_agent::amr_enabled() {
+    if !nyx_agent::amr_enabled() {
         return Ok("Dreaming runs in memory repo mode only.".into());
     }
     let store = open_store()?;
@@ -1591,7 +1578,7 @@ pub fn dream_now(config_dir: &Path) -> Result<String, String> {
             return Ok("A dream is already running. Its report shows here when it's done.".into())
         }
     };
-    let now = grokhub_core::now_ms();
+    let now = nyx_core::now_ms();
     let today = local_today(config_dir, now);
     let done = store
         .dream_once(now, &dream_opts(today.as_deref()))
@@ -1610,14 +1597,14 @@ mod tests {
 
     struct Dirs {
         workspace: PathBuf,
-        _guard: grokhub_agent::perm::ConfigGuard,
+        _guard: nyx_agent::perm::ConfigGuard,
     }
 
     fn dirs(name: &str) -> Dirs {
         let root = std::env::temp_dir().join(format!(
             "grokhub-shell-mem-{name}-{}-{}",
             std::process::id(),
-            grokhub_core::now_ms()
+            nyx_core::now_ms()
         ));
         let _ = std::fs::remove_dir_all(&root);
         let (config, workspace) = (root.join("cfg"), root.join("ws"));
@@ -1625,7 +1612,7 @@ mod tests {
         std::fs::create_dir_all(&workspace).expect("ws");
         Dirs {
             workspace,
-            _guard: grokhub_agent::perm::ConfigGuard::set(&config),
+            _guard: nyx_agent::perm::ConfigGuard::set(&config),
         }
     }
 
@@ -1633,18 +1620,18 @@ mod tests {
     fn the_wiki_line_counts_pages_and_private_lines() {
         let root = std::env::temp_dir().join(format!("grokhub-shell-wiki-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let store = grokhub_core::amr::AmrStore::at(root.join("amr"));
+        let store = nyx_core::amr::AmrStore::at(root.join("amr"));
         store.init().unwrap();
-        let draft = |id: &str, body: &str| grokhub_core::amr::NodeDraft {
+        let draft = |id: &str, body: &str| nyx_core::amr::NodeDraft {
             id: id.into(),
-            node_type: grokhub_core::amr::NodeType::Fact,
+            node_type: nyx_core::amr::NodeType::Fact,
             created: "2026-10-07T00:00:00Z".into(),
             updated: "2026-10-07T00:00:00Z".into(),
             source: "user".into(),
             confidence: 0.9,
             tags: Vec::new(),
             body: body.into(),
-            sensitivity: grokhub_core::amr::Sensitivity::Plain,
+            sensitivity: nyx_core::amr::Sensitivity::Plain,
             consent_ref: String::new(),
         };
         store
@@ -1673,14 +1660,14 @@ mod tests {
     fn a_preview_copies_the_learned_notes_inside_the_config_folder_for_the_owner_only() {
         use std::os::unix::fs::PermissionsExt;
         let _d = dirs("trial");
-        let config = grokhub_agent::perm::config_dir();
-        let store = grokhub_agent::amr_store();
+        let config = nyx_agent::perm::config_dir();
+        let store = nyx_agent::amr_store();
         store.init().expect("init");
-        grokhub_core::amr::add_fact(
+        nyx_core::amr::add_fact(
             &store,
             "likes jazz",
             PersonalGroup::Likes,
-            grokhub_core::now_ms(),
+            nyx_core::now_ms(),
         )
         .expect("fact");
 
@@ -1703,7 +1690,7 @@ mod tests {
     #[test]
     fn a_trial_folder_a_killed_run_left_is_swept_and_a_fresh_one_is_kept() {
         let _d = dirs("sweep");
-        let config = grokhub_agent::perm::config_dir();
+        let config = nyx_agent::perm::config_dir();
         let left = config.join("amr-trial-1-1-0");
         std::fs::create_dir_all(left.join("amr")).expect("left");
         let learned = config.join("amr");
@@ -1820,7 +1807,7 @@ mod tests {
             save(&d.workspace, false, &big, "").err().as_deref(),
             Some("Notes are limited to 1 MB. Nothing was saved.")
         );
-        assert!(!grokhub_agent::workspace_memory_path(&d.workspace).exists());
+        assert!(!nyx_agent::workspace_memory_path(&d.workspace).exists());
     }
 
     /// A row shows its source, date and category. Nothing writes a proposal
@@ -1829,9 +1816,9 @@ mod tests {
     #[test]
     fn a_learned_row_shows_source_date_and_category_and_ok_uses_an_old_guess() {
         let d = dirs("rows");
-        let store = grokhub_agent::amr_store();
+        let store = nyx_agent::amr_store();
         store.init().unwrap();
-        let at = grokhub_core::oauth::unix_ms_to_rfc3339(1_791_374_400_000);
+        let at = nyx_core::oauth::unix_ms_to_rfc3339(1_791_374_400_000);
         std::fs::write(
             store.root().join("nodes").join("fact-legacy-guess.md"),
             format!(
@@ -1854,12 +1841,12 @@ mod tests {
         assert_eq!(notes.rows.len(), 1);
         assert!(!notes.rows[0].proposed);
         assert_eq!(notes.rows[0].text, "Lunch is at noon on Friday");
-        let user_md = grokhub_agent::global_memory_path().with_file_name("USER.md");
+        let user_md = nyx_agent::global_memory_path().with_file_name("USER.md");
         assert_eq!(
             std::fs::read_to_string(&user_md).unwrap(),
             format!(
                 "{}\n\n# User\n\n## About you\n\n- Lunch is at noon on Friday\n",
-                grokhub_core::amr::USER_MD_HEAD
+                nyx_core::amr::USER_MD_HEAD
             )
         );
         let notes = set_writes(&d.workspace, false).unwrap();
@@ -1911,23 +1898,23 @@ mod tests {
     fn forget_topic_takes_the_line_out_of_session_memory() {
         let d = dirs("forget-flush");
         let history = vec![
-            grokhub_agent::InputItem::Message {
+            nyx_agent::InputItem::Message {
                 role: "user".into(),
-                content: vec![grokhub_agent::ContentPart::InputText(
+                content: vec![nyx_agent::ContentPart::InputText(
                     "I am quietly leaving Contoso for Fabrikam in March".into(),
                 )],
             },
-            grokhub_agent::InputItem::Message {
+            nyx_agent::InputItem::Message {
                 role: "assistant".into(),
-                content: vec![grokhub_agent::ContentPart::InputText(
+                content: vec![nyx_agent::ContentPart::InputText(
                     "Noted. The harbor build still needs node 22".into(),
                 )],
             },
         ];
         // The pre-compaction flush saves the chat's own words to session memory.
-        assert!(grokhub_agent::flush_pending(&d.workspace, &history).unwrap());
+        assert!(nyx_agent::flush_pending(&d.workspace, &history).unwrap());
         let bodies = |q: &str| {
-            grokhub_agent::search_memory(&d.workspace, q)
+            nyx_agent::search_memory(&d.workspace, q)
                 .unwrap()
                 .into_iter()
                 .map(|h| h.body)
@@ -1947,7 +1934,7 @@ mod tests {
         );
         assert_eq!(bodies("Fabrikam Contoso"), Vec::<String>::new());
         assert_eq!(
-            grokhub_agent::first_turn_injection(&d.workspace, "when do I start at Fabrikam"),
+            nyx_agent::first_turn_injection(&d.workspace, "when do I start at Fabrikam"),
             None
         );
         // The rest of that chat stays in session memory.
@@ -1964,14 +1951,14 @@ mod tests {
     }
 
     struct RewriteGlobal;
-    impl grokhub_agent::ModelClient for RewriteGlobal {
+    impl nyx_agent::ModelClient for RewriteGlobal {
         fn stream(
             &self,
-            _req: &grokhub_agent::ResponsesRequest,
-            _cancel: &grokhub_agent::CancelToken,
-            _sink: &mut dyn FnMut(grokhub_agent::StreamEvent),
-        ) -> Result<grokhub_agent::TurnOutput, grokhub_agent::ClientError> {
-            Ok(grokhub_agent::TurnOutput {
+            _req: &nyx_agent::ResponsesRequest,
+            _cancel: &nyx_agent::CancelToken,
+            _sink: &mut dyn FnMut(nyx_agent::StreamEvent),
+        ) -> Result<nyx_agent::TurnOutput, nyx_agent::ClientError> {
+            Ok(nyx_agent::TurnOutput {
                 text: "<<<GH_WORKSPACE>>>\n<<<GH_GLOBAL>>>\nI like short answers\nMy daughter is called Ada\n<<<GH_END>>>\n".into(),
                 ..Default::default()
             })
@@ -1989,10 +1976,10 @@ mod tests {
         )
         .unwrap();
         // The user runs /dream in a chat: it consolidates the global MEMORY.md.
-        let mut spent = grokhub_agent::Usage::default();
-        let status = grokhub_agent::dream(
+        let mut spent = nyx_agent::Usage::default();
+        let status = nyx_agent::dream(
             &RewriteGlobal,
-            &grokhub_agent::CancelToken::new(),
+            &nyx_agent::CancelToken::new(),
             "grok-4.7",
             &d.workspace,
             "conv",
@@ -2000,7 +1987,7 @@ mod tests {
         )
         .unwrap();
         assert!(status.contains("Consolidated"), "{status}");
-        let dir = grokhub_agent::global_memory_path()
+        let dir = nyx_agent::global_memory_path()
             .parent()
             .unwrap()
             .to_path_buf();
@@ -2027,7 +2014,7 @@ mod tests {
         assert_eq!(holding(b"called Ada"), Vec::<String>::new());
         // Recall builds a new index from what is left.
         assert_eq!(
-            grokhub_agent::search_memory(&d.workspace, "Ada").unwrap(),
+            nyx_agent::search_memory(&d.workspace, "Ada").unwrap(),
             Vec::new()
         );
         assert!(dir.join("index.sqlite").is_file());
@@ -2047,16 +2034,16 @@ mod tests {
         .unwrap();
         let id = load(&d.workspace).unwrap().rows[0].id.clone();
         // An index an earlier version built; the store keeps it up to date.
-        let store = grokhub_agent::amr_store();
+        let store = nyx_agent::amr_store();
         store.rebuild_index().unwrap();
         save(&d.workspace, true, "My niece is called Brambleton\n", "").unwrap();
         assert_eq!(
-            grokhub_agent::search_memory(&d.workspace, "Brambleton")
+            nyx_agent::search_memory(&d.workspace, "Brambleton")
                 .unwrap()
                 .len(),
             1
         );
-        let config = grokhub_agent::perm::config_dir();
+        let config = nyx_agent::perm::config_dir();
         let holding = |needle: &str| -> Vec<String> {
             let needle = needle.to_ascii_lowercase().into_bytes();
             let mut found = Vec::new();
@@ -2145,9 +2132,9 @@ mod tests {
     #[test]
     fn wipe_after_a_dream_leaves_no_byte_of_a_merged_line() {
         let d = dirs("wipe-dreamed");
-        let config = grokhub_agent::perm::config_dir();
+        let config = nyx_agent::perm::config_dir();
         let store = open_store().unwrap();
-        let stamp = grokhub_core::oauth::unix_ms_to_rfc3339(grokhub_core::now_ms());
+        let stamp = nyx_core::oauth::unix_ms_to_rfc3339(nyx_core::now_ms());
         for (id, body, confidence) in [
             (
                 "fact-tortoise-a",
@@ -2161,16 +2148,16 @@ mod tests {
             ),
         ] {
             store
-                .remember(&grokhub_core::amr::NodeDraft {
+                .remember(&nyx_core::amr::NodeDraft {
                     id: id.into(),
-                    node_type: grokhub_core::amr::NodeType::Fact,
+                    node_type: nyx_core::amr::NodeType::Fact,
                     created: stamp.clone(),
                     updated: stamp.clone(),
                     source: "user".into(),
                     confidence,
                     tags: Vec::new(),
                     body: format!("{body}\n"),
-                    sensitivity: grokhub_core::amr::Sensitivity::Plain,
+                    sensitivity: nyx_core::amr::Sensitivity::Plain,
                     consent_ref: String::new(),
                 })
                 .unwrap();
@@ -2189,7 +2176,7 @@ mod tests {
         assert_eq!(wipe(&d.workspace).unwrap().removed, 2);
         assert_eq!(files_holding(&config, "quillfeather"), Vec::<String>::new());
         // The report itself stays, with its counts.
-        let (_, report) = grokhub_core::amr::latest_dream(&config.join("amr")).unwrap();
+        let (_, report) = nyx_core::amr::latest_dream(&config.join("amr")).unwrap();
         assert!(report.contains("- Merged: 1\n"), "{report}");
     }
 
@@ -2224,16 +2211,16 @@ mod tests {
         said: std::sync::Mutex<Option<Result<String, String>>>,
     }
 
-    impl grokhub_agent::ModelClient for WipeMidCall {
+    impl nyx_agent::ModelClient for WipeMidCall {
         fn stream(
             &self,
-            _req: &grokhub_agent::ResponsesRequest,
-            _cancel: &grokhub_agent::CancelToken,
-            _sink: &mut dyn FnMut(grokhub_agent::StreamEvent),
-        ) -> Result<grokhub_agent::TurnOutput, grokhub_agent::ClientError> {
+            _req: &nyx_agent::ResponsesRequest,
+            _cancel: &nyx_agent::CancelToken,
+            _sink: &mut dyn FnMut(nyx_agent::StreamEvent),
+        ) -> Result<nyx_agent::TurnOutput, nyx_agent::ClientError> {
             let wiped = wipe(&self.workspace).map(|w| w.notes.global);
             *self.said.lock().unwrap() = Some(wiped);
-            Ok(grokhub_agent::TurnOutput {
+            Ok(nyx_agent::TurnOutput {
                 text: "<<<GH_WORKSPACE>>>\n<<<GH_GLOBAL>>>\nI like short answers\nMy niece is called Brambleton\n<<<GH_END>>>\n".into(),
                 ..Default::default()
             })
@@ -2246,7 +2233,7 @@ mod tests {
     #[test]
     fn wipe_takes_the_topics_pulse_copied_from_the_notes() {
         let d = dirs("wipe-interests");
-        let config = grokhub_agent::perm::config_dir();
+        let config = nyx_agent::perm::config_dir();
         save_file(
             "USER.md",
             "Interests: Quillfeather gardening, tortoise care\n",
@@ -2301,7 +2288,7 @@ mod tests {
     #[test]
     fn wipe_beside_a_dream_of_memory_md_stays_wiped() {
         let d = dirs("wipe-mddream");
-        let config = grokhub_agent::perm::config_dir();
+        let config = nyx_agent::perm::config_dir();
         save(
             &d.workspace,
             true,
@@ -2313,13 +2300,13 @@ mod tests {
             workspace: d.workspace.clone(),
             said: std::sync::Mutex::new(None),
         };
-        let dreamed = grokhub_agent::dream(
+        let dreamed = nyx_agent::dream(
             &model,
-            &grokhub_agent::CancelToken::new(),
+            &nyx_agent::CancelToken::new(),
             "grok-4.7",
             &d.workspace,
             "conv",
-            &mut grokhub_agent::Usage::default(),
+            &mut nyx_agent::Usage::default(),
         );
         assert_eq!(
             model.said.lock().unwrap().clone(),
@@ -2334,12 +2321,12 @@ mod tests {
             )
         );
         assert_eq!(
-            std::fs::read_to_string(grokhub_agent::global_memory_path()).unwrap(),
+            std::fs::read_to_string(nyx_agent::global_memory_path()).unwrap(),
             "# MEMORY.md\n"
         );
         assert_eq!(files_holding(&config, "brambleton"), Vec::<String>::new());
         assert_eq!(
-            grokhub_agent::search_memory(&d.workspace, "Brambleton").unwrap(),
+            nyx_agent::search_memory(&d.workspace, "Brambleton").unwrap(),
             Vec::new()
         );
     }
@@ -2354,7 +2341,7 @@ mod tests {
     /// `/forget <topic>` has kept its lines in the record of forgotten lines
     /// and not yet written the notes without them.
     pub(super) fn forget_step() {
-        let here = grokhub_agent::perm::config_dir();
+        let here = nyx_agent::perm::config_dir();
         let hook = FORGET_HOOKS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -2384,16 +2371,16 @@ mod tests {
         go: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
     }
 
-    impl grokhub_agent::ModelClient for AnswerOnGo {
+    impl nyx_agent::ModelClient for AnswerOnGo {
         fn stream(
             &self,
-            _req: &grokhub_agent::ResponsesRequest,
-            _cancel: &grokhub_agent::CancelToken,
-            _sink: &mut dyn FnMut(grokhub_agent::StreamEvent),
-        ) -> Result<grokhub_agent::TurnOutput, grokhub_agent::ClientError> {
+            _req: &nyx_agent::ResponsesRequest,
+            _cancel: &nyx_agent::CancelToken,
+            _sink: &mut dyn FnMut(nyx_agent::StreamEvent),
+        ) -> Result<nyx_agent::TurnOutput, nyx_agent::ClientError> {
             self.asked.lock().unwrap().send(()).unwrap();
             self.go.lock().unwrap().recv().unwrap();
-            Ok(grokhub_agent::TurnOutput {
+            Ok(nyx_agent::TurnOutput {
                 text: "<<<GH_WORKSPACE>>>\n<<<GH_GLOBAL>>>\nuser likes quiet mornings\nuser is leaving Contoso for Fabrikam\n<<<GH_END>>>\n".into(),
                 ..Default::default()
             })
@@ -2409,7 +2396,7 @@ mod tests {
     fn forget_beside_a_dream_of_memory_md_leaves_no_copy_of_the_line() {
         use std::sync::mpsc;
         let d = dirs("forget-mddream");
-        let config = grokhub_agent::perm::config_dir();
+        let config = nyx_agent::perm::config_dir();
         save(
             &d.workspace,
             true,
@@ -2439,17 +2426,17 @@ mod tests {
         let dream = {
             let (config, workspace) = (config.clone(), d.workspace.clone());
             std::thread::spawn(move || {
-                let _config = grokhub_agent::perm::ConfigGuard::set(&config);
-                grokhub_agent::dream(
+                let _config = nyx_agent::perm::ConfigGuard::set(&config);
+                nyx_agent::dream(
                     &AnswerOnGo {
                         asked: std::sync::Mutex::new(asked_tx),
                         go: std::sync::Mutex::new(go),
                     },
-                    &grokhub_agent::CancelToken::new(),
+                    &nyx_agent::CancelToken::new(),
                     "grok-4.7",
                     &workspace,
                     "conv",
-                    &mut grokhub_agent::Usage::default(),
+                    &mut nyx_agent::Usage::default(),
                 )
             })
         };
@@ -2457,7 +2444,7 @@ mod tests {
         let forgot = {
             let (config, workspace) = (config.clone(), d.workspace.clone());
             std::thread::spawn(move || {
-                let _config = grokhub_agent::perm::ConfigGuard::set(&config);
+                let _config = nyx_agent::perm::ConfigGuard::set(&config);
                 forget(&workspace, Some("Fabrikam"))
             })
         };
@@ -2480,12 +2467,12 @@ mod tests {
             )
         );
         assert_eq!(
-            std::fs::read_to_string(grokhub_agent::global_memory_path()).unwrap(),
+            std::fs::read_to_string(nyx_agent::global_memory_path()).unwrap(),
             "user likes quiet mornings\nuser likes quiet mornings\n"
         );
         assert_eq!(files_holding(&config, "fabrikam"), Vec::<String>::new());
         assert_eq!(
-            grokhub_agent::search_memory(&d.workspace, "Fabrikam").unwrap(),
+            nyx_agent::search_memory(&d.workspace, "Fabrikam").unwrap(),
             Vec::new()
         );
     }
@@ -2497,7 +2484,7 @@ mod tests {
     #[test]
     fn pause_and_wipe_take_their_lines_out_of_the_wiki() {
         let d = dirs("wiki-wipe");
-        let config = grokhub_agent::perm::config_dir();
+        let config = nyx_agent::perm::config_dir();
         add_fact(
             &d.workspace,
             "My sister lives on Quillfeather Lane",
@@ -2505,7 +2492,7 @@ mod tests {
         )
         .unwrap();
         add_fact(&d.workspace, "I collect Brambleton stamps", "about").unwrap();
-        let wiki = grokhub_agent::amr_store().wiki_dir();
+        let wiki = nyx_agent::amr_store().wiki_dir();
         assert_eq!(
             export_wiki().unwrap(),
             format!(
@@ -2558,9 +2545,9 @@ mod tests {
 
     /// The nightly model dream's morning card as an earlier build wrote it,
     /// quoting the one line it proposed.
-    fn quoting_card(line: &str, at: u64) -> grokhub_core::UpdateCard {
-        grokhub_core::automation_done_card(
-            grokhub_core::amr::MORNING_CARD_SOURCE,
+    fn quoting_card(line: &str, at: u64) -> nyx_core::UpdateCard {
+        nyx_core::automation_done_card(
+            nyx_core::amr::MORNING_CARD_SOURCE,
             "Memory dream",
             &format!("Proposed {line}. no lesson applied. reflect_min_confidence 0.70"),
             at,
@@ -2573,7 +2560,7 @@ mod tests {
     #[test]
     fn pause_and_wipe_take_the_dream_cards_that_quote_a_line_off_pulse() {
         let d = dirs("dream-cards");
-        let config = grokhub_agent::perm::config_dir();
+        let config = nyx_agent::perm::config_dir();
         add_fact(
             &d.workspace,
             "I keep a pet tortoise named Quillfeather",
@@ -2589,10 +2576,10 @@ mod tests {
                 .unwrap()
         };
         let (tortoise, stamps) = (id_of("Quillfeather"), id_of("Brambleton"));
-        let now = grokhub_core::now_ms();
+        let now = nyx_core::now_ms();
         for card in [
             quoting_card("I collect Brambleton stamps", now),
-            grokhub_core::automation_done_card("night-review", "Night review", "All quiet", now),
+            nyx_core::automation_done_card("night-review", "Night review", "All quiet", now),
         ] {
             assert!(crate::pulse::add_post(&config, card).unwrap());
         }
@@ -2654,7 +2641,7 @@ mod tests {
         let restored = restore_file("MEMORY.md").unwrap();
         assert_eq!(restored.memory, "I like short answers\n");
         assert_eq!(
-            grokhub_agent::search_memory(&d.workspace, "Fabrikam").unwrap(),
+            nyx_agent::search_memory(&d.workspace, "Fabrikam").unwrap(),
             Vec::new()
         );
         // A plain edit, then Restore: the line the edit took out comes back.
@@ -2671,7 +2658,7 @@ mod tests {
         let d = dirs("link");
         let target = d.workspace.join("secrets.json");
         std::fs::write(&target, "{\"token\":\"fake\"}").expect("target");
-        std::os::unix::fs::symlink(&target, grokhub_agent::workspace_memory_path(&d.workspace))
+        std::os::unix::fs::symlink(&target, nyx_agent::workspace_memory_path(&d.workspace))
             .expect("link");
         assert_eq!(load(&d.workspace).err().as_deref(), Some(linked().as_str()));
         assert_eq!(
@@ -2744,7 +2731,7 @@ mod tests {
         assert_eq!(set_retention(180).unwrap().days, 180);
         assert_eq!(set_archive(30).unwrap().days, 30);
         let text =
-            std::fs::read_to_string(grokhub_agent::perm::config_dir().join("app.json")).unwrap();
+            std::fs::read_to_string(nyx_agent::perm::config_dir().join("app.json")).unwrap();
         assert!(text.contains("\"amrRetentionDays\": 180"), "{text}");
         assert!(text.contains("\"chatArchiveDays\": 30"), "{text}");
         assert_eq!(retention_days(), 180);
@@ -2755,22 +2742,22 @@ mod tests {
     #[test]
     fn reflect_with_no_saved_chat_says_there_is_nothing_to_read() {
         let _d = dirs("reflect");
-        let done = reflect_with(&grokhub_agent::perm::config_dir(), None, || None).unwrap();
+        let done = reflect_with(&nyx_agent::perm::config_dir(), None, || None).unwrap();
         assert_eq!(done.status, "Reflect: no saved chats to read yet");
         assert!(done.diff.is_empty());
     }
 
     fn said(id: &str, text: &str) {
-        let item = |role: &str, text: &str| grokhub_agent::InputItem::Message {
+        let item = |role: &str, text: &str| nyx_agent::InputItem::Message {
             role: role.into(),
-            content: vec![grokhub_agent::ContentPart::InputText(text.into())],
+            content: vec![nyx_agent::ContentPart::InputText(text.into())],
         };
-        grokhub_agent::record_turn(
+        nyx_agent::record_turn(
             id,
             "/work",
             "grok-4.7",
             &[item("user", text), item("assistant", "Okay.")],
-            &grokhub_agent::Usage::default(),
+            &nyx_agent::Usage::default(),
             "pool",
             text,
         )
@@ -2780,7 +2767,7 @@ mod tests {
     #[test]
     fn reflect_refuses_a_scratch_chat_and_skips_scratch_when_reading_every_chat() {
         let d = dirs("reflect-scratch");
-        let dir = grokhub_agent::perm::config_dir();
+        let dir = nyx_agent::perm::config_dir();
         let done = reflect_with(&dir, Some("shell-scratch-a-b"), || None).unwrap();
         assert_eq!(done.status, "Scratch — no reflect");
         assert!(done.diff.is_empty());
@@ -2816,8 +2803,8 @@ mod tests {
     fn row_exposes_contextual_fields_and_category_label() {
         let d = dirs("contextual-row");
         let store = open_store().unwrap();
-        let card = grokhub_core::amr::ContextCard {
-            node_type: Some(grokhub_core::amr::NodeType::MindPrior),
+        let card = nyx_core::amr::ContextCard {
+            node_type: Some(nyx_core::amr::NodeType::MindPrior),
             summary: "Prefers autonomous tool execution and full test verification".into(),
             why_saved: "Repeatedly requested end-to-end verification instead of planning stops"
                 .into(),
@@ -2829,7 +2816,7 @@ mod tests {
             tags: vec!["reflect".into()],
             ..Default::default()
         };
-        grokhub_core::amr::remember_context(&store, &card, grokhub_core::now_ms()).unwrap();
+        nyx_core::amr::remember_context(&store, &card, nyx_core::now_ms()).unwrap();
 
         let notes = load(&d.workspace).unwrap();
         assert_eq!(notes.rows.len(), 1);
@@ -2866,13 +2853,13 @@ mod tests {
         save_file("SOUL.md", "Stay concise.\n", "").unwrap();
         save_file("MEMORY.md", "- Manual note stays\n", "").unwrap();
         let store = open_store().unwrap();
-        let now = grokhub_core::now_ms();
-        let stamp = grokhub_core::oauth::unix_ms_to_rfc3339(now);
+        let now = nyx_core::now_ms();
+        let stamp = nyx_core::oauth::unix_ms_to_rfc3339(now);
 
-        let remembered = grokhub_core::amr::remember_context(
+        let remembered = nyx_core::amr::remember_context(
             &store,
-            &grokhub_core::amr::ContextCard {
-                node_type: Some(grokhub_core::amr::NodeType::Preference),
+            &nyx_core::amr::ContextCard {
+                node_type: Some(nyx_core::amr::NodeType::Preference),
                 summary: "Prefers dark mode in desktop tools".into(),
                 why_saved: "Stated workspace preference".into(),
                 learned: "Use dark UI tokens by default".into(),

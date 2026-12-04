@@ -21,11 +21,11 @@ command -v minisign >/dev/null || { echo "test-shell-update-manifest: minisign i
 minisign -G -W -p "$TMP/key.pub" -s "$TMP/key.sec" >/dev/null
 d="$TMP/dist"
 mkdir -p "$d"
-app="grokhub-shell-v$ver-linux-amd64.AppImage"
-exe="GrokHub-Shell-Setup-$ver.exe"
+app="nyx-agent-v$ver-linux-amd64.AppImage"
+exe="Nyx-Agent-Setup-$ver.exe"
 printf 'appimage bytes\n' > "$d/$app"
 printf 'installer bytes\n' > "$d/$exe"
-deb="grokhub-shell-v$ver-linux-amd64.deb"
+deb="nyx-agent-v$ver-linux-amd64.deb"
 printf 'deb bytes\n' > "$d/$deb"
 for f in "$app" "$deb" "$exe"; do
   minisign -S -s "$TMP/key.sec" -m "$d/$f" -t "loadout shell v$ver-beta.7" >/dev/null
@@ -104,7 +104,7 @@ fi
 mv "$TMP/exe.minisig.bak" "$d/$exe.minisig"
 
 # A macOS build adds its .app archive, which must be signed too.
-mac="grokhub-shell-v$ver-macos-arm64.app.tar.gz"
+mac="nyx-agent-v$ver-macos-arm64.app.tar.gz"
 printf 'app archive bytes\n' > "$d/$mac"
 if bash "$script" "$d" "v$ver" "blackviperxiii-ui/GrokHub" >/dev/null 2>&1; then
   bad "an unsigned macOS archive fails"

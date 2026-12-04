@@ -1,0 +1,576 @@
+//! Lean coding tool profile for local models (Order 27 / local-first item 8).
+//!
+//! A local coding turn (Code tab, or a Task / Repair Brief) sends only the
+//! code tools below and a lean fixed prompt. Frontier and Hangout chat-only
+//! turns are unchanged. `repo_map` is allowlisted so it appears once that
+//! tool is registered; until then schemas simply omit it.
+
+use std::cell::Cell;
+use std::path::Path;
+
+use crate::brain::{Brief, Intent};
+use crate::client::{ContentPart, InputItem};
+use crate::prompt::{lean_template_body, template_body};
+
+use super::set::ToolSet;
+
+thread_local! {
+    static FORCE: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+/// Pins [`wants`] for tests that keep a scripted (non-`local:`) client.
+#[cfg(test)]
+pub(crate) struct ForceGuard(Option<bool>);
+
+#[cfg(test)]
+impl ForceGuard {
+    pub(crate) fn set(on: Option<bool>) -> Self {
+        Self(FORCE.with(|f| f.replace(on)))
+    }
+}
+
+#[cfg(test)]
+impl Drop for ForceGuard {
+    fn drop(&mut self) {
+        FORCE.with(|f| f.set(self.0));
+    }
+}
+
+/// Code tools a local coding turn offers, in stable-prefix order.
+///
+/// Canvas item 8: read, grep, glob, edit, shell, tests, repo_map.
+/// `list_dir` stays with the read/find set; `get_command_or_subagent_output`
+/// covers reading test command output; edit is `write` + `search_replace`.
+/// `todo_write` is offered so a local Code turn can run the checklist the
+/// lean prompt asks for.
+pub const CODING_TOOLS: &[&str] = &[
+    "read_file",
+    "list_dir",
+    "grep",
+    "glob",
+    "get_command_or_subagent_output",
+    "repo_map",
+    "write",
+    "search_replace",
+    "run_terminal_command",
+    "todo_write",
+    "board_cards",
+];
+
+/// How many of [`CODING_TOOLS`] are registered today.
+#[cfg(test)]
+pub(crate) const CODING_TOOLS_LIVE: usize = CODING_TOOLS.len();
+
+/// Allowlist for a local coding turn.
+pub fn tool_set() -> ToolSet {
+    ToolSet::only_strict(CODING_TOOLS.iter().copied())
+}
+
+/// Code tab local turns: coding tools plus MCP connectors (Notion and the
+/// rest) so Command Center cards are reachable.
+pub fn tool_set_for_session(session: &str) -> ToolSet {
+    let set = tool_set();
+    if crate::code_guard::is_set(session) {
+        set.with_mcp()
+    } else {
+        set
+    }
+}
+
+/// True when this turn should use the lean coding profile: a local model on
+/// a Code tab session or a Task / Repair Brief.
+pub fn wants(session: &str, model: &str, brief: Option<&Brief>) -> bool {
+    if crate::code_guard::is_chat_only(session) {
+        return false;
+    }
+    if let Some(on) = FORCE.with(Cell::get) {
+        return on;
+    }
+    if !crate::route::local::is_local(model) && !crate::route::live::step_on_device() {
+        return false;
+    }
+    if crate::code_guard::is_set(session) {
+        return true;
+    }
+    brief.is_some_and(|b| matches!(b.intent, Intent::Task | Intent::Repair))
+}
+
+/// Drop every tool outside [`CODING_TOOLS`] (Order 27 local path).
+/// When `keep_mcp` is set (Code tab), keep MCP discovery and `server__tool`
+/// names so connectors such as Notion stay available.
+pub fn filter_tools_keeping_mcp(tools: &mut Vec<serde_json::Value>, keep_mcp: bool) {
+    tools.retain(|t| {
+        t["name"].as_str().is_some_and(|n| {
+            CODING_TOOLS.contains(&n)
+                || (keep_mcp && (n == "search_tool" || n == "use_tool" || n.contains("__")))
+        })
+    });
+}
+
+/// True when the ask is about the Notion Command Center / a board card.
+pub fn asks_notion_board(ask: &str) -> bool {
+    let low = ask.to_ascii_lowercase();
+    (low.contains("notion") && (low.contains("command center") || low.contains("card")))
+        || (low.contains("command center") && low.contains("card"))
+}
+
+fn is_notion_mcp_tool(name: &str) -> bool {
+    let low = name.to_ascii_lowercase();
+    low.starts_with("notion__")
+        || low.contains("notion-search")
+        || low.contains("notion-query")
+        || low.contains("notion_search")
+        || low.contains("notion_query")
+}
+
+/// Prioritize MCP tools matching the ask's connector intent or active board connector ahead
+/// of generic file tools so connector asks call the connector first.
+pub fn prefer_connector_mcp_first(
+    tools: &mut Vec<serde_json::Value>,
+    ask: &str,
+    card_connector: Option<&str>,
+) {
+    if tools.is_empty() {
+        return;
+    }
+    let services = crate::mcp::connected_service_names();
+    let intent = crate::route::read_intent(
+        ask,
+        &crate::route::IntentCtx {
+            connected_services: &services,
+            board_connector: card_connector,
+        },
+    );
+    let target_conn = intent
+        .named_connector()
+        .map(str::to_string)
+        .or_else(|| card_connector.map(|s| s.trim().to_ascii_lowercase()))
+        .or_else(|| asks_notion_board(ask).then(|| "notion".to_string()));
+    let Some(conn) = target_conn else {
+        return;
+    };
+
+    let matches_target = |name: &str| -> bool {
+        let low = name.to_ascii_lowercase();
+        if conn == "mcp" {
+            low.contains("__")
+        } else if conn == "notion" {
+            is_notion_mcp_tool(name)
+        } else {
+            low.starts_with(&format!("{conn}__")) || low.contains(&format!("{conn}-"))
+        }
+    };
+
+    let mut preferred = Vec::new();
+    let mut search = Vec::new();
+    let mut rest = Vec::new();
+    for tool in tools.drain(..) {
+        match tool["name"].as_str() {
+            Some(n) if matches_target(n) => preferred.push(tool),
+            Some("search_tool") | Some("use_tool") | Some("tool_search") => search.push(tool),
+            _ => rest.push(tool),
+        }
+    }
+    tools.extend(preferred);
+    tools.extend(search);
+    tools.extend(rest);
+}
+
+/// For a Notion / Command Center ask, put Notion MCP tools (then search_tool)
+/// ahead of repo file tools so the model's first call is a board lookup.
+pub fn prefer_notion_mcp_first(tools: &mut Vec<serde_json::Value>, ask: &str) {
+    if !asks_notion_board(ask) {
+        return;
+    }
+    prefer_connector_mcp_first(tools, ask, Some("notion"));
+}
+
+/// True when this on-device request is a coding turn (Code tab or Task/Repair).
+pub fn wants_on_device(session: &str) -> bool {
+    if crate::code_guard::is_chat_only(session) {
+        return false;
+    }
+    if crate::code_guard::is_set(session) {
+        return true;
+    }
+    crate::checkpoint::turn_brief(session)
+        .is_some_and(|b| matches!(b.intent, Intent::Task | Intent::Repair))
+}
+
+/// Replace the full fixed template in the first system message with the lean
+/// one, keeping cabin rules, AGENTS.md and the rest of the compose tail.
+pub fn apply_lean_prompt(input: &mut [InputItem]) {
+    let full = template_body();
+    let lean = lean_template_body();
+    let full_trim = full.trim();
+    let lean_trim = lean.trim();
+    for item in input {
+        let InputItem::Message { role, content } = item else {
+            continue;
+        };
+        if role != "system" {
+            continue;
+        }
+        for part in content.iter_mut() {
+            let ContentPart::InputText(text) = part else {
+                continue;
+            };
+            if text.starts_with(lean_trim) {
+                return;
+            }
+            if let Some(rest) = text.strip_prefix(full_trim) {
+                *text = format!("{lean_trim}{rest}");
+                return;
+            }
+        }
+        return;
+    }
+}
+
+/// Append a ranked tree-sitter repository map to the system message on local
+/// coding turns so the model starts with the workspace structure within budget.
+pub fn apply_repo_map(
+    input: &mut [InputItem],
+    workspace: &Path,
+    user_text: &str,
+    token_budget: usize,
+) {
+    let (focus_files, query_terms) = crate::repo_map::extract_prompt_hints(user_text);
+    let map = crate::repo_map::build(
+        workspace,
+        &crate::repo_map::RepoMapConfig {
+            token_budget,
+            focus_files,
+            query_terms,
+            ..Default::default()
+        },
+    );
+    if map.rendered.is_empty() {
+        return;
+    }
+    for item in input {
+        let InputItem::Message { role, content } = item else {
+            continue;
+        };
+        if role != "system" {
+            continue;
+        }
+        for part in content.iter_mut() {
+            let ContentPart::InputText(text) = part else {
+                continue;
+            };
+            if text.contains("<repo_map ") {
+                return;
+            }
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(&map.rendered);
+            return;
+        }
+        return;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::brain::Brief;
+    use crate::client::{ContentPart, InputItem};
+    use serde_json::{json, Value};
+
+    fn brief(intent: Intent) -> Brief {
+        Brief {
+            intent,
+            confidence: 100,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn coding_tools_are_the_literal_canvas_set() {
+        assert_eq!(
+            CODING_TOOLS,
+            &[
+                "read_file",
+                "list_dir",
+                "grep",
+                "glob",
+                "get_command_or_subagent_output",
+                "repo_map",
+                "write",
+                "search_replace",
+                "run_terminal_command",
+                "todo_write",
+                "board_cards",
+            ]
+        );
+        assert_eq!(CODING_TOOLS_LIVE, 11);
+        assert!(CODING_TOOLS.contains(&"repo_map"));
+    }
+
+    #[test]
+    fn local_task_and_code_tab_want_lean_chat_does_not() {
+        assert!(wants("s", "local:qwen", Some(&brief(Intent::Task))));
+        assert!(wants("s", "local:qwen", Some(&brief(Intent::Repair))));
+        assert!(!wants("s", "local:qwen", Some(&brief(Intent::Chat))));
+        assert!(!wants("s", "local:qwen", Some(&brief(Intent::Research))));
+        assert!(!wants("s", "grok-4.7", Some(&brief(Intent::Task))));
+        assert!(!wants("s", "local:qwen", None));
+        crate::code_guard::set("code-lean", Some(std::sync::Arc::new(|_, _, _| None)));
+        assert!(wants("code-lean", "local:devstral", None));
+        assert!(!wants("code-lean", "grok-4.7", None));
+        crate::code_guard::set("code-lean", None);
+    }
+
+    #[test]
+    fn lean_prompt_replaces_the_full_template_and_keeps_the_tail() {
+        let full = template_body();
+        let lean = lean_template_body();
+        assert!(lean.len() < full.len());
+        let mut input = vec![InputItem::Message {
+            role: "system".into(),
+            content: vec![ContentPart::InputText(format!(
+                "{}\n\nCabin rule.\n\n<agents>\nrules\n</agents>",
+                full.trim()
+            ))],
+        }];
+        apply_lean_prompt(&mut input);
+        let text = match &input[0] {
+            InputItem::Message { content, .. } => match &content[0] {
+                ContentPart::InputText(t) => t.clone(),
+                _ => panic!("text"),
+            },
+            _ => panic!("system"),
+        };
+        assert!(text.starts_with(lean.trim()), "{text}");
+        assert!(text.contains("Cabin rule."));
+        assert!(text.contains("<agents>\nrules\n</agents>"));
+        apply_lean_prompt(&mut input);
+        let again = match &input[0] {
+            InputItem::Message { content, .. } => match &content[0] {
+                ContentPart::InputText(t) => t.clone(),
+                _ => panic!("text"),
+            },
+            _ => panic!("system"),
+        };
+        assert_eq!(again, text);
+    }
+
+    #[test]
+    fn apply_repo_map_appends_once_and_respects_budget() {
+        let dir = std::env::temp_dir().join(format!("grokhub-coding-rm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(
+            dir.join("src/lib.rs"),
+            "pub fn target_worker() -> i32 { 7 }\n",
+        )
+        .unwrap();
+
+        let mut input = vec![InputItem::Message {
+            role: "system".into(),
+            content: vec![ContentPart::InputText("System intro.".into())],
+        }];
+        apply_repo_map(&mut input, &dir, "fix target_worker in src/lib.rs", 256);
+        let text = match &input[0] {
+            InputItem::Message { content, .. } => match &content[0] {
+                ContentPart::InputText(t) => t.clone(),
+                _ => panic!("text"),
+            },
+            _ => panic!("system"),
+        };
+        assert!(text.contains("<repo_map "), "{text}");
+        assert!(text.contains("target_worker"), "{text}");
+
+        // Idempotent across turns in the same wire build.
+        apply_repo_map(&mut input, &dir, "fix target_worker in src/lib.rs", 256);
+        let again = match &input[0] {
+            InputItem::Message { content, .. } => match &content[0] {
+                ContentPart::InputText(t) => t.clone(),
+                _ => panic!("text"),
+            },
+            _ => panic!("system"),
+        };
+        assert_eq!(again, text);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn coding_set_allows_only_code_tools() {
+        let set = tool_set();
+        for name in CODING_TOOLS {
+            assert!(set.allows(name), "{name}");
+        }
+        assert!(!set.allows("web_search"));
+        assert!(!set.allows("image_generate"));
+        assert!(set.allows("todo_write"));
+        assert!(!set.allows("skill"));
+        assert!(!set.allows("tool_search"));
+        assert!(!set.allows("search_tool"));
+        assert!(!set.allows("notion__notion-search"));
+    }
+
+    #[test]
+    fn code_tab_coding_set_keeps_mcp_connectors() {
+        crate::code_guard::set("code-mcp", Some(std::sync::Arc::new(|_, _, _| None)));
+        let set = tool_set_for_session("code-mcp");
+        for name in CODING_TOOLS {
+            assert!(set.allows(name), "{name}");
+        }
+        assert!(set.allows("search_tool"));
+        assert!(set.allows("use_tool"));
+        assert!(set.allows("notion__notion-search"));
+        assert!(!set.allows("web_search"));
+        crate::code_guard::set("code-mcp", None);
+        let plain = tool_set_for_session("not-code");
+        assert!(!plain.allows("search_tool"));
+        assert!(!plain.allows("notion__notion-fetch"));
+    }
+
+    #[test]
+    fn filter_tools_keeps_mcp_when_asked() {
+        let mut tools = vec![
+            json!({"name": "read_file"}),
+            json!({"name": "search_tool"}),
+            json!({"name": "notion__notion-search"}),
+            json!({"name": "web_search"}),
+        ];
+        filter_tools_keeping_mcp(&mut tools, true);
+        let names: Vec<_> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["read_file", "search_tool", "notion__notion-search"]
+        );
+        filter_tools_keeping_mcp(&mut tools, false);
+        let names: Vec<_> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+        assert_eq!(names, vec!["read_file"]);
+    }
+
+    /// Order 0.109: "you have a card to work in the notion command center"
+    /// → first tool is a Notion search/query, not a repo file read.
+    #[test]
+    fn notion_command_center_ask_puts_notion_search_before_repo_reads() {
+        let ask = "you have a card to work in the notion command center";
+        assert!(asks_notion_board(ask));
+        let mut tools = vec![
+            json!({"name": "read_file"}),
+            json!({"name": "list_dir"}),
+            json!({"name": "grep"}),
+            json!({"name": "search_tool"}),
+            json!({"name": "notion__notion-search"}),
+            json!({"name": "notion__notion-query-data-sources"}),
+        ];
+        filter_tools_keeping_mcp(&mut tools, true);
+        prefer_notion_mcp_first(&mut tools, ask);
+        let names: Vec<_> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+        assert_eq!(
+            names.first().copied(),
+            Some("notion__notion-search"),
+            "{names:?}"
+        );
+        assert!(
+            !names
+                .first()
+                .is_some_and(|n| { matches!(*n, "read_file" | "list_dir" | "grep" | "glob") }),
+            "first tool must not be a repo read: {names:?}"
+        );
+    }
+
+    #[test]
+    fn coding_schemas_are_the_live_code_tools_and_smaller_than_full() {
+        use crate::gate::{Gate, PermMode};
+        use crate::tools::{schemas_for, schemas_for_job};
+        let _legacy = crate::tools::registry::LegacyPromptGuard::set();
+        let gate = Gate {
+            mode: PermMode::Always,
+            readonly_session: false,
+            attended: true,
+            desktop: false,
+        };
+        let full = schemas_for(&gate);
+        let coding = schemas_for_job(&gate, &tool_set());
+        let names: Vec<&str> = coding
+            .iter()
+            .filter_map(|t: &Value| t["name"].as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "read_file",
+                "list_dir",
+                "grep",
+                "glob",
+                "get_command_or_subagent_output",
+                "repo_map",
+                "write",
+                "search_replace",
+                "run_terminal_command",
+                "board_cards",
+                "todo_write",
+            ]
+        );
+        assert_eq!(names.len(), CODING_TOOLS_LIVE);
+        let board = coding
+            .iter()
+            .find(|tool| tool["name"] == "board_cards")
+            .expect("board_cards");
+        let mut keys: Vec<&str> = board["parameters"]["properties"]
+            .as_object()
+            .expect("properties")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(keys, vec!["assigned", "order", "status", "with_body"]);
+        let raw = board.to_string();
+        assert!(!raw.contains("database_id"));
+        assert!(!raw.contains("data_source_id"));
+        let full_bytes = serde_json::to_vec(&full).unwrap().len();
+        let coding_bytes = serde_json::to_vec(&coding).unwrap().len();
+        assert!(
+            coding_bytes * 2 < full_bytes,
+            "coding payload should be less than half of full: full={full_bytes} coding={coding_bytes}"
+        );
+    }
+
+    #[test]
+    fn local_only_code_session_with_notion_connected_has_notion_tools_in_schema() {
+        use crate::gate::{Gate, PermMode};
+        use crate::tools::schemas_for_job;
+
+        let _legacy = crate::tools::registry::LegacyPromptGuard::set();
+        let _mcp = crate::mcp::install_test_tools(&[
+            (
+                "notion",
+                "notion-search",
+                "Search Notion pages and databases",
+                false,
+            ),
+            ("notion", "notion-fetch", "Fetch a Notion page", false),
+        ]);
+        crate::code_guard::set(
+            "code-notion-schema",
+            Some(std::sync::Arc::new(|_, _, _| None)),
+        );
+        let gate = Gate {
+            mode: PermMode::Always,
+            readonly_session: false,
+            attended: true,
+            desktop: false,
+        };
+        let mut schemas = schemas_for_job(&gate, &tool_set_for_session("code-notion-schema"));
+        filter_tools_keeping_mcp(&mut schemas, true);
+        crate::code_guard::set("code-notion-schema", None);
+
+        let names: Vec<&str> = schemas.iter().filter_map(|t| t["name"].as_str()).collect();
+        assert!(
+            names.contains(&"notion__notion-search") && names.contains(&"notion__notion-fetch"),
+            "expected Notion MCP tools in local-only Code schema list: {names:?}"
+        );
+    }
+}

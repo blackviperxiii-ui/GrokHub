@@ -3,7 +3,7 @@
 //! effort is kept: the router picks both, and a model or effort an older build
 //! saved is dropped when the file loads.
 
-use grokhub_core::personality::Heat;
+use nyx_core::personality::Heat;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -26,10 +26,10 @@ pub enum Approvals {
 }
 
 impl Approvals {
-    pub fn mode(self) -> grokhub_agent::PermMode {
+    pub fn mode(self) -> nyx_agent::PermMode {
         match self {
-            Self::Auto => grokhub_agent::PermMode::Auto,
-            Self::Always => grokhub_agent::PermMode::Always,
+            Self::Auto => nyx_agent::PermMode::Auto,
+            Self::Always => nyx_agent::PermMode::Always,
         }
     }
 }
@@ -238,7 +238,7 @@ fn lenient_dock_layout<'de, D: Deserializer<'de>>(d: D) -> Result<DockLayout, D:
 /// A size this build doesn't offer reads as the step at or below it.
 fn text_size<'de, D: Deserializer<'de>>(d: D) -> Result<u16, D::Error> {
     let pct = Value::deserialize(d)?.as_u64().unwrap_or(100).min(400);
-    Ok(grokhub_core::autotune::settings::text_step_for(pct as u16))
+    Ok(nyx_core::autotune::settings::text_step_for(pct as u16))
 }
 
 /// Settings → Behavior: the composer and the limits on scheduled work.
@@ -324,7 +324,7 @@ pub fn quiet_hours(start: &str, end: &str) -> Result<(String, String), String> {
         return Err("Set both times, or clear both for no quiet hours.".into());
     }
     let clock = |text: &str| {
-        let fixed = grokhub_core::normalize_hm(text, "");
+        let fixed = nyx_core::normalize_hm(text, "");
         if fixed.is_empty() {
             Err(format!("{text} isn't a time. Use one like 22:00."))
         } else {
@@ -465,7 +465,7 @@ pub fn path(config_dir: &Path) -> PathBuf {
 pub fn load(config_dir: &Path) -> ShellSettings {
     if !path(config_dir).exists() && !config_dir.join("app.json").exists() {
         return ShellSettings {
-            personality: grokhub_core::personality::DEFAULT_ID.to_string(),
+            personality: nyx_core::personality::DEFAULT_ID.to_string(),
             ..ShellSettings::default()
         };
     }
@@ -481,8 +481,8 @@ pub fn load(config_dir: &Path) -> ShellSettings {
         settings.adult_confirmed = true;
     }
     // The plain "Default" preset is gone; a shell still on it speaks as Nyx.
-    if settings.personality.trim() == grokhub_core::personality::LEGACY_DEFAULT_ID {
-        settings.personality = grokhub_core::personality::DEFAULT_ID.to_string();
+    if settings.personality.trim() == nyx_core::personality::LEGACY_DEFAULT_ID {
+        settings.personality = nyx_core::personality::DEFAULT_ID.to_string();
         let _ = save(config_dir, &settings);
     }
     settings
@@ -505,7 +505,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "grokhub-shell-{name}-{}-{}",
             std::process::id(),
-            grokhub_core::now_ms()
+            nyx_core::now_ms()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         dir
@@ -808,7 +808,7 @@ mod tests {
         let loaded = load(&dir);
         assert_eq!(loaded.approvals, Approvals::Always);
         assert!(!loaded.close_to_tray);
-        assert_eq!(loaded.approvals.mode(), grokhub_agent::PermMode::Always);
+        assert_eq!(loaded.approvals.mode(), nyx_agent::PermMode::Always);
         std::fs::write(path(&dir), r#"{"model":"grok-5","approvals":"yolo"}"#).expect("write");
         assert_eq!(load(&dir).approvals, Approvals::Always);
         std::fs::write(path(&dir), r#"{"approvals":"auto"}"#).expect("write");
@@ -821,8 +821,8 @@ mod tests {
                 false,
                 crate::agent::SessionMode::Chat
             ),
-            grokhub_agent::Gate {
-                mode: grokhub_agent::PermMode::Always,
+            nyx_agent::Gate {
+                mode: nyx_agent::PermMode::Always,
                 readonly_session: false,
                 attended: true,
                 desktop: false,

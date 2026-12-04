@@ -1,13 +1,13 @@
 //! Game watcher switch (`app.json` `gameWatch`), same key and default as the
 //! cabin. On: write one Game State Integration cfg into each supported game's
-//! folder (`grokhub_core::game_watch_gsi`). Off: remove those files. Opt-in,
+//! folder (`nyx_core::game_watch_gsi`). Off: remove those files. Opt-in,
 //! off by default. The shell does not run the loopback listener here; the
 //! companion screens and a later listener follow the same flag.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
-use grokhub_core::game_watch_gsi::{self as gsi, GsiGame, GsiToken};
+use nyx_core::game_watch_gsi::{self as gsi, GsiGame, GsiToken};
 use serde::Serialize;
 use serde_json::json;
 
@@ -32,7 +32,7 @@ pub struct GameWatch {
 pub const TITLE: &str = "Game watcher (Counter-Strike 2, Dota 2)";
 
 pub fn help() -> &'static str {
-    grokhub_core::brand::filled(
+    nyx_core::brand::filled(
         "Follows your match as you play, through Game State Integration, the feed Valve built and supports for this. Turning it on writes one small file into the game's own config folder that tells the game to send its state to {product}, here on this computer only, while the game runs. Turning it off removes that file. Nothing reads the game's memory or touches the game.",
     )
 }
@@ -95,7 +95,7 @@ fn removed_note(removed: Option<&[(GsiGame, Result<bool, String>)]>) -> String {
 
 /// Whether `gameWatch` is on in `app.json` (default false).
 pub fn is_on(config_dir: &Path) -> bool {
-    grokhub_core::app_json::bool_or(config_dir, KEY, false)
+    nyx_core::app_json::bool_or(config_dir, KEY, false)
 }
 
 fn view(config_dir: &Path, note: String) -> GameWatch {
@@ -118,18 +118,18 @@ pub fn set(
     port: u16,
 ) -> Result<GameWatch, String> {
     let _files = files();
-    grokhub_core::app_json::patch(config_dir, &[(KEY, json!(on))])?;
+    nyx_core::app_json::patch(config_dir, &[(KEY, json!(on))])?;
     let note = if on {
         let token = GsiToken::load_or_create(config_dir)?;
         let found = steam_root
             .map(|p| p.to_path_buf())
-            .or_else(grokhub_core::steam::detect_root)
+            .or_else(nyx_core::steam::detect_root)
             .map(|root| gsi::install_cfgs(&root, &token, port));
         setup_note(found.as_deref())
     } else {
         let removed = steam_root
             .map(|p| p.to_path_buf())
-            .or_else(grokhub_core::steam::detect_root)
+            .or_else(nyx_core::steam::detect_root)
             .map(|root| gsi::remove_cfgs(&root));
         removed_note(removed.as_deref())
     };

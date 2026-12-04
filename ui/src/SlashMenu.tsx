@@ -21,8 +21,15 @@ export function isShellLine(draft: string, remote = false): boolean {
  * last answer, kept on screen while the next one is on its way; `fresh` is
  * true only when `rows` answers this exact draft, so a key press never acts
  * on an earlier keystroke's list. Stale answers are dropped. */
-export function useSlashHits(draft: string): { rows: SlashHit[]; fresh: boolean } {
-  const [hits, setHits] = useState<{ for: string; rows: SlashHit[] }>({ for: "", rows: [] });
+export function useSlashHits(
+  draft: string,
+  codeSession = false,
+): { rows: SlashHit[]; fresh: boolean } {
+  const [hits, setHits] = useState<{ for: string; code: boolean; rows: SlashHit[] }>({
+    for: "",
+    code: codeSession,
+    rows: [],
+  });
   const asked = useRef(0);
   const bare = /^\s*\/\S*$/.test(draft);
   useEffect(() => {
@@ -30,16 +37,19 @@ export function useSlashHits(draft: string): { rows: SlashHit[]; fresh: boolean 
     // Not a bare `/word`: the hook returns no rows, and the counter bump
     // drops any answer still on its way.
     if (!bare) return;
-    slashHits(draft).then(
+    const req = codeSession ? slashHits(draft, { codeSession: true }) : slashHits(draft);
+    req.then(
       (rows) => {
-        if (n === asked.current) setHits({ for: draft, rows });
+        if (n === asked.current) setHits({ for: draft, code: codeSession, rows });
       },
       () => {
-        if (n === asked.current) setHits({ for: draft, rows: [] });
+        if (n === asked.current) setHits({ for: draft, code: codeSession, rows: [] });
       },
     );
-  }, [draft, bare]);
-  return bare ? { rows: hits.rows, fresh: hits.for === draft } : { rows: [], fresh: false };
+  }, [draft, bare, codeSession]);
+  return bare
+    ? { rows: hits.rows, fresh: hits.for === draft && hits.code === codeSession }
+    : { rows: [], fresh: false };
 }
 
 /** The list above the composer. The composer keeps focus; Up and Down move

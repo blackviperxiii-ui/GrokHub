@@ -1,7 +1,9 @@
 import { Fragment, useEffect, useRef, useState } from "react";
 import type { DragEvent, PointerEvent, ReactNode } from "react";
 import type { DockLayout, DockPane } from "./api";
-import { VIEW_LABELS, type View } from "./Palette";
+import { DOCKABLE, VIEW_LABELS, isDockable, type View } from "./features/views/viewRegistry";
+
+export { DOCKABLE, isDockable };
 
 /**
  * Settings → Behavior → Dockable panels: the cabin's dock as a web-native
@@ -11,19 +13,12 @@ import { VIEW_LABELS, type View } from "./Palette";
  * shell.json (src-tauri/src/settings.rs); this module owns its rules.
  */
 
-/** The pages the dock holds: the cabin's main pages, in cabin order. */
-export const DOCKABLE: View[] = ["chat", "automations", "skills", "workboard", "pulse"];
-
-export function isDockable(page: View): boolean {
-  return DOCKABLE.includes(page);
-}
-
 /** The layout before anything is saved: one pane holding Chat. */
 export function emptyLayout(): DockLayout {
   return { panes: [{ tabs: ["chat"], active: 0, share: 1000, id: "pane-1" }], focused: 0 };
 }
 
-function sameLayout(a: DockLayout, b: DockLayout): boolean {
+export function sameLayout(a: DockLayout, b: DockLayout): boolean {
   return (
     a.focused === b.focused &&
     a.panes.length === b.panes.length &&

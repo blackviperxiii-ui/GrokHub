@@ -4,10 +4,10 @@
 //! pulse, and the shell defers while that beat is fresh.
 //!
 //! A due job with a condition or event-stream wait
-//! ([`grokhub_core::automation_wait`]) is evaluated before a claim; a
+//! ([`nyx_core::automation_wait`]) is evaluated before a claim; a
 //! non-match polls again soon with no model call. A due job gated by a check
 //! command runs that command first; only a passing check is claimed and fired,
-//! and the model gets what it printed ([`grokhub_core::automation_check`]).
+//! and the model gets what it printed ([`nyx_core::automation_check`]).
 //! Under "only when it changes" an unchanged output waits with no model call,
 //! and a "without AI" job's run is the output alone. Other due jobs are
 //! claimed first (last run, count and next run saved), then run unattended
@@ -19,14 +19,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use grokhub_agent::check_decide::Decision;
-use grokhub_agent::ModelClient;
-use grokhub_core::automation_check::{check_step, CheckStep};
-use grokhub_core::automation_wait::{wait_prompt, wait_step, WaitStep};
-use grokhub_core::scheduler_lease::{
+use nyx_agent::check_decide::Decision;
+use nyx_agent::ModelClient;
+use nyx_core::automation_check::{check_step, CheckStep};
+use nyx_core::automation_wait::{wait_prompt, wait_step, WaitStep};
+use nyx_core::scheduler_lease::{
     headless_may_fire, read_lease, shell_may_fire, write_lease, LeaseOwner, SchedulerLease,
 };
-use grokhub_core::{Automation, LocalClock};
+use nyx_core::{Automation, LocalClock};
 use serde::Serialize;
 
 use crate::automations::{self, Clock, RunResult};
@@ -39,7 +39,7 @@ pub const SCRIPT_ONLY: &str = "script_only";
 /// for action.
 pub const DECIDED_NO: &str = "decided_no";
 /// The stop reason when preflight blocked the job before a claim or model call.
-pub const PREFLIGHT: &str = grokhub_core::PREFLIGHT_STOP;
+pub const PREFLIGHT: &str = nyx_core::PREFLIGHT_STOP;
 /// How often the scheduler looks for due jobs.
 const TICK: Duration = Duration::from_secs(30);
 
@@ -64,7 +64,7 @@ pub fn note_ui_clock(clock: Clock, now_ms: u64) {
 /// Hour and minute alone leave a day open (22:00 local at 08:00 UTC is
 /// UTC-10 or UTC+14), so the weekday picks the offset, in 15-minute steps.
 fn offset_of(clock: Clock, now_ms: u64) -> i32 {
-    let guess = grokhub_core::pulse_writer::utc_offset_min(clock.hour, clock.minute, now_ms);
+    let guess = nyx_core::pulse_writer::utc_offset_min(clock.hour, clock.minute, now_ms);
     [guess, guess - 1440, guess + 1440]
         .into_iter()
         .filter(|o| (-720..=840).contains(o))
@@ -95,7 +95,7 @@ pub fn tick(
     run: &mut dyn FnMut(&Automation, &str) -> RunResult,
 ) -> Result<Vec<Fired>, String> {
     tick_with_check(config_dir, clock, pid, run, &mut |cmd| {
-        grokhub_core::run_night_check_command(cmd)
+        nyx_core::run_night_check_command(cmd)
     })
 }
 
@@ -183,7 +183,7 @@ pub fn tick_as(
         };
         // Due an hour early because the clock went back since its next
         // run was set: it fires when its slot comes.
-        if grokhub_core::automation::due_before_its_slot(&pending, now) {
+        if nyx_core::automation::due_before_its_slot(&pending, now) {
             seen.insert(pending.id);
             continue;
         }
@@ -201,7 +201,7 @@ pub fn tick_as(
             }
             WaitStep::None => {}
         }
-        if let Some(cmd) = grokhub_core::night_check_command(&pending.check_command) {
+        if let Some(cmd) = nyx_core::night_check_command(&pending.check_command) {
             let next = check_step(&pending.gate, &check(cmd));
             if next.waits() {
                 automations::settle_skip(config_dir, &pending.id, now)?;
@@ -224,7 +224,7 @@ pub fn tick_as(
                     text: String::new(),
                     error: why,
                     stop: PREFLIGHT.into(),
-                    delivery: grokhub_core::Delivery::NoDestination,
+                    delivery: nyx_core::Delivery::NoDestination,
                 },
             });
             continue;
@@ -254,7 +254,7 @@ pub fn tick_as(
                     text: output.clone(),
                     error: String::new(),
                     stop: SCRIPT_ONLY.into(),
-                    delivery: grokhub_core::Delivery::NoDestination,
+                    delivery: nyx_core::Delivery::NoDestination,
                 },
                 Some(CheckStep::Ask { shown, .. }) => {
                     let decision = if job.gate.on_change {
@@ -267,7 +267,7 @@ pub fn tick_as(
                             text: format!("Checked, nothing to do: {}", d.why),
                             error: String::new(),
                             stop: DECIDED_NO.into(),
-                            delivery: grokhub_core::Delivery::NoDestination,
+                            delivery: nyx_core::Delivery::NoDestination,
                         },
                         d => {
                             let picked = d.map(|d| d.items.join("\n")).unwrap_or_default();
@@ -276,7 +276,7 @@ pub fn tick_as(
                             } else {
                                 picked.as_str()
                             };
-                            let mut instructions = grokhub_core::automation_check::check_prompt(
+                            let mut instructions = nyx_core::automation_check::check_prompt(
                                 &job.instructions,
                                 &job.check_command,
                                 shown,
@@ -380,7 +380,7 @@ fn tick_live(
     offset: i32,
     route: &dyn Fn() -> Result<Route, String>,
 ) -> Result<Vec<Fired>, String> {
-    let clock = || local_clock(grokhub_core::now_ms(), offset);
+    let clock = || local_clock(nyx_core::now_ms(), offset);
     let mut run = |job: &Automation, asked: &str| match route() {
         Ok((client, model, workspace, gate)) => {
             automations::execute_asking(config_dir, job, asked, client, &model, workspace, gate)
@@ -389,16 +389,16 @@ fn tick_live(
             text: String::new(),
             error,
             stop: "error".into(),
-            delivery: grokhub_core::Delivery::NoDestination,
+            delivery: nyx_core::Delivery::NoDestination,
         },
     };
     // The decision step uses the same route as the run, with no tools.
     let mut decide = |job: &Automation, shown: &str| {
         let (client, model, _, _) = route().ok()?;
-        let _config = grokhub_agent::perm::ConfigGuard::set(config_dir);
-        grokhub_agent::check_decide::decide(
+        let _config = nyx_agent::perm::ConfigGuard::set(config_dir);
+        nyx_agent::check_decide::decide(
             client.as_ref(),
-            &grokhub_agent::CancelToken::new(),
+            &nyx_agent::CancelToken::new(),
             &model,
             &format!("shell-auto-{}-decide", job.id),
             &job.instructions,
@@ -415,7 +415,7 @@ fn tick_live(
         &clock,
         std::process::id(),
         &mut run,
-        &mut |cmd| grokhub_core::run_night_check_command(cmd),
+        &mut |cmd| nyx_core::run_night_check_command(cmd),
         &mut decide,
         &mut preflight,
     )?;
@@ -446,10 +446,10 @@ fn live_preflight_block(
             None => ready.push(row.name.clone()),
         }
     }
-    let home = grokhub_core::user_home()
+    let home = nyx_core::user_home()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let ctx = grokhub_core::PreflightCtx {
+    let ctx = nyx_core::PreflightCtx {
         route_ready,
         route_error: &route_error,
         ready_connectors: &ready,
@@ -458,13 +458,13 @@ fn live_preflight_block(
         path_env: None,
         home: &home,
     };
-    grokhub_core::preflight(job, script_only, &ctx).map(|b| b.line())
+    nyx_core::preflight(job, script_only, &ctx).map(|b| b.line())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use grokhub_agent::{
+    use nyx_agent::{
         CancelToken, ClientError, FunctionCall, InputItem, ResponsesRequest, StreamEvent,
         TurnOutput,
     };
@@ -479,7 +479,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "grokhub-shell-sched-{name}-{}-{}",
             std::process::id(),
-            grokhub_core::now_ms()
+            nyx_core::now_ms()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("temp dir");
@@ -495,7 +495,7 @@ mod tests {
             text: text.into(),
             error: String::new(),
             stop: "end_turn".into(),
-            delivery: grokhub_core::Delivery::Landed,
+            delivery: nyx_core::Delivery::Landed,
         }
     }
 
@@ -575,7 +575,7 @@ mod tests {
         assert_eq!(seen.borrow().len(), 1);
         let row = &automations::load(&dir).expect("reload")[0];
         assert_eq!(row.run_count, 1);
-        assert_eq!(row.health.outcome, grokhub_core::AutoOutcome::Ok);
+        assert_eq!(row.health.outcome, nyx_core::AutoOutcome::Ok);
         assert_eq!(
             read_lease(&dir),
             Some(SchedulerLease {
@@ -757,12 +757,12 @@ mod tests {
         assert_eq!(row.run_count, 0);
         assert_eq!(
             row.next_run,
-            Some(nine + grokhub_core::WAIT_POLL_MS),
+            Some(nine + nyx_core::WAIT_POLL_MS),
             "wait polls again soon"
         );
 
         std::fs::write(&marker, b"1").expect("marker");
-        let later = nine + grokhub_core::WAIT_POLL_MS;
+        let later = nine + nyx_core::WAIT_POLL_MS;
         let fired = tick(&dir, &at(later), PID, &mut |_, asked| {
             runs += 1;
             assert!(asked.contains("Saved condition"), "{asked}");
@@ -773,9 +773,9 @@ mod tests {
         assert_eq!(fired.len(), 1);
         let row = &automations::load(&dir).expect("reload")[0];
         assert_eq!(row.run_count, 1);
-        assert_eq!(row.lifecycle.run, grokhub_core::LifePhase::Ok);
-        assert_eq!(row.lifecycle.delivery, grokhub_core::LifePhase::Ok);
-        assert_eq!(row.lifecycle.completion, grokhub_core::LifePhase::Ok);
+        assert_eq!(row.lifecycle.run, nyx_core::LifePhase::Ok);
+        assert_eq!(row.lifecycle.delivery, nyx_core::LifePhase::Ok);
+        assert_eq!(row.lifecycle.completion, nyx_core::LifePhase::Ok);
     }
 
     #[test]
@@ -798,8 +798,8 @@ mod tests {
         assert_eq!(fired, Vec::new());
         assert_eq!(runs, 0);
 
-        grokhub_core::append_stream_event(&dir, "disk", "e1", "disk alert now").expect("event");
-        let later = nine + grokhub_core::WAIT_POLL_MS;
+        nyx_core::append_stream_event(&dir, "disk", "e1", "disk alert now").expect("event");
+        let later = nine + nyx_core::WAIT_POLL_MS;
         let fired = tick(&dir, &at(later), PID, &mut |_, asked| {
             runs += 1;
             assert!(asked.contains("disk alert now"));
@@ -813,7 +813,7 @@ mod tests {
         assert_eq!(row.run_count, 1);
 
         // Same event must not fire again.
-        let again = later + grokhub_core::WAIT_POLL_MS;
+        let again = later + nyx_core::WAIT_POLL_MS;
         // Make it due again via the on-disk row (cursor already e1).
         let mut list = automations::load(&dir).expect("load");
         list[0].next_run = Some(again);
@@ -838,13 +838,13 @@ mod tests {
             text: String::new(),
             error: "Add an xAI API key in Settings first.".into(),
             stop: "error".into(),
-            delivery: grokhub_core::Delivery::NoDestination,
+            delivery: nyx_core::Delivery::NoDestination,
         })
         .expect("tick");
         assert_eq!(fired.len(), 1);
         let row = &automations::load(&dir).expect("reload")[0];
         assert_eq!(
-            grokhub_core::automation_health_line(row).as_deref(),
+            nyx_core::automation_health_line(row).as_deref(),
             Some("Last run failed — Add an xAI API key in Settings first.")
         );
         assert_eq!(row.run_count, 1);
@@ -988,7 +988,7 @@ mod tests {
             text: String::new(),
             error: "busy".into(),
             stop: "error".into(),
-            delivery: grokhub_core::Delivery::NoDestination,
+            delivery: nyx_core::Delivery::NoDestination,
         };
         tick_with_check(&dir, &at(nine), PID, &mut run, &mut |_| {
             receipt("/dev/sda1 91%")
@@ -1024,16 +1024,16 @@ mod tests {
                     text: "backed up 3 files".into(),
                     error: String::new(),
                     stop: SCRIPT_ONLY.into(),
-                    delivery: grokhub_core::Delivery::NoDestination,
+                    delivery: nyx_core::Delivery::NoDestination,
                 },
             }]
         );
         let row = &automations::load(&dir).expect("reload")[0];
         assert_eq!(row.run_count, 1);
-        assert_eq!(row.health.outcome, grokhub_core::AutoOutcome::Ok);
+        assert_eq!(row.health.outcome, nyx_core::AutoOutcome::Ok);
         assert_eq!(row.gate.last_output, "backed up 3 files");
-        assert_eq!(row.lifecycle.delivery, grokhub_core::LifePhase::None);
-        assert_eq!(row.lifecycle.completion, grokhub_core::LifePhase::Ok);
+        assert_eq!(row.lifecycle.delivery, nyx_core::LifePhase::None);
+        assert_eq!(row.lifecycle.completion, nyx_core::LifePhase::Ok);
     }
 
     #[test]
@@ -1087,7 +1087,7 @@ mod tests {
                 text: "Checked, nothing to do: Every disk has room.".into(),
                 error: String::new(),
                 stop: DECIDED_NO.into(),
-                delivery: grokhub_core::Delivery::NoDestination,
+                delivery: nyx_core::Delivery::NoDestination,
             }
         );
         assert_eq!(
@@ -1107,7 +1107,7 @@ mod tests {
         // A judged no still moves the diff base, so the same lines aren't judged again.
         let row = &automations::load(&dir).expect("reload")[0];
         assert_eq!(row.gate.last_output, "/dev/sda1 91%\n/dev/sdb1 13%");
-        assert_eq!(row.health.outcome, grokhub_core::AutoOutcome::Ok);
+        assert_eq!(row.health.outcome, nyx_core::AutoOutcome::Ok);
     }
 
     #[test]
@@ -1175,7 +1175,7 @@ mod tests {
     #[test]
     fn a_saved_job_runs_as_saved_with_its_checks_or_its_waits_lines() {
         use automations::RunOrigin;
-        let on = crate::unattended::RunGate::scheduled(grokhub_agent::PermMode::Always, true, None);
+        let on = crate::unattended::RunGate::scheduled(nyx_agent::PermMode::Always, true, None);
         let clock = local_clock(FRI_8AM, 0);
         let words = "every day at 9am Tell me if a disk is nearly full.";
         // What each run was asked, and whether its model was given the
@@ -1190,7 +1190,7 @@ mod tests {
                 // The run's prompt ends with what it was asked.
                 let tail = format!("{asked:?}");
                 assert!(input.contains(&tail[1..]), "{input}");
-                let desktop = input.contains(grokhub_core::cabin_rules::DESKTOP_CABIN_LINE);
+                let desktop = input.contains(nyx_core::cabin_rules::DESKTOP_CABIN_LINE);
                 seen.push((asked.to_string(), desktop));
                 ran
             };
@@ -1330,7 +1330,7 @@ mod tests {
         let row = &automations::load(&dir).expect("reload")[0];
         assert_eq!(row.run_count, 0);
         assert!(
-            grokhub_core::automation_health_line(row)
+            nyx_core::automation_health_line(row)
                 .unwrap()
                 .contains("Preflight"),
             "{:?}",

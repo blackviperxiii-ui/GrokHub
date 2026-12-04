@@ -9,7 +9,7 @@ import {
   type LiveView,
 } from "./api";
 import { useModalFocus } from "./ui";
-import "./Workboard.css";
+import "./features/workboard/Workboard.css";
 
 export const START_FIX = "Start fix";
 export const STOP_FIX = "Stop fix";
@@ -163,7 +163,7 @@ export function LiveWindow({
             </button>
           )}
           {view.primary && view.primary === UNDO_FIX && (
-            <button type="button" className="wb-primary-btn" disabled={busy} onClick={() => void run(() => pulseLiveUndo())}>
+            <button type="button" className="quiet" disabled={busy} onClick={() => void run(() => pulseLiveUndo())}>
               {UNDO_FIX}
             </button>
           )}
@@ -172,7 +172,7 @@ export function LiveWindow({
               {primaryLabel}
             </button>
           )}
-          {(view.phase === "done" || view.phase === "stopped") && !view.primary && (
+          {(view.phase === "done" || view.phase === "stopped") && (
             <button type="button" className="wb-primary-btn" onClick={() => void dismiss()}>
               Done
             </button>

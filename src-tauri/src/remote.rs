@@ -52,7 +52,7 @@ pub const IDLE: Duration = Duration::from_secs(30 * 60);
 pub fn refused() -> String {
     format!(
         "The web app can't do that. Use {} on your computer.",
-        grokhub_core::brand::product_name()
+        nyx_core::brand::product_name()
     )
 }
 pub const NOT_YOURS: &str = "That chat isn't open in this browser.";
@@ -106,7 +106,6 @@ pub const WEB_COMMANDS: &[&str] = &[
     "run_slash",
     "forget_memory_row",
     "approve_memory_row",
-    "reject_memory_row",
     "set_memory_writes",
     "pause_memory_row",
     "add_personal_fact",
@@ -369,7 +368,7 @@ struct Pairing {
 impl Pairing {
     fn new(now: Instant) -> Self {
         Self {
-            code: grokhub_core::new_token(),
+            code: nyx_core::new_token(),
             used: now,
             browsers: Default::default(),
         }
@@ -719,7 +718,7 @@ fn accept_loop(server: &Server, job: &Job) {
                 503,
                 &json!({
                     "ok": false,
-                    "error": format!("{} is busy. Try again.", grokhub_core::brand::product_name())
+                    "error": format!("{} is busy. Try again.", nyx_core::brand::product_name())
                 }),
             );
             continue;
@@ -785,7 +784,7 @@ fn handle(mut req: Request, job: &Job, slot: Slot) {
         let mut live = live(&job.pairing, &job.streams, &job.chats, now);
         let paired = live.admit(auth.as_deref(), now);
         if paired {
-            live.browsers.saw(&agent, grokhub_core::now_ms());
+            live.browsers.saw(&agent, nyx_core::now_ms());
         }
         paired
     };
@@ -1300,7 +1299,6 @@ mod tests {
             "edit_memory_row",
             "forget_memory_row",
             "approve_memory_row",
-            "reject_memory_row",
             "set_memory_writes",
             "pause_memory_row",
             "add_personal_fact",
@@ -1403,6 +1401,7 @@ mod tests {
             // The GitHub token is sent with these.
             "get_github",
             "save_github_token",
+            "connect_github_token",
             "run_github",
             // Local model suggestions read this PC's hardware and models.
             "get_local_model_news",
@@ -1495,8 +1494,7 @@ mod tests {
             "game_wow_addon",
             "game_gw2",
             "game_gw2_refresh",
-            "game_gw2_start_key",
-            "game_gw2_answer_key",
+            "game_gw2_save_key",
             "game_gw2_remove_key",
             "game_eso",
             "game_eso_addon",
@@ -1506,8 +1504,7 @@ mod tests {
             "game_osrs_refresh",
             "game_destiny",
             "game_destiny_refresh",
-            "game_destiny_start_key",
-            "game_destiny_answer_key",
+            "game_destiny_save_key",
             "game_destiny_save_name",
             "game_destiny_remove",
             "game_poe",
@@ -1573,7 +1570,6 @@ mod tests {
             "stop_openrouter_sign_in",
             "openrouter_sign_in_status",
             "allow_ai_provider",
-            "answer_ai_models_card",
             "remove_ai_provider",
             "save_ai_spend",
             "bench_ai_model",
@@ -1600,7 +1596,7 @@ mod tests {
             .expect("the handler list in lib.rs");
         let code: Vec<&str> = handlers
             .split(',')
-            .map(str::trim)
+            .map(|name| name.trim().rsplit("::").next().unwrap_or(""))
             .filter(|name| name.starts_with("code_") || name.ends_with("_code_ship"))
             .collect();
         // The list was really read: the commands that run things are in it.
@@ -1632,7 +1628,7 @@ mod tests {
     /// its own handler list, so a new one is refused the day it is added.
     #[test]
     fn only_the_reviewed_commands_are_on_the_web_list() {
-        const REVIEWED: [&str; 108] = [
+        const REVIEWED: [&str; 107] = [
             "add_automation",
             "add_memory",
             "add_personal_fact",
@@ -1704,7 +1700,6 @@ mod tests {
             "pulse_why",
             "quick_chips",
             "reflect_memory",
-            "reject_memory_row",
             "remove_attachment",
             "remove_automation",
             "reply_pick",
@@ -1763,7 +1758,7 @@ mod tests {
         for name in [
             "episode_answer",
             "pc_tidy_trash",
-            "command_box_approve",
+            "command_box_check",
             "diagnostics_save",
             "start_share",
             "delete_all_chats",
@@ -1839,7 +1834,6 @@ mod tests {
             "open_files_folder",
             "change_files_folder",
             "get_storage",
-            "storage_change",
             "storage_reset",
             "storage_bring_over",
             "storage_open",
@@ -2353,7 +2347,7 @@ mod tests {
         );
         assert!(access.devices().browsers.is_empty());
 
-        let before = grokhub_core::now_ms();
+        let before = nyx_core::now_ms();
         assert_eq!(
             call_as(port, "get_settings", &code, FIREFOX_ANDROID, "").0,
             200
@@ -2367,7 +2361,7 @@ mod tests {
         );
         let window = r#"{"conversationId":"window-1","text":"hi"}"#;
         call_as(port, "send_chat", &code, FIREFOX_ANDROID, window);
-        let after = grokhub_core::now_ms();
+        let after = nyx_core::now_ms();
 
         let devices = access.devices();
         assert!(devices.on);
@@ -2441,7 +2435,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "grokhub-devices-{}-{}",
             std::process::id(),
-            grokhub_core::now_ms()
+            nyx_core::now_ms()
         ));
         let access = WebAccess::default();
         let view = access
@@ -2542,10 +2536,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "grokhub-web-companion-{}-{}",
             std::process::id(),
-            grokhub_core::now_ms()
+            nyx_core::now_ms()
         ));
         std::fs::create_dir_all(&dir).expect("mkdir");
-        let node = grokhub_hub::node_host::NodeHost::start(
+        let node = nyx_hub::node_host::NodeHost::start(
             &dir.join("companions.json"),
             IpAddr::V4(Ipv4Addr::LOCALHOST),
             0,

@@ -14,7 +14,27 @@ import {
   type LibraryRow,
   type LibraryStatus,
   type LibraryView,
+  type LocalBucket,
 } from "./api";
+
+function bucketLabel(bucket: LocalBucket): string {
+  switch (bucket) {
+    case "fast":
+      return "Fast";
+    case "ok":
+      return "OK";
+    case "slow":
+      return "Slow";
+    case "tooSlow":
+      return "Too slow";
+    case "wontFit":
+      return "Won't fit";
+    default: {
+      const _exhaustive: never = bucket;
+      return _exhaustive;
+    }
+  }
+}
 
 /** A model to show, from a Pulse card's Open in Settings. A new `n` shows
  * it again. */
@@ -42,6 +62,7 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
   const [hfFiles, setHfFiles] = useState<HfGgufFile[]>([]);
   const [hfNote, setHfNote] = useState<string | null>(null);
   const [hfBusy, setHfBusy] = useState(false);
+  const [showAll, setShowAll] = useState(false);
 
   // Applied once the rows are in, so the right tab can be picked.
   if (view && focus && focus.n !== shown?.n) {
@@ -84,14 +105,33 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
     }
   };
 
+  const reload = () => {
+    setError(null);
+    void getModelLibrary().then(show, (err: unknown) => setError(String(err)));
+  };
+
   useEffect(() => {
     let stop: (() => void) | undefined;
     let dropped = false;
-    getModelLibrary().then(show, (err: unknown) => setError(String(err)));
+    getModelLibrary().then(
+      (next) => {
+        if (!dropped) show(next);
+      },
+      (err: unknown) => {
+        if (!dropped) setError(String(err));
+      },
+    );
     void onModelLibraryEvent((next) => {
       setStatus(next);
       // The worker stopped: rows changed on disk, so read them again.
-      if (!next.running) getModelLibrary().then(show, () => undefined);
+      if (!next.running) {
+        getModelLibrary().then(
+          (fresh) => {
+            if (!dropped) show(fresh);
+          },
+          () => undefined,
+        );
+      }
     }).then((un) => {
       if (dropped) un();
       else stop = un;
@@ -107,10 +147,25 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
       <div className="local-library" aria-label="Download models">
         <h3>Download models</h3>
         <p className="note">{error ?? "Checking which models fit this PC…"}</p>
+        {error && (
+          <div className="card-buttons">
+            <button type="button" className="quiet" onClick={reload}>
+              Try again
+            </button>
+          </div>
+        )}
       </div>
     );
   }
   const open = view.tabs.find((t) => t.label === tab) ?? view.tabs[0];
+  const isTooSlowHidden = (row: LibraryRow) =>
+    row.bucket === "tooSlow" &&
+    row.state !== "downloading" &&
+    row.state !== "inUse" &&
+    row.state !== "downloaded" &&
+    !(shown?.found === true && shown.id === row.id);
+  const hiddenTooSlowCount = open.rows.filter(isTooSlowHidden).length;
+  const visibleRows = showAll ? open.rows : open.rows.filter((row) => !isTooSlowHidden(row));
 
   const action = (row: LibraryRow) => {
     switch (row.state) {
@@ -284,7 +339,7 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
         ))}
       </div>
       <ul aria-label={`${open.label} models`}>
-        {open.rows.map((row) => {
+        {visibleRows.map((row) => {
           const failed = status.errors[row.id];
           const focused = shown?.found === true && shown.id === row.id;
           return (
@@ -298,6 +353,9 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
             >
               <p>
                 <span className="local-library-job">{row.useCase}</span>
+                {row.bucket && (
+                  <span className={`badge local-bucket-${row.bucket}`}>{bucketLabel(row.bucket)}</span>
+                )}
                 {row.line}
               </p>
               <p className="note">{row.about}</p>
@@ -312,6 +370,13 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
           );
         })}
       </ul>
+      {hiddenTooSlowCount > 0 && (
+        <div className="local-library-show-all">
+          <button type="button" className="quiet" onClick={() => setShowAll((v) => !v)}>
+            {showAll ? "Hide too-slow models" : "Show all models"}
+          </button>
+        </div>
+      )}
       {open.empty && <p className="note">{open.empty}</p>}
       {status.job ? (
         <div className="local-library-queue">
@@ -341,6 +406,17 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
             )
           )}
         </div>
+      )}
+      {(view.notices?.length ?? 0) > 0 && (
+        <section className="local-library-notices" aria-label="Recent model changes">
+          <ul>
+            {view.notices?.map((line) => (
+              <li key={line} className="note">
+                {line}
+              </li>
+            ))}
+          </ul>
+        </section>
       )}
       {view.retired.length > 0 && (
         <section className="local-library-retired" aria-label="Older downloads">

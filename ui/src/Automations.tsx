@@ -23,7 +23,7 @@ import { PageShell } from "./LayoutPrimitives";
 import { Routines } from "./Routines";
 import { Toggle } from "./Toggle";
 import { ConfirmRow, PageHead } from "./ui";
-import "./Automations.css";
+import "./features/automations/Automations.css";
 
 export function resultLine(result: RunResult): string {
   if (result.error) return result.error;
@@ -32,7 +32,7 @@ export function resultLine(result: RunResult): string {
 
 /** Row copy for a script-first check: command plus onChange / noAgent gate. */
 export function checkLine(row: AutomationRow): string | null {
-  const cmd = row.checkCommand.trim();
+  const cmd = (row.checkCommand ?? "").trim();
   if (!cmd) return null;
   const bits = [`checks \`${cmd}\` first`];
   if (row.gate.onChange) bits.push("only when it changes");
@@ -42,13 +42,13 @@ export function checkLine(row: AutomationRow): string | null {
 
 /** Row copy for a condition or event-stream wait. */
 export function waitLine(row: AutomationRow): string | null {
-  const w = row.wait.trim();
+  const w = (row.wait ?? "").trim();
   return w || null;
 }
 
 /** Row copy for delivery / run / completion. */
 export function lifecycleLine(row: AutomationRow): string | null {
-  const line = row.lifecycle.trim();
+  const line = (row.lifecycle ?? "").trim();
   return line || null;
 }
 
@@ -94,6 +94,15 @@ export function Automations({
   const [slotValues, setSlotValues] = useState<Record<string, string>>({});
   const [keepRunning, setKeepRunning] = useState<boolean | null>(null);
   const [keepBusy, setKeepBusy] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+
+  function reloadAutomations() {
+    setNote(null);
+    listAutomations().then(
+      (got) => setRows(got),
+      (err) => setNote(String(err)),
+    );
+  }
 
   useEffect(() => {
     if (!active) return;
@@ -203,13 +212,16 @@ export function Automations({
   async function add(event: FormEvent) {
     event.preventDefault();
     const text = draft.trim();
-    if (!text) return;
+    if (!text || submitting) return;
+    setSubmitting(true);
     try {
       setRows(await addAutomation(text));
       setDraft("");
       setNote(null);
     } catch (err) {
       setNote(String(err));
+    } finally {
+      setSubmitting(false);
     }
   }
 
@@ -284,8 +296,8 @@ export function Automations({
   return (
     <PageShell className="automations" aria-label="Automations">
       <PageHead title="Automations">
-        {PRODUCT_NAME} runs these on schedule while it is open or in the tray. A run follows your
-        Approvals setting, and anything that would need your OK is skipped.
+        {PRODUCT_NAME} runs these on schedule while it is open or in the tray. A run never waits for
+        your OK: risky steps run on their rails or are refused with the reason.
       </PageHead>
       <div className="auto-composer">
         <form className="add" onSubmit={add}>
@@ -295,8 +307,8 @@ export function Automations({
             value={draft}
             onChange={(e) => setDraft(e.target.value)}
           />
-          <button type="submit" className="cta" disabled={!draft.trim()}>
-            Add
+          <button type="submit" className="cta" disabled={submitting || !draft.trim()}>
+            {submitting ? "Adding…" : "Add"}
           </button>
         </form>
       </div>
@@ -334,6 +346,11 @@ export function Automations({
               <div className="auto-skel auto-skel--short" aria-hidden="true" />
             </div>
           </div>
+        )}
+        {rows === null && note && (
+          <button type="button" className="quiet" onClick={reloadAutomations}>
+            Try again
+          </button>
         )}
         {rows?.length === 0 && <p className="empty">{AUTOMATIONS_EMPTY}</p>}
         <ul className="rows">

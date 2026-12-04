@@ -19,9 +19,9 @@
 use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
-use grokhub_agent::perm::ConfigGuard;
-use grokhub_agent::{UserKind, UserLine};
-use grokhub_core::static_embed::{cosine, StaticModel};
+use nyx_agent::perm::ConfigGuard;
+use nyx_agent::{UserKind, UserLine};
+use nyx_core::static_embed::{cosine, StaticModel};
 use serde::{Deserialize, Serialize};
 
 use crate::history::{self, Line, Role};
@@ -147,7 +147,7 @@ impl Part {
 }
 
 /// Each line's part. `users` holds one entry per user line, in order
-/// ([`grokhub_agent::user_lines`]); a user line past its end is an ask.
+/// ([`nyx_agent::user_lines`]); a user line past its end is an ask.
 fn parts(lines: &[Line], users: &[UserLine]) -> Vec<Part> {
     let mut users = users.iter();
     lines
@@ -364,7 +364,7 @@ fn word_vector(text: &str) -> Option<Vec<f32>> {
             continue;
         }
         for part in raw.split('\'') {
-            if part.chars().count() < 3 || grokhub_core::is_title_stopword(part) {
+            if part.chars().count() < 3 || nyx_core::is_title_stopword(part) {
                 continue;
             }
             v[bucket(stem(part))] += 1.0;
@@ -474,9 +474,9 @@ fn group_of(lines: &[Line], parts: &[Part], turns: &[Turn]) -> Group {
         .first()
         .map(|(_, text)| first_line_of(text))
         .unwrap_or_else(|| first_line_of(&lines[turns[0].lead].text));
-    let words = grokhub_core::topics_from_turns(&asks).join(" ");
-    let title = grokhub_core::short_auto_title(&words)
-        .or_else(|| (!first_ask.is_empty()).then(|| clip(&first_ask, grokhub_core::AUTO_TITLE_MAX)))
+    let words = nyx_core::topics_from_turns(&asks).join(" ");
+    let title = nyx_core::short_auto_title(&words)
+        .or_else(|| (!first_ask.is_empty()).then(|| clip(&first_ask, nyx_core::AUTO_TITLE_MAX)))
         .map(|t| capitalized(&t))
         .unwrap_or_else(|| UNTITLED.to_string());
     let times: Vec<u64> = turns.iter().filter_map(|t| t.at).collect();
@@ -575,7 +575,7 @@ fn write_cache(config_dir: &Path, id: &str, kind: Kind, turns: Vec<CachedTurn>) 
 fn keep_cache(config_dir: &Path, id: &str, kind: Kind, turns: Vec<CachedTurn>) {
     write_cache(config_dir, id, kind, turns);
     let _config = ConfigGuard::set(config_dir);
-    if !grokhub_agent::session_file(id).is_ok_and(|file| file.exists()) {
+    if !nyx_agent::session_file(id).is_ok_and(|file| file.exists()) {
         forget(config_dir, id);
     }
 }
@@ -589,13 +589,13 @@ pub fn forget(config_dir: &Path, id: &str) {
 pub fn zoom_with(config_dir: &Path, id: &str, model: Option<&StaticModel>) -> Result<Zoom, String> {
     let info = history::saved(config_dir, id)?;
     let lines = history::lines(&info);
-    let users = grokhub_agent::user_lines(&info);
+    let users = nyx_agent::user_lines(&info);
     let kind = if model.is_some() {
         Kind::Model
     } else {
         Kind::Words
     };
-    let scratch = grokhub_agent::scratch::is_scratch(&info.id);
+    let scratch = nyx_agent::scratch::is_scratch(&info.id);
     let reuse = if scratch {
         Vec::new()
     } else {
@@ -614,7 +614,7 @@ pub fn zoom_with(config_dir: &Path, id: &str, model: Option<&StaticModel>) -> Re
         id: info.id.clone(),
         lines: lines.len(),
         groups,
-        compacted: grokhub_agent::compacted_messages(&info),
+        compacted: nyx_agent::compacted_messages(&info),
         created: info.created,
         updated: history::updated_ms(&info.id, info.created),
     })
@@ -625,7 +625,7 @@ pub fn zoom_with(config_dir: &Path, id: &str, model: Option<&StaticModel>) -> Re
 pub fn zoom(config_dir: &Path, id: &str) -> Result<Zoom, String> {
     let model = {
         let _config = ConfigGuard::set(config_dir);
-        grokhub_agent::text_embedder()
+        nyx_agent::text_embedder()
     };
     zoom_with(config_dir, id, model.as_deref())
 }

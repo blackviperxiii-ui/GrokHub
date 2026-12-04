@@ -1,12 +1,12 @@
 //! Home tiles the shell draws from the shared tile model
-//! (`grokhub_core::home::TileView`). Every catalog module that has no
+//! (`nyx_core::home::TileView`). Every catalog module that has no
 //! dedicated tile in `home.rs` gets one here, from data this computer
 //! already has: drives, the game guard, the egress log, the internet log,
 //! the Steam library, the workboard, the journal and playbooks. A module
 //! whose data isn't read yet says what it will show in one sentence and
 //! offers one button that helps today.
 //!
-//! The words are core's (`grokhub_core::home::text`), so the desktop app
+//! The words are core's (`nyx_core::home::text`), so the desktop app
 //! and the shell say the same thing about the same facts. Reads here never
 //! touch a game: the guard looks at process names only.
 
@@ -15,20 +15,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use grokhub_core::home::text::{self as tt, NetLink, SendFacts};
-use grokhub_core::home::tiles;
-use grokhub_core::home::{
+use nyx_core::home::text::{self as tt, NetLink, SendFacts};
+use nyx_core::home::tiles;
+use nyx_core::home::{
     TileAction, TileRow, TileState, TileText, TileView, Tone, FREE_STORAGE_ASK, HOME_CHIPS,
     TUNE_UP_ASK,
 };
-use grokhub_core::local_profile::Gpu;
+use nyx_core::local_profile::Gpu;
 
 use crate::home::{Sources, Viewer};
 use crate::{journal, library, local_ai, playbooks, pulse, workboard};
 
 /// Shown on a phone for a tile that reads the PC itself.
 fn brand() -> &'static str {
-    grokhub_core::brand::product_name()
+    nyx_core::brand::product_name()
 }
 
 pub fn on_pc() -> String {
@@ -51,7 +51,7 @@ pub fn view(module: &str, src: &Sources<'_>) -> Option<TileView> {
     };
     let v = match module {
         "pc_loadout" => pc_tile(src.config_dir),
-        "speeds" => speeds_view(&grokhub_core::net_log::load(src.config_dir), now),
+        "speeds" => speeds_view(&nyx_core::net_log::load(src.config_dir), now),
         "frame_rate" => frame_rate(),
         "storage" => pc_only(&|| match DRIVES_SNAP.get() {
             Some((drives, at_ms)) => with_updated(storage_view(&drives), at_ms),
@@ -64,17 +64,17 @@ pub fn view(module: &str, src: &Sources<'_>) -> Option<TileView> {
         "game_mode" => pc_only(&|| {
             game_mode_view(
                 guard(),
-                grokhub_agent::route::local::switched_on()
-                    && grokhub_agent::route::local_gov::paused(),
+                nyx_agent::route::local::switched_on()
+                    && nyx_agent::route::local_gov::paused(),
             )
         }),
         "connection" => connection_view(src.config_dir, now),
         "usage" => usage_view(src.config_dir, now),
         "local_ai" => local_ai_view(
             &local_ai::load(src.config_dir),
-            grokhub_agent::route::local::installed(),
+            nyx_agent::route::local::installed(),
             crate::local_use::is_on(src.config_dir),
-            grokhub_agent::route::local::available(),
+            nyx_agent::route::local::available(),
         ),
         "now_playing" => library_or(src, |games| {
             tiles::now_playing_view(&played(games), now, None)
@@ -152,13 +152,13 @@ impl Sources<'_> {
 /// What the game guard sees. Phones run no games beside the app and don't
 /// build the desktop crate, so they see none.
 #[cfg(desktop)]
-fn guard() -> grokhub_core::game_guard::GameGuard {
-    grokhub_desktop::game_guard::peek()
+fn guard() -> nyx_core::game_guard::GameGuard {
+    nyx_desktop::game_guard::peek()
 }
 
 #[cfg(mobile)]
-fn guard() -> grokhub_core::game_guard::GameGuard {
-    grokhub_core::game_guard::GameGuard::default()
+fn guard() -> nyx_core::game_guard::GameGuard {
+    nyx_core::game_guard::GameGuard::default()
 }
 
 #[derive(Clone)]
@@ -205,7 +205,7 @@ impl<T: Clone + Send + Sync + 'static> ProbeSlot<T> {
     }
 
     fn swap(&self, value: T) {
-        let now_ms = grokhub_core::now_ms();
+        let now_ms = nyx_core::now_ms();
         if let Ok(mut guard) = self.data.lock() {
             *guard = Some(Timed {
                 at: Instant::now(),
@@ -274,16 +274,16 @@ impl<T: Clone + Send + Sync + 'static> ProbeSlot<T> {
 #[derive(Clone, Default)]
 struct ClipsSnapshot {
     steam: bool,
-    clips: Vec<grokhub_core::clips::Clip>,
+    clips: Vec<nyx_core::clips::Clip>,
 }
 
 static MACHINE_SNAP: ProbeSlot<local_ai::Machine> = ProbeSlot::new("machine", MACHINE_EVERY);
 static TEMPS_SNAP: ProbeSlot<(Option<i32>, Option<i32>)> =
     ProbeSlot::new("temps", Duration::from_secs(30));
 static STARTUP_SNAP: ProbeSlot<Option<Vec<String>>> = ProbeSlot::new("startup", MACHINE_EVERY);
-static DRIVES_SNAP: ProbeSlot<Vec<grokhub_core::disk::DiskUse>> =
+static DRIVES_SNAP: ProbeSlot<Vec<nyx_core::disk::DiskUse>> =
     ProbeSlot::new("drives", Duration::from_secs(60));
-static AUDIO_SNAP: ProbeSlot<grokhub_core::audio_check::AudioFacts> =
+static AUDIO_SNAP: ProbeSlot<nyx_core::audio_check::AudioFacts> =
     ProbeSlot::new("audio", Duration::from_secs(60));
 static RUNNING_NAMES_SNAP: ProbeSlot<Vec<String>> =
     ProbeSlot::new("running_names", Duration::from_secs(30));
@@ -314,40 +314,40 @@ fn warm_due_probes(config_dir: &Path) {
     MACHINE_SNAP.refresh_if_due_async(move || local_ai::read_machine(&dir));
     TEMPS_SNAP.refresh_if_due_async(|| {
         (
-            grokhub_agent::device::cpu_temp_c(),
-            grokhub_agent::device::gpu_temp_c(),
+            nyx_agent::device::cpu_temp_c(),
+            nyx_agent::device::gpu_temp_c(),
         )
     });
     STARTUP_SNAP.refresh_if_due_async(|| {
-        let home = grokhub_core::paths::user_home().unwrap_or_default();
-        grokhub_agent::device::startup_apps(&home)
+        let home = nyx_core::paths::user_home().unwrap_or_default();
+        nyx_agent::device::startup_apps(&home)
     });
     DRIVES_SNAP.refresh_if_due_async(probe_drives);
     AUDIO_SNAP.refresh_if_due_async(|| {
-        grokhub_core::audio_check::read_facts_within(Duration::from_secs(60))
+        nyx_core::audio_check::read_facts_within(Duration::from_secs(60))
     });
     RUNNING_NAMES_SNAP.refresh_if_due_async(probe_running_names);
     STEAM_LIBRARY_SNAP
-        .refresh_if_due_async(|| library::page(grokhub_core::steam::detect_root().as_deref()));
+        .refresh_if_due_async(|| library::page(nyx_core::steam::detect_root().as_deref()));
     STEAM_FRIENDS_SNAP.refresh_if_due_async(|| {
-        grokhub_core::steam::detect_root()
+        nyx_core::steam::detect_root()
             .as_deref()
-            .and_then(grokhub_core::steam::friend_count)
+            .and_then(nyx_core::steam::friend_count)
     });
     CLIPS_SNAP.refresh_if_due_async(|| {
-        let root = grokhub_core::steam::detect_root();
+        let root = nyx_core::steam::detect_root();
         let steam = root.is_some();
-        let roots = grokhub_core::clips::roots(root.as_deref());
+        let roots = nyx_core::clips::roots(root.as_deref());
         ClipsSnapshot {
             steam,
-            clips: grokhub_core::clips::recent(&roots, ROWS),
+            clips: nyx_core::clips::recent(&roots, ROWS),
         }
     });
 }
 
 #[cfg(desktop)]
 fn probe_running_names() -> Vec<String> {
-    grokhub_desktop::game_guard::running_names()
+    nyx_desktop::game_guard::running_names()
 }
 
 #[cfg(mobile)]
@@ -371,8 +371,10 @@ pub(crate) fn empty_machine_for_test() -> local_ai::Machine {
         unified: false,
         ram_mb: None,
         free_disk_mb: None,
-        simd: grokhub_core::local_picker::CpuSimd::Avx2,
+        simd: nyx_core::local_picker::CpuSimd::Avx2,
         llama_build: None,
+        disk_kind: nyx_core::local_profile::DiskKind::Unknown,
+        ram_speed_mhz: None,
     }
 }
 
@@ -406,7 +408,7 @@ pub(crate) fn reset_snapshots_for_test() {
 fn stream_facts_snapshot(config_dir: &Path) -> Option<(tiles::StreamFacts, u64)> {
     let (audio, audio_ms) = AUDIO_SNAP.get()?;
     let (names, names_ms) = RUNNING_NAMES_SNAP.get()?;
-    let log = grokhub_core::net_log::load(config_dir);
+    let log = nyx_core::net_log::load(config_dir);
     Some((
         tiles::StreamFacts {
             app: tiles::stream_app(&names),
@@ -419,7 +421,7 @@ fn stream_facts_snapshot(config_dir: &Path) -> Option<(tiles::StreamFacts, u64)>
 
 #[cfg(mobile)]
 fn stream_facts_snapshot(_config_dir: &Path) -> Option<(tiles::StreamFacts, u64)> {
-    Some((tiles::StreamFacts::default(), grokhub_core::now_ms()))
+    Some((tiles::StreamFacts::default(), nyx_core::now_ms()))
 }
 
 static SESSION: Mutex<tiles::SessionClock> = Mutex::new(tiles::SessionClock {
@@ -439,16 +441,16 @@ fn session(game: Option<u32>, now: u64) -> tiles::SessionClock {
 
 /// The newest clips and captures on this PC, newest first. Names and times
 /// only; no file is opened.
-fn recent_clips() -> Vec<grokhub_core::clips::Clip> {
+fn recent_clips() -> Vec<nyx_core::clips::Clip> {
     if let Some((snap, _)) = CLIPS_SNAP.get() {
         return snap.clips;
     }
-    let roots = grokhub_core::clips::roots(grokhub_core::steam::detect_root().as_deref());
-    grokhub_core::clips::recent(&roots, ROWS)
+    let roots = nyx_core::clips::roots(nyx_core::steam::detect_root().as_deref());
+    nyx_core::clips::recent(&roots, ROWS)
 }
 
 /// `(name, next run)` for each automation that is on and scheduled.
-fn tonight_due(list: &[grokhub_core::automation::Automation]) -> Vec<(String, u64)> {
+fn tonight_due(list: &[nyx_core::automation::Automation]) -> Vec<(String, u64)> {
     list.iter()
         .filter(|a| a.enabled)
         .filter_map(|a| a.next_run.map(|t| (a.name.clone(), t)))
@@ -486,8 +488,8 @@ fn played(games: &[library::Game]) -> Vec<tiles::PlayedGame> {
 /// it once).
 fn feed(module: &str, config_dir: &Path, now: u64) -> TileView {
     let on = match module {
-        "achievements" => grokhub_core::steam_achievements::load(config_dir).on,
-        "deals" => grokhub_core::steam_wishlist::load(config_dir).on,
+        "achievements" => nyx_core::steam_achievements::load(config_dir).on,
+        "deals" => nyx_core::steam_wishlist::load(config_dir).on,
         _ => {
             let _ = crate::game_companion::migrate_legacy(config_dir);
             crate::game_companion::is_on(config_dir)
@@ -546,7 +548,7 @@ pub fn cached(module: &str, web: bool, now: u64) -> Option<TileView> {
     if !scans_disk(module) {
         return None;
     }
-    let secs = grokhub_core::home::refresh_secs(module)?;
+    let secs = nyx_core::home::refresh_secs(module)?;
     let kept = KEPT.lock().ok()?;
     kept.iter()
         .find(|((m, w), _)| m == module && *w == web)
@@ -564,7 +566,7 @@ pub fn keep(module: &str, web: bool, view: &TileView) {
     if !scans_disk(module)
         || matches!(
             view.state,
-            grokhub_core::home::TileState::Error | grokhub_core::home::TileState::Warming
+            nyx_core::home::TileState::Error | nyx_core::home::TileState::Warming
         )
     {
         return;
@@ -592,8 +594,8 @@ fn library_or(src: &Sources<'_>, build: impl Fn(&[library::Game]) -> TileView) -
     with_updated(build(&page.games), at_ms)
 }
 
-fn probe_drives() -> Vec<grokhub_core::disk::DiskUse> {
-    use grokhub_agent::indexers::{paths::PlatformDirs, system_state};
+fn probe_drives() -> Vec<nyx_core::disk::DiskUse> {
+    use nyx_agent::indexers::{paths::PlatformDirs, system_state};
     system_state::local_drives(&system_state::OsProbe, &PlatformDirs::from_env())
 }
 
@@ -660,7 +662,7 @@ pub fn pc_view(m: &local_ai::Machine, extras: &PcExtras) -> TileView {
         (None, None) => "Hardware not read yet".to_string(),
     };
     let mut rows = Vec::new();
-    use grokhub_core::pc_health::{CPU_HOT_C, GPU_HOT_C};
+    use nyx_core::pc_health::{CPU_HOT_C, GPU_HOT_C};
     if let Some(c) = extras.gpu_c {
         rows.push(temp_row("GPU temp", c, GPU_HOT_C));
     }
@@ -684,7 +686,7 @@ pub fn pc_view(m: &local_ai::Machine, extras: &PcExtras) -> TileView {
     if let Some(apps) = &extras.startup {
         rows.push(TileRow::new(
             "Startup apps",
-            grokhub_core::startup_apps::summary(apps),
+            nyx_core::startup_apps::summary(apps),
             Tone::Normal,
         ));
     }
@@ -700,8 +702,8 @@ pub fn pc_view(m: &local_ai::Machine, extras: &PcExtras) -> TileView {
 /// until the launch read lands. Never runs the slow full read.
 #[cfg(desktop)]
 pub fn pc_details() -> Option<Vec<TileRow>> {
-    use grokhub_agent::device;
-    let mut p = grokhub_agent::route::local_autoconfig::profile()?;
+    use nyx_agent::device;
+    let mut p = nyx_agent::route::local_autoconfig::profile()?;
     if let Some(free) = device::free_ram_now() {
         p.free_ram_mb = Some(free);
     }
@@ -715,7 +717,7 @@ pub fn pc_details() -> Option<Vec<TileRow>> {
     Some(tt::pc_sheet_rows(&p))
 }
 
-pub fn speeds_view(log: &grokhub_core::net_log::NetLog, now: u64) -> TileView {
+pub fn speeds_view(log: &nyx_core::net_log::NetLog, now: u64) -> TileView {
     if !log.on {
         return TileView::off(
             "net_log",
@@ -740,7 +742,7 @@ pub fn speeds_view(log: &grokhub_core::net_log::NetLog, now: u64) -> TileView {
     let text = match log.speed.last() {
         Some(s) => TileText::new(
             format!("{:.0} Mbps", s.mbps),
-            format!("Down · {}", grokhub_core::pulse::ago_label(s.at_ms, now)),
+            format!("Down · {}", nyx_core::pulse::ago_label(s.at_ms, now)),
             Tone::Normal,
         )
         .detail(drops_line),
@@ -754,7 +756,7 @@ pub fn speeds_view(log: &grokhub_core::net_log::NetLog, now: u64) -> TileView {
     // Connect time to public DNS, measured by the probe once a minute.
     let mut rows: Vec<TileRow> = Vec::new();
     if let Some(ms) = log.ping(now) {
-        let slow = ms > grokhub_core::net_log::SLOW_MS;
+        let slow = ms > nyx_core::net_log::SLOW_MS;
         let tone = if slow { Tone::Warn } else { Tone::Normal };
         rows.push(TileRow::new("Ping", format!("{ms} ms"), tone));
         if let Some(j) = log.jitter() {
@@ -763,7 +765,7 @@ pub fn speeds_view(log: &grokhub_core::net_log::NetLog, now: u64) -> TileView {
     }
     rows.extend(log.speed.iter().rev().take(ROWS).map(|s| {
         TileRow::new(
-            grokhub_core::pulse::ago_label(s.at_ms, now),
+            nyx_core::pulse::ago_label(s.at_ms, now),
             format!("{:.0} Mbps", s.mbps),
             Tone::Normal,
         )
@@ -813,7 +815,7 @@ fn frame_rate() -> TileView {
         return frame_rate_view(None, false, None, false);
     }
     let (read, presenter) = crate::home_fps::read();
-    let installed = grokhub_agent::indexers::display_fps::setup::installed();
+    let installed = nyx_agent::indexers::display_fps::setup::installed();
     frame_rate_view(Some(read), windows, presenter.as_deref(), installed)
 }
 
@@ -822,7 +824,7 @@ fn frame_rate() -> TileView {
     TileView::unsupported(&on_pc())
 }
 
-pub fn storage_view(drives: &[grokhub_core::disk::DiskUse]) -> TileView {
+pub fn storage_view(drives: &[nyx_core::disk::DiskUse]) -> TileView {
     if drives.iter().all(|d| d.total == 0) {
         return TileView::error("Couldn't read this PC's drives");
     }
@@ -836,7 +838,7 @@ pub fn storage_view(drives: &[grokhub_core::disk::DiskUse]) -> TileView {
 /// the tile itself). Tap and button open the page.
 pub fn updates_view(
     version: &str,
-    last: Option<&grokhub_core::home::updates::Sources>,
+    last: Option<&nyx_core::home::updates::Sources>,
 ) -> TileView {
     let open = TileAction::nav("updates");
     let text = match last {
@@ -847,7 +849,7 @@ pub fn updates_view(
         ),
         Some(s) => {
             let os = match &s.system {
-                Some(f @ grokhub_core::home::updates::Found::Items { .. }) => {
+                Some(f @ nyx_core::home::updates::Found::Items { .. }) => {
                     tt::OsUpdates::Pending(f.count())
                 }
                 _ => tt::OsUpdates::NoChecker,
@@ -858,7 +860,7 @@ pub fn updates_view(
             };
             let mut text =
                 tt::updates_text(s.loadout_newer.is_some(), &facts, s.gpu_driver.as_deref());
-            let big = grokhub_core::home::updates::waiting_line(s);
+            let big = nyx_core::home::updates::waiting_line(s);
             if text.big == "Up to date" && big != text.big {
                 text.caption = "App, Windows or driver updates are waiting".into();
             }
@@ -885,7 +887,7 @@ pub fn gpu_driver(config_dir: &Path) -> Option<String> {
         .filter(|d| !d.trim().is_empty())
 }
 
-pub fn game_mode_view(guard: grokhub_core::game_guard::GameGuard, local_paused: bool) -> TileView {
+pub fn game_mode_view(guard: nyx_core::game_guard::GameGuard, local_paused: bool) -> TileView {
     let on = guard.gaming || guard.anticheat.is_some();
     TileView::ready(tt::game_mode_text(guard, None, local_paused))
         .tag(if on { "ON" } else { "OFF" })
@@ -894,7 +896,7 @@ pub fn game_mode_view(guard: grokhub_core::game_guard::GameGuard, local_paused: 
 }
 
 fn connection_view(config_dir: &Path, now: u64) -> TileView {
-    let read = grokhub_agent::harness::read_egress_report(config_dir);
+    let read = nyx_agent::harness::read_egress_report(config_dir);
     let (sends, top) = match read.locked {
         Some(_) => (None, None),
         None => {
@@ -906,11 +908,11 @@ fn connection_view(config_dir: &Path, now: u64) -> TileView {
     let facts = SendFacts {
         sends_24h: sends,
         top_dest: top,
-        local_ready: grokhub_agent::route::local::available(),
+        local_ready: nyx_agent::route::local::available(),
     };
     connection_from(
-        grokhub_agent::route::connectivity::state().link(),
-        grokhub_agent::route::local::switched_on(),
+        nyx_agent::route::connectivity::state().link(),
+        nyx_agent::route::local::switched_on(),
         &facts,
     )
 }
@@ -922,20 +924,20 @@ pub fn connection_from(net: NetLink, local_on: bool, facts: &SendFacts) -> TileV
 }
 
 fn usage_view(config_dir: &Path, now: u64) -> TileView {
-    use grokhub_agent::route::budget;
-    let (reg, _) = grokhub_agent::route::live::snapshot(config_dir);
+    use nyx_agent::route::budget;
+    let (reg, _) = nyx_agent::route::live::snapshot(config_dir);
     let week = budget::load_week(config_dir, &reg, now);
     let records = budget::read_records(config_dir);
-    let cache = grokhub_agent::cache_watch::share_since(
+    let cache = nyx_agent::cache_watch::share_since(
         &records,
-        now.saturating_sub(grokhub_agent::cache_watch::WINDOW_MS),
+        now.saturating_sub(nyx_agent::cache_watch::WINDOW_MS),
     )
     .map(|s| s.pct);
-    let share = grokhub_agent::route::frontier_usage::week_from_disk(config_dir, now).detail();
+    let share = nyx_agent::route::frontier_usage::week_from_disk(config_dir, now).detail();
     usage_from(
         week.spent_usd,
         cache,
-        grokhub_agent::cache_watch::FLOOR_PCT,
+        nyx_agent::cache_watch::FLOOR_PCT,
         share,
     )
 }

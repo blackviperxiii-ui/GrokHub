@@ -10,9 +10,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use grokhub_agent::perm::ConfigGuard;
-use grokhub_agent::{InputItem, SessionInfo};
-use grokhub_core::{ProjectKind, ProjectNode};
+use nyx_agent::perm::ConfigGuard;
+use nyx_agent::{InputItem, SessionInfo};
+use nyx_core::{ProjectKind, ProjectNode};
 use serde::Serialize;
 
 /// The shell's conversation ids (`newConversationId` in ui/src/Chat.tsx).
@@ -68,9 +68,9 @@ pub struct Line {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reply_to: Option<grokhub_core::chat_meta::ReplyRef>,
+    pub reply_to: Option<nyx_core::chat_meta::ReplyRef>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub reactions: Vec<grokhub_core::chat_meta::ReactionEntry>,
+    pub reactions: Vec<nyx_core::chat_meta::ReactionEntry>,
 }
 
 /// A saved chat as the Chat page shows it.
@@ -98,7 +98,7 @@ fn shell_id(id: &str) -> Result<&str, String> {
 /// Never before the start: the file system's coarse clock can stamp a file
 /// written in the same millisecond a few ms behind `now_ms`.
 pub(crate) fn updated_ms(id: &str, created: u64) -> u64 {
-    grokhub_agent::session_file(id)
+    nyx_agent::session_file(id)
         .ok()
         .and_then(|path| std::fs::metadata(path).ok())
         .and_then(|meta| meta.modified().ok())
@@ -138,7 +138,7 @@ pub fn toggle_pin(config_dir: &Path, id: &str) -> Result<bool, String> {
     crate::chat_tabs::refuse_main(config_dir, id)?;
     {
         let _config = ConfigGuard::set(config_dir);
-        grokhub_agent::load_session(id)?;
+        nyx_agent::load_session(id)?;
     }
     let _pin_guard = PINS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut ids = pinned_ids(config_dir);
@@ -161,7 +161,7 @@ pub fn toggle_pin(config_dir: &Path, id: &str) -> Result<bool, String> {
 /// The shell's sessions in full, newest activity first. Call under a
 /// `ConfigGuard`. A list of rows takes [`list`], which reads no turns.
 fn shell_sessions() -> Vec<(ChatRow, SessionInfo)> {
-    let found = grokhub_agent::list_sessions()
+    let found = nyx_agent::list_sessions()
         .into_iter()
         .filter(|info| info.id.starts_with(PREFIX))
         .map(|info| (row(&info.id, &info.title, info.created), info))
@@ -177,7 +177,7 @@ fn shell_sessions() -> Vec<(ChatRow, SessionInfo)> {
 /// share a project cwd stays a Hangout thread — it must not appear as a
 /// Code session.
 fn marked<T>(mut found: Vec<(ChatRow, T)>, cwd: impl Fn(&T) -> &str) -> Vec<(ChatRow, T)> {
-    let config_dir = grokhub_agent::perm::config_dir();
+    let config_dir = nyx_agent::perm::config_dir();
     let pins = pinned_ids(&config_dir);
     let main = crate::chat_tabs::main_id(&config_dir);
     let nodes = crate::projects::load(&config_dir).unwrap_or_default();
@@ -204,7 +204,7 @@ fn marked<T>(mut found: Vec<(ChatRow, T)>, cwd: impl Fn(&T) -> &str) -> Vec<(Cha
 /// strip, History and Home ask for these every time they open.
 pub fn list(config_dir: &Path) -> Vec<ChatRow> {
     let _config = ConfigGuard::set(config_dir);
-    let found = grokhub_agent::list_session_heads()
+    let found = nyx_agent::list_session_heads()
         .into_iter()
         .filter(|head| head.id.starts_with(PREFIX))
         .map(|head| (row(&head.id, &head.title, head.created), head))
@@ -233,7 +233,7 @@ pub fn search(config_dir: &Path, query: &str) -> Vec<ChatRow> {
         .filter(|(row, info)| {
             needle.is_empty()
                 || row.title.to_lowercase().contains(&needle)
-                || grokhub_agent::transcript_pairs(info)
+                || nyx_agent::transcript_pairs(info)
                     .iter()
                     .any(|(_, text)| text.to_lowercase().contains(&needle))
         })
@@ -268,7 +268,7 @@ pub fn lines(info: &SessionInfo) -> Vec<Line> {
             None
         }
     };
-    for (role, text) in grokhub_agent::shown_pairs(info) {
+    for (role, text) in nyx_agent::shown_pairs(info) {
         if role == "thought" {
             out.push(Line {
                 role: Role::Thought,
@@ -303,13 +303,13 @@ pub fn lines(info: &SessionInfo) -> Vec<Line> {
                 id: next_id(),
                 role: Role::Assistant,
                 // The reply's chips block was never shown.
-                text: grokhub_core::objectives::without_markers(
-                    &grokhub_core::split_chip_trailer(&text).0,
+                text: nyx_core::objectives::without_markers(
+                    &nyx_core::split_chip_trailer(&text).0,
                 ),
                 ..Line::default()
             }),
             (None, false) => {
-                let (reply_to, clean) = grokhub_core::chat_meta::parse_reply_context(&text);
+                let (reply_to, clean) = nyx_core::chat_meta::parse_reply_context(&text);
                 out.push(Line {
                     id: next_id(),
                     role: Role::User,
@@ -327,23 +327,23 @@ pub fn lines(info: &SessionInfo) -> Vec<Line> {
 pub fn saved(config_dir: &Path, id: &str) -> Result<SessionInfo, String> {
     let id = shell_id(id)?;
     let _config = ConfigGuard::set(config_dir);
-    grokhub_agent::load_session(id)
+    nyx_agent::load_session(id)
 }
 
 /// The chat's newest `limit` lines (at least one), oldest first.
 pub fn load(config_dir: &Path, id: &str, limit: usize) -> Result<Transcript, String> {
     let info = saved(config_dir, id)?;
-    let mut reactions = grokhub_agent::active_reactions(&info);
-    let mut links = grokhub_agent::reply_links(&info);
+    let mut reactions = nyx_agent::active_reactions(&info);
+    let mut links = nyx_agent::reply_links(&info);
     let mut all = lines(&info);
     for line in &mut all {
         if line.role == Role::Assistant {
             line.unverified =
-                grokhub_agent::grounding::unverified_for(config_dir, &info.id, &line.text);
+                nyx_agent::grounding::unverified_for(config_dir, &info.id, &line.text);
         }
         if let Some(ref msg_id) = line.id {
             if let Some(mut list) = reactions.remove(msg_id) {
-                list.retain(|e| e.emoji != grokhub_core::chat_meta::REPLY_SIGNAL);
+                list.retain(|e| e.emoji != nyx_core::chat_meta::REPLY_SIGNAL);
                 line.reactions = list;
             }
             if line.reply_to.is_none() {
@@ -373,28 +373,28 @@ pub fn toggle_reaction(
     id: &str,
     message_id: &str,
     emoji: &str,
-) -> Result<Vec<grokhub_core::chat_meta::ReactionEntry>, String> {
+) -> Result<Vec<nyx_core::chat_meta::ReactionEntry>, String> {
     let id = shell_id(id)?;
-    if emoji == grokhub_core::chat_meta::REPLY_SIGNAL {
+    if emoji == nyx_core::chat_meta::REPLY_SIGNAL {
         return Err(NOT_A_REACTION.into());
     }
     let _config = ConfigGuard::set(config_dir);
-    let info = grokhub_agent::load_session(id)?;
-    let already = grokhub_agent::active_reactions(&info)
+    let info = nyx_agent::load_session(id)?;
+    let already = nyx_agent::active_reactions(&info)
         .get(message_id)
         .is_some_and(|list| list.iter().any(|entry| entry.emoji == emoji));
-    let rating = grokhub_core::chat_meta::sentiment_of(emoji).1;
+    let rating = nyx_core::chat_meta::sentiment_of(emoji).1;
     let answer = answer_text(&info, message_id);
     let entry = signal_entry(&info, message_id, emoji, rating, answer.is_some());
-    let tags = answer.as_deref().map(grokhub_core::chat_meta::tone_features);
+    let tags = answer.as_deref().map(nyx_core::chat_meta::tone_features);
     let tone =
-        grokhub_agent::route::reactions::tone_signals(&info, &entry, already, tags.as_deref());
-    let updated = grokhub_agent::route::reactions::record(config_dir, &info, entry, already)?;
-    grokhub_core::learn::hub::note_all(tone);
-    let mut list = grokhub_agent::active_reactions(&updated)
+        nyx_agent::route::reactions::tone_signals(&info, &entry, already, tags.as_deref());
+    let updated = nyx_agent::route::reactions::record(config_dir, &info, entry, already)?;
+    nyx_core::learn::hub::note_all(tone);
+    let mut list = nyx_agent::active_reactions(&updated)
         .remove(message_id)
         .unwrap_or_default();
-    list.retain(|e| e.emoji != grokhub_core::chat_meta::REPLY_SIGNAL);
+    list.retain(|e| e.emoji != nyx_core::chat_meta::REPLY_SIGNAL);
     Ok(list)
 }
 
@@ -407,39 +407,39 @@ const NOT_A_REACTION: &str = "That isn't a reaction.";
 pub fn note_quoted_reply(
     config_dir: &Path,
     id: &str,
-    reply: &grokhub_core::chat_meta::ReplyRef,
+    reply: &nyx_core::chat_meta::ReplyRef,
     words: &str,
 ) {
     if reply.role != "assistant" {
         return;
     }
-    let Some((_, rating)) = grokhub_core::chat_meta::reply_sentiment(words) else {
+    let Some((_, rating)) = nyx_core::chat_meta::reply_sentiment(words) else {
         return;
     };
     let Ok(id) = shell_id(id) else {
         return;
     };
     let _config = ConfigGuard::set(config_dir);
-    let Ok(info) = grokhub_agent::load_session(id) else {
+    let Ok(info) = nyx_agent::load_session(id) else {
         return;
     };
     let answer = answer_text(&info, &reply.id);
     let entry = signal_entry(
         &info,
         &reply.id,
-        grokhub_core::chat_meta::REPLY_SIGNAL,
+        nyx_core::chat_meta::REPLY_SIGNAL,
         rating,
         answer.is_some(),
     );
-    let tags = answer.as_deref().map(grokhub_core::chat_meta::tone_features);
-    let tone = grokhub_agent::route::reactions::tone_signals(&info, &entry, false, tags.as_deref());
-    if grokhub_agent::route::reactions::record(config_dir, &info, entry, false).is_ok() {
-        grokhub_core::learn::hub::note_all(tone);
+    let tags = answer.as_deref().map(nyx_core::chat_meta::tone_features);
+    let tone = nyx_agent::route::reactions::tone_signals(&info, &entry, false, tags.as_deref());
+    if nyx_agent::route::reactions::record(config_dir, &info, entry, false).is_ok() {
+        nyx_core::learn::hub::note_all(tone);
     }
 }
 
 /// `message_id`'s text when it is an answer in chat `info`.
-fn answer_text(info: &grokhub_agent::SessionInfo, message_id: &str) -> Option<String> {
+fn answer_text(info: &nyx_agent::SessionInfo, message_id: &str) -> Option<String> {
     lines(info)
         .into_iter()
         .find(|l| l.id.as_deref() == Some(message_id) && l.role == Role::Assistant)
@@ -449,21 +449,21 @@ fn answer_text(info: &grokhub_agent::SessionInfo, message_id: &str) -> Option<St
 /// A signal on `message_id` now: the producing model, route, task type and
 /// arm when its turn saved them, else the chat's model for an answer.
 fn signal_entry(
-    info: &grokhub_agent::SessionInfo,
+    info: &nyx_agent::SessionInfo,
     message_id: &str,
     emoji: &str,
     rating: i8,
     is_answer: bool,
-) -> grokhub_core::chat_meta::ReactionEntry {
-    let origin = grokhub_agent::turn_routes(info).remove(message_id);
+) -> nyx_core::chat_meta::ReactionEntry {
+    let origin = nyx_agent::turn_routes(info).remove(message_id);
     let model = match &origin {
         Some(o) => Some(o.model.clone()),
         None => (is_answer && !info.model.is_empty()).then(|| info.model.clone()),
     };
-    grokhub_core::chat_meta::ReactionEntry {
+    nyx_core::chat_meta::ReactionEntry {
         message_id: message_id.to_string(),
         emoji: emoji.to_string(),
-        ts_ms: grokhub_core::now_ms(),
+        ts_ms: nyx_core::now_ms(),
         model,
         route: origin.as_ref().map(|o| o.route.clone()),
         rating: Some(rating),
@@ -481,8 +481,8 @@ pub fn rename(config_dir: &Path, id: &str, title: &str) -> Result<(), String> {
         return Err(NO_NAME.into());
     }
     let _config = ConfigGuard::set(config_dir);
-    grokhub_agent::load_session(id)?;
-    grokhub_agent::rename_session(id, title)
+    nyx_agent::load_session(id)?;
+    nyx_agent::rename_session(id, title)
 }
 
 /// Deletes the chat's file and its files; a turn still running is not
@@ -515,7 +515,7 @@ fn delete_chats(config_dir: &Path, ids: &[String]) -> Deleted {
     let mut failed = None;
     for id in ids {
         let deleted = shell_id(id).and_then(|id| {
-            grokhub_agent::delete_session(id)?;
+            nyx_agent::delete_session(id)?;
             Ok(id.to_string())
         });
         match deleted {
@@ -526,7 +526,7 @@ fn delete_chats(config_dir: &Path, ids: &[String]) -> Deleted {
             }
         }
     }
-    grokhub_agent::delete_forks_of(&gone);
+    nyx_agent::delete_forks_of(&gone);
     for id in &gone {
         crate::chat_zoom::forget(config_dir, id);
     }
@@ -556,13 +556,13 @@ pub fn forget(
     let id = shell_id(id)?;
     let _config = ConfigGuard::set(config_dir);
     let what = match (reply, text) {
-        (true, ask) => grokhub_agent::Forget::Reply {
+        (true, ask) => nyx_agent::Forget::Reply {
             ask: ask.map(|text| (text, later)),
         },
-        (false, Some(text)) => grokhub_agent::Forget::Ask { text, later },
+        (false, Some(text)) => nyx_agent::Forget::Ask { text, later },
         (false, None) => return Err(NO_MESSAGE.into()),
     };
-    Ok(grokhub_agent::forget_message(id, what)? == grokhub_agent::Forgotten::Removed)
+    Ok(nyx_agent::forget_message(id, what)? == nyx_agent::Forgotten::Removed)
 }
 
 /// Delete message… with no message named.
@@ -773,8 +773,8 @@ fn read_only_sources(
     let needle = query.trim().to_lowercase();
     let _config = ConfigGuard::set(config_dir);
     let cli = match cli_home {
-        Some(home) => grokhub_core::cli_history::discover_session_files_in(home),
-        None => grokhub_core::cli_history::discover_session_files(),
+        Some(home) => nyx_core::cli_history::discover_session_files_in(home),
+        None => nyx_core::cli_history::discover_session_files(),
     };
     let mut seen = std::collections::HashSet::new();
     let mut rows: Vec<(ReadOnlyRow, Source)> = Vec::new();
@@ -792,7 +792,7 @@ fn read_only_sources(
             Source::Cli(session.path),
         ));
     }
-    for info in grokhub_agent::list_sessions() {
+    for info in nyx_agent::list_sessions() {
         if info.id.starts_with(PREFIX)
             || !info.forked_from.is_empty()
             || !seen.insert(info.id.clone())
@@ -874,7 +874,7 @@ fn cli_text(home: &Path, path: &Path) -> Option<String> {
 fn cli_lines(home: &Path, path: &Path) -> Result<Vec<Line>, String> {
     let raw = cli_text(home, path).ok_or_else(|| CLI_UNREADABLE.to_string())?;
     if path.extension().and_then(|e| e.to_str()) == Some("md") {
-        return Ok(grokhub_core::cli_history::parse_session_markdown(&raw)
+        return Ok(nyx_core::cli_history::parse_session_markdown(&raw)
             .into_iter()
             .map(|(role, text)| Line {
                 role: if role.eq_ignore_ascii_case("user") {
@@ -936,7 +936,7 @@ pub fn view_read_only(
             let path = path.ok_or_else(|| NOT_READ_ONLY.to_string())?;
             let home = cli_home
                 .map(Path::to_path_buf)
-                .or_else(grokhub_core::cli_history::grok_home)
+                .or_else(nyx_core::cli_history::grok_home)
                 .ok_or_else(|| NOT_READ_ONLY.to_string())?;
             cli_lines(&home, &path)?
         }
@@ -973,7 +973,7 @@ pub fn step_search(config_dir: &Path, query: &str) -> Vec<StepRow> {
             .map(|(row, _)| (row.id, row.title))
             .collect()
     };
-    grokhub_agent::harness::search_spans(config_dir, query, &titles, &[])
+    nyx_agent::harness::search_spans(config_dir, query, &titles, &[])
         .hits
         .into_iter()
         .map(|h| StepRow {
@@ -988,7 +988,7 @@ pub fn step_search(config_dir: &Path, query: &str) -> Vec<StepRow> {
 mod tests {
     use super::*;
     use crate::agent::{Route, Session, SessionMode};
-    use grokhub_agent::{
+    use nyx_agent::{
         AuthKind, CancelToken, ClientError, ContentPart, DesktopOps, FunctionCall, ModelClient,
         PermMode, ResponsesRequest, StreamEvent, ToolOutput, TurnOutput,
     };
@@ -999,7 +999,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "grokhub-shell-history-{name}-{}-{}",
             std::process::id(),
-            grokhub_core::now_ms()
+            nyx_core::now_ms()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("temp dir");
@@ -1310,7 +1310,7 @@ mod tests {
                 InputItem::Message { role, content } if role == "system"
                     && content.iter().any(|part| matches!(
                         part,
-                        ContentPart::InputText(text) if text.contains(grokhub_core::CHIP_TRAILER_RULE)
+                        ContentPart::InputText(text) if text.contains(nyx_core::CHIP_TRAILER_RULE)
                     ))
             )),
             "no chips rule in the system prompt"
@@ -1494,7 +1494,7 @@ mod tests {
         {
             // A cabin chat in the same folder stays off this page.
             let _config = ConfigGuard::set(&config);
-            grokhub_agent::rename_session("native-cabin-1", "Cabin chat").expect("cabin file");
+            nyx_agent::rename_session("native-cabin-1", "Cabin chat").expect("cabin file");
         }
         assert_eq!(
             list(&config).into_iter().map(|r| r.id).collect::<Vec<_>>(),
@@ -1523,7 +1523,7 @@ mod tests {
         assert!(file.exists());
         let fork = {
             let _config = ConfigGuard::set(&config);
-            grokhub_agent::fork_session(id).expect("fork")
+            nyx_agent::fork_session(id).expect("fork")
         };
         let fork_file = config.join("sessions").join(format!("{}.jsonl", fork.id));
         assert!(fork_file.exists());
@@ -1550,6 +1550,7 @@ mod tests {
             conversation_id: Some(id),
             bound: "",
             owned: None,
+            code_session: false,
         }
     }
 
@@ -1662,6 +1663,7 @@ mod tests {
             conversation_id: Some(id),
             bound: "",
             owned: Some(&mine),
+            code_session: false,
         };
         assert!(run(Op::Context, &browser).is_ok());
         let sessions = applied_text(run(Op::Sessions, &browser).expect("sessions"));
@@ -1690,8 +1692,8 @@ mod tests {
         std::fs::write(&file, "before").expect("seed");
         {
             let _config = ConfigGuard::set(&config);
-            grokhub_agent::begin_step(id).expect("step");
-            grokhub_agent::before_write(&file);
+            nyx_agent::begin_step(id).expect("step");
+            nyx_agent::before_write(&file);
         }
         std::fs::write(&file, "after").expect("edit");
         let list_text = applied_text(run(Op::RewindList, &ctx(&config, id)).expect("list"));
@@ -1735,7 +1737,7 @@ mod tests {
             "pick a colour",
         );
         let html =
-            crate::export::export_into_as(&config, id, &out, 0, 0, grokhub_core::ChatExport::Html)
+            crate::export::export_into_as(&config, id, &out, 0, 0, nyx_core::ChatExport::Html)
                 .expect("html");
         assert_eq!(
             html.file_name().and_then(|n| n.to_str()),
@@ -1746,7 +1748,7 @@ mod tests {
             assert!(page.contains(part), "{part} missing from {page}");
         }
         let json =
-            crate::export::export_into_as(&config, id, &out, 0, 0, grokhub_core::ChatExport::Json)
+            crate::export::export_into_as(&config, id, &out, 0, 0, nyx_core::ChatExport::Json)
                 .expect("json");
         assert_eq!(
             json.file_name().and_then(|n| n.to_str()),
@@ -1961,8 +1963,8 @@ mod tests {
         toggle_pin(&config, "shell-batch-b").expect("pin");
         let fork = {
             let _config = ConfigGuard::set(&config);
-            grokhub_agent::rename_session("cabin-batch-keep", "Cabin chat").expect("cabin file");
-            grokhub_agent::fork_session("shell-batch-a").expect("fork")
+            nyx_agent::rename_session("cabin-batch-keep", "Cabin chat").expect("cabin file");
+            nyx_agent::fork_session("shell-batch-a").expect("fork")
         };
         let sessions = config.join("sessions");
         assert!(sessions.join(format!("{}.jsonl", fork.id)).exists());
@@ -2265,7 +2267,7 @@ mod tests {
 
     #[test]
     fn a_step_search_finds_a_fixture_tool_call_in_this_apps_chats_only() {
-        use grokhub_agent::harness::{append_span, AccessMode, Span};
+        use nyx_agent::harness::{append_span, AccessMode, Span};
         let (config, workspace) = (temp_dir("step-cfg"), temp_dir("step-ws"));
         turn(
             "shell-step-a",
@@ -2325,11 +2327,11 @@ mod tests {
         );
         {
             let _guard = ConfigGuard::set(&config);
-            grokhub_agent::append_turn_route(id, "m-1", "grok-4.20", "xai/medium", None, None)
+            nyx_agent::append_turn_route(id, "m-1", "grok-4.20", "xai/medium", None, None)
                 .expect("turn route");
         }
-        let quoted = grokhub_core::chat_meta::format_reply_context(
-            &grokhub_core::chat_meta::ReplyRef {
+        let quoted = nyx_core::chat_meta::format_reply_context(
+            &nyx_core::chat_meta::ReplyRef {
                 id: "m-1".into(),
                 role: "assistant".into(),
                 text: "First answer from agent.".into(),
@@ -2392,7 +2394,7 @@ mod tests {
         assert_eq!(shown.lines[2].text, "follow up question");
         assert_eq!(
             shown.lines[2].reply_to,
-            Some(grokhub_core::chat_meta::ReplyRef {
+            Some(nyx_core::chat_meta::ReplyRef {
                 id: "m-1".into(),
                 role: "assistant".into(),
                 text: "First answer from agent.".into(),
@@ -2408,7 +2410,7 @@ mod tests {
         turn(id, &config, &workspace, Model::new("second answer", false), "second ask");
         {
             let _guard = ConfigGuard::set(&config);
-            grokhub_agent::append_turn_route(id, "m-1", "grok-4.20", "xai/medium", None, None).expect("route");
+            nyx_agent::append_turn_route(id, "m-1", "grok-4.20", "xai/medium", None, None).expect("route");
         }
         toggle_reaction(&config, id, "m-1", "👍").expect("react first answer");
         toggle_reaction(&config, id, "m-3", "❤️").expect("react second answer");
@@ -2429,15 +2431,15 @@ mod tests {
         // Compaction clears pre-compaction reaction ids so they never attach onto kept turns.
         {
             let _guard = ConfigGuard::set(&config);
-            grokhub_agent::record_compaction(
+            nyx_agent::record_compaction(
                 id,
                 "",
                 "grok-4.20",
-                &[grokhub_agent::InputItem::Message {
+                &[nyx_agent::InputItem::Message {
                     role: "user".into(),
-                    content: vec![grokhub_agent::ContentPart::InputText("fresh".into())],
+                    content: vec![nyx_agent::ContentPart::InputText("fresh".into())],
                 }],
-                &grokhub_agent::Usage::default(),
+                &nyx_agent::Usage::default(),
                 "",
             )
             .expect("compaction");

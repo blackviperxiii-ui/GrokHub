@@ -326,4 +326,14 @@ describe("BoardWatchPanel", () => {
       });
     });
   });
+
+  it("offers Try again when initial watcher load fails and recovers on retry", async () => {
+    api.boardWatchView
+      .mockRejectedValueOnce("board watcher offline")
+      .mockResolvedValueOnce(view({ projectName: "My Repo" }));
+    render(<BoardWatchPanel />);
+    expect(await screen.findByRole("alert")).toHaveTextContent("board watcher offline");
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByText("My Repo")).toBeInTheDocument();
+  });
 });

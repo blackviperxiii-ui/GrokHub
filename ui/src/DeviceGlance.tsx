@@ -2,7 +2,7 @@
 // row says "Sharing" while this computer's hub is on, or "Last frame" with a
 // thumbnail of the newest screenshot. Tapping it opens Devices.
 import { useEffect, useState } from "react";
-import "./Settings.css";
+import "./features/settings/Settings.css";
 import { getDeviceGlance, type DeviceGlance } from "./api";
 
 /** How often the row re-reads, so a share started elsewhere shows. */

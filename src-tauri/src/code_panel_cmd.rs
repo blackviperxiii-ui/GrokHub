@@ -3,7 +3,7 @@
 //! one-click backup restore.
 
 use crate::{off_main, workspace, ShellState};
-use grokhub_agent::code_panel::{self, BackupList, PanelSettings, PanelState, RestoreResult};
+use nyx_agent::code_panel::{self, PanelSettings, PanelState, RestoreResult};
 use tauri::State;
 
 /// Code tab Settings panel: current project settings, backups, and retention status.
@@ -27,14 +27,6 @@ pub async fn code_panel_settings_save(
         Ok(code_panel::panel_state(&config, &dir))
     })
     .await?
-}
-
-/// Code tab Settings panel: list saved backups for the active project.
-#[tauri::command]
-pub async fn code_panel_backups(state: State<'_, ShellState>) -> Result<BackupList, String> {
-    let dir = workspace(&state);
-    let config = state.config_dir.clone();
-    off_main(move || code_panel::list_backups(&config, &dir)).await
 }
 
 /// Code tab Settings panel: one-click restore of a saved backup (never deletes the backup).

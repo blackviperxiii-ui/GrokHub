@@ -53,7 +53,16 @@ const TRACK_STEPS = ORDER.map((id) => ({ id, label: STEP_LABELS[id] }));
 /** The stage. `after` is true once Auto Setup's first-run window is closed:
  * it never shows over that window. */
 /** `onSaved`: after a Save, which may name the profile. */
-export function OnboardStage({ after, onSaved }: { after: boolean; onSaved?: () => void }) {
+export function OnboardStage({
+  after,
+  auto = true,
+  onSaved,
+}: {
+  after: boolean;
+  /** False: never opens by itself; only Settings or /import open it. */
+  auto?: boolean;
+  onSaved?: () => void;
+}) {
   const [reply, setReply] = useState<OnboardReply | null>(null);
   const [step, setStep] = useState<Step>("welcome");
   const [answers, setAnswers] = useState<Answers>(EMPTY_ANSWERS);
@@ -96,9 +105,9 @@ export function OnboardStage({ after, onSaved }: { after: boolean; onSaved?: () 
   }, [run]);
 
   useEffect(() => {
-    if (!after) return;
+    if (!after || !auto) return;
     onboard({ act: "view" }).then(take, (err) => setError(String(err)));
-  }, [after, take]);
+  }, [after, auto, take]);
 
   useEffect(() => {
     const onOpen = (e: Event) => {

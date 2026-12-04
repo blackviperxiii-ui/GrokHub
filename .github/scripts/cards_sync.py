@@ -7,16 +7,16 @@ touches cards assigned to other coders.
 Modes (argv[1]):
   sync  - Ready cards assigned to Antigravity for this repo's Project become
           'antigravity' GitHub issues (capped at CAP, leaving Notion at Ready
-          for work until Antigravity starts them). Closed-as-completed card
-          issues and open card issues whose PR already merged into beta are
-          marked Completed in Notion.
+          until Antigravity starts them). Closed-as-completed card issues and
+          open card issues whose PR already merged into beta are marked Done
+          in Notion.
           Optional workflow_dispatch inputs:
             START_ISSUE  - mark the linked Antigravity card(s) Working on it now.
-            RESET_ISSUES - return card(s) to Ready for work and close not_planned.
-  done  - issues/pull_request closed event: mark the linked card Completed.
+            RESET_ISSUES - return card(s) to Ready and close not_planned.
+  done  - issues/pull_request closed event: mark the linked card Done.
 
 Env: NOTION_TOKEN, NOTION_DATA_SOURCE_ID, GITHUB_TOKEN, GITHUB_REPOSITORY,
-CARDS_PROJECT (board Project option, default Loadout).
+CARDS_PROJECT (optional board Project option; defaults to Nyx Agent or Loadout).
 """
 import json
 import os
@@ -30,15 +30,15 @@ NOTION = "https://api.notion.com/v1"
 NOTION_VERSION = "2025-09-03"
 GH = "https://api.github.com"
 REPO = os.environ.get("GITHUB_REPOSITORY", "")
-PROJECT = os.environ.get("CARDS_PROJECT") or "Loadout"
+DEFAULT_PROJECTS = ("Nyx Agent", "Loadout")
 CAP = 2
 MARK_RE = re.compile(r"<!--\s*notion-card:\s*([0-9a-fA-F-]{32,36})\s*-->")
 # GitHub's closing keywords, with or without a colon ("Fixes #12", "Fixes: #12").
 CLOSES_RE = re.compile(r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s+#(\d+)\b", re.I)
-STATUS_READY = "Ready for work"
+STATUS_READY = "Ready"
 STATUS_DOING = "Working on it now"
-STATUS_DONE = "Completed"
-DONE_STATUSES = (STATUS_DONE, "Done", "Notes")
+STATUS_DONE = "Done"
+DONE_STATUSES = (STATUS_DONE, "Completed", "Notes")
 RULES = """## Rules
 - Base branch is `beta`, never `main`. Branch from `origin/beta`.
 - Keep the change small and inside this card only.
@@ -173,20 +173,36 @@ def antigravity_load(open_prs, open_card_issues):
     return max(prs, iss)
 
 
+def allowed_projects():
+    raw = os.environ.get("CARDS_PROJECT", "").strip()
+    if raw:
+        return {p.strip().lower() for p in raw.split(",") if p.strip()}
+    return {p.lower() for p in DEFAULT_PROJECTS}
+
+
 def query_ready_antigravity():
     ds = os.environ.get("NOTION_DATA_SOURCE_ID", "").strip()
     if not ds:
         return []
-    body = {
-        "filter": {"and": [
-            {"property": "Status", "select": {"equals": STATUS_READY}},
-            {"property": "Project", "select": {"equals": PROJECT}},
-            {"property": "Assigned", "select": {"equals": "Antigravity"}},
-        ]},
-        "sorts": [{"property": "Order", "direction": "ascending"}],
-        "page_size": 100,
-    }
-    return notion(f"/data_sources/{ds}/query", "POST", body).get("results", [])
+    # Filter Project in Python rather than in Notion's strict select filter so
+    # renaming Project options (e.g. Loadout -> Nyx Agent) never causes a 400.
+    results, cursor = [], None
+    while True:
+        body = {
+            "filter": {"and": [
+                {"property": "Status", "select": {"equals": STATUS_READY}},
+                {"property": "Assigned", "select": {"equals": "Antigravity"}},
+            ]},
+            "sorts": [{"property": "Order", "direction": "ascending"}],
+            "page_size": 100,
+        }
+        if cursor:
+            body["start_cursor"] = cursor
+        res = notion(f"/data_sources/{ds}/query", "POST", body)
+        results.extend(res.get("results", []))
+        if not res.get("has_more"):
+            return results
+        cursor = res.get("next_cursor")
 
 
 def sync_ready_antigravity(open_issues, closed_issues):
@@ -195,10 +211,15 @@ def sync_ready_antigravity(open_issues, closed_issues):
         return
     open_prs = gh_all(f"/repos/{REPO}/pulls?state=open")
     load = antigravity_load(open_prs, open_issues)
+    projects = allowed_projects()
     print(f"antigravity load: {load}/{CAP}")
     for card in query_ready_antigravity():
         pid = card["id"].replace("-", "")
         title = prop(card, "Name") or "Untitled card"
+        project = (prop(card, "Project") or "").strip().lower()
+        if project not in projects:
+            print(f"card {pid} '{title}': Project '{project}' not in {sorted(projects)}; skipped")
+            continue
         assigned = (prop(card, "Assigned") or "").strip().lower()
         if assigned != "antigravity":
             print(f"card {pid} '{title}': Assigned '{assigned}' is not Antigravity; skipped")
@@ -260,7 +281,7 @@ def start_antigravity(raw):
 
 
 def reset_ready(raw):
-    """Return unstarted card issues' Notion cards to Ready for work and close them not_planned."""
+    """Return unstarted card issues' Notion cards to Ready and close them not_planned."""
     for token in re.split(r"[\s,]+", raw.strip()):
         if not token.isdigit():
             continue

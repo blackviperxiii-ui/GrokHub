@@ -1,7 +1,7 @@
 //! The shell's xAI API key, kept in the OS keychain under the cabin's
 //! `GrokHub` service. The Grok CLI's own login files are never read.
 
-pub const SERVICE: &str = grokhub_core::brand::INTERNAL_ID;
+pub const SERVICE: &str = nyx_core::brand::INTERNAL_ID;
 pub const ACCOUNT: &str = "shell-console-key";
 
 /// Points chat at a local mock model server. Only plain-http loopback URLs are
@@ -11,8 +11,7 @@ pub const TEST_URL_ENV: &str = "GROKHUB_SHELL_RESPONSES_URL";
 pub const LOOPBACK_TEST_BEARER: &str = "loopback-test";
 
 pub fn test_responses_url() -> Option<String> {
-    std::env::var(TEST_URL_ENV)
-        .ok()
+    nyx_core::brand::env_var_compat("NYX_SHELL_RESPONSES_URL", TEST_URL_ENV)
         .or_else(phone_smoke_url)
         .map(|raw| raw.trim().to_string())
         .filter(|raw| !raw.is_empty())
@@ -33,8 +32,8 @@ fn keychain_message(err: keyring::Error) -> String {
     format!("The system keychain is not available: {err}")
 }
 
-fn backend() -> grokhub_agent::keyring_blob::OsBackend {
-    grokhub_agent::keyring_blob::OsBackend::new(SERVICE, keychain_message)
+fn backend() -> nyx_agent::keyring_blob::OsBackend {
+    nyx_agent::keyring_blob::OsBackend::new(SERVICE, keychain_message)
 }
 
 pub fn has_key() -> bool {
@@ -42,9 +41,9 @@ pub fn has_key() -> bool {
 }
 
 pub fn load_key() -> Result<String, String> {
-    match grokhub_agent::keyring_blob::get(&backend(), ACCOUNT)? {
+    match nyx_agent::keyring_blob::get(&backend(), ACCOUNT)? {
         Some(key) if !key.trim().is_empty() => Ok(key),
-        _ => Err(grokhub_core::XAI_NEED_SIGNIN.into()),
+        _ => Err(nyx_core::XAI_NEED_SIGNIN.into()),
     }
 }
 
@@ -54,17 +53,17 @@ pub fn save_key(key: &str) -> Result<(), String> {
         return Err("Paste an API key first.".into());
     }
     // Chunk when a pasted key exceeds Windows Credential Manager's limit.
-    grokhub_agent::keyring_blob::set(&backend(), ACCOUNT, key)
+    nyx_agent::keyring_blob::set(&backend(), ACCOUNT, key)
 }
 
 pub fn delete_key() -> Result<(), String> {
-    grokhub_agent::keyring_blob::delete(&backend(), ACCOUNT)
+    nyx_agent::keyring_blob::delete(&backend(), ACCOUNT)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use grokhub_agent::keyring_blob::{self, Backend, PLATFORM_UTF16_LIMIT};
+    use nyx_agent::keyring_blob::{self, Backend, PLATFORM_UTF16_LIMIT};
     use std::collections::HashMap;
     use std::sync::Mutex;
 

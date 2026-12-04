@@ -4,5 +4,5 @@
 /// tool, paired browser or automation can cancel or release one.
 #[tauri::command]
 pub fn undo_send_hold(id: String) -> Result<(), String> {
-    grokhub_agent::harness::send_hold::undo(&id, grokhub_agent::harness::UndoAsk::from_click())
+    nyx_agent::harness::send_hold::undo(&id, nyx_agent::harness::UndoAsk::from_click())
 }

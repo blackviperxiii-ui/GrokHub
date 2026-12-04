@@ -59,6 +59,7 @@ vi.mock("./VoiceRouteSettings", () => ({ VoiceRouteSettings: () => null }));
 vi.mock("./WakeWordSettings", () => ({ WakeWordSettings: () => null }));
 
 import { ABLITERATED_NOTICE, LocalAi, MODEL_NOTICE } from "./LocalAi";
+import { PRODUCT_NAME } from "./brand";
 
 // Catalog ids as `local_setup` names them (every build is abliterated); Muse
 // stands in for an optional model the catalog no longer carries.
@@ -105,6 +106,7 @@ function model(
     tokS: "about 40 tok/s",
     license: "Apache-2.0",
     badges: [],
+    uncensored: true,
     bucket,
     reason,
     preselected: false,
@@ -118,6 +120,7 @@ function config(over: Partial<LocalAiConfig> = {}): LocalAiConfig {
     pauseForGames: true,
     useIdleTime: true,
     throttleOnBattery: true,
+    autoSwitchTooSlow: false,
     manual: {
       ngl: null,
       ctx: null,
@@ -202,30 +205,30 @@ function view(
 const PROFILES: Record<string, LocalAiView> = {
   "T1 laptop": view(
     [
-      model("Gemma 4 E2B", "recommended", "Fits in 4 GB of spare RAM, about 7 tok/s.", {
+      model("Gemma 4 E2B", "ok", "Fits in 4 GB of spare RAM, about 7 tok/s.", {
         preselected: true,
       }),
       model(
         "Gemma 4 E4B",
-        "maySlow",
+        "slow",
         "Needs 6 GB of spare RAM; this PC has 4 GB, so it may be slow.",
       ),
-      model("Gemma 4 31B", "hidden", "Needs 20.6 GB of memory; this PC has 6 GB."),
-      model("Muse Glimmer 30B", "hidden", "Needs 18.3 GB of memory; this PC has 6 GB."),
-      model("Gemma 4 26B-A4B", "hidden", "Needs 17 GB of memory; this PC has 6 GB."),
-      model("Gemma 4 12B", "hidden", "Needs 8.2 GB of memory; this PC has 6 GB."),
+      model("Gemma 4 31B", "wontFit", "Needs 20.6 GB of memory; this PC has 6 GB."),
+      model("Muse Glimmer 30B", "wontFit", "Needs 18.3 GB of memory; this PC has 6 GB."),
+      model("Gemma 4 26B-A4B", "wontFit", "Needs 17 GB of memory; this PC has 6 GB."),
+      model("Gemma 4 12B", "wontFit", "Needs 8.2 GB of memory; this PC has 6 GB."),
     ],
     { tier: "T1", memory: "4 GB of spare RAM" },
   ),
   "8 GB GPU": view(
     [
-      model("Gemma 4 E4B", "recommended", "Fits in 8 GB of GPU memory, about 40 tok/s.", {
+      model("Gemma 4 E4B", "fast", "Fits in 8 GB of GPU memory, about 40 tok/s.", {
         preselected: true,
       }),
-      model("Gemma 4 E2B", "recommended", "Fits in 8 GB of GPU memory, about 60 tok/s."),
+      model("Gemma 4 E2B", "fast", "Fits in 8 GB of GPU memory, about 60 tok/s."),
       model(
         "Gemma 4 12B",
-        "maySlow",
+        "slow",
         "Needs 10 GB of GPU memory; this PC has 8 GB, so part of it runs on the CPU and it may be slow.",
       ),
     ],
@@ -235,14 +238,14 @@ const PROFILES: Record<string, LocalAiView> = {
     [
       model(
         "Gemma 4 26B-A4B",
-        "recommended",
+        "fast",
         "Fits in 15.9 GB of GPU memory, about 60 tok/s.",
         { preselected: true },
       ),
-      model("Gemma 4 12B", "recommended", "Fits in 15.9 GB of GPU memory, about 45 tok/s."),
+      model("Gemma 4 12B", "fast", "Fits in 15.9 GB of GPU memory, about 45 tok/s."),
       model(
         "Muse Glimmer 30B",
-        "maySlow",
+        "slow",
         "Needs 22 GB of GPU memory; this PC has 15.9 GB, so part of it runs on the CPU and it may be slow.",
       ),
     ],
@@ -250,12 +253,12 @@ const PROFILES: Record<string, LocalAiView> = {
   ),
   "24 GB GPU": view(
     [
-      model("Gemma 4 31B", "recommended", "Fits in 24 GB of GPU memory, about 35 tok/s.", {
+      model("Gemma 4 31B", "fast", "Fits in 24 GB of GPU memory, about 35 tok/s.", {
         preselected: true,
       }),
       model(
         "Muse Glimmer 30B",
-        "recommended",
+        "fast",
         "Fits in 24 GB of GPU memory, about 40 tok/s. Optional: GrokHub never picks it for you.",
       ),
     ],
@@ -265,17 +268,17 @@ const PROFILES: Record<string, LocalAiView> = {
     [
       model(
         "Gemma 4 E4B",
-        "recommended",
+        "fast",
         "Fits in 11.2 GB of unified memory, about 30 tok/s.",
         { preselected: true },
       ),
-      model("Gemma 4 E2B", "recommended", "Fits in 11.2 GB of unified memory, about 35 tok/s."),
+      model("Gemma 4 E2B", "fast", "Fits in 11.2 GB of unified memory, about 35 tok/s."),
       model(
         "Gemma 4 12B",
-        "maySlow",
+        "slow",
         "Needs 14 GB of unified memory; this PC has 11.2 GB, so it may be slow.",
       ),
-      model("Gemma 4 31B", "hidden", "Needs 20.6 GB of memory; this PC has 14 GB."),
+      model("Gemma 4 31B", "wontFit", "Needs 20.6 GB of memory; this PC has 14 GB."),
     ],
     { tier: "T2", memory: "11.2 GB of unified memory" },
   ),
@@ -537,18 +540,55 @@ describe("LocalAi", () => {
     expect(screen.queryByRole("list", { name: "Recommended" })).toBeNull();
   });
 
-  it("saves the Auto switches", async () => {
-    const v = PROFILES["8 GB GPU"];
-    api.getLocalAi.mockResolvedValue(v);
-    api.saveLocalAi.mockResolvedValue(v);
+  it("saves Pause while gaming immediately and preserves legacy idle/battery fields without showing their toggles", async () => {
+    const legacy = {
+      ...PROFILES["8 GB GPU"],
+      config: config({ useIdleTime: false, throttleOnBattery: false }),
+    };
+    api.getLocalAi.mockResolvedValue(legacy);
+    api.saveLocalAi.mockResolvedValue({
+      ...legacy,
+      config: config({ pauseForGames: false, useIdleTime: false, throttleOnBattery: false }),
+    });
     render(<LocalAi />);
     await userEvent.click(await screen.findByLabelText(/Pause while gaming/));
-    await userEvent.click(screen.getByLabelText(/Slow down on battery/));
-    await userEvent.click(screen.getByRole("button", { name: "Save local AI" }));
+    expect(screen.queryByLabelText(/Use idle time/)).toBeNull();
+    expect(screen.queryByLabelText(/Slow down on battery/)).toBeNull();
     expect(api.saveLocalAi).toHaveBeenCalledWith(
-      config({ pauseForGames: false, throttleOnBattery: false }),
+      config({ pauseForGames: false, useIdleTime: false, throttleOnBattery: false }),
     );
-    expect(await screen.findByText("Local AI saved.")).toBeInTheDocument();
+    expect(
+      await screen.findByText("Local AI keeps running while gaming or a fullscreen app is in front."),
+    ).toBeInTheDocument();
+  });
+
+  it("defaults Switch to a faster model when this one is too slow to off and saves when toggled", async () => {
+    const base = PROFILES["8 GB GPU"];
+    api.getLocalAi.mockResolvedValue(base);
+    api.saveLocalAi.mockResolvedValue({
+      ...base,
+      config: config({ autoSwitchTooSlow: true }),
+    });
+    render(<LocalAi />);
+    const toggle = await screen.findByLabelText(/Switch to a faster model when this one is too slow/);
+    expect(toggle).not.toBeChecked();
+    await userEvent.click(toggle);
+    expect(api.saveLocalAi).toHaveBeenCalledWith(config({ autoSwitchTooSlow: true }));
+    expect(
+      await screen.findByText(
+        `${PRODUCT_NAME} switches to a faster model on disk when measured speed falls below 2 tok/s.`,
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("recovers from an initial load failure with Try again", async () => {
+    api.getLocalAi.mockRejectedValueOnce("Hardware probe timed out");
+    api.getLocalAi.mockResolvedValueOnce(PROFILES["8 GB GPU"]);
+    render(<LocalAi />);
+    expect(await screen.findByText("Hardware probe timed out")).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByLabelText(/Pause while gaming/)).toBeInTheDocument();
+    expect(api.getLocalAi).toHaveBeenCalledTimes(2);
   });
 
   it("a model file with safety training removed asks once before it is added", async () => {
@@ -631,7 +671,7 @@ describe("LocalAi", () => {
     expect(api.saveLocalAi).toHaveBeenCalledWith(config());
   });
 
-  it("Advanced values save idle unload, never unload, and app lists by line", async () => {
+  it("Advanced values save idle unload and app lists by line without repeating Never unload", async () => {
     const v = PROFILES["16 GB GPU"];
     api.getLocalAi.mockResolvedValue(v);
     api.saveLocalAi.mockResolvedValue(v);
@@ -639,13 +679,13 @@ describe("LocalAi", () => {
     await openAdvanced();
     expect(screen.queryByLabelText("Device")).toBeNull();
     expect(screen.queryByText(/Memory caps/)).toBeNull();
+    expect(screen.queryByLabelText("Never unload the model")).toBeNull();
     await userEvent.type(screen.getByLabelText("GPU layers"), "20");
     await userEvent.type(screen.getByLabelText("Context"), "16384");
     await userEvent.selectOptions(screen.getByLabelText("KV cache"), "q4");
     const idle = screen.getByLabelText("Unload after idle (minutes)");
     await userEvent.tripleClick(idle);
     await userEvent.keyboard("3");
-    await userEvent.click(screen.getByLabelText("Never unload the model"));
     await userEvent.type(
       screen.getByLabelText(/Never pause for these apps/),
       "vlc.exe\n\n mpv ",
@@ -661,12 +701,31 @@ describe("LocalAi", () => {
           threads: null,
           kv: "q4",
           idleMinutes: 3,
-          neverUnload: true,
+          neverUnload: false,
           allowApps: ["vlc.exe", "mpv"],
           denyApps: ["blender"],
         },
       }),
     );
+  });
+
+  it("preserves a legacy saved neverUnload value and disables idle unload input", async () => {
+    const legacy = {
+      ...PROFILES["16 GB GPU"],
+      config: config({
+        manual: {
+          ...config().manual,
+          neverUnload: true,
+        },
+      }),
+    };
+    api.getLocalAi.mockResolvedValue(legacy);
+    api.saveLocalAi.mockResolvedValue(legacy);
+    render(<LocalAi />);
+    await openAdvanced();
+    expect(screen.getByLabelText("Unload after idle (minutes)")).toBeDisabled();
+    await userEvent.click(screen.getByRole("button", { name: "Save local AI" }));
+    expect(api.saveLocalAi).toHaveBeenCalledWith(legacy.config);
   });
 
   it("keeps the speed test and Keep loaded off while Local AI is off", async () => {
@@ -852,5 +911,30 @@ describe("LocalAi", () => {
       screen.getByRole("button", { name: "Install and run draft model (3.2 GB)" }),
     );
     expect(api.startLocalDrafterDownload).toHaveBeenCalledWith("gemma-4-12b-it-abliterated-q4_k");
+  });
+
+  it("shows a blocked GGUF error without an Add button", async () => {
+    const blocked: LocalFileRow = {
+      path: "/models/quarantine/evil.gguf",
+      name: "evil.gguf",
+      size: "4.6 GB",
+      source: "Nyx Agent models",
+      thirdParty: true,
+      abliterated: false,
+      needsNotice: true,
+      blocked: "Blocked: 16 bytes sit after the last tensor.",
+    };
+    api.getLocalAi.mockResolvedValue({
+      ...PROFILES["8 GB GPU"],
+      picker: {
+        ...PROFILES["8 GB GPU"].picker,
+        onThisPc: [blocked],
+      },
+    });
+    render(<LocalAi />);
+    await openAdvanced();
+    const row = await screen.findByRole("listitem", { name: "evil.gguf" });
+    expect(row).toHaveTextContent("Blocked: 16 bytes sit after the last tensor.");
+    expect(within(row).queryByRole("button", { name: "Add" })).toBeNull();
   });
 });

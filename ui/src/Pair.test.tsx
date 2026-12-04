@@ -96,4 +96,36 @@ describe("Pair", () => {
     expect(screen.getByLabelText("Pairing code")).toBeInTheDocument();
     expect(screen.queryByText("The app")).toBeNull();
   });
+
+  it("ignores blank Enter submissions and trims pasted pairing codes", async () => {
+    const onPaired = vi.fn();
+    transport.pair.mockResolvedValue();
+    render(<Pair onPaired={onPaired} />);
+    const input = screen.getByLabelText("Pairing code");
+    await userEvent.type(input, "   {Enter}");
+    expect(transport.pair).not.toHaveBeenCalled();
+
+    await userEvent.clear(input);
+    await userEvent.type(input, "  pair-ok-123  {Enter}");
+    expect(transport.pair).toHaveBeenCalledWith("pair-ok-123");
+    expect(onPaired).toHaveBeenCalledTimes(1);
+  });
+
+  it("pairs on same-tab hashchange navigation to #code= after a prior failure", async () => {
+    const onPaired = vi.fn();
+    transport.pair.mockRejectedValueOnce(new Error("refused")).mockResolvedValueOnce();
+    render(<Pair onPaired={onPaired} />);
+
+    await userEvent.type(screen.getByLabelText("Pairing code"), "bad-code");
+    await userEvent.click(screen.getByRole("button", { name: "Connect" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("refused");
+
+    window.history.replaceState(null, "", "/#code=pair-fresh");
+    window.dispatchEvent(new HashChangeEvent("hashchange"));
+
+    await waitFor(() => expect(onPaired).toHaveBeenCalledTimes(1));
+    expect(transport.pair).toHaveBeenLastCalledWith("pair-fresh");
+    expect(window.location.hash).toBe("");
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
 });

@@ -3,24 +3,23 @@
 # Owner: repo admin (user). Label needs-human-review — not merged on green.
 
 # Gate + permissions
-/crates/grokhub-agent/src/gate.rs @blackviperxiii-ui
-/crates/grokhub-agent/src/perm/ @blackviperxiii-ui
+/crates/nyx-agent/src/gate.rs @blackviperxiii-ui
+/crates/nyx-agent/src/perm/ @blackviperxiii-ui
 
 # Harness consent / egress / hard approvals
-/crates/grokhub-agent/src/harness/consent.rs @blackviperxiii-ui
-/crates/grokhub-agent/src/harness/egress.rs @blackviperxiii-ui
-/crates/grokhub-agent/src/harness/egress_coverage.rs @blackviperxiii-ui
-/crates/grokhub-agent/src/harness/hard.rs @blackviperxiii-ui
-/crates/grokhub-agent/src/harness/access.rs @blackviperxiii-ui
-/crates/grokhub-agent/src/harness/approval.rs @blackviperxiii-ui
-/crates/grokhub-agent/src/harness/at_rest.rs @blackviperxiii-ui
-/crates/grokhub-agent/src/harness/audit.rs @blackviperxiii-ui
-/crates/grokhub-agent/src/harness/canary.rs @blackviperxiii-ui
-/crates/grokhub-agent/src/harness/park.rs @blackviperxiii-ui
+/crates/nyx-agent/src/harness/consent.rs @blackviperxiii-ui
+/crates/nyx-agent/src/harness/egress.rs @blackviperxiii-ui
+/crates/nyx-agent/src/harness/egress_coverage.rs @blackviperxiii-ui
+/crates/nyx-agent/src/harness/hard.rs @blackviperxiii-ui
+/crates/nyx-agent/src/harness/access.rs @blackviperxiii-ui
+/crates/nyx-agent/src/harness/approval.rs @blackviperxiii-ui
+/crates/nyx-agent/src/harness/at_rest.rs @blackviperxiii-ui
+/crates/nyx-agent/src/harness/audit.rs @blackviperxiii-ui
+/crates/nyx-agent/src/harness/canary.rs @blackviperxiii-ui
 
 # Host rails + app gate adapters
-/crates/grokhub-core/src/host_safety.rs @blackviperxiii-ui
-/crates/grokhub-desktop/src/harness_gate.rs @blackviperxiii-ui
+/crates/nyx-core/src/host_safety.rs @blackviperxiii-ui
+/crates/nyx-desktop/src/harness_gate.rs @blackviperxiii-ui
 
 # This file
 /.github/CODEOWNERS @blackviperxiii-ui

@@ -1,0 +1,10 @@
+## Title: Nyx Agent
+## Description: Records your own characters' level, champion points, class, zone, gold, play time, deaths and achievements for the Nyx Agent desktop app. Read-only: automates nothing.
+## Author: Nyx Agent
+## Version: 1.0.0
+## AddOnVersion: 1
+## APIVersion: 101047 101048
+## SavedVariables: NyxAgentDB
+## X-Nyx-App: 1
+
+NyxAgent.lua

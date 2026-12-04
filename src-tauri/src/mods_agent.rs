@@ -1,5 +1,5 @@
 //! The chat's mod tools in the desktop app, the same as the cabin's
-//! (`grokhub_agent::ModsOps`). Research goes through the Mods page's own
+//! (`nyx_agent::ModsOps`). Research goes through the Mods page's own
 //! client, cache and egress guard. Setting up a mod puts an Install card on
 //! the Mods page and nothing more: the download waits for the user's click
 //! there, and the files wait for a second click on the sheet that lists
@@ -8,11 +8,11 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use grokhub_agent::ModsOps;
-use grokhub_core::mods::allowlist::{self, Entry};
-use grokhub_core::mods::install::{self as engine, Manifest};
-use grokhub_core::mods::rail::{installed_mods, Installed, ModGame};
-use grokhub_core::mods::{Browse, Download, ModClient, ModFile, ModSummary, Query, Source};
+use nyx_agent::ModsOps;
+use nyx_core::mods::allowlist::{self, Entry};
+use nyx_core::mods::install::{self as engine, Manifest};
+use nyx_core::mods::rail::{installed_mods, Installed, ModGame};
+use nyx_core::mods::{Browse, Download, ModClient, ModFile, ModSummary, Query, Source};
 
 use crate::mods_install::{self, size_label, Requested};
 
@@ -56,14 +56,14 @@ impl Host {
 /// Give the chat its mod tools, and mark every moddable game folder on
 /// this PC so a shell or file write there parks a card.
 pub fn register(host: Host) {
-    grokhub_agent::set_mods_host(Arc::new(host));
-    std::thread::spawn(|| grokhub_agent::harness::set_mod_roots(&game_dirs()));
+    nyx_agent::set_mods_host(Arc::new(host));
+    std::thread::spawn(|| nyx_agent::harness::set_mod_roots(&game_dirs()));
 }
 
 /// The game as the Mods page sees it: from the rail when this PC has it,
 /// else the allowlist's entry with no installs.
 fn game_for(entry: &'static Entry) -> ModGame {
-    crate::mods::rail_now(grokhub_core::now_ms())
+    crate::mods::rail_now(nyx_core::now_ms())
         .games
         .into_iter()
         .find(|g| g.entry.id == entry.id)
@@ -76,7 +76,7 @@ fn game_for(entry: &'static Entry) -> ModGame {
 }
 
 fn game_dirs() -> Vec<PathBuf> {
-    let steam = grokhub_core::steam::detect_root();
+    let steam = nyx_core::steam::detect_root();
     allowlist::ALLOWLIST
         .iter()
         .filter(|e| e.moddable())
@@ -231,7 +231,7 @@ pub fn detail_text(
 
 /// What the app installed, then what else the game has.
 pub fn installed_text(entry: &Entry, ours: &[Manifest], others: &[Installed]) -> String {
-    let app = grokhub_core::brand::product_name();
+    let app = nyx_core::brand::product_name();
     let mut lines: Vec<String> = ours
         .iter()
         .map(|m| match &m.offline_only {
@@ -300,7 +300,7 @@ pub fn prepare_request(
 }
 
 fn installed_for(config: &Path, game: &ModGame) -> String {
-    let steam = grokhub_core::steam::detect_root();
+    let steam = nyx_core::steam::detect_root();
     installed_text(
         game.entry,
         &engine::installed(config, Some(game.entry.id)),
@@ -317,7 +317,7 @@ impl ModsOps for Host {
             source,
             query,
             (self.adult_ok)(),
-            grokhub_core::now_ms(),
+            nyx_core::now_ms(),
         )
     }
 
@@ -329,7 +329,7 @@ impl ModsOps for Host {
             source,
             id,
             (self.adult_ok)(),
-            grokhub_core::now_ms(),
+            nyx_core::now_ms(),
         )
     }
 
@@ -354,7 +354,7 @@ impl ModsOps for Host {
             (id, file),
             (self.adult_ok)(),
             blocked,
-            grokhub_core::now_ms(),
+            nyx_core::now_ms(),
         )?;
         mods_install::request(r);
         (self.told)();

@@ -114,7 +114,7 @@ clickable, because the chat view can't show those messages either.
 
 The token estimate assumes about 8 groups per 100 messages, 100 tokens per
 message and 60 output tokens per group, priced from
-`crates/grokhub-core/data/model_profiles.toml`. Model titles are not part of
+`crates/nyx-core/data/model_profiles.toml`. Model titles are not part of
 this feature; they would come later behind a setting.
 
 ## Scroll and size

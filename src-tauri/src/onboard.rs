@@ -1,13 +1,13 @@
 //! Get to know you in the desktop app: the stage after Auto Setup's first
 //! run that drafts USER.md, SOUL.md and MEMORY.md (and Personal rows when AMR
 //! is on) for review. The files and rows are written by
-//! `grokhub_agent::onboard`, the same writer the cabin uses.
+//! `nyx_agent::onboard`, the same writer the cabin uses.
 
 use std::path::Path;
 use std::sync::Mutex;
 
-use grokhub_agent::onboard::{self, Saved};
-use grokhub_core::onboard_identity::{tone_for_personality, Answers, Drafts, Stage, Step};
+use nyx_agent::onboard::{self, Saved};
+use nyx_core::onboard_identity::{tone_for_personality, Answers, Drafts, Stage, Step};
 use serde::{Deserialize, Serialize};
 
 /// What the page asks for.
@@ -178,7 +178,7 @@ pub fn act(
 /// replaced by older answers, and a failed write never fails the save: the
 /// files are already in.
 fn name_the_profile(config_dir: &Path, typed: &str) {
-    let name = grokhub_core::onboard_identity::clean(typed);
+    let name = nyx_core::onboard_identity::clean(typed);
     if name.is_empty() || !crate::profile::load(config_dir, None).name.is_empty() {
         return;
     }

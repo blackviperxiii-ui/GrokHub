@@ -1,10 +1,10 @@
 import { useEffect, useState } from "react";
 import { getMission, setMissionDone, type MissionPage, type StepStatus } from "./api";
-import { Goals } from "./Goals";
+import { Goals, TRY_AGAIN } from "./Goals";
 import { NO_STEPS, Weeks, XpBar } from "./xp";
 import { PageShell } from "./LayoutPrimitives";
 import { StatusLine, useNote } from "./ui";
-import "./Workboard.css";
+import "./features/workboard/Workboard.css";
 
 /** The tag at the end of a step's row, as the cabin's Objectives writes it. */
 export const STEP_TAGS: Record<StepStatus, string> = {
@@ -50,12 +50,17 @@ export function Objectives({
   onAsk?: (text: string) => void;
 }) {
   const [page, setPage] = useState<MissionPage | null>(null);
-  const { note, ok, fail } = useNote();
+  const { note, ok, fail, clear } = useNote();
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
     getMission(conversationId).then(setPage, fail);
   }, [conversationId, fail]);
+
+  function retry() {
+    clear();
+    getMission(conversationId).then(setPage, fail);
+  }
 
   async function toggle(done: boolean) {
     setBusy(true);
@@ -150,14 +155,19 @@ export function Objectives({
           </div>
         </div>
       )}
-      {page && (
-        <Goals
-          onAsk={onAsk}
-          onChange={() => {
-            getMission(conversationId).then(setPage, fail);
-          }}
-        />
+      {page === null && note?.error && (
+        <div className="card-buttons">
+          <button type="button" className="quiet" onClick={retry}>
+            {TRY_AGAIN}
+          </button>
+        </div>
       )}
+      <Goals
+        onAsk={onAsk}
+        onChange={() => {
+          getMission(conversationId).then(setPage, fail);
+        }}
+      />
       <button type="button" className="quiet objectives-back" onClick={onHome}>
         Back to Home
       </button>

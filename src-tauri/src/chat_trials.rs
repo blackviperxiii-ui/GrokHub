@@ -1,20 +1,20 @@
 //! Chat's task outcomes and run metrics, written where the cabin writes
 //! them so the weekly self-review and skill-change trials judge runs from
 //! either app. The recording itself is shared in
-//! `grokhub_agent::harness::chat_record`; this is the desktop app's wiring:
+//! `nyx_agent::harness::chat_record`; this is the desktop app's wiring:
 //! which skill a message ran, how long runs are kept, and the three moments
 //! (turn end, a "that was wrong" reply, a skill undo).
 
 use std::path::Path;
 
-use grokhub_agent::harness::chat_record as cr;
-use grokhub_agent::harness::weekly_review as wr;
-use grokhub_core::outcome::TaskOutcome;
+use nyx_agent::harness::chat_record as cr;
+use nyx_agent::harness::weekly_review as wr;
+use nyx_core::outcome::TaskOutcome;
 
 /// Days a run-metrics line is kept: app.json `amrRetentionDays` (the
 /// cabin's key, snake case too), 90 when unset; 0 keeps everything.
 pub fn keep_days(config_dir: &Path) -> u32 {
-    let Ok(map) = grokhub_core::app_json::read(config_dir) else {
+    let Ok(map) = nyx_core::app_json::read(config_dir) else {
         return 90;
     };
     map.get("amrRetentionDays")
@@ -26,7 +26,7 @@ pub fn keep_days(config_dir: &Path) -> u32 {
 /// The task a message asks for: the switched-on skill it runs, else its topic.
 pub fn signature(config_dir: &Path, ask: &str) -> String {
     let skills = wr::cabin_skills(&config_dir.join("skills"));
-    let skill = grokhub_core::match_skill(ask, &skills)
+    let skill = nyx_core::match_skill(ask, &skills)
         .map(|s| s.name.clone())
         .unwrap_or_default();
     cr::task_signature(&skill, ask)

@@ -1,5 +1,5 @@
 //! The live governor in the shell: the shared sampler
-//! (`grokhub_agent::route::local_sampler`) with the shell's game reader, so
+//! (`nyx_agent::route::local_sampler`) with the shell's game reader, so
 //! a game unloads the on-device model here too (within one 2 s sample) and
 //! the idle timer, scaling and restarts run without a request to wake them.
 
@@ -7,7 +7,15 @@ use std::path::PathBuf;
 
 /// Start the sampler once (desktop builds).
 pub fn start(config_dir: PathBuf) {
-    grokhub_agent::route::local_sampler::start(config_dir, game);
+    #[cfg(any(target_os = "linux", windows))]
+    nyx_agent::route::local_sampler::set_gpu_probe(std::sync::Arc::new(|| {
+        nyx_desktop::signals::external_gpu_pct(Some(std::process::id()))
+    }));
+    let dir = config_dir.clone();
+    nyx_agent::route::local_sampler::set_quiet_probe(std::sync::Arc::new(move || {
+        crate::quiet_now(&dir, nyx_core::now_ms())
+    }));
+    nyx_agent::route::local_sampler::start(config_dir, game);
 }
 
 /// A game runs: Steam's running game, a known game exe or launcher, a
@@ -16,7 +24,7 @@ pub fn start(config_dir: PathBuf) {
 fn game() -> Option<bool> {
     #[cfg(any(target_os = "linux", windows))]
     {
-        Some(grokhub_desktop::game_guard::current().gaming)
+        Some(nyx_desktop::game_guard::current().gaming)
     }
     #[cfg(not(any(target_os = "linux", windows)))]
     {

@@ -76,6 +76,7 @@ function library(over: Partial<LibraryView> = {}): LibraryView {
     everything: { ids: ["g12", "g12-mtp"], line: "2 models, 8.4 GB in all." },
     status: idle,
     retired: [],
+    notices: [],
     ...over,
   };
 }
@@ -111,6 +112,39 @@ describe("ModelLibrary", () => {
     await userEvent.click(within(section).getByRole("button", { name: `Remove ${old.file}` }));
     expect(api.removeRetiredModel).toHaveBeenCalledWith(old.file);
     expect(screen.queryByRole("region", { name: "Older downloads" })).toBeNull();
+  });
+
+  it("tells what an update replaced or removed, with nothing to approve", async () => {
+    api.getModelLibrary.mockResolvedValue(
+      library({
+        notices: [
+          "Updated Gemma 4 E2B to Gemma 4 E2B Q5 and removed the old files.",
+          "Removed Old Model: it is no longer in the catalog and nothing was using it.",
+        ],
+      }),
+    );
+    render(<ModelLibrary />);
+    const section = await screen.findByRole("region", { name: "Recent model changes" });
+    expect(within(section).getAllByRole("listitem").map((li) => li.textContent)).toEqual([
+      "Updated Gemma 4 E2B to Gemma 4 E2B Q5 and removed the old files.",
+      "Removed Old Model: it is no longer in the catalog and nothing was using it.",
+    ]);
+    expect(within(section).queryByRole("button")).toBeNull();
+  });
+
+  it("renders when the payload leaves notices out", async () => {
+    const { notices: _notices, ...older } = library();
+    api.getModelLibrary.mockResolvedValue(older as unknown as LibraryView);
+    render(<ModelLibrary />);
+    expect(await screen.findByRole("button", { name: "Download lineup" })).toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "Recent model changes" })).toBeNull();
+  });
+
+  it("shows no change list when nothing was replaced", async () => {
+    api.getModelLibrary.mockResolvedValue(library());
+    render(<ModelLibrary />);
+    await screen.findByRole("tablist", { name: "Model kinds" });
+    expect(screen.queryByRole("region", { name: "Recent model changes" })).toBeNull();
   });
 
   it("shows the tabs and the rows, with In use and Download", async () => {
@@ -325,5 +359,71 @@ describe("ModelLibrary", () => {
       ["unsloth/Big-GGUF", "Q4_K_M/Big-Q4_K_M-00003-of-00003.gguf"],
       ["unsloth/Big-GGUF", "Q4_K_M/Big-Q4_K_M-00001-of-00003.gguf"],
     ]);
+  });
+
+  it("recovers from an initial load failure with Try again", async () => {
+    api.getModelLibrary.mockRejectedValueOnce("Catalog unreadable");
+    api.getModelLibrary.mockResolvedValueOnce(library());
+    render(<ModelLibrary />);
+    expect(await screen.findByText("Catalog unreadable")).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByRole("tablist", { name: "Model kinds" })).toBeInTheDocument();
+    expect(api.getModelLibrary).toHaveBeenCalledTimes(2);
+  });
+
+  it("renders bucket badges and hides Too slow models until Show all models is clicked", async () => {
+    const withBuckets = library({
+      tabs: [
+        {
+          label: "Chat",
+          rows: [
+            {
+              id: "e2b",
+              name: "Gemma 4 E2B",
+              line: "Gemma 4 E2B · 3.2 GB · Fast · General chat · Uncensored · Gemma",
+              useCase: "General chat",
+              about: "Fits in 8 GB of GPU memory, about 60 tok/s.",
+              bucket: "fast",
+              state: "inUse",
+            },
+            {
+              id: "g12",
+              name: "Gemma 4 12B",
+              line: "Gemma 4 12B · 6.9 GB · Slow · General chat · Uncensored · Gemma",
+              useCase: "General chat",
+              about: "Needs 10 GB of GPU memory; part of it runs on CPU.",
+              bucket: "slow",
+              state: "download",
+            },
+            {
+              id: "g120b",
+              name: "Big MoE 120B",
+              line: "Big MoE 120B · 64 GB · Too slow · General chat · Uncensored · Apache-2.0",
+              useCase: "General chat",
+              about: "Experts stream from SSD (about 1.2 tok/s).",
+              bucket: "tooSlow",
+              state: "download",
+            },
+          ],
+          empty: null,
+          all: null,
+        },
+      ],
+    });
+    api.getModelLibrary.mockResolvedValue(withBuckets);
+    render(<ModelLibrary />);
+
+    const e2bRow = await screen.findByRole("listitem", { name: "Gemma 4 E2B" });
+    expect(within(e2bRow).getByText("Fast")).toBeInTheDocument();
+    const g12Row = screen.getByRole("listitem", { name: "Gemma 4 12B" });
+    expect(within(g12Row).getByText("Slow")).toBeInTheDocument();
+    expect(screen.queryByRole("listitem", { name: "Big MoE 120B" })).toBeNull();
+
+    const showAll = screen.getByRole("button", { name: "Show all models" });
+    await userEvent.click(showAll);
+    const bigRow = await screen.findByRole("listitem", { name: "Big MoE 120B" });
+    expect(within(bigRow).getByText("Too slow")).toBeInTheDocument();
+    expect(within(bigRow).getByText(/Experts stream from SSD/)).toBeInTheDocument();
+    expect(within(bigRow).getByRole("button", { name: "Download Big MoE 120B" })).toBeEnabled();
   });
 });

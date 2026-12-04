@@ -78,12 +78,19 @@ function FoundFile({ row, onAdd }: { row: LocalFileRow; onAdd: () => void }) {
       <span className="local-model-name">{row.name}</span>
       {row.abliterated && <span className="badge warn">Safety training removed</span>}
       {row.thirdParty && !row.abliterated && <span className="badge">Third-party</span>}
+      {row.blocked && <span className="badge warn">Blocked</span>}
       <span className="local-model-meta">
         {row.source} · {row.size} · {row.path}
       </span>
-      <button type="button" className="quiet add-file" onClick={onAdd}>
-        Add
-      </button>
+      {row.blocked ? (
+        <span className="local-model-blocked" role="alert">
+          {row.blocked}
+        </span>
+      ) : (
+        <button type="button" className="quiet add-file" onClick={onAdd}>
+          Add
+        </button>
+      )}
     </li>
   );
 }
@@ -155,6 +162,11 @@ export function LocalAi({ focus }: { focus?: LibraryFocus } = {}) {
     );
   }, []);
 
+  const retry = () => {
+    setNote(null);
+    void getLocalAi().then(show, fail);
+  };
+
   useEffect(() => {
     let stop: (() => void) | undefined;
     let dropped = false;
@@ -210,6 +222,13 @@ export function LocalAi({ focus }: { focus?: LibraryFocus } = {}) {
         <p className={noteClass} role="status">
           {note?.text ?? "Reading this PC's hardware…"}
         </p>
+        {note?.error && (
+          <div className="card-buttons">
+            <button type="button" className="quiet" onClick={retry}>
+              Try again
+            </button>
+          </div>
+        )}
       </section>
     );
   }
@@ -224,6 +243,10 @@ export function LocalAi({ focus }: { focus?: LibraryFocus } = {}) {
   const removePath = (path: string) => set({ ownFiles: config.ownFiles.filter((f) => f !== path) });
 
   function addFile(row: LocalFileRow) {
+    if (row.blocked) {
+      fail(row.blocked);
+      return;
+    }
     if (row.needsNotice && !config.noticeSeen.includes(row.path)) {
       setNotice(row);
       return;
@@ -387,6 +410,44 @@ export function LocalAi({ focus }: { focus?: LibraryFocus } = {}) {
     </div>
   );
 
+  async function togglePauseForGames(on: boolean) {
+    const nextConfig: LocalAiConfig = {
+      ...config,
+      pauseForGames: on,
+      manual: { ...manual, allowApps: lines(allow), denyApps: lines(deny) },
+    };
+    setDraft(nextConfig);
+    try {
+      show(await saveLocalAi(nextConfig));
+      tell(
+        on
+          ? "Local AI pauses while gaming or a fullscreen app is in front."
+          : "Local AI keeps running while gaming or a fullscreen app is in front.",
+      );
+    } catch (err) {
+      fail(err);
+    }
+  }
+
+  async function toggleAutoSwitchTooSlow(on: boolean) {
+    const nextConfig: LocalAiConfig = {
+      ...config,
+      autoSwitchTooSlow: on,
+      manual: { ...manual, allowApps: lines(allow), denyApps: lines(deny) },
+    };
+    setDraft(nextConfig);
+    try {
+      show(await saveLocalAi(nextConfig));
+      tell(
+        on
+          ? `${PRODUCT_NAME} switches to a faster model on disk when measured speed falls below 2 tok/s.`
+          : `${PRODUCT_NAME} keeps the current model even when measured speed is below 2 tok/s.`,
+      );
+    } catch (err) {
+      fail(err);
+    }
+  }
+
   return (
     <section className="local-ai" aria-label="Local AI">
       <h2>Local AI</h2>
@@ -454,14 +515,11 @@ export function LocalAi({ focus }: { focus?: LibraryFocus } = {}) {
           </button>
         )}
       </div>
-      <Toggle checked={config.pauseForGames} onChange={(on) => set({ pauseForGames: on })}>
+      <Toggle checked={config.pauseForGames} onChange={(on) => void togglePauseForGames(on)}>
         Pause while gaming or a fullscreen app is in front
       </Toggle>
-      <Toggle checked={config.useIdleTime} onChange={(on) => set({ useIdleTime: on })}>
-        Use idle time to run faster
-      </Toggle>
-      <Toggle checked={config.throttleOnBattery} onChange={(on) => set({ throttleOnBattery: on })}>
-        Slow down on battery (it pauses below 20%)
+      <Toggle checked={config.autoSwitchTooSlow} onChange={(on) => void toggleAutoSwitchTooSlow(on)}>
+        Switch to a faster model when this one is too slow
       </Toggle>
       {/* A running download keeps its progress and Cancel in view. */}
       {(draftProgress || paused) && draftBlock}
@@ -504,6 +562,12 @@ export function LocalAi({ focus }: { focus?: LibraryFocus } = {}) {
               placeholder="/path/to/model.gguf"
               value={filePath}
               onChange={(e) => setFilePath(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && filePath.trim()) {
+                  e.preventDefault();
+                  void checkFile();
+                }
+              }}
             />
             <button
               type="button"
@@ -572,14 +636,11 @@ export function LocalAi({ focus }: { focus?: LibraryFocus } = {}) {
               <input
                 inputMode="numeric"
                 value={manual.idleMinutes}
-                disabled={manual.neverUnload}
+                disabled={view.running.keptLoaded || manual.neverUnload}
                 onChange={(e) => setManual({ idleMinutes: numberOrNull(e.target.value) ?? 1 })}
               />
             </label>
           </div>
-          <Toggle checked={manual.neverUnload} onChange={(on) => setManual({ neverUnload: on })}>
-            Never unload the model
-          </Toggle>
           <h3>Apps</h3>
           <label>
             Never pause for these apps (one per line)
@@ -593,16 +654,16 @@ export function LocalAi({ focus }: { focus?: LibraryFocus } = {}) {
             {testing ? "Testing…" : "Re-run speed test"}
           </button>
           {!draftProgress && !paused && draftOffer && draftBlock}
+          <div className="card-buttons">
+            <button type="button" className="save-local" onClick={save}>
+              Save local AI
+            </button>
+            <button type="button" className="quiet reset-local" onClick={reset}>
+              Reset Advanced
+            </button>
+          </div>
         </div>
       </details>
-      <div className="card-buttons">
-        <button type="button" className="save-local" onClick={save}>
-          Save local AI
-        </button>
-        <button type="button" className="quiet reset-local" onClick={reset}>
-          Reset Advanced
-        </button>
-      </div>
       {note && (
         <p className={noteClass} role="status">
           {note.text}

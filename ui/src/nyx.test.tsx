@@ -14,10 +14,13 @@ const desktop = vi.hoisted(() => ({
   call: vi.fn<(command: string, args?: Record<string, unknown>) => Promise<unknown>>(),
 }));
 
-vi.mock("./api", async () => {
+vi.mock("./api", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./api")>();
   const { chatTabApiStubs } = await import("./chatTabApiStubs");
   return {
   ...chatTabApiStubs(),
+  nyxLook: actual.nyxLook,
+  nyxTiles: actual.nyxTiles,
   quickChips: () => Promise.resolve([]),
   chipOutcome: () => Promise.resolve(true),
   sendChat: api.sendChat,
@@ -141,13 +144,13 @@ describe("PoseCycle", () => {
 });
 
 describe("artUrl", () => {
-  it("bundles her pictures and nothing else", () => {
-    expect(artUrl("brand/nyx/defaults/pirate/1.jpg")).toContain("pirate/1.jpg");
-    expect(artUrl("brand/nyx-working.jpg")).toContain("nyx-working.jpg");
-    expect(artUrl("brand/nyx-gaming.jpg")).toBeNull();
-    expect(artUrl("brand/nyx/actions/gaming/2.jpg")).toBeNull();
-    expect(artUrl("brand/logo-mark.svg")).toBeNull();
-    expect(artUrl("../../etc/passwd")).toBeNull();
+  it("bundles her pictures and nothing else", async () => {
+    expect(await artUrl("brand/nyx/defaults/pirate/1.jpg")).toContain("pirate/1.jpg");
+    expect(await artUrl("brand/nyx-working.jpg")).toContain("nyx-working.jpg");
+    expect(await artUrl("brand/nyx-gaming.jpg")).toBeNull();
+    expect(await artUrl("brand/nyx/actions/gaming/2.jpg")).toBeNull();
+    expect(await artUrl("brand/logo-mark.svg")).toBeNull();
+    expect(await artUrl("../../etc/passwd")).toBeNull();
   });
 });
 

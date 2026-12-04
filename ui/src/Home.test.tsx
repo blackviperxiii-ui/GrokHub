@@ -30,7 +30,7 @@ const api = vi.hoisted(() => ({
 
 vi.mock("./api", () => api);
 
-import { Home, pollSecs, staleLabel } from "./Home";
+import { Home, SETUP_COPIED, pollSecs, staleLabel } from "./Home";
 import { NO_STEPS, grouped } from "./xp";
 
 const XP: Xp = {
@@ -479,8 +479,10 @@ describe("Home", () => {
     const { unmount } = render(<Home {...routes()} remote={false} />);
     await user.click(await screen.findByRole("button", { name: "Set up" }));
     expect(api.homeSetup).toHaveBeenCalledWith("frame_rate", false);
+    expect(await screen.findByRole("status")).toHaveTextContent("Frame Rate is set up and counting frames.");
     await vi.waitFor(() => expect(api.getHome.mock.calls.length).toBeGreaterThan(1));
     await user.click(screen.getByRole("button", { name: "Copy setup" }));
+    await vi.waitFor(() => expect(screen.getByRole("status")).toHaveTextContent(SETUP_COPIED));
     expect(api.homeSetupSteps).toHaveBeenCalledWith("frame_rate");
     await vi.waitFor(async () =>
       expect(await navigator.clipboard.readText()).toBe("sudo setcap cap_perfmon+ep /usr/local/lib/loadout/fps-probe"),
@@ -827,8 +829,8 @@ describe("Home", () => {
       });
       api.getHome.mockResolvedValue(withProgress(10));
       render(<Home {...routes()} remote={false} />);
-      const pc = await screen.findByRole("listitem", { name: "PC Loadout" });
-      const bar = () => within(pc).getByRole("progressbar");
+      const pc = await screen.findByRole("listitem", { name: "PC Rig" });
+      const bar = () => within(pc).getByRole("progressbar", { name: PC.text.caption });
       expect(bar()).toHaveAttribute("aria-valuenow", "10");
       expect(bar().querySelector(".xp-fill")).toHaveStyle({ width: "10%" });
 
@@ -856,6 +858,25 @@ describe("Home", () => {
   it("groups XP as the cabin does", () => {
     expect(grouped(2340)).toBe("2,340");
     expect(grouped(0)).toBe("0");
+  });
+
+  it("a reload keeps each slow tile on screen until its new read lands, never Loading…", async () => {
+    const retry = { label: "Read again", action: { kind: "retry" }, primary: false } as const;
+    api.getHome.mockResolvedValue({
+      ...PAGE,
+      slots: PAGE.slots.map((s) =>
+        s.module === "pc_loadout" ? { ...s, tile: { kind: "view", view: { ...PC, buttons: [retry, ...PC.buttons] } } } : s,
+      ),
+    });
+    const user = userEvent.setup();
+    render(<Home {...routes()} remote={false} />);
+    expect(await within(await screen.findByRole("listitem", { name: "PC Rig" })).findByText("RTX 4070")).toBeVisible();
+    const layoutReads = api.getHomeLayout.mock.calls.length;
+    api.getHomeSlot.mockImplementation(() => new Promise(() => {}));
+    await user.click(within(tile("PC Rig")).getByRole("button", { name: "Read again" }));
+    await vi.waitFor(() => expect(api.getHomeLayout.mock.calls.length).toBeGreaterThan(layoutReads));
+    expect(within(tile("PC Rig")).getByText("RTX 4070")).toBeVisible();
+    expect(within(tile("PC Rig")).queryByText("Loading…")).toBeNull();
   });
 
   it("renders Home heading and 3 slot frames while slow slots are still loading, never Loading Home…", async () => {

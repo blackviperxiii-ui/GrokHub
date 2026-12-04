@@ -17,7 +17,7 @@ Electron is a Chromium tax. Tauri is still a webview wrapping the same TypeScrip
 | `grokhub` | `grokhub-app` | Native cabin (egui). Chat, devices, memory, settings, host. Embeds the hub. |
 | `grokhub-hub` | `grokhub-hub` | Same `/v1` LAN hub as a standalone process (Android / second box). |
 
-Shared crate: `grokhub-core` — pair codes, hub state, frames, inhabit, redaction, chat/xAI helpers.
+Shared crate: `nyx-core` — pair codes, hub state, frames, inhabit, redaction, chat/xAI helpers.
 
 ## Forbidden
 

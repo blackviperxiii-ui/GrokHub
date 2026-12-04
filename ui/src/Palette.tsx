@@ -20,34 +20,10 @@ import { SECTION_LABELS, sections, type Section } from "./sections";
 import { PRODUCT_NAME } from "./brand";
 import { RAIL_SECTIONS, type RailPrefs, type RailSectionDef, type RailSectionId } from "./railPrefs";
 import { useModalFocus } from "./ui";
+import { VIEW_LABELS, hasPage, pageViews, views, type View } from "./features/views/viewRegistry";
 
-export type { RailPrefs, RailSectionDef, RailSectionId };
-export { RAIL_SECTIONS };
-
-export type View =
-  | "home"
-  | "objectives"
-  | "chat"
-  | "code"
-  | "command"
-  | "history"
-  | "pulse"
-  | "journal"
-  | "meetings"
-  | "automations"
-  | "agents"
-  | "team"
-  | "memory"
-  | "skills"
-  | "connectors"
-  | "marketplace"
-  | "settings"
-  | "library"
-  | "mods"
-  | "workboard"
-  | "devices"
-  | "fleet"
-  | "updates";
+export type { RailPrefs, RailSectionDef, RailSectionId, View };
+export { RAIL_SECTIONS, VIEW_LABELS, hasPage, pageViews, views };
 
 /** What a palette row does. */
 export type PaletteAction =
@@ -101,80 +77,6 @@ function chipRow(chip: QuickChip, views: readonly View[]): PaletteRow | null {
   return view ? { label, chip, action: { kind: "view", view } } : null;
 }
 
-export const VIEW_LABELS: Record<View, string> = {
-  home: "Home",
-  objectives: "Objectives",
-  chat: "Chat",
-  code: "Code",
-  command: "Command line",
-  history: "History",
-  pulse: "Pulse",
-  journal: "Journal",
-  meetings: "Meetings",
-  automations: "Automations",
-  agents: "Agents",
-  team: "Team",
-  memory: "Personal",
-  skills: "Skills",
-  connectors: "MCPs & Connectors",
-  marketplace: "Marketplace",
-  settings: "Settings",
-  workboard: "Workboard",
-  devices: "Devices",
-  fleet: "Fleet",
-  library: "Library",
-  mods: "Mods",
-  updates: "Updates & Drivers",
-};
-
-/** The pages this platform shows, in tab order. Code, History and the journal
- * are this computer's files, so the web app leaves them on the desktop (a
- * browser sees only the chats it started); Devices is about this computer's
- * Web access, so only a desktop that has it shows it, and Fleet (the computers
- * that joined this one) sits beside it. */
-export function views(caps: Capabilities): View[] {
-  return [
-    "home",
-    "chat",
-    ...(caps.code && !caps.remote ? (["code"] as const) : []),
-    ...(caps.remote ? [] : (["history"] as const)),
-    ...(caps.pulse ? (["pulse"] as const) : []),
-    ...(caps.remote ? [] : (["journal", "meetings"] as const)),
-    "automations",
-    "agents",
-    ...(caps.remote ? [] : (["team"] as const)),
-    "memory",
-    "skills",
-    "connectors",
-    ...(caps.plugins ? (["marketplace"] as const) : []),
-    "workboard",
-    ...(caps.webAccess && !caps.remote ? (["devices", "fleet"] as const) : []),
-    ...(caps.library ? (["library"] as const) : []),
-    ...(caps.mods && !caps.remote ? (["mods"] as const) : []),
-    "settings",
-  ];
-}
-
-/** Every page the palette opens: the tabs, Objectives right after Home, the
- * Command line right after Code, and Updates & Drivers (this computer's
- * drivers, so not in the web app) right before Settings. Home's tiles open
- * Objectives and Updates & Drivers too. */
-export function pageViews(caps: Capabilities): View[] {
-  const tabs = views(caps);
-  const at = tabs.indexOf("home") + 1;
-  const pages: View[] = [...tabs.slice(0, at), "objectives", ...tabs.slice(at)];
-  const code = pages.indexOf("code");
-  const withCommand: View[] = code < 0 ? pages : [...pages.slice(0, code + 1), "command", ...pages.slice(code + 1)];
-  if (caps.remote) return withCommand;
-  const settings = withCommand.indexOf("settings");
-  return [...withCommand.slice(0, settings), "updates", ...withCommand.slice(settings)];
-}
-
-/** Whether this app has `view` to open. */
-export function hasPage(caps: Capabilities, view: View): boolean {
-  return pageViews(caps).includes(view);
-}
-
 /** Pins for the rail. Omitted means nothing is pinned. */
 export type RailNavOpts = Pick<RailPrefs, "pinned">;
 
@@ -206,10 +108,16 @@ export function railSections(caps: Capabilities, opts: RailNavOpts = { pinned: [
  * finds Appearance instead of only offering to ask. Shell-only: the cabin's
  * table in paletteSynonyms.json stays as the cabin had it. */
 const SECTION_WORDS: Partial<Record<Section, readonly string[]>> = {
+  general: ["autostart", "start at login", "summon", "notifications", "desktop control", "halt"],
   appearance: ["theme", "dark mode", "light mode", "colors", "text size", "reduce motion"],
-  account: ["api key"],
+  account: ["api key", "grok", "profile"],
+  defaults: ["workspace", "work folder", "approvals", "thinking", "thoughts"],
+  behavior: ["tray", "dock", "quiet hours", "autocomplete", "suggestions", "memory retention", "archive"],
+  personality: ["voice", "tone", "adults", "18+", "heat"],
   aiModels: ["provider"],
+  webAccess: ["remote", "phone", "browser", "pair"],
   errorReports: ["errors", "crash", "self heal", "heal", "bug report"],
+  about: ["version", "updates", "changelog"],
 };
 
 /** The rows for `query`, in order: suggestions (while nothing is typed),

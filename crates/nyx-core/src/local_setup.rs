@@ -1,0 +1,1967 @@
+//! The onboarding wizard's local AI step: what this machine has and which
+//! on-device model fits it. Pure: the cabin reads the hardware (memory, disk,
+//! `nvidia-smi`) and hands the text here.
+
+pub use crate::local_picker::CpuSimd;
+use crate::local_picker::{self, Profile};
+use serde::Deserialize;
+use std::collections::HashMap;
+use std::sync::LazyLock;
+
+/// What the wizard found on this machine. Zero means unknown.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Hardware {
+    /// The GPU's name, empty when none was found.
+    pub gpu: String,
+    pub vram_mb: u64,
+    pub ram_mb: u64,
+    /// Free space on the drive the models folder is on.
+    pub free_disk_mb: u64,
+    pub disk_kind: crate::local_profile::DiskKind,
+    pub ram_speed_mhz: Option<u32>,
+}
+
+/// Usable memory (MiB) a model needs to be Recommended on each kind of
+/// memory. `None`: never Recommended there.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+pub struct Budgets {
+    pub gpu: Option<u64>,
+    pub unified: Option<u64>,
+    pub cpu: Option<u64>,
+}
+
+/// Rough generation speed (tok/s) on each kind of memory.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+pub struct TokS {
+    pub gpu: u32,
+    pub unified: u32,
+    pub cpu: u32,
+}
+
+/// What a catalog model is for. Only [`ModelKind::Chat`] counts toward the
+/// [`STANDARD_MODEL_CAP`]; [`ModelKind::Big`] and every other kind sit outside it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ModelKind {
+    /// A standard chat model (counts toward [`STANDARD_MODEL_CAP`]).
+    #[default]
+    Chat,
+    /// A large expert-offloaded chat model (outside [`STANDARD_MODEL_CAP`]).
+    Big,
+    /// A speculative-decoding draft model for one chat model.
+    Drafter,
+    /// The image reader a chat model needs to see pictures.
+    VisionProjector,
+    /// Makes pictures.
+    Image,
+    /// Checks pictures and picture asks before anything is shown.
+    ImageGuard,
+    /// Turns speech into text.
+    SpeechToText,
+    /// Reads text aloud.
+    TextToSpeech,
+    /// Turns text into search vectors.
+    Embed,
+    /// Re-orders search results.
+    Rerank,
+    /// Reads text out of pictures and scans.
+    Ocr,
+    /// A small classifier the app's own checks run.
+    Guard,
+}
+
+/// The tab a kind lists under in Download models.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ModelTab {
+    Chat,
+    Drafts,
+    Image,
+    Voice,
+    Other,
+}
+
+impl ModelTab {
+    pub const ALL: [ModelTab; 5] = [
+        ModelTab::Chat,
+        ModelTab::Drafts,
+        ModelTab::Image,
+        ModelTab::Voice,
+        ModelTab::Other,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ModelTab::Chat => "Chat",
+            ModelTab::Drafts => "Drafts",
+            ModelTab::Image => "Image",
+            ModelTab::Voice => "Voice",
+            ModelTab::Other => "Other",
+        }
+    }
+}
+
+impl ModelKind {
+    pub fn tab(self) -> ModelTab {
+        match self {
+            ModelKind::Chat | ModelKind::Big => ModelTab::Chat,
+            ModelKind::Drafter => ModelTab::Drafts,
+            ModelKind::Image | ModelKind::ImageGuard => ModelTab::Image,
+            ModelKind::SpeechToText | ModelKind::TextToSpeech => ModelTab::Voice,
+            ModelKind::VisionProjector
+            | ModelKind::Embed
+            | ModelKind::Rerank
+            | ModelKind::Ocr
+            | ModelKind::Guard => ModelTab::Other,
+        }
+    }
+}
+
+/// The job a catalog row is for, shown in Download models. Stored beside
+/// [`LocalModel`] (not on it): the download tests build a [`LocalModel`] by
+/// hand, and that file is not part of a catalog change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum UseCase {
+    #[default]
+    GeneralChat,
+    Coding,
+    Reasoning,
+    Vision,
+    ImageGen,
+    VideoGen,
+    /// Speech to text and text to speech.
+    Voice,
+}
+
+impl UseCase {
+    pub fn label(self) -> &'static str {
+        match self {
+            UseCase::GeneralChat => "General chat",
+            UseCase::Coding => "Coding",
+            UseCase::Reasoning => "Reasoning",
+            UseCase::Vision => "Vision",
+            UseCase::ImageGen => "Image gen",
+            UseCase::VideoGen => "Video gen",
+            UseCase::Voice => "Voice",
+        }
+    }
+}
+
+/// The most standard (chat) models the catalog lists. Specialty kinds don't
+/// count.
+pub const STANDARD_MODEL_CAP: usize = 26;
+
+/// Who removed the model's refusals, and how.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Abliteration {
+    /// The publisher of the uncensored build (`huihui-ai`, `llmfan46`).
+    pub by: &'static str,
+    /// `abliteration` or `heretic`.
+    pub method: &'static str,
+}
+
+/// How a downloaded file is checked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileCheck {
+    /// The Hugging Face LFS oid, lowercase hex.
+    Sha256(&'static str),
+    /// The git blob oid (SHA-1 of `blob <len>\0` and the bytes): a small
+    /// file kept in git, outside LFS, has no SHA-256 in the listing.
+    GitOid(&'static str),
+}
+
+/// A further file a model needs besides its main `file`: a speech model's
+/// decoder and token list, or an image model's text encoder and VAE.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModelPart {
+    pub repo: &'static str,
+    /// The name in the repo.
+    pub remote_file: &'static str,
+    /// The path on disk, under the model's folder.
+    pub file: &'static str,
+    pub check: FileCheck,
+    /// Exact size, for progress across the parts.
+    pub bytes: u64,
+}
+
+/// Whether speed/fit numbers for a row came from published measurements or
+/// still await a run on this machine.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Evidence {
+    Published,
+    #[default]
+    None,
+}
+
+/// Where a shard stays while running (memory vs streamed from disk).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ShardPlace {
+    #[default]
+    Mem,
+    Disk,
+}
+
+/// One GGUF shard of a split model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModelShard {
+    pub file: &'static str,
+    pub sha256: &'static str,
+    pub bytes: u64,
+    pub place: ShardPlace,
+}
+
+/// One on-device model in `data/local_catalog.toml`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalModel {
+    pub id: &'static str,
+    pub name: &'static str,
+    /// The Hugging Face repo and GGUF file it downloads from.
+    pub repo: &'static str,
+    /// Optional git revision in `repo` (defaults to `"main"`).
+    pub revision: Option<&'static str>,
+    /// Optional uploader name (checked alongside repo owner for new rows).
+    pub uploader: Option<&'static str>,
+    pub file: &'static str,
+    /// The name in the repo when it isn't `file` (see [`LocalModel::remote_name`]).
+    pub remote_file: Option<&'static str>,
+    /// The file's pinned SHA-256 (its LFS oid).
+    pub sha256: &'static str,
+    pub download_mb: u64,
+    pub quant: &'static str,
+    pub license: &'static str,
+    pub badges: &'static [&'static str],
+    /// The hardware tier it is the default for (`T1`…`T4`).
+    pub tier: &'static str,
+    /// The router tier it serves (`route::local::TIERS`).
+    pub route: &'static str,
+    pub ctx_default: u32,
+    /// Weights + KV at `ctx_default` + overhead, in MiB.
+    pub run_mb: u64,
+    pub needs_avx2: bool,
+    pub min_llama_build: Option<u32>,
+    /// Offered, never picked for the user.
+    pub optional: bool,
+    /// Listed in Download models. `offered = false` keeps a row out of the
+    /// list (and "Download all") until it is on disk, for a model nothing
+    /// in the app uses yet.
+    pub offered: bool,
+    /// A speculative-decoding drafter, not a model to chat with.
+    pub is_drafter: bool,
+    /// What the model is for.
+    pub kind: ModelKind,
+    /// For a drafter or vision projector: the catalog id it works with.
+    pub pairs_with: Option<&'static str>,
+    /// Set on every uncensored build; a chat model without it can't ship.
+    pub abliterated: Option<Abliteration>,
+    /// Share (0-100) of the refusal check's prompts it answered, once measured.
+    pub refusal_score: Option<u8>,
+    /// The id of its drafter, when it has one.
+    pub drafter: Option<&'static str>,
+    /// The id of its vision projector, when it has one.
+    pub projector: Option<&'static str>,
+    pub min_budget: Budgets,
+    pub tok_s: TokS,
+    /// Files it needs besides `file`, downloaded after it; empty for a GGUF.
+    pub parts: &'static [ModelPart],
+    /// What it is good at (`local_skills`); unset scores are worked out.
+    pub skills: crate::local_skills::Skills,
+    /// What the catalog knows of it before it runs here.
+    pub profile: LocalProfile,
+    /// Optional vetted chat template file under `data/templates/`.
+    pub template_file: Option<&'static str>,
+    /// Expected lowercase hex SHA-256 of `template_file`.
+    pub template_sha256: Option<&'static str>,
+    /// Whether published benchmarks exist for this row.
+    pub evidence: Evidence,
+    /// Total RAM+VRAM budget (MiB) when expert-offloaded across `shards`.
+    pub mem_mb: Option<u64>,
+    /// Disk footprint (MiB) for split/offloaded rows.
+    pub disk_mb: Option<u64>,
+    /// Optional URL to the model's license text.
+    pub license_url: Option<&'static str>,
+    /// Split GGUF shards (`[[model.shards]]`), empty for single-file rows.
+    pub shards: &'static [ModelShard],
+    /// Optional catalog version marker indicating when the row was added.
+    pub added_after: Option<u32>,
+    /// Launch with llama.cpp `--fit on` first before computed offload fallback.
+    pub fit: bool,
+}
+
+/// A chat model's built-in profile, derived by `.github/scripts/local_profiles.py`
+/// from the catalog row. Every figure is an estimate until measured (the row's
+/// `estimate` list says which); the speed test replaces any tok/s here.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LocalProfile {
+    /// The context window it was trained for, in tokens, known before download.
+    pub ctx_max: Option<u32>,
+    /// Generation speed on each hardware tier's reference GPU, where it fits.
+    pub tok_s_tier: TierSpeeds,
+    /// Light enough to run beside a game and good enough to be worth it: the
+    /// gaming swap's pick.
+    pub gaming_safe: bool,
+}
+
+/// Estimated tok/s per hardware tier (`autotune::device::Tier`); `None` where
+/// the model doesn't fit that tier's VRAM.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct TierSpeeds {
+    #[serde(rename = "T1")]
+    pub t1: Option<u32>,
+    #[serde(rename = "T2")]
+    pub t2: Option<u32>,
+    #[serde(rename = "T3")]
+    pub t3: Option<u32>,
+    #[serde(rename = "T4")]
+    pub t4: Option<u32>,
+}
+
+impl TierSpeeds {
+    pub fn for_tier(&self, tier: crate::autotune::device::Tier) -> Option<u32> {
+        use crate::autotune::device::Tier;
+        match tier {
+            Tier::T0 => None,
+            Tier::T1 => self.t1,
+            Tier::T2 => self.t2,
+            Tier::T3 => self.t3,
+            Tier::T4 => self.t4,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct CatalogFile {
+    /// Raised with every catalog change, so a newer signed catalog from a
+    /// release can replace the one built in (`catalog_update`).
+    #[serde(default)]
+    version: u32,
+    model: Vec<CatalogRow>,
+}
+
+#[derive(Deserialize)]
+struct CatalogRow {
+    id: String,
+    name: String,
+    repo: String,
+    #[serde(default)]
+    revision: Option<String>,
+    #[serde(default)]
+    uploader: Option<String>,
+    #[serde(default)]
+    file: Option<String>,
+    #[serde(default)]
+    remote_file: Option<String>,
+    #[serde(default)]
+    sha256: Option<String>,
+    #[serde(default)]
+    download_mb: Option<u64>,
+    quant: String,
+    license: String,
+    #[serde(default)]
+    license_url: Option<String>,
+    #[serde(default)]
+    badges: Vec<String>,
+    tier: String,
+    route: String,
+    ctx_default: u32,
+    run_mb: u64,
+    needs_avx2: bool,
+    min_llama_build: Option<u32>,
+    #[serde(default)]
+    optional: bool,
+    #[serde(default = "offered_default")]
+    offered: bool,
+    #[serde(default)]
+    role: Option<String>,
+    #[serde(default)]
+    kind: Option<ModelKind>,
+    /// The job this row is for. Missing on an older signed catalog, which
+    /// then reads as general chat.
+    #[serde(default)]
+    use_case: UseCase,
+    #[serde(default)]
+    pairs_with: Option<String>,
+    #[serde(default)]
+    abliterated: Option<AbliterationRow>,
+    #[serde(default)]
+    refusal_score: Option<u8>,
+    #[serde(default)]
+    drafter: Option<String>,
+    #[serde(default)]
+    projector: Option<String>,
+    min_budget: Budgets,
+    tok_s: TokS,
+    #[serde(default)]
+    ctx_max: Option<u32>,
+    #[serde(default)]
+    tok_s_tier: TierSpeeds,
+    #[serde(default)]
+    gaming_safe: bool,
+    #[serde(default)]
+    parts: Vec<PartRow>,
+    #[serde(default)]
+    shards: Vec<ShardRow>,
+    #[serde(default)]
+    skills: crate::local_skills::Skills,
+    #[serde(default)]
+    template_file: Option<String>,
+    #[serde(default)]
+    template_sha256: Option<String>,
+    #[serde(default)]
+    evidence: Evidence,
+    #[serde(default)]
+    mem_mb: Option<u64>,
+    #[serde(default)]
+    disk_mb: Option<u64>,
+    #[serde(default)]
+    added_after: Option<u32>,
+    #[serde(default)]
+    fit: bool,
+}
+
+/// `[[model.shards]]`: one GGUF shard in a split model.
+#[derive(Deserialize)]
+struct ShardRow {
+    file: String,
+    sha256: String,
+    bytes: u64,
+    #[serde(default)]
+    place: ShardPlace,
+}
+
+/// `[[model.parts]]`: one of `sha256` (LFS) or `git_oid` (a small git file).
+#[derive(Deserialize)]
+struct PartRow {
+    #[serde(default)]
+    repo: Option<String>,
+    remote_file: String,
+    file: String,
+    #[serde(default)]
+    sha256: Option<String>,
+    #[serde(default)]
+    git_oid: Option<String>,
+    bytes: u64,
+}
+
+#[derive(Deserialize)]
+struct AbliterationRow {
+    by: String,
+    method: String,
+}
+
+const CATALOG_TOML: &str = include_str!("../data/local_catalog.toml");
+
+const VETTED_TEMPLATES: &[(&str, &str)] = &[(
+    "chatml.jinja",
+    include_str!("../data/templates/chatml.jinja"),
+)];
+
+/// Embedded vetted template text for `file` under `data/templates/`.
+pub fn vetted_template(file: &str) -> Option<&'static str> {
+    if file.is_empty() || file.contains('/') || file.contains('\\') || file.contains("..") {
+        return None;
+    }
+    VETTED_TEMPLATES
+        .iter()
+        .find(|(name, _)| *name == file)
+        .map(|(_, body)| *body)
+}
+
+/// Verify a pinned template's name, SHA-256, and safety scan, materialize it
+/// under `{config_dir}/templates/{file}`, and return that path.
+pub fn resolve_vetted_template(
+    file: &str,
+    expected_sha256: Option<&str>,
+    config_dir: &std::path::Path,
+) -> Result<std::path::PathBuf, String> {
+    let body = vetted_template(file).ok_or_else(|| format!("unknown vetted template: {file}"))?;
+    let want = expected_sha256
+        .ok_or_else(|| format!("pinned template {file} is missing template_sha256"))?;
+    let got = crate::model_download::sha256_hex(body.as_bytes());
+    if !got.eq_ignore_ascii_case(want) {
+        return Err(format!(
+            "vetted template {file} checksum mismatch: expected {want}, got {got}"
+        ));
+    }
+    if let crate::gguf_scan::Scan::Hostile(why) = crate::gguf_scan::scan_template(body) {
+        return Err(format!("vetted template {file} failed safety scan: {why}"));
+    }
+    let dir = config_dir.join("templates");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("template dir {}: {e}", dir.display()))?;
+    let path = dir.join(file);
+    let up_to_date = std::fs::read(&path)
+        .map(|existing| existing == body.as_bytes())
+        .unwrap_or(false);
+    if !up_to_date {
+        std::fs::write(&path, body.as_bytes())
+            .map_err(|e| format!("write template {}: {e}", path.display()))?;
+    }
+    Ok(path)
+}
+
+fn offered_default() -> bool {
+    true
+}
+
+fn leak(s: String) -> &'static str {
+    s.leak()
+}
+
+pub(crate) fn valid_rel_file(file: &str) -> bool {
+    !file.is_empty()
+        && !file.starts_with('/')
+        && !file.contains('\\')
+        && !file
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+}
+
+fn to_parsed(r: CatalogRow) -> Option<(LocalModel, UseCase)> {
+    let job = r.use_case;
+    // The older `role = "drafter"` still marks a drafter.
+    let kind = r.kind.unwrap_or(if r.role.as_deref() == Some("drafter") {
+        ModelKind::Drafter
+    } else {
+        ModelKind::Chat
+    });
+    let repo = leak(r.repo);
+    // Validate split GGUF shards when present; every shard must have a safe
+    // relative path, a non-empty hash, and a positive byte count.
+    let mut shards_vec = Vec::with_capacity(r.shards.len());
+    for s in r.shards {
+        if !valid_rel_file(&s.file) || s.sha256.is_empty() || s.bytes == 0 {
+            return None;
+        }
+        shards_vec.push(ModelShard {
+            file: leak(s.file),
+            sha256: leak(s.sha256),
+            bytes: s.bytes,
+            place: s.place,
+        });
+    }
+    let shard_mb = (!shards_vec.is_empty()).then(|| {
+        shards_vec
+            .iter()
+            .map(|s| s.bytes)
+            .sum::<u64>()
+            .div_ceil(1_024 * 1_024)
+    });
+    let file = match r.file {
+        Some(f) if valid_rel_file(&f) => leak(f),
+        None if !shards_vec.is_empty() => shards_vec[0].file,
+        _ => return None,
+    };
+    let sha256 = match r.sha256 {
+        Some(h) if !h.is_empty() => leak(h),
+        None if !shards_vec.is_empty() => shards_vec[0].sha256,
+        _ => return None,
+    };
+    let download_mb = match (r.download_mb, shard_mb) {
+        (Some(mb), _) => mb,
+        (None, Some(mb)) => mb,
+        (None, None) => return None,
+    };
+    let shards: &'static [ModelShard] = shards_vec.leak();
+    // A part with neither check, or both, would download unchecked:
+    // the row is dropped (a test pins that every row loads).
+    let parts = r
+        .parts
+        .into_iter()
+        .map(|p| {
+            let check = match (p.sha256, p.git_oid) {
+                (Some(h), None) => FileCheck::Sha256(leak(h)),
+                (None, Some(o)) => FileCheck::GitOid(leak(o)),
+                _ => return None,
+            };
+            Some(ModelPart {
+                repo: p.repo.map(leak).unwrap_or(repo),
+                remote_file: leak(p.remote_file),
+                file: leak(p.file),
+                check,
+                bytes: p.bytes,
+            })
+        })
+        .collect::<Option<Vec<_>>>()?
+        .leak();
+    let (template_file, template_sha256) = match (r.template_file, r.template_sha256) {
+        (None, None) => (None, None),
+        (Some(file), Some(hash)) => {
+            let body = vetted_template(&file)?;
+            let got = crate::model_download::sha256_hex(body.as_bytes());
+            if !got.eq_ignore_ascii_case(&hash) {
+                return None;
+            }
+            if crate::gguf_scan::scan_template(body) != crate::gguf_scan::Scan::Clean {
+                return None;
+            }
+            (Some(leak(file)), Some(leak(hash)))
+        }
+        _ => return None,
+    };
+    Some((
+        LocalModel {
+            id: leak(r.id),
+            name: leak(r.name),
+            repo,
+            revision: r.revision.filter(|s| !s.trim().is_empty()).map(leak),
+            uploader: r.uploader.filter(|s| !s.trim().is_empty()).map(leak),
+            file,
+            remote_file: r.remote_file.map(leak),
+            sha256,
+            download_mb,
+            quant: leak(r.quant),
+            license: leak(r.license),
+            license_url: r.license_url.filter(|s| !s.trim().is_empty()).map(leak),
+            badges: r.badges.into_iter().map(leak).collect::<Vec<_>>().leak(),
+            tier: leak(r.tier),
+            route: leak(r.route),
+            ctx_default: r.ctx_default,
+            run_mb: r.run_mb,
+            needs_avx2: r.needs_avx2,
+            min_llama_build: r.min_llama_build,
+            optional: r.optional,
+            offered: r.offered,
+            is_drafter: kind == ModelKind::Drafter,
+            kind,
+            pairs_with: r.pairs_with.map(leak),
+            abliterated: r.abliterated.map(|a| Abliteration {
+                by: leak(a.by),
+                method: leak(a.method),
+            }),
+            refusal_score: r.refusal_score,
+            drafter: r.drafter.map(leak),
+            projector: r.projector.map(leak),
+            min_budget: r.min_budget,
+            tok_s: r.tok_s,
+            profile: LocalProfile {
+                ctx_max: r.ctx_max,
+                tok_s_tier: r.tok_s_tier,
+                gaming_safe: r.gaming_safe,
+            },
+            parts,
+            skills: r.skills,
+            template_file,
+            template_sha256,
+            evidence: r.evidence,
+            mem_mb: r.mem_mb,
+            disk_mb: r.disk_mb,
+            shards,
+            added_after: r.added_after,
+            fit: r.fit,
+        },
+        job,
+    ))
+}
+
+/// A whole catalog: its version and every row, or `None` when it doesn't
+/// parse, any row doesn't load, or it has no default chat model. A catalog
+/// from outside the app is used only whole.
+struct LoadedCatalog {
+    version: u32,
+    models: Vec<LocalModel>,
+    jobs: HashMap<&'static str, UseCase>,
+}
+
+fn parse_loaded(text: &str) -> Option<LoadedCatalog> {
+    let file = toml::from_str::<CatalogFile>(text).ok()?;
+    let version = file.version;
+    let mut models = Vec::new();
+    let mut jobs = HashMap::new();
+    for row in file.model {
+        let (model, job) = to_parsed(row)?;
+        jobs.insert(model.id, job);
+        models.push(model);
+    }
+    models
+        .iter()
+        .any(|m| m.is_chat() && !m.optional)
+        .then_some(LoadedCatalog {
+            version,
+            models,
+            jobs,
+        })
+}
+
+pub(crate) fn parse_catalog(text: &str) -> Option<(u32, Vec<LocalModel>)> {
+    parse_loaded(text).map(|loaded| (loaded.version, loaded.models))
+}
+
+pub(crate) fn bundled_models() -> Vec<LocalModel> {
+    parse_loaded(CATALOG_TOML).map_or_else(Vec::new, |loaded| loaded.models)
+}
+
+fn active_catalog() -> &'static LoadedCatalog {
+    static LOADED: LazyLock<LoadedCatalog> = LazyLock::new(|| {
+        crate::catalog_update::saved(&crate::paths::config_dir())
+            .and_then(|text| parse_loaded(&text))
+            .or_else(|| parse_loaded(CATALOG_TOML))
+            .unwrap_or(LoadedCatalog {
+                version: 0,
+                models: Vec::new(),
+                jobs: HashMap::new(),
+            })
+    });
+    &LOADED
+}
+
+/// The version of the catalog built into this app.
+pub fn bundled_version() -> u32 {
+    // Parsed once: parsing keeps the catalog's strings for the run.
+    static VERSION: LazyLock<u32> =
+        LazyLock::new(|| parse_loaded(CATALOG_TOML).map_or(0, |loaded| loaded.version));
+    *VERSION
+}
+
+/// Every catalog row, biggest first. Parsed once; the strings live for the
+/// run. A newer signed catalog saved from a release wins over the built-in
+/// one; anything else uses the built-in one (a test pins that it parses).
+pub fn local_models() -> &'static [LocalModel] {
+    &active_catalog().models
+}
+
+/// The job named on the shipped (or saved) catalog row, or general chat
+/// when `id` was built by hand and never parsed.
+pub fn use_case(id: &str) -> UseCase {
+    active_catalog()
+        .jobs
+        .get(id)
+        .copied()
+        .unwrap_or(UseCase::GeneralChat)
+}
+
+impl LocalModel {
+    /// Calls tools (the catalog's `tools` badge).
+    pub fn tools(&self) -> bool {
+        self.badges.contains(&"tools")
+    }
+
+    /// The file's name in the Hugging Face repo: `remote_file` when set, else
+    /// `file`. Several repos ship the same name, so a drafter can download
+    /// under a name of its own.
+    pub fn remote_name(&self) -> &'static str {
+        self.remote_file.unwrap_or(self.file)
+    }
+
+    /// The git revision in `repo` (`"main"` when unset).
+    pub fn revision_or_main(&self) -> &'static str {
+        self.revision.unwrap_or("main")
+    }
+
+    /// A model you chat with: standard `chat` models and expert-offloaded
+    /// `big` models, never a drafter, voice, image or other specialty row.
+    pub fn is_chat(&self) -> bool {
+        matches!(self.kind, ModelKind::Chat | ModelKind::Big)
+    }
+
+    /// Its safety training was removed (the catalog's `abliterated` record).
+    pub fn uncensored(&self) -> bool {
+        self.abliterated.is_some()
+    }
+
+    /// First shard placed on SSD/disk (`place = "disk"`), for `--ple`.
+    pub fn disk_shard(&self) -> Option<&'static ModelShard> {
+        self.shards.iter().find(|s| s.place == ShardPlace::Disk)
+    }
+
+    /// Whether `file_name` is this model's entry file (`file` or first shard).
+    pub fn matches_entry_file(&self, file_name: &str) -> bool {
+        (!self.file.is_empty() && self.file == file_name)
+            || self.shards.first().is_some_and(|s| s.file == file_name)
+    }
+
+    /// Whether `file_name` belongs to this model (`file` or any shard).
+    pub fn owns_file(&self, file_name: &str) -> bool {
+        self.matches_entry_file(file_name) || self.shards.iter().any(|s| s.file == file_name)
+    }
+}
+
+/// What a model file's name says when its safety training was removed. The
+/// one list every 18+ path and the picker read.
+pub const UNCENSORED_MARKS: [&str; 4] = ["abliterat", "uncensor", "decensor", "heretic"];
+
+/// A model file name carries an [`UNCENSORED_MARKS`] word. A stock build
+/// (a plain Hermes 4, Qwen or Gemma file) has none, so it is never uncensored.
+pub fn name_says_uncensored(file_name: &str) -> bool {
+    let lower = file_name.to_ascii_lowercase();
+    UNCENSORED_MARKS.iter().any(|w| lower.contains(w))
+}
+
+/// `file_name` is an uncensored build: a catalog row with its `abliterated`
+/// record (whatever its display name says), or any file whose name carries an
+/// uncensored mark. The single source of truth for what may answer an 18+
+/// turn.
+pub fn file_is_uncensored(file_name: &str) -> bool {
+    local_models()
+        .iter()
+        .find(|m| m.matches_entry_file(file_name))
+        .is_some_and(LocalModel::uncensored)
+        || name_says_uncensored(file_name)
+}
+
+/// A catalog id; an older install (a Qwen 2.5 or stock Gemma 4 id) finds
+/// nothing and loads by file.
+pub fn model_by_id(id: &str) -> Option<&'static LocalModel> {
+    local_models().iter().find(|m| m.id == id)
+}
+
+/// The standard models: what you chat with, the ones the chat cap counts.
+pub fn standard_models() -> impl Iterator<Item = &'static LocalModel> {
+    standard_models_in(local_models())
+}
+
+/// Standard (`chat`) models inside `catalog`.
+pub fn standard_models_in(catalog: &[LocalModel]) -> impl Iterator<Item = &LocalModel> {
+    catalog.iter().filter(|m| counts_toward_cap(m))
+}
+
+/// Large (`big`) models that live outside [`STANDARD_MODEL_CAP`].
+pub fn big_models() -> impl Iterator<Item = &'static LocalModel> {
+    big_models_in(local_models())
+}
+
+/// Large (`big`) models inside `catalog`.
+pub fn big_models_in(catalog: &[LocalModel]) -> impl Iterator<Item = &LocalModel> {
+    catalog.iter().filter(|m| m.kind == ModelKind::Big)
+}
+
+/// Only [`ModelKind::Chat`] rows use up the cap; [`ModelKind::Big`], drafters,
+/// projectors, image, voice and the rest don't.
+pub fn counts_toward_cap(m: &LocalModel) -> bool {
+    m.kind == ModelKind::Chat
+}
+
+/// Free disk kept spare after a download.
+pub const DISK_HEADROOM_MB: u64 = 2_048;
+
+/// Total download size (MiB): sum of shard bytes (rounded up to MiB) when
+/// `shards` is non-empty, else `m.download_mb`.
+pub fn total_download_mb(m: &LocalModel) -> u64 {
+    if m.shards.is_empty() {
+        m.download_mb
+    } else {
+        m.shards
+            .iter()
+            .map(|s| s.bytes)
+            .sum::<u64>()
+            .div_ceil(1_024 * 1_024)
+    }
+}
+
+/// Free disk a model needs: its download (or shard sum) plus headroom.
+pub fn disk_needed_mb(m: &LocalModel) -> u64 {
+    total_download_mb(m) + DISK_HEADROOM_MB
+}
+
+/// Uploader organizations/accounts trusted for new catalog rows (`kind = "big"`
+/// or added after catalog version 8).
+pub const TRUSTED_UPLOADERS: &[&str] = &[
+    "Qwen",
+    "unsloth",
+    "AtomicChat",
+    "huihui-ai",
+    "mradermacher",
+    "bartowski",
+    "ISTA-DASLab",
+    "llmfan46",
+    "TrevorJS",
+    "ggml-org",
+    "IsValorum",
+];
+
+/// Validate that every new row (`kind == Big`, `added_after >= 8`, or in a
+/// catalog with `catalog_version >= 9`) not in `grandfathered` uses a repo
+/// owner and optional `uploader` in [`TRUSTED_UPLOADERS`].
+pub fn validate_trusted_uploaders(
+    models: &[LocalModel],
+    catalog_version: u32,
+    grandfathered: &[&str],
+) -> Result<(), String> {
+    let is_allowed = |name: &str| {
+        TRUSTED_UPLOADERS
+            .iter()
+            .any(|u| u.eq_ignore_ascii_case(name))
+    };
+    for m in models {
+        if grandfathered.contains(&m.id) {
+            continue;
+        }
+        let is_new = m.kind == ModelKind::Big
+            || m.added_after.is_some_and(|v| v >= 8)
+            || catalog_version >= 9;
+        if !is_new {
+            continue;
+        }
+        let repo_owner = m.repo.split('/').next().unwrap_or("");
+        if !is_allowed(repo_owner) {
+            return Err(format!(
+                "{}: repo owner '{repo_owner}' is outside TRUSTED_UPLOADERS",
+                m.id
+            ));
+        }
+        if let Some(uploader) = m.uploader
+            && !is_allowed(uploader)
+        {
+            return Err(format!(
+                "{}: uploader '{uploader}' is outside TRUSTED_UPLOADERS",
+                m.id
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The tier default for this machine: the picker's pre-selected model, or none
+/// (T0, cloud only).
+pub fn suggest(hw: &Hardware) -> Option<&'static LocalModel> {
+    suggest_for(hw, CpuSimd::detect())
+}
+
+pub fn suggest_for(hw: &Hardware, simd: CpuSimd) -> Option<&'static LocalModel> {
+    local_picker::preselected(&Profile::from_hardware(hw, simd))
+}
+
+/// Under 8 GB of RAM and no 4 GB GPU: the router's downshift ladder runs one tier lower.
+pub fn low_end(hw: &Hardware) -> bool {
+    hw.ram_mb < 8_192 && hw.vram_mb < 4_096
+}
+
+/// `4680` → "4.7 GB"; under 1 GB in MB.
+pub fn size_label(mb: u64) -> String {
+    if mb < 1_024 {
+        return format!("{mb} MB");
+    }
+    let tenths = (mb * 10 + 512) / 1_024;
+    if tenths.is_multiple_of(10) {
+        format!("{} GB", tenths / 10)
+    } else {
+        format!("{}.{} GB", tenths / 10, tenths % 10)
+    }
+}
+
+/// "NVIDIA GeForce RTX 4070 (12 GB), 32 GB RAM, 220 GB free".
+pub fn hardware_line(hw: &Hardware) -> String {
+    let gpu = if hw.gpu.trim().is_empty() {
+        "No GPU found".to_string()
+    } else if hw.vram_mb > 0 {
+        format!("{} ({})", hw.gpu.trim(), size_label(hw.vram_mb))
+    } else {
+        hw.gpu.trim().to_string()
+    };
+    let ram = if hw.ram_mb > 0 {
+        format!("{} RAM", size_label(hw.ram_mb))
+    } else {
+        "RAM unknown".into()
+    };
+    let disk = if hw.free_disk_mb > 0 {
+        format!("{} free", size_label(hw.free_disk_mb))
+    } else {
+        "free disk unknown".into()
+    };
+    format!("{gpu}, {ram}, {disk}")
+}
+
+/// What the wizard suggests, with the download size and the disk it needs.
+pub fn suggestion_line(hw: &Hardware) -> String {
+    suggestion_line_for(hw, CpuSimd::detect())
+}
+
+pub fn suggestion_line_for(hw: &Hardware, simd: CpuSimd) -> String {
+    if simd == CpuSimd::NoAvx {
+        return format!("This CPU has no AVX, so no on-device model can run here. {product} uses the cloud; you can skip this.", product = crate::brand::product_name());
+    }
+    match suggest_for(hw, simd) {
+        Some(m) => format!(
+            "{} fits this machine: a {} download that needs {} free.",
+            m.name,
+            size_label(m.download_mb),
+            size_label(disk_needed_mb(m))
+        ),
+        None => match local_picker::smallest() {
+            Some(small) => format!(
+                "No on-device model fits this machine. The smallest needs {} of RAM and {} free. You can skip this.",
+                size_label(small.min_budget.cpu.unwrap_or(0) + local_picker::SYSTEM_RESERVE_MB),
+                size_label(disk_needed_mb(small))
+            ),
+            None => "No on-device model fits this machine. You can skip this.".into(),
+        },
+    }
+}
+
+/// `MemTotal:  16314252 kB` in `/proc/meminfo` → MB.
+pub fn parse_meminfo(text: &str) -> Option<u64> {
+    let line = text.lines().find(|l| l.starts_with("MemTotal:"))?;
+    let kb: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+    Some(kb / 1_024)
+}
+
+/// `nvidia-smi --query-gpu=name,memory.total --format=csv,noheader,nounits`:
+/// the first GPU's name and VRAM in MB.
+pub fn parse_nvidia_smi(text: &str) -> Option<(String, u64)> {
+    let line = text.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let (name, mb) = line.rsplit_once(',')?;
+    let mb: u64 = mb.trim().parse().ok()?;
+    let name = name.trim();
+    (!name.is_empty()).then(|| (name.to_string(), mb))
+}
+
+/// `df -Pk <dir>`: the Available column of the data row, in MB.
+pub fn parse_df_avail_mb(text: &str) -> Option<u64> {
+    let row = text.lines().skip(1).find(|l| !l.trim().is_empty())?;
+    let kb: u64 = row.split_whitespace().nth(3)?.parse().ok()?;
+    Some(kb / 1_024)
+}
+
+/// `sysctl -n hw.memsize` (bytes) → MB.
+pub fn parse_memsize_bytes(text: &str) -> Option<u64> {
+    text.trim().parse::<u64>().ok().map(|b| b / (1_024 * 1_024))
+}
+
+/// Linux DRM `mem_info_vram_total` (bytes as a decimal string) → MB.
+///
+/// Used for AMD (and other DRM) GPUs when `nvidia-smi` is missing.
+pub fn parse_drm_vram_total_bytes(text: &str) -> Option<u64> {
+    let bytes: u64 = text.trim().parse().ok()?;
+    (bytes > 0).then_some(bytes / (1_024 * 1_024))
+}
+
+/// Best VRAM MB from several DRM `mem_info_vram_total` file bodies (one per card).
+pub fn max_drm_vram_mb(files: &[&str]) -> Option<u64> {
+    files
+        .iter()
+        .filter_map(|t| parse_drm_vram_total_bytes(t))
+        .max()
+}
+
+/// Windows DXGI / CIM CSV: `Name,DedicatedVideoMemory` (bytes) → (name, MB).
+///
+/// First row with a positive dedicated size wins (same shape as `nvidia-smi` CSV).
+pub fn parse_dxgi_dedicated_mb(text: &str) -> Option<(String, u64)> {
+    text.lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            if line.is_empty() || line.to_ascii_lowercase().starts_with("name") {
+                return None;
+            }
+            let (name, mem) = line.rsplit_once(',')?;
+            let name = name.trim().trim_matches('"');
+            let bytes = mem.trim().trim_matches('"').parse::<u64>().ok()?;
+            let mb = bytes / (1_024 * 1_024);
+            if mb == 0 || name.is_empty() {
+                return None;
+            }
+            Some((name.to_string(), mb))
+        })
+        .max_by_key(|(_, mb)| *mb)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hw(gpu: &str, vram_mb: u64, ram_mb: u64, free_disk_mb: u64) -> Hardware {
+        Hardware {
+            gpu: gpu.into(),
+            vram_mb,
+            ram_mb,
+            free_disk_mb,
+            disk_kind: crate::local_profile::DiskKind::Unknown,
+            ram_speed_mhz: None,
+        }
+    }
+
+    #[test]
+    fn a_stock_hermes_4_file_is_not_uncensored_and_abliterated_builds_are() {
+        assert!(!file_is_uncensored("Hermes-4-14B-Q4_K_M.gguf"));
+        assert!(!file_is_uncensored("NousResearch-Hermes-4-14B.Q8_0.gguf"));
+        assert!(!file_is_uncensored("gemma-3-12b-it-Q4_K_M.gguf"));
+        assert!(file_is_uncensored(
+            "Hermes-4-14B-BF16-abliterated.Q4_K_M.gguf"
+        ));
+        assert!(file_is_uncensored("Qwen3-14B-Uncensored.Q4_K_M.gguf"));
+        assert!(file_is_uncensored("some-model-heretic-Q4_K_M.gguf"));
+        assert!(file_is_uncensored("Llama-3-8B-decensored.gguf"));
+    }
+
+    #[test]
+    fn the_catalog_row_named_hermes_4_14b_is_the_abliterated_build() {
+        let m = model_by_id("nous-hermes4-14b-abliterated-q4_k_m").expect("catalog row");
+        assert_eq!(m.file, "Hermes-4-14B-BF16-abliterated.Q4_K_M.gguf");
+        assert!(m.uncensored());
+        assert!(file_is_uncensored(m.file));
+        assert!(
+            m.name.to_ascii_lowercase().contains("abliterated"),
+            "the display name must say it is the abliterated build: {}",
+            m.name
+        );
+    }
+
+    #[test]
+    fn every_catalog_chat_model_counts_as_uncensored() {
+        for m in standard_models() {
+            assert!(file_is_uncensored(m.file), "{}", m.id);
+        }
+    }
+
+    #[test]
+    fn every_chat_model_ships_with_a_profile() {
+        for m in standard_models() {
+            let p = m.profile;
+            let ctx = p
+                .ctx_max
+                .unwrap_or_else(|| panic!("{} has no ctx_max", m.id));
+            assert!(
+                ctx >= m.ctx_default,
+                "{} trained window under its default",
+                m.id
+            );
+            if m.run_mb <= 20_000 {
+                assert!(p.tok_s_tier.t4.is_some(), "{} fits a 24 GB card", m.id);
+            }
+            // Speeds rise with the tier, and a tier it fits implies every bigger one.
+            let tiers = [
+                p.tok_s_tier.t1,
+                p.tok_s_tier.t2,
+                p.tok_s_tier.t3,
+                p.tok_s_tier.t4,
+            ];
+            for pair in tiers.windows(2) {
+                if let Some(low) = pair[0] {
+                    assert!(
+                        pair[1].is_some_and(|high| high > low),
+                        "{}: {tiers:?}",
+                        m.id
+                    );
+                }
+            }
+            if p.gaming_safe {
+                assert!(
+                    m.run_mb <= 4_608,
+                    "{} is too heavy to share with a game",
+                    m.id
+                );
+            }
+        }
+        assert!(
+            standard_models().any(|m| m.profile.gaming_safe && !m.optional),
+            "a game always has a recommended model to swap to"
+        );
+        assert_eq!(
+            model_by_id("gemma-4-e2b-it-abliterated-q4_k").map(|m| m.tools()),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn the_catalog_stays_inside_26_standard_chat_models_and_checks_big_rows() {
+        let all = local_models();
+        assert_eq!(all.len(), 56, "catalog parsed");
+        let chat: Vec<_> = standard_models().map(|m| m.id).collect();
+        assert_eq!(
+            chat.len(),
+            STANDARD_MODEL_CAP,
+            "the big, drafter, speech, picture and guard models don't count"
+        );
+        // Every model that writes replies (`chat`, `big`, `drafter`) is
+        // uncensored (abliterated, or Heretic's refusal-direction removal); a
+        // speech or image model only reads or draws, so it has no refusals to
+        // remove. The one exception is the publisher's own Qwen4 builds and
+        // draft heads, offered beside the unrestricted community build.
+        const OFFICIAL_STOCK: &[&str] = &[
+            "qwen4-35b-a3b-q8_0",
+            "qwen4-35b-a3b-q4_k_m",
+            "qwen4-35b-a3b-mtp",
+        ];
+        for m in all
+            .iter()
+            .filter(|m| matches!(m.kind, ModelKind::Chat | ModelKind::Big | ModelKind::Drafter))
+        {
+            // No row claims vision: a picture is read only once the
+            // projector is on disk, and the router loads it then.
+            assert!(!m.badges.contains(&"vision"), "{}", m.id);
+            if OFFICIAL_STOCK.contains(&m.id) {
+                assert!(m.abliterated.is_none(), "{}", m.id);
+                assert_eq!(m.uploader, Some("ggml-org"), "{}", m.id);
+                continue;
+            }
+            let a = m
+                .abliterated
+                .unwrap_or_else(|| panic!("{} must be an uncensored build", m.id));
+            assert!(
+                matches!(a.method, "abliteration" | "heretic"),
+                "{}: {}",
+                m.id,
+                a.method
+            );
+        }
+        // Any explicit `disk_mb` must stay in lockstep with `total_download_mb`.
+        for m in all.iter() {
+            if let Some(disk_mb) = m.disk_mb {
+                assert_eq!(
+                    disk_mb,
+                    total_download_mb(m),
+                    "{}: disk_mb drifted from total_download_mb",
+                    m.id
+                );
+            }
+        }
+        // The defaults stay huihui-ai's Gemma 4 builds.
+        for m in all.iter().filter(|m| m.is_chat() && !m.optional) {
+            assert_eq!(m.abliterated.map(|a| a.by), Some("huihui-ai"), "{}", m.id);
+        }
+        // Chat rows run biggest first (the picker and the step-down read them
+        // in order).
+        let sizes: Vec<u64> = all
+            .iter()
+            .filter(|m| m.is_chat())
+            .map(|m| m.run_mb)
+            .collect();
+        assert!(sizes.windows(2).all(|w| w[0] >= w[1]), "{sizes:?}");
+        // Every drafter names the chat model it drafts for, and that model
+        // names it back.
+        for d in all.iter().filter(|m| m.kind == ModelKind::Drafter) {
+            let t = model_by_id(d.pairs_with.unwrap()).unwrap();
+            assert_eq!(t.drafter, Some(d.id), "{}", d.id);
+        }
+        // Every drafter a chat row names is in the catalog.
+        for m in all.iter().filter(|m| m.is_chat()) {
+            if let Some(d) = m.drafter {
+                assert!(
+                    model_by_id(d).is_some_and(|d| d.kind == ModelKind::Drafter),
+                    "{d}"
+                );
+            }
+        }
+        // Every projector names the chat model it reads pictures for, and
+        // that model names it back.
+        let projectors: Vec<_> = all
+            .iter()
+            .filter(|m| m.kind == ModelKind::VisionProjector)
+            .collect();
+        assert_eq!(projectors.len(), 7);
+        for v in &projectors {
+            let t = model_by_id(v.pairs_with.unwrap()).unwrap();
+            assert_eq!(t.projector, Some(v.id), "{}", v.id);
+            // Qwen4's repos ship the projector as `mmproj-Qwen4-35B-A3B-Q8_0.gguf`.
+            let remote = if v.id.starts_with("qwen4-35b-a3b-") {
+                "mmproj-Qwen4-35B-A3B-Q8_0.gguf"
+            } else {
+                "mmproj-model-bf16.gguf"
+            };
+            assert_eq!(v.remote_name(), remote, "{}", v.id);
+            // Every folder scan skips a file led by `mmproj`.
+            assert!(v.file.starts_with("mmproj-"), "{}", v.file);
+        }
+        // Every projector a chat row names is in the catalog, under a file
+        // of its own.
+        for m in all.iter().filter(|m| m.is_chat()) {
+            if let Some(v) = m.projector {
+                let v = model_by_id(v).unwrap_or_else(|| panic!("{v}"));
+                assert_eq!(v.kind, ModelKind::VisionProjector, "{}", v.id);
+                assert_eq!(v.pairs_with, Some(m.id), "{}", v.id);
+                assert_eq!(
+                    all.iter().filter(|o| o.file == v.file).count(),
+                    1,
+                    "{}",
+                    v.file
+                );
+            }
+        }
+        assert_eq!(
+            model_by_id("gemma-4-e2b-it-abliterated-q4_k").and_then(|m| m.projector),
+            Some("gemma-4-e2b-it-abliterated-mmproj")
+        );
+    }
+
+    #[test]
+    fn every_row_names_a_job_and_the_coding_and_video_rows_are_pinned() {
+        let text = include_str!("../data/local_catalog.toml");
+        for block in text.split("[[model]]").skip(1) {
+            let id = block
+                .lines()
+                .find_map(|line| {
+                    line.strip_prefix("id = \"")
+                        .map(|rest| rest.trim_end_matches('"'))
+                })
+                .expect("id");
+            let head = block.split("[[model.parts]]").next().unwrap();
+            assert!(head.contains("use_case = \""), "{id} has no job");
+        }
+        assert!(model_by_id("bytedance-seed-oss-36b-heretic-q4_k_m").is_none());
+        assert!(model_by_id("allenai-olmo3-7b-instruct-heretic-q4_k_s").is_none());
+        assert!(model_by_id("hf-smollm3-3b-heretic-q4_k_m").is_none());
+        assert_eq!(
+            model_by_id("qwen3-coder-30b-a3b-heretic-q4_k_m")
+                .map(|m| { (m.tier, m.optional, m.sha256, use_case(m.id)) }),
+            Some((
+                "T4",
+                true,
+                "02badbb766b2999da480c2ef9dd60b7124b7426985129b95b74319bdc1de0149",
+                UseCase::Coding,
+            ))
+        );
+        assert_eq!(
+            model_by_id("devstral-small2-24b-abliterated-q4_k_m")
+                .map(|m| { (m.tier, m.sha256, m.ctx_default, use_case(m.id)) }),
+            Some((
+                "T3",
+                "de276bac9b034db8695c802537aa6aa5bc35c133db83764d7a2217e66ce443c4",
+                12_288,
+                UseCase::Coding,
+            ))
+        );
+        assert_eq!(
+            model_by_id("qwen3-coder-30b-a3b-heretic-q4_k_m").map(|m| m.ctx_default),
+            Some(32_768)
+        );
+        let fit = model_by_id("qwen3.6-35b-a3b-abliterated-q2_k").unwrap();
+        assert_eq!(fit.ctx_default, 65_536);
+        assert_eq!(fit.run_mb, 14_513);
+        assert!(fit.run_mb <= 16_384, "the 16 GB build must fit in 16 GB");
+        assert_eq!(
+            fit.sha256,
+            "85f446fff19406aa81bd8333433fa11921038ba1b80523c2432d82623b73fb73"
+        );
+        assert_eq!(use_case(fit.id), UseCase::Coding);
+        let heads = model_by_id("qwen3.6-35b-a3b-mtp").unwrap();
+        assert_eq!(heads.kind, ModelKind::Drafter);
+        assert_eq!(
+            heads.sha256,
+            "623351aeccfb9a26991ea6a7f0d24ef993a975fb2a508e4d95d3be1f72bf58da"
+        );
+        assert_eq!(
+            model_by_id("qwen3.6-35b-a3b-heretic-q4_k_m").and_then(|m| m.drafter),
+            Some(heads.id)
+        );
+        assert_eq!(
+            model_by_id("qwen2.5-coder-7b-heretic-q4_k_m")
+                .map(|m| { (m.tier, m.sha256, use_case(m.id), m.badges, m.skills.code) }),
+            Some((
+                "T2",
+                "8053aeda222ba79e865a6eddd268332fd4e4dbe406371318d6df1f9beae9502b",
+                UseCase::GeneralChat,
+                &[][..],
+                42,
+            ))
+        );
+        assert_eq!(
+            model_by_id("openai-gpt-oss-20b-heretic-mxfp4_moe").map(|m| (
+                m.tier,
+                use_case(m.id),
+                m.abliterated.map(|a| a.method)
+            )),
+            Some(("T3", UseCase::Coding, Some("heretic")))
+        );
+        let video = model_by_id("wan2.2-ti2v-5b-q4_k_m").unwrap();
+        assert_eq!(video.kind, ModelKind::Image);
+        assert!(!video.optional);
+        assert_eq!(use_case(video.id), UseCase::VideoGen);
+        assert_eq!(
+            video.sha256,
+            "95b19697b7f98e65b0a543640e9ca7b4dfec32e2a6e3731e8e10708be52655e2"
+        );
+        assert_eq!(video.parts.len(), 2);
+        assert_eq!(
+            video.parts[0].check,
+            FileCheck::Sha256("eaea358bb438c5d211721a4feecc162000e3636e9cb96f51e216f1f44ebd12ce")
+        );
+        assert_eq!(
+            video.parts[1].check,
+            FileCheck::Sha256("e40321bd36b9709991dae2530eb4ac303dd168276980d3e9bc4b6e2b75fed156")
+        );
+        assert_eq!(
+            use_case("gemma-4-12b-it-abliterated-q4_k"),
+            UseCase::GeneralChat
+        );
+        assert_eq!(
+            use_case("gemma-4-12b-it-abliterated-mmproj"),
+            UseCase::Vision
+        );
+        assert_eq!(use_case("z-image-turbo-q4_k"), UseCase::ImageGen);
+        assert_eq!(use_case("parakeet-tdt-0.6b-v3-int8"), UseCase::Voice);
+        assert_eq!(
+            use_case("deepseek-r1-0528-qwen3-8b-heretic-q4_k_m"),
+            UseCase::Reasoning
+        );
+    }
+
+    #[test]
+    fn specialty_models_never_count_toward_the_25() {
+        let mut m = *model_by_id("gemma-4-e2b-it-abliterated-q4_k").unwrap();
+        assert!(counts_toward_cap(&m));
+        for kind in [
+            ModelKind::Drafter,
+            ModelKind::VisionProjector,
+            ModelKind::Image,
+            ModelKind::ImageGuard,
+            ModelKind::SpeechToText,
+            ModelKind::TextToSpeech,
+            ModelKind::Embed,
+            ModelKind::Rerank,
+            ModelKind::Ocr,
+            ModelKind::Guard,
+        ] {
+            m.kind = kind;
+            assert!(!counts_toward_cap(&m), "{kind:?}");
+        }
+        assert_eq!(ModelKind::Drafter.tab().label(), "Drafts");
+        assert_eq!(ModelKind::TextToSpeech.tab().label(), "Voice");
+        assert_eq!(ModelKind::ImageGuard.tab().label(), "Image");
+        assert_eq!(ModelKind::Embed.tab().label(), "Other");
+    }
+
+    #[test]
+    fn a_kind_row_and_the_older_role_row_both_parse() {
+        let toml = r#"
+[[model]]
+id = "x-drafter"
+name = "X drafter"
+repo = "acme/x"
+file = "x.gguf"
+sha256 = "00"
+download_mb = 1
+quant = "Q4_K"
+license = "Apache-2.0"
+badges = []
+tier = "T1"
+route = "local:tiny"
+ctx_default = 1
+run_mb = 1
+needs_avx2 = false
+kind = "drafter"
+pairs_with = "x-chat"
+min_budget = {}
+tok_s = { gpu = 1, unified = 1, cpu = 1 }
+"#;
+        let f: CatalogFile = toml::from_str(toml).expect("parses");
+        let r = &f.model[0];
+        assert_eq!(r.kind, Some(ModelKind::Drafter));
+        assert_eq!(r.pairs_with.as_deref(), Some("x-chat"));
+        let bad = toml.replace("kind = \"drafter\"", "kind = \"toaster\"");
+        assert!(toml::from_str::<CatalogFile>(&bad).is_err());
+    }
+
+    #[test]
+    fn a_part_needs_exactly_one_check_or_its_row_never_loads() {
+        let row = |part: &str| {
+            format!(
+                r#"
+[[model]]
+id = "x-stt"
+name = "X speech"
+repo = "acme/x"
+file = "x/encoder.onnx"
+sha256 = "00"
+download_mb = 1
+quant = "int8"
+license = "CC-BY-4.0"
+badges = []
+tier = "T1"
+route = "local:voice"
+ctx_default = 0
+run_mb = 1
+needs_avx2 = false
+kind = "speech-to-text"
+min_budget = {{}}
+tok_s = {{ gpu = 0, unified = 0, cpu = 0 }}
+[[model.parts]]
+remote_file = "tokens.txt"
+file = "x/tokens.txt"
+bytes = 9
+{part}
+"#
+            )
+        };
+        let load = |part: &str| {
+            let f: CatalogFile = toml::from_str(&row(part)).expect("parses");
+            f.model
+                .into_iter()
+                .filter_map(|row| to_parsed(row).map(|(model, _)| model))
+                .collect::<Vec<_>>()
+        };
+        let m = load(r#"git_oid = "ab""#);
+        assert_eq!(m.len(), 1);
+        assert!(!m[0].is_chat());
+        assert_eq!(
+            m[0].parts,
+            &[ModelPart {
+                repo: "acme/x",
+                remote_file: "tokens.txt",
+                file: "x/tokens.txt",
+                check: FileCheck::GitOid("ab"),
+                bytes: 9,
+            }]
+        );
+        assert_eq!(m[0].parts.len(), load(r#"sha256 = "cd""#)[0].parts.len());
+        assert!(load("").is_empty(), "no check");
+        assert!(
+            load("sha256 = \"cd\"\ngit_oid = \"ab\"").is_empty(),
+            "two checks"
+        );
+    }
+
+    #[test]
+    fn the_wizard_suggests_the_gemma_4_tier_default_for_its_reading() {
+        let pick = |h: &Hardware| suggest_for(h, CpuSimd::Avx2).map(|m| m.name);
+        assert_eq!(
+            pick(&hw("NVIDIA GeForce RTX 4070", 12_282, 32_768, 225_000)),
+            Some("Gemma 4 12B")
+        );
+        assert_eq!(pick(&hw("", 0, 16_384, 7_105)), Some("Gemma 4 E4B"));
+        // 1 MB short of the E4B's download plus headroom.
+        assert_eq!(pick(&hw("", 0, 16_384, 7_104)), Some("Gemma 4 E2B"));
+        // A 6 GB GPU carries the E4B on a 4 GB laptop.
+        assert_eq!(
+            pick(&hw(
+                "NVIDIA GeForce RTX 3060 Laptop GPU",
+                6_144,
+                4_096,
+                100_000
+            )),
+            Some("Gemma 4 E4B")
+        );
+        assert_eq!(pick(&hw("", 0, 8_192, 100_000)), Some("Gemma 4 E2B"));
+        // RAM minus the 4 GB the OS keeps must hold 3 GB.
+        assert_eq!(pick(&hw("", 0, 7_168, 100_000)), Some("Gemma 4 E2B"));
+        assert_eq!(pick(&hw("", 0, 7_167, 100_000)), None);
+        assert_eq!(pick(&hw("", 0, 65_536, 5_305)), None, "no room on disk");
+        assert_eq!(pick(&Hardware::default()), None, "nothing read");
+        assert_eq!(
+            suggest_for(&hw("", 0, 8_192, 100_000), CpuSimd::NoAvx),
+            None,
+            "no AVX: cloud only"
+        );
+        assert_eq!(
+            suggest_for(&hw("", 0, 16_384, 100_000), CpuSimd::Avx2).map(|m| (m.id, m.route)),
+            Some(("gemma-4-e4b-it-abliterated-q4_k", "local:small"))
+        );
+        assert_eq!(
+            suggest_for(&hw("", 0, 8_192, 100_000), CpuSimd::Avx2).map(|m| m.route),
+            Some("local:tiny")
+        );
+        // An older Qwen 2.5 or stock Gemma 4 install isn't in the catalog any more.
+        assert_eq!(model_by_id("qwen2.5-7b-instruct-q4_k_m"), None);
+        assert_eq!(model_by_id("gemma-4-e4b-it-q4_k_m"), None);
+    }
+
+    #[test]
+    fn low_end_is_under_8_gb_ram_with_no_4_gb_gpu() {
+        assert!(low_end(&hw("", 0, 4_096, 0)));
+        assert!(low_end(&hw("Intel UHD", 2_048, 8_191, 0)));
+        assert!(!low_end(&hw("", 0, 8_192, 0)));
+        assert!(!low_end(&hw("NVIDIA GeForce GTX 1650", 4_096, 4_096, 0)));
+    }
+
+    #[test]
+    fn sizes_hardware_and_suggestion_read_in_plain_words() {
+        assert_eq!(size_label(512), "512 MB");
+        assert_eq!(size_label(1_024), "1 GB");
+        assert_eq!(size_label(5_089), "5 GB");
+        assert_eq!(size_label(6_728), "6.6 GB");
+        assert_eq!(size_label(32_768), "32 GB");
+        assert_eq!(
+            hardware_line(&hw("NVIDIA GeForce RTX 4070", 12_282, 32_768, 225_280)),
+            "NVIDIA GeForce RTX 4070 (12 GB), 32 GB RAM, 220 GB free"
+        );
+        assert_eq!(
+            hardware_line(&hw("", 0, 8_192, 40_960)),
+            "No GPU found, 8 GB RAM, 40 GB free"
+        );
+        assert_eq!(
+            hardware_line(&Hardware::default()),
+            "No GPU found, RAM unknown, free disk unknown"
+        );
+        assert_eq!(
+            suggestion_line_for(&hw("", 0, 32_768, 225_280), CpuSimd::Avx2),
+            "Gemma 4 E4B fits this machine: a 4.9 GB download that needs 6.9 GB free."
+        );
+        assert_eq!(
+            suggestion_line_for(&hw("", 0, 2_048, 225_280), CpuSimd::Avx2),
+            "No on-device model fits this machine. The smallest needs 7 GB of RAM and 5.2 GB free. You can skip this."
+        );
+        assert_eq!(
+            suggestion_line_for(&hw("", 0, 32_768, 225_280), CpuSimd::NoAvx),
+            "This CPU has no AVX, so no on-device model can run here. Nyx Agent uses the cloud; you can skip this."
+        );
+    }
+
+    #[test]
+    fn the_hardware_parsers_read_meminfo_nvidia_smi_df_and_sysctl() {
+        assert_eq!(
+            parse_meminfo("MemTotal:       16314252 kB\nMemFree:  1 kB\n"),
+            Some(15_931)
+        );
+        assert_eq!(parse_meminfo("MemFree: 1 kB\n"), None);
+        assert_eq!(
+            parse_nvidia_smi("NVIDIA GeForce RTX 4070, 12282\nNVIDIA T400, 2048\n"),
+            Some(("NVIDIA GeForce RTX 4070".into(), 12_282))
+        );
+        assert_eq!(parse_nvidia_smi("NVIDIA-SMI has failed\n"), None);
+        assert_eq!(parse_nvidia_smi(""), None);
+        let df = "Filesystem     1024-blocks      Used Available Capacity Mounted on\n/dev/nvme0n1p2  490617784 250000000 230686720      53% /\n";
+        assert_eq!(parse_df_avail_mb(df), Some(225_280));
+        assert_eq!(parse_df_avail_mb("Filesystem 1024-blocks\n"), None);
+        assert_eq!(parse_memsize_bytes("17179869184\n"), Some(16_384));
+        assert_eq!(parse_memsize_bytes("n/a"), None);
+        // RDNA4-class 16 GB as DRM bytes.
+        assert_eq!(parse_drm_vram_total_bytes("17179869184\n"), Some(16_384));
+        assert_eq!(parse_drm_vram_total_bytes("0\n"), None);
+        assert_eq!(
+            max_drm_vram_mb(&["8589934592", "17179869184", "bad"]),
+            Some(16_384)
+        );
+        assert_eq!(
+            parse_dxgi_dedicated_mb(
+                "Name,DedicatedVideoMemory\n\"AMD Radeon RX 9070 XT\",17179869184\n"
+            ),
+            Some(("AMD Radeon RX 9070 XT".into(), 16_384))
+        );
+        assert_eq!(
+            parse_dxgi_dedicated_mb("Name,DedicatedVideoMemory\nIntel UHD,0\n"),
+            None
+        );
+        assert_eq!(
+            parse_dxgi_dedicated_mb(
+                "Name,DedicatedVideoMemory\nIntel UHD Graphics,134217728\nNVIDIA GeForce RTX 4070,12884901888\n"
+            ),
+            Some(("NVIDIA GeForce RTX 4070".into(), 12_288))
+        );
+        assert_eq!(
+            parse_dxgi_dedicated_mb("Name,DedicatedVideoMemory\nAdapter,512\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn big_rows_stay_outside_the_standard_26_model_cap() {
+        let (v_base, catalog) = parse_catalog(CATALOG_TOML).expect("bundled catalog loads");
+        assert_eq!(v_base, 12);
+        assert!(
+            standard_models_in(&catalog).count() <= STANDARD_MODEL_CAP,
+            "standard chat models stay within the 26-model cap"
+        );
+        assert_eq!(big_models_in(&catalog).count(), 5);
+        for m in big_models_in(&catalog) {
+            assert_eq!(m.kind, ModelKind::Big);
+            assert!(m.is_chat());
+            assert_eq!(m.kind.tab(), ModelTab::Chat);
+            assert!(!counts_toward_cap(m));
+        }
+
+        let (v_big, big) = parse_catalog(include_str!("../data/test_catalog/big_catalog.toml"))
+            .expect("test big_catalog.toml loads");
+        assert_eq!(v_big, 9);
+        assert_eq!(big.len(), 2);
+        let mut combined = catalog;
+        combined.extend(big);
+        assert!(
+            standard_models_in(&combined).count() <= STANDARD_MODEL_CAP,
+            "standard chat models stay within the 26-model cap"
+        );
+        assert_eq!(big_models_in(&combined).count(), 7);
+    }
+
+    #[test]
+    fn sharded_disk_needed_mb_sums_all_shards_plus_headroom() {
+        let toml = r#"
+version = 9
+
+[[model]]
+id = "three-shard-big"
+name = "Three Shard Big"
+kind = "big"
+repo = "bartowski/three-shard-GGUF"
+revision = "abc123"
+uploader = "bartowski"
+quant = "Q4_K_M"
+license = "Apache 2.0"
+tier = "T4"
+route = "chat"
+ctx_default = 8192
+run_mb = 8000
+mem_mb = 8000
+needs_avx2 = true
+min_budget = { gpu = 4096 }
+tok_s = { gpu = 20, unified = 15, cpu = 8 }
+
+[[model.shards]]
+file = "s1.gguf"
+sha256 = "01"
+bytes = 1073741824
+
+[[model.shards]]
+file = "s2.gguf"
+sha256 = "02"
+bytes = 2147483648
+
+[[model.shards]]
+file = "s3.gguf"
+sha256 = "03"
+bytes = 3221225472
+"#;
+        let (_, rows) = parse_catalog(toml).expect("3-shard row parses");
+        let m = &rows[0];
+        assert_eq!(m.shards.len(), 3);
+        assert_eq!(total_download_mb(m), 1024 + 2048 + 3072);
+        assert_eq!(disk_needed_mb(m), 6144 + DISK_HEADROOM_MB);
+    }
+
+    #[test]
+    fn new_rows_must_use_trusted_uploaders() {
+        const GRANDFATHERED: &[&str] = &[
+            "nvidia-nemotron3.5-lightning-30b-a3b-heretic-q4_k_m",
+            "zai-glm4.7-flash-30b-a3b-heretic-q4_k_m",
+            "qwen3.8-27b-heretic-q4_k_m",
+            "mistral-ministral3-14b-reasoning-heretic-q4_k_m",
+            "nvidia-nemotron3.5-bolt-e4b-heretic-q4_k_xl",
+            "mistral-ministral3-3b-reasoning-heretic-q4_k_m",
+            "qwen3.6-35b-a3b-mtp",
+            "qwen3.5-0.8b-heretic-drafter-q4_k_m",
+            "mistral-ministral3-3b-heretic-drafter-q4_k_m",
+            "parakeet-tdt-0.6b-v3-int8",
+            "kokoro-82m-multi-lang-v1_0",
+            "z-image-turbo-q4_k",
+            "chroma1-hd-q4_k_m",
+            "wan2.2-ti2v-5b-q4_k_m",
+        ];
+        assert_eq!(
+            validate_trusted_uploaders(local_models(), 9, GRANDFATHERED),
+            Ok(())
+        );
+        let (_, big_rows) =
+            parse_catalog(include_str!("../data/test_catalog/big_catalog.toml")).unwrap();
+        assert_eq!(
+            validate_trusted_uploaders(&big_rows, 9, GRANDFATHERED),
+            Ok(())
+        );
+
+        let mut bad = local_models().to_vec();
+        let mut spoofed = *model_by_id("qwen3.8-27b-heretic-q4_k_m").unwrap();
+        spoofed.id = "bad-new-big-row";
+        spoofed.kind = ModelKind::Big;
+        spoofed.repo = "Meta-muse/bad-model-GGUF";
+        spoofed.uploader = Some("Meta-muse");
+        bad.push(spoofed);
+        let err = validate_trusted_uploaders(&bad, 9, GRANDFATHERED).unwrap_err();
+        assert!(
+            err.contains("bad-new-big-row"),
+            "expected error naming offending id, got: {err}"
+        );
+    }
+
+    #[test]
+    fn big_row_parses_fit_and_disk_shard() {
+        let toml = r#"
+version = 9
+
+[[model]]
+id = "big-fit-test"
+name = "Big Fit Test"
+kind = "big"
+repo = "unsloth/test-GGUF"
+revision = "abc123"
+uploader = "unsloth"
+quant = "Q4_K_M"
+license = "Apache-2.0"
+tier = "T4"
+route = "chat"
+ctx_default = 16384
+run_mb = 8000
+mem_mb = 8000
+needs_avx2 = true
+fit = true
+optional = false
+min_budget = { gpu = 8192 }
+tok_s = { gpu = 20, unified = 15, cpu = 8 }
+
+[model.abliterated]
+by = "unsloth"
+method = "heretic"
+
+[[model.shards]]
+file = "m-00001.gguf"
+sha256 = "01"
+bytes = 1073741824
+place = "mem"
+
+[[model.shards]]
+file = "m-ple.gguf"
+sha256 = "02"
+bytes = 2147483648
+place = "disk"
+"#;
+        let (_, rows) = parse_catalog(toml).expect("parses");
+        let m = &rows[0];
+        assert!(m.fit);
+        assert_eq!(m.disk_shard().map(|s| s.file), Some("m-ple.gguf"));
+    }
+
+    #[test]
+    fn s6_big_catalog_rows_pin_shards_build_and_trusted_uploaders() {
+        // AC-1: Qwen3.8-Flash-Next abliterated row pins min_llama_build = 12_233,
+        // exact 3-shard AtomicChat split, and exactly one `place = "disk"` shard.
+        let flash = model_by_id("qwen3.8-flash-next-abliterated-iq4_xs")
+            .expect("qwen3.8-flash-next row present");
+        assert_eq!(flash.kind, ModelKind::Big);
+        assert_eq!(flash.min_llama_build, Some(12_233));
+        assert_eq!(flash.shards.len(), 3);
+        assert_eq!(
+            flash
+                .shards
+                .iter()
+                .filter(|s| s.place == ShardPlace::Disk)
+                .count(),
+            1
+        );
+        assert_eq!(
+            flash.disk_shard().map(|s| s.file),
+            Some("Qwen3.8-Flash-Next-Uncensored-AD-3.86bpw-IQ4_XS-00003-of-00003.gguf")
+        );
+        assert_eq!(flash.evidence, Evidence::Published);
+        assert_eq!(flash.license, "Qwen Community License 1.0");
+        assert_eq!(
+            flash.license_url,
+            Some("https://huggingface.co/Qwen/Qwen3.8-Flash-Next/blob/main/LICENSE")
+        );
+
+        // AC-2: both Big rows stay outside STANDARD_MODEL_CAP (26) and pass TRUSTED_UPLOADERS.
+        assert_eq!(standard_models().count(), STANDARD_MODEL_CAP);
+        assert_eq!(big_models().count(), 5);
+        for big in big_models() {
+            assert!(big.optional, "{} must stay optional", big.id);
+            let owner = big.repo.split('/').next().unwrap_or("");
+            assert!(
+                TRUSTED_UPLOADERS
+                    .iter()
+                    .any(|u| u.eq_ignore_ascii_case(owner)),
+                "{} owner {owner} not in TRUSTED_UPLOADERS",
+                big.id
+            );
+            if let Some(up) = big.uploader {
+                assert!(
+                    TRUSTED_UPLOADERS.iter().any(|u| u.eq_ignore_ascii_case(up)),
+                    "{} uploader {up} not in TRUSTED_UPLOADERS",
+                    big.id
+                );
+            }
+        }
+
+        // AC-3: gpt-oss-120b heretic v2 carries published evidence, Apache-2.0, and ~64 GB mem_mb.
+        let gpt = model_by_id("gpt-oss-120b-heretic-v2-mxfp4")
+            .expect("gpt-oss-120b heretic v2 row present");
+        assert_eq!(gpt.kind, ModelKind::Big);
+        assert_eq!(gpt.evidence, Evidence::Published);
+        assert_eq!(gpt.mem_mb, Some(65_536));
+        assert_eq!(gpt.license, "Apache-2.0");
+        assert_eq!(
+            gpt.license_url,
+            Some("https://www.apache.org/licenses/LICENSE-2.0")
+        );
+    }
+
+    #[test]
+    fn qwen4_rows_pin_official_and_unrestricted_builds() {
+        let q4 = model_by_id("qwen4-35b-a3b-q4_k_m").expect("official Q4_K_M row");
+        let q8 = model_by_id("qwen4-35b-a3b-q8_0").expect("official Q8_0 row");
+        let un = model_by_id("qwen4-35b-a3b-miniplus-abliterated").expect("unrestricted row");
+        for m in [q4, q8, un] {
+            assert_eq!(m.kind, ModelKind::Big, "{}", m.id);
+            assert_eq!(m.min_llama_build, Some(12_969), "{}", m.id);
+            assert!(m.optional, "{} is offered, never picked for the user", m.id);
+            assert_eq!(m.license, "Apache-2.0", "{}", m.id);
+            assert!(m.shards.iter().all(|s| s.place == ShardPlace::Mem));
+            assert!(m.shards.iter().all(|s| s.sha256.len() == 64));
+        }
+        // The lowest acceptable quant leads; the step-up needs more room.
+        assert_eq!((q4.quant, q8.quant), ("Q4_K_M", "Q8_0"));
+        assert_eq!((q4.run_mb, q8.run_mb), (23_552, 39_680));
+        assert_eq!(q4.min_budget.unified, Some(24_576));
+        assert_eq!(q8.min_budget.unified, Some(40_960));
+        assert_eq!(total_download_mb(q4), 31_374);
+        assert_eq!(total_download_mb(q8), 46_734);
+        assert_eq!(total_download_mb(un), 25_496);
+        assert!(model_by_id("qwen4-35b-a3b-q2_k").is_none(), "Q2_K is not acceptable");
+        // Official builds are the publisher's own weights; the community
+        // build says so and is the only uncensored one.
+        assert_eq!((q4.uploader, q8.uploader), (Some("ggml-org"), Some("ggml-org")));
+        assert!(!q4.uncensored() && !q8.uncensored());
+        assert!(!file_is_uncensored(q4.shards[0].file));
+        assert_eq!(un.uploader, Some("IsValorum"));
+        assert!(un.uncensored());
+        assert!(file_is_uncensored(un.shards[0].file));
+        assert!(un.badges.contains(&"community"));
+        assert!(!q4.badges.contains(&"community"));
+        assert_eq!(
+            q4.shards[1].sha256,
+            "5adee87dac6970b651dae0221d822f8ffbe99f3dbd49b9f654c750ae091a0634"
+        );
+        assert_eq!(
+            un.shards[0].sha256,
+            "d1a0765317ef646c04ec6610346028574c6649511d4535c9b1d19305f817cab8"
+        );
+    }
+
+    #[test]
+    fn qwen4_drafters_and_projectors_pair_one_to_one_with_distinct_local_files() {
+        for (chat, mtp, mmproj) in [
+            ("qwen4-35b-a3b-q4_k_m", "qwen4-35b-a3b-mtp", "qwen4-35b-a3b-mmproj"),
+            (
+                "qwen4-35b-a3b-miniplus-abliterated",
+                "qwen4-35b-a3b-miniplus-mtp",
+                "qwen4-35b-a3b-miniplus-mmproj",
+            ),
+        ] {
+            let m = model_by_id(chat).unwrap();
+            assert_eq!((m.drafter, m.projector), (Some(mtp), Some(mmproj)));
+            let d = model_by_id(mtp).unwrap();
+            let v = model_by_id(mmproj).unwrap();
+            assert_eq!((d.kind, d.pairs_with), (ModelKind::Drafter, Some(chat)));
+            assert_eq!((v.kind, v.pairs_with), (ModelKind::VisionProjector, Some(chat)));
+            assert_eq!(d.remote_name(), "mtp-Qwen4-35B-A3B-Q4_0.gguf");
+            assert_eq!(v.remote_name(), "mmproj-Qwen4-35B-A3B-Q8_0.gguf");
+            assert_ne!(v.file, v.remote_name());
+            assert_eq!(d.min_llama_build, Some(12_969));
+        }
+        // Both sets share one folder, so no local file name repeats.
+        let files: Vec<&str> = ["qwen4-35b-a3b-mtp", "qwen4-35b-a3b-miniplus-mtp"]
+            .iter()
+            .chain(&["qwen4-35b-a3b-mmproj", "qwen4-35b-a3b-miniplus-mmproj"])
+            .map(|id| model_by_id(id).unwrap().file)
+            .collect();
+        assert_eq!(
+            files,
+            [
+                "mtp-Qwen4-35B-A3B-Q4_0.gguf",
+                "mtp-Qwen4-35B-A3B-miniplus-Q4_0.gguf",
+                "mmproj-Qwen4-35B-A3B-official-Q8_0.gguf",
+                "mmproj-Qwen4-35B-A3B-miniplus-Q8_0.gguf"
+            ]
+        );
+        // The Q8_0 step-up has no paired heads or projector yet.
+        let q8 = model_by_id("qwen4-35b-a3b-q8_0").unwrap();
+        assert_eq!((q8.drafter, q8.projector), (None, None));
+        assert_eq!(
+            model_by_id("qwen4-35b-a3b-mmproj").unwrap().sha256,
+            "a9a7a9f782a7865bf7df063814d0c7914d4c726979c397f9bcad7bd8a79cc491"
+        );
+        assert_eq!(
+            model_by_id("qwen4-35b-a3b-mtp").unwrap().sha256,
+            "8dd9648352fd1f95c83998acac8850aa993dc24ced00209708212c1aa08a35a1"
+        );
+    }
+
+    #[test]
+    fn qwen4_rows_download_from_their_pinned_revision() {
+        assert_eq!(
+            crate::model_download::download_url(model_by_id("qwen4-35b-a3b-mtp").unwrap()),
+            "https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/06c1bf24df22f0045948928730f4ac8169a81f30/mtp-Qwen4-35B-A3B-Q4_0.gguf"
+        );
+        assert_eq!(
+            crate::model_download::download_url(
+                model_by_id("qwen4-35b-a3b-miniplus-mmproj").unwrap()
+            ),
+            "https://huggingface.co/IsValorum/Qwen4-35B-A3B-VAL-APEX-MiniPlus-V3-Abliterated-GGUF/resolve/3a2f7bdf89ee1bac6d346e378c4fe89d31467ffe/mmproj-Qwen4-35B-A3B-Q8_0.gguf"
+        );
+    }
+}

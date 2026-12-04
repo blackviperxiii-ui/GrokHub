@@ -8,7 +8,7 @@ const mock = vi.hoisted(() => ({
 }));
 vi.mock("./autoSetupApi", () => ({ autoSetup: mock.autoSetup, TEXT_STEPS: [100, 115, 130, 150] }));
 
-import { AutoNote, AutoSetupPage, CHAT_OBJECTIVES_NOTE, FirstRun, LookRows, SUMMARY } from "./AutoSetup";
+import { AutoNote, AutoSetupPage, CHAT_OBJECTIVES_NOTE, FirstRun, LookRows } from "./AutoSetup";
 
 const BASE: AutoReply = {
   firstRun: true,
@@ -26,17 +26,46 @@ const BASE: AutoReply = {
 };
 
 describe("FirstRun", () => {
-  it("welcomes with a big text button and two ways to start", async () => {
+  it("welcomes once, with Get started and Not now", async () => {
     const act = vi.fn();
-    render(<FirstRun reply={{ ...BASE, textSize: 115 }} act={act} />);
+    const started = vi.fn();
+    render(<FirstRun reply={{ ...BASE, textSize: 115 }} act={act} helperSize="4.7 GB" onGetStarted={started} />);
     expect(screen.getByRole("dialog", { name: "Welcome to Nyx Agent" })).toBeInTheDocument();
     expect(screen.getByText("Text size: 115%")).toBeInTheDocument();
+    expect(screen.getByText(/It also gets a helper for this PC \(about 4\.7 GB\)/)).toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "Make things bigger" }));
     expect(act).toHaveBeenLastCalledWith({ act: "bigger" });
-    await userEvent.click(screen.getByRole("button", { name: "Just set it up" }));
-    expect(act).toHaveBeenLastCalledWith({ act: "start", pace: "quick" });
-    // Waiting on the first question.
+    expect(screen.queryByRole("button", { name: "Tailor it (about 30 s)" })).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Get started" }));
+    expect(act).toHaveBeenLastCalledWith({ act: "start", pace: "instant" });
+    expect(started).toHaveBeenCalledTimes(1);
     expect(screen.getByRole("dialog", { name: "Checking this PC…" })).toBeInTheDocument();
+  });
+
+  it("Not now closes it and starts nothing", async () => {
+    const act = vi.fn();
+    const started = vi.fn();
+    render(<FirstRun reply={BASE} act={act} helperSize="4.7 GB" onGetStarted={started} />);
+    await userEvent.click(screen.getByRole("button", { name: "Not now" }));
+    expect(act).toHaveBeenCalledTimes(1);
+    expect(act).toHaveBeenLastCalledWith({ act: "finish" });
+    expect(started).not.toHaveBeenCalled();
+  });
+
+  it("says nothing about a helper when none would download", () => {
+    render(<FirstRun reply={BASE} act={vi.fn()} helperSize={null} />);
+    expect(screen.queryByText(/helper/)).toBeNull();
+  });
+
+  it("closes by itself once the PC is set up, with no summary to read", async () => {
+    const act = vi.fn();
+    const { rerender } = render(<FirstRun reply={BASE} act={act} />);
+    await userEvent.click(screen.getByRole("button", { name: "Get started" }));
+    act.mockClear();
+    rerender(<FirstRun reply={{ ...BASE, summary: true }} act={act} />);
+    expect(act).toHaveBeenCalledTimes(1);
+    expect(act).toHaveBeenLastCalledWith({ act: "finish" });
+    expect(screen.queryByRole("button", { name: "Done" })).toBeNull();
   });
 
   it("asks one question at a time, and Skip and Esc move on", async () => {
@@ -55,29 +84,6 @@ describe("FirstRun", () => {
     await userEvent.click(screen.getByRole("button", { name: "Skip this one" }));
     expect(act).toHaveBeenLastCalledWith({ act: "answer", id: "talk" });
     await userEvent.keyboard("{Escape}");
-    expect(act).toHaveBeenLastCalledWith({ act: "finish" });
-  });
-
-  it("sums up what it set, with Undo, and what it offers, with Yes", async () => {
-    const act = vi.fn();
-    render(
-      <FirstRun
-        reply={{
-          ...BASE,
-          summary: true,
-          made: [{ key: "textSize", text: "Text size: 150%", reason: "Windows shows text at 150%." }],
-          offered: [{ key: "closeToTray", text: "Turn off keep running in the tray?", reason: "This PC runs on battery." }],
-        }}
-        act={act}
-      />,
-    );
-    expect(screen.getByText(SUMMARY)).toBeInTheDocument();
-    expect(screen.getByText("Windows shows text at 150%.")).toBeInTheDocument();
-    await userEvent.click(screen.getByRole("button", { name: "Undo: Text size: 150%" }));
-    expect(act).toHaveBeenLastCalledWith({ act: "undo", key: "textSize" });
-    await userEvent.click(screen.getByRole("button", { name: "Yes: Turn off keep running in the tray?" }));
-    expect(act).toHaveBeenLastCalledWith({ act: "accept", key: "closeToTray" });
-    await userEvent.click(screen.getByRole("button", { name: "Done" }));
     expect(act).toHaveBeenLastCalledWith({ act: "finish" });
   });
 });
@@ -162,5 +168,15 @@ describe("Settings pages", () => {
       key: "chatObjectives",
       value: { t: "bool", v: false },
     });
+  });
+
+  it("recovers from an initial load failure on AutoSetupPage with Try again", async () => {
+    mock.autoSetup.mockRejectedValueOnce("settings unavailable");
+    mock.autoSetup.mockResolvedValueOnce(BASE);
+    render(<AutoSetupPage />);
+    expect(await screen.findByText("settings unavailable")).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByText("Nothing set yet.")).toBeVisible();
+    expect(mock.autoSetup).toHaveBeenCalledTimes(2);
   });
 });

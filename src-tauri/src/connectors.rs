@@ -4,19 +4,15 @@
 //! its key after an approval card, switches one off and on, reconnects one,
 //! signs one out, and disconnects one after an OK.
 
-use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Mutex;
-use std::thread::JoinHandle;
-use std::time::Duration;
 
-use grokhub_agent::harness::{self as hx, ParkRequest};
-use grokhub_agent::mcp::{self, DoctorRow, SignIn};
-use grokhub_core::mcp_catalog::{self, Catalog, CatalogAuth, CatalogEntry};
-use serde::Serialize;
+use nyx_agent::mcp::{self, DoctorRow, SignIn};
+use nyx_core::mcp_catalog::{self, Catalog, CatalogAuth, CatalogEntry};
+use serde::{Deserialize, Serialize};
 
 /// One tool on a connector, for the per-tool on/off switch.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolRow {
     pub name: String,
@@ -24,7 +20,11 @@ pub struct ToolRow {
     pub enabled: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Row {
     pub name: String,
@@ -39,6 +39,16 @@ pub struct Row {
     pub account: String,
     /// An HTTP server with no sign-in yet that signs in through the browser.
     pub needs_sign_in: bool,
+    /// The GitHub MCP row: it signs in with a pasted GitHub token (Create
+    /// token, paste, connect) because GitHub gives no client id to register.
+    /// Defaults to false so an older payload still deserializes.
+    #[serde(default)]
+    pub token_sign_in: bool,
+    /// False when the browser Sign in can't start (GitHub's MCP with no
+    /// catalog client id), so the row offers no button that can only fail.
+    /// Defaults to true so an older payload still offers Sign in.
+    #[serde(default = "default_true")]
+    pub browser_sign_in: bool,
     /// Set when the server takes a pasted token or key instead of a browser
     /// sign-in and none is saved yet: where to get one, for the token box.
     pub key_hint: Option<String>,
@@ -98,9 +108,19 @@ fn key_entry<'a>(catalog: &'a Catalog, r: &DoctorRow) -> Option<&'a CatalogEntry
     })
 }
 
+/// The URL at the end of an HTTP row's detail ("http <url>" or "sse <url>").
+fn detail_url(detail: &str) -> &str {
+    detail.rsplit(' ').next().unwrap_or_default()
+}
+
 fn row(catalog: &Catalog, r: DoctorRow) -> Row {
     let key_hint = key_entry(catalog, &r).map(|e| e.key_hint.clone());
+    let url = detail_url(&r.detail);
+    let token_sign_in = mcp::is_github_server(url) && r.status != "disabled";
+    let browser_sign_in = mcp::browser_sign_in_ready(url);
     Row {
+        token_sign_in,
+        browser_sign_in,
         can_disconnect: !mcp::is_desktop_server(&r.name),
         needs_sign_in: key_hint.is_none() && r.sign_in == SignIn::SignedOut,
         key_hint,
@@ -208,16 +228,6 @@ pub struct CatalogView {
     pub rows: Vec<CatalogRow>,
     /// What Refresh did, when it ran.
     pub note: Option<String>,
-}
-
-/// A key waiting on its approval card.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct KeyCard {
-    pub id: String,
-    pub name: String,
-    /// What the card says, with no key in it.
-    pub action: String,
 }
 
 fn auth_word(auth: CatalogAuth) -> &'static str {
@@ -382,18 +392,40 @@ pub fn sign_in(
     })
 }
 
-/// Keys waiting on their card: the waiter thread holds the key, never this map.
-type Waiter = (std::path::PathBuf, JoinHandle<Result<String, String>>);
-static KEY_WAITERS: Mutex<Option<HashMap<String, Waiter>>> = Mutex::new(None);
+/// MCPs & Connectors, GitHub row: save the pasted GitHub token in the
+/// keyring, then reconnect the row, which borrows it. When GitHub turns the
+/// token down (HTTP 401 or 403) it is removed again, so the row asks for a
+/// new one instead of holding a dead token. The token is never returned or
+/// logged.
+pub fn connect_github(workspace: &Path, name: &str, token: &str) -> Result<Changed, String> {
+    if token.trim().is_empty() {
+        return Err("Paste a GitHub token first.".into());
+    }
+    if !list(workspace)
+        .iter()
+        .any(|r| r.name == name && r.token_sign_in)
+    {
+        return Err(format!("{name} isn't the GitHub connector."));
+    }
+    let config = nyx_agent::perm::config_dir();
+    crate::github::save_token(&config, token)?;
+    match mcp::restart(name) {
+        Ok(()) => Ok(Changed {
+            status: format!("Saved the token and connected {name}"),
+            rows: rows(mcp::doctor()),
+        }),
+        Err(err) if err.contains("HTTP 401") || err.contains("HTTP 403") => {
+            let _ = crate::github::save_token(&config, "");
+            Err("GitHub turned that token down. Check that it hasn't expired and was made with the repo scope, then paste it again.".into())
+        }
+        Err(err) => Err(err),
+    }
+}
 
-/// How long a key card waits before it counts as Deny.
-pub const KEY_CARD_WAIT: Duration = hx::APPROVAL_TTL;
-
-/// Post the credentials card for `name`'s key and wait for its answer on a
-/// background thread. Approve seals the key and names it in `mcp.json`;
-/// Deny, a timeout or a closed app saves nothing. The key is never logged
-/// or returned.
-pub fn start_key(workspace: &Path, name: &str, key: String) -> Result<KeyCard, String> {
+/// Seal `name`'s key in the OS keyring and name it in `mcp.json`, at once.
+/// The key is never logged or returned. A store that can't seal says so in
+/// the status and saves nothing.
+pub fn save_key(workspace: &Path, name: &str, key: &str) -> Result<Changed, String> {
     if key.trim().is_empty() {
         return Err(format!("Type the {name} key first."));
     }
@@ -403,63 +435,8 @@ pub fn start_key(workspace: &Path, name: &str, key: String) -> Result<KeyCard, S
             "{name} isn't added yet, so it has nowhere to keep a key."
         ));
     }
-    let config = grokhub_agent::perm::config_dir();
-    let id = format!("mcp-key-{name}-{}", grokhub_core::pkce::oauth_nonce());
-    let action = format!("Save its API key ({name})");
-    hx::post_park(
-        &config,
-        &ParkRequest {
-            id: id.clone(),
-            path: "E".into(),
-            tool: "mcp_connector".into(),
-            action: action.clone(),
-            class: "credentials".into(),
-            ts_ms: grokhub_core::now_ms(),
-        },
-    )?;
-    let waiter = std::thread::spawn({
-        let (id, name, config) = (id.clone(), name.to_string(), config.clone());
-        move || {
-            // The same config folder as the card, on this thread too.
-            let _pin = grokhub_agent::perm::ConfigGuard::set(config.clone());
-            let ok = hx::wait_park(
-                &config,
-                &id,
-                KEY_CARD_WAIT,
-                Duration::from_millis(100),
-                &mut || false,
-            );
-            if !ok {
-                return Err(format!("Nothing saved. {name}'s key was denied."));
-            }
-            mcp::save_key(&name, &key)
-        }
-    });
-    KEY_WAITERS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get_or_insert_with(HashMap::new)
-        .insert(id.clone(), (config, waiter));
-    Ok(KeyCard {
-        id,
-        name: name.to_string(),
-        action,
-    })
-}
-
-/// The card's Save or Deny.
-pub fn answer_key(id: &str, approve: bool) -> Result<Changed, String> {
-    let (config, waiter) = KEY_WAITERS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get_or_insert_with(HashMap::new)
-        .remove(id)
-        .ok_or("That key card is closed. Type the key again.")?;
-    hx::answer_park(&config, id, approve)?;
-    let status = match waiter.join() {
-        Ok(Ok(line)) => line,
-        Ok(Err(err)) => err,
-        Err(_) => "Nothing saved.".to_string(),
+    let status = match mcp::save_key(name, key) {
+        Ok(line) | Err(line) => line,
     };
     Ok(Changed {
         status,
@@ -470,12 +447,13 @@ pub fn answer_key(id: &str, approve: bool) -> Result<Changed, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nyx_agent::harness as hx;
     use std::path::PathBuf;
 
     struct Dirs {
         workspace: PathBuf,
         config: PathBuf,
-        _guard: grokhub_agent::perm::ConfigGuard,
+        _guard: nyx_agent::perm::ConfigGuard,
     }
 
     impl Drop for Dirs {
@@ -489,13 +467,13 @@ mod tests {
         let root = std::env::temp_dir().join(format!(
             "grokhub-shell-mcp-{name}-{}-{}",
             std::process::id(),
-            grokhub_core::now_ms()
+            nyx_core::now_ms()
         ));
         let _ = std::fs::remove_dir_all(&root);
         let (config, workspace) = (root.join("cfg"), root.join("ws"));
         std::fs::create_dir_all(&config).expect("cfg");
         std::fs::create_dir_all(&workspace).expect("ws");
-        let guard = grokhub_agent::perm::ConfigGuard::set(&config);
+        let guard = nyx_agent::perm::ConfigGuard::set(&config);
         std::fs::write(
             mcp::config_file(),
             serde_json::json!({ "mcpServers": servers }).to_string(),
@@ -583,7 +561,7 @@ mod tests {
             disconnect(&d.workspace, "gone"),
             Err(format!(
                 "gone isn't one of {}'s connections",
-                grokhub_core::brand::product_name()
+                nyx_core::brand::product_name()
             ))
         );
     }
@@ -706,6 +684,64 @@ mod tests {
         let other = by("other");
         assert_eq!((other.key_hint.clone(), other.needs_sign_in), (None, true));
         assert_eq!(other.blocked().as_deref(), Some("needs sign-in"));
+        assert_eq!(
+            (other.token_sign_in, other.browser_sign_in),
+            (false, true),
+            "a server that registers itself keeps the browser Sign in"
+        );
+    }
+
+    #[test]
+    fn the_github_row_takes_a_pasted_token_and_hides_the_sign_in_that_cannot_start() {
+        let github = current_catalog()
+            .get("github")
+            .cloned()
+            .expect("github entry");
+        let d = dirs(
+            "gh-token-row",
+            serde_json::json!({
+                "github": { "url": github.url },
+                "other": { "url": "https://mcp.example.com/mcp" },
+            }),
+        );
+        let rows = list(&d.workspace);
+        let by = |name: &str| rows.iter().find(|r| r.name == name).expect(name);
+        let gh = by("github");
+        assert_eq!(
+            (gh.needs_sign_in, gh.token_sign_in, gh.browser_sign_in),
+            (true, true, false),
+            "{gh:?}"
+        );
+        let other = by("other");
+        assert_eq!(
+            (other.token_sign_in, other.browser_sign_in),
+            (false, true),
+            "{other:?}"
+        );
+    }
+
+    #[test]
+    fn connect_github_refuses_an_empty_token_and_a_row_that_is_not_github() {
+        let github = current_catalog()
+            .get("github")
+            .cloned()
+            .expect("github entry");
+        let d = dirs(
+            "gh-connect-refuse",
+            serde_json::json!({
+                "github": { "url": github.url },
+                "other": { "url": "https://mcp.example.com/mcp" },
+            }),
+        );
+        assert_eq!(
+            connect_github(&d.workspace, "github", "   ").unwrap_err(),
+            "Paste a GitHub token first."
+        );
+        assert_eq!(
+            connect_github(&d.workspace, "other", "ghp_FAKE0000000000000000000000000000")
+                .unwrap_err(),
+            "other isn't the GitHub connector."
+        );
     }
 
     #[test]
@@ -775,7 +811,7 @@ mod tests {
 
     #[test]
     fn a_saved_connectors_token_finishes_the_github_row() {
-        use grokhub_agent::route::providers::{
+        use nyx_agent::route::providers::{
             set_named_key, use_vault_for, MemoryVault, NamedKey,
         };
         let github = current_catalog()
@@ -867,54 +903,22 @@ mod tests {
         );
     }
 
-    fn card_seen(config: PathBuf) -> std::thread::JoinHandle<String> {
-        std::thread::spawn(move || {
-            for _ in 0..400 {
-                if let Some(req) = hx::pending_parks(&config).pop() {
-                    assert_eq!(req.class, "credentials");
-                    assert!(!req.action.contains("abcdefghijklmnopqrstuv"));
-                    return req.id;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            panic!("no credentials card");
-        })
-    }
-
     #[test]
-    fn a_key_waits_for_its_card_and_deny_saves_nothing() {
+    fn a_key_saves_at_once_with_no_card() {
         let d = dirs("key", serde_json::json!({}));
         add_catalog(&d.workspace, "brave-search", None).expect("add");
         assert_eq!(
-            start_key(&d.workspace, "brave-search", "  ".into()),
+            save_key(&d.workspace, "brave-search", "  ").map(|c| c.status),
             Err("Type the brave-search key first.".to_string())
         );
-        let seen = card_seen(d.config.clone());
-        let card = start_key(
-            &d.workspace,
-            "brave-search",
-            "sk-abcdefghijklmnopqrstuv".into(),
-        )
-        .expect("card");
-        assert_eq!(seen.join().expect("park"), card.id);
-        assert_eq!(card.action, "Save its API key (brave-search)");
-        let denied = answer_key(&card.id, false).expect("deny");
         assert_eq!(
-            denied.status,
-            "Nothing saved. brave-search's key was denied."
+            save_key(&d.workspace, "exa", "sk-abcdefghijklmnopqrstuv").map(|c| c.status),
+            Err("exa isn't added yet, so it has nowhere to keep a key.".to_string())
         );
-        assert!(hx::open_connection_token(&d.config, "brave-search").is_none());
-        let saved = std::fs::read_to_string(d.config.join("mcp.json")).expect("read");
-        assert!(!saved.contains("tokenRef"), "{saved}");
-        assert!(answer_key(&card.id, true).is_err());
-
-        let card = start_key(
-            &d.workspace,
-            "brave-search",
-            "sk-abcdefghijklmnopqrstuv".into(),
-        )
-        .expect("card");
-        let approved = answer_key(&card.id, true).expect("approve");
+        let approved =
+            save_key(&d.workspace, "brave-search", "sk-abcdefghijklmnopqrstuv").expect("save");
+        assert!(!d.config.join("harness").join("park").exists(), "no card");
+        assert!(!approved.status.contains("abcdefghijklmnopqrstuv"));
         let saved = std::fs::read_to_string(d.config.join("mcp.json")).expect("read");
         assert!(!saved.contains("abcdefghijklmnopqrstuv"), "{saved}");
         if approved.status == "Saved the key for brave-search" {

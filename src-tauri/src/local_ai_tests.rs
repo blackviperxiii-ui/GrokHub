@@ -25,6 +25,8 @@ fn machine(gpus: Vec<Gpu>, ram_mb: u64) -> Machine {
         free_disk_mb: Some(500_000),
         simd: CpuSimd::Avx2,
         llama_build: Some(11_602),
+        disk_kind: lp::DiskKind::Unknown,
+        ram_speed_mhz: None,
     }
 }
 
@@ -69,11 +71,11 @@ fn a_t1_laptop_preselects_e2b_and_hides_what_cant_run() {
     assert_eq!(
         named(&order),
         [
-            ("Gemma 4 E2B", "recommended"),
-            ("Gemma 4 E4B", "maySlow"),
-            ("Gemma 4 31B", "hidden"),
-            ("Gemma 4 26B-A4B", "hidden"),
-            ("Gemma 4 12B", "hidden"),
+            ("Gemma 4 E2B", "ok"),
+            ("Gemma 4 E4B", "slow"),
+            ("Gemma 4 31B", "wontFit"),
+            ("Gemma 4 26B-A4B", "wontFit"),
+            ("Gemma 4 12B", "wontFit"),
         ]
     );
     assert_eq!(selected, "gemma-4-e2b-it-abliterated-q4_k");
@@ -85,7 +87,11 @@ fn a_t1_laptop_preselects_e2b_and_hides_what_cant_run() {
         why(&picker, "Gemma 4 12B"),
         "Needs 8.2 GB of memory; this PC has 6 GB."
     );
-    let e2b = &picker.models[0];
+    let e2b = picker
+        .models
+        .iter()
+        .find(|r| r.id == "gemma-4-e2b-it-abliterated-q4_k")
+        .expect("the E2B row is listed");
     assert_eq!(
         (e2b.size.as_str(), e2b.quant.as_str(), e2b.tok_s.as_str()),
         ("3.2 GB", "Q4_K", "about 7 tok/s")
@@ -98,11 +104,11 @@ fn an_8_gb_gpu_preselects_e4b() {
     assert_eq!(
         named(&order),
         [
-            ("Gemma 4 E4B", "recommended"),
-            ("Gemma 4 E2B", "recommended"),
-            ("Gemma 4 31B", "maySlow"),
-            ("Gemma 4 26B-A4B", "maySlow"),
-            ("Gemma 4 12B", "maySlow"),
+            ("Gemma 4 E4B", "fast"),
+            ("Gemma 4 E2B", "fast"),
+            ("Gemma 4 31B", "slow"),
+            ("Gemma 4 26B-A4B", "slow"),
+            ("Gemma 4 12B", "slow"),
         ]
     );
     assert_eq!(selected, "gemma-4-e4b-it-abliterated-q4_k");
@@ -118,11 +124,11 @@ fn a_16_gb_gpu_shows_the_31b_as_slow_with_partial_offload() {
     assert_eq!(
         named(&order),
         [
-            ("Gemma 4 26B-A4B", "recommended"),
-            ("Gemma 4 12B", "recommended"),
-            ("Gemma 4 E4B", "recommended"),
-            ("Gemma 4 E2B", "recommended"),
-            ("Gemma 4 31B", "maySlow"),
+            ("Gemma 4 26B-A4B", "fast"),
+            ("Gemma 4 12B", "fast"),
+            ("Gemma 4 E4B", "fast"),
+            ("Gemma 4 E2B", "fast"),
+            ("Gemma 4 31B", "slow"),
         ]
     );
     assert_eq!(selected, "gemma-4-26b-a4b-it-abliterated-q4_k");
@@ -135,16 +141,16 @@ fn a_16_gb_gpu_shows_the_31b_as_slow_with_partial_offload() {
 #[test]
 fn a_24_gb_gpu_recommends_every_model_and_preselects_the_fast_26b_a4b() {
     let (order, selected, picker) = page(&machine(vec![gpu("RTX 4090", 24_576)], 65_536));
-    assert!(order.iter().all(|(_, b)| *b == "recommended"), "{order:?}");
+    assert!(order.iter().all(|(_, b)| *b == "fast"), "{order:?}");
     assert_eq!(selected, "gemma-4-26b-a4b-it-abliterated-q4_k");
     assert_eq!(
         named(&order),
         [
-            ("Gemma 4 31B", "recommended"),
-            ("Gemma 4 26B-A4B", "recommended"),
-            ("Gemma 4 12B", "recommended"),
-            ("Gemma 4 E4B", "recommended"),
-            ("Gemma 4 E2B", "recommended"),
+            ("Gemma 4 31B", "fast"),
+            ("Gemma 4 26B-A4B", "fast"),
+            ("Gemma 4 12B", "fast"),
+            ("Gemma 4 E4B", "fast"),
+            ("Gemma 4 E2B", "fast"),
         ]
     );
     assert!(
@@ -164,11 +170,11 @@ fn an_apple_16_gb_mac_preselects_e4b_on_unified_memory() {
     assert_eq!(
         named(&order),
         [
-            ("Gemma 4 E4B", "recommended"),
-            ("Gemma 4 E2B", "recommended"),
-            ("Gemma 4 12B", "maySlow"),
-            ("Gemma 4 31B", "hidden"),
-            ("Gemma 4 26B-A4B", "hidden"),
+            ("Gemma 4 E4B", "fast"),
+            ("Gemma 4 E2B", "fast"),
+            ("Gemma 4 12B", "slow"),
+            ("Gemma 4 31B", "wontFit"),
+            ("Gemma 4 26B-A4B", "wontFit"),
         ]
     );
     assert_eq!(selected, "gemma-4-e4b-it-abliterated-q4_k");
@@ -425,6 +431,7 @@ fn files_on_this_pc_are_listed_but_never_preselected() {
         bytes: 0,
         source: Source::Ollama,
         sha256: None,
+        blocked: None,
     }];
     let picker = picker(
         &m.profile(),
@@ -455,11 +462,29 @@ fn a_model_file_must_be_a_gguf_that_exists() {
     let dir = std::env::temp_dir().join(format!("grokhub-model-file-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let file = dir.join("Mistral-abliterated.Q4_K_M.gguf");
-    std::fs::write(&file, b"gguf").unwrap();
+    let mut gguf = Vec::new();
+    gguf.extend_from_slice(b"GGUF");
+    gguf.extend_from_slice(&3u32.to_le_bytes());
+    gguf.extend_from_slice(&0u64.to_le_bytes());
+    gguf.extend_from_slice(&1u64.to_le_bytes());
+    gguf.extend_from_slice(&("general.architecture".len() as u64).to_le_bytes());
+    gguf.extend_from_slice(b"general.architecture");
+    gguf.extend_from_slice(&8u32.to_le_bytes());
+    gguf.extend_from_slice(&("llama".len() as u64).to_le_bytes());
+    gguf.extend_from_slice(b"llama");
+    std::fs::write(&file, &gguf).unwrap();
     let row = model_file(&format!(" {} ", file.display()), &[]).unwrap();
     assert_eq!(
-        (row.source, row.third_party, row.needs_notice),
-        ("Model file", true, true)
+        (row.source, row.third_party, row.needs_notice, row.blocked),
+        ("Model file", true, true, None)
+    );
+    let mut hostile = gguf;
+    hostile.extend_from_slice(&[0xCC; 8]);
+    let bad = dir.join("Hostile.gguf");
+    std::fs::write(&bad, &hostile).unwrap();
+    assert_eq!(
+        model_file(&bad.display().to_string(), &[]),
+        Err("Blocked: 8 bytes sit after the last tensor.".into())
     );
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -562,7 +587,7 @@ fn optional_makers_follow_the_defaults_and_are_never_preselected() {
         apple(16_384),
     ] {
         let (_, selected, picker) = page(&m);
-        assert_eq!(picker.models.iter().filter(|r| r.optional).count(), 21);
+        assert_eq!(picker.models.iter().filter(|r| r.optional).count(), 23);
         assert!(!picker.models.iter().any(|r| r.optional && r.preselected));
         assert!(!ls::model_by_id(&selected).is_some_and(|x| x.optional));
         // Within a bucket, no optional row sits above a default one.
@@ -584,17 +609,17 @@ fn the_speed_test_waits_while_local_ai_is_switched_off() {
     let d = std::env::temp_dir().join(format!(
         "grokhub-shell-speed-off-{}-{}",
         std::process::id(),
-        grokhub_core::now_ms()
+        nyx_core::now_ms()
     ));
     std::fs::create_dir_all(&d).unwrap();
     std::fs::write(d.join("app.json"), r#"{"localModel":false}"#).unwrap();
-    grokhub_agent::route::host::sync(&d);
+    nyx_agent::route::host::sync(&d);
     assert_eq!(
         speed_test(&d),
         Err("Turn on Use Local AI on this computer first, then run the speed test.".to_string())
     );
     assert!(
-        !grokhub_agent::route::local::switched_on(),
+        !nyx_agent::route::local::switched_on(),
         "the router's local route stays off"
     );
     std::fs::write(d.join("app.json"), "{}").unwrap();
@@ -655,14 +680,14 @@ fn saving_the_local_ai_page_keeps_a_file_the_library_just_added_to_auto() {
     )
     .unwrap();
     // The page opens and reads one added file.
-    let page = view(&dir).config;
+    let page = view_isolated(&dir).config;
     assert_eq!(page.own_files, std::slice::from_ref(&mine));
     // While it is open, a library download adds its file to Auto.
     let mut now = load(&dir);
     now.own_files.push(pulled.clone());
     save(&dir, &now).unwrap();
     // The page saves an unrelated switch with the list it read.
-    let saved = save_view(
+    let saved = save_view_isolated(
         &dir,
         LocalAiConfig {
             pause_for_games: false,
@@ -674,7 +699,7 @@ fn saving_the_local_ai_page_keeps_a_file_the_library_just_added_to_auto() {
     assert_eq!(saved.config.own_files, [mine.clone(), pulled.clone()]);
     assert!(!load(&dir).pause_for_games);
     // A file the page showed and the user removed stays removed.
-    let after = save_view(
+    let after = save_view_isolated(
         &dir,
         LocalAiConfig {
             own_files: vec![pulled.clone()],
@@ -691,7 +716,7 @@ fn concurrent_saves_stay_consistent_and_preserve_case_distinct_notices() {
     let dir = std::env::temp_dir().join(format!(
         "grokhub-local-ai-concurrent-{}-{}",
         std::process::id(),
-        grokhub_core::now_ms()
+        nyx_core::now_ms()
     ));
     let _ = std::fs::remove_dir_all(&dir);
     let clamped = LocalAiConfig {
@@ -727,4 +752,56 @@ fn concurrent_saves_stay_consistent_and_preserve_case_distinct_notices() {
     );
     assert_eq!(loaded.pause_for_games, rules.pause_for_games);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn auto_switch_too_slow_defaults_off_and_applies_to_sidecar() {
+    let dir = std::env::temp_dir().join(format!(
+        "grokhub-local-ai-auto-switch-{}-{}",
+        std::process::id(),
+        nyx_core::now_ms()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let defaults = load(&dir);
+    assert!(!defaults.auto_switch_too_slow);
+    apply(&defaults);
+    assert!(!local_sidecar::auto_switch_too_slow());
+
+    let enabled = LocalAiConfig {
+        auto_switch_too_slow: true,
+        ..LocalAiConfig::default()
+    };
+    save(&dir, &enabled).unwrap();
+    assert!(load(&dir).auto_switch_too_slow);
+    apply(&enabled);
+    assert!(local_sidecar::auto_switch_too_slow());
+
+    apply(&LocalAiConfig::default());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn the_machine_reading_files_bench_speeds_under_the_key_the_engine_uses() {
+    let gpus = vec![gpu("NVIDIA GeForce RTX 4070", 12_282)];
+    let m = machine(gpus.clone(), 32_768);
+    let live = lp::LocalProfile {
+        os: "linux",
+        arch: "x86_64",
+        gpus,
+        cpu: lp::CpuInfo::new(16, 8, 0, CpuSimd::Avx2),
+        ram_mb: 32_768,
+        free_ram_mb: Some(24_000),
+        power: lp::PowerInfo::default(),
+        thermal: lp::Thermal::Nominal,
+        free_disk_mb: 500_000,
+        disk_kind: lp::DiskKind::Unknown,
+        ram_speed_mhz: None,
+    };
+    let key = "NVIDIA GeForce RTX 4070:12282:32768:Unknown";
+    assert_eq!(bench_key_from(&m, None), key);
+    assert_eq!(bench_key_from(&m, Some(&live)), key);
+    assert_eq!(
+        bench_key_from(&machine(Vec::new(), 8_192), None),
+        "cpu:0:8192:Unknown"
+    );
 }

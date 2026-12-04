@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { pulseSaved, pulseUnsave, type SavedFind } from "./api";
-import { Snippet } from "./FeedCard";
+import { Snippet, SkeletonRows } from "./FeedCard";
 import { Menu, MenuItem } from "./Menu";
 import { ExternalLink, useDismiss } from "./ui";
 
@@ -69,8 +69,12 @@ function SavedCard({
 export function SavedPage({ onError }: { onError: (err: unknown) => void }) {
   const [list, setList] = useState<SavedFind[] | null>(null);
   const [busy, setBusy] = useState(false);
+  const [failed, setFailed] = useState(false);
   useEffect(() => {
-    pulseSaved().then(setList, onError);
+    pulseSaved().then(setList, (err) => {
+      setFailed(true);
+      onError(err);
+    });
   }, [onError]);
   async function remove(url: string) {
     setBusy(true);
@@ -82,7 +86,13 @@ export function SavedPage({ onError }: { onError: (err: unknown) => void }) {
       setBusy(false);
     }
   }
-  if (list === null) return null;
+  if (list === null) {
+    return failed ? null : (
+      <ul className="rows feed" aria-label="Saved" aria-busy="true">
+        <SkeletonRows />
+      </ul>
+    );
+  }
   if (list.length === 0) return <p className="empty">{SAVED_EMPTY}</p>;
   return (
     <ul className="rows feed" aria-label="Saved">

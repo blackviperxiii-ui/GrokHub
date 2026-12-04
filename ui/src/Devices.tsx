@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import "./Settings.css";
+import "./features/settings/Settings.css";
 import {
   approveCompanion,
   forgetAllDevices,
@@ -110,8 +110,13 @@ export function JoinCard() {
     <div className="card device" aria-label="Join">
       <div className="card-title">Joined computer</div>
       <div className="card-status">{join === null ? "Checking…" : joinLine(join, now)}</div>
-      {join !== null && !join.joined && (
-        <>
+      {join !== null && !join.joined ? (
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (!busy && address.trim() && code.trim()) void step(() => joinHub(address, code));
+          }}
+        >
           <input
             aria-label="Other computer's address"
             placeholder="http://192.168.1.20:18766"
@@ -125,24 +130,29 @@ export function JoinCard() {
             value={code}
             onChange={(e) => setCode(e.target.value)}
           />
+          <StatusLine note={note} />
+          <div className="card-buttons">
+            <button type="submit" disabled={busy || !address.trim() || !code.trim()}>
+              {busy ? "Joining…" : "Join"}
+            </button>
+          </div>
+        </form>
+      ) : (
+        <>
+          <StatusLine note={note} />
+          <div className="card-buttons">
+            {join?.joined ? (
+              <button type="button" className="quiet" disabled={busy} onClick={() => void step(leaveHub)}>
+                Leave
+              </button>
+            ) : (
+              <button type="button" disabled>
+                Join
+              </button>
+            )}
+          </div>
         </>
       )}
-      <StatusLine note={note} />
-      <div className="card-buttons">
-        {join?.joined ? (
-          <button type="button" className="quiet" disabled={busy} onClick={() => void step(leaveHub)}>
-            Leave
-          </button>
-        ) : (
-          <button
-            type="button"
-            disabled={busy || join === null || !address.trim() || !code.trim()}
-            onClick={() => void step(() => joinHub(address, code))}
-          >
-            {busy ? "Joining…" : "Join"}
-          </button>
-        )}
-      </div>
     </div>
   );
 }
@@ -151,7 +161,7 @@ export const COMPANIONS_NOTE =
   "A companion is a phone or another computer that lends this app what it has: its camera, screen, location, text messages, voice, a panel to show things on, and its own MCP servers and skills. It lends only what you allow here, and each use asks first like any other tool.";
 export const COMPANIONS_OFF = "Off. Start companions to pair a phone or another computer.";
 export const COMPANION_STEP = "On the companion, run:";
-export const NO_OFFERS = "It offers nothing yet. On the companion, run grokhub-hub node offer camera,location (or what it should lend).";
+export const NO_OFFERS = "It offers nothing yet. On the companion, run nyx-hub node offer camera,location (or what it should lend).";
 export const COMPANION_REFRESH_MS = 5_000;
 
 /** What each offer is called on the page. */
@@ -176,7 +186,7 @@ const PLATFORMS: Record<string, string> = {
 
 /** What the person types on the companion to pair it. */
 export function pairCommand(view: Companions): string {
-  return `grokhub-hub node pair ${view.address || "<this computer's address>"} ${view.code}`;
+  return `nyx-hub node pair ${view.address || "<this computer's address>"} ${view.code}`;
 }
 
 /** "Android · Online · Paired 5 min ago". */
@@ -388,7 +398,10 @@ export function Devices({
   const [share, setShare] = useState<Share | null>(null);
   const [task, setTask] = useState("");
   const [devices, setDevices] = useState<Shape | null>(null);
-  const { note, ok, fail } = useNote();
+  const { note, ok, fail, clear } = useNote();
+  const [devicesError, setDevicesError] = useState(false);
+  const [shareError, setShareError] = useState(false);
+  const [retrying, setRetrying] = useState(false);
   const [busy, setBusy] = useState(false);
   const [now, setNow] = useState(() => Date.now());
   const devicesGenRef = useRef(0);
@@ -402,10 +415,14 @@ export function Devices({
         (next) => {
           if (!live || gen !== devicesGenRef.current) return;
           setDevices(next);
+          setDevicesError(false);
           setNow(Date.now());
         },
         (err) => {
-          if (live && gen === devicesGenRef.current) fail(err);
+          if (live && gen === devicesGenRef.current) {
+            setDevicesError(true);
+            fail(err);
+          }
         },
       );
     }
@@ -423,10 +440,16 @@ export function Devices({
       const gen = shareGenRef.current;
       getShare().then(
         (next) => {
-          if (live && gen === shareGenRef.current) setShare(next);
+          if (live && gen === shareGenRef.current) {
+            setShare(next);
+            setShareError(false);
+          }
         },
         (err) => {
-          if (live && gen === shareGenRef.current) fail(err);
+          if (live && gen === shareGenRef.current) {
+            setShareError(true);
+            fail(err);
+          }
         },
       );
     }
@@ -437,6 +460,39 @@ export function Devices({
       window.clearInterval(timer);
     };
   }, [fail]);
+
+  async function retryLoad() {
+    setRetrying(true);
+    clear();
+    const dGen = ++devicesGenRef.current;
+    const sGen = ++shareGenRef.current;
+    try {
+      const [dRes, sRes] = await Promise.allSettled([getDevices(), getShare()]);
+      let firstErr: unknown = null;
+      if (dGen === devicesGenRef.current) {
+        if (dRes.status === "fulfilled") {
+          setDevices(dRes.value);
+          setDevicesError(false);
+          setNow(Date.now());
+        } else {
+          setDevicesError(true);
+          firstErr = dRes.reason;
+        }
+      }
+      if (sGen === shareGenRef.current) {
+        if (sRes.status === "fulfilled") {
+          setShare(sRes.value);
+          setShareError(false);
+        } else {
+          setShareError(true);
+          firstErr ??= sRes.reason;
+        }
+      }
+      if (firstErr !== null) fail(firstErr);
+    } finally {
+      setRetrying(false);
+    }
+  }
 
   async function shareStep(step: () => Promise<Share>) {
     const gen = ++shareGenRef.current;
@@ -477,6 +533,14 @@ export function Devices({
   return (
     <PageShell className="devices" aria-label="Devices">
       <PageHead title="Devices" />
+      <StatusLine note={note} />
+      {(devicesError || shareError) && (devices === null || share === null) && (
+        <div className="card-buttons">
+          <button type="button" disabled={retrying} onClick={() => void retryLoad()}>
+            {retrying ? "Retrying…" : "Try again"}
+          </button>
+        </div>
+      )}
       <div className="devices-overview">
         <div className="card device" aria-label="This computer">
           <div className="card-title">{devices?.computer ?? "This computer"}</div>
@@ -485,7 +549,9 @@ export function Devices({
         </div>
         <div className="card device" aria-label="Web access">
           <div className="card-title">Web access</div>
-          <div className="card-status">{devices === null ? "Checking…" : devices.on ? "On" : "Off"}</div>
+          <div className="card-status">
+            {devices === null ? (devicesError ? "Couldn't load" : "Checking…") : devices.on ? "On" : "Off"}
+          </div>
           <div className="card-buttons">
             <button type="button" className="quiet" onClick={onOpenWebAccess}>
               Open Web access settings
@@ -499,7 +565,13 @@ export function Devices({
         <div className="card device" aria-label="Share">
           <div className="card-title">Sharing</div>
           <div className="card-status">
-            {share === null ? "Checking…" : share.on ? `On, port ${share.port}` : SHARE_OFF}
+            {share === null
+              ? shareError
+                ? "Couldn't load"
+                : "Checking…"
+              : share.on
+                ? `On, port ${share.port}`
+                : SHARE_OFF}
           </div>
           {share?.on && share.code && (
             <>
@@ -571,7 +643,6 @@ export function Devices({
       <section className="devices-section" aria-label="Paired browsers section">
         <h2>Paired browsers</h2>
         <p className="note">{DEVICES_NOTE}</p>
-        <StatusLine note={note} />
         {devices && !devices.on && <p className="empty">{OFF_NOTE}</p>}
         {devices?.on && devices.browsers.length === 0 && <p className="empty">{NONE_PAIRED}</p>}
         {devices?.on && devices.browsers.length > 0 && (

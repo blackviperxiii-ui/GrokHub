@@ -1,4 +1,4 @@
-//! The shell's side of the one-app-per-profile lock (`grokhub_core::app_lock`):
+//! The shell's side of the one-app-per-profile lock (`nyx_core::app_lock`):
 //! the egui cabin and this shell never run on the same config dir at once.
 //! Only the app itself takes it, after the single-instance hand-off (so a
 //! second shell launch still just shows the first) and before any window.
@@ -6,7 +6,7 @@
 use std::path::Path;
 use std::sync::Mutex;
 
-use grokhub_core::app_lock::{self, AppKind, AppLock, Held};
+use nyx_core::app_lock::{self, AppKind, AppLock, Held};
 use tauri::AppHandle;
 
 /// Held for as long as the shell runs; the OS drops it at exit or crash.
@@ -49,7 +49,7 @@ pub fn take_profile(app: &AppHandle, dir: &Path) -> bool {
     match lock_start(held.as_ref(), crate::os_extras::at_login(std::env::args())) {
         LockStart::Go => true,
         LockStart::ExitQuietly => {
-            eprintln!("grokhub-shell: this profile is open in the other app; login start skipped");
+            eprintln!("nyx-agent: this profile is open in the other app; login start skipped");
             std::process::exit(0);
         }
         LockStart::Tell(text) => {
@@ -57,7 +57,7 @@ pub fn take_profile(app: &AppHandle, dir: &Path) -> bool {
             let handle = app.clone();
             app.dialog()
                 .message(text)
-                .title(grokhub_core::brand::product_name())
+                .title(nyx_core::brand::product_name())
                 .kind(MessageDialogKind::Warning)
                 .show(move |_| handle.exit(0));
             false
