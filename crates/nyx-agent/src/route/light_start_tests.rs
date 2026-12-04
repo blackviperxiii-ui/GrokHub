@@ -528,3 +528,13 @@ fn the_swap_back_wait_is_the_grace_window_shortened_by_live_pressure() {
     assert_eq!(swap_back_after(&busy, Pressure::Busy), 120, "already halved at the start");
     assert_eq!(swap_back_after(&busy, Pressure::Idle), 120);
 }
+
+#[test]
+fn quiet_hours_unload_an_idle_model_of_any_size_after_the_base_grace_window() {
+    assert!(quiet_unload_due(true, false, 0, 120));
+    assert!(quiet_unload_due(true, false, 0, 3_600));
+    assert!(!quiet_unload_due(true, false, 0, 119), "inside the window");
+    assert!(!quiet_unload_due(false, false, 0, 3_600), "quiet hours off");
+    assert!(!quiet_unload_due(true, true, 0, 3_600), "kept loaded");
+    assert!(!quiet_unload_due(true, false, 1, 3_600), "a request is running");
+}

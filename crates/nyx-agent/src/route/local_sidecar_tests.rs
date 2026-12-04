@@ -2579,6 +2579,14 @@ fn the_idle_timer_steps_a_warm_big_model_back_to_the_light_one_after_its_grace_w
     );
 
     LAST_REPLY_DONE_MS.store(unix_ms().saturating_sub(3_600_000), Ordering::SeqCst);
+    set_quiet_hours(true);
+    tick_swap_back(&dir);
+    assert_eq!(
+        global_slot().lock().unwrap().as_ref().map(|s| s.model.clone()),
+        Some(big_path.clone()),
+        "inside quiet hours the swap-back never loads the light model"
+    );
+    set_quiet_hours(false);
     tick_swap_back(&dir);
     assert!(
         global_slot().lock().unwrap().is_none(),
@@ -2589,4 +2597,39 @@ fn the_idle_timer_steps_a_warm_big_model_back_to_the_light_one_after_its_grace_w
     stop_global();
     clear_paths_cache();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn quiet_hours_unload_an_idle_warm_model() {
+    let _one = SLOT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    stop_global();
+    LAST_DONE_SECS.store(0, Ordering::SeqCst);
+    LAST_NEEDED_SECS.store(0, Ordering::SeqCst);
+    let long_ago = unix_secs().saturating_sub(3_600);
+    *global_slot().lock().unwrap() = Some(idle_child_sidecar(100_000, long_ago));
+
+    set_quiet_hours(false);
+    tick_quiet_unload();
+    assert!(
+        global_slot().lock().unwrap().is_some(),
+        "outside quiet hours the idle model stays (its own idle timer is 100000 s)"
+    );
+
+    set_quiet_hours(true);
+    *global_slot().lock().unwrap() = Some(idle_child_sidecar(100_000, unix_secs()));
+    tick_quiet_unload();
+    assert!(
+        global_slot().lock().unwrap().is_some(),
+        "a model used just now stays through the base grace window"
+    );
+
+    *global_slot().lock().unwrap() = Some(idle_child_sidecar(100_000, long_ago));
+    tick_quiet_unload();
+    assert!(
+        global_slot().lock().unwrap().is_none(),
+        "an hour idle inside quiet hours unloads it"
+    );
+
+    set_quiet_hours(false);
+    stop_global();
 }

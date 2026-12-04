@@ -2634,6 +2634,20 @@ static LAST_TASK_KIND: Mutex<Option<TaskKind>> = Mutex::new(None);
 static WARM_NEED: Mutex<super::local_scale::Need> = Mutex::new(super::local_scale::Need::Normal);
 
 /// When the running model was last swapped for another.
+/// Behavior's quiet hours are on now, as the shell's clock reads them. Set by
+/// the sampler; the habit warm-up and the swap-back load stay off while it is
+/// set, and an idle model is unloaded.
+static QUIET_HOURS: AtomicBool = AtomicBool::new(false);
+
+/// The sampler's reading of the quiet-hours window.
+pub fn set_quiet_hours(on: bool) {
+    QUIET_HOURS.store(on, Ordering::SeqCst);
+}
+
+fn quiet_hours() -> bool {
+    QUIET_HOURS.load(Ordering::SeqCst)
+}
+
 static LAST_SWAP_SECS: AtomicU64 = AtomicU64::new(0);
 
 /// The model the idle timer last unloaded, and when.
@@ -3155,6 +3169,7 @@ pub fn tick_prewarm(config_dir: &Path) {
     }
     let now = unix_secs();
     if !super::local::switched_on()
+        || quiet_hours()
         || super::local_prewarm::busy()
         || local_gov::paused()
         || super::local_resident::held()
@@ -3316,6 +3331,7 @@ pub fn tick_swap_back(config_dir: &Path) {
         || keep_loaded()
         || !super::local::toggle_on()
         || super::gaming::is_active()
+        || quiet_hours()
     {
         return;
     }
@@ -3678,11 +3694,7 @@ pub fn tick_idle_unload() {
     if in_flight() > 0 || keep_loaded() {
         return;
     }
-    let last = side
-        .last_used_secs
-        .load(Ordering::SeqCst)
-        .max(LAST_DONE_SECS.load(Ordering::SeqCst))
-        .max(LAST_NEEDED_SECS.load(Ordering::SeqCst));
+    let last = last_active_secs(side);
     if super::local_perf::idle_unload_due(last, unix_secs(), idle_limit(side.idle_unload_secs)) {
         if let Some(side) = slot.take() {
             *LAST_IDLE_UNLOAD.lock().expect("last idle unload") =
@@ -3691,6 +3703,43 @@ pub fn tick_idle_unload() {
             retire(side);
             health::log("stop", Some("idle"));
         }
+    }
+}
+
+/// When this model last served a request, finished a reply or covered for
+/// the cloud (unix seconds).
+fn last_active_secs(side: &Sidecar) -> u64 {
+    side.last_used_secs
+        .load(Ordering::SeqCst)
+        .max(LAST_DONE_SECS.load(Ordering::SeqCst))
+        .max(LAST_NEEDED_SECS.load(Ordering::SeqCst))
+}
+
+/// The cabin sampler's tick for quiet hours: while Behavior's window is on, a
+/// model idle past the base grace window is unloaded entirely. The next
+/// request loads the light model as usual; nothing re-loads it before then
+/// (see `light_start::quiet_unload_due`). Unlike the idle rule this does not
+/// teach the learned idle timer, since the window, not the person, ended the
+/// session.
+pub fn tick_quiet_unload() {
+    if !quiet_hours() || in_flight() > 0 {
+        return;
+    }
+    let mut slot = global_slot().lock().expect("sidecar global");
+    if stop_pending_locked(&mut slot) {
+        return;
+    }
+    let Some(side) = slot.as_ref() else {
+        return;
+    };
+    let idle = unix_secs().saturating_sub(last_active_secs(side));
+    if !super::light_start::quiet_unload_due(true, keep_loaded(), in_flight(), idle) {
+        return;
+    }
+    if let Some(side) = slot.take() {
+        save_kv(&side);
+        retire(side);
+        health::log("stop", Some("quiet hours"));
     }
 }
 

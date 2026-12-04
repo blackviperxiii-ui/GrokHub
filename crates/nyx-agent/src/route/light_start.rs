@@ -504,6 +504,15 @@ pub fn grace_secs(last: MessageKind, recent_turns: usize, pressure: Pressure) ->
     }
 }
 
+/// Quiet hours (Behavior's window) are on and the model has sat idle for the
+/// base grace window: unload it entirely, whatever its size. Nothing loads it
+/// again until the next request, which starts light as usual. A kept-loaded
+/// model, a request in flight, or an idle spell shorter than the window leaves
+/// it be.
+pub fn quiet_unload_due(quiet: bool, kept_loaded: bool, in_flight: usize, idle_secs: u64) -> bool {
+    quiet && !kept_loaded && in_flight == 0 && idle_secs >= GRACE_BASE_SECS
+}
+
 /// How long a model above Light may sit idle after a turn's last reply before
 /// the timer steps back down: the turn's grace window, none once the machine
 /// is Starved, halved once it turned Busy since the turn began.
