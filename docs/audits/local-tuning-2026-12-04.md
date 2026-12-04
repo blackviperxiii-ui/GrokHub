@@ -80,11 +80,48 @@ Things the table shows: the 2016 laptop and the CPU-only desktop run half their 
 - **Tokens/sec for integrated GPU, NVIDIA, AMD and Apple targets.** This box has no GPU and no Mac, so the speed matrix for those rows is not measured here. They need a documented run on real hardware; each row above gives the config to compare. Prefill and decode for those targets stay "not verified" until someone runs `llama-bench` or the in-app first-load bench there.
 - **The in-app first-load bench end to end** (needs a running sidecar). Its logic is covered by the existing fake-server tests in `local_bench.rs`.
 
-## 4. Order of work
+## 4. After: what changed (all merged into `beta`)
+
+| Gap | PR | What changed |
+|---|---|---|
+| Bench cache read scope | #2663 | The read side takes the machine scope, so a cached entry from another machine is never returned. |
+| Backend fallback | #2665 | `bench_ok` is wired in `backend_for`: a backend that failed to launch or ran slower than the next one is skipped and the record persists. |
+| Refuse a launch that cannot fit | #2666 | `too_big_for_machine` refuses before the planner's 4096 / q4 last resort and the chat says why (`no_fit_message`). The planner itself is unchanged, so the matrix below still lists those rows. |
+| Drafting gate | #2671 | `Decision::Held`: CPU-only and low-RAM machines (under `LOW_RAM_MB`, 8 GB) launch alone until a verdict says keep. The engine build is part of the verdict key. The unattended speed test still forces the pair so it can time it. |
+| CPU-plan threads | #2674 | `LaunchArgs.cpu_threads` carries the CPU plan's count. The CPU retry after a GPU crash and Gaming mode use it, not the GPU plan's `p_cores / 2`. |
+| Slow hint in chat | this PR | After a reply that decodes under `SLOW_TOK_S` (5 tok/s, the picker's Slow line) the badge carries one plain warning, once per loaded model. No card and no setting. |
+| Easy prompts to a small model | router card (#2668, #2669, #2670) | `light_start` classifies each ask and starts the light tier for casual and quick questions, with swap-back and a time-capped triage. Nothing more is added here. |
+
+Thread counts in the matrix changed from the 3b table: the 2C/4T laptop went from 1 to 2 and the 4C/4T desktop from 2 to 4 (the measured 1.7x decode gain in 3a), and nothing else moved. This is the planner's configuration only. Tokens per second after the change are not re-measured on other hardware (see 3c).
+
+### Matrix after (same command as 3b)
+
+| machine | model | backend | placement | ngl | ctx | kv | threads | threads-batch | slots | mlock |
+|---|---|---|---|---|---|---|---|---|---|---|
+| cpu-only 2016 laptop (2C/4T, 8 GB) | 2B-shaped dense, 3 GB file | Cpu | Cpu | 0/27 | 4096 | Q4 | 2 | - | 1 | false |
+| cpu-only 2016 laptop (2C/4T, 8 GB) | 12B-shaped dense, 7 GB file | Cpu | Cpu | 0/49 | 4096 | Q4 | 2 | - | 1 | false |
+| cpu-only 2016 laptop (2C/4T, 8 GB) | 26B-A4B-shaped MoE, 16 GB file | Cpu | Cpu | 0/31 | 4096 | Q4 | 2 | - | 1 | false |
+| cpu-only desktop (4C/4T, 16 GB) | 2B-shaped dense, 3 GB file | Cpu | Cpu | 0/27 | 8192 | Q8 | 4 | - | 1 | true |
+| cpu-only desktop (4C/4T, 16 GB) | 12B-shaped dense, 7 GB file | Cpu | Cpu | 0/49 | 8192 | Q4 | 4 | - | 1 | false |
+| cpu-only desktop (4C/4T, 16 GB) | 26B-A4B-shaped MoE, 16 GB file | Cpu | Cpu | 0/31 | 4096 | Q4 | 4 | - | 1 | false |
+| integrated GPU laptop (8C/16T, 16 GB) | 2B-shaped dense, 3 GB file | Vulkan | Gpu | 27/27 | 8192 | Q8 | 4 | - | 1 | true |
+| integrated GPU laptop (8C/16T, 16 GB) | 12B-shaped dense, 7 GB file | Vulkan | Split | 20/49 | 4096 | Q4 | 4 | - | 1 | false |
+| integrated GPU laptop (8C/16T, 16 GB) | 26B-A4B-shaped MoE, 16 GB file | Vulkan | Split | 31/31 | 4096 | Q4 | 4 | - | 1 | false |
+| NVIDIA RTX 4070 laptop (12 GB, 32 GB RAM) | 2B-shaped dense, 3 GB file | Cuda | Gpu | 27/27 | 32768 | Q8 | 4 | - | 2 | true |
+| NVIDIA RTX 4070 laptop (12 GB, 32 GB RAM) | 12B-shaped dense, 7 GB file | Cuda | Gpu | 49/49 | 8192 | Q8 | 4 | - | 1 | true |
+| NVIDIA RTX 4070 laptop (12 GB, 32 GB RAM) | 26B-A4B-shaped MoE, 16 GB file | Cuda | Split | 31/31 | 16384 | Q8 | 4 | - | 2 | false |
+| AMD RX 7800 XT desktop (16 GB, 32 GB RAM) | 2B-shaped dense, 3 GB file | Rocm | Gpu | 27/27 | 32768 | Q8 | 6 | - | 2 | true |
+| AMD RX 7800 XT desktop (16 GB, 32 GB RAM) | 12B-shaped dense, 7 GB file | Rocm | Gpu | 49/49 | 16384 | Q8 | 6 | - | 2 | true |
+| AMD RX 7800 XT desktop (16 GB, 32 GB RAM) | 26B-A4B-shaped MoE, 16 GB file | Rocm | Split | 31/31 | 16384 | Q8 | 6 | - | 2 | false |
+| Apple M2 (16 GB unified) | 2B-shaped dense, 3 GB file | Metal | Gpu | 27/27 | 32768 | Q8 | 2 | - | 2 | true |
+| Apple M2 (16 GB unified) | 12B-shaped dense, 7 GB file | Metal | Gpu | 49/49 | 8192 | Q4 | 2 | - | 1 | false |
+| Apple M2 (16 GB unified) | 26B-A4B-shaped MoE, 16 GB file | Metal | Split | 31/31 | 4096 | Q4 | 2 | - | 1 | false |
+
+## 5. Order of work (done)
 
 1. This note and the example (no tuning change).
-2. CPU thread count for CPU-bound launches, with the measured table above as the before.
-3. Bench cache key and read scope (driver, backend variant), then reuse of the cached result when planning.
-4. Later PRs, each small: refuse a launch that cannot fit instead of the 4096 / q4 last resort, backend fallback and the wired `bench_ok`, drafting gated on a verdict for CPU-only and low-RAM machines, easy-prompt routing to the small model, and the plain-language slow hint in chat.
+2. CPU thread count for CPU-bound launches.
+3. Bench cache key and read scope.
+4. Refuse, backend fallback and wired `bench_ok`, drafting gate, CPU-plan threads, easy-prompt routing and the slow hint, as listed in section 4.
 
-Each later PR re-runs `tuning_matrix` and adds literal-value tests next to the existing S4/S5 and autoconfig suites.
+Each PR re-ran the affected suites and added literal-value tests next to the existing S4/S5 and autoconfig suites.
