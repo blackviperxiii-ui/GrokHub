@@ -14,6 +14,7 @@ import {
 import { Copy } from "lucide-react";
 import { openUrl } from "./api";
 import { repairStreamingMarkdown } from "./features/chat/repairStreamingMarkdown";
+import { highlightCodeBlock } from "./features/chat/shikiHighlight";
 import {
   codeTokens,
   mdBlocks,
@@ -21,6 +22,7 @@ import {
   mdLinkOk,
   mdPlain,
   mdSpans,
+  type CodeTok,
   type MdBlock,
   type MdSpan,
 } from "./md";
@@ -146,11 +148,30 @@ function sameBlock(a: MdBlock, b: MdBlock): boolean {
   return a === b || blockSignature(a) === blockSignature(b);
 }
 
+function fallbackTokLines(lang: string, body: string): [CodeTok, string][][] {
+  return mdLines(body).map((line) => codeTokens(lang, line));
+}
+
 const CodeBlock = memo(function CodeBlock({ lang, body }: { lang: string; body: string }) {
   const [label, setLabel] = useState(COPY_LABEL);
   const [status, setStatus] = useState("");
+  const syncLines = useMemo(() => fallbackTokLines(lang, body), [lang, body]);
+  const highlightKey = `${lang}\0${body}`;
+  const [upgrade, setUpgrade] = useState<{ key: string; lines: [CodeTok, string][][] } | null>(null);
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   useEffect(() => () => clearTimeout(timer.current), []);
+  // Sync highlighter paints first; Shiki upgrades from a worker when it can.
+  useEffect(() => {
+    let cancelled = false;
+    void highlightCodeBlock(lang, body).then((lines) => {
+      if (cancelled || !lines) return;
+      setUpgrade({ key: highlightKey, lines });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [lang, body, highlightKey]);
+  const tokLines = upgrade?.key === highlightKey ? upgrade.lines : syncLines;
   async function copy() {
     const ok = await copyText(body);
     const next = ok ? COPIED_LABEL : COPY_FAILED_LABEL;
@@ -163,7 +184,6 @@ const CodeBlock = memo(function CodeBlock({ lang, body }: { lang: string; body: 
     }, COPY_FLASH_MS);
   }
   const tag = lang || "code";
-  const lines = mdLines(body);
   return (
     <div className="md-code" role="group" aria-label={`${tag} code`}>
       <div className="md-code-head">
@@ -184,10 +204,10 @@ const CodeBlock = memo(function CodeBlock({ lang, body }: { lang: string; body: 
       </div>
       <pre>
         <code>
-          {lines.map((line, n) => (
+          {tokLines.map((tokens, n) => (
             <span key={n}>
               {n > 0 && "\n"}
-              {codeTokens(lang, line).map(([tok, text], t) =>
+              {tokens.map(([tok, text], t) =>
                 tok === "plain" ? (
                   text
                 ) : (

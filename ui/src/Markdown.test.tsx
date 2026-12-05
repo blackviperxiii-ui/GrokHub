@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -10,15 +10,21 @@ const shell = vi.hoisted(() => ({
 vi.mock("./api", () => ({ openUrl: shell.openUrl }));
 vi.mock("./transport", () => ({ inShell: () => shell.inShell }));
 
+import { setShikiHighlightForTests } from "./features/chat/shikiHighlight";
+import { highlightWithShiki, resetShikiHighlighter } from "./features/chat/shikiCore";
 import { COPIED_LABEL, COPY_LABEL, Markdown, mdBlockRenderCounts } from "./Markdown";
+import { codeTokens, mdLines } from "./md";
 
 beforeEach(() => {
   shell.inShell = false;
   shell.openUrl.mockClear();
+  setShikiHighlightForTests(null);
 });
 
-afterEach(() => {
+afterEach(async () => {
   vi.useRealTimers();
+  setShikiHighlightForTests(null);
+  await resetShikiHighlighter();
 });
 
 describe("Markdown", () => {
@@ -54,6 +60,7 @@ describe("Markdown", () => {
   });
 
   it("renders a code block with its language, colours and a Copy that copies the body", async () => {
+    setShikiHighlightForTests(highlightWithShiki);
     const writeText = vi.fn<(text: string) => Promise<void>>(() => Promise.resolve());
     Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
     const body = 'let x = "hi"; // note\nx + 1';
@@ -61,15 +68,37 @@ describe("Markdown", () => {
     const block = screen.getByRole("group", { name: "rust code" });
     expect(within(block).getByText("rust")).toBeInTheDocument();
     expect(block.querySelector("pre")!.textContent).toBe(body);
+    // Sync codeTokens paints first; Shiki then upgrades to the same classes.
     expect(block.querySelector(".md-tok-keyword")).toHaveTextContent("let");
     expect(block.querySelector(".md-tok-str")).toHaveTextContent('"hi"');
     expect(block.querySelector(".md-tok-comment")).toHaveTextContent("// note");
+    await waitFor(() => {
+      expect(block.querySelector(".md-tok-keyword")).toHaveTextContent("let");
+      expect(block.querySelector(".md-tok-str")).toHaveTextContent('"hi"');
+      expect(block.querySelector(".md-tok-comment")).toHaveTextContent("// note");
+    });
     const copy = within(block).getByRole("button", { name: COPY_LABEL });
     await userEvent.click(copy);
     expect(writeText).toHaveBeenCalledWith(body);
     expect(copy).toHaveTextContent(COPIED_LABEL);
     expect(copy).toHaveAccessibleName(COPY_LABEL);
     expect(within(block).getByRole("status")).toHaveTextContent(COPIED_LABEL);
+  });
+
+  it("falls back to codeTokens when Shiki grammar loading fails", async () => {
+    setShikiHighlightForTests(async () => null);
+    const body = 'let x = "hi"; // note';
+    render(<Markdown text={"```ts\n" + body + "\n```"} />);
+    const block = screen.getByRole("group", { name: "ts code" });
+    await waitFor(() => {
+      expect(block.querySelector("pre")!.textContent).toBe(body);
+    });
+    expect(block.querySelector(".md-tok-keyword")).toHaveTextContent("let");
+    expect(block.querySelector(".md-tok-str")).toHaveTextContent('"hi"');
+    expect(block.querySelector(".md-tok-comment")).toHaveTextContent("// note");
+    // Same classes the sync highlighter would have painted.
+    const expected = mdLines(body).flatMap((line) => codeTokens("ts", line));
+    expect(expected.some(([tok, text]) => tok === "keyword" && text === "let")).toBe(true);
   });
 
   it("renders a half-streamed fence as code without crashing", () => {
