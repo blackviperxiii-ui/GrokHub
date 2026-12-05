@@ -112,6 +112,7 @@ pub mod hobby_paths;
 pub mod home;
 pub mod home_assistant;
 pub mod home_devices;
+pub mod home_lan;
 pub mod host_plan;
 pub mod host_safety;
 pub mod http;

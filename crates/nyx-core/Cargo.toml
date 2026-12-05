@@ -41,6 +41,8 @@ url = "2"
 regex = { version = "1.13", default-features = false, features = ["std", "perf", "unicode"] }
 # Telegram (and later Signal) pairing QR, drawn as SVG. No dependencies with these features.
 qrcode = { version = "0.15", default-features = false, features = ["std", "svg"] }
+# Read-only Matter / Thread LAN browse (Order 0.143). Never used to publish.
+mdns-sd = "0.22.1"
 
 # `@file:` opens without waiting on a FIFO (`O_NONBLOCK`). Already in the tree.
 [target.'cfg(unix)'.dependencies]
