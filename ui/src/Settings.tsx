@@ -175,6 +175,16 @@ export function Settings({
     if (page.current) page.current.scrollTop = 0;
   }, [section, goTo]);
 
+  const category = categoryOf(section);
+  const catSections = categorySections(caps, category);
+  const singleSection = catSections.length <= 1;
+
+  useEffect(() => {
+    if (!settings || caps.remote) return;
+    const active = tabs.current?.querySelector<HTMLElement>('[aria-pressed="true"]');
+    active?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+  }, [category, settings, caps.remote]);
+
   useEffect(() => {
     if (!onClose) return;
     function onKey(event: KeyboardEvent) {
@@ -276,8 +286,6 @@ export function Settings({
     clear();
   }
 
-  const category = categoryOf(section);
-
   return (
     <div className="page-shell settings-page" data-layout-shell="true" ref={page}>
       <header className="settings-top">
@@ -305,7 +313,7 @@ export function Settings({
           </button>
         ))}
       </nav>
-      <div className="settings-body">
+      <div className="settings-body" data-single={singleSection ? "true" : undefined}>
         <div className="settings-pane" ref={pane}>
           <header className="settings-head">
             <h1>{SECTION_LABELS[section]}</h1>
@@ -374,14 +382,14 @@ export function Settings({
             {section === "about" && <About version={loaded.version} />}
           </section>
         </div>
-        <aside className="settings-side">
+        <aside className="settings-side" data-single={singleSection ? "true" : undefined}>
           <h2>{CATEGORY_LABELS[category]}</h2>
           <nav
             className="settings-nav"
             aria-label="Settings sections"
             onKeyDown={(e) => onArrowFocus(e)}
           >
-            {categorySections(caps, category).map((name) => (
+            {catSections.map((name) => (
               <button
                 key={name}
                 type="button"

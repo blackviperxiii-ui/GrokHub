@@ -1393,7 +1393,7 @@ describe("Pulse", () => {
       render(<Pulse onRun={() => {}} />);
       expect(await screen.findByText("The Pulse store is busy. Try again.")).toBeInTheDocument();
       expect(screen.queryByRole("listitem", { name: TITLE })).not.toBeInTheDocument();
-      expect(document.querySelectorAll(".skeleton")).toHaveLength(3);
+      expect(document.querySelectorAll(".skeleton")).toHaveLength(0);
       await vi.advanceTimersByTimeAsync(LOAD_RETRY_MS);
       expect(await screen.findByRole("listitem", { name: TITLE })).toBeInTheDocument();
       expect(screen.queryByText("The Pulse store is busy. Try again.")).not.toBeInTheDocument();
@@ -1466,5 +1466,19 @@ describe("Pulse", () => {
     await userEvent.keyboard("{Escape}");
     expect(screen.queryByRole("dialog", { name: "Edit feed instructions" })).not.toBeInTheDocument();
     expect(document.activeElement).toBe(openBtn);
+  });
+
+  it("SavedPage shows a quiet Try again button on load failure and recovers on click", async () => {
+    api.getPulse.mockResolvedValue(PAGE);
+    api.pulseSaved.mockRejectedValueOnce("Could not read the saved list.").mockResolvedValueOnce([]);
+    render(<Pulse onRun={() => {}} />);
+    await screen.findByRole("listitem", { name: TITLE });
+    await userEvent.click(screen.getByRole("button", { name: "Saved", pressed: false }));
+    expect(await screen.findByText("Could not read the saved list.")).toBeInTheDocument();
+    const retry = screen.getByRole("button", { name: "Try again" });
+    expect(retry).toHaveClass("quiet");
+    await userEvent.click(retry);
+    expect(await screen.findByText(/Nothing saved yet/)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Try again" })).not.toBeInTheDocument();
   });
 });

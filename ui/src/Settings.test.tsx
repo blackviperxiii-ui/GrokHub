@@ -748,4 +748,20 @@ describe("Settings", () => {
     render(<Settings caps={DESKTOP} />);
     expect(await screen.findByText("Bot desktop row")).toBeInTheDocument();
   });
+
+  it("marks single-section categories with data-single while keeping Settings sections nav in the DOM", async () => {
+    const { container } = render(<Settings caps={DESKTOP} />);
+    await screen.findByLabelText("Let Nyx Agent control the desktop");
+    expect(container.querySelector(".settings-body")).not.toHaveAttribute("data-single");
+    expect(container.querySelector(".settings-side")).not.toHaveAttribute("data-single");
+
+    await openSection("Account");
+    expect(container.querySelector(".settings-body")).toHaveAttribute("data-single", "true");
+    expect(container.querySelector(".settings-side")).toHaveAttribute("data-single", "true");
+    expect(sideMenu()).toBeInTheDocument();
+
+    await openSection("Appearance");
+    expect(container.querySelector(".settings-body")).toHaveAttribute("data-single", "true");
+    expect(sideMenu()).toBeInTheDocument();
+  });
 });

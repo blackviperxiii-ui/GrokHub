@@ -352,7 +352,11 @@ export function Automations({
             Try again
           </button>
         )}
-        {rows?.length === 0 && <p className="empty">{AUTOMATIONS_EMPTY}</p>}
+        {rows?.length === 0 && (
+          <div className="wb-empty-state">
+            <p className="empty">{AUTOMATIONS_EMPTY}</p>
+          </div>
+        )}
         <ul className="rows">
           {rows?.map((row) => {
             const check = checkLine(row);

@@ -100,10 +100,10 @@ export function writeSideTab(tab: CodeSideTab): void {
   }
 }
 
-/** Remembered agent column width (% of the Code tab). Default ~62%. */
+/** Remembered agent column width (% of the Code tab). Default 50%. */
 export const CODE_AGENT_WIDTH_KEY = "code.agentWidthPct";
-export const CODE_AGENT_WIDTH_DEFAULT = 62;
-export const CODE_AGENT_WIDTH_MIN = 48;
+export const CODE_AGENT_WIDTH_DEFAULT = 50;
+export const CODE_AGENT_WIDTH_MIN = 40;
 export const CODE_AGENT_WIDTH_MAX = 72;
 
 export function readAgentWidthPct(): number {
@@ -1019,7 +1019,7 @@ function CodeWorkspace({
           )}
         </div>
         <div className="card-buttons">
-          <button type="button" onClick={() => void load()} disabled={busy}>
+          <button type="button" className="quiet" onClick={() => void load()} disabled={busy}>
             {busy ? "Refreshing…" : "Refresh"}
           </button>
           {repo?.isRepo && repo.files.length > 0 && (
@@ -1048,14 +1048,16 @@ function CodeWorkspace({
               </button>
             ))}
           </div>
-          <div className="code-seg" role="group" aria-label="Diff layout">
-            <button type="button" className="quiet" aria-pressed={layout === "unified"} onClick={() => pickLayout("unified")}>
-              Unified
-            </button>
-            <button type="button" className="quiet" aria-pressed={layout === "split"} onClick={() => pickLayout("split")}>
-              Split
-            </button>
-          </div>
+          {diff !== null && listed && listed.files.length > 0 && (
+            <div className="code-seg" role="group" aria-label="Diff layout">
+              <button type="button" className="quiet" aria-pressed={layout === "unified"} onClick={() => pickLayout("unified")}>
+                Unified
+              </button>
+              <button type="button" className="quiet" aria-pressed={layout === "split"} onClick={() => pickLayout("split")}>
+                Split
+              </button>
+            </div>
+          )}
           {range === "branch" && ranged && "base" in ranged && ranged.base && (
             <span className="note">Against {ranged.base}</span>
           )}
@@ -1067,7 +1069,7 @@ function CodeWorkspace({
       {repo?.isRepo && rangeError && <p className="empty">{rangeError}</p>}
       {repo?.isRepo && listed?.files.length === 0 && <p className="empty">{RANGE_EMPTY[range]}</p>}
       {repo?.isRepo && listed && listed.files.length > 0 && (
-        <div className="code-split">
+        <div className={diff ? "code-split" : "code-split code-split-single"}>
           <ul className="rows code-changed" aria-label="Changed files">
             {listed.files.map((f) => (
               <li key={f.path}>

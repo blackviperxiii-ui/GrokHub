@@ -298,7 +298,7 @@ describe("Home", () => {
     expect(details).toHaveFocus();
     expect(go.onAsk).not.toHaveBeenCalled();
     // A tap on the tile itself opens the same sheet.
-    await userEvent.click(within(pc).getByRole("button", { name: "RTX 4070" }));
+    await userEvent.click(within(pc).getByRole("button", { name: "PC Rig: RTX 4070" }));
     expect(await screen.findByRole("dialog", { name: "This PC" })).toBeVisible();
     await userEvent.click(screen.getByRole("button", { name: "Close" }));
     expect(screen.queryByRole("dialog")).toBeNull();
@@ -341,7 +341,7 @@ describe("Home", () => {
     });
     render(<Home {...go} remote />);
     const small = await screen.findByRole("listitem", { name: "PC Rig" });
-    await userEvent.click(within(small).getByRole("button", { name: "RTX 4070" }));
+    await userEvent.click(within(small).getByRole("button", { name: "PC Rig: RTX 4070" }));
     expect(go.onAsk).toHaveBeenLastCalledWith("Check this PC and suggest a tune-up.");
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(api.homePcDetails).not.toHaveBeenCalled();
@@ -945,5 +945,31 @@ describe("Home", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("avoids duplicate XP bars when page.xpBar is on, keeps secondary non-large actions off .cta, shows a loading skeleton, and labels streak days", async () => {
+    let resolveLayout: (page: HomePage) => void = () => {};
+    api.getHome.mockReturnValueOnce(new Promise<HomePage>((resolve) => (resolveLayout = resolve)));
+    const { container } = render(<Home {...routes()} remote={false} />);
+    expect(screen.getByRole("list", { name: "Loading tiles" })).toHaveAttribute("aria-busy", "true");
+    expect(container.querySelectorAll(".home-tile.skeleton").length).toBeGreaterThan(0);
+
+    resolveLayout({
+      ...PAGE,
+      slots: [
+        ...PAGE.slots.slice(0, 3),
+        slot({ slot: "small-1", module: "streak", name: "Streak & XP", tile: { kind: "streak", xp: XP } }),
+      ],
+    });
+
+    const pc = await screen.findByRole("listitem", { name: "PC Rig" });
+    await waitFor(() => expect(within(pc).getByRole("button", { name: "Tune-up" })).toBeVisible());
+    expect(screen.getAllByRole("progressbar", { name: "Level 3" })).toHaveLength(1);
+    expect(within(pc).getByRole("button", { name: "Tune-up" })).not.toHaveClass("cta");
+    const streak = tile("Streak & XP");
+    const days = within(streak).getAllByRole("listitem");
+    expect(days).toHaveLength(7);
+    expect(days[6]).toHaveClass("on", "today");
+    expect(days[6]).toHaveAttribute("aria-label", "Sunday (today): XP earned");
   });
 });

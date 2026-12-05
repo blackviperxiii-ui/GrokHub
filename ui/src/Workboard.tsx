@@ -1,5 +1,6 @@
 import {
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   type CSSProperties,
@@ -148,6 +149,7 @@ export function Workboard({
   const [dragging, setDragging] = useState<ActiveDrag | null>(null);
   const [dragOver, setDragOver] = useState<DragTarget | null>(null);
   const [open, setOpen] = useState<string | null>(null);
+  const titleInput = useRef<HTMLInputElement>(null);
 
   // The clock for "5m ago": read when the board or a log loads, and each minute.
   const [now, setNow] = useState(() => Date.now());
@@ -375,6 +377,7 @@ export function Workboard({
       <div className="wb-composer">
         <form className="workboard-add" onSubmit={(e) => void add(e)}>
           <input
+            ref={titleInput}
             aria-label="Card title"
             placeholder="Card title"
             value={title}
@@ -392,7 +395,7 @@ export function Workboard({
           </button>
         </form>
         <div className="wb-help-row">
-          <p className="wb-help-text">{BOARD_HELP}</p>
+          <p className="wb-help-text">{KEYBOARD_HELP}</p>
         </div>
       </div>
       <StatusLine note={note} />
@@ -417,6 +420,9 @@ export function Workboard({
       {page && total === 0 && (
         <div className="wb-empty-state">
           <p className="empty">{BOARD_EMPTY}</p>
+          <button type="button" className="wb-primary-btn" onClick={() => titleInput.current?.focus()}>
+            New card
+          </button>
         </div>
       )}
       {page && total > 0 && (
@@ -436,7 +442,7 @@ export function Workboard({
             ) : null;
           }}
         >
-        <div className="board-columns">
+        <div className="board-columns" data-dragging={dragging ? "yes" : undefined}>
           {shown.map((col) => (
               <BoardLaneSection
                 key={col.lane}
@@ -657,6 +663,7 @@ function MoveMenu({
   onMove: (to: BoardLane) => void;
 }) {
   const [open, setOpen] = useState(false);
+  const wrap = useRef<HTMLSpanElement>(null);
   const button = useRef<HTMLButtonElement>(null);
   const menu = useRef<HTMLDivElement>(null);
   const dests = lanes.filter((l) => l.lane !== lane);
@@ -665,13 +672,38 @@ function MoveMenu({
     if (open) menu.current?.querySelector<HTMLButtonElement>("button")?.focus();
   }, [open]);
 
+  useEffect(() => {
+    if (!open) return;
+    function onDown(event: globalThis.MouseEvent) {
+      if (wrap.current && event.target instanceof Node && !wrap.current.contains(event.target)) {
+        setOpen(false);
+      }
+    }
+    document.addEventListener("mousedown", onDown, true);
+    return () => document.removeEventListener("mousedown", onDown, true);
+  }, [open]);
+
+  useLayoutEffect(() => {
+    const el = menu.current;
+    if (!open || !el) return;
+    delete el.dataset.align;
+    delete el.dataset.side;
+    const rect = el.getBoundingClientRect();
+    if (rect.width > 0 && rect.right > window.innerWidth - 8) {
+      el.dataset.align = "end";
+    }
+    if (rect.height > 0 && rect.bottom > window.innerHeight - 8) {
+      el.dataset.side = "top";
+    }
+  }, [open]);
+
   function close() {
     setOpen(false);
     button.current?.focus();
   }
 
   return (
-    <span className="board-move">
+    <span ref={wrap} className="board-move">
       <button
         ref={button}
         type="button"
@@ -1039,16 +1071,27 @@ function BoardCardRow({
       ) : (
         <>
           <button type="button" className="work-head" aria-expanded={isOpen} onClick={onToggle}>
-            <span
-              className="work-ring"
-              role="img"
-              aria-label={`${done} of ${total}`}
-              style={{ "--fill": total ? done / total : 0 } as CSSProperties}
-            />
+            {!hasWorkflow(card) && card.steps.length > 0 && (
+              <span
+                className="work-ring"
+                role="img"
+                aria-label={`${done} of ${total}`}
+                style={{ "--fill": total ? done / total : 0 } as CSSProperties}
+              />
+            )}
             <span className="card-title">{card.title}</span>
             {card.fresh && <span className="card-status"> · new</span>}
+            <svg className="work-caret" width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+              <path
+                d="M4.25 2.5L7.75 6L4.25 9.5"
+                stroke="currentColor"
+                strokeWidth="1.5"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </svg>
           </button>
-          {card.steps.length > 0 && (
+          {!hasWorkflow(card) && card.steps.length > 0 && (
             <TodoProgress
               done={done}
               total={card.steps.length}
@@ -1058,6 +1101,7 @@ function BoardCardRow({
           )}
           <div className="work-meta">
             <span className={`work-badge ${card.owner === "Agent" ? "agent" : "you"}`}>{card.owner}</span>
+            {!hasWorkflow(card) && card.running && <span className="work-badge running">Running</span>}
             {card.kind && <span className="work-badge kind">{card.kind}</span>}
             {card.queued && <span className="work-badge queued">{card.queued}</span>}
             {priorityChip(card.priority) && (
@@ -1138,7 +1182,12 @@ function BoardCardRow({
       {editing === null && notes === null && (
         <div className="card-buttons">
           {lane !== "done" && (
-            <button type="button" className="wb-card-primary" disabled={busy} onClick={onWork}>
+            <button
+              type="button"
+              className={hasWorkflow(card) && lane === "blocked" ? "quiet" : "wb-card-primary"}
+              disabled={busy}
+              onClick={onWork}
+            >
               Work
             </button>
           )}

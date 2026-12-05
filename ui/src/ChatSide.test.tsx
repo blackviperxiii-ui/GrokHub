@@ -28,6 +28,8 @@ vi.mock("./transport", async (importOriginal) => ({
 }));
 
 import { ChatLeft, ChatSide, ChatSnapshot, RECENT_EMPTY, recentChats } from "./ChatSide";
+import { NyxDock } from "./NyxDock";
+import { RailProvider } from "./features/rail/RailContext";
 import { NO_STEPS } from "./xp";
 
 const XP = { level: 14, title: "Grinder", xp: 2340, nextLevelXp: 2600, frac: 0.9, today: 0, week: { days: [], streak: 0 } } as unknown as MissionPage["xp"];
@@ -209,6 +211,29 @@ describe("ChatSide", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("drops overflowing From Pulse cleanly under calibrated 900px wide and 700px narrow heights when NyxDock is present", async () => {
+    const { rerender } = render(
+      <RailProvider className="chat-side" bounds={{ width: 320, height: 814 }}>
+        <NyxDock url="/nyx.jpg" mood="hanging-out" />
+        <ChatSide active conversationId="c1" pulse onOpen={() => {}} />
+      </RailProvider>,
+    );
+    expect(await screen.findByRole("region", { name: "Objectives" })).toBeVisible();
+    expect(await screen.findByRole("region", { name: "PC rig" })).toBeVisible();
+    expect(screen.getByRole("complementary", { name: "Nyx" })).toBeVisible();
+    expect(screen.queryByRole("region", { name: "From Pulse" })).toBeNull();
+
+    rerender(
+      <RailProvider className="chat-side" bounds={{ width: 180, height: 626 }}>
+        <NyxDock url="/nyx.jpg" mood="hanging-out" />
+        <ChatSide active conversationId="c1" pulse onOpen={() => {}} />
+      </RailProvider>,
+    );
+    expect(await screen.findByRole("region", { name: "Objectives" })).toBeVisible();
+    expect(await screen.findByRole("region", { name: "PC rig" })).toBeVisible();
+    expect(screen.queryByRole("region", { name: "From Pulse" })).toBeNull();
   });
 });
 

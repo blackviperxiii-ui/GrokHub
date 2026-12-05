@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type KeyboardEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { decisionInbox, type Capabilities, type QuickChip } from "./api";
 import {
   answersTo,
@@ -193,6 +193,7 @@ export function Palette({
   const input = useRef<HTMLInputElement>(null);
   const box = useRef<HTMLDivElement>(null);
   const list = useRef<HTMLUListElement>(null);
+  const restoreFocus = useRef(true);
   // The way the last arrow key moved, so only key moves (not hovers) scroll.
   const moved = useRef<1 | -1 | null>(null);
   // The decision inbox (Order 733): while anything waits on you, the first
@@ -220,8 +221,9 @@ export function Palette({
   const { onChip } = sources;
   const { chats: findChats, slash: findSlash } = sources;
   const at = Math.min(pick, rows.length - 1);
+  const canRestore = useCallback(() => restoreFocus.current, []);
   usePeek(list, "y", rows.length, paletteRoom);
-  useModalFocus(box);
+  useModalFocus(box, true, canRestore);
 
   useEffect(() => {
     input.current?.focus();
@@ -252,6 +254,7 @@ export function Palette({
 
   function choose(row: PaletteRow | undefined) {
     if (!row) return;
+    restoreFocus.current = false;
     if (row.chip) onChip?.(row.chip);
     onClose();
     onPick(row.action);
@@ -260,6 +263,7 @@ export function Palette({
   function onKeyDown(event: KeyboardEvent) {
     if (event.key === "Escape") {
       event.preventDefault();
+      event.stopPropagation();
       onClose();
     } else if (none && ["ArrowDown", "ArrowUp", "Enter"].includes(event.key)) {
       event.preventDefault();

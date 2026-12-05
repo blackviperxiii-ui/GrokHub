@@ -122,10 +122,10 @@ function Objectives({ page, onOpen }: { page: MissionPage; onOpen: () => void })
     priority: 2,
     value: "core",
     hasContent,
-    minHeight: 96,
+    minHeight: 195,
     maxHeight: 260,
-    compactHeight: 88,
-    narrowMinHeight: 84,
+    compactHeight: 180,
+    narrowMinHeight: 180,
   });
   if (!slot.visible || !hasContent || !mission) return null;
   const showXp = !slot.placement.omitFiller && slot.placement.mode !== "compact";
@@ -161,10 +161,10 @@ function PcCard({ view, onOpen }: { view: TileView; onOpen: () => void }) {
     priority: 3,
     value: "core",
     hasContent: view.state !== "unsupported",
-    minHeight: 88,
-    maxHeight: 200,
-    compactHeight: 76,
-    narrowMinHeight: 72,
+    minHeight: 155,
+    maxHeight: 190,
+    compactHeight: 155,
+    narrowMinHeight: 170,
   });
   if (!slot.visible) return null;
   return (
@@ -198,10 +198,10 @@ function FromPulse({ page, onOpen }: { page: PulsePage; onOpen: () => void }) {
     priority: 4,
     value: "filler",
     hasContent: posts.length > 0,
-    minHeight: 88,
+    minHeight: 185,
     maxHeight: 220,
-    compactHeight: 76,
-    narrowMinHeight: 72,
+    compactHeight: 185,
+    narrowMinHeight: 180,
   });
   if (!slot.visible || posts.length === 0) return null;
   return (

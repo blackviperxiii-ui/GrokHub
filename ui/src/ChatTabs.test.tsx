@@ -306,6 +306,64 @@ describe("ChatTabs", () => {
     expect(await screen.findByRole("tab", { name: NEW_CHAT_TAB })).toBeVisible();
     expect(screen.getByRole("tab", { name: NEW_CHAT_TAB })).toHaveAttribute("aria-selected", "true");
   });
+
+  it("tablist wraps only tab buttons, moves focus with Arrow/Home/End without switching, and anchors ToolsMenu from keyboard click", async () => {
+    api.listChatTabs.mockResolvedValue([
+      tab("shell-main-1", "Main", true, true),
+      tab("shell-a", "Alpha chat"),
+      tab("shell-b", "Beta chat"),
+    ]);
+    api.listArchivedChats.mockResolvedValue([tab("shell-old", "Old chat")]);
+    render(
+      <ChatTabs
+        activeId="shell-a"
+        draftEmpty={false}
+        onSwitch={() => {}}
+        onNew={() => {}}
+        onClear={async () => {}}
+        onError={() => {}}
+      />,
+    );
+    const list = await screen.findByRole("tablist", { name: CHAT_TABS_LABEL });
+    expect(within(list).queryByRole("button", { name: "Start new chat" })).toBeNull();
+    expect(within(list).queryByRole("button", { name: "Chat tools" })).toBeNull();
+
+    const mainTab = within(list).getByRole("tab", { name: "Main" });
+    const alphaTab = within(list).getByRole("tab", { name: /Alpha chat/i });
+    const betaTab = within(list).getByRole("tab", { name: /Beta chat/i });
+    expect(alphaTab).toHaveAttribute("tabindex", "0");
+    expect(mainTab).toHaveAttribute("tabindex", "-1");
+    expect(betaTab).toHaveAttribute("tabindex", "-1");
+
+    alphaTab.focus();
+    fireEvent.keyDown(alphaTab, { key: "ArrowRight" });
+    expect(betaTab).toHaveFocus();
+    fireEvent.keyDown(betaTab, { key: "ArrowRight" });
+    expect(mainTab).toHaveFocus();
+    fireEvent.keyDown(mainTab, { key: "End" });
+    expect(betaTab).toHaveFocus();
+    fireEvent.keyDown(betaTab, { key: "Home" });
+    expect(mainTab).toHaveFocus();
+    fireEvent.keyDown(mainTab, { key: "ArrowLeft" });
+    expect(betaTab).toHaveFocus();
+    expect(api.chatTabSwitch).not.toHaveBeenCalled();
+
+    const toolsBtn = screen.getByRole("button", { name: "Chat tools" });
+    vi.spyOn(toolsBtn, "getBoundingClientRect").mockReturnValue({
+      left: 320,
+      bottom: 44,
+      top: 16,
+      right: 348,
+      width: 28,
+      height: 28,
+      x: 320,
+      y: 16,
+      toJSON: () => ({}),
+    });
+    fireEvent.click(toolsBtn, { clientX: 0, clientY: 0 });
+    const menu = await screen.findByRole("menu", { name: "Chat tools" });
+    expect(menu).toHaveStyle({ left: "320px", top: "44px" });
+  });
 });
 
 describe("HangoutHeader", () => {

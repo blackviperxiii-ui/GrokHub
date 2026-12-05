@@ -1,8 +1,9 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { applyCachedTheme, applyTheme } from "./theme";
 import indexHtml from "../index.html?raw";
 
 afterEach(() => {
+  vi.unstubAllGlobals();
   localStorage.clear();
   delete document.documentElement.dataset.theme;
   document.querySelector('meta[name="theme-color"]')?.remove();
@@ -33,8 +34,36 @@ describe("theme", () => {
     expect(document.documentElement.dataset.theme).toBeUndefined();
   });
 
-  it("gives the page the app icon as its favicon and sets theme-color", () => {
+  it("gives the page the app icon as its favicon, sets color-scheme and theme-color", () => {
     expect(indexHtml).toContain('<link rel="icon" type="image/svg+xml" href="../brand/app-icon.svg" />');
+    expect(indexHtml).toContain('<meta name="color-scheme" content="light dark" />');
     expect(indexHtml).toContain('<meta name="theme-color" content="#0b0b0d" />');
+  });
+
+  it("syncs theme-color when OS color scheme changes under system theme", () => {
+    let matches = false;
+    const holder: { fn: (() => void) | null } = { fn: null };
+    vi.stubGlobal(
+      "matchMedia",
+      vi.fn(() => ({
+        get matches() {
+          return matches;
+        },
+        addEventListener: (_event: string, fn: () => void) => {
+          holder.fn = fn;
+        },
+        removeEventListener: (_event: string, fn: () => void) => {
+          if (holder.fn === fn) holder.fn = null;
+        },
+      })),
+    );
+    applyTheme("system");
+    expect(document.querySelector('meta[name="theme-color"]')?.getAttribute("content")).toBe("#0b0b0d");
+    matches = true;
+    holder.fn?.();
+    expect(document.querySelector('meta[name="theme-color"]')?.getAttribute("content")).toBe("#f6f6f4");
+    applyTheme("oled-black");
+    expect(holder.fn).toBeNull();
+    expect(document.querySelector('meta[name="theme-color"]')?.getAttribute("content")).toBe("#000000");
   });
 });

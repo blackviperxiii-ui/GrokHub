@@ -9,8 +9,8 @@
 }
 
 .auto-composer {
-  padding: var(--space-12);
-  border: 1px solid var(--border);
+  padding: var(--space-8) var(--space-12);
+  border: 1px solid var(--field-border);
   border-radius: var(--radius-md);
   background: var(--panel);
   box-shadow: var(--elev-1);
@@ -18,11 +18,16 @@
 }
 
 .auto-composer:focus-within {
-  border-color: color-mix(in srgb, var(--red) 48%, var(--border));
+  border-color: var(--red);
 }
 
 .automations.page-shell .auto-composer .add input:not([type="checkbox"]) {
   flex: 1 1 260px;
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  padding: var(--space-8) var(--space-4);
+  box-shadow: none;
 }
 
 .auto-service {
@@ -44,6 +49,10 @@
   flex-direction: column;
   gap: var(--space-12);
   margin-top: 0;
+}
+
+.auto-section > .empty {
+  margin: 0;
 }
 
 .auto-section-head {
@@ -91,9 +100,14 @@
     box-shadow var(--t-fast) var(--ease-out);
 }
 
-.automations.page-shell .card.automation:hover,
 .automations.page-shell .card.automation:focus-within {
   border-color: color-mix(in srgb, var(--red) 48%, var(--border));
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .automations.page-shell .card.automation:hover {
+    border-color: color-mix(in srgb, var(--red) 48%, var(--border));
+  }
 }
 
 .automations.page-shell .auto-card--paused {
@@ -116,7 +130,7 @@
   display: inline-flex;
   align-items: center;
   gap: var(--space-4);
-  padding: 2px var(--space-8);
+  padding: var(--space-2) var(--space-8);
   border-radius: var(--radius-xs);
   border: 1px solid var(--border);
   background: var(--raised);
@@ -155,26 +169,28 @@
 .automations.page-shell .card.automation .card-buttons {
   margin-top: auto;
   padding-top: var(--space-4);
-  gap: var(--space-6, 6px);
+  gap: var(--space-8);
 }
 
 .automations.page-shell .card.automation .card-buttons button {
-  padding-inline: 10px;
+  padding-inline: var(--space-12);
 }
 
 .automations.page-shell .auto-remove-btn {
   color: var(--danger-text);
 }
 
-.automations.page-shell .auto-remove-btn:hover:not(:disabled) {
-  background: var(--red-wash);
-  border-color: color-mix(in srgb, var(--red) 45%, var(--border));
+@media (hover: hover) and (pointer: fine) {
+  .automations.page-shell .auto-remove-btn:hover:not(:disabled) {
+    background: var(--red-wash);
+    border-color: color-mix(in srgb, var(--red) 45%, var(--border));
+  }
 }
 
 .automations.page-shell input:focus-visible,
 .automations.page-shell button:focus-visible {
-  outline: none;
-  box-shadow: var(--ring);
+  outline: 2px solid var(--red);
+  outline-offset: 2px;
 }
 
 .auto-skel-grid {
@@ -194,7 +210,7 @@
 }
 
 @media (prefers-reduced-motion: no-preference) {
-  .auto-skel {
+  :root:not([data-reduce-motion="true"]) .auto-skel {
     animation: auto-pulse 1.4s ease-in-out infinite alternate;
   }
 

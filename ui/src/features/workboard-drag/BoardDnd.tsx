@@ -47,8 +47,9 @@ type DragState = { active: ActiveDrag | null; over: DragTarget | null };
 
 const DragContext = createContext<DragState>({ active: null, over: null });
 
-/** A press that starts in a text field keeps selecting text instead of dragging. */
-const TEXT_FIELD = "input, textarea, select, [contenteditable='true']";
+/** A press that starts in a field or selectable card text keeps selecting instead of dragging. */
+const TEXT_FIELD =
+  "input, textarea, select, [contenteditable='true'], .board-notes, .board-report pre, .work-checkpoint";
 const MOUSE_DISTANCE_PX = 5;
 const TOUCH_HOLD_MS = 180;
 const TOUCH_SLOP_PX = 8;

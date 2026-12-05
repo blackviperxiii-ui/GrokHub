@@ -461,6 +461,39 @@ describe("Palette", () => {
     expect(onPick).not.toHaveBeenCalled();
   });
 
+  it("restores focus to opener on Escape (stopping propagation) but not when picking an action", async () => {
+    const onDocEscape = vi.fn();
+    const onWindowKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") onDocEscape();
+    };
+    document.addEventListener("keydown", onWindowKey);
+    try {
+      const opener = document.createElement("button");
+      document.body.append(opener);
+      opener.focus();
+      const onClose = vi.fn();
+      const { unmount } = render(
+        <Palette caps={PHONE} onPick={vi.fn()} onClose={onClose} />,
+      );
+      await userEvent.keyboard("{Escape}");
+      expect(onDocEscape).not.toHaveBeenCalled();
+      unmount();
+      expect(opener).toHaveFocus();
+
+      opener.focus();
+      const onPick = vi.fn();
+      const view2 = render(<Palette caps={PHONE} onPick={onPick} onClose={vi.fn()} />);
+      await userEvent.keyboard("{Enter}");
+      expect(onPick).toHaveBeenCalled();
+      view2.rerender(<div />);
+      view2.unmount();
+      expect(opener).not.toHaveFocus();
+      opener.remove();
+    } finally {
+      document.removeEventListener("keydown", onWindowKey);
+    }
+  });
+
   describe("with layout", () => {
     afterEach(() => {
       vi.restoreAllMocks();

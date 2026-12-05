@@ -543,9 +543,14 @@ export function CodeProjects({
           </ul>
         ))}
       {bound && list && !current && (
-        <p className="note">
+        <p className="note code-projects-unlisted">
           {PROJECTS_NOT_LISTED}{" "}
-          <button type="button" className="quiet" onClick={() => void change(() => codeProjectOpen(bound))} disabled={busy}>
+          <button
+            type="button"
+            className="quiet code-projects-add"
+            onClick={() => void change(() => codeProjectOpen(bound))}
+            disabled={busy}
+          >
             Add to projects
           </button>
         </p>

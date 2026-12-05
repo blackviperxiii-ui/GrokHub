@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useRef, useState } from "react";
-import type { DragEvent, PointerEvent, ReactNode } from "react";
+import type { DragEvent, KeyboardEvent, PointerEvent, ReactNode } from "react";
 import type { DockLayout, DockPane } from "./api";
 import { DOCKABLE, VIEW_LABELS, isDockable, type View } from "./viewRegistry";
 
@@ -187,6 +187,7 @@ export function Dock({
   const dragRef = useRef<number[] | null>(null);
   const [dropAt, setDropAt] = useState<{ pane: number; zone: DropZone } | null>(null);
   const [dragShares, setDragShares] = useState<number[] | null>(null);
+  const [roving, setRoving] = useState<Record<string, string>>({});
 
   const zoneFor = (event: DragEvent, pane: number): DropZone => {
     const rect = (event.currentTarget as HTMLElement).getBoundingClientRect();
@@ -251,8 +252,13 @@ export function Dock({
     <div className="dock" ref={rowRef}>
       {layout.panes.map((pane, i) => {
         const page = pane.tabs[pane.active] as View | undefined;
+        const paneKey = pane.id || pane.tabs.join("|");
+        const activeTab = pane.tabs[pane.active];
+        const rovingTab = roving[paneKey] && pane.tabs.includes(roving[paneKey]) ? roving[paneKey] : activeTab;
+        const pair = i < layout.panes.length - 1 ? shares[i] + shares[i + 1] : 1;
+        const dividerPct = i < layout.panes.length - 1 ? Math.round((shares[i] / Math.max(pair, 1)) * 100) : 50;
         return (
-          <Fragment key={pane.id || pane.tabs.join("|")}>
+          <Fragment key={paneKey}>
             <section
               style={{ flexGrow: shares[i] }}
               className="dock-pane"
@@ -275,7 +281,44 @@ export function Dock({
                 onFocusPage(dragged);
               }}
             >
-              <div className="dock-tabs" role="tablist" aria-label="Pane pages">
+              <div
+                className="dock-tabs"
+                role="tablist"
+                aria-label="Pane pages"
+                onBlur={(event) => {
+                  if (!event.currentTarget.contains(event.relatedTarget)) {
+                    setRoving((prev) => {
+                      if (!(paneKey in prev)) return prev;
+                      const next = { ...prev };
+                      delete next[paneKey];
+                      return next;
+                    });
+                  }
+                }}
+                onKeyDown={(event: KeyboardEvent<HTMLDivElement>) => {
+                  if (
+                    event.key !== "ArrowLeft" &&
+                    event.key !== "ArrowRight" &&
+                    event.key !== "Home" &&
+                    event.key !== "End"
+                  ) {
+                    return;
+                  }
+                  const tabs = [...event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]')];
+                  const at = tabs.indexOf(document.activeElement as HTMLButtonElement);
+                  if (at < 0 || tabs.length === 0) return;
+                  event.preventDefault();
+                  const next =
+                    event.key === "Home"
+                      ? 0
+                      : event.key === "End"
+                        ? tabs.length - 1
+                        : (at + (event.key === "ArrowRight" ? 1 : -1) + tabs.length) % tabs.length;
+                  const nextTab = pane.tabs[next];
+                  if (nextTab) setRoving((prev) => ({ ...prev, [paneKey]: nextTab }));
+                  tabs[next]?.focus();
+                }}
+              >
                 {pane.tabs.map((tab) => {
                   const tabPage = tab as View;
                   return (
@@ -283,9 +326,10 @@ export function Dock({
                       key={tab}
                       type="button"
                       role="tab"
-                      aria-selected={tab === pane.tabs[pane.active]}
+                      tabIndex={tab === rovingTab ? 0 : -1}
+                      aria-selected={tab === activeTab}
                       className="dock-tab"
-                      data-active={tab === pane.tabs[pane.active] || undefined}
+                      data-active={tab === activeTab || undefined}
                       draggable
                       onDragStart={(event) => {
                         event.dataTransfer.setData(DRAG_TYPE, tab);
@@ -304,6 +348,9 @@ export function Dock({
                 onMouseDown={() => {
                   if (page && i !== layout.focused) onFocusPage(page);
                 }}
+                onFocusCapture={() => {
+                  if (page && i !== layout.focused) onFocusPage(page);
+                }}
               >
                 {page ? renderPage(page, i === layout.focused) : null}
               </div>
@@ -312,9 +359,31 @@ export function Dock({
               <div
                 className="dock-divider"
                 role="separator"
+                tabIndex={0}
                 aria-orientation="vertical"
                 aria-label="Resize panes"
+                aria-valuenow={dividerPct}
+                aria-valuemin={10}
+                aria-valuemax={90}
                 onPointerDown={startResize(i)}
+                onKeyDown={(event) => {
+                  if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+                  event.preventDefault();
+                  const start = layout.panes.map((p) => p.share);
+                  const totalPair = start[i] + start[i + 1];
+                  const step = Math.max(25, Math.round(totalPair * 0.05));
+                  const delta = event.key === "ArrowRight" ? step : -step;
+                  const minShare = Math.min(100, Math.floor(totalPair / 2));
+                  const left = Math.min(Math.max(start[i] + delta, minShare), totalPair - minShare);
+                  if (left === start[i]) return;
+                  const nextShares = [...start];
+                  nextShares[i] = Math.round(left);
+                  nextShares[i + 1] = Math.round(totalPair - left);
+                  onLayout({
+                    ...layout,
+                    panes: layout.panes.map((p, idx) => ({ ...p, share: nextShares[idx] ?? p.share })),
+                  });
+                }}
               />
             )}
           </Fragment>

@@ -307,4 +307,27 @@ describe("Fleet page", () => {
     expect(await within(cursor).findByText("Short window: 55% used")).toBeInTheDocument();
     await waitFor(() => expect(within(cursor).getByRole("button", { name: "Update" })).toHaveFocus());
   });
+
+  it("renders Refresh without .cta, links invalid % fields via aria-invalid and aria-describedby, and shows loading skeletons for manual rows", async () => {
+    let resolveRows!: (rows: FleetRow[]) => void;
+    api.getFleetRows.mockReturnValueOnce(new Promise<FleetRow[]>((r) => { resolveRows = r; }));
+    render(<Fleet />);
+
+    expect(screen.getByRole("button", { name: "Refresh" })).not.toHaveClass("cta");
+    const placeholders = await screen.findAllByLabelText("Loading coding plan");
+    expect(placeholders).toHaveLength(2);
+    placeholders.forEach((el) => expect(el).toHaveAttribute("aria-busy", "true"));
+
+    resolveRows(EMPTY_ROWS);
+    const cursor = await screen.findByLabelText("Cursor");
+    await userEvent.click(within(cursor).getByRole("button", { name: "Fill in" }));
+    const shortInput = within(cursor).getByLabelText("Short window % used");
+    const longInput = within(cursor).getByLabelText("This period % used");
+    await userEvent.type(shortInput, "nope");
+    await userEvent.click(within(cursor).getByRole("button", { name: "Save" }));
+
+    expect(shortInput).toHaveAttribute("aria-invalid", "true");
+    expect(shortInput).toHaveAccessibleDescription(PCT_ONLY);
+    expect(longInput).not.toHaveAttribute("aria-invalid");
+  });
 });

@@ -2,7 +2,14 @@
 // (soft), Clear (asks first), and restore menus for Archived / Recently deleted.
 // Main sits first and only offers Clear: it can't be archived, deleted,
 // renamed or unpinned.
-import { useEffect, useEffectEvent, useRef, useState, type ReactNode } from "react";
+import {
+  useEffect,
+  useEffectEvent,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type ReactNode,
+} from "react";
 import {
   chatTabArchive,
   chatTabPin,
@@ -211,51 +218,92 @@ export function ChatTabs({
     refresh();
   }
 
+  function onTabListKeyDown(event: ReactKeyboardEvent<HTMLDivElement>) {
+    if (
+      event.key !== "ArrowLeft" &&
+      event.key !== "ArrowRight" &&
+      event.key !== "Home" &&
+      event.key !== "End"
+    ) {
+      return;
+    }
+    const list = Array.from(
+      event.currentTarget.querySelectorAll<HTMLElement>('[role="tab"]:not(:disabled)'),
+    );
+    if (list.length === 0) return;
+    const current = list.indexOf(document.activeElement as HTMLElement);
+    if (current < 0) return;
+    let next = current;
+    if (event.key === "ArrowRight") next = (current + 1) % list.length;
+    else if (event.key === "ArrowLeft") next = (current - 1 + list.length) % list.length;
+    else if (event.key === "Home") next = 0;
+    else if (event.key === "End") next = list.length - 1;
+    event.preventDefault();
+    const target = list[next];
+    target?.focus();
+    target?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+  }
+
   return (
-    <div className="chat-tabs" role="tablist" aria-label={CHAT_TABS_LABEL}>
+    <div className="chat-tabs">
       <div className="chat-tabs-row">
-        {shown.map((tab) => {
-          // Main keeps its name even while empty.
-          const label =
-            tab.id === activeId && draftEmpty && !tab.main ? NEW_CHAT_TAB : shortTitle(tab.title);
-          const kind = tab.main ? "chat-tab main" : tab.pinned ? "chat-tab pinned" : "chat-tab";
-          return (
+        <div
+          className="chat-tabs-list"
+          role="tablist"
+          aria-label={CHAT_TABS_LABEL}
+          onKeyDown={onTabListKeyDown}
+        >
+          {shown.map((tab) => {
+            // Main keeps its name even while empty.
+            const label =
+              tab.id === activeId && draftEmpty && !tab.main ? NEW_CHAT_TAB : shortTitle(tab.title);
+            const kind = tab.main ? "chat-tab main" : tab.pinned ? "chat-tab pinned" : "chat-tab";
+            const selected = tab.id === activeId;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                role="tab"
+                className={kind}
+                aria-selected={selected}
+                tabIndex={selected ? 0 : -1}
+                title={tab.main ? MAIN_TAB_HINT : tab.title}
+                onClick={() => void switchTo(tab.id)}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  if (e.clientX === 0 && e.clientY === 0) {
+                    const box = e.currentTarget.getBoundingClientRect();
+                    setMenu({ kind: "tab", id: tab.id, at: { x: box.left, y: box.bottom } });
+                  } else {
+                    setMenu({ kind: "tab", id: tab.id, at: { x: e.clientX, y: e.clientY } });
+                  }
+                }}
+              >
+                {tab.main ? (
+                  <svg className="chat-tab-main-mark" viewBox="0 0 12 12" aria-hidden="true">
+                    <path d="M1.5 6 6 2l4.5 4M3 5v5h6V5" fill="none" stroke="currentColor" strokeWidth="1.4" />
+                  </svg>
+                ) : tab.pinned ? (
+                  <span className="chat-tab-pin" aria-hidden="true">*</span>
+                ) : null}
+                {label}
+              </button>
+            );
+          })}
+          {!activeInList && (
             <button
-              key={tab.id}
               type="button"
               role="tab"
-              className={kind}
-              aria-selected={tab.id === activeId}
-              title={tab.main ? MAIN_TAB_HINT : tab.title}
-              onClick={() => void switchTo(tab.id)}
-              onContextMenu={(e) => {
-                e.preventDefault();
-                setMenu({ kind: "tab", id: tab.id, at: { x: e.clientX, y: e.clientY } });
-              }}
+              className="chat-tab"
+              aria-selected
+              tabIndex={0}
+              aria-label={NEW_CHAT_TAB}
+              title={NEW_CHAT_TAB}
             >
-              {tab.main ? (
-                <svg className="chat-tab-main-mark" viewBox="0 0 12 12" aria-hidden="true">
-                  <path d="M1.5 6 6 2l4.5 4M3 5v5h6V5" fill="none" stroke="currentColor" strokeWidth="1.4" />
-                </svg>
-              ) : tab.pinned ? (
-                <span className="chat-tab-pin" aria-hidden="true">*</span>
-              ) : null}
-              {label}
+              {NEW_CHAT_TAB}
             </button>
-          );
-        })}
-        {!activeInList && (
-          <button
-            type="button"
-            role="tab"
-            className="chat-tab"
-            aria-selected
-            aria-label={NEW_CHAT_TAB}
-            title={NEW_CHAT_TAB}
-          >
-            {NEW_CHAT_TAB}
-          </button>
-        )}
+          )}
+        </div>
         <button type="button" className="chat-tab-plus" title="New chat" aria-label="Start new chat" onClick={onNew}>
           +
         </button>
@@ -264,7 +312,16 @@ export function ChatTabs({
           className="chat-tab-tools"
           title="Chat tools"
           aria-label="Chat tools"
-          onClick={(e) => setMenu({ kind: "tools", at: { x: e.clientX, y: e.clientY } })}
+          aria-haspopup="menu"
+          aria-expanded={menu?.kind === "tools"}
+          onClick={(e) => {
+            if (e.clientX === 0 && e.clientY === 0) {
+              const box = e.currentTarget.getBoundingClientRect();
+              setMenu({ kind: "tools", at: { x: box.left, y: box.bottom } });
+            } else {
+              setMenu({ kind: "tools", at: { x: e.clientX, y: e.clientY } });
+            }
+          }}
         >
           ...
         </button>

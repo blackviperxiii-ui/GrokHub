@@ -324,15 +324,39 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
           </p>
         )}
       </div>
-      <div className="local-library-tabs" role="tablist" aria-label="Model kinds">
+      <div
+        className="local-library-tabs"
+        role="tablist"
+        aria-label="Model kinds"
+        onKeyDown={(e) => {
+          const idx = view.tabs.findIndex((t) => t.label === open.label);
+          if (idx < 0 || view.tabs.length === 0) return;
+          let nextIdx = -1;
+          if (e.key === "ArrowRight") nextIdx = (idx + 1) % view.tabs.length;
+          else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + view.tabs.length) % view.tabs.length;
+          else if (e.key === "Home") nextIdx = 0;
+          else if (e.key === "End") nextIdx = view.tabs.length - 1;
+          if (nextIdx < 0) return;
+          e.preventDefault();
+          setTab(view.tabs[nextIdx].label);
+          const tabBtns = e.currentTarget.querySelectorAll<HTMLElement>('[role="tab"]');
+          const nextBtn = tabBtns[nextIdx];
+          nextBtn?.focus();
+          nextBtn?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+        }}
+      >
         {view.tabs.map((t) => (
           <button
             key={t.label}
             type="button"
             role="tab"
+            tabIndex={t.label === open.label ? 0 : -1}
             aria-selected={t.label === open.label}
             className={t.label === open.label ? "" : "quiet"}
-            onClick={() => setTab(t.label)}
+            onClick={(e) => {
+              setTab(t.label);
+              e.currentTarget.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+            }}
           >
             {t.label} ({t.rows.length})
           </button>

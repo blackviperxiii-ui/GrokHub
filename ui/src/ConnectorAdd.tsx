@@ -137,34 +137,60 @@ export function ConnectorAdd({
     return () => window.removeEventListener("keydown", onKey);
   }, [busy, picking, onClose]);
 
+  const tabOrder: ("catalog" | "paste")[] = ["catalog", "paste"];
+
   return (
-    <div className="card connector-add" role="dialog" aria-label="Add a connector">
-      <div className="card-buttons" role="tablist" aria-label="How to add">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab === "catalog"}
-          className={tab === "catalog" ? "" : "quiet"}
-          onClick={() => setTab("catalog")}
+    <div className="connector-add" role="dialog" aria-label="Add a connector">
+      <div className="connector-add-head">
+        <div
+          role="tablist"
+          aria-label="How to add"
+          onKeyDown={(e) => {
+            const idx = tabOrder.indexOf(tab);
+            let nextIdx = -1;
+            if (e.key === "ArrowRight") nextIdx = (idx + 1) % tabOrder.length;
+            else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + tabOrder.length) % tabOrder.length;
+            else if (e.key === "Home") nextIdx = 0;
+            else if (e.key === "End") nextIdx = tabOrder.length - 1;
+            if (nextIdx < 0) return;
+            e.preventDefault();
+            setTab(tabOrder[nextIdx]);
+            const btns = e.currentTarget.querySelectorAll<HTMLElement>('[role="tab"]');
+            btns[nextIdx]?.focus();
+          }}
         >
-          Catalog
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab === "paste"}
-          className={tab === "paste" ? "" : "quiet"}
-          onClick={() => setTab("paste")}
-        >
-          Paste config
-        </button>
+          <button
+            type="button"
+            role="tab"
+            id="connector-add-tab-catalog"
+            aria-selected={tab === "catalog"}
+            aria-controls="connector-add-panel-catalog"
+            tabIndex={tab === "catalog" ? 0 : -1}
+            className={tab === "catalog" ? "" : "quiet"}
+            onClick={() => setTab("catalog")}
+          >
+            Catalog
+          </button>
+          <button
+            type="button"
+            role="tab"
+            id="connector-add-tab-paste"
+            aria-selected={tab === "paste"}
+            aria-controls="connector-add-panel-paste"
+            tabIndex={tab === "paste" ? 0 : -1}
+            className={tab === "paste" ? "" : "quiet"}
+            onClick={() => setTab("paste")}
+          >
+            Paste config
+          </button>
+        </div>
         <button type="button" className="quiet" onClick={onClose}>
           Close
         </button>
       </div>
       <StatusLine note={note} />
       {picking && (
-        <div className="card connector-tool-picker" role="dialog" aria-label={`Pick tools for ${picking.name}`}>
+        <div className="connector-tool-picker" role="dialog" aria-label={`Pick tools for ${picking.name}`}>
           <div className="card-title">Pick tools for {picking.name}</div>
           <div className="card-detail-line">{picking.permissions}</div>
           <div className="card-status">
@@ -208,7 +234,7 @@ export function ConnectorAdd({
         </div>
       )}
       {tab === "catalog" ? (
-        <>
+        <div role="tabpanel" id="connector-add-panel-catalog" aria-labelledby="connector-add-tab-catalog">
           <div className="card-buttons">
             <input
               aria-label="Search connectors"
@@ -263,9 +289,9 @@ export function ConnectorAdd({
             ))}
             {rows !== null && shown.length === 0 && <li className="note">No connector matches.</li>}
           </ul>
-        </>
+        </div>
       ) : (
-        <div className="paste-config">
+        <div className="paste-config" role="tabpanel" id="connector-add-panel-paste" aria-labelledby="connector-add-tab-paste">
           <textarea
             aria-label="mcpServers config"
             placeholder={PASTE_HINT}

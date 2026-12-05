@@ -29,7 +29,7 @@ import { PageShell } from "./LayoutPrimitives";
 import { StatusLine, useModalFocus, useNote } from "./ui";
 import "./Workboard.css";
 
-export const FEED_EMPTY = "No posts yet. Tell me what your feed should cover with Edit feed instructions.";
+export const FEED_EMPTY = "No posts yet. Add interests to tell me what your feed should cover.";
 export const IDEAS_EMPTY = "Nothing for you yet. I'll add one when I spot something worth doing.";
 export const PROMPT_LABEL = "What should your feed cover?";
 export const SAVED_NOTE = "Saved. A new post is on its way.";
@@ -78,13 +78,30 @@ function Instructions({ onClose, onSaved }: { onClose: () => void; onSaved: () =
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  // Runs each time Pulse shows; text typed here and not saved stays.
-  useEffect(() => {
+  function fetchPrompt() {
+    let live = true;
     getFeedPrompt().then(
-      (p) => setText((now) => now ?? p.text),
-      (err) => setError(String(err)),
+      (p) => {
+        if (!live) return;
+        setError(null);
+        setText((now) => now ?? p.text);
+      },
+      (err) => {
+        if (live) setError(String(err));
+      },
     );
-  }, []);
+    return () => {
+      live = false;
+    };
+  }
+
+  function retryPrompt() {
+    setError(null);
+    fetchPrompt();
+  }
+
+  // Runs each time Pulse shows; text typed here and not saved stays.
+  useEffect(() => fetchPrompt(), []);
 
   async function save() {
     if (text === null) return;
@@ -116,8 +133,16 @@ function Instructions({ onClose, onSaved }: { onClose: () => void; onSaved: () =
         onChange={(e) => setText(e.target.value)}
       />
       {error && (
-        <p className="error" role="alert">
+        <p className="status status--error" role="alert">
           {error}
+          {text === null && (
+            <>
+              {" "}
+              <button type="button" className="quiet" onClick={retryPrompt}>
+                Try again
+              </button>
+            </>
+          )}
         </p>
       )}
       <div className="card-buttons">
@@ -519,15 +544,15 @@ export function Pulse({
       <StatusLine note={note} />
       {loadFailed && page === null && (
         <div className="card-buttons">
-          <button type="button" disabled={retrying} onClick={retryLoad}>
+          <button type="button" className="quiet" disabled={retrying} onClick={retryLoad}>
             {retrying ? "Retrying…" : "Try again"}
           </button>
         </div>
       )}
-      {tab === "saved" && <SavedPage onError={fail} />}
+      {tab === "saved" && <SavedPage onError={fail} onClear={clear} />}
       {tab === "feed" && (
         <ul className="rows feed" aria-busy={page === null && !loadFailed} ref={feedList}>
-          {page === null && (!note || loadFailed) && <SkeletonRows />}
+          {page === null && !note && !loadFailed && <SkeletonRows />}
           {page?.feed.slice(0, shown).map((post, i) => (
             <Fragment key={post.id}>
               <FeedCard
