@@ -9,6 +9,7 @@ import {
   type SessionsTile,
 } from "./api";
 import { openExternal } from "./external";
+import { startPoll } from "./features/poll/startPoll";
 import "./features/code/Code.css";
 
 export const SESSIONS_EMPTY =
@@ -61,7 +62,7 @@ export function SessionsBoard({ onOpenChat }: { onOpenChat: (id: string) => void
   const stamp = page?.stamp;
   useEffect(() => {
     if (stamp === undefined) return;
-    const timer = window.setInterval(() => {
+    return startPoll(() => {
       sessionsBoardStamp().then(
         (current) => {
           if (current !== stamp) {
@@ -70,8 +71,7 @@ export function SessionsBoard({ onOpenChat }: { onOpenChat: (id: string) => void
         },
         () => {},
       );
-    }, STAMP_EVERY_MS);
-    return () => window.clearInterval(timer);
+    }, { intervalMs: STAMP_EVERY_MS });
   }, [stamp, filter, applied]);
 
   async function applyFilter(next: SessionsFilter) {

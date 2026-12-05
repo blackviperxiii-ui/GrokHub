@@ -10,6 +10,7 @@ import {
   type UsageTokens,
 } from "./api";
 import { ago } from "./Devices";
+import { startPoll } from "./features/poll/startPoll";
 import { UsageMeter } from "./Progress";
 import { PageShell } from "./LayoutPrimitives";
 import { PageHead, StatusLine, useNote } from "./ui";
@@ -456,17 +457,17 @@ export function Fleet({ shown = true }: { shown?: boolean }) {
     void readMachines();
     void readUsage();
     void readRows();
-    const machinesTimer = window.setInterval(() => void readMachines(), MACHINES_MS);
-    const usageTimer = window.setInterval(() => {
+    const stopMachines = startPoll(() => void readMachines(), { intervalMs: MACHINES_MS });
+    const stopUsage = startPoll(() => {
       void readUsage();
       void readRows();
-    }, USAGE_MS);
+    }, { intervalMs: USAGE_MS });
     return () => {
       machinesSeq.current += 1;
       usageSeq.current += 1;
       rowsSeq.current += 1;
-      window.clearInterval(machinesTimer);
-      window.clearInterval(usageTimer);
+      stopMachines();
+      stopUsage();
     };
   }, [shown, readMachines, readUsage, readRows]);
 

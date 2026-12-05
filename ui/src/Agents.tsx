@@ -27,6 +27,7 @@ import {
   type TodoState,
 } from "./api";
 import { CodeShip } from "./CodeShip";
+import { startPoll } from "./features/poll/startPoll";
 import { StatusTracker, statusFromWork } from "./Progress";
 import { TaskDetailWindow } from "./TaskDetail";
 import { inShell } from "./transport";
@@ -586,7 +587,6 @@ export function Agents({
     let gone = false;
     let asked = 0;
     function read() {
-      if (document.hidden) return;
       const mine = ++asked;
       getQueue(id).then(
         (next) => {
@@ -600,12 +600,10 @@ export function Agents({
       );
     }
     read();
-    const timer = window.setInterval(read, POLL_MS);
-    document.addEventListener("visibilitychange", read);
+    const stopPoll = startPoll(read, { intervalMs: POLL_MS });
     return () => {
       gone = true;
-      window.clearInterval(timer);
-      document.removeEventListener("visibilitychange", read);
+      stopPoll();
     };
   }, [conversationId, active, live]);
 
@@ -617,7 +615,7 @@ export function Agents({
     let stop: (() => void) | undefined;
     let stopGap: (() => void) | undefined;
     function read() {
-      if (dropped || document.hidden) return;
+      if (dropped) return;
       // Reads can overlap; only the answer to the newest one is shown.
       const mine = ++asked;
       getQueue(id).then(
@@ -652,14 +650,12 @@ export function Agents({
       },
       () => {},
     );
-    const timer = window.setInterval(read, LIVE_FALLBACK_MS);
-    document.addEventListener("visibilitychange", read);
+    const stopPoll = startPoll(read, { intervalMs: LIVE_FALLBACK_MS });
     return () => {
       dropped = true;
       stop?.();
       stopGap?.();
-      window.clearInterval(timer);
-      document.removeEventListener("visibilitychange", read);
+      stopPoll();
     };
   }, [conversationId, active, live]);
 

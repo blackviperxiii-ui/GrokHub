@@ -25,6 +25,7 @@ import { FeedCard, IdeaRow, SkeletonRows } from "./FeedCard";
 import { SavedPage } from "./SavedPage";
 import { FixWindow } from "./PulseFix";
 import { LiveWindow } from "./PulseLive";
+import { startPoll } from "./features/poll/startPoll";
 import { PageShell } from "./LayoutPrimitives";
 import { StatusLine, useModalFocus, useNote } from "./ui";
 import "./features/workboard/Workboard.css";
@@ -324,16 +325,15 @@ export function Pulse({
 
   // New posts land in the background; look once a minute while Pulse is open.
   useEffect(() => {
-    const every = setInterval(() => {
-      if (acting.current || document.visibilityState === "hidden") return;
+    return startPoll(() => {
+      if (acting.current) return;
       getPulse().then(
         (next) => {
           if (!acting.current) landed(next);
         },
         () => {},
       );
-    }, REFRESH_MS);
-    return () => clearInterval(every);
+    }, { intervalMs: REFRESH_MS });
   }, [landed]);
 
   const total = page?.feed.length ?? 0;

@@ -7,6 +7,7 @@ import {
   type BotDesktop as Shape,
 } from "./botDesktopApi";
 import { PRODUCT_NAME } from "./brand";
+import { startPoll } from "./features/poll/startPoll";
 import { Toggle } from "./Toggle";
 
 export const BOT_DESKTOP_NOTE =
@@ -63,7 +64,6 @@ function usePreview(running: boolean): string | null {
     if (!running) return;
     let live = true;
     const grab = () => {
-      if (document.hidden) return;
       botDesktopFrame().then(
         (next) => {
           if (live) setFrame(next);
@@ -72,10 +72,10 @@ function usePreview(running: boolean): string | null {
       );
     };
     grab();
-    const timer = window.setInterval(grab, PREVIEW_EVERY_MS);
+    const stop = startPoll(grab, { intervalMs: PREVIEW_EVERY_MS });
     return () => {
       live = false;
-      window.clearInterval(timer);
+      stop();
     };
   }, [running]);
   // A stopped screen shows no old frame.

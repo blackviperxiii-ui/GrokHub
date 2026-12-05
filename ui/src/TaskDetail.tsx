@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { getTaskDetail, type TaskDetail } from "./api";
+import { startPoll } from "./features/poll/startPoll";
 import { useModalFocus } from "./ui";
 
 export const NO_STEPS = "No steps yet.";
@@ -48,10 +49,10 @@ export function TaskDetailWindow({
       );
     }
     read();
-    const timer = live ? window.setInterval(read, DETAIL_POLL_MS) : undefined;
+    const stop = live ? startPoll(read, { intervalMs: DETAIL_POLL_MS }) : undefined;
     return () => {
       gone = true;
-      if (timer !== undefined) window.clearInterval(timer);
+      stop?.();
     };
   }, [conversationId, taskId, live]);
 

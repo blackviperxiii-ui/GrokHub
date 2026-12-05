@@ -18,6 +18,7 @@ import {
   type TeamPage,
 } from "./teamApi";
 import { ago } from "./Devices";
+import { startPoll } from "./features/poll/startPoll";
 import { PageShell } from "./LayoutPrimitives";
 import { ConfirmRow, PageHead, StatusLine, useNote } from "./ui";
 import "./features/team/Team.css";
@@ -201,11 +202,11 @@ export function Team({ shown = true }: { shown?: boolean }) {
       );
     };
     void load();
-    const timer = window.setInterval(() => void load(), POLL_MS);
+    const stop = startPoll(() => void load(), { intervalMs: POLL_MS });
     return () => {
       live = false;
       tasksSeq.current += 1;
-      window.clearInterval(timer);
+      stop();
     };
   }, [shown, fail]);
 
