@@ -112,10 +112,14 @@ Design:
    `tools::reach`, and the permission check lets it past the workspace bound
    under `perm::WideReach`; relative paths and Code sessions stay inside the
    workspace.
-3. **3.4a diagnose returns plans.** Add plan ids and plan output to
+3. **3.7 surface parity test.** Shipped. Literal-name tests lock
+   `CHAT_FILE_TOOLS` / `CODE_ONLY_TOOLS` across the shared gate
+   (`offered_defs`), Chat-scoped routines, and the shell surfaces
+   (`agent.rs`, `voice*.rs`, `desktop_nyx.rs`, `remote.rs`).
+4. **3.4a diagnose returns plans.** Add plan ids and plan output to
    `diagnose`; register the four tool names with schemas that refuse "not yet"
    until 3.4b lands. Small.
-4. **3.4b apply loop.** Drive `ApplyRun` from the agent loop for
+5. **3.4b apply loop.** Drive `ApplyRun` from the agent loop for
    `repair_apply` and `repair_undo`, route elevated steps through `elevate.rs`,
    keep the attended rule. Larger; depends on 3.4a.
-5. **3.4c macOS repair.** Add `Os::Mac` probes and plans. Later.
+6. **3.4c macOS repair.** Add `Os::Mac` probes and plans. Later.

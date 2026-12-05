@@ -266,7 +266,8 @@ pub use tools::{
     run_media_tool, schemas_for, schemas_for_job, seal_brave_key, searxng_url_problem,
     tool_schemas, tool_set_for_kind, tool_set_refusal, DeferredToolsSettings, DesktopOps,
     ImagineApi, ImagineSource, ToolOutput, ToolSet, WebSearchBackend, WebSearchSettings,
-    CHAT_CODE_TOOL_REFUSED, CODE_ONLY_TOOLS, PC_TOOLS, READ_ONLY_PHASE, TOOL_SET_OUTSIDE,
+    CHAT_CODE_TOOL_REFUSED, CHAT_FILE_TOOLS, CODE_ONLY_TOOLS, PC_TOOLS, READ_ONLY_PHASE,
+    TOOL_SET_OUTSIDE,
     WEB_SEARCH_BACKENDS,
 };
 pub use unattended::{run_unattended, UnattendedDone, UnattendedRun};

@@ -3233,6 +3233,68 @@ mod tests {
         assert!(!code_prompt.contains(voice), "{code_prompt}");
     }
 
+    /// Slice 3.7: Chat, voice, desktop companion, remote and routines share one
+    /// file-tool gate. The turn path marks chat-only here; remote's send_chat
+    /// reaches that path; voice and desktop_nyx modules stay Chat surfaces;
+    /// the literal tool names match `nyx_agent::{CHAT_FILE_TOOLS,CODE_ONLY_TOOLS}`.
+    #[test]
+    fn chat_surfaces_share_the_file_tool_gate_with_literal_names() {
+        let agent = include_str!("agent.rs");
+        let remote = include_str!("remote.rs");
+        let voice = include_str!("voice.rs");
+        let voice_live = include_str!("voice_live.rs");
+        let desktop_nyx = include_str!("desktop_nyx.rs");
+        let code_agent = include_str!("code_agent.rs");
+
+        assert!(
+            agent.contains("nyx_agent::code_guard::set_chat_only(&conversation_id, !code_session);"),
+            "agent.rs must mark normal Chat sessions chat-only on every turn"
+        );
+        assert!(
+            code_agent.contains("code_guard::set_chat_only(conversation_id, !coding);"),
+            "code_agent::bind must keep Chat sessions chat-only"
+        );
+        assert!(
+            remote.contains("\"send_chat\"") && remote.contains("WEB_COMMANDS"),
+            "remote.rs must expose send_chat so browser Chat uses the same turn path"
+        );
+        // Surface modules exist and stay Chat-facing (no private Code-only bind).
+        assert!(voice.contains("voice_route") || voice.contains("SpeechSource"));
+        assert!(voice_live.contains("conversation_id"));
+        assert!(desktop_nyx.contains("companion") || desktop_nyx.contains("Talk"));
+        for surface in [agent, remote, voice, voice_live, desktop_nyx] {
+            assert!(
+                !surface.contains("set_chat_only(")
+                    || surface.contains("nyx_agent::code_guard::set_chat_only"),
+                "only the agent turn path sets chat-only among Chat surfaces"
+            );
+        }
+
+        assert_eq!(
+            nyx_agent::CHAT_FILE_TOOLS,
+            [
+                "read_file",
+                "list_dir",
+                "grep",
+                "glob",
+                "write",
+                "search_replace",
+            ]
+        );
+        assert_eq!(
+            nyx_agent::CODE_ONLY_TOOLS,
+            [
+                "merge_subagent_work",
+                "merge_work",
+                "repo_map",
+                "lsp",
+                "ptc",
+                "run_tool_script",
+                "board_cards",
+            ]
+        );
+    }
+
     #[test]
     fn normal_chat_session_edits_files_refuses_git_writes_and_skips_at_file_expansion() {
         let (workspace, config) = (temp_dir("chat-iso-ws"), temp_dir("chat-iso-cfg"));

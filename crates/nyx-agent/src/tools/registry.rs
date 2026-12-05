@@ -2154,4 +2154,77 @@ mod tests {
         crate::code_guard::set_chat_only(code_session, false);
         let _ = std::fs::remove_dir_all(dir);
     }
+
+    /// Slice 3.7: every Chat surface (agent Chat, voice, desktop companion,
+    /// remote, Hangout, routines) shares this gate — file tools offered,
+    /// Code-only tools refused — with the literal names locked above.
+    #[test]
+    fn every_chat_surface_shares_the_file_tool_gate_and_keeps_code_only_tools_out() {
+        let gate = Gate {
+            mode: crate::gate::PermMode::Auto,
+            readonly_session: false,
+            attended: true,
+            desktop: false,
+        };
+        let chat_names: Vec<&str> = offered_defs(&gate, true).iter().map(|d| d.name).collect();
+        let code_names: Vec<&str> = offered_defs(&gate, false).iter().map(|d| d.name).collect();
+
+        for name in [
+            "read_file",
+            "list_dir",
+            "grep",
+            "glob",
+            "write",
+            "search_replace",
+        ] {
+            assert!(
+                chat_names.contains(&name),
+                "Chat surface gate missing file tool {name}: {chat_names:?}"
+            );
+            assert!(
+                code_names.contains(&name),
+                "Code session missing file tool {name}: {code_names:?}"
+            );
+            assert!(
+                crate::tools::CHAT_FILE_TOOLS.contains(&name),
+                "{name} must stay in CHAT_FILE_TOOLS"
+            );
+        }
+        // Offered Code-only defs (merge_work / ptc are refusal aliases for
+        // merge_subagent_work / run_tool_script and are not ToolDef names).
+        for name in [
+            "merge_subagent_work",
+            "board_cards",
+            "repo_map",
+            "lsp",
+            "run_tool_script",
+        ] {
+            assert!(
+                !chat_names.contains(&name),
+                "Chat surface must not offer Code-only tool {name}: {chat_names:?}"
+            );
+            assert!(
+                code_names.contains(&name),
+                "Code session missing Code-only tool {name}: {code_names:?}"
+            );
+        }
+        for name in [
+            "merge_work",
+            "merge_subagent_work",
+            "board_cards",
+            "repo_map",
+            "lsp",
+            "ptc",
+            "run_tool_script",
+        ] {
+            assert!(
+                !chat_names.contains(&name),
+                "Chat surface must not offer Code-only name {name}: {chat_names:?}"
+            );
+            assert!(
+                crate::tools::is_code_only_tool(name),
+                "{name} must stay Code-only"
+            );
+        }
+    }
 }
