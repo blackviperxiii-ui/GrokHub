@@ -1,25 +1,31 @@
-import { Component, type ReactNode } from "react";
+import { Component, Suspense, type ErrorInfo, type ReactNode } from "react";
+import { reportError } from "../../api";
+import { DelayedLoading } from "./DelayedLoading";
+import { ErrorCard, PAGE_ERROR_MESSAGE } from "./ErrorCard";
+
+type Props = { shown?: boolean; children: ReactNode };
+type State = { error: Error | null };
 
 /** Keeps one pane's render error from taking the whole shell down. */
-export class PageBoundary extends Component<{ shown?: boolean; children: ReactNode }, { error: Error | null }> {
-  state: { error: Error | null } = { error: null };
+export class PageBoundary extends Component<Props, State> {
+  state: State = { error: null };
 
-  static getDerivedStateFromError(error: Error): { error: Error } {
+  static getDerivedStateFromError(error: Error): State {
     return { error };
+  }
+
+  componentDidCatch(error: Error, info: ErrorInfo): void {
+    const stack = [error.stack ?? "", info.componentStack ?? ""].filter(Boolean).join("\n");
+    void reportError("ui", error.message || "UI render error", stack).catch(() => {
+      /* reporting must not throw into the boundary loop */
+    });
   }
 
   render() {
     if (this.state.error) {
       if (this.props.shown === false) return null;
-      return (
-        <div role="alert" className="card">
-          <p>This page hit a snag: {this.state.error.message || "Unexpected error"}</p>
-          <button type="button" className="quiet" onClick={() => this.setState({ error: null })}>
-            Try again
-          </button>
-        </div>
-      );
+      return <ErrorCard message={PAGE_ERROR_MESSAGE} />;
     }
-    return this.props.children;
+    return <Suspense fallback={<DelayedLoading />}>{this.props.children}</Suspense>;
   }
 }
