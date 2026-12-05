@@ -293,7 +293,11 @@ pub fn dispatch_for_job(
         "connection_delete" => connections::delete(&args),
         local_ai::SELFTEST => local_ai::selftest(&args),
         mods::PREPARE => mods::run(name, &args),
-        home_assistant::CALL_SERVICE => home_assistant::run(name, &args),
+        home_assistant::CALL_SERVICE
+        | home_assistant::UNLOCK
+        | home_assistant::LOCK
+        | home_assistant::OPEN_COVER
+        | home_assistant::DISARM => home_assistant::run(name, &args),
         crate::repair::APPLY_TOOL => crate::repair::apply_tool_run(&args),
         crate::repair::UNDO_TOOL => crate::repair::undo_tool_run(&args),
         "web_fetch" => web_fetch::run_with_ports(&args, ctx.workspace),

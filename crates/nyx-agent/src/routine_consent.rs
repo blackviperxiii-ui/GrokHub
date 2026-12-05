@@ -290,6 +290,12 @@ impl Approve for Consented {
         if !self.steps.contains(step) {
             return false;
         }
+        // Physical access asks the person; consent never covers it.
+        if crate::harness::hard_class(tool, arguments)
+            == Some(crate::harness::HardClass::PhysicalAccess)
+        {
+            return false;
+        }
         // A hard class parks on every run, consent or not.
         !matches!(
             crate::harness::decide(crate::harness::Step::Tool {

@@ -61,6 +61,10 @@ const CONTROL: &[&str] = &[
     "local_ai_selftest",
     "mods_prepare_install",
     "home_call_service",
+    "home_unlock",
+    "home_lock",
+    "home_open_cover",
+    "home_disarm",
     "spawn_subagent",
     "send_subagent_message",
     "merge_subagent_work",
@@ -519,6 +523,16 @@ pub fn class_of(
     workspace: &Path,
     policy: Option<&crate::perm::Policy>,
 ) -> Class {
+    // Physical access asks inside the tool; routines and auto-review never
+    // pre-consent to it.
+    if crate::harness::hard_class(name, arguments) == Some(crate::harness::HardClass::PhysicalAccess)
+    {
+        return Class::Refused(format!(
+            "hard-class {}: {} — asks the person in the tool; routines cannot pre-consent",
+            crate::harness::HardClass::PhysicalAccess.as_str(),
+            crate::harness::HardClass::PhysicalAccess.label()
+        ));
+    }
     let present = Gate {
         mode: PermMode::Auto,
         attended: true,

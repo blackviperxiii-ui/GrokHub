@@ -268,6 +268,77 @@ fn ask(server: &str, id: &Value, params: &Value) -> ElicitAnswer {
     })
 }
 
+/// Ask the user to tap one of `options` on the cabin's elicit card. Returns
+/// the label they tapped. `None` when the run is unattended, there is no card,
+/// or the user declines / cancels. `confirm` is marked recommended when it
+/// appears in `options`.
+pub(crate) fn ask_choice(
+    server: &str,
+    message: &str,
+    confirm: &str,
+    options: &[&str],
+) -> Option<String> {
+    if !attended() {
+        return None;
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let wait_id = format!("{server}-choice-{nanos}");
+    let choices: Vec<nyx_core::wire::ElicitChoice> = options
+        .iter()
+        .map(|label| nyx_core::wire::ElicitChoice {
+            label: (*label).to_string(),
+            description: String::new(),
+            recommended: *label == confirm,
+        })
+        .collect();
+    let view = ElicitView {
+        id: wait_id.clone(),
+        server_name: server.to_string(),
+        message: message.to_string(),
+        mode: "form".into(),
+        url: String::new(),
+        elicitation_id: wait_id.clone(),
+        field_name: Some("answer".into()),
+        field_title: "Your answer".into(),
+        secret: false,
+        options: choices,
+    };
+    let emitted = HOOK.with(|slot| {
+        let ptr = slot.get();
+        if ptr.is_null() {
+            false
+        } else {
+            // SAFETY: same stack frame as with_elicit; emit does not re-enter this frame.
+            let (emit_fn, emit_ptr) = unsafe { ((*ptr).emit_fn, (*ptr).emit) };
+            emit_fn(emit_ptr, view);
+            true
+        }
+    });
+    if !emitted {
+        return None;
+    }
+    HOOK.with(|slot| {
+        let ptr = slot.get();
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: same stack frame. The wait callback does not re-enter this frame.
+        let (wait_fn, wait_ptr) = unsafe { ((*ptr).wait_fn, (*ptr).wait) };
+        match wait_fn(wait_ptr, &wait_id) {
+            ElicitAnswer::Accept(content) => content
+                .get("answer")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(str::to_string),
+            _ => None,
+        }
+    })
+}
+
 /// Ask the user for one secret value on the cabin's elicit card (masked
 /// field). `None` when the run is unattended, there is no card, or the user
 /// declines. The value goes straight back to the caller: it is never logged.

@@ -254,8 +254,10 @@ pub use tasks::{
 };
 pub use tools::control::{take_automation_changes, AutomationChange};
 pub use tools::home_assistant::{
-    available as home_assistant_available, clear_host as clear_home_assistant_host,
-    set_host as set_home_assistant_host, HomeAssistantOps, OFF_MSG as HOME_ASSISTANT_OFF,
+    apply_silence_undo as home_silence_undo, available as home_assistant_available,
+    clear_host as clear_home_assistant_host, set_host as set_home_assistant_host,
+    set_kind as set_home_device_kind, set_script_body as set_home_script_body, HomeAssistantOps,
+    ScriptBody as HomeScriptBody, ScriptStep as HomeScriptStep, OFF_MSG as HOME_ASSISTANT_OFF,
 };
 pub use tools::lsp::{shutdown_all as lsp_shutdown_all, shutdown_session as lsp_shutdown_session};
 pub use tools::mods::{set_host as set_mods_host, ModsOps};
