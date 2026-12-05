@@ -19,6 +19,7 @@
     "shot:order-0104": "node e2e/order-0104-local-only-heavy-shot.mjs",
     "shot:order-0110": "node e2e/order-0110-used-tools-shot.mjs",
     "shot:card-0-139": "node e2e/card-0-139-lineup-shot.mjs",
+    "shot:card-0-148": "node e2e/card-0-148-lucide-shot.mjs",
     "shot:card-0-149": "node e2e/card-0-149-lang-shot.mjs",
     "layout-sweep": "node e2e/layout-sweep.mjs",
     "colorshare": "node e2e/colorshare.mjs"
@@ -48,6 +49,7 @@
     "@tauri-apps/api": "2.12.5",
     "@xterm/addon-fit": "0.11.0",
     "@xterm/xterm": "6.0.0",
+    "lucide-react": "1.88.0",
     "react": "19.3.1",
     "react-dom": "19.3.1",
     "remend": "1.5.1",

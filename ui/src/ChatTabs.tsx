@@ -10,6 +10,7 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
 } from "react";
+import { Home, MoreHorizontal, Pin, Plus } from "lucide-react";
 import {
   chatTabArchive,
   chatTabPin,
@@ -280,11 +281,9 @@ export function ChatTabs({
                 }}
               >
                 {tab.main ? (
-                  <svg className="chat-tab-main-mark" viewBox="0 0 12 12" aria-hidden="true">
-                    <path d="M1.5 6 6 2l4.5 4M3 5v5h6V5" fill="none" stroke="currentColor" strokeWidth="1.4" />
-                  </svg>
+                  <Home className="chat-tab-main-mark" size={11} strokeWidth={1.8} aria-hidden />
                 ) : tab.pinned ? (
-                  <span className="chat-tab-pin" aria-hidden="true">*</span>
+                  <Pin className="chat-tab-pin" size={11} strokeWidth={1.8} aria-hidden />
                 ) : null}
                 {label}
               </button>
@@ -305,7 +304,7 @@ export function ChatTabs({
           )}
         </div>
         <button type="button" className="chat-tab-plus" title="New chat" aria-label="Start new chat" onClick={onNew}>
-          +
+          <Plus size={16} strokeWidth={1.8} aria-hidden />
         </button>
         <button
           type="button"
@@ -323,7 +322,7 @@ export function ChatTabs({
             }
           }}
         >
-          ...
+          <MoreHorizontal size={16} strokeWidth={1.8} aria-hidden />
         </button>
       </div>
 

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { ArrowLeft } from "lucide-react";
 import "./features/settings/Settings.css";
 import {
   clearApiKey,
@@ -257,7 +258,8 @@ export function Settings({
         {onClose && (
           <header className="settings-top">
             <button type="button" className="settings-back" onClick={onClose}>
-              <span aria-hidden="true">←</span> {backTo ? `Back to ${backTo}` : "Back"}
+              <ArrowLeft size={16} strokeWidth={1.8} aria-hidden />{" "}
+              {backTo ? `Back to ${backTo}` : "Back"}
             </button>
             <span className="settings-title">Settings</span>
           </header>
@@ -293,7 +295,8 @@ export function Settings({
       <header className="settings-top">
         {onClose && (
           <button type="button" className="settings-back" onClick={onClose}>
-            <span aria-hidden="true">←</span> {backTo ? `Back to ${backTo}` : "Back"}
+            <ArrowLeft size={16} strokeWidth={1.8} aria-hidden />{" "}
+            {backTo ? `Back to ${backTo}` : "Back"}
           </button>
         )}
         <span className="settings-title">Settings</span>
@@ -571,7 +574,8 @@ function RemoteSettings({
       {onClose && (
         <header className="settings-top">
           <button type="button" className="settings-back" onClick={onClose}>
-            <span aria-hidden="true">←</span> {backTo ? `Back to ${backTo}` : "Back"}
+            <ArrowLeft size={16} strokeWidth={1.8} aria-hidden />{" "}
+            {backTo ? `Back to ${backTo}` : "Back"}
           </button>
           <span className="settings-title">Settings</span>
         </header>

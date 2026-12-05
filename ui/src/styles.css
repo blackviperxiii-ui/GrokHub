@@ -1796,6 +1796,20 @@ span.profile-avatar {
   margin: auto;
 }
 
+.empty-with-icon {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  text-align: center;
+  max-width: 36rem;
+}
+
+.empty-with-icon .empty-icon {
+  color: var(--muted);
+  opacity: 0.85;
+}
+
 .bubble {
   min-width: 0;
   max-width: min(80%, clamp(60ch, 70cqi, 90ch));
@@ -2573,6 +2587,9 @@ h2.md-heading {
 }
 
 button.md-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
   padding: 2px 12px;
   font-size: var(--font-caption);
 }
@@ -2839,6 +2856,9 @@ button.md-copy {
 
 /* Big and labelled, so leaving Settings is never a hunt for a small ×. */
 .settings-back {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
   min-height: 44px;
   padding: 0 16px;
   font-weight: 600;
@@ -8027,14 +8047,8 @@ button.primary:not(.quick-chip) {
   background: transparent;
   box-shadow: none;
   color: var(--muted);
-  font-weight: 600;
-  letter-spacing: 1px;
   opacity: 0;
   transition: opacity var(--t-base) var(--ease-out);
-}
-
-.msg-more::before {
-  content: "···";
 }
 
 .bubble.assistant .msg-more {
@@ -8823,7 +8837,7 @@ button.primary:not(.quick-chip) {
 }
 
 .local-library-lineup-roles li {
-  padding: 4px 10px;
+  padding: 4px 12px;
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
   font-size: var(--font-caption);
@@ -11904,6 +11918,7 @@ fieldset.channel label {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  gap: 4px;
   min-width: 28px;
   min-height: 28px;
   border: none;

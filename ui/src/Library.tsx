@@ -1,4 +1,5 @@
 import { useEffect, useEffectEvent, useRef, useState, type CSSProperties } from "react";
+import { FileStack, Images } from "lucide-react";
 import {
   battlenetOpenFolder,
   battlenetPlay,
@@ -465,7 +466,12 @@ function ArtifactsGallery({
         </p>
       )}
       {items === null && !error && <p className="empty">Loading chat artifacts…</p>}
-      {items !== null && items.length === 0 && <p className="empty">{ARTIFACTS_EMPTY}</p>}
+      {items !== null && items.length === 0 && (
+        <p className="empty empty-with-icon">
+          <FileStack size={28} strokeWidth={1.8} aria-hidden className="empty-icon" />
+          {ARTIFACTS_EMPTY}
+        </p>
+      )}
       {items !== null && items.length > 0 && visible.length === 0 && (
         <p className="empty">No artifacts match.</p>
       )}
@@ -657,7 +663,12 @@ function CreationsGallery({ query }: { query: string }) {
         </p>
       )}
       {tiles === null && !error && <p className="empty">Loading saved creations…</p>}
-      {tiles !== null && tiles.length === 0 && <p className="empty">{CREATIONS_EMPTY}</p>}
+      {tiles !== null && tiles.length === 0 && (
+        <p className="empty empty-with-icon">
+          <Images size={28} strokeWidth={1.8} aria-hidden className="empty-icon" />
+          {CREATIONS_EMPTY}
+        </p>
+      )}
       {tiles !== null && tiles.length > 0 && visible.length === 0 && (
         <p className="empty">No creations match.</p>
       )}

@@ -59,7 +59,7 @@ export default defineConfig({
           environment: "jsdom",
           setupFiles: ["./src/setupTests.ts"],
           include: ["src/**/*.{test,spec}.{ts,tsx}"],
-          exclude: ["src/transportLint.test.ts"],
+          exclude: ["src/transportLint.test.ts", "src/lucideLint.test.ts"],
           pool: "vmThreads",
         },
       },
@@ -68,7 +68,7 @@ export default defineConfig({
         test: {
           name: "lint-boundary",
           environment: "node",
-          include: ["src/transportLint.test.ts"],
+          include: ["src/transportLint.test.ts", "src/lucideLint.test.ts"],
           pool: "forks",
         },
       },

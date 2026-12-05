@@ -1,0 +1,1 @@
+- UI: lucide-react named icons for Settings back, chat actions, and Library empty states (rail TabIcon unchanged; stroke 1.8).
