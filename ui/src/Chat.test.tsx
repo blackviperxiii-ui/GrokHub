@@ -2732,6 +2732,28 @@ describe("Chat history", () => {
     ]);
   });
 
+  it("hides cabin-note and discarded stubs, and rewrites raw MCP ids", () => {
+    const leaked: Transcript = {
+      ...SAVED,
+      lines: [
+        { role: "user", text: "attach the file" },
+        {
+          role: "user",
+          text: "<cabin-note>\nRedirect: the last several steps did no new work\n</cabin-note>",
+        },
+        { role: "assistant", text: "(previous attempt discarded)" },
+        {
+          role: "assistant",
+          text: "switching to notion__notion-get-self",
+        },
+      ],
+    };
+    expect(itemsFrom(leaked)).toEqual([
+      { kind: "user", text: "attach the file" },
+      { kind: "assistant", text: "switching to Get self", streaming: false },
+    ]);
+  });
+
   it("turns a saved thought into a thought above the reply, open or folded as the chat starts", async () => {
     const thought: Transcript = {
       ...SAVED,

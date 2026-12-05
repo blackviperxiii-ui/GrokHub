@@ -103,6 +103,7 @@ pub mod governor;
 pub mod greeting;
 pub mod grok_loop;
 pub mod hands;
+pub mod harness_view;
 pub mod health;
 pub mod heartbeat;
 pub mod heartbeat_throttle;
@@ -497,6 +498,11 @@ pub use heartbeat::{
 };
 pub use heartbeat_throttle::{
     ActOutcome, HeartbeatPace, HeartbeatThrottle, PaceGate, PaceHold, ProactiveAct, PACE_NORMAL,
+};
+pub use harness_view::{
+    hide_from_transcript, is_discarded_attempt_text, is_harness_steering_text, plain_tool_words,
+    scrub_assistant_tool_ids, scrub_visible_assistant_text, strip_harness_steering,
+    DISCARDED_ATTEMPT,
 };
 pub use history::{
     dedupe_hits, palette_file_shown, palette_forget_stale_walk, palette_row_action,

@@ -706,11 +706,23 @@ pub fn last_say(blocks: &[LiveBlock]) -> Option<&str> {
 }
 
 /// `read_file` reads as `Read file`. A title that is already words stays as is.
+/// MCP ids (`notion__notion-get-self`) drop the server prefix and read as words.
 pub fn tool_display_title(title: &str) -> String {
     let t = title.trim().replace('`', "");
     let t = t.trim();
     if t.is_empty() {
         return "Work".into();
+    }
+    if t.contains("__")
+        && t.chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+    {
+        let words = crate::harness_view::plain_tool_words(t);
+        return if words.is_empty() {
+            "Work".into()
+        } else {
+            words
+        };
     }
     let ident = t
         .chars()
@@ -1096,6 +1108,10 @@ mod tests {
         assert_eq!(
             tool_display_title("run_terminal_command"),
             "Run terminal command"
+        );
+        assert_eq!(
+            tool_display_title("notion__notion-get-self"),
+            "Get self"
         );
         assert_eq!(tool_display_title("Read `src/main.rs`"), "Read src/main.rs");
         assert_eq!(

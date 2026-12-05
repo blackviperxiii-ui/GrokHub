@@ -255,6 +255,7 @@ pub fn is_workload_user(content: &str) -> bool {
         || t.starts_with("FOLLOWUP:")
         || t.starts_with("[Goal step ")
         || t.starts_with("VERIFY_RESULT:")
+        || crate::harness_view::is_harness_steering_text(t)
         || is_skill_saved_mark(t)
 }
 

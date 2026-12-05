@@ -1,13 +1,10 @@
 //! Event emission, history note helpers, and halt/steer utilities for the agent loop.
 
 use crate::{ContentPart, FunctionCall, InputItem, Usage};
+use nyx_core::DISCARDED_ATTEMPT;
 
 use super::repeats::Repeats;
 use super::{LoopEvent, LoopIn};
-
-/// What replaces a failed attempt in the model's history so the draft is not
-/// treated as the answer.
-const DISCARDED_ATTEMPT: &str = "(previous attempt discarded)";
 
 pub(super) fn stop_with_note(
     history: &mut Vec<InputItem>,
