@@ -1,0 +1,1 @@
+- Fix: close the missing brace on set_hub_mode_service so the shell crate compiles again after hub mode landed.

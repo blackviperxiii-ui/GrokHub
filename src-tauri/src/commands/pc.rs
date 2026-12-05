@@ -230,7 +230,7 @@ pub(crate) async fn set_hub_mode(
 #[tauri::command]
 pub(crate) async fn set_hub_mode_service(on: bool) -> Result<bool, String> {
     off_main(move || hub_mode::set_service(on)).await?
-
+}
 
 /// Turn one of those switches on or off (`downloadsTidy`, `modelDrop`,
 /// `backupNudge`, `resumeCode`, `netLog`, `printAlerts`, `printCamera`).
