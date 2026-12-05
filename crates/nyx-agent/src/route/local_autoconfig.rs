@@ -1303,24 +1303,6 @@ fn engine_files(binary: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// How a launch refused because the model and its drafter don't fit
-/// together begins. The caller tries a smaller model.
-pub const PAIR_NO_ROOM: &str = "there isn't room for the model and its draft model together";
-
-/// Why a pair was refused when the Settings GPU layers override is the cause.
-pub const PAIR_OVERRIDE: &str = "the GPU layers override keeps part of the model off the GPU";
-
-/// The refusal for a pair planned as `a`: it names the GPU layers override
-/// (`override_ngl`) when that keeps part of a launch that puts the pair on
-/// the GPU (`on_gpu`) off it, since a pair only runs whole there.
-pub fn pair_refusal(override_ngl: Option<u32>, a: &LaunchArgs, on_gpu: bool) -> String {
-    if on_gpu && override_ngl.is_some_and(|n| n < a.all_layers) {
-        format!("{PAIR_NO_ROOM}, because {PAIR_OVERRIDE}")
-    } else {
-        PAIR_NO_ROOM.to_string()
-    }
-}
-
 /// A model that can't run on this computer at all, as a start reports it.
 pub const NO_FIT: &str = "this model is too big for this computer";
 
@@ -1366,7 +1348,7 @@ pub type Planned = (LaunchArgs, String, PathBuf);
 /// The planned launch for `model` once the cabin has read the hardware;
 /// `Ok(None)` (the one-shot `local_perf` defaults) before that or when the
 /// GGUF header can't be read. Also returns the `autotune.json` key and
-/// folder. `Err` ([`PAIR_NO_ROOM`]) when the model and its drafter don't fit.
+/// folder. A model whose drafter doesn't fit beside it plans alone.
 pub fn launch_for(binary: &Path, model: &Path) -> Result<Option<Planned>, String> {
     launch_with(binary, model, None)
 }
@@ -1382,7 +1364,6 @@ pub fn launch_with(
         plan,
         key,
         dir,
-        refusal,
         too_big,
         ..
     }) = planned(binary, model, free)
@@ -1392,40 +1373,33 @@ pub fn launch_with(
     if let Some(sizes) = too_big {
         return Err(no_fit_message(sizes));
     }
-    if let Some(r) = refusal {
-        if let Ok(mut last) = LAST_REFUSAL.lock() {
-            *last = Some((model.to_path_buf(), r));
-        }
-        let o = live().lock().map_or(None, |l| l.overrides.ngl);
-        return Err(pair_refusal(o, &args, r.on_gpu));
-    }
     local_spec::launched(&plan, &dir);
     Ok(Some((args, key, dir)))
 }
 
-/// Where a launch sized a pair it refused (see [`local_spec::fits`]).
+/// Where a vision launch that didn't fit was sized.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pool {
     Vram,
     Ram,
 }
 
-/// A pair a launch refused, for the hold that keeps the planner from
+/// A vision launch that didn't fit, for the hold that keeps the planner from
 /// reloading into the same refusal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PairRefusal {
-    /// VRAM when the launch planned the pair on a GPU, else RAM.
+    /// VRAM when the launch planned the model on a GPU, else RAM.
     pub pool: Pool,
     /// What that pool had free at the refusal (the launch's own live read,
     /// taken after the previous server stopped); `None` without a reading.
     pub free_mb: Option<u64>,
     /// The governor state the launch planned in.
     pub state: GovState,
-    /// The launch planned the pair on a GPU (an iGPU too).
+    /// The launch planned the model on a GPU (an iGPU too).
     pub on_gpu: bool,
 }
 
-/// The refusal of a pair launched as `a` on `p` (its free memory already
+/// The refusal of a vision launch planned as `a` on `p` (its free memory already
 /// `now`) in `state`.
 fn refusal_of(p: &LocalProfile, a: &LaunchArgs, state: GovState, now: FreeNow) -> PairRefusal {
     let on_gpu = budgets(p, a.backend, state).0 > 0;
@@ -1441,21 +1415,6 @@ fn refusal_of(p: &LocalProfile, a: &LaunchArgs, state: GovState, now: FreeNow) -
         free_mb,
         state,
         on_gpu,
-    }
-}
-
-/// The last pair refusal [`launch_with`] gave, and for which model.
-static LAST_REFUSAL: Mutex<Option<(PathBuf, PairRefusal)>> = Mutex::new(None);
-
-/// The refusal [`launch_with`] last gave `model`, taken.
-pub fn take_refusal(model: &Path) -> Option<PairRefusal> {
-    let mut last = LAST_REFUSAL.lock().ok()?;
-    match last.take() {
-        Some((m, r)) if m == model => Some(r),
-        other => {
-            *last = other;
-            None
-        }
     }
 }
 
@@ -1486,12 +1445,9 @@ pub fn own_use() -> FreeNow {
 
 /// [`launch_for`] as a fresh start of the running model would plan it (see
 /// [`replan_free`]), leaving the drafter's record alone. `None` before the
-/// profile is read, when the header can't be, or when the model and its
-/// drafter no longer fit (the reload then picks a smaller model).
+/// profile is read or when the header can't be.
 pub fn replan_for(binary: &Path, model: &Path) -> Option<Planned> {
-    planned(binary, model, Some(replan_free()))
-        .filter(|p| p.refusal.is_none())
-        .map(|p| (p.args, p.key, p.dir))
+    planned(binary, model, Some(replan_free())).map(|p| (p.args, p.key, p.dir))
 }
 
 /// The second server of a warm relaunch, planned as `next`, fits beside the
@@ -1514,13 +1470,12 @@ pub fn tune_dir() -> Option<PathBuf> {
 }
 
 /// One planned launch: its args and draft plan, its `autotune.json` key and
-/// folder, and the refusal when its pair doesn't fit.
+/// folder.
 struct Planning {
     args: LaunchArgs,
     plan: local_spec::Plan,
     key: String,
     dir: PathBuf,
-    refusal: Option<PairRefusal>,
     /// Planned with a vision projector: whether the model, its drafter and
     /// the projector all fit. `true` without one.
     projector_fits: bool,
@@ -1540,7 +1495,7 @@ fn planned(binary: &Path, model: &Path, free: Option<FreeNow>) -> Option<Plannin
 pub const NO_PROJECTOR: &str = "no vision projector for this model is on disk";
 /// A vision launch that doesn't fit: the walk tries a smaller model.
 pub const PROJECTOR_NO_ROOM: &str =
-    "there isn't room for the model, its draft model and its vision projector together";
+    "there isn't room for the model and its vision projector together";
 
 /// The vision projector a launch of `model` loads: the catalog's projector
 /// file beside the model, when this engine lists `--mmproj` and has never
@@ -1560,9 +1515,8 @@ pub fn projector_args(binary: &Path, model: &Path) -> Option<ProjectorArgs> {
 }
 
 /// [`launch_with`] with `model`'s vision projector beside it and its
-/// drafter. A pair that doesn't fit with the projector is refused
-/// ([`PROJECTOR_NO_ROOM`]) without the record [`take_refusal`] reads: the
-/// pair itself may well fit, and the walk tries a smaller model.
+/// drafter when it fits. A model that doesn't fit with the projector is
+/// refused ([`PROJECTOR_NO_ROOM`]): the walk tries a smaller model.
 pub fn vision_launch_with(
     binary: &Path,
     model: &Path,
@@ -1680,35 +1634,6 @@ pub fn note_backend_failed(p: &LocalProfile, backend: Backend, why: &str) {
     let _ = super::local_backend::mark_failed(&dir, &key, why, nyx_core::now_ms());
 }
 
-/// The hardware read, and where `autotune.json` lives.
-fn hardware_read() -> Option<(LocalProfile, PathBuf)> {
-    let l = live().lock().ok()?;
-    Some((l.profile.clone()?, l.tune_dir.clone()?))
-}
-
-/// The ids of the models in `on_disk` that launch with a separate drafter
-/// file on this device and engine (see [`local_spec::pairing`]), so the swap
-/// planner sizes them as a pair. Empty before the hardware read, when a
-/// launch runs the one-shot defaults alone.
-pub fn pair_view(binary: &Path, on_disk: &[(&'static LocalModel, PathBuf)]) -> Vec<&'static str> {
-    let Some((p, dir)) = hardware_read() else {
-        return Vec::new();
-    };
-    let device = device_label(&p, backend_for(&p, binary));
-    let flags = local_spec::help_flags(binary);
-    on_disk
-        .iter()
-        .filter(|(_, path)| {
-            local_spec::header(path).is_some_and(|meta| {
-                local_spec::pairing(&flags, path, &meta, &dir, &device)
-                    .reserve()
-                    .is_some()
-            })
-        })
-        .map(|(m, _)| m.id)
-        .collect()
-}
-
 /// [`draft_plan`] for `model` in the gaming setup, whether a game runs or not.
 pub fn gaming_draft_plan(binary: &Path, model: &Path) -> Option<local_spec::Plan> {
     planned_as(binary, model, None, true, None).map(|p| p.plan)
@@ -1742,9 +1667,6 @@ fn planned_as(
     let key = tune_key(model, bytes, &p, backend);
     let flags = local_spec::help_flags(binary);
     let device = device_label(&p, backend);
-    // A paired model is sized with room for its drafter, and for the vision
-    // projector when it loads one.
-    let pairing = local_spec::pairing(&flags, model, &meta, &dir, &device);
     let projector_mb = projector.map_or(0, |v| v.mb);
     let coding = is_coding_model(model);
     let catalog = catalog_model_for(model);
@@ -1765,34 +1687,8 @@ fn planned_as(
             .parent()
             .map_or_else(|| PathBuf::from(s.file), |d| d.join(s.file))
     });
-    let beside = Beside {
-        drafter: pairing.reserve(),
-        projector_mb,
-        coding,
-        catalog,
-        ple: ple.clone(),
-    };
-    let args = autoconfig_beside(&p, &meta, backend, state, &o, beside);
-    let mut args = match load_tuned(&dir).get(&key) {
-        // A pair never splits, so a layer cap from an older back-off would
-        // refuse it on every launch: only its context and KV caps count.
-        Some(t) if pairing.reserve().is_some() => apply_tuned(
-            args,
-            &Tuned {
-                ngl: u32::MAX,
-                n_cpu_moe: None,
-                ..t.clone()
-            },
-        ),
-        Some(t) => apply_tuned(args, t),
-        None => args,
-    };
-    if args.backend == Backend::Vulkan && !args.cpu_only {
-        let devices = super::local_flags::list_devices_text(binary);
-        args.device = super::local_flags::vulkan_dgpu_device(&p.gpus, &devices);
-    }
-    // The drafter's room check counts the projector too.
-    args.projector = projector.cloned().map(Box::new);
+    let in_game =
+        gaming || gaming_test() || super::local_scale::gaming_reason(super::local_gov::reason());
     let launch = |args: &LaunchArgs, device: &str, pairing: local_spec::Pairing| {
         local_spec::plan_with(
             &local_spec::Launch {
@@ -1808,37 +1704,95 @@ fn planned_as(
             pairing,
         )
     };
-    let mut plan = launch(&args, &device, pairing);
-    args.draft = plan.draft.clone().map(Box::new);
-    // Gaming mode: a game holds the GPU, so the model runs on the CPU with
-    // half the threads and the game keeps its frame rate. Its drafter joins
-    // on the CPU too, with its own speed test there; when both don't fit in
-    // RAM the launch is refused and a smaller model runs.
-    if gaming || gaming_test() || super::local_scale::gaming_reason(super::local_gov::reason()) {
-        let pairing = local_spec::pairing(&flags, model, &meta, &dir, local_spec::GAMING_DEVICE);
-        // The pair moves to RAM: size the context for the RAM budget with
-        // the drafter in it, so the context shrinks before the tier does.
-        if let Some(d) = pairing.reserve() {
-            let q4 = (args.kv == KvType::Q4).then_some(KvType::Q4);
-            let capped = Overrides {
-                ctx: Some(args.ctx),
-                kv: o.kv.or(q4),
-                ..o.clone()
-            };
-            let beside = Beside {
-                drafter: Some(d),
-                projector_mb,
-                coding,
-                catalog,
-                ple: ple.clone(),
-            };
-            let ram = autoconfig_beside(&p, &meta, Backend::Cpu, state, &capped, beside);
-            args.ctx = ram.ctx;
-            args.kv = ram.kv;
+    // The launch's args and draft plan. A paired model is sized with room
+    // for its drafter, and for the vision projector when it loads one;
+    // `alone` sizes and plans the model without its drafter, saying why.
+    let size = |alone: Option<&local_spec::Plan>| {
+        let pairing_on = |device: &str| match alone {
+            Some(off) => local_spec::Pairing::Unpaired(off.clone()),
+            None => local_spec::pairing(&flags, model, &meta, &dir, device),
+        };
+        let pairing = pairing_on(&device);
+        let beside = Beside {
+            drafter: pairing.reserve(),
+            projector_mb,
+            coding,
+            catalog,
+            ple: ple.clone(),
+        };
+        let args = autoconfig_beside(&p, &meta, backend, state, &o, beside);
+        let mut args = match load_tuned(&dir).get(&key) {
+            // A pair never splits, so a layer cap from an older back-off
+            // would keep its drafter off on every launch: only its context
+            // and KV caps count.
+            Some(t) if pairing.reserve().is_some() => apply_tuned(
+                args,
+                &Tuned {
+                    ngl: u32::MAX,
+                    n_cpu_moe: None,
+                    ..t.clone()
+                },
+            ),
+            Some(t) => apply_tuned(args, t),
+            None => args,
+        };
+        if args.backend == Backend::Vulkan && !args.cpu_only {
+            let devices = super::local_flags::list_devices_text(binary);
+            args.device = super::local_flags::vulkan_dgpu_device(&p.gpus, &devices);
         }
-        args = gaming_launch_in(&args, state, o.threads);
-        plan = launch(&args, local_spec::GAMING_DEVICE, pairing);
+        // The drafter's room check counts the projector too.
+        args.projector = projector.cloned().map(Box::new);
+        let mut plan = launch(&args, &device, pairing);
         args.draft = plan.draft.clone().map(Box::new);
+        // Gaming mode: a game holds the GPU, so the model runs on the CPU
+        // with half the threads and the game keeps its frame rate. Its
+        // drafter joins on the CPU too, with its own speed test there.
+        if in_game {
+            let pairing = pairing_on(local_spec::GAMING_DEVICE);
+            // The pair moves to RAM: size the context for the RAM budget
+            // with the drafter in it, so the context shrinks before the tier
+            // does.
+            if let Some(d) = pairing.reserve() {
+                let q4 = (args.kv == KvType::Q4).then_some(KvType::Q4);
+                let capped = Overrides {
+                    ctx: Some(args.ctx),
+                    kv: o.kv.or(q4),
+                    ..o.clone()
+                };
+                let beside = Beside {
+                    drafter: Some(d),
+                    projector_mb,
+                    coding,
+                    catalog,
+                    ple: ple.clone(),
+                };
+                let ram = autoconfig_beside(&p, &meta, Backend::Cpu, state, &capped, beside);
+                args.ctx = ram.ctx;
+                args.kv = ram.kv;
+            }
+            args = gaming_launch_in(&args, state, o.threads);
+            plan = launch(&args, local_spec::GAMING_DEVICE, pairing);
+            args.draft = plan.draft.clone().map(Box::new);
+        }
+        (args, plan)
+    };
+    let (mut args, mut plan) = size(None);
+    // A drafter that doesn't fit beside the model stays off: the model is
+    // sized and starts alone, and Settings says why.
+    use nyx_core::local_draft::Decision;
+    if plan.decision == Decision::Off(local_spec::DRAFT_NO_ROOM) {
+        let on_gpu = budgets(&p, args.backend, state).0 > 0;
+        let why = if on_gpu && o.ngl.is_some_and(|n| n < args.all_layers) {
+            local_spec::DRAFT_OVERRIDE
+        } else {
+            local_spec::DRAFT_NO_ROOM
+        };
+        let off = local_spec::Plan {
+            decision: Decision::Off(why),
+            draft: None,
+            ..plan
+        };
+        (args, plan) = size(Some(&off));
     }
     let options = super::local_flags::engine_options(binary);
     // A tuned or gaming launch may have cut the context or left the GPU:
@@ -1862,21 +1816,16 @@ fn planned_as(
     if !shared {
         tune(&mut args, &options, &dir, &key, state, p.free_ram_mb);
     }
-    let no_room = plan.decision == nyx_core::local_draft::Decision::NoRoom;
-    let refusal = no_room.then(|| refusal_of(&p, &args, state, now));
     // With a projector, the whole launch must fit what the state allows. A
     // pair with a drafter file passed its own room check above, the
     // projector counted; a model alone (or with its own heads) is checked
     // here.
-    let projector_fits = projector.is_none()
-        || (!no_room && {
-            let drafted = args.draft.as_ref().is_some_and(|d| d.model.is_some());
-            drafted || {
-                let (gpu, ram) = budgets(&p, args.backend, state);
-                let seqs = args.run.seqs();
-                need_mb(&meta, args.ctx, args.kv, seqs) + projector_mb <= gpu + ram
-            }
-        });
+    let projector_fits =
+        projector.is_none() || args.draft.as_ref().is_some_and(|d| d.model.is_some()) || {
+            let (gpu, ram) = budgets(&p, args.backend, state);
+            let seqs = args.run.seqs();
+            need_mb(&meta, args.ctx, args.kv, seqs) + projector_mb <= gpu + ram
+        };
     let projector_refusal = (!projector_fits).then(|| refusal_of(&p, &args, state, now));
     let too_big = too_big_for_machine(&p, &meta, ple.is_some());
     Some(Planning {
@@ -1884,7 +1833,6 @@ fn planned_as(
         plan,
         key,
         dir,
-        refusal,
         projector_fits,
         projector_refusal,
         too_big,

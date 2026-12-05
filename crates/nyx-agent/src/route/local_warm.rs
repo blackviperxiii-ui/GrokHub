@@ -191,14 +191,32 @@ pub fn take_first_reply(reply: &Value) -> Option<(u64, u64, u64)> {
     ))
 }
 
-/// The `start` line's detail: the file name plus how much of it was cached.
-pub fn start_detail(name: Option<&str>, cached_pct: Option<u8>) -> Option<String> {
-    match (name, cached_pct) {
+/// The `start` line's detail: the file name plus how much of it was cached,
+/// and the drafter's file name (`mtp` for heads inside the model) when the
+/// launch drafts.
+pub fn start_detail(
+    name: Option<&str>,
+    cached_pct: Option<u8>,
+    draft: Option<&super::local_spec::DraftArgs>,
+) -> Option<String> {
+    let base = match (name, cached_pct) {
         (Some(n), Some(p)) => Some(format!("{n}, {p}% cached in RAM")),
         (Some(n), None) => Some(n.to_string()),
         (None, Some(p)) => Some(format!("{p}% cached in RAM")),
         (None, None) => None,
-    }
+    };
+    let Some(d) = draft else {
+        return base;
+    };
+    let file = d
+        .model
+        .as_deref()
+        .and_then(Path::file_name)
+        .map_or_else(|| "mtp".into(), |f| f.to_string_lossy());
+    Some(match base {
+        Some(b) => format!("{b} draft={file}"),
+        None => format!("draft={file}"),
+    })
 }
 
 /// The `first_reply` line's detail.
@@ -271,14 +289,35 @@ mod tests {
     #[test]
     fn details_read_plainly() {
         assert_eq!(
-            start_detail(Some("m.gguf"), Some(87)).as_deref(),
+            start_detail(Some("m.gguf"), Some(87), None).as_deref(),
             Some("m.gguf, 87% cached in RAM")
         );
         assert_eq!(
-            start_detail(Some("m.gguf"), None).as_deref(),
+            start_detail(Some("m.gguf"), None, None).as_deref(),
             Some("m.gguf")
         );
-        assert_eq!(start_detail(None, None), None);
+        assert_eq!(start_detail(None, None, None), None);
+        // A drafting launch names its drafter file, or `mtp` for heads
+        // inside the model, so the log shows the draft went out.
+        let mut heads = super::super::local_spec::DraftArgs {
+            kind: nyx_core::local_draft::DraftKind::Mtp,
+            model: Some("/home/user/GrokHub/models/drafters/heads-BF16.gguf".into()),
+            on_gpu: true,
+            flags: Default::default(),
+        };
+        assert_eq!(
+            start_detail(Some("m.gguf"), Some(87), Some(&heads)).as_deref(),
+            Some("m.gguf, 87% cached in RAM draft=heads-BF16.gguf")
+        );
+        heads.model = None;
+        assert_eq!(
+            start_detail(Some("m.gguf"), None, Some(&heads)).as_deref(),
+            Some("m.gguf draft=mtp")
+        );
+        assert_eq!(
+            start_detail(None, None, Some(&heads)).as_deref(),
+            Some("draft=mtp")
+        );
         assert_eq!(
             first_reply_detail(2100, 40),
             "prompt 2100 tokens, 40 from cache"

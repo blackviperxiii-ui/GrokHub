@@ -259,6 +259,9 @@ pub struct LocalModel {
     pub refusal_score: Option<u8>,
     /// The id of its drafter, when it has one.
     pub drafter: Option<&'static str>,
+    /// Tokenizer family (`qwen3.5`, `gemma4`, ...): a drafter pairs only with a
+    /// model of the same family (`local_draft::compatible`).
+    pub vocab: Option<&'static str>,
     /// The id of its vision projector, when it has one.
     pub projector: Option<&'static str>,
     pub min_budget: Budgets,
@@ -389,6 +392,8 @@ struct CatalogRow {
     refusal_score: Option<u8>,
     #[serde(default)]
     drafter: Option<String>,
+    #[serde(default)]
+    vocab: Option<String>,
     #[serde(default)]
     projector: Option<String>,
     min_budget: Budgets,
@@ -632,6 +637,7 @@ fn to_parsed(r: CatalogRow) -> Option<(LocalModel, UseCase)> {
             }),
             refusal_score: r.refusal_score,
             drafter: r.drafter.map(leak),
+            vocab: r.vocab.filter(|s| !s.trim().is_empty()).map(leak),
             projector: r.projector.map(leak),
             min_budget: r.min_budget,
             tok_s: r.tok_s,
@@ -674,6 +680,7 @@ fn parse_loaded(text: &str) -> Option<LoadedCatalog> {
         jobs.insert(model.id, job);
         models.push(model);
     }
+    crate::local_draft::auto_pair(&mut models);
     models
         .iter()
         .any(|m| m.is_chat() && !m.optional)
@@ -1156,7 +1163,7 @@ mod tests {
     #[test]
     fn the_catalog_stays_inside_26_standard_chat_models_and_checks_big_rows() {
         let all = local_models();
-        assert_eq!(all.len(), 56, "catalog parsed");
+        assert_eq!(all.len(), 58, "catalog parsed");
         let chat: Vec<_> = standard_models().map(|m| m.id).collect();
         assert_eq!(
             chat.len(),
@@ -1636,7 +1643,7 @@ bytes = 9
     #[test]
     fn big_rows_stay_outside_the_standard_26_model_cap() {
         let (v_base, catalog) = parse_catalog(CATALOG_TOML).expect("bundled catalog loads");
-        assert_eq!(v_base, 12);
+        assert_eq!(v_base, 13);
         assert!(
             standard_models_in(&catalog).count() <= STANDARD_MODEL_CAP,
             "standard chat models stay within the 26-model cap"
@@ -1938,9 +1945,9 @@ place = "disk"
                 "mmproj-Qwen4-35B-A3B-miniplus-Q8_0.gguf"
             ]
         );
-        // The Q8_0 step-up has no paired heads or projector yet.
+        // The Q8_0 step-up drafts with the official heads; no projector yet.
         let q8 = model_by_id("qwen4-35b-a3b-q8_0").unwrap();
-        assert_eq!((q8.drafter, q8.projector), (None, None));
+        assert_eq!((q8.drafter, q8.projector), (Some("qwen4-35b-a3b-mtp"), None));
         assert_eq!(
             model_by_id("qwen4-35b-a3b-mmproj").unwrap().sha256,
             "a9a7a9f782a7865bf7df063814d0c7914d4c726979c397f9bcad7bd8a79cc491"

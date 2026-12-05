@@ -500,6 +500,20 @@ pub fn download(
         .iter()
         .map(|id| ls::model_by_id(id).ok_or_else(|| format!("{id} isn't in the catalog.")))
         .collect::<Result<Vec<_>, _>>()?;
+    // A draft model asked for by name is wanted again, even if turned down.
+    for d in models.iter().filter(|m| m.kind == ModelKind::Drafter) {
+        set_declined(&config_dir, d, false);
+    }
+    queue_with_drafters(app, config_dir, models)
+}
+
+/// Queue `models`, each chat model with its missing draft model.
+fn queue_with_drafters(
+    app: AppHandle,
+    config_dir: PathBuf,
+    models: Vec<&'static LocalModel>,
+) -> Result<LibraryView, String> {
+    let models = with_drafters(models, |m| missing_drafter(&config_dir, m));
     let start = {
         let mut s = state().lock().map_err(|e| e.to_string())?;
         enqueue(&mut s, models)
@@ -511,6 +525,74 @@ pub fn download(
     }
     emit(&app);
     Ok(view(&config_dir))
+}
+
+/// `models`, each chat model followed by its draft model when that isn't on
+/// disk yet (`missing`), so a model drafts from its first reply with no
+/// extra click.
+fn with_drafters(
+    models: Vec<&'static LocalModel>,
+    missing: impl Fn(&LocalModel) -> Option<&'static LocalModel>,
+) -> Vec<&'static LocalModel> {
+    let mut out: Vec<&'static LocalModel> = Vec::new();
+    for m in models {
+        let d = m.is_chat().then(|| missing(m)).flatten();
+        for x in std::iter::once(m).chain(d) {
+            if !out.iter().any(|q| q.id == x.id) {
+                out.push(x);
+            }
+        }
+    }
+    out
+}
+
+/// `m`'s catalog draft model when no drafters folder has it yet and the
+/// user didn't turn it down.
+fn missing_drafter(config_dir: &Path, m: &LocalModel) -> Option<&'static LocalModel> {
+    local_engine::draft_offer(config_dir, m.id)
+        .and_then(|o| ls::model_by_id(&o.id))
+        .filter(|d| !declined(config_dir, d))
+}
+
+/// Marks a draft model the user removed, paused or cancelled, so it isn't
+/// fetched again on its own. It sits in the drafters folder (`dir`).
+fn declined_marker(dir: &Path, d: &LocalModel) -> PathBuf {
+    dir.join(format!("{}.declined", d.id))
+}
+
+fn declined(config_dir: &Path, d: &LocalModel) -> bool {
+    declined_marker(&dir_for(config_dir, d), d).is_file()
+}
+
+/// Records (`true`) or clears the user turning `d` down.
+pub(crate) fn set_declined(config_dir: &Path, d: &LocalModel, on: bool) {
+    mark_declined(&dir_for(config_dir, d), d, on);
+}
+
+fn mark_declined(dir: &Path, d: &LocalModel, on: bool) {
+    let path = declined_marker(dir, d);
+    if on {
+        let _ = std::fs::create_dir_all(dir);
+        let _ = std::fs::write(path, b"");
+    } else {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// On start: queue the missing draft model of every chat model already on
+/// disk, unless the app is offline.
+pub fn fetch_missing_drafters(app: AppHandle, config_dir: PathBuf) {
+    if nyx_core::offline::enabled() {
+        return;
+    }
+    let models: Vec<&'static LocalModel> = ls::local_models()
+        .iter()
+        .filter(|m| m.is_chat() && on_disk(&config_dir, m))
+        .filter_map(|m| missing_drafter(&config_dir, m))
+        .collect();
+    if !models.is_empty() {
+        let _ = queue_with_drafters(app, config_dir, models);
+    }
 }
 
 /// Queue `models` behind anything queued; each one's last error goes, since
@@ -580,6 +662,9 @@ fn work(app: &AppHandle, config_dir: &Path) {
         };
         let Some(m) = next else { break };
         let end = fetch_one(app, config_dir, m);
+        if m.kind == ModelKind::Drafter && matches!(end, Err(Halt::Stop(_))) {
+            set_declined(config_dir, m, true);
+        }
         if let Ok(mut s) = state().lock() {
             settle(&mut s, m, end);
         }
@@ -678,8 +763,14 @@ fn fetch_one(app: &AppHandle, config_dir: &Path, m: &'static LocalModel) -> Resu
         // Done: a failure already returned above.
         _ => {
             if m.kind == ModelKind::Drafter {
-                // The next reply loads with it; the speed test decides.
-                local_sidecar::stop_global();
+                if local_sidecar::in_flight() == 0 {
+                    // The next reply loads with it.
+                    local_sidecar::stop_global();
+                } else {
+                    // A reply in flight finishes; the server then relaunches
+                    // with the draft model.
+                    nyx_agent::route::local_gov::request_restart();
+                }
             }
             Ok(format!("Downloaded {}.", m.name))
         }
@@ -706,6 +797,9 @@ pub fn remove(config_dir: &Path, id: &str) -> Result<LibraryView, String> {
         local_sidecar::stop_global();
     }
     md::remove(&dir_for(config_dir, m), m)?;
+    if m.kind == ModelKind::Drafter {
+        set_declined(config_dir, m, true);
+    }
     Ok(view(config_dir))
 }
 
@@ -968,6 +1062,51 @@ fn register_own_file(config_dir: &Path, path: &Path) -> Result<(), String> {
 mod tests {
     use super::*;
     use nyx_core::local_setup::CpuSimd;
+
+    #[test]
+    fn a_turned_down_draft_model_is_marked_until_asked_for_again() {
+        let dir = std::env::temp_dir().join(format!("gh-declined-{}", std::process::id()));
+        let d = ls::model_by_id("qwen3-0.6b-heretic-drafter-q4_k_m").unwrap();
+        let marker = dir.join("qwen3-0.6b-heretic-drafter-q4_k_m.declined");
+        assert!(!marker.exists());
+        mark_declined(&dir, d, true);
+        assert!(marker.is_file());
+        mark_declined(&dir, d, false);
+        assert!(!marker.exists());
+        // Clearing what isn't there is fine.
+        mark_declined(&dir, d, false);
+        assert!(!marker.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_chat_model_download_brings_its_missing_draft_model_once() {
+        let ids = |v: Vec<&'static LocalModel>| v.iter().map(|m| m.id).collect::<Vec<_>>();
+        let pick = |id: &str| ls::model_by_id(id).unwrap();
+        let asked = vec![
+            pick("qwen3.5-9b-heretic-q4_k_m"),
+            pick("qwen3.5-4b-heretic-q4_k_m"),
+            pick("z-image-turbo-q4_k"),
+        ];
+        let none_on_disk = |m: &LocalModel| m.drafter.and_then(ls::model_by_id);
+        assert_eq!(
+            ids(with_drafters(asked.clone(), none_on_disk)),
+            [
+                "qwen3.5-9b-heretic-q4_k_m",
+                "qwen3.5-0.8b-heretic-drafter-q4_k_m",
+                "qwen3.5-4b-heretic-q4_k_m",
+                "z-image-turbo-q4_k"
+            ]
+        );
+        assert_eq!(
+            ids(with_drafters(asked, |_| None)),
+            [
+                "qwen3.5-9b-heretic-q4_k_m",
+                "qwen3.5-4b-heretic-q4_k_m",
+                "z-image-turbo-q4_k"
+            ]
+        );
+    }
 
     const MID: &str = "gemma-4-12b-it-abliterated-q4_k";
     const MID_DRAFT: &str = "gemma-4-12b-it-abliterated-mtp";
