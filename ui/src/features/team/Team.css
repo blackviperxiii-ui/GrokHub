@@ -252,8 +252,9 @@
 .team.page-shell textarea:focus-visible,
 .team.page-shell button:focus-visible,
 .team.page-shell summary:focus-visible {
-  outline: 2px solid var(--red);
+  outline: 2px solid transparent;
   outline-offset: 2px;
+  box-shadow: var(--ring);
 }
 
 .team-skel-grid {
