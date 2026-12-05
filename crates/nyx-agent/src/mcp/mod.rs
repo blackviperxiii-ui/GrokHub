@@ -389,6 +389,15 @@ enum Conn {
 }
 
 impl Conn {
+    /// The HTTP `Mcp-Session-Id`, when this is a session-era HTTP client.
+    #[cfg(test)]
+    fn session_id(&self) -> Option<&str> {
+        match self {
+            Conn::Http(conn) => conn.session_id(),
+            Conn::Stdio(_) => None,
+        }
+    }
+
     fn call(
         &mut self,
         name: &str,
@@ -639,21 +648,66 @@ pub fn configured() -> Vec<DoctorRow> {
         let held = lock_state();
         workspace_of(&held)
     };
+    // Live slots already hold clients at process scope. The Connectors page
+    // only lists; remount must not paint "not checked" over a live connection
+    // and must never start a new one.
+    let slots = slots_now();
     config::load_servers_for(&workspace)
         .into_iter()
-        .map(|(name, def)| DoctorRow {
-            sign_in: sign_in_state(&name, &def),
-            name,
-            status: if def.enabled {
+        .map(|(name, def)| {
+            let sign_in = sign_in_state(&name, &def);
+            let detail = config::target_label(&def);
+            if !def.enabled {
+                return DoctorRow {
+                    sign_in,
+                    name,
+                    status: "disabled".into(),
+                    tool_count: 0,
+                    last_error: String::new(),
+                    detail,
+                    tools: Vec::new(),
+                };
+            }
+            let Some(slot) = slots.get(&name) else {
+                return DoctorRow {
+                    sign_in,
+                    name,
+                    status: "not checked".into(),
+                    tool_count: 0,
+                    last_error: String::new(),
+                    detail,
+                    tools: Vec::new(),
+                };
+            };
+            let inner = lock_slot(slot);
+            let tools = doctor_tools(&inner.def, &inner.tools);
+            let offered = tools.iter().filter(|tool| tool.enabled).count();
+            let status = if inner.conn.is_some() && inner.last_error.is_none() {
+                "connected"
+            } else if inner.connecting {
+                "connecting"
+            } else if inner
+                .last_error
+                .as_deref()
+                .is_some_and(nyx_core::offline::is_refusal)
+            {
+                "paused"
+            } else if inner.last_error.is_some() {
+                "error"
+            } else if !inner.tried {
                 "not checked"
             } else {
-                "disabled"
+                "stopped"
+            };
+            DoctorRow {
+                sign_in,
+                name,
+                status: status.into(),
+                tool_count: offered,
+                last_error: inner.last_error.clone().unwrap_or_default(),
+                detail,
+                tools,
             }
-            .into(),
-            tool_count: 0,
-            last_error: String::new(),
-            detail: config::target_label(&def),
-            tools: Vec::new(),
         })
         .collect()
 }
@@ -4171,6 +4225,57 @@ mod tests {
         ));
         entry.oauth_client_id = "test-client".into();
         assert!(super::browser_sign_in_ready_in(&[entry], github, github));
+    }
+
+    /// Test 6: a live mock session survives leaving the Connectors page.
+    /// `configured()` (the remount list path) must keep `connected` with
+    /// `sess-1` and must not call `initialize` again.
+    #[test]
+    fn leaving_connectors_keeps_sess_1_without_reconnect() {
+        use super::{configured, doctor, invalidate, lock_conn, restart, shutdown_all};
+        use std::sync::atomic::Ordering;
+        let dir = crate::harness::test_dir("mcp-page-leave-sess");
+        let _guard = ConfigGuard::set(&dir);
+        let server = super::http::tests::Counting::start();
+        let doc = format!(
+            r#"{{"mcpServers": {{"box": {{"url": "{}", "type": "http", "bearerToken": "sk-abcdefghijklmnopqrstuv"}}}}}}"#,
+            server.url()
+        );
+        std::fs::write(dir.join("mcp.json"), doc).unwrap();
+        invalidate();
+        restart("box").unwrap();
+        let row = doctor().into_iter().find(|r| r.name == "box").unwrap();
+        assert_eq!(row.status, "connected");
+        let connects = server.connects();
+        assert_eq!(connects, 1, "one initialize");
+        let session = {
+            let slots = slots_now();
+            let slot = slots.get("box").expect("box slot");
+            let inner = lock_slot(slot);
+            let conn = inner.conn.as_ref().expect("live conn");
+            let held = lock_conn(conn);
+            held.session_id().map(str::to_string)
+        };
+        assert_eq!(session.as_deref(), Some("sess-1"));
+
+        // Remount list path: Activity show → listConnectors → configured().
+        let listed = configured();
+        let again = listed.into_iter().find(|r| r.name == "box").unwrap();
+        assert_eq!(again.status, "connected");
+        assert_eq!(server.connects(), connects, "no second initialize");
+        let session_again = {
+            let slots = slots_now();
+            let slot = slots.get("box").expect("box slot");
+            let inner = lock_slot(slot);
+            let conn = inner.conn.as_ref().expect("live conn");
+            let held = lock_conn(conn);
+            held.session_id().map(str::to_string)
+        };
+        assert_eq!(session_again.as_deref(), Some("sess-1"));
+        assert!(server.requests.load(Ordering::SeqCst) > 0, "mock was reached");
+        shutdown_all();
+        drop(server);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

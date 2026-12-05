@@ -91,6 +91,26 @@ describe("Connectors", () => {
     expect(within(tools).getByRole("switch", { name: "box create on" })).not.toBeChecked();
   });
 
+  it("keeps a live connected row after remount without calling Check", async () => {
+    const live = row({
+      status: "connected",
+      tools: 1,
+      toolRows: [{ name: "echo", enabled: true }],
+    });
+    api.listConnectors.mockResolvedValue([live]);
+    const first = render(<Connectors />);
+    expect(await screen.findByText("Connected · 1 tool")).toBeInTheDocument();
+    expect(api.checkConnectors).not.toHaveBeenCalled();
+    first.unmount();
+
+    api.listConnectors.mockClear();
+    api.listConnectors.mockResolvedValue([live]);
+    render(<Connectors />);
+    expect(await screen.findByText("Connected · 1 tool")).toBeInTheDocument();
+    expect(api.listConnectors).toHaveBeenCalledTimes(1);
+    expect(api.checkConnectors).not.toHaveBeenCalled();
+  });
+
   it("lists a server whose payload has no tool rows", async () => {
     api.listConnectors.mockResolvedValue([row({ toolRows: undefined } as unknown as Partial<ConnectorRow>)]);
     render(<Connectors />);
