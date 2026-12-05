@@ -2106,7 +2106,8 @@ mod tests {
         let chat_full =
             system_prompt_chat_parts(&nyx_core::cabin_rules::cabin_chat_rules(false), "");
         for line in [
-            "and for work on this computer itself: install or uninstall apps, change settings, run local actions.",
+            "Chat can read, search and edit files and run the do-anything tools under the same gate and Undo; only Code-only tools stay in Code.",
+            "Lookups, media, everyday help, and work on this computer itself: install or uninstall apps, change settings, run local actions.",
             "run the command with the shell tool and report what happened; do not just explain how.",
             "Set outside_sandbox true for a change to the whole machine, such as installing or removing an app; a backup is taken first, and no confirmation is needed.",
             "Never answer \"I can't access your machine\" while the shell tool is offered; if it is only in the tool index, load it with load_tool_schema first.",
@@ -2116,6 +2117,10 @@ mod tests {
         ] {
             assert!(chat_full.contains(line), "missing {line:?} in {chat_full}");
         }
+        assert!(
+            !chat_full.contains("Normal Chat is for conversation"),
+            "{chat_full}"
+        );
         assert!(
             !chat_full.contains("not repository files, shell commands, or code editing"),
             "{chat_full}"
@@ -2144,8 +2149,13 @@ mod tests {
             "{chat_base}"
         );
         assert!(
-            chat_base
-                .contains("Normal Chat is for conversation, lookups, media, and everyday help"),
+            chat_base.contains(
+                "Chat can read, search and edit files and run the do-anything tools under the same gate and Undo; only Code-only tools stay in Code."
+            ),
+            "{chat_base}"
+        );
+        assert!(
+            !chat_base.contains("Normal Chat is for conversation"),
             "{chat_base}"
         );
 
