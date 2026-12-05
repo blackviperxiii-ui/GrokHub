@@ -32,6 +32,7 @@ pub mod ab;
 pub mod care_first;
 pub mod close_check;
 pub mod coding;
+pub mod do_anything;
 pub mod efficiency;
 pub mod effort_sweep;
 pub mod harness_behavior;

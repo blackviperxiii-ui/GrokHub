@@ -1,0 +1,1 @@
+- Live eval: `--suite do-anything` runs 28 do-anything asks across Chat, voice, desktop companion, remote and routines, failing on a capability refusal, a Code tab redirect, an early done, a hard limit that skips its ask, or the 12/4 Windows winget and ship-rail regressions.
