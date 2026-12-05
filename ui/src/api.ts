@@ -3658,6 +3658,12 @@ export interface SharePeer {
   lastSeen: number;
 }
 
+/** A VPN / overlay address under Other networks. */
+export interface OtherNetwork {
+  label: string;
+  address: string;
+}
+
 /** Devices → Start share (src-tauri/src/hub_share.rs); desktop only. */
 export interface Share {
   on: boolean;
@@ -3666,10 +3672,18 @@ export interface Share {
   code: string;
   /** What the other computer opens, without the code; empty while off. */
   address: string;
+  /** Tailscale / VPN join addresses; empty when none or while off. */
+  otherNetworks: OtherNetwork[];
   /** With no code while on: true when a computer paired with it, false when
    * it stopped working some other way (wrong guesses burned it). */
   pairedSinceCode: boolean;
   peers: SharePeer[];
+}
+
+/** A nearby share found on the LAN (mDNS). */
+export interface NearbyShare {
+  name: string;
+  address: string;
 }
 
 export function getShare(): Promise<Share> {
@@ -3686,6 +3700,16 @@ export function stopShare(): Promise<Share> {
 
 export function newShareCode(): Promise<Share> {
   return invoke<Share>("new_share_code");
+}
+
+/** Nearby Fleet shares on the LAN (src-tauri nearby_shares). */
+export function nearbyShares(): Promise<NearbyShare[]> {
+  return invoke<NearbyShare[]>("nearby_shares");
+}
+
+/** Address and code for the Sharing Copy button. */
+export function shareCopyText(address: string, code: string): string {
+  return `${address} ${code}`;
 }
 
 /** A phone or computer paired as a companion (src-tauri/src/companions.rs). */

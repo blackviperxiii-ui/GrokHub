@@ -9,10 +9,12 @@ import {
   getShare,
   joinHub,
   leaveHub,
+  nearbyShares,
   newCompanionCode,
   newShareCode,
   removeCompanion,
   setCompanionAllowed,
+  shareCopyText,
   startCompanions,
   startShare,
   stopCompanions,
@@ -21,6 +23,7 @@ import {
   type Companions,
   type Devices as Shape,
   type HubJoin,
+  type NearbyShare,
   type PairedBrowser,
   type Share,
 } from "./api";
@@ -46,6 +49,10 @@ export const CODE_GONE = "That code stopped working. Make a new one.";
 export const JOIN_NOTE =
   "Join another computer's share to show this one on its Fleet page. Only this computer's CPU, memory and app version are sent, once a minute, on your network.";
 export const JOIN_OFF = "Not joined. Type the address and code the other computer shows under Sharing.";
+export const NEARBY_EMPTY = "No nearby shares found yet. You can still type an address.";
+export const OTHER_NETWORKS = "Other networks";
+export const COPY_SHARE = "Copy";
+export const COPIED_SHARE = "Copied";
 
 /** "Sending to Desk (192.168.1.20:18766)" and how the last send went. */
 export function joinLine(join: HubJoin, now: number): string {
@@ -61,6 +68,7 @@ export function JoinCard() {
   const [join, setJoin] = useState<HubJoin | null>(null);
   const [address, setAddress] = useState("");
   const [code, setCode] = useState("");
+  const [nearby, setNearby] = useState<NearbyShare[]>([]);
   const [busy, setBusy] = useState(false);
   const [now, setNow] = useState(() => Date.now());
   const { note, fail, clear } = useNote();
@@ -81,11 +89,24 @@ export function JoinCard() {
         },
       );
     }
+    function scan() {
+      nearbyShares().then(
+        (list) => {
+          if (live) setNearby(list);
+        },
+        () => {
+          if (live) setNearby([]);
+        },
+      );
+    }
     read();
+    scan();
     const timer = window.setInterval(read, REFRESH_MS);
+    const scanTimer = window.setInterval(scan, REFRESH_MS);
     return () => {
       live = false;
       window.clearInterval(timer);
+      window.clearInterval(scanTimer);
     };
   }, [fail]);
 
@@ -117,6 +138,25 @@ export function JoinCard() {
             if (!busy && address.trim() && code.trim()) void step(() => joinHub(address, code));
           }}
         >
+          {nearby.length > 0 ? (
+            <ul className="nearby-shares" aria-label="Nearby shares">
+              {nearby.map((share) => (
+                <li key={share.address}>
+                  <button
+                    type="button"
+                    className="quiet nearby-share"
+                    disabled={busy}
+                    onClick={() => setAddress(share.address)}
+                  >
+                    {share.name}
+                    <span className="nearby-share-address">{share.address}</span>
+                  </button>
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <p className="empty nearby-empty">{NEARBY_EMPTY}</p>
+          )}
           <input
             aria-label="Other computer's address"
             placeholder="http://192.168.1.20:18766"
@@ -577,10 +617,27 @@ export function Devices({
           </div>
           {share?.on && share.code && (
             <>
-              <p className="device-code" aria-label="Pairing code">
-                {share.code}
-              </p>
-              <div className="card-detail-line">{`${PAIR_STEP} ${share.address}`}</div>
+              <p className="note">{PAIR_STEP}</p>
+              <div className="share-join" aria-label="Join details">
+                <p className="share-address" aria-label="Join address">
+                  {share.address}
+                </p>
+                <p className="device-code" aria-label="Pairing code">
+                  {share.code}
+                </p>
+              </div>
+              {share.otherNetworks.length > 0 && (
+                <div className="other-networks" aria-label={OTHER_NETWORKS}>
+                  <div className="card-detail-line">{OTHER_NETWORKS}</div>
+                  <ul>
+                    {share.otherNetworks.map((net) => (
+                      <li key={net.address}>
+                        {net.label}: {net.address}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
             </>
           )}
           {share?.on && !share.code && (
@@ -589,6 +646,22 @@ export function Devices({
           <div className="card-buttons">
             {share?.on ? (
               <>
+                {share.code && share.address && (
+                  <button
+                    type="button"
+                    className="quiet"
+                    disabled={busy}
+                    onClick={() => {
+                      const text = shareCopyText(share.address, share.code);
+                      void navigator.clipboard?.writeText(text).then(
+                        () => ok(COPIED_SHARE),
+                        () => fail("Couldn't copy."),
+                      );
+                    }}
+                  >
+                    {COPY_SHARE}
+                  </button>
+                )}
                 <button type="button" className="quiet" disabled={busy} onClick={() => void shareStep(newShareCode)}>
                   New code
                 </button>
