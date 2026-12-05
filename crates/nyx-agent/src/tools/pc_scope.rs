@@ -1,9 +1,10 @@
 //! The shell in normal Chat runs anything the user's PC work needs: apps,
 //! settings, local actions and runtimes such as python, node, npx, uvx, pip
-//! and docker. The one thing it does not do is change a git repository
-//! (commit, push, reset and the like): reading one is fine, writing one is a
-//! Code session's job. The gate, the sandbox and the backup rails still
-//! decide first for everything that does run.
+//! and docker — including launching or testing an MCP server or a user tool.
+//! The one thing it does not do is change a git repository (commit, push,
+//! reset and the like): reading one is fine, writing one is a Code session's
+//! job. The gate, the sandbox and the backup rails still decide first for
+//! everything that does run.
 
 use super::set::CHAT_CODE_TOOL_REFUSED;
 use super::shell::{is_shell, line_words, program_heads, shell_run};
@@ -439,6 +440,23 @@ mod tests {
             "snap remove spotify",
             "systemctl --user status bluetooth",
             "defaults write com.apple.dock autohide -bool true",
+        ] {
+            assert_eq!(refusal(command), None, "{command}");
+        }
+    }
+
+    #[test]
+    fn mcp_and_user_tool_runtimes_are_not_refused() {
+        for command in [
+            "npx -y @modelcontextprotocol/server-filesystem /home/user/notes",
+            "npx -y @playwright/mcp@latest",
+            "uvx mcp-server-fetch",
+            "uvx --from git+https://example.org/tool.git tool-mcp",
+            "node /home/user/tools/my-mcp/server.js",
+            "python -m mcp_server_time",
+            "python3 /home/user/tools/weather_mcp.py",
+            "node --test /home/user/tools/my-mcp/server.test.js",
+            "python -m pytest /home/user/tools/my-mcp/tests",
         ] {
             assert_eq!(refusal(command), None, "{command}");
         }

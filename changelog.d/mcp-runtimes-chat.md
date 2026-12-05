@@ -1,0 +1,1 @@
+- Chat can launch MCP and user-tool runtimes (`npx` / `uvx` / `node` / `python`); a missing Node or uv install runs via winget, brew or apt under AutoBackup when a stdio connector is added.
