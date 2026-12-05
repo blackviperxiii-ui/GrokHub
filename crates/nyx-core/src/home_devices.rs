@@ -118,6 +118,47 @@ impl CoverKind {
             CoverKind::Garage | CoverKind::Gate | CoverKind::Door | CoverKind::Unknown
         )
     }
+
+    /// Map a Home Assistant `device_class` (or similar label) to a cover kind.
+    pub fn from_device_class(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "garage" | "garage_door" => CoverKind::Garage,
+            "gate" => CoverKind::Gate,
+            "door" => CoverKind::Door,
+            "blind" | "blinds" => CoverKind::Blind,
+            "shade" | "shades" => CoverKind::Shade,
+            "curtain" | "curtains" => CoverKind::Curtain,
+            "awning" => CoverKind::Awning,
+            "shutter" | "shutters" => CoverKind::Shutter,
+            "window" => CoverKind::Window,
+            "damper" => CoverKind::Damper,
+            _ => CoverKind::Unknown,
+        }
+    }
+}
+
+/// Infer [`DeviceKind`] from an entity id domain and optional device_class.
+pub fn kind_from_entity(entity_id: &str, device_class: Option<&str>) -> DeviceKind {
+    let domain = entity_id.split_once('.').map(|(d, _)| d).unwrap_or("");
+    let class = device_class.map(str::trim).filter(|s| !s.is_empty());
+    if matches!(class, Some("outlet" | "plug")) {
+        return DeviceKind::Plug;
+    }
+    match domain {
+        "light" => DeviceKind::Light,
+        "switch" | "input_boolean" => DeviceKind::Switch,
+        "lock" => DeviceKind::Lock,
+        "alarm_control_panel" => DeviceKind::Alarm,
+        "cover" => DeviceKind::Cover(
+            class
+                .map(CoverKind::from_device_class)
+                .unwrap_or(CoverKind::Unknown),
+        ),
+        "climate" => DeviceKind::Thermostat,
+        "scene" => DeviceKind::Scene,
+        "sensor" | "binary_sensor" => DeviceKind::Sensor,
+        _ => DeviceKind::Other,
+    }
 }
 
 /// Device kind used by the registry and by `exposes`.

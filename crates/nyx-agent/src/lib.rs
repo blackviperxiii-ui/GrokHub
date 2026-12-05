@@ -259,6 +259,7 @@ pub use tools::home_assistant::{
     set_kind as set_home_device_kind, set_script_body as set_home_script_body, HomeAssistantOps,
     ScriptBody as HomeScriptBody, ScriptStep as HomeScriptStep, OFF_MSG as HOME_ASSISTANT_OFF,
 };
+pub use tools::home_device_change::DeviceTarget as HomeDeviceTarget;
 pub use tools::lsp::{shutdown_all as lsp_shutdown_all, shutdown_session as lsp_shutdown_session};
 pub use tools::mods::{set_host as set_mods_host, ModsOps};
 pub use tools::{

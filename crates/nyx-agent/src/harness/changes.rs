@@ -53,6 +53,8 @@ pub const POLICY_LEDGER_FILE: &str = "policy.jsonl";
 pub const PLAYBOOK_LEDGER_FILE: &str = "playbooks.jsonl";
 /// The saved routines ledger inside [`CHANGES_DIR`] (script-first runtime).
 pub const ROUTINE_LEDGER_FILE: &str = "routines.jsonl";
+/// Smart-home device state snapshots (named home tools undo).
+pub const DEVICE_LEDGER_FILE: &str = "devices.jsonl";
 /// Scope-guard findings inside [`CHANGES_DIR`].
 pub const FINDINGS_FILE: &str = "findings.jsonl";
 /// Detector name on a scope-guard finding.
@@ -94,10 +96,12 @@ pub enum ChangeKind {
     Playbook,
     /// A saved routine, `{config}/routines/<name>/routine.json`.
     Routine,
+    /// A smart-home device state snapshot under `{config}/home-devices/`.
+    Device,
 }
 
 impl ChangeKind {
-    pub const ALL: [ChangeKind; 8] = [
+    pub const ALL: [ChangeKind; 9] = [
         Self::Skill,
         Self::Connection,
         Self::Automation,
@@ -106,6 +110,7 @@ impl ChangeKind {
         Self::Policy,
         Self::Playbook,
         Self::Routine,
+        Self::Device,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -118,6 +123,7 @@ impl ChangeKind {
             Self::Policy => "policy",
             Self::Playbook => "playbook",
             Self::Routine => "routine",
+            Self::Device => "device",
         }
     }
 
@@ -135,6 +141,7 @@ impl ChangeKind {
             Self::Policy => POLICY_LEDGER_FILE,
             Self::Playbook => PLAYBOOK_LEDGER_FILE,
             Self::Routine => ROUTINE_LEDGER_FILE,
+            Self::Device => DEVICE_LEDGER_FILE,
         }
     }
 
@@ -148,6 +155,7 @@ impl ChangeKind {
             Self::Policy => "policy",
             Self::Playbook => "playbooks",
             Self::Routine => "routines",
+            Self::Device => "devices",
         }
     }
 

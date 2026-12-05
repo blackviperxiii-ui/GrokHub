@@ -9726,6 +9726,11 @@ fn every_native_tools_card_line_is_the_argument_it_acts_on() {
             ALL,
         ),
         (
+            "home_list_devices",
+            r#"{"room":"kitchen","kind":"light","path":"a"}"#,
+            ALL,
+        ),
+        (
             "home_get_state",
             r#"{"entity_id":"light.a","path":"a"}"#,
             ALL,
@@ -9833,6 +9838,41 @@ fn every_native_tools_card_line_is_the_argument_it_acts_on() {
         (
             "home_disarm",
             r#"{"device":"ha:alarm_control_panel.house","path":"a"}"#,
+            ALL,
+        ),
+        (
+            "home_set_power",
+            r#"{"device":"ha:light.a","on":true,"path":"a"}"#,
+            ALL,
+        ),
+        (
+            "home_set_level",
+            r#"{"device":"ha:light.a","level":40,"path":"a"}"#,
+            ALL,
+        ),
+        (
+            "home_set_color",
+            r#"{"device":"ha:light.a","rgb":[1,2,3],"path":"a"}"#,
+            ALL,
+        ),
+        (
+            "home_set_temperature",
+            r#"{"device":"ha:climate.a","target_c":21,"path":"a"}"#,
+            ALL,
+        ),
+        (
+            "home_close_cover",
+            r#"{"device":"ha:cover.blind","path":"a"}"#,
+            ALL,
+        ),
+        (
+            "home_arm",
+            r#"{"device":"ha:alarm_control_panel.house","mode":"away","path":"a"}"#,
+            ALL,
+        ),
+        (
+            "home_run_scene",
+            r#"{"scene":"scene.movie","path":"a"}"#,
             ALL,
         ),
         (
@@ -10024,7 +10064,7 @@ fn every_native_tools_card_line_is_the_argument_it_acts_on() {
     native.sort_unstable();
     native.dedup();
     assert_eq!(covered, native);
-    assert_eq!(native.len(), 94);
+    assert_eq!(native.len(), 102);
     assert!(!native.contains(&"enter_plan_mode"));
     assert!(!native.contains(&"exit_plan_mode"));
 }
