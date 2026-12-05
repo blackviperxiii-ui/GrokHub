@@ -26,6 +26,7 @@ import {
 } from "./api";
 import { dialogOpen, isChatShortcut } from "./chatKeys";
 import { ClearChatDialog } from "./ClearChat";
+import { Tooltip } from "./features/floating/Tooltip";
 import { Menu, MenuItem } from "./Menu";
 import { useDismiss } from "./ui";
 
@@ -303,27 +304,30 @@ export function ChatTabs({
             </button>
           )}
         </div>
-        <button type="button" className="chat-tab-plus" title="New chat" aria-label="Start new chat" onClick={onNew}>
-          <Plus size={16} strokeWidth={1.8} aria-hidden />
-        </button>
-        <button
-          type="button"
-          className="chat-tab-tools"
-          title="Chat tools"
-          aria-label="Chat tools"
-          aria-haspopup="menu"
-          aria-expanded={menu?.kind === "tools"}
-          onClick={(e) => {
-            if (e.clientX === 0 && e.clientY === 0) {
-              const box = e.currentTarget.getBoundingClientRect();
-              setMenu({ kind: "tools", at: { x: box.left, y: box.bottom } });
-            } else {
-              setMenu({ kind: "tools", at: { x: e.clientX, y: e.clientY } });
-            }
-          }}
-        >
-          <MoreHorizontal size={16} strokeWidth={1.8} aria-hidden />
-        </button>
+        <Tooltip label="New chat">
+          <button type="button" className="chat-tab-plus" aria-label="Start new chat" onClick={onNew}>
+            <Plus size={16} strokeWidth={1.8} aria-hidden />
+          </button>
+        </Tooltip>
+        <Tooltip label="Chat tools">
+          <button
+            type="button"
+            className="chat-tab-tools"
+            aria-label="Chat tools"
+            aria-haspopup="menu"
+            aria-expanded={menu?.kind === "tools"}
+            onClick={(e) => {
+              if (e.clientX === 0 && e.clientY === 0) {
+                const box = e.currentTarget.getBoundingClientRect();
+                setMenu({ kind: "tools", at: { x: box.left, y: box.bottom } });
+              } else {
+                setMenu({ kind: "tools", at: { x: e.clientX, y: e.clientY } });
+              }
+            }}
+          >
+            <MoreHorizontal size={16} strokeWidth={1.8} aria-hidden />
+          </button>
+        </Tooltip>
       </div>
 
       {menu?.kind === "tab" && (

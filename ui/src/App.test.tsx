@@ -531,7 +531,8 @@ describe("App", () => {
     const nav = screen.getByRole("navigation", { name: "Views" });
     for (const tab of within(nav).getAllByRole("button").filter(isPageRailButton)) {
       expect(tab.querySelector("svg.tab-icon")).not.toBeNull();
-      expect(tab).toHaveAttribute("title", tab.textContent);
+      expect(tab).not.toHaveAttribute("title");
+      expect(tab.querySelector(".rail-label")?.textContent).toBe(tab.textContent);
     }
   });
 
@@ -848,7 +849,11 @@ describe("App", () => {
     });
     render(<App />);
     const avatar = await screen.findByRole("button", { name: "Pat, Account settings" });
-    expect(avatar).toHaveAttribute("title", "Pat");
+    expect(avatar).not.toHaveAttribute("title");
+    await act(async () => {
+      avatar.focus();
+    });
+    expect(await screen.findByRole("tooltip")).toHaveTextContent("Pat");
     expect(avatar.querySelector("img")).toHaveAttribute("src", "data:image/png;base64,iVBORw0KGgo=");
     await userEvent.click(avatar);
     expect(await screen.findByText("Settings for a desktop at account")).toBeVisible();

@@ -7,6 +7,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Mic as MicIcon } from "lucide-react";
 import { transcribe } from "./api";
 import { PRODUCT_NAME } from "./brand";
+import { Tooltip } from "./features/floating/Tooltip";
 import { Orb } from "./Orb";
 import { downsample, encodeWav, toBase64 } from "./wav";
 
@@ -290,30 +291,31 @@ export function Mic({
   const label =
     state === "recording" ? "Listening… let go to stop" : state === "transcribing" ? "Turning speech into text" : "Hold to talk (Ctrl+G)";
   return (
-    <button
-      type="button"
-      className={state === "recording" ? "quiet mic recording" : "quiet mic"}
-      aria-label={label}
-      title={label}
-      aria-pressed={state === "recording"}
-      disabled={busy || state === "transcribing"}
-      onPointerDown={(e) => {
-        e.preventDefault();
-        // A finger that slides off the button while talking keeps the hold.
-        e.currentTarget.setPointerCapture?.(e.pointerId);
-        start();
-      }}
-      onPointerUp={() => void finish()}
-      onPointerCancel={() => void finish()}
-      onLostPointerCapture={() => void finish()}
-    >
-      {state === "transcribing" ? (
-        <Orb state="composing" />
-      ) : state === "recording" ? (
-        <Orb state="listening" />
-      ) : (
-        <MicIcon size={18} strokeWidth={1.8} aria-hidden />
-      )}
-    </button>
+    <Tooltip label={label} touchHold={false}>
+      <button
+        type="button"
+        className={state === "recording" ? "quiet mic recording" : "quiet mic"}
+        aria-label={label}
+        aria-pressed={state === "recording"}
+        disabled={busy || state === "transcribing"}
+        onPointerDown={(e) => {
+          e.preventDefault();
+          // A finger that slides off the button while talking keeps the hold.
+          e.currentTarget.setPointerCapture?.(e.pointerId);
+          start();
+        }}
+        onPointerUp={() => void finish()}
+        onPointerCancel={() => void finish()}
+        onLostPointerCapture={() => void finish()}
+      >
+        {state === "transcribing" ? (
+          <Orb state="composing" />
+        ) : state === "recording" ? (
+          <Orb state="listening" />
+        ) : (
+          <MicIcon size={18} strokeWidth={1.8} aria-hidden />
+        )}
+      </button>
+    </Tooltip>
   );
 }

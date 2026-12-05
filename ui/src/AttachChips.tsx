@@ -13,6 +13,7 @@ import {
   type Staged,
 } from "./api";
 import { PRODUCT_NAME } from "./brand";
+import { Tooltip } from "./features/floating/Tooltip";
 import { inShell } from "./transport";
 
 /** The cabin's limit (`nyx_core::attach::PENDING_ATTACH_MAX`). */
@@ -247,16 +248,18 @@ export function AttachChips({
 
 /** The composer's +. The web app takes pastes and drops only. */
 export function AttachButton({ onPick, busy, full }: { onPick: () => void; busy: boolean; full: boolean }) {
+  const label = full ? TOO_MANY : "Attach files";
   return (
-    <button
-      type="button"
-      className="quiet attach-plus"
-      aria-label="Attach files"
-      title={full ? TOO_MANY : "Attach files"}
-      disabled={busy || full}
-      onClick={onPick}
-    >
-      <Plus size={18} strokeWidth={1.8} aria-hidden />
-    </button>
+    <Tooltip label={label}>
+      <button
+        type="button"
+        className="quiet attach-plus"
+        aria-label={label}
+        disabled={busy || full}
+        onClick={onPick}
+      >
+        <Plus size={18} strokeWidth={1.8} aria-hidden />
+      </button>
+    </Tooltip>
   );
 }

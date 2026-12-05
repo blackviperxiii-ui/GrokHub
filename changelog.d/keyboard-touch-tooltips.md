@@ -1,0 +1,1 @@
+- UI: keyboard and touch tooltips on the rail and icon-only controls via `@floating-ui/react-dom`.
