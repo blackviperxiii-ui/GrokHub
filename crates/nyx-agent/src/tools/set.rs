@@ -14,10 +14,20 @@ pub const TOOL_SET_OUTSIDE: &str = "tool_set_outside";
 /// Named refusal when a normal Chat session attempts a coding/repo/shell tool.
 pub const CHAT_CODE_TOOL_REFUSED: &str = "chat_code_tool_refused";
 
+/// File tools every Chat surface offers and runs under the same gate,
+/// backups and Undo: Chat (`agent.rs`), voice, the desktop companion,
+/// remote, Hangout and routines.
+pub const CHAT_FILE_TOOLS: &[&str] = &[
+    "read_file",
+    "list_dir",
+    "grep",
+    "glob",
+    "write",
+    "search_replace",
+];
+
 /// Repo and review-flow tools reserved for Code sessions and explicit
-/// workspace jobs, never offered to or runnable from normal Chat. The file
-/// tools (`read_file`, `list_dir`, `grep`, `glob`, `write`, `search_replace`)
-/// run on every surface under the same gate, backups and Undo.
+/// workspace jobs, never offered to or runnable from normal Chat.
 pub const CODE_ONLY_TOOLS: &[&str] = &[
     "merge_subagent_work",
     "merge_work",
@@ -312,6 +322,42 @@ mod tests {
 
     fn names(tools: &[Value]) -> Vec<&str> {
         tools.iter().filter_map(|t| t["name"].as_str()).collect()
+    }
+
+    /// Slice 3.7: the shared Chat file gate and Code-only list are fixed
+    /// literal names, so a rename or drop fails this test before a surface
+    /// drifts.
+    #[test]
+    fn chat_file_and_code_only_tool_lists_are_the_literal_names() {
+        assert_eq!(
+            CHAT_FILE_TOOLS,
+            [
+                "read_file",
+                "list_dir",
+                "grep",
+                "glob",
+                "write",
+                "search_replace",
+            ]
+        );
+        assert_eq!(
+            CODE_ONLY_TOOLS,
+            [
+                "merge_subagent_work",
+                "merge_work",
+                "repo_map",
+                "lsp",
+                "ptc",
+                "run_tool_script",
+                "board_cards",
+            ]
+        );
+        for name in CHAT_FILE_TOOLS {
+            assert!(!is_code_only_tool(name), "{name}");
+        }
+        for name in CODE_ONLY_TOOLS {
+            assert!(is_code_only_tool(name), "{name}");
+        }
     }
 
     #[test]

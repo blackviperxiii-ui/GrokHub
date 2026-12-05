@@ -1,0 +1,1 @@
+- Tests: lock Chat file-tool surface parity — every Chat surface offers `read_file`, `list_dir`, `grep`, `glob`, `write` and `search_replace`, and keeps `merge_work`, `merge_subagent_work`, `board_cards`, `repo_map`, `lsp`, `ptc` and `run_tool_script` Code-only.

@@ -53,7 +53,7 @@ pub(crate) use schema_check::{schema_message, schema_miss};
 pub use set::{chat_code_tool_refusal, is_code_only_tool};
 pub use set::{
     schemas_for_job, tool_set_for_kind, tool_set_refusal, ToolSet, CHAT_CODE_TOOL_REFUSED,
-    CODE_ONLY_TOOLS, PC_TOOLS, TOOL_SET_OUTSIDE,
+    CHAT_FILE_TOOLS, CODE_ONLY_TOOLS, PC_TOOLS, TOOL_SET_OUTSIDE,
 };
 pub(crate) use web_fetch::{dial_host, parse_public_url};
 pub use web_fetch::{fetch_public_markdown, public_only_resolve};
