@@ -3471,6 +3471,12 @@ export interface LibraryQueueOffer {
   line: string;
   /** One line per lineup goal when present (best-lineup panel). */
   roles?: string[];
+  /** GPU / VRAM / pick reason for the best-lineup panel. */
+  reason?: string | null;
+  /** Free space on the install drive, next to Download everything. */
+  freeDisk?: string | null;
+  /** Why Download everything is disabled (won't fit on disk). */
+  blocked?: string | null;
 }
 
 export interface LibraryTab {

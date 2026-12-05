@@ -305,6 +305,8 @@ pub fn save(config_dir: &Path, config: &LocalAiConfig) -> Result<(), String> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GpuReader {
     NvidiaSmi,
+    /// Linux DRM or the Windows display-adapter registry.
+    Platform,
     Vulkan,
     None,
 }
@@ -327,18 +329,23 @@ impl Machine {
     /// The picker's view. Integrated GPUs share RAM and are left out; a disk
     /// that couldn't be read never hides a model.
     pub fn profile(&self) -> Profile {
+        let discrete: Vec<&Gpu> = self
+            .gpus
+            .iter()
+            .filter(|g| g.discrete() && g.vram_mb > 0)
+            .collect();
+        let main = discrete.iter().copied().max_by_key(|g| g.vram_mb);
+        let amd_windows = cfg!(windows)
+            && main.is_some_and(|g| g.vendor == lp::GpuVendor::Amd);
         Profile {
-            gpus_vram_mb: self
-                .gpus
-                .iter()
-                .filter(|g| !g.integrated && !g.unified && g.vram_mb > 0)
-                .map(|g| g.vram_mb)
-                .collect(),
+            gpus_vram_mb: discrete.iter().map(|g| g.vram_mb).copied().collect(),
             unified: self.unified,
             ram_mb: self.ram_mb.unwrap_or(0),
             free_disk_mb: self.free_disk_mb.unwrap_or(u64::MAX),
             simd: self.simd,
             llama_build: self.llama_build,
+            gpu_name: main.map(|g| g.name.clone()).unwrap_or_default(),
+            amd_windows,
         }
     }
 }
@@ -373,7 +380,7 @@ pub fn limits(m: &Machine, os: &str, env: &dyn Fn(&str) -> Option<String>) -> Ve
     match (m.reader, blind_card) {
         _ if m.unified => {}
         (GpuReader::None, _) => out.push(
-            "No GPU reader found (nvidia-smi or vulkaninfo), so models are sized for RAM.".into(),
+            "No GPU reader found (nvidia-smi, the OS display list, or vulkaninfo), so models are sized for RAM.".into(),
         ),
         (GpuReader::Vulkan, Some(g)) => out.push(format!(
             "Vulkan found {} but can't read its memory, so models are sized for RAM.",
@@ -769,26 +776,14 @@ fn run(cmd: &str, args: &[&str]) -> Option<String> {
 }
 
 pub(crate) fn read_gpus() -> (Vec<Gpu>, GpuReader) {
-    let nvidia = run(
-        "nvidia-smi",
-        &[
-            "--query-gpu=name,memory.total,memory.free,driver_version",
-            "--format=csv,noheader,nounits",
-        ],
-    )
-    .map(|s| lp::parse_nvidia_smi_all(&s))
-    .unwrap_or_default();
-    if !nvidia.is_empty() {
-        return (nvidia, GpuReader::NvidiaSmi);
-    }
-    let vulkan = run("vulkaninfo", &["--summary"])
-        .map(|s| lp::parse_vulkan_summary(&s))
-        .unwrap_or_default();
-    if vulkan.is_empty() {
-        (vulkan, GpuReader::None)
-    } else {
-        (vulkan, GpuReader::Vulkan)
-    }
+    let (gpus, source) = nyx_agent::device::read_gpus();
+    let reader = match source {
+        nyx_agent::device::GpuSource::NvidiaSmi => GpuReader::NvidiaSmi,
+        nyx_agent::device::GpuSource::Platform => GpuReader::Platform,
+        nyx_agent::device::GpuSource::Vulkan => GpuReader::Vulkan,
+        nyx_agent::device::GpuSource::None => GpuReader::None,
+    };
+    (gpus, reader)
 }
 
 #[cfg(target_os = "linux")]
@@ -842,8 +837,9 @@ pub(crate) fn existing(dir: &Path) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// Reads this machine: GPUs (nvidia-smi, else Vulkan), RAM, free disk under
-/// the models folder, SIMD and the pinned engine build. Runs commands.
+/// Reads this machine: GPUs (`nvidia-smi`, else DRM / Windows registry, else
+/// Vulkan), RAM, free disk under the models folder, SIMD and the pinned
+/// engine build. Runs commands.
 pub fn read_machine(config_dir: &Path) -> Machine {
     let unified = cfg!(all(target_os = "macos", target_arch = "aarch64"));
     let (gpus, reader) = if unified {

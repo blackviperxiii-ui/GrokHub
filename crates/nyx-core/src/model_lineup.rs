@@ -76,6 +76,8 @@ pub struct Lineup {
     /// What isn't on disk yet, most needed first, each draft model right
     /// after its chat model. Stops before the disk runs out.
     pub queue: Vec<&'static LocalModel>,
+    /// Why the Performance (or Everyday) pick fits this PC: GPU, VRAM, model.
+    pub reason: String,
 }
 
 impl Lineup {
@@ -162,7 +164,7 @@ pub fn recommend(rows: &[Row], p: &Profile, free_disk_mb: Option<u64>) -> Lineup
         .filter(|r| r.model.run_mb <= p.capacity())
         .max_by_key(|r| r.model.run_mb);
     let (mem, vram) = p.budget();
-    let video = (matches!(mem, Memory::Gpu | Memory::Unified) && vram >= 8_192)
+    let video_fit = (matches!(mem, Memory::Gpu | Memory::Unified) && vram >= 8_192)
         .then(|| {
             rows.iter()
                 .filter(|r| pickable(r, ModelKind::Image) && r.fit != Fit::No)
@@ -171,6 +173,16 @@ pub fn recommend(rows: &[Row], p: &Profile, free_disk_mb: Option<u64>) -> Lineup
                 .max_by_key(|r| r.model.run_mb)
         })
         .flatten();
+    // A model that fits still stays out of the queue when this OS/vendor
+    // can't run local video yet (AMD on Windows).
+    let (video, video_none) = match video_fit {
+        Some(_) if p.amd_windows => (
+            None,
+            "Fits, but AMD video on Windows isn't supported yet".into(),
+        ),
+        Some(r) => (Some(r), String::new()),
+        None => (None, "No video model fits this PC.".into()),
+    };
     let guard = rows
         .iter()
         .find(|r| pickable(r, ModelKind::ImageGuard) && r.fit != Fit::No);
@@ -228,13 +240,9 @@ pub fn recommend(rows: &[Row], p: &Profile, free_disk_mb: Option<u64>) -> Lineup
             guard.map(|g| vec![g.model]).unwrap_or_default(),
             "No picture model fits this PC.".into(),
         ),
-        slot(
-            Goal::Video,
-            video,
-            Vec::new(),
-            "No video model fits this PC.".into(),
-        ),
+        slot(Goal::Video, video, Vec::new(), video_none),
     ];
+    let reason = pick_reason(p, performance.or(everyday));
 
     // The queue: most needed first. Each pick with its extras, or none of them.
     let mut room = free_disk_mb.map(|f| f.saturating_sub(DISK_HEADROOM_MB));
@@ -281,7 +289,46 @@ pub fn recommend(rows: &[Row], p: &Profile, free_disk_mb: Option<u64>) -> Lineup
         standard += new_standard;
         queue.extend(want);
     }
-    Lineup { slots, queue }
+    Lineup {
+        slots,
+        queue,
+        reason,
+    }
+}
+
+/// One plain line: GPU + VRAM + the Performance (or Everyday) pick.
+fn pick_reason(p: &Profile, pick: Option<&Row>) -> String {
+    let Some(row) = pick else {
+        return String::new();
+    };
+    let vram: u64 = p.gpus_vram_mb.iter().copied().sum();
+    if p.unified {
+        return format!(
+            "Picked {} for Apple unified memory ({} usable).",
+            row.model.name,
+            ls::size_label(p.budget().1)
+        );
+    }
+    if !p.gpu_name.is_empty() && vram > 0 {
+        return format!(
+            "Picked {} for {} ({} VRAM).",
+            row.model.name,
+            p.gpu_name,
+            ls::size_label(vram)
+        );
+    }
+    if vram > 0 {
+        return format!(
+            "Picked {} for a GPU with {} VRAM.",
+            row.model.name,
+            ls::size_label(vram)
+        );
+    }
+    format!(
+        "Picked {} for {} of spare RAM.",
+        row.model.name,
+        ls::size_label(p.budget().1)
+    )
 }
 
 /// One goal in a few words: "Speed: Gemma 4 E2B", "Video: none yet".
@@ -295,15 +342,29 @@ pub fn slot_line(s: &Slot) -> String {
 }
 
 /// How many models the lineup still needs, and how big that fetch is.
+/// Names what will download when the queue is short enough to list.
 pub fn lineup_head(l: &Lineup) -> String {
     if l.queue.is_empty() {
-        "This PC has its best lineup.".to_string()
-    } else {
-        let mb: u64 = l.queue.iter().map(|m| ls::total_download_mb(m)).sum();
-        match l.queue.len() {
-            1 => format!("1 model, {}.", ls::size_label(mb)),
-            n => format!("{n} models, {} in all.", ls::size_label(mb)),
+        return "This PC has its best lineup.".to_string();
+    }
+    let mb: u64 = l.queue.iter().map(|m| ls::total_download_mb(m)).sum();
+    let names: Vec<&str> = l.queue.iter().map(|m| m.name).collect();
+    let listed = match names.as_slice() {
+        [one] => format!(" ({one})"),
+        [a, b] => format!(" ({a}, {b})"),
+        [a, b, ..] if names.len() <= 4 => {
+            let rest = names[2..].join(", ");
+            format!(" ({a}, {b}, {rest})")
         }
+        [a, b, ..] => format!(" ({a}, {b}, and {} more)", names.len() - 2),
+        [] => String::new(),
+    };
+    match l.queue.len() {
+        1 => format!("Downloads 1 model{listed}, {}.", ls::size_label(mb)),
+        n => format!(
+            "Downloads {n} models{listed}, {} in all.",
+            ls::size_label(mb)
+        ),
     }
 }
 

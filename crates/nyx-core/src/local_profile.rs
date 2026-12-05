@@ -58,7 +58,8 @@ pub struct Gpu {
 }
 
 impl Gpu {
-    fn discrete(&self) -> bool {
+    /// A dedicated card (not an iGPU and not Apple unified memory).
+    pub fn discrete(&self) -> bool {
         !self.integrated && !self.unified
     }
 }
@@ -315,6 +316,9 @@ impl LocalProfile {
     /// What the model picker reads.
     pub fn picker_profile(&self, llama_build: Option<u32>) -> local_picker::Profile {
         let plan = self.device_plan();
+        let main = self.main_gpu();
+        let amd_windows = self.os == "windows"
+            && main.is_some_and(|g| g.vendor == GpuVendor::Amd && g.discrete() && g.vram_mb > 0);
         local_picker::Profile {
             gpus_vram_mb: if plan.unified() {
                 Vec::new()
@@ -326,6 +330,8 @@ impl LocalProfile {
             free_disk_mb: self.free_disk_mb,
             simd: self.cpu.simd,
             llama_build,
+            gpu_name: main.map(|g| g.name.clone()).unwrap_or_default(),
+            amd_windows,
         }
     }
 }

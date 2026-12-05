@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use nyx_agent::route::local_sidecar;
 use nyx_core::local_picker::{BenchCache, Bucket, Profile};
-use nyx_core::local_setup::{self as ls, LocalModel, ModelKind, ModelTab};
+use nyx_core::local_setup::{self as ls, LocalModel, ModelKind, ModelTab, DISK_HEADROOM_MB};
 use nyx_core::local_skills::{skill, TaskKind};
 use nyx_core::model_download::{self as md, Control, Outcome, Progress, Step};
 use nyx_core::model_library::{self as lib, Fit, Row, RowError};
@@ -50,6 +50,15 @@ pub struct QueueOffer {
     /// One line per lineup goal when this offer is the best-lineup panel.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub roles: Vec<String>,
+    /// GPU / VRAM / pick reason for the best-lineup panel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Free space on the install drive, shown next to Download everything.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub free_disk: Option<String>,
+    /// Why Download everything is disabled (won't fit on disk).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -432,6 +441,49 @@ fn offer(q: Vec<&'static LocalModel>) -> Option<QueueOffer> {
         line: lib::queue_line(&q),
         ids: q.iter().map(|m| m.id.to_string()).collect(),
         roles: Vec::new(),
+        reason: None,
+        free_disk: None,
+        blocked: None,
+    })
+}
+
+fn everything_offer(
+    rows: &[Row],
+    free_mb: Option<u64>,
+) -> Option<QueueOffer> {
+    let q = lib::queue(rows, None, free_mb);
+    let want: Vec<_> = rows
+        .iter()
+        .filter(|r| !r.on_disk && r.fit != Fit::No)
+        .map(|r| r.model)
+        .collect();
+    if q.is_empty() && want.is_empty() {
+        return None;
+    }
+    let free_disk = free_mb.map(|mb| format!("{} free on the install drive", ls::size_label(mb)));
+    if q.is_empty() {
+        let need: u64 = want.iter().map(|m| ls::total_download_mb(m)).sum();
+        let free = free_mb.unwrap_or(0);
+        let short = need.saturating_sub(free.saturating_sub(DISK_HEADROOM_MB));
+        return Some(QueueOffer {
+            ids: Vec::new(),
+            line: lib::queue_line(&want),
+            roles: Vec::new(),
+            reason: None,
+            free_disk,
+            blocked: Some(format!(
+                "Needs {} more free disk for everything that fits.",
+                ls::size_label(short.max(1))
+            )),
+        });
+    }
+    Some(QueueOffer {
+        line: lib::queue_line(&q),
+        ids: q.iter().map(|m| m.id.to_string()).collect(),
+        roles: Vec::new(),
+        reason: None,
+        free_disk,
+        blocked: None,
     })
 }
 
@@ -506,8 +558,11 @@ fn build(
             line: lineup::lineup_line(&l),
             ids: l.queue.iter().map(|m| m.id.to_string()).collect(),
             roles: lineup::lineup_roles(&l),
+            reason: (!l.reason.is_empty()).then_some(l.reason.clone()),
+            free_disk: None,
+            blocked: None,
         }),
-        everything: offer(lib::queue(rows, None, free_mb)),
+        everything: everything_offer(rows, free_mb),
         status,
         retired: Vec::new(),
         notices: Vec::new(),
@@ -1208,6 +1263,8 @@ mod tests {
             free_disk_mb: 500_000,
             simd: CpuSimd::Avx2,
             llama_build: None,
+            gpu_name: String::new(),
+            amd_windows: false,
         }
     }
 

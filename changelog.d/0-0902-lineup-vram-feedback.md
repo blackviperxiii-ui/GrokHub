@@ -1,0 +1,1 @@
+- Local AI: Download lineup shows Cancel with live progress in place, corrected AMD/Windows VRAM so Performance and Video picks fit the card, and the next download action stays in the lineup card with free disk space.

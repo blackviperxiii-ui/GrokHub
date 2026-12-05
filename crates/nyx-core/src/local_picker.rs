@@ -84,11 +84,19 @@ pub struct Profile {
     pub simd: CpuSimd,
     /// The llama.cpp build number (`b11602` → 11602); `None` when unknown.
     pub llama_build: Option<u32>,
+    /// Best discrete GPU name for lineup reason lines; empty when none.
+    pub gpu_name: String,
+    /// AMD discrete GPU on Windows: local video isn't supported there yet.
+    pub amd_windows: bool,
 }
 
 impl Profile {
     /// The wizard's reading. Apple Silicon is unified; the engine is the pinned one.
     pub fn from_hardware(hw: &Hardware, simd: CpuSimd) -> Self {
+        let amd_windows = cfg!(windows)
+            && hw.vram_mb > 0
+            && crate::local_profile::GpuVendor::from_name(&hw.gpu)
+                == crate::local_profile::GpuVendor::Amd;
         Profile {
             gpus_vram_mb: if hw.vram_mb > 0 {
                 vec![hw.vram_mb]
@@ -101,6 +109,8 @@ impl Profile {
             simd,
             llama_build: crate::runtime_download::manifest_for_host()
                 .and_then(|m| build_number(&m.version)),
+            gpu_name: hw.gpu.trim().to_string(),
+            amd_windows,
         }
     }
 
@@ -819,6 +829,8 @@ mod optional_slow_tests {
             free_disk_mb: 500_000,
             simd: CpuSimd::Avx2,
             llama_build: Some(13_000),
+            gpu_name: String::new(),
+            amd_windows: false,
         };
         let bench = BenchEntry {
             decode_tok_s: 12.0,
@@ -845,6 +857,8 @@ mod optional_slow_tests {
             free_disk_mb: 500_000,
             simd: CpuSimd::Avx2,
             llama_build: Some(13_000),
+            gpu_name: String::new(),
+            amd_windows: false,
         };
         for m_bench in [None, Some(&bench)] {
             let (b_no_min, reason_no_min) = rate(&p_cpu_no_min, &opt, m_bench);

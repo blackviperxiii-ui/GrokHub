@@ -702,6 +702,39 @@ fn windows_power(ac: u8, battery_flag: u8, percent: u8, saver: u8) -> PowerInfo 
     }
 }
 
+/// Which GPU reader filled [`read_gpus`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GpuSource {
+    NvidiaSmi,
+    /// Linux DRM sysfs or the Windows display-adapter registry.
+    Platform,
+    Vulkan,
+    None,
+}
+
+/// GPUs in the same order as [`read_profile`]: `nvidia-smi`, then platform
+/// (DRM / Windows registry), then Vulkan. The first reader that finds a
+/// discrete card wins, so AMD Windows VRAM comes from the registry instead of
+/// a Vulkan summary that reports 0 MB.
+pub fn read_gpus() -> (Vec<Gpu>, GpuSource) {
+    let probes: [(&dyn GpuProbe, GpuSource); 3] = [
+        (&NvidiaSmi, GpuSource::NvidiaSmi),
+        (&Platform, GpuSource::Platform),
+        (&Vulkan, GpuSource::Vulkan),
+    ];
+    let mut first = (Vec::new(), GpuSource::None);
+    for (probe, source) in probes {
+        let found = probe.gpus();
+        if found.iter().any(|g| g.discrete()) {
+            return (found, source);
+        }
+        if first.0.is_empty() && !found.is_empty() {
+            first = (found, source);
+        }
+    }
+    first
+}
+
 /// Read this machine. Slow (it runs `nvidia-smi` and friends): call it off the UI thread.
 pub fn read_profile(home: &Path) -> lp::LocalProfile {
     let system = System {
