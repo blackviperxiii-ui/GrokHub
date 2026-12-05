@@ -104,6 +104,11 @@ describe("Marketplace", () => {
     await userEvent.keyboard("{ArrowRight}");
     expect(screen.getByRole("tab", { name: "Plugins" })).toHaveAttribute("aria-selected", "true");
     await screen.findByText(PLUGINS_EMPTY);
+    await userEvent.keyboard("{End}");
+    expect(screen.getByRole("tab", { name: "Connectors" })).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByRole("tab", { name: "Connectors" })).toHaveFocus();
+    await userEvent.keyboard("{Home}");
+    expect(screen.getByRole("tab", { name: "Plugins" })).toHaveAttribute("aria-selected", "true");
     await userEvent.click(screen.getByRole("button", { name: "Connectors" }));
     expect(screen.getByText("Connectors list")).toBeVisible();
 

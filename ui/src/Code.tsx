@@ -35,6 +35,7 @@ import {
   type CodeOverriddenBy,
   type CodeRepo,
 } from "./api";
+import { useRovingTabs } from "./features/roving-tabs/useRovingTabs";
 import {
   CODE_REVIEW_JSON_SCHEMA,
   CODE_REVIEW_PROMPT,
@@ -242,6 +243,12 @@ export function Code({
     setSideTab(tab);
     writeSideTab(tab);
   }, []);
+  const { onKeyDown: onSideTabsKeyDown } = useRovingTabs({
+    onMove: (index) => {
+      const next = CODE_SIDE_TABS[index];
+      if (next) selectSideTab(next.id);
+    },
+  });
 
   /** A new session, with `text` waiting in its box. It has its folder
    * before the agent window shows it. */
@@ -536,22 +543,7 @@ export function Code({
             className="code-side-tabs"
             role="tablist"
             aria-label="Code panels"
-            onKeyDown={(event) => {
-              const idx = CODE_SIDE_TABS.findIndex((t) => t.id === sideTab);
-              if (idx < 0) return;
-              let nextIdx = -1;
-              if (event.key === "ArrowRight") nextIdx = (idx + 1) % CODE_SIDE_TABS.length;
-              else if (event.key === "ArrowLeft") nextIdx = (idx - 1 + CODE_SIDE_TABS.length) % CODE_SIDE_TABS.length;
-              else if (event.key === "Home") nextIdx = 0;
-              else if (event.key === "End") nextIdx = CODE_SIDE_TABS.length - 1;
-              if (nextIdx < 0) return;
-              event.preventDefault();
-              const nextTab = CODE_SIDE_TABS[nextIdx];
-              selectSideTab(nextTab.id);
-              const target = document.getElementById(`code-side-tab-${nextTab.id}`);
-              target?.focus();
-              target?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
-            }}
+            onKeyDown={onSideTabsKeyDown}
           >
             {CODE_SIDE_TABS.map((tab) => (
               <button

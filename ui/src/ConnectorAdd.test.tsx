@@ -159,6 +159,24 @@ describe("ConnectorAdd", () => {
     expect(box).toHaveValue("");
   });
 
+  it("moves How to add tabs with Arrow / Home / End", async () => {
+    api.connectorCatalog.mockResolvedValue({ rows: [], note: null });
+    render(<ConnectorAdd onChanged={() => {}} onClose={() => {}} />);
+    const catalog = await screen.findByRole("tab", { name: "Catalog" });
+    const paste = screen.getByRole("tab", { name: "Paste config" });
+    const list = screen.getByRole("tablist", { name: "How to add" });
+    expect(within(list).queryByRole("button", { name: "Close" })).toBeNull();
+    catalog.focus();
+    await userEvent.keyboard("{ArrowRight}");
+    expect(paste).toHaveAttribute("aria-selected", "true");
+    expect(paste).toHaveFocus();
+    await userEvent.keyboard("{Home}");
+    expect(catalog).toHaveAttribute("aria-selected", "true");
+    expect(catalog).toHaveFocus();
+    await userEvent.keyboard("{End}");
+    expect(paste).toHaveAttribute("aria-selected", "true");
+  });
+
   it("dismisses the tool picker first and then closes the dialog on Escape", async () => {
     const onClose = vi.fn();
     api.connectorCatalog.mockResolvedValue({ rows: [entry({ id: "brave-search", name: "Brave Search" })], note: null });
