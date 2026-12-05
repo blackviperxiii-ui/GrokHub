@@ -276,8 +276,9 @@ Each step is its own PR into `beta`, green on Linux and Windows.
      of the room like the drafter (`autoconfig_beside`), the drafter's room
      check counts it (`local_spec::pair_need_mb`), and the swap planner
      sizes a model with it (`vision_mb`: pair plus projector). A vision plan
-     that doesn't fit (`vision_launch_with`, `PROJECTOR_NO_ROOM`) never
-     writes `LAST_REFUSAL`: the pair itself may fit. `warm_fits` refuses a
+     that doesn't fit (`vision_launch_with`, `PROJECTOR_NO_ROOM`) is refused
+     only when the model and projector alone don't fit; a drafter without
+     room is dropped and the model starts alone. `warm_fits` refuses a
      projector; the residency ledger (`chat_entry`, `projector_mem`) and
      the start timeout (`load_bytes`) count it.
    - Swap: `serve_request` marks a request whose newest person message

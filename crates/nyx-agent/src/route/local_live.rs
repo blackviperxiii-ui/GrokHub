@@ -188,7 +188,8 @@ pub fn lines(l: &LocalLive) -> Vec<String> {
                 "Draft model: {drafter} is held back until its speed test passes, because {why}; the test runs on its own when the computer is idle."
             ),
             Decision::NoRoom => format!(
-                "Draft model: {drafter} doesn't fit beside the model, so a smaller model runs."
+                "Draft model: {drafter} is off because {}.",
+                local_spec::DRAFT_NO_ROOM
             ),
             Decision::Off(why) => format!("Draft model: {drafter} is off because {why}."),
         });
@@ -743,8 +744,14 @@ mod tests {
         };
         assert_eq!(
             lines(&no_room)[3],
-            "Draft model: X doesn't fit beside the model, so a smaller model runs."
+            "Draft model: X is off because the draft model doesn't fit beside the model on this computer."
         );
+        // What a launch now records when the drafter doesn't fit: the same line.
+        let alone = LocalLive {
+            draft: Some(("X".into(), Decision::Off(local_spec::DRAFT_NO_ROOM), None)),
+            ..loaded()
+        };
+        assert_eq!(lines(&alone)[3], lines(&no_room)[3]);
     }
 
     #[test]

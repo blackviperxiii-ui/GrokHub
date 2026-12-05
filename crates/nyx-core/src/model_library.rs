@@ -176,6 +176,10 @@ pub fn queue(
         .count();
     let mut out: Vec<&'static LocalModel> = Vec::new();
     let mut take = |m: &'static LocalModel, out: &mut Vec<&'static LocalModel>| -> bool {
+        // A draft model several chat models share is fetched once.
+        if out.iter().any(|q| q.id == m.id) {
+            return true;
+        }
         let need = ls::total_download_mb(m);
         if let Some(left) = room.as_mut() {
             if *left < need {
@@ -405,6 +409,13 @@ mod tests {
         let mid = ids.iter().position(|i| *i == MID).unwrap();
         assert_eq!(ids[mid + 1], MID_DRAFT, "{ids:?}");
         assert_eq!(ids.iter().filter(|i| **i == MID_DRAFT).count(), 1);
+        // The 0.8B drafter three Qwen3.5-vocabulary models share comes once.
+        let shared = "qwen3.5-0.8b-heretic-drafter-q4_k_m";
+        assert_eq!(ids.iter().filter(|i| **i == shared).count(), 1, "{ids:?}");
+        let mut unique = ids.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), ids.len(), "{ids:?}");
         // A projector comes after its chat model, never without it.
         for (at, id) in ids.iter().enumerate() {
             let m = ls::model_by_id(id).unwrap();

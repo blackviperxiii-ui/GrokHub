@@ -719,6 +719,7 @@ pub fn start_drafter(
         .ok_or_else(|| {
             "That draft model is already installed, or this model has no draft pair.".to_string()
         })?;
+    crate::model_library::set_declined(&config_dir, d, false);
     let Some(busy) = Busy::claim(&DRAFTER_BUSY) else {
         return Ok(draft_offer(&config_dir, &target_id));
     };
