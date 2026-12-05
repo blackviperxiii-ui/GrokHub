@@ -52,7 +52,7 @@ function useDeskArtUrl(path: string | undefined): string | null {
 const DRAG_AFTER_PX = 4;
 
 /** Her float (px) and breath (share of her height, and of her width) in
- * styles.css `nyx-desk-bob` and `nyx-desk-breath`. */
+ * nyx-desk.css `nyx-desk-bob` and `nyx-desk-breath`. */
 const FLOAT_PX = 3;
 const BREATH_LIFT = 0.012;
 const BREATH_SWELL = 0.006;

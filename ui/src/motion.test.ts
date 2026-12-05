@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import css from "./styles.css?raw";
+import deskCss from "./nyx-desk.css?raw";
 
 /**
  * The glam motion (pulsing dot, tab underline, card entrance, XP and streak
@@ -128,7 +129,7 @@ function rules(source: string): { media: string | null; selector: string; body: 
 }
 
 describe("the desktop companion's motion and reduce motion", () => {
-  const all = rules(css);
+  const all = rules(deskCss);
   const DESK = ["nyx-desk-bob", "nyx-desk-breath", "nyx-desk-think", "nyx-desk-spin"];
   const stopped = (selector: string, media: string | null, root: boolean) =>
     all.some(
@@ -142,8 +143,8 @@ describe("the desktop companion's motion and reduce motion", () => {
     const figure = all.find((r) => r.selector === ".nyx-desk-figure" && r.media === null && /animation:/.test(r.body));
     expect(figure?.body).toMatch(/transform-origin:\s*50% 100%/);
     expect(figure?.body).toMatch(/nyx-desk-bob 5s ease-in-out infinite,\s*nyx-desk-breath 4s ease-in-out infinite/);
-    expect(css).toMatch(/@keyframes nyx-desk-breath \{\s*0%,\s*100% \{\s*scale: 1;\s*\}\s*50% \{\s*scale: 1\.006 1\.012;\s*\}\s*\}/);
-    expect(css).toMatch(/@keyframes nyx-desk-bob \{\s*0%,\s*100% \{\s*translate: 0 0;\s*\}\s*50% \{\s*translate: 0 -3px;\s*\}\s*\}/);
+    expect(deskCss).toMatch(/@keyframes nyx-desk-breath \{\s*0%,\s*100% \{\s*scale: 1;\s*\}\s*50% \{\s*scale: 1\.006 1\.012;\s*\}\s*\}/);
+    expect(deskCss).toMatch(/@keyframes nyx-desk-bob \{\s*0%,\s*100% \{\s*translate: 0 0;\s*\}\s*50% \{\s*translate: 0 -3px;\s*\}\s*\}/);
   });
 
   it("hops her up by --nyx-hop, and not under either reduce-motion setting", () => {
@@ -161,12 +162,12 @@ describe("the desktop companion's motion and reduce motion", () => {
     expect(pedestal("listening")).toMatch(/filter:\s*brightness\(1\.35\)/);
     expect(pedestal("speaking")).toMatch(/filter:\s*brightness\(1\.2\)/);
     expect(pedestal("thinking")).toMatch(/animation:\s*nyx-desk-think 0\.286s ease-in-out infinite alternate/);
-    expect(css).toMatch(/@keyframes nyx-desk-think \{\s*from \{\s*filter: brightness\(1\);\s*\}\s*to \{\s*filter: brightness\(1\.18\);\s*\}\s*\}/);
+    expect(deskCss).toMatch(/@keyframes nyx-desk-think \{\s*from \{\s*filter: brightness\(1\);\s*\}\s*to \{\s*filter: brightness\(1\.18\);\s*\}\s*\}/);
   });
 
   it("stops every desk animation under both reduce-motion settings", () => {
     // One name at a time: a rule can run two of them.
-    const uses = DESK.flatMap((name) => animationUses(css, [name]));
+    const uses = DESK.flatMap((name) => animationUses(deskCss, [name]));
     expect([...new Set(uses.map((u) => u.name))].sort()).toEqual([...DESK].sort());
     for (const use of uses) {
       for (const sel of use.selectors) {
