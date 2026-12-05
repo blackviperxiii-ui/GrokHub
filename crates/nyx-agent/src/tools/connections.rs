@@ -246,6 +246,357 @@ pub(crate) fn catalog_needs_key(args: &Value) -> bool {
     resolve_catalog(args).is_some_and(|e| e.auth == CatalogAuth::Key)
 }
 
+const README_EXCERPT_CHARS: usize = 1200;
+
+/// Search the bundled catalog and the official MCP registry, then draft a
+/// `connection_add` config. Never writes `mcp.json` or credentials.
+pub(crate) fn find(args: &Value) -> ToolOutput {
+    match find_inner(args, LiveRegistry, true) {
+        Ok(text) => ToolOutput::ok(nyx_core::redact_secrets(&text)),
+        Err(err) => ToolOutput::err(nyx_core::redact_secrets(&err)),
+    }
+}
+
+trait RegistrySource {
+    fn search(&self, query: &str) -> Result<String, String>;
+    fn latest(&self, registry_id: &str) -> Result<String, String>;
+}
+
+struct LiveRegistry;
+
+impl RegistrySource for LiveRegistry {
+    fn search(&self, query: &str) -> Result<String, String> {
+        nyx_core::mcp_catalog::fetch_registry_search(query)
+    }
+
+    fn latest(&self, registry_id: &str) -> Result<String, String> {
+        nyx_core::mcp_catalog::fetch_registry_latest(registry_id)
+    }
+}
+
+#[cfg(test)]
+struct FixtureRegistry {
+    search_body: &'static str,
+    latest_body: &'static str,
+}
+
+#[cfg(test)]
+impl RegistrySource for FixtureRegistry {
+    fn search(&self, _query: &str) -> Result<String, String> {
+        Ok(self.search_body.to_string())
+    }
+
+    fn latest(&self, _registry_id: &str) -> Result<String, String> {
+        Ok(self.latest_body.to_string())
+    }
+}
+
+fn find_inner(
+    args: &Value,
+    registry: impl RegistrySource,
+    fetch_readme: bool,
+) -> Result<String, String> {
+    let query = text(args, "query");
+    if query.is_empty() {
+        return Err("query is required".into());
+    }
+    let category = text(args, "category");
+    let category = if category.is_empty() {
+        None
+    } else {
+        Some(category.as_str())
+    };
+    let want_readme = args
+        .get("fetch_readme")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true)
+        && fetch_readme;
+    let include_web = args
+        .get("include_web")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    let catalog = nyx_core::mcp_catalog::bundled();
+    let bundled = catalog.search(&query, category);
+    let mut sections: Vec<String> = Vec::new();
+
+    if bundled.is_empty() {
+        sections.push("## Bundled catalog\n(no match)".into());
+    } else {
+        let mut lines = vec!["## Bundled catalog".to_string()];
+        for e in &bundled {
+            lines.push(format!(
+                "- {} ({}) — call connection_add with catalog_id={} (leave url and command out)\n  auth={} transport={} source={}",
+                e.id,
+                e.name,
+                e.id,
+                format!("{:?}", e.auth).to_ascii_lowercase(),
+                e.transport,
+                e.source
+            ));
+        }
+        sections.push(lines.join("\n"));
+    }
+
+    let mut registry_lines = vec!["## Registry".to_string()];
+    let mut top_draft: Option<nyx_core::mcp_catalog::RegistryDraft> = None;
+    if query.chars().count() < nyx_core::mcp_catalog::REGISTRY_SEARCH_MIN {
+        registry_lines.push(format!(
+            "(skipped: registry search needs at least {} characters)",
+            nyx_core::mcp_catalog::REGISTRY_SEARCH_MIN
+        ));
+    } else {
+        match registry.search(&query) {
+            Ok(body) => {
+                let hits = nyx_core::mcp_catalog::parse_registry_search(&body)?;
+                if hits.is_empty() {
+                    registry_lines.push("(no match)".into());
+                } else {
+                    let bundled_ids: std::collections::HashSet<&str> = catalog
+                        .entries
+                        .iter()
+                        .map(|e| e.registry_id.as_str())
+                        .filter(|id| !id.is_empty())
+                        .collect();
+                    for (i, hit) in hits.iter().enumerate() {
+                        let in_catalog = bundled_ids.contains(hit.registry_id.as_str())
+                            || catalog.entries.iter().any(|e| {
+                                e.id.eq_ignore_ascii_case(&nyx_core::mcp_catalog::draft_catalog_id(
+                                    &hit.registry_id,
+                                )) || e.name.eq_ignore_ascii_case(&hit.name)
+                            });
+                        let mut draft = hit.draft.clone();
+                        if draft.is_none() {
+                            if let Ok(latest) = registry.latest(&hit.registry_id) {
+                                draft = nyx_core::mcp_catalog::parse_registry_latest(&latest)?;
+                            }
+                        }
+                        if in_catalog {
+                            let catalog_id = catalog
+                                .entries
+                                .iter()
+                                .find(|e| e.registry_id == hit.registry_id)
+                                .map(|e| e.id.as_str())
+                                .unwrap_or_else(|| {
+                                    // Prefer a name match when registry_id is empty on the row.
+                                    catalog
+                                        .entries
+                                        .iter()
+                                        .find(|e| e.name.eq_ignore_ascii_case(&hit.name))
+                                        .map(|e| e.id.as_str())
+                                        .unwrap_or("")
+                                });
+                            if !catalog_id.is_empty() {
+                                registry_lines.push(format!(
+                                    "- {} ({}) — already bundled as catalog_id={}",
+                                    hit.registry_id, hit.name, catalog_id
+                                ));
+                            } else {
+                                registry_lines.push(format!(
+                                    "- {} ({}) — already in the bundled catalog",
+                                    hit.registry_id, hit.name
+                                ));
+                            }
+                        } else if let Some(d) = draft.as_ref() {
+                            registry_lines.push(format_registry_draft(d));
+                            if i == 0 {
+                                top_draft = Some(d.clone());
+                            }
+                        } else {
+                            registry_lines.push(format!(
+                                "- {} ({}) — no install recipe in the registry (packages/remotes missing)",
+                                hit.registry_id, hit.name
+                            ));
+                        }
+                    }
+                }
+            }
+            Err(err) => registry_lines.push(format!("(registry unavailable: {err})")),
+        }
+    }
+    sections.push(registry_lines.join("\n"));
+
+    if let Some(draft) = top_draft.as_ref() {
+        sections.push(format_catalog_pr_draft(draft));
+        if want_readme && draft.source.starts_with("https://github.com/") {
+            match readme_excerpt(&draft.source) {
+                Ok(excerpt) if !excerpt.is_empty() => {
+                    sections.push(format!("## README excerpt\n{excerpt}"));
+                }
+                Ok(_) => {}
+                Err(err) => sections.push(format!("## README excerpt\n(unavailable: {err})")),
+            }
+        }
+    }
+
+    if include_web && bundled.is_empty() && top_draft.is_none() {
+        let q = format!("{query} MCP server model context protocol");
+        let web = crate::tools::web_search::run_with_ports(&json!({ "query": q }), &|| false);
+        if web.failed {
+            sections.push(format!("## Web\n(unavailable: {})", web.text));
+        } else {
+            sections.push(format!("## Web\n{}", web.text));
+        }
+    }
+
+    sections.push(
+        "## Next step\nCall connection_add with catalog_id=… when bundled, or with the draft name/url/command above. Never paste tokens; set needs_token and let the user type the secret on the card. Shipping a new Marketplace row means a PR that edits crates/nyx-core/data/mcp_catalog.json — this tool does not write the catalog."
+            .into(),
+    );
+    Ok(sections.join("\n\n"))
+}
+
+fn format_registry_draft(d: &nyx_core::mcp_catalog::RegistryDraft) -> String {
+    use nyx_core::mcp_catalog::DraftKind;
+    let conn = nyx_core::mcp_catalog::draft_connection_name(&d.registry_id);
+    let mut add = Map::new();
+    add.insert("name".into(), json!(conn));
+    add.insert(
+        "reason".into(),
+        json!(format!("connect {} from MCP registry", d.name)),
+    );
+    match &d.kind {
+        DraftKind::Http { url } => {
+            add.insert("url".into(), json!(url));
+        }
+        DraftKind::Stdio { command, args } => {
+            add.insert("command".into(), json!(command));
+            if !args.is_empty() {
+                add.insert("args".into(), json!(args));
+            }
+        }
+    }
+    if d.needs_token {
+        add.insert("needs_token".into(), json!(true));
+    }
+    let token_note = if d.needs_token {
+        if d.key_env.is_empty() {
+            "needs_token=true (user types the secret on the card)"
+        } else {
+            // key_env is named so a later catalog PR can set it; connection_add still uses needs_token.
+            "needs_token=true"
+        }
+    } else {
+        "needs_token=false"
+    };
+    format!(
+        "- {} ({})\n  draft connection_add:\n  {}\n  {}\n  source: {}",
+        d.registry_id,
+        d.name,
+        Value::Object(add),
+        token_note,
+        if d.source.is_empty() {
+            "(none)"
+        } else {
+            d.source.as_str()
+        }
+    )
+}
+
+fn format_catalog_pr_draft(d: &nyx_core::mcp_catalog::RegistryDraft) -> String {
+    use nyx_core::mcp_catalog::DraftKind;
+    let id = nyx_core::mcp_catalog::draft_catalog_id(&d.registry_id);
+    let id = if id.is_empty() {
+        "mcp".to_string()
+    } else {
+        id
+    };
+    let logo: String = id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(2)
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    let logo = if logo.is_empty() {
+        "MC".to_string()
+    } else {
+        logo
+    };
+    let source = if d.source.starts_with("https://") {
+        d.source.clone()
+    } else {
+        format!("https://{}", nyx_core::ssrf::MCP_REGISTRY_HOST)
+    };
+    let (auth, key_env, key_hint) = match (&d.kind, d.needs_token, d.key_env.is_empty()) {
+        (DraftKind::Stdio { .. }, true, false) => (
+            "key",
+            Some(d.key_env.as_str()),
+            Some("Get a key from the server's README."),
+        ),
+        (DraftKind::Stdio { .. }, true, true) => ("own", None, None),
+        (DraftKind::Http { .. }, true, _) => ("oauth", None, None),
+        (_, false, _) => ("none", None, None),
+    };
+    let mut entry = json!({
+        "id": id,
+        "name": d.name,
+        "publisher": d.registry_id.split('/').next().unwrap_or("community"),
+        "category": "Developer",
+        "description": if d.description.is_empty() { d.name.clone() } else { d.description.clone() },
+        "logo": logo,
+        "auth": auth,
+        "registry_id": d.registry_id,
+        "source": source,
+        "capabilities": ["See the server README"],
+        "permissions": "Reaches whatever this MCP server is configured to reach. Review its README before connecting."
+    });
+    match &d.kind {
+        DraftKind::Http { url } => {
+            entry["transport"] = json!("http");
+            entry["url"] = json!(url);
+        }
+        DraftKind::Stdio { command, args } => {
+            entry["transport"] = json!("stdio");
+            let mut cmd = vec![command.clone()];
+            cmd.extend(args.iter().cloned());
+            entry["command"] = json!(cmd);
+            if let Some(env) = key_env {
+                entry["key_env"] = json!(env);
+            }
+            if let Some(hint) = key_hint {
+                entry["key_hint"] = json!(hint);
+            }
+        }
+    }
+    format!(
+        "## Catalog PR draft\n```json\n{}\n```\nShip by editing crates/nyx-core/data/mcp_catalog.json in a PR. Not installed.",
+        serde_json::to_string_pretty(&entry).unwrap_or_else(|_| entry.to_string())
+    )
+}
+
+fn readme_excerpt(source: &str) -> Result<String, String> {
+    let url = github_readme_raw(source).ok_or_else(|| "no README URL".to_string())?;
+    let text = crate::tools::fetch_public_markdown(&url)?;
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= README_EXCERPT_CHARS {
+        return Ok(trimmed.to_string());
+    }
+    let mut out = String::new();
+    for (i, c) in trimmed.chars().enumerate() {
+        if i >= README_EXCERPT_CHARS {
+            break;
+        }
+        out.push(c);
+    }
+    out.push('…');
+    Ok(out)
+}
+
+fn github_readme_raw(source: &str) -> Option<String> {
+    let rest = source
+        .strip_prefix("https://github.com/")?
+        .trim_end_matches('/');
+    let mut parts = rest.split('/');
+    let owner = parts.next().filter(|s| !s.is_empty())?;
+    let repo = parts.next().filter(|s| !s.is_empty())?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(format!(
+        "https://raw.githubusercontent.com/{owner}/{repo}/HEAD/README.md"
+    ))
+}
+
 fn drop_catalog_setup(name: &str, reason: &str) {
     let config = crate::perm::config_dir();
     let _ = record(name, reason, None);
@@ -1302,6 +1653,110 @@ mod tests {
         assert!(catalog_needs_key(&json!({"catalog_id": "brave-search"})));
         assert!(!catalog_needs_key(&json!({"catalog_id": "notion"})));
         assert!(!catalog_needs_key(&json!({"name": "notes"})));
+    }
+
+    #[test]
+    fn connection_find_prefers_bundled_catalog_id() {
+        let out = find_inner(
+            &json!({"query": "notion", "fetch_readme": false}),
+            FixtureRegistry {
+                search_body: r#"{"servers":[]}"#,
+                latest_body: "{}",
+            },
+            false,
+        )
+        .expect("find");
+        assert!(
+            out.contains("catalog_id=notion") && out.contains("## Bundled catalog"),
+            "{out}"
+        );
+        assert!(
+            out.contains("Call connection_add with catalog_id=")
+                && out.contains("Never paste tokens"),
+            "{out}"
+        );
+        assert!(!out.contains("## Catalog PR draft"), "{out}");
+    }
+
+    #[test]
+    fn connection_find_drafts_registry_stdio_and_http() {
+        let search = include_str!(
+            "../../../nyx-core/tests/fixtures/mcp_registry_search_weather.json"
+        );
+        let out = find_inner(
+            &json!({
+                "query": "weather",
+                "fetch_readme": false,
+                "include_web": false
+            }),
+            FixtureRegistry {
+                search_body: search,
+                latest_body: "{}",
+            },
+            false,
+        )
+        .expect("find");
+        assert!(
+            out.contains("io.github.example/weather-mcp")
+                && out.contains("@example/weather-mcp@latest")
+                && out.contains("\"needs_token\":true")
+                && out.contains("https://mcp.weather.example.com/mcp"),
+            "{out}"
+        );
+        assert!(
+            out.contains("## Catalog PR draft")
+                && out.contains("\"id\": \"weather\"")
+                && out.contains("crates/nyx-core/data/mcp_catalog.json"),
+            "{out}"
+        );
+        assert!(!out.contains("FAKE_TOKEN"), "{out}");
+    }
+
+    #[test]
+    fn connection_find_skips_short_registry_query() {
+        let out = find_inner(
+            &json!({"query": "ab", "fetch_readme": false}),
+            FixtureRegistry {
+                search_body: r#"{"servers":[{"server":{"name":"should/not-run"}}]}"#,
+                latest_body: "{}",
+            },
+            false,
+        )
+        .expect("find");
+        assert!(
+            out.contains("registry search needs at least 3 characters"),
+            "{out}"
+        );
+        assert!(!out.contains("should/not-run"), "{out}");
+    }
+
+    #[test]
+    fn connection_find_requires_query() {
+        let err = find_inner(
+            &json!({}),
+            FixtureRegistry {
+                search_body: "{}",
+                latest_body: "{}",
+            },
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err, "query is required");
+    }
+
+    #[test]
+    fn github_readme_raw_only_accepts_owner_repo() {
+        assert_eq!(
+            github_readme_raw("https://github.com/example/weather-mcp"),
+            Some(
+                "https://raw.githubusercontent.com/example/weather-mcp/HEAD/README.md".into()
+            )
+        );
+        assert_eq!(
+            github_readme_raw("https://github.com/example/weather-mcp/tree/main"),
+            None
+        );
+        assert_eq!(github_readme_raw("https://gitlab.com/example/weather-mcp"), None);
     }
 
     #[test]

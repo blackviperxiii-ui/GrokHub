@@ -236,6 +236,7 @@ fn is_mcp_name(name: &str) -> bool {
         || name == super::registry::LOAD_TOOL_SCHEMA
         || name == "connection_list"
         || name == "connection_reload"
+        || name == "connection_find"
         || name.contains("__")
 }
 
@@ -288,6 +289,7 @@ const BACKGROUND_TOOLS: &[&str] = &[
     "skill_list",
     "connection_list",
     "connection_reload",
+    "connection_find",
     "automation_list",
     "know_me_tags",
 ];
