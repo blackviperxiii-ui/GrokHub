@@ -1097,6 +1097,7 @@ export function initScript(theme = "ops-dark") {
         case "remove_retired_model":
           return fix.modelLibrary;
         case "pause_model_downloads":
+        case "cancel_model_downloads":
           return null;
         case "get_personality":
           return { id: "default", name: "Default", note: "" };

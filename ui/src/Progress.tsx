@@ -164,6 +164,29 @@ export function TodoProgress({
   );
 }
 
+/** Model or engine download: byte line, whole percent, and a progress bar. */
+export function DownloadProgress({
+  line,
+  pct,
+  label,
+  className = "",
+}: {
+  line: string;
+  pct: number;
+  label: string;
+  className?: string;
+}) {
+  const now = Math.max(0, Math.min(100, Math.floor(pct)));
+  return (
+    <div className={`download-progress${className ? ` ${className}` : ""}`}>
+      <p className="note download-progress-line">
+        {line} ({now}%)
+      </p>
+      <GlowBar frac={now / 100} label={label} tone="progress" className="download-progress-bar" />
+    </div>
+  );
+}
+
 /** Vertical status tracker for Command Center / helper work. */
 export function StatusTracker({
   current,

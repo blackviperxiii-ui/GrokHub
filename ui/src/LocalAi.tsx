@@ -27,10 +27,17 @@ import {
   type LocalManual,
 } from "./api";
 import { ModelLibrary, type LibraryFocus } from "./ModelLibrary";
+import { DownloadProgress, pctOf } from "./Progress";
 import { Toggle } from "./Toggle";
 import { VoiceRouteSettings } from "./VoiceRouteSettings";
 import { WakeWordSettings } from "./WakeWordSettings";
 import { PRODUCT_NAME } from "./brand";
+
+/** Whole percent for a download progress payload, or 0 while total is unknown. */
+function downloadPct(done: number, total: number | null): number {
+  if (!total || total <= 0) return 0;
+  return pctOf(done / total);
+}
 
 /** Shown once per file before a model file from outside the catalog is added. */
 export const MODEL_NOTICE =
@@ -395,7 +402,14 @@ export function LocalAi({ focus }: { focus?: LibraryFocus } = {}) {
     <div className="local-draft-offer" aria-label="Draft model offer">
       <h3>Draft model</h3>
       {draftOffer && <p className="note">{draftOffer.line}</p>}
-      {draftProgress && <p className="note local-draft-progress">{draftProgress.line}</p>}
+      {draftProgress && (
+        <DownloadProgress
+          line={draftProgress.line}
+          pct={downloadPct(draftProgress.done, draftProgress.total)}
+          label="Draft model download progress"
+          className="local-draft-progress"
+        />
+      )}
       <button
         type="button"
         className="quiet install-draft"
@@ -503,7 +517,14 @@ export function LocalAi({ focus }: { focus?: LibraryFocus } = {}) {
       <div className="local-engine" aria-label="Local engine">
         <h3>Local engine</h3>
         <p className="note">{engine.hint || "Checking the local engine…"}</p>
-        {engine.progress && <p className="note local-engine-progress">{engine.progress.line}</p>}
+        {engine.progress && (
+          <DownloadProgress
+            line={engine.progress.line}
+            pct={downloadPct(engine.progress.done, engine.progress.total)}
+            label="Local engine download progress"
+            className="local-engine-progress"
+          />
+        )}
         {engine.error && (
           <p className="note error local-engine-error" role="status">
             {engine.error}

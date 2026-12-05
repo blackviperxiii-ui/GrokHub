@@ -1,11 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import {
+  cancelModelDownloads,
   downloadHfGguf,
   downloadModels,
   getModelLibrary,
   listHfGgufFiles,
   onModelLibraryEvent,
-  pauseModelDownloads,
   removeLibraryModel,
   removeRetiredModel,
   searchHfGguf,
@@ -16,6 +16,7 @@ import {
   type LibraryView,
   type LocalBucket,
 } from "./api";
+import { DownloadProgress } from "./Progress";
 
 function bucketLabel(bucket: LocalBucket): string {
   switch (bucket) {
@@ -211,7 +212,16 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
           </button>
         );
       case "downloading":
-        return status.job && <p className="note local-draft-progress">{status.job.line}</p>;
+        return (
+          status.job && (
+            <DownloadProgress
+              line={status.job.line}
+              pct={status.job.pct}
+              label={`${row.name} download progress`}
+              className="local-draft-progress"
+            />
+          )
+        );
       case "queued":
         return <p className="note">Queued.</p>;
       case "inUse":
@@ -464,8 +474,8 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
           <p className="note">
             {status.queued > 0 ? `${status.queued} more after this one.` : "Last one in the queue."}
           </p>
-          <button type="button" className="quiet" onClick={() => void pauseModelDownloads()}>
-            Pause downloads
+          <button type="button" className="quiet" onClick={() => void cancelModelDownloads()}>
+            Cancel downloads
           </button>
         </div>
       ) : (

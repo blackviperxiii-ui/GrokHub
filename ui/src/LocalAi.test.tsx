@@ -781,8 +781,10 @@ describe("LocalAi", () => {
     await userEvent.click(screen.getByRole("button", { name: "Get engine b11602 (32 MB)" }));
     expect(api.startLocalEngineDownload).toHaveBeenCalledTimes(1);
     expect(screen.getByRole("button", { name: "Cancel" })).toHaveClass("get-engine");
-    expect(screen.getByText("Downloading engine b11602: 0 of 32 MB")).toHaveClass(
-      "local-engine-progress",
+    expect(screen.getByText("Downloading engine b11602: 0 of 32 MB (0%)")).toBeInTheDocument();
+    expect(screen.getByRole("progressbar", { name: "Local engine download progress" })).toHaveAttribute(
+      "aria-valuenow",
+      "0",
     );
     expect(screen.queryByRole("button", { name: "Get engine b11602 (32 MB)" })).toBeNull();
 
@@ -863,8 +865,10 @@ describe("LocalAi", () => {
     render(<LocalAi />);
     const offer = await screen.findByLabelText("Draft model offer");
     expect(offer.closest("details")).toBeNull();
-    expect(within(offer).getByText("Downloading Gemma 4 E2B: 1.2 of 3.2 GB")).toHaveClass(
-      "local-draft-progress",
+    expect(within(offer).getByText("Downloading Gemma 4 E2B: 1.2 of 3.2 GB (38%)")).toBeInTheDocument();
+    expect(within(offer).getByRole("progressbar", { name: "Draft model download progress" })).toHaveAttribute(
+      "aria-valuenow",
+      "38",
     );
     await userEvent.click(within(offer).getByRole("button", { name: "Cancel draft download" }));
     expect(api.cancelLocalDrafterDownload).toHaveBeenCalledTimes(1);
@@ -872,6 +876,56 @@ describe("LocalAi", () => {
       "role",
       "status",
     );
+  });
+
+  it("shows draft size before start and 4.2 GB at 50% with Cancel cleanup", async () => {
+    const offer = {
+      ...GEMMA_OFFER,
+      sizeLabel: "4.2 GB",
+      button: "Install and run draft model (4.2 GB)",
+    };
+    const half = {
+      id: offer.id,
+      done: 2_250_799_767,
+      total: 4_501_599_534,
+      verifying: false,
+      line: "Downloading Gemma 4 E2B: 2.1 of 4.2 GB",
+    };
+    api.getLocalAi.mockResolvedValue({
+      ...PROFILES["16 GB GPU"],
+      draftOffers: [offer],
+      draftOffer: offer,
+      draftProgress: null,
+    });
+    render(<LocalAi />);
+    await openAdvanced();
+    expect(
+      await screen.findByRole("button", { name: "Install and run draft model (4.2 GB)" }),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("dialog")).toBeNull();
+
+    api.getLocalAi.mockResolvedValue({
+      ...PROFILES["16 GB GPU"],
+      draftOffers: [offer],
+      draftOffer: offer,
+      draftProgress: half,
+    });
+    api.startLocalDrafterDownload.mockResolvedValue(offer);
+    await userEvent.click(screen.getByRole("button", { name: "Install and run draft model (4.2 GB)" }));
+    drafterEvent({
+      state: "downloading",
+      progress: half,
+      error: null,
+      message: null,
+    });
+    expect(await screen.findByText("Downloading Gemma 4 E2B: 2.1 of 4.2 GB (50%)")).toBeInTheDocument();
+    expect(screen.getByRole("progressbar", { name: "Draft model download progress" })).toHaveAttribute(
+      "aria-valuenow",
+      "50",
+    );
+    api.cancelLocalDrafterDownload.mockResolvedValue(undefined);
+    await userEvent.click(screen.getByRole("button", { name: "Cancel draft download" }));
+    expect(api.cancelLocalDrafterDownload).toHaveBeenCalledTimes(1);
   });
 
   it("a paused draft download offers Resume until the panel re-reads", async () => {
