@@ -1631,7 +1631,6 @@ span.profile-avatar {
 }
 
 .chat-tabs {
-  border-bottom: 1px solid var(--red-dim);
   padding: 0 0 8px;
 }
 
@@ -1748,6 +1747,10 @@ span.profile-avatar {
   justify-content: space-between;
   gap: 12px;
   padding: 4px 2px 8px;
+  /* Order 0.0904: the header divider sits under Hangout so chips can sit
+     snug on the 8px chat gap (no stacked margin above the strip). */
+  border-bottom: 1px solid var(--red-dim);
+  margin-bottom: 0;
 }
 
 .hangout-copy h2 {
@@ -4840,9 +4843,11 @@ span.chip.quiet {
    that scrolls sideways, and the next chip peeks in. */
 /* Shared QuickChips strip under the tab/header (Order 0.0897): centered,
    wraps, reserved one-row height so the first chip does not push content;
-   collapses when empty. Motion only when Reduce motion is off. */
+   collapses when empty. Motion only when Reduce motion is off.
+   Order 0.0904: row height matches the chip (36px); no extra margin — the
+   parent `.chat` / page 8px gap is the only space under the header divider. */
 .quick-chips {
-  --quick-chips-row: 40px;
+  --quick-chips-row: 36px;
   display: flex;
   justify-content: center;
   align-items: center;
@@ -4854,7 +4859,7 @@ span.chip.quiet {
 .quick-chips[data-open="true"],
 .quick-chips[data-reserve="true"] {
   min-height: var(--quick-chips-row);
-  margin: 4px 0;
+  margin: 0;
 }
 
 @media (prefers-reduced-motion: no-preference) {
@@ -11182,9 +11187,13 @@ fieldset.channel label {
     grid-auto-rows: minmax(112px, auto);
   }
 
-  .hangout-header,
   .page-head {
     margin-bottom: var(--space-4);
+  }
+
+  /* Hangout keeps the divider; do not add margin that floats chips away. */
+  .hangout-header {
+    margin-bottom: 0;
   }
 }
 
@@ -12378,7 +12387,7 @@ fieldset.channel label {
 }
 
 /* Chat Tabs & Hangout segmented control */
-.chat-tabs {
+.hangout-header {
   border-bottom-color: color-mix(in srgb, var(--border) 60%, transparent);
 }
 
@@ -12853,7 +12862,7 @@ fieldset.channel label {
   .chat-frame.page-shell .quick-chips[data-open="true"],
   .chat-frame.page-shell .quick-chips[data-reserve="true"] {
     --quick-chips-row: 32px;
-    margin: 2px 0;
+    margin: 0;
   }
 
   .chat-frame.page-shell .quick-chip,

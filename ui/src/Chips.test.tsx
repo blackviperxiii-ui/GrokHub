@@ -108,9 +108,9 @@ describe("QuickChips", () => {
         left: stripRect.left,
         width: stripRect.width,
         top: 0,
-        height: 40,
+        height: 36,
         right: stripRect.width,
-        bottom: 40,
+        bottom: 36,
         x: 0,
         y: 0,
         toJSON: () => ({}),
@@ -132,6 +132,75 @@ describe("QuickChips", () => {
     const stripCenter = stripRect.left + stripRect.width / 2;
     const chipCenter = chipLeft + chipWidth / 2;
     expect(Math.abs(chipCenter - stripCenter)).toBeLessThanOrEqual(1);
+  });
+
+  it("keeps the chip strip snug under the Hangout divider on the 8px gap", () => {
+    // Order 0.0904: divider moved to .hangout-header; open/reserve margin is 0
+    // so `.chat { gap: 8px }` is the only space under the line.
+    expect(stylesCss).toMatch(
+      /\.hangout-header\s*\{[^}]*border-bottom:\s*1px solid var\(--red-dim\)/s,
+    );
+    expect(stylesCss).not.toMatch(
+      /\.chat-tabs\s*\{[^}]*border-bottom:\s*1px solid/s,
+    );
+    expect(stylesCss).toMatch(/\.quick-chips\s*\{[^}]*--quick-chips-row:\s*36px/s);
+    const openBlock = stylesCss.match(
+      /\.quick-chips\[data-open="true"\],\s*\.quick-chips\[data-reserve="true"\]\s*\{([^}]*)\}/s,
+    );
+    expect(openBlock?.[1]).toMatch(/min-height:\s*var\(--quick-chips-row\)/);
+    expect(openBlock?.[1]).toMatch(/margin:\s*0/);
+    expect(openBlock?.[1]).not.toMatch(/margin:\s*4px/);
+
+    function Frame() {
+      return (
+        <div
+          className="chat"
+          style={{ display: "flex", flexDirection: "column", gap: 8, width: 480 }}
+        >
+          <div className="hangout-header" style={{ height: 48, borderBottom: "1px solid #333" }}>
+            Hangout
+          </div>
+          <QuickChips
+            chips={[{ id: "a", label: "Quick brief" }, { id: "b", label: "Set a night job" }]}
+            reserve
+            onTap={vi.fn()}
+            onHide={vi.fn()}
+          />
+        </div>
+      );
+    }
+    const { container } = render(<Frame />);
+    const hangout = container.querySelector(".hangout-header") as HTMLElement;
+    const strip = container.querySelector(".quick-chips") as HTMLElement;
+    Object.defineProperty(hangout, "getBoundingClientRect", {
+      value: () => ({
+        top: 0,
+        bottom: 48,
+        left: 0,
+        right: 480,
+        width: 480,
+        height: 48,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      }),
+    });
+    Object.defineProperty(strip, "getBoundingClientRect", {
+      value: () => ({
+        top: 56,
+        bottom: 92,
+        left: 0,
+        right: 480,
+        width: 480,
+        height: 36,
+        x: 0,
+        y: 56,
+        toJSON: () => ({}),
+      }),
+    });
+    const gap = strip.getBoundingClientRect().top - hangout.getBoundingClientRect().bottom;
+    expect(gap).toBe(8);
+    expect(container.querySelectorAll(".quick-chip")).toHaveLength(2);
   });
 
   it("keeps the composer rect identical when adding 1, then 3, then 5 chips", () => {
