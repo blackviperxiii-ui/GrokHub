@@ -3,6 +3,7 @@
 // temporary slot while it is open so the rail marks where you are.
 import { type KeyboardEvent, type MouseEvent } from "react";
 import type { Capabilities, Profile } from "./api";
+import { Tooltip } from "./features/floating/Tooltip";
 import { railSections, railViews, VIEW_LABELS, type RailSectionId, type View } from "./Palette";
 import { Avatar } from "./Profile";
 import { TabIcon } from "./TabIcon";
@@ -87,20 +88,21 @@ export function Rail({
         : pinnedSet.has(name)
           ? "Pinned. Right-click to unpin."
           : "Right-click to pin.";
+    const label = VIEW_LABELS[name];
     return (
-      <button
-        key={name}
-        type="button"
-        title={VIEW_LABELS[name]}
-        aria-description={pinHint}
-        aria-current={view === name ? "page" : undefined}
-        data-mobile-nav={name === "settings" || mobileViews.has(name) ? "true" : undefined}
-        onClick={() => onOpen(name)}
-        onContextMenu={onContext}
-      >
-        <TabIcon view={name} size={20} />
-        <span className="rail-label">{VIEW_LABELS[name]}</span>
-      </button>
+      <Tooltip key={name} label={label} placement="right">
+        <button
+          type="button"
+          aria-description={pinHint}
+          aria-current={view === name ? "page" : undefined}
+          data-mobile-nav={name === "settings" || mobileViews.has(name) ? "true" : undefined}
+          onClick={() => onOpen(name)}
+          onContextMenu={onContext}
+        >
+          <TabIcon view={name} size={20} />
+          <span className="rail-label">{label}</span>
+        </button>
+      </Tooltip>
     );
   }
 
@@ -112,17 +114,18 @@ export function Rail({
           const open = !folded.has(section.id);
           return (
             <div key={section.id} className="rail-section" data-section={section.id}>
-              <button
-                type="button"
-                className="rail-section-toggle"
-                aria-label={section.label}
-                title={section.label}
-                aria-expanded={open}
-                onClick={() => onToggleSection(section.id)}
-              >
-                <span aria-hidden="true">{open ? "▾" : "▸"}</span>
-                <span className="rail-section-label">{section.label}</span>
-              </button>
+              <Tooltip label={section.label} placement="right">
+                <button
+                  type="button"
+                  className="rail-section-toggle"
+                  aria-label={section.label}
+                  aria-expanded={open}
+                  onClick={() => onToggleSection(section.id)}
+                >
+                  <span aria-hidden="true">{open ? "▾" : "▸"}</span>
+                  <span className="rail-section-label">{section.label}</span>
+                </button>
+              </Tooltip>
               {open && section.views.map((name) => renderItem(name))}
             </div>
           );
@@ -133,19 +136,22 @@ export function Rail({
         {rail.includes("settings") && renderItem("settings")}
         {profile &&
           (onProfile ? (
-            <button
-              type="button"
-              className="rail-avatar"
-              title={profile.shownName}
-              aria-label={`${profile.shownName}, Account settings`}
-              onClick={onProfile}
-            >
-              <Avatar profile={profile} className="rail-avatar-face" />
-            </button>
+            <Tooltip label={profile.shownName} placement="right">
+              <button
+                type="button"
+                className="rail-avatar"
+                aria-label={`${profile.shownName}, Account settings`}
+                onClick={onProfile}
+              >
+                <Avatar profile={profile} className="rail-avatar-face" />
+              </button>
+            </Tooltip>
           ) : (
-            <span className="rail-avatar" role="img" title={profile.shownName} aria-label={profile.shownName}>
-              <Avatar profile={profile} className="rail-avatar-face" />
-            </span>
+            <Tooltip label={profile.shownName} placement="right">
+              <span className="rail-avatar" role="img" aria-label={profile.shownName}>
+                <Avatar profile={profile} className="rail-avatar-face" />
+              </span>
+            </Tooltip>
           ))}
       </div>
     </nav>

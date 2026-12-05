@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { render, screen } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import type { Capabilities } from "./api";
@@ -101,7 +101,18 @@ describe("Rail", () => {
     expect(document.activeElement).not.toBe(chat);
     expect(document.activeElement?.tagName).toBe("BUTTON");
     expect(work).toHaveAttribute("aria-label", "Work");
-    expect(work).toHaveAttribute("title", "Work");
+    expect(work).not.toHaveAttribute("title");
+    // Clear the page button tip left by arrow focus before asserting Work's tip.
+    await act(async () => {
+      (document.activeElement as HTMLElement | null)?.blur();
+    });
+    await waitFor(() => expect(screen.queryByRole("tooltip")).not.toBeInTheDocument());
+    await act(async () => {
+      work.focus();
+    });
+    const tip = await screen.findByRole("tooltip");
+    expect(tip).toHaveTextContent("Work");
+    expect(work).toHaveAttribute("aria-describedby", tip.id);
     expect(screen.getByRole("button", { name: "Home" })).toHaveAttribute("data-mobile-nav", "true");
     expect(screen.getByRole("button", { name: "Settings" })).toHaveAttribute("data-mobile-nav", "true");
     expect(screen.getByRole("button", { name: "Devices" })).not.toHaveAttribute("data-mobile-nav");

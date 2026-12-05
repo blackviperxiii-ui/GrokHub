@@ -206,6 +206,6 @@ describe("composer attachments", () => {
     paste(Array.from({ length: 11 }, (_, i) => new File(["x"], `f${i}.txt`)));
     expect(await screen.findByRole("status")).toHaveTextContent("f10.txt: too many attachments");
     expect(api.stageAttachment).toHaveBeenCalledTimes(10);
-    expect(screen.getByRole("button", { name: "Attach files" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "too many attachments" })).toBeDisabled();
   });
 });
