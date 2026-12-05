@@ -1,0 +1,1 @@
+- Picture and voice models whose GGUF carries no `general.architecture` (such as Z-Image Turbo) now pass the download check instead of being blocked at verify; chat, draft and vision models keep the full check. The Local AI page no longer lists or quarantines a picture model's files.
