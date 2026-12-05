@@ -954,19 +954,19 @@ fn bash(
             let port = plan.proxy_port().filter(|_| iso.net_confined);
             let profile = crate::sandbox::seatbelt::profile(&plan.writable, &iso.hide, port);
             let (program, args) = crate::sandbox::seatbelt::wrap(&profile, &argv);
-            let mut cmd = Command::new(program);
+            let mut cmd = nyx_core::proc_util::command(program);
             cmd.args(args);
             cmd
         }
         None => {
-            let mut cmd = Command::new(argv[0]);
+            let mut cmd = nyx_core::proc_util::command(argv[0]);
             cmd.args(&argv[1..]);
             cmd
         }
     };
     #[cfg(not(target_os = "macos"))]
     let mut cmd = {
-        let mut cmd = Command::new(argv[0]);
+        let mut cmd = nyx_core::proc_util::command(argv[0]);
         cmd.args(&argv[1..]);
         cmd
     };
@@ -1607,7 +1607,7 @@ pub(crate) fn run_hook_command(
     use std::process::{Command, Stdio};
 
     let (program, args) = hook_argv(command, source_dir);
-    let mut cmd = Command::new(&program);
+    let mut cmd = nyx_core::proc_util::command(&program);
     cmd.args(&args)
         .current_dir(cwd)
         .stdin(Stdio::piped())

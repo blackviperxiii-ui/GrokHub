@@ -772,7 +772,7 @@ pub(crate) fn migrate_macos_autostart_in(
 
 #[cfg(windows)]
 fn windows_reg_run_command(args: &[&str]) -> Option<String> {
-    let mut cmd = std::process::Command::new("reg");
+    let mut cmd = nyx_core::proc_util::command("reg");
     cmd.args(args);
     nyx_core::proc_util::output_within(&mut cmd, std::time::Duration::from_secs(2), 16 * 1024)
 }

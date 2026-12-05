@@ -751,7 +751,7 @@ fn speak_on_device(
         let _ = std::fs::remove_file(&out);
         return None;
     };
-    let mut cmd = Command::new(ve::tts_path(config_dir));
+    let mut cmd = nyx_core::proc_util::command(ve::tts_path(config_dir));
     cmd.args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())

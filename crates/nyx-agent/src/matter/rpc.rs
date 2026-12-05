@@ -5,7 +5,7 @@ use crate::keyring_blob::Backend;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -57,7 +57,7 @@ pub struct Client {
 
 impl Client {
     pub fn spawn(launch: &Launch, config_dir: &Path, backend: Box<dyn Backend + Send>) -> Result<Self, String> {
-        let mut cmd = Command::new(&launch.program);
+        let mut cmd = nyx_core::proc_util::command(&launch.program);
         cmd.args(&launch.args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -310,6 +310,7 @@ pub(crate) static VIRTUAL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(())
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
     use crate::harness::use_key_store_for;
     use crate::harness::MemoryKeyStore;
     use std::sync::Arc;

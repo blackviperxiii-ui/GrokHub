@@ -455,7 +455,7 @@ fn transcribe_on_device(
                 Err(e) => return Some(Err(e)),
             };
             let args = ve::transcribe_args(models, model, &clip.0)?;
-            let mut cmd = Command::new(ve::offline_path(config_dir));
+            let mut cmd = nyx_core::proc_util::command(ve::offline_path(config_dir));
             cmd.args(&args);
             return Some(run_capture(cmd, limit).and_then(|out| {
                 ve::transcript_from(&out)
@@ -484,7 +484,7 @@ fn hear_with_whisper(
         return Err(no_room_to_listen(WHISPER_MB));
     };
     let clip = Clip::write(wav)?;
-    let mut cmd = Command::new(whisper);
+    let mut cmd = nyx_core::proc_util::command(whisper);
     cmd.arg("-f").arg(&clip.0).arg("-nt");
     run_capture(cmd, limit).and_then(|out| {
         let text = out.trim().to_string();

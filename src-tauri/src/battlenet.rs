@@ -120,7 +120,7 @@ pub fn launcher(os: &str, url: &str) -> Option<(&'static str, Vec<String>)> {
 fn hand_to_agent(url: &str) -> Result<(), String> {
     let (program, args) =
         launcher(std::env::consts::OS, url).ok_or("Battle.net can't be opened on this device.")?;
-    let mut cmd = std::process::Command::new(program);
+    let mut cmd = nyx_core::proc_util::command(program);
     cmd.args(&args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())

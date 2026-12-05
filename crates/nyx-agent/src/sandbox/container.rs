@@ -178,7 +178,7 @@ fn probe(kind: Kind, program: &Path) -> Option<String> {
         Kind::Podman => "{{.Host.Security.Rootless}}",
         Kind::Docker => "{{.SecurityOptions}}",
     };
-    let mut child = Command::new(program)
+    let mut child = nyx_core::proc_util::command(program)
         .args(["info", "--format", format])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -381,7 +381,7 @@ pub fn args(c: &Container, cwd: &Path, uid: u32, gid: u32, command: &str) -> Vec
 /// keeps open while the command runs.
 pub fn command(c: &Container, cwd: &Path, command: &str) -> Command {
     let (uid, gid) = ids();
-    let mut cmd = Command::new(&c.runtime.program);
+    let mut cmd = nyx_core::proc_util::command(&c.runtime.program);
     cmd.args(args(c, cwd, uid, gid, command));
     cmd
 }

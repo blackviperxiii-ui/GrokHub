@@ -561,7 +561,7 @@ pub fn default_branch(dir: &Path) -> Option<String> {
 fn has_pre_push_hook(dir: &Path) -> bool {
     // Not `git_cmd::git()`: that points the hooks folder at the null device,
     // and this asks where the repo's own hooks folder is. Nothing is run.
-    let mut c = Command::new("git");
+    let mut c = nyx_core::proc_util::command("git");
     c.args(["rev-parse", "--git-path", "hooks/pre-push"])
         .current_dir(dir)
         .stdin(Stdio::null())
@@ -604,7 +604,7 @@ fn head_sha(dir: &Path) -> Option<String> {
 /// `gh` with `args` in `dir`, never prompting. `pinned`: from the agent
 /// window, with [`GH_GIT_PINS`] for the git calls gh makes itself.
 fn gh(dir: &Path, args: &[String], pinned: bool) -> Command {
-    let mut c = Command::new("gh");
+    let mut c = nyx_core::proc_util::command("gh");
     c.args(args)
         .current_dir(dir)
         .stdin(Stdio::null())

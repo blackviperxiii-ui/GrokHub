@@ -3963,7 +3963,7 @@ const BUILTINS_SINCE_2_0: &[&str] = &[
 /// when git can't be run or lists nothing. It runs outside any repository,
 /// so no repository's config is read.
 fn list_cmds(kinds: &str) -> Option<Vec<String>> {
-    let mut cmd = std::process::Command::new("git");
+    let mut cmd = nyx_core::proc_util::command("git");
     cmd.arg(format!("--list-cmds={kinds}"))
         .current_dir(std::env::temp_dir());
     let out = nyx_core::proc_util::output_within(&mut cmd, Duration::from_secs(3), 1 << 20)?;

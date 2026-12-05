@@ -4,7 +4,6 @@
 //! password or presses Yes in that prompt themselves; nothing here sees it.
 //! Saying no to the prompt is an answer, not an error.
 
-use std::process::Command;
 
 /// How an elevated run went.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,7 +28,7 @@ const UAC_CANCELLED: i32 = 1223;
 
 /// Runs `script` as root with `/bin/sh -e` behind the polkit prompt.
 pub fn root_sh(script: &str) -> Elevated {
-    let out = Command::new("pkexec")
+    let out = nyx_core::proc_util::command("pkexec")
         .arg("/bin/sh")
         .arg("-e")
         .arg("-c")
@@ -62,7 +61,7 @@ pub fn admin_sh(script: &str) -> Elevated {
         "do shell script \"{}\" with administrator privileges",
         escape_applescript(script)
     );
-    let mut cmd = Command::new("osascript");
+    let mut cmd = nyx_core::proc_util::command("osascript");
     cmd.arg("-e").arg(&apple);
     // Admin prompts can sit open; five minutes is enough for the user to answer.
     match nyx_core::proc_util::capture_within(&mut cmd, Duration::from_secs(300), 64 * 1024) {
@@ -98,7 +97,7 @@ pub fn osascript_outcome(code: Option<i32>, stderr: &str) -> Elevated {
 /// waits for it.
 pub fn admin_ps(script: &str) -> Elevated {
     let outer = uac_wrapper(script);
-    let mut cmd = Command::new("powershell.exe");
+    let mut cmd = nyx_core::proc_util::command("powershell.exe");
     cmd.args(["-NoProfile", "-NonInteractive", "-EncodedCommand"])
         .arg(encode_ps(&outer));
     #[cfg(windows)]

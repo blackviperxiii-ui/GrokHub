@@ -29,7 +29,7 @@ crates/nyx-core/src/at_context.rs:unbounded-command:let out = cmd.output().map_e
 crates/nyx-core/src/at_context.rs:unbounded-command:.output()
 crates/nyx-core/src/at_context.rs:unbounded-command:.output()
 crates/nyx-desktop/src/foreground.rs:unbounded-command:.output()
-crates/nyx-desktop/src/signals.rs:unbounded-command:match Command::new(cmd).args(args).stdin(Stdio::null()).status() {
+crates/nyx-desktop/src/signals.rs:unbounded-command:match nyx_core::proc_util::command(cmd).args(args).stdin(Stdio::null()).status() {
 crates/nyx-desktop/src/signals.rs:unbounded-command:.output()
 src-tauri/src/audio_check.rs:unbounded-command:let out = cmd.output().ok()?;
 src-tauri/src/headless_service.rs:unbounded-command:.output()

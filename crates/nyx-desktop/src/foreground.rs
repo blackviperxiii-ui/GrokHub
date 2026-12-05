@@ -101,7 +101,7 @@ fn win_foreground() -> Option<String> {
 
 #[cfg(target_os = "linux")]
 fn run(cmd: &str, args: &[&str]) -> Option<String> {
-    let out = Command::new(cmd)
+    let out = nyx_core::proc_util::command(cmd)
         .args(args)
         .stdin(Stdio::null())
         .stderr(Stdio::null())

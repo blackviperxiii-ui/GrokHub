@@ -8,7 +8,7 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -238,12 +238,12 @@ fn spawn_sandboxed_python(cwd: &Path) -> Result<Child, String> {
             let port = plan.proxy_port().filter(|_| iso.net_confined);
             let profile = crate::sandbox::seatbelt::profile(&plan.writable, &iso.hide, port);
             let (program, args) = crate::sandbox::seatbelt::wrap(&profile, &argv);
-            let mut cmd = Command::new(program);
+            let mut cmd = nyx_core::proc_util::command(program);
             cmd.args(args);
             cmd
         }
         None => {
-            let mut cmd = Command::new(argv[0]);
+            let mut cmd = nyx_core::proc_util::command(argv[0]);
             cmd.args(&argv[1..]);
             cmd
         }
@@ -251,7 +251,7 @@ fn spawn_sandboxed_python(cwd: &Path) -> Result<Child, String> {
 
     #[cfg(not(target_os = "macos"))]
     let mut cmd = {
-        let mut cmd = Command::new(argv[0]);
+        let mut cmd = nyx_core::proc_util::command(argv[0]);
         cmd.args(&argv[1..]);
         cmd
     };
