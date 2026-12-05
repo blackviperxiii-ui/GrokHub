@@ -82,6 +82,36 @@ describe("useRovingTabs", () => {
     expect(onMove).toHaveBeenCalledWith(1);
   });
 
+  it("moves focus with ArrowUp / ArrowDown when orientation is vertical", () => {
+    function VerticalList() {
+      const { onKeyDown } = useRovingTabs({ orientation: "vertical" });
+      return (
+        <div role="tablist" aria-orientation="vertical" aria-label="Files" onKeyDown={onKeyDown}>
+          {["a", "b", "c"].map((id, i) => (
+            <button key={id} type="button" role="tab" tabIndex={i === 0 ? 0 : -1}>
+              {id}
+            </button>
+          ))}
+        </div>
+      );
+    }
+    render(<VerticalList />);
+    const a = screen.getByRole("tab", { name: "a" });
+    const b = screen.getByRole("tab", { name: "b" });
+    const c = screen.getByRole("tab", { name: "c" });
+    a.focus();
+    fireEvent.keyDown(a, { key: "ArrowDown" });
+    expect(b).toHaveFocus();
+    fireEvent.keyDown(b, { key: "ArrowDown" });
+    expect(c).toHaveFocus();
+    fireEvent.keyDown(c, { key: "ArrowUp" });
+    expect(b).toHaveFocus();
+    fireEvent.keyDown(b, { key: "Home" });
+    expect(a).toHaveFocus();
+    fireEvent.keyDown(a, { key: "ArrowRight" });
+    expect(a).toHaveFocus();
+  });
+
   it("ignores keys when focus is outside the tablist tabs", () => {
     const onMove = vi.fn();
     render(

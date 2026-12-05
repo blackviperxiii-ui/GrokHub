@@ -1,6 +1,6 @@
 import "@testing-library/jest-dom/vitest";
 import { Activity } from "react";
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { Language, LanguageSupport } from "@codemirror/language";
@@ -128,21 +128,52 @@ describe("Code tab → Editor", () => {
     api.codeFileWrite.mockImplementation((p, text, root) => Promise.resolve({ path: p, text, root }));
   });
 
-  it("lists the project root, walks into a folder and back up", async () => {
+  it("lists the project root, walks into a folder and back up via the breadcrumb", async () => {
     render(<CodeEditor />);
-    expect(await screen.findByRole("button", { name: "src/" })).toBeInTheDocument();
+    expect(await screen.findByRole("tab", { name: "src/" })).toBeInTheDocument();
     expect(screen.getByText(EDITOR_EMPTY)).toBeInTheDocument();
     expect(api.codeFilesList).toHaveBeenCalledWith("");
-    await userEvent.click(screen.getByRole("button", { name: "src/" }));
-    expect(await screen.findByRole("button", { name: "main.rs" })).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("tab", { name: "src/" }));
+    expect(await screen.findByRole("tab", { name: "main.rs" })).toBeInTheDocument();
     expect(api.codeFilesList).toHaveBeenLastCalledWith("src");
-    await userEvent.click(screen.getByRole("button", { name: /up from src/ }));
-    expect(await screen.findByRole("button", { name: "README.md" })).toBeInTheDocument();
+    await userEvent.click(within(screen.getByRole("navigation", { name: "Folder path" })).getByRole("button", { name: "Project" }));
+    expect(await screen.findByRole("tab", { name: "README.md" })).toBeInTheDocument();
+  });
+
+  it("filters the folder list by name with a literal match", async () => {
+    render(<CodeEditor />);
+    await screen.findByRole("tab", { name: "README.md" });
+    await userEvent.type(screen.getByRole("searchbox", { name: "Filter files in this folder" }), "README");
+    expect(screen.getByRole("tab", { name: "README.md" })).toBeInTheDocument();
+    expect(screen.queryByRole("tab", { name: "src/" })).toBeNull();
+  });
+
+  it("opens a file from Ctrl+P quick-open with a literal path", async () => {
+    render(<CodeEditor />);
+    await screen.findByRole("tab", { name: "README.md" });
+    await userEvent.keyboard("{Control>}p{/Control}");
+    const dialog = await screen.findByRole("dialog", { name: "Quick open" });
+    const input = screen.getByRole("combobox", { name: "Open a file by name" });
+    await userEvent.type(input, "main.rs");
+    expect(await screen.findByRole("option", { name: "src/main.rs" })).toBeInTheDocument();
+    await userEvent.keyboard("{Enter}");
+    await waitFor(() => expect(api.codeFileRead).toHaveBeenCalledWith("src/main.rs"));
+    expect(dialog).not.toBeInTheDocument();
+  });
+
+  it("moves focus among file tabs with ArrowDown and ArrowUp", async () => {
+    render(<CodeEditor />);
+    const src = await screen.findByRole("tab", { name: "src/" });
+    src.focus();
+    await userEvent.keyboard("{ArrowDown}");
+    expect(screen.getByRole("tab", { name: "README.md" })).toHaveFocus();
+    await userEvent.keyboard("{ArrowUp}");
+    expect(screen.getByRole("tab", { name: "src/" })).toHaveFocus();
   });
 
   it("opens a file, edits it and saves the exact new text", async () => {
     render(<CodeEditor />);
-    await userEvent.click(await screen.findByRole("button", { name: "README.md" }));
+    await userEvent.click(await screen.findByRole("tab", { name: "README.md" }));
     await waitFor(() => expect(editorText()).toBe("# Demo"));
     expect(api.codeFileRead).toHaveBeenCalledWith("README.md");
     expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
@@ -167,7 +198,7 @@ describe("Code tab → Editor", () => {
       root: DEMO,
     });
     render(<CodeEditor />);
-    await userEvent.click(await screen.findByRole("button", { name: "README.md" }));
+    await userEvent.click(await screen.findByRole("tab", { name: "README.md" }));
     await waitFor(() => expect(editorText()).toBe("Draft from last session"));
     expect(screen.getByText("· unsaved")).toBeInTheDocument();
     expect(screen.getByRole("status")).toHaveTextContent(EDITOR_DRAFT_RESTORED);
@@ -176,20 +207,20 @@ describe("Code tab → Editor", () => {
 
   it("asks before throwing away unsaved edits when another file is picked", async () => {
     render(<CodeEditor />);
-    await userEvent.click(await screen.findByRole("button", { name: "README.md" }));
+    await userEvent.click(await screen.findByRole("tab", { name: "README.md" }));
     await waitFor(() => expect(editorText()).toBe("# Demo"));
     const view = editorView();
     view.dispatch({ changes: { from: 0, insert: "x" } });
     await screen.findByText("· unsaved");
 
-    await userEvent.click(screen.getByRole("button", { name: "src/" }));
-    await userEvent.click(await screen.findByRole("button", { name: "main.rs" }));
+    await userEvent.click(screen.getByRole("tab", { name: "src/" }));
+    await userEvent.click(await screen.findByRole("tab", { name: "main.rs" }));
     expect(screen.getByRole("group", { name: EDITOR_DISCARD })).toBeInTheDocument();
     expect(api.codeFileRead).toHaveBeenCalledTimes(1);
     await userEvent.click(screen.getByRole("button", { name: "Keep editing" }));
     expect(screen.queryByRole("group", { name: EDITOR_DISCARD })).not.toBeInTheDocument();
 
-    await userEvent.click(screen.getByRole("button", { name: "main.rs" }));
+    await userEvent.click(screen.getByRole("tab", { name: "main.rs" }));
     await userEvent.click(screen.getByRole("button", { name: "Discard and open src/main.rs" }));
     await waitFor(() => expect(editorText()).toBe("fn main() {}"));
     expect(api.codeFileWrite).not.toHaveBeenCalled();
@@ -204,7 +235,7 @@ describe("Code tab → Editor", () => {
       );
     }
     const { rerender } = render(<Page shown />);
-    await userEvent.click(await screen.findByRole("button", { name: "README.md" }));
+    await userEvent.click(await screen.findByRole("tab", { name: "README.md" }));
     await waitFor(() => expect(editorText()).toBe("# Demo"));
     editorView().dispatch({ changes: { from: 0, insert: "Draft " } });
     rerender(<Page shown={false} />);
@@ -218,7 +249,7 @@ describe("Code tab → Editor", () => {
   it("shows the backend's refusal for a path outside the project", async () => {
     api.codeFileRead.mockRejectedValueOnce("That file is outside this workspace.");
     render(<CodeEditor />);
-    await userEvent.click(await screen.findByRole("button", { name: "README.md" }));
+    await userEvent.click(await screen.findByRole("tab", { name: "README.md" }));
     expect(await screen.findByText("That file is outside this workspace.")).toBeInTheDocument();
     expect(screen.getByText(EDITOR_EMPTY)).toBeInTheDocument();
   });
@@ -235,7 +266,7 @@ describe("Code tab → Editor", () => {
       );
     }
     const { rerender } = render(<Page shown />);
-    await userEvent.click(await screen.findByRole("button", { name: "README.md" }));
+    await userEvent.click(await screen.findByRole("tab", { name: "README.md" }));
     await waitFor(() => expect(editorText()).toBe("# Project A"));
     editorView().dispatch({ changes: { from: 0, insert: "DRAFT " } });
     // Settings picked another project folder meanwhile.
@@ -254,12 +285,12 @@ describe("Code tab → Editor", () => {
   it("asks before a slow open replaces edits typed while it was on its way", async () => {
     api.codeFilesList.mockResolvedValue(WIDE);
     render(<CodeEditor />);
-    await userEvent.click(await screen.findByRole("button", { name: "README.md" }));
+    await userEvent.click(await screen.findByRole("tab", { name: "README.md" }));
     await waitFor(() => expect(editorText()).toBe("# Demo"));
 
     const slow = deferred<CodeFileText>();
     api.codeFileRead.mockReturnValueOnce(slow.promise);
-    await userEvent.click(screen.getByRole("button", { name: "slow.txt" }));
+    await userEvent.click(screen.getByRole("tab", { name: "slow.txt" }));
     editorView().dispatch({ changes: { from: 0, insert: "typed meanwhile " } });
     await screen.findByText("· unsaved");
     slow.resolve({ path: "slow.txt", text: "slow text\n", root: DEMO });
@@ -279,15 +310,15 @@ describe("Code tab → Editor", () => {
     render(<CodeEditor />);
     const slow = deferred<CodeFileText>();
     api.codeFileRead.mockReturnValueOnce(slow.promise);
-    await userEvent.click(await screen.findByRole("button", { name: "slow.txt" }));
+    await userEvent.click(await screen.findByRole("tab", { name: "slow.txt" }));
     api.codeFileRead.mockResolvedValueOnce({ path: "b.rs", text: "fn b() {}\n", root: DEMO });
-    await userEvent.click(screen.getByRole("button", { name: "b.rs" }));
+    await userEvent.click(screen.getByRole("tab", { name: "b.rs" }));
     await waitFor(() => expect(editorText()).toBe("fn b() {}"));
     slow.resolve({ path: "slow.txt", text: "slow text\n", root: DEMO });
     await settle();
     expect(editorText()).toBe("fn b() {}");
     expect(document.querySelector(".code-editor-path")).toHaveTextContent(/^b\.rs$/);
-    expect(screen.getByRole("button", { name: "b.rs" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByRole("tab", { name: "b.rs" })).toHaveAttribute("aria-selected", "true");
   });
 
   it("a slow open that fails after a newer pick says nothing", async () => {
@@ -295,9 +326,9 @@ describe("Code tab → Editor", () => {
     render(<CodeEditor />);
     const slow = deferred<CodeFileText>();
     api.codeFileRead.mockReturnValueOnce(slow.promise);
-    await userEvent.click(await screen.findByRole("button", { name: "slow.txt" }));
+    await userEvent.click(await screen.findByRole("tab", { name: "slow.txt" }));
     api.codeFileRead.mockResolvedValueOnce({ path: "b.rs", text: "fn b() {}\n", root: DEMO });
-    await userEvent.click(screen.getByRole("button", { name: "b.rs" }));
+    await userEvent.click(screen.getByRole("tab", { name: "b.rs" }));
     await waitFor(() => expect(editorText()).toBe("fn b() {}"));
     slow.reject("That file is too big to edit here (the limit is 512 KB).");
     await settle();
@@ -307,7 +338,7 @@ describe("Code tab → Editor", () => {
   it("a save that lands after another file was opened leaves that file's edits unsaved and guarded", async () => {
     api.codeFilesList.mockResolvedValue(WIDE);
     render(<CodeEditor />);
-    await userEvent.click(await screen.findByRole("button", { name: "README.md" }));
+    await userEvent.click(await screen.findByRole("tab", { name: "README.md" }));
     await waitFor(() => expect(editorText()).toBe("# Demo"));
     editorView().dispatch({ changes: { from: 0, insert: "x" } });
     await screen.findByText("· unsaved");
@@ -316,7 +347,7 @@ describe("Code tab → Editor", () => {
     api.codeFileWrite.mockReturnValueOnce(slowSave.promise);
     await userEvent.click(screen.getByRole("button", { name: "Save" }));
     expect(api.codeFileWrite).toHaveBeenCalledWith("README.md", "x# Demo\n", DEMO);
-    await userEvent.click(screen.getByRole("button", { name: "b.rs" }));
+    await userEvent.click(screen.getByRole("tab", { name: "b.rs" }));
     await userEvent.click(screen.getByRole("button", { name: "Discard and open b.rs" }));
     await waitFor(() => expect(editorText()).toBe("fn main() {}"));
     editorView().dispatch({ changes: { from: 0, insert: "// mine\n" } });
@@ -326,7 +357,7 @@ describe("Code tab → Editor", () => {
     expect(await screen.findByText("Saved README.md.")).toBeInTheDocument();
     expect(document.querySelector(".code-editor-path")).toHaveTextContent("b.rs · unsaved");
     expect(screen.getByRole("button", { name: "Save" })).toBeEnabled();
-    await userEvent.click(screen.getByRole("button", { name: "slow.txt" }));
+    await userEvent.click(screen.getByRole("tab", { name: "slow.txt" }));
     expect(screen.getByRole("group", { name: EDITOR_DISCARD })).toHaveTextContent("b.rs has edits that aren't saved.");
     expect(api.codeFileRead).toHaveBeenCalledTimes(2);
     expect(api.codeFileWrite).toHaveBeenCalledTimes(1);
@@ -335,7 +366,7 @@ describe("Code tab → Editor", () => {
   it("a save that lands after another file was opened leaves that untouched file clean", async () => {
     api.codeFilesList.mockResolvedValue(WIDE);
     render(<CodeEditor />);
-    await userEvent.click(await screen.findByRole("button", { name: "README.md" }));
+    await userEvent.click(await screen.findByRole("tab", { name: "README.md" }));
     await waitFor(() => expect(editorText()).toBe("# Demo"));
     editorView().dispatch({ changes: { from: 0, insert: "x" } });
     await screen.findByText("· unsaved");
@@ -343,7 +374,7 @@ describe("Code tab → Editor", () => {
     const slowSave = deferred<CodeFileText>();
     api.codeFileWrite.mockReturnValueOnce(slowSave.promise);
     await userEvent.click(screen.getByRole("button", { name: "Save" }));
-    await userEvent.click(screen.getByRole("button", { name: "b.rs" }));
+    await userEvent.click(screen.getByRole("tab", { name: "b.rs" }));
     await userEvent.click(screen.getByRole("button", { name: "Discard and open b.rs" }));
     await waitFor(() => expect(editorText()).toBe("fn main() {}"));
 
@@ -362,12 +393,12 @@ describe("Code tab → Editor", () => {
   it("picking the open file again drops a slower file still on its way", async () => {
     api.codeFilesList.mockResolvedValue(WIDE);
     render(<CodeEditor />);
-    await userEvent.click(await screen.findByRole("button", { name: "README.md" }));
+    await userEvent.click(await screen.findByRole("tab", { name: "README.md" }));
     await waitFor(() => expect(editorText()).toBe("# Demo"));
     const slow = deferred<CodeFileText>();
     api.codeFileRead.mockReturnValueOnce(slow.promise);
-    await userEvent.click(screen.getByRole("button", { name: "slow.txt" }));
-    await userEvent.click(screen.getByRole("button", { name: "README.md" }));
+    await userEvent.click(screen.getByRole("tab", { name: "slow.txt" }));
+    await userEvent.click(screen.getByRole("tab", { name: "README.md" }));
     slow.resolve({ path: "slow.txt", text: "slow text\n", root: DEMO });
     await settle();
     expect(editorText()).toBe("# Demo");
@@ -386,7 +417,7 @@ describe("Code tab → Editor", () => {
     const slow = deferred<CodeFileText>();
     api.codeFileRead.mockReturnValueOnce(slow.promise);
     const { rerender } = render(<Page shown />);
-    await userEvent.click(await screen.findByRole("button", { name: "README.md" }));
+    await userEvent.click(await screen.findByRole("tab", { name: "README.md" }));
     rerender(<Page shown={false} />);
     slow.resolve({ path: "README.md", text: "# Read while away\n", root: DEMO });
     await settle();
@@ -405,7 +436,7 @@ describe("Code tab → Editor", () => {
       );
     }
     const { rerender } = render(<Page shown />);
-    await userEvent.click(await screen.findByRole("button", { name: "README.md" }));
+    await userEvent.click(await screen.findByRole("tab", { name: "README.md" }));
     await waitFor(() => expect(editorText()).toBe("# Demo"));
     editorView().dispatch({ changes: { from: 0, insert: "x" } });
     await screen.findByText("· unsaved");
@@ -427,7 +458,7 @@ describe("Code tab → Editor", () => {
   it("shows a refused save right under the file's name, above the editor", async () => {
     api.codeFileWrite.mockRejectedValue("That file is too big to edit here (the limit is 512 KB).");
     render(<CodeEditor />);
-    await userEvent.click(await screen.findByRole("button", { name: "README.md" }));
+    await userEvent.click(await screen.findByRole("tab", { name: "README.md" }));
     await waitFor(() => expect(editorText()).toBe("# Demo"));
     editorView().dispatch({ changes: { from: 0, insert: "x" } });
     await userEvent.click(await screen.findByRole("button", { name: "Save" }));
@@ -442,12 +473,12 @@ describe("Code tab → Editor", () => {
 
   it("moves focus to Keep editing when the discard card appears", async () => {
     render(<CodeEditor />);
-    await userEvent.click(await screen.findByRole("button", { name: "README.md" }));
+    await userEvent.click(await screen.findByRole("tab", { name: "README.md" }));
     await waitFor(() => expect(editorText()).toBe("# Demo"));
     editorView().dispatch({ changes: { from: 0, insert: "x" } });
     await screen.findByText("· unsaved");
-    await userEvent.click(screen.getByRole("button", { name: "src/" }));
-    await userEvent.click(await screen.findByRole("button", { name: "main.rs" }));
+    await userEvent.click(screen.getByRole("tab", { name: "src/" }));
+    await userEvent.click(await screen.findByRole("tab", { name: "main.rs" }));
     expect(screen.getByRole("group", { name: EDITOR_DISCARD })).toBeInTheDocument();
     expect(document.activeElement).toBe(screen.getByRole("button", { name: "Keep editing" }));
   });
@@ -455,12 +486,12 @@ describe("Code tab → Editor", () => {
   it("a discard card raised by a late file leaves focus in the editor, so typing goes on", async () => {
     api.codeFilesList.mockResolvedValue(WIDE);
     render(<CodeEditor />);
-    await userEvent.click(await screen.findByRole("button", { name: "README.md" }));
+    await userEvent.click(await screen.findByRole("tab", { name: "README.md" }));
     await waitFor(() => expect(editorText()).toBe("# Demo"));
 
     const slow = deferred<CodeFileText>();
     api.codeFileRead.mockReturnValueOnce(slow.promise);
-    await userEvent.click(screen.getByRole("button", { name: "slow.txt" }));
+    await userEvent.click(screen.getByRole("tab", { name: "slow.txt" }));
     // The person goes back to typing while the file is on its way.
     act(() => editorView().focus());
     const typing = document.querySelector(".cm-content");
@@ -475,14 +506,14 @@ describe("Code tab → Editor", () => {
     expect(editorText()).toBe("hello # Demo");
 
     // A card the person asks for with a click still takes focus.
-    await userEvent.click(screen.getByRole("button", { name: "b.rs" }));
+    await userEvent.click(screen.getByRole("tab", { name: "b.rs" }));
     expect(screen.getByRole("button", { name: "Discard and open b.rs" })).toBeInTheDocument();
     expect(document.activeElement).toBe(screen.getByRole("button", { name: "Keep editing" }));
   });
 
   it("Ctrl+S saves an edit once and does nothing for an unchanged file", async () => {
     render(<CodeEditor />);
-    await userEvent.click(await screen.findByRole("button", { name: "README.md" }));
+    await userEvent.click(await screen.findByRole("tab", { name: "README.md" }));
     await waitFor(() => expect(editorText()).toBe("# Demo"));
     pressSave();
     pressSave();
@@ -502,7 +533,7 @@ describe("Code tab → Editor", () => {
 
   it("Ctrl+F opens the find/replace panel", async () => {
     render(<CodeEditor />);
-    await userEvent.click(await screen.findByRole("button", { name: "README.md" }));
+    await userEvent.click(await screen.findByRole("tab", { name: "README.md" }));
     await waitFor(() => expect(editorText()).toBe("# Demo"));
     expect(document.querySelector(".cm-panel.cm-search")).toBeNull();
     pressFind();
@@ -513,7 +544,7 @@ describe("Code tab → Editor", () => {
 
   it("typing an opening bracket inserts its closing pair", async () => {
     render(<CodeEditor />);
-    await userEvent.click(await screen.findByRole("button", { name: "README.md" }));
+    await userEvent.click(await screen.findByRole("tab", { name: "README.md" }));
     await waitFor(() => expect(editorText()).toBe("# Demo"));
     const view = editorView();
     const pos = view.state.doc.length;
@@ -532,7 +563,7 @@ describe("Code tab → Editor", () => {
   it("keeps Windows line endings on save, and an undone edit leaves the file clean", async () => {
     api.codeFileRead.mockResolvedValue({ path: "README.md", text: "one\r\ntwo\r\n", root: DEMO });
     render(<CodeEditor />);
-    await userEvent.click(await screen.findByRole("button", { name: "README.md" }));
+    await userEvent.click(await screen.findByRole("tab", { name: "README.md" }));
     await waitFor(() => expect(editorText()).toBe("onetwo"));
     expect(screen.queryByText("· unsaved")).toBeNull();
 
@@ -560,8 +591,8 @@ describe("Code tab → Editor", () => {
       );
     }
     const { rerender } = render(<Page shown refresh={0} />);
-    await userEvent.click(await screen.findByRole("button", { name: "src/" }));
-    expect(await screen.findByRole("button", { name: "main.rs" })).toBeInTheDocument();
+    await userEvent.click(await screen.findByRole("tab", { name: "src/" }));
+    expect(await screen.findByRole("tab", { name: "main.rs" })).toBeInTheDocument();
     expect(api.codeFilesList.mock.calls).toEqual([[""], ["src"]]);
 
     rerender(<Page shown={false} refresh={0} />);
@@ -569,7 +600,7 @@ describe("Code tab → Editor", () => {
     await waitFor(() => expect(api.codeFilesList).toHaveBeenCalledTimes(3));
     await settle();
     expect(api.codeFilesList).toHaveBeenLastCalledWith("src");
-    expect(screen.getByRole("button", { name: /up from src/ })).toBeInTheDocument();
+    expect(within(screen.getByRole("navigation", { name: "Folder path" })).getByRole("button", { name: "src" })).toBeDisabled();
 
     // A file made outside the app shows after Refresh.
     api.codeFilesList.mockResolvedValue({
@@ -578,39 +609,40 @@ describe("Code tab → Editor", () => {
       more: false,
     });
     rerender(<Page shown refresh={1} />);
-    expect(await screen.findByRole("button", { name: "new.rs" })).toBeInTheDocument();
+    expect(await screen.findByRole("tab", { name: "new.rs" })).toBeInTheDocument();
     expect(api.codeFilesList.mock.calls).toEqual([[""], ["src"], ["src"], ["src"]]);
   });
 
   it("a slow Refresh does not put back the folder the person has since left", async () => {
     const { rerender } = render(<CodeEditor refresh={0} />);
-    await screen.findByRole("button", { name: "src/" });
+    await screen.findByRole("tab", { name: "src/" });
     const slow = deferred<CodeFileListing>();
     api.codeFilesList.mockReturnValueOnce(slow.promise);
     rerender(<CodeEditor refresh={1} />);
     await waitFor(() => expect(api.codeFilesList.mock.calls).toEqual([[""], [""]]));
-    await userEvent.click(screen.getByRole("button", { name: "src/" }));
-    expect(await screen.findByRole("button", { name: "main.rs" })).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("tab", { name: "src/" }));
+    expect(await screen.findByRole("tab", { name: "main.rs" })).toBeInTheDocument();
 
     slow.resolve(ROOT);
     await settle();
-    expect(screen.getAllByRole("button").map((b) => b.textContent)).toEqual(["../ (up from src)", "main.rs"]);
+    expect(screen.getByRole("tab", { name: "main.rs" })).toBeInTheDocument();
+    expect(within(screen.getByRole("navigation", { name: "Folder path" })).getByRole("button", { name: "src" })).toBeDisabled();
     expect(api.codeFilesList.mock.calls).toEqual([[""], [""], ["src"]]);
   });
 
   it("a slow Refresh that fails after another folder was opened says nothing", async () => {
     const { rerender } = render(<CodeEditor refresh={0} />);
-    await screen.findByRole("button", { name: "src/" });
+    await screen.findByRole("tab", { name: "src/" });
     const slow = deferred<CodeFileListing>();
     api.codeFilesList.mockReturnValueOnce(slow.promise);
     rerender(<CodeEditor refresh={1} />);
     await waitFor(() => expect(api.codeFilesList).toHaveBeenCalledTimes(2));
-    await userEvent.click(screen.getByRole("button", { name: "src/" }));
-    await screen.findByRole("button", { name: "main.rs" });
+    await userEvent.click(screen.getByRole("tab", { name: "src/" }));
+    await screen.findByRole("tab", { name: "main.rs" });
     slow.reject("The project folder can't be read.");
     await settle();
     expect(screen.queryByRole("status")).toBeNull();
-    expect(screen.getByRole("button", { name: "main.rs" })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: "main.rs" })).toBeInTheDocument();
   });
 
   it("the folder opened last wins when an older folder answers after it", async () => {
@@ -623,13 +655,14 @@ describe("Code tab → Editor", () => {
     render(<CodeEditor />);
     const slow = deferred<CodeFileListing>();
     api.codeFilesList.mockReturnValueOnce(slow.promise);
-    await userEvent.click(await screen.findByRole("button", { name: "src/" }));
+    await userEvent.click(await screen.findByRole("tab", { name: "src/" }));
     api.codeFilesList.mockResolvedValueOnce(deep);
-    await userEvent.click(screen.getByRole("button", { name: "docs/" }));
-    expect(await screen.findByRole("button", { name: "guide.md" })).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("tab", { name: "docs/" }));
+    expect(await screen.findByRole("tab", { name: "guide.md" })).toBeInTheDocument();
     slow.resolve(SRC);
     await settle();
-    expect(screen.getAllByRole("button").map((b) => b.textContent)).toEqual(["../ (up from docs)", "guide.md"]);
+    expect(screen.getByRole("tab", { name: "guide.md" })).toBeInTheDocument();
+    expect(within(screen.getByRole("navigation", { name: "Folder path" })).getByRole("button", { name: "docs" })).toBeDisabled();
   });
 
   it("an older folder that fails after a newer one opened says nothing", async () => {
@@ -641,14 +674,15 @@ describe("Code tab → Editor", () => {
     render(<CodeEditor />);
     const slow = deferred<CodeFileListing>();
     api.codeFilesList.mockReturnValueOnce(slow.promise);
-    await userEvent.click(await screen.findByRole("button", { name: "src/" }));
+    await userEvent.click(await screen.findByRole("tab", { name: "src/" }));
     api.codeFilesList.mockResolvedValueOnce({ path: "docs", entries: [{ name: "guide.md", path: "docs/guide.md", dir: false }], more: false });
-    await userEvent.click(screen.getByRole("button", { name: "docs/" }));
-    await screen.findByRole("button", { name: "guide.md" });
+    await userEvent.click(screen.getByRole("tab", { name: "docs/" }));
+    await screen.findByRole("tab", { name: "guide.md" });
     slow.reject("That folder isn't there.");
     await settle();
     expect(screen.queryByRole("status")).toBeNull();
-    expect(screen.getAllByRole("button").map((b) => b.textContent)).toEqual(["../ (up from docs)", "guide.md"]);
+    expect(screen.getByRole("tab", { name: "guide.md" })).toBeInTheDocument();
+    expect(within(screen.getByRole("navigation", { name: "Folder path" })).getByRole("button", { name: "docs" })).toBeDisabled();
   });
 
   it("falls back to the top folder when the open folder is gone", async () => {
@@ -660,12 +694,12 @@ describe("Code tab → Editor", () => {
       );
     }
     const { rerender } = render(<Page shown />);
-    await userEvent.click(await screen.findByRole("button", { name: "src/" }));
-    await screen.findByRole("button", { name: "main.rs" });
+    await userEvent.click(await screen.findByRole("tab", { name: "src/" }));
+    await screen.findByRole("tab", { name: "main.rs" });
     api.codeFilesList.mockImplementation((p) => (p === "src" ? Promise.reject("That folder isn't there.") : Promise.resolve(ROOT)));
     rerender(<Page shown={false} />);
     rerender(<Page shown />);
-    expect(await screen.findByRole("button", { name: "src/" })).toBeInTheDocument();
+    expect(await screen.findByRole("tab", { name: "src/" })).toBeInTheDocument();
     expect(api.codeFilesList.mock.calls).toEqual([[""], ["src"], ["src"], [""]]);
     expect(screen.queryByRole("status")).toBeNull();
   });

@@ -1,0 +1,1 @@
+- Code file browser: filter box, breadcrumb, Ctrl+P quick-open (match-sorter), and vertical arrow-key roving.

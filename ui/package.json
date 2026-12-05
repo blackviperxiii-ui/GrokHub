@@ -30,6 +30,7 @@
     "shot:card-0-162": "node e2e/card-0-162-firstrun-lean-rail-shot.mjs",
     "shot:card-0-164": "node e2e/card-0-164-error-card-shot.mjs",
     "shot:card-0-173": "node e2e/card-0-173-search-shot.mjs",
+    "shot:card-0-174": "node e2e/card-0-174-code-browser.mjs",
     "layout-sweep": "node e2e/layout-sweep.mjs",
     "colorshare": "node e2e/colorshare.mjs"
   },
