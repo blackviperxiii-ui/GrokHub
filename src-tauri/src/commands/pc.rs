@@ -5,8 +5,8 @@ use tauri::{AppHandle, Manager, State};
 #[cfg(desktop)]
 use crate::pc_files_run;
 use crate::{
-    attach, composer_ghost, home_assistant, model_client, model_mods, off_main, pc_files,
-    pc_helpers, screenshot_offer, stage_paths, ShellState,
+    attach, composer_ghost, home_assistant, home_matter, model_client, model_mods, off_main,
+    pc_files, pc_helpers, screenshot_offer, stage_paths, ShellState,
 };
 
 /// The composer's screenshot offer: one look at the watched folders, off
@@ -180,6 +180,31 @@ pub(crate) async fn set_home_assistant_token(
 pub(crate) async fn test_home_assistant(state: State<'_, ShellState>) -> Result<String, String> {
     let dir = state.config_dir.clone();
     off_main(move || home_assistant::test_connection(&dir)).await?
+}
+
+/// Passive read-only Matter / Thread LAN browse for the Add a device panel.
+#[tauri::command]
+pub(crate) async fn get_home_matter(
+    state: State<'_, ShellState>,
+) -> Result<home_matter::HomeMatterView, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || home_matter::scan_view_in(&dir)).await
+}
+
+/// Join / commission a Matter device with an 11-digit pairing code.
+#[tauri::command]
+pub(crate) async fn commission_home_matter(
+    state: State<'_, ShellState>,
+    code: String,
+) -> Result<home_matter::CommissionResult, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || home_matter::commission(&dir, &code)).await
+}
+
+/// Normalize an 11-digit Matter pairing code (no commission).
+#[tauri::command]
+pub(crate) async fn check_matter_pairing_code(code: String) -> Result<String, String> {
+    off_main(move || home_matter::check_pairing_code(&code)).await?
 }
 
 /// Turn one of those switches on or off (`downloadsTidy`, `modelDrop`,

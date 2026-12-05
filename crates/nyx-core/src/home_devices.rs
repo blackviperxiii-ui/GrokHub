@@ -223,6 +223,157 @@ pub fn exposes(kind: DeviceKind, action: Action) -> bool {
     }
 }
 
+/// Parsed Matter endpoint from a device id's `id` part (`<fabric>:<node>:<endpoint>`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct MatterEndpoint {
+    pub fabric_id: String,
+    pub node_id: String,
+    pub endpoint: u32,
+}
+
+impl MatterEndpoint {
+    /// Parse `fab:node:1` (the id after the `matter:` backend prefix).
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let raw = raw.trim();
+        let mut parts: Vec<&str> = raw.split(':').collect();
+        if parts.len() < 2 {
+            return Err(format!(
+                "matter device id needs fabric:node:endpoint (got {raw:?})"
+            ));
+        }
+        let endpoint_raw = if parts.len() >= 3 {
+            parts.pop().ok_or_else(|| {
+                format!("matter device id needs fabric:node:endpoint (got {raw:?})")
+            })?
+        } else {
+            "1"
+        };
+        let node_id = parts
+            .pop()
+            .ok_or_else(|| {
+                format!("matter device id needs fabric:node:endpoint (got {raw:?})")
+            })?
+            .to_string();
+        let fabric_id = parts.join(":");
+        if fabric_id.is_empty() || node_id.is_empty() {
+            return Err(format!(
+                "matter device id needs non-empty fabric and node (got {raw:?})"
+            ));
+        }
+        let endpoint: u32 = endpoint_raw.parse().map_err(|_| {
+            format!("matter endpoint must be a number (got {endpoint_raw:?})")
+        })?;
+        Ok(Self {
+            fabric_id,
+            node_id,
+            endpoint,
+        })
+    }
+}
+
+/// Cluster + command for a Matter invoke (args filled by the caller when needed).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MatterInvoke {
+    pub cluster: &'static str,
+    pub command: &'static str,
+}
+
+/// Map a named home action to a Matter cluster command.
+///
+/// Door Lock: every command other than `LockDoor` is unlock-class at the tools
+/// layer (PhysicalAccess). Unknown cover kinds stay hard via [`exposes`].
+pub fn matter_invoke(action: Action) -> Result<MatterInvoke, String> {
+    Ok(match action {
+        Action::SetPower { on: true } => MatterInvoke {
+            cluster: "OnOff",
+            command: "On",
+        },
+        Action::SetPower { on: false } => MatterInvoke {
+            cluster: "OnOff",
+            command: "Off",
+        },
+        Action::SetLevel { .. } => MatterInvoke {
+            cluster: "LevelControl",
+            command: "MoveToLevel",
+        },
+        Action::SetColor => MatterInvoke {
+            cluster: "ColorControl",
+            command: "MoveToHueAndSaturation",
+        },
+        Action::SetTemperature => MatterInvoke {
+            cluster: "Thermostat",
+            command: "SetpointRaiseLower",
+        },
+        Action::Lock => MatterInvoke {
+            cluster: "DoorLock",
+            command: "LockDoor",
+        },
+        Action::Unlock => MatterInvoke {
+            cluster: "DoorLock",
+            command: "UnlockDoor",
+        },
+        Action::OpenCover { .. } => MatterInvoke {
+            cluster: "WindowCovering",
+            command: "UpOrOpen",
+        },
+        Action::CloseCover => MatterInvoke {
+            cluster: "WindowCovering",
+            command: "DownOrClose",
+        },
+        Action::Arm { .. } => MatterInvoke {
+            cluster: "ArmDisarm",
+            command: "Arm",
+        },
+        Action::Disarm => MatterInvoke {
+            cluster: "ArmDisarm",
+            command: "Disarm",
+        },
+        Action::RunScene => {
+            return Err("Matter scenes are not wired yet".into());
+        }
+    })
+}
+
+/// Message key when AddNOC fails because the device has no free fabric slot.
+pub const FABRIC_SLOTS_FULL: &str = "fabric_slots_full";
+
+/// Plain text for [`FABRIC_SLOTS_FULL`].
+pub const FABRIC_SLOTS_FULL_MESSAGE: &str =
+    "This device's fabric table is full, so Nyx Agent cannot join. Remove an unused Matter fabric on the device (Apple Home, Google Home, or another app), then try again.";
+
+/// Map a commission / AddNOC failure to a stable message key, if known.
+pub fn commission_error_key(code: &str, message: &str) -> Option<&'static str> {
+    let code = code.trim();
+    let message_l = message.to_ascii_lowercase();
+    if code == FABRIC_SLOTS_FULL
+        || message_l.contains("fabric_slots_full")
+        || message_l.contains("table full")
+        || message_l.contains("no space for fabric")
+        || message_l.contains("fabric table")
+        || message_l.contains("max fabrics")
+        || (message_l.contains("addnoc") && message_l.contains("full"))
+    {
+        Some(FABRIC_SLOTS_FULL)
+    } else {
+        None
+    }
+}
+
+/// Normalize an 11-digit Matter manual pairing code. Strips spaces and dashes.
+/// Returns the digit string, or an error when the length is not 11.
+pub fn normalize_pairing_code(raw: &str) -> Result<String, String> {
+    let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.len() == 11 {
+        Ok(digits)
+    } else {
+        Err(format!(
+            "pairing code must be 11 digits (got {} digit{})",
+            digits.len(),
+            if digits.len() == 1 { "" } else { "s" }
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -298,6 +449,39 @@ mod tests {
         assert_eq!(id.backend, Backend::Matter);
         assert_eq!(id.id, "fab:node:1");
         assert_eq!(id.to_string(), "matter:fab:node:1");
+    }
+
+    #[test]
+    fn acceptance_pairing_code_normalize_and_refuse() {
+        assert_eq!(
+            normalize_pairing_code("3497-011-2332").unwrap(),
+            "34970112332"
+        );
+        assert!(normalize_pairing_code("1234").is_err());
+    }
+
+    #[test]
+    fn acceptance_addnoc_table_full_maps_to_fabric_slots_full() {
+        assert_eq!(
+            commission_error_key("fabric_slots_full", "anything"),
+            Some(FABRIC_SLOTS_FULL)
+        );
+        assert_eq!(
+            commission_error_key("error", "AddNOC failed: table full"),
+            Some(FABRIC_SLOTS_FULL)
+        );
+        assert_eq!(commission_error_key("pase_failed", "bad code"), None);
+    }
+
+    #[test]
+    fn matter_endpoint_and_unlock_invoke() {
+        let ep = MatterEndpoint::parse("fab:1:1").unwrap();
+        assert_eq!(ep.fabric_id, "fab");
+        assert_eq!(ep.node_id, "1");
+        assert_eq!(ep.endpoint, 1);
+        let inv = matter_invoke(Action::Unlock).unwrap();
+        assert_eq!(inv.cluster, "DoorLock");
+        assert_eq!(inv.command, "UnlockDoor");
     }
 
     #[test]

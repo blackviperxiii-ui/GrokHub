@@ -25,11 +25,11 @@
 - Sealing after a sha256 mismatch.
 
 ## What depends on it
-- Future Home Matter tools and Add-a-device UI (Orders after 0.144).
+- [matter-backend](matter-backend.md) (named home tools + Add a device).
 
 ## Non-obvious
 - `MATTER_VIRTUAL=1` embeds an OnOff device for the `34970112332` round trip.
-- Bad pairing codes must return error code `pase_failed`.
+- Bad codes → `pase_failed`; full fabric AddNOC → `fabric_slots_full`.
 
 ## See also
-- [home-lan](home-lan.md), [home-assistant](home-assistant.md)
+- [home-lan](home-lan.md), [home-assistant](home-assistant.md), [matter-backend](matter-backend.md)

@@ -261,6 +261,12 @@ pub use tools::home_assistant::{
     ScriptBody as HomeScriptBody, ScriptStep as HomeScriptStep, OFF_MSG as HOME_ASSISTANT_OFF,
 };
 pub use tools::home_device_change::DeviceTarget as HomeDeviceTarget;
+pub use tools::home_matter::{
+    available as home_matter_available, clear_host as clear_home_matter_host,
+    commission_pairing_code, register_device as register_matter_device,
+    set_host as set_home_matter_host, set_kind as set_matter_device_kind, MatterCommissionError,
+    MatterOps, OFF_MSG as HOME_MATTER_OFF,
+};
 pub use tools::lsp::{shutdown_all as lsp_shutdown_all, shutdown_session as lsp_shutdown_session};
 pub use tools::mods::{set_host as set_mods_host, ModsOps};
 pub use tools::{
