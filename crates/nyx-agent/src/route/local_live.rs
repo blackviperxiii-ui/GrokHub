@@ -291,6 +291,7 @@ pub fn routing_reason(rules: &[String], handoff_rule: Option<&str>) -> &'static 
             "handoff:credit" => "cloud account is out of credit",
             "handoff:auth" => "cloud sign-in or API key was refused",
             "handoff:free_cap" => "cloud free tier hit its limit",
+            "handoff:refused" => "the online model declined this task",
             _ => "cloud model was unavailable",
         }
     } else if has("local:cloud_down") {

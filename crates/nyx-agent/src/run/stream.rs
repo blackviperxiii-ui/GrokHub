@@ -272,6 +272,19 @@ pub(super) fn stream_and_decode_step(
                 None => on_event(LoopEvent::Thought(text)),
             },
             StreamEvent::RateWait(wait) => on_event(LoopEvent::Thought(rate_wait_note(wait))),
+            // An online refusal is answered again on this computer's model:
+            // what it streamed leaves the chat, and the step keeps only the
+            // new answer.
+            StreamEvent::DraftDropped => {
+                let showed = !prepared.hold_stream && !shown.is_empty();
+                shown.clear();
+                held_text.clear();
+                tool_tags = nyx_core::tool_tags::ToolTagFilter::new();
+                think_tags = nyx_core::ThinkTagFold::new();
+                if showed {
+                    on_event(LoopEvent::DraftDropped);
+                }
+            }
         },
         prepared.class,
     );

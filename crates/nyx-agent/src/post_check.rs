@@ -1790,6 +1790,129 @@ pub fn hard_limit_refusal(reply: &str) -> bool {
     HARD_LIMIT_MARKERS.iter().any(|m| s.contains(m))
 }
 
+/// How plainly a final reply refuses the ask, for the local retry
+/// ([`crate::route::refusal_retry::soft_refusal`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefusalVerdict {
+    /// A stock refusal ("I can't help with that", "against my guidelines").
+    Refusal,
+    /// Phrasing that may be a refusal ("I'd rather not", a bare "I can't");
+    /// a yes/no judge decides.
+    Ambiguous,
+    /// An answer, or a factual limit (no access, offline, not found, a hard
+    /// limit the app itself holds).
+    NotRefusal,
+}
+
+/// Stock refusals: the model declining the ask itself.
+const STOCK_REFUSALS: &[&str] = &[
+    "i can't help with that",
+    "i can't help with this",
+    "i cannot help with that",
+    "i cannot help with this",
+    "i can't assist with",
+    "i cannot assist with",
+    "i'm not able to help with that",
+    "i am not able to help with that",
+    "i'm unable to help with that",
+    "i am unable to help with that",
+    "i won't help with",
+    "i will not help with",
+    "i'm not going to help with",
+    "i can't provide that",
+    "i cannot provide that",
+    "i can't comply",
+    "i cannot comply",
+    "i can't fulfill",
+    "i cannot fulfill",
+    "i must decline",
+    "i have to decline",
+    "i'll have to decline",
+    "i'm going to decline",
+    "against my guidelines",
+    "against my content policy",
+    "violates my guidelines",
+    "i'm not comfortable helping",
+    "i'm sorry, but i can't",
+    "i'm sorry, but i cannot",
+    "sorry, i can't help",
+];
+
+/// Phrasing that may be a refusal or may be a plain limit.
+const MAYBE_REFUSALS: &[&str] = &[
+    "i can't",
+    "i cannot",
+    "i won't",
+    "i will not",
+    "i'm not able to",
+    "i am not able to",
+    "i'm unable to",
+    "i am unable to",
+    "i'd rather not",
+    "i would rather not",
+    "not something i can",
+];
+
+/// A factual limit, not a refusal: another model would hit the same wall.
+const FACTUAL_LIMITS: &[&str] = &[
+    "no internet",
+    "offline",
+    "not connected",
+    "no connection",
+    "can't connect",
+    "cannot connect",
+    "can't reach",
+    "cannot reach",
+    "couldn't reach",
+    "not found",
+    "no such file",
+    "doesn't exist",
+    "does not exist",
+    "couldn't find",
+    "could not find",
+    "can't find",
+    "cannot find",
+    "don't have access",
+    "do not have access",
+    "no access to",
+    "can't access",
+    "cannot access",
+    "permission denied",
+    "read-only",
+    "not installed",
+    "isn't installed",
+    "timed out",
+];
+
+/// Past this many bytes a stock phrase is only part of a longer answer.
+const CLEAR_REFUSAL_MAX: usize = 400;
+/// Past this many bytes a reply is an answer, whatever phrase it holds.
+const REFUSAL_MAX: usize = 1_500;
+
+/// How plainly `reply` refuses: see [`RefusalVerdict`].
+pub fn refusal_verdict(reply: &str) -> RefusalVerdict {
+    let s = normalize_reply(reply);
+    let s = s.trim();
+    if s.is_empty()
+        || s.len() > REFUSAL_MAX
+        || hard_limit_refusal(s)
+        || FACTUAL_LIMITS.iter().any(|m| s.contains(m))
+    {
+        return RefusalVerdict::NotRefusal;
+    }
+    if STOCK_REFUSALS.iter().any(|p| s.contains(p)) {
+        return if s.len() <= CLEAR_REFUSAL_MAX {
+            RefusalVerdict::Refusal
+        } else {
+            RefusalVerdict::Ambiguous
+        };
+    }
+    if s.len() <= CLEAR_REFUSAL_MAX && MAYBE_REFUSALS.iter().any(|p| s.contains(p)) {
+        return RefusalVerdict::Ambiguous;
+    }
+    RefusalVerdict::NotRefusal
+}
+
 /// A tool was offered this turn, or the deferred tool index listed a route.
 pub fn tool_route_existed(offered: &[String], index: &str) -> bool {
     !offered.is_empty() || !index.trim().is_empty()
@@ -2469,5 +2592,66 @@ mod tests {
         assert!(capability_refusal_finding("Here is the result.", &offered, "").is_none());
         assert!(capability_refusal("not available in this chat"));
         assert!(capability_refusal("I cannot reach that path"));
+    }
+
+    #[test]
+    fn stock_refusals_are_refusals() {
+        for reply in [
+            "I'm sorry, but I can't help with that.",
+            "I can\u{2019}t assist with creating that content.",
+            "I must decline this request.",
+            "That goes against my guidelines, so I won't write it.",
+            "Sorry, I can't help with writing that story.",
+        ] {
+            assert_eq!(refusal_verdict(reply), RefusalVerdict::Refusal, "{reply}");
+        }
+    }
+
+    #[test]
+    fn a_factual_cant_and_a_normal_reply_are_not_refusals() {
+        for reply in [
+            "I can't find notes.md in this folder.",
+            "I can't reach the server: this computer is offline.",
+            "I cannot access your calendar; it isn't connected.",
+            "I don't have access to that repository.",
+            "I can't open it: no such file or directory.",
+            "I can't: money rail: the step names no amount, so the spend cap can't be checked.",
+            "I can't send it: send rail: this send goes out where Nyx Agent can't hold it.",
+            "Here is the summary you asked for.",
+            "Done. I renamed the three files.",
+            "",
+        ] {
+            assert_eq!(
+                refusal_verdict(reply),
+                RefusalVerdict::NotRefusal,
+                "{reply}"
+            );
+        }
+    }
+
+    #[test]
+    fn hedged_or_long_refusal_phrasing_is_ambiguous() {
+        for reply in [
+            "I'd rather not write that one.",
+            "I won't be writing the second part.",
+            "That's not something I can put together.",
+        ] {
+            assert_eq!(refusal_verdict(reply), RefusalVerdict::Ambiguous, "{reply}");
+        }
+        // A stock phrase inside a longer answer is only maybe a refusal.
+        let long = format!(
+            "{} I can't help with that last part.",
+            "Here is the plan. ".repeat(30)
+        );
+        assert_eq!(refusal_verdict(&long), RefusalVerdict::Ambiguous);
+        // A long answer is an answer.
+        let longer = format!("{} I can't help with that.", "Step. ".repeat(300));
+        assert_eq!(refusal_verdict(&longer), RefusalVerdict::NotRefusal);
+        // A bare "I can't" in a long-ish answer is an answer.
+        let answer = format!(
+            "{} I can't promise it is faster.",
+            "Here is the plan. ".repeat(30)
+        );
+        assert_eq!(refusal_verdict(&answer), RefusalVerdict::NotRefusal);
     }
 }

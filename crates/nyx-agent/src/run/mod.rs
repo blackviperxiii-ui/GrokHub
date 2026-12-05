@@ -337,6 +337,9 @@ struct TurnState {
     unread_noted: bool,
     /// A capability-refusal reply was sent back once with the tool index.
     capability_refus_noted: bool,
+    /// An online model's refusal ran again on this computer's model (or had
+    /// no local model to go to); a task does this once.
+    refusal_retried: bool,
     announced_repair: bool,
     require_tool_next: bool,
     /// A chat-only turn whose model reached for a tool: the step ran again
@@ -462,6 +465,7 @@ impl TurnState {
             announced_noted: false,
             unread_noted: false,
             capability_refus_noted: false,
+            refusal_retried: false,
             announced_repair: false,
             require_tool_next: false,
             tools_forced: false,

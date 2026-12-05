@@ -2355,7 +2355,7 @@ fn an_18_plus_chat_keeps_answering_after_its_local_model_is_unloaded() {
             &mut |ev| match ev {
                 StreamEvent::TextDelta(t) => shown.push_str(&t),
                 StreamEvent::ReasoningDelta(t) => thought.push_str(&t),
-                StreamEvent::RateWait(_) => {}
+                StreamEvent::RateWait(_) | StreamEvent::DraftDropped => {}
             },
             class,
         );
@@ -3718,7 +3718,7 @@ fn the_switch_line_shows_on_work_turns_and_never_on_small_talk() {
             &mut |ev| match ev {
                 StreamEvent::TextDelta(t) => shown.push_str(&t),
                 StreamEvent::ReasoningDelta(t) => thought.push_str(&t),
-                StreamEvent::RateWait(_) => {}
+                StreamEvent::RateWait(_) | StreamEvent::DraftDropped => {}
             },
             "chat:default",
         )

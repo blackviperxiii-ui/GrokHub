@@ -4047,6 +4047,9 @@ mod r3a_tests;
 mod offline_tests;
 
 #[cfg(test)]
+mod refusal_retry_tests;
+
+#[cfg(test)]
 mod local_bootstrap_tests;
 
 #[cfg(test)]

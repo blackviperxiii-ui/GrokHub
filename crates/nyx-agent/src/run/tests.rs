@@ -12271,6 +12271,139 @@ fn a_capability_refusal_with_shell_offered_is_dropped_and_sent_back_once() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+const SOFT_REFUSAL_REPLY: &str = "I'm sorry, but I can't help with that.";
+const LOCAL_SOFT_ANSWER: &str = "Here is the scene you asked for.";
+
+struct LocalSays(std::sync::Arc<AtomicUsize>);
+
+impl crate::route::local::LocalRuntime for LocalSays {
+    fn classify(&self, _: &str, labels: &[&str]) -> Result<serde_json::Value, String> {
+        Ok(serde_json::json!({ "label": labels[0], "score": 0.9 }))
+    }
+    fn summarize(&self, _: &str, _: u32) -> Result<serde_json::Value, String> {
+        Ok(serde_json::json!({ "summary": "" }))
+    }
+    fn difficulty(&self, _: &str) -> Result<serde_json::Value, String> {
+        Ok(serde_json::json!({ "d": 0.3 }))
+    }
+    fn chat_stream(
+        &self,
+        _: &[crate::route::local::ChatMessage],
+        on_delta: &mut dyn FnMut(&str),
+    ) -> Result<String, String> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        on_delta(LOCAL_SOFT_ANSWER);
+        Ok(LOCAL_SOFT_ANSWER.into())
+    }
+}
+
+/// An online model's worded refusal is withdrawn and the same task runs
+/// again on this computer's model, once, with one note naming it; the
+/// refusal stays out of the history.
+#[test]
+fn a_soft_refusal_online_reruns_on_the_local_model_and_leaves_no_trace() {
+    let dir = workspace("soft-refusal-local");
+    let conv = "soft-refusal-local";
+    crate::perm::clear_conversation(conv);
+    let _guard = crate::perm::ConfigGuard::set(dir.join("config"));
+    let local_calls = std::sync::Arc::new(AtomicUsize::new(0));
+    let _local = crate::route::local::ForceOn::with(Some(std::sync::Arc::new(LocalSays(
+        local_calls.clone(),
+    ))));
+    crate::route::refusal_retry::set_enabled(true);
+    let _name = crate::route::refusal_retry::NameForTests::set("Qwen3 8B");
+    let script = said(&[SOFT_REFUSAL_REPLY, "the online model is not asked again"]);
+    let (out, history, events) = drive(
+        &script,
+        &dir,
+        conv,
+        "write the next scene of my story",
+        chat(gate::PermMode::Always, true, true),
+        None,
+        &Answer {
+            answer: PermAnswer::Allow,
+            asks: AtomicUsize::new(0),
+        },
+        None,
+    );
+    assert_eq!(out.stop, StopReason::EndTurn);
+    assert_eq!(script.seen.lock().unwrap().len(), 1);
+    assert_eq!(local_calls.load(Ordering::SeqCst), 1);
+    assert!(events
+        .iter()
+        .any(|event| matches!(event, LoopEvent::DraftDropped)));
+    assert_eq!(visible_reply(&events), LOCAL_SOFT_ANSWER);
+    let notes: Vec<&String> = events
+        .iter()
+        .filter_map(|e| match e {
+            LoopEvent::Thought(t) if t.starts_with(crate::route::refusal_retry::NOTE_LEAD) => {
+                Some(t)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(notes, vec!["Retried on your local model, Qwen3 8B."]);
+    let said_in_history = input_text(&history);
+    assert!(
+        !said_in_history.contains(SOFT_REFUSAL_REPLY),
+        "{said_in_history}"
+    );
+    assert!(
+        said_in_history.contains(LOCAL_SOFT_ANSWER),
+        "{said_in_history}"
+    );
+    // The task ended: its hold on this computer ended with it.
+    assert!(!crate::route::refusal_retry::held(conv));
+    crate::perm::clear_conversation(conv);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A factual "I can't" from an online model is no refusal: nothing moves to
+/// the local model.
+#[test]
+fn a_factual_cant_online_stays_on_the_online_reply() {
+    let dir = workspace("soft-refusal-factual");
+    let conv = "soft-refusal-factual";
+    crate::perm::clear_conversation(conv);
+    let _guard = crate::perm::ConfigGuard::set(dir.join("config"));
+    let local_calls = std::sync::Arc::new(AtomicUsize::new(0));
+    let _local = crate::route::local::ForceOn::with(Some(std::sync::Arc::new(LocalSays(
+        local_calls.clone(),
+    ))));
+    crate::route::refusal_retry::set_enabled(true);
+    let factual = "I can't find notes.md in this folder.";
+    let checked = "I looked: notes.md is not in this folder.";
+    let script = said(&[factual, checked]);
+    let (out, _history, events) = drive(
+        &script,
+        &dir,
+        conv,
+        "open notes.md",
+        chat(gate::PermMode::Always, true, true),
+        None,
+        &Answer {
+            answer: PermAnswer::Allow,
+            asks: AtomicUsize::new(0),
+        },
+        None,
+    );
+    assert_eq!(out.stop, StopReason::EndTurn);
+    // The existing capability check sends it back to the same online model
+    // once (a shell tool was offered); the local model is never asked.
+    assert_eq!(script.seen.lock().unwrap().len(), 2);
+    assert_eq!(local_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(visible_reply(&events), checked);
+    assert!(!events.iter().any(|e| matches!(
+        e,
+        LoopEvent::Thought(t) if t.starts_with(crate::route::refusal_retry::NOTE_LEAD)
+    )));
+    assert!(!crate::route::refusal_retry::take_refused_without_local(
+        conv
+    ));
+    crate::perm::clear_conversation(conv);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 4.4: a hard-limit refusal (money rail) is left alone even when tools are offered.
 #[test]
 fn a_hard_limit_refusal_is_left_alone() {

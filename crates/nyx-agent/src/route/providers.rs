@@ -1485,6 +1485,18 @@ fn u64_at(v: &Value, path: &[&str]) -> u64 {
     path.iter().fold(v, |v, k| &v[*k]).as_u64().unwrap_or(0)
 }
 
+/// The OpenAI-compatible `finish_reason` (and the Responses API's
+/// `incomplete_details.reason`) for a reply the host's content filter stopped.
+pub const CONTENT_FILTER: &str = "content_filter";
+
+/// A reply the provider's content filter stopped: the model declining, the
+/// same error class as Anthropic's `refusal` stop reason.
+pub fn content_filter_refusal() -> ClientError {
+    ClientError::Refused {
+        message: "its content filter stopped the reply".into(),
+    }
+}
+
 /// A `/chat/completions` answer as a turn. OpenRouter's `usage.cost` (USD)
 /// becomes ticks. The reply's `model` is not read: which model or endpoint
 /// answered never reaches the chat.
@@ -1527,6 +1539,9 @@ pub fn parse_openai_reply(body: &str) -> Result<TurnOutput, ClientError> {
     // Cut off at the output limit: the run loop holds its tool calls, and with
     // no answer text the router reads it as a spent budget (E14).
     let truncated = v["choices"][0]["finish_reason"].as_str() == Some("length");
+    if v["choices"][0]["finish_reason"].as_str() == Some(CONTENT_FILTER) {
+        return Err(content_filter_refusal());
+    }
     Ok(TurnOutput {
         truncated,
         truncate_reason: truncated.then(|| "max_output_tokens".to_string()),
@@ -1938,6 +1953,9 @@ impl OpenAiStream {
         if reason == "length" {
             self.out.truncated = true;
             self.out.truncate_reason = Some("max_output_tokens".into());
+        }
+        if reason == CONTENT_FILTER {
+            return Err(content_filter_refusal());
         }
         self.out.calls = std::mem::take(&mut self.tools)
             .into_values()
@@ -2966,6 +2984,42 @@ mod tests {
         assert_eq!(frames[0]["n"], 1);
         assert_eq!(frames[1]["n"], 2);
         assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn an_openai_content_filter_finish_is_a_refusal_even_after_text_showed() {
+        let refused = ClientError::Refused {
+            message: "its content filter stopped the reply".into(),
+        };
+        let raw = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Sure, here\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"content_filter\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let mut st = OpenAiStream::default();
+        let mut shown = String::new();
+        read_stream(
+            Cursor::new(raw.as_bytes().to_vec()),
+            &CancelToken::new(),
+            &mut |ev| {
+                if let StreamEvent::TextDelta(t) = ev {
+                    shown.push_str(&t);
+                }
+            },
+            &mut st,
+        )
+        .unwrap();
+        assert_eq!(shown, "Sure, here");
+        let was_shown = st.shown;
+        let err = st
+            .finish()
+            .map_err(|e| cut_off_if_shown(was_shown, e))
+            .unwrap_err();
+        assert_eq!(err, refused);
+        let whole = r#"{"choices":[{"message":{"content":""},"finish_reason":"content_filter"}]}"#;
+        assert_eq!(parse_openai_reply(whole).unwrap_err(), refused);
+        let stop = r#"{"choices":[{"message":{"content":"Hi"},"finish_reason":"stop"}]}"#;
+        assert_eq!(parse_openai_reply(stop).unwrap().text, "Hi");
     }
 
     #[test]

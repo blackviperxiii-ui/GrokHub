@@ -1079,6 +1079,45 @@ mod tests {
         );
     }
 
+    /// A task moved to this computer's model after an online refusal keeps
+    /// every rail: the gate reads the step, never which model wrote it.
+    #[test]
+    fn a_refused_task_on_the_local_model_still_hits_the_send_rail_and_hard_floor() {
+        let _local = crate::route::live::StepOnDeviceForTests::set(true);
+        crate::route::refusal_retry::hold("gate-refusal-local");
+        assert!(crate::route::refusal_retry::held("gate-refusal-local"));
+        let always = gate(PermMode::Always, false, true, true);
+        assert_eq!(
+            decide_with(&always, "hard_send_stub", "{}", true, None, Path::new("."), None),
+            Decision::Refuse("send rail: this send goes out where Nyx Agent can't hold it for Undo, count it or check its recipient; send it with a connector's send tool".into())
+        );
+        assert_eq!(
+            decide_with(
+                &always,
+                "drive__delete_file",
+                "{}",
+                true,
+                None,
+                Path::new("."),
+                None
+            ),
+            Decision::Refuse(crate::harness::BACKUP_RAIL.into())
+        );
+        assert_eq!(
+            decide_with(
+                &always,
+                "run_terminal_command",
+                r#"{"command":"rm -rf /"}"#,
+                true,
+                None,
+                Path::new("."),
+                None,
+            ),
+            Decision::Refuse("hard floor: rm -rf /".into())
+        );
+        crate::route::refusal_retry::release("gate-refusal-local");
+    }
+
     #[test]
     fn hard_floor_refuses_without_ask() {
         let always = gate(PermMode::Always, false, true, true);
