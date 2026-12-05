@@ -1,0 +1,1 @@
+- Smart-home device registry types and physical-access `exposes` table in shared core (no live HA change).
