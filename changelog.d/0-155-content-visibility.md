@@ -1,0 +1,1 @@
+- UI: apply content-visibility:auto with contain-intrinsic-size on Memory, Library, Marketplace, Skills, Learned, and Workboard list rows (drag opt-out on Workboard).
