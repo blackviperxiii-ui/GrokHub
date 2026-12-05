@@ -5483,6 +5483,22 @@ a.feed-title:focus-visible {
   box-shadow: 0 6px 20px rgb(0 0 0 / 16%);
 }
 
+/* Shared Menu viewport flip (placeMenuInViewport). */
+.feed-menu[data-align="start"] {
+  left: 0;
+  right: auto;
+}
+
+.feed-menu[data-align="end"] {
+  left: auto;
+  right: 0;
+}
+
+.feed-menu[data-side="top"] {
+  top: auto;
+  bottom: 100%;
+}
+
 /* Nested hover submenu panel (Menu.tsx SubMenu). Theme tokens only. */
 .menu-submenu {
   position: relative;
@@ -7470,6 +7486,16 @@ button.primary:not(.quick-chip) {
   --bw: 1px;
   background: var(--panel);
   box-shadow: 0 6px 20px rgb(0 0 0 / 16%);
+}
+
+.board-menu[data-align="end"] {
+  left: auto;
+  right: 0;
+}
+
+.board-menu[data-side="top"] {
+  top: auto;
+  bottom: 100%;
 }
 
 .board-menu button {

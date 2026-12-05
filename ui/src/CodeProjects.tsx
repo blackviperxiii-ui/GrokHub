@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type MouseEvent as ReactMouseEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent, type MouseEvent as ReactMouseEvent } from "react";
 import {
   claudeSessionImport,
   claudeSessionPick,
@@ -749,20 +749,6 @@ function SessionMenu({
   useEffect(() => {
     first.current?.focus();
   }, []);
-  // The row's overflow sits on the right edge of the Code side panel. Pull the
-  // fixed menu back inside the window so Archive and Delete stay readable.
-  useLayoutEffect(() => {
-    const el = ref.current;
-    if (!el) return;
-    const box = el.getBoundingClientRect();
-    const pad = 8;
-    const right = window.innerWidth - pad;
-    const bottom = window.innerHeight - pad;
-    const dx = box.right > right ? right - box.right : box.left < pad ? pad - box.left : 0;
-    const dy = box.bottom > bottom ? bottom - box.bottom : box.top < pad ? pad - box.top : 0;
-    if (dx !== 0) el.style.left = `${box.left + dx}px`;
-    if (dy !== 0) el.style.top = `${box.top + dy}px`;
-  }, [at.x, at.y, ref]);
   return (
     <Menu
       ref={ref}
