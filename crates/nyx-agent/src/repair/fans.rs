@@ -131,6 +131,7 @@ pub fn fan_backend(
 ) -> FanBackend {
     match os {
         Os::Windows => FanBackend::Vendor,
+        Os::Mac => FanBackend::Unsupported,
         Os::Linux if has_bin("coolercontrold") => FanBackend::CoolerControl,
         Os::Linux if channels.is_empty() => FanBackend::Unsupported,
         Os::Linux => FanBackend::Hwmon(channels),

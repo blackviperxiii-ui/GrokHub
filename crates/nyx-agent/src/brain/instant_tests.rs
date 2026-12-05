@@ -129,9 +129,9 @@ fn every_phrase_routes_to_its_row() {
         for phrase in row.phrases {
             assert!(seen.insert(*phrase), "{phrase:?} is listed twice");
             assert_eq!(normalize(phrase).as_deref(), Some(*phrase), "{phrase:?}");
-            for os in [Os::Linux, Os::Windows] {
+            for os in [Os::Linux, Os::Windows, Os::Mac] {
                 let want = match os {
-                    Os::Linux => row.linux,
+                    Os::Linux | Os::Mac => row.linux,
                     Os::Windows => row.windows,
                 };
                 assert_eq!(

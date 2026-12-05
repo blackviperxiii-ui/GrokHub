@@ -2,7 +2,7 @@
 
 ## Owns
 - Spike-8b diagnose (pillar P6 step 1): "something's wrong with my computer", `/diagnose`, or the native `diagnose` tool runs fixed read-only probes and answers in plain words. Diagnose itself writes nothing to the system.
-- Spike-9 fix (pillar P6 steps 2–4): `plans_for` turns warning findings into `FixPlan`s (what, why, undo, risk; empty ones are rejected). Rules classify each step through `harness::decide(Step::Repair)`. `repair_apply` begins an `ApplyRun` (attended only), writes the `restore_point` span, drives `next_action` for each step and the re-check, and returns the checklist; `repair_undo` restores by `run_id`. Elevated steps use `repair/elevate.rs` → `crate::elevate` (pkexec / UAC); hard-floor steps never run.
+- Spike-9 fix (pillar P6 steps 2–4): `plans_for` turns warning findings into `FixPlan`s (what, why, undo, risk; empty ones are rejected). Rules classify each step through `harness::decide(Step::Repair)`. `repair_apply` begins an `ApplyRun` (attended only), writes the `restore_point` span, drives `next_action` for each step and the re-check, and returns the checklist; `repair_undo` restores by `run_id`. Elevated steps use `repair/elevate.rs` → `crate::elevate` (pkexec / UAC / osascript); hard-floor steps never run.
 - Probes are ids (`ProbeId`), never commands. `probe_spec_with` maps each id to one program and argv per `Os`, run by `run_spec` with no shell, a 10 s `PROBE_TIMEOUT`, and `OUTPUT_CAP` per stream.
 ## Quick commands
 - `cargo test -p nyx-agent repair::` (classifier, fixtures, gate, redaction, timeout)
@@ -27,6 +27,6 @@
 ## Non-obvious
 - Diagnose never elevates: a probe marked `needs_admin` (zypper verify) is skipped with "needs admin, skipped". Apt uses `dpkg --audit` because `apt-get check` takes the dpkg lock.
 - Findings are worded by the interpreter, so diagnose makes no model call. The first sentence never names a command.
-- Fix steps never type a password: elevated plans keep the raw command and an `elevated` flag; `repair/elevate.rs` calls `root_sh` / `admin_ps`. `Elevated::Dismissed` → `StepMark::Skipped`. macOS says not yet. `sudo -S` or `--stdin` is hard credentials. A failed snapshot step keeps going on the file backup. Undo can't roll a snapshot back. `system_state` is on with no grant step (`ConsentLedger::scope_grant` answers a built-in `default-system-state` grant, never a ledger line; Settings → Permissions can revoke it); a revoked `system_state` line, or a locked or damaged ledger, means zero probes and `SCOPE_ASK`.
+- Fix steps never type a password: elevated plans keep the raw command and an `elevated` flag; `repair/elevate.rs` calls `root_sh` / `admin_ps` / `admin_sh`. `Elevated::Dismissed` → `StepMark::Skipped`. macOS uses `Os::Mac` probes and osascript elevation; Time Machine is not a scripted snapshot backend (file backup only). `sudo -S` or `--stdin` is hard credentials. A failed snapshot step keeps going on the file backup. Undo can't roll a snapshot back. `system_state` is on with no grant step (`ConsentLedger::scope_grant` answers a built-in `default-system-state` grant, never a ledger line; Settings → Permissions can revoke it); a revoked `system_state` line, or a locked or damaged ledger, means zero probes and `SCOPE_ASK`.
 ## See also
 - [harness](harness.md), [slash](slash.md), [nyx-agent](nyx-agent.md)

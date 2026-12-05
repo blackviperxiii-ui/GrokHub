@@ -385,8 +385,10 @@ pub fn driver_plan(
     rollback: Option<&Rollback>,
     game_running: bool,
 ) -> Result<FixPlan, DriverBlock> {
-    if os == Os::Windows {
-        return Err(DriverBlock::Windows);
+    match os {
+        Os::Windows => return Err(DriverBlock::Windows),
+        Os::Mac => return Err(DriverBlock::Unsupported),
+        Os::Linux => {}
     }
     if game_running {
         return Err(DriverBlock::GameRunning);

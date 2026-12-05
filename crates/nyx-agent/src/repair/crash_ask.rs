@@ -204,10 +204,10 @@ pub fn probes_for_named(text: &str, os: Os) -> Option<(ProgramName, Vec<ProbeId>
         || (os == Os::Linux && name.as_str().len() > 2 && name.as_str().ends_with('d'));
     let mut probes = ProbeId::for_subject(os).to_vec();
     if service {
-        probes.extend_from_slice(if os == Os::Windows {
-            &[ProbeId::ServicesStoppedAuto, ProbeId::EventErrors24h]
-        } else {
-            &[ProbeId::FailedServices, ProbeId::BootErrors]
+        probes.extend_from_slice(match os {
+            Os::Windows => &[ProbeId::ServicesStoppedAuto, ProbeId::EventErrors24h],
+            Os::Linux => &[ProbeId::FailedServices, ProbeId::BootErrors],
+            Os::Mac => &[],
         });
     }
     Some((name, probes))

@@ -95,14 +95,15 @@ Design:
   agent loop drives `next_action` instead of the desktop.
 - `repair_undo { run_id }` calls `ApplyRun::undo` and returns its text.
 - Elevated steps run through `elevate.rs` (`root_sh` via pkexec on Linux,
-  `admin_ps` via UAC on Windows), so the user answers the OS prompt and the
-  `Elevated` outcome (Done, Dismissed, NoPrompt, Failed) maps to the step mark.
-  `fix::elevate`'s command-string builder is replaced by that call.
+  `admin_ps` via UAC on Windows, `admin_sh` via osascript on macOS), so the
+  user answers the OS prompt and the `Elevated` outcome (Done, Dismissed,
+  NoPrompt, Failed) maps to the step mark. `fix::elevate` keeps the raw
+  command; the prompt runs at apply time.
 - Unchanged: apply needs the user at the computer (`UNATTENDED` refusal for
   heartbeat, routines and remote runs with nobody in the seat), the hard floor
   still refuses its steps, and system-state consent still gates the scope.
-- Gap: the repair `Os` has Linux and Windows only. macOS probes and plans are a
-  later slice; until then the tools say so on a Mac instead of guessing.
+- macOS: `Os::Mac` probes (disk, memory, network, DNS, Homebrew outdated) and
+  matching `plans_for` / `repair_apply` / `repair_undo` paths.
 
 ## Slices
 
@@ -122,4 +123,4 @@ Design:
 5. **3.4b apply loop.** Drive `ApplyRun` from the agent loop for
    `repair_apply` and `repair_undo`, route elevated steps through `elevate.rs`,
    keep the attended rule. Larger; depends on 3.4a.
-6. **3.4c macOS repair.** Add `Os::Mac` probes and plans. Later.
+6. **3.4c macOS repair.** `Os::Mac` probes, plans, elevate routing, and apply/undo.
