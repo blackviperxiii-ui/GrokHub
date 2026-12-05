@@ -12,7 +12,9 @@ const api = vi.hoisted(() => ({
   saveAiSpend: vi.fn<(cap: number, ceiling: number) => Promise<AiModelsView>>(),
   revokeAiPremium: vi.fn<(id: string) => Promise<AiModelsView>>(),
   unbenchAiModel: vi.fn<(id: string) => Promise<AiModelsView>>(),
-  saveWebSearch: vi.fn<(backend: string, searxngUrl: string) => Promise<AiModelsView>>(),
+  saveWebSearch: vi.fn<
+    (backend: string, searxngUrl: string, openrouterWebSearch?: boolean) => Promise<AiModelsView>
+  >(),
   saveBraveKey: vi.fn<(key: string) => Promise<AiModelsView>>(),
   startOpenRouterSignIn: vi.fn<() => Promise<OpenRouterSignIn>>(),
   waitOpenRouterSignIn: vi.fn<() => Promise<AiModelsView>>(),
@@ -32,6 +34,7 @@ import {
   OPENROUTER_REOPEN,
   OPENROUTER_STOPPED,
   OPENROUTER_WAIT,
+  OPENROUTER_WEB_OPT_IN_NOTE,
   SEARXNG_NOTE,
   WEB_SEARCH_NOTE,
 } from "./AiModels";
@@ -490,7 +493,7 @@ describe("AiModels", () => {
       render(<AiModels />);
       expect(await screen.findByText(WEB_SEARCH_NOTE)).toBeVisible();
       expect(WEB_SEARCH_NOTE).toBe(
-        "For OpenRouter and the local model. Free keyless chain by default (DuckDuckGo, then Brave, Startpage, Mojeek, Bing, public SearXNG). Grok still uses xAI's own search when signed in.",
+        "Direct providers use their own built-in web search first (xAI Grok web/X search, Claude web search, OpenAI Responses search, and Gemini Google Search). OpenRouter and local models use this free keyless chain by default (DuckDuckGo, then Brave, Startpage, Mojeek, Bing, public SearXNG).",
       );
       expect(screen.getByLabelText("Search backend")).toHaveValue("duckduckgo");
       expect(screen.getByRole("option", { name: "DuckDuckGo Lite (free, no key)" })).toBeInTheDocument();
@@ -596,6 +599,22 @@ describe("AiModels", () => {
       expect(api.saveBraveKey).toHaveBeenCalledWith("");
       expect(await screen.findByText(BRAVE_UNSET)).toBeVisible();
       expect(screen.queryByRole("button", { name: "Remove key" })).toBeNull();
+    });
+
+    it("keeps OpenRouter native web search unchecked by default with cost disclosure and toggles on opt-in", async () => {
+      api.getAiModels.mockResolvedValue(searching({ openrouterWebSearch: false }));
+      api.saveWebSearch.mockResolvedValue({
+        ...searching({ openrouterWebSearch: true }),
+        status: "Saved.",
+      });
+      render(<AiModels />);
+      const box = await screen.findByLabelText("OpenRouter native web search");
+      expect(box).not.toBeChecked();
+      expect(screen.getByText(OPENROUTER_WEB_OPT_IN_NOTE)).toBeVisible();
+      expect(screen.getByText(/\$0\.005 per search \+ \$0\.0125 per result/)).toBeVisible();
+      await userEvent.click(box);
+      expect(api.saveWebSearch).toHaveBeenCalledWith("duckduckgo", "", true);
+      expect(await screen.findByLabelText("OpenRouter native web search")).toBeChecked();
     });
   });
 

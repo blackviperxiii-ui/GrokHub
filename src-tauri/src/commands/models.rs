@@ -153,16 +153,20 @@ pub(crate) async fn unbench_ai_model(
     off_main(move || ai_models::unbench_model(&dir, &id)).await?
 }
 
-/// Settings → AI models → Web search: the backend and SearXNG URL.
+/// Settings → AI models → Web search: the backend, SearXNG URL, and optional OpenRouter opt-in.
 #[tauri::command]
 pub(crate) async fn save_web_search(
     state: State<'_, ShellState>,
     backend: String,
     searxng_url: String,
+    openrouter_web_search: Option<bool>,
 ) -> Result<ai_models::AiModelsView, String> {
     capabilities::needs(capabilities::current().local_ai, "AI models")?;
     let dir = state.config_dir.clone();
-    off_main(move || ai_models::save_web_search(&dir, &backend, &searxng_url)).await?
+    off_main(move || {
+        ai_models::save_web_search_with(&dir, &backend, &searxng_url, openrouter_web_search)
+    })
+    .await?
 }
 
 /// Settings → AI models → Web search: the Brave Search key, to the keyring.

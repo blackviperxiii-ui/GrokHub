@@ -376,6 +376,7 @@ struct TurnState {
     guard_key: String,
     trimmed: bool,
     prompt_mark: Option<(u64, usize)>,
+    native_search_failed: bool,
 }
 
 impl TurnState {
@@ -506,6 +507,7 @@ impl TurnState {
             ),
             trimmed: false,
             prompt_mark: None,
+            native_search_failed: false,
         }
     }
 }

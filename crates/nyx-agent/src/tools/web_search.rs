@@ -86,6 +86,7 @@ impl Backend {
 pub struct Settings {
     pub backend: Backend,
     pub searxng_url: String,
+    pub openrouter_web_search: bool,
 }
 
 impl Default for Settings {
@@ -93,13 +94,16 @@ impl Default for Settings {
         Self {
             backend: Backend::DuckDuckGo,
             searxng_url: String::new(),
+            openrouter_web_search: false,
         }
     }
 }
 
 impl Settings {
     pub fn is_default(&self) -> bool {
-        self.backend == Backend::DuckDuckGo && self.searxng_url.is_empty()
+        self.backend == Backend::DuckDuckGo
+            && self.searxng_url.is_empty()
+            && !self.openrouter_web_search
     }
 
     /// Read `webSearch` from `{config}/app.json`. Missing or bad → defaults.
@@ -116,6 +120,10 @@ impl Settings {
                 .unwrap_or("")
                 .trim()
                 .to_string(),
+            openrouter_web_search: ws
+                .get("openrouterWebSearch")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
         }
     }
 
@@ -137,6 +145,9 @@ impl Settings {
         let mut value = json!({ "backend": self.backend.as_str() });
         if !url.is_empty() {
             value["searxngUrl"] = json!(url);
+        }
+        if self.openrouter_web_search {
+            value["openrouterWebSearch"] = json!(true);
         }
         nyx_core::app_json::patch(config_dir, &[("webSearch", value)])
     }
@@ -339,6 +350,9 @@ pub(crate) fn run(args: &Value, fetch: &dyn PageFetch, stop: &dyn Fn() -> bool) 
     }
     // Settings > Web search and its key are the app's, also in an agent's turn.
     let config_dir = crate::perm::app_config_dir();
+    if nyx_core::offline::enabled() || crate::code_panel::app_wide_local_only(&config_dir) {
+        return ToolOutput::ok(super::fence::fence("web_search", OFFLINE_MSG));
+    }
     let settings = Settings::load(&config_dir);
     let cache_key = format!("{}|{query}", settings.backend.as_str());
     if let Some(hit) = cache_get(&cache_key) {
@@ -1153,7 +1167,11 @@ mod tests {
             body: html.into(),
             calls: Arc::new(AtomicUsize::new(0)),
         };
-        let out = run(&json!({"query": "rust release notes anomaly"}), &fetch, &|| false);
+        let out = run(
+            &json!({"query": "rust release notes anomaly"}),
+            &fetch,
+            &|| false,
+        );
         assert!(!out.failed, "{}", out.text);
         assert!(
             out.text.contains("Tried: DuckDuckGo Lite, DuckDuckGo HTML"),
@@ -1338,14 +1356,11 @@ mod tests {
             "{}",
             out.text
         );
-        assert!(
-            out.text.contains("Results from Brave"),
-            "{}",
-            out.text
-        );
+        assert!(out.text.contains("Results from Brave"), "{}", out.text);
         assert!(out.text.contains("DuckDuckGo blocked"), "{}", out.text);
         assert!(
-            out.text.contains("https://support.microsoft.com/audio-distorted"),
+            out.text
+                .contains("https://support.microsoft.com/audio-distorted"),
             "{}",
             out.text
         );
@@ -1379,11 +1394,7 @@ mod tests {
         assert!(brave_after_first >= 1, "first call must try Brave");
         let second = run(&q, &fetch, &|| false);
         assert!(!second.failed, "{}", second.text);
-        assert!(
-            second.text.contains("Couldn't search"),
-            "{}",
-            second.text
-        );
+        assert!(second.text.contains("Couldn't search"), "{}", second.text);
         assert_eq!(
             fetch.count("lite.duckduckgo.com"),
             lite_after_first,
@@ -1582,6 +1593,7 @@ mod tests {
         let s = Settings {
             backend: Backend::Searxng,
             searxng_url: " https://searx.example ".into(),
+            ..Settings::default()
         };
         s.save_with(&dir, &public).unwrap();
         assert_eq!(
@@ -1589,6 +1601,7 @@ mod tests {
             Settings {
                 backend: Backend::Searxng,
                 searxng_url: "https://searx.example".into(),
+                openrouter_web_search: false,
             }
         );
         let raw: Value =
@@ -1615,6 +1628,7 @@ mod tests {
             let s = Settings {
                 backend: Backend::Searxng,
                 searxng_url: url.into(),
+                ..Settings::default()
             };
             assert_eq!(
                 s.save_with(&dir, &public),
@@ -1637,6 +1651,7 @@ mod tests {
             let s = Settings {
                 backend: Backend::Searxng,
                 searxng_url: url.into(),
+                ..Settings::default()
             };
             assert_eq!(
                 s.save_with(&dir, &public),
@@ -1653,6 +1668,7 @@ mod tests {
             let s = Settings {
                 backend: Backend::Searxng,
                 searxng_url: url.into(),
+                ..Settings::default()
             };
             assert_eq!(
                 s.save_with(&dir, &public),
@@ -1691,6 +1707,7 @@ mod tests {
             let s = Settings {
                 backend: Backend::Searxng,
                 searxng_url: url.into(),
+                ..Settings::default()
             };
             assert_eq!(s.save_with(&dir, &refuse), Ok(()), "{url}");
             assert_eq!(Settings::load(&dir).searxng_url, url);
@@ -1706,6 +1723,7 @@ mod tests {
         let searx = |url: &str| Settings {
             backend: Backend::Searxng,
             searxng_url: url.into(),
+            ..Settings::default()
         };
         let asked = std::cell::RefCell::new(Vec::new());
         let private = |netloc: &str| -> std::io::Result<Vec<std::net::SocketAddr>> {
@@ -1782,6 +1800,7 @@ mod tests {
             Settings {
                 backend: Backend::Searxng,
                 searxng_url: "http://0.0.0.0:8888".into(),
+                ..Settings::default()
             }
             .save_with(&dir, &public),
             Err(SEARXNG_BAD_HOST.to_string())
@@ -1895,6 +1914,7 @@ mod tests {
         let settings = Settings {
             backend: Backend::Searxng,
             searxng_url: format!("http://127.0.0.2:{port}"),
+            ..Settings::default()
         };
         assert_eq!(searxng_url_problem(&settings.searxng_url), None);
         let fetch = FailFetch;
@@ -1926,6 +1946,7 @@ mod tests {
         let settings = Settings {
             backend: Backend::Searxng,
             searxng_url: format!("http://127.0.0.1:{port}"),
+            ..Settings::default()
         };
         let calls = Arc::new(AtomicUsize::new(0));
         let fetch = FakeFetch {
@@ -2022,6 +2043,7 @@ mod tests {
         let searx = Settings {
             backend: Backend::Searxng,
             searxng_url: String::new(),
+            ..Settings::default()
         };
         assert_eq!(
             search("rust", &searx, &dir, &FailFetch, &|| false),
@@ -2030,6 +2052,7 @@ mod tests {
         let brave = Settings {
             backend: Backend::Brave,
             searxng_url: String::new(),
+            ..Settings::default()
         };
         assert_eq!(
             search("rust", &brave, &dir, &FailFetch, &|| false),

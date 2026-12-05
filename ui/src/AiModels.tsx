@@ -26,7 +26,9 @@ export const ALLOW_NOTE =
 export const LOCAL_NOTE = "Models that run on this PC, and whether each task gets its own model, are set in Local AI.";
 export const BENCHED_NONE = "None. You can tell chat to stop using a model or provider at any time.";
 export const WEB_SEARCH_NOTE =
-  "For OpenRouter and the local model. Free keyless chain by default (DuckDuckGo, then Brave, Startpage, Mojeek, Bing, public SearXNG). Grok still uses xAI's own search when signed in.";
+  "Direct providers use their own built-in web search first (xAI Grok web/X search, Claude web search, OpenAI Responses search, and Gemini Google Search). OpenRouter and local models use this free keyless chain by default (DuckDuckGo, then Brave, Startpage, Mojeek, Bing, public SearXNG).";
+export const OPENROUTER_WEB_OPT_IN_NOTE =
+  "Optional OpenRouter native web plugin (bills your OpenRouter key: $0.005 per search + $0.0125 per result, about $0.0675 per 5-result request). Leave off to use the free local search chain.";
 export const BACKEND_HINT =
   "Default stays free with several keyless fallbacks. SearXNG needs your instance URL. A Brave API key in your keyring is used when present.";
 export const SEARXNG_NOTE =
@@ -93,6 +95,21 @@ function WebSearch({
         </label>
       </div>
       <p className="note">{BACKEND_HINT}</p>
+      <div className="card-buttons">
+        <label>
+          <input
+            type="checkbox"
+            aria-label="OpenRouter native web search"
+            checked={Boolean(search.openrouterWebSearch)}
+            disabled={busy}
+            onChange={(e) => {
+              void run(() => saveWebSearch(search.backend, search.searxngUrl, e.target.checked));
+            }}
+          />
+          Use OpenRouter native web search plugin
+        </label>
+      </div>
+      <p className="note">{OPENROUTER_WEB_OPT_IN_NOTE}</p>
       {search.backend === "searxng" && (
         <>
           <form

@@ -3869,6 +3869,308 @@ fn hosted_search_is_off_in_read_only_and_unattended_sessions() {
 }
 
 #[test]
+fn grok_x_post_link_routes_straight_to_x_search_with_zero_duckduckgo_calls() {
+    let _online = nyx_core::offline::force_for_thread(false);
+    let dir = workspace("grok-x-link");
+    let _cfg = crate::perm::ConfigGuard::set(&dir);
+
+    struct XRecordedClient {
+        tools_sent: Mutex<Vec<serde_json::Value>>,
+    }
+    impl ModelClient for XRecordedClient {
+        fn stream(
+            &self,
+            req: &ResponsesRequest,
+            _cancel: &CancelToken,
+            sink: &mut dyn FnMut(StreamEvent),
+        ) -> Result<crate::TurnOutput, ClientError> {
+            let body = crate::client::responses_body(req);
+            *self.tools_sent.lock().unwrap() =
+                body["tools"].as_array().cloned().unwrap_or_default();
+            // Recorded xAI SSE frames for an X post lookup via `x_search`.
+            let sse = concat!(
+                "data: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"xs_1\",\"type\":\"x_search_call\",\"status\":\"completed\"}}\n\n",
+                "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Here is the X post summary.\"}\n\n",
+                "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":20,\"output_tokens\":10,\"server_side_tool_usage_details\":{\"web_search_calls\":0,\"x_posts_fetched\":1,\"x_users_fetched\":1}},\"output\":[{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Here is the X post summary.\",\"annotations\":[{\"type\":\"url_citation\",\"url\":\"https://x.com/example/status/123456\"}]}]}]}}\n\n",
+            );
+            let mut parser = crate::sse::SseParser::new();
+            let mut out = crate::TurnOutput::default();
+            let events = parser.push(sse);
+            crate::client::fold_events(events, sink, &mut out)?;
+            let rest = parser.finish()?;
+            crate::client::fold_events(rest, sink, &mut out)?;
+            Ok(out)
+        }
+    }
+
+    let client = XRecordedClient {
+        tools_sent: Mutex::new(Vec::new()),
+    };
+    let permits = Answer {
+        answer: PermAnswer::Allow,
+        asks: AtomicUsize::new(0),
+    };
+    let input = LoopIn {
+        client: &client,
+        workspace: &dir,
+        model: "grok-4",
+        effort: None,
+        system: "",
+        conversation_id: "grok-x-link",
+        max_turns: 2,
+        usage_base: Usage::default(),
+        cancel: &CancelToken::new(),
+        steer: &SteerQueue::new(),
+        halt: &NeverHalt,
+        gate: chat(gate::PermMode::Auto, true, false),
+        desktop: None,
+        permits: &permits,
+        perms: None,
+        context_length: 0,
+        tasks: None,
+        depth: 0,
+        agent_id: None,
+        shared_client: None,
+        shared_permits: None,
+        shared_desktop: None,
+    };
+    let mut history = Vec::new();
+    let mut events = Vec::new();
+    run_loop(
+        &input,
+        &mut history,
+        "Read https://x.com/example/status/123456",
+        None,
+        &mut |ev| events.push(ev),
+    );
+    let sent = client.tools_sent.into_inner().unwrap();
+    assert!(
+        sent.iter().any(|t| t["type"] == "x_search"),
+        "expected x_search in request tools: {sent:?}"
+    );
+    assert!(
+        !sent
+            .iter()
+            .any(|t| t["type"] == "function" && t["name"] == "web_search"),
+        "DuckDuckGo function web_search must never be sent: {sent:?}"
+    );
+    assert!(
+        !sent.iter().any(|t| t["type"] == "web_search"),
+        "direct X link must go straight to x_search first without offering web_search: {sent:?}"
+    );
+    assert!(
+        events.iter().any(|ev| matches!(
+            ev,
+            LoopEvent::Tool { name, status, detail, .. }
+            if name == "x_search" && status == "completed" && detail.contains("xAI X Search")
+        )),
+        "expected tool view to name xAI X Search: {events:?}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn local_only_and_offline_modes_make_zero_online_calls() {
+    struct ToolsLog {
+        hosted: Mutex<Vec<bool>>,
+    }
+    impl ModelClient for ToolsLog {
+        fn stream(
+            &self,
+            req: &ResponsesRequest,
+            _cancel: &CancelToken,
+            sink: &mut dyn FnMut(StreamEvent),
+        ) -> Result<crate::TurnOutput, ClientError> {
+            self.hosted.lock().unwrap().push(req.hosted_search);
+            sink(StreamEvent::TextDelta("done".into()));
+            Ok(crate::TurnOutput {
+                text: "done".into(),
+                ..Default::default()
+            })
+        }
+    }
+    struct CountingFetch(AtomicUsize);
+    impl crate::tools::PageFetch for CountingFetch {
+        fn resolve(&self, _host: &str, _port: u16) -> Result<Vec<std::net::IpAddr>, String> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![std::net::IpAddr::from([93, 184, 216, 34])])
+        }
+        fn get(&self, _url: &str) -> Result<crate::tools::FetchResp, String> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err("unexpected online call".into())
+        }
+    }
+
+    // Offline mode
+    {
+        let _off = nyx_core::offline::force_for_thread(true);
+        let dir = workspace("search-offline");
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        let log = ToolsLog {
+            hosted: Mutex::new(Vec::new()),
+        };
+        let permits = Answer {
+            answer: PermAnswer::Allow,
+            asks: AtomicUsize::new(0),
+        };
+        let input = LoopIn {
+            client: &log,
+            workspace: &dir,
+            model: "grok-4",
+            effort: None,
+            system: "",
+            conversation_id: "search-offline",
+            max_turns: 2,
+            usage_base: Usage::default(),
+            cancel: &CancelToken::new(),
+            steer: &SteerQueue::new(),
+            halt: &NeverHalt,
+            gate: chat(gate::PermMode::Auto, true, false),
+            desktop: None,
+            permits: &permits,
+            perms: None,
+            context_length: 0,
+            tasks: None,
+            depth: 0,
+            agent_id: None,
+            shared_client: None,
+            shared_permits: None,
+            shared_desktop: None,
+        };
+        let mut history = Vec::new();
+        let (mut state, _trace, _recall) = super::prepare::prepare_turn_context(
+            &input,
+            &mut history,
+            "look up rust release",
+            None,
+            &mut |_| {},
+        )
+        .unwrap();
+        let prep = super::prepare::build_step_request(
+            &input,
+            &mut history,
+            "look up rust release",
+            &mut state,
+        )
+        .unwrap();
+        assert!(!prep.req.hosted_search);
+        assert!(prep
+            .req
+            .tools
+            .iter()
+            .all(|t| t["name"] != "web_search" && t["name"] != "web_fetch"));
+        let wire_body = crate::client::responses_body(&prep.req);
+        assert!(wire_body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|t| t["type"] != "web_search" && t["type"] != "x_search"));
+
+        let mut run_hist = Vec::new();
+        run_loop(
+            &input,
+            &mut run_hist,
+            "look up rust release",
+            None,
+            &mut |_| {},
+        );
+        assert!(log.hosted.into_inner().unwrap().is_empty());
+        let fetch = CountingFetch(AtomicUsize::new(0));
+        let out = crate::tools::web_search::run(
+            &serde_json::json!({"query": "rust 1.90"}),
+            &fetch,
+            &|| false,
+        );
+        assert!(out.text.contains("unavailable"));
+        assert_eq!(fetch.0.load(Ordering::SeqCst), 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // 0.09 manual local-only toggle
+    {
+        let _online = nyx_core::offline::force_for_thread(false);
+        let dir = workspace("search-local-only");
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        std::fs::write(
+            dir.join(crate::code_panel::APP_LOCAL_ONLY_FILE),
+            r#"{"localOnly":true,"origin":"settings","previous":false,"migrated":true,"log":""}"#,
+        )
+        .unwrap();
+        let log = ToolsLog {
+            hosted: Mutex::new(Vec::new()),
+        };
+        let permits = Answer {
+            answer: PermAnswer::Allow,
+            asks: AtomicUsize::new(0),
+        };
+        let input = LoopIn {
+            client: &log,
+            workspace: &dir,
+            model: "local:qwen3-14b",
+            effort: None,
+            system: "",
+            conversation_id: "search-local-only",
+            max_turns: 2,
+            usage_base: Usage::default(),
+            cancel: &CancelToken::new(),
+            steer: &SteerQueue::new(),
+            halt: &NeverHalt,
+            gate: chat(gate::PermMode::Auto, true, false),
+            desktop: None,
+            permits: &permits,
+            perms: None,
+            context_length: 0,
+            tasks: None,
+            depth: 0,
+            agent_id: None,
+            shared_client: None,
+            shared_permits: None,
+            shared_desktop: None,
+        };
+        let mut history = Vec::new();
+        let (mut state, _trace, _recall) = super::prepare::prepare_turn_context(
+            &input,
+            &mut history,
+            "look up rust release",
+            None,
+            &mut |_| {},
+        )
+        .unwrap();
+        let prep = super::prepare::build_step_request(
+            &input,
+            &mut history,
+            "look up rust release",
+            &mut state,
+        )
+        .unwrap();
+        assert!(!prep.req.hosted_search);
+        assert!(prep
+            .req
+            .tools
+            .iter()
+            .all(|t| t["name"] != "web_search" && t["name"] != "web_fetch"));
+        let mut run_hist = Vec::new();
+        run_loop(
+            &input,
+            &mut run_hist,
+            "look up rust release",
+            None,
+            &mut |_| {},
+        );
+        assert!(log.hosted.into_inner().unwrap().is_empty());
+        let fetch = CountingFetch(AtomicUsize::new(0));
+        let out = crate::tools::web_search::run(
+            &serde_json::json!({"query": "rust 1.90"}),
+            &fetch,
+            &|| false,
+        );
+        assert!(out.text.contains("unavailable"));
+        assert_eq!(fetch.0.load(Ordering::SeqCst), 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
 fn a_refused_tool_does_not_raise_the_next_effort() {
     let step = |id: &str, name: &str, args: &str| ScriptTurn {
         text: String::new(),
@@ -5878,7 +6180,11 @@ fn a_casual_hangout_turn_offers_no_tools_and_reruns_with_tools_on_a_search_call(
     drop(record);
     assert_eq!(out.stop, StopReason::EndTurn);
     assert_eq!(lists.len(), 3, "dropped step, rerun with tools, then done");
-    assert!(lists[0].is_empty(), "first step offered tools: {:?}", lists[0]);
+    assert!(
+        lists[0].is_empty(),
+        "first step offered tools: {:?}",
+        lists[0]
+    );
     assert!(
         lists[1].iter().any(|name| name == "web_search"),
         "rerun step offered no web_search: {:?}",
@@ -5978,8 +6284,14 @@ fn a_misread_pc_or_connector_ask_gets_tools_and_no_refusal() {
             "{ask}: first step offered {:?}",
             lists[0]
         );
-        assert!(!shown_text(&events).contains("I can't do that here"), "{ask}");
-        assert!(!input_text(&history).contains("I can't do that here"), "{ask}");
+        assert!(
+            !shown_text(&events).contains("I can't do that here"),
+            "{ask}"
+        );
+        assert!(
+            !input_text(&history).contains("I can't do that here"),
+            "{ask}"
+        );
         crate::perm::clear_conversation(&conv);
         let _ = std::fs::remove_dir_all(&dir);
     }

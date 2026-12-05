@@ -6726,6 +6726,7 @@ export interface AiWebSearch {
   /** Why searches can't use the saved SearXNG URL; empty when they can. */
   searxngProblem: string;
   braveKeySet: boolean;
+  openrouterWebSearch?: boolean;
 }
 
 export interface AiBenchedRow {
@@ -6857,8 +6858,17 @@ export function revokeAiPremium(id: string): Promise<AiModelsView> {
   return invoke<AiModelsView>("revoke_ai_premium", { id });
 }
 
-export function saveWebSearch(backend: string, searxngUrl: string): Promise<AiModelsView> {
-  return invoke<AiModelsView>("save_web_search", { backend, searxngUrl });
+export function saveWebSearch(
+  backend: string,
+  searxngUrl: string,
+  openrouterWebSearch?: boolean,
+): Promise<AiModelsView> {
+  return invoke<AiModelsView>(
+    "save_web_search",
+    openrouterWebSearch === undefined
+      ? { backend, searxngUrl }
+      : { backend, searxngUrl, openrouterWebSearch },
+  );
 }
 
 /** An empty key removes the saved one. */
