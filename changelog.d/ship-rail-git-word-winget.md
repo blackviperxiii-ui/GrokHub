@@ -1,0 +1,1 @@
+- Ship rail: plain winget / PowerShell package filters (`*raycast*`) are no longer read as a git word; real git-through-program cases stay refused.
