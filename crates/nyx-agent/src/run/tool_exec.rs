@@ -462,7 +462,12 @@ pub(super) fn execute_tool_batch(
                     input.conversation_id,
                     on_event,
                 );
-                stop_with_note(history, on_event, msg);
+                // Model-facing Blocked text stays out of chat; show a plain line.
+                stop_with_note(
+                    history,
+                    on_event,
+                    nyx_core::FRIENDLY_BLOCKED.to_string(),
+                );
                 return BatchStepResult::Stop(StopReason::MaxTurns);
             }
         }

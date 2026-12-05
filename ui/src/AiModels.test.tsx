@@ -490,7 +490,7 @@ describe("AiModels", () => {
       render(<AiModels />);
       expect(await screen.findByText(WEB_SEARCH_NOTE)).toBeVisible();
       expect(WEB_SEARCH_NOTE).toBe(
-        "For OpenRouter and the local model. Free DuckDuckGo Lite by default, no account. Grok still uses xAI's own search.",
+        "For OpenRouter and the local model. Free keyless chain by default (DuckDuckGo, then Brave, Startpage, Mojeek, Bing, public SearXNG). Grok still uses xAI's own search when signed in.",
       );
       expect(screen.getByLabelText("Search backend")).toHaveValue("duckduckgo");
       expect(screen.getByRole("option", { name: "DuckDuckGo Lite (free, no key)" })).toBeInTheDocument();

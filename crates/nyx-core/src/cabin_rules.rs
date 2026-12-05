@@ -135,7 +135,7 @@ pub const HOST_SHELL_LINE: &str = if cfg!(windows) {
 /// Headless GrokHub chat is the assistant on this computer, not grok.com.
 /// How a chat turn looks things up. Chat prompts only: background jobs carry
 /// their playbook's steps instead, and stay lean.
-pub const LOOKUP_RULES: &str = "Look things up with web_search, then web_fetch the pages you rely on; the browser is for acting on a page. Call tools directly, never through the shell. Search a game question (quests, items, bosses, lore, patches) or anything that changes over time before answering, unasked. Link only pages a tool opened this turn. Never offer to look something up unless a search worked this turn; if none did, say so in one line and mark what is from memory.";
+pub const LOOKUP_RULES: &str = "Look things up with web_search, then web_fetch the pages you rely on; the browser is for acting on a page. Call tools directly, never through the shell. Search a game question (quests, items, bosses, lore, patches) or anything that changes over time before answering, unasked. Link only pages a tool opened this turn. Never offer to look something up unless a search worked this turn. If web_search returns a couldn't-search / knowledge-fallback line, answer from what you know with that label — never end with no answer, and never repeat the same web_search query.";
 
 /// The native engine puts these first in its system prompt.
 pub static CABIN_DESKTOP_RULES: std::sync::LazyLock<&'static str> = std::sync::LazyLock::new(
@@ -199,6 +199,8 @@ mod tests {
     #[test]
     fn lookups_search_first_and_never_go_through_the_shell() {
         assert!(LOOKUP_RULES.contains("web_search, then web_fetch the pages you rely on"));
+        assert!(LOOKUP_RULES.contains("couldn't-search"));
+        assert!(LOOKUP_RULES.contains("never repeat the same web_search query"));
         assert!(LOOKUP_RULES.contains("Call tools directly, never through the shell."));
         assert!(
             LOOKUP_RULES.contains("Search a game question (quests, items, bosses, lore, patches)")

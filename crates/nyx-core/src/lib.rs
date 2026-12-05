@@ -500,9 +500,10 @@ pub use heartbeat_throttle::{
     ActOutcome, HeartbeatPace, HeartbeatThrottle, PaceGate, PaceHold, ProactiveAct, PACE_NORMAL,
 };
 pub use harness_view::{
-    hide_from_transcript, is_discarded_attempt_text, is_harness_steering_text, plain_tool_words,
-    scrub_assistant_tool_ids, scrub_visible_assistant_text, strip_harness_steering,
-    DISCARDED_ATTEMPT,
+    hide_from_transcript, is_blocked_harness_instruction, is_discarded_attempt_text,
+    is_harness_steering_text, plain_tool_words, scrub_assistant_tool_ids,
+    scrub_blocked_harness_instruction, scrub_visible_assistant_text, strip_harness_steering,
+    DISCARDED_ATTEMPT, FRIENDLY_BLOCKED,
 };
 pub use history::{
     dedupe_hits, palette_file_shown, palette_forget_stale_walk, palette_row_action,

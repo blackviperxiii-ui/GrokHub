@@ -1,11 +1,11 @@
 //! Cabin-executed `web_search` for OpenRouter and the local model.
 //!
-//! Default backend is DuckDuckGo Lite (free, no key) — same index Pulse uses.
-//! Optional SearXNG (your own server, on the internet, this computer or your
-//! network) and Brave Search (bring-your-own key in the OS keyring). xAI keeps hosted `web_search` / `x_search`; this function
-//! tool is stripped from the xAI Responses body when hosted search is on.
-//! Offline or network failure returns a clear unavailable line instead of
-//! failing the turn.
+//! Default backend is a free keyless chain: DuckDuckGo, then Brave / Startpage /
+//! Mojeek / Bing HTML, public SearXNG, Wikipedia, plus a saved SearXNG URL or
+//! Brave API key when the user has one. xAI keeps hosted `web_search` /
+//! `x_search`; this function tool is stripped from the xAI Responses body when
+//! hosted search is on. Offline or a dead chain returns a knowledge-fallback
+//! line instead of failing the turn or repeating the same call.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -26,9 +26,8 @@ const OFFLINE_MSG: &str =
 
 /// How long a source that blocked a search is skipped.
 const BLOCK_MEMORY: Duration = Duration::from_secs(600);
-/// Every source failed: what to do instead. Never points at Settings.
-const ALL_FAILED_NEXT: &str =
-    "Continue with what you already know, or use web_fetch on a URL you already have.";
+/// Every source failed: answer from knowledge; never points at Settings.
+const KNOWLEDGE_FALLBACK: &str = "Couldn't search the live web right now (free sources were blocked or empty). Answer from what you already know, clearly labeled as \"couldn't search, here's what usually causes this\". Do not call web_search again with the same query; use web_fetch only when you already have a specific URL.";
 
 /// Where the search settings live, named in the tool's errors.
 const SETTINGS_PATH: &str = "Settings → AI models → Web search";
@@ -237,6 +236,8 @@ struct SearchState {
     cache: HashMap<String, CacheEntry>,
     /// Sources that blocked a search lately, per app config folder.
     blocked: HashMap<(std::path::PathBuf, Source), Instant>,
+    /// Identical queries that already exhausted the free chain, per config dir.
+    dead_queries: HashMap<(std::path::PathBuf, String), u8>,
 }
 
 /// One place a search can go, in the order the chain tries them.
@@ -244,6 +245,11 @@ struct SearchState {
 enum Source {
     DuckDuckGoLite,
     DuckDuckGoHtml,
+    BraveHtml,
+    Startpage,
+    Mojeek,
+    BingHtml,
+    PublicSearxng,
     Searxng,
     Brave,
     Wikipedia,
@@ -254,16 +260,21 @@ impl Source {
         match self {
             Self::DuckDuckGoLite => "DuckDuckGo Lite",
             Self::DuckDuckGoHtml => "DuckDuckGo HTML",
+            Self::BraveHtml => "Brave",
+            Self::Startpage => "Startpage",
+            Self::Mojeek => "Mojeek",
+            Self::BingHtml => "Bing",
+            Self::PublicSearxng => "public SearXNG",
             Self::Searxng => "SearXNG",
             Self::Brave => "Brave Search",
             Self::Wikipedia => "Wikipedia",
         }
     }
 
-    /// A whole-web index: its empty answer is a real "No results". Wikipedia
-    /// only matches titles, so its empty answer is no answer.
-    fn whole_web(self) -> bool {
-        self != Self::Wikipedia
+    /// DuckDuckGo alone treats a parse-empty page as a real "No results".
+    /// Other whole-web sources continue the chain when their HTML yields nothing.
+    fn accepts_empty(self) -> bool {
+        matches!(self, Self::DuckDuckGoLite | Self::DuckDuckGoHtml)
     }
 }
 
@@ -289,6 +300,7 @@ fn state() -> &'static Mutex<SearchState> {
             last: None,
             cache: HashMap::new(),
             blocked: HashMap::new(),
+            dead_queries: HashMap::new(),
         })
     })
 }
@@ -297,7 +309,7 @@ pub(crate) fn schema() -> Value {
     json!({
         "type": "function",
         "name": "web_search",
-        "description": "Search the public web and return titles, URLs, and snippets. Free and keyless by default: DuckDuckGo, then Wikipedia when DuckDuckGo blocks. Open promising links with web_fetch. Not read-only: it sends a network request. When offline, it reports that search is unavailable instead of failing the turn.",
+        "description": "Search the public web and return titles, URLs, and snippets. Free and keyless by default: DuckDuckGo, then Brave, Startpage, Mojeek, Bing, public SearXNG, and Wikipedia; a saved SearXNG URL or Brave API key is used when present. Names the source that answered. Open promising links with web_fetch. Not read-only: it sends a network request. When search is down, it returns a knowledge-fallback line instead of failing the turn — answer from memory and do not repeat the same query.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -333,8 +345,12 @@ pub(crate) fn run(args: &Value, fetch: &dyn PageFetch, stop: &dyn Fn() -> bool) 
         return ToolOutput::ok(super::fence::fence("web_search", &hit));
     }
     rate_limit();
+    if dead_query_count(&config_dir, query) >= 1 {
+        return ToolOutput::ok(super::fence::fence("web_search", KNOWLEDGE_FALLBACK));
+    }
     match search(query, &settings, &config_dir, fetch, stop) {
         Ok(found) => {
+            clear_dead_query(&config_dir, query);
             let text = format!("{}{}", source_note(&found), format_hits(query, &found.hits));
             cache_put(&cache_key, &text);
             ToolOutput::ok(super::fence::fence("web_search", &text))
@@ -343,6 +359,13 @@ pub(crate) fn run(args: &Value, fetch: &dyn PageFetch, stop: &dyn Fn() -> bool) 
         Err(err) if err.ends_with(&fix_in_settings("")) => ToolOutput::err(err),
         Err(err) if is_offline(&err) => {
             ToolOutput::ok(super::fence::fence("web_search", OFFLINE_MSG))
+        }
+        Err(err) if err.starts_with("Web search found no source") => {
+            remember_dead_query(&config_dir, query);
+            ToolOutput::ok(super::fence::fence(
+                "web_search",
+                &format!("{err}\n{KNOWLEDGE_FALLBACK}"),
+            ))
         }
         Err(err) => ToolOutput::err(err),
     }
@@ -414,9 +437,10 @@ fn search(
     }
 }
 
-/// The keyless chain: DuckDuckGo Lite, DuckDuckGo HTML, a saved SearXNG
-/// server or Brave key, then Wikipedia. A block moves on to the next source
-/// and is remembered for [`BLOCK_MEMORY`]; a whole-web "No results" stops.
+/// The keyless chain: DuckDuckGo, then Brave / Startpage / Mojeek / Bing HTML,
+/// public SearXNG, a saved SearXNG server or Brave API key, then Wikipedia.
+/// A block moves on and is remembered for [`BLOCK_MEMORY`]. Only DuckDuckGo
+/// treats an empty parse as a real "No results"; other sources continue.
 fn search_chain(
     query: &str,
     settings: &Settings,
@@ -424,7 +448,15 @@ fn search_chain(
     fetch: &dyn PageFetch,
     stop: &dyn Fn() -> bool,
 ) -> Result<Found, String> {
-    let mut order = vec![Source::DuckDuckGoLite, Source::DuckDuckGoHtml];
+    let mut order = vec![
+        Source::DuckDuckGoLite,
+        Source::DuckDuckGoHtml,
+        Source::BraveHtml,
+        Source::Startpage,
+        Source::Mojeek,
+        Source::BingHtml,
+        Source::PublicSearxng,
+    ];
     if !settings.searxng_url.trim().is_empty() {
         order.push(Source::Searxng);
     }
@@ -456,6 +488,27 @@ fn search_chain(
                 nyx_core::pulse_sources::parse_duckduckgo_html,
                 fetch,
             ),
+            Source::BraveHtml => keyless(
+                &nyx_core::pulse_sources::brave_html_url(query),
+                nyx_core::pulse_sources::parse_brave_html,
+                fetch,
+            ),
+            Source::Startpage => keyless(
+                &nyx_core::pulse_sources::startpage_html_url(query),
+                nyx_core::pulse_sources::parse_startpage_html,
+                fetch,
+            ),
+            Source::Mojeek => keyless(
+                &nyx_core::pulse_sources::mojeek_html_url(query),
+                nyx_core::pulse_sources::parse_mojeek_html,
+                fetch,
+            ),
+            Source::BingHtml => keyless(
+                &nyx_core::pulse_sources::bing_html_url(query),
+                nyx_core::pulse_sources::parse_bing_html,
+                fetch,
+            ),
+            Source::PublicSearxng => public_searxng(query, config_dir, fetch, stop),
             Source::Wikipedia => keyless(
                 &nyx_core::pulse_sources::wikipedia_opensearch_url(query),
                 nyx_core::pulse_sources::parse_wikipedia_opensearch,
@@ -465,7 +518,7 @@ fn search_chain(
             Source::Brave => keyed(search_brave(query, config_dir, fetch)),
         };
         match answer {
-            Answer::Hits(hits) if !hits.is_empty() || source.whole_web() => {
+            Answer::Hits(hits) if !hits.is_empty() || source.accepts_empty() => {
                 return Ok(Found {
                     hits,
                     from: source,
@@ -483,6 +536,38 @@ fn search_chain(
         }
     }
     Err(all_failed(&tried, &blocked, &failed))
+}
+
+/// Try the public SearXNG bases until one answers or all fail/block.
+fn public_searxng(
+    query: &str,
+    config_dir: &std::path::Path,
+    fetch: &dyn PageFetch,
+    stop: &dyn Fn() -> bool,
+) -> Answer {
+    let mut last = Answer::Failed("no public SearXNG base".into());
+    for base in nyx_core::pulse_sources::PUBLIC_SEARXNG_BASES {
+        if stop() {
+            return Answer::Failed("search stopped".into());
+        }
+        let url = nyx_core::pulse_sources::public_searxng_html_url(base, query);
+        last = keyless(&url, nyx_core::pulse_sources::parse_searxng_html, fetch);
+        match &last {
+            Answer::Hits(hits) if !hits.is_empty() => return last,
+            Answer::Blocked => {
+                // One public host blocked: try the next; remember the whole
+                // source only when every base is done.
+                continue;
+            }
+            Answer::Failed(err) if is_offline(err) => return last,
+            _ => continue,
+        }
+    }
+    if matches!(last, Answer::Blocked) || matches!(last, Answer::Hits(_)) {
+        remember_block(config_dir, Source::PublicSearxng);
+        return Answer::Blocked;
+    }
+    last
 }
 
 /// One keyless GET, read for a block before it is parsed.
@@ -555,10 +640,10 @@ fn names(sources: &[Source]) -> String {
     out.join(", ")
 }
 
-/// The line above the hits when they came from a fallback source.
+/// Always name the source that answered; mention earlier blocks when any.
 fn source_note(found: &Found) -> String {
     if found.blocked.is_empty() {
-        return String::new();
+        return format!("Results from {}.\n", found.from.label());
     }
     format!(
         "Results from {}; {} blocked this search.\n",
@@ -579,9 +664,29 @@ fn all_failed(tried: &[Source], blocked: &[Source], failed: &[Source]) -> String
     if !failed.is_empty() {
         out.push_str(&format!(" Failed: {}.", names(failed)));
     }
-    out.push(' ');
-    out.push_str(ALL_FAILED_NEXT);
     out
+}
+
+fn dead_query_count(config_dir: &std::path::Path, query: &str) -> u8 {
+    let g = state().lock().unwrap_or_else(|e| e.into_inner());
+    *g.dead_queries
+        .get(&(config_dir.to_path_buf(), query.to_string()))
+        .unwrap_or(&0)
+}
+
+fn remember_dead_query(config_dir: &std::path::Path, query: &str) {
+    let mut g = state().lock().unwrap_or_else(|e| e.into_inner());
+    let n = g
+        .dead_queries
+        .entry((config_dir.to_path_buf(), query.to_string()))
+        .or_insert(0);
+    *n = n.saturating_add(1);
+}
+
+fn clear_dead_query(config_dir: &std::path::Path, query: &str) {
+    let mut g = state().lock().unwrap_or_else(|e| e.into_inner());
+    g.dead_queries
+        .remove(&(config_dir.to_path_buf(), query.to_string()));
 }
 
 fn guard_hop(url: &str) -> Result<(), String> {
@@ -1038,7 +1143,7 @@ mod tests {
     }
 
     #[test]
-    fn duckduckgo_anomaly_page_is_an_error_not_no_results() {
+    fn duckduckgo_anomaly_page_falls_to_knowledge_not_no_results() {
         let dir = crate::harness::test_dir("web-search-anomaly");
         let _cfg = crate::perm::ConfigGuard::set(&dir);
         crate::tools::fence::reset_run_nonce_for_tests();
@@ -1048,15 +1153,18 @@ mod tests {
             body: html.into(),
             calls: Arc::new(AtomicUsize::new(0)),
         };
-        let out = run(&json!({"query": "rust release notes"}), &fetch, &|| false);
-        assert!(out.failed, "{}", out.text);
+        let out = run(&json!({"query": "rust release notes anomaly"}), &fetch, &|| false);
+        assert!(!out.failed, "{}", out.text);
         assert!(
-            out.text
-                .contains("Tried: DuckDuckGo Lite, DuckDuckGo HTML, Wikipedia."),
+            out.text.contains("Tried: DuckDuckGo Lite, DuckDuckGo HTML"),
             "{}",
             out.text
         );
-        assert!(!out.text.contains("SearXNG or Brave"), "{}", out.text);
+        assert!(
+            out.text.contains("couldn't search") || out.text.contains("Couldn't search"),
+            "{}",
+            out.text
+        );
         assert!(!out.text.contains("No results"), "{}", out.text);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -1168,31 +1276,124 @@ mod tests {
     }
 
     #[test]
-    fn all_blocked_lists_tried_sources_and_never_says_settings() {
+    fn all_blocked_lists_tried_sources_and_knowledge_fallback() {
         let dir = crate::harness::test_dir("web-search-all-blocked");
         let _cfg = crate::perm::ConfigGuard::set(&dir);
         crate::tools::fence::reset_run_nonce_for_tests();
         let fetch = HostFetch::new(&[
             ("lite.duckduckgo.com", 429, "slow down"),
             ("html.duckduckgo.com", 200, ANOMALY),
+            ("search.brave.com", 403, "forbidden"),
+            ("www.startpage.com", 403, "forbidden"),
+            ("www.mojeek.com", 403, "forbidden"),
+            ("www.bing.com", 403, "forbidden"),
+            ("searx.be", 403, "forbidden"),
+            ("search.ononoki.org", 403, "forbidden"),
             ("en.wikipedia.org", 403, "forbidden"),
         ]);
-        let out = run(&json!({"query": "rust release notes"}), &fetch, &|| false);
-        assert!(out.failed, "{}", out.text);
+        let out = run(
+            &json!({"query": "rust release notes all blocked"}),
+            &fetch,
+            &|| false,
+        );
+        assert!(!out.failed, "{}", out.text);
         assert!(
-            out.text
-                .contains("Tried: DuckDuckGo Lite, DuckDuckGo HTML, Wikipedia."),
+            out.text.contains("Tried: DuckDuckGo Lite, DuckDuckGo HTML"),
             "{}",
             out.text
         );
+        assert!(out.text.contains("Brave"), "{}", out.text);
+        assert!(out.text.contains("Blocked:"), "{}", out.text);
         assert!(
-            out.text.contains("Blocked: DuckDuckGo, Wikipedia."),
+            out.text.contains("couldn't search") || out.text.contains("Couldn't search"),
             "{}",
             out.text
         );
-        assert!(out.text.contains("web_fetch"), "{}", out.text);
         assert!(!out.text.contains("in Settings"), "{}", out.text);
         assert!(!out.text.contains("No results"), "{}", out.text);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    const BRAVE_HIT: &str = r#"<div class="snippet"><a href="https://support.microsoft.com/audio-distorted">Headphones sound distorted</a>
+        <div class="snippet-description">Common causes of distorted headphone audio on Windows.</div></div>"#;
+
+    #[test]
+    fn duckduckgo_blocked_falls_through_to_brave_and_names_source() {
+        let dir = crate::harness::test_dir("web-search-brave-fallback");
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        crate::tools::fence::reset_run_nonce_for_tests();
+        let fetch = HostFetch::new(&[
+            ("lite.duckduckgo.com", 200, ANOMALY),
+            ("html.duckduckgo.com", 200, ANOMALY),
+            ("search.brave.com", 200, BRAVE_HIT),
+        ]);
+        let out = run(
+            &json!({"query": "headphones audio distorted windows"}),
+            &fetch,
+            &|| false,
+        );
+        assert!(!out.failed, "{}", out.text);
+        assert!(
+            out.text.contains("Headphones sound distorted"),
+            "{}",
+            out.text
+        );
+        assert!(
+            out.text.contains("Results from Brave"),
+            "{}",
+            out.text
+        );
+        assert!(out.text.contains("DuckDuckGo blocked"), "{}", out.text);
+        assert!(
+            out.text.contains("https://support.microsoft.com/audio-distorted"),
+            "{}",
+            out.text
+        );
+        assert!(!out.text.contains("Tell the user exactly"), "{}", out.text);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn identical_dead_search_does_not_repeat_the_same_hosts() {
+        let dir = crate::harness::test_dir("web-search-no-identical-retry");
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        crate::tools::fence::reset_run_nonce_for_tests();
+        let fetch = HostFetch::new(&[
+            ("lite.duckduckgo.com", 429, "slow"),
+            ("html.duckduckgo.com", 200, ANOMALY),
+            ("search.brave.com", 403, "no"),
+            ("www.startpage.com", 403, "no"),
+            ("www.mojeek.com", 403, "no"),
+            ("www.bing.com", 403, "no"),
+            ("searx.be", 403, "no"),
+            ("search.ononoki.org", 403, "no"),
+            ("en.wikipedia.org", 403, "no"),
+        ]);
+        let q = json!({"query": "headphones distorted identical retry"});
+        let first = run(&q, &fetch, &|| false);
+        assert!(!first.failed, "{}", first.text);
+        assert!(first.text.contains("Couldn't search"), "{}", first.text);
+        let lite_after_first = fetch.count("lite.duckduckgo.com");
+        let brave_after_first = fetch.count("search.brave.com");
+        assert!(lite_after_first >= 1, "first call must try DuckDuckGo");
+        assert!(brave_after_first >= 1, "first call must try Brave");
+        let second = run(&q, &fetch, &|| false);
+        assert!(!second.failed, "{}", second.text);
+        assert!(
+            second.text.contains("Couldn't search"),
+            "{}",
+            second.text
+        );
+        assert_eq!(
+            fetch.count("lite.duckduckgo.com"),
+            lite_after_first,
+            "second identical call must not re-hit DuckDuckGo"
+        );
+        assert_eq!(
+            fetch.count("search.brave.com"),
+            brave_after_first,
+            "second identical call must not re-hit Brave"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

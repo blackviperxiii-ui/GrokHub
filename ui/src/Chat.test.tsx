@@ -2754,6 +2754,29 @@ describe("Chat history", () => {
     ]);
   });
 
+  it("replaces leaked stall Blocked harness text with a friendly line", () => {
+    const harness =
+      "Blocked after 5 recovery attempts: tool web_search failed twice with `Web search found no source that answered`. Tell the user exactly what is blocked and what is needed to continue.";
+    const leaked: Transcript = {
+      ...SAVED,
+      lines: [
+        { role: "user", text: "why are my headphones distorted" },
+        { role: "assistant", text: harness },
+      ],
+    };
+    const items = itemsFrom(leaked);
+    expect(items).toEqual([
+      { kind: "user", text: "why are my headphones distorted" },
+      {
+        kind: "assistant",
+        text: "I hit a wall on that step and couldn't finish. Try a different approach, or ask again with more detail.",
+        streaming: false,
+      },
+    ]);
+    expect(JSON.stringify(items)).not.toContain("Tell the user exactly what is blocked");
+    expect(JSON.stringify(items)).not.toContain("Blocked after 5 recovery attempts");
+  });
+
   it("turns a saved thought into a thought above the reply, open or folded as the chat starts", async () => {
     const thought: Transcript = {
       ...SAVED,
@@ -3678,7 +3701,9 @@ describe("Chat activity density", () => {
     await setDensity("hide-all");
     expect(document.querySelector('[data-role="tools"]')).toBeNull();
     expect(document.querySelector(".card.tool")).toBeNull();
-    expect(screen.getByRole("status")).toHaveTextContent("Thinking…");
+    expect(
+      screen.getAllByRole("status").some((el) => (el.textContent || "").includes("Thinking…")),
+    ).toBe(true);
     emit(id, { kind: "done", stop: "end_turn" });
     finish();
     await waitFor(() => expect(screen.queryByText("Thinking…")).toBeNull());

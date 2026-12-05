@@ -331,8 +331,26 @@ function hideHarnessLine(role: string, text: string): boolean {
   return false;
 }
 
-/** Raw MCP ids in assistant prose read as plain words. */
+/** Stall ladder Blocked instruction — never shown; same class as cabin-note. */
+const BLOCKED_TELL_USER =
+  "Tell the user exactly what is blocked and what is needed to continue";
+const FRIENDLY_BLOCKED =
+  "I hit a wall on that step and couldn't finish. Try a different approach, or ask again with more detail.";
+
+/** Raw MCP ids in assistant prose read as plain words; harness Blocked lines become a friendly note. */
 function scrubAssistantText(text: string): string {
+  if (text.includes(BLOCKED_TELL_USER)) {
+    const trimmed = text.trim();
+    if (trimmed.startsWith("Blocked after") || trimmed.includes("Blocked after stall recovery")) {
+      return FRIENDLY_BLOCKED;
+    }
+    const kept = text
+      .split("\n")
+      .filter((line) => !line.includes(BLOCKED_TELL_USER))
+      .join("\n")
+      .trim();
+    return kept || FRIENDLY_BLOCKED;
+  }
   return text.replace(
     /\b([a-z][a-z0-9_-]*__[a-z][a-z0-9_-]*)\b/g,
     (id) => {

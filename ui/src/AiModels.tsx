@@ -26,8 +26,9 @@ export const ALLOW_NOTE =
 export const LOCAL_NOTE = "Models that run on this PC, and whether each task gets its own model, are set in Local AI.";
 export const BENCHED_NONE = "None. You can tell chat to stop using a model or provider at any time.";
 export const WEB_SEARCH_NOTE =
-  "For OpenRouter and the local model. Free DuckDuckGo Lite by default, no account. Grok still uses xAI's own search.";
-export const BACKEND_HINT = "Default stays free. SearXNG needs your instance URL. Brave needs a key in your keyring.";
+  "For OpenRouter and the local model. Free keyless chain by default (DuckDuckGo, then Brave, Startpage, Mojeek, Bing, public SearXNG). Grok still uses xAI's own search when signed in.";
+export const BACKEND_HINT =
+  "Default stays free with several keyless fallbacks. SearXNG needs your instance URL. A Brave API key in your keyring is used when present.";
 export const SEARXNG_NOTE =
   "Your SearXNG server can be on the internet, this computer (http://localhost:8888) or your own network (http://192.168.1.5:8888). It must allow JSON results (?format=json).";
 export const BRAVE_SET = "A Brave Search key is in your keyring. Paste a new one to replace it, or remove it.";
