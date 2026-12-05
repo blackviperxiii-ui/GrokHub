@@ -1,0 +1,1 @@
+- Chat streaming: skip repeat-collapse unless the text ends in `.` `!` or `?`, batch text chunks per animation frame, memo unchanged Markdown blocks, and defer the streaming bubble so per-chunk cost stays flat as replies grow.

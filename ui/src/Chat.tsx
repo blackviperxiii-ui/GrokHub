@@ -168,6 +168,8 @@ import {
   type ToolRow,
 } from "./toolsUsed";
 import { MessageActionBar, ReactionPills } from "./features/chat/EmojiPicker";
+import { collapseExactRepeat, endsForCollapse } from "./features/chat/collapseExactRepeat";
+export { collapseExactRepeat, endsForCollapse } from "./features/chat/collapseExactRepeat";
 
 export type Item =
   /** `sent` is what went to the model when the bubble shows something else:
@@ -381,18 +383,8 @@ export function isScratchChat(conversationId: string): boolean {
 }
 
 /** Folds one engine event into the log. Errors and Done are handled by the caller. */
-/** `Hey there.` emitted twice in one bubble stays one copy. `haha` stays. */
-export function collapseExactRepeat(text: string): string {
-  const chars = [...text];
-  if (chars.length < 2 || chars.length % 2 !== 0) return text;
-  const mid = chars.length / 2;
-  const unit = chars.slice(0, mid).join("");
-  if (unit !== chars.slice(mid).join("")) return text;
-  return /[.!?]$/.test(unit.trimEnd()) ? unit : text;
-}
-
 function sameTurnReply(items: Item[], text: string): boolean {
-  if (!/[.!?]$/.test(text.trimEnd())) return false;
+  if (!endsForCollapse(text)) return false;
   for (let i = items.length - 1; i >= 0; i--) {
     const item = items[i];
     if (item.kind === "user") return false;
@@ -419,9 +411,10 @@ export function applyEvent(items: Item[], event: ChatEvent): Item[] {
     case "text": {
       const last = items[items.length - 1];
       if (last?.kind === "assistant" && last.streaming) {
-        if (event.text === last.text && /[.!?]$/.test(last.text.trimEnd())) return items;
-        const joined = collapseExactRepeat(last.text + event.text);
-        return [...items.slice(0, -1), { ...last, text: joined }];
+        if (event.text === last.text && endsForCollapse(last.text)) return items;
+        const joined = last.text + event.text;
+        const text = endsForCollapse(joined) ? collapseExactRepeat(joined) : joined;
+        return [...items.slice(0, -1), { ...last, text }];
       }
       if (sameTurnReply(items, event.text)) return items;
       return [...items, { kind: "assistant", text: event.text, streaming: true }];
@@ -1100,8 +1093,7 @@ const ChatMediaCard = memo(function ChatMediaCard({
 
 /** One entry in the log. It and Chat are compiled ("use memo"), and Chat passes
  * the same handlers every render, so a reply streaming in redraws only the
- * bubble it changes; a card above it is not drawn again. Cards come in as a
- * transition and fade in where the webview has view transitions. */
+ * bubble it changes; a card above it is not drawn again. */
 function LogItem({
   item,
   msgId,
@@ -2278,7 +2270,41 @@ export function Chat({
     let stop: (() => void) | undefined;
     let dropped = false;
     let stopGap: (() => void) | undefined;
+    let pendingText = "";
+    let textFrame: number | null = null;
+    let textScheduled = false;
     const sidePrefix = `${conversationId}${SIDE_MARK}`;
+
+    const flushPendingText = () => {
+      if (textFrame !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(textFrame);
+      }
+      textFrame = null;
+      textScheduled = false;
+      const chunk = pendingText;
+      pendingText = "";
+      if (!chunk) return;
+      setItems((now) => applyEvent(now, { kind: "text", text: chunk }));
+    };
+
+    const queueText = (piece: string) => {
+      pendingText += piece;
+      if (textScheduled) return;
+      textScheduled = true;
+      if (typeof requestAnimationFrame !== "function") {
+        flushPendingText();
+        return;
+      }
+      textFrame = requestAnimationFrame(() => {
+        textFrame = null;
+        textScheduled = false;
+        const chunk = pendingText;
+        pendingText = "";
+        if (!chunk || dropped) return;
+        setItems((now) => applyEvent(now, { kind: "text", text: chunk }));
+      });
+    };
+
     void onChatEvent(({ conversationId: id, event, helper }) => {
       // A side answer streams into its own card, never the chat.
       if (id.startsWith(sidePrefix)) {
@@ -2304,7 +2330,10 @@ export function Chat({
       }
       // A helper's question or a report shows whether or not a reply runs.
       if (helper) {
-        if (id === conversationId) setItems((now) => withHelperEvent(now, event));
+        if (id === conversationId) {
+          flushPendingText();
+          setItems((now) => withHelperEvent(now, event));
+        }
         return;
       }
       if (id === conversationId && event.kind === "todos") {
@@ -2313,21 +2342,26 @@ export function Chat({
       }
       // An event that lands after the turn ended must not reopen it.
       if (id !== conversationId || !busyRef.current) return;
-      if (event.kind === "error") setError(event.message);
-      else if (event.kind === "suggestions") setFollowed((n) => n + 1);
+      if (event.kind === "error") {
+        flushPendingText();
+        setError(event.message);
+      } else if (event.kind === "suggestions") setFollowed((n) => n + 1);
       else if (event.kind === "goal") setGoalAsk({ id: event.id, title: event.title });
       else if (event.kind === "done") {
+        flushPendingText();
         replyDone.current = true;
         setError(stillBusy);
         setItems(event.stop === HALTED_STOP ? settleHalted : settle);
-      }
-      else if (event.kind === "text") {
+      } else if (event.kind === "text") {
         voiceSession.feed(event.text, id);
-        setItems((now) => applyEvent(now, event));
+        queueText(event.text);
       }
       // Not a transition: one would hold the page's next updates while the
       // card eases in, and typing in the box then loses its first letters.
-      else setItems((now) => applyEvent(now, event));
+      else {
+        flushPendingText();
+        setItems((now) => applyEvent(now, event));
+      }
     }).then((unlisten) => {
       if (dropped) unlisten();
       else stop = unlisten;
@@ -2368,6 +2402,12 @@ export function Chat({
     );
     return () => {
       dropped = true;
+      if (textFrame !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(textFrame);
+      }
+      textFrame = null;
+      textScheduled = false;
+      pendingText = "";
       stop?.();
       stopGap?.();
       stopTasks?.();

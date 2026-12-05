@@ -10,7 +10,7 @@ const shell = vi.hoisted(() => ({
 vi.mock("./api", () => ({ openUrl: shell.openUrl }));
 vi.mock("./transport", () => ({ inShell: () => shell.inShell }));
 
-import { COPIED_LABEL, COPY_LABEL, Markdown } from "./Markdown";
+import { COPIED_LABEL, COPY_LABEL, Markdown, mdBlockRenderCounts } from "./Markdown";
 
 beforeEach(() => {
   shell.inShell = false;
@@ -173,5 +173,32 @@ describe("Markdown", () => {
 
     const { container: code } = render(<Markdown text={"`code"} streaming />);
     expect(code.querySelector("code.md-inline-code")).toHaveTextContent("code");
+  });
+
+  it("keeps earlier memoized blocks from re-rendering when only the last para grows", () => {
+    mdBlockRenderCounts.clear();
+    const { rerender } = render(
+      <Markdown text={"# Title\n\nFirst para.\n\nGrowing"} streaming />,
+    );
+    expect(mdBlockRenderCounts.get("heading:1:Title")).toBe(1);
+    expect(mdBlockRenderCounts.get("para:First para.")).toBe(1);
+    const tipBefore = mdBlockRenderCounts.get("para:Growing") ?? 0;
+
+    rerender(<Markdown text={"# Title\n\nFirst para.\n\nGrowing tip"} streaming />);
+    expect(mdBlockRenderCounts.get("heading:1:Title")).toBe(1);
+    expect(mdBlockRenderCounts.get("para:First para.")).toBe(1);
+    expect(mdBlockRenderCounts.get("para:Growing tip")).toBeGreaterThanOrEqual(1);
+    expect(mdBlockRenderCounts.get("para:Growing") ?? 0).toBe(tipBefore);
+  });
+
+  it("useDeferredValue streaming ends on the exact raw text", () => {
+    const raw = "Final line with  spaces.\n\nAnd a fence:\n```\nok\n```";
+    const { rerender, container } = render(<Markdown text={"Final line with  spa"} streaming />);
+    rerender(<Markdown text={raw} streaming />);
+    rerender(<Markdown text={raw} />);
+    expect(container.textContent).toContain("Final line with  spaces.");
+    expect(container.querySelector("pre")?.textContent).toBe("ok");
+    const { container: steady } = render(<Markdown text={raw} />);
+    expect(container.querySelector(".md")?.innerHTML).toBe(steady.querySelector(".md")?.innerHTML);
   });
 });
