@@ -8444,7 +8444,51 @@ button.primary:not(.quick-chip) {
   border: 1px solid var(--red);
 }
 
-/* Download models: kind tabs, then one row per model. */
+/* Download models: best lineup first, then kind tabs and rows. */
+.local-library-lineup {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8);
+  padding: var(--space-8) var(--space-12);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--panel) 88%, var(--text) 4%);
+}
+
+.local-library-lineup h4 {
+  margin: 0;
+  font-size: var(--font-body);
+  font-weight: 600;
+}
+
+.local-library-lineup-roles {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-8);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.local-library-lineup-roles li {
+  padding: 4px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  font-size: var(--font-caption);
+  line-height: var(--lh-caption);
+}
+
+.local-library-lineup-roles .lineup-role-downloaded {
+  color: var(--text);
+  background: color-mix(in srgb, var(--amber) 18%, transparent);
+  border-color: color-mix(in srgb, var(--amber) 55%, var(--border));
+}
+
+.local-library-lineup-roles .lineup-role-needed {
+  color: var(--text);
+  background: transparent;
+}
+
 .local-library-tabs,
 .local-library-queue {
   display: flex;
