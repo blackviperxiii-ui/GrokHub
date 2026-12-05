@@ -1,0 +1,1 @@
+- Give the nyx-desk companion its own small stylesheet, and lazy-load first-run, EmojiPicker, and VoiceMode behind a shared delayed Loading fallback.

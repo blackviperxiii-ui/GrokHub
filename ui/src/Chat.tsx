@@ -1,5 +1,7 @@
 import {
+  lazy,
   memo,
+  Suspense,
   useCallback,
   useEffect,
   useEffectEvent,
@@ -88,7 +90,9 @@ import type { View } from "./Palette";
 import { Markdown } from "./Markdown";
 import { displayText } from "./md";
 import { appendDraft, Mic } from "./Mic";
-import { useVoiceMode, VoiceButton, VoiceCaption, VoiceLine } from "./VoiceMode";
+import { Loading } from "./features/loading/Loading";
+import { useChatVoice } from "./features/voice/voiceContext";
+
 import { ElicitCard, type ElicitItem } from "./Modes";
 import { SIDE_MARK, SideCards, withSide, type Side } from "./Side";
 import { DOCK_MIN_WIDTH, NyxDock, SIDE_MIN_WIDTH } from "./NyxDock";
@@ -168,9 +172,15 @@ import {
   usedToolsLabel,
   type ToolRow,
 } from "./toolsUsed";
-import { MessageActionBar, ReactionPills } from "./features/chat/EmojiPicker";
 import { collapseExactRepeat, endsForCollapse } from "./features/chat/collapseExactRepeat";
 export { collapseExactRepeat, endsForCollapse } from "./features/chat/collapseExactRepeat";
+
+const MessageActionBar = lazy(() =>
+  import("./features/chat/EmojiPicker").then((m) => ({ default: m.MessageActionBar })),
+);
+const ReactionPills = lazy(() =>
+  import("./features/chat/EmojiPicker").then((m) => ({ default: m.ReactionPills })),
+);
 
 export type Item =
   /** `sent` is what went to the model when the bubble shows something else:
@@ -721,18 +731,22 @@ const UserBubble = memo(function UserBubble({
           {onMenu && <MoreButton onMenu={onMenu} />}
         </div>
         {msgId && onReply && onToggleReaction && (
-          <MessageActionBar
-            activeEmojis={activeEmojis}
-            onReply={() => onReply({ id: msgId, role: "user", text })}
-            onToggleReaction={(emoji) => onToggleReaction(msgId, emoji)}
-          />
+          <Suspense fallback={<Loading />}>
+            <MessageActionBar
+              activeEmojis={activeEmojis}
+              onReply={() => onReply({ id: msgId, role: "user", text })}
+              onToggleReaction={(emoji) => onToggleReaction(msgId, emoji)}
+            />
+          </Suspense>
         )}
       </div>
       {msgId && onToggleReaction && (
-        <ReactionPills
-          reactions={reactions}
-          onToggleReaction={(emoji) => onToggleReaction(msgId, emoji)}
-        />
+        <Suspense fallback={<Loading />}>
+          <ReactionPills
+            reactions={reactions}
+            onToggleReaction={(emoji) => onToggleReaction(msgId, emoji)}
+          />
+        </Suspense>
       )}
     </div>
   );
@@ -798,18 +812,22 @@ const AssistantBubble = memo(function AssistantBubble({
           {onMenu && <MoreButton onMenu={onMenu} />}
         </div>
         {!streaming && msgId && onReply && onToggleReaction && (
-          <MessageActionBar
-            activeEmojis={activeEmojis}
-            onReply={() => onReply({ id: msgId, role: "assistant", text: shown })}
-            onToggleReaction={(emoji) => onToggleReaction(msgId, emoji)}
-          />
+          <Suspense fallback={<Loading />}>
+            <MessageActionBar
+              activeEmojis={activeEmojis}
+              onReply={() => onReply({ id: msgId, role: "assistant", text: shown })}
+              onToggleReaction={(emoji) => onToggleReaction(msgId, emoji)}
+            />
+          </Suspense>
         )}
       </div>
       {msgId && onToggleReaction && (
-        <ReactionPills
-          reactions={reactions}
-          onToggleReaction={(emoji) => onToggleReaction(msgId, emoji)}
-        />
+        <Suspense fallback={<Loading />}>
+          <ReactionPills
+            reactions={reactions}
+            onToggleReaction={(emoji) => onToggleReaction(msgId, emoji)}
+          />
+        </Suspense>
       )}
     </div>
   );
@@ -1628,7 +1646,20 @@ const MemoLogItemRow = memo(function MemoLogItemRow({
  * Chat tab's Clear chat, already confirmed; a new `n` deletes the open chat's
  * saved history for good and starts a new one. On the desktop
  * the chat open at the last close comes back on mount. */
-export function Chat({
+const VoiceProvider = lazy(() => import("./features/voice/VoiceProvider"));
+
+export function Chat(props: Parameters<typeof ChatInner>[0]) {
+  if (props.remote) return <ChatInner {...props} />;
+  return (
+    <Suspense fallback={<Loading />}>
+      <VoiceProvider>
+        <ChatInner {...props} />
+      </VoiceProvider>
+    </Suspense>
+  );
+}
+
+function ChatInner({
   onOpenSettings,
   onSignIn = onOpenSettings,
   onOpenView,
@@ -1753,8 +1784,9 @@ export function Chat({
    * by line, for when Stop puts it back in the box. */
   const backUntyped = useRef(new Map<string, string[]>());
   const deskChat = useRef(Symbol("chat"));
-  const voice = useVoiceMode();
+  const voice = useChatVoice();
   const voiceSession = voice.session;
+  const { VoiceButton, VoiceCaption, VoiceLine } = voice;
   /** Which engine push to talk heard the last words with, and why. */
   const [micLine, setMicLine] = useState("");
   /** The next message: it sends after this render. */
