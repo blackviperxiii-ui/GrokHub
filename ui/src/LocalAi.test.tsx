@@ -18,6 +18,7 @@ const api = vi.hoisted(() => ({
   checkModelFile: vi.fn<(path: string) => Promise<LocalFileRow>>(),
   runLocalSpeedTest: vi.fn<() => Promise<string>>(),
   setLocalKeepLoaded: vi.fn<(on: boolean) => Promise<LocalAiView>>(),
+  setLocalPreferred: vi.fn<(preferred: string) => Promise<LocalAiView>>(),
   setLocalDynamic: vi.fn<(on: boolean) => Promise<LocalAiView>>(),
   setPromptTidy: vi.fn<(on: boolean) => Promise<LocalAiView>>(),
   setLocalUse: vi.fn<(on: boolean) => Promise<LocalAiView>>(),
@@ -133,6 +134,7 @@ function config(over: Partial<LocalAiConfig> = {}): LocalAiConfig {
     },
     ownFiles: [],
     noticeSeen: [],
+    preferredModel: "",
     ...over,
   };
 }
@@ -197,6 +199,12 @@ function view(
     },
     localUse: { on: true, hint: LOCAL_ON },
     tidy: { on: false, available: true, hint: "Off. Your messages go to the model exactly as you type them." },
+    modelChoices: models
+      .filter((m) => m.bucket !== "wontFit")
+      .map((m) => ({ id: m.id, name: m.name })),
+    forcedLabel: null,
+    loadError: null,
+    loadingModel: false,
     ...over,
   };
 }
@@ -304,14 +312,14 @@ describe("LocalAi", () => {
     drafterEvents.length = 0;
   });
 
-  // Auto picks on merit; nothing on the page picks a model, a tier or a mode.
+  // Auto is the default; the Local model selector lists installed choices.
   it.each([
     ["T1 laptop", "Gemma 4 E2B"],
     ["8 GB GPU", "Gemma 4 E4B"],
     ["16 GB GPU", "Gemma 4 26B-A4B"],
     ["24 GB GPU", "Gemma 4 31B"],
     ["Apple 16 GB", "Gemma 4 E4B"],
-  ] as const)("%s shows Auto's pick, %s, with no model picker", async (profile, pick) => {
+  ] as const)("%s shows Auto's pick, %s, and defaults the selector to Auto", async (profile, pick) => {
     const v = PROFILES[profile];
     api.getLocalAi.mockResolvedValue(v);
     render(<LocalAi />);
@@ -319,14 +327,14 @@ describe("LocalAi", () => {
     expect(document.querySelector(".local-status")).toHaveTextContent(` · ${pick} · `);
     expect(screen.queryAllByRole("radio")).toEqual([]);
     expect(screen.queryByRole("button", { name: "Manual" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "Auto" })).toBeNull();
     expect(screen.queryByRole("group", { name: "Local AI mode" })).toBeNull();
     expect(screen.queryByText("Show all")).toBeNull();
     for (const row of v.picker.models) {
       expect(screen.queryByRole("listitem", { name: row.name })).toBeNull();
     }
-    const options = screen.queryAllByRole("option").map((o) => o.textContent ?? "");
-    expect(options.filter((o) => o in IDS || /gemma|model|tier/i.test(o))).toEqual([]);
+    const select = screen.getByRole("combobox", { name: "Local model" });
+    expect(select).toHaveValue("");
+    expect(within(select).getByRole("option", { name: "Auto" })).toBeInTheDocument();
     expect(
       screen.getByText("Auto picks the model for this PC. These settings only change how it runs."),
     ).toBeInTheDocument();
@@ -990,5 +998,53 @@ describe("LocalAi", () => {
     const row = await screen.findByRole("listitem", { name: "evil.gguf" });
     expect(row).toHaveTextContent("Blocked: 16 bytes sit after the last tensor.");
     expect(within(row).queryByRole("button", { name: "Add" })).toBeNull();
+  });
+
+  it("picks an installed model and force-loads it", async () => {
+    const base = PROFILES["8 GB GPU"];
+    const id = IDS["Gemma 4 E4B"];
+    api.getLocalAi.mockResolvedValue(base);
+    api.setLocalPreferred.mockResolvedValue({
+      ...base,
+      config: config({ preferredModel: id }),
+      forcedLabel: "Gemma 4 E4B",
+      loadingModel: true,
+      running: { ...base.running, keptLoaded: true },
+    });
+    render(<LocalAi />);
+    const select = await screen.findByRole("combobox", { name: "Local model" });
+    await userEvent.selectOptions(select, id);
+    expect(api.setLocalPreferred).toHaveBeenCalledWith(id);
+    expect(
+      await screen.findByText("Loading the selected local model…", {
+        selector: ".local-preferred-loading",
+      }),
+    ).toBeInTheDocument();
+    expect(screen.getByLabelText("Local: Gemma 4 E4B")).toHaveTextContent("Local: Gemma 4 E4B");
+  });
+
+  it("keeps the choice on a failed load and offers Back to Auto", async () => {
+    const base = PROFILES["8 GB GPU"];
+    const id = IDS["Gemma 4 E4B"];
+    api.getLocalAi.mockResolvedValue({
+      ...base,
+      config: config({ preferredModel: id }),
+      forcedLabel: "Gemma 4 E4B",
+      loadError: "Not enough memory to load this model.",
+      modelChoices: [{ id, name: "Gemma 4 E4B" }],
+    });
+    api.setLocalPreferred.mockResolvedValue({
+      ...base,
+      config: config({ preferredModel: "" }),
+      forcedLabel: null,
+      loadError: null,
+    });
+    render(<LocalAi />);
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Not enough memory to load this model.",
+    );
+    await userEvent.click(screen.getByRole("button", { name: "Back to Auto" }));
+    expect(api.setLocalPreferred).toHaveBeenCalledWith("");
+    await waitFor(() => expect(screen.getByRole("combobox", { name: "Local model" })).toHaveValue(""));
   });
 });

@@ -274,6 +274,17 @@ pub(crate) async fn set_local_keep_loaded(
     off_main(move || local_ai::set_keep_loaded(&dir, on)).await
 }
 
+/// Settings → Local AI → model selector (empty = Auto).
+#[tauri::command]
+pub(crate) async fn set_local_preferred(
+    state: State<'_, ShellState>,
+    preferred: String,
+) -> Result<local_ai::LocalAiView, String> {
+    capabilities::needs(capabilities::current().local_ai, "Local AI")?;
+    let dir = state.config_dir.clone();
+    off_main(move || local_ai::set_preferred(&dir, &preferred)).await?
+}
+
 #[tauri::command]
 pub(crate) async fn unload_local_model(
     state: State<'_, ShellState>,

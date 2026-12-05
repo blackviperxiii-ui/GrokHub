@@ -1,17 +1,19 @@
 //! Settings → Local AI: what Auto picks for this PC (`local_picker::score`),
-//! the model files the user added, the Advanced engine tuning, what hardware
-//! detection could not see, and the tray's state chip. There is no model
-//! picker: Auto picks the model, and a model file the user adds loads when no
-//! downloaded catalog model is there.
+//! the model files the user added, an optional preferred-model pin (empty =
+//! Auto), the Advanced engine tuning, what hardware detection could not see,
+//! and the tray's state chip. Auto is the default: when `preferredModel` is
+//! set, that installed model force-loads, stays loaded, and replaces online
+//! routes until the user returns to Auto.
 //!
 //! Choices live in `local_ai.json` in the GrokHub config folder, the added
-//! files under `ownFiles`. A file from before (with the old Auto / Manual
-//! `mode` and a `localModel.selected` pick) is read by [`load`]: a picked
-//! model file becomes an added file, a catalog pick goes back to Auto, and
-//! tuning saved under Auto is dropped. The `app.json` `localModel` on/off
-//! switch is separate: `local_use` owns it, and the typo tidy (`prompt_tidy`)
-//! only reads it. The game, idle and battery switches and the app lists go to
-//! `local/governor.json`, which the cabin's governor reads.
+//! files under `ownFiles`, the pin under `preferredModel`. A file from before
+//! (with the old Auto / Manual `mode` and a `localModel.selected` pick) is
+//! read by [`load`]: a picked model file becomes an added file, a catalog
+//! pick goes back to Auto, and tuning saved under Auto is dropped. The
+//! `app.json` `localModel` on/off switch is separate: `local_use` owns it, and
+//! the typo tidy (`prompt_tidy`) only reads it. The game, idle and battery
+//! switches and the app lists go to `local/governor.json`, which the cabin's
+//! governor reads.
 
 use std::path::{Path, PathBuf};
 
@@ -87,6 +89,9 @@ pub struct LocalAiConfig {
     pub own_files: Vec<String>,
     /// Third-party model files whose notice the user has read.
     pub notice_seen: Vec<String>,
+    /// Catalog id or `.gguf` path to force-load. Empty string is Auto.
+    #[serde(default)]
+    pub preferred_model: String,
 }
 
 impl Default for LocalAiConfig {
@@ -99,6 +104,7 @@ impl Default for LocalAiConfig {
             manual: Manual::default(),
             own_files: Vec::new(),
             notice_seen: Vec::new(),
+            preferred_model: String::new(),
         }
     }
 }
@@ -147,6 +153,7 @@ impl LocalAiConfig {
         m.deny_apps = app_list(&m.deny_apps);
         self.own_files = paths(&self.own_files);
         self.notice_seen = paths(&self.notice_seen);
+        self.preferred_model = self.preferred_model.trim().to_string();
         self
     }
 
@@ -230,6 +237,19 @@ fn from_old(raw: &serde_json::Value, mut config: LocalAiConfig) -> LocalAiConfig
 
 static SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Last preferred-model load failure shown in Settings until Auto or a retry.
+static MANUAL_LOAD_ERROR: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+fn take_manual_load_error() -> Option<String> {
+    MANUAL_LOAD_ERROR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+fn set_manual_load_error(err: Option<String>) {
+    *MANUAL_LOAD_ERROR.lock().unwrap_or_else(|e| e.into_inner()) = err;
+}
 
 fn write(path: &Path, text: &str) -> Result<(), String> {
     let dir = path.parent().ok_or("no folder for the settings file")?;
@@ -248,12 +268,16 @@ fn write(path: &Path, text: &str) -> Result<(), String> {
 
 /// Hands Advanced choices to the live engine: launch overrides and the idle
 /// unload timeout (`local_perf` for the next start, the running sidecar at once).
+/// A preferred model keeps Keep loaded on across restarts of this process.
 pub fn apply(config: &LocalAiConfig) {
     local_autoconfig::set_overrides(config.overrides());
     let secs = config.idle_unload_secs();
     local_perf::set_idle_unload_secs(Some(secs));
     local_sidecar::set_idle_unload_secs(secs);
     local_sidecar::set_auto_switch_too_slow(config.auto_switch_too_slow);
+    if !config.preferred_model.trim().is_empty() {
+        local_sidecar::set_keep_loaded(true);
+    }
 }
 
 fn save_locked(config_dir: &Path, config: &LocalAiConfig) -> Result<(), String> {
@@ -620,6 +644,14 @@ pub fn status(
     }
 }
 
+/// One installed model the Settings selector can pin.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelChoice {
+    pub id: String,
+    pub name: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LocalAiView {
@@ -642,6 +674,14 @@ pub struct LocalAiView {
     pub local_use: crate::local_use::LocalUseView,
     /// Tidy typos on this computer.
     pub tidy: crate::prompt_tidy::TidyView,
+    /// Installed models for the preferred-model selector.
+    pub model_choices: Vec<ModelChoice>,
+    /// Short name for the forced-mode chip when preferred is set.
+    pub forced_label: Option<String>,
+    /// Last failed preferred-model load; cleared on Auto or a good load.
+    pub load_error: Option<String>,
+    /// Preferred model is loading right now.
+    pub loading_model: bool,
 }
 
 /// The running-model rows and their two controls.
@@ -697,6 +737,31 @@ pub fn set_keep_loaded(config_dir: &Path, on: bool) -> LocalAiView {
 pub fn unload_now(config_dir: &Path) -> LocalAiView {
     local_sidecar::stop_global();
     refreshed(config_dir)
+}
+
+/// Pin `preferred` (catalog id or path) or clear it for Auto. A pin force-loads
+/// immediately, keeps the model loaded, and turns Local AI on. A failed load
+/// keeps the choice and surfaces [`LocalAiView::load_error`] with no online
+/// fallback.
+pub fn set_preferred(config_dir: &Path, preferred: &str) -> Result<LocalAiView, String> {
+    let preferred = preferred.trim().to_string();
+    let mut config = load(config_dir).clamped(max_threads());
+    config.preferred_model = preferred.clone();
+    save(config_dir, &config)?;
+    local_sidecar::clear_paths_cache();
+    if preferred.is_empty() {
+        set_manual_load_error(None);
+        return Ok(refreshed(config_dir));
+    }
+    if !crate::local_use::is_on(config_dir) {
+        crate::local_use::set(config_dir, true)?;
+    }
+    local_sidecar::set_keep_loaded(true);
+    match local_sidecar::ensure_global(config_dir) {
+        Ok(()) => set_manual_load_error(None),
+        Err(err) => set_manual_load_error(Some(err)),
+    }
+    Ok(refreshed(config_dir))
 }
 
 fn run(cmd: &str, args: &[&str]) -> Option<String> {
@@ -945,6 +1010,26 @@ fn view_with(
     }
     let draft_offer = draft_offer(picker.selected.as_str());
     let env = |k: &str| std::env::var(k).ok();
+    let model_choices = local_sidecar::model_choices(config_dir)
+        .into_iter()
+        .map(|c| ModelChoice {
+            id: c.id,
+            name: c.name,
+        })
+        .collect();
+    let forced_label = local_sidecar::preferred_label(config_dir);
+    let loading_model = matches!(
+        local_sidecar::runtime(config_dir),
+        local_sidecar::Runtime::Loading
+    );
+    let load_error = if config.preferred_model.trim().is_empty() {
+        None
+    } else {
+        take_manual_load_error().or_else(|| match local_sidecar::runtime(config_dir) {
+            local_sidecar::Runtime::Error(why) => Some(why),
+            _ => None,
+        })
+    };
     LocalAiView {
         limits: limits(machine, std::env::consts::OS, &env),
         engine,
@@ -958,6 +1043,10 @@ fn view_with(
         status,
         picker,
         max_threads: max_threads(),
+        model_choices,
+        forced_label,
+        load_error,
+        loading_model,
     }
 }
 

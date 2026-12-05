@@ -781,6 +781,56 @@ fn auto_switch_too_slow_defaults_off_and_applies_to_sidecar() {
 }
 
 #[test]
+fn preferred_model_persists_empty_is_auto_and_failed_load_keeps_the_choice() {
+    let dir = std::env::temp_dir().join(format!(
+        "grokhub-local-ai-preferred-{}-{}",
+        std::process::id(),
+        nyx_core::now_ms()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    assert_eq!(load(&dir).preferred_model, "");
+    assert!(!local_sidecar::preferred_set(&dir));
+
+    save(
+        &dir,
+        &LocalAiConfig {
+            preferred_model: "gemma-4-e4b-it-abliterated-q4_k".into(),
+            ..LocalAiConfig::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        load(&dir).preferred_model,
+        "gemma-4-e4b-it-abliterated-q4_k"
+    );
+    assert!(local_sidecar::preferred_set(&dir));
+    assert!(local_sidecar::home_forced(&dir));
+
+    // No engine/model on this temp dir: force-load fails, choice stays.
+    let view = set_preferred(&dir, "gemma-4-e4b-it-abliterated-q4_k").expect("set");
+    assert_eq!(view.config.preferred_model, "gemma-4-e4b-it-abliterated-q4_k");
+    assert!(
+        view.load_error.is_some(),
+        "failed load must surface an error: {:?}",
+        view.load_error
+    );
+    assert_eq!(
+        load(&dir).preferred_model,
+        "gemma-4-e4b-it-abliterated-q4_k",
+        "failed load must not clear the choice"
+    );
+
+    let auto = set_preferred(&dir, "").expect("auto");
+    assert_eq!(auto.config.preferred_model, "");
+    assert!(auto.load_error.is_none());
+    assert!(!local_sidecar::preferred_set(&dir));
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn the_machine_reading_files_bench_speeds_under_the_key_the_engine_uses() {
     let gpus = vec![gpu("NVIDIA GeForce RTX 4070", 12_282)];
     let m = machine(gpus.clone(), 32_768);

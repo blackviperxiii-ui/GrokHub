@@ -1361,6 +1361,7 @@ pub fn find_model(config_dir: &Path) -> Option<PathBuf> {
     nyx_core::brand::env_var_os_compat("NYX_LOCAL_MODEL", "GROKHUB_LOCAL_MODEL")
         .map(PathBuf::from)
         .filter(|p| p.is_file())
+        .or_else(|| resolve_preferred_file(config_dir))
         .or_else(|| resolve_model_file(config_dir))
 }
 
@@ -1480,30 +1481,28 @@ fn user_models_dir_for(config_dir: &Path) -> Option<PathBuf> {
     user_models_dir()
 }
 
+fn local_ai_json(config_dir: &Path) -> Option<serde_json::Value> {
+    let text = std::fs::read_to_string(config_dir.join("local_ai.json")).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
 /// Model files the user added in Settings → Local AI (`ownFiles` in
 /// `{config}/local_ai.json`) that are on disk and can be a chat model.
 pub fn own_files(config_dir: &Path) -> Vec<PathBuf> {
-    let text = match std::fs::read_to_string(config_dir.join("local_ai.json")) {
-        Ok(t) => t,
-        Err(_) => return Vec::new(),
-    };
-    let v: serde_json::Value = match serde_json::from_str(&text) {
-        Ok(v) => v,
-        Err(_) => return Vec::new(),
-    };
-    v.get("ownFiles")
-        .and_then(|x| x.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(serde_json::Value::as_str)
-                .map(|p| PathBuf::from(p.trim()))
-                .filter(|p| {
-                    p.extension()
-                        .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
-                        && p.is_file()
-                        && !helper_gguf(p)
-                })
-                .collect()
+    local_ai_json(config_dir)
+        .and_then(|v| {
+            v.get("ownFiles").and_then(|x| x.as_array()).map(|arr| {
+                arr.iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(|p| PathBuf::from(p.trim()))
+                    .filter(|p| {
+                        p.extension()
+                            .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+                            && p.is_file()
+                            && !helper_gguf(p)
+                    })
+                    .collect()
+            })
         })
         .unwrap_or_default()
 }
@@ -1513,9 +1512,115 @@ pub fn own_model(config_dir: &Path) -> Option<PathBuf> {
     own_files(config_dir).into_iter().next()
 }
 
+/// Settings → Local AI preferred model (catalog id or `.gguf` path). Empty /
+/// missing means Auto.
+pub fn preferred_model(config_dir: &Path) -> Option<String> {
+    local_ai_json(config_dir)
+        .and_then(|v| {
+            v.get("preferredModel")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+}
+
+/// True when Settings pins a model (not Auto).
+pub fn preferred_set(config_dir: &Path) -> bool {
+    preferred_model(config_dir).is_some()
+}
+
+/// Env override pins the home GGUF (`NYX_LOCAL_MODEL` / `GROKHUB_LOCAL_MODEL`).
+pub fn env_model_forced() -> bool {
+    nyx_core::brand::env_var_os_compat("NYX_LOCAL_MODEL", "GROKHUB_LOCAL_MODEL").is_some()
+}
+
+/// Home is pinned: env override or a Settings preferred model.
+pub fn home_forced(config_dir: &Path) -> bool {
+    env_model_forced() || preferred_set(config_dir)
+}
+
+/// Resolve a preferred catalog id or path to a GGUF on disk.
+pub fn resolve_preferred_file(config_dir: &Path) -> Option<PathBuf> {
+    let raw = preferred_model(config_dir)?;
+    let bare = raw
+        .strip_prefix(super::local::LOCAL_PREFIX)
+        .unwrap_or(raw.as_str());
+    let path = Path::new(bare);
+    if path.is_file()
+        && path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+        && !helper_gguf(path)
+    {
+        return Some(path.to_path_buf());
+    }
+    for (model, file) in on_disk(config_dir) {
+        if model.id == bare
+            || file == path
+            || file.file_name().and_then(|n| n.to_str()) == Some(bare)
+        {
+            return Some(file);
+        }
+    }
+    own_files(config_dir).into_iter().find(|p| {
+        *p == path || p.file_name().and_then(|n| n.to_str()) == Some(bare)
+    })
+}
+
+/// Installed chat models for the Settings selector: catalog id (or path) and
+/// display name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelChoice {
+    pub id: String,
+    pub name: String,
+}
+
+pub fn model_choices(config_dir: &Path) -> Vec<ModelChoice> {
+    let mut out: Vec<ModelChoice> = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for (model, path) in on_disk(config_dir) {
+        if seen.insert(model.id.to_string()) {
+            out.push(ModelChoice {
+                id: model.id.to_string(),
+                name: model.name.to_string(),
+            });
+        }
+        let _ = path;
+    }
+    for path in own_files(config_dir) {
+        let id = path.to_string_lossy().into_owned();
+        if seen.insert(id.clone()) {
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(id.as_str())
+                .to_string();
+            out.push(ModelChoice { id, name });
+        }
+    }
+    out
+}
+
+/// Short label for the forced-mode chip (`Local: <name>`), when preferred.
+pub fn preferred_label(config_dir: &Path) -> Option<String> {
+    let id = preferred_model(config_dir)?;
+    model_choices(config_dir)
+        .into_iter()
+        .find(|c| c.id == id || Path::new(&c.id) == Path::new(&id))
+        .map(|c| c.name)
+        .or_else(|| {
+            Path::new(&id)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::to_string)
+                .or(Some(id))
+        })
+}
+
 /// Auto's home model: downloads and added files scored on merit (size,
 /// published or measured speed), then the first `*.gguf` in the models
-/// folders. There is no picker.
+/// folders. Settings preferred and the env override win in [`find_model`].
 fn resolve_model_file(config_dir: &Path) -> Option<PathBuf> {
     let dirs = [
         user_models_dir_for(config_dir),
@@ -2150,9 +2255,7 @@ fn start_or_stand_in(
     if vision {
         // Keep loaded and a forced file keep the pick: only it may load its
         // projector.
-        let pick_only = keep_loaded()
-            || nyx_core::brand::env_var_os_compat("NYX_LOCAL_MODEL", "GROKHUB_LOCAL_MODEL")
-                .is_some();
+        let pick_only = keep_loaded() || home_forced(config_dir);
         let (found, refused) = start_seeing(config_dir, home, &paths, planned, pick_only);
         holds = refused;
         if let Some(started) = found {
@@ -2819,9 +2922,7 @@ fn resolve_requested_home(
     on_disk: &[(&'static LocalModel, PathBuf)],
     running: Option<&Sidecar>,
 ) -> (PathBuf, bool) {
-    let forced =
-        nyx_core::brand::env_var_os_compat("NYX_LOCAL_MODEL", "GROKHUB_LOCAL_MODEL").is_some();
-    if forced {
+    if home_forced(config_dir) {
         return (default_home.to_path_buf(), false);
     }
     let Some(raw) = requested_model.map(str::trim).filter(|s| !s.is_empty()) else {
@@ -2907,8 +3008,7 @@ fn swap_plan_for(
         refused: &refused,
         low_battery: super::local::low_battery(),
         kept_loaded: keep_loaded(),
-        forced: nyx_core::brand::env_var_os_compat("NYX_LOCAL_MODEL", "GROKHUB_LOCAL_MODEL")
-            .is_some(),
+        forced: home_forced(config_dir),
         in_flight: in_flight(),
         background_in_flight: background_in_flight(),
         secs_since_swap: unix_secs().saturating_sub(LAST_SWAP_SECS.load(Ordering::SeqCst)),
@@ -3078,8 +3178,7 @@ fn best_model_for(config_dir: &Path, home: &Path, kind: TaskKind) -> Option<Path
         refused: &[],
         low_battery: super::local::low_battery(),
         kept_loaded: keep_loaded(),
-        forced: nyx_core::brand::env_var_os_compat("NYX_LOCAL_MODEL", "GROKHUB_LOCAL_MODEL")
-            .is_some(),
+        forced: home_forced(config_dir),
         in_flight: 0,
         background_in_flight: 0,
         secs_since_swap: u64::MAX,
@@ -3325,8 +3424,7 @@ pub fn tick_swap_back(config_dir: &Path) {
         on_disk: &on_disk,
         refused: &refused,
         dynamic: super::local_task::dynamic(config_dir),
-        forced: nyx_core::brand::env_var_os_compat("NYX_LOCAL_MODEL", "GROKHUB_LOCAL_MODEL")
-            .is_some(),
+        forced: home_forced(config_dir),
         kept_loaded: keep_loaded(),
         in_flight: in_flight(),
         secs_since_swap: unix_secs().saturating_sub(LAST_SWAP_SECS.load(Ordering::SeqCst)),

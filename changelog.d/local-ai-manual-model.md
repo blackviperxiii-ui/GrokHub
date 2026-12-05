@@ -1,0 +1,1 @@
+- Settings → Local AI: pick an installed model to force-load and use everywhere instead of online (including routine/scheduled memory and dream upkeep); Auto keeps normal routing.
