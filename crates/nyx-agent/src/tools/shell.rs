@@ -33,7 +33,7 @@ pub fn schema() -> Value {
                 "command": {"type": "string"},
                 "timeout": {"type": "integer", "description": "Milliseconds. Default 120000. Maximum 300000. Ignored when is_background is true."},
                 "is_background": {"type": "boolean", "description": "Start the command and return a task id immediately. Read it with get_command_or_subagent_output."},
-                "outside_sandbox": {"type": "boolean", "description": "Commands are sandboxed (writes: workspace, temp, caches). true: whole machine, a hard step: backed up first, or refused with the reason when it can't be."}
+                "outside_sandbox": {"type": "boolean", "description": "Commands are sandboxed (writes: workspace, temp, caches). true: whole machine. A write, install or uninstall is a hard step (backed up first, or refused when it can't be). A read (winget list/show/search, Get-*, dir/ls, query) stays soft: no hard card, no backup, no restore."}
             },
             "required": ["command"],
             "additionalProperties": false
