@@ -1,0 +1,2 @@
+- When an online model refuses a task, the app re-runs it on your local model and keeps the rest of that task there, with a one-line note naming the model. With no local model installed, the chat offers one that fits this computer. Settings has "Retry refused tasks on my local model", on by default.
+- The uncensored Qwen4-35B-A3B (Q4_K_M) is in the model list as an optional download.

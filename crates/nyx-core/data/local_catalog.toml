@@ -78,7 +78,7 @@
 # tier's reference GPU, where it fits), `gaming_safe` (light and capable
 # enough to run beside a game) and `estimate` (fields nobody has measured;
 # list one in `measured` once it is). CI fails when they are stale.
-version = 13
+version = 14
 
 [[model]]
 id = "gpt-oss-120b-heretic-v2-mxfp4"
@@ -213,6 +213,40 @@ file = "Qwen4-35B-A3B-Q8_0-00003-of-00003.gguf"
 sha256 = "1711040e2f336c3772a028c25efd184327278ee07461ae4f2e913da883f15a8d"
 bytes = 6_373_625_248
 place = "mem"
+
+# The uncensored Qwen4-35B-A3B: AtomicChat's refusal edit baked into one
+# file. It drafts with the official MTP heads.
+[[model]]
+id = "qwen4-35b-a3b-uncensored-q4_k_m"
+name = "Qwen4-35B-A3B Uncensored"
+vocab = "qwen3.5"
+repo = "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF"
+revision = "cad1f6be6a0dfaf5fa1fbdd47b2f7a18dd547681"
+uploader = "AtomicChat"
+evidence = "published" # Card reports 1/20 EN and 0/20 XSTest refusals, 0.105 KLD, 88.8% top-1 vs BF16
+file = "Qwen4-35B-A3B-Uncensored-AD-Q4_K_M.gguf"
+sha256 = "3081f7e216cc65e1d07073a7df90917a175cc1d36a00b6f2aac5676d2d3ec683"
+download_mb = 36_790
+quant = "Q4_K_M"
+license = "Apache-2.0"
+license_url = "https://www.apache.org/licenses/LICENSE-2.0"
+kind = "big"
+use_case = "reasoning"
+optional = true
+abliterated = { by = "AtomicChat", method = "abliteration" }
+badges = ["tools", "moe", "reasoning"]
+skills = { quality = 80, chat = 80, code = 84, reason = 82, write = 76, long = 86, adult = 86 }
+tier = "T4"
+route = "local:small"
+ctx_default = 16_384
+params_b = 35
+active_b = 3
+ctx_max = 1_048_576
+run_mb = 37_376 # 36790 weights counted fully resident (the n-gram table is read lazily, so this is an upper bound) + ~320 KV + compute
+needs_avx2 = true
+min_llama_build = 12_969
+min_budget = { gpu = 8_192, unified = 38_912, cpu = 38_912 }
+tok_s = { gpu = 45, unified = 30, cpu = 15 }
 
 [[model]]
 id = "nvidia-nemotron3.5-lightning-30b-a3b-heretic-q4_k_m"

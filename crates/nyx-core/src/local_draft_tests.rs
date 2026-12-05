@@ -272,9 +272,9 @@ fn every_gemma_pairs_with_its_own_mtp_heads() {
         .filter(|p| p.target.id.starts_with("qwen3.6-"))
         .map(|p| (p.target.id, p.drafter.id))
         .collect();
-    // Thirteen small same-vocabulary drafters, plus five Qwen builds that
-    // draft with MTP heads of their own weights.
-    assert_eq!(others.len(), 18, "{others:?}");
+    // Thirteen small same-vocabulary drafters, plus six Qwen builds that
+    // draft with MTP heads (the uncensored Qwen4 with the official heads).
+    assert_eq!(others.len(), 19, "{others:?}");
     assert_eq!(simple.len(), 13, "{others:?}");
     assert_eq!(
         mtp,
@@ -726,6 +726,11 @@ const AUDIT: &[(&str, &str, Result<&str, &str>)] = &[
     ),
     ("qwen4-35b-a3b-q8_0", "qwen3.5", Ok("qwen4-35b-a3b-mtp")),
     (
+        "qwen4-35b-a3b-uncensored-q4_k_m",
+        "qwen3.5",
+        Ok("qwen4-35b-a3b-mtp"),
+    ),
+    (
         "nvidia-nemotron3.5-lightning-30b-a3b-heretic-q4_k_m",
         "nemotron3.5",
         Err("no draft model shares its vocabulary"),
@@ -867,7 +872,7 @@ const AUDIT: &[(&str, &str, Result<&str, &str>)] = &[
 fn every_chat_model_drafts_with_its_best_compatible_model_or_names_why_not() {
     let catalog = local_setup::local_models();
     let chat: Vec<&LocalModel> = catalog.iter().filter(|m| m.is_chat()).collect();
-    assert_eq!(chat.len(), 31);
+    assert_eq!(chat.len(), 32);
     let seen: Vec<(&str, &str, Result<&str, &str>)> = chat
         .iter()
         .map(|m| {
@@ -889,7 +894,7 @@ fn every_chat_model_drafts_with_its_best_compatible_model_or_names_why_not() {
         })
         .collect();
     assert_eq!(seen, AUDIT);
-    assert_eq!(pairs().len(), 23);
+    assert_eq!(pairs().len(), 24);
 }
 
 #[test]
