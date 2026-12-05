@@ -15,7 +15,20 @@ const api = vi.hoisted(() => ({
 
 vi.mock("./api", () => api);
 
-import CodeEditor, { EDITOR_DISCARD, EDITOR_EMPTY, languageFor, parentOf, usesCrlf } from "./CodeEditor";
+import CodeEditor, {
+  EDITOR_DISCARD,
+  EDITOR_DRAFT_RESTORED,
+  EDITOR_EMPTY,
+  languageFor,
+  parentOf,
+  usesCrlf,
+} from "./CodeEditor";
+import {
+  clearEditorDraft,
+  isEditorDirty,
+  resetEditorDirtyForTests,
+  writeEditorDraft,
+} from "./features/code/editorDirty";
 
 /** Observable language name from `languageFor`, or `""` for plain text. */
 async function languageName(path: string): Promise<string> {
@@ -94,6 +107,8 @@ function pressSave() {
 
 describe("Code tab → Editor", () => {
   beforeEach(() => {
+    resetEditorDirtyForTests();
+    clearEditorDraft();
     api.codeFilesList.mockReset();
     api.codeFileRead.mockReset();
     api.codeFileWrite.mockReset();
@@ -127,10 +142,27 @@ describe("Code tab → Editor", () => {
     view.dispatch({ changes: { from: view.state.doc.length, insert: "More text.\n" } });
 
     expect(await screen.findByText("· unsaved")).toBeInTheDocument();
+    await waitFor(() => expect(isEditorDirty()).toBe(true));
     await userEvent.click(screen.getByRole("button", { name: "Save" }));
     await waitFor(() => expect(api.codeFileWrite).toHaveBeenCalledWith("README.md", "# Demo\nMore text.\n", DEMO));
     expect(await screen.findByText("Saved README.md.")).toBeInTheDocument();
     expect(screen.queryByText("· unsaved")).not.toBeInTheDocument();
+    await waitFor(() => expect(isEditorDirty()).toBe(false));
+  });
+
+  it("restores a localStorage draft when the same file opens again", async () => {
+    writeEditorDraft({
+      path: "README.md",
+      text: "Draft from last session\n",
+      saved: "# Demo\n",
+      root: DEMO,
+    });
+    render(<CodeEditor />);
+    await userEvent.click(await screen.findByRole("button", { name: "README.md" }));
+    await waitFor(() => expect(editorText()).toBe("Draft from last session"));
+    expect(screen.getByText("· unsaved")).toBeInTheDocument();
+    expect(screen.getByRole("status")).toHaveTextContent(EDITOR_DRAFT_RESTORED);
+    expect(isEditorDirty()).toBe(true);
   });
 
   it("asks before throwing away unsaved edits when another file is picked", async () => {
