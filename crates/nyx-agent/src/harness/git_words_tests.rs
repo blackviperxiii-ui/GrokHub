@@ -842,8 +842,24 @@ fn a_glob_is_git_only_when_it_can_match_a_git_name() {
         assert!(glob_may_be_git(glob), "{glob}");
     }
     for glob in [
-        "[1]", "?", "??", "[!g]it", "[a-f]it", "x*", "{x,y}it", "g?t?", "*.txt", "[g]it.sh",
-        "{print", "gi[", "[g",
+        "[1]",
+        "?",
+        "??",
+        "[!g]it",
+        "[a-f]it",
+        "x*",
+        "{x,y}it",
+        "g?t?",
+        "*.txt",
+        "[g]it.sh",
+        "{print",
+        "gi[",
+        "[g",
+        // A *literal* package filter is not a git program name, even though
+        // some `git-<name>` helper could contain the same letters.
+        "*raycast*",
+        "*Raycast*",
+        "*cast*",
     ] {
         assert!(!glob_may_be_git(glob), "{glob}");
     }
@@ -861,3 +877,6 @@ fn a_glob_is_git_only_when_it_can_match_a_git_name() {
         assert_eq!(read_shell_as(command, false).hidden, Some(why), "{command}");
     }
 }
+
+
+

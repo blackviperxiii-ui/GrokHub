@@ -101,6 +101,23 @@ fn a_push_the_reader_cant_follow_is_refused() {
     );
 }
 
+/// Plain winget / PowerShell uninstall commands are not git; a real
+/// git-through-program case still trips the ship rail.
+#[test]
+fn plain_winget_and_powershell_pass_the_ship_rail() {
+    for command in [
+        "winget uninstall --id Raycast.Raycast",
+        "winget list --id 9PFXXSHC64H3",
+        "Get-AppxPackage *raycast* | Remove-AppxPackage",
+    ] {
+        assert_eq!(shell(command), GateOutcome::Allow, "{command}");
+    }
+    assert_eq!(
+        refused(&shell("watch git push")),
+        "ship rail: a git word given to a program that may run it can't be read here; write the command out in full"
+    );
+}
+
 #[test]
 fn pull_requests_open_and_merge_without_bypassing_protection() {
     assert_eq!(
