@@ -282,6 +282,11 @@ function ManualCard({ row, now, onSave }: { row: FleetRow; now: number; onSave: 
     }
   }
 
+  const shortInvalid = bad && pctValue(windowPct) === undefined;
+  const longInvalid = bad && pctValue(periodPct) === undefined;
+  const hasError = shortInvalid || longInvalid;
+  const errorId = `fleet-${row.id}-pct-error`;
+
   const filled = row.updatedAt > 0;
   const periodOver = row.periodPct !== null && row.periodResetsAtMs !== null && row.periodResetsAtMs <= now;
   return (
@@ -330,18 +335,35 @@ function ManualCard({ row, now, onSave }: { row: FleetRow; now: number; onSave: 
           <div className="fleet-edit-grid">
             <label>
               Short window % used
-              <input ref={firstField} inputMode="numeric" value={windowPct} onChange={(e) => setWindowPct(e.target.value)} />
+              <input
+                ref={firstField}
+                inputMode="numeric"
+                value={windowPct}
+                aria-invalid={shortInvalid || undefined}
+                aria-describedby={shortInvalid ? errorId : undefined}
+                onChange={(e) => setWindowPct(e.target.value)}
+              />
             </label>
             <label>
               This period % used
-              <input inputMode="numeric" value={periodPct} onChange={(e) => setPeriodPct(e.target.value)} />
+              <input
+                inputMode="numeric"
+                value={periodPct}
+                aria-invalid={longInvalid || undefined}
+                aria-describedby={longInvalid ? errorId : undefined}
+                onChange={(e) => setPeriodPct(e.target.value)}
+              />
             </label>
           </div>
           <label>
             Period resets on
             <input type="date" value={periodDay} onChange={(e) => setPeriodDay(e.target.value)} />
           </label>
-          {bad && <p className="status status--error">{PCT_ONLY}</p>}
+          {hasError && (
+            <p id={errorId} className="status status--error" role="alert">
+              {PCT_ONLY}
+            </p>
+          )}
         </div>
       )}
       <div className="card-detail-line">{ROW_FROM[row.id]}</div>
@@ -372,6 +394,7 @@ export function Fleet({ shown = true }: { shown?: boolean }) {
   const [rows, setRows] = useState<FleetRow[] | null>(null);
   const [machinesFailed, setMachinesFailed] = useState(false);
   const [usageFailed, setUsageFailed] = useState(false);
+  const [rowsFailed, setRowsFailed] = useState(false);
   const [now, setNow] = useState(() => Date.now());
   const [busy, setBusy] = useState(false);
   const { note, fail, clear } = useNote();
@@ -417,10 +440,12 @@ export function Fleet({ shown = true }: { shown?: boolean }) {
       (next) => {
         if (seq !== rowsSeq.current) return;
         setRows(next);
+        setRowsFailed(false);
         setNow(Date.now());
       },
       (err) => {
         if (seq !== rowsSeq.current) return;
+        setRowsFailed(true);
         fail(err);
       },
     );
@@ -460,6 +485,7 @@ export function Fleet({ shown = true }: { shown?: boolean }) {
       const next = await setFleetRow(row);
       rowsSeq.current += 1;
       setRows(next);
+      setRowsFailed(false);
       setNow(Date.now());
       clear();
       return true;
@@ -475,7 +501,7 @@ export function Fleet({ shown = true }: { shown?: boolean }) {
     <PageShell className="devices fleet" aria-label="Fleet">
       <div className="fleet-top">
         <PageHead title="Fleet">{FLEET_NOTE}</PageHead>
-        <button type="button" className="cta fleet-refresh" disabled={busy} onClick={() => void refresh()}>
+        <button type="button" className="fleet-refresh" disabled={busy} onClick={() => void refresh()}>
           {busy ? "Refreshing…" : "Refresh"}
         </button>
       </div>
@@ -499,7 +525,26 @@ export function Fleet({ shown = true }: { shown?: boolean }) {
         <div className="fleet-plans">
           <Claude usage={usage} failed={usageFailed} now={now} />
           <Grok usage={usage} failed={usageFailed} now={now} />
-          {rows?.map((row) => <ManualCard key={row.id} row={row} now={now} onSave={save} />)}
+          {rows === null ? (
+            rowsFailed ? (
+              <div className="card device" aria-label="Manual coding plans">
+                <div className="card-status">Unavailable</div>
+              </div>
+            ) : (
+              <>
+                <div className="card device" aria-busy="true" aria-label="Loading coding plan">
+                  <div className="fleet-skel fleet-skel--short" aria-hidden="true" />
+                  <CardSkeleton />
+                </div>
+                <div className="card device" aria-busy="true" aria-label="Loading coding plan">
+                  <div className="fleet-skel fleet-skel--short" aria-hidden="true" />
+                  <CardSkeleton />
+                </div>
+              </>
+            )
+          ) : (
+            rows.map((row) => <ManualCard key={row.id} row={row} now={now} onSave={save} />)
+          )}
         </div>
       </section>
     </PageShell>

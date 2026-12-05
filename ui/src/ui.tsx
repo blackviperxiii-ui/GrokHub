@@ -6,7 +6,10 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent,
 import { externalUrlOk, openExternal } from "./external";
 
 /** Close a pop-up on Escape or on a press outside `ref`. Only listens while open. */
-export function useDismiss<T extends HTMLElement>(open: boolean, close: () => void): RefObject<T | null> {
+export function useDismiss<T extends HTMLElement>(
+  open: boolean,
+  close: (reason?: "escape" | "outside") => void,
+): RefObject<T | null> {
   const ref = useRef<T | null>(null);
   const closeRef = useRef(close);
   useEffect(() => {
@@ -15,11 +18,11 @@ export function useDismiss<T extends HTMLElement>(open: boolean, close: () => vo
   useEffect(() => {
     if (!open) return;
     function onKey(event: KeyboardEvent) {
-      if (event.key === "Escape") closeRef.current();
+      if (event.key === "Escape") closeRef.current("escape");
     }
     function onDown(event: PointerEvent | globalThis.MouseEvent) {
       const el = ref.current;
-      if (el && event.target instanceof Node && !el.contains(event.target)) closeRef.current();
+      if (el && event.target instanceof Node && !el.contains(event.target)) closeRef.current("outside");
     }
     document.addEventListener("keydown", onKey);
     // Capture: the title bar's drag script stops a press on the bar before it
@@ -38,8 +41,13 @@ const TABBABLE = "a[href], button, input, select, textarea, video[controls], [ta
 const modals: RefObject<HTMLElement | null>[] = [];
 
 /** Keep the keyboard in the window `box` holds while `open`: Tab wraps from its
- * last control to its first, and closing gives focus back to where it was. */
-export function useModalFocus(box: RefObject<HTMLElement | null>, open = true) {
+ * last control to its first, and closing gives focus back to where it was unless
+ * `canRestore` returns false (for navigation picks). */
+export function useModalFocus(
+  box: RefObject<HTMLElement | null>,
+  open = true,
+  canRestore?: () => boolean,
+) {
   // A layout effect, so the opener is read before the window's own effect moves focus inside.
   useLayoutEffect(() => {
     if (!open) return;
@@ -67,9 +75,11 @@ export function useModalFocus(box: RefObject<HTMLElement | null>, open = true) {
       document.removeEventListener("keydown", onKey);
       modals.splice(modals.indexOf(box), 1);
       // The opener may be far off screen (a shortcut opened the window): don't scroll to it.
-      if (opener instanceof HTMLElement && opener.isConnected) opener.focus({ preventScroll: true });
+      if ((!canRestore || canRestore()) && opener instanceof HTMLElement && opener.isConnected) {
+        opener.focus({ preventScroll: true });
+      }
     };
-  }, [box, open]);
+  }, [box, open, canRestore]);
 }
 
 /** A ref for the safe button (Cancel, Keep editing) of a confirm card that

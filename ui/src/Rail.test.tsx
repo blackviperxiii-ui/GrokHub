@@ -100,5 +100,10 @@ describe("Rail", () => {
     await userEvent.keyboard("{ArrowDown}");
     expect(document.activeElement).not.toBe(chat);
     expect(document.activeElement?.tagName).toBe("BUTTON");
+    expect(work).toHaveAttribute("aria-label", "Work");
+    expect(work).toHaveAttribute("title", "Work");
+    expect(screen.getByRole("button", { name: "Home" })).toHaveAttribute("data-mobile-nav", "true");
+    expect(screen.getByRole("button", { name: "Settings" })).toHaveAttribute("data-mobile-nav", "true");
+    expect(screen.getByRole("button", { name: "Devices" })).not.toHaveAttribute("data-mobile-nav");
   });
 });

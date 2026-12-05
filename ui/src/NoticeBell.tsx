@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { useDismiss } from "./ui";
 import { noticeAge, shownText, unreadBadge, type Notice, type Notices } from "./notices";
 
@@ -21,7 +21,11 @@ export function NoticeBell({
   now?: number;
 }) {
   const [open, setOpen] = useState(false);
-  const bell = useDismiss<HTMLDivElement>(open, () => setOpen(false));
+  const toggleRef = useRef<HTMLButtonElement>(null);
+  const bell = useDismiss<HTMLDivElement>(open, (reason) => {
+    setOpen(false);
+    if (reason === "escape") toggleRef.current?.focus();
+  });
   const badge = unreadBadge(notices.unread);
   // The clock for "5 min ago", read each time the menu opens.
   const [clock, setClock] = useState(() => Date.now());
@@ -31,6 +35,7 @@ export function NoticeBell({
   return (
     <div ref={bell} className="notice-bell">
       <button
+        ref={toggleRef}
         type="button"
         className="notice-toggle"
         aria-label={label}

@@ -52,4 +52,16 @@ describe("NoticeBell", () => {
     expect(screen.getByRole("region", { name: "Notifications" })).toHaveTextContent("Nothing new.");
     expect(screen.queryByRole("button", { name: "Clear all" })).toBeNull();
   });
+
+  it("returns focus to the Notifications toggle button when dismissed with Escape", async () => {
+    render(<NoticeBell notices={notices} onOpen={() => {}} onClear={() => {}} onAction={() => {}} now={120_000} />);
+    const bell = screen.getByRole("button", { name: "Notifications, 2 new" });
+    await userEvent.click(bell);
+    const ask = screen.getByRole("button", { name: "Ask about it" });
+    ask.focus();
+    expect(ask).toHaveFocus();
+    await userEvent.keyboard("{Escape}");
+    expect(screen.queryByRole("region", { name: "Notifications" })).toBeNull();
+    expect(bell).toHaveFocus();
+  });
 });

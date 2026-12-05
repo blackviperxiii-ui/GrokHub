@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import type { DockLayout, DockPane } from "./api";
 import {
@@ -218,5 +218,46 @@ describe("Dock", () => {
     expect(next.panes.flatMap((p) => p.tabs).filter((tab) => tab === "chat")).toHaveLength(1);
     expect(next.panes.find((p) => p.id === "a")?.tabs).not.toContain("chat");
     expect(onFocusPage).toHaveBeenCalledWith("chat");
+  });
+
+  it("supports roving tab focus, focus-capture pane activation, and keyboard divider resize", () => {
+    const onLayout = vi.fn();
+    const onFocusPage = vi.fn();
+    render(
+      <Dock
+        layout={two}
+        onLayout={onLayout}
+        onFocusPage={onFocusPage}
+        renderPage={(page) => <button type="button">Focus {page}</button>}
+      />,
+    );
+
+    const pulseTab = screen.getByRole("tab", { name: "Pulse" });
+    const chatTab = screen.getByRole("tab", { name: "Chat" });
+    expect(pulseTab).toHaveAttribute("tabindex", "0");
+    expect(chatTab).toHaveAttribute("tabindex", "-1");
+
+    act(() => {
+      pulseTab.focus();
+      fireEvent.keyDown(pulseTab, { key: "ArrowRight" });
+    });
+    expect(chatTab).toHaveFocus();
+    expect(chatTab).toHaveAttribute("tabindex", "0");
+
+    act(() => {
+      fireEvent.focus(screen.getByRole("button", { name: "Focus skills" }));
+    });
+    expect(onFocusPage).toHaveBeenCalledWith("skills");
+
+    const divider = screen.getByRole("separator", { name: "Resize panes" });
+    expect(divider).toHaveAttribute("tabindex", "0");
+    act(() => {
+      divider.focus();
+      fireEvent.keyDown(divider, { key: "ArrowRight" });
+    });
+    expect(onLayout).toHaveBeenCalledTimes(1);
+    const resized = onLayout.mock.calls[0][0] as DockLayout;
+    expect(resized.panes[0].share).toBeGreaterThan(600);
+    expect(resized.panes[1].share).toBeLessThan(400);
   });
 });

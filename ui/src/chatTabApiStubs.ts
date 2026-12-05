@@ -55,5 +55,10 @@ export function chatTabApiStubs() {
     getHomeSlot: () => Promise.reject(new Error("get_home_slot not mocked")),
     nyxLook: () => Promise.resolve(null),
     nyxTiles: () => Promise.resolve({}),
+    // Chat mounts useShellUpdate; idle keeps the strip quiet unless a suite says otherwise.
+    getShellUpdatePhase: () => Promise.resolve({ kind: "idle" as const }),
+    onShellUpdateProgress: () => Promise.resolve(() => {}),
+    installShellUpdate: () => Promise.resolve(),
+    restartShellUpdate: () => Promise.resolve(),
   };
 }

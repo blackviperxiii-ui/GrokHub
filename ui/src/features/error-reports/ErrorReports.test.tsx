@@ -92,4 +92,21 @@ describe("ErrorReports", () => {
     await waitFor(() => expect(api.clearErrorReports).toHaveBeenCalled());
     expect(await screen.findByText("No error reports yet.")).toBeInTheDocument();
   });
+
+  it("shows a loading skeleton while fetching and Try again on load failure", async () => {
+    let rejectFirst!: (err: unknown) => void;
+    api.getErrorReports
+      .mockReturnValueOnce(new Promise((_res, rej) => { rejectFirst = rej; }))
+      .mockResolvedValueOnce(page());
+    const { container } = render(<ErrorReports />);
+
+    expect(screen.getByText("Loading error reports…")).toBeInTheDocument();
+    expect(container.querySelectorAll(".skeleton")).toHaveLength(2);
+
+    rejectFirst("Error store unreadable");
+    expect(await screen.findByRole("status")).toHaveTextContent("Error store unreadable");
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByText(ERROR_REPORTS_NOTE)).toBeInTheDocument();
+    expect(api.getErrorReports).toHaveBeenCalledTimes(2);
+  });
 });

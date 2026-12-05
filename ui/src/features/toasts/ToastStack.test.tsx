@@ -81,6 +81,51 @@ describe("ToastStack", () => {
     const { container } = render(<ToastStack notices={NO_NOTICES} onAction={() => {}} />);
     expect(container).toBeEmptyDOMElement();
   });
+
+  it("pauses auto-dismiss on pointer hover and keyboard focus, then resumes", () => {
+    const notices = pushNotice(NO_NOTICES, "success", "Saved", 0);
+    render(<ToastStack notices={notices} onAction={() => {}} />);
+    const toast = screen.getByRole("status");
+    act(() => vi.advanceTimersByTime(2_000));
+    act(() => {
+      toast.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
+    });
+    act(() => vi.advanceTimersByTime(5_000));
+    expect(screen.getByRole("status")).toBeInTheDocument();
+    act(() => {
+      toast.dispatchEvent(new MouseEvent("mouseout", { bubbles: true }));
+    });
+    const dismiss = screen.getByRole("button", { name: "Dismiss" });
+    act(() => {
+      dismiss.focus();
+    });
+    act(() => vi.advanceTimersByTime(5_000));
+    expect(screen.getByRole("status")).toBeInTheDocument();
+    act(() => {
+      dismiss.blur();
+    });
+    act(() => vi.advanceTimersByTime(1_999));
+    expect(screen.getByRole("status")).toBeInTheDocument();
+    act(() => vi.advanceTimersByTime(1));
+    expect(screen.queryByRole("status")).toBeNull();
+  });
+
+  it("advances focus to the next toast on Dismiss, and hides when suppressed", async () => {
+    let notices = pushNotice(NO_NOTICES, "success", "First", 0);
+    const { rerender } = render(<ToastStack notices={notices} onAction={() => {}} />);
+    notices = pushNotice(notices, "info", "Second", 10);
+    rerender(<ToastStack notices={notices} onAction={() => {}} />);
+    const dismissButtons = screen.getAllByRole("button", { name: "Dismiss" });
+    expect(dismissButtons).toHaveLength(2);
+    act(() => {
+      dismissButtons[0].focus();
+    });
+    await userEvent.click(dismissButtons[0]);
+    const remainingDismiss = screen.getByRole("button", { name: "Dismiss" });
+    expect(remainingDismiss).toHaveFocus();
+    rerender(<ToastStack notices={notices} onAction={() => {}} suppressed />);
+    expect(screen.queryByRole("list", { name: "Recent notifications" })).toBeNull();
+  });
 });
 
 describe("toast chrome", () => {

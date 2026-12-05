@@ -459,4 +459,32 @@ describe("ModelLibrary", () => {
     expect(within(bigRow).getByText(/Experts stream from SSD/)).toBeInTheDocument();
     expect(within(bigRow).getByRole("button", { name: "Download Big MoE 120B" })).toBeEnabled();
   });
+
+  it("moves selection and focus across tabs with ArrowRight, ArrowLeft, Home, and End", async () => {
+    api.getModelLibrary.mockResolvedValue(library());
+    render(<ModelLibrary />);
+    const chatTab = await screen.findByRole("tab", { name: "Chat (2)" });
+    const draftsTab = screen.getByRole("tab", { name: "Drafts (1)" });
+    const otherTab = screen.getByRole("tab", { name: "Other (0)" });
+    expect(chatTab).toHaveAttribute("tabIndex", "0");
+    expect(draftsTab).toHaveAttribute("tabIndex", "-1");
+
+    chatTab.focus();
+    await userEvent.keyboard("{ArrowRight}");
+    expect(draftsTab).toHaveFocus();
+    expect(draftsTab).toHaveAttribute("aria-selected", "true");
+    expect(draftsTab).toHaveAttribute("tabIndex", "0");
+
+    await userEvent.keyboard("{End}");
+    expect(otherTab).toHaveFocus();
+    expect(otherTab).toHaveAttribute("aria-selected", "true");
+
+    await userEvent.keyboard("{Home}");
+    expect(chatTab).toHaveFocus();
+    expect(chatTab).toHaveAttribute("aria-selected", "true");
+
+    await userEvent.keyboard("{ArrowLeft}");
+    expect(otherTab).toHaveFocus();
+    expect(otherTab).toHaveAttribute("aria-selected", "true");
+  });
 });

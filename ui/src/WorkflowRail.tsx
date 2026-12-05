@@ -83,6 +83,9 @@ export function WorkflowRail({
 }) {
   const at = currentStep(card.steps);
   const step = card.steps[at];
+  const stepState = step ? railState(step, checking === at) : null;
+  const pill = step ? gatePill(step) : null;
+  const needsYou = pill === "needs you" || (blocked && Boolean(step?.check?.needsYou));
 
   async function retry() {
     try {
@@ -107,12 +110,14 @@ export function WorkflowRail({
           );
         })}
       </ol>
-      {step && (
+      {step && stepState && (
         <p className="wf-now">
-          <span className="wf-now-step">{step.text}</span>
-          <span className={`wf-state ${railState(step, checking === at)}`}>
-            {railState(step, checking === at)}
+          <span className="wf-count">
+            {card.progress[0]}/{card.steps.length}
           </span>
+          <span className="wf-now-step">{step.text}</span>
+          <span className={`wf-state ${stepState}`}>{stepState}</span>
+          {needsYou && <span className="wf-pill needs-you">{PILL_LABEL["needs you"]}</span>}
           {step.check && triesLabel(step.check.attempts, card.workflow.retryMax) && (
             <span className="wf-tries">{triesLabel(step.check.attempts, card.workflow.retryMax)}</span>
           )}

@@ -15,9 +15,12 @@
 }
 
 .settings-page.page-shell .settings-back {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-4);
   min-height: 36px;
-  padding: 6px var(--space-12);
-  border: 1px solid color-mix(in srgb, var(--border) 75%, transparent);
+  padding: var(--space-4) var(--space-12);
+  border: 1px solid transparent;
   background: transparent;
   color: var(--muted);
   font-weight: 500;
@@ -42,12 +45,16 @@
 }
 
 .settings-page.page-shell .settings-tabs {
+  display: flex;
+  flex-wrap: wrap;
   gap: var(--space-4);
-  padding-bottom: 0;
+  padding: var(--space-4) var(--space-8);
   border-bottom: 1px solid color-mix(in srgb, var(--border) 75%, transparent);
 }
 
 .settings-page.page-shell .settings-tabs button {
+  flex: none;
+  white-space: nowrap;
   min-height: 40px;
   padding: var(--space-8) var(--space-12);
   border: 0;
@@ -70,29 +77,35 @@
     background: color-mix(in srgb, var(--hover) 70%, transparent);
     box-shadow: none;
   }
+
+  .settings-page.page-shell .settings-tabs button[aria-pressed="true"]:hover:not(:disabled) {
+    background: var(--tab-open-bg);
+    color: var(--tab-open-text);
+    box-shadow: none;
+  }
 }
 
 .settings-page.page-shell .settings-tabs button[aria-pressed="true"] {
   border-color: transparent;
   border-bottom-color: var(--amber);
-  background: color-mix(in srgb, var(--tab-open-bg) 70%, transparent);
-  color: var(--text);
-  box-shadow: none;
-}
-
-.settings-page.page-shell .settings-tabs button[aria-pressed="true"]:hover:not(:disabled) {
   background: var(--tab-open-bg);
+  color: var(--tab-open-text);
   box-shadow: none;
 }
 
 .settings-page.page-shell .settings-tabs button:focus-visible,
 .settings-page.page-shell .settings-nav button:focus-visible {
   outline: 2px solid var(--red);
-  outline-offset: -2px;
+  outline-offset: 2px;
 }
 
 .settings-page.page-shell .settings-body {
   gap: var(--space-24);
+}
+
+.settings-page.page-shell .settings-body[data-single="true"] {
+  flex-direction: column;
+  gap: var(--space-8);
 }
 
 .settings-page.page-shell .settings-pane {
@@ -100,10 +113,16 @@
   padding-bottom: var(--space-32);
 }
 
+.settings-page.page-shell .settings-body[data-single="true"] > .settings-pane {
+  padding-right: 0;
+}
+
 .settings-page.page-shell .settings-head {
   max-width: min(100%, 640px);
-  margin-bottom: var(--space-20, 20px);
+  margin-bottom: var(--space-16);
   padding: var(--space-4) 0 var(--space-12);
+  background: color-mix(in srgb, var(--bg) 76%, transparent);
+  backdrop-filter: blur(8px);
   border-bottom: 1px solid color-mix(in srgb, var(--section-rule) 45%, var(--border));
 }
 
@@ -114,9 +133,10 @@
 }
 
 .settings-page.page-shell .settings-side {
-  width: 210px;
+  width: clamp(180px, 14rem, 240px);
   padding-left: var(--space-16);
   border-left: 1px solid color-mix(in srgb, var(--border) 75%, transparent);
+  overflow-wrap: anywhere;
 }
 
 .settings-page.page-shell .settings-side h2 {
@@ -130,16 +150,20 @@
 
 .settings-page.page-shell .settings-nav {
   gap: var(--space-2);
+  padding: var(--space-4);
+  margin: calc(var(--space-4) * -1);
 }
 
 .settings-page.page-shell .settings-nav button {
   min-height: 36px;
-  padding: 6px var(--space-12);
+  padding: var(--space-4) var(--space-12);
   border: 1px solid transparent;
   border-radius: var(--radius-sm);
   background: transparent;
   color: var(--muted);
   box-shadow: none;
+  overflow-wrap: anywhere;
+  text-align: left;
   transition:
     color var(--t-fast) var(--ease-out),
     background-color var(--t-fast) var(--ease-out);
@@ -151,6 +175,12 @@
     background: var(--hover);
     box-shadow: none;
   }
+
+  .settings-page.page-shell .settings-nav button[aria-pressed="true"]:hover:not(:disabled) {
+    background: var(--tab-open-bg);
+    color: var(--tab-open-text);
+    box-shadow: inset 2px 0 0 var(--amber);
+  }
 }
 
 .settings-page.page-shell .settings-nav button[aria-pressed="true"] {
@@ -160,9 +190,41 @@
   box-shadow: inset 2px 0 0 var(--amber);
 }
 
-.settings-page.page-shell .settings-nav button[aria-pressed="true"]:hover:not(:disabled) {
-  background: var(--tab-open-bg);
-  box-shadow: inset 2px 0 0 var(--amber);
+.settings-page.page-shell .settings-side[data-single="true"] {
+  order: -1;
+  flex: none;
+  width: auto;
+  padding-left: 0;
+  border-left: 0;
+  overflow: visible;
+}
+
+.settings-page.page-shell .settings-side[data-single="true"] h2 {
+  display: none;
+}
+
+.settings-page.page-shell .settings-side[data-single="true"] .settings-nav {
+  flex-direction: row;
+  flex-wrap: wrap;
+}
+
+.settings-page.page-shell .settings-side[data-single="true"] .settings-nav button,
+.settings-page.page-shell .settings-side[data-single="true"] .settings-nav button[aria-pressed="true"] {
+  min-height: 28px;
+  padding: var(--space-4) var(--space-8);
+  border-color: transparent;
+  background: transparent;
+  color: var(--muted);
+  font-size: var(--font-caption);
+  box-shadow: none;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .settings-page.page-shell .settings-side[data-single="true"] .settings-nav button[aria-pressed="true"]:hover:not(:disabled) {
+    background: transparent;
+    color: var(--muted);
+    box-shadow: none;
+  }
 }
 
 /* -------------------------------------------------------------------------
@@ -252,30 +314,103 @@
   border-top: 1px solid color-mix(in srgb, var(--border) 65%, transparent);
 }
 
-/* Fix native checkboxes inside .settings (e.g. GrokSignIn CLI proxy checkbox) */
-.settings label:has(> input[type="checkbox"]) {
+/* Fix native checkboxes inside .settings and .devices (24x24 hit box, 0 DOM border for outlines.mjs) */
+.settings label:has(> input[type="checkbox"]:not([role="switch"])),
+.devices .companion-offers label:has(> input[type="checkbox"]:not([role="switch"])) {
   flex-direction: row;
   align-items: center;
   gap: var(--space-8);
   width: auto;
+  min-height: 28px;
   cursor: pointer;
 }
 
-.settings label:has(> input[type="checkbox"]) input[type="checkbox"] {
+.settings input[type="checkbox"]:not([role="switch"]),
+.devices input[type="checkbox"]:not([role="switch"]) {
+  appearance: none;
+  position: relative;
   flex: none;
-  width: 16px;
-  height: 16px;
+  display: inline-grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  min-width: 24px;
+  min-height: 24px;
   margin: 0;
   padding: 0;
-  accent-color: var(--red);
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
   cursor: pointer;
+}
+
+.settings input[type="checkbox"]:not([role="switch"])::before,
+.devices input[type="checkbox"]:not([role="switch"])::before {
+  content: "";
+  width: 18px;
+  height: 18px;
+  border-radius: var(--radius-xs);
+  border: 1.5px solid var(--field-border);
+  background: var(--panel);
+  box-sizing: border-box;
+  transition:
+    background-color var(--t-fast) var(--ease-out),
+    border-color var(--t-fast) var(--ease-out);
+}
+
+.settings input[type="checkbox"]:not([role="switch"]):checked::before,
+.devices input[type="checkbox"]:not([role="switch"]):checked::before {
+  background: var(--red);
+  border-color: var(--red);
+}
+
+.settings input[type="checkbox"]:not([role="switch"]):checked::after,
+.devices input[type="checkbox"]:not([role="switch"]):checked::after {
+  content: "";
+  position: absolute;
+  width: 5px;
+  height: 9px;
+  border-right: 2px solid var(--on-red);
+  border-bottom: 2px solid var(--on-red);
+  transform: translateY(-1px) rotate(45deg);
+}
+
+.settings input[type="checkbox"]:not([role="switch"]):focus-visible,
+.devices input[type="checkbox"]:not([role="switch"]):focus-visible {
+  outline: 2px solid var(--red);
+  outline-offset: 2px;
+}
+
+.settings input[type="checkbox"]:not([role="switch"]):disabled,
+.devices input[type="checkbox"]:not([role="switch"]):disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+@media (forced-colors: active) {
+  .settings input[type="checkbox"]:not([role="switch"])::before,
+  .devices input[type="checkbox"]:not([role="switch"])::before {
+    border-color: ButtonText;
+    background: Canvas;
+  }
+
+  .settings input[type="checkbox"]:not([role="switch"]):checked::before,
+  .devices input[type="checkbox"]:not([role="switch"]):checked::before {
+    border-color: Highlight;
+    background: Highlight;
+  }
+
+  .settings input[type="checkbox"]:not([role="switch"]):checked::after,
+  .devices input[type="checkbox"]:not([role="switch"]):checked::after {
+    border-color: HighlightText;
+  }
 }
 
 .settings .cli-proxy-toggle {
   display: flex;
   flex-direction: column;
   align-items: flex-start;
-  gap: var(--space-8);
+  gap: var(--space-4);
 }
 
 .settings .key-row {
@@ -351,12 +486,40 @@ span.profile-avatar {
 
 .appearance .chip {
   min-height: 36px;
-  padding: 6px var(--space-12);
+  padding: var(--space-4) var(--space-12);
   border-color: color-mix(in srgb, var(--border) 85%, transparent);
   transition:
     background-color var(--t-fast) var(--ease-out),
     border-color var(--t-fast) var(--ease-out),
-    color var(--t-fast) var(--ease-out);
+    color var(--t-fast) var(--ease-out),
+    box-shadow var(--t-fast) var(--ease-out);
+}
+
+.appearance .theme-swatch {
+  border-color: var(--field-border);
+}
+
+.appearance .chip[aria-pressed="true"] {
+  border-color: var(--red);
+  background: var(--red-wash);
+  color: var(--text);
+  box-shadow: inset 0 0 0 1px var(--red);
+  font-weight: 600;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .appearance .chip:hover:not(:disabled) {
+    background: var(--hover);
+    border-color: var(--red);
+    color: var(--text);
+  }
+
+  .appearance .chip[aria-pressed="true"]:hover:not(:disabled) {
+    background: var(--red-wash);
+    border-color: var(--red-hover);
+    color: var(--text);
+    box-shadow: inset 0 0 0 1px var(--red-hover);
+  }
 }
 
 .appearance .chip:focus-visible {
@@ -390,7 +553,7 @@ span.profile-avatar {
   gap: var(--space-8);
   width: auto;
   min-height: 36px;
-  padding: 4px var(--space-12);
+  padding: var(--space-4) var(--space-12);
   border-radius: var(--radius-sm);
   border: 1px solid color-mix(in srgb, var(--border) 75%, transparent);
   background: var(--panel);
@@ -539,7 +702,7 @@ span.profile-avatar {
 
 .ai-models .routing-list {
   margin: 0;
-  padding-left: var(--space-20, 20px);
+  padding-left: var(--space-24);
   display: flex;
   flex-direction: column;
   gap: var(--space-4);
@@ -563,12 +726,19 @@ span.profile-avatar {
 }
 
 .local-library-tabs {
+  display: flex;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: thin;
   gap: var(--space-4);
+  padding: var(--space-4);
   border-bottom: 1px solid color-mix(in srgb, var(--border) 75%, transparent);
-  padding-bottom: 0;
 }
 
 .local-library-tabs [role="tab"] {
+  flex: none;
+  white-space: nowrap;
   min-height: 36px;
   padding: var(--space-8) var(--space-12);
   border: 0;
@@ -582,18 +752,29 @@ span.profile-avatar {
     border-color var(--t-stroke) var(--ease-out);
 }
 
+.local-library-tabs [role="tab"]:focus-visible {
+  outline: 2px solid var(--red);
+  outline-offset: 2px;
+}
+
 @media (hover: hover) and (pointer: fine) {
   .local-library-tabs [role="tab"]:hover:not(:disabled) {
     color: var(--text);
     background: color-mix(in srgb, var(--hover) 70%, transparent);
     box-shadow: none;
   }
+
+  .local-library-tabs [role="tab"][aria-selected="true"]:hover:not(:disabled) {
+    color: var(--tab-open-text);
+    background: var(--tab-open-bg);
+    box-shadow: none;
+  }
 }
 
 .local-library-tabs [role="tab"][aria-selected="true"] {
-  color: var(--text);
+  color: var(--tab-open-text);
   border-bottom-color: var(--amber);
-  background: color-mix(in srgb, var(--tab-open-bg) 60%, transparent);
+  background: var(--tab-open-bg);
 }
 
 .local-library-row {
@@ -604,8 +785,10 @@ span.profile-avatar {
   transition: border-color var(--t-fast) var(--ease-out);
 }
 
-.local-library-row:hover {
-  border-color: color-mix(in srgb, var(--red-dim) 80%, var(--border));
+@media (hover: hover) and (pointer: fine) {
+  .local-library-row:hover {
+    border-color: color-mix(in srgb, var(--red-dim) 80%, var(--border));
+  }
 }
 
 .local-library-row p {
@@ -631,7 +814,7 @@ span.profile-avatar {
    ------------------------------------------------------------------------- */
 
 .connectors.page-shell {
-  gap: var(--space-20, 20px);
+  gap: var(--space-24);
 }
 
 .connectors.page-shell .page-head {
@@ -662,8 +845,14 @@ span.profile-avatar {
     box-shadow var(--t-fast) var(--ease-out);
 }
 
-.card.connector:is(:hover, :focus-within) {
+.card.connector:focus-within {
   border-color: color-mix(in srgb, var(--red) 60%, var(--border));
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .card.connector:hover {
+    border-color: color-mix(in srgb, var(--red) 60%, var(--border));
+  }
 }
 
 .connector-head {
@@ -689,7 +878,7 @@ span.profile-avatar {
   display: inline-flex;
   align-items: center;
   gap: var(--space-4);
-  padding: 2px var(--space-8);
+  padding: var(--space-2) var(--space-8);
   border-radius: 999px;
   border: 1px solid color-mix(in srgb, var(--border) 80%, transparent);
   background: var(--raised);
@@ -732,12 +921,19 @@ span.profile-avatar {
 }
 
 /* Theme-native switch styling for checkbox[role="switch"] in Connectors & ConnectorAdd */
+label.switch {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-8);
+  min-height: 28px;
+}
+
 label.switch input[type="checkbox"][role="switch"] {
   appearance: none;
   position: relative;
   flex: none;
-  width: 36px;
-  height: 20px;
+  width: 44px;
+  height: 24px;
   margin: 0;
   padding: 0;
   border-radius: 999px;
@@ -754,8 +950,8 @@ label.switch input[type="checkbox"][role="switch"]::after {
   position: absolute;
   top: 2px;
   left: 2px;
-  width: 14px;
-  height: 14px;
+  width: 18px;
+  height: 18px;
   border-radius: 50%;
   background: var(--muted);
   transition:
@@ -770,7 +966,7 @@ label.switch input[type="checkbox"][role="switch"]:checked {
 
 label.switch input[type="checkbox"][role="switch"]:checked::after {
   background: var(--toggle-on-thumb);
-  transform: translateX(16px);
+  transform: translateX(20px);
 }
 
 label.switch input[type="checkbox"][role="switch"]:focus-visible {
@@ -787,7 +983,7 @@ label.switch input[type="checkbox"][role="switch"]:disabled {
   margin-top: var(--space-4);
   padding-top: var(--space-8);
   border-top: 1px solid color-mix(in srgb, var(--border) 60%, transparent);
-  gap: var(--space-6, 6px);
+  gap: var(--space-8);
 }
 
 .card.connector .card-buttons {
@@ -809,18 +1005,37 @@ label.switch input[type="checkbox"][role="switch"]:disabled {
 .connector-add {
   --r-outer: var(--radius-md);
   --pad: var(--space-16);
+  display: flex;
+  flex-direction: column;
   padding: var(--pad);
+  border-radius: var(--r-outer);
   border: 1px solid color-mix(in srgb, var(--red) 45%, var(--border));
+  background: var(--panel);
   box-shadow: var(--elev-2);
   gap: var(--space-12);
 }
 
-.connector-add [role="tablist"] {
+.connector-add-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-8);
   border-bottom: 1px solid color-mix(in srgb, var(--border) 75%, transparent);
+}
+
+.connector-add [role="tablist"] {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  padding: var(--space-4) var(--space-4) 0;
+  border-bottom: 0;
   gap: var(--space-4);
 }
 
 .connector-add [role="tab"] {
+  flex: none;
+  white-space: nowrap;
   min-height: 36px;
   padding: var(--space-8) var(--space-12);
   border: 0;
@@ -830,19 +1045,39 @@ label.switch input[type="checkbox"][role="switch"]:disabled {
   color: var(--muted);
 }
 
+.connector-add [role="tab"]:focus-visible {
+  outline: 2px solid var(--red);
+  outline-offset: 2px;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .connector-add [role="tab"]:hover:not(:disabled) {
+    color: var(--text);
+    background: color-mix(in srgb, var(--hover) 70%, transparent);
+    box-shadow: none;
+  }
+
+  .connector-add [role="tab"][aria-selected="true"]:hover:not(:disabled) {
+    color: var(--tab-open-text);
+    background: var(--tab-open-bg);
+    box-shadow: none;
+  }
+}
+
 .connector-add [role="tab"][aria-selected="true"] {
-  color: var(--text);
+  color: var(--tab-open-text);
   border-bottom-color: var(--amber);
-  background: color-mix(in srgb, var(--tab-open-bg) 60%, transparent);
+  background: var(--tab-open-bg);
 }
 
 .connector-tool-picker {
-  border-radius: max(var(--radius-xs), calc(var(--r-outer) - var(--pad) - 1px));
-  border: 1px solid color-mix(in srgb, var(--border) 85%, transparent);
-  background: var(--raised);
+  display: flex;
   flex-direction: column;
   align-items: stretch;
   gap: var(--space-8);
+  padding: var(--space-12) 0;
+  border-top: 1px solid color-mix(in srgb, var(--border) 75%, transparent);
+  border-bottom: 1px solid color-mix(in srgb, var(--border) 75%, transparent);
   max-width: 100%;
 }
 
@@ -858,7 +1093,7 @@ label.switch input[type="checkbox"][role="switch"]:disabled {
    ------------------------------------------------------------------------- */
 
 .devices.page-shell {
-  gap: var(--space-20, 20px);
+  gap: var(--space-24);
 }
 
 .devices.page-shell .page-head {
@@ -1016,8 +1251,10 @@ label.switch input[type="checkbox"][role="switch"]:disabled {
   transition: border-color var(--t-fast) var(--ease-out);
 }
 
-.first-run-v2 .first-run-list li:hover {
-  border-color: color-mix(in srgb, var(--red-dim) 80%, var(--border));
+@media (hover: hover) and (pointer: fine) {
+  .first-run-v2 .first-run-list li:hover {
+    border-color: color-mix(in srgb, var(--red-dim) 80%, var(--border));
+  }
 }
 
 .first-run-v2 .first-run-list button.chip:disabled[aria-pressed="true"] {
@@ -1051,12 +1288,48 @@ label.switch input[type="checkbox"][role="switch"]:disabled {
   margin-inline-end: auto;
 }
 
-@media (max-width: 600px) {
-  .settings-page.page-shell .settings-tabs {
-    padding-inline-end: var(--space-24);
-    mask-image: linear-gradient(to right, black calc(100% - 24px), transparent);
+@container page (max-width: 720px) {
+  .settings-page.page-shell {
+    overflow-y: auto;
   }
 
+  .settings-page.page-shell .settings-body {
+    flex-direction: column;
+    gap: var(--space-12);
+    flex: none;
+  }
+
+  .settings-page.page-shell .settings-pane {
+    flex: none;
+    overflow: visible;
+    padding-right: 0;
+  }
+
+  .settings-page.page-shell .settings-side {
+    display: block;
+    order: -1;
+    width: auto;
+    padding-left: 0;
+    border-left: 0;
+  }
+
+  .settings-page.page-shell .settings-side h2 {
+    display: none;
+  }
+
+  .settings-page.page-shell .settings-nav {
+    flex-direction: row;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+  }
+
+  .settings-page.page-shell .settings-nav button {
+    flex: none;
+    white-space: nowrap;
+  }
+}
+
+@media (max-width: 600px) {
   .first-run.first-run-v2 {
     --pad: var(--space-16);
     padding: var(--pad);
@@ -1094,22 +1367,4 @@ label.switch input[type="checkbox"][role="switch"]:disabled {
   :root:not([data-reduce-motion="true"]) .first-run.first-run-v2 {
     animation: pop-in var(--t-base) var(--ease-out) backwards;
   }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .first-run-backdrop,
-  .first-run.first-run-v2,
-  label.switch input[type="checkbox"][role="switch"],
-  label.switch input[type="checkbox"][role="switch"]::after {
-    animation: none !important;
-    transition-duration: 0.01ms !important;
-  }
-}
-
-:root[data-reduce-motion="true"] .first-run-backdrop,
-:root[data-reduce-motion="true"] .first-run.first-run-v2,
-:root[data-reduce-motion="true"] label.switch input[type="checkbox"][role="switch"],
-:root[data-reduce-motion="true"] label.switch input[type="checkbox"][role="switch"]::after {
-  animation: none !important;
-  transition-duration: 0.01ms !important;
 }

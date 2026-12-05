@@ -105,6 +105,27 @@ describe("ChipRow", () => {
     fireEvent.keyDown(screen.getByRole("textbox", { name: "Your note" }), { code: "Digit2", altKey: true });
     expect(onTap).not.toHaveBeenCalled();
   });
+
+  it("wraps each chip and hide button in .quick-chip-item and moves focus across buttons with Arrow/Home/End", async () => {
+    const chips = [chip("a", "One"), chip("b", "Two")];
+    const { container } = render(<ChipRow chips={chips} onTap={vi.fn()} onHide={vi.fn()} />);
+    expect(container.querySelectorAll(".quick-chip-item")).toHaveLength(2);
+    const first = screen.getByRole("button", { name: "One" });
+    const hideFirst = screen.getByRole("button", { name: "Hide One" });
+    const second = screen.getByRole("button", { name: "Two" });
+    const hideSecond = screen.getByRole("button", { name: "Hide Two" });
+    expect(first.closest(".quick-chip-item")).toBe(hideFirst.closest(".quick-chip-item"));
+
+    first.focus();
+    await userEvent.keyboard("{ArrowRight}");
+    expect(hideFirst).toHaveFocus();
+    await userEvent.keyboard("{ArrowRight}");
+    expect(second).toHaveFocus();
+    await userEvent.keyboard("{End}");
+    expect(hideSecond).toHaveFocus();
+    await userEvent.keyboard("{Home}");
+    expect(first).toHaveFocus();
+  });
 });
 
 function Harness({ draft = "", busy = false }: { draft?: string; busy?: boolean }) {

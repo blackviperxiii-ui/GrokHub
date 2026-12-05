@@ -68,6 +68,8 @@ describe("Markdown", () => {
     await userEvent.click(copy);
     expect(writeText).toHaveBeenCalledWith(body);
     expect(copy).toHaveTextContent(COPIED_LABEL);
+    expect(copy).toHaveAccessibleName(COPY_LABEL);
+    expect(within(block).getByRole("status")).toHaveTextContent(COPIED_LABEL);
   });
 
   it("renders a half-streamed fence as code without crashing", () => {

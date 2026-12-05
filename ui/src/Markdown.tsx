@@ -91,15 +91,30 @@ function Inline({ line }: { line: string }) {
   );
 }
 
+const SR_ONLY_STYLE = {
+  position: "absolute",
+  width: 1,
+  height: 1,
+  overflow: "hidden",
+  clipPath: "inset(50%)",
+  whiteSpace: "nowrap",
+} as const;
+
 function CodeBlock({ lang, body }: { lang: string; body: string }) {
   const [label, setLabel] = useState(COPY_LABEL);
+  const [status, setStatus] = useState("");
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   useEffect(() => () => clearTimeout(timer.current), []);
   async function copy() {
     const ok = await copyText(body);
-    setLabel(ok ? COPIED_LABEL : COPY_FAILED_LABEL);
+    const next = ok ? COPIED_LABEL : COPY_FAILED_LABEL;
+    setLabel(next);
+    setStatus(next);
     clearTimeout(timer.current);
-    timer.current = setTimeout(() => setLabel(COPY_LABEL), COPY_FLASH_MS);
+    timer.current = setTimeout(() => {
+      setLabel(COPY_LABEL);
+      setStatus("");
+    }, COPY_FLASH_MS);
   }
   const tag = lang || "code";
   const lines = mdLines(body);
@@ -107,9 +122,18 @@ function CodeBlock({ lang, body }: { lang: string; body: string }) {
     <div className="md-code" role="group" aria-label={`${tag} code`}>
       <div className="md-code-head">
         <span className="md-code-lang">{tag}</span>
-        <button type="button" className="quiet md-copy" title="Copy this code" onClick={() => void copy()}>
+        <button
+          type="button"
+          className="quiet md-copy"
+          aria-label={COPY_LABEL}
+          title="Copy this code"
+          onClick={() => void copy()}
+        >
           {label}
         </button>
+        <span role="status" aria-live="polite" style={SR_ONLY_STYLE}>
+          {status}
+        </span>
       </div>
       <pre>
         <code>

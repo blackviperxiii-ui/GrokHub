@@ -87,6 +87,7 @@ const api = vi.hoisted(() => ({
   chatTabUnarchive: vi.fn(),
   chatTabSoftDelete: vi.fn(),
   chatTabRestoreDeleted: vi.fn(),
+  undoSendHold: vi.fn<() => Promise<void>>(),
 }));
 
 // The router's no-route wait: the test says when a model is back.
@@ -163,6 +164,7 @@ vi.mock("./api", () => ({
   chatTabUnarchive: api.chatTabUnarchive,
   chatTabSoftDelete: api.chatTabSoftDelete,
   chatTabRestoreDeleted: api.chatTabRestoreDeleted,
+  undoSendHold: api.undoSendHold,
   onChatEvent: (handler: (envelope: ChatEnvelope) => void) => {
     api.handler = handler;
     return Promise.resolve(() => {});
@@ -180,6 +182,11 @@ vi.mock("./api", () => ({
   stageAttachmentPaths: vi.fn(),
   pickAttachments: vi.fn(),
   removeAttachment: vi.fn(),
+  // Chat mounts useShellUpdate; idle keeps the strip quiet in these tests.
+  getShellUpdatePhase: () => Promise.resolve({ kind: "idle" as const }),
+  onShellUpdateProgress: () => Promise.resolve(() => {}),
+  installShellUpdate: () => Promise.resolve(),
+  restartShellUpdate: () => Promise.resolve(),
 }));
 
 import {
@@ -317,6 +324,7 @@ describe("Chat", () => {
     }
     // The real call always answers with a promise; the page handles its refusal.
     api.closeChat.mockResolvedValue();
+    api.undoSendHold.mockReset().mockResolvedValue();
     api.steerChat.mockReset().mockResolvedValue(false);
     api.getStartChat.mockReset().mockResolvedValue(null);
     api.quickChips.mockReset().mockResolvedValue([]);
@@ -3589,5 +3597,54 @@ describe("Chat activity density", () => {
     first.unmount();
     render(<Chat onOpenSettings={() => {}} />);
     expect(screen.getByRole("combobox", { name: "Activity log" })).toHaveValue("zen");
+  });
+
+  it("ignores Enter during IME composition in composer and find bar", async () => {
+    api.getStartChat.mockResolvedValue({
+      id: "shell-ime",
+      title: "ime",
+      lines: [
+        { role: "user", text: "match one" },
+        { role: "assistant", text: "match two" },
+      ],
+      earlier: 0,
+    });
+    render(<Chat onOpenSettings={() => {}} />);
+    await screen.findByText("match two");
+
+    const composer = screen.getByLabelText("Message");
+    await userEvent.type(composer, "nihongo");
+    fireEvent.keyDown(composer, { key: "Enter", isComposing: true });
+    fireEvent.keyDown(composer, { key: "Enter", keyCode: 229 });
+    expect(api.sendChat).not.toHaveBeenCalled();
+
+    await userEvent.keyboard("{Control>}f{/Control}");
+    const findInput = screen.getByRole("textbox", { name: "Find in this chat" });
+    await userEvent.type(findInput, "match");
+    const bar = screen.getByRole("search", { name: "Find in chat" });
+    expect(bar).toHaveTextContent("2 of 2");
+    fireEvent.keyDown(findInput, { key: "Enter", isComposing: true });
+    fireEvent.keyDown(findInput, { key: "Enter", keyCode: 229 });
+    expect(bar).toHaveTextContent("2 of 2");
+  });
+
+  it("shows Undoing… on SendHoldBar while Undo is pending", async () => {
+    const finish = holdTurn();
+    let resolveUndo: () => void = () => {};
+    api.undoSendHold.mockImplementationOnce(() => new Promise<void>((r) => (resolveUndo = r)));
+    render(<Chat onOpenSettings={() => {}} />);
+    const id = await startTurn("send email");
+    emit(id, { kind: "sendHold", id: "sh-1", label: "Mail to team", seconds: 5, state: "holding" });
+
+    const undo = await screen.findByRole("button", { name: "Undo" });
+    await userEvent.click(undo);
+    expect(api.undoSendHold).toHaveBeenCalledWith("sh-1");
+    expect(screen.getByRole("button", { name: "Undoing…" })).toBeDisabled();
+
+    emit(id, { kind: "sendHold", id: "sh-1", label: "Mail to team", seconds: 5, state: "undone" });
+    resolveUndo();
+    expect(await screen.findByText("Undone. Nothing was sent.")).toBeVisible();
+    emit(id, { kind: "done", stop: "end_turn" });
+    finish();
   });
 });

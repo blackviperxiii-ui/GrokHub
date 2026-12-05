@@ -196,6 +196,7 @@ export function staleLabel(updatedMs: number | null, refreshSecs: number | null 
 
 /** Any module in the shared tile model, cut to what its size holds. */
 function ViewBody({
+  slotName,
   view,
   size,
   go,
@@ -204,6 +205,7 @@ function ViewBody({
   say,
   stale,
 }: {
+  slotName: string;
   view: TileView;
   size: SlotSize;
   go: HomeRoutes;
@@ -241,10 +243,11 @@ function ViewBody({
   );
   // A Small tile is one tap; so is any tile whose state wants its one button.
   const tap = here(view.tap) ?? (size === "small" ? (usable[0]?.action ?? null) : null);
+  const goLabel = view.text.big ? `${slotName}: ${view.text.big}` : slotName;
   return (
     <div className={`home-stack state-${view.state}`}>
       {tap ? (
-        <Go label={view.text.big} onClick={() => run(tap)}>
+        <Go label={goLabel} onClick={() => run(tap)}>
           {head}
         </Go>
       ) : (
@@ -273,7 +276,12 @@ function ViewBody({
       {buttons.length > 0 && (
         <div className="home-buttons">
           {buttons.map((b) => (
-            <button key={b.label} type="button" className={b.primary ? "cta" : "quiet"} onClick={() => run(b.action)}>
+            <button
+              key={b.label}
+              type="button"
+              className={b.primary && size === "large" ? "cta" : b.primary ? "" : "quiet"}
+              onClick={() => run(b.action)}
+            >
               {b.label}
             </button>
           ))}
@@ -330,6 +338,7 @@ function body(
   reload: () => void,
   say: (text: string) => void,
   now: number,
+  xpBar: boolean,
 ): ReactNode {
   switch (tile.kind) {
     case "objectives": {
@@ -354,7 +363,7 @@ function body(
             ) : (
               <span className="home-muted">{NO_STEPS}</span>
             )}
-            <XpBar xp={tile.xp} />
+            <XpBar xp={tile.xp} compact={xpBar} />
           </Go>
           {tile.followUp && <FollowUpRow followUp={tile.followUp} onAsk={go.onAsk} />}
         </>
@@ -363,7 +372,7 @@ function body(
     case "streak":
       return (
         <Go label="Open Objectives" onClick={() => go.onOpen("objectives")}>
-          <XpBar xp={tile.xp} />
+          {!xpBar && <XpBar xp={tile.xp} />}
           <Weeks week={tile.xp.week} />
         </Go>
       );
@@ -453,6 +462,7 @@ function body(
     case "view":
       return (
         <ViewBody
+          slotName={slot.name}
           view={tile.view}
           size={slot.size}
           go={go}
@@ -514,6 +524,14 @@ export function Home({
   const [reads, setReads] = useState(0);
   const reload = () => setReads((n) => n + 1);
   const [editing, setEditing] = useState(false);
+  const editTriggerRef = useRef<HTMLButtonElement>(null);
+  const wasEditingRef = useRef(false);
+  useEffect(() => {
+    if (wasEditingRef.current && !editing) {
+      editTriggerRef.current?.focus({ preventScroll: true });
+    }
+    wasEditingRef.current = editing;
+  }, [editing]);
   // The module whose details sheet is open (only "pc_loadout" has one).
   const [sheet, setSheet] = useState<string | null>(null);
   const routes: HomeRoutes = { ...go, onDetails: setSheet };
@@ -656,7 +674,7 @@ export function Home({
       </div>
       <ChipRow chips={row.chips} onTap={tapChip} onHide={row.hide} />
       {note && (
-        <p className="note" role="status">
+        <p className="note status--error" role="status">
           {note}{" "}
           <button type="button" className="quiet" onClick={reload}>
             Try again
@@ -694,6 +712,27 @@ export function Home({
           {status}
         </p>
       )}
+      {page === null && !note && (
+        <ul className="home-grid" aria-busy="true" aria-label="Loading tiles">
+          <li className="home-tile large skeleton" aria-hidden="true">
+            <span className="skeleton-line wide" />
+            <span className="skeleton-line" />
+            <span className="skeleton-line short" />
+          </li>
+          <li className="home-tile medium skeleton" aria-hidden="true">
+            <span className="skeleton-line wide" />
+            <span className="skeleton-line short" />
+          </li>
+          <li className="home-tile small skeleton" aria-hidden="true">
+            <span className="skeleton-line wide" />
+            <span className="skeleton-line short" />
+          </li>
+          <li className="home-tile small skeleton" aria-hidden="true">
+            <span className="skeleton-line wide" />
+            <span className="skeleton-line short" />
+          </li>
+        </ul>
+      )}
       {page && (
         <>
           <ul className="home-grid" aria-label="Tiles">
@@ -725,7 +764,7 @@ export function Home({
                   ) : pending ? (
                     <span className="home-muted">Loading…</span>
                   ) : (
-                    body(tile, slot, routes, remote, reload, say, now)
+                    body(tile, slot, routes, remote, reload, say, now, page.xpBar)
                   )}
                 </li>
               );
@@ -744,7 +783,7 @@ export function Home({
           <p className="home-muted home-foot">
             {PRESETS[page.preset] ?? "Your own"} layout.{" "}
             {!editing && (
-              <button type="button" className="link" onClick={() => setEditing(true)}>
+              <button ref={editTriggerRef} type="button" className="link" onClick={() => setEditing(true)}>
                 Edit Home
               </button>
             )}

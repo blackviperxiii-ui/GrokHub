@@ -108,7 +108,9 @@ describe("StatusPills", () => {
   it("shows the voice and the week's count, and each opens its Settings section", async () => {
     const onSettings = vi.fn();
     render(<StatusPills remote={false} refresh="a" onSettings={onSettings} />);
-    await userEvent.click(await screen.findByRole("button", { name: "Personality · Viper" }));
+    const personality = await screen.findByRole("button", { name: "Personality · Viper" });
+    expect(personality).toHaveAttribute("title", "Personality · Viper. Opens Personality.");
+    await userEvent.click(personality);
     expect(onSettings).toHaveBeenLastCalledWith("personality");
     const local = await screen.findByRole("button", { name: "Local first · 3 sent" });
     expect(local).toHaveAttribute("title", "3 calls sent off-device this week");

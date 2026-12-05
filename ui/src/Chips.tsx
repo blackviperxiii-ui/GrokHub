@@ -1,8 +1,8 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
 import { chipOutcome, quickChips, type ChipSurface, type QuickChip, type SessionMode } from "./api";
 import { dialogOpen } from "./chatKeys";
 import { onGameSession } from "./gameSession";
-import { onArrowFocus, usePeek } from "./peek";
+import { revealItem, usePeek } from "./peek";
 
 /** At most this many chips in a row, as in the cabin. */
 export const CHIP_ROW_MAX = 3;
@@ -50,7 +50,7 @@ export function ChipRow({
   // A layout effect, so Alt+N works from the moment the row is on screen.
   useLayoutEffect(() => {
     if (!keys || busy || shown.length === 0) return;
-    const onKey = (event: KeyboardEvent) => {
+    const onKey = (event: globalThis.KeyboardEvent) => {
       const slot = chipSlotOf(event);
       // A window over the page, such as a game's note, keeps its own keys.
       if (slot === null || !shown[slot] || dialogOpen()) return;
@@ -61,31 +61,60 @@ export function ChipRow({
     return () => window.removeEventListener("keydown", onKey);
   }, [keys, busy, shown, onTap]);
   if (shown.length === 0) return null;
+  function onKeyDown(event: KeyboardEvent<HTMLDivElement>) {
+    if (
+      event.key !== "ArrowLeft" &&
+      event.key !== "ArrowRight" &&
+      event.key !== "Home" &&
+      event.key !== "End"
+    ) {
+      return;
+    }
+    const list = event.currentTarget;
+    const buttons = Array.from(list.querySelectorAll<HTMLButtonElement>("button:not(:disabled)"));
+    const from = buttons.indexOf(document.activeElement as HTMLButtonElement);
+    if (from < 0 || buttons.length === 0) return;
+    const dir: 1 | -1 = event.key === "ArrowRight" || event.key === "End" ? 1 : -1;
+    const to =
+      event.key === "Home"
+        ? 0
+        : event.key === "End"
+          ? buttons.length - 1
+          : Math.min(Math.max(from + dir, 0), buttons.length - 1);
+    event.preventDefault();
+    if (to === from) return;
+    const next = buttons[to];
+    next.focus({ preventScroll: true });
+    const item = next.closest<HTMLElement>(".quick-chip-item");
+    const items = Array.from(list.children) as HTMLElement[];
+    const itemIdx = item ? items.indexOf(item) : -1;
+    if (itemIdx >= 0) revealItem(list, itemIdx, dir, "x");
+  }
   return (
     <div className="chip-row" role="group" aria-label={label}>
-      <div ref={row} className="chip-row-items" onKeyDown={(e) => onArrowFocus(e, "x")}>
-        {shown.flatMap((chip, slot) => [
-          <button
-            key={`${chip.id}-tap`}
-            type="button"
-            className={chip.primary ? "quick-chip primary" : "quick-chip"}
-            title={chipTip(chip, slot)}
-            disabled={busy}
-            onClick={() => onTap(chip)}
-          >
-            {chip.label}
-          </button>,
-          <button
-            key={`${chip.id}-hide`}
-            type="button"
-            className="quick-chip-hide"
-            aria-label={`Hide ${chip.label}`}
-            title={HIDE_TIP}
-            onClick={() => onHide(chip)}
-          >
-            ×
-          </button>,
-        ])}
+      <div ref={row} className="chip-row-items" onKeyDown={onKeyDown}>
+        {shown.map((chip, slot) => (
+          <span key={chip.id} className="quick-chip-item">
+            <button
+              type="button"
+              className={chip.primary ? "quick-chip primary" : "quick-chip"}
+              title={chipTip(chip, slot)}
+              disabled={busy}
+              onClick={() => onTap(chip)}
+            >
+              {chip.label}
+            </button>
+            <button
+              type="button"
+              className="quick-chip-hide"
+              aria-label={`Hide ${chip.label}`}
+              title={HIDE_TIP}
+              onClick={() => onHide(chip)}
+            >
+              ×
+            </button>
+          </span>
+        ))}
       </div>
     </div>
   );

@@ -821,4 +821,22 @@ describe("Skills", () => {
     expect(screen.queryByRole("region", { name: "Skills Library" })).toBeNull();
     expect(api.getSkillLibrary).not.toHaveBeenCalled();
   });
+
+  it("links field hints via aria-describedby outside label, keeps Refresh quiet, and closes New skill on Escape", async () => {
+    api.getSkills.mockResolvedValue({ rows: ROWS });
+    render(<Skills onUse={() => {}} onOpenConnectors={() => {}} />);
+    await screen.findByRole("listitem", { name: "deploy-site" });
+    expect(screen.getByRole("button", { name: "Refresh" })).toHaveClass("quiet");
+
+    await userEvent.click(screen.getByRole("button", { name: "New skill" }));
+    const form = screen.getByRole("form", { name: "New skill" });
+    const nameInput = within(form).getByLabelText("Name");
+    const whatInput = within(form).getByLabelText("What it should do");
+    expect(nameInput).toHaveFocus();
+    expect(nameInput).toHaveAccessibleDescription("A few words, like Clip trimmer.");
+    expect(whatInput).toHaveAccessibleDescription("In your own words. You can add steps after with Edit.");
+
+    await userEvent.keyboard("{Escape}");
+    expect(screen.queryByRole("form", { name: "New skill" })).toBeNull();
+  });
 });

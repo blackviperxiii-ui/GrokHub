@@ -1038,8 +1038,18 @@ export function App() {
         ) : null;
     }
   }
+  const modalOpen =
+    palette === "all" ||
+    sheet ||
+    askClear ||
+    Boolean(skillInstall) ||
+    Boolean(caps.autoSetup && auto.reply?.firstRun);
+
   return (
     <div className={barAway ? "app bar-away" : "app"}>
+      <a className="skip-link" href="#main">
+        Skip to content
+      </a>
       <header className="topbar" {...(drags ? { "data-tauri-drag-region": "" } : {})}>
         <div className="brand-mark" {...(drags ? { "data-tauri-drag-region": "deep" } : {})}>
           <img src={LOGO_MARK_URL} alt="" width={22} height={22} />
@@ -1109,7 +1119,7 @@ export function App() {
           // The web app's Settings has no Account page: the avatar only shows there.
           onProfile={caps.remote ? undefined : () => run({ kind: "settings", section: "account" })}
         />
-        <main className="views">
+        <main id="main" className="views" tabIndex={-1}>
           {haltNote && <HaltNote text={haltNote} onDismiss={() => setHaltNote(undefined)} />}
           {caps.autoSetup && auto.reply?.firstRun && (
             <FirstRun reply={auto.reply} act={auto.act} helperSize={helper.size} onGetStarted={helper.begin} />
@@ -1200,7 +1210,7 @@ export function App() {
           )}
         </main>
       </div>
-      <ToastStack notices={notices} onAction={noticeAction} />
+      <ToastStack notices={notices} onAction={noticeAction} suppressed={modalOpen} />
     </div>
   );
 }

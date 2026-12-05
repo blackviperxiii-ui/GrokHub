@@ -1342,4 +1342,85 @@ describe("Workboard", () => {
     await userEvent.keyboard("{Escape}");
     expect(screen.queryByRole("button", { name: "Log" })).toBeNull();
   });
+
+  it("focuses Card title from empty-state New card CTA", async () => {
+    api.getWorkboard.mockResolvedValue(board({}));
+    render(<Workboard onWork={() => {}} />);
+    const cta = await screen.findByRole("button", { name: "New card" });
+    await userEvent.click(cta);
+    expect(screen.getByLabelText("Card title")).toHaveFocus();
+  });
+
+  it("hides redundant ring/TodoProgress on workflow and step-free cards, shows Running badge, and quiets blocked Work", async () => {
+    const plain = card({ id: "p-0", title: "Plain running", owner: "Agent", running: true, steps: [] });
+    const wfBlocked = card({
+      id: "wf-b",
+      title: "Blocked workflow",
+      owner: "Agent",
+      progress: [1, 2],
+      workflow: { name: "Deploy", retryMax: 3 },
+      steps: [
+        { text: "Build", status: "done", check: { kind: "command", needsYou: false, attempts: 1, verdict: "pass" } },
+        { text: "Verify", status: "failed", check: { kind: "human", needsYou: true, attempts: 3, verdict: "fail" } },
+      ],
+      checkpoint: { goal: "", next: "", blocker: "Check timed out", refs: [] },
+    });
+    api.getWorkboard.mockResolvedValue(board({ doing: [plain], blocked: [wfBlocked] }));
+    render(<Workboard onWork={() => {}} />);
+
+    const plainCard = await screen.findByRole("listitem", { name: "Plain running" });
+    expect(within(plainCard).getByText("Running")).toBeVisible();
+    expect(plainCard.querySelector(".work-ring")).toBeNull();
+
+    const wfCard = screen.getByRole("listitem", { name: "Blocked workflow" });
+    expect(wfCard.querySelector(".work-ring")).toBeNull();
+    expect(wfCard.querySelector(".work-card-progress")).toBeNull();
+    expect(within(wfCard).getByText("1/2")).toBeVisible();
+    expect(within(wfCard).getByText("Needs you")).toBeVisible();
+    expect(within(wfCard).getByRole("button", { name: "Work" })).toHaveClass("quiet");
+    expect(within(wfCard).getByRole("button", { name: "Retry" })).toHaveClass("wb-card-primary");
+  });
+
+  it("does not start a pointer drag from selectable notes or report text", async () => {
+    const noted = card({ id: "w-n", title: "Noted card", notes: "Selectable note", result: "Exit 0" });
+    api.getWorkboard.mockResolvedValue(board({ todo: [noted], doing: [card({ id: "w-2", title: "Other" })] }));
+    layoutBoard();
+    render(<Workboard onWork={() => {}} />);
+
+    const noteEl = await screen.findByText("Notes: Selectable note");
+    const box = centerOf(screen.getByRole("listitem", { name: "Noted card" }));
+    fireEvent.mouseDown(noteEl, { button: 0, ...box });
+    fireEvent.mouseMove(document, { clientX: box.clientX + 20, clientY: box.clientY + 20 });
+    expect(screen.queryByRole("region", { name: "Follow up" })).toBeNull();
+
+    const preEl = screen.getByText("Exit 0");
+    fireEvent.mouseDown(preEl, { button: 0, ...box });
+    fireEvent.mouseMove(document, { clientX: box.clientX + 20, clientY: box.clientY + 20 });
+    expect(screen.queryByRole("region", { name: "Follow up" })).toBeNull();
+  });
+
+  it("clamps MoveMenu when it would overflow the right viewport edge", async () => {
+    api.getWorkboard.mockResolvedValue(TODO);
+    const spy = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      if (this.classList.contains("board-menu")) {
+        return {
+          left: window.innerWidth - 40,
+          right: window.innerWidth + 100,
+          top: 100,
+          bottom: 220,
+          width: 140,
+          height: 120,
+          x: window.innerWidth - 40,
+          y: 100,
+          toJSON: () => ({}),
+        } as DOMRect;
+      }
+      return { left: 0, right: 0, top: 0, bottom: 0, width: 0, height: 0, x: 0, y: 0, toJSON: () => ({}) } as DOMRect;
+    });
+    render(<Workboard onWork={() => {}} />);
+    const move = (await screen.findAllByRole("button", { name: "Move" }))[0];
+    await userEvent.click(move);
+    expect(screen.getByRole("menu", { name: "Move to" })).toHaveAttribute("data-align", "end");
+    spy.mockRestore();
+  });
 });
