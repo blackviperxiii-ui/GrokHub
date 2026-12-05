@@ -3,6 +3,7 @@
 // reply shows as the characters it is.
 import { memo, useEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import { openUrl } from "./api";
+import { repairStreamingMarkdown } from "./features/chat/repairStreamingMarkdown";
 import {
   codeTokens,
   mdBlocks,
@@ -261,9 +262,17 @@ function Block({ block }: { block: MdBlock }): ReactNode {
 }
 
 /** One reply as Markdown. Memoized on the text, so a streaming reply re-parses
- * only its own bubble as it grows. */
-export const Markdown = memo(function Markdown({ text }: { text: string }) {
-  const groups = useMemo(() => group(mdBlocks(text)), [text]);
+ * only its own bubble as it grows. When `streaming`, remend closes half-open
+ * markers first; finished messages omit that pass and stay byte-identical. */
+export const Markdown = memo(function Markdown({
+  text,
+  streaming = false,
+}: {
+  text: string;
+  streaming?: boolean;
+}) {
+  const source = streaming ? repairStreamingMarkdown(text) : text;
+  const groups = useMemo(() => group(mdBlocks(source)), [source]);
   return (
     <div className="md">
       {groups.map((g, i) => {

@@ -795,7 +795,7 @@ const AssistantBubble = memo(function AssistantBubble({
               <SourceChips sources={split.sources} />
             </>
           ) : (
-            <Markdown text={shown} />
+            <Markdown text={shown} streaming={streaming} />
           )}
           {onMenu && <MoreButton onMenu={onMenu} />}
         </div>
