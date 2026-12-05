@@ -866,6 +866,15 @@ pub fn pause() -> Result<(), String> {
     Ok(())
 }
 
+/// Cancel the running download; the queue stops and the `.part` is removed.
+pub fn cancel() -> Result<(), String> {
+    let s = state().lock().map_err(|e| e.to_string())?;
+    if let Some(r) = &s.run {
+        r.ctl.cancel();
+    }
+    Ok(())
+}
+
 /// Remove a downloaded model that isn't in use.
 pub fn remove(config_dir: &Path, id: &str) -> Result<LibraryView, String> {
     let m = ls::model_by_id(id).ok_or_else(|| format!("{id} isn't in the catalog."))?;

@@ -7383,6 +7383,7 @@ pub fn run() {
             commands::models::get_model_library,
             commands::models::download_models,
             commands::models::pause_model_downloads,
+            commands::models::cancel_model_downloads,
             commands::models::remove_library_model,
             commands::models::remove_retired_model,
             commands::models::search_hf_gguf,

@@ -3511,6 +3511,11 @@ export function pauseModelDownloads(): Promise<void> {
   return invoke<void>("pause_model_downloads");
 }
 
+/** Stops the running catalog download and deletes its partial file. */
+export function cancelModelDownloads(): Promise<void> {
+  return invoke<void>("cancel_model_downloads");
+}
+
 export function removeLibraryModel(id: string): Promise<LibraryView> {
   return invoke<LibraryView>("remove_library_model", { id });
 }

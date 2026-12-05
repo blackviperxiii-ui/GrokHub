@@ -1171,6 +1171,11 @@ mod tests {
             progress_line(2_202_009_600, Some(4_907_335_680)),
             "2.1 GB of 4.6 GB"
         );
+        assert_eq!(
+            progress_line(2_250_799_767, Some(4_501_599_534)),
+            "2.1 GB of 4.2 GB"
+        );
+        assert_eq!(percent(2_250_799_767, Some(4_501_599_534)), 50);
         assert_eq!(progress_line(1_048_576 * 300, None), "300 MB");
         assert_eq!(
             (

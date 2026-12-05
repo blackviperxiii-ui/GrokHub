@@ -21,6 +21,7 @@ src-tauri/src/lib.rs:cancel_chat # in-memory: triggers active turn cancellation 
 src-tauri/src/lib.rs:cancel_delete_all # in-memory: clears pending wipe confirmation flag
 src-tauri/src/commands/models.rs:cancel_local_drafter_download # in-memory: cancels download atomic token
 src-tauri/src/commands/models.rs:cancel_local_engine_download # in-memory: cancels download atomic token
+src-tauri/src/commands/models.rs:cancel_model_downloads # in-memory: cancels download atomic token; removes .part
 src-tauri/src/lib.rs:clear_api_key # todo(io-batch-2): keychain credential removal
 src-tauri/src/lib.rs:close_chat # in-memory: removes session from ShellState map
 src-tauri/src/commands/code.rs:code_session_bind # in-memory: updates code session folder map

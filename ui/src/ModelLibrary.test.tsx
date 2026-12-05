@@ -8,7 +8,7 @@ import type { LibraryStatus, LibraryView } from "./api";
 const api = vi.hoisted(() => ({
   getModelLibrary: vi.fn<() => Promise<LibraryView>>(),
   downloadModels: vi.fn<(ids: string[]) => Promise<LibraryView>>(),
-  pauseModelDownloads: vi.fn<() => Promise<void>>(),
+  cancelModelDownloads: vi.fn<() => Promise<void>>(),
   removeLibraryModel: vi.fn<(id: string) => Promise<LibraryView>>(),
   removeRetiredModel: vi.fn<(file: string) => Promise<LibraryView>>(),
   searchHfGguf: vi.fn(),
@@ -218,14 +218,73 @@ describe("ModelLibrary", () => {
     await userEvent.click(within(panel).getByRole("button", { name: "Download lineup" }));
     expect(api.downloadModels).toHaveBeenCalledWith(["g12", "g12-mtp", "zimg"]);
     expect(await screen.findByText("1 more after this one.")).toBeInTheDocument();
-    await userEvent.click(screen.getByRole("button", { name: "Pause downloads" }));
-    expect(api.pauseModelDownloads).toHaveBeenCalled();
+    await userEvent.click(screen.getByRole("button", { name: "Cancel downloads" }));
+    expect(api.cancelModelDownloads).toHaveBeenCalled();
     api.getModelLibrary.mockResolvedValue(library({ status: { ...idle, message: "Downloaded Gemma 4 12B." } }));
     act(() => {
       for (const cb of events) cb({ ...idle, message: "Downloaded Gemma 4 12B." });
     });
     expect(await screen.findByText("Downloaded Gemma 4 12B.")).toBeInTheDocument();
     expect(api.getModelLibrary).toHaveBeenCalledTimes(2);
+  });
+
+  it("shows size before download, live bytes and 50%, and Cancel cleans up the partial", async () => {
+    const before = library({
+      tabs: [
+        {
+          label: "Chat",
+          rows: [
+            {
+              id: "big",
+              name: "Demo 4.2 GB",
+              line: "Demo 4.2 GB · 4.2 GB · Fits this PC · General chat · MIT",
+              useCase: "General chat",
+              about: "A catalog model used to prove size and progress.",
+              state: "download",
+            },
+          ],
+          empty: null,
+          all: null,
+        },
+      ],
+      lineup: null,
+      everything: null,
+    });
+    api.getModelLibrary.mockResolvedValue(before);
+    render(<ModelLibrary />);
+    const row = await screen.findByRole("listitem", { name: "Demo 4.2 GB" });
+    expect(within(row).getByText(/· 4\.2 GB ·/)).toBeInTheDocument();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.queryByRole("button", { name: /I understand|Approve|Confirm/i })).toBeNull();
+
+    const mid: LibraryStatus = {
+      job: { id: "big", line: "Downloading Demo 4.2 GB: 2.1 of 4.2 GB", pct: 50 },
+      queued: 0,
+      message: null,
+      errors: {},
+      running: true,
+    };
+    const downloading = library({
+      ...before,
+      tabs: [
+        {
+          ...before.tabs[0],
+          rows: [{ ...before.tabs[0].rows[0], state: "downloading" }],
+        },
+      ],
+      status: mid,
+    });
+    api.downloadModels.mockResolvedValue(downloading);
+    await userEvent.click(within(row).getByRole("button", { name: "Download Demo 4.2 GB" }));
+
+    expect(await screen.findByText("Downloading Demo 4.2 GB: 2.1 of 4.2 GB (50%)")).toBeInTheDocument();
+    expect(screen.getByRole("progressbar", { name: "Demo 4.2 GB download progress" })).toHaveAttribute(
+      "aria-valuenow",
+      "50",
+    );
+    api.cancelModelDownloads.mockResolvedValue(undefined);
+    await userEvent.click(screen.getByRole("button", { name: "Cancel downloads" }));
+    expect(api.cancelModelDownloads).toHaveBeenCalledTimes(1);
   });
   it("shows a failed download's reason on its own row, under its button", async () => {
     api.getModelLibrary.mockResolvedValue(library());

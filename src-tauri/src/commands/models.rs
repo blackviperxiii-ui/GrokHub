@@ -309,6 +309,11 @@ pub(crate) fn pause_model_downloads() -> Result<(), String> {
 }
 
 #[tauri::command]
+pub(crate) fn cancel_model_downloads() -> Result<(), String> {
+    model_library::cancel()
+}
+
+#[tauri::command]
 pub(crate) async fn remove_library_model(
     state: State<'_, ShellState>,
     id: String,

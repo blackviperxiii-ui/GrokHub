@@ -4202,9 +4202,27 @@ button.danger:not(:disabled)::before {
 }
 
 .note.local-engine-progress,
-.note.local-draft-progress {
+.note.local-draft-progress,
+.download-progress.local-engine-progress,
+.download-progress.local-draft-progress {
   color: var(--text);
   font-variant-numeric: tabular-nums;
+}
+
+.download-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  align-self: stretch;
+  max-width: 28rem;
+}
+
+.download-progress-line {
+  margin: 0;
+}
+
+.download-progress-bar {
+  width: 100%;
 }
 
 .local-ai .note.error {
