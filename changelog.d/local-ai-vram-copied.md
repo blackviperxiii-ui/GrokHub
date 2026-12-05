@@ -1,0 +1,1 @@
+- Fix shell Release build: collect GPU VRAM as `u64` values without a bogus `.copied()` in `local_ai`.
