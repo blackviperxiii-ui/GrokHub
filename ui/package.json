@@ -18,6 +18,7 @@
     "shot:no-coding-confirm": "node e2e/code-no-coding-confirm-shot.mjs",
     "shot:order-0104": "node e2e/order-0104-local-only-heavy-shot.mjs",
     "shot:order-0110": "node e2e/order-0110-used-tools-shot.mjs",
+    "shot:code-dirty-close": "node e2e/code-dirty-close-shot.mjs",
     "shot:card-0-139": "node e2e/card-0-139-lineup-shot.mjs",
     "shot:card-0-148": "node e2e/card-0-148-lucide-shot.mjs",
     "shot:card-0-149": "node e2e/card-0-149-lang-shot.mjs",
