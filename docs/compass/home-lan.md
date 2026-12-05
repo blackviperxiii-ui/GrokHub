@@ -24,7 +24,8 @@
 - Skipping `offline_guard` if a new raw `UdpSocket::bind` lands in this file.
 
 ## What depends on it
-- Future Home / Matter UI and commissioning flows (not wired yet).
+- Matter controller sidecar lazy-download trigger ([matter-sidecar](matter-sidecar.md)).
+- Future Home / Matter UI and commissioning flows.
 
 ## Non-obvious
 - Acceptance is fixture-only; CI must not require a live LAN.
