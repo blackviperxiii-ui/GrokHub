@@ -1,0 +1,1 @@
+- Pin Tauri beforeBuild/beforeDev cwd to `ui/` and ignore `sidecars/` so Release no longer resolves npm under `sidecars/ui`.
