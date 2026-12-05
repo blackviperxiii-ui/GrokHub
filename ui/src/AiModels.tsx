@@ -16,6 +16,7 @@ import {
   type OpenRouterSignIn,
   type OpenRouterSignInStatus,
 } from "./api";
+import { copyText } from "./features/clipboard/copyText";
 import { ConfirmRow, StatusLine, useNote } from "./ui";
 import { ClaudePlanCard } from "./ClaudePlan";
 
@@ -306,10 +307,9 @@ export function AiModels() {
   }, []);
 
   async function copyLink(url: string) {
-    try {
-      await navigator.clipboard.writeText(url);
+    if (await copyText(url)) {
       ok("Link copied.");
-    } catch {
+    } else {
       fail("Couldn't copy. Select the link and copy it.");
     }
   }

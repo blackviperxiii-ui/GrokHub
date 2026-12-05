@@ -21,6 +21,7 @@ import {
   type PulsePage,
   type PulseReviewDone,
 } from "./api";
+import { copyText } from "./features/clipboard/copyText";
 import { FeedCard, IdeaRow, SkeletonRows } from "./FeedCard";
 import { SavedPage } from "./SavedPage";
 import { FixWindow } from "./PulseFix";
@@ -399,7 +400,7 @@ export function Pulse({
   function copyIssue(id: string) {
     pulseReviewIssue(id)
       .then(async ({ text, copied }) => {
-        await navigator.clipboard.writeText(text);
+        if (!(await copyText(text))) throw new Error("Can't copy here");
         ok(copied);
       })
       .catch(fail);

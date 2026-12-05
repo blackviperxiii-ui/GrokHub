@@ -10,6 +10,7 @@ import {
   setSelfImproveQuiet,
   type SelfImproveView,
 } from "./selfImproveApi";
+import { copyText } from "./features/clipboard/copyText";
 import { Toggle } from "./Toggle";
 import { ConfirmRow, StatusLine, useNote } from "./ui";
 import "./features/workboard/Workboard.css";
@@ -52,13 +53,12 @@ export function SelfImprove() {
   }
 
   function copyIssue(title: string) {
-    selfImproveIssue(title).then(
-      async ({ text, copied }) => {
-        await navigator.clipboard.writeText(text);
+    selfImproveIssue(title)
+      .then(async ({ text, copied }) => {
+        if (!(await copyText(text))) throw new Error("Can't copy here");
         ok(copied);
-      },
-      fail,
-    );
+      })
+      .catch(fail);
   }
 
   const most = Math.max(1, ...view.bars.map((b) => b.runs));

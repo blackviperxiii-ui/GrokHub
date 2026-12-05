@@ -26,6 +26,7 @@ import {
   type Mission,
 } from "./api";
 import { Lightbox } from "./FeedCard";
+import { copyText } from "./features/clipboard/copyText";
 import { FluidGrid, PageShell, SplitPane } from "./LayoutPrimitives";
 import { useModalFocus } from "./ui";
 import { GameCompanion, type CompanionTarget } from "./GameCompanion";
@@ -445,12 +446,7 @@ function ArtifactsGallery({
   }
 
   async function copyPath(path: string) {
-    try {
-      await navigator.clipboard.writeText(path);
-      setNote("Copied.");
-    } catch {
-      setNote("Couldn't copy.");
-    }
+    setNote((await copyText(path)) ? "Copied." : "Couldn't copy.");
   }
 
   return (

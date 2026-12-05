@@ -26,39 +26,13 @@ import {
   type MdBlock,
   type MdSpan,
 } from "./md";
+import { copyText } from "./features/clipboard/copyText";
 import { inShell } from "./transport";
 
 export const COPY_LABEL = "Copy";
 export const COPIED_LABEL = "Copied";
 export const COPY_FAILED_LABEL = "Can't copy";
 const COPY_FLASH_MS = 1500;
-
-/** Puts `text` on the clipboard. Falls back to a hidden textarea where the
- * async API is missing (a web app served over plain http). */
-async function copyText(text: string): Promise<boolean> {
-  try {
-    if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(text);
-      return true;
-    }
-  } catch {
-    // Try the fallback below.
-  }
-  const area = document.createElement("textarea");
-  area.value = text;
-  area.setAttribute("readonly", "");
-  area.style.position = "fixed";
-  area.style.opacity = "0";
-  document.body.appendChild(area);
-  area.select();
-  try {
-    return document.execCommand?.("copy") ?? false;
-  } catch {
-    return false;
-  } finally {
-    area.remove();
-  }
-}
 
 function Link({ text, url }: { text: string; url: string }) {
   // md_spans only builds http(s) links; check again before anything opens.
