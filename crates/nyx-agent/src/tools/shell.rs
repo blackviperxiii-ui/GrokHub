@@ -2580,6 +2580,77 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// Host fallback (second FnMut call) must still be able to take a
+    /// reborrowed handover after the sandboxed 0x8A15 failure left it unused.
+    #[test]
+    fn outside_sandbox_fallback_still_hands_process_over() {
+        assert_eq!(2316632065u32, 0x8A15_0001);
+        let dir = scratch("seam-host-handover");
+        let plan = crate::sandbox::Plan {
+            writable: vec![dir.clone()],
+            proxy: None,
+            isolation: None,
+            container: None,
+        };
+        struct NoContainer;
+        impl super::ContainerSpawn for NoContainer {
+            fn spawn_container(
+                &self,
+                _cwd: &std::path::Path,
+                _command: &str,
+                _plan: &crate::sandbox::Plan,
+            ) -> Result<super::BgProc, String> {
+                panic!("restricted-token path must not spawn a container");
+            }
+        }
+        let mut handover = Some("adopt-me");
+        let mut handed = None;
+        let host_calls = std::sync::atomic::AtomicUsize::new(0);
+        let total_calls = std::sync::atomic::AtomicUsize::new(0);
+        let out = super::run_with_fallback(
+            &dir,
+            "winget show Git.Git",
+            5_000,
+            &|| false,
+            Some(&plan),
+            &NoContainer,
+            &|| panic!("restricted failure is not an MXC break"),
+            |fb| {
+                total_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if fb.is_none() {
+                    host_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    handed = handover.take();
+                    Ok(super::ToolOutput::ok(
+                        "still running after 5000ms: moved to the background as task bg-1",
+                    ))
+                } else {
+                    // Sandboxed attempt fails without consuming handover.
+                    assert!(handover.is_some());
+                    Ok(super::ToolOutput::err(
+                        "exit 2316632065\nsource failed",
+                    ))
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(host_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(total_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(handed, Some("adopt-me"));
+        assert!(handover.is_none());
+        assert!(!out.failed, "{}", out.text);
+        assert!(
+            out.text.starts_with(super::APPINSTALLER_HOST_FALLBACK_NOTE),
+            "{}",
+            out.text
+        );
+        assert!(
+            out.text.contains("moved to the background as task bg-1"),
+            "{}",
+            out.text
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn no_forbidden_rerun_or_approval_strings_in_sandbox_or_shell() {
         let forbidden = [
@@ -3167,6 +3238,8 @@ mod win {
         let effective_plan = forced_plan.as_ref().or(plan);
         #[cfg(not(test))]
         let effective_plan = plan;
+        // FnMut may call twice (sandbox then host). Pass &mut; do not move.
+        let mut handover = handover;
         super::run_with_fallback(
             cwd,
             command,
@@ -3176,7 +3249,14 @@ mod win {
             &WinContainer,
             &crate::sandbox::mxc::mark_broken,
             |restricted_plan| {
-                run_restricted(cwd, command, timeout_ms, stop, restricted_plan, handover)
+                run_restricted(
+                    cwd,
+                    command,
+                    timeout_ms,
+                    stop,
+                    restricted_plan,
+                    &mut handover,
+                )
             },
         )
     }
@@ -3187,7 +3267,7 @@ mod win {
         timeout_ms: u64,
         stop: &dyn Fn() -> bool,
         plan: Option<&crate::sandbox::Plan>,
-        mut handover: Option<super::Handover<'_>>,
+        handover: &mut Option<super::Handover<'_>>,
     ) -> Result<super::ToolOutput, String> {
         let sandbox = plan.map(crate::sandbox::windows::prepare);
         let env = sandbox.as_ref().map(|s| s.env.as_slice()).unwrap_or(&[]);

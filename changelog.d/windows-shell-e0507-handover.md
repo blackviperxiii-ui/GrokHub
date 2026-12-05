@@ -1,0 +1,1 @@
+- Fix Windows shell compile: reborrow handover across sandbox→host FnMut fallback.
