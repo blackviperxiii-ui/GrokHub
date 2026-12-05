@@ -71,6 +71,18 @@ export function applyTheme(theme: Theme | undefined) {
   }
 }
 
+/** Host OS for CSS (Linux drops backdrop blur). Values match `std::env::consts::OS` names where they overlap. */
+export function applyHostOs(ua = typeof navigator !== "undefined" ? navigator.userAgent : "") {
+  const root = document.documentElement;
+  let os = "other";
+  if (/Android/i.test(ua)) os = "android";
+  else if (/iPhone|iPad|iPod/i.test(ua)) os = "ios";
+  else if (/Windows/i.test(ua)) os = "windows";
+  else if (/Mac OS|Macintosh/i.test(ua)) os = "macos";
+  else if (/Linux/i.test(ua)) os = "linux";
+  root.dataset.os = os;
+}
+
 /** Before the first paint: the theme from last time, until Settings loads. */
 export function applyCachedTheme() {
   let cached: string | null;

@@ -108,6 +108,40 @@
   --t-fast: 120ms;
   --t-stroke: 160ms;
   --t-base: 200ms;
+  /* Backdrop blur: off on Linux and under prefers-reduced-transparency. */
+  --blur-backdrop: blur(6px);
+  --blur-backdrop-sm: blur(4px);
+  --blur-backdrop-head: blur(8px);
+  --palette-scrim: rgb(0 0 0 / 0.35);
+  --lightbox-scrim: rgb(0 0 0 / 0.8);
+  --pulse-scrim: rgb(0 0 0 / 0.64);
+  --first-run-scrim: rgb(0 0 0 / 0.52);
+  --settings-head-bg: color-mix(in srgb, var(--bg) 76%, transparent);
+}
+
+/* Solid surfaces when blur is expensive (Linux) or the user asked for less glass. */
+:root[data-os="linux"] {
+  --blur-backdrop: none;
+  --blur-backdrop-sm: none;
+  --blur-backdrop-head: none;
+  --palette-scrim: rgb(0 0 0 / 0.72);
+  --lightbox-scrim: rgb(0 0 0 / 0.92);
+  --pulse-scrim: rgb(0 0 0 / 0.88);
+  --first-run-scrim: rgb(0 0 0 / 0.82);
+  --settings-head-bg: var(--bg);
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  :root {
+    --blur-backdrop: none;
+    --blur-backdrop-sm: none;
+    --blur-backdrop-head: none;
+    --palette-scrim: rgb(0 0 0 / 0.72);
+    --lightbox-scrim: rgb(0 0 0 / 0.92);
+    --pulse-scrim: rgb(0 0 0 / 0.88);
+    --first-run-scrim: rgb(0 0 0 / 0.82);
+    --settings-head-bg: var(--bg);
+  }
 }
 
 :root {
@@ -1466,9 +1500,9 @@ span.profile-avatar {
   position: fixed;
   inset: 0;
   overscroll-behavior: contain;
-  background: rgb(0 0 0 / 0.35);
-  -webkit-backdrop-filter: blur(6px);
-  backdrop-filter: blur(6px);
+  background: var(--palette-scrim);
+  -webkit-backdrop-filter: var(--blur-backdrop);
+  backdrop-filter: var(--blur-backdrop);
   display: flex;
   justify-content: center;
   align-items: flex-start;
@@ -2316,9 +2350,24 @@ span.profile-avatar {
 }
 
 /* Her pedestal glows with the chat's voice: brighter while she listens or
-   speaks, flickering while she thinks (steady under reduce motion). */
+   speaks, flickering while she thinks (steady under reduce motion). Thinking
+   breathes a ::before wash via opacity — never an infinite filter keyframe. */
 .nyx-desk-pedestal {
   transition: filter 0.3s ease;
+}
+
+.nyx-desk-pedestal::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: radial-gradient(
+    ellipse at center,
+    color-mix(in srgb, var(--amber) 35%, transparent),
+    transparent 70%
+  );
+  opacity: 0;
+  pointer-events: none;
 }
 
 .nyx-desk[data-look="listening"] .nyx-desk-pedestal {
@@ -2329,16 +2378,16 @@ span.profile-avatar {
   filter: brightness(1.2);
 }
 
-.nyx-desk[data-look="thinking"] .nyx-desk-pedestal {
+.nyx-desk[data-look="thinking"] .nyx-desk-pedestal::before {
   animation: nyx-desk-think 0.286s ease-in-out infinite alternate;
 }
 
 @keyframes nyx-desk-think {
   from {
-    filter: brightness(1);
+    opacity: 0.15;
   }
   to {
-    filter: brightness(1.18);
+    opacity: 0.45;
   }
 }
 
@@ -2346,15 +2395,15 @@ span.profile-avatar {
   animation: none;
 }
 
-:root[data-reduce-motion="true"] .nyx-desk[data-look="thinking"] .nyx-desk-pedestal {
+:root[data-reduce-motion="true"] .nyx-desk[data-look="thinking"] .nyx-desk-pedestal::before {
   animation: none;
-  filter: brightness(1.1);
+  opacity: 0.3;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .nyx-desk[data-look="thinking"] .nyx-desk-pedestal {
+  .nyx-desk[data-look="thinking"] .nyx-desk-pedestal::before {
     animation: none;
-    filter: brightness(1.1);
+    opacity: 0.3;
   }
 }
 
@@ -2796,10 +2845,9 @@ button.md-copy {
 }
 
 /* Composer glow (Settings → Behavior): soft red light behind the box while a
-   reply comes in. The light is a layer under the textarea. Its opacity fades it
-   in and out; the breath multiplies in through filter: opacity(), a separate
-   property, so the two never fight and the box never repaints. Less motion
-   keeps it steady. */
+   reply comes in. The light is a ::before under the textarea with a static
+   box-shadow; opacity fades it in and, when motion is on, breathes 0.75↔0.45
+   (compositor-only). Less motion keeps it steady at 0.75. */
 .composer-ghost-wrap::before {
   content: "";
   position: absolute;
@@ -5646,9 +5694,9 @@ a.feed-title:focus-visible {
   justify-content: center;
   gap: 12px;
   padding: 16px;
-  background: rgb(0 0 0 / 80%);
-  -webkit-backdrop-filter: blur(6px);
-  backdrop-filter: blur(6px);
+  background: var(--lightbox-scrim);
+  -webkit-backdrop-filter: var(--blur-backdrop);
+  backdrop-filter: var(--blur-backdrop);
   animation: rise-in var(--t-fast) var(--ease-out) backwards;
 }
 
@@ -5927,6 +5975,7 @@ a.feed-title:focus-visible {
   border-radius: 50%;
   background: var(--muted);
   flex: none;
+  position: relative;
 }
 
 .activity-dot.waiting,
@@ -5936,6 +5985,17 @@ a.feed-title:focus-visible {
 
 .activity-dot.running {
   background: var(--amber);
+}
+
+/* Static amber ring; opacity (and scale) breathe — never animated box-shadow. */
+.activity-dot.running::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  box-shadow: 0 0 0 4px color-mix(in srgb, var(--amber) 55%, transparent);
+  opacity: 0;
+  pointer-events: none;
 }
 
 .activity-list {
@@ -6226,10 +6286,12 @@ a.feed-title:focus-visible {
    Only when nobody asked for less motion, from the OS or from Settings. */
 @keyframes dot-pulse {
   from {
-    box-shadow: 0 0 0 0 color-mix(in srgb, var(--amber) 60%, transparent);
+    opacity: 0.7;
+    transform: scale(1);
   }
   to {
-    box-shadow: 0 0 0 6px transparent;
+    opacity: 0;
+    transform: scale(2.4);
   }
 }
 
@@ -6259,7 +6321,7 @@ a.feed-title:focus-visible {
 }
 
 @media (prefers-reduced-motion: no-preference) {
-  :root:not([data-reduce-motion="true"]) .activity-dot.running {
+  :root:not([data-reduce-motion="true"]) .activity-dot.running::after {
     animation: dot-pulse 1.6s var(--ease-out) infinite;
   }
 
@@ -6288,14 +6350,14 @@ a.feed-title:focus-visible {
   }
 }
 
-/* Starts at full strength, so the fade-in under it shows no step. */
+/* Breath on opacity (0.75↔0.45); shadow stays static. */
 @keyframes composer-glow {
   from {
-    filter: opacity(1);
+    opacity: 0.75;
   }
 
   to {
-    filter: opacity(0.6);
+    opacity: 0.45;
   }
 }
 
@@ -10500,7 +10562,17 @@ fieldset.channel label {
 
 .usage-ring--hot .usage-ring-fill {
   stroke: var(--red-hover);
-  filter: drop-shadow(0 0 6px color-mix(in srgb, var(--red) 55%, transparent));
+}
+
+/* Static glow ring; opacity breathes — never animated filter. */
+.usage-ring--hot::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  box-shadow: 0 0 8px 1px color-mix(in srgb, var(--red) 55%, transparent);
+  opacity: 0.35;
+  pointer-events: none;
 }
 
 .usage-ring-pct {
@@ -10524,6 +10596,7 @@ fieldset.channel label {
 }
 
 .glow-bar-fill {
+  position: relative;
   display: block;
   height: 100%;
   max-width: 100%;
@@ -10535,6 +10608,17 @@ fieldset.channel label {
 
 .glow-bar--hot .glow-bar-fill {
   background: var(--red);
+}
+
+/* Static red glow; opacity breathes — never animated box-shadow. */
+.glow-bar--hot .glow-bar-fill::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  box-shadow: 0 0 10px 1px color-mix(in srgb, var(--red) 55%, transparent);
+  opacity: 0;
+  pointer-events: none;
 }
 
 .usage-meter {
@@ -10701,11 +10785,11 @@ fieldset.channel label {
 }
 
 @media (prefers-reduced-motion: no-preference) {
-  :root:not([data-reduce-motion="true"]) .glow-bar--hot .glow-bar-fill {
+  :root:not([data-reduce-motion="true"]) .glow-bar--hot .glow-bar-fill::after {
     animation: glow-bar-pulse 1.6s ease-in-out infinite;
   }
 
-  :root:not([data-reduce-motion="true"]) .usage-ring--hot .usage-ring-fill {
+  :root:not([data-reduce-motion="true"]) .usage-ring--hot::before {
     animation: usage-ring-pulse 1.6s ease-in-out infinite;
   }
 }
@@ -10713,20 +10797,20 @@ fieldset.channel label {
 @keyframes glow-bar-pulse {
   0%,
   100% {
-    box-shadow: 0 0 0 0 color-mix(in srgb, var(--red) 0%, transparent);
+    opacity: 0;
   }
   50% {
-    box-shadow: 0 0 10px 1px color-mix(in srgb, var(--red) 55%, transparent);
+    opacity: 1;
   }
 }
 
 @keyframes usage-ring-pulse {
   0%,
   100% {
-    filter: drop-shadow(0 0 2px color-mix(in srgb, var(--red) 25%, transparent));
+    opacity: 0.25;
   }
   50% {
-    filter: drop-shadow(0 0 8px color-mix(in srgb, var(--red) 65%, transparent));
+    opacity: 0.7;
   }
 }
 
@@ -10736,8 +10820,8 @@ fieldset.channel label {
     transition: none;
   }
 
-  .glow-bar--hot .glow-bar-fill,
-  .usage-ring--hot .usage-ring-fill {
+  .glow-bar--hot .glow-bar-fill::after,
+  .usage-ring--hot::before {
     animation: none;
   }
 }
@@ -10747,8 +10831,8 @@ fieldset.channel label {
   transition: none;
 }
 
-:root[data-reduce-motion="true"] .glow-bar--hot .glow-bar-fill,
-:root[data-reduce-motion="true"] .usage-ring--hot .usage-ring-fill {
+:root[data-reduce-motion="true"] .glow-bar--hot .glow-bar-fill::after,
+:root[data-reduce-motion="true"] .usage-ring--hot::before {
   animation: none;
 }
 
