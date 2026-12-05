@@ -291,6 +291,15 @@ fn item_of(t: u32, r: &mut impl Read) -> Result<u64, String> {
     Ok(int_of(t, r)?.unwrap_or(0))
 }
 
+/// A `[PAD<n>]` filler the GGUF converter adds to round a vocabulary up to
+/// the embedding size. Sizes of one family differ only in these, so the
+/// tokenizer hash leaves them out (llama.cpp drafts across such a gap).
+fn is_pad_token(s: &str) -> bool {
+    s.strip_prefix("[PAD")
+        .and_then(|rest| rest.strip_suffix(']'))
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// `tokens` hashes each item of a string array instead of skipping it;
 /// `keep` returns every item of a number array; `keep_texts` returns every
 /// item of a string array.
@@ -314,6 +323,9 @@ fn value(
                     Some(h) => {
                         for _ in 0..len {
                             let s = string(r)?;
+                            if is_pad_token(&s) {
+                                continue;
+                            }
                             h.update((s.len() as u64).to_le_bytes());
                             h.update(s.as_bytes());
                         }
@@ -906,6 +918,24 @@ mod tests {
         assert_ne!(
             big.tokenizer,
             with("gemma4", &["<pad>", "<eos>", "helloworld"]).tokenizer
+        );
+        // A family's sizes pad their vocabularies to different lengths with
+        // [PAD<n>] fillers (Qwen2.5-Coder 7B to 152064, 0.5B to 151936): the
+        // same vocabulary. A real token that only looks like one still counts.
+        let seven_b = with(
+            "gemma4",
+            &["<pad>", "<eos>", "hello", "world", "[PAD4]", "[PAD5]"],
+        );
+        let half_b = with("gemma4", &["<pad>", "<eos>", "hello", "world", "[PAD4]"]);
+        assert_eq!(seven_b.tokenizer, big.tokenizer);
+        assert_eq!(half_b.tokenizer, big.tokenizer);
+        assert_ne!(
+            with("gemma4", &["<pad>", "<eos>", "hello", "world", "[PAD]"]).tokenizer,
+            big.tokenizer
+        );
+        assert_ne!(
+            with("gemma4", &["<pad>", "<eos>", "hello", "world", "[PAD4x]"]).tokenizer,
+            big.tokenizer
         );
         let none = Header::new().text("general.architecture", "llama");
         assert_eq!(

@@ -1,11 +1,12 @@
 //! Speculative decoding: which draft model goes with which model, and when
-//! one is used. The pairs come from the catalog's `drafter` column (each
-//! Gemma 4 model drafts with its own MTP heads file; a few optional models
-//! draft with a small model of their family); a model whose GGUF carries
+//! one is used. The pairs come from the catalog's `drafter` column, checked
+//! by [`compatible`] (same `vocab`; MTP heads only for their own model; a
+//! separate model only when smaller), and a chat row without one gets
+//! [`best_drafter`] when the catalog loads. A model whose GGUF carries
 //! multi-token-prediction heads drafts with them instead. Any pair, catalog
 //! or community file, must hash to the same tokenizer. The engine's own
-//! `--help` says which flags it has. A paired model always loads with its
-//! drafter: when both don't fit, a smaller model runs instead. The pair
+//! `--help` says which flags it has. A paired model loads with its drafter
+//! when both fit; when they don't, the model runs alone. The pair
 //! stays off only when the speed test or live replies found it didn't help
 //! (at least 40% of its guesses kept and 10% faster); that verdict is kept
 //! per device. Every shell downloads drafters into one folder,
@@ -129,6 +130,129 @@ pub fn pairs() -> Vec<Pair> {
 /// The catalog drafter for the model in `file`.
 pub fn pair_for_file(file: &str) -> Option<Pair> {
     pairs().into_iter().find(|p| p.target.file == file)
+}
+
+/// Why a drafter can't draft for a model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mismatch {
+    /// The row isn't a drafter.
+    NotADrafter,
+    /// One of the two rows has no `vocab`.
+    UnknownVocab,
+    /// Their tokenizer families differ.
+    OtherVocab,
+    /// A separate draft model as big as the model (or the same file) gains
+    /// nothing.
+    NotSmaller,
+    /// MTP or DFlash heads were trained for another model.
+    OtherModelsHeads,
+}
+
+impl Mismatch {
+    pub fn reason(self) -> &'static str {
+        match self {
+            Mismatch::NotADrafter => "it isn't a draft model",
+            Mismatch::UnknownVocab => "its vocabulary isn't recorded",
+            Mismatch::OtherVocab => "it uses another vocabulary",
+            Mismatch::NotSmaller => "it isn't smaller than the model",
+            Mismatch::OtherModelsHeads => "its heads were trained for another model",
+        }
+    }
+}
+
+/// Whether `drafter` can draft for `target`: the same tokenizer family, and
+/// either heads trained for that model (its id starts with theirs) or a
+/// separate model smaller than it.
+pub fn compatible(target: &LocalModel, drafter: &LocalModel) -> Result<(), Mismatch> {
+    if drafter.kind != local_setup::ModelKind::Drafter {
+        return Err(Mismatch::NotADrafter);
+    }
+    let (Some(want), Some(have)) = (target.vocab, drafter.vocab) else {
+        return Err(Mismatch::UnknownVocab);
+    };
+    if want != have {
+        return Err(Mismatch::OtherVocab);
+    }
+    match DraftKind::of(drafter) {
+        DraftKind::Simple if drafter.file == target.file || drafter.run_mb >= target.run_mb => {
+            Err(Mismatch::NotSmaller)
+        }
+        DraftKind::Simple => Ok(()),
+        DraftKind::Mtp | DraftKind::Dflash => match heads_stem(drafter) {
+            Some(stem) if target.id.starts_with(stem) => Ok(()),
+            _ => Err(Mismatch::OtherModelsHeads),
+        },
+    }
+}
+
+/// The model id a heads file was trained for: its id without the last part
+/// (`qwen4-35b-a3b-mtp` -> `qwen4-35b-a3b`).
+fn heads_stem(drafter: &LocalModel) -> Option<&'static str> {
+    drafter.id.rsplit_once('-').map(|(stem, _)| stem)
+}
+
+/// Why a model drafts with nothing in `catalog`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoDraft {
+    /// The model's row has no `vocab`.
+    UnknownVocab,
+    /// No drafter row shares its vocabulary.
+    NoneShareItsVocab,
+    /// Drafters share its vocabulary, but none is smaller than it.
+    NoneSmaller,
+}
+
+impl NoDraft {
+    pub fn reason(self) -> &'static str {
+        match self {
+            NoDraft::UnknownVocab => "its vocabulary isn't recorded",
+            NoDraft::NoneShareItsVocab => "no draft model shares its vocabulary",
+            NoDraft::NoneSmaller => "no draft model with its vocabulary is smaller than it",
+        }
+    }
+}
+
+/// The best catalog drafter for `target`: heads trained for it (the longest
+/// matching id), else the smallest compatible separate model.
+pub fn best_drafter<'a>(
+    target: &LocalModel,
+    catalog: &'a [LocalModel],
+) -> Result<&'a LocalModel, NoDraft> {
+    let Some(vocab) = target.vocab else {
+        return Err(NoDraft::UnknownVocab);
+    };
+    let drafters = || {
+        catalog
+            .iter()
+            .filter(|d| d.kind == local_setup::ModelKind::Drafter && d.vocab == Some(vocab))
+    };
+    if drafters().next().is_none() {
+        return Err(NoDraft::NoneShareItsVocab);
+    }
+    let fits = || drafters().filter(|d| compatible(target, d).is_ok());
+    fits()
+        .filter(|d| DraftKind::of(d) != DraftKind::Simple)
+        .max_by_key(|d| heads_stem(d).map_or(0, str::len))
+        .or_else(|| fits().min_by_key(|d| d.run_mb))
+        .ok_or(NoDraft::NoneSmaller)
+}
+
+/// Gives every chat row the catalog writes no `drafter` for the best
+/// compatible one, so a model added with only its `vocab` drafts too.
+pub fn auto_pair(models: &mut [LocalModel]) {
+    let picks: Vec<Option<&'static str>> = models
+        .iter()
+        .map(|m| match m.drafter {
+            Some(_) => None,
+            None if m.is_chat() => best_drafter(m, models).ok().map(|d| d.id),
+            None => None,
+        })
+        .collect();
+    for (m, pick) in models.iter_mut().zip(picks) {
+        if pick.is_some() {
+            m.drafter = pick;
+        }
+    }
 }
 
 /// The catalog drafter of `m`, if it has one.
