@@ -370,6 +370,42 @@ describe("Workboard", () => {
     expect(target).not.toHaveAttribute("data-drop-above");
   });
 
+  it("opts the dragged Workboard card out of content-visibility: auto while dragging", async () => {
+    const style = document.createElement("style");
+    style.textContent = `
+      .workboard.page-shell .card.board-card {
+        content-visibility: auto;
+        contain-intrinsic-size: auto 4.5rem;
+      }
+      .workboard.page-shell .card.board-card[data-dragging="yes"] {
+        content-visibility: visible;
+      }
+    `;
+    document.head.appendChild(style);
+    try {
+      api.getWorkboard.mockResolvedValue(TODO);
+      layoutBoard();
+      render(<Workboard onWork={() => {}} />);
+      // Query by class: content-visibility:auto can drop skipped rows from the a11y tree in jsdom.
+      await waitFor(() => expect(document.querySelector(".card.board-card")).toBeTruthy());
+      const item = document.querySelector(".card.board-card") as HTMLElement;
+      expect(getComputedStyle(item).contentVisibility).toBe("auto");
+
+      const from = centerOf(item);
+      fireEvent.mouseDown(item, { button: 0, ...from });
+      fireEvent.mouseMove(document, { clientX: from.clientX + 10, clientY: from.clientY + 10 });
+      await screen.findByRole("region", { name: "Follow up" });
+      await waitFor(() => expect(item).toHaveAttribute("data-dragging", "yes"));
+      expect(getComputedStyle(item).contentVisibility).toBe("visible");
+      expect(getComputedStyle(item).contentVisibility).not.toBe("auto");
+
+      fireEvent.mouseUp(document, from);
+      await settleClick();
+    } finally {
+      style.remove();
+    }
+  });
+
   it("a drop on the card's own lane does nothing", async () => {
     api.getWorkboard.mockResolvedValue(TODO);
     layoutBoard();

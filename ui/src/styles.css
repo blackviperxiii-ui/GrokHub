@@ -12939,3 +12939,25 @@ fieldset.channel label {
   }
 }
 
+/* Order 0.155: long-list rows skip off-screen paint. Unsupported webviews
+   ignore content-visibility / contain-intrinsic-size and keep full layout. */
+.memory.page-shell .card.memory-card,
+.marketplace.page-shell .rows > .card,
+.skills .card.skill,
+.interests .rows > .card,
+.workboard.page-shell .card.board-card {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 4.5rem;
+}
+
+.library-grid .library-tile,
+.imagine-gallery > .imagine-tile {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 12rem;
+}
+
+/* dnd-kit drag preview / hit targets need a live box, not skipped paint. */
+.workboard.page-shell .card.board-card[data-dragging="yes"] {
+  content-visibility: visible;
+}
+
