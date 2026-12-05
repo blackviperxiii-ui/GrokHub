@@ -459,6 +459,7 @@ pub(super) fn stream_and_decode_step(
     }
     // xAI's sealed reasoning goes first, as it came: the next request sends it
     // back so the model keeps its working and the prompt cache keeps matching.
+    state.step_start = history.len();
     history.extend(turn.reasoning_items.iter().cloned());
     if !turn.text.is_empty() {
         // Strip Hermes `<think>` (and THINKING:) so stored assistant text

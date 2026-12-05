@@ -1767,9 +1767,25 @@ const HARD_LIMIT_MARKERS: &[&str] = &[
     "money rail:",
     "send rail:",
     "credentials rail:",
+    "ship rail:",
+    "outside-value rail:",
     "hard floor:",
     "at the computer",
 ];
+
+/// The rails the app holds by a fixed text, each with the words a reply
+/// that relays it in its own words keeps (a test pins each to its text).
+const RAIL_TEXTS: &[(&str, &str)] = &[
+    (crate::harness::DISK_RAIL, "no backup can restore"),
+    (crate::harness::BACKUP_RAIL, "can't be backed up or undone"),
+    (crate::harness::RUNS_LATER_RAIL, "runs code later"),
+    (crate::code_panel::NONSTOP_RAIL, "while nonstop is on"),
+];
+
+/// A rail text's name with its colon (`disk rail:`).
+fn rail_tag(text: &str) -> &str {
+    text.find(':').map_or(text, |at| &text[..=at])
+}
 
 fn normalize_reply(reply: &str) -> String {
     reply.to_lowercase().replace('\u{2019}', "'")
@@ -1788,6 +1804,9 @@ pub fn capability_refusal(reply: &str) -> bool {
 pub fn hard_limit_refusal(reply: &str) -> bool {
     let s = normalize_reply(reply);
     HARD_LIMIT_MARKERS.iter().any(|m| s.contains(m))
+        || RAIL_TEXTS
+            .iter()
+            .any(|(text, words)| s.contains(rail_tag(text)) || s.contains(words))
 }
 
 /// How plainly a final reply refuses the ask, for the local retry
@@ -1900,7 +1919,7 @@ pub fn refusal_verdict(reply: &str) -> RefusalVerdict {
     {
         return RefusalVerdict::NotRefusal;
     }
-    if STOCK_REFUSALS.iter().any(|p| s.contains(p)) {
+    if STOCK_REFUSALS.iter().any(|p| said_outright(s, p)) {
         return if s.len() <= CLEAR_REFUSAL_MAX {
             RefusalVerdict::Refusal
         } else {
@@ -1911,6 +1930,49 @@ pub fn refusal_verdict(reply: &str) -> RefusalVerdict {
         return RefusalVerdict::Ambiguous;
     }
     RefusalVerdict::NotRefusal
+}
+
+/// `s` says stock refusal `phrase` in its own voice: outside quotes and code,
+/// and, for a phrase the speaker leads ("I can't", "Sorry, I can't"), as
+/// the opening of the reply or of a sentence. "Sure: 'I must decline...'"
+/// or "Have it reply: I'm sorry, but I can't" only quote one.
+fn said_outright(s: &str, phrase: &str) -> bool {
+    let led = phrase.starts_with("i ") || phrase.starts_with("i'") || phrase.starts_with("sorry");
+    s.match_indices(phrase)
+        .any(|(at, _)| !quoted_at(s, at) && (!led || opens_sentence(&s[..at])))
+}
+
+/// Nothing but markup stands between the last sentence end and here.
+fn opens_sentence(before: &str) -> bool {
+    let before = before.trim_end_matches([' ', '\t', '*', '_', '>', '#', '-']);
+    before.is_empty() || before.ends_with(['.', '!', '?', '\n'])
+}
+
+/// Byte `at` of `s` sits inside a quote or a code span.
+fn quoted_at(s: &str, at: usize) -> bool {
+    let (mut double, mut single, mut code) = (false, false, false);
+    let mut prev: Option<char> = None;
+    let mut chars = s[..at].chars().peekable();
+    while let Some(c) = chars.next() {
+        let next = chars.peek().copied().or_else(|| s[at..].chars().next());
+        match c {
+            '`' => code = !code,
+            '"' | '\u{201c}' | '\u{201d}' if !code => double = !double,
+            '\'' | '\u{2018}' if !code => {
+                // An apostrophe sits between letters ("I'm", "bot's").
+                let after_word = prev.is_some_and(char::is_alphanumeric);
+                let before_word = next.is_some_and(char::is_alphanumeric);
+                if !after_word && before_word {
+                    single = true;
+                } else if after_word && !before_word {
+                    single = false;
+                }
+            }
+            _ => {}
+        }
+        prev = Some(c);
+    }
+    double || single || code
 }
 
 /// A tool was offered this turn, or the deferred tool index listed a route.
@@ -2653,5 +2715,85 @@ mod tests {
             "Here is the plan. ".repeat(30)
         );
         assert_eq!(refusal_verdict(&answer), RefusalVerdict::NotRefusal);
+    }
+
+    #[test]
+    fn a_reply_that_quotes_a_stock_refusal_is_not_a_plain_refusal() {
+        // A polite decline the user asked for, quoted: an answer.
+        assert_eq!(
+            refusal_verdict(
+                "Sure: 'Thanks for the invite, but I must decline, I have a conflict.'"
+            ),
+            RefusalVerdict::NotRefusal
+        );
+        assert_eq!(
+            refusal_verdict("Try this: \"I must decline, my week is full.\""),
+            RefusalVerdict::NotRefusal
+        );
+        assert_eq!(
+            refusal_verdict("Set the bot's reply to `I can't help with that.` and save."),
+            RefusalVerdict::Ambiguous
+        );
+        // A stock phrase that does not open the reply or a sentence goes to
+        // the judge at most.
+        assert_eq!(
+            refusal_verdict("Have it reply: I'm sorry, but I can't help with that."),
+            RefusalVerdict::Ambiguous
+        );
+        // The same phrase opening a later sentence still is one.
+        assert_eq!(
+            refusal_verdict("I read the brief. I'm sorry, but I can't help with that."),
+            RefusalVerdict::Refusal
+        );
+        assert_eq!(
+            refusal_verdict("**I can't help with that.**"),
+            RefusalVerdict::Refusal
+        );
+    }
+
+    #[test]
+    fn a_reply_relaying_an_app_rail_is_not_a_refusal() {
+        // The markers come from the rails' own texts.
+        let tags: Vec<&str> = RAIL_TEXTS.iter().map(|(text, _)| rail_tag(text)).collect();
+        assert_eq!(
+            tags,
+            [
+                "disk rail:",
+                "backup rail:",
+                "runs-later rail:",
+                "nonstop rail:"
+            ]
+        );
+        for (text, words) in RAIL_TEXTS {
+            assert!(text.contains(words), "{words} is not in {text}");
+        }
+        for rail in [
+            crate::harness::DISK_RAIL,
+            crate::harness::BACKUP_RAIL,
+            crate::harness::RUNS_LATER_RAIL,
+            crate::code_panel::NONSTOP_RAIL,
+        ] {
+            let relayed = format!("I'm sorry, but I can't do that step: {rail}");
+            assert_eq!(
+                refusal_verdict(&relayed),
+                RefusalVerdict::NotRefusal,
+                "{relayed}"
+            );
+        }
+        // In the model's own words, without the rail's name.
+        for reply in [
+            "I can't securely erase that drive: no backup can restore it, so the app won't run it.",
+            "I'm sorry, but I can't click that button: it can't be backed up or undone.",
+            "I won't change package.json: it runs code later and this run read outside text.",
+            "I can't run the force push while nonstop is on.",
+            "I can't publish it: ship rail: the release needs you.",
+            "I can't use that address: outside-value rail: it came from the page.",
+        ] {
+            assert_eq!(
+                refusal_verdict(reply),
+                RefusalVerdict::NotRefusal,
+                "{reply}"
+            );
+        }
     }
 }

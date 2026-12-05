@@ -2251,6 +2251,7 @@ pub(crate) fn fold_events(
                 *usage = next;
                 if incomplete
                     && incomplete_reason.as_deref() == Some(crate::route::providers::CONTENT_FILTER)
+                    && crate::route::refusal_retry::content_filter_retries()
                 {
                     return Err(crate::route::providers::content_filter_refusal());
                 }
@@ -2921,6 +2922,7 @@ mod tests {
 
     #[test]
     fn an_xai_content_filter_stop_is_a_refusal_and_the_output_limit_is_not() {
+        let _retry = crate::route::refusal_retry::FilterRetries::set(true);
         let mut parser = crate::sse::SseParser::new();
         let events = parser.push(concat!(
             "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Sure\"}\n\n",
@@ -2956,6 +2958,28 @@ mod tests {
         );
         assert_eq!(folded, Ok(()));
         assert!(out.truncated);
+    }
+
+    #[test]
+    fn with_no_local_retry_ready_an_xai_content_filter_stop_is_a_truncation() {
+        let _retry = crate::route::refusal_retry::FilterRetries::set(false);
+        let mut out = TurnOutput::default();
+        let folded = fold_events(
+            vec![
+                SseEvent::TextDelta("Sure".into()),
+                SseEvent::Completed {
+                    usage: Usage::default(),
+                    incomplete: true,
+                    incomplete_reason: Some("content_filter".into()),
+                },
+            ],
+            &mut |_| {},
+            &mut out,
+        );
+        assert_eq!(folded, Ok(()));
+        assert_eq!(out.text, "Sure");
+        assert!(out.truncated);
+        assert_eq!(out.truncate_reason.as_deref(), Some("content_filter"));
     }
 
     /// 2.10.87: native path. A saved `minimal` goes out as `low`; `off` sends none.

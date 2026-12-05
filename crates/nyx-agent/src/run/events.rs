@@ -46,18 +46,19 @@ pub(super) fn drop_failed_draft(
 
 /// Withdraw a refused reply before it runs again on this computer's model:
 /// the host cuts the bubble back, and the model's history loses the refusal
-/// entirely, so the retry sees the same request the refusing model saw.
+/// entirely (its sealed reasoning too, back to `step_start`, the history's
+/// length before the step), so the retry sees the same request the refusing
+/// model saw.
 pub(super) fn drop_refused_draft(
     history: &mut Vec<InputItem>,
+    step_start: usize,
     on_event: &mut dyn FnMut(LoopEvent),
     attempt_text: &str,
 ) {
     if !attempt_text.trim().is_empty() {
         on_event(LoopEvent::DraftDropped);
     }
-    if matches!(history.last(), Some(InputItem::Message { role, .. }) if role == "assistant") {
-        history.pop();
-    }
+    history.truncate(step_start);
 }
 
 pub(super) fn emit_usage(

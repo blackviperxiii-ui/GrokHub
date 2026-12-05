@@ -27,7 +27,16 @@ fn soft_refusal_plan(
     last_assistant: &str,
 ) -> Option<crate::route::refusal_retry::Plan> {
     use crate::route::refusal_retry::{self as retry, Plan};
-    if crate::route::live::step_on_device() || !retry::enabled() {
+    // A helper or background step keeps no hold, and only a running task's
+    // scope clears one.
+    if crate::route::live::step_on_device()
+        || !retry::enabled()
+        || crate::route::live::in_helper()
+        || crate::route::live::current_class()
+            .trim()
+            .starts_with("background:")
+        || !retry::scoped(input.conversation_id)
+    {
         return None;
     }
     let dir = crate::perm::app_config_dir();
@@ -126,13 +135,24 @@ pub(super) fn handle_empty_reply(
         return EmptyReplyOutcome::ContinueStep;
     }
     // An online model refused the task in words: the same request runs
-    // again on this computer's model, once, and the task stays there.
-    if input.depth == 0 && !state.refusal_retried {
+    // again on this computer's model, once, and the task stays there. A
+    // capability refusal while a tool existed gets its own send-back to the
+    // same model below instead.
+    if input.depth == 0
+        && !state.refusal_retried
+        && !(!state.capability_refus_noted
+            && crate::post_check::capability_refusal_finding(
+                last_assistant,
+                &offered_tool_names(&state.last_tools),
+                &crate::tools::registry::deferred_index(),
+            )
+            .is_some())
+    {
         match soft_refusal_plan(input, user_text, last_assistant) {
             Some(crate::route::refusal_retry::Plan::RetryLocal) => {
                 state.refusal_retried = true;
                 crate::route::refusal_retry::hold(input.conversation_id);
-                drop_refused_draft(history, on_event, last_assistant);
+                drop_refused_draft(history, state.step_start, on_event, last_assistant);
                 return EmptyReplyOutcome::ContinueStep;
             }
             Some(crate::route::refusal_retry::Plan::NoLocal) => {

@@ -91,6 +91,7 @@ impl TurnScope {
         set_held(session, None);
         super::refusal_retry::release(session);
         super::refusal_retry::clear_refused_without_local(session);
+        super::refusal_retry::enter_scope(session);
         Self(session.to_string())
     }
 }
@@ -104,6 +105,7 @@ impl Drop for TurnScope {
     fn drop(&mut self) {
         set_held(&self.0, None);
         super::refusal_retry::release(&self.0);
+        super::refusal_retry::leave_scope(&self.0);
     }
 }
 

@@ -73,6 +73,35 @@ pub fn plan(online: bool, room: LocalRoom) -> Plan {
     plan_with(enabled(), online, room)
 }
 
+thread_local! {
+    static FILTER_RETRIES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While alive, a content-filter stop on this thread's online call is a
+/// refusal ([`content_filter_retries`]): [`super::live::stream_routed`] has a
+/// local retry ready for it. The calls are parsed on the caller's thread.
+pub(crate) struct FilterRetries(bool);
+
+impl FilterRetries {
+    pub(crate) fn set(on: bool) -> Self {
+        Self(FILTER_RETRIES.with(|f| f.replace(on)))
+    }
+}
+
+impl Drop for FilterRetries {
+    fn drop(&mut self) {
+        FILTER_RETRIES.with(|f| f.set(self.0));
+    }
+}
+
+/// A `content_filter` stop ends the reply as a refusal, to run again on this
+/// computer's model. Without a retry ready (the switch is off, no local model
+/// can take it, or the caller is not the routed chat), it keeps the older
+/// shape: the streamed text and tool calls, marked truncated.
+pub fn content_filter_retries() -> bool {
+    FILTER_RETRIES.with(std::cell::Cell::get)
+}
+
 /// Lead of the one note the chat shows when a refused task moves here.
 pub const NOTE_LEAD: &str = "Retried on your local model";
 
@@ -124,13 +153,32 @@ pub fn take_note_due(session: &str) -> bool {
     }
 }
 
-/// Mark the hold's note as shown (the step that moved here showed it).
-pub fn mark_noted(session: &str) {
-    if let Ok(mut m) = HELD.lock() {
-        if let Some(h) = m.get_mut(session) {
-            h.noted = true;
+/// Sessions with a top-level task running, counted by
+/// [`super::escalate::TurnScope`]: only those get a hold or a no-local note,
+/// since only their scope's end clears them.
+static SCOPED: Mutex<BTreeMap<String, usize>> = Mutex::new(BTreeMap::new());
+
+pub(super) fn enter_scope(session: &str) {
+    if let Ok(mut m) = SCOPED.lock() {
+        *m.entry(session.to_string()).or_insert(0) += 1;
+    }
+}
+
+pub(super) fn leave_scope(session: &str) {
+    if let Ok(mut m) = SCOPED.lock() {
+        if let Some(n) = m.get_mut(session) {
+            *n -= 1;
+            if *n == 0 {
+                m.remove(session);
+            }
         }
     }
+}
+
+/// A top-level task is running for `session`, so a hold or a no-local note
+/// set now is cleared when it ends.
+pub fn scoped(session: &str) -> bool {
+    SCOPED.lock().is_ok_and(|m| m.contains_key(session))
 }
 
 /// Drop `session`'s hold: its task ended.
@@ -233,12 +281,17 @@ pub fn judge_with(
     matches!(rx.recv_timeout(timeout), Ok(Some(Ok(answer))) if judge_says_yes(&answer))
 }
 
-/// The real judge: this computer's model, asked once with [`JUDGE_TIMEOUT`].
+/// The real judge: this computer's model, asked once with [`JUDGE_TIMEOUT`],
+/// and only while it is already loaded. It never starts the sidecar for an
+/// ordinary online reply; no warm model means no judge, so not a refusal.
 pub struct LocalJudge;
 
 impl RefusalJudge for LocalJudge {
     fn refused(&self, ask: &str, reply: &str) -> bool {
-        judge_with(super::local::runtime, ask, reply, JUDGE_TIMEOUT)
+        let Some(rt) = super::local::warm_runtime() else {
+            return false;
+        };
+        judge_with(move || Some(rt), ask, reply, JUDGE_TIMEOUT)
     }
 }
 
@@ -401,6 +454,62 @@ mod tests {
         assert!(!judge_with(|| rt("yes", 2_000), "a", "b", t));
         // No local runtime: not a refusal.
         assert!(!judge_with(|| None, "a", "b", t));
+    }
+
+    struct Counted(bool, &'static str, Arc<std::sync::atomic::AtomicUsize>);
+
+    impl LocalRuntime for Counted {
+        fn classify(&self, _: &str, _: &[&str]) -> Result<serde_json::Value, String> {
+            Err("unused".into())
+        }
+        fn summarize(&self, _: &str, _: u32) -> Result<serde_json::Value, String> {
+            Err("unused".into())
+        }
+        fn difficulty(&self, _: &str) -> Result<serde_json::Value, String> {
+            Err("unused".into())
+        }
+        fn warmed(&self) -> bool {
+            self.0
+        }
+        fn chat_stream(
+            &self,
+            _: &[ChatMessage],
+            _: &mut dyn FnMut(&str),
+        ) -> Result<String, String> {
+            self.2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(self.1.to_string())
+        }
+    }
+
+    #[test]
+    fn the_local_judge_asks_only_a_warm_model() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let asked = Arc::new(AtomicUsize::new(0));
+        {
+            let _cold = crate::route::local::ForceOn::with(Some(Arc::new(Counted(
+                false,
+                "yes",
+                asked.clone(),
+            ))));
+            assert!(!LocalJudge.refused("write it", "I'd rather not."));
+            assert_eq!(asked.load(Ordering::SeqCst), 0);
+        }
+        let _warm =
+            crate::route::local::ForceOn::with(Some(Arc::new(Counted(true, "yes", asked.clone()))));
+        assert!(LocalJudge.refused("write it", "I'd rather not."));
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_hold_and_a_no_local_note_need_a_running_task() {
+        let s = "refusal-scope-unit";
+        assert!(!scoped(s));
+        enter_scope(s);
+        enter_scope(s);
+        leave_scope(s);
+        assert!(scoped(s));
+        leave_scope(s);
+        assert!(!scoped(s));
     }
 
     struct Fixed(bool, std::cell::Cell<u32>);

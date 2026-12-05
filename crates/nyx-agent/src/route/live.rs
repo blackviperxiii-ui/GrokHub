@@ -2196,9 +2196,6 @@ fn app_written(text: &str) -> bool {
     TAGS.iter().any(|tag| t.starts_with(tag))
 }
 
-/// The single helper every native model call goes through: the router picks
-/// the effort (for a listed class), the request is sent with it, and the route
-/// record logs what was sent.
 /// Whether this computer's model can take a turn an online model refused:
 /// the same guards the outage fallback to the local model uses (local not
 /// benched, no game holding it, chat able to sit beside the Code model).
@@ -2236,6 +2233,23 @@ pub(crate) fn refusal_local_room(
 /// Rule id on a step that runs here because an online model refused the task.
 pub(crate) const REFUSAL_LOCAL_RULE: &str = "refusal:local_retry";
 
+/// An online refusal [`stream_routed`] is answering again on this computer's
+/// model: kept so a failed local answer still ends the turn on the refusal,
+/// as the chat showed it, and logged against the route that refused.
+struct Refused {
+    err: ClientError,
+    /// Its text already showed.
+    streamed: bool,
+    /// The reply guard that held its text.
+    guard: nyx_core::adult_guard::ReplyGuard,
+    /// The online model that refused, and whether it is a provider's.
+    model: String,
+    on_provider: bool,
+}
+
+/// The single helper every native model call goes through: the router picks
+/// the effort (for a listed class), the request is sent with it, and the route
+/// record logs what was sent.
 pub fn stream_routed(
     client: &dyn ModelClient,
     req: &ResponsesRequest,
@@ -2480,10 +2494,8 @@ pub fn stream_routed(
     let mut last_fail_rule: Option<&'static str> = None;
     let mut emitted_fallback_msg = false;
     let mut short_retried = false;
-    // The refusal this call is answering again here, whether its text already
-    // showed, and the reply guard that held it: kept so a failed local answer
-    // still ends the turn with the refusal as the chat showed it.
-    let mut refused: Option<(ClientError, bool, nyx_core::adult_guard::ReplyGuard)> = None;
+    // The refusal this call is answering again here.
+    let mut refused: Option<Refused> = None;
     let mut out = Err(ClientError::Protocol("no route".into()));
     for attempt in 0..5 {
         if active_on_device {
@@ -2526,16 +2538,22 @@ pub fn stream_routed(
             });
             let step_out = match (step_out, refused.take()) {
                 // The local model answered: the refusal's text leaves the chat.
-                (Ok(turn), Some((_, streamed, _))) => {
-                    if streamed {
+                (Ok(turn), Some(r)) => {
+                    if r.streamed {
                         sink(StreamEvent::DraftDropped);
                     }
                     Ok(turn)
                 }
-                // It couldn't: the turn ends on the refusal, as the chat showed it.
-                (Err(e), Some((err, _, guard))) if !matches!(e, ClientError::Cancelled) => {
-                    reply = guard;
-                    Err(err)
+                // It couldn't: the turn ends on the refusal, as the chat showed
+                // it, logged against the online model that refused; the local
+                // error is logged against the local model.
+                (Err(e), Some(r)) if !matches!(e, ClientError::Cancelled) => {
+                    failed_hops.push((active_model.clone(), e, started.elapsed()));
+                    reply = r.guard;
+                    active_model = r.model;
+                    active_on_device = false;
+                    active_on_provider = r.on_provider;
+                    Err(r.err)
                 }
                 (step_out, _) => step_out,
             };
@@ -2553,6 +2571,22 @@ pub fn stream_routed(
         }
         tried.push(active_model.clone());
         let mut streamed = false;
+        // A content-filter stop is a refusal only when a local retry is ready
+        // for it; otherwise the reply keeps what it streamed.
+        let _filter = super::refusal_retry::FilterRetries::set(
+            attempt < 4
+                && super::refusal_retry::enabled()
+                && super::refusal_retry::plan(
+                    true,
+                    refusal_local_room(
+                        &dir,
+                        class,
+                        &req.conversation_id,
+                        code_local_only,
+                        &user_bench,
+                    ),
+                ) == super::refusal_retry::Plan::RetryLocal,
+        );
         let step_out = if active_on_provider {
             let span_id = format!("{}:{now}:{attempt}", req.conversation_id);
             super::providers::stream_model(
@@ -2626,6 +2660,11 @@ pub fn stream_routed(
                 // An online refusal re-runs here, with the same request,
                 // even though no outage rule would move it.
                 if matches!(err, ClientError::Refused { .. }) && !cancel.is_cancelled() {
+                    // Only a top-level task's own step keeps a hold or a
+                    // no-local note: its scope's end clears them.
+                    let keeps_refusal_state = !background
+                        && !in_helper()
+                        && super::refusal_retry::scoped(&req.conversation_id);
                     let room = refusal_local_room(
                         &dir,
                         class,
@@ -2635,7 +2674,7 @@ pub fn stream_routed(
                     );
                     match super::refusal_retry::plan(true, room) {
                         super::refusal_retry::Plan::RetryLocal if attempt < 4 => {
-                            if !background && !in_helper() {
+                            if keeps_refusal_state {
                                 super::refusal_retry::hold(&req.conversation_id);
                                 refusal_note_due =
                                     super::refusal_retry::take_note_due(&req.conversation_id);
@@ -2648,8 +2687,13 @@ pub fn stream_routed(
                                 &err,
                             );
                             last_fail_rule = Some(super::handoff::stop_rule(&err));
-                            refused = Some((err, streamed, std::mem::take(&mut reply)));
-                            active_model = local;
+                            refused = Some(Refused {
+                                err,
+                                streamed,
+                                guard: std::mem::take(&mut reply),
+                                model: std::mem::replace(&mut active_model, local),
+                                on_provider: active_on_provider,
+                            });
                             active_on_device = true;
                             active_on_provider = false;
                             active_decision
@@ -2666,7 +2710,7 @@ pub fn stream_routed(
                             }
                             continue;
                         }
-                        super::refusal_retry::Plan::NoLocal if !background => {
+                        super::refusal_retry::Plan::NoLocal if keeps_refusal_state => {
                             super::refusal_retry::note_refused_without_local(&req.conversation_id);
                         }
                         _ => {}

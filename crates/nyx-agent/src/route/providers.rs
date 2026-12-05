@@ -1539,7 +1539,9 @@ pub fn parse_openai_reply(body: &str) -> Result<TurnOutput, ClientError> {
     // Cut off at the output limit: the run loop holds its tool calls, and with
     // no answer text the router reads it as a spent budget (E14).
     let truncated = v["choices"][0]["finish_reason"].as_str() == Some("length");
-    if v["choices"][0]["finish_reason"].as_str() == Some(CONTENT_FILTER) {
+    if v["choices"][0]["finish_reason"].as_str() == Some(CONTENT_FILTER)
+        && super::refusal_retry::content_filter_retries()
+    {
         return Err(content_filter_refusal());
     }
     Ok(TurnOutput {
@@ -1954,7 +1956,7 @@ impl OpenAiStream {
             self.out.truncated = true;
             self.out.truncate_reason = Some("max_output_tokens".into());
         }
-        if reason == CONTENT_FILTER {
+        if reason == CONTENT_FILTER && super::refusal_retry::content_filter_retries() {
             return Err(content_filter_refusal());
         }
         self.out.calls = std::mem::take(&mut self.tools)
@@ -2988,6 +2990,7 @@ mod tests {
 
     #[test]
     fn an_openai_content_filter_finish_is_a_refusal_even_after_text_showed() {
+        let _retry = super::super::refusal_retry::FilterRetries::set(true);
         let refused = ClientError::Refused {
             message: "its content filter stopped the reply".into(),
         };
@@ -3020,6 +3023,39 @@ mod tests {
         assert_eq!(parse_openai_reply(whole).unwrap_err(), refused);
         let stop = r#"{"choices":[{"message":{"content":"Hi"},"finish_reason":"stop"}]}"#;
         assert_eq!(parse_openai_reply(stop).unwrap().text, "Hi");
+    }
+
+    #[test]
+    fn with_no_local_retry_ready_a_content_filter_finish_keeps_the_reply() {
+        let _retry = super::super::refusal_retry::FilterRetries::set(false);
+        let raw = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Sure, here\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{}\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"content_filter\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let mut st = OpenAiStream::default();
+        read_stream(
+            Cursor::new(raw.as_bytes().to_vec()),
+            &CancelToken::new(),
+            &mut |_| {},
+            &mut st,
+        )
+        .unwrap();
+        let (turn, _) = st.finish().expect("the streamed reply stays");
+        assert_eq!(turn.text, "Sure, here");
+        assert_eq!(
+            turn.calls,
+            vec![FunctionCall {
+                call_id: "c1".into(),
+                name: "read_file".into(),
+                arguments: "{}".into(),
+            }]
+        );
+        assert!(!turn.truncated);
+        let whole =
+            r#"{"choices":[{"message":{"content":"Partly"},"finish_reason":"content_filter"}]}"#;
+        assert_eq!(parse_openai_reply(whole).unwrap().text, "Partly");
     }
 
     #[test]

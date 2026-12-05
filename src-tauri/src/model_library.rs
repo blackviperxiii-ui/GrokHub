@@ -320,7 +320,11 @@ fn refusal_offer_with(
                 .iter()
                 .filter(|m| m.kind == ModelKind::Chat)
         };
-        if chat().any(&on_disk) {
+        // Any chat model on disk, a big one included, is one to retry on.
+        if ls::local_models()
+            .iter()
+            .any(|m| matches!(m.kind, ModelKind::Chat | ModelKind::Big) && on_disk(m))
+        {
             return Vec::new();
         }
         let mut wanted: Vec<&'static LocalModel> = chat().filter(|m| m.offered).collect();
@@ -1484,6 +1488,12 @@ mod tests {
         };
         // A chat model is here, so the agent retries on it: no card, no PC read.
         assert_eq!(refusal_offer_with(&dir, 1_000, on(&[MID]), pc_rows), None);
+        assert_eq!(read.get(), 0);
+        // A big chat model counts as one too.
+        assert_eq!(
+            refusal_offer_with(&dir, 1_000, on(&["gpt-oss-120b-heretic-v2-mxfp4"]), pc_rows),
+            None
+        );
         assert_eq!(read.get(), 0);
         assert_eq!(
             refusal_offer_with(&dir, 1_000, on(&[]), pc_rows),
