@@ -45,6 +45,7 @@ mod image_budget;
 pub mod imagine_keychain;
 pub mod indexers;
 pub mod keyring_blob;
+pub mod matter;
 mod lead;
 mod loopback;
 mod lru_map;

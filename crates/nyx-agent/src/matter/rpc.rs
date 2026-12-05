@@ -1,0 +1,364 @@
+//! Stdio JSON-RPC client for the Matter controller sidecar.
+
+use super::store;
+use crate::keyring_blob::Backend;
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+/// How the sidecar process is launched.
+#[derive(Debug, Clone)]
+pub struct Launch {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+    pub dir: Option<PathBuf>,
+}
+
+impl Launch {
+    /// Run the TypeScript sidecar under Node with a virtual OnOff device.
+    pub fn virtual_node(repo_root: &Path) -> Self {
+        let main = repo_root
+            .join("sidecars/matter-controller/src/main.ts");
+        Self {
+            program: PathBuf::from("node"),
+            args: vec![
+                "--experimental-strip-types".into(),
+                main.to_string_lossy().into(),
+            ],
+            env: vec![
+                ("MATTER_VIRTUAL".into(), "1".into()),
+                (
+                    "NODE_PATH".into(),
+                    repo_root
+                        .join("sidecars/matter-controller/node_modules")
+                        .to_string_lossy()
+                        .into(),
+                ),
+            ],
+            dir: Some(repo_root.join("sidecars/matter-controller")),
+        }
+    }
+}
+
+/// Live JSON-RPC session over the sidecar's stdio.
+pub struct Client {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+    config_dir: PathBuf,
+    backend: Box<dyn Backend + Send>,
+}
+
+impl Client {
+    pub fn spawn(launch: &Launch, config_dir: &Path, backend: Box<dyn Backend + Send>) -> Result<Self, String> {
+        let mut cmd = Command::new(&launch.program);
+        cmd.args(&launch.args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(dir) = &launch.dir {
+            cmd.current_dir(dir);
+        }
+        for (k, v) in &launch.env {
+            cmd.env(k, v);
+        }
+        let mut child = cmd.spawn().map_err(|e| format!("matter sidecar spawn: {e}"))?;
+        let stdin = child.stdin.take().ok_or("matter sidecar stdin")?;
+        let stdout = child.stdout.take().ok_or("matter sidecar stdout")?;
+        let mut client = Self {
+            child,
+            stdin,
+            stdout: BufReader::new(stdout),
+            config_dir: config_dir.to_path_buf(),
+            backend,
+        };
+        client.wait_ready(Duration::from_secs(30))?;
+        Ok(client)
+    }
+
+    fn wait_ready(&mut self, budget: Duration) -> Result<(), String> {
+        let deadline = std::time::Instant::now() + budget;
+        while std::time::Instant::now() < deadline {
+            let line = self.read_line_deadline(deadline)?;
+            let Ok(v) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if v.get("method").and_then(|m| m.as_str()) == Some("ready") {
+                return Ok(());
+            }
+            // Storage requests can arrive before ready if the controller boots early.
+            if let Some(method) = v.get("method").and_then(|m| m.as_str()) {
+                if method.starts_with("storage.") {
+                    self.handle_storage(&v)?;
+                }
+            }
+        }
+        Err("matter sidecar ready timeout".into())
+    }
+
+    fn read_line_deadline(&mut self, deadline: std::time::Instant) -> Result<String, String> {
+        loop {
+            if std::time::Instant::now() >= deadline {
+                return Err("matter sidecar read timeout".into());
+            }
+            // Non-blocking-ish: BufReader has no poll; rely on process producing lines.
+            let mut line = String::new();
+            // Set a short read by checking child liveness between attempts is hard
+            // without async; block on read_line and bound overall in callers.
+            let n = self
+                .stdout
+                .read_line(&mut line)
+                .map_err(|e| format!("matter sidecar read: {e}"))?;
+            if n == 0 {
+                return Err("matter sidecar closed stdout".into());
+            }
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            return Ok(trimmed.to_string());
+        }
+    }
+
+    fn handle_storage(&mut self, req: &Value) -> Result<(), String> {
+        let id = req.get("id").cloned().unwrap_or(Value::Null);
+        let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
+        let params = req.get("params").cloned().unwrap_or(json!({}));
+        let result = match method {
+            "storage.get" => {
+                let key = params.get("key").and_then(|k| k.as_str()).unwrap_or("");
+                match store::storage_get(&self.config_dir, &*self.backend, key)? {
+                    Some(v) => json!(v),
+                    None => Value::Null,
+                }
+            }
+            "storage.set" => {
+                let key = params.get("key").and_then(|k| k.as_str()).unwrap_or("");
+                let value = params.get("value").and_then(|k| k.as_str()).unwrap_or("");
+                store::storage_set(&self.config_dir, &*self.backend, key, value)?;
+                Value::Bool(true)
+            }
+            "storage.delete" => {
+                let key = params.get("key").and_then(|k| k.as_str()).unwrap_or("");
+                store::storage_delete(&self.config_dir, &*self.backend, key)?;
+                Value::Bool(true)
+            }
+            _ => {
+                let err = json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32601, "message": "unknown storage method", "data": { "code": "unknown_method" } }
+                });
+                self.write_json(&err)?;
+                return Ok(());
+            }
+        };
+        self.write_json(&json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+    }
+
+    fn write_json(&mut self, v: &Value) -> Result<(), String> {
+        let mut line = v.to_string();
+        line.push('\n');
+        self.stdin
+            .write_all(line.as_bytes())
+            .map_err(|e| format!("matter sidecar write: {e}"))?;
+        self.stdin.flush().map_err(|e| e.to_string())
+    }
+
+    /// Call a JSON-RPC method and return the raw result value.
+    pub fn call(&mut self, method: &str, params: Value) -> Result<Value, MatterError> {
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+        self.write_json(&req).map_err(|e| MatterError {
+            code: "io".into(),
+            message: e,
+        })?;
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(45);
+        loop {
+            let line = self.read_line_deadline(deadline).map_err(|e| MatterError {
+                code: "io".into(),
+                message: e,
+            })?;
+            let v: Value = serde_json::from_str(&line).map_err(|e| MatterError {
+                code: "io".into(),
+                message: e.to_string(),
+            })?;
+            if let Some(method) = v.get("method").and_then(|m| m.as_str()) {
+                if method.starts_with("storage.") {
+                    self.handle_storage(&v).map_err(|e| MatterError {
+                        code: "storage".into(),
+                        message: e,
+                    })?;
+                    continue;
+                }
+            }
+            let Some(resp_id) = v.get("id") else {
+                continue;
+            };
+            if resp_id.as_u64() != Some(id) && resp_id.as_i64() != Some(id as i64) {
+                continue;
+            }
+            if let Some(err) = v.get("error") {
+                let code = err
+                    .pointer("/data/code")
+                    .and_then(|c| c.as_str())
+                    .unwrap_or("error")
+                    .to_string();
+                let message = err
+                    .get("message")
+                    .and_then(|m| m.as_str())
+                    .unwrap_or("matter error")
+                    .to_string();
+                return Err(MatterError { code, message });
+            }
+            return Ok(v.get("result").cloned().unwrap_or(Value::Null));
+        }
+    }
+
+    pub fn commission(&mut self, code: &str) -> Result<String, MatterError> {
+        let result = self.call("commission", json!({ "code": code }))?;
+        result
+            .get("nodeId")
+            .and_then(|n| n.as_str().map(|s| s.to_string()).or_else(|| n.as_u64().map(|u| u.to_string())))
+            .ok_or_else(|| MatterError {
+                code: "error".into(),
+                message: format!("commission missing nodeId: {result}"),
+            })
+    }
+
+    pub fn read(
+        &mut self,
+        node: &str,
+        endpoint: u32,
+        cluster: &str,
+        attr: &str,
+    ) -> Result<Value, MatterError> {
+        self.call(
+            "read",
+            json!({
+                "node": node,
+                "endpoint": endpoint,
+                "cluster": cluster,
+                "attr": attr,
+            }),
+        )
+    }
+
+    pub fn invoke(
+        &mut self,
+        node: &str,
+        endpoint: u32,
+        cluster: &str,
+        command: &str,
+        args: Value,
+    ) -> Result<Value, MatterError> {
+        self.call(
+            "invoke",
+            json!({
+                "node": node,
+                "endpoint": endpoint,
+                "cluster": cluster,
+                "command": command,
+                "args": args,
+            }),
+        )
+    }
+
+    pub fn remove(&mut self, node: &str) -> Result<(), MatterError> {
+        self.call("remove", json!({ "node": node }))?;
+        Ok(())
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MatterError {
+    pub code: String,
+    pub message: String,
+}
+
+impl std::fmt::Display for MatterError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} ({})", self.message, self.code)
+    }
+}
+
+impl std::error::Error for MatterError {}
+
+/// Shared lock so virtual-device tests do not fight over UDP ports.
+#[cfg(test)]
+pub(crate) static VIRTUAL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::harness::use_key_store_for;
+    use crate::harness::MemoryKeyStore;
+    use std::sync::Arc;
+
+    fn repo_root() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+    }
+
+    fn ensure_node_modules() -> bool {
+        let nm = repo_root().join("sidecars/matter-controller/node_modules/@matter/nodejs");
+        if nm.is_dir() {
+            return true;
+        }
+        let status = Command::new("npm")
+            .args(["install", "--no-fund", "--no-audit"])
+            .current_dir(repo_root().join("sidecars/matter-controller"))
+            .status();
+        matches!(status, Ok(s) if s.success())
+    }
+
+    #[test]
+    fn jsonrpc_virtual_commission_read_and_bad_code() {
+        let _guard = VIRTUAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if !ensure_node_modules() {
+            eprintln!("skip: npm install for matter-controller failed");
+            return;
+        }
+        let config = crate::harness::test_dir("matter-rpc-virtual");
+        use_key_store_for(&config, Arc::new(MemoryKeyStore::new()));
+        let launch = Launch::virtual_node(&repo_root());
+        let mut client = Client::spawn(
+            &launch,
+            &config,
+            Box::new(crate::matter::store::MemBackend::default()),
+        )
+        .expect("spawn virtual sidecar");
+
+        let node = client
+            .commission("34970112332")
+            .expect("commission virtual device");
+        assert!(!node.is_empty(), "node id");
+        let on_off = client
+            .read(&node, 1, "OnOff", "onOff")
+            .expect("read onOff");
+        assert_eq!(on_off, Value::Bool(false));
+
+        let err = client
+            .commission("00000000000")
+            .expect_err("bad code must fail");
+        assert_eq!(err.code, "pase_failed", "{err:?}");
+    }
+}
