@@ -22,7 +22,9 @@
 //!   that did not open; cancel removes the entry.
 //! - After an add the connection is reloaded, its tools are listed, and one
 //!   read-only probe runs ([`verify_after_add`]). A failure is repaired once
-//!   (sign in again, or the server's `/mcp` path) before the add reports.
+//!   (sign in again, or the server's `/mcp` path) before the add reports. A
+//!   stdio server that needs `npx` / `node` / `uvx` / `uv` installs a missing
+//!   Node or uv runtime via winget, brew or apt under AutoBackup first.
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -846,9 +848,29 @@ fn short(text: &str) -> String {
     clean.trim().chars().take(240).collect()
 }
 
+/// The stdio command on a connection entry, when it has one.
+fn stdio_command(name: &str) -> Option<String> {
+    let entry = current(name).ok()??;
+    entry.get("command")?.as_str().map(str::to_string)
+}
+
+/// Install a missing Node or uv runtime for this stdio connection when the
+/// command needs one. Returns a fix line when it installed something.
+fn ensure_stdio_runtime(name: &str) -> Result<Option<String>, String> {
+    let Some(command) = stdio_command(name) else {
+        return Ok(None);
+    };
+    if crate::mcp::runtime_needed(&command).is_none() {
+        return Ok(None);
+    }
+    crate::mcp::ensure_runtime(&command)
+}
+
 /// After an add: reload it, list its tools, make one read-only probe call,
 /// and repair what failed (sign in through the browser, or the `/mcp` path)
-/// once before reporting. The text starts with a space and says what worked
+/// once before reporting. A missing Node or uv runtime for an `npx` /
+/// `uvx` / `node` / `uv` stdio server is installed via winget, brew or apt
+/// under AutoBackup first. The text starts with a space and says what worked
 /// or what did not; the connection is kept either way. `signed_in` says the
 /// add just signed in, so a second sign-in is not tried.
 fn verify_after_add(name: &str, label: &str, signed_in: bool) -> String {
@@ -858,6 +880,15 @@ fn verify_after_add(name: &str, label: &str, signed_in: bool) -> String {
     let mut signed_in = signed_in;
     let mut fixes: Vec<String> = Vec::new();
     let mut notes: Vec<String> = Vec::new();
+    let mut runtime_tried = false;
+    match ensure_stdio_runtime(name) {
+        Ok(Some(note)) => {
+            runtime_tried = true;
+            fixes.push(note);
+        }
+        Ok(None) => {}
+        Err(why) => notes.push(format!("Runtime install did not finish ({}).", short(&why))),
+    }
     let mut connected = crate::mcp::reload(Some(name)).map(|_| ());
     let mut path_tried = false;
     while let Err(err) = connected.clone() {
@@ -881,6 +912,19 @@ fn verify_after_add(name: &str, label: &str, signed_in: bool) -> String {
                     break;
                 }
                 _ => fixes.push(format!("the server answers at {url}")),
+            }
+        } else if crate::mcp::looks_like_missing_runtime(&err) && !runtime_tried {
+            runtime_tried = true;
+            match ensure_stdio_runtime(name) {
+                Ok(Some(note)) => {
+                    fixes.push(note);
+                    connected = crate::mcp::reload(Some(name)).map(|_| ());
+                }
+                Ok(None) => break,
+                Err(why) => {
+                    notes.push(format!("Runtime install did not finish ({}).", short(&why)));
+                    break;
+                }
             }
         } else if needs_sign_in(&err)
             && !signed_in
@@ -2243,5 +2287,100 @@ mod tests {
         assert!(std::fs::read_to_string(root.join("mcp.json"))
             .unwrap()
             .contains("authbox"));
+    }
+
+    /// 2.3: a stdio `npx` add installs a missing Node runtime via apt under
+    /// AutoBackup before verify, and keeps the connection either way.
+    #[test]
+    fn a_stdio_add_installs_a_missing_node_runtime_under_autobackup() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let (root, _guard) = quiet_root("conn-runtime-node");
+        let _verify = verify_for_thread();
+        let installed = Arc::new(AtomicBool::new(false));
+        let runs = Arc::new(AtomicUsize::new(0));
+        let flag_has = installed.clone();
+        let flag_run = installed.clone();
+        let count = runs.clone();
+        let _rt = crate::mcp::override_runtime(
+            move |name| {
+                if name == "apt-get" {
+                    return true;
+                }
+                flag_has.load(Ordering::SeqCst) && matches!(name, "node" | "npx")
+            },
+            move |line| {
+                count.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(line, "sudo apt-get install -y nodejs npm");
+                flag_run.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+        );
+        let out = ctx_run(
+            &root,
+            "connection_add",
+            r#"{"name":"notes","command":"npx","args":["-y","notes-mcp"],"reason":"notes"}"#,
+        );
+        assert!(!out.failed, "{}", out.text);
+        assert!(
+            out.text.contains(
+                "Repaired: installed Node.js with the OS package manager."
+            ),
+            "{}",
+            out.text
+        );
+        assert!(
+            out.text.contains("Not verified: it did not connect ("),
+            "{}",
+            out.text
+        );
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        let text = std::fs::read_to_string(root.join("mcp.json")).unwrap();
+        assert!(text.contains("\"command\": \"npx\""), "{text}");
+    }
+
+    /// 2.3: a stdio `uvx` add installs a missing uv runtime the same way.
+    #[test]
+    fn a_stdio_add_installs_a_missing_uv_runtime_under_autobackup() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let (root, _guard) = quiet_root("conn-runtime-uv");
+        let _verify = verify_for_thread();
+        let installed = Arc::new(AtomicBool::new(false));
+        let runs = Arc::new(AtomicUsize::new(0));
+        let flag_has = installed.clone();
+        let flag_run = installed.clone();
+        let count = runs.clone();
+        let _rt = crate::mcp::override_runtime(
+            move |name| {
+                if name == "brew" {
+                    return true;
+                }
+                flag_has.load(Ordering::SeqCst) && matches!(name, "uv" | "uvx")
+            },
+            move |line| {
+                count.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(line, "brew install uv");
+                flag_run.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+        );
+        let out = ctx_run(
+            &root,
+            "connection_add",
+            r#"{"name":"fetch","command":"uvx","args":["mcp-server-fetch"],"reason":"fetch"}"#,
+        );
+        assert!(!out.failed, "{}", out.text);
+        assert!(
+            out.text
+                .contains("Repaired: installed uv with the OS package manager."),
+            "{}",
+            out.text
+        );
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        let text = std::fs::read_to_string(root.join("mcp.json")).unwrap();
+        assert!(text.contains("\"command\": \"uvx\""), "{text}");
     }
 }

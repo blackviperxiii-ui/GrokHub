@@ -14,6 +14,7 @@ mod idem;
 mod launch;
 mod names;
 mod oauth;
+mod runtime;
 #[cfg(test)]
 mod readonly_tests;
 mod rpc;
@@ -36,9 +37,14 @@ pub(crate) use oauth::tests::{approving_browser, AuthMcp, Fixture};
 
 pub(crate) use elicit::with_elicit;
 pub(crate) use launch::open_browser;
+pub(crate) use runtime::{
+    ensure_for_command as ensure_runtime, looks_like_missing_runtime, needed as runtime_needed,
+};
 pub(crate) use verify::{check as verify_server, Probe};
 #[cfg(test)]
 pub(crate) use launch::override_for_thread as override_browser;
+#[cfg(test)]
+pub(crate) use runtime::override_for_thread as override_runtime;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
