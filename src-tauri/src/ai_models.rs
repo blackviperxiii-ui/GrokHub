@@ -120,6 +120,7 @@ pub struct WebSearchView {
     /// else empty (a URL from an older version was never checked).
     pub searxng_problem: String,
     pub brave_key_set: bool,
+    pub openrouter_web_search: bool,
 }
 
 fn web_search_view(config_dir: &Path) -> WebSearchView {
@@ -143,7 +144,27 @@ fn web_search_view(config_dir: &Path) -> WebSearchView {
         },
         searxng_url: s.searxng_url,
         brave_key_set: nyx_agent::brave_key_present(config_dir),
+        openrouter_web_search: s.openrouter_web_search,
     }
+}
+
+/// Pick the search backend, SearXNG URL, and optional OpenRouter native search opt-in.
+pub fn save_web_search_with(
+    config_dir: &Path,
+    backend: &str,
+    searxng_url: &str,
+    openrouter_web_search: Option<bool>,
+) -> Result<AiModelsView, String> {
+    let backend = nyx_agent::WebSearchBackend::from_id(backend)
+        .ok_or("Pick one of the search backends listed.")?;
+    let current = nyx_agent::WebSearchSettings::load(config_dir);
+    nyx_agent::WebSearchSettings {
+        backend,
+        searxng_url: searxng_url.trim().to_string(),
+        openrouter_web_search: openrouter_web_search.unwrap_or(current.openrouter_web_search),
+    }
+    .save(config_dir)?;
+    Ok(view(config_dir, "Saved."))
 }
 
 /// Pick the search backend and SearXNG URL. The next search uses them.
@@ -152,14 +173,7 @@ pub fn save_web_search(
     backend: &str,
     searxng_url: &str,
 ) -> Result<AiModelsView, String> {
-    let backend = nyx_agent::WebSearchBackend::from_id(backend)
-        .ok_or("Pick one of the search backends listed.")?;
-    nyx_agent::WebSearchSettings {
-        backend,
-        searxng_url: searxng_url.trim().to_string(),
-    }
-    .save(config_dir)?;
-    Ok(view(config_dir, "Saved."))
+    save_web_search_with(config_dir, backend, searxng_url, None)
 }
 
 /// Save a Brave Search API key to the keyring; empty removes it. The key is
@@ -799,7 +813,10 @@ mod tests {
         )
         .expect("write");
         assert_eq!(load_spend(&config), Spend::default());
-        assert_eq!(save_spend(&config, 25, 20).expect("saved"), Spend::default());
+        assert_eq!(
+            save_spend(&config, 25, 20).expect("saved"),
+            Spend::default()
+        );
         let raw = read_app_json(&config);
         assert!(raw.get("weeklySpendCapUsd").is_none());
         assert!(raw.get("priceCeilingUsdPerM").is_none());
@@ -843,6 +860,7 @@ mod tests {
                 searxng_url: String::new(),
                 searxng_problem: String::new(),
                 brave_key_set: false,
+                openrouter_web_search: false,
             }
         );
     }
@@ -928,5 +946,17 @@ mod tests {
             save_brave_key(&config, "sk-abcdefghijklmnopqrstuv").unwrap_err(),
             "The keyring isn't available, so the key wasn't saved."
         );
+    }
+
+    #[test]
+    fn openrouter_web_search_defaults_off_and_toggles_cleanly() {
+        let config = dir("web-openrouter-optin");
+        assert!(!view(&config, "").web_search.openrouter_web_search);
+        let v = save_web_search_with(&config, "duckduckgo", "", Some(true)).unwrap();
+        assert!(v.web_search.openrouter_web_search);
+        let kept = save_web_search(&config, "duckduckgo", "").unwrap();
+        assert!(kept.web_search.openrouter_web_search);
+        let off = save_web_search_with(&config, "duckduckgo", "", Some(false)).unwrap();
+        assert!(!off.web_search.openrouter_web_search);
     }
 }

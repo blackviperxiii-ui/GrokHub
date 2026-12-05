@@ -478,7 +478,11 @@ pub(super) fn build_step_request(
             input.context_length,
         );
     }
-    let tools = if chat_only {
+    let config_dir = crate::perm::app_config_dir();
+    let local_only = nyx_core::offline::enabled()
+        || crate::code_panel::app_wide_local_only(&config_dir)
+        || crate::code_panel::call_code_local_only(input.conversation_id, &model_now);
+    let mut tools = if chat_only {
         Vec::new()
     } else {
         if input.depth == 0 {
@@ -534,6 +538,10 @@ pub(super) fn build_step_request(
             raw_tools
         }
     };
+    if local_only {
+        tools::search_route::strip_function_web_search(&mut tools);
+        tools::search_route::strip_function_web_fetch(&mut tools);
+    }
     let mut req = ResponsesRequest {
         text_format: None,
         model: model_now,
@@ -543,6 +551,8 @@ pub(super) fn build_step_request(
         tools,
         hosted_search: !chat_only
             && !lean_coding
+            && !local_only
+            && !state.native_search_failed
             && hosted_for_step(
                 &state.gate,
                 input.perms,
