@@ -10,6 +10,7 @@ import {
   type SignedIn,
 } from "./api";
 import { openExternal } from "./external";
+import { copyText } from "./features/clipboard/copyText";
 import { StatusLine, useNote } from "./ui";
 
 export const SIGN_IN_NOTE =
@@ -218,10 +219,9 @@ export function GrokSignIn({
   }
 
   async function copy(text: string) {
-    try {
-      await navigator.clipboard.writeText(text);
+    if (await copyText(text)) {
       ok("Code copied.");
-    } catch {
+    } else {
       fail("Couldn't copy. Type the code instead.");
     }
   }

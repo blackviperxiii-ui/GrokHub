@@ -27,6 +27,7 @@ import {
   type PairedBrowser,
   type Share,
 } from "./api";
+import { copyText } from "./features/clipboard/copyText";
 import { startPoll } from "./features/poll/startPoll";
 import { PageShell } from "./LayoutPrimitives";
 import { PageHead, StatusLine, useNote } from "./ui";
@@ -654,10 +655,10 @@ export function Devices({
                     disabled={busy}
                     onClick={() => {
                       const text = shareCopyText(share.address, share.code);
-                      void navigator.clipboard?.writeText(text).then(
-                        () => ok(COPIED_SHARE),
-                        () => fail("Couldn't copy."),
-                      );
+                      void copyText(text).then((okCopy) => {
+                        if (okCopy) ok(COPIED_SHARE);
+                        else fail("Couldn't copy.");
+                      });
                     }}
                   >
                     {COPY_SHARE}

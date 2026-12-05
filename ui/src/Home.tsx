@@ -27,6 +27,7 @@ import { HomeEdit } from "./HomeEdit";
 import { GameNote, useNoteStatus } from "./GameNote";
 import { PcSheet } from "./PcSheet";
 import { openExternal } from "./external";
+import { copyText } from "./features/clipboard/copyText";
 import { PageShell } from "./LayoutPrimitives";
 import { NyxCard } from "./NyxCard";
 import { useArtUrl } from "./nyx";
@@ -158,9 +159,9 @@ export function runAction(
     case "copySetup":
       if (!remote) {
         void homeSetupSteps(a.module)
-          .then((steps) => navigator.clipboard.writeText(steps))
+          .then((steps) => copyText(steps))
           .then(
-            () => say(SETUP_COPIED),
+            (ok) => say(ok ? SETUP_COPIED : SETUP_NOT_COPIED),
             () => say(SETUP_NOT_COPIED),
           );
       }
