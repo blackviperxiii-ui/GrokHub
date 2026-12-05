@@ -102,9 +102,24 @@
 }
 
 /* Her pedestal glows with the chat's voice: brighter while she listens or
-   speaks, flickering while she thinks (steady under reduce motion). */
+   speaks, flickering while she thinks (steady under reduce motion). Thinking
+   breathes a ::before wash via opacity — never an infinite filter keyframe. */
 .nyx-desk-pedestal {
   transition: filter 0.3s ease;
+}
+
+.nyx-desk-pedestal::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: radial-gradient(
+    ellipse at center,
+    color-mix(in srgb, var(--amber) 35%, transparent),
+    transparent 70%
+  );
+  opacity: 0;
+  pointer-events: none;
 }
 
 .nyx-desk[data-look="listening"] .nyx-desk-pedestal {
@@ -115,16 +130,16 @@
   filter: brightness(1.2);
 }
 
-.nyx-desk[data-look="thinking"] .nyx-desk-pedestal {
+.nyx-desk[data-look="thinking"] .nyx-desk-pedestal::before {
   animation: nyx-desk-think 0.286s ease-in-out infinite alternate;
 }
 
 @keyframes nyx-desk-think {
   from {
-    filter: brightness(1);
+    opacity: 0.15;
   }
   to {
-    filter: brightness(1.18);
+    opacity: 0.45;
   }
 }
 
@@ -132,15 +147,15 @@
   animation: none;
 }
 
-:root[data-reduce-motion="true"] .nyx-desk[data-look="thinking"] .nyx-desk-pedestal {
+:root[data-reduce-motion="true"] .nyx-desk[data-look="thinking"] .nyx-desk-pedestal::before {
   animation: none;
-  filter: brightness(1.1);
+  opacity: 0.3;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .nyx-desk[data-look="thinking"] .nyx-desk-pedestal {
+  .nyx-desk[data-look="thinking"] .nyx-desk-pedestal::before {
     animation: none;
-    filter: brightness(1.1);
+    opacity: 0.3;
   }
 }
 

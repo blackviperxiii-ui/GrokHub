@@ -121,8 +121,9 @@
   max-width: min(100%, 640px);
   margin-bottom: var(--space-16);
   padding: var(--space-4) 0 var(--space-12);
-  background: color-mix(in srgb, var(--bg) 76%, transparent);
-  backdrop-filter: blur(8px);
+  background: var(--settings-head-bg);
+  -webkit-backdrop-filter: var(--blur-backdrop-head);
+  backdrop-filter: var(--blur-backdrop-head);
   border-bottom: 1px solid color-mix(in srgb, var(--section-rule) 45%, var(--border));
 }
 
@@ -1257,8 +1258,9 @@ label.switch input[type="checkbox"][role="switch"]:disabled {
    ------------------------------------------------------------------------- */
 
 .first-run-backdrop {
-  background: rgb(0 0 0 / 0.52);
-  backdrop-filter: blur(4px);
+  background: var(--first-run-scrim);
+  -webkit-backdrop-filter: var(--blur-backdrop-sm);
+  backdrop-filter: var(--blur-backdrop-sm);
 }
 
 .first-run.first-run-v2 {

@@ -187,17 +187,20 @@ describe("styles.css views rail and top bar", () => {
     expect(rule(phone, ".composer-ghost-wrap {")).toContain("flex: 1 0 100%;");
   });
 
-  it("keeps the composer glow steady outside the motion gate, and breathes on another property", () => {
+  it("keeps the composer glow steady outside the motion gate, and breathes via opacity", () => {
     const bare = CSS.replace(/\/\*[\s\S]*?\*\//g, "");
     // Outside any @media: the steady light that stays under reduced motion.
     expect(rule(bare, ".composer.glowing .composer-ghost-wrap::before {")).toBe(
       ".composer.glowing .composer-ghost-wrap::before { opacity: 0.75; }",
     );
     expect(rule(bare, ".composer-ghost-wrap::before {")).toContain("transition: opacity var(--t-base) var(--ease-out);");
-    // The breath moves filter, never opacity, so the fade in and out still runs.
+    expect(rule(bare, ".composer-ghost-wrap::before {")).toContain(
+      "box-shadow: 0 0 18px 2px color-mix(in srgb, var(--red) 55%, transparent);",
+    );
+    // Breath is compositor opacity on the same pseudo (0.75↔0.45); shadow stays static.
     const breath = bare.slice(bare.indexOf("@keyframes composer-glow {"));
     expect(breath.slice(0, breath.indexOf("}\n}") + 3).replace(/\s+/g, " ")).toBe(
-      "@keyframes composer-glow { from { filter: opacity(1); } to { filter: opacity(0.6); } }",
+      "@keyframes composer-glow { from { opacity: 0.75; } to { opacity: 0.45; } }",
     );
     // A narrow Code tab scrolls edge to edge, so the embedded glow stays off the sides.
     const narrow = mediaBlocks(CSS, "(max-width: 899px)").find((b) => b.includes(".chat.embedded")) ?? "";
