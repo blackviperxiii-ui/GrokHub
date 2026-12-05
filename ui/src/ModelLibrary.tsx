@@ -17,7 +17,7 @@ import {
   type LocalBucket,
 } from "./api";
 import { useRovingTabs } from "./features/roving-tabs/useRovingTabs";
-import { DownloadCancelBar, DownloadProgress } from "./Progress";
+import { DownloadCancelBar } from "./Progress";
 
 function bucketLabel(bucket: LocalBucket): string {
   switch (bucket) {

@@ -1,0 +1,1 @@
+- Fix ModelLibrary unused `DownloadProgress` import so shell `beforeBuildCommand` (`tsc --noEmit`) passes again.
