@@ -180,6 +180,10 @@ vi.mock("./api", () => ({
   stageAttachmentPaths: vi.fn(),
   pickAttachments: vi.fn(),
   removeAttachment: vi.fn(),
+  getShellUpdatePhase: () => Promise.resolve({ kind: "idle" as const }),
+  onShellUpdateProgress: () => Promise.resolve(() => {}),
+  installShellUpdate: () => Promise.resolve(),
+  restartShellUpdate: () => Promise.resolve(),
 }));
 
 import {

@@ -136,6 +136,10 @@ vi.mock("../../api", () => ({
   downloadModels: vi.fn(),
   isWebApp: () => false,
   getNyxFace: vi.fn(() => Promise.resolve({ enabled: false, mood: "neutral", url: null })),
+  getShellUpdatePhase: vi.fn(() => Promise.resolve({ kind: "idle" as const })),
+  onShellUpdateProgress: vi.fn(() => Promise.resolve(() => {})),
+  installShellUpdate: vi.fn(() => Promise.resolve()),
+  restartShellUpdate: vi.fn(() => Promise.resolve()),
 }));
 
 import { applyEvent, Chat, type Item } from "../../Chat";

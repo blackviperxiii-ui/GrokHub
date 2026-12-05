@@ -11,6 +11,7 @@ import {
   type KeyboardEvent,
   type ReactNode,
 } from "react";
+import { MoreHorizontal, X } from "lucide-react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   addAutomation,
@@ -626,8 +627,8 @@ function contextMenuAt(onMenu?: MenuAt) {
   };
 }
 
-/** The quiet ··· on a bubble; its menu opens under it. The dots come from
- *  CSS so the bubble's text stays the message alone (copy, smoke checks). */
+/** The quiet ··· on a bubble; its menu opens under it. The lucide mark is
+ *  aria-hidden so the bubble's text stays the message alone (copy, smoke). */
 function MoreButton({ onMenu }: { onMenu: MenuAt }) {
   return (
     <button
@@ -639,7 +640,9 @@ function MoreButton({ onMenu }: { onMenu: MenuAt }) {
         const box = event.currentTarget.getBoundingClientRect();
         onMenu(box.left, box.bottom);
       }}
-    />
+    >
+      <MoreHorizontal size={16} strokeWidth={1.8} aria-hidden />
+    </button>
   );
 }
 
@@ -3831,7 +3834,7 @@ export function Chat({
             aria-label="Cancel reply"
             onClick={() => setReplyTo(null)}
           >
-            ×
+            <X size={16} strokeWidth={1.8} aria-hidden />
           </button>
         </div>
       )}

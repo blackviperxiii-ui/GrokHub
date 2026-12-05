@@ -4,6 +4,7 @@
 // once and keeps the half second before the press; letting go keeps a short
 // tail so the last word is not cut off.
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { Mic as MicIcon } from "lucide-react";
 import { transcribe } from "./api";
 import { PRODUCT_NAME } from "./brand";
 import { Orb } from "./Orb";
@@ -311,10 +312,7 @@ export function Mic({
       ) : state === "recording" ? (
         <Orb state="listening" />
       ) : (
-        <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
-          <rect x="9" y="3" width="6" height="11" rx="3" />
-          <path d="M5 11a7 7 0 0 0 14 0M12 18v3" />
-        </svg>
+        <MicIcon size={18} strokeWidth={1.8} aria-hidden />
       )}
     </button>
   );

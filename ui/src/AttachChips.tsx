@@ -2,6 +2,7 @@
 // file on the desktop (src-tauri/src/attach.rs); chips above the composer show
 // what goes with the next message. Nothing is sent until the person sends.
 import { useEffect, useEffectEvent, useState, type ClipboardEvent, type DragEvent } from "react";
+import { Plus, X } from "lucide-react";
 import {
   onFileDrop,
   pickAttachments,
@@ -231,7 +232,7 @@ export function AttachChips({
             disabled={busy}
             onClick={() => onRemove(f.path)}
           >
-            ×
+            <X size={14} strokeWidth={1.8} aria-hidden />
           </button>
         </span>
       ))}
@@ -255,7 +256,7 @@ export function AttachButton({ onPick, busy, full }: { onPick: () => void; busy:
       disabled={busy || full}
       onClick={onPick}
     >
-      +
+      <Plus size={18} strokeWidth={1.8} aria-hidden />
     </button>
   );
 }

@@ -15,6 +15,9 @@
 }
 
 .settings-page.page-shell .settings-back {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
   min-height: 36px;
   padding: 6px var(--space-12);
   border: 1px solid color-mix(in srgb, var(--border) 75%, transparent);
