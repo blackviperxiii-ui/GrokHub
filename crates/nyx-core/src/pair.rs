@@ -56,7 +56,7 @@ pub fn pick_lan_ipv4(candidates: &[&str]) -> Option<String> {
     best.map(|(_, s)| s)
 }
 
-fn lan_rank(ip: std::net::Ipv4Addr) -> Option<u8> {
+pub(crate) fn lan_rank(ip: std::net::Ipv4Addr) -> Option<u8> {
     if ip.is_loopback() || ip.is_unspecified() || ip.is_link_local() || ip.is_multicast() {
         return None;
     }

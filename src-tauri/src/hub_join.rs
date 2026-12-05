@@ -188,7 +188,9 @@ pub fn join(
         .post(&format!("http://{address}/v1/pair"))
         .any_status()
         .send_json(json!({ "code": code, "deviceId": me.0, "deviceName": me.1 }))
-        .map_err(|_| format!("Couldn't reach {address}. Is it sharing, on this network?"))?;
+        .map_err(|_| {
+            nyx_core::join_unreachable(&address, nyx_core::host_network_privacy())
+        })?;
     let status = resp.status();
     let body = reply_json(resp);
     if status != 200 {
@@ -544,6 +546,25 @@ mod tests {
         )
         .unwrap();
         assert_eq!(view(&dir), JoinView::default());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_join_names_the_tried_address() {
+        let dir = temp("unreachable");
+        let err = join(
+            &dir,
+            "http://192.168.1.20:18766",
+            "K7M2QX",
+            ("d-laptop", "Laptop"),
+            1,
+        )
+        .expect_err("nothing listens there");
+        assert!(err.contains("192.168.1.20:18766"), "{err}");
+        assert!(
+            err.contains("Check the address shown on the other computer"),
+            "{err}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

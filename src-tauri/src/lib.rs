@@ -5220,6 +5220,13 @@ async fn leave_hub(state: State<'_, ShellState>) -> Result<hub_join::JoinView, S
     off_main(move || hub_join::leave(&config_dir)).await?
 }
 
+/// Nearby Fleet shares found on the LAN (mDNS). Desktop only.
+#[cfg(desktop)]
+#[tauri::command]
+async fn nearby_shares() -> Result<Vec<nyx_core::NearbyShare>, String> {
+    off_main(|| nyx_core::browse_nearby(std::time::Duration::from_secs(2))).await?
+}
+
 /// Settings → Permissions → Paired computers: standing hub send grant.
 #[cfg(desktop)]
 #[tauri::command]
@@ -7428,6 +7435,8 @@ pub fn run() {
             #[cfg(desktop)]
             leave_hub,
             #[cfg(desktop)]
+            nearby_shares,
+            #[cfg(desktop)]
             fleet_usage,
             #[cfg(desktop)]
             get_fleet_rows,
@@ -7697,6 +7706,7 @@ pub fn run() {
                 // A computer that paired since Devices last looked stays paired.
                 #[cfg(desktop)]
                 if let Some(share) = app.try_state::<Arc<hub_share::HubShare>>() {
+                    nyx_core::stop_advertise();
                     share.save();
                 }
             }
@@ -7740,6 +7750,7 @@ fn quit_steps() {
 pub(crate) fn before_update_exit(app: &AppHandle) {
     quit_steps();
     if let Some(share) = app.try_state::<Arc<hub_share::HubShare>>() {
+        nyx_core::stop_advertise();
         share.save();
     }
     app.cleanup_before_exit();

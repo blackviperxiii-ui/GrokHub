@@ -43,6 +43,14 @@ pub struct PeerView {
     pub last_seen: u64,
 }
 
+/// A VPN / overlay join address under Other networks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OtherNetworkView {
+    pub label: String,
+    pub address: String,
+}
+
 /// What Devices shows about sharing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -53,6 +61,8 @@ pub struct ShareView {
     pub code: String,
     /// The address the other computer opens, without the code.
     pub address: String,
+    /// Tailscale / VPN addresses; empty when none or while off.
+    pub other_networks: Vec<OtherNetworkView>,
     /// True when the code is gone because a computer paired with it; false
     /// when it was burned by wrong guesses, or while a code is live.
     pub paired_since_code: bool,
@@ -133,6 +143,11 @@ pub struct HubShare {
 
 type Bind = fn(Arc<Mutex<HubState>>, u16, Option<Arc<A2aDoor>>) -> Result<u16, String>;
 
+/// Preferred Fleet share LAN IP: real adapter with a gateway, not VPN overlays.
+fn share_lan_ip() -> Option<IpAddr> {
+    nyx_core::live_primary_ip()?.parse().ok()
+}
+
 fn peer_views(st: &HubState) -> Vec<PeerView> {
     st.peers
         .iter()
@@ -157,7 +172,7 @@ impl HubShare {
             ..Self::with(
                 config_dir,
                 nyx_hub::serve_lan_with,
-                crate::remote::lan_ip,
+                share_lan_ip,
             )
         }
     }
@@ -225,21 +240,24 @@ impl HubShare {
             }
         };
         drop(bound);
-        {
+        let name = {
             let mut st = lock(&self.hub);
             st.sharing = true;
             st.port = port;
             if start_hub_rotates_pair(st.pair.as_ref().map(|p| p.expires_at), now_ms()) {
                 self.rotate(&mut st);
             }
-        }
+            st.device_name.clone()
+        };
         self.persist();
+        self.publish_mdns(&name, port);
         Ok(self.view())
     }
 
     /// Stop sharing: the pairing code goes, so no new computer can pair,
     /// and the paired computers' turns with shared agents stop.
     pub fn stop(&self) -> ShareView {
+        nyx_core::stop_advertise();
         {
             let mut st = lock(&self.hub);
             st.sharing = false;
@@ -248,6 +266,15 @@ impl HubShare {
         self.recheck();
         self.persist();
         self.view()
+    }
+
+    fn publish_mdns(&self, name: &str, port: u16) {
+        let Some(ip) = (self.lan)().map(|ip| ip.to_string()) else {
+            return;
+        };
+        if let Err(e) = nyx_core::advertise_share(name, &ip, port) {
+            eprintln!("fleet share mDNS: {e}");
+        }
     }
 
     /// The agent door looks again at who may reach which agent and stops
@@ -306,15 +333,30 @@ impl HubShare {
         let paired_since_code =
             st.sharing && code.is_empty() && peer_keys(&st) != *lock(&self.at_code);
         let lan = (self.lan)().map(|ip| ip.to_string());
+        let (address, other_networks) = if st.sharing {
+            let primary = hub_pair_url(port, lan.as_deref());
+            let others = if lan.is_some() {
+                nyx_core::share_addresses(port)
+                    .1
+                    .into_iter()
+                    .map(|n| OtherNetworkView {
+                        label: n.label,
+                        address: n.address,
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            (primary, others)
+        } else {
+            (String::new(), Vec::new())
+        };
         ShareView {
             on: st.sharing,
             port,
             code,
-            address: if st.sharing {
-                hub_pair_url(port, lan.as_deref())
-            } else {
-                String::new()
-            },
+            address,
+            other_networks,
             paired_since_code,
             peers: peer_views(&st),
         }

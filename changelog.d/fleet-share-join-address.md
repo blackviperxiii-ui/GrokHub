@@ -1,0 +1,1 @@
+- Fleet sharing shows the full LAN join address next to the code with one Copy for both, lists Tailscale under Other networks, finds nearby shares over mDNS, and names the tried address when a join fails (with a Public network privacy hint on Windows).

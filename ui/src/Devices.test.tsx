@@ -10,6 +10,8 @@ const api = vi.hoisted(() => ({
   startShare: vi.fn<() => Promise<Share>>(),
   stopShare: vi.fn<() => Promise<Share>>(),
   newShareCode: vi.fn<() => Promise<Share>>(),
+  nearbyShares: vi.fn<() => Promise<{ name: string; address: string }[]>>(),
+  shareCopyText: (address: string, code: string) => `${address} ${code}`,
   getHubJoin: vi.fn<() => Promise<HubJoin>>(),
   joinHub: vi.fn<(address: string, code: string) => Promise<HubJoin>>(),
   leaveHub: vi.fn<() => Promise<HubJoin>>(),
@@ -39,10 +41,15 @@ import {
   PAIR_STEP,
   CODE_GONE,
   PAIRED_NOTE,
+  COPY_SHARE,
+  COPIED_SHARE,
+  NEARBY_EMPTY,
+  OTHER_NETWORKS,
   RUN_NOTE,
   SHARE_OFF,
   SIGNED_OUT,
 } from "./Devices";
+import { shareCopyText } from "./api";
 
 const MINUTE = 60_000;
 const NOW = Date.now();
@@ -55,12 +62,21 @@ const ON: Shape = {
     { name: "Safari on iPhone", firstSeen: NOW - 3 * 60 * MINUTE, lastCall: NOW - 5 * MINUTE, chats: 1 },
   ],
 };
-const SHARE_OFF_VIEW: Share = { on: false, port: 18766, code: "", address: "", pairedSinceCode: false, peers: [] };
+const SHARE_OFF_VIEW: Share = {
+  on: false,
+  port: 18766,
+  code: "",
+  address: "",
+  otherNetworks: [],
+  pairedSinceCode: false,
+  peers: [],
+};
 const SHARE_ON_VIEW: Share = {
   on: true,
   port: 18766,
   code: "K7M2QX",
   address: "http://192.168.1.20:18766",
+  otherNetworks: [],
   pairedSinceCode: false,
   peers: [],
 };
@@ -137,7 +153,9 @@ describe("Devices", () => {
     api.startShare.mockReset();
     api.stopShare.mockReset();
     api.newShareCode.mockReset();
+    api.nearbyShares.mockReset();
     api.getShare.mockResolvedValue(SHARE_OFF_VIEW);
+    api.nearbyShares.mockResolvedValue([]);
     api.getHubJoin.mockReset();
     api.joinHub.mockReset();
     api.leaveHub.mockReset();
@@ -305,6 +323,8 @@ describe("Devices", () => {
     api.getDevices.mockResolvedValue(OFF);
     api.startShare.mockResolvedValue(SHARE_ON_VIEW);
     api.stopShare.mockResolvedValue(SHARE_OFF_VIEW);
+    const writeText = vi.fn<(text: string) => Promise<void>>(() => Promise.resolve());
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
     render(<Devices onOpenWebAccess={() => {}} />);
     const card = await screen.findByLabelText("Share");
     expect(await within(card).findByText(SHARE_OFF)).toBeInTheDocument();
@@ -312,13 +332,55 @@ describe("Devices", () => {
     await userEvent.click(within(card).getByRole("button", { name: "Start share" }));
     expect(api.startShare).toHaveBeenCalledTimes(1);
     expect(await screen.findByLabelText("Pairing code")).toHaveTextContent("K7M2QX");
-    expect(card).toHaveTextContent(`${PAIR_STEP} http://192.168.1.20:18766`);
+    expect(screen.getByLabelText("Join address")).toHaveTextContent("http://192.168.1.20:18766");
+    expect(card).toHaveTextContent(PAIR_STEP);
     expect(card).toHaveTextContent("On, port 18766");
+    expect(shareCopyText("http://192.168.1.98:18766", "NLB-ZKU")).toBe(
+      "http://192.168.1.98:18766 NLB-ZKU",
+    );
+
+    await userEvent.click(within(card).getByRole("button", { name: COPY_SHARE }));
+    expect(writeText).toHaveBeenCalledWith("http://192.168.1.20:18766 K7M2QX");
+    expect(await screen.findByRole("status")).toHaveTextContent(COPIED_SHARE);
 
     await userEvent.click(within(card).getByRole("button", { name: "Stop share" }));
     expect(api.stopShare).toHaveBeenCalledTimes(1);
     expect(await within(card).findByText(SHARE_OFF)).toBeInTheDocument();
     expect(screen.queryByLabelText("Pairing code")).toBeNull();
+  });
+
+  it("lists Tailscale under Other networks", async () => {
+    api.getDevices.mockResolvedValue(OFF);
+    api.getShare.mockResolvedValue({
+      ...SHARE_ON_VIEW,
+      address: "http://192.168.1.98:18766",
+      code: "NLB-ZKU",
+      otherNetworks: [{ label: "Tailscale", address: "http://100.104.28.72:18766" }],
+    });
+    render(<Devices onOpenWebAccess={() => {}} />);
+    const card = await screen.findByLabelText("Share");
+    expect(await within(card).findByLabelText("Join address")).toHaveTextContent(
+      "http://192.168.1.98:18766",
+    );
+    expect(within(card).getByLabelText(OTHER_NETWORKS)).toHaveTextContent(
+      "Tailscale: http://100.104.28.72:18766",
+    );
+  });
+
+  it("a nearby share fills the join address and leaves only the code", async () => {
+    api.getDevices.mockResolvedValue(OFF);
+    api.nearbyShares.mockResolvedValue([
+      { name: "Beast", address: "http://192.168.1.98:18766" },
+    ]);
+    render(<Devices onOpenWebAccess={() => {}} />);
+    const card = await screen.findByLabelText("Join");
+    expect(await within(card).findByRole("button", { name: /Beast/ })).toBeInTheDocument();
+    await userEvent.click(within(card).getByRole("button", { name: /Beast/ }));
+    expect(within(card).getByLabelText("Other computer's address")).toHaveValue(
+      "http://192.168.1.98:18766",
+    );
+    expect(within(card).getByLabelText("Other computer's code")).toHaveValue("");
+    expect(within(card).queryByText(NEARBY_EMPTY)).toBeNull();
   });
 
   it("makes a new code and lists a paired computer", async () => {
