@@ -290,7 +290,7 @@ describe("hasPage", () => {
 });
 
 describe("the grouped rail", () => {
-  it("puts every desktop page on the rail, in group order, with no More list", () => {
+  it("puts every desktop page in railViews, in group order", () => {
     expect(railViews(DESKTOP)).toEqual([
       "home",
       "objectives",

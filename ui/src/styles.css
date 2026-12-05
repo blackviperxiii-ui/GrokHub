@@ -1090,9 +1090,9 @@ button.pill:focus-visible {
 }
 
 /* The left rail: icons only (each label stays for screen readers and the
-   tooltip), More and Settings at the foot. It is never a scroll box:
-   WebKitGTK's hit test misses buttons inside one, so no item would take a
-   click. Short windows shrink the buttons instead (below). */
+   tooltip), More in the scroll stack, Settings at the foot. It is never a
+   scroll box: WebKitGTK's hit test misses buttons inside one, so no item
+   would take a click. Short windows shrink the buttons instead (below). */
 .rail {
   display: flex;
   flex-direction: column;
