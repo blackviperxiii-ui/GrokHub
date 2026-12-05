@@ -281,6 +281,12 @@ describe("styles.css Code tab layout", () => {
     expect(rule(CSS, ".code-editor-host .cm-editor.cm-focused {")).toBe(
       ".code-editor-host .cm-editor.cm-focused { outline: none; }",
     );
+    expect(rule(CSS, ".code-editor-host .cm-panel.cm-search {")).toBe(
+      ".code-editor-host .cm-panel.cm-search { background: var(--bg); color: var(--text); font-family: inherit; }",
+    );
+    expect(rule(CSS, ".code-editor-host .cm-searchMatch {")).toBe(
+      ".code-editor-host .cm-searchMatch { background: color-mix(in srgb, var(--steel) 35%, transparent); }",
+    );
   });
 });
 

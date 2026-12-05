@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { closeBrackets, closeBracketsKeymap } from "@codemirror/autocomplete";
 import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands";
 import { bracketMatching, HighlightStyle, indentOnInput, StreamLanguage, syntaxHighlighting } from "@codemirror/language";
+import { highlightSelectionMatches, search, searchKeymap } from "@codemirror/search";
 import { tags } from "@lezer/highlight";
 import { EditorState, type Extension } from "@codemirror/state";
 import { drawSelection, EditorView, highlightActiveLine, keymap, lineNumbers } from "@codemirror/view";
@@ -204,10 +206,15 @@ export default function CodeEditor({
         highlightActiveLine(),
         indentOnInput(),
         bracketMatching(),
+        closeBrackets(),
+        search(),
+        highlightSelectionMatches(),
         syntaxHighlighting(HIGHLIGHT),
         keymap.of([
           { key: "Mod-s", preventDefault: true, run: () => (saveRef.current(), true) },
           indentWithTab,
+          ...closeBracketsKeymap,
+          ...searchKeymap,
           ...defaultKeymap,
           ...historyKeymap,
         ]),
