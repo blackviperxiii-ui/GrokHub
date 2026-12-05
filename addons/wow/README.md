@@ -1,10 +1,10 @@
 # Nyx Agent addon for World of Warcraft
 
-Nyx Agent ships this addon inside the app and installs it for you: Library → World of Warcraft → **Install addon**, or **Install addon in all versions** when you have more than one. It copies this folder into each WoW flavor's `Interface/AddOns/NyxAgent` and keeps it up to date when Nyx Agent updates. **Remove addon** deletes only that folder.
+Nyx Agent ships this addon inside the app and keeps it installed for you. When it finds a Battle.net WoW install (Windows, macOS, or Linux under Proton / Wine), it copies this folder into each flavor's `Interface/AddOns/NyxAgent` and quietly replaces an older app-owned copy. Type `/reload` in game after an update (restart WoW the first time so it loads). **Remove addon** deletes only that folder; opening the WoW page again puts it back.
 
 ## Which versions
 
-One copy loads on Retail and every Classic flavor: Mists of Pandaria Classic, TBC Classic Anniversary, Classic Era, and their PTR and beta clients. The `## Interface:` line lists each live build number, so no flavor marks it out of date.
+One copy loads on Retail and every Classic flavor: Mists of Pandaria Classic, TBC Classic Anniversary, Classic Era, WoW Forever, Titan Reforged, and their PTR and beta clients. The `## Interface:` line lists each live build number, so no flavor marks it out of date.
 
 Retail gets the most data. Classic has no Mythic+, Great Vault, renown, specializations or mount journal on most flavors, so the addon reads what Classic does have: professions from the skill list, your talent trees in place of a spec (for example `Arcane (40/21/0)`), reputations, currencies, quests and everything else below that the flavor offers. Anything a flavor lacks is left out.
 
@@ -20,7 +20,7 @@ In game it says hello in chat when you log in, and on Retail shows up in the min
 
 The Nyx Agent app follows finished Mythic+ keys and boss pulls through the combat log file WoW writes after you type `/combatlog`. When you enter a dungeon, a raid or a Mythic+ key with combat logging off, the addon says so once in your chat window. It only asks the game whether logging is on and never turns it on for you. Type `/nyxagent logreminder` to turn the reminder off, and again to turn it back on.
 
-WoW finds new addons only when it starts, so quit and restart WoW after installing. WoW writes saved variables only on logout, exit or `/reload`, so new data shows up in Nyx Agent after one of those.
+WoW finds new addons only when it starts, so quit and restart WoW after the first install. WoW writes saved variables only on logout, exit or `/reload`, so new data shows up in Nyx Agent after one of those.
 
 ## Install by hand
 

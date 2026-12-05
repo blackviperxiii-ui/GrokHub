@@ -47,15 +47,6 @@ export function Wow() {
       <p className="card-status">{view.caption}</p>
       {view.logging && <p className="card-status">{view.logging}</p>}
       {view.watcherNote && <p className="card-status">{view.watcherNote}</p>}
-      {view.installAll && view.flavors[0] && (
-        <button
-          type="button"
-          disabled={busy}
-          onClick={() => void run(view.flavors[0].install, view.flavors[0].flavor, "install_all")}
-        >
-          {view.installAll}
-        </button>
-      )}
       {view.flavors.map((f) => (
         <div key={`${f.install}:${f.flavor}`} className="game-screen-row">
           <p className="card-status">
@@ -65,17 +56,7 @@ export function Wow() {
             <button
               type="button"
               disabled={busy}
-              onClick={() =>
-                void run(
-                  f.install,
-                  f.flavor,
-                  f.action === "Remove addon"
-                    ? "remove"
-                    : f.action === "Update addon"
-                      ? "update"
-                      : "install",
-                )
-              }
+              onClick={() => void run(f.install, f.flavor, "remove")}
             >
               {f.action}
             </button>

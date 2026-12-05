@@ -28,7 +28,7 @@
 -- back to the older API Classic clients have, so every flavor saves what
 -- it can and nothing errors where an API is missing.
 
-local ADDON_VERSION = "1.3.0"
+local ADDON_VERSION = "1.4.0"
 local MAX_EVENTS = 100
 local MAX_LIST = 60
 -- Seconds to wait after a change before reading, so a burst of events
@@ -44,8 +44,11 @@ local greeted = false
 local remindedFor = nil
 
 -- Retail 12.0 can hand addons "secret" values; those can't be stored, so
--- they are skipped.
+-- they are skipped. Prefer scrubsecretvalues when the client has it.
 local function plain(v)
+  if scrubsecretvalues then
+    return scrubsecretvalues(v)
+  end
   if issecretvalue and issecretvalue(v) then
     return nil
   end
@@ -58,11 +61,11 @@ local function try(fn, ...)
   if type(fn) ~= "function" then
     return nil
   end
-  local out = { pcall(fn, ...) }
-  if not out[1] then
+  local ok, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10 = pcall(fn, ...)
+  if not ok then
     return nil
   end
-  return unpack(out, 2, table.maxn(out))
+  return r1, r2, r3, r4, r5, r6, r7, r8, r9, r10
 end
 
 local function db()
@@ -611,12 +614,14 @@ f:SetScript("OnEvent", function(_, event, ...)
       c.playedLevel = plain(thisLevel) or c.playedLevel
     end
   elseif event == "ENCOUNTER_END" then
+    -- 12.0.7 added encounterUnitStatus after success; keep reading the
+    -- first five values so older clients still work.
     local id, name, difficulty, size, success = ...
     push(success == 1 and "kill" or "wipe", {
-      encounter = id,
-      name = name,
-      difficulty = difficulty,
-      size = size,
+      encounter = plain(id),
+      name = plain(name),
+      difficulty = plain(difficulty),
+      size = plain(size),
     })
     dirty = true
   elseif event == "CHALLENGE_MODE_START" then

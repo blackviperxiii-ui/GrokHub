@@ -38,18 +38,16 @@ fn wow_view_lists_flavors_and_empty_saved() {
     assert!(view.caption.contains("Retail"));
     assert!(view.caption.contains("Battle.net"));
     assert_eq!(view.flavors.len(), 1);
-    assert_eq!(
-        view.flavors[0].addon_line,
-        format!(
-            "{} addon not installed",
-            nyx_core::brand::product_name()
-        )
-    );
-    assert_eq!(view.flavors[0].action.as_deref(), Some("Install addon"));
+    assert!(view.flavors[0].addon_line.starts_with(&format!(
+        "{} addon ",
+        nyx_core::brand::product_name()
+    )));
+    assert_eq!(view.flavors[0].action.as_deref(), Some("Remove addon"));
     assert_eq!(
         view.flavors[0].empty_saved.as_deref(),
         Some(WOW_EMPTY_SAVED)
     );
+    assert!(view.note.contains("/reload"));
     assert!(view.watcher_note.is_none());
     let _ = fs::remove_dir_all(&root);
 }
@@ -78,25 +76,26 @@ fn wow_install_and_remove_addon_updates_the_row() {
         prefix: None,
     }];
     let before = wow_view_from(&games, true, None, SystemTime::UNIX_EPOCH);
-    assert_eq!(before.flavors[0].action.as_deref(), Some("Install addon"));
-
-    wow_addon::install(&install, &WowFlavor::Retail.dir(&install)).expect("install");
-    let mid = wow_view_from(&games, true, None, SystemTime::UNIX_EPOCH);
-    assert!(mid.flavors[0]
-        .addon_line
-        .starts_with(&format!("{} addon ", nyx_core::brand::product_name())));
-    assert_eq!(mid.flavors[0].action.as_deref(), Some("Remove addon"));
+    assert_eq!(before.flavors[0].action.as_deref(), Some("Remove addon"));
+    assert!(before.note.contains("/reload"));
+    assert!(addon_dir_installed(&install));
 
     wow_addon::remove(&WowFlavor::Retail.dir(&install)).expect("remove");
     let after = wow_view_from(&games, true, None, SystemTime::UNIX_EPOCH);
-    assert_eq!(
-        after.flavors[0].addon_line,
-        format!(
-            "{} addon not installed",
-            nyx_core::brand::product_name()
-        )
-    );
+    // Reading the view installs again on its own.
+    assert_eq!(after.flavors[0].action.as_deref(), Some("Remove addon"));
+    assert!(addon_dir_installed(&install));
     let _ = fs::remove_dir_all(&root);
+}
+
+fn addon_dir_installed(install: &Path) -> bool {
+    WowFlavor::Retail
+        .dir(install)
+        .join("Interface")
+        .join("AddOns")
+        .join(wow_addon::FOLDER)
+        .join("NyxAgent.toc")
+        .is_file()
 }
 
 #[test]
