@@ -24,6 +24,7 @@
     "shot:card-0-154": "node e2e/card-0-154-tooltips-shot.mjs",
     "shot:card-0-155": "node e2e/card-0-155-content-visibility.mjs",
     "shot:card-0-158": "node e2e/card-0-158-fuzzy-palette-shot.mjs",
+    "shot:card-0-162": "node e2e/card-0-162-firstrun-lean-rail-shot.mjs",
     "shot:card-0-164": "node e2e/card-0-164-error-card-shot.mjs",
     "layout-sweep": "node e2e/layout-sweep.mjs",
     "colorshare": "node e2e/colorshare.mjs"

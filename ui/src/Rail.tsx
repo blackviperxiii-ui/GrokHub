@@ -1,19 +1,25 @@
-// The left rail lists every page in collapsible groups, with pins at the top.
-// Settings stays at the foot. A page that is not in the groups still gets a
-// temporary slot while it is open so the rail marks where you are.
-import { type KeyboardEvent, type MouseEvent } from "react";
+// The left rail lists pages in collapsible groups, with pins at the top.
+// Default shows Core and You; More reveals Work, Make and PC. Settings stays
+// at the foot. A page that is not in the visible groups still gets a temporary
+// slot while it is open so the rail marks where you are.
+import { useEffect, useState, type KeyboardEvent, type MouseEvent } from "react";
 import type { Capabilities, Profile } from "./api";
 import { Tooltip } from "./features/floating/Tooltip";
 import { railSections, railViews, VIEW_LABELS, type RailSectionId, type View } from "./Palette";
+import { OVERFLOW_RAIL_SECTIONS, PRIMARY_RAIL_SECTIONS } from "./railPrefs";
 import { Avatar } from "./Profile";
 import { TabIcon } from "./TabIcon";
 
 const STEP: Record<string, 1 | -1> = { ArrowDown: 1, ArrowRight: 1, ArrowUp: -1, ArrowLeft: -1 };
+const PHONE_RAIL = "(max-width: 600px)";
 
 /** Page buttons on the rail; section headers stay on Tab, not arrows. */
 function pageButtons(nav: HTMLElement): HTMLButtonElement[] {
   return [...nav.querySelectorAll<HTMLButtonElement>("button")].filter(
-    (b) => getComputedStyle(b).display !== "none" && !b.classList.contains("rail-section-toggle"),
+    (b) =>
+      getComputedStyle(b).display !== "none" &&
+      !b.classList.contains("rail-section-toggle") &&
+      !b.classList.contains("rail-more"),
   );
 }
 
@@ -57,11 +63,31 @@ export function Rail({
   profile?: Profile | null;
   onProfile?: () => void;
 }) {
+  const [moreOpen, setMoreOpen] = useState(false);
+  const [phoneRail, setPhoneRail] = useState(false);
+  useEffect(() => {
+    if (typeof window.matchMedia !== "function") return;
+    const mq = window.matchMedia(PHONE_RAIL);
+    const sync = () => setPhoneRail(mq.matches);
+    sync();
+    mq.addEventListener("change", sync);
+    return () => mq.removeEventListener("change", sync);
+  }, []);
   const opts = { pinned: [...pinned] };
   const rail = railViews(caps, opts);
   const top = rail.filter((name) => name !== "settings");
-  const slot = rail.includes(view) ? null : view;
   const sections = railSections(caps, opts);
+  const primary = sections.filter((section) => PRIMARY_RAIL_SECTIONS.includes(section.id));
+  const overflow = sections.filter((section) => OVERFLOW_RAIL_SECTIONS.includes(section.id));
+  const overflowViews = new Set(overflow.flatMap((section) => section.views));
+  const visibleViews = new Set<View>([
+    ...pinned.filter((name) => name !== "settings"),
+    ...primary.flatMap((section) => section.views),
+    ...(moreOpen ? [...overflowViews] : []),
+  ]);
+  // Open page not in the visible groups (palette jump into overflow while More
+  // is shut, or a page outside the catalog) gets a temporary slot.
+  const slot = visibleViews.has(view) || view === "settings" ? null : view;
   const pinnedSet = new Set(pinned);
   const folded = new Set(collapsed);
 
@@ -69,6 +95,28 @@ export function Rail({
   const pinnedTop = pinned.filter((name) => topSet.has(name));
   const mobileViews = new Set<View>(["home", "chat", "workboard", caps.pulse ? "pulse" : "automations"]);
   if (view !== "settings") mobileViews.add(view);
+  const moreCount = overflow.reduce((n, section) => n + section.views.length, 0);
+
+  function renderSection(section: (typeof sections)[number]) {
+    const open = !folded.has(section.id);
+    return (
+      <div key={section.id} className="rail-section" data-section={section.id}>
+        <Tooltip label={section.label} placement="right">
+          <button
+            type="button"
+            className="rail-section-toggle"
+            aria-label={section.label}
+            aria-expanded={open}
+            onClick={() => onToggleSection(section.id)}
+          >
+            <span aria-hidden="true">{open ? "▾" : "▸"}</span>
+            <span className="rail-section-label">{section.label}</span>
+          </button>
+        </Tooltip>
+        {open && section.views.map((name) => renderItem(name))}
+      </div>
+    );
+  }
 
   function renderItem(name: View) {
     function onContext(event: MouseEvent) {
@@ -106,30 +154,39 @@ export function Rail({
     );
   }
 
+  // Phone bottom tabs need Workboard (or Automations) even when More is shut.
+  const phoneExtras =
+    phoneRail && !moreOpen
+      ? [...overflowViews].filter((name) => mobileViews.has(name) && name !== slot)
+      : [];
+
   return (
     <nav className="rail rail-advanced" aria-label="Views" onKeyDown={onArrows}>
       <div className="rail-sections-scroll">
         {pinnedTop.map((name) => renderItem(name))}
-        {sections.map((section) => {
-          const open = !folded.has(section.id);
-          return (
-            <div key={section.id} className="rail-section" data-section={section.id}>
-              <Tooltip label={section.label} placement="right">
-                <button
-                  type="button"
-                  className="rail-section-toggle"
-                  aria-label={section.label}
-                  aria-expanded={open}
-                  onClick={() => onToggleSection(section.id)}
-                >
-                  <span aria-hidden="true">{open ? "▾" : "▸"}</span>
-                  <span className="rail-section-label">{section.label}</span>
-                </button>
-              </Tooltip>
-              {open && section.views.map((name) => renderItem(name))}
-            </div>
-          );
-        })}
+        {primary.map(renderSection)}
+        {overflow.length > 0 && (
+          <Tooltip label="More" placement="right">
+            <button
+              type="button"
+              className="rail-more"
+              aria-label="More"
+              aria-expanded={moreOpen}
+              data-mobile-nav="true"
+              onClick={() => setMoreOpen((open) => !open)}
+            >
+              <TabIcon view="more" size={20} />
+              <span className="rail-label">More</span>
+              {!moreOpen && moreCount > 0 && (
+                <span className="rail-more-count" aria-hidden="true">
+                  {moreCount}
+                </span>
+              )}
+            </button>
+          </Tooltip>
+        )}
+        {moreOpen && overflow.map(renderSection)}
+        {phoneExtras.map((name) => renderItem(name))}
         {slot && renderItem(slot)}
       </div>
       <div className="rail-end">

@@ -313,9 +313,13 @@ const DESKTOP: Capabilities = {
   library: true,
 };
 
-/** Page buttons on the rail (mode / section chrome stay out of this list). */
+/** Page buttons on the rail (mode / section / More chrome stay out of this list). */
 function isPageRailButton(item: HTMLElement) {
-  return !item.classList.contains("rail-mode-btn") && !item.classList.contains("rail-section-toggle");
+  return (
+    !item.classList.contains("rail-mode-btn") &&
+    !item.classList.contains("rail-section-toggle") &&
+    !item.classList.contains("rail-more")
+  );
 }
 
 /** The rail's items, top to bottom, by their (visually hidden) labels. */
@@ -335,7 +339,12 @@ function view(name: string) {
 /** Opens a page from the grouped rail, after capabilities have painted it. */
 async function openPage(name: string) {
   const nav = await screen.findByRole("navigation", { name: "Views" });
-  await userEvent.click(await within(nav).findByRole("button", { name }));
+  let button = within(nav).queryByRole("button", { name });
+  if (!button) {
+    await userEvent.click(within(nav).getByRole("button", { name: "More" }));
+    button = await within(nav).findByRole("button", { name });
+  }
+  await userEvent.click(button);
 }
 
 describe("App", () => {
@@ -350,21 +359,41 @@ describe("App", () => {
     ]);
   });
 
-  it("puts every page in the five groups, with no Simple or Advanced switch, and hands Settings the report", async () => {
+  it("defaults to Core and You, reveals the rest from More, and hands Settings the report", async () => {
     api.getCapabilities.mockResolvedValue(DESKTOP);
     render(<App />);
     await userEvent.click(await screen.findByRole("button", { name: "Pulse" }));
     expect(await screen.findByText("Pulse page")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Simple" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Advanced" })).not.toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "More" })).not.toBeInTheDocument();
-    for (const group of ["Core", "Work", "Make", "You", "PC"]) {
+    for (const group of ["Core", "You"]) {
+      expect(screen.getByRole("button", { name: group })).toHaveAttribute("aria-expanded", "true");
+    }
+    expect(screen.queryByRole("button", { name: "Work" })).not.toBeInTheDocument();
+    expect(rail()).toEqual([
+      "Home",
+      "Chat",
+      "Library",
+      "Personal",
+      "Pulse",
+      "Journal",
+      "Meetings",
+      "History",
+      "Settings",
+    ]);
+    await userEvent.click(screen.getByRole("button", { name: "More" }));
+    for (const group of ["Work", "Make", "PC"]) {
       expect(screen.getByRole("button", { name: group })).toHaveAttribute("aria-expanded", "true");
     }
     expect(rail()).toEqual([
       "Home",
       "Chat",
       "Library",
+      "Personal",
+      "Pulse",
+      "Journal",
+      "Meetings",
+      "History",
       "Workboard",
       "Automations",
       "Agents",
@@ -373,11 +402,6 @@ describe("App", () => {
       "Skills",
       "MCPs & Connectors",
       "Marketplace",
-      "Personal",
-      "Pulse",
-      "Journal",
-      "Meetings",
-      "History",
       "Devices",
       "Fleet",
       "Updates & Drivers",
@@ -414,7 +438,7 @@ describe("App", () => {
     expect(rail()[0]).toBe("Home");
     expect(view("Chat")).toHaveAttribute("aria-current", "page");
     expect(screen.queryByText(/Home page/)).toBeNull();
-    expect(rail()).toContain("Objectives");
+    expect(rail()).not.toContain("Objectives");
     await userEvent.click(screen.getByRole("button", { name: "Home" }));
     expect(await screen.findByText("Home page for the last chat")).toBeVisible();
     await userEvent.click(screen.getByRole("button", { name: "Objectives tile" }));
@@ -423,7 +447,7 @@ describe("App", () => {
     expect(view("Home")).toHaveAttribute("aria-current", "page");
   });
 
-  it("marks the open page on the rail and keeps every other page there", async () => {
+  it("marks the open page on the rail and keeps overflow pages after More", async () => {
     api.getCapabilities.mockResolvedValue(DESKTOP);
     render(<App />);
     await screen.findByRole("button", { name: "Pulse" });
@@ -569,6 +593,20 @@ describe("App", () => {
     expect(rail()).toEqual([
       "Home",
       "Chat",
+      "Personal",
+      "Journal",
+      "Meetings",
+      "History",
+      "Settings",
+    ]);
+    await userEvent.click(screen.getByRole("button", { name: "More" }));
+    expect(rail()).toEqual([
+      "Home",
+      "Chat",
+      "Personal",
+      "Journal",
+      "Meetings",
+      "History",
       "Workboard",
       "Automations",
       "Agents",
@@ -576,10 +614,6 @@ describe("App", () => {
       "Objectives",
       "Skills",
       "MCPs & Connectors",
-      "Personal",
-      "Journal",
-      "Meetings",
-      "History",
       "Updates & Drivers",
       "Settings",
     ]);
@@ -589,18 +623,7 @@ describe("App", () => {
     api.getCapabilities.mockResolvedValue({ ...api.CORE_ONLY, remote: true });
     render(<App />);
     await waitFor(() => expect(api.getCapabilities).toHaveBeenCalled());
-    expect(rail()).toEqual([
-      "Home",
-      "Chat",
-      "Workboard",
-      "Automations",
-      "Agents",
-      "Objectives",
-      "Skills",
-      "MCPs & Connectors",
-      "Personal",
-      "Settings",
-    ]);
+    expect(rail()).toEqual(["Home", "Chat", "Personal", "Settings"]);
     expect(rail()).not.toContain("Journal");
     expect(rail()).not.toContain("History");
     await openPage("Workboard");
@@ -805,9 +828,10 @@ describe("App", () => {
     expect(await screen.findByRole("button", { name: "Mods" })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Simple" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Advanced" })).not.toBeInTheDocument();
+    expect(rail()[0]).toBe("Mods");
+    await userEvent.click(screen.getByRole("button", { name: "More" }));
     expect(screen.getByRole("button", { name: "PC" })).toHaveAttribute("aria-expanded", "false");
     expect(screen.queryByRole("button", { name: "Devices" })).not.toBeInTheDocument();
-    expect(rail()[0]).toBe("Mods");
     localStorage.removeItem("shell.railPrefs");
   });
 

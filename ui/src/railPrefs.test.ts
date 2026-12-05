@@ -1,5 +1,12 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { DEFAULT_RAIL_PREFS, loadRailPrefs, RAIL_PREFS_EVENT, saveRailPrefs } from "./railPrefs";
+import {
+  DEFAULT_RAIL_PREFS,
+  loadRailPrefs,
+  OVERFLOW_RAIL_SECTIONS,
+  PRIMARY_RAIL_SECTIONS,
+  RAIL_PREFS_EVENT,
+  saveRailPrefs,
+} from "./railPrefs";
 
 afterEach(() => {
   localStorage.clear();
@@ -9,6 +16,8 @@ describe("railPrefs", () => {
   it("loads empty pins and folds when nothing is stored", () => {
     expect(loadRailPrefs()).toEqual({ pinned: [], collapsed: [] });
     expect(DEFAULT_RAIL_PREFS).toEqual({ pinned: [], collapsed: [] });
+    expect(PRIMARY_RAIL_SECTIONS).toEqual(["core", "you"]);
+    expect(OVERFLOW_RAIL_SECTIONS).toEqual(["work", "make", "pc"]);
   });
 
   it("round-trips pins and folds and drops a settings pin", () => {
