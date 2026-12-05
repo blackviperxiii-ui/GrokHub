@@ -103,7 +103,17 @@ describe("styles.css OS-dark fallback", () => {
   it("matches the Ops Dark theme", () => {
     const fallback = block(':root:not([data-theme="light"])');
     const ops = block(':root[data-theme="dark"],\n:root[data-theme="ops-dark"]');
-    for (const name of ["--bg", "--panel", "--text", "--muted", "--danger", "--danger-text"]) {
+    for (const name of [
+      "--bg",
+      "--panel",
+      "--raised",
+      "--text",
+      "--muted",
+      "--accent",
+      "--field-border",
+      "--danger",
+      "--danger-text",
+    ]) {
       expect(resolve(fallback, name), name).toBe(resolve(ops, name));
     }
   });
