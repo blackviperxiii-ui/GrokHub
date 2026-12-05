@@ -1108,8 +1108,10 @@ mod tests {
     /// 13_272) and keeps `connection_list` + `connection_reload` on `plan/ask`.
     /// Order 0.117691 adds eager read-only `board_cards` (604-byte schema ->
     /// chat/agent 13_941). Slice 2.4 adds eager `connection_find` (+768 bytes
-    /// -> chat/agent 14_709, plan/ask 9_968, background 10_114). To raise a
-    /// budget, rerun this test and name the delta in the PR.
+    /// -> chat/agent 14_709, plan/ask 9_968, background 10_114). #2710 lengthens
+    /// shell `outside_sandbox` (+122 bytes -> chat/agent 14_831, background
+    /// 10_236; plan/ask stays under 9_968). To raise a budget, rerun this test
+    /// and name the delta in the PR.
     #[test]
     fn eager_schema_payload_stays_within_budget_per_profile() {
         use super::super::set::ToolSet;
@@ -1119,20 +1121,20 @@ mod tests {
                 "chat",
                 profile(PermMode::Auto, false, true),
                 full.clone(),
-                14_709,
+                14_831,
             ),
             (
                 "agent",
                 profile(PermMode::Always, false, true),
                 full.clone(),
-                14_709,
+                14_831,
             ),
             ("plan/ask", profile(PermMode::Auto, true, true), full, 9_968),
             (
                 "background",
                 profile(PermMode::Auto, false, false),
                 ToolSet::background(),
-                10_114,
+                10_236,
             ),
         ];
         for (label, gate, set, budget) in cases {
