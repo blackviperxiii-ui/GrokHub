@@ -29,6 +29,19 @@ npm run colorshare -- --dir e2e/shots --baseline e2e/shots-before
 
 Linux CI runs this as the non-required `ui-shots` job (`continue-on-error: true`), split into three parallel parts with `SHOTS_PART=1/3` to `3/3`. Each part runs its share of the screens and fails if it skips one of its own; without `SHOTS_PART` one run does them all. Each part uploads its own `ui-shots-N` artifact.
 
+## WebKit smoke + axe + screenshots (Order 0.171, local-only)
+
+Playwright WebKit project under `e2e/pw/`: boots the stubbed shell, walks Chat / Home / Pulse / Code / Settings with `@axe-core/playwright`, and keeps `toHaveScreenshot` baselines for first-run and the error card.
+
+```sh
+cd ui
+npx playwright install webkit
+npm run test:pw                 # smoke + axe + screenshot compare
+npm run test:pw:update          # rewrite committed baselines
+```
+
+Baselines live next to the specs as `*-snapshots/`. CI does not run this; proof is local.
+
 ## Other
 
 - `npm run web` — Phase 5 web-app smoke against a mocked desktop
