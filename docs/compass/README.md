@@ -26,6 +26,7 @@ The format follows Meta's "compass, not encyclopedia" write-up (Engineering at M
 | [print-alerts](print-alerts.md) | Command Centre card 60: LAN 3D printer finish/fail Pulse alerts |
 | [home-assistant](home-assistant.md) | Order 973: first-class Home Assistant list/read/control with consent |
 | [home-lan](home-lan.md) | Order 0.143: read-only Matter/Thread mDNS scan and Thread doctor |
+| [matter-sidecar](matter-sidecar.md) | Order 0.144: Matter controller sidecar, lazy download, sealed fabric credentials |
 | [hobby-paths](hobby-paths.md) | Know me hobby learning paths: opt-in tips, progress, Pulse cards |
 | [personalities](personalities.md) | voices, the 18+ heat dial, dynamic chat and the quip bank |
 | [voice](voice.md) | voice mode: open mic, streaming speech-to-text, spoken replies, barge-in |

@@ -1,0 +1,22 @@
+{
+  "name": "nyx-matter-controller",
+  "version": "0.18.1-1",
+  "private": true,
+  "type": "module",
+  "description": "Nyx Agent Matter controller sidecar (matter.js 0.18.x) over stdio JSON-RPC",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "start": "node --experimental-strip-types src/main.ts",
+    "test:virtual": "MATTER_VIRTUAL=1 node --experimental-strip-types src/main.ts"
+  },
+  "dependencies": {
+    "@matter/general": "0.18.1",
+    "@matter/main": "0.18.1",
+    "@matter/node": "0.18.1",
+    "@matter/nodejs": "0.18.1",
+    "@matter/protocol": "0.18.1",
+    "@matter/types": "0.18.1"
+  }
+}
