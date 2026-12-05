@@ -31,10 +31,11 @@ pub struct ChangeRowsView {
     pub groups: Vec<Group>,
 }
 
-const KINDS: [(ChangeKind, &str); 3] = [
+const KINDS: [(ChangeKind, &str); 4] = [
     (ChangeKind::Skill, "Skills"),
     (ChangeKind::Connection, "Connections"),
     (ChangeKind::Automation, "Automations"),
+    (ChangeKind::Device, "Devices"),
 ];
 
 pub fn heading() -> String {
@@ -46,7 +47,7 @@ pub fn heading() -> String {
 
 pub fn empty_line() -> String {
     format!(
-        "Nothing to undo. When {} changes a skill, connection or automation on its own, it shows here with Undo and Keep.",
+        "Nothing to undo. When {} changes a skill, connection, automation or device on its own, it shows here with Undo and Keep.",
         nyx_core::brand::product_name()
     )
 }

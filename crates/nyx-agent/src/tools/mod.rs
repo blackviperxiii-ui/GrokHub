@@ -12,6 +12,7 @@ mod glob;
 mod grep;
 pub(crate) mod hangout;
 pub(crate) mod home_assistant;
+pub(crate) mod home_device_change;
 mod html_md;
 mod list_dir;
 pub(crate) mod local_ai;
@@ -294,10 +295,17 @@ pub fn dispatch_for_job(
         local_ai::SELFTEST => local_ai::selftest(&args),
         mods::PREPARE => mods::run(name, &args),
         home_assistant::CALL_SERVICE
-        | home_assistant::UNLOCK
-        | home_assistant::LOCK
-        | home_assistant::OPEN_COVER
-        | home_assistant::DISARM => home_assistant::run(name, &args),
+            | home_assistant::SET_POWER
+            | home_assistant::SET_LEVEL
+            | home_assistant::SET_COLOR
+            | home_assistant::SET_TEMPERATURE
+            | home_assistant::UNLOCK
+            | home_assistant::LOCK
+            | home_assistant::OPEN_COVER
+            | home_assistant::CLOSE_COVER
+            | home_assistant::ARM
+            | home_assistant::DISARM
+            | home_assistant::RUN_SCENE => home_assistant::run(name, &args),
         crate::repair::APPLY_TOOL => crate::repair::apply_tool_run(&args),
         crate::repair::UNDO_TOOL => crate::repair::undo_tool_run(&args),
         "web_fetch" => web_fetch::run_with_ports(&args, ctx.workspace),
@@ -466,8 +474,9 @@ fn dispatch_readonly(ctx: &ToolCtx<'_>, name: &str, args: &Value) -> ToolOutput 
         ptc::NAME => ptc::run(ctx, args),
         mods::SEARCH | mods::DETAIL | mods::INSTALLED => mods::run(name, args),
         home_assistant::LIST_ENTITIES
-        | home_assistant::GET_STATE
-        | home_assistant::LIST_SERVICES => home_assistant::run(name, args),
+            | home_assistant::LIST_DEVICES
+            | home_assistant::GET_STATE
+            | home_assistant::LIST_SERVICES => home_assistant::run(name, args),
         other => ToolOutput::err(format!("{READ_ONLY_PHASE}: `{other}` is not available.")),
     }
 }

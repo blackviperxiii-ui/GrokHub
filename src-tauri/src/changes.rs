@@ -265,6 +265,14 @@ pub fn undo(config_dir: &Path, kind: ChangeKind, id: &str, click: bool) -> Resul
             }
             done
         }
+        ChangeKind::Device => hx::undo_change(
+            config_dir,
+            &nyx_agent::HomeDeviceTarget {
+                config_dir,
+                entity_id: id,
+            },
+            ask,
+        )?,
         _ => return Err("That kind of change can't be undone here.".into()),
     };
     Ok(revert_line(kind, id, &done))
