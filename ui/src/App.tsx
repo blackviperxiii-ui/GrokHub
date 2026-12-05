@@ -132,7 +132,8 @@ const CLOCK_SHARE_MS = 5 * 60 * 1000;
 
 /** A page that stays mounted once it has opened. Hidden, it keeps its state
  * (a half-typed form stays) and its effects stop; they run again when it
- * shows, so its lists reload. */
+ * shows, so its lists reload. Reload is read-only: Connectors never closes
+ * app-level MCP clients on hide or remount. */
 function Page({ shown, children }: { shown: boolean; children: ReactNode }) {
   return (
     <Activity mode={shown ? "visible" : "hidden"}>
