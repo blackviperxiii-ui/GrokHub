@@ -308,6 +308,13 @@ function localAi(state: string, on: boolean): LocalAiView {
 
 describe("Chat", () => {
   beforeEach(() => {
+    // Stream text batches per animation frame; run the frame sync so existing
+    // emit→assert tests keep seeing the concatenated bubble immediately.
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      cb(performance.now());
+      return 1;
+    });
+    vi.spyOn(window, "cancelAnimationFrame").mockImplementation(() => {});
     api.getDeviceGlance.mockReset().mockResolvedValue(null);
     api.getLocalAi.mockReset().mockRejectedValue(new Error("no local AI here"));
     localStorage.removeItem(DISMISSED_KEY);
@@ -1936,6 +1943,33 @@ describe("Chat", () => {
     expect(report.compareDocumentPosition(reply) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 
+  it("batches text chunks that arrive before one animation frame into one bubble update", async () => {
+    const frames: FrameRequestCallback[] = [];
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      frames.push(cb);
+      return frames.length;
+    });
+    vi.spyOn(window, "cancelAnimationFrame").mockImplementation((id) => {
+      frames[id - 1] = () => {};
+    });
+
+    const finish = holdTurn();
+    render(<Chat onOpenSettings={() => {}} />);
+    const id = await startTurn("batch me");
+    // Scroll/layout may have queued frames during mount; only count stream frames.
+    const before = frames.length;
+    emit(id, { kind: "text", text: "one" });
+    emit(id, { kind: "text", text: "two" });
+    emit(id, { kind: "text", text: "three" });
+    expect(screen.queryByText("onetwothree")).toBeNull();
+    expect(frames.length - before).toBe(1);
+    act(() => {
+      frames[frames.length - 1]?.(performance.now());
+    });
+    expect(await screen.findByText("onetwothree")).toBeInTheDocument();
+    finish();
+  });
+
   it("a turn's end retires its own cards but leaves a helper's question open", async () => {
     const finish = holdTurn();
     render(<Chat onOpenSettings={() => {}} />);
@@ -2138,6 +2172,12 @@ describe("applyEvent", () => {
       "Hey there.",
       "Rough week, sorry you're sick.",
     ]);
+  });
+
+  it("does not collapse a mid-stream append that lacks . ! ?", () => {
+    let items: Item[] = [{ kind: "assistant", text: "haha", streaming: true }];
+    items = applyEvent(items, { kind: "text", text: "haha" });
+    expect(items).toEqual([{ kind: "assistant", text: "hahahaha", streaming: true }]);
   });
 
   it("drops a failed draft so one bubble shows only the final attempt", () => {

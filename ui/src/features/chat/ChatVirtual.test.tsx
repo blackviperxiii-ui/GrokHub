@@ -99,6 +99,11 @@ describe("Chat message list virtualization", () => {
   const origScrollHeightDesc = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollHeight");
 
   beforeEach(() => {
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      cb(performance.now());
+      return 1;
+    });
+    vi.spyOn(window, "cancelAnimationFrame").mockImplementation(() => {});
     markdownRenderCounts.clear();
     chatListeners.clear();
     resizeCallbacks = [];

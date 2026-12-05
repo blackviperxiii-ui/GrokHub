@@ -1,7 +1,16 @@
 // Renders a reply's Markdown (./markdown) as React elements. Text only ever lands in the
 // DOM as text nodes: no dangerouslySetInnerHTML, so `<script>` or raw HTML in a
 // reply shows as the characters it is.
-import { memo, useEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from "react";
+import {
+  memo,
+  useDeferredValue,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type MouseEvent,
+  type ReactNode,
+} from "react";
 import { Copy } from "lucide-react";
 import { openUrl } from "./api";
 import { repairStreamingMarkdown } from "./features/chat/repairStreamingMarkdown";
@@ -101,7 +110,43 @@ const SR_ONLY_STYLE = {
   whiteSpace: "nowrap",
 } as const;
 
-function CodeBlock({ lang, body }: { lang: string; body: string }) {
+/** Test-only: render counts for memoized blocks, keyed by a stable signature. */
+export const mdBlockRenderCounts = new Map<string, number>();
+
+function blockSignature(block: MdBlock): string {
+  switch (block.kind) {
+    case "heading":
+      return `heading:${block.level}:${block.text}`;
+    case "bullet":
+      return `bullet:${block.depth}:${block.text}`;
+    case "numbered":
+      return `numbered:${block.depth}:${block.num}:${block.text}`;
+    case "task":
+      return `task:${block.depth}:${block.done}:${block.text}`;
+    case "quote":
+      return `quote:${block.text}`;
+    case "rule":
+      return "rule";
+    case "table":
+      return `table:${block.header.join("\0")}\0${block.align.join(",")}\0${block.rows.map((r) => r.join("\0")).join("\n")}`;
+    case "code":
+      return `code:${block.lang}:${block.body}`;
+    case "para":
+      return `para:${block.text}`;
+    case "blank":
+      return "blank";
+    default: {
+      const _exhaustive: never = block;
+      return _exhaustive;
+    }
+  }
+}
+
+function sameBlock(a: MdBlock, b: MdBlock): boolean {
+  return a === b || blockSignature(a) === blockSignature(b);
+}
+
+const CodeBlock = memo(function CodeBlock({ lang, body }: { lang: string; body: string }) {
   const [label, setLabel] = useState(COPY_LABEL);
   const [status, setStatus] = useState("");
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -157,7 +202,7 @@ function CodeBlock({ lang, body }: { lang: string; body: string }) {
       </pre>
     </div>
   );
-}
+});
 
 function Table({ block }: { block: Extract<MdBlock, { kind: "table" }> }) {
   return (
@@ -248,48 +293,56 @@ function Item({ item }: { item: ListBlock }) {
   }
 }
 
-function Block({ block }: { block: MdBlock }): ReactNode {
-  switch (block.kind) {
-    case "heading": {
-      const H = `h${block.level}` as "h1";
-      return <H className="md-heading">{mdPlain(block.text)}</H>;
+const Block = memo(
+  function Block({ block }: { block: MdBlock }): ReactNode {
+    if (import.meta.env.MODE === "test") {
+      const key = blockSignature(block);
+      mdBlockRenderCounts.set(key, (mdBlockRenderCounts.get(key) ?? 0) + 1);
     }
-    case "quote":
-      return (
-        <blockquote className="md-quote">
-          {mdLines(block.text).map((line, i) =>
-            line.trim() === "" ? (
-              <div key={i} className="md-gap" />
-            ) : (
-              <p key={i}>
-                <Inline line={line} />
-              </p>
-            ),
-          )}
-        </blockquote>
-      );
-    case "rule":
-      return <hr className="md-rule" />;
-    case "table":
-      return <Table block={block} />;
-    case "code":
-      return <CodeBlock lang={block.lang} body={block.body} />;
-    case "blank":
-      return <div className="md-gap" />;
-    case "para":
-      return (
-        <p className="md-para">
-          <Inline line={block.text} />
-        </p>
-      );
-    default:
-      return null;
-  }
-}
+    switch (block.kind) {
+      case "heading": {
+        const H = `h${block.level}` as "h1";
+        return <H className="md-heading">{mdPlain(block.text)}</H>;
+      }
+      case "quote":
+        return (
+          <blockquote className="md-quote">
+            {mdLines(block.text).map((line, i) =>
+              line.trim() === "" ? (
+                <div key={i} className="md-gap" />
+              ) : (
+                <p key={i}>
+                  <Inline line={line} />
+                </p>
+              ),
+            )}
+          </blockquote>
+        );
+      case "rule":
+        return <hr className="md-rule" />;
+      case "table":
+        return <Table block={block} />;
+      case "code":
+        return <CodeBlock lang={block.lang} body={block.body} />;
+      case "blank":
+        return <div className="md-gap" />;
+      case "para":
+        return (
+          <p className="md-para">
+            <Inline line={block.text} />
+          </p>
+        );
+      default:
+        return null;
+    }
+  },
+  (prev, next) => sameBlock(prev.block, next.block),
+);
 
 /** One reply as Markdown. Memoized on the text, so a streaming reply re-parses
  * only its own bubble as it grows. When `streaming`, remend closes half-open
- * markers first; finished messages omit that pass and stay byte-identical. */
+ * markers first; finished messages omit that pass and stay byte-identical.
+ * Streaming text is deferred so earlier blocks stay responsive while the tip grows. */
 export const Markdown = memo(function Markdown({
   text,
   streaming = false,
@@ -297,7 +350,9 @@ export const Markdown = memo(function Markdown({
   text: string;
   streaming?: boolean;
 }) {
-  const source = streaming ? repairStreamingMarkdown(text) : text;
+  const deferredText = useDeferredValue(text);
+  const live = streaming ? deferredText : text;
+  const source = streaming ? repairStreamingMarkdown(live) : text;
   const groups = useMemo(() => group(mdBlocks(source)), [source]);
   return (
     <div className="md">
