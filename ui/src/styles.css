@@ -9726,6 +9726,57 @@ fieldset.channel label {
   outline: 1px solid color-mix(in srgb, var(--red) 50%, transparent);
 }
 
+/* Find/replace panel and match marks: app theme tokens only. */
+.code-editor-host .cm-panels {
+  background: var(--bg);
+  color: var(--text);
+  border-color: var(--border);
+}
+
+.code-editor-host .cm-panel.cm-search {
+  background: var(--bg);
+  color: var(--text);
+  font-family: inherit;
+}
+
+.code-editor-host .cm-panel.cm-search input,
+.code-editor-host .cm-panel.cm-search .cm-textfield {
+  background: var(--panel);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  font: inherit;
+}
+
+.code-editor-host .cm-panel.cm-search .cm-button,
+.code-editor-host .cm-panel.cm-search button {
+  background: var(--panel);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  font: inherit;
+}
+
+.code-editor-host .cm-panel.cm-search label {
+  color: var(--muted);
+}
+
+.code-editor-host .cm-panel.cm-search [name="close"] {
+  color: var(--muted);
+}
+
+.code-editor-host .cm-searchMatch {
+  background: color-mix(in srgb, var(--steel) 35%, transparent);
+}
+
+.code-editor-host .cm-searchMatch-selected {
+  background: color-mix(in srgb, var(--accent) 40%, transparent);
+}
+
+.code-editor-host .cm-selectionMatch {
+  background: color-mix(in srgb, var(--steel) 22%, transparent);
+}
+
 .episode {
   display: flex;
   flex-direction: column;

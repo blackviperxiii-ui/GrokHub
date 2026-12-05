@@ -105,6 +105,15 @@ function pressSave() {
   });
 }
 
+/** Ctrl+F in the editor, as the keyboard sends it. */
+function pressFind() {
+  act(() => {
+    editorView().contentDOM.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "f", code: "KeyF", ctrlKey: true, bubbles: true, cancelable: true }),
+    );
+  });
+}
+
 describe("Code tab → Editor", () => {
   beforeEach(() => {
     resetEditorDirtyForTests();
@@ -489,6 +498,35 @@ describe("Code tab → Editor", () => {
     await settle();
     expect(api.codeFileWrite).toHaveBeenCalledTimes(1);
     expect(api.codeFileWrite).toHaveBeenCalledWith("README.md", "x# Demo\n", DEMO);
+  });
+
+  it("Ctrl+F opens the find/replace panel", async () => {
+    render(<CodeEditor />);
+    await userEvent.click(await screen.findByRole("button", { name: "README.md" }));
+    await waitFor(() => expect(editorText()).toBe("# Demo"));
+    expect(document.querySelector(".cm-panel.cm-search")).toBeNull();
+    pressFind();
+    await waitFor(() => expect(document.querySelector(".cm-panel.cm-search")).toBeTruthy());
+    const find = document.querySelector('.cm-panel.cm-search input[name="search"]') as HTMLInputElement | null;
+    expect(find).toBeTruthy();
+  });
+
+  it("typing an opening bracket inserts its closing pair", async () => {
+    render(<CodeEditor />);
+    await userEvent.click(await screen.findByRole("button", { name: "README.md" }));
+    await waitFor(() => expect(editorText()).toBe("# Demo"));
+    const view = editorView();
+    const pos = view.state.doc.length;
+    act(() => {
+      view.dispatch({ selection: { anchor: pos } });
+      // Drive the closeBrackets inputHandler (jsdom does not type into cm-content cleanly).
+      const handled = view.state
+        .facet(EditorView.inputHandler)
+        .some((handler) => handler(view, pos, pos, "(", () => view.state.update({})));
+      expect(handled).toBe(true);
+    });
+    expect(view.state.doc.toString()).toBe("# Demo\n()");
+    expect(view.state.selection.main.head).toBe(view.state.doc.length - 1);
   });
 
   it("keeps Windows line endings on save, and an undone edit leaves the file clean", async () => {
