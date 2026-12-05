@@ -271,7 +271,7 @@ pub fn read_defs() -> &'static [ToolDef] {
 /// Mutating and gated tools. Edit and shell stay eager (the general coding set);
 /// scheduler, media, desktop, connection and the rest are deferred.
 pub fn action_defs() -> &'static [ToolDef] {
-    static DEFS: [ToolDef; 27] = [
+    static DEFS: [ToolDef; 31] = [
         ToolDef {
             name: "send_subagent_message",
             blurb: "Send a message to a spawned subagent",
@@ -426,6 +426,34 @@ pub fn action_defs() -> &'static [ToolDef] {
             blurb: "Call a Home Assistant service to control a device",
             defer: true,
             schema: home_assistant::call_service_schema,
+            visible: home_assistant_action_on,
+        },
+        ToolDef {
+            name: home_assistant::UNLOCK,
+            blurb: "Unlock a lock (asks first)",
+            defer: true,
+            schema: home_assistant::unlock_schema,
+            visible: home_assistant_action_on,
+        },
+        ToolDef {
+            name: home_assistant::LOCK,
+            blurb: "Lock a lock",
+            defer: true,
+            schema: home_assistant::lock_schema,
+            visible: home_assistant_action_on,
+        },
+        ToolDef {
+            name: home_assistant::OPEN_COVER,
+            blurb: "Open a cover (garage/gate ask first)",
+            defer: true,
+            schema: home_assistant::open_cover_schema,
+            visible: home_assistant_action_on,
+        },
+        ToolDef {
+            name: home_assistant::DISARM,
+            blurb: "Disarm a security system (asks first)",
+            defer: true,
+            schema: home_assistant::disarm_schema,
             visible: home_assistant_action_on,
         },
         ToolDef {

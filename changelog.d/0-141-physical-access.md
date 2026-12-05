@@ -1,0 +1,1 @@
+- Smart home: PhysicalAccess hard class asks before unlock, garage/gate open, or disarm, even under Always Allow; refused when nobody is at the app.

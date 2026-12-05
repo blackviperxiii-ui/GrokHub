@@ -29,7 +29,8 @@ pub use elicit::{
     alias_elicit, attach_elicit, detach_elicit, unalias_elicit, ElicitInbox, ElicitNote, ElicitView,
 };
 pub(crate) use elicit::{
-    ask_secret, attended, hook_session, offer_url, try_take_elicit, wait_elicit, ElicitAnswer,
+    ask_choice, ask_secret, attended, hook_session, offer_url, try_take_elicit, wait_elicit,
+    ElicitAnswer,
 };
 
 #[cfg(test)]

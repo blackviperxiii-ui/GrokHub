@@ -9820,6 +9820,22 @@ fn every_native_tools_card_line_is_the_argument_it_acts_on() {
             ALL,
         ),
         (
+            "home_unlock",
+            r#"{"device":"ha:lock.front","path":"a"}"#,
+            ALL,
+        ),
+        ("home_lock", r#"{"device":"ha:lock.front","path":"a"}"#, ALL),
+        (
+            "home_open_cover",
+            r#"{"device":"ha:cover.garage","position":100,"path":"a"}"#,
+            ALL,
+        ),
+        (
+            "home_disarm",
+            r#"{"device":"ha:alarm_control_panel.house","path":"a"}"#,
+            ALL,
+        ),
+        (
             "spawn_subagent",
             r#"{"prompt":"find the entry point","description":"look"}"#,
             "find the entry point",
@@ -10008,7 +10024,7 @@ fn every_native_tools_card_line_is_the_argument_it_acts_on() {
     native.sort_unstable();
     native.dedup();
     assert_eq!(covered, native);
-    assert_eq!(native.len(), 90);
+    assert_eq!(native.len(), 94);
     assert!(!native.contains(&"enter_plan_mode"));
     assert!(!native.contains(&"exit_plan_mode"));
 }

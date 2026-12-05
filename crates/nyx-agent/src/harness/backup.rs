@@ -5,8 +5,8 @@
 //! `MergeWork` in Slice 1) create a verified backup under
 //! `{config_dir}/backups/<action-id>/` before executing instead of parking an
 //! approval card. Uncoverable classes (`Money`, `Send`, `Credentials`,
-//! `OutsideValue`, `Ship`) never auto-backup: each runs on its rail
-//! (`harness/rails.rs`), which lets the step through or refuses it.
+//! `OutsideValue`, `Ship`, `PhysicalAccess`) never auto-backup: each runs on
+//! its rail (`harness/rails.rs`), which lets the step through or refuses it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
@@ -34,12 +34,13 @@ const PAYLOAD_DIR: &str = "payload";
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Hard classes that can never be made safe by pre-action backup alone.
-pub const UNCOVERABLE_CLASSES: [HardClass; 5] = [
+pub const UNCOVERABLE_CLASSES: [HardClass; 6] = [
     HardClass::Money,
     HardClass::Send,
     HardClass::Credentials,
     HardClass::OutsideValue,
     HardClass::Ship,
+    HardClass::PhysicalAccess,
 ];
 
 /// How the harness protects and restores a hard-class action.
@@ -101,7 +102,8 @@ pub fn backup_strategy(class: HardClass) -> BackupStrategy {
         | HardClass::Send
         | HardClass::Credentials
         | HardClass::OutsideValue
-        | HardClass::Ship => BackupStrategy::Uncoverable,
+        | HardClass::Ship
+        | HardClass::PhysicalAccess => BackupStrategy::Uncoverable,
     }
 }
 
@@ -109,7 +111,7 @@ pub fn backup_strategy(class: HardClass) -> BackupStrategy {
 ///
 /// Slice 2 enables `SystemAdmin`, `IrreversibleOs`, and `FlaggedDriver` in
 /// addition to Slice 1 (`Delete`, `RunsLater`, `AgentConfig`, `Automation`,
-/// `MergeWork`). The five [`UNCOVERABLE_CLASSES`] always return `false`.
+/// `MergeWork`). The six [`UNCOVERABLE_CLASSES`] always return `false`.
 pub fn is_auto_backup_covered(class: HardClass) -> bool {
     matches!(
         class,

@@ -49,6 +49,9 @@ pub enum HardClass {
     /// `gh pr merge` or a `gh api` call that is not plainly a GET
     /// ([`ships`]). A plain commit is not here: it stays routine.
     Ship,
+    /// Unlocking a lock, opening a garage/gate/door, or disarming an alarm.
+    /// Asks the person first even under Always; refused when nobody is here.
+    PhysicalAccess,
 }
 
 impl HardClass {
@@ -67,6 +70,7 @@ impl HardClass {
             Self::Automation => "automation",
             Self::MergeWork => "merge_work",
             Self::Ship => "ship",
+            Self::PhysicalAccess => "physical_access",
         }
     }
 
@@ -85,6 +89,7 @@ impl HardClass {
             Self::Automation => "New automation",
             Self::MergeWork => "Merge helper work",
             Self::Ship => "Push, PR, GitHub API call or ship button",
+            Self::PhysicalAccess => "Physical access (unlock, open, disarm)",
         }
     }
 
@@ -103,6 +108,7 @@ impl HardClass {
             "automation" => Some(Self::Automation),
             "merge_work" => Some(Self::MergeWork),
             "ship" => Some(Self::Ship),
+            "physical_access" => Some(Self::PhysicalAccess),
             _ => None,
         }
     }
@@ -1683,7 +1689,17 @@ pub fn hard_class(name: &str, arguments: &str) -> Option<HardClass> {
     {
         return Some(HardClass::Credentials);
     }
+    if let Some(class) = home_exposure(name, arguments) {
+        return Some(class);
+    }
     name_class(name)
+}
+
+/// Home Assistant physical-access steps: unlock, open a garage/gate/door, or
+/// disarm. Uses [`nyx_core::home_devices::exposes`] and the kind/script maps
+/// beside the Home Assistant host. Checked before [`name_class`].
+pub(crate) fn home_exposure(name: &str, arguments: &str) -> Option<HardClass> {
+    crate::tools::home_assistant::exposure_class(name, arguments)
 }
 
 /// A step that raises a Windows admin prompt or changes how the machine
