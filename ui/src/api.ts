@@ -3449,6 +3449,8 @@ export interface LibraryRow {
 export interface LibraryQueueOffer {
   ids: string[];
   line: string;
+  /** One line per lineup goal when present (best-lineup panel). */
+  roles?: string[];
 }
 
 export interface LibraryTab {

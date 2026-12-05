@@ -294,10 +294,9 @@ pub fn slot_line(s: &Slot) -> String {
     }
 }
 
-/// What the button will fetch, said before it does: how many, how big, and
-/// which goal each fills.
-pub fn lineup_line(l: &Lineup) -> String {
-    let head = if l.queue.is_empty() {
+/// How many models the lineup still needs, and how big that fetch is.
+pub fn lineup_head(l: &Lineup) -> String {
+    if l.queue.is_empty() {
         "This PC has its best lineup.".to_string()
     } else {
         let mb: u64 = l.queue.iter().map(|m| ls::total_download_mb(m)).sum();
@@ -305,9 +304,25 @@ pub fn lineup_line(l: &Lineup) -> String {
             1 => format!("1 model, {}.", ls::size_label(mb)),
             n => format!("{n} models, {} in all.", ls::size_label(mb)),
         }
-    };
-    let roles: Vec<String> = l.slots.iter().map(slot_line).collect();
-    format!("{head} {}.", roles.join(" · "))
+    }
+}
+
+/// One line per goal, in display order: downloaded vs still needed.
+pub fn lineup_roles(l: &Lineup) -> Vec<String> {
+    l.slots.iter().map(slot_line).collect()
+}
+
+/// What the button will fetch, said before it does: how many, how big, and
+/// which goal each fills. No trailing period after roles — a role note can
+/// already end with one.
+pub fn lineup_line(l: &Lineup) -> String {
+    let head = lineup_head(l);
+    let roles = lineup_roles(l);
+    if roles.is_empty() {
+        head
+    } else {
+        format!("{head} {}", roles.join(" · "))
+    }
 }
 
 #[cfg(test)]

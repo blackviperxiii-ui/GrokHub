@@ -36,6 +36,29 @@ function bucketLabel(bucket: LocalBucket): string {
   }
 }
 
+/** Summary sentence from a lineup `line` (how many / already done). */
+export function lineupSummary(line: string): string {
+  const done = "This PC has its best lineup.";
+  if (line.startsWith(done)) return done;
+  // Size labels can include a decimal ("14.6 GB"), so stop at "GB." / "GB in all."
+  const m = line.match(/^(\d+ models?, .+? GB(?: in all)?\.)/);
+  return m?.[1] ?? line;
+}
+
+/** One role per line; prefer structured `roles`, else split the run-on line. */
+export function lineupRoleLines(offer: { line: string; roles?: string[] }): string[] {
+  if (offer.roles && offer.roles.length > 0) return offer.roles;
+  const summary = lineupSummary(offer.line);
+  const rest = offer.line.startsWith(summary)
+    ? offer.line.slice(summary.length).trim()
+    : offer.line;
+  if (!rest) return [];
+  return rest
+    .split(" · ")
+    .map((part) => part.replace(/\.\.$/, ".").trim())
+    .filter(Boolean);
+}
+
 /** A model to show, from a Pulse card's Open in Settings. A new `n` shows
  * it again. */
 export interface LibraryFocus {
@@ -246,10 +269,44 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
     }
   };
 
+  const lineup = view.lineup;
+  const roles = lineup ? lineupRoleLines(lineup) : [];
+  const lineupDone = Boolean(lineup && lineup.ids.length === 0);
+
   return (
     <div className="local-library" aria-label="Download models">
       <h3>Download models</h3>
       {shown && !shown.found && <p className="note">That model isn't in this app's model list.</p>}
+      {lineup && (
+        <section className="local-library-lineup" aria-label="Best lineup for this PC">
+          <h4>Best lineup for this PC</h4>
+          <p className="note">{lineupSummary(lineup.line)}</p>
+          {roles.length > 0 && (
+            <ul className="local-library-lineup-roles" aria-label="Lineup roles">
+              {roles.map((role) => {
+                const downloaded = role.includes("(downloaded)");
+                return (
+                  <li
+                    key={role}
+                    className={downloaded ? "lineup-role-downloaded" : "lineup-role-needed"}
+                  >
+                    {role}
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+          {lineup.ids.length > 0 ? (
+            <button type="button" onClick={() => void run(() => downloadModels(lineup.ids))}>
+              Download lineup
+            </button>
+          ) : (
+            <button type="button" className="quiet" disabled>
+              Lineup up to date
+            </button>
+          )}
+        </section>
+      )}
       <div className="hf-browse" aria-label="Search Hugging Face GGUF">
         <p className="note">
           Search Hugging Face for GGUF quants. Downloads join Auto only — there is no model picker
@@ -388,24 +445,18 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
           </button>
         </div>
       ) : (
-        <div className="local-library-queue">
-          {view.lineup && <p className="note">Best lineup for this PC: {view.lineup.line}</p>}
-          {view.lineup && view.lineup.ids.length > 0 ? (
-            <button type="button" onClick={() => void run(() => downloadModels(view.lineup?.ids ?? []))}>
-              Download lineup
+        lineupDone &&
+        view.everything && (
+          <div className="local-library-queue">
+            <button
+              type="button"
+              className="quiet"
+              onClick={() => void run(() => downloadModels(view.everything?.ids ?? []))}
+            >
+              Download everything that fits ({view.everything.line})
             </button>
-          ) : (
-            view.everything && (
-              <button
-                type="button"
-                className="quiet"
-                onClick={() => void run(() => downloadModels(view.everything?.ids ?? []))}
-              >
-                Download everything that fits ({view.everything.line})
-              </button>
-            )
-          )}
-        </div>
+          </div>
+        )
       )}
       {(view.notices?.length ?? 0) > 0 && (
         <section className="local-library-notices" aria-label="Recent model changes">

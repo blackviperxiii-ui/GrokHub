@@ -170,6 +170,16 @@ fn nothing_to_fetch_says_so_and_a_pc_without_avx_gets_no_chat_models() {
 }
 
 #[test]
+fn lineup_line_has_no_stray_double_period_after_role_notes() {
+    let p = pc(&[8_192], 16_384, 500_000);
+    let l = lineup_for(&p, &[], Some(500_000));
+    let line = lineup_line(&l);
+    assert!(!line.contains(".."), "{line}");
+    assert_eq!(lineup_roles(&l).len(), Goal::ALL.len());
+    assert!(lineup_head(&l).ends_with('.'), "{}", lineup_head(&l));
+}
+
+#[test]
 fn a_gpu_starts_from_its_tiers_speed_estimate() {
     let e2b = ls::model_by_id(E2B).expect("catalog model");
     let speeds = e2b.profile.tok_s_tier;

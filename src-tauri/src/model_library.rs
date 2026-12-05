@@ -47,6 +47,9 @@ pub struct LibraryRow {
 pub struct QueueOffer {
     pub ids: Vec<String>,
     pub line: String,
+    /// One line per lineup goal when this offer is the best-lineup panel.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub roles: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -428,6 +431,7 @@ fn offer(q: Vec<&'static LocalModel>) -> Option<QueueOffer> {
     (!q.is_empty()).then(|| QueueOffer {
         line: lib::queue_line(&q),
         ids: q.iter().map(|m| m.id.to_string()).collect(),
+        roles: Vec::new(),
     })
 }
 
@@ -501,6 +505,7 @@ fn build(
         lineup: Some(QueueOffer {
             line: lineup::lineup_line(&l),
             ids: l.queue.iter().map(|m| m.id.to_string()).collect(),
+            roles: lineup::lineup_roles(&l),
         }),
         everything: offer(lib::queue(rows, None, free_mb)),
         status,

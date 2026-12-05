@@ -72,6 +72,11 @@ function library(over: Partial<LibraryView> = {}): LibraryView {
     lineup: {
       ids: ["g12", "g12-mtp", "zimg"],
       line: "3 models, 14.6 GB in all. Speed: Gemma 4 E2B (downloaded) · Everyday: Gemma 4 12B · Video: Wan 2.2 5B video",
+      roles: [
+        "Speed: Gemma 4 E2B (downloaded)",
+        "Everyday: Gemma 4 12B",
+        "Video: Wan 2.2 5B video",
+      ],
     },
     everything: { ids: ["g12", "g12-mtp"], line: "2 models, 8.4 GB in all." },
     status: idle,
@@ -93,11 +98,20 @@ describe("ModelLibrary", () => {
 
   it("offers everything that fits once the lineup is downloaded", async () => {
     api.getModelLibrary.mockResolvedValue(
-      library({ lineup: { ids: [], line: "This PC has its best lineup. Everyday: Gemma 4 12B (downloaded)." } }),
+      library({
+        lineup: {
+          ids: [],
+          line: "This PC has its best lineup. Everyday: Gemma 4 12B (downloaded).",
+          roles: ["Everyday: Gemma 4 12B (downloaded)"],
+        },
+      }),
     );
     render(<ModelLibrary />);
-    expect(await screen.findByText(/This PC has its best lineup\./)).toBeInTheDocument();
+    const panel = await screen.findByRole("region", { name: "Best lineup for this PC" });
+    expect(within(panel).getByText("This PC has its best lineup.")).toBeInTheDocument();
+    expect(within(panel).getByText("Everyday: Gemma 4 12B (downloaded)")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Download lineup" })).toBeNull();
+    expect(within(panel).getByRole("button", { name: "Lineup up to date" })).toBeDisabled();
     await userEvent.click(screen.getByRole("button", { name: "Download everything that fits (2 models, 8.4 GB in all.)" }));
     expect(api.downloadModels).toHaveBeenCalledWith(["g12", "g12-mtp"]);
   });
@@ -169,6 +183,23 @@ describe("ModelLibrary", () => {
     expect(api.removeLibraryModel).toHaveBeenCalledWith("e2b-mtp");
   });
 
+  it("puts the best lineup panel above the tabs with one role per line", async () => {
+    api.getModelLibrary.mockResolvedValue(library());
+    render(<ModelLibrary />);
+    const panel = await screen.findByRole("region", { name: "Best lineup for this PC" });
+    const tabs = screen.getByRole("tablist", { name: "Model kinds" });
+    expect(panel.compareDocumentPosition(tabs) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(within(panel).getByText("3 models, 14.6 GB in all.")).toBeInTheDocument();
+    expect(within(panel).getByRole("list", { name: "Lineup roles" }).textContent).toBe(
+      "Speed: Gemma 4 E2B (downloaded)Everyday: Gemma 4 12BVideo: Wan 2.2 5B video",
+    );
+    expect(within(panel).getByText("Speed: Gemma 4 E2B (downloaded)").className).toContain(
+      "lineup-role-downloaded",
+    );
+    expect(within(panel).getByText("Everyday: Gemma 4 12B").className).toContain("lineup-role-needed");
+    expect(screen.queryByText(/\.\./)).toBeNull();
+  });
+
   it("downloads the lineup it described and shows progress until the queue ends", async () => {
     api.getModelLibrary.mockResolvedValue(library());
     const busy: LibraryStatus = {
@@ -180,9 +211,11 @@ describe("ModelLibrary", () => {
     };
     api.downloadModels.mockResolvedValue(library({ status: busy }));
     render(<ModelLibrary />);
-    expect(await screen.findByText(/^Best lineup for this PC: 3 models, 14.6 GB in all\. Speed: /)).toBeInTheDocument();
+    const panel = await screen.findByRole("region", { name: "Best lineup for this PC" });
+    expect(within(panel).getByText("3 models, 14.6 GB in all.")).toBeInTheDocument();
+    expect(within(panel).getByText("Speed: Gemma 4 E2B (downloaded)")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Download everything/ })).toBeNull();
-    await userEvent.click(screen.getByRole("button", { name: "Download lineup" }));
+    await userEvent.click(within(panel).getByRole("button", { name: "Download lineup" }));
     expect(api.downloadModels).toHaveBeenCalledWith(["g12", "g12-mtp", "zimg"]);
     expect(await screen.findByText("1 more after this one.")).toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "Pause downloads" }));
