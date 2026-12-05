@@ -967,7 +967,7 @@ describe("Code tab", () => {
     Object.assign(window, { __TAURI_INTERNALS__: {} });
     api.codeRepo.mockResolvedValue(repo({ files: [] }));
     render(<Code shown onOpenSettings={() => {}} />);
-    expect(await screen.findByRole("button", { name: "README.md" })).toBeInTheDocument();
+    expect(await screen.findByRole("tab", { name: "README.md" })).toBeInTheDocument();
     expect(api.codeFilesList.mock.calls).toEqual([[""]]);
     // A file made outside the app.
     api.codeFilesList.mockResolvedValue({
@@ -976,7 +976,7 @@ describe("Code tab", () => {
       more: false,
     });
     await userEvent.click(screen.getByRole("button", { name: "Refresh" }));
-    expect(await screen.findByRole("button", { name: "made-outside.txt" })).toBeInTheDocument();
+    expect(await screen.findByRole("tab", { name: "made-outside.txt" })).toBeInTheDocument();
     expect(api.codeFilesList.mock.calls).toEqual([[""], [""]]);
   });
 

@@ -14,12 +14,19 @@ import {
   setEditorDirty,
   writeEditorDraft,
 } from "./features/code/editorDirty";
+import { filterEntries } from "./features/code/filterEntries";
+import { folderCrumbs } from "./features/code/folderCrumbs";
+import QuickOpen from "./features/code/QuickOpen";
+import { useRovingTabs } from "./features/roving-tabs/useRovingTabs";
 import { useCardFocus } from "./ui";
 
 export const EDITOR_TITLE = "Editor";
 export const EDITOR_EMPTY = "Pick a file on the left to open it.";
 export const EDITOR_DISCARD = "Discard unsaved changes?";
 export const EDITOR_DRAFT_RESTORED = "Restored unsaved edits from the last session.";
+export const FILE_FILTER_LABEL = "Filter files in this folder";
+export const FILE_TREE_LABEL = "Project files";
+export const FILE_CRUMBS_LABEL = "Folder path";
 
 /** Syntax colors from the app's own theme: keywords in the accent, strings
  * and numbers in steel, comments muted, everything else plain text. */
@@ -98,6 +105,9 @@ export default function CodeEditor({
   const [saving, setSaving] = useState(false);
   const [note, setNote] = useState<string | null>(null);
   const [pending, setPending] = useState<string | null>(null);
+  const [filter, setFilter] = useState("");
+  const [focusTab, setFocusTab] = useState(0);
+  const [quickOpen, setQuickOpen] = useState(false);
   // True when the discard card was raised by a file that arrived late, not by a click just now.
   const [unasked, setUnasked] = useState(false);
   const host = useRef<HTMLDivElement | null>(null);
@@ -125,7 +135,27 @@ export default function CodeEditor({
   const list = useCallback((next: CodeFileListing) => {
     folder.current = next.path;
     setListing(next);
+    setFilter("");
+    setFocusTab(0);
   }, []);
+
+  const { onKeyDown: onTreeKeyDown } = useRovingTabs({
+    orientation: "vertical",
+    onMove: (index) => setFocusTab(index),
+  });
+
+  // Ctrl/Cmd+P opens the file quick-open while the Editor side is mounted.
+  useEffect(() => {
+    function onKey(event: KeyboardEvent) {
+      if (quickOpen) return;
+      if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey) return;
+      if (event.key.toLowerCase() !== "p") return;
+      event.preventDefault();
+      setQuickOpen(true);
+    }
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [quickOpen]);
 
   const browse = useCallback(
     async (to: string) => {
@@ -360,35 +390,78 @@ export default function CodeEditor({
   });
 
   const entries = Array.isArray(listing?.entries) ? listing.entries : [];
+  const shown = filterEntries(entries, filter);
+  const crumbs = folderCrumbs(listing?.path ?? "");
+  const focusAt = shown.length === 0 ? 0 : Math.min(focusTab, shown.length - 1);
 
   return (
     <div className="code-editor">
       <h3>{EDITOR_TITLE}</h3>
       <div className="code-split">
-        <ul className="rows code-tree" aria-label="Project files">
-          {listing && listing.path !== "" && (
-            <li>
-              <button type="button" className="code-file quiet" onClick={() => void browse(parentOf(listing.path))}>
-                ../ <span className="note">(up from {listing.path})</span>
-              </button>
-            </li>
-          )}
-          {entries.map((e) => (
-            <li key={e.path}>
-              <button
-                type="button"
-                className={`code-file quiet${e.dir ? " is-dir" : ""}`}
-                aria-pressed={!e.dir && e.path === path}
-                onClick={() => (e.dir ? void browse(e.path) : pick(e.path))}
-              >
-                {e.dir ? `${e.name}/` : e.name}
-              </button>
-            </li>
-          ))}
-          {listing === null && !note && <li className="note">Loading files…</li>}
-          {listing && entries.length === 0 && <li className="note">No files in this folder.</li>}
-          {listing?.more && <li className="note">This folder has more entries than this list shows.</li>}
-        </ul>
+        <div className="code-browser">
+          <nav className="code-crumbs" aria-label={FILE_CRUMBS_LABEL}>
+            {crumbs.map((crumb, i) => (
+              <span key={crumb.path || "root"} className="code-crumb">
+                {i > 0 && <span className="code-crumb-sep" aria-hidden="true">/</span>}
+                <button
+                  type="button"
+                  className="quiet"
+                  aria-current={i === crumbs.length - 1 ? "location" : undefined}
+                  disabled={i === crumbs.length - 1}
+                  onClick={() => void browse(crumb.path)}
+                >
+                  {crumb.label}
+                </button>
+              </span>
+            ))}
+          </nav>
+          <input
+            className="code-file-filter"
+            type="search"
+            aria-label={FILE_FILTER_LABEL}
+            placeholder={FILE_FILTER_LABEL}
+            value={filter}
+            onChange={(e) => {
+              setFilter(e.target.value);
+              setFocusTab(0);
+            }}
+          />
+          <ul
+            className="rows code-tree"
+            role="tablist"
+            aria-orientation="vertical"
+            aria-label={FILE_TREE_LABEL}
+            onKeyDown={onTreeKeyDown}
+          >
+            {shown.map((e, i) => (
+              <li key={e.path} role="presentation">
+                <button
+                  type="button"
+                  role="tab"
+                  tabIndex={i === focusAt ? 0 : -1}
+                  className={`code-file quiet${e.dir ? " is-dir" : ""}`}
+                  aria-selected={!e.dir && e.path === path}
+                  onFocus={() => setFocusTab(i)}
+                  onClick={() => (e.dir ? void browse(e.path) : pick(e.path))}
+                  onKeyDown={(event) => {
+                    if (event.key !== "Enter" && event.key !== " ") return;
+                    event.preventDefault();
+                    if (e.dir) void browse(e.path);
+                    else pick(e.path);
+                  }}
+                >
+                  {e.dir ? `${e.name}/` : e.name}
+                </button>
+              </li>
+            ))}
+            {listing === null && !note && <li className="note">Loading files…</li>}
+            {listing && entries.length === 0 && <li className="note">No files in this folder.</li>}
+            {listing && entries.length > 0 && shown.length === 0 && (
+              <li className="note">No files match this filter.</li>
+            )}
+            {listing?.more && <li className="note">This folder has more entries than this list shows.</li>}
+          </ul>
+        </div>
         <div className="code-editor-pane">
           {path !== null && (
             <div className="code-editor-bar">
@@ -425,6 +498,17 @@ export default function CodeEditor({
           <div ref={host} className="code-editor-host" hidden={path === null} />
         </div>
       </div>
+      {quickOpen && (
+        <QuickOpen
+          onClose={() => setQuickOpen(false)}
+          onPick={(file) => {
+            const slash = file.lastIndexOf("/");
+            const folder = slash < 0 ? "" : file.slice(0, slash);
+            if (folder !== listing?.path) void browse(folder);
+            pick(file);
+          }}
+        />
+      )}
     </div>
   );
 }
