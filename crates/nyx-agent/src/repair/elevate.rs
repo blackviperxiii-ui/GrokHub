@@ -1,10 +1,11 @@
 //! Elevated repair steps: the OS admin prompt, never a typed password.
 //!
 //! Plans keep the raw command and an `elevated` flag. This module runs that
-//! command through [`crate::elevate`] (`root_sh` / `admin_ps`) and maps the
-//! [`Elevated`] answer onto a step mark and a STEP_OK / STEP_FAILED reply.
+//! command through [`crate::elevate`] (`root_sh` / `admin_ps` / `admin_sh`) and
+//! maps the [`Elevated`] answer onto a step mark and a STEP_OK / STEP_FAILED
+//! reply.
 
-use crate::elevate::{admin_ps, root_sh, Elevated};
+use crate::elevate::{admin_ps, admin_sh, root_sh, Elevated};
 
 use super::apply::{StepMark, STEP_FAILED, STEP_OK};
 use super::probes::Os;
@@ -14,6 +15,7 @@ pub fn run(os: Os, command: &str) -> Elevated {
     match os {
         Os::Linux => root_sh(command),
         Os::Windows => admin_ps(command),
+        Os::Mac => admin_sh(command),
     }
 }
 

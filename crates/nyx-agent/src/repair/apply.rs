@@ -7,7 +7,7 @@
 //! go to Grok Build (path B, under the pill) or the agent loop, hard ones go
 //! the same way after the restore point with no card, and a step a rail
 //! refuses is skipped and never run. Elevated steps run through
-//! [`super::elevate`] (pkexec / UAC); nothing types into that prompt.
+//! [`super::elevate`] (pkexec / UAC / osascript); nothing types into that prompt.
 //!
 //! Verify re-runs the probe that found the problem. Only a passing re-check
 //! writes `pass` on the verify span, and only then does the result say fixed.
@@ -44,8 +44,6 @@ pub const APPLY_TOOL: &str = "repair_apply";
 pub const UNDO_TOOL: &str = "repair_undo";
 /// What restore_point / repair_step return until a later slice wires them.
 pub const NOT_YET: &str = "not yet available";
-/// What macOS reads until 3.4c lands probes and plans.
-pub const MAC_NOT_YET: &str = "Repair apply is not yet available on Mac.";
 /// What Grok Build replies when a step worked.
 pub const STEP_OK: &str = "STEP_OK";
 /// What Grok Build replies when a step didn't.
@@ -652,7 +650,7 @@ pub fn run_soft(os: Os, command: &str) -> String {
     use std::process::Command;
     use std::time::Duration;
     let mut cmd = match os {
-        Os::Linux => {
+        Os::Linux | Os::Mac => {
             let mut c = Command::new("sh");
             c.arg("-c").arg(command);
             c

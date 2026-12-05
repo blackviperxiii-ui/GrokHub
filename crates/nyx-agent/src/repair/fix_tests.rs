@@ -89,6 +89,15 @@ fn steps_are_classified_by_rules_soft_hard_and_floor() {
         ("pkexec dpkg --configure -a", StepClass::Soft),
         ("ipconfig /flushdns", StepClass::Soft),
         (
+            "dscacheutil -flushcache; killall -HUP mDNSResponder",
+            StepClass::Soft,
+        ),
+        (
+            "networksetup -setairportpower Wi-Fi off; networksetup -setairportpower Wi-Fi on",
+            StepClass::Soft,
+        ),
+        ("brew cleanup", StepClass::Hard(HardClass::Delete)),
+        (
             "pkexec pacman -Rns nvidia",
             StepClass::Hard(HardClass::Delete),
         ),
@@ -303,6 +312,42 @@ fn names_from_probe_output_never_carry_shell_text() {
         "x;rm -rf ~ failed\n$(reboot) failed\n-rf failed",
     );
     assert_eq!(plans_for(&[evil], Os::Linux, &none), Vec::<FixPlan>::new());
+}
+
+#[test]
+fn mac_plans_match_linux_and_windows_shape() {
+    let brew = |b: &str| b == "brew";
+    let dns = plans_for(&[dns_down()], Os::Mac, &none).remove(0);
+    assert_eq!(dns.plan_id(), "network");
+    assert_eq!(
+        dns.steps[0].command,
+        "dscacheutil -flushcache; killall -HUP mDNSResponder"
+    );
+    assert!(dns.steps[0].elevated);
+    let wifi = finding(
+        ProbeId::NetworkLinks,
+        Severity::Warning,
+        "You're not connected to any network. Wi-Fi may be off, or the cable may be unplugged.",
+        "en0 DOWN",
+    );
+    let net = plans_for(&[wifi], Os::Mac, &none).remove(0);
+    assert_eq!(
+        net.steps[0].command,
+        "networksetup -setairportpower Wi-Fi off; networksetup -setairportpower Wi-Fi on"
+    );
+    assert!(net.steps[0].elevated);
+    let disk = finding(
+        ProbeId::DiskUsage,
+        Severity::Critical,
+        "Your main disk is almost full (98% used).",
+        "",
+    );
+    let with_brew = plans_for(std::slice::from_ref(&disk), Os::Mac, &brew).remove(0);
+    assert_eq!(with_brew.steps[0].command, "brew cleanup");
+    assert_eq!(with_brew.steps[0].class, StepClass::Hard(HardClass::Delete));
+    let no_brew = plans_for(&[disk], Os::Mac, &none).remove(0);
+    assert_eq!(no_brew.steps[0].command, "rm -rf \"${TMPDIR:-/tmp}/\"*");
+    assert_eq!(no_brew.steps[0].class, StepClass::Hard(HardClass::Delete));
 }
 
 #[test]
@@ -637,6 +682,10 @@ fn a_snapshot_is_the_first_step_and_its_guidance_names_it() {
     );
     assert_eq!(
         detect_backends(Os::Linux, &none),
+        Vec::<SnapshotBackend>::new()
+    );
+    assert_eq!(
+        detect_backends(Os::Mac, &none),
         Vec::<SnapshotBackend>::new()
     );
     // A snapshot that fails leaves the file backup and the fix going.

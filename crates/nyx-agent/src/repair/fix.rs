@@ -44,7 +44,8 @@ pub struct DraftStep {
     pub touches: Vec<PathBuf>,
     /// What the step does, in plain words, for the card.
     pub plain: String,
-    /// The OS will show its own password prompt (polkit or UAC). The user types it.
+    /// The OS will show its own password prompt (polkit, UAC, or macOS admin).
+    /// The user types it.
     pub elevated: bool,
 }
 
@@ -414,6 +415,7 @@ const CLEAN_FILES: &[&[&str]] = &[
     &["dnf", "clean"],
     &["yum", "clean"],
     &["zypper", "clean"],
+    &["brew", "cleanup"],
     &["journalctl", "--vacuum*"],
     &["cleanmgr"],
     &["clear-recyclebin"],
@@ -555,7 +557,7 @@ fn disables_boot_critical(words: &[String]) -> bool {
 
 /// Mark `command` as needing the OS admin prompt. The raw command is kept;
 /// [`super::elevate::run`] shows the prompt when the step runs (pkexec /
-/// UAC). Callers still chain [`.elevated()`](DraftStep::elevated).
+/// UAC / osascript). Callers still chain [`.elevated()`](DraftStep::elevated).
 pub fn elevate(_os: Os, command: &str) -> String {
     command.to_string()
 }
@@ -645,6 +647,22 @@ fn plan_for(f: &Finding, os: Os, has_bin: &dyn Fn(&str) -> bool) -> Option<FixPl
                     "systemctl restart systemd-networkd",
                     "Restart the part that connects you to the network.",
                 ),
+                Os::Mac if dns_only => DraftStep::new(
+                    elevate(
+                        os,
+                        "dscacheutil -flushcache; killall -HUP mDNSResponder",
+                    ),
+                    "Clear the list of website addresses and restart the part that looks them up.",
+                )
+                .elevated(),
+                Os::Mac => DraftStep::new(
+                    elevate(
+                        os,
+                        "networksetup -setairportpower Wi-Fi off; networksetup -setairportpower Wi-Fi on",
+                    ),
+                    "Turn Wi-Fi off and on again.",
+                )
+                .elevated(),
             };
             let what = if dns_only {
                 "I'll clear the list of website addresses your computer remembers, so it looks them up fresh."
@@ -692,6 +710,16 @@ fn plan_for(f: &Finding, os: Os, has_bin: &dyn Fn(&str) -> bool) -> Option<FixPl
                     ),
                 )
                 .elevated()],
+                Os::Mac => names
+                    .iter()
+                    .map(|n| {
+                        DraftStep::new(
+                            elevate(os, &format!("launchctl kickstart -k system/{n}")),
+                            format!("Restart the background service {n}."),
+                        )
+                        .elevated()
+                    })
+                    .collect(),
             };
             let shown: Vec<&str> = names
                 .iter()
@@ -733,6 +761,14 @@ fn plan_for(f: &Finding, os: Os, has_bin: &dyn Fn(&str) -> bool) -> Option<FixPl
                     )
                     .elevated()
                 }
+                Os::Mac if has_bin("brew") => DraftStep::new(
+                    "brew cleanup",
+                    "Delete old copies of app installers Homebrew kept after updates.",
+                ),
+                Os::Mac => DraftStep::new(
+                    "rm -rf \"${TMPDIR:-/tmp}/\"*",
+                    "Delete the temporary files apps left behind.",
+                ),
             };
             plan(
                 "I'll delete files your computer doesn't need to run anything, to free up space.",

@@ -32,7 +32,7 @@ use crate::harness::{self, AccessMode, ConsentLedger, GateOutcome, Origin, Scope
 
 pub use apply::{
     checklist_text, gb_prompt, get_run, run_soft, step_ok, store_run, take_run, Action, ApplyCtx,
-    ApplyRun, ChecklistLine, StepMark, APPLY_TOOL, CHECK_LINE, MAC_NOT_YET, NOT_YET, REPAIR_TOOL,
+    ApplyRun, ChecklistLine, StepMark, APPLY_TOOL, CHECK_LINE, NOT_YET, REPAIR_TOOL,
     RESTORE_TOOL, STEP_FAILED, STEP_OK, UNATTENDED, UNDO_TOOL,
 };
 pub use elevate::{run as elevate_run, step_mark as elevate_mark, step_reply as elevate_reply};
@@ -717,11 +717,8 @@ pub(crate) fn stub_tool_run(_args: &Value) -> crate::tools::ToolOutput {
 }
 
 /// `repair_apply { plan_id }`: begin an ApplyRun, drive next_action, return
-/// checklist + result. Refuses when unattended, on Mac, or without system_state.
+/// checklist + result. Refuses when unattended or without system_state.
 pub(crate) fn apply_tool_run(args: &Value) -> crate::tools::ToolOutput {
-    if cfg!(target_os = "macos") {
-        return crate::tools::ToolOutput::ok(MAC_NOT_YET.to_string());
-    }
     let plan_id = args
         .get("plan_id")
         .and_then(Value::as_str)
@@ -801,9 +798,6 @@ pub(crate) fn apply_tool_run(args: &Value) -> crate::tools::ToolOutput {
 
 /// `repair_undo { run_id }`: put the backed-up files back.
 pub(crate) fn undo_tool_run(args: &Value) -> crate::tools::ToolOutput {
-    if cfg!(target_os = "macos") {
-        return crate::tools::ToolOutput::ok(MAC_NOT_YET.to_string());
-    }
     let run_id = args
         .get("run_id")
         .and_then(Value::as_str)

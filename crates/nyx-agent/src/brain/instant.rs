@@ -204,7 +204,7 @@ pub fn route(text: &str, brief: &Brief, turn: Turn, os: Os) -> Option<Pick> {
     let ask = normalize(text)?;
     let row = ROWS.iter().find(|r| r.phrases.contains(&ask.as_str()))?;
     let args = match os {
-        Os::Linux => row.linux,
+        Os::Linux | Os::Mac => row.linux,
         Os::Windows => row.windows,
     }?;
     Some(Pick {

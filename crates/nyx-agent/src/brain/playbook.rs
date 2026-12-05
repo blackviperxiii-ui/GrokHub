@@ -94,6 +94,7 @@ fn probe_check(p: &Playbook, s: &Step) -> Result<(), String> {
         .filter_map(|o| match o.as_str() {
             "linux" => Some(Os::Linux),
             "windows" => Some(Os::Windows),
+            "macos" | "mac" => Some(Os::Mac),
             _ => None,
         })
         .collect();
@@ -865,7 +866,11 @@ mod tests {
     #[test]
     fn repair_playbooks_look_first_with_repair_probes_and_ask_before_hard_steps() {
         let family = shipped_one("pc-fix");
-        for (name, os) in [("linux", Os::Linux), ("windows", Os::Windows)] {
+        for (name, os) in [
+            ("linux", Os::Linux),
+            ("windows", Os::Windows),
+            ("macos", Os::Mac),
+        ] {
             let p = family.for_os(name);
             assert!(
                 !p.backup.is_empty() && !p.verify.is_empty() && !p.rollback.is_empty(),
@@ -882,11 +887,15 @@ mod tests {
             probes.sort_unstable();
             all.sort_unstable();
             assert_eq!(probes, all, "{name} looks with every repair probe");
+            let has = match os {
+                Os::Mac => (|b: &str| b == "brew") as fn(&str) -> bool,
+                _ => (|b: &str| b == "pacman") as fn(&str) -> bool,
+            };
             for key in probes {
                 let spec = crate::repair::probe_spec_with(
                     ProbeId::parse(key, os).unwrap(),
                     os,
-                    &|b: &str| b == "pacman",
+                    &has,
                 );
                 assert_eq!(
                     spec.as_ref().and_then(crate::repair::read_only_violation),
@@ -895,13 +904,6 @@ mod tests {
                 );
             }
         }
-        assert!(
-            family
-                .for_os("macos")
-                .steps()
-                .all(|(_, s)| s.probe.is_empty()),
-            "macOS has no repair probes yet, so its look steps are plain"
-        );
         let risky = |os: &str| -> Vec<(String, String)> {
             family
                 .for_os(os)
@@ -951,6 +953,8 @@ mod tests {
         assert_eq!(
             risky("macos"),
             pairs(&[
+                ("Delete old Homebrew installer copies to free space", "Delete"),
+                ("Delete temporary files to free space", "Delete"),
                 ("Install macOS updates", "none"),
                 ("Run First Aid on the startup disk", "none"),
             ])

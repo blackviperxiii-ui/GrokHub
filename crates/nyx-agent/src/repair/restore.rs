@@ -46,6 +46,8 @@ impl SnapshotBackend {
 pub fn detect_backends(os: Os, has_bin: &dyn Fn(&str) -> bool) -> Vec<SnapshotBackend> {
     match os {
         Os::Windows => vec![SnapshotBackend::SystemRestore],
+        // Time Machine has no safe one-shot checkpoint from here; file backup only.
+        Os::Mac => Vec::new(),
         Os::Linux => [
             ("snapper", SnapshotBackend::Snapper),
             ("timeshift", SnapshotBackend::Timeshift),
