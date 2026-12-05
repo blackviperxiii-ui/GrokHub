@@ -8775,6 +8775,32 @@ button.primary:not(.quick-chip) {
   background: transparent;
 }
 
+.local-library-lineup-roles .lineup-role-busy {
+  color: var(--text);
+  background: color-mix(in srgb, var(--fg) 8%, transparent);
+}
+
+.local-library-lineup-next {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8);
+  margin-top: var(--space-4);
+}
+
+.local-library-lineup-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.download-cancel-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
 .local-library-tabs,
 .local-library-queue {
   display: flex;

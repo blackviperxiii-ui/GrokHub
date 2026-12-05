@@ -472,6 +472,10 @@ const EMPTY_LOCAL_AI = {
     hint: "On. Set up a local engine and model below and it starts helping.",
   },
   tidy: { on: false, available: false, hint: "Off. Set up a local engine and model first." },
+  modelChoices: [],
+  forcedLabel: null,
+  loadError: null,
+  loadingModel: false,
 };
 
 const EMPTY_PULSE_AUTO = {

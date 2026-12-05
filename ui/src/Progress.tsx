@@ -187,6 +187,32 @@ export function DownloadProgress({
   );
 }
 
+/** Live download with an in-place Cancel that stops the same queue. */
+export function DownloadCancelBar({
+  line,
+  pct,
+  label,
+  onCancel,
+  cancelLabel = "Cancel",
+  className = "",
+}: {
+  line: string;
+  pct: number;
+  label: string;
+  onCancel: () => void;
+  cancelLabel?: string;
+  className?: string;
+}) {
+  return (
+    <div className={`download-cancel-bar${className ? ` ${className}` : ""}`}>
+      <DownloadProgress line={line} pct={pct} label={label} />
+      <button type="button" className="quiet" onClick={onCancel}>
+        {cancelLabel}
+      </button>
+    </div>
+  );
+}
+
 /** Vertical status tracker for Command Center / helper work. */
 export function StatusTracker({
   current,

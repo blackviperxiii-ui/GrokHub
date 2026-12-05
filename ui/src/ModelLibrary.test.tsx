@@ -71,12 +71,13 @@ function library(over: Partial<LibraryView> = {}): LibraryView {
     ],
     lineup: {
       ids: ["g12", "g12-mtp", "zimg"],
-      line: "3 models, 14.6 GB in all. Speed: Gemma 4 E2B (downloaded) · Everyday: Gemma 4 12B · Video: Wan 2.2 5B video",
+      line: "Downloads 3 models (Gemma 4 12B, Gemma 4 12B draft model, Z-Image Turbo), 14.6 GB in all. Speed: Gemma 4 E2B (downloaded) · Everyday: Gemma 4 12B · Video: Wan 2.2 5B video",
       roles: [
         "Speed: Gemma 4 E2B (downloaded)",
         "Everyday: Gemma 4 12B",
         "Video: Wan 2.2 5B video",
       ],
+      reason: "Picked Gemma 4 12B for NVIDIA GeForce RTX 4070 (12 GB VRAM).",
     },
     everything: { ids: ["g12", "g12-mtp"], line: "2 models, 8.4 GB in all." },
     status: idle,
@@ -104,6 +105,12 @@ describe("ModelLibrary", () => {
           line: "This PC has its best lineup. Everyday: Gemma 4 12B (downloaded).",
           roles: ["Everyday: Gemma 4 12B (downloaded)"],
         },
+        everything: {
+          ids: ["g12", "g12-mtp"],
+          line: "2 models, 8.4 GB in all.",
+          freeDisk: "120 GB free on the install drive",
+        },
+        status: { ...idle, message: "Downloaded Z-Image Turbo pictures." },
       }),
     );
     render(<ModelLibrary />);
@@ -112,8 +119,43 @@ describe("ModelLibrary", () => {
     expect(within(panel).getByText("Everyday: Gemma 4 12B (downloaded)")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Download lineup" })).toBeNull();
     expect(within(panel).getByRole("button", { name: "Lineup up to date" })).toBeDisabled();
-    await userEvent.click(screen.getByRole("button", { name: "Download everything that fits (2 models, 8.4 GB in all.)" }));
+    const next = within(panel).getByLabelText("Next after lineup");
+    expect(within(next).getByText("120 GB free on the install drive")).toBeInTheDocument();
+    expect(within(next).getByText("Downloaded Z-Image Turbo pictures.")).toBeInTheDocument();
+    await userEvent.click(
+      within(next).getByRole("button", {
+        name: "Download everything that fits (2 models, 8.4 GB in all.)",
+      }),
+    );
     expect(api.downloadModels).toHaveBeenCalledWith(["g12", "g12-mtp"]);
+  });
+
+  it("disables everything that fits when free disk won't cover it", async () => {
+    api.getModelLibrary.mockResolvedValue(
+      library({
+        lineup: {
+          ids: [],
+          line: "This PC has its best lineup. Everyday: Gemma 4 12B (downloaded).",
+          roles: ["Everyday: Gemma 4 12B (downloaded)"],
+        },
+        everything: {
+          ids: [],
+          line: "2 models, 8.4 GB in all.",
+          freeDisk: "1.0 GB free on the install drive",
+          blocked: "Needs 7.4 GB more free disk for everything that fits.",
+        },
+      }),
+    );
+    render(<ModelLibrary />);
+    const panel = await screen.findByRole("region", { name: "Best lineup for this PC" });
+    const next = within(panel).getByLabelText("Next after lineup");
+    expect(
+      within(next).getByRole("button", {
+        name: "Download everything that fits (2 models, 8.4 GB in all.)",
+      }),
+    ).toBeDisabled();
+    expect(within(next).getByText("Needs 7.4 GB more free disk for everything that fits.")).toBeInTheDocument();
+    expect(within(next).getByText("1.0 GB free on the install drive")).toBeInTheDocument();
   });
 
   it("lists a download from an older catalog and removes it in one press", async () => {
@@ -189,7 +231,14 @@ describe("ModelLibrary", () => {
     const panel = await screen.findByRole("region", { name: "Best lineup for this PC" });
     const tabs = screen.getByRole("tablist", { name: "Model kinds" });
     expect(panel.compareDocumentPosition(tabs) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(within(panel).getByText("3 models, 14.6 GB in all.")).toBeInTheDocument();
+    expect(
+      within(panel).getByText(
+        "Downloads 3 models (Gemma 4 12B, Gemma 4 12B draft model, Z-Image Turbo), 14.6 GB in all.",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      within(panel).getByText("Picked Gemma 4 12B for NVIDIA GeForce RTX 4070 (12 GB VRAM)."),
+    ).toBeInTheDocument();
     expect(within(panel).getByRole("list", { name: "Lineup roles" }).textContent).toBe(
       "Speed: Gemma 4 E2B (downloaded)Everyday: Gemma 4 12BVideo: Wan 2.2 5B video",
     );
@@ -212,13 +261,22 @@ describe("ModelLibrary", () => {
     api.downloadModels.mockResolvedValue(library({ status: busy }));
     render(<ModelLibrary />);
     const panel = await screen.findByRole("region", { name: "Best lineup for this PC" });
-    expect(within(panel).getByText("3 models, 14.6 GB in all.")).toBeInTheDocument();
+    expect(
+      within(panel).getByText(
+        "Downloads 3 models (Gemma 4 12B, Gemma 4 12B draft model, Z-Image Turbo), 14.6 GB in all.",
+      ),
+    ).toBeInTheDocument();
     expect(within(panel).getByText("Speed: Gemma 4 E2B (downloaded)")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Download everything/ })).toBeNull();
     await userEvent.click(within(panel).getByRole("button", { name: "Download lineup" }));
     expect(api.downloadModels).toHaveBeenCalledWith(["g12", "g12-mtp", "zimg"]);
+    // In-place Cancel with progress on the lineup card, and the bottom queue.
+    expect(
+      await within(panel).findByText("Downloading Gemma 4 12B: 1.0 of 6.9 GB (14%)"),
+    ).toBeInTheDocument();
+    expect(within(panel).getByRole("button", { name: "Cancel" })).toBeInTheDocument();
     expect(await screen.findByText("1 more after this one.")).toBeInTheDocument();
-    await userEvent.click(screen.getByRole("button", { name: "Cancel downloads" }));
+    await userEvent.click(within(panel).getByRole("button", { name: "Cancel" }));
     expect(api.cancelModelDownloads).toHaveBeenCalled();
     api.getModelLibrary.mockResolvedValue(library({ status: { ...idle, message: "Downloaded Gemma 4 12B." } }));
     act(() => {
@@ -226,6 +284,55 @@ describe("ModelLibrary", () => {
     });
     expect(await screen.findByText("Downloaded Gemma 4 12B.")).toBeInTheDocument();
     expect(api.getModelLibrary).toHaveBeenCalledTimes(2);
+  });
+
+  it("flips Download lineup to Cancel with progress on click", async () => {
+    api.getModelLibrary.mockResolvedValue(library());
+    let resolveDownload: (v: LibraryView) => void = () => undefined;
+    api.downloadModels.mockImplementation(
+      () =>
+        new Promise<LibraryView>((resolve) => {
+          resolveDownload = resolve;
+        }),
+    );
+    render(<ModelLibrary />);
+    const panel = await screen.findByRole("region", { name: "Best lineup for this PC" });
+    await userEvent.click(within(panel).getByRole("button", { name: "Download lineup" }));
+    expect(within(panel).getByText("Starting lineup download… (0%)")).toBeInTheDocument();
+    expect(within(panel).getByRole("button", { name: "Cancel" })).toBeInTheDocument();
+    expect(within(panel).queryByRole("button", { name: "Download lineup" })).toBeNull();
+    resolveDownload(
+      library({
+        status: {
+          job: { id: "g12", line: "Downloading Gemma 4 12B: 2.6 of 6.2 GB", pct: 42 },
+          queued: 0,
+          message: null,
+          errors: {},
+          running: true,
+        },
+      }),
+    );
+    expect(
+      await within(panel).findByText("Downloading Gemma 4 12B: 2.6 of 6.2 GB (42%)"),
+    ).toBeInTheDocument();
+  });
+
+  it("Cancel from the bottom queue also stops the download", async () => {
+    api.getModelLibrary.mockResolvedValue(
+      library({
+        status: {
+          job: { id: "g12", line: "Downloading Gemma 4 12B: 1.0 of 6.9 GB", pct: 14 },
+          queued: 0,
+          message: null,
+          errors: {},
+          running: true,
+        },
+      }),
+    );
+    render(<ModelLibrary />);
+    await screen.findByRole("region", { name: "Best lineup for this PC" });
+    await userEvent.click(screen.getByRole("button", { name: "Cancel downloads" }));
+    expect(api.cancelModelDownloads).toHaveBeenCalled();
   });
 
   it("shows size before download, live bytes and 50%, and Cancel cleans up the partial", async () => {

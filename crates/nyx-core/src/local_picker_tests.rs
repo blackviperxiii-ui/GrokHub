@@ -18,6 +18,8 @@ fn profile(gpus: &[u64], unified: bool, ram_mb: u64) -> Profile {
         free_disk_mb: 500_000,
         simd: CpuSimd::Avx2,
         llama_build: Some(11_602),
+        gpu_name: String::new(),
+        amd_windows: false,
     }
 }
 

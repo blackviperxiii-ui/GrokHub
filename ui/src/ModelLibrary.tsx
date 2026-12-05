@@ -17,7 +17,7 @@ import {
   type LocalBucket,
 } from "./api";
 import { useRovingTabs } from "./features/roving-tabs/useRovingTabs";
-import { DownloadProgress } from "./Progress";
+import { DownloadCancelBar, DownloadProgress } from "./Progress";
 
 function bucketLabel(bucket: LocalBucket): string {
   switch (bucket) {
@@ -42,9 +42,18 @@ function bucketLabel(bucket: LocalBucket): string {
 export function lineupSummary(line: string): string {
   const done = "This PC has its best lineup.";
   if (line.startsWith(done)) return done;
-  // Size labels can include a decimal ("14.6 GB"), so stop at "GB." / "GB in all."
+  // "Downloads 1 model (Z-Image Turbo), 6.2 GB." / "Downloads 3 models (...), 14.6 GB in all."
+  const downloads = line.match(/^(Downloads \d+ models?(?: \([^)]*\))?, .+? GB(?: in all)?\.)/);
+  if (downloads?.[1]) return downloads[1];
+  // Legacy size labels can include a decimal ("14.6 GB"), so stop at "GB." / "GB in all."
   const m = line.match(/^(\d+ models?, .+? GB(?: in all)?\.)/);
   return m?.[1] ?? line;
+}
+
+/** Model name from a role line like "Everyday: Gemma 4 12B (downloaded)". */
+export function lineupRoleName(role: string): string {
+  const body = role.replace(/^[^:]+:\s*/, "");
+  return body.replace(/\s*\([^)]*\)\s*$/, "").trim();
 }
 
 /** One role per line; prefer structured `roles`, else split the run-on line. */
@@ -88,6 +97,8 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
   const [hfNote, setHfNote] = useState<string | null>(null);
   const [hfBusy, setHfBusy] = useState(false);
   const [showAll, setShowAll] = useState(false);
+  /** Optimistic: Download lineup clicked before the worker status arrives. */
+  const [lineupBusy, setLineupBusy] = useState(false);
   const { onKeyDown: onTabListKeyDown } = useRovingTabs({
     onMove: (index) => {
       const label = view?.tabs[index]?.label;
@@ -126,6 +137,7 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
   const show = (next: LibraryView) => {
     setView(next);
     setStatus(next.status);
+    if (!next.status.running && !next.status.job) setLineupBusy(false);
   };
   const run = async (act: () => Promise<LibraryView>) => {
     setError(null);
@@ -133,7 +145,18 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
       show(await act());
     } catch (err) {
       setError(String(err));
+      setLineupBusy(false);
     }
+  };
+  const startLineup = () => {
+    if (!view?.lineup?.ids.length) return;
+    setLineupBusy(true);
+    setError(null);
+    void run(() => downloadModels(view.lineup!.ids));
+  };
+  const cancelDownloads = () => {
+    setLineupBusy(false);
+    void cancelModelDownloads();
   };
 
   const reload = () => {
@@ -154,6 +177,7 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
     );
     void onModelLibraryEvent((next) => {
       setStatus(next);
+      if (!next.running && !next.job) setLineupBusy(false);
       // The worker stopped: rows changed on disk, so read them again.
       if (!next.running) {
         getModelLibrary().then(
@@ -221,11 +245,13 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
       case "downloading":
         return (
           status.job && (
-            <DownloadProgress
+            <DownloadCancelBar
               line={status.job.line}
               pct={status.job.pct}
               label={`${row.name} download progress`}
               className="local-draft-progress"
+              onCancel={cancelDownloads}
+              cancelLabel="Cancel"
             />
           )
         );
@@ -289,6 +315,43 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
   const lineup = view.lineup;
   const roles = lineup ? lineupRoleLines(lineup) : [];
   const lineupDone = Boolean(lineup && lineup.ids.length === 0);
+  const jobActive = Boolean(status.job) || lineupBusy;
+  const lineupDownloading =
+    jobActive && (lineupBusy || (lineup?.ids.length ?? 0) > 0 || Boolean(status.job));
+  const allRows = view.tabs.flatMap((t) => t.rows);
+  const roleLabel = (role: string): { text: string; className: string; retryId?: string } => {
+    const name = lineupRoleName(role);
+    const row = allRows.find((r) => r.name === name);
+    const failed = row ? status.errors[row.id] : undefined;
+    if (failed) {
+      return {
+        text: `${role.split(" (")[0]} (failed: ${failed.message})`,
+        className: "lineup-role-needed",
+        retryId: row?.id,
+      };
+    }
+    if (row?.state === "downloading" && status.job) {
+      return {
+        text: `${role.split(":")[0]}: ${name} (downloading ${status.job.pct}%)`,
+        className: "lineup-role-busy",
+      };
+    }
+    if (row?.state === "queued") {
+      return {
+        text: `${role.split(":")[0]}: ${name} (queued)`,
+        className: "lineup-role-busy",
+      };
+    }
+    const downloaded = role.includes("(downloaded)") || row?.state === "downloaded" || row?.state === "inUse";
+    return {
+      text: role,
+      className: downloaded ? "lineup-role-downloaded" : "lineup-role-needed",
+    };
+  };
+  const cancelProgressLine = status.job
+    ? status.job.line.replace(/^Downloading\s+/i, "Downloading ")
+    : "Starting lineup download…";
+  const cancelPct = status.job?.pct ?? 0;
 
   return (
     <div className="local-library" aria-label="Download models">
@@ -298,29 +361,77 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
         <section className="local-library-lineup" aria-label="Best lineup for this PC">
           <h4>Best lineup for this PC</h4>
           <p className="note">{lineupSummary(lineup.line)}</p>
+          {lineup.reason && <p className="note">{lineup.reason}</p>}
           {roles.length > 0 && (
             <ul className="local-library-lineup-roles" aria-label="Lineup roles">
               {roles.map((role) => {
-                const downloaded = role.includes("(downloaded)");
+                const shownRole = roleLabel(role);
                 return (
-                  <li
-                    key={role}
-                    className={downloaded ? "lineup-role-downloaded" : "lineup-role-needed"}
-                  >
-                    {role}
+                  <li key={role} className={shownRole.className}>
+                    {shownRole.text}
+                    {shownRole.retryId && (
+                      <>
+                        {" "}
+                        <button
+                          type="button"
+                          className="quiet"
+                          onClick={() => void run(() => downloadModels([shownRole.retryId!]))}
+                        >
+                          Retry
+                        </button>
+                      </>
+                    )}
                   </li>
                 );
               })}
             </ul>
           )}
-          {lineup.ids.length > 0 ? (
-            <button type="button" onClick={() => void run(() => downloadModels(lineup.ids))}>
-              Download lineup
-            </button>
-          ) : (
-            <button type="button" className="quiet" disabled>
-              Lineup up to date
-            </button>
+          <div className="local-library-lineup-actions">
+            {lineupDownloading ? (
+              <DownloadCancelBar
+                line={cancelProgressLine}
+                pct={cancelPct}
+                label="Lineup download progress"
+                onCancel={cancelDownloads}
+                cancelLabel="Cancel"
+              />
+            ) : lineup.ids.length > 0 ? (
+              <button type="button" onClick={startLineup}>
+                Download lineup
+              </button>
+            ) : (
+              <button type="button" className="quiet" disabled>
+                Lineup up to date
+              </button>
+            )}
+          </div>
+          {lineupDone && !lineupDownloading && view.everything && (
+            <div className="local-library-lineup-next" aria-label="Next after lineup">
+              <div className="local-library-lineup-actions">
+                <button
+                  type="button"
+                  className="quiet"
+                  disabled={Boolean(view.everything.blocked) || view.everything.ids.length === 0}
+                  title={view.everything.blocked ?? undefined}
+                  onClick={() => void run(() => downloadModels(view.everything?.ids ?? []))}
+                >
+                  Download everything that fits ({view.everything.line})
+                </button>
+                {view.everything.freeDisk && (
+                  <p className="note">{view.everything.freeDisk}</p>
+                )}
+              </div>
+              {view.everything.blocked && (
+                <p className="note" role="status">
+                  {view.everything.blocked}
+                </p>
+              )}
+              {status.message && (
+                <p className="note" role="status">
+                  {status.message}
+                </p>
+              )}
+            </div>
           )}
         </section>
       )}
@@ -461,28 +572,15 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
         </div>
       )}
       {open.empty && <p className="note">{open.empty}</p>}
-      {status.job ? (
-        <div className="local-library-queue">
+      {status.job && (
+        <div className="local-library-queue" aria-label="Download queue">
           <p className="note">
             {status.queued > 0 ? `${status.queued} more after this one.` : "Last one in the queue."}
           </p>
-          <button type="button" className="quiet" onClick={() => void cancelModelDownloads()}>
+          <button type="button" className="quiet" onClick={cancelDownloads}>
             Cancel downloads
           </button>
         </div>
-      ) : (
-        lineupDone &&
-        view.everything && (
-          <div className="local-library-queue">
-            <button
-              type="button"
-              className="quiet"
-              onClick={() => void run(() => downloadModels(view.everything?.ids ?? []))}
-            >
-              Download everything that fits ({view.everything.line})
-            </button>
-          </div>
-        )
       )}
       {(view.notices?.length ?? 0) > 0 && (
         <section className="local-library-notices" aria-label="Recent model changes">
@@ -521,7 +619,7 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
           </ul>
         </section>
       )}
-      {status.message && (
+      {status.message && !(lineupDone && view.everything) && (
         <p className="note" role="status">
           {status.message}
         </p>

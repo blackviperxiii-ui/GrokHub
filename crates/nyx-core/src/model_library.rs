@@ -326,6 +326,8 @@ mod tests {
             free_disk_mb,
             simd: CpuSimd::Avx2,
             llama_build: None,
+            gpu_name: String::new(),
+            amd_windows: false,
         }
     }
 
