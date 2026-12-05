@@ -7713,7 +7713,7 @@ fn a_truly_stuck_run_ends_naming_what_is_blocked() {
     };
     let (out, history, events) = run_drive(&script, &dir, &conv);
     assert_eq!(out.stop, StopReason::EndTurn);
-    assert_eq!(script.seen.lock().unwrap().len(), 5);
+    assert_eq!(script.seen.lock().unwrap().len(), 6);
     let said = "Not done: \"bluetooth errors\" is still open. I stopped after 3 re-plans without progress, so none of it is marked done. If this needs something Nyx Agent can't do yet, I can note it as a feature request instead.";
     assert!(events
         .iter()
@@ -7740,7 +7740,7 @@ fn an_open_checklist_from_an_earlier_run_does_not_take_over_the_next_ask() {
     };
     let (out, _, _) = run_drive(&script, &dir, &conv);
     assert_eq!(out.stop, StopReason::EndTurn);
-    assert_eq!(script.seen.lock().unwrap().len(), 5);
+    assert_eq!(script.seen.lock().unwrap().len(), 6);
 
     // The checklist is still open; the next, unrelated ask is answered once.
     let script = Script {
@@ -8817,7 +8817,7 @@ fn a_careful_repair_must_cover_its_brief_done_list_or_end_naming_it() {
     let script = scripted(turns);
     let (out, history, events) = run_drive(&script, &dir, &conv);
     assert_eq!(out.stop, StopReason::EndTurn);
-    assert_eq!(script.seen.lock().unwrap().len(), 5);
+    assert_eq!(script.seen.lock().unwrap().len(), 6);
     let said = "Not done: \"the error is gone\", \"it works again\", the findings card are still open. I stopped after 3 re-plans without progress, so none of it is marked done. If this needs something Nyx Agent can't do yet, I can note it as a feature request instead.";
     assert!(
         matches!(history.last(), Some(InputItem::Message { role, content }) if role == "assistant" && content.first() == Some(&ContentPart::InputText(said.into())))
@@ -10008,7 +10008,7 @@ fn every_native_tools_card_line_is_the_argument_it_acts_on() {
     native.sort_unstable();
     native.dedup();
     assert_eq!(covered, native);
-    assert_eq!(native.len(), 89);
+    assert_eq!(native.len(), 90);
     assert!(!native.contains(&"enter_plan_mode"));
     assert!(!native.contains(&"exit_plan_mode"));
 }

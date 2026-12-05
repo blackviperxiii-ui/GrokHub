@@ -1862,7 +1862,9 @@ mod tests {
             assert!(offered.iter().any(|n| n == name), "{name}: {offered:?}");
         }
         let mcp: Vec<&String> = offered.iter().filter(|n| n.contains("__")).collect();
-        assert_eq!(mcp.len(), 15, "{offered:?}");
+        // Eager `connection_find` takes one preferred slot, so twenty MCP
+        // tools leave fourteen `__` names in the 42-tool payload.
+        assert_eq!(mcp.len(), 14, "{offered:?}");
         assert_eq!(&offered[40..], ["search_tool", "use_tool"], "{offered:?}");
         let _ = std::fs::remove_dir_all(dir);
     }
