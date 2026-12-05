@@ -1,0 +1,1 @@
+- Fix Settings reportError mock and snap download-progress gap onto the spacing scale.
