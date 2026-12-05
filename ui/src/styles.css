@@ -152,8 +152,9 @@
   --raised: #f0f0ec;
   --column-bg: #ecece7;
   --text: #1c1c1a;
-  --muted: #6b6b66;
-  --steel: #6b6b66;
+  /* Darker than the old #6b6b66 so muted/steel clear 4.5:1 on --user and --selected too. */
+  --muted: #5c5c58;
+  --steel: #5c5c58;
   --accent: #1c1c1a;
   --accent-text: #ffffff;
   --primary: var(--accent);
@@ -427,7 +428,8 @@
   --danger: #c8304a;
   --signal: #c8304a;
   --danger-text: #ff4d5e;
-  --field-border: var(--red);
+  /* Brighter than brand --red (#c8304a): that was 2.94:1 on the old raised; hover clears 3:1 with headroom. */
+  --field-border: #e8384f;
   --scrollbar-thumb: var(--field-border);
   --frame: var(--red);
   --tab-open-bg: var(--selected);
