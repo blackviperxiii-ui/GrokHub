@@ -435,6 +435,10 @@ pub enum StreamEvent {
     ReasoningDelta(String),
     /// xAI asked to slow down: the call waits this long, then tries again.
     RateWait(Duration),
+    /// The text this call already streamed is withdrawn: an online refusal
+    /// is being answered again on this computer's model, and the refusal
+    /// must not stay in the chat or the history.
+    DraftDropped,
 }
 
 /// What xAI's hosted search did in one reply (`usage.server_side_tool_usage_details`).
@@ -534,10 +538,12 @@ pub enum ClientError {
     /// Not retried: a second attempt would show the text twice and bill again,
     /// so the turn stops with what was shown. Holds the first error's text.
     CutOff(String),
-    /// The model declined to answer (Anthropic's `refusal` stop reason).
-    /// Its own class, not a generic failure: the turn stops and the user
-    /// hears it was a refusal. Never retried and never failed over — the
-    /// refusal is about this ask, not about the route's health.
+    /// The model declined to answer (Anthropic's `refusal` stop reason, or a
+    /// `content_filter` finish on an OpenAI-compatible or xAI reply). Its own
+    /// class, not a generic failure: never retried on the same route and
+    /// never failed over as an outage — the refusal is about this ask, not
+    /// about the route's health. An online refusal re-runs on this
+    /// computer's model when [`crate::route::refusal_retry`] allows it.
     Refused {
         message: String,
     },
@@ -2243,6 +2249,12 @@ pub(crate) fn fold_events(
                 incomplete_reason,
             } => {
                 *usage = next;
+                if incomplete
+                    && incomplete_reason.as_deref() == Some(crate::route::providers::CONTENT_FILTER)
+                    && crate::route::refusal_retry::content_filter_retries()
+                {
+                    return Err(crate::route::providers::content_filter_refusal());
+                }
                 if incomplete {
                     *truncated = true;
                     if let Some(reason) = incomplete_reason {
@@ -2906,6 +2918,68 @@ mod tests {
             matches!(folded, Err(ClientError::Server { status: 503, .. })),
             "{folded:?}"
         );
+    }
+
+    #[test]
+    fn an_xai_content_filter_stop_is_a_refusal_and_the_output_limit_is_not() {
+        let _retry = crate::route::refusal_retry::FilterRetries::set(true);
+        let mut parser = crate::sse::SseParser::new();
+        let events = parser.push(concat!(
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Sure\"}\n\n",
+            "data: {\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"content_filter\"},\"output\":[]}}\n\n",
+        ));
+        let mut out = TurnOutput::default();
+        let mut shown = String::new();
+        let folded = fold_events(
+            events,
+            &mut |ev| {
+                if let StreamEvent::TextDelta(t) = ev {
+                    shown.push_str(&t);
+                }
+            },
+            &mut out,
+        );
+        assert_eq!(
+            folded,
+            Err(ClientError::Refused {
+                message: "its content filter stopped the reply".into()
+            })
+        );
+        assert_eq!(shown, "Sure");
+        let mut out = TurnOutput::default();
+        let folded = fold_events(
+            vec![SseEvent::Completed {
+                usage: Usage::default(),
+                incomplete: true,
+                incomplete_reason: Some("max_output_tokens".into()),
+            }],
+            &mut |_| {},
+            &mut out,
+        );
+        assert_eq!(folded, Ok(()));
+        assert!(out.truncated);
+    }
+
+    #[test]
+    fn with_no_local_retry_ready_an_xai_content_filter_stop_is_a_truncation() {
+        let _retry = crate::route::refusal_retry::FilterRetries::set(false);
+        let mut out = TurnOutput::default();
+        let folded = fold_events(
+            vec![
+                SseEvent::TextDelta("Sure".into()),
+                SseEvent::Completed {
+                    usage: Usage::default(),
+                    incomplete: true,
+                    incomplete_reason: Some("content_filter".into()),
+                },
+            ],
+            &mut |_| {},
+            &mut out,
+        );
+        assert_eq!(folded, Ok(()));
+        assert_eq!(out.text, "Sure");
+        assert!(out.truncated);
+        assert_eq!(out.truncate_reason.as_deref(), Some("content_filter"));
     }
 
     /// 2.10.87: native path. A saved `minimal` goes out as `low`; `off` sends none.

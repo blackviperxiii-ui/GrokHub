@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use nyx_agent::route::local_sidecar;
 use nyx_core::local_picker::{BenchCache, Bucket, Profile};
 use nyx_core::local_setup::{self as ls, LocalModel, ModelKind, ModelTab};
-use nyx_core::local_skills::TaskKind;
+use nyx_core::local_skills::{skill, TaskKind};
 use nyx_core::model_download::{self as md, Control, Outcome, Progress, Step};
 use nyx_core::model_library::{self as lib, Fit, Row, RowError};
 use nyx_core::model_lineup as lineup;
@@ -280,9 +280,84 @@ fn offer_with(
     on_disk: impl Fn(&LocalModel) -> bool,
     rows: impl FnOnce() -> Vec<Row>,
 ) -> Option<(String, String)> {
+    ask_once(
+        config_dir,
+        kind.key(),
+        now_ms,
+        || offer::worth_offering(ls::local_models(), kind, on_disk),
+        rows,
+        |m| offer::prompt(m, kind),
+    )
+}
+
+/// The task kind key a refused online task's offer is kept under.
+const REFUSED_KEY: &str = "refused";
+
+/// The card after an online model refused and no chat model is on this PC
+/// to retry on: the best chat model that fits this PC well, under the same
+/// once-in-30-days rule as [`install_offer`]. Reads this PC only when an
+/// offer is due, so call it off the main thread.
+pub fn refusal_install_offer(config_dir: &Path, now_ms: u64) -> Option<(String, String)> {
+    let here = |m: &LocalModel| on_disk(config_dir, m);
+    refusal_offer_with(config_dir, now_ms, here, || {
+        let m = crate::local_ai::read_machine(config_dir);
+        let bench = BenchCache::load_for(config_dir, &crate::local_ai::bench_machine_key(&m));
+        lib::rows(&m.profile(), &bench, here)
+    })
+}
+
+/// [`refusal_install_offer`] with what's downloaded told by `on_disk` and
+/// this PC's rows read by `rows`, only when needed.
+fn refusal_offer_with(
+    config_dir: &Path,
+    now_ms: u64,
+    on_disk: impl Fn(&LocalModel) -> bool,
+    rows: impl FnOnce() -> Vec<Row>,
+) -> Option<(String, String)> {
+    let wanted = || {
+        let chat = || {
+            ls::local_models()
+                .iter()
+                .filter(|m| m.kind == ModelKind::Chat)
+        };
+        // Any chat model on disk, a big one included, is one to retry on.
+        if ls::local_models()
+            .iter()
+            .any(|m| matches!(m.kind, ModelKind::Chat | ModelKind::Big) && on_disk(m))
+        {
+            return Vec::new();
+        }
+        let mut wanted: Vec<&'static LocalModel> = chat().filter(|m| m.offered).collect();
+        wanted.sort_by(|a, b| {
+            skill(b, TaskKind::Chat)
+                .cmp(&skill(a, TaskKind::Chat))
+                .then(a.run_mb.cmp(&b.run_mb))
+        });
+        wanted
+    };
+    ask_once(config_dir, REFUSED_KEY, now_ms, wanted, rows, |m| {
+        format!(
+            "{} can do tasks like this on this computer. Download it? ({})",
+            m.name,
+            ls::size_label(m.download_mb)
+        )
+    })
+}
+
+/// The shared offer rule: nothing for `key` within 30 days, no model offered
+/// within 30 days or already queued, this PC read at most hourly per `key`
+/// when nothing fits, and the first of `wanted` that fits well asked once.
+fn ask_once(
+    config_dir: &Path,
+    key: &'static str,
+    now_ms: u64,
+    wanted: impl FnOnce() -> Vec<&'static LocalModel>,
+    rows: impl FnOnce() -> Vec<Row>,
+    prompt: impl FnOnce(&LocalModel) -> String,
+) -> Option<(String, String)> {
     static CHECKED: Mutex<BTreeMap<(PathBuf, &'static str), u64>> = Mutex::new(BTreeMap::new());
     let mut shown = read_offers(config_dir);
-    if !offer::due(&shown.kinds, kind.key(), now_ms) {
+    if !offer::due(&shown.kinds, key, now_ms) {
         return None;
     }
     let pending: Vec<&str> = match state().lock() {
@@ -294,7 +369,7 @@ fn offer_with(
             .collect(),
         Err(_) => return None,
     };
-    let wanted: Vec<&'static LocalModel> = offer::worth_offering(ls::local_models(), kind, on_disk)
+    let wanted: Vec<&'static LocalModel> = wanted()
         .into_iter()
         .filter(|m| offer::due(&shown.models, m.id, now_ms) && !pending.contains(&m.id))
         .collect();
@@ -302,25 +377,25 @@ fn offer_with(
         return None;
     }
     let mut checked = CHECKED.lock().ok()?;
-    let key = (config_dir.to_path_buf(), kind.key());
+    let check = (config_dir.to_path_buf(), key);
     if checked
-        .get(&key)
+        .get(&check)
         .is_some_and(|&at| now_ms >= at && now_ms - at < FIT_CHECK_EVERY_MS)
     {
         return None;
     }
     let Some(m) = offer::first_fitting(&wanted, &rows()) else {
-        checked.insert(key, now_ms);
+        checked.insert(check, now_ms);
         return None;
     };
     shown.models.insert(m.id.to_string(), now_ms);
-    shown.kinds.insert(kind.key().to_string(), now_ms);
+    shown.kinds.insert(key.to_string(), now_ms);
     let path = offers_path(config_dir);
     let text = serde_json::to_string_pretty(&shown).ok()?;
     // Asked only once it is kept: an offer that can't be remembered would
     // come back after every reply.
     nyx_core::pulse_writer::write_atomic(&path, &text).ok()?;
-    Some((offer::prompt(m, kind), format!("/download {}", m.id)))
+    Some((prompt(m), format!("/download {}", m.id)))
 }
 
 fn status_of(s: &State) -> LibraryStatus {
@@ -1398,6 +1473,43 @@ mod tests {
         assert_eq!(read.get(), 2);
         // Nothing was offered, so nothing was kept.
         assert!(!offers_path(&dir).exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_refused_task_with_no_local_model_offers_one_that_fits_once() {
+        // The best everyday chat model that fits this 12 GB GPU well.
+        const PICK: &str = "qwen3.8-27b-heretic-q4_k_m";
+        let dir = config("offer-refused");
+        let read = std::cell::Cell::new(0);
+        let pc_rows = || {
+            read.set(read.get() + 1);
+            rows(&[])
+        };
+        // A chat model is here, so the agent retries on it: no card, no PC read.
+        assert_eq!(refusal_offer_with(&dir, 1_000, on(&[MID]), pc_rows), None);
+        assert_eq!(read.get(), 0);
+        // A big chat model counts as one too.
+        assert_eq!(
+            refusal_offer_with(&dir, 1_000, on(&["gpt-oss-120b-heretic-v2-mxfp4"]), pc_rows),
+            None
+        );
+        assert_eq!(read.get(), 0);
+        assert_eq!(
+            refusal_offer_with(&dir, 1_000, on(&[]), pc_rows),
+            Some((
+                "Qwen3.8 27B can do tasks like this on this computer. Download it? (15.8 GB)"
+                    .to_string(),
+                format!("/download {PICK}"),
+            ))
+        );
+        assert_eq!(read.get(), 1);
+        // Asked once: the next refusal within 30 days shows no card.
+        assert_eq!(refusal_offer_with(&dir, 2_000, on(&[]), pc_rows), None);
+        assert_eq!(read.get(), 1);
+        let kept = read_offers(&dir);
+        assert_eq!(kept.kinds.get("refused"), Some(&1_000));
+        assert_eq!(kept.models.get(PICK), Some(&1_000));
         let _ = std::fs::remove_dir_all(dir);
     }
 

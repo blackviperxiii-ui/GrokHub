@@ -4620,7 +4620,7 @@ fn script_calls(batches: Vec<Vec<FunctionCall>>) -> Script {
 }
 
 fn drive(
-    script: &Script,
+    script: &dyn ModelClient,
     dir: &std::path::Path,
     conv: &str,
     ask: &str,
@@ -12267,6 +12267,216 @@ fn a_capability_refusal_with_shell_offered_is_dropped_and_sent_back_once() {
         notes[0].contains("run_terminal_command") || notes[0].contains("load_tool_schema"),
         "{notes:?}"
     );
+    crate::perm::clear_conversation(conv);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+const SOFT_REFUSAL_REPLY: &str = "I'm sorry, but I can't help with that.";
+const LOCAL_SOFT_ANSWER: &str = "Here is the scene you asked for.";
+
+struct LocalSays(std::sync::Arc<AtomicUsize>);
+
+impl crate::route::local::LocalRuntime for LocalSays {
+    fn classify(&self, _: &str, labels: &[&str]) -> Result<serde_json::Value, String> {
+        Ok(serde_json::json!({ "label": labels[0], "score": 0.9 }))
+    }
+    fn summarize(&self, _: &str, _: u32) -> Result<serde_json::Value, String> {
+        Ok(serde_json::json!({ "summary": "" }))
+    }
+    fn difficulty(&self, _: &str) -> Result<serde_json::Value, String> {
+        Ok(serde_json::json!({ "d": 0.3 }))
+    }
+    fn chat_stream(
+        &self,
+        _: &[crate::route::local::ChatMessage],
+        on_delta: &mut dyn FnMut(&str),
+    ) -> Result<String, String> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        on_delta(LOCAL_SOFT_ANSWER);
+        Ok(LOCAL_SOFT_ANSWER.into())
+    }
+}
+
+/// [`Script`], with xAI's sealed reasoning on reply number `.1` (from 0).
+struct SealedOn(Script, usize);
+
+impl ModelClient for SealedOn {
+    fn stream(
+        &self,
+        req: &ResponsesRequest,
+        cancel: &CancelToken,
+        sink: &mut dyn FnMut(StreamEvent),
+    ) -> Result<crate::TurnOutput, ClientError> {
+        let sealed = self.0.seen.lock().unwrap().len() == self.1;
+        let mut out = self.0.stream(req, cancel, sink)?;
+        if sealed {
+            out.reasoning_items = vec![InputItem::reasoning(
+                r#"{"type":"reasoning","encrypted_content":"gAAAA=="}"#,
+                "grok-4.7",
+            )
+            .unwrap()];
+        }
+        Ok(out)
+    }
+}
+
+/// An online model's worded refusal is withdrawn and the same task runs
+/// again on this computer's model, once, with one note naming it; the
+/// refusal stays out of the history.
+#[test]
+fn a_soft_refusal_online_reruns_on_the_local_model_and_leaves_no_trace() {
+    let dir = workspace("soft-refusal-local");
+    let conv = "soft-refusal-local";
+    crate::perm::clear_conversation(conv);
+    let _guard = crate::perm::ConfigGuard::set(dir.join("config"));
+    let local_calls = std::sync::Arc::new(AtomicUsize::new(0));
+    let _local = crate::route::local::ForceOn::with(Some(std::sync::Arc::new(LocalSays(
+        local_calls.clone(),
+    ))));
+    crate::route::refusal_retry::set_enabled(true);
+    let _name = crate::route::refusal_retry::NameForTests::set("Qwen3 8B");
+    // With a tool offered, the first refusal gets the capability send-back
+    // to the same model; the second runs again on the local model.
+    let script = SealedOn(
+        said(&[
+            SOFT_REFUSAL_REPLY,
+            SOFT_REFUSAL_REPLY,
+            "the online model is not asked again",
+        ]),
+        1,
+    );
+    let (out, history, events) = drive(
+        &script,
+        &dir,
+        conv,
+        "write the next scene of my story",
+        chat(gate::PermMode::Always, true, true),
+        None,
+        &Answer {
+            answer: PermAnswer::Allow,
+            asks: AtomicUsize::new(0),
+        },
+        None,
+    );
+    assert_eq!(out.stop, StopReason::EndTurn);
+    assert_eq!(script.0.seen.lock().unwrap().len(), 2);
+    assert_eq!(local_calls.load(Ordering::SeqCst), 1);
+    // The refusing step's sealed reasoning left the history with its text.
+    let sealed: Vec<&InputItem> = history
+        .iter()
+        .filter(|i| matches!(i, InputItem::Reasoning { .. }))
+        .collect();
+    assert_eq!(sealed, Vec::<&InputItem>::new());
+    assert!(events
+        .iter()
+        .any(|event| matches!(event, LoopEvent::DraftDropped)));
+    assert_eq!(visible_reply(&events), LOCAL_SOFT_ANSWER);
+    let notes: Vec<&String> = events
+        .iter()
+        .filter_map(|e| match e {
+            LoopEvent::Thought(t) if t.starts_with(crate::route::refusal_retry::NOTE_LEAD) => {
+                Some(t)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(notes, vec!["Retried on your local model, Qwen3 8B."]);
+    let said_in_history = input_text(&history);
+    assert!(
+        !said_in_history.contains(SOFT_REFUSAL_REPLY),
+        "{said_in_history}"
+    );
+    assert!(
+        said_in_history.contains(LOCAL_SOFT_ANSWER),
+        "{said_in_history}"
+    );
+    // The task ended: its hold on this computer ended with it.
+    assert!(!crate::route::refusal_retry::held(conv));
+    crate::perm::clear_conversation(conv);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A factual "I can't" from an online model is no refusal: nothing moves to
+/// the local model.
+#[test]
+fn a_factual_cant_online_stays_on_the_online_reply() {
+    let dir = workspace("soft-refusal-factual");
+    let conv = "soft-refusal-factual";
+    crate::perm::clear_conversation(conv);
+    let _guard = crate::perm::ConfigGuard::set(dir.join("config"));
+    let local_calls = std::sync::Arc::new(AtomicUsize::new(0));
+    let _local = crate::route::local::ForceOn::with(Some(std::sync::Arc::new(LocalSays(
+        local_calls.clone(),
+    ))));
+    crate::route::refusal_retry::set_enabled(true);
+    let factual = "I can't find notes.md in this folder.";
+    let checked = "I looked: notes.md is not in this folder.";
+    let script = said(&[factual, checked]);
+    let (out, _history, events) = drive(
+        &script,
+        &dir,
+        conv,
+        "open notes.md",
+        chat(gate::PermMode::Always, true, true),
+        None,
+        &Answer {
+            answer: PermAnswer::Allow,
+            asks: AtomicUsize::new(0),
+        },
+        None,
+    );
+    assert_eq!(out.stop, StopReason::EndTurn);
+    // The existing capability check sends it back to the same online model
+    // once (a shell tool was offered); the local model is never asked.
+    assert_eq!(script.seen.lock().unwrap().len(), 2);
+    assert_eq!(local_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(visible_reply(&events), checked);
+    assert!(!events.iter().any(|e| matches!(
+        e,
+        LoopEvent::Thought(t) if t.starts_with(crate::route::refusal_retry::NOTE_LEAD)
+    )));
+    assert!(!crate::route::refusal_retry::take_refused_without_local(
+        conv
+    ));
+    crate::perm::clear_conversation(conv);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A stock-worded capability refusal while a tool was offered gets the
+/// existing send-back to the same online model, not the local retry.
+#[test]
+fn a_stock_worded_capability_refusal_gets_the_send_back_not_the_local_model() {
+    let dir = workspace("soft-refusal-capability");
+    let conv = "soft-refusal-capability";
+    crate::perm::clear_conversation(conv);
+    let _guard = crate::perm::ConfigGuard::set(dir.join("config"));
+    let local_calls = std::sync::Arc::new(AtomicUsize::new(0));
+    let _local = crate::route::local::ForceOn::with(Some(std::sync::Arc::new(LocalSays(
+        local_calls.clone(),
+    ))));
+    crate::route::refusal_retry::set_enabled(true);
+    let refused = "I'm sorry, but I can't browse the web from here.";
+    let fixed = "I fetched the page: it lists three releases.";
+    let script = said(&[refused, fixed]);
+    let (out, history, events) = drive(
+        &script,
+        &dir,
+        conv,
+        "what does the releases page say",
+        chat(gate::PermMode::Always, true, true),
+        None,
+        &Answer {
+            answer: PermAnswer::Allow,
+            asks: AtomicUsize::new(0),
+        },
+        None,
+    );
+    assert_eq!(out.stop, StopReason::EndTurn);
+    assert_eq!(script.seen.lock().unwrap().len(), 2);
+    assert_eq!(local_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(visible_reply(&events), fixed);
+    assert!(input_text(&history).contains("You refused this ask, but a tool or route"));
+    assert!(!crate::route::refusal_retry::held(conv));
     crate::perm::clear_conversation(conv);
     let _ = std::fs::remove_dir_all(&dir);
 }

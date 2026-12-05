@@ -81,6 +81,7 @@ pub mod policy;
 pub mod providers;
 pub mod quota;
 pub mod reactions;
+pub mod refusal_retry;
 pub mod refresh;
 pub mod score;
 pub mod session_metrics;
@@ -4044,6 +4045,9 @@ mod r3a_tests;
 
 #[cfg(test)]
 mod offline_tests;
+
+#[cfg(test)]
+mod refusal_retry_tests;
 
 #[cfg(test)]
 mod local_bootstrap_tests;

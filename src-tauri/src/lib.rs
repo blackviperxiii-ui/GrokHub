@@ -314,6 +314,8 @@ pub struct SettingsView {
     pub grok_cli_proxy: bool,
     /// True while the unofficial Grok CLI proxy is auto-paused for 24h.
     pub grok_cli_proxy_paused: bool,
+    /// Settings → Local AI → retry refused online tasks on the local model.
+    pub retry_refused_locally: bool,
     /// Billing team / blocked status line from returned xAI metadata only.
     pub billing_note: Option<String>,
 }
@@ -359,6 +361,7 @@ fn view(settings: &ShellSettings) -> SettingsView {
         grok_cli_proxy_paused: nyx_agent::providers::grok_cli_proxy::is_paused(
             nyx_core::now_ms(),
         ),
+        retry_refused_locally: settings.retry_refused_locally,
         billing_note,
     }
 }
@@ -745,6 +748,24 @@ async fn set_grok_cli_proxy(
         nyx_agent::providers::grok_cli_proxy::clear_pause();
         nyx_agent::credit_guard::clear_credit_cooldown("xai:oauth");
     }
+    *state.settings.lock().unwrap_or_else(|e| e.into_inner()) = next.clone();
+    Ok(view(&next))
+}
+
+/// Settings → Local AI → "Retry refused tasks on my local model" (on by default).
+#[tauri::command]
+async fn set_retry_refused_locally(
+    state: State<'_, ShellState>,
+    on: bool,
+) -> Result<SettingsView, String> {
+    let next = ShellSettings {
+        retry_refused_locally: on,
+        ..current(&state)
+    };
+    let dir = state.config_dir.clone();
+    let saved_next = next.clone();
+    off_main(move || settings::save(&dir, &saved_next)).await??;
+    nyx_agent::route::refusal_retry::set_enabled(on);
     *state.settings.lock().unwrap_or_else(|e| e.into_inner()) = next.clone();
     Ok(view(&next))
 }
@@ -6578,6 +6599,7 @@ pub fn run() {
             let t_settings = std::time::Instant::now();
             let loaded = settings::load(&config_dir);
             nyx_agent::providers::grok_cli_proxy::set_enabled(loaded.grok_cli_proxy);
+            nyx_agent::route::refusal_retry::set_enabled(loaded.retry_refused_locally);
             startup_timing::mark_step_if_slow("settings_load", t_settings);
             #[cfg(desktop)]
             {
@@ -6989,6 +7011,7 @@ pub fn run() {
             set_theme,
             set_dock_panels,
             set_grok_cli_proxy,
+            set_retry_refused_locally,
             save_dock_layout,
             open_external,
             set_api_key,

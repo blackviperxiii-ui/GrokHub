@@ -11,6 +11,7 @@ import {
   setDockPanels,
   setGrokCliProxy,
   setNotifications,
+  setRetryRefusedLocally,
   setSummonHotkey,
   type Capabilities,
   type Profile,
@@ -366,6 +367,7 @@ export function Settings({
               {section === "pulse" && caps.pulse && <KnowMe />}
               {section === "pulse" && caps.pulse && <PulseAuto />}
               {section === "pulse" && caps.pulse && <PcHealth />}
+              {section === "localAi" && caps.localAi && refusalRetry()}
               {section === "localAi" && caps.localAi && (
                 <LocalAi focus={modelFocus && goToN !== undefined ? { id: modelFocus, n: goToN } : undefined} />
               )}
@@ -452,6 +454,21 @@ export function Settings({
     );
   }
 
+  /** Settings → Local AI: a refused online task reruns on the local model. */
+  function refusalRetry() {
+    return (
+      <div className="settings-group" role="group" aria-label="Refused tasks">
+        <Toggle
+          checked={loaded.retryRefusedLocally !== false}
+          onChange={(on) => void flip(() => setRetryRefusedLocally(on))}
+        >
+          {RETRY_REFUSED_LABEL}
+        </Toggle>
+        <p className="note">{RETRY_REFUSED_NOTE}</p>
+      </div>
+    );
+  }
+
   function account() {
     return (
       <>
@@ -505,6 +522,10 @@ export function Settings({
     );
   }
 }
+
+/** Settings → Local AI: the refused-task retry switch and its hint. */
+export const RETRY_REFUSED_LABEL = "Retry refused tasks on my local model";
+export const RETRY_REFUSED_NOTE = "When an online model refuses, your local model does the task instead.";
 
 /** Settings → About: stack line under the tagline. */
 export const ABOUT_STACK = `${PRODUCT_NAME} is built with Tauri.`;

@@ -1163,7 +1163,7 @@ mod tests {
     #[test]
     fn the_catalog_stays_inside_26_standard_chat_models_and_checks_big_rows() {
         let all = local_models();
-        assert_eq!(all.len(), 58, "catalog parsed");
+        assert_eq!(all.len(), 59, "catalog parsed");
         let chat: Vec<_> = standard_models().map(|m| m.id).collect();
         assert_eq!(
             chat.len(),
@@ -1643,12 +1643,12 @@ bytes = 9
     #[test]
     fn big_rows_stay_outside_the_standard_26_model_cap() {
         let (v_base, catalog) = parse_catalog(CATALOG_TOML).expect("bundled catalog loads");
-        assert_eq!(v_base, 13);
+        assert_eq!(v_base, 14);
         assert!(
             standard_models_in(&catalog).count() <= STANDARD_MODEL_CAP,
             "standard chat models stay within the 26-model cap"
         );
-        assert_eq!(big_models_in(&catalog).count(), 5);
+        assert_eq!(big_models_in(&catalog).count(), 6);
         for m in big_models_in(&catalog) {
             assert_eq!(m.kind, ModelKind::Big);
             assert!(m.is_chat());
@@ -1666,7 +1666,7 @@ bytes = 9
             standard_models_in(&combined).count() <= STANDARD_MODEL_CAP,
             "standard chat models stay within the 26-model cap"
         );
-        assert_eq!(big_models_in(&combined).count(), 7);
+        assert_eq!(big_models_in(&combined).count(), 8);
     }
 
     #[test]
@@ -1834,7 +1834,7 @@ place = "disk"
 
         // AC-2: both Big rows stay outside STANDARD_MODEL_CAP (26) and pass TRUSTED_UPLOADERS.
         assert_eq!(standard_models().count(), STANDARD_MODEL_CAP);
-        assert_eq!(big_models().count(), 5);
+        assert_eq!(big_models().count(), 6);
         for big in big_models() {
             assert!(big.optional, "{} must stay optional", big.id);
             let owner = big.repo.split('/').next().unwrap_or("");
@@ -1853,6 +1853,22 @@ place = "disk"
                 );
             }
         }
+
+        // The uncensored Qwen4-35B-A3B is one pinned AtomicChat file, an
+        // optional pool candidate that no lineup preselects.
+        let q4u = model_by_id("qwen4-35b-a3b-uncensored-q4_k_m").expect("uncensored qwen4 row");
+        assert_eq!(q4u.repo, "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF");
+        assert_eq!(q4u.revision, Some("cad1f6be6a0dfaf5fa1fbdd47b2f7a18dd547681"));
+        assert_eq!(
+            q4u.sha256,
+            "3081f7e216cc65e1d07073a7df90917a175cc1d36a00b6f2aac5676d2d3ec683"
+        );
+        assert_eq!(q4u.download_mb, 36_790);
+        assert_eq!(q4u.min_llama_build, Some(12_969));
+        assert_eq!(q4u.drafter, Some("qwen4-35b-a3b-mtp"));
+        assert_eq!(q4u.abliterated.map(|a| a.by), Some("AtomicChat"));
+        assert_eq!(q4u.evidence, Evidence::Published);
+        assert!(q4u.optional);
 
         // AC-3: gpt-oss-120b heretic v2 carries published evidence, Apache-2.0, and ~64 GB mem_mb.
         let gpt = model_by_id("gpt-oss-120b-heretic-v2-mxfp4")

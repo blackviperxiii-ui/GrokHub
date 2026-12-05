@@ -272,6 +272,19 @@ pub(super) fn stream_and_decode_step(
                 None => on_event(LoopEvent::Thought(text)),
             },
             StreamEvent::RateWait(wait) => on_event(LoopEvent::Thought(rate_wait_note(wait))),
+            // An online refusal is answered again on this computer's model:
+            // what it streamed leaves the chat, and the step keeps only the
+            // new answer.
+            StreamEvent::DraftDropped => {
+                let showed = !prepared.hold_stream && !shown.is_empty();
+                shown.clear();
+                held_text.clear();
+                tool_tags = nyx_core::tool_tags::ToolTagFilter::new();
+                think_tags = nyx_core::ThinkTagFold::new();
+                if showed {
+                    on_event(LoopEvent::DraftDropped);
+                }
+            }
         },
         prepared.class,
     );
@@ -446,6 +459,7 @@ pub(super) fn stream_and_decode_step(
     }
     // xAI's sealed reasoning goes first, as it came: the next request sends it
     // back so the model keeps its working and the prompt cache keeps matching.
+    state.step_start = history.len();
     history.extend(turn.reasoning_items.iter().cloned());
     if !turn.text.is_empty() {
         // Strip Hermes `<think>` (and THINKING:) so stored assistant text
