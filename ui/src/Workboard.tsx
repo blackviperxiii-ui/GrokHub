@@ -1,6 +1,5 @@
 import {
   useEffect,
-  useLayoutEffect,
   useRef,
   useState,
   type CSSProperties,
@@ -681,20 +680,6 @@ function MoveMenu({
     }
     document.addEventListener("mousedown", onDown, true);
     return () => document.removeEventListener("mousedown", onDown, true);
-  }, [open]);
-
-  useLayoutEffect(() => {
-    const el = menu.current;
-    if (!open || !el) return;
-    delete el.dataset.align;
-    delete el.dataset.side;
-    const rect = el.getBoundingClientRect();
-    if (rect.width > 0 && rect.right > window.innerWidth - 8) {
-      el.dataset.align = "end";
-    }
-    if (rect.height > 0 && rect.bottom > window.innerHeight - 8) {
-      el.dataset.side = "top";
-    }
   }, [open]);
 
   function close() {

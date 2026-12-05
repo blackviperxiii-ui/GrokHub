@@ -404,6 +404,60 @@ describe("CodeProjects", () => {
     expect(screen.getByRole("menuitem", { name: DELETE_SESSION })).toBeInTheDocument();
   });
 
+  it("flips the session menu at the bottom-right via the shared Menu and Home/End walk items", async () => {
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: 400 });
+    Object.defineProperty(window, "innerHeight", { configurable: true, value: 300 });
+    const spy = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      if (this.getAttribute("role") === "menu") {
+        const left = Number.parseFloat(this.style.left || "350");
+        const top = Number.parseFloat(this.style.top || "250");
+        return {
+          left,
+          top,
+          width: 160,
+          height: 140,
+          right: left + 160,
+          bottom: top + 140,
+          x: left,
+          y: top,
+          toJSON: () => ({}),
+        } as DOMRect;
+      }
+      return {
+        left: 350,
+        right: 380,
+        top: 220,
+        bottom: 250,
+        width: 30,
+        height: 30,
+        x: 350,
+        y: 220,
+        toJSON: () => ({}),
+      } as DOMRect;
+    });
+    show();
+    const list = await screen.findByRole("list", { name: "Sessions" });
+    fireEvent.contextMenu(sessionButtons(list)[0], { clientX: 350, clientY: 250 });
+    const menu = await screen.findByRole("menu", { name: "Session actions" });
+    expect(menu).toHaveAttribute("data-align", "end");
+    expect(menu).toHaveAttribute("data-side", "top");
+    const box = menu.getBoundingClientRect();
+    expect(box.left).toBeGreaterThanOrEqual(8);
+    expect(box.top).toBeGreaterThanOrEqual(8);
+    expect(box.right).toBeLessThanOrEqual(window.innerWidth - 8);
+    expect(box.bottom).toBeLessThanOrEqual(window.innerHeight - 8);
+    const first = screen.getByRole("menuitem", { name: ARCHIVE });
+    const last = screen.getByRole("menuitem", { name: DELETE_SESSION });
+    first.focus();
+    await userEvent.keyboard("{End}");
+    expect(last).toHaveFocus();
+    await userEvent.keyboard("{Home}");
+    expect(first).toHaveFocus();
+    spy.mockRestore();
+  });
+
   it("moves an archived session to Archived and restores it in updated order", async () => {
     show();
     const list = await screen.findByRole("list", { name: "Sessions" });

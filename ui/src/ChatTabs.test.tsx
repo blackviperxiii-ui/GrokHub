@@ -3,6 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { CLEAR_CHAT_QUESTION } from "./ClearChat";
 import type { ChatTab } from "./api";
+import { MENU_VIEWPORT_PAD } from "./menuPlacement";
 
 const api = vi.hoisted(() => ({
   listChatTabs: vi.fn<() => Promise<ChatTab[]>>(),
@@ -363,6 +364,111 @@ describe("ChatTabs", () => {
     fireEvent.click(toolsBtn, { clientX: 0, clientY: 0 });
     const menu = await screen.findByRole("menu", { name: "Chat tools" });
     expect(menu).toHaveStyle({ left: "320px", top: "44px" });
+  });
+
+  it("flips the tools menu at the bottom-right and Home/End walk restore rows", async () => {
+    api.listArchivedChats.mockResolvedValue([tab("shell-old", "Old chat")]);
+    api.listDeletedChats.mockResolvedValue([tab("shell-gone", "Gone chat")]);
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: 400 });
+    Object.defineProperty(window, "innerHeight", { configurable: true, value: 300 });
+    const spy = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      if (this.getAttribute("role") === "menu") {
+        const left = Number.parseFloat(this.style.left || "350");
+        const top = Number.parseFloat(this.style.top || "250");
+        return {
+          left,
+          top,
+          width: 160,
+          height: 120,
+          right: left + 160,
+          bottom: top + 120,
+          x: left,
+          y: top,
+          toJSON: () => ({}),
+        } as DOMRect;
+      }
+      if (this.getAttribute("aria-label") === "Chat tools" || this.textContent === "Chat tools") {
+        return {
+          left: 350,
+          bottom: 250,
+          top: 220,
+          right: 380,
+          width: 30,
+          height: 30,
+          x: 350,
+          y: 220,
+          toJSON: () => ({}),
+        } as DOMRect;
+      }
+      return { left: 0, right: 0, top: 0, bottom: 0, width: 0, height: 0, x: 0, y: 0, toJSON: () => ({}) } as DOMRect;
+    });
+    render(
+      <ChatTabs activeId="shell-a" draftEmpty={false} onSwitch={() => {}} onNew={() => {}} onClear={async () => {}} onError={() => {}} />,
+    );
+    await screen.findByRole("tablist", { name: CHAT_TABS_LABEL });
+    await userEvent.click(screen.getByRole("button", { name: "Chat tools" }));
+    const menu = await screen.findByRole("menu", { name: "Chat tools" });
+    expect(menu).toHaveAttribute("data-align", "end");
+    expect(menu).toHaveAttribute("data-side", "top");
+    const box = menu.getBoundingClientRect();
+    expect(box.left).toBeGreaterThanOrEqual(MENU_VIEWPORT_PAD);
+    expect(box.top).toBeGreaterThanOrEqual(MENU_VIEWPORT_PAD);
+    expect(box.right).toBeLessThanOrEqual(window.innerWidth - MENU_VIEWPORT_PAD);
+    expect(box.bottom).toBeLessThanOrEqual(window.innerHeight - MENU_VIEWPORT_PAD);
+    const first = screen.getByRole("menuitem", { name: /Restore Old chat/i });
+    const last = screen.getByRole("menuitem", { name: /Restore Gone chat/i });
+    first.focus();
+    await userEvent.keyboard("{End}");
+    expect(last).toHaveFocus();
+    await userEvent.keyboard("{Home}");
+    expect(first).toHaveFocus();
+    spy.mockRestore();
+  });
+
+  it("flips the chat tab menu at the bottom-right and Home/End walk its items", async () => {
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: 400 });
+    Object.defineProperty(window, "innerHeight", { configurable: true, value: 300 });
+    const spy = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      if (this.getAttribute("role") === "menu") {
+        const left = Number.parseFloat(this.style.left || "350");
+        const top = Number.parseFloat(this.style.top || "250");
+        return {
+          left,
+          top,
+          width: 160,
+          height: 180,
+          right: left + 160,
+          bottom: top + 180,
+          x: left,
+          y: top,
+          toJSON: () => ({}),
+        } as DOMRect;
+      }
+      return { left: 0, right: 0, top: 0, bottom: 0, width: 0, height: 0, x: 0, y: 0, toJSON: () => ({}) } as DOMRect;
+    });
+    render(
+      <ChatTabs activeId="shell-a" draftEmpty={false} onSwitch={() => {}} onNew={() => {}} onClear={async () => {}} onError={() => {}} />,
+    );
+    const alpha = await screen.findByRole("tab", { name: /Alpha chat/i });
+    fireEvent.contextMenu(alpha, { clientX: 350, clientY: 250 });
+    const menu = await screen.findByRole("menu", { name: "Chat tab" });
+    expect(menu).toHaveAttribute("data-align", "end");
+    expect(menu).toHaveAttribute("data-side", "top");
+    const box = menu.getBoundingClientRect();
+    expect(box.right).toBeLessThanOrEqual(window.innerWidth - MENU_VIEWPORT_PAD);
+    expect(box.bottom).toBeLessThanOrEqual(window.innerHeight - MENU_VIEWPORT_PAD);
+    const first = within(menu).getByRole("menuitem", { name: /Pin/i });
+    const last = within(menu).getByRole("menuitem", { name: /Clear chat/i });
+    first.focus();
+    await userEvent.keyboard("{End}");
+    expect(last).toHaveFocus();
+    await userEvent.keyboard("{Home}");
+    expect(first).toHaveFocus();
+    spy.mockRestore();
   });
 });
 
