@@ -12892,6 +12892,29 @@ fieldset.channel label {
     outline-offset: 2px;
   }
 
+  /* Page-shell transparent outline + ring → Highlight when box-shadow drops. */
+  :is(
+      .workboard.page-shell,
+      .pulse.page-shell,
+      .objectives.page-shell,
+      .agents.page-shell,
+      .fleet.page-shell,
+      .team.page-shell,
+      .automations.page-shell,
+      .playbooks,
+      .workflows,
+      .routines,
+      .self-improve,
+      .pulse-auto,
+      .workboard-tidy,
+      .fix-window
+    )
+    :is(input, select, textarea, button, summary, a):focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+    box-shadow: none;
+  }
+
   .rail button[aria-current="page"],
   .settings-tabs button[aria-pressed="true"],
   .settings-nav button[aria-pressed="true"],
@@ -12909,22 +12932,46 @@ fieldset.channel label {
     outline-offset: -2px;
   }
 
-  .toggle {
+  .toggle,
+  .switch button,
+  label.switch input[type="checkbox"][role="switch"] {
     border: 2px solid ButtonText;
+    background: Canvas;
+    color: ButtonText;
   }
 
-  .toggle-thumb {
+  .toggle-thumb,
+  label.switch input[type="checkbox"][role="switch"]::after {
     background: ButtonText;
     border: 1px solid ButtonText;
   }
 
-  .toggle[aria-checked="true"] {
+  .toggle[aria-checked="true"],
+  .switch button[aria-pressed="true"],
+  label.switch input[type="checkbox"][role="switch"]:checked {
     background: Highlight;
     border-color: Highlight;
+    color: HighlightText;
   }
 
-  .toggle[aria-checked="true"] .toggle-thumb {
+  .toggle[aria-checked="true"] .toggle-thumb,
+  label.switch input[type="checkbox"][role="switch"]:checked::after {
     background: HighlightText;
+  }
+
+  .badge,
+  .work-badge,
+  .notice-badge,
+  .mods-badge {
+    border: 1px solid CanvasText;
+    color: CanvasText;
+    background: Canvas;
+  }
+
+  .badge.warn,
+  .badge.rule-deny {
+    border-color: ButtonText;
+    color: ButtonText;
   }
 
   .xp-track,
