@@ -100,7 +100,7 @@ fn probe_check(p: &Playbook, s: &Step) -> Result<(), String> {
         .collect();
     if oses.is_empty() || oses.len() != named.len() {
         return Err(format!(
-            "step \"{step}\" names a probe, so its os (or applies_when.os) must list only linux or windows"
+            "step \"{step}\" names a probe, so its os (or applies_when.os) must list only linux, windows, or macos"
         ));
     }
     for os in oses {
@@ -991,16 +991,18 @@ mod tests {
             parse(&wrong).unwrap_err(),
             "step \"Check memory\": no Linux probe `volumes` (one of disk_usage, memory, failed_services, boot_errors, network_links, dns, package_health, pending_updates)"
         );
+        // Dropping the step's os inherits applies_when (linux+windows+macos);
+        // failed_services is Linux-only, so Windows is the first miss.
         let any_os = linux.replacen("os = [\"linux\"]", "", 1);
         assert_eq!(
             parse(&any_os).unwrap_err(),
-            "step \"List failed services\" names a probe, so its os (or applies_when.os) must list only linux or windows"
+            "step \"List failed services\": no Windows probe `failed_services` (one of volumes, services_stopped_auto, event_errors_24h, net_test, winget_upgrades, wu_pending)"
         );
-        // macOS has no repair probes yet.
+        // macOS has diagnose probes, but not failed_services.
         let mac_probe = linux.replacen("os = [\"linux\"]", "os = [\"macos\"]", 1);
         assert_eq!(
             parse(&mac_probe).unwrap_err(),
-            "step \"List failed services\" names a probe, so its os (or applies_when.os) must list only linux or windows"
+            "step \"List failed services\": no Mac probe `failed_services` (one of disk_usage, memory, network_links, dns, pending_updates)"
         );
     }
 }
