@@ -23,6 +23,7 @@
     "shot:card-0-149": "node e2e/card-0-149-lang-shot.mjs",
     "shot:card-0-154": "node e2e/card-0-154-tooltips-shot.mjs",
     "shot:card-0-155": "node e2e/card-0-155-content-visibility.mjs",
+    "shot:card-0-158": "node e2e/card-0-158-fuzzy-palette-shot.mjs",
     "shot:card-0-164": "node e2e/card-0-164-error-card-shot.mjs",
     "layout-sweep": "node e2e/layout-sweep.mjs",
     "colorshare": "node e2e/colorshare.mjs"
@@ -55,6 +56,7 @@
     "@xterm/addon-fit": "0.11.0",
     "@xterm/xterm": "6.0.0",
     "lucide-react": "1.88.0",
+    "match-sorter": "8.3.2",
     "react": "19.3.1",
     "react-dom": "19.3.1",
     "remend": "1.5.1",
