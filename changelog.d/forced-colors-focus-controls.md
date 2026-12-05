@@ -1,0 +1,1 @@
+- UI: Windows forced-colors keeps page-shell focus and toggle/switch/badge borders visible.

@@ -283,5 +283,44 @@ describe("styles.css Code tab layout", () => {
     expect(rule(CSS, ".code-editor-host .cm-editor.cm-focused {")).toBe(
       ".code-editor-host .cm-editor.cm-focused { outline: none; }",
     );
+    expect(rule(CSS, ".code-editor-host .cm-panel.cm-search {")).toBe(
+      ".code-editor-host .cm-panel.cm-search { background: var(--bg); color: var(--text); font-family: inherit; }",
+    );
+    expect(rule(CSS, ".code-editor-host .cm-searchMatch {")).toBe(
+      ".code-editor-host .cm-searchMatch { background: color-mix(in srgb, var(--steel) 35%, transparent); }",
+    );
+  });
+});
+
+describe("styles.css forced-colors", () => {
+  const forced = () => {
+    const blocks = mediaBlocks(CSS, "(forced-colors: active)");
+    const hit = blocks.find((b) => b.includes(".badge") && b.includes(".toggle"));
+    if (!hit) throw new Error("missing forced-colors block for toggles/badges");
+    return hit;
+  };
+
+  it("keeps focus, toggles, switches and badges on system colors", () => {
+    const block = forced();
+    expect(rule(block, ":is(button, a[href], summary, input, textarea, select, [tabindex]):focus-visible {")).toBe(
+      ":is(button, a[href], summary, input, textarea, select, [tabindex]):focus-visible { outline: 2px solid Highlight; outline-offset: 2px; }",
+    );
+    expect(rule(block, ".toggle,\n  .switch button,\n  label.switch input[type=\"checkbox\"][role=\"switch\"] {")).toBe(
+      '.toggle, .switch button, label.switch input[type="checkbox"][role="switch"] { border: 2px solid ButtonText; background: Canvas; color: ButtonText; }',
+    );
+    expect(
+      rule(
+        block,
+        ".toggle[aria-checked=\"true\"],\n  .switch button[aria-pressed=\"true\"],\n  label.switch input[type=\"checkbox\"][role=\"switch\"]:checked {",
+      ),
+    ).toBe(
+      '.toggle[aria-checked="true"], .switch button[aria-pressed="true"], label.switch input[type="checkbox"][role="switch"]:checked { background: Highlight; border-color: Highlight; color: HighlightText; }',
+    );
+    expect(rule(block, ".badge,\n  .work-badge,\n  .notice-badge,\n  .mods-badge {")).toBe(
+      ".badge, .work-badge, .notice-badge, .mods-badge { border: 1px solid CanvasText; color: CanvasText; background: Canvas; }",
+    );
+    expect(block).toContain("CanvasText");
+    expect(block).toContain("ButtonText");
+    expect(block).toContain("Highlight");
   });
 });

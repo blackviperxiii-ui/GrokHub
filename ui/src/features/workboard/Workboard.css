@@ -17,8 +17,10 @@
     .fix-window
   )
   :is(input, select, textarea, button, summary, a):focus-visible {
-  outline: 2px solid var(--red);
+  /* Transparent outline so forced-colors can paint the system focus ring. */
+  outline: 2px solid transparent;
   outline-offset: 2px;
+  box-shadow: var(--ring);
 }
 
 .wb-skel-grid {
