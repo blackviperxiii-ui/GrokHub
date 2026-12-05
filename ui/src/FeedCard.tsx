@@ -206,15 +206,10 @@ export function Lightbox({
 }) {
   const close = useRef<HTMLButtonElement>(null);
   const box = useRef<HTMLDivElement>(null);
-  useModalFocus(box);
+  useModalFocus(box, true, undefined, onClose);
   useEffect(() => {
     close.current?.focus();
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
+  }, []);
   return (
     <div ref={box} className="lightbox" role="dialog" aria-modal="true" aria-label="Image" onClick={onClose}>
       {video ? (

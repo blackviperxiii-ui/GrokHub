@@ -67,6 +67,7 @@ const api = vi.hoisted(() => ({
   getPersonalities: vi.fn(() => Promise.reject(new Error("not mocked"))),
   // No avatar on the rail unless a test gives a profile.
   getProfile: vi.fn<() => Promise<Profile>>(() => Promise.reject(new Error("not mocked"))),
+  reportError: vi.fn(() => Promise.resolve({ id: "er-test" })),
 }));
 
 vi.mock("./gameSession", () => ({
@@ -80,6 +81,8 @@ vi.mock("./api", async () => {
   const { chatTabApiStubs } = await import("./chatTabApiStubs");
   return { ...chatTabApiStubs(), ...api };
 });
+const reloadUiMock = vi.hoisted(() => ({ reloadUi: vi.fn() }));
+vi.mock("./features/page-boundary/reloadUi", () => reloadUiMock);
 const paneThrows = vi.hoisted(() => ({ chat: false, automations: false }));
 // Each page has its own tests; here only the tabs matter.
 vi.mock("./Chat", () => ({
@@ -394,7 +397,7 @@ describe("App", () => {
     try {
       render(<App />);
       await screen.findByRole("button", { name: "Pulse" });
-      expect(await screen.findByRole("alert")).toHaveTextContent("This page hit a snag: chat blew up");
+      expect(await screen.findByRole("alert")).toHaveTextContent("This page hit a snag. Reload to keep going.");
       expect(screen.getByRole("navigation", { name: "Views" })).toBeInTheDocument();
       expect(screen.getByRole("banner")).toBeInTheDocument();
       await userEvent.click(screen.getByRole("button", { name: "Home" }));
@@ -1307,24 +1310,25 @@ describe("App", () => {
     expect(dock).not.toHaveTextContent(/queued|Next up|in line/i);
   });
 
-  it("catches a render throw in a tab and recovers on Try again without unmounting the shell", async () => {
+  it("catches a render throw in a tab and offers Reload without unmounting the shell", async () => {
     api.getCapabilities.mockResolvedValue(DESKTOP);
     memoryThrows.current = true;
+    reloadUiMock.reloadUi.mockClear();
     const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
     try {
       render(<App />);
       await openPage("Personal");
       const alert = await screen.findByRole("alert");
-      expect(alert).toHaveTextContent("This page hit a snag: Corrupt vector index");
+      expect(alert).toHaveTextContent("This page hit a snag. Reload to keep going.");
       expect(screen.getByRole("navigation", { name: "Views" })).toBeVisible();
-
-      memoryThrows.current = false;
-      await userEvent.click(within(alert).getByRole("button", { name: "Try again" }));
-      expect(await screen.findByText("Memory page")).toBeVisible();
-      expect(screen.queryByRole("alert")).toBeNull();
+      await userEvent.click(within(alert).getByRole("button", { name: "Reload" }));
+      expect(reloadUiMock.reloadUi).toHaveBeenCalledTimes(1);
     } finally {
       memoryThrows.current = false;
       errSpy.mockRestore();
     }
   });
 });
+
+
+

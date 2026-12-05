@@ -22,6 +22,7 @@
     "shot:card-0-148": "node e2e/card-0-148-lucide-shot.mjs",
     "shot:card-0-149": "node e2e/card-0-149-lang-shot.mjs",
     "shot:card-0-154": "node e2e/card-0-154-tooltips-shot.mjs",
+    "shot:card-0-164": "node e2e/card-0-164-error-card-shot.mjs",
     "layout-sweep": "node e2e/layout-sweep.mjs",
     "colorshare": "node e2e/colorshare.mjs"
   },

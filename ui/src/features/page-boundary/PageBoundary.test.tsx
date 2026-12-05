@@ -2,7 +2,17 @@ import "@testing-library/jest-dom/vitest";
 import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { PAGE_ERROR_MESSAGE } from "./ErrorCard";
 import { PageBoundary } from "./PageBoundary";
+
+const api = vi.hoisted(() => ({
+  reportError: vi.fn().mockResolvedValue({ id: "er-1" }),
+}));
+
+const reload = vi.hoisted(() => ({ reloadUi: vi.fn() }));
+
+vi.mock("../../api", () => api);
+vi.mock("./reloadUi", () => reload);
 
 let broken = true;
 
@@ -30,24 +40,30 @@ function Shell({ shown = true }: { shown?: boolean }) {
 describe("PageBoundary", () => {
   afterEach(() => {
     broken = true;
+    api.reportError.mockClear();
+    reload.reloadUi.mockClear();
   });
 
   it("confines a render error to its pane and leaves the shell and siblings", () => {
     const quiet = vi.spyOn(console, "error").mockImplementation(() => {});
     render(<Shell />);
-    expect(screen.getByRole("alert")).toHaveTextContent("This page hit a snag: chat blew up");
+    expect(screen.getByRole("alert")).toHaveTextContent(PAGE_ERROR_MESSAGE);
+    expect(screen.getByRole("button", { name: "Reload" })).toBeInTheDocument();
     expect(screen.getByRole("navigation", { name: "Views" })).toBeInTheDocument();
     expect(screen.getByText("automations pane")).toBeInTheDocument();
     quiet.mockRestore();
   });
 
-  it("Try again renders the pane once it works", async () => {
+  it("reports the crash locally and Reload remounts the page", async () => {
     const quiet = vi.spyOn(console, "error").mockImplementation(() => {});
     render(<Shell />);
-    broken = false;
-    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
-    expect(screen.queryByRole("alert")).toBeNull();
-    expect(screen.getByText("chat pane")).toBeInTheDocument();
+    expect(api.reportError).toHaveBeenCalledWith(
+      "ui",
+      "chat blew up",
+      expect.stringContaining("chat blew up"),
+    );
+    await userEvent.click(screen.getByRole("button", { name: "Reload" }));
+    expect(reload.reloadUi).toHaveBeenCalledTimes(1);
     quiet.mockRestore();
   });
 
