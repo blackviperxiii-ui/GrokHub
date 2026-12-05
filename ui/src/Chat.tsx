@@ -690,6 +690,7 @@ const UserBubble = memo(function UserBubble({
   onJumpReply?: (id: string) => void;
   onToggleReaction?: (msgId: string, emoji: string) => void;
 }) {
+  "use memo";
   const longPress = useLongPressReveal();
   const activeEmojis = reactions?.map((r) => r.emoji) ?? [];
   return (
@@ -757,6 +758,7 @@ const AssistantBubble = memo(function AssistantBubble({
   onReply?: (ref: ReplyRef) => void;
   onToggleReaction?: (msgId: string, emoji: string) => void;
 }) {
+  "use memo";
   const longPress = useLongPressReveal();
   const activeEmojis = reactions?.map((r) => r.emoji) ?? [];
   // Capped like the cabin's bubble, so a runaway stream can't stall the page.
@@ -1091,9 +1093,10 @@ const ChatMediaCard = memo(function ChatMediaCard({
   );
 });
 
-/** One entry in the log. It and Chat are compiled ("use memo"), and Chat passes
- * the same handlers every render, so a reply streaming in redraws only the
- * bubble it changes; a card above it is not drawn again. */
+/** One entry in the log. It, Chat, UserBubble and AssistantBubble are compiled
+ * ("use memo"), and Chat passes the same handlers every render, so a reply
+ * streaming in redraws only the bubble it changes; a card above it is not
+ * drawn again. */
 function LogItem({
   item,
   msgId,
