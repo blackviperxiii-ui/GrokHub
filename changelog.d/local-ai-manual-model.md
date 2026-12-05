@@ -1,0 +1,1 @@
+- Settings → Local AI: pick an installed model to force-load and use everywhere instead of online; Auto keeps normal routing.

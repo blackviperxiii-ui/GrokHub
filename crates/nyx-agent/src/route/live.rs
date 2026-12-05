@@ -1169,6 +1169,13 @@ fn decide_inspect_inner(
     if crate::code_panel::app_wide_local_only(config_dir) {
         local_gate.offline_switch = true;
     }
+    // Settings preferred model: force every surface onto the local home (and
+    // block online escape). Setting offline opens the offline:local pick so a
+    // cold start still loads the pin instead of pausing with no_route.
+    if super::local_sidecar::preferred_set(config_dir) {
+        local_gate.offline_switch = true;
+        local_gate.offline = true;
+    }
     local_gate.connector_malformed =
         super::session_metrics::malformed_over_threshold(config_dir, call.session)
             || super::session_metrics::malformed_over_threshold(config_dir, call.episode);

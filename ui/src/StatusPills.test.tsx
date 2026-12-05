@@ -48,6 +48,10 @@ describe("pill text", () => {
     expect(localText(null)).toBe("Local first");
     expect(localText({ offlineOnly: true, sentCalls: 2 })).toBe("Offline only · 2 sent");
     expect(localText({ offlineOnly: true, sentCalls: null })).toBe("Offline only");
+    expect(localText({ offlineOnly: false, forcedLocal: "Gemma 4 E4B", sentCalls: 3 })).toBe(
+      "Local: Gemma 4 E4B",
+    );
+    expect(localText({ offlineOnly: true, forcedLocal: "Gemma 4 E4B" })).toBe("Offline only");
   });
 });
 

@@ -12,6 +12,7 @@ import {
   setLocalDynamic,
   setPromptTidy,
   setLocalKeepLoaded,
+  setLocalPreferred,
   setLocalUse,
   startLocalDrafterDownload,
   startLocalEngineDownload,
@@ -337,6 +338,23 @@ export function LocalAi({ focus }: { focus?: LibraryFocus } = {}) {
     }
   }
 
+  async function pickModel(preferred: string) {
+    try {
+      setNote(null);
+      const next = await setLocalPreferred(preferred);
+      show(next);
+      if (!preferred) {
+        tell("Auto routing is back on.");
+      } else if (next.loadError) {
+        fail(next.loadError);
+      } else if (!next.loadingModel) {
+        tell(`Local: ${next.forcedLabel || preferred} is loaded and replaces online models.`);
+      }
+    } catch (err) {
+      fail(err);
+    }
+  }
+
   async function unloadNow() {
     try {
       setView(await unloadLocalModel());
@@ -495,6 +513,52 @@ export function LocalAi({ focus }: { focus?: LibraryFocus } = {}) {
           Use Local AI on this computer
         </Toggle>
         <p className="note">{view.localUse.hint}</p>
+      </div>
+      <div className="local-preferred" role="group" aria-label="Local model">
+        <label>
+          Local model
+          <select
+            aria-label="Local model"
+            value={config.preferredModel || ""}
+            disabled={!view.localUse.on && !config.preferredModel}
+            onChange={(e) => void pickModel(e.target.value)}
+          >
+            <option value="">Auto</option>
+            {config.preferredModel &&
+              !view.modelChoices.some((c) => c.id === config.preferredModel) && (
+                <option value={config.preferredModel}>
+                  {view.forcedLabel || config.preferredModel}
+                </option>
+              )}
+            {view.modelChoices.map((choice) => (
+              <option key={choice.id} value={choice.id}>
+                {choice.name}
+              </option>
+            ))}
+          </select>
+        </label>
+        <p className="note">
+          Auto keeps normal routing. Picking a model force-loads it and uses it
+          everywhere instead of online models.
+        </p>
+        {view.loadingModel && (
+          <p className="note local-preferred-loading" role="status">
+            Loading the selected local model…
+          </p>
+        )}
+        {view.loadError && (
+          <div className="local-preferred-error" role="alert">
+            <p className="note error">{view.loadError}</p>
+            <button type="button" className="quiet" onClick={() => void pickModel("")}>
+              Back to Auto
+            </button>
+          </div>
+        )}
+        {view.forcedLabel && !view.loadError && (
+          <p className="note local-forced-chip" aria-label={`Local: ${view.forcedLabel}`}>
+            Local: {view.forcedLabel}
+          </p>
+        )}
       </div>
       <div className="local-tidy" role="group" aria-label="Typo tidy">
         <Toggle checked={view.tidy.on} disabled={!view.tidy.available && !view.tidy.on} onChange={(on) => void tidy(on)}>

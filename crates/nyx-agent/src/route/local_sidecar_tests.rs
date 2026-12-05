@@ -2639,3 +2639,39 @@ fn a_triage_asks_only_a_warm_idle_server_and_never_loads_one() {
     stop_global();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn preferred_model_pins_home_and_resolves_a_path_on_disk() {
+    let dir = crate::harness::test_dir("preferred-home");
+    assert!(!preferred_set(&dir));
+    assert!(!home_forced(&dir));
+
+    let model = dir.join("pinned.gguf");
+    std::fs::write(&model, b"GGUF").unwrap();
+    std::fs::write(
+        dir.join("local_ai.json"),
+        serde_json::json!({
+            "preferredModel": model.to_string_lossy(),
+            "ownFiles": [model.to_string_lossy()],
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    assert_eq!(
+        preferred_model(&dir).as_deref(),
+        Some(model.to_string_lossy().as_ref())
+    );
+    assert!(preferred_set(&dir));
+    assert!(home_forced(&dir));
+    assert_eq!(resolve_preferred_file(&dir).as_deref(), Some(model.as_path()));
+    assert_eq!(find_model(&dir).as_deref(), Some(model.as_path()));
+
+    std::fs::write(
+        dir.join("local_ai.json"),
+        serde_json::json!({ "preferredModel": "" }).to_string(),
+    )
+    .unwrap();
+    assert!(!preferred_set(&dir));
+    let _ = std::fs::remove_dir_all(&dir);
+}

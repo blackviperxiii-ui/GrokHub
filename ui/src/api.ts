@@ -3240,6 +3240,13 @@ export interface LocalAiConfig {
   ownFiles: string[];
   /** Model files whose notice was read. */
   noticeSeen: string[];
+  /** Catalog id or .gguf path to force-load. Empty string is Auto. */
+  preferredModel: string;
+}
+
+export interface LocalModelChoice {
+  id: string;
+  name: string;
 }
 
 export interface LocalModelRow {
@@ -3347,6 +3354,14 @@ export interface LocalAiView {
   localUse: LocalUse;
   /** Tidy typos on this computer. */
   tidy: LocalTidy;
+  /** Installed models for the preferred-model selector. */
+  modelChoices: LocalModelChoice[];
+  /** Short name for the forced-mode chip when preferred is set. */
+  forcedLabel: string | null;
+  /** Last failed preferred-model load; cleared on Auto or a good load. */
+  loadError: string | null;
+  /** Preferred model is loading right now. */
+  loadingModel: boolean;
 }
 
 /** Use Local AI on this computer: on or off, and its line. */
@@ -3405,6 +3420,11 @@ export function checkModelFile(path: string): Promise<LocalFileRow> {
 
 export function setLocalKeepLoaded(on: boolean): Promise<LocalAiView> {
   return invoke<LocalAiView>("set_local_keep_loaded", { on });
+}
+
+/** Empty string restores Auto. A non-empty id or path force-loads that model. */
+export function setLocalPreferred(preferred: string): Promise<LocalAiView> {
+  return invoke<LocalAiView>("set_local_preferred", { preferred });
 }
 
 export function setLocalDynamic(on: boolean): Promise<LocalAiView> {
@@ -5275,6 +5295,8 @@ export interface PrivacyPage {
   offlineOnly: boolean;
   /** An on-device model can take the chat while Offline only is on. */
   localReady: boolean;
+  /** Settings → Local AI preferred model label when not Auto. */
+  forcedLocal?: string | null;
   /** "3 calls sent off-device this week". */
   sent: string;
   /** The same count as a number; null while the log is sealed and the keyring

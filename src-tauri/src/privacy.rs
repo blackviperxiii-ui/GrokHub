@@ -31,6 +31,8 @@ pub struct Page {
     pub offline_only: bool,
     /// An on-device model is ready to take the chat while Offline only is on.
     pub local_ready: bool,
+    /// Settings → Local AI preferred model label when not Auto.
+    pub forced_local: Option<String>,
     /// "3 calls sent off-device this week".
     pub sent: String,
     /// The same week's count as a number for the top bar's pill; `None` while
@@ -121,6 +123,7 @@ pub fn page(config_dir: &Path, lock: Option<Option<Locked>>, now_ms: u64) -> Pag
     Page {
         offline_only: offline::enabled(),
         local_ready: nyx_agent::route::local::ready_for_offline(),
+        forced_local: nyx_agent::route::local_sidecar::preferred_label(config_dir),
         sent: sent_line(calls),
         sent_calls: calls,
         hosts,

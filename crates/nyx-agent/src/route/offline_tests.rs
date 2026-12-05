@@ -335,6 +335,68 @@ fn switched(gate: LocalGate) -> LocalGate {
     }
 }
 
+/// Settings preferred model: live sets offline + offline_switch so chat and
+/// background go local, and a verify failure never escalates online.
+#[test]
+fn preferred_model_offline_switch_never_picks_an_online_provider() {
+    let reg = fleet();
+    let _rt = ForceOn::with(Some(Arc::new(FakeRt)));
+    let profiles: BTreeMap<String, ModelProfile> = BTreeMap::new();
+    let table = RoutingTable::default();
+    // preferred_set → live sets both flags (offline opens offline:local).
+    let gate = LocalGate {
+        offline: true,
+        offline_switch: true,
+        ..LocalGate::now(false, false, false)
+    };
+    assert!(gate.enabled);
+
+    let chat = Router::choose(
+        &ask("chat:default", gate.clone()),
+        &reg,
+        &profiles,
+        &table,
+        10,
+    );
+    assert_eq!(
+        (chat.provider.as_str(), chat.model.as_str(), chat.no_route),
+        ("local", "local:small", false),
+        "{chat:?}"
+    );
+    assert!(
+        chat.rule_ids.contains(&"offline:local".into()),
+        "{:?}",
+        chat.rule_ids
+    );
+
+    let bg = Router::choose(
+        &ask("background:classify", gate.clone()),
+        &reg,
+        &profiles,
+        &table,
+        10,
+    );
+    assert_eq!(
+        (bg.provider.as_str(), bg.no_route),
+        ("local", false),
+        "{bg:?}"
+    );
+    assert!(
+        bg.model.starts_with("local:"),
+        "background must stay local: {}",
+        bg.model
+    );
+
+    let failed = LocalGate {
+        local_verify_failed: true,
+        ..gate
+    };
+    assert!(!local::escalate_after_verify(&failed));
+    let r = Router::choose(&ask("chat:default", failed), &reg, &profiles, &table, 10);
+    assert_eq!((r.provider.as_str(), r.no_route), ("local", false), "{r:?}");
+    assert!(!r.rule_ids.iter().any(|x| x == "local:escalate_verify"));
+}
+
 #[test]
 fn offline_only_sends_chat_local_queues_cloud_work_and_never_picks_the_cloud() {
     let reg = fleet();
