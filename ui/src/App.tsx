@@ -1,4 +1,4 @@
-import { Activity, lazy, Suspense, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { Activity, lazy, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { PageBoundary } from "./features/page-boundary/PageBoundary";
 import {
   CORE_ONLY,
@@ -136,9 +136,7 @@ const CLOCK_SHARE_MS = 5 * 60 * 1000;
 function Page({ shown, children }: { shown: boolean; children: ReactNode }) {
   return (
     <Activity mode={shown ? "visible" : "hidden"}>
-      <PageBoundary>
-        <Suspense fallback={null}>{children}</Suspense>
-      </PageBoundary>
+      <PageBoundary>{children}</PageBoundary>
     </Activity>
   );
 }
@@ -904,19 +902,17 @@ export function App() {
         // Code hides its own pages: its agent window stays mounted like Chat.
         return opened.has("code") && !caps.remote ? (
           <PageBoundary key="code" shown={shown}>
-            <Suspense fallback={null}>
-              <Code
-                shown={shown}
-                onOpenSettings={() => setView("settings")}
-                onSignIn={() => run({ kind: "settings", section: "account" })}
-                onOpenView={openView}
-                onOpenPalette={() => setPalette("all")}
-                grokSignIn={Boolean(caps.grokSignIn)}
-                onSession={onAgentSession}
-                deleted={deleted}
-                open={codeOpen}
-              />
-            </Suspense>
+            <Code
+              shown={shown}
+              onOpenSettings={() => setView("settings")}
+              onSignIn={() => run({ kind: "settings", section: "account" })}
+              onOpenView={openView}
+              onOpenPalette={() => setPalette("all")}
+              grokSignIn={Boolean(caps.grokSignIn)}
+              onSession={onAgentSession}
+              deleted={deleted}
+              open={codeOpen}
+            />
           </PageBoundary>
         ) : null;
       case "command":
