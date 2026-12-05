@@ -261,6 +261,8 @@ type Ended = "ended" | "halted";
 /** The stop reason of a turn Halt ended (`agent::HALTED`). */
 export const HALTED_STOP = "halted";
 export const HALTED_LINE = "Halted. This reply stopped, and nothing more ran.";
+/** Shown when the user scrolls up during a run (or a long log) so they can re-pin. */
+export const JUMP_TO_LATEST_LABEL = "Jump to latest";
 
 /** Text to put back in the box, after what is typed there. */
 /** The log row a find match is on: each row sits right after its hidden
@@ -2713,14 +2715,33 @@ function ChatInner({
     }
   }, [virtualItems]);
 
-  // The log follows new rows and late layout changes to the real bottom edge
-  // while pinned; scrolling up unpins and scrolling back re-pins. Folding a
-  // thought or finding in chat keeps the view where the person left it.
+  // Stick to the latest output while following. Virtualization (#2550) can
+  // leave a gap after the first snap (estimate → measure); that used to flip
+  // logAtEnd false and never re-pin. Keep following until the user scrolls up,
+  // re-snap when the virtual list grows, and offer Jump to latest.
   const scrolledFor = useRef<Item[]>([]);
   const logAtEnd = useRef(true);
+  const followingRef = useRef(true);
+  const [following, setFollowing] = useState(true);
   const lastLogHeight = useRef(0);
   const snapping = useRef(false);
+  /** Wheel / touch: only these un-pin. Layout snaps must not look like scroll-away. */
+  const userScrollIntent = useRef(false);
   const skipNextResize = useRef(false);
+  const followRaf = useRef(0);
+  function setFollowingLatest(next: boolean) {
+    followingRef.current = next;
+    logAtEnd.current = next;
+    if (next) {
+      userScrollIntent.current = false;
+    } else if (followRaf.current && typeof cancelAnimationFrame === "function") {
+      // Drop a pending follow snap so it cannot re-pin after the user scrolls up.
+      cancelAnimationFrame(followRaf.current);
+      followRaf.current = 0;
+      snapping.current = false;
+    }
+    setFollowing((was) => (was === next ? was : next));
+  }
   function runSnap() {
     snapping.current = true;
     if (virtualRows.length > 0) {
@@ -2728,18 +2749,71 @@ function ChatInner({
     }
     scrollLogToBottom(logRef.current, endRef.current);
     if (logRef.current) lastLogHeight.current = logRef.current.clientHeight;
+    // Programmatic snaps must not look like a user scroll-away.
+    followingRef.current = true;
+    logAtEnd.current = true;
     snapping.current = false;
   }
   const snapToEnd = useEffectEvent(runSnap);
   const snapIfNotFinding = useEffectEvent(() => {
     if (!findOpen) snapToEnd();
   });
-  const snapIfPinnedAndNotFinding = useEffectEvent(() => {
-    if (!findOpen && logAtEnd.current) snapToEnd();
-  });
-  const shouldSnapOnResume = useEffectEvent(() => !findOpen && logAtEnd.current);
-  useLayoutEffect(() => {
+  /** Re-snap after virtual measure / late layout while still following. */
+  const scheduleFollowSnap = useEffectEvent(() => {
+    if (findOpen || !followingRef.current) return;
+    snapping.current = true;
+    if (virtualRows.length > 0) {
+      virtualizer.scrollToEnd();
+    }
+    scrollLogToBottom(logRef.current, endRef.current);
+    if (logRef.current) lastLogHeight.current = logRef.current.clientHeight;
+    followingRef.current = true;
     logAtEnd.current = true;
+    if (typeof requestAnimationFrame !== "function") {
+      snapping.current = false;
+      return;
+    }
+    if (followRaf.current) cancelAnimationFrame(followRaf.current);
+    followRaf.current = requestAnimationFrame(() => {
+      if (findOpen || !followingRef.current) {
+        followRaf.current = 0;
+        snapping.current = false;
+        return;
+      }
+      const log = logRef.current;
+      if (log && !atLogEnd(log)) {
+        if (virtualRows.length > 0) virtualizer.scrollToEnd();
+        scrollLogToBottom(log, endRef.current);
+        if (log) lastLogHeight.current = log.clientHeight;
+      }
+      followRaf.current = requestAnimationFrame(() => {
+        followRaf.current = 0;
+        const again = logRef.current;
+        if (!findOpen && followingRef.current && again) {
+          if (!atLogEnd(again)) {
+            if (virtualRows.length > 0) virtualizer.scrollToEnd();
+            scrollLogToBottom(again, endRef.current);
+            lastLogHeight.current = again.clientHeight;
+          }
+          followingRef.current = true;
+          logAtEnd.current = true;
+        }
+        snapping.current = false;
+        // A wheel/touch during the settle window un-pins once snapping ends.
+        if (
+          userScrollIntent.current &&
+          again &&
+          !atLogEnd(again) &&
+          followingRef.current
+        ) {
+          setFollowingLatest(false);
+        }
+      });
+    });
+  });
+  const shouldSnapOnResume = useEffectEvent(() => !findOpen && followingRef.current);
+  useLayoutEffect(() => {
+    setFollowingLatest(true);
     skipNextResize.current = false;
     snapIfNotFinding();
   }, [conversationId]);
@@ -2750,28 +2824,31 @@ function ChatInner({
       return;
     }
     skipNextResize.current = false;
-    if (logAtEnd.current) snapToEnd();
+    if (followingRef.current) scheduleFollowSnap();
   });
   useLayoutEffect(() => {
     const before = scrolledFor.current;
     scrolledFor.current = items;
     followEnd(before);
   }, [items]);
+  // Virtual total size grows when measureElement catches up; keep following.
+  // (Thinking / busy flips are covered by items + ResizeObserver on the log.)
+  useLayoutEffect(() => {
+    if (followingRef.current) scheduleFollowSnap();
+  }, [virtualTotalSize]);
+  useEffect(() => {
+    return () => {
+      if (followRaf.current && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(followRaf.current);
+      }
+    };
+  }, []);
   const wasActive = useRef(active);
   useLayoutEffect(() => {
     const resumed = !wasActive.current && active;
     wasActive.current = active;
     if (!resumed || !shouldSnapOnResume()) return;
-    snapToEnd();
-    const raf =
-      typeof requestAnimationFrame === "function"
-        ? requestAnimationFrame(() => {
-            snapIfPinnedAndNotFinding();
-          })
-        : 0;
-    return () => {
-      if (raf && typeof cancelAnimationFrame === "function") cancelAnimationFrame(raf);
-    };
+    scheduleFollowSnap();
   }, [active]);
   useEffect(() => {
     const log = logRef.current;
@@ -2781,7 +2858,7 @@ function ChatInner({
         skipNextResize.current = false;
         return;
       }
-      snapIfPinnedAndNotFinding();
+      if (followingRef.current) scheduleFollowSnap();
     };
     log.addEventListener("load", onLateLayout, true);
     if (typeof ResizeObserver === "undefined") {
@@ -2819,8 +2896,8 @@ function ChatInner({
     if (findOpen) {
       const row = log && findRow(log, current);
       if (row && log && wasInView(row, log, shrunk)) row.scrollIntoView?.({ block: "nearest" });
-    } else if (logAtEnd.current) {
-      snapToEnd();
+    } else if (followingRef.current) {
+      scheduleFollowSnap();
     }
   });
   // What shows: a caption appears and goes with listening, too.
@@ -3784,16 +3861,33 @@ function ChatInner({
         role="log"
         aria-live="polite"
         tabIndex={0}
+        onWheel={() => {
+          userScrollIntent.current = true;
+        }}
+        onTouchMove={() => {
+          userScrollIntent.current = true;
+        }}
         onScroll={(e) => {
           const el = e.currentTarget;
           if (snapping.current || (el.clientHeight === 0 && el.scrollHeight === 0)) return;
           const shrank = lastLogHeight.current > 0 && el.clientHeight < lastLogHeight.current;
           lastLogHeight.current = el.clientHeight;
-          if (shrank && logAtEnd.current) {
-            runSnap();
+          if (shrank && followingRef.current) {
+            scheduleFollowSnap();
             return;
           }
-          logAtEnd.current = atLogEnd(el);
+          const atEnd = atLogEnd(el);
+          logAtEnd.current = atEnd;
+          if (atEnd) {
+            if (!followingRef.current) setFollowingLatest(true);
+            return;
+          }
+          // Only a real user scroll un-pins; content growth re-snaps instead.
+          if (userScrollIntent.current) {
+            setFollowingLatest(false);
+          } else if (followingRef.current) {
+            scheduleFollowSnap();
+          }
         }}
       >
         {signedOutCard ??
@@ -3885,8 +3979,20 @@ function ChatInner({
             <Orb state={orbFor(activity)} label={orbLabel(activity)} />
           </div>
         )}
-        <div ref={endRef} />
+        <div ref={endRef} data-log-end="" />
       </div>
+      {!following && (items.length > 0 || busy) && (
+        <button
+          type="button"
+          className="jump-latest"
+          onClick={() => {
+            setFollowingLatest(true);
+            scheduleFollowSnap();
+          }}
+        >
+          {JUMP_TO_LATEST_LABEL}
+        </button>
+      )}
       {msgMenu && (
         <MessageMenu at={msgMenu.at} onDelete={() => pickDelete(msgMenu.i)} onClose={() => setMsgMenu(null)} />
       )}

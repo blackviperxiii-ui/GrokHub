@@ -1,5 +1,13 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+async function flushFollowFrames() {
+  await act(async () => {
+    await new Promise<void>((resolve) => {
+      requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+    });
+  });
+}
 import type { Settings } from "../../api";
 
 const api = vi.hoisted(() => ({
@@ -100,20 +108,25 @@ describe("Chat pinned bottom scroll", () => {
 
     // Initial snap places scrollTop at bottom (1000 - 500 = 500).
     resizeCallbacks.forEach((cb) => cb([], {} as ResizeObserver));
+    await flushFollowFrames();
     expect(log.scrollTop).toBe(500);
 
     // Late +400px height change (e.g. image/markdown/companion load) re-snaps while pinned.
     scrollHeight = 1400;
     resizeCallbacks.forEach((cb) => cb([], {} as ResizeObserver));
+    await flushFollowFrames();
     expect(log.scrollTop).toBe(900);
 
-    // User scrolls up intentionally -> unpins.
+    // User scrolls up intentionally (wheel) -> unpins and shows Jump to latest.
+    fireEvent.wheel(log, { deltaY: -40 });
     log.scrollTop = 200;
     fireEvent.scroll(log);
+    expect(screen.getByRole("button", { name: "Jump to latest" })).toBeVisible();
 
     // Another late +400px height change does NOT yank the user away from 200.
     scrollHeight = 1800;
     resizeCallbacks.forEach((cb) => cb([], {} as ResizeObserver));
+    await flushFollowFrames();
     expect(log.scrollTop).toBe(200);
 
     // Tab switch away & back while scrolled up preserves position.
@@ -124,9 +137,35 @@ describe("Chat pinned bottom scroll", () => {
     // Scrolling back to bottom re-pins; switching tab away & back snaps to bottom.
     log.scrollTop = 1300;
     fireEvent.scroll(log);
+    expect(screen.queryByRole("button", { name: "Jump to latest" })).toBeNull();
     scrollHeight = 2000;
     rerender(<Chat onOpenSettings={() => {}} active={false} />);
     rerender(<Chat onOpenSettings={() => {}} active />);
+    await flushFollowFrames();
     expect(log.scrollTop).toBe(1500);
+  });
+
+  it("Jump to latest re-pins after the user scrolls up", async () => {
+    let clientHeight = 500;
+    let scrollHeight = 1000;
+    render(<Chat onOpenSettings={() => {}} active />);
+    await screen.findByText("last message with image");
+
+    const log = screen.getByRole("log");
+    Object.defineProperty(log, "clientHeight", { configurable: true, get: () => clientHeight });
+    Object.defineProperty(log, "scrollHeight", { configurable: true, get: () => scrollHeight });
+    resizeCallbacks.forEach((cb) => cb([], {} as ResizeObserver));
+    await flushFollowFrames();
+    expect(log.scrollTop).toBe(500);
+
+    fireEvent.wheel(log, { deltaY: -40 });
+    log.scrollTop = 100;
+    fireEvent.scroll(log);
+    const jump = screen.getByRole("button", { name: "Jump to latest" });
+    scrollHeight = 1600;
+    fireEvent.click(jump);
+    await flushFollowFrames();
+    expect(log.scrollTop).toBe(1100);
+    expect(screen.queryByRole("button", { name: "Jump to latest" })).toBeNull();
   });
 });

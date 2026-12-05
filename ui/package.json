@@ -24,6 +24,7 @@
     "shot:card-0-09": "node e2e/card-0-09-local-ai-manual-shot.mjs",
     "shot:card-0-139": "node e2e/card-0-139-lineup-shot.mjs",
     "shot:card-0-0902": "node e2e/card-0-0902-lineup-shot.mjs",
+    "shot:card-0-0903": "node e2e/card-0-0903-chat-pin.mjs",
     "shot:card-0-148": "node e2e/card-0-148-lucide-shot.mjs",
     "shot:card-0-149": "node e2e/card-0-149-lang-shot.mjs",
     "shot:card-0-154": "node e2e/card-0-154-tooltips-shot.mjs",
