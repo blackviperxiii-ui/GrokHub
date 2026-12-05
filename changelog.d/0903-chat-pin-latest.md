@@ -1,0 +1,1 @@
+- Chat stays pinned to the latest output during a run; scrolling up shows Jump to latest.

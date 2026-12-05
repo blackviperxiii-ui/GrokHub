@@ -219,8 +219,10 @@ describe("Chat message list virtualization", () => {
     expect(log.scrollTop).toBe(119500);
 
     // Scroll up away from the bottom and verify late growth does not pull back down.
+    fireEvent.wheel(log, { deltaY: -40 });
     log.scrollTop = 2400;
     fireEvent.scroll(log);
+    expect(screen.getByRole("button", { name: "Jump to latest" })).toBeVisible();
 
     scrollHeightOverride = 120400;
     act(() => {
@@ -235,6 +237,7 @@ describe("Chat message list virtualization", () => {
     // Scrolling back within the bottom threshold re-pins and follows growth again.
     log.scrollTop = scrollHeightOverride - 500 - 10;
     fireEvent.scroll(log);
+    expect(screen.queryByRole("button", { name: "Jump to latest" })).toBeNull();
     scrollHeightOverride = 120900;
     act(() => {
       for (const cb of resizeCallbacks) cb([]);

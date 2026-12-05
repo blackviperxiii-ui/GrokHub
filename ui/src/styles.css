@@ -1802,10 +1802,33 @@ span.profile-avatar {
   /* Backstop only: wide code, tables and media must shrink or scroll inside
      their own block, not widen this thread. */
   overflow-x: hidden;
+  /* Browser scroll anchoring fights pin-to-latest while virtual rows resize. */
+  overflow-anchor: none;
   display: flex;
   flex-direction: column;
   gap: 12px;
   padding: 4px 2px 8px;
+}
+
+/* Order 0.0903: re-pin after the user scrolls up during a run. */
+.chat > .jump-latest {
+  align-self: center;
+  margin: -2px 0 0;
+  padding: 4px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--panel);
+  color: var(--text);
+  font-size: var(--font-caption);
+  line-height: var(--lh-caption);
+  box-shadow: 0 1px 4px color-mix(in srgb, var(--bg) 55%, transparent);
+  z-index: 2;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .chat > .jump-latest:hover {
+    border-color: var(--red-dim);
+  }
 }
 
 .log-virtual-list {
