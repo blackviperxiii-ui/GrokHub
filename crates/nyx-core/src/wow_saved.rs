@@ -1075,4 +1075,91 @@ LoadoutDB = {
         assert_eq!(c.item_level, None);
         assert!(!character_line(c).contains("ilvl"));
     }
+
+    /// Shape the 1.4.0 addon writes as `NyxAgentDB` (WoW's SavedVariables layout).
+    const NYX_SAVED: &str = r#"
+NyxAgentDB = {
+["schema"] = 2,
+["addon"] = "1.4.0",
+["characters"] = {
+["Hero-Stormrage"] = {
+["name"] = "Hero",
+["realm"] = "Stormrage",
+["class"] = "WARRIOR",
+["className"] = "Warrior",
+["spec"] = "Arms",
+["level"] = 90,
+["zone"] = "Dalaran",
+["money"] = 987654321,
+["itemLevel"] = 710.5,
+["itemLevelOverall"] = 712.0,
+["mplusScore"] = 3012.7,
+["keystone"] = { ["level"] = 14, ["map"] = 503, ["name"] = "Priory of the Sacred Flame" },
+["gear"] = {
+{ ["slot"] = "Chest", ["id"] = 2001, ["name"] = "Breastplate", ["level"] = 710, ["quality"] = 4 },
+},
+["professions"] = {
+{ ["name"] = "Mining", ["skill"] = 100, ["max"] = 100 },
+},
+["reputations"] = {
+{ ["name"] = "Council of Dornogal", ["renown"] = 20 },
+{ ["name"] = "The Earthen", ["standing"] = 7, ["value"] = 15000, ["low"] = 12000, ["high"] = 21000 },
+},
+["vault"] = {
+{ ["kind"] = 1, ["index"] = 1, ["progress"] = 8, ["threshold"] = 8, ["level"] = 10 },
+},
+["lockouts"] = {
+{ ["name"] = "Manaforge Omega", ["difficulty"] = "Mythic", ["raid"] = true, ["done"] = 2, ["total"] = 8, ["resetAt"] = 1765000000 },
+},
+["lastSeen"] = 1764000000,
+},
+},
+["events"] = {
+{ ["kind"] = "kill", ["name"] = "Plexus Sentinel", ["at"] = 1763999900, ["character"] = "Hero-Stormrage" },
+},
+["settings"] = { ["logReminder"] = true },
+}
+"#;
+
+    #[test]
+    fn nyx_agent_saved_variables_parse_to_literal_fields() {
+        let all = parse_saved(NYX_SAVED);
+        let saved = from_db(&all["NyxAgentDB"]);
+        assert_eq!(saved.characters.len(), 1);
+        let c = &saved.characters[0];
+        assert_eq!(c.name, "Hero");
+        assert_eq!(c.realm, "Stormrage");
+        assert_eq!(c.class, "WARRIOR");
+        assert_eq!(c.spec, "Arms");
+        assert_eq!(c.level, 90);
+        assert_eq!(c.money_copper, 987_654_321);
+        assert_eq!(c.item_level, Some(710.5));
+        assert_eq!(c.mplus_score, Some(3012.7));
+        assert_eq!(
+            c.keystone,
+            Some(WowKeystone {
+                name: "Priory of the Sacred Flame".into(),
+                level: 14
+            })
+        );
+        assert_eq!(c.gear[0].name, "Breastplate");
+        assert_eq!(c.gear[0].level, Some(710));
+        assert_eq!(c.professions[0].name, "Mining");
+        assert_eq!(c.professions[0].skill, 100);
+        assert_eq!(c.reputations[0].name, "Council of Dornogal");
+        assert_eq!(c.reputations[0].renown, Some(20));
+        assert_eq!(c.reputations[1].progress, Some((3000, 9000)));
+        assert_eq!(c.vault.len(), 1);
+        assert_eq!(c.vault[0].progress, 8);
+        assert_eq!(c.vault[0].threshold, 8);
+        assert_eq!(c.lockouts[0].name, "Manaforge Omega");
+        assert_eq!(c.lockouts[0].done, 2);
+        assert_eq!(c.lockouts[0].total, 8);
+        assert_eq!(saved.events[0].kind, "kill");
+        assert_eq!(saved.events[0].name, "Plexus Sentinel");
+        assert_eq!(
+            character_line(c),
+            "Hero · 90 Arms Warrior · Dalaran · 98,765g · ilvl 711"
+        );
+    }
 }
