@@ -10,7 +10,6 @@ pub mod engine;
 pub mod stream;
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::Duration;
 
 use serde::Serialize;
@@ -199,7 +198,7 @@ pub fn parse_auth(stdout: &str, version: String) -> ClaudePlan {
 }
 
 fn ask(cli: &Path, args: &[&str], cwd: Option<&Path>) -> Option<String> {
-    let mut cmd = Command::new(cli);
+    let mut cmd = nyx_core::proc_util::command(cli);
     cmd.args(args);
     if let Some(cwd) = cwd {
         cmd.current_dir(cwd);

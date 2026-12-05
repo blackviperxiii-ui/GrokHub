@@ -4,7 +4,7 @@
 //! under AutoBackup before the post-add verify.
 
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use serde_json::json;
@@ -197,7 +197,7 @@ fn run_install(line: &str) -> Result<(), String> {
 
 fn run_install_live(line: &str) -> Result<(), String> {
     let mut cmd = if cfg!(windows) {
-        let mut c = Command::new("powershell");
+        let mut c = nyx_core::proc_util::command("powershell");
         c.args([
             "-NoProfile",
             "-NonInteractive",
@@ -206,7 +206,7 @@ fn run_install_live(line: &str) -> Result<(), String> {
         ]);
         c
     } else {
-        let mut c = Command::new("bash");
+        let mut c = nyx_core::proc_util::command("bash");
         c.args(["--noprofile", "--norc", "-c", line]);
         c
     };

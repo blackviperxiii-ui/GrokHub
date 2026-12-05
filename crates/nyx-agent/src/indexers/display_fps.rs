@@ -348,7 +348,7 @@ mod probe {
     impl Probe {
         /// Starts the probe and checks it answers.
         pub(super) fn spawn() -> Result<Self, FpsBlock> {
-            let mut child = Command::new(PROBE_PATH)
+            let mut child = nyx_core::proc_util::command(PROBE_PATH)
                 .arg(PROBE_ARG)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())

@@ -99,7 +99,7 @@ pub fn available() -> bool {
         else {
             return false;
         };
-        let mut cmd = std::process::Command::new(true_bin);
+        let mut cmd = nyx_core::proc_util::command(true_bin);
         cmd.stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());

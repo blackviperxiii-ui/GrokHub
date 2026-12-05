@@ -6590,7 +6590,7 @@ pub fn run() {
             {
                 let running = shell_update::version();
                 if let Some(old) = update_rollback::on_launch(&config_dir, &running) {
-                    let mut cmd = std::process::Command::new(&old);
+                    let mut cmd = nyx_core::proc_util::command(&old);
                     cmd.args(std::env::args_os().skip(1));
                     let _ = cmd.spawn();
                     std::process::exit(0);

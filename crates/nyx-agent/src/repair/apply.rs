@@ -647,16 +647,15 @@ pub fn take_run(id: &str) -> Option<ApplyRun> {
 
 /// Run a soft (non-elevated) repair command once.
 pub fn run_soft(os: Os, command: &str) -> String {
-    use std::process::Command;
     use std::time::Duration;
     let mut cmd = match os {
         Os::Linux | Os::Mac => {
-            let mut c = Command::new("sh");
+            let mut c = nyx_core::proc_util::command("sh");
             c.arg("-c").arg(command);
             c
         }
         Os::Windows => {
-            let mut c = Command::new("powershell.exe");
+            let mut c = nyx_core::proc_util::command("powershell.exe");
             c.args(["-NoProfile", "-NonInteractive", "-Command", command]);
             c
         }

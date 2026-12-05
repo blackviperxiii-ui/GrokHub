@@ -614,7 +614,7 @@ pub fn server_log_path(binary: &Path) -> PathBuf {
 }
 
 fn llama_command(binary: &Path, args: &[String], token: &str) -> Command {
-    let mut cmd = Command::new(binary);
+    let mut cmd = nyx_core::proc_util::command(binary);
     // llama-server reads this from its child environment, not the process list.
     cmd.args(args).env("LLAMA_API_KEY", token);
     cmd

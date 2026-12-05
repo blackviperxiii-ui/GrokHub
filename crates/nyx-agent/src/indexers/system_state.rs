@@ -3,7 +3,7 @@
 //! unit names are kept: no log line, path or command output text becomes a fact.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::Duration;
 
 use nyx_core::amr::Sensitivity;
@@ -49,7 +49,7 @@ impl SystemProbe for OsProbe {
     }
 
     fn lines(&self, program: &str, args: &[&str]) -> Option<Vec<String>> {
-        let mut child = Command::new(program)
+        let mut child = nyx_core::proc_util::command(program)
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

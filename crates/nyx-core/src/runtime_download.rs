@@ -445,13 +445,12 @@ pub fn check_engine(binary: &Path) -> Result<(), String> {
 /// stdout and stderr of `binary --version` (llama.cpp prints it on stderr),
 /// or `None` when it can't start or runs past ten seconds.
 fn version_output(binary: &Path) -> Option<String> {
-    use std::process::{Command, Stdio};
-    let mut cmd = Command::new(binary);
+    use std::process::Stdio;
+    let mut cmd = crate::proc_util::command(binary);
     cmd.arg("--version")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    crate::proc_util::hide_windows_console(&mut cmd);
     let mut child = cmd.spawn().ok()?;
     let (tx, rx) = std::sync::mpsc::channel();
     let pipes: [Option<Box<dyn Read + Send>>; 2] = [

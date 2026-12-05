@@ -60,7 +60,7 @@ fn tool_budget(cmd: &str) -> std::time::Duration {
 /// it is missing, fails, or overruns `budget` (killing the child).
 pub fn run_with_budget(cmd: &str, args: &[&str], budget: std::time::Duration) -> Option<String> {
     PROBE_SPAWNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let mut c = std::process::Command::new(cmd);
+    let mut c = nyx_core::proc_util::command(cmd);
     c.args(args);
     nyx_core::proc_util::output_within(&mut c, budget, 256 * 1024)
 }

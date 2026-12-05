@@ -444,8 +444,15 @@ def miss_reason(exc: BaseException) -> str:
 
 
 def run_cmd(args: list[str], cwd: Path, timeout: int = 300) -> tuple[int, str]:
+    extra = (
+        {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
+        if sys.platform == "win32"
+        else {}
+    )
     try:
-        p = subprocess.run(args, cwd=cwd, capture_output=True, text=True, timeout=timeout)
+        p = subprocess.run(
+            args, cwd=cwd, capture_output=True, text=True, timeout=timeout, **extra
+        )
         return p.returncode, p.stdout
     except (OSError, subprocess.TimeoutExpired) as exc:
         return 127, str(exc)

@@ -33,16 +33,24 @@ pub fn run_night_check_command(cmd: &str) -> String {
 fn night_check_shell(cmd: &str) -> Command {
     #[cfg(windows)]
     {
-        let mut c = Command::new("powershell.exe");
+        let mut c = command("powershell.exe");
         c.args(["-NoProfile", "-NonInteractive", "-NoLogo", "-Command", cmd]);
         c
     }
     #[cfg(not(windows))]
     {
-        let mut c = Command::new("bash");
+        let mut c = command("bash");
         c.arg("-lc").arg(cmd);
         c
     }
+}
+
+/// Build a child [`Command`] with console-hiding (`CREATE_NO_WINDOW`) and
+/// Windows hard-error suppression already applied.
+pub fn command<S: AsRef<std::ffi::OsStr>>(program: S) -> Command {
+    let mut cmd = Command::new(program);
+    hide_windows_console(&mut cmd);
+    cmd
 }
 
 /// Hide a Windows console for spawned console tools (powershell, MCP servers).
@@ -336,5 +344,237 @@ mod tests {
             body.contains(concat!("SEM_FAILCRITICAL", "ERRORS | ")),
             "{body}"
         );
+    }
+
+    #[test]
+    fn command_hides_windows_console_and_captures_output() {
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut c = command("cmd");
+            c.args(["/C", "echo hidden-ok"]);
+            c
+        };
+        #[cfg(not(windows))]
+        let mut cmd = {
+            let mut c = command("sh");
+            c.args(["-c", "echo hidden-ok"]);
+            c
+        };
+        let out = cmd.output().expect("command runs");
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "hidden-ok");
+    }
+
+    #[test]
+    fn no_raw_command_new_in_production_rust_sources() {
+        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let root = manifest_dir
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("workspace root");
+        let roots = [
+            root.join("src-tauri").join("src"),
+            root.join("crates").join("nyx-core").join("src"),
+            root.join("crates").join("nyx-agent").join("src"),
+            root.join("crates").join("nyx-code").join("src"),
+            root.join("crates").join("nyx-desktop").join("src"),
+            root.join("crates").join("nyx-hub").join("src"),
+        ];
+        let allow_rel = [
+            "crates/nyx-core/src/proc_util.rs",
+            "crates/nyx-hub/src/bin/grokhub.rs",
+            "crates/nyx-agent/src/bin/fake_mcp.rs",
+        ];
+        let mut files = Vec::new();
+        for dir in &roots {
+            collect_rs_files(dir, &mut files);
+        }
+        let mut violations = Vec::new();
+        for path in files {
+            let rel = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            if allow_rel.contains(&rel.as_str()) {
+                continue;
+            }
+            let file_name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default();
+            if file_name.ends_with("_tests.rs")
+                || file_name == "tests.rs"
+                || file_name.ends_with("_test.rs")
+                || rel.contains("/tests/")
+            {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            for (line_no, s) in non_test_code_lines(&text) {
+                if contains_raw_command_new(s) {
+                    violations.push(format!("{}:{}: {}", rel, line_no, s));
+                }
+            }
+        }
+        assert!(
+            violations.is_empty(),
+            "raw Command::new() found in production code (use nyx_core::proc_util::command):\n{}",
+            violations.join("\n")
+        );
+    }
+
+    fn non_test_code_lines(src: &str) -> Vec<(usize, &str)> {
+        let mut out = Vec::new();
+        let mut in_block_comment = false;
+        let mut in_string = false;
+        let mut raw_hashes: Option<usize> = None;
+        let mut in_test_item = false;
+        let mut saw_brace = false;
+        let mut depth: i32 = 0;
+
+        for (idx, line) in src.lines().enumerate() {
+            let trimmed = line.trim();
+            if !in_block_comment
+                && !in_string
+                && raw_hashes.is_none()
+                && !in_test_item
+                && (trimmed.starts_with("#[cfg(test)]") || trimmed.starts_with("#[cfg(all(test,"))
+            {
+                in_test_item = true;
+                saw_brace = false;
+                depth = 0;
+            }
+            let was_in_test = in_test_item;
+            let bytes = line.as_bytes();
+            let mut i = 0;
+            if in_test_item
+                && (trimmed.starts_with("#[cfg(test)]") || trimmed.starts_with("#[cfg(all(test,"))
+            {
+                if let Some(bracket) = line.find(']') {
+                    i = bracket + 1;
+                }
+            }
+            let mut code_has_tokens = false;
+            while i < bytes.len() {
+                if let Some(hashes) = raw_hashes {
+                    if bytes[i] == b'"' && bytes[i + 1..].starts_with(&vec![b'#'; hashes]) {
+                        i += 1 + hashes;
+                        raw_hashes = None;
+                    } else {
+                        i += 1;
+                    }
+                    continue;
+                }
+                if in_block_comment {
+                    if bytes[i..].starts_with(b"*/") {
+                        in_block_comment = false;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                    continue;
+                }
+                if in_string {
+                    if bytes[i] == b'\\' {
+                        i += 2;
+                    } else if bytes[i] == b'"' {
+                        in_string = false;
+                        i += 1;
+                    } else {
+                        i += 1;
+                    }
+                    continue;
+                }
+                if bytes[i..].starts_with(b"//") {
+                    break;
+                }
+                if bytes[i..].starts_with(b"/*") {
+                    in_block_comment = true;
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'r' {
+                    let mut j = i + 1;
+                    while j < bytes.len() && bytes[j] == b'#' {
+                        j += 1;
+                    }
+                    if j < bytes.len() && bytes[j] == b'"' && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_') {
+                        raw_hashes = Some(j - (i + 1));
+                        code_has_tokens = true;
+                        i = j + 1;
+                        continue;
+                    }
+                }
+                if bytes[i] == b'"' {
+                    in_string = true;
+                    code_has_tokens = true;
+                    i += 1;
+                    continue;
+                }
+                if bytes[i] == b'\'' {
+                    if i + 3 < bytes.len() && bytes[i + 1] == b'\\' {
+                        if let Some(end) = bytes[i + 2..].iter().position(|&b| b == b'\'') {
+                            if end <= 4 {
+                                code_has_tokens = true;
+                                i += 2 + end + 1;
+                                continue;
+                            }
+                        }
+                    } else if i + 2 < bytes.len() && bytes[i + 2] == b'\'' {
+                        code_has_tokens = true;
+                        i += 3;
+                        continue;
+                    }
+                }
+                if !bytes[i].is_ascii_whitespace() {
+                    code_has_tokens = true;
+                }
+                if in_test_item {
+                    if bytes[i] == b'{' {
+                        saw_brace = true;
+                        depth += 1;
+                    } else if bytes[i] == b'}' {
+                        depth -= 1;
+                    } else if bytes[i] == b';' && !saw_brace {
+                        in_test_item = false;
+                    }
+                    if saw_brace && depth <= 0 {
+                        in_test_item = false;
+                    }
+                }
+                i += 1;
+            }
+            if !was_in_test && code_has_tokens && !trimmed.starts_with("//") {
+                out.push((idx + 1, trimmed));
+            }
+        }
+        out
+    }
+
+    fn collect_rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                collect_rs_files(&path, out);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    fn contains_raw_command_new(line: &str) -> bool {
+        let needle = concat!("Command", "::new(");
+        let Some(pos) = line.find(needle) else {
+            return false;
+        };
+        pos == 0
+            || !line.as_bytes()[pos - 1].is_ascii_alphanumeric()
+                && line.as_bytes()[pos - 1] != b'_'
     }
 }

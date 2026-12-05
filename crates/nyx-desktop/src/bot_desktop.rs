@@ -281,7 +281,7 @@ impl BotDesktop {
         let rfb = dir.join(format!("bot-desktop-{display}.rfb.sock"));
         write_private(&auth, &xauth_entry(display, &cookie))?;
         let _ = std::fs::remove_file(&rfb);
-        let child = Command::new(program)
+        let child = nyx_core::proc_util::command(program)
             .args(server_args(server, display, &auth, size, &rfb))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -410,7 +410,7 @@ impl BotDesktop {
         let path = crate::resolve_bin(program).ok_or_else(|| {
             format!("{program} isn't installed, so it can't open on the Bot Desktop")
         })?;
-        let mut cmd = Command::new(path);
+        let mut cmd = nyx_core::proc_util::command(path);
         for (key, value) in self.env() {
             match value {
                 Some(v) => cmd.env(key, v),

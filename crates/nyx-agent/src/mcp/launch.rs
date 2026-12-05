@@ -71,19 +71,19 @@ fn launch(url: &str) -> Result<(), String> {
 fn launch(url: &str) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     let mut cmd = {
-        let mut c = std::process::Command::new("rundll32");
+        let mut c = nyx_core::proc_util::command("rundll32");
         c.args(["url.dll,FileProtocolHandler", url]);
         c
     };
     #[cfg(target_os = "macos")]
     let mut cmd = {
-        let mut c = std::process::Command::new("open");
+        let mut c = nyx_core::proc_util::command("open");
         c.arg(url);
         c
     };
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     let mut cmd = {
-        let mut c = std::process::Command::new("xdg-open");
+        let mut c = nyx_core::proc_util::command("xdg-open");
         c.arg(url);
         c
     };

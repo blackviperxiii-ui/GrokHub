@@ -166,7 +166,7 @@ mod tests {
             return;
         }
         let mut child = std::thread::spawn(|| {
-            let mut cmd = Command::new("sleep");
+            let mut cmd = nyx_core::proc_util::command("sleep");
             cmd.arg("60");
             super::spawn(cmd).unwrap()
         })
@@ -182,7 +182,7 @@ mod tests {
     /// app does, even when the app is SIGKILLed.
     #[test]
     fn a_tied_child_dies_with_the_app() {
-        let mut app = Command::new(std::env::current_exe().unwrap())
+        let mut app = nyx_core::proc_util::command(std::env::current_exe().unwrap())
             .args([
                 "--exact",
                 "route::local_tie::tests::tied_child_helper",

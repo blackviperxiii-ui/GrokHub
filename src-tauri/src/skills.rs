@@ -972,7 +972,7 @@ fn move_to_name_folder(
 /// Shows `dir` in the system file manager. `dir` comes from [`folder`].
 #[cfg(desktop)]
 pub fn open_folder(dir: &Path) -> Result<(), String> {
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
     let opener = if cfg!(target_os = "windows") {
         "explorer"
     } else if cfg!(target_os = "macos") {
@@ -980,7 +980,7 @@ pub fn open_folder(dir: &Path) -> Result<(), String> {
     } else {
         "xdg-open"
     };
-    let mut child = Command::new(opener)
+    let mut child = nyx_core::proc_util::command(opener)
         .arg(dir)
         .stdin(Stdio::null())
         .stdout(Stdio::null())

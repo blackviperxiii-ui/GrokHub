@@ -216,7 +216,7 @@ mod sensors {
 
     #[cfg(any(target_os = "linux", windows))]
     fn probe_cmd(cmd: &str, args: &[&str]) -> Option<String> {
-        let mut c = std::process::Command::new(cmd);
+        let mut c = nyx_core::proc_util::command(cmd);
         c.args(args);
         nyx_core::proc_util::output_within(&mut c, PROBE_TIMEOUT, 1024 * 1024)
     }

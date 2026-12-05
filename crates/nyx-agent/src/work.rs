@@ -687,7 +687,7 @@ fn run_within(mut cmd: Command, feed: Option<Feed<'_>>, limit: Duration) -> Resu
 fn kill_git(child: &mut std::process::Child) {
     #[cfg(windows)]
     {
-        let mut tree = Command::new("taskkill");
+        let mut tree = nyx_core::proc_util::command("taskkill");
         tree.args(["/F", "/T", "/PID", &child.id().to_string()])
             .stdin(Stdio::null())
             .stdout(Stdio::null())

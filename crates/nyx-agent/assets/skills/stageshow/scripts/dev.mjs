@@ -43,7 +43,7 @@ function main() {
     return
   }
   if (!command.named) console.log('Stageshow: starting Vite directly. Open the local URL Vite prints below.')
-  const child = spawn(command.command, command.args, { cwd: command.cwd, stdio: 'inherit', shell: false })
+  const child = spawn(command.command, command.args, { cwd: command.cwd, stdio: 'inherit', shell: false, windowsHide: true })
   const handlers = new Map(['SIGINT', 'SIGTERM'].map((signal) => [signal, () => {
     if (child.exitCode === null && child.signalCode === null) child.kill(signal)
   }]))

@@ -7,7 +7,7 @@
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -290,7 +290,7 @@ pub enum ShellRun {
 /// Kill the gate's whole process group: its shell and any grandchildren it spawned.
 #[cfg(unix)]
 fn kill_tree(pid: u32) {
-    let _ = Command::new("kill")
+    let _ = nyx_core::proc_util::command("kill")
         .args(["-KILL", "--", &format!("-{pid}")])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -301,7 +301,7 @@ fn kill_tree(pid: u32) {
 /// Kill the gate's shell and every process under it on Windows.
 #[cfg(not(unix))]
 fn kill_tree(pid: u32) {
-    let mut c = Command::new("taskkill");
+    let mut c = nyx_core::proc_util::command("taskkill");
     c.args(["/PID", &pid.to_string(), "/T", "/F"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -314,11 +314,11 @@ fn kill_tree(pid: u32) {
 /// stream capped.
 pub fn run_shell(command: &str, cwd: &Path, timeout: Duration) -> ShellRun {
     let mut cmd = if cfg!(windows) {
-        let mut c = Command::new("powershell");
+        let mut c = nyx_core::proc_util::command("powershell");
         c.args(["-NoProfile", "-NonInteractive", "-Command", command]);
         c
     } else {
-        let mut c = Command::new("sh");
+        let mut c = nyx_core::proc_util::command("sh");
         c.args(["-c", command]);
         #[cfg(unix)]
         {

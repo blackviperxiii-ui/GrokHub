@@ -173,7 +173,7 @@ pub(crate) fn open_folder(dir: &Path) -> Result<(), String> {
     } else {
         "xdg-open"
     };
-    let mut child = std::process::Command::new(opener)
+    let mut child = nyx_core::proc_util::command(opener)
         .arg(dir)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())

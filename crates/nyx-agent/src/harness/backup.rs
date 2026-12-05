@@ -12,7 +12,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -589,7 +588,7 @@ pub fn snapshot_git_ref(
     tool: &str,
     summary: &str,
 ) -> Result<BackupManifest, String> {
-    let head_out = Command::new("git")
+    let head_out = nyx_core::proc_util::command("git")
         .args(["rev-parse", "HEAD"])
         .current_dir(repo_root)
         .output()
@@ -606,7 +605,7 @@ pub fn snapshot_git_ref(
         return Err(format!("empty git HEAD in {}", repo_root.display()));
     }
 
-    let branch_out = Command::new("git")
+    let branch_out = nyx_core::proc_util::command("git")
         .args(["symbolic-ref", "--short", "HEAD"])
         .current_dir(repo_root)
         .output()
@@ -617,7 +616,7 @@ pub fn snapshot_git_ref(
 
     let action_id = new_action_id();
     let backup_ref = format!("refs/loadout-backups/{action_id}");
-    let ref_out = Command::new("git")
+    let ref_out = nyx_core::proc_util::command("git")
         .args(["update-ref", &backup_ref, &head_oid])
         .current_dir(repo_root)
         .output()
@@ -630,7 +629,7 @@ pub fn snapshot_git_ref(
     }
 
     // Verify backup ref resolves back to the exact HEAD OID before acting.
-    let verify_out = Command::new("git")
+    let verify_out = nyx_core::proc_util::command("git")
         .args(["rev-parse", "--verify", &backup_ref])
         .current_dir(repo_root)
         .output()
@@ -649,7 +648,7 @@ pub fn snapshot_git_ref(
     // Save any pre-existing uncommitted diff as an extra patch safety net.
     let mut patch_rel = None;
     let mut total_bytes = 0u64;
-    if let Ok(diff_out) = Command::new("git")
+    if let Ok(diff_out) = nyx_core::proc_util::command("git")
         .args(["diff", "HEAD"])
         .current_dir(repo_root)
         .output()
@@ -794,7 +793,7 @@ fn is_reg_not_found(stderr: &[u8]) -> bool {
 
 #[cfg(windows)]
 fn export_registry_key(key: &str, reg_path: &Path) -> Result<(bool, Option<String>, u64), String> {
-    let q = Command::new("reg")
+    let q = nyx_core::proc_util::command("reg")
         .args(["query", key])
         .output()
         .map_err(|e| format!("reg query {key} failed: {e}"))?;
@@ -807,7 +806,7 @@ fn export_registry_key(key: &str, reg_path: &Path) -> Result<(bool, Option<Strin
             String::from_utf8_lossy(&q.stderr).trim()
         ));
     }
-    let out = Command::new("reg")
+    let out = nyx_core::proc_util::command("reg")
         .args(["export", key, &reg_path.to_string_lossy(), "/y"])
         .output()
         .map_err(|e| format!("reg export {key} failed: {e}"))?;
@@ -944,7 +943,7 @@ pub fn snapshot_service(
 
 #[cfg(windows)]
 fn query_service_start_type(name: &str) -> Result<String, String> {
-    let out = Command::new("sc")
+    let out = nyx_core::proc_util::command("sc")
         .args(["qc", name])
         .output()
         .map_err(|e| format!("sc qc {name} failed: {e}"))?;
@@ -1017,7 +1016,7 @@ pub fn snapshot_drivers(
 
 #[cfg(windows)]
 fn collect_driver_inventory() -> Result<Vec<u8>, String> {
-    let out = Command::new("pnputil")
+    let out = nyx_core::proc_util::command("pnputil")
         .args(["/enum-drivers"])
         .output()
         .map_err(|e| format!("pnputil /enum-drivers failed: {e}"))?;
@@ -1084,7 +1083,7 @@ fn try_create_restore_point(description: &str) -> RestorePointBackup {
     let script = format!(
         "Checkpoint-Computer -Description '{clean_desc}' -RestorePointType MODIFY_SETTINGS -ErrorAction Stop"
     );
-    match Command::new("powershell")
+    match nyx_core::proc_util::command("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command", &script])
         .output()
     {
@@ -1549,7 +1548,7 @@ fn restore_manifest_registry(config_dir: &Path, manifest: &BackupManifest) -> Re
 #[cfg(windows)]
 fn import_registry_key(reg: &RegistryBackup, reg_path: &Path) -> Result<(), String> {
     if !reg.existed {
-        let _ = Command::new("reg")
+        let _ = nyx_core::proc_util::command("reg")
             .args(["delete", &reg.key, "/f"])
             .output()
             .map_err(|e| format!("reg delete {} failed: {e}", reg.key))?;
@@ -1564,7 +1563,7 @@ fn import_registry_key(reg: &RegistryBackup, reg_path: &Path) -> Result<(), Stri
             ));
         }
     }
-    let out = Command::new("reg")
+    let out = nyx_core::proc_util::command("reg")
         .args(["import", &reg_path.to_string_lossy()])
         .output()
         .map_err(|e| format!("reg import {} failed: {e}", reg.key))?;
@@ -1598,7 +1597,7 @@ fn sc_config_args<'a>(name: &'a str, start_type: &'a str) -> [&'a str; 4] {
 #[cfg(windows)]
 fn apply_service_start_type(name: &str, start_type: &str) -> Result<(), String> {
     let args = sc_config_args(name, start_type);
-    let out = Command::new("sc")
+    let out = nyx_core::proc_util::command("sc")
         .args(args)
         .output()
         .map_err(|e| format!("sc config {name} failed: {e}"))?;
@@ -1748,7 +1747,7 @@ fn git_within(
     args: &[&str],
     timeout: Duration,
 ) -> Result<nyx_core::proc_util::Captured, String> {
-    let mut cmd = Command::new("git");
+    let mut cmd = nyx_core::proc_util::command("git");
     cmd.args(args).current_dir(dir);
     nyx_core::proc_util::capture_within(&mut cmd, timeout, GIT_RESTORE_CAP).ok_or_else(|| {
         format!(
@@ -1852,6 +1851,7 @@ fn dir_size_bytes(path: &Path) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
     use crate::harness::{decide, test_dir, GateOutcome, Step};
 
     #[test]
@@ -2266,7 +2266,7 @@ SERVICE_NAME: Spooler
     fn registry_backup_exports_and_undoes_hkcu_loadout_test() {
         let cfg = test_dir("backup-win-reg");
         let subkey = format!(r"HKCU\Software\LoadoutTest\Slice2-{}", std::process::id());
-        let reg_add = Command::new("reg")
+        let reg_add = nyx_core::proc_util::command("reg")
             .args([
                 "add",
                 &subkey,
@@ -2294,7 +2294,7 @@ SERVICE_NAME: Spooler
         assert!(manifest.registry_backup.as_ref().unwrap().existed);
 
         // Mutate the registry value, then restore with one-click Undo.
-        let mutate = Command::new("reg")
+        let mutate = nyx_core::proc_util::command("reg")
             .args([
                 "add",
                 &subkey,
@@ -2312,7 +2312,7 @@ SERVICE_NAME: Spooler
 
         undo_backup(&cfg, &manifest.action_id, UndoAsk::from_click()).unwrap();
 
-        let query = Command::new("reg")
+        let query = nyx_core::proc_util::command("reg")
             .args(["query", &subkey, "/v", "TestVal"])
             .output()
             .unwrap();
@@ -2320,7 +2320,7 @@ SERVICE_NAME: Spooler
         let stdout = String::from_utf8_lossy(&query.stdout);
         assert!(stdout.contains("original-v1"), "{stdout}");
 
-        let _ = Command::new("reg")
+        let _ = nyx_core::proc_util::command("reg")
             .args(["delete", r"HKCU\Software\LoadoutTest", "/f"])
             .output();
         let _ = fs::remove_dir_all(&cfg);
@@ -2414,7 +2414,7 @@ SERVICE_NAME: Spooler
         let repo = cfg.join("repo");
         fs::create_dir_all(&repo).unwrap();
         let run_git = |args: &[&str]| -> String {
-            let out = Command::new("git")
+            let out = nyx_core::proc_util::command("git")
                 .args(args)
                 .current_dir(&repo)
                 .output()
@@ -2475,7 +2475,7 @@ SERVICE_NAME: Spooler
         assert_eq!(m_old.target_key, m_new.target_key);
         let removed = prune_backups(&cfg, 0, m_old.created_ms + 31 * MS_PER_DAY);
         assert_eq!(removed, 1);
-        let ref_check = Command::new("git")
+        let ref_check = nyx_core::proc_util::command("git")
             .args([
                 "rev-parse",
                 "--verify",

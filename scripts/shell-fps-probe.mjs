@@ -30,7 +30,7 @@ if (process.platform === "linux") {
         "--target-dir",
         path.join(root, "target", dir),
       ],
-      { cwd: root, stdio: "inherit" },
+      { cwd: root, stdio: "inherit", windowsHide: true },
     );
   }
 }
