@@ -513,11 +513,15 @@ span.profile-avatar {
   gap: var(--space-8);
 }
 
+/* Keep row layout: `.settings form` is column, and flex-basis 180px would become height. */
+.settings form.card-buttons,
 .ai-models .card-buttons {
   display: flex;
+  flex-direction: row;
   flex-wrap: wrap;
   align-items: center;
   gap: var(--space-8);
+  width: 100%;
 }
 
 .ai-models .card-buttons input {
