@@ -1,13 +1,10 @@
-import { readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
+import RAW_CSS from "./Settings.css?raw";
 
 // Order 0.1348: Add provider / SearXNG / Brave forms must stay single-line rows.
-// Read the file (not ?raw) so the assert survives CSS postcss transforms in vitest.
-const CSS = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "Settings.css"), "utf8")
-  .replace(/\r\n/g, "\n")
-  .replace(/\/\*[\s\S]*?\*\//g, "");
+// `?raw` (same as styles.test.ts) keeps the source text; vite does not run
+// postcss on `?raw`, so assertions match Settings.css as checked in.
+const CSS = RAW_CSS.replace(/\r\n/g, "\n").replace(/\/\*[\s\S]*?\*\//g, "");
 
 /** One-line `selector { … }` block, or "" if absent. */
 function rule(selector: string): string {

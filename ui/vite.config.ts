@@ -43,8 +43,8 @@ export default defineConfig({
   test: {
     globals: true,
     // Vitest swaps CSS imports for empty strings; contrast.test.ts reads the real theme sheet,
-    // and the toast tests read the toast sheet.
-    css: { include: [/styles\.css/, /Toasts\.css/] },
+    // the toast tests read the toast sheet, and Settings.provider-form.test.ts reads Settings.css.
+    css: { include: [/styles\.css/, /Toasts\.css/, /Settings\.css/] },
     // Workers stay up between files, so each loads vitest, jsdom and the
     // test libraries once; every file still gets a fresh jsdom window in its
     // own VM context. Per-file setup was ~42% of the run (40 s → 17 s locally).
