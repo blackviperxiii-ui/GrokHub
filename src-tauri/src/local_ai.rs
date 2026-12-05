@@ -338,7 +338,7 @@ impl Machine {
         let amd_windows = cfg!(windows)
             && main.is_some_and(|g| g.vendor == lp::GpuVendor::Amd);
         Profile {
-            gpus_vram_mb: discrete.iter().map(|g| g.vram_mb).copied().collect(),
+            gpus_vram_mb: discrete.iter().map(|g| g.vram_mb).collect(),
             unified: self.unified,
             ram_mb: self.ram_mb.unwrap_or(0),
             free_disk_mb: self.free_disk_mb.unwrap_or(u64::MAX),
