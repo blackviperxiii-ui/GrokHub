@@ -77,6 +77,7 @@ pub const SELF_TOOLS: &[(&str, SelfClass)] = &[
     ("skill_delete", SelfClass::Delete),
     ("connection_list", SelfClass::Read),
     ("connection_reload", SelfClass::Read),
+    ("connection_find", SelfClass::Read),
     ("connection_add", SelfClass::Soft),
     ("connection_modify", SelfClass::Soft),
     ("connection_disable", SelfClass::Soft),
@@ -295,6 +296,12 @@ pub fn mcp_tools() -> Vec<Value> {
         tool("connection_reload", "Reconnect one named MCP server, or every enabled server when name is omitted, and report live status.", obj(json!({
             "name": { "type": "string", "description": "Optional MCP server name to reconnect. Omit to reload all enabled servers." }
         }), &[])),
+        tool("connection_find", "Search the bundled MCP catalog and the official MCP registry for a connector, read its README when possible, and draft a connection_add config (and an optional Marketplace catalog JSON). Never writes mcp.json or credentials; the user still approves connection_add.", obj(json!({
+            "query": { "type": "string", "description": "App or MCP server to find (at least 3 characters for registry search)." },
+            "category": { "type": "string", "description": "Optional bundled-catalog category filter (for example Developer or Google)." },
+            "fetch_readme": { "type": "boolean", "description": "Fetch a short README excerpt for the top new registry hit. Default true." },
+            "include_web": { "type": "boolean", "description": "If catalog and registry miss, also run web_search. Default false." },
+        }), &["query"])),
         tool("connection_add", "Add a connection (MCP server) to the app's own MCP config. Use catalog_id (e.g. notion) to open the same setup card in chat. Logged with Undo. A new https host the user asked for is allowed and logged (a block list refuses known-bad hosts). OAuth opens the user's default browser and also shows the link on a card as a fallback. After the add the app reloads it, lists its tools and makes one read-only probe, repairing a failure once before it reports. needs_token / catalog keys take the user's typed secret.", obj(named(conn_body.clone()), &["name", "reason"])),
         tool("connection_modify", "Change a connection; fields left out stay. Logged with Undo. needs_token takes the user's click and their typed token.", obj(named(conn_body), &["name", "reason"])),
         tool("connection_disable", "Turn a connection off. Logged with Undo.", obj(named(json!({})), &["name", "reason"])),

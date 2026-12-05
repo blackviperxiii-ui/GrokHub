@@ -427,12 +427,17 @@ fn offer(gate: &Gate, cfg: Settings) -> Offer {
     let selfs: Vec<SelfRow> = if gate.readonly_session {
         self_rows()
             .into_iter()
-            .filter(|r| matches!(r.name.as_str(), "connection_list" | "connection_reload"))
+            .filter(|r| {
+                matches!(
+                    r.name.as_str(),
+                    "connection_list" | "connection_reload" | "connection_find"
+                )
+            })
             .collect()
     } else {
         self_rows()
     };
-    // Self-manage reads (`*_list`, `connection_reload`) stay eager; its writes stay deferred.
+    // Self-manage reads (`*_list`, `connection_reload`, `connection_find`) stay eager; its writes stay deferred.
     stable.extend(selfs.iter().filter(|r| r.read).map(|r| r.schema.clone()));
     let gk = gate_key(gate, chat_only);
     let frozen = (!session.is_empty()).then(|| {
@@ -1102,8 +1107,9 @@ mod tests {
     /// adds eager read-only `connection_reload` (+322 bytes -> chat/agent
     /// 13_272) and keeps `connection_list` + `connection_reload` on `plan/ask`.
     /// Order 0.117691 adds eager read-only `board_cards` (604-byte schema ->
-    /// chat/agent 13_941). To raise a budget, rerun this test and name the
-    /// delta in the PR.
+    /// chat/agent 13_941). Slice 2.4 adds eager `connection_find` (+768 bytes
+    /// -> chat/agent 14_709, plan/ask 9_968, background 10_114). To raise a
+    /// budget, rerun this test and name the delta in the PR.
     #[test]
     fn eager_schema_payload_stays_within_budget_per_profile() {
         use super::super::set::ToolSet;
@@ -1113,20 +1119,20 @@ mod tests {
                 "chat",
                 profile(PermMode::Auto, false, true),
                 full.clone(),
-                13_941,
+                14_709,
             ),
             (
                 "agent",
                 profile(PermMode::Always, false, true),
                 full.clone(),
-                13_941,
+                14_709,
             ),
-            ("plan/ask", profile(PermMode::Auto, true, true), full, 9_200),
+            ("plan/ask", profile(PermMode::Auto, true, true), full, 9_968),
             (
                 "background",
                 profile(PermMode::Auto, false, false),
                 ToolSet::background(),
-                9_300,
+                10_114,
             ),
         ];
         for (label, gate, set, budget) in cases {
@@ -1328,6 +1334,7 @@ mod tests {
                 "skill_list",
                 "connection_list",
                 "connection_reload",
+                "connection_find",
                 "automation_list",
                 "know_me_tags",
                 TOOL_SEARCH,
@@ -1410,6 +1417,7 @@ mod tests {
         let ro = chat(true, false);
         assert_eq!(decide(&ro, "scheduler_list", false, None), Decision::Run);
         assert_eq!(decide(&ro, "connection_list", false, None), Decision::Run);
+        assert_eq!(decide(&ro, "connection_find", false, None), Decision::Run);
         for name in [
             "scheduler_create",
             "image_generate",
@@ -1516,6 +1524,7 @@ mod tests {
         assert!(stable_names.contains(&LOAD_TOOL_SCHEMA));
         assert!(stable_names.contains(&"connection_list"));
         assert!(stable_names.contains(&"connection_reload"));
+        assert!(stable_names.contains(&"connection_find"));
         assert!(
             !stable_names.contains(&"notion__search"),
             "MCP tools stay deferred until loaded"
@@ -1669,6 +1678,10 @@ mod tests {
             assert!(
                 offered_names.contains(&"connection_reload"),
                 "{label} missing connection_reload"
+            );
+            assert!(
+                offered_names.contains(&"connection_find"),
+                "{label} missing connection_find"
             );
             let search = run_tool_search(&json!({"query": "notion"}));
             assert!(

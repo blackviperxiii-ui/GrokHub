@@ -1,0 +1,1 @@
+- Chat can search the MCP registry and draft a `connection_add` config with `connection_find` (no auto-credentials; Marketplace rows still ship as catalog PRs).

@@ -9910,6 +9910,7 @@ fn every_native_tools_card_line_is_the_argument_it_acts_on() {
         ),
         ("connection_list", "{}", ALL),
         ("connection_reload", "{}", ALL),
+        ("connection_find", r#"{"query":"notion"}"#, ALL),
         (
             "connection_add",
             r#"{"name":"notes","command":"notes-mcp","reason":"keep notes"}"#,
