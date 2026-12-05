@@ -17,10 +17,6 @@
 
 .toast {
   pointer-events: auto;
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 12px;
   min-width: 0;
   padding: 12px 12px 12px 16px;
   background: var(--panel);
@@ -32,6 +28,14 @@
   font-family: inherit;
   font-size: var(--font-body);
   animation: toast-in var(--t-fast) var(--ease-out) backwards;
+}
+
+.toast-body {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
 }
 
 .toast.success {

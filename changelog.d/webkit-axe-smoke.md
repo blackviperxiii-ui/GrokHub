@@ -1,0 +1,1 @@
+- UI: local WebKit smoke, axe checks on main screens, first-run/error-card screenshot baselines, and unit tests for ErrorBoundary, RailContext, and SendHoldBar. Toast list items keep listitem so axe passes.
