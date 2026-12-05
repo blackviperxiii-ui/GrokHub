@@ -1,11 +1,10 @@
 # Chat tool scope and repair tools: design note
 
 Normal Chat (and every surface built on it: voice, the desktop companion,
-remote, routines) should be able to do the user's PC work end to end. Today it
-refuses most of it: file tools are Code-only, and the Chat shell turns back
-anything that looks like coding (python, node, npx, docker, editors, any path
-inside a repository). This note records three decisions and the slices that
-carry them out.
+remote, routines) does the user's PC work end to end. File tools run on every
+surface, and the Chat shell turns back only a command that would change a git
+repository. This note records three decisions and the slices that carry them
+out.
 
 ## How other agents scope tools
 
@@ -60,25 +59,23 @@ on the repository and its review flow rather than on the user's files:
 `merge_work`, `merge_subagent_work`, `board_cards`, `repo_map` and `lsp`.
 `ptc` and `run_tool_script` also stay Code-only for now: they run model-written
 programs against the tool table, and Chat gets the same reach from the shell
-under the gate. Drop the "use the Code tab" refusal text; a refused Code-only
-tool says what Chat can do instead.
+under the gate. The "use the Code tab" refusal text is gone; a refused
+Code-only tool says what Chat can do instead.
 
-Touch points (heavy, many files):
+Shipped touch points:
 
-- `crates/nyx-agent/src/tools/set.rs`: split `CODE_ONLY_TOOLS` down to the
-  list above; reword `chat_code_tool_refusal`.
+- `crates/nyx-agent/src/tools/set.rs`: `CODE_ONLY_TOOLS` is the list above;
+  `chat_code_tool_refusal` names the Chat file tools and the shell.
 - `crates/nyx-agent/src/tools/mod.rs` dispatch and `dispatch_readonly`, and
   `run/tool_exec.rs` (the read-nudge exclusion keyed on the refusal prefix).
 - `crates/nyx-agent/src/tools/registry.rs` (which schemas a chat-only session
   sees), `routine_run.rs`, `subagent.rs` (its own Chat helper refusal),
   `code_guard.rs`.
 - `src-tauri/src/agent.rs` (the chat-only session wiring and its isolation
-  test, which must be rewritten, not deleted).
-- `crates/nyx-core/src/cabin_rules.rs`: the Chat prompt line that sends
-  repository and file work to the Code tab. Coordinate with any prompt rewrite
-  in flight; change only that line.
-- Tests that assert Chat refuses `write` or `read_file` are rewritten to
-  assert the write lands under AutoBackup and Undo restores it.
+  test, rewritten so Chat edits files and still refuses git writes).
+- `crates/nyx-core/src/cabin_rules.rs`: Chat reads and edits files with the
+  file tools; changing a git repository stays a Code session's job.
+- Tests assert a Chat write lands under AutoBackup and Undo restores it.
 
 ## 3.4 Repair tools (design; slices below)
 
