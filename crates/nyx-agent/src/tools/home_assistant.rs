@@ -378,8 +378,13 @@ fn host() -> Option<Arc<dyn HomeAssistantOps>> {
     }
 }
 
-/// Tools are offered only where the app hosts them with consent.
+/// Tools are offered when Home Assistant is hosted, or when a Matter host is set.
 pub fn available() -> bool {
+    host().is_some() || super::home_matter::available()
+}
+
+/// True when a Home Assistant host is registered (Matter-only does not count).
+pub fn ha_available() -> bool {
     host().is_some()
 }
 
@@ -391,7 +396,15 @@ const UNATTENDED: &str =
     "Nobody is at the app to approve physical access, so this step did not run.";
 
 fn need_host() -> Result<Arc<dyn HomeAssistantOps>, ToolOutput> {
-    host().ok_or_else(|| ToolOutput::err(OFF_MSG))
+    host().ok_or_else(|| {
+        if super::home_matter::available() {
+            ToolOutput::err(
+                "That tool needs a Home Assistant device (ha:…). Matter devices use matter:<fabric>:<node>:<endpoint>.",
+            )
+        } else {
+            ToolOutput::err(OFF_MSG)
+        }
+    })
 }
 
 /// Hard class for a home tool call, or `None` when free.
@@ -403,7 +416,12 @@ pub(crate) fn exposure_class(name: &str, arguments: &str) -> Option<HardClass> {
         LOCK | ARM | CLOSE_COVER | SET_POWER | SET_LEVEL | SET_COLOR | SET_TEMPERATURE => None,
         OPEN_COVER => {
             let device = device_entity(&args).unwrap_or_default();
-            let kind = kind_of(&device).unwrap_or(DeviceKind::Cover(CoverKind::Unknown));
+            let kind = if device.starts_with("matter:") {
+                super::home_matter::kind_of_public(&device)
+                    .unwrap_or(DeviceKind::Cover(CoverKind::Unknown))
+            } else {
+                kind_of(&device).unwrap_or(DeviceKind::Cover(CoverKind::Unknown))
+            };
             exposes(kind, Action::OpenCover { position: cover_position(&args) })
                 .then_some(HardClass::PhysicalAccess)
         }
@@ -944,7 +962,7 @@ pub fn run_scene_schema() -> Value {
     })
 }
 
-fn ask_physical(message: &str, confirm: &str) -> Result<(), ToolOutput> {
+pub(crate) fn ask_physical(message: &str, confirm: &str) -> Result<(), ToolOutput> {
     if !mcp::attended() {
         return Err(ToolOutput::err(UNATTENDED));
     }
@@ -1061,6 +1079,18 @@ fn with_undo(entity: &str, reason: &str, apply: impl FnOnce() -> Result<String, 
 }
 
 pub fn run(name: &str, args: &Value) -> ToolOutput {
+    // Matter device ids always go through the Matter backend.
+    if let Some(raw) = opt_str(args, "device").or_else(|| opt_str(args, "entity_id")) {
+        if raw.starts_with("matter:") {
+            return super::home_matter::run(name, args, &raw);
+        }
+    }
+    if matches!(name, LIST_DEVICES | LIST_ENTITIES)
+        && !ha_available()
+        && super::home_matter::available()
+    {
+        return super::home_matter::run(LIST_DEVICES, args, "matter:");
+    }
     let host = match need_host() {
         Ok(h) => h,
         Err(e) => return e,

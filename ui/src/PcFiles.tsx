@@ -22,6 +22,7 @@ import {
   type ResumeRow,
   type TidyRow,
 } from "./pcFilesApi";
+import { AddDevice } from "./features/home-matter/AddDevice";
 import { Toggle } from "./Toggle";
 
 export const TIDY_NOTE =
@@ -177,6 +178,7 @@ export function PcFiles() {
           onNote={setNote}
         />
       )}
+      <AddDevice onNote={setNote} />
       {note && (
         <p className="note" role="status">
           {note}

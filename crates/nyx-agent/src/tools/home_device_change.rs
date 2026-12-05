@@ -20,8 +20,13 @@ pub struct DeviceTarget<'a> {
 }
 
 impl DeviceTarget<'_> {
+    /// Ledger / mirror file stem. Colons (Matter ids) become underscores.
+    pub fn safe_id(entity_id: &str) -> Result<String, String> {
+        entry_id(&entity_id.replace(':', "_"))
+    }
+
     pub fn mirror_path(config_dir: &Path, entity_id: &str) -> Result<PathBuf, String> {
-        let id = entry_id(entity_id)?;
+        let id = Self::safe_id(entity_id)?;
         Ok(config_dir.join(HOME_DEVICES_DIR).join(format!("{id}.json")))
     }
 }
@@ -32,7 +37,7 @@ impl ChangeTarget for DeviceTarget<'_> {
     }
 
     fn id(&self) -> Result<String, String> {
-        entry_id(self.entity_id)
+        Self::safe_id(self.entity_id)
     }
 
     fn file(&self) -> Result<PathBuf, String> {
@@ -105,9 +110,13 @@ pub fn snapshot_exposes(bytes: &[u8]) -> bool {
     if entity_id.is_empty() || state.is_empty() {
         return false;
     }
-    let kind = kind_of_public(entity_id).unwrap_or_else(|| {
-        nyx_core::home_devices::kind_from_entity(entity_id, None)
-    });
+    let kind = if entity_id.starts_with("matter:") {
+        super::home_matter::kind_of_public(entity_id).unwrap_or(DeviceKind::Other)
+    } else {
+        kind_of_public(entity_id).unwrap_or_else(|| {
+            nyx_core::home_devices::kind_from_entity(entity_id, None)
+        })
+    };
     match kind {
         DeviceKind::Lock => state == "unlocked" && exposes(kind, Action::Unlock),
         DeviceKind::Alarm => {
@@ -155,8 +164,13 @@ pub fn snapshot_from_state_text(entity_id: &str, text: &str) -> Result<Vec<u8>, 
 
 /// Write the host's current state into the mirror file (creates parents).
 pub fn sync_mirror(config_dir: &Path, entity_id: &str) -> Result<(), String> {
-    let host = home_assistant::host_arc().ok_or_else(|| home_assistant::OFF_MSG.to_string())?;
-    let text = host.get_state(entity_id)?;
+    let text = if entity_id.starts_with("matter:") {
+        sync_matter_state_text(entity_id)?
+    } else {
+        let host =
+            home_assistant::host_arc().ok_or_else(|| home_assistant::OFF_MSG.to_string())?;
+        host.get_state(entity_id)?
+    };
     let bytes = snapshot_from_state_text(entity_id, &text)?;
     let path = DeviceTarget::mirror_path(config_dir, entity_id)?;
     if let Some(dir) = path.parent() {
@@ -165,8 +179,22 @@ pub fn sync_mirror(config_dir: &Path, entity_id: &str) -> Result<(), String> {
     private_write(&path, &bytes)
 }
 
+fn sync_matter_state_text(device_id: &str) -> Result<String, String> {
+    let host = super::home_matter::host_arc()
+        .ok_or_else(|| super::home_matter::OFF_MSG.to_string())?;
+    let id = device_id.strip_prefix("matter:").unwrap_or(device_id);
+    let ep = nyx_core::home_devices::MatterEndpoint::parse(id)?;
+    let on = host
+        .read(&ep.node_id, ep.endpoint, "OnOff", "onOff")?
+        .as_bool()
+        .unwrap_or(false);
+    Ok(format!(
+        "entity_id: {device_id}\nstate: {}\nattributes:\n{{}}",
+        if on { "on" } else { "off" }
+    ))
+}
+
 fn restore_snapshot(bytes: &[u8]) -> Result<(), String> {
-    let host = home_assistant::host_arc().ok_or_else(|| home_assistant::OFF_MSG.to_string())?;
     let v: Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
     let entity_id = v
         .get("entity_id")
@@ -178,6 +206,10 @@ fn restore_snapshot(bytes: &[u8]) -> Result<(), String> {
         .unwrap_or("")
         .trim();
     let attrs = v.get("attributes").cloned().unwrap_or(json!({}));
+    if entity_id.starts_with("matter:") {
+        return restore_matter(entity_id, state);
+    }
+    let host = home_assistant::host_arc().ok_or_else(|| home_assistant::OFF_MSG.to_string())?;
     let domain = entity_id
         .split_once('.')
         .map(|(d, _)| d)
@@ -256,6 +288,17 @@ fn restore_snapshot(bytes: &[u8]) -> Result<(), String> {
             ));
         }
     }
+    Ok(())
+}
+
+fn restore_matter(device_id: &str, state: &str) -> Result<(), String> {
+    let host = super::home_matter::host_arc()
+        .ok_or_else(|| super::home_matter::OFF_MSG.to_string())?;
+    let id = device_id.strip_prefix("matter:").unwrap_or(device_id);
+    let ep = nyx_core::home_devices::MatterEndpoint::parse(id)?;
+    let on = !state.eq_ignore_ascii_case("off");
+    let command = if on { "On" } else { "Off" };
+    host.invoke(&ep.node_id, ep.endpoint, "OnOff", command, &json!({}))?;
     Ok(())
 }
 

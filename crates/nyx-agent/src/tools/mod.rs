@@ -13,6 +13,7 @@ mod grep;
 pub(crate) mod hangout;
 pub(crate) mod home_assistant;
 pub(crate) mod home_device_change;
+pub(crate) mod home_matter;
 mod html_md;
 mod list_dir;
 pub(crate) mod local_ai;

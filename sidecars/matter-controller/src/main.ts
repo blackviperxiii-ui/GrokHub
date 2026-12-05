@@ -256,6 +256,13 @@ async function handleCommission(params: Record<string, Json> | undefined) {
       throw Object.assign(new Error("PASE failed"), { code: "pase_failed" });
     }
     const msg = e instanceof Error ? e.message : String(e);
+    if (
+      /table full|fabric table|max fabrics|no space for fabric|addnoc.*full|full.*addnoc/i.test(
+        msg,
+      )
+    ) {
+      throw Object.assign(new Error(msg), { code: "fabric_slots_full" });
+    }
     if (/passcode|pase|discriminator|not found|timeout|discovery/i.test(msg)) {
       throw Object.assign(new Error(msg), { code: "pase_failed" });
     }

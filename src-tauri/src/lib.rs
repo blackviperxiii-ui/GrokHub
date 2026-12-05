@@ -139,6 +139,7 @@ mod composer_ghost;
 mod focus_help;
 pub mod github;
 pub mod home_assistant;
+pub mod home_matter;
 pub mod hook_command;
 pub mod learn_skill;
 pub mod onboard;
@@ -6806,6 +6807,8 @@ pub fn run() {
             }
             // Home Assistant tools when the user has consented and configured them.
             home_assistant::register(app.state::<ShellState>().config_dir.clone());
+            // Matter tools: no required setup; sidecar downloads on first use.
+            home_matter::register(app.state::<ShellState>().config_dir.clone());
             #[cfg(desktop)]
             start_scheduler(app);
             #[cfg(desktop)]
@@ -7547,6 +7550,9 @@ pub fn run() {
             commands::pc::set_home_assistant,
             commands::pc::set_home_assistant_token,
             commands::pc::test_home_assistant,
+            commands::pc::get_home_matter,
+            commands::pc::commission_home_matter,
+            commands::pc::check_matter_pairing_code,
             commands::pc::set_pc_files_switch,
             commands::pc::set_pc_folders,
             commands::pc::set_pc_models_folder,
