@@ -1109,6 +1109,8 @@ impl Run<'_, '_> {
             return GateOutcome::Allow;
         }
         let desk = tools::desk_flags(&call.name, &self.k.gate, Some(self.k.desktop));
+        let _wide =
+            crate::perm::WideReach::enter(crate::code_guard::is_chat_only(&self.ep.chat_id));
         let base = gate::decide_with(
             &self.k.gate,
             &call.name,

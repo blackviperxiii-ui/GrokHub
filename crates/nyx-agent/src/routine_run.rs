@@ -549,11 +549,11 @@ impl Runner<'_> {
 
     /// The gate's answer for one call; a soft step runs on `approve`.
     fn cleared(&self, step: &str, tool: &str, arguments: &str) -> Result<(), String> {
-        if self.session.is_some_and(crate::code_guard::is_chat_only)
-            && tools::set::is_code_only_tool(tool)
-        {
+        let chat_only = self.session.is_some_and(crate::code_guard::is_chat_only);
+        if chat_only && tools::set::is_code_only_tool(tool) {
             return Err(tools::set::chat_code_tool_refusal(tool));
         }
+        let _wide = crate::perm::WideReach::enter(chat_only);
         let class = gate::class_of(
             &self.gate,
             tool,
@@ -667,6 +667,9 @@ impl Runner<'_> {
     /// `{{step.field}}`.
     fn preview(&self, kind: &StepKind, values: &Values) -> String {
         // A dry run calls no `approve`: a soft step reads as what it needs.
+        let _wide = crate::perm::WideReach::enter(
+            self.session.is_some_and(crate::code_guard::is_chat_only),
+        );
         let gated = |tool: &str, arguments: &str| match gate::class_of(
             &self.gate,
             tool,

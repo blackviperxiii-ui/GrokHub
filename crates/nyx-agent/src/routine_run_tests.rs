@@ -78,23 +78,39 @@ fn a_read_only_routine_runs_unattended_with_no_model_call() {
 }
 
 #[test]
-fn a_routine_run_from_normal_chat_cannot_use_coding_tools() {
+fn a_routine_run_from_normal_chat_reads_files_but_cannot_use_repo_tools() {
     let dir = temp("chat-scope");
     let r = disk_usage(&dir);
     let stop = || false;
     let session = format!("chat-routine-scope-{}", std::process::id());
     crate::code_guard::set_chat_only(&session, true);
     let report = run_in_session(&spec(&r, &dir, &stop), Some(&session));
+    assert_eq!(report.ended, Ended::Finished);
+    assert_eq!(report.result.as_deref(), Some("The disk is 93% full."));
+
+    // The same file by its full path, as a routine on the user's own PC names it.
+    let full = dir.canonicalize().unwrap().join("usage.txt");
+    let mut by_path = spec(&r, &dir, &stop);
+    by_path
+        .inputs
+        .insert("file".into(), json!(full.to_string_lossy()));
+    let report = run_in_session(&by_path, Some(&session));
+    assert_eq!(report.ended, Ended::Finished);
+
+    let map = routine(json!({
+        "version": 1, "name": "map",
+        "steps": [{ "id": "map", "tool": "repo_map", "args": {} }],
+        "result": "{{map.stdout}}"
+    }));
+    let report = run_in_session(&spec(&map, &dir, &stop), Some(&session));
     assert_eq!(
         report.ended,
         Ended::Stopped {
-            at: "read".into(),
-            why: crate::tools::chat_code_tool_refusal("read_file")
+            at: "map".into(),
+            why: crate::tools::chat_code_tool_refusal("repo_map")
         }
     );
     crate::code_guard::set_chat_only(&session, false);
-    let report = run_in_session(&spec(&r, &dir, &stop), Some(&session));
-    assert_eq!(report.ended, Ended::Finished);
 }
 
 #[test]

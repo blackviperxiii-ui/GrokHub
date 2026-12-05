@@ -91,7 +91,7 @@ pub(crate) fn after_hook(session: &str, workspace: &Path, name: &str, arguments:
     let Some(raw) = super::tool_path_arg(name, &args) else {
         return;
     };
-    let Ok(path) = super::confine(workspace, &raw) else {
+    let Ok(path) = super::reach(workspace, Some(session), &raw) else {
         return;
     };
     if let Ok(bytes) = std::fs::read(&path) {

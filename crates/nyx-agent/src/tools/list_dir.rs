@@ -2,7 +2,7 @@ use std::path::Path;
 
 use serde_json::{json, Value};
 
-use super::{confine, str_field, ToolOutput};
+use super::{reach, str_field, ToolOutput};
 
 const MAX_ENTRIES: usize = 1_000;
 
@@ -21,9 +21,9 @@ pub fn schema() -> Value {
     })
 }
 
-pub fn run(workspace: &Path, args: &Value) -> ToolOutput {
+pub fn run(workspace: &Path, session: Option<&str>, args: &Value) -> ToolOutput {
     let raw = str_field(args, "path");
-    let path = match confine(workspace, if raw.is_empty() { "." } else { &raw }) {
+    let path = match reach(workspace, session, if raw.is_empty() { "." } else { &raw }) {
         Ok(p) => p,
         Err(e) => return ToolOutput::err(e),
     };
@@ -71,7 +71,7 @@ mod tests {
         for i in 0..(MAX_ENTRIES + 25) {
             std::fs::write(dir.join(format!("f-{i:04}.txt")), "").unwrap();
         }
-        let out = run(&dir, &json!({}));
+        let out = run(&dir, None, &json!({}));
         assert!(!out.failed, "{}", out.text);
         assert!(
             out.text

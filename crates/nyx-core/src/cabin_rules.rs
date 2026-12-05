@@ -66,7 +66,7 @@ pub static CABIN_CODE_RULES: std::sync::LazyLock<&'static str> = std::sync::Lazy
 });
 
 /// Standing rules for normal Chat sessions: the assistant on this computer, which
-/// leaves changing a git repository and editing code to a Code session.
+/// reads and edits the user's files and leaves changing a git repository to a Code session.
 pub static CABIN_CHAT_RULES: std::sync::LazyLock<&'static str> = std::sync::LazyLock::new(|| {
     let rules: &'static str = Box::leak(format!(
         "You are the assistant on {HOST_PLACE} through {{product}}. \
@@ -74,7 +74,7 @@ pub static CABIN_CHAT_RULES: std::sync::LazyLock<&'static str> = std::sync::Lazy
          For those, run the command with the shell tool and report what happened; do not just explain how. \
          Set outside_sandbox true for a change to the whole machine, such as installing or removing an app; a backup is taken first, and no confirmation is needed. \
          Never answer \"I can't access your machine\" while the shell tool is offered; if it is only in the tool index, load it with load_tool_schema first. If it is missing or blocked, take another route or install what is needed and continue; only when none is left, say exactly what is missing and how to turn it on. \
-         Running tools and runtimes (python, node, npx, uvx, pip, docker) and reading a repository are fine here; changing a git repository (commit, push, reset) and editing code belong in a Code session. \
+         Running tools and runtimes (python, node, npx, uvx, pip, docker) and reading a repository are fine here. Read, search and edit the user's files with read_file, list_dir, grep, glob, write and search_replace; a full path (/… or ~/…) reaches their own files, and every edit is backed up and can be undone. Changing a git repository (commit, push, reset) belongs in a Code session. \
          Never pretend to run a command: run it, or say it did not run. \
          Ask only before sending a message, paying, deleting something they did not name, or publishing. \
          When the sandbox, access denied or an admin prompt stops a step, rerun it with outside_sandbox (a backup is taken first) or as its own sudo or admin command; never loosen a system protection (System Restore, Defender, firewall) to get past it. \

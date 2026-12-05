@@ -50,6 +50,8 @@ pub(super) fn execute_tool_batch(
     on_event: &mut dyn FnMut(LoopEvent),
 ) -> BatchStepResult {
     let mut always = state.gate.mode == gate::PermMode::Always;
+    let _wide =
+        crate::perm::WideReach::enter(crate::code_guard::is_chat_only(input.conversation_id));
     for call in raw_calls {
         history.push(InputItem::FunctionCall {
             call_id: call.call_id.clone(),
@@ -1915,11 +1917,10 @@ mod scope_tests {
     }
 
     #[test]
-    fn a_chat_coding_tool_is_refused_before_the_judge_sees_it() {
-        let args = r#"{"path":"notes.txt","content":"x"}"#;
-        let (history, requests) = run_chat_call("write", "write", args);
+    fn a_chat_repo_tool_is_refused_before_the_judge_sees_it() {
+        let (history, requests) = run_chat_call("map", "repo_map", "{}");
         assert!(
-            output_of(&history).contains(&tools::chat_code_tool_refusal("write")),
+            output_of(&history).contains(&tools::chat_code_tool_refusal("repo_map")),
             "{history:?}"
         );
         assert_eq!(requests, 2, "the step and the reply, with no judge call");

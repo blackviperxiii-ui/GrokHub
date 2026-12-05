@@ -1935,7 +1935,53 @@ mod tests {
     }
 
     #[test]
-    fn chat_only_session_excludes_and_refuses_all_coding_tools_while_code_keeps_them() {
+    fn chat_write_to_a_full_path_is_backed_up_and_undo_restores_it() {
+        let dir = crate::harness::test_dir("registry-chat-undo");
+        let _cfg = crate::perm::ConfigGuard::set(dir.join("cfg"));
+        crate::file_checkpoint::clear_active_for_tests();
+        let session = "conv-chat-undo-test";
+        crate::code_guard::set_chat_only(session, true);
+        let workspace = dir.join("GrokHub-Work");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let home = dir.join("home").join("user");
+        std::fs::create_dir_all(&home).unwrap();
+        let home = home.canonicalize().unwrap();
+        let todo = home.join("todo.txt");
+        std::fs::write(&todo, "buy milk\n").unwrap();
+
+        let stop = || false;
+        let ctx = crate::tools::ToolCtx {
+            workspace: &workspace,
+            desktop: None,
+            stop: &stop,
+            tasks: None,
+            owner: None,
+            session: Some(session),
+        };
+        let step = crate::file_checkpoint::begin_step(session).unwrap();
+        let edited = crate::tools::dispatch_for_job(
+            &ctx,
+            "search_replace",
+            &serde_json::json!({ "file_path": todo, "old_string": "milk", "new_string": "eggs" })
+                .to_string(),
+            None,
+        );
+        assert!(!edited.failed, "{}", edited.text);
+        assert_eq!(std::fs::read_to_string(&todo).unwrap(), "buy eggs\n");
+
+        let restored = crate::file_checkpoint::restore_step(session, step).unwrap();
+        assert!(
+            restored.contains(&format!("Restored step {step}")),
+            "{restored}"
+        );
+        assert_eq!(std::fs::read_to_string(&todo).unwrap(), "buy milk\n");
+
+        crate::code_guard::set_chat_only(session, false);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chat_only_session_runs_file_tools_on_full_paths_and_refuses_repo_tools() {
         let dir = crate::harness::test_dir("registry-chat-isolation");
         let _cfg = crate::perm::ConfigGuard::set(&dir);
         let chat_session = "conv-chat-isolation-test";
@@ -1968,7 +2014,7 @@ mod tests {
             );
         }
 
-        // Direct dispatch refusal in chat_only session.
+        // Direct dispatch refusal in chat_only session for repo tools.
         let stop = || false;
         let ctx = crate::tools::ToolCtx {
             workspace: &dir,
@@ -1978,22 +2024,84 @@ mod tests {
             owner: None,
             session: Some(chat_session),
         };
-        for forbidden in ["read_file", "write", "search_replace", "grep"] {
+        for forbidden in ["repo_map", "lsp", "merge_work", "board_cards"] {
             let out = crate::tools::dispatch_for_job(&ctx, forbidden, "{}", None);
             assert!(out.failed, "dispatch must refuse {forbidden} in chat");
             assert_eq!(
                 out.text,
                 crate::tools::set::chat_code_tool_refusal(forbidden)
             );
-        }
-        // The host's own tool path (`tools::execute`) refuses them too.
-        for forbidden in ["read_file", "list_dir", "grep", "glob"] {
-            let out = crate::tools::execute(&dir, chat_session, forbidden, r#"{"path":"."}"#);
-            assert_eq!(
-                out.text,
-                crate::tools::set::chat_code_tool_refusal(forbidden)
+            assert!(!out.text.contains("Code tab"), "{}", out.text);
+            assert!(
+                out.text
+                    .contains("Chat can read, search and edit files itself"),
+                "{}",
+                out.text
             );
         }
+        // Chat offers the file tools and runs them on the user's own files
+        // by full path, outside the workspace.
+        for offered in [
+            "read_file",
+            "list_dir",
+            "grep",
+            "glob",
+            "write",
+            "search_replace",
+        ] {
+            assert!(
+                chat_names.contains(&offered),
+                "chat session should expose {offered}: {chat_names:?}"
+            );
+        }
+        let home = crate::harness::test_dir("registry-chat-home")
+            .canonicalize()
+            .unwrap();
+        let notes = home.join("notes.txt");
+        let wrote = crate::tools::dispatch_for_job(
+            &ctx,
+            "write",
+            &serde_json::json!({ "path": notes, "content": "chat wrote this\n" }).to_string(),
+            None,
+        );
+        assert!(!wrote.failed, "{}", wrote.text);
+        assert_eq!(
+            std::fs::read_to_string(&notes).unwrap(),
+            "chat wrote this\n"
+        );
+        let read = crate::tools::dispatch_for_job(
+            &ctx,
+            "read_file",
+            &serde_json::json!({ "target_file": notes }).to_string(),
+            None,
+        );
+        assert!(read.text.contains("chat wrote this"), "{}", read.text);
+        for (tool, pattern) in [("list_dir", ""), ("grep", "wrote"), ("glob", "*.txt")] {
+            let args = serde_json::json!({ "path": home, "pattern": pattern });
+            let out = crate::tools::execute(&dir, chat_session, tool, &args.to_string());
+            assert!(!out.failed, "{tool}: {}", out.text);
+            assert!(out.text.contains("notes.txt"), "{tool}: {}", out.text);
+        }
+        let up = crate::tools::dispatch_for_job(
+            &ctx,
+            "read_file",
+            &serde_json::json!({ "target_file": "../outside.txt" }).to_string(),
+            None,
+        );
+        assert!(up.failed, "{}", up.text);
+        // A Code session keeps its file tools inside the workspace.
+        let code_ctx = crate::tools::ToolCtx {
+            session: Some(code_session),
+            ..ctx
+        };
+        let code_read = crate::tools::dispatch_for_job(
+            &code_ctx,
+            "read_file",
+            &serde_json::json!({ "target_file": notes }).to_string(),
+            None,
+        );
+        assert!(code_read.failed, "{}", code_read.text);
+        let _ = std::fs::remove_dir_all(&home);
         let listed = crate::tools::execute(&dir, code_session, "list_dir", r#"{"path":"."}"#);
         assert!(!listed.failed, "{}", listed.text);
 
