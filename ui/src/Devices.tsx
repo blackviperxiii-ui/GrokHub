@@ -27,6 +27,7 @@ import {
   type PairedBrowser,
   type Share,
 } from "./api";
+import { startPoll } from "./features/poll/startPoll";
 import { PageShell } from "./LayoutPrimitives";
 import { PageHead, StatusLine, useNote } from "./ui";
 
@@ -101,12 +102,12 @@ export function JoinCard() {
     }
     read();
     scan();
-    const timer = window.setInterval(read, REFRESH_MS);
-    const scanTimer = window.setInterval(scan, REFRESH_MS);
+    const stopRead = startPoll(read, { intervalMs: REFRESH_MS });
+    const stopScan = startPoll(scan, { intervalMs: REFRESH_MS });
     return () => {
       live = false;
-      window.clearInterval(timer);
-      window.clearInterval(scanTimer);
+      stopRead();
+      stopScan();
     };
   }, [fail]);
 
@@ -331,10 +332,10 @@ export function CompanionsCard() {
       );
     }
     read();
-    const timer = window.setInterval(read, COMPANION_REFRESH_MS);
+    const stop = startPoll(read, { intervalMs: COMPANION_REFRESH_MS });
     return () => {
       live = false;
-      window.clearInterval(timer);
+      stop();
     };
   }, [fail]);
 
@@ -467,10 +468,10 @@ export function Devices({
       );
     }
     read();
-    const timer = window.setInterval(read, REFRESH_MS);
+    const stop = startPoll(read, { intervalMs: REFRESH_MS });
     return () => {
       live = false;
-      window.clearInterval(timer);
+      stop();
     };
   }, [fail]);
 
@@ -494,10 +495,10 @@ export function Devices({
       );
     }
     read();
-    const timer = window.setInterval(read, REFRESH_MS);
+    const stop = startPoll(read, { intervalMs: REFRESH_MS });
     return () => {
       live = false;
-      window.clearInterval(timer);
+      stop();
     };
   }, [fail]);
 

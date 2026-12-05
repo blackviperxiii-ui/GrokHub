@@ -15,6 +15,7 @@ import {
   type SkillRow,
 } from "./api";
 import { PRODUCT_NAME } from "./brand";
+import { startPoll } from "./features/poll/startPoll";
 import {
   finishFirstRunV2,
   FIRST_RUN_V2_EVENT,
@@ -123,7 +124,7 @@ export function FirstRunV2({
   // When Get to know you closes (skip/save), re-check so this wizard can open.
   useEffect(() => {
     if (!after || !auto || !onboardPending) return;
-    const timer = window.setInterval(() => {
+    return startPoll(() => {
       onboard({ act: "view" }).then(
         (reply) => {
           setOnboardPending(reply?.pending === true);
@@ -131,8 +132,7 @@ export function FirstRunV2({
         },
         () => setOnboardPending(false),
       );
-    }, 800);
-    return () => window.clearInterval(timer);
+    }, { intervalMs: 800 });
   }, [after, auto, onboardPending]);
 
   useEffect(() => {

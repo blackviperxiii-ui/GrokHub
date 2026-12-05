@@ -13,6 +13,7 @@ import {
   SHOT_GONE,
   type ScreenshotOfferChip,
 } from "./screenshotOfferApi";
+import { startPoll } from "./features/poll/startPoll";
 import { inShell } from "./transport";
 
 /** How often the folders are looked at while Chat is open (the cabin's tick). */
@@ -48,7 +49,6 @@ export function useScreenshotOffer({
     if (!watching) return;
     let gone = false;
     function look() {
-      if (document.hidden) return;
       getScreenshotOffer().then(
         (view) => {
           if (gone) return;
@@ -59,14 +59,12 @@ export function useScreenshotOffer({
       );
     }
     look();
-    const timer = window.setInterval(look, SHOT_POLL_MS);
+    const stop = startPoll(look, { intervalMs: SHOT_POLL_MS });
     window.addEventListener("focus", look);
-    document.addEventListener("visibilitychange", look);
     return () => {
       gone = true;
-      window.clearInterval(timer);
+      stop();
       window.removeEventListener("focus", look);
-      document.removeEventListener("visibilitychange", look);
     };
   }, [watching]);
 

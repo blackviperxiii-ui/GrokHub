@@ -1,5 +1,6 @@
 import { Activity, lazy, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { PageBoundary } from "./features/page-boundary/PageBoundary";
+import { startPoll } from "./features/poll/startPoll";
 import {
   CORE_ONLY,
   getCapabilities,
@@ -517,8 +518,7 @@ export function App() {
   useEffect(() => {
     const share = () => void shareSchedulerClock().catch(() => {});
     share();
-    const timer = window.setInterval(share, CLOCK_SHARE_MS);
-    return () => window.clearInterval(timer);
+    return startPoll(share, { intervalMs: CLOCK_SHARE_MS });
   }, []);
   // A companion's wake opens a new chat; what it heard is sent in the open one.
   useEffect(() => {

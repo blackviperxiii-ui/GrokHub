@@ -36,6 +36,7 @@ import { WorkflowDetail } from "./ProofDrawer";
 import { WorkflowRail, hasWorkflow } from "./WorkflowRail";
 import { WorkflowPicker, addCard, attachPick, type WorkflowPick } from "./WorkflowPicker";
 import { ago } from "./ago";
+import { startPoll } from "./features/poll/startPoll";
 import {
   BoardCardPreview,
   BoardDndProvider,
@@ -205,7 +206,7 @@ export function Workboard({
   useEffect(() => {
     if (stamp === undefined) return;
     let live = true;
-    const timer = window.setInterval(() => {
+    const stop = startPoll(() => {
       const gen = mutationGenRef.current;
       workboardStamp().then(
         (current) => {
@@ -221,10 +222,10 @@ export function Workboard({
         },
         () => {},
       );
-    }, STAMP_EVERY_MS);
+    }, { intervalMs: STAMP_EVERY_MS });
     return () => {
       live = false;
-      window.clearInterval(timer);
+      stop();
     };
   }, [stamp]);
 

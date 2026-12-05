@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { getWebAccess, setWebAccess, type WebAccess as Shape } from "./api";
 import { PRODUCT_NAME } from "./brand";
+import { usePoll } from "./features/poll/usePoll";
 
 export const PREVIEW_TIP =
   "A preview: it works over HTTPS with a certificate made on this computer, and has no sign-in beyond the pairing code.";
@@ -23,13 +24,12 @@ export function WebAccess() {
     getWebAccess().then(setWeb, (err) => setNote(String(err)));
   }, []);
 
-  useEffect(() => {
-    if (!web?.on) return;
-    const timer = window.setInterval(() => {
+  usePoll(
+    () => {
       getWebAccess().then(setWeb, () => {});
-    }, REFRESH_MS);
-    return () => window.clearInterval(timer);
-  }, [web?.on]);
+    },
+    { intervalMs: REFRESH_MS, enabled: Boolean(web?.on) },
+  );
 
   async function turn(on: boolean) {
     setNote(null);
