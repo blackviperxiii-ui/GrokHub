@@ -1,0 +1,376 @@
+//! Smart-home device registry types and the physical-access `exposes` table.
+//!
+//! Pure types only. Live Home Assistant or Matter control stays elsewhere.
+//! `exposes(kind, action)` is the single source of truth for which pairs are
+//! PhysicalAccess: unlocking a lock, opening a garage/gate/door/unknown cover,
+//! and disarming an alarm. Locking, closing, and arming are free (secure the
+//! home). Everything else is free.
+
+use std::fmt;
+use std::str::FromStr;
+
+/// Backend that owns the device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Backend {
+    /// Home Assistant entity.
+    Ha,
+    /// Matter fabric endpoint.
+    Matter,
+}
+
+impl Backend {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Backend::Ha => "ha",
+            Backend::Matter => "matter",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "ha" => Some(Backend::Ha),
+            "matter" => Some(Backend::Matter),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for Backend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Stable device id: `<backend>:<id>` (id may contain further colons).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct DeviceId {
+    pub backend: Backend,
+    pub id: String,
+}
+
+impl DeviceId {
+    pub fn new(backend: Backend, id: impl Into<String>) -> Self {
+        Self {
+            backend,
+            id: id.into(),
+        }
+    }
+
+    /// Parse `ha:light.kitchen` or `matter:<fabric>:<node>:1`.
+    /// A bare id with no backend prefix is an error.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let raw = raw.trim();
+        let Some((backend, id)) = raw.split_once(':') else {
+            return Err(format!(
+                "device id needs a backend prefix, like ha:light.kitchen (got {raw:?})"
+            ));
+        };
+        if backend.is_empty() || id.is_empty() {
+            return Err(format!(
+                "device id needs a non-empty backend and id (got {raw:?})"
+            ));
+        }
+        let backend = Backend::parse(backend).ok_or_else(|| {
+            format!("unknown device backend {backend:?}; expected ha or matter")
+        })?;
+        Ok(Self {
+            backend,
+            id: id.to_string(),
+        })
+    }
+}
+
+impl FromStr for DeviceId {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+impl fmt::Display for DeviceId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}", self.backend.as_str(), self.id)
+    }
+}
+
+/// Cover subtype. Unknown fails closed for open (PhysicalAccess).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CoverKind {
+    Garage,
+    Gate,
+    Door,
+    Blind,
+    Shade,
+    Curtain,
+    Awning,
+    Shutter,
+    Window,
+    Damper,
+    Unknown,
+}
+
+impl CoverKind {
+    /// Opening this cover kind is PhysicalAccess.
+    pub fn exposes_open(self) -> bool {
+        matches!(
+            self,
+            CoverKind::Garage | CoverKind::Gate | CoverKind::Door | CoverKind::Unknown
+        )
+    }
+}
+
+/// Device kind used by the registry and by `exposes`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DeviceKind {
+    Light,
+    Plug,
+    Switch,
+    Lock,
+    Alarm,
+    Cover(CoverKind),
+    Thermostat,
+    Scene,
+    Sensor,
+    Other,
+}
+
+/// Alarm arm mode (matches Home Assistant / tool args).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ArmMode {
+    Home,
+    Away,
+    Night,
+    Vacation,
+    CustomBypass,
+}
+
+/// Named home action. `exposes` keys off this, not raw HA service strings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Action {
+    SetPower { on: bool },
+    SetLevel { level: u8 },
+    SetColor,
+    SetTemperature,
+    Lock,
+    Unlock,
+    CloseCover,
+    OpenCover { position: Option<u8> },
+    Arm { mode: ArmMode },
+    Disarm,
+    RunScene,
+}
+
+/// One row in the device registry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Device {
+    pub id: DeviceId,
+    pub kind: DeviceKind,
+    pub name: String,
+    pub room: Option<String>,
+}
+
+/// True when `kind` + `action` is PhysicalAccess: unlock, open a garage/gate/
+/// door/unknown cover, or disarm. Lock, close, and arm are free. Everything
+/// else is free.
+pub fn exposes(kind: DeviceKind, action: Action) -> bool {
+    match (kind, action) {
+        (DeviceKind::Lock, Action::Unlock) => true,
+        (DeviceKind::Alarm, Action::Disarm) => true,
+        (DeviceKind::Cover(cover), Action::OpenCover { .. }) => cover.exposes_open(),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Literal `== true` / `== false` match Order 0.14 acceptance; clippy
+    // would rewrite them away.
+    #[test]
+    #[allow(clippy::bool_assert_comparison)]
+    fn acceptance_exposes_cover_garage_open() {
+        assert_eq!(
+            exposes(
+                DeviceKind::Cover(CoverKind::Garage),
+                Action::OpenCover { position: None }
+            ),
+            true
+        );
+    }
+
+    #[test]
+    #[allow(clippy::bool_assert_comparison)]
+    fn acceptance_exposes_cover_blind_open_position() {
+        assert_eq!(
+            exposes(
+                DeviceKind::Cover(CoverKind::Blind),
+                Action::OpenCover {
+                    position: Some(50)
+                }
+            ),
+            false
+        );
+    }
+
+    #[test]
+    #[allow(clippy::bool_assert_comparison)]
+    fn acceptance_exposes_cover_unknown_open() {
+        assert_eq!(
+            exposes(
+                DeviceKind::Cover(CoverKind::Unknown),
+                Action::OpenCover { position: None }
+            ),
+            true
+        );
+    }
+
+    #[test]
+    #[allow(clippy::bool_assert_comparison)]
+    fn acceptance_exposes_lock_lock_and_unlock() {
+        assert_eq!(exposes(DeviceKind::Lock, Action::Lock), false);
+        assert_eq!(exposes(DeviceKind::Lock, Action::Unlock), true);
+    }
+
+    #[test]
+    #[allow(clippy::bool_assert_comparison)]
+    fn acceptance_exposes_alarm_arm_and_disarm() {
+        assert_eq!(
+            exposes(DeviceKind::Alarm, Action::Arm { mode: ArmMode::Away }),
+            false
+        );
+        assert_eq!(exposes(DeviceKind::Alarm, Action::Disarm), true);
+    }
+
+    #[test]
+    fn acceptance_device_id_parse() {
+        let id = DeviceId::parse("ha:light.kitchen").unwrap();
+        assert_eq!(id.backend.as_str(), "ha");
+        assert_eq!(id.id, "light.kitchen");
+        assert!(DeviceId::parse("light.kitchen").is_err());
+    }
+
+    #[test]
+    fn device_id_matter_keeps_colons_in_id() {
+        let id = DeviceId::parse("matter:fab:node:1").unwrap();
+        assert_eq!(id.backend, Backend::Matter);
+        assert_eq!(id.id, "fab:node:1");
+        assert_eq!(id.to_string(), "matter:fab:node:1");
+    }
+
+    #[test]
+    fn exposes_table_pins_every_pair() {
+        // PhysicalAccess (true).
+        let hard = [
+            (DeviceKind::Lock, Action::Unlock),
+            (
+                DeviceKind::Cover(CoverKind::Garage),
+                Action::OpenCover { position: None },
+            ),
+            (
+                DeviceKind::Cover(CoverKind::Garage),
+                Action::OpenCover {
+                    position: Some(100),
+                },
+            ),
+            (
+                DeviceKind::Cover(CoverKind::Gate),
+                Action::OpenCover { position: None },
+            ),
+            (
+                DeviceKind::Cover(CoverKind::Door),
+                Action::OpenCover { position: None },
+            ),
+            (
+                DeviceKind::Cover(CoverKind::Unknown),
+                Action::OpenCover { position: None },
+            ),
+            (DeviceKind::Alarm, Action::Disarm),
+        ];
+        for (kind, action) in hard {
+            assert!(
+                exposes(kind, action),
+                "expected exposes({kind:?}, {action:?}) == true"
+            );
+        }
+
+        // Free: locking, closing, arming, soft covers, other kinds.
+        let free = [
+            (DeviceKind::Lock, Action::Lock),
+            (DeviceKind::Alarm, Action::Arm { mode: ArmMode::Home }),
+            (DeviceKind::Alarm, Action::Arm { mode: ArmMode::Away }),
+            (DeviceKind::Alarm, Action::Arm { mode: ArmMode::Night }),
+            (
+                DeviceKind::Alarm,
+                Action::Arm {
+                    mode: ArmMode::Vacation,
+                },
+            ),
+            (
+                DeviceKind::Alarm,
+                Action::Arm {
+                    mode: ArmMode::CustomBypass,
+                },
+            ),
+            (DeviceKind::Cover(CoverKind::Garage), Action::CloseCover),
+            (DeviceKind::Cover(CoverKind::Gate), Action::CloseCover),
+            (DeviceKind::Cover(CoverKind::Door), Action::CloseCover),
+            (DeviceKind::Cover(CoverKind::Unknown), Action::CloseCover),
+            (
+                DeviceKind::Cover(CoverKind::Blind),
+                Action::OpenCover { position: None },
+            ),
+            (
+                DeviceKind::Cover(CoverKind::Blind),
+                Action::OpenCover {
+                    position: Some(50),
+                },
+            ),
+            (DeviceKind::Cover(CoverKind::Blind), Action::CloseCover),
+            (
+                DeviceKind::Cover(CoverKind::Shade),
+                Action::OpenCover { position: None },
+            ),
+            (
+                DeviceKind::Cover(CoverKind::Curtain),
+                Action::OpenCover { position: None },
+            ),
+            (
+                DeviceKind::Cover(CoverKind::Awning),
+                Action::OpenCover { position: None },
+            ),
+            (
+                DeviceKind::Cover(CoverKind::Shutter),
+                Action::OpenCover { position: None },
+            ),
+            (
+                DeviceKind::Cover(CoverKind::Window),
+                Action::OpenCover { position: None },
+            ),
+            (
+                DeviceKind::Cover(CoverKind::Damper),
+                Action::OpenCover { position: None },
+            ),
+            (DeviceKind::Light, Action::SetPower { on: true }),
+            (DeviceKind::Light, Action::SetLevel { level: 40 }),
+            (DeviceKind::Light, Action::SetColor),
+            (DeviceKind::Plug, Action::SetPower { on: false }),
+            (DeviceKind::Switch, Action::SetPower { on: true }),
+            (DeviceKind::Thermostat, Action::SetTemperature),
+            (DeviceKind::Scene, Action::RunScene),
+            (DeviceKind::Sensor, Action::SetPower { on: true }),
+            (DeviceKind::Other, Action::Unlock),
+            (DeviceKind::Light, Action::Unlock),
+            (DeviceKind::Light, Action::Disarm),
+            (DeviceKind::Lock, Action::Disarm),
+            (DeviceKind::Alarm, Action::Unlock),
+        ];
+        for (kind, action) in free {
+            assert!(
+                !exposes(kind, action),
+                "expected exposes({kind:?}, {action:?}) == false"
+            );
+        }
+    }
+}

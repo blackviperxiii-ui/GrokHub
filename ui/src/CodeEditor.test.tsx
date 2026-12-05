@@ -3,6 +3,7 @@ import { Activity } from "react";
 import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { Language, LanguageSupport } from "@codemirror/language";
 import { EditorView } from "@codemirror/view";
 import type { CodeFileListing, CodeFileText } from "./api";
 
@@ -15,6 +16,16 @@ const api = vi.hoisted(() => ({
 vi.mock("./api", () => api);
 
 import CodeEditor, { EDITOR_DISCARD, EDITOR_EMPTY, languageFor, parentOf, usesCrlf } from "./CodeEditor";
+
+/** Observable language name from `languageFor`, or `""` for plain text. */
+async function languageName(path: string): Promise<string> {
+  const exts = await languageFor(path);
+  if (exts.length === 0) return "";
+  const first = exts[0];
+  if (first instanceof LanguageSupport) return first.language.name;
+  if (first instanceof Language) return first.name;
+  throw new Error(`languageFor(${JSON.stringify(path)}) returned no named language`);
+}
 
 const ROOT: CodeFileListing = {
   path: "",
@@ -633,12 +644,40 @@ describe("Code tab → Editor", () => {
   });
 
   it("picks syntax by extension and finds a parent folder", async () => {
-    expect(await languageFor("src/lib.rs")).toHaveLength(1);
-    expect(await languageFor("ui/App.tsx")).toHaveLength(1);
-    expect(await languageFor("README.md")).toHaveLength(1);
-    expect(await languageFor("notes.txt")).toHaveLength(0);
+    expect(await languageName("src/lib.rs")).toBe("rust");
+    expect(await languageName("ui/App.tsx")).toBe("typescript");
+    expect(await languageName("ui/app.js")).toBe("javascript");
+    expect(await languageName("README.md")).toBe("markdown");
+    expect(await languageName("package.json")).toBe("json");
+    expect(await languageName("notes.txt")).toBe("");
+    expect(await languageFor("notes.txt")).toEqual([]);
     expect(parentOf("src/a/b.rs")).toBe("src/a");
     expect(parentOf("src")).toBe("");
+  });
+
+  it("maps common extensions to lazy language packs", async () => {
+    expect(await languageName("app.py")).toBe("python");
+    expect(await languageName("main.go")).toBe("go");
+    expect(await languageName("index.html")).toBe("html");
+    expect(await languageName("page.htm")).toBe("html");
+    expect(await languageName("styles.css")).toBe("css");
+    expect(await languageName("config.yaml")).toBe("yaml");
+    expect(await languageName("config.yml")).toBe("yaml");
+    expect(await languageName("Cargo.toml")).toBe("toml");
+    expect(await languageName("query.sql")).toBe("sql");
+    expect(await languageName("run.sh")).toBe("shell");
+    expect(await languageName("run.bash")).toBe("shell");
+    expect(await languageName("run.zsh")).toBe("shell");
+    expect(await languageName("main.c")).toBe("cpp");
+    expect(await languageName("main.h")).toBe("cpp");
+    expect(await languageName("main.cpp")).toBe("cpp");
+    expect(await languageName("main.cc")).toBe("cpp");
+    expect(await languageName("main.cxx")).toBe("cpp");
+    expect(await languageName("main.hpp")).toBe("cpp");
+    expect(await languageName("App.java")).toBe("java");
+    expect(await languageName("index.php")).toBe("php");
+    expect(await languageName("mystery.unknown")).toBe("");
+    expect(await languageFor("mystery.unknown")).toEqual([]);
   });
 
   it("shows an empty folder note when listing has no entries", async () => {

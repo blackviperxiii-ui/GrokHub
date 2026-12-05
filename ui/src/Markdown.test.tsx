@@ -148,4 +148,28 @@ describe("Markdown", () => {
     expect(container.querySelector("script")).toBeNull();
     expect(container.querySelector("pre")!.textContent).toBe("<script>alert(1)</script>");
   });
+
+  it("repairs half-streamed markers only when streaming", () => {
+    const { container: raw } = render(<Markdown text={"**bold"} />);
+    expect(raw.querySelector("strong")).toBeNull();
+    expect(raw.textContent).toBe("**bold");
+
+    const { container: live } = render(<Markdown text={"**bold"} streaming />);
+    expect(live.querySelector("strong")).toHaveTextContent("bold");
+
+    const { container: done } = render(<Markdown text={"**bold**"} />);
+    expect(done.querySelector("strong")).toHaveTextContent("bold");
+  });
+
+  it("repairs half-streamed italic, link label, and inline code while streaming", () => {
+    const { container: italic } = render(<Markdown text={"_it"} streaming />);
+    expect(italic.querySelector("em")).toHaveTextContent("it");
+
+    const { container: link } = render(<Markdown text={"[text](htt"} streaming />);
+    expect(link.querySelector("a")).toBeNull();
+    expect(link.textContent).toBe("text");
+
+    const { container: code } = render(<Markdown text={"`code"} streaming />);
+    expect(code.querySelector("code.md-inline-code")).toHaveTextContent("code");
+  });
 });

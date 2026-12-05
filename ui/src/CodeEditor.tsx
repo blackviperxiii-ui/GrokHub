@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands";
-import { bracketMatching, HighlightStyle, indentOnInput, syntaxHighlighting } from "@codemirror/language";
+import { bracketMatching, HighlightStyle, indentOnInput, StreamLanguage, syntaxHighlighting } from "@codemirror/language";
 import { tags } from "@lezer/highlight";
 import { EditorState, type Extension } from "@codemirror/state";
 import { drawSelection, EditorView, highlightActiveLine, keymap, lineNumbers } from "@codemirror/view";
@@ -35,6 +35,25 @@ export async function languageFor(path: string): Promise<Extension[]> {
     const { javascript } = await import("@codemirror/lang-javascript");
     return [javascript({ typescript: ts, jsx: ext.endsWith("x") })];
   }
+  if (ext === "py") return [(await import("@codemirror/lang-python")).python()];
+  if (ext === "go") return [(await import("@codemirror/lang-go")).go()];
+  if (ext === "html" || ext === "htm") return [(await import("@codemirror/lang-html")).html()];
+  if (ext === "css") return [(await import("@codemirror/lang-css")).css()];
+  if (ext === "yaml" || ext === "yml") return [(await import("@codemirror/lang-yaml")).yaml()];
+  if (ext === "toml") {
+    const { toml } = await import("@codemirror/legacy-modes/mode/toml");
+    return [StreamLanguage.define(toml)];
+  }
+  if (ext === "sql") return [(await import("@codemirror/lang-sql")).sql()];
+  if (ext === "sh" || ext === "bash" || ext === "zsh") {
+    const { shell } = await import("@codemirror/legacy-modes/mode/shell");
+    return [StreamLanguage.define(shell)];
+  }
+  if (["c", "h", "cpp", "cc", "cxx", "hpp", "hxx", "hh"].includes(ext)) {
+    return [(await import("@codemirror/lang-cpp")).cpp()];
+  }
+  if (ext === "java") return [(await import("@codemirror/lang-java")).java()];
+  if (ext === "php") return [(await import("@codemirror/lang-php")).php()];
   return [];
 }
 
