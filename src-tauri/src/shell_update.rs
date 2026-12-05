@@ -28,8 +28,35 @@ pub const MANIFEST_NAME: &str = "latest.json";
 pub const CHECK_EVERY: Duration = Duration::from_secs(2 * 60 * 60);
 /// Emitted with an [`UpdateView`] when a background check finds an update.
 pub const UPDATE_EVENT: &str = "update://available";
+/// Emitted with an [`UpdatePhase`] as a download runs, finishes, or fails.
+pub const PROGRESS_EVENT: &str = "update://progress";
 /// The release list is a few hundred KB at most.
 const LIST_CAP: u64 = 4 * 1024 * 1024;
+
+/// Where a background shell update stands. Never tied to chat reply busy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum UpdatePhase {
+    Idle,
+    Downloading {
+        version: String,
+        /// Whole percent when the size is known; null while it isn't.
+        pct: Option<u8>,
+    },
+    Ready {
+        version: String,
+    },
+    Failed {
+        version: Option<String>,
+        note: String,
+    },
+}
+
+/// Whole percent of a download, or none while its size is unknown.
+pub fn download_pct(done: u64, total: Option<u64>) -> Option<u8> {
+    let total = total.filter(|n| *n > 0)?;
+    Some(((done.saturating_mul(100)) / total).min(100) as u8)
+}
 
 /// `3.5.0-beta.47` on Beta, `3.5.0` on Stable.
 pub fn running_version(base: &str, channel: Channel, beta_n: u64) -> String {
@@ -287,8 +314,31 @@ impl UpdateView {
 #[cfg(desktop)]
 pub mod plugin {
     use super::*;
-    use tauri::AppHandle;
+    use std::sync::Mutex;
+    use tauri::{AppHandle, Emitter};
     use tauri_plugin_updater::{Update, UpdaterExt};
+
+    /// Bytes verified for a version, waiting for the user's Restart tap.
+    struct Staged {
+        update: Update,
+        bytes: Vec<u8>,
+    }
+
+    static STAGED: Mutex<Option<Staged>> = Mutex::new(None);
+    static PHASE: Mutex<UpdatePhase> = Mutex::new(UpdatePhase::Idle);
+
+    /// What the chat strip and Updates page show right now.
+    pub fn phase() -> UpdatePhase {
+        PHASE.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn set_phase(app: &AppHandle, next: UpdatePhase) {
+        {
+            let mut slot = PHASE.lock().unwrap_or_else(|e| e.into_inner());
+            *slot = next.clone();
+        }
+        let _ = app.emit(PROGRESS_EVENT, &next);
+    }
 
     /// The update the channel's newest release offers this build, if any.
     pub async fn check(app: &AppHandle, config_dir: &Path) -> Result<Option<Update>, String> {
@@ -345,27 +395,96 @@ pub mod plugin {
         Ok(update)
     }
 
-    /// Download, verify (the plugin refuses a bad signature) and install the
-    /// offered update, then restart into it. On Windows the plugin starts the
-    /// installer and exits the process itself, after the app's quit steps
-    /// ([`crate::before_update_exit`]); a launch it can't make comes back as
-    /// an error.
-    pub async fn install(app: &AppHandle, config_dir: &Path) -> Result<(), String> {
+    /// Download and verify the offered update in the background. Does not
+    /// install or restart: the chat stays free, and [`apply`] waits for a
+    /// Restart tap. Progress goes out on [`PROGRESS_EVENT`].
+    pub async fn download(app: &AppHandle, config_dir: &Path) -> Result<(), String> {
+        if matches!(phase(), UpdatePhase::Downloading { .. }) {
+            return Err("an update is already downloading".into());
+        }
         let update = check(app, config_dir)
             .await?
-            .ok_or("no update to install")?;
+            .ok_or("no update to download")?;
+        let version = update.version.clone();
+        // Drop any earlier ready package so Retry always fetches fresh bytes.
+        *STAGED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        set_phase(
+            app,
+            UpdatePhase::Downloading {
+                version: version.clone(),
+                pct: None,
+            },
+        );
+
+        let progress_app = app.clone();
+        let progress_version = version.clone();
+        let mut done = 0u64;
+        let bytes = update
+            .download(
+                |chunk, total| {
+                    done = done.saturating_add(chunk as u64);
+                    set_phase(
+                        &progress_app,
+                        UpdatePhase::Downloading {
+                            version: progress_version.clone(),
+                            pct: download_pct(done, total),
+                        },
+                    );
+                },
+                || {},
+            )
+            .await;
+
+        match bytes {
+            Ok(bytes) => {
+                *STAGED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Staged { update, bytes });
+                set_phase(app, UpdatePhase::Ready { version });
+                Ok(())
+            }
+            Err(e) => {
+                let note = format!("Couldn't download the update: {e}");
+                set_phase(
+                    app,
+                    UpdatePhase::Failed {
+                        version: Some(version),
+                        note: note.clone(),
+                    },
+                );
+                Err(note)
+            }
+        }
+    }
+
+    /// Install the staged package and restart into it. On Windows the plugin
+    /// starts the installer and exits after [`crate::before_update_exit`].
+    /// Never called from download alone.
+    pub async fn apply(app: &AppHandle, config_dir: &Path) -> Result<(), String> {
+        let staged = STAGED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .ok_or_else(|| "no update ready to restart into".to_string())?;
+        let remote = staged.update.version.clone();
         // An AppImage keeps a copy of itself, so a new version that can't
         // stay up is rolled back (crate::update_rollback). Without the copy
         // the update still installs.
         let appimage = std::env::var_os("APPIMAGE").map(std::path::PathBuf::from);
         if let Some(target) = appimage.as_deref().filter(|p| p.is_file()) {
-            let _ =
-                crate::update_rollback::prepare(config_dir, target, &version(), &update.version);
+            let _ = crate::update_rollback::prepare(config_dir, target, &version(), &remote);
         }
-        if let Err(e) = update.download_and_install(|_, _| {}, || {}).await {
+        if let Err(e) = staged.update.install(staged.bytes) {
             crate::update_rollback::abandon(config_dir);
-            return Err(format!("update not installed: {e}"));
+            let note = format!("Couldn't install the update: {e}");
+            set_phase(
+                app,
+                UpdatePhase::Failed {
+                    version: Some(remote),
+                    note: note.clone(),
+                },
+            );
+            return Err(note);
         }
+        set_phase(app, UpdatePhase::Idle);
         app.restart()
     }
 }

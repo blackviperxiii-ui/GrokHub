@@ -1,0 +1,1 @@
+- App updates download in the background without blocking chat; Restart is a one-tap action when ready.

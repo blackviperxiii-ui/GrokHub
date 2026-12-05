@@ -76,8 +76,9 @@ export function UpdatesDrivers() {
     setBusy(group.kind);
     try {
       if (offer.offer === "updateThisApp") {
-        // Downloads, verifies and restarts into the new version.
+        // Downloads in the background; Restart is a separate tap in chat.
         await installShellUpdate();
+        ok("Downloading in the background. Chat stays free — Restart when it's ready.");
       } else {
         ok(await runUpdateOffer(offer.offer));
         if (RE_READ.has(offer.offer)) read();

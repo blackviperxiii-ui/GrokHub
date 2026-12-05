@@ -1214,6 +1214,8 @@ mod tests {
             "set_update_channel",
             "check_shell_update",
             "install_shell_update",
+            "get_shell_update_phase",
+            "restart_shell_update",
         ] {
             assert!(!web_command(name), "{name} must stay on the desktop");
         }
