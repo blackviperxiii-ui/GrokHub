@@ -51,7 +51,7 @@ Why git writes stay out: a commit or push from Chat lands outside the review
 flow a Code session has (worktrees, merge_work, the board), and a push leaves
 the machine, which AutoBackup can't undo.
 
-## 3.1 Chat gets the file tools (decision; next slice)
+## 3.1 Chat gets the file tools (shipped)
 
 Decision: every surface gets `read_file`, `list_dir`, `grep`, `glob`, `write`
 and `search_replace` on user and OS paths. Writes go through the same gate,
@@ -110,7 +110,11 @@ Design:
 ## Slices
 
 1. **3.2 git-only Chat shell.** Shipped with this note.
-2. **3.1 file tools on every surface.** One slice, many files (list above).
+2. **3.1 file tools on every surface.** Shipped. In a normal Chat session a
+   full path (`/…`, `~/…`) reaches the user's own files through
+   `tools::reach`, and the permission check lets it past the workspace bound
+   under `perm::WideReach`; relative paths and Code sessions stay inside the
+   workspace.
 3. **3.4a diagnose returns plans.** Add plan ids and plan output to
    `diagnose`; register the four tool names with schemas that refuse "not yet"
    until 3.4b lands. Small.

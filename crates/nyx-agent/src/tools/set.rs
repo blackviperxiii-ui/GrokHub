@@ -14,15 +14,11 @@ pub const TOOL_SET_OUTSIDE: &str = "tool_set_outside";
 /// Named refusal when a normal Chat session attempts a coding/repo/shell tool.
 pub const CHAT_CODE_TOOL_REFUSED: &str = "chat_code_tool_refused";
 
-/// Repo, filesystem, and coding tools reserved for Code sessions and
-/// explicit workspace jobs — never offered to or runnable from normal Chat.
+/// Repo and review-flow tools reserved for Code sessions and explicit
+/// workspace jobs, never offered to or runnable from normal Chat. The file
+/// tools (`read_file`, `list_dir`, `grep`, `glob`, `write`, `search_replace`)
+/// run on every surface under the same gate, backups and Undo.
 pub const CODE_ONLY_TOOLS: &[&str] = &[
-    "read_file",
-    "list_dir",
-    "grep",
-    "glob",
-    "write",
-    "search_replace",
     "merge_subagent_work",
     "merge_work",
     "repo_map",
@@ -42,7 +38,7 @@ pub const PC_TOOLS: &[&str] = &[
     "monitor",
 ];
 
-/// True when `name` is a coding/repo/file tool excluded from normal Chat.
+/// True when `name` is a repo or review-flow tool excluded from normal Chat.
 pub fn is_code_only_tool(name: &str) -> bool {
     CODE_ONLY_TOOLS.contains(&name.trim())
 }
@@ -50,7 +46,7 @@ pub fn is_code_only_tool(name: &str) -> bool {
 /// Refusal text when a normal Chat session attempts a code-only tool.
 pub fn chat_code_tool_refusal(name: &str) -> String {
     format!(
-        "{CHAT_CODE_TOOL_REFUSED}: `{name}` is a coding/workspace tool and is not available in normal Chat (use the Code tab)."
+        "{CHAT_CODE_TOOL_REFUSED}: `{name}` works on a code repository and its review flow, which is a Code session's job. Chat can read, search and edit files itself (read_file, list_dir, grep, glob, write, search_replace) and run commands with the shell."
     )
 }
 

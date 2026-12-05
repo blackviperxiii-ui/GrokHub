@@ -115,7 +115,7 @@ fn chat_helper_refusal(spec: &Spec) -> String {
         "an explore helper"
     };
     format!(
-        "{}: {what} is coding or repository work and is not available in normal Chat (use the Code tab). Start a general helper instead.",
+        "{}: {what} works on a code repository, which is a Code session's job. In Chat, read, search and edit files yourself, or start a general helper.",
         crate::tools::CHAT_CODE_TOOL_REFUSED
     )
 }
@@ -4834,7 +4834,7 @@ mod tests {
         for what in ["a worktree helper", "an explore helper"] {
             assert!(
                 outputs.contains(&format!(
-                    "{refused}: {what} is coding or repository work and is not available in normal Chat (use the Code tab). Start a general helper instead."
+                    "{refused}: {what} works on a code repository, which is a Code session's job. In Chat, read, search and edit files yourself, or start a general helper."
                 )),
                 "{outputs}"
             );

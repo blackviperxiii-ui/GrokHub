@@ -436,13 +436,13 @@ fn dispatch_readonly(ctx: &ToolCtx<'_>, name: &str, args: &Value) -> ToolOutput 
     match name {
         "read_file" => read_file::run(ctx.workspace, ctx.session, args),
         board_cards::NAME => board_cards::run(ctx.workspace, args),
-        "list_dir" => list_dir::run(ctx.workspace, args),
+        "list_dir" => list_dir::run(ctx.workspace, ctx.session, args),
         // A scratch chat's search skips every MEMORY.md.
         "grep" if ctx.session.is_some_and(crate::scratch::is_scratch) => {
-            grep::run_in(ctx.workspace, args, true)
+            grep::run_in(ctx.workspace, ctx.session, args, true)
         }
-        "grep" => grep::run(ctx.workspace, args),
-        "glob" => glob::run(ctx.workspace, args),
+        "grep" => grep::run(ctx.workspace, ctx.session, args),
+        "glob" => glob::run(ctx.workspace, ctx.session, args),
         lsp::NAME => lsp::run(ctx.workspace, ctx.session, args),
         repo_map::NAME => repo_map::run(ctx.workspace, args),
         "get_command_or_subagent_output" => control::output(ctx.tasks.as_ref(), args),
@@ -624,6 +624,39 @@ pub fn confine(root: &Path, raw: &str) -> Result<PathBuf, String> {
         return Err("path escapes the workspace".into());
     }
     Ok(acc)
+}
+
+/// Where a file tool's path lands. A normal Chat session reaches the user's
+/// own files: a full path (`/…`, `C:\…`, `~/…`) is taken as written, without
+/// `..`. Everything else, and every Code session, stays inside the workspace.
+pub fn reach(workspace: &Path, session: Option<&str>, raw: &str) -> Result<PathBuf, String> {
+    match session.filter(|s| crate::code_guard::is_chat_only(s)) {
+        Some(_) => match full_path(raw) {
+            Some(path) => {
+                if path.components().any(|c| matches!(c, Component::ParentDir)) {
+                    return Err("path escapes the workspace".into());
+                }
+                Ok(canonical_prefix(&path).unwrap_or(path))
+            }
+            None => confine(workspace, raw),
+        },
+        None => confine(workspace, raw),
+    }
+}
+
+/// `raw` as an absolute path, with a leading `~` read as the user's home.
+/// `None` for a relative path.
+pub fn full_path(raw: &str) -> Option<PathBuf> {
+    let raw = raw.trim();
+    let home = nyx_core::user_home;
+    let path = if raw == "~" {
+        home()?
+    } else if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
+        home()?.join(rest)
+    } else {
+        PathBuf::from(raw)
+    };
+    path.is_absolute().then_some(path)
 }
 
 /// `path` with its longest existing ancestor canonicalized and the rest as
