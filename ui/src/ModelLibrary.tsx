@@ -16,6 +16,7 @@ import {
   type LibraryView,
   type LocalBucket,
 } from "./api";
+import { useRovingTabs } from "./features/roving-tabs/useRovingTabs";
 import { DownloadProgress } from "./Progress";
 
 function bucketLabel(bucket: LocalBucket): string {
@@ -87,6 +88,12 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
   const [hfNote, setHfNote] = useState<string | null>(null);
   const [hfBusy, setHfBusy] = useState(false);
   const [showAll, setShowAll] = useState(false);
+  const { onKeyDown: onTabListKeyDown } = useRovingTabs({
+    onMove: (index) => {
+      const label = view?.tabs[index]?.label;
+      if (label) setTab(label);
+    },
+  });
 
   // Applied once the rows are in, so the right tab can be picked.
   if (view && focus && focus.n !== shown?.n) {
@@ -395,22 +402,7 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
         className="local-library-tabs"
         role="tablist"
         aria-label="Model kinds"
-        onKeyDown={(e) => {
-          const idx = view.tabs.findIndex((t) => t.label === open.label);
-          if (idx < 0 || view.tabs.length === 0) return;
-          let nextIdx = -1;
-          if (e.key === "ArrowRight") nextIdx = (idx + 1) % view.tabs.length;
-          else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + view.tabs.length) % view.tabs.length;
-          else if (e.key === "Home") nextIdx = 0;
-          else if (e.key === "End") nextIdx = view.tabs.length - 1;
-          if (nextIdx < 0) return;
-          e.preventDefault();
-          setTab(view.tabs[nextIdx].label);
-          const tabBtns = e.currentTarget.querySelectorAll<HTMLElement>('[role="tab"]');
-          const nextBtn = tabBtns[nextIdx];
-          nextBtn?.focus();
-          nextBtn?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
-        }}
+        onKeyDown={onTabListKeyDown}
       >
         {view.tabs.map((t) => (
           <button

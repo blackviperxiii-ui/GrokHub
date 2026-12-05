@@ -10,6 +10,7 @@ import {
   type PluginRow,
 } from "./api";
 import { Connectors } from "./Connectors";
+import { useRovingTabs } from "./features/roving-tabs/useRovingTabs";
 import { PageShell } from "./LayoutPrimitives";
 import { Skills } from "./Skills";
 import { StatusLine, useNote } from "./ui";
@@ -114,11 +115,19 @@ export function Marketplace({
   remote?: boolean;
 }) {
   const [tab, setTab] = useState<Tab>("plugins");
+  const { onKeyDown: onTabListKeyDown } = useRovingTabs({
+    onMove: (index) => setTab(TABS[index]?.id ?? tab),
+  });
   return (
     <PageShell className="labs marketplace" aria-label="Marketplace">
       <h2>Marketplace</h2>
       <p className="note">{MARKETPLACE_NOTE}</p>
-      <div className="code-side-tabs marketplace-tabs" role="tablist" aria-label="Marketplace kinds">
+      <div
+        className="code-side-tabs marketplace-tabs"
+        role="tablist"
+        aria-label="Marketplace kinds"
+        onKeyDown={onTabListKeyDown}
+      >
         {TABS.map((t) => (
           <button
             key={t.id}
@@ -129,15 +138,6 @@ export function Marketplace({
             aria-controls={`marketplace-panel-${t.id}`}
             tabIndex={tab === t.id ? 0 : -1}
             onClick={() => setTab(t.id)}
-            onKeyDown={(e) => {
-              if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
-              e.preventDefault();
-              const at = TABS.findIndex((x) => x.id === tab);
-              const step = e.key === "ArrowLeft" ? -1 : 1;
-              const to = TABS[(at + step + TABS.length) % TABS.length].id;
-              setTab(to);
-              document.getElementById(`marketplace-tab-${to}`)?.focus();
-            }}
           >
             {t.label}
           </button>

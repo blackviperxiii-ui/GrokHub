@@ -268,6 +268,23 @@ describe("Workboard", () => {
     expect(await screen.findByRole("button", { name: "Add card" })).toBeInTheDocument();
   });
 
+  it("moves Board kind with Arrow / Home / End", async () => {
+    api.getWorkboard.mockResolvedValue(board({}));
+    render(<Workboard onWork={() => {}} />);
+    const cards = await screen.findByRole("tab", { name: "Cards" });
+    const sessions = screen.getByRole("tab", { name: "Sessions" });
+    cards.focus();
+    await userEvent.keyboard("{ArrowRight}");
+    expect(sessions).toHaveAttribute("aria-selected", "true");
+    expect(sessions).toHaveFocus();
+    expect(screen.getByLabelText("Sessions board")).toBeInTheDocument();
+    await userEvent.keyboard("{Home}");
+    expect(cards).toHaveAttribute("aria-selected", "true");
+    expect(cards).toHaveFocus();
+    await userEvent.keyboard("{End}");
+    expect(sessions).toHaveAttribute("aria-selected", "true");
+  });
+
   it("says what to do on an empty board, and adds a card to Todo", async () => {
     api.getWorkboard.mockResolvedValue(board({}));
     api.workboardAdd.mockResolvedValue(board({ todo: [card()] }));

@@ -7,7 +7,6 @@ import {
   useEffectEvent,
   useRef,
   useState,
-  type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
 } from "react";
 import { Home, MoreHorizontal, Pin, Plus } from "lucide-react";
@@ -27,6 +26,7 @@ import {
 import { dialogOpen, isChatShortcut } from "./chatKeys";
 import { ClearChatDialog } from "./ClearChat";
 import { Tooltip } from "./features/floating/Tooltip";
+import { useRovingTabs } from "./features/roving-tabs/useRovingTabs";
 import { Menu, MenuItem } from "./Menu";
 import { useDismiss } from "./ui";
 
@@ -220,31 +220,7 @@ export function ChatTabs({
     refresh();
   }
 
-  function onTabListKeyDown(event: ReactKeyboardEvent<HTMLDivElement>) {
-    if (
-      event.key !== "ArrowLeft" &&
-      event.key !== "ArrowRight" &&
-      event.key !== "Home" &&
-      event.key !== "End"
-    ) {
-      return;
-    }
-    const list = Array.from(
-      event.currentTarget.querySelectorAll<HTMLElement>('[role="tab"]:not(:disabled)'),
-    );
-    if (list.length === 0) return;
-    const current = list.indexOf(document.activeElement as HTMLElement);
-    if (current < 0) return;
-    let next = current;
-    if (event.key === "ArrowRight") next = (current + 1) % list.length;
-    else if (event.key === "ArrowLeft") next = (current - 1 + list.length) % list.length;
-    else if (event.key === "Home") next = 0;
-    else if (event.key === "End") next = list.length - 1;
-    event.preventDefault();
-    const target = list[next];
-    target?.focus();
-    target?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
-  }
+  const { onKeyDown: onTabListKeyDown } = useRovingTabs();
 
   return (
     <div className="chat-tabs">
