@@ -1576,6 +1576,16 @@ span.profile-avatar {
   }
 }
 
+/* Screen-reader only: elicit / Needs-you polite announce (not the chat log). */
+.needs-you-live {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
 .chat {
   display: flex;
   flex-direction: column;
