@@ -782,6 +782,15 @@ select:focus-visible {
   overflow: hidden;
 }
 
+/* Chrome under [data-app-root]: inert while a shell window sits beside it. */
+.app-root {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  gap: 12px;
+}
+
 /* The 1px window frame: a fixed layer over everything but dialogs, so the
    phone's bottom bar never covers it. It takes no clicks. */
 .app::after {

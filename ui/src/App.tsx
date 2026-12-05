@@ -1043,169 +1043,171 @@ export function App() {
 
   return (
     <div className={barAway ? "app bar-away" : "app"}>
-      <a className="skip-link" href="#main">
-        Skip to content
-      </a>
-      <header className="topbar" {...(drags ? { "data-tauri-drag-region": "" } : {})}>
-        <div className="brand-mark" {...(drags ? { "data-tauri-drag-region": "deep" } : {})}>
-          <img src={LOGO_MARK_URL} alt="" width={22} height={22} />
-          <span>{PRODUCT_NAME}</span>
-        </div>
-        <div className="topbar-fill" {...(drags ? { "data-tauri-drag-region": "" } : {})} />
-        <StatusPills
-          remote={Boolean(caps.remote)}
-          refresh={`${view === "settings"}:${busy}`}
-          onSettings={(section) => run({ kind: "settings", section })}
-        />
-        {canHalt && haltShown(desktopOn, busy) && <HaltButton onHalt={halt} />}
-        <ActivityDock
-          items={Object.values(activity)}
-          onOpenChat={() => setView("chat")}
-          onOpenAutomations={() => setView("automations")}
-          cardFor={(chat) => cardChats[chat]}
-          onOpenCard={(id) => {
-            setOpenCard((now) => ({ id, n: (now?.n ?? 0) + 1 }));
-            setView("workboard");
-          }}
-        />
-        {canHalt && (
-          <RecordIndicator
-            onEvent={(event) =>
-              notify(
-                event.ok ? "success" : "error",
-                event.text,
-                event.chat ? { kind: "chat", label: "Open report", id: event.chat } : undefined,
-                event.kind === "audio" ? "Audio check" : "Screen recording",
-              )
-            }
-            onLive={setRecLive}
+      <div data-app-root className="app-root">
+        <a className="skip-link" href="#main">
+          Skip to content
+        </a>
+        <header className="topbar" {...(drags ? { "data-tauri-drag-region": "" } : {})}>
+          <div className="brand-mark" {...(drags ? { "data-tauri-drag-region": "deep" } : {})}>
+            <img src={LOGO_MARK_URL} alt="" width={22} height={22} />
+            <span>{PRODUCT_NAME}</span>
+          </div>
+          <div className="topbar-fill" {...(drags ? { "data-tauri-drag-region": "" } : {})} />
+          <StatusPills
+            remote={Boolean(caps.remote)}
+            refresh={`${view === "settings"}:${busy}`}
+            onSettings={(section) => run({ kind: "settings", section })}
           />
-        )}
-        <NoticeBell
-          notices={notices}
-          onOpen={() => setNotices(markRead)}
-          onClear={() => setNotices(clearNotices)}
-          onAction={noticeAction}
-        />
-        <button
-          type="button"
-          className="palette-open"
-          aria-label="Command"
-          title="Command palette (Ctrl+K)"
-          onClick={() => setPalette("all")}
-        >
-          <span>Command</span>
-          <kbd className="palette-key-hint" aria-hidden="true">
-            Ctrl+K
-          </kbd>
-        </button>
-        {drags && <WindowControls />}
-      </header>
-      <div className="app-body">
-        <Rail
-          caps={caps}
-          view={view}
-          pinned={railPrefs.pinned}
-          collapsed={railPrefs.collapsed}
-          onOpen={setView}
-          onChatMenu={setTabMenu}
-          onPin={setRailPin}
-          onToggleSection={toggleRailSection}
-          profile={profile}
-          // The web app's Settings has no Account page: the avatar only shows there.
-          onProfile={caps.remote ? undefined : () => run({ kind: "settings", section: "account" })}
-        />
-        <main id="main" className="views" tabIndex={-1}>
-          {haltNote && <HaltNote text={haltNote} onDismiss={() => setHaltNote(undefined)} />}
-          {caps.autoSetup && auto.reply?.firstRun && (
-            <FirstRun reply={auto.reply} act={auto.act} helperSize={helper.size} onGetStarted={helper.begin} />
-          )}
-          {caps.autoSetup && (
-            <OnboardStage after={auto.reply !== null && !auto.reply.firstRun} auto={false} onSaved={readProfile} />
-          )}
-          {caps.autoSetup && (
-            <FirstRunV2 after={auto.reply !== null && !auto.reply.firstRun} auto={false} onAsk={askNow} />
-          )}
-          {caps.autoSetup && caps.localAi && !auto.reply?.firstRun && (
-            <LocalSetupNote phase={helper.phase} onStop={helper.stop} onResume={helper.resume} onClose={helper.dismiss} />
-          )}
-          {caps.autoSetup && auto.note && !auto.reply?.firstRun && (
-            <AutoNote note={auto.note} act={auto.act} onClose={auto.closeNote} />
-          )}
-          {palette === "all" && (
-            <Palette
-              caps={caps}
-              sources={{
-                ...NO_SOURCES,
-                runners,
-                signedOut,
-                slash: COMPOSER_SLASH,
-                chips: paletteChips.chips,
-                onChip: paletteChips.picked,
-              }}
-              onPick={run}
-              onClose={() => setPalette(false)}
+          {canHalt && haltShown(desktopOn, busy) && <HaltButton onHalt={halt} />}
+          <ActivityDock
+            items={Object.values(activity)}
+            onOpenChat={() => setView("chat")}
+            onOpenAutomations={() => setView("automations")}
+            cardFor={(chat) => cardChats[chat]}
+            onOpenCard={(id) => {
+              setOpenCard((now) => ({ id, n: (now?.n ?? 0) + 1 }));
+              setView("workboard");
+            }}
+          />
+          {canHalt && (
+            <RecordIndicator
+              onEvent={(event) =>
+                notify(
+                  event.ok ? "success" : "error",
+                  event.text,
+                  event.chat ? { kind: "chat", label: "Open report", id: event.chat } : undefined,
+                  event.kind === "audio" ? "Audio check" : "Screen recording",
+                )
+              }
+              onLive={setRecLive}
             />
           )}
-          {tabMenu && <ChatTabMenu at={tabMenu} onClear={() => setAskClear(true)} onClose={() => setTabMenu(null)} />}
-          {sheet && (
-            <Shortcuts
-              keys={[
-                ...shellKeys(caps, runners),
-                ...(dockOn
-                  ? [
-                      { keys: "F6", action: "Next pane" },
-                      { keys: "Shift+F6", action: "Previous pane" },
-                    ]
-                  : []),
-              ]}
-              onClose={() => setSheet(false)}
-            />
-          )}
-          {/* Chat and Automations stay mounted so a reply or a Run now in flight
-              is not lost when another tab opens. */}
-          {skillInstall && (
-            <SkillInstallConfirm
-              preview={skillInstall}
-              onDone={(note) => {
-                setSkillInstall(null);
-                setView("skills");
-                setNotices((now) => pushNotice(now, "success", note, Date.now()));
-              }}
-              onCancel={() => setSkillInstall(null)}
-            />
-          )}
-          {askClear && (
-            <ClearChatDialog
-              onConfirm={() => {
-                setAskClear(false);
-                setView("chat");
-                setClear((now) => ({ n: (now?.n ?? 0) + 1 }));
-              }}
-              onClose={() => setAskClear(false)}
-            />
-          )}
-          {dockOn ? (
-            <>
-              {/* Pages the dock does not hold still take the whole area; the
-                  dock stays mounted underneath, so Chat never unmounts. */}
-              <div hidden={isDockable(view)}>
-                {NON_DOCKABLE_VIEWS.map((name) => pageNode(name, view === name))}
-              </div>
-              <div hidden={!isDockable(view)}>
-                <Dock
-                  layout={syncedDockLayout}
-                  onLayout={setDockLayout}
-                  onFocusPage={setView}
-                  renderPage={(page, active) => pageNode(page, true, active)}
-                />
-              </div>
-            </>
-          ) : (
-            VIEW_ORDER.map((name) => pageNode(name, view === name))
-          )}
-        </main>
+          <NoticeBell
+            notices={notices}
+            onOpen={() => setNotices(markRead)}
+            onClear={() => setNotices(clearNotices)}
+            onAction={noticeAction}
+          />
+          <button
+            type="button"
+            className="palette-open"
+            aria-label="Command"
+            title="Command palette (Ctrl+K)"
+            onClick={() => setPalette("all")}
+          >
+            <span>Command</span>
+            <kbd className="palette-key-hint" aria-hidden="true">
+              Ctrl+K
+            </kbd>
+          </button>
+          {drags && <WindowControls />}
+        </header>
+        <div className="app-body">
+          <Rail
+            caps={caps}
+            view={view}
+            pinned={railPrefs.pinned}
+            collapsed={railPrefs.collapsed}
+            onOpen={setView}
+            onChatMenu={setTabMenu}
+            onPin={setRailPin}
+            onToggleSection={toggleRailSection}
+            profile={profile}
+            // The web app's Settings has no Account page: the avatar only shows there.
+            onProfile={caps.remote ? undefined : () => run({ kind: "settings", section: "account" })}
+          />
+          <main id="main" className="views" tabIndex={-1}>
+            {haltNote && <HaltNote text={haltNote} onDismiss={() => setHaltNote(undefined)} />}
+            {caps.autoSetup && caps.localAi && !auto.reply?.firstRun && (
+              <LocalSetupNote phase={helper.phase} onStop={helper.stop} onResume={helper.resume} onClose={helper.dismiss} />
+            )}
+            {caps.autoSetup && auto.note && !auto.reply?.firstRun && (
+              <AutoNote note={auto.note} act={auto.act} onClose={auto.closeNote} />
+            )}
+            {tabMenu && <ChatTabMenu at={tabMenu} onClear={() => setAskClear(true)} onClose={() => setTabMenu(null)} />}
+            {/* Chat and Automations stay mounted so a reply or a Run now in flight
+                is not lost when another tab opens. */}
+            {dockOn ? (
+              <>
+                {/* Pages the dock does not hold still take the whole area; the
+                    dock stays mounted underneath, so Chat never unmounts. */}
+                <div hidden={isDockable(view)}>
+                  {NON_DOCKABLE_VIEWS.map((name) => pageNode(name, view === name))}
+                </div>
+                <div hidden={!isDockable(view)}>
+                  <Dock
+                    layout={syncedDockLayout}
+                    onLayout={setDockLayout}
+                    onFocusPage={setView}
+                    renderPage={(page, active) => pageNode(page, true, active)}
+                  />
+                </div>
+              </>
+            ) : (
+              VIEW_ORDER.map((name) => pageNode(name, view === name))
+            )}
+          </main>
+        </div>
       </div>
+      {caps.autoSetup && auto.reply?.firstRun && (
+        <FirstRun reply={auto.reply} act={auto.act} helperSize={helper.size} onGetStarted={helper.begin} />
+      )}
+      {caps.autoSetup && (
+        <OnboardStage after={auto.reply !== null && !auto.reply.firstRun} auto={false} onSaved={readProfile} />
+      )}
+      {caps.autoSetup && (
+        <FirstRunV2 after={auto.reply !== null && !auto.reply.firstRun} auto={false} onAsk={askNow} />
+      )}
+      {palette === "all" && (
+        <Palette
+          caps={caps}
+          sources={{
+            ...NO_SOURCES,
+            runners,
+            signedOut,
+            slash: COMPOSER_SLASH,
+            chips: paletteChips.chips,
+            onChip: paletteChips.picked,
+          }}
+          onPick={run}
+          onClose={() => setPalette(false)}
+        />
+      )}
+      {sheet && (
+        <Shortcuts
+          keys={[
+            ...shellKeys(caps, runners),
+            ...(dockOn
+              ? [
+                  { keys: "F6", action: "Next pane" },
+                  { keys: "Shift+F6", action: "Previous pane" },
+                ]
+              : []),
+          ]}
+          onClose={() => setSheet(false)}
+        />
+      )}
+      {skillInstall && (
+        <SkillInstallConfirm
+          preview={skillInstall}
+          onDone={(note) => {
+            setSkillInstall(null);
+            setView("skills");
+            setNotices((now) => pushNotice(now, "success", note, Date.now()));
+          }}
+          onCancel={() => setSkillInstall(null)}
+        />
+      )}
+      {askClear && (
+        <ClearChatDialog
+          onConfirm={() => {
+            setAskClear(false);
+            setView("chat");
+            setClear((now) => ({ n: (now?.n ?? 0) + 1 }));
+          }}
+          onClose={() => setAskClear(false)}
+        />
+      )}
       <ToastStack notices={notices} onAction={noticeAction} suppressed={modalOpen} />
     </div>
   );
