@@ -13,7 +13,14 @@ import {
   type PaletteExtras,
   type PaletteSources,
 } from "./Palette";
-import { answersTo, PALETTE_SYNONYMS, shellKeys, type ChatHit, type CommandRunners } from "./paletteCommands";
+import {
+  answersTo,
+  PALETTE_SYNONYMS,
+  rankPaletteRows,
+  shellKeys,
+  type ChatHit,
+  type CommandRunners,
+} from "./paletteCommands";
 
 vi.mock("./api", () => ({}));
 
@@ -199,6 +206,30 @@ describe("paletteRows", () => {
     expect(withExtras(DESKTOP, "hotk")).toEqual(["Shortcuts", "Ask Nyx Agent: hotk"]);
     // A synonym answers to its start, not to any part of it.
     expect(answersTo("Pulse", "eed")).toBe(false);
+  });
+
+  it("ranks an exact command name first", () => {
+    expect(withExtras(DESKTOP, "Halt")[0]).toBe("Halt");
+    expect(withExtras(DESKTOP, "halt")[0]).toBe("Halt");
+  });
+
+  it("ranks a synonym ahead of any fuzzy hit", () => {
+    expect(withExtras(DESKTOP, "feed")[0]).toBe("Pulse");
+    // A synonym hit suppresses the fuzzy tail, so weak MATCHES cannot outrank it.
+    expect(
+      rankPaletteRows(
+        [{ label: "Settings" }, { label: "Pulse" }, { label: "Shortcuts" }],
+        "Settngs",
+        (row) => row.label === "Pulse",
+      ).map((row) => row.label),
+    ).toEqual(["Pulse"]);
+  });
+
+  it("finds a typo via fuzzy fallback", () => {
+    const rows = labels(DESKTOP, "Settngs");
+    expect(rows[0]).toBe("Settings");
+    expect(rows).toContain("Settings");
+    expect(rows.at(-1)).toBe("Ask Nyx Agent: Settngs");
   });
 
   it("names a row the palette lists for every synonym", () => {

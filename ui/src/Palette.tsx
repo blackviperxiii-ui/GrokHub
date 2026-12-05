@@ -6,6 +6,7 @@ import {
   commandRows,
   NO_CHATS,
   NO_SLASH,
+  rankPaletteRows,
   SETTINGS_KEYS,
   slashRows,
   type ChatHit,
@@ -137,25 +138,17 @@ export function paletteRows(caps: Capabilities, query: string, extras: PaletteEx
     label: `Settings: ${SECTION_LABELS[section]}`,
     action: { kind: "settings", section },
   }));
-  const named = (rows: PaletteRow[]) => (q ? rows.filter((row) => answersTo(row.label, q)) : rows);
   const views = pageViews(caps);
   const suggested = q ? [] : (extras.chips ?? []).flatMap((chip) => chipRow(chip, views) ?? []);
-  const all = [
-    ...suggested,
-    ...named(pages),
-    ...named(commandRows(caps, extras)),
-    ...(slash ? slashRows(extras.slash) : []),
-    ...(slash ? [] : chatRows(extras.chats)),
-    ...(q
-      ? settings.filter(
-          (row) =>
-            answersTo(row.label, q) ||
-            (row.action.kind === "settings" && (SECTION_WORDS[row.action.section] ?? []).some((w) => w.startsWith(q))),
-        )
-      : settings),
-  ];
-  if (!q) return all;
-  return [...all, { label: `Ask ${PRODUCT_NAME}: ${query.trim()}`, action: { kind: "ask", text: query.trim() } }];
+  const commands = commandRows(caps, extras);
+  const slashOrChats = slash ? slashRows(extras.slash) : chatRows(extras.chats);
+  if (!q) return [...suggested, ...pages, ...commands, ...slashOrChats, ...settings];
+  const ranked = rankPaletteRows([...pages, ...commands, ...slashOrChats, ...settings], q, (row) =>
+    row.action.kind === "settings"
+      ? (SECTION_WORDS[row.action.section] ?? []).some((w) => w.startsWith(q))
+      : false,
+  );
+  return [...ranked, { label: `Ask ${PRODUCT_NAME}: ${query.trim()}`, action: { kind: "ask", text: query.trim() } }];
 }
 
 const NOTHING_FOUND = { chats: [], slash: [] };
