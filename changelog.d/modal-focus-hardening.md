@@ -1,0 +1,1 @@
+- Modal focus: inert app chrome while a window is open, nested windows bury the ones under them, Tab reaches summary / audio / contenteditable, and Lightbox Escape goes through the shared modal path.
