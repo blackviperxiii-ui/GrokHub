@@ -606,7 +606,7 @@ mod tests {
         let bad = BUILTIN[1].replacen("os = [\"macos\"]", "os = [\"bsd\"]", 1);
         assert_eq!(
             parse(&bad).unwrap_err(),
-            "step \"Check disk space (df -h)\": os `bsd` must be one of linux, windows, macos"
+            "step \"Check disk space\": os `bsd` must be one of linux, windows, macos"
         );
     }
 

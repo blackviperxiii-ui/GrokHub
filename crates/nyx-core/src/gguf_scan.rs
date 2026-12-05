@@ -7,7 +7,7 @@ use std::fs::{self, File};
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
 
-use crate::gguf;
+use crate::gguf::{self, GgufExpect};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Scan {
@@ -171,18 +171,29 @@ pub fn trailing_bytes(path: &Path) -> Result<u64, String> {
 /// Full safety scan of a GGUF file: structural bounds, zero trailing bytes,
 /// and clean chat templates.
 pub fn scan_file(path: &Path) -> Result<(), String> {
+    scan_file_for(path, GgufExpect::Llm)
+}
+
+/// [`scan_file`] for a file of the given kind. A weights file (image, voice)
+/// needs no `general.architecture` and may end with the alignment padding
+/// its writer adds after the last tensor; anything past that is blocked.
+pub fn scan_file_for(path: &Path, expect: GgufExpect) -> Result<(), String> {
     let f = File::open(path).map_err(|e| format!("Blocked: {}: {e}", path.display()))?;
     let file_len = f
         .metadata()
         .map_err(|e| format!("Blocked: {}: {e}", path.display()))?
         .len();
-    let info = gguf::parse_scan_info(&mut BufReader::new(f), file_len)
+    let info = gguf::parse_scan_info_for(&mut BufReader::new(f), file_len, expect)
         .map_err(|e| format!("Blocked: {e}"))?;
     if file_len < info.data_end {
         return Err("Blocked: GGUF file ends before the last tensor.".into());
     }
+    let padding = match expect {
+        GgufExpect::Llm => 0,
+        GgufExpect::Weights => info.data_end.next_multiple_of(info.alignment) - info.data_end,
+    };
     let trailing = file_len - info.data_end;
-    if trailing > 0 {
+    if trailing > padding {
         return Err(format!(
             "Blocked: {trailing} bytes sit after the last tensor."
         ));
@@ -279,6 +290,56 @@ mod tests {
         out.resize(aligned + 16, 0);
         out.extend_from_slice(trailing);
         out
+    }
+
+    /// No keys, two F32 tensors of 4 values each (offsets 0 and 32, so the
+    /// data ends 48 bytes in), then `pad` bytes.
+    fn weights_only_gguf(pad: usize) -> Vec<u8> {
+        let mut out = b"GGUF".to_vec();
+        out.extend(3u32.to_le_bytes());
+        out.extend(2u64.to_le_bytes());
+        out.extend(0u64.to_le_bytes());
+        for (name, offset) in [("vae.w0", 0u64), ("vae.w1", 32u64)] {
+            out.extend((name.len() as u64).to_le_bytes());
+            out.extend(name.as_bytes());
+            out.extend(1u32.to_le_bytes());
+            out.extend(4u64.to_le_bytes());
+            out.extend(0u32.to_le_bytes());
+            out.extend(offset.to_le_bytes());
+        }
+        let aligned = out.len().div_ceil(32) * 32;
+        out.resize(aligned + 48 + pad, 0);
+        out
+    }
+
+    #[test]
+    fn a_weights_gguf_passes_with_its_alignment_padding_and_nothing_more() {
+        let dir = tmp("weights");
+        let bare = dir.join("bare.gguf");
+        fs::write(&bare, weights_only_gguf(0)).unwrap();
+        assert_eq!(scan_file_for(&bare, GgufExpect::Weights), Ok(()));
+        assert_eq!(
+            scan_file(&bare),
+            Err("Blocked: GGUF header has no general.architecture".into())
+        );
+        // 48 is 16 short of the next 32-byte boundary: 16 bytes of padding pass.
+        let padded = dir.join("padded.gguf");
+        fs::write(&padded, weights_only_gguf(16)).unwrap();
+        assert_eq!(scan_file_for(&padded, GgufExpect::Weights), Ok(()));
+        let over = dir.join("over.gguf");
+        fs::write(&over, weights_only_gguf(17)).unwrap();
+        assert_eq!(
+            scan_file_for(&over, GgufExpect::Weights),
+            Err("Blocked: 17 bytes sit after the last tensor.".into())
+        );
+        // An LLM file keeps the zero-trailing-bytes rule.
+        let llm = dir.join("llm.gguf");
+        fs::write(&llm, build_one_tensor_gguf(None, &[0; 16])).unwrap();
+        assert_eq!(
+            scan_file_for(&llm, GgufExpect::Llm),
+            Err("Blocked: 16 bytes sit after the last tensor.".into())
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

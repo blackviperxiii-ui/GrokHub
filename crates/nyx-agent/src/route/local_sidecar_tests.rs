@@ -800,6 +800,10 @@ fn a_drafter_or_vision_projector_file_is_never_the_chat_model() {
         "Huihui-gemma-4-E2B-it-qat-q4_0-unquantized-abliterated-Q4_K.gguf"
     )));
     assert!(helper_gguf(&dir.join("mmproj-gemma-4-E4B-it-BF16.gguf")));
+    // A picture model and its text encoder aren't chat models either, so the
+    // Local AI page never lists or blocks them.
+    assert!(helper_gguf(&dir.join("z_image_turbo-Q4_K.gguf")));
+    assert!(helper_gguf(&dir.join("Qwen3-4B-Instruct-2507-Q4_K_M.gguf")));
 }
 
 #[test]

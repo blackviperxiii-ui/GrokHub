@@ -1579,16 +1579,22 @@ fn llama_server_name() -> &'static str {
     }
 }
 
-/// A GGUF that can't be the chat model: a catalog drafter or vision
-/// projector, or any `mmproj` file. Loading one as the model fails the start.
+/// A GGUF that can't be the chat model: any file of a catalog row that isn't
+/// a chat model (a drafter, vision projector, picture or voice model and its
+/// parts, such as a picture model's text encoder), or any `mmproj` file.
+/// Loading one as the model fails the start.
 pub fn helper_gguf(path: &Path) -> bool {
     use nyx_core::local_setup::{local_models, ModelKind};
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return false;
     };
+    let named = |file: &str| file.rsplit('/').next() == Some(name);
     name.to_ascii_lowercase().contains("mmproj")
         || local_models().iter().any(|m| {
-            matches!(m.kind, ModelKind::Drafter | ModelKind::VisionProjector) && m.owns_file(name)
+            !matches!(m.kind, ModelKind::Chat | ModelKind::Big)
+                && (named(m.file)
+                    || m.shards.iter().any(|s| named(s.file))
+                    || m.parts.iter().any(|p| named(p.file)))
         })
 }
 

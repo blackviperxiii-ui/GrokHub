@@ -23,6 +23,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::gguf::GgufExpect;
 use crate::local_setup::{FileCheck, LocalModel, ModelKind};
 
 pub const INSTALLED_FILE: &str = "installed.json";
@@ -515,6 +516,25 @@ struct Item {
     file: &'static str,
     check: FileCheck,
     bytes: Option<u64>,
+    expect: GgufExpect,
+}
+
+/// How a model's GGUF files are checked: what llama.cpp loads (chat, draft,
+/// vision projector, guard, embedding) must name its architecture; diffusion
+/// and voice weights may carry tensors only.
+fn gguf_expect(kind: ModelKind) -> GgufExpect {
+    match kind {
+        ModelKind::Image | ModelKind::SpeechToText | ModelKind::TextToSpeech => GgufExpect::Weights,
+        ModelKind::Chat
+        | ModelKind::Big
+        | ModelKind::Drafter
+        | ModelKind::VisionProjector
+        | ModelKind::ImageGuard
+        | ModelKind::Embed
+        | ModelKind::Rerank
+        | ModelKind::Ocr
+        | ModelKind::Guard => GgufExpect::Llm,
+    }
 }
 
 /// Download `m` into `dir`, resuming any `.part`, then check each file: the
@@ -538,6 +558,7 @@ pub fn download(
         );
     }
     let rev = m.revision_or_main();
+    let expect = gguf_expect(m.kind);
     let mut items: Vec<Item> = if m.shards.is_empty() {
         vec![Item {
             repo: m.repo,
@@ -546,6 +567,7 @@ pub fn download(
             file: m.file,
             check: FileCheck::Sha256(m.sha256),
             bytes: None,
+            expect,
         }]
     } else {
         // Download continuation shards (2..=N) before shard 1 so the entry
@@ -560,6 +582,7 @@ pub fn download(
                 file: s.file,
                 check: FileCheck::Sha256(s.sha256),
                 bytes: Some(s.bytes),
+                expect,
             })
             .collect()
     };
@@ -570,6 +593,7 @@ pub fn download(
         file: p.file,
         check: p.check,
         bytes: Some(p.bytes),
+        expect,
     }));
     // A listing that drifted from the pin means a file was swapped upstream:
     // stop before pulling gigabytes that would fail the check anyway. A small
@@ -769,7 +793,7 @@ fn fetch_file(
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
-        && let Err(why) = crate::gguf_scan::scan_file(&part)
+        && let Err(why) = crate::gguf_scan::scan_file_for(&part, it.expect)
     {
         let fname = fin.file_name().and_then(|n| n.to_str()).unwrap_or(it.file);
         let _ = crate::gguf_scan::quarantine_named(&part, quarantine_root, fname);
@@ -1670,6 +1694,90 @@ mod tests {
         assert!(dir.join("quarantine/test.gguf").exists());
         assert!(installed(&dir).is_none());
         let _ = fs::remove_dir_all(dir);
+    }
+
+    /// A picture model's GGUF as stable-diffusion.cpp writes it: no keys,
+    /// one F32 tensor of 4 values at the first 32-byte boundary.
+    fn weights_only_gguf() -> &'static [u8] {
+        let mut raw = b"GGUF".to_vec();
+        raw.extend(3u32.to_le_bytes());
+        raw.extend(1u64.to_le_bytes());
+        raw.extend(0u64.to_le_bytes());
+        let tname = "model.diffusion_model.w";
+        raw.extend((tname.len() as u64).to_le_bytes());
+        raw.extend(tname.as_bytes());
+        raw.extend(1u32.to_le_bytes());
+        raw.extend(4u64.to_le_bytes());
+        raw.extend(0u32.to_le_bytes());
+        raw.extend(0u64.to_le_bytes());
+        let data = raw.len().div_ceil(32) * 32;
+        raw.resize(data + 16, 0);
+        raw.leak()
+    }
+
+    struct OneFile(&'static [u8]);
+    impl Fetch for OneFile {
+        fn open(&self, _: &str, from: u64) -> Result<Opened, String> {
+            Ok((
+                Box::new(Cursor::new(&self.0[from as usize..])),
+                from,
+                Some(self.0.len() as u64),
+            ))
+        }
+        fn sha256(&self, _: &str, _: &str) -> Result<String, String> {
+            Ok(sha(self.0))
+        }
+    }
+
+    #[test]
+    fn a_picture_gguf_without_an_architecture_verifies_but_a_chat_one_is_blocked() {
+        let body = weights_only_gguf();
+        let models = tmp("weights-gguf");
+        let image = LocalModel {
+            id: "test-image",
+            file: "z-image-turbo/z.gguf",
+            remote_file: Some("z.gguf"),
+            sha256: sha(body).leak(),
+            kind: ModelKind::Image,
+            ..model()
+        };
+        let dir = kind_dir(&models, ModelKind::Image);
+        let out = download(&dir, &image, &OneFile(body), &Control::default(), &mut |_| {});
+        assert!(
+            matches!(out, Outcome::Done(ref r) if r.bytes == body.len() as u64),
+            "{out:?}"
+        );
+        assert_eq!(fs::read(dir.join("z-image-turbo/z.gguf")).unwrap(), body);
+        assert!(!models.join("quarantine").exists());
+
+        let chat = LocalModel {
+            sha256: sha(body).leak(),
+            ..model()
+        };
+        let chat_dir = tmp("weights-gguf-chat");
+        let out = download(&chat_dir, &chat, &OneFile(body), &Control::default(), &mut |_| {});
+        assert_eq!(
+            out,
+            Outcome::Failed {
+                step: Step::Verify,
+                why: "Blocked: GGUF header has no general.architecture".into(),
+            }
+        );
+        assert!(!chat_dir.join("test.gguf").exists());
+        assert!(chat_dir.join("quarantine/test.gguf").exists());
+        let _ = fs::remove_dir_all(models);
+        let _ = fs::remove_dir_all(chat_dir);
+    }
+
+    #[test]
+    fn only_picture_and_voice_weights_skip_the_architecture_check() {
+        use ModelKind::*;
+        for kind in [Image, SpeechToText, TextToSpeech] {
+            assert_eq!(gguf_expect(kind), GgufExpect::Weights, "{kind:?}");
+        }
+        for kind in [Chat, Big, Drafter, VisionProjector, ImageGuard, Embed, Rerank, Ocr, Guard] {
+            assert_eq!(gguf_expect(kind), GgufExpect::Llm, "{kind:?}");
+        }
     }
 
     fn valid_gguf_named(tag: [u8; 5]) -> &'static [u8] {
