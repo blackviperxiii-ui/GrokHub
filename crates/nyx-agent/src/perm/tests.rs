@@ -1459,6 +1459,10 @@ fn a_read_command_that_can_write_or_run_a_program_is_not_read_only() {
         "ls 2>&1",
         "ls >&2",
         "ls 2>&-",
+        "dir",
+        "Get-Process",
+        "Get-ChildItem C:\\Users",
+        "query user",
     ] {
         assert!(shell_is_readonly(read), "{read} is a read");
     }

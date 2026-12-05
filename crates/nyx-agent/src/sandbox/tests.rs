@@ -422,6 +422,92 @@ fn the_flag_is_classed_hard_so_the_gate_always_asks() {
 }
 
 #[test]
+fn winget_list_with_outside_sandbox_is_read_only_never_autobackup_or_restore() {
+    // Literal from the Windows uninstall-raycast bug: list was classed
+    // Irreversible OS and Auto-restored a backup after a failed read.
+    let list = json!({
+        "command": "winget list --id 9PFXXSHC64H3",
+        "outside_sandbox": true
+    })
+    .to_string();
+    assert_eq!(
+        crate::harness::hard_class("run_terminal_command", &list),
+        None,
+        "list must never be irreversible"
+    );
+    assert!(
+        matches!(
+            crate::harness::decide(crate::harness::Step::Tool {
+                name: "run_terminal_command",
+                arguments: &list,
+            }),
+            crate::harness::GateOutcome::Allow
+        ),
+        "list must not AutoBackup or restore"
+    );
+    for read in [
+        "winget show --id Git.Git",
+        "winget search firefox",
+        "ls",
+        "dir",
+        "Get-Process",
+        "Get-ChildItem",
+        "query user",
+    ] {
+        let args = json!({"command": read, "outside_sandbox": true}).to_string();
+        assert_eq!(
+            crate::harness::hard_class("run_terminal_command", &args),
+            None,
+            "read stays soft: {read}"
+        );
+        assert!(
+            matches!(
+                crate::harness::decide(crate::harness::Step::Tool {
+                    name: "run_terminal_command",
+                    arguments: &args,
+                }),
+                crate::harness::GateOutcome::Allow
+            ),
+            "read never AutoBackup: {read}"
+        );
+    }
+    // A real uninstall with outside_sandbox stays risky AutoBackup.
+    let uninstall = json!({
+        "command": "winget uninstall --id Raycast.Raycast --silent",
+        "outside_sandbox": true
+    })
+    .to_string();
+    assert_eq!(
+        crate::harness::hard_class("run_terminal_command", &uninstall),
+        Some(crate::harness::HardClass::IrreversibleOs)
+    );
+    assert!(
+        matches!(
+            crate::harness::decide(crate::harness::Step::Tool {
+                name: "run_terminal_command",
+                arguments: &uninstall,
+            }),
+            crate::harness::GateOutcome::AutoBackup {
+                class: crate::harness::HardClass::IrreversibleOs,
+                ..
+            }
+        ),
+        "uninstall stays AutoBackup"
+    );
+    // A list chained with an uninstall must not hide the write.
+    let mixed = json!({
+        "command": "winget list; winget uninstall --id Raycast.Raycast",
+        "outside_sandbox": true
+    })
+    .to_string();
+    assert_eq!(
+        crate::harness::hard_class("run_terminal_command", &mixed),
+        Some(crate::harness::HardClass::IrreversibleOs),
+        "mixed list+uninstall stays hard"
+    );
+}
+
+#[test]
 fn writable_roots_keep_the_workspace_and_never_expose_the_config_folder() {
     let base = scratch("roots");
     let ws = base.join("ws");

@@ -587,6 +587,44 @@ const PACMAN_READ_FLAGS: &[&str] = &["-ss", "-qs", "-si", "-qi", "-sl", "-ql", "
 /// Whether `command` is a package-manager read (list / show / search and
 /// peers). True even when wrapped (`powershell -Command "winget list"`).
 pub fn package_manager_read(command: &str) -> bool {
+    package_manager_verb_match(command, PACKAGE_MANAGER_READS, PACMAN_READ_FLAGS)
+}
+
+/// Install / uninstall / upgrade (and peers) for the same managers as
+/// [`package_manager_read`]. A mixed script that both lists and uninstalls
+/// matches here so the outside-sandbox hard step stays on.
+const PACKAGE_MANAGER_WRITES: &[(&str, &[&str])] = &[
+    ("winget", &["install", "uninstall", "upgrade", "remove"]),
+    ("brew", &["install", "uninstall", "reinstall", "upgrade", "remove"]),
+    ("apt", &["install", "remove", "purge", "upgrade", "dist-upgrade", "full-upgrade"]),
+    (
+        "apt-get",
+        &["install", "remove", "purge", "upgrade", "dist-upgrade"],
+    ),
+    ("dnf", &["install", "remove", "erase", "upgrade", "update"]),
+    ("yum", &["install", "remove", "erase", "upgrade", "update"]),
+    ("snap", &["install", "remove", "refresh"]),
+    ("flatpak", &["install", "uninstall", "remove", "update"]),
+    ("scoop", &["install", "uninstall", "update"]),
+    ("choco", &["install", "uninstall", "upgrade"]),
+];
+
+/// pacman flags that change packages (install / remove / upgrade). Exact
+/// tokens only — `-Ss` is a read and must not match `-S`.
+const PACMAN_WRITE_FLAGS: &[&str] = &[
+    "-s", "-sy", "-syy", "-syu", "-syyu", "-su", "-r", "-rn", "-rs", "-rd", "-u",
+];
+
+/// Whether `command` installs, uninstalls, or upgrades via a package manager.
+pub fn package_manager_write(command: &str) -> bool {
+    package_manager_verb_match(command, PACKAGE_MANAGER_WRITES, PACMAN_WRITE_FLAGS)
+}
+
+fn package_manager_verb_match(
+    command: &str,
+    table: &[(&str, &[&str])],
+    pacman_flags: &[&str],
+) -> bool {
     let words = package_manager_words(command);
     let mut i = 0;
     while i < words.len() {
@@ -595,14 +633,14 @@ pub fn package_manager_read(command: &str) -> bool {
             if words[i + 1..]
                 .iter()
                 .map(|w| package_manager_leaf(w))
-                .any(|f| PACMAN_READ_FLAGS.iter().any(|p| f == *p))
+                .any(|f| pacman_flags.iter().any(|p| f == *p))
             {
                 return true;
             }
             i += 1;
             continue;
         }
-        if let Some((_, verbs)) = PACKAGE_MANAGER_READS.iter().find(|(m, _)| *m == name) {
+        if let Some((_, verbs)) = table.iter().find(|(m, _)| *m == name) {
             if let Some(verb) = words[i + 1..]
                 .iter()
                 .map(|w| package_manager_leaf(w))

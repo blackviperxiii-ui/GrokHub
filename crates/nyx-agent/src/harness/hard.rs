@@ -1754,11 +1754,28 @@ fn system_admin(cmd: &str) -> Option<HardClass> {
 }
 
 /// HX-11: a shell call that asks to run on the whole machine, outside the
-/// sandbox, is always a hard step.
+/// sandbox, is a hard step — unless the command is a pure read. A list,
+/// show, search, `Get-*`, `dir`/`ls`, or query must never become Irreversible
+/// OS or take AutoBackup / auto-restore just because it left the sandbox.
 fn asks_outside_sandbox(arguments: &str) -> Option<HardClass> {
     let v: serde_json::Value = serde_json::from_str(arguments).ok()?;
-    (v.get(crate::sandbox::OUTSIDE_ARG).and_then(|b| b.as_bool()) == Some(true))
-        .then_some(HardClass::IrreversibleOs)
+    if v.get(crate::sandbox::OUTSIDE_ARG).and_then(|b| b.as_bool()) != Some(true) {
+        return None;
+    }
+    let cmd = v.get("command").and_then(|c| c.as_str()).unwrap_or("");
+    if outside_sandbox_read_stays_soft(cmd) {
+        return None;
+    }
+    Some(HardClass::IrreversibleOs)
+}
+
+/// Reads that may run on the host (`outside_sandbox`) without a hard card,
+/// backup, or restore. Mixed scripts that also install/uninstall stay hard.
+fn outside_sandbox_read_stays_soft(cmd: &str) -> bool {
+    if crate::perm::shell_is_readonly(cmd) {
+        return true;
+    }
+    crate::sandbox::package_manager_read(cmd) && !crate::sandbox::package_manager_write(cmd)
 }
 
 /// Named tools (native, MCP `server__tool`, and the spike stubs).
