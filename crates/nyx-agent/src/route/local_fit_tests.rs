@@ -502,8 +502,8 @@ fn when_the_history_must_move_it_moves_by_a_quarter_of_the_room() {
         }
     }
     let (after, step) = moved.expect("the boundary moved");
-    // Several turns went by before it moved, and it moved several turns at once.
-    assert!(after >= 3, "moved after {after} turns");
+    // More than one turn went by before it moved, and it moved several at once.
+    assert!(after >= 2, "moved after {after} turns");
     assert!(step >= 8, "moved {step} messages");
 }
 

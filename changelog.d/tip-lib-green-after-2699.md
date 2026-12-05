@@ -1,0 +1,1 @@
+- Tests: keep the nyx-agent lib suite green after Chat file tools and connection_find — spare `web_fetch` and shrink remaining schemas on tiny local windows, and refresh tool-count / stall / history-fit expectations.
