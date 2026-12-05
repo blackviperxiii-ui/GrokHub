@@ -94,6 +94,7 @@ import { SIDE_MARK, SideCards, withSide, type Side } from "./Side";
 import { DOCK_MIN_WIDTH, NyxDock, SIDE_MIN_WIDTH } from "./NyxDock";
 import { RailProvider } from "./features/rail/RailContext";
 import { NeedsYouCard, collectNeedsYou } from "./features/rail/NeedsYouCard";
+import { NeedsYouLiveRegion } from "./features/chat/NeedsYouLiveRegion";
 import { RailTodoPlan, TodoPlan, summarizeTodos } from "./features/todos/TodoPlan";
 import { TodoProgress } from "./Progress";
 import { useMinWidth } from "./useMinWidth";
@@ -3646,6 +3647,7 @@ export function Chat({
       onDragOver={attach.onDragOver}
       onDrop={attach.onDrop}
     >
+      <NeedsYouLiveRegion notices={needsYou} />
       {!remote && !embedded && (
         <>
           <ChatTabs
