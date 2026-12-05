@@ -1,11 +1,21 @@
 //! What the person sees in chat vs what the model keeps in history.
 //!
 //! Harness steering (`<cabin-note>`, `<background-notice>`) and discarded
-//! attempt stubs stay model-only. Assistant prose never shows raw MCP tool
-//! ids (`notion__notion-get-self`); those stay inside collapsed tool rows.
+//! attempt stubs stay model-only. Stall "Blocked after N… Tell the user…"
+//! instructions are rewritten to a plain friendly line. Assistant prose never
+//! shows raw MCP tool ids (`notion__notion-get-self`); those stay inside
+//! collapsed tool rows.
 
 /// Stub left in the model's history when a failed draft is withdrawn.
 pub const DISCARDED_ATTEMPT: &str = "(previous attempt discarded)";
+
+/// Plain line shown when a stall ladder ends; never the raw harness instruction.
+pub const FRIENDLY_BLOCKED: &str =
+    "I hit a wall on that step and couldn't finish. Try a different approach, or ask again with more detail.";
+
+/// Marker unique to the stall ladder's model-facing Blocked instruction.
+const BLOCKED_TELL_USER: &str =
+    "Tell the user exactly what is blocked and what is needed to continue";
 
 const CABIN_NOTE_OPEN: &str = "<cabin-note>";
 const NOTICE_OPEN: &str = "<background-notice>";
@@ -14,6 +24,39 @@ const NOTICE_OPEN: &str = "<background-notice>";
 pub fn is_harness_steering_text(text: &str) -> bool {
     let t = text.trim_start();
     t.starts_with(CABIN_NOTE_OPEN) || t.starts_with(NOTICE_OPEN)
+}
+
+/// True when `text` is (or contains) the stall ladder's model-only Blocked line.
+pub fn is_blocked_harness_instruction(text: &str) -> bool {
+    text.contains(BLOCKED_TELL_USER)
+}
+
+/// Replace a leaked Blocked harness instruction with [`FRIENDLY_BLOCKED`].
+pub fn scrub_blocked_harness_instruction(text: &str) -> String {
+    if !is_blocked_harness_instruction(text) {
+        return text.to_string();
+    }
+    let trimmed = text.trim();
+    if trimmed.starts_with("Blocked after") || trimmed.contains("Blocked after stall recovery") {
+        return FRIENDLY_BLOCKED.to_string();
+    }
+    // Embedded in longer prose: drop the harness sentence, keep the rest.
+    let mut out = String::new();
+    for line in text.lines() {
+        if line.contains(BLOCKED_TELL_USER) {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(line);
+    }
+    let out = out.trim().to_string();
+    if out.is_empty() {
+        FRIENDLY_BLOCKED.to_string()
+    } else {
+        out
+    }
 }
 
 /// True when `text` is only the discarded-attempt stub.
@@ -126,7 +169,8 @@ pub fn scrub_visible_assistant_text(text: &str) -> String {
     if is_discarded_attempt_text(&stripped) {
         return String::new();
     }
-    scrub_assistant_tool_ids(&stripped)
+    let scrubbed = scrub_blocked_harness_instruction(&stripped);
+    scrub_assistant_tool_ids(&scrubbed)
 }
 
 /// True when a transcript line must not be shown, exported, or History-listed.
@@ -206,5 +250,15 @@ mod tests {
             "<cabin-note>\nRedirect: the last several steps\n</cabin-note>"
         ));
         assert!(!hide_from_transcript("user", "please continue"));
+    }
+
+    #[test]
+    fn blocked_harness_instruction_becomes_friendly_line() {
+        let raw = "Blocked after 5 recovery attempts: tool web_search failed twice with `Web search found no source`. Tell the user exactly what is blocked and what is needed to continue.";
+        assert!(is_blocked_harness_instruction(raw));
+        assert_eq!(scrub_blocked_harness_instruction(raw), FRIENDLY_BLOCKED);
+        assert_eq!(scrub_visible_assistant_text(raw), FRIENDLY_BLOCKED);
+        assert!(!scrub_visible_assistant_text(raw).contains("Tell the user exactly"));
+        assert!(!scrub_visible_assistant_text(raw).contains("Blocked after 5"));
     }
 }
