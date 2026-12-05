@@ -4554,6 +4554,14 @@ export interface UpdateView {
 
 /** Emitted when the background check (every 2 hours) finds an update. */
 export const UPDATE_EVENT = "update://available";
+/** Emitted as a shell update downloads, finishes, or fails. */
+export const UPDATE_PROGRESS_EVENT = "update://progress";
+
+export type ShellUpdatePhase =
+  | { kind: "idle" }
+  | { kind: "downloading"; version: string; pct: number | null }
+  | { kind: "ready"; version: string }
+  | { kind: "failed"; version?: string | null; note: string };
 
 export function getUpdateStatus(): Promise<UpdateView> {
   return invoke<UpdateView>("get_update_status");
@@ -4567,15 +4575,30 @@ export function checkShellUpdate(): Promise<UpdateView> {
   return invoke<UpdateView>("check_shell_update");
 }
 
-/** Downloads, verifies and installs the update, then restarts into it. */
+/** Downloads and verifies the update in the background; does not restart. */
 export function installShellUpdate(): Promise<void> {
   return invoke<void>("install_shell_update");
+}
+
+export function getShellUpdatePhase(): Promise<ShellUpdatePhase> {
+  return invoke<ShellUpdatePhase>("get_shell_update_phase");
+}
+
+/** Installs the staged update and restarts into it. */
+export function restartShellUpdate(): Promise<void> {
+  return invoke<void>("restart_shell_update");
 }
 
 export function onUpdateAvailable(
   handler: (view: UpdateView) => void,
 ): Promise<UnlistenFn> {
   return subscribe<UpdateView>(UPDATE_EVENT, handler);
+}
+
+export function onShellUpdateProgress(
+  handler: (phase: ShellUpdatePhase) => void,
+): Promise<UnlistenFn> {
+  return subscribe<ShellUpdatePhase>(UPDATE_PROGRESS_EVENT, handler);
 }
 
 /** The Skills page (src-tauri/src/skills.rs), including read-only built-in vstack skills. */

@@ -143,6 +143,8 @@ import { dialogOpen, isChatShortcut } from "./chatKeys";
 import { splitSources } from "./replySources";
 import { SourceChips } from "./SourceChips";
 import { HelperStrip } from "./HelperStrip";
+import { ShellUpdateStrip } from "./features/shell-update/ShellUpdateStrip";
+import { useShellUpdate } from "./features/shell-update/useShellUpdate";
 import {
   collapseAll,
   COLLAPSE,
@@ -1723,6 +1725,7 @@ export function Chat({
     openNow.current = conversationId;
   }, [conversationId]);
   const busyHere = busy && runIn === conversationId;
+  const shellUpdate = useShellUpdate(!remote);
   const [error, setError] = useState<string | null>(null);
   const busyRef = useRef(false);
   const steeringRef = useRef(false);
@@ -3804,6 +3807,14 @@ export function Chat({
             </div>
           )}
         </div>
+      )}
+      {!remote && (
+        <ShellUpdateStrip
+          phase={shellUpdate.phase}
+          onRestart={shellUpdate.restart}
+          onRetry={shellUpdate.retry}
+          restarting={shellUpdate.restarting}
+        />
       )}
       {!remote && <HelperStrip conversationId={conversationId} />}
       {replyTo && (

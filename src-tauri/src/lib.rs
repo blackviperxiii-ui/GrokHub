@@ -6152,7 +6152,37 @@ async fn install_shell_update(app: AppHandle, state: State<'_, ShellState>) -> R
         if !shell_update::UpdateView::now(&dir).updatable {
             return Err("This install doesn't update itself.".into());
         }
-        shell_update::plugin::install(&app, &dir).await
+        // Download only: restart is a separate tap so chat stays free.
+        shell_update::plugin::download(&app, &dir).await
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = (app, dir);
+        Err("Updates aren't available on this device.".into())
+    }
+}
+
+#[tauri::command]
+fn get_shell_update_phase() -> shell_update::UpdatePhase {
+    #[cfg(desktop)]
+    {
+        shell_update::plugin::phase()
+    }
+    #[cfg(not(desktop))]
+    {
+        shell_update::UpdatePhase::Idle
+    }
+}
+
+#[tauri::command]
+async fn restart_shell_update(app: AppHandle, state: State<'_, ShellState>) -> Result<(), String> {
+    let dir = state.config_dir.clone();
+    #[cfg(desktop)]
+    {
+        if !shell_update::UpdateView::now(&dir).updatable {
+            return Err("This install doesn't update itself.".into());
+        }
+        shell_update::plugin::apply(&app, &dir).await
     }
     #[cfg(not(desktop))]
     {
@@ -7383,6 +7413,8 @@ pub fn run() {
             set_update_channel,
             check_shell_update,
             install_shell_update,
+            get_shell_update_phase,
+            restart_shell_update,
             #[cfg(desktop)]
             os_extras::get_autostart,
             #[cfg(desktop)]
