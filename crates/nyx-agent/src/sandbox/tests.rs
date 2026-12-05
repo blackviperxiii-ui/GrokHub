@@ -353,6 +353,63 @@ fn only_privileges_or_a_hard_card_run_on_the_whole_machine() {
 }
 
 #[test]
+fn package_manager_reads_run_on_the_host_on_the_first_try() {
+    let call = |cmd: &str| {
+        runs_outside(
+            "run_terminal_command",
+            &json!({"command": cmd}),
+        )
+    };
+    for cmd in [
+        "winget list raycast",
+        "winget show --id Git.Git",
+        "winget search firefox",
+        "powershell -NoProfile -Command \"winget list\"",
+        "brew list --cask",
+        "brew info git",
+        "brew search ripgrep",
+        "apt list --installed",
+        "apt-get search nginx",
+        "apt show curl",
+        "dnf list installed",
+        "yum search git",
+        "pacman -Ss firefox",
+        "pacman -Qi bash",
+        "snap list",
+        "snap find code",
+        "snap info firefox",
+        "flatpak list",
+        "flatpak search gimp",
+        "flatpak info org.gimp.GIMP",
+        "scoop list",
+        "scoop search git",
+        "choco list --local-only",
+        "choco search notepad",
+    ] {
+        assert!(call(cmd), "read should run outside: {cmd}");
+    }
+    // Writes stay sandboxed unless the model (or a hard card) says otherwise.
+    // Avoid package names that trip the ship rail (`… git`).
+    for cmd in [
+        "winget install --id Mozilla.Firefox",
+        "winget uninstall Raycast.Raycast",
+        "brew install wget",
+        "apt install curl",
+        "cargo test",
+    ] {
+        assert!(!call(cmd), "write/other stays sandboxed: {cmd}");
+    }
+    assert!(
+        package_manager_read("winget list"),
+        "detector sees a plain winget list"
+    );
+    assert!(
+        !package_manager_read("winget install --id Mozilla.Firefox"),
+        "detector leaves installs alone"
+    );
+}
+
+#[test]
 fn the_flag_is_classed_hard_so_the_gate_always_asks() {
     let hit = crate::harness::classify(
         "run_terminal_command",
