@@ -1,6 +1,7 @@
 import { Fragment, useEffect, useRef, useState } from "react";
 import type { DragEvent, KeyboardEvent, PointerEvent, ReactNode } from "react";
 import type { DockLayout, DockPane } from "./api";
+import { rovingTabsKeyDown } from "./features/roving-tabs/useRovingTabs";
 import { DOCKABLE, VIEW_LABELS, isDockable, type View } from "./features/views/viewRegistry";
 
 export { DOCKABLE, isDockable };
@@ -296,27 +297,12 @@ export function Dock({
                   }
                 }}
                 onKeyDown={(event: KeyboardEvent<HTMLDivElement>) => {
-                  if (
-                    event.key !== "ArrowLeft" &&
-                    event.key !== "ArrowRight" &&
-                    event.key !== "Home" &&
-                    event.key !== "End"
-                  ) {
-                    return;
-                  }
-                  const tabs = [...event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]')];
-                  const at = tabs.indexOf(document.activeElement as HTMLButtonElement);
-                  if (at < 0 || tabs.length === 0) return;
-                  event.preventDefault();
-                  const next =
-                    event.key === "Home"
-                      ? 0
-                      : event.key === "End"
-                        ? tabs.length - 1
-                        : (at + (event.key === "ArrowRight" ? 1 : -1) + tabs.length) % tabs.length;
-                  const nextTab = pane.tabs[next];
-                  if (nextTab) setRoving((prev) => ({ ...prev, [paneKey]: nextTab }));
-                  tabs[next]?.focus();
+                  rovingTabsKeyDown(event, {
+                    onMove: (index) => {
+                      const nextTab = pane.tabs[index];
+                      if (nextTab) setRoving((prev) => ({ ...prev, [paneKey]: nextTab }));
+                    },
+                  });
                 }}
               >
                 {pane.tabs.map((tab) => {

@@ -33,6 +33,7 @@ import {
 } from "./api";
 import { PRODUCT_NAME } from "./brand";
 import "./features/memory/Memory.css";
+import { useRovingTabs } from "./features/roving-tabs/useRovingTabs";
 import { MemoryMap } from "./MemoryMap";
 import { OPEN_EVENT } from "./onboardApi";
 import { Toggle } from "./Toggle";
@@ -189,6 +190,16 @@ export function Memory() {
   const [factGroup, setFactGroup] = useState<PersonalGroupKey>("about");
   const [wipeAsk, setWipeAsk] = useState(false);
   const [personalView, setPersonalView] = useState<"list" | "map">("list");
+  const personalViews = ["list", "map"] as const;
+  const { onKeyDown: onPersonalTabsKeyDown } = useRovingTabs({
+    onMove: (index) => setPersonalView(personalViews[index] ?? personalView),
+  });
+  const { onKeyDown: onFileTabsKeyDown } = useRovingTabs({
+    onMove: (index) => {
+      const name = TABS[index];
+      if (name) openTab(name);
+    },
+  });
   const [category, setCategory] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   // Bumped by Try again; the load effect runs once per value.
@@ -823,7 +834,12 @@ export function Memory() {
       ) : (
         <>
           {mapped && (
-            <div className="code-side-tabs memory-view-tabs" role="tablist" aria-label="Personal view">
+            <div
+              className="code-side-tabs memory-view-tabs"
+              role="tablist"
+              aria-label="Personal view"
+              onKeyDown={onPersonalTabsKeyDown}
+            >
               {(["list", "map"] as const).map((name) => (
                 <button
                   key={name}
@@ -832,11 +848,6 @@ export function Memory() {
                   aria-selected={view === name}
                   tabIndex={view === name ? 0 : -1}
                   onClick={() => setPersonalView(name)}
-                  onKeyDown={(e) => {
-                    if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
-                    e.preventDefault();
-                    setPersonalView(view === "list" ? "map" : "list");
-                  }}
                 >
                   {name === "list" ? "List" : "Map"}
                 </button>
@@ -918,38 +929,48 @@ export function Memory() {
       )}
       <section className="memory-files" aria-label="Memory files">
         <h2>Memory files</h2>
-        <div className="memory-tabs" role="tablist" aria-label="Memory file tabs">
-          {TABS.map((name) => (
-            <button
-              key={name}
-              type="button"
-              role="tab"
-              aria-selected={tab === name}
-              className={tab === name ? "chip on" : "chip"}
-              onClick={() => openTab(name)}
-            >
-              {name}
+        <div className="memory-tabs-bar">
+          <div
+            className="memory-tabs"
+            role="tablist"
+            aria-label="Memory file tabs"
+            onKeyDown={onFileTabsKeyDown}
+          >
+            {TABS.map((name) => (
+              <button
+                key={name}
+                type="button"
+                role="tab"
+                aria-selected={tab === name}
+                tabIndex={tab === name ? 0 : -1}
+                className={tab === name ? "chip on" : "chip"}
+                onClick={() => openTab(name)}
+              >
+                {name}
+              </button>
+            ))}
+          </div>
+          <div className="memory-tab-actions">
+            <button type="button" className="quiet" disabled={busy} onClick={() => void runReflect()}>
+              Reflect
             </button>
-          ))}
-          <button type="button" className="quiet" disabled={busy} onClick={() => void runReflect()}>
-            Reflect
-          </button>
-          <button
-            type="button"
-            className="quiet"
-            disabled={busy || generated || !memFiles || !tabPrev(memFiles, tab)}
-            onClick={() => void restoreTab()}
-          >
-            Restore
-          </button>
-          <button
-            type="button"
-            aria-label={`Save ${tab}`}
-            disabled={saving || generated || tabFile.draft === tabFile.base}
-            onClick={() => void saveTab()}
-          >
-            Save {tab}
-          </button>
+            <button
+              type="button"
+              className="quiet"
+              disabled={busy || generated || !memFiles || !tabPrev(memFiles, tab)}
+              onClick={() => void restoreTab()}
+            >
+              Restore
+            </button>
+            <button
+              type="button"
+              aria-label={`Save ${tab}`}
+              disabled={saving || generated || tabFile.draft === tabFile.base}
+              onClick={() => void saveTab()}
+            >
+              Save {tab}
+            </button>
+          </div>
         </div>
         {generated && (
           <p className="note">

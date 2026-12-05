@@ -249,6 +249,21 @@
   gap: var(--space-8);
 }
 
+.memory-tabs-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-8);
+}
+
+.memory-tabs,
+.memory-tab-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-8);
+}
+
 .memory-reflect-card {
   display: flex;
   flex-direction: column;

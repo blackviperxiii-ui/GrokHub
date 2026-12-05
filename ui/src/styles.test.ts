@@ -1,10 +1,12 @@
 import { describe, expect, it } from "vitest";
 import RAW_CSS from "./styles.css?raw";
+import RAW_DESK_CSS from "./nyx-desk.css?raw";
 import { DOCK_MIN_WIDTH, SIDE_MIN_WIDTH } from "./NyxDock";
 
 // A Windows checkout reads the file with CRLF; the multi-line selectors
 // below are matched with LF.
 const CSS = RAW_CSS.replace(/\r\n/g, "\n");
+const DESK_CSS = RAW_DESK_CSS.replace(/\r\n/g, "\n");
 
 /** The body of every top-level `@media` block whose query is exactly `query`. */
 function mediaBlocks(sheet: string, query: string): string[] {
@@ -80,8 +82,8 @@ describe("styles.css concentric nested radii", () => {
   });
 
   it("derives nested menu item radii from outer − pad − border", () => {
-    expect(rule(CSS, ".nyx-desk-menu {")).toContain("--r-outer: var(--radius-menu);");
-    expect(rule(CSS, ".nyx-desk-menu button {")).toContain(nested);
+    expect(rule(DESK_CSS, ".nyx-desk-menu {")).toContain("--r-outer: var(--radius-menu);");
+    expect(rule(DESK_CSS, ".nyx-desk-menu button {")).toContain(nested);
     expect(rule(CSS, ".feed-menu {")).toContain("--r-outer: var(--radius-menu);");
     expect(rule(CSS, ".feed-menu button {")).toContain(nested);
     expect(rule(CSS, ".board-menu {")).toContain("--r-outer: var(--radius-menu);");

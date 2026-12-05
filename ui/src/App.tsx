@@ -1,4 +1,4 @@
-import { Activity, lazy, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { Activity, lazy, Suspense, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { PageBoundary } from "./features/page-boundary/PageBoundary";
 import { startPoll } from "./features/poll/startPoll";
 import {
@@ -99,13 +99,16 @@ import {
   preloadViews,
   type View,
 } from "./features/views/viewRegistry";
-import { AutoNote, FirstRun, useAutoSetup } from "./AutoSetup";
-import { FirstRunV2 } from "./FirstRunV2";
+import { AutoNote, useAutoSetup } from "./AutoSetup";
 import { OnboardStage } from "./GetToKnowYou";
 import { LocalSetupNote } from "./features/first-run/LocalSetupNote";
 import { useLocalSetup } from "./features/first-run/useLocalSetup";
 import { CloseDirtyPrompt } from "./features/code/CloseDirtyPrompt";
 import { WindowControls } from "./WindowControls";
+import { Loading } from "./features/loading/Loading";
+
+const FirstRun = lazy(() => import("./AutoSetup").then((m) => ({ default: m.FirstRun })));
+const FirstRunV2 = lazy(() => import("./FirstRunV2").then((m) => ({ default: m.FirstRunV2 })));
 
 const Agents = lazy(VIEW_LOADERS.agents);
 const Connectors = lazy(VIEW_LOADERS.connectors);
@@ -1151,15 +1154,19 @@ export function App() {
           </main>
         </div>
       </div>
-      {caps.autoSetup && auto.reply?.firstRun && (
-        <FirstRun reply={auto.reply} act={auto.act} helperSize={helper.size} onGetStarted={helper.begin} />
-      )}
-      {caps.autoSetup && (
-        <OnboardStage after={auto.reply !== null && !auto.reply.firstRun} auto={false} onSaved={readProfile} />
-      )}
-      {caps.autoSetup && (
-        <FirstRunV2 after={auto.reply !== null && !auto.reply.firstRun} auto={false} onAsk={askNow} />
-      )}
+          {caps.autoSetup && auto.reply?.firstRun && (
+            <Suspense fallback={<Loading />}>
+              <FirstRun reply={auto.reply} act={auto.act} helperSize={helper.size} onGetStarted={helper.begin} />
+            </Suspense>
+          )}
+          {caps.autoSetup && (
+            <OnboardStage after={auto.reply !== null && !auto.reply.firstRun} auto={false} onSaved={readProfile} />
+          )}
+          {caps.autoSetup && (
+            <Suspense fallback={<Loading />}>
+              <FirstRunV2 after={auto.reply !== null && !auto.reply.firstRun} auto={false} onAsk={askNow} />
+            </Suspense>
+          )}
       {palette === "all" && (
         <Palette
           caps={caps}

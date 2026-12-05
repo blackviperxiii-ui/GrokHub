@@ -37,6 +37,7 @@ import { WorkflowRail, hasWorkflow } from "./WorkflowRail";
 import { WorkflowPicker, addCard, attachPick, type WorkflowPick } from "./WorkflowPicker";
 import { ago } from "./ago";
 import { startPoll } from "./features/poll/startPoll";
+import { useRovingTabs } from "./features/roving-tabs/useRovingTabs";
 import {
   BoardCardPreview,
   BoardDndProvider,
@@ -136,6 +137,10 @@ export function Workboard({
   onOpenChat?: (id: string) => void;
 }) {
   const [kind, setKind] = useState<WorkboardKind>("cards");
+  const kindOrder: WorkboardKind[] = ["cards", "sessions"];
+  const { onKeyDown: onKindTabsKeyDown } = useRovingTabs({
+    onMove: (index) => setKind(kindOrder[index] ?? kind),
+  });
   const [page, setPage] = useState<BoardPage | null>(null);
   const [pick, setPick] = useState<WorkflowPick>(null);
   const [title, setTitle] = useState("");
@@ -345,11 +350,17 @@ export function Workboard({
         <PageHead title="Workboard">
           Track tasks, active runs, and verified workflows across lanes.
         </PageHead>
-        <div className="workboard-kinds" role="tablist" aria-label="Board kind">
+        <div
+          className="workboard-kinds"
+          role="tablist"
+          aria-label="Board kind"
+          onKeyDown={onKindTabsKeyDown}
+        >
           <button
             type="button"
             role="tab"
             aria-selected={kind === "cards"}
+            tabIndex={kind === "cards" ? 0 : -1}
             className={kind === "cards" ? "active" : undefined}
             onClick={() => setKind("cards")}
           >
@@ -359,6 +370,7 @@ export function Workboard({
             type="button"
             role="tab"
             aria-selected={kind === "sessions"}
+            tabIndex={kind === "sessions" ? 0 : -1}
             className={kind === "sessions" ? "active" : undefined}
             onClick={() => setKind("sessions")}
           >

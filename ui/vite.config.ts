@@ -52,6 +52,7 @@ export default defineConfig({
     css: {
       include: [
         /styles\.css/,
+        /nyx-desk\.css/,
         /Toasts\.css/,
         /Settings\.css/,
         /Workboard\.css/,
