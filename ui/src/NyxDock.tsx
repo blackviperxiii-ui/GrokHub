@@ -91,10 +91,10 @@ export const NyxDock = memo(function NyxDock({
     priority: 1,
     value: "core",
     hasContent: wide,
-    minHeight: 140,
-    maxHeight: 280,
-    compactHeight: 120,
-    narrowMinHeight: 120,
+    minHeight: 280,
+    maxHeight: 340,
+    compactHeight: 280,
+    narrowMinHeight: 175,
   });
   if (!wide || !slot.visible) return null;
   const doing = MOOD_LABEL[mood] ?? MOOD_LABEL["hanging-out"];

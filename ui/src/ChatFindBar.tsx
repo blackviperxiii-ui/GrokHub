@@ -23,6 +23,7 @@ export function ChatFindBar({
   onClose: () => void;
 }) {
   function onKeyDown(event: KeyboardEvent<HTMLInputElement>) {
+    if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
     if (event.key === "Enter") {
       event.preventDefault();
       onStep(!event.shiftKey);

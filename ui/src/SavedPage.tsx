@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { pulseSaved, pulseUnsave, type SavedFind } from "./api";
 import { Snippet, SkeletonRows } from "./FeedCard";
 import { Menu, MenuItem } from "./Menu";
@@ -66,16 +66,47 @@ function SavedCard({
 
 /** The Saved page: cards kept with Save, stored apart from the feed so
  * cleanup, expiry, archive and delete never touch them. */
-export function SavedPage({ onError }: { onError: (err: unknown) => void }) {
+export function SavedPage({
+  onError,
+  onClear,
+}: {
+  onError: (err: unknown) => void;
+  onClear?: () => void;
+}) {
   const [list, setList] = useState<SavedFind[] | null>(null);
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState(false);
+  const [retrying, setRetrying] = useState(false);
+
+  const load = useCallback(() => {
+    setFailed(false);
+    setRetrying(true);
+    onClear?.();
+    pulseSaved()
+      .then(setList, (err) => {
+        setFailed(true);
+        onError(err);
+      })
+      .finally(() => setRetrying(false));
+  }, [onClear, onError]);
+
   useEffect(() => {
-    pulseSaved().then(setList, (err) => {
-      setFailed(true);
-      onError(err);
-    });
+    let live = true;
+    pulseSaved().then(
+      (next) => {
+        if (live) setList(next);
+      },
+      (err) => {
+        if (!live) return;
+        setFailed(true);
+        onError(err);
+      },
+    );
+    return () => {
+      live = false;
+    };
   }, [onError]);
+
   async function remove(url: string) {
     setBusy(true);
     try {
@@ -87,13 +118,25 @@ export function SavedPage({ onError }: { onError: (err: unknown) => void }) {
     }
   }
   if (list === null) {
-    return failed ? null : (
+    return failed ? (
+      <div className="card-buttons">
+        <button type="button" className="quiet" disabled={retrying} onClick={load}>
+          {retrying ? "Retrying…" : "Try again"}
+        </button>
+      </div>
+    ) : (
       <ul className="rows feed" aria-label="Saved" aria-busy="true">
         <SkeletonRows />
       </ul>
     );
   }
-  if (list.length === 0) return <p className="empty">{SAVED_EMPTY}</p>;
+  if (list.length === 0) {
+    return (
+      <div className="wb-empty-state">
+        <p className="empty">{SAVED_EMPTY}</p>
+      </div>
+    );
+  }
   return (
     <ul className="rows feed" aria-label="Saved">
       {list.map((find) => (

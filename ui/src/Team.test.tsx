@@ -90,7 +90,7 @@ describe("sharing an agent with paired computers", () => {
     await userEvent.click(form.getByRole("button", { name: "Save" }));
     expect(api.saveAgent).toHaveBeenCalledWith(shared, false);
     expect(
-      (await card("Writer")).getByText("Role · Auto · Desk · shared with 1 computer"),
+      (await card("Writer")).getByText("Auto · Desk · shared with 1 computer"),
     ).toBeInTheDocument();
   });
 
@@ -100,7 +100,7 @@ describe("sharing an agent with paired computers", () => {
     api.pairedComputers.mockResolvedValue([LAPTOP, TABLET]);
     api.saveAgent.mockResolvedValue(PAGE);
     render(<Team />);
-    expect((await card("Writer")).getByText("Role · Auto · shared with 2 computers")).toBeInTheDocument();
+    expect((await card("Writer")).getByText("Auto · shared with 2 computers")).toBeInTheDocument();
     const form = await editWriter();
     await userEvent.click(await form.findByLabelText(LAPTOP_ROW));
     await userEvent.click(form.getByLabelText(TABLET_ROW));
@@ -148,7 +148,7 @@ describe("sharing an agent with paired computers", () => {
     api.pairedComputers.mockResolvedValue([LAPTOP, TABLET]);
     api.saveAgent.mockResolvedValue(PAGE);
     render(<Team />);
-    expect((await card("Writer")).getByText("Role · Auto · sharing paused")).toBeInTheDocument();
+    expect((await card("Writer")).getByText("Auto · sharing paused")).toBeInTheDocument();
     const form = await editWriter();
     expect(await form.findByText(SHARE_PAUSED)).toBeInTheDocument();
     expect(form.getByLabelText(LAPTOP_ROW)).not.toBeChecked();
@@ -188,12 +188,23 @@ describe("idFor", () => {
 });
 
 describe("Team", () => {
-  it("shows each agent's kind, access, team and who it talks to", async () => {
+  it("shows each agent's kind, access, team and who it talks to without empty double-middots", async () => {
+    api.getTeam.mockResolvedValue({
+      ...PAGE,
+      agents: [
+        ...PAGE.agents.slice(0, 1),
+        agent({ id: "planner", name: "Planner", team: "desk", access: "unknown" as AgentProfile["access"] }),
+      ],
+    });
     render(<Team />);
     const writer = await card("Writer");
-    expect(writer.getByText("Role · Auto · Desk")).toBeInTheDocument();
+    expect(writer.getByText("Role")).toBeInTheDocument();
+    expect(writer.getByText("Auto · Desk")).toBeInTheDocument();
     expect(writer.getByText("Drafts posts.")).toBeInTheDocument();
     expect(writer.getByText("Talks to Planner")).toBeInTheDocument();
+    const planner = await card("Planner");
+    expect(planner.getByText("Desk")).toBeInTheDocument();
+    expect(planner.queryByText(/·\s*·/)).toBeNull();
     expect((await card("Desk")).getByText("Led by Planner · 2 on it")).toBeInTheDocument();
     expect(await screen.findByText(TASKS_EMPTY)).toBeInTheDocument();
   });
@@ -374,10 +385,12 @@ describe("Team", () => {
       "You asked Writer",
     ]);
     const refused = within(log.getByRole("listitem", { name: "Planner asked Writer" }));
-    expect(refused.getByText(/^Planner asked Writer · Refused · /)).toBeInTheDocument();
+    expect(refused.getByText("Refused")).toBeInTheDocument();
+    expect(refused.getByText(/^Planner asked Writer · /)).toBeInTheDocument();
     expect(refused.getByText("Why")).toBeInTheDocument();
     const answered = within(log.getByRole("listitem", { name: "You asked Writer" }));
-    expect(answered.getByText(/^You asked Writer · Answered · /)).toBeInTheDocument();
+    expect(answered.getByText("Answered")).toBeInTheDocument();
+    expect(answered.getByText(/^You asked Writer · /)).toBeInTheDocument();
     expect(answered.getByText("The mesh one.")).toBeInTheDocument();
 
     await userEvent.click(screen.getByRole("button", { name: "Clear log" }));

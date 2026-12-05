@@ -75,8 +75,8 @@ const paused = (a: AgentProfile) => !a.share && (a.share_with?.length ?? 0) > 0;
 
 function sharedLabel(a: AgentProfile): string {
   const n = sharedWith(a).length;
-  if (paused(a)) return " · sharing paused";
-  return n === 0 ? "" : ` · shared with ${n} computer${n === 1 ? "" : "s"}`;
+  if (paused(a)) return "sharing paused";
+  return n === 0 ? "" : `shared with ${n} computer${n === 1 ? "" : "s"}`;
 }
 
 /** The end of a device id, to tell two rows apart. */
@@ -317,18 +317,30 @@ export function Team({ shown = true }: { shown?: boolean }) {
             {page.agents.length === 0 && <p className="empty">{AGENTS_EMPTY}</p>}
             {page.agents.length > 0 && (
               <ul className="rows">
-                {page.agents.map((a) =>
-                  agent && !agent.add && agent.profile.id === a.id ? (
-                    <li key={a.id}>
-                      <AgentForm
-                        draft={agent}
-                        page={page}
-                        busy={busy}
-                        onSave={(p) => void submitAgent(p, false)}
-                        onCancel={() => setAgent(null)}
-                      />
-                    </li>
-                  ) : (
+                {page.agents.map((a) => {
+                  if (agent && !agent.add && agent.profile.id === a.id) {
+                    return (
+                      <li key={a.id}>
+                        <AgentForm
+                          draft={agent}
+                          page={page}
+                          busy={busy}
+                          onSave={(p) => void submitAgent(p, false)}
+                          onCancel={() => setAgent(null)}
+                        />
+                      </li>
+                    );
+                  }
+                  const teamName = a.team ? (page.teams.find((t) => t.id === a.team)?.name ?? a.team) : "";
+                  const meta = [
+                    ACCESS_LABELS[a.access],
+                    teamName,
+                    a.desktop ? "desktop" : "",
+                    sharedLabel(a),
+                  ]
+                    .filter(Boolean)
+                    .join(" · ");
+                  return (
                     <li key={a.id} className="card team-agent" aria-label={a.name}>
                       <div className="team-card-head">
                         <div className="card-title">{a.name}</div>
@@ -337,12 +349,7 @@ export function Team({ shown = true }: { shown?: boolean }) {
                           {kindLabel(a.kind)}
                         </span>
                       </div>
-                      <div className="card-status">
-                        {kindLabel(a.kind)} · {ACCESS_LABELS[a.access]}
-                        {a.team && ` · ${page.teams.find((t) => t.id === a.team)?.name ?? a.team}`}
-                        {a.desktop && " · desktop"}
-                        {sharedLabel(a)}
-                      </div>
+                      {meta && <div className="card-status">{meta}</div>}
                       {a.about && <p className="team-about">{a.about.split("\n")[0]}</p>}
                       {(a.talks_to?.length ?? 0) > 0 && (
                         <p className="team-about">Talks to {a.talks_to?.map(name).join(", ")}</p>
@@ -379,8 +386,8 @@ export function Team({ shown = true }: { shown?: boolean }) {
                         </div>
                       )}
                     </li>
-                  ),
-                )}
+                  );
+                })}
               </ul>
             )}
           </section>
@@ -527,6 +534,13 @@ export function Team({ shown = true }: { shown?: boolean }) {
                     : "agent" in t.from
                       ? name(t.from.agent)
                       : "A paired computer";
+                const endedText = new Date(t.ended_ms).toLocaleString(undefined, {
+                  month: "short",
+                  day: "numeric",
+                  hour: "numeric",
+                  minute: "2-digit",
+                });
+                const taskMeta = [`${who} asked ${name(t.to)}`, endedText].filter(Boolean).join(" · ");
                 return (
                   <li key={t.id} className="card team-task" aria-label={`${who} asked ${name(t.to)}`}>
                     <div className="team-card-head">
@@ -536,15 +550,7 @@ export function Team({ shown = true }: { shown?: boolean }) {
                         {STATE_LABELS[t.state]}
                       </span>
                     </div>
-                    <div className="card-status">
-                      {who} asked {name(t.to)} · {STATE_LABELS[t.state]} ·{" "}
-                      {new Date(t.ended_ms).toLocaleString(undefined, {
-                        month: "short",
-                        day: "numeric",
-                        hour: "numeric",
-                        minute: "2-digit",
-                      })}
-                    </div>
+                    <div className="card-status">{taskMeta}</div>
                     {t.reply && (
                       <details>
                         <summary>{t.state === "TASK_STATE_COMPLETED" ? "Answer" : "Why"}</summary>

@@ -64,7 +64,12 @@ export function Rail({
   const pinnedSet = new Set(pinned);
   const folded = new Set(collapsed);
 
-  function item(name: View) {
+  const topSet = new Set<string>(top);
+  const pinnedTop = pinned.filter((name) => topSet.has(name));
+  const mobileViews = new Set<View>(["home", "chat", "workboard", caps.pulse ? "pulse" : "automations"]);
+  if (view !== "settings") mobileViews.add(view);
+
+  function renderItem(name: View) {
     function onContext(event: MouseEvent) {
       // Chat keeps Clear chat on desktop; Shift+right-click pins instead.
       if (name === "chat" && !caps.remote && !event.shiftKey) {
@@ -89,6 +94,7 @@ export function Rail({
         title={VIEW_LABELS[name]}
         aria-description={pinHint}
         aria-current={view === name ? "page" : undefined}
+        data-mobile-nav={name === "settings" || mobileViews.has(name) ? "true" : undefined}
         onClick={() => onOpen(name)}
         onContextMenu={onContext}
       >
@@ -98,32 +104,33 @@ export function Rail({
     );
   }
 
-  const topSet = new Set<string>(top);
-  const pinnedTop = pinned.filter((name) => topSet.has(name));
-
   return (
     <nav className="rail rail-advanced" aria-label="Views" onKeyDown={onArrows}>
-      {pinnedTop.map((name) => item(name))}
-      {sections.map((section) => {
-        const open = !folded.has(section.id);
-        return (
-          <div key={section.id} className="rail-section" data-section={section.id}>
-            <button
-              type="button"
-              className="rail-section-toggle"
-              aria-expanded={open}
-              onClick={() => onToggleSection(section.id)}
-            >
-              <span aria-hidden="true">{open ? "▾" : "▸"}</span>
-              <span className="rail-section-label">{section.label}</span>
-            </button>
-            {open && section.views.map((name) => item(name))}
-          </div>
-        );
-      })}
-      {slot && item(slot)}
+      <div className="rail-sections-scroll">
+        {pinnedTop.map((name) => renderItem(name))}
+        {sections.map((section) => {
+          const open = !folded.has(section.id);
+          return (
+            <div key={section.id} className="rail-section" data-section={section.id}>
+              <button
+                type="button"
+                className="rail-section-toggle"
+                aria-label={section.label}
+                title={section.label}
+                aria-expanded={open}
+                onClick={() => onToggleSection(section.id)}
+              >
+                <span aria-hidden="true">{open ? "▾" : "▸"}</span>
+                <span className="rail-section-label">{section.label}</span>
+              </button>
+              {open && section.views.map((name) => renderItem(name))}
+            </div>
+          );
+        })}
+        {slot && renderItem(slot)}
+      </div>
       <div className="rail-end">
-        {rail.includes("settings") && item("settings")}
+        {rail.includes("settings") && renderItem("settings")}
         {profile &&
           (onProfile ? (
             <button

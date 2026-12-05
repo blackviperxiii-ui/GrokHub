@@ -392,7 +392,7 @@ export function Devices({
   onOpenWebAccess,
   onRun,
 }: {
-  onOpenWebAccess: () => void;
+  onOpenWebAccess?: () => void;
   onRun?: (text: string) => void;
 }) {
   const [share, setShare] = useState<Share | null>(null);
@@ -552,11 +552,13 @@ export function Devices({
           <div className="card-status">
             {devices === null ? (devicesError ? "Couldn't load" : "Checking…") : devices.on ? "On" : "Off"}
           </div>
-          <div className="card-buttons">
-            <button type="button" className="quiet" onClick={onOpenWebAccess}>
-              Open Web access settings
-            </button>
-          </div>
+          {onOpenWebAccess && (
+            <div className="card-buttons">
+              <button type="button" className="quiet" onClick={onOpenWebAccess}>
+                Open Web access settings
+              </button>
+            </div>
+          )}
         </div>
       </div>
       <section className="devices-section" aria-label="Share with another computer">
@@ -656,6 +658,11 @@ export function Devices({
           </ul>
         )}
         <div className="card-buttons">
+          {devices && !devices.on && onOpenWebAccess && (
+            <button type="button" className="quiet" onClick={onOpenWebAccess}>
+              Turn on Web access
+            </button>
+          )}
           <button
             type="button"
             className="danger"

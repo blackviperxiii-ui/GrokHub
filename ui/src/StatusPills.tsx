@@ -114,6 +114,7 @@ export function StatusPills({
           type="button"
           className="pill pill-personality"
           aria-label={voice}
+          title={`${voice}. Opens Personality.`}
           onClick={() => onSettings("personality")}
         >
           <span className="pill-dot" aria-hidden="true" />

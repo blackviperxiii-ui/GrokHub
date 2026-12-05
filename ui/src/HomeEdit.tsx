@@ -1,5 +1,6 @@
-import { useEffect, useEffectEvent, useId, useState } from "react";
+import { useEffect, useEffectEvent, useId, useRef, useState } from "react";
 import { homeCatalog, setHomeLayout, type HomeCatalog, type HomePick, type SlotSize } from "./api";
+import { dialogOpen } from "./chatKeys";
 
 /** The Big tile's empty choice, shown only after its module moved to another slot. */
 export const PICK_BIG = "Pick a big tile";
@@ -44,6 +45,30 @@ export function HomeEdit({ onDone }: { onDone: (saved: boolean) => void }) {
   const [note, setNote] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const ids = useId();
+  const panelRef = useRef<HTMLElement>(null);
+  const cancelOnEscape = useEffectEvent(() => onDone(false));
+
+  useEffect(() => {
+    panelRef.current?.focus({ preventScroll: true });
+  }, []);
+
+  useEffect(() => {
+    if (!cat) return;
+    if (document.activeElement !== panelRef.current) return;
+    panelRef.current?.querySelector<HTMLElement>("button, select, input")?.focus({ preventScroll: true });
+  }, [cat]);
+
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented || dialogOpen()) return;
+      const el = panelRef.current;
+      if (!el || el.closest("[hidden]") || !el.contains(document.activeElement)) return;
+      event.preventDefault();
+      cancelOnEscape();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
 
   // Runs each time the editor shows. A pick changed here and not saved stays;
   // untouched, it takes the saved layout.
@@ -71,10 +96,10 @@ export function HomeEdit({ onDone }: { onDone: (saved: boolean) => void }) {
   }
 
   return (
-    <section className="home-edit" aria-label="Edit Home">
+    <section ref={panelRef} className="home-edit" aria-label="Edit Home" tabIndex={-1}>
       <h3>Edit Home</h3>
       {note && (
-        <p className="note" role="status">
+        <p className="note status--error" role="status">
           {note}
         </p>
       )}
@@ -125,7 +150,7 @@ export function HomeEdit({ onDone }: { onDone: (saved: boolean) => void }) {
             );
           })}
           <div className="home-edit-actions">
-            <button type="button" disabled={saving || !pick.large} onClick={() => void save()}>
+            <button type="button" className="primary" disabled={saving || !pick.large} onClick={() => void save()}>
               Save
             </button>
             <button type="button" className="quiet" disabled={saving} onClick={() => onDone(false)}>

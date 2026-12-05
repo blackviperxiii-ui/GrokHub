@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import {
   archiveSkill,
   createSkill,
@@ -113,17 +113,26 @@ function Field({
   onChange: (value: string) => void;
   lines: number;
 }) {
+  const inputId = useId();
+  const hintId = useId();
   return (
-    <label className="skill-field">
-      <span className="skill-field-title">{title}</span>
-      {hint && <span className="skill-field-hint">{hint}</span>}
+    <div className="skill-field">
+      <label className="skill-field-title" htmlFor={inputId}>
+        {title}
+      </label>
+      {hint && (
+        <span id={hintId} className="skill-field-hint">
+          {hint}
+        </span>
+      )}
       <textarea
-        aria-label={title}
+        id={inputId}
+        aria-describedby={hint ? hintId : undefined}
         rows={lines}
         value={value}
         onChange={(event) => onChange(event.target.value)}
       />
-    </label>
+    </div>
   );
 }
 
@@ -145,6 +154,10 @@ export function Skills({
   const [making, setMaking] = useState(false);
   const [newName, setNewName] = useState("");
   const [newWhat, setNewWhat] = useState("");
+  const newNameId = useId();
+  const newNameHintId = useId();
+  const newNameRef = useRef<HTMLInputElement>(null);
+  const newSkillBtnRef = useRef<HTMLButtonElement>(null);
   const [edit, setEdit] = useState<SkillDetail | null>(null);
   const [hubQuery, setHubQuery] = useState("");
   const [hubHits, setHubHits] = useState<SkillsHubHit[] | null>(null);
@@ -156,6 +169,10 @@ export function Skills({
   const [libBusy, setLibBusy] = useState(false);
   const [libFailed, setLibFailed] = useState(false);
   const [installing, setInstalling] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (making) newNameRef.current?.focus();
+  }, [making]);
 
   async function loadLibrary() {
     if (remote || typeof getSkillLibrary !== "function") return;
@@ -398,7 +415,10 @@ export function Skills({
 
   return (
     <PageShell className="skills" aria-label="Skills">
-      <PageHead title="Skills" />
+      <div className="skill-row-head">
+        <PageHead title="Skills" />
+        <VstackSyncBar onSynced={() => void refresh()} />
+      </div>
       <div className="card-buttons">
         <input
           type="search"
@@ -407,11 +427,11 @@ export function Skills({
           value={query}
           onChange={(event) => setQuery(event.target.value)}
         />
-        <button type="button" disabled={busy} onClick={() => void refresh()}>
+        <button type="button" className="quiet" disabled={busy} onClick={() => void refresh()}>
           {busy ? "Refreshing…" : "Refresh"}
         </button>
         {!remote && !making && (
-          <button type="button" onClick={() => setMaking(true)}>
+          <button ref={newSkillBtnRef} type="button" onClick={() => setMaking(true)}>
             New skill
           </button>
         )}
@@ -419,7 +439,6 @@ export function Skills({
           Connectors
         </button>
       </div>
-      <VstackSyncBar onSynced={() => void refresh()} />
       <p className="note">
         Skills chat can use: this app's own, the project's and yours, the ones
         enabled plugins bring, and the built-in vstack library. Built-in skills
@@ -486,6 +505,7 @@ export function Skills({
             <div className="skill-library-filters" role="group" aria-label="Library categories">
               <button
                 type="button"
+                aria-pressed={libCategory === ""}
                 className={libCategory === "" ? "" : "quiet"}
                 onClick={() => setLibCategory("")}
               >
@@ -495,6 +515,7 @@ export function Skills({
                 <button
                   key={category}
                   type="button"
+                  aria-pressed={libCategory === category}
                   className={libCategory === category ? "" : "quiet"}
                   onClick={() => setLibCategory(category)}
                 >
@@ -616,19 +637,30 @@ export function Skills({
           className="skill-edit"
           aria-label="New skill"
           onSubmit={(event) => void saveNew(event)}
+          onKeyDown={(event) => {
+            if (event.key === "Escape") {
+              event.stopPropagation();
+              setMaking(false);
+              requestAnimationFrame(() => newSkillBtnRef.current?.focus());
+            }
+          }}
         >
-          <label className="skill-field">
-            <span className="skill-field-title">Name</span>
-            <span className="skill-field-hint">
+          <div className="skill-field">
+            <label className="skill-field-title" htmlFor={newNameId}>
+              Name
+            </label>
+            <span id={newNameHintId} className="skill-field-hint">
               A few words, like Clip trimmer.
             </span>
             <input
+              ref={newNameRef}
+              id={newNameId}
               type="text"
-              aria-label="Name"
+              aria-describedby={newNameHintId}
               value={newName}
               onChange={(event) => setNewName(event.target.value)}
             />
-          </label>
+          </div>
           <Field
             title="What it should do"
             hint="In your own words. You can add steps after with Edit."
@@ -646,7 +678,10 @@ export function Skills({
             <button
               type="button"
               className="quiet"
-              onClick={() => setMaking(false)}
+              onClick={() => {
+                setMaking(false);
+                requestAnimationFrame(() => newSkillBtnRef.current?.focus());
+              }}
             >
               Cancel
             </button>
@@ -767,6 +802,18 @@ export function Skills({
                       className="skill-edit"
                       aria-label={`Edit ${row.name}`}
                       onSubmit={(event) => void saveEdit(event)}
+                      onKeyDown={(event) => {
+                        if (event.key === "Escape") {
+                          event.stopPropagation();
+                          const row = event.currentTarget.parentElement;
+                          setEdit(null);
+                          requestAnimationFrame(() =>
+                            Array.from(row?.querySelectorAll("button") ?? [])
+                              .find((b) => b.textContent?.trim() === "Edit")
+                              ?.focus(),
+                          );
+                        }
+                      }}
                     >
                       <Field
                         title="What it does"

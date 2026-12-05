@@ -12,21 +12,25 @@ export function grouped(n: number): string {
 }
 
 /** "Lvl 3 · Rookie" and "1,240 XP" over a bar filled to the level's progress. */
-export function XpBar({ xp, full }: { xp: Xp; full?: boolean }) {
+export function XpBar({ xp, full, compact }: { xp: Xp; full?: boolean; compact?: boolean }) {
   const pct = Math.round(Math.min(1, Math.max(0, xp.frac)) * 100);
+  const line = (
+    <div className="xp-line">
+      <span className="xp-level">
+        Lvl {xp.level} · {xp.title}
+      </span>
+      <span className="xp-amount">
+        <CountText
+          value={xp.xp}
+          format={(n) => (full ? `${grouped(n)} / ${grouped(xp.nextLevelXp)} XP` : `${grouped(n)} XP`)}
+        />
+      </span>
+    </div>
+  );
+  if (compact) return line;
   return (
     <div className="xp-bar">
-      <div className="xp-line">
-        <span className="xp-level">
-          Lvl {xp.level} · {xp.title}
-        </span>
-        <span className="xp-amount">
-          <CountText
-            value={xp.xp}
-            format={(n) => (full ? `${grouped(n)} / ${grouped(xp.nextLevelXp)} XP` : `${grouped(n)} XP`)}
-          />
-        </span>
-      </div>
+      {line}
       <div
         className="xp-track"
         role="progressbar"
@@ -47,6 +51,8 @@ export function weekTargetLine(w: WeekView): string {
   return `This week: ${Math.min(w.active, w.target)} of ${w.target} ${w.target === 1 ? "day" : "days"}`;
 }
 
+const WEEK_DAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"] as const;
+
 /** Weeks in a row over this week's seven boxes, Monday first: filled for a
  * day with XP, dashed for today until it has some. */
 export function Weeks({ week }: { week: WeekView }) {
@@ -57,9 +63,21 @@ export function Weeks({ week }: { week: WeekView }) {
         <span className="xp-amount">{week.inARow}</span>
       </div>
       <ol className="streak-days" aria-label={`${week.active} days with XP this week`}>
-        {week.days.map((on, i) => (
-          <li key={i} className={on ? "on" : i === week.today ? "today" : ""} />
-        ))}
+        {week.days.map((on, i) => {
+          const isToday = i === week.today;
+          const day = WEEK_DAYS[i] ?? `Day ${i + 1}`;
+          const cls = [on ? "on" : "", isToday ? "today" : ""].filter(Boolean).join(" ") || undefined;
+          const label = `${day}${isToday ? " (today)" : ""}: ${on ? "XP earned" : "no XP"}`;
+          return (
+            <li
+              key={i}
+              className={cls}
+              aria-label={label}
+              title={label}
+              aria-current={isToday ? "date" : undefined}
+            />
+          );
+        })}
       </ol>
       <span className="home-muted">{weekTargetLine(week)}</span>
     </div>
