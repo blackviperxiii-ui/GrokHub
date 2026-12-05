@@ -397,6 +397,69 @@ fn preferred_model_offline_switch_never_picks_an_online_provider() {
     assert!(!r.rule_ids.iter().any(|x| x == "local:escalate_verify"));
 }
 
+/// Preferred model: a scheduled/routine job (memory upkeep, dream, automation
+/// origin) stays on local with zero online providers — same gate as chat.
+#[test]
+fn preferred_model_keeps_routine_and_scheduled_dispatch_local() {
+    let reg = fleet();
+    let _rt = ForceOn::with(Some(Arc::new(FakeRt)));
+    let profiles: BTreeMap<String, ModelProfile> = BTreeMap::new();
+    let table = RoutingTable::default();
+    let gate = LocalGate {
+        offline: true,
+        offline_switch: true,
+        ..LocalGate::now(false, false, false)
+    };
+    assert!(gate.enabled);
+
+    for class in ["background:memory", "background:dream", "background:classify"] {
+        let mut input = ask(class, gate.clone());
+        // Automation / scheduled work never faces the user waiting.
+        input.spend.background = true;
+        let r = Router::choose(&input, &reg, &profiles, &table, 10);
+        assert_eq!(
+            (r.provider.as_str(), r.no_route),
+            ("local", false),
+            "{class}: {r:?}"
+        );
+        assert!(
+            r.model.starts_with("local:"),
+            "{class} must stay local: {}",
+            r.model
+        );
+        assert!(
+            r.rule_ids.contains(&"offline:local".into()),
+            "{class} rules: {:?}",
+            r.rule_ids
+        );
+        assert_ne!(
+            r.provider.as_str(),
+            "xai",
+            "{class} must not call online xAI"
+        );
+        assert!(
+            !r.rule_ids.iter().any(|id| id.contains("escalate") || id.contains("online")),
+            "{class} must not escalate online: {:?}",
+            r.rule_ids
+        );
+    }
+
+    let failed = LocalGate {
+        local_verify_failed: true,
+        ..gate
+    };
+    assert!(!local::escalate_after_verify(&failed));
+    let mut mem = ask("background:memory", failed);
+    mem.spend.background = true;
+    let r = Router::choose(&mem, &reg, &profiles, &table, 10);
+    assert_eq!(
+        (r.provider.as_str(), r.no_route),
+        ("local", false),
+        "failed verify still local for routine: {r:?}"
+    );
+    assert!(!r.rule_ids.iter().any(|x| x == "local:escalate_verify"));
+}
+
 #[test]
 fn offline_only_sends_chat_local_queues_cloud_work_and_never_picks_the_cloud() {
     let reg = fleet();

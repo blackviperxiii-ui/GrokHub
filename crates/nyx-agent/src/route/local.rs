@@ -187,13 +187,20 @@ pub const LOCAL_CLASSES: &[&str] = &[
     "background:triage",
     "background:redact",
     "background:summarize",
+    // Routine / scheduled upkeep (preferred pin and Local AI on).
+    "background:memory",
+    "background:dream",
 ];
-/// Extra classes allowed on-device while offline (chat + summaries; not cloud-only).
+/// Extra classes allowed on-device while offline (chat + summaries + routine
+/// upkeep; not cloud-only). Preferred-model mode sets `offline` so these run
+/// on the pin with zero online calls.
 pub const OFFLINE_CLASSES: &[&str] = &[
     "background:classify",
     "background:triage",
     "background:redact",
     "background:summarize",
+    "background:memory",
+    "background:dream",
     "chat:quick",
     "chat:default",
     "desktop:soft",
