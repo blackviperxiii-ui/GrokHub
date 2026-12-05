@@ -2,6 +2,7 @@ import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Capabilities, Settings as Shape } from "./api";
+import { PAGE_ERROR_MESSAGE } from "./features/page-boundary/ErrorCard";
 import settingsSource from "./Settings.tsx?raw";
 
 const api = vi.hoisted(() => ({
@@ -28,9 +29,12 @@ const api = vi.hoisted(() => ({
   setGrokCliProxy: vi.fn<(on: boolean) => Promise<Shape>>(),
   setRetryRefusedLocally: vi.fn<(on: boolean) => Promise<Shape>>(),
   getHaltKeys: vi.fn(() => Promise.resolve({ global: true })),
+  reportError: vi.fn(() => Promise.resolve({ id: "er-test" })),
 }));
 
 vi.mock("./api", () => api);
+const reloadUiMock = vi.hoisted(() => ({ reloadUi: vi.fn() }));
+vi.mock("./features/page-boundary/reloadUi", () => reloadUiMock);
 // The profile group has its own tests (Profile.test.tsx).
 vi.mock("./Profile", () => ({
   ProfileSettings: ({ onProfile }: { onProfile?: (p: unknown) => void }) => (
@@ -177,6 +181,7 @@ describe("Settings", () => {
     for (const fn of Object.values(api)) fn.mockReset();
     api.getSettings.mockResolvedValue(shape({}));
     api.getAutostart.mockResolvedValue(false);
+    api.reportError.mockResolvedValue({ id: "er-test" });
     personality.throws = false;
   });
 
@@ -187,7 +192,13 @@ describe("Settings", () => {
       render(<Settings caps={DESKTOP} />);
       await screen.findByLabelText("Let Nyx Agent control the desktop");
       await openSection("Personality");
-      expect(await screen.findByRole("alert")).toHaveTextContent("This page hit a snag: personality blew up");
+      expect(await screen.findByRole("alert")).toHaveTextContent(PAGE_ERROR_MESSAGE);
+      expect(screen.getByRole("button", { name: "Reload" })).toBeInTheDocument();
+      expect(api.reportError).toHaveBeenCalledWith(
+        "ui",
+        "personality blew up",
+        expect.stringContaining("personality blew up"),
+      );
       expect(screen.getByRole("navigation", { name: "Settings categories" })).toBeInTheDocument();
       expect(sideMenu()).toBeInTheDocument();
 
