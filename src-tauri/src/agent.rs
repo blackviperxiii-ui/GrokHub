@@ -1741,6 +1741,8 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                     raw.push_str(text);
                     *text = markers.feed(text);
                     *text = tool_tags.feed(text);
+                    // Harness steering and raw MCP ids never reach the bubble.
+                    *text = nyx_core::scrub_visible_assistant_text(text);
                     if text.is_empty() {
                         return;
                     }
@@ -1798,14 +1800,17 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                     let mut tail = tool_tags.feed(&tail);
                     tail.push_str(&tool_tags.finish());
                     if !tail.is_empty() {
-                        let tail = nyx_core::strip_prompt_echo(&tail, &echo);
+                        let mut tail = nyx_core::strip_prompt_echo(&tail, &echo);
+                        tail = nyx_core::scrub_visible_assistant_text(&tail);
                         if !tail.is_empty() {
                             reply_fold.push_text(&tail);
                             reply = reply_fold.text().to_string();
                             emit(UiEvent::Text { text: tail });
                         }
                     }
-                    reply = nyx_core::collapse_exact_repeat(&reply);
+                    reply = nyx_core::scrub_visible_assistant_text(
+                        &nyx_core::collapse_exact_repeat(&reply),
+                    );
                     reply_fold.replace(reply.clone());
                     // The turn's extras, before Done as the Goal card is:
                     // the recap card for its Finished block, then the

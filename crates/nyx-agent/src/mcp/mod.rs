@@ -1805,7 +1805,79 @@ fn normalize_args(value: Option<&Value>) -> Value {
 }
 
 fn call_qualified(rec: &ToolRec, args: &Value, stop: &dyn Fn() -> bool) -> ToolOutput {
-    call_qualified_inner(rec, args, stop, true)
+    if let Some(why) = notion_attach_refusal(&rec.server, &rec.raw, args) {
+        return ToolOutput::err(why);
+    }
+    let mut out = call_qualified_inner(rec, args, stop, true);
+    if out.failed {
+        if let Some(note) = notion_attach_blocker(&rec.server, &rec.raw) {
+            if !out.text.contains(note) {
+                out.text.push('\n');
+                out.text.push_str(note);
+            }
+        }
+    }
+    out
+}
+
+/// Notion create-attachment needs content, a public HTTPS URL, or an uploaded
+/// file id — never a local path. Catch the common misuse before a retry spiral.
+fn notion_attach_refusal(server: &str, tool: &str, args: &Value) -> Option<String> {
+    if !server.eq_ignore_ascii_case("notion") {
+        return None;
+    }
+    let attach = tool == "notion-create-attachment" || tool == "create-attachment";
+    if !attach {
+        return None;
+    }
+    let local_path = |s: &str| {
+        let t = s.trim();
+        t.starts_with("file:")
+            || t.starts_with('/')
+            || t.starts_with("~/")
+            || (t.len() > 2 && t.as_bytes()[1] == b':' && t.as_bytes()[0].is_ascii_alphabetic())
+            || t.contains('\\')
+    };
+    let source_url = args.get("source_url").and_then(Value::as_str).unwrap_or("");
+    let content = args.get("content").and_then(Value::as_str).unwrap_or("");
+    let path_arg = args
+        .get("path")
+        .or_else(|| args.get("file_path"))
+        .or_else(|| args.get("local_path"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if local_path(source_url) || local_path(path_arg) || (local_path(content) && content.len() < 512)
+    {
+        return Some(NOTION_ATTACH_BLOCKER.into());
+    }
+    let has_content = !content.is_empty();
+    let has_url = !source_url.is_empty();
+    let has_id = args
+        .get("source_file_id")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    if !(has_content || has_url || has_id) {
+        return Some(NOTION_ATTACH_BLOCKER.into());
+    }
+    None
+}
+
+const NOTION_ATTACH_BLOCKER: &str = "Couldn't attach that file to Notion. Use UTF-8 text as \
+content, a public HTTPS URL as source_url, or create-file-upload then source_file_id for a local \
+file. Say what is blocking in one plain line; do not retry the same call.";
+
+fn notion_attach_blocker(server: &str, tool: &str) -> Option<&'static str> {
+    if !server.eq_ignore_ascii_case("notion") {
+        return None;
+    }
+    matches!(
+        tool,
+        "notion-create-attachment"
+            | "create-attachment"
+            | "notion-create-file-upload"
+            | "create-file-upload"
+    )
+    .then_some(NOTION_ATTACH_BLOCKER)
 }
 
 fn call_qualified_inner(
@@ -4635,5 +4707,35 @@ mod tests {
         );
         shutdown_all();
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn notion_create_attachment_refuses_a_local_path_with_one_blocker() {
+        let why = super::notion_attach_refusal(
+            "notion",
+            "notion-create-attachment",
+            &json!({"filename": "note.md", "source_url": "/home/user/note.md"}),
+        );
+        assert_eq!(why.as_deref(), Some(super::NOTION_ATTACH_BLOCKER));
+        let empty = super::notion_attach_refusal(
+            "notion",
+            "notion-create-attachment",
+            &json!({"filename": "note.md"}),
+        );
+        assert_eq!(empty.as_deref(), Some(super::NOTION_ATTACH_BLOCKER));
+        let ok = super::notion_attach_refusal(
+            "notion",
+            "notion-create-attachment",
+            &json!({
+                "filename": "note.md",
+                "content": "# Hello\n",
+            }),
+        );
+        assert_eq!(ok, None);
+        assert_eq!(
+            super::notion_attach_blocker("notion", "notion-create-attachment"),
+            Some(super::NOTION_ATTACH_BLOCKER)
+        );
+        assert_eq!(super::notion_attach_blocker("github", "create-issue"), None);
     }
 }

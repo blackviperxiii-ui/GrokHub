@@ -299,17 +299,35 @@ pub fn lines(info: &SessionInfo) -> Vec<Line> {
                 }),
             },
             (None, true) => {}
-            (None, false) if assistant => out.push(Line {
-                id: next_id(),
-                role: Role::Assistant,
-                // The reply's chips block was never shown.
-                text: nyx_core::objectives::without_markers(
-                    &nyx_core::split_chip_trailer(&text).0,
-                ),
-                ..Line::default()
-            }),
+            (None, false) if assistant => {
+                // Discarded stubs and leaked steering never become History lines.
+                if nyx_core::hide_from_transcript("assistant", &text) {
+                    continue;
+                }
+                let text = nyx_core::scrub_visible_assistant_text(
+                    &nyx_core::objectives::without_markers(
+                        &nyx_core::split_chip_trailer(&text).0,
+                    ),
+                );
+                if text.trim().is_empty() {
+                    continue;
+                }
+                out.push(Line {
+                    id: next_id(),
+                    role: Role::Assistant,
+                    // The reply's chips block was never shown.
+                    text,
+                    ..Line::default()
+                });
+            }
             (None, false) => {
+                if nyx_core::hide_from_transcript("user", &text) {
+                    continue;
+                }
                 let (reply_to, clean) = nyx_core::chat_meta::parse_reply_context(&text);
+                if clean.trim().is_empty() {
+                    continue;
+                }
                 out.push(Line {
                     id: next_id(),
                     role: Role::User,

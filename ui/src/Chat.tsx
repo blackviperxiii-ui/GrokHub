@@ -323,28 +323,60 @@ export const CHAT_EMPTY = `Ask ${PRODUCT_NAME} anything.`;
 /** The Code tab's agent window, before its first message. */
 export const AGENT_EMPTY = "Tell the agent what to build or fix in this project.";
 export const AGENT_PLACEHOLDER = "Message the agent";
+/** Harness steering and discarded stubs never become chat bubbles (defense in depth). */
+function hideHarnessLine(role: string, text: string): boolean {
+  const t = text.trimStart();
+  if (t.startsWith("<cabin-note>") || t.startsWith("<background-notice>")) return true;
+  if (role === "assistant" && text.trim() === "(previous attempt discarded)") return true;
+  return false;
+}
+
+/** Raw MCP ids in assistant prose read as plain words. */
+function scrubAssistantText(text: string): string {
+  return text.replace(
+    /\b([a-z][a-z0-9_-]*__[a-z][a-z0-9_-]*)\b/g,
+    (id) => {
+      const parts = id.split("__");
+      const rest = parts.slice(1).join("__");
+      const server = parts[0] ?? "";
+      let body = rest;
+      if (server && rest.startsWith(`${server}-`)) body = rest.slice(server.length + 1);
+      else if (server && rest.startsWith(`${server}_`)) body = rest.slice(server.length + 1);
+      const words = body.replace(/[_-]+/g, " ").trim();
+      return words ? words.charAt(0).toUpperCase() + words.slice(1) : id;
+    },
+  );
+}
+
 /** A saved chat's lines as the log shows them. */
 export function itemsFrom(transcript: Transcript): Item[] {
-  return transcript.lines.map((line): Item => {
+  return transcript.lines.flatMap((line): Item[] => {
+    if (hideHarnessLine(line.role, line.text)) return [];
     if (line.role === "user") {
-      return {
-        kind: "user",
-        text: line.text,
-        ...(line.id ? { msgId: line.id } : {}),
-        ...(line.replyTo ? { replyTo: line.replyTo } : {}),
-        ...(line.reactions?.length ? { reactions: line.reactions } : {}),
-      };
+      return [
+        {
+          kind: "user",
+          text: line.text,
+          ...(line.id ? { msgId: line.id } : {}),
+          ...(line.replyTo ? { replyTo: line.replyTo } : {}),
+          ...(line.reactions?.length ? { reactions: line.reactions } : {}),
+        },
+      ];
     }
-    if (line.role === "tools") return { kind: "tools", text: line.text };
-    if (line.role === "thought") return { kind: "thought", text: line.text };
-    return {
-      kind: "assistant",
-      text: line.text,
-      streaming: false,
-      ...(line.unverified?.length ? { unverified: line.unverified } : {}),
-      ...(line.id ? { msgId: line.id } : {}),
-      ...(line.reactions?.length ? { reactions: line.reactions } : {}),
-    };
+    if (line.role === "tools") return [{ kind: "tools", text: line.text }];
+    if (line.role === "thought") return [{ kind: "thought", text: line.text }];
+    const text = scrubAssistantText(line.text);
+    if (!text.trim()) return [];
+    return [
+      {
+        kind: "assistant",
+        text,
+        streaming: false,
+        ...(line.unverified?.length ? { unverified: line.unverified } : {}),
+        ...(line.id ? { msgId: line.id } : {}),
+        ...(line.reactions?.length ? { reactions: line.reactions } : {}),
+      },
+    ];
   });
 }
 
