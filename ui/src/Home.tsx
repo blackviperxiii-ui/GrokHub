@@ -21,7 +21,7 @@ import {
   type TileAction,
   type TileView,
 } from "./api";
-import { ChipRow, useChipRow } from "./Chips";
+import { engineStripChips, QuickChips, useChipRow } from "./Chips";
 import { FollowUpRow } from "./Goals";
 import { HomeEdit } from "./HomeEdit";
 import { GameNote, useNoteStatus } from "./GameNote";
@@ -672,7 +672,18 @@ export function Home({
         <h2>Home</h2>
         {page?.xpBar && <XpBar xp={page.xp} full />}
       </div>
-      <ChipRow chips={row.chips} onTap={tapChip} onHide={row.hide} />
+      <QuickChips
+        chips={engineStripChips(row.chips)}
+        reserve
+        onTap={(item) => {
+          const chip = row.chips.find((c) => c.id === item.id);
+          if (chip) tapChip(chip);
+        }}
+        onHide={(item) => {
+          const chip = row.chips.find((c) => c.id === item.id);
+          if (chip) row.hide(chip);
+        }}
+      />
       {note && (
         <p className="note status--error" role="status">
           {note}{" "}

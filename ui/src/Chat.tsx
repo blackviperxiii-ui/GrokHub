@@ -70,7 +70,7 @@ import {
   type TurnRead,
 } from "./api";
 import { GameNote, useNoteStatus } from "./GameNote";
-import { ChipRow, useChipRow } from "./Chips";
+import { engineStripChips, QuickChips, useChipRow, type StripChip } from "./Chips";
 import { ChatTabs, HangoutHeader } from "./ChatTabs";
 import { GoalAsk } from "./Goals";
 import { ATTACH_MAX, AttachButton, AttachChips, useAttachments } from "./AttachChips";
@@ -114,14 +114,13 @@ import { needsSettings } from "./ui";
 import { SavedCard } from "./SavedCard";
 import { settingAsk } from "./autoSetupApi";
 import { Episode } from "./Episode";
-import { ScreenshotOffer } from "./ScreenshotOffer";
+import { useScreenshotOffer } from "./ScreenshotOffer";
 import { openImport } from "./onboardApi";
 import { SendHoldBar, type SendHoldItem } from "./features/send-hold/SendHoldBar";
-import { ActivityDensityPicker } from "./features/activity-density/ActivityDensityPicker";
+import { ACTIVITY_DENSITY_EVENT } from "./features/activity-density/ActivityDensityPicker";
 import {
   hiddenRows,
   loadActivityDensity,
-  saveActivityDensity,
   showsThinking,
   THINKING_LABEL,
   type ActivityDensity,
@@ -557,7 +556,7 @@ export function applyEvent(items: Item[], event: ChatEvent): Item[] {
             it.kind === "sendHold" && it.id === event.id ? { ...it, state: event.state } : it,
           )
         : [...items, { ...event, since: Date.now() }];
-    // A reply's follow-ups join the chip row under the box (`useChipRow`).
+    // A reply's follow-ups join the QuickChips strip under the header (`useChipRow`).
     default:
       return items;
   }
@@ -1817,6 +1816,25 @@ export function Chat({
     busy,
     active,
   });
+  const shot = useScreenshotOffer({
+    conversationId,
+    active,
+    remote,
+    busy,
+    onAttached: (outcome, prompt) => {
+      attach.adopt([outcome]);
+      if (outcome.staged) {
+        boxUntyped.current = [...boxUntyped.current, prompt];
+        setDraft((now) => (now.trim() ? now : prompt));
+      }
+    },
+  });
+  // Engine + screenshot offer share the header strip. Elicit ReplyChips stay on
+  // the card (still via QuickChips) so Prefill fills that card's box.
+  const stripChips: StripChip[] = useMemo(
+    () => [...shot.chips, ...engineStripChips(row.chips)],
+    [shot.chips, row.chips],
+  );
   const signedOutCard = useSignedOutCard({
     active: items.length === 0 && !busy && !!settings && !settings.hasApiKey && !settings.signedIn,
     remote,
@@ -3410,10 +3428,19 @@ export function Chat({
   function foldTools(key: string, fold: Fold) {
     setToolFolds((now) => ({ ...now, [key]: fold }));
   }
-  function pickDensity(mode: ActivityDensity) {
-    setDensity(mode);
-    saveActivityDensity(mode);
-  }
+  useEffect(() => {
+    function onDensity(event: Event) {
+      const next = (event as CustomEvent<ActivityDensity>).detail;
+      if (typeof next === "string") setDensity(next);
+      else setDensity(loadActivityDensity());
+    }
+    window.addEventListener(ACTIVITY_DENSITY_EVENT, onDensity);
+    window.addEventListener("storage", onDensity);
+    return () => {
+      window.removeEventListener(ACTIVITY_DENSITY_EVENT, onDensity);
+      window.removeEventListener("storage", onDensity);
+    };
+  }, []);
 
   // The "…" bubble shows only while nothing else in the log is moving.
   const last = items[items.length - 1];
@@ -3600,7 +3627,29 @@ export function Chat({
           <HangoutHeader mode={hangoutMode} onMode={pickHangout} />
         </>
       )}
-      {!embedded && <ActivityDensityPicker mode={density} onMode={pickDensity} />}
+      <QuickChips
+        chips={stripChips}
+        busy={busy || shot.busy}
+        keys={active}
+        reserve
+        onTap={(item) => {
+          if (item.id.startsWith("shot:")) {
+            shot.onTap(item.id);
+            return;
+          }
+          const chip = row.chips.find((c) => c.id === item.id);
+          if (chip) tapChip(chip);
+        }}
+        onHide={(item) => {
+          const chip = row.chips.find((c) => c.id === item.id);
+          if (chip) row.hide(chip);
+        }}
+      />
+      {shot.note && (
+        <p className="note warn" role="status">
+          {shot.note}
+        </p>
+      )}
       <Inbox
         onOpenChat={openChat}
       />
@@ -3766,19 +3815,6 @@ export function Chat({
           else setNextUp((now) => ({ text, n: (now?.n ?? 0) + 1 }));
         }}
       />
-      <ScreenshotOffer
-        conversationId={conversationId}
-        active={active}
-        remote={remote}
-        busy={busy}
-        onAttached={(outcome, prompt) => {
-          attach.adopt([outcome]);
-          if (outcome.staged) {
-            boxUntyped.current = [...boxUntyped.current, prompt];
-            setDraft((now) => (now.trim() ? now : prompt));
-          }
-        }}
-      />
       <AttachChips files={attach.files} note={attach.note} onRemove={attach.remove} busy={busy} />
       {!remote && <VoiceCaption text={voice.caption} state={voice.state} />}
       {!remote && <VoiceLine text={voice.state === "off" ? micLine : voice.line} />}
@@ -3929,7 +3965,6 @@ export function Chat({
         <GoalAsk key={goalAsk.id} id={goalAsk.id} title={goalAsk.title} onDone={() => setGoalAsk(null)} />
       ) : null}
       {!remote && <BudgetCard busy={busy} onOpenSettings={onOpenSettings} />}
-      <ChipRow chips={row.chips} busy={busy} keys={active} onTap={tapChip} onHide={row.hide} />
       {noteSaved && (
         <p className="note" role="status">
           {noteSaved}

@@ -2,6 +2,12 @@ import { useEffect, useEffectEvent, useState, type FormEvent } from "react";
 import { getBehavior, saveBehavior, type Behavior as Shape, type BehaviorPage, type Lane } from "./api";
 import { PRODUCT_NAME } from "./brand";
 import { ChangeRows } from "./ChangeRows";
+import { ActivityDensityPicker } from "./features/activity-density/ActivityDensityPicker";
+import {
+  loadActivityDensity,
+  saveActivityDensity,
+  type ActivityDensity,
+} from "./features/activity-density/density";
 import { BackupsPanel } from "./features/backups/BackupsPanel";
 import { SelfImprove } from "./SelfImprove";
 import { Toggle } from "./Toggle";
@@ -10,7 +16,9 @@ export const AUTOCOMPLETE_NOTE =
   "Muted ghost text finishes your line in the composer; Tab accepts. Off by default.";
 export const COMPOSER_GLOW_NOTE = "Soft light around the composer while a reply comes in. Off by default.";
 export const SUGGESTIONS_NOTE =
-  "A few next steps to tap, under the box, on Home and after replies. They learn from what you pick.";
+  "A few next steps to tap under the chat header, on Home and after replies. They learn from what you pick.";
+export const ACTIVITY_DENSITY_NOTE =
+  "How much tool and thinking activity the chat log shows. Formerly under the chat header.";
 export const LANE_NOTE =
   "When two suggestions in a chat are close, the one on this side goes first. A much stronger one still leads.";
 const LANES: { value: Lane; label: string }[] = [
@@ -48,6 +56,7 @@ export function Behavior({
   const [start, setStart] = useState("");
   const [end, setEnd] = useState("");
   const [note, setNote] = useState<string | null>(null);
+  const [density, setDensity] = useState<ActivityDensity>(loadActivityDensity);
 
   function show(next: BehaviorPage) {
     setPage(next);
@@ -159,6 +168,14 @@ export function Behavior({
         Composer glow
       </Toggle>
       <p className="note">{COMPOSER_GLOW_NOTE}</p>
+      <ActivityDensityPicker
+        mode={density}
+        onMode={(mode) => {
+          setDensity(mode);
+          saveActivityDensity(mode);
+        }}
+      />
+      <p className="note">{ACTIVITY_DENSITY_NOTE}</p>
       {dock && (
         <>
           <h2>Pages</h2>

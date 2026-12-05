@@ -1259,7 +1259,7 @@ describe("Chat", () => {
     expect(await screen.findByText(ASK_TRACKED)).toBeInTheDocument();
   });
 
-  it("a reply's follow-ups join the row under the box, and a tap sends one in its reply's mode", async () => {
+  it("a reply's follow-ups join the QuickChips strip, and a tap sends one in its reply's mode", async () => {
     let finish = holdTurn();
     render(<Chat onOpenSettings={() => {}} />);
     const id = await startTurn("the build failed");
@@ -1280,7 +1280,12 @@ describe("Chat", () => {
       within(row)
         .getAllByRole("button")
         .filter((b) => !b.getAttribute("aria-label")?.startsWith("Hide"));
-    expect(taps().map((b) => b.textContent)).toEqual(["Fix the cause", "Add a test", "Explain it"]);
+    expect(taps().map((b) => b.textContent)).toEqual([
+      "Fix the cause",
+      "Add a test",
+      "Explain it",
+      "Fourth",
+    ]);
     expect(taps()[0]).toHaveAttribute("title", "Why this? Suggested in the reply  (Alt+1)");
     finish = holdTurn();
     await userEvent.click(within(row).getByRole("button", { name: "Fix the cause" }));
@@ -3477,6 +3482,8 @@ describe("Chat activity density", () => {
     api.getSettings.mockReset().mockResolvedValue(SETTINGS);
     api.getStartChat.mockReset().mockResolvedValue(null);
     api.steerChat.mockReset().mockResolvedValue(true);
+    api.quickChips.mockReset().mockResolvedValue([]);
+    api.chipOutcome.mockReset().mockResolvedValue(true);
     api.handler = null;
     localStorage.clear();
   });
@@ -3497,20 +3504,16 @@ describe("Chat activity density", () => {
     return { id, finish };
   }
 
-  function pick(label: string) {
-    return userEvent.selectOptions(screen.getByRole("combobox", { name: "Activity log" }), label);
+  async function setDensity(mode: string) {
+    localStorage.setItem("shell.activityDensity", mode);
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent("shell-activity-density", { detail: mode }));
+    });
   }
 
-  it("offers exactly the four modes and starts on Show all", async () => {
+  it("chat header has no Activity log select", () => {
     render(<Chat onOpenSettings={() => {}} />);
-    const select = screen.getByRole("combobox", { name: "Activity log" });
-    expect(within(select).getAllByRole("option").map((o) => o.textContent)).toEqual([
-      "Show all",
-      "Hide successful",
-      "Hide all",
-      "Zen",
-    ]);
-    expect(select).toHaveValue("all");
+    expect(screen.queryByRole("combobox", { name: "Activity log" })).toBeNull();
   });
 
   it("Show all keeps the prompt, the intermediate message, the tool group and the reply", async () => {
@@ -3523,7 +3526,7 @@ describe("Chat activity density", () => {
 
   it("Hide successful keeps the running and the failed tool and drops the finished one", async () => {
     await turnWithTools();
-    await pick("Hide successful");
+    await setDensity("hide-successful");
     expect(screen.getByText("Used 2 tools")).toBeVisible();
     await userEvent.click(screen.getByRole("button", { name: "Expand" }));
     expect(screen.getByText("grep_files")).toBeVisible();
@@ -3537,7 +3540,7 @@ describe("Chat activity density", () => {
     render(<Chat onOpenSettings={() => {}} />);
     const id = await startTurn("quiet");
     emit(id, { kind: "tool", id: "t1", title: "read_file", status: "completed", detail: "" });
-    await pick("Hide successful");
+    await setDensity("hide-successful");
     expect(document.querySelector('[data-role="tools"]')).toBeNull();
     emit(id, { kind: "done", stop: "end_turn" });
     finish();
@@ -3546,7 +3549,7 @@ describe("Chat activity density", () => {
   it("Hide all drops every tool card, shows Thinking while the turn runs and clears it at the end", async () => {
     const { id, finish } = await turnWithTools();
     emit(id, { kind: "tool", id: "t-last", title: "list_dir", status: "running", detail: "" });
-    await pick("Hide all");
+    await setDensity("hide-all");
     expect(document.querySelector('[data-role="tools"]')).toBeNull();
     expect(document.querySelector(".card.tool")).toBeNull();
     expect(screen.getByRole("status")).toHaveTextContent("Thinking…");
@@ -3560,7 +3563,7 @@ describe("Chat activity density", () => {
     const { id, finish } = await turnWithTools();
     emit(id, { kind: "done", stop: "end_turn" });
     finish();
-    await pick("Zen");
+    await setDensity("zen");
     expect(screen.getByText("do things")).toBeVisible();
     expect(screen.getByText("All finished.")).toBeVisible();
     expect(screen.queryByText("Looking around.")).toBeNull();
@@ -3581,7 +3584,7 @@ describe("Chat activity density", () => {
     emit(id, { kind: "text", text: "Second answer." });
     emit(id, { kind: "done", stop: "end_turn" });
     finish();
-    await pick("Zen");
+    await setDensity("zen");
     expect(screen.getByText("initial task")).toBeVisible();
     expect(screen.getByText("First answer.")).toBeVisible();
     expect(screen.getByText("also check tests")).toBeVisible();
@@ -3591,12 +3594,10 @@ describe("Chat activity density", () => {
   });
 
   it("the chosen mode is stored and read back after a restart", async () => {
-    const first = render(<Chat onOpenSettings={() => {}} />);
-    await pick("Zen");
-    expect(localStorage.getItem("shell.activityDensity")).toBe("zen");
-    first.unmount();
+    localStorage.setItem("shell.activityDensity", "zen");
     render(<Chat onOpenSettings={() => {}} />);
-    expect(screen.getByRole("combobox", { name: "Activity log" })).toHaveValue("zen");
+    expect(screen.queryByRole("combobox", { name: "Activity log" })).toBeNull();
+    expect(localStorage.getItem("shell.activityDensity")).toBe("zen");
   });
 
   it("ignores Enter during IME composition in composer and find bar", async () => {

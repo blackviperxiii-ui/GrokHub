@@ -1,9 +1,10 @@
-// The composer's screenshot offer (the cabin's screenshot_offer_ui): with
-// Settings → Behavior → Screenshot explain on, a screenshot saved in the last
-// two minutes shows "Explain this?" above the composer. A tap attaches it and
+// Screenshot offer (the cabin's screenshot_offer_ui): with Settings → Behavior
+// → Screenshot explain on, a screenshot saved in the last two minutes feeds
+// "Explain this?" into the shared QuickChips strip. A tap attaches it and
 // fills an empty composer; nothing is sent until the person sends.
 import { useEffect, useState } from "react";
 import type { StageOutcome } from "./api";
+import { QuickChips, type StripChip } from "./Chips";
 import {
   dismissScreenshotOffer,
   explainScreenshotOffer,
@@ -17,7 +18,15 @@ import { inShell } from "./transport";
 /** How often the folders are looked at while Chat is open (the cabin's tick). */
 export const SHOT_POLL_MS = 30_000;
 
-export function ScreenshotOffer({
+export type ShotStrip = {
+  chips: StripChip[];
+  busy: boolean;
+  note: string | null;
+  onTap: (id: string) => void;
+};
+
+/** Offer state for merging into Chat's QuickChips strip (Order 0.0897). */
+export function useScreenshotOffer({
   conversationId,
   active,
   remote,
@@ -25,14 +34,11 @@ export function ScreenshotOffer({
   onAttached,
 }: {
   conversationId: string;
-  /** The Chat tab shows. */
   active: boolean;
-  /** The web app: the screenshots are on the other computer. */
   remote: boolean;
   busy: boolean;
-  /** The picture went to the composer's tray (or why it didn't). */
   onAttached: (outcome: StageOutcome, prompt: string) => void;
-}) {
+}): ShotStrip {
   const [offer, setOffer] = useState<ScreenshotOfferChip | null>(null);
   const [working, setWorking] = useState(false);
   const [note, setNote] = useState<string | null>(null);
@@ -54,7 +60,6 @@ export function ScreenshotOffer({
     }
     look();
     const timer = window.setInterval(look, SHOT_POLL_MS);
-    // Coming back to the window right after taking a screenshot.
     window.addEventListener("focus", look);
     document.addEventListener("visibilitychange", look);
     return () => {
@@ -65,15 +70,14 @@ export function ScreenshotOffer({
     };
   }, [watching]);
 
-  if (!watching || !offer) return null;
-  const shown = offer;
+  const shown = watching ? offer : null;
 
-  async function explain() {
+  async function explain(current: ScreenshotOfferChip) {
     setWorking(true);
     setNote(null);
     try {
       const outcome = await explainScreenshotOffer(conversationId);
-      onAttached(outcome, shown.prompt);
+      onAttached(outcome, current.prompt);
       if (outcome.staged) setOffer(null);
       else setNote(outcome.error);
     } catch (err) {
@@ -91,25 +95,61 @@ export function ScreenshotOffer({
     void dismissScreenshotOffer().catch(() => {});
   }
 
+  if (!shown) {
+    return { chips: [], busy: false, note: null, onTap: () => {} };
+  }
+
+  const chips: StripChip[] = [
+    {
+      id: "shot:explain",
+      label: working ? "Attaching…" : shown.label,
+      title: shown.name,
+      primary: true,
+      hideable: false,
+    },
+    {
+      id: "shot:dismiss",
+      label: shown.dismiss,
+      quiet: true,
+      hideable: false,
+    },
+  ];
+
+  return {
+    chips,
+    busy: busy || working,
+    note,
+    onTap: (id) => {
+      if (id === "shot:explain") void explain(shown);
+      else notNow();
+    },
+  };
+}
+
+/** Standalone strip for tests and non-Chat hosts. */
+export function ScreenshotOffer({
+  conversationId,
+  active,
+  remote,
+  busy,
+  onAttached,
+}: {
+  conversationId: string;
+  active: boolean;
+  remote: boolean;
+  busy: boolean;
+  onAttached: (outcome: StageOutcome, prompt: string) => void;
+}) {
+  const shot = useScreenshotOffer({ conversationId, active, remote, busy, onAttached });
+  if (shot.chips.length === 0 && !shot.note) return null;
   return (
-    <div className="attach-chips" role="group" aria-label="New screenshot">
-      <button
-        type="button"
-        className="chip"
-        title={shown.name}
-        disabled={busy || working}
-        onClick={() => void explain()}
-      >
-        {working ? "Attaching…" : shown.label}
-      </button>
-      <button type="button" className="chip" disabled={working} onClick={notNow}>
-        {shown.dismiss}
-      </button>
-      {note && (
+    <>
+      <QuickChips chips={shot.chips} label="New screenshot" busy={shot.busy} keys={false} onTap={(c) => shot.onTap(c.id)} />
+      {shot.note && (
         <p className="note warn" role="status">
-          {note}
+          {shot.note}
         </p>
       )}
-    </div>
+    </>
   );
 }
