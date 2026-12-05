@@ -1,11 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { applyCachedTheme, applyTheme } from "./theme";
+import { applyCachedTheme, applyHostOs, applyTheme } from "./theme";
 import indexHtml from "../index.html?raw";
 
 afterEach(() => {
   vi.unstubAllGlobals();
   localStorage.clear();
   delete document.documentElement.dataset.theme;
+  delete document.documentElement.dataset.os;
   document.querySelector('meta[name="theme-color"]')?.remove();
 });
 
@@ -38,6 +39,15 @@ describe("theme", () => {
     expect(indexHtml).toContain('<link rel="icon" type="image/svg+xml" href="../brand/app-icon.svg" />');
     expect(indexHtml).toContain('<meta name="color-scheme" content="light dark" />');
     expect(indexHtml).toContain('<meta name="theme-color" content="#0b0b0d" />');
+  });
+
+  it("tags the host OS on <html> for CSS (Linux drops backdrop blur)", () => {
+    applyHostOs("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36");
+    expect(document.documentElement.dataset.os).toBe("linux");
+    applyHostOs("Mozilla/5.0 (Windows NT 10.0; Win64; x64)");
+    expect(document.documentElement.dataset.os).toBe("windows");
+    applyHostOs("Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0)");
+    expect(document.documentElement.dataset.os).toBe("macos");
   });
 
   it("syncs theme-color when OS color scheme changes under system theme", () => {
