@@ -324,9 +324,10 @@ fn draft_fact(drafter: &str, decision: ld::Decision) -> String {
         ld::Decision::Held(why) => {
             format!("Draft model {drafter}: held back until its speed test passes, because {why}.")
         }
-        ld::Decision::NoRoom => {
-            format!("Draft model {drafter}: no room beside the model, so a smaller model runs.")
-        }
+        ld::Decision::NoRoom => format!(
+            "Draft model {drafter}: off, because {}.",
+            local_spec::DRAFT_NO_ROOM
+        ),
     }
 }
 
@@ -354,7 +355,7 @@ mod tests {
         );
         assert_eq!(
             draft_fact(d, ld::Decision::NoRoom),
-            "Draft model Gemma 4 12B draft model: no room beside the model, so a smaller model runs."
+            "Draft model Gemma 4 12B draft model: off, because the draft model doesn't fit beside the model on this computer."
         );
     }
 

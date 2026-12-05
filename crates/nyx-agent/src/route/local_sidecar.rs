@@ -2081,7 +2081,8 @@ fn load_for(
                 let ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
                 // A stand-in loaded another file than the one measured.
                 let cached = cached.filter(|_| model == measured);
-                let detail = super::local_warm::start_detail(name.as_deref(), cached);
+                let draft = side.launch.as_ref().and_then(|l| l.draft.as_deref());
+                let detail = super::local_warm::start_detail(name.as_deref(), cached, draft);
                 health::log_to(config_dir, "start", detail.as_deref(), Some(ms));
                 super::local_warm::note_loaded();
                 if let Some(a) = side.launch.clone() {
@@ -2133,8 +2134,7 @@ type Started = (
 );
 
 /// [`start`], and a smaller model on disk in its place when the start ran
-/// out of memory (one step) or the model and its drafter don't fit (smaller
-/// models until a pair fits). `home` is the Settings pick. Returns what
+/// out of memory (one step). `home` is the Settings pick. Returns what
 /// started, the model it loaded and why it stands in; a server that started
 /// keeps the models refused on the way. `vision` starts the model with its
 /// vision projector first ([`start_seeing`]).
@@ -2159,14 +2159,13 @@ fn start_or_stand_in(
             return with_holds(started, holds);
         }
     }
-    let picked = paths.model.clone();
     let disk = on_disk(config_dir);
     let mut walk: Option<StandIn> = None;
     let mut refused = super::local_swap::Refusals::default();
     let mut started = start(&paths);
     while let Err(e) = &started {
-        // Heavy skills must not walk down to a weaker model after an OOM or
-        // pair-fit miss; the confirm card owns that choice.
+        // Heavy skills must not walk down to a weaker model after an OOM;
+        // the confirm card owns that choice.
         if super::local_swap::heavy_no_downgrade() {
             break;
         }
@@ -2174,24 +2173,15 @@ fn start_or_stand_in(
         let Some((model, why)) = next_step(e, &paths.model, &disk, oom_before) else {
             break;
         };
-        let hold = autoconfig::take_refusal(&paths.model)
-            .filter(|_| e.starts_with(autoconfig::PAIR_NO_ROOM))
-            .map_or(
-                super::local_swap::Hold::UntilUnload,
-                super::local_swap::Hold::Pair,
-            );
-        refused.models.push((paths.model.clone(), hold));
+        refused
+            .models
+            .push((paths.model.clone(), super::local_swap::Hold::UntilUnload));
         health::log_to(config_dir, health::start_failure(e), Some(e), None);
         walk = Some(why);
         let label = stand_in_label(&model, home, planned, walk);
         health::log_to(config_dir, "swap", Some(&swap_note(&model, label)), None);
         paths.model = model;
         started = start(&paths);
-    }
-    if let Err(e) = &started {
-        if e.starts_with(autoconfig::PAIR_NO_ROOM) {
-            started = Err(pair_no_room_error(&picked, e));
-        }
     }
     if let Ok(side) = started.as_mut() {
         note_pick_refused(home, &paths.model, &refused);
@@ -2342,42 +2332,20 @@ pub fn stand_in_for_refused(pick: &Path) -> Option<PathBuf> {
         .map(|(_, s)| s.clone())
 }
 
-/// The model to try after `failed` gave `err`, and why it stands in: a
-/// smaller model for a pair that doesn't fit, or one that ran out of memory.
-fn stand_in_for(
-    err: &str,
-    failed: &Path,
-    disk: &[(&'static LocalModel, PathBuf)],
-) -> Option<(PathBuf, super::local_swap::StandIn)> {
-    use super::local_swap::StandIn;
-    let why = if err.starts_with(autoconfig::PAIR_NO_ROOM) {
-        StandIn::Tight
-    } else if err.starts_with(OUT_OF_MEMORY) {
-        StandIn::OutOfMemory
-    } else {
-        return None;
-    };
-    super::local_swap::out_of_memory_stand_in(failed, disk).map(|m| (m, why))
-}
-
-/// One step of [`start_or_stand_in`]'s walk after `failed` gave `err`. Out
-/// of memory steps down once: after it (`oom_before`) a second one stops the
-/// walk, and a pair that doesn't fit still steps as
-/// [`StandIn::OutOfMemory`](super::local_swap::StandIn::OutOfMemory), so the
-/// planner holds the stand-in until the next unload.
+/// One step of [`start_or_stand_in`]'s walk after `failed` gave `err`: a
+/// smaller model on disk when it ran out of memory, once. After one
+/// (`oom_before`) the walk stops.
 fn next_step(
     err: &str,
     failed: &Path,
     disk: &[(&'static LocalModel, PathBuf)],
     oom_before: bool,
 ) -> Option<(PathBuf, super::local_swap::StandIn)> {
-    use super::local_swap::StandIn;
-    let (model, why) = stand_in_for(err, failed, disk)?;
-    match (why, oom_before) {
-        (StandIn::OutOfMemory, true) => None,
-        (_, true) => Some((model, StandIn::OutOfMemory)),
-        _ => Some((model, why)),
+    if oom_before || !err.starts_with(OUT_OF_MEMORY) {
+        return None;
     }
+    super::local_swap::out_of_memory_stand_in(failed, disk)
+        .map(|m| (m, super::local_swap::StandIn::OutOfMemory))
 }
 
 /// Why `model` runs instead of the pick `home`: the plan's reason
@@ -2401,27 +2369,6 @@ fn stand_in_label(
         (Some(m), Some(h)) if m > h => planned,
         _ => Some(why),
     }
-}
-
-/// The error when no model on disk fits with its drafter; `err` is the last
-/// refusal, which may name the Settings GPU layers override as the cause.
-fn pair_no_room_error(picked: &Path, err: &str) -> String {
-    let name = super::local_swap::catalog_for(picked).map_or_else(
-        || {
-            picked
-                .file_stem()
-                .map_or_else(|| "the model".into(), |s| s.to_string_lossy().into_owned())
-        },
-        |m| m.name.to_string(),
-    );
-    if err.contains(autoconfig::PAIR_OVERRIDE) {
-        return format!(
-            "There isn't room for {name} and its draft model together, because the GPU layers setting in Settings → Local model keeps part of the model off the GPU, and no smaller model on disk fits with its draft. Clear the GPU layers setting, or download a smaller model."
-        );
-    }
-    format!(
-        "There isn't room for {name} and its draft model together, and no smaller model on disk fits with its draft. Close some apps, or download a smaller model in Settings → Local model."
-    )
 }
 
 /// Wakes loads waiting for another load to finish (see [`load`]).
@@ -2932,16 +2879,13 @@ fn swap_plan_for(
     let on_disk = on_disk(config_dir);
     let (home, explicit_pick) =
         resolve_requested_home(config_dir, default_home, requested_model, &on_disk, running);
-    // Background work never loads a model, so it sizes no pairs (and never
-    // asks the engine for its flags).
+    // Background work never loads a model, so it never asks the engine
+    // which models can see pictures.
     let binary = match running {
         _ if want_need(want) == super::local_scale::Need::Background => None,
         Some(s) => Some(s.binary.clone()),
         None => resolve_paths(config_dir).map(|p| p.binary),
     };
-    let paired = binary
-        .as_deref()
-        .map_or_else(Vec::new, |b| autoconfig::pair_view(b, &on_disk));
     let now_ms = unix_ms();
     let scale = super::local_scale::scale_now(now_ms);
     let (loaded_paired, refused) = running_view(running, super::local_scale::room_at(now_ms));
@@ -2959,7 +2903,6 @@ fn swap_plan_for(
         home: &home,
         loaded,
         on_disk: &on_disk,
-        paired: &paired,
         loaded_paired,
         refused: &refused,
         low_battery: super::local::low_battery(),
@@ -3126,14 +3069,11 @@ fn want_chat(want: Want) -> Option<super::local_scale::ChatTier> {
 /// idle tick's RAM-warm.
 fn best_model_for(config_dir: &Path, home: &Path, kind: TaskKind) -> Option<PathBuf> {
     let on_disk = on_disk(config_dir);
-    let paired = resolve_paths(config_dir)
-        .map_or_else(Vec::new, |p| autoconfig::pair_view(&p.binary, &on_disk));
     let marks = super::local_task::marks(config_dir);
     match super::local_swap::plan(super::local_swap::Now {
         home,
         loaded: None,
         on_disk: &on_disk,
-        paired: &paired,
         loaded_paired: false,
         refused: &[],
         low_battery: super::local::low_battery(),

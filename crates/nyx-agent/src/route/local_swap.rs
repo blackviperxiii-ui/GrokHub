@@ -400,9 +400,6 @@ pub struct Now<'a> {
     pub loaded: Option<(&'a Path, Option<StandIn>)>,
     /// The chat models on disk, with their files.
     pub on_disk: &'a [(&'static LocalModel, PathBuf)],
-    /// The ids of the models on disk that launch with a drafter file (see
-    /// `local_autoconfig::pair_view`): they need room for both.
-    pub paired: &'a [&'static str],
     /// What runs loaded a drafter file beside it.
     pub loaded_paired: bool,
     /// Models a start refused since the last unload, still holding (see
@@ -506,21 +503,20 @@ impl Refusals {
     }
 }
 
-/// MB `m` needs: with its drafter when it launches with one. The planner
-/// only filters: the launch decides whether a pair fits, so this errs on the
-/// side of trying.
-fn need(n: &Now<'_>, m: &LocalModel) -> u64 {
-    nyx_core::local_draft::pair_mb(m, n.paired.contains(&m.id))
+/// MB `m` needs alone: a drafter that doesn't fit beside it stays off at
+/// launch, so it never makes the planner pick a smaller model.
+fn need(m: &LocalModel) -> u64 {
+    nyx_core::local_draft::pair_mb(m, false)
 }
 
 /// `m` fits once `resident` MB are freed, with `headroom` to spare.
-fn fits(n: &Now<'_>, m: &LocalModel, room: &Room, resident: u64, headroom: u64) -> bool {
-    local_scale::fits(need(n, m), room, resident, headroom)
+fn fits(m: &LocalModel, room: &Room, resident: u64, headroom: u64) -> bool {
+    local_scale::fits(need(m), room, resident, headroom)
 }
 
 /// `m`'s rough speed once `resident` MB are freed.
-fn speed(n: &Now<'_>, m: &LocalModel, room: &Room, resident: u64) -> u32 {
-    local_scale::est_tok_s(m, need(n, m), room, resident)
+fn speed(m: &LocalModel, room: &Room, resident: u64) -> u32 {
+    local_scale::est_tok_s(m, need(m), room, resident)
 }
 
 /// What runs still fits, sized by what it really loaded.
@@ -725,9 +721,7 @@ fn surface_fallback_target(n: &Now<'_>, home_path: PathBuf) -> (PathBuf, Option<
         .filter(|(m, p)| {
             coding_ok(m)
                 && !n.refused.contains(p)
-                && n.scale
-                    .room
-                    .is_none_or(|room| fits(n, m, &room, resident, 0))
+                && n.scale.room.is_none_or(|room| fits(m, &room, resident, 0))
         })
         .cloned()
         .collect();
@@ -877,10 +871,8 @@ fn target(n: &Now<'_>) -> (PathBuf, Option<StandIn>) {
                 .on_disk
                 .iter()
                 .filter(|(m, p)| m.run_mb > home.run_mb && coding_ok(m) && !n.refused.contains(p))
-                .filter(|(m, _)| fits(n, m, &room, resident, local_scale::HEADROOM_MB))
-                .filter(|(m, _)| {
-                    speed(n, m, &room, resident) >= local_scale::PERFORMANCE_FLOOR_TOK_S
-                })
+                .filter(|(m, _)| fits(m, &room, resident, local_scale::HEADROOM_MB))
+                .filter(|(m, _)| speed(m, &room, resident) >= local_scale::PERFORMANCE_FLOOR_TOK_S)
                 .max_by_key(|(m, _)| m.run_mb);
             if let Some((_, p)) = bigger {
                 return (p.clone(), Some(StandIn::Performance));
@@ -890,7 +882,7 @@ fn target(n: &Now<'_>) -> (PathBuf, Option<StandIn>) {
         // smaller model that fits with its own (or alone, without one).
         // A heavy skill without LocalAnyway never takes that silent step-down.
         // Code local-only only steps to another coding-tagged model.
-        if !fits(n, home, &room, resident, 0) {
+        if !fits(home, &room, resident, 0) {
             if heavy_no_downgrade() {
                 return (home_path, Some(StandIn::Tight));
             }
@@ -898,7 +890,7 @@ fn target(n: &Now<'_>) -> (PathBuf, Option<StandIn>) {
                 .on_disk
                 .iter()
                 .filter(|(m, p)| m.run_mb < home.run_mb && coding_ok(m) && !n.refused.contains(p))
-                .filter(|(m, _)| fits(n, m, &room, resident, 0))
+                .filter(|(m, _)| fits(m, &room, resident, 0))
                 .max_by_key(|(m, _)| m.run_mb);
             if let Some((_, p)) = fitting {
                 return (p.clone(), Some(StandIn::Tight));
@@ -974,7 +966,7 @@ fn chat_target(
         SpeedQuality::Balanced => return None,
         SpeedQuality::Speed => {
             let rate = |m: &LocalModel| match &room {
-                Some(r) => speed(n, m, r, resident),
+                Some(r) => speed(m, r, resident),
                 None => m.tok_s.cpu,
             };
             n.on_disk
@@ -984,7 +976,7 @@ fn chat_target(
                         && coding_ok_for(m, only_coding)
                         && !n.refused.contains(p)
                 })
-                .filter(|(m, _)| room.is_none_or(|r| fits(n, m, &r, resident, 0)))
+                .filter(|(m, _)| room.is_none_or(|r| fits(m, &r, resident, 0)))
                 .max_by(|(a, _), (b, _)| rate(a).cmp(&rate(b)).then(b.run_mb.cmp(&a.run_mb)))?
         }
         // A low battery still wins over a Performance ask: nothing bigger
@@ -999,10 +991,8 @@ fn chat_target(
                         && coding_ok_for(m, only_coding)
                         && !n.refused.contains(p)
                 })
-                .filter(|(m, _)| fits(n, m, &room, resident, local_scale::HEADROOM_MB))
-                .filter(|(m, _)| {
-                    speed(n, m, &room, resident) >= local_scale::PERFORMANCE_FLOOR_TOK_S
-                })
+                .filter(|(m, _)| fits(m, &room, resident, local_scale::HEADROOM_MB))
+                .filter(|(m, _)| speed(m, &room, resident) >= local_scale::PERFORMANCE_FLOOR_TOK_S)
                 .max_by_key(|(m, _)| m.run_mb)?
         }
     };
@@ -1010,14 +1000,13 @@ fn chat_target(
     Some((p.clone(), why))
 }
 
-/// MB `m` needs with its vision projector beside it and its drafter (when
-/// it launches with one), from the catalog.
-fn vision_mb(n: &Now<'_>, m: &LocalModel) -> u64 {
+/// MB `m` needs with its vision projector beside it, from the catalog.
+fn vision_mb(m: &LocalModel) -> u64 {
     let projector = m
         .projector
         .and_then(local_setup::model_by_id)
         .map_or(0, |v| v.run_mb);
-    need(n, m) + projector
+    need(m) + projector
 }
 
 /// What a picture loads: the chat's newest message carries a picture the
@@ -1067,7 +1056,7 @@ fn vision_plan_with(n: &Now<'_>, seeing: &[&'static str], only_coding: bool) -> 
     let fits = |m: &LocalModel| {
         n.scale
             .room
-            .is_none_or(|room| local_scale::fits(vision_mb(n, m), &room, resident, 0))
+            .is_none_or(|room| local_scale::fits(vision_mb(m), &room, resident, 0))
     };
     if sees(&target) && free_to_load(&target) && fits(t) {
         return load(target, why);
@@ -1170,10 +1159,10 @@ fn may_run(
         Some(room) if m.run_mb > home.run_mb => {
             !n.scale.saving
                 && local_scale::performance_ready(room)
-                && fits(n, m, room, resident, local_scale::HEADROOM_MB)
-                && speed(n, m, room, resident) >= local_scale::PERFORMANCE_FLOOR_TOK_S
+                && fits(m, room, resident, local_scale::HEADROOM_MB)
+                && speed(m, room, resident) >= local_scale::PERFORMANCE_FLOOR_TOK_S
         }
-        Some(room) => fits(n, m, room, resident, 0),
+        Some(room) => fits(m, room, resident, 0),
         None => m.run_mb <= home.run_mb,
     }
 }
@@ -1279,7 +1268,7 @@ fn best_uncensored(n: &Now<'_>) -> Option<PathBuf> {
         n.scale
             .room
             .as_ref()
-            .is_none_or(|room| fits(n, m, room, resident, 0))
+            .is_none_or(|room| fits(m, room, resident, 0))
     };
     let pick = |only_fitting: bool| {
         n.on_disk

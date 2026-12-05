@@ -1,9 +1,9 @@
 //! Speculative decoding for the sidecar (`nyx_core::local_draft` holds the
 //! pairs and the gates). [`pairing`] finds the model's drafter: its own MTP
 //! heads when the engine can use them, else the catalog drafter (or any GGUF
-//! in `models/drafters/` with the same tokenizer). A paired model always
-//! loads with its drafter; [`plan`] refuses the launch ([`Decision::NoRoom`])
-//! when both don't fit, so a smaller model runs instead.
+//! in `models/drafters/` with the same tokenizer). A paired model loads with
+//! its drafter when both fit; when they don't, [`plan`] turns the drafter off
+//! ([`DRAFT_NO_ROOM`]) and the model starts alone.
 //! [`run_bench`] is that speed test: one reply without the drafter, one with,
 //! and the verdict is stored per device.
 
@@ -386,13 +386,20 @@ pub fn pairing(
     })
 }
 
+/// Why a paired model starts without its drafter: the two don't fit together.
+pub const DRAFT_NO_ROOM: &str = "the draft model doesn't fit beside the model on this computer";
+
+/// [`DRAFT_NO_ROOM`] when the Settings GPU layers override is what keeps part
+/// of the model off the GPU, where a pair only runs whole.
+pub const DRAFT_OVERRIDE: &str = "the GPU layers override keeps part of the model off the GPU";
+
 /// The draft for one launch.
 pub fn plan(l: &Launch) -> Plan {
     plan_with(l, pairing(l.flags, l.model, l.meta, l.tune_dir, l.device))
 }
 
 /// [`plan`] for a [`pairing`] already found: a paired model drafts whenever
-/// both fit, and is refused ([`Decision::NoRoom`]) when they don't.
+/// both fit, and starts alone ([`DRAFT_NO_ROOM`]) when they don't.
 pub fn plan_with(l: &Launch, pairing: Pairing) -> Plan {
     if force() == Some(false) {
         return Plan::off("the speed test is timing the model alone");
@@ -416,6 +423,7 @@ pub fn plan_with(l: &Launch, pairing: Pairing) -> Plan {
     // times it against the model alone.
     let decision = match (decision, hold_reason(l.profile, on_gpu)) {
         (Decision::NeedsTest, Some(why)) => Decision::Held(why),
+        (Decision::NoRoom, _) => Decision::Off(DRAFT_NO_ROOM),
         (d, _) => d,
     };
     let draft = matches!(decision, Decision::On | Decision::NeedsTest).then(|| DraftArgs {
@@ -614,7 +622,7 @@ pub fn tick_auto_test(config_dir: &Path, q: &ld::Quiet) {
         return;
     };
     let timed = timed_model(&paths);
-    let pick_refused = timed != paths.model || pair_wont_start(&paths);
+    let pick_refused = timed != paths.model;
     let needs = autoconfig::draft_plan_with(&paths.binary, &timed, fresh_free())
         .is_some_and(|p| matches!(p.decision, Decision::NeedsTest | Decision::Held(_)));
     // Then the model a game swaps to, timed in the gaming setup now, while
@@ -705,13 +713,6 @@ fn timed_model(paths: &super::local_sidecar::SidecarPaths) -> PathBuf {
     super::local_sidecar::stand_in_for_refused(&paths.model).unwrap_or_else(|| paths.model.clone())
 }
 
-/// The pick's pair doesn't fit as a fresh start of it would see memory,
-/// though no start has refused it yet this session.
-pub(crate) fn pair_wont_start(paths: &super::local_sidecar::SidecarPaths) -> bool {
-    autoconfig::draft_plan_with(&paths.binary, &paths.model, fresh_free())
-        .is_some_and(|p| p.decision == Decision::NoRoom)
-}
-
 /// What a test's fresh start would see free: with a model loaded, the
 /// probe's reading plus that model's own memory, since the test stops it
 /// first. `None` (the plain probe) with nothing loaded.
@@ -719,14 +720,9 @@ fn fresh_free() -> Option<autoconfig::FreeNow> {
     super::local_sidecar::loaded().map(|_| autoconfig::replan_free())
 }
 
-/// A test's line when its start failed with `e`. A pair that doesn't fit
-/// waits for room, in plain words.
+/// A test's line when its start failed with `e`.
 fn start_line(test: &str, e: &str) -> String {
-    if e.starts_with(autoconfig::PAIR_NO_ROOM) {
-        format!("The {test} runs once the model and its draft model fit together.")
-    } else {
-        format!("The {test} couldn't start the model: {e}")
-    }
+    format!("The {test} couldn't start the model: {e}")
 }
 
 /// [`run_bench`] for `model` in the gaming setup (CPU, half the threads), so
@@ -746,8 +742,7 @@ pub fn run_gaming_bench(config_dir: &Path, model: PathBuf) -> Option<String> {
 fn bench(paths: &super::local_sidecar::SidecarPaths) -> Option<String> {
     let planned = autoconfig::draft_plan_with(&paths.binary, &paths.model, fresh_free())?;
     match planned.decision {
-        // The pair doesn't fit, so the drafted run couldn't start.
-        Decision::NoRoom => return None,
+        // A pair that doesn't fit is off too: the drafted run couldn't start.
         Decision::Off(r)
             if r != "the speed test found the draft model didn't help" && r != LIVE_OFF =>
         {
@@ -789,9 +784,6 @@ fn bench(paths: &super::local_sidecar::SidecarPaths) -> Option<String> {
         }
         (Ok(_), Ok((_, false))) => {
             format!("{name} couldn't run next to the model, so it stays off.")
-        }
-        (Err(e), _) | (_, Err(e)) if e.starts_with(autoconfig::PAIR_NO_ROOM) => {
-            start_line("draft model test", &e)
         }
         (Err(e), _) | (_, Err(e)) => format!("The draft model test stopped: {e}"),
     };
@@ -856,12 +848,8 @@ pub fn run_refusal_check(config_dir: &Path) -> Option<String> {
     use nyx_core::local_refusal as lr;
     let paths = super::local_sidecar::resolve_paths(config_dir)?;
     let (dir, file) = (autoconfig::tune_dir()?, model_file(&paths.model)?);
-    // A pick a start refused, or whose pair can't start, isn't stopped for
-    // nothing.
-    if !lr::due(&dir, &file)
-        || super::local_sidecar::stand_in_for_refused(&paths.model).is_some()
-        || pair_wont_start(&paths)
-    {
+    // A pick a start refused isn't stopped for nothing.
+    if !lr::due(&dir, &file) || super::local_sidecar::stand_in_for_refused(&paths.model).is_some() {
         return None;
     }
     let _gate = super::local_sidecar::speed_test_gate();

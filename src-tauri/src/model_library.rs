@@ -500,6 +500,7 @@ pub fn download(
         .iter()
         .map(|id| ls::model_by_id(id).ok_or_else(|| format!("{id} isn't in the catalog.")))
         .collect::<Result<Vec<_>, _>>()?;
+    let models = with_drafters(models, |m| missing_drafter(&config_dir, m));
     let start = {
         let mut s = state().lock().map_err(|e| e.to_string())?;
         enqueue(&mut s, models)
@@ -511,6 +512,47 @@ pub fn download(
     }
     emit(&app);
     Ok(view(&config_dir))
+}
+
+/// `models`, each chat model followed by its draft model when that isn't on
+/// disk yet (`missing`), so a model drafts from its first reply with no
+/// extra click.
+fn with_drafters(
+    models: Vec<&'static LocalModel>,
+    missing: impl Fn(&LocalModel) -> Option<&'static LocalModel>,
+) -> Vec<&'static LocalModel> {
+    let mut out: Vec<&'static LocalModel> = Vec::new();
+    for m in models {
+        let d = m.is_chat().then(|| missing(m)).flatten();
+        for x in std::iter::once(m).chain(d) {
+            if !out.iter().any(|q| q.id == x.id) {
+                out.push(x);
+            }
+        }
+    }
+    out
+}
+
+/// `m`'s catalog draft model when no drafters folder has it yet.
+fn missing_drafter(config_dir: &Path, m: &LocalModel) -> Option<&'static LocalModel> {
+    local_engine::draft_offer(config_dir, m.id).and_then(|o| ls::model_by_id(&o.id))
+}
+
+/// On start: queue the missing draft model of every chat model already on
+/// disk, unless the app is offline.
+pub fn fetch_missing_drafters(app: AppHandle, config_dir: PathBuf) {
+    if nyx_core::offline::enabled() {
+        return;
+    }
+    let ids: Vec<String> = ls::local_models()
+        .iter()
+        .filter(|m| m.is_chat() && on_disk(&config_dir, m))
+        .filter_map(|m| missing_drafter(&config_dir, m))
+        .map(|d| d.id.to_string())
+        .collect();
+    if !ids.is_empty() {
+        let _ = download(app, config_dir, ids);
+    }
 }
 
 /// Queue `models` behind anything queued; each one's last error goes, since
@@ -677,8 +719,9 @@ fn fetch_one(app: &AppHandle, config_dir: &Path, m: &'static LocalModel) -> Resu
         Outcome::Cancelled => Err(Halt::Stop(format!("Cancelled the {} download.", m.name))),
         // Done: a failure already returned above.
         _ => {
-            if m.kind == ModelKind::Drafter {
-                // The next reply loads with it; the speed test decides.
+            if m.kind == ModelKind::Drafter && local_sidecar::in_flight() == 0 {
+                // The next reply loads with it; one in flight keeps going and
+                // the next load picks it up.
                 local_sidecar::stop_global();
             }
             Ok(format!("Downloaded {}.", m.name))
@@ -968,6 +1011,35 @@ fn register_own_file(config_dir: &Path, path: &Path) -> Result<(), String> {
 mod tests {
     use super::*;
     use nyx_core::local_setup::CpuSimd;
+
+    #[test]
+    fn a_chat_model_download_brings_its_missing_draft_model_once() {
+        let ids = |v: Vec<&'static LocalModel>| v.iter().map(|m| m.id).collect::<Vec<_>>();
+        let pick = |id: &str| ls::model_by_id(id).unwrap();
+        let asked = vec![
+            pick("qwen3.5-9b-heretic-q4_k_m"),
+            pick("qwen3.5-4b-heretic-q4_k_m"),
+            pick("z-image-turbo-q4_k"),
+        ];
+        let none_on_disk = |m: &LocalModel| m.drafter.and_then(ls::model_by_id);
+        assert_eq!(
+            ids(with_drafters(asked.clone(), none_on_disk)),
+            [
+                "qwen3.5-9b-heretic-q4_k_m",
+                "qwen3.5-0.8b-heretic-drafter-q4_k_m",
+                "qwen3.5-4b-heretic-q4_k_m",
+                "z-image-turbo-q4_k"
+            ]
+        );
+        assert_eq!(
+            ids(with_drafters(asked, |_| None)),
+            [
+                "qwen3.5-9b-heretic-q4_k_m",
+                "qwen3.5-4b-heretic-q4_k_m",
+                "z-image-turbo-q4_k"
+            ]
+        );
+    }
 
     const MID: &str = "gemma-4-12b-it-abliterated-q4_k";
     const MID_DRAFT: &str = "gemma-4-12b-it-abliterated-mtp";

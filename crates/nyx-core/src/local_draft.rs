@@ -574,7 +574,7 @@ pub fn save_verdict(dir: &Path, key: &str, v: Verdict) -> std::io::Result<()> {
 pub enum Decision {
     /// The model loads alone.
     Off(&'static str),
-    /// The pair doesn't fit, so this model can't load: a smaller one runs.
+    /// The pair doesn't fit: the model loads alone, without its drafter.
     NoRoom,
     /// The pair loads, and the speed test hasn't run on this device yet.
     NeedsTest,

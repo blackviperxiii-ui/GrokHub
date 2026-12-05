@@ -6745,6 +6745,13 @@ pub fn run() {
                     companions::watch(handle, host);
                 });
             }
+            // Installed chat models get their missing draft models, quietly.
+            #[cfg(desktop)]
+            {
+                let handle = app.handle().clone();
+                let dir = app.state::<ShellState>().config_dir.clone();
+                std::thread::spawn(move || model_library::fetch_missing_drafters(handle, dir));
+            }
             // Chat events reach paired browsers too; each page keeps its own
             // conversation's.
             app.listen_any(CHAT_EVENT, move |event| {
