@@ -158,6 +158,10 @@ pub struct ShellSettings {
     /// Unofficial Grok CLI proxy toggle under Settings → Account. On by default.
     #[serde(default = "on")]
     pub grok_cli_proxy: bool,
+    /// Settings → Local AI → "Retry refused tasks on my local model": when an
+    /// online model refuses, the best local model does the task. On by default.
+    #[serde(default = "on")]
+    pub retry_refused_locally: bool,
 }
 
 /// One pane of the dock: its page tabs, the tab showing, and its share of
@@ -403,6 +407,7 @@ impl Default for ShellSettings {
             dock_panels: false,
             dock_layout: DockLayout::default(),
             grok_cli_proxy: true,
+            retry_refused_locally: true,
         }
     }
 }
@@ -567,6 +572,7 @@ mod tests {
                 dock_panels: false,
                 dock_layout: DockLayout::default(),
                 grok_cli_proxy: true,
+                retry_refused_locally: true,
             }
         );
     }
@@ -661,6 +667,7 @@ mod tests {
                 focused: 1,
             },
             grok_cli_proxy: false,
+            retry_refused_locally: false,
         };
         save(&dir, &wanted).expect("save");
         assert_eq!(load(&dir), wanted);
@@ -754,6 +761,7 @@ mod tests {
                 dock_panels: false,
                 dock_layout: DockLayout::default(),
                 grok_cli_proxy: true,
+                retry_refused_locally: true,
             }
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -865,6 +873,7 @@ mod tests {
                 dock_panels: false,
                 dock_layout: DockLayout::default(),
                 grok_cli_proxy: true,
+                retry_refused_locally: true,
             }
         );
         save(&dir, &loaded).expect("save");

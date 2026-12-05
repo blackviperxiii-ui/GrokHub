@@ -26,6 +26,7 @@ const api = vi.hoisted(() => ({
   setSummonHotkey: vi.fn<(on: boolean) => Promise<Shape>>(),
   setNotifications: vi.fn<(on: boolean) => Promise<Shape>>(),
   setGrokCliProxy: vi.fn<(on: boolean) => Promise<Shape>>(),
+  setRetryRefusedLocally: vi.fn<(on: boolean) => Promise<Shape>>(),
   getHaltKeys: vi.fn(() => Promise.resolve({ global: true })),
 }));
 
@@ -749,6 +750,38 @@ describe("Settings", () => {
     await userEvent.click(proxyCheckbox);
     expect(api.setGrokCliProxy).toHaveBeenCalledWith(false);
     expect(await screen.findByText("proxy toggle failed")).toBeVisible();
+  });
+
+  it("Local AI has the refused-task retry switch, on by default, and turning it off saves", async () => {
+    api.getSettings.mockResolvedValue(shape({}));
+    api.setRetryRefusedLocally.mockResolvedValue(shape({ retryRefusedLocally: false }));
+    render(<Settings caps={DESKTOP} />);
+    await openSection("Local AI");
+
+    const retry = await screen.findByRole("switch", { name: "Retry refused tasks on my local model" });
+    expect(retry).toHaveAttribute("aria-checked", "true");
+    expect(screen.getByText("When an online model refuses, your local model does the task instead.")).toBeVisible();
+    await userEvent.click(retry);
+    expect(api.setRetryRefusedLocally).toHaveBeenCalledWith(false);
+    await waitFor(() =>
+      expect(screen.getByRole("switch", { name: "Retry refused tasks on my local model" })).toHaveAttribute(
+        "aria-checked",
+        "false",
+      ),
+    );
+  });
+
+  it("surfaces errors when the refused-task retry switch fails to save", async () => {
+    api.getSettings.mockResolvedValue(shape({ retryRefusedLocally: false }));
+    api.setRetryRefusedLocally.mockRejectedValue("retry switch failed");
+    render(<Settings caps={DESKTOP} />);
+    await openSection("Local AI");
+
+    const retry = await screen.findByRole("switch", { name: "Retry refused tasks on my local model" });
+    expect(retry).toHaveAttribute("aria-checked", "false");
+    await userEvent.click(retry);
+    expect(api.setRetryRefusedLocally).toHaveBeenCalledWith(true);
+    expect(await screen.findByText("retry switch failed")).toBeVisible();
   });
 
   it("shows Priority service tier only when an xAI API key is saved", async () => {

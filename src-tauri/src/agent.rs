@@ -1390,6 +1390,52 @@ fn install_offer_event(
     })
 }
 
+/// Which download card, if any, follows a turn's reply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OfferAfter {
+    /// No card.
+    Nothing,
+    /// An on-device reply for this task kind: a model not on this PC that
+    /// would do it clearly better.
+    Better(nyx_core::local_skills::TaskKind),
+    /// An online model refused, the retry switch is on and no local model is
+    /// installed to retry on: a model that fits this PC.
+    Refused,
+}
+
+/// The card after a turn. `refused_no_local`: the agent noted an online
+/// refusal with no local model to retry on. `retry_on`: Settings → "Retry
+/// refused tasks on my local model". `on_device`: the task kind of the
+/// on-device reply, when one answered.
+fn offer_after(
+    refused_no_local: bool,
+    retry_on: bool,
+    on_device: Option<nyx_core::local_skills::TaskKind>,
+) -> OfferAfter {
+    if refused_no_local && retry_on {
+        return OfferAfter::Refused;
+    }
+    on_device.map_or(OfferAfter::Nothing, OfferAfter::Better)
+}
+
+/// The card for `offer`, asked at most once in 30 days per task as
+/// [`crate::model_library::install_offer`] rules.
+fn offer_card(config_dir: &std::path::Path, offer: OfferAfter) -> Option<UiEvent> {
+    match offer {
+        OfferAfter::Nothing => None,
+        OfferAfter::Better(kind) => install_offer_event(config_dir, kind),
+        OfferAfter::Refused => {
+            let (prompt, yes) =
+                crate::model_library::refusal_install_offer(config_dir, nyx_core::now_ms())?;
+            Some(UiEvent::Confirm {
+                command: "/download".into(),
+                prompt,
+                yes,
+            })
+        }
+    }
+}
+
 /// Hangout thoughts reach the page only when Show thinking is on. A Code
 /// session always keeps them.
 fn keep_thought_event(show_thinking: bool, code_session: bool) -> bool {
@@ -1768,6 +1814,8 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                     // line is taken either way, so it never outlives its turn.
                     let model_line = model_line_event(route.session, &conversation_id);
                     let device_kind = nyx_agent::route::local_live::take_kind(&conversation_id);
+                    let refused_no_local =
+                        nyx_agent::route::refusal_retry::take_refused_without_local(&conversation_id);
                     if route.session != SessionMode::Btw {
                         if let Some(card) = recap_event(&reply, &tool_rows) {
                             emit(card);
@@ -1775,15 +1823,17 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                         if let Some(receipt) = evidence_event(&config_dir, &conversation_id) {
                             emit(receipt);
                         }
+                        let on_device = model_line.is_some();
                         if let Some(line) = model_line {
                             emit(line);
-                            // A model not on this PC that would have done
-                            // this task clearly better: one card, asked once.
-                            if let Some(card) =
-                                device_kind.and_then(|k| install_offer_event(&config_dir, k))
-                            {
-                                emit(card);
-                            }
+                        }
+                        let offer = offer_after(
+                            refused_no_local,
+                            nyx_agent::route::refusal_retry::enabled(),
+                            on_device.then_some(device_kind).flatten(),
+                        );
+                        if let Some(card) = offer_card(&config_dir, offer) {
+                            emit(card);
                         }
                     }
                     let btw = route.session == SessionMode::Btw;
@@ -1911,6 +1961,23 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refused_turn_with_no_local_model_gets_the_install_card_only_with_the_switch_on() {
+        use nyx_core::local_skills::TaskKind;
+        assert_eq!(offer_after(true, true, None), OfferAfter::Refused);
+        assert_eq!(offer_after(true, false, None), OfferAfter::Nothing);
+        assert_eq!(offer_after(false, true, None), OfferAfter::Nothing);
+        assert_eq!(
+            offer_after(false, true, Some(TaskKind::Code)),
+            OfferAfter::Better(TaskKind::Code)
+        );
+        assert_eq!(
+            offer_after(true, false, Some(TaskKind::Write)),
+            OfferAfter::Better(TaskKind::Write)
+        );
+    }
+
     use nyx_agent::{
         ClientError, ContentPart, FunctionCall, InputItem, ResponsesRequest, StreamEvent,
         TurnOutput,

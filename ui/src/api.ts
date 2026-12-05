@@ -62,6 +62,9 @@ export interface Settings {
   grokCliProxy?: boolean;
   /** True while the unofficial Grok CLI proxy is auto-paused for 24h. */
   grokCliProxyPaused?: boolean;
+  /** Settings → Local AI → retry refused online tasks on the local model
+   * (on by default). Missing from an older desktop, which reads as on. */
+  retryRefusedLocally?: boolean;
   /** Billing team / blocked status line from returned xAI metadata only. */
   billingNote?: string | null;
 }
@@ -469,6 +472,10 @@ export function setDockPanels(on: boolean): Promise<Settings> {
 
 export function setGrokCliProxy(on: boolean): Promise<Settings> {
   return invoke<Settings>("set_grok_cli_proxy", { on });
+}
+
+export function setRetryRefusedLocally(on: boolean): Promise<Settings> {
+  return invoke<Settings>("set_retry_refused_locally", { on });
 }
 
 export function saveDockLayout(layout: DockLayout): Promise<Settings> {
