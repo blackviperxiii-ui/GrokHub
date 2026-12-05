@@ -2,6 +2,7 @@
 // DOM as text nodes: no dangerouslySetInnerHTML, so `<script>` or raw HTML in a
 // reply shows as the characters it is.
 import { memo, useEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from "react";
+import { Copy } from "lucide-react";
 import { openUrl } from "./api";
 import {
   codeTokens,
@@ -107,6 +108,7 @@ function CodeBlock({ lang, body }: { lang: string; body: string }) {
       <div className="md-code-head">
         <span className="md-code-lang">{tag}</span>
         <button type="button" className="quiet md-copy" title="Copy this code" onClick={() => void copy()}>
+          <Copy size={14} strokeWidth={1.8} aria-hidden />
           {label}
         </button>
       </div>

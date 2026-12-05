@@ -1213,6 +1213,11 @@ export function initScript(theme = "ops-dark") {
           return { mission: fix.home.slots.find((s) => s.tile.kind === "objectives")?.tile.mission ?? null, xp: fix.xp };
         case "get_about":
           return { version: fix.settings.version, channel: "beta" };
+        case "get_shell_update_phase":
+          return { kind: "idle" };
+        case "install_shell_update":
+        case "restart_shell_update":
+          return null;
         default:
           // Prefer empty list for list_* / *_list; null otherwise so optional
           // panels (episode, offers) stay hidden instead of half-shaped.
