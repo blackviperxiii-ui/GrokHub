@@ -140,6 +140,7 @@ mod focus_help;
 pub mod github;
 pub mod home_assistant;
 pub mod home_matter;
+pub mod hub_mode;
 pub mod hook_command;
 pub mod learn_skill;
 pub mod onboard;
@@ -7553,6 +7554,9 @@ pub fn run() {
             commands::pc::get_home_matter,
             commands::pc::commission_home_matter,
             commands::pc::check_matter_pairing_code,
+            commands::pc::get_hub_mode,
+            commands::pc::set_hub_mode,
+            commands::pc::set_hub_mode_service,
             commands::pc::set_pc_files_switch,
             commands::pc::set_pc_folders,
             commands::pc::set_pc_models_folder,

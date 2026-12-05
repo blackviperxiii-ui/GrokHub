@@ -1,0 +1,1 @@
+- Hub mode: auto-detect join vs primary from the LAN scan, show the PC-on notice in Settings, and offer the existing login service for closed-app Matter control.

@@ -13,6 +13,7 @@ use nyx_agent::{
 };
 use nyx_core::home_devices::{normalize_pairing_code, DeviceKind, FABRIC_SLOTS_FULL};
 use nyx_core::home_lan::{self, LanScan};
+use nyx_core::hub_mode;
 use nyx_core::matter_sidecar::{self, install_dir};
 use serde::Serialize;
 use serde_json::Value;
@@ -162,13 +163,7 @@ fn launch_for(config_dir: &Path) -> Result<Launch, String> {
 
 /// Build the panel view from a LAN scan (or a caller-supplied scan in tests).
 pub fn view_from_scan(scan: &LanScan) -> HomeMatterView {
-    let mut fabrics: Vec<String> = scan
-        .matter_nodes
-        .iter()
-        .map(|n| n.fabric_id.clone())
-        .collect();
-    fabrics.sort();
-    fabrics.dedup();
+    let fabrics = hub_mode::fabric_ids(scan);
     let border_routers: Vec<String> = scan
         .thread_networks
         .iter()
@@ -187,16 +182,11 @@ pub fn view_from_scan(scan: &LanScan) -> HomeMatterView {
             })
         })
         .collect();
-    let default_path = if fabrics.is_empty() {
-        "primary".into()
-    } else {
-        "join".into()
-    };
     HomeMatterView {
         fabrics,
         commissionable: scan.commissionable.len(),
         border_routers,
-        default_path,
+        default_path: hub_mode::default_offer(scan).into(),
         note: String::new(),
     }
 }

@@ -113,6 +113,7 @@ pub mod home;
 pub mod home_assistant;
 pub mod home_devices;
 pub mod home_lan;
+pub mod hub_mode;
 pub mod matter_sidecar;
 pub mod fleet_lan;
 pub mod host_plan;
