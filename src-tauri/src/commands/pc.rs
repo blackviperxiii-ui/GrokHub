@@ -5,8 +5,8 @@ use tauri::{AppHandle, Manager, State};
 #[cfg(desktop)]
 use crate::pc_files_run;
 use crate::{
-    attach, composer_ghost, home_assistant, home_matter, model_client, model_mods, off_main,
-    pc_files, pc_helpers, screenshot_offer, stage_paths, ShellState,
+    attach, composer_ghost, home_assistant, home_matter, hub_mode, model_client, model_mods,
+    off_main, pc_files, pc_helpers, screenshot_offer, stage_paths, ShellState,
 };
 
 /// The composer's screenshot offer: one look at the watched folders, off
@@ -206,6 +206,31 @@ pub(crate) async fn commission_home_matter(
 pub(crate) async fn check_matter_pairing_code(code: String) -> Result<String, String> {
     off_main(move || home_matter::check_pairing_code(&code)).await?
 }
+
+/// Settings → Your PC → PC helpers → Hub mode (detect + notice + service).
+#[tauri::command]
+pub(crate) async fn get_hub_mode(
+    state: State<'_, ShellState>,
+) -> Result<hub_mode::HubModeView, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || hub_mode::view(&dir)).await
+}
+
+/// Flip hub mode on or off.
+#[tauri::command]
+pub(crate) async fn set_hub_mode(
+    state: State<'_, ShellState>,
+    enabled: bool,
+) -> Result<hub_mode::HubModeView, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || hub_mode::set_enabled(&dir, enabled)).await?
+}
+
+/// Install or remove the login service offered from hub mode.
+#[tauri::command]
+pub(crate) async fn set_hub_mode_service(on: bool) -> Result<bool, String> {
+    off_main(move || hub_mode::set_service(on)).await?
+
 
 /// Turn one of those switches on or off (`downloadsTidy`, `modelDrop`,
 /// `backupNudge`, `resumeCode`, `netLog`, `printAlerts`, `printCamera`).

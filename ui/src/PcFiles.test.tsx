@@ -25,6 +25,13 @@ const api = vi.hoisted(() => ({
 
 vi.mock("./pcFilesApi", () => api);
 
+vi.mock("./features/hub-mode/HubMode", () => ({
+  HubMode: () => null,
+}));
+vi.mock("./features/home-matter/AddDevice", () => ({
+  AddDevice: () => null,
+}));
+
 import { PcFiles } from "./PcFiles";
 
 const FRESH: FilesHelpers = {

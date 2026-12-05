@@ -1678,6 +1678,26 @@ mod tests {
         assert_eq!(fake.calls.lock().unwrap().clone(), Vec::<String>::new());
     }
 
+    /// Hub mode / `--automations`: hard steps refuse when nobody is at the app.
+    #[test]
+    fn home_disarm_unattended_returns_error_and_records_no_call() {
+        let fake = Fake::new();
+        let _g = TestHost::set(fake.clone());
+        let args = json!({"device":"ha:alarm_control_panel.house"});
+        let mut cards = 0usize;
+        let mut emit = |_v: ElicitView| {
+            cards += 1;
+        };
+        let mut wait = |_id: &str| panic!("unattended must not wait");
+        let out = with_elicit(false, "home-disarm-away", &mut emit, &mut wait, || {
+            run(DISARM, &args)
+        });
+        assert!(out.failed);
+        assert_eq!(out.text, UNATTENDED);
+        assert_eq!(cards, 0);
+        assert_eq!(fake.calls.lock().unwrap().clone(), Vec::<String>::new());
+    }
+
     #[test]
     fn script_lights_free_under_always_and_unlock_script_asks() {
         let fake = Fake::new();

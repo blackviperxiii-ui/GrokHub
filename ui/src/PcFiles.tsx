@@ -23,6 +23,7 @@ import {
   type TidyRow,
 } from "./pcFilesApi";
 import { AddDevice } from "./features/home-matter/AddDevice";
+import { HubMode } from "./features/hub-mode/HubMode";
 import { Toggle } from "./Toggle";
 
 export const TIDY_NOTE =
@@ -178,6 +179,7 @@ export function PcFiles() {
           onNote={setNote}
         />
       )}
+      <HubMode onNote={setNote} />
       <AddDevice onNote={setNote} />
       {note && (
         <p className="note" role="status">
