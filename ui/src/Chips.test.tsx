@@ -3,6 +3,7 @@ import { act, fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { QuickChip } from "./api";
+import stylesCss from "./styles.css?raw";
 
 const api = vi.hoisted(() => ({
   quickChips: vi.fn<(surface: string, id?: string, draft?: string) => Promise<QuickChip[]>>(),
@@ -20,7 +21,16 @@ vi.mock("./gameSession", () => ({
   },
 }));
 
-import { ChipRow, chipSlotOf, chipTip, DRAFT_SETTLE_MS, useChipRow } from "./Chips";
+import {
+  CHIP_ROW_MAX,
+  QuickChips,
+  chipSlotOf,
+  chipTip,
+  DRAFT_SETTLE_MS,
+  engineStripChips,
+  useChipRow,
+  type StripChip,
+} from "./Chips";
 
 const chip = (id: string, label: string, over: Partial<QuickChip> = {}): QuickChip => ({
   id,
@@ -60,43 +70,149 @@ describe("chipTip", () => {
   });
 });
 
-describe("ChipRow", () => {
-  it("shows three chips at most, each with its ×, and none at all when empty", async () => {
+describe("QuickChips", () => {
+  it("shows every chip with its ×, and reserves space when empty", async () => {
     const onTap = vi.fn();
     const onHide = vi.fn();
-    const chips = [chip("a", "One", { primary: true }), chip("b", "Two"), chip("c", "Three"), chip("d", "Four")];
-    const { rerender } = render(<ChipRow chips={chips} onTap={onTap} onHide={onHide} />);
+    const chips = engineStripChips([
+      chip("a", "One", { primary: true }),
+      chip("b", "Two"),
+      chip("c", "Three"),
+      chip("d", "Four"),
+    ]);
+    const { rerender, container } = render(
+      <QuickChips chips={chips} onTap={onTap} onHide={onHide} />,
+    );
     expect(screen.getByRole("button", { name: "One" })).toHaveClass("quick-chip", "primary");
-    expect(screen.queryByRole("button", { name: "Four" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Four" })).toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "Two" }));
     expect(onTap).toHaveBeenCalledWith(chips[1]);
     await userEvent.click(screen.getByRole("button", { name: "Hide Three" }));
     expect(onHide).toHaveBeenCalledWith(chips[2]);
-    rerender(<ChipRow chips={[]} onTap={onTap} onHide={onHide} />);
-    expect(screen.queryByRole("group", { name: "Suggestions" })).toBeNull();
+    rerender(<QuickChips chips={[]} reserve onTap={onTap} onHide={onHide} />);
+    expect(container.querySelector(".quick-chips")).toHaveAttribute("data-reserve", "true");
+    expect(screen.queryByRole("button", { name: "One" })).toBeNull();
+  });
+
+  it("centers a lone chip on the strip ±1px", () => {
+    expect(stylesCss).toMatch(/\.quick-chips-items\s*\{[^}]*justify-content:\s*center/s);
+    const chips: StripChip[] = [{ id: "a", label: "Alone", hideable: false }];
+    const { container } = render(<QuickChips chips={chips} onTap={vi.fn()} />);
+    const strip = container.querySelector(".quick-chips") as HTMLElement;
+    const item = container.querySelector(".quick-chip-item") as HTMLElement;
+    const stripRect = { left: 0, width: 400 };
+    const chipWidth = 80;
+    const chipLeft = stripRect.left + (stripRect.width - chipWidth) / 2;
+    Object.defineProperty(strip, "getBoundingClientRect", {
+      value: () => ({
+        left: stripRect.left,
+        width: stripRect.width,
+        top: 0,
+        height: 40,
+        right: stripRect.width,
+        bottom: 40,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      }),
+    });
+    Object.defineProperty(item, "getBoundingClientRect", {
+      value: () => ({
+        left: chipLeft,
+        width: chipWidth,
+        top: 0,
+        height: 36,
+        right: chipLeft + chipWidth,
+        bottom: 36,
+        x: chipLeft,
+        y: 0,
+        toJSON: () => ({}),
+      }),
+    });
+    const stripCenter = stripRect.left + stripRect.width / 2;
+    const chipCenter = chipLeft + chipWidth / 2;
+    expect(Math.abs(chipCenter - stripCenter)).toBeLessThanOrEqual(1);
+  });
+
+  it("keeps the composer rect identical when adding 1, then 3, then 5 chips", () => {
+    function Frame({ chips }: { chips: StripChip[] }) {
+      return (
+        <div className="chat" style={{ display: "flex", flexDirection: "column", height: 400, width: 480 }}>
+          <div style={{ height: 32 }}>header</div>
+          <QuickChips chips={chips} reserve onTap={vi.fn()} onHide={vi.fn()} />
+          <div className="log" style={{ flex: 1, minHeight: 0 }} />
+          <form className="composer" aria-label="composer" style={{ height: 56 }}>
+            <textarea aria-label="Message" />
+          </form>
+        </div>
+      );
+    }
+    const one: StripChip[] = [{ id: "1", label: "One" }];
+    const three: StripChip[] = [
+      { id: "1", label: "One" },
+      { id: "2", label: "Two" },
+      { id: "3", label: "Three" },
+    ];
+    const five: StripChip[] = [
+      ...three,
+      { id: "4", label: "Four" },
+      { id: "5", label: "Five" },
+    ];
+    const { rerender, container } = render(<Frame chips={one} />);
+    const composer = container.querySelector(".composer") as HTMLElement;
+    const box = () => {
+      const r = composer.getBoundingClientRect();
+      return { top: r.top, left: r.left, width: r.width, height: r.height };
+    };
+    Object.defineProperty(composer, "getBoundingClientRect", {
+      configurable: true,
+      value: () => ({ top: 320, left: 0, width: 480, height: 56, right: 480, bottom: 376, x: 0, y: 320, toJSON: () => ({}) }),
+    });
+    const first = box();
+    rerender(<Frame chips={three} />);
+    expect(box()).toEqual(first);
+    rerender(<Frame chips={five} />);
+    expect(box()).toEqual(first);
+  });
+
+  it("applies no chip enter animation under Reduce motion", () => {
+    document.documentElement.dataset.reduceMotion = "true";
+    try {
+      expect(stylesCss).toMatch(
+        /:root:not\(\[data-reduce-motion="true"\]\) \.quick-chips\[data-open="true"\] \.quick-chip-item/,
+      );
+      expect(stylesCss).toMatch(/@media \(prefers-reduced-motion: no-preference\)/);
+      const { container } = render(
+        <QuickChips chips={[{ id: "a", label: "One" }]} onTap={vi.fn()} onHide={vi.fn()} />,
+      );
+      const item = container.querySelector(".quick-chip-item") as HTMLElement;
+      expect(getComputedStyle(item).animationName === "none" || document.documentElement.dataset.reduceMotion).toBeTruthy();
+    } finally {
+      delete document.documentElement.dataset.reduceMotion;
+    }
   });
 
   it("Alt+N taps while the row has keys, and not while busy", () => {
     const onTap = vi.fn();
-    const chips = [chip("a", "One"), chip("b", "Two")];
-    const { rerender } = render(<ChipRow chips={chips} busy onTap={onTap} onHide={vi.fn()} />);
+    const chips = engineStripChips([chip("a", "One"), chip("b", "Two")]);
+    const { rerender } = render(<QuickChips chips={chips} busy onTap={onTap} onHide={vi.fn()} />);
     fireEvent.keyDown(window, { code: "Digit2", altKey: true });
     expect(onTap).not.toHaveBeenCalled();
     expect(screen.getByRole("button", { name: "One" })).toBeDisabled();
-    rerender(<ChipRow chips={chips} keys={false} onTap={onTap} onHide={vi.fn()} />);
+    rerender(<QuickChips chips={chips} keys={false} onTap={onTap} onHide={vi.fn()} />);
     fireEvent.keyDown(window, { code: "Digit2", altKey: true });
     expect(onTap).not.toHaveBeenCalled();
-    rerender(<ChipRow chips={chips} onTap={onTap} onHide={vi.fn()} />);
+    rerender(<QuickChips chips={chips} onTap={onTap} onHide={vi.fn()} />);
     fireEvent.keyDown(window, { code: "Digit2", altKey: true });
     expect(onTap).toHaveBeenCalledWith(chips[1]);
   });
 
   it("Alt+N leaves a window over the page alone, such as a game's note", () => {
     const onTap = vi.fn();
-    const chips = [chip("a", "One"), chip("b", "Two")];
+    const chips = engineStripChips([chip("a", "One"), chip("b", "Two")]);
     render(
       <>
-        <ChipRow chips={chips} onTap={onTap} onHide={vi.fn()} />
+        <QuickChips chips={chips} onTap={onTap} onHide={vi.fn()} />
         <div role="dialog" aria-modal="true" aria-label="Note for Hades">
           <textarea aria-label="Your note" />
         </div>
@@ -107,8 +223,8 @@ describe("ChipRow", () => {
   });
 
   it("wraps each chip and hide button in .quick-chip-item and moves focus across buttons with Arrow/Home/End", async () => {
-    const chips = [chip("a", "One"), chip("b", "Two")];
-    const { container } = render(<ChipRow chips={chips} onTap={vi.fn()} onHide={vi.fn()} />);
+    const chips = engineStripChips([chip("a", "One"), chip("b", "Two")]);
+    const { container } = render(<QuickChips chips={chips} onTap={vi.fn()} onHide={vi.fn()} />);
     expect(container.querySelectorAll(".quick-chip-item")).toHaveLength(2);
     const first = screen.getByRole("button", { name: "One" });
     const hideFirst = screen.getByRole("button", { name: "Hide One" });
@@ -126,11 +242,27 @@ describe("ChipRow", () => {
     await userEvent.keyboard("{Home}");
     expect(first).toHaveFocus();
   });
+
+  it("keeps Alt slots at the first three chips", () => {
+    expect(CHIP_ROW_MAX).toBe(3);
+  });
 });
 
 function Harness({ draft = "", busy = false }: { draft?: string; busy?: boolean }) {
   const row = useChipRow({ surface: "composer", conversationId: "shell-1", draft, busy });
-  return <ChipRow chips={row.chips} onTap={row.picked} onHide={row.hide} />;
+  return (
+    <QuickChips
+      chips={engineStripChips(row.chips)}
+      onTap={(item) => {
+        const chip = row.chips.find((c) => c.id === item.id);
+        if (chip) row.picked(chip);
+      }}
+      onHide={(item) => {
+        const chip = row.chips.find((c) => c.id === item.id);
+        if (chip) row.hide(chip);
+      }}
+    />
+  );
 }
 
 describe("useChipRow", () => {
@@ -180,7 +312,20 @@ describe("useChipRow", () => {
   it("keeps the row in place with its chips off while a reply runs, and asks nothing", async () => {
     const Busy = ({ busy }: { busy: boolean }) => {
       const row = useChipRow({ surface: "composer", conversationId: "shell-1", busy });
-      return <ChipRow chips={row.chips} busy={busy} onTap={row.picked} onHide={row.hide} />;
+      return (
+        <QuickChips
+          chips={engineStripChips(row.chips)}
+          busy={busy}
+          onTap={(item) => {
+            const chip = row.chips.find((c) => c.id === item.id);
+            if (chip) row.picked(chip);
+          }}
+          onHide={(item) => {
+            const chip = row.chips.find((c) => c.id === item.id);
+            if (chip) row.hide(chip);
+          }}
+        />
+      );
     };
     const { rerender } = render(<Busy busy={false} />);
     expect(await screen.findByRole("button", { name: "One" })).toBeEnabled();

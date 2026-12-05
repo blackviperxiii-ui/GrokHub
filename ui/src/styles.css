@@ -3502,11 +3502,7 @@ button.danger:not(:disabled)::before {
 }
 
 .fix-pills,
-.reply-chips {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-}
+/* Reply suggestions use the shared QuickChips strip (Order 0.0897). */
 
 .chip.fix-pill.quiet,
 .chip.reply-chip.quiet {
@@ -4997,23 +4993,54 @@ span.chip.quiet {
 
 /* Quick chips: one row on every page, big enough to hit. It stays one line
    that scrolls sideways, and the next chip peeks in. */
-.chip-row {
-  margin: 8px 0;
-}
-
-.chip-row-items {
+/* Shared QuickChips strip under the tab/header (Order 0.0897): centered,
+   wraps, reserved one-row height so the first chip does not push content;
+   collapses when empty. Motion only when Reduce motion is off. */
+.quick-chips {
+  --quick-chips-row: 40px;
   display: flex;
-  flex-wrap: nowrap;
-  gap: 8px;
-  overflow-x: auto;
-  position: relative;
-  scrollbar-width: none;
-  padding-inline-end: 24px;
-  mask-image: linear-gradient(to right, black calc(100% - 24px), transparent);
+  justify-content: center;
+  align-items: center;
+  margin: 0;
+  min-height: 0;
+  overflow: hidden;
 }
 
-.chip-row-items::-webkit-scrollbar {
-  display: none;
+.quick-chips[data-open="true"],
+.quick-chips[data-reserve="true"] {
+  min-height: var(--quick-chips-row);
+  margin: 4px 0;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  :root:not([data-reduce-motion="true"]) .quick-chips {
+    transition: min-height var(--t-base) var(--ease-out), margin var(--t-base) var(--ease-out);
+  }
+
+  :root:not([data-reduce-motion="true"]) .quick-chips[data-open="true"] .quick-chip-item {
+    animation: quick-chip-in var(--t-fast) var(--ease-out) both;
+  }
+}
+
+@keyframes quick-chip-in {
+  from {
+    opacity: 0;
+    transform: scale(0.96);
+  }
+
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.quick-chips-items {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  position: relative;
+  max-width: 100%;
 }
 
 .quick-chip-item {
@@ -6856,17 +6883,21 @@ button.primary:not(.quick-chip) {
   color: var(--danger, var(--muted));
 }
 
-/* Activity log density: a quiet row under the tabs, and the Thinking line
+/* Activity log density (Settings → Behavior), and the Thinking line
    shown in place of hidden activity. */
 .activity-density {
   display: flex;
   align-items: center;
-  justify-content: flex-end;
+  justify-content: flex-start;
   gap: 8px;
-  padding: 0 2px 8px;
+  padding: 0;
   color: var(--muted);
   font-size: var(--font-caption);
   line-height: var(--lh-caption);
+}
+
+.behavior .activity-density {
+  margin-top: 8px;
 }
 
 .activity-density select {
@@ -12799,7 +12830,9 @@ fieldset.channel label {
     padding-block: 4px;
   }
 
-  .chat-frame.page-shell .chip-row {
+  .chat-frame.page-shell .quick-chips[data-open="true"],
+  .chat-frame.page-shell .quick-chips[data-reserve="true"] {
+    --quick-chips-row: 32px;
     margin: 2px 0;
   }
 
