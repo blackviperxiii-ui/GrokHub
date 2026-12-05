@@ -1,0 +1,1 @@
+- Code editor: find/replace (Ctrl/Cmd+F) and auto-close brackets via CodeMirror search and closeBrackets.

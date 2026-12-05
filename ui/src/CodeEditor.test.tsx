@@ -15,7 +15,20 @@ const api = vi.hoisted(() => ({
 
 vi.mock("./api", () => api);
 
-import CodeEditor, { EDITOR_DISCARD, EDITOR_EMPTY, languageFor, parentOf, usesCrlf } from "./CodeEditor";
+import CodeEditor, {
+  EDITOR_DISCARD,
+  EDITOR_DRAFT_RESTORED,
+  EDITOR_EMPTY,
+  languageFor,
+  parentOf,
+  usesCrlf,
+} from "./CodeEditor";
+import {
+  clearEditorDraft,
+  isEditorDirty,
+  resetEditorDirtyForTests,
+  writeEditorDraft,
+} from "./features/code/editorDirty";
 
 /** Observable language name from `languageFor`, or `""` for plain text. */
 async function languageName(path: string): Promise<string> {
@@ -92,8 +105,19 @@ function pressSave() {
   });
 }
 
+/** Ctrl+F in the editor, as the keyboard sends it. */
+function pressFind() {
+  act(() => {
+    editorView().contentDOM.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "f", code: "KeyF", ctrlKey: true, bubbles: true, cancelable: true }),
+    );
+  });
+}
+
 describe("Code tab → Editor", () => {
   beforeEach(() => {
+    resetEditorDirtyForTests();
+    clearEditorDraft();
     api.codeFilesList.mockReset();
     api.codeFileRead.mockReset();
     api.codeFileWrite.mockReset();
@@ -127,10 +151,27 @@ describe("Code tab → Editor", () => {
     view.dispatch({ changes: { from: view.state.doc.length, insert: "More text.\n" } });
 
     expect(await screen.findByText("· unsaved")).toBeInTheDocument();
+    await waitFor(() => expect(isEditorDirty()).toBe(true));
     await userEvent.click(screen.getByRole("button", { name: "Save" }));
     await waitFor(() => expect(api.codeFileWrite).toHaveBeenCalledWith("README.md", "# Demo\nMore text.\n", DEMO));
     expect(await screen.findByText("Saved README.md.")).toBeInTheDocument();
     expect(screen.queryByText("· unsaved")).not.toBeInTheDocument();
+    await waitFor(() => expect(isEditorDirty()).toBe(false));
+  });
+
+  it("restores a localStorage draft when the same file opens again", async () => {
+    writeEditorDraft({
+      path: "README.md",
+      text: "Draft from last session\n",
+      saved: "# Demo\n",
+      root: DEMO,
+    });
+    render(<CodeEditor />);
+    await userEvent.click(await screen.findByRole("button", { name: "README.md" }));
+    await waitFor(() => expect(editorText()).toBe("Draft from last session"));
+    expect(screen.getByText("· unsaved")).toBeInTheDocument();
+    expect(screen.getByRole("status")).toHaveTextContent(EDITOR_DRAFT_RESTORED);
+    expect(isEditorDirty()).toBe(true);
   });
 
   it("asks before throwing away unsaved edits when another file is picked", async () => {
@@ -457,6 +498,35 @@ describe("Code tab → Editor", () => {
     await settle();
     expect(api.codeFileWrite).toHaveBeenCalledTimes(1);
     expect(api.codeFileWrite).toHaveBeenCalledWith("README.md", "x# Demo\n", DEMO);
+  });
+
+  it("Ctrl+F opens the find/replace panel", async () => {
+    render(<CodeEditor />);
+    await userEvent.click(await screen.findByRole("button", { name: "README.md" }));
+    await waitFor(() => expect(editorText()).toBe("# Demo"));
+    expect(document.querySelector(".cm-panel.cm-search")).toBeNull();
+    pressFind();
+    await waitFor(() => expect(document.querySelector(".cm-panel.cm-search")).toBeTruthy());
+    const find = document.querySelector('.cm-panel.cm-search input[name="search"]') as HTMLInputElement | null;
+    expect(find).toBeTruthy();
+  });
+
+  it("typing an opening bracket inserts its closing pair", async () => {
+    render(<CodeEditor />);
+    await userEvent.click(await screen.findByRole("button", { name: "README.md" }));
+    await waitFor(() => expect(editorText()).toBe("# Demo"));
+    const view = editorView();
+    const pos = view.state.doc.length;
+    act(() => {
+      view.dispatch({ selection: { anchor: pos } });
+      // Drive the closeBrackets inputHandler (jsdom does not type into cm-content cleanly).
+      const handled = view.state
+        .facet(EditorView.inputHandler)
+        .some((handler) => handler(view, pos, pos, "(", () => view.state.update({})));
+      expect(handled).toBe(true);
+    });
+    expect(view.state.doc.toString()).toBe("# Demo\n()");
+    expect(view.state.selection.main.head).toBe(view.state.doc.length - 1);
   });
 
   it("keeps Windows line endings on save, and an undone edit leaves the file clean", async () => {

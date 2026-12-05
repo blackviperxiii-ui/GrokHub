@@ -17,8 +17,10 @@
     .fix-window
   )
   :is(input, select, textarea, button, summary, a):focus-visible {
-  outline: 2px solid var(--red);
+  /* Transparent outline so forced-colors can paint the system focus ring. */
+  outline: 2px solid transparent;
   outline-offset: 2px;
+  box-shadow: var(--ring);
 }
 
 .wb-skel-grid {
@@ -1116,9 +1118,9 @@
 /* Pulse modals (PulseFix, PulseLive) */
 
 .fix-backdrop {
-  background: rgb(0 0 0 / 64%);
-  -webkit-backdrop-filter: blur(4px);
-  backdrop-filter: blur(4px);
+  background: var(--pulse-scrim);
+  -webkit-backdrop-filter: var(--blur-backdrop-sm);
+  backdrop-filter: var(--blur-backdrop-sm);
 }
 
 .fix-backdrop .fix-window {

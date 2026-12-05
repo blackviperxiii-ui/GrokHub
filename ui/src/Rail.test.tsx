@@ -19,7 +19,7 @@ const DESKTOP: Capabilities = {
 };
 
 describe("Rail", () => {
-  it("shows the five groups and their pages, with no Simple or Advanced switch", async () => {
+  it("defaults to Core and You, with More revealing the rest", async () => {
     const onOpen = vi.fn();
     render(
       <Rail
@@ -37,43 +37,49 @@ describe("Rail", () => {
     expect(nav).not.toHaveAttribute("data-rail-mode");
     expect(screen.queryByRole("button", { name: "Simple" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Advanced" })).not.toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "More" })).not.toBeInTheDocument();
-    for (const group of ["Core", "Work", "Make", "You", "PC"]) {
+    for (const group of ["Core", "You"]) {
       expect(screen.getByRole("button", { name: group })).toHaveAttribute("aria-expanded", "true");
     }
-    for (const page of [
-      "Home",
-      "Chat",
-      "Code",
-      "Library",
-      "Workboard",
-      "Automations",
-      "Agents",
-      "Team",
-      "Objectives",
-      "Command line",
-      "Skills",
-      "MCPs & Connectors",
-      "Marketplace",
-      "Mods",
-      "Personal",
-      "Pulse",
-      "Journal",
-      "Meetings",
-      "History",
-      "Devices",
-      "Fleet",
-      "Updates & Drivers",
-      "Settings",
-    ]) {
+    expect(screen.queryByRole("button", { name: "Work" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Make" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "PC" })).not.toBeInTheDocument();
+    for (const page of ["Home", "Chat", "Code", "Library", "Personal", "Pulse", "Journal", "Meetings", "History", "Settings"]) {
       expect(screen.getByRole("button", { name: page })).toBeInTheDocument();
     }
-    expect(screen.getByRole("button", { name: "Chat" })).toHaveAttribute("aria-current", "page");
+    expect(screen.queryByRole("button", { name: "Workboard" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Skills" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Devices" })).not.toBeInTheDocument();
+
+    const more = screen.getByRole("button", { name: "More" });
+    expect(more).toHaveAttribute("aria-expanded", "false");
+    await userEvent.click(more);
+    expect(more).toHaveAttribute("aria-expanded", "true");
+    for (const group of ["Work", "Make", "PC"]) {
+      expect(screen.getByRole("button", { name: group })).toHaveAttribute("aria-expanded", "true");
+    }
     await userEvent.click(screen.getByRole("button", { name: "Automations" }));
     await userEvent.click(screen.getByRole("button", { name: "Skills" }));
     await userEvent.click(screen.getByRole("button", { name: "Workboard" }));
     await userEvent.click(screen.getByRole("button", { name: "Mods" }));
     expect(onOpen.mock.calls.map((c) => c[0])).toEqual(["automations", "skills", "workboard", "mods"]);
+  });
+
+  it("keeps a temporary slot when the open page is behind More", () => {
+    render(
+      <Rail
+        caps={DESKTOP}
+        view="devices"
+        pinned={[]}
+        collapsed={[]}
+        onOpen={() => {}}
+        onChatMenu={() => {}}
+        onPin={() => {}}
+        onToggleSection={() => {}}
+      />,
+    );
+    expect(screen.getByRole("button", { name: "More" })).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByRole("button", { name: "PC" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Devices" })).toHaveAttribute("aria-current", "page");
   });
 
   it("collapses a section and keeps arrow keys on the remaining buttons", async () => {
@@ -83,14 +89,15 @@ describe("Rail", () => {
         caps={DESKTOP}
         view="chat"
         pinned={[]}
-        collapsed={["make"]}
+        collapsed={["you"]}
         onOpen={() => {}}
         onChatMenu={() => {}}
         onPin={() => {}}
         onToggleSection={onToggle}
       />,
     );
-    expect(screen.queryByRole("button", { name: "Skills" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Pulse" })).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "More" }));
     const work = screen.getByRole("button", { name: "Work" });
     expect(work).toHaveAttribute("aria-expanded", "true");
     await userEvent.click(work);

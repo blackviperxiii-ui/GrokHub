@@ -9,6 +9,7 @@ import {
   type DiagnosticsPage,
   type DiagnosticsPreview,
 } from "./api";
+import { copyText } from "./features/clipboard/copyText";
 import { StatusLine, useNote } from "./ui";
 import { Toggle } from "./Toggle";
 
@@ -71,10 +72,9 @@ export function Diagnostics() {
   }
 
   async function copy(text: string) {
-    try {
-      await navigator.clipboard.writeText(text);
+    if (await copyText(text)) {
       ok("Summary copied");
-    } catch {
+    } else {
       fail("Can't copy here");
     }
   }

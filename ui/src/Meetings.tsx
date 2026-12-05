@@ -7,6 +7,7 @@ import {
   type MeetingsPage,
 } from "./api";
 import { PRODUCT_NAME } from "./brand";
+import { copyText } from "./features/clipboard/copyText";
 import { Toggle } from "./Toggle";
 import { PageShell } from "./LayoutPrimitives";
 import { PageHead, StatusLine, useNote } from "./ui";
@@ -77,7 +78,7 @@ function ActionItemList({ items }: { items: NonNullable<MeetingRow["actionItems"
   if (items.length === 0) {
     return <p className="empty">No action items.</p>;
   }
-  const copyText = items
+  const lines = items
     .map((item) => {
       const due = item.due ? `, due ${item.due}` : "";
       return `${item.owner}: ${item.action}${due}`;
@@ -98,15 +99,7 @@ function ActionItemList({ items }: { items: NonNullable<MeetingRow["actionItems"
       <button
         type="button"
         onClick={() => {
-          const write = navigator.clipboard?.writeText(copyText);
-          if (!write) {
-            setCopy("failed");
-            return;
-          }
-          write.then(
-            () => setCopy("copied"),
-            () => setCopy("failed"),
-          );
+          void copyText(lines).then((ok) => setCopy(ok ? "copied" : "failed"));
         }}
       >
         Copy action items

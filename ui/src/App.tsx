@@ -104,6 +104,7 @@ import { FirstRunV2 } from "./FirstRunV2";
 import { OnboardStage } from "./GetToKnowYou";
 import { LocalSetupNote } from "./features/first-run/LocalSetupNote";
 import { useLocalSetup } from "./features/first-run/useLocalSetup";
+import { CloseDirtyPrompt } from "./features/code/CloseDirtyPrompt";
 import { WindowControls } from "./WindowControls";
 
 const Agents = lazy(VIEW_LOADERS.agents);
@@ -1209,6 +1210,7 @@ export function App() {
           onClose={() => setAskClear(false)}
         />
       )}
+      <CloseDirtyPrompt />
       <ToastStack notices={notices} onAction={noticeAction} suppressed={modalOpen} />
     </div>
   );

@@ -209,6 +209,7 @@ import {
 } from "./Chat";
 import { ASK_TRACKED } from "./Goals";
 import { PRODUCT_NAME } from "./brand";
+import { NEEDS_YOU_ANNOUNCE_LABEL } from "./features/chat/NeedsYouLiveRegion";
 import { DISMISSED_KEY } from "./features/signed-out/SignedOutCard";
 
 const SAVED: Transcript = {
@@ -2081,6 +2082,69 @@ describe("Chat", () => {
     // Hangout tab strip and TALK/TYPE sit above the log in tab order.
     screen.getByRole("log").focus();
     expect(screen.getByRole("log")).toHaveFocus();
+  });
+
+  it("an elicit card announces the question in a polite live region", async () => {
+    holdTurn();
+    render(<Chat onOpenSettings={() => {}} />);
+    await waitFor(() => expect(api.getSettings).toHaveBeenCalled());
+    const id = await startTurn("deploy it");
+    const live = screen.getByRole("status", { name: NEEDS_YOU_ANNOUNCE_LABEL });
+    expect(live).toHaveAttribute("aria-live", "polite");
+    expect(live).toHaveTextContent("");
+    emit(id, {
+      kind: "elicit",
+      id: "ask-deploy",
+      server: "Question",
+      message: "Run PowerShell on which deployment?",
+      mode: "form",
+      url: "",
+      fieldName: null,
+      fieldTitle: "Deployment plan",
+      secret: false,
+      options: [
+        { label: "Staging", description: "", recommended: false },
+        { label: "Prod", description: "", recommended: false },
+      ],
+    });
+    await waitFor(() =>
+      expect(live).toHaveTextContent("Needs you: Question: Deployment plan"),
+    );
+    expect(screen.getByRole("group", { name: `${PRODUCT_NAME} asks` })).toBeVisible();
+  });
+
+  it("a Needs-you confirm announces in a polite live region", async () => {
+    holdTurn();
+    render(<Chat onOpenSettings={() => {}} />);
+    await waitFor(() => expect(api.getSettings).toHaveBeenCalled());
+    const id = await startTurn("run the walkthrough");
+    const live = screen.getByRole("status", { name: NEEDS_YOU_ANNOUNCE_LABEL });
+    expect(live).toHaveTextContent("");
+    emit(id, {
+      kind: "heavySkillConfirm",
+      id: "hs-announce",
+      skill: "qa-walkthrough",
+      prompt: "/qa-walkthrough src/",
+      bestLocal: "local:gpt-oss:20b",
+      reason: "weak local model",
+      cloudModel: null,
+    });
+    await waitFor(() =>
+      expect(live).toHaveTextContent("Needs you: Confirm: qa-walkthrough"),
+    );
+  });
+
+  it("an ordinary streaming reply does not fire the Needs-you announcement", async () => {
+    holdTurn();
+    render(<Chat onOpenSettings={() => {}} />);
+    await waitFor(() => expect(api.getSettings).toHaveBeenCalled());
+    const id = await startTurn("say hello");
+    const live = screen.getByRole("status", { name: NEEDS_YOU_ANNOUNCE_LABEL });
+    expect(live).toHaveTextContent("");
+    emit(id, { kind: "text", text: "Hello there." });
+    emit(id, { kind: "text", text: " More words." });
+    expect(await screen.findByText("Hello there. More words.")).toBeVisible();
+    expect(live).toHaveTextContent("");
   });
 
   describe("model badge on the page", () => {

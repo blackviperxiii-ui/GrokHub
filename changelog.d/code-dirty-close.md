@@ -1,0 +1,1 @@
+- Code editor: ask Save / Discard / Cancel on window close when edits are unsaved, and restore a localStorage draft after restart.

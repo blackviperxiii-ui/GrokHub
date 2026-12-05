@@ -1,15 +1,25 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { closeBrackets, closeBracketsKeymap } from "@codemirror/autocomplete";
 import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands";
 import { bracketMatching, HighlightStyle, indentOnInput, StreamLanguage, syntaxHighlighting } from "@codemirror/language";
+import { highlightSelectionMatches, search, searchKeymap } from "@codemirror/search";
 import { tags } from "@lezer/highlight";
 import { EditorState, type Extension } from "@codemirror/state";
 import { drawSelection, EditorView, highlightActiveLine, keymap, lineNumbers } from "@codemirror/view";
 import { codeFileRead, codeFilesList, codeFileWrite, type CodeFileListing, type CodeFileText } from "./api";
+import {
+  clearEditorDraft,
+  readEditorDraft,
+  registerEditorCloseHandlers,
+  setEditorDirty,
+  writeEditorDraft,
+} from "./features/code/editorDirty";
 import { useCardFocus } from "./ui";
 
 export const EDITOR_TITLE = "Editor";
 export const EDITOR_EMPTY = "Pick a file on the left to open it.";
 export const EDITOR_DISCARD = "Discard unsaved changes?";
+export const EDITOR_DRAFT_RESTORED = "Restored unsaved edits from the last session.";
 
 /** Syntax colors from the app's own theme: keywords in the accent, strings
  * and numbers in steel, comments muted, everything else plain text. */
@@ -182,8 +192,13 @@ export default function CodeEditor({
     opened.current += 1;
     root.current = got.root;
     crlf.current = usesCrlf(text);
+    // Disk text as the editor holds it (LF). A draft for this path from a prior
+    // session comes back as the open text when it differs.
+    const disk = EditorState.create({ doc: text }).doc.toString();
+    const draft = readEditorDraft();
+    const restore = draft && draft.path === file && draft.text !== disk ? draft.text : null;
     const state = EditorState.create({
-      doc: text,
+      doc: restore ?? text,
       extensions: [
         lineNumbers(),
         history(),
@@ -191,10 +206,15 @@ export default function CodeEditor({
         highlightActiveLine(),
         indentOnInput(),
         bracketMatching(),
+        closeBrackets(),
+        search(),
+        highlightSelectionMatches(),
         syntaxHighlighting(HIGHLIGHT),
         keymap.of([
           { key: "Mod-s", preventDefault: true, run: () => (saveRef.current(), true) },
           indentWithTab,
+          ...closeBracketsKeymap,
+          ...searchKeymap,
           ...defaultKeymap,
           ...historyKeymap,
         ]),
@@ -205,12 +225,12 @@ export default function CodeEditor({
         ...language,
       ],
     });
-    // The editor joins lines with LF, whatever the file uses.
-    saved.current = state.doc.toString();
+    saved.current = disk;
     if (host.current) view.current = new EditorView({ state, parent: host.current });
     else stash.current = state;
     setPath(file);
-    setDirty(false);
+    setDirty(restore !== null);
+    if (restore !== null) setNote(EDITOR_DRAFT_RESTORED);
   }, []);
 
   /** `discard` is true when the person chose to throw the open file's edits
@@ -231,6 +251,7 @@ export default function CodeEditor({
         setPending(file);
         return false;
       }
+      if (discard) clearEditorDraft();
       show(got, language);
       return true;
     } catch (err) {
@@ -296,7 +317,12 @@ export default function CodeEditor({
       // Another file may have been opened since; its unsaved mark is its own.
       if (at === opened.current) {
         saved.current = body;
-        setDirty(docText() !== body);
+        const still = docText() !== body;
+        setDirty(still);
+        clearEditorDraft();
+        // Update the shared flag now so a close-prompt Save can finish without
+        // waiting for the React effect.
+        setEditorDirty(still, still ? file : null);
       }
       setNote(`Saved ${file}.`);
     } catch (err) {
@@ -308,6 +334,29 @@ export default function CodeEditor({
   // The editor's Mod-s key reaches the newest save through this.
   useEffect(() => {
     saveRef.current = () => void save();
+  });
+
+  // Shared dirty flag for the window-close prompt, and a localStorage draft for restart.
+  useEffect(() => {
+    setEditorDirty(dirty, dirty ? path : null);
+    if (dirty && path) {
+      const text = docText();
+      if (text !== null) writeEditorDraft({ path, text, saved: saved.current, root: root.current });
+    }
+  }, [dirty, path, docText]);
+
+  useEffect(() => {
+    registerEditorCloseHandlers({
+      save: () => save(),
+      // The window is closing: drop the draft and the dirty mark. No need to
+      // rewrite the editor buffer.
+      discard: () => {
+        setDirty(false);
+        clearEditorDraft();
+        setEditorDirty(false, null);
+      },
+    });
+    return () => registerEditorCloseHandlers(null);
   });
 
   const entries = Array.isArray(listing?.entries) ? listing.entries : [];

@@ -190,8 +190,9 @@
 
 .fleet.page-shell input:focus-visible,
 .fleet.page-shell button:focus-visible {
-  outline: 2px solid var(--red);
+  outline: 2px solid transparent;
   outline-offset: 2px;
+  box-shadow: var(--ring);
 }
 
 .fleet-skel-stack {

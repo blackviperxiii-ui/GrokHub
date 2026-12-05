@@ -196,6 +196,7 @@ export function Code({
   deleted,
   open: openAsk,
 }: Props) {
+  "use memo";
   // Counts project switches: a new value starts the workspace below afresh in
   // the new folder, with nothing kept from the old one.
   const [switches, setSwitches] = useState(0);
@@ -679,6 +680,7 @@ function CodeWorkspace({
   shipped?: number;
   tab: CodeSideTab;
 }) {
+  "use memo";
   const [repo, setRepo] = useState<CodeRepo | null>(null);
   const [diff, setDiff] = useState<CodeDiff | null>(null);
   const [range, setRange] = useState<DiffRange>("uncommitted");
@@ -755,9 +757,8 @@ function CodeWorkspace({
       await showRepo(next);
     } catch (err) {
       failNote(err);
-    } finally {
-      setBusy(false);
     }
+    setBusy(false);
   }, [clearNote, failNote, showRepo]);
 
   // Runs each time the tab shows. A command typed over the planned one stays;
@@ -865,17 +866,19 @@ function CodeWorkspace({
     stopAsked.current = false;
     try {
       const result = await codeTestRun(cmd);
-      if (!result) throw new Error("No test result returned.");
-      setLog(
-        result.output + (result.cut ? "\n… cut here; the output is too long to show in full." : ""),
-      );
-      const stopped = stopAsked.current && result.exit !== 0;
-      setRunNote(result.exit === 0 ? "Tests passed." : stopped ? CODE_STOPPED : `Tests exited with ${result.exit}.`);
+      if (!result) {
+        setRunNote(stopAsked.current ? CODE_STOPPED : "No test result returned.");
+      } else {
+        setLog(
+          result.output + (result.cut ? "\n… cut here; the output is too long to show in full." : ""),
+        );
+        const stopped = stopAsked.current && result.exit !== 0;
+        setRunNote(result.exit === 0 ? "Tests passed." : stopped ? CODE_STOPPED : `Tests exited with ${result.exit}.`);
+      }
     } catch (err) {
       setRunNote(stopAsked.current ? CODE_STOPPED : String(err));
-    } finally {
-      setRunning(false);
     }
+    setRunning(false);
   }
 
   /** Stop the running tests and everything they started; the run then ends by itself. */
@@ -890,9 +893,8 @@ function CodeWorkspace({
     } catch (err) {
       stopAsked.current = before;
       setRunNote(String(err));
-    } finally {
-      setStopping(false);
     }
+    setStopping(false);
   }
 
   const sync = repo && (repo.ahead || repo.behind) ? ` · ${repo.ahead} ahead, ${repo.behind} behind` : "";
