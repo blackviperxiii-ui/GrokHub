@@ -431,6 +431,7 @@ export function Workboard({
       )}
       {page && total === 0 && (
         <div className="wb-empty-state">
+          <h2 className="wb-empty-title">Board is clear</h2>
           <p className="empty">{BOARD_EMPTY}</p>
           <button type="button" className="wb-primary-btn" onClick={() => titleInput.current?.focus()}>
             New card
@@ -650,6 +651,7 @@ function ArchivedRow({ card, busy, now, onAct }: { card: BoardCard; busy: boolea
       <div className="card-buttons">
         <button
           type="button"
+          className="wb-card-primary"
           disabled={busy}
           onClick={() => void onAct({ kind: "restore" }, `Restored ${card.title} to Todo.`)}
         >
@@ -1078,7 +1080,6 @@ function BoardCardRow({
               />
             )}
             <span className="card-title">{card.title}</span>
-            {card.fresh && <span className="card-status"> · new</span>}
             <svg className="work-caret" width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
               <path
                 d="M4.25 2.5L7.75 6L4.25 9.5"
@@ -1098,6 +1099,7 @@ function BoardCardRow({
             />
           )}
           <div className="work-meta">
+            {card.fresh && <span className="work-badge fresh">New</span>}
             <span className={`work-badge ${card.owner === "Agent" ? "agent" : "you"}`}>{card.owner}</span>
             {!hasWorkflow(card) && card.running && <span className="work-badge running">Running</span>}
             {card.kind && <span className="work-badge kind">{card.kind}</span>}

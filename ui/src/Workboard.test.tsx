@@ -1399,9 +1399,23 @@ describe("Workboard", () => {
   it("focuses Card title from empty-state New card CTA", async () => {
     api.getWorkboard.mockResolvedValue(board({}));
     render(<Workboard onWork={() => {}} />);
+    expect(await screen.findByRole("heading", { name: "Board is clear" })).toBeVisible();
     const cta = await screen.findByRole("button", { name: "New card" });
     await userEvent.click(cta);
     expect(screen.getByLabelText("Card title")).toHaveFocus();
+  });
+
+  it("renders a fresh New badge inside metadata rather than squeezing the title row", async () => {
+    api.getWorkboard.mockResolvedValue(
+      board({
+        followUp: [card({ id: "fu-fresh", title: "Nightly summary", fresh: true, owner: "Agent" })],
+      }),
+    );
+    render(<Workboard onWork={() => {}} />);
+    const item = await screen.findByRole("listitem", { name: "Nightly summary" });
+    const badge = within(item).getByText("New");
+    expect(badge).toHaveClass("work-badge", "fresh");
+    expect(item.querySelector(".work-head")?.textContent).not.toContain("New");
   });
 
   it("hides redundant ring/TodoProgress on workflow and step-free cards, shows Running badge, and quiets blocked Work", async () => {
