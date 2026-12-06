@@ -6,7 +6,7 @@
 //! backoff timings, jitter bounds, and identity verification without live
 //! sockets or hardware.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -525,14 +525,12 @@ pub fn resolve_candidates(
         let name_match = !peer.hub_name.is_empty() && ts.host_name.eq_ignore_ascii_case(&peer.hub_name);
         if dns_match || ip_match || name_match {
             for ip in &ts.ips {
-                if let Ok(parsed) = ip.parse::<IpAddr>() {
-                    if let IpAddr::V4(v4) = parsed {
-                        push_unique(
-                            &format!("{v4}:{saved_port}"),
-                            Some(TransportPath::Tailscale),
-                            dns_match || ip_match,
-                        );
-                    }
+                if let Ok(IpAddr::V4(v4)) = ip.parse::<IpAddr>() {
+                    push_unique(
+                        &format!("{v4}:{saved_port}"),
+                        Some(TransportPath::Tailscale),
+                        dns_match || ip_match,
+                    );
                 }
             }
             if let Some(dns) = &ts.dns_name {

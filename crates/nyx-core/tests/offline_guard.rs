@@ -129,6 +129,7 @@ const GUARDED: &[(&str, usize, &str)] = &[
     ("src-tauri/src/remote.rs", 3, "UDP connect to TEST-NET-1 to read the LAN address (sends nothing), an empty TCP connect to its own web access server to wake its worker pool, and a loopback TCP connect that forwards browser companion requests to the local Companions host"),
     ("src-tauri/src/remote_tls.rs", 1, "Web access TLS front proxies to its own loopback server"),
     ("src-tauri/src/hub_join.rs", 1, "Join another computer: pairs with and sends the machine card to a hub on this network or this computer only (number address checked before every call), no redirects"),
+    ("crates/nyx-core/src/fleet_lan.rs", 1, "default_route_ip binds an ephemeral UDP socket to read the local interface IP via TEST-NET-1 (sends nothing); mDNS discovery stays on link-local LAN"),
     // Game companions: loopback game clients only (game-data paths are not changed).
     ("crates/nyx-core/src/game_watch_league.rs", 1, "League live client API on 127.0.0.1 (facade agent, loopback-only resolver)"),
     ("crates/nyx-core/src/game_watch_rl.rs", 1, "Rocket League Stats API on 127.0.0.1, read only"),
