@@ -281,7 +281,13 @@ export function ChatTabs({
           )}
         </div>
         <Tooltip label="New chat">
-          <button type="button" className="chat-tab-plus" aria-label="Start new chat" onClick={onNew}>
+          <button
+            type="button"
+            className="chat-tab-plus"
+            aria-label="Start new chat"
+            disabled={busy}
+            onClick={onNew}
+          >
             <Plus size={16} strokeWidth={1.8} aria-hidden />
           </button>
         </Tooltip>
@@ -516,37 +522,5 @@ function ToolsMenu({
         ))
       )}
     </Menu>
-  );
-}
-
-/** Hangout header: TYPE / TALK on the shell's existing Mic path. */
-export function HangoutHeader({
-  mode,
-  onMode,
-}: {
-  mode: "talk" | "type";
-  onMode: (mode: "talk" | "type") => void;
-}) {
-  const talk = mode === "talk";
-  return (
-    <div className="hangout-header" aria-label="Hangout">
-      <div className="hangout-copy">
-        <h2>Hangout</h2>
-        <p>{talk ? "Voice on · just talking" : "Here · tap Talk to speak"}</p>
-      </div>
-      <div className="hangout-modes" role="group" aria-label="Hangout mode">
-        <button type="button" aria-pressed={talk} className={talk ? "hangout-mode on" : "hangout-mode"} onClick={() => onMode("talk")}>
-          TALK
-        </button>
-        <button
-          type="button"
-          aria-pressed={!talk}
-          className={!talk ? "hangout-mode on" : "hangout-mode"}
-          onClick={() => onMode("type")}
-        >
-          TYPE
-        </button>
-      </div>
-    </div>
   );
 }

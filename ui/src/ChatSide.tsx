@@ -21,7 +21,7 @@ import { isCodeSession } from "./CodeProjects";
 import { NO_STEPS, XpBar } from "./xp";
 import { NyxDeskControls } from "./NyxDock";
 import { startPoll } from "./features/poll/startPoll";
-import { RailProvider, useMaybeRail, useRailSlot } from "./features/rail/RailContext";
+import { RailProvider, type RailSlotHandlers, useMaybeRail, useRailSlot } from "./features/rail/RailContext";
 import type { View } from "./Palette";
 
 /** How often the cards read again while Chat shows, in ms. */
@@ -156,6 +156,62 @@ function Objectives({ page, onOpen }: { page: MissionPage; onOpen: () => void })
   );
 }
 
+function PcSnapshotCard({
+  view,
+  variant,
+  slotProps,
+  onOpen,
+}: {
+  view: TileView;
+  variant: "rail" | "snapshot";
+  slotProps?: RailSlotHandlers;
+  onOpen: () => void;
+}) {
+  const rows = view.rows.slice(0, 2);
+  const showCaption = Boolean(view.text.caption && rows.length === 0);
+  const tiles =
+    variant === "snapshot"
+      ? [{ label: view.text.caption || "This PC", value: view.text.big, tone: view.text.tone }, ...rows]
+      : [];
+
+  return (
+    <section
+      className={variant === "rail" ? "card side-glance rail-slot" : "card side-glance"}
+      aria-label={variant === "rail" ? "PC rig" : "PC snapshot"}
+      {...(variant === "rail" ? slotProps : {})}
+    >
+      <div className="side-head">
+        <h3>{variant === "rail" ? "PC rig" : "Snapshot"}</h3>
+        {variant === "rail" && <span className={`side-count tone-${view.text.tone}`}>{view.text.big}</span>}
+      </div>
+      {variant === "rail" && showCaption && <p className="home-muted">{view.text.caption}</p>}
+      {variant === "rail" && rows.length > 0 && (
+        <ul className="side-pairs">
+          {rows.map((row, i) => (
+            <li key={`${row.label}-${i}`}>
+              <span className="home-muted">{row.label}</span>
+              <span className={`tone-${row.tone}`}>{row.value}</span>
+            </li>
+          ))}
+        </ul>
+      )}
+      {variant === "snapshot" && (
+        <ul className="snapshot-tiles">
+          {tiles.map((tile, i) => (
+            <li key={`${tile.label}-${i}`} className={i === 0 ? "snapshot-tile lead" : "snapshot-tile"}>
+              <span className={`snapshot-value tone-${tile.tone}`}>{tile.value}</span>
+              <span className="home-muted">{tile.label}</span>
+            </li>
+          ))}
+        </ul>
+      )}
+      <button type="button" className="quiet" onClick={onOpen}>
+        Open Home
+      </button>
+    </section>
+  );
+}
+
 function PcCard({ view, onOpen }: { view: TileView; onOpen: () => void }) {
   const slot = useRailSlot({
     id: "pc",
@@ -168,28 +224,7 @@ function PcCard({ view, onOpen }: { view: TileView; onOpen: () => void }) {
     narrowMinHeight: 170,
   });
   if (!slot.visible) return null;
-  return (
-    <section className="card side-glance rail-slot" aria-label="PC rig" {...slot.slotProps}>
-      <div className="side-head">
-        <h3>PC rig</h3>
-        <span className={`side-count tone-${view.text.tone}`}>{view.text.big}</span>
-      </div>
-      {view.text.caption && <p className="home-muted">{view.text.caption}</p>}
-      {view.rows.length > 0 && (
-        <ul className="side-pairs">
-          {view.rows.slice(0, 2).map((row, i) => (
-            <li key={`${row.label}-${i}`}>
-              <span className="home-muted">{row.label}</span>
-              <span className={`tone-${row.tone}`}>{row.value}</span>
-            </li>
-          ))}
-        </ul>
-      )}
-      <button type="button" className="quiet" onClick={onOpen}>
-        Open Home
-      </button>
-    </section>
-  );
+  return <PcSnapshotCard view={view} variant="rail" slotProps={slot.slotProps} onOpen={onOpen} />;
 }
 
 function FromPulse({ page, onOpen }: { page: PulsePage; onOpen: () => void }) {
@@ -357,28 +392,9 @@ export function ChatLeft({
 export function ChatSnapshot({ active, onOpen }: { active: boolean; onOpen: (view: View) => void }) {
   const view = useSharedPcSnapshot(active);
   if (!view || view.state === "unsupported") return null;
-  const tiles = [
-    { label: view.text.caption || "This PC", value: view.text.big, tone: view.text.tone },
-    ...view.rows.slice(0, 2),
-  ];
   return (
     <aside className="chat-snapshot" aria-label="Snapshot">
-      <section className="card side-glance" aria-label="PC snapshot">
-        <div className="side-head">
-          <h3>Snapshot</h3>
-        </div>
-        <ul className="snapshot-tiles">
-          {tiles.map((tile, i) => (
-            <li key={`${tile.label}-${i}`} className={i === 0 ? "snapshot-tile lead" : "snapshot-tile"}>
-              <span className={`snapshot-value tone-${tile.tone}`}>{tile.value}</span>
-              <span className="home-muted">{tile.label}</span>
-            </li>
-          ))}
-        </ul>
-        <button type="button" className="quiet" onClick={() => onOpen("home")}>
-          Open Home
-        </button>
-      </section>
+      <PcSnapshotCard view={view} variant="snapshot" onOpen={() => onOpen("home")} />
     </aside>
   );
 }

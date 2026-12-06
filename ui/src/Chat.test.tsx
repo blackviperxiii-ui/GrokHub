@@ -467,19 +467,15 @@ describe("Chat", () => {
     expect(api.sendChat).not.toHaveBeenCalled();
   });
 
-  it("TALK and TYPE keep the draft in the box", async () => {
-    api.getHangoutMode.mockResolvedValue("type");
-    api.setHangoutMode.mockImplementation(async (mode) => mode);
+  it("omits the duplicate Hangout TALK/TYPE header while keeping voice controls and the draft", async () => {
     render(<Chat onOpenSettings={() => {}} />);
     const box = screen.getByRole("textbox", { name: "Message" });
-    await userEvent.type(box, "keep me while switching");
-    expect(await screen.findByRole("group", { name: "Hangout mode" })).toBeVisible();
-    await userEvent.click(screen.getByRole("button", { name: "TALK" }));
-    await waitFor(() => expect(api.setHangoutMode).toHaveBeenCalledWith("talk"));
-    expect(box).toHaveValue("keep me while switching");
-    await userEvent.click(screen.getByRole("button", { name: "TYPE" }));
-    await waitFor(() => expect(api.setHangoutMode).toHaveBeenCalledWith("type"));
-    expect(box).toHaveValue("keep me while switching");
+    await userEvent.type(box, "keep me in the box");
+    await waitFor(() => expect(api.getSettings).toHaveBeenCalled());
+    expect(screen.queryByRole("group", { name: "Hangout mode" })).toBeNull();
+    expect(api.getHangoutMode).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "Talk hands-free and hear the reply" })).toBeVisible();
+    expect(box).toHaveValue("keep me in the box");
   });
 
   it("a send prefill (the Command line's run) goes as a chat message, leaving the box alone", async () => {
@@ -832,7 +828,11 @@ describe("Chat", () => {
     finish();
     // The turn has settled: the reply stopped streaming, so nothing new is coming.
     await waitFor(() => expect(document.querySelector(".bubble.assistant.streaming")).toBeNull());
-    await waitFor(() => expect(screen.getByRole("button", { name: "New chat" })).toBeEnabled());
+    await waitFor(() => expect(screen.getByRole("button", { name: "Start new chat" })).toBeEnabled());
+    // Let any settle rAF from the finished turn drain before watching Collapse/Expand.
+    await act(async () => {
+      await new Promise((done) => setTimeout(done, 40));
+    });
     // jsdom draws nothing, so it has no scrollIntoView; the log calls it when there is one.
     const scroll = vi.fn();
     Element.prototype.scrollIntoView = scroll;
@@ -997,8 +997,8 @@ describe("Chat", () => {
     finish();
 
     api.sendChat.mockResolvedValue("end_turn");
-    await waitFor(() => expect(screen.getByRole("button", { name: "New chat" })).toBeEnabled());
-    await userEvent.click(screen.getByRole("button", { name: "New chat" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Start new chat" })).toBeEnabled());
+    await userEvent.click(screen.getByRole("button", { name: "Start new chat" }));
     holdTurn();
     const next = await startTurn("second");
     expect(next).not.toBe(id);
@@ -2010,12 +2010,13 @@ describe("Chat", () => {
     expect(openSettings).toHaveBeenCalledTimes(1);
   });
 
-  it("New chat closes the old conversation and starts a fresh one", async () => {
+  it("Start new chat closes the old conversation and starts a fresh one without a duplicate composer New chat button", async () => {
     api.sendChat.mockResolvedValue("end_turn");
     render(<Chat onOpenSettings={() => {}} />);
+    expect(screen.queryByRole("button", { name: "New chat" })).toBeNull();
     const first = await startTurn("one");
     const fresh = () =>
-      screen.getByRole("button", { name: "New chat" });
+      screen.getByRole("button", { name: "Start new chat" });
     await waitFor(() => expect(fresh()).toBeEnabled());
 
     await userEvent.click(fresh());
@@ -2213,8 +2214,8 @@ describe("Chat", () => {
       const first = await answer("Message", "one", 1, QWEN);
       await answer("Message", "two", 2, QWEN);
       expect(onPage()).toEqual(["reply:Reply 1.", "badge:Qwen3-Coder 30B-A3B", "reply:Reply 2."]);
-      await waitFor(() => expect(screen.getByRole("button", { name: "New chat" })).toBeEnabled());
-      await userEvent.click(screen.getByRole("button", { name: "New chat" }));
+      await waitFor(() => expect(screen.getByRole("button", { name: "Start new chat" })).toBeEnabled());
+      await userEvent.click(screen.getByRole("button", { name: "Start new chat" }));
       const next = await answer("Message", "three", 3, QWEN);
       expect(next).not.toBe(first);
       expect(onPage()).toEqual(["reply:Reply 3.", "badge:Qwen3-Coder 30B-A3B"]);
@@ -3306,7 +3307,7 @@ describe("Chat steering", () => {
 
   it("in a casual Hangout chat a follow-up typed during a reply steers that same reply", async () => {
     render(<Chat onOpenSettings={() => {}} />);
-    expect(await screen.findByRole("group", { name: "Hangout mode" })).toBeVisible();
+    expect(screen.queryByRole("group", { name: "Hangout mode" })).toBeNull();
     await steerMidTurn("Message", "haha ok and the tests too", "Got it, I'll fold that in after this step");
   });
 
