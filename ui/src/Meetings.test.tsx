@@ -1,12 +1,21 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { MeetingsAct, MeetingsPage } from "./api";
 import {
+  dirtySources,
+  editorDirtyPath,
+  isEditorDirty,
+  resetEditorDirtyForTests,
+} from "./features/code/editorDirty";
+import {
   JOIN_NEEDED,
+  MEETINGS_CLOSE_LABEL,
   MEETINGS_EMPTY,
   MEETINGS_EMPTY_READY,
   Meetings,
+  NOTES_AUTOSAVE_MS,
+  NOTES_READONLY_HINT,
   RECORD_NEEDED,
   REDACT_PII_HINT,
   REDACT_PII_TITLE,
@@ -36,8 +45,14 @@ function emptyPage(over: Partial<MeetingsPage> = {}): MeetingsPage {
 
 describe("Meetings", () => {
   beforeEach(() => {
+    resetEditorDirtyForTests();
     api.getMeetings.mockReset().mockResolvedValue(emptyPage());
     api.meetingsAct.mockReset();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    resetEditorDirtyForTests();
   });
 
   it("loads empty and requires pointer Allow before start", async () => {
@@ -345,12 +360,20 @@ describe("Meetings", () => {
     unmount();
 
     api.getMeetings.mockResolvedValue(
-      liveMeeting("", { consent: { join: true, record: false, redactPii: false } }),
+      liveMeeting("Existing note", { consent: { join: true, record: false, redactPii: false } }),
     );
     render(<Meetings />);
     expect(await screen.findByText(RECORD_NEEDED)).toBeInTheDocument();
+    expect(screen.getByText(NOTES_READONLY_HINT)).toBeInTheDocument();
     expect(screen.queryByText(JOIN_NEEDED)).toBeNull();
     expect(screen.getByRole("button", { name: "Save notes" })).toBeDisabled();
+    const notes = screen.getByLabelText("Live notes");
+    expect(notes).toHaveAttribute("readonly");
+    expect(notes).toHaveAccessibleDescription(NOTES_READONLY_HINT);
+    expect(notes).toHaveValue("Existing note");
+    await userEvent.type(notes, " ignored");
+    expect(notes).toHaveValue("Existing note");
+    expect(api.meetingsAct).not.toHaveBeenCalled();
   });
 
   it("offers a start-one-above empty state once Join and Record are allowed", async () => {
@@ -417,5 +440,158 @@ describe("Meetings", () => {
     expect(await screen.findByText(MEETINGS_EMPTY)).toBeInTheDocument();
     expect(screen.queryByText("meetings.json: bad")).toBeNull();
     expect(api.getMeetings).toHaveBeenCalledTimes(2);
+  });
+
+  it("debounces autosave ~2 s when Record is on and resets on continued typing", async () => {
+    vi.useFakeTimers();
+    api.getMeetings.mockResolvedValue(liveMeeting());
+    api.meetingsAct.mockResolvedValueOnce(liveMeeting("Action: send recap"));
+
+    render(<Meetings />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const notes = screen.getByLabelText("Live notes");
+    expect(notes).not.toHaveAttribute("readonly");
+
+    fireEvent.change(notes, { target: { value: "Action:" } });
+    expect(screen.getByText("Unsaved changes")).toBeInTheDocument();
+    expect(isEditorDirty()).toBe(true);
+    expect(editorDirtyPath()).toBe(MEETINGS_CLOSE_LABEL);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(NOTES_AUTOSAVE_MS - 500);
+    });
+    expect(api.meetingsAct).not.toHaveBeenCalled();
+
+    fireEvent.change(notes, { target: { value: "Action: send recap" } });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(NOTES_AUTOSAVE_MS - 500);
+    });
+    expect(api.meetingsAct).not.toHaveBeenCalled();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(500);
+    });
+    expect(api.meetingsAct).toHaveBeenCalledTimes(1);
+    expect(api.meetingsAct).toHaveBeenCalledWith(
+      { kind: "followNotes", notes: "Action: send recap" },
+      "",
+    );
+    expect(screen.getByText("Notes autosaved.")).toBeInTheDocument();
+    expect(screen.queryByText("Unsaved changes")).toBeNull();
+    expect(isEditorDirty()).toBe(false);
+  });
+
+  it("keeps unsaved edits in the box on autosave failure without retry spam", async () => {
+    vi.useFakeTimers();
+    api.getMeetings.mockResolvedValue(liveMeeting("Initial"));
+    api.meetingsAct.mockRejectedValueOnce("disk full");
+
+    render(<Meetings />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const notes = screen.getByLabelText("Live notes");
+    fireEvent.change(notes, { target: { value: "Initial + unsaved" } });
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(NOTES_AUTOSAVE_MS);
+    });
+    expect(api.meetingsAct).toHaveBeenCalledTimes(1);
+    expect(screen.getByText("disk full")).toBeInTheDocument();
+    expect(notes).toHaveValue("Initial + unsaved");
+    expect(isEditorDirty()).toBe(true);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(NOTES_AUTOSAVE_MS * 2);
+    });
+    expect(api.meetingsAct).toHaveBeenCalledTimes(1);
+  });
+
+  it("preserves newer edits typed while autosave is in flight", async () => {
+    vi.useFakeTimers();
+    let resolveSave!: (page: MeetingsPage) => void;
+    api.getMeetings.mockResolvedValue(liveMeeting());
+    api.meetingsAct
+      .mockImplementationOnce(
+        () =>
+          new Promise<MeetingsPage>((resolve) => {
+            resolveSave = resolve;
+          }),
+      )
+      .mockResolvedValueOnce(liveMeeting("First + Second"));
+
+    render(<Meetings />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const notes = screen.getByLabelText("Live notes");
+    fireEvent.change(notes, { target: { value: "First" } });
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(NOTES_AUTOSAVE_MS);
+    });
+    expect(api.meetingsAct).toHaveBeenCalledTimes(1);
+
+    fireEvent.change(notes, { target: { value: "First + Second" } });
+    await act(async () => {
+      resolveSave(liveMeeting("First"));
+      await Promise.resolve();
+    });
+    expect(notes).toHaveValue("First + Second");
+    expect(isEditorDirty()).toBe(true);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(NOTES_AUTOSAVE_MS);
+    });
+    expect(api.meetingsAct).toHaveBeenCalledTimes(2);
+    expect(api.meetingsAct).toHaveBeenLastCalledWith(
+      { kind: "followNotes", notes: "First + Second" },
+      "",
+    );
+    expect(isEditorDirty()).toBe(false);
+  });
+
+  it("registers unsaved notes with the close prompt for save and discard", async () => {
+    api.getMeetings.mockResolvedValue(liveMeeting("Saved line"));
+    api.meetingsAct.mockResolvedValueOnce(liveMeeting("Saved line\nNew line"));
+
+    const { unmount } = render(<Meetings />);
+    const notes = await screen.findByLabelText("Live notes");
+    expect(isEditorDirty()).toBe(false);
+
+    await userEvent.type(notes, "{Enter}New line");
+    expect(isEditorDirty()).toBe(true);
+    expect(editorDirtyPath()).toBe(MEETINGS_CLOSE_LABEL);
+
+    const entry = dirtySources().find((item) => item.id === "meetings");
+    expect(entry?.handlers).not.toBeNull();
+
+    await act(async () => {
+      await entry?.handlers?.save();
+    });
+    expect(api.meetingsAct).toHaveBeenCalledWith(
+      { kind: "followNotes", notes: "Saved line\nNew line" },
+      "",
+    );
+    expect(isEditorDirty()).toBe(false);
+
+    await userEvent.type(notes, " discarded");
+    expect(isEditorDirty()).toBe(true);
+    const afterEdit = dirtySources().find((item) => item.id === "meetings");
+    act(() => {
+      afterEdit?.handlers?.discard();
+    });
+    expect(notes).toHaveValue("Saved line\nNew line");
+    expect(isEditorDirty()).toBe(false);
+
+    await userEvent.type(notes, " unmount");
+    expect(isEditorDirty()).toBe(true);
+    unmount();
+    expect(isEditorDirty()).toBe(false);
   });
 });
