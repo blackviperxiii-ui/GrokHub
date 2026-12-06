@@ -245,8 +245,7 @@ pub fn render_library_skill_md(skill: &LibrarySkill) -> String {
         tags: skill.tags.iter().map(|t| (*t).to_string()).collect(),
         pack: skill.pack.to_string(),
         origin: "library-pack".to_string(),
-        last_used_at: 0,
-        archived: false,
+        ..SkillMeta::default()
     };
     render_skill_md_with_meta(&md, &meta)
 }

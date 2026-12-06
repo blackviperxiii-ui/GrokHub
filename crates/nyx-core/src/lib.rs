@@ -140,6 +140,7 @@ pub mod gw2_api;
 pub mod interests;
 pub mod journal;
 pub mod know_me;
+pub mod knowledge_pack;
 pub mod learn;
 pub mod learn_notes;
 pub mod learn_skill;
@@ -714,14 +715,26 @@ pub use shortcuts::{
     palette_shortcut, perm_key, shortcut_help, ComposerEnter, ComposerGo, PermKey, SHORTCUTS,
 };
 pub use situation::{echoes_source, learn_from_turns, LearnedMove, MoveKind};
+pub use knowledge_pack::{
+    install_knowledge_pack_bytes, install_knowledge_pack_from_file,
+    install_knowledge_pack_with_cap, knowledge_dir, knowledge_pack_dir,
+    validate_staged_knowledge_pack, KnowledgePackInstallOutcome, KnowledgePackManifest,
+    KnowledgePackValidation, KNOWLEDGE_DIR, KNOWLEDGE_PACK_MAX_BYTES, KNOWLEDGE_QUARANTINE_DIR,
+    KNOWLEDGE_SAMPLE_ROWS,
+};
 pub use skill::{
-    apply_skill_follow, bump_skill_run, is_feedback_ask, is_hard_run, is_junk_skill,
-    load_skill_lock, match_skill, parse_skill_md, parse_skill_meta, patch_skill, prefer_patch,
-    propose_skill_from_turn, render_skill_md, render_skill_md_with_meta, save_skill_lock,
-    scan_skill_md, skill_dir_name, skill_follow_block, skill_lock_path, skill_quarantine_reason,
-    skill_safe, skill_use_in_chat_prompt, validate_skill_md_text, verify_and_record_skill,
-    SkillLockEntry, SkillLockfile, SkillMd, SkillMeta, SkillScan, SkillThreat, AUTO_SKILL_PITFALL,
-    SKILL_LOCK_FILE,
+    apply_skill_follow, bump_skill_run, classify_prompt_injection_cpu, is_allowed_spdx_license,
+    is_feedback_ask, is_hard_run, is_junk_skill, load_skill_lock, match_skill, parse_skill_md,
+    parse_skill_meta, patch_skill, prefer_patch, propose_skill_from_turn,
+    register_prompt_injection_classifier, render_skill_md, render_skill_md_with_meta,
+    save_skill_lock, scan_skill_markdown_references, scan_skill_md, scan_staged_skill_dir,
+    sha256_hex_bytes, skill_dir_name, skill_follow_block, skill_lock_path,
+    skill_quarantine_reason, skill_safe, skill_use_in_chat_prompt, validate_skill_md_text,
+    validate_skill_rel_path, verify_and_record_skill, verify_sha256_hex,
+    InjectionClassifierVerdict, PromptInjectionClassifier, SkillBundleScan, SkillFileThreat,
+    SkillLockEntry, SkillLockfile, SkillMd, SkillMeta, SkillScan, SkillThreat,
+    ALLOWED_SPDX_LICENSES, AUTO_SKILL_PITFALL, SKILL_BUNDLE_MAX_BYTES, SKILL_BUNDLE_MAX_FILES,
+    SKILL_LOCK_FILE, SKILL_MD_MAX_BYTES,
 };
 pub use skill_bundles::{
     builtin_bundles, bundle_by_slug, bundle_load_prompt, list_bundles, parse_bundle_yaml,
@@ -746,7 +759,9 @@ pub use skill_pack::{
 };
 pub use skills_hub::{
     fetch_skill_md, install_hub_skill, parse_clawhub_search, parse_github_tree_skills,
-    parse_skills_sh_search, parse_well_known_index, search_hub, HubHit, HubSource, InstallOutcome,
+    parse_skills_sh_search, parse_well_known_index, search_hub, stage_and_install_community_skill,
+    stage_and_install_community_skill_with_classifier, CommunitySkillPackage, HubHit, HubSource,
+    InstallOutcome, SKILL_QUARANTINE_DIR,
 };
 pub use slash::{
     filter_slash_commands, filter_slash_hits, grok_command_hits, is_cabin_slash_turn,

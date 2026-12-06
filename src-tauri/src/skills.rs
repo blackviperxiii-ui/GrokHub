@@ -618,6 +618,7 @@ pub fn hub_install(
     };
     let skills_dir = config_dir.join("skills");
     let done = nyx_core::install_hub_skill(&skills_dir, &hit)?;
+    nyx_agent::invalidate_discover_cache();
     let note = match &done.quarantined {
         Some(reason) => format!(
             "Installed {} — quarantined ({reason}). Chat won't use it until the skill is cleaned up.",
