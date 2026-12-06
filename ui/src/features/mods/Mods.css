@@ -17,3 +17,30 @@
     order: -1;
   }
 }
+
+.mods-row-body {
+  min-width: 0;
+}
+
+.mods-open-fallback {
+  width: 100%;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+}
+
+.mods-row-actions > .mods-open-fallback {
+  order: 1;
+}
+
+.mods-row-fallback {
+  grid-column: 2 / -1;
+}
+
+.mods-open-url {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  user-select: all;
+}

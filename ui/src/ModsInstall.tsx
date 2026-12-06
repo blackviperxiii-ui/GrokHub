@@ -8,8 +8,10 @@ import {
   useRef,
   useState,
   type MouseEvent,
+  type ReactNode,
 } from "react";
 import { openUrl, type ModGame, type ModRow } from "./api";
+import { copyText } from "./features/clipboard/copyText";
 import {
   modsCancel,
   modsConfirm,
@@ -64,11 +66,7 @@ export function useInstall() {
   const onLine = useEffectEvent((line: string) => {
     if (working) setStep({ kind: "working", text: line });
   });
-  useEffect(() => {
-    let off: (() => void) | undefined;
-    void onModsJob((line) => onLine(line)).then((f) => (off = f));
-    return () => off?.();
-  }, []);
+  useEffect(() => listenAll([onModsJob((line) => onLine(line))]), []);
   function plan(first: string, asking: Promise<ModSheet>) {
     setStep({ kind: "working", text: first });
     asking.then(
@@ -193,6 +191,106 @@ export function InstallSheet({ install }: { install: Install }) {
   );
 }
 
+export interface OpenUrlState {
+  failed: boolean;
+  copy: { ok: boolean } | null;
+  open: () => Promise<void>;
+  copyLink: () => Promise<void>;
+}
+
+/** Manages opening `url` in the system browser; on failure, marks `failed` so
+ * the caller can render `OpenUrlFallback` with `copyText` and skips `onOpened`. */
+export function useOpenUrl(url: string, onOpened?: () => void): OpenUrlState {
+  const [failedUrl, setFailedUrl] = useState<string | null>(null);
+  const [copyState, setCopyState] = useState<{
+    url: string;
+    ok: boolean;
+  } | null>(null);
+
+  const failed = failedUrl === url;
+  const copy = copyState?.url === url ? { ok: copyState.ok } : null;
+
+  async function open() {
+    setFailedUrl(null);
+    setCopyState(null);
+    try {
+      await openUrl(url);
+      onOpened?.();
+    } catch {
+      setFailedUrl(url);
+    }
+  }
+
+  async function copyLink() {
+    const ok = await copyText(url);
+    setCopyState({ url, ok });
+  }
+
+  return { failed, copy, open, copyLink };
+}
+
+/** Fallback link + Copy button shown when `openUrl` fails. */
+export function OpenUrlFallback({
+  url,
+  state,
+  className,
+}: {
+  url: string;
+  state: OpenUrlState;
+  className?: string;
+}) {
+  if (!state.failed) return null;
+  return (
+    <div
+      className={className ? `mods-open-fallback ${className}` : "mods-open-fallback"}
+      role="status"
+    >
+      <span className="card-status">Couldn&apos;t open browser.</span>
+      {url && (
+        <>
+          <code className="mods-open-url">{url}</code>
+          <button
+            type="button"
+            className="quiet"
+            onClick={() => void state.copyLink()}
+          >
+            Copy
+          </button>
+        </>
+      )}
+      {state.copy && (
+        <span className={state.copy.ok ? "card-status" : "note"}>
+          {state.copy.ok ? "Copied." : "Couldn't copy."}
+        </span>
+      )}
+    </div>
+  );
+}
+
+/** Button that opens `url` in the system browser; on failure, shows the link
+ * with a Copy button (`copyText`) and skips `onOpened`. */
+export function OpenUrlButton({
+  url,
+  className,
+  onOpened,
+  children,
+}: {
+  url: string;
+  className?: string;
+  onOpened?: () => void;
+  children: ReactNode;
+}) {
+  const state = useOpenUrl(url, onOpened);
+  return (
+    <>
+      <button type="button" className={className} onClick={() => void state.open()}>
+        {children}
+      </button>
+      <OpenUrlFallback url={url} state={state} />
+    </>
+  );
+}
+
 function FileActions({
   game,
   source,
@@ -238,30 +336,25 @@ function FileActions({
       return <span className="card-status">Installed</span>;
     case "steam":
       return (
-        <button
-          type="button"
-          className="quiet"
-          onClick={() => void openUrl(o.url).catch(() => {})}
-        >
+        <OpenUrlButton url={o.url} className="quiet">
           Subscribe in Steam
-        </button>
+        </OpenUrlButton>
       );
     case "browser":
       return (
         <>
-          <button
-            type="button"
+          <OpenUrlButton
+            url={o.url}
             className="quiet"
-            onClick={() => {
+            onOpened={() => {
               void modsWaitForBrowser(game, source, mod.id, file.id).then(
                 reload,
                 () => {},
               );
-              void openUrl(o.url).catch(() => {});
             }}
           >
             Download on {sourceLabel}
-          </button>
+          </OpenUrlButton>
           {file.waiting && !install.busy && (
             <button
               type="button"
@@ -288,7 +381,10 @@ function listenAll(subs: Promise<() => void>[]): () => void {
   let live = true;
   const offs: (() => void)[] = [];
   for (const sub of subs) {
-    void sub.then((off) => (live ? offs.push(off) : off()));
+    void sub.then(
+      (off) => (live ? offs.push(off) : off()),
+      () => {},
+    );
   }
   return () => {
     live = false;
@@ -421,13 +517,9 @@ export function ModDrawerPanel({
       </div>
       <p className="card-status">{byline(mod.author, sourceLabel)}</p>
       {mod.pageUrl && (
-        <button
-          type="button"
-          className="quiet"
-          onClick={() => void openUrl(mod.pageUrl).catch(() => {})}
-        >
+        <OpenUrlButton url={mod.pageUrl} className="quiet">
           Open on {sourceLabel}
-        </button>
+        </OpenUrlButton>
       )}
       {offline ? (
         <p className="card-status">Offline only is on.</p>
@@ -582,21 +674,20 @@ export function InstalledTab({
             </div>
           </li>
         ))}
-        {view.others.map((r) => (
-          <li key={r.name} className="card mods-head">
+        {view.others.map((r, i) => (
+          <li
+            key={`${r.name}\0${r.detail}\0${r.link ?? ""}\0${i}`}
+            className="card mods-head"
+          >
             <div className="mods-row-body">
               <h3>{r.name}</h3>
               <p className="card-status">{r.detail}</p>
             </div>
             {r.link && (
               <div className="mods-row-actions">
-                <button
-                  type="button"
-                  className="quiet"
-                  onClick={() => void openUrl(r.link ?? "").catch(() => {})}
-                >
+                <OpenUrlButton url={r.link} className="quiet">
                   Open
-                </button>
+                </OpenUrlButton>
               </div>
             )}
           </li>
