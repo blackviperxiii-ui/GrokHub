@@ -8,7 +8,7 @@ import { EditorView } from "@codemirror/view";
 import type { CodeFileListing, CodeFileText } from "./api";
 
 const api = vi.hoisted(() => ({
-  codeFilesList: vi.fn<(path: string) => Promise<CodeFileListing>>(),
+  codeFilesList: vi.fn<(path: string, offset?: number) => Promise<CodeFileListing>>(),
   codeFileRead: vi.fn<(path: string) => Promise<CodeFileText>>(),
   codeFileWrite: vi.fn<(path: string, text: string, root: string) => Promise<CodeFileText>>(),
 }));
@@ -19,6 +19,7 @@ import CodeEditor, {
   EDITOR_DISCARD,
   EDITOR_DRAFT_RESTORED,
   EDITOR_EMPTY,
+  FILE_PAGE_SIZE,
   languageFor,
   parentOf,
   usesCrlf,
@@ -788,5 +789,92 @@ describe("Code tab → Editor", () => {
     api.codeFilesList.mockResolvedValue({ path: "", entries: [], more: false });
     render(<CodeEditor />);
     expect(await screen.findByText("No files in this folder.")).toBeInTheDocument();
+  });
+
+  it("renders only the first page of a 10,000-entry folder and loads remaining pages on scroll", async () => {
+    const ALL_10K = Array.from({ length: 10_000 }, (_, i) => {
+      const name = `file-${String(i).padStart(4, "0")}.rs`;
+      return { name, path: name, dir: false };
+    });
+    api.codeFilesList.mockImplementation(async (folderPath, offset = 0) => {
+      expect(folderPath).toBe("");
+      const slice = ALL_10K.slice(offset, offset + FILE_PAGE_SIZE);
+      return {
+        path: "",
+        entries: slice,
+        more: offset + slice.length < ALL_10K.length,
+        total: ALL_10K.length,
+      };
+    });
+
+    const t0 = performance.now();
+    render(<CodeEditor />);
+    const tree = await screen.findByRole("tablist", { name: "Project files" });
+    expect(await within(tree).findByRole("tab", { name: "file-0000.rs" })).toBeInTheDocument();
+    const elapsedMs = performance.now() - t0;
+    expect(elapsedMs).toBeLessThan(2000);
+
+    // First page only: 200 entries rendered, not all 10,000.
+    expect(within(tree).getAllByRole("tab")).toHaveLength(FILE_PAGE_SIZE);
+    expect(within(tree).queryByRole("tab", { name: "file-0200.rs" })).toBeNull();
+    expect(within(tree).getByText("Showing 200 of 10000")).toBeInTheDocument();
+    expect(api.codeFilesList.mock.calls).toEqual([[""]]);
+
+    // Scrolling near the bottom of .code-tree loads page 2 (entries 200..399).
+    Object.defineProperty(tree, "clientHeight", { value: 400, configurable: true });
+    Object.defineProperty(tree, "scrollHeight", { value: 2000, configurable: true });
+    Object.defineProperty(tree, "scrollTop", { value: 1600, configurable: true });
+    act(() => {
+      tree.dispatchEvent(new Event("scroll", { bubbles: true }));
+    });
+
+    expect(await within(tree).findByRole("tab", { name: "file-0200.rs" })).toBeInTheDocument();
+    expect(within(tree).getAllByRole("tab")).toHaveLength(FILE_PAGE_SIZE * 2);
+    expect(within(tree).queryByRole("tab", { name: "file-0400.rs" })).toBeNull();
+    expect(within(tree).getByText("Showing 400 of 10000")).toBeInTheDocument();
+    expect(api.codeFilesList.mock.calls).toEqual([[""], ["", 200]]);
+
+    // Clicking "Load more" loads page 3 (entries 400..599).
+    await userEvent.click(within(tree).getByRole("button", { name: "Load more" }));
+    expect(await within(tree).findByRole("tab", { name: "file-0400.rs" })).toBeInTheDocument();
+    expect(within(tree).getAllByRole("tab")).toHaveLength(FILE_PAGE_SIZE * 3);
+    expect(within(tree).getByText("Showing 600 of 10000")).toBeInTheDocument();
+    expect(api.codeFilesList.mock.calls).toEqual([[""], ["", 200], ["", 400]]);
+  });
+
+  it("drops a stale next-page answer if the person opened another folder meanwhile", async () => {
+    const page1 = Array.from({ length: FILE_PAGE_SIZE }, (_, i) => ({
+      name: `a-${String(i).padStart(3, "0")}.rs`,
+      path: `a-${String(i).padStart(3, "0")}.rs`,
+      dir: false,
+    }));
+    const slowPage2 = deferred<CodeFileListing>();
+    api.codeFilesList
+      .mockResolvedValueOnce({
+        path: "",
+        entries: [{ name: "src", path: "src", dir: true }, ...page1.slice(0, FILE_PAGE_SIZE - 1)],
+        more: true,
+        total: 500,
+      })
+      .mockReturnValueOnce(slowPage2.promise)
+      .mockResolvedValueOnce(SRC);
+
+    render(<CodeEditor />);
+    const tree = await screen.findByRole("tablist", { name: "Project files" });
+    await within(tree).findByRole("tab", { name: "src/" });
+
+    await userEvent.click(within(tree).getByRole("button", { name: "Load more" }));
+    await userEvent.click(within(tree).getByRole("tab", { name: "src/" }));
+    expect(await within(tree).findByRole("tab", { name: "main.rs" })).toBeInTheDocument();
+
+    slowPage2.resolve({
+      path: "",
+      entries: [{ name: "late.rs", path: "late.rs", dir: false }],
+      more: false,
+      total: 500,
+    });
+    await settle();
+    expect(within(tree).queryByRole("tab", { name: "late.rs" })).toBeNull();
+    expect(within(tree).getByRole("tab", { name: "main.rs" })).toBeInTheDocument();
   });
 });

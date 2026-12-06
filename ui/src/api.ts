@@ -6360,6 +6360,8 @@ export interface CodeFileListing {
   path: string;
   entries: CodeFileEntry[];
   more: boolean;
+  /** Total entries in the folder when known from the backend. */
+  total?: number;
 }
 
 export interface CodeFileText {
@@ -6370,8 +6372,15 @@ export interface CodeFileText {
 }
 
 /** One folder of the project (desktop app only). */
-export function codeFilesList(path: string): Promise<CodeFileListing> {
-  return invoke<CodeFileListing>("code_files_list", { path });
+export function codeFilesList(path: string, offset?: number, limit?: number): Promise<CodeFileListing> {
+  if (offset === undefined && limit === undefined) {
+    return invoke<CodeFileListing>("code_files_list", { path });
+  }
+  return invoke<CodeFileListing>("code_files_list", {
+    path,
+    ...(offset !== undefined ? { offset } : {}),
+    ...(limit !== undefined ? { limit } : {}),
+  });
 }
 
 /** A text file of the project, for the editor (desktop app only). */

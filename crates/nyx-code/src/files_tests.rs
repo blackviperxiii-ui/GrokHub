@@ -329,3 +329,34 @@ fn a_save_is_logged_with_its_path_and_size_but_not_its_text() {
     );
     assert_eq!(crate::activity::list(&config, 10).len(), 1);
 }
+
+#[test]
+fn lists_large_folder_in_pages() {
+    let ws = temp("paged-10k");
+    let big = ws.join("big");
+    std::fs::create_dir_all(big.join("zz-dir")).unwrap();
+    for n in 0..10_000 {
+        std::fs::write(big.join(format!("f{n:04}")), "").unwrap();
+    }
+    let p1 = list_page(&ws, "big", 0, PAGE_DEFAULT).unwrap();
+    assert_eq!(p1.entries.len(), PAGE_DEFAULT);
+    assert!(p1.more);
+    assert_eq!(p1.total, Some(10_001));
+    assert_eq!(p1.entries[0].name, "zz-dir");
+    assert_eq!(p1.entries[1].name, "f0000");
+    assert_eq!(p1.entries[199].name, "f0198");
+
+    let p2 = list_page(&ws, "big", PAGE_DEFAULT, PAGE_DEFAULT).unwrap();
+    assert_eq!(p2.entries.len(), PAGE_DEFAULT);
+    assert!(p2.more);
+    assert_eq!(p2.entries[0].name, "f0199");
+
+    let last = list_page(&ws, "big", 10_000, PAGE_DEFAULT).unwrap();
+    assert_eq!(last.entries.len(), 1);
+    assert_eq!(last.entries[0].name, "f9999");
+    assert!(!last.more);
+
+    let past = list_page(&ws, "big", 20_000, PAGE_DEFAULT).unwrap();
+    assert!(past.entries.is_empty());
+    assert!(!past.more);
+}
