@@ -4024,11 +4024,18 @@ export interface PluginRow {
   installedSha?: string;
 }
 
+export interface PluginActionResult {
+  ok: boolean;
+  note: string;
+}
+
 export interface PluginPage {
   rows: PluginRow[];
   marketUrl: string;
   /** What the last action did, or why it failed. */
   note: string;
+  /** Typed outcome from plugin actions; absent on initial load. */
+  result?: PluginActionResult | null;
 }
 
 export interface PluginEntry {

@@ -16,31 +16,40 @@ import { Skills } from "./Skills";
 import { StatusLine, useNote } from "./ui";
 
 export const MARKETPLACE_NOTE =
-  "Skills, plugins and connectors in one place. Fetching a list installs nothing, and every install still goes through the skill check and trust.";
+  "Add plugins, skills, and connectors in one place. Loading a catalog installs nothing, and new plugins stay off until you trust them.";
 export const PLUGINS_TIP =
-  "A preview: plugins work, but how they install and trust may change.";
-export const PLUGINS_MCP_NOTE = "MCP servers you add yourself are on the Connectors tab.";
-export const INSTALL_HINT = "Nothing from the bundle runs. It installs off and untrusted.";
-export const MARKET_HINT = "An https index URL. Fetch only lists entries; Install is a separate step.";
+  "Preview: plugins work, though how they install and get trusted may change.";
+export const PLUGINS_MCP_NOTE = "Tools you add yourself are on the Connectors tab.";
+export const INSTALL_HINT =
+  "Nothing runs on install. New plugins stay off and untrusted until you review them.";
+export const MARKET_HINT =
+  "An https catalog URL. Loading only lists plugins; installing is a separate step.";
 export const XAI_OFFICIAL_PRESET_ID = "xai-official";
 export const XAI_OFFICIAL_MARKETPLACE_URL =
   "https://raw.githubusercontent.com/xai-org/plugin-marketplace/main/.grok-plugin/marketplace.json";
-export const OFFICIAL_CATALOG_LABEL = "Load official xAI catalog";
+export const OFFICIAL_CATALOG_LABEL = "Browse featured";
 export const OFFICIAL_CATALOG_HINT =
-  "The official xAI catalog. Fetching it installs nothing. Install still goes through trust before enable.";
-export const MARKET_EMPTY = "No marketplace entries.";
-export const MARKET_NONE_MATCHED = "No entries match that search.";
-export const REMOVE_HINT = "Remove the installed copy.";
+  "The official xAI catalog. Loading it installs nothing — you still trust a plugin before turning it on.";
+export const MARKET_EMPTY = "This catalog has no plugins.";
+export const MARKET_NONE_MATCHED = "No plugins match that search.";
+export const REMOVE_HINT = "Remove this plugin from your computer.";
 export const UPDATE_HINT = "Update available. Remove yours above, then install this one.";
 export const PLUGINS_NOTE =
-  "Bundles stay off until you trust this version and turn them on. Trust covers the hook commands, MCP server commands, skills and agents a bundle lists. Fetching a marketplace list installs nothing.";
+  "Installed plugins stay off until you trust this version and turn them on. Trusting covers the commands, tools, skills, and agents inside a plugin. Loading a catalog installs nothing.";
 export const PLUGINS_EMPTY =
-  "No plugins yet. Install a bundle above. It stays off until you trust it and turn it on.";
+  "No plugins installed yet. Paste a plugin link or folder path above, or browse featured plugins below. Everything starts off until you trust it and turn it on.";
 
-/** What a good outcome reads like. The backend returns failures in the same note, so anything else is shown as an error. */
-const GOOD_NOTE =
-  /^(Installed |Trusted |Enabled |Disabled |Removed |\d+ entries?\. Nothing was installed\.$|Marketplace URL cleared\.$)/;
-export const noteWorked = (note: string): boolean => GOOD_NOTE.test(note);
+/** Typed `{ ok, note }` outcome from a plugin action (`pluginAct`, `installPlugin`,
+ * `fetchPluginMarket`), with no regex guessing over note wording. */
+export function pageOutcome(page: PluginPage): { ok: boolean; note: string } | null {
+  if (page.result) {
+    return {
+      ok: page.result.ok,
+      note: page.result.note || (page.result.ok ? "" : "Action failed."),
+    };
+  }
+  return page.note ? { ok: false, note: page.note } : null;
+}
 
 type Tab = "plugins" | "skills" | "connectors";
 const TABS: { id: Tab; label: string }[] = [
@@ -49,12 +58,12 @@ const TABS: { id: Tab; label: string }[] = [
   { id: "connectors", label: "Connectors" },
 ];
 
-/** The next step for a bundle: trust first, then on and off. */
-function next(row: PluginRow): { act: PluginAct; label: string } {
-  if (!row.trusted) return { act: "trust", label: "Trust" };
+/** The next step for a plugin: trust first, then on and off. */
+function next(row: PluginRow): { act: PluginAct; label: string; doing: string } {
+  if (!row.trusted) return { act: "trust", label: "Trust", doing: "Trusting" };
   return row.enabled
-    ? { act: "disable", label: "Turn off" }
-    : { act: "enable", label: "Turn on" };
+    ? { act: "disable", label: "Turn off", doing: "Turning off" }
+    : { act: "enable", label: "Turn on", doing: "Turning on" };
 }
 
 function state(row: PluginRow) {
@@ -200,8 +209,10 @@ export function PluginsTab({ onOpenConnectors }: { onOpenConnectors?: () => void
     try {
       const done = await work();
       setPage(done);
-      if (done.note && !noteWorked(done.note)) fail(done.note);
-      else ok(done.note || null);
+      const outcome = pageOutcome(done);
+      if (!outcome) ok(null);
+      else if (outcome.ok) ok(outcome.note || null);
+      else fail(outcome.note);
       return done;
     } catch (err) {
       fail(err);
@@ -217,10 +228,10 @@ export function PluginsTab({ onOpenConnectors }: { onOpenConnectors?: () => void
     if (!from.trim() || busy) return;
     const done = await run(
       () => (sha ? installPlugin(from, sha) : installPlugin(from)),
-      `Installing ${name ?? "the bundle"}…`,
+      `Installing ${name ?? "plugin"}…`,
     );
     // An install from the list leaves what the user typed in the box alone.
-    if (done?.note.startsWith("Installed") && from === source) setSource("");
+    if (done?.result?.ok && from === source) setSource("");
   }
 
   async function fetchList(event: FormEvent, url = marketUrl) {
@@ -232,7 +243,7 @@ export function PluginsTab({ onOpenConnectors }: { onOpenConnectors?: () => void
       setFetched(market.read);
       setMarketUrl(market.page.marketUrl);
       return market.page;
-    }, "Fetching the list…");
+    }, "Loading catalog…");
     // A fetch that fails reads nothing, so it never keeps an earlier
     // "empty" or that list's entries. The list stays up while one runs.
     if (done === null) {
@@ -254,7 +265,7 @@ export function PluginsTab({ onOpenConnectors }: { onOpenConnectors?: () => void
       <p className="note">
         {onOpenConnectors ? (
           <>
-            MCP servers you add yourself are on the{" "}
+            Tools you add yourself are on the{" "}
             <button type="button" className="link" onClick={onOpenConnectors}>
               Connectors
             </button>{" "}
@@ -266,10 +277,10 @@ export function PluginsTab({ onOpenConnectors }: { onOpenConnectors?: () => void
       </p>
       <form className="labs-row" onSubmit={(e) => void install(e, source)}>
         <label>
-          Install a bundle
+          Install a plugin
           <input
             value={source}
-            placeholder="https, ssh or file URL, or a folder path"
+            placeholder="Git URL, web address, or folder path"
             onChange={(e) => setSource(e.target.value)}
           />
         </label>
@@ -291,7 +302,12 @@ export function PluginsTab({ onOpenConnectors }: { onOpenConnectors?: () => void
           Try again
         </button>
       )}
-      {page && page.rows.length === 0 && <p className="empty">{PLUGINS_EMPTY}</p>}
+      {page && page.rows.length === 0 && (
+        <div className="card marketplace-empty">
+          <div className="card-title">No plugins installed</div>
+          <p className="note">{PLUGINS_EMPTY}</p>
+        </div>
+      )}
       {page && page.rows.length > 0 && (
         <ul className="rows" aria-label="Installed plugins">
           {page.rows.map((row) => (
@@ -321,7 +337,7 @@ export function PluginsTab({ onOpenConnectors }: { onOpenConnectors?: () => void
                 </dl>
               )}
               <div className="card-buttons">
-                <button type="button" disabled={busy} onClick={() => void run(() => pluginAct(row.name, next(row).act), `${next(row).label} ${row.name}…`)}>
+                <button type="button" disabled={busy} onClick={() => void run(() => pluginAct(row.name, next(row).act), `${next(row).doing} ${row.name}…`)}>
                   {next(row).label}
                 </button>
                 {row.installed && (
@@ -342,11 +358,11 @@ export function PluginsTab({ onOpenConnectors }: { onOpenConnectors?: () => void
       )}
       <form className="labs-row" onSubmit={(e) => void fetchList(e)}>
         <label>
-          Marketplace index
-          <input value={marketUrl} placeholder="https://… index URL" onChange={(e) => setMarketUrl(e.target.value)} />
+          Plugin catalog
+          <input value={marketUrl} placeholder="https://… catalog URL" onChange={(e) => setMarketUrl(e.target.value)} />
         </label>
         <button type="submit" disabled={busy}>
-          Fetch list
+          Load catalog
         </button>
         <button
           type="button"
@@ -363,9 +379,9 @@ export function PluginsTab({ onOpenConnectors }: { onOpenConnectors?: () => void
       <p className="note">{OFFICIAL_CATALOG_HINT}</p>
       {fetched && entries.length === 0 && <p className="empty">{MARKET_EMPTY}</p>}
       {entries.length > 0 && (
-        <div className="labs-row" role="search" aria-label="Filter the index">
+        <div className="labs-row" role="search" aria-label="Filter catalog">
           <label>
-            Search the index
+            Search catalog
             <input type="search" value={query} onChange={(e) => setQuery(e.target.value)} />
           </label>
           {categories.length > 0 && (
