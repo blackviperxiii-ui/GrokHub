@@ -85,7 +85,7 @@ pub(crate) async fn pick_folder(
                 .and_then(|p| p.into_path().ok())
                 .map(|p| p.display().to_string())
         })
-        .await?
+        .await
     }
     #[cfg(not(desktop))]
     {

@@ -814,6 +814,13 @@ pub fn start_drafter(
                 )
             }
             md::Outcome::Failed { why, .. } => ("error", Some(why.clone()), Some(why.clone())),
+            md::Outcome::Unsafe { why, snippet } => {
+                let msg = match snippet.as_deref() {
+                    Some(s) if !s.is_empty() => format!("{why} ({s})"),
+                    _ => why.clone(),
+                };
+                ("error", Some(msg.clone()), Some(msg))
+            }
             md::Outcome::BadChecksum => {
                 let msg = format!(
                     "{} didn't match its published checksum, so it was deleted. Try the download again.",
