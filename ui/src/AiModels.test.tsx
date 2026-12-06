@@ -125,6 +125,8 @@ describe("AiModels", () => {
     expect(screen.queryByLabelText("Weekly spend cap")).toBeNull();
     expect(screen.queryByLabelText("Price limit")).toBeNull();
     expect(screen.getByRole("heading", { name: "Benched models" })).toBeVisible();
+    expect(screen.queryByRole("heading", { name: "Claude (your plan)" })).toBeNull();
+    expect(screen.getAllByText("Claude (your plan)")).toHaveLength(1);
   });
 
   it("keeps the key field write-only, empties it as the key leaves and saves the provider at once", async () => {

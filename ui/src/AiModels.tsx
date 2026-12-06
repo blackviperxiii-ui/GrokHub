@@ -359,7 +359,6 @@ export function AiModels() {
       <StatusLine note={note} />
       {view.locked && <p className="status status--error">{view.locked}</p>}
 
-      <h3>Claude (your plan)</h3>
       <ClaudePlanCard />
 
       <h3>Other AI providers</h3>
