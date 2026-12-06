@@ -1,4 +1,4 @@
-import { render, screen } from "@testing-library/react";
+import { act, fireEvent, render, renderHook, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { HeardWords, LibraryStatus, LiveEvent, Spoken } from "./api";
@@ -32,9 +32,10 @@ vi.mock("./api", () => api);
 import {
   BLOCK,
   captionLine,
+  openBrowserMic,
   PAUSED_NOTE,
-  QUIET_NOTE,
   toPcm16,
+  useVoiceMode,
   VoiceButton,
   VoiceCaption,
   VoiceLine,
@@ -315,11 +316,12 @@ describe("VoiceSession", () => {
     expect(r.notes).toEqual(["Text to speech failed (HTTP 503).", "The on-device voice timed out."]);
   });
 
-  it("a quiet minute checks in, then turns voice mode off", async () => {
+  it("a quiet minute does not emit a Still listening banner, then turns voice mode off", async () => {
     const r = rig();
     await r.session.start();
     await r.hear({ kind: "check_in" }, { kind: "pause" });
-    expect(r.notes).toEqual([QUIET_NOTE, PAUSED_NOTE]);
+    expect(r.notes).toEqual([PAUSED_NOTE]);
+    expect(r.notes).not.toContain("Still listening.");
     expect(r.states.at(-1)).toBe("off");
     expect(r.closed).toBe(1);
     expect(api.voiceLiveStop).toHaveBeenCalled();
@@ -670,5 +672,285 @@ describe("the voice by need", () => {
     expect(screen.getByText(KOKORO)).toHaveClass("voice-line");
     rerender(<VoiceLine text="" />);
     expect(document.querySelector(".voice-line")).toBeNull();
+  });
+});
+
+describe("voice banner removal, full teardown on off, and screen-reader announcements", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it("never emits or renders 'Still listening.' in any voice state or after check_in / stop", async () => {
+    const r = rig();
+    const { rerender } = render(
+      <>
+        <VoiceButton state={r.session.state} session={r.session} />
+        <VoiceCaption text="" state={r.session.state} />
+        <VoiceLine text="" />
+      </>,
+    );
+    expect(screen.queryByText(/Still listening\./)).toBeNull();
+
+    await r.session.start();
+    for (const st of ["listening", "thinking", "speaking"] as const) {
+      rerender(
+        <>
+          <VoiceButton state={st} session={r.session} />
+          <VoiceCaption text="hello" state={st} />
+          <VoiceLine text={r.notes.join(" ")} />
+        </>,
+      );
+      expect(screen.queryByText(/Still listening\./)).toBeNull();
+    }
+
+    await r.hear({ kind: "check_in" });
+    expect(r.notes).not.toContain("Still listening.");
+    await r.session.stop();
+    rerender(
+      <>
+        <VoiceButton state={r.session.state} session={r.session} />
+        <VoiceCaption text="" state={r.session.state} />
+        <VoiceLine text="" />
+      </>,
+    );
+    expect(screen.queryByText(/Still listening\./)).toBeNull();
+  });
+
+  it("real openBrowserMic stops every MediaStreamTrack and closes AudioContext on teardown and on tap failure", async () => {
+    const trackA = { stop: vi.fn() };
+    const trackB = { stop: vi.fn() };
+    const stream = { getTracks: () => [trackA, trackB] };
+    const procNode = { connect: vi.fn(), disconnect: vi.fn(), onaudioprocess: null as unknown };
+    const sourceNode = { connect: vi.fn(), disconnect: vi.fn() };
+    const closeCtx = vi.fn(async () => {});
+
+    class FakeAudioCtx {
+      sampleRate = 16000;
+      destination = {};
+      createMediaStreamSource = vi.fn(() => sourceNode);
+      createScriptProcessor = vi.fn(() => procNode);
+      close = closeCtx;
+    }
+
+    vi.stubGlobal("navigator", {
+      mediaDevices: { getUserMedia: vi.fn(async () => stream) },
+    });
+    vi.stubGlobal("AudioContext", FakeAudioCtx);
+
+    const stop = await openBrowserMic(() => {});
+    stop();
+    expect(trackA.stop).toHaveBeenCalledTimes(1);
+    expect(trackB.stop).toHaveBeenCalledTimes(1);
+    expect(sourceNode.disconnect).toHaveBeenCalledTimes(1);
+    expect(closeCtx).toHaveBeenCalledTimes(1);
+
+    // If tap() fails mid-open, tracks are still stopped and context closed.
+    trackA.stop.mockClear();
+    closeCtx.mockClear();
+    class FailingAudioCtx extends FakeAudioCtx {
+      override createScriptProcessor = vi.fn(() => {
+        throw new Error("Audio setup failed.");
+      });
+    }
+    vi.stubGlobal("AudioContext", FailingAudioCtx);
+    await expect(openBrowserMic(() => {})).rejects.toThrow("Audio setup failed.");
+    expect(trackA.stop).toHaveBeenCalledTimes(1);
+    expect(closeCtx).toHaveBeenCalledTimes(1);
+  });
+
+  it("tears down mic, backend, and pending async work across toggle, Esc, run finish, and error off paths", async () => {
+    // 1. Toggle off via button click
+    {
+      const r = rig();
+      await r.session.start();
+      const { rerender } = render(<VoiceButton state="listening" session={r.session} />);
+      await userEvent.click(screen.getByRole("button"));
+      await flush();
+      rerender(<VoiceButton state={r.session.state} session={r.session} />);
+      expect(r.session.state).toBe("off");
+      expect(r.closed).toBe(1);
+      expect(api.voiceLiveStop).toHaveBeenCalled();
+    }
+
+    // 2. Escape key via useVoiceMode
+    {
+      const track = { stop: vi.fn() };
+      const stream = { getTracks: () => [track] };
+      const procNode = { connect: vi.fn(), disconnect: vi.fn(), onaudioprocess: null as unknown };
+      const sourceNode = { connect: vi.fn(), disconnect: vi.fn() };
+      const closeCtx = vi.fn(async () => {});
+      vi.stubGlobal("navigator", {
+        mediaDevices: { getUserMedia: vi.fn(async () => stream) },
+      });
+      vi.stubGlobal(
+        "AudioContext",
+        class {
+          sampleRate = 16000;
+          destination = {};
+          createMediaStreamSource = () => sourceNode;
+          createScriptProcessor = () => procNode;
+          close = closeCtx;
+        },
+      );
+      api.voiceLiveStop.mockClear();
+      const { result } = renderHook(() => useVoiceMode());
+      await act(async () => {
+        await result.current.session.start();
+      });
+      expect(result.current.state).toBe("listening");
+      await act(async () => {
+        fireEvent.keyDown(window, { key: "Escape" });
+        await flush();
+      });
+      expect(result.current.state).toBe("off");
+      expect(track.stop).toHaveBeenCalledTimes(1);
+      expect(closeCtx).toHaveBeenCalledTimes(1);
+      expect(api.voiceLiveStop).toHaveBeenCalled();
+    }
+
+    // 3. Run finishing while off never re-arms listening or speaks
+    {
+      const r = rig();
+      await r.session.start();
+      await r.hear({ kind: "turn", ms: 1000 });
+      await r.session.stop();
+      api.voiceReplyFeed.mockClear();
+      api.voiceReplyFinish.mockClear();
+      api.voiceLiveListen.mockClear();
+      api.voiceLivePlaying.mockClear();
+      r.session.feed("Ignored delta.");
+      r.session.replyDone("Ignored final.");
+      await flush();
+      expect(r.session.state).toBe("off");
+      expect(api.voiceReplyFeed).not.toHaveBeenCalled();
+      expect(api.voiceReplyFinish).not.toHaveBeenCalled();
+      expect(api.voiceLiveListen).not.toHaveBeenCalled();
+      expect(api.voiceLivePlaying).not.toHaveBeenCalled();
+    }
+
+    // 4. Error on push tears down cleanly and stops mic
+    {
+      const r = rig();
+      await r.session.start();
+      api.voiceLivePush.mockRejectedValueOnce(new Error("Backend push failed."));
+      (r.session as unknown as { take: (s: Float32Array, rate: number) => void }).take(
+        new Float32Array(BLOCK),
+        16000,
+      );
+      await flush();
+      expect(r.session.state).toBe("off");
+      expect(r.closed).toBe(1);
+      expect(r.notes).toEqual(["Backend push failed."]);
+      expect(api.voiceLiveStop).toHaveBeenCalled();
+    }
+  });
+
+  it("tears down on window change (visibilitychange hidden, pagehide, blur)", async () => {
+    const mkAudio = () => {
+      const track = { stop: vi.fn() };
+      const closeCtx = vi.fn(async () => {});
+      vi.stubGlobal("navigator", {
+        mediaDevices: { getUserMedia: vi.fn(async () => ({ getTracks: () => [track] })) },
+      });
+      vi.stubGlobal(
+        "AudioContext",
+        class {
+          sampleRate = 16000;
+          destination = {};
+          createMediaStreamSource = () => ({ connect: vi.fn(), disconnect: vi.fn() });
+          createScriptProcessor = () => ({ connect: vi.fn(), disconnect: vi.fn(), onaudioprocess: null });
+          close = closeCtx;
+        },
+      );
+      return { track, closeCtx };
+    };
+
+    // visibilitychange -> hidden
+    {
+      const { track, closeCtx } = mkAudio();
+      const { result, unmount } = renderHook(() => useVoiceMode());
+      await act(async () => {
+        await result.current.session.start();
+      });
+      Object.defineProperty(document, "hidden", { configurable: true, get: () => true });
+      await act(async () => {
+        document.dispatchEvent(new Event("visibilitychange"));
+        await flush();
+      });
+      expect(result.current.state).toBe("off");
+      expect(track.stop).toHaveBeenCalledTimes(1);
+      expect(closeCtx).toHaveBeenCalledTimes(1);
+      Object.defineProperty(document, "hidden", { configurable: true, get: () => false });
+      unmount();
+    }
+
+    // pagehide
+    {
+      const { track } = mkAudio();
+      const { result, unmount } = renderHook(() => useVoiceMode());
+      await act(async () => {
+        await result.current.session.start();
+      });
+      await act(async () => {
+        window.dispatchEvent(new Event("pagehide"));
+        await flush();
+      });
+      expect(result.current.state).toBe("off");
+      expect(track.stop).toHaveBeenCalledTimes(1);
+      unmount();
+    }
+
+    // blur
+    {
+      const { track } = mkAudio();
+      const { result, unmount } = renderHook(() => useVoiceMode());
+      await act(async () => {
+        await result.current.session.start();
+      });
+      await act(async () => {
+        window.dispatchEvent(new Event("blur"));
+        await flush();
+      });
+      expect(result.current.state).toBe("off");
+      expect(track.stop).toHaveBeenCalledTimes(1);
+      unmount();
+    }
+  });
+
+  it("stops mic without leak if stop() races in-flight start()", async () => {
+    let resolveStart = () => {};
+    api.voiceLiveStart.mockImplementationOnce(() => new Promise<void>((res) => (resolveStart = res)));
+    const closed = vi.fn();
+    const s = new VoiceSession({
+      openMic: async () => closed,
+      play: () => ({ done: Promise.resolve(), stop: () => {} }),
+      send: () => {},
+      onState: () => {},
+      onNote: () => {},
+    });
+    made.push(s);
+    const starting = s.start();
+    await flush();
+    await s.stop();
+    resolveStart();
+    await starting;
+    expect(s.state).toBe("off");
+    expect(closed).not.toHaveBeenCalled();
+    expect(api.voiceLiveStop).toHaveBeenCalled();
+  });
+
+  it("announces listening on and off via accessible live region", () => {
+    const r = rig();
+    const { rerender } = render(<VoiceButton state="off" session={r.session} />);
+    const liveRegion = screen.getByRole("status");
+    expect(liveRegion).toHaveAttribute("aria-live", "polite");
+    expect(liveRegion).toHaveTextContent("");
+
+    rerender(<VoiceButton state="listening" session={r.session} />);
+    expect(screen.getByRole("status")).toHaveTextContent("Listening");
+
+    rerender(<VoiceButton state="off" session={r.session} />);
+    expect(screen.getByRole("status")).toHaveTextContent("Voice mode off");
   });
 });
