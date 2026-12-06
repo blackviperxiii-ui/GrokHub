@@ -401,6 +401,7 @@ export function Settings({
               <button
                 key={name}
                 type="button"
+                title={SECTION_LABELS[name]}
                 aria-pressed={section === name}
                 onClick={() => open(name)}
               >
