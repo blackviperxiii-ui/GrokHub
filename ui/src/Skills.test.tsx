@@ -1074,4 +1074,63 @@ describe("Skills", () => {
     expect(screen.queryByRole("region", { name: "Skill & pack store" })).toBeNull();
     expect(api.getStoreCatalog).not.toHaveBeenCalled();
   });
+
+  it("offers Clear search, Clear filters, and store Try again recovery actions", async () => {
+    api.getSkills.mockResolvedValue({ rows: ROWS });
+    api.getStoreCatalog
+      .mockRejectedValueOnce(new Error("store offline"))
+      .mockResolvedValueOnce({
+        catalogVersion: 2,
+        freeDiskMb: 2048,
+        categories: ["Developer"],
+        tiers: ["T0"],
+        items: [
+          {
+            id: "dev-helper",
+            kind: "skill",
+            name: "Dev Helper",
+            description: "Inspect git diffs cleanly.",
+            version: "1.0.0",
+            license: "MIT",
+            sizeBytes: 2048,
+            sizeLabel: "2 KB",
+            minTier: "T0",
+            category: "Developer",
+            tags: [],
+            author: "Nyx Agent",
+            skills: [],
+            safetyStatus: "verified",
+            safetyNote: "Verified safe",
+            installed: false,
+            updateAvailable: false,
+            canRollback: false,
+            diskBlocked: false,
+          },
+        ],
+      });
+
+    render(<Skills onUse={() => {}} onOpenConnectors={() => {}} />);
+    await screen.findByRole("listitem", { name: "deploy-site" });
+
+    // Skills search empty state offers Clear search.
+    const skillSearch = screen.getByRole("searchbox", { name: "Search skills" });
+    await userEvent.type(skillSearch, "no-such-skill");
+    expect(screen.getByText(SKILLS_NONE_MATCHED)).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Clear search" }));
+    expect(skillSearch).toHaveValue("");
+    expect(screen.getByRole("listitem", { name: "deploy-site" })).toBeInTheDocument();
+
+    // Store failure offers Try again and loads catalog on retry.
+    const failedRegion = await screen.findByRole("region", { name: "Skill & pack store" });
+    expect(within(failedRegion).getByText(/couldn't load/i)).toBeInTheDocument();
+    await userEvent.click(within(failedRegion).getByRole("button", { name: "Try again" }));
+    const loadedRegion = await screen.findByRole("region", { name: "Skill & pack store" });
+    expect(within(loadedRegion).getByRole("article", { name: "Dev Helper" })).toBeInTheDocument();
+
+    // Filtered-empty store offers Clear filters.
+    await userEvent.type(within(loadedRegion).getByRole("searchbox", { name: "Search store" }), "zzz");
+    expect(within(loadedRegion).getByText("No store items matched that filter.")).toBeInTheDocument();
+    await userEvent.click(within(loadedRegion).getByRole("button", { name: "Clear filters" }));
+    expect(within(loadedRegion).getByRole("article", { name: "Dev Helper" })).toBeInTheDocument();
+  });
 });

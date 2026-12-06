@@ -1028,4 +1028,10 @@ describe("Settings", () => {
     await openSection("Playbooks");
     expect(screen.getByText("Workflows panel")).toBeInTheDocument();
   });
+
+  it("flattens nested Local AI library card chrome and defines reduced-motion rules in Settings.css", () => {
+    expect(settingsCss).toMatch(/\.local-ai \.local-library\s*\{[^}]*border:\s*0;[^}]*background:\s*transparent;/s);
+    expect(settingsCss).toMatch(/@media\s*\(prefers-reduced-motion:\s*reduce\)/);
+    expect(settingsCss).toMatch(/:root\[data-reduce-motion="true"\]/);
+  });
 });
