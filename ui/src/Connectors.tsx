@@ -137,7 +137,13 @@ function ConnectorTools({
 /** The MCP servers in `mcp.json`, shared with the cabin and chat, then the
  * hooks. The web remote lists and checks connectors; adding, signing in, the
  * switch and hooks stay on the computer. */
-export function Connectors({ remote = false }: { remote?: boolean }) {
+export function Connectors({
+  remote = false,
+  focusChannels = 0,
+}: {
+  remote?: boolean;
+  focusChannels?: number;
+}) {
   const [rows, setRows] = useState<ConnectorRow[] | null>(null);
   const { note, ok, fail, clear } = useNote();
   const [busy, setBusy] = useState<string | null>(null);
@@ -399,7 +405,7 @@ export function Connectors({ remote = false }: { remote?: boolean }) {
         })}
       </ul>
       {!remote && <Github />}
-      {!remote && <Channels />}
+      {!remote && <Channels focusTrigger={focusChannels} />}
       {!remote && <Hooks />}
     </PageShell>
   );

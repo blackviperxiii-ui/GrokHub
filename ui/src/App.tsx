@@ -242,6 +242,7 @@ export function App() {
   const paletteChips = useChipRow({ surface: "palette", active: palette === "all" });
   const [signedOut, setSignedOut] = useState(false);
   const [goTo, setGoTo] = useState<{ section: Section; n: number; model?: string }>();
+  const [channelsFocus, setChannelsFocus] = useState(0);
   const [notices, setNotices] = useState<Notices>(NO_NOTICES);
   const [open, setOpen] = useState<{ id: string; n: number }>();
   /** Open a Code project session in the agent window (not Hangout Chat). */
@@ -869,6 +870,10 @@ export function App() {
               onOpenChat={openSaved}
               onAsk={ask}
               onSettings={(section) => run({ kind: "settings", section })}
+              onOpenChannels={() => {
+                setChannelsFocus((n) => n + 1);
+                openView("connectors");
+              }}
             />
           </Page>
         ) : null;
@@ -999,7 +1004,7 @@ export function App() {
       case "connectors":
         return opened.has("connectors") ? (
           <Page key="connectors" shown={shown}>
-            <Connectors remote={Boolean(caps.remote)} />
+            <Connectors remote={Boolean(caps.remote)} focusChannels={channelsFocus} />
           </Page>
         ) : null;
       case "marketplace":
