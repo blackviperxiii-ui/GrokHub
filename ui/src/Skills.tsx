@@ -36,6 +36,7 @@ import { Toggle } from "./Toggle";
 import { PageShell } from "./LayoutPrimitives";
 import { PageHead, StatusLine, useNote } from "./ui";
 import { VstackSyncBar } from "./VstackSync";
+import "./features/settings/Settings.css";
 
 export const SKILLS_HUB_NOTE =
   "Search online skill catalogs, GitHub (owner/repo), or a site with /.well-known/skills. New installs go through the safety check before use.";
@@ -291,7 +292,10 @@ export function Skills({
     if (!remote && typeof getStoreCatalog === "function") {
       void getStoreCatalog()
         ?.then((page) => {
-          if (page) setStore(page);
+          if (page) {
+            setStore(page);
+            setStoreFailed(false);
+          }
         })
         .catch(() => setStoreFailed(true));
     }
@@ -559,7 +563,7 @@ export function Skills({
   return (
     <PageShell className="skills" aria-label="Skills">
       <PageHead title="Skills" />
-      <div className="card-buttons">
+      <div className="card-buttons skills-toolbar">
         <input
           type="search"
           aria-label="Search skills"
@@ -571,7 +575,7 @@ export function Skills({
           {busy ? "Refreshing…" : "Refresh"}
         </button>
         {!remote && !making && (
-          <button ref={newSkillBtnRef} type="button" onClick={() => setMaking(true)}>
+          <button ref={newSkillBtnRef} type="button" className="skills-primary-action" onClick={() => setMaking(true)}>
             New skill
           </button>
         )}
@@ -643,9 +647,23 @@ export function Skills({
       <section className="skill-group" aria-label="Your skills">
         <h3>Your skills</h3>
         {rows === null && !note && <p className="empty">Loading skills…</p>}
-        {rows?.length === 0 && <p className="empty">{SKILLS_EMPTY}</p>}
+        {rows?.length === 0 && (
+          <div className="skills-empty-state">
+            <p className="empty">{SKILLS_EMPTY}</p>
+            {!remote && !making && (
+              <button type="button" className="quiet" onClick={() => setMaking(true)}>
+                Create your first skill
+              </button>
+            )}
+          </div>
+        )}
         {rows && rows.length > 0 && shown.length === 0 && (
-          <p className="empty">{SKILLS_NONE_MATCHED}</p>
+          <div className="skills-empty-state">
+            <p className="empty">{SKILLS_NONE_MATCHED}</p>
+            <button type="button" className="quiet" onClick={() => setQuery("")}>
+              Clear search
+            </button>
+          </div>
         )}
         {SKILL_GROUPS.map(({ source, label }) => {
           const group = activeShown.filter((row) => row.source === source);
@@ -715,7 +733,7 @@ export function Skills({
                     )}
                     <div className="card-buttons">
                       {row.on && (
-                        <button type="button" onClick={() => onUse(row.trigger)}>
+                        <button type="button" className="skills-primary-action" onClick={() => onUse(row.trigger)}>
                           Use
                         </button>
                       )}
@@ -869,18 +887,29 @@ export function Skills({
           </div>
         )}
       </section>
-      {!remote && !store && storeFailed && (
-        <section className="skill-group" aria-label="Skill & pack store">
+      {!remote && !store && !storeFailed && (
+        <div className="skill-group store-section" aria-busy="true">
           <h3>Skill & pack store</h3>
-          <p className="note">{STORE_FAILED}</p>
+          <p className="empty">Loading skill &amp; pack store…</p>
+        </div>
+      )}
+      {!remote && !store && storeFailed && (
+        <section className="skill-group store-section" aria-label="Skill & pack store">
+          <h3>Skill & pack store</h3>
+          <div className="skills-empty-state">
+            <p className="note">{STORE_FAILED}</p>
+            <button type="button" className="quiet" onClick={() => void loadStore()}>
+              Try again
+            </button>
+          </div>
         </section>
       )}
       {!remote && store && store.items.length > 0 && (
-        <section className="skill-group" aria-label="Skill & pack store">
+        <section className="skill-group store-section" aria-label="Skill & pack store">
           <div className="skill-row-head">
             <h3>Skill & pack store</h3>
             {store.freeDiskMb !== undefined && (
-              <span className="skill-category-tag">
+              <span className="store-disk-chip">
                 {formatFreeDiskLabel(store.freeDiskMb)}
               </span>
             )}
@@ -958,34 +987,57 @@ export function Skills({
             </div>
           </div>
           {storeItems.length === 0 ? (
-            <p className="empty">No store items matched that filter.</p>
+            <div className="skills-empty-state">
+              <p className="empty">No store items matched that filter.</p>
+              <button
+                type="button"
+                className="quiet"
+                onClick={() => {
+                  setStoreCategory("");
+                  setStoreTier("");
+                  setStoreKind("");
+                  setStoreQuery("");
+                }}
+              >
+                Clear filters
+              </button>
+            </div>
           ) : (
             <div className="rows" aria-label="Store items">
               {storeItems.map((item) => {
                 const blocked = item.safetyStatus !== "verified";
+                const cardClass = [
+                  "card",
+                  "skill",
+                  "store-card",
+                  blocked ? "store-card--blocked" : "",
+                  !blocked && item.installed ? "store-card--installed" : "",
+                ]
+                  .filter(Boolean)
+                  .join(" ");
                 return (
                   <article
                     key={item.id}
-                    className="card skill store-card"
+                    className={cardClass}
                     aria-label={item.name}
                   >
                     <div className="skill-row-head">
-                      <span className="card-title">{item.name}</span>
-                      <div className="store-meta-badges">
-                        <span className="skill-category-tag">
-                          {storeKindLabel(item.kind)}
-                        </span>
-                        <span className="skill-category-tag">{item.sizeLabel}</span>
-                        <span className="skill-category-tag">{item.license}</span>
-                        <span className="skill-category-tag">{item.minTier}</span>
-                        <span
-                          className={
-                            blocked ? "badge warn store-blocked" : "badge store-safe"
-                          }
-                        >
-                          {blocked ? "Blocked" : "Verified safe"}
-                        </span>
+                      <div className="store-card-title-group">
+                        <span className="card-title">{item.name}</span>
+                        <div className="store-spec-line">
+                          <span>{storeKindLabel(item.kind)}</span>
+                          <span>{item.sizeLabel}</span>
+                          <span>{item.license}</span>
+                          <span>{item.minTier}</span>
+                        </div>
                       </div>
+                      <span
+                        className={
+                          blocked ? "badge warn store-blocked" : "badge store-safe"
+                        }
+                      >
+                        {blocked ? "Blocked" : "Verified safe"}
+                      </span>
                     </div>
                     <div className="card-status">{item.description}</div>
                     {blocked ? (
@@ -1004,6 +1056,7 @@ export function Skills({
                       {!blocked && !item.installed && (
                         <button
                           type="button"
+                          className="skills-primary-action"
                           disabled={storeBusy || item.diskBlocked}
                           title={item.diskReason ?? undefined}
                           onClick={() => void runStoreInstall(item)}
@@ -1016,6 +1069,7 @@ export function Skills({
                       {!blocked && item.installed && item.updateAvailable && (
                         <button
                           type="button"
+                          className="skills-primary-action"
                           disabled={storeBusy || item.diskBlocked}
                           title={item.diskReason ?? undefined}
                           onClick={() => void runStoreInstall(item)}

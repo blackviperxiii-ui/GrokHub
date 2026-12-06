@@ -371,12 +371,12 @@ export function Settings({
           </header>
         )}
         {note ? (
-          <>
+          <div className="settings-empty-state">
             <StatusLine note={note} className="note" />
             <button type="button" onClick={retryLoad}>
               Try again
             </button>
-          </>
+          </div>
         ) : (
           <p className="note settings-loading" role="status">
             Loading settings…

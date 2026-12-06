@@ -36,6 +36,7 @@ import { VoiceRouteSettings } from "./VoiceRouteSettings";
 import { WakeWordSettings } from "./WakeWordSettings";
 import { PRODUCT_NAME } from "./brand";
 import "./features/fleet/Fleet.css";
+import "./features/settings/Settings.css";
 
 /** Whole percent for a download progress payload, or 0 while total is unknown. */
 function downloadPct(done: number, total: number | null): number {
@@ -258,16 +259,18 @@ export function LocalAi({
   if (!view || !draft) {
     return (
       <section className="local-ai" aria-label="Local AI">
-        <p className={noteClass} role="status">
-          {note?.text ?? "Reading this PC's hardware…"}
-        </p>
-        {note?.error && (
-          <div className="card-buttons">
-            <button type="button" className="quiet" onClick={retry}>
-              Try again
-            </button>
-          </div>
-        )}
+        <div className="local-empty-state">
+          <p className={noteClass} role="status">
+            {note?.text ?? "Reading this PC's hardware…"}
+          </p>
+          {note?.error && (
+            <div className="card-buttons">
+              <button type="button" className="quiet" onClick={retry}>
+                Try again
+              </button>
+            </div>
+          )}
+        </div>
       </section>
     );
   }
@@ -525,18 +528,20 @@ export function LocalAi({
   return (
     <section className="local-ai" aria-label="Local AI">
       <div className="local-status-row">
-        <p className="local-status">{status}</p>
-        {view.hostGpu && (
-          <span
-            className="fleet-pill fleet-pill--live"
-            title={`Borrowing ${view.hostGpu.hubName} (${view.hostGpu.tier} · ${view.hostGpu.model})`}
-          >
-            Using Host GPU
-          </span>
-        )}
+        <div className="local-status-summary">
+          <p className="local-status">{status}</p>
+          {view.hostGpu && (
+            <span
+              className="fleet-pill fleet-pill--live"
+              title={`Borrowing ${view.hostGpu.hubName} (${view.hostGpu.tier} · ${view.hostGpu.model})`}
+            >
+              Using Host GPU
+            </span>
+          )}
+        </div>
         <button
           type="button"
-          className="local-rescan"
+          className="quiet local-rescan"
           onClick={() => void rescan()}
           disabled={rescanning}
         >
@@ -544,28 +549,32 @@ export function LocalAi({
         </button>
       </div>
       <div className="local-running" aria-label="Running now">
-        {view.running.lines.map((line) => (
-          <p key={line} className="note">
-            {line}
-          </p>
-        ))}
-        <button
-          type="button"
-          className="quiet"
-          onClick={() => void keepLoaded(!view.running.keptLoaded)}
-          disabled={!view.localUse.on}
-        >
-          {view.running.keptLoaded ? "Let it unload" : "Keep loaded"}
-        </button>
-        <p className="note">{view.running.dynamicHint}</p>
-        <button type="button" className="quiet" onClick={() => void dynamic(!view.running.dynamic)}>
-          {view.running.dynamic ? "Turn off Dynamic" : "Turn on Dynamic"}
-        </button>
-        {view.running.loaded && (
-          <button type="button" className="quiet" onClick={() => void unloadNow()}>
-            Unload now
+        <div className="local-running-copy">
+          {view.running.lines.map((line) => (
+            <p key={line} className="note">
+              {line}
+            </p>
+          ))}
+          <p className="note">{view.running.dynamicHint}</p>
+        </div>
+        <div className="local-running-actions">
+          <button
+            type="button"
+            className="quiet"
+            onClick={() => void keepLoaded(!view.running.keptLoaded)}
+            disabled={!view.localUse.on}
+          >
+            {view.running.keptLoaded ? "Let it unload" : "Keep loaded"}
           </button>
-        )}
+          <button type="button" className="quiet" onClick={() => void dynamic(!view.running.dynamic)}>
+            {view.running.dynamic ? "Turn off Dynamic" : "Turn on Dynamic"}
+          </button>
+          {view.running.loaded && (
+            <button type="button" className="quiet" onClick={() => void unloadNow()}>
+              Unload now
+            </button>
+          )}
+        </div>
       </div>
       <div className="local-use" role="group" aria-label="Use Local AI">
         <Toggle checked={view.localUse.on} onChange={(on) => void switchLocal(on)}>
