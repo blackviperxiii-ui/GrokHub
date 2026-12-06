@@ -353,4 +353,14 @@ describe("Fleet page", () => {
     expect(shortInput).toHaveAccessibleDescription(PCT_ONLY);
     expect(longInput).not.toHaveAttribute("aria-invalid");
   });
+
+  it("offers Try again when initial machines load fails and recovers on click", async () => {
+    api.fleetMachines.mockRejectedValueOnce("machines offline").mockResolvedValueOnce([DESK]);
+    api.fleetUsage.mockResolvedValue({ claude: null, grok: null });
+    api.getFleetRows.mockResolvedValue(EMPTY_ROWS);
+    render(<Fleet />);
+    const retry = await screen.findByRole("button", { name: "Try again" });
+    await userEvent.click(retry);
+    expect(await screen.findByText("desk-1")).toBeInTheDocument();
+  });
 });

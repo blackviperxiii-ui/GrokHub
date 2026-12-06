@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import "./features/settings/Settings.css";
+import "./features/fleet/Fleet.css";
 import {
   approveCompanion,
   forgetAllDevices,
@@ -188,7 +189,7 @@ export function JoinCard({
         <div className="card-title">Joined computer</div>
         {join?.hostGpu && (
           <span
-            className="fleet-pill fleet-pill--live"
+            className="fleet-pill fleet-pill--live fleet-pill--gpu"
             title={`Using ${join.hostGpu.hubName} (${join.hostGpu.tier} · ${join.hostGpu.model})`}
           >
             Using Host GPU
@@ -198,6 +199,7 @@ export function JoinCard({
       <div className="card-status">{join === null ? "Checking…" : joinLine(join, now)}</div>
       {join !== null && !join.joined ? (
         <form
+          className="devices-join-form"
           onSubmit={(e) => {
             e.preventDefault();
             if (!busy && address.trim() && code.trim()) {
@@ -219,8 +221,10 @@ export function JoinCard({
                     disabled={busy}
                     onClick={() => setAddress(share.address)}
                   >
-                    {share.name}
-                    {share.transport === "tailscale" && <span className="fleet-pill">Tailscale</span>}
+                    <span className="nearby-share-head">
+                      {share.name}
+                      {share.transport === "tailscale" && <span className="fleet-pill">Tailscale</span>}
+                    </span>
                     <span className="nearby-share-address">{share.address}</span>
                   </button>
                 </li>
@@ -229,19 +233,21 @@ export function JoinCard({
           ) : (
             <p className="empty nearby-empty">{NEARBY_EMPTY}</p>
           )}
-          <input
-            aria-label="Other computer's address"
-            placeholder="https://192.168.1.20:18766"
-            value={address}
-            onChange={(e) => setAddress(e.target.value)}
-          />
-          <input
-            aria-label="Other computer's code"
-            placeholder="Code"
-            autoComplete="off"
-            value={code}
-            onChange={(e) => setCode(e.target.value)}
-          />
+          <div className="devices-join-fields">
+            <input
+              aria-label="Other computer's address"
+              placeholder="https://192.168.1.20:18766"
+              value={address}
+              onChange={(e) => setAddress(e.target.value)}
+            />
+            <input
+              aria-label="Other computer's code"
+              placeholder="Code"
+              autoComplete="off"
+              value={code}
+              onChange={(e) => setCode(e.target.value)}
+            />
+          </div>
           {isCloudflareHttps && (
             <>
               <input
@@ -263,7 +269,7 @@ export function JoinCard({
           )}
           <StatusLine note={note} />
           <div className="card-buttons">
-            <button type="submit" disabled={busy || !address.trim() || !code.trim()}>
+            <button type="submit" className="primary" disabled={busy || !address.trim() || !code.trim()}>
               {busy ? "Joining…" : "Join"}
             </button>
           </div>
@@ -392,11 +398,16 @@ export function CompanionRow({
       )}
       <div className="card-buttons">
         {companion.approved ? (
-          <button type="button" disabled={busy || sameSet(picked, saved)} onClick={() => onSave(picked)}>
+          <button
+            type="button"
+            className={sameSet(picked, saved) ? "quiet" : "primary"}
+            disabled={busy || sameSet(picked, saved)}
+            onClick={() => onSave(picked)}
+          >
             Save
           </button>
         ) : (
-          <button type="button" disabled={busy} onClick={() => onSave(picked)}>
+          <button type="button" className="primary" disabled={busy} onClick={() => onSave(picked)}>
             Allow
           </button>
         )}
@@ -507,7 +518,7 @@ export function CompanionsCard() {
               </button>
             </>
           ) : (
-            <button type="button" disabled={busy || view === null} onClick={() => void step(startCompanions)}>
+            <button type="button" className="primary" disabled={busy || view === null} onClick={() => void step(startCompanions)}>
               Start companions
             </button>
           )}
@@ -718,10 +729,25 @@ export function Devices({
         </div>
       )}
       <section className="devices-section" aria-label="Share with another computer">
-        <h2>Share with another computer</h2>
+        <div className="devices-section-head">
+          <h2>Share with another computer</h2>
+          {share && (
+            <span className="fleet-section-meta">
+              {share.on ? `${share.peers.length} paired` : "Off"}
+            </span>
+          )}
+        </div>
         <p className="note">{SHARE_NOTE}</p>
         <div className="card device" aria-label="Share">
-          <div className="card-title">Sharing</div>
+          <div className="fleet-card-head">
+            <div className="card-title">Sharing</div>
+            {share && (
+              <span className={`fleet-pill${share.on ? " fleet-pill--live" : ""}`}>
+                <span className="fleet-dot" aria-hidden="true" />
+                {share.on ? "Active" : "Off"}
+              </span>
+            )}
+          </div>
           <div className="card-status">
             {share === null
               ? shareError
@@ -809,7 +835,7 @@ export function Devices({
                 </button>
               </>
             ) : (
-              <button type="button" disabled={busy || share === null} onClick={() => void shareStep(startShare)}>
+              <button type="button" className="primary" disabled={busy || share === null} onClick={() => void shareStep(startShare)}>
                 Start share
               </button>
             )}
@@ -826,6 +852,7 @@ export function Devices({
                     aria-label={peer.online ? `${peer.name} connected` : `${peer.name} offline`}
                   >
                     <span className="fleet-dot" aria-hidden="true" />
+                    {peer.online ? "Online" : "Offline"}
                   </span>
                 </div>
                 <div className="card-status">
@@ -847,7 +874,9 @@ export function Devices({
         )}
       </section>
       <section className="devices-section" aria-label="Join another computer">
-        <h2>Join another computer</h2>
+        <div className="devices-section-head">
+          <h2>Join another computer</h2>
+        </div>
         <p className="note">{JOIN_NOTE}</p>
         <RemoteFleetCard
           onChanged={() => {
@@ -879,7 +908,14 @@ export function Devices({
         </div>
       </div>
       <section className="devices-section" aria-label="Paired browsers section">
-        <h2>Paired browsers</h2>
+        <div className="devices-section-head">
+          <h2>Paired browsers</h2>
+          {devices && (
+            <span className="fleet-section-meta">
+              {devices.browsers.length + (devices.remembered?.length ?? 0)} active
+            </span>
+          )}
+        </div>
         <p className="note">{DEVICES_NOTE}</p>
         {devices && !devices.on && (devices.remembered?.length ?? 0) === 0 && (
           <p className="empty">{OFF_NOTE}</p>
@@ -952,7 +988,7 @@ export function Devices({
               onChange={(e) => setTask(e.target.value)}
             />
             <div className="card-buttons">
-              <button type="button" disabled={!task.trim() || !onRun} onClick={runHere}>
+              <button type="button" className="primary" disabled={!task.trim() || !onRun} onClick={runHere}>
                 Run it here
               </button>
             </div>
