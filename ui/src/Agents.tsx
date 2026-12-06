@@ -256,13 +256,6 @@ export function reviewLine(review: Review): string {
 /** What the confirm before Waive asks. */
 export const WAIVE_QUESTION = "Ship with this finding open?";
 
-/** What the confirm before Stop all asks. */
-export function stopAllQuestion(running: number): string {
-  return `Stop ${counted(running, "running helper")}?`;
-}
-
-export const STOP_ALL_TEXT = "Every running helper and command for this chat will be stopped.";
-
 /** The review read another change: a file, HEAD or a commit differs now. */
 export const REVIEW_STALE = "Stale: files or commits changed since the review";
 
@@ -534,7 +527,6 @@ export function Agents({
   const [branchName, setBranchName] = useState("");
   /** The confirm text a Commit confirm window shows. */
   const [commitAsk, setCommitAsk] = useState<string | null>(null);
-  const [stopAllAsk, setStopAllAsk] = useState(false);
   const [committing, setCommitting] = useState(false);
   /** What the last Commit or Waive click did. */
   const [commitSaid, setCommitSaid] = useState<string | null>(null);
@@ -561,7 +553,6 @@ export function Agents({
     setMessageEdited(false);
     setBranchName("");
     setCommitAsk(null);
-    setStopAllAsk(false);
     setCommitSaid(null);
     setBusy(null);
     setStarted([]);
@@ -917,7 +908,7 @@ export function Agents({
       type="button"
       className="danger"
       disabled={busy !== null}
-      onClick={() => setStopAllAsk(true)}
+      onClick={() => void stop()}
     >
       {busy === "*" ? "Stopping…" : "Stop all"}
     </button>
@@ -1519,20 +1510,6 @@ export function Agents({
           danger={false}
           onConfirm={() => void commitNow(commitAsk)}
           onClose={() => setCommitAsk(null)}
-        />
-      )}
-      {stopAllAsk && running > 0 && (
-        <WorkConfirm
-          question={stopAllQuestion(running)}
-          text={STOP_ALL_TEXT}
-          yes="Stop all"
-          no="Keep"
-          danger
-          onConfirm={() => {
-            setStopAllAsk(false);
-            void stop();
-          }}
-          onClose={() => setStopAllAsk(false)}
         />
       )}
       {conversationId && detail && (

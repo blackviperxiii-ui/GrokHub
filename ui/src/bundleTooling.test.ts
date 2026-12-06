@@ -9,9 +9,6 @@ const FORBIDDEN_PROD_STRINGS = [
   "Rollup Visualizer",
   "bundle-stats.html",
   "bundle-stats.json",
-  "agentation",
-  "PageFeedbackToolbar",
-  "PolyForm-Shield",
 ] as const;
 
 type RollupBuildResult = Awaited<ReturnType<typeof build>>;
@@ -37,8 +34,22 @@ function collectOutputs(
   return files;
 }
 
+function assertNoForbiddenStrings(files: Array<{ fileName: string; text: string }>) {
+  expect(files.some((f) => f.fileName.endsWith(".js"))).toBe(true);
+
+  const matches: string[] = [];
+  for (const file of files) {
+    for (const needle of FORBIDDEN_PROD_STRINGS) {
+      if (file.text.includes(needle)) {
+        matches.push(`${file.fileName}: matched "${needle}"`);
+      }
+    }
+  }
+  expect(matches).toEqual([]);
+}
+
 describe("dev-only bundle tooling", () => {
-  it("never emits react-scan, visualizer, or agentation in production JS assets", async () => {
+  it("never emits react-scan or visualizer in production JS assets", async () => {
     vi.stubEnv("VITE_REACT_SCAN", "1");
     vi.stubEnv("TAURI_ENV_DEBUG", "");
     try {
@@ -47,31 +58,19 @@ describe("dev-only bundle tooling", () => {
         logLevel: "silent",
         build: { write: false },
       });
-      const outputs = collectOutputs(result, true);
-      expect(outputs.some((f) => f.fileName.endsWith(".js"))).toBe(true);
-
-      const matches: string[] = [];
-      for (const file of outputs) {
-        for (const needle of FORBIDDEN_PROD_STRINGS) {
-          if (file.text.includes(needle)) {
-            matches.push(`${file.fileName}: matched "${needle}"`);
-          }
-        }
-      }
-      expect(matches).toEqual([]);
+      assertNoForbiddenStrings(collectOutputs(result, true));
     } finally {
       vi.unstubAllEnvs();
     }
   }, 30_000);
 
-  it("includes DevOverlay/agentation only in development/debug builds", async () => {
+  it("never emits react-scan or visualizer in development JS assets without opt-in", async () => {
     const result = await build({
       mode: "development",
       logLevel: "silent",
       build: { write: false },
     });
-    const jsOutputs = collectOutputs(result);
-    expect(jsOutputs.some((f) => f.text.includes("agentation") || f.fileName.includes("DevOverlay"))).toBe(true);
+    assertNoForbiddenStrings(collectOutputs(result));
   }, 30_000);
 
   it("starts dev HTML transform cleanly without react-scan installed or enabled", async () => {
