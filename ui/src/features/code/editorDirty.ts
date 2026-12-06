@@ -1,12 +1,15 @@
-/** Shared dirty flag for the Code editor, plus an optional localStorage draft
- * so a restart can bring unsaved text back. Close handlers let the app-level
- * Save / Discard / Cancel prompt save or drop the open file. */
+/** Shared dirty flags for editors (Code, Memory, Meetings), plus an optional
+ * localStorage draft so a restart can bring Code's unsaved text back. Close
+ * handlers let the app-level Save / Discard / Cancel prompt save or drop
+ * whichever editors currently have unsaved changes. */
 
 export const EDITOR_DRAFT_KEY = "code.editor.draft";
 export const EDITOR_CLOSE_ASK = "Save unsaved edits before closing?";
 export const EDITOR_CLOSE_SAVE = "Save";
 export const EDITOR_CLOSE_DISCARD = "Discard";
 export const EDITOR_CLOSE_CANCEL = "Cancel";
+
+const CODE_SOURCE_ID = "code";
 
 export type EditorDraft = {
   path: string;
@@ -22,40 +25,78 @@ export type EditorCloseHandlers = {
 
 export type CloseDecision = { kind: "allow" } | { kind: "ask"; path: string };
 
-let dirty = false;
-let path: string | null = null;
-let handlers: EditorCloseHandlers | null = null;
+const dirtySources = new Map<string, string>();
+const sourceHandlers = new Map<string, EditorCloseHandlers>();
 const listeners = new Set<() => void>();
 
 function notify(): void {
   for (const fn of listeners) fn();
 }
 
-/** True when the open Code editor file has unsaved edits. */
+/** True when any registered editor has unsaved edits. */
 export function isEditorDirty(): boolean {
-  return dirty;
+  return dirtySources.size > 0;
 }
 
-/** Path of the dirty file, or null when clean. */
+/** Labels/paths of dirty editors joined by ", ", or null when clean. */
 export function editorDirtyPath(): string | null {
-  return path;
+  if (dirtySources.size === 0) return null;
+  return Array.from(dirtySources.values()).join(", ");
 }
 
-/** Update the shared dirty flag. Cleared dirty also clears the remembered path. */
+/** Update a keyed dirty source and optionally register or clear its close handlers. */
+export function setDirtySource(
+  id: string,
+  label: string | null,
+  handlers?: EditorCloseHandlers | null,
+): void {
+  const prevDirty = isEditorDirty();
+  const prevPath = editorDirtyPath();
+  if (label) dirtySources.set(id, label);
+  else dirtySources.delete(id);
+  if (handlers !== undefined) {
+    if (handlers) sourceHandlers.set(id, handlers);
+    else sourceHandlers.delete(id);
+  }
+  if (prevDirty !== isEditorDirty() || prevPath !== editorDirtyPath()) notify();
+}
+
+/** Update the shared dirty flag for the Code editor. Cleared dirty clears its path. */
 export function setEditorDirty(next: boolean, file: string | null): void {
-  const nextPath = next ? file : null;
-  if (dirty === next && path === nextPath) return;
-  dirty = next;
-  path = nextPath;
-  notify();
+  setDirtySource(CODE_SOURCE_ID, next && file ? file : null);
 }
 
 export function registerEditorCloseHandlers(next: EditorCloseHandlers | null): void {
-  handlers = next;
+  if (next) sourceHandlers.set(CODE_SOURCE_ID, next);
+  else sourceHandlers.delete(CODE_SOURCE_ID);
 }
 
 export function editorCloseHandlers(): EditorCloseHandlers | null {
-  return handlers;
+  if (sourceHandlers.size === 0) return null;
+  return {
+    async save() {
+      for (const id of Array.from(dirtySources.keys())) {
+        const h = sourceHandlers.get(id);
+        if (h) await h.save();
+      }
+    },
+    discard() {
+      discardDirtySources();
+    },
+  };
+}
+
+/** Discard all currently-dirty sources, running each source's discard handler. */
+export function discardDirtySources(): void {
+  const prevDirty = isEditorDirty();
+  const prevPath = editorDirtyPath();
+  for (const id of Array.from(dirtySources.keys())) {
+    if (id === CODE_SOURCE_ID) clearEditorDraft();
+    const h = sourceHandlers.get(id);
+    h?.discard();
+    dirtySources.delete(id);
+  }
+  if (prevDirty !== isEditorDirty() || prevPath !== editorDirtyPath()) notify();
 }
 
 export function subscribeEditorDirty(fn: () => void): () => void {
@@ -110,8 +151,7 @@ export function clearEditorDraft(): void {
 
 /** Test helper: reset module state between cases. */
 export function resetEditorDirtyForTests(): void {
-  dirty = false;
-  path = null;
-  handlers = null;
+  dirtySources.clear();
+  sourceHandlers.clear();
   listeners.clear();
 }

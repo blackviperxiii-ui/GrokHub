@@ -33,6 +33,7 @@ import {
 } from "./api";
 import { PRODUCT_NAME } from "./brand";
 import "./features/memory/Memory.css";
+import { setDirtySource } from "./features/code/editorDirty";
 import { useRovingTabs } from "./features/roving-tabs/useRovingTabs";
 import { MemoryMap } from "./MemoryMap";
 import { OPEN_EVENT } from "./onboardApi";
@@ -161,6 +162,93 @@ const SCOPES: Scope[] = ["workspace", "global"];
 
 /** One editor: the text it started from (sent as the save's base) and the edit. */
 type File = { base: string; draft: string };
+type SaveConflict = { diskText: string | null };
+
+const EMPTY_TAB_FILES: Record<MemoryTab, File> = {
+  "SOUL.md": { base: "", draft: "" },
+  "USER.md": { base: "", draft: "" },
+  "MEMORY.md": { base: "", draft: "" },
+};
+
+function isGeneratedUserTab(name: MemoryTab, base: string): boolean {
+  return name === "USER.md" && base.startsWith(USER_MD_HEAD);
+}
+
+function memoryDirtyLabel(
+  tabFiles: Record<MemoryTab, File>,
+  files: Record<Scope, File>,
+): string | null {
+  const labels: string[] = [];
+  for (const name of TABS) {
+    const entry = tabFiles[name];
+    if (!isGeneratedUserTab(name, entry.base) && entry.draft !== entry.base) {
+      labels.push(name);
+    }
+  }
+  if (files.workspace.draft !== files.workspace.base) labels.push("Project notes");
+  if (files.global.draft !== files.global.base) labels.push("Global notes");
+  return labels.length > 0 ? labels.join(", ") : null;
+}
+
+function mergeTabFiles(
+  now: Record<MemoryTab, File>,
+  next: MemoryFiles,
+  replace: MemoryTab[],
+): Record<MemoryTab, File> {
+  const out = { ...now };
+  for (const name of TABS) {
+    const body = tabBody(next, name);
+    if (replace.includes(name) || now[name].draft === now[name].base) {
+      out[name] = { base: body, draft: body };
+    }
+  }
+  return out;
+}
+
+function mergeScopeFiles(
+  now: Record<Scope, File>,
+  next: MemoryNotes,
+  replace: Scope[],
+): Record<Scope, File> {
+  const out = { ...now };
+  for (const scope of SCOPES) {
+    if (replace.includes(scope) || now[scope].draft === now[scope].base) {
+      out[scope] = { base: next[scope], draft: next[scope] };
+    }
+  }
+  return out;
+}
+
+function applySavedTab(
+  now: Record<MemoryTab, File>,
+  next: MemoryFiles,
+  targetTab: MemoryTab,
+  sentDraft: string,
+): Record<MemoryTab, File> {
+  const savedBody = tabBody(next, targetTab);
+  const latest = now[targetTab];
+  const out = mergeTabFiles(now, next, []);
+  out[targetTab] =
+    latest.draft === sentDraft
+      ? { base: savedBody, draft: savedBody }
+      : { base: savedBody, draft: latest.draft };
+  return out;
+}
+
+function applySavedScope(
+  now: Record<Scope, File>,
+  next: MemoryNotes,
+  scope: Scope,
+  sentDraft: string,
+): Record<Scope, File> {
+  const latest = now[scope];
+  const out = mergeScopeFiles(now, next, []);
+  out[scope] =
+    latest.draft === sentDraft
+      ? { base: next[scope], draft: next[scope] }
+      : { base: next[scope], draft: latest.draft };
+  return out;
+}
 
 export function Memory() {
   const [notes, setNotes] = useState<MemoryNotes | null>(null);
@@ -170,11 +258,19 @@ export function Memory() {
   });
   const [memFiles, setMemFiles] = useState<MemoryFiles | null>(null);
   const [tab, setTab] = useState<MemoryTab>("MEMORY.md");
-  const tabRef = useRef(tab);
-  useEffect(() => {
-    tabRef.current = tab;
-  }, [tab]);
-  const [tabFile, setTabFile] = useState<File>({ base: "", draft: "" });
+  const [tabFiles, setTabFiles] = useState<Record<MemoryTab, File>>(EMPTY_TAB_FILES);
+  const [tabConflicts, setTabConflicts] = useState<Partial<Record<MemoryTab, SaveConflict>>>({});
+  const [notesConflicts, setNotesConflicts] = useState<Partial<Record<Scope, SaveConflict>>>({});
+  const filesRef = useRef(files);
+  const tabFilesRef = useRef(tabFiles);
+  const closeActionsRef = useRef({
+    save: async () => {},
+    discard: () => {},
+  });
+  const stableCloseHandlersRef = useRef({
+    save: () => closeActionsRef.current.save(),
+    discard: () => closeActionsRef.current.discard(),
+  });
   const [reflectDiff, setReflectDiff] = useState("");
   const [reflectBoundary, setReflectBoundary] = useState("");
   const [saving, setSaving] = useState(false);
@@ -206,58 +302,38 @@ export function Memory() {
   const [loadTry, setLoadTry] = useState(0);
   const [filesFailed, setFilesFailed] = useState(false);
 
-  function showFiles(next: MemoryFiles, keepDraft: boolean) {
+  function showFiles(next: MemoryFiles, replace: MemoryTab[]) {
     setMemFiles(next);
-    const body = tabBody(next, tabRef.current);
-    setTabFile((now) =>
-      keepDraft && now.draft !== now.base ? now : { base: body, draft: body },
-    );
+    setTabFiles((now) => mergeTabFiles(now, next, replace));
   }
 
   function openTab(next: MemoryTab) {
-    tabRef.current = next;
-    if (!memFiles) {
-      setTab(next);
-      return;
-    }
-    const body = tabBody(memFiles, next);
     setTab(next);
-    setTabFile({ base: body, draft: body });
   }
 
   /** Shows what the files hold now. An editor with unsaved changes keeps
    * them (and its old base, so its save is checked) unless it is in `replace`. */
   function show(next: MemoryNotes, replace: Scope[]) {
     setNotes(next);
-    setFiles((now) => {
-      const out = { ...now };
-      for (const scope of SCOPES) {
-        if (replace.includes(scope) || now[scope].draft === now[scope].base) {
-          out[scope] = { base: next[scope], draft: next[scope] };
-        }
-      }
-      return out;
-    });
+    setFiles((now) => mergeScopeFiles(now, next, replace));
   }
 
-  // Mount load only. Inlined so the effect does not depend on show/showFiles
-  // (they close over `tab` and would re-fetch on every tab change). Seeds
-  // MEMORY.md — the default tab; openTab fills the editor on a switch.
+  useEffect(() => {
+    filesRef.current = files;
+    tabFilesRef.current = tabFiles;
+    setDirtySource("memory", memoryDirtyLabel(tabFiles, files), stableCloseHandlersRef.current);
+  }, [tabFiles, files]);
+
+  useEffect(() => () => setDirtySource("memory", null, null), []);
+
+  // Mount load only. Seeds all three file tabs while preserving any unsaved drafts.
   useEffect(() => {
     let live = true;
     getMemory().then(
       (next) => {
         if (!live) return;
         setNotes(next);
-        setFiles((now) => {
-          const out = { ...now };
-          for (const scope of SCOPES) {
-            if (now[scope].draft === now[scope].base) {
-              out[scope] = { base: next[scope], draft: next[scope] };
-            }
-          }
-          return out;
-        });
+        setFiles((now) => mergeScopeFiles(now, next, []));
       },
       (err) => {
         if (live) fail(err);
@@ -267,10 +343,7 @@ export function Memory() {
       (next) => {
         if (!live) return;
         setMemFiles(next);
-        const body = tabBody(next, tabRef.current);
-        setTabFile((now) =>
-          now.draft !== now.base ? now : { base: body, draft: body },
-        );
+        setTabFiles((now) => mergeTabFiles(now, next, []));
       },
       (err) => {
         if (!live) return;
@@ -286,30 +359,91 @@ export function Memory() {
   function retryLoad() {
     clear();
     setFilesFailed(false);
+    setTabConflicts({});
+    setNotesConflicts({});
     setLoadTry((n) => n + 1);
   }
 
-  async function saveTab() {
-    if (!memFiles) return;
-    const startedTab = tab;
+  async function saveTab(
+    targetTab: MemoryTab = tab,
+    override?: File,
+  ): Promise<File | null> {
+    if (!memFiles) return null;
+    const current = override ?? tabFiles[targetTab];
+    if (current.draft === current.base) return current;
+    setTabConflicts((now) => ({ ...now, [targetTab]: undefined }));
     setSaving(true);
     try {
-      const { files: next, redacted } = await saveMemoryFile(startedTab, tabFile.draft, tabFile.base);
-      showFiles(next, startedTab !== tabRef.current);
-      if (startedTab === "MEMORY.md") {
-        const refreshed = await getMemory();
-        show(refreshed, ["global"]);
+      const { files: next, redacted } = await saveMemoryFile(
+        targetTab,
+        current.draft,
+        current.base,
+      );
+      const savedBody = tabBody(next, targetTab);
+      setMemFiles(next);
+      setTabFiles((now) => applySavedTab(now, next, targetTab, current.draft));
+      if (targetTab === "MEMORY.md") {
+        try {
+          const refreshed = await getMemory();
+          if (refreshed) show(refreshed, []);
+        } catch {
+          /* MEMORY.md itself is already saved. */
+        }
       }
       ok(redacted ? "Saved. A secret was replaced with [redacted]." : "Saved.");
+      return { base: savedBody, draft: savedBody };
     } catch (err) {
       fail(err);
-      await getMemoryFiles().then(
-        (next) => showFiles(next, startedTab !== tabRef.current),
-        () => {},
-      );
+      let diskText: string | null = null;
+      try {
+        const next = await getMemoryFiles();
+        if (next) {
+          diskText = tabBody(next, targetTab);
+          showFiles(next, []);
+        }
+      } catch {
+        /* Keep the user's edits and still offer Keep mine / Load the file. */
+      }
+      setTabConflicts((now) => ({ ...now, [targetTab]: { diskText } }));
+      return null;
     } finally {
       setSaving(false);
     }
+  }
+
+  function keepTabDraft(targetTab: MemoryTab) {
+    const conflict = tabConflicts[targetTab];
+    setTabConflicts((now) => ({ ...now, [targetTab]: undefined }));
+    clear();
+    if (conflict?.diskText !== null && conflict?.diskText !== undefined) {
+      const diskText = conflict.diskText;
+      setTabFiles((now) => ({
+        ...now,
+        [targetTab]: { ...now[targetTab], base: diskText },
+      }));
+    }
+  }
+
+  async function loadTabFile(targetTab: MemoryTab) {
+    const conflict = tabConflicts[targetTab];
+    setTabConflicts((now) => ({ ...now, [targetTab]: undefined }));
+    clear();
+    let body = conflict?.diskText ?? null;
+    if (body === null) {
+      try {
+        const next = await getMemoryFiles();
+        if (next) {
+          setMemFiles(next);
+          body = tabBody(next, targetTab);
+        }
+      } catch {
+        /* Fall back to last known base if re-fetch fails. */
+      }
+    }
+    setTabFiles((now) => {
+      const targetBody = body ?? now[targetTab].base;
+      return { ...now, [targetTab]: { base: targetBody, draft: targetBody } };
+    });
   }
 
   async function restoreTab() {
@@ -317,7 +451,8 @@ export function Memory() {
     setBusy(true);
     try {
       const next = await restoreMemoryFile(startedTab);
-      showFiles(next, startedTab !== tabRef.current);
+      setTabConflicts((now) => ({ ...now, [startedTab]: undefined }));
+      showFiles(next, [startedTab]);
       ok(`Restored ${startedTab} from its last saved copy.`);
     } catch (err) {
       fail(err);
@@ -327,16 +462,15 @@ export function Memory() {
   }
 
   async function runReflect() {
-    const startedTab = tab;
     setBusy(true);
     try {
       const done = await reflectMemory();
-      showFiles(done.files, startedTab !== tabRef.current);
+      showFiles(done.files, []);
       setReflectDiff(done.diff);
       setReflectBoundary(done.boundaryNote ?? "");
       ok(done.status);
       const refreshed = await getMemory();
-      show(refreshed, []);
+      if (refreshed) show(refreshed, []);
     } catch (err) {
       fail(err);
     } finally {
@@ -370,10 +504,9 @@ export function Memory() {
   }
 
   async function runTidyLedger() {
-    const startedTab = tab;
     setBusy(true);
     try {
-      showFiles(await tidyMemoryLedger(), startedTab !== tabRef.current);
+      showFiles(await tidyMemoryLedger(), []);
       ok("Moved Pulse ledger lines into memory/pulse-ledger.md.");
     } catch (err) {
       fail(err);
@@ -382,27 +515,118 @@ export function Memory() {
     }
   }
 
-  async function save(scope: Scope) {
+  async function save(scope: Scope, override?: File): Promise<File | null> {
+    const current = override ?? files[scope];
+    if (current.draft === current.base) return current;
+    setNotesConflicts((now) => ({ ...now, [scope]: undefined }));
     setSaving(true);
     try {
       const { notes: next, redacted } = await saveMemory(
         scope === "global",
-        files[scope].draft,
-        files[scope].base,
+        current.draft,
+        current.base,
       );
-      show(next, [scope]);
+      setNotes(next);
+      setFiles((now) => applySavedScope(now, next, scope, current.draft));
       ok(redacted ? "Saved. A secret was replaced with [redacted]." : "Saved.");
+      return { base: next[scope], draft: next[scope] };
     } catch (err) {
       fail(err);
-      // The file may have changed under the editor; show what it holds now.
-      await getMemory().then(
-        (next) => show(next, [scope]),
-        () => {},
-      );
+      // The file may have changed under the editor; fetch it without dropping the user's draft.
+      let diskText: string | null = null;
+      try {
+        const next = await getMemory();
+        if (next && typeof next[scope] === "string") {
+          diskText = next[scope];
+          show(next, []);
+        }
+      } catch {
+        /* Keep the user's edits and still offer Keep mine / Load the file. */
+      }
+      setNotesConflicts((now) => ({ ...now, [scope]: { diskText } }));
+      return null;
     } finally {
       setSaving(false);
     }
   }
+
+  function keepNotesDraft(scope: Scope) {
+    const conflict = notesConflicts[scope];
+    setNotesConflicts((now) => ({ ...now, [scope]: undefined }));
+    clear();
+    if (conflict?.diskText !== null && conflict?.diskText !== undefined) {
+      const diskText = conflict.diskText;
+      setFiles((now) => ({
+        ...now,
+        [scope]: { ...now[scope], base: diskText },
+      }));
+    }
+  }
+
+  async function loadNotesFile(scope: Scope) {
+    const conflict = notesConflicts[scope];
+    setNotesConflicts((now) => ({ ...now, [scope]: undefined }));
+    clear();
+    let body = conflict?.diskText ?? null;
+    if (body === null) {
+      try {
+        const next = await getMemory();
+        if (next && typeof next[scope] === "string") {
+          setNotes(next);
+          body = next[scope];
+        }
+      } catch {
+        /* Fall back to last known base if re-fetch fails. */
+      }
+    }
+    setFiles((now) => {
+      const targetBody = body ?? now[scope].base;
+      return { ...now, [scope]: { base: targetBody, draft: targetBody } };
+    });
+  }
+
+  useEffect(() => {
+    closeActionsRef.current = {
+      save: async () => {
+        const nextTabs = { ...tabFilesRef.current };
+        const nextFiles = { ...filesRef.current };
+        for (const name of TABS) {
+          const entry = nextTabs[name];
+          if (!isGeneratedUserTab(name, entry.base) && entry.draft !== entry.base) {
+            const saved = await saveTab(name, entry);
+            if (saved) nextTabs[name] = saved;
+          }
+        }
+        for (const scope of SCOPES) {
+          const entry = nextFiles[scope];
+          if (entry.draft !== entry.base) {
+            const saved = await save(scope, entry);
+            if (saved) nextFiles[scope] = saved;
+          }
+        }
+        tabFilesRef.current = nextTabs;
+        filesRef.current = nextFiles;
+        setDirtySource("memory", memoryDirtyLabel(nextTabs, nextFiles));
+      },
+      discard: () => {
+        const nextTabs = { ...tabFilesRef.current };
+        for (const name of TABS) {
+          nextTabs[name] = { base: nextTabs[name].base, draft: nextTabs[name].base };
+        }
+        const nextFiles = { ...filesRef.current };
+        for (const scope of SCOPES) {
+          nextFiles[scope] = { base: nextFiles[scope].base, draft: nextFiles[scope].base };
+        }
+        tabFilesRef.current = nextTabs;
+        filesRef.current = nextFiles;
+        setTabFiles(nextTabs);
+        setFiles(nextFiles);
+        setTabConflicts({});
+        setNotesConflicts({});
+        setDirtySource("memory", null);
+      },
+    };
+  });
 
   async function add(event: FormEvent) {
     event.preventDefault();
@@ -464,6 +688,7 @@ export function Memory() {
     setBusy(true);
     try {
       const done = await wipePersonal();
+      setNotesConflicts({});
       show(done.notes, SCOPES);
       ok(
         done.locked > 0
@@ -504,39 +729,64 @@ export function Memory() {
     );
   }
 
-  const editor = (scope: Scope, title: string, path: string) => (
-    <div className="memory-file">
-      <label>
-        {title}
-        <textarea
-          rows={6}
-          value={files[scope].draft}
-          onChange={(e) => {
-            const draft = e.target.value;
-            setFiles((now) => ({ ...now, [scope]: { ...now[scope], draft } }));
-          }}
-        />
-      </label>
-      <div className="memory-file-foot">
-        <code>{path}</code>
-        <button
-          type="button"
-          disabled={saving || files[scope].draft === files[scope].base}
-          onClick={() => void save(scope)}
-        >
-          Save {scope === "global" ? "global" : "project"} notes
+  const conflictBanner = (label: string, onKeep: () => void, onLoad: () => void) => (
+    <div className="confirm" role="group" aria-label={`Save failed for ${label}`}>
+      <p className="note">Could not save {label}. Keep your edits or load the copy on disk.</p>
+      <div className="card-buttons">
+        <button type="button" onClick={onKeep}>
+          Keep mine
+        </button>
+        <button type="button" className="quiet" onClick={onLoad}>
+          Load the file
         </button>
       </div>
     </div>
   );
 
+  const editor = (scope: Scope, title: string, path: string) => {
+    const conflict = notesConflicts[scope];
+    return (
+      <div className="memory-file">
+        <label>
+          {title}
+          <textarea
+            rows={6}
+            value={files[scope].draft}
+            onChange={(e) => {
+              const draft = e.target.value;
+              setFiles((now) => ({ ...now, [scope]: { ...now[scope], draft } }));
+            }}
+          />
+        </label>
+        {conflict &&
+          conflictBanner(
+            title,
+            () => keepNotesDraft(scope),
+            () => void loadNotesFile(scope),
+          )}
+        <div className="memory-file-foot">
+          <code>{path}</code>
+          <button
+            type="button"
+            disabled={saving || files[scope].draft === files[scope].base}
+            onClick={() => void save(scope)}
+          >
+            Save {scope === "global" ? "global" : "project"} notes
+          </button>
+        </div>
+      </div>
+    );
+  };
+
+  const tabFile = tabFiles[tab];
+  const tabConflict = tabConflicts[tab];
   const counts = categoryCounts(notes.rows);
   // A category whose last row went shows everything again.
   const picked = counts.some(([key]) => key === category) ? category : null;
   const shown = searchRows(notes.rows, find).filter(
     (row) => picked === null || row.category === picked,
   );
-  const generated = tab === "USER.md" && tabFile.base.startsWith(USER_MD_HEAD);
+  const generated = isGeneratedUserTab(tab, tabFile.base);
   // The map reads the memory store's links, which only the desktop has.
   const mapped = inShell() && notes.amr;
   const view = mapped ? personalView : "list";
@@ -1003,7 +1253,7 @@ export function Memory() {
               onClick={() =>
                 void applyMemoryRawTidy().then(
                   (next) => {
-                    showFiles(next, false);
+                    showFiles(next, []);
                     ok("Removed old chat lines. MEMORY.md.prev keeps a copy.");
                   },
                   fail,
@@ -1019,7 +1269,7 @@ export function Memory() {
               onClick={() =>
                 void dismissMemoryRawTidy().then(
                   (next) => {
-                    showFiles(next, false);
+                    showFiles(next, []);
                     ok("Kept the old chat lines.");
                   },
                   fail,
@@ -1046,9 +1296,18 @@ export function Memory() {
                 aria-label={tab}
                 readOnly={generated}
                 value={tabFile.draft}
-                onChange={(e) => setTabFile((now) => ({ ...now, draft: e.target.value }))}
+                onChange={(e) => {
+                  const draft = e.target.value;
+                  setTabFiles((now) => ({ ...now, [tab]: { ...now[tab], draft } }));
+                }}
               />
             </label>
+            {tabConflict &&
+              conflictBanner(
+                tab,
+                () => keepTabDraft(tab),
+                () => void loadTabFile(tab),
+              )}
             <div className="memory-file-foot">
               <code>{tabPath(memFiles, tab)}</code>
               {tab === "MEMORY.md" && (
