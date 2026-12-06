@@ -3468,7 +3468,8 @@ export type LibraryRowState =
   | "downloading"
   | "downloaded"
   | "inUse"
-  | "wontRun";
+  | "wontRun"
+  | "notSafe";
 
 export interface LibraryRow {
   id: string;
@@ -3501,13 +3502,23 @@ export interface LibraryTab {
   all: LibraryQueueOffer | null;
 }
 
+/** Fitting alternative model offered when a row cannot safely download. */
+export interface SuggestedAlternative {
+  id: string;
+  name: string;
+  line: string;
+}
+
 /** Why a model's last download stopped; it shows under that model's row. */
 export interface LibraryRowError {
   /** free space, checksum read, download, verify or engine. */
   step: string;
   message: string;
-  /** The step, plus free and needed space when space is why. */
+  /** The step, plus free and needed space when space is why, or "Not safe, skipped". */
   detail: string;
+  notSafe?: boolean;
+  snippet?: string | null;
+  alternative?: SuggestedAlternative | null;
 }
 
 export interface LibraryStatus {

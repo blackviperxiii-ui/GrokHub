@@ -38,6 +38,15 @@ function bucketLabel(bucket: LocalBucket): string {
   }
 }
 
+/** Strip raw scanner `"Blocked:"` prefixes so users only see friendly copy. */
+function cleanErrorText(msg: string): string {
+  const trimmed = msg.trim().replace(/^Blocked:\s*/i, "");
+  if (!trimmed) return "This model file failed the safety check.";
+  return trimmed[0] >= "a" && trimmed[0] <= "z"
+    ? trimmed[0].toUpperCase() + trimmed.slice(1)
+    : trimmed;
+}
+
 /** Summary sentence from a lineup `line` (how many / already done). */
 export function lineupSummary(line: string): string {
   const done = "This PC has its best lineup.";
@@ -223,6 +232,23 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
   const visibleRows = showAll ? open.rows : open.rows.filter((row) => !isTooSlowHidden(row));
 
   const action = (row: LibraryRow) => {
+    const failed = status.errors[row.id];
+    if (row.state === "notSafe" || failed?.notSafe) {
+      if (failed?.alternative) {
+        const alt = failed.alternative;
+        return (
+          <button
+            type="button"
+            className="quiet"
+            data-fetch
+            onClick={() => void run(() => downloadModels([alt.id]))}
+          >
+            Switch to {alt.name}
+          </button>
+        );
+      }
+      return null;
+    }
     switch (row.state) {
       case "download":
       case "resume":
@@ -324,8 +350,14 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
     const row = allRows.find((r) => r.name === name);
     const failed = row ? status.errors[row.id] : undefined;
     if (failed) {
+      if (failed.notSafe) {
+        return {
+          text: `${role.split(" (")[0]} (not safe, skipped)`,
+          className: "lineup-role-needed",
+        };
+      }
       return {
-        text: `${role.split(" (")[0]} (failed: ${failed.message})`,
+        text: `${role.split(" (")[0]} (failed: ${cleanErrorText(failed.message)})`,
         className: "lineup-role-needed",
         retryId: row?.id,
       };
@@ -550,14 +582,34 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
                 {row.bucket && (
                   <span className={`badge local-bucket-${row.bucket}`}>{bucketLabel(row.bucket)}</span>
                 )}
+                {(row.state === "notSafe" || failed?.notSafe) && (
+                  <span className="badge warn">Not safe, skipped</span>
+                )}
                 {row.line}
               </p>
               <p className="note">{row.about}</p>
               {action(row)}
               {failed && (
                 <div className="local-library-row-error" role="alert">
-                  <p className="note error">{failed.message}</p>
-                  <p className="note">{failed.detail}</p>
+                  {failed.notSafe ? (
+                    <>
+                      <p className="note error">{cleanErrorText(failed.message)}</p>
+                      {failed.alternative && (
+                        <p className="note">Suggested alternative: {failed.alternative.line}</p>
+                      )}
+                      {failed.snippet && (
+                        <details className="local-library-error-details">
+                          <summary>Details</summary>
+                          <pre className="local-library-snippet">{failed.snippet}</pre>
+                        </details>
+                      )}
+                    </>
+                  ) : (
+                    <>
+                      <p className="note error">{cleanErrorText(failed.message)}</p>
+                      <p className="note">{failed.detail}</p>
+                    </>
+                  )}
                 </div>
               )}
             </li>
@@ -626,7 +678,7 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
       )}
       {error && (
         <p className="note error" role="status">
-          {error}
+          {cleanErrorText(error)}
         </p>
       )}
     </div>

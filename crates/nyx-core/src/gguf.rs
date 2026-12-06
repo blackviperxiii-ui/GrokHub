@@ -151,6 +151,15 @@ pub struct GgufScanInfo {
     pub tensor_count: u64,
 }
 
+/// Metadata-only header info parsed before tensor table or weight bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeaderScanInfo {
+    pub arch: String,
+    pub chat_templates: Vec<String>,
+    pub is_split_continuation: bool,
+    pub tensor_count: u64,
+}
+
 struct CountRead<'a, R: ?Sized> {
     inner: &'a mut R,
     read: u64,
@@ -378,27 +387,37 @@ fn is_expert_tensor(name: &str) -> bool {
         .any(|seg| seg.starts_with("ffn_") && seg.ends_with("_exps"))
 }
 
-fn parse_inner(
-    r: &mut impl Read,
-    file_bytes: u64,
+struct ParsedKv {
+    tensors: u64,
+    ints: Vec<(String, u64)>,
+    pattern: Option<Vec<u64>>,
+    heads: Vec<u64>,
+    arch: String,
+    vocab_model: String,
+    vocab: Option<Sha256>,
+    chat_templates: Vec<String>,
+    is_split_continuation: bool,
+}
+
+fn parse_kv_section(
+    r: &mut CountRead<'_, impl Read>,
     allow_split_continuation: bool,
     expect: GgufExpect,
-) -> Result<GgufScanInfo, String> {
-    let mut r = CountRead { inner: r, read: 0 };
+) -> Result<ParsedKv, String> {
     let mut magic = [0u8; 4];
     r.read_exact(&mut magic).map_err(|e| e.to_string())?;
     if &magic != b"GGUF" {
         return Err("not a GGUF file".into());
     }
-    let version = u32_le(&mut r)?;
+    let version = u32_le(r)?;
     if !(2..=3).contains(&version) {
         return Err(format!("GGUF version {version} is not supported"));
     }
-    let tensors = u64_le(&mut r)?;
+    let tensors = u64_le(r)?;
     if tensors > MAX_TENSORS {
         return Err(format!("GGUF header lists {tensors} tensors"));
     }
-    let kv = u64_le(&mut r)?;
+    let kv = u64_le(r)?;
     if kv > MAX_KV {
         return Err(format!("GGUF header lists {kv} keys"));
     }
@@ -410,14 +429,14 @@ fn parse_inner(
     let mut vocab: Option<Sha256> = None;
     let mut chat_templates = Vec::new();
     for _ in 0..kv {
-        let key = string(&mut r)?;
-        let t = u32_le(&mut r)?;
+        let key = string(r)?;
+        let t = u32_le(r)?;
         let sink = (key == "tokenizer.ggml.tokens").then(|| vocab.insert(Sha256::new()));
         let is_pattern = key.ends_with(".attention.sliding_window_pattern");
         let is_heads = key.ends_with(".attention.head_count_kv");
         let is_chat_template =
             key == "tokenizer.chat_template" || key.starts_with("tokenizer.chat_template.");
-        match value(t, &mut r, sink, is_pattern || is_heads, is_chat_template)? {
+        match value(t, r, sink, is_pattern || is_heads, is_chat_template)? {
             Value::Text(s) if key == "general.architecture" => arch = s,
             Value::Text(s) if key == "tokenizer.ggml.model" => vocab_model = s,
             Value::Text(s) if is_chat_template => chat_templates.push(s),
@@ -434,7 +453,46 @@ fn parse_inner(
             _ => {}
         }
     }
-    let tokenizer = vocab.map(|h| {
+    let is_split_continuation = ints.iter().any(|(k, v)| k == "split.no" && *v > 0);
+    match expect {
+        GgufExpect::Llm
+            if arch.is_empty() && !(allow_split_continuation && is_split_continuation) =>
+        {
+            return Err("GGUF header has no general.architecture".into());
+        }
+        GgufExpect::Weights if tensors == 0 => {
+            return Err("GGUF header lists no tensors".into());
+        }
+        _ => {}
+    }
+    Ok(ParsedKv {
+        tensors,
+        ints,
+        pattern,
+        heads,
+        arch,
+        vocab_model,
+        vocab,
+        chat_templates,
+        is_split_continuation,
+    })
+}
+
+fn parse_inner(
+    r: &mut impl Read,
+    file_bytes: u64,
+    allow_split_continuation: bool,
+    expect: GgufExpect,
+) -> Result<GgufScanInfo, String> {
+    let mut r = CountRead { inner: r, read: 0 };
+    let parsed = parse_kv_section(&mut r, allow_split_continuation, expect)?;
+    let tensors = parsed.tensors;
+    let ints = parsed.ints;
+    let pattern = parsed.pattern;
+    let heads = parsed.heads;
+    let arch = parsed.arch;
+    let vocab_model = parsed.vocab_model;
+    let tokenizer = parsed.vocab.map(|h| {
         let tokens = hex::encode(h.finalize());
         hex::encode(Sha256::digest(format!("{vocab_model}\0{tokens}")))
     });
@@ -444,16 +502,7 @@ fn parse_inner(
             .find(|(k, _)| *k == key)
             .map_or(0, |(_, v)| u32::try_from(*v).unwrap_or(u32::MAX))
     };
-    let is_split_continuation = ints.iter().any(|(k, v)| k == "split.no" && *v > 0);
-    match expect {
-        GgufExpect::Llm if arch.is_empty() && !(allow_split_continuation && is_split_continuation) => {
-            return Err("GGUF header has no general.architecture".into());
-        }
-        GgufExpect::Weights if tensors == 0 => {
-            return Err("GGUF header lists no tensors".into());
-        }
-        _ => {}
-    }
+    let chat_templates = parsed.chat_templates;
     let alignment = ints
         .iter()
         .find(|(k, _)| k == "general.alignment")
@@ -569,6 +618,23 @@ pub fn parse_scan_info_for(
     expect: GgufExpect,
 ) -> Result<GgufScanInfo, String> {
     parse_inner(r, file_bytes, true, expect)
+}
+
+/// Read only the GGUF metadata header (magic, counts, KV pairs) without
+/// reading the tensor table or weight bytes.
+pub fn parse_header_scan(
+    r: &mut impl Read,
+    allow_split_continuation: bool,
+    expect: GgufExpect,
+) -> Result<HeaderScanInfo, String> {
+    let mut r = CountRead { inner: r, read: 0 };
+    let parsed = parse_kv_section(&mut r, allow_split_continuation, expect)?;
+    Ok(HeaderScanInfo {
+        arch: parsed.arch,
+        chat_templates: parsed.chat_templates,
+        is_split_continuation: parsed.is_split_continuation,
+        tensor_count: parsed.tensors,
+    })
 }
 
 /// Ordered sibling shard paths for a split GGUF filename (`<stem>-DDDDD-of-DDDDD.gguf`),

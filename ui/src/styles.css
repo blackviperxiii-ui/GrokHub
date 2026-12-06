@@ -8957,6 +8957,23 @@ button.primary:not(.quick-chip) {
   padding-left: 0;
 }
 
+.local-library-error-details summary {
+  cursor: pointer;
+  font-size: var(--font-caption);
+  color: var(--muted);
+}
+
+.local-library-snippet {
+  margin: var(--space-4) 0 0;
+  padding: var(--space-8);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-soft);
+  font-size: var(--font-caption);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
 /* Code tab: the project bar, its project list and the open project's sessions. */
 .code-projects,
 .code-sessions {

@@ -481,12 +481,17 @@ fn recommended_default(
     floor: f64,
     speed: impl Fn(&LocalModel) -> f64,
 ) -> Option<&'static str> {
-    let pool: Vec<(&'static str, f64, u8)> = picks
+    let pool: Vec<(&'static str, f64, u8, bool)> = picks
         .iter()
         .filter(|x| matches!(x.bucket, Bucket::Fast | Bucket::Ok) && !x.model.optional)
         .map(|x| {
             let q = crate::local_skills::resolved(x.model).quality;
-            (x.model.id, speed(x.model), q)
+            (
+                x.model.id,
+                speed(x.model),
+                q,
+                crate::local_setup::is_official_build(x.model),
+            )
         })
         .collect();
     best_default(pool, floor)
@@ -504,6 +509,7 @@ pub fn default_among(p: &Profile, models: &[&'static LocalModel]) -> Option<&'st
                 m.id,
                 speed_here(p, m, None),
                 crate::local_skills::resolved(m).quality,
+                crate::local_setup::is_official_build(m),
             )
         })
         .collect();
@@ -511,9 +517,9 @@ pub fn default_among(p: &Profile, models: &[&'static LocalModel]) -> Option<&'st
     models.iter().copied().find(|m| m.id == id)
 }
 
-fn best_default(pool: Vec<(&'static str, f64, u8)>, floor: f64) -> Option<&'static str> {
-    let narrowed = |keep: &dyn Fn(&(&'static str, f64, u8)) -> bool,
-                    from: Vec<(&'static str, f64, u8)>| {
+fn best_default(pool: Vec<(&'static str, f64, u8, bool)>, floor: f64) -> Option<&'static str> {
+    let narrowed = |keep: &dyn Fn(&(&'static str, f64, u8, bool)) -> bool,
+                    from: Vec<(&'static str, f64, u8, bool)>| {
         let kept: Vec<_> = from.iter().copied().filter(|r| keep(r)).collect();
         if kept.is_empty() {
             from
@@ -521,9 +527,11 @@ fn best_default(pool: Vec<(&'static str, f64, u8)>, floor: f64) -> Option<&'stat
             kept
         }
     };
+    let pool = narrowed(&|r| r.3, pool);
     let pool = narrowed(&|r| r.1 >= floor, pool);
     let pool = narrowed(&|r| r.2 >= CAPABLE_QUALITY, pool);
-    let value = |r: &(&'static str, f64, u8)| f64::from(r.2) * r.1.max(0.0).powf(SPEED_WEIGHT);
+    let value =
+        |r: &(&'static str, f64, u8, bool)| f64::from(r.2) * r.1.max(0.0).powf(SPEED_WEIGHT);
     pool.into_iter()
         .max_by(|a, b| value(a).total_cmp(&value(b)).then(a.1.total_cmp(&b.1)))
         .map(|r| r.0)

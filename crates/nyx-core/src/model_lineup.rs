@@ -123,7 +123,20 @@ fn row_of<'a>(rows: &'a [Row], id: &str) -> Option<&'a Row> {
 /// The recommended lineup for `p`. `free_disk_mb` bounds the queue (`None`
 /// skips the disk check).
 pub fn recommend(rows: &[Row], p: &Profile, free_disk_mb: Option<u64>) -> Lineup {
-    let chat = |r: &&Row| pickable(r, ModelKind::Chat);
+    recommend_skipping(rows, p, free_disk_mb, &[])
+}
+
+/// [`recommend`] while excluding any model ids in `skipped` (e.g. models that
+/// failed the safety check).
+pub fn recommend_skipping(
+    rows: &[Row],
+    p: &Profile,
+    free_disk_mb: Option<u64>,
+    skipped: &[&str],
+) -> Lineup {
+    let pickable_here =
+        |r: &&Row, kind: ModelKind| pickable(r, kind) && !skipped.contains(&r.model.id);
+    let chat = |r: &&Row| pickable_here(r, ModelKind::Chat);
     // Everyday: the picker's default rule (speedy, then capable) among the
     // chat models that run well.
     let well: Vec<&'static LocalModel> = rows
@@ -134,43 +147,46 @@ pub fn recommend(rows: &[Row], p: &Profile, free_disk_mb: Option<u64>) -> Lineup
         .collect();
     let everyday = crate::local_picker::default_among(p, &well).and_then(|m| row_of(rows, m.id));
     let home_mb = everyday.map(|r| r.model.run_mb);
-    // Speed: the fastest one smaller than Everyday; on a tie, the smaller.
+    // Speed: official builds rank above uncensored/community re-uploads, then
+    // fastest smaller than Everyday; on a tie, the smaller.
     let speed = home_mb.and_then(|home| {
         rows.iter()
             .filter(chat)
             .filter(|r| r.fit == Fit::Yes && r.model.run_mb < home)
             .max_by(|a, b| {
-                est_tok_s(p, a.model)
-                    .cmp(&est_tok_s(p, b.model))
-                    .then(b.model.run_mb.cmp(&a.model.run_mb))
+                ls::is_official_build(a.model)
+                    .cmp(&ls::is_official_build(b.model))
+                    .then_with(|| est_tok_s(p, a.model).cmp(&est_tok_s(p, b.model)))
+                    .then_with(|| b.model.run_mb.cmp(&a.model.run_mb))
             })
     });
-    // Performance: the biggest one past Everyday that still runs fast enough.
+    // Performance: official builds rank above uncensored/community re-uploads,
+    // then biggest past Everyday that still runs fast enough.
     let performance = home_mb.and_then(|home| {
         rows.iter()
             .filter(chat)
             .filter(|r| r.fit != Fit::No && r.model.run_mb > home)
             .filter(|r| r.model.run_mb <= p.capacity())
             .filter(|r| est_tok_s(p, r.model) >= PERFORMANCE_FLOOR_TOK_S)
-            .max_by_key(|r| r.model.run_mb)
+            .max_by_key(|r| (ls::is_official_build(r.model), r.model.run_mb))
     });
     // Image: the biggest picture model memory holds, with the picture guard.
     // A video row shares the image kind so it downloads in that folder.
     let picture = |r: &&Row| ls::use_case(r.model.id) != UseCase::VideoGen;
     let image = rows
         .iter()
-        .filter(|r| pickable(r, ModelKind::Image) && r.fit != Fit::No)
+        .filter(|r| pickable_here(r, ModelKind::Image) && r.fit != Fit::No)
         .filter(picture)
         .filter(|r| r.model.run_mb <= p.capacity())
-        .max_by_key(|r| r.model.run_mb);
+        .max_by_key(|r| (ls::is_official_build(r.model), r.model.run_mb));
     let (mem, vram) = p.budget();
     let video_fit = (matches!(mem, Memory::Gpu | Memory::Unified) && vram >= 8_192)
         .then(|| {
             rows.iter()
-                .filter(|r| pickable(r, ModelKind::Image) && r.fit != Fit::No)
+                .filter(|r| pickable_here(r, ModelKind::Image) && r.fit != Fit::No)
                 .filter(|r| ls::use_case(r.model.id) == UseCase::VideoGen)
                 .filter(|r| r.model.run_mb <= p.capacity())
-                .max_by_key(|r| r.model.run_mb)
+                .max_by_key(|r| (ls::is_official_build(r.model), r.model.run_mb))
         })
         .flatten();
     // A model that fits still stays out of the queue when this OS/vendor
@@ -185,7 +201,7 @@ pub fn recommend(rows: &[Row], p: &Profile, free_disk_mb: Option<u64>) -> Lineup
     };
     let guard = rows
         .iter()
-        .find(|r| pickable(r, ModelKind::ImageGuard) && r.fit != Fit::No);
+        .find(|r| pickable_here(r, ModelKind::ImageGuard) && r.fit != Fit::No);
 
     let drafter_of = |r: &Row| -> Vec<&'static LocalModel> {
         r.model

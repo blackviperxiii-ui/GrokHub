@@ -998,7 +998,9 @@ describe("LocalAi", () => {
     render(<LocalAi />);
     await openAdvanced();
     const row = await screen.findByRole("listitem", { name: "evil.gguf" });
-    expect(row).toHaveTextContent("Blocked: 16 bytes sit after the last tensor.");
+    expect(row).toHaveTextContent("Not safe, skipped");
+    expect(row).toHaveTextContent("16 bytes sit after the last tensor.");
+    expect(row.textContent).not.toMatch(/\bBlocked:/i);
     expect(within(row).queryByRole("button", { name: "Add" })).toBeNull();
   });
 

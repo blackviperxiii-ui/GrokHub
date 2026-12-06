@@ -483,6 +483,35 @@ impl md::Fetch for HfFetch {
         Ok((Box::new(resp.into_reader()), start, total))
     }
 
+    fn open_range(
+        &self,
+        url: &str,
+        start: u64,
+        end_inclusive: u64,
+    ) -> Option<Result<md::Opened, String>> {
+        let range = format!("bytes={start}-{end_inclusive}");
+        Some(hf_get(url, Some(&range)).map(|resp| {
+            let (actual_start, total) = if resp.status() == 206 {
+                (
+                    start,
+                    resp.header("content-range")
+                        .and_then(md::content_range_total),
+                )
+            } else {
+                (
+                    0,
+                    resp.header("content-length")
+                        .and_then(|v| v.trim().parse().ok()),
+                )
+            };
+            (
+                Box::new(resp.into_reader()) as Box<dyn std::io::Read + Send>,
+                actual_start,
+                total,
+            )
+        }))
+    }
+
     fn sha256(&self, repo: &str, file: &str) -> Result<String, String> {
         self.sha256_at(repo, "main", file)
     }

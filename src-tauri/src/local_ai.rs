@@ -779,7 +779,10 @@ pub fn file_row(path: &Path, bytes: u64, source: &'static str, seen: &[String]) 
 
 fn file_row_from(f: &FoundModel, seen: &[String]) -> FileRow {
     let mut r = file_row(&f.path, f.bytes, source_name(f.source), seen);
-    r.blocked = f.blocked.clone();
+    r.blocked = f
+        .blocked
+        .as_deref()
+        .map(nyx_core::gguf_scan::friendly_scan_reason);
     r
 }
 
@@ -1165,7 +1168,8 @@ fn found_models(config_dir: &Path) -> Vec<FoundModel> {
                 .unwrap_or_default();
             let why = nyx_core::gguf_scan::scan_file(&p)
                 .err()
-                .unwrap_or_else(|| "Blocked: quarantined model file.".into());
+                .map(|w| nyx_core::gguf_scan::friendly_scan_reason(&w))
+                .unwrap_or_else(|| "This quarantined model file failed the safety check.".into());
             out.push(FoundModel {
                 name,
                 path: p,

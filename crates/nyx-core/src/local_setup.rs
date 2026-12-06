@@ -458,10 +458,16 @@ struct AbliterationRow {
 
 const CATALOG_TOML: &str = include_str!("../data/local_catalog.toml");
 
-const VETTED_TEMPLATES: &[(&str, &str)] = &[(
-    "chatml.jinja",
-    include_str!("../data/templates/chatml.jinja"),
-)];
+const VETTED_TEMPLATES: &[(&str, &str)] = &[
+    (
+        "chatml.jinja",
+        include_str!("../data/templates/chatml.jinja"),
+    ),
+    (
+        "qwen3.8-flash-next.jinja",
+        include_str!("../data/templates/qwen3.8-flash-next.jinja"),
+    ),
+];
 
 /// Embedded vetted template text for `file` under `data/templates/`.
 pub fn vetted_template(file: &str) -> Option<&'static str> {
@@ -782,6 +788,91 @@ impl LocalModel {
     pub fn owns_file(&self, file_name: &str) -> bool {
         self.matches_entry_file(file_name) || self.shards.iter().any(|s| s.file == file_name)
     }
+}
+
+/// Official vendor / llama.cpp publishers whose un-abliterated builds rank
+/// above uncensored or community re-uploads in the lineup.
+const OFFICIAL_PUBLISHERS: &[&str] = &[
+    "Qwen",
+    "ggml-org",
+    "google",
+    "meta-llama",
+    "mistralai",
+    "nvidia",
+    "microsoft",
+    "ibm-granite",
+    "openai",
+    "deepseek-ai",
+    "zai-org",
+];
+
+/// True when `m` is an official (non-abliterated, official-publisher) build
+/// rather than an uncensored or community re-upload.
+pub fn is_official_build(m: &LocalModel) -> bool {
+    if m.uncensored() || name_says_uncensored(m.name) || name_says_uncensored(m.file) {
+        return false;
+    }
+    let owner = m.repo.split('/').next().unwrap_or("");
+    OFFICIAL_PUBLISHERS
+        .iter()
+        .any(|p| p.eq_ignore_ascii_case(owner))
+}
+
+/// Embedded official upstream template for `m` when one is bundled.
+pub fn official_template_for(m: &LocalModel) -> Option<&'static str> {
+    if let Some(file) = m.template_file {
+        return vetted_template(file);
+    }
+    if m.id.starts_with("qwen3.8-flash-next") {
+        return vetted_template("qwen3.8-flash-next.jinja");
+    }
+    None
+}
+
+fn base_model_key(name: &str) -> String {
+    let mut s = name.trim().to_ascii_lowercase();
+    if let Some((head, _)) = s.split_once(" (") {
+        s = head.trim().to_string();
+    }
+    for suffix in [" uncensored", " abliterated", " heretic"] {
+        if let Some(head) = s.strip_suffix(suffix) {
+            s = head.trim().to_string();
+        }
+    }
+    s
+}
+
+/// An official verified build of the same model in the catalog when one exists.
+pub fn verified_build_for(m: &LocalModel) -> Option<&'static LocalModel> {
+    verified_build_for_in(m, local_models())
+}
+
+/// [`verified_build_for`] over an explicit catalog slice (useful in tests).
+pub fn verified_build_for_in<'a>(
+    m: &LocalModel,
+    catalog: &'a [LocalModel],
+) -> Option<&'a LocalModel> {
+    if is_official_build(m) {
+        return None;
+    }
+    let key = base_model_key(m.name);
+    let mut candidates: Vec<&'a LocalModel> = catalog
+        .iter()
+        .filter(|cand| {
+            cand.id != m.id
+                && cand.kind == m.kind
+                && is_official_build(cand)
+                && base_model_key(cand.name) == key
+        })
+        .collect();
+    // Prefer matching quant, then smaller download footprint.
+    candidates.sort_by_key(|cand| {
+        (
+            !cand.quant.eq_ignore_ascii_case(m.quant),
+            total_download_mb(cand),
+        )
+    });
+    candidates.into_iter().next()
 }
 
 /// What a model file's name says when its safety training was removed. The

@@ -80,6 +80,14 @@ function fileName(path: string): string {
   return path.split(/[\\/]/).pop() || path;
 }
 
+function cleanBlockedText(msg: string): string {
+  const m = msg.trim().match(/^Blocked:\s*(.*)$/is);
+  if (!m) return msg;
+  const rest = m[1].trim();
+  if (!rest) return "This model file failed the safety check.";
+  return rest[0] >= "a" && rest[0] <= "z" ? rest[0].toUpperCase() + rest.slice(1) : rest;
+}
+
 /** A model file found on this PC or checked from a path, offered to add. */
 function FoundFile({ row, onAdd }: { row: LocalFileRow; onAdd: () => void }) {
   return (
@@ -87,13 +95,13 @@ function FoundFile({ row, onAdd }: { row: LocalFileRow; onAdd: () => void }) {
       <span className="local-model-name">{row.name}</span>
       {row.abliterated && <span className="badge warn">Safety training removed</span>}
       {row.thirdParty && !row.abliterated && <span className="badge">Third-party</span>}
-      {row.blocked && <span className="badge warn">Blocked</span>}
+      {row.blocked && <span className="badge warn">Not safe, skipped</span>}
       <span className="local-model-meta">
         {row.source} · {row.size} · {row.path}
       </span>
       {row.blocked ? (
         <span className="local-model-blocked" role="alert">
-          {row.blocked}
+          {cleanBlockedText(row.blocked)}
         </span>
       ) : (
         <button type="button" className="quiet add-file" onClick={onAdd}>
@@ -267,7 +275,7 @@ export function LocalAi({ focus }: { focus?: LibraryFocus } = {}) {
 
   function addFile(row: LocalFileRow) {
     if (row.blocked) {
-      fail(row.blocked);
+      fail(cleanBlockedText(row.blocked));
       return;
     }
     if (row.needsNotice && !config.noticeSeen.includes(row.path)) {
@@ -291,7 +299,7 @@ export function LocalAi({ focus }: { focus?: LibraryFocus } = {}) {
       setFilePath("");
       addFile(row);
     } catch (err) {
-      fail(err);
+      fail(cleanBlockedText(String(err)));
     }
   }
 
@@ -305,7 +313,7 @@ export function LocalAi({ focus }: { focus?: LibraryFocus } = {}) {
       );
       tell("Local AI saved.");
     } catch (err) {
-      fail(err);
+      fail(cleanBlockedText(String(err)));
     }
   }
 
@@ -314,7 +322,7 @@ export function LocalAi({ focus }: { focus?: LibraryFocus } = {}) {
       show(await resetLocalAi());
       tell("Advanced settings are back to their defaults.");
     } catch (err) {
-      fail(err);
+      fail(cleanBlockedText(String(err)));
     }
   }
 
@@ -323,7 +331,7 @@ export function LocalAi({ focus }: { focus?: LibraryFocus } = {}) {
       setView(await setLocalDynamic(on));
       tell(on ? "Dynamic is on: each task gets the model best at it." : "Dynamic is off: one model answers every task.");
     } catch (err) {
-      fail(err);
+      fail(cleanBlockedText(String(err)));
     }
   }
 
@@ -332,7 +340,7 @@ export function LocalAi({ focus }: { focus?: LibraryFocus } = {}) {
       setView(await setLocalUse(on));
       tell(on ? "Local AI is on for this computer." : "Local AI is off: nothing runs on the on-device model.");
     } catch (err) {
-      fail(err);
+      fail(cleanBlockedText(String(err)));
     }
   }
 
@@ -341,7 +349,7 @@ export function LocalAi({ focus }: { focus?: LibraryFocus } = {}) {
       setView(await setPromptTidy(on));
       tell(on ? "Typo tidy is on: the on-device model fixes typos while it's loaded." : "Typo tidy is off: your messages go as you type them.");
     } catch (err) {
-      fail(err);
+      fail(cleanBlockedText(String(err)));
     }
   }
 
@@ -349,7 +357,7 @@ export function LocalAi({ focus }: { focus?: LibraryFocus } = {}) {
     try {
       setView(await setLocalKeepLoaded(on));
     } catch (err) {
-      fail(err);
+      fail(cleanBlockedText(String(err)));
     }
   }
 
@@ -366,7 +374,7 @@ export function LocalAi({ focus }: { focus?: LibraryFocus } = {}) {
         tell(`Local: ${next.forcedLabel || preferred} is loaded and replaces online models.`);
       }
     } catch (err) {
-      fail(err);
+      fail(cleanBlockedText(String(err)));
     }
   }
 
@@ -375,7 +383,7 @@ export function LocalAi({ focus }: { focus?: LibraryFocus } = {}) {
       setView(await unloadLocalModel());
       tell(view?.localUse.on === false ? "Unloaded the model." : "Unloaded the model. It loads again with the next reply.");
     } catch (err) {
-      fail(err);
+      fail(cleanBlockedText(String(err)));
     }
   }
 
@@ -384,7 +392,7 @@ export function LocalAi({ focus }: { focus?: LibraryFocus } = {}) {
     try {
       tell(await runLocalSpeedTest());
     } catch (err) {
-      fail(err);
+      fail(cleanBlockedText(String(err)));
     } finally {
       setTesting(false);
     }
@@ -401,7 +409,7 @@ export function LocalAi({ focus }: { focus?: LibraryFocus } = {}) {
       if (started.state !== "downloading") idleButton.current = started.button;
       setEngine(started);
     } catch (err) {
-      fail(err);
+      fail(cleanBlockedText(String(err)));
     }
   }
 
@@ -414,7 +422,7 @@ export function LocalAi({ focus }: { focus?: LibraryFocus } = {}) {
       }
       await startLocalDrafterDownload(targetId);
     } catch (err) {
-      fail(err);
+      fail(cleanBlockedText(String(err)));
     }
   }
 
@@ -472,7 +480,7 @@ export function LocalAi({ focus }: { focus?: LibraryFocus } = {}) {
           : "Local AI keeps running while gaming or a fullscreen app is in front.",
       );
     } catch (err) {
-      fail(err);
+      fail(cleanBlockedText(String(err)));
     }
   }
 
@@ -491,7 +499,7 @@ export function LocalAi({ focus }: { focus?: LibraryFocus } = {}) {
           : `${PRODUCT_NAME} keeps the current model even when measured speed is below 2 tok/s.`,
       );
     } catch (err) {
-      fail(err);
+      fail(cleanBlockedText(String(err)));
     }
   }
 
@@ -500,7 +508,7 @@ export function LocalAi({ focus }: { focus?: LibraryFocus } = {}) {
     try {
       show(await rescanLocalAi());
     } catch (err) {
-      fail(err);
+      fail(cleanBlockedText(String(err)));
     } finally {
       setRescanning(false);
     }
