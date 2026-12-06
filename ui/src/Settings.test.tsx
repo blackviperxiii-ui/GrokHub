@@ -3,7 +3,9 @@ import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Capabilities, Settings as Shape } from "./api";
 import { PAGE_ERROR_MESSAGE } from "./features/page-boundary/ErrorCard";
+import settingsCss from "./features/settings/Settings.css?raw";
 import settingsSource from "./Settings.tsx?raw";
+import stylesCss from "./styles.css?raw";
 
 const api = vi.hoisted(() => ({
   getSettings: vi.fn<() => Promise<Shape>>(),
@@ -834,5 +836,36 @@ describe("Settings", () => {
     await openSection("Appearance");
     expect(container.querySelector(".settings-body")).toHaveAttribute("data-single", "true");
     expect(sideMenu()).toBeInTheDocument();
+  });
+
+  it("sets title tooltips on side-nav buttons and keeps nav within its container without horizontal overflow", async () => {
+    const { container } = render(<Settings caps={DESKTOP} />);
+    await screen.findByLabelText("Let Nyx Agent control the desktop");
+
+    for (const label of ["Local AI", "Privacy & data", "Error reports"]) {
+      await openSection(label);
+      const side = container.querySelector<HTMLElement>(".settings-side")!;
+      const nav = sideMenu();
+      const buttons = Array.from(nav.querySelectorAll("button"));
+      expect(buttons.length).toBeGreaterThan(1);
+      for (const button of buttons) {
+        expect(button).toHaveAttribute("title", button.textContent ?? "");
+      }
+      expect(side.scrollWidth).toBeLessThanOrEqual(side.clientWidth);
+      expect(nav.scrollWidth).toBeLessThanOrEqual(nav.clientWidth);
+    }
+
+    expect(settingsCss).toMatch(/\.settings-page\.page-shell \.settings-side\s*\{[^}]*overflow-x:\s*hidden;/s);
+    expect(settingsCss).toMatch(/\.settings-page\.page-shell \.settings-nav\s*\{[^}]*margin:\s*0;/s);
+    expect(settingsCss).toMatch(
+      /\.settings-page\.page-shell \.settings-nav button\s*\{[^}]*overflow:\s*hidden;[^}]*text-overflow:\s*ellipsis;[^}]*white-space:\s*nowrap;/s,
+    );
+    expect(settingsCss).toMatch(
+      /\.settings-page\.page-shell \.settings-nav button\[aria-pressed="true"\]\s*\{[^}]*border-color:\s*transparent;[^}]*box-shadow:\s*inset 2px 0 0 var\(--amber\);/s,
+    );
+    expect(stylesCss).toMatch(/\.settings-side\s*\{[^}]*overflow-x:\s*hidden;/s);
+    expect(stylesCss).toMatch(
+      /\.settings-nav button\s*\{[^}]*overflow:\s*hidden;[^}]*text-overflow:\s*ellipsis;[^}]*white-space:\s*nowrap;/s,
+    );
   });
 });

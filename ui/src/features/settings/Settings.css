@@ -136,7 +136,9 @@
 .settings-page.page-shell .settings-side {
   width: clamp(180px, 14rem, 240px);
   padding-left: var(--space-16);
+  padding-right: var(--space-4);
   border-left: 1px solid color-mix(in srgb, var(--border) 75%, transparent);
+  overflow-x: hidden;
   overflow-wrap: anywhere;
 }
 
@@ -151,11 +153,14 @@
 
 .settings-page.page-shell .settings-nav {
   gap: var(--space-2);
-  padding: var(--space-4);
-  margin: calc(var(--space-4) * -1);
+  min-width: 0;
+  padding: var(--space-4) 0;
+  margin: 0;
 }
 
 .settings-page.page-shell .settings-nav button {
+  min-width: 0;
+  max-width: 100%;
   min-height: 36px;
   padding: var(--space-4) var(--space-12);
   border: 1px solid transparent;
@@ -163,7 +168,9 @@
   background: transparent;
   color: var(--muted);
   box-shadow: none;
-  overflow-wrap: anywhere;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   text-align: left;
   transition:
     color var(--t-fast) var(--ease-out),
@@ -196,6 +203,7 @@
   flex: none;
   width: auto;
   padding-left: 0;
+  padding-right: 0;
   border-left: 0;
   overflow: visible;
 }
@@ -1372,7 +1380,9 @@ label.switch input[type="checkbox"][role="switch"]:disabled {
     order: -1;
     width: auto;
     padding-left: 0;
+    padding-right: 0;
     border-left: 0;
+    overflow-x: hidden;
   }
 
   .settings-page.page-shell .settings-side h2 {
@@ -1381,12 +1391,17 @@ label.switch input[type="checkbox"][role="switch"]:disabled {
 
   .settings-page.page-shell .settings-nav {
     flex-direction: row;
-    flex-wrap: nowrap;
-    overflow-x: auto;
+    flex-wrap: wrap;
+    overflow-x: hidden;
+    padding: 0;
+    margin: 0;
   }
 
   .settings-page.page-shell .settings-nav button {
-    flex: none;
+    flex: 0 1 auto;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
     white-space: nowrap;
   }
 }

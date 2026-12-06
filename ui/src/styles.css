@@ -2794,6 +2794,7 @@ button.md-copy {
 .settings-side {
   flex: none;
   width: 200px;
+  overflow-x: hidden;
   overflow-y: auto;
   overscroll-behavior: contain;
   padding-left: 16px;
@@ -2812,10 +2813,16 @@ button.md-copy {
   display: flex;
   flex-direction: column;
   gap: 4px;
+  min-width: 0;
   position: relative;
 }
 
 .settings-nav button {
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   text-align: left;
   min-height: 40px;
 }
@@ -11613,7 +11620,9 @@ fieldset.channel label {
     order: -1;
     width: auto;
     padding-left: 0;
+    padding-right: 0;
     border-left: none;
+    overflow-x: hidden;
     position: sticky;
     top: 0;
     z-index: 2;
@@ -11626,13 +11635,16 @@ fieldset.channel label {
 
   .settings-page.page-shell .settings-nav {
     flex-direction: row;
-    flex-wrap: nowrap;
-    overflow-x: auto;
+    flex-wrap: wrap;
+    overflow-x: hidden;
     padding-bottom: 4px;
   }
 
   .settings-page.page-shell .settings-nav button {
-    flex: none;
+    flex: 0 1 auto;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
     white-space: nowrap;
   }
 }
