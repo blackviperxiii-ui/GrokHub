@@ -9,13 +9,16 @@ pub mod node_client;
 pub mod node_host;
 pub mod oauth_cli;
 mod server;
+pub mod tls;
 pub mod update;
 
 pub use a2a_route::{A2aDoor, PeerAsk, PeerTurns};
 pub use server::{
-    serve, serve_background, serve_background_with, serve_lan, serve_lan_stoppable,
-    serve_lan_with, ServerHandle,
+    serve, serve_background, serve_background_tls, serve_background_with, serve_lan,
+    serve_lan_stoppable, serve_lan_stoppable_with_dir, serve_lan_with, serve_lan_with_dir,
+    serve_with_dir, ServerHandle,
 };
+pub use tls::Cert;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Launch {
@@ -162,7 +165,11 @@ pub fn run(port: u16, path: PathBuf, banner: &str) -> Result<(), String> {
             }
         });
     }
-    serve(shared, port).map_err(|e| e.to_string())
+    let dir = path
+        .parent()
+        .map(PathBuf::from)
+        .unwrap_or_else(nyx_core::paths::config_dir);
+    serve_with_dir(shared, port, &dir).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

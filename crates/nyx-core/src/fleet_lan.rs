@@ -520,8 +520,8 @@ mod tests {
     #[test]
     fn copy_gives_address_space_code() {
         assert_eq!(
-            share_copy_text("http://192.168.1.98:18766", "NLB-ZKU"),
-            "http://192.168.1.98:18766 NLB-ZKU"
+            share_copy_text("https://192.168.1.98:18766", "NLB-ZKU"),
+            "https://192.168.1.98:18766 NLB-ZKU"
         );
     }
 
@@ -529,7 +529,7 @@ mod tests {
     fn mock_mdns_share_fills_join_address() {
         let nearby = nearby_from("Beast", "192.168.1.98", 18766);
         assert_eq!(nearby.name, "Beast");
-        assert_eq!(nearby.address, "http://192.168.1.98:18766");
+        assert_eq!(nearby.address, "https://192.168.1.98:18766");
     }
 
     #[test]

@@ -334,8 +334,6 @@ fn hand_off(config_dir: &Path, hub: &HubPeers, peer: &Peer) -> Result<InhabitBun
 mod tests {
     use super::*;
     use nyx_agent::harness::{use_key_store_for, MemoryKeyStore};
-    use std::io::{Read, Write};
-    use std::net::TcpStream;
     use std::path::PathBuf;
     use std::sync::Arc;
 
@@ -436,22 +434,29 @@ mod tests {
     }
 
     fn call(port: u16, method: &str, path: &str, token: &str, body: &str) -> (u16, Value) {
-        let mut s = TcpStream::connect(("127.0.0.1", port)).expect("connect");
-        write!(
-            s,
-            "{method} {path} HTTP/1.0\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-            body.len()
-        )
-        .expect("send");
-        let mut out = String::new();
-        s.read_to_string(&mut out).expect("read");
-        let status = out
-            .split(' ')
-            .nth(1)
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
-        let json = out.split("\r\n\r\n").nth(1).unwrap_or("");
-        (status, serde_json::from_str(json).unwrap_or(Value::Null))
+        let (agent, _) =
+            nyx_core::http::agent_capturing_tls(nyx_core::http::Opts::default()).expect("tls");
+        let url = format!("https://127.0.0.1:{port}{path}");
+        let mut req = match method {
+            "GET" => agent.get(&url),
+            "POST" => agent.post(&url),
+            "PUT" => agent.put(&url),
+            other => panic!("unsupported method {other}"),
+        }
+        .any_status();
+        if !token.is_empty() {
+            req = req.header("Authorization", &format!("Bearer {token}"));
+        }
+        let resp = if body.is_empty() {
+            req.call().expect("call")
+        } else {
+            req.header("Content-Type", "application/json")
+                .send_string(body)
+                .expect("send")
+        };
+        let status = resp.status();
+        let json = resp.into_json::<Value>().unwrap_or(Value::Null);
+        (status, json)
     }
 
     /// Start share and pair one computer the way another app does; its port

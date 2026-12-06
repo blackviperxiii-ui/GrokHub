@@ -20,6 +20,7 @@ const SECRET_FILES: &[&str] = &[
     "secrets.json",
     "hub-state.json",
     "code-secrets.json",
+    "hub-tls/key.pem",
     "web-access/key.pem",
 ];
 
@@ -125,10 +126,11 @@ pub fn skill_count(dir: &Path) -> usize {
 /// logs nothing).
 fn hub_health(dir: &Path, port: u16) -> Option<String> {
     use nyx_agent::harness as hx;
-    let url = format!("http://127.0.0.1:{port}/v1/health");
+    let url = format!("https://127.0.0.1:{port}/v1/health");
     hx::guard_quiet(dir, &hx::EgressReq::new(&url, &[])).ok()?;
     let agent = nyx_core::http::agent(nyx_core::http::Opts {
         overall: Some(Duration::from_millis(400)),
+        loopback_self_signed: true,
         ..Default::default()
     });
     agent

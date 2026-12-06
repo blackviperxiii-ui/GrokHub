@@ -144,11 +144,81 @@ fn hub(tag: &str, turns: impl FnOnce(&Path) -> Arc<dyn PeerTurns>, with_door: bo
     }
 }
 
-fn http(port: u16, req: &str) -> (u16, Vec<u8>) {
-    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
-    s.write_all(req.as_bytes()).unwrap();
+#[derive(Debug)]
+struct TestAcceptAnyCert;
+
+impl rustls::client::danger::ServerCertVerifier for TestAcceptAnyCert {
+    fn verify_server_cert(
+        &self,
+        _: &rustls::pki_types::CertificateDer<'_>,
+        _: &[rustls::pki_types::CertificateDer<'_>],
+        _: &rustls::pki_types::ServerName<'_>,
+        _: &[u8],
+        _: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+    fn verify_tls12_signature(
+        &self,
+        _: &[u8],
+        _: &rustls::pki_types::CertificateDer<'_>,
+        _: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+    fn verify_tls13_signature(
+        &self,
+        _: &[u8],
+        _: &rustls::pki_types::CertificateDer<'_>,
+        _: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        #[allow(deprecated)]
+        rustls::crypto::ring::default_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+fn tls_stream(port: u16) -> rustls::StreamOwned<rustls::ClientConnection, TcpStream> {
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let cfg = Arc::new(
+        rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(TestAcceptAnyCert))
+            .with_no_client_auth(),
+    );
+    let name = rustls::pki_types::ServerName::try_from("127.0.0.1").unwrap();
+    let conn = rustls::ClientConnection::new(cfg, name).unwrap();
+    let sock = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    sock.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    rustls::StreamOwned::new(conn, sock)
+}
+
+fn read_tls_all(s: &mut impl Read) -> Vec<u8> {
     let mut buf = Vec::new();
-    s.read_to_end(&mut buf).unwrap();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match s.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(e) => panic!("tls read failed: {e}"),
+        }
+    }
+    buf
+}
+
+fn http(port: u16, req: &str) -> (u16, Vec<u8>) {
+    let mut s = tls_stream(port);
+    s.write_all(req.as_bytes()).unwrap();
+    s.flush().unwrap();
+    let buf = read_tls_all(&mut s);
     let text = String::from_utf8_lossy(&buf).into_owned();
     let status = text
         .split_whitespace()
@@ -254,7 +324,7 @@ fn the_door_needs_a_token_sharing_on_and_no_web_page() {
 #[test]
 fn a_computer_sees_only_the_agents_shared_with_it() {
     let hub = hub("cards", |_| Scripted::new(false), true);
-    let url = format!("http://127.0.0.1:{}/a2a/v1/front-desk", hub.port);
+    let url = format!("https://127.0.0.1:{}/a2a/v1/front-desk", hub.port);
     let (status, body) = get(hub.port, &hub.laptop, "/a2a/v1");
     assert_eq!(status, 200);
     assert_eq!(
@@ -516,7 +586,7 @@ fn a_message_still_arriving_when_sharing_stops_never_starts() {
         "params": { "message": { "messageId": "m-1", "role": "ROLE_USER", "parts": [{ "text": "a".repeat(2_000) }] } },
     })
     .to_string();
-    let mut s = TcpStream::connect(("127.0.0.1", hub.port)).unwrap();
+    let mut s = tls_stream(hub.port);
     s.write_all(
         format!(
             "POST /a2a/v1/front-desk HTTP/1.0\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
@@ -527,12 +597,13 @@ fn a_message_still_arriving_when_sharing_stops_never_starts() {
         .as_bytes(),
     )
     .unwrap();
+    s.flush().unwrap();
     std::thread::sleep(Duration::from_millis(300));
     hub.state.lock().unwrap().sharing = false;
     hub.door.recheck(&hub.state);
     s.write_all(&body.as_bytes()[10..]).unwrap();
-    let mut out = Vec::new();
-    s.read_to_end(&mut out).unwrap();
+    s.flush().unwrap();
+    let out = read_tls_all(&mut s);
     let text = String::from_utf8(out).unwrap();
     let reply: Value = serde_json::from_str(&text[text.find("\r\n\r\n").unwrap() + 4..]).unwrap();
     assert_eq!(
@@ -646,20 +717,20 @@ fn a_card_points_at_the_address_the_computer_used() {
     let port = hub.port;
     assert_eq!(
         url_for(&format!("192.168.1.50:{port}")),
-        format!("http://192.168.1.50:{port}/a2a/v1/front-desk")
+        format!("https://192.168.1.50:{port}/a2a/v1/front-desk")
     );
     assert_eq!(
         url_for("my-pc.local"),
-        format!("http://my-pc.local:{port}/a2a/v1/front-desk")
+        format!("https://my-pc.local:{port}/a2a/v1/front-desk")
     );
     assert_eq!(
         url_for("[fe80::1]:8080"),
-        "http://[fe80::1]:8080/a2a/v1/front-desk"
+        "https://[fe80::1]:8080/a2a/v1/front-desk"
     );
     // A host that isn't a plain host and port falls back to this computer's address.
     assert_eq!(
         url_for("evil.example/x"),
-        format!("http://127.0.0.1:{port}/a2a/v1/front-desk")
+        format!("https://127.0.0.1:{port}/a2a/v1/front-desk")
     );
     let _ = std::fs::remove_dir_all(&hub.cfg);
 }

@@ -78,8 +78,8 @@ pub(crate) fn lan_rank(ip: std::net::Ipv4Addr) -> Option<u8> {
 
 pub fn hub_pair_url(port: u16, lan_ip: Option<&str>) -> String {
     match lan_ip.filter(|s| !s.is_empty()) {
-        Some(ip) => format!("http://{ip}:{port}"),
-        None => format!("http://127.0.0.1:{port}"),
+        Some(ip) => format!("https://{ip}:{port}"),
+        None => format!("https://127.0.0.1:{port}"),
     }
 }
 
@@ -150,9 +150,9 @@ mod tests {
         assert_eq!(pick_lan_ipv4(&["127.0.0.1", "0.0.0.0"]), None);
         assert_eq!(
             hub_pair_url(18766, Some("192.168.1.40")),
-            "http://192.168.1.40:18766"
+            "https://192.168.1.40:18766"
         );
-        assert_eq!(hub_pair_url(18766, None), "http://127.0.0.1:18766");
+        assert_eq!(hub_pair_url(18766, None), "https://127.0.0.1:18766");
         assert!(
             !hub_pair_url(18766, pick_lan_ipv4(&["192.168.1.40"]).as_deref()).contains("<lan>")
         );

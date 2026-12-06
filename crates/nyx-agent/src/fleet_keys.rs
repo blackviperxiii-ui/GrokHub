@@ -20,8 +20,12 @@ pub const IDENTITY_ACCOUNT: &str = "fleet-identity-key";
 pub const PEER_TOKEN_PREFIX: &str = "fleet-peer-token:";
 /// Keychain account prefix for per-peer Cloudflare Access service tokens (`fleet-cf-access:<hub_id>`).
 pub const CF_ACCESS_PREFIX: &str = "fleet-cf-access:";
+/// Keychain account prefix for per-peer pinned TLS certificate SHA-256 fingerprints (`fleet-peer-cert:<hub_id>`).
+pub const PEER_CERT_PREFIX: &str = "fleet-peer-cert:";
 /// Legacy single-hub keychain account migrated on first read.
 pub const LEGACY_JOIN_ACCOUNT: &str = "hub-join-token";
+/// Legacy single-hub pinned TLS certificate fingerprint keychain account migrated on first read.
+pub const LEGACY_JOIN_CERT_ACCOUNT: &str = "hub-join-cert-fingerprint";
 
 /// Public portion of this device's Fleet identity (safe to share and pin).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,6 +52,11 @@ pub fn peer_token_account(hub_id: &str) -> String {
 /// Keychain account name for optional per-peer Cloudflare Access credentials.
 pub fn cf_access_account(hub_id: &str) -> String {
     format!("{CF_ACCESS_PREFIX}{}", hub_id.trim())
+}
+
+/// Keychain account name for a paired remote hub's pinned TLS certificate SHA-256 fingerprint.
+pub fn peer_cert_account(hub_id: &str) -> String {
+    format!("{PEER_CERT_PREFIX}{}", hub_id.trim())
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
@@ -232,6 +241,62 @@ pub fn load_cf_access_token(
     Ok(id.zip(sec).map(|(i, s)| (i.to_string(), s.to_string())))
 }
 
+/// Store or delete a paired hub's pinned TLS certificate SHA-256 fingerprint in `backend`.
+pub fn store_peer_cert_fingerprint(
+    backend: &dyn Backend,
+    hub_id: &str,
+    fingerprint: Option<&str>,
+) -> Result<(), String> {
+    let id = hub_id.trim();
+    if id.is_empty() {
+        return Err("Hub id is missing.".into());
+    }
+    let account = peer_cert_account(id);
+    match fingerprint {
+        Some(fp) => {
+            let normalized = nyx_core::http::normalize_cert_fingerprint(fp)
+                .ok_or_else(|| "Pinned TLS certificate fingerprint is invalid.".to_string())?;
+            keyring_blob::set(backend, &account, &normalized)
+                .map_err(|e| format!("Couldn't keep the certificate pin in the system keychain: {e}"))
+        }
+        None => keyring_blob::delete(backend, &account)
+            .map_err(|e| format!("Couldn't remove the certificate pin from the system keychain: {e}")),
+    }
+}
+
+/// Load a paired hub's pinned TLS certificate SHA-256 fingerprint from `backend`,
+/// migrating from the legacy `hub-join-cert-fingerprint` slot when found.
+pub fn load_peer_cert_fingerprint(
+    backend: &dyn Backend,
+    hub_id: &str,
+) -> Result<Option<String>, String> {
+    let id = hub_id.trim();
+    if id.is_empty() {
+        return Ok(None);
+    }
+    let account = peer_cert_account(id);
+    if let Some(fp) = keyring_blob::get(backend, &account)? {
+        if let Some(norm) = nyx_core::http::normalize_cert_fingerprint(&fp) {
+            return Ok(Some(norm));
+        }
+    }
+    if let Some(legacy) = keyring_blob::get(backend, LEGACY_JOIN_CERT_ACCOUNT)? {
+        if let Some(norm) = nyx_core::http::normalize_cert_fingerprint(&legacy) {
+            if keyring_blob::set(backend, &account, &norm).is_ok()
+                && keyring_blob::get(backend, &account)
+                    .ok()
+                    .flatten()
+                    .as_deref()
+                    == Some(norm.as_str())
+            {
+                let _ = keyring_blob::delete(backend, LEGACY_JOIN_CERT_ACCOUNT);
+            }
+            return Ok(Some(norm));
+        }
+    }
+    Ok(None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -310,5 +375,31 @@ mod tests {
         );
         store_cf_access_token(&store, "d-remote", None).unwrap();
         assert_eq!(load_cf_access_token(&store, "d-remote").unwrap(), None);
+    }
+
+    #[test]
+    fn peer_cert_fingerprint_roundtrips_and_migrates_legacy_slot() {
+        let store = Mem::default();
+        let fp_a = "AA:".repeat(31) + "AA";
+        let fp_b = "bb:".repeat(31) + "bb";
+        let fp_b_norm = "BB:".repeat(31) + "BB";
+        store.set(LEGACY_JOIN_CERT_ACCOUNT, &fp_a).unwrap();
+        let loaded = load_peer_cert_fingerprint(&store, "d-desk").unwrap();
+        assert_eq!(loaded.as_deref(), Some(fp_a.as_str()));
+        assert_eq!(
+            store.get(&peer_cert_account("d-desk")).unwrap().as_deref(),
+            Some(fp_a.as_str())
+        );
+        assert!(store.get(LEGACY_JOIN_CERT_ACCOUNT).unwrap().is_none());
+
+        store_peer_cert_fingerprint(&store, "d-desk", Some(&fp_b)).unwrap();
+        assert_eq!(
+            load_peer_cert_fingerprint(&store, "d-desk").unwrap().as_deref(),
+            Some(fp_b_norm.as_str())
+        );
+        assert!(store_peer_cert_fingerprint(&store, "d-desk", Some("not-a-fp")).is_err());
+
+        store_peer_cert_fingerprint(&store, "d-desk", None).unwrap();
+        assert_eq!(load_peer_cert_fingerprint(&store, "d-desk").unwrap(), None);
     }
 }

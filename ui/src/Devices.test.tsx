@@ -84,7 +84,7 @@ const SHARE_ON_VIEW: Share = {
   on: true,
   port: 18766,
   code: "K7M2QX",
-  address: "http://192.168.1.20:18766",
+  address: "https://192.168.1.20:18766",
   otherNetworks: [],
   pairedSinceCode: false,
   peers: [],
@@ -287,10 +287,10 @@ describe("Devices", () => {
     const join = within(card).getByRole("button", { name: "Join" });
     expect(join).toBeDisabled();
 
-    await userEvent.type(within(card).getByLabelText("Other computer's address"), "http://192.168.1.20:18766");
+    await userEvent.type(within(card).getByLabelText("Other computer's address"), "https://192.168.1.20:18766");
     await userEvent.type(within(card).getByLabelText("Other computer's code"), "K7M2QX");
     await userEvent.click(join);
-    expect(api.joinHub).toHaveBeenCalledWith("http://192.168.1.20:18766", "K7M2QX");
+    expect(api.joinHub).toHaveBeenCalledWith("https://192.168.1.20:18766", "K7M2QX");
     expect(await within(card).findByText(/^Sending to Desk \(192\.168\.1\.20:18766\)\. Last sent/)).toBeInTheDocument();
     expect(within(card).queryByLabelText("Other computer's code")).toBeNull();
 
@@ -378,15 +378,15 @@ describe("Devices", () => {
     await userEvent.click(within(card).getByRole("button", { name: "Start share" }));
     expect(api.startShare).toHaveBeenCalledTimes(1);
     expect(await screen.findByLabelText("Pairing code")).toHaveTextContent("K7M2QX");
-    expect(screen.getByLabelText("Join address")).toHaveTextContent("http://192.168.1.20:18766");
+    expect(screen.getByLabelText("Join address")).toHaveTextContent("https://192.168.1.20:18766");
     expect(card).toHaveTextContent(PAIR_STEP);
     expect(card).toHaveTextContent("On, port 18766");
-    expect(shareCopyText("http://192.168.1.98:18766", "NLB-ZKU")).toBe(
-      "http://192.168.1.98:18766 NLB-ZKU",
+    expect(shareCopyText("https://192.168.1.98:18766", "NLB-ZKU")).toBe(
+      "https://192.168.1.98:18766 NLB-ZKU",
     );
 
     await userEvent.click(within(card).getByRole("button", { name: COPY_SHARE }));
-    expect(writeText).toHaveBeenCalledWith("http://192.168.1.20:18766 K7M2QX");
+    expect(writeText).toHaveBeenCalledWith("https://192.168.1.20:18766 K7M2QX");
     expect(await screen.findByRole("status")).toHaveTextContent(COPIED_SHARE);
 
     await userEvent.click(within(card).getByRole("button", { name: "Stop share" }));
@@ -399,31 +399,31 @@ describe("Devices", () => {
     api.getDevices.mockResolvedValue(OFF);
     api.getShare.mockResolvedValue({
       ...SHARE_ON_VIEW,
-      address: "http://192.168.1.98:18766",
+      address: "https://192.168.1.98:18766",
       code: "NLB-ZKU",
-      otherNetworks: [{ label: "Tailscale", address: "http://100.104.28.72:18766" }],
+      otherNetworks: [{ label: "Tailscale", address: "https://100.104.28.72:18766" }],
     });
     render(<Devices onOpenWebAccess={() => {}} />);
     const card = await screen.findByLabelText("Share");
     expect(await within(card).findByLabelText("Join address")).toHaveTextContent(
-      "http://192.168.1.98:18766",
+      "https://192.168.1.98:18766",
     );
     expect(within(card).getByLabelText(OTHER_NETWORKS)).toHaveTextContent(
-      "Tailscale: http://100.104.28.72:18766",
+      "Tailscale: https://100.104.28.72:18766",
     );
   });
 
   it("a nearby share fills the join address and leaves only the code", async () => {
     api.getDevices.mockResolvedValue(OFF);
     api.nearbyShares.mockResolvedValue([
-      { name: "Beast", address: "http://192.168.1.98:18766" },
+      { name: "Beast", address: "https://192.168.1.98:18766" },
     ]);
     render(<Devices onOpenWebAccess={() => {}} />);
     const card = await screen.findByLabelText("Join");
     expect(await within(card).findByRole("button", { name: /Beast/ })).toBeInTheDocument();
     await userEvent.click(within(card).getByRole("button", { name: /Beast/ }));
     expect(within(card).getByLabelText("Other computer's address")).toHaveValue(
-      "http://192.168.1.98:18766",
+      "https://192.168.1.98:18766",
     );
     expect(within(card).getByLabelText("Other computer's code")).toHaveValue("");
     expect(within(card).queryByText(NEARBY_EMPTY)).toBeNull();
@@ -542,14 +542,14 @@ describe("Devices", () => {
     api.getDevices.mockResolvedValue(OFF);
     api.getHubJoin.mockResolvedValue({ joined: null, lastSentAt: null, lastError: null });
     api.joinHub.mockResolvedValue({
-      joined: { hubId: "hub-1", hubName: "Desk", address: "http://192.168.1.20:18766", joinedAt: 1_700_000_000_000 },
+      joined: { hubId: "hub-1", hubName: "Desk", address: "https://192.168.1.20:18766", joinedAt: 1_700_000_000_000 },
       lastSentAt: null,
       lastError: null,
     });
     render(<Devices onOpenWebAccess={() => {}} />);
-    await userEvent.type(await screen.findByLabelText("Other computer's address"), "http://192.168.1.20:18766");
+    await userEvent.type(await screen.findByLabelText("Other computer's address"), "https://192.168.1.20:18766");
     await userEvent.type(screen.getByLabelText("Other computer's code"), "123456{Enter}");
-    expect(api.joinHub).toHaveBeenCalledWith("http://192.168.1.20:18766", "123456");
+    expect(api.joinHub).toHaveBeenCalledWith("https://192.168.1.20:18766", "123456");
     expect(await screen.findByRole("button", { name: "Leave" })).toBeInTheDocument();
   });
 
@@ -591,7 +591,7 @@ describe("Devices", () => {
     const companionsCard = await screen.findByLabelText("Companions");
 
     await userEvent.click(await within(shareCard).findByRole("button", { name: "Copy address" }));
-    expect(writeText).toHaveBeenLastCalledWith("http://192.168.1.20:18766");
+    expect(writeText).toHaveBeenLastCalledWith("https://192.168.1.20:18766");
     expect(await screen.findByRole("status")).toHaveTextContent("Copied address.");
 
     await userEvent.click(within(shareCard).getByRole("button", { name: "Copy pairing code" }));
@@ -709,7 +709,7 @@ describe("Devices", () => {
     api.getCompanions.mockResolvedValue(COMPANIONS_OFF_VIEW);
     api.getHubJoin.mockResolvedValue(NOT_JOINED);
     api.nearbyShares.mockResolvedValue([
-      { name: "studio", address: "http://studio.tailnet.ts.net:18766", transport: "tailscale" } as never,
+      { name: "studio", address: "https://studio.tailnet.ts.net:18766", transport: "tailscale" } as never,
     ]);
     api.joinHub.mockResolvedValue(JOINED);
 
@@ -720,7 +720,7 @@ describe("Devices", () => {
     await userEvent.click(tsBtn);
 
     const addrInput = within(joinCard).getByLabelText("Other computer's address") as HTMLInputElement;
-    expect(addrInput.value).toBe("http://studio.tailnet.ts.net:18766");
+    expect(addrInput.value).toBe("https://studio.tailnet.ts.net:18766");
     expect(within(joinCard).queryByLabelText("Cloudflare Access Client ID")).not.toBeInTheDocument();
 
     await userEvent.clear(addrInput);

@@ -35,6 +35,9 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
 # Diagnostics: the real Desktop (Windows known folder / OneDrive, XDG user dirs).
 dirs = ">=6, <8"
 ureq = { workspace = true }
+# Pinned self-signed TLS verification for paired nyx-hub LAN/Tailscale peers (Order 0.1941).
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls-pki-types = "1"
 # The HTTP facade parses each URL as ureq 2 did (WHATWG) before handing it on,
 # so the host it dials is the host the egress checks read.
 url = "2"
