@@ -962,4 +962,14 @@ describe("Settings", () => {
     await openSection("About");
     expect(screen.getByText("Action backups panel")).toBeInTheDocument();
   });
+
+  it("shows a named toast via the existing toast stack when saving Settings switches", async () => {
+    const onToast = vi.fn();
+    api.setRetryRefusedLocally.mockResolvedValueOnce(shape({ retryRefusedLocally: false }));
+    render(<Settings caps={DESKTOP} onToast={onToast} />);
+    await openSection("Local AI");
+
+    await userEvent.click(await screen.findByRole("switch", { name: "Retry refused tasks on my local model" }));
+    expect(onToast).toHaveBeenCalledWith("success", "Refused-task retry saved", undefined, "Settings");
+  });
 });

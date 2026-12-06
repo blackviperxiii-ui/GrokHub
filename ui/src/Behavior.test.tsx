@@ -87,7 +87,7 @@ describe("Behavior", () => {
     expect(screen.getByText(LANE_NOTE)).toBeInTheDocument();
     await userEvent.selectOptions(lane, "life");
     expect(api.saveBehavior).toHaveBeenLastCalledWith(true, { ...OFF, lane: "life" });
-    expect(await screen.findByText("Saved.")).toBeInTheDocument();
+    expect(await screen.findByText("Suggestions preference saved")).toBeInTheDocument();
     expect(screen.getByLabelText("Suggestions lean toward")).toHaveValue("life");
   });
 
@@ -143,7 +143,7 @@ describe("Behavior", () => {
     await userEvent.type(screen.getByLabelText("Quiet hours end"), "07:00");
     await userEvent.click(screen.getByRole("button", { name: "Save quiet hours" }));
     expect(api.saveBehavior).toHaveBeenLastCalledWith(true, { ...OFF, quietStart: "22:00", quietEnd: "07:00" });
-    expect(await screen.findByText("Quiet hours saved.")).toBeInTheDocument();
+    expect(await screen.findByText("Quiet hours saved")).toBeInTheDocument();
     expect(screen.queryByLabelText(/in the tray/)).toBeNull();
   });
 
@@ -227,5 +227,20 @@ describe("Behavior", () => {
       quietStart: "",
       suggestions: true,
     });
+    expect(await screen.findByText("Sentence autocomplete saved")).toBeVisible();
+  });
+
+  it("shows a named toast on toggle and an inline alert error when saving fails", async () => {
+    api.saveBehavior
+      .mockResolvedValueOnce(page({ composerGlow: true }))
+      .mockRejectedValueOnce(new Error("settings file is locked"));
+    render(<Behavior tray />);
+
+    await userEvent.click(await screen.findByLabelText("Composer glow"));
+    expect(await screen.findByText("Composer glow saved")).toBeVisible();
+
+    await userEvent.click(screen.getByLabelText("Sentence autocomplete"));
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("settings file is locked");
   });
 });

@@ -84,7 +84,7 @@ describe("Defaults", () => {
 
     expect(api.saveDefaults).toHaveBeenLastCalledWith("/work", "auto", false, false);
     expect(onSaved).toHaveBeenLastCalledWith(savedWork);
-    expect(await screen.findByText("Defaults saved.")).toBeInTheDocument();
+    expect(await screen.findByText("Work folder saved")).toBeInTheDocument();
   });
 
   it("loads a legacy alwaysCollapseThoughts value without error and preserves it on save", async () => {
@@ -93,7 +93,7 @@ describe("Defaults", () => {
     expect(screen.queryByRole("switch", { name: "Always collapse" })).toBeNull();
     await userEvent.click(screen.getByRole("switch", { name: "Show thinking" }));
     expect(api.saveDefaults).toHaveBeenCalledWith("", "always", true, true);
-    expect(await screen.findByText("Defaults saved.")).toBeInTheDocument();
+    expect(await screen.findByText("Show thinking saved")).toBeInTheDocument();
   });
 
   it("saves Show thinking off by default and flips immediately", async () => {
@@ -115,11 +115,11 @@ describe("Defaults", () => {
     expect(screen.getByRole("switch", { name: "Show thinking" })).toHaveAttribute("aria-checked", "true");
   });
 
-  it("shows a save error", async () => {
+  it("shows a save error inline", async () => {
     api.saveDefaults.mockRejectedValue("disk full");
     render(<Defaults settings={shape()} />);
     await userEvent.click(screen.getByRole("switch", { name: "Show thinking" }));
-    expect(await screen.findByText("disk full")).toBeInTheDocument();
+    expect(await screen.findByRole("alert")).toHaveTextContent("disk full");
   });
 
   it("the web app sees them with nothing to change them", () => {
@@ -152,7 +152,7 @@ describe("Defaults", () => {
     await userEvent.click(browse);
     expect(api.saveDefaults).toHaveBeenCalledWith("/picked/work", "always", false, false);
     expect(screen.getByLabelText("Work folder")).toHaveValue("/picked/work");
-    expect(await screen.findByText("Defaults saved.")).toBeInTheDocument();
+    expect(await screen.findByText("Work folder saved")).toBeInTheDocument();
   });
 
   it("errors inline without saving when Work folder is an invalid path", async () => {

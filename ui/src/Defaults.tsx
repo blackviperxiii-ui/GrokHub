@@ -4,6 +4,8 @@ import { pickFolder, saveDefaults, type Approvals, type Settings } from "./api";
 import { APPROVALS, APPROVALS_LABEL } from "./approvals";
 import { PRODUCT_NAME } from "./brand";
 import { checkFolderPath } from "./folderPath";
+import { useSettingSave, type SettingToast } from "./features/settings/useSettingSave";
+import { ToastStack } from "./features/toasts/ToastStack";
 import { Toggle } from "./Toggle";
 
 const SHOW_THINKING = "Show thinking";
@@ -16,10 +18,12 @@ export function Defaults({
   settings,
   readOnly = false,
   onSaved,
+  onToast,
 }: {
   settings: Settings;
   readOnly?: boolean;
   onSaved?: (next: Settings) => void;
+  onToast?: SettingToast;
 }) {
   const workId = useId();
   const [workspace, setWorkspace] = useState(settings.workspace);
@@ -27,7 +31,7 @@ export function Defaults({
   const [thinking, setThinking] = useState(Boolean(settings.showThinking));
   const [workError, setWorkError] = useState<string | null>(null);
   const [picking, setPicking] = useState(false);
-  const [note, setNote] = useState<string | null>(null);
+  const { error, localNotices, notifySaved, runSave } = useSettingSave(onToast);
   // Settings stays mounted while hidden and reads the settings again each time
   // it shows. A field edited here and not saved keeps the edit; an untouched
   // one takes the fresh value (Auto setup can save it too).
@@ -60,29 +64,34 @@ export function Defaults({
     nextWorkspace: string,
     nextApprovals: Approvals,
     nextThinking: boolean,
+    label: string,
     fromWorkspace = false,
   ) {
-    try {
-      const next = await saveDefaults(
+    const saveCall = () =>
+      saveDefaults(
         nextWorkspace.trim(),
         nextApprovals,
         Boolean(settings.alwaysCollapseThoughts),
         nextThinking,
       );
-      setWorkspace(next.workspace);
-      setApprovals(next.approvals);
-      setThinking(Boolean(next.showThinking));
-      if (fromWorkspace) setWorkError(null);
-      onSaved?.(next);
-      setNote("Defaults saved.");
-    } catch (err) {
-      const message = errorText(err);
-      if (fromWorkspace) {
-        setWorkError(message);
-      } else {
-        setNote(message);
+    let next: Settings | undefined;
+    if (fromWorkspace) {
+      try {
+        next = await saveCall();
+        setWorkError(null);
+        notifySaved(label);
+      } catch (err) {
+        setWorkError(errorText(err));
+        return;
       }
+    } else {
+      next = await runSave(label, saveCall);
+      if (!next) return;
     }
+    setWorkspace(next.workspace);
+    setApprovals(next.approvals);
+    setThinking(Boolean(next.showThinking));
+    onSaved?.(next);
   }
 
   function saveWorkspace(event?: FormEvent) {
@@ -99,7 +108,7 @@ export function Defaults({
       setWorkspace(valid);
       return;
     }
-    void persist(valid, approvals, thinking, true);
+    void persist(valid, approvals, thinking, "Work folder saved", true);
   }
 
   async function browseWorkspace() {
@@ -112,7 +121,7 @@ export function Defaults({
       setWorkError(null);
       setWorkspace(valid);
       if (valid !== settings.workspace) {
-        await persist(valid, approvals, thinking, true);
+        await persist(valid, approvals, thinking, "Work folder saved", true);
       }
     } catch (err) {
       setWorkError(errorText(err));
@@ -155,7 +164,7 @@ export function Defaults({
           onChange={(e) => {
             const next = e.target.value as Approvals;
             setApprovals(next);
-            void persist(workspace, next, thinking);
+            void persist(workspace, next, thinking, "Defaults saved");
           }}
         >
           {(Object.keys(APPROVALS) as Approvals[]).map((value) => (
@@ -170,17 +179,18 @@ export function Defaults({
         checked={thinking}
         onChange={(next) => {
           setThinking(next);
-          void persist(workspace, approvals, next);
+          void persist(workspace, approvals, next, "Show thinking saved");
         }}
       >
         {SHOW_THINKING}
       </Toggle>
       <p className="note">Hangout shows a Thought process card while a reply is running. Off by default.</p>
-      {note && (
-        <p className="note" role="status">
-          {note}
+      {error && (
+        <p className="note warn" role="alert">
+          {error}
         </p>
       )}
+      {!onToast && <ToastStack notices={localNotices} onAction={() => {}} />}
     </form>
   );
 }

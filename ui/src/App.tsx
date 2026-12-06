@@ -1040,6 +1040,7 @@ export function App() {
               onClose={() => setView(before)}
               backTo={VIEW_LABELS[before]}
               onProfile={setProfile}
+              onToast={notify}
             />
           </Page>
         ) : null;

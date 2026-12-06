@@ -69,6 +69,9 @@ import { Updates } from "./Updates";
 import { WebAccess } from "./WebAccess";
 import { BackupsPanel } from "./features/backups/BackupsPanel";
 import { KeepThingsTidy } from "./features/settings/KeepThingsTidy";
+import { type SettingToast } from "./features/settings/useSettingSave";
+import { ToastStack } from "./features/toasts/ToastStack";
+import { NO_NOTICES, pushNotice, type Notices } from "./notices";
 import { LOGO_MARK_URL, PRODUCT_NAME, TAGLINE } from "./brand";
 import { PageShell } from "./LayoutPrimitives";
 import { StatusLine, useNote } from "./ui";
@@ -97,6 +100,7 @@ export function Settings({
   onClose,
   backTo,
   onProfile,
+  onToast,
 }: {
   caps: Capabilities;
   goTo?: { section: Section; n: number; model?: string; targetText?: string };
@@ -106,8 +110,14 @@ export function Settings({
   backTo?: string;
   /** The profile after a change in Account, so the rail shows it at once. */
   onProfile?: (p: Profile) => void;
+  onToast?: SettingToast;
 }) {
   const [settings, setSettings] = useState<Shape | null>(null);
+  const [localNotices, setLocalNotices] = useState<Notices>(NO_NOTICES);
+  const emitToast: SettingToast = (kind, text, action, from) => {
+    if (onToast) onToast(kind, text, action, from);
+    else setLocalNotices((now) => pushNotice(now, kind, text, Date.now(), action, from));
+  };
   /** Super+Shift+Esc registered system-wide; null until read. */
   const [globalHalt, setGlobalHalt] = useState<boolean | null>(null);
   /** As the OS has it; null until read. */
@@ -289,15 +299,17 @@ export function Settings({
     try {
       setAutostartShown(await setAutostart(on));
       clear();
+      emitToast("success", "Start at login saved", undefined, "Settings");
     } catch (err) {
       fail(err);
     }
   }
 
-  async function flip(change: () => Promise<Shape>) {
+  async function flip(change: () => Promise<Shape>, toastLabel?: string) {
     try {
       setSettings(await change());
       clear();
+      if (toastLabel) emitToast("success", toastLabel, undefined, "Settings");
     } catch (err) {
       fail(err);
     }
@@ -497,14 +509,15 @@ export function Settings({
               {section === "general" && general()}
               {section === "account" && account()}
               <StatusLine note={note} className="note" />
-              {section === "defaults" && <Defaults settings={loaded} onSaved={setSettings} />}
+              {section === "defaults" && <Defaults settings={loaded} onSaved={setSettings} onToast={emitToast} />}
               {section === "behavior" && (
                 <Behavior
                   tray={caps.tray}
                   onCloseToTray={(closeToTray) => setSettings({ ...loaded, closeToTray })}
+                  onToast={emitToast}
                   dock={
                     inShell()
-                      ? { on: loaded.dockPanels, onToggle: (on) => void flip(() => setDockPanels(on)) }
+                      ? { on: loaded.dockPanels, onToggle: (on) => void flip(() => setDockPanels(on), "Dockable panels saved") }
                       : null
                   }
                   chatExtras={<ScreenshotExplain />}
@@ -533,6 +546,7 @@ export function Settings({
                   theme={loaded.theme}
                   textSize={Boolean(caps.autoSetup)}
                   onSaved={(theme) => setSettings({ ...loaded, theme })}
+                  onToast={emitToast}
                 />
               )}
               {section === "personality" && <Personality />}
@@ -593,6 +607,7 @@ export function Settings({
           </nav>
         </aside>
       </div>
+      {!onToast && <ToastStack notices={localNotices} onAction={() => {}} />}
     </div>
   );
 
@@ -631,7 +646,7 @@ export function Settings({
         {caps.summonHotkey && (
           <Toggle
             checked={loaded.summonHotkey}
-            onChange={(on) => void flip(() => setSummonHotkey(on))}
+            onChange={(on) => void flip(() => setSummonHotkey(on), "Summon hotkey saved")}
           >
             Bring up {PRODUCT_NAME} from anywhere with {SUMMON_KEYS}
           </Toggle>
@@ -639,7 +654,7 @@ export function Settings({
         {caps.notifications && (
           <Toggle
             checked={loaded.notifications}
-            onChange={(on) => void flip(() => setNotifications(on))}
+            onChange={(on) => void flip(() => setNotifications(on), "Notifications saved")}
           >
             Notify me when the agent finishes or is blocked while {PRODUCT_NAME} is in the background
           </Toggle>
@@ -654,7 +669,7 @@ export function Settings({
       <div className="settings-group" role="group" aria-label="Refused tasks">
         <Toggle
           checked={loaded.retryRefusedLocally !== false}
-          onChange={(on) => void flip(() => setRetryRefusedLocally(on))}
+          onChange={(on) => void flip(() => setRetryRefusedLocally(on), "Refused-task retry saved")}
         >
           {RETRY_REFUSED_LABEL}
         </Toggle>

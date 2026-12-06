@@ -9,6 +9,8 @@ import {
   saveActivityDensity,
   type ActivityDensity,
 } from "./features/activity-density/density";
+import { useSettingSave, type SettingToast } from "./features/settings/useSettingSave";
+import { ToastStack } from "./features/toasts/ToastStack";
 import { SelfImprove } from "./SelfImprove";
 import { Toggle } from "./Toggle";
 
@@ -42,6 +44,7 @@ export function Behavior({
   tray,
   readOnly = false,
   onCloseToTray,
+  onToast,
   dock,
   chatExtras,
   notificationExtras,
@@ -52,6 +55,7 @@ export function Behavior({
   readOnly?: boolean;
   /** Settings keeps its own copy of the tray choice for General's save. */
   onCloseToTray?: (on: boolean) => void;
+  onToast?: SettingToast;
   /** Dockable panels, on the desktop shell only; absent anywhere else. */
   dock?: { on: boolean; onToggle: (on: boolean) => void } | null;
   chatExtras?: ReactNode;
@@ -63,6 +67,7 @@ export function Behavior({
   const [end, setEnd] = useState("");
   const [note, setNote] = useState<string | null>(null);
   const [density, setDensity] = useState<ActivityDensity>(loadActivityDensity);
+  const { error, errorScope, localNotices, notifySaved, runSave } = useSettingSave<"chat" | "notifications">(onToast);
 
   function show(next: BehaviorPage) {
     setPage(next);
@@ -116,19 +121,20 @@ export function Behavior({
     );
   }
 
-  async function save(closeToTray: boolean, next: Shape, done: string) {
-    try {
-      const saved = await saveBehavior(closeToTray, next);
-      show(saved);
-      if (saved.closeToTray !== loaded.closeToTray) onCloseToTray?.(saved.closeToTray);
-      setNote(done);
-    } catch (err) {
-      setNote(errorText(err));
-    }
+  async function save(
+    closeToTray: boolean,
+    next: Shape,
+    done: string,
+    scope: "chat" | "notifications",
+  ) {
+    const saved = await runSave(done, () => saveBehavior(closeToTray, next), scope);
+    if (!saved) return;
+    show(saved);
+    if (saved.closeToTray !== loaded.closeToTray) onCloseToTray?.(saved.closeToTray);
   }
 
-  function change(over: Partial<Shape>) {
-    void save(loaded.closeToTray, { ...b, ...over }, "Saved.");
+  function change(over: Partial<Shape>, done: string) {
+    void save(loaded.closeToTray, { ...b, ...over }, done, "chat");
   }
 
   function saveQuiet(event: FormEvent) {
@@ -136,7 +142,8 @@ export function Behavior({
     void save(
       loaded.closeToTray,
       { ...b, quietStart: start, quietEnd: end },
-      start || end ? "Quiet hours saved." : "No quiet hours.",
+      start || end ? "Quiet hours saved" : "No quiet hours",
+      "notifications",
     );
   }
 
@@ -144,7 +151,7 @@ export function Behavior({
     <div className="behavior" role="group" aria-label="Behavior">
       <section className="settings-group" aria-label="Chat & writing">
         <h2>Chat &amp; writing</h2>
-        <Toggle checked={b.suggestions} onChange={(on) => change({ suggestions: on })}>
+        <Toggle checked={b.suggestions} onChange={(on) => change({ suggestions: on }, "Suggestions saved")}>
           Suggestions
         </Toggle>
         <p className="note">{SUGGESTIONS_NOTE}</p>
@@ -152,7 +159,10 @@ export function Behavior({
           <>
             <label>
               Suggestions lean toward
-              <select value={b.lane} onChange={(e) => change({ lane: e.target.value as Lane })}>
+              <select
+                value={b.lane}
+                onChange={(e) => change({ lane: e.target.value as Lane }, "Suggestions preference saved")}
+              >
                 {LANES.map((l) => (
                   <option key={l.value} value={l.value}>
                     {l.label}
@@ -163,11 +173,11 @@ export function Behavior({
             <p className="note">{LANE_NOTE}</p>
           </>
         )}
-        <Toggle checked={b.autocomplete} onChange={(on) => change({ autocomplete: on })}>
+        <Toggle checked={b.autocomplete} onChange={(on) => change({ autocomplete: on }, "Sentence autocomplete saved")}>
           Sentence autocomplete
         </Toggle>
         <p className="note">{AUTOCOMPLETE_NOTE}</p>
-        <Toggle checked={b.composerGlow} onChange={(on) => change({ composerGlow: on })}>
+        <Toggle checked={b.composerGlow} onChange={(on) => change({ composerGlow: on }, "Composer glow saved")}>
           Composer glow
         </Toggle>
         <p className="note">{COMPOSER_GLOW_NOTE}</p>
@@ -176,6 +186,7 @@ export function Behavior({
           onMode={(mode) => {
             setDensity(mode);
             saveActivityDensity(mode);
+            notifySaved("Activity log saved");
           }}
         />
         <p className="note">{ACTIVITY_DENSITY_NOTE}</p>
@@ -188,12 +199,20 @@ export function Behavior({
             <p className="note">{DOCK_NOTE}</p>
           </>
         )}
+        {error && errorScope === "chat" && (
+          <p className="note warn" role="alert">
+            {error}
+          </p>
+        )}
         {chatExtras}
       </section>
       <section className="settings-group" aria-label="Notifications & quiet hours">
         <h2>Notifications &amp; quiet hours</h2>
         {tray && (
-          <Toggle checked={loaded.closeToTray} onChange={(on) => void save(on, b, "Saved.")}>
+          <Toggle
+            checked={loaded.closeToTray}
+            onChange={(on) => void save(on, b, "Close to tray saved", "notifications")}
+          >
             Closing the window keeps {PRODUCT_NAME} in the tray
           </Toggle>
         )}
@@ -212,6 +231,11 @@ export function Behavior({
           <button type="submit">Save quiet hours</button>
         </form>
         <p className="note">{SCHEDULE_NOTE}</p>
+        {error && errorScope === "notifications" && (
+          <p className="note warn" role="alert">
+            {error}
+          </p>
+        )}
         {notificationExtras}
       </section>
       <section className="settings-group" aria-label="Housekeeping (automatic)">
@@ -220,11 +244,7 @@ export function Behavior({
         <SelfImprove />
         <ChangeRows />
       </section>
-      {note && (
-        <p className="note" role="status">
-          {note}
-        </p>
-      )}
+      {!onToast && <ToastStack notices={localNotices} onAction={() => {}} />}
     </div>
   );
 }
