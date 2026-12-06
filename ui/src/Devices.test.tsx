@@ -196,10 +196,31 @@ describe("Devices", () => {
     api.getCompanions.mockResolvedValue(COMPANIONS_OFF_VIEW);
   });
 
+  it("shows Share and Join first and keeps Companions and Run a task behind closed More until expanded", async () => {
+    api.getDevices.mockResolvedValue(OFF);
+    render(<Devices onOpenWebAccess={() => {}} onRun={vi.fn()} />);
+
+    const shareSection = await screen.findByRole("region", { name: "Share with another computer" });
+    const joinSection = screen.getByRole("region", { name: "Join another computer" });
+    const moreDetails = screen.getByLabelText("More");
+
+    expect(shareSection.compareDocumentPosition(joinSection) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(joinSection.compareDocumentPosition(moreDetails) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(moreDetails).not.toHaveAttribute("open");
+    expect(screen.getByRole("generic", { name: "Companions" })).not.toBeVisible();
+    expect(screen.getByLabelText("Task for this PC")).not.toBeVisible();
+
+    await userEvent.click(within(moreDetails).getByText("More"));
+    expect(moreDetails).toHaveAttribute("open");
+    expect(screen.getByRole("generic", { name: "Companions" })).toBeVisible();
+    expect(screen.getByLabelText("Task for this PC")).toBeVisible();
+  });
+
   it("starts companions and shows the code and the command to type on the companion", async () => {
     api.getDevices.mockResolvedValue(OFF);
     api.startCompanions.mockResolvedValue(COMPANIONS_ON);
     render(<Devices onOpenWebAccess={() => {}} />);
+    await userEvent.click(screen.getByText("More"));
     const card = await screen.findByRole("generic", { name: "Companions" });
     expect(await within(card).findByText(COMPANIONS_OFF)).toBeInTheDocument();
     await userEvent.click(within(card).getByRole("button", { name: "Start companions" }));
@@ -219,6 +240,7 @@ describe("Devices", () => {
     api.approveCompanion.mockResolvedValue({ ...COMPANIONS_ON, code: "", companions: [PIXEL_YES] });
     api.removeCompanion.mockResolvedValue({ ...COMPANIONS_ON, code: "", companions: [] });
     render(<Devices onOpenWebAccess={() => {}} />);
+    await userEvent.click(screen.getByText("More"));
     const row = await screen.findByRole("listitem", { name: "Pixel" });
     expect(within(row).getByText("Android · Waiting for your yes · Paired 5 min ago")).toBeInTheDocument();
     expect(within(screen.getByRole("listitem", { name: "Box" })).getByText(NO_OFFERS)).toBeInTheDocument();
@@ -247,6 +269,7 @@ describe("Devices", () => {
       companions: [{ ...PIXEL_YES, allowed: ["camera", "sms"] }],
     });
     render(<Devices onOpenWebAccess={() => {}} />);
+    await userEvent.click(screen.getByText("More"));
     const row = await screen.findByRole("listitem", { name: "Pixel" });
     await userEvent.click(within(row).getByRole("checkbox", { name: "Text messages" }));
     await userEvent.click(within(row).getByRole("button", { name: "Save" }));
@@ -494,6 +517,7 @@ describe("Devices", () => {
   it("says the task runs here, under the usual approvals", async () => {
     api.getDevices.mockResolvedValue(OFF);
     render(<Devices onOpenWebAccess={() => {}} onRun={vi.fn()} />);
+    await userEvent.click(screen.getByText("More"));
     expect(await screen.findByRole("button", { name: "Run it here" })).toBeInTheDocument();
     expect(screen.getByText(RUN_NOTE)).toBeInTheDocument();
     expect(RUN_NOTE).toBe(
@@ -505,6 +529,7 @@ describe("Devices", () => {
     api.getDevices.mockResolvedValue(OFF);
     const run = vi.fn();
     render(<Devices onOpenWebAccess={() => {}} onRun={run} />);
+    await userEvent.click(screen.getByText("More"));
     const button = await screen.findByRole("button", { name: "Run it here" });
     expect(button).toBeDisabled();
     await userEvent.type(screen.getByLabelText("Task for this PC"), "  tidy my downloads  ");
@@ -558,6 +583,7 @@ describe("Devices", () => {
     Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
 
     render(<Devices onOpenWebAccess={() => {}} />);
+    await userEvent.click(screen.getByText("More"));
     const shareCard = await screen.findByLabelText("Share");
     const companionsCard = await screen.findByLabelText("Companions");
 
