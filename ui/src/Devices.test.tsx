@@ -1,6 +1,6 @@
-import { render, screen, within } from "@testing-library/react";
+import { act, cleanup, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Companions, Devices as Shape, FleetLink, FleetServiceView, HubJoin, Share } from "./api";
 
 const api = vi.hoisted(() => ({
@@ -34,6 +34,7 @@ vi.mock("./api", () => api);
 import {
   ago,
   browserLine,
+  COMPANION_REFRESH_MS,
   companionLine,
   COMPANIONS_OFF,
   NO_OFFERS,
@@ -46,10 +47,12 @@ import {
   PAIR_STEP,
   CODE_GONE,
   PAIRED_NOTE,
+  COPY_FAILED,
   COPY_SHARE,
   COPIED_SHARE,
   NEARBY_EMPTY,
   OTHER_NETWORKS,
+  REFRESH_MS,
   RUN_NOTE,
   SHARE_OFF,
   SIGNED_OUT,
@@ -151,6 +154,13 @@ describe("ago", () => {
 });
 
 describe("Devices", () => {
+  afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+    Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "visible" });
+    Object.defineProperty(document, "hidden", { configurable: true, get: () => false });
+  });
+
   beforeEach(() => {
     api.getDevices.mockReset();
     api.forgetAllDevices.mockReset();
@@ -537,5 +547,128 @@ describe("Devices", () => {
     const turnOn = within(pairedSection).getByRole("button", { name: "Turn on Web access" });
     await userEvent.click(turnOn);
     expect(open).toHaveBeenCalledTimes(1);
+  });
+
+  it("copies share address, share pairing code, companion code, and pairing command with fallback and failure feedback", async () => {
+    api.getDevices.mockResolvedValue(OFF);
+    api.getShare.mockResolvedValue(SHARE_ON_VIEW);
+    api.getCompanions.mockResolvedValue(COMPANIONS_ON);
+    const writeText = vi.fn<(text: string) => Promise<void>>(() => Promise.resolve());
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+
+    render(<Devices onOpenWebAccess={() => {}} />);
+    const shareCard = await screen.findByLabelText("Share");
+    const companionsCard = await screen.findByLabelText("Companions");
+
+    await userEvent.click(await within(shareCard).findByRole("button", { name: "Copy address" }));
+    expect(writeText).toHaveBeenLastCalledWith("http://192.168.1.20:18766");
+    expect(await screen.findByRole("status")).toHaveTextContent("Copied address.");
+
+    await userEvent.click(within(shareCard).getByRole("button", { name: "Copy pairing code" }));
+    expect(writeText).toHaveBeenLastCalledWith("K7M2QX");
+    expect(await screen.findByRole("status")).toHaveTextContent("Copied pairing code.");
+
+    await userEvent.click(await within(companionsCard).findByRole("button", { name: "Copy companion pairing code" }));
+    expect(writeText).toHaveBeenLastCalledWith("ABC-123");
+
+    await userEvent.click(within(companionsCard).getByRole("button", { name: "Copy pairing command" }));
+    expect(writeText).toHaveBeenLastCalledWith("nyx-hub node pair 192.168.1.20 ABC-123");
+
+    // Fallback: when navigator.clipboard.writeText rejects, execCommand("copy") succeeds.
+    writeText.mockRejectedValue(new Error("blocked"));
+    const execMock = vi.fn(() => true);
+    Object.defineProperty(document, "execCommand", { value: execMock, configurable: true });
+    await userEvent.click(within(shareCard).getByRole("button", { name: "Copy address" }));
+    expect(execMock).toHaveBeenCalledWith("copy");
+
+    // Failure: when both clipboard API and execCommand fail, shows Couldn't copy.
+    execMock.mockReturnValue(false);
+    await userEvent.click(within(companionsCard).getByRole("button", { name: "Copy pairing command" }));
+    expect(await within(companionsCard).findByRole("status")).toHaveTextContent(COPY_FAILED);
+  });
+
+  it("gates pollers when features are off and polls/pauses via usePoll when on", async () => {
+    vi.useFakeTimers();
+    api.getDevices.mockResolvedValue(OFF);
+    api.getShare.mockResolvedValue(SHARE_OFF_VIEW);
+    api.getCompanions.mockResolvedValue(COMPANIONS_OFF_VIEW);
+    api.getHubJoin.mockResolvedValue(NOT_JOINED);
+
+    render(<Devices onOpenWebAccess={() => {}} />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(api.getDevices).toHaveBeenCalledTimes(1);
+    expect(api.getShare).toHaveBeenCalledTimes(1);
+    expect(api.getCompanions).toHaveBeenCalledTimes(1);
+    expect(api.getHubJoin).toHaveBeenCalledTimes(1);
+    expect(api.nearbyShares).toHaveBeenCalledTimes(1);
+
+    // Off-state cards do not poll; JoinCard scans nearbyShares only while not joined.
+    await act(async () => {
+      vi.advanceTimersByTime(REFRESH_MS);
+    });
+    expect(api.getDevices).toHaveBeenCalledTimes(1);
+    expect(api.getShare).toHaveBeenCalledTimes(1);
+    expect(api.getCompanions).toHaveBeenCalledTimes(1);
+    expect(api.getHubJoin).toHaveBeenCalledTimes(1);
+    expect(api.nearbyShares).toHaveBeenCalledTimes(2);
+
+    // Remount with features active: pollers run on interval and pause while hidden.
+    cleanup();
+    for (const fn of [api.getDevices, api.getShare, api.getCompanions, api.getHubJoin, api.nearbyShares]) {
+      fn.mockClear();
+    }
+    api.getDevices.mockResolvedValue(ON);
+    api.getShare.mockResolvedValue(SHARE_ON_VIEW);
+    api.getCompanions.mockResolvedValue(COMPANIONS_ON);
+    api.getHubJoin.mockResolvedValue(JOINED);
+
+    render(<Devices onOpenWebAccess={() => {}} />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(api.getCompanions).toHaveBeenCalledTimes(1);
+    expect(api.getDevices).toHaveBeenCalledTimes(1);
+    expect(api.getShare).toHaveBeenCalledTimes(1);
+    expect(api.getHubJoin).toHaveBeenCalledTimes(1);
+    expect(api.nearbyShares).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      vi.advanceTimersByTime(COMPANION_REFRESH_MS);
+    });
+    expect(api.getCompanions).toHaveBeenCalledTimes(2);
+
+    await act(async () => {
+      vi.advanceTimersByTime(REFRESH_MS - COMPANION_REFRESH_MS);
+    });
+    expect(api.getDevices).toHaveBeenCalledTimes(2);
+    expect(api.getShare).toHaveBeenCalledTimes(2);
+    expect(api.getHubJoin).toHaveBeenCalledTimes(2);
+    // Already joined: nearbyShares no longer polls.
+    expect(api.nearbyShares).toHaveBeenCalledTimes(1);
+
+    // Hidden document pauses pollers; returning visible flushes once.
+    act(() => {
+      Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "hidden" });
+      Object.defineProperty(document, "hidden", { configurable: true, get: () => true });
+      document.dispatchEvent(new Event("visibilitychange"));
+      vi.advanceTimersByTime(REFRESH_MS * 2);
+    });
+    expect(api.getDevices).toHaveBeenCalledTimes(2);
+    expect(api.getShare).toHaveBeenCalledTimes(2);
+    expect(api.getCompanions).toHaveBeenCalledTimes(4);
+
+    await act(async () => {
+      Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "visible" });
+      Object.defineProperty(document, "hidden", { configurable: true, get: () => false });
+      document.dispatchEvent(new Event("visibilitychange"));
+      await Promise.resolve();
+    });
+    expect(api.getDevices).toHaveBeenCalledTimes(3);
+    expect(api.getShare).toHaveBeenCalledTimes(3);
+    expect(api.getCompanions).toHaveBeenCalledTimes(5);
+    expect(api.getHubJoin).toHaveBeenCalledTimes(3);
   });
 });
