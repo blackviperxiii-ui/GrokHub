@@ -5,6 +5,10 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::voice_turn::{
+    PcmRingBuffer, SileroVadBackend, TurnDetector, TurnEvent, VadStats, PRE_ROLL_SAMPLES,
+};
+
 /// Refuse enable / feed until the person allows the mic for wake word.
 pub const MIC_OFF: &str =
     "Wake word mic is off. Allow the mic for wake word in Settings → Local AI, then try again.";
@@ -12,6 +16,8 @@ pub const MIC_OFF: &str =
 pub const LISTEN_OFF: &str = "Wake word listening is off.";
 /// Refuse feed while push-to-talk or open-mic owns the mic.
 pub const VOICE_BUSY: &str = "Wake word is paused while voice mode or push-to-talk owns the mic.";
+/// Pause always-on capture while running on battery.
+pub const BATTERY_PAUSED: &str = "Wake word listening is paused while running on battery.";
 /// Empty phrase list after normalize.
 pub const NO_PHRASES: &str = "Add at least one wake phrase.";
 
@@ -192,6 +198,241 @@ impl WakeListener {
                 }
             }
         }
+    }
+}
+
+/// Why continuous always-on wake capture is paused right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WakePauseReason {
+    MicConsentOff,
+    ListenOff,
+    NotArmed,
+    VoiceBusy,
+    OnBattery,
+}
+
+/// Result of pushing one 16 kHz mono audio block into [`WakeVadGate`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WakeGateStep {
+    /// Capture is paused; RAM ring buffer was wiped and KWS did not run.
+    Paused(WakePauseReason),
+    /// Non-speech / waiting or un-matched voiced audio (no wake action yet).
+    Listening { kws_ran: bool },
+    /// Downstream local KWS + wake matcher produced a turn transition.
+    Action {
+        action: WakeAction,
+        /// Number of 16 kHz pre-roll + utterance samples delivered to KWS.
+        audio_len: usize,
+    },
+}
+
+/// Strictly RAM-only continuous 16 kHz mono ring buffer + Silero VAD v5 gate
+/// for always-on wake listening.
+///
+/// Guarantees:
+/// - Keeps up to [`crate::voice_turn::PRE_ROLL_MS`] (500 ms = 8,000 samples)
+///   of 16 kHz mono audio in RAM only (zero disk writes, zero network I/O).
+/// - Skips downstream KWS whenever Silero VAD / [`TurnDetector`] reports
+///   silence or non-speech noise.
+/// - Immediately wipes the RAM ring buffer and pauses capture whenever
+///   `consent.mic == false`, `enabled == false`, `phase == Off`, `voice_busy`,
+///   or `on_battery == true`.
+#[derive(Debug, Clone)]
+pub struct WakeVadGate {
+    ring: PcmRingBuffer,
+    detector: TurnDetector,
+    on_battery: bool,
+    turn_matched: bool,
+    kws_invocations: u64,
+    samples_seen: u64,
+    voiced_events: u64,
+}
+
+impl Default for WakeVadGate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WakeVadGate {
+    pub fn new() -> Self {
+        Self {
+            ring: PcmRingBuffer::pre_roll(),
+            detector: TurnDetector::new(),
+            on_battery: false,
+            turn_matched: false,
+            kws_invocations: 0,
+            samples_seen: 0,
+            voiced_events: 0,
+        }
+    }
+
+    /// Construct with an explicit Silero VAD v5 inference backend.
+    pub fn with_silero_backend(backend: Box<dyn SileroVadBackend>) -> Self {
+        Self {
+            detector: TurnDetector::with_silero_backend(backend),
+            ..Self::new()
+        }
+    }
+
+    pub fn set_silero_backend(&mut self, backend: Option<Box<dyn SileroVadBackend>>) {
+        self.detector.set_silero_backend(backend);
+    }
+
+    pub fn on_battery(&self) -> bool {
+        self.on_battery
+    }
+
+    /// Update battery state. Entering battery mode wipes any buffered audio.
+    pub fn set_on_battery(&mut self, on_battery: bool) {
+        self.on_battery = on_battery;
+        if on_battery {
+            self.clear_audio();
+        }
+    }
+
+    /// Return the exact reason capture is paused, or `None` when active.
+    pub fn pause_reason(&self, listen: &WakeListener) -> Option<WakePauseReason> {
+        if !listen.config.consent.mic {
+            return Some(WakePauseReason::MicConsentOff);
+        }
+        if !listen.config.enabled {
+            return Some(WakePauseReason::ListenOff);
+        }
+        if listen.phase() == WakePhase::Off {
+            return Some(WakePauseReason::NotArmed);
+        }
+        if listen.voice_busy() {
+            return Some(WakePauseReason::VoiceBusy);
+        }
+        if self.on_battery {
+            return Some(WakePauseReason::OnBattery);
+        }
+        None
+    }
+
+    pub fn can_capture(&self, listen: &WakeListener) -> bool {
+        self.pause_reason(listen).is_none()
+    }
+
+    /// Wipe all buffered audio in RAM and reset VAD/turn state.
+    pub fn clear_audio(&mut self) {
+        self.ring.clear();
+        self.detector.clear();
+        self.turn_matched = false;
+    }
+
+    pub fn ring_len(&self) -> usize {
+        self.ring.len()
+    }
+
+    pub fn ring_capacity(&self) -> usize {
+        self.ring.capacity()
+    }
+
+    pub fn ring_snapshot(&self) -> Vec<i16> {
+        self.ring.snapshot()
+    }
+
+    pub fn kws_invocations(&self) -> u64 {
+        self.kws_invocations
+    }
+
+    pub fn samples_seen(&self) -> u64 {
+        self.samples_seen
+    }
+
+    pub fn voiced_events(&self) -> u64 {
+        self.voiced_events
+    }
+
+    pub fn vad_stats(&self) -> VadStats {
+        self.detector.vad_stats()
+    }
+
+    pub fn last_vad_prob(&self) -> f32 {
+        self.detector.last_vad_prob()
+    }
+
+    /// Push a block of 16 kHz mono PCM samples. Downstream `run_kws` is invoked
+    /// **only** on voiced onset / voiced utterance frames (with the 500 ms
+    /// pre-roll preserved at the front of the slice).
+    pub fn push_16k_mono<F>(
+        &mut self,
+        listen: &mut WakeListener,
+        samples: &[i16],
+        mut run_kws: F,
+    ) -> WakeGateStep
+    where
+        F: FnMut(&[i16]) -> Option<String>,
+    {
+        if let Some(reason) = self.pause_reason(listen) {
+            self.clear_audio();
+            return WakeGateStep::Paused(reason);
+        }
+        if samples.is_empty() {
+            return WakeGateStep::Listening { kws_ran: false };
+        }
+        self.samples_seen = self.samples_seen.saturating_add(samples.len() as u64);
+        self.ring.push(samples);
+
+        let events = self.detector.push(samples);
+        let mut kws_ran = false;
+        let mut speech_started = false;
+        let mut ended_turn: Option<Vec<i16>> = None;
+
+        for ev in events {
+            match ev {
+                TurnEvent::SpeechStarted => {
+                    speech_started = true;
+                    self.voiced_events = self.voiced_events.saturating_add(1);
+                    self.turn_matched = false;
+                }
+                TurnEvent::TurnEnded(turn) => {
+                    ended_turn = Some(turn);
+                }
+                TurnEvent::CheckIn | TurnEvent::AutoPause => {}
+            }
+        }
+
+        // Helper closure to run local KWS on voiced audio (pre-roll included).
+        let mut try_kws = |audio: &[i16]| -> Option<WakeAction> {
+            self.kws_invocations = self.kws_invocations.saturating_add(1);
+            kws_ran = true;
+            let text = run_kws(audio)?;
+            match listen.feed_local(&text) {
+                Ok(action) if action != WakeAction::None => Some(action),
+                _ => None,
+            }
+        };
+
+        if speech_started && !self.turn_matched {
+            let mut audio = self.detector.turn_audio_snapshot();
+            if audio.len() < PRE_ROLL_SAMPLES && !self.ring.is_empty() {
+                audio = self.ring.snapshot();
+            }
+            if let Some(action) = try_kws(&audio) {
+                self.turn_matched = true;
+                return WakeGateStep::Action {
+                    action,
+                    audio_len: audio.len(),
+                };
+            }
+        }
+
+        if let Some(turn) = ended_turn {
+            let was_matched = std::mem::take(&mut self.turn_matched);
+            if !was_matched {
+                if let Some(action) = try_kws(&turn) {
+                    return WakeGateStep::Action {
+                        action,
+                        audio_len: turn.len(),
+                    };
+                }
+            }
+        }
+
+        WakeGateStep::Listening { kws_ran }
     }
 }
 
@@ -461,5 +702,186 @@ mod tests {
         set_mic_consent(&mut cfg, false);
         assert!(!cfg.enabled);
         assert!(!cfg.consent.mic);
+    }
+
+    fn armed_listener() -> WakeListener {
+        let mut cfg = WakeConfig::default();
+        set_mic_consent(&mut cfg, true);
+        set_enabled(&mut cfg, true).unwrap();
+        set_routes(
+            &mut cfg,
+            &[WakeRoute {
+                phrase: "hey loadout".into(),
+                profile_id: "nyx".into(),
+            }],
+        );
+        let mut listen = WakeListener::new(cfg);
+        listen.arm().unwrap();
+        listen
+    }
+
+    fn synth_speech(ms: u32) -> Vec<i16> {
+        let n = (crate::voice_turn::RATE * ms / 1000) as usize;
+        (0..n)
+            .map(|i| {
+                let t = i as f32 / crate::voice_turn::RATE as f32;
+                let env = 0.1 + 0.9 * (2.0 * std::f32::consts::PI * 2.0 * t).sin().abs();
+                (7000.0 * env * (2.0 * std::f32::consts::PI * 220.0 * t).sin()) as i16
+            })
+            .collect()
+    }
+
+    fn synth_noise(ms: u32, amp: i16) -> Vec<i16> {
+        let n = (crate::voice_turn::RATE * ms / 1000) as usize;
+        let mut seed = 1337u32;
+        (0..n)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                let u = ((seed >> 16) & 0x7fff) as i32 - 16384;
+                ((u * i32::from(amp)) / 16384) as i16
+            })
+            .collect()
+    }
+
+    #[test]
+    fn wake_vad_gate_skips_kws_on_silence_and_noise() {
+        let mut listen = armed_listener();
+        let mut gate = WakeVadGate::new();
+
+        let silence = vec![0i16; 16_000 * 5];
+        for block in silence.chunks(1600) {
+            let step = gate.push_16k_mono(&mut listen, block, |_| {
+                panic!("KWS must not run on silence")
+            });
+            assert_eq!(step, WakeGateStep::Listening { kws_ran: false });
+        }
+
+        let noise = synth_noise(4_000, 30);
+        for block in noise.chunks(1600) {
+            let step = gate.push_16k_mono(&mut listen, block, |_| {
+                panic!("KWS must not run on room noise")
+            });
+            assert_eq!(step, WakeGateStep::Listening { kws_ran: false });
+        }
+        assert_eq!(gate.kws_invocations(), 0);
+        assert_eq!(gate.voiced_events(), 0);
+        assert_eq!(gate.ring_len(), PRE_ROLL_SAMPLES);
+    }
+
+    #[test]
+    fn wake_vad_gate_preserves_500ms_preroll_on_voiced_onset() {
+        let mut listen = armed_listener();
+        let mut gate = WakeVadGate::new();
+
+        // 700 ms of quiet tagged samples (below speech floor) before onset.
+        let mut preroll = Vec::with_capacity(16_000 * 700 / 1000);
+        for i in 0..(16_000 * 700 / 1000) {
+            preroll.push(((i % 17) as i16) - 8);
+        }
+        let expected_500ms = preroll[preroll.len() - PRE_ROLL_SAMPLES..].to_vec();
+        for block in preroll.chunks(1600) {
+            let step = gate.push_16k_mono(&mut listen, block, |_| None);
+            assert_eq!(step, WakeGateStep::Listening { kws_ran: false });
+        }
+
+        // Now speak for 600 ms: KWS runs only after voiced onset, and receives the 500 ms pre-roll.
+        let speech = synth_speech(600);
+        let mut captured: Option<Vec<i16>> = None;
+        let mut action = None;
+        for block in speech.chunks(1600) {
+            match gate.push_16k_mono(&mut listen, block, |audio| {
+                captured = Some(audio.to_vec());
+                Some("hey loadout".to_string())
+            }) {
+                WakeGateStep::Action {
+                    action: a,
+                    audio_len,
+                } => {
+                    assert!(audio_len >= PRE_ROLL_SAMPLES);
+                    action = Some(a);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let captured = captured.expect("KWS ran on voiced onset");
+        assert!(captured.len() >= PRE_ROLL_SAMPLES);
+        assert!(
+            captured
+                .windows(expected_500ms.len())
+                .any(|w| w == expected_500ms.as_slice()),
+            "500 ms pre-roll before voiced onset must reach KWS"
+        );
+        assert_eq!(
+            action,
+            Some(WakeAction::StartTurn {
+                phrase: "hey loadout".into(),
+                profile_id: "nyx".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn wake_vad_gate_honors_mic_consent_voice_busy_and_battery_pause() {
+        let mut listen = armed_listener();
+        let mut gate = WakeVadGate::new();
+        let speech = synth_speech(800);
+
+        // Warm ring buffer first.
+        gate.push_16k_mono(&mut listen, &synth_noise(600, 20), |_| None);
+        assert!(gate.ring_len() > 0);
+
+        // 1. Battery pause wipes RAM ring buffer and blocks KWS.
+        gate.set_on_battery(true);
+        assert_eq!(gate.ring_len(), 0);
+        assert_eq!(
+            gate.push_16k_mono(&mut listen, &speech, |_| panic!("paused on battery")),
+            WakeGateStep::Paused(WakePauseReason::OnBattery)
+        );
+        gate.set_on_battery(false);
+
+        // 2. voice_busy wipes RAM ring buffer and blocks KWS.
+        gate.push_16k_mono(&mut listen, &synth_noise(600, 20), |_| None);
+        assert!(gate.ring_len() > 0);
+        listen.set_voice_busy(true);
+        assert_eq!(
+            gate.push_16k_mono(&mut listen, &speech, |_| panic!("paused while voice busy")),
+            WakeGateStep::Paused(WakePauseReason::VoiceBusy)
+        );
+        assert_eq!(gate.ring_len(), 0);
+        listen.set_voice_busy(false);
+
+        // 3. consent.mic = false wipes RAM ring buffer and blocks KWS.
+        gate.push_16k_mono(&mut listen, &synth_noise(600, 20), |_| None);
+        set_mic_consent(&mut listen.config, false);
+        assert_eq!(
+            gate.push_16k_mono(&mut listen, &speech, |_| panic!(
+                "blocked without mic consent"
+            )),
+            WakeGateStep::Paused(WakePauseReason::MicConsentOff)
+        );
+        assert_eq!(gate.ring_len(), 0);
+    }
+
+    #[test]
+    fn wake_vad_gate_stays_cpu_light_on_30s_silence_and_noise() {
+        let mut listen = armed_listener();
+        let mut gate = WakeVadGate::new();
+        let mut audio = vec![0i16; 16_000 * 15];
+        audio.extend(synth_noise(15_000, 25));
+
+        let start = std::time::Instant::now();
+        for block in audio.chunks(320) {
+            let step = gate.push_16k_mono(&mut listen, block, |_| {
+                panic!("KWS must not run on silence/noise")
+            });
+            assert_eq!(step, WakeGateStep::Listening { kws_ran: false });
+        }
+        let elapsed = start.elapsed();
+        assert_eq!(gate.kws_invocations(), 0);
+        assert!(
+            elapsed < std::time::Duration::from_millis(900),
+            "30s silence/noise exceeded 3% CPU budget: {elapsed:?}"
+        );
     }
 }

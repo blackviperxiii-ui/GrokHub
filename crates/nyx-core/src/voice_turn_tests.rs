@@ -434,3 +434,177 @@ fn a_reply_opening_in_capitals_is_still_spoken() {
         vec!["OK, sure.", "NASA says yes."]
     );
 }
+
+#[derive(Debug, Clone)]
+struct FakeSileroBackend {
+    speech_rms: f32,
+    calls: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    saw_context_nonzero: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl FakeSileroBackend {
+    fn new(speech_rms: f32) -> Self {
+        Self {
+            speech_rms,
+            calls: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            saw_context_nonzero: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+}
+
+impl SileroVadBackend for FakeSileroBackend {
+    fn infer(
+        &mut self,
+        input_576: &[f32; SILERO_VAD_INPUT_SAMPLES],
+        state: &mut [f32; SILERO_VAD_STATE_LEN],
+    ) -> f32 {
+        self.calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if input_576[..SILERO_VAD_CONTEXT_SAMPLES]
+            .iter()
+            .any(|&x| x.abs() > 1e-6)
+        {
+            self.saw_context_nonzero
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        state[0] += 1.0;
+        let win = &input_576[SILERO_VAD_CONTEXT_SAMPLES..];
+        let rms = (win.iter().map(|&x| x * x).sum::<f32>() / win.len() as f32).sqrt();
+        // Low-ZCR periodic tone = speech; broadband noise (high ZCR) = non-speech.
+        let mut zc = 0usize;
+        for pair in win.windows(2) {
+            if (pair[0] >= 0.0) != (pair[1] >= 0.0) {
+                zc += 1;
+            }
+        }
+        let zcr = zc as f32 / win.len() as f32;
+        if rms >= self.speech_rms && zcr < 0.15 {
+            0.92
+        } else {
+            0.05
+        }
+    }
+
+    fn name(&self) -> &'static str {
+        "fake-silero-v5"
+    }
+
+    fn clone_box(&self) -> Box<dyn SileroVadBackend> {
+        Box::new(self.clone())
+    }
+}
+
+#[test]
+fn silero_vad_v5_gate_skips_silence_rejects_loud_noise_and_keeps_500ms_preroll() {
+    let backend = FakeSileroBackend::new(0.003);
+    let calls = backend.calls.clone();
+    let saw_ctx = backend.saw_context_nonzero.clone();
+    let mut det = TurnDetector::with_silero_backend(Box::new(backend));
+    assert!(det.has_silero_backend());
+
+    // 1. Digital silence skips neural inference via fast energy pre-gate.
+    let silence = vec![0i16; samples(1000)];
+    let mut ev = Vec::new();
+    for b in silence.chunks(samples(100)) {
+        ev.extend(det.push(b));
+    }
+    assert!(ev.is_empty());
+    assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert!(det.vad_stats().windows_fast_skipped >= 30);
+
+    // 2. Loud broadband noise (~-18 dBFS) runs VAD but Silero rejects it (< 0.35).
+    let loud_noise = Tape::new().noise_at(1500, 6000.0).out;
+    let mut ev = Vec::new();
+    for b in loud_noise.chunks(samples(100)) {
+        ev.extend(det.push(b));
+    }
+    assert!(ev.is_empty(), "loud noise must not start a turn: {ev:?}");
+    assert!(calls.load(std::sync::atomic::Ordering::Relaxed) > 0);
+    assert!(saw_ctx.load(std::sync::atomic::Ordering::Relaxed));
+
+    // 3. Tagged pre-roll quiet (640 ms) + real speech (1200 ms) + silence (1600 ms):
+    //    TurnEnded preserves the 500 ms (8,000 samples) pre-roll before onset.
+    det.clear();
+    let mut seq = Vec::new();
+    for i in 0..samples(640) {
+        // Quiet tagged pattern (~-62 dBFS, rms ~0.0008 < 0.003) before onset.
+        seq.push(if i % 2 == 0 { 25 } else { -25 });
+    }
+    let speech_start = seq.len();
+    seq.extend(Tape::new().talk(1200).out);
+    // 1200 ms speech < SHORT_TURN_MS (1500 ms) -> PATIENT_END_SILENCE_MS (1400 ms).
+    seq.extend(vec![0i16; samples(1600)]);
+
+    let mut ev = Vec::new();
+    for b in seq.chunks(samples(100)) {
+        ev.extend(det.push(b));
+    }
+    let ended = turns(&ev);
+    assert_eq!(ended.len(), 1, "expected one speech turn, got {ev:?}");
+    let expected_preroll = &seq[speech_start - samples(PRE_ROLL_MS) + 512..speech_start];
+    assert!(
+        ended[0].len() >= samples(PRE_ROLL_MS + 1100)
+            && ended[0]
+                .windows(expected_preroll.len())
+                .any(|w| w == expected_preroll),
+        "500 ms pre-roll before onset must be preserved"
+    );
+}
+
+#[test]
+fn pcm_ring_buffer_keeps_500ms_in_ram_and_wipes_on_clear() {
+    let mut ring = PcmRingBuffer::pre_roll();
+    assert_eq!(ring.capacity(), samples(PRE_ROLL_MS));
+    assert!(ring.is_empty());
+
+    let total: Vec<i16> = (0..samples(1500) as i16).collect();
+    for chunk in total.chunks(320) {
+        ring.push(chunk);
+    }
+    assert_eq!(ring.len(), samples(PRE_ROLL_MS));
+    assert_eq!(ring.snapshot(), total[total.len() - samples(PRE_ROLL_MS)..]);
+
+    ring.clear();
+    assert_eq!(ring.len(), 0);
+    assert!(ring.snapshot().is_empty());
+}
+
+#[test]
+fn platform_mic_recorders_stream_16k_mono_to_stdout_without_disk_writes() {
+    for os in ["linux", "macos", "windows"] {
+        let bins = platform_mic_recorders(os);
+        assert!(!bins.is_empty(), "{os} must list at least one capture tool");
+        for &bin in bins {
+            let argv = platform_mic_argv(os, bin).expect("argv for platform recorder");
+            let joined = argv.join(" ");
+            assert!(joined.contains("16000"), "{os}/{bin}: {joined}");
+            assert!(!joined.contains(".wav"), "{os}/{bin} must stay RAM/stdout");
+        }
+    }
+}
+
+#[test]
+fn vad_and_ring_buffer_stay_under_3_percent_cpu_budget_on_silence_and_noise() {
+    let mut ring = PcmRingBuffer::pre_roll();
+    let mut det = TurnDetector::with_silero_backend(Box::new(FakeSileroBackend::new(0.05)));
+    // 30 seconds of 16 kHz mono audio (15 s digital silence + 15 s low-level noise).
+    let mut audio = vec![0i16; samples(15_000)];
+    audio.extend(Tape::new().room(15_000).out);
+
+    let start = std::time::Instant::now();
+    for block in audio.chunks(samples(20)) {
+        ring.push(block);
+        let ev = det.push(block);
+        assert!(
+            !ev.iter()
+                .any(|e| matches!(e, TurnEvent::SpeechStarted | TurnEvent::TurnEnded(_))),
+            "unexpected speech event on silence/noise: {ev:?}"
+        );
+    }
+    let elapsed = start.elapsed();
+    // 3% of 30 seconds = 900 ms budget (actual is typically < 30 ms).
+    assert!(
+        elapsed < std::time::Duration::from_millis(900),
+        "30s silence/noise processing took {elapsed:?}, exceeding 3% CPU budget"
+    );
+}

@@ -6,7 +6,7 @@
 //! speaks the pieces in order. Threads, devices and speech services stay in
 //! the shell.
 
-use crate::voice_turn::{SpeechChunker, TurnDetector, TurnEvent};
+use crate::voice_turn::{SpeechChunker, TurnDetector, TurnEvent, VadStats};
 
 /// Reply text past this many bytes is never spoken.
 pub const SPOKEN_CAP: usize = crate::attach::TEXT_FILE_CAP;
@@ -50,6 +50,31 @@ pub struct OpenMic {
 impl OpenMic {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Build an open-mic gate around an explicit [`TurnDetector`] (for example,
+    /// one configured with a Silero VAD v5 backend).
+    pub fn with_detector(det: TurnDetector) -> Self {
+        Self {
+            det,
+            ..Self::default()
+        }
+    }
+
+    pub fn detector(&self) -> &TurnDetector {
+        &self.det
+    }
+
+    pub fn detector_mut(&mut self) -> &mut TurnDetector {
+        &mut self.det
+    }
+
+    pub fn last_vad_prob(&self) -> f32 {
+        self.det.last_vad_prob()
+    }
+
+    pub fn vad_stats(&self) -> VadStats {
+        self.det.vad_stats()
     }
 
     /// Start listening for the next turn.
