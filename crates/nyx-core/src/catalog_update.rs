@@ -107,14 +107,18 @@ pub fn saved_with(config_dir: &Path, pubkey: &str, bundled: u32) -> Option<Strin
 /// a catalog without its channel, or from another channel than the channel
 /// receipt's, isn't used. With no receipt, the app's start-up [`tidy`]
 /// compares it with the channel the app was built for.
-fn from_this_channel(config_dir: &Path) -> bool {
-    let Some(saved) = saved_channel(config_dir) else {
+pub(crate) fn channel_matches_receipt(config_dir: &Path, saved_channel: Option<&str>) -> bool {
+    let Some(saved) = saved_channel else {
         return false;
     };
     std::fs::read_to_string(config_dir.join(crate::CHANNEL_RECEIPT))
         .ok()
         .filter(|t| !t.trim().is_empty())
         .is_none_or(|t| crate::Channel::from_receipt(&t).as_str() == saved)
+}
+
+fn from_this_channel(config_dir: &Path) -> bool {
+    channel_matches_receipt(config_dir, saved_channel(config_dir).as_deref())
 }
 
 /// [`saved_with`] for the release key and the built-in catalog. Never
@@ -125,11 +129,11 @@ pub fn saved(config_dir: &Path) -> Option<String> {
     saved_with(config_dir, pubkey, crate::local_setup::bundled_version())
 }
 
-/// The three release assets a catalog update needs, when the release has
+/// The three release assets a signed catalog file needs, when the release has
 /// them at this repo's own download addresses.
-pub fn assets(rel: &Release) -> Option<[&ReleaseAsset; 3]> {
+pub fn assets_for<'a>(rel: &'a Release, file: &str) -> Option<[&'a ReleaseAsset; 3]> {
     let found = [
-        rel.asset(FILE)?,
+        rel.asset(file)?,
         rel.asset(rv::SUMS_NAME)?,
         rel.asset(rv::SIG_NAME)?,
     ];
@@ -137,6 +141,12 @@ pub fn assets(rel: &Release) -> Option<[&ReleaseAsset; 3]> {
         .iter()
         .all(|a| rv::download_url_ok(&a.url, &a.name))
         .then_some(found)
+}
+
+/// The three release assets a catalog update needs, when the release has
+/// them at this repo's own download addresses.
+pub fn assets(rel: &Release) -> Option<[&ReleaseAsset; 3]> {
+    assets_for(rel, FILE)
 }
 
 /// Save a downloaded catalog when it verifies and is newer than what this
@@ -190,9 +200,9 @@ fn previous_models(config_dir: &Path) -> Vec<LocalModel> {
         .unwrap_or_else(crate::local_setup::bundled_models)
 }
 
-/// Write every file beside its final name, then rename them all, so a full
-/// disk stops the save before any saved file is replaced.
-fn save_all(dir: &Path, files: [(&str, &str); 4]) -> Result<(), String> {
+/// Write every file beside its final name as `.part`, then rename them all, so
+/// a full disk or I/O error stops the save before any saved file is replaced.
+pub(crate) fn save_all_staged(dir: &Path, files: [(&str, &str); 4]) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("catalog folder: {e}"))?;
     for (name, body) in files {
         std::fs::write(dir.join(format!("{name}.part")), body)
@@ -203,6 +213,10 @@ fn save_all(dir: &Path, files: [(&str, &str); 4]) -> Result<(), String> {
             .map_err(|e| format!("{name}: {e}"))?;
     }
     Ok(())
+}
+
+fn save_all(dir: &Path, files: [(&str, &str); 4]) -> Result<(), String> {
+    save_all_staged(dir, files)
 }
 
 /// A capped GET, `(url, byte cap) -> body`, that refuses a body over the cap.
@@ -253,13 +267,17 @@ pub fn current_version(config_dir: &Path) -> u32 {
         .map_or(bundled, |v| v.max(bundled))
 }
 
-/// Whether a day has passed since the last look. A missing stamp is due, and
-/// so is one later than now (the clock was set back).
-pub fn due(config_dir: &Path, now_ms: u64) -> bool {
-    std::fs::read_to_string(dir(config_dir).join(STAMP))
+pub(crate) fn is_due(dir: &Path, now_ms: u64) -> bool {
+    std::fs::read_to_string(dir.join(STAMP))
         .ok()
         .and_then(|s| s.trim().parse::<u64>().ok())
         .is_none_or(|last| last > now_ms || now_ms - last >= CHECK_EVERY_MS)
+}
+
+/// Whether a day has passed since the last look. A missing stamp is due, and
+/// so is one later than now (the clock was set back).
+pub fn due(config_dir: &Path, now_ms: u64) -> bool {
+    is_due(&dir(config_dir), now_ms)
 }
 
 /// Drop the saved catalog and its stamp, so the built-in one is used from
@@ -269,10 +287,14 @@ pub fn forget(config_dir: &Path) {
     let _ = std::fs::remove_dir_all(dir(config_dir));
 }
 
+pub(crate) fn saved_channel_in(dir: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(dir.join(CHANNEL_FILE)).ok()?;
+    Some(text.trim().to_string())
+}
+
 /// The update channel the saved catalog came from.
 pub fn saved_channel(config_dir: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(dir(config_dir).join(CHANNEL_FILE)).ok()?;
-    Some(text.trim().to_string())
+    saved_channel_in(&dir(config_dir))
 }
 
 /// Before the catalog is read: [`forget`] a saved one that came from
@@ -303,12 +325,15 @@ pub fn tidy_with(config_dir: &Path, channel: &str, pubkey: &str, bundled: u32) -
     stale
 }
 
-/// Note a look, found or not, so a failure also waits a day.
-pub fn stamp(config_dir: &Path, now_ms: u64) {
-    let dir = dir(config_dir);
-    if std::fs::create_dir_all(&dir).is_ok() {
+pub(crate) fn write_stamp(dir: &Path, now_ms: u64) {
+    if std::fs::create_dir_all(dir).is_ok() {
         let _ = std::fs::write(dir.join(STAMP), now_ms.to_string());
     }
+}
+
+/// Note a look, found or not, so a failure also waits a day.
+pub fn stamp(config_dir: &Path, now_ms: u64) {
+    write_stamp(&dir(config_dir), now_ms);
 }
 
 #[cfg(test)]

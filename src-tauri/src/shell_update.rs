@@ -102,9 +102,10 @@ pub fn channel(config_dir: &Path) -> Channel {
 /// Write the shared channel receipt. A switch drops the old Beta auto-off
 /// baseline.
 pub fn set_channel(config_dir: &Path, channel: Channel) -> Result<(), String> {
-    // A model catalog saved from the old channel's releases mustn't outlive it.
+    // A catalog saved from the old channel's releases mustn't outlive it.
     if self::channel(config_dir) != channel {
         nyx_core::catalog_update::forget(config_dir);
+        nyx_core::store_catalog::forget(config_dir);
     }
     std::fs::create_dir_all(config_dir).map_err(|e| format!("channel receipt: {e}"))?;
     std::fs::write(config_dir.join(CHANNEL_RECEIPT), channel.receipt())

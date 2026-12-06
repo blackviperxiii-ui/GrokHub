@@ -251,6 +251,7 @@ pub mod static_embed;
 pub mod steam;
 pub mod steam_achievements;
 pub mod steam_wishlist;
+pub mod store_catalog;
 pub mod stream;
 pub mod stt_stream;
 pub mod systems_brief;
@@ -717,7 +718,7 @@ pub use shortcuts::{
 pub use situation::{echoes_source, learn_from_turns, LearnedMove, MoveKind};
 pub use knowledge_pack::{
     install_knowledge_pack_bytes, install_knowledge_pack_from_file,
-    install_knowledge_pack_with_cap, knowledge_dir, knowledge_pack_dir,
+    install_knowledge_pack_with_cap, knowledge_dir, knowledge_pack_dir, rollback_knowledge_pack,
     validate_staged_knowledge_pack, KnowledgePackInstallOutcome, KnowledgePackManifest,
     KnowledgePackValidation, KNOWLEDGE_DIR, KNOWLEDGE_PACK_MAX_BYTES, KNOWLEDGE_QUARANTINE_DIR,
     KNOWLEDGE_SAMPLE_ROWS,
@@ -754,8 +755,9 @@ pub use skill_install_link::{
 };
 pub use skill_pack::{
     install_library_skill, install_library_skill_text, library_pack_by_id, library_packs,
-    library_skill_by_id, library_skills, render_library_skill_md, LibrarySkill, PackInfo,
-    EVERYDAY_LIFE_PACK, EVERYDAY_LIFE_SKILLS,
+    library_skill_by_id, library_skills, render_library_skill_md,
+    stage_and_update_library_skill_text, LibrarySkill, PackInfo, EVERYDAY_LIFE_PACK,
+    EVERYDAY_LIFE_SKILLS, LIBRARY_PACK_LICENSE,
 };
 pub use skills_hub::{
     fetch_skill_md, install_hub_skill, parse_clawhub_search, parse_github_tree_skills,
@@ -776,6 +778,19 @@ pub use state::{
     clear_pending_after_complete, is_phone_name, load_hub_state, merge_put_snapshot,
     save_hub_state, state_for_disk, swap_hub_snapshot, CompleteError, HubState, PairError,
     DEFAULT_PORT, HUB_KIND,
+};
+pub use store_catalog::{
+    adopt as adopt_store_catalog, assets as store_catalog_assets, bundled_store_catalog,
+    bundled_version as store_catalog_bundled_version, catalog_sha256_hex as store_catalog_sha256_hex,
+    check as check_store_catalog, current as current_store_catalog,
+    current_version as current_store_catalog_version, dir as store_catalog_dir,
+    due as store_catalog_due, forget as forget_store_catalog, parse_and_validate_store_catalog,
+    refresh as refresh_store_catalog, saved as saved_store_catalog,
+    saved_channel as saved_store_catalog_channel, saved_with as saved_store_catalog_with,
+    stamp as stamp_store_catalog, tidy as tidy_store_catalog,
+    tidy_with as tidy_store_catalog_with, verify_entry_payload, StoreCatalog, StoreCatalogEntry,
+    StoreEntryKind, STORE_CATALOG_DIR, STORE_CATALOG_FILE, STORE_CATALOG_MAX_BYTES,
+    STORE_CHECK_EVERY_MS,
 };
 pub use stream::{
     chat_include_usage, chat_stream_flag, fold_sse_acc, fold_stream_fields, fold_stream_token,

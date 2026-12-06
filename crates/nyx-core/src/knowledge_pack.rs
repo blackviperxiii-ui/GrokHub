@@ -96,10 +96,7 @@ pub fn knowledge_pack_dir(config_dir: &Path, pack_id: &str) -> Result<PathBuf, S
 
 fn valid_pack_key(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.contains(['/', '\\', ':', '\0'])
-        || trimmed.contains("..")
-    {
+    if trimmed.is_empty() || trimmed.contains(['/', '\\', ':', '\0']) || trimmed.contains("..") {
         return Err("Quarantined: knowledge pack id contains invalid path characters".into());
     }
     let key = skill_dir_name(trimmed);
@@ -357,9 +354,7 @@ fn validate_sqlite_readonly_and_scan(
 
     let content_tables: Vec<String> = raw_tables
         .into_iter()
-        .filter(|name| {
-            !name.starts_with("sqlite_") && !is_fts5_shadow_table(name, &fts_tables)
-        })
+        .filter(|name| !name.starts_with("sqlite_") && !is_fts5_shadow_table(name, &fts_tables))
         .collect();
 
     // Sample text rows from content tables + FTS5 tables and run the skill
@@ -405,7 +400,9 @@ fn validate_sqlite_readonly_and_scan(
             scanned_rows += 1;
             let scan = scan_skill_md(&row_text);
             if let Some(reason) = scan.summary() {
-                return Err(format!("Quarantined: table `{table}` content rejected ({reason})"));
+                return Err(format!(
+                    "Quarantined: table `{table}` content rejected ({reason})"
+                ));
             }
             let verdict = classify_prompt_injection_cpu(config_dir, &row_text, classifier_hook)?;
             if verdict.suspicious {
@@ -531,8 +528,29 @@ pub fn install_knowledge_pack_with_cap(
     let active_dir = knowledge_dir(config_dir).join(&key);
     fs::create_dir_all(&active_dir).map_err(|e| format!("create active knowledge dir: {e}"))?;
 
-    let part_path = active_dir.join("pack.sqlite.part");
     let final_path = active_dir.join("pack.sqlite");
+    let manifest_path = active_dir.join("manifest.json");
+    let prev_pack_part = active_dir.join("pack.sqlite.prev.part");
+    let prev_pack = active_dir.join("pack.sqlite.prev");
+    let prev_manifest = active_dir.join("manifest.json.prev");
+
+    // Preserve previous version atomically before swapping in the new pack so
+    // any update supports 1-click rollback to exact prior bytes.
+    if final_path.is_file() {
+        fs::copy(&final_path, &prev_pack_part)
+            .map_err(|e| format!("backup previous knowledge pack: {e}"))?;
+        if let Err(e) = fs::rename(&prev_pack_part, &prev_pack) {
+            let _ = fs::remove_file(&prev_pack_part);
+            return Err(format!("commit previous knowledge pack backup: {e}"));
+        }
+        if manifest_path.is_file() {
+            let old_manifest = fs::read(&manifest_path)
+                .map_err(|e| format!("read previous pack manifest: {e}"))?;
+            work_file::write_private_atomic(&prev_manifest, &old_manifest)?;
+        }
+    }
+
+    let part_path = active_dir.join("pack.sqlite.part");
     if let Err(e) = fs::copy(&staged_sqlite, &part_path) {
         let _ = fs::remove_file(&part_path);
         return Err(format!("promote knowledge pack: {e}"));
@@ -542,9 +560,62 @@ pub fn install_knowledge_pack_with_cap(
         return Err(format!("activate knowledge pack: {e}"));
     }
 
-    let manifest_json = serde_json::to_vec_pretty(manifest)
-        .map_err(|e| format!("serialize pack manifest: {e}"))?;
-    work_file::write_private_atomic(&active_dir.join("manifest.json"), &manifest_json)?;
+    let manifest_json =
+        serde_json::to_vec_pretty(manifest).map_err(|e| format!("serialize pack manifest: {e}"))?;
+    work_file::write_private_atomic(&manifest_path, &manifest_json)?;
+
+    Ok(KnowledgePackInstallOutcome {
+        id: key,
+        path: final_path,
+        sha256: validated.sha256,
+        size_bytes: validated.size_bytes,
+        license: validated.license,
+        fts_tables: validated.fts_tables,
+        content_tables: validated.content_tables,
+        scanned_rows: validated.scanned_rows,
+    })
+}
+
+/// Restores the exact previous knowledge pack version preserved during the last
+/// update via atomic `.part` swap, re-validating SHA-256, SPDX license, and
+/// read-only SQLite + FTS5 schema before activation.
+pub fn rollback_knowledge_pack(
+    config_dir: &Path,
+    pack_id: &str,
+) -> Result<KnowledgePackInstallOutcome, String> {
+    let key = valid_pack_key(pack_id)?;
+    let active_dir = knowledge_dir(config_dir).join(&key);
+    let prev_pack = active_dir.join("pack.sqlite.prev");
+    let prev_manifest = active_dir.join("manifest.json.prev");
+    if !prev_pack.is_file() || !prev_manifest.is_file() {
+        return Err(format!("No prior backup found to roll back `{key}`"));
+    }
+
+    let manifest_bytes =
+        fs::read(&prev_manifest).map_err(|e| format!("read previous pack manifest: {e}"))?;
+    let manifest: KnowledgePackManifest = serde_json::from_slice(&manifest_bytes)
+        .map_err(|e| format!("parse previous pack manifest: {e}"))?;
+    let validated = validate_staged_knowledge_pack(
+        &prev_pack,
+        &manifest,
+        KNOWLEDGE_PACK_MAX_BYTES,
+        Some(config_dir),
+        None,
+    )?;
+
+    let part_path = active_dir.join("pack.sqlite.part");
+    let final_path = active_dir.join("pack.sqlite");
+    if let Err(e) = fs::copy(&prev_pack, &part_path) {
+        let _ = fs::remove_file(&part_path);
+        return Err(format!("stage knowledge pack rollback: {e}"));
+    }
+    if let Err(e) = fs::rename(&part_path, &final_path) {
+        let _ = fs::remove_file(&part_path);
+        return Err(format!("activate knowledge pack rollback: {e}"));
+    }
+    work_file::write_private_atomic(&active_dir.join("manifest.json"), &manifest_bytes)?;
+    let _ = fs::remove_file(&prev_pack);
+    let _ = fs::remove_file(&prev_manifest);
 
     Ok(KnowledgePackInstallOutcome {
         id: key,
@@ -626,7 +697,8 @@ mod tests {
              INSERT INTO docs_fts (rowid, title, body) VALUES (1, 'Rust Ownership', 'Borrowing rules keep memory safe.');",
         );
         let manifest = manifest_for("rust-core", &src, "MIT");
-        let out = install_knowledge_pack_from_file(&cfg, &src, &manifest, None).expect("clean pack");
+        let out =
+            install_knowledge_pack_from_file(&cfg, &src, &manifest, None).expect("clean pack");
         assert_eq!(out.id, "rust-core");
         assert!(out.path.is_file());
         assert!(cfg.join("knowledge/rust-core/pack.sqlite").is_file());
@@ -715,8 +787,7 @@ mod tests {
 
         // Size cap exceeded.
         let good = manifest_for("too-big", &src, "CC-BY-4.0");
-        let err_cap =
-            install_knowledge_pack_with_cap(&cfg, &src, &good, 64, None).unwrap_err();
+        let err_cap = install_knowledge_pack_with_cap(&cfg, &src, &good, 64, None).unwrap_err();
         assert!(err_cap.contains("size cap"), "{err_cap}");
         assert!(!cfg.join("knowledge/too-big").exists());
 
@@ -761,6 +832,54 @@ mod tests {
         assert!(err_cls.contains("prompt-injection classifier"), "{err_cls}");
         assert!(!cfg.join("knowledge/cls-pack").exists());
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn knowledge_pack_update_preserves_previous_bytes_and_rolls_back_atomically() {
+        let root = temp_dir("rollback");
+        let cfg = root.join("cfg");
+        fs::create_dir_all(&cfg).unwrap();
+
+        let v1_db = root.join("v1.sqlite");
+        build_sqlite_fixture(
+            &v1_db,
+            "CREATE TABLE docs (id INTEGER PRIMARY KEY, body TEXT);
+             CREATE VIRTUAL TABLE docs_fts USING fts5(body);
+             INSERT INTO docs (id, body) VALUES (1, 'Version one reference text');
+             INSERT INTO docs_fts (body) VALUES ('Version one reference text');",
+        );
+        let v1_bytes = fs::read(&v1_db).unwrap();
+        let mut m1 = manifest_for("rust-core", &v1_db, "MIT");
+        m1.version = "1.0.0".into();
+
+        let v2_db = root.join("v2.sqlite");
+        build_sqlite_fixture(
+            &v2_db,
+            "CREATE TABLE docs (id INTEGER PRIMARY KEY, body TEXT);
+             CREATE VIRTUAL TABLE docs_fts USING fts5(body);
+             INSERT INTO docs (id, body) VALUES (1, 'Version two updated text');
+             INSERT INTO docs_fts (body) VALUES ('Version two updated text');",
+        );
+        let v2_bytes = fs::read(&v2_db).unwrap();
+        let mut m2 = manifest_for("rust-core", &v2_db, "MIT");
+        m2.version = "2.0.0".into();
+
+        install_knowledge_pack_from_file(&cfg, &v1_db, &m1, None).expect("install v1");
+        install_knowledge_pack_from_file(&cfg, &v2_db, &m2, None).expect("update v2");
+        let active = cfg.join("knowledge/rust-core/pack.sqlite");
+        assert_eq!(fs::read(&active).unwrap(), v2_bytes);
+
+        let rolled = rollback_knowledge_pack(&cfg, "rust-core").expect("rollback to v1");
+        assert_eq!(rolled.sha256, m1.sha256);
+        assert_eq!(fs::read(&active).unwrap(), v1_bytes);
+        let restored_manifest: KnowledgePackManifest = serde_json::from_slice(
+            &fs::read(cfg.join("knowledge/rust-core/manifest.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(restored_manifest.version, "1.0.0");
+
+        assert!(rollback_knowledge_pack(&cfg, "rust-core").is_err());
         let _ = fs::remove_dir_all(&root);
     }
 }

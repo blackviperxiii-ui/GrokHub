@@ -167,3 +167,153 @@ fn running_guard_resets_running_even_when_tick_panics() {
     assert!(ran_after, "tick must run again after a panicked tick");
     assert!(!RUNNING.load(Ordering::SeqCst));
 }
+
+const TEST_STORE_PUB: &str = include_str!("../../crates/nyx-core/data/test_store_catalog/test.pub");
+const TEST_STORE_JSON: &str =
+    include_str!("../../crates/nyx-core/data/test_store_catalog/store_catalog.json");
+const TEST_STORE_SUMS: &str =
+    include_str!("../../crates/nyx-core/data/test_store_catalog/SHA256SUMS");
+const TEST_STORE_SIG: &str =
+    include_str!("../../crates/nyx-core/data/test_store_catalog/SHA256SUMS.minisig");
+
+fn store_release() -> Release {
+    use nyx_core::release_verify::ReleaseAsset;
+    let base = "https://github.com/blackviperxiii-ui/GrokHub/releases/download/v9.9.9-beta.1";
+    Release {
+        tag: "v9.9.9-beta.1".into(),
+        prerelease: true,
+        draft: false,
+        created: String::new(),
+        assets: vec![
+            ReleaseAsset {
+                name: sc::STORE_CATALOG_FILE.into(),
+                url: format!("{base}/{}", sc::STORE_CATALOG_FILE),
+            },
+            ReleaseAsset {
+                name: "SHA256SUMS".into(),
+                url: format!("{base}/SHA256SUMS"),
+            },
+            ReleaseAsset {
+                name: "SHA256SUMS.minisig".into(),
+                url: format!("{base}/SHA256SUMS.minisig"),
+            },
+        ],
+    }
+}
+
+#[test]
+fn store_catalog_refresh_waits_for_ac_and_idle_then_adopts_signed_once_per_day() {
+    let dir = temp_dir("store-daily");
+    crate::shell_update::set_channel(&dir, Channel::Beta).expect("channel");
+    let never = |_: &Path, _: Channel| -> Result<Release, String> {
+        panic!("store lookup must wait for AC + idle")
+    };
+    let now = 2_000_000;
+
+    // On battery: skipped without stamping due.
+    assert_eq!(
+        run_store_with(
+            &dir,
+            now,
+            false,
+            Some(STORE_IDLE_MIN_SECS),
+            TEST_STORE_PUB,
+            &never,
+            &mut no_download,
+        ),
+        Ok(None)
+    );
+    assert!(sc::due(&dir, now));
+
+    // Active desktop (< STORE_IDLE_MIN_SECS): skipped without stamping due.
+    assert_eq!(
+        run_store_with(
+            &dir,
+            now,
+            true,
+            Some(STORE_IDLE_MIN_SECS - 1),
+            TEST_STORE_PUB,
+            &never,
+            &mut no_download,
+        ),
+        Ok(None)
+    );
+    assert!(sc::due(&dir, now));
+
+    // Idle on AC: downloads, verifies minisign + SHA-256 + SPDX, and saves v99.
+    let find = |_: &Path, _: Channel| Ok(store_release());
+    let base = "https://github.com/blackviperxiii-ui/GrokHub/releases/download/v9.9.9-beta.1";
+    let mut get = |url: &str, _cap: u64| -> Result<Vec<u8>, String> {
+        if url == format!("{base}/{}", sc::STORE_CATALOG_FILE) {
+            Ok(TEST_STORE_JSON.as_bytes().to_vec())
+        } else if url == format!("{base}/SHA256SUMS") {
+            Ok(TEST_STORE_SUMS.as_bytes().to_vec())
+        } else if url == format!("{base}/SHA256SUMS.minisig") {
+            Ok(TEST_STORE_SIG.as_bytes().to_vec())
+        } else {
+            Err(format!("unexpected url {url}"))
+        }
+    };
+    assert_eq!(
+        run_store_with(
+            &dir,
+            now,
+            true,
+            Some(STORE_IDLE_MIN_SECS),
+            TEST_STORE_PUB,
+            &find,
+            &mut get,
+        ),
+        Ok(Some(99))
+    );
+    assert_eq!(
+        sc::saved_with(&dir, TEST_STORE_PUB, 1).map(|c| c.version),
+        Some(99)
+    );
+
+    // Same 24h window: skipped without another lookup.
+    assert_eq!(
+        run_store_with(
+            &dir,
+            now + sc::STORE_CHECK_EVERY_MS - 1,
+            true,
+            Some(STORE_IDLE_MIN_SECS),
+            TEST_STORE_PUB,
+            &never,
+            &mut no_download,
+        ),
+        Ok(None)
+    );
+
+    // Next day with tampered payload fails closed and keeps v99 intact.
+    let mut tampered = |url: &str, _cap: u64| -> Result<Vec<u8>, String> {
+        if url == format!("{base}/{}", sc::STORE_CATALOG_FILE) {
+            Ok(b"{\"version\":100}".to_vec())
+        } else if url == format!("{base}/SHA256SUMS") {
+            Ok(TEST_STORE_SUMS.as_bytes().to_vec())
+        } else if url == format!("{base}/SHA256SUMS.minisig") {
+            Ok(TEST_STORE_SIG.as_bytes().to_vec())
+        } else {
+            Err(format!("unexpected url {url}"))
+        }
+    };
+    assert!(run_store_with(
+        &dir,
+        now + sc::STORE_CHECK_EVERY_MS,
+        true,
+        None,
+        TEST_STORE_PUB,
+        &find,
+        &mut tampered,
+    )
+    .is_err());
+    assert_eq!(
+        sc::saved_with(&dir, TEST_STORE_PUB, 1).map(|c| c.version),
+        Some(99)
+    );
+
+    // Switching channels drops the saved store catalog too.
+    crate::shell_update::set_channel(&dir, Channel::Stable).expect("stable");
+    assert!(!sc::dir(&dir).join(sc::STORE_CATALOG_FILE).exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
