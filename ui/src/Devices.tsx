@@ -827,11 +827,6 @@ export function Devices({
           </ul>
         )}
         <div className="card-buttons">
-          {devices && !devices.on && onOpenWebAccess && (
-            <button type="button" className="quiet" onClick={onOpenWebAccess}>
-              Turn on Web access
-            </button>
-          )}
           <button
             type="button"
             className="danger"
