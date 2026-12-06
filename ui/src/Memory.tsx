@@ -21,6 +21,7 @@ import {
   searchMemory,
   setMemoryWrites,
   tidyMemoryLedger,
+  undoForgetMemoryRow,
   undoProfileCleanup,
   undoRawChatNoise,
   wipePersonal,
@@ -35,7 +36,9 @@ import { PRODUCT_NAME } from "./brand";
 import "./features/memory/Memory.css";
 import { setDirtySource } from "./features/code/editorDirty";
 import { useRovingTabs } from "./features/roving-tabs/useRovingTabs";
+import { ToastStack } from "./features/toasts/ToastStack";
 import { MemoryMap } from "./MemoryMap";
+import { NO_NOTICES, pushNotice, spendAction, type Notice } from "./notices";
 import { OPEN_EVENT } from "./onboardApi";
 import { Toggle } from "./Toggle";
 import { PageShell } from "./LayoutPrimitives";
@@ -250,7 +253,13 @@ function applySavedScope(
   return out;
 }
 
-export function Memory() {
+export function Memory({
+  onForget,
+  restored,
+}: {
+  onForget?: (id: string, text: string) => void;
+  restored?: { notes: MemoryNotes; n: number } | null;
+} = {}) {
   const [notes, setNotes] = useState<MemoryNotes | null>(null);
   const [files, setFiles] = useState<Record<Scope, File>>({
     workspace: { base: "", draft: "" },
@@ -301,6 +310,16 @@ export function Memory() {
   // Bumped by Try again; the load effect runs once per value.
   const [loadTry, setLoadTry] = useState(0);
   const [filesFailed, setFilesFailed] = useState(false);
+  const [localNotices, setLocalNotices] = useState(NO_NOTICES);
+  const restoredSeen = useRef(0);
+
+  useEffect(() => {
+    if (!restored || restored.n === restoredSeen.current) return;
+    restoredSeen.current = restored.n;
+    setNotes(restored.notes);
+    setFiles((now) => mergeScopeFiles(now, restored.notes, []));
+    ok("Restored to Personal.");
+  }, [restored, ok]);
 
   function showFiles(next: MemoryFiles, replace: MemoryTab[]) {
     setMemFiles(next);
@@ -656,6 +675,47 @@ export function Memory() {
     }
   }
 
+  /** Soft-delete one row and raise a 10 s Undo toast. */
+  async function forgetRow(id: string, text: string, done: string) {
+    setBusy(true);
+    try {
+      show(await forgetMemoryRow(id), []);
+      setEditId(null);
+      ok(done);
+      if (onForget) {
+        onForget(id, text);
+      } else {
+        setLocalNotices((now) =>
+          pushNotice(
+            now,
+            "info",
+            `Forgot "${text}"`,
+            Date.now(),
+            { kind: "undoForget", label: "Undo", id },
+            "Personal",
+          ),
+        );
+      }
+    } catch (err) {
+      fail(err);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function handleLocalNoticeAction(picked: Notice) {
+    const action = picked.action;
+    if (!action || action.kind !== "undoForget") return;
+    setLocalNotices((now) => spendAction(now, picked.id));
+    undoForgetMemoryRow(action.id).then(
+      (next) => {
+        show(next, []);
+        ok("Restored to Personal.");
+      },
+      (err) => fail(err),
+    );
+  }
+
   async function addFact(event: FormEvent) {
     event.preventDefault();
     if (!fact.trim()) return;
@@ -884,7 +944,7 @@ export function Memory() {
                   className="quiet danger"
                   aria-label={`Forget ${line.text}`}
                   disabled={busy}
-                  onClick={() => void apply(forgetMemoryRow(line.id), "Forgotten.")}
+                  onClick={() => void forgetRow(line.id, line.text, "Forgotten.")}
                 >
                   Forget
                 </button>
@@ -933,7 +993,7 @@ export function Memory() {
                   className="quiet danger"
                   aria-label={`Forget ${line.text}`}
                   disabled={busy}
-                  onClick={() => void apply(forgetMemoryRow(line.id), "Forgotten.")}
+                  onClick={() => void forgetRow(line.id, line.text, "Forgotten.")}
                 >
                   Forget
                 </button>
@@ -1108,7 +1168,14 @@ export function Memory() {
             <MemoryMap
               rows={notes.rows}
               renderRow={row}
-              onKeep={(_keep, drop) => void apply(forgetMemoryRow(drop), "Kept one line and forgot the other.")}
+              onKeep={(_keep, drop) => {
+                const dropped = notes.rows.find((entry) => entry.id === drop);
+                void forgetRow(
+                  drop,
+                  dropped?.text ?? drop,
+                  "Kept one line and forgot the other.",
+                );
+              }}
             />
           ) : (
             <div className="memory-about">
@@ -1374,6 +1441,7 @@ export function Memory() {
           )}
         </details>
       </section>
+      {!onForget && <ToastStack notices={localNotices} onAction={handleLocalNoticeAction} />}
     </PageShell>
   );
 }

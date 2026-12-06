@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type UIEvent } from "react";
 import { closeBrackets, closeBracketsKeymap } from "@codemirror/autocomplete";
 import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands";
 import { bracketMatching, HighlightStyle, indentOnInput, StreamLanguage, syntaxHighlighting } from "@codemirror/language";
@@ -27,6 +27,7 @@ export const EDITOR_DRAFT_RESTORED = "Restored unsaved edits from the last sessi
 export const FILE_FILTER_LABEL = "Filter files in this folder";
 export const FILE_TREE_LABEL = "Project files";
 export const FILE_CRUMBS_LABEL = "Folder path";
+export const FILE_PAGE_SIZE = 200;
 
 /** Syntax colors from the app's own theme: keywords in the accent, strings
  * and numbers in steel, comments muted, everything else plain text. */
@@ -107,6 +108,8 @@ export default function CodeEditor({
   const [pending, setPending] = useState<string | null>(null);
   const [filter, setFilter] = useState("");
   const [focusTab, setFocusTab] = useState(0);
+  const [visibleLimit, setVisibleLimit] = useState(FILE_PAGE_SIZE);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [quickOpen, setQuickOpen] = useState(false);
   // True when the discard card was raised by a file that arrived late, not by a click just now.
   const [unasked, setUnasked] = useState(false);
@@ -124,6 +127,9 @@ export default function CodeEditor({
   const folder = useRef("");
   // Counts folder listings asked for: only the newest answer is shown.
   const listed = useRef(0);
+  const loadingMoreRef = useRef(false);
+  const treeRef = useRef<HTMLUListElement | null>(null);
+  const sentinelRef = useRef<HTMLLIElement | null>(null);
   // A card nobody just asked for leaves focus where it is: the person may be
   // typing in the editor, and the next Space would press the card's button.
   const keep = useCardFocus<HTMLButtonElement>(unasked ? null : pending);
@@ -137,6 +143,9 @@ export default function CodeEditor({
     setListing(next);
     setFilter("");
     setFocusTab(0);
+    setVisibleLimit(FILE_PAGE_SIZE);
+    loadingMoreRef.current = false;
+    setLoadingMore(false);
   }, []);
 
   const { onKeyDown: onTreeKeyDown } = useRovingTabs({
@@ -391,8 +400,77 @@ export default function CodeEditor({
 
   const entries = Array.isArray(listing?.entries) ? listing.entries : [];
   const shown = filterEntries(entries, filter);
+  const shownCount = shown.length;
+  const rendered = shown.slice(0, visibleLimit);
+  const hasMore = visibleLimit < shownCount || Boolean(listing?.more);
   const crumbs = folderCrumbs(listing?.path ?? "");
-  const focusAt = shown.length === 0 ? 0 : Math.min(focusTab, shown.length - 1);
+  const focusAt = rendered.length === 0 ? 0 : Math.min(focusTab, rendered.length - 1);
+
+  const loadMore = useCallback(async () => {
+    if (visibleLimit < shownCount) {
+      setVisibleLimit((n) => n + FILE_PAGE_SIZE);
+      return;
+    }
+    if (!listing?.more || loadingMoreRef.current) return;
+    loadingMoreRef.current = true;
+    setLoadingMore(true);
+    const ask = listed.current;
+    const at = listing.path;
+    const offset = listing.entries.length;
+    try {
+      const next = await codeFilesList(at, offset);
+      if (ask !== listed.current) return;
+      setListing((prev) => {
+        if (!prev || prev.path !== at) return prev;
+        const seen = new Set(prev.entries.map((item) => item.path));
+        const merged = [...prev.entries];
+        for (const item of next.entries) {
+          if (!seen.has(item.path)) {
+            seen.add(item.path);
+            merged.push(item);
+          }
+        }
+        return {
+          path: prev.path,
+          entries: merged,
+          more: next.more,
+          total: next.total ?? prev.total,
+        };
+      });
+      setVisibleLimit((n) => n + Math.max(FILE_PAGE_SIZE, next.entries.length));
+    } catch (err) {
+      if (ask === listed.current) setNote(String(err));
+    } finally {
+      if (ask === listed.current) {
+        loadingMoreRef.current = false;
+        setLoadingMore(false);
+      }
+    }
+  }, [listing, shownCount, visibleLimit]);
+
+  useEffect(() => {
+    const sentinel = sentinelRef.current;
+    const rootEl = treeRef.current;
+    if (!hasMore || !sentinel || !rootEl || typeof IntersectionObserver === "undefined") return;
+    const observer = new IntersectionObserver(
+      (obsEntries) => {
+        if (obsEntries.some((entry) => entry.isIntersecting)) {
+          void loadMore();
+        }
+      },
+      { root: rootEl, rootMargin: "120px" },
+    );
+    observer.observe(sentinel);
+    return () => observer.disconnect();
+  }, [hasMore, loadMore]);
+
+  function onTreeScroll(e: UIEvent<HTMLUListElement>) {
+    if (!hasMore) return;
+    const el = e.currentTarget;
+    if (el.scrollTop + el.clientHeight >= el.scrollHeight - 80) {
+      void loadMore();
+    }
+  }
 
   return (
     <div className="code-editor">
@@ -424,16 +502,19 @@ export default function CodeEditor({
             onChange={(e) => {
               setFilter(e.target.value);
               setFocusTab(0);
+              setVisibleLimit(FILE_PAGE_SIZE);
             }}
           />
           <ul
+            ref={treeRef}
             className="rows code-tree"
             role="tablist"
             aria-orientation="vertical"
             aria-label={FILE_TREE_LABEL}
             onKeyDown={onTreeKeyDown}
+            onScroll={onTreeScroll}
           >
-            {shown.map((e, i) => (
+            {rendered.map((e, i) => (
               <li key={e.path} role="presentation">
                 <button
                   type="button"
@@ -459,7 +540,23 @@ export default function CodeEditor({
             {listing && entries.length > 0 && shown.length === 0 && (
               <li className="note">No files match this filter.</li>
             )}
-            {listing?.more && <li className="note">This folder has more entries than this list shows.</li>}
+            {hasMore && (
+              <li ref={sentinelRef} className="note" role="presentation">
+                <span>
+                  {listing?.total !== undefined
+                    ? `Showing ${rendered.length} of ${listing.total}`
+                    : `Showing ${rendered.length}+`}
+                </span>{" "}
+                <button
+                  type="button"
+                  className="quiet"
+                  disabled={loadingMore}
+                  onClick={() => void loadMore()}
+                >
+                  {loadingMore ? "Loading…" : "Load more"}
+                </button>
+              </li>
+            )}
           </ul>
         </div>
         <div className="code-editor-pane">

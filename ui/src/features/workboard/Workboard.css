@@ -892,6 +892,19 @@
   border-block-end: 2px solid var(--red);
 }
 
+.pulse-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-8);
+}
+
+.pulse-shortcuts-btn {
+  min-width: 28px;
+  min-height: 28px;
+  font-weight: 600;
+}
+
+.pulse-shortcuts-btn[aria-expanded="true"],
 .pulse-instructions-btn[aria-expanded="true"] {
   border-color: color-mix(in srgb, var(--red) 55%, var(--border));
   background: var(--red-wash);
@@ -935,10 +948,16 @@
     box-shadow var(--t-base) var(--ease-out);
 }
 
+.pulse.page-shell .card.feed-card[data-selected="true"],
 .pulse.page-shell .card.feed-card:focus-within,
 .pulse.page-shell .idea-rows > .card:focus-within {
   border-color: color-mix(in srgb, var(--red) 52%, var(--border));
   box-shadow: var(--elev-2);
+}
+
+.pulse.page-shell .card.feed-card:focus-visible {
+  outline: 2px solid var(--red);
+  outline-offset: 2px;
 }
 
 @media (hover: hover) and (pointer: fine) {
