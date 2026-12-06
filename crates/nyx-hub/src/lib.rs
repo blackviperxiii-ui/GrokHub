@@ -14,9 +14,9 @@ pub mod update;
 
 pub use a2a_route::{A2aDoor, PeerAsk, PeerTurns};
 pub use server::{
-    serve, serve_background, serve_background_tls, serve_background_with, serve_lan,
-    serve_lan_stoppable, serve_lan_stoppable_with_dir, serve_lan_with, serve_lan_with_dir,
-    serve_with_dir, ServerHandle,
+    serve, serve_background, serve_background_tls, serve_background_tls_with_sync_keys,
+    serve_background_with, serve_lan, serve_lan_stoppable, serve_lan_stoppable_with_dir,
+    serve_lan_with, serve_lan_with_dir, serve_with_dir, ServerHandle, SyncKeyBackend,
 };
 pub use tls::Cert;
 

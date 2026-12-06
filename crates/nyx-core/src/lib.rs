@@ -79,6 +79,7 @@ pub mod file_watch;
 pub mod findings;
 pub mod fix_plan;
 pub mod fleet;
+pub mod fleet_sync_crypto;
 pub mod focus_app;
 pub mod frame;
 pub mod game_companion;

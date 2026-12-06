@@ -40,11 +40,22 @@ pub struct Peer {
     /// Optional Ed25519 identity public key (hex) exchanged at pairing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_key: Option<String>,
+    /// Short non-secret SHA-256 fingerprint of the peer's E2EE sync root key
+    /// (the key itself lives only in the OS keychain).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_key_id: Option<String>,
+    /// Sync epoch when this peer last paired or rotated.
+    #[serde(default = "default_sync_epoch")]
+    pub sync_epoch: u64,
     #[serde(default)]
     pub last_seen: u64,
     /// Unix ms of the last heartbeat/status/fleet ping received from this peer.
     #[serde(default)]
     pub last_heartbeat_ms: u64,
+}
+
+fn default_sync_epoch() -> u64 {
+    1
 }
 
 impl Peer {
@@ -63,6 +74,8 @@ impl Peer {
             token,
             token_sha256,
             public_key: None,
+            sync_key_id: None,
+            sync_epoch: 1,
             last_seen,
             last_heartbeat_ms: last_seen,
         }
@@ -106,6 +119,8 @@ impl Peer {
             token: String::new(),
             token_sha256,
             public_key: self.public_key.clone(),
+            sync_key_id: self.sync_key_id.clone(),
+            sync_epoch: self.sync_epoch,
             last_seen: self.last_seen,
             last_heartbeat_ms: self.last_heartbeat_ms,
         }
@@ -140,6 +155,9 @@ pub struct HubState {
     /// keychain at startup and never stored in `hub-state.json`.
     #[serde(skip)]
     pub identity_public_key: Option<String>,
+    /// Monotonic E2EE sync epoch counter; incremented whenever a peer is revoked.
+    #[serde(default = "default_sync_epoch")]
+    pub sync_epoch: u64,
 }
 
 impl HubState {
@@ -158,6 +176,7 @@ impl HubState {
             last_frame: None,
             fleet: vec![],
             identity_public_key: None,
+            sync_epoch: 1,
         }
     }
 
@@ -221,10 +240,13 @@ impl HubState {
         let token = new_token();
         let token_sha256 = crate::companion_nodes::token_hash(&token);
         let now = now_ms();
+        let sync_epoch = self.sync_epoch.max(1);
         if let Some(p) = self.peers.iter_mut().find(|p| p.id == id) {
             p.name = name;
             p.token = token;
             p.token_sha256 = token_sha256;
+            p.sync_key_id = None;
+            p.sync_epoch = sync_epoch;
             p.last_seen = now;
             p.last_heartbeat_ms = now;
             let out = p.clone();
@@ -237,6 +259,8 @@ impl HubState {
             token,
             token_sha256,
             public_key: None,
+            sync_key_id: None,
+            sync_epoch: self.sync_epoch.max(1),
             last_seen: now,
             last_heartbeat_ms: now,
         };
@@ -267,12 +291,17 @@ impl HubState {
         Ok(peer)
     }
 
-    /// Forget a paired peer on explicit unpair. Returns true if removed.
+    /// Forget a paired peer on explicit unpair and rotate `sync_epoch` to lock
+    /// out the revoked device. Returns true if removed.
     pub fn unpair_peer(&mut self, peer_id: &str) -> bool {
         let before = self.peers.len();
         self.peers.retain(|p| p.id != peer_id);
         self.fleet.retain(|c| c.id != peer_id);
-        self.peers.len() != before
+        let removed = self.peers.len() != before;
+        if removed {
+            self.sync_epoch = self.sync_epoch.max(1).saturating_add(1);
+        }
+        removed
     }
 
     /// Phone pairing is gone (#533), so a phone peer from an older
@@ -479,6 +508,7 @@ pub fn state_for_disk(st: &HubState) -> HubState {
         last_frame: None,
         fleet: vec![],
         identity_public_key: None,
+        sync_epoch: st.sync_epoch.max(1),
     }
 }
 
@@ -1097,6 +1127,7 @@ mod tests {
         assert!(raw.contains("tokenSha256"), "{raw}");
 
         let mut reloaded = load_hub_state(&path).unwrap();
+        assert_eq!(reloaded.sync_epoch, 1);
         assert_eq!(reloaded.peers.len(), 1);
         assert!(reloaded.peers[0].token.is_empty());
         assert_eq!(
@@ -1104,6 +1135,7 @@ mod tests {
             Some("d-peer")
         );
         assert!(reloaded.unpair_peer("d-peer"));
+        assert_eq!(reloaded.sync_epoch, 2);
         assert!(reloaded.peers.is_empty());
         assert!(reloaded.peer_for_token(&secret).is_none());
         let _ = std::fs::remove_dir_all(&dir);

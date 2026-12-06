@@ -22,6 +22,8 @@ pub const PEER_TOKEN_PREFIX: &str = "fleet-peer-token:";
 pub const CF_ACCESS_PREFIX: &str = "fleet-cf-access:";
 /// Keychain account prefix for per-peer pinned TLS certificate SHA-256 fingerprints (`fleet-peer-cert:<hub_id>`).
 pub const PEER_CERT_PREFIX: &str = "fleet-peer-cert:";
+/// Keychain account prefix for per-peer E2EE sync root keys (`fleet-sync-root:<peer_or_hub_id>`).
+pub const SYNC_ROOT_PREFIX: &str = "fleet-sync-root:";
 /// Legacy single-hub keychain account migrated on first read.
 pub const LEGACY_JOIN_ACCOUNT: &str = "hub-join-token";
 /// Legacy single-hub pinned TLS certificate fingerprint keychain account migrated on first read.
@@ -57,6 +59,11 @@ pub fn cf_access_account(hub_id: &str) -> String {
 /// Keychain account name for a paired remote hub's pinned TLS certificate SHA-256 fingerprint.
 pub fn peer_cert_account(hub_id: &str) -> String {
     format!("{PEER_CERT_PREFIX}{}", hub_id.trim())
+}
+
+/// Keychain account name for a paired peer/hub's 32-byte E2EE sync root key.
+pub fn sync_root_account(peer_or_hub_id: &str) -> String {
+    format!("{SYNC_ROOT_PREFIX}{}", peer_or_hub_id.trim())
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
@@ -297,6 +304,51 @@ pub fn load_peer_cert_fingerprint(
     Ok(None)
 }
 
+/// Store or delete a paired peer/hub's 32-byte E2EE [`SyncRootKey`] in `backend`.
+/// Never touches disk directly; all writes route through `keyring_blob`.
+pub fn store_sync_root_key(
+    backend: &dyn Backend,
+    peer_or_hub_id: &str,
+    key: Option<&nyx_core::fleet_sync_crypto::SyncRootKey>,
+) -> Result<(), String> {
+    let id = peer_or_hub_id.trim();
+    if id.is_empty() {
+        return Err("Peer id is missing.".into());
+    }
+    let account = sync_root_account(id);
+    match key {
+        Some(k) => {
+            let encoded = k.to_base64();
+            keyring_blob::set(backend, &account, &encoded)
+                .map_err(|e| format!("Couldn't keep the sync key in the system keychain: {e}"))
+        }
+        None => keyring_blob::delete(backend, &account)
+            .map_err(|e| format!("Couldn't remove the sync key from the system keychain: {e}")),
+    }
+}
+
+/// Load a paired peer/hub's 32-byte E2EE [`SyncRootKey`] from `backend`.
+pub fn load_sync_root_key(
+    backend: &dyn Backend,
+    peer_or_hub_id: &str,
+) -> Result<Option<nyx_core::fleet_sync_crypto::SyncRootKey>, String> {
+    let id = peer_or_hub_id.trim();
+    if id.is_empty() {
+        return Ok(None);
+    }
+    let account = sync_root_account(id);
+    let Some(raw) = keyring_blob::get(backend, &account)? else {
+        return Ok(None);
+    };
+    let secret = Zeroizing::new(raw);
+    if secret.trim().is_empty() {
+        return Ok(None);
+    }
+    nyx_core::fleet_sync_crypto::SyncRootKey::from_base64(&secret)
+        .map(Some)
+        .map_err(|e| format!("Invalid sync key in the system keychain: {e}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -401,5 +453,24 @@ mod tests {
 
         store_peer_cert_fingerprint(&store, "d-desk", None).unwrap();
         assert_eq!(load_peer_cert_fingerprint(&store, "d-desk").unwrap(), None);
+    }
+
+    #[test]
+    fn sync_root_key_roundtrips_in_keychain_and_deletes_on_revocation() {
+        let store = Mem::default();
+        let a = nyx_core::fleet_sync_crypto::EphemeralX25519::generate().unwrap();
+        let b = nyx_core::fleet_sync_crypto::EphemeralX25519::generate().unwrap();
+        let b_pk = b.public_key_bytes();
+        let key = a
+            .agree(&b_pk, "K7M2QX", "d-laptop", "d-desk", true)
+            .unwrap();
+
+        store_sync_root_key(&store, "d-desk", Some(&key)).unwrap();
+        let loaded = load_sync_root_key(&store, "d-desk").unwrap().unwrap();
+        assert_eq!(loaded.as_bytes(), key.as_bytes());
+        assert_eq!(loaded.key_id(), key.key_id());
+
+        store_sync_root_key(&store, "d-desk", None).unwrap();
+        assert!(load_sync_root_key(&store, "d-desk").unwrap().is_none());
     }
 }

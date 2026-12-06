@@ -33,6 +33,47 @@ struct PairRequest {
     device_name: Option<String>,
     #[serde(rename = "publicKey", default)]
     public_key: Option<String>,
+    #[serde(rename = "syncPublicKey", default)]
+    sync_public_key: Option<String>,
+}
+
+/// Keychain backend used by `nyx-hub` to store per-peer E2EE sync root keys.
+pub type SyncKeyBackend = Arc<dyn nyx_agent::keyring_blob::Backend + Send + Sync>;
+
+#[derive(Default)]
+struct MemorySyncBackend(Mutex<std::collections::HashMap<String, String>>);
+
+impl nyx_agent::keyring_blob::Backend for MemorySyncBackend {
+    fn get(&self, account: &str) -> Result<Option<String>, String> {
+        Ok(self
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(account)
+            .cloned())
+    }
+    fn set(&self, account: &str, value: &str) -> Result<(), String> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(account.to_string(), value.to_string());
+        Ok(())
+    }
+    fn delete(&self, account: &str) -> Result<(), String> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(account);
+        Ok(())
+    }
+}
+
+fn os_sync_backend() -> SyncKeyBackend {
+    Arc::new(nyx_agent::fleet_keys::os_backend())
+}
+
+fn test_sync_backend() -> SyncKeyBackend {
+    Arc::new(MemorySyncBackend::default())
 }
 
 #[derive(Deserialize, Default)]
@@ -74,7 +115,7 @@ pub fn serve_with_dir(
     .map_err(std::io::Error::other)?;
     let fp = front.fingerprint.clone();
     let compute = Some(os_door(config_dir));
-    accept_loop(state, &server, None, Some(&fp), compute);
+    accept_loop(state, &server, None, Some(&fp), compute, os_sync_backend());
     drop(front);
     Ok(())
 }
@@ -101,7 +142,7 @@ pub fn serve_background_tls(
     door: Option<Arc<A2aDoor>>,
     cert: Cert,
 ) -> Result<(u16, String), String> {
-    serve_bind_with(state, IpAddr::V4(Ipv4Addr::LOCALHOST), port, door, &cert, None)
+    serve_background_tls_with_sync_keys(state, port, door, cert, test_sync_backend())
 }
 
 /// Loopback TLS bind for tests with an explicit [`ComputeDoor`]. Returns `(port, cert_fingerprint)`.
@@ -119,6 +160,26 @@ pub fn serve_background_compute(
         None,
         &cert,
         Some(compute),
+        test_sync_backend(),
+    )
+}
+
+/// [`serve_background_tls`] with an injected [`SyncKeyBackend`] for hermetic tests.
+pub fn serve_background_tls_with_sync_keys(
+    state: Arc<Mutex<HubState>>,
+    port: u16,
+    door: Option<Arc<A2aDoor>>,
+    cert: Cert,
+    sync_keys: SyncKeyBackend,
+) -> Result<(u16, String), String> {
+    serve_bind_with(
+        state,
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        port,
+        door,
+        &cert,
+        None,
+        sync_keys,
     )
 }
 
@@ -153,6 +214,7 @@ pub fn serve_lan_with_dir(
         door,
         &cert,
         compute,
+        os_sync_backend(),
     )?
     .0)
 }
@@ -216,7 +278,14 @@ pub fn serve_lan_stoppable_with_dir(
     let fp_for_loop = fp.clone();
     let compute = Some(os_door(config_dir));
     std::thread::spawn(move || {
-        accept_loop(state, &srv, door, Some(&fp_for_loop), compute);
+        accept_loop(
+            state,
+            &srv,
+            door,
+            Some(&fp_for_loop),
+            compute,
+            os_sync_backend(),
+        );
     });
     Ok(ServerHandle {
         server,
@@ -233,6 +302,7 @@ fn serve_bind_with(
     door: Option<Arc<A2aDoor>>,
     cert: &Cert,
     compute: Option<Arc<dyn ComputeDoor>>,
+    sync_keys: SyncKeyBackend,
 ) -> Result<(u16, String), String> {
     let server = Server::http(("127.0.0.1", 0)).map_err(|e| e.to_string())?;
     let inner = server
@@ -245,7 +315,7 @@ fn serve_bind_with(
     let fp_for_loop = fp.clone();
     std::thread::spawn(move || {
         let _front = front;
-        accept_loop(state, &server, door, Some(&fp_for_loop), compute);
+        accept_loop(state, &server, door, Some(&fp_for_loop), compute, sync_keys);
     });
     Ok((bound, fp))
 }
@@ -256,6 +326,7 @@ fn accept_loop(
     door: Option<Arc<A2aDoor>>,
     cert_fingerprint: Option<&str>,
     compute: Option<Arc<dyn ComputeDoor>>,
+    sync_keys: SyncKeyBackend,
 ) {
     let in_flight = Arc::new(AtomicUsize::new(0));
     let cert_fingerprint = cert_fingerprint.map(Arc::<str>::from);
@@ -272,6 +343,7 @@ fn accept_loop(
         let door = door.clone();
         let cert_fp = cert_fingerprint.clone();
         let compute = compute.clone();
+        let sync_keys = sync_keys.clone();
         std::thread::spawn(move || {
             let _slot = slot;
             let _ = handle(
@@ -279,6 +351,7 @@ fn accept_loop(
                 door.as_ref(),
                 cert_fp.as_deref(),
                 compute.as_deref(),
+                &sync_keys,
                 req,
             );
         });
@@ -317,6 +390,7 @@ fn handle(
     door: Option<&Arc<A2aDoor>>,
     cert_fingerprint: Option<&str>,
     compute: Option<&dyn ComputeDoor>,
+    sync_keys: &SyncKeyBackend,
     mut req: Request,
 ) -> Result<(), ()> {
     let method = req.method().clone();
@@ -338,6 +412,26 @@ fn handle(
             Ok(pair) => pair,
             Err(_) => return reject_body(req, "Invalid pairing request."),
         };
+        let peer_sync_pk = match pair
+            .sync_public_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => match nyx_core::fleet_sync_crypto::decode_public_key_hex(raw) {
+                Ok(pk) => Some(pk),
+                Err(_) => return reject_body(req, "Invalid sync public key."),
+            },
+            None => None,
+        };
+        let server_sync_eph = if peer_sync_pk.is_some() {
+            match nyx_core::fleet_sync_crypto::EphemeralX25519::generate() {
+                Ok(eph) => Some(eph),
+                Err(_) => return reject_body(req, "Couldn't generate sync pairing key."),
+            }
+        } else {
+            None
+        };
         let mut st = lock(state);
         let device_name = pair.device_name.as_deref().unwrap_or("Computer");
         let result = st.pair_with_key(
@@ -349,7 +443,45 @@ fn handle(
         let hub_id = st.device_id.clone();
         let hub_name = st.device_name.clone();
         let hub_pk = st.identity_public_key.clone();
+        let sync_epoch = st.sync_epoch.max(1);
+        let derived_sync = match (&result, peer_sync_pk, server_sync_eph) {
+            (Ok(peer), Some(peer_pk), Some(eph)) => {
+                let server_pk_hex = eph.public_key_hex();
+                match eph.agree(&peer_pk, &pair.code, &peer.id, &hub_id, false) {
+                    Ok(root_key) => {
+                        let key_id = root_key.key_id();
+                        if let Some(stored) = st.peers.iter_mut().find(|p| p.id == peer.id) {
+                            stored.sync_key_id = Some(key_id);
+                            stored.sync_epoch = sync_epoch;
+                        }
+                        Ok(Some((server_pk_hex, root_key)))
+                    }
+                    Err(_) => {
+                        let _ = st.unpair_peer(&peer.id);
+                        Err((400u16, "Invalid sync key exchange.".to_string()))
+                    }
+                }
+            }
+            _ => Ok(None),
+        };
         drop(st);
+        let sync_exchange = match (&result, derived_sync) {
+            (Ok(peer), Ok(Some((server_pk_hex, root_key)))) => {
+                if let Err(why) = nyx_agent::fleet_keys::store_sync_root_key(
+                    &**sync_keys,
+                    &peer.id,
+                    Some(&root_key),
+                ) {
+                    let _ = lock(state).unpair_peer(&peer.id);
+                    return send_json(req, 500, json!({ "ok": false, "error": why }));
+                }
+                Some(server_pk_hex)
+            }
+            (_, Ok(_)) => None,
+            (_, Err((code_status, msg))) => {
+                return send_json(req, code_status, json!({ "ok": false, "error": msg }));
+            }
+        };
         // A computer that pairs again gets a new token; its old turns stop.
         if let (Ok(_), Some(door)) = (&result, door) {
             door.recheck(state);
@@ -360,6 +492,7 @@ fn handle(
                     "id": hub_id,
                     "name": hub_name,
                     "publicKey": hub_pk,
+                    "syncEpoch": sync_epoch,
                 });
                 if let Some(fp) = cert_fingerprint {
                     hub_obj["certFingerprint"] = json!(fp);
@@ -368,10 +501,14 @@ fn handle(
                     "ok": true,
                     "token": peer.token,
                     "deviceId": peer.id,
+                    "syncEpoch": sync_epoch,
                     "hub": hub_obj,
                 });
                 if let Some(fp) = cert_fingerprint {
                     body["certFingerprint"] = json!(fp);
+                }
+                if let Some(ref sync_pk) = sync_exchange {
+                    body["syncPublicKey"] = json!(sync_pk);
                 }
                 send_json(req, 200, body)
             }
@@ -451,7 +588,13 @@ fn handle(
         .collect();
         let body = json!({
             "ok": true,
-            "hub": { "id": st.device_id, "name": st.device_name, "publicKey": st.identity_public_key },
+            "syncEpoch": st.sync_epoch.max(1),
+            "hub": {
+                "id": st.device_id,
+                "name": st.device_name,
+                "publicKey": st.identity_public_key,
+                "syncEpoch": st.sync_epoch.max(1),
+            },
             "you": { "id": peer.id, "name": peer.name },
             "peers": peers
         });
@@ -596,6 +739,7 @@ fn handle(
         let hub_id = st.device_id.clone();
         let hub_name = st.device_name.clone();
         let hub_pk = st.identity_public_key.clone();
+        let sync_epoch = st.sync_epoch.max(1);
         drop(st);
         let _ = read_json_capped(&mut req, FLEET_MAX_BODY);
         return send_json(
@@ -603,20 +747,27 @@ fn handle(
             200,
             json!({
                 "ok": true,
-                "hub": { "id": hub_id, "name": hub_name, "publicKey": hub_pk },
+                "syncEpoch": sync_epoch,
+                "hub": { "id": hub_id, "name": hub_name, "publicKey": hub_pk, "syncEpoch": sync_epoch },
                 "serverTimeMs": nyx_core::now_ms(),
             }),
         );
     }
     if method == Method::Post && path == "/v1/fleet/unpair" {
         let removed = st.unpair_peer(&peer.id);
+        let new_epoch = st.sync_epoch.max(1);
         drop(st);
         if removed {
+            let _ = nyx_agent::fleet_keys::store_sync_root_key(&**sync_keys, &peer.id, None);
             if let Some(door) = door {
                 door.recheck(state);
             }
         }
-        return send_json(req, 200, json!({ "ok": true, "unpaired": removed }));
+        return send_json(
+            req,
+            200,
+            json!({ "ok": true, "unpaired": removed, "syncEpoch": new_epoch }),
+        );
     }
 
     if method == Method::Post && path == "/v1/frame" {
@@ -2173,5 +2324,76 @@ mod tests {
         let unload_body: Value = unload_resp.into_json().unwrap();
         assert_eq!(unload_body["error"], "host_busy");
         llama_srv.join().unwrap();
+    }
+
+    #[test]
+    fn pair_performs_x25519_key_agreement_and_unpair_revokes_sync_key_and_bumps_epoch() {
+        let mut st = sharing();
+        let hub_id = st.device_id.clone();
+        let code = st.rotate_pair().code;
+        let state = Arc::new(Mutex::new(st));
+        let cert = Cert::ephemeral().unwrap();
+        let expected_fp = cert.fingerprint().unwrap();
+        let sync_keys = test_sync_backend();
+        let (port, _) =
+            serve_background_tls_with_sync_keys(state.clone(), 0, None, cert, sync_keys.clone())
+                .expect("bind");
+
+        let client = nyx_core::http::agent_pinned_tls(nyx_core::http::Opts::default(), &expected_fp)
+            .unwrap();
+
+        // Malformed syncPublicKey fails closed with 400 without burning the pairing code.
+        let bad_resp = client
+            .post(&format!("https://127.0.0.1:{port}/v1/pair"))
+            .any_status()
+            .send_json(json!({
+                "code": code,
+                "deviceId": "d-lap",
+                "deviceName": "Laptop",
+                "syncPublicKey": "not-valid-hex",
+            }))
+            .unwrap();
+        assert_eq!(bad_resp.status(), 400);
+        assert!(state.lock().unwrap().pair.is_some());
+
+        // Valid X25519 ephemeral key exchange produces identical SyncRootKey on both peers.
+        let eph = nyx_core::fleet_sync_crypto::EphemeralX25519::generate().unwrap();
+        let resp = client
+            .post(&format!("https://127.0.0.1:{port}/v1/pair"))
+            .send_json(json!({
+                "code": code,
+                "deviceId": "d-lap",
+                "deviceName": "Laptop",
+                "syncPublicKey": eph.public_key_hex(),
+            }))
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let pair_json: Value = resp.into_json().unwrap();
+        assert_eq!(pair_json["syncEpoch"], 1);
+        let hub_sync_pk = pair_json["syncPublicKey"].as_str().unwrap();
+        let token = pair_json["token"].as_str().unwrap().to_string();
+
+        let client_root = eph
+            .agree_hex(hub_sync_pk, &code, "d-lap", &hub_id, true)
+            .unwrap();
+        let hub_root = nyx_agent::fleet_keys::load_sync_root_key(&*sync_keys, "d-lap")
+            .unwrap()
+            .expect("hub stored sync root key in keychain");
+        assert_eq!(client_root.as_bytes(), hub_root.as_bytes());
+
+        // Revoking via /v1/fleet/unpair deletes sync root key, bumps syncEpoch, and revokes token.
+        let unpair_resp = client
+            .post(&format!("https://127.0.0.1:{port}/v1/fleet/unpair"))
+            .header("Authorization", &format!("Bearer {token}"))
+            .send_json(json!({}))
+            .unwrap();
+        assert_eq!(unpair_resp.status(), 200);
+        let unpair_json: Value = unpair_resp.into_json().unwrap();
+        assert_eq!(unpair_json["unpaired"], true);
+        assert_eq!(unpair_json["syncEpoch"], 2);
+        assert_eq!(state.lock().unwrap().sync_epoch, 2);
+        assert!(nyx_agent::fleet_keys::load_sync_root_key(&*sync_keys, "d-lap")
+            .unwrap()
+            .is_none());
     }
 }
