@@ -10,6 +10,7 @@ import {
   paletteRows,
   railSections,
   railViews,
+  VIEW_LABELS,
   type PaletteExtras,
   type PaletteSources,
 } from "./Palette";
@@ -61,8 +62,8 @@ describe("paletteRows", () => {
       "Journal",
       "Meetings",
       "Automations",
+      "Running now",
       "Agents",
-      "Team",
       "Personal",
       "Skills",
       "Connectors",
@@ -101,8 +102,8 @@ describe("paletteRows", () => {
       "Journal",
       "Meetings",
       "Automations",
+      "Running now",
       "Agents",
-      "Team",
       "Personal",
       "Skills",
       "Connectors",
@@ -122,7 +123,7 @@ describe("paletteRows", () => {
       "Settings: Error reports",
       "Settings: About",
     ]);
-    expect(labels(WEB, "")).toEqual(["Home", "Objectives", "Chat", "Automations", "Agents", "Personal", "Skills", "Connectors", "Workboard", "Settings"]);
+    expect(labels(WEB, "")).toEqual(["Home", "Objectives", "Chat", "Automations", "Running now", "Personal", "Skills", "Connectors", "Workboard", "Settings"]);
   });
 
   it("lists Mods right after Library on a desktop that has it, never on the web", () => {
@@ -169,7 +170,7 @@ describe("paletteRows", () => {
       "Objectives",
       "Chat",
       "Automations",
-      "Agents",
+      "Running now",
       "Personal",
       "Skills",
       "Connectors",
@@ -272,6 +273,52 @@ describe("paletteRows", () => {
       { label: "Ask Nyx Agent: zzz", action: { kind: "ask", text: "zzz" } },
     ]);
   });
+
+  it("matches the rail and view label snapshot", () => {
+    expect(VIEW_LABELS).toMatchInlineSnapshot(`
+      {
+        "agents": "Running now",
+        "automations": "Automations",
+        "chat": "Chat",
+        "code": "Code",
+        "command": "Command line",
+        "connectors": "Connectors",
+        "devices": "Devices",
+        "fleet": "Fleet",
+        "history": "History",
+        "home": "Home",
+        "journal": "Journal",
+        "library": "Library",
+        "marketplace": "Marketplace",
+        "meetings": "Meetings",
+        "memory": "Personal",
+        "mods": "Mods",
+        "objectives": "Objectives",
+        "pulse": "Pulse",
+        "settings": "Settings",
+        "skills": "Skills",
+        "team": "Agents",
+        "updates": "Updates & Drivers",
+        "workboard": "Workboard",
+      }
+    `);
+  });
+
+  it("resolves renamed and legacy palette queries to the right view ids", () => {
+    expect(paletteRows(DESKTOP, "running now")).toEqual([
+      { label: "Running now", action: { kind: "view", view: "agents" } },
+      { label: "Ask Nyx Agent: running now", action: { kind: "ask", text: "running now" } },
+    ]);
+    expect(paletteRows(DESKTOP, "team")).toEqual([
+      { label: "Agents", action: { kind: "view", view: "team" } },
+      { label: "Ask Nyx Agent: team", action: { kind: "ask", text: "team" } },
+    ]);
+    expect(paletteRows(DESKTOP, "agents")).toEqual([
+      { label: "Agents", action: { kind: "view", view: "team" } },
+      { label: "Running now", action: { kind: "view", view: "agents" } },
+      { label: "Ask Nyx Agent: agents", action: { kind: "ask", text: "agents" } },
+    ]);
+  });
 });
 
 describe("hasPage", () => {
@@ -369,6 +416,14 @@ describe("the grouped rail", () => {
       "objectives",
       "command",
     ]);
+  });
+
+  it("keeps old agents and team pins resolving to Running now and Agents", () => {
+    const pinned = railViews(DESKTOP, { pinned: ["agents", "team"] });
+    expect(pinned.slice(0, 2)).toEqual(["agents", "team"]);
+    expect(pinned.slice(0, 2).map((v) => VIEW_LABELS[v])).toEqual(["Running now", "Agents"]);
+    const work = railSections(DESKTOP, { pinned: ["agents", "team"] }).find((s) => s.id === "work");
+    expect(work?.views).toEqual(["workboard", "automations", "objectives"]);
   });
 });
 

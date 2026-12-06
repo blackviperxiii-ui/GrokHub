@@ -365,8 +365,8 @@ export function Team({ shown = true }: { shown?: boolean }) {
   }
 
   return (
-    <PageShell className="team" aria-label="Team">
-      <PageHead title="Team">{TEAM_LEDE}</PageHead>
+    <PageShell className="team" aria-label="Agents">
+      <PageHead title="Agents">{TEAM_LEDE}</PageHead>
       <StatusLine note={note} />
       {page?.problem && (
         <p className="status status--error" role="alert">

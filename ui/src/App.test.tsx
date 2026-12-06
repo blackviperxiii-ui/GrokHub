@@ -396,8 +396,8 @@ describe("App", () => {
       "History",
       "Workboard",
       "Automations",
+      "Running now",
       "Agents",
-      "Team",
       "Objectives",
       "Skills",
       "Connectors",
@@ -609,8 +609,8 @@ describe("App", () => {
       "History",
       "Workboard",
       "Automations",
+      "Running now",
       "Agents",
-      "Team",
       "Objectives",
       "Skills",
       "Connectors",
@@ -732,19 +732,19 @@ describe("App", () => {
   it("Run on a queued job opens Chat in the job's chat and sends its prompt", async () => {
     api.getCapabilities.mockResolvedValue(DESKTOP);
     render(<App />);
-    await openPage("Agents");
+    await openPage("Running now");
     await userEvent.click(await screen.findByRole("button", { name: "Run queued job" }));
     expect(view("Chat")).toHaveAttribute("aria-current", "page");
     expect(screen.getByText("Chat page: Summarize the logs in shell-t7")).toBeInTheDocument();
     expect(screen.getByText("Sends Summarize the logs")).toBeInTheDocument();
   });
 
-  it("Agents does not follow the agent window's session, which has its own Tasks panel", async () => {
+  it("Running now does not follow the agent window's session, which has its own Tasks panel", async () => {
     api.getCapabilities.mockResolvedValue({ ...DESKTOP, code: true });
     render(<App />);
     await userEvent.click(await screen.findByRole("button", { name: "Code" }));
     await userEvent.click(await screen.findByRole("button", { name: "Agent window shows shell-old" }));
-    await openPage("Agents");
+    await openPage("Running now");
     act(() => {
       for (const handler of chatHandlers) handler({ conversationId: "shell-old", event: { kind: "text", text: "hi" } });
     });
@@ -755,10 +755,10 @@ describe("App", () => {
     expect(screen.getByRole("button", { name: "Agents for shell-c7" })).toBeVisible();
   });
 
-  it("Agents follows the chat the window last heard from and links back to Chat", async () => {
+  it("Running now follows the chat the window last heard from and links back to Chat", async () => {
     api.getCapabilities.mockResolvedValue(DESKTOP);
     render(<App />);
-    await openPage("Agents");
+    await openPage("Running now");
     expect(await screen.findByRole("button", { name: "Agents for no chat" })).toBeVisible();
     act(() => {
       for (const handler of chatHandlers) handler({ conversationId: "shell-c7", event: { kind: "text", text: "hi" } });
@@ -832,6 +832,19 @@ describe("App", () => {
     await userEvent.click(screen.getByRole("button", { name: "More" }));
     expect(screen.getByRole("button", { name: "PC" })).toHaveAttribute("aria-expanded", "false");
     expect(screen.queryByRole("button", { name: "Devices" })).not.toBeInTheDocument();
+    localStorage.removeItem("shell.railPrefs");
+  });
+
+  it("resolves old agents and team rail pins to Running now and Agents", async () => {
+    localStorage.setItem("shell.railPrefs", JSON.stringify({ pinned: ["agents", "team"], collapsed: [] }));
+    api.getCapabilities.mockResolvedValue(DESKTOP);
+    render(<App />);
+    expect(await screen.findByRole("button", { name: "Running now" })).toBeInTheDocument();
+    expect(rail().slice(0, 2)).toEqual(["Running now", "Agents"]);
+    await userEvent.click(screen.getByRole("button", { name: "Running now" }));
+    expect(await screen.findByRole("button", { name: "Agents for no chat" })).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "Agents" }));
+    expect(await screen.findByText("Agents you set up, and what they were asked.")).toBeVisible();
     localStorage.removeItem("shell.railPrefs");
   });
 
