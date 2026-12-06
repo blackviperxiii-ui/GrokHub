@@ -2310,9 +2310,19 @@ export function imagineImage(name: string): Promise<string> {
   return invoke<string>("imagine_image", { name });
 }
 
+/** A cached ~256 px thumbnail of a gallery picture, by its bare name. */
+export function imagineThumb(name: string): Promise<string> {
+  return invoke<string>("imagine_thumb", { name });
+}
+
 /** A picture a chat's tool made, as a data URL. Only the app's media folders are read. */
 export function chatPicture(path: string): Promise<string> {
   return invoke<string>("chat_picture", { path });
+}
+
+/** A cached ~256 px thumbnail of a chat picture, as a data URL. */
+export function chatPictureThumb(path: string): Promise<string> {
+  return invoke<string>("chat_picture_thumb", { path });
 }
 
 /** A picture or short video a chat's tool made, as a data URL. */

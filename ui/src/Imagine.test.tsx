@@ -26,6 +26,7 @@ const api = vi.hoisted(() => ({
   runSlash: vi.fn<(line: string) => Promise<SlashEffect>>(),
   onChatEvent: vi.fn<(handler: (ev: { conversationId: string; event: ChatEvent; helper?: boolean }) => void) => Promise<() => void>>(),
   chatPicture: vi.fn<(path: string) => Promise<string>>(),
+  chatPictureThumb: vi.fn<(path: string) => Promise<string>>(),
   chatMedia: vi.fn<(path: string) => Promise<string>>(),
   saveChatMediaToLibrary: vi.fn<(path: string, prompt: string) => Promise<ImagineTile>>(),
   listChatArtifacts: vi.fn<() => Promise<ChatArtifact[]>>(),
@@ -36,6 +37,7 @@ const api = vi.hoisted(() => ({
     vi.fn<(prompt: string, aspect: string, count: number, kind: ImagineKind) => Promise<ImagineMade>>(),
   imagineCancel: vi.fn<() => Promise<boolean>>(),
   imagineImage: vi.fn<(name: string) => Promise<string>>(),
+  imagineThumb: vi.fn<(name: string) => Promise<string>>(),
   onWallNews: vi.fn<(handler: (news: WallNews) => void) => Promise<() => void>>(),
   getLibrary: vi.fn<() => Promise<LibraryPage>>(),
   getBattlenet: vi.fn<() => Promise<BattlenetPage>>(),
@@ -55,6 +57,7 @@ vi.mock("./api", async () => {
     runSlash: api.runSlash,
     onChatEvent: api.onChatEvent,
     chatPicture: api.chatPicture,
+    chatPictureThumb: api.chatPictureThumb,
     chatMedia: api.chatMedia,
     saveChatMediaToLibrary: api.saveChatMediaToLibrary,
     listChatArtifacts: api.listChatArtifacts,
@@ -64,6 +67,7 @@ vi.mock("./api", async () => {
     imagineGenerate: api.imagineGenerate,
     imagineCancel: api.imagineCancel,
     imagineImage: api.imagineImage,
+    imagineThumb: api.imagineThumb,
     onWallNews: api.onWallNews,
     getLibrary: api.getLibrary,
     getBattlenet: api.getBattlenet,
@@ -174,6 +178,8 @@ describe("Chat media generation and Library Creations", () => {
       return Promise.resolve(() => {});
     });
     api.imagineImage.mockImplementation((name) => Promise.resolve(`data:image/png;base64,${name}`));
+    api.imagineThumb.mockImplementation((name) => Promise.resolve(`data:image/png;base64,thumb-${name}`));
+    api.chatPictureThumb.mockImplementation((path) => Promise.resolve(`data:image/png;base64,thumb-${path}`));
     api.imagineCancel.mockResolvedValue(true);
     api.onWallNews.mockResolvedValue(() => {});
     api.getLibrary.mockResolvedValue({ steamFound: false, games: [] });

@@ -1222,7 +1222,9 @@ export function initScript(theme = "ops-dark") {
         case "imagine_cancel":
           return true;
         case "imagine_image":
+        case "imagine_thumb":
         case "chat_picture":
+        case "chat_picture_thumb":
         case "chat_media":
           return "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
         case "mods_icon":
