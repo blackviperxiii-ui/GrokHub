@@ -565,13 +565,16 @@ describe("Devices", () => {
     expect(screen.queryByRole("button", { name: "Try again" })).not.toBeInTheDocument();
   });
 
-  it("links Paired browsers off-state to onOpenWebAccess when provided", async () => {
+  it("keeps a single Web access entry point when Web access is off", async () => {
     api.getDevices.mockResolvedValue(OFF);
     const open = vi.fn();
     render(<Devices onOpenWebAccess={open} />);
     const pairedSection = await screen.findByRole("region", { name: "Paired browsers section" });
-    const turnOn = within(pairedSection).getByRole("button", { name: "Turn on Web access" });
-    await userEvent.click(turnOn);
+    expect(within(pairedSection).getByText(OFF_NOTE)).toBeInTheDocument();
+    expect(within(pairedSection).queryByRole("button", { name: "Turn on Web access" })).not.toBeInTheDocument();
+    const openButtons = screen.getAllByRole("button", { name: "Open Web access settings" });
+    expect(openButtons).toHaveLength(1);
+    await userEvent.click(openButtons[0]);
     expect(open).toHaveBeenCalledTimes(1);
   });
 
