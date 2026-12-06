@@ -5,6 +5,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { FilesHelpers } from "./pcFilesApi";
 
 const api = vi.hoisted(() => ({
+  pickFolder: vi.fn<(title?: string) => Promise<string | null>>(),
   getPcFiles: vi.fn(),
   setPcFilesSwitch: vi.fn(),
   setPcFolders: vi.fn(),
@@ -24,6 +25,7 @@ const api = vi.hoisted(() => ({
 }));
 
 vi.mock("./pcFilesApi", () => api);
+vi.mock("./api", () => ({ pickFolder: api.pickFolder }));
 
 vi.mock("./features/hub-mode/HubMode", () => ({
   HubMode: () => null,
@@ -216,5 +218,45 @@ describe("PcFiles", () => {
     await userEvent.click(screen.getByRole("button", { name: "Test connection" }));
     expect(api.testHomeAssistant).toHaveBeenCalled();
     expect(await screen.findByText("Connected. Home Assistant API is reachable.")).toBeVisible();
+  });
+
+  it("picks models and code folders with Browse", async () => {
+    api.getPcFiles.mockResolvedValue({ ...FRESH, modelDrop: true, resumeCode: true });
+    api.pickFolder.mockResolvedValueOnce("/picked/models").mockResolvedValueOnce("/picked/code");
+    api.setPcModelsFolder.mockResolvedValue({ ...FRESH, modelDrop: true, resumeCode: true, modelsFolder: "/picked/models" });
+    api.setPcFolders.mockResolvedValue({ ...FRESH, modelDrop: true, resumeCode: true, modelsFolder: "/picked/models", codeFolders: ["/picked/code"] });
+
+    render(<PcFiles />);
+    const browseButtons = await screen.findAllByRole("button", { name: "Browse" });
+    expect(browseButtons).toHaveLength(2);
+
+    await userEvent.click(browseButtons[0]);
+    expect(api.pickFolder).toHaveBeenNthCalledWith(1, "Choose a models folder");
+    expect(api.setPcModelsFolder).toHaveBeenCalledWith("/picked/models");
+    expect(screen.getByLabelText("Models folder")).toHaveValue("/picked/models");
+
+    await userEvent.click(browseButtons[1]);
+    expect(api.pickFolder).toHaveBeenNthCalledWith(2, "Choose a code folder");
+    expect(api.setPcFolders).toHaveBeenCalledWith("codeFolders", ["/picked/code"]);
+    expect(await screen.findByRole("button", { name: "Remove /picked/code" })).toBeVisible();
+  });
+
+  it("shows an inline errorText error without saving when a PC folder path is invalid", async () => {
+    api.getPcFiles.mockResolvedValue({ ...FRESH, modelDrop: true, resumeCode: true });
+    render(<PcFiles />);
+
+    await userEvent.type(await screen.findByLabelText("Models folder"), "relative/models");
+    await userEvent.click(screen.getByRole("button", { name: "Save folder" }));
+    expect(api.setPcModelsFolder).not.toHaveBeenCalled();
+
+    await userEvent.type(screen.getByLabelText("Add to code folders"), "./bad-code");
+    await userEvent.click(screen.getByRole("button", { name: "Add folder" }));
+    expect(api.setPcFolders).not.toHaveBeenCalled();
+
+    const alerts = await screen.findAllByRole("alert");
+    expect(alerts.map((a) => a.textContent)).toEqual([
+      "relative/models isn't a full folder path.",
+      "./bad-code isn't a full folder path.",
+    ]);
   });
 });

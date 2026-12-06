@@ -1844,6 +1844,7 @@ mod tests {
             "open_data_folder",
             "open_files_folder",
             "change_files_folder",
+            "pick_folder",
             "get_storage",
             "storage_reset",
             "storage_bring_over",

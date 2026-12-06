@@ -701,6 +701,21 @@ span.profile-avatar {
   min-width: 0;
 }
 
+.settings .card-buttons.folder-row {
+  display: flex;
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-8);
+  width: 100%;
+}
+
+.settings .card-buttons.folder-row input {
+  flex: 1 1 180px;
+  min-width: 0;
+  width: auto;
+}
+
 .ai-models .empty {
   padding: var(--space-12);
   border-radius: var(--radius-sm);

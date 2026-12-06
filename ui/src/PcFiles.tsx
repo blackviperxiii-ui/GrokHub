@@ -1,4 +1,6 @@
+import { pickFolder } from "./api";
 import { errorText } from "./errorText";
+import { checkFolderPath } from "./folderPath";
 import { useEffect, useState } from "react";
 import {
   addPcPrinter,
@@ -55,13 +57,13 @@ export function PcFiles() {
     getHomeAssistant().then(setHome, () => setHome(null));
   }, []);
 
-  async function save(job: Promise<FilesHelpers>) {
+  async function save(job: Promise<FilesHelpers>, onError: (msg: string) => void = setNote) {
     try {
       setPage(await job);
       setNote("Saved.");
       return true;
     } catch (err) {
-      setNote(errorText(err));
+      onError(errorText(err));
       return false;
     }
   }
@@ -87,7 +89,9 @@ export function PcFiles() {
           placeholder="Default: Models in your home folder"
           initial={page.modelsFolder}
           action="Save folder"
-          onAdd={(folder) => save(setPcModelsFolder(folder))}
+          browseTitle="Choose a models folder"
+          validate={(raw) => checkFolderPath(raw, { allowEmpty: true })}
+          onAdd={(folder, onError) => save(setPcModelsFolder(folder), onError)}
         />
       )}
 
@@ -99,7 +103,8 @@ export function PcFiles() {
         <FolderList
           label="Important folders"
           folders={page.importantFolders}
-          onSave={(list) => save(setPcFolders("importantFolders", list))}
+          browseTitle="Choose an important folder"
+          onSave={(list, onError) => save(setPcFolders("importantFolders", list), onError)}
         />
       )}
 
@@ -112,7 +117,8 @@ export function PcFiles() {
           <FolderList
             label="Code folders"
             folders={page.codeFolders}
-            onSave={(list) => save(setPcFolders("codeFolders", list))}
+            browseTitle="Choose a code folder"
+            onSave={(list, onError) => save(setPcFolders("codeFolders", list), onError)}
           />
           <ResumeList folders={page.codeFolders} onNote={setNote} />
         </>
@@ -286,6 +292,8 @@ function AddRow({
   initial,
   action,
   clearOnAdd = false,
+  browseTitle,
+  validate,
   onAdd,
 }: {
   label: string;
@@ -293,35 +301,101 @@ function AddRow({
   initial: string;
   action: string;
   clearOnAdd?: boolean;
-  onAdd: (text: string) => Promise<boolean>;
+  browseTitle?: string;
+  validate?: (raw: string) => string;
+  onAdd: (text: string, onError: (msg: string) => void) => Promise<boolean>;
 }) {
   const [text, setText] = useState(initial);
+  const [seenInitial, setSeenInitial] = useState(initial);
+  const [rowError, setRowError] = useState<string | null>(null);
+  const [picking, setPicking] = useState(false);
+
+  if (initial !== seenInitial) {
+    setSeenInitial(initial);
+    if (text === seenInitial) setText(initial);
+  }
+
+  async function submit(raw: string, fromBrowse = false) {
+    let clean = raw;
+    if (validate) {
+      try {
+        clean = validate(raw);
+      } catch (err) {
+        setRowError(errorText(err));
+        return;
+      }
+    }
+    setRowError(null);
+    const ok = await onAdd(clean, setRowError);
+    if (ok && clearOnAdd) {
+      setText("");
+    } else if (ok && fromBrowse) {
+      setText(clean);
+    }
+  }
+
+  async function browse() {
+    if (!browseTitle || picking) return;
+    setPicking(true);
+    try {
+      const picked = await pickFolder(browseTitle);
+      if (!picked) return;
+      const valid = validate ? validate(picked) : picked.trim();
+      setRowError(null);
+      setText(valid);
+      await submit(valid, true);
+    } catch (err) {
+      setRowError(errorText(err));
+    } finally {
+      setPicking(false);
+    }
+  }
+
   return (
-    <div className="card-buttons">
-      <input aria-label={label} placeholder={placeholder} value={text} onChange={(e) => setText(e.target.value)} />
-      <button
-        type="button"
-        disabled={!text.trim() && clearOnAdd}
-        onClick={() =>
-          void onAdd(text).then((ok) => {
-            if (ok && clearOnAdd) setText("");
-          })
-        }
-      >
-        {action}
-      </button>
-    </div>
+    <>
+      <div className={browseTitle ? "card-buttons folder-row" : "card-buttons"}>
+        <input
+          aria-label={label}
+          placeholder={placeholder}
+          value={text}
+          aria-invalid={rowError ? true : undefined}
+          onChange={(e) => {
+            setText(e.target.value);
+            if (rowError) setRowError(null);
+          }}
+        />
+        {browseTitle && (
+          <button type="button" onClick={() => void browse()} disabled={picking}>
+            {picking ? "Choosing…" : "Browse"}
+          </button>
+        )}
+        <button
+          type="button"
+          disabled={!text.trim() && clearOnAdd}
+          onClick={() => void submit(text)}
+        >
+          {action}
+        </button>
+      </div>
+      {rowError && (
+        <p className="note warn" role="alert">
+          {rowError}
+        </p>
+      )}
+    </>
   );
 }
 
 function FolderList({
   label,
   folders,
+  browseTitle,
   onSave,
 }: {
   label: string;
   folders: string[];
-  onSave: (list: string[]) => Promise<boolean>;
+  browseTitle: string;
+  onSave: (list: string[], onError?: (msg: string) => void) => Promise<boolean>;
 }) {
   return (
     <>
@@ -345,7 +419,9 @@ function FolderList({
         initial=""
         action="Add folder"
         clearOnAdd
-        onAdd={(path) => onSave([...folders, path])}
+        browseTitle={browseTitle}
+        validate={(raw) => checkFolderPath(raw, { allowEmpty: false })}
+        onAdd={(path, onError) => onSave([...folders, path], onError)}
       />
     </>
   );

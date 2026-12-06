@@ -1,8 +1,9 @@
 import { errorText } from "./errorText";
-import { useState, type FormEvent } from "react";
-import { saveDefaults, type Approvals, type Settings } from "./api";
+import { useId, useState, type FormEvent } from "react";
+import { pickFolder, saveDefaults, type Approvals, type Settings } from "./api";
 import { APPROVALS, APPROVALS_LABEL } from "./approvals";
 import { PRODUCT_NAME } from "./brand";
+import { checkFolderPath } from "./folderPath";
 import { Toggle } from "./Toggle";
 
 const SHOW_THINKING = "Show thinking";
@@ -20,9 +21,12 @@ export function Defaults({
   readOnly?: boolean;
   onSaved?: (next: Settings) => void;
 }) {
+  const workId = useId();
   const [workspace, setWorkspace] = useState(settings.workspace);
   const [approvals, setApprovals] = useState<Approvals>(settings.approvals);
   const [thinking, setThinking] = useState(Boolean(settings.showThinking));
+  const [workError, setWorkError] = useState<string | null>(null);
+  const [picking, setPicking] = useState(false);
   const [note, setNote] = useState<string | null>(null);
   // Settings stays mounted while hidden and reads the settings again each time
   // it shows. A field edited here and not saved keeps the edit; an untouched
@@ -52,7 +56,12 @@ export function Defaults({
     );
   }
 
-  async function persist(nextWorkspace: string, nextApprovals: Approvals, nextThinking: boolean) {
+  async function persist(
+    nextWorkspace: string,
+    nextApprovals: Approvals,
+    nextThinking: boolean,
+    fromWorkspace = false,
+  ) {
     try {
       const next = await saveDefaults(
         nextWorkspace.trim(),
@@ -63,34 +72,79 @@ export function Defaults({
       setWorkspace(next.workspace);
       setApprovals(next.approvals);
       setThinking(Boolean(next.showThinking));
+      if (fromWorkspace) setWorkError(null);
       onSaved?.(next);
       setNote("Defaults saved.");
     } catch (err) {
-      setNote(errorText(err));
+      const message = errorText(err);
+      if (fromWorkspace) {
+        setWorkError(message);
+      } else {
+        setNote(message);
+      }
     }
   }
 
   function saveWorkspace(event?: FormEvent) {
     event?.preventDefault();
-    const trimmed = workspace.trim();
-    if (trimmed === settings.workspace) {
-      setWorkspace(trimmed);
+    let valid: string;
+    try {
+      valid = checkFolderPath(workspace, { allowEmpty: true });
+    } catch (err) {
+      setWorkError(errorText(err));
       return;
     }
-    void persist(trimmed, approvals, thinking);
+    setWorkError(null);
+    if (valid === settings.workspace) {
+      setWorkspace(valid);
+      return;
+    }
+    void persist(valid, approvals, thinking, true);
+  }
+
+  async function browseWorkspace() {
+    if (picking) return;
+    setPicking(true);
+    try {
+      const picked = await pickFolder("Choose a work folder");
+      if (!picked) return;
+      const valid = checkFolderPath(picked, { allowEmpty: false });
+      setWorkError(null);
+      setWorkspace(valid);
+      if (valid !== settings.workspace) {
+        await persist(valid, approvals, thinking, true);
+      }
+    } catch (err) {
+      setWorkError(errorText(err));
+    } finally {
+      setPicking(false);
+    }
   }
 
   return (
     <form onSubmit={saveWorkspace}>
-      <label>
-        Work folder
+      <label htmlFor={workId}>Work folder</label>
+      <div className="card-buttons folder-row">
         <input
+          id={workId}
           value={workspace}
           placeholder={settings.workspacePath}
-          onChange={(e) => setWorkspace(e.target.value)}
+          aria-invalid={workError ? true : undefined}
+          onChange={(e) => {
+            setWorkspace(e.target.value);
+            if (workError) setWorkError(null);
+          }}
           onBlur={() => saveWorkspace()}
         />
-      </label>
+        <button type="button" onClick={() => void browseWorkspace()} disabled={picking}>
+          {picking ? "Choosing…" : "Browse"}
+        </button>
+      </div>
+      {workError && (
+        <p className="note warn" role="alert">
+          {workError}
+        </p>
+      )}
       <p className="note">
         {PRODUCT_NAME} works in <code>{settings.workspacePath}</code>.
       </p>
