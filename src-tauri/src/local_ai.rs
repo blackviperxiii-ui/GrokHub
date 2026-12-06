@@ -15,7 +15,9 @@
 //! switches and the app lists go to `local/governor.json`, which the cabin's
 //! governor reads.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use nyx_agent::route::{
     local_autoconfig, local_gov, local_live, local_perf, local_sidecar, local_task,
@@ -30,6 +32,9 @@ use serde::{Deserialize, Serialize};
 use crate::local_engine::{self, DraftOffer, DraftProgress, EngineInfo};
 
 pub const FILE: &str = "local_ai.json";
+pub const HARDWARE_CACHE_FILE: &str = "local-ai-hardware-cache.json";
+pub const HARDWARE_CACHE_VERSION: u32 = 1;
+pub const HARDWARE_CACHE_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 
 const CTX_MIN: u32 = 2_048;
 const CTX_MAX: u32 = 131_072;
@@ -302,7 +307,7 @@ pub fn save(config_dir: &Path, config: &LocalAiConfig) -> Result<(), String> {
 }
 
 /// Which reader found the GPUs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GpuReader {
     NvidiaSmi,
     /// Linux DRM or the Windows display-adapter registry.
@@ -312,7 +317,7 @@ pub enum GpuReader {
 }
 
 /// One hardware read. `None` is a reading that failed.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Machine {
     pub gpus: Vec<Gpu>,
     pub reader: GpuReader,
@@ -323,6 +328,250 @@ pub struct Machine {
     pub llama_build: Option<u32>,
     pub disk_kind: lp::DiskKind,
     pub ram_speed_mhz: Option<u32>,
+}
+
+/// Stable GPU identity fields used to detect hardware/driver changes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GpuFingerprint {
+    pub name: String,
+    pub driver: String,
+    pub vram_mb: u64,
+}
+
+/// Cheap hardware fingerprint stored alongside the cached machine profile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HardwareFingerprint {
+    pub gpus: Vec<GpuFingerprint>,
+    pub ram_mb: Option<u64>,
+}
+
+impl HardwareFingerprint {
+    pub fn from_gpus_ram(gpus: &[Gpu], ram_mb: Option<u64>) -> Self {
+        Self {
+            gpus: gpus
+                .iter()
+                .map(|g| GpuFingerprint {
+                    name: g.name.clone(),
+                    driver: g.driver.clone(),
+                    vram_mb: g.vram_mb,
+                })
+                .collect(),
+            ram_mb,
+        }
+    }
+
+    pub fn from_machine(machine: &Machine) -> Self {
+        Self::from_gpus_ram(&machine.gpus, machine.ram_mb)
+    }
+}
+
+/// On-disk + in-memory cached hardware profile so opening Local AI doesn't rescan.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CachedHardware {
+    pub version: u32,
+    pub scanned_at_ms: u64,
+    pub fingerprint: HardwareFingerprint,
+    pub machine: Machine,
+}
+
+static HARDWARE_MEM_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedHardware>>> = OnceLock::new();
+static BG_RESCANS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+
+fn mem_cache() -> &'static Mutex<HashMap<PathBuf, CachedHardware>> {
+    HARDWARE_MEM_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn bg_rescans() -> &'static Mutex<HashSet<PathBuf>> {
+    BG_RESCANS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+pub fn hardware_cache_path(config_dir: &Path) -> PathBuf {
+    config_dir.join(HARDWARE_CACHE_FILE)
+}
+
+fn read_disk_cache(config_dir: &Path) -> Option<CachedHardware> {
+    let raw = std::fs::read_to_string(hardware_cache_path(config_dir)).ok()?;
+    let cached: CachedHardware = serde_json::from_str(&raw).ok()?;
+    (cached.version == HARDWARE_CACHE_VERSION).then_some(cached)
+}
+
+fn write_cache(config_dir: &Path, entry: &CachedHardware) {
+    {
+        let mut guard = mem_cache().lock().unwrap_or_else(|e| e.into_inner());
+        guard.insert(config_dir.to_path_buf(), entry.clone());
+    }
+    let _ = std::fs::create_dir_all(config_dir);
+    let path = hardware_cache_path(config_dir);
+    if let Ok(json) = serde_json::to_string_pretty(entry) {
+        let tmp = config_dir.join(format!("{HARDWARE_CACHE_FILE}.tmp"));
+        if std::fs::write(&tmp, &json).is_ok() && std::fs::rename(&tmp, &path).is_ok() {
+            return;
+        }
+        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::write(&path, json);
+    }
+}
+
+fn load_cached_hardware(config_dir: &Path) -> Option<CachedHardware> {
+    if let Some(hit) = mem_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(config_dir)
+        .filter(|c| c.version == HARDWARE_CACHE_VERSION)
+        .cloned()
+    {
+        return Some(hit);
+    }
+    let disk = read_disk_cache(config_dir)?;
+    mem_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(config_dir.to_path_buf(), disk.clone());
+    Some(disk)
+}
+
+/// Drops both in-memory and on-disk cached hardware for `config_dir`.
+pub fn invalidate_hardware_cache(config_dir: &Path) {
+    mem_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(config_dir);
+    let _ = std::fs::remove_file(hardware_cache_path(config_dir));
+}
+
+/// Invalidates the hardware cache when an error indicates VRAM exhaustion or a
+/// model-load failure that may stem from a stale GPU/driver profile.
+pub fn maybe_invalidate_on_load_error(config_dir: &Path, err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    let vram_or_load = lower.contains("vram")
+        || lower.contains("out of memory")
+        || lower.contains("not enough memory")
+        || lower.contains("oom")
+        || lower.contains("cudamalloc")
+        || lower.contains("failed to load")
+        || lower.contains("vulkan");
+    if vram_or_load {
+        invalidate_hardware_cache(config_dir);
+        true
+    } else {
+        false
+    }
+}
+
+/// Returns a cached [`Machine`] immediately if present, scheduling a non-blocking
+/// background refresh once per `config_dir` when older than [`HARDWARE_CACHE_TTL_MS`].
+pub(crate) fn cached_machine_with(
+    config_dir: &Path,
+    now_ms: u64,
+    mut full_scan: impl FnMut() -> Machine,
+    mut schedule_bg: impl FnMut(),
+) -> Machine {
+    if let Some(cached) = load_cached_hardware(config_dir) {
+        if now_ms.saturating_sub(cached.scanned_at_ms) >= HARDWARE_CACHE_TTL_MS {
+            let mut active = bg_rescans().lock().unwrap_or_else(|e| e.into_inner());
+            if active.insert(config_dir.to_path_buf()) {
+                drop(active);
+                schedule_bg();
+            }
+        }
+        return cached.machine;
+    }
+    let machine = full_scan();
+    let entry = CachedHardware {
+        version: HARDWARE_CACHE_VERSION,
+        scanned_at_ms: now_ms,
+        fingerprint: HardwareFingerprint::from_machine(&machine),
+        machine: machine.clone(),
+    };
+    write_cache(config_dir, &entry);
+    machine
+}
+
+/// Reads cached hardware profile from memory/disk or scans once on cache miss.
+pub fn cached_machine(config_dir: &Path) -> Machine {
+    cached_machine_with(
+        config_dir,
+        nyx_core::now_ms(),
+        || read_machine(config_dir),
+        || {
+            let dir_bg = config_dir.to_path_buf();
+            std::thread::spawn(move || {
+                let _ = force_rescan_machine(&dir_bg);
+                bg_rescans()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&dir_bg);
+            });
+        },
+    )
+}
+
+/// Forces an immediate full hardware rescan and updates both caches.
+pub fn force_rescan_machine(config_dir: &Path) -> Machine {
+    let machine = read_machine(config_dir);
+    let entry = CachedHardware {
+        version: HARDWARE_CACHE_VERSION,
+        scanned_at_ms: nyx_core::now_ms(),
+        fingerprint: HardwareFingerprint::from_machine(&machine),
+        machine: machine.clone(),
+    };
+    write_cache(config_dir, &entry);
+    machine
+}
+
+/// Checks whether the cache is missing, expired, or has a different fingerprint;
+/// runs `full_scan` only when needed. Returns `true` if a rescan ran.
+pub(crate) fn check_fingerprint_with(
+    config_dir: &Path,
+    now_ms: u64,
+    read_fp: impl FnOnce() -> HardwareFingerprint,
+    full_scan: impl FnOnce() -> Machine,
+) -> bool {
+    let Some(cached) = load_cached_hardware(config_dir) else {
+        let machine = full_scan();
+        let entry = CachedHardware {
+            version: HARDWARE_CACHE_VERSION,
+            scanned_at_ms: now_ms,
+            fingerprint: HardwareFingerprint::from_machine(&machine),
+            machine,
+        };
+        write_cache(config_dir, &entry);
+        return true;
+    };
+    let stale = now_ms.saturating_sub(cached.scanned_at_ms) >= HARDWARE_CACHE_TTL_MS;
+    if !stale && read_fp() == cached.fingerprint {
+        return false;
+    }
+    let machine = full_scan();
+    let entry = CachedHardware {
+        version: HARDWARE_CACHE_VERSION,
+        scanned_at_ms: now_ms,
+        fingerprint: HardwareFingerprint::from_machine(&machine),
+        machine,
+    };
+    write_cache(config_dir, &entry);
+    true
+}
+
+fn read_cheap_fingerprint() -> HardwareFingerprint {
+    let unified = cfg!(all(target_os = "macos", target_arch = "aarch64"));
+    let gpus = if unified {
+        Vec::new()
+    } else {
+        read_gpus().0
+    };
+    HardwareFingerprint::from_gpus_ram(&gpus, ram_mb())
+}
+
+/// Runs the lightweight startup fingerprint check off the UI thread.
+pub fn check_fingerprint_at_startup(config_dir: &Path) -> bool {
+    check_fingerprint_with(
+        config_dir,
+        nyx_core::now_ms(),
+        read_cheap_fingerprint,
+        || read_machine(config_dir),
+    )
 }
 
 impl Machine {
@@ -766,7 +1015,10 @@ pub fn set_preferred(config_dir: &Path, preferred: &str) -> Result<LocalAiView, 
     local_sidecar::set_keep_loaded(true);
     match local_sidecar::ensure_global(config_dir) {
         Ok(()) => set_manual_load_error(None),
-        Err(err) => set_manual_load_error(Some(err)),
+        Err(err) => {
+            maybe_invalidate_on_load_error(config_dir, &err);
+            set_manual_load_error(Some(err));
+        }
     }
     Ok(refreshed(config_dir))
 }
@@ -960,14 +1212,26 @@ fn with_files_added_since(config_dir: &Path, mut page: LocalAiConfig) -> LocalAi
     page
 }
 
-/// Everything the page shows. Runs the hardware readers.
+/// Everything the page shows. Uses the cached hardware profile when fresh.
 pub fn view(config_dir: &Path) -> LocalAiView {
-    let machine = read_machine(config_dir);
+    let machine = cached_machine(config_dir);
+    view_for_machine(config_dir, &machine)
+}
+
+/// Re-runs the full hardware scan, updates the cache, and rebuilds the view.
+pub fn rescan(config_dir: &Path) -> LocalAiView {
+    let machine = force_rescan_machine(config_dir);
+    let v = view_for_machine(config_dir, &machine);
+    refresh_tray(&v.status);
+    v
+}
+
+fn view_for_machine(config_dir: &Path, machine: &Machine) -> LocalAiView {
     let found = found_models(config_dir);
     let set_up = local_sidecar::resolve_paths(config_dir).is_some();
     view_with(
         config_dir,
-        &machine,
+        machine,
         &found,
         local_engine::engine_info(config_dir),
         set_up,
@@ -1078,7 +1342,11 @@ pub fn speed_test(config_dir: &Path) -> Result<String, String> {
     if local_sidecar::resolve_paths(config_dir).is_none() {
         return Err("Set up a local engine and model first, then run the speed test.".into());
     }
-    nyx_agent::route::local_bench::run_for_ui()
+    let result = nyx_agent::route::local_bench::run_for_ui();
+    if let Err(err) = &result {
+        maybe_invalidate_on_load_error(config_dir, err);
+    }
+    result
 }
 
 /// Why the speed test won't run while Use Local AI on this computer is off.
@@ -1187,12 +1455,13 @@ pub fn tray_label(status: &Status) -> String {
 
 pub const TRAY_CHECKING: &str = "Local AI: checking…";
 
-/// Keeps the tray's state line so a save can update it, and fills it in off
-/// the main thread (the hardware read runs commands).
+/// Keeps the tray's state line so a save can update it, and verifies the
+/// hardware fingerprint once at startup off the main thread.
 #[cfg(desktop)]
 pub fn start_tray(item: tauri::menu::MenuItem<tauri::Wry>, config_dir: PathBuf) {
     if TRAY_ITEM.set(item).is_ok() {
         std::thread::spawn(move || {
+            check_fingerprint_at_startup(&config_dir);
             refreshed(&config_dir);
         });
     }

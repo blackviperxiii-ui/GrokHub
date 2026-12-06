@@ -200,6 +200,15 @@ pub(crate) async fn get_local_ai(
 }
 
 #[tauri::command]
+pub(crate) async fn rescan_local_ai(
+    state: State<'_, ShellState>,
+) -> Result<local_ai::LocalAiView, String> {
+    capabilities::needs(capabilities::current().local_ai, "Local AI")?;
+    let dir = state.config_dir.clone();
+    off_main(move || local_ai::rescan(&dir)).await
+}
+
+#[tauri::command]
 pub(crate) async fn save_local_ai(
     state: State<'_, ShellState>,
     config: local_ai::LocalAiConfig,

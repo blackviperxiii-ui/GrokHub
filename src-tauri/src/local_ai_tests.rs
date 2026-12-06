@@ -855,3 +855,212 @@ fn the_machine_reading_files_bench_speeds_under_the_key_the_engine_uses() {
         "cpu:0:8192:Unknown"
     );
 }
+
+fn test_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "grokhub-local-ai-{tag}-{}-{}",
+        std::process::id(),
+        nyx_core::now_ms()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn cached_machine_does_not_call_scanner_when_cache_is_fresh() {
+    let dir = test_dir("hw-cache-fresh");
+    let expected = machine(vec![gpu("NVIDIA GeForce RTX 4070", 12_282)], 32_768);
+    let now = 1_700_000_000_000u64;
+    let mut scans = 0usize;
+    let mut bg_scheduled = 0usize;
+
+    let first = cached_machine_with(
+        &dir,
+        now,
+        || {
+            scans += 1;
+            expected.clone()
+        },
+        || bg_scheduled += 1,
+    );
+    assert_eq!(scans, 1);
+    assert_eq!(bg_scheduled, 0);
+    assert_eq!(first, expected);
+    assert!(hardware_cache_path(&dir).is_file());
+
+    // Subsequent open reads from memory cache: 0 scanner calls.
+    let second = cached_machine_with(
+        &dir,
+        now + 60_000,
+        || {
+            scans += 1;
+            expected.clone()
+        },
+        || bg_scheduled += 1,
+    );
+    assert_eq!(scans, 1);
+    assert_eq!(bg_scheduled, 0);
+    assert_eq!(second, expected);
+
+    // Simulate fresh process by dropping in-memory entry; still hits disk cache with 0 scans.
+    mem_cache().lock().unwrap().remove(&dir);
+    let third = cached_machine_with(
+        &dir,
+        now + 120_000,
+        || {
+            scans += 1;
+            expected.clone()
+        },
+        || bg_scheduled += 1,
+    );
+    assert_eq!(scans, 1);
+    assert_eq!(bg_scheduled, 0);
+    assert_eq!(third, expected);
+
+    invalidate_hardware_cache(&dir);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn fingerprint_change_triggers_rescan() {
+    let dir = test_dir("hw-cache-fp");
+    let now = 1_700_000_000_000u64;
+    let mut g_old = gpu("NVIDIA GeForce RTX 4070", 12_282);
+    g_old.driver = "550.54".into();
+    let m_old = machine(vec![g_old], 32_768);
+
+    let mut scans = 0usize;
+    cached_machine_with(
+        &dir,
+        now,
+        || {
+            scans += 1;
+            m_old.clone()
+        },
+        || {},
+    );
+    assert_eq!(scans, 1);
+
+    // Same fingerprint: skips full scan.
+    let same = check_fingerprint_with(
+        &dir,
+        now + 5_000,
+        || HardwareFingerprint::from_machine(&m_old),
+        || {
+            scans += 1;
+            m_old.clone()
+        },
+    );
+    assert!(!same);
+    assert_eq!(scans, 1);
+
+    // Driver version changed: triggers rescan and updates disk cache.
+    let mut g_new = gpu("NVIDIA GeForce RTX 4070", 12_282);
+    g_new.driver = "560.94".into();
+    let m_new = machine(vec![g_new], 32_768);
+    let changed = check_fingerprint_with(
+        &dir,
+        now + 10_000,
+        || HardwareFingerprint::from_machine(&m_new),
+        || {
+            scans += 1;
+            m_new.clone()
+        },
+    );
+    assert!(changed);
+    assert_eq!(scans, 2);
+    assert_eq!(
+        cached_machine_with(&dir, now + 15_000, || panic!("should use updated cache"), || {}),
+        m_new
+    );
+
+    invalidate_hardware_cache(&dir);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn weekly_ttl_returns_cached_immediately_and_schedules_background_rescan() {
+    let dir = test_dir("hw-cache-ttl");
+    let now = 1_700_000_000_000u64;
+    let m = machine(vec![gpu("NVIDIA GeForce RTX 4070", 12_282)], 32_768);
+    cached_machine_with(&dir, now, || m.clone(), || {});
+
+    let mut bg = 0usize;
+    let mut fg_scans = 0usize;
+    let out = cached_machine_with(
+        &dir,
+        now + HARDWARE_CACHE_TTL_MS + 1,
+        || {
+            fg_scans += 1;
+            m.clone()
+        },
+        || bg += 1,
+    );
+    assert_eq!(out, m);
+    assert_eq!(fg_scans, 0, "stale weekly cache must return immediately without blocking");
+    assert_eq!(bg, 1, "background rescan should be scheduled once");
+
+    // Second open while background rescan is in flight must not duplicate the background job.
+    cached_machine_with(&dir, now + HARDWARE_CACHE_TTL_MS + 2, || m.clone(), || bg += 1);
+    assert_eq!(bg, 1);
+
+    bg_rescans().lock().unwrap().remove(&dir);
+    invalidate_hardware_cache(&dir);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn vram_or_model_load_error_invalidates_cache() {
+    let dir = test_dir("hw-cache-vram-err");
+    let now = 1_700_000_000_000u64;
+    let m = machine(vec![gpu("NVIDIA GeForce RTX 4070", 12_282)], 32_768);
+    cached_machine_with(&dir, now, || m.clone(), || {});
+    assert!(hardware_cache_path(&dir).is_file());
+
+    assert!(!maybe_invalidate_on_load_error(&dir, "Network timeout"));
+    assert!(hardware_cache_path(&dir).is_file());
+
+    assert!(maybe_invalidate_on_load_error(
+        &dir,
+        "cudaMalloc failed: out of memory allocating VRAM"
+    ));
+    assert!(!hardware_cache_path(&dir).exists());
+
+    let mut scans = 0usize;
+    cached_machine_with(
+        &dir,
+        now + 1000,
+        || {
+            scans += 1;
+            m.clone()
+        },
+        || {},
+    );
+    assert_eq!(scans, 1, "cache miss after invalidation must rescan");
+
+    invalidate_hardware_cache(&dir);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn measure_hardware_cache_before_after_timings() {
+    let dir = test_dir("hw-cache-timing");
+    let uncached_start = std::time::Instant::now();
+    let scanned = force_rescan_machine(&dir);
+    let uncached_elapsed = uncached_start.elapsed();
+
+    let cached_start = std::time::Instant::now();
+    let hit = cached_machine(&dir);
+    let cached_elapsed = cached_start.elapsed();
+
+    assert_eq!(scanned.gpus.len(), hit.gpus.len());
+    eprintln!(
+        "TIMING_HW_CACHE: uncached_scan_ms={:.3}, cached_hit_ms={:.3}",
+        uncached_elapsed.as_secs_f64() * 1000.0,
+        cached_elapsed.as_secs_f64() * 1000.0
+    );
+
+    invalidate_hardware_cache(&dir);
+    let _ = std::fs::remove_dir_all(dir);
+}

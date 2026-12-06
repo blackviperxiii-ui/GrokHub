@@ -3401,9 +3401,14 @@ export type LocalDrafterEvent = {
   message: string | null;
 };
 
-/** Reads the hardware, so it can take a moment. */
+/** Reads the hardware profile (uses disk cache when fresh). */
 export function getLocalAi(): Promise<LocalAiView> {
   return invoke<LocalAiView>("get_local_ai");
+}
+
+/** Forces a full hardware rescan and refreshes the cache. */
+export function rescanLocalAi(): Promise<LocalAiView> {
+  return invoke<LocalAiView>("rescan_local_ai");
 }
 
 export function saveLocalAi(config: LocalAiConfig): Promise<LocalAiView> {

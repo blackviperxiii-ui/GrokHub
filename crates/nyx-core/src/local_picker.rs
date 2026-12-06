@@ -23,7 +23,7 @@ pub const T5_BUDGET_MB: u64 = 24_576;
 
 /// What the CPU can run. llama.cpp's x86 builds need AVX at least; models
 /// marked `needs_avx2` need AVX2.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CpuSimd {
     Avx2,
     AvxOnly,
