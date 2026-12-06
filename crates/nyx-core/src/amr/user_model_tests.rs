@@ -316,8 +316,9 @@ fn forget_leaves_recall_the_index_and_the_hub_snapshot() {
 fn forget_then_undo_restores_row_and_search_index() {
     let tmp = Tmp::new("undo-forget");
     let store = tmp.store();
-    let keep = note_chat(&store, &chat("I like dark roast coffee", 1), NOW);
+    let keep = note_chat(&store, &chat("I like dark roast coffee", 1), NOW).unwrap();
     let gone = note_chat(&store, &chat("Keel is on Wednesdays", 2), NOW)
+        .unwrap()
         .id()
         .unwrap()
         .to_string();
