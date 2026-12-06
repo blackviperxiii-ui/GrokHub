@@ -81,7 +81,7 @@ describe("SendHoldBar", () => {
     render(<SendHoldBar item={hold()} />);
 
     await user.click(screen.getByRole("button", { name: "Undo" }));
-    expect(await screen.findByRole("alert")).toHaveTextContent("Error: hold already left");
+    expect(await screen.findByRole("alert")).toHaveTextContent("hold already left");
     expect(screen.getByRole("button", { name: "Undo" })).toBeEnabled();
   });
 });

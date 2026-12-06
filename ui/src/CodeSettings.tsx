@@ -1,3 +1,4 @@
+import { errorText } from "./errorText";
 import { useEffect, useEffectEvent, useState } from "react";
 import {
   codeDeployPlan,
@@ -43,7 +44,7 @@ export function ShipSettings() {
   useEffect(() => {
     getCodeShip().then(
       (next) => refresh(next),
-      (err) => setNote(String(err)),
+      (err) => setNote(errorText(err)),
     );
   }, []);
 
@@ -55,7 +56,7 @@ export function ShipSettings() {
       setBase(saved.autoBase);
       setExtra(saved.extraProtected.join(", "));
     } catch (err) {
-      setNote(String(err));
+      setNote(errorText(err));
     }
   }
 
@@ -123,7 +124,7 @@ export function DeploySettings() {
   useEffect(() => {
     codeDeployPlan().then(
       (next) => refresh(next),
-      (err) => setNote(String(err)),
+      (err) => setNote(errorText(err)),
     );
   }, []);
 
@@ -136,7 +137,7 @@ export function DeploySettings() {
       setPlan(next);
       setCommand(next.command);
     } catch (err) {
-      setNote(String(err));
+      setNote(errorText(err));
     } finally {
       setBusy(false);
     }
@@ -194,7 +195,7 @@ export function VstackSettings() {
   useEffect(() => {
     vstackSyncStatus().then(
       (next) => setStatus(next),
-      (err) => setNote(String(err)),
+      (err) => setNote(errorText(err)),
     );
   }, []);
 
@@ -205,7 +206,7 @@ export function VstackSettings() {
       const next = await vstackSyncNow();
       setStatus(next);
     } catch (err) {
-      setNote(String(err));
+      setNote(errorText(err));
     } finally {
       setBusy(false);
     }

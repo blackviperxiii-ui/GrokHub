@@ -1,3 +1,4 @@
+import { errorText } from "./errorText";
 import { useState } from "react";
 import { setTheme, type Theme } from "./api";
 import { LookRows } from "./AutoSetup";
@@ -40,7 +41,7 @@ export function Appearance({
       setNote(null);
     } catch (err) {
       applyTheme(theme);
-      setNote(String(err));
+      setNote(errorText(err));
     }
   }
 

@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { PRODUCT_NAME } from "./brand";
+import { errorText } from "./errorText";
 import {
   getLocalModelNews,
   localModelNewsCheckNow,
@@ -22,7 +23,7 @@ export function LocalModelsSource() {
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
-    getLocalModelNews().then(setPage, (err: unknown) => setError(String(err)));
+    getLocalModelNews().then(setPage, (err: unknown) => setError(errorText(err)));
   }, []);
 
   // A check runs off the page: read its note again until it has finished.
@@ -30,7 +31,7 @@ export function LocalModelsSource() {
   useEffect(() => {
     if (!checking) return;
     const timer = setTimeout(() => {
-      getLocalModelNews().then(setPage, (err: unknown) => setError(String(err)));
+      getLocalModelNews().then(setPage, (err: unknown) => setError(errorText(err)));
     }, POLL_MS);
     return () => clearTimeout(timer);
   }, [checking, page]);
@@ -41,7 +42,7 @@ export function LocalModelsSource() {
     try {
       setPage(await work());
     } catch (err) {
-      setError(String(err));
+      setError(errorText(err));
     } finally {
       setBusy(false);
     }

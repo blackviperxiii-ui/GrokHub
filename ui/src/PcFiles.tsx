@@ -1,3 +1,4 @@
+import { errorText } from "./errorText";
 import { useEffect, useState } from "react";
 import {
   addPcPrinter,
@@ -50,7 +51,7 @@ export function PcFiles() {
   const [note, setNote] = useState<string | null>(null);
 
   useEffect(() => {
-    getPcFiles().then(setPage, (err) => setNote(String(err)));
+    getPcFiles().then(setPage, (err) => setNote(errorText(err)));
     getHomeAssistant().then(setHome, () => setHome(null));
   }, []);
 
@@ -60,7 +61,7 @@ export function PcFiles() {
       setNote("Saved.");
       return true;
     } catch (err) {
-      setNote(String(err));
+      setNote(errorText(err));
       return false;
     }
   }
@@ -217,7 +218,7 @@ function HomeAssistantPanel({
       onNote("Saved.");
       return true;
     } catch (err) {
-      onNote(String(err));
+      onNote(errorText(err));
       return false;
     } finally {
       setBusy(false);
@@ -266,7 +267,7 @@ function HomeAssistantPanel({
               setBusy(true);
               testHomeAssistant()
                 .then((msg) => onNote(msg))
-                .catch((err) => onNote(String(err)))
+                .catch((err) => onNote(errorText(err)))
                 .finally(() => setBusy(false));
             }}
           >
@@ -364,7 +365,7 @@ function TidyReview({ onNote }: { onNote: (note: string | null) => void }) {
       setAsking(false);
       onNote(found.length === 0 ? "Nothing in Downloads looks ready to go." : null);
     } catch (err) {
-      onNote(String(err));
+      onNote(errorText(err));
     }
   }
 
@@ -375,7 +376,7 @@ function TidyReview({ onNote }: { onNote: (note: string | null) => void }) {
       setRows(null);
       setAsking(false);
     } catch (err) {
-      onNote(String(err));
+      onNote(errorText(err));
       setAsking(false);
     }
   }
@@ -448,7 +449,7 @@ function ResumeList({ folders, onNote }: { folders: string[]; onNote: (note: str
               setRows(r);
               onNote(r.length === 0 ? "Nothing waiting in those folders." : null);
             },
-            (err) => onNote(String(err)),
+            (err) => onNote(errorText(err)),
           )
         }
       >
@@ -511,7 +512,7 @@ function NetLog({
               },
               (err) => {
                 setTesting(false);
-                onNote(String(err));
+                onNote(errorText(err));
               },
             );
           }}
@@ -523,7 +524,7 @@ function NetLog({
           onClick={() =>
             void pcNetCsv().then(
               (path) => onNote(`Saved the log to ${path}.`),
-              (err) => onNote(String(err)),
+              (err) => onNote(errorText(err)),
             )
           }
         >

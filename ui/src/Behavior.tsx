@@ -1,3 +1,4 @@
+import { errorText } from "./errorText";
 import { useEffect, useEffectEvent, useState, type FormEvent } from "react";
 import { getBehavior, saveBehavior, type Behavior as Shape, type BehaviorPage, type Lane } from "./api";
 import { PRODUCT_NAME } from "./brand";
@@ -75,7 +76,7 @@ export function Behavior({
   useEffect(() => {
     getBehavior().then(
       (next) => refresh(next),
-      (err) => setNote(String(err)),
+      (err) => setNote(errorText(err)),
     );
   }, []);
 
@@ -117,7 +118,7 @@ export function Behavior({
       if (saved.closeToTray !== loaded.closeToTray) onCloseToTray?.(saved.closeToTray);
       setNote(done);
     } catch (err) {
-      setNote(String(err));
+      setNote(errorText(err));
     }
   }
 

@@ -1,3 +1,4 @@
+import { errorText } from "./errorText";
 import { Fragment, useEffect, useRef, useState, type MouseEvent } from "react";
 import { ConfirmRow } from "./ui";
 import {
@@ -52,7 +53,7 @@ export function Scopes() {
         if (ticket === latest.current) setView(got);
       }, failed);
     };
-    load((err) => setStatus(String(err)));
+    load((err) => setStatus(errorText(err)));
     // What a scope taught shows as soon as an indexer look writes it.
     let stop: (() => void) | undefined;
     let dropped = false;
@@ -76,7 +77,7 @@ export function Scopes() {
       setStatus(got.status);
       after?.();
     } catch (err) {
-      setStatus(String(err));
+      setStatus(errorText(err));
     } finally {
       setBusy(false);
     }
@@ -94,7 +95,7 @@ export function Scopes() {
         setStatus(NO_FOLDER_DIALOG);
       }
     } catch (err) {
-      setStatus(String(err));
+      setStatus(errorText(err));
     } finally {
       setPicking(false);
     }

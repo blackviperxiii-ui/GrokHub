@@ -1,3 +1,4 @@
+import { errorText } from "./errorText";
 import { useEffect, useState } from "react";
 import { vstackSyncNow, vstackSyncStatus, type VstackStatus } from "./api";
 
@@ -22,7 +23,7 @@ export function VstackSyncBar({ onSynced }: { onSynced: () => void }) {
         if (!gone && next?.commit) setStatus(next);
       },
       (err) => {
-        if (!gone) setNote(String(err));
+        if (!gone) setNote(errorText(err));
       },
     );
     return () => {
@@ -38,7 +39,7 @@ export function VstackSyncBar({ onSynced }: { onSynced: () => void }) {
       if (next?.commit) setStatus(next);
       onSynced();
     } catch (err) {
-      setNote(String(err));
+      setNote(errorText(err));
     } finally {
       setBusy(false);
     }

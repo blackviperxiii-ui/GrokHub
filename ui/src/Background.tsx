@@ -1,3 +1,4 @@
+import { errorText } from "./errorText";
 import { useEffect, useState } from "react";
 import { getBackground, type BackgroundPage } from "./api";
 
@@ -9,7 +10,7 @@ export function Background() {
   const [note, setNote] = useState<string | null>(null);
 
   useEffect(() => {
-    const load = () => getBackground().then(setPage, (err) => setNote(String(err)));
+    const load = () => getBackground().then(setPage, (err) => setNote(errorText(err)));
     void load();
     window.addEventListener("focus", load);
     return () => window.removeEventListener("focus", load);

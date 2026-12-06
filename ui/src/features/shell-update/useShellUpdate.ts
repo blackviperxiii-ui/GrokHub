@@ -1,3 +1,4 @@
+import { errorText } from "../../errorText";
 import { useCallback, useEffect, useState } from "react";
 import {
   getShellUpdatePhase,
@@ -38,7 +39,7 @@ export function useShellUpdate(enabled: boolean) {
         setRestarting(false);
         setPhase({
           kind: "failed",
-          note: String(err),
+          note: errorText(err),
         });
       },
     );
@@ -49,7 +50,7 @@ export function useShellUpdate(enabled: boolean) {
     installShellUpdate().then(
       () => {},
       (err) => {
-        setPhase({ kind: "failed", note: String(err) });
+        setPhase({ kind: "failed", note: errorText(err) });
       },
     );
   }, []);

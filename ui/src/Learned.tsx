@@ -1,3 +1,4 @@
+import { errorText } from "./errorText";
 import { useEffect, useState } from "react";
 import {
   editMemoryRow,
@@ -209,7 +210,7 @@ export function Learned() {
   const [said, setSaid] = useState<string | null>(null);
 
   useEffect(() => {
-    getLearned().then(setView, (err) => setNote(String(err)));
+    getLearned().then(setView, (err) => setNote(errorText(err)));
     if (typeof getMemory === "function") {
       getMemory().then(
         (notes) => setLoops(contextualLoops(notes)),
@@ -226,7 +227,7 @@ export function Learned() {
       setLoopEditId(null);
       setNote(done);
     } catch (err) {
-      setNote(String(err));
+      setNote(errorText(err));
     } finally {
       setBusy(false);
     }
@@ -239,7 +240,7 @@ export function Learned() {
       setView(await learnedAct(act));
       setNote(done);
     } catch (err) {
-      setNote(String(err));
+      setNote(errorText(err));
     } finally {
       setBusy(false);
     }
@@ -254,7 +255,7 @@ export function Learned() {
       setSaid(await learnedSay(line));
       if (line === "import" || line === "restore") setView(await getLearned());
     } catch (err) {
-      setSaid(String(err));
+      setSaid(errorText(err));
     } finally {
       setBusy(false);
     }

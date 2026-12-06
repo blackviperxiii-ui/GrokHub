@@ -1,3 +1,4 @@
+import { errorText } from "./errorText";
 import { useEffect, useState, type ReactNode } from "react";
 import {
   getMemoryGraph,
@@ -213,7 +214,7 @@ export function MemoryMap({
         setError(null);
       },
       (err: unknown) => {
-        if (!dropped) setError(err instanceof Error ? err.message : String(err));
+        if (!dropped) setError(errorText(err));
       },
     );
     return () => {

@@ -1,3 +1,4 @@
+import { errorText } from "./errorText";
 import { useEffect, useState } from "react";
 import {
   checkShellUpdate,
@@ -28,7 +29,7 @@ export function Updates() {
   const [phase, setPhase] = useState<ShellUpdatePhase>({ kind: "idle" });
 
   useEffect(() => {
-    getUpdateStatus().then(setView, (err) => setNote(String(err)));
+    getUpdateStatus().then(setView, (err) => setNote(errorText(err)));
     getShellUpdatePhase().then(setPhase, () => {});
     const offAvailable = onUpdateAvailable((found) => setView(found));
     const offProgress = onShellUpdateProgress(setPhase);
@@ -43,7 +44,7 @@ export function Updates() {
     try {
       setView(await setUpdateChannel(channel));
     } catch (err) {
-      setNote(String(err));
+      setNote(errorText(err));
     }
   }
 
@@ -55,7 +56,7 @@ export function Updates() {
       setView(found);
       if (!found.available) setNote(UP_TO_DATE);
     } catch (err) {
-      setNote(String(err));
+      setNote(errorText(err));
     } finally {
       setBusy(null);
     }
@@ -67,7 +68,7 @@ export function Updates() {
     try {
       await installShellUpdate();
     } catch (err) {
-      setNote(String(err));
+      setNote(errorText(err));
     } finally {
       setBusy(null);
     }
@@ -79,7 +80,7 @@ export function Updates() {
     try {
       await restartShellUpdate();
     } catch (err) {
-      setNote(String(err));
+      setNote(errorText(err));
       setBusy(null);
     }
   }

@@ -1,3 +1,4 @@
+import { errorText } from "../../errorText";
 import { useEffect, useState } from "react";
 import { enableThreadOtbr, getThreadOtbr, type OtbrView } from "./api";
 
@@ -7,7 +8,7 @@ export function ThreadOtbr({ onNote }: { onNote: (text: string) => void }) {
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
-    getThreadOtbr().then(setView, (err) => onNote(String(err)));
+    getThreadOtbr().then(setView, (err) => onNote(errorText(err)));
   }, [onNote]);
 
   async function runEnable() {
@@ -17,7 +18,7 @@ export function ThreadOtbr({ onNote }: { onNote: (text: string) => void }) {
       setView(next);
       if (next.message) onNote(next.message);
     } catch (err) {
-      onNote(String(err));
+      onNote(errorText(err));
     } finally {
       setBusy(false);
     }

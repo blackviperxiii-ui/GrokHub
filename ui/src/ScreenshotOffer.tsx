@@ -5,6 +5,7 @@
 import { useEffect, useState } from "react";
 import type { StageOutcome } from "./api";
 import { QuickChips, type StripChip } from "./Chips";
+import { errorText } from "./errorText";
 import {
   dismissScreenshotOffer,
   explainScreenshotOffer,
@@ -79,7 +80,7 @@ export function useScreenshotOffer({
       if (outcome.staged) setOffer(null);
       else setNote(outcome.error);
     } catch (err) {
-      const why = String(err);
+      const why = errorText(err);
       setNote(why);
       if (why === SHOT_GONE || why === OFFER_ENDED) setOffer(null);
     } finally {

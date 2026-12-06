@@ -1,3 +1,4 @@
+import { errorText } from "../../errorText";
 import { useEffect, useState } from "react";
 import { Toggle } from "../../Toggle";
 import { MatterBridge } from "./MatterBridge";
@@ -29,7 +30,7 @@ export function HubMode({ onNote }: { onNote: (text: string) => void }) {
         setOffer(v.defaultOffer === "join" ? "join" : "primary");
         if (v.note) onNote(v.note);
       })
-      .catch((err) => onNote(String(err)));
+      .catch((err) => onNote(errorText(err)));
   }, [onNote]);
 
   async function flip(enabled: boolean) {
@@ -40,7 +41,7 @@ export function HubMode({ onNote }: { onNote: (text: string) => void }) {
       setOffer(next.defaultOffer === "join" ? "join" : "primary");
       onNote(enabled ? "Hub mode on." : "Hub mode off.");
     } catch (err) {
-      onNote(String(err));
+      onNote(errorText(err));
     } finally {
       setBusy(false);
     }
@@ -53,7 +54,7 @@ export function HubMode({ onNote }: { onNote: (text: string) => void }) {
       setView((prev) => (prev ? { ...prev, serviceInstalled: installed } : prev));
       onNote(on ? "Background service installed." : "Background service removed.");
     } catch (err) {
-      onNote(String(err));
+      onNote(errorText(err));
     } finally {
       setBusy(false);
     }
@@ -67,7 +68,7 @@ export function HubMode({ onNote }: { onNote: (text: string) => void }) {
       setOffer(next.defaultOffer === "join" ? "join" : "primary");
       if (next.note) onNote(next.note);
     } catch (err) {
-      onNote(String(err));
+      onNote(errorText(err));
     } finally {
       setBusy(false);
     }

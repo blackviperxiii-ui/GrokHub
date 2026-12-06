@@ -1,3 +1,4 @@
+import { errorText } from "./errorText";
 import { useEffect, useState } from "react";
 import { getVoiceRoute, setVoiceRoute, type VoiceRouteConfig, type VoiceRouteMode } from "./api";
 import { Toggle } from "./Toggle";
@@ -34,7 +35,7 @@ export function VoiceRouteSettings() {
         if (!cancelled) setConfig(next);
       })
       .catch((err: unknown) => {
-        if (!cancelled) setError(err instanceof Error ? err.message : String(err));
+        if (!cancelled) setError(errorText(err));
       });
     return () => {
       cancelled = true;
@@ -51,7 +52,7 @@ export function VoiceRouteSettings() {
       const saved = await setVoiceRoute(next);
       setConfig(saved);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(errorText(err));
     } finally {
       setBusy(false);
     }

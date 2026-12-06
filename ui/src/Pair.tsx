@@ -1,3 +1,4 @@
+import { errorText } from "./errorText";
 import { useEffect, useEffectEvent, useRef, useState, type FormEvent } from "react";
 import { App } from "./App";
 import { inShell, onPairChange, pair, paired } from "./transport";
@@ -47,7 +48,7 @@ export function Pair({ onPaired }: { onPaired: () => void }) {
   function attempt(value: string): Promise<void> {
     return pair(value)
       .then(() => onPaired())
-      .catch((err: unknown) => setNote(err instanceof Error ? err.message : String(err)))
+      .catch((err: unknown) => setNote(errorText(err)))
       .finally(() => setBusy(false));
   }
 

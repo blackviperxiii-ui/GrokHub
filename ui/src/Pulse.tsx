@@ -1,3 +1,4 @@
+import { errorText } from "./errorText";
 import { Fragment, useCallback, useEffect, useEffectEvent, useRef, useState } from "react";
 import {
   getFeedPrompt,
@@ -123,7 +124,7 @@ function Instructions({ onClose, onSaved }: { onClose: () => void; onSaved: () =
         setText((now) => now ?? p?.text ?? "");
       },
       (err) => {
-        if (live) setError(String(err));
+        if (live) setError(errorText(err));
       },
     );
     return () => {
@@ -146,7 +147,7 @@ function Instructions({ onClose, onSaved }: { onClose: () => void; onSaved: () =
       await saveFeedPrompt(text);
       onSaved();
     } catch (err) {
-      setError(String(err));
+      setError(errorText(err));
     } finally {
       setSaving(false);
     }

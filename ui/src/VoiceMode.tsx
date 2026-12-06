@@ -2,6 +2,7 @@
 // owns the mic and the speakers; the backend decides when a turn starts and
 // ends, transcribes it, cuts the streamed reply into pieces and voices them.
 
+import { errorText } from "./errorText";
 import { useEffect, useState } from "react";
 import * as api from "./api";
 import type { LibraryStatus, LiveEvent, Spoken } from "./api";
@@ -164,7 +165,7 @@ export class VoiceSession {
   }
 
   private note(err: unknown) {
-    this.deps.onNote(err instanceof Error ? err.message : String(err));
+    this.deps.onNote(errorText(err));
   }
 
   private handleLibraryStatus(status: LibraryStatus) {
@@ -198,7 +199,7 @@ export class VoiceSession {
 
   private failStop(gen: number, err: unknown) {
     if (gen !== this.generation || this.state === "off") return;
-    const message = err instanceof Error ? err.message : String(err);
+    const message = errorText(err);
     void this.stop(message);
   }
 

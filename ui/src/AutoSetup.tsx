@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { autoSetup, TEXT_STEPS, type Act, type AutoReply, type Note } from "./autoSetupApi";
 import { PRODUCT_NAME } from "./brand";
+import { errorText } from "./errorText";
 import { startPoll } from "./features/poll/startPoll";
 import { Toggle } from "./Toggle";
 import { useModalFocus } from "./ui";
@@ -213,7 +214,7 @@ export function AutoSetupPage() {
         if (next) setReply(next);
         if (done) setNote(done);
       },
-      (err) => setNote(String(err)),
+      (err) => setNote(errorText(err)),
     );
   }
 
@@ -299,7 +300,7 @@ export function LookRows() {
         if (next) setReply(next);
         setNote(null);
       },
-      (err) => setNote(String(err)),
+      (err) => setNote(errorText(err)),
     );
   }
 
