@@ -3887,6 +3887,33 @@ async fn wake_word_feed_local(
     off_main(move || wake_word::feed_local(&dir, &text)).await?
 }
 
+/// Feed one 16 kHz mono s16le base64 audio block into the strictly RAM-only
+/// wake ring buffer + Silero VAD gate (desktop-only, never exposed to web).
+#[tauri::command]
+async fn wake_word_push_pcm(
+    state: State<'_, ShellState>,
+    block: String,
+) -> Result<wake_word::FeedResult, String> {
+    use base64::Engine as _;
+    if block.len() / 4 * 3 > voice_live::BLOCK_MAX + 3 {
+        return Err(voice_live::BAD_BLOCK.into());
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(block.trim())
+        .map_err(|_| voice_live::BAD_BLOCK.to_string())?;
+    let dir = state.config_dir.clone();
+    off_main(move || match voice_live::push_to_wake_if_idle(&dir, &bytes)? {
+        Some(outcome) => Ok(outcome.feed),
+        None => Ok(wake_word::FeedResult {
+            kind: "none".into(),
+            phrase: None,
+            profile_id: None,
+            phase: "paused".into(),
+        }),
+    })
+    .await?
+}
+
 #[tauri::command]
 async fn journal_add(
     state: State<'_, ShellState>,
@@ -7277,6 +7304,7 @@ pub fn run() {
             get_wake_word,
             wake_word_act,
             wake_word_feed_local,
+            wake_word_push_pcm,
             journal_add,
             journal_act,
             journal_to_mission,

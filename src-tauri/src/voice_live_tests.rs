@@ -1149,3 +1149,55 @@ fn a_stream_lent_by_an_earlier_session_never_reaches_a_new_one() {
     })
     .expect("voice mode on");
 }
+
+#[derive(Debug, Clone)]
+struct TestSileroVad;
+
+impl nyx_core::voice_turn::SileroVadBackend for TestSileroVad {
+    fn infer(
+        &mut self,
+        input_576: &[f32; nyx_core::voice_turn::SILERO_VAD_INPUT_SAMPLES],
+        _state: &mut [f32; nyx_core::voice_turn::SILERO_VAD_STATE_LEN],
+    ) -> f32 {
+        let win = &input_576[nyx_core::voice_turn::SILERO_VAD_CONTEXT_SAMPLES..];
+        let rms = (win.iter().map(|&x| x * x).sum::<f32>() / win.len() as f32).sqrt();
+        if rms > 0.05 {
+            0.90
+        } else {
+            0.05
+        }
+    }
+
+    fn name(&self) -> &'static str {
+        "test-silero-v5"
+    }
+
+    fn clone_box(&self) -> Box<dyn nyx_core::voice_turn::SileroVadBackend> {
+        Box::new(self.clone())
+    }
+}
+
+#[test]
+fn live_with_silero_vad_backend_skips_silence_and_keeps_500ms_preroll() {
+    let mut live = Live::with_vad_backend(None, Arc::default(), Box::new(TestSileroVad));
+    let silence = vec![0i16; (RATE * 700 / 1000) as usize];
+    assert_eq!(send(&mut live, &silence), vec![]);
+    assert_eq!(live.last_vad_prob(), 0.0);
+    assert_eq!(
+        live.pre_roll_samples().len(),
+        (RATE * (nyx_core::voice_turn::PRE_ROLL_MS + nyx_core::voice_turn::ONSET_MS) / 1000)
+            as usize
+    );
+    let mut audio = tone(1500);
+    audio.extend(vec![0i16; (RATE * 1500 / 1000) as usize]);
+    let events = send(&mut live, &audio);
+    assert_eq!(events.first(), Some(&LiveEvent::Started), "{events:?}");
+    let Some(Pending::Audio { samples, .. }) = live.take_turn() else {
+        panic!("expected recorded audio turn");
+    };
+    assert!(
+        samples.len() >= (RATE * nyx_core::voice_turn::PRE_ROLL_MS / 1000) as usize,
+        "turn must keep 500 ms pre-roll"
+    );
+    assert!(live.vad_stats().windows_fast_skipped > 0);
+}

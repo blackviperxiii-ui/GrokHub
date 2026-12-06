@@ -25,7 +25,7 @@ use nyx_agent::route::voice_route::{
 };
 use nyx_core::voice_engine as ve;
 use nyx_core::voice_live::{Heard, OpenMic, ReplyVoice};
-use nyx_core::voice_turn::{s16le, wav, RATE};
+use nyx_core::voice_turn::{s16le, wav, SileroVadBackend, TurnDetector, VadStats, RATE};
 use serde::Serialize;
 
 use crate::stt_stream::{SttLink, SttNews};
@@ -130,8 +130,7 @@ static EPOCHS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(
 
 /// How much audio before a start the stream gets: the detector's pre-roll
 /// plus its longest onset window (talking over the end of a reply).
-const RECENT_MS: u32 =
-    nyx_core::voice_turn::PRE_ROLL_MS + nyx_core::voice_turn::BARGE_IN_WINDOW_MS;
+const RECENT_MS: u32 = nyx_core::voice_turn::PRE_ROLL_MS + nyx_core::voice_turn::BARGE_IN_WINDOW_MS;
 
 impl Live {
     /// [`Live::new_for`] in no chat, for tests.
@@ -153,6 +152,40 @@ impl Live {
         };
         live.listen(false);
         live
+    }
+
+    /// A session configured with an explicit Silero VAD v5 backend on its
+    /// [`TurnDetector`].
+    #[allow(dead_code)]
+    pub fn with_vad_backend(
+        open: Option<Opener>,
+        chat: Arc<Mutex<String>>,
+        backend: Box<dyn SileroVadBackend>,
+    ) -> Self {
+        let mut live = Self {
+            mic: OpenMic::with_detector(TurnDetector::with_silero_backend(backend)),
+            open,
+            chat,
+            epoch: EPOCHS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
+            ..Self::default()
+        };
+        live.listen(false);
+        live
+    }
+
+    #[allow(dead_code)]
+    pub fn last_vad_prob(&self) -> f32 {
+        self.mic.last_vad_prob()
+    }
+
+    #[allow(dead_code)]
+    pub fn vad_stats(&self) -> VadStats {
+        self.mic.vad_stats()
+    }
+
+    #[allow(dead_code)]
+    pub fn pre_roll_samples(&self) -> Vec<i16> {
+        self.mic.detector().pre_roll_samples()
     }
 
     /// Voice mode moved to `id`. A stream a chat that runs here may not have
@@ -592,8 +625,7 @@ fn speak_with_env(
                                 })
                             }
                             Err(err) => {
-                                if !env.loopback_override
-                                    && err != *nyx_core::offline::OFFLINE_MSG
+                                if !env.loopback_override && err != *nyx_core::offline::OFFLINE_MSG
                                 {
                                     voice_route::note_xai_failure(
                                         StageKind::Tts,
@@ -648,8 +680,8 @@ fn speak_xai(config_dir: &Path, to: &TtsTarget, voice: &str, text: &str) -> Resu
         config_dir,
         &hx::EgressReq::new(&to.url, &[hx::DataClass::Chat]),
     )?;
-    let body = serde_json::to_vec(&nyx_core::tts_request_body(text, voice))
-        .map_err(|e| e.to_string())?;
+    let body =
+        serde_json::to_vec(&nyx_core::tts_request_body(text, voice)).map_err(|e| e.to_string())?;
     let agent = nyx_core::http::agent(nyx_core::http::Opts {
         overall: Some(TTS_TIMEOUT),
         redirects: 0,
@@ -905,6 +937,20 @@ pub(crate) fn voice_live_stop() {
     voice_route::set_session_active(false);
     SESSION.lock().unwrap_or_else(|e| e.into_inner()).take();
     crate::wake_word::set_voice_busy_flag(false);
+}
+
+/// Route a 16 kHz mono s16le block to the always-on wake ring buffer when
+/// voice mode does not own the mic. Returns `Ok(None)` while voice mode is active.
+pub(crate) fn push_to_wake_if_idle(
+    config_dir: &Path,
+    bytes: &[u8],
+) -> Result<Option<crate::wake_word::WakeAudioOutcome>, String> {
+    if crate::wake_word::is_voice_busy()
+        || SESSION.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    {
+        return Ok(None);
+    }
+    crate::wake_word::push_pcm_bytes(config_dir, bytes).map(Some)
 }
 
 /// One block of the open mic (base64 of 16 kHz mono s16le).
