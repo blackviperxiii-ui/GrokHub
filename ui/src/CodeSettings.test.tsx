@@ -4,10 +4,12 @@ import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { CODE_SETTINGS_NOTE, CodeSettings, DEPLOY_SETTINGS_NOTE, SHIP_SETTINGS_RULES } from "./CodeSettings";
 import codeSettingsSource from "./CodeSettings.tsx?raw";
+import { markCodeTabOpened, resetDeveloperSettingsFlags, saveShowDeveloperSettings } from "./features/fleet/detectedTools";
 
 const api = vi.hoisted(() => ({
   getCodeShip: vi.fn(),
   saveCodeShip: vi.fn(),
+  codeProjects: vi.fn(() => Promise.resolve({ bound: "/home/user/GrokHub", projects: [] as { id: string; name: string; path: string; current: boolean; missing: boolean }[] })),
   codeSecretList: vi.fn(() => Promise.resolve({ names: [] as string[] })),
   codeSecretSet: vi.fn(),
   codeSecretDelete: vi.fn(),
@@ -48,7 +50,7 @@ const VSTACK_DEFAULT = {
 function Shown({ shown }: { shown: boolean }) {
   return (
     <Activity mode={shown ? "visible" : "hidden"}>
-      <CodeSettings />
+      <CodeSettings showDeveloper />
     </Activity>
   );
 }
@@ -58,7 +60,10 @@ const settle = () => act(() => new Promise<void>((done) => setTimeout(done, 0)))
 
 describe("Settings → Code", () => {
   beforeEach(() => {
+    resetDeveloperSettingsFlags();
     api.getCodeShip.mockReset();
+    api.codeProjects.mockReset();
+    api.codeProjects.mockResolvedValue({ bound: "/home/user/GrokHub", projects: [] });
     api.codeDeployPlan.mockReset();
     api.codeDeploySave.mockReset();
     api.vstackSyncStatus.mockReset();
@@ -72,7 +77,7 @@ describe("Settings → Code", () => {
   });
 
   it("has no ask mode, no always-asks text and no remember toggles", async () => {
-    render(<CodeSettings />);
+    render(<CodeSettings showDeveloper />);
     expect(await screen.findByText(SHIP_SETTINGS_RULES)).toBeInTheDocument();
     expect(screen.getByText(CODE_SETTINGS_NOTE)).toBeInTheDocument();
     expect(screen.getByText(DEPLOY_SETTINGS_NOTE)).toBeInTheDocument();
@@ -88,7 +93,7 @@ describe("Settings → Code", () => {
   });
 
   it("saves the PR base, protected branches and other hosts", async () => {
-    render(<CodeSettings />);
+    render(<CodeSettings showDeveloper />);
     const extra = await screen.findByRole("textbox", { name: "Also protected" });
     await userEvent.clear(extra);
     await userEvent.type(extra, "main, release");
@@ -163,7 +168,7 @@ describe("Settings → Code", () => {
 
   it("shows why a PR base was refused", async () => {
     api.saveCodeShip.mockRejectedValue("The PR base can't be main: main is never pushed to.");
-    render(<CodeSettings />);
+    render(<CodeSettings showDeveloper />);
     const base = await screen.findByRole("textbox", { name: "PR base" });
     await userEvent.clear(base);
     await userEvent.type(base, "main{Enter}");
@@ -172,7 +177,7 @@ describe("Settings → Code", () => {
 
   it("hides deploy command controls while deploy is off, then shows and saves them on Enter when turned on", async () => {
     api.codeDeploySave.mockResolvedValue({ deployEnabled: true, command: "" });
-    render(<CodeSettings />);
+    render(<CodeSettings showDeveloper />);
     const toggle = await screen.findByRole("switch", { name: "Let the Code tab deploy this project" });
     expect(toggle).toHaveAttribute("aria-checked", "false");
     expect(screen.queryByRole("textbox", { name: "Deploy command" })).toBeNull();
@@ -207,5 +212,35 @@ describe("Settings → Code", () => {
     expect(group).toHaveTextContent("1.4.1");
     expect(group).toHaveTextContent("22cca98b4a55");
     expect(group).toHaveTextContent("59 skills");
+  });
+
+  it("hides Deploy and Pushes and PRs in fresh state, and shows them after a Code project is added, Code tab opened, or toggle saved", async () => {
+    const fresh = render(<CodeSettings />);
+    await screen.findByRole("group", { name: "Coding skills" });
+    expect(screen.queryByRole("group", { name: "Pushes and PRs" })).toBeNull();
+    expect(screen.queryByRole("switch", { name: "Let the Code tab deploy this project" })).toBeNull();
+    fresh.unmount();
+
+    api.codeProjects.mockResolvedValueOnce({
+      bound: "/home/user/repo",
+      projects: [{ id: "p1", name: "repo", path: "/home/user/repo", current: true, missing: false }],
+    });
+    const withProject = render(<CodeSettings />);
+    expect(await screen.findByRole("group", { name: "Pushes and PRs" })).toBeInTheDocument();
+    expect(await screen.findByRole("switch", { name: "Let the Code tab deploy this project" })).toBeInTheDocument();
+    withProject.unmount();
+
+    api.codeProjects.mockResolvedValue({ bound: "/home/user/GrokHub", projects: [] });
+    markCodeTabOpened();
+    const withTabOpened = render(<CodeSettings />);
+    expect(await screen.findByRole("group", { name: "Pushes and PRs" })).toBeInTheDocument();
+    expect(await screen.findByRole("switch", { name: "Let the Code tab deploy this project" })).toBeInTheDocument();
+    withTabOpened.unmount();
+
+    resetDeveloperSettingsFlags();
+    saveShowDeveloperSettings(true);
+    render(<CodeSettings />);
+    expect(await screen.findByRole("group", { name: "Pushes and PRs" })).toBeInTheDocument();
+    expect(await screen.findByRole("switch", { name: "Let the Code tab deploy this project" })).toBeInTheDocument();
   });
 });

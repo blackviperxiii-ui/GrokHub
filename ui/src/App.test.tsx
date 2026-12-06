@@ -300,6 +300,7 @@ vi.mock("./Settings", () => ({
 }));
 
 import { App } from "./App";
+import { resetDeveloperSettingsFlags } from "./features/fleet/detectedTools";
 import { dispatch } from "./transport";
 import { HALT_DONE } from "./Halt";
 
@@ -349,6 +350,7 @@ async function openPage(name: string) {
 
 describe("App", () => {
   beforeEach(() => {
+    resetDeveloperSettingsFlags();
     paneThrows.chat = false;
     paneThrows.automations = false;
     api.getCapabilities.mockReset();
@@ -1364,6 +1366,24 @@ describe("App", () => {
       memoryThrows.current = false;
       errSpy.mockRestore();
     }
+  });
+
+  it("hides Settings: Code in the command palette until the Code tab has been opened", async () => {
+    api.getCapabilities.mockResolvedValue({ ...DESKTOP, code: true });
+    render(<App />);
+    await screen.findByRole("navigation", { name: "Views" });
+
+    await userEvent.keyboard("{Control>}k{/Control}");
+    let paletteDialog = await screen.findByRole("dialog", { name: "Command palette" });
+    expect(within(paletteDialog).queryByRole("option", { name: "Settings: Code" })).toBeNull();
+    await userEvent.keyboard("{Escape}");
+
+    await openPage("Code");
+    expect(await screen.findByText("Code page")).toBeInTheDocument();
+
+    await userEvent.keyboard("{Control>}k{/Control}");
+    paletteDialog = await screen.findByRole("dialog", { name: "Command palette" });
+    expect(within(paletteDialog).getByRole("option", { name: "Settings: Code" })).toBeInTheDocument();
   });
 });
 

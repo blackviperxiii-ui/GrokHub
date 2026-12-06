@@ -1,6 +1,15 @@
-import { describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
 import type { FleetRow, FleetUsage } from "../../api";
-import { detectCodingPlans, hasManualRowActivity } from "./detectedTools";
+import {
+  detectCodingPlans,
+  detectDeveloperSettings,
+  hasManualRowActivity,
+  loadCodeTabOpened,
+  loadShowDeveloperSettings,
+  markCodeTabOpened,
+  resetDeveloperSettingsFlags,
+  saveShowDeveloperSettings,
+} from "./detectedTools";
 
 const EMPTY_CURSOR: FleetRow = {
   id: "cursor",
@@ -56,5 +65,34 @@ describe("detectCodingPlans", () => {
     expect(out.antigravity).toBe(true);
     expect(out.count).toBe(3);
     expect(out.visibleRows.map((r) => r.id)).toEqual(["cursor", "antigravity"]);
+  });
+});
+
+describe("detectDeveloperSettings", () => {
+  beforeEach(() => {
+    resetDeveloperSettingsFlags();
+  });
+
+  it("stays false in fresh state and becomes true when a project exists, Code tab opens, or toggle is on", () => {
+    expect(detectDeveloperSettings({})).toBe(false);
+    expect(detectDeveloperSettings({ codeProjectsCount: 0, codeTabOpened: false, showDeveloper: false })).toBe(false);
+    expect(detectDeveloperSettings({ codeProjectsCount: 1 })).toBe(true);
+    expect(detectDeveloperSettings({ codeTabOpened: true })).toBe(true);
+    expect(detectDeveloperSettings({ showDeveloper: true })).toBe(true);
+  });
+
+  it("persists show-developer and code-tab-opened flags and resets cleanly", () => {
+    expect(loadShowDeveloperSettings()).toBe(false);
+    expect(loadCodeTabOpened()).toBe(false);
+
+    saveShowDeveloperSettings(true);
+    expect(loadShowDeveloperSettings()).toBe(true);
+
+    markCodeTabOpened();
+    expect(loadCodeTabOpened()).toBe(true);
+
+    resetDeveloperSettingsFlags();
+    expect(loadShowDeveloperSettings()).toBe(false);
+    expect(loadCodeTabOpened()).toBe(false);
   });
 });

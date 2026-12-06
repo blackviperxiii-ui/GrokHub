@@ -136,7 +136,10 @@ describe("paletteRows", () => {
   it("lists the Code tab and its Settings page when the Code tab is on", () => {
     const rows = labels({ ...DESKTOP, code: true }, "");
     expect(rows.slice(rows.indexOf("Chat"), rows.indexOf("Chat") + 2)).toEqual(["Chat", "Code"]);
-    expect(rows).toContain("Settings: Code");
+    expect(rows).not.toContain("Settings: Code");
+    expect(withExtras({ ...DESKTOP, code: true }, "", { ...EXTRAS, showDeveloper: true })).toContain(
+      "Settings: Code",
+    );
     expect(labels(DESKTOP, "")).not.toContain("Settings: Code");
   });
 

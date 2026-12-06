@@ -17,6 +17,7 @@ import {
   type SlashSource,
 } from "./paletteCommands";
 import { paletteSettingsMatch } from "./features/settings/settingsSearchIndex";
+import { useDeveloperSettings } from "./features/fleet/useDeveloperSettings";
 import { revealItem, usePeek } from "./peek";
 import { SECTION_LABELS, sections, type Section } from "./sections";
 import { PRODUCT_NAME } from "./brand";
@@ -54,6 +55,8 @@ export interface PaletteSources {
   chips?: readonly QuickChip[];
   /** A suggestion was picked. */
   onChip?: (chip: QuickChip) => void;
+  /** Whether developer-only Settings sections (Code) are unlocked. */
+  showDeveloper?: boolean;
 }
 
 /** Pages and Settings sections only. */
@@ -66,6 +69,7 @@ export interface PaletteExtras {
   chats: readonly ChatHit[];
   slash: readonly SlashHit[];
   chips?: readonly QuickChip[];
+  showDeveloper?: boolean;
 }
 
 const NO_EXTRAS: PaletteExtras = { runners: {}, signedOut: false, chats: [], slash: [] };
@@ -125,9 +129,10 @@ export function paletteRows(caps: Capabilities, query: string, extras: PaletteEx
     ...(view === "settings" ? { keys: SETTINGS_KEYS } : {}),
   }));
   // The web app's Settings is one page on the desktop's terms.
+  const devOpts = { showDeveloper: extras.showDeveloper };
   const settingMatches = new Map<Section, string>();
-  const settings: PaletteRow[] = (caps.remote ? [] : sections(caps)).map((section) => {
-    const hit = q ? paletteSettingsMatch(caps, section, q) : undefined;
+  const settings: PaletteRow[] = (caps.remote ? [] : sections(caps, devOpts)).map((section) => {
+    const hit = q ? paletteSettingsMatch(caps, section, q, devOpts) : undefined;
     if (hit) settingMatches.set(section, hit.targetText);
     return {
       label: `Settings: ${SECTION_LABELS[section]}`,
@@ -202,12 +207,16 @@ export function Palette({
       live = false;
     };
   }, []);
+  const dev = useDeveloperSettings(sources.showDeveloper === undefined && !caps.remote);
   const inboxLabel = `Decisions waiting · ${waiting}`;
   const inboxRow: PaletteRow[] =
     waiting > 0 && (!query.trim() || answersTo(inboxLabel, query.trim().toLowerCase()))
       ? [{ label: inboxLabel, action: { kind: "view", view: "chat" } }]
       : [];
-  const rows = [...inboxRow, ...paletteRows(caps, query, { ...sources, ...found })];
+  const rows = [
+    ...inboxRow,
+    ...paletteRows(caps, query, { ...sources, ...found, showDeveloper: sources.showDeveloper ?? dev.visible }),
+  ];
   const none = rows.length === 0;
   const { onChip } = sources;
   const { chats: findChats, slash: findSlash } = sources;

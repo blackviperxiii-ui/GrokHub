@@ -73,6 +73,7 @@ import { type SettingToast } from "./features/settings/useSettingSave";
 import { ToastStack } from "./features/toasts/ToastStack";
 import { NO_NOTICES, pushNotice, type Notices } from "./notices";
 import { LOGO_MARK_URL, PRODUCT_NAME, TAGLINE } from "./brand";
+import { useDeveloperSettings } from "./features/fleet/useDeveloperSettings";
 import { PageShell } from "./LayoutPrimitives";
 import { StatusLine, useNote } from "./ui";
 import { PageBoundary } from "./features/page-boundary/PageBoundary";
@@ -82,6 +83,9 @@ export const DESKTOP_NOTE =
 
 export const GENERAL_EMPTY =
   "Nothing here on this device. The work folder and approvals are in Defaults.";
+
+export const DEVELOPER_SETTINGS_NOTE =
+  "Show Code settings and Workflows before you open a Code project.";
 
 export const HALT_KEYS_NOTE =
   "Halt stops desktop control and every reply: the Halt button, Ctrl+Alt+H in this window, the tray's Halt, or Super+Shift+Esc from any app.";
@@ -96,6 +100,7 @@ export const SUMMON_KEYS =
 /** `goTo`: a section the command palette picked. A new `n` opens it. */
 export function Settings({
   caps,
+  shown = true,
   goTo,
   onClose,
   backTo,
@@ -103,6 +108,7 @@ export function Settings({
   onToast,
 }: {
   caps: Capabilities;
+  shown?: boolean;
   goTo?: { section: Section; n: number; model?: string; targetText?: string };
   /** Leaves Settings for the screen that was open before it. */
   onClose?: () => void;
@@ -126,7 +132,9 @@ export function Settings({
   const [searchQuery, setSearchQuery] = useState("");
   const [searchPick, setSearchPick] = useState(0);
   const { note, ok, fail, clear } = useNote();
-  const available = sections(caps);
+  const dev = useDeveloperSettings(!caps.remote && Boolean(caps.code), shown);
+  const devOpts = { showDeveloper: dev.visible };
+  const available = sections(caps, devOpts);
   const pickSection = (wanted?: Section): Section => (wanted && available.includes(wanted) ? wanted : "general");
   const [section, setSection] = useState<Section>(() => pickSection(goTo?.section));
   const tabs = useRef<HTMLElement>(null);
@@ -134,7 +142,7 @@ export function Settings({
   const pane = useRef<HTMLDivElement>(null);
   const searchInput = useRef<HTMLInputElement>(null);
   // On a phone the categories are one row that scrolls; the next one peeks in.
-  usePeek(tabs, "x", settings !== null && categories(caps).length);
+  usePeek(tabs, "x", settings !== null && categories(caps, devOpts).length);
 
   // A new palette pick opens its section. Settings stays mounted between visits,
   // so showing it again keeps the section that was open.
@@ -272,7 +280,7 @@ export function Settings({
   }, [section, caps.library, caps.remote]);
 
   const category = categoryOf(section);
-  const catSections = categorySections(caps, category);
+  const catSections = categorySections(caps, category, devOpts);
   const singleSection = catSections.length <= 1;
 
   useEffect(() => {
@@ -387,7 +395,7 @@ export function Settings({
   }
 
   const trimmedSearch = searchQuery.trim();
-  const searchResults = trimmedSearch ? searchSettings(caps, trimmedSearch) : [];
+  const searchResults = trimmedSearch ? searchSettings(caps, trimmedSearch, devOpts) : [];
   const searchIndex = searchResults.length > 0 ? Math.min(searchPick, searchResults.length - 1) : -1;
 
   function jumpToSearchHit(entry: SettingsSearchEntry) {
@@ -488,12 +496,12 @@ export function Settings({
         aria-label="Settings categories"
         onKeyDown={(e) => onArrowFocus(e)}
       >
-        {categories(caps).map((cat) => (
+        {categories(caps, devOpts).map((cat) => (
           <button
             key={cat}
             type="button"
             aria-pressed={category === cat}
-            onClick={() => open(categorySections(caps, cat)[0])}
+            onClick={() => open(categorySections(caps, cat, devOpts)[0])}
           >
             {CATEGORY_LABELS[cat]}
           </button>
@@ -553,7 +561,7 @@ export function Settings({
               {section === "playbooks" && (
                 <>
                   <Playbooks />
-                  <Workflows />
+                  {dev.visible && <Workflows />}
                 </>
               )}
               {section === "permissions" && <Permissions />}
@@ -562,7 +570,7 @@ export function Settings({
               {section === "background" && <Background />}
               {section === "autoSetup" && caps.autoSetup && <AutoSetupPage />}
               {section === "pcHelpers" && caps.autoSetup && <PcHelpers />}
-              {section === "code" && caps.code && <CodeSettings />}
+              {section === "code" && caps.code && dev.visible && <CodeSettings showDeveloper={dev.visible} />}
               {section === "pulse" && caps.pulse && <Interests />}
               {section === "pulse" && caps.pulse && <SteamPulseSources />}
               {section === "pulse" && caps.pulse && caps.localAi && <LocalModelsSource />}
@@ -613,7 +621,16 @@ export function Settings({
 
   function general() {
     const onThisComputer = basics();
-    if (!caps.desktopControl) return onThisComputer ?? <p className="note">{GENERAL_EMPTY}</p>;
+    const devGroup = developerGroup();
+    if (!caps.desktopControl) {
+      if (!onThisComputer && !devGroup) return <p className="note">{GENERAL_EMPTY}</p>;
+      return (
+        <>
+          {onThisComputer}
+          {devGroup}
+        </>
+      );
+    }
     return (
       <>
         <Toggle checked={settings?.desktopControl ?? false} onChange={flipDesktopControl} disabled={!settings}>
@@ -624,7 +641,32 @@ export function Settings({
         {settings?.desktopControl && <BotDesktop />}
         <BrowserAttach />
         {onThisComputer}
+        {devGroup}
       </>
+    );
+  }
+
+  function developerGroup() {
+    if (!caps.code || caps.remote) return null;
+    return (
+      <div className="settings-group" role="group" aria-label="Developer">
+        <h2>Developer</h2>
+        <Toggle
+          checked={dev.showDeveloper}
+          onChange={(on) => {
+            dev.setShowDeveloper(on);
+            emitToast(
+              "success",
+              on ? "Developer settings shown" : "Developer settings hidden",
+              undefined,
+              "Settings",
+            );
+          }}
+        >
+          Show developer settings
+        </Toggle>
+        <p className="note">{DEVELOPER_SETTINGS_NOTE}</p>
+      </div>
     );
   }
 

@@ -1,7 +1,7 @@
 import { matchSorter, rankings } from "match-sorter";
 import type { Capabilities } from "../../api";
 import { PRODUCT_NAME } from "../../brand";
-import { SECTION_LABELS, sections, type Section } from "../../sections";
+import { SECTION_LABELS, sections, type Section, type SectionsOptions } from "../../sections";
 
 export interface SettingsSearchEntry {
   id: string;
@@ -13,6 +13,7 @@ export interface SettingsSearchEntry {
   /** Text fragment used to locate and highlight the matching row inside the section pane. */
   targetText: string;
   requires?: (caps: Capabilities) => boolean;
+  developerOnly?: boolean;
 }
 
 interface RawEntry {
@@ -23,6 +24,7 @@ interface RawEntry {
   keywords?: readonly string[];
   targetText?: string;
   requires?: (caps: Capabilities) => boolean;
+  developerOnly?: boolean;
 }
 
 const RAW_ENTRIES: readonly RawEntry[] = [
@@ -80,6 +82,15 @@ const RAW_ENTRIES: readonly RawEntry[] = [
     keywords: ["notifications", "alerts", "notify"],
     targetText: "Notify me when the agent finishes",
     requires: (c) => Boolean(c.notifications),
+  },
+  {
+    id: "general-show-developer",
+    section: "general",
+    label: "Show developer settings",
+    help: "Show Code settings and Workflows before you open a Code project.",
+    keywords: ["developer", "show developer settings", "code settings", "workflows"],
+    targetText: "Show developer settings",
+    requires: (c) => Boolean(c.code),
   },
 
   // Account
@@ -305,6 +316,7 @@ const RAW_ENTRIES: readonly RawEntry[] = [
     help: "Workflows put checked steps on a Workboard card: a step is done only when its check passes.",
     keywords: ["workflows", "templates", "workboard"],
     targetText: "Workflows",
+    developerOnly: true,
   },
 
   // Permissions
@@ -620,19 +632,30 @@ export const SETTINGS_SEARCH_INDEX: readonly SettingsSearchEntry[] = RAW_ENTRIES
   keywords: entry.keywords ?? [],
   targetText: entry.targetText ?? entry.label,
   requires: entry.requires,
+  developerOnly: entry.developerOnly,
 }));
 
-export function availableSettingsEntries(caps: Capabilities): SettingsSearchEntry[] {
-  const activeSections = new Set(sections(caps));
+export function availableSettingsEntries(
+  caps: Capabilities,
+  opts: SectionsOptions = {},
+): SettingsSearchEntry[] {
+  const activeSections = new Set(sections(caps, opts));
   return SETTINGS_SEARCH_INDEX.filter(
-    (entry) => activeSections.has(entry.section) && (entry.requires ? entry.requires(caps) : true),
+    (entry) =>
+      activeSections.has(entry.section) &&
+      (entry.requires ? entry.requires(caps) : true) &&
+      (!entry.developerOnly || Boolean(opts.showDeveloper)),
   );
 }
 
 /** Fuzzy search across all available Settings sections, labels, keywords, and help text. */
-export function searchSettings(caps: Capabilities, query: string): SettingsSearchEntry[] {
+export function searchSettings(
+  caps: Capabilities,
+  query: string,
+  opts: SectionsOptions = {},
+): SettingsSearchEntry[] {
   const q = query.trim();
-  const entries = availableSettingsEntries(caps);
+  const entries = availableSettingsEntries(caps, opts);
   if (!q) return [];
   const direct = matchSorter(entries, q, {
     keys: ["label", "keywords", "sectionLabel", "help"],
@@ -653,9 +676,10 @@ export function paletteSettingsMatch(
   caps: Capabilities,
   section: Section,
   queryLower: string,
+  opts: SectionsOptions = {},
 ): SettingsSearchEntry | undefined {
   if (!queryLower) return undefined;
-  const entries = availableSettingsEntries(caps).filter((entry) => entry.section === section);
+  const entries = availableSettingsEntries(caps, opts).filter((entry) => entry.section === section);
   if (entries.length === 0) return undefined;
 
   const exactKeyword = entries.find((entry) =>
