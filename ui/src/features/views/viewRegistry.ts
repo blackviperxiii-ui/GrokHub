@@ -53,7 +53,7 @@ const VIEW_SPECS = {
   team: { label: "Team", inTabOrder: true, visible: desktopOnly },
   memory: { label: "Personal", inTabOrder: true, visible: always },
   skills: { label: "Skills", inTabOrder: true, visible: always },
-  connectors: { label: "MCPs & Connectors", inTabOrder: true, visible: always },
+  connectors: { label: "Connectors", inTabOrder: true, visible: always },
   marketplace: { label: "Marketplace", inTabOrder: true, visible: (caps) => caps.plugins },
   workboard: { label: "Workboard", inTabOrder: true, visible: always },
   devices: { label: "Devices", inTabOrder: true, visible: (caps) => Boolean(caps.webAccess && !caps.remote) },

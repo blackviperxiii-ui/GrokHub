@@ -16,7 +16,7 @@ const DESKTOP: Capabilities = {
   mods: true,
 };
 
-describe("MCPs & Connectors nav", () => {
+describe("Connectors nav", () => {
   it("keeps the page on the grouped rail", () => {
     expect(railViews(DESKTOP)).toEqual([
       "home",
@@ -43,7 +43,7 @@ describe("MCPs & Connectors nav", () => {
       "updates",
       "settings",
     ]);
-    expect(VIEW_LABELS.connectors).toBe("MCPs & Connectors");
+    expect(VIEW_LABELS.connectors).toBe("Connectors");
   });
 
   it("leaves connectors and MCP out of Settings sections", () => {
@@ -53,6 +53,7 @@ describe("MCPs & Connectors nav", () => {
     const labels = ids.map((id) => SECTION_LABELS[id]);
     expect(labels).not.toContain("Connectors");
     expect(labels).not.toContain("MCPs & Connectors");
+    expect(labels).not.toContain("Connectors");
     expect(labels.some((label) => /mcp/i.test(label))).toBe(false);
   });
 
@@ -61,7 +62,7 @@ describe("MCPs & Connectors nav", () => {
     const settingsHit = rows.find((row) => row.action.kind === "settings");
     expect(settingsHit).toBeUndefined();
     const page = rows.find((row) => row.action.kind === "view" && row.action.view === "connectors");
-    expect(page?.label).toBe("MCPs & Connectors");
+    expect(page?.label).toBe("Connectors");
     expect(page?.action).toEqual({ kind: "view", view: "connectors" });
   });
 });

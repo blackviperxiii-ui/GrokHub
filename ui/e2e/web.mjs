@@ -330,7 +330,7 @@ async function main() {
     // Every view renders on what the desktop sends; a missing field here
     // once blanked the whole page.
     // Connectors, Automations and Personal are on the grouped rail.
-    await page.locator("nav.rail button", { hasText: "MCPs & Connectors" }).click();
+    await page.locator("nav.rail button", { hasText: "Connectors" }).click();
     await page.getByRole("button", { name: "Chat", exact: true }).waitFor({ timeout: 10000 });
     for (const view of ["Automations", "Personal"]) {
       await page.locator("nav.rail button", { hasText: view }).click();

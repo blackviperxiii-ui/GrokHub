@@ -65,7 +65,7 @@ describe("paletteRows", () => {
       "Team",
       "Personal",
       "Skills",
-      "MCPs & Connectors",
+      "Connectors",
       "Marketplace",
       "Workboard",
       "Devices",
@@ -105,7 +105,7 @@ describe("paletteRows", () => {
       "Team",
       "Personal",
       "Skills",
-      "MCPs & Connectors",
+      "Connectors",
       "Workboard",
       "Updates & Drivers",
       "Settings",
@@ -122,7 +122,7 @@ describe("paletteRows", () => {
       "Settings: Error reports",
       "Settings: About",
     ]);
-    expect(labels(WEB, "")).toEqual(["Home", "Objectives", "Chat", "Automations", "Agents", "Personal", "Skills", "MCPs & Connectors", "Workboard", "Settings"]);
+    expect(labels(WEB, "")).toEqual(["Home", "Objectives", "Chat", "Automations", "Agents", "Personal", "Skills", "Connectors", "Workboard", "Settings"]);
   });
 
   it("lists Mods right after Library on a desktop that has it, never on the web", () => {
@@ -172,7 +172,7 @@ describe("paletteRows", () => {
       "Agents",
       "Personal",
       "Skills",
-      "MCPs & Connectors",
+      "Connectors",
       "Workboard",
       "Settings",
       "New chat",

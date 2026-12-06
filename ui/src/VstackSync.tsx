@@ -46,7 +46,7 @@ export function VstackSyncBar({ onSynced }: { onSynced: () => void }) {
   }
 
   return (
-    <div className="vstack-sync" role="group" aria-label="vstack sync">
+    <div className="vstack-sync" role="group" aria-label="Built-in skills sync">
       {status && <p className="note">{vstackStatusLine(status)}</p>}
       <button type="button" disabled={busy} onClick={() => void syncNow()}>
         {busy ? "Syncing…" : "Sync now"}

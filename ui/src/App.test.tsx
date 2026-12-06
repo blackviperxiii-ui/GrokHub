@@ -400,7 +400,7 @@ describe("App", () => {
       "Team",
       "Objectives",
       "Skills",
-      "MCPs & Connectors",
+      "Connectors",
       "Marketplace",
       "Devices",
       "Fleet",
@@ -613,7 +613,7 @@ describe("App", () => {
       "Team",
       "Objectives",
       "Skills",
-      "MCPs & Connectors",
+      "Connectors",
       "Updates & Drivers",
       "Settings",
     ]);

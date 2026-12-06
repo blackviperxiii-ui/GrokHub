@@ -36,7 +36,7 @@ export const NAV_VIEWS = [
   { id: "objectives", label: "Objectives" },
   { id: "command", label: "Command line" },
   { id: "skills", label: "Skills" },
-  { id: "connectors", label: "MCPs & Connectors" },
+  { id: "connectors", label: "Connectors" },
   { id: "marketplace", label: "Marketplace" },
   { id: "mods", label: "Mods" },
   { id: "memory", label: "Personal" },

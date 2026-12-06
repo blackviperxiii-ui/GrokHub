@@ -149,8 +149,17 @@ describe("Skills", () => {
     expect(
       screen.getByRole("list", { name: "Plugin skills" }),
     ).toBeInTheDocument();
-    expect(SKILL_GROUPS.map((g) => g.label)).toContain("Built-in (vstack)");
+    expect(SKILL_GROUPS.map((g) => g.label)).toContain("Built-in");
+    expect(SKILL_GROUPS.map((g) => g.label)).not.toContain("Built-in (vstack)");
     expect(screen.queryByRole("list", { name: "User skills" })).toBeNull();
+    expect(screen.getByRole("region", { name: "Your skills" })).toBeVisible();
+    // Add skills (Library) and Advanced (Hub + Curator) are collapsed by default.
+    expect(screen.getByRole("button", { name: "Add skills" })).toHaveAttribute("aria-expanded", "false");
+    expect(screen.getByRole("button", { name: "Advanced" })).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByRole("region", { name: "Skills Library" })).toBeNull();
+    expect(screen.queryByLabelText("Online skill search")).toBeNull();
+    expect(screen.queryByLabelText("Skill curator")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Search online" })).toBeNull();
 
     const search = screen.getByLabelText("Search skills");
     await userEvent.type(search, "warnings");
@@ -213,13 +222,15 @@ describe("Skills", () => {
     });
     render(<Skills onUse={() => {}} onOpenConnectors={() => {}} />);
 
-    expect(await screen.findByText("bundled v1.4.0 · 11cca98b4a55 · 58 skills")).toBeInTheDocument();
-    const list = screen.getByRole("list", { name: "Built-in (vstack)" });
+    await screen.findByRole("list", { name: "Built-in" });
+    const list = screen.getByRole("list", { name: "Built-in" });
     expect(within(list).getAllByRole("listitem")).toHaveLength(71);
     expect(within(list).getByRole("listitem", { name: "viper-mode" })).toHaveTextContent("Read-only.");
     expect(within(list).queryByRole("switch")).toBeNull();
     await userEvent.type(screen.getByLabelText("Search skills"), "arena");
     expect(names()).toEqual(["arena"]);
+    await userEvent.click(screen.getByRole("button", { name: "Advanced" }));
+    expect(await screen.findByText("bundled v1.4.0 · 11cca98b4a55 · 58 skills")).toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "Sync now" }));
     expect(api.vstackSyncNow).toHaveBeenCalledTimes(1);
     expect(await screen.findByText("Bake off designs. refreshed")).toBeInTheDocument();
@@ -411,17 +422,19 @@ describe("Skills", () => {
     expect(screen.queryByRole("form", { name: "Edit deploy-site" })).toBeNull();
   });
 
-  it("the web app gets no New skill, no Edit, and no Skills Hub", async () => {
+  it("the web app gets no New skill, no Edit, no Add skills, and no Advanced", async () => {
     api.getSkills.mockResolvedValue({ rows: ROWS });
     render(<Skills onUse={() => {}} onOpenConnectors={() => {}} remote />);
 
     await screen.findByRole("listitem", { name: "deploy-site" });
     expect(screen.queryByRole("button", { name: "New skill" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Edit" })).toBeNull();
-    expect(screen.queryByLabelText("Skills Hub")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Add skills" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Advanced" })).toBeNull();
+    expect(screen.queryByLabelText("Online skill search")).toBeNull();
   });
 
-  it("Skills Hub search lists hits and Install refreshes the page", async () => {
+  it("Online skill search stays hidden under Advanced, lists hits, and Install refreshes the page", async () => {
     api.getSkills.mockResolvedValue({ rows: ROWS });
     api.searchSkillsHub.mockResolvedValue([
       {
@@ -442,13 +455,18 @@ describe("Skills", () => {
     });
     render(<Skills onUse={() => {}} onOpenConnectors={() => {}} />);
 
+    await screen.findByRole("listitem", { name: "deploy-site" });
+    expect(screen.queryByText(SKILLS_HUB_NOTE)).toBeNull();
+    expect(SKILLS_HUB_NOTE).not.toMatch(/ClawHub|SkillsSH/i);
+    await userEvent.click(screen.getByRole("button", { name: "Advanced" }));
     expect(await screen.findByText(SKILLS_HUB_NOTE)).toBeInTheDocument();
+    expect(screen.getByLabelText("Skill curator")).toBeInTheDocument();
     await userEvent.type(
-      screen.getByLabelText("Search Skills Hub"),
+      screen.getByLabelText("Search online skills"),
       "find skills",
     );
-    await userEvent.click(screen.getByRole("button", { name: "Search Hub" }));
-    const hub = await screen.findByRole("list", { name: "Skills Hub results" });
+    await userEvent.click(screen.getByRole("button", { name: "Search online" }));
+    const hub = await screen.findByRole("list", { name: "Online skill results" });
     expect(within(hub).getByRole("listitem", { name: "find-skills" })).toHaveTextContent(
       "clawhub",
     );
@@ -466,7 +484,7 @@ describe("Skills", () => {
         await screen.findByRole("list", { name: "App skills" }),
       ).findByRole("listitem", { name: "find-skills" }),
     ).toBeInTheDocument();
-    expect(screen.queryByRole("list", { name: "Skills Hub results" })).toBeNull();
+    expect(screen.queryByRole("list", { name: "Online skill results" })).toBeNull();
     expect(
       screen.getByText("Installed find-skills. Chat can use it."),
     ).toBeInTheDocument();
@@ -581,6 +599,9 @@ describe("Skills", () => {
 
     render(<Skills onUse={() => {}} onOpenConnectors={() => {}} />);
 
+    await screen.findByRole("listitem", { name: "deploy-site" });
+    expect(screen.queryByRole("region", { name: "Skills Library" })).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Add skills" }));
     const lib = await screen.findByRole("region", { name: "Skills Library" });
     expect(within(lib).getByText(SKILLS_LIBRARY_NOTE)).toBeInTheDocument();
     expect(within(lib).getByText(/0 of 2 installed/)).toBeInTheDocument();
@@ -645,15 +666,16 @@ describe("Skills", () => {
     render(<Skills onUse={() => {}} onOpenConnectors={() => {}} />);
 
     await screen.findByRole("listitem", { name: "deploy-site" });
-    await userEvent.type(screen.getByLabelText("Search Skills Hub"), "a");
-    await userEvent.click(screen.getByRole("button", { name: "Search Hub" }));
-    await screen.findByRole("list", { name: "Skills Hub results" });
-    await userEvent.click(screen.getByRole("button", { name: "Search Hub" }));
+    await userEvent.click(screen.getByRole("button", { name: "Advanced" }));
+    await userEvent.type(screen.getByLabelText("Search online skills"), "a");
+    await userEvent.click(screen.getByRole("button", { name: "Search online" }));
+    await screen.findByRole("list", { name: "Online skill results" });
+    await userEvent.click(screen.getByRole("button", { name: "Search online" }));
     expect(await screen.findByRole("status")).toHaveTextContent(
       "Couldn't reach ClawHub: offline",
     );
-    expect(screen.queryByText("No hub skills matched that search.")).toBeNull();
-    expect(screen.queryByRole("list", { name: "Skills Hub results" })).toBeNull();
+    expect(screen.queryByText("No online skills matched that search.")).toBeNull();
+    expect(screen.queryByRole("list", { name: "Online skill results" })).toBeNull();
   });
 
   it("an install in flight says Installing… on that button only, and a hub install refreshes the library", async () => {
@@ -689,9 +711,10 @@ describe("Skills", () => {
     render(<Skills onUse={() => {}} onOpenConnectors={() => {}} />);
 
     await screen.findByRole("listitem", { name: "deploy-site" });
-    await userEvent.type(screen.getByLabelText("Search Skills Hub"), "skill");
-    await userEvent.click(screen.getByRole("button", { name: "Search Hub" }));
-    const hub = await screen.findByRole("list", { name: "Skills Hub results" });
+    await userEvent.click(screen.getByRole("button", { name: "Advanced" }));
+    await userEvent.type(screen.getByLabelText("Search online skills"), "skill");
+    await userEvent.click(screen.getByRole("button", { name: "Search online" }));
+    const hub = await screen.findByRole("list", { name: "Online skill results" });
     await userEvent.click(
       within(within(hub).getByRole("listitem", { name: "a-skill" })).getByRole(
         "button",
@@ -745,6 +768,8 @@ describe("Skills", () => {
       });
     render(<Skills onUse={() => {}} onOpenConnectors={() => {}} />);
 
+    await screen.findByRole("listitem", { name: "deploy-site" });
+    await userEvent.click(screen.getByRole("button", { name: "Add skills" }));
     expect(await screen.findByText(SKILLS_LIBRARY_FAILED)).toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "Refresh" }));
     expect(

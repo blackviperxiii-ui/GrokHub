@@ -1,10 +1,13 @@
 import { afterEach, describe, expect, it } from "vitest";
+import type { Capabilities } from "./api";
+import { railSections, railViews, VIEW_LABELS } from "./Palette";
 import {
   DEFAULT_RAIL_PREFS,
   loadRailPrefs,
   OVERFLOW_RAIL_SECTIONS,
   PRIMARY_RAIL_SECTIONS,
   RAIL_PREFS_EVENT,
+  RAIL_SECTIONS,
   saveRailPrefs,
 } from "./railPrefs";
 
@@ -47,5 +50,36 @@ describe("railPrefs", () => {
     saveRailPrefs({ pinned: ["mods"], collapsed: [] });
     window.removeEventListener(RAIL_PREFS_EVENT, onPrefs);
     expect(seen).toEqual([{ pinned: ["mods"], collapsed: [] }]);
+  });
+
+  it("keeps one rail entry per list with no duplicate view ids or labels", () => {
+    const sectionViews = RAIL_SECTIONS.flatMap((s) => s.views);
+    expect(new Set(sectionViews).size).toBe(sectionViews.length);
+    expect(RAIL_SECTIONS.find((s) => s.id === "make")?.views).toEqual([
+      "skills",
+      "connectors",
+      "marketplace",
+      "mods",
+    ]);
+
+    const desktop: Capabilities = {
+      desktopControl: true,
+      pulse: true,
+      localAi: true,
+      tray: true,
+      webAccess: true,
+      plugins: true,
+      library: true,
+      autoSetup: true,
+      code: true,
+      mods: true,
+    };
+    const views = railViews(desktop);
+    expect(new Set(views).size).toBe(views.length);
+    const labels = views.map((v) => VIEW_LABELS[v]);
+    expect(new Set(labels).size).toBe(labels.length);
+    const grouped = railSections(desktop, { pinned: ["skills"] }).flatMap((s) => s.views);
+    expect(grouped).not.toContain("skills");
+    expect(new Set(grouped).size).toBe(grouped.length);
   });
 });
