@@ -192,14 +192,15 @@ function ShotButton({ shot, onOpen }: { shot: Shot; onOpen: (shot: Shot) => void
   );
 }
 
-/** One picture full size, with Download; `video` plays a clip instead. */
+/** One picture full size, with Download; `video` plays a clip instead.
+ * When `src` is empty or null, opens in a loading state with a Close button. */
 export function Lightbox({
   src,
   name,
   video = false,
   onClose,
 }: {
-  src: string;
+  src?: string | null;
   name: string;
   video?: boolean;
   onClose: () => void;
@@ -212,15 +213,22 @@ export function Lightbox({
   }, []);
   return (
     <div ref={box} className="lightbox" role="dialog" aria-modal="true" aria-label="Image" onClick={onClose}>
-      {video ? (
-        <video src={src} controls autoPlay loop onClick={(e) => e.stopPropagation()} />
-      ) : (
-        <img src={src} alt="" onClick={(e) => e.stopPropagation()} />
-      )}
+      {src &&
+        (video ? (
+          <video src={src} controls autoPlay loop onClick={(e) => e.stopPropagation()} />
+        ) : (
+          <img src={src} alt="" onClick={(e) => e.stopPropagation()} />
+        ))}
       <div className="lightbox-buttons" onClick={(e) => e.stopPropagation()}>
-        <a className="button quiet" href={src} download={name}>
-          Download
-        </a>
+        {src ? (
+          <a className="button quiet" href={src} download={name}>
+            Download
+          </a>
+        ) : (
+          <span className="button" role="status" aria-busy="true">
+            Loading {name}…
+          </span>
+        )}
         <button ref={close} type="button" className="quiet" onClick={onClose}>
           Close
         </button>
