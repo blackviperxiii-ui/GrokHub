@@ -84,6 +84,16 @@ impl OpenMic {
         self.armed = true;
     }
 
+    /// Arm a fresh listen pre-seeded with `500 ms` wake pre-roll samples so
+    /// the handed-off [`TurnDetector`] retains the lead-in on speech onset.
+    pub fn seed_pre_roll(&mut self, pre_roll: &[i16]) {
+        self.finish = false;
+        self.det.clear();
+        self.det.seed_pre_roll(pre_roll);
+        self.fresh = true;
+        self.armed = true;
+    }
+
     /// Stop listening without a turn (voice off, or a reply stopped by tap).
     pub fn stop(&mut self) {
         self.armed = false;

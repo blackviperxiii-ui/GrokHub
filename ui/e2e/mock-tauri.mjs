@@ -870,6 +870,65 @@ export function initScript(theme = "ops-dark") {
         case "set_prompt_tidy":
         case "unload_local_model":
           return fix.localAi;
+        case "get_wake_word":
+        case "wake_word_act": {
+          const storageKey = "grokhub-mock-wake-word";
+          const defaults = {
+            micConsent: false,
+            enabled: false,
+            phrases: [],
+            stopPhrases: [],
+            routes: [],
+            defaultProfile: "",
+            phase: "off",
+            voiceBusy: false,
+            allowInGames: false,
+            gameMuted: false,
+            listeningActive: false,
+            defaultPhrases: ["hey loadout", "hey grok"],
+            defaultStop: ["stop listening", "that's enough", "cancel"],
+            privacy:
+              "Wake listening stays on this computer. Mic access is opt-in; audio for wake matching is never sent to the cloud.",
+          };
+          let state = defaults;
+          try {
+            const raw = localStorage.getItem(storageKey);
+            if (raw) state = { ...defaults, ...JSON.parse(raw) };
+          } catch {}
+          if (cmd === "wake_word_act" && args?.act) {
+            const a = args.act;
+            if (a.kind === "setMicConsent") {
+              state.micConsent = Boolean(a.on);
+              if (!state.micConsent) {
+                state.enabled = false;
+                state.phase = "off";
+              }
+            } else if (a.kind === "setEnabled") {
+              state.enabled = Boolean(a.on) && state.micConsent;
+              if (!state.enabled) state.phase = "off";
+            } else if (a.kind === "setAllowInGames") {
+              state.allowInGames = Boolean(a.on);
+            } else if (a.kind === "setPhrases" && Array.isArray(a.phrases)) {
+              state.phrases = a.phrases;
+            } else if (a.kind === "setStopPhrases" && Array.isArray(a.phrases)) {
+              state.stopPhrases = a.phrases;
+            } else if (a.kind === "setRoutes" && Array.isArray(a.routes)) {
+              state.routes = a.routes;
+            } else if (a.kind === "setDefaultProfile") {
+              state.defaultProfile = String(a.profileId || "");
+            } else if (a.kind === "arm" && state.micConsent && state.enabled) {
+              state.phase = "armed";
+            } else if (a.kind === "disarm" || a.kind === "endTurn") {
+              state.phase = a.kind === "endTurn" && state.micConsent && state.enabled ? "armed" : "off";
+            }
+            state.listeningActive =
+              state.micConsent && state.enabled && state.phase !== "off" && !state.voiceBusy && !state.gameMuted;
+            try {
+              localStorage.setItem(storageKey, JSON.stringify(state));
+            } catch {}
+          }
+          return state;
+        }
         case "get_pulse_auto":
         case "set_pulse_auto_fix":
         case "set_proactive_reminders":
