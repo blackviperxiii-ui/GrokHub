@@ -20,11 +20,13 @@ import {
   shareSchedulerClock,
   takeSkillInstallOffer,
   uiReady,
+  undoForgetMemoryRow,
   WEB,
   workboardSweepUndo,
   type BoardSwept,
   type Capabilities,
   type DockLayout,
+  type MemoryNotes,
   type Profile,
   type SkillInstallPreview,
 } from "./api";
@@ -300,6 +302,7 @@ export function App() {
   // A screen recording or an audio check is running: the bar holding its
   // clock and Stop stays on screen in a narrow window too.
   const [recLive, setRecLive] = useState(false);
+  const [memoryRestored, setMemoryRestored] = useState<{ notes: MemoryNotes; n: number } | null>(null);
   const barAway = useHidingBar(palette !== false || (canHalt && recLive));
   useOverscroll();
   const notify = useCallback((kind: NoticeKind, text: string, action?: NoticeAction, from?: string) => {
@@ -759,6 +762,15 @@ export function App() {
     }
     else if (action.kind === "automations") setView("automations");
     else if (action.kind === "settings") run({ kind: "settings", section: action.section });
+    else if (action.kind === "undoForget") {
+      undoForgetMemoryRow(action.id).then(
+        (restored) => {
+          setMemoryRestored((now) => ({ notes: restored, n: (now?.n ?? 0) + 1 }));
+          notify("success", "Restored to Personal.", undefined, "Personal");
+        },
+        (err) => notify("error", `Undo didn't go through: ${String(err)}`, undefined, "Personal"),
+      );
+    }
     else
       workboardSweepUndo().then(
         () => notify("success", "Put the archived cards back in Todo.", undefined, "Workboard"),
@@ -964,7 +976,17 @@ export function App() {
       case "memory":
         return opened.has("memory") ? (
           <Page key="memory" shown={shown}>
-            <Memory />
+            <Memory
+              onForget={(id, text) =>
+                notify(
+                  "info",
+                  `Forgot "${text}"`,
+                  { kind: "undoForget", label: "Undo", id },
+                  "Personal",
+                )
+              }
+              restored={memoryRestored}
+            />
           </Page>
         ) : null;
       case "skills":

@@ -5620,6 +5620,10 @@ fn remote_call(app: &AppHandle, command: &str, args: &Value) -> Result<Value, St
             state,
             arg(args, "id")?,
         )?),
+        "undo_forget_memory_row" => out(commands::memory::undo_forget_memory_row(
+            state,
+            arg(args, "id")?,
+        )?),
         "approve_memory_row" => out(commands::memory::approve_memory_row(
             state,
             arg(args, "id")?,
@@ -7152,6 +7156,7 @@ pub fn run() {
             commands::memory::search_memory,
             commands::memory::edit_memory_row,
             commands::memory::forget_memory_row,
+            commands::memory::undo_forget_memory_row,
             commands::memory::approve_memory_row,
             commands::memory::set_memory_writes,
             commands::memory::pause_memory_row,

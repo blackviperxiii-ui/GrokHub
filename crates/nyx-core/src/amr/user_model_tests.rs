@@ -313,6 +313,52 @@ fn forget_leaves_recall_the_index_and_the_hub_snapshot() {
 }
 
 #[test]
+fn forget_then_undo_restores_row_and_search_index() {
+    let tmp = Tmp::new("undo-forget");
+    let store = tmp.store();
+    let keep = note_chat(&store, &chat("I like dark roast coffee", 1), NOW);
+    let gone = note_chat(&store, &chat("Keel is on Wednesdays", 2), NOW)
+        .id()
+        .unwrap()
+        .to_string();
+    let keep_id = keep.id().unwrap().to_string();
+    store.rebuild_index().unwrap();
+
+    forget_node(&store, &gone, UserForget::from_click(), NOW).unwrap();
+    assert!(store.is_forgotten(&gone));
+    let (rows_after_forget, _) = memory_rows(&store);
+    assert_eq!(rows_after_forget.len(), 1);
+    assert_eq!(rows_after_forget[0].id, keep_id);
+    let index = AmrIndex::open(&store.index_path()).unwrap();
+    assert_eq!(index.search("keel").unwrap(), Vec::<String>::new());
+
+    undo_forget_node(&store, &gone).unwrap();
+    assert!(!store.is_forgotten(&gone));
+    let (rows_after_undo, _) = memory_rows(&store);
+    let mut ids: Vec<String> = rows_after_undo.iter().map(|r| r.id.clone()).collect();
+    ids.sort();
+    let mut expected = vec![keep_id, gone.clone()];
+    expected.sort();
+    assert_eq!(ids, expected);
+    assert!(rows_after_undo
+        .iter()
+        .any(|r| r.id == gone && r.text == "Keel is on Wednesdays"));
+    let index_after = AmrIndex::open(&store.index_path()).unwrap();
+    assert_eq!(index_after.search("keel").unwrap(), vec![gone.clone()]);
+    assert!(!store
+        .root()
+        .join("dreams")
+        .join("forget-2026-10-07.md")
+        .exists());
+
+    // Missing node fails cleanly.
+    assert!(matches!(
+        undo_forget_node(&store, "nonexistent-id"),
+        Err(AmrError::MissingNode(_))
+    ));
+}
+
+#[test]
 fn scratch_chat_writes_no_node() {
     let tmp = Tmp::new("scratch");
     let mut store = tmp.store();

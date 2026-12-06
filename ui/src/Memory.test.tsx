@@ -38,6 +38,7 @@ const api = vi.hoisted(() => ({
   searchMemory: vi.fn<(query: string) => Promise<MemoryHit[]>>(),
   editMemoryRow: vi.fn<(id: string, text: string) => Promise<MemoryNotes>>(),
   forgetMemoryRow: vi.fn<(id: string) => Promise<MemoryNotes>>(),
+  undoForgetMemoryRow: vi.fn<(id: string) => Promise<MemoryNotes>>(),
   approveMemoryRow: vi.fn<(id: string) => Promise<MemoryNotes>>(),
   undoProfileCleanup: vi.fn<() => Promise<MemoryNotes>>(),
   cleanupRawChatNoise: vi.fn<
@@ -1093,5 +1094,100 @@ describe("Memory", () => {
     } finally {
       delete w.__TAURI_INTERNALS__;
     }
+  });
+
+  it("Forget shows a 10 s Undo toast and clicking Undo restores the row", async () => {
+    api.getMemory.mockResolvedValue(notes({ rows: [DOG, LUNCH] }));
+    api.forgetMemoryRow.mockResolvedValue(notes({ rows: [LUNCH] }));
+    api.undoForgetMemoryRow.mockResolvedValue(notes({ rows: [DOG, LUNCH] }));
+    render(<Memory />);
+
+    const list = await screen.findByRole("list", { name: "About you" });
+    expect(list).toHaveTextContent("Has a dog called Biscuit");
+    await userEvent.click(screen.getByRole("button", { name: "Forget Has a dog called Biscuit" }));
+    expect(api.forgetMemoryRow).toHaveBeenCalledWith("mem-dog");
+    expect(await screen.findByText("Forgotten.")).toBeInTheDocument();
+    expect(screen.getByRole("list", { name: "About you" })).not.toHaveTextContent(
+      "Has a dog called Biscuit",
+    );
+
+    const toasts = screen.getByRole("list", { name: "Recent notifications" });
+    expect(toasts).toHaveTextContent('Forgot "Has a dog called Biscuit"');
+    await userEvent.click(within(toasts).getByRole("button", { name: "Undo" }));
+    expect(api.undoForgetMemoryRow).toHaveBeenCalledWith("mem-dog");
+    expect(await screen.findByText("Restored to Personal.")).toBeInTheDocument();
+    expect(screen.getByRole("list", { name: "About you" })).toHaveTextContent(
+      "Has a dog called Biscuit",
+    );
+    expect(screen.queryByRole("list", { name: "Recent notifications" })).toBeNull();
+  });
+
+  it("Forget Undo toast stays open for 10 s and dismisses once the 10 s window expires", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      api.getMemory.mockResolvedValue(notes({ rows: [LUNCH] }));
+      api.forgetMemoryRow.mockResolvedValue(notes({ rows: [] }));
+      render(<Memory />);
+
+      await userEvent.click(await screen.findByRole("button", { name: "Forget Lunch is at noon on Friday" }));
+      expect(api.forgetMemoryRow).toHaveBeenCalledWith("mem-lunch");
+      const toasts = await screen.findByRole("list", { name: "Recent notifications" });
+      expect(within(toasts).getByRole("button", { name: "Undo" })).toBeVisible();
+
+      act(() => {
+        vi.advanceTimersByTime(9_000);
+      });
+      expect(
+        within(screen.getByRole("list", { name: "Recent notifications" })).getByRole("button", {
+          name: "Undo",
+        }),
+      ).toBeVisible();
+
+      act(() => {
+        vi.advanceTimersByTime(1_000);
+      });
+      expect(screen.queryByRole("list", { name: "Recent notifications" })).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("Map keep-one shows an Undo toast and Undo restores the dropped row to the map", async () => {
+    const w = window as unknown as Record<string, unknown>;
+    w.__TAURI_INTERNALS__ = {};
+    try {
+      api.getMemory.mockResolvedValue(notes({ amr: true, rows: [DOG, LUNCH] }));
+      api.forgetMemoryRow.mockResolvedValue(notes({ amr: true, rows: [DOG] }));
+      api.undoForgetMemoryRow.mockResolvedValue(notes({ amr: true, rows: [DOG, LUNCH] }));
+      render(<Memory />);
+
+      await userEvent.click(await screen.findByRole("tab", { name: "Map" }));
+      expect(screen.getByText("Map of 2 lines")).toBeVisible();
+      await userEvent.click(screen.getByRole("button", { name: "Keep the dog line" }));
+      expect(api.forgetMemoryRow).toHaveBeenCalledWith("mem-lunch");
+      expect(screen.getByText("Map of 1 lines")).toBeVisible();
+
+      const toasts = await screen.findByRole("list", { name: "Recent notifications" });
+      expect(toasts).toHaveTextContent('Forgot "Lunch is at noon on Friday"');
+      await userEvent.click(within(toasts).getByRole("button", { name: "Undo" }));
+      expect(api.undoForgetMemoryRow).toHaveBeenCalledWith("mem-lunch");
+      expect(await screen.findByText("Map of 2 lines")).toBeVisible();
+    } finally {
+      delete w.__TAURI_INTERNALS__;
+    }
+  });
+
+  it("shows an error when Forget Undo fails", async () => {
+    api.getMemory.mockResolvedValue(notes({ rows: [DOG] }));
+    api.forgetMemoryRow.mockResolvedValue(notes({ rows: [] }));
+    api.undoForgetMemoryRow.mockRejectedValue("Could not restore mem-dog.");
+    render(<Memory />);
+
+    await userEvent.click(await screen.findByRole("button", { name: "Forget Has a dog called Biscuit" }));
+    const toasts = await screen.findByRole("list", { name: "Recent notifications" });
+    await userEvent.click(within(toasts).getByRole("button", { name: "Undo" }));
+    expect(api.undoForgetMemoryRow).toHaveBeenCalledWith("mem-dog");
+    expect(await screen.findByText("Could not restore mem-dog.")).toBeInTheDocument();
+    expect(screen.getByText(/Nothing learned yet/)).toBeInTheDocument();
   });
 });

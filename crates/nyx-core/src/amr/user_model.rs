@@ -973,6 +973,42 @@ pub fn forget_node(
     writeln!(file, "- forgot {id} (you asked)").map_err(|err| AmrError::Io(err.to_string()))
 }
 
+/// Undo [`forget_node`]: lift the node's tombstone, re-index it if needed, and
+/// remove its `- forgot <id> (you asked)` note from `dreams/forget-*.md`.
+pub fn undo_forget_node(store: &AmrStore, id: &str) -> Result<(), AmrError> {
+    store.unforget(id)?;
+    let dir = store.root().join("dreams");
+    if dir.is_dir() {
+        let marker = format!("- forgot {id} (you asked)");
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if !name.starts_with("forget-") || !name.ends_with(".md") {
+                    continue;
+                }
+                let Ok(text) = fs::read_to_string(&path) else {
+                    continue;
+                };
+                let kept: Vec<&str> = text.lines().filter(|line| line.trim() != marker).collect();
+                if kept.len() == text.lines().count() {
+                    continue;
+                }
+                if kept.is_empty() {
+                    let _ = fs::remove_file(&path);
+                } else {
+                    let mut out = kept.join("\n");
+                    out.push('\n');
+                    fs::write(&path, out).map_err(|err| AmrError::Io(err.to_string()))?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Drop every line that repeats a forgotten node from the memory files that
 /// go into a hub snapshot. Bullets and case don't matter.
 pub fn strip_forgotten(store: &AmrStore, files: Vec<HubMemoryFile>) -> Vec<HubMemoryFile> {

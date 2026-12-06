@@ -106,10 +106,10 @@ pub use user_model::{
     canonical_topic, edit_node, forget_node, is_raw_chat_noise_node, mark_recall_used, memory_rows,
     memory_text, pause_node, personal_export, purge_raw_chat_noise, reflect_diff,
     reflect_threshold_log, reject_node, search_rows, stale_rows, strip_forgotten,
-    supersede_same_topic, topic_slug, undo_raw_chat_noise_cleanup, user_md_view, wipe_user_model,
-    ApprovalSample, MemoryRow, NoiseCleanupReport, PersonalGroup, ReflectDiff, SourceLink,
-    UserForget, WipeReport, NEAR_DUP_COSINE, PROPOSED_TAG, REFLECT_MIN_CONFIDENCE, USER_MD_HEAD,
-    USER_PER_CATEGORY,
+    supersede_same_topic, topic_slug, undo_forget_node, undo_raw_chat_noise_cleanup, user_md_view,
+    wipe_user_model, ApprovalSample, MemoryRow, NoiseCleanupReport, PersonalGroup, ReflectDiff,
+    SourceLink, UserForget, WipeReport, NEAR_DUP_COSINE, PROPOSED_TAG, REFLECT_MIN_CONFIDENCE,
+    USER_MD_HEAD, USER_PER_CATEGORY,
 };
 pub use wiki::{WikiReport, WIKI_DIR};
 pub use write::{

@@ -60,5 +60,6 @@ export function chatTabApiStubs() {
     onShellUpdateProgress: () => Promise.resolve(() => {}),
     installShellUpdate: () => Promise.resolve(),
     restartShellUpdate: () => Promise.resolve(),
+    undoForgetMemoryRow: () => Promise.resolve({} as never),
   };
 }
