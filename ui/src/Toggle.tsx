@@ -10,20 +10,23 @@ export function Toggle({
   checked,
   onChange,
   disabled = false,
+  ariaLabel,
   children,
 }: {
   checked: boolean;
   onChange: (next: boolean) => void;
   disabled?: boolean;
-  children: ReactNode;
+  ariaLabel?: string;
+  children?: ReactNode;
 }) {
   return (
     <label className="toggle-row">
-      <span className="toggle-text">{children}</span>
+      {children !== undefined && <span className="toggle-text">{children}</span>}
       <button
         type="button"
         role="switch"
         aria-checked={checked}
+        aria-label={ariaLabel}
         className="toggle"
         disabled={disabled}
         onClick={() => onChange(!checked)}
