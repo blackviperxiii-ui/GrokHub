@@ -403,6 +403,29 @@ pub enum EdgeRel {
     Contradicts,
 }
 
+impl EdgeRel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::References => "references",
+            Self::Supersedes => "supersedes",
+            Self::LearnedFromSpan => "learned_from_span",
+            Self::AboutProject => "about_project",
+            Self::Contradicts => "contradicts",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, AmrError> {
+        match raw.trim() {
+            "references" => Ok(Self::References),
+            "supersedes" => Ok(Self::Supersedes),
+            "learned_from_span" => Ok(Self::LearnedFromSpan),
+            "about_project" => Ok(Self::AboutProject),
+            "contradicts" => Ok(Self::Contradicts),
+            other => Err(AmrError::BadEdge(format!("unknown edge relation: {other}"))),
+        }
+    }
+}
+
 impl Node {
     /// Canonical markdown. `to_markdown(from_markdown(s)) == s` for this shape.
     /// `consent_ref` and `sensitivity` lines appear only when set.

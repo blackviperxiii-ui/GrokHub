@@ -5,6 +5,79 @@ use serde_json::{json, Value};
 
 use crate::HUB_KIND;
 
+/// Wire version for incremental encrypted AMR delta sync payloads.
+pub const AMR_DELTA_VERSION: u8 = 1;
+/// Chunk identifier bound in [`SyncChunkAad`] for AMR delta payloads.
+pub const AMR_DELTA_CHUNK_ID: &str = "amr-delta";
+
+/// Tombstone metadata for an explicitly forgotten AMR node.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AmrSyncTombstone {
+    pub forgotten_at_ms: u64,
+    pub raw: String,
+}
+
+/// One serialized AMR node record inside an E2EE sync delta.
+/// Sealed records are decrypted in memory before E2EE transport and re-sealed
+/// under the receiving device's local `at_rest` key on merge.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AmrSyncNode {
+    pub id: String,
+    pub markdown: String,
+    pub sealed: bool,
+    pub updated_ms: u64,
+    pub paused: bool,
+    pub paused_at_ms: u64,
+    #[serde(default)]
+    pub tombstone: Option<AmrSyncTombstone>,
+    pub rev: u64,
+}
+
+/// One AMR graph edge inside an E2EE sync delta.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AmrSyncEdge {
+    pub from: String,
+    pub to: String,
+    pub rel: String,
+}
+
+/// Incremental AMR delta emitted by `/v1/sync/delta?since=<cursor>`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AmrDelta {
+    pub version: u8,
+    pub source_device_id: String,
+    pub since_cursor: u64,
+    pub next_cursor: u64,
+    #[serde(default)]
+    pub nodes: Vec<AmrSyncNode>,
+    #[serde(default)]
+    pub edges: Vec<AmrSyncEdge>,
+}
+
+impl AmrDelta {
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty() && self.edges.is_empty()
+    }
+}
+
+/// Summary of mutations applied by a CRDT delta merge.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AmrMergeSummary {
+    pub added: usize,
+    pub updated: usize,
+    pub tombstoned: usize,
+    pub paused_updated: usize,
+    pub edges_added: usize,
+    #[serde(default)]
+    pub backup_dir: Option<String>,
+    pub skipped_locked: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct HubMemoryFile {
@@ -175,5 +248,38 @@ mod tests {
         assert_eq!(m.threads[0]["updatedAt"], 9);
         assert_eq!(m.memory_files[0].content, "new");
         assert!(is_hub_snapshot(&json!({"kind": HUB_KIND})));
+    }
+
+    #[test]
+    fn amr_delta_roundtrips_with_tombstone_and_edges() {
+        let delta = AmrDelta {
+            version: AMR_DELTA_VERSION,
+            source_device_id: "hub-1".into(),
+            since_cursor: 2,
+            next_cursor: 5,
+            nodes: vec![AmrSyncNode {
+                id: "fact-tea".into(),
+                markdown: String::new(),
+                sealed: false,
+                updated_ms: 1000,
+                paused: false,
+                paused_at_ms: 0,
+                tombstone: Some(AmrSyncTombstone {
+                    forgotten_at_ms: 2000,
+                    raw: "forgotten: 2026-10-07T00:00:00Z\n".into(),
+                }),
+                rev: 5,
+            }],
+            edges: vec![AmrSyncEdge {
+                from: "fact-new".into(),
+                to: "fact-tea".into(),
+                rel: "supersedes".into(),
+            }],
+        };
+        assert!(!delta.is_empty());
+        let raw = serde_json::to_string(&delta).unwrap();
+        let decoded: AmrDelta = serde_json::from_str(&raw).unwrap();
+        assert_eq!(decoded, delta);
+        assert!(AmrDelta::default().is_empty());
     }
 }

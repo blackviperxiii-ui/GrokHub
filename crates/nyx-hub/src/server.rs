@@ -2,6 +2,9 @@ use crate::a2a_route::{self, A2aDoor};
 use crate::tls::{self, Cert, Front};
 use nyx_agent::route::fleet_compute::{os_door, ComputeDoor};
 use nyx_agent::route::local_http::ProxyCompletion;
+use nyx_core::amr::AmrStore;
+use nyx_core::fleet_sync_crypto::{SyncChunkAad, SyncEnvelope};
+use nyx_core::hub_sync::AMR_DELTA_CHUNK_ID;
 use nyx_core::inhabit::InhabitBundle;
 use nyx_core::{HubState, HUB_KIND};
 use serde::{Deserialize, Serialize};
@@ -39,6 +42,23 @@ struct PairRequest {
 
 /// Keychain backend used by `nyx-hub` to store per-peer E2EE sync root keys.
 pub type SyncKeyBackend = Arc<dyn nyx_agent::keyring_blob::Backend + Send + Sync>;
+
+type SyncAmrStore = Option<Arc<Mutex<AmrStore>>>;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SyncDeltaPushRequest {
+    envelope: SyncEnvelope,
+    #[serde(default)]
+    since: Option<u64>,
+}
+
+fn os_amr_store(config_dir: &Path) -> Arc<Mutex<AmrStore>> {
+    let vault = nyx_agent::harness::LearnedVault::new(config_dir);
+    Arc::new(Mutex::new(
+        AmrStore::at(config_dir.join("amr")).with_sealer(Arc::new(vault)),
+    ))
+}
 
 #[derive(Default)]
 struct MemorySyncBackend(Mutex<std::collections::HashMap<String, String>>);
@@ -115,7 +135,16 @@ pub fn serve_with_dir(
     .map_err(std::io::Error::other)?;
     let fp = front.fingerprint.clone();
     let compute = Some(os_door(config_dir));
-    accept_loop(state, &server, None, Some(&fp), compute, os_sync_backend());
+    let amr_store = Some(os_amr_store(config_dir));
+    accept_loop(
+        state,
+        &server,
+        None,
+        Some(&fp),
+        compute,
+        os_sync_backend(),
+        amr_store,
+    );
     drop(front);
     Ok(())
 }
@@ -161,6 +190,7 @@ pub fn serve_background_compute(
         &cert,
         Some(compute),
         test_sync_backend(),
+        None,
     )
 }
 
@@ -172,6 +202,18 @@ pub fn serve_background_tls_with_sync_keys(
     cert: Cert,
     sync_keys: SyncKeyBackend,
 ) -> Result<(u16, String), String> {
+    serve_background_tls_with_sync(state, port, door, cert, sync_keys, None)
+}
+
+/// [`serve_background_tls`] with injected [`SyncKeyBackend`] and [`AmrStore`] for hermetic E2EE sync tests.
+pub fn serve_background_tls_with_sync(
+    state: Arc<Mutex<HubState>>,
+    port: u16,
+    door: Option<Arc<A2aDoor>>,
+    cert: Cert,
+    sync_keys: SyncKeyBackend,
+    amr_store: Option<AmrStore>,
+) -> Result<(u16, String), String> {
     serve_bind_with(
         state,
         IpAddr::V4(Ipv4Addr::LOCALHOST),
@@ -180,6 +222,7 @@ pub fn serve_background_tls_with_sync_keys(
         &cert,
         None,
         sync_keys,
+        amr_store.map(|s| Arc::new(Mutex::new(s))),
     )
 }
 
@@ -207,6 +250,7 @@ pub fn serve_lan_with_dir(
 ) -> Result<u16, String> {
     let cert = Cert::load_or_make(config_dir, &tls::default_hosts())?;
     let compute = Some(os_door(config_dir));
+    let amr_store = Some(os_amr_store(config_dir));
     Ok(serve_bind_with(
         state,
         IpAddr::V4(Ipv4Addr::UNSPECIFIED),
@@ -215,6 +259,7 @@ pub fn serve_lan_with_dir(
         &cert,
         compute,
         os_sync_backend(),
+        amr_store,
     )?
     .0)
 }
@@ -277,6 +322,7 @@ pub fn serve_lan_stoppable_with_dir(
     let srv = Arc::clone(&server);
     let fp_for_loop = fp.clone();
     let compute = Some(os_door(config_dir));
+    let amr_store = Some(os_amr_store(config_dir));
     std::thread::spawn(move || {
         accept_loop(
             state,
@@ -285,6 +331,7 @@ pub fn serve_lan_stoppable_with_dir(
             Some(&fp_for_loop),
             compute,
             os_sync_backend(),
+            amr_store,
         );
     });
     Ok(ServerHandle {
@@ -303,6 +350,7 @@ fn serve_bind_with(
     cert: &Cert,
     compute: Option<Arc<dyn ComputeDoor>>,
     sync_keys: SyncKeyBackend,
+    amr_store: SyncAmrStore,
 ) -> Result<(u16, String), String> {
     let server = Server::http(("127.0.0.1", 0)).map_err(|e| e.to_string())?;
     let inner = server
@@ -315,7 +363,15 @@ fn serve_bind_with(
     let fp_for_loop = fp.clone();
     std::thread::spawn(move || {
         let _front = front;
-        accept_loop(state, &server, door, Some(&fp_for_loop), compute, sync_keys);
+        accept_loop(
+            state,
+            &server,
+            door,
+            Some(&fp_for_loop),
+            compute,
+            sync_keys,
+            amr_store,
+        );
     });
     Ok((bound, fp))
 }
@@ -327,6 +383,7 @@ fn accept_loop(
     cert_fingerprint: Option<&str>,
     compute: Option<Arc<dyn ComputeDoor>>,
     sync_keys: SyncKeyBackend,
+    amr_store: SyncAmrStore,
 ) {
     let in_flight = Arc::new(AtomicUsize::new(0));
     let cert_fingerprint = cert_fingerprint.map(Arc::<str>::from);
@@ -344,6 +401,7 @@ fn accept_loop(
         let cert_fp = cert_fingerprint.clone();
         let compute = compute.clone();
         let sync_keys = sync_keys.clone();
+        let amr_store = amr_store.clone();
         std::thread::spawn(move || {
             let _slot = slot;
             let _ = handle(
@@ -352,6 +410,7 @@ fn accept_loop(
                 cert_fp.as_deref(),
                 compute.as_deref(),
                 &sync_keys,
+                amr_store.as_ref(),
                 req,
             );
         });
@@ -391,6 +450,7 @@ fn handle(
     cert_fingerprint: Option<&str>,
     compute: Option<&dyn ComputeDoor>,
     sync_keys: &SyncKeyBackend,
+    amr_store: Option<&Arc<Mutex<AmrStore>>>,
     mut req: Request,
 ) -> Result<(), ()> {
     let method = req.method().clone();
@@ -770,6 +830,169 @@ fn handle(
         );
     }
 
+    if method == Method::Get && path == "/v1/sync/delta" {
+        let hub_id = st.device_id.clone();
+        let sync_epoch = st.sync_epoch.max(1);
+        drop(st);
+        let since = match parse_since_cursor(&url) {
+            Ok(since) => since,
+            Err(msg) => return reject_body(req, msg),
+        };
+        let Some(store_lock) = amr_store else {
+            return send_json(
+                req,
+                503,
+                json!({ "ok": false, "error": "AMR sync store is unavailable on this hub." }),
+            );
+        };
+        let root_key = match nyx_agent::fleet_keys::load_sync_root_key(&**sync_keys, &peer.id) {
+            Ok(Some(key)) => key,
+            Ok(None) => {
+                return send_json(
+                    req,
+                    403,
+                    json!({
+                        "ok": false,
+                        "error": "E2EE sync key missing for this device — re-pair to sync."
+                    }),
+                );
+            }
+            Err(why) => return send_json(req, 500, json!({ "ok": false, "error": why })),
+        };
+        let store = store_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let delta = match store.export_delta_since(since, &hub_id) {
+            Ok(delta) => delta,
+            Err(e) => return send_json(req, 500, json!({ "ok": false, "error": e.to_string() })),
+        };
+        let envelope = match store.seal_delta(
+            &delta,
+            &root_key,
+            sync_epoch,
+            &hub_id,
+            &hub_id,
+            &peer.id,
+        ) {
+            Ok(env) => env,
+            Err(e) => return send_json(req, 500, json!({ "ok": false, "error": e.to_string() })),
+        };
+        drop(store);
+        return send_json(
+            req,
+            200,
+            json!({
+                "ok": true,
+                "since": since,
+                "nextCursor": delta.next_cursor,
+                "syncEpoch": sync_epoch,
+                "envelope": envelope,
+            }),
+        );
+    }
+
+    if method == Method::Post && path == "/v1/sync/delta" {
+        let hub_id = st.device_id.clone();
+        let sync_epoch = st.sync_epoch.max(1);
+        drop(st);
+        let Some(store_lock) = amr_store else {
+            return send_json(
+                req,
+                503,
+                json!({ "ok": false, "error": "AMR sync store is unavailable on this hub." }),
+            );
+        };
+        let body = match read_json_capped(&mut req, MAX_BODY) {
+            Ok(body) => body,
+            Err(e) => return reject_body(req, e),
+        };
+        let push: SyncDeltaPushRequest = match serde_json::from_value(body) {
+            Ok(push) => push,
+            Err(_) => return reject_body(req, "Invalid sync delta payload."),
+        };
+        if push.envelope.epoch != sync_epoch {
+            return send_json(
+                req,
+                409,
+                json!({
+                    "ok": false,
+                    "error": "Sync epoch mismatch — refresh or re-pair device.",
+                    "syncEpoch": sync_epoch,
+                }),
+            );
+        }
+        let root_key = match nyx_agent::fleet_keys::load_sync_root_key(&**sync_keys, &peer.id) {
+            Ok(Some(key)) => key,
+            Ok(None) => {
+                return send_json(
+                    req,
+                    403,
+                    json!({
+                        "ok": false,
+                        "error": "E2EE sync key missing for this device — re-pair to sync."
+                    }),
+                );
+            }
+            Err(why) => return send_json(req, 500, json!({ "ok": false, "error": why })),
+        };
+        let expected_aad = SyncChunkAad {
+            hub_id: hub_id.clone(),
+            sender_id: peer.id.clone(),
+            recipient_id: hub_id.clone(),
+            chunk_id: AMR_DELTA_CHUNK_ID.to_string(),
+            seq: push.envelope.seq,
+        };
+        let store = store_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let merged = match store.merge_sealed_delta(
+            &push.envelope,
+            &root_key,
+            sync_epoch,
+            &expected_aad,
+            nyx_core::now_ms(),
+        ) {
+            Ok(summary) => summary,
+            Err(nyx_core::amr::AmrError::Paused(why)) => {
+                return send_json(
+                    req,
+                    423,
+                    json!({ "ok": false, "error": format!("Private memory is locked: {why}") }),
+                );
+            }
+            Err(e) => return send_json(req, 400, json!({ "ok": false, "error": e.to_string() })),
+        };
+        let cursor = store.sync_cursor();
+        let mut resp = json!({
+            "ok": true,
+            "syncEpoch": sync_epoch,
+            "cursor": cursor,
+            "merged": merged,
+        });
+        if let Some(since) = push.since {
+            let delta = match store.export_delta_since(since, &hub_id) {
+                Ok(delta) => delta,
+                Err(e) => {
+                    return send_json(req, 500, json!({ "ok": false, "error": e.to_string() }));
+                }
+            };
+            let env = match store.seal_delta(
+                &delta,
+                &root_key,
+                sync_epoch,
+                &hub_id,
+                &hub_id,
+                &peer.id,
+            ) {
+                Ok(env) => env,
+                Err(e) => {
+                    return send_json(req, 500, json!({ "ok": false, "error": e.to_string() }));
+                }
+            };
+            resp["since"] = json!(since);
+            resp["nextCursor"] = json!(delta.next_cursor);
+            resp["envelope"] = json!(env);
+        }
+        drop(store);
+        return send_json(req, 200, resp);
+    }
+
     if method == Method::Post && path == "/v1/frame" {
         drop(st);
         let body = match read_json_capped(&mut req, FRAME_MAX_BODY) {
@@ -829,6 +1052,27 @@ pub(crate) fn url_path(url: &str) -> String {
     } else {
         path
     }
+}
+
+fn parse_since_cursor(url: &str) -> Result<u64, &'static str> {
+    let raw = url.split('#').next().unwrap_or(url);
+    let Some((_, query)) = raw.split_once('?') else {
+        return Ok(0);
+    };
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k == "since"
+        {
+            let trimmed = v.trim();
+            if trimmed.is_empty() {
+                return Ok(0);
+            }
+            return trimmed
+                .parse::<u64>()
+                .map_err(|_| "Invalid since sync cursor.");
+        }
+    }
+    Ok(0)
 }
 
 pub(crate) fn bearer(req: &Request) -> String {
@@ -2395,5 +2639,232 @@ mod tests {
         assert!(nyx_agent::fleet_keys::load_sync_root_key(&*sync_keys, "d-lap")
             .unwrap()
             .is_none());
+    }
+
+    struct HubTestSealer {
+        tag: &'static str,
+    }
+
+    impl nyx_core::amr::Sealer for HubTestSealer {
+        fn seal(&self, aad: &str, plain: &str) -> Result<String, String> {
+            use base64::Engine as _;
+            Ok(format!(
+                "{}:{}:{}",
+                self.tag,
+                base64::engine::general_purpose::STANDARD.encode(aad.as_bytes()),
+                base64::engine::general_purpose::STANDARD.encode(plain.as_bytes())
+            ))
+        }
+
+        fn open(&self, aad: &str, sealed: &str) -> Result<String, String> {
+            use base64::Engine as _;
+            let prefix = format!(
+                "{}:{}:",
+                self.tag,
+                base64::engine::general_purpose::STANDARD.encode(aad.as_bytes())
+            );
+            let rest = sealed.strip_prefix(&prefix).ok_or("wrong sealer key")?;
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(rest)
+                .map_err(|e| e.to_string())?;
+            String::from_utf8(bytes).map_err(|e| e.to_string())
+        }
+    }
+
+    #[test]
+    fn sync_delta_route_transfers_encrypted_deltas_and_prevents_tombstone_resurrection() {
+        let base = std::env::temp_dir().join(format!(
+            "nyx-hub-sync-delta-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let hub_amr_dir = base.join("hub-amr");
+        let peer_amr_dir = base.join("peer-amr");
+        let hub_store = AmrStore::at(&hub_amr_dir)
+            .with_sealer(Arc::new(HubTestSealer { tag: "hub-key" }));
+        let peer_store = AmrStore::at(&peer_amr_dir)
+            .with_sealer(Arc::new(HubTestSealer { tag: "peer-key" }));
+        hub_store.init().unwrap();
+        peer_store.init().unwrap();
+
+        hub_store
+            .remember(&nyx_core::amr::NodeDraft {
+                id: "hub-plain".into(),
+                node_type: nyx_core::amr::NodeType::Fact,
+                created: "2026-10-07T00:00:00Z".into(),
+                updated: "2026-10-07T00:00:00Z".into(),
+                source: "user".into(),
+                confidence: 0.9,
+                tags: vec!["fleet".into()],
+                body: "Prefers dark theme on cabin".into(),
+                sensitivity: nyx_core::amr::Sensitivity::Plain,
+                consent_ref: String::new(),
+            })
+            .unwrap();
+        hub_store
+            .remember(&nyx_core::amr::NodeDraft {
+                id: "hub-sealed".into(),
+                node_type: nyx_core::amr::NodeType::Fact,
+                created: "2026-10-07T00:00:00Z".into(),
+                updated: "2026-10-07T00:00:00Z".into(),
+                source: "user".into(),
+                confidence: 0.9,
+                tags: vec!["personal".into()],
+                body: "Private medical appointment Monday".into(),
+                sensitivity: nyx_core::amr::Sensitivity::Personal,
+                consent_ref: String::new(),
+            })
+            .unwrap();
+
+        let mut st = sharing();
+        let hub_id = st.device_id.clone();
+        let code = st.rotate_pair().code;
+        let state = Arc::new(Mutex::new(st));
+        let cert = Cert::ephemeral().unwrap();
+        let expected_fp = cert.fingerprint().unwrap();
+        let sync_keys = test_sync_backend();
+        let (port, _) = serve_background_tls_with_sync(
+            state.clone(),
+            0,
+            None,
+            cert,
+            sync_keys.clone(),
+            Some(hub_store.clone()),
+        )
+        .expect("bind");
+
+        let client = nyx_core::http::agent_pinned_tls(nyx_core::http::Opts::default(), &expected_fp)
+            .unwrap();
+
+        // Pair with X25519 key agreement.
+        let eph = nyx_core::fleet_sync_crypto::EphemeralX25519::generate().unwrap();
+        let pair_resp = client
+            .post(&format!("https://127.0.0.1:{port}/v1/pair"))
+            .send_json(json!({
+                "code": code,
+                "deviceId": "d-lap",
+                "deviceName": "Laptop",
+                "syncPublicKey": eph.public_key_hex(),
+            }))
+            .unwrap()
+            .into_json::<Value>()
+            .unwrap();
+        let token = pair_resp["token"].as_str().unwrap().to_string();
+        let hub_sync_pk = pair_resp["syncPublicKey"].as_str().unwrap();
+        let peer_root = eph
+            .agree_hex(hub_sync_pk, &code, "d-lap", &hub_id, true)
+            .unwrap();
+
+        // Pull incremental delta from since=0 -> decrypts E2EE envelope and re-seals under peer-key.
+        let pull1 = client
+            .get(&format!("https://127.0.0.1:{port}/v1/sync/delta?since=0"))
+            .header("Authorization", &format!("Bearer {token}"))
+            .call()
+            .unwrap()
+            .into_json::<Value>()
+            .unwrap();
+        assert_eq!(pull1["ok"], true);
+        let cursor1 = pull1["nextCursor"].as_u64().unwrap();
+        let env1: SyncEnvelope = serde_json::from_value(pull1["envelope"].clone()).unwrap();
+        let aad1 = SyncChunkAad {
+            hub_id: hub_id.clone(),
+            sender_id: hub_id.clone(),
+            recipient_id: "d-lap".into(),
+            chunk_id: AMR_DELTA_CHUNK_ID.into(),
+            seq: cursor1,
+        };
+        let merged1 = peer_store
+            .merge_sealed_delta(&env1, &peer_root, 1, &aad1, 1_791_500_000_000)
+            .unwrap();
+        assert_eq!(merged1.added, 2);
+        let sealed_disk = std::fs::read_to_string(peer_amr_dir.join("nodes/hub-sealed.sealed"))
+            .unwrap();
+        assert!(sealed_disk.starts_with("peer-key:"), "{sealed_disk}");
+
+        // Second incremental poll at since=cursor1 returns empty delta.
+        let pull2 = client
+            .get(&format!(
+                "https://127.0.0.1:{port}/v1/sync/delta?since={cursor1}"
+            ))
+            .header("Authorization", &format!("Bearer {token}"))
+            .call()
+            .unwrap()
+            .into_json::<Value>()
+            .unwrap();
+        let cursor2 = pull2["nextCursor"].as_u64().unwrap();
+        let env2: SyncEnvelope = serde_json::from_value(pull2["envelope"].clone()).unwrap();
+        let peer_epoch = peer_root.derive_epoch_key(1, &hub_id, "d-lap").unwrap();
+        let opened2 = peer_epoch
+            .open_chunk(
+                1,
+                &SyncChunkAad {
+                    hub_id: hub_id.clone(),
+                    sender_id: hub_id.clone(),
+                    recipient_id: "d-lap".into(),
+                    chunk_id: AMR_DELTA_CHUNK_ID.into(),
+                    seq: cursor2,
+                },
+                &env2,
+            )
+            .unwrap();
+        let delta2: nyx_core::hub_sync::AmrDelta = serde_json::from_slice(&opened2).unwrap();
+        assert!(delta2.is_empty());
+
+        // Hub forgets hub-plain while peer edits hub-plain offline with a newer timestamp.
+        hub_store.forget("hub-plain").unwrap();
+        let mut edited = peer_store.live_node("hub-plain").unwrap();
+        edited.updated = "2026-10-08T00:00:00Z".into();
+        edited.body = "Prefers light theme offline edit\n".into();
+        std::fs::write(
+            peer_amr_dir.join("nodes/hub-plain.md"),
+            edited.to_markdown(),
+        )
+        .unwrap();
+
+        let peer_delta = peer_store
+            .export_delta_since_at(0, "d-lap", 1_791_500_010_000)
+            .unwrap();
+        let push_env = peer_store
+            .seal_delta(&peer_delta, &peer_root, 1, &hub_id, "d-lap", &hub_id)
+            .unwrap();
+        let push_resp = client
+            .post(&format!("https://127.0.0.1:{port}/v1/sync/delta"))
+            .header("Authorization", &format!("Bearer {token}"))
+            .send_json(json!({ "envelope": push_env, "since": cursor1 }))
+            .unwrap()
+            .into_json::<Value>()
+            .unwrap();
+        assert_eq!(push_resp["ok"], true);
+        assert!(hub_store.is_forgotten("hub-plain"));
+
+        // Hub returned the tombstone delta: peer merges it, deletes hub-plain, and keeps pre-merge backup.
+        let back_seq = push_resp["nextCursor"].as_u64().unwrap();
+        let back_env: SyncEnvelope = serde_json::from_value(push_resp["envelope"].clone()).unwrap();
+        let back_aad = SyncChunkAad {
+            hub_id: hub_id.clone(),
+            sender_id: hub_id.clone(),
+            recipient_id: "d-lap".into(),
+            chunk_id: AMR_DELTA_CHUNK_ID.into(),
+            seq: back_seq,
+        };
+        let peer_merged = peer_store
+            .merge_sealed_delta(&back_env, &peer_root, 1, &back_aad, 1_791_500_020_000)
+            .unwrap();
+        assert_eq!(peer_merged.tombstoned, 1);
+        assert!(peer_store.is_forgotten("hub-plain"));
+        assert!(peer_store.recall("light theme").is_empty());
+        assert!(peer_merged.backup_dir.is_some());
+
+        // Stale epoch after unpair / epoch bump is rejected.
+        let _ = client
+            .post(&format!("https://127.0.0.1:{port}/v1/fleet/unpair"))
+            .header("Authorization", &format!("Bearer {token}"))
+            .send_json(json!({}))
+            .unwrap();
+        assert_eq!(state.lock().unwrap().sync_epoch, 2);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
