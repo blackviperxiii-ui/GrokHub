@@ -196,7 +196,7 @@ describe("Settings → Code", () => {
       skillCount: 59,
     });
     render(<CodeSettings />);
-    const group = await screen.findByRole("group", { name: "Coding skills (vstack)" });
+    const group = await screen.findByRole("group", { name: "Coding skills" });
     expect(group).toHaveTextContent("v1.4.0");
     expect(group).toHaveTextContent("11cca98b4a55");
     expect(group).toHaveTextContent("58 skills");

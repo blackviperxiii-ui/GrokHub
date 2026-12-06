@@ -40,7 +40,7 @@ export const RESUME_NOTE =
 export const NET_NOTE =
   "About once a minute, checks that the internet answers (a quick connection to two public DNS servers) and logs drops and slow minutes on this computer. Export the log for your internet provider any time. Off by default.";
 export const PRINT_NOTE =
-  "Poll printers on your network (Moonraker/Klipper or OctoPrint) for status only, and get a card when a print finishes, fails, pauses or runs out of filament. Addresses stay on this PC. Off by default.";
+  "Check 3D printers on your home network for status only, and get a card when a print finishes, fails, pauses or runs out of filament. Addresses stay on this PC. Off by default.";
 export const CAMERA_NOTE =
   "When a printer shares a webcam and an alert fires, attach one snapshot. Off by default.";
 export const HOME_ASSISTANT_NOTE =

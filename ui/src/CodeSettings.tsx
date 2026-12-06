@@ -218,8 +218,8 @@ export function VstackSettings() {
   const displayedNote = note ?? status?.lastError ?? null;
 
   return (
-    <div className="code-settings" role="group" aria-label="Coding skills (vstack)">
-      <h3>Coding skills (vstack)</h3>
+    <div className="code-settings" role="group" aria-label="Coding skills">
+      <h3>Coding skills</h3>
       {status ? (
         <>
           <p className="note">

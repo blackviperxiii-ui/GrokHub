@@ -10,7 +10,7 @@ export const PREVIEW_TIP =
 export const WEB_NOTE =
   `A browser on your network can use ${PRODUCT_NAME} here once it has the pairing code. Chats from the web can't control the desktop, and settings and the API key stay here. A paired browser can approve file changes and commands on this computer, so pair only browsers you trust.`;
 export const CERT_NOTE =
-  `The browser warns that the connection isn't private the first time, because ${PRODUCT_NAME} made the certificate itself. Check that the certificate's SHA-256 fingerprint in the browser matches this one, then continue:`;
+  `The browser warns that the connection isn't private the first time, because ${PRODUCT_NAME} made the certificate itself. Check that the security code in the browser matches this one, then continue:`;
 export const WEB_OFF_NOTE =
   `Web access ends when you turn it off or quit ${PRODUCT_NAME}. After 30 minutes with no browser using it, the code changes and browsers pair again.`;
 /** How often Settings re-reads the code, so a renewed one shows here. */
