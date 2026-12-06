@@ -147,6 +147,7 @@ export function CodeProjects({
   const [picking, setPicking] = useState(false);
   const [naming, setNaming] = useState(false);
   const [linking, setLinking] = useState(false);
+  const [branching, setBranching] = useState(false);
   const [importing, setImporting] = useState(false);
   const [claudeRows, setClaudeRows] = useState<ClaudeSessionRow[] | null>(null);
   const [name, setName] = useState("");
@@ -189,6 +190,7 @@ export function CodeProjects({
       setPicking(false);
       setNaming(false);
       setLinking(false);
+      setBranching(false);
       setName("");
       setRemoteUrl("");
       setBranchOverride("");
@@ -235,6 +237,7 @@ export function CodeProjects({
     setImporting(next);
     setNaming(false);
     setLinking(false);
+    setBranching(false);
     setPicking(false);
     setNote(null);
     if (!next) {
@@ -405,59 +408,85 @@ export function CodeProjects({
   }, [shownIds, refresh, reload]);
   // With nothing open the list is the start of the tab.
   const showList = list !== null && (picking || !bound);
+  const emptyWorkspace = list !== null && list.projects.length === 0 && !bound;
   return (
     <div className="code-projects">
-      <header className="code-head">
-        <div className="code-projects-summary">
-          <div className="card-title">{current?.name ?? (bound ? folderName(bound) : PROJECTS_NONE_OPEN)}</div>
-          {bound && <div className="note">{bound}</div>}
-          {current && (
-            <>
-              <div className="note">{projectLinkLine(current)}</div>
-              <div className="note">{projectRulesLine(current)}</div>
-            </>
-          )}
-        </div>
-        <div className="card-buttons code-projects-actions">
-          {bound && list && list.projects.length > 0 && (
-            <button type="button" className="quiet" aria-expanded={picking} onClick={() => setPicking((open) => !open)}>
-              Switch project
+      {!emptyWorkspace && (
+        <header className="code-head">
+          <div className="code-projects-summary">
+            <div className="card-title">
+              {list === null && !note ? "Loading projects…" : (current?.name ?? (bound ? folderName(bound) : PROJECTS_NONE_OPEN))}
+            </div>
+            {bound && <div className="note code-project-path">{bound}</div>}
+            {current && (
+              <>
+                <div className="note">{projectLinkLine(current)}</div>
+                <div className="note">{projectRulesLine(current)}</div>
+              </>
+            )}
+          </div>
+          <div className="card-buttons code-projects-actions">
+            {bound && list && list.projects.length > 0 && (
+              <button type="button" className="quiet" aria-expanded={picking} onClick={() => setPicking((open) => !open)}>
+                Switch project
+              </button>
+            )}
+            <button
+              type="button"
+              className={!current && !bound ? "cta" : "quiet"}
+              onClick={() => void change(codeProjectPick)}
+              disabled={busy}
+            >
+              Open folder…
             </button>
-          )}
-          <button type="button" className="quiet" onClick={() => void change(codeProjectPick)} disabled={busy}>
-            Open folder…
-          </button>
-          <button
-            type="button"
-            className="quiet"
-            aria-expanded={linking}
-            onClick={() => {
-              setLinking((open) => !open);
-              setNaming(false);
-            }}
-          >
-            {LINK_REPO}
-          </button>
-          <button
-            type="button"
-            className="quiet"
-            aria-expanded={naming}
-            onClick={() => {
-              setNaming((open) => !open);
-              setLinking(false);
-            }}
-          >
-            New project
-          </button>
-        </div>
-      </header>
+            <button
+              type="button"
+              className="quiet"
+              aria-expanded={linking}
+              onClick={() => {
+                setLinking((open) => !open);
+                setNaming(false);
+                setBranching(false);
+              }}
+            >
+              {LINK_REPO}
+            </button>
+            <button
+              type="button"
+              className="quiet"
+              aria-expanded={naming}
+              onClick={() => {
+                setNaming((open) => !open);
+                setLinking(false);
+                setBranching(false);
+              }}
+            >
+              New project
+            </button>
+            {current && (
+              <button
+                type="button"
+                className="quiet"
+                aria-expanded={branching}
+                onClick={() => {
+                  setBranching((open) => !open);
+                  setLinking(false);
+                  setNaming(false);
+                }}
+              >
+                Set branch…
+              </button>
+            )}
+          </div>
+        </header>
+      )}
       {note && (
         <p className="note" role="status">
           {note}
         </p>
       )}
       {naming && (
-        <form className="code-test-row" onSubmit={create}>
+        <form className="code-test-row code-inline-form" onSubmit={create}>
           <label>
             Project name
             <input value={name} autoFocus autoComplete="off" disabled={busy} onChange={(e) => setName(e.target.value)} />
@@ -471,7 +500,7 @@ export function CodeProjects({
         </form>
       )}
       {linking && (
-        <form className="code-test-row" onSubmit={linkRepo}>
+        <form className="code-test-row code-inline-form" onSubmit={linkRepo}>
           <label>
             Repo URL
             <input
@@ -501,12 +530,13 @@ export function CodeProjects({
           </button>
         </form>
       )}
-      {current && !linking && !naming && (
-        <form className="code-test-row" onSubmit={saveBranch}>
+      {current && branching && !linking && !naming && (
+        <form className="code-test-row code-inline-form" onSubmit={saveBranch}>
           <label>
             Working branch
             <input
               value={branchOverride}
+              autoFocus
               autoComplete="off"
               placeholder={current.preferredBranch ?? "beta"}
               disabled={busy}
@@ -516,11 +546,45 @@ export function CodeProjects({
           <button type="submit" disabled={busy}>
             Set branch
           </button>
+          <button type="button" className="quiet" onClick={() => setBranching(false)} disabled={busy}>
+            Cancel
+          </button>
         </form>
       )}
       {showList &&
         (list.projects.length === 0 ? (
-          <p className="empty">{PROJECTS_EMPTY}</p>
+          <div className="code-empty-state">
+            <div className="card-title">{PROJECTS_NONE_OPEN}</div>
+            <p className="empty">{PROJECTS_EMPTY}</p>
+            <p className="note">Open a local folder, link a repository, or create a workspace to inspect diffs, edit files, and run sessions.</p>
+            <div className="card-buttons code-empty-actions">
+              <button type="button" className="cta" onClick={() => void change(codeProjectPick)} disabled={busy}>
+                Open folder…
+              </button>
+              <button
+                type="button"
+                className="quiet"
+                aria-expanded={linking}
+                onClick={() => {
+                  setLinking((open) => !open);
+                  setNaming(false);
+                }}
+              >
+                {LINK_REPO}
+              </button>
+              <button
+                type="button"
+                className="quiet"
+                aria-expanded={naming}
+                onClick={() => {
+                  setNaming((open) => !open);
+                  setLinking(false);
+                }}
+              >
+                New project
+              </button>
+            </div>
+          </div>
         ) : (
           <ul className="rows code-project-list" aria-label="Projects">
             {list.projects.map((p) => (
@@ -579,7 +643,7 @@ export function CodeProjects({
                   {IMPORT_CLAUDE}
                 </button>
               )}
-              <button type="button" onClick={onNewSession} disabled={agentBusy}>
+              <button type="button" className="cta" onClick={onNewSession} disabled={agentBusy}>
                 New session
               </button>
             </div>

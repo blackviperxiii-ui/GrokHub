@@ -1522,4 +1522,15 @@ describe("Code tab", () => {
     await waitFor(() => expect(api.codeTestRun).toHaveBeenCalledTimes(1));
     expect(document.querySelectorAll(".code-tests .cta")).toHaveLength(1);
   });
+
+  it("keeps Editor toolbar buttons quiet so the canvas dominates and uses cta for error recovery", async () => {
+    api.codeRepo.mockRejectedValueOnce("repo offline").mockResolvedValueOnce(repo());
+    render(<Code shown onOpenSettings={() => {}} />);
+    const retry = await screen.findByRole("button", { name: "Try again" });
+    expect(retry).toHaveClass("cta");
+    await userEvent.click(retry);
+    const reviewBtn = await screen.findByRole("button", { name: "Ask the agent to review" });
+    expect(reviewBtn).toHaveClass("quiet");
+    expect(screen.getByRole("button", { name: "Refresh" })).toHaveClass("quiet");
+  });
 });
