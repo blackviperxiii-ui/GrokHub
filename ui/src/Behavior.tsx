@@ -1,5 +1,5 @@
 import { errorText } from "./errorText";
-import { useEffect, useEffectEvent, useState, type FormEvent } from "react";
+import { useEffect, useEffectEvent, useState, type FormEvent, type ReactNode } from "react";
 import { getBehavior, saveBehavior, type Behavior as Shape, type BehaviorPage, type Lane } from "./api";
 import { PRODUCT_NAME } from "./brand";
 import { ChangeRows } from "./ChangeRows";
@@ -9,7 +9,6 @@ import {
   saveActivityDensity,
   type ActivityDensity,
 } from "./features/activity-density/density";
-import { BackupsPanel } from "./features/backups/BackupsPanel";
 import { SelfImprove } from "./SelfImprove";
 import { Toggle } from "./Toggle";
 
@@ -44,6 +43,9 @@ export function Behavior({
   readOnly = false,
   onCloseToTray,
   dock,
+  chatExtras,
+  notificationExtras,
+  housekeepingExtras,
 }: {
   /** This platform has a tray. */
   tray: boolean;
@@ -52,6 +54,9 @@ export function Behavior({
   onCloseToTray?: (on: boolean) => void;
   /** Dockable panels, on the desktop shell only; absent anywhere else. */
   dock?: { on: boolean; onToggle: (on: boolean) => void } | null;
+  chatExtras?: ReactNode;
+  notificationExtras?: ReactNode;
+  housekeepingExtras?: ReactNode;
 }) {
   const [page, setPage] = useState<BehaviorPage | null>(null);
   const [start, setStart] = useState("");
@@ -137,74 +142,84 @@ export function Behavior({
 
   return (
     <div className="behavior" role="group" aria-label="Behavior">
-      {tray && (
-        <Toggle checked={loaded.closeToTray} onChange={(on) => void save(on, b, "Saved.")}>
-          Closing the window keeps {PRODUCT_NAME} in the tray
+      <section className="settings-group" aria-label="Chat & writing">
+        <h2>Chat &amp; writing</h2>
+        <Toggle checked={b.suggestions} onChange={(on) => change({ suggestions: on })}>
+          Suggestions
         </Toggle>
-      )}
-      <Toggle checked={b.suggestions} onChange={(on) => change({ suggestions: on })}>
-        Suggestions
-      </Toggle>
-      <p className="note">{SUGGESTIONS_NOTE}</p>
-      {b.suggestions && (
-        <>
-          <label>
-            Suggestions lean toward
-            <select value={b.lane} onChange={(e) => change({ lane: e.target.value as Lane })}>
-              {LANES.map((l) => (
-                <option key={l.value} value={l.value}>
-                  {l.label}
-                </option>
-              ))}
-            </select>
-          </label>
-          <p className="note">{LANE_NOTE}</p>
-        </>
-      )}
-      <Toggle checked={b.autocomplete} onChange={(on) => change({ autocomplete: on })}>
-        Sentence autocomplete
-      </Toggle>
-      <p className="note">{AUTOCOMPLETE_NOTE}</p>
-      <Toggle checked={b.composerGlow} onChange={(on) => change({ composerGlow: on })}>
-        Composer glow
-      </Toggle>
-      <p className="note">{COMPOSER_GLOW_NOTE}</p>
-      <ActivityDensityPicker
-        mode={density}
-        onMode={(mode) => {
-          setDensity(mode);
-          saveActivityDensity(mode);
-        }}
-      />
-      <p className="note">{ACTIVITY_DENSITY_NOTE}</p>
-      {dock && (
-        <>
-          <h2>Pages</h2>
-          <Toggle checked={dock.on} onChange={dock.onToggle}>
-            Dockable panels
+        <p className="note">{SUGGESTIONS_NOTE}</p>
+        {b.suggestions && (
+          <>
+            <label>
+              Suggestions lean toward
+              <select value={b.lane} onChange={(e) => change({ lane: e.target.value as Lane })}>
+                {LANES.map((l) => (
+                  <option key={l.value} value={l.value}>
+                    {l.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <p className="note">{LANE_NOTE}</p>
+          </>
+        )}
+        <Toggle checked={b.autocomplete} onChange={(on) => change({ autocomplete: on })}>
+          Sentence autocomplete
+        </Toggle>
+        <p className="note">{AUTOCOMPLETE_NOTE}</p>
+        <Toggle checked={b.composerGlow} onChange={(on) => change({ composerGlow: on })}>
+          Composer glow
+        </Toggle>
+        <p className="note">{COMPOSER_GLOW_NOTE}</p>
+        <ActivityDensityPicker
+          mode={density}
+          onMode={(mode) => {
+            setDensity(mode);
+            saveActivityDensity(mode);
+          }}
+        />
+        <p className="note">{ACTIVITY_DENSITY_NOTE}</p>
+        {dock && (
+          <>
+            <h3>Pages</h3>
+            <Toggle checked={dock.on} onChange={dock.onToggle}>
+              Dockable panels
+            </Toggle>
+            <p className="note">{DOCK_NOTE}</p>
+          </>
+        )}
+        {chatExtras}
+      </section>
+      <section className="settings-group" aria-label="Notifications & quiet hours">
+        <h2>Notifications &amp; quiet hours</h2>
+        {tray && (
+          <Toggle checked={loaded.closeToTray} onChange={(on) => void save(on, b, "Saved.")}>
+            Closing the window keeps {PRODUCT_NAME} in the tray
           </Toggle>
-          <p className="note">{DOCK_NOTE}</p>
-        </>
-      )}
-      <h2>Automations &amp; limits</h2>
-      <form onSubmit={saveQuiet}>
-        <div className="behavior-quiet-grid">
-          <label>
-            Quiet hours start
-            <input type="time" value={start} onChange={(e) => setStart(e.target.value)} />
-          </label>
-          <label>
-            Quiet hours end
-            <input type="time" value={end} onChange={(e) => setEnd(e.target.value)} />
-          </label>
-        </div>
-        <p className="note">{QUIET_NOTE}</p>
-        <button type="submit">Save quiet hours</button>
-      </form>
-      <p className="note">{SCHEDULE_NOTE}</p>
-      <SelfImprove />
-      <ChangeRows />
-      <BackupsPanel />
+        )}
+        <form onSubmit={saveQuiet}>
+          <div className="behavior-quiet-grid">
+            <label>
+              Quiet hours start
+              <input type="time" value={start} onChange={(e) => setStart(e.target.value)} />
+            </label>
+            <label>
+              Quiet hours end
+              <input type="time" value={end} onChange={(e) => setEnd(e.target.value)} />
+            </label>
+          </div>
+          <p className="note">{QUIET_NOTE}</p>
+          <button type="submit">Save quiet hours</button>
+        </form>
+        <p className="note">{SCHEDULE_NOTE}</p>
+        {notificationExtras}
+      </section>
+      <section className="settings-group" aria-label="Housekeeping (automatic)">
+        <h2>Housekeeping (automatic)</h2>
+        {housekeepingExtras}
+        <SelfImprove />
+        <ChangeRows />
+      </section>
       {note && (
         <p className="note" role="status">
           {note}

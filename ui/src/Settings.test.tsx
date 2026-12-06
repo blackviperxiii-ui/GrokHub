@@ -32,6 +32,8 @@ const api = vi.hoisted(() => ({
   setRetryRefusedLocally: vi.fn<(on: boolean) => Promise<Shape>>(),
   getHaltKeys: vi.fn(() => Promise.resolve({ global: true })),
   reportError: vi.fn(() => Promise.resolve({ id: "er-test" })),
+  getLibrary: vi.fn(() => Promise.resolve({ steamFound: true, games: [{ appId: 10101, name: "Rift Circuit", installed: true, lastPlayed: 0, playtimeMin: 10 }] })),
+  getBattlenet: vi.fn(() => Promise.resolve({ found: false, games: [] })),
 }));
 
 vi.mock("./api", () => api);
@@ -93,14 +95,37 @@ vi.mock("./SteamPulseSources", () => ({ SteamPulseSources: () => <p>Steam Pulse 
 vi.mock("./LocalModelsSource", () => ({ LocalModelsSource: () => <p>Local models source</p> }));
 vi.mock("./KnowMe", () => ({ KnowMe: () => <p>Know me panel</p> }));
 vi.mock("./Behavior", () => ({
-  Behavior: ({ readOnly, onCloseToTray }: { readOnly?: boolean; onCloseToTray?: (on: boolean) => void }) =>
+  Behavior: ({
+    readOnly,
+    onCloseToTray,
+    chatExtras,
+    notificationExtras,
+    housekeepingExtras,
+  }: {
+    readOnly?: boolean;
+    onCloseToTray?: (on: boolean) => void;
+    chatExtras?: React.ReactNode;
+    notificationExtras?: React.ReactNode;
+    housekeepingExtras?: React.ReactNode;
+  }) =>
     readOnly ? (
       <p>Behavior read-only</p>
     ) : (
-      <button type="button" onClick={() => onCloseToTray?.(false)}>
-        Behavior panel
-      </button>
+      <>
+        <button type="button" onClick={() => onCloseToTray?.(false)}>
+          Behavior panel
+        </button>
+        {chatExtras}
+        {notificationExtras}
+        {housekeepingExtras}
+      </>
     ),
+}));
+vi.mock("./features/backups/BackupsPanel", () => ({
+  BackupsPanel: () => <p>Action backups panel</p>,
+}));
+vi.mock("./features/settings/KeepThingsTidy", () => ({
+  KeepThingsTidy: () => <p>Keep things tidy: Automatic</p>,
 }));
 vi.mock("./Privacy", () => ({
   Privacy: ({ readOnly }: { readOnly?: boolean }) => <p>{readOnly ? "Privacy read-only" : "Privacy panel"}</p>,
@@ -184,6 +209,11 @@ describe("Settings", () => {
     api.getSettings.mockResolvedValue(shape({}));
     api.getAutostart.mockResolvedValue(false);
     api.reportError.mockResolvedValue({ id: "er-test" });
+    api.getLibrary.mockResolvedValue({
+      steamFound: true,
+      games: [{ appId: 10101, name: "Rift Circuit", installed: true, lastPlayed: 0, playtimeMin: 10 }],
+    });
+    api.getBattlenet.mockResolvedValue({ found: false, games: [] });
     personality.throws = false;
   });
 
@@ -502,20 +532,35 @@ describe("Settings", () => {
     expect(seen).toContain("Account");
   });
 
-  it("Behavior's game companion row knows whether notifications are on, and stays off a browser and a phone", async () => {
+  it("Behavior's game companion row knows whether notifications are on, and stays off a browser, a phone, and PCs with no detected games", async () => {
     const { unmount } = render(<Settings caps={BASICS} />);
     await screen.findByLabelText("Let Nyx Agent control the desktop");
     await openSection("Behavior");
-    expect(screen.getByText("Game companion row with notifications")).toBeInTheDocument();
+    expect(await screen.findByText("Game companion row with notifications")).toBeInTheDocument();
+    expect(screen.getByText("Game watcher row")).toBeInTheDocument();
     unmount();
 
     api.getSettings.mockResolvedValue(shape({ notifications: false }));
     const off = render(<Settings caps={BASICS} />);
     await screen.findByLabelText("Let Nyx Agent control the desktop");
     await openSection("Behavior");
-    expect(screen.getByText("Game companion row")).toBeInTheDocument();
+    expect(await screen.findByText("Game companion row")).toBeInTheDocument();
     off.unmount();
 
+    api.getLibrary.mockResolvedValue({ steamFound: false, games: [] });
+    api.getBattlenet.mockResolvedValue({ found: false, games: [] });
+    const noGames = render(<Settings caps={BASICS} />);
+    await screen.findByLabelText("Let Nyx Agent control the desktop");
+    await openSection("Behavior");
+    await waitFor(() => expect(api.getLibrary).toHaveBeenCalled());
+    expect(screen.queryByText(/^Game companion row/)).toBeNull();
+    expect(screen.queryByText("Game watcher row")).toBeNull();
+    noGames.unmount();
+
+    api.getLibrary.mockResolvedValue({
+      steamFound: true,
+      games: [{ appId: 10101, name: "Rift Circuit", installed: true, lastPlayed: 0, playtimeMin: 10 }],
+    });
     const noPulse = render(<Settings caps={{ ...BASICS, pulse: false }} />);
     await screen.findByLabelText("Let Nyx Agent control the desktop");
     await openSection("Behavior");
@@ -550,10 +595,12 @@ describe("Settings", () => {
     await openSection("Behavior");
     expect(screen.getByRole("button", { name: "Behavior panel" })).toBeInTheDocument();
     expect(screen.getByText("Screenshot explain row")).toBeInTheDocument();
-    expect(screen.getByText("Game watcher row")).toBeInTheDocument();
+    expect(await screen.findByText("Game watcher row")).toBeInTheDocument();
     // DESKTOP has no notifications, so the ping says it stays quiet.
     expect(screen.getByText("Game companion row")).toBeInTheDocument();
+    expect(screen.getByText("Keep things tidy: Automatic")).toBeInTheDocument();
     expect(screen.getByText("Living wall row")).toBeInTheDocument();
+    expect(screen.queryByText("Action backups panel")).toBeNull();
     expect(screen.queryByLabelText("Work folder")).toBeNull();
 
     await openSection("Appearance");
@@ -883,5 +930,36 @@ describe("Settings", () => {
 
     await userEvent.keyboard("{Escape}");
     expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("places Action backups visibly under Help & updates (About) and preserves the 20 settings section keys", async () => {
+    const { SECTION_LABELS } = await import("./sections");
+    expect(Object.keys(SECTION_LABELS)).toEqual([
+      "general",
+      "account",
+      "defaults",
+      "behavior",
+      "appearance",
+      "personality",
+      "playbooks",
+      "permissions",
+      "privacy",
+      "background",
+      "autoSetup",
+      "pcHelpers",
+      "code",
+      "pulse",
+      "localAi",
+      "aiModels",
+      "webAccess",
+      "labs",
+      "errorReports",
+      "about",
+    ]);
+
+    render(<Settings caps={DESKTOP} />);
+    await screen.findByLabelText("Let Nyx Agent control the desktop");
+    await openSection("About");
+    expect(screen.getByText("Action backups panel")).toBeInTheDocument();
   });
 });

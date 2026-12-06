@@ -191,14 +191,41 @@ describe("Behavior", () => {
     expect(screen.queryByRole("button", { name: "Add rule" })).toBeNull();
   });
 
-  it("counts the controls it keeps: tray toggles, lane, activity density, quiet hours", async () => {
+  it("counts the controls it keeps and verifies the split groups, settings key set, and defaults", async () => {
+    api.saveBehavior.mockResolvedValueOnce(page({ autocomplete: true }));
     render(<Behavior tray />);
     await screen.findByLabelText("Sentence autocomplete");
+
+    expect(screen.getByRole("heading", { name: "Chat & writing" })).toBeVisible();
+    expect(screen.getByRole("heading", { name: "Notifications & quiet hours" })).toBeVisible();
+    expect(screen.getByRole("heading", { name: "Housekeeping (automatic)" })).toBeVisible();
+    expect(screen.queryByRole("region", { name: "Action backups" })).toBeNull();
+
     expect(screen.getAllByRole("switch")).toHaveLength(4);
     expect(screen.getAllByRole("combobox")).toHaveLength(2);
     expect(screen.getByRole("combobox", { name: "Activity log" })).toHaveValue("all");
     expect(screen.getByLabelText("Quiet hours start")).toBeVisible();
     expect(screen.getByLabelText("Quiet hours end")).toBeVisible();
     expect(screen.getByRole("button", { name: "Save quiet hours" })).toBeVisible();
+
+    await userEvent.click(screen.getByLabelText("Sentence autocomplete"));
+    const [savedTray, savedBehavior] = api.saveBehavior.mock.calls[0];
+    expect(savedTray).toBe(true);
+    expect(Object.keys(savedBehavior).sort()).toEqual([
+      "autocomplete",
+      "composerGlow",
+      "lane",
+      "quietEnd",
+      "quietStart",
+      "suggestions",
+    ]);
+    expect(savedBehavior).toEqual({
+      autocomplete: true,
+      composerGlow: false,
+      lane: "coding",
+      quietEnd: "",
+      quietStart: "",
+      suggestions: true,
+    });
   });
 });

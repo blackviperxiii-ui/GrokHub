@@ -4,8 +4,10 @@ import "./features/settings/Settings.css";
 import { searchSettings, type SettingsSearchEntry } from "./features/settings/settingsSearchIndex";
 import {
   clearApiKey,
-  getHaltKeys,
   getAutostart,
+  getBattlenet,
+  getHaltKeys,
+  getLibrary,
   getSettings,
   saveSettings,
   setApiKey,
@@ -65,9 +67,8 @@ import {
 import { Toggle } from "./Toggle";
 import { Updates } from "./Updates";
 import { WebAccess } from "./WebAccess";
-import { ChatArchive } from "./ChatArchive";
-import { MemoryRetention } from "./MemoryRetention";
-import { WorkboardTidy } from "./WorkboardTidy";
+import { BackupsPanel } from "./features/backups/BackupsPanel";
+import { KeepThingsTidy } from "./features/settings/KeepThingsTidy";
 import { LOGO_MARK_URL, PRODUCT_NAME, TAGLINE } from "./brand";
 import { PageShell } from "./LayoutPrimitives";
 import { StatusLine, useNote } from "./ui";
@@ -243,6 +244,22 @@ export function Settings({
       clearHighlights();
     };
   }, [jumpTarget, section, settingsLoaded, caps.remote]);
+
+  const [gamesDetected, setGamesDetected] = useState(false);
+
+  useEffect(() => {
+    if (section !== "behavior" || !caps.library || caps.remote) return;
+    let live = true;
+    Promise.allSettled([getLibrary(), getBattlenet()]).then(([lib, bnet]) => {
+      if (!live) return;
+      const steamHits = lib.status === "fulfilled" && lib.value.games.length > 0;
+      const bnetHits = bnet.status === "fulfilled" && bnet.value.games.length > 0;
+      setGamesDetected(steamHits || bnetHits);
+    });
+    return () => {
+      live = false;
+    };
+  }, [section, caps.library, caps.remote]);
 
   const category = categoryOf(section);
   const catSections = categorySections(caps, category);
@@ -490,19 +507,27 @@ export function Settings({
                       ? { on: loaded.dockPanels, onToggle: (on) => void flip(() => setDockPanels(on)) }
                       : null
                   }
+                  chatExtras={<ScreenshotExplain />}
+                  notificationExtras={
+                    gamesDetected ? (
+                      <>
+                        {caps.pulse && (
+                          <GameCompanionSetting
+                            notifications={Boolean(loaded.notifications && caps.notifications)}
+                          />
+                        )}
+                        <GameWatch />
+                      </>
+                    ) : null
+                  }
+                  housekeepingExtras={
+                    <>
+                      <KeepThingsTidy />
+                      <LivingWall />
+                    </>
+                  }
                 />
               )}
-              {section === "behavior" && <ScreenshotExplain />}
-              {section === "behavior" && caps.pulse && (
-                <GameCompanionSetting
-                  notifications={Boolean(loaded.notifications && caps.notifications)}
-                />
-              )}
-              {section === "behavior" && <GameWatch />}
-              {section === "behavior" && <LivingWall />}
-              {section === "behavior" && <MemoryRetention />}
-              {section === "behavior" && <ChatArchive />}
-              {section === "behavior" && <WorkboardTidy />}
               {section === "appearance" && (
                 <Appearance
                   theme={loaded.theme}
@@ -538,7 +563,12 @@ export function Settings({
               {section === "webAccess" && caps.webAccess && <WebAccess />}
               {section === "labs" && caps.plugins && <Labs />}
               {section === "errorReports" && <ErrorReports />}
-              {section === "about" && <About version={loaded.version} />}
+              {section === "about" && (
+                <>
+                  <About version={loaded.version} />
+                  <BackupsPanel />
+                </>
+              )}
             </PageBoundary>
           </section>
         </div>
@@ -761,6 +791,7 @@ function RemoteSettings({
 const SETTING_ROW_SELECTORS = [
   "label.toggle-row",
   "label",
+  "summary",
   ".chip-group",
   "form",
   ".settings-group",

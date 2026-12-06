@@ -109,6 +109,32 @@
   }
 }
 
+.behavior .settings-group {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-12);
+}
+
+.tidy-details {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: var(--space-8) var(--space-12);
+  background: var(--surface);
+}
+
+.tidy-details > summary {
+  cursor: pointer;
+  font-weight: 500;
+  color: var(--text);
+}
+
+.tidy-details-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-16);
+  margin-top: var(--space-12);
+}
+
 .settings-page.page-shell .settings-back {
   display: inline-flex;
   align-items: center;
