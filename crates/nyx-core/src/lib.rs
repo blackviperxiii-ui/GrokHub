@@ -851,10 +851,13 @@ pub use voice::{
 };
 pub use wake_word::{
     effective_phrases, effective_stop, match_phrase, normalize_phrase, phrase_in_text,
-    route_profile, set_default_profile, set_enabled, set_mic_consent, set_phrases, set_routes,
-    set_stop_phrases, WakeAction, WakeConfig, WakeConsent, WakeGateStep, WakeListener,
-    WakePauseReason, WakePhase, WakeRoute, WakeVadGate, BATTERY_PAUSED, DEFAULT_PHRASES,
-    DEFAULT_STOP, LISTEN_OFF, MAX_PHRASES, MAX_ROUTES, MAX_STOP, MIC_OFF, PHRASE_MAX, VOICE_BUSY,
+    route_profile, set_allow_in_games, set_default_profile, set_enabled, set_mic_consent,
+    set_phrases, set_routes, set_stop_phrases, AcousticKwsEngine, DualGateConfig, KwsCandidate,
+    KwsVerification, LocalAcousticKws, WakeAction, WakeConfig, WakeConsent, WakeGateStep,
+    WakeListener, WakePauseReason, WakePhase, WakeRoute, WakeVadGate, BATTERY_PAUSED,
+    DEFAULT_PHRASES, DEFAULT_STOP, GAME_MUTED, KWS_STAGE1_THRESHOLD, KWS_STAGE2_THRESHOLD,
+    LISTEN_OFF, MAX_PHRASES, MAX_ROUTES, MAX_STOP, MIC_OFF, PHRASE_MAX, VOICE_BUSY,
+    WAKE_COOLDOWN_MS,
 };
 pub use windshield::{
     build_windshield, control_at, filter_atspi_rows, is_interactive_role, keep_atspi_row,
