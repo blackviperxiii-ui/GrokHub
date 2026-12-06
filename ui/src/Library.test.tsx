@@ -679,4 +679,149 @@ describe("Library", () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it("opens Creations Lightbox immediately in loading state, clears with a friendly error, and retries on re-click", async () => {
+    let rejectFirst: (err: unknown) => void = () => {};
+    let resolveSecond: (url: string) => void = () => {};
+    api.getLibrary.mockResolvedValue({ steamFound: false, games: [] });
+    api.getImagine.mockResolvedValue({
+      tiles: [
+        {
+          id: "c-0",
+          name: "creation-0.png",
+          title: "Sunset cabin",
+          prompt: "Sunset cabin",
+          createdMs: 1_700_000_000_000,
+          video: false,
+          tall: false,
+        },
+      ],
+      ready: true,
+      account: null,
+      canSignIn: false,
+    });
+    api.imagineImage
+      .mockImplementationOnce(
+        () =>
+          new Promise((_, reject) => {
+            rejectFirst = reject;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveSecond = resolve;
+          }),
+      );
+
+    render(<Library />);
+    await userEvent.click(screen.getByRole("button", { name: "Creations" }));
+    await userEvent.click(await screen.findByRole("button", { name: "Open Sunset cabin" }));
+
+    // Loading state: Lightbox opens immediately with Close and status text, before resolve/reject.
+    const loadingBox = await screen.findByRole("dialog", { name: "Image" });
+    expect(within(loadingBox).getByRole("status")).toHaveTextContent("Loading creation-0.png…");
+    expect(within(loadingBox).getByRole("button", { name: "Close" })).toBeVisible();
+    expect(within(loadingBox).queryByRole("link", { name: "Download" })).toBeNull();
+
+    // Error state: Lightbox clears and displays a friendly, dismissible alert.
+    act(() => rejectFirst(new Error("That file is gone.")));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Couldn't open Sunset cabin: That file is gone.",
+    );
+
+    await userEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    expect(screen.queryByRole("alert")).toBeNull();
+
+    // Retry on re-click: opens loading Lightbox again and succeeds on resolve.
+    await userEvent.click(screen.getByRole("button", { name: "Open Sunset cabin" }));
+    expect(api.imagineImage).toHaveBeenCalledTimes(2);
+    const retryBox = await screen.findByRole("dialog", { name: "Image" });
+    expect(within(retryBox).getByRole("status")).toHaveTextContent("Loading creation-0.png…");
+
+    act(() => resolveSecond("data:image/png;base64,SUNSET"));
+    await waitFor(() =>
+      expect(retryBox.querySelector("img")).toHaveAttribute("src", "data:image/png;base64,SUNSET"),
+    );
+    expect(within(retryBox).getByRole("link", { name: "Download" })).toHaveAttribute(
+      "download",
+      "creation-0.png",
+    );
+  });
+
+  it("opens Artifacts Lightbox in loading state, supports closing while loading, clears on error, and retries on re-click", async () => {
+    let rejectFirst: (err: unknown) => void = () => {};
+    let rejectSecond: (err: unknown) => void = () => {};
+    let resolveThird: (url: string) => void = () => {};
+    api.getLibrary.mockResolvedValue({ steamFound: false, games: [] });
+    api.listChatArtifacts.mockResolvedValue([
+      {
+        id: "shell-1:media:art-0.png",
+        kind: "image",
+        name: "art-0.png",
+        path: "/home/user/.config/NyxAgent/sessions/shell-1/media/art-0.png",
+        chatId: "shell-1",
+        chatTitle: "Sketch chat",
+        created: 1_700_000_000_000,
+      },
+    ]);
+    api.chatPicture
+      .mockImplementationOnce(
+        () =>
+          new Promise((_, reject) => {
+            rejectFirst = reject;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise((_, reject) => {
+            rejectSecond = reject;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveThird = resolve;
+          }),
+      );
+
+    render(<Library />);
+    await userEvent.click(screen.getByRole("button", { name: "Artifacts" }));
+    await screen.findByRole("list", { name: "Artifacts" });
+
+    // Attempt 1: close while loading; late rejection must not flash an error.
+    await userEvent.click(screen.getByRole("button", { name: /^Open$/ }));
+    const box1 = await screen.findByRole("dialog", { name: "Image" });
+    expect(within(box1).getByRole("status")).toHaveTextContent("Loading art-0.png…");
+    await userEvent.click(within(box1).getByRole("button", { name: "Close" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    act(() => rejectFirst("stale failure"));
+    expect(screen.queryByRole("alert")).toBeNull();
+
+    // Attempt 2: fails while open -> closes Lightbox and shows friendly error.
+    await userEvent.click(screen.getByRole("button", { name: "Open art-0.png" }));
+    await screen.findByRole("dialog", { name: "Image" });
+    act(() => rejectSecond("That picture is gone."));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Couldn't open art-0.png: That picture is gone.",
+    );
+
+    // Attempt 3: re-clicking the same item clears error, retries chatPicture, and renders full image.
+    await userEvent.click(screen.getByRole("button", { name: /^Open$/ }));
+    expect(api.chatPicture).toHaveBeenCalledTimes(3);
+    expect(screen.queryByRole("alert")).toBeNull();
+    const box3 = await screen.findByRole("dialog", { name: "Image" });
+    expect(within(box3).getByRole("status")).toHaveTextContent("Loading art-0.png…");
+
+    act(() => resolveThird("data:image/png;base64,ART0"));
+    await waitFor(() =>
+      expect(box3.querySelector("img")).toHaveAttribute("src", "data:image/png;base64,ART0"),
+    );
+    expect(within(box3).getByRole("link", { name: "Download" })).toHaveAttribute(
+      "download",
+      "art-0.png",
+    );
+  });
 });
