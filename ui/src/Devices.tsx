@@ -30,6 +30,7 @@ import {
 } from "./api";
 import { copyText } from "./features/clipboard/copyText";
 import { FleetLinksCard } from "./features/fleet/FleetLinksCard";
+import { RemoteFleetCard } from "./features/fleet/RemoteFleetCard";
 import { usePoll } from "./features/poll/usePoll";
 import { PageShell } from "./LayoutPrimitives";
 import { PageHead, StatusLine, useNote } from "./ui";
@@ -79,10 +80,12 @@ export function joinLine(join: HubJoin, now: number): string {
 }
 
 /** Devices → Join another computer: pair with its share and send this computer's card. */
-export function JoinCard() {
+export function JoinCard({ scanKey = 0 }: { scanKey?: number }) {
   const [join, setJoin] = useState<HubJoin | null>(null);
   const [address, setAddress] = useState("");
   const [code, setCode] = useState("");
+  const [cfAccessId, setCfAccessId] = useState("");
+  const [cfAccessSecret, setCfAccessSecret] = useState("");
   const [nearby, setNearby] = useState<NearbyShare[]>([]);
   const [busy, setBusy] = useState(false);
   const [now, setNow] = useState(() => Date.now());
@@ -122,7 +125,7 @@ export function JoinCard() {
     return () => {
       mountedRef.current = false;
     };
-  }, [read, scan]);
+  }, [read, scan, scanKey]);
 
   usePoll(read, { intervalMs: REFRESH_MS, enabled: Boolean(join?.joined) });
   usePoll(scan, { intervalMs: REFRESH_MS, enabled: join !== null && !join.joined });
@@ -136,6 +139,8 @@ export function JoinCard() {
       setJoin(next);
       setNow(Date.now());
       setCode("");
+      setCfAccessId("");
+      setCfAccessSecret("");
       clear();
     } catch (err) {
       fail(err);
@@ -143,6 +148,8 @@ export function JoinCard() {
       setBusy(false);
     }
   }
+
+  const isHttps = address.trim().toLowerCase().startsWith("https://");
 
   return (
     <div className="card device" aria-label="Join">
@@ -152,7 +159,13 @@ export function JoinCard() {
         <form
           onSubmit={(e) => {
             e.preventDefault();
-            if (!busy && address.trim() && code.trim()) void step(() => joinHub(address, code));
+            if (!busy && address.trim() && code.trim()) {
+              const cf =
+                isHttps && cfAccessId.trim() && cfAccessSecret.trim()
+                  ? { clientId: cfAccessId.trim(), clientSecret: cfAccessSecret.trim() }
+                  : undefined;
+              void step(() => (cf ? joinHub(address, code, cf) : joinHub(address, code)));
+            }
           }}
         >
           {nearby.length > 0 ? (
@@ -166,6 +179,7 @@ export function JoinCard() {
                     onClick={() => setAddress(share.address)}
                   >
                     {share.name}
+                    {share.transport === "tailscale" && <span className="fleet-pill">Tailscale</span>}
                     <span className="nearby-share-address">{share.address}</span>
                   </button>
                 </li>
@@ -187,6 +201,25 @@ export function JoinCard() {
             value={code}
             onChange={(e) => setCode(e.target.value)}
           />
+          {isHttps && (
+            <>
+              <input
+                aria-label="Cloudflare Access Client ID"
+                placeholder="Cloudflare Access Client ID (optional)"
+                autoComplete="off"
+                value={cfAccessId}
+                onChange={(e) => setCfAccessId(e.target.value)}
+              />
+              <input
+                type="password"
+                aria-label="Cloudflare Access Client Secret"
+                placeholder="Cloudflare Access Client Secret (optional)"
+                autoComplete="off"
+                value={cfAccessSecret}
+                onChange={(e) => setCfAccessSecret(e.target.value)}
+              />
+            </>
+          )}
           <StatusLine note={note} />
           <div className="card-buttons">
             <button type="submit" disabled={busy || !address.trim() || !code.trim()}>
@@ -478,6 +511,7 @@ export function Devices({
 }) {
   const [share, setShare] = useState<Share | null>(null);
   const [task, setTask] = useState("");
+  const [scanKey, setScanKey] = useState(0);
   const [devices, setDevices] = useState<Shape | null>(null);
   const { note, ok, fail, clear } = useNote();
   const [devicesError, setDevicesError] = useState(false);
@@ -685,7 +719,7 @@ export function Devices({
                   </button>
                 </div>
               </div>
-              {share.otherNetworks.length > 0 && (
+              {(share.otherNetworks.length > 0 || share.tunnelUrl) && (
                 <div className="other-networks" aria-label={OTHER_NETWORKS}>
                   <div className="card-detail-line">{OTHER_NETWORKS}</div>
                   <ul>
@@ -694,6 +728,9 @@ export function Devices({
                         {net.label}: {net.address}
                       </li>
                     ))}
+                    {share.tunnelUrl && (
+                      <li key={share.tunnelUrl}>Cloudflare Tunnel: {share.tunnelUrl}</li>
+                    )}
                   </ul>
                 </div>
               )}
@@ -765,7 +802,13 @@ export function Devices({
       <section className="devices-section" aria-label="Join another computer">
         <h2>Join another computer</h2>
         <p className="note">{JOIN_NOTE}</p>
-        <JoinCard />
+        <RemoteFleetCard
+          onChanged={() => {
+            setScanKey((k) => k + 1);
+            void getShare().then(setShare, () => {});
+          }}
+        />
+        <JoinCard scanKey={scanKey} />
         <FleetLinksCard />
       </section>
       <section className="devices-section" aria-label="Companions section">

@@ -120,6 +120,7 @@ pub mod matter_sidecar;
 pub mod thread_otbr;
 pub mod fleet_lan;
 pub mod fleet_reconnect;
+pub mod fleet_remote;
 pub mod host_plan;
 pub mod host_safety;
 pub mod http;

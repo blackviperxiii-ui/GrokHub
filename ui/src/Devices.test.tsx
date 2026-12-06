@@ -20,6 +20,7 @@ const api = vi.hoisted(() => ({
   unpairFleetPeer: vi.fn<(hubId: string) => Promise<FleetLink[]>>(),
   getFleetService: vi.fn<() => Promise<FleetServiceView>>(),
   setFleetService: vi.fn<(on: boolean) => Promise<FleetServiceView>>(),
+  getRemoteFleetStatus: vi.fn<() => Promise<null>>(() => Promise.resolve(null)),
   getCompanions: vi.fn<() => Promise<Companions>>(),
   startCompanions: vi.fn<() => Promise<Companions>>(),
   stopCompanions: vi.fn<() => Promise<Companions>>(),
@@ -670,5 +671,39 @@ describe("Devices", () => {
     expect(api.getShare).toHaveBeenCalledTimes(3);
     expect(api.getCompanions).toHaveBeenCalledTimes(5);
     expect(api.getHubJoin).toHaveBeenCalledTimes(3);
+  });
+
+  it("offers Tailscale Nyx peers in nearby shares and sends optional Cloudflare Access headers only for https", async () => {
+    vi.useRealTimers();
+    api.getDevices.mockResolvedValue(OFF);
+    api.getShare.mockResolvedValue(SHARE_OFF_VIEW);
+    api.getCompanions.mockResolvedValue(COMPANIONS_OFF_VIEW);
+    api.getHubJoin.mockResolvedValue(NOT_JOINED);
+    api.nearbyShares.mockResolvedValue([
+      { name: "studio", address: "http://studio.tailnet.ts.net:18766", transport: "tailscale" } as never,
+    ]);
+    api.joinHub.mockResolvedValue(JOINED);
+
+    render(<Devices onOpenWebAccess={() => {}} />);
+    const joinCard = await screen.findByLabelText("Join");
+    const tsBtn = await within(joinCard).findByRole("button", { name: /studio/i });
+    expect(tsBtn).toHaveTextContent("Tailscale");
+    await userEvent.click(tsBtn);
+
+    const addrInput = within(joinCard).getByLabelText("Other computer's address") as HTMLInputElement;
+    expect(addrInput.value).toBe("http://studio.tailnet.ts.net:18766");
+    expect(within(joinCard).queryByLabelText("Cloudflare Access Client ID")).not.toBeInTheDocument();
+
+    await userEvent.clear(addrInput);
+    await userEvent.type(addrInput, "https://hub.example.com");
+    await userEvent.type(within(joinCard).getByLabelText("Other computer's code"), "K7M2QX");
+    await userEvent.type(within(joinCard).getByLabelText("Cloudflare Access Client ID"), "cid.access");
+    await userEvent.type(within(joinCard).getByLabelText("Cloudflare Access Client Secret"), "csec");
+    await userEvent.click(within(joinCard).getByRole("button", { name: "Join" }));
+
+    expect(api.joinHub).toHaveBeenCalledWith("https://hub.example.com", "K7M2QX", {
+      clientId: "cid.access",
+      clientSecret: "csec",
+    });
   });
 });

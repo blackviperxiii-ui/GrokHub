@@ -55,6 +55,8 @@ pub struct NearbyShare {
     pub device_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<String>,
 }
 
 /// Windows (or host) network privacy category for join errors.
@@ -106,6 +108,9 @@ pub fn is_other_network(name: &str, ip: &str) -> Option<&'static str> {
     let n = name.to_ascii_lowercase();
     if n.contains("tailscale") {
         return Some("Tailscale");
+    }
+    if n.contains("cloudflare") || n == "warp" || n.contains("cf-warp") || n.contains("warp ") {
+        return Some("Cloudflare WARP");
     }
     if n.contains("wireguard") || n.starts_with("wg") {
         return Some("WireGuard");
@@ -383,6 +388,7 @@ pub fn browse_nearby(window: Duration) -> Result<Vec<NearbyShare>, String> {
                             address,
                             device_id,
                             key_fingerprint,
+                            transport: None,
                         });
                     }
                 }
@@ -403,6 +409,18 @@ pub fn nearby_from(name: &str, ip: &str, port: u16) -> NearbyShare {
         address: hub_pair_url(port, Some(ip)),
         device_id: None,
         key_fingerprint: None,
+        transport: None,
+    }
+}
+
+/// Build a remote nearby share row (e.g. Tailscale MagicDNS or 100.x Nyx peer).
+pub fn nearby_remote(name: &str, address: &str, transport: &str) -> NearbyShare {
+    NearbyShare {
+        name: name.to_string(),
+        address: address.to_string(),
+        device_id: None,
+        key_fingerprint: None,
+        transport: Some(transport.to_string()),
     }
 }
 
@@ -419,6 +437,7 @@ pub fn nearby_with_identity(
         address: hub_pair_url(port, Some(ip)),
         device_id: device_id.map(str::to_string),
         key_fingerprint: key_fingerprint.map(str::to_string),
+        transport: None,
     }
 }
 
@@ -473,6 +492,28 @@ mod tests {
         assert!(
             !pick.others.iter().any(|(_, ip)| ip == "172.17.0.1"),
             "vEthernet must stay hidden"
+        );
+    }
+
+    #[test]
+    fn cloudflare_warp_adapter_shows_in_other_networks_while_lan_stays_primary() {
+        let ifaces = [
+            NetIface {
+                name: "Wi-Fi".into(),
+                ip: "192.168.1.50".into(),
+                has_gateway: true,
+            },
+            NetIface {
+                name: "CloudflareWARP".into(),
+                ip: "172.16.0.2".into(),
+                has_gateway: false,
+            },
+        ];
+        let pick = pick_share_addresses(&ifaces);
+        assert_eq!(pick.primary_ip.as_deref(), Some("192.168.1.50"));
+        assert_eq!(
+            pick.others,
+            vec![("Cloudflare WARP".into(), "172.16.0.2".into())]
         );
     }
 

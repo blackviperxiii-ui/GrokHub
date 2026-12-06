@@ -3736,12 +3736,15 @@ export interface Share {
    * it stopped working some other way (wrong guesses burned it). */
   pairedSinceCode: boolean;
   peers: SharePeer[];
+  /** Optional user-configured Cloudflare Tunnel URL while sharing + away-from-home are on. */
+  tunnelUrl?: string | null;
 }
 
-/** A nearby share found on the LAN (mDNS). */
+/** A nearby share found on LAN mDNS or Tailscale when away-from-home is enabled. */
 export interface NearbyShare {
   name: string;
   address: string;
+  transport?: string | null;
 }
 
 export function getShare(): Promise<Share> {
@@ -3939,8 +3942,17 @@ export function getHubJoin(): Promise<HubJoin> {
 }
 
 /** Pair with another computer's Start share address and code, then send this computer's card. */
-export function joinHub(address: string, code: string): Promise<HubJoin> {
-  return invoke<HubJoin>("join_hub", { address, code });
+export function joinHub(
+  address: string,
+  code: string,
+  cfAccess?: { clientId: string; clientSecret: string },
+): Promise<HubJoin> {
+  return invoke<HubJoin>("join_hub", {
+    address,
+    code,
+    cfAccessId: cfAccess?.clientId ?? null,
+    cfAccessSecret: cfAccess?.clientSecret ?? null,
+  });
 }
 
 export function leaveHub(): Promise<HubJoin> {
@@ -3982,6 +3994,53 @@ export function getFleetService(): Promise<FleetServiceView> {
 
 export function setFleetService(on: boolean): Promise<FleetServiceView> {
   return invoke<FleetServiceView>("set_fleet_service", { on });
+}
+
+export interface TailscaleClientStatus {
+  installed: boolean;
+  running: boolean;
+  selfDnsName: string | null;
+  selfIps: string[];
+  onlinePeers: number;
+}
+
+export interface WarpClientStatus {
+  installed: boolean;
+  connected: boolean;
+  mode: string | null;
+  organization: string | null;
+  privateIps: string[];
+}
+
+export interface CloudflaredStatus {
+  installed: boolean;
+  version: string | null;
+}
+
+export interface RemoteFleetView {
+  awayFromHome: boolean;
+  offlineBlocked: boolean;
+  tailscale: TailscaleClientStatus;
+  cloudflareWarp: WarpClientStatus;
+  cloudflared: CloudflaredStatus;
+  tunnelEnabled: boolean;
+  tunnelHostname: string | null;
+  hubIngressPreview: string | null;
+  noToolsHint: string | null;
+  tailscaleUrl: string;
+  cloudflareUrl: string;
+}
+
+export function getRemoteFleetStatus(): Promise<RemoteFleetView> {
+  return invoke<RemoteFleetView>("get_remote_fleet_status");
+}
+
+export function setAwayFromHome(on: boolean): Promise<RemoteFleetView> {
+  return invoke<RemoteFleetView>("set_away_from_home", { on });
+}
+
+export function setCloudflareTunnel(enabled: boolean, hostname: string | null): Promise<RemoteFleetView> {
+  return invoke<RemoteFleetView>("set_cloudflare_tunnel", { enabled, hostname });
 }
 
 /** The chat's device glance (src-tauri/src/hub_share.rs); desktop only. */

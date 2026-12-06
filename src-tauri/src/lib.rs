@@ -75,6 +75,8 @@ pub mod error_reports;
 pub mod export;
 pub mod fleet;
 #[cfg(desktop)]
+pub mod fleet_remote;
+#[cfg(desktop)]
 pub mod fleet_service;
 pub mod game_companion;
 pub mod game_watch;
@@ -5201,15 +5203,22 @@ async fn join_hub(
     share: State<'_, Arc<hub_share::HubShare>>,
     address: String,
     code: String,
+    cf_access_id: Option<String>,
+    cf_access_secret: Option<String>,
 ) -> Result<hub_join::JoinView, String> {
     let config_dir = state.config_dir.clone();
     let share = Arc::clone(&share);
     off_main(move || {
         let (id, name, _) = share.fleet();
-        hub_join::join(
+        let cf = cf_access_id
+            .as_deref()
+            .zip(cf_access_secret.as_deref())
+            .filter(|(a, b)| !a.trim().is_empty() && !b.trim().is_empty());
+        hub_join::join_with_access(
             &config_dir,
             &address,
             &code,
+            cf,
             (&id, &name),
             nyx_core::now_ms(),
         )?;
@@ -5226,11 +5235,13 @@ async fn leave_hub(state: State<'_, ShellState>) -> Result<hub_join::JoinView, S
     off_main(move || hub_join::leave(&config_dir)).await?
 }
 
-/// Nearby Fleet shares found on the LAN (mDNS). Desktop only.
+/// Nearby Fleet shares found on the LAN (mDNS) and over Tailscale when
+/// "Connect away from home" is enabled. Desktop only.
 #[cfg(desktop)]
 #[tauri::command]
-async fn nearby_shares() -> Result<Vec<nyx_core::NearbyShare>, String> {
-    off_main(|| nyx_core::browse_nearby(std::time::Duration::from_secs(2))).await?
+async fn nearby_shares(state: State<'_, ShellState>) -> Result<Vec<nyx_core::NearbyShare>, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || hub_join::discover_nearby_all(&dir)).await?
 }
 
 /// Settings → Permissions → Paired computers: standing hub send grant.
@@ -7485,6 +7496,12 @@ pub fn run() {
             fleet_service::get_fleet_service,
             #[cfg(desktop)]
             fleet_service::set_fleet_service,
+            #[cfg(desktop)]
+            fleet_remote::get_remote_fleet_status,
+            #[cfg(desktop)]
+            fleet_remote::set_away_from_home,
+            #[cfg(desktop)]
+            fleet_remote::set_cloudflare_tunnel,
             #[cfg(desktop)]
             get_fleet_rows,
             #[cfg(desktop)]

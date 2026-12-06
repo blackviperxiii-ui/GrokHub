@@ -428,6 +428,7 @@ mod tests {
             "code-secret:repo:DEPLOY_TOKEN",
             "fleet-identity-key",
             "fleet-peer-token:d-desk",
+            "fleet-cf-access:d-desk",
             "hub-join-token",
             "desktop-portal-restore",
             "learned-tier-key",

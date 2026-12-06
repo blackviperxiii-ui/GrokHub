@@ -17,14 +17,18 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 use nyx_core::fleet::MachineCard;
-use nyx_core::fleet_lan::{live_ifaces, network_fingerprint, NearbyShare};
+use nyx_core::fleet_lan::{live_ifaces, nearby_remote, network_fingerprint, NearbyShare};
 use nyx_core::fleet_reconnect::{
     candidate_base_url, detect_wake, key_fingerprint, load_peers, next_wait_ms,
     parse_tailscale_status_json, remove_peer, resolve_candidates, upsert_peer,
     validate_peer_endpoint, verify_hub_identity, LinkStatus, PeerIdentityRecord,
     PeerReconnectState, TailscalePeer, TransportPath,
 };
-use nyx_core::http;
+use nyx_core::fleet_remote::{
+    cloudflare_access_headers, is_cloudflare_access_challenge, load_remote_settings,
+    tailscale_probe_targets,
+};
+use nyx_core::{http, DEFAULT_PORT};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -112,9 +116,40 @@ fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
 /// Most of a hub's reply that is read: its answers are a few lines.
 const MAX_REPLY: u64 = 64 * 1024;
 
-fn reply_json(resp: http::Response) -> Value {
+fn read_body_text(resp: http::Response) -> (Option<String>, String) {
     use std::io::Read;
-    serde_json::from_reader(resp.into_reader().take(MAX_REPLY)).unwrap_or(Value::Null)
+    let content_type = resp.header("content-type").map(str::to_string);
+    let mut buf = Vec::new();
+    let _ = resp.into_reader().take(MAX_REPLY).read_to_end(&mut buf);
+    (content_type, String::from_utf8_lossy(&buf).into_owned())
+}
+
+fn reply_json(resp: http::Response) -> Value {
+    let (_, raw) = read_body_text(resp);
+    serde_json::from_str(&raw).unwrap_or(Value::Null)
+}
+
+fn check_cf_challenge(status: u16, ct: Option<&str>, raw: &str) -> Option<String> {
+    is_cloudflare_access_challenge(status, ct, raw).then(|| {
+        "Cloudflare Access blocked this request. Enter your Access Service Token (Client ID and Secret) or check your Access policy."
+            .to_string()
+    })
+}
+
+fn apply_cf_headers(
+    mut req: http::Request,
+    is_cloudflare: bool,
+    cf_access: Option<(&str, &str)>,
+) -> http::Request {
+    if is_cloudflare
+        && let Some((cid, sec)) = cf_access
+        && let Some(headers) = cloudflare_access_headers(cid, sec)
+    {
+        for (k, v) in headers {
+            req = req.header(k, &v);
+        }
+    }
+    req
 }
 
 /// `host:port` for what the user typed: the address Start share shows
@@ -246,13 +281,31 @@ pub fn join(
     me: (&str, &str),
     now: u64,
 ) -> Result<JoinView, String> {
+    join_with_access(config_dir, raw_address, code, None, me, now)
+}
+
+/// [`join`] with optional Cloudflare Access service token (`Client ID`, `Client Secret`)
+/// stored in the OS keychain for `https://...` Cloudflare Tunnel endpoints.
+pub fn join_with_access(
+    config_dir: &Path,
+    raw_address: &str,
+    code: &str,
+    cf_access: Option<(&str, &str)>,
+    me: (&str, &str),
+    now: u64,
+) -> Result<JoinView, String> {
     let (address, transport) = if let Ok(addr) = lan_address(raw_address) {
         (addr, TransportPath::LanDirect)
     } else {
         validate_peer_endpoint(raw_address)?
     };
-    if transport.is_public_tunnel() && nyx_core::offline::enabled() {
-        return Err("Offline only is on — turn it off to join over Cloudflare.".into());
+    if !matches!(transport, TransportPath::LanMdns | TransportPath::LanDirect)
+        && nyx_core::offline::enabled()
+    {
+        return Err(
+            "Offline only is on — turn it off to join remote computers over Tailscale or Cloudflare."
+                .into(),
+        );
     }
     let _one = one_at_a_time();
     let code = code.trim();
@@ -261,9 +314,12 @@ pub fn join(
     }
     let my_pk = load_local_public_key();
     let base_url = candidate_base_url(&address);
-    let resp = agent()
-        .post(&format!("{base_url}/v1/pair"))
-        .any_status()
+    let req = apply_cf_headers(
+        agent().post(&format!("{base_url}/v1/pair")).any_status(),
+        transport == TransportPath::Cloudflare,
+        cf_access,
+    );
+    let resp = req
         .send_json(json!({
             "code": code,
             "deviceId": me.0,
@@ -274,7 +330,11 @@ pub fn join(
             nyx_core::join_unreachable(&address, nyx_core::host_network_privacy())
         })?;
     let status = resp.status();
-    let body = reply_json(resp);
+    let (ct, raw) = read_body_text(resp);
+    if let Some(msg) = check_cf_challenge(status, ct.as_deref(), &raw) {
+        return Err(msg);
+    }
+    let body: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
     if status != 200 {
         return Err(refusal(status, &body));
     }
@@ -312,6 +372,9 @@ pub fn join(
     if let Err(why) = store_token_for(&hub_id, Some(token)) {
         let _ = std::fs::remove_file(path(config_dir));
         return Err(why);
+    }
+    if transport == TransportPath::Cloudflare {
+        let _ = store_cf_access_for(&hub_id, cf_access);
     }
     let mut record = PeerIdentityRecord {
         hub_id: hub_id.clone(),
@@ -382,6 +445,7 @@ pub fn leave(config_dir: &Path) -> Result<JoinView, String> {
     *sends() = Sends::default();
     if let Some(joined) = prev {
         store_token_for(&joined.hub_id, None)?;
+        let _ = store_cf_access_for(&joined.hub_id, None);
     } else {
         store_token(None)?;
     }
@@ -399,11 +463,19 @@ pub fn unpair_peer(config_dir: &Path, hub_id: &str) -> Result<Vec<FleetLinkView>
     if let Some(rec) = &target {
         if let Some(token) = load_token_for(&rec.hub_id) {
             let base = candidate_base_url(&rec.last_address);
-            let _ = agent()
-                .post(&format!("{base}/v1/fleet/unpair"))
-                .header("Authorization", &format!("Bearer {token}"))
-                .any_status()
-                .send_json(json!({}));
+            let is_cf = nyx_core::fleet_reconnect::classify_endpoint(&rec.last_address)
+                == Some(TransportPath::Cloudflare);
+            let cf = load_cf_access_for(&rec.hub_id);
+            let cf_ref = cf.as_ref().map(|(a, b)| (a.as_str(), b.as_str()));
+            let req = apply_cf_headers(
+                agent()
+                    .post(&format!("{base}/v1/fleet/unpair"))
+                    .header("Authorization", &format!("Bearer {token}"))
+                    .any_status(),
+                is_cf,
+                cf_ref,
+            );
+            let _ = req.send_json(json!({}));
         }
     }
     let _ = remove_peer(config_dir, hub_id);
@@ -411,6 +483,7 @@ pub fn unpair_peer(config_dir: &Path, hub_id: &str) -> Result<Vec<FleetLinkView>
         let _ = std::fs::remove_file(path(config_dir));
     }
     store_token_for(hub_id, None)?;
+    let _ = store_cf_access_for(hub_id, None);
     {
         let mut s = sends();
         s.states.remove(hub_id);
@@ -490,11 +563,18 @@ fn send_to_url(
     hub_name: &str,
     token: &str,
     card: &MachineCard,
+    is_cloudflare: bool,
+    cf_access: Option<(&str, &str)>,
 ) -> Result<(), String> {
-    let resp = agent()
-        .post(&format!("{base_url}/v1/fleet"))
-        .header("Authorization", &format!("Bearer {token}"))
-        .any_status()
+    let req = apply_cf_headers(
+        agent()
+            .post(&format!("{base_url}/v1/fleet"))
+            .header("Authorization", &format!("Bearer {token}"))
+            .any_status(),
+        is_cloudflare,
+        cf_access,
+    );
+    let resp = req
         .send_json(json!({
             "cpuPct": card.cpu_pct,
             "ramMb": card.ram_mb,
@@ -506,7 +586,11 @@ fn send_to_url(
     if status == 200 {
         return Ok(());
     }
-    let body = reply_json(resp);
+    let (ct, raw) = read_body_text(resp);
+    if let Some(msg) = check_cf_challenge(status, ct.as_deref(), &raw) {
+        return Err(msg);
+    }
+    let body: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
     Err(match status {
         401 => format!("{hub_name} doesn't know this computer any more. Join again."),
         403 => format!("{hub_name} isn't sharing right now."),
@@ -518,21 +602,36 @@ fn send_to(joined: &Joined, card: &MachineCard) -> Result<(), String> {
     let token = load_token_for(&joined.hub_id)
         .ok_or("Join again: this computer's pairing is gone.")?;
     let base = candidate_base_url(&joined.address);
-    send_to_url(&base, &joined.hub_name, &token, card)
+    let is_cf = nyx_core::fleet_reconnect::classify_endpoint(&joined.address)
+        == Some(TransportPath::Cloudflare);
+    let cf = is_cf.then(|| load_cf_access_for(&joined.hub_id)).flatten();
+    let cf_ref = cf.as_ref().map(|(a, b)| (a.as_str(), b.as_str()));
+    send_to_url(&base, &joined.hub_name, &token, card, is_cf, cf_ref)
 }
 
 fn heartbeat_endpoint(
     base_url: &str,
     token: &str,
     record: &PeerIdentityRecord,
+    is_cloudflare: bool,
+    cf_access: Option<(&str, &str)>,
 ) -> Result<(), String> {
-    let resp = agent()
-        .post(&format!("{base_url}/v1/fleet/heartbeat"))
-        .header("Authorization", &format!("Bearer {token}"))
-        .any_status()
+    let req = apply_cf_headers(
+        agent()
+            .post(&format!("{base_url}/v1/fleet/heartbeat"))
+            .header("Authorization", &format!("Bearer {token}"))
+            .any_status(),
+        is_cloudflare,
+        cf_access,
+    );
+    let resp = req
         .send_json(json!({}))
         .map_err(|_| format!("Couldn't reach {}.", record.hub_name))?;
     let status = resp.status();
+    let (ct, raw) = read_body_text(resp);
+    if let Some(msg) = check_cf_challenge(status, ct.as_deref(), &raw) {
+        return Err(msg);
+    }
     if status == 401 {
         return Err(format!(
             "{} doesn't know this computer any more. Join again.",
@@ -544,10 +643,15 @@ fn heartbeat_endpoint(
     }
     if status == 404 {
         // Older hub without /v1/fleet/heartbeat: fall back to /v1/status identity check.
-        let status_resp = agent()
-            .get(&format!("{base_url}/v1/status"))
-            .header("Authorization", &format!("Bearer {token}"))
-            .any_status()
+        let status_req = apply_cf_headers(
+            agent()
+                .get(&format!("{base_url}/v1/status"))
+                .header("Authorization", &format!("Bearer {token}"))
+                .any_status(),
+            is_cloudflare,
+            cf_access,
+        );
+        let status_resp = status_req
             .call()
             .map_err(|_| format!("Couldn't reach {}.", record.hub_name))?;
         if status_resp.status() != 200 {
@@ -565,11 +669,10 @@ fn heartbeat_endpoint(
         )
         .map_err(str::to_string);
     }
+    let body: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
     if status != 200 {
-        let body = reply_json(resp);
         return Err(refusal(status, &body));
     }
-    let body = reply_json(resp);
     let hub = body.get("hub").unwrap_or(&Value::Null);
     let got_id = hub.get("id").and_then(Value::as_str).unwrap_or("");
     let got_pk = hub.get("publicKey").and_then(Value::as_str);
@@ -653,15 +756,22 @@ pub fn reconnect_pass_with(
         let mut succeeded: Option<(String, TransportPath)> = None;
         let mut last_err = format!("Couldn't reach {}.", rec.hub_name);
         for cand in candidates {
-            if cand.transport.is_public_tunnel() && nyx_core::offline::enabled() {
+            if !matches!(
+                cand.transport,
+                TransportPath::LanMdns | TransportPath::LanDirect
+            ) && nyx_core::offline::enabled()
+            {
                 last_err = "Offline only is on.".into();
                 continue;
             }
+            let is_cf = cand.transport == TransportPath::Cloudflare;
+            let cf = is_cf.then(|| load_cf_access_for(&rec.hub_id)).flatten();
+            let cf_ref = cf.as_ref().map(|(a, b)| (a.as_str(), b.as_str()));
             let base = candidate_base_url(&cand.address);
-            match heartbeat_endpoint(&base, &token, &rec) {
+            match heartbeat_endpoint(&base, &token, &rec, is_cf, cf_ref) {
                 Ok(()) => {
                     if need_card {
-                        let _ = send_to_url(&base, &rec.hub_name, &token, card);
+                        let _ = send_to_url(&base, &rec.hub_name, &token, card, is_cf, cf_ref);
                     }
                     succeeded = Some((cand.address, cand.transport));
                     break;
@@ -788,12 +898,121 @@ pub fn send_now(config_dir: &Path, share: &crate::hub_share::HubShare) {
     send(config_dir, &crate::fleet::local_card(&id, &name, now), now);
 }
 
+/// Probe online Tailscale peers for running Nyx hubs when `away_from_home`
+/// is enabled and `Offline only` is off. Pure `probe` injection allows tests
+/// to assert MagicDNS-first selection without network hardware.
+pub fn discover_tailscale_shares_with<F>(
+    config_dir: &Path,
+    tailscale_peers: &[TailscalePeer],
+    mut probe: F,
+) -> Vec<NearbyShare>
+where
+    F: FnMut(&str) -> bool,
+{
+    if !load_remote_settings(config_dir).away_from_home || nyx_core::offline::enabled() {
+        return Vec::new();
+    }
+    let mut found = Vec::new();
+    for (peer, targets) in tailscale_probe_targets(tailscale_peers, DEFAULT_PORT) {
+        for addr in targets {
+            if probe(&addr) {
+                let name = if peer.host_name.is_empty() {
+                    addr.clone()
+                } else {
+                    peer.host_name.clone()
+                };
+                if !found.iter().any(|s: &NearbyShare| s.address == addr) {
+                    found.push(nearby_remote(&name, &format!("http://{addr}"), "tailscale"));
+                }
+                break;
+            }
+        }
+    }
+    found
+}
+
+fn probe_health_is_nyx_hub(addr: &str) -> bool {
+    let base = candidate_base_url(addr);
+    let Ok(resp) = agent().get(&format!("{base}/v1/health")).any_status().call() else {
+        return false;
+    };
+    if resp.status() != 200 {
+        return false;
+    }
+    let body = reply_json(resp);
+    let ok = body.get("ok").and_then(Value::as_bool).unwrap_or(false);
+    let kind = body.get("kind").and_then(Value::as_str).unwrap_or("");
+    ok && matches!(kind, "nyx-hub" | "grokhub-hub")
+}
+
+/// Discover LAN mDNS shares (default) plus online Tailscale Nyx hubs when
+/// "Connect away from home" is enabled.
+pub fn discover_nearby_all(config_dir: &Path) -> Result<Vec<NearbyShare>, String> {
+    let mut list = nyx_core::browse_nearby(Duration::from_secs(2))?;
+    if load_remote_settings(config_dir).away_from_home && !nyx_core::offline::enabled() {
+        let ts_peers = live_tailscale_peers();
+        for share in discover_tailscale_shares_with(config_dir, &ts_peers, probe_health_is_nyx_hub)
+        {
+            if !list.iter().any(|existing| existing.address == share.address) {
+                list.push(share);
+            }
+        }
+    }
+    Ok(list)
+}
+
 /// The token in tests, which never touch the real keychain.
 static TEST_TOKEN: Mutex<Option<String>> = Mutex::new(None);
 static TEST_TOKENS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+static TEST_CF_ACCESS: OnceLock<Mutex<HashMap<String, (String, String)>>> = OnceLock::new();
 
 fn test_tokens() -> &'static Mutex<HashMap<String, String>> {
     TEST_TOKENS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn test_cf_access() -> &'static Mutex<HashMap<String, (String, String)>> {
+    TEST_CF_ACCESS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn load_cf_access_for(hub_id: &str) -> Option<(String, String)> {
+    if cfg!(test) {
+        return test_cf_access()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(hub_id)
+            .cloned();
+    }
+    let backend = nyx_agent::fleet_keys::os_backend();
+    nyx_agent::fleet_keys::load_cf_access_token(&backend, hub_id)
+        .ok()
+        .flatten()
+}
+
+fn store_cf_access_for(hub_id: &str, creds: Option<(&str, &str)>) -> Result<(), String> {
+    if cfg!(test) {
+        let mut map = test_cf_access().lock().unwrap_or_else(|e| e.into_inner());
+        match creds
+            .map(|(a, b)| (a.trim(), b.trim()))
+            .filter(|(a, b)| !a.is_empty() && !b.is_empty())
+        {
+            Some((a, b)) => {
+                if !hub_id.trim().is_empty() {
+                    map.insert(hub_id.to_string(), (a.to_string(), b.to_string()));
+                }
+            }
+            None => {
+                if !hub_id.trim().is_empty() {
+                    map.remove(hub_id);
+                }
+            }
+        }
+        return Ok(());
+    }
+    if hub_id.trim().is_empty() {
+        return Ok(());
+    }
+    let backend = nyx_agent::fleet_keys::os_backend();
+    nyx_agent::fleet_keys::store_cf_access_token(&backend, hub_id, creds)
 }
 
 fn load_local_public_key() -> Option<String> {
@@ -1164,6 +1383,57 @@ mod tests {
         assert!(load_peers(&dir).is_empty());
         assert!(test_tokens().lock().unwrap().get(&hub_id).is_none());
         assert!(state2.lock().unwrap().peers.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tailscale_discovery_only_runs_when_away_from_home_enabled_and_offers_nyx_peers() {
+        let dir = temp("ts-discover");
+        let ts_peers = vec![
+            TailscalePeer {
+                host_name: "studio".into(),
+                dns_name: Some("studio.tailnet.ts.net".into()),
+                ips: vec!["100.101.2.10".into()],
+                online: true,
+            },
+            TailscalePeer {
+                host_name: "nas".into(),
+                dns_name: Some("nas.tailnet.ts.net".into()),
+                ips: vec!["100.101.2.11".into()],
+                online: true,
+            },
+            TailscalePeer {
+                host_name: "asleep-box".into(),
+                dns_name: Some("asleep.tailnet.ts.net".into()),
+                ips: vec!["100.101.2.12".into()],
+                online: false,
+            },
+        ];
+
+        // Default off: mDNS stays default, Tailscale probing stays idle.
+        assert!(
+            discover_tailscale_shares_with(&dir, &ts_peers, |_| true).is_empty(),
+            "Tailscale discovery must stay off unless away_from_home is enabled"
+        );
+
+        nyx_core::fleet_remote::save_remote_settings(
+            &dir,
+            &nyx_core::fleet_remote::RemoteFleetSettings {
+                away_from_home: true,
+                tunnel_enabled: false,
+                tunnel_hostname: None,
+            },
+        )
+        .unwrap();
+
+        let offered = discover_tailscale_shares_with(&dir, &ts_peers, |addr| {
+            // Only studio runs Nyx; nas runs something else.
+            addr == "studio.tailnet.ts.net:18766"
+        });
+        assert_eq!(offered.len(), 1);
+        assert_eq!(offered[0].name, "studio");
+        assert_eq!(offered[0].address, "http://studio.tailnet.ts.net:18766");
+        assert_eq!(offered[0].transport.as_deref(), Some("tailscale"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
