@@ -1257,6 +1257,37 @@ export function initScript(theme = "ops-dark") {
             library: { packs: [], categories: [], items: [] },
             note: "Installed from Skills Library. Chat can use it.",
           };
+        case "get_store_catalog":
+          return {
+            catalogVersion: 1,
+            freeDiskMb: 24576,
+            categories: ["Everyday Life"],
+            tiers: ["T0"],
+            items: [
+              {
+                id: "everyday-life",
+                kind: "skill_pack",
+                name: "Everyday Life Pack",
+                description:
+                  "Twelve practical workflows for meals, home upkeep, budgets, trips, tough messages, habits, and PC tidying.",
+                version: "1.0.0",
+                license: "MIT",
+                sizeBytes: 18432,
+                sizeLabel: "18 KB",
+                minTier: "T0",
+                category: "Everyday Life",
+                tags: ["bundled"],
+                author: "Nyx Agent",
+                skills: ["weekly-meal-plan", "monthly-budget-check"],
+                safetyStatus: "verified",
+                safetyNote: "Verified safe",
+                installed: false,
+                updateAvailable: false,
+                canRollback: false,
+                diskBlocked: false,
+              },
+            ],
+          };
         case "get_memory_files":
           return fix.memoryFiles;
         case "get_library":

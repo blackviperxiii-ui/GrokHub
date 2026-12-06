@@ -1089,6 +1089,7 @@ export function App() {
               backTo={VIEW_LABELS[before]}
               onProfile={setProfile}
               onToast={notify}
+              onOpenStore={() => setView("skills")}
             />
           </Page>
         ) : null;

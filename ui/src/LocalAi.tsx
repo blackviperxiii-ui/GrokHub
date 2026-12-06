@@ -131,7 +131,13 @@ export function resetLocalAiViewCache() {
   cachedLocalAiView = null;
 }
 
-export function LocalAi({ focus }: { focus?: LibraryFocus } = {}) {
+export function LocalAi({
+  focus,
+  onOpenStore,
+}: {
+  focus?: LibraryFocus;
+  onOpenStore?: () => void;
+} = {}) {
   const [view, setView] = useState<LocalAiView | null>(() => cachedLocalAiView);
   const [draft, setDraft] = useState<LocalAiConfig | null>(() => cachedLocalAiView?.config ?? null);
   const [engine, setEngine] = useState<LocalEngineInfo>(() => cachedLocalAiView?.engine ?? READY_ENGINE);
@@ -800,6 +806,21 @@ export function LocalAi({ focus }: { focus?: LibraryFocus } = {}) {
       )}
       <VoiceRouteSettings />
       <WakeWordSettings />
+      {onOpenStore && (
+        <div className="card store-link-card" aria-label="Skill & pack store">
+          <div className="skill-row-head">
+            <div>
+              <div className="card-title">Skill &amp; pack store</div>
+              <div className="card-status">
+                Browse verified skills, workflow packs, and offline knowledge packs.
+              </div>
+            </div>
+            <button type="button" className="quiet" onClick={onOpenStore}>
+              Open skill &amp; pack store
+            </button>
+          </div>
+        </div>
+      )}
       <ModelLibrary focus={focus} />
     </section>
   );

@@ -5031,6 +5031,63 @@ export function installLibraryPack(
   return invoke<SkillLibraryInstall>("install_library_pack", { packId });
 }
 
+export type StoreEntryKind = "skill" | "skill_pack" | "knowledge_pack";
+
+export interface StoreCatalogItem {
+  id: string;
+  kind: StoreEntryKind;
+  name: string;
+  description: string;
+  version: string;
+  license: string;
+  sizeBytes: number;
+  sizeLabel: string;
+  minTier: string;
+  category: string;
+  tags: string[];
+  author: string;
+  skills: string[];
+  safetyStatus: "verified" | "blocked";
+  safetyNote: string;
+  installed: boolean;
+  installedVersion?: string;
+  updateAvailable: boolean;
+  canRollback: boolean;
+  diskBlocked: boolean;
+  diskReason?: string;
+}
+
+export interface StoreCatalogPage {
+  catalogVersion: number;
+  freeDiskMb?: number;
+  categories: string[];
+  tiers: string[];
+  items: StoreCatalogItem[];
+}
+
+export interface StoreActionOutcome {
+  page: SkillPage;
+  library: SkillLibraryPage;
+  store: StoreCatalogPage;
+  note: string;
+}
+
+export function getStoreCatalog(): Promise<StoreCatalogPage> {
+  return invoke<StoreCatalogPage>("get_store_catalog");
+}
+
+export function installStoreItem(id: string): Promise<StoreActionOutcome> {
+  return invoke<StoreActionOutcome>("install_store_item", { id });
+}
+
+export function rollbackStoreItem(id: string): Promise<StoreActionOutcome> {
+  return invoke<StoreActionOutcome>("rollback_store_item", { id });
+}
+
+export function removeStoreItem(id: string): Promise<StoreActionOutcome> {
+  return invoke<StoreActionOutcome>("remove_store_item", { id });
+}
+
 /** Confirm dialog for `loadout://skill/install?identifier=`. */
 export interface SkillInstallPreview {
   identifier: string;

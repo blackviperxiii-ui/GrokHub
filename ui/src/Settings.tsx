@@ -106,6 +106,7 @@ export function Settings({
   backTo,
   onProfile,
   onToast,
+  onOpenStore,
 }: {
   caps: Capabilities;
   shown?: boolean;
@@ -117,6 +118,8 @@ export function Settings({
   /** The profile after a change in Account, so the rail shows it at once. */
   onProfile?: (p: Profile) => void;
   onToast?: SettingToast;
+  /** Opens the unified Skills & Knowledge Packs Store page. */
+  onOpenStore?: () => void;
 }) {
   const [settings, setSettings] = useState<Shape | null>(null);
   const [localNotices, setLocalNotices] = useState<Notices>(NO_NOTICES);
@@ -579,7 +582,10 @@ export function Settings({
               {section === "pulse" && caps.pulse && <PcHealth />}
               {section === "localAi" && caps.localAi && refusalRetry()}
               {section === "localAi" && caps.localAi && (
-                <LocalAi focus={modelFocus && goToN !== undefined ? { id: modelFocus, n: goToN } : undefined} />
+                <LocalAi
+                  focus={modelFocus && goToN !== undefined ? { id: modelFocus, n: goToN } : undefined}
+                  onOpenStore={onOpenStore}
+                />
               )}
               {section === "aiModels" && caps.localAi && <AiModels />}
               {section === "webAccess" && caps.webAccess && <WebAccess />}
