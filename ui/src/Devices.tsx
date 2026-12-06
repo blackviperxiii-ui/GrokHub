@@ -19,6 +19,7 @@ import {
   startShare,
   stopCompanions,
   stopShare,
+  unpairSharePeer,
   type Companion,
   type Companions,
   type Devices as Shape,
@@ -28,6 +29,7 @@ import {
   type Share,
 } from "./api";
 import { copyText } from "./features/clipboard/copyText";
+import { FleetLinksCard } from "./features/fleet/FleetLinksCard";
 import { startPoll } from "./features/poll/startPoll";
 import { PageShell } from "./LayoutPrimitives";
 import { PageHead, StatusLine, useNote } from "./ui";
@@ -43,7 +45,7 @@ export const SIGNED_OUT =
   "Signed out every browser. To use this computer again, a browser pairs with the new code in Settings → Web access.";
 
 export const SHARE_NOTE =
-  "Share lets another computer running this app pair with this one on your network. It is off until you start it and ends when the app quits.";
+  "Share lets another computer running this app pair with this one on your network. Once paired, connections persist and reconnect automatically.";
 export const SHARE_OFF = "Not sharing. Start share to pair another computer.";
 export const PAIR_STEP = "Open this address on the other computer and enter the code.";
 export const PAIRED_NOTE = "Paired. Make a new code after another computer joins.";
@@ -682,9 +684,27 @@ export function Devices({
           <ul className="rows" aria-label="Paired computers">
             {share.peers.map((peer) => (
               <li key={peer.id} className="card device">
-                <div className="card-title">{peer.name}</div>
+                <div className="fleet-card-head">
+                  <div className="card-title">{peer.name}</div>
+                  <span
+                    className={peer.online ? "fleet-pill fleet-pill--live" : "fleet-pill"}
+                    aria-label={peer.online ? `${peer.name} connected` : `${peer.name} offline`}
+                  >
+                    <span className="fleet-dot" aria-hidden="true" />
+                  </span>
+                </div>
                 <div className="card-status">
                   {peer.lastSeen > 0 ? `Last used ${ago(peer.lastSeen, now)}` : "Paired, not used yet"}
+                </div>
+                <div className="card-buttons">
+                  <button
+                    type="button"
+                    className="quiet"
+                    disabled={busy}
+                    onClick={() => void shareStep(() => unpairSharePeer(peer.id))}
+                  >
+                    Unpair
+                  </button>
                 </div>
               </li>
             ))}
@@ -695,6 +715,7 @@ export function Devices({
         <h2>Join another computer</h2>
         <p className="note">{JOIN_NOTE}</p>
         <JoinCard />
+        <FleetLinksCard />
       </section>
       <section className="devices-section" aria-label="Companions section">
         <h2>Companions</h2>

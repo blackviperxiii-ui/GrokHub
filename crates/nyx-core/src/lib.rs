@@ -117,6 +117,7 @@ pub mod home_lan;
 pub mod hub_mode;
 pub mod matter_sidecar;
 pub mod fleet_lan;
+pub mod fleet_reconnect;
 pub mod host_plan;
 pub mod host_safety;
 pub mod http;
@@ -621,9 +622,10 @@ pub use organs::{
     MidThoughtGreet, RoomPlan, WallClock, PRESENCE_RING_MS,
 };
 pub use fleet_lan::{
-    advertise_share, browse_nearby, host_network_privacy, join_unreachable, live_primary_ip,
-    nearby_from, pick_share_addresses, registration_count, share_addresses, share_copy_text,
-    stop_advertise, LanPick, NearbyShare, NetIface, NetworkPrivacy, OtherNetwork,
+    advertise_share, advertise_share_with_identity, browse_nearby, host_network_privacy,
+    join_unreachable, live_ifaces, live_primary_ip, nearby_from, nearby_with_identity,
+    network_fingerprint, pick_share_addresses, registration_count, share_addresses,
+    share_copy_text, stop_advertise, LanPick, NearbyShare, NetIface, NetworkPrivacy, OtherNetwork,
     NETWORK_PRIVACY_HINT, SHARE_SERVICE,
 };
 pub use pair::{

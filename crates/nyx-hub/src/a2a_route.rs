@@ -134,7 +134,7 @@ impl A2aDoor {
             let live: Vec<PeerKey> = st
                 .peers
                 .iter()
-                .map(|p| (p.id.clone(), p.token.clone()))
+                .map(|p| (p.id.clone(), p.auth_key().to_string()))
                 .collect();
             (st.sharing, live)
         };
@@ -161,7 +161,7 @@ impl A2aDoor {
     fn admits(&self, state: &Mutex<HubState>, key: &PeerKey, agent: &str) -> bool {
         let (sharing, paired) = {
             let st = lock(state);
-            let paired = st.peers.iter().any(|p| p.id == key.0 && p.token == key.1);
+            let paired = st.peers.iter().any(|p| p.id == key.0 && p.auth_key() == key.1);
             (st.sharing, paired)
         };
         sharing
@@ -259,7 +259,7 @@ pub(crate) fn handle(
             json!({ "ok": false, "error": "Agents answer the app on a paired computer, not a web page." }),
         );
     }
-    let key: PeerKey = (peer.id.clone(), peer.token.clone());
+    let key: PeerKey = (peer.id.clone(), peer.auth_key().to_string());
     let team = door.sweep(state);
     let shared = |id: &str| team.may_message(Sender::Peer(&peer.id), id, &[]).is_ok();
     let base = base_url(&req, port, door.lan);

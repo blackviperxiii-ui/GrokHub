@@ -1,7 +1,7 @@
 import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { Companions, Devices as Shape, HubJoin, Share } from "./api";
+import type { Companions, Devices as Shape, FleetLink, FleetServiceView, HubJoin, Share } from "./api";
 
 const api = vi.hoisted(() => ({
   getDevices: vi.fn<() => Promise<Shape>>(),
@@ -10,11 +10,16 @@ const api = vi.hoisted(() => ({
   startShare: vi.fn<() => Promise<Share>>(),
   stopShare: vi.fn<() => Promise<Share>>(),
   newShareCode: vi.fn<() => Promise<Share>>(),
+  unpairSharePeer: vi.fn<(peerId: string) => Promise<Share>>(),
   nearbyShares: vi.fn<() => Promise<{ name: string; address: string }[]>>(),
   shareCopyText: (address: string, code: string) => `${address} ${code}`,
   getHubJoin: vi.fn<() => Promise<HubJoin>>(),
   joinHub: vi.fn<(address: string, code: string) => Promise<HubJoin>>(),
   leaveHub: vi.fn<() => Promise<HubJoin>>(),
+  getFleetLinks: vi.fn<() => Promise<FleetLink[]>>(),
+  unpairFleetPeer: vi.fn<(hubId: string) => Promise<FleetLink[]>>(),
+  getFleetService: vi.fn<() => Promise<FleetServiceView>>(),
+  setFleetService: vi.fn<(on: boolean) => Promise<FleetServiceView>>(),
   getCompanions: vi.fn<() => Promise<Companions>>(),
   startCompanions: vi.fn<() => Promise<Companions>>(),
   stopCompanions: vi.fn<() => Promise<Companions>>(),
@@ -153,6 +158,7 @@ describe("Devices", () => {
     api.startShare.mockReset();
     api.stopShare.mockReset();
     api.newShareCode.mockReset();
+    api.unpairSharePeer.mockReset();
     api.nearbyShares.mockReset();
     api.getShare.mockResolvedValue(SHARE_OFF_VIEW);
     api.nearbyShares.mockResolvedValue([]);
@@ -160,6 +166,12 @@ describe("Devices", () => {
     api.joinHub.mockReset();
     api.leaveHub.mockReset();
     api.getHubJoin.mockResolvedValue(NOT_JOINED);
+    api.getFleetLinks.mockReset();
+    api.unpairFleetPeer.mockReset();
+    api.getFleetService.mockReset();
+    api.setFleetService.mockReset();
+    api.getFleetLinks.mockResolvedValue([]);
+    api.getFleetService.mockResolvedValue({ serviceInstalled: false, closeToTray: true });
     for (const fn of [
       api.getCompanions,
       api.startCompanions,
@@ -443,11 +455,21 @@ describe("Devices", () => {
     render(<Devices onOpenWebAccess={() => {}} />);
     const rows = within(await screen.findByRole("list", { name: "Paired computers" })).getAllByRole("listitem");
     expect(rows.map((row) => row.textContent)).toEqual([
-      "ComputerPaired, not used yet",
-      "ComputerLast used 5 min ago",
+      "ComputerPaired, not used yetUnpair",
+      "ComputerLast used 5 min agoUnpair",
     ]);
     expect(errors).not.toHaveBeenCalled();
     errors.mockRestore();
+
+    api.unpairSharePeer.mockResolvedValue({
+      ...SHARE_ON_VIEW,
+      peers: [{ id: "pc-b", name: "Computer", lastSeen: NOW - 5 * MINUTE }],
+    });
+    await userEvent.click(within(rows[0]).getByRole("button", { name: "Unpair" }));
+    expect(api.unpairSharePeer).toHaveBeenCalledWith("pc-a");
+    expect(
+      within(await screen.findByRole("list", { name: "Paired computers" })).getAllByRole("listitem"),
+    ).toHaveLength(1);
   });
 
   it("shows why share could not start", async () => {

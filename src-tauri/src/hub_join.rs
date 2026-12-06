@@ -9,12 +9,21 @@
 //! - Only the machine card is sent: CPU, memory, app version. No chats,
 //!   memory or files.
 
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
-use nyx_core::fleet::MachineCard;
+use nyx_core::fleet::{MachineCard, HEARTBEAT_INTERVAL_MS};
+use nyx_core::fleet_lan::{live_ifaces, network_fingerprint, NearbyShare};
+use nyx_core::fleet_reconnect::{
+    candidate_base_url, detect_wake, key_fingerprint, load_peers, next_wait_ms,
+    parse_tailscale_status_json, remove_peer, resolve_candidates, upsert_peer,
+    validate_peer_endpoint, verify_hub_identity, LinkStatus, PeerIdentityRecord,
+    PeerReconnectState, TailscalePeer, TransportPath,
+};
 use nyx_core::http;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -52,12 +61,42 @@ pub struct JoinView {
 struct Sends {
     last_sent_at: Option<u64>,
     last_error: Option<String>,
+    states: HashMap<String, PeerReconnectState>,
 }
 
 static SENDS: Mutex<Sends> = Mutex::new(Sends {
     last_sent_at: None,
     last_error: None,
+    states: HashMap::new(),
 });
+
+/// Quiet link status row for one paired remote hub (Devices UI).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FleetLinkView {
+    pub hub_id: String,
+    pub hub_name: String,
+    pub address: String,
+    pub transport: String,
+    /// `"connected"`, `"reconnecting"`, or `"offline"`.
+    pub status: String,
+    pub last_seen_at: Option<u64>,
+    pub last_error: Option<String>,
+}
+
+fn wake_signal() -> &'static (Mutex<bool>, Condvar) {
+    static WAKE: OnceLock<(Mutex<bool>, Condvar)> = OnceLock::new();
+    WAKE.get_or_init(|| (Mutex::new(false), Condvar::new()))
+}
+
+/// Wake the background reconnect worker immediately (e.g. after pairing,
+/// unpairing, or network/wake notifications).
+pub fn notify_wake() {
+    let (lock, cvar) = wake_signal();
+    let mut signaled = lock.lock().unwrap_or_else(|e| e.into_inner());
+    *signaled = true;
+    cvar.notify_all();
+}
 
 fn sends() -> std::sync::MutexGuard<'static, Sends> {
     SENDS.lock().unwrap_or_else(|e| e.into_inner())
@@ -168,9 +207,39 @@ fn refusal(status: u16, body: &Value) -> String {
     format!("The other computer answered {status}.")
 }
 
+fn load_all_records(config_dir: &Path) -> Vec<PeerIdentityRecord> {
+    let mut records = load_peers(config_dir);
+    if let Some(joined) = load(config_dir) {
+        if !joined.hub_id.is_empty() && !records.iter().any(|r| r.hub_id == joined.hub_id) {
+            let rec = PeerIdentityRecord {
+                hub_id: joined.hub_id.clone(),
+                hub_name: joined.hub_name.clone(),
+                public_key: None,
+                key_fingerprint: None,
+                last_address: joined.address.clone(),
+                lan_addresses: vec![joined.address.clone()],
+                tailscale_addresses: vec![],
+                tailscale_dns_name: None,
+                cloudflare_url: None,
+                joined_at: joined.joined_at,
+            };
+            let _ = upsert_peer(config_dir, rec.clone());
+            records.push(rec);
+        }
+    }
+    records
+}
+
+fn save_joined_compat(config_dir: &Path, joined: &Joined) -> Result<(), String> {
+    let file = serde_json::to_string_pretty(joined).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(config_dir).map_err(|e| e.to_string())?;
+    std::fs::write(path(config_dir), file).map_err(|e| e.to_string())
+}
+
 /// Pair with the hub at `raw_address` using its pairing `code`, as this
 /// computer (`me` is this computer's hub id and name). Replaces any earlier
-/// join.
+/// primary `hub-join.json` view while retaining all paired peers in
+/// `fleet-peers.json`.
 pub fn join(
     config_dir: &Path,
     raw_address: &str,
@@ -178,16 +247,30 @@ pub fn join(
     me: (&str, &str),
     now: u64,
 ) -> Result<JoinView, String> {
-    let address = lan_address(raw_address)?;
+    let (address, transport) = if let Ok(addr) = lan_address(raw_address) {
+        (addr, TransportPath::LanDirect)
+    } else {
+        validate_peer_endpoint(raw_address)?
+    };
+    if transport.is_public_tunnel() && nyx_core::offline::enabled() {
+        return Err("Offline only is on — turn it off to join over Cloudflare.".into());
+    }
     let _one = one_at_a_time();
     let code = code.trim();
     if code.is_empty() {
         return Err("Type the code the other computer shows under Sharing.".into());
     }
+    let my_pk = load_local_public_key();
+    let base_url = candidate_base_url(&address);
     let resp = agent()
-        .post(&format!("http://{address}/v1/pair"))
+        .post(&format!("{base_url}/v1/pair"))
         .any_status()
-        .send_json(json!({ "code": code, "deviceId": me.0, "deviceName": me.1 }))
+        .send_json(json!({
+            "code": code,
+            "deviceId": me.0,
+            "deviceName": me.1,
+            "publicKey": my_pk,
+        }))
         .map_err(|_| {
             nyx_core::join_unreachable(&address, nyx_core::host_network_privacy())
         })?;
@@ -208,22 +291,75 @@ pub fn join(
             .unwrap_or("")
             .to_string()
     };
+    let hub_id = text("id");
+    let hub_name = Some(text("name"))
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| "Other computer".into());
+    let hub_pk = hub
+        .get("publicKey")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let key_fp = hub_pk.as_deref().map(key_fingerprint);
+
     let joined = Joined {
-        address,
-        hub_id: text("id"),
-        hub_name: Some(text("name"))
-            .filter(|n| !n.is_empty())
-            .unwrap_or_else(|| "Other computer".into()),
+        address: address.clone(),
+        hub_id: hub_id.clone(),
+        hub_name: hub_name.clone(),
         joined_at: now,
     };
-    let file = serde_json::to_string_pretty(&joined).map_err(|e| e.to_string())?;
-    std::fs::create_dir_all(config_dir).map_err(|e| e.to_string())?;
-    std::fs::write(path(config_dir), file).map_err(|e| e.to_string())?;
-    if let Err(why) = store_token(Some(token)) {
+    save_joined_compat(config_dir, &joined)?;
+    if let Err(why) = store_token_for(&hub_id, Some(token)) {
         let _ = std::fs::remove_file(path(config_dir));
         return Err(why);
     }
-    *sends() = Sends::default();
+    let mut record = PeerIdentityRecord {
+        hub_id: hub_id.clone(),
+        hub_name,
+        public_key: hub_pk,
+        key_fingerprint: key_fp,
+        last_address: address.clone(),
+        lan_addresses: Vec::new(),
+        tailscale_addresses: Vec::new(),
+        tailscale_dns_name: None,
+        cloudflare_url: None,
+        joined_at: now,
+    };
+    match transport {
+        TransportPath::LanMdns | TransportPath::LanDirect => {
+            record.lan_addresses.push(address.clone());
+        }
+        TransportPath::Tailscale => {
+            if address.contains(".ts.net") {
+                record.tailscale_dns_name = Some(
+                    address
+                        .trim_start_matches("https://")
+                        .split(':')
+                        .next()
+                        .unwrap_or(&address)
+                        .to_string(),
+                );
+            } else {
+                record.tailscale_addresses.push(address.clone());
+            }
+        }
+        TransportPath::Cloudflare => {
+            record.cloudflare_url = Some(address.clone());
+        }
+    }
+    if !hub_id.is_empty() {
+        let _ = upsert_peer(config_dir, record.clone());
+    }
+    {
+        let mut s = sends();
+        s.last_sent_at = None;
+        s.last_error = None;
+        let mut st = PeerReconnectState::new(&record, now);
+        st.on_success(now, address, transport, false);
+        s.states.insert(hub_id, st);
+    }
+    notify_wake();
     Ok(view(config_dir))
 }
 
@@ -233,14 +369,104 @@ pub fn join(
 /// reached; a token left there is replaced by the next join.
 pub fn leave(config_dir: &Path) -> Result<JoinView, String> {
     let _one = one_at_a_time();
+    let prev = load(config_dir);
     match std::fs::remove_file(path(config_dir)) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.to_string()),
     }
+    if let Some(ref joined) = prev {
+        if !joined.hub_id.is_empty() {
+            let _ = remove_peer(config_dir, &joined.hub_id);
+        }
+    }
     *sends() = Sends::default();
-    store_token(None)?;
+    if let Some(joined) = prev {
+        store_token_for(&joined.hub_id, None)?;
+    } else {
+        store_token(None)?;
+    }
+    notify_wake();
     Ok(view(config_dir))
+}
+
+/// Explicitly unpair a specific remote hub by `hub_id`. Notifies the remote
+/// hub best-effort, removes it from `fleet-peers.json` (and `hub-join.json`
+/// when matching), and deletes its secret from the OS keychain.
+pub fn unpair_peer(config_dir: &Path, hub_id: &str) -> Result<Vec<FleetLinkView>, String> {
+    let _one = one_at_a_time();
+    let records = load_all_records(config_dir);
+    let target = records.iter().find(|r| r.hub_id == hub_id).cloned();
+    if let Some(rec) = &target {
+        if let Some(token) = load_token_for(&rec.hub_id) {
+            let base = candidate_base_url(&rec.last_address);
+            let _ = agent()
+                .post(&format!("{base}/v1/fleet/unpair"))
+                .header("Authorization", &format!("Bearer {token}"))
+                .any_status()
+                .send_json(json!({}));
+        }
+    }
+    let _ = remove_peer(config_dir, hub_id);
+    if load(config_dir).is_some_and(|j| j.hub_id == hub_id) {
+        let _ = std::fs::remove_file(path(config_dir));
+    }
+    store_token_for(hub_id, None)?;
+    {
+        let mut s = sends();
+        s.states.remove(hub_id);
+        if s.states.is_empty() {
+            s.last_sent_at = None;
+            s.last_error = None;
+        }
+    }
+    notify_wake();
+    Ok(fleet_links(config_dir))
+}
+
+/// Current quiet status of every paired outbound Fleet link.
+pub fn fleet_links(config_dir: &Path) -> Vec<FleetLinkView> {
+    let records = load_all_records(config_dir);
+    let sends = sends();
+    records
+        .into_iter()
+        .map(|rec| {
+            let st = sends.states.get(&rec.hub_id);
+            let (status, transport, address, last_seen_at, last_error) = match st {
+                Some(s) => (
+                    match s.status {
+                        LinkStatus::Connected => "connected",
+                        LinkStatus::Reconnecting => "reconnecting",
+                        LinkStatus::Offline => "offline",
+                    }
+                    .to_string(),
+                    s.active_transport.label().to_string(),
+                    s.active_address.clone(),
+                    s.last_ok_ms,
+                    s.last_error.clone(),
+                ),
+                None => (
+                    "reconnecting".to_string(),
+                    nyx_core::fleet_reconnect::classify_endpoint(&rec.last_address)
+                        .unwrap_or(TransportPath::LanDirect)
+                        .label()
+                        .to_string(),
+                    rec.last_address,
+                    None,
+                    None,
+                ),
+            };
+            FleetLinkView {
+                hub_id: rec.hub_id,
+                hub_name: rec.hub_name,
+                address,
+                transport,
+                status,
+                last_seen_at,
+                last_error,
+            }
+        })
+        .collect()
 }
 
 /// Send `card` to the joined hub, if any, and keep how it went for the page.
@@ -260,10 +486,14 @@ pub fn send(config_dir: &Path, card: &MachineCard, now: u64) {
     }
 }
 
-fn send_to(joined: &Joined, card: &MachineCard) -> Result<(), String> {
-    let token = load_token().ok_or("Join again: this computer's pairing is gone.")?;
+fn send_to_url(
+    base_url: &str,
+    hub_name: &str,
+    token: &str,
+    card: &MachineCard,
+) -> Result<(), String> {
     let resp = agent()
-        .post(&format!("http://{}/v1/fleet", joined.address))
+        .post(&format!("{base_url}/v1/fleet"))
         .header("Authorization", &format!("Bearer {token}"))
         .any_status()
         .send_json(json!({
@@ -272,29 +502,283 @@ fn send_to(joined: &Joined, card: &MachineCard) -> Result<(), String> {
             "freeRamMb": card.free_ram_mb,
             "appVersion": card.app_version,
         }))
-        .map_err(|_| format!("Couldn't reach {}.", joined.hub_name))?;
+        .map_err(|_| format!("Couldn't reach {hub_name}."))?;
     let status = resp.status();
     if status == 200 {
         return Ok(());
     }
     let body = reply_json(resp);
     Err(match status {
-        401 => format!(
-            "{} doesn't know this computer any more. Join again.",
-            joined.hub_name
-        ),
-        403 => format!("{} isn't sharing right now.", joined.hub_name),
+        401 => format!("{hub_name} doesn't know this computer any more. Join again."),
+        403 => format!("{hub_name} isn't sharing right now."),
         _ => refusal(status, &body),
     })
 }
 
-/// Sends this computer's card every [`SEND_EVERY`] while it's joined.
-pub fn start(config_dir: PathBuf, share: std::sync::Arc<crate::hub_share::HubShare>) {
-    std::thread::spawn(move || loop {
-        if load(&config_dir).is_some() {
-            send_now(&config_dir, &share);
+fn send_to(joined: &Joined, card: &MachineCard) -> Result<(), String> {
+    let token = load_token_for(&joined.hub_id)
+        .ok_or("Join again: this computer's pairing is gone.")?;
+    let base = candidate_base_url(&joined.address);
+    send_to_url(&base, &joined.hub_name, &token, card)
+}
+
+fn heartbeat_endpoint(
+    base_url: &str,
+    token: &str,
+    record: &PeerIdentityRecord,
+) -> Result<(), String> {
+    let resp = agent()
+        .post(&format!("{base_url}/v1/fleet/heartbeat"))
+        .header("Authorization", &format!("Bearer {token}"))
+        .any_status()
+        .send_json(json!({}))
+        .map_err(|_| format!("Couldn't reach {}.", record.hub_name))?;
+    let status = resp.status();
+    if status == 401 {
+        return Err(format!(
+            "{} doesn't know this computer any more. Join again.",
+            record.hub_name
+        ));
+    }
+    if status == 403 {
+        return Err(format!("{} isn't sharing right now.", record.hub_name));
+    }
+    if status == 404 {
+        // Older hub without /v1/fleet/heartbeat: fall back to /v1/status identity check.
+        let status_resp = agent()
+            .get(&format!("{base_url}/v1/status"))
+            .header("Authorization", &format!("Bearer {token}"))
+            .any_status()
+            .call()
+            .map_err(|_| format!("Couldn't reach {}.", record.hub_name))?;
+        if status_resp.status() != 200 {
+            return Err(format!("Couldn't reach {}.", record.hub_name));
         }
-        std::thread::sleep(SEND_EVERY);
+        let body = reply_json(status_resp);
+        let hub = body.get("hub").unwrap_or(&Value::Null);
+        let got_id = hub.get("id").and_then(Value::as_str).unwrap_or("");
+        let got_pk = hub.get("publicKey").and_then(Value::as_str);
+        return verify_hub_identity(
+            &record.hub_id,
+            record.public_key.as_deref(),
+            got_id,
+            got_pk,
+        )
+        .map_err(str::to_string);
+    }
+    if status != 200 {
+        let body = reply_json(resp);
+        return Err(refusal(status, &body));
+    }
+    let body = reply_json(resp);
+    let hub = body.get("hub").unwrap_or(&Value::Null);
+    let got_id = hub.get("id").and_then(Value::as_str).unwrap_or("");
+    let got_pk = hub.get("publicKey").and_then(Value::as_str);
+    verify_hub_identity(
+        &record.hub_id,
+        record.public_key.as_deref(),
+        got_id,
+        got_pk,
+    )
+    .map_err(str::to_string)
+}
+
+fn jitter_byte() -> u8 {
+    let mut b = [0u8; 1];
+    nyx_core::fill_random(&mut b);
+    b[0]
+}
+
+fn live_tailscale_peers() -> Vec<TailscalePeer> {
+    let mut cmd = nyx_core::proc_util::command("tailscale");
+    cmd.args(["status", "--json"]);
+    nyx_core::proc_util::hide_windows_console(&mut cmd);
+    let Some(stdout) = nyx_core::proc_util::output_within(&mut cmd, Duration::from_secs(2), 512 * 1024) else {
+        return Vec::new();
+    };
+    parse_tailscale_status_json(&stdout)
+}
+
+/// Run one reconnect/heartbeat pass across all saved paired peers using the
+/// provided discovery snapshots (pure inputs for simulation tests; live mDNS +
+/// Tailscale in [`start_with_stop`]).
+pub fn reconnect_pass_with(
+    config_dir: &Path,
+    card: &MachineCard,
+    now: u64,
+    mdns_hits: &[NearbyShare],
+    tailscale_peers: &[TailscalePeer],
+) {
+    let _one = one_at_a_time();
+    let records = load_all_records(config_dir);
+    if records.is_empty() {
+        return;
+    }
+    // Sync state map with persisted records.
+    {
+        let mut s = sends();
+        s.states.retain(|id, _| records.iter().any(|r| &r.hub_id == id));
+        for r in &records {
+            s.states
+                .entry(r.hub_id.clone())
+                .or_insert_with(|| PeerReconnectState::new(r, now));
+        }
+    }
+    for mut rec in records {
+        let (due, need_card) = {
+            let s = sends();
+            let Some(st) = s.states.get(&rec.hub_id) else {
+                continue;
+            };
+            let due = st.is_due(now);
+            let card_due = st
+                .last_card_sent_ms
+                .is_none_or(|at| now.saturating_sub(at) >= SEND_EVERY.as_millis() as u64);
+            (due, card_due)
+        };
+        if !due {
+            continue;
+        }
+        let Some(token) = load_token_for(&rec.hub_id) else {
+            let mut s = sends();
+            if let Some(st) = s.states.get_mut(&rec.hub_id) {
+                st.on_failure(
+                    now,
+                    jitter_byte(),
+                    "Join again: this computer's pairing is gone.".into(),
+                );
+            }
+            continue;
+        };
+        let candidates = resolve_candidates(&rec, mdns_hits, tailscale_peers);
+        let mut succeeded: Option<(String, TransportPath)> = None;
+        let mut last_err = format!("Couldn't reach {}.", rec.hub_name);
+        for cand in candidates {
+            if cand.transport.is_public_tunnel() && nyx_core::offline::enabled() {
+                last_err = "Offline only is on.".into();
+                continue;
+            }
+            let base = candidate_base_url(&cand.address);
+            match heartbeat_endpoint(&base, &token, &rec) {
+                Ok(()) => {
+                    if need_card {
+                        let _ = send_to_url(&base, &rec.hub_name, &token, card);
+                    }
+                    succeeded = Some((cand.address, cand.transport));
+                    break;
+                }
+                Err(why) => {
+                    last_err = why;
+                }
+            }
+        }
+        let mut s = sends();
+        match succeeded {
+            Some((addr, transport)) => {
+                if rec.last_address != addr {
+                    rec.last_address = addr.clone();
+                    if matches!(transport, TransportPath::LanMdns | TransportPath::LanDirect)
+                        && !rec.lan_addresses.contains(&addr)
+                    {
+                        rec.lan_addresses.push(addr.clone());
+                    }
+                    let _ = upsert_peer(config_dir, rec.clone());
+                    if let Some(mut j) = load(config_dir) {
+                        if j.hub_id == rec.hub_id {
+                            j.address = addr.clone();
+                            let _ = save_joined_compat(config_dir, &j);
+                        }
+                    }
+                }
+                if let Some(st) = s.states.get_mut(&rec.hub_id) {
+                    st.on_success(now, addr, transport, need_card);
+                }
+                if need_card {
+                    s.last_sent_at = Some(now);
+                }
+                s.last_error = None;
+            }
+            None => {
+                if let Some(st) = s.states.get_mut(&rec.hub_id) {
+                    st.on_failure(now, jitter_byte(), last_err.clone());
+                }
+                s.last_error = Some(last_err);
+            }
+        }
+    }
+}
+
+/// Starts the persistent Fleet reconnect, heartbeat, wake, and network-change
+/// worker. Uses a `Condvar` (no busy loops).
+pub fn start(config_dir: PathBuf, share: Arc<crate::hub_share::HubShare>) {
+    start_with_stop(config_dir, share, Arc::new(AtomicBool::new(false)));
+}
+
+/// Like [`start`], stopping cleanly when `stop` flips to `true`.
+pub fn start_with_stop(
+    config_dir: PathBuf,
+    share: Arc<crate::hub_share::HubShare>,
+    stop: Arc<AtomicBool>,
+) {
+    std::thread::spawn(move || {
+        let mut last_net = network_fingerprint(&live_ifaces());
+        let mut last_wall_ms = nyx_core::now_ms();
+        let mut planned_sleep_ms = 0u64;
+        while !stop.load(Ordering::Relaxed) {
+            let now = nyx_core::now_ms();
+            let cur_net = network_fingerprint(&live_ifaces());
+            let net_changed = cur_net != last_net;
+            let woke = detect_wake(last_wall_ms, now, planned_sleep_ms);
+            if net_changed || woke {
+                last_net = cur_net;
+                share.refresh_mdns_on_network_change();
+                let mut s = sends();
+                for st in s.states.values_mut() {
+                    st.on_wake_or_network_change(now);
+                }
+            }
+            last_wall_ms = now;
+
+            let records = load_all_records(&config_dir);
+            if !records.is_empty() {
+                let needs_discovery = {
+                    let s = sends();
+                    records.iter().any(|r| {
+                        s.states
+                            .get(&r.hub_id)
+                            .is_none_or(|st| st.status != LinkStatus::Connected && st.is_due(now))
+                    })
+                };
+                let (mdns_hits, ts_peers) = if needs_discovery {
+                    (
+                        nyx_core::browse_nearby(Duration::from_millis(800)).unwrap_or_default(),
+                        live_tailscale_peers(),
+                    )
+                } else {
+                    (Vec::new(), Vec::new())
+                };
+                let (id, name, _) = share.fleet();
+                let card = crate::fleet::local_card(&id, &name, now);
+                reconnect_pass_with(&config_dir, &card, now, &mdns_hits, &ts_peers);
+            }
+
+            let wait_ms = {
+                let s = sends();
+                let states: Vec<PeerReconnectState> = s.states.values().cloned().collect();
+                next_wait_ms(&states, nyx_core::now_ms(), 5_000)
+                    .max(nyx_core::fleet_reconnect::MIN_BACKOFF_MS)
+            };
+            planned_sleep_ms = wait_ms;
+            let (lock, cvar) = wake_signal();
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if !*guard && !stop.load(Ordering::Relaxed) {
+                let (g, _) = cvar
+                    .wait_timeout(guard, Duration::from_millis(wait_ms))
+                    .unwrap_or_else(|e| e.into_inner());
+                guard = g;
+            }
+            *guard = false;
+        }
     });
 }
 
@@ -307,6 +791,73 @@ pub fn send_now(config_dir: &Path, share: &crate::hub_share::HubShare) {
 
 /// The token in tests, which never touch the real keychain.
 static TEST_TOKEN: Mutex<Option<String>> = Mutex::new(None);
+static TEST_TOKENS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+
+fn test_tokens() -> &'static Mutex<HashMap<String, String>> {
+    TEST_TOKENS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn load_local_public_key() -> Option<String> {
+    if cfg!(test) {
+        return None;
+    }
+    let backend = nyx_agent::fleet_keys::os_backend();
+    nyx_agent::fleet_keys::ensure_identity(&backend)
+        .ok()
+        .map(|id| id.public_key_hex)
+}
+
+fn load_token_for(hub_id: &str) -> Option<String> {
+    if cfg!(test) {
+        if let Some(tok) = test_tokens()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(hub_id)
+            .cloned()
+        {
+            return Some(tok);
+        }
+        return TEST_TOKEN.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    }
+    let backend = nyx_agent::fleet_keys::os_backend();
+    if !hub_id.trim().is_empty() {
+        if let Ok(Some(tok)) = nyx_agent::fleet_keys::load_peer_token(&backend, hub_id) {
+            return Some(tok);
+        }
+    }
+    match nyx_agent::keyring_blob::get(&backend, KEYRING_ACCOUNT) {
+        Ok(Some(token)) if !token.trim().is_empty() => Some(token),
+        _ => None,
+    }
+}
+
+fn store_token_for(hub_id: &str, token: Option<&str>) -> Result<(), String> {
+    if cfg!(test) {
+        let mut map = test_tokens().lock().unwrap_or_else(|e| e.into_inner());
+        match token {
+            Some(t) => {
+                if !hub_id.trim().is_empty() {
+                    map.insert(hub_id.to_string(), t.to_string());
+                }
+                *TEST_TOKEN.lock().unwrap_or_else(|e| e.into_inner()) = Some(t.to_string());
+            }
+            None => {
+                if !hub_id.trim().is_empty() {
+                    map.remove(hub_id);
+                }
+                *TEST_TOKEN.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
+        }
+        return Ok(());
+    }
+    let backend = nyx_agent::fleet_keys::os_backend();
+    if !hub_id.trim().is_empty() {
+        nyx_agent::fleet_keys::store_peer_token(&backend, hub_id, token)?;
+    } else {
+        store_token(token)?;
+    }
+    Ok(())
+}
 
 fn join_keychain_message(err: keyring::Error) -> String {
     format!("The system keychain is not available: {err}")
@@ -314,16 +865,6 @@ fn join_keychain_message(err: keyring::Error) -> String {
 
 fn join_backend() -> nyx_agent::keyring_blob::OsBackend {
     nyx_agent::keyring_blob::OsBackend::new(crate::credential::SERVICE, join_keychain_message)
-}
-
-fn load_token() -> Option<String> {
-    if cfg!(test) {
-        return TEST_TOKEN.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    }
-    match nyx_agent::keyring_blob::get(&join_backend(), KEYRING_ACCOUNT) {
-        Ok(Some(token)) if !token.trim().is_empty() => Some(token),
-        _ => None,
-    }
 }
 
 fn store_token(token: Option<&str>) -> Result<(), String> {
@@ -565,6 +1106,65 @@ mod tests {
             err.contains("Check the address shown on the other computer"),
             "{err}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reconnecting_after_ip_change_re_finds_hub_by_identity_and_unpair_forgets() {
+        let dir = temp("reconnect-identity");
+        let (state1, addr1, code1) = hub();
+        state1.lock().unwrap().identity_public_key = Some("pk-desk-1".into());
+        let hub_id = state1.lock().unwrap().device_id.clone();
+
+        join(&dir, &addr1, &code1, ("d-laptop", "Laptop"), 10).unwrap();
+        let peers_raw = std::fs::read_to_string(dir.join(nyx_core::fleet_reconnect::PEERS_FILE)).unwrap();
+        let token = test_tokens().lock().unwrap().get(&hub_id).cloned().unwrap();
+        assert!(!peers_raw.contains(&token), "token must never hit fleet-peers.json");
+
+        // Simulate hub restart on a new address/port with the SAME identity and paired peer.
+        let mut st2 = HubState::empty();
+        st2.device_id = hub_id.clone();
+        st2.device_name = "Desk".into();
+        st2.sharing = true;
+        st2.identity_public_key = Some("pk-desk-1".into());
+        st2.peers.push(nyx_core::state::Peer::new(
+            "d-laptop",
+            "Laptop",
+            &token,
+            10,
+        ));
+        let state2 = Arc::new(Mutex::new(st2));
+        let port2 = nyx_hub::serve_background(state2.clone(), 0).expect("bind2");
+
+        // Make the old hub reject/stop sharing so the client must fail over via mDNS identity!
+        state1.lock().unwrap().sharing = false;
+        let fp = key_fingerprint("pk-desk-1");
+        let mdns = [nyx_core::nearby_with_identity(
+            "Desk",
+            "127.0.0.1",
+            port2,
+            Some(&hub_id),
+            Some(&fp),
+        )];
+        {
+            let mut s = sends();
+            if let Some(st) = s.states.get_mut(&hub_id) {
+                st.on_wake_or_network_change(100);
+            }
+        }
+        reconnect_pass_with(&dir, &card(), 100, &mdns, &[]);
+        let links = fleet_links(&dir);
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].status, "connected");
+        assert_eq!(links[0].address, format!("127.0.0.1:{port2}"));
+        assert_eq!(state2.lock().unwrap().fleet.len(), 1);
+
+        // Unpairing forgets the peer everywhere (both local store + keychain + remote hub).
+        let after = unpair_peer(&dir, &hub_id).unwrap();
+        assert!(after.is_empty());
+        assert!(load_peers(&dir).is_empty());
+        assert!(test_tokens().lock().unwrap().get(&hub_id).is_none());
+        assert!(state2.lock().unwrap().peers.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

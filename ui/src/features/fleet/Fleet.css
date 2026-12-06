@@ -150,6 +150,13 @@
   background: var(--amber);
 }
 
+.fleet-links-panel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-12);
+  margin-top: var(--space-12);
+}
+
 .fleet-metrics {
   display: flex;
   flex-direction: column;

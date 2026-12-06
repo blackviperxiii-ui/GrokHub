@@ -1,0 +1,148 @@
+import { useCallback, useEffect, useState } from "react";
+import {
+  getFleetLinks,
+  getFleetService,
+  setFleetService,
+  unpairFleetPeer,
+  type FleetLink,
+  type FleetServiceView,
+} from "../../api";
+import { startPoll } from "../poll/startPoll";
+import { Toggle } from "../../Toggle";
+import { StatusLine, useNote } from "../../ui";
+import "./Fleet.css";
+
+const LINK_POLL_MS = 10_000;
+
+export const LINK_STATUS_LABELS: Record<FleetLink["status"], string> = {
+  connected: "Connected",
+  reconnecting: "Reconnecting",
+  offline: "Offline",
+};
+
+export const BACKGROUND_SERVICE_LABEL = "Keep fleet links running when app is quit";
+export const BACKGROUND_SERVICE_HELP =
+  "Closing the window keeps links alive in the tray by default. Turn this on to also keep paired links connected after quit or reboot.";
+
+function dotClass(status: FleetLink["status"]): string {
+  if (status === "connected") return "fleet-pill fleet-pill--live";
+  if (status === "reconnecting") return "fleet-pill fleet-pill--warn";
+  return "fleet-pill";
+}
+
+function agoText(at: number | null, now: number): string {
+  if (at === null) return "waiting for first heartbeat";
+  const mins = Math.floor(Math.max(0, now - at) / 60_000);
+  if (mins < 1) return "just now";
+  if (mins < 60) return `${mins} min ago`;
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) return `${hours} h ago`;
+  const days = Math.floor(hours / 24);
+  return `${days} ${days === 1 ? "day" : "days"} ago`;
+}
+
+/** Quiet auto-reconnect status list for paired outbound Fleet links plus the
+ * optional background login service toggle. */
+export function FleetLinksCard({ onUnpaired }: { onUnpaired?: () => void }) {
+  const [links, setLinks] = useState<FleetLink[] | null>(null);
+  const [service, setService] = useState<FleetServiceView | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [now, setNow] = useState(() => Date.now());
+  const { note, fail, clear } = useNote();
+
+  const refresh = useCallback(() => {
+    getFleetLinks().then(
+      (next) => {
+        setLinks(next);
+        setNow(Date.now());
+      },
+      () => {
+        setLinks((prev) => prev ?? []);
+      },
+    );
+  }, []);
+
+  useEffect(() => {
+    refresh();
+    getFleetService().then(setService, () => setService(null));
+    const stop = startPoll(refresh, { intervalMs: LINK_POLL_MS });
+    return () => stop();
+  }, [refresh]);
+
+  async function handleUnpair(hubId: string) {
+    setBusy(true);
+    try {
+      const next = await unpairFleetPeer(hubId);
+      setLinks(next);
+      clear();
+      onUnpaired?.();
+    } catch (err) {
+      fail(err);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function toggleService(on: boolean) {
+    setBusy(true);
+    try {
+      const next = await setFleetService(on);
+      setService(next);
+      clear();
+    } catch (err) {
+      fail(err);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  if ((links === null || links.length === 0) && service === null) {
+    return null;
+  }
+
+  return (
+    <div className="fleet-links-panel" aria-label="Persistent fleet links">
+      {links && links.length > 0 && (
+        <ul className="rows" aria-label="Fleet links">
+          {links.map((link) => (
+            <li key={link.hubId} className="card device">
+              <div className="fleet-card-head">
+                <div className="card-title">{link.hubName}</div>
+                <span className={dotClass(link.status)} aria-label={`${link.hubName} status`}>
+                  <span className="fleet-dot" aria-hidden="true" />
+                  {LINK_STATUS_LABELS[link.status]}
+                </span>
+              </div>
+              <div className="card-status">
+                {link.transport} · {link.address} · {agoText(link.lastSeenAt, now)}
+              </div>
+              <div className="card-buttons">
+                <button
+                  type="button"
+                  className="quiet"
+                  disabled={busy}
+                  onClick={() => void handleUnpair(link.hubId)}
+                >
+                  Unpair
+                </button>
+              </div>
+            </li>
+          ))}
+        </ul>
+      )}
+      {service && (
+        <div className="card device" aria-label="Fleet background service">
+          <Toggle
+            checked={service.serviceInstalled}
+            disabled={busy}
+            onChange={(on) => void toggleService(on)}
+          >
+            {BACKGROUND_SERVICE_LABEL}
+          </Toggle>
+          <p className="note">{BACKGROUND_SERVICE_HELP}</p>
+          <StatusLine note={note} />
+        </div>
+      )}
+    </div>
+  );
+}
