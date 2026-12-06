@@ -363,29 +363,31 @@ export function Lightbox({
         (video ? (
           <video src={src} controls autoPlay loop onClick={(e) => e.stopPropagation()} />
         ) : (
-          <img
-            src={src}
-            alt={imageAlt}
-            data-scale={scale}
-            data-dragging={dragging ? "true" : undefined}
-            draggable={false}
-            onClick={(e) => e.stopPropagation()}
-            onDoubleClick={(e) => {
-              e.stopPropagation();
-              if (scale > LIGHTBOX_MIN_SCALE) resetZoom();
-              else zoomTo(2);
-            }}
-            onPointerDown={onPointerDown}
-            onPointerMove={onPointerMove}
-            onPointerUp={onPointerEnd}
-            onPointerCancel={onPointerEnd}
-            style={{
-              transform: `translate3d(${offset.x}px, ${offset.y}px, 0) scale(${scale})`,
-              cursor: scale > LIGHTBOX_MIN_SCALE ? (dragging ? "grabbing" : "grab") : "zoom-in",
-              touchAction: "none",
-              transition: noMotion || dragging ? "none" : undefined,
-            }}
-          />
+          <div className="lightbox-stage">
+            <img
+              src={src}
+              alt={imageAlt}
+              data-scale={scale}
+              data-dragging={dragging ? "true" : undefined}
+              draggable={false}
+              onClick={(e) => e.stopPropagation()}
+              onDoubleClick={(e) => {
+                e.stopPropagation();
+                if (scale > LIGHTBOX_MIN_SCALE) resetZoom();
+                else zoomTo(2);
+              }}
+              onPointerDown={onPointerDown}
+              onPointerMove={onPointerMove}
+              onPointerUp={onPointerEnd}
+              onPointerCancel={onPointerEnd}
+              style={{
+                transform: `translate3d(${offset.x}px, ${offset.y}px, 0) scale(${scale})`,
+                cursor: scale > LIGHTBOX_MIN_SCALE ? (dragging ? "grabbing" : "grab") : "zoom-in",
+                touchAction: "none",
+                transition: noMotion || dragging ? "none" : undefined,
+              }}
+            />
+          </div>
         ))}
       <div className="lightbox-buttons" onClick={(e) => e.stopPropagation()}>
         {src ? (
