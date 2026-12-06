@@ -3,6 +3,7 @@ import "./features/settings/Settings.css";
 import {
   approveCompanion,
   forgetAllDevices,
+  forgetDevice,
   getCompanions,
   getDevices,
   getHubJoin,
@@ -26,6 +27,7 @@ import {
   type HubJoin,
   type NearbyShare,
   type PairedBrowser,
+  type RememberedDevice,
   type Share,
 } from "./api";
 import { copyText } from "./features/clipboard/copyText";
@@ -44,6 +46,7 @@ export const OFF_NOTE = "Web access is off, so no browser can use this computer.
 export const NONE_PAIRED = "No browser is paired right now.";
 export const SIGNED_OUT =
   "Signed out every browser. To use this computer again, a browser pairs with the new code in Settings → Web access.";
+export const DEVICE_FORGOTTEN = "Forgot that phone. It must pair again to connect.";
 
 export const SHARE_NOTE =
   "Share lets another computer running this app pair with this one on your network. Once paired, connections persist and reconnect automatically.";
@@ -639,6 +642,21 @@ export function Devices({
     }
   }
 
+  async function forgetOne(phone: RememberedDevice) {
+    const gen = ++devicesGenRef.current;
+    setBusy(true);
+    try {
+      const next = await forgetDevice(phone.id);
+      if (gen !== devicesGenRef.current) return;
+      setDevices(next);
+      ok(DEVICE_FORGOTTEN);
+    } catch (err) {
+      fail(err);
+    } finally {
+      setBusy(false);
+    }
+  }
+
   return (
     <PageShell className="devices" aria-label="Devices">
       <PageHead title="Devices" />
@@ -814,8 +832,37 @@ export function Devices({
       <section className="devices-section" aria-label="Paired browsers section">
         <h2>Paired browsers</h2>
         <p className="note">{DEVICES_NOTE}</p>
-        {devices && !devices.on && <p className="empty">{OFF_NOTE}</p>}
-        {devices?.on && devices.browsers.length === 0 && <p className="empty">{NONE_PAIRED}</p>}
+        {devices && !devices.on && (devices.remembered?.length ?? 0) === 0 && (
+          <p className="empty">{OFF_NOTE}</p>
+        )}
+        {devices?.on && devices.browsers.length === 0 && (devices.remembered?.length ?? 0) === 0 && (
+          <p className="empty">{NONE_PAIRED}</p>
+        )}
+        {(devices?.remembered?.length ?? 0) > 0 && (
+          <ul className="rows" aria-label="Remembered phones">
+            {devices!.remembered!.map((phone) => (
+              <li key={phone.id} className="card device">
+                <div className="device-remembered-row">
+                  <div>
+                    <div className="card-title">{phone.name}</div>
+                    <div className="card-status">
+                      Remembered · Paired {ago(phone.pairedAt, now)} · Last used{" "}
+                      {ago(phone.lastUsed, now)}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="quiet"
+                    disabled={busy}
+                    onClick={() => void forgetOne(phone)}
+                  >
+                    Forget
+                  </button>
+                </div>
+              </li>
+            ))}
+          </ul>
+        )}
         {devices?.on && devices.browsers.length > 0 && (
           <ul className="rows" aria-label="Paired browsers">
             {devices.browsers.map((browser, i) => (
@@ -830,7 +877,7 @@ export function Devices({
           <button
             type="button"
             className="danger"
-            disabled={busy || !devices?.on}
+            disabled={busy || (!devices?.on && (devices?.remembered?.length ?? 0) === 0)}
             onClick={() => void signOutAll()}
           >
             {busy ? "Signing out…" : "Sign out all browsers"}

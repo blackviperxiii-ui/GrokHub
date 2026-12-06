@@ -4173,6 +4173,21 @@ button.danger:not(:disabled)::before {
   width: 100%;
 }
 
+.pair label.pair-remember {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  width: auto;
+  cursor: pointer;
+}
+
+.device-remembered-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
 .settings dl {
   display: grid;
   grid-template-columns: max-content 1fr;
