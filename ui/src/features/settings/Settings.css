@@ -14,6 +14,101 @@
   flex-wrap: wrap;
 }
 
+.settings-page.page-shell .settings-search {
+  position: relative;
+  margin-left: auto;
+  flex: 1 1 220px;
+  max-width: 340px;
+}
+
+.settings-page.page-shell .settings-search-input {
+  width: 100%;
+  min-height: 36px;
+  padding: var(--space-4) var(--space-12);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--text);
+}
+
+.settings-page.page-shell .settings-search-input:focus-visible {
+  outline: 2px solid var(--red);
+  outline-offset: 2px;
+}
+
+.settings-page.page-shell .settings-search-results {
+  position: absolute;
+  top: calc(100% + var(--space-4));
+  right: 0;
+  left: 0;
+  z-index: 20;
+  margin: 0;
+  padding: var(--space-4);
+  list-style: none;
+  max-height: 320px;
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+}
+
+.settings-page.page-shell .settings-search-item {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-8) var(--space-12);
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+}
+
+.settings-page.page-shell .settings-search-item[aria-selected="true"],
+.settings-page.page-shell .settings-search-item:hover {
+  background: var(--tab-open-bg);
+  box-shadow: inset 2px 0 0 var(--amber);
+}
+
+.settings-page.page-shell .settings-search-item-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-8);
+}
+
+.settings-page.page-shell .settings-search-item-label {
+  color: var(--text);
+  font-weight: 500;
+}
+
+.settings-page.page-shell .settings-search-item-section {
+  flex: none;
+  font-size: var(--font-caption);
+  color: var(--amber);
+}
+
+.settings-page.page-shell .settings-search-item-help,
+.settings-page.page-shell .settings-search-empty {
+  font-size: var(--font-caption);
+  color: var(--muted);
+}
+
+.settings-page.page-shell .settings-search-empty {
+  padding: var(--space-8) var(--space-12);
+}
+
+.settings-page.page-shell .setting-search-hit {
+  background: var(--tab-open-bg);
+  box-shadow: 0 0 0 2px var(--amber), inset 2px 0 0 var(--amber);
+  border-radius: var(--radius-sm);
+  transition: box-shadow var(--t-fast) var(--ease-out), background-color var(--t-fast) var(--ease-out);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .settings-page.page-shell .setting-search-hit {
+    transition: none;
+  }
+}
+
 .settings-page.page-shell .settings-back {
   display: inline-flex;
   align-items: center;

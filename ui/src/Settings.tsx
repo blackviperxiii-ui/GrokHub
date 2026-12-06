@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { ArrowLeft } from "lucide-react";
 import "./features/settings/Settings.css";
+import { searchSettings, type SettingsSearchEntry } from "./features/settings/settingsSearchIndex";
 import {
   clearApiKey,
   getHaltKeys,
@@ -97,7 +98,7 @@ export function Settings({
   onProfile,
 }: {
   caps: Capabilities;
-  goTo?: { section: Section; n: number; model?: string };
+  goTo?: { section: Section; n: number; model?: string; targetText?: string };
   /** Leaves Settings for the screen that was open before it. */
   onClose?: () => void;
   /** The name of that screen, for the Back button ("Back to Chat"). */
@@ -111,6 +112,8 @@ export function Settings({
   /** As the OS has it; null until read. */
   const [autostart, setAutostartShown] = useState<boolean | null>(null);
   const [key, setKey] = useState("");
+  const [searchQuery, setSearchQuery] = useState("");
+  const [searchPick, setSearchPick] = useState(0);
   const { note, ok, fail, clear } = useNote();
   const available = sections(caps);
   const pickSection = (wanted?: Section): Section => (wanted && available.includes(wanted) ? wanted : "general");
@@ -118,6 +121,7 @@ export function Settings({
   const tabs = useRef<HTMLElement>(null);
   const page = useRef<HTMLDivElement>(null);
   const pane = useRef<HTMLDivElement>(null);
+  const searchInput = useRef<HTMLInputElement>(null);
   // On a phone the categories are one row that scrolls; the next one peeks in.
   usePeek(tabs, "x", settings !== null && categories(caps).length);
 
@@ -127,10 +131,16 @@ export function Settings({
   // A Pulse card's model, shown once: picking a section here drops it, so
   // coming back to Local AI later doesn't jump to it again.
   const [modelFocus, setModelFocus] = useState(goTo?.model);
+  const [jumpTarget, setJumpTarget] = useState<{ text: string; n: number } | undefined>(() =>
+    goTo?.targetText ? { text: goTo.targetText, n: goTo.n } : undefined,
+  );
   if (goTo && goTo.n !== goToN) {
     setGoToN(goTo.n);
     setSection(pickSection(goTo.section));
     setModelFocus(goTo.model);
+    setJumpTarget(goTo.targetText ? { text: goTo.targetText, n: goTo.n } : undefined);
+    setSearchQuery("");
+    setSearchPick(0);
     clear();
   }
 
@@ -177,6 +187,62 @@ export function Settings({
     if (pane.current) pane.current.scrollTop = 0;
     if (page.current) page.current.scrollTop = 0;
   }, [section, goTo]);
+
+  // Jump to and highlight the setting row picked from Settings search or Command palette.
+  const settingsLoaded = settings !== null;
+  useEffect(() => {
+    if (!settingsLoaded || !jumpTarget || caps.remote) return;
+    const container = pane.current?.querySelector<HTMLElement>("section.settings");
+    if (!container) return;
+
+    const clearHighlights = () => {
+      for (const prev of container.querySelectorAll<HTMLElement>(".setting-search-hit")) {
+        prev.classList.remove("setting-search-hit");
+        prev.removeAttribute("data-search-hit");
+      }
+    };
+
+    let clearTimer: number | undefined;
+    let observer: MutationObserver | undefined;
+    let stopTimer: number | undefined;
+
+    const tryHighlight = (): boolean => {
+      const target = findSettingRow(container, jumpTarget.text);
+      if (!target) return false;
+      clearHighlights();
+      target.highlight.classList.add("setting-search-hit");
+      target.highlight.setAttribute("data-search-hit", "true");
+      const reduced = typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      target.highlight.scrollIntoView?.({ block: "center", behavior: reduced ? "auto" : "smooth" });
+      target.focusTarget.focus?.({ preventScroll: true });
+      clearTimer = window.setTimeout(() => {
+        target.highlight.classList.remove("setting-search-hit");
+        target.highlight.removeAttribute("data-search-hit");
+      }, 3600);
+      return true;
+    };
+
+    if (!tryHighlight()) {
+      observer = new MutationObserver(() => {
+        if (tryHighlight()) {
+          observer?.disconnect();
+          observer = undefined;
+        }
+      });
+      observer.observe(container, { childList: true, subtree: true });
+      stopTimer = window.setTimeout(() => {
+        observer?.disconnect();
+        observer = undefined;
+      }, 5000);
+    }
+
+    return () => {
+      observer?.disconnect();
+      if (clearTimer !== undefined) window.clearTimeout(clearTimer);
+      if (stopTimer !== undefined) window.clearTimeout(stopTimer);
+      clearHighlights();
+    };
+  }, [jumpTarget, section, settingsLoaded, caps.remote]);
 
   const category = categoryOf(section);
   const catSections = categorySections(caps, category);
@@ -287,7 +353,43 @@ export function Settings({
   function open(next: Section) {
     setSection(next);
     setModelFocus(undefined);
+    setJumpTarget(undefined);
     clear();
+  }
+
+  const trimmedSearch = searchQuery.trim();
+  const searchResults = trimmedSearch ? searchSettings(caps, trimmedSearch) : [];
+  const searchIndex = searchResults.length > 0 ? Math.min(searchPick, searchResults.length - 1) : -1;
+
+  function jumpToSearchHit(entry: SettingsSearchEntry) {
+    setSection(pickSection(entry.section));
+    setModelFocus(undefined);
+    setJumpTarget((now) => ({ text: entry.targetText, n: (now?.n ?? 0) + 1 }));
+    setSearchQuery("");
+    setSearchPick(0);
+    clear();
+  }
+
+  function onSearchKeyDown(event: ReactKeyboardEvent<HTMLInputElement>) {
+    if (event.key === "Escape") {
+      if (!trimmedSearch) return;
+      event.preventDefault();
+      event.stopPropagation();
+      setSearchQuery("");
+      setSearchPick(0);
+      return;
+    }
+    if (searchResults.length === 0) return;
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      setSearchPick((searchIndex + 1) % searchResults.length);
+    } else if (event.key === "ArrowUp") {
+      event.preventDefault();
+      setSearchPick((searchIndex - 1 + searchResults.length) % searchResults.length);
+    } else if (event.key === "Enter") {
+      event.preventDefault();
+      jumpToSearchHit(searchResults[Math.max(0, searchIndex)]);
+    }
   }
 
   return (
@@ -300,6 +402,56 @@ export function Settings({
           </button>
         )}
         <span className="settings-title">Settings</span>
+        <div className="settings-search">
+          <input
+            ref={searchInput}
+            type="search"
+            className="settings-search-input"
+            aria-label="Search settings"
+            placeholder="Search settings…"
+            value={searchQuery}
+            role="combobox"
+            aria-expanded={trimmedSearch.length > 0}
+            aria-controls="settings-search-results"
+            aria-activedescendant={searchIndex >= 0 ? `settings-search-hit-${searchIndex}` : undefined}
+            onChange={(e) => {
+              setSearchQuery(e.target.value);
+              setSearchPick(0);
+            }}
+            onKeyDown={onSearchKeyDown}
+          />
+          {trimmedSearch.length > 0 && (
+            <ul
+              id="settings-search-results"
+              className="settings-search-results"
+              role="listbox"
+              aria-label="Matching settings"
+            >
+              {searchResults.length === 0 ? (
+                <li className="settings-search-empty">No settings match “{trimmedSearch}”.</li>
+              ) : (
+                searchResults.map((entry, i) => (
+                  <li
+                    key={entry.id}
+                    id={`settings-search-hit-${i}`}
+                    role="option"
+                    aria-selected={i === searchIndex}
+                    className="settings-search-item"
+                    onMouseEnter={() => setSearchPick(i)}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => jumpToSearchHit(entry)}
+                  >
+                    <div className="settings-search-item-head">
+                      <span className="settings-search-item-label">{entry.label}</span>
+                      <span className="settings-search-item-section">{entry.sectionLabel}</span>
+                    </div>
+                    {entry.help && <span className="settings-search-item-help">{entry.help}</span>}
+                  </li>
+                ))
+              )}
+            </ul>
+          )}
+        </div>
       </header>
       <nav
         ref={tabs}
@@ -604,4 +756,50 @@ function RemoteSettings({
       </div>
     </PageShell>
   );
+}
+
+const SETTING_ROW_SELECTORS = [
+  "label.toggle-row",
+  "label",
+  ".chip-group",
+  "form",
+  ".settings-group",
+  ".card",
+  "li",
+  "dt",
+  "h2",
+  "h3",
+  "p",
+] as const;
+
+const FOCUSABLE_SELECTOR =
+  'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])';
+
+function findSettingRow(
+  container: HTMLElement,
+  text: string,
+): { highlight: HTMLElement; focusTarget: HTMLElement } | null {
+  const needle = text.replace(/\s+/g, " ").trim().toLowerCase();
+  if (!needle) return null;
+
+  for (const selector of SETTING_ROW_SELECTORS) {
+    const candidates = container.querySelectorAll<HTMLElement>(selector);
+    for (const el of candidates) {
+      const normalized = (el.textContent ?? "").replace(/\s+/g, " ").trim().toLowerCase();
+      const aria = (el.getAttribute("aria-label") ?? "").replace(/\s+/g, " ").trim().toLowerCase();
+      if (!normalized.includes(needle) && !aria.includes(needle)) continue;
+
+      const highlight =
+        selector === "label" ? (el.closest<HTMLElement>("form") ?? el) : el;
+      const focusTarget =
+        el.querySelector<HTMLElement>(FOCUSABLE_SELECTOR) ??
+        highlight.querySelector<HTMLElement>(FOCUSABLE_SELECTOR) ??
+        highlight;
+      if (focusTarget === highlight && !focusTarget.hasAttribute("tabindex") && !focusTarget.matches(FOCUSABLE_SELECTOR)) {
+        focusTarget.tabIndex = -1;
+      }
+      return { highlight, focusTarget };
+    }
+  }
+  return null;
 }

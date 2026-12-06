@@ -319,6 +319,21 @@ describe("paletteRows", () => {
       { label: "Ask Nyx Agent: agents", action: { kind: "ask", text: "agents" } },
     ]);
   });
+
+  it("uses the shared Settings search index for tray, quiet hours, and offline", () => {
+    expect(paletteRows(DESKTOP, "tray")[0]).toEqual({
+      label: "Settings: Behavior",
+      action: { kind: "settings", section: "behavior", targetText: "keeps Nyx Agent in the tray" },
+    });
+    expect(paletteRows(DESKTOP, "quiet hours")[0]).toEqual({
+      label: "Settings: Behavior",
+      action: { kind: "settings", section: "behavior", targetText: "Quiet hours start" },
+    });
+    expect(paletteRows(DESKTOP, "offline")[0]).toEqual({
+      label: "Settings: Privacy & data",
+      action: { kind: "settings", section: "privacy", targetText: "Offline only" },
+    });
+  });
 });
 
 describe("hasPage", () => {
