@@ -210,28 +210,12 @@ const RAW_ENTRIES: readonly RawEntry[] = [
     targetText: "Self-improvement",
   },
   {
-    id: "behavior-memory-retention",
+    id: "behavior-keep-tidy",
     section: "behavior",
-    label: "Memory retention",
-    help: "Unsure memory notes nothing links to are retired after this long, once a day.",
-    keywords: ["memory retention", "retention", "prune", "memory"],
-    targetText: "Memory retention",
-  },
-  {
-    id: "behavior-chat-archive",
-    section: "behavior",
-    label: "Auto-archive idle chats",
-    help: "Chats with no messages, opens or edits for this long leave History and search.",
-    keywords: ["archive", "auto-archive", "idle chats", "history"],
-    targetText: "Auto-archive",
-  },
-  {
-    id: "behavior-workboard-tidy",
-    section: "behavior",
-    label: "Workboard auto-archive",
-    help: "Cards are archived on their own after 30 days with no activity or a day for unread finished cards.",
-    keywords: ["workboard", "tidy", "archive"],
-    targetText: "Workboard",
+    label: "Keep things tidy: Automatic",
+    help: "Retires unused memory notes (90 days), archives idle chats (14 days), and tidies Workboard cards (30 days; auto-delete off) by default.",
+    keywords: ["tidy", "keep things tidy", "memory retention", "retention", "archive", "auto-archive", "workboard", "housekeeping"],
+    targetText: "Keep things tidy: Automatic",
   },
   {
     id: "behavior-screenshot-explain",
@@ -616,6 +600,14 @@ const RAW_ENTRIES: readonly RawEntry[] = [
     help: "Check app version, switch between beta and stable channels, and install signed updates from GitHub.",
     keywords: ["version", "updates", "changelog", "beta", "stable", "channel"],
     targetText: "Version",
+  },
+  {
+    id: "about-action-backups",
+    section: "about",
+    label: "Action backups",
+    help: "Recent automatic action backups with one-click Undo.",
+    keywords: ["backups", "action backups", "undo", "snapshot"],
+    targetText: "Action backups",
   },
 ];
 

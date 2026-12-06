@@ -18,6 +18,8 @@ const api = vi.hoisted(() => ({
   openDataFolder: vi.fn(),
   openFilesFolder: vi.fn(),
   changeFilesFolder: vi.fn(),
+  getLibrary: vi.fn(() => Promise.resolve({ steamFound: false, games: [] })),
+  getBattlenet: vi.fn(() => Promise.resolve({ found: false, games: [] })),
   decisionInbox: vi.fn(() => Promise.resolve([])),
 }));
 
@@ -119,6 +121,12 @@ describe("Settings search & jump", () => {
 
     const byOffline = searchSettings(DESKTOP, "offline");
     expect(byOffline[0]?.id).toBe("privacy-offline-only");
+
+    const byTidy = searchSettings(DESKTOP, "tidy");
+    expect(byTidy[0]?.id).toBe("behavior-keep-tidy");
+
+    const byBackups = searchSettings(DESKTOP, "backups");
+    expect(byBackups[0]?.id).toBe("about-action-backups");
   });
 
   it('jumps to the Close to tray toggle row for "tray" and highlights it', async () => {
