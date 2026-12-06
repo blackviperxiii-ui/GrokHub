@@ -10966,6 +10966,54 @@ fieldset.channel label {
   margin: 8px 0 0;
 }
 
+.channel-easiest {
+  border-color: var(--red-dim);
+}
+
+.channel-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.channel-easiest-badge {
+  font-size: var(--font-caption);
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--red-dim);
+  color: var(--text);
+}
+
+.channel-steps {
+  margin: 4px 0 0;
+  padding-left: 18px;
+  display: grid;
+  gap: 4px;
+  font-size: var(--font-caption);
+  line-height: var(--lh-caption);
+  color: var(--muted);
+}
+
+.channels-developer {
+  margin-top: 8px;
+}
+
+.channels-developer summary {
+  cursor: pointer;
+  font-size: var(--font-caption);
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.channels-developer-body {
+  display: grid;
+  gap: 8px;
+  margin-top: 8px;
+}
+
 /* Grounding citation check banner shown on assistant replies with unverified paths. */
 .unverified-banner {
   margin-bottom: var(--space-8);

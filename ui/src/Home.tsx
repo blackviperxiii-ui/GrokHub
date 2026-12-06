@@ -51,6 +51,8 @@ export interface HomeRoutes {
   /** Puts the text in the chat box; nothing is sent. */
   onAsk: (text: string) => void;
   onSettings: (section: Section) => void;
+  /** Opens Phone and chat apps inside Connectors. */
+  onOpenChannels?: () => void;
   /** Opens a module's details sheet (PC Rig → Details). */
   onDetails?: (module: string) => void;
 }
@@ -785,6 +787,18 @@ export function Home({
               );
             })}
           </ul>
+          {!remote && (
+            <div className="home-tile home-phone-tile" aria-label="Message me from my phone">
+              <h3>Phone &amp; chat apps</h3>
+              <Go
+                label="Message me from my phone"
+                onClick={() => (go.onOpenChannels ? go.onOpenChannels() : go.onOpen("connectors"))}
+              >
+                <span className="home-strong">Message me from my phone</span>
+                <span className="home-muted">Easiest: Telegram · Scan QR to pair</span>
+              </Go>
+            </div>
+          )}
           <div className="home-glance" role="group" aria-label="At a glance">
             <button type="button" onClick={() => go.onOpen("memory")}>
               Memory · {page.glance.memories ?? "—"}

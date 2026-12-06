@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import {
   addChannelWebhook,
   allowEmailSender,
@@ -41,7 +41,7 @@ function statusOf(ch: ChannelState): string {
 }
 
 /** Connectors → Phone and chat apps. Hidden in the web app. */
-export function Channels() {
+export function Channels({ focusTrigger = 0 }: { focusTrigger?: number } = {}) {
   const [shown, setShown] = useState<Shape | null>(null);
   const [tokens, setTokens] = useState<Partial<Record<ChannelKind, string>>>({});
   const [code, setCode] = useState("");
@@ -52,11 +52,19 @@ export function Channels() {
   const [qr, setQr] = useState<StartQr | null>(null);
   const [signalQr, setSignalQr] = useState<LinkQr | null>(null);
   const [busy, setBusy] = useState(false);
+  const [developerOpen, setDeveloperOpen] = useState(false);
+  const sectionRef = useRef<HTMLElement>(null);
   const { note, ok, fail } = useNote();
 
   useEffect(() => {
     getChannels().then(setShown, () => setShown(null));
   }, []);
+
+  useEffect(() => {
+    if (!focusTrigger || !shown) return;
+    sectionRef.current?.scrollIntoView?.({ block: "start" });
+    sectionRef.current?.focus({ preventScroll: true });
+  }, [focusTrigger, shown]);
 
   if (!shown) return null;
   // Names come from the shell's channel table, so a new kind needs no code here.
@@ -138,133 +146,173 @@ export function Channels() {
     if (await act(() => approveChannelCode(code.trim()))) setCode("");
   }
 
-  return (
-    <section className="channels" aria-label="Phone and chat apps">
-      <h2>Phone and chat apps</h2>
-      <p className="note">{CHANNELS_NOTE}</p>
-      <ul className="rows">
-        {shown.channels.map((ch) => (
-          <li key={ch.kind} className="card" aria-label={ch.name}>
-            <div className="card-title">{ch.name}</div>
-            <div className="card-status">
-              {statusOf(ch)}
+  const telegram = shown.channels.find((ch) => ch.kind === "telegram") ?? null;
+  const otherChannels = shown.channels.filter((ch) => ch.kind !== "telegram");
+
+  function renderChannel(ch: ChannelState, guided = false) {
+    return (
+      <li
+        key={ch.kind}
+        className={guided ? "card channel-easiest" : "card"}
+        aria-label={ch.name}
+      >
+        <div className="channel-card-head">
+          <div className="card-title">{ch.name}</div>
+          {guided && <span className="channel-easiest-badge">Easiest: Telegram</span>}
+        </div>
+        <div className="card-status">{statusOf(ch)}</div>
+        {guided &&
+          (ch.connected ? (
+            <p className="note">
+              Click <strong>Pair a phone with a QR code</strong> and scan it with your phone to start messaging.
+            </p>
+          ) : (
+            <ol className="channel-steps">
+              <li>
+                Open <code>@BotFather</code> in Telegram, send <code>/newbot</code>, and copy the bot token.
+              </li>
+              <li>Paste the token below and click Connect.</li>
+              <li>Click Pair a phone with a QR code and scan it to link your phone.</li>
+            </ol>
+          ))}
+        {ch.problem && <div className="card-health">{ch.problem}</div>}
+        {!ch.live ? null : ch.connected ? (
+          <>
+            <div className="card-buttons">
+              {ch.kind === "telegram" && (
+                <button type="button" disabled={busy} onClick={() => void showQr()}>
+                  {qr ? "Show a new QR code" : "Pair a phone with a QR code"}
+                </button>
+              )}
+              <button
+                type="button"
+                className="quiet danger"
+                disabled={busy}
+                onClick={() => {
+                  setQr(null);
+                  void act(() => disconnectChannel(ch.kind));
+                }}
+              >
+                Disconnect
+              </button>
             </div>
-            {ch.problem && <div className="card-health">{ch.problem}</div>}
-            {!ch.live ? null : ch.connected ? (
-              <>
-                <div className="card-buttons">
-                  {ch.kind === "telegram" && (
-                    <button type="button" disabled={busy} onClick={() => void showQr()}>
-                      {qr ? "Show a new QR code" : "Pair a phone with a QR code"}
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    className="quiet danger"
-                    disabled={busy}
-                    onClick={() => {
-                      setQr(null);
-                      void act(() => disconnectChannel(ch.kind));
-                    }}
-                  >
-                    Disconnect
-                  </button>
-                </div>
-                {ch.kind === "email" && (
-                  <form className="card-buttons" onSubmit={(e) => void allowSender(e)}>
-                    <label>
-                      Allow a sender
-                      <input
-                        type="text"
-                        inputMode="email"
-                        autoComplete="off"
-                        spellCheck={false}
-                        value={sender}
-                        placeholder="name@example.com"
-                        onChange={(e) => setSender(e.target.value)}
-                      />
-                    </label>
-                    <button type="submit" disabled={busy || !sender.trim()}>
-                      Allow
-                    </button>
-                  </form>
-                )}
-                {ch.kind === "telegram" && qr && (
-                  <figure className="channel-qr" aria-label="Telegram pairing QR code">
-                    <img
-                      src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(qr.svg)}`}
-                      alt="QR code that opens the bot in Telegram and pairs your phone"
-                      width={240}
-                      height={240}
-                    />
-                    <figcaption className="note">
-                      {QR_NOTE} On the phone itself, open <code>{qr.link}</code>
-                    </figcaption>
-                    <button type="button" className="quiet" onClick={() => setQr(null)}>
-                      Hide QR code
-                    </button>
-                  </figure>
-                )}
-              </>
-            ) : (
-              <form className="card-buttons" onSubmit={(e) => void connect(e, ch.kind)}>
+            {ch.kind === "email" && (
+              <form className="card-buttons" onSubmit={(e) => void allowSender(e)}>
                 <label>
-                  {ch.setupLabel}
+                  Allow a sender
                   <input
-                    type={ch.kind === "signal" ? "tel" : ch.kind === "email" ? "text" : "password"}
+                    type="text"
+                    inputMode="email"
                     autoComplete="off"
                     spellCheck={false}
-                    value={tokens[ch.kind] ?? ""}
-                    placeholder={ch.setupHint}
-                    onChange={(e) => setTokens((t) => ({ ...t, [ch.kind]: e.target.value }))}
+                    value={sender}
+                    placeholder="name@example.com"
+                    onChange={(e) => setSender(e.target.value)}
                   />
                 </label>
-                {ch.kind === "email" && (
-                  <label>
-                    App password
-                    <input
-                      type="password"
-                      autoComplete="off"
-                      spellCheck={false}
-                      value={appPassword}
-                      onChange={(e) => setAppPassword(e.target.value)}
-                    />
-                  </label>
-                )}
-                <button
-                  type="submit"
-                  disabled={
-                    busy || !(tokens[ch.kind] ?? "").trim() || (ch.kind === "email" && !appPassword.trim())
-                  }
-                >
-                  Connect
+                <button type="submit" disabled={busy || !sender.trim()}>
+                  Allow
                 </button>
-                {ch.kind === "email" && <p className="note">{EMAIL_NOTE}</p>}
-                {ch.kind === "signal" && (
-                  <button
-                    type="button"
-                    disabled={busy || !(tokens.signal ?? "").trim()}
-                    onClick={() => void linkSignal()}
-                  >
-                    Link with a QR code
-                  </button>
-                )}
-                {ch.kind === "signal" && signalQr && (
-                  <figure className="channel-qr" aria-label="Signal link QR code">
-                    <img
-                      src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(signalQr.svg)}`}
-                      alt={`QR code that links this computer to Signal for ${signalQr.account}`}
-                      width={240}
-                      height={240}
-                    />
-                    <figcaption className="note">{SIGNAL_QR_NOTE}</figcaption>
-                  </figure>
-                )}
               </form>
             )}
-          </li>
-        ))}
-      </ul>
+            {ch.kind === "telegram" && qr && (
+              <figure className="channel-qr" aria-label="Telegram pairing QR code">
+                <img
+                  src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(qr.svg)}`}
+                  alt="QR code that opens the bot in Telegram and pairs your phone"
+                  width={240}
+                  height={240}
+                />
+                <figcaption className="note">
+                  {QR_NOTE} On the phone itself, open <code>{qr.link}</code>
+                </figcaption>
+                <button type="button" className="quiet" onClick={() => setQr(null)}>
+                  Hide QR code
+                </button>
+              </figure>
+            )}
+          </>
+        ) : (
+          <form className="card-buttons" onSubmit={(e) => void connect(e, ch.kind)}>
+            <label>
+              {ch.setupLabel}
+              <input
+                type={ch.kind === "signal" ? "tel" : ch.kind === "email" ? "text" : "password"}
+                autoComplete="off"
+                spellCheck={false}
+                value={tokens[ch.kind] ?? ""}
+                placeholder={ch.setupHint}
+                onChange={(e) => setTokens((t) => ({ ...t, [ch.kind]: e.target.value }))}
+              />
+            </label>
+            {ch.kind === "email" && (
+              <label>
+                App password
+                <input
+                  type="password"
+                  autoComplete="off"
+                  spellCheck={false}
+                  value={appPassword}
+                  onChange={(e) => setAppPassword(e.target.value)}
+                />
+              </label>
+            )}
+            <button
+              type="submit"
+              disabled={busy || !(tokens[ch.kind] ?? "").trim() || (ch.kind === "email" && !appPassword.trim())}
+            >
+              Connect
+            </button>
+            {ch.kind === "email" && <p className="note">{EMAIL_NOTE}</p>}
+            {ch.kind === "signal" && (
+              <button
+                type="button"
+                disabled={busy || !(tokens.signal ?? "").trim()}
+                onClick={() => void linkSignal()}
+              >
+                Link with a QR code
+              </button>
+            )}
+            {ch.kind === "signal" && signalQr && (
+              <figure className="channel-qr" aria-label="Signal link QR code">
+                <img
+                  src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(signalQr.svg)}`}
+                  alt={`QR code that links this computer to Signal for ${signalQr.account}`}
+                  width={240}
+                  height={240}
+                />
+                <figcaption className="note">{SIGNAL_QR_NOTE}</figcaption>
+              </figure>
+            )}
+          </form>
+        )}
+      </li>
+    );
+  }
+
+  return (
+    <section
+      id="channels"
+      ref={sectionRef}
+      tabIndex={-1}
+      className="channels"
+      aria-label="Phone and chat apps"
+    >
+      <h2>Phone and chat apps</h2>
+      <p className="note">{CHANNELS_NOTE}</p>
+      {telegram && (
+        <ul className="rows" aria-label="Easiest: Telegram">
+          {renderChannel(telegram, true)}
+        </ul>
+      )}
+      {otherChannels.length > 0 && (
+        <>
+          <h3>Other chat apps</h3>
+          <ul className="rows" aria-label="Other chat apps">
+            {otherChannels.map((ch) => renderChannel(ch))}
+          </ul>
+        </>
+      )}
       {shown.pending.length > 0 && (
         <ul className="rows" aria-label="Waiting to pair">
           {shown.pending.map((p) => (
@@ -314,48 +362,62 @@ export function Channels() {
           ))}
         </ul>
       )}
-      <h3>Webhooks</h3>
-      <p className="note">{WEBHOOKS_NOTE}</p>
-      {shown.webhooks.length > 0 && (
-        <ul className="rows" aria-label="Webhooks">
-          {shown.webhooks.map((h) => (
-            <li key={h.name} className="card-buttons">
-              <span>
-                {h.name} <code>POST {h.path}</code>
-              </span>
-              <button
-                type="button"
-                className="quiet danger"
-                disabled={busy}
-                aria-label={`Remove webhook ${h.name}`}
-                onClick={() => void act(() => removeChannelWebhook(h.name))}
-              >
-                Remove
+      <details className="channels-developer" open={developerOpen}>
+        <summary
+          onClick={(e) => {
+            e.preventDefault();
+            setDeveloperOpen((open) => !open);
+          }}
+        >
+          Developer
+        </summary>
+        {developerOpen && (
+          <div className="channels-developer-body">
+            <h3>Webhooks</h3>
+            <p className="note">{WEBHOOKS_NOTE}</p>
+            {shown.webhooks.length > 0 && (
+              <ul className="rows" aria-label="Webhooks">
+                {shown.webhooks.map((h) => (
+                  <li key={h.name} className="card-buttons">
+                    <span>
+                      {h.name} <code>POST {h.path}</code>
+                    </span>
+                    <button
+                      type="button"
+                      className="quiet danger"
+                      disabled={busy}
+                      aria-label={`Remove webhook ${h.name}`}
+                      onClick={() => void act(() => removeChannelWebhook(h.name))}
+                    >
+                      Remove
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+            {secret && (
+              <p className="note warn" role="group" aria-label="New webhook secret">
+                Secret: <code>{secret}</code>
+              </p>
+            )}
+            <form className="card-buttons" onSubmit={(e) => void addHook(e)}>
+              <label>
+                Webhook name
+                <input
+                  value={hookName}
+                  onChange={(e) => setHookName(e.target.value)}
+                  placeholder="deploys"
+                  spellCheck={false}
+                  autoComplete="off"
+                />
+              </label>
+              <button type="submit" disabled={busy || !hookName.trim()}>
+                Add webhook
               </button>
-            </li>
-          ))}
-        </ul>
-      )}
-      {secret && (
-        <p className="note warn" role="group" aria-label="New webhook secret">
-          Secret: <code>{secret}</code>
-        </p>
-      )}
-      <form className="card-buttons" onSubmit={(e) => void addHook(e)}>
-        <label>
-          Webhook name
-          <input
-            value={hookName}
-            onChange={(e) => setHookName(e.target.value)}
-            placeholder="deploys"
-            spellCheck={false}
-            autoComplete="off"
-          />
-        </label>
-        <button type="submit" disabled={busy || !hookName.trim()}>
-          Add webhook
-        </button>
-      </form>
+            </form>
+          </div>
+        )}
+      </details>
       {shown.recent.length > 0 && (
         <>
           <h3>Recent answers</h3>

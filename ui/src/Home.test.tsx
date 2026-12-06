@@ -681,6 +681,24 @@ describe("Home", () => {
     expect(go.onOpen).toHaveBeenLastCalledWith("memory");
     await userEvent.click(screen.getByRole("button", { name: /^Connectors/ }));
     expect(go.onOpen).toHaveBeenLastCalledWith("connectors");
+    await userEvent.click(screen.getByRole("button", { name: "Message me from my phone" }));
+    expect(go.onOpen).toHaveBeenLastCalledWith("connectors");
+  });
+
+  it("routes the Message me from my phone tile through onOpenChannels on desktop and hides it remotely", async () => {
+    api.getHome.mockResolvedValue(PAGE);
+    const onOpenChannels = vi.fn();
+    const go = { ...routes(), onOpenChannels };
+    const { unmount } = render(<Home {...go} remote={false} />);
+    const phoneBtn = await screen.findByRole("button", { name: "Message me from my phone" });
+    expect(phoneBtn).toHaveTextContent("Easiest: Telegram · Scan QR to pair");
+    await userEvent.click(phoneBtn);
+    expect(onOpenChannels).toHaveBeenCalledTimes(1);
+    unmount();
+
+    render(<Home {...go} remote />);
+    await screen.findByRole("list", { name: "Tiles" });
+    expect(screen.queryByRole("button", { name: "Message me from my phone" })).toBeNull();
   });
 
   it("the objective surface follows the Objectives module, not the large slot", async () => {
