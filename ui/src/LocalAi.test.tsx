@@ -1084,4 +1084,17 @@ describe("LocalAi", () => {
       expect(document.querySelector(".local-status")).toHaveTextContent("rescanned fresh hardware"),
     );
   });
+
+  it("does not render a duplicate Local AI heading inside Settings", async () => {
+    let resolveLoad: (v: LocalAiView) => void = () => {};
+    api.getLocalAi.mockImplementationOnce(() => new Promise<LocalAiView>((r) => (resolveLoad = r)));
+
+    render(<LocalAi />);
+    expect(screen.getByRole("region", { name: "Local AI" })).toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "Local AI" })).toBeNull();
+
+    resolveLoad(PROFILES["16 GB GPU"]);
+    await screen.findByRole("combobox", { name: "Local model" });
+    expect(screen.queryByRole("heading", { name: "Local AI" })).toBeNull();
+  });
 });

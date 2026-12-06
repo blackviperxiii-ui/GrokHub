@@ -251,7 +251,6 @@ export function LocalAi({ focus }: { focus?: LibraryFocus } = {}) {
   if (!view || !draft) {
     return (
       <section className="local-ai" aria-label="Local AI">
-        <h2>Local AI</h2>
         <p className={noteClass} role="status">
           {note?.text ?? "Reading this PC's hardware…"}
         </p>
@@ -518,7 +517,6 @@ export function LocalAi({ focus }: { focus?: LibraryFocus } = {}) {
 
   return (
     <section className="local-ai" aria-label="Local AI">
-      <h2>Local AI</h2>
       <div className="local-status-row">
         <p className="local-status">{status}</p>
         <button
