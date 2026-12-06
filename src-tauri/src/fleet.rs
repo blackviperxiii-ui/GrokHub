@@ -21,6 +21,16 @@ pub struct Machine {
 /// This computer's card at `now`. CPU use is since the last call, so the
 /// first one has none.
 pub fn local_card(id: &str, name: &str, now: u64) -> MachineCard {
+    local_card_with_compute(id, name, None, now)
+}
+
+/// [`local_card`] with optional [`nyx_core::fleet::ComputeStatus`] attached.
+pub fn local_card_with_compute(
+    id: &str,
+    name: &str,
+    compute: Option<nyx_core::fleet::ComputeStatus>,
+    now: u64,
+) -> MachineCard {
     MachineCard {
         id: id.to_string(),
         name: name.to_string(),
@@ -29,6 +39,7 @@ pub fn local_card(id: &str, name: &str, now: u64) -> MachineCard {
         free_ram_mb: nyx_agent::device::free_ram_now(),
         app_version: crate::shell_update::version(),
         at_ms: now,
+        compute,
     }
 }
 
@@ -251,6 +262,7 @@ mod tests {
             free_ram_mb: Some(4_000),
             app_version: "3.6.0".into(),
             at_ms,
+            compute: None,
         }
     }
 

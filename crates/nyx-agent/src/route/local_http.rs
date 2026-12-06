@@ -1196,6 +1196,104 @@ pub fn from_global_sidecar(busy: super::local_sidecar::Busy) -> Option<Arc<dyn L
     Some(Arc::new(rt))
 }
 
+/// Response returned by [`proxy_chat_completions`] from local `llama-server`.
+pub enum ProxyCompletion {
+    Json {
+        status: u16,
+        body: Value,
+    },
+    Stream {
+        status: u16,
+        reader: Box<dyn std::io::Read + Send>,
+    },
+}
+
+/// Proxy `GET /v1/models` to the loopback `llama-server` with `stop` abort wiring.
+pub fn proxy_models(
+    base_url: &str,
+    token: &str,
+    stop: &nyx_core::http::StopSwitch,
+) -> Result<(u16, Value), String> {
+    if !loopback_base(base_url) {
+        return Err("local model URL must be loopback (127.0.0.1 / localhost)".into());
+    }
+    let base = base_url.trim_end_matches('/');
+    let url = format!("{base}/v1/models");
+    let auth = format!("Bearer {token}");
+    let resp = nyx_core::http::with_stop(stop, || {
+        HttpLocalRuntime::agent()
+            .get(&url)
+            .header("Authorization", &auth)
+            .any_status()
+            .call()
+    })
+    .map_err(request_failed_http)?;
+    let status = resp.status();
+    let text = nyx_core::http::with_stop(stop, || resp.into_string())
+        .map_err(request_failed_io)?;
+    let body = serde_json::from_str::<Value>(&text)
+        .unwrap_or_else(|_| json!({ "ok": status < 400, "error": status_message(status, &text) }));
+    Ok((status, body))
+}
+
+/// Proxy `POST /v1/chat/completions` to the loopback `llama-server` on non-zero `slot`
+/// (`slot >= 1`; slot 0 stays reserved for host interactive chat), aborting immediately when `stop` trips.
+pub fn proxy_chat_completions(
+    base_url: &str,
+    token: &str,
+    mut body: Value,
+    slot: u32,
+    stop: &nyx_core::http::StopSwitch,
+) -> Result<ProxyCompletion, String> {
+    if !loopback_base(base_url) {
+        return Err("local model URL must be loopback (127.0.0.1 / localhost)".into());
+    }
+    if slot == 0 {
+        return Err("slot 0 is reserved for host interactive chat".into());
+    }
+    if !body.is_object() {
+        return Err("Request body must be a JSON object.".into());
+    }
+    string_content(&mut body);
+    body["id_slot"] = json!(slot);
+    let stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
+    let base = base_url.trim_end_matches('/');
+    let url = format!("{base}/v1/chat/completions");
+    let auth = format!("Bearer {token}");
+
+    enum Inner {
+        Json(u16, String),
+        Stream(u16, Box<dyn std::io::Read + Send>),
+    }
+
+    let inner = nyx_core::http::with_stop(stop, || -> Result<Inner, nyx_core::http::Error> {
+        let resp = HttpLocalRuntime::agent()
+            .post(&url)
+            .header("Authorization", &auth)
+            .header("Content-Type", "application/json")
+            .any_status()
+            .send_json(body)?;
+        let status = resp.status();
+        if stream && status == 200 {
+            Ok(Inner::Stream(status, Box::new(resp.into_reader())))
+        } else {
+            let text = resp.into_string().unwrap_or_default();
+            Ok(Inner::Json(status, text))
+        }
+    })
+    .map_err(request_failed_http)?;
+
+    match inner {
+        Inner::Stream(status, reader) => Ok(ProxyCompletion::Stream { status, reader }),
+        Inner::Json(status, text) => {
+            let body = serde_json::from_str::<Value>(&text).unwrap_or_else(|_| {
+                json!({ "ok": status < 400, "error": status_message(status, &text) })
+            });
+            Ok(ProxyCompletion::Json { status, body })
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

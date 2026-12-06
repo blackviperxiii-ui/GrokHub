@@ -37,6 +37,7 @@ pub mod identity;
 pub mod intent;
 pub mod knn;
 pub mod ladder;
+pub mod fleet_compute;
 pub mod learn;
 pub mod light_start;
 pub mod live;

@@ -1,5 +1,7 @@
 use crate::a2a_route::{self, A2aDoor};
 use crate::tls::{self, Cert, Front};
+use nyx_agent::route::fleet_compute::{os_door, ComputeDoor};
+use nyx_agent::route::local_http::ProxyCompletion;
 use nyx_core::inhabit::InhabitBundle;
 use nyx_core::{HubState, HUB_KIND};
 use serde::{Deserialize, Serialize};
@@ -16,6 +18,7 @@ pub(crate) const PAIR_MAX_BODY: usize = 4 * 1024;
 const FLEET_MAX_BODY: usize = 16 * 1024;
 const INHABIT_MAX_BODY: usize = 256 * 1024;
 const FRAME_MAX_BODY: usize = 2 * 1024 * 1024;
+const COMPUTE_MAX_BODY: usize = 256 * 1024;
 /// Requests handled at once. Past this a LAN flood gets a 503, not one more thread each.
 const MAX_IN_FLIGHT: usize = 64;
 
@@ -70,7 +73,8 @@ pub fn serve_with_dir(
     )
     .map_err(std::io::Error::other)?;
     let fp = front.fingerprint.clone();
-    accept_loop(state, &server, None, Some(&fp));
+    let compute = Some(os_door(config_dir));
+    accept_loop(state, &server, None, Some(&fp), compute);
     drop(front);
     Ok(())
 }
@@ -97,7 +101,25 @@ pub fn serve_background_tls(
     door: Option<Arc<A2aDoor>>,
     cert: Cert,
 ) -> Result<(u16, String), String> {
-    serve_bind(state, IpAddr::V4(Ipv4Addr::LOCALHOST), port, door, &cert)
+    serve_bind_with(state, IpAddr::V4(Ipv4Addr::LOCALHOST), port, door, &cert, None)
+}
+
+/// Loopback TLS bind for tests with an explicit [`ComputeDoor`]. Returns `(port, cert_fingerprint)`.
+#[cfg(test)]
+pub fn serve_background_compute(
+    state: Arc<Mutex<HubState>>,
+    port: u16,
+    cert: Cert,
+    compute: Arc<dyn ComputeDoor>,
+) -> Result<(u16, String), String> {
+    serve_bind_with(
+        state,
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        port,
+        None,
+        &cert,
+        Some(compute),
+    )
 }
 
 /// LAN TLS bind for the native cabin. Other computers pair against this.
@@ -123,7 +145,16 @@ pub fn serve_lan_with_dir(
     config_dir: &Path,
 ) -> Result<u16, String> {
     let cert = Cert::load_or_make(config_dir, &tls::default_hosts())?;
-    Ok(serve_bind(state, IpAddr::V4(Ipv4Addr::UNSPECIFIED), port, door, &cert)?.0)
+    let compute = Some(os_door(config_dir));
+    Ok(serve_bind_with(
+        state,
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        port,
+        door,
+        &cert,
+        compute,
+    )?
+    .0)
 }
 
 /// Handle to a running LAN hub server so callers (such as `--fleet-service`)
@@ -183,8 +214,9 @@ pub fn serve_lan_stoppable_with_dir(
     let fp = front.fingerprint.clone();
     let srv = Arc::clone(&server);
     let fp_for_loop = fp.clone();
+    let compute = Some(os_door(config_dir));
     std::thread::spawn(move || {
-        accept_loop(state, &srv, door, Some(&fp_for_loop));
+        accept_loop(state, &srv, door, Some(&fp_for_loop), compute);
     });
     Ok(ServerHandle {
         server,
@@ -194,12 +226,13 @@ pub fn serve_lan_stoppable_with_dir(
     })
 }
 
-fn serve_bind(
+fn serve_bind_with(
     state: Arc<Mutex<HubState>>,
     host: IpAddr,
     port: u16,
     door: Option<Arc<A2aDoor>>,
     cert: &Cert,
+    compute: Option<Arc<dyn ComputeDoor>>,
 ) -> Result<(u16, String), String> {
     let server = Server::http(("127.0.0.1", 0)).map_err(|e| e.to_string())?;
     let inner = server
@@ -212,7 +245,7 @@ fn serve_bind(
     let fp_for_loop = fp.clone();
     std::thread::spawn(move || {
         let _front = front;
-        accept_loop(state, &server, door, Some(&fp_for_loop));
+        accept_loop(state, &server, door, Some(&fp_for_loop), compute);
     });
     Ok((bound, fp))
 }
@@ -222,6 +255,7 @@ fn accept_loop(
     server: &Server,
     door: Option<Arc<A2aDoor>>,
     cert_fingerprint: Option<&str>,
+    compute: Option<Arc<dyn ComputeDoor>>,
 ) {
     let in_flight = Arc::new(AtomicUsize::new(0));
     let cert_fingerprint = cert_fingerprint.map(Arc::<str>::from);
@@ -237,9 +271,16 @@ fn accept_loop(
         let state = state.clone();
         let door = door.clone();
         let cert_fp = cert_fingerprint.clone();
+        let compute = compute.clone();
         std::thread::spawn(move || {
             let _slot = slot;
-            let _ = handle(&state, door.as_ref(), cert_fp.as_deref(), req);
+            let _ = handle(
+                &state,
+                door.as_ref(),
+                cert_fp.as_deref(),
+                compute.as_deref(),
+                req,
+            );
         });
     }
 }
@@ -275,6 +316,7 @@ fn handle(
     state: &Arc<Mutex<HubState>>,
     door: Option<&Arc<A2aDoor>>,
     cert_fingerprint: Option<&str>,
+    compute: Option<&dyn ComputeDoor>,
     mut req: Request,
 ) -> Result<(), ()> {
     let method = req.method().clone();
@@ -504,8 +546,51 @@ fn handle(
     }
     if method == Method::Get && path == "/v1/fleet" {
         let machines = st.fleet.clone();
+        let sharing_on = st.sharing;
         drop(st);
-        return send_json(req, 200, json!({ "ok": true, "machines": machines }));
+        let host_compute = compute.and_then(|c| c.compute_status(sharing_on));
+        let mut resp = json!({ "ok": true, "machines": machines });
+        if let Some(cs) = host_compute {
+            resp["compute"] = json!(cs);
+        }
+        return send_json(req, 200, resp);
+    }
+    if method == Method::Get && path == "/v1/compute/models" {
+        let sharing_on = st.sharing;
+        drop(st);
+        let Some(compute) = compute else {
+            return send_json(
+                req,
+                503,
+                json!({ "ok": false, "error": "host_busy", "reason": "compute proxy unavailable" }),
+            );
+        };
+        return match compute.list_models(sharing_on) {
+            Ok(body) => send_json(req, 200, body),
+            Err(rej) => send_json(req, rej.status, rej.to_json()),
+        };
+    }
+    if method == Method::Post && path == "/v1/compute/chat/completions" {
+        let sharing_on = st.sharing;
+        drop(st);
+        let body = match read_json_capped(&mut req, COMPUTE_MAX_BODY) {
+            Ok(body) => body,
+            Err(e) => return reject_body(req, e),
+        };
+        let Some(compute) = compute else {
+            return send_json(
+                req,
+                503,
+                json!({ "ok": false, "error": "host_busy", "reason": "compute proxy unavailable" }),
+            );
+        };
+        return match compute.proxy_chat(sharing_on, body) {
+            Ok(ProxyCompletion::Json { status, body }) => send_json(req, status, body),
+            Ok(ProxyCompletion::Stream { status, reader }) => {
+                send_stream(req, status, "text/event-stream; charset=utf-8", reader)
+            }
+            Err(rej) => send_json(req, rej.status, rej.to_json()),
+        };
     }
     if method == Method::Post && path == "/v1/fleet/heartbeat" {
         let hub_id = st.device_id.clone();
@@ -730,6 +815,20 @@ pub(crate) fn send(req: Request, status: u16, ctype: &str, body: &[u8]) -> Resul
         headers.push(h);
     }
     let resp = Response::new(StatusCode(status), headers, body, Some(body.len()), None);
+    req.respond(resp).map_err(|_| ())
+}
+
+fn send_stream(
+    req: Request,
+    status: u16,
+    ctype: &str,
+    reader: Box<dyn Read + Send>,
+) -> Result<(), ()> {
+    let mut headers = base_headers();
+    if let Ok(h) = Header::from_bytes(&b"content-type"[..], ctype.as_bytes()) {
+        headers.push(h);
+    }
+    let resp = Response::new(StatusCode(status), headers, reader, None, None);
     req.respond(resp).map_err(|_| ())
 }
 
@@ -1868,5 +1967,211 @@ mod tests {
             .header("Authorization", &format!("Bearer {token}"))
             .call()
             .is_err());
+    }
+
+    #[test]
+    fn compute_routes_broadcast_proxy_and_fail_503_on_battery_or_unload() {
+        use nyx_agent::route::fleet_compute::{HostGate, HostProvider, HostSnapshot, UpstreamServer};
+        use nyx_core::local_governor::Level;
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        #[derive(Default)]
+        struct SimHost {
+            tier: String,
+            on_battery: bool,
+            level: Level,
+            paused_for_game: bool,
+            total_slots: u32,
+            base_url: String,
+        }
+        struct SimProvider {
+            host: Arc<Mutex<SimHost>>,
+            epoch: Arc<AtomicU64>,
+        }
+        impl HostProvider for SimProvider {
+            fn snapshot(&self, sharing_on: bool) -> HostSnapshot {
+                let h = self.host.lock().unwrap();
+                HostSnapshot {
+                    sharing_on,
+                    local_ai_on: true,
+                    tier: h.tier.clone(),
+                    on_battery: h.on_battery,
+                    governor_level: h.level,
+                    paused_for_game: h.paused_for_game,
+                    total_slots: h.total_slots,
+                    models: vec!["gemma-4-26b".into()],
+                }
+            }
+            fn live_endpoint(&self) -> Option<UpstreamServer> {
+                let h = self.host.lock().unwrap();
+                Some(UpstreamServer {
+                    base_url: h.base_url.clone(),
+                    token: "tok-llama".into(),
+                    slots: h.total_slots,
+                    default_model: "gemma-4-26b".into(),
+                    guard: None,
+                })
+            }
+            fn acquire_upstream(&self, _: Option<&str>) -> Result<UpstreamServer, String> {
+                self.live_endpoint().ok_or_else(|| "missing".into())
+            }
+            fn preemption_epoch(&self) -> u64 {
+                self.epoch.load(Ordering::SeqCst)
+            }
+        }
+
+        let llama = TcpListener::bind("127.0.0.1:0").unwrap();
+        let llama_port = llama.local_addr().unwrap().port();
+        let (tx_slot, rx_slot) = std::sync::mpsc::channel::<String>();
+        let llama_srv = std::thread::spawn(move || {
+            // 1. GET /v1/models
+            let (mut s1, _) = llama.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = s1.read(&mut buf);
+            let models_body = r#"{"object":"list","data":[{"id":"gemma-4-26b","object":"model"}]}"#;
+            let _ = write!(
+                s1,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                models_body.len(),
+                models_body
+            );
+            let _ = s1.flush();
+
+            // 2. Fast POST /v1/chat/completions
+            let (mut s2, _) = llama.accept().unwrap();
+            let mut req_bytes = Vec::new();
+            while let Ok(n) = s2.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                req_bytes.extend_from_slice(&buf[..n]);
+                if req_bytes.windows(4).any(|w| w == b"\r\n\r\n") && req_bytes.ends_with(b"}") {
+                    break;
+                }
+            }
+            tx_slot
+                .send(String::from_utf8_lossy(&req_bytes).to_string())
+                .unwrap();
+            let ok_body = r#"{"id":"cmpl-1","choices":[{"message":{"role":"assistant","content":"hi"}}]}"#;
+            let _ = write!(
+                s2,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                ok_body.len(),
+                ok_body
+            );
+            let _ = s2.flush();
+
+            // 3. Hanging POST /v1/chat/completions aborted by Level::Unload
+            let (mut s3, _) = llama.accept().unwrap();
+            let _ = s3.read(&mut buf);
+            std::thread::sleep(std::time::Duration::from_secs(3));
+        });
+
+        let sim = Arc::new(Mutex::new(SimHost {
+            tier: "T3".into(),
+            on_battery: false,
+            level: Level::Normal,
+            paused_for_game: false,
+            total_slots: 2,
+            base_url: format!("http://127.0.0.1:{llama_port}"),
+        }));
+        let epoch = Arc::new(AtomicU64::new(0));
+        let door: Arc<dyn ComputeDoor> = Arc::new(HostGate::new(Arc::new(SimProvider {
+            host: sim.clone(),
+            epoch: epoch.clone(),
+        })));
+
+        let mut st = sharing();
+        let code = st.rotate_pair().code;
+        let state = Arc::new(Mutex::new(st));
+        let cert = Cert::ephemeral().unwrap();
+        let (port, fp) = serve_background_compute(state, 0, cert, door).unwrap();
+
+        let (pair_ag, _) =
+            nyx_core::http::agent_capturing_tls(nyx_core::http::Opts::default()).unwrap();
+        let pair_json: Value = pair_ag
+            .post(&format!("https://127.0.0.1:{port}/v1/pair"))
+            .send_json(json!({ "code": code, "deviceId": "d-peer", "deviceName": "Peer" }))
+            .unwrap()
+            .into_json()
+            .unwrap();
+        let token = pair_json["token"].as_str().unwrap().to_string();
+        let pinned = nyx_core::http::agent_pinned_tls(nyx_core::http::Opts::default(), &fp).unwrap();
+
+        // /v1/fleet advertises T3 compute status with slot 0 reserved (availableSlots = 1).
+        let fleet_json: Value = pinned
+            .get(&format!("https://127.0.0.1:{port}/v1/fleet"))
+            .header("Authorization", &format!("Bearer {token}"))
+            .call()
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert_eq!(fleet_json["compute"]["tier"], "T3");
+        assert_eq!(fleet_json["compute"]["availableSlots"], 1);
+        assert_eq!(fleet_json["compute"]["pausedForGame"], false);
+
+        // /v1/compute/models & /v1/compute/chat/completions succeed over pinned TLS on slot 1.
+        let models_resp: Value = pinned
+            .get(&format!("https://127.0.0.1:{port}/v1/compute/models"))
+            .header("Authorization", &format!("Bearer {token}"))
+            .call()
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert_eq!(models_resp["data"][0]["id"], "gemma-4-26b");
+
+        let chat_resp: Value = pinned
+            .post(&format!("https://127.0.0.1:{port}/v1/compute/chat/completions"))
+            .header("Authorization", &format!("Bearer {token}"))
+            .send_json(json!({ "messages": [{ "role": "user", "content": "hello" }] }))
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert_eq!(chat_resp["id"], "cmpl-1");
+        assert!(rx_slot.recv().unwrap().contains("\"id_slot\":1"));
+
+        // Battery disables advertising & admission (503 host_busy).
+        sim.lock().unwrap().on_battery = true;
+        let fleet_bat: Value = pinned
+            .get(&format!("https://127.0.0.1:{port}/v1/fleet"))
+            .header("Authorization", &format!("Bearer {token}"))
+            .call()
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert!(fleet_bat.get("compute").is_none());
+        let bat_resp = pinned
+            .post(&format!("https://127.0.0.1:{port}/v1/compute/chat/completions"))
+            .header("Authorization", &format!("Bearer {token}"))
+            .any_status()
+            .send_json(json!({ "messages": [{ "role": "user", "content": "bat" }] }))
+            .unwrap();
+        assert_eq!(bat_resp.status(), 503);
+
+        // Restore AC & launch slow request, then trigger Level::Unload -> aborts immediately with 503.
+        sim.lock().unwrap().on_battery = false;
+        let pinned2 = pinned.clone();
+        let tok2 = token.clone();
+        let req_thread = std::thread::spawn(move || {
+            pinned2
+                .post(&format!("https://127.0.0.1:{port}/v1/compute/chat/completions"))
+                .header("Authorization", &format!("Bearer {tok2}"))
+                .any_status()
+                .send_json(json!({ "messages": [{ "role": "user", "content": "game" }] }))
+                .unwrap()
+        });
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        {
+            let mut h = sim.lock().unwrap();
+            h.level = Level::Unload;
+            h.paused_for_game = true;
+        }
+        epoch.fetch_add(1, Ordering::SeqCst);
+        let unload_resp = req_thread.join().unwrap();
+        assert_eq!(unload_resp.status(), 503);
+        let unload_body: Value = unload_resp.into_json().unwrap();
+        assert_eq!(unload_body["error"], "host_busy");
+        llama_srv.join().unwrap();
     }
 }

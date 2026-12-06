@@ -651,13 +651,17 @@ fn send_to_url(
         is_cloudflare,
         cf_access,
     );
+    let mut payload = json!({
+        "cpuPct": card.cpu_pct,
+        "ramMb": card.ram_mb,
+        "freeRamMb": card.free_ram_mb,
+        "appVersion": card.app_version,
+    });
+    if let Some(compute) = &card.compute {
+        payload["compute"] = json!(compute);
+    }
     let resp = req
-        .send_json(json!({
-            "cpuPct": card.cpu_pct,
-            "ramMb": card.ram_mb,
-            "freeRamMb": card.free_ram_mb,
-            "appVersion": card.app_version,
-        }))
+        .send_json(payload)
         .map_err(|_| format!("Couldn't reach {hub_name}."))?;
     let status = resp.status();
     if status == 200 {
@@ -952,7 +956,12 @@ pub fn start_with_stop(
                     (Vec::new(), Vec::new())
                 };
                 let (id, name, _) = share.fleet();
-                let card = crate::fleet::local_card(&id, &name, now);
+                let card = crate::fleet::local_card_with_compute(
+                    &id,
+                    &name,
+                    share.compute_status(),
+                    now,
+                );
                 reconnect_pass_with(&config_dir, &card, now, &mdns_hits, &ts_peers);
             }
 
@@ -980,7 +989,11 @@ pub fn start_with_stop(
 pub fn send_now(config_dir: &Path, share: &crate::hub_share::HubShare) {
     let now = nyx_core::now_ms();
     let (id, name, _) = share.fleet();
-    send(config_dir, &crate::fleet::local_card(&id, &name, now), now);
+    send(
+        config_dir,
+        &crate::fleet::local_card_with_compute(&id, &name, share.compute_status(), now),
+        now,
+    );
 }
 
 /// Probe online Tailscale peers for running Nyx hubs when `away_from_home`
@@ -1305,6 +1318,7 @@ mod tests {
             free_ram_mb: Some(9_000),
             app_version: "3.6.0".into(),
             at_ms: 1,
+            compute: None,
         }
     }
 

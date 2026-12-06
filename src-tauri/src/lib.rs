@@ -5239,7 +5239,8 @@ async fn fleet_machines(
     off_main(move || {
         let now = nyx_core::now_ms();
         let (id, name, held, heartbeats) = share.fleet_with_liveness();
-        fleet::machines_with_liveness(fleet::local_card(&id, &name, now), held, &heartbeats, now)
+        let local = fleet::local_card_with_compute(&id, &name, share.compute_status(), now);
+        fleet::machines_with_liveness(local, held, &heartbeats, now)
     })
     .await
 }
