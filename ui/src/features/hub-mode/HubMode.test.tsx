@@ -8,6 +8,31 @@ vi.mock("./api", () => ({
   getHubMode: vi.fn(),
   setHubMode: vi.fn(),
   setHubModeService: vi.fn(),
+  getThreadOtbr: vi.fn().mockResolvedValue({
+    os: "linux",
+    action: "none",
+    message: "",
+    options: [],
+    borderRouters: [],
+    rcpCandidates: [],
+    dongleSuggestions: [],
+    defaultsPreview: null,
+    unitInstalled: false,
+    unitActive: false,
+  }),
+  enableThreadOtbr: vi.fn(),
+  getMatterBridge: vi.fn().mockResolvedValue({
+    enabled: false,
+    running: false,
+    certificationNotice:
+      "Uncertified: Nyx Agent's Matter bridge runs on matter.js without CSA product certification. Apple Home or Google Home may show an uncertified-accessory warning or refuse to add it.",
+    qrPayload: "",
+    qrSvg: "",
+    manualPairingCode: "",
+    devices: [],
+    note: "",
+  }),
+  setMatterBridge: vi.fn(),
 }));
 
 const NOTICE =

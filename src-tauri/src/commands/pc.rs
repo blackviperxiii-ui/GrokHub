@@ -6,7 +6,7 @@ use tauri::{AppHandle, Manager, State};
 use crate::pc_files_run;
 use crate::{
     attach, composer_ghost, home_assistant, home_matter, hub_mode, model_client, model_mods,
-    off_main, pc_files, pc_helpers, screenshot_offer, stage_paths, ShellState,
+    off_main, pc_files, pc_helpers, screenshot_offer, stage_paths, thread_otbr, ShellState,
 };
 
 /// The composer's screenshot offer: one look at the watched folders, off
@@ -230,6 +230,49 @@ pub(crate) async fn set_hub_mode(
 #[tauri::command]
 pub(crate) async fn set_hub_mode_service(on: bool) -> Result<bool, String> {
     off_main(move || hub_mode::set_service(on)).await?
+}
+
+/// Detect USB Thread RCP radios and per-OS OTBR status.
+#[tauri::command]
+pub(crate) async fn get_thread_otbr(
+    state: State<'_, ShellState>,
+) -> Result<thread_otbr::OtbrView, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || thread_otbr::view(&dir)).await
+}
+
+/// Start or install Thread OTBR for the current OS when no border router exists.
+#[tauri::command]
+pub(crate) async fn enable_thread_otbr(
+    state: State<'_, ShellState>,
+    device_path: Option<String>,
+    infra_if: Option<String>,
+) -> Result<thread_otbr::OtbrView, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || {
+        thread_otbr::enable(&dir, device_path.as_deref(), infra_if.as_deref())
+    })
+    .await?
+}
+
+/// Read the optional Matter bridge settings, exposed choices, and QR pairing code.
+#[tauri::command]
+pub(crate) async fn get_matter_bridge(
+    state: State<'_, ShellState>,
+) -> Result<home_matter::MatterBridgeView, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || home_matter::bridge_view(&dir)).await
+}
+
+/// Enable/disable the optional Matter bridge or update which devices it exposes.
+#[tauri::command]
+pub(crate) async fn set_matter_bridge(
+    state: State<'_, ShellState>,
+    enabled: bool,
+    exposed_ids: Option<Vec<String>>,
+) -> Result<home_matter::MatterBridgeView, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || home_matter::set_bridge(&dir, enabled, exposed_ids)).await?
 }
 
 /// Turn one of those switches on or off (`downloadsTidy`, `modelDrop`,

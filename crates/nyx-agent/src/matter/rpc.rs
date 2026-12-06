@@ -1,5 +1,6 @@
 //! Stdio JSON-RPC client for the Matter controller sidecar.
 
+use super::bridge::{self, BridgeDeviceSpec, BridgeStatus, BridgedCommand};
 use super::store;
 use crate::keyring_blob::Backend;
 use serde_json::{json, Value};
@@ -162,6 +163,14 @@ impl Client {
         self.write_json(&json!({ "jsonrpc": "2.0", "id": id, "result": result }))
     }
 
+    fn handle_bridge_command(&self, req: &Value) {
+        if let Some(params) = req.get("params") {
+            if let Ok(cmd) = serde_json::from_value::<BridgedCommand>(params.clone()) {
+                let _ = bridge::forward_command(&cmd);
+            }
+        }
+    }
+
     fn write_json(&mut self, v: &Value) -> Result<(), String> {
         let mut line = v.to_string();
         line.push('\n');
@@ -201,6 +210,10 @@ impl Client {
                         code: "storage".into(),
                         message: e,
                     })?;
+                    continue;
+                }
+                if method == "bridge.command" {
+                    self.handle_bridge_command(&v);
                     continue;
                 }
             }
@@ -279,6 +292,54 @@ impl Client {
     pub fn remove(&mut self, node: &str) -> Result<(), MatterError> {
         self.call("remove", json!({ "node": node }))?;
         Ok(())
+    }
+
+    pub fn bridge_start(
+        &mut self,
+        devices: &[BridgeDeviceSpec],
+        passcode: Option<u32>,
+        discriminator: Option<u16>,
+    ) -> Result<BridgeStatus, MatterError> {
+        let mut params = json!({ "devices": devices });
+        if let Some(p) = passcode {
+            params["passcode"] = json!(p);
+        }
+        if let Some(d) = discriminator {
+            params["discriminator"] = json!(d);
+        }
+        let result = self.call("bridge.start", params)?;
+        serde_json::from_value(result).map_err(|e| MatterError {
+            code: "error".into(),
+            message: format!("invalid bridge.start response: {e}"),
+        })
+    }
+
+    pub fn bridge_stop(&mut self) -> Result<BridgeStatus, MatterError> {
+        let result = self.call("bridge.stop", json!({}))?;
+        serde_json::from_value(result).map_err(|e| MatterError {
+            code: "error".into(),
+            message: format!("invalid bridge.stop response: {e}"),
+        })
+    }
+
+    pub fn bridge_status(&mut self) -> Result<BridgeStatus, MatterError> {
+        let result = self.call("bridge.status", json!({}))?;
+        serde_json::from_value(result).map_err(|e| MatterError {
+            code: "error".into(),
+            message: format!("invalid bridge.status response: {e}"),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bridge_virtual_write(
+        &mut self,
+        device_id: &str,
+        command: &str,
+    ) -> Result<Value, MatterError> {
+        self.call(
+            "bridge.virtualWrite",
+            json!({ "deviceId": device_id, "command": command }),
+        )
     }
 }
 
@@ -361,5 +422,85 @@ mod tests {
             .commission("00000000000")
             .expect_err("bad code must fail");
         assert_eq!(err.code, "pase_failed", "{err:?}");
+    }
+
+    #[test]
+    fn acceptance_virtual_bridge_onoff_write_reaches_backend() {
+        use crate::tools::home_assistant::{HomeAssistantOps, TestHost};
+        use std::sync::Mutex;
+
+        struct FakeHa {
+            calls: Mutex<Vec<String>>,
+        }
+        impl HomeAssistantOps for FakeHa {
+            fn list_entities(&self, _: Option<&str>, _: Option<&str>) -> Result<String, String> {
+                Ok(String::new())
+            }
+            fn get_state(&self, _: &str) -> Result<String, String> {
+                Ok(String::new())
+            }
+            fn list_services(&self, _: Option<&str>) -> Result<String, String> {
+                Ok(String::new())
+            }
+            fn call_service(
+                &self,
+                domain: &str,
+                service: &str,
+                entity_id: Option<&str>,
+                _data: Option<&serde_json::Map<String, Value>>,
+            ) -> Result<String, String> {
+                self.calls.lock().unwrap().push(format!(
+                    "call:{domain}.{service}:{}",
+                    entity_id.unwrap_or("")
+                ));
+                Ok("ok".into())
+            }
+        }
+
+        let _guard = VIRTUAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if !ensure_node_modules() {
+            eprintln!("skip: npm install for matter-controller failed");
+            return;
+        }
+        let fake_ha = Arc::new(FakeHa {
+            calls: Mutex::new(Vec::new()),
+        });
+        let _ha = TestHost::set(fake_ha.clone());
+
+        let config = crate::harness::test_dir("matter-bridge-virtual");
+        use_key_store_for(&config, Arc::new(MemoryKeyStore::new()));
+        let launch = Launch::virtual_node(&repo_root());
+        let mut client = Client::spawn(
+            &launch,
+            &config,
+            Box::new(crate::matter::store::MemBackend::default()),
+        )
+        .expect("spawn virtual sidecar");
+
+        let status = client
+            .bridge_start(
+                &[BridgeDeviceSpec {
+                    id: "light.kitchen".into(),
+                    name: "Kitchen Light".into(),
+                    kind: "light".into(),
+                }],
+                None,
+                None,
+            )
+            .expect("start virtual bridge");
+        assert!(status.running);
+        assert!(status.qr_pairing_code.starts_with("MT:"));
+        assert_eq!(status.endpoints, 1);
+
+        client
+            .bridge_virtual_write("light.kitchen", "On")
+            .expect("virtual controller On write");
+        assert_eq!(
+            fake_ha.calls.lock().unwrap().as_slice(),
+            &["call:light.turn_on:light.kitchen"]
+        );
+
+        let stopped = client.bridge_stop().expect("stop bridge");
+        assert!(!stopped.running);
     }
 }

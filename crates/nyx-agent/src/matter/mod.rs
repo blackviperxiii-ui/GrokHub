@@ -1,8 +1,11 @@
 //! Matter controller: sidecar JSON-RPC, sealed fabric credentials, lazy download.
 
+pub mod bridge;
 pub mod ensure;
 pub mod rpc;
 pub mod store;
+
+pub use bridge::{forward_command, BridgeDeviceSpec, BridgeStatus, BridgedCommand};
 
 pub use ensure::{
     already_sealed, ensure, ensure_after_lan_scan, ensure_for_home_action, kick_background,

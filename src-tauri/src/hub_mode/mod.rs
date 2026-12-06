@@ -83,9 +83,19 @@ fn service_installed() -> bool {
     }
 }
 
-/// USB RCP scan placeholder. The OTBR card fills real product strings.
+/// USB RCP scan: returns product strings for plugged-in Thread RCP candidates.
 pub fn usb_rcp_scan() -> Vec<String> {
-    Vec::new()
+    #[cfg(test)]
+    {
+        Vec::new()
+    }
+    #[cfg(not(test))]
+    {
+        nyx_core::thread_otbr::scan_rcp_candidates()
+            .into_iter()
+            .map(|c| format!("{} ({})", c.product, c.port))
+            .collect()
+    }
 }
 
 fn view_from_parts(

@@ -172,7 +172,7 @@ pub fn register_device(device_id: &str, kind: DeviceKind, name: &str) {
     }
 }
 
-fn listed_devices() -> Vec<(String, DeviceKind, String)> {
+pub fn listed_devices() -> Vec<(String, DeviceKind, String)> {
     #[cfg(test)]
     {
         TEST_REGISTRY.with(|r| r.borrow().clone())

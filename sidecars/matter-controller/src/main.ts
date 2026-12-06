@@ -20,8 +20,17 @@ import {
   causedBy,
 } from "@matter/general";
 import { ControllerBehavior, Endpoint, ServerNode } from "@matter/node";
-import { OnOffClient } from "@matter/node/behaviors/on-off";
+import { BridgedDeviceBasicInformationServer } from "@matter/node/behaviors/bridged-device-basic-information";
+import { DoorLockServer } from "@matter/node/behaviors/door-lock";
+import { LevelControlServer } from "@matter/node/behaviors/level-control";
+import { OnOffClient, OnOffServer } from "@matter/node/behaviors/on-off";
+import { WindowCoveringServer } from "@matter/node/behaviors/window-covering";
+import { DimmableLightDevice } from "@matter/node/devices/dimmable-light";
+import { DoorLockDevice } from "@matter/node/devices/door-lock";
 import { OnOffLightDevice } from "@matter/node/devices/on-off-light";
+import { OnOffPlugInUnitDevice } from "@matter/node/devices/on-off-plug-in-unit";
+import { WindowCoveringDevice } from "@matter/node/devices/window-covering";
+import { AggregatorEndpoint } from "@matter/node/endpoints/aggregator";
 import { FabricAuthority, PasscodeMismatchError } from "@matter/protocol";
 import { FabricId, ManualPairingCodeCodec } from "@matter/types";
 
@@ -50,6 +59,8 @@ const pending = new Map<
 let nextId = 1;
 let controller: ServerNode | undefined;
 let virtualDevice: ServerNode | undefined;
+let bridgeNode: ServerNode | undefined;
+let bridgeEndpoints: { deviceId: string; endpointId: string; number?: number }[] = [];
 let fabricLabel = "NyxAgent";
 let simulator: NetworkSimulator | undefined;
 let nextHost = 1;
@@ -349,6 +360,294 @@ async function handleRemove(params: Record<string, Json> | undefined) {
   return true;
 }
 
+type BridgeDeviceSpec = {
+  id: string;
+  name: string;
+  kind: string;
+};
+
+function emitBridgeCommand(
+  deviceId: string,
+  cluster: string,
+  command: string,
+  args: Record<string, Json> = {},
+) {
+  write({
+    jsonrpc: "2.0",
+    method: "bridge.command",
+    params: { deviceId, cluster, command, args },
+  });
+}
+
+function makeBridgedEndpoint(spec: BridgeDeviceSpec, index: number): Endpoint {
+  const safeId = `ep-${index}-${spec.id.replace(/[^a-zA-Z0-9_-]/g, "_")}`.slice(0, 32);
+  const kind = spec.kind.toLowerCase();
+  const deviceId = spec.id;
+
+  class BridgedOnOff extends OnOffServer {
+    override async on() {
+      await super.on();
+      emitBridgeCommand(deviceId, "OnOff", "On");
+    }
+    override async off() {
+      await super.off();
+      emitBridgeCommand(deviceId, "OnOff", "Off");
+    }
+    override async toggle() {
+      await super.toggle();
+      emitBridgeCommand(deviceId, "OnOff", "Toggle");
+    }
+  }
+
+  class BridgedLevel extends LevelControlServer {
+    override async moveToLevel(req: Parameters<LevelControlServer["moveToLevel"]>[0]) {
+      await super.moveToLevel(req);
+      emitBridgeCommand(deviceId, "LevelControl", "MoveToLevel", {
+        level: req.level,
+      });
+    }
+    override async moveToLevelWithOnOff(
+      req: Parameters<LevelControlServer["moveToLevelWithOnOff"]>[0],
+    ) {
+      await super.moveToLevelWithOnOff(req);
+      emitBridgeCommand(deviceId, "LevelControl", "MoveToLevelWithOnOff", {
+        level: req.level,
+      });
+    }
+  }
+
+  class BridgedCovering extends WindowCoveringServer.with("Lift", "PositionAwareLift") {
+    override async upOrOpen() {
+      await super.upOrOpen();
+      emitBridgeCommand(deviceId, "WindowCovering", "UpOrOpen");
+    }
+    override async downOrClose() {
+      await super.downOrClose();
+      emitBridgeCommand(deviceId, "WindowCovering", "DownOrClose");
+    }
+    override async goToLiftPercentage(
+      req: Parameters<WindowCoveringServer["goToLiftPercentage"]>[0],
+    ) {
+      await super.goToLiftPercentage(req);
+      emitBridgeCommand(deviceId, "WindowCovering", "GoToLiftPercentage", {
+        liftPercent100thsValue: req.liftPercent100thsValue,
+      });
+    }
+  }
+
+  class BridgedLock extends DoorLockServer {
+    override async lockDoor(req: Parameters<DoorLockServer["lockDoor"]>[0]) {
+      await super.lockDoor(req);
+      emitBridgeCommand(deviceId, "DoorLock", "LockDoor");
+    }
+    override async unlockDoor(req: Parameters<DoorLockServer["unlockDoor"]>[0]) {
+      await super.unlockDoor(req);
+      emitBridgeCommand(deviceId, "DoorLock", "UnlockDoor");
+    }
+  }
+
+  const basicInfo = {
+    nodeLabel: spec.name.slice(0, 32) || spec.id.slice(0, 32),
+    reachable: true,
+  };
+
+  if (kind === "plug" || kind === "switch") {
+    return new Endpoint(
+      OnOffPlugInUnitDevice.with(BridgedOnOff, BridgedDeviceBasicInformationServer),
+      {
+        id: safeId,
+        bridgedDeviceBasicInformation: basicInfo,
+        onOff: { onOff: false },
+      },
+    );
+  }
+  if (kind.startsWith("cover")) {
+    return new Endpoint(
+      WindowCoveringDevice.with(BridgedCovering, BridgedDeviceBasicInformationServer),
+      {
+        id: safeId,
+        bridgedDeviceBasicInformation: basicInfo,
+      },
+    );
+  }
+  if (kind === "lock") {
+    return new Endpoint(
+      DoorLockDevice.with(BridgedLock, BridgedDeviceBasicInformationServer),
+      {
+        id: safeId,
+        bridgedDeviceBasicInformation: basicInfo,
+      },
+    );
+  }
+  if (kind === "dimmable_light") {
+    return new Endpoint(
+      DimmableLightDevice.with(BridgedOnOff, BridgedLevel, BridgedDeviceBasicInformationServer),
+      {
+        id: safeId,
+        bridgedDeviceBasicInformation: basicInfo,
+        onOff: { onOff: false },
+      },
+    );
+  }
+  return new Endpoint(
+    OnOffLightDevice.with(BridgedOnOff, BridgedDeviceBasicInformationServer),
+    {
+      id: safeId,
+      bridgedDeviceBasicInformation: basicInfo,
+      onOff: { onOff: false },
+    },
+  );
+}
+
+function bridgeStatusPayload() {
+  if (!bridgeNode) {
+    return {
+      running: false,
+      qrPairingCode: "",
+      manualPairingCode: "",
+      endpoints: 0,
+    };
+  }
+  const codes = bridgeNode.state.commissioning.pairingCodes;
+  return {
+    running: true,
+    qrPairingCode: codes.qrPairingCode,
+    manualPairingCode: codes.manualPairingCode,
+    endpoints: bridgeEndpoints.length,
+  };
+}
+
+async function handleBridgeStart(params: Record<string, Json> | undefined) {
+  await handleBridgeStop();
+
+  const virtual = process.env.MATTER_VIRTUAL === "1";
+  const env = virtual
+    ? virtualEnv("matter-bridge")
+    : new Environment("matter-bridge", Environment.default);
+  if (!virtual) {
+    const storage = env.get(StorageService);
+    if (process.env.MATTER_PARENT_STORAGE === "1") {
+      storage.factory = () => new ParentStorageDriver();
+    } else {
+      storage.factory = () => new MemoryStorageDriver();
+    }
+  }
+
+  const passcode =
+    typeof params?.passcode === "number" ? params.passcode : 20202021;
+  const discriminator =
+    typeof params?.discriminator === "number" ? params.discriminator : 3840;
+
+  const node = await ServerNode.create({
+    id: "nyx-matter-bridge",
+    environment: env,
+    productDescription: {
+      name: "Nyx Agent Bridge",
+      deviceType: 0x000e,
+    },
+    basicInformation: {
+      vendorName: "Nyx Agent",
+      vendorId: 0xfff1,
+      productName: "Nyx Agent Bridge",
+      productId: 0x8001,
+      nodeLabel: "Nyx Agent Bridge",
+    },
+    commissioning: {
+      passcode,
+      discriminator,
+    },
+  });
+
+  const aggregator = new Endpoint(AggregatorEndpoint, { id: "aggregator" });
+  await node.add(aggregator);
+
+  const rawDevices = Array.isArray(params?.devices) ? params.devices : [];
+  const mapped: { deviceId: string; endpointId: string; number?: number }[] = [];
+  for (let i = 0; i < rawDevices.length; i++) {
+    const item = rawDevices[i] as Record<string, Json>;
+    const spec: BridgeDeviceSpec = {
+      id: String(item?.id ?? `device-${i}`),
+      name: String(item?.name ?? item?.id ?? `Device ${i + 1}`),
+      kind: String(item?.kind ?? "light"),
+    };
+    const ep = makeBridgedEndpoint(spec, i);
+    await aggregator.add(ep);
+    mapped.push({
+      deviceId: spec.id,
+      endpointId: ep.id,
+      number: ep.number,
+    });
+  }
+
+  if (virtual) {
+    env.get(Crypto).entropic = true;
+  }
+  await node.start();
+  bridgeNode = node;
+  bridgeEndpoints = mapped;
+  return bridgeStatusPayload();
+}
+
+async function handleBridgeStop() {
+  if (bridgeNode) {
+    try {
+      await bridgeNode.close();
+    } catch {
+      /* ignore */
+    }
+    bridgeNode = undefined;
+    bridgeEndpoints = [];
+  }
+  return bridgeStatusPayload();
+}
+
+async function handleBridgeVirtualWrite(params: Record<string, Json> | undefined) {
+  if (process.env.MATTER_VIRTUAL !== "1") {
+    throw new Error("bridge.virtualWrite requires MATTER_VIRTUAL=1");
+  }
+  if (!bridgeNode) {
+    throw new Error("bridge is not running");
+  }
+  const deviceId = String(params?.deviceId ?? "");
+  const command = String(params?.command ?? "On");
+  const entry = bridgeEndpoints.find((e) => e.deviceId === deviceId);
+  if (!entry) {
+    throw new Error(`bridged device ${deviceId} not found`);
+  }
+
+  const ctrl = await ensureController();
+  const manual = bridgeNode.state.commissioning.pairingCodes.manualPairingCode;
+  const decoded = ManualPairingCodeCodec.decode(manual);
+  const peer = await ctrl.peers.commission({
+    passcode: decoded.passcode,
+    discriminator: bridgeNode.state.commissioning.discriminator,
+    discoveryCapabilities: { onIpNetwork: true },
+    autoSubscribe: false,
+    timeout: Seconds(30),
+    onAttestationFailure: (findings: { level: string }[]) =>
+      findings.every((f) => f.level !== "error"),
+  } as never);
+  if (!peer.lifecycle.isSeeded) {
+    await Promise.race([
+      new Promise<void>((r) => peer.lifecycle.seeded.on(() => r())),
+      new Promise<void>((_, rej) =>
+        setTimeout(() => rej(new Error("seed timeout")), 20_000),
+      ),
+    ]);
+  }
+  const epNum = entry.number;
+  const ep = epNum !== undefined ? peer.endpoints.for(epNum) : undefined;
+  if (!ep) {
+    throw new Error(`commissioned bridge endpoint ${String(epNum)} missing`);
+  }
+  if (command === "Off" || command === "off") {
+    await ep.act((a) => a.get(OnOffClient).off());
+  } else {
+    await ep.act((a) => a.get(OnOffClient).on());
+  }
+  return { ok: true, nodeId: nodeIdOf(peer), endpoint: epNum ?? null };
+}
+
 async function dispatch(req: RpcReq) {
   try {
     switch (req.method) {
@@ -363,6 +662,18 @@ async function dispatch(req: RpcReq) {
         return;
       case "remove":
         reply(req.id, await handleRemove(req.params));
+        return;
+      case "bridge.start":
+        reply(req.id, await handleBridgeStart(req.params));
+        return;
+      case "bridge.stop":
+        reply(req.id, await handleBridgeStop());
+        return;
+      case "bridge.status":
+        reply(req.id, bridgeStatusPayload());
+        return;
+      case "bridge.virtualWrite":
+        reply(req.id, await handleBridgeVirtualWrite(req.params));
         return;
       case "ping":
         reply(req.id, { ok: true });
@@ -380,6 +691,8 @@ async function dispatch(req: RpcReq) {
   }
 }
 
+let requestQueue: Promise<void> = Promise.resolve();
+
 async function onLine(line: string) {
   const trimmed = line.trim();
   if (!trimmed) return;
@@ -390,7 +703,8 @@ async function onLine(line: string) {
     return;
   }
   if ("method" in msg && typeof msg.method === "string") {
-    await dispatch(msg as RpcReq);
+    const req = msg as RpcReq;
+    requestQueue = requestQueue.then(() => dispatch(req)).catch(() => {});
     return;
   }
   if ("id" in msg && msg.id !== undefined && msg.id !== null && pending.has(msg.id)) {
@@ -411,6 +725,11 @@ async function shutdown() {
     /* ignore */
   }
   try {
+    await bridgeNode?.close();
+  } catch {
+    /* ignore */
+  }
+  try {
     await virtualDevice?.close();
   } catch {
     /* ignore */
@@ -423,7 +742,7 @@ rl.on("line", (line) => {
   void onLine(line);
 });
 rl.on("close", () => {
-  void shutdown();
+  void requestQueue.then(() => shutdown());
 });
 process.on("SIGTERM", () => {
   void shutdown();

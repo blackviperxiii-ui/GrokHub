@@ -29,6 +29,7 @@ The format follows Meta's "compass, not encyclopedia" write-up (Engineering at M
 | [matter-sidecar](matter-sidecar.md) | Order 0.144: Matter controller sidecar, lazy download, sealed fabric credentials |
 | [matter-backend](matter-backend.md) | Order 0.145: Matter home tools, Add a device, multi-admin join |
 | [hub-mode](hub-mode.md) | Order 0.146: hub detect join/primary, PC-on notice, login service |
+| [thread-otbr-bridge](thread-otbr-bridge.md) | Order 0.147: USB RCP Spinel probe, per-OS OTBR, optional Matter bridge |
 | [hobby-paths](hobby-paths.md) | Know me hobby learning paths: opt-in tips, progress, Pulse cards |
 | [personalities](personalities.md) | voices, the 18+ heat dial, dynamic chat and the quip bank |
 | [voice](voice.md) | voice mode: open mic, streaming speech-to-text, spoken replies, barge-in |

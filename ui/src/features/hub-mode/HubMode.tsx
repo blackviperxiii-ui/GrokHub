@@ -1,5 +1,7 @@
 import { useEffect, useState } from "react";
 import { Toggle } from "../../Toggle";
+import { MatterBridge } from "./MatterBridge";
+import { ThreadOtbr } from "./ThreadOtbr";
 import {
   getHubMode,
   setHubMode,
@@ -138,6 +140,8 @@ export function HubMode({ onNote }: { onNote: (text: string) => void }) {
           <button type="button" className="quiet" disabled={busy} onClick={() => void refresh()}>
             Refresh detect
           </button>
+          <ThreadOtbr onNote={onNote} />
+          <MatterBridge onNote={onNote} />
         </>
       )}
     </div>
