@@ -1,23 +1,228 @@
-/* The helper's progress line (LocalSetupNote.tsx), in the corner like Auto setup's note. */
-.local-setup-note.card {
-  position: fixed;
-  right: 16px;
-  bottom: 16px;
-  z-index: 50;
-  max-width: 340px;
-  padding: 16px;
+/* First-Run modals (Welcome, Get to know you, FirstRunV2) & LocalSetupNote.
+   Consumes brand tokens from styles.css with concentric radii and one clear primary CTA. */
+
+.first-run-backdrop {
+  background: var(--first-run-scrim);
+  -webkit-backdrop-filter: var(--blur-backdrop-sm);
+  backdrop-filter: var(--blur-backdrop-sm);
+}
+
+.first-run.card {
+  --r-outer: var(--radius-lg);
+  --pad: var(--space-24);
+  --bw: 1px;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  align-items: stretch;
+  gap: var(--space-16);
+  padding: var(--pad);
+  border-radius: var(--r-outer);
+  border: var(--bw) solid color-mix(in srgb, var(--border) 78%, transparent);
+  background: var(--panel);
+  box-shadow: var(--elev-3);
+}
+
+.first-run.card p {
+  margin: 0;
+  line-height: var(--lh-prose);
+  color: var(--steel);
+}
+
+.first-run.card h2 {
+  margin: 0;
+  font-size: var(--font-headline);
+  line-height: var(--lh-headline);
+  letter-spacing: var(--tracking-headline);
+  color: var(--text);
+}
+
+/* Calm secondary text-size button so "Get started" remains the single primary CTA. */
+.first-run-bigger {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-12);
+  padding: var(--space-8) var(--space-12);
+  border-radius: max(var(--radius-xs), calc(var(--r-outer) - var(--pad) - var(--bw)));
+  background: color-mix(in srgb, var(--raised) 82%, transparent);
+}
+
+.first-run-bigger .first-run-big {
+  padding: var(--space-8) var(--space-16);
+  font-size: var(--font-body);
+  font-weight: 500;
+  border: 1px solid color-mix(in srgb, var(--border) 85%, transparent);
+  border-radius: var(--radius-xs);
+  background: var(--panel);
+  color: var(--text);
+  box-shadow: none;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .first-run-bigger .first-run-big:hover:not(:disabled) {
+    background: var(--hover);
+    border-color: color-mix(in srgb, var(--red) 40%, var(--border));
+    box-shadow: none;
+  }
+}
+
+.first-run-list li,
+.first-run-choices button {
+  border-radius: max(var(--radius-xs), calc(var(--r-outer) - var(--pad) - var(--bw)));
+}
+
+.first-run-choices button {
+  border: 1px solid color-mix(in srgb, var(--border) 82%, transparent);
+  background: var(--raised);
+  color: var(--text);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .first-run-choices button:hover:not(:disabled) {
+    border-color: color-mix(in srgb, var(--red) 55%, var(--border));
+    background: var(--red-wash);
+    box-shadow: none;
+  }
+}
+
+.first-run-foot {
+  width: 100%;
+  padding-top: var(--space-12);
+  border-top: 1px solid color-mix(in srgb, var(--border) 55%, transparent);
+  align-items: center;
+  gap: var(--space-8);
+}
+
+.first-run-foot > button {
+  border-radius: max(var(--radius-xs), calc(var(--r-outer) - var(--pad) - var(--bw)));
+}
+
+.first-run-foot > button.chip {
+  border-color: color-mix(in srgb, var(--border) 85%, transparent);
+  background: transparent;
+  color: var(--steel);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .first-run-foot > button.chip:hover:not(:disabled) {
+    background: var(--hover);
+    color: var(--text);
+    box-shadow: none;
+  }
+}
+
+.first-run-foot > button:last-child:not(.chip):not(.quiet):not(:disabled) {
+  background: var(--amber);
+  border-color: var(--amber);
+  color: var(--void);
+  font-weight: 600;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .first-run-foot > button:last-child:not(.chip):not(.quiet):hover:not(:disabled) {
+    filter: brightness(1.06);
+    background: var(--amber);
+    box-shadow: var(--amber-glow);
+  }
+}
+
+.first-run.card button:focus-visible,
+.first-run.card input:focus-visible,
+.first-run.card textarea:focus-visible,
+.local-setup-note button:focus-visible {
+  outline: 2px solid var(--red);
+  outline-offset: 2px;
+}
+
+/* The helper's progress line (LocalSetupNote.tsx), in the corner like Auto setup's note. */
+.local-setup-note.card {
+  --r-outer: var(--radius-md);
+  --pad: var(--space-16);
+  --bw: 1px;
+  position: fixed;
+  right: var(--space-16);
+  bottom: var(--space-16);
+  z-index: 50;
+  max-width: 340px;
+  padding: var(--pad);
+  border-radius: var(--r-outer);
+  border: var(--bw) solid color-mix(in srgb, var(--border) 78%, transparent);
+  background: var(--panel);
+  box-shadow: var(--elev-2);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8);
 }
 
 .local-setup-note progress {
   width: 100%;
+  height: 6px;
+  border-radius: 999px;
 }
 
 .local-setup-buttons {
   display: flex;
   flex-wrap: wrap;
   justify-content: flex-end;
-  gap: 8px;
+  gap: var(--space-8);
+}
+
+.local-setup-buttons button {
+  border-radius: max(var(--radius-xs), calc(var(--r-outer) - var(--pad) - var(--bw)));
+}
+
+@media (max-width: 600px) {
+  .first-run.card {
+    --pad: var(--space-16);
+    padding: var(--pad);
+  }
+
+  .local-setup-note.card {
+    right: var(--space-16);
+    left: var(--space-16);
+    bottom: calc(var(--space-64) + var(--space-8));
+    max-width: none;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  :root:not([data-reduce-motion="true"]) .first-run-backdrop {
+    animation: first-run-fade var(--t-fast) var(--ease-out) backwards;
+  }
+
+  :root:not([data-reduce-motion="true"]) .first-run.card {
+    animation: first-run-rise var(--t-base) var(--ease-out) backwards;
+  }
+
+  @keyframes first-run-fade {
+    from {
+      opacity: 0;
+    }
+    to {
+      opacity: 1;
+    }
+  }
+
+  @keyframes first-run-rise {
+    from {
+      opacity: 0;
+      transform: translateY(6px);
+    }
+    to {
+      opacity: 1;
+      transform: none;
+    }
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .first-run.card button,
+  .local-setup-note.card button {
+    transition: none;
+  }
+}
+
+:root[data-reduce-motion="true"] .first-run.card button,
+:root[data-reduce-motion="true"] .local-setup-note.card button {
+  transition: none;
 }

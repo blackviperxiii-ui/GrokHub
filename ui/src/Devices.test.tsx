@@ -491,8 +491,8 @@ describe("Devices", () => {
     render(<Devices onOpenWebAccess={() => {}} />);
     const rows = within(await screen.findByRole("list", { name: "Paired computers" })).getAllByRole("listitem");
     expect(rows.map((row) => row.textContent)).toEqual([
-      "ComputerPaired, not used yetUnpair",
-      "ComputerLast used 5 min agoUnpair",
+      "ComputerOfflinePaired, not used yetUnpair",
+      "ComputerOfflineLast used 5 min agoUnpair",
     ]);
     expect(errors).not.toHaveBeenCalled();
     errors.mockRestore();
@@ -806,5 +806,21 @@ describe("Devices", () => {
     expect(await screen.findByRole("list", { name: "Fleet links" })).toHaveTextContent(
       "Quarantined 1 unverified skill: evil-skill",
     );
+  });
+
+  it("shows visible Online/Offline status text on paired computers", async () => {
+    api.getDevices.mockResolvedValue(OFF);
+    api.getShare.mockResolvedValue({
+      ...SHARE_ON_VIEW,
+      peers: [
+        { id: "pc-on", name: "Studio", online: true, lastSeen: NOW - MINUTE },
+        { id: "pc-off", name: "Mini", online: false, lastSeen: 0 },
+      ],
+    });
+    render(<Devices onOpenWebAccess={() => {}} />);
+    const list = await screen.findByRole("list", { name: "Paired computers" });
+    const rows = within(list).getAllByRole("listitem");
+    expect(rows[0]).toHaveTextContent("Online");
+    expect(rows[1]).toHaveTextContent("Offline");
   });
 });

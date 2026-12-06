@@ -93,15 +93,43 @@ function CardSkeleton() {
   );
 }
 
-function Machines({ machines, failed, now }: { machines: FleetMachine[] | null; failed: boolean; now: number }) {
+function Machines({
+  machines,
+  failed,
+  onRetry,
+  now,
+}: {
+  machines: FleetMachine[] | null;
+  failed: boolean;
+  onRetry: () => void;
+  now: number;
+}) {
   if (machines === null) {
-    if (failed) return <p className="empty">Couldn’t load machines.</p>;
+    if (failed) {
+      return (
+        <div className="fleet-empty">
+          <p className="empty">Couldn’t load machines.</p>
+          <button type="button" className="quiet" onClick={onRetry}>
+            Try again
+          </button>
+        </div>
+      );
+    }
     return (
       <div className="fleet-skel-grid" aria-busy="true">
         <div className="card device">
           <div className="card-status">Checking…</div>
           <CardSkeleton />
         </div>
+      </div>
+    );
+  }
+  if (machines.length === 0) {
+    return (
+      <div className="fleet-empty">
+        <p className="empty">
+          No machines reported yet. Open Devices → Share with another computer to link another PC, or refresh in a moment.
+        </p>
       </div>
     );
   }
@@ -125,7 +153,11 @@ function Machines({ machines, failed, now }: { machines: FleetMachine[] | null; 
           </li>
         ))}
       </ul>
-      {machines.length === 1 && <p className="empty">{NO_OTHERS}</p>}
+      {machines.length === 1 && (
+        <div className="fleet-empty">
+          <p className="empty">{NO_OTHERS}</p>
+        </div>
+      )}
     </>
   );
 }
@@ -500,7 +532,7 @@ export function Fleet({ shown = true }: { shown?: boolean }) {
     <PageShell className="devices fleet" aria-label="Fleet">
       <div className="fleet-top">
         <PageHead title="Fleet">{FLEET_NOTE}</PageHead>
-        <button type="button" className="fleet-refresh" disabled={busy} onClick={() => void refresh()}>
+        <button type="button" className="quiet fleet-refresh" disabled={busy} onClick={() => void refresh()}>
           {busy ? "Refreshing…" : "Refresh"}
         </button>
       </div>
@@ -514,7 +546,7 @@ export function Fleet({ shown = true }: { shown?: boolean }) {
             </span>
           )}
         </div>
-        <Machines machines={machines} failed={machinesFailed} now={now} />
+        <Machines machines={machines} failed={machinesFailed} onRetry={() => void refresh()} now={now} />
       </section>
       {detected.any && (
         <section className="fleet-section" aria-labelledby="fleet-plans-head">

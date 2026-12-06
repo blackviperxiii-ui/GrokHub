@@ -775,15 +775,26 @@ export function Memory({
   if (!notes) {
     return (
       <PageShell className="memory" aria-label="Personal">
+        <PageHead title="Personal" />
         {note?.error ? (
-          <>
+          <div className="memory-empty-filter">
             <StatusLine note={note} className="note" />
-            <button type="button" onClick={retryLoad}>
+            <button type="button" className="quiet" onClick={retryLoad}>
               Try again
             </button>
-          </>
+          </div>
         ) : (
-          "Loading…"
+          <div className="memory-skel-stack" role="status" aria-busy="true" aria-label="Loading">
+            <span className="rail-label">Loading…</span>
+            <div className="memory-skel-card" aria-hidden="true">
+              <div className="memory-skel-line memory-skel-line--short" />
+              <div className="memory-skel-line" />
+            </div>
+            <div className="memory-skel-card" aria-hidden="true">
+              <div className="memory-skel-line memory-skel-line--short" />
+              <div className="memory-skel-line" />
+            </div>
+          </div>
         )}
       </PageShell>
     );
@@ -1012,12 +1023,12 @@ export function Memory({
       </PageHead>
       {inShell() && (
         <div className="memory-hero-actions">
-          <button type="button" className="chip" onClick={() => window.dispatchEvent(new Event(OPEN_EVENT))}>
+          <button type="button" className="quiet" onClick={() => window.dispatchEvent(new Event(OPEN_EVENT))}>
             Get to know you
           </button>
           <button
             type="button"
-            className="chip"
+            className="quiet"
             onClick={() =>
               window.dispatchEvent(new CustomEvent(OPEN_EVENT, { detail: { firstRunV2: true } }))
             }
@@ -1082,7 +1093,7 @@ export function Memory({
           value={fact}
           onChange={(e) => setFact(e.target.value)}
         />
-        <button type="submit" disabled={!fact.trim()}>
+        <button type="submit" className="primary" disabled={!fact.trim()}>
           Add
         </button>
       </form>
@@ -1206,7 +1217,23 @@ export function Memory({
                   value={find}
                   onChange={(e) => setFind(e.target.value)}
                 />
-                {shown.length === 0 && <p className="empty">None matched.</p>}
+                {shown.length === 0 && (
+                  <div className="memory-empty-filter">
+                    <p className="empty">None matched.</p>
+                    {(find.trim() || picked !== null) && (
+                      <button
+                        type="button"
+                        className="quiet"
+                        onClick={() => {
+                          setFind("");
+                          setCategory(null);
+                        }}
+                      >
+                        Clear filters
+                      </button>
+                    )}
+                  </div>
+                )}
                 {groupRows(shown).map(([group, list]) => (
                   <div key={group} className="memory-group">
                     <h3>{group}</h3>
@@ -1281,6 +1308,7 @@ export function Memory({
             </button>
             <button
               type="button"
+              className="primary"
               aria-label={`Save ${tab}`}
               disabled={saving || generated || tabFile.draft === tabFile.base}
               onClick={() => void saveTab()}

@@ -1190,4 +1190,15 @@ describe("Memory", () => {
     expect(await screen.findByText("Could not restore mem-dog.")).toBeInTheDocument();
     expect(screen.getByText(/Nothing learned yet/)).toBeInTheDocument();
   });
+
+  it("offers Clear filters when search returns no matches and restores rows on click", async () => {
+    api.getMemory.mockResolvedValue(notes({ rows: [DOG, NIGHTS] }));
+    render(<Memory />);
+    const searchInput = await screen.findByRole("searchbox", { name: "Search what it knows" });
+    await userEvent.type(searchInput, "nonexistent");
+    expect(screen.getByText("None matched.")).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Clear filters" }));
+    expect(screen.getByText("Has a dog called Biscuit")).toBeInTheDocument();
+    expect(searchInput).toHaveValue("");
+  });
 });
