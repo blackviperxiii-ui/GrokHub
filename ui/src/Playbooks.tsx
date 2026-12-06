@@ -98,11 +98,17 @@ export function Playbooks() {
 
   return (
     <div className="playbooks" role="group" aria-label="Playbooks">
-      <div className="wb-section-head">
-        <h2>Playbooks</h2>
-        {page && <span className="wb-section-meta">{page.rows.length}</span>}
-      </div>
-      <p className="note">{PLAYBOOKS_NOTE}</p>
+      <p className="note">
+        {PLAYBOOKS_NOTE}
+        {page && (
+          <>
+            {" "}
+            <span className="wb-section-meta" aria-label="Playbook count">
+              {page.rows.length} {page.rows.length === 1 ? "playbook" : "playbooks"}
+            </span>
+          </>
+        )}
+      </p>
       <StatusLine note={note} />
       {draft && (
         <form className="card playbook-editor" aria-label={`Edit ${draft.name}`} onSubmit={(e) => void save(e)}>
