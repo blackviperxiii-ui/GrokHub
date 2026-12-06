@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import "./features/settings/Settings.css";
 import {
   approveCompanion,
@@ -30,7 +30,7 @@ import {
 } from "./api";
 import { copyText } from "./features/clipboard/copyText";
 import { FleetLinksCard } from "./features/fleet/FleetLinksCard";
-import { startPoll } from "./features/poll/startPoll";
+import { usePoll } from "./features/poll/usePoll";
 import { PageShell } from "./LayoutPrimitives";
 import { PageHead, StatusLine, useNote } from "./ui";
 
@@ -57,6 +57,17 @@ export const NEARBY_EMPTY = "No nearby shares found yet. You can still type an a
 export const OTHER_NETWORKS = "Other networks";
 export const COPY_SHARE = "Copy";
 export const COPIED_SHARE = "Copied";
+export const COPY_FAILED = "Couldn't copy.";
+
+async function copyWithNote(
+  text: string,
+  copiedLabel: string,
+  onOk: (message: string) => void,
+  onFail: (err: unknown) => void,
+) {
+  if (await copyText(text)) onOk(copiedLabel);
+  else onFail(COPY_FAILED);
+}
 
 /** "Sending to Desk (192.168.1.20:18766)" and how the last send went. */
 export function joinLine(join: HubJoin, now: number): string {
@@ -77,42 +88,44 @@ export function JoinCard() {
   const [now, setNow] = useState(() => Date.now());
   const { note, fail, clear } = useNote();
   const genRef = useRef(0);
+  const mountedRef = useRef(false);
+
+  const read = useCallback(() => {
+    const gen = genRef.current;
+    getHubJoin().then(
+      (next) => {
+        if (!mountedRef.current || gen !== genRef.current) return;
+        setJoin(next);
+        setNow(Date.now());
+      },
+      (err) => {
+        if (mountedRef.current && gen === genRef.current) fail(err);
+      },
+    );
+  }, [fail]);
+
+  const scan = useCallback(() => {
+    nearbyShares().then(
+      (list) => {
+        if (mountedRef.current) setNearby(list);
+      },
+      () => {
+        if (mountedRef.current) setNearby([]);
+      },
+    );
+  }, []);
 
   useEffect(() => {
-    let live = true;
-    function read() {
-      const gen = genRef.current;
-      getHubJoin().then(
-        (next) => {
-          if (!live || gen !== genRef.current) return;
-          setJoin(next);
-          setNow(Date.now());
-        },
-        (err) => {
-          if (live && gen === genRef.current) fail(err);
-        },
-      );
-    }
-    function scan() {
-      nearbyShares().then(
-        (list) => {
-          if (live) setNearby(list);
-        },
-        () => {
-          if (live) setNearby([]);
-        },
-      );
-    }
+    mountedRef.current = true;
     read();
     scan();
-    const stopRead = startPoll(read, { intervalMs: REFRESH_MS });
-    const stopScan = startPoll(scan, { intervalMs: REFRESH_MS });
     return () => {
-      live = false;
-      stopRead();
-      stopScan();
+      mountedRef.current = false;
     };
-  }, [fail]);
+  }, [read, scan]);
+
+  usePoll(read, { intervalMs: REFRESH_MS, enabled: Boolean(join?.joined) });
+  usePoll(scan, { intervalMs: REFRESH_MS, enabled: join !== null && !join.joined });
 
   async function step(run: () => Promise<HubJoin>) {
     const gen = ++genRef.current;
@@ -316,31 +329,33 @@ export function CompanionsCard() {
   const [view, setView] = useState<Companions | null>(null);
   const [busy, setBusy] = useState(false);
   const [now, setNow] = useState(() => Date.now());
-  const { note, fail, clear } = useNote();
+  const { note, ok, fail, clear } = useNote();
   const genRef = useRef(0);
+  const mountedRef = useRef(false);
+
+  const read = useCallback(() => {
+    const gen = genRef.current;
+    getCompanions().then(
+      (next) => {
+        if (!mountedRef.current || gen !== genRef.current) return;
+        setView(next);
+        setNow(Date.now());
+      },
+      (err) => {
+        if (mountedRef.current && gen === genRef.current) fail(err);
+      },
+    );
+  }, [fail]);
 
   useEffect(() => {
-    let live = true;
-    function read() {
-      const gen = genRef.current;
-      getCompanions().then(
-        (next) => {
-          if (!live || gen !== genRef.current) return;
-          setView(next);
-          setNow(Date.now());
-        },
-        (err) => {
-          if (live && gen === genRef.current) fail(err);
-        },
-      );
-    }
+    mountedRef.current = true;
     read();
-    const stop = startPoll(read, { intervalMs: COMPANION_REFRESH_MS });
     return () => {
-      live = false;
-      stop();
+      mountedRef.current = false;
     };
-  }, [fail]);
+  }, [read]);
+
+  usePoll(read, { intervalMs: COMPANION_REFRESH_MS, enabled: Boolean(view?.on) });
 
   async function step(run: () => Promise<Companions>) {
     const gen = ++genRef.current;
@@ -367,11 +382,33 @@ export function CompanionsCard() {
         </div>
         {view?.on && view.code && (
           <>
-            <p className="device-code" aria-label="Companion pairing code">
-              {view.code}
-            </p>
+            <div className="device-copy-row">
+              <p className="device-code" aria-label="Companion pairing code">
+                {view.code}
+              </p>
+              <button
+                type="button"
+                className="quiet"
+                aria-label="Copy companion pairing code"
+                disabled={busy}
+                onClick={() => void copyWithNote(view.code, "Copied pairing code.", ok, fail)}
+              >
+                {COPY_SHARE}
+              </button>
+            </div>
             <div className="card-detail-line">{COMPANION_STEP}</div>
-            <code className="card-detail-line">{pairCommand(view)}</code>
+            <div className="device-copy-row">
+              <code className="card-detail-line">{pairCommand(view)}</code>
+              <button
+                type="button"
+                className="quiet"
+                aria-label="Copy pairing command"
+                disabled={busy}
+                onClick={() => void copyWithNote(pairCommand(view), "Copied pairing command.", ok, fail)}
+              >
+                {COPY_SHARE}
+              </button>
+            </div>
           </>
         )}
         <StatusLine note={note} />
@@ -450,60 +487,54 @@ export function Devices({
   const [now, setNow] = useState(() => Date.now());
   const devicesGenRef = useRef(0);
   const shareGenRef = useRef(0);
+  const mountedRef = useRef(false);
 
-  useEffect(() => {
-    let live = true;
-    function read() {
-      const gen = devicesGenRef.current;
-      getDevices().then(
-        (next) => {
-          if (!live || gen !== devicesGenRef.current) return;
-          setDevices(next);
-          setDevicesError(false);
-          setNow(Date.now());
-        },
-        (err) => {
-          if (live && gen === devicesGenRef.current) {
-            setDevicesError(true);
-            fail(err);
-          }
-        },
-      );
-    }
-    read();
-    const stop = startPoll(read, { intervalMs: REFRESH_MS });
-    return () => {
-      live = false;
-      stop();
-    };
+  const readDevices = useCallback(() => {
+    const gen = devicesGenRef.current;
+    getDevices().then(
+      (next) => {
+        if (!mountedRef.current || gen !== devicesGenRef.current) return;
+        setDevices(next);
+        setDevicesError(false);
+        setNow(Date.now());
+      },
+      (err) => {
+        if (mountedRef.current && gen === devicesGenRef.current) {
+          setDevicesError(true);
+          fail(err);
+        }
+      },
+    );
+  }, [fail]);
+
+  const readShare = useCallback(() => {
+    const gen = shareGenRef.current;
+    getShare().then(
+      (next) => {
+        if (!mountedRef.current || gen !== shareGenRef.current) return;
+        setShare(next);
+        setShareError(false);
+      },
+      (err) => {
+        if (mountedRef.current && gen === shareGenRef.current) {
+          setShareError(true);
+          fail(err);
+        }
+      },
+    );
   }, [fail]);
 
   useEffect(() => {
-    let live = true;
-    function read() {
-      const gen = shareGenRef.current;
-      getShare().then(
-        (next) => {
-          if (live && gen === shareGenRef.current) {
-            setShare(next);
-            setShareError(false);
-          }
-        },
-        (err) => {
-          if (live && gen === shareGenRef.current) {
-            setShareError(true);
-            fail(err);
-          }
-        },
-      );
-    }
-    read();
-    const stop = startPoll(read, { intervalMs: REFRESH_MS });
+    mountedRef.current = true;
+    readDevices();
+    readShare();
     return () => {
-      live = false;
-      stop();
+      mountedRef.current = false;
     };
-  }, [fail]);
+  }, [readDevices, readShare]);
+
+  usePoll(readDevices, { intervalMs: REFRESH_MS, enabled: Boolean(devices?.on) });
+  usePoll(readShare, { intervalMs: REFRESH_MS, enabled: Boolean(share?.on) });
 
   async function retryLoad() {
     setRetrying(true);
@@ -623,12 +654,36 @@ export function Devices({
             <>
               <p className="note">{PAIR_STEP}</p>
               <div className="share-join" aria-label="Join details">
-                <p className="share-address" aria-label="Join address">
-                  {share.address}
-                </p>
-                <p className="device-code" aria-label="Pairing code">
-                  {share.code}
-                </p>
+                <div className="device-copy-row">
+                  <p className="share-address" aria-label="Join address">
+                    {share.address}
+                  </p>
+                  {share.address && (
+                    <button
+                      type="button"
+                      className="quiet"
+                      aria-label="Copy address"
+                      disabled={busy}
+                      onClick={() => void copyWithNote(share.address, "Copied address.", ok, fail)}
+                    >
+                      {COPY_SHARE}
+                    </button>
+                  )}
+                </div>
+                <div className="device-copy-row">
+                  <p className="device-code" aria-label="Pairing code">
+                    {share.code}
+                  </p>
+                  <button
+                    type="button"
+                    className="quiet"
+                    aria-label="Copy pairing code"
+                    disabled={busy}
+                    onClick={() => void copyWithNote(share.code, "Copied pairing code.", ok, fail)}
+                  >
+                    {COPY_SHARE}
+                  </button>
+                </div>
               </div>
               {share.otherNetworks.length > 0 && (
                 <div className="other-networks" aria-label={OTHER_NETWORKS}>
@@ -655,13 +710,9 @@ export function Devices({
                     type="button"
                     className="quiet"
                     disabled={busy}
-                    onClick={() => {
-                      const text = shareCopyText(share.address, share.code);
-                      void copyText(text).then((okCopy) => {
-                        if (okCopy) ok(COPIED_SHARE);
-                        else fail("Couldn't copy.");
-                      });
-                    }}
+                    onClick={() =>
+                      void copyWithNote(shareCopyText(share.address, share.code), COPIED_SHARE, ok, fail)
+                    }
                   >
                     {COPY_SHARE}
                   </button>

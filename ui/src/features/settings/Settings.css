@@ -1154,6 +1154,20 @@ label.switch input[type="checkbox"][role="switch"]:disabled {
   gap: var(--space-8) var(--space-12);
 }
 
+.device-copy-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-8);
+}
+
+.device-copy-row > code,
+.device-copy-row > .share-address {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
 .share-address {
   margin: 0;
   font-family: var(--font-mono, ui-monospace, monospace);
