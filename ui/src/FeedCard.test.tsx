@@ -1,4 +1,4 @@
-import { cleanup, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PulsePost } from "./api";
@@ -15,7 +15,7 @@ vi.mock("./external", async (importOriginal) => ({
   ...ext,
 }));
 
-import { CardButtons, FeedCard, type FeedCardProps } from "./FeedCard";
+import { CardButtons, FeedCard, Lightbox, lightboxAlt, type FeedCardProps } from "./FeedCard";
 
 beforeEach(() => {
   api.pulseImage.mockReset();
@@ -284,5 +284,103 @@ describe("FeedCard", () => {
     expect(screen.queryByRole("region")).toBeNull();
     await userEvent.click(screen.getByText(/and/, { selector: ".snippet" }));
     expect(container.querySelector(".feed-card")).not.toHaveClass("open");
+  });
+});
+
+describe("Lightbox zoom, pan, keyboard, alt text, and Reduce motion", () => {
+  it("zooms via buttons and wheel, pans by pointer drag, and resets to scale 1 / offset 0", async () => {
+    reduced(false);
+    const onClose = vi.fn();
+    render(
+      <Lightbox
+        src="data:image/png;base64,AA=="
+        name="cabin.png"
+        alt="Snowy cabin at twilight"
+        onClose={onClose}
+      />,
+    );
+    const dialog = screen.getByRole("dialog", { name: "Image" });
+    const img = within(dialog).getByRole("img", { name: "Snowy cabin at twilight" });
+    expect(img).toHaveAttribute("data-scale", "1");
+    expect(img.style.transform).toBe("translate3d(0px, 0px, 0px) scale(1)");
+    expect(screen.getByTestId("lightbox-scale")).toHaveTextContent("100%");
+
+    await userEvent.click(screen.getByRole("button", { name: "Zoom in" }));
+    await userEvent.click(screen.getByRole("button", { name: "Zoom in" }));
+    expect(img).toHaveAttribute("data-scale", "2");
+    expect(screen.getByTestId("lightbox-scale")).toHaveTextContent("200%");
+    expect(img.style.transform).toBe("translate3d(0px, 0px, 0px) scale(2)");
+
+    // Wheel zoom in and out
+    fireEvent.wheel(dialog, { deltaY: -120 });
+    expect(img).toHaveAttribute("data-scale", "2.5");
+    fireEvent.wheel(dialog, { deltaY: 120 });
+    expect(img).toHaveAttribute("data-scale", "2");
+
+    // Pointer drag pan
+    fireEvent.pointerDown(img, { pointerId: 1, clientX: 100, clientY: 100 });
+    fireEvent.pointerMove(img, { pointerId: 1, clientX: 160, clientY: 70 });
+    fireEvent.pointerUp(img, { pointerId: 1, clientX: 160, clientY: 70 });
+    expect(img.style.transform).toBe("translate3d(60px, -30px, 0px) scale(2)");
+
+    // Reset returns scale to 1 and offset to 0
+    await userEvent.click(screen.getByRole("button", { name: "Reset zoom" }));
+    expect(img).toHaveAttribute("data-scale", "1");
+    expect(img.style.transform).toBe("translate3d(0px, 0px, 0px) scale(1)");
+    expect(screen.getByTestId("lightbox-scale")).toHaveTextContent("100%");
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it("supports keyboard zoom, pan, reset, and Escape to close", async () => {
+    reduced(false);
+    const onClose = vi.fn();
+    render(<Lightbox src="data:image/png;base64,AA==" name="map.png" onClose={onClose} />);
+    const dialog = screen.getByRole("dialog", { name: "Image" });
+    const img = within(dialog).getByRole("img");
+
+    fireEvent.keyDown(dialog, { key: "+" });
+    fireEvent.keyDown(dialog, { key: "=" });
+    expect(img).toHaveAttribute("data-scale", "2");
+
+    fireEvent.keyDown(dialog, { key: "ArrowRight" });
+    fireEvent.keyDown(dialog, { key: "ArrowDown" });
+    expect(img.style.transform).toBe("translate3d(-40px, -40px, 0px) scale(2)");
+
+    fireEvent.keyDown(dialog, { key: "-" });
+    expect(img).toHaveAttribute("data-scale", "1.5");
+
+    fireEvent.keyDown(dialog, { key: "0" });
+    expect(img).toHaveAttribute("data-scale", "1");
+    expect(img.style.transform).toBe("translate3d(0px, 0px, 0px) scale(1)");
+
+    await userEvent.keyboard("{Escape}");
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("uses metadata alt text when provided and a useful non-empty fallback otherwise", async () => {
+    reduced(false);
+    expect(lightboxAlt("Red fox on a cedar log", "fox.png")).toBe("Red fox on a cedar log");
+    expect(lightboxAlt("", "fox.png")).toBe("Image preview: fox.png");
+    expect(lightboxAlt(undefined, "")).toBe("Expanded image preview");
+
+    card(post({ title: "Northern lights forecast", images: ["aurora.jpg"] }));
+    await userEvent.click(await screen.findByRole("button", { name: "Open image 1" }));
+    const box = screen.getByRole("dialog", { name: "Image" });
+    expect(within(box).getByRole("img", { name: "Northern lights forecast" })).toBeVisible();
+  });
+
+  it("disables zoom animation when Reduce motion is enabled", async () => {
+    reduced(true);
+    document.documentElement.dataset.reduceMotion = "true";
+    try {
+      render(<Lightbox src="data:image/png;base64,AA==" name="a.png" onClose={vi.fn()} />);
+      const img = screen.getByRole("img");
+      expect(img.style.transition).toBe("none");
+      await userEvent.click(screen.getByRole("button", { name: "Zoom in" }));
+      expect(img).toHaveAttribute("data-scale", "1.5");
+      expect(img.style.transition).toBe("none");
+    } finally {
+      delete document.documentElement.dataset.reduceMotion;
+    }
   });
 });

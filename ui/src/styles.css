@@ -5538,19 +5538,50 @@ a.feed-title:focus-visible {
   border-radius: 8px;
 }
 
-.lightbox-buttons {
+.lightbox-stage {
+  flex: 1 1 auto;
+  min-height: 0;
+  width: 100%;
   display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+
+.lightbox-stage img {
+  max-height: 100%;
+}
+
+.lightbox-buttons {
+  position: relative;
+  z-index: 1;
+  flex-shrink: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
   gap: 8px;
 }
 
 .lightbox-buttons .button,
-.lightbox-buttons button {
+.lightbox-buttons button,
+.lightbox-scale {
   background: var(--panel);
   color: var(--text);
   border: 1px solid var(--border);
   border-radius: 8px;
   padding: 8px 12px;
   text-decoration: none;
+}
+
+.lightbox-scale {
+  color: var(--muted);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  :root:not([data-reduce-motion="true"]) .lightbox img:not([data-dragging="true"]) {
+    transition: transform var(--t-fast) var(--ease-out);
+  }
 }
 
 .feed-foot button span {
@@ -6208,6 +6239,10 @@ a.feed-title:focus-visible {
 
 /* People who ask for less motion get none: state changes still happen, instantly. */
 @media (prefers-reduced-motion: reduce) {
+  .lightbox img {
+    transition: none;
+  }
+
   *,
   *::before,
   *::after {
