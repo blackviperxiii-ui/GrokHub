@@ -20,6 +20,7 @@ import {
   startShare,
   stopCompanions,
   stopShare,
+  syncFleetPeer,
   unpairSharePeer,
   type Companion,
   type Companions,
@@ -83,7 +84,13 @@ export function joinLine(join: HubJoin, now: number): string {
 }
 
 /** Devices → Join another computer: pair with its share and send this computer's card. */
-export function JoinCard({ scanKey = 0 }: { scanKey?: number }) {
+export function JoinCard({
+  scanKey = 0,
+  onChanged,
+}: {
+  scanKey?: number;
+  onChanged?: () => void;
+}) {
   const [join, setJoin] = useState<HubJoin | null>(null);
   const [address, setAddress] = useState("");
   const [code, setCode] = useState("");
@@ -145,8 +152,25 @@ export function JoinCard({ scanKey = 0 }: { scanKey?: number }) {
       setCfAccessId("");
       setCfAccessSecret("");
       clear();
+      onChanged?.();
     } catch (err) {
       fail(err);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleSyncNow(hubId: string) {
+    setBusy(true);
+    try {
+      await syncFleetPeer(hubId);
+      setNow(Date.now());
+      clear();
+      read();
+      onChanged?.();
+    } catch (err) {
+      fail(err);
+      onChanged?.();
     } finally {
       setBusy(false);
     }
@@ -249,9 +273,19 @@ export function JoinCard({ scanKey = 0 }: { scanKey?: number }) {
           <StatusLine note={note} />
           <div className="card-buttons">
             {join?.joined ? (
-              <button type="button" className="quiet" disabled={busy} onClick={() => void step(leaveHub)}>
-                Leave
-              </button>
+              <>
+                <button
+                  type="button"
+                  className="quiet"
+                  disabled={busy}
+                  onClick={() => void handleSyncNow(join.joined!.hubId)}
+                >
+                  Sync now
+                </button>
+                <button type="button" className="quiet" disabled={busy} onClick={() => void step(leaveHub)}>
+                  Leave
+                </button>
+              </>
             ) : (
               <button type="button" disabled>
                 Join
@@ -529,6 +563,7 @@ export function Devices({
   const [share, setShare] = useState<Share | null>(null);
   const [task, setTask] = useState("");
   const [scanKey, setScanKey] = useState(0);
+  const [linksKey, setLinksKey] = useState(0);
   const [devices, setDevices] = useState<Shape | null>(null);
   const { note, ok, fail, clear } = useNote();
   const [devicesError, setDevicesError] = useState(false);
@@ -820,8 +855,8 @@ export function Devices({
             void getShare().then(setShare, () => {});
           }}
         />
-        <JoinCard scanKey={scanKey} />
-        <FleetLinksCard />
+        <JoinCard scanKey={scanKey} onChanged={() => setLinksKey((k) => k + 1)} />
+        <FleetLinksCard refreshKey={scanKey + linksKey} />
       </section>
       <div className="devices-overview">
         <div className="card device" aria-label="This computer">

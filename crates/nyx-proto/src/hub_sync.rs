@@ -44,7 +44,30 @@ pub struct AmrSyncEdge {
     pub rel: String,
 }
 
-/// Incremental AMR delta emitted by `/v1/sync/delta?since=<cursor>`.
+/// One user skill (`skills/<name>/SKILL.md`) carried inside an E2EE sync delta.
+/// The receiving device MUST validate via `nyx_core::skill::verify_and_record_skill`
+/// before activation and quarantine any failing skill.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillSyncRecord {
+    pub name: String,
+    pub skill_md: String,
+    pub updated_ms: u64,
+    pub enabled: bool,
+    #[serde(default)]
+    pub archived: bool,
+}
+
+/// One allowlisted `app.json` preference entry carried inside an E2EE sync delta.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncPrefEntry {
+    pub key: String,
+    pub value: Value,
+    pub updated_ms: u64,
+}
+
+/// Incremental encrypted sync delta emitted by `/v1/sync/delta?since=<cursor>`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct AmrDelta {
@@ -56,11 +79,18 @@ pub struct AmrDelta {
     pub nodes: Vec<AmrSyncNode>,
     #[serde(default)]
     pub edges: Vec<AmrSyncEdge>,
+    #[serde(default)]
+    pub skills: Vec<SkillSyncRecord>,
+    #[serde(default)]
+    pub prefs: Vec<SyncPrefEntry>,
 }
 
 impl AmrDelta {
     pub fn is_empty(&self) -> bool {
-        self.nodes.is_empty() && self.edges.is_empty()
+        self.nodes.is_empty()
+            && self.edges.is_empty()
+            && self.skills.is_empty()
+            && self.prefs.is_empty()
     }
 }
 
@@ -76,6 +106,12 @@ pub struct AmrMergeSummary {
     #[serde(default)]
     pub backup_dir: Option<String>,
     pub skipped_locked: usize,
+    #[serde(default)]
+    pub skills_synced: usize,
+    #[serde(default)]
+    pub skills_quarantined: usize,
+    #[serde(default)]
+    pub prefs_synced: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -275,6 +311,8 @@ mod tests {
                 to: "fact-tea".into(),
                 rel: "supersedes".into(),
             }],
+            skills: vec![],
+            prefs: vec![],
         };
         assert!(!delta.is_empty());
         let raw = serde_json::to_string(&delta).unwrap();

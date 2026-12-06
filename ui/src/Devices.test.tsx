@@ -17,6 +17,7 @@ const api = vi.hoisted(() => ({
   joinHub: vi.fn<(address: string, code: string) => Promise<HubJoin>>(),
   leaveHub: vi.fn<() => Promise<HubJoin>>(),
   getFleetLinks: vi.fn<() => Promise<FleetLink[]>>(),
+  syncFleetPeer: vi.fn<(hubId: string) => Promise<FleetLink[]>>(),
   unpairFleetPeer: vi.fn<(hubId: string) => Promise<FleetLink[]>>(),
   getFleetService: vi.fn<() => Promise<FleetServiceView>>(),
   setFleetService: vi.fn<(on: boolean) => Promise<FleetServiceView>>(),
@@ -178,6 +179,7 @@ describe("Devices", () => {
     api.leaveHub.mockReset();
     api.getHubJoin.mockResolvedValue(NOT_JOINED);
     api.getFleetLinks.mockReset();
+    api.syncFleetPeer.mockReset();
     api.unpairFleetPeer.mockReset();
     api.getFleetService.mockReset();
     api.setFleetService.mockReset();
@@ -764,5 +766,45 @@ describe("Devices", () => {
     expect(within(joinCard).getByText("Using Host GPU")).toBeInTheDocument();
     const linksList = await screen.findByLabelText("Fleet links");
     expect(within(linksList).getByText("Using Host GPU")).toBeInTheDocument();
+  });
+
+  it("triggers immediate peer sync from Joined computer and shows Fleet links sync and revoke controls", async () => {
+    const link: FleetLink = {
+      hubId: "d-desk",
+      hubName: "Desk",
+      address: "192.168.1.20:18766",
+      transport: "LAN",
+      status: "connected",
+      lastSeenAt: NOW - 30_000,
+      lastError: null,
+      lastSyncAt: null,
+      lastSyncError: null,
+      syncState: "idle",
+      quarantinedSkills: [],
+    };
+    const syncedLink: FleetLink = {
+      ...link,
+      lastSyncAt: NOW,
+      syncState: "synced",
+      quarantinedSkills: ["evil-skill"],
+    };
+    api.getDevices.mockResolvedValue(OFF);
+    api.getHubJoin.mockResolvedValue(JOINED);
+    api.getFleetLinks.mockResolvedValueOnce([link]).mockResolvedValue([syncedLink]);
+    api.syncFleetPeer.mockResolvedValue([syncedLink]);
+
+    render(<Devices onOpenWebAccess={() => {}} />);
+
+    const joinCard = await screen.findByLabelText("Join");
+    const syncBtn = await within(joinCard).findByRole("button", { name: "Sync now" });
+    const fleetList = await screen.findByRole("list", { name: "Fleet links" });
+    expect(fleetList).toHaveTextContent("Sync: Waiting to sync");
+    expect(within(fleetList).getByRole("button", { name: "Revoke" })).toBeInTheDocument();
+
+    await userEvent.click(syncBtn);
+    expect(api.syncFleetPeer).toHaveBeenCalledWith("d-desk");
+    expect(await screen.findByRole("list", { name: "Fleet links" })).toHaveTextContent(
+      "Quarantined 1 unverified skill: evil-skill",
+    );
   });
 });
