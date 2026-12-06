@@ -40,13 +40,8 @@ export default defineConfig(({ command, mode }) => {
   const env = loadEnv(mode, ".", "");
   const isAnalyze = command === "build" && (mode === "analyze" || env.ANALYZE === "1");
   const isReactScanEnabled = command === "serve" && env.VITE_REACT_SCAN === "1";
-  const isDevOverlay =
-    (command === "serve" && mode !== "test") || mode === "development" || env.TAURI_ENV_DEBUG === "true";
 
   return {
-    define: {
-      __NYX_DEV_OVERLAY__: JSON.stringify(isDevOverlay),
-    },
     plugins: [
       react({
         // React Compiler (the native oxc port), only on components marked "use memo".

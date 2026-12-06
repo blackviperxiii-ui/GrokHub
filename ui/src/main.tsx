@@ -1,4 +1,4 @@
-import { lazy, StrictMode, Suspense } from "react";
+import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { hideBrowserMenu } from "./browserMenu";
 import { ErrorBoundary, installGlobalErrorReporting } from "./features/error-reports/ErrorBoundary";
@@ -12,11 +12,6 @@ applyHostOs();
 hideBrowserMenu(document);
 installGlobalErrorReporting();
 
-const DevOverlay =
-  __NYX_DEV_OVERLAY__ && import.meta.env.VITE_PHONE_SMOKE !== "1" && import.meta.env.VITE_AGENTATION !== "0"
-    ? lazy(() => import("./DevOverlay"))
-    : null;
-
 const root = document.getElementById("root");
 if (root) {
   createRoot(root).render(
@@ -24,11 +19,6 @@ if (root) {
       <ErrorBoundary label="App">
         <Root />
       </ErrorBoundary>
-      {DevOverlay && (
-        <Suspense fallback={null}>
-          <DevOverlay />
-        </Suspense>
-      )}
     </StrictMode>,
   );
 }
