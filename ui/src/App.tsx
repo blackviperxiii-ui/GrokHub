@@ -62,6 +62,7 @@ import {
 } from "./notices";
 import { Chat, newConversationId, type Prefill } from "./Chat";
 import { useChipRow } from "./Chips";
+import { MicPrivacyIndicator } from "./MicPrivacyIndicator";
 import { RecordIndicator } from "./RecordIndicator";
 import { HALT_DONE, HALT_FAILED, HaltButton, HaltNote, haltShown, isHaltKey } from "./Halt";
 import { NO_SOURCES, Palette, type PaletteAction } from "./Palette";
@@ -1104,6 +1105,11 @@ export function App() {
               setView("workboard");
             }}
           />
+          {canHalt && (
+            <MicPrivacyIndicator
+              onOpenSettings={() => run({ kind: "settings", section: "localAi" })}
+            />
+          )}
           {canHalt && (
             <RecordIndicator
               onEvent={(event) =>

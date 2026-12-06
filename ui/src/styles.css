@@ -10030,6 +10030,55 @@ fieldset.channel label {
   }
 }
 
+/* Always-on wake word privacy indicator in the top bar. */
+.mic-privacy-indicator {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--font-caption);
+  white-space: nowrap;
+}
+
+.mic-privacy-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--ok) 45%, var(--line));
+  background: color-mix(in srgb, var(--ok) 12%, var(--surface));
+  color: var(--text);
+  font-size: var(--font-caption);
+  line-height: var(--lh-caption);
+}
+
+.mic-privacy-indicator[data-phase="in_turn"] .mic-privacy-badge {
+  border-color: color-mix(in srgb, var(--amber) 55%, var(--line));
+  background: color-mix(in srgb, var(--amber) 14%, var(--surface));
+}
+
+.mic-privacy-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex: none;
+  background: var(--ok);
+}
+
+.mic-privacy-indicator[data-phase="in_turn"] .mic-privacy-dot {
+  background: var(--amber);
+}
+
+.mic-privacy-dot.is-paused {
+  background: var(--muted);
+}
+
+.mic-privacy-stop {
+  padding: 4px 8px;
+  font-size: var(--font-caption);
+  line-height: var(--lh-caption);
+}
+
 /* Settings → PC helpers, files and printers: each helper's extras sit under
    its own note, and the next helper starts a step lower. */
 .pc-files > * + * {

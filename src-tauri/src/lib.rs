@@ -3862,18 +3862,26 @@ async fn meetings_act(
 }
 
 #[tauri::command]
-async fn get_wake_word(state: State<'_, ShellState>) -> Result<wake_word::Page, String> {
+async fn get_wake_word(
+    app: AppHandle,
+    state: State<'_, ShellState>,
+) -> Result<wake_word::Page, String> {
     let dir = state.config_dir.clone();
-    off_main(move || wake_word::load(&dir)).await?
+    let page = off_main(move || wake_word::load(&dir)).await??;
+    os_extras::sync_tray_wake(&app, page.listening_active);
+    Ok(page)
 }
 
 #[tauri::command]
 async fn wake_word_act(
+    app: AppHandle,
     state: State<'_, ShellState>,
     act: wake_word::Act,
 ) -> Result<wake_word::Page, String> {
     let dir = state.config_dir.clone();
-    off_main(move || wake_word::act(&dir, act)).await?
+    let page = off_main(move || wake_word::act(&dir, act)).await??;
+    os_extras::sync_tray_wake(&app, page.listening_active);
+    Ok(page)
 }
 
 /// Feed one on-device transcript snippet into the wake matcher. Must not be

@@ -85,6 +85,9 @@ pub struct Page {
     pub default_profile: String,
     pub phase: String,
     pub voice_busy: bool,
+    pub allow_in_games: bool,
+    pub game_muted: bool,
+    pub listening_active: bool,
     /// Built-in defaults shown when the saved lists are empty.
     pub default_phrases: Vec<String>,
     pub default_stop: Vec<String>,
@@ -119,6 +122,7 @@ pub enum Act {
     SetAllowInGames { on: bool },
     Arm,
     Disarm,
+    EndTurn,
     SetVoiceBusy { busy: bool },
 }
 
@@ -140,6 +144,13 @@ fn phase_label(phase: WakePhase) -> &'static str {
 
 fn page_of(listen: &WakeListener) -> Page {
     let cfg = &listen.config;
+    let game_muted = OsGameState.game_active() && !cfg.allow_in_games;
+    let listening_active = cfg.consent.mic
+        && cfg.enabled
+        && listen.phase() != WakePhase::Off
+        && !listen.voice_busy()
+        && !game_muted
+        && !OsPower.on_battery();
     Page {
         mic_consent: cfg.consent.mic,
         enabled: cfg.enabled,
@@ -156,6 +167,9 @@ fn page_of(listen: &WakeListener) -> Page {
         default_profile: cfg.default_profile.clone(),
         phase: phase_label(listen.phase()).to_string(),
         voice_busy: listen.voice_busy(),
+        allow_in_games: cfg.allow_in_games,
+        game_muted,
+        listening_active,
         default_phrases: effective_phrases(&WakeConfig::default()),
         default_stop: effective_stop(&WakeConfig::default()),
         privacy: "Wake listening stays on this computer. Mic access is opt-in; audio for wake matching is never sent to the cloud."
@@ -273,6 +287,9 @@ pub fn act(config_dir: &Path, act: Act) -> Result<Page, String> {
                 listen.disarm();
                 vad_gate().clear_audio();
             }
+            Act::EndTurn => {
+                listen.finish_turn();
+            }
             Act::SetVoiceBusy { busy } => {
                 VOICE_BUSY.store(busy, Ordering::SeqCst);
                 listen.set_voice_busy(busy);
@@ -300,6 +317,17 @@ pub fn feed_local(config_dir: &Path, text: &str) -> Result<FeedResult, String> {
         let action = listen.feed(text).map_err(|e| e.to_string())?;
         Ok(feed_view(action, listen.phase()))
     })
+}
+
+/// Snapshot the RAM-only 500 ms pre-roll ring buffer for handoff into [`crate::voice_live::Live`].
+pub fn snapshot_pre_roll() -> Vec<i16> {
+    vad_gate().turn_or_pre_roll()
+}
+
+/// Return the wake listener from [`WakePhase::InTurn`] back to [`WakePhase::Armed`]
+/// once a hands-free turn finishes or is stopped.
+pub fn end_turn(config_dir: &Path) -> Result<Page, String> {
+    act(config_dir, Act::EndTurn)
 }
 
 /// Source of foreground game / exclusive fullscreen state (`local_governor` / `game_watch`).
@@ -924,13 +952,19 @@ mod tests {
         assert_eq!(out.paused_reason, Some(WakePauseReason::Cooldown));
 
         // 4. Opt-in allow_in_games = true + after cooldown (t=3_600) -> triggers even with game = true.
-        act(&root, Act::SetAllowInGames { on: true }).unwrap();
+        let page = act(&root, Act::SetAllowInGames { on: true }).unwrap();
+        assert!(page.allow_in_games);
         game.0.store(true, Ordering::SeqCst);
         let _ = push_pcm_acoustic_with(&root, &preroll, 3_550, &power, &game, &mut engine)
             .expect("preroll 2");
         let out = push_pcm_acoustic_with(&root, &speech, 3_600, &power, &game, &mut engine)
             .expect("allowed in game");
         assert_eq!(out.feed.kind, "start_turn");
+        assert_eq!(out.feed.phase, "in_turn");
+        assert!(!snapshot_pre_roll().is_empty());
+
+        let finished = end_turn(&root).unwrap();
+        assert_eq!(finished.phase, "armed");
 
         reset_listener();
         let _ = std::fs::remove_dir_all(&root);

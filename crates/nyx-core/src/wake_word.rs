@@ -181,6 +181,22 @@ impl WakeListener {
         }
     }
 
+    /// Return from [`WakePhase::InTurn`] back to [`WakePhase::Armed`] once the
+    /// hands-free turn finishes or is cancelled, provided mic consent and
+    /// listening remain enabled.
+    pub fn finish_turn(&mut self) {
+        if self.phase == WakePhase::InTurn {
+            if self.config.consent.mic
+                && self.config.enabled
+                && !effective_phrases(&self.config).is_empty()
+            {
+                self.phase = WakePhase::Armed;
+            } else {
+                self.phase = WakePhase::Off;
+            }
+        }
+    }
+
     /// Feed one **on-device** transcript snippet. Cloud STT must never call this.
     pub fn feed(&mut self, text: &str) -> Result<WakeAction, &'static str> {
         self.feed_local(text)
@@ -653,6 +669,21 @@ impl WakeVadGate {
 
     pub fn last_vad_prob(&self) -> f32 {
         self.detector.last_vad_prob()
+    }
+
+    /// Snapshot of the RAM-only 500 ms pre-roll ring buffer.
+    pub fn pre_roll_samples(&self) -> Vec<i16> {
+        self.ring.snapshot()
+    }
+
+    /// Best-available pre-roll + speech snapshot for wake-to-turn splicing.
+    pub fn turn_or_pre_roll(&self) -> Vec<i16> {
+        let turn = self.detector.turn_audio_snapshot();
+        if turn.len() >= PRE_ROLL_SAMPLES {
+            turn
+        } else {
+            self.ring.snapshot()
+        }
     }
 
     /// Push a block of 16 kHz mono PCM samples. Downstream `run_kws` is invoked

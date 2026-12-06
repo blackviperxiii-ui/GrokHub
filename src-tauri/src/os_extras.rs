@@ -7,7 +7,7 @@
 //! session bus on Linux) the plugin drops it and the turn carries on.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use nyx_agent::PermAnswer;
@@ -164,6 +164,7 @@ pub fn decide_delivery(input: DeliveryInput) -> DeliveryDecision {
 }
 
 static UNREAD_COUNT: AtomicUsize = AtomicUsize::new(0);
+static WAKE_LISTENING: AtomicBool = AtomicBool::new(false);
 
 /// Current count of unread background notifications shown on the tray tooltip.
 #[cfg(test)]
@@ -181,10 +182,29 @@ pub fn tray_tooltip(unread: usize) -> String {
     }
 }
 
+/// Tray tooltip string reflecting both unread notifications and active local
+/// always-on mic listening.
+pub fn tray_tooltip_with_mic(unread: usize, wake_listening: bool) -> String {
+    let base = tray_tooltip(unread);
+    if wake_listening {
+        format!("{base} • Mic listening locally")
+    } else {
+        base
+    }
+}
+
 fn sync_tray_unread(app: &AppHandle, count: usize) {
     if let Some(tray) = app.tray_by_id("main") {
-        let _ = tray.set_tooltip(Some(tray_tooltip(count)));
+        let wake = WAKE_LISTENING.load(Ordering::Relaxed);
+        let _ = tray.set_tooltip(Some(tray_tooltip_with_mic(count, wake)));
     }
+}
+
+/// Update the tray tooltip with whether the always-on local mic gate is
+/// actively listening.
+pub fn sync_tray_wake(app: &AppHandle, wake_listening: bool) {
+    WAKE_LISTENING.store(wake_listening, Ordering::Relaxed);
+    sync_tray_unread(app, UNREAD_COUNT.load(Ordering::Relaxed));
 }
 
 /// Increments the tray unread badge when a background notification fires.
@@ -1298,6 +1318,14 @@ mod tests {
         assert_eq!(unread_count(), 2);
         UNREAD_COUNT.store(0, Ordering::Relaxed);
         assert_eq!(unread_count(), 0);
+        assert_eq!(
+            tray_tooltip_with_mic(0, true),
+            format!("{product} • Mic listening locally")
+        );
+        assert_eq!(
+            tray_tooltip_with_mic(2, true),
+            format!("{product} • 2 unread • Mic listening locally")
+        );
     }
 
     #[test]
@@ -1323,7 +1351,10 @@ mod tests {
         })
         .unwrap();
         assert!(migrated);
-        assert!(!old_desktop.exists(), "legacy Loadout entry should be removed");
+        assert!(
+            !old_desktop.exists(),
+            "legacy Loadout entry should be removed"
+        );
         assert!(new_desktop.is_file(), "Nyx Agent entry should be written");
 
         // Disabling removes the new entry cleanly leaving zero app entries.

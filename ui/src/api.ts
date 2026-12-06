@@ -785,6 +785,9 @@ export interface WakeWordPage {
   defaultProfile: string;
   phase: string;
   voiceBusy: boolean;
+  allowInGames: boolean;
+  gameMuted: boolean;
+  listeningActive: boolean;
   defaultPhrases: string[];
   defaultStop: string[];
   privacy: string;
@@ -797,8 +800,10 @@ export type WakeWordAct =
   | { kind: "setStopPhrases"; phrases: string[] }
   | { kind: "setRoutes"; routes: WakeWordRoute[] }
   | { kind: "setDefaultProfile"; profileId: string }
+  | { kind: "setAllowInGames"; on: boolean }
   | { kind: "arm" }
   | { kind: "disarm" }
+  | { kind: "endTurn" }
   | { kind: "setVoiceBusy"; busy: boolean };
 
 export interface WakeWordFeedResult {

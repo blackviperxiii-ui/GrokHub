@@ -491,6 +491,22 @@ impl TurnDetector {
         self.pre_roll.iter().copied().collect()
     }
 
+    /// Seed the RAM pre-roll buffer with up to [`PRE_ROLL_SAMPLES`] (`500 ms`)
+    /// from the wake-word gate so the next speech onset seamlessly preserves
+    /// the lead-in audio.
+    pub fn seed_pre_roll(&mut self, samples_in: &[i16]) {
+        self.pre_roll.clear();
+        let cap = samples(PRE_ROLL_MS);
+        let tail = if samples_in.len() > cap {
+            &samples_in[samples_in.len() - cap..]
+        } else {
+            samples_in
+        };
+        for &s in tail {
+            self.pre_roll.push_back(s);
+        }
+    }
+
     /// Snapshot of the turn audio captured so far (500 ms pre-roll + speech).
     pub fn turn_audio_snapshot(&self) -> Vec<i16> {
         let mut out = self.turn.clone();
