@@ -42,7 +42,7 @@ async function main() {
     child = spawn(process.execPath, [VITE, "--host", "127.0.0.1", "--port", String(PORT), "--strictPort"], {
       cwd: ROOT,
       stdio: "ignore",
-      env: { ...process.env, BROWSER: "none", VITE_AGENTATION: "0" },
+      env: { ...process.env, BROWSER: "none" },
     });
     for (let i = 0; i < 60; i++) {
       if (await viteUp()) break;

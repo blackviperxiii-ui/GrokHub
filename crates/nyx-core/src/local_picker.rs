@@ -476,22 +476,39 @@ pub fn quick_floor(p: &Profile) -> f64 {
 /// then take the best `quality x speed ^ SPEED_WEIGHT`; a tie goes to the
 /// faster. The router steps up to a more capable model on disk when a task
 /// needs it, so the default doesn't have to be the biggest that fits.
+#[derive(Clone, Copy)]
+struct DefaultCandidate {
+    id: &'static str,
+    speed: f64,
+    quality: u8,
+    official: bool,
+}
+
+fn narrow_candidates(
+    from: Vec<DefaultCandidate>,
+    keep: impl Fn(&DefaultCandidate) -> bool,
+) -> Vec<DefaultCandidate> {
+    let kept: Vec<_> = from.iter().copied().filter(&keep).collect();
+    if kept.is_empty() {
+        from
+    } else {
+        kept
+    }
+}
+
 fn recommended_default(
     picks: &[Pick],
     floor: f64,
     speed: impl Fn(&LocalModel) -> f64,
 ) -> Option<&'static str> {
-    let pool: Vec<(&'static str, f64, u8, bool)> = picks
+    let pool = picks
         .iter()
         .filter(|x| matches!(x.bucket, Bucket::Fast | Bucket::Ok) && !x.model.optional)
-        .map(|x| {
-            let q = crate::local_skills::resolved(x.model).quality;
-            (
-                x.model.id,
-                speed(x.model),
-                q,
-                crate::local_setup::is_official_build(x.model),
-            )
+        .map(|x| DefaultCandidate {
+            id: x.model.id,
+            speed: speed(x.model),
+            quality: crate::local_skills::resolved(x.model).quality,
+            official: crate::local_setup::is_official_build(x.model),
         })
         .collect();
     best_default(pool, floor)
@@ -504,37 +521,30 @@ pub fn default_among(p: &Profile, models: &[&'static LocalModel]) -> Option<&'st
     let pool = models
         .iter()
         .filter(|m| m.is_chat() && !m.optional)
-        .map(|m| {
-            (
-                m.id,
-                speed_here(p, m, None),
-                crate::local_skills::resolved(m).quality,
-                crate::local_setup::is_official_build(m),
-            )
+        .map(|m| DefaultCandidate {
+            id: m.id,
+            speed: speed_here(p, m, None),
+            quality: crate::local_skills::resolved(m).quality,
+            official: crate::local_setup::is_official_build(m),
         })
         .collect();
     let id = best_default(pool, quick_floor(p))?;
     models.iter().copied().find(|m| m.id == id)
 }
 
-fn best_default(pool: Vec<(&'static str, f64, u8, bool)>, floor: f64) -> Option<&'static str> {
-    let narrowed = |keep: &dyn Fn(&(&'static str, f64, u8, bool)) -> bool,
-                    from: Vec<(&'static str, f64, u8, bool)>| {
-        let kept: Vec<_> = from.iter().copied().filter(|r| keep(r)).collect();
-        if kept.is_empty() {
-            from
-        } else {
-            kept
-        }
-    };
-    let pool = narrowed(&|r| r.3, pool);
-    let pool = narrowed(&|r| r.1 >= floor, pool);
-    let pool = narrowed(&|r| r.2 >= CAPABLE_QUALITY, pool);
+fn best_default(pool: Vec<DefaultCandidate>, floor: f64) -> Option<&'static str> {
+    let pool = narrow_candidates(pool, |r| r.official);
+    let pool = narrow_candidates(pool, |r| r.speed >= floor);
+    let pool = narrow_candidates(pool, |r| r.quality >= CAPABLE_QUALITY);
     let value =
-        |r: &(&'static str, f64, u8, bool)| f64::from(r.2) * r.1.max(0.0).powf(SPEED_WEIGHT);
+        |r: &DefaultCandidate| f64::from(r.quality) * r.speed.max(0.0).powf(SPEED_WEIGHT);
     pool.into_iter()
-        .max_by(|a, b| value(a).total_cmp(&value(b)).then(a.1.total_cmp(&b.1)))
-        .map(|r| r.0)
+        .max_by(|a, b| {
+            value(a)
+                .total_cmp(&value(b))
+                .then(a.speed.total_cmp(&b.speed))
+        })
+        .map(|r| r.id)
 }
 
 fn rate(p: &Profile, m: &LocalModel, bench: Option<&BenchEntry>) -> (Bucket, String) {

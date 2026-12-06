@@ -124,11 +124,9 @@ fn looks_like_tool_id(token: &str) -> bool {
 pub fn plain_tool_words(id: &str) -> String {
     let id = id.trim().trim_matches('`');
     let body = if let Some((server, rest)) = id.split_once("__") {
-        let rest = rest
-            .strip_prefix(&format!("{server}-"))
+        rest.strip_prefix(&format!("{server}-"))
             .or_else(|| rest.strip_prefix(&format!("{server}_")))
-            .unwrap_or(rest);
-        rest
+            .unwrap_or(rest)
     } else {
         id
     };
