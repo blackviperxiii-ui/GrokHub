@@ -1,16 +1,18 @@
-import { useEffect, useEffectEvent, useRef, useState, type CSSProperties } from "react";
+import { useEffect, useEffectEvent, useRef, useState, type CSSProperties, type RefObject } from "react";
 import { FileStack, Images } from "lucide-react";
 import {
   battlenetOpenFolder,
   battlenetPlay,
   chatMedia,
   chatPicture,
+  chatPictureThumb,
   getBattlenet,
   getImagine,
   getLibrary,
   getMission,
   imagineCancel,
   imagineImage,
+  imagineThumb,
   libraryCover,
   libraryPlay,
   listChatArtifacts,
@@ -61,6 +63,7 @@ export const NO_STEAM = "Steam isn't installed on this computer, or its library 
 export const NO_GAMES = "No Steam or Battle.net games are installed yet.";
 export const NO_MATCH = "No games match.";
 export const NO_OBJECTIVE = "No open mission names a game yet.";
+export const GALLERY_PAGE_SIZE = 60;
 export const CREATIONS_EMPTY =
   "Nothing saved yet. Images and videos you save from Chat, and living wall covers, show up here.";
 export const ARTIFACTS_EMPTY =
@@ -211,22 +214,14 @@ function Art({
   );
 }
 
-function Tile({
-  tile,
-  src,
-  picked,
-  onPick,
-  onWant,
-}: {
-  tile: LibraryTile;
-  src: string | null | undefined;
-  picked: boolean;
-  onPick: () => void;
-  onWant: () => void;
-}) {
-  const ref = useRef<HTMLButtonElement>(null);
-  const want = useEffectEvent(onWant);
+function useNearViewport(
+  ref: RefObject<Element | null>,
+  onVisible: () => void,
+  enabled = true,
+) {
+  const want = useEffectEvent(onVisible);
   useEffect(() => {
+    if (!enabled) return;
     const el = ref.current;
     if (!el || typeof IntersectionObserver === "undefined") {
       want();
@@ -243,7 +238,24 @@ function Tile({
     );
     seen.observe(el);
     return () => seen.disconnect();
-  }, []);
+  }, [enabled, ref]);
+}
+
+function Tile({
+  tile,
+  src,
+  picked,
+  onPick,
+  onWant,
+}: {
+  tile: LibraryTile;
+  src: string | null | undefined;
+  picked: boolean;
+  onPick: () => void;
+  onWant: () => void;
+}) {
+  const ref = useRef<HTMLButtonElement>(null);
+  useNearViewport(ref, onWant);
   return (
     <li>
       <button
@@ -281,11 +293,14 @@ function companionTarget(tile: LibraryTile): CompanionTarget {
 }
 
 function CreationThumb({ tile, onOpen }: { tile: ImagineTile; onOpen: () => void }) {
+  const ref = useRef<HTMLButtonElement>(null);
+  const [near, setNear] = useState(false);
   const [src, setSrc] = useState("");
+  useNearViewport(ref, () => setNear(true), !tile.video);
   useEffect(() => {
-    if (tile.video || typeof imagineImage !== "function") return;
+    if (!near || tile.video || typeof imagineThumb !== "function") return;
     let live = true;
-    imagineImage(tile.name).then(
+    imagineThumb(tile.name).then(
       (url) => {
         if (live) setSrc(url);
       },
@@ -294,11 +309,17 @@ function CreationThumb({ tile, onOpen }: { tile: ImagineTile; onOpen: () => void
     return () => {
       live = false;
     };
-  }, [tile.name, tile.video]);
+  }, [near, tile.name, tile.video]);
   const label = tile.title || tile.prompt || "Saved creation";
   return (
     <li className={tile.tall ? "imagine-tile tall" : "imagine-tile"}>
-      <button type="button" className="media-item" aria-label={`Open ${label}`} onClick={onOpen}>
+      <button
+        ref={ref}
+        type="button"
+        className="media-item"
+        aria-label={`Open ${label}`}
+        onClick={onOpen}
+      >
         {tile.video ? (
           <span className="imagine-video" aria-hidden="true">
             ▶ Video
@@ -350,11 +371,14 @@ function ArtifactThumb({
   item: ChatArtifact;
   onOpen: () => void;
 }) {
+  const ref = useRef<HTMLButtonElement>(null);
+  const [near, setNear] = useState(false);
   const [src, setSrc] = useState("");
+  useNearViewport(ref, () => setNear(true), item.kind === "image");
   useEffect(() => {
-    if (item.kind !== "image" || typeof chatPicture !== "function") return;
+    if (!near || item.kind !== "image" || typeof chatPictureThumb !== "function") return;
     let live = true;
-    chatPicture(item.path).then(
+    chatPictureThumb(item.path).then(
       (url) => {
         if (live) setSrc(url);
       },
@@ -363,9 +387,15 @@ function ArtifactThumb({
     return () => {
       live = false;
     };
-  }, [item.kind, item.path]);
+  }, [near, item.kind, item.path]);
   return (
-    <button type="button" className="media-item" aria-label={`Open ${item.name}`} onClick={onOpen}>
+    <button
+      ref={ref}
+      type="button"
+      className="media-item"
+      aria-label={`Open ${item.name}`}
+      onClick={onOpen}
+    >
       {item.kind === "video" ? (
         <span className="imagine-video" aria-hidden="true">
           ▶ Video
@@ -381,6 +411,28 @@ function ArtifactThumb({
   );
 }
 
+function GalleryMore({
+  shown,
+  total,
+  onMore,
+}: {
+  shown: number;
+  total: number;
+  onMore: () => void;
+}) {
+  if (shown >= total) return null;
+  return (
+    <div className="library-creations-status">
+      <button type="button" className="quiet" onClick={onMore}>
+        Show more
+      </button>
+      <span className="card-status">
+        Showing {shown} of {total}
+      </span>
+    </div>
+  );
+}
+
 function ArtifactsGallery({
   query,
   onOpenChat,
@@ -393,6 +445,7 @@ function ArtifactsGallery({
   const [preview, setPreview] = useState<{ id: string; url: string } | null>(null);
   const [note, setNote] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [more, setMore] = useState<{ query: string; extra: number }>({ query: "", extra: 0 });
 
   useEffect(() => {
     if (typeof listChatArtifacts !== "function") return;
@@ -435,6 +488,8 @@ function ArtifactsGallery({
 
   const previewUrl = open && preview?.id === open.id ? preview.url : null;
   const visible = filterArtifacts(items ?? [], query);
+  const extra = more.query === query ? more.extra : 0;
+  const shown = visible.slice(0, GALLERY_PAGE_SIZE + extra);
 
   async function run(step: () => Promise<void>) {
     setNote(null);
@@ -471,41 +526,48 @@ function ArtifactsGallery({
       {items !== null && items.length > 0 && visible.length === 0 && (
         <p className="empty">No artifacts match.</p>
       )}
-      {visible.length > 0 && (
-        <ul className="imagine-gallery" aria-label="Artifacts">
-          {visible.map((item) => (
-            <li key={item.id} className="imagine-tile artifact-tile">
-              <ArtifactThumb item={item} onOpen={() => setOpen(item)} />
-              <span className="imagine-caption">{item.name}</span>
-              <span className="card-status">
-                {artifactKindLabel(item.kind)}
-                {item.chatTitle ? ` · ${item.chatTitle}` : ""}
-              </span>
-              <div className="card-media-actions">
-                {onOpenChat && (
-                  <button type="button" className="quiet" onClick={() => onOpenChat(item.chatId)}>
-                    Open chat
+      {shown.length > 0 && (
+        <>
+          <ul className="imagine-gallery" aria-label="Artifacts">
+            {shown.map((item) => (
+              <li key={item.id} className="imagine-tile artifact-tile">
+                <ArtifactThumb item={item} onOpen={() => setOpen(item)} />
+                <span className="imagine-caption">{item.name}</span>
+                <span className="card-status">
+                  {artifactKindLabel(item.kind)}
+                  {item.chatTitle ? ` · ${item.chatTitle}` : ""}
+                </span>
+                <div className="card-media-actions">
+                  {onOpenChat && (
+                    <button type="button" className="quiet" onClick={() => onOpenChat(item.chatId)}>
+                      Open chat
+                    </button>
+                  )}
+                  <button type="button" className="quiet" onClick={() => setOpen(item)}>
+                    Open
                   </button>
-                )}
-                <button type="button" className="quiet" onClick={() => setOpen(item)}>
-                  Open
-                </button>
-                {item.kind !== "link" && typeof revealChatArtifact === "function" && (
-                  <button
-                    type="button"
-                    className="quiet"
-                    onClick={() => void run(() => revealChatArtifact(item.path))}
-                  >
-                    Show in folder
+                  {item.kind !== "link" && typeof revealChatArtifact === "function" && (
+                    <button
+                      type="button"
+                      className="quiet"
+                      onClick={() => void run(() => revealChatArtifact(item.path))}
+                    >
+                      Show in folder
+                    </button>
+                  )}
+                  <button type="button" className="quiet" onClick={() => void copyPath(item.path)}>
+                    Copy
                   </button>
-                )}
-                <button type="button" className="quiet" onClick={() => void copyPath(item.path)}>
-                  Copy
-                </button>
-              </div>
-            </li>
-          ))}
-        </ul>
+                </div>
+              </li>
+            ))}
+          </ul>
+          <GalleryMore
+            shown={shown.length}
+            total={visible.length}
+            onMore={() => setMore({ query, extra: extra + GALLERY_PAGE_SIZE })}
+          />
+        </>
       )}
       {open && (open.kind === "image" || open.kind === "video") && previewUrl && (
         <Lightbox
@@ -578,6 +640,7 @@ function CreationsGallery({ query }: { query: string }) {
   const [wall, setWall] = useState<string | null>(null);
   const [status, setStatus] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [more, setMore] = useState<{ query: string; extra: number }>({ query: "", extra: 0 });
 
   useEffect(() => {
     if (typeof getImagine !== "function") return;
@@ -638,6 +701,8 @@ function CreationsGallery({ query }: { query: string }) {
   const visible = (tiles ?? []).filter(
     (t) => !q || t.title.toLowerCase().includes(q) || t.prompt.toLowerCase().includes(q),
   );
+  const extra = more.query === query ? more.extra : 0;
+  const shown = visible.slice(0, GALLERY_PAGE_SIZE + extra);
 
   return (
     <div className="library-creations">
@@ -668,12 +733,19 @@ function CreationsGallery({ query }: { query: string }) {
       {tiles !== null && tiles.length > 0 && visible.length === 0 && (
         <p className="empty">No creations match.</p>
       )}
-      {visible.length > 0 && (
-        <ul className="imagine-gallery" aria-label="Creations">
-          {visible.map((item) => (
-            <CreationThumb key={item.id} tile={item} onOpen={() => setOpen(item)} />
-          ))}
-        </ul>
+      {shown.length > 0 && (
+        <>
+          <ul className="imagine-gallery" aria-label="Creations">
+            {shown.map((item) => (
+              <CreationThumb key={item.id} tile={item} onOpen={() => setOpen(item)} />
+            ))}
+          </ul>
+          <GalleryMore
+            shown={shown.length}
+            total={visible.length}
+            onMore={() => setMore({ query, extra: extra + GALLERY_PAGE_SIZE })}
+          />
+        </>
       )}
       {open && <OpenedCreation tile={open} onClose={() => setOpen(null)} />}
     </div>

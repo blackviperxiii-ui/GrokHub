@@ -148,7 +148,9 @@ pub const WEB_COMMANDS: &[&str] = &[
     "imagine_generate",
     "imagine_cancel",
     "imagine_image",
+    "imagine_thumb",
     "chat_picture",
+    "chat_picture_thumb",
     "chat_media",
     "save_chat_media_to_library",
     "list_chat_artifacts",
@@ -1328,7 +1330,9 @@ mod tests {
             "imagine_generate",
             "imagine_cancel",
             "imagine_image",
+            "imagine_thumb",
             "chat_picture",
+            "chat_picture_thumb",
             "get_skills",
             "nyx_look",
             "get_queue",
@@ -1630,7 +1634,7 @@ mod tests {
     /// its own handler list, so a new one is refused the day it is added.
     #[test]
     fn only_the_reviewed_commands_are_on_the_web_list() {
-        const REVIEWED: [&str; 107] = [
+        const REVIEWED: [&str; 109] = [
             "add_automation",
             "add_memory",
             "add_personal_fact",
@@ -1642,6 +1646,7 @@ mod tests {
             "cancel_chat",
             "chat_media",
             "chat_picture",
+            "chat_picture_thumb",
             "check_connectors",
             "chip_outcome",
             "close_chat",
@@ -1677,6 +1682,7 @@ mod tests {
             "imagine_cancel",
             "imagine_generate",
             "imagine_image",
+            "imagine_thumb",
             "list_automation_blueprints",
             "list_automations",
             "list_chat_artifacts",

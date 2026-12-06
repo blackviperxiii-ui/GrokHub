@@ -5745,12 +5745,24 @@ fn remote_call(app: &AppHandle, command: &str, args: &Value) -> Result<Value, St
             state,
             arg(args, "name")?,
         ))?),
+        "imagine_thumb" => out(block_on(commands::imagine::imagine_thumb(
+            state,
+            arg(args, "name")?,
+        ))?),
         // A browser sees only the pictures of the chats it started.
         "chat_picture" => {
             let path: String = arg(args, "path")?;
             out(imagine::chat_picture(&state.config_dir, &path, &|chat| {
                 chat.is_some_and(|id| web.owns(id))
             })?)
+        }
+        "chat_picture_thumb" => {
+            let path: String = arg(args, "path")?;
+            out(imagine::chat_picture_thumb(
+                &state.config_dir,
+                &path,
+                &|chat| chat.is_some_and(|id| web.owns(id)),
+            )?)
         }
         "chat_media" => {
             let path: String = arg(args, "path")?;
@@ -7349,7 +7361,9 @@ pub fn run() {
             commands::imagine::imagine_generate,
             commands::imagine::imagine_cancel,
             commands::imagine::imagine_image,
+            commands::imagine::imagine_thumb,
             commands::imagine::chat_picture,
+            commands::imagine::chat_picture_thumb,
             commands::imagine::chat_media,
             commands::imagine::save_chat_media_to_library,
             commands::imagine::list_chat_artifacts,
