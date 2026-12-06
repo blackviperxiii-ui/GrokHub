@@ -23,10 +23,10 @@ vi.mock("./api", () => api);
 import {
   CHAT_TABS_LABEL,
   ChatTabs,
-  HangoutHeader,
   MAIN_TAB_HINT,
   NEW_CHAT_TAB,
 } from "./ChatTabs";
+import * as chatTabsModule from "./ChatTabs";
 
 function tab(id: string, title: string, pinned = false, main = false): ChatTab {
   return { id, title, pinned, updated: 1, main };
@@ -472,16 +472,13 @@ describe("ChatTabs", () => {
   });
 });
 
-describe("HangoutHeader", () => {
-  it("TALK and TYPE keep calling onMode without clearing siblings", async () => {
-    const onMode = vi.fn();
-    const { rerender } = render(<HangoutHeader mode="type" onMode={onMode} />);
-    expect(screen.getByRole("button", { name: "TYPE" })).toHaveAttribute("aria-pressed", "true");
-    await userEvent.click(screen.getByRole("button", { name: "TALK" }));
-    expect(onMode).toHaveBeenCalledWith("talk");
-    rerender(<HangoutHeader mode="talk" onMode={onMode} />);
-    expect(screen.getByText(/Voice on/i)).toBeVisible();
-    await userEvent.click(screen.getByRole("button", { name: "TYPE" }));
-    expect(onMode).toHaveBeenCalledWith("type");
+describe("ChatTabs deduplication", () => {
+  it("omits HangoutHeader and disables Start new chat while a reply is busy", async () => {
+    expect("HangoutHeader" in chatTabsModule).toBe(false);
+    const props = { activeId: "shell-a", draftEmpty: false, onSwitch: () => {}, onNew: () => {}, onClear: async () => {}, onError: () => {} };
+    const view = render(<ChatTabs {...props} busy />);
+    expect(await screen.findByRole("button", { name: "Start new chat" })).toBeDisabled();
+    view.rerender(<ChatTabs {...props} busy={false} />);
+    expect(screen.getByRole("button", { name: "Start new chat" })).toBeEnabled();
   });
 });

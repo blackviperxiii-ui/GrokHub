@@ -31,7 +31,6 @@ import {
   composerGhostSuggest,
   downloadModels,
   getBehavior,
-  getHangoutMode,
   getQueue,
   getStartChat,
   getSettings,
@@ -48,7 +47,6 @@ import {
   runSlash,
   saveChatMediaToLibrary,
   sendChat,
-  setHangoutMode,
   sideChat,
   steerChat,
   tellMain,
@@ -56,7 +54,6 @@ import {
   workboardAddFromSession,
   type ChatEvent,
   type ElicitAction,
-  type HangoutMode,
   type ImagineKind,
   type ImagineTile,
   type ReactionEntry,
@@ -73,7 +70,7 @@ import {
 } from "./api";
 import { GameNote, useNoteStatus } from "./GameNote";
 import { engineStripChips, QuickChips, useChipRow, type StripChip } from "./Chips";
-import { ChatTabs, HangoutHeader } from "./ChatTabs";
+import { ChatTabs } from "./ChatTabs";
 import { GoalAsk } from "./Goals";
 import { ATTACH_MAX, AttachButton, AttachChips, useAttachments } from "./AttachChips";
 import {
@@ -1855,8 +1852,6 @@ function ChatInner({
   const [toolFolds, setToolFolds] = useState<Record<string, Fold>>({});
   const [density, setDensity] = useState<ActivityDensity>(loadActivityDensity);
   const [draft, setDraft] = useState("");
-  /** Hangout TALK / TYPE — keeps the draft when switching (card 732). */
-  const [hangoutMode, setHangout] = useState<HangoutMode>("type");
   /** Older lines of a reopened chat not shown yet. */
   const [earlier, setEarlier] = useState(0);
   /** The person already moved on, so the last chat must not land on top. */
@@ -2266,16 +2261,6 @@ function ChatInner({
       () => {},
     );
   }, [remote, embedded]);
-
-  useEffect(() => {
-    if (remote || embedded) return;
-    getHangoutMode().then(setHangout, () => {});
-  }, [remote, embedded]);
-
-  function pickHangout(mode: HangoutMode) {
-    setHangout(mode);
-    setHangoutMode(mode).catch((err) => setError(String(err)));
-  }
 
   useEffect(() => {
     onConversation?.(conversationId);
@@ -2918,7 +2903,7 @@ function ChatInner({
   // Virtual total size grows when measureElement catches up; keep following.
   // (Thinking / busy flips are covered by items + ResizeObserver on the log.)
   useLayoutEffect(() => {
-    if (followingRef.current) scheduleFollowSnap();
+    if (followingRef.current && !skipNextResize.current) scheduleFollowSnap();
   }, [virtualTotalSize]);
   useEffect(() => {
     return () => {
@@ -3881,25 +3866,22 @@ function ChatInner({
     >
       <NeedsYouLiveRegion notices={needsYou} />
       {!remote && !embedded && (
-        <>
-          <ChatTabs
-            activeId={conversationId}
-            active={active}
-            busy={busy}
-            draftEmpty={items.length === 0}
-            onSwitch={openChat}
-            onNew={() => startOver()}
-            onClear={async (id) => {
-              touched.current = true;
-              const fresh = await clearChat(id);
-              if (id !== conversationId) return;
-              if (fresh) showClearedMain(fresh);
-              else startFresh();
-            }}
-            onError={setError}
-          />
-          <HangoutHeader mode={hangoutMode} onMode={pickHangout} />
-        </>
+        <ChatTabs
+          activeId={conversationId}
+          active={active}
+          busy={busy}
+          draftEmpty={items.length === 0}
+          onSwitch={openChat}
+          onNew={() => startOver()}
+          onClear={async (id) => {
+            touched.current = true;
+            const fresh = await clearChat(id);
+            if (id !== conversationId) return;
+            if (fresh) showClearedMain(fresh);
+            else startFresh();
+          }}
+          onError={setError}
+        />
       )}
       <QuickChips
         chips={stripChips}
@@ -4260,9 +4242,11 @@ function ChatInner({
             Send
           </button>
         )}
-        <button type="button" className="quiet" onClick={() => startOver()} disabled={busy}>
-          {embedded ? "New session" : "New chat"}
-        </button>
+        {(embedded || remote) && (
+          <button type="button" className="quiet" onClick={() => startOver()} disabled={busy}>
+            {embedded ? "New session" : "New chat"}
+          </button>
+        )}
       </form>
       {goalAsk && !busy ? (
         <GoalAsk key={goalAsk.id} id={goalAsk.id} title={goalAsk.title} onDone={() => setGoalAsk(null)} />
