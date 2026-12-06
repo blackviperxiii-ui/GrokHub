@@ -141,6 +141,7 @@ pub mod github;
 pub mod home_assistant;
 pub mod home_matter;
 pub mod hub_mode;
+pub mod thread_otbr;
 pub mod hook_command;
 pub mod learn_skill;
 pub mod onboard;
@@ -7574,6 +7575,10 @@ pub fn run() {
             commands::pc::get_hub_mode,
             commands::pc::set_hub_mode,
             commands::pc::set_hub_mode_service,
+            commands::pc::get_thread_otbr,
+            commands::pc::enable_thread_otbr,
+            commands::pc::get_matter_bridge,
+            commands::pc::set_matter_bridge,
             commands::pc::set_pc_files_switch,
             commands::pc::set_pc_folders,
             commands::pc::set_pc_models_folder,

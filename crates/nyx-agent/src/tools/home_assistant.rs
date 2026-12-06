@@ -272,6 +272,23 @@ pub(crate) fn kind_of_public(entity_id: &str) -> Option<DeviceKind> {
     kind_of(entity_id)
 }
 
+/// Snapshot of known Home Assistant entity ids and their inferred kinds.
+pub fn known_devices() -> Vec<(String, DeviceKind)> {
+    #[cfg(test)]
+    {
+        TEST_KINDS.with(|m| m.borrow().iter().map(|(k, v)| (k.clone(), *v)).collect())
+    }
+    #[cfg(not(test))]
+    {
+        KIND_MAP
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(k, v)| (k.clone(), *v))
+            .collect()
+    }
+}
+
 /// Host handle for DeviceTarget restore.
 pub(crate) fn host_arc() -> Option<Arc<dyn HomeAssistantOps>> {
     host()

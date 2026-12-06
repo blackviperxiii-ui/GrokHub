@@ -256,14 +256,16 @@ pub use tasks::{
 pub use tools::control::{take_automation_changes, AutomationChange};
 pub use tools::home_assistant::{
     apply_silence_undo as home_silence_undo, available as home_assistant_available,
-    clear_host as clear_home_assistant_host, set_host as set_home_assistant_host,
+    clear_host as clear_home_assistant_host, known_devices as known_home_assistant_devices,
+    set_host as set_home_assistant_host,
     set_kind as set_home_device_kind, set_script_body as set_home_script_body, HomeAssistantOps,
     ScriptBody as HomeScriptBody, ScriptStep as HomeScriptStep, OFF_MSG as HOME_ASSISTANT_OFF,
 };
 pub use tools::home_device_change::DeviceTarget as HomeDeviceTarget;
 pub use tools::home_matter::{
     available as home_matter_available, clear_host as clear_home_matter_host,
-    commission_pairing_code, register_device as register_matter_device,
+    commission_pairing_code, listed_devices as list_matter_devices,
+    register_device as register_matter_device,
     set_host as set_home_matter_host, set_kind as set_matter_device_kind, MatterCommissionError,
     MatterOps, OFF_MSG as HOME_MATTER_OFF,
 };
