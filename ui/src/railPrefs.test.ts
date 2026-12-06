@@ -82,4 +82,11 @@ describe("railPrefs", () => {
     expect(grouped).not.toContain("skills");
     expect(new Set(grouped).size).toBe(grouped.length);
   });
+
+  it("keeps saved agents and team pins valid and resolves them to the renamed labels", () => {
+    localStorage.setItem("shell.railPrefs", JSON.stringify({ pinned: ["agents", "team"], collapsed: [] }));
+    const loaded = loadRailPrefs();
+    expect(loaded.pinned).toEqual(["agents", "team"]);
+    expect(loaded.pinned.map((v) => VIEW_LABELS[v])).toEqual(["Running now", "Agents"]);
+  });
 });

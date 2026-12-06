@@ -41,6 +41,8 @@ export const POLL_MS = 2000;
  * it was never told of. */
 export const LIVE_FALLBACK_MS = 15000;
 
+export const AGENTS_LEDE = "Background jobs and to-dos for the open chat.";
+
 export const AGENTS_NO_CHAT =
   "No chat open yet. Send a message in Chat, and its to-dos and background tasks show up here.";
 
@@ -932,11 +934,11 @@ export function Agents({
       ref={section}
       className={onOpenChat ? "page-shell agents" : "page-shell agents helpers-panel"}
       data-layout-shell="true"
-      aria-label={onOpenChat ? "Agents" : "Helpers"}
+      aria-label={onOpenChat ? "Running now" : "Helpers"}
     >
       {onOpenChat ? (
         <div className="agents-head">
-          <PageHead title="Agents">Background jobs and to-dos for the open chat.</PageHead>
+          <PageHead title="Running now">{AGENTS_LEDE}</PageHead>
           <div className="agents-toolbar">
             <button type="button" className="wb-primary-btn" disabled={!conversationId} onClick={onOpenChat}>
               Open chat

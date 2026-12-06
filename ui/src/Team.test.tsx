@@ -29,6 +29,7 @@ import {
   SHARE_PAUSED,
   Team,
   TASKS_EMPTY,
+  TEAM_LEDE,
   TEAM_RULE,
 } from "./Team";
 
@@ -189,6 +190,14 @@ describe("idFor", () => {
 });
 
 describe("Team", () => {
+  it("renders the Agents heading and one-line helper lede", async () => {
+    render(<Team />);
+    expect(await screen.findByText(TEAM_LEDE)).toBeInTheDocument();
+    const shell = document.querySelector("section.page-shell.team");
+    expect(shell).toHaveAttribute("aria-label", "Agents");
+    expect(within(shell as HTMLElement).getAllByRole("heading", { name: "Agents" })[0]).toBeInTheDocument();
+  });
+
   it("shows each agent's kind, access, team and who it talks to without empty double-middots", async () => {
     api.getTeam.mockResolvedValue({
       ...PAGE,

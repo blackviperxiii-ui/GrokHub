@@ -60,6 +60,7 @@ vi.mock("./transport", async (original) => ({
 import {
   Agents,
   AGENTS_EMPTY,
+  AGENTS_LEDE,
   AGENTS_NO_CHAT,
   CHECKS_BLOCKED,
   CHECKS_NOTE,
@@ -327,6 +328,9 @@ describe("Agents", () => {
 
   it("asks for a chat first and reads nothing without one", () => {
     render(<Agents onOpenChat={() => {}} />);
+    expect(screen.getByRole("region", { name: "Running now" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Running now" })).toBeInTheDocument();
+    expect(screen.getByText(AGENTS_LEDE)).toBeInTheDocument();
     expect(screen.getByText(AGENTS_NO_CHAT)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Open chat" })).toBeDisabled();
     expect(api.getQueue).not.toHaveBeenCalled();

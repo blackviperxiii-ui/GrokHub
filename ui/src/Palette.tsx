@@ -121,6 +121,13 @@ const SECTION_WORDS: Partial<Record<Section, readonly string[]>> = {
   about: ["version", "updates", "changelog"],
 };
 
+/** Older view words that still find the renamed views in the palette without
+ * modifying paletteSynonyms.json (which is shared with a Rust test). */
+const VIEW_WORDS: Partial<Record<View, readonly string[]>> = {
+  agents: ["agents", "tasks", "to-dos"],
+  team: ["team"],
+};
+
 /** The rows for `query`, in order: suggestions (while nothing is typed),
  * pages, commands, slash commands (for a query that starts with `/`), recent
  * chats, Settings sections, then Ask with the typed text, which puts it in the
@@ -146,7 +153,9 @@ export function paletteRows(caps: Capabilities, query: string, extras: PaletteEx
   const ranked = rankPaletteRows([...pages, ...commands, ...slashOrChats, ...settings], q, (row) =>
     row.action.kind === "settings"
       ? (SECTION_WORDS[row.action.section] ?? []).some((w) => w.startsWith(q))
-      : false,
+      : row.action.kind === "view"
+        ? (VIEW_WORDS[row.action.view] ?? []).some((w) => w.startsWith(q))
+        : false,
   );
   return [...ranked, { label: `Ask ${PRODUCT_NAME}: ${query.trim()}`, action: { kind: "ask", text: query.trim() } }];
 }
