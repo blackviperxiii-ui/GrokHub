@@ -868,4 +868,20 @@ describe("Settings", () => {
       /\.settings-nav button\s*\{[^}]*overflow:\s*hidden;[^}]*text-overflow:\s*ellipsis;[^}]*white-space:\s*nowrap;/s,
     );
   });
+
+  it("clears settings search on Escape without closing Settings and shows empty state when unmatched", async () => {
+    const onClose = vi.fn();
+    render(<Settings caps={DESKTOP} onClose={onClose} backTo="Chat" />);
+    const search = await screen.findByRole("combobox", { name: "Search settings" });
+
+    await userEvent.type(search, "zzzzunknown");
+    expect(screen.getByText(/No settings match/)).toBeInTheDocument();
+
+    await userEvent.keyboard("{Escape}");
+    expect(onClose).not.toHaveBeenCalled();
+    expect(search).toHaveValue("");
+
+    await userEvent.keyboard("{Escape}");
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
 });

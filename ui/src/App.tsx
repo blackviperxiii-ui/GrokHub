@@ -241,7 +241,7 @@ export function App() {
   const [sheet, setSheet] = useState(false);
   const paletteChips = useChipRow({ surface: "palette", active: palette === "all" });
   const [signedOut, setSignedOut] = useState(false);
-  const [goTo, setGoTo] = useState<{ section: Section; n: number; model?: string }>();
+  const [goTo, setGoTo] = useState<{ section: Section; n: number; model?: string; targetText?: string }>();
   const [channelsFocus, setChannelsFocus] = useState(0);
   const [notices, setNotices] = useState<Notices>(NO_NOTICES);
   const [open, setOpen] = useState<{ id: string; n: number }>();
@@ -744,7 +744,7 @@ export function App() {
     else if (action.kind === "command") runners[action.id]?.();
     else if (action.kind === "chat") openSaved(action.id);
     else {
-      setGoTo((now) => ({ section: action.section, n: (now?.n ?? 0) + 1 }));
+      setGoTo((now) => ({ section: action.section, n: (now?.n ?? 0) + 1, targetText: action.targetText }));
       setView("settings");
     }
   }
