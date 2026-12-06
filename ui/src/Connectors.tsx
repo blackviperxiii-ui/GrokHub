@@ -39,7 +39,7 @@ export const TOKEN_NOTE = "Needs a token. This server takes a pasted token, not 
 
 export const REMOTE_NOTE = `Add, sign in and switch connectors in ${PRODUCT_NAME} on your computer.`;
 
-export const PAGE_TITLE = "MCPs & Connectors";
+export const PAGE_TITLE = "Connectors";
 
 /** The error a revoked or expired sign-in leaves on a row. */
 const SIGN_IN_AGAIN = /sign in again/i;

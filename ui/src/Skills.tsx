@@ -31,7 +31,7 @@ import { PageHead, StatusLine, useNote } from "./ui";
 import { VstackSyncBar } from "./VstackSync";
 
 export const SKILLS_HUB_NOTE =
-  "Search ClawHub, SkillsSH, GitHub (owner/repo), or a host with /.well-known/skills. New installs go through the skill scanner and quarantine.";
+  "Search online skill catalogs, GitHub (owner/repo), or a site with /.well-known/skills. New installs go through the safety check before use.";
 
 export const SKILLS_LIBRARY_NOTE =
   "Browse curated workflows and install a whole pack in one click. Bundled and pack skills run through the same safety check as self-authored skills.";
@@ -39,14 +39,14 @@ export const SKILLS_LIBRARY_NOTE =
 export const SKILLS_LIBRARY_FAILED =
   "The Skills Library couldn't load. Refresh to try again.";
 
-/** The groups, in page order. Built-in vstack skills are read-only. */
+/** The groups, in page order. Built-in skills are read-only. */
 export const SKILL_GROUPS: { source: SkillSource; label: string }[] = [
   { source: "cabin", label: "App skills" },
   { source: "project", label: "Project skills" },
   { source: "user", label: "User skills" },
   { source: "plugin", label: "Plugin skills" },
   { source: "chat", label: "Chat skills" },
-  { source: "builtin", label: "Built-in (vstack)" },
+  { source: "builtin", label: "Built-in" },
 ];
 
 export const SKILLS_EMPTY = "No skills found yet.";
@@ -169,6 +169,8 @@ export function Skills({
   const [libBusy, setLibBusy] = useState(false);
   const [libFailed, setLibFailed] = useState(false);
   const [installing, setInstalling] = useState<string | null>(null);
+  const [addOpen, setAddOpen] = useState(false);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
 
   useEffect(() => {
     if (making) newNameRef.current?.focus();
@@ -415,10 +417,7 @@ export function Skills({
 
   return (
     <PageShell className="skills" aria-label="Skills">
-      <div className="skill-row-head">
-        <PageHead title="Skills" />
-        <VstackSyncBar onSynced={() => void refresh()} />
-      </div>
+      <PageHead title="Skills" />
       <div className="card-buttons">
         <input
           type="search"
@@ -440,198 +439,9 @@ export function Skills({
         </button>
       </div>
       <p className="note">
-        Skills chat can use: this app's own, the project's and yours, the ones
-        enabled plugins bring, and the built-in vstack library. Built-in skills
-        stay read-only. Switch another skill off to keep it but stop chat using
-        it. Make a new one with New skill, or Edit one of this app's own to
-        change it.
+        Skills that chat can use. Switch a skill off to keep it without letting
+        chat run it, or make your own with New skill.
       </p>
-      {!remote && (
-        <div className="skill-group" aria-label="Skill curator">
-          <h3>Skill curator</h3>
-          <p className="note">{SKILL_CURATOR_NOTE}</p>
-          <Toggle checked={curatorOn} onChange={(on) => void flipCurator(on)}>
-            Curator on
-          </Toggle>
-        </div>
-      )}
-      {!remote && !library && libFailed && (
-        <p className="note">{SKILLS_LIBRARY_FAILED}</p>
-      )}
-      {!remote && library && library.items.length > 0 && (
-        <section className="skill-group" aria-label="Skills Library">
-          <h3>Skills Library</h3>
-          <p className="note">{SKILLS_LIBRARY_NOTE}</p>
-          {library.packs.map((pack) => {
-            const allInstalled = pack.total > 0 && pack.installed >= pack.total;
-            return (
-              <div
-                key={pack.id}
-                className="card skill skill-pack-card"
-                aria-label={pack.name}
-              >
-                <div className="skill-pack-head">
-                  <div>
-                    <div className="card-title">{pack.name}</div>
-                    <div className="card-status">
-                      {pack.description} ({pack.installed} of {pack.total} installed)
-                    </div>
-                  </div>
-                  <div className="card-buttons">
-                    <button
-                      type="button"
-                      disabled={libBusy || allInstalled}
-                      onClick={() => void installPackFromLibrary(pack.id)}
-                    >
-                      {allInstalled
-                        ? "Pack installed"
-                        : installing === `pack:${pack.id}`
-                          ? "Installing…"
-                          : "Install pack"}
-                    </button>
-                  </div>
-                </div>
-              </div>
-            );
-          })}
-          <div className="skill-library-controls">
-            <input
-              type="search"
-              aria-label="Search Skills Library"
-              placeholder="Browse Skills Library by topic or keyword"
-              value={libQuery}
-              onChange={(event) => setLibQuery(event.target.value)}
-            />
-            <div className="skill-library-filters" role="group" aria-label="Library categories">
-              <button
-                type="button"
-                aria-pressed={libCategory === ""}
-                className={libCategory === "" ? "" : "quiet"}
-                onClick={() => setLibCategory("")}
-              >
-                All
-              </button>
-              {library.categories.map((category) => (
-                <button
-                  key={category}
-                  type="button"
-                  aria-pressed={libCategory === category}
-                  className={libCategory === category ? "" : "quiet"}
-                  onClick={() => setLibCategory(category)}
-                >
-                  {category}
-                </button>
-              ))}
-            </div>
-          </div>
-          {libraryItems.length === 0 ? (
-            <p className="empty">No Skills Library items matched that filter.</p>
-          ) : (
-            <div className="rows" aria-label="Skills Library items">
-              {libraryItems.map((item) => {
-                const open = previewId === item.id;
-                return (
-                  <article
-                    key={item.id}
-                    className="card skill"
-                    aria-label={item.name}
-                  >
-                    <div className="skill-row-head">
-                      <span className="card-title">{item.name}</span>
-                      <span className="skill-category-tag">{item.category}</span>
-                    </div>
-                    <div className="card-status">{item.description}</div>
-                    <div className="card-detail-line">{item.trigger}</div>
-                    <div className="card-buttons">
-                      {item.installed ? (
-                        <button type="button" onClick={() => onUse(item.trigger)}>
-                          Use
-                        </button>
-                      ) : (
-                        <button
-                          type="button"
-                          disabled={libBusy}
-                          onClick={() => void installOneFromLibrary(item)}
-                        >
-                          {installing === `item:${item.id}` ? "Installing…" : "Install"}
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        className="quiet"
-                        onClick={() => setPreviewId(open ? null : item.id)}
-                      >
-                        {open ? "Hide preview" : "Preview"}
-                      </button>
-                    </div>
-                    {open && (
-                      <div className="skill-preview">
-                        <div className="skill-field-title">Steps</div>
-                        <pre>{item.instructions}</pre>
-                        {item.pitfalls && (
-                          <>
-                            <div className="skill-field-title">Safety & guardrails</div>
-                            <div className="card-status">{item.pitfalls}</div>
-                          </>
-                        )}
-                      </div>
-                    )}
-                  </article>
-                );
-              })}
-            </div>
-          )}
-        </section>
-      )}
-      {!remote && (
-        <div className="skill-group" aria-label="Skills Hub">
-          <h3>Skills Hub</h3>
-          <p className="note">{SKILLS_HUB_NOTE}</p>
-          <form className="card-buttons" onSubmit={(event) => void runHubSearch(event)}>
-            <input
-              type="search"
-              aria-label="Search Skills Hub"
-              placeholder="Search registries, owner/repo, or example.com"
-              value={hubQuery}
-              onChange={(event) => setHubQuery(event.target.value)}
-            />
-            <button type="submit" disabled={hubBusy || !hubQuery.trim()}>
-              {hubBusy ? "Searching…" : "Search Hub"}
-            </button>
-          </form>
-          {hubHits && hubHits.length === 0 && (
-            <p className="empty">No hub skills matched that search.</p>
-          )}
-          {hubHits && hubHits.length > 0 && (
-            <ul className="rows" aria-label="Skills Hub results">
-              {hubHits.map((hit) => (
-                <li
-                  key={`${hit.source}:${hit.id}`}
-                  className="card skill"
-                  aria-label={hit.name}
-                >
-                  <div className="card-title">{hit.name}</div>
-                  <div className="card-status">
-                    {hit.source}
-                    {hit.description ? ` · ${hit.description}` : ""}
-                  </div>
-                  <div className="card-buttons">
-                    <button
-                      type="button"
-                      disabled={hubBusy}
-                      onClick={() => void installHubHit(hit)}
-                    >
-                      {installing === `hub:${hit.source}:${hit.id}`
-                        ? "Installing…"
-                        : "Install"}
-                    </button>
-                  </div>
-                </li>
-              ))}
-            </ul>
-          )}
-        </div>
-      )}
       {making && (
         <form
           className="skill-edit"
@@ -689,224 +499,445 @@ export function Skills({
         </form>
       )}
       <StatusLine note={note} />
-      {rows === null && !note && <p className="empty">Loading skills…</p>}
-      {rows?.length === 0 && <p className="empty">{SKILLS_EMPTY}</p>}
-      {rows && rows.length > 0 && shown.length === 0 && (
-        <p className="empty">{SKILLS_NONE_MATCHED}</p>
-      )}
-      {SKILL_GROUPS.map(({ source, label }) => {
-        const group = activeShown.filter((row) => row.source === source);
-        if (group.length === 0) return null;
-        return (
-          <div key={source} className="skill-group">
-            <h3>{label}</h3>
-            <ul className="rows" aria-label={label}>
-              {group.map((row) => (
-                <li
-                  key={`${row.source}:${row.name}`}
-                  className="card skill"
-                  aria-label={row.name}
-                >
-                  <div className="skill-row-head">
-                    <div className="card-title">{row.name}</div>
-                    {row.category && (
-                      <span className="skill-category-tag">{row.category}</span>
+      <section className="skill-group" aria-label="Your skills">
+        <h3>Your skills</h3>
+        {rows === null && !note && <p className="empty">Loading skills…</p>}
+        {rows?.length === 0 && <p className="empty">{SKILLS_EMPTY}</p>}
+        {rows && rows.length > 0 && shown.length === 0 && (
+          <p className="empty">{SKILLS_NONE_MATCHED}</p>
+        )}
+        {SKILL_GROUPS.map(({ source, label }) => {
+          const group = activeShown.filter((row) => row.source === source);
+          if (group.length === 0) return null;
+          return (
+            <div key={source} className="skill-group">
+              <h4>{label}</h4>
+              <ul className="rows" aria-label={label}>
+                {group.map((row) => (
+                  <li
+                    key={`${row.source}:${row.name}`}
+                    className="card skill"
+                    aria-label={row.name}
+                  >
+                    <div className="skill-row-head">
+                      <div className="card-title">{row.name}</div>
+                      {row.category && (
+                        <span className="skill-category-tag">{row.category}</span>
+                      )}
+                    </div>
+                    {row.description && (
+                      <div className="card-status">{row.description}</div>
                     )}
-                  </div>
-                  {row.description && (
-                    <div className="card-status">{row.description}</div>
-                  )}
-                  <div className="card-detail-line">{row.trigger}</div>
-                  {row.source === "cabin" && (
-                    <div className="card-status">{skillCuratorStats(row)}</div>
-                  )}
-                  {!row.on && (
-                    <div className="card-status">{SKILL_OFF_NOTE}</div>
-                  )}
-                  {!remote &&
-                    !row.archived &&
-                    row.source !== "builtin" &&
-                    row.source !== "chat" && (
-                    <Toggle
-                      checked={row.on}
-                      onChange={(on) => void switchSkill(row, on)}
-                    >
-                      Chat can use it
-                    </Toggle>
-                  )}
-                  {row.source === "builtin" && (
-                    <div className="card-status">Read-only.</div>
-                  )}
-                  {!remote && row.source === "cabin" && (
-                    <>
-                      <Toggle
-                        checked={!!row.pinned}
-                        onChange={(on) => void pinRow(row, on)}
-                      >
-                        Pin
-                      </Toggle>
-                      <Toggle
-                        checked={!!row.locked}
-                        onChange={(on) => void lockRow(row, on)}
-                      >
-                        Lock
-                      </Toggle>
-                    </>
-                  )}
-                  <div className="card-buttons">
-                    {row.on && (
-                      <button type="button" onClick={() => onUse(row.trigger)}>
-                        Use
-                      </button>
+                    <div className="card-detail-line">{row.trigger}</div>
+                    {row.source === "cabin" && (
+                      <div className="card-status">{skillCuratorStats(row)}</div>
                     )}
-                    {!remote && row.source === "chat" && (
-                      <button
-                        type="button"
-                        className="quiet"
-                        onClick={() => void removeChatRow(row)}
+                    {!row.on && (
+                      <div className="card-status">{SKILL_OFF_NOTE}</div>
+                    )}
+                    {!remote &&
+                      !row.archived &&
+                      row.source !== "builtin" &&
+                      row.source !== "chat" && (
+                      <Toggle
+                        checked={row.on}
+                        onChange={(on) => void switchSkill(row, on)}
                       >
-                        Remove
-                      </button>
+                        Chat can use it
+                      </Toggle>
+                    )}
+                    {row.source === "builtin" && (
+                      <div className="card-status">Read-only.</div>
                     )}
                     {!remote && row.source === "cabin" && (
-                      <button
-                        type="button"
-                        className="quiet"
-                        onClick={() => void startEdit(row)}
-                      >
-                        Edit
-                      </button>
+                      <>
+                        <Toggle
+                          checked={!!row.pinned}
+                          onChange={(on) => void pinRow(row, on)}
+                        >
+                          Pin
+                        </Toggle>
+                        <Toggle
+                          checked={!!row.locked}
+                          onChange={(on) => void lockRow(row, on)}
+                        >
+                          Lock
+                        </Toggle>
+                      </>
                     )}
-                    {!remote && row.source === "cabin" && (
-                      <button
-                        type="button"
-                        className="quiet"
-                        onClick={() => void archiveRow(row)}
-                      >
-                        Archive
-                      </button>
-                    )}
-                    {!remote && row.folder && (
-                      <button
-                        type="button"
-                        className="quiet"
-                        title={row.folder}
-                        onClick={() => void openFolder(row)}
-                      >
-                        Open folder
-                      </button>
-                    )}
-                  </div>
-                  {edit?.name === row.name && (
-                    <form
-                      className="skill-edit"
-                      aria-label={`Edit ${row.name}`}
-                      onSubmit={(event) => void saveEdit(event)}
-                      onKeyDown={(event) => {
-                        if (event.key === "Escape") {
-                          event.stopPropagation();
-                          const row = event.currentTarget.parentElement;
-                          setEdit(null);
-                          requestAnimationFrame(() =>
-                            Array.from(row?.querySelectorAll("button") ?? [])
-                              .find((b) => b.textContent?.trim() === "Edit")
-                              ?.focus(),
-                          );
-                        }
-                      }}
-                    >
-                      <Field
-                        title="What it does"
-                        value={edit.description}
-                        onChange={(value) =>
-                          setEdit({ ...edit, description: value })
-                        }
-                        lines={2}
-                      />
-                      <Field
-                        title="When to use it"
-                        hint="The kind of ask that should pick it."
-                        value={edit.trigger}
-                        onChange={(value) =>
-                          setEdit({ ...edit, trigger: value })
-                        }
-                        lines={2}
-                      />
-                      <Field
-                        title="Steps"
-                        hint="What to do, one step a line."
-                        value={edit.instructions}
-                        onChange={(value) =>
-                          setEdit({ ...edit, instructions: value })
-                        }
-                        lines={6}
-                      />
-                      <div className="card-buttons">
-                        <button type="submit">Save changes</button>
+                    <div className="card-buttons">
+                      {row.on && (
+                        <button type="button" onClick={() => onUse(row.trigger)}>
+                          Use
+                        </button>
+                      )}
+                      {!remote && row.source === "chat" && (
                         <button
                           type="button"
                           className="quiet"
-                          onClick={() => setEdit(null)}
+                          onClick={() => void removeChatRow(row)}
                         >
-                          Cancel
+                          Remove
                         </button>
-                      </div>
-                    </form>
+                      )}
+                      {!remote && row.source === "cabin" && (
+                        <button
+                          type="button"
+                          className="quiet"
+                          onClick={() => void startEdit(row)}
+                        >
+                          Edit
+                        </button>
+                      )}
+                      {!remote && row.source === "cabin" && (
+                        <button
+                          type="button"
+                          className="quiet"
+                          onClick={() => void archiveRow(row)}
+                        >
+                          Archive
+                        </button>
+                      )}
+                      {!remote && row.folder && (
+                        <button
+                          type="button"
+                          className="quiet"
+                          title={row.folder}
+                          onClick={() => void openFolder(row)}
+                        >
+                          Open folder
+                        </button>
+                      )}
+                    </div>
+                    {edit?.name === row.name && (
+                      <form
+                        className="skill-edit"
+                        aria-label={`Edit ${row.name}`}
+                        onSubmit={(event) => void saveEdit(event)}
+                        onKeyDown={(event) => {
+                          if (event.key === "Escape") {
+                            event.stopPropagation();
+                            const rowEl = event.currentTarget.parentElement;
+                            setEdit(null);
+                            requestAnimationFrame(() =>
+                              Array.from(rowEl?.querySelectorAll("button") ?? [])
+                                .find((b) => b.textContent?.trim() === "Edit")
+                                ?.focus(),
+                            );
+                          }
+                        }}
+                      >
+                        <Field
+                          title="What it does"
+                          value={edit.description}
+                          onChange={(value) =>
+                            setEdit({ ...edit, description: value })
+                          }
+                          lines={2}
+                        />
+                        <Field
+                          title="When to use it"
+                          hint="The kind of ask that should pick it."
+                          value={edit.trigger}
+                          onChange={(value) =>
+                            setEdit({ ...edit, trigger: value })
+                          }
+                          lines={2}
+                        />
+                        <Field
+                          title="Steps"
+                          hint="What to do, one step a line."
+                          value={edit.instructions}
+                          onChange={(value) =>
+                            setEdit({ ...edit, instructions: value })
+                          }
+                          lines={6}
+                        />
+                        <div className="card-buttons">
+                          <button type="submit">Save changes</button>
+                          <button
+                            type="button"
+                            className="quiet"
+                            onClick={() => setEdit(null)}
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      </form>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          );
+        })}
+        {!remote && removedChatShown.length > 0 && (
+          <div className="skill-group" aria-label="Removed Chat skills">
+            <h4>Removed Chat skills</h4>
+            <ul className="rows" aria-label="Removed Chat skills">
+              {removedChatShown.map((row) => (
+                <li
+                  key={`removed:${row.name}`}
+                  className="card skill"
+                  aria-label={row.name}
+                >
+                  <div className="card-title">{row.name}</div>
+                  {row.description && (
+                    <div className="card-status">{row.description}</div>
                   )}
+                  <div className="card-buttons">
+                    <button type="button" onClick={() => void restoreChatRow(row)}>
+                      Restore
+                    </button>
+                  </div>
                 </li>
               ))}
             </ul>
           </div>
-        );
-      })}
-      {!remote && removedChatShown.length > 0 && (
-        <div className="skill-group" aria-label="Removed Chat skills">
-          <h3>Removed Chat skills</h3>
-          <ul className="rows" aria-label="Removed Chat skills">
-            {removedChatShown.map((row) => (
-              <li
-                key={`removed:${row.name}`}
-                className="card skill"
-                aria-label={row.name}
-              >
-                <div className="card-title">{row.name}</div>
-                {row.description && (
-                  <div className="card-status">{row.description}</div>
-                )}
-                <div className="card-buttons">
-                  <button type="button" onClick={() => void restoreChatRow(row)}>
-                    Restore
-                  </button>
-                </div>
-              </li>
-            ))}
-          </ul>
-        </div>
+        )}
+        {!remote && archivedShown.length > 0 && (
+          <div className="skill-group" aria-label="Archived skills">
+            <h4>Archived</h4>
+            <ul className="rows" aria-label="Archived skills">
+              {archivedShown.map((row) => (
+                <li
+                  key={`archived:${row.name}`}
+                  className="card skill"
+                  aria-label={row.name}
+                >
+                  <div className="card-title">{row.name}</div>
+                  {row.description && (
+                    <div className="card-status">{row.description}</div>
+                  )}
+                  <div className="card-status">{skillCuratorStats(row)}</div>
+                  <div className="card-buttons">
+                    <button type="button" onClick={() => void restoreRow(row)}>
+                      Restore
+                    </button>
+                  </div>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+      </section>
+      {!remote && (
+        <section className="skill-group" aria-label="Add skills">
+          <button
+            type="button"
+            className="quiet"
+            aria-expanded={addOpen}
+            onClick={() => setAddOpen((open) => !open)}
+          >
+            Add skills
+          </button>
+          {addOpen && (
+            <>
+              {!library && libFailed && (
+                <p className="note">{SKILLS_LIBRARY_FAILED}</p>
+              )}
+              {library && library.items.length > 0 && (
+                <section className="skill-group" aria-label="Skills Library">
+                  <h3>Skills Library</h3>
+                  <p className="note">{SKILLS_LIBRARY_NOTE}</p>
+                  {library.packs.map((pack) => {
+                    const allInstalled = pack.total > 0 && pack.installed >= pack.total;
+                    return (
+                      <div
+                        key={pack.id}
+                        className="card skill skill-pack-card"
+                        aria-label={pack.name}
+                      >
+                        <div className="skill-pack-head">
+                          <div>
+                            <div className="card-title">{pack.name}</div>
+                            <div className="card-status">
+                              {pack.description} ({pack.installed} of {pack.total} installed)
+                            </div>
+                          </div>
+                          <div className="card-buttons">
+                            <button
+                              type="button"
+                              disabled={libBusy || allInstalled}
+                              onClick={() => void installPackFromLibrary(pack.id)}
+                            >
+                              {allInstalled
+                                ? "Pack installed"
+                                : installing === `pack:${pack.id}`
+                                  ? "Installing…"
+                                  : "Install pack"}
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                  <div className="skill-library-controls">
+                    <input
+                      type="search"
+                      aria-label="Search Skills Library"
+                      placeholder="Browse Skills Library by topic or keyword"
+                      value={libQuery}
+                      onChange={(event) => setLibQuery(event.target.value)}
+                    />
+                    <div className="skill-library-filters" role="group" aria-label="Library categories">
+                      <button
+                        type="button"
+                        aria-pressed={libCategory === ""}
+                        className={libCategory === "" ? "" : "quiet"}
+                        onClick={() => setLibCategory("")}
+                      >
+                        All
+                      </button>
+                      {library.categories.map((category) => (
+                        <button
+                          key={category}
+                          type="button"
+                          aria-pressed={libCategory === category}
+                          className={libCategory === category ? "" : "quiet"}
+                          onClick={() => setLibCategory(category)}
+                        >
+                          {category}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  {libraryItems.length === 0 ? (
+                    <p className="empty">No Skills Library items matched that filter.</p>
+                  ) : (
+                    <div className="rows" aria-label="Skills Library items">
+                      {libraryItems.map((item) => {
+                        const open = previewId === item.id;
+                        return (
+                          <article
+                            key={item.id}
+                            className="card skill"
+                            aria-label={item.name}
+                          >
+                            <div className="skill-row-head">
+                              <span className="card-title">{item.name}</span>
+                              <span className="skill-category-tag">{item.category}</span>
+                            </div>
+                            <div className="card-status">{item.description}</div>
+                            <div className="card-detail-line">{item.trigger}</div>
+                            <div className="card-buttons">
+                              {item.installed ? (
+                                <button type="button" onClick={() => onUse(item.trigger)}>
+                                  Use
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  disabled={libBusy}
+                                  onClick={() => void installOneFromLibrary(item)}
+                                >
+                                  {installing === `item:${item.id}` ? "Installing…" : "Install"}
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                className="quiet"
+                                onClick={() => setPreviewId(open ? null : item.id)}
+                              >
+                                {open ? "Hide preview" : "Preview"}
+                              </button>
+                            </div>
+                            {open && (
+                              <div className="skill-preview">
+                                <div className="skill-field-title">Steps</div>
+                                <pre>{item.instructions}</pre>
+                                {item.pitfalls && (
+                                  <>
+                                    <div className="skill-field-title">Safety & guardrails</div>
+                                    <div className="card-status">{item.pitfalls}</div>
+                                  </>
+                                )}
+                              </div>
+                            )}
+                          </article>
+                        );
+                      })}
+                    </div>
+                  )}
+                </section>
+              )}
+            </>
+          )}
+        </section>
       )}
-      {!remote && archivedShown.length > 0 && (
-        <div className="skill-group" aria-label="Archived skills">
-          <h3>Archived</h3>
-          <ul className="rows" aria-label="Archived skills">
-            {archivedShown.map((row) => (
-              <li
-                key={`archived:${row.name}`}
-                className="card skill"
-                aria-label={row.name}
-              >
-                <div className="card-title">{row.name}</div>
-                {row.description && (
-                  <div className="card-status">{row.description}</div>
-                )}
-                <div className="card-status">{skillCuratorStats(row)}</div>
-                <div className="card-buttons">
-                  <button type="button" onClick={() => void restoreRow(row)}>
-                    Restore
+      {!remote && (
+        <section className="skill-group" aria-label="Advanced">
+          <button
+            type="button"
+            className="quiet"
+            aria-expanded={advancedOpen}
+            onClick={() => setAdvancedOpen((open) => !open)}
+          >
+            Advanced
+          </button>
+          {advancedOpen && (
+            <>
+              <div className="skill-group" aria-label="Online skill search">
+                <h3>Online skill search</h3>
+                <p className="note">{SKILLS_HUB_NOTE}</p>
+                <form className="card-buttons" onSubmit={(event) => void runHubSearch(event)}>
+                  <input
+                    type="search"
+                    aria-label="Search online skills"
+                    placeholder="Search online catalogs, owner/repo, or example.com"
+                    value={hubQuery}
+                    onChange={(event) => setHubQuery(event.target.value)}
+                  />
+                  <button type="submit" disabled={hubBusy || !hubQuery.trim()}>
+                    {hubBusy ? "Searching…" : "Search online"}
                   </button>
-                </div>
-              </li>
-            ))}
-          </ul>
-        </div>
+                </form>
+                {hubHits && hubHits.length === 0 && (
+                  <p className="empty">No online skills matched that search.</p>
+                )}
+                {hubHits && hubHits.length > 0 && (
+                  <ul className="rows" aria-label="Online skill results">
+                    {hubHits.map((hit) => (
+                      <li
+                        key={`${hit.source}:${hit.id}`}
+                        className="card skill"
+                        aria-label={hit.name}
+                      >
+                        <div className="card-title">{hit.name}</div>
+                        <div className="card-status">
+                          {hit.source}
+                          {hit.description ? ` · ${hit.description}` : ""}
+                        </div>
+                        <div className="card-buttons">
+                          <button
+                            type="button"
+                            disabled={hubBusy}
+                            onClick={() => void installHubHit(hit)}
+                          >
+                            {installing === `hub:${hit.source}:${hit.id}`
+                              ? "Installing…"
+                              : "Install"}
+                          </button>
+                        </div>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+              <div className="skill-group" aria-label="Skill curator">
+                <h3>Skill curator</h3>
+                <p className="note">{SKILL_CURATOR_NOTE}</p>
+                <Toggle checked={curatorOn} onChange={(on) => void flipCurator(on)}>
+                  Curator on
+                </Toggle>
+              </div>
+              <div className="skill-group" aria-label="Built-in skills sync">
+                <h3>Built-in skills</h3>
+                <VstackSyncBar onSynced={() => void refresh()} />
+              </div>
+            </>
+          )}
+        </section>
       )}
     </PageShell>
   );
