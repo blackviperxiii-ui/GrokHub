@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><defs><linearGradient id="tileg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#1C1D21"/><stop offset="1" stop-color="#0B0B0D"/></linearGradient><radialGradient id="glow" cx=".45" cy=".62" r=".55"><stop offset="0" stop-color="#D7263D" stop-opacity=".26"/><stop offset="1" stop-color="#D7263D" stop-opacity="0"/></radialGradient></defs>
+<rect x="3" y="3" width="94" height="94" rx="21" fill="url(#tileg)" stroke="#D7263D" stroke-width="2.5"/>
+<rect x="3" y="3" width="94" height="94" rx="21" fill="url(#glow)"/>
+<path d="M20 78V31l6-6h9l17 26V25h11v47l-6 6h-9L31 52v26z" fill="#F2F2F4"/>
+<path d="M84 19a12 12 0 1 0 0 23a9 9 0 1 1 0-23z" fill="#FFB000"/></svg>

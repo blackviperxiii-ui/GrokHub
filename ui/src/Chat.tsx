@@ -3909,6 +3909,24 @@ function ChatInner({
       <Inbox
         onOpenChat={openChat}
       />
+      {needsYou.length > 0 && (!leftWide || remote) && (
+        <NeedsYouCard
+          inline
+          notices={needsYou}
+          onJump={(index) => {
+            virtualRevealRef.current.jumpToItem(index);
+          }}
+          onAnswer={(notice, approve) => {
+            const item = items[notice.index];
+            if (!item) return;
+            if (item.kind === "elicit") {
+              void answerCard(item, approve ? "accept" : "cancel", "", item.fieldName ?? undefined);
+            } else if (item.kind === "heavySkillConfirm" && !approve) {
+              void answerHeavySkill(item, "cancel");
+            }
+          }}
+        />
+      )}
       {find && (
         <ChatFindBar
           query={find.query}

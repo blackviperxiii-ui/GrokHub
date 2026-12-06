@@ -282,6 +282,17 @@ pub fn lan_ip() -> Option<IpAddr> {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct WebAccessTarget {
+    /// Network label, e.g. "LAN" or "Tailscale".
+    pub label: String,
+    /// Full pairing link with `#code=…`.
+    pub url: String,
+    /// One-scan QR code SVG (`nyx_core::msg_channels::qr_svg`).
+    pub qr_svg: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct WebAccessView {
     pub on: bool,
     /// Empty while off.
@@ -291,6 +302,81 @@ pub struct WebAccessView {
     /// SHA-256 of the HTTPS certificate, `AB:CD:…`, to compare with the
     /// browser's. Empty while off.
     pub fingerprint: String,
+    /// One-scan QR code SVG for the primary pairing target; empty while off.
+    #[serde(default)]
+    pub qr_svg: String,
+    /// Named pairing targets (LAN first, then Tailscale / other networks).
+    #[serde(default)]
+    pub targets: Vec<WebAccessTarget>,
+}
+
+const QR_MIN_PX: u32 = 220;
+
+/// Collects reachable LAN and overlay (`fleet_lan::is_other_network()`) IPs
+/// with human labels, keeping LAN first and Tailscale before other overlays.
+pub fn collect_target_ips(
+    default_lan: Option<IpAddr>,
+    ifaces: &[nyx_core::fleet_lan::NetIface],
+) -> Vec<(String, IpAddr)> {
+    let mut out: Vec<(String, IpAddr)> = Vec::new();
+    let pick = nyx_core::fleet_lan::pick_share_addresses(ifaces);
+    let primary = default_lan.or_else(|| {
+        pick.primary_ip
+            .as_deref()
+            .and_then(|s| s.parse::<IpAddr>().ok())
+    });
+    if let Some(ip) = primary {
+        if !ip.is_unspecified() && !ip.is_loopback() {
+            out.push(("LAN".to_string(), ip));
+        }
+    }
+    let mut overlays: Vec<(String, IpAddr)> = Vec::new();
+    for iface in ifaces {
+        if nyx_core::fleet_lan::is_hidden_adapter(&iface.name) {
+            continue;
+        }
+        let Some(label) = nyx_core::fleet_lan::is_other_network(&iface.name, &iface.ip) else {
+            continue;
+        };
+        let Ok(ip) = iface.ip.parse::<IpAddr>() else {
+            continue;
+        };
+        if ip.is_unspecified() || ip.is_loopback() {
+            continue;
+        }
+        if let IpAddr::V4(v4) = ip {
+            if v4.is_link_local() || v4.is_multicast() {
+                continue;
+            }
+        }
+        if out.iter().any(|(_, existing)| *existing == ip)
+            || overlays.iter().any(|(_, existing)| *existing == ip)
+        {
+            continue;
+        }
+        overlays.push((label.to_string(), ip));
+    }
+    overlays.sort_by_key(|(label, _)| if label == "Tailscale" { 0u8 } else { 1u8 });
+    out.extend(overlays);
+    out
+}
+
+/// Builds pairing targets with one-scan QR SVGs (`qrcode` crate via `qr_svg`).
+pub fn build_targets(
+    scheme: &str,
+    port: u16,
+    code: &str,
+    default_lan: Option<IpAddr>,
+    ifaces: &[nyx_core::fleet_lan::NetIface],
+) -> Vec<WebAccessTarget> {
+    collect_target_ips(default_lan, ifaces)
+        .into_iter()
+        .map(|(label, ip)| {
+            let url = link(scheme, ip, port, code);
+            let qr_svg = nyx_core::msg_channels::qr_svg(&url, QR_MIN_PX).unwrap_or_default();
+            WebAccessTarget { label, url, qr_svg }
+        })
+        .collect()
 }
 
 /// Runs a web command (one of [`WEB_COMMANDS`]) with its JSON arguments.
@@ -465,6 +551,8 @@ impl WebAccess {
                 code: String::new(),
                 links: Vec::new(),
                 fingerprint: String::new(),
+                qr_svg: String::new(),
+                targets: Vec::new(),
             },
             Some(run) => {
                 let code = live(&run.pairing, &self.streams, &self.chats, Instant::now())
@@ -474,16 +562,24 @@ impl WebAccess {
                     Some((front, _)) => ("https", front.port),
                     None => ("http", run.port),
                 };
-                let mut links: Vec<String> = lan_ip()
-                    .map(|ip| link(lan.0, ip, lan.1, &code))
-                    .into_iter()
-                    .collect();
+                let ifaces = nyx_core::fleet_lan::live_ifaces();
+                let targets = build_targets(lan.0, lan.1, &code, lan_ip(), &ifaces);
+                let mut links: Vec<String> = targets.iter().map(|t| t.url.clone()).collect();
                 links.push(link(
                     "http",
                     IpAddr::V4(Ipv4Addr::LOCALHOST),
                     run.port,
                     &code,
                 ));
+                let qr_svg = targets
+                    .first()
+                    .map(|t| t.qr_svg.clone())
+                    .or_else(|| {
+                        links
+                            .first()
+                            .and_then(|url| nyx_core::msg_channels::qr_svg(url, QR_MIN_PX).ok())
+                    })
+                    .unwrap_or_default();
                 WebAccessView {
                     on: true,
                     code,
@@ -493,6 +589,8 @@ impl WebAccess {
                         .as_ref()
                         .map(|(_, print)| print.clone())
                         .unwrap_or_default(),
+                    qr_svg,
+                    targets,
                 }
             }
         }
@@ -519,10 +617,20 @@ impl WebAccess {
                 let server = Server::http(plain)
                     .map_err(|err| format!("Web access couldn't start on port {port}: {err}"))?;
                 let inner = server.server_addr().to_ip().unwrap_or(plain);
+                let target_ips: Vec<IpAddr> =
+                    collect_target_ips(lan_ip(), &nyx_core::fleet_lan::live_ifaces())
+                        .into_iter()
+                        .map(|(_, ip)| ip)
+                        .collect();
                 let front = match tls {
                     Some(dir) => {
                         let mut hosts = vec!["localhost".to_string(), "127.0.0.1".to_string()];
-                        hosts.extend(lan_ip().map(|ip| ip.to_string()));
+                        for ip in &target_ips {
+                            let s = ip.to_string();
+                            if !hosts.contains(&s) {
+                                hosts.push(s);
+                            }
+                        }
                         let cert = crate::remote_tls::Cert::load_or_make(dir, &hosts)?;
                         let print = cert.fingerprint()?;
                         let front =
@@ -540,9 +648,9 @@ impl WebAccess {
                     format!("http://localhost:{port}"),
                 ];
                 if let Some((front, _)) = &front {
-                    if let Some(ip) = lan_ip() {
+                    for ip in &target_ips {
                         allowed_origins
-                            .push(format!("https://{}", SocketAddr::new(ip, front.port)));
+                            .push(format!("https://{}", SocketAddr::new(*ip, front.port)));
                     }
                     allowed_origins.push(format!("https://127.0.0.1:{}", front.port));
                     allowed_origins.push(format!("https://localhost:{}", front.port));
@@ -1087,16 +1195,23 @@ fn page(req: Request, path: &str, assets: &Assets) {
     // An unknown path is the app's own route: the page handles it.
     let found = assets(file).or_else(|| assets("index.html"));
     match found {
-        Some((bytes, mime)) => send(
-            req,
-            200,
-            bytes,
-            &mime,
-            &[
-                ("Content-Security-Policy", PAGE_CSP),
-                ("X-Frame-Options", "DENY"),
-            ],
-        ),
+        Some((bytes, mime)) => {
+            let content_type = if file.ends_with(".webmanifest") {
+                "application/manifest+json; charset=utf-8"
+            } else {
+                &mime
+            };
+            send(
+                req,
+                200,
+                bytes,
+                content_type,
+                &[
+                    ("Content-Security-Policy", PAGE_CSP),
+                    ("X-Frame-Options", "DENY"),
+                ],
+            );
+        }
         None => send_json(
             req,
             404,
@@ -2630,5 +2745,92 @@ mod tests {
 
         access.stop();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn targets_include_lan_and_tailscale_qr_svgs_and_hide_virtual_adapters() {
+        let ifaces = vec![
+            nyx_core::fleet_lan::NetIface {
+                name: "Ethernet".into(),
+                ip: "192.168.1.42".into(),
+                has_gateway: true,
+            },
+            nyx_core::fleet_lan::NetIface {
+                name: "Tailscale".into(),
+                ip: "100.104.28.72".into(),
+                has_gateway: false,
+            },
+            nyx_core::fleet_lan::NetIface {
+                name: "vEthernet (WSL)".into(),
+                ip: "172.20.0.1".into(),
+                has_gateway: false,
+            },
+        ];
+        let targets = build_targets("https", PORT, "pair-code-123", None, &ifaces);
+        assert_eq!(targets.len(), 2);
+        assert_eq!(targets[0].label, "LAN");
+        assert_eq!(
+            targets[0].url,
+            "https://192.168.1.42:4620/#code=pair-code-123"
+        );
+        assert!(targets[0].qr_svg.contains("<svg"), "LAN QR must be SVG");
+        assert_eq!(targets[1].label, "Tailscale");
+        assert_eq!(
+            targets[1].url,
+            "https://100.104.28.72:4620/#code=pair-code-123"
+        );
+        assert!(
+            targets[1].qr_svg.contains("<svg"),
+            "Tailscale QR must be SVG"
+        );
+        assert!(!targets.iter().any(|t| t.url.contains("172.20.0.1")));
+    }
+
+    #[test]
+    fn manifest_webmanifest_is_served_with_manifest_mime_type() {
+        let access = WebAccess::default();
+        let assets: Assets = Arc::new(|path| {
+            (path == "manifest.webmanifest").then(|| {
+                (
+                    br#"{"name":"Nyx Agent"}"#.to_vec(),
+                    "application/octet-stream".into(),
+                )
+            })
+        });
+        let view = access
+            .start(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                0,
+                None,
+                Arc::new(|_, _| Ok(Value::Null)),
+                assets,
+            )
+            .expect("starts");
+        let port: u16 = view
+            .links
+            .last()
+            .and_then(|l| l.strip_prefix("http://127.0.0.1:"))
+            .and_then(|l| l.split('/').next())
+            .and_then(|p| p.parse().ok())
+            .expect("port");
+        let mut sock = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        write!(
+            sock,
+            "GET /manifest.webmanifest HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+        )
+        .expect("write");
+        let mut resp = String::new();
+        sock.read_to_string(&mut resp).expect("read");
+        assert!(
+            resp.starts_with("HTTP/1.1 200") || resp.starts_with("HTTP/1.0 200"),
+            "{resp}"
+        );
+        assert!(
+            resp.to_ascii_lowercase()
+                .contains("content-type: application/manifest+json; charset=utf-8"),
+            "{resp}"
+        );
+        assert!(resp.contains(r#"{"name":"Nyx Agent"}"#), "{resp}");
+        access.stop();
     }
 }

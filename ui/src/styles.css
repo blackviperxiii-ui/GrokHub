@@ -4236,6 +4236,42 @@ button.danger:not(:disabled)::before {
   overflow-wrap: anywhere;
 }
 
+.web-access-qr {
+  display: grid;
+  gap: 8px;
+  justify-items: start;
+  margin: 4px 0 8px;
+}
+
+.web-access-qr img {
+  display: block;
+  border-radius: var(--radius-sm);
+  background: #ffffff;
+  padding: 6px;
+}
+
+.web-access-targets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.web-target-btn.active {
+  border-color: var(--red);
+  background: var(--tab-open-bg);
+  color: var(--tab-open-text);
+}
+
+.web-access-target-badge {
+  display: inline-block;
+  padding: 1px 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xs);
+  font-size: var(--font-caption);
+  color: var(--muted);
+  margin-right: 4px;
+}
+
 .personality {
   display: flex;
   flex-direction: column;
@@ -12045,6 +12081,13 @@ fieldset.channel label {
   border-color: var(--red);
 }
 
+.needs-you-inline {
+  width: 100%;
+  max-width: none;
+  box-sizing: border-box;
+  padding: 10px 12px;
+}
+
 .needs-you-list {
   list-style: none;
   margin: 0;
@@ -12054,14 +12097,33 @@ fieldset.channel label {
   gap: 4px;
 }
 
+.needs-you-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
 .needs-you-btn {
   display: flex;
+  flex: 1 1 180px;
   flex-direction: column;
   align-items: flex-start;
   width: 100%;
   text-align: left;
   gap: 2px;
   padding: 4px 8px;
+}
+
+.needs-you-actions {
+  display: flex;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.rail-overflow {
+  display: contents;
 }
 
 /* Order 0.122: quoted replies and emoji reactions */
@@ -13204,5 +13266,175 @@ fieldset.channel label {
 /* dnd-kit drag preview / hit targets need a live box, not skipped paint. */
 .workboard.page-shell .card.board-card[data-dragging="yes"] {
   content-visibility: visible;
+}
+
+/* Mobile PWA companion breakpoints (0.1951): comfortable touch targets,
+   stacked Needs-you / Decision inbox rows, live runs toolbar & cards,
+   and More overflow drawer above the bottom rail. */
+@media (max-width: 600px) {
+  .pair {
+    margin: 24px auto;
+  }
+
+  .pair input,
+  .pair button,
+  .inbox-line,
+  .inbox-buttons button,
+  .needs-you-btn,
+  .needs-you-actions button,
+  .agents-toolbar button,
+  .agents .card.agent .card-buttons button,
+  .composer button {
+    min-height: 44px;
+  }
+
+  .inbox {
+    padding: 8px 4px;
+  }
+
+  .inbox-line {
+    width: 100%;
+    padding: 4px 8px;
+    text-align: left;
+    justify-content: flex-start;
+    white-space: normal;
+    line-height: var(--lh-body);
+  }
+
+  .inbox-row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+    padding: 10px 12px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--panel);
+  }
+
+  .inbox-text {
+    white-space: normal;
+    max-width: none;
+    overflow-wrap: anywhere;
+  }
+
+  .inbox-buttons {
+    width: 100%;
+    flex-wrap: wrap;
+  }
+
+  .inbox-buttons button {
+    flex: 1 1 auto;
+  }
+
+  .needs-you-actions {
+    width: 100%;
+  }
+
+  .needs-you-actions button {
+    flex: 1 1 auto;
+  }
+
+  .agents-head {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+  }
+
+  .agents-head .page-head {
+    flex: none;
+  }
+
+  .agents-toolbar {
+    width: 100%;
+  }
+
+  .agents-toolbar button {
+    flex: 1 1 auto;
+  }
+
+  .agents.page-shell .card.agent {
+    width: 100%;
+    max-width: none;
+    align-self: stretch;
+    height: auto;
+    box-sizing: border-box;
+  }
+
+  .chat .card {
+    max-width: 100%;
+    box-sizing: border-box;
+  }
+
+  .agent-steer {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .agent-steer input {
+    flex: 1 1 180px;
+    min-width: 0;
+    min-height: 44px;
+  }
+
+  .msg-block {
+    max-width: 92%;
+  }
+
+  .rail-overflow-sheet {
+    position: fixed;
+    left: 8px;
+    right: 8px;
+    bottom: calc(var(--tabbar) + env(safe-area-inset-bottom) + 8px);
+    z-index: 6;
+    max-height: 60vh;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 12px;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    box-shadow: var(--elev-2);
+  }
+
+  .rail-overflow-sheet .rail-section {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .rail-overflow-sheet .rail-section-toggle {
+    display: flex;
+    width: 100%;
+    height: auto;
+    min-height: 32px;
+    justify-content: flex-start;
+    padding: 4px 8px;
+  }
+
+  .rail-overflow-sheet .rail-section-label {
+    display: inline;
+  }
+
+  .rail-advanced .rail-overflow-sheet button:not(.rail-section-toggle),
+  .rail-advanced .rail-overflow-sheet button:not(.rail-mode-btn):not(.rail-section-toggle):not([data-mobile-nav="true"]) {
+    display: flex;
+    width: 100%;
+    min-height: 44px;
+    height: auto;
+    justify-content: flex-start;
+    gap: 10px;
+    padding: 8px 12px;
+  }
+
+  .rail-advanced .rail-overflow-sheet .rail-label {
+    position: static;
+    width: auto;
+    height: auto;
+    overflow: visible;
+    clip-path: none;
+  }
 }
 

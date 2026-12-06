@@ -3653,6 +3653,13 @@ export function onLocalDrafterEvent(
   return subscribe<LocalDrafterEvent>("local-ai-drafter", handler);
 }
 
+/** One reachable network address and its QR code (src-tauri/src/remote.rs). */
+export interface WebAccessTarget {
+  label: string;
+  url: string;
+  qrSvg: string;
+}
+
 /** Settings → Web access (src-tauri/src/remote.rs). */
 export interface WebAccess {
   on: boolean;
@@ -3662,6 +3669,10 @@ export interface WebAccess {
   links: string[];
   /** SHA-256 of the HTTPS certificate, `AB:CD:…`; empty while off. */
   fingerprint: string;
+  /** One-scan QR code SVG for the primary link; empty while off. */
+  qrSvg?: string;
+  /** Named pairing targets (LAN first, then Tailscale / other networks). */
+  targets?: WebAccessTarget[];
 }
 
 export function getWebAccess(): Promise<WebAccess> {
