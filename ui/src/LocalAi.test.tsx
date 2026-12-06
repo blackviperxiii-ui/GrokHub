@@ -1106,4 +1106,25 @@ describe("LocalAi", () => {
     await userEvent.click(btn);
     expect(onOpenStore).toHaveBeenCalledTimes(1);
   });
+
+  it("shows the quiet Using Host GPU badge when borrowing a paired host GPU", async () => {
+    api.getLocalAi.mockResolvedValue({
+      ...PROFILES["T1 laptop"],
+      hostGpu: {
+        hubId: "d-desk",
+        hubName: "Desk GPU",
+        tier: "T3",
+        model: "gemma-4-26b",
+      },
+    });
+    const { unmount } = render(<LocalAi />);
+    expect(await screen.findByText("Using Host GPU")).toBeInTheDocument();
+
+    unmount();
+    resetLocalAiViewCache();
+    api.getLocalAi.mockResolvedValue(PROFILES["T1 laptop"]);
+    render(<LocalAi />);
+    await screen.findByRole("button", { name: "Rescan" });
+    expect(screen.queryByText("Using Host GPU")).toBeNull();
+  });
 });

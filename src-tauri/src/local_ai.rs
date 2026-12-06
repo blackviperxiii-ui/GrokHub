@@ -941,6 +941,9 @@ pub struct LocalAiView {
     pub load_error: Option<String>,
     /// Preferred model is loading right now.
     pub loading_model: bool,
+    /// Quiet badge when this weak client borrows a paired host's GPU.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_gpu: Option<crate::hub_join::HostGpuBadge>,
 }
 
 /// The running-model rows and their two controls.
@@ -1311,6 +1314,7 @@ fn view_with(
         forced_label,
         load_error,
         loading_model,
+        host_gpu: crate::hub_join::current_host_gpu_badge(),
     }
 }
 

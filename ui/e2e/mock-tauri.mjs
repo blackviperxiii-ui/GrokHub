@@ -868,8 +868,83 @@ export function initScript(theme = "ops-dark") {
         case "set_local_dynamic":
         case "set_local_use":
         case "set_prompt_tidy":
-        case "unload_local_model":
+        case "unload_local_model": {
+          let shot = null;
+          try { shot = localStorage.getItem("grokhub-host-gpu-shot"); } catch {}
+          if (shot === "active") {
+            return {
+              ...fix.localAi,
+              status: {
+                tier: "T0",
+                model: "Gemma 4 E2B",
+                state: "Normal",
+                reason: "Low-end CPU fallback · Using Desk GPU over Fleet",
+                tokS: "about 4 tok/s on CPU",
+                memory: "4 GB of system RAM",
+              },
+              hostGpu: {
+                hubId: "hub-desk",
+                hubName: "Desk GPU",
+                tier: "T3",
+                model: "gemma-4-26b",
+              },
+            };
+          }
           return fix.localAi;
+        }
+        case "get_devices":
+          return { computer: "WeakBook (T0)", on: false, lan: "", browsers: [], remembered: [] };
+        case "get_share":
+          return { on: false, port: 18766, code: "", address: "", otherNetworks: [], pairedSinceCode: false, peers: [] };
+        case "get_companions":
+          return { on: false, address: "", code: "", companions: [] };
+        case "get_hub_join": {
+          let shot = null;
+          try { shot = localStorage.getItem("grokhub-host-gpu-shot"); } catch {}
+          if (shot === "active") {
+            const now = Date.now();
+            return {
+              joined: {
+                address: "https://192.168.1.40:18766",
+                hubId: "hub-desk",
+                hubName: "Desk GPU",
+                joinedAt: now - 3_600_000,
+              },
+              lastSentAt: now - 35_000,
+              lastError: null,
+              hostGpu: {
+                hubId: "hub-desk",
+                hubName: "Desk GPU",
+                tier: "T3",
+                model: "gemma-4-26b",
+              },
+            };
+          }
+          return { joined: null, lastSentAt: null, lastError: null };
+        }
+        case "get_fleet_links": {
+          let shot = null;
+          try { shot = localStorage.getItem("grokhub-host-gpu-shot"); } catch {}
+          if (shot === "active") {
+            return [
+              {
+                hubId: "hub-desk",
+                hubName: "Desk GPU",
+                address: "https://192.168.1.40:18766",
+                transport: "LAN",
+                status: "connected",
+                lastSeenAt: Date.now() - 35_000,
+                lastError: null,
+                usingHostGpu: true,
+              },
+            ];
+          }
+          return emptyList;
+        }
+        case "get_fleet_service":
+          return { serviceInstalled: false, closeToTray: false };
+        case "get_remote_fleet_status":
+          return null;
         case "get_wake_word":
         case "wake_word_act": {
           const storageKey = "grokhub-mock-wake-word";

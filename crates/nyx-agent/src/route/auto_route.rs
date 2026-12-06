@@ -129,6 +129,14 @@ pub struct AutoDecision {
     pub usage: UsageSnapshot,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FleetGpuCandidate {
+    pub hub_id: String,
+    pub hub_name: String,
+    pub model: String,
+    pub tier: String,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct AutoCtx<'a> {
     pub is_code: bool,
@@ -143,6 +151,10 @@ pub struct AutoCtx<'a> {
     pub hybrid: Option<HybridEstimate>,
     pub usage: UsageSnapshot,
     pub default_effort: Option<&'a str>,
+    /// True for `T0`/`T1` or `DeviceProfile::low_end()` paired client PCs.
+    pub weak_client: bool,
+    /// Paired online `T2+` Fleet host GPU available over pinned TLS.
+    pub fleet_gpu: Option<FleetGpuCandidate>,
 }
 
 fn finite_score(v: f64, fallback: f64) -> f64 {
@@ -234,6 +246,28 @@ pub(crate) fn live_rule_tag(
 /// `usage` is carried through for logging/visibility and never alters decisions.
 pub fn auto_route(_ask: &str, ctx: &AutoCtx<'_>) -> AutoDecision {
     let usage = ctx.usage.clone();
+
+    // 0. Weak paired client PC (`T0`/`T1` or `DeviceProfile::low_end()`) borrows
+    //    an online `T2+` Fleet host GPU over pinned TLS (`local:fleet_gpu`)
+    //    without loading any local GPU model on this client.
+    if ctx.weak_client && (!ctx.big_or_multi_step || ctx.local_first || ctx.connectivity == NetState::Offline || ctx.online_candidates.is_empty()) {
+        if let Some(fg) = ctx.fleet_gpu.as_ref() {
+            return AutoDecision {
+                target: AutoTarget::Local {
+                    model: fg.model.clone(),
+                    cpu_only: false,
+                },
+                effort: ctx.default_effort.map(str::to_string),
+                mode: AutoMode::Single,
+                rule: "local:fleet_gpu",
+                cancel_prewarm: false,
+                gpu_load_allowed: false,
+                planner_model: None,
+                executor_model: None,
+                usage,
+            };
+        }
+    }
 
     // Local first toggle (while retained for Slice 1..3) wins when a local
     // model exists, fits VRAM, and neither gaming nor a held sidecar blocks it.
@@ -492,6 +526,8 @@ mod tests {
             hybrid: None,
             usage: UsageSnapshot::default(),
             default_effort: Some("low"),
+            weak_client: false,
+            fleet_gpu: None,
         }
     }
 
@@ -684,5 +720,31 @@ mod tests {
             "{d:?}"
         );
         assert!(d.gpu_load_allowed);
+    }
+
+    #[test]
+    fn weak_client_routes_to_paired_fleet_gpu_unless_unavailable() {
+        let mut ctx = base_ctx();
+        ctx.weak_client = true;
+        ctx.fleet_gpu = Some(FleetGpuCandidate {
+            hub_id: "hub-desk".into(),
+            hub_name: "Desk".into(),
+            tier: "T3".into(),
+            model: "gemma-4-26b".into(),
+        });
+        let d = auto_route("explain tls", &ctx);
+        assert_eq!(d.rule, "local:fleet_gpu");
+        assert_eq!(
+            d.target,
+            AutoTarget::Local {
+                model: "gemma-4-26b".into(),
+                cpu_only: false,
+            }
+        );
+        assert!(!d.gpu_load_allowed);
+
+        ctx.weak_client = false;
+        let d2 = auto_route("explain tls", &ctx);
+        assert_ne!(d2.rule, "local:fleet_gpu");
     }
 }
