@@ -594,4 +594,41 @@ describe("Meetings", () => {
     unmount();
     expect(isEditorDirty()).toBe(false);
   });
+
+  it("lets Revoke activate from keyboard (detail: 0) while keeping Allow pointer-only", async () => {
+    api.getMeetings.mockResolvedValue(emptyPage());
+    const { unmount } = render(<Meetings />);
+    const allowButtons = await screen.findAllByRole("button", { name: "Allow" });
+    expect(allowButtons).toHaveLength(2);
+
+    fireEvent.click(allowButtons[0]!, { detail: 0 });
+    fireEvent.click(allowButtons[1]!, { detail: 0 });
+    allowButtons[0]!.focus();
+    await userEvent.keyboard("{Enter}");
+    expect(api.meetingsAct).not.toHaveBeenCalled();
+    unmount();
+
+    api.getMeetings.mockResolvedValue(emptyPage({ consent: READY }));
+    api.meetingsAct
+      .mockResolvedValueOnce(
+        emptyPage({ consent: { join: true, record: false, redactPii: false } }),
+      )
+      .mockResolvedValueOnce(emptyPage());
+
+    render(<Meetings />);
+    const revokeButtons = await screen.findAllByRole("button", { name: "Revoke" });
+    expect(revokeButtons).toHaveLength(2);
+
+    fireEvent.click(revokeButtons[1]!, { detail: 0 });
+    await waitFor(() =>
+      expect(api.meetingsAct).toHaveBeenCalledWith({ kind: "setRecord", on: false }, ""),
+    );
+
+    const remainingRevoke = screen.getByRole("button", { name: "Revoke" });
+    remainingRevoke.focus();
+    await userEvent.keyboard("{Enter}");
+    await waitFor(() =>
+      expect(api.meetingsAct).toHaveBeenCalledWith({ kind: "setJoin", on: false }, ""),
+    );
+  });
 });
