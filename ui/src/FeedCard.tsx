@@ -1,4 +1,12 @@
-import { useEffect, useRef, useState, type MouseEvent, type ReactNode, type RefObject } from "react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent,
+  type ReactNode,
+  type RefObject,
+} from "react";
 import { pulseImage, type PulseChip, type PulseIdea, type PulsePost } from "./api";
 import { externalUrlOk, openExternal } from "./external";
 import { Markdown } from "./Markdown";
@@ -438,10 +446,21 @@ export interface FeedCardProps {
   onUndo?: () => void;
   /** A Done for you card's Stop doing this. */
   onStop?: () => void;
+  /** Roving tabindex on the card element when part of a keyboard-navigable list. */
+  tabIndex?: number;
+  /** Whether this card is the active item in keyboard navigation. */
+  selected?: boolean;
+  /** Controlled expanded state for the full report / gallery / why region. */
+  open?: boolean;
+  /** Toggle handler when `open` is controlled by the parent list. */
+  onToggleOpen?: () => void;
+  /** Called when the card or any of its controls receives focus. */
+  onSelect?: () => void;
 }
 
-/** Elements whose own click is not a click on the card body. */
-const OWN_CLICK = "a, button, input, textarea, select, video, [role=menu], [role=dialog]";
+/** Elements whose own click or Enter key is not a card-level toggle. */
+const OWN_CLICK =
+  "a, button, input, textarea, select, summary, video, [role=menu], [role=menuitem], [role=dialog], [role=button], [role=link], [contenteditable]:not([contenteditable='false'])";
 
 /** One Feed post: icon, title (a link to the source when there is one),
  * where it is from and why, verdict, cited snippet and a digest's items, with
@@ -471,6 +490,11 @@ export function FeedCard({
   onIssue,
   onUndo,
   onStop,
+  tabIndex,
+  selected,
+  open: controlledOpen,
+  onToggleOpen,
+  onSelect,
 }: FeedCardProps) {
   const chips = post.chips ?? [];
   const primaryChips = chips.filter((chip) => !isOverflowChip(chip));
@@ -481,7 +505,9 @@ export function FeedCard({
   const openDone = post.done != null && !post.done.answered;
   const corner = useDismiss<HTMLDivElement>(menu, () => setMenu(false));
   // Per card; the card is keyed by post id, so it stays open across refreshes.
-  const [open, setOpen] = useState(() => Boolean(post.review));
+  const [localOpen, setLocalOpen] = useState(() => Boolean(post.review));
+  const open = controlledOpen ?? localOpen;
+  const toggleOpen = onToggleOpen ?? (() => setLocalOpen((o) => !o));
   const [shown, setShown] = useState<Shot | null>(null);
   const linked = externalUrlOk(post.link);
   const isPlainDigest =
@@ -496,14 +522,27 @@ export function FeedCard({
     void openExternal(post.link).catch((err) => onOpenFailed?.(err));
     onOpen?.();
   }
+  function activateCard() {
+    if (hasMore) toggleOpen();
+    else if (linked) openSource();
+    else if (post.model && onOpenModel) onOpenModel();
+  }
   // A pointer click on the card's own text toggles it; links, buttons, the
   // menu, the lightbox and a text selection keep their own meaning. The
-  // Show more button is the keyboard path.
+  // Show more button (or Enter on the card) is the keyboard path.
   function clickBody(e: MouseEvent<HTMLLIElement>) {
     if (!hasMore) return;
     if (e.target instanceof Element && e.target.closest(OWN_CLICK)) return;
     if (window.getSelection()?.toString()) return;
-    setOpen((o) => !o);
+    toggleOpen();
+  }
+  function onCardKeyDown(e: ReactKeyboardEvent<HTMLLIElement>) {
+    if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
+    if (e.key !== "Enter" || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
+    if (e.target instanceof Element && e.target.closest(OWN_CLICK)) return;
+    if (!hasMore && !linked && !(post.model && onOpenModel)) return;
+    e.preventDefault();
+    activateCard();
   }
   const cardClass = [
     "card",
@@ -515,7 +554,16 @@ export function FeedCard({
     .filter(Boolean)
     .join(" ");
   return (
-    <li className={cardClass} aria-label={post.title} data-card-id={post.id} onClick={clickBody}>
+    <li
+      className={cardClass}
+      aria-label={post.title}
+      data-card-id={post.id}
+      data-selected={selected ? "true" : undefined}
+      tabIndex={tabIndex}
+      onFocus={() => onSelect?.()}
+      onKeyDown={onCardKeyDown}
+      onClick={clickBody}
+    >
       <div className="feed-main">
         <div className="feed-head">
           <TopicIcon icon={post.icon} />
@@ -630,7 +678,7 @@ export function FeedCard({
               className="quiet feed-more"
               aria-expanded={open}
               aria-controls={regionId}
-              onClick={() => setOpen((o) => !o)}
+              onClick={toggleOpen}
             >
               {open ? "Show less" : "Show more"}
             </button>

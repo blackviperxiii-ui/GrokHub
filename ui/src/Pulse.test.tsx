@@ -1,4 +1,4 @@
-import { act, cleanup, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
@@ -63,6 +63,7 @@ import {
   DWELL_RATIO,
   LOAD_RETRY_MS,
   PAGE_SIZE,
+  PULSE_SHORTCUTS,
   Pulse,
   REFRESH_MS,
   SKILL_ADDED,
@@ -1489,5 +1490,160 @@ describe("Pulse", () => {
     await userEvent.click(retry);
     expect(await screen.findByText(/Nothing saved yet/)).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Try again" })).not.toBeInTheDocument();
+  });
+
+  it("navigates the feed with j/k using roving tabindex and opens with Enter", async () => {
+    const first = post({ id: "post-1", title: "First post", more: "Full first report" });
+    const second = post({ id: "post-2", title: "Second post", why: "", more: "", link: "https://example.com/2" });
+    api.getPulse.mockResolvedValue({ ...PAGE, feed: [first, second] });
+    api.pulseAct.mockResolvedValue({ ...PAGE, feed: [first, second] });
+    render(<Pulse onRun={() => {}} />);
+
+    const card1 = await screen.findByRole("listitem", { name: "First post" });
+    const card2 = screen.getByRole("listitem", { name: "Second post" });
+    expect(card1).toHaveAttribute("tabindex", "0");
+    expect(card2).toHaveAttribute("tabindex", "-1");
+
+    await userEvent.keyboard("j");
+    expect(document.activeElement).toBe(card1);
+    expect(card1).toHaveAttribute("data-selected", "true");
+
+    await userEvent.keyboard("j");
+    expect(document.activeElement).toBe(card2);
+    expect(card2).toHaveAttribute("data-selected", "true");
+    expect(card2).toHaveAttribute("tabindex", "0");
+    expect(card1).toHaveAttribute("tabindex", "-1");
+
+    // Clamps at the end of the list.
+    await userEvent.keyboard("j");
+    expect(document.activeElement).toBe(card2);
+
+    // A link-only card with no expanded body opens its source on Enter.
+    await userEvent.keyboard("{Enter}");
+    expect(ext.openExternal).toHaveBeenCalledWith("https://example.com/2");
+    expect(api.pulseAct).toHaveBeenCalledWith("post-2", "opened");
+
+    await userEvent.keyboard("k");
+    expect(document.activeElement).toBe(card1);
+    expect(card1).toHaveAttribute("data-selected", "true");
+
+    // A card with an expanded body opens and collapses on Enter.
+    await userEvent.keyboard("{Enter}");
+    expect(within(card1).getByText("Full first report")).toBeInTheDocument();
+    expect(card1).toHaveClass("open");
+    await userEvent.keyboard("{Enter}");
+    expect(within(card1).queryByText("Full first report")).not.toBeInTheDocument();
+    expect(card1).not.toHaveClass("open");
+  });
+
+  it("loves with l and saves with s on the active card", async () => {
+    const initial = post({ id: "post-1", title: "First post", save: true, saved: false, loved: false });
+    const lovedPost = post({ id: "post-1", title: "First post", save: true, saved: false, loved: true });
+    const savedPost = post({ id: "post-1", title: "First post", save: true, saved: true, loved: true });
+    api.getPulse.mockResolvedValue({ ...PAGE, feed: [initial] });
+    api.pulseAct.mockResolvedValueOnce({ ...PAGE, feed: [lovedPost] }).mockResolvedValueOnce({
+      ...PAGE,
+      feed: [savedPost],
+    });
+    render(<Pulse onRun={() => {}} />);
+
+    const card = await screen.findByRole("listitem", { name: "First post" });
+    await userEvent.keyboard("j");
+    expect(document.activeElement).toBe(card);
+
+    await userEvent.keyboard("l");
+    expect(api.pulseAct).toHaveBeenNthCalledWith(1, "post-1", "love");
+    expect(within(card).getByRole("button", { name: "Like" })).toHaveAttribute("aria-pressed", "true");
+
+    await userEvent.keyboard("s");
+    expect(api.pulseAct).toHaveBeenNthCalledWith(2, "post-1", "save");
+    expect(await screen.findByRole("status")).toHaveTextContent("Saved. It's on the Saved page.");
+
+    // Pressing s again when already saved is a no-op.
+    await userEvent.keyboard("s");
+    expect(api.pulseAct).toHaveBeenCalledTimes(2);
+  });
+
+  it("opens and closes the ? shortcut sheet and restores focus to the active card", async () => {
+    api.getPulse.mockResolvedValue(PAGE);
+    render(<Pulse onRun={() => {}} />);
+
+    const card = await screen.findByRole("listitem", { name: TITLE });
+    await userEvent.keyboard("j");
+    expect(document.activeElement).toBe(card);
+
+    await userEvent.keyboard("?");
+    const sheet = screen.getByRole("dialog", { name: "Pulse keyboard shortcuts" });
+    for (const row of PULSE_SHORTCUTS) {
+      expect(within(sheet).getByRole("row", { name: `${row.keys} ${row.action}` })).toBeInTheDocument();
+    }
+
+    await userEvent.keyboard("?");
+    expect(screen.queryByRole("dialog", { name: "Pulse keyboard shortcuts" })).not.toBeInTheDocument();
+    expect(document.activeElement).toBe(card);
+
+    await userEvent.click(screen.getByRole("button", { name: "Keyboard shortcuts" }));
+    expect(screen.getByRole("dialog", { name: "Pulse keyboard shortcuts" })).toBeInTheDocument();
+    await userEvent.keyboard("{Escape}");
+    expect(screen.queryByRole("dialog", { name: "Pulse keyboard shortcuts" })).not.toBeInTheDocument();
+  });
+
+  it("never fires shortcuts while typing in inputs, during IME composition, or on other tabs", async () => {
+    api.getPulse.mockResolvedValue({ ...PAGE, feed: [post({ save: true })] });
+    api.getFeedPrompt.mockResolvedValue({ text: "", isDefault: false, note: "" });
+    render(
+      <div>
+        <input aria-label="Search field" />
+        <div contentEditable suppressContentEditableWarning aria-label="Editable box" />
+        <Pulse onRun={() => {}} />
+      </div>,
+    );
+
+    const card = await screen.findByRole("listitem", { name: TITLE });
+
+    // Typing inside <input> or contenteditable must not trigger shortcuts.
+    const input = screen.getByLabelText("Search field");
+    input.focus();
+    fireEvent.keyDown(input, { key: "j" });
+    fireEvent.keyDown(input, { key: "l" });
+    fireEvent.keyDown(input, { key: "s" });
+    fireEvent.keyDown(input, { key: "?" });
+    expect(card).not.toHaveAttribute("data-selected");
+    expect(api.pulseAct).not.toHaveBeenCalled();
+    expect(screen.queryByRole("dialog", { name: "Pulse keyboard shortcuts" })).not.toBeInTheDocument();
+
+    const editable = screen.getByLabelText("Editable box");
+    editable.focus();
+    fireEvent.keyDown(editable, { key: "j" });
+    fireEvent.keyDown(editable, { key: "?" });
+    expect(card).not.toHaveAttribute("data-selected");
+    expect(screen.queryByRole("dialog", { name: "Pulse keyboard shortcuts" })).not.toBeInTheDocument();
+
+    // IME composition (isComposing or keyCode 229) must not trigger shortcuts.
+    (document.activeElement as HTMLElement | null)?.blur?.();
+    fireEvent.keyDown(window, { key: "j", isComposing: true });
+    fireEvent.keyDown(window, { key: "?", isComposing: true });
+    fireEvent.keyDown(window, { key: "j", keyCode: 229 });
+    expect(card).not.toHaveAttribute("data-selected");
+    expect(screen.queryByRole("dialog", { name: "Pulse keyboard shortcuts" })).not.toBeInTheDocument();
+
+    // Modified keys must not trigger single-key shortcuts.
+    fireEvent.keyDown(window, { key: "l", ctrlKey: true });
+    fireEvent.keyDown(window, { key: "s", metaKey: true });
+    expect(api.pulseAct).not.toHaveBeenCalled();
+
+    // Typing inside Edit feed instructions textarea must not trigger shortcuts.
+    await userEvent.click(screen.getByRole("button", { name: "Edit feed instructions" }));
+    const prompt = await screen.findByLabelText("What should your feed cover?");
+    prompt.focus();
+    fireEvent.keyDown(prompt, { key: "j" });
+    fireEvent.keyDown(prompt, { key: "?" });
+    expect(screen.queryByRole("dialog", { name: "Pulse keyboard shortcuts" })).not.toBeInTheDocument();
+    await userEvent.keyboard("{Escape}");
+
+    // Shortcuts must not fire on For You tab.
+    await userEvent.click(screen.getByRole("button", { name: "For You" }));
+    await userEvent.keyboard("j?");
+    expect(screen.queryByRole("dialog", { name: "Pulse keyboard shortcuts" })).not.toBeInTheDocument();
   });
 });
