@@ -331,12 +331,12 @@ export function Meetings() {
   }
 
   async function allowJoin(e: MouseEvent, on: boolean) {
-    if (!pointer(e) || busy) return;
+    if ((on && !pointer(e)) || busy) return;
     await run(() => meetingsAct({ kind: "setJoin", on }, searched), on ? "Join allowed." : "Join revoked.");
   }
 
   async function allowRecord(e: MouseEvent, on: boolean) {
-    if (!pointer(e) || busy) return;
+    if ((on && !pointer(e)) || busy) return;
     if (!on) clearAutosaveTimer();
     await run(
       () => meetingsAct({ kind: "setRecord", on }, searched),
