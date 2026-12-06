@@ -246,7 +246,12 @@ export function Code({
   const { onKeyDown: onSideTabsKeyDown } = useRovingTabs({
     onMove: (index) => {
       const next = CODE_SIDE_TABS[index];
-      if (next) selectSideTab(next.id);
+      if (next) {
+        selectSideTab(next.id);
+        tabRef.current
+          ?.querySelector(`#code-side-tab-${next.id}`)
+          ?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+      }
     },
   });
 
@@ -957,7 +962,7 @@ function CodeWorkspace({
         <StatusLine note={note} />
         {!builtins && note && (
           <div className="card-buttons">
-            <button type="button" onClick={() => void load()} disabled={busy}>
+            <button type="button" className="cta" onClick={() => void load()} disabled={busy}>
               {busy ? "Retrying…" : "Try again"}
             </button>
           </div>
@@ -1017,7 +1022,7 @@ function CodeWorkspace({
             {busy ? "Refreshing…" : "Refresh"}
           </button>
           {repo?.isRepo && repo.files.length > 0 && (
-            <button type="button" disabled={agentBusy} onClick={onReview}>
+            <button type="button" className="quiet" disabled={agentBusy} onClick={onReview}>
               Ask the agent to review
             </button>
           )}
@@ -1026,7 +1031,7 @@ function CodeWorkspace({
       <StatusLine note={note} />
       {repo === null && note && (
         <div className="card-buttons">
-          <button type="button" onClick={() => void load()} disabled={busy}>
+          <button type="button" className="cta" onClick={() => void load()} disabled={busy}>
             {busy ? "Retrying…" : "Try again"}
           </button>
         </div>

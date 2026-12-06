@@ -517,6 +517,34 @@ describe("CodeProjects", () => {
     expect(screen.getByText(ARCHIVED_EMPTY)).toBeInTheDocument();
     expect(screen.queryByText("Chat c")).not.toBeInTheDocument();
   });
+
+  it("elevates Open folder as the single primary action in empty state and New session when open", async () => {
+    api.codeProjects.mockResolvedValueOnce({ bound: "", projects: [] });
+    const first = show();
+    expect(await screen.findByText(PROJECTS_EMPTY)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Open folder…" })).toHaveClass("cta");
+    expect(screen.getByRole("button", { name: LINK_REPO })).toHaveClass("quiet");
+    expect(screen.getByRole("button", { name: "New project" })).toHaveClass("quiet");
+    expect(document.querySelectorAll(".code-projects .cta")).toHaveLength(1);
+
+    api.codeProjects.mockResolvedValueOnce(onHarbor());
+    const second = render(<CodeProjects {...first} refresh={1} />);
+    expect(await within(second.container).findByRole("button", { name: "New session" })).toHaveClass("cta");
+    expect(within(second.container).getByRole("button", { name: "Switch project" })).toHaveClass("quiet");
+    expect(second.container.querySelectorAll(".code-projects .cta")).toHaveLength(1);
+  });
+
+  it("toggles Working branch behind Set branch… and saves the branch override", async () => {
+    api.codeProjectSetBranch.mockResolvedValue(onHarbor());
+    show();
+    await screen.findByText("Harbor");
+    expect(screen.queryByLabelText("Working branch")).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Set branch…" }));
+    const input = screen.getByLabelText("Working branch");
+    await userEvent.type(input, "release");
+    await userEvent.click(screen.getByRole("button", { name: "Set branch" }));
+    expect(api.codeProjectSetBranch).toHaveBeenCalledWith("p1", "release");
+  });
 });
 
 describe("helpers", () => {
