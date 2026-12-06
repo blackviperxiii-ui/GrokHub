@@ -4317,6 +4317,18 @@ button.danger:not(:disabled)::before {
   gap: 8px;
 }
 
+.learned-details > summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.learned-details-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+}
+
 /* A muted topic reads as set aside without fading its text below contrast. */
 .card.muted {
   border-style: dashed;
