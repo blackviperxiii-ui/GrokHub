@@ -159,4 +159,24 @@ describe("CloseDirtyPrompt", () => {
     expect(discard).not.toHaveBeenCalled();
     await waitFor(() => expect(win.close).toHaveBeenCalledTimes(1));
   });
+
+  it("only saves currently dirty sources when another registered source is clean", async () => {
+    const memSave = vi.fn(async () => {
+      setDirtySource("memory", null);
+    });
+    const memDiscard = vi.fn();
+    setDirtySource("memory", "SOUL.md", { save: memSave, discard: memDiscard });
+    render(<CloseDirtyPrompt />);
+    await waitFor(() => expect(closeHandler).not.toBeNull());
+    await act(async () => {
+      await closeHandler?.({ preventDefault: vi.fn() });
+    });
+    expect(screen.getByRole("alertdialog", { name: EDITOR_CLOSE_ASK })).toHaveTextContent(
+      "SOUL.md has edits that aren't saved.",
+    );
+    await userEvent.click(screen.getByRole("button", { name: EDITOR_CLOSE_SAVE }));
+    await waitFor(() => expect(memSave).toHaveBeenCalledTimes(1));
+    expect(save).not.toHaveBeenCalled();
+    await waitFor(() => expect(win.close).toHaveBeenCalledTimes(1));
+  });
 });
