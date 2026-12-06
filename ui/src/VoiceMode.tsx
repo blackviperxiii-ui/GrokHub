@@ -50,7 +50,6 @@ export function voiceStep(state: VoiceState, event: VoiceEvent): VoiceState {
 
 /** 100 ms at 16 kHz: what the page sends at a time. */
 export const BLOCK = WAV_RATE / 10;
-export const QUIET_NOTE = "Still listening.";
 export const PAUSED_NOTE = "Voice mode paused after a quiet minute.";
 
 /** Float samples as 16-bit little-endian PCM. */
@@ -124,6 +123,9 @@ export class VoiceSession {
   private warned = false;
   /** The mic's rate to 16 kHz, carried from block to block. */
   private down: Downsampler | null = null;
+  /** Bumped on every start/stop so stale async callbacks never fire into a stopped or newer session. */
+  private generation = 0;
+  private starting = false;
 
   private deps: VoiceDeps;
 
@@ -194,46 +196,78 @@ export class VoiceSession {
     }
   }
 
-  private watchLibrary() {
+  private failStop(gen: number, err: unknown) {
+    if (gen !== this.generation || this.state === "off") return;
+    const message = err instanceof Error ? err.message : String(err);
+    void this.stop(message);
+  }
+
+  private watchLibrary(gen: number) {
     if (typeof api.onModelLibraryEvent !== "function") return;
     this.libraryDropped = false;
     void api
-      .onModelLibraryEvent((status) => this.handleLibraryStatus(status))
+      .onModelLibraryEvent((status) => {
+        if (gen !== this.generation) return;
+        this.handleLibraryStatus(status);
+      })
       .then((unlisten) => {
-        if (this.libraryDropped || this.state === "off") unlisten();
+        if (this.libraryDropped || gen !== this.generation || this.state === "off") unlisten();
         else this.unlistenLibrary = unlisten;
       })
       .catch(() => {});
   }
 
   async start() {
-    if (this.state !== "off") return;
+    if (this.state !== "off" || this.starting) return;
+    this.starting = true;
+    const gen = ++this.generation;
     this.noVoice = false;
     this.warned = false;
+    this.finished = false;
+    this.spoke = false;
     this.activeVoiceDownloads.clear();
     this.reportedLibraryErrors.clear();
     this.lastLibraryMessage = null;
     if (live && live !== this) await live.stop();
+    if (gen !== this.generation) {
+      this.starting = false;
+      return;
+    }
     live = this;
     this.line("");
     const asked = this.chat;
-    await api.voiceLiveStart(asked);
-    this.go("start");
-    // Another chat opened while it started: the backend still has the first.
-    if (this.chat !== asked) void api.voiceLiveChat(this.chat).catch(() => {});
-    this.watchLibrary();
     try {
-      this.closeMic = await this.deps.openMic((s, rate) => this.take(s, rate));
+      await api.voiceLiveStart(asked);
+      if (gen !== this.generation) {
+        await api.voiceLiveStop().catch(() => {});
+        this.starting = false;
+        return;
+      }
+      this.go("start");
+      // Another chat opened while it started: the backend still has the first.
+      if (this.chat !== asked) void api.voiceLiveChat(this.chat).catch(() => {});
+      this.watchLibrary(gen);
+      const closer = await this.deps.openMic((s, rate) => this.take(s, rate));
+      if (gen !== this.generation || this.state === "off") {
+        closer();
+        await api.voiceLiveStop().catch(() => {});
+        this.starting = false;
+        return;
+      }
+      this.closeMic = closer;
+      this.starting = false;
     } catch (err) {
+      this.starting = false;
       await this.stop();
       throw err;
     }
-    if (this.state === "off") this.closeMic?.();
   }
 
   async stop(note?: string) {
     if (live === this) live = null;
-    const wasOn = this.state !== "off";
+    const wasActive = this.state !== "off" || this.starting;
+    this.generation += 1;
+    this.starting = false;
     this.libraryDropped = true;
     this.unlistenLibrary?.();
     this.unlistenLibrary = null;
@@ -241,21 +275,29 @@ export class VoiceSession {
     this.reportedLibraryErrors.clear();
     this.lastLibraryMessage = null;
     this.go("stop");
-    this.closeMic?.();
+    const closer = this.closeMic;
     this.closeMic = null;
+    closer?.();
     this.hushPlayback();
     this.talking = false;
     this.pending = new Float32Array(0);
     this.down = null;
+    this.finished = false;
+    this.spoke = false;
+    this.noVoice = false;
+    this.warned = false;
     this.caption("");
     this.line("");
     if (note) this.deps.onNote(note);
-    if (wasOn) await api.voiceLiveStop().catch(() => {});
+    if (wasActive) await api.voiceLiveStop().catch(() => {});
   }
 
   /** The one button: done talking, quiet the reply, or voice mode off. */
   async tap() {
-    if (this.state === "listening" && this.talking) return api.voiceLiveFinish().catch((e) => this.note(e));
+    if (this.state === "listening" && this.talking) {
+      const gen = this.generation;
+      return api.voiceLiveFinish().catch((e) => this.failStop(gen, e));
+    }
     if (this.state === "speaking") return this.barge();
     return this.stop();
   }
@@ -263,6 +305,7 @@ export class VoiceSession {
   /** Mic samples at `rate`, sent on in 100 ms blocks, one push at a time. */
   take(samples: Float32Array, rate: number) {
     if (this.state === "off") return;
+    const gen = this.generation;
     if (this.down?.fromRate !== rate) this.down = new Downsampler(rate);
     const down = this.down.push(samples);
     const all = new Float32Array(this.pending.length + down.length);
@@ -272,33 +315,33 @@ export class VoiceSession {
     for (; at + BLOCK <= all.length; at += BLOCK) {
       const block = toBase64(toPcm16(all.subarray(at, at + BLOCK)));
       this.pushes = this.pushes
-        .then(() => (this.state === "off" ? [] : api.voiceLivePush(block)))
-        .then((events) => this.heard(events))
-        .catch((e) => this.note(e));
+        .then(() => (gen !== this.generation || this.state === "off" ? [] : api.voiceLivePush(block)))
+        .then((events) => this.heard(events, gen))
+        .catch((e) => this.failStop(gen, e));
     }
     this.pending = all.slice(at);
   }
 
-  private async heard(events: LiveEvent[]) {
+  private async heard(events: LiveEvent[], gen: number) {
     for (const ev of events) {
-      if (this.state === "off") return;
+      if (gen !== this.generation || this.state === "off") return;
       switch (ev.kind) {
         case "started":
           this.talking = true;
-          if (this.state === "speaking") await this.barge();
+          if (this.state === "speaking") await this.barge(gen);
           break;
         case "turn":
           this.talking = false;
           this.caption("");
-          await this.hear();
+          await this.hear(gen);
           break;
         case "nothing":
           this.talking = false;
           this.caption("");
-          await api.voiceLiveListen(this.state === "speaking");
+          await api.voiceLiveListen(this.state === "speaking").catch((e) => this.failStop(gen, e));
           break;
         case "check_in":
-          this.deps.onNote(QUIET_NOTE);
+          // Quiet check-ins no longer render any banner; the button already shows the listening state.
           break;
         case "pause":
           await this.stop(PAUSED_NOTE);
@@ -307,23 +350,24 @@ export class VoiceSession {
           // One still on its way when a reply started belongs to the turn
           // that reply took over: it would come back, stale, on the next
           // listen.
-          if (this.state === "listening") this.caption(ev.text);
+          if (gen === this.generation && this.state === "listening") this.caption(ev.text);
           break;
       }
     }
   }
 
-  private async hear() {
+  private async hear(gen: number) {
+    if (gen !== this.generation) return;
     this.go("turn");
     const chat = this.chat;
-    const heard = await api.voiceLiveHear(chat).catch((e) => (this.note(e), null));
+    const heard = await api.voiceLiveHear(chat).catch((e) => (this.failStop(gen, e), null));
     const words = (heard?.words ?? "").trim();
-    if (this.state !== "thinking") return;
+    if (gen !== this.generation || this.state !== "thinking") return;
     // Each turn heard says which voice heard it: none for a plain cloud chat.
     if (words && chat === this.chat) this.line(heard?.line ?? "");
     if (!words) {
       this.go("empty");
-      await api.voiceLiveListen(false);
+      await api.voiceLiveListen(false).catch((e) => this.failStop(gen, e));
       return;
     }
     this.deps.send(words);
@@ -341,12 +385,19 @@ export class VoiceSession {
     this.deps.onLine?.(text);
   }
 
+  /** True once this generation is superseded or voice mode is off. */
+  private isStopped(gen: number): boolean {
+    return gen !== this.generation || this.state === "off";
+  }
+
   /** Stop speaking and listen for them. */
-  private async barge() {
+  private async barge(gen = this.generation) {
+    if (this.isStopped(gen)) return;
     this.hushPlayback();
     this.go("barge");
     await api.voiceReplyHush().catch(() => {});
-    await api.voiceLivePlaying(false).catch(() => {});
+    if (this.isStopped(gen)) return;
+    await api.voiceLivePlaying(false).catch((e) => this.failStop(gen, e));
   }
 
   private hushPlayback() {
@@ -359,38 +410,45 @@ export class VoiceSession {
    * its pieces are spoken with that chat's voice, even once another opens. */
   feed(delta: string, chat: string | null = this.chat) {
     if (this.state === "off") return;
+    const gen = this.generation;
     this.reply = this.reply
       // Off by now (voice mode moved to another chat): nothing reaches the
       // backend's next session.
-      .then(() => (this.state === "off" ? [] : api.voiceReplyFeed(delta)))
-      .then((pieces) => this.enqueue(pieces, chat))
-      .catch((e) => this.note(e));
+      .then(() => (gen !== this.generation || this.state === "off" ? [] : api.voiceReplyFeed(delta)))
+      .then((pieces) => {
+        if (gen !== this.generation || this.state === "off") return;
+        this.enqueue(pieces, chat, gen);
+      })
+      .catch((e) => this.failStop(gen, e));
   }
 
   /** The reply for `chat` is complete; `whole` is spoken if nothing streamed. */
   replyDone(whole: string, chat: string | null = this.chat) {
     if (this.state === "off") return;
+    const gen = this.generation;
     this.reply = this.reply
-      .then(() => (this.state === "off" ? [] : api.voiceReplyFinish(whole)))
+      .then(() => (gen !== this.generation || this.state === "off" ? [] : api.voiceReplyFinish(whole)))
       .then((pieces) => {
-        this.enqueue(pieces, chat);
+        if (gen !== this.generation || this.state === "off") return;
+        this.enqueue(pieces, chat, gen);
         this.finished = true;
-        return this.drained();
+        return this.drained(gen);
       })
-      .catch((e) => this.note(e));
+      .catch((e) => this.failStop(gen, e));
   }
 
-  private enqueue(pieces: string[], chat: string | null) {
-    if (this.noVoice || this.state === "off") return;
+  private enqueue(pieces: string[], chat: string | null, gen: number) {
+    if (this.noVoice || gen !== this.generation || this.state === "off") return;
     for (const piece of pieces) {
       this.queue.push(
         api.voiceSpeak(piece, chat).then(
           (spoken) => {
             // Each piece says which voice spoke it: none for a plain cloud chat.
-            if (this.state !== "off" && chat === this.chat) this.line(spoken.line ?? "");
+            if (gen === this.generation && this.state !== "off" && chat === this.chat) this.line(spoken.line ?? "");
             return spoken;
           },
           (e) => {
+            if (gen !== this.generation || this.state === "off") return null;
             if (!this.warned) this.note(e);
             this.warned = true;
             this.noVoice = true;
@@ -399,46 +457,46 @@ export class VoiceSession {
         ),
       );
     }
-    void this.pump();
+    void this.pump(gen);
   }
 
-  private async pump(): Promise<void> {
-    if (this.player || this.queue.length === 0) return;
+  private async pump(gen: number): Promise<void> {
+    if (this.isStopped(gen) || this.player || this.queue.length === 0) return;
     const next = this.queue.shift()!;
     const holder: Playing = { done: Promise.resolve(), stop: () => {} };
     this.player = holder;
     const spoken = await next;
-    if (this.player !== holder) return;
+    if (this.isStopped(gen) || this.player !== holder) return;
     if (spoken) {
       if (!this.spoke) {
         this.spoke = true;
         this.go("spoke");
         // Listen over the reply so they can talk over it.
-        await api.voiceLiveListen(true).catch((e) => this.note(e));
-        if (this.player !== holder) return;
+        await api.voiceLiveListen(true).catch((e) => this.failStop(gen, e));
+        if (this.isStopped(gen) || this.player !== holder) return;
       }
       const playing = this.deps.play(spoken, this.deps.talk);
       this.player = playing;
       await playing.done.catch(() => {});
-      if (this.player !== playing) return;
+      if (this.isStopped(gen) || this.player !== playing) return;
     }
     this.player = null;
-    if (this.queue.length) return this.pump();
-    return this.drained();
+    if (this.queue.length) return this.pump(gen);
+    return this.drained(gen);
   }
 
-  private async drained() {
-    if (!this.finished || this.player || this.queue.length) return;
+  private async drained(gen: number) {
+    if (gen !== this.generation || this.state === "off" || !this.finished || this.player || this.queue.length) return;
     this.finished = false;
     this.spoke = false;
     // The next reply tries its voice again (a failed piece may have been a blip).
     this.noVoice = false;
     if (this.state === "speaking") {
       this.go("done");
-      await api.voiceLivePlaying(false).catch(() => {});
+      await api.voiceLivePlaying(false).catch((e) => this.failStop(gen, e));
     } else if (this.state === "thinking") {
       this.go("done");
-      await api.voiceLiveListen(false).catch((e) => this.note(e));
+      await api.voiceLiveListen(false).catch((e) => this.failStop(gen, e));
     }
   }
 }
@@ -554,6 +612,30 @@ export function useVoiceMode() {
         onLine: setLine,
       }),
   );
+  useEffect(() => {
+    if (state === "off") return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !event.defaultPrevented) {
+        void session.stop();
+      }
+    };
+    const onVisibility = () => {
+      if (document.hidden) void session.stop();
+    };
+    const onWindowLeave = () => {
+      void session.stop();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("pagehide", onWindowLeave);
+    window.addEventListener("blur", onWindowLeave);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("pagehide", onWindowLeave);
+      window.removeEventListener("blur", onWindowLeave);
+    };
+  }, [session, state]);
   useEffect(
     () => () => {
       void session.stop();
@@ -605,21 +687,36 @@ export function VoiceButton({
   session: VoiceSession;
   disabled?: boolean;
 }) {
+  const [seenActive, setSeenActive] = useState(state !== "off");
+  if (state !== "off" && !seenActive) {
+    setSeenActive(true);
+  }
+  const announcement =
+    state === "listening"
+      ? "Listening"
+      : state === "off" && seenActive
+        ? "Voice mode off"
+        : "";
   const onClick = () => {
     if (state === "off") session.start().catch((e: unknown) => session.stop(e instanceof Error ? e.message : String(e)));
     else void session.tap();
   };
   return (
-    <button
-      type="button"
-      className={`voice-mode voice-${state}`}
-      aria-pressed={state !== "off"}
-      aria-label={HINT[state]}
-      title={HINT[state]}
-      disabled={disabled && state === "off"}
-      onClick={onClick}
-    >
-      {LABEL[state]}
-    </button>
+    <>
+      <button
+        type="button"
+        className={`voice-mode voice-${state}`}
+        aria-pressed={state !== "off"}
+        aria-label={HINT[state]}
+        title={HINT[state]}
+        disabled={disabled && state === "off"}
+        onClick={onClick}
+      >
+        {LABEL[state]}
+      </button>
+      <span className="sr-only" role="status" aria-live="polite">
+        {announcement}
+      </span>
+    </>
   );
 }

@@ -3070,6 +3070,10 @@ function ChatInner({
   });
   // Push to talk's line belongs to the chat it was heard for.
   useEffect(() => setMicLine(""), [conversationId]);
+  // Switching away from Chat tears down voice mode cleanly.
+  useEffect(() => {
+    if (!active && voice.state !== "off") void voiceSession.stop();
+  }, [active, voice.state, voiceSession]);
 
   /** A panel button sends its action as a turn, or steers it into a running
    * reply, so any step it leads to asks like any other. */
