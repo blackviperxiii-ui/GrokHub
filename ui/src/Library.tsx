@@ -344,6 +344,7 @@ export function friendlyOpenError(name: string, err: unknown): string {
 function MediaLightbox({
   name,
   label,
+  alt,
   video,
   load,
   onClose,
@@ -351,6 +352,7 @@ function MediaLightbox({
 }: {
   name: string;
   label: string;
+  alt?: string | null;
   video: boolean;
   load: () => Promise<string>;
   onClose: () => void;
@@ -373,7 +375,7 @@ function MediaLightbox({
       live = false;
     };
   }, [label]);
-  return <Lightbox src={src} name={name} video={video} onClose={onClose} />;
+  return <Lightbox src={src} name={name} alt={alt} video={video} onClose={onClose} />;
 }
 
 function OpenedCreation({
@@ -385,10 +387,12 @@ function OpenedCreation({
   onClose: () => void;
   onFail: (message: string) => void;
 }) {
+  const desc = tile.prompt || tile.title;
   return (
     <MediaLightbox
       name={tile.name}
       label={tile.title || tile.prompt || tile.name}
+      alt={desc}
       video={tile.video}
       load={() =>
         typeof imagineImage === "function"
@@ -615,6 +619,7 @@ function ArtifactsGallery({
           key={`${open.item.id}:${open.attempt}`}
           name={open.item.name}
           label={open.item.name}
+          alt={open.item.chatTitle ? `${open.item.name} from ${open.item.chatTitle}` : undefined}
           video={open.item.kind === "video"}
           load={() => {
             const loader = open.item.kind === "video" ? chatMedia : chatPicture;

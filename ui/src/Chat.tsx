@@ -994,7 +994,40 @@ export function makingLine(kind: ImagineKind, count: number): string {
 export const IMAGINE_PROMPT_HINT =
   "Type a prompt after /imagine to generate an image in chat (or /imagine-video for a short video).";
 
-const ToolCard = memo(function ToolCard({
+export const TOOL_DETAIL_CHAR_CAP = 320;
+export const TOOL_DETAIL_LINE_CAP = 8;
+
+/** Pretty-prints valid JSON objects or arrays; leaves other tool output unchanged. */
+export function formatToolDetail(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) return raw;
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (parsed !== null && typeof parsed === "object") {
+      return JSON.stringify(parsed, null, 2);
+    }
+  } catch {
+    // Non-JSON text stays verbatim.
+  }
+  return raw;
+}
+
+/** Clips formatted tool output to a compact preview with a flag for Show more. */
+export function previewToolDetail(formatted: string): { text: string; truncated: boolean } {
+  const lines = formatted.split("\n");
+  const overLines = lines.length > TOOL_DETAIL_LINE_CAP;
+  const overChars = formatted.length > TOOL_DETAIL_CHAR_CAP;
+  if (!overLines && !overChars) {
+    return { text: formatted, truncated: false };
+  }
+  let clipped = overLines ? lines.slice(0, TOOL_DETAIL_LINE_CAP).join("\n") : formatted;
+  if (clipped.length > TOOL_DETAIL_CHAR_CAP) {
+    clipped = clipped.slice(0, TOOL_DETAIL_CHAR_CAP);
+  }
+  return { text: `${clipped.trimEnd()}…`, truncated: true };
+}
+
+export const ToolCard = memo(function ToolCard({
   title,
   status,
   detail,
@@ -1016,6 +1049,7 @@ const ToolCard = memo(function ToolCard({
   const [saving, setSaving] = useState(false);
   const [saveErr, setSaveErr] = useState<string | null>(null);
   const [lightbox, setLightbox] = useState(false);
+  const [detailExpanded, setDetailExpanded] = useState(false);
   useEffect(() => {
     if (!mediaPath) return;
     let live = true;
@@ -1033,6 +1067,10 @@ const ToolCard = memo(function ToolCard({
   }, [mediaPath, isVideo]);
   const url = shown && shown.path === mediaPath ? shown.url : null;
   const fileName = mediaPath?.split(/[/\\]/).pop() || (isVideo ? "video.mp4" : "image.png");
+  const lightboxDescription =
+    detail && !detail.startsWith("IMAGINE:") ? detail : `${title} picture (${fileName})`;
+  const formattedDetail = detail ? formatToolDetail(detail) : "";
+  const detailView = formattedDetail ? previewToolDetail(formattedDetail) : null;
   async function saveToLibrary() {
     if (!mediaPath || saving || saved || typeof saveChatMediaToLibrary !== "function") return;
     setSaving(true);
@@ -1077,9 +1115,29 @@ const ToolCard = memo(function ToolCard({
         </div>
       )}
       {lightbox && url && (
-        <Lightbox src={url} name={fileName} video={isVideo} onClose={() => setLightbox(false)} />
+        <Lightbox
+          src={url}
+          name={fileName}
+          alt={lightboxDescription}
+          video={isVideo}
+          onClose={() => setLightbox(false)}
+        />
       )}
-      {detail && <pre className="card-detail">{detail}</pre>}
+      {detailView && (
+        <>
+          <pre className="card-detail">{detailExpanded ? formattedDetail : detailView.text}</pre>
+          {detailView.truncated && (
+            <button
+              type="button"
+              className="quiet"
+              aria-expanded={detailExpanded}
+              onClick={() => setDetailExpanded((v) => !v)}
+            >
+              {detailExpanded ? "Show less" : "Show more"}
+            </button>
+          )}
+        </>
+      )}
     </div>
   );
 });
@@ -1115,7 +1173,15 @@ function ChatMediaTile({ tile }: { tile: ImagineTile }) {
         </button>
         <span className="card-status">Saved to Library</span>
       </div>
-      {open && <Lightbox src={src} name={tile.name} video={tile.video} onClose={() => setOpen(false)} />}
+      {open && (
+        <Lightbox
+          src={src}
+          name={tile.name}
+          alt={label}
+          video={tile.video}
+          onClose={() => setOpen(false)}
+        />
+      )}
     </div>
   );
 }

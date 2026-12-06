@@ -197,6 +197,7 @@ import {
   CHAT_EMPTY,
   EARLIER_STEP,
   EVENTS_LOST,
+  formatToolDetail,
   HALTED_LINE,
   NO_PLAN,
   isScratchChat,
@@ -205,6 +206,9 @@ import {
   newConversationId,
   OPEN_BUSY,
   PLAN_NEXT,
+  previewToolDetail,
+  TOOL_DETAIL_CHAR_CAP,
+  ToolCard,
   type Item,
 } from "./Chat";
 import { ASK_TRACKED } from "./Goals";
@@ -3798,5 +3802,46 @@ describe("Chat activity density", () => {
     expect(await screen.findByText("Undone. Nothing was sent.")).toBeVisible();
     emit(id, { kind: "done", stop: "end_turn" });
     finish();
+  });
+
+  it("truncates long tool output with Show more and pretty-prints JSON in preview and expanded views", async () => {
+    const longBody = `${"x".repeat(TOOL_DETAIL_CHAR_CAP + 40)}TAIL_MARKER_END`;
+    const { unmount } = render(
+      <ToolCard title="read_file" status="completed" detail={longBody} />,
+    );
+    const pre1 = document.querySelector(".card-detail") as HTMLElement;
+    expect(pre1.textContent).not.toContain("TAIL_MARKER_END");
+    expect(pre1.textContent?.endsWith("…")).toBe(true);
+    const showMore1 = screen.getByRole("button", { name: "Show more" });
+    expect(showMore1).toHaveAttribute("aria-expanded", "false");
+    await userEvent.click(showMore1);
+    expect(pre1.textContent).toBe(longBody);
+    expect(screen.getByRole("button", { name: "Show less" })).toHaveAttribute("aria-expanded", "true");
+    unmount();
+
+    const minifiedJson = JSON.stringify({
+      alpha: 1,
+      beta: "two",
+      gamma: true,
+      delta: [10, 20],
+      epsilon: "five",
+      zeta: "six",
+      eta: "seven",
+      theta: "eight",
+      iota: "nine",
+      kappa: "ten",
+    });
+    const prettyJson = formatToolDetail(minifiedJson);
+    expect(prettyJson).toContain('\n  "alpha": 1,');
+    expect(previewToolDetail(prettyJson).truncated).toBe(true);
+
+    render(<ToolCard title="fetch_json" status="completed" detail={minifiedJson} />);
+    const pre2 = document.querySelector(".card-detail") as HTMLElement;
+    // Preview is pretty-printed (indented keys and newlines), not minified.
+    expect(pre2.textContent).toContain('\n  "alpha": 1,');
+    expect(pre2.textContent).not.toContain('"kappa"');
+    await userEvent.click(screen.getByRole("button", { name: "Show more" }));
+    expect(pre2.textContent).toBe(prettyJson);
+    expect(pre2.textContent).toContain('\n  "kappa": "ten"');
   });
 });

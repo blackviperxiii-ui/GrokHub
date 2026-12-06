@@ -1,0 +1,1 @@
+- Lightbox: add zero-dependency zoom, pointer pan, keyboard controls, Reduce motion transition guard, and descriptive alt text; cap long tool output with Show more and pretty-printed JSON.
