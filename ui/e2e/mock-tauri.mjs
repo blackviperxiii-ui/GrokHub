@@ -799,9 +799,14 @@ export function initScript(theme = "ops-dark") {
         case "interest_act":
           return fix.interests;
         case "get_plugins":
+          return fix.plugins;
         case "plugin_act":
         case "install_plugin":
-          return fix.plugins;
+          return {
+            ...fix.plugins,
+            note: "Done.",
+            result: { ok: true, note: "Done." },
+          };
         case "fetch_plugin_market": {
           const url =
             "https://raw.githubusercontent.com/xai-org/plugin-marketplace/main/.grok-plugin/marketplace.json";
@@ -830,7 +835,12 @@ export function initScript(theme = "ops-dark") {
                 domains: ["sentry.io"],
               },
             ],
-            page: { ...fix.plugins, marketUrl: url, note: "2 entries. Nothing was installed." },
+            page: {
+              ...fix.plugins,
+              marketUrl: url,
+              note: "2 plugins listed. Nothing was installed.",
+              result: { ok: true, note: "2 plugins listed. Nothing was installed." },
+            },
             read: true,
           };
         }

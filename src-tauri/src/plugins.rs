@@ -42,11 +42,21 @@ pub struct Part {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ActionResult {
+    pub ok: bool,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Page {
     pub rows: Vec<Row>,
     pub market_url: String,
     /// What the last action did, or why it failed.
     pub note: String,
+    /// Typed outcome from plugin actions; `None` on initial load.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<ActionResult>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -190,7 +200,8 @@ fn entry(e: MarketEntry) -> Entry {
     }
 }
 
-fn page(workspace: &Path, note: String) -> Page {
+fn page(workspace: &Path, result: Option<ActionResult>) -> Page {
+    let note = result.as_ref().map(|r| r.note.clone()).unwrap_or_default();
     Page {
         rows: plugins::list_plugins(workspace)
             .into_iter()
@@ -198,48 +209,58 @@ fn page(workspace: &Path, note: String) -> Page {
             .collect(),
         market_url: plugins::marketplace_url(),
         note,
+        result,
     }
 }
 
 pub fn load(config_dir: &Path, workspace: &Path) -> Page {
     let _config = ConfigGuard::set(config_dir);
-    page(workspace, String::new())
+    page(workspace, None)
 }
 
 pub fn act(config_dir: &Path, workspace: &Path, name: &str, act: Act) -> Page {
     let _config = ConfigGuard::set(config_dir);
     let done = match act {
         Act::Trust => plugins::trust_plugin(workspace, name)
-            .map(|()| format!("Trusted {name}. It stays off until you enable it.")),
-        Act::Enable => plugins::enable_plugin(workspace, name).map(|()| format!("Enabled {name}.")),
-        Act::Disable => plugins::disable_plugin(name).map(|()| format!("Disabled {name}.")),
+            .map(|()| format!("Trusted {name}. It stays off until you turn it on.")),
+        Act::Enable => {
+            plugins::enable_plugin(workspace, name).map(|()| format!("Turned on {name}."))
+        }
+        Act::Disable => plugins::disable_plugin(name).map(|()| format!("Turned off {name}.")),
         Act::Remove => plugins::remove_plugin(workspace, name).map(|()| format!("Removed {name}.")),
     };
-    page(workspace, done.unwrap_or_else(|err| err))
+    let result = match done {
+        Ok(note) => ActionResult { ok: true, note },
+        Err(note) => ActionResult { ok: false, note },
+    };
+    page(workspace, Some(result))
 }
 
 /// An https, ssh or file URL, or an absolute folder. Nothing from it runs.
 pub fn install(config_dir: &Path, workspace: &Path, source: &str, sha: Option<&str>) -> Page {
     let _config = ConfigGuard::set(config_dir);
-    let note = match plugins::install_source_at(source.trim(), sha) {
-        Ok(info) => format!("Installed {}. It stays off until you trust it.", info.name),
-        Err(err) => err,
+    let result = match plugins::install_source_at(source.trim(), sha) {
+        Ok(info) => ActionResult {
+            ok: true,
+            note: format!("Installed {}. It stays off until you trust it.", info.name),
+        },
+        Err(note) => ActionResult { ok: false, note },
     };
-    page(workspace, note)
+    page(workspace, Some(result))
 }
 
 /// Saves the index URL and lists its entries. An empty URL clears it.
 pub fn fetch_market(config_dir: &Path, workspace: &Path, url: &str) -> Market {
     let _config = ConfigGuard::set(config_dir);
     let url = url.trim();
-    let (entries, note, read) = market_outcome(
+    let (entries, result, read) = market_outcome(
         plugins::set_marketplace_url(url),
         url,
         plugins::fetch_marketplace,
     );
     Market {
         entries,
-        page: page(workspace, note),
+        page: page(workspace, Some(result)),
         read,
     }
 }
@@ -250,16 +271,32 @@ fn market_outcome(
     saved: Result<(), String>,
     url: &str,
     fetch: impl FnOnce(&str) -> Result<Vec<MarketEntry>, String>,
-) -> (Vec<Entry>, String, bool) {
+) -> (Vec<Entry>, ActionResult, bool) {
     match saved {
-        Err(err) => (Vec::new(), err, false),
-        Ok(()) if url.is_empty() => (Vec::new(), "Marketplace URL cleared.".to_string(), false),
+        Err(note) => (Vec::new(), ActionResult { ok: false, note }, false),
+        Ok(()) if url.is_empty() => (
+            Vec::new(),
+            ActionResult {
+                ok: true,
+                note: "Catalog address cleared.".to_string(),
+            },
+            false,
+        ),
         Ok(()) => match fetch(url) {
             Ok(list) => {
-                let note = format!("{} entries. Nothing was installed.", list.len());
-                (list.into_iter().map(entry).collect(), note, true)
+                let n = list.len();
+                let note = if n == 1 {
+                    "1 plugin listed. Nothing was installed.".to_string()
+                } else {
+                    format!("{n} plugins listed. Nothing was installed.")
+                };
+                (
+                    list.into_iter().map(entry).collect(),
+                    ActionResult { ok: true, note },
+                    true,
+                )
             }
-            Err(err) => (Vec::new(), err, false),
+            Err(note) => (Vec::new(), ActionResult { ok: false, note }, false),
         },
     }
 }
@@ -436,7 +473,10 @@ mod tests {
             market_outcome(Ok(()), "https://h/i.json", |_| Ok(Vec::new())),
             (
                 Vec::new(),
-                "0 entries. Nothing was installed.".to_string(),
+                ActionResult {
+                    ok: true,
+                    note: "0 plugins listed. Nothing was installed.".to_string(),
+                },
                 true
             )
         );
@@ -447,7 +487,7 @@ mod tests {
             source: "https://h/kit.zip".into(),
             ..MarketEntry::default()
         };
-        let (entries, note, read) = market_outcome(Ok(()), "https://h/i.json", move |url| {
+        let (entries, result, read) = market_outcome(Ok(()), "https://h/i.json", move |url| {
             assert_eq!(url, "https://h/i.json");
             Ok(vec![one])
         });
@@ -456,22 +496,49 @@ mod tests {
             ["kit"]
         );
         assert_eq!(
-            (note.as_str(), read),
-            ("1 entries. Nothing was installed.", true)
+            (&result, read),
+            (
+                &ActionResult {
+                    ok: true,
+                    note: "1 plugin listed. Nothing was installed.".to_string(),
+                },
+                true
+            )
         );
         assert_eq!(
             market_outcome(Ok(()), "https://h/i.json", |_| Err(
                 "index not reachable".into()
             )),
-            (Vec::new(), "index not reachable".to_string(), false)
+            (
+                Vec::new(),
+                ActionResult {
+                    ok: false,
+                    note: "index not reachable".to_string(),
+                },
+                false
+            )
         );
         assert_eq!(
             market_outcome(Err("refused".into()), "http://h", unused),
-            (Vec::new(), "refused".to_string(), false)
+            (
+                Vec::new(),
+                ActionResult {
+                    ok: false,
+                    note: "refused".to_string(),
+                },
+                false
+            )
         );
         assert_eq!(
             market_outcome(Ok(()), "", unused),
-            (Vec::new(), "Marketplace URL cleared.".to_string(), false)
+            (
+                Vec::new(),
+                ActionResult {
+                    ok: true,
+                    note: "Catalog address cleared.".to_string(),
+                },
+                false
+            )
         );
     }
 
@@ -533,6 +600,13 @@ mod tests {
 
         let page = install(&cfg, &ws, src.to_str().unwrap(), None);
         assert_eq!(
+            page.result,
+            Some(ActionResult {
+                ok: true,
+                note: "Installed shell-demo. It stays off until you trust it.".to_string(),
+            })
+        );
+        assert_eq!(
             page.note,
             "Installed shell-demo. It stays off until you trust it."
         );
@@ -546,22 +620,43 @@ mod tests {
 
         let page = act(&cfg, &ws, "shell-demo", Act::Trust);
         assert_eq!(
-            page.note,
-            "Trusted shell-demo. It stays off until you enable it."
+            page.result,
+            Some(ActionResult {
+                ok: true,
+                note: "Trusted shell-demo. It stays off until you turn it on.".to_string(),
+            })
         );
         let r = find(&page, "shell-demo");
         assert_eq!((r.trusted, r.enabled), (true, false));
 
         let page = act(&cfg, &ws, "shell-demo", Act::Enable);
-        assert_eq!(page.note, "Enabled shell-demo.");
+        assert_eq!(
+            page.result,
+            Some(ActionResult {
+                ok: true,
+                note: "Turned on shell-demo.".to_string(),
+            })
+        );
         assert!(find(&page, "shell-demo").enabled);
 
         let page = act(&cfg, &ws, "shell-demo", Act::Disable);
-        assert_eq!(page.note, "Disabled shell-demo.");
+        assert_eq!(
+            page.result,
+            Some(ActionResult {
+                ok: true,
+                note: "Turned off shell-demo.".to_string(),
+            })
+        );
         assert!(!find(&page, "shell-demo").enabled);
 
         let page = act(&cfg, &ws, "shell-demo", Act::Remove);
-        assert_eq!(page.note, "Removed shell-demo.");
+        assert_eq!(
+            page.result,
+            Some(ActionResult {
+                ok: true,
+                note: "Removed shell-demo.".to_string(),
+            })
+        );
         assert!(page.rows.iter().all(|r| r.name != "shell-demo"));
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -574,6 +669,13 @@ mod tests {
         install(&cfg, &ws, src.to_str().unwrap(), None);
 
         let page = act(&cfg, &ws, "shell-raw", Act::Enable);
+        assert_eq!(
+            page.result,
+            Some(ActionResult {
+                ok: false,
+                note: "trust shell-raw 1.2.0 before enabling".to_string(),
+            })
+        );
         assert_eq!(page.note, "trust shell-raw 1.2.0 before enabling");
         assert!(!find(&page, "shell-raw").enabled);
         let _ = std::fs::remove_dir_all(&root);
@@ -585,19 +687,31 @@ mod tests {
         let (cfg, ws) = (root.join("cfg"), root.join("ws"));
         let page = install(&cfg, &ws, "  ", None);
         assert_eq!(
-            page.note,
-            "marketplace entry is not an https, ssh, or file URL, or an absolute path"
+            page.result,
+            Some(ActionResult {
+                ok: false,
+                note: "marketplace entry is not an https, ssh, or file URL, or an absolute path"
+                    .to_string(),
+            })
         );
         assert!(!cfg.join("plugins").exists());
 
         let market = fetch_market(&cfg, &ws, "");
-        assert_eq!(market.page.note, "Marketplace URL cleared.");
+        assert_eq!(
+            market.page.result,
+            Some(ActionResult {
+                ok: true,
+                note: "Catalog address cleared.".to_string(),
+            })
+        );
+        assert_eq!(market.page.note, "Catalog address cleared.");
         assert_eq!(market.entries, Vec::new());
         assert_eq!(market.page.market_url, "");
         assert!(!market.read);
         // A refused URL reads nothing.
         let refused = fetch_market(&cfg, &ws, "http://example.com/index.json");
         assert!(!refused.read);
+        assert_eq!(refused.page.result.as_ref().map(|r| r.ok), Some(false));
         assert_eq!(refused.entries, Vec::new());
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -622,6 +736,7 @@ mod tests {
             }],
             market_url: "https://example.com/index.json".into(),
             note: String::new(),
+            result: None,
         };
         assert_eq!(
             serde_json::to_value(&page).unwrap(),
