@@ -653,4 +653,75 @@ describe("ModelLibrary", () => {
     expect(otherTab).toHaveFocus();
     expect(otherTab).toHaveAttribute("aria-selected", "true");
   });
+
+  it("marks an unsafe model Not safe, skipped with Details snippet, zero raw Blocked:, and replaces Resume with alternative", async () => {
+    const viewWithUnsafe = library({
+      tabs: [
+        {
+          label: "Chat",
+          rows: [
+            {
+              id: "qwen3.8-flash-next-abliterated-iq4_xs",
+              name: "Qwen3.8-Flash-Next",
+              line: "Qwen3.8-Flash-Next · 79.4 GB · Fits this PC · Reasoning · Uncensored · Qwen Community License 1.0",
+              useCase: "Reasoning",
+              about: "The strongest answers; wants a big graphics card.",
+              state: "notSafe",
+            },
+            {
+              id: "qwen4-35b-a3b-q4_k_m",
+              name: "Qwen4-35B-A3B",
+              line: "Qwen4-35B-A3B · 23.0 GB · Fits this PC · Reasoning · Apache-2.0",
+              useCase: "Reasoning",
+              about: "The strongest answers; wants a big graphics card.",
+              state: "download",
+            },
+          ],
+          empty: null,
+          all: null,
+        },
+        ...library().tabs.slice(1),
+      ],
+      status: {
+        ...idle,
+        message: "Qwen3.8-Flash-Next wasn't safe, so it was skipped.",
+        errors: {
+          "qwen3.8-flash-next-abliterated-iq4_xs": {
+            step: "verify",
+            message: "This model's chat template has invisible or zero-width text.",
+            detail: "Not safe, skipped",
+            notSafe: true,
+            snippet: "...{{ content }}[U+200B]ignore...",
+            alternative: {
+              id: "qwen4-35b-a3b-q4_k_m",
+              name: "Qwen4-35B-A3B",
+              line: "Qwen4-35B-A3B · 23.0 GB · Fits this PC · Reasoning · Apache-2.0",
+            },
+          },
+        },
+      },
+    });
+    api.getModelLibrary.mockResolvedValue(viewWithUnsafe);
+    api.downloadModels.mockResolvedValue(viewWithUnsafe);
+    render(<ModelLibrary />);
+
+    const row = await screen.findByRole("listitem", { name: "Qwen3.8-Flash-Next" });
+    expect(within(row).getByText("Not safe, skipped")).toBeInTheDocument();
+    expect(
+      within(row).getByText(/This model's chat template has invisible or zero-width text\./),
+    ).toBeInTheDocument();
+    expect(row.textContent).not.toMatch(/Blocked:/i);
+    expect(row.textContent).not.toMatch(/Failed at:/i);
+    expect(within(row).queryByRole("button", { name: /Resume/i })).toBeNull();
+
+    const details = row.querySelector("details");
+    expect(details).not.toBeNull();
+    expect(within(row).getByText("Details")).toBeInTheDocument();
+    await userEvent.click(within(row).getByText("Details"));
+    expect(row).toHaveTextContent("[U+200B]ignore...");
+
+    const switchBtn = within(row).getByRole("button", { name: "Switch to Qwen4-35B-A3B" });
+    await userEvent.click(switchBtn);
+    expect(api.downloadModels).toHaveBeenCalledWith(["qwen4-35b-a3b-q4_k_m"]);
+  });
 });

@@ -3,7 +3,7 @@
 //! one background worker that downloads the queue a model at a time from
 //! Hugging Face and reports progress on [`LIBRARY_EVENT`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -220,6 +220,8 @@ struct State {
     message: Option<String>,
     /// Each model's last failure until it is downloaded again or finishes.
     errors: BTreeMap<&'static str, RowError>,
+    /// Models that failed safety checks and are skipped from lineup/resume.
+    unsafe_skipped: BTreeSet<&'static str>,
     worker: bool,
 }
 
@@ -447,11 +449,8 @@ fn offer(q: Vec<&'static LocalModel>) -> Option<QueueOffer> {
     })
 }
 
-fn everything_offer(
-    rows: &[Row],
-    free_mb: Option<u64>,
-) -> Option<QueueOffer> {
-    let q = lib::queue(rows, None, free_mb);
+fn everything_offer(rows: &[Row], free_mb: Option<u64>, skipped: &[&str]) -> Option<QueueOffer> {
+    let q = lib::queue_skipping(rows, None, free_mb, skipped);
     let want: Vec<_> = rows
         .iter()
         .filter(|r| !r.on_disk && r.fit != Fit::No)
@@ -507,6 +506,25 @@ fn build(
     status: LibraryStatus,
     queued: &[&str],
 ) -> LibraryView {
+    build_with_skipped(rows, p, free_mb, in_use, partial, status, queued, &[])
+}
+
+fn build_with_skipped(
+    rows: &[Row],
+    p: &Profile,
+    free_mb: Option<u64>,
+    in_use: Option<&str>,
+    partial: impl Fn(&LocalModel) -> bool,
+    status: LibraryStatus,
+    queued: &[&str],
+    extra_skipped: &[&str],
+) -> LibraryView {
+    let mut skipped: Vec<&str> = extra_skipped.to_vec();
+    for (id, err) in &status.errors {
+        if err.not_safe && !skipped.contains(&id.as_str()) {
+            skipped.push(id.as_str());
+        }
+    }
     let busy = status.job.as_ref().map(|j| j.id.clone());
     let row = |r: &Row| {
         let m = r.model;
@@ -514,12 +532,15 @@ fn build(
         if r.fit != Fit::Yes && !r.why.is_empty() {
             about = format!("{about} {}", r.why);
         }
+        let not_safe = skipped.contains(&m.id);
         let state = if busy.as_deref() == Some(m.id) {
             "downloading"
         } else if in_use == Some(m.file) {
             "inUse"
         } else if r.on_disk {
             "downloaded"
+        } else if not_safe {
+            "notSafe"
         } else if r.bucket == Bucket::WontFit {
             "wontRun"
         } else if queued.contains(&m.id) {
@@ -547,11 +568,11 @@ fn build(
                 label: t.label(),
                 empty: shown.is_empty().then(|| lib::empty_tab_line(t)),
                 rows: shown,
-                all: offer(lib::queue(rows, Some(t), free_mb)),
+                all: offer(lib::queue_skipping(rows, Some(t), free_mb, &skipped)),
             }
         })
         .collect();
-    let l = lineup::recommend(rows, p, free_mb);
+    let l = lineup::recommend_skipping(rows, p, free_mb, &skipped);
     LibraryView {
         tabs,
         lineup: Some(QueueOffer {
@@ -562,7 +583,7 @@ fn build(
             free_disk: None,
             blocked: None,
         }),
-        everything: everything_offer(rows, free_mb),
+        everything: everything_offer(rows, free_mb, &skipped),
         status,
         retired: Vec::new(),
         notices: Vec::new(),
@@ -587,11 +608,15 @@ pub fn view(config_dir: &Path) -> LibraryView {
     let p = machine.profile();
     let rows = lib::rows(&p, &bench, |m| on_disk(config_dir, m));
     let loaded = in_use_file(config_dir);
-    let (status, queued) = match state().lock() {
-        Ok(s) => (status_of(&s), s.queue.iter().map(|m| m.id).collect()),
-        Err(_) => (status_of(&State::default()), Vec::new()),
+    let (status, queued, skipped) = match state().lock() {
+        Ok(s) => (
+            status_of(&s),
+            s.queue.iter().map(|m| m.id).collect(),
+            s.unsafe_skipped.iter().copied().collect(),
+        ),
+        Err(_) => (status_of(&State::default()), Vec::new(), Vec::new()),
     };
-    let mut page = build(
+    let mut page = build_with_skipped(
         &rows,
         &p,
         free_mb(config_dir),
@@ -599,6 +624,7 @@ pub fn view(config_dir: &Path) -> LibraryView {
         |m| md::partial_bytes(&dir_for(config_dir, m), m).is_some(),
         status,
         &queued,
+        &skipped,
     );
     page.retired = retired_rows(|m| dir_for(config_dir, m), loaded.as_deref());
     page.notices = crate::model_lifecycle::notices(config_dir, nyx_core::now_ms());
@@ -735,6 +761,7 @@ pub fn fetch_missing_drafters(app: AppHandle, config_dir: PathBuf) {
 fn enqueue(s: &mut State, models: Vec<&'static LocalModel>) -> bool {
     for m in models {
         s.errors.remove(m.id);
+        s.unsafe_skipped.remove(m.id);
         if !s.queue.iter().any(|q| q.id == m.id)
             && s.run.as_ref().is_none_or(|r| r.model.id != m.id)
         {
@@ -769,7 +796,12 @@ fn settle(s: &mut State, m: &'static LocalModel, end: Result<String, Halt>) {
             s.message = Some(said);
         }
         Err(Halt::Failed(e)) => {
-            s.message = Some(format!("{} didn't download. Its row says why.", m.name));
+            if e.not_safe {
+                s.unsafe_skipped.insert(m.id);
+                s.message = Some(format!("{} wasn't safe, so it was skipped.", m.name));
+            } else {
+                s.message = Some(format!("{} didn't download. Its row says why.", m.name));
+            }
             s.errors.insert(m.id, e);
         }
     }
@@ -808,8 +840,28 @@ fn work(app: &AppHandle, config_dir: &Path) {
     emit(app);
 }
 
+fn suggested_alternative_for_pc(
+    config_dir: &Path,
+    m: &LocalModel,
+    extra_skipped: &[&str],
+) -> Option<lib::SuggestedAlternative> {
+    let machine = crate::local_ai::read_machine(config_dir);
+    let bench = BenchCache::load_for(config_dir, &crate::local_ai::bench_machine_key(&machine));
+    let rows = lib::rows(&machine.profile(), &bench, |x| on_disk(config_dir, x));
+    lib::suggested_alternative_for(m, &rows, extra_skipped)
+}
+
 /// Download one model: `Ok` with what to say, or how it stopped.
 fn fetch_one(app: &AppHandle, config_dir: &Path, m: &'static LocalModel) -> Result<String, Halt> {
+    fetch_one_inner(app, config_dir, m, true)
+}
+
+fn fetch_one_inner(
+    app: &AppHandle,
+    config_dir: &Path,
+    m: &'static LocalModel,
+    allow_swap: bool,
+) -> Result<String, Halt> {
     // The draft model offer's own download may hold this file already.
     let _busy = if m.kind == ModelKind::Drafter {
         match Busy::claim(&DRAFTER_BUSY) {
@@ -885,7 +937,48 @@ fn fetch_one(app: &AppHandle, config_dir: &Path, m: &'static LocalModel) -> Resu
         },
         (out, _) => out,
     };
-    if let Some(e) = lib::row_error(m, &out) {
+    if let Some(mut e) = lib::row_error(m, &out) {
+        if e.not_safe {
+            let skipped: Vec<&'static str> = state()
+                .lock()
+                .map(|mut s| {
+                    s.unsafe_skipped.insert(m.id);
+                    s.unsafe_skipped.iter().copied().collect()
+                })
+                .unwrap_or_else(|_| vec![m.id]);
+            // Automatically swap, with no prompt, to a verified official build
+            // of the same model if one exists and isn't already skipped.
+            if allow_swap
+                && let Some(verified) = ls::verified_build_for(m)
+                && !skipped.contains(&verified.id)
+                && !on_disk(config_dir, verified)
+            {
+                match fetch_one_inner(app, config_dir, verified, false) {
+                    Ok(_) => {
+                        return Ok(format!(
+                            "{} wasn't safe, so {} switched automatically to {}.",
+                            m.name,
+                            nyx_core::brand::product_name(),
+                            verified.name
+                        ));
+                    }
+                    Err(Halt::Stop(msg)) => return Err(Halt::Stop(msg)),
+                    Err(Halt::Failed(alt_err)) => {
+                        if let Ok(mut s) = state().lock() {
+                            if alt_err.not_safe {
+                                s.unsafe_skipped.insert(verified.id);
+                            }
+                            s.errors.insert(verified.id, alt_err);
+                        }
+                    }
+                }
+            }
+            let latest_skipped: Vec<&str> = state()
+                .lock()
+                .map(|s| s.unsafe_skipped.iter().copied().collect())
+                .unwrap_or_else(|_| vec![m.id]);
+            e.alternative = suggested_alternative_for_pc(config_dir, m, &latest_skipped);
+        }
         return Err(Halt::Failed(e));
     }
     match out {
@@ -1131,6 +1224,18 @@ fn download_hf_into(
         return Ok(format!("{name} is already on this PC. Added to Auto."));
     }
     let url = nyx_core::hf_gguf::file_url(repo, path);
+    if let Err(err) =
+        md::preflight_gguf_url(fetch, &url, name, nyx_core::gguf::GgufExpect::Llm, None)
+    {
+        return Err(match err {
+            Outcome::Unsafe { why, snippet } => match snippet {
+                Some(s) if !s.is_empty() => format!("{why} ({s})"),
+                _ => why,
+            },
+            Outcome::Failed { why, .. } => why,
+            _ => "This model file failed the safety check.".into(),
+        });
+    }
     let (mut reader, _, total) = fetch.open(&url, 0)?;
     let part = {
         let mut s = dest.as_os_str().to_owned();
@@ -1751,5 +1856,50 @@ mod tests {
         assert!(models.join("quarantine/Evil-Q4_K_M.gguf").exists());
         assert!(crate::local_ai::load(&dir).own_files.is_empty());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn unsafe_row_skips_resume_hides_from_lineup_and_exposes_alternative_and_snippet() {
+        let mid = ls::model_by_id(MID).unwrap();
+        let all_rows = rows(&[]);
+        let alt = lib::suggested_alternative_for(mid, &all_rows, &[MID]).unwrap();
+        let mut err = lib::row_error(
+            mid,
+            &Outcome::Unsafe {
+                why: "This model's chat template has invisible or zero-width text.".into(),
+                snippet: Some("...[U+200B]...".into()),
+            },
+        )
+        .unwrap();
+        err.alternative = Some(alt.clone());
+        let mut st = idle();
+        st.errors.insert(MID.into(), err);
+
+        // Even when partial bytes exist on disk, an unsafe row must be `notSafe`,
+        // never `resume`, and never queued in `lineup` or `everything`.
+        let v = build_with_skipped(
+            &all_rows,
+            &pc(),
+            Some(500_000),
+            None,
+            |m| m.id == MID,
+            st,
+            &[],
+            &[MID],
+        );
+        assert_eq!(row(&v, MID).state, "notSafe");
+        assert!(v
+            .lineup
+            .as_ref()
+            .is_some_and(|l| !l.ids.iter().any(|id| id == MID)));
+        assert!(v
+            .everything
+            .as_ref()
+            .is_some_and(|e| !e.ids.iter().any(|id| id == MID)));
+        let json = serde_json::to_value(&v.status.errors[MID]).unwrap();
+        assert_eq!(json["notSafe"], true);
+        assert_eq!(json["detail"], "Not safe, skipped");
+        assert_eq!(json["snippet"], "...[U+200B]...");
+        assert_eq!(json["alternative"]["id"], alt.id);
     }
 }
