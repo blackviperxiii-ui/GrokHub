@@ -1,3 +1,4 @@
+import { errorText } from "./errorText";
 import { useCallback, useEffect, useState } from "react";
 import {
   codePanelBackupRestore,
@@ -71,7 +72,7 @@ export function CodePanelSettings({ refresh = 0, onState, onRestored }: Props) {
       setState(next);
       onState?.(next);
     } catch (err) {
-      setError(String(err));
+      setError(errorText(err));
     } finally {
       setBusy(false);
     }
@@ -88,7 +89,7 @@ export function CodePanelSettings({ refresh = 0, onState, onRestored }: Props) {
       },
       (err) => {
         if (!active) return;
-        setError(String(err));
+        setError(errorText(err));
       },
     );
     return () => {
@@ -111,7 +112,7 @@ export function CodePanelSettings({ refresh = 0, onState, onRestored }: Props) {
       onState?.(updated);
       setNotice("Saved for this project.");
     } catch (err) {
-      setError(String(err));
+      setError(errorText(err));
     } finally {
       setSaving(false);
     }
@@ -130,7 +131,7 @@ export function CodePanelSettings({ refresh = 0, onState, onRestored }: Props) {
       setState(refreshed);
       onState?.(refreshed);
     } catch (err) {
-      setError(String(err));
+      setError(errorText(err));
     } finally {
       setRestoringId(null);
     }

@@ -1,3 +1,4 @@
+import { errorText } from "./errorText";
 import { useEffect, useState } from "react";
 import { getMemoryRetention, setMemoryRetention, type MemoryRetention as Shape } from "./api";
 
@@ -10,7 +11,7 @@ export function MemoryRetention() {
   const [note, setNote] = useState<string | null>(null);
 
   useEffect(() => {
-    getMemoryRetention().then(setRow, (err) => setNote(String(err)));
+    getMemoryRetention().then(setRow, (err) => setNote(errorText(err)));
   }, []);
 
   async function choose(days: number) {
@@ -19,7 +20,7 @@ export function MemoryRetention() {
       setRow(next);
       setNote(`Memory retention: ${next.label}`);
     } catch (err) {
-      setNote(String(err));
+      setNote(errorText(err));
     }
   }
 

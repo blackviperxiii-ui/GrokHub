@@ -1,3 +1,4 @@
+import { errorText } from "./errorText";
 import { useEffect, useState, type FormEvent } from "react";
 import {
   confirmAdult,
@@ -83,7 +84,7 @@ export function Personality() {
   const [ageCheck, setAgeCheck] = useState(false);
 
   useEffect(() => {
-    getPersonalities().then(setPage, (err) => setNote(String(err)));
+    getPersonalities().then(setPage, (err) => setNote(errorText(err)));
   }, []);
 
   async function run(work: () => Promise<PersonalityPage>, done: string) {
@@ -93,7 +94,7 @@ export function Personality() {
       setNote(done);
       return true;
     } catch (err) {
-      setNote(String(err));
+      setNote(errorText(err));
       return false;
     } finally {
       setBusy(false);
@@ -115,7 +116,7 @@ export function Personality() {
             : "Adults-only personalities off.",
       );
     } catch (err) {
-      setNote(String(err));
+      setNote(errorText(err));
     } finally {
       setBusy(false);
     }
@@ -141,7 +142,7 @@ export function Personality() {
       if (copy) edit(copy);
       setNote(`Made ${copy?.name ?? id}. Change it below.`);
     } catch (err) {
-      setNote(String(err));
+      setNote(errorText(err));
     } finally {
       setBusy(false);
     }

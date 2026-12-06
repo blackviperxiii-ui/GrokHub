@@ -1,3 +1,4 @@
+import { errorText } from "./errorText";
 import { useEffect, useRef, useState } from "react";
 import { homePcDetails, type TileRow } from "./api";
 import { useModalFocus } from "./ui";
@@ -28,7 +29,7 @@ export function PcSheet({ onClose }: { onClose: () => void }) {
           else timer = setTimeout(read, REREAD_MS);
         },
         (err) => {
-          if (!gone) setNote(String(err));
+          if (!gone) setNote(errorText(err));
         },
       );
     };

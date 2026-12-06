@@ -1,3 +1,4 @@
+import { errorText } from "./errorText";
 import { useCallback, useEffect, useEffectEvent, useRef, useState } from "react";
 import {
   pulseLiveAllow,
@@ -83,7 +84,7 @@ export function LiveWindow({
     try {
       setView(await act());
     } catch (err) {
-      setError(String(err));
+      setError(errorText(err));
     } finally {
       setBusy(false);
     }

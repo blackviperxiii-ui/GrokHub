@@ -1,6 +1,7 @@
 import { useEffect, useEffectEvent, useId, useRef, useState } from "react";
 import { homeCatalog, setHomeLayout, type HomeCatalog, type HomePick, type SlotSize } from "./api";
 import { dialogOpen } from "./chatKeys";
+import { errorText } from "./errorText";
 
 /** The Big tile's empty choice, shown only after its module moved to another slot. */
 export const PICK_BIG = "Pick a big tile";
@@ -79,7 +80,7 @@ export function HomeEdit({ onDone }: { onDone: (saved: boolean) => void }) {
   useEffect(() => {
     homeCatalog().then(
       (c) => refresh(c),
-      (err) => setNote(String(err)),
+      (err) => setNote(errorText(err)),
     );
   }, []);
 
@@ -90,7 +91,7 @@ export function HomeEdit({ onDone }: { onDone: (saved: boolean) => void }) {
       await setHomeLayout(pick);
       onDone(true);
     } catch (err) {
-      setNote(String(err));
+      setNote(errorText(err));
       setSaving(false);
     }
   }

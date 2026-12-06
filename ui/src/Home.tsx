@@ -22,6 +22,7 @@ import {
   type TileView,
 } from "./api";
 import { engineStripChips, QuickChips, useChipRow } from "./Chips";
+import { errorText } from "./errorText";
 import { FollowUpRow } from "./Goals";
 import { HomeEdit } from "./HomeEdit";
 import { GameNote, useNoteStatus } from "./GameNote";
@@ -146,7 +147,7 @@ export function runAction(
             reload();
           },
           (err) => {
-            say(String(err));
+            say(errorText(err));
             reload();
           },
         );
@@ -567,7 +568,7 @@ export function Home({
         },
         (err) => {
           if (gen !== genRef.current) return;
-          setSlotErrors((prev) => ({ ...prev, [module]: String(err) }));
+          setSlotErrors((prev) => ({ ...prev, [module]: errorText(err) }));
         },
       )
       .finally(() => {
@@ -599,7 +600,7 @@ export function Home({
       if (gen !== genRef.current) return;
       setNow(Date.now());
       if (shown.current) setOffline(true);
-      else setNote(String(err));
+      else setNote(errorText(err));
     } finally {
       if (gen === genRef.current) cycleBusy.current = false;
     }

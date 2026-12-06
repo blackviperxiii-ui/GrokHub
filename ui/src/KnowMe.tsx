@@ -1,3 +1,4 @@
+import { errorText } from "./errorText";
 import { useEffect, useState } from "react";
 import {
   getKnowMe,
@@ -34,7 +35,7 @@ export function KnowMe() {
   const [asking, setAsking] = useState<string | null>(null);
 
   useEffect(() => {
-    getKnowMe().then(setView, (err) => setStatus(String(err)));
+    getKnowMe().then(setView, (err) => setStatus(errorText(err)));
   }, []);
 
   async function run(work: () => Promise<KnowMeAnswer>, scan = false) {
@@ -46,7 +47,7 @@ export function KnowMe() {
       setView(got.view);
       setStatus(got.status || null);
     } catch (err) {
-      setStatus(String(err));
+      setStatus(errorText(err));
     } finally {
       setBusy(false);
       setScanning(false);

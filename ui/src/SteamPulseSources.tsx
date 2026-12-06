@@ -1,3 +1,4 @@
+import { errorText } from "./errorText";
 import { useEffect, useState, type FormEvent } from "react";
 import {
   forgetSteamId,
@@ -42,7 +43,7 @@ export function SteamPulseSources() {
           setPage(next);
           setNote(null);
         },
-        (err) => setNote(String(err)),
+        (err) => setNote(errorText(err)),
       )
       .finally(() => setBusy(false));
   }
@@ -54,7 +55,7 @@ export function SteamPulseSources() {
         if (live) setPage(next);
       },
       (err) => {
-        if (live) setNote(String(err));
+        if (live) setNote(errorText(err));
       },
     );
     return () => {
@@ -70,7 +71,7 @@ export function SteamPulseSources() {
       setNote(null);
       return next;
     } catch (err) {
-      setNote(String(err));
+      setNote(errorText(err));
       return null;
     } finally {
       setBusy(false);

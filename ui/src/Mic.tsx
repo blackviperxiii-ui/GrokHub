@@ -7,6 +7,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Mic as MicIcon } from "lucide-react";
 import { transcribe } from "./api";
 import { PRODUCT_NAME } from "./brand";
+import { errorText } from "./errorText";
 import { Tooltip } from "./features/floating/Tooltip";
 import { Orb } from "./Orb";
 import { downsample, encodeWav, toBase64 } from "./wav";
@@ -165,7 +166,7 @@ function micNote(err: unknown): string {
   if (name === "NotAllowedError" || name === "SecurityError") return MIC_DENIED;
   if (name === "NotFoundError" || name === "OverconstrainedError") return NO_MIC;
   if (err instanceof Error && err.message === CANT_RECORD) return CANT_RECORD;
-  return String(err);
+  return errorText(err);
 }
 
 type State = "idle" | "recording" | "transcribing";
@@ -246,7 +247,7 @@ export function Mic({
       onText(heard.words);
       if (heard.line && chatNow.current === chat) onHint?.(heard.line);
     } catch (err) {
-      setNote(String(err));
+      setNote(errorText(err));
     } finally {
       setState("idle");
     }

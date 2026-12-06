@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import "./features/settings/Settings.css";
+import { errorText } from "./errorText";
 import { startPoll } from "./features/poll/startPoll";
 import { answerBudgetCard, budgetCard, type BudgetCardData } from "./spendApi";
 
@@ -46,7 +47,7 @@ export function BudgetCard({ busy, onOpenSettings }: { busy: boolean; onOpenSett
       setSaid(done.status || null);
     } catch (err) {
       setCard(null);
-      setSaid(String(err));
+      setSaid(errorText(err));
     } finally {
       setPressing(false);
     }

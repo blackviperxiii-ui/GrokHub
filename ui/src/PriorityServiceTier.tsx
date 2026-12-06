@@ -1,3 +1,4 @@
+import { errorText } from "./errorText";
 import { useEffect, useState } from "react";
 import { getPriorityServiceTier, setPriorityServiceTier } from "./api";
 import { Toggle } from "./Toggle";
@@ -28,7 +29,7 @@ export function PriorityServiceTier() {
       setOn((await setPriorityServiceTier(next)).on);
       setNote(null);
     } catch (err) {
-      setNote(String(err));
+      setNote(errorText(err));
     } finally {
       setBusy(false);
     }

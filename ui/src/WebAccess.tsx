@@ -1,3 +1,4 @@
+import { errorText } from "./errorText";
 import { useEffect, useState } from "react";
 import { getWebAccess, setWebAccess, type WebAccess as Shape } from "./api";
 import { PRODUCT_NAME } from "./brand";
@@ -21,7 +22,7 @@ export function WebAccess() {
   const [note, setNote] = useState<string | null>(null);
 
   useEffect(() => {
-    getWebAccess().then(setWeb, (err) => setNote(String(err)));
+    getWebAccess().then(setWeb, (err) => setNote(errorText(err)));
   }, []);
 
   usePoll(
@@ -36,7 +37,7 @@ export function WebAccess() {
     try {
       setWeb(await setWebAccess(on));
     } catch (err) {
-      setNote(String(err));
+      setNote(errorText(err));
     }
   }
 

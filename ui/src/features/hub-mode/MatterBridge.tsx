@@ -1,3 +1,4 @@
+import { errorText } from "../../errorText";
 import { useEffect, useState } from "react";
 import { Toggle } from "../../Toggle";
 import { getMatterBridge, setMatterBridge, type MatterBridgeView } from "./api";
@@ -12,7 +13,7 @@ export function MatterBridge({ onNote }: { onNote: (text: string) => void }) {
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
-    getMatterBridge().then(setView, (err) => onNote(String(err)));
+    getMatterBridge().then(setView, (err) => onNote(errorText(err)));
   }, [onNote]);
 
   async function toggleBridge(enabled: boolean) {
@@ -26,7 +27,7 @@ export function MatterBridge({ onNote }: { onNote: (text: string) => void }) {
         onNote(enabled ? "Matter bridge on." : "Matter bridge off.");
       }
     } catch (err) {
-      onNote(String(err));
+      onNote(errorText(err));
     } finally {
       setBusy(false);
     }
@@ -44,7 +45,7 @@ export function MatterBridge({ onNote }: { onNote: (text: string) => void }) {
       setView(next);
       if (next.note) onNote(next.note);
     } catch (err) {
-      onNote(String(err));
+      onNote(errorText(err));
     } finally {
       setBusy(false);
     }

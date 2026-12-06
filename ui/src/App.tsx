@@ -1,4 +1,5 @@
 import { Activity, lazy, Suspense, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { errorText } from "./errorText";
 import { PageBoundary } from "./features/page-boundary/PageBoundary";
 import { startPoll } from "./features/poll/startPoll";
 import {
@@ -517,7 +518,7 @@ export function App() {
   const halt = useCallback(() => {
     haltDesktop().then(
       () => setHaltNote(HALT_DONE),
-      (err) => setHaltNote(`${HALT_FAILED} ${String(err)}`),
+      (err) => setHaltNote(`${HALT_FAILED} ${errorText(err)}`),
     );
   }, []);
   // The shell's scheduler fires jobs at local times, so it needs this
@@ -768,13 +769,13 @@ export function App() {
           setMemoryRestored((now) => ({ notes: restored, n: (now?.n ?? 0) + 1 }));
           notify("success", "Restored to Personal.", undefined, "Personal");
         },
-        (err) => notify("error", `Undo didn't go through: ${String(err)}`, undefined, "Personal"),
+        (err) => notify("error", `Undo didn't go through: ${errorText(err)}`, undefined, "Personal"),
       );
     }
     else
       workboardSweepUndo().then(
         () => notify("success", "Put the archived cards back in Todo.", undefined, "Workboard"),
-        (err) => notify("error", `Undo didn't go through: ${String(err)}`, undefined, "Workboard"),
+        (err) => notify("error", `Undo didn't go through: ${errorText(err)}`, undefined, "Workboard"),
       );
   }
   /** One page's node, mounted only once it has opened and this platform has

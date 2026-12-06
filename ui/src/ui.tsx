@@ -3,6 +3,7 @@
 // error when it is one, an inline "are you sure" row for destructive actions,
 // outside links that open in the browser, and the title that opens a page.
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode, type RefObject } from "react";
+import { errorText } from "./errorText";
 import { externalUrlOk, openExternal } from "./external";
 
 /** Close a pop-up on Escape or on a press outside `ref`. Only listens while open. */
@@ -161,7 +162,7 @@ export function useNote() {
   const set = useMemo(
     () => ({
       ok: (text: string | null | undefined) => setNote(text ? { text, error: false } : null),
-      fail: (err: unknown) => setNote({ text: String(err), error: true }),
+      fail: (err: unknown) => setNote({ text: errorText(err), error: true }),
       clear: () => setNote(null),
     }),
     [],

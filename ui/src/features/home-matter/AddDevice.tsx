@@ -1,3 +1,4 @@
+import { errorText } from "../../errorText";
 import { useEffect, useState } from "react";
 import {
   checkMatterPairingCode,
@@ -29,7 +30,7 @@ export function AddDevice({ onNote }: { onNote: (text: string) => void }) {
         setPath(v.defaultPath === "primary" ? "new" : "join");
         if (v.note) onNote(v.note);
       })
-      .catch((err) => onNote(String(err)));
+      .catch((err) => onNote(errorText(err)));
   }, [onNote]);
 
   async function refresh() {
@@ -39,7 +40,7 @@ export function AddDevice({ onNote }: { onNote: (text: string) => void }) {
       setView(v);
       if (v.note) onNote(v.note);
     } catch (err) {
-      onNote(String(err));
+      onNote(errorText(err));
     } finally {
       setBusy(false);
     }
@@ -60,7 +61,7 @@ export function AddDevice({ onNote }: { onNote: (text: string) => void }) {
         onNote(result.message || "Couldn't add the device.");
       }
     } catch (err) {
-      onNote(String(err));
+      onNote(errorText(err));
     } finally {
       setBusy(false);
     }

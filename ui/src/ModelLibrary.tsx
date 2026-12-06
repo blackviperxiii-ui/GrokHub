@@ -16,6 +16,7 @@ import {
   type LibraryView,
   type LocalBucket,
 } from "./api";
+import { errorText } from "./errorText";
 import { useRovingTabs } from "./features/roving-tabs/useRovingTabs";
 import { DownloadCancelBar } from "./Progress";
 
@@ -153,7 +154,7 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
     try {
       show(await act());
     } catch (err) {
-      setError(String(err));
+      setError(errorText(err));
       setLineupBusy(false);
     }
   };
@@ -170,7 +171,7 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
 
   const reload = () => {
     setError(null);
-    void getModelLibrary().then(show, (err: unknown) => setError(String(err)));
+    void getModelLibrary().then(show, (err: unknown) => setError(errorText(err)));
   };
 
   useEffect(() => {
@@ -181,7 +182,7 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
         if (!dropped) show(next);
       },
       (err: unknown) => {
-        if (!dropped) setError(String(err));
+        if (!dropped) setError(errorText(err));
       },
     );
     void onModelLibraryEvent((next) => {
@@ -299,7 +300,7 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
       setHfHits(await searchHfGguf(hfQuery.trim()));
       if (!hfQuery.trim()) setHfNote(null);
     } catch (err) {
-      setError(String(err));
+      setError(errorText(err));
     } finally {
       setHfBusy(false);
     }
@@ -312,7 +313,7 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
     try {
       setHfFiles(await listHfGgufFiles(repo));
     } catch (err) {
-      setError(String(err));
+      setError(errorText(err));
       setHfFiles([]);
     } finally {
       setHfBusy(false);
@@ -332,7 +333,7 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
       }
       setHfNote(said);
     } catch (err) {
-      setError(String(err));
+      setError(errorText(err));
     } finally {
       setHfBusy(false);
     }

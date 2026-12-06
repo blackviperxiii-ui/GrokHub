@@ -1,3 +1,4 @@
+import { errorText } from "./errorText";
 import { useState, type FormEvent } from "react";
 import { saveDefaults, type Approvals, type Settings } from "./api";
 import { APPROVALS, APPROVALS_LABEL } from "./approvals";
@@ -65,7 +66,7 @@ export function Defaults({
       onSaved?.(next);
       setNote("Defaults saved.");
     } catch (err) {
-      setNote(String(err));
+      setNote(errorText(err));
     }
   }
 

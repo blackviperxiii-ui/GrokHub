@@ -1,3 +1,4 @@
+import { errorText } from "./errorText";
 import { useEffect, useState } from "react";
 import { getPcHealth, setPcHealth, type PcHealth as View } from "./api";
 import { Toggle } from "./Toggle";
@@ -13,7 +14,7 @@ export function PcHealth() {
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
-    getPcHealth().then(setView, (err) => setNote(String(err)));
+    getPcHealth().then(setView, (err) => setNote(errorText(err)));
   }, []);
 
   async function save(on: boolean) {
@@ -22,7 +23,7 @@ export function PcHealth() {
     try {
       setView(await setPcHealth(on));
     } catch (err) {
-      setNote(String(err));
+      setNote(errorText(err));
     } finally {
       setBusy(false);
     }

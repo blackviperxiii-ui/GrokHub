@@ -1,3 +1,4 @@
+import { errorText } from "./errorText";
 import { useEffect, useState, type FormEvent } from "react";
 import { getBrowserAttach, saveBrowserAttach, type BrowserAttach as Shape } from "./browserAttachApi";
 import { PRODUCT_NAME } from "./brand";
@@ -32,7 +33,7 @@ export function BrowserAttach() {
       setEndpoint(next.endpoint);
       return true;
     } catch (err) {
-      setError(String(err));
+      setError(errorText(err));
       return false;
     }
   }

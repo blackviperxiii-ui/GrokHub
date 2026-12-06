@@ -1,3 +1,4 @@
+import { errorText } from "./errorText";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent } from "react";
 import { companionNote, companionSetNote } from "./api";
 import { useModalFocus } from "./ui";
@@ -52,7 +53,7 @@ export function GameNote({
         setText(found.note);
       },
       (err) => {
-        if (live) setError(String(err));
+        if (live) setError(errorText(err));
       },
     );
     return () => {
@@ -86,7 +87,7 @@ export function GameNote({
       const kept = await companionSetNote(appId, text);
       onDone(kept ? NOTE_SAVED : NOTE_REMOVED);
     } catch (err) {
-      setError(String(err));
+      setError(errorText(err));
       setBusy(false);
     }
   }

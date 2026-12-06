@@ -15,6 +15,7 @@ import {
   type SkillRow,
 } from "./api";
 import { PRODUCT_NAME } from "./brand";
+import { errorText } from "./errorText";
 import { startPoll } from "./features/poll/startPoll";
 import {
   finishFirstRunV2,
@@ -150,7 +151,7 @@ export function FirstRunV2({
           const wanted = new Set(SUGGESTED_APPS.map((a) => a.id));
           setApps(view.rows.filter((r) => wanted.has(r.id)).slice(0, 8));
         },
-        (err) => setError(String(err)),
+        (err) => setError(errorText(err)),
       );
     }
     if (step === "skills" && skills === null) {
@@ -164,11 +165,11 @@ export function FirstRunV2({
           setSkills(ranked.slice(0, 8));
           setPickedSkills(new Set(ranked.filter((s) => s.on).map((s) => s.name).slice(0, 8)));
         },
-        (err) => setError(String(err)),
+        (err) => setError(errorText(err)),
       );
     }
     if (step === "local" && local === null) {
-      getLocalAi().then(setLocal, (err) => setError(String(err)));
+      getLocalAi().then(setLocal, (err) => setError(errorText(err)));
     }
     if (step === "import" && sources.length === 0) {
       onboard({ act: "view" }).then(
@@ -371,7 +372,7 @@ export function FirstRunV2({
         await signInConnector(name).catch(() => {});
       }
     } catch (err) {
-      setError(String(err));
+      setError(errorText(err));
     } finally {
       setBusy(false);
     }
@@ -389,7 +390,7 @@ export function FirstRunV2({
         return next;
       });
     } catch (err) {
-      setError(String(err));
+      setError(errorText(err));
     } finally {
       setBusy(false);
     }
@@ -427,7 +428,7 @@ export function FirstRunV2({
       if (next?.note) setError(next.note);
       else setError(`Added notes from ${source.label}. Review them in Settings → Personal.`);
     } catch (err) {
-      setError(String(err));
+      setError(errorText(err));
     } finally {
       setBusy(false);
     }

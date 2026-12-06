@@ -1,3 +1,4 @@
+import { errorText } from "./errorText";
 import { useEffect, useState } from "react";
 import {
   getWakeWord,
@@ -49,7 +50,7 @@ export function WakeWordSettings() {
         setProfile(next.defaultProfile);
       })
       .catch((err: unknown) => {
-        if (!cancelled) setError(err instanceof Error ? err.message : String(err));
+        if (!cancelled) setError(errorText(err));
       });
     return () => {
       cancelled = true;
@@ -68,7 +69,7 @@ export function WakeWordSettings() {
       setRoutesText(routesToText(next.routes));
       setProfile(next.defaultProfile);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(errorText(err));
     }
   }
 
