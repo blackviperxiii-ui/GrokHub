@@ -10,6 +10,23 @@ use crate::state::Peer;
 /// A card older than this shows its computer as asleep, dimmed, not hidden.
 pub const STALE_MS: u64 = 3 * 60 * 1000;
 
+/// How often a connected peer sends a lightweight heartbeat.
+pub const HEARTBEAT_INTERVAL_MS: u64 = 10 * 1000;
+
+/// Fast dead-peer detection window: three missed heartbeats (30s) marks a
+/// peer offline/disconnected without waiting for the 3-minute card TTL.
+pub const DEAD_PEER_MS: u64 = 30 * 1000;
+
+/// Whether a paired peer is online at `now`: when heartbeats are tracked
+/// (`last_heartbeat_ms > 0`), uses [`DEAD_PEER_MS`]; otherwise falls back to
+/// the machine card's [`STALE_MS`] window.
+pub fn peer_online(card: Option<&MachineCard>, last_heartbeat_ms: u64, now: u64) -> bool {
+    if last_heartbeat_ms > 0 {
+        return now.saturating_sub(last_heartbeat_ms) < DEAD_PEER_MS;
+    }
+    card.is_some_and(|c| c.online(now))
+}
+
 /// Longest version text a card keeps.
 const MAX_VERSION: usize = 64;
 
@@ -79,12 +96,7 @@ mod tests {
     use serde_json::json;
 
     fn desk() -> Peer {
-        Peer {
-            id: "d-desk".into(),
-            name: "Desk".into(),
-            token: "t-desk".into(),
-            last_seen: 0,
-        }
+        Peer::new("d-desk", "Desk", "t-desk", 0)
     }
 
     #[test]
@@ -152,5 +164,17 @@ mod tests {
         keep_card(&mut cards, at(3));
         let kept: Vec<(&str, u64)> = cards.iter().map(|c| (c.id.as_str(), c.at_ms)).collect();
         assert_eq!(kept, vec![("d-desk", 3), ("d-laptop", 2)]);
+    }
+
+    #[test]
+    fn fast_dead_peer_detection_uses_heartbeat_before_card_ttl() {
+        let card = card_from_peer(&json!({ "appVersion": "3.6.0" }), &desk(), 10_000).unwrap();
+        // Heartbeat fresh within 30s -> online.
+        assert!(peer_online(Some(&card), 10_000, 39_999));
+        // Heartbeat missed for 30s -> dead even though card is under 3 minutes old.
+        assert!(!peer_online(Some(&card), 10_000, 40_000));
+        // Legacy peer with no heartbeat field falls back to card TTL.
+        assert!(peer_online(Some(&card), 0, 100_000));
+        assert!(!peer_online(Some(&card), 0, 190_000));
     }
 }

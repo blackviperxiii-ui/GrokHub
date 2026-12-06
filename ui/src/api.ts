@@ -3697,6 +3697,8 @@ export interface SharePeer {
   name: string;
   /** Unix ms; 0 before its first call. */
   lastSeen: number;
+  /** True while sharing is on and a recent heartbeat landed. */
+  online?: boolean;
 }
 
 /** A VPN / overlay address under Other networks. */
@@ -3928,6 +3930,43 @@ export function joinHub(address: string, code: string): Promise<HubJoin> {
 
 export function leaveHub(): Promise<HubJoin> {
   return invoke<HubJoin>("leave_hub");
+}
+
+/** Quiet link status for one paired remote hub (src-tauri/src/hub_join.rs). */
+export interface FleetLink {
+  hubId: string;
+  hubName: string;
+  address: string;
+  transport: string;
+  status: "connected" | "reconnecting" | "offline";
+  lastSeenAt: number | null;
+  lastError: string | null;
+}
+
+/** Optional background link service status (src-tauri/src/fleet_service/mod.rs). */
+export interface FleetServiceView {
+  serviceInstalled: boolean;
+  closeToTray: boolean;
+}
+
+export function getFleetLinks(): Promise<FleetLink[]> {
+  return invoke<FleetLink[]>("get_fleet_links");
+}
+
+export function unpairFleetPeer(hubId: string): Promise<FleetLink[]> {
+  return invoke<FleetLink[]>("unpair_fleet_peer", { hubId });
+}
+
+export function unpairSharePeer(peerId: string): Promise<Share> {
+  return invoke<Share>("unpair_share_peer", { peerId });
+}
+
+export function getFleetService(): Promise<FleetServiceView> {
+  return invoke<FleetServiceView>("get_fleet_service");
+}
+
+export function setFleetService(on: boolean): Promise<FleetServiceView> {
+  return invoke<FleetServiceView>("set_fleet_service", { on });
 }
 
 /** The chat's device glance (src-tauri/src/hub_share.rs); desktop only. */

@@ -51,6 +51,10 @@ pub struct LanPick {
 pub struct NearbyShare {
     pub name: String,
     pub address: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_fingerprint: Option<String>,
 }
 
 /// Windows (or host) network privacy category for join errors.
@@ -283,10 +287,29 @@ static LIVE: Mutex<Option<LiveAdv>> = Mutex::new(None);
 
 /// Start advertising this share. Idempotent: replaces any prior registration.
 pub fn advertise_share(name: &str, ip: &str, port: u16) -> Result<(), String> {
+    advertise_share_with_identity(name, ip, port, None, None)
+}
+
+/// Start advertising this share with stable node identity TXT records (`id`, `pk`)
+/// so paired peers can re-find this computer by identity across IP changes.
+pub fn advertise_share_with_identity(
+    name: &str,
+    ip: &str,
+    port: u16,
+    device_id: Option<&str>,
+    key_fingerprint: Option<&str>,
+) -> Result<(), String> {
     stop_advertise();
     let host = format!("{ip}.local.");
     let instance = sanitize_instance(name);
-    let info = ServiceInfo::new(SHARE_SERVICE, &instance, &host, ip, port, None)
+    let mut props: Vec<(&str, &str)> = vec![("v", "1")];
+    if let Some(id) = device_id.map(str::trim).filter(|s| !s.is_empty()) {
+        props.push(("id", id));
+    }
+    if let Some(pk) = key_fingerprint.map(str::trim).filter(|s| !s.is_empty()) {
+        props.push(("pk", pk));
+    }
+    let info = ServiceInfo::new(SHARE_SERVICE, &instance, &host, ip, port, props.as_slice())
         .map_err(|e| e.to_string())?;
     let fullname = info.get_fullname().to_string();
     let daemon = ServiceDaemon::new().map_err(|e| e.to_string())?;
@@ -343,8 +366,24 @@ pub fn browse_nearby(window: Duration) -> Result<Vec<NearbyShare>, String> {
                     .map(|a| a.to_string());
                 if let Some(ip) = ip {
                     let address = hub_pair_url(port, Some(&ip));
+                    let props = info.get_properties();
+                    let device_id = props
+                        .get_property_val_str("id")
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let key_fingerprint = props
+                        .get_property_val_str("pk")
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
                     if !found.iter().any(|s| s.address == address) {
-                        found.push(NearbyShare { name, address });
+                        found.push(NearbyShare {
+                            name,
+                            address,
+                            device_id,
+                            key_fingerprint,
+                        });
                     }
                 }
             }
@@ -362,7 +401,44 @@ pub fn nearby_from(name: &str, ip: &str, port: u16) -> NearbyShare {
     NearbyShare {
         name: name.to_string(),
         address: hub_pair_url(port, Some(ip)),
+        device_id: None,
+        key_fingerprint: None,
     }
+}
+
+/// Build a nearby row carrying identity TXT properties (for resolution tests).
+pub fn nearby_with_identity(
+    name: &str,
+    ip: &str,
+    port: u16,
+    device_id: Option<&str>,
+    key_fingerprint: Option<&str>,
+) -> NearbyShare {
+    NearbyShare {
+        name: name.to_string(),
+        address: hub_pair_url(port, Some(ip)),
+        device_id: device_id.map(str::to_string),
+        key_fingerprint: key_fingerprint.map(str::to_string),
+    }
+}
+
+/// Deterministic fingerprint of active non-loopback network adapters so IP or
+/// interface changes trigger immediate mDNS re-publish and peer reconnect.
+pub fn network_fingerprint(ifaces: &[NetIface]) -> String {
+    let mut rows: Vec<String> = ifaces
+        .iter()
+        .filter(|iface| !is_hidden_adapter(&iface.name))
+        .filter(|iface| {
+            iface
+                .ip
+                .parse::<Ipv4Addr>()
+                .is_ok_and(|ip| !ip.is_loopback() && !ip.is_unspecified() && !ip.is_link_local())
+        })
+        .map(|iface| format!("{}={}:{}", iface.name, iface.ip, u8::from(iface.has_gateway)))
+        .collect();
+    rows.sort();
+    rows.dedup();
+    rows.join("|")
 }
 
 #[cfg(test)]
@@ -439,5 +515,39 @@ mod tests {
         assert_eq!(registration_count(), 1);
         stop_advertise();
         assert_eq!(registration_count(), 0);
+    }
+
+    #[test]
+    fn network_fingerprint_changes_on_ip_change_and_ignores_hidden_adapters() {
+        let base = [
+            NetIface {
+                name: "Wi-Fi".into(),
+                ip: "192.168.1.50".into(),
+                has_gateway: true,
+            },
+            NetIface {
+                name: "vEthernet (WSL)".into(),
+                ip: "172.24.0.1".into(),
+                has_gateway: false,
+            },
+        ];
+        let moved = [
+            NetIface {
+                name: "Wi-Fi".into(),
+                ip: "10.0.0.42".into(),
+                has_gateway: true,
+            },
+            NetIface {
+                name: "Tailscale".into(),
+                ip: "100.104.28.72".into(),
+                has_gateway: false,
+            },
+        ];
+        assert_eq!(network_fingerprint(&base), "Wi-Fi=192.168.1.50:1");
+        assert_eq!(
+            network_fingerprint(&moved),
+            "Tailscale=100.104.28.72:0|Wi-Fi=10.0.0.42:1"
+        );
+        assert_ne!(network_fingerprint(&base), network_fingerprint(&moved));
     }
 }

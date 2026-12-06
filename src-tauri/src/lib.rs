@@ -74,6 +74,8 @@ pub mod episode;
 pub mod error_reports;
 pub mod export;
 pub mod fleet;
+#[cfg(desktop)]
+pub mod fleet_service;
 pub mod game_companion;
 pub mod game_watch;
 pub mod games;
@@ -5148,8 +5150,8 @@ async fn fleet_machines(
     let share = Arc::clone(&share);
     off_main(move || {
         let now = nyx_core::now_ms();
-        let (id, name, held) = share.fleet();
-        fleet::machines(fleet::local_card(&id, &name, now), held, now)
+        let (id, name, held, heartbeats) = share.fleet_with_liveness();
+        fleet::machines_with_liveness(fleet::local_card(&id, &name, now), held, &heartbeats, now)
     })
     .await
 }
@@ -6768,6 +6770,14 @@ pub fn run() {
                     &shell_update::version(),
                 ));
                 app.manage(Arc::new(hub_share::HubShare::open(&config, door)));
+                fleet_service::start_shell_lease(config.clone());
+                let share_for_resume = Arc::clone(&app.state::<Arc<hub_share::HubShare>>());
+                std::thread::spawn(move || {
+                    if share_for_resume.resume().is_err() {
+                        std::thread::sleep(std::time::Duration::from_millis(2200));
+                        let _ = share_for_resume.resume();
+                    }
+                });
             }
             #[cfg(desktop)]
             hub_join::start(
@@ -7461,6 +7471,16 @@ pub fn run() {
             #[cfg(desktop)]
             fleet_usage,
             #[cfg(desktop)]
+            fleet_service::get_fleet_links,
+            #[cfg(desktop)]
+            fleet_service::unpair_fleet_peer,
+            #[cfg(desktop)]
+            fleet_service::unpair_share_peer,
+            #[cfg(desktop)]
+            fleet_service::get_fleet_service,
+            #[cfg(desktop)]
+            fleet_service::set_fleet_service,
+            #[cfg(desktop)]
             get_fleet_rows,
             #[cfg(desktop)]
             set_fleet_row,
@@ -7741,6 +7761,8 @@ pub fn run() {
                     nyx_core::stop_advertise();
                     share.save();
                 }
+                #[cfg(desktop)]
+                fleet_service::release_shell_lease(&app.state::<ShellState>().config_dir);
             }
             // macOS hands a clicked nyx:// link to the running app as an event,
             // not as argv, so a skill install link would otherwise do nothing.
@@ -7785,6 +7807,7 @@ pub(crate) fn before_update_exit(app: &AppHandle) {
         nyx_core::stop_advertise();
         share.save();
     }
+    fleet_service::release_shell_lease(&app.state::<ShellState>().config_dir);
     app.cleanup_before_exit();
 }
 

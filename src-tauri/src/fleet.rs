@@ -57,13 +57,30 @@ fn cpu_pct() -> Option<u8> {
 /// asleep ones, each group by name. A held card with this computer's id is
 /// left out, so a stale self-report never shows twice.
 pub fn machines(local: MachineCard, held: Vec<MachineCard>, now: u64) -> Vec<Machine> {
+    machines_with_liveness(local, held, &[], now)
+}
+
+/// Like [`machines`], using each peer's latest heartbeat timestamp when
+/// available for fast dead-peer detection (`DEAD_PEER_MS` = 30s).
+pub fn machines_with_liveness(
+    local: MachineCard,
+    held: Vec<MachineCard>,
+    heartbeats: &[(String, u64)],
+    now: u64,
+) -> Vec<Machine> {
     let mut others: Vec<Machine> = held
         .into_iter()
         .filter(|card| card.id != local.id)
-        .map(|card| Machine {
-            online: card.online(now),
-            card,
-            this_computer: false,
+        .map(|card| {
+            let hb_ms = heartbeats
+                .iter()
+                .find(|(id, _)| *id == card.id)
+                .map_or(0, |(_, ts)| *ts);
+            Machine {
+                online: nyx_core::fleet::peer_online(Some(&card), hb_ms, now),
+                card,
+                this_computer: false,
+            }
         })
         .collect();
     others.sort_by(|a, b| {
@@ -260,6 +277,28 @@ mod tests {
                 ("d-old", false, false),
             ]
         );
+    }
+
+    #[test]
+    fn fast_dead_peer_detection_marks_missed_heartbeats_asleep_before_three_minutes() {
+        let now = 1_000_000;
+        let held = vec![card("d-box", "Box", now - 45_000)];
+        // Heartbeat missed for 31s -> asleep even though card is < 3 minutes old.
+        let shown = machines_with_liveness(
+            card("d-me", "Desk", now),
+            held.clone(),
+            &[("d-box".into(), now - 31_000)],
+            now,
+        );
+        assert!(!shown[1].online);
+        // Fresh heartbeat within 10s -> online.
+        let shown_ok = machines_with_liveness(
+            card("d-me", "Desk", now),
+            held,
+            &[("d-box".into(), now - 10_000)],
+            now,
+        );
+        assert!(shown_ok[1].online);
     }
 
     #[test]

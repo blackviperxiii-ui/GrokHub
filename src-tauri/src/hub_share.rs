@@ -41,6 +41,9 @@ pub struct PeerView {
     pub name: String,
     /// Unix ms; 0 when it has not called since pairing.
     pub last_seen: u64,
+    /// True while sharing is on and a recent heartbeat/call landed within `DEAD_PEER_MS`.
+    #[serde(default)]
+    pub online: bool,
 }
 
 /// A VPN / overlay join address under Other networks.
@@ -76,7 +79,7 @@ type PeerKey = (String, String);
 fn peer_keys(st: &HubState) -> Vec<PeerKey> {
     st.peers
         .iter()
-        .map(|p| (p.id.clone(), p.token.clone()))
+        .map(|p| (p.id.clone(), p.auth_key().to_string()))
         .collect()
 }
 
@@ -149,12 +152,19 @@ fn share_lan_ip() -> Option<IpAddr> {
 }
 
 fn peer_views(st: &HubState) -> Vec<PeerView> {
+    let now = now_ms();
     st.peers
         .iter()
-        .map(|p| PeerView {
-            id: p.id.clone(),
-            name: p.name.clone(),
-            last_seen: p.last_seen,
+        .map(|p| {
+            let online = st.sharing
+                && p.last_heartbeat_ms > 0
+                && nyx_core::fleet::peer_online(None, p.last_heartbeat_ms, now);
+            PeerView {
+                id: p.id.clone(),
+                name: p.name.clone(),
+                last_seen: p.last_seen,
+                online,
+            }
         })
         .collect()
 }
@@ -164,16 +174,41 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl HubShare {
-    /// The hub as the config folder has it: its paired computers stay, but
-    /// sharing is off, and no pairing code, share or hand-off carries over.
+    /// The hub as the config folder has it: its paired computers stay, and its
+    /// identity public key is loaded from the OS keychain (private key stays
+    /// in the keychain). Call [`Self::resume`] after `open` to restore paired
+    /// peer listening across restarts/crashes/reboots.
     pub fn open(config_dir: &Path, door: Arc<A2aDoor>) -> Self {
-        Self {
+        let mut share = Self {
             door: Some(door),
             ..Self::with(
                 config_dir,
                 nyx_hub::serve_lan_with,
                 share_lan_ip,
             )
+        };
+        share.load_identity_public_key();
+        share
+    }
+
+    /// Headless hub for `--fleet-service` (no `A2aDoor`).
+    pub fn open_headless(config_dir: &Path) -> Self {
+        let mut share = Self::with(
+            config_dir,
+            nyx_hub::serve_lan_with,
+            share_lan_ip,
+        );
+        share.load_identity_public_key();
+        share
+    }
+
+    fn load_identity_public_key(&mut self) {
+        if cfg!(test) {
+            return;
+        }
+        let backend = nyx_agent::fleet_keys::os_backend();
+        if let Ok(id) = nyx_agent::fleet_keys::ensure_identity(&backend) {
+            lock(&self.hub).identity_public_key = Some(id.public_key_hex);
         }
     }
 
@@ -220,37 +255,125 @@ impl HubShare {
 
     /// Start share: listens on the LAN and mints a pairing code when none is live.
     pub fn start(&self) -> Result<ShareView, String> {
-        let mut bound = lock(&self.bound);
-        let port = match *bound {
-            Some(port) => port,
-            None => {
-                let want = lock(&self.hub).port;
-                let want = if want == 0 { DEFAULT_PORT } else { want };
-                let port = (self.bind)(self.hub.clone(), want, self.door.clone()).map_err(|e| {
-                    if nyx_core::pair::lan_bind_in_use(&e) {
-                        format!(
-                            "Port {want} is already in use. Stop the other hub on this computer, then try again."
-                        )
-                    } else {
-                        "Sharing could not start on this computer's network.".to_string()
-                    }
-                })?;
-                *bound = Some(port);
-                port
-            }
-        };
-        drop(bound);
-        let name = {
+        let port = self.ensure_bound()?;
+        let (name, device_id, key_fp) = {
             let mut st = lock(&self.hub);
             st.sharing = true;
             st.port = port;
             if start_hub_rotates_pair(st.pair.as_ref().map(|p| p.expires_at), now_ms()) {
                 self.rotate(&mut st);
             }
-            st.device_name.clone()
+            let key_fp = st
+                .identity_public_key
+                .as_deref()
+                .map(nyx_core::fleet_reconnect::key_fingerprint);
+            (st.device_name.clone(), st.device_id.clone(), key_fp)
         };
         self.persist();
-        self.publish_mdns(&name, port);
+        self.publish_mdns(&name, port, Some(&device_id), key_fp.as_deref());
+        Ok(self.view())
+    }
+
+    /// Resume listening for already-paired peers at startup (after app restart,
+    /// crash, update, or reboot) WITHOUT opening a pairing code. No-op when no
+    /// peers are paired.
+    pub fn resume(&self) -> Result<bool, String> {
+        if lock(&self.hub).peers.is_empty() {
+            return Ok(false);
+        }
+        let port = self.ensure_bound()?;
+        let (name, device_id, key_fp) = {
+            let mut st = lock(&self.hub);
+            st.sharing = true;
+            st.pair = None;
+            st.port = port;
+            let key_fp = st
+                .identity_public_key
+                .as_deref()
+                .map(nyx_core::fleet_reconnect::key_fingerprint);
+            (st.device_name.clone(), st.device_id.clone(), key_fp)
+        };
+        self.publish_mdns(&name, port, Some(&device_id), key_fp.as_deref());
+        Ok(true)
+    }
+
+    /// Resume listening as a stoppable server for `--fleet-service` so it can
+    /// cleanly release port 18766 when the GUI shell starts.
+    pub fn resume_stoppable(&self) -> Result<Option<nyx_hub::ServerHandle>, String> {
+        if lock(&self.hub).peers.is_empty() {
+            return Ok(None);
+        }
+        let want = lock(&self.hub).port;
+        let want = if want == 0 { DEFAULT_PORT } else { want };
+        let handle = nyx_hub::serve_lan_stoppable(self.hub.clone(), want, self.door.clone())?;
+        let port = handle.port();
+        *lock(&self.bound) = Some(port);
+        let (name, device_id, key_fp) = {
+            let mut st = lock(&self.hub);
+            st.sharing = true;
+            st.pair = None;
+            st.port = port;
+            let key_fp = st
+                .identity_public_key
+                .as_deref()
+                .map(nyx_core::fleet_reconnect::key_fingerprint);
+            (st.device_name.clone(), st.device_id.clone(), key_fp)
+        };
+        self.publish_mdns(&name, port, Some(&device_id), key_fp.as_deref());
+        Ok(Some(handle))
+    }
+
+    fn ensure_bound(&self) -> Result<u16, String> {
+        let mut bound = lock(&self.bound);
+        if let Some(port) = *bound {
+            return Ok(port);
+        }
+        let want = lock(&self.hub).port;
+        let want = if want == 0 { DEFAULT_PORT } else { want };
+        let port = (self.bind)(self.hub.clone(), want, self.door.clone()).map_err(|e| {
+            if nyx_core::pair::lan_bind_in_use(&e) {
+                format!(
+                    "Port {want} is already in use. Stop the other hub on this computer, then try again."
+                )
+            } else {
+                "Sharing could not start on this computer's network.".to_string()
+            }
+        })?;
+        *bound = Some(port);
+        Ok(port)
+    }
+
+    /// Re-advertise mDNS when sharing is active and the host's IP/network changed.
+    pub fn refresh_mdns_on_network_change(&self) {
+        let Some(port) = *lock(&self.bound) else {
+            return;
+        };
+        let (sharing, name, device_id, key_fp) = {
+            let st = lock(&self.hub);
+            let key_fp = st
+                .identity_public_key
+                .as_deref()
+                .map(nyx_core::fleet_reconnect::key_fingerprint);
+            (
+                st.sharing,
+                st.device_name.clone(),
+                st.device_id.clone(),
+                key_fp,
+            )
+        };
+        if sharing {
+            self.publish_mdns(&name, port, Some(&device_id), key_fp.as_deref());
+        }
+    }
+
+    /// Forget a paired peer on explicit unpair and revoke its bearer token.
+    pub fn unpair_peer(&self, peer_id: &str) -> Result<ShareView, String> {
+        let removed = lock(&self.hub).unpair_peer(peer_id);
+        if !removed {
+            return Err("That computer is not paired.".into());
+        }
+        self.recheck();
+        self.persist();
         Ok(self.view())
     }
 
@@ -268,11 +391,19 @@ impl HubShare {
         self.view()
     }
 
-    fn publish_mdns(&self, name: &str, port: u16) {
+    fn publish_mdns(
+        &self,
+        name: &str,
+        port: u16,
+        device_id: Option<&str>,
+        key_fp: Option<&str>,
+    ) {
         let Some(ip) = (self.lan)().map(|ip| ip.to_string()) else {
             return;
         };
-        if let Err(e) = nyx_core::advertise_share(name, &ip, port) {
+        if let Err(e) =
+            nyx_core::advertise_share_with_identity(name, &ip, port, device_id, key_fp)
+        {
             eprintln!("fleet share mDNS: {e}");
         }
     }
@@ -399,6 +530,29 @@ impl HubShare {
             st.device_id.clone(),
             st.device_name.clone(),
             st.fleet.clone(),
+        )
+    }
+
+    /// Like [`Self::fleet`], plus each peer's latest heartbeat timestamp.
+    pub fn fleet_with_liveness(
+        &self,
+    ) -> (
+        String,
+        String,
+        Vec<nyx_core::fleet::MachineCard>,
+        Vec<(String, u64)>,
+    ) {
+        let st = lock(&self.hub);
+        let heartbeats = st
+            .peers
+            .iter()
+            .map(|p| (p.id.clone(), p.last_heartbeat_ms))
+            .collect();
+        (
+            st.device_id.clone(),
+            st.device_name.clone(),
+            st.fleet.clone(),
+            heartbeats,
         )
     }
 
@@ -689,12 +843,9 @@ mod tests {
         let share = HubShare::with(&dir, loopback, no_lan);
         // The cabin pairs a computer and syncs after this app launched.
         let mut theirs = HubState::empty();
-        theirs.peers.push(nyx_core::state::Peer {
-            id: "desk-2".into(),
-            name: "Desk".into(),
-            token: "t-desk".into(),
-            last_seen: 5,
-        });
+        theirs
+            .peers
+            .push(nyx_core::state::Peer::new("desk-2", "Desk", "t-desk", 5));
         theirs.snapshot = Some(Arc::new(serde_json::json!({ "chats": 3 })));
         save_hub_state(&path, &theirs).unwrap();
 
@@ -702,7 +853,8 @@ mod tests {
         let disk = load_hub_state(&path).unwrap();
         assert_eq!(disk.peers.len(), 1);
         assert_eq!(disk.peers[0].id, "desk-2");
-        assert_eq!(disk.peers[0].token, "t-desk");
+        assert!(disk.peers[0].token.is_empty());
+        assert!(disk.peers[0].matches_token("t-desk"));
         assert_eq!(
             disk.snapshot.as_deref(),
             Some(&serde_json::json!({ "chats": 3 }))
@@ -740,12 +892,9 @@ mod tests {
         let dir = temp("stale");
         let path = dir.join("hub-state.json");
         let mut before = HubState::empty();
-        before.peers.push(nyx_core::state::Peer {
-            id: "desk-2".into(),
-            name: "Desk".into(),
-            token: "t-desk".into(),
-            last_seen: 5,
-        });
+        before
+            .peers
+            .push(nyx_core::state::Peer::new("desk-2", "Desk", "t-desk", 5));
         before.snapshot = Some(Arc::new(serde_json::json!({ "threads": ["old chat"] })));
         before.inhabit = Some(bundle("old soul"));
         save_hub_state(&path, &before).unwrap();
@@ -769,12 +918,9 @@ mod tests {
 
     fn desk_saved(path: &Path) {
         let mut before = HubState::empty();
-        before.peers.push(nyx_core::state::Peer {
-            id: "desk-2".into(),
-            name: "Desk".into(),
-            token: "t-desk".into(),
-            last_seen: 5,
-        });
+        before
+            .peers
+            .push(nyx_core::state::Peer::new("desk-2", "Desk", "t-desk", 5));
         save_hub_state(path, &before).unwrap();
     }
 
@@ -1157,6 +1303,37 @@ mod tests {
         assert_eq!(desk.canceled.load(SeqCst), 0, "nothing told the door yet");
         share.recheck();
         wait_for("the turn to stop", || desk.canceled.load(SeqCst) == 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resume_restores_paired_peer_listener_without_code_and_unpair_revokes() {
+        let dir = temp("resume-unpair");
+        let share = HubShare::with(&dir, loopback, no_lan);
+        let on = share.start().unwrap();
+        let (status, out) = pair(on.port, &on.code, "Laptop");
+        assert_eq!(status, 200, "{out}");
+        let reply: Value = serde_json::from_str(out.split_once("\r\n\r\n").unwrap().1).unwrap();
+        let token = reply["token"].as_str().unwrap().to_string();
+        share.save();
+        drop(share);
+
+        let restarted = HubShare::with(&dir, loopback, no_lan);
+        assert!(restarted.resume().unwrap());
+        let view = restarted.view();
+        assert!(view.on);
+        assert_eq!(view.code, "", "resume never mints an unsolicited pairing code");
+        assert_eq!(view.peers.len(), 1);
+        assert_ne!(restarted.view().port, 0);
+
+        let port = view.port;
+        assert_eq!(
+            get(port, "/v1/status", &token)["ok"],
+            serde_json::json!(true)
+        );
+        let after_unpair = restarted.unpair_peer("laptop-1").unwrap();
+        assert!(after_unpair.peers.is_empty());
+        assert_eq!(get(port, "/v1/status", &token)["ok"], serde_json::json!(false));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

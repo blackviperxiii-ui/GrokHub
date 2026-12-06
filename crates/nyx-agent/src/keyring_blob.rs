@@ -426,6 +426,8 @@ mod tests {
             "xai-oauth",
             "shell-console-key",
             "code-secret:repo:DEPLOY_TOKEN",
+            "fleet-identity-key",
+            "fleet-peer-token:d-desk",
             "hub-join-token",
             "desktop-portal-restore",
             "learned-tier-key",

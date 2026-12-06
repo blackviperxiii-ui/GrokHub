@@ -12,7 +12,10 @@ mod server;
 pub mod update;
 
 pub use a2a_route::{A2aDoor, PeerAsk, PeerTurns};
-pub use server::{serve, serve_background, serve_background_with, serve_lan, serve_lan_with};
+pub use server::{
+    serve, serve_background, serve_background_with, serve_lan, serve_lan_stoppable,
+    serve_lan_with, ServerHandle,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Launch {

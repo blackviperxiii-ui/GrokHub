@@ -25,6 +25,8 @@ struct PairRequest {
     device_id: String,
     #[serde(rename = "deviceName", default)]
     device_name: Option<String>,
+    #[serde(rename = "publicKey", default)]
+    public_key: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -42,7 +44,7 @@ pub fn serve(
     port: u16,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let server = Server::http(("0.0.0.0", port))?;
-    accept_loop(state, server, None);
+    accept_loop(state, &server, None);
     Ok(())
 }
 
@@ -75,6 +77,45 @@ pub fn serve_lan_with(
     serve_bind(state, "0.0.0.0", port, door)
 }
 
+/// Handle to a running LAN hub server so callers (such as `--fleet-service`)
+/// can cleanly unblock and release the port when handing off to the GUI shell.
+pub struct ServerHandle {
+    server: Arc<Server>,
+    port: u16,
+}
+
+impl ServerHandle {
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    pub fn stop(&self) {
+        self.server.unblock();
+    }
+}
+
+/// [`serve_lan_with`] returning a [`ServerHandle`] that can unblock the accept loop.
+pub fn serve_lan_stoppable(
+    state: Arc<Mutex<HubState>>,
+    port: u16,
+    door: Option<Arc<A2aDoor>>,
+) -> Result<ServerHandle, String> {
+    let server = Arc::new(Server::http(("0.0.0.0", port)).map_err(|e| e.to_string())?);
+    let bound = server
+        .server_addr()
+        .to_ip()
+        .map(|a| a.port())
+        .unwrap_or(port);
+    let srv = Arc::clone(&server);
+    std::thread::spawn(move || {
+        accept_loop(state, &srv, door);
+    });
+    Ok(ServerHandle {
+        server,
+        port: bound,
+    })
+}
+
 fn serve_bind(
     state: Arc<Mutex<HubState>>,
     host: &str,
@@ -88,12 +129,12 @@ fn serve_bind(
         .map(|a| a.port())
         .unwrap_or(port);
     std::thread::spawn(move || {
-        accept_loop(state, server, door);
+        accept_loop(state, &server, door);
     });
     Ok(bound)
 }
 
-fn accept_loop(state: Arc<Mutex<HubState>>, server: Server, door: Option<Arc<A2aDoor>>) {
+fn accept_loop(state: Arc<Mutex<HubState>>, server: &Server, door: Option<Arc<A2aDoor>>) {
     let in_flight = Arc::new(AtomicUsize::new(0));
     for req in server.incoming_requests() {
         let Some(slot) = InFlight::enter(&in_flight, MAX_IN_FLIGHT) else {
@@ -166,9 +207,15 @@ fn handle(
         };
         let mut st = lock(state);
         let device_name = pair.device_name.as_deref().unwrap_or("Computer");
-        let result = st.pair_with(&pair.code, &pair.device_id, device_name);
+        let result = st.pair_with_key(
+            &pair.code,
+            &pair.device_id,
+            device_name,
+            pair.public_key.as_deref(),
+        );
         let hub_id = st.device_id.clone();
         let hub_name = st.device_name.clone();
+        let hub_pk = st.identity_public_key.clone();
         drop(st);
         // A computer that pairs again gets a new token; its old turns stop.
         if let (Ok(_), Some(door)) = (&result, door) {
@@ -182,7 +229,7 @@ fn handle(
                     "ok": true,
                     "token": peer.token,
                     "deviceId": peer.id,
-                    "hub": { "id": hub_id, "name": hub_name }
+                    "hub": { "id": hub_id, "name": hub_name, "publicKey": hub_pk }
                 }),
             ),
             Err(nyx_core::state::PairError::NoCode) => send_json(
@@ -235,8 +282,10 @@ fn handle(
         drop(st);
         return send_json(req, 403, json!({ "ok": false, "error": SHARING_OFF }));
     }
+    let now = nyx_core::now_ms();
     if let Some(p) = st.peer_for_token_mut(&token) {
-        p.last_seen = nyx_core::now_ms();
+        p.last_seen = now;
+        p.last_heartbeat_ms = now;
     }
     let peer = st.peer_for_token(&token).cloned().ok_or(())?;
 
@@ -259,7 +308,7 @@ fn handle(
         .collect();
         let body = json!({
             "ok": true,
-            "hub": { "id": st.device_id, "name": st.device_name },
+            "hub": { "id": st.device_id, "name": st.device_name, "publicKey": st.identity_public_key },
             "you": { "id": peer.id, "name": peer.name },
             "peers": peers
         });
@@ -356,6 +405,32 @@ fn handle(
         let machines = st.fleet.clone();
         drop(st);
         return send_json(req, 200, json!({ "ok": true, "machines": machines }));
+    }
+    if method == Method::Post && path == "/v1/fleet/heartbeat" {
+        let hub_id = st.device_id.clone();
+        let hub_name = st.device_name.clone();
+        let hub_pk = st.identity_public_key.clone();
+        drop(st);
+        let _ = read_json_capped(&mut req, FLEET_MAX_BODY);
+        return send_json(
+            req,
+            200,
+            json!({
+                "ok": true,
+                "hub": { "id": hub_id, "name": hub_name, "publicKey": hub_pk },
+                "serverTimeMs": nyx_core::now_ms(),
+            }),
+        );
+    }
+    if method == Method::Post && path == "/v1/fleet/unpair" {
+        let removed = st.unpair_peer(&peer.id);
+        drop(st);
+        if removed {
+            if let Some(door) = door {
+                door.recheck(state);
+            }
+        }
+        return send_json(req, 200, json!({ "ok": true, "unpaired": removed }));
     }
 
     if method == Method::Post && path == "/v1/frame" {
@@ -1056,12 +1131,12 @@ mod tests {
     fn a_phone_paired_before_the_fix_cannot_claim_inhabit() {
         let (state, port) = hub();
         // Paired live by an older build: `drop_phone_peers` only runs at load.
-        state.lock().unwrap().peers.push(nyx_core::state::Peer {
-            id: "d-phone".into(),
-            name: "Pixel Phone".into(),
-            token: "phone-token-abcdefghijklmnop".into(),
-            last_seen: 0,
-        });
+        state.lock().unwrap().peers.push(nyx_core::state::Peer::new(
+            "d-phone",
+            "Pixel Phone",
+            "phone-token-abcdefghijklmnop",
+            0,
+        ));
         stage(&state, Some("d-phone"), Some("Pixel Phone"));
         let (status, body) = claim(port, "phone-token-abcdefghijklmnop");
         assert_eq!(status, 403, "{body}");
@@ -1510,5 +1585,56 @@ mod tests {
                 json!({ "ok": false, "error": "Request body is too large." })
             )
         );
+    }
+
+    #[test]
+    fn heartbeat_updates_peer_liveness_and_unpair_revokes_token() {
+        let (state, port) = hub();
+        state.lock().unwrap().identity_public_key = Some("pk-hub-123".into());
+        let code = state.lock().unwrap().rotate_pair().code;
+        let (status, pair_body) = http_json(
+            port,
+            "POST",
+            "/v1/pair",
+            None,
+            Some(&format!(
+                r#"{{"code":"{code}","deviceId":"d-lap","deviceName":"Laptop","publicKey":"pk-lap"}}"#
+            )),
+        );
+        assert_eq!(status, 200, "{pair_body}");
+        assert_eq!(pair_body["hub"]["publicKey"], "pk-hub-123");
+        let token = pair_body["token"].as_str().unwrap().to_string();
+
+        let (hb_status, hb_body) = http_json(
+            port,
+            "POST",
+            "/v1/fleet/heartbeat",
+            Some(&token),
+            Some("{}"),
+        );
+        assert_eq!(hb_status, 200, "{hb_body}");
+        assert_eq!(hb_body["ok"], true);
+        assert_eq!(hb_body["hub"]["publicKey"], "pk-hub-123");
+        assert!(state.lock().unwrap().peers[0].last_heartbeat_ms > 0);
+
+        let (un_status, un_body) = http_json(
+            port,
+            "POST",
+            "/v1/fleet/unpair",
+            Some(&token),
+            Some("{}"),
+        );
+        assert_eq!(un_status, 200, "{un_body}");
+        assert_eq!(un_body["unpaired"], true);
+        assert!(state.lock().unwrap().peers.is_empty());
+
+        let (after_status, _) = http_json(
+            port,
+            "POST",
+            "/v1/fleet/heartbeat",
+            Some(&token),
+            Some("{}"),
+        );
+        assert_eq!(after_status, 401);
     }
 }
