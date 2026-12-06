@@ -62,18 +62,46 @@ export function meetingWhen(startedMs: number, endedMs: number | null): string {
   return `${when(startedMs)} · ${mins < 1 ? "under a minute" : `${mins} min`}`;
 }
 
-function LineList({ lines }: { lines: MeetingRow["transcript"] }) {
+export function actionCountLabel(count: number): string {
+  return count === 1 ? "1 action" : `${count} actions`;
+}
+
+function LineList({
+  lines,
+  highlightedLineId,
+  setLineRef,
+}: {
+  lines: MeetingRow["transcript"];
+  highlightedLineId?: string | null;
+  setLineRef?: (lineId: string, el: HTMLLIElement | null) => void;
+}) {
   if (lines.length === 0) return <p className="empty">No transcript lines yet.</p>;
   return (
     <ul className="rows">
-      {lines.map((line) => (
-        <li key={line.id}>
-          <strong>{kindLabel(line.kind)}</strong>
-          {line.speaker ? ` · ${line.speaker}` : ""}
-          {": "}
-          {line.text}
-        </li>
-      ))}
+      {lines.map((line) => {
+        const hit = highlightedLineId === line.id;
+        return (
+          <li
+            key={line.id}
+            ref={setLineRef ? (el) => setLineRef(line.id, el) : undefined}
+            aria-current={hit ? "location" : undefined}
+            style={
+              hit
+                ? {
+                    background: "var(--hover)",
+                    borderRadius: "var(--radius-sm)",
+                    padding: "4px 8px",
+                  }
+                : undefined
+            }
+          >
+            <strong>{kindLabel(line.kind)}</strong>
+            {line.speaker ? ` · ${line.speaker}` : ""}
+            {": "}
+            {line.text}
+          </li>
+        );
+      })}
     </ul>
   );
 }
@@ -118,18 +146,25 @@ function ActionItemList({ items }: { items: NonNullable<MeetingRow["actionItems"
   );
 }
 
-function HitList({ hits }: { hits: MeetingHit[] }) {
+function HitList({ hits, onSelect }: { hits: MeetingHit[]; onSelect: (hit: MeetingHit) => void }) {
   if (hits.length === 0) return null;
   return (
     <ul className="rows" aria-label="Search hits">
       {hits.map((hit) => (
         <li key={`${hit.meetingId}-${hit.lineId}`}>
-          <strong>{hit.meetingTitle}</strong>
-          {" · "}
-          {kindLabel(hit.kind)}
-          {hit.speaker ? ` · ${hit.speaker}` : ""}
-          {": "}
-          {hit.text}
+          <button
+            type="button"
+            className="quiet"
+            style={{ textAlign: "left", width: "100%" }}
+            onClick={() => onSelect(hit)}
+          >
+            <strong>{hit.meetingTitle}</strong>
+            {" · "}
+            {kindLabel(hit.kind)}
+            {hit.speaker ? ` · ${hit.speaker}` : ""}
+            {": "}
+            {hit.text}
+          </button>
         </li>
       ))}
     </ul>
@@ -150,6 +185,8 @@ export function Meetings() {
   const [busy, setBusy] = useState(false);
   const [autosaving, setAutosaving] = useState(false);
   const [attempt, setAttempt] = useState(0);
+  const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set());
+  const [jumpTarget, setJumpTarget] = useState<{ meetingId: string; lineId: string; seq: number } | null>(null);
   const notesHintId = useId();
   const searched = page?.query ?? "";
   const hasUnsavedNotes = Boolean(
@@ -163,6 +200,28 @@ export function Meetings() {
   const autosaveInFlightRef = useRef<Promise<MeetingsPage | null> | null>(null);
   const failedNotesRef = useRef<string | null>(null);
   const mountedRef = useRef(true);
+  const liveMeetingRef = useRef<HTMLDivElement | null>(null);
+  const pastMeetingRefs = useRef<Map<string, HTMLDetailsElement>>(new Map());
+  const lineRefs = useRef<Map<string, HTMLLIElement>>(new Map());
+
+  const setLineRef = useCallback((lineId: string, el: HTMLLIElement | null) => {
+    if (el) lineRefs.current.set(lineId, el);
+    else lineRefs.current.delete(lineId);
+  }, []);
+
+  useEffect(() => {
+    if (!jumpTarget) return;
+    const meetingEl =
+      pageRef.current?.live?.id === jumpTarget.meetingId
+        ? liveMeetingRef.current
+        : pastMeetingRefs.current.get(jumpTarget.meetingId);
+    const lineEl = lineRefs.current.get(jumpTarget.lineId);
+    if (lineEl) {
+      lineEl.scrollIntoView?.({ behavior: "smooth", block: "nearest" });
+    } else {
+      meetingEl?.scrollIntoView?.({ behavior: "smooth", block: "nearest" });
+    }
+  }, [jumpTarget]);
 
   const clearAutosaveTimer = useCallback(() => {
     if (autosaveTimerRef.current !== null) {
@@ -436,6 +495,20 @@ export function Meetings() {
     }
   }
 
+  function selectHit(hit: MeetingHit) {
+    setExpandedIds((prev) => {
+      if (prev.has(hit.meetingId)) return prev;
+      const next = new Set(prev);
+      next.add(hit.meetingId);
+      return next;
+    });
+    setJumpTarget((prev) => ({
+      meetingId: hit.meetingId,
+      lineId: hit.lineId,
+      seq: (prev?.seq ?? 0) + 1,
+    }));
+  }
+
   const loaded = page !== null;
 
   return (
@@ -518,7 +591,7 @@ export function Meetings() {
       )}
 
       {page?.live && (
-        <div className="live-meeting" aria-label={`Live: ${page.live.title}`}>
+        <div ref={liveMeetingRef} className="live-meeting" aria-label={`Live: ${page.live.title}`}>
           <h3>
             Live · {page.live.title}
           </h3>
@@ -592,7 +665,11 @@ export function Meetings() {
               Add speech
             </button>
           </form>
-          <LineList lines={page.live.transcript} />
+          <LineList
+            lines={page.live.transcript}
+            highlightedLineId={jumpTarget?.lineId ?? null}
+            setLineRef={setLineRef}
+          />
           <button type="button" disabled={busy} onClick={() => void endMeeting()}>
             End meeting
           </button>
@@ -615,23 +692,61 @@ export function Meetings() {
       {page && searched.trim() && page.hits.length === 0 && (
         <p className="empty">No matches for “{searched.trim()}”.</p>
       )}
-      {page && <HitList hits={page.hits} />}
+      {page && <HitList hits={page.hits} onSelect={selectHit} />}
 
       {page === null && !note && <p className="empty">Loading meetings…</p>}
       {page && !page.live && page.past.length === 0 && page.hits.length === 0 && (
         <p className="empty">{page.consent.join && page.consent.record ? MEETINGS_EMPTY_READY : MEETINGS_EMPTY}</p>
       )}
       {page && page.past.length > 0 && (
-        <div aria-label="Past meetings">
+        <div aria-label="Past meetings" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
           <h3>Past</h3>
-          {page.past.map((m) => (
-            <article key={m.id}>
-              <h4>{m.title}</h4>
-              <p className="hint">{meetingWhen(m.startedMs, m.endedMs)}</p>
-              <LineList lines={m.transcript} />
-              <ActionItemList items={m.actionItems ?? []} />
-            </article>
-          ))}
+          {page.past.map((m) => {
+            const actionItems = m.actionItems ?? [];
+            const isOpen = expandedIds.has(m.id);
+            return (
+              <details
+                key={m.id}
+                ref={(el) => {
+                  if (el) pastMeetingRefs.current.set(m.id, el);
+                  else pastMeetingRefs.current.delete(m.id);
+                }}
+                open={isOpen}
+                onToggle={(e) => {
+                  const nextOpen = e.currentTarget.open;
+                  setExpandedIds((prev) => {
+                    if (prev.has(m.id) === nextOpen) return prev;
+                    const next = new Set(prev);
+                    if (nextOpen) next.add(m.id);
+                    else next.delete(m.id);
+                    return next;
+                  });
+                }}
+                style={{
+                  border: "1px solid var(--border)",
+                  borderRadius: "var(--radius-sm)",
+                  padding: "8px 12px",
+                  background: "var(--panel)",
+                }}
+              >
+                <summary style={{ cursor: "pointer" }}>
+                  <strong>{m.title}</strong>
+                  {" · "}
+                  <span className="hint">{meetingWhen(m.startedMs, m.endedMs)}</span>
+                  {" · "}
+                  <span className="hint">{actionCountLabel(actionItems.length)}</span>
+                </summary>
+                <div style={{ paddingTop: 8 }}>
+                  <LineList
+                    lines={m.transcript}
+                    highlightedLineId={jumpTarget?.lineId ?? null}
+                    setLineRef={setLineRef}
+                  />
+                  <ActionItemList items={actionItems} />
+                </div>
+              </details>
+            );
+          })}
         </div>
       )}
     </PageShell>
