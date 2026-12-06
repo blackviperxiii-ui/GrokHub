@@ -6,7 +6,7 @@
 
 use crate::local_picker::{self, CpuSimd};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum GpuVendor {
     Nvidia,
     Amd,
@@ -44,7 +44,7 @@ impl GpuVendor {
 }
 
 /// One GPU. VRAM in MiB; zero when the reader couldn't tell.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Gpu {
     pub vendor: GpuVendor,
     pub name: String,

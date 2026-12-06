@@ -13,6 +13,7 @@ import type {
 
 const api = vi.hoisted(() => ({
   getLocalAi: vi.fn<() => Promise<LocalAiView>>(),
+  rescanLocalAi: vi.fn<() => Promise<LocalAiView>>(),
   saveLocalAi: vi.fn<(config: LocalAiConfig) => Promise<LocalAiView>>(),
   resetLocalAi: vi.fn<() => Promise<LocalAiView>>(),
   checkModelFile: vi.fn<(path: string) => Promise<LocalFileRow>>(),
@@ -59,7 +60,7 @@ vi.mock("./ModelLibrary", () => ({ ModelLibrary: () => null }));
 vi.mock("./VoiceRouteSettings", () => ({ VoiceRouteSettings: () => null }));
 vi.mock("./WakeWordSettings", () => ({ WakeWordSettings: () => null }));
 
-import { ABLITERATED_NOTICE, LocalAi, MODEL_NOTICE } from "./LocalAi";
+import { ABLITERATED_NOTICE, LocalAi, MODEL_NOTICE, resetLocalAiViewCache } from "./LocalAi";
 import { PRODUCT_NAME } from "./brand";
 
 // Catalog ids as `local_setup` names them (every build is abliterated); Muse
@@ -307,6 +308,7 @@ function added(): string[] {
 
 describe("LocalAi", () => {
   beforeEach(() => {
+    resetLocalAiViewCache();
     for (const fn of Object.values(api)) fn.mockReset();
     engineEvents.length = 0;
     drafterEvents.length = 0;
@@ -1046,5 +1048,38 @@ describe("LocalAi", () => {
     await userEvent.click(screen.getByRole("button", { name: "Back to Auto" }));
     expect(api.setLocalPreferred).toHaveBeenCalledWith("");
     await waitFor(() => expect(screen.getByRole("combobox", { name: "Local model" })).toHaveValue(""));
+  });
+
+  it("renders immediately without loading spinner when reopened with cached hardware view and rescans on Rescan link click", async () => {
+    const first = PROFILES["8 GB GPU"];
+    const updated = {
+      ...PROFILES["16 GB GPU"],
+      status: {
+        ...PROFILES["16 GB GPU"].status,
+        reason: "rescanned fresh hardware",
+      },
+    };
+    api.getLocalAi.mockResolvedValueOnce(first);
+    const { unmount } = render(<LocalAi />);
+    await screen.findByRole("combobox", { name: "Local model" });
+    unmount();
+
+    // Second open starts with cached view immediately (no "Reading this PC's hardware…" flash).
+    let resolveBackground: (v: LocalAiView) => void = () => {};
+    api.getLocalAi.mockImplementationOnce(() => new Promise<LocalAiView>((r) => (resolveBackground = r)));
+    api.rescanLocalAi.mockResolvedValueOnce(updated);
+
+    render(<LocalAi />);
+    expect(screen.queryByText("Reading this PC's hardware…")).toBeNull();
+    expect(document.querySelector(".local-status")).toHaveTextContent("Gemma 4 E4B");
+
+    resolveBackground(first);
+    await waitFor(() => expect(api.getLocalAi).toHaveBeenCalledTimes(2));
+
+    await userEvent.click(screen.getByRole("button", { name: "Rescan" }));
+    expect(api.rescanLocalAi).toHaveBeenCalledTimes(1);
+    await waitFor(() =>
+      expect(document.querySelector(".local-status")).toHaveTextContent("rescanned fresh hardware"),
+    );
   });
 });

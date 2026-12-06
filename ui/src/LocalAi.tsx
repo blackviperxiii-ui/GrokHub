@@ -6,6 +6,7 @@ import {
   getLocalAi,
   onLocalDrafterEvent,
   onLocalEngineEvent,
+  rescanLocalAi,
   resetLocalAi,
   runLocalSpeedTest,
   saveLocalAi,
@@ -113,26 +114,39 @@ const READY_ENGINE: LocalEngineInfo = {
   error: null,
 };
 
+let cachedLocalAiView: LocalAiView | null = null;
+
+/** Clears the cached UI snapshot between test runs. */
+export function resetLocalAiViewCache() {
+  cachedLocalAiView = null;
+}
+
 export function LocalAi({ focus }: { focus?: LibraryFocus } = {}) {
-  const [view, setView] = useState<LocalAiView | null>(null);
-  const [draft, setDraft] = useState<LocalAiConfig | null>(null);
-  const [engine, setEngine] = useState<LocalEngineInfo>(READY_ENGINE);
-  const [draftOffer, setDraftOffer] = useState<LocalDraftOffer | null>(null);
-  const [draftProgress, setDraftProgress] = useState<LocalDraftProgress | null>(null);
+  const [view, setView] = useState<LocalAiView | null>(() => cachedLocalAiView);
+  const [draft, setDraft] = useState<LocalAiConfig | null>(() => cachedLocalAiView?.config ?? null);
+  const [engine, setEngine] = useState<LocalEngineInfo>(() => cachedLocalAiView?.engine ?? READY_ENGINE);
+  const [draftOffer, setDraftOffer] = useState<LocalDraftOffer | null>(
+    () => cachedLocalAiView?.draftOffer ?? null,
+  );
+  const [draftProgress, setDraftProgress] = useState<LocalDraftProgress | null>(
+    () => cachedLocalAiView?.draftProgress ?? null,
+  );
   const [draftState, setDraftState] = useState<LocalDrafterState | null>(null);
   /** The drafter last seen downloading, so a paused one can resume. */
-  const [draftId, setDraftId] = useState<string | null>(null);
+  const [draftId, setDraftId] = useState<string | null>(() => cachedLocalAiView?.draftProgress?.id ?? null);
   const [filePath, setFilePath] = useState("");
   const [extraFiles, setExtraFiles] = useState<LocalFileRow[]>([]);
   const [notice, setNotice] = useState<LocalFileRow | null>(null);
   const [note, setNote] = useState<Note | null>(null);
   const [testing, setTesting] = useState(false);
-  const [allow, setAllow] = useState("");
-  const [deny, setDeny] = useState("");
+  const [rescanning, setRescanning] = useState(false);
+  const [allow, setAllow] = useState(() => cachedLocalAiView?.config.manual.allowApps.join("\n") ?? "");
+  const [deny, setDeny] = useState(() => cachedLocalAiView?.config.manual.denyApps.join("\n") ?? "");
   /** The Get or Resume label to show again once a download stops. */
   const idleButton = useRef("");
 
   const show = useCallback((next: LocalAiView) => {
+    cachedLocalAiView = next;
     setView(next);
     setDraft(next.config);
     setEngine(next.engine);
@@ -158,6 +172,7 @@ export function LocalAi({ focus }: { focus?: LibraryFocus } = {}) {
         allow !== base.manual.allowApps.join("\n") ||
         deny !== base.manual.denyApps.join("\n"));
     if (!edited) return show(next);
+    cachedLocalAiView = next;
     setView(next);
     setEngine(next.engine);
     setDraftOffer(next.draftOffer);
@@ -480,10 +495,31 @@ export function LocalAi({ focus }: { focus?: LibraryFocus } = {}) {
     }
   }
 
+  async function rescan() {
+    setRescanning(true);
+    try {
+      show(await rescanLocalAi());
+    } catch (err) {
+      fail(err);
+    } finally {
+      setRescanning(false);
+    }
+  }
+
   return (
     <section className="local-ai" aria-label="Local AI">
       <h2>Local AI</h2>
-      <p className="local-status">{status}</p>
+      <div className="local-status-row">
+        <p className="local-status">{status}</p>
+        <button
+          type="button"
+          className="local-rescan"
+          onClick={() => void rescan()}
+          disabled={rescanning}
+        >
+          {rescanning ? "Rescanning…" : "Rescan"}
+        </button>
+      </div>
       <div className="local-running" aria-label="Running now">
         {view.running.lines.map((line) => (
           <p key={line} className="note">

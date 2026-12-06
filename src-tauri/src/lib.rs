@@ -1830,6 +1830,7 @@ async fn chat_turn(
     // own. A card's chat does not: its card settled already. The window
     // sends the ask back as it was, so its note above keeps its typed words.
     if let (Err(err), false) = (&stop, card) {
+        local_ai::maybe_invalidate_on_load_error(&ended_dir, err);
         model_wait::turn_failed(&ended_dir, &ended_chat, &asked, err, nyx_core::now_ms());
     }
     if coding {
@@ -7378,6 +7379,7 @@ pub fn run() {
             commands::models::save_brave_key,
             commands::models::revoke_ai_premium,
             commands::models::get_local_ai,
+            commands::models::rescan_local_ai,
             commands::models::save_local_ai,
             commands::models::start_local_engine_download,
             commands::models::cancel_local_engine_download,
