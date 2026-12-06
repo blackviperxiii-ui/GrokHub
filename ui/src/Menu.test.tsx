@@ -1,7 +1,6 @@
 import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ChatTabMenu } from "./ClearChat";
 import { MessageMenu } from "./DeleteMessage";
 import { Menu, MenuItem } from "./Menu";
 import { MENU_VIEWPORT_PAD, placeMenuInViewport } from "./menuPlacement";
@@ -199,15 +198,13 @@ describe("shared Menu consumers", () => {
     });
   }
 
-  it("ChatTabMenu flips at the bottom-right and Home/End walk its items", async () => {
+  it("positioned tab-menu flips at the bottom-right and Home/End walk its items", async () => {
     const user = userEvent.setup();
     const spy = mockMenuBox();
     render(
-      <ChatTabMenu
-        at={{ x: 350, y: 250 }}
-        onClear={() => {}}
-        onClose={() => {}}
-      />,
+      <Menu className="feed-menu tab-menu" aria-label="Chat" style={{ left: 350, top: 250 }} onClose={() => {}}>
+        <MenuItem onClick={() => {}}>Open</MenuItem>
+      </Menu>,
     );
     const menu = screen.getByRole("menu", { name: "Chat" });
     expect(menu).toHaveAttribute("data-align", "end");
@@ -215,7 +212,7 @@ describe("shared Menu consumers", () => {
     const box = menu.getBoundingClientRect();
     expect(box.right).toBeLessThanOrEqual(window.innerWidth - MENU_VIEWPORT_PAD);
     expect(box.bottom).toBeLessThanOrEqual(window.innerHeight - MENU_VIEWPORT_PAD);
-    const item = screen.getByRole("menuitem", { name: "Clear chat…" });
+    const item = screen.getByRole("menuitem", { name: "Open" });
     item.focus();
     await user.keyboard("{End}");
     expect(item).toHaveFocus();

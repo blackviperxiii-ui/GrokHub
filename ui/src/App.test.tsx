@@ -674,32 +674,28 @@ describe("App", () => {
     expect(view("Chat")).toHaveAttribute("aria-current", "page");
   });
 
-  it("right-clicking the Chat tab offers Clear chat, which asks first and says it's permanent", async () => {
+  it("right-clicking the Chat rail item pins and unpins uniformly instead of opening a Clear chat menu", async () => {
     api.getCapabilities.mockResolvedValue(DESKTOP);
     render(<App />);
     await screen.findByRole("button", { name: "Pulse" });
-    const tab = view("Chat");
-    await userEvent.pointer({ keys: "[MouseRight]", target: tab });
-    await userEvent.click(screen.getByRole("menuitem", { name: "Clear chat…" }));
-    const ask = screen.getByRole("alertdialog", { name: "Clear this chat?" });
-    expect(within(ask).getByText(/This is permanent/)).toBeVisible();
-    await userEvent.click(within(ask).getByRole("button", { name: "Keep" }));
+    expect(view("Chat")).toHaveAttribute("aria-description", "Right-click to pin.");
+    await userEvent.pointer({ keys: "[MouseRight]", target: view("Chat") });
+    expect(screen.queryByRole("menuitem", { name: "Clear chat…" })).toBeNull();
     expect(screen.queryByRole("alertdialog")).toBeNull();
-    expect(screen.queryByText(/Cleared/)).toBeNull();
+    expect(view("Chat")).toHaveAttribute("aria-description", "Pinned. Right-click to unpin.");
+    expect(rail()[0]).toBe("Chat");
 
-    await userEvent.pointer({ keys: "[MouseRight]", target: tab });
-    await userEvent.click(screen.getByRole("menuitem", { name: "Clear chat…" }));
-    await userEvent.click(screen.getByRole("button", { name: "Clear chat" }));
-    expect(screen.getByText("Cleared 1")).toBeInTheDocument();
-    expect(screen.queryByRole("alertdialog")).toBeNull();
+    await userEvent.pointer({ keys: "[MouseRight]", target: view("Chat") });
+    expect(view("Chat")).toHaveAttribute("aria-description", "Right-click to pin.");
   });
 
-  it("the web app's Chat tab has no Clear chat", async () => {
+  it("right-clicking the web app's Chat rail item also pins and unpins uniformly with no Clear chat menu", async () => {
     api.getCapabilities.mockResolvedValue({ ...api.CORE_ONLY, remote: true });
     render(<App />);
-    const tab = await screen.findByRole("button", { name: "Chat" });
-    await userEvent.pointer({ keys: "[MouseRight]", target: tab });
+    const chatBtn = await screen.findByRole("button", { name: "Chat" });
+    await userEvent.pointer({ keys: "[MouseRight]", target: chatBtn });
     expect(screen.queryByRole("menuitem", { name: "Clear chat…" })).toBeNull();
+    expect(view("Chat")).toHaveAttribute("aria-description", "Pinned. Right-click to unpin.");
   });
 
   it("a chat the Code tab's agent window has open shows there, not in Chat as a second copy", async () => {

@@ -83,7 +83,6 @@ import { LOGO_MARK_URL, PRODUCT_NAME } from "./brand";
 import { Rail } from "./Rail";
 import { ChatLeft, ChatSide, ChatSnapshot } from "./ChatSide";
 import { StatusPills } from "./StatusPills";
-import { ChatTabMenu, ClearChatDialog } from "./ClearChat";
 import {
   Dock,
   cleanLayout,
@@ -254,10 +253,6 @@ export function App() {
   /** The chat History deleted last, and every chat it has deleted: Delete all
    * reports its chats in one tick, so one id would lose all but the last. */
   const [deleted, setDeleted] = useState<{ id: string; ids: string[]; n: number }>();
-  /** The Chat tab's right-click menu, at the pointer; then its confirm; then the clear. */
-  const [tabMenu, setTabMenu] = useState<{ x: number; y: number } | null>(null);
-  const [askClear, setAskClear] = useState(false);
-  const [clear, setClear] = useState<{ n: number }>();
   const [skillInstall, setSkillInstall] = useState<SkillInstallPreview | null>(null);
   const [activity, setActivity] = useState<Record<string, ActivityItem>>({});
   // Which work card each chat works, from the Workboard's last load.
@@ -812,7 +807,6 @@ export function App() {
                 prefill={prefill}
                 open={open}
                 deleted={deleted}
-                clear={clear}
                 onConversation={setChatSession}
                 active={active}
                 remote={Boolean(caps.remote)}
@@ -1079,7 +1073,6 @@ export function App() {
   const modalOpen =
     palette === "all" ||
     sheet ||
-    askClear ||
     Boolean(skillInstall) ||
     Boolean(caps.autoSetup && auto.reply?.firstRun);
 
@@ -1151,7 +1144,6 @@ export function App() {
             pinned={railPrefs.pinned}
             collapsed={railPrefs.collapsed}
             onOpen={setView}
-            onChatMenu={setTabMenu}
             onPin={setRailPin}
             onToggleSection={toggleRailSection}
             profile={profile}
@@ -1166,7 +1158,6 @@ export function App() {
             {caps.autoSetup && auto.note && !auto.reply?.firstRun && (
               <AutoNote note={auto.note} act={auto.act} onClose={auto.closeNote} />
             )}
-            {tabMenu && <ChatTabMenu at={tabMenu} onClear={() => setAskClear(true)} onClose={() => setTabMenu(null)} />}
             {/* Chat and Automations stay mounted so a reply or a Run now in flight
                 is not lost when another tab opens. */}
             {dockOn ? (
@@ -1243,16 +1234,6 @@ export function App() {
             setNotices((now) => pushNotice(now, "success", note, Date.now()));
           }}
           onCancel={() => setSkillInstall(null)}
-        />
-      )}
-      {askClear && (
-        <ClearChatDialog
-          onConfirm={() => {
-            setAskClear(false);
-            setView("chat");
-            setClear((now) => ({ n: (now?.n ?? 0) + 1 }));
-          }}
-          onClose={() => setAskClear(false)}
         />
       )}
       <CloseDirtyPrompt />
