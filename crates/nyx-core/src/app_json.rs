@@ -4,13 +4,66 @@
 //! process or in two processes don't lose each other's change, and a file
 //! that can't be read as a JSON object is never overwritten.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
 
 pub const FILE_NAME: &str = "app.json";
+const PREF_SYNC_META_FILE: &str = "sync-prefs-meta.json";
+
+/// Explicit safe allowlist of `app.json` preference keys eligible for E2EE
+/// device sync: appearance, personality, and chip/behavior preferences only.
+/// Strictly excludes device hardware, local paths, `preferred_model`,
+/// `AccessMode`, `ConsentLedger`, endpoints, and secrets.
+pub const SAFE_APP_PREF_KEYS: &[&str] = &[
+    // Appearance
+    "theme",
+    "textSize",
+    "reduceMotion",
+    "chatObjectives",
+    "imagineWall",
+    "desktopNyx",
+    "desktopNyxAdult",
+    "desktopNyxOutfit",
+    // Personality
+    "personality",
+    "explicitPersonalities",
+    "adultConfirmed",
+    "dynamicChat",
+    "quipHeat",
+    // Chip / behavior preferences
+    "behavior",
+    "alwaysCollapseThoughts",
+    "showThinking",
+    "dockPanels",
+    "notifications",
+    "notifyImportant",
+    "promptCleanup",
+    "focusHelp",
+    "selfImproveQuiet",
+    "screenshotExplain",
+    "autoFixes",
+    "proactiveReminders",
+    "pauseFailingAutomations",
+    "skillCurator",
+    "goalPin",
+    "focusStep",
+    "memory_backend",
+    "memory_writes",
+    "dreamHour",
+    "dream_model",
+    "amrRetentionDays",
+];
+
+/// True when `key` belongs to the safe cross-device sync allowlist.
+pub fn is_safe_pref_key(key: &str) -> bool {
+    SAFE_APP_PREF_KEYS.contains(&key)
+}
 const LOCK_NAME: &str = "app.json.lock";
 /// A lock file older than this belongs to a writer that died.
 const STALE_LOCK: Duration = Duration::from_secs(10);
@@ -102,6 +155,174 @@ pub fn edit(config_dir: &Path, change: impl FnOnce(&mut Map<String, Value>)) -> 
     change(&mut map);
     let text = serde_json::to_string_pretty(&Value::Object(map)).map_err(|e| e.to_string())?;
     crate::pulse_writer::write_atomic(&path(config_dir), &text)
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct PrefSyncMeta {
+    keys: BTreeMap<String, PrefSyncStamp>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct PrefSyncStamp {
+    hash: String,
+    updated_ms: u64,
+}
+
+fn read_pref_sync_meta(config_dir: &Path) -> PrefSyncMeta {
+    let Ok(raw) = std::fs::read_to_string(config_dir.join(PREF_SYNC_META_FILE)) else {
+        return PrefSyncMeta::default();
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+fn write_pref_sync_meta(config_dir: &Path, meta: &PrefSyncMeta) -> Result<(), String> {
+    std::fs::create_dir_all(config_dir).map_err(|e| e.to_string())?;
+    let text = serde_json::to_string_pretty(meta).map_err(|e| e.to_string())?;
+    crate::pulse_writer::write_atomic(&config_dir.join(PREF_SYNC_META_FILE), &text)
+}
+
+fn pref_value_hash(val: &Value) -> [u8; 32] {
+    let raw = serde_json::to_string(val).unwrap_or_default();
+    Sha256::digest(raw.as_bytes()).into()
+}
+
+fn value_contains_secret(val: &Value) -> bool {
+    match val {
+        Value::String(s) => crate::redact::redact_secrets(s) != *s,
+        Value::Array(arr) => arr.iter().any(value_contains_secret),
+        Value::Object(map) => map.values().any(value_contains_secret),
+        _ => false,
+    }
+}
+
+/// Export only allowlisted appearance, personality, and chip/behavior preferences
+/// from `app.json`. Device hardware, paths, `preferred_model`, `AccessMode`,
+/// `ConsentLedger`, and secrets are strictly excluded.
+pub fn export_safe_app_prefs(
+    config_dir: &Path,
+    now_ms: u64,
+) -> Result<Vec<crate::hub_sync::SyncPrefEntry>, String> {
+    let map = read(config_dir)?;
+    let mut meta = read_pref_sync_meta(config_dir);
+    let mut meta_dirty = false;
+    let mut out = Vec::new();
+
+    for key in SAFE_APP_PREF_KEYS {
+        let Some(val) = map.get(*key) else {
+            continue;
+        };
+        if value_contains_secret(val) {
+            continue;
+        }
+        let hash = hex::encode(pref_value_hash(val));
+        let updated_ms = match meta.keys.get(*key) {
+            Some(prev) if prev.hash == hash => prev.updated_ms,
+            prev => {
+                let ts = now_ms.max(prev.map_or(1, |p| p.updated_ms.saturating_add(1)));
+                meta.keys.insert(
+                    (*key).to_string(),
+                    PrefSyncStamp {
+                        hash,
+                        updated_ms: ts,
+                    },
+                );
+                meta_dirty = true;
+                ts
+            }
+        };
+        out.push(crate::hub_sync::SyncPrefEntry {
+            key: (*key).to_string(),
+            value: val.clone(),
+            updated_ms,
+        });
+    }
+    if meta_dirty && path(config_dir).is_file() {
+        let _ = write_pref_sync_meta(config_dir, &meta);
+    }
+    Ok(out)
+}
+
+/// Merge incoming synced preferences strictly within [`SAFE_APP_PREF_KEYS`].
+/// Any non-allowlisted key (`preferred_model`, `AccessMode`, `ConsentLedger`,
+/// hardware/paths, secrets) is ignored so device-local security, hardware,
+/// and consent state remain strictly per-device.
+pub fn merge_safe_app_prefs(
+    config_dir: &Path,
+    incoming: &[crate::hub_sync::SyncPrefEntry],
+    now_ms: u64,
+) -> Result<usize, String> {
+    if incoming.is_empty() {
+        return Ok(0);
+    }
+    let current = read(config_dir)?;
+    let mut meta = read_pref_sync_meta(config_dir);
+    let mut meta_dirty = false;
+    let mut to_apply: Vec<(String, Value, String, u64)> = Vec::new();
+
+    for entry in incoming {
+        if !is_safe_pref_key(&entry.key) || value_contains_secret(&entry.value) {
+            continue;
+        }
+        let inc_hash_bytes = pref_value_hash(&entry.value);
+        let inc_hash = hex::encode(inc_hash_bytes);
+
+        if let Some(local_val) = current.get(&entry.key) {
+            let local_hash_bytes = pref_value_hash(local_val);
+            let local_hash = hex::encode(local_hash_bytes);
+            let local_ms = match meta.keys.get(&entry.key) {
+                Some(prev) if prev.hash == local_hash => prev.updated_ms,
+                _ => {
+                    let ts = now_ms;
+                    meta.keys.insert(
+                        entry.key.clone(),
+                        PrefSyncStamp {
+                            hash: local_hash.clone(),
+                            updated_ms: ts,
+                        },
+                    );
+                    meta_dirty = true;
+                    ts
+                }
+            };
+            if local_val == &entry.value {
+                continue;
+            }
+            if (entry.updated_ms, inc_hash_bytes) <= (local_ms, local_hash_bytes) {
+                continue;
+            }
+        }
+        to_apply.push((
+            entry.key.clone(),
+            entry.value.clone(),
+            inc_hash,
+            entry.updated_ms,
+        ));
+    }
+
+    if !to_apply.is_empty() {
+        edit(config_dir, |map| {
+            for (k, v, _, _) in &to_apply {
+                map.insert(k.clone(), v.clone());
+            }
+        })?;
+        for (k, _, h, ts) in &to_apply {
+            meta.keys.insert(
+                k.clone(),
+                PrefSyncStamp {
+                    hash: h.clone(),
+                    updated_ms: *ts,
+                },
+            );
+        }
+        meta_dirty = true;
+    }
+
+    if meta_dirty {
+        write_pref_sync_meta(config_dir, &meta)?;
+    }
+    Ok(to_apply.len())
 }
 
 #[cfg(test)]
@@ -229,5 +450,98 @@ mod tests {
         patch(&d, &[("focusHelp", json!(true))]).unwrap();
         assert!(bool_or(&d, "focusHelp", false));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn safe_app_pref_allowlist_syncs_prefs_and_excludes_security_hardware_and_model_fields() {
+        let d_a = dir("pref-a");
+        let d_b = dir("pref-b");
+
+        // Device A has both safe prefs and forbidden per-device/security/hardware fields.
+        patch(
+            &d_a,
+            &[
+                ("theme", json!("ops-dark")),
+                ("personality", json!("concise-pro")),
+                ("alwaysCollapseThoughts", json!(true)),
+                ("focusHelp", json!(true)),
+                ("preferred_model", json!("grok-4-heavy")),
+                ("AccessMode", json!("Full")),
+                ("ConsentLedger", json!({"scope":"desktop"})),
+                ("localModel", json!(true)),
+                ("modelsFolder", json!("/home/user/models-a")),
+                ("workspace", json!("/home/user/work-a")),
+                ("apiKey", json!("xai-supersecret-key-1234567890abcdef")),
+            ],
+        )
+        .unwrap();
+
+        // Device B has its own local hardware/model/consent values that must never be overwritten.
+        patch(
+            &d_b,
+            &[
+                ("preferred_model", json!("local-qwen-7b")),
+                ("AccessMode", json!("Readonly")),
+                ("ConsentLedger", json!({"scope":"none"})),
+                ("localModel", json!(false)),
+                ("modelsFolder", json!("/home/user/models-b")),
+                ("workspace", json!("/home/user/work-b")),
+            ],
+        )
+        .unwrap();
+
+        let mut exported = export_safe_app_prefs(&d_a, 1_791_500_000_000).unwrap();
+        let keys: Vec<&str> = exported.iter().map(|e| e.key.as_str()).collect();
+        assert!(keys.contains(&"theme"));
+        assert!(keys.contains(&"personality"));
+        assert!(keys.contains(&"alwaysCollapseThoughts"));
+        assert!(keys.contains(&"focusHelp"));
+        for forbidden in [
+            "preferred_model",
+            "AccessMode",
+            "ConsentLedger",
+            "localModel",
+            "modelsFolder",
+            "workspace",
+            "apiKey",
+        ] {
+            assert!(!keys.contains(&forbidden), "must exclude {forbidden}");
+        }
+
+        // Even if a malicious peer injects forbidden keys into the delta, merge drops them.
+        exported.push(crate::hub_sync::SyncPrefEntry {
+            key: "AccessMode".into(),
+            value: json!("Full"),
+            updated_ms: 9_999_999_999_999,
+        });
+        exported.push(crate::hub_sync::SyncPrefEntry {
+            key: "preferred_model".into(),
+            value: json!("evil-model"),
+            updated_ms: 9_999_999_999_999,
+        });
+        exported.push(crate::hub_sync::SyncPrefEntry {
+            key: "ConsentLedger".into(),
+            value: json!({"bypass":true}),
+            updated_ms: 9_999_999_999_999,
+        });
+
+        let count = merge_safe_app_prefs(&d_b, &exported, 1_791_500_001_000).unwrap();
+        assert_eq!(count, 4);
+
+        let b_map = read(&d_b).unwrap();
+        assert_eq!(b_map["theme"], json!("ops-dark"));
+        assert_eq!(b_map["personality"], json!("concise-pro"));
+        assert_eq!(b_map["alwaysCollapseThoughts"], json!(true));
+        assert_eq!(b_map["focusHelp"], json!(true));
+        // Per-device security / hardware / model keys stayed untouched on Device B.
+        assert_eq!(b_map["preferred_model"], json!("local-qwen-7b"));
+        assert_eq!(b_map["AccessMode"], json!("Readonly"));
+        assert_eq!(b_map["ConsentLedger"], json!({"scope":"none"}));
+        assert_eq!(b_map["localModel"], json!(false));
+        assert_eq!(b_map["modelsFolder"], json!("/home/user/models-b"));
+        assert_eq!(b_map["workspace"], json!("/home/user/work-b"));
+
+        let _ = std::fs::remove_dir_all(&d_a);
+        let _ = std::fs::remove_dir_all(&d_b);
     }
 }

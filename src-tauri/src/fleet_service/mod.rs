@@ -324,6 +324,17 @@ pub(crate) async fn unpair_fleet_peer(
 }
 
 #[tauri::command]
+pub(crate) async fn sync_fleet_peer(
+    state: State<'_, ShellState>,
+    share: State<'_, Arc<hub_share::HubShare>>,
+    hub_id: String,
+) -> Result<Vec<hub_join::FleetLinkView>, String> {
+    let dir = state.config_dir.clone();
+    let local_device_id = share.fleet().0;
+    off_main(move || hub_join::sync_now(&dir, &hub_id, &local_device_id)).await?
+}
+
+#[tauri::command]
 pub(crate) async fn unpair_share_peer(
     share: State<'_, Arc<hub_share::HubShare>>,
     peer_id: String,

@@ -4022,6 +4022,10 @@ export interface FleetLink {
   lastSeenAt: number | null;
   lastError: string | null;
   usingHostGpu?: boolean;
+  lastSyncAt?: number | null;
+  lastSyncError?: string | null;
+  syncState?: "idle" | "synced" | "offline_queued" | "paused" | "error";
+  quarantinedSkills?: string[];
 }
 
 /** Optional background link service status (src-tauri/src/fleet_service/mod.rs). */
@@ -4032,6 +4036,10 @@ export interface FleetServiceView {
 
 export function getFleetLinks(): Promise<FleetLink[]> {
   return invoke<FleetLink[]>("get_fleet_links");
+}
+
+export function syncFleetPeer(hubId: string): Promise<FleetLink[]> {
+  return invoke<FleetLink[]>("sync_fleet_peer", { hubId });
 }
 
 export function unpairFleetPeer(hubId: string): Promise<FleetLink[]> {

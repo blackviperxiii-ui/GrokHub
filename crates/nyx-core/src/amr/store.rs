@@ -1480,6 +1480,8 @@ impl AmrStore {
             next_cursor: meta.cursor,
             nodes,
             edges,
+            skills: Vec::new(),
+            prefs: Vec::new(),
         })
     }
 
@@ -1516,15 +1518,14 @@ impl AmrStore {
             .map_err(|e| AmrError::Paused(e.to_string()))
     }
 
-    /// Open an E2EE [`SyncEnvelope`] carrying an [`AmrDelta`] and CRDT-merge it.
-    pub fn merge_sealed_delta(
+    /// Open and authenticate an E2EE [`SyncEnvelope`] into an [`AmrDelta`] without applying it.
+    pub fn open_sealed_delta(
         &self,
         envelope: &SyncEnvelope,
         root_key: &SyncRootKey,
         min_epoch: u64,
         expected_aad: &SyncChunkAad,
-        now_ms: u64,
-    ) -> Result<AmrMergeSummary, AmrError> {
+    ) -> Result<AmrDelta, AmrError> {
         let peer_id = if expected_aad.sender_id == expected_aad.hub_id {
             &expected_aad.recipient_id
         } else {
@@ -1536,8 +1537,19 @@ impl AmrStore {
         let plain = epoch_key
             .open_chunk(min_epoch, expected_aad, envelope)
             .map_err(|e| AmrError::Paused(e.to_string()))?;
-        let delta: AmrDelta =
-            serde_json::from_slice(&plain).map_err(|e| AmrError::BadFrontmatter(e.to_string()))?;
+        serde_json::from_slice(&plain).map_err(|e| AmrError::BadFrontmatter(e.to_string()))
+    }
+
+    /// Open an E2EE [`SyncEnvelope`] carrying an [`AmrDelta`] and CRDT-merge it.
+    pub fn merge_sealed_delta(
+        &self,
+        envelope: &SyncEnvelope,
+        root_key: &SyncRootKey,
+        min_epoch: u64,
+        expected_aad: &SyncChunkAad,
+        now_ms: u64,
+    ) -> Result<AmrMergeSummary, AmrError> {
+        let delta = self.open_sealed_delta(envelope, root_key, min_epoch, expected_aad)?;
         self.merge_delta(&delta, now_ms)
     }
 
