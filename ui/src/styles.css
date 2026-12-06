@@ -2129,6 +2129,10 @@ span.profile-avatar {
     gap: 4px;
   }
 
+  .side-head h3 {
+    letter-spacing: 0.06em;
+  }
+
   .side-pairs li {
     flex-wrap: wrap;
     gap: 4px;
@@ -2155,9 +2159,10 @@ span.profile-avatar {
 
 .side-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: baseline;
   justify-content: space-between;
-  gap: 8px;
+  gap: 4px 8px;
 }
 
 .side-head h3 {
@@ -11279,6 +11284,14 @@ fieldset.channel label {
 }
 
 /* Core -> Home: fill height continuously and adapt column count to container width. */
+.home.page-shell > * {
+  flex-shrink: 0;
+}
+
+.home.page-shell > .quick-chips {
+  overflow: visible;
+}
+
 .home.page-shell > .home-grid {
   flex: 0 0 auto;
   gap: var(--page-gap);
@@ -11291,7 +11304,7 @@ fieldset.channel label {
   }
 }
 
-@container page (max-width: 1020px) {
+@container page (max-width: 49em) {
   .home.page-shell > .home-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
     grid-auto-rows: minmax(136px, auto);
@@ -11302,7 +11315,7 @@ fieldset.channel label {
   }
 }
 
-@container page (max-width: 680px) {
+@container page (max-width: 33em) {
   .home.page-shell > .home-grid {
     grid-template-columns: minmax(0, 1fr);
     grid-auto-rows: auto;
@@ -11879,11 +11892,12 @@ fieldset.channel label {
 /* Home: 3-tier hierarchy — objective hero leads, secondary bento tiles & footer strip recede. */
 .home.page-shell .home-tile:not(.objective-tile) {
   border-width: 1px;
-  border-color: color-mix(in srgb, var(--red-dim) 55%, transparent);
+  border-color: color-mix(in srgb, var(--red-dim) 42%, var(--border));
   box-shadow: none;
   transition:
     border-color var(--t-fast) var(--ease-out),
-    background-color var(--t-fast) var(--ease-out);
+    background-color var(--t-fast) var(--ease-out),
+    box-shadow var(--t-fast) var(--ease-out);
 }
 
 :root[data-theme="light"] .home.page-shell .home-tile:not(.objective-tile) {
@@ -11899,6 +11913,7 @@ fieldset.channel label {
 @media (hover: hover) and (pointer: fine) {
   .home.page-shell .home-tile:not(.objective-tile):hover {
     border-color: var(--red-dim);
+    box-shadow: var(--elev-1);
   }
 
   :root[data-theme="light"] .home.page-shell .home-tile:not(.objective-tile):hover {
@@ -11916,8 +11931,36 @@ fieldset.channel label {
 
 .home.page-shell .home-tile.objective-tile {
   border-width: 1px;
-  border-color: var(--red);
+  border-color: color-mix(in srgb, var(--red) 62%, var(--border));
   box-shadow: var(--elev-1);
+}
+
+.home.page-shell .home-glance button {
+  border-color: color-mix(in srgb, var(--red-dim) 45%, var(--border));
+  background: var(--panel);
+}
+
+:root[data-theme="light"] .home.page-shell .home-glance button {
+  border-color: var(--border);
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme]) .home.page-shell .home-glance button {
+    border-color: var(--border);
+  }
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .home.page-shell .home-glance button:hover:not(:disabled) {
+    border-color: var(--red);
+    background: var(--hover);
+  }
+}
+
+.home.page-shell .home-glance button:focus-visible {
+  outline: 2px solid var(--red);
+  outline-offset: 2px;
+  border-color: var(--red);
 }
 
 .home.page-shell .home-foot button,
@@ -12596,14 +12639,26 @@ fieldset.channel label {
 
 /* Elevate: Shell & Chat hierarchy, border subtraction, cohesive states, and narrow polish. */
 .topbar {
-  border-bottom-color: color-mix(in srgb, var(--border) 60%, transparent);
+  border-bottom-color: color-mix(in srgb, var(--border) 50%, transparent);
 }
 
 .pills button.pill {
-  border: 1px solid color-mix(in srgb, var(--red-dim) 65%, var(--border));
-  background: color-mix(in srgb, var(--panel) 78%, transparent);
+  border: 1px solid color-mix(in srgb, var(--red-dim) 45%, var(--border));
+  background: color-mix(in srgb, var(--panel) 60%, transparent);
   font-weight: 500;
-  letter-spacing: 0.06em;
+  letter-spacing: 0.05em;
+}
+
+:root[data-theme="light"] .pills button.pill {
+  border-color: var(--border);
+  background: color-mix(in srgb, var(--panel) 85%, transparent);
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme]) .pills button.pill {
+    border-color: var(--border);
+    background: color-mix(in srgb, var(--panel) 85%, transparent);
+  }
 }
 
 @media (hover: hover) and (pointer: fine) {
@@ -12617,7 +12672,8 @@ fieldset.channel label {
 .pills button.pill:focus-visible {
   border-color: var(--red);
   background: var(--hover);
-  box-shadow: var(--red-glow);
+  outline: 2px solid var(--red);
+  outline-offset: 2px;
 }
 
 .activity-toggle,
@@ -12626,7 +12682,28 @@ fieldset.channel label {
   min-height: 32px;
   padding: 4px 12px;
   border: 1px solid color-mix(in srgb, var(--red-dim) 45%, var(--border));
-  background: color-mix(in srgb, var(--panel) 78%, transparent);
+  background: color-mix(in srgb, var(--panel) 60%, transparent);
+}
+
+.palette-open {
+  background: var(--panel);
+  border-color: color-mix(in srgb, var(--red-dim) 55%, var(--border));
+}
+
+:root[data-theme="light"] .activity-toggle,
+:root[data-theme="light"] .notice-toggle,
+:root[data-theme="light"] .palette-open {
+  border-color: var(--border);
+  background: var(--panel);
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme]) .activity-toggle,
+  :root:not([data-theme]) .notice-toggle,
+  :root:not([data-theme]) .palette-open {
+    border-color: var(--border);
+    background: var(--panel);
+  }
 }
 
 @media (hover: hover) and (pointer: fine) {
@@ -12645,6 +12722,8 @@ fieldset.channel label {
   border-color: var(--red);
   background: var(--hover);
   color: var(--text);
+  outline: 2px solid var(--red);
+  outline-offset: 2px;
 }
 
 .palette-open {
@@ -12683,7 +12762,7 @@ fieldset.channel label {
 }
 
 .rail {
-  border-right-color: color-mix(in srgb, var(--border) 60%, transparent);
+  border-right-color: color-mix(in srgb, var(--border) 48%, transparent);
 }
 
 .rail-section {
@@ -12711,18 +12790,50 @@ fieldset.channel label {
 }
 
 .rail button[aria-current="page"] {
-  border-color: color-mix(in srgb, var(--red) 45%, transparent);
+  border-color: color-mix(in srgb, var(--red) 34%, transparent);
+}
+
+:root[data-theme="light"] .rail button[aria-current="page"] {
+  background: color-mix(in srgb, var(--red) 10%, var(--panel));
+  color: var(--text);
+  border-color: color-mix(in srgb, var(--red) 28%, var(--border));
+  font-weight: 600;
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme]) .rail button[aria-current="page"] {
+    background: color-mix(in srgb, var(--red) 10%, var(--panel));
+    color: var(--text);
+    border-color: color-mix(in srgb, var(--red) 28%, var(--border));
+    font-weight: 600;
+  }
+}
+
+@media (hover: hover) and (pointer: fine) {
+  :root[data-theme="light"] .rail button[aria-current="page"]:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--red) 14%, var(--panel));
+    color: var(--text);
+    box-shadow: inset 2px 0 0 var(--amber);
+  }
+}
+
+@media (hover: hover) and (pointer: fine) and (prefers-color-scheme: light) {
+  :root:not([data-theme]) .rail button[aria-current="page"]:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--red) 14%, var(--panel));
+    color: var(--text);
+    box-shadow: inset 2px 0 0 var(--amber);
+  }
 }
 
 .rail button:focus-visible,
 .rail-advanced .rail-section-toggle:focus-visible {
   outline: 2px solid var(--red);
-  outline-offset: 1px;
+  outline-offset: 2px;
 }
 
 /* Chat Tabs & Hangout segmented control */
 .hangout-header {
-  border-bottom-color: color-mix(in srgb, var(--border) 60%, transparent);
+  border-bottom-color: color-mix(in srgb, var(--border) 50%, transparent);
 }
 
 .chat-tab:not([aria-selected="true"]) {
@@ -12740,8 +12851,38 @@ fieldset.channel label {
 }
 
 .chat-tab[aria-selected="true"] {
-  border-color: color-mix(in srgb, var(--red) 55%, transparent);
+  border-color: color-mix(in srgb, var(--red) 45%, transparent);
   font-weight: 600;
+}
+
+:root[data-theme="light"] .chat-tab[aria-selected="true"] {
+  background: color-mix(in srgb, var(--red) 10%, var(--panel));
+  color: var(--text);
+  border-color: color-mix(in srgb, var(--red) 28%, var(--border));
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme]) .chat-tab[aria-selected="true"] {
+    background: color-mix(in srgb, var(--red) 10%, var(--panel));
+    color: var(--text);
+    border-color: color-mix(in srgb, var(--red) 28%, var(--border));
+  }
+}
+
+@media (hover: hover) and (pointer: fine) {
+  :root[data-theme="light"] .chat-tab[aria-selected="true"]:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--red) 14%, var(--panel));
+    color: var(--text);
+    box-shadow: inset 0 -2px 0 var(--amber);
+  }
+}
+
+@media (hover: hover) and (pointer: fine) and (prefers-color-scheme: light) {
+  :root:not([data-theme]) .chat-tab[aria-selected="true"]:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--red) 14%, var(--panel));
+    color: var(--text);
+    box-shadow: inset 0 -2px 0 var(--amber);
+  }
 }
 
 .hangout-modes {
@@ -12774,13 +12915,39 @@ fieldset.channel label {
 
 .hangout-mode.on,
 .hangout-mode[aria-pressed="true"] {
-  border-color: color-mix(in srgb, var(--red) 55%, transparent);
+  border-color: color-mix(in srgb, var(--red) 45%, transparent);
+}
+
+:root[data-theme="light"] .hangout-mode.on,
+:root[data-theme="light"] .hangout-mode[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--red) 10%, var(--panel));
+  color: var(--text);
+  border-color: color-mix(in srgb, var(--red) 28%, var(--border));
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme]) .hangout-mode.on,
+  :root:not([data-theme]) .hangout-mode[aria-pressed="true"] {
+    background: color-mix(in srgb, var(--red) 10%, var(--panel));
+    color: var(--text);
+    border-color: color-mix(in srgb, var(--red) 28%, var(--border));
+  }
 }
 
 /* Chat lane: content leads, chrome recedes */
 .chat-frame .bubble.assistant {
   border-width: 1px;
-  border-color: color-mix(in srgb, var(--red) 42%, var(--border));
+  border-color: color-mix(in srgb, var(--red) 30%, var(--border));
+}
+
+:root[data-theme="light"] .chat-frame .bubble.assistant {
+  border-color: var(--border);
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme]) .chat-frame .bubble.assistant {
+    border-color: var(--border);
+  }
 }
 
 .chat-frame .bubble.user {
@@ -12866,7 +13033,40 @@ fieldset.channel label {
 .chat-frame .composer textarea,
 .code-tab .composer textarea {
   min-height: 44px;
-  border-color: color-mix(in srgb, var(--red) 68%, var(--border));
+  border-width: 1px;
+  border-color: color-mix(in srgb, var(--red-dim) 70%, var(--border));
+}
+
+:root[data-theme="light"] .chat-frame .composer textarea,
+:root[data-theme="light"] .code-tab .composer textarea {
+  border-color: var(--field-border);
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme]) .chat-frame .composer textarea,
+  :root:not([data-theme]) .code-tab .composer textarea {
+    border-color: var(--field-border);
+  }
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .chat-frame .composer textarea:hover:not(:disabled):not(:focus),
+  .code-tab .composer textarea:hover:not(:disabled):not(:focus) {
+    border-color: var(--red);
+  }
+}
+
+.chat-frame .composer textarea:focus-visible,
+.code-tab .composer textarea:focus-visible {
+  border-color: var(--red);
+  outline: 2px solid var(--red);
+  outline-offset: 1px;
+  box-shadow: var(--elev-2);
+}
+
+.chat-frame .composer button.cta,
+.code-tab .composer button.cta {
+  font-weight: 600;
 }
 
 .chat-frame .composer .attach-plus,
@@ -12997,7 +13197,21 @@ fieldset.channel label {
 .chat-frame.page-shell > .chat-left > .card,
 .chat-frame.page-shell > .chat-snapshot > .card {
   border-width: 1px;
-  border-color: color-mix(in srgb, var(--border) 75%, transparent);
+  border-color: color-mix(in srgb, var(--red-dim) 45%, var(--border));
+}
+
+:root[data-theme="light"] .chat-frame.page-shell > .chat-side > .card,
+:root[data-theme="light"] .chat-frame.page-shell > .chat-left > .card,
+:root[data-theme="light"] .chat-frame.page-shell > .chat-snapshot > .card {
+  border-color: var(--border);
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme]) .chat-frame.page-shell > .chat-side > .card,
+  :root:not([data-theme]) .chat-frame.page-shell > .chat-left > .card,
+  :root:not([data-theme]) .chat-frame.page-shell > .chat-snapshot > .card {
+    border-color: var(--border);
+  }
 }
 
 .side-glance > button.quiet {
