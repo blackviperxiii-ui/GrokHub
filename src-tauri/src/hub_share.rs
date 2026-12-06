@@ -558,6 +558,13 @@ impl HubShare {
         }
     }
 
+    /// Live host compute status for `MachineCard` / `/v1/fleet` (present when
+    /// Fleet share is active on a `T2+`/`T3+` AC host). Memory only.
+    pub fn compute_status(&self) -> Option<nyx_core::fleet::ComputeStatus> {
+        let sharing = lock(&self.hub).sharing;
+        nyx_agent::route::fleet_compute::os_door(self.config_dir()).compute_status(sharing)
+    }
+
     /// This hub's id and name, and the last machine card from each paired
     /// computer. Memory only.
     pub fn fleet(&self) -> (String, String, Vec<nyx_core::fleet::MachineCard>) {
