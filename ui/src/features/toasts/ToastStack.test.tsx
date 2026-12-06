@@ -145,4 +145,11 @@ describe("toast chrome", () => {
     expect(toastCss).toContain("border-left-color: var(--amber);");
     expect(toastCss).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
   });
+
+  it("anchors top-right below the topbar so toasts never cover the composer Send button", () => {
+    expect(toastCss).toContain("top: max(60px, 3.75rem);");
+    expect(toastCss).toContain("bottom: auto;");
+    expect(toastCss).not.toContain("bottom: 16px;");
+    expect(toastCss).not.toContain("bottom: calc(var(--tabbar)");
+  });
 });

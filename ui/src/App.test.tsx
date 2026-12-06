@@ -50,6 +50,7 @@ const api = vi.hoisted(() => ({
     return Promise.resolve(() => {});
   }),
   onLocalEngineEvent: vi.fn(() => Promise.resolve(() => {})),
+  onRemoteAlert: vi.fn(() => Promise.resolve(() => {})),
   onCompanionEvent: vi.fn((handler: (event: unknown) => void) => {
     companionHandlers.push(handler);
     return Promise.resolve(() => {});
@@ -63,6 +64,8 @@ const api = vi.hoisted(() => ({
   chipOutcome: vi.fn(() => Promise.resolve(true)),
   recordStatus: vi.fn<() => Promise<RecordStatus>>(() => Promise.resolve({ recording: null, listening: null, diagnosing: null, events: [] })),
   recordStop: vi.fn(() => Promise.resolve(false)),
+  getWakeWord: vi.fn(() => Promise.resolve({ phase: "off", listeningActive: false, voiceBusy: false, gameMuted: false })),
+  wakeWordAct: vi.fn(() => Promise.resolve({ phase: "off", listeningActive: false, voiceBusy: false, gameMuted: false })),
   getPrivacy: vi.fn(() => Promise.reject(new Error("not mocked"))),
   getPersonalities: vi.fn(() => Promise.reject(new Error("not mocked"))),
   // No avatar on the rail unless a test gives a profile.
