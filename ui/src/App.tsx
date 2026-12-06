@@ -17,6 +17,7 @@ import {
   onCompanionEvent,
   onHalt,
   onLocalEngineEvent,
+  onRemoteAlert,
   onSkillInstallOffer,
   onUpdateAvailable,
   saveDockLayout,
@@ -31,6 +32,7 @@ import {
   type DockLayout,
   type MemoryNotes,
   type Profile,
+  type RemoteAlert,
   type SkillInstallPreview,
 } from "./api";
 import { SkillInstallConfirm } from "./SkillInstallConfirm";
@@ -248,6 +250,9 @@ export function App() {
   const [goTo, setGoTo] = useState<{ section: Section; n: number; model?: string; targetText?: string }>();
   const [channelsFocus, setChannelsFocus] = useState(0);
   const [notices, setNotices] = useState<Notices>(NO_NOTICES);
+  const [notifPerm, setNotifPerm] = useState<NotificationPermission>(() =>
+    typeof Notification !== "undefined" ? Notification.permission : "denied",
+  );
   const [open, setOpen] = useState<{ id: string; n: number }>();
   /** Open a Code project session in the agent window (not Hangout Chat). */
   const [codeOpen, setCodeOpen] = useState<{ id: string; n: number }>();
@@ -608,6 +613,46 @@ export function App() {
       stop?.();
     };
   }, [notifyRun]);
+  useEffect(() => {
+    let dropped = false;
+    let stop: (() => void) | undefined;
+    void onRemoteAlert((alert: RemoteAlert) => {
+      if (dropped) return;
+      const action = alert.conversationId
+        ? { kind: "chat" as const, label: "Open chat", id: alert.conversationId }
+        : undefined;
+      notify(alert.kind === "needs_you" ? "info" : "success", alert.body, action, alert.title);
+      if (
+        caps.remote &&
+        typeof Notification !== "undefined" &&
+        Notification.permission === "granted"
+      ) {
+        const targetUrl = alert.url || "/";
+        if (typeof navigator !== "undefined" && "serviceWorker" in navigator) {
+          void navigator.serviceWorker.ready
+            .then((reg) =>
+              reg.showNotification(alert.title, {
+                body: alert.body,
+                tag: alert.id,
+                data: { url: targetUrl, conversationId: alert.conversationId },
+              }),
+            )
+            .catch(() => {
+              new Notification(alert.title, { body: alert.body, tag: alert.id });
+            });
+        } else {
+          new Notification(alert.title, { body: alert.body, tag: alert.id });
+        }
+      }
+    }).then((unlisten) => {
+      if (dropped) unlisten();
+      else stop = unlisten;
+    });
+    return () => {
+      dropped = true;
+      stop?.();
+    };
+  }, [caps.remote, notify]);
   /** A fresh conversation, as the chat's own New chat button starts. */
   const newChat = useCallback(() => {
     setPrefill((now) => ({ text: "", n: (now?.n ?? 0) + 1, conversationId: newConversationId() }));
@@ -1122,6 +1167,18 @@ export function App() {
               }
               onLive={setRecLive}
             />
+          )}
+          {caps.remote && notifPerm === "default" && (
+            <button
+              type="button"
+              className="quiet alerts-enable"
+              onClick={() => {
+                if (typeof Notification === "undefined") return;
+                void Notification.requestPermission().then(setNotifPerm);
+              }}
+            >
+              Enable alerts
+            </button>
           )}
           <NoticeBell
             notices={notices}

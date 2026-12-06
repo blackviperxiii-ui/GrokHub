@@ -44,6 +44,20 @@ const REPLAY: usize = 4096;
 const STREAM_QUEUE: usize = REPLAY + 64;
 /// Sent instead of the missed frames when they are older than [`REPLAY`].
 pub const GAP_EVENT: &str = "remote://gap";
+/// Private local-first alert emitted on SSE when a Needs-you card opens or a run ends.
+pub const ALERT_EVENT: &str = "remote://alert";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAlert {
+    pub id: String,
+    /// `"needs_you"`, `"run_done"`, or `"run_error"`.
+    pub kind: String,
+    pub title: String,
+    pub body: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<String>,
+}
 /// How long the pairing code lasts with no paired browser calling, opening a
 /// stream or getting a chat event. Keep in step with `WEB_OFF_NOTE` in
 /// ui/src/WebAccess.tsx.
@@ -192,6 +206,9 @@ pub const WEB_COMMANDS: &[&str] = &[
     // Chips read and teach chip memory only; a tap acts on the page.
     "quick_chips",
     "chip_outcome",
+    // Scoped remote voice push-to-talk and bounded TTS reply audio.
+    "transcribe_remote",
+    "speak_remote",
 ];
 
 pub fn web_command(name: &str) -> bool {
@@ -203,6 +220,7 @@ pub enum Route {
     Hello,
     Events,
     Remember,
+    Tts,
     Call(String),
     /// Companion endpoint proxied over loopback to `NodeHost` (`/node/v1/*`, never `/mcp/*`).
     Node(String),
@@ -229,7 +247,8 @@ pub fn route(method: &Method, url: &str) -> Route {
             (Method::Get, "/hello") => Route::Hello,
             (Method::Get, "/events") => Route::Events,
             (Method::Post, "/remember") => Route::Remember,
-            (_, "/hello" | "/events" | "/remember") => Route::Wrong(405),
+            (Method::Post, "/tts") => Route::Tts,
+            (_, "/hello" | "/events" | "/remember" | "/tts") => Route::Wrong(405),
             (Method::Post, _) => match rest.strip_prefix("/call/") {
                 Some(name) if !name.is_empty() => Route::Call(name.to_string()),
                 _ => Route::Wrong(404),
@@ -525,6 +544,8 @@ pub struct WebAccess {
     remembered: Arc<Mutex<crate::remote_devices::RememberedStore>>,
     /// Config directory where `web-access/remembered-phones.json` lives.
     store_dir: Mutex<Option<PathBuf>>,
+    /// Deduplication set for emitted remote alert ids.
+    sent_alerts: Mutex<HashSet<String>>,
 }
 
 impl WebAccess {
@@ -752,8 +773,42 @@ impl WebAccess {
             .clear();
     }
 
+    /// Emits a scoped `remote://alert` notification on active paired SSE streams.
+    /// Returns false if web access is off, already sent, or scoped to an unowned chat.
+    pub fn notify_alert(&self, alert: &RemoteAlert) -> bool {
+        if self
+            .running
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_none()
+        {
+            return false;
+        }
+        if let Some(chat) = alert.conversation_id.as_deref() {
+            if !chat.is_empty() && !self.owns(chat) {
+                return false;
+            }
+        }
+        {
+            let mut seen = self.sent_alerts.lock().unwrap_or_else(|e| e.into_inner());
+            if !seen.insert(alert.id.clone()) {
+                return false;
+            }
+            if seen.len() > 512 {
+                seen.clear();
+                seen.insert(alert.id.clone());
+            }
+        }
+        let payload = serde_json::to_value(alert).unwrap_or(Value::Null);
+        let mut streams = self.streams.lock().unwrap_or_else(|e| e.into_inner());
+        let delivered = streams.send(ALERT_EVENT, &payload);
+        drop(streams);
+        delivered
+    }
+
     /// Hands an event to every paired browser, and keeps it for a tab that
-    /// is reconnecting.
+    /// is reconnecting. Also emits scoped `remote://alert` frames for
+    /// Needs-you asks and completed runs on web-owned chats.
     pub fn broadcast(&self, event: &str, payload: &str) {
         let mut streams = self.streams.lock().unwrap_or_else(|e| e.into_inner());
         let payload: Value = serde_json::from_str(payload).unwrap_or(Value::Null);
@@ -767,6 +822,7 @@ impl WebAccess {
             return;
         }
         let delivered = streams.send(event, &payload);
+        let seq = streams.last;
         drop(streams);
         // A browser getting its chat's events is using the pairing.
         if delivered {
@@ -777,6 +833,11 @@ impl WebAccess {
                 .as_ref()
             {
                 run.pairing.lock().unwrap_or_else(|e| e.into_inner()).used = Instant::now();
+            }
+        }
+        if event == "chat://event" {
+            if let Some(alert) = chat_alert_from_event(chat, &payload["event"], seq) {
+                let _ = self.notify_alert(&alert);
             }
         }
     }
@@ -1015,7 +1076,7 @@ fn handle(mut req: Request, job: &Job, slot: Slot) {
     let paired = paired_code || remembered_hit;
     match route(req.method(), req.url()) {
         Route::Hello => send_json(req, 200, &json!({ "kind": KIND, "version": VERSION })),
-        Route::Events | Route::Remember if !paired => refuse(req),
+        Route::Events | Route::Remember | Route::Tts if !paired => refuse(req),
         Route::Events => {
             // A stream lasts as long as the tab; it doesn't hold a call's place.
             drop(slot);
@@ -1055,6 +1116,48 @@ fn handle(mut req: Request, job: &Job, slot: Slot) {
                 200,
                 &json!({ "ok": true, "token": token, "device": view }),
             );
+        }
+        Route::Tts => {
+            let mut body = Vec::new();
+            let read = req.as_reader().take(16 * 1024 + 1).read_to_end(&mut body);
+            if read.is_err() || body.len() > 16 * 1024 {
+                return send_json(
+                    req,
+                    413,
+                    &json!({ "ok": false, "error": "That TTS request is too big." }),
+                );
+            }
+            let Ok(args) = serde_json::from_slice::<Value>(&body) else {
+                return send_json(req, 400, &json!({ "ok": false, "error": "Bad TTS JSON." }));
+            };
+            match (job.dispatch)("speak_remote", args) {
+                Ok(spoken) => {
+                    use base64::Engine as _;
+                    let mime = spoken["mime"].as_str().unwrap_or("audio/mpeg");
+                    let audio_b64 = spoken["audio"].as_str().unwrap_or_default();
+                    let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(audio_b64)
+                    else {
+                        return send_json(
+                            req,
+                            500,
+                            &json!({ "ok": false, "error": "Malformed speech audio." }),
+                        );
+                    };
+                    let mut res = Response::from_data(bytes).with_status_code(200);
+                    for (name, value) in [
+                        ("Content-Type", mime),
+                        ("Cache-Control", "no-store"),
+                        ("X-Content-Type-Options", "nosniff"),
+                        ("Referrer-Policy", "no-referrer"),
+                    ] {
+                        if let Some(h) = header(name, value) {
+                            res.add_header(h);
+                        }
+                    }
+                    let _ = req.respond(res);
+                }
+                Err(error) => send_json(req, 400, &json!({ "ok": false, "error": error })),
+            }
         }
         Route::Call(_) if !paired => refuse(req),
         Route::Call(command) => {
@@ -1305,6 +1408,60 @@ fn send_json(req: Request, status: u16, body: &Value) {
         "application/json",
         &[],
     );
+}
+
+fn chat_alert_from_event(chat: &str, event: &Value, seq: u64) -> Option<RemoteAlert> {
+    let kind = event["kind"].as_str()?;
+    match kind {
+        "permission" => {
+            let call_id = event["id"].as_str().unwrap_or_default();
+            let title = event["title"].as_str().unwrap_or("Approval needed");
+            let action = event["action"].as_str().unwrap_or("");
+            Some(RemoteAlert {
+                id: format!("perm:{chat}:{call_id}"),
+                kind: "needs_you".to_string(),
+                title: format!("Needs you: {title}"),
+                body: action.to_string(),
+                conversation_id: Some(chat.to_string()),
+            })
+        }
+        "elicit" => {
+            let call_id = event["id"].as_str().unwrap_or_default();
+            let title = event["title"].as_str().unwrap_or("Input needed");
+            let message = event["message"].as_str().unwrap_or("");
+            Some(RemoteAlert {
+                id: format!("elicit:{chat}:{call_id}"),
+                kind: "needs_you".to_string(),
+                title: format!("Needs you: {title}"),
+                body: message.to_string(),
+                conversation_id: Some(chat.to_string()),
+            })
+        }
+        "done" => {
+            let stop = event["stop"].as_str().unwrap_or("");
+            if stop == "cancelled" || stop == crate::agent::HALTED {
+                return None;
+            }
+            Some(RemoteAlert {
+                id: format!("done:{chat}:{seq}"),
+                kind: "run_done".to_string(),
+                title: "Reply finished".to_string(),
+                body: "Response is ready.".to_string(),
+                conversation_id: Some(chat.to_string()),
+            })
+        }
+        "error" => {
+            let msg = event["message"].as_str().unwrap_or("Run failed.");
+            Some(RemoteAlert {
+                id: format!("err:{chat}:{seq}"),
+                kind: "run_error".to_string(),
+                title: "Reply failed".to_string(),
+                body: msg.to_string(),
+                conversation_id: Some(chat.to_string()),
+            })
+        }
+        _ => None,
+    }
 }
 
 fn refuse(req: Request) {
@@ -1895,7 +2052,7 @@ mod tests {
     /// its own handler list, so a new one is refused the day it is added.
     #[test]
     fn only_the_reviewed_commands_are_on_the_web_list() {
-        const REVIEWED: [&str; 110] = [
+        const REVIEWED: [&str; 112] = [
             "add_automation",
             "add_memory",
             "add_personal_fact",
@@ -1992,10 +2149,12 @@ mod tests {
             "set_memory_writes",
             "sign_out_connector",
             "slash_hits",
+            "speak_remote",
             "stage_attachment",
             "steer_chat",
             "stop_task",
             "tidy_memory_ledger",
+            "transcribe_remote",
             "undo_forget_memory_row",
             "workboard_act",
             "workboard_add",
@@ -3102,5 +3261,196 @@ mod tests {
 
         restarted.stop();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn voice_ptt_and_tts_stream_enforce_scoping_and_bounds() {
+        assert!(web_command("transcribe_remote"));
+        assert!(web_command("speak_remote"));
+
+        let access = WebAccess::default();
+        let dispatch: Dispatch = Arc::new(|command, args| match command {
+            "transcribe_remote" => {
+                let wav = args["wav"].as_str().unwrap_or("");
+                if wav.len() / 4 * 3 > crate::voice::REMOTE_WAV_MAX + 3 {
+                    Err(crate::voice::TOO_BIG.into())
+                } else {
+                    Ok(json!({ "words": "hello from phone", "line": null }))
+                }
+            }
+            "speak_remote" => {
+                use base64::Engine as _;
+                let text = args["text"].as_str().unwrap_or("");
+                if text.trim().is_empty() {
+                    return Err("Nothing to speak.".into());
+                }
+                Ok(json!({
+                    "mime": "audio/wav",
+                    "audio": base64::engine::general_purpose::STANDARD.encode(b"RIFFdemo"),
+                    "line": null
+                }))
+            }
+            _ => Err(format!("unexpected {command}")),
+        });
+        let view = access
+            .start(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                0,
+                None,
+                dispatch,
+                Arc::new(|_| None),
+            )
+            .expect("starts");
+        let port: u16 = view
+            .links
+            .last()
+            .and_then(|l| l.strip_prefix("http://127.0.0.1:"))
+            .and_then(|l| l.split('/').next())
+            .and_then(|p| p.parse().ok())
+            .expect("port");
+
+        // Unauthenticated /remote/v1/tts is refused (401).
+        let unauth_body = r#"{"text":"hi"}"#;
+        let mut unauth = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        write!(
+            unauth,
+            "POST /remote/v1/tts HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{unauth_body}",
+            unauth_body.len()
+        )
+        .unwrap();
+        let mut unauth_resp = String::new();
+        unauth.read_to_string(&mut unauth_resp).unwrap();
+        assert!(unauth_resp.starts_with("HTTP/1.1 401") || unauth_resp.starts_with("HTTP/1.0 401"));
+
+        // Authenticated /remote/v1/tts returns audio bytes cleanly.
+        let body = r#"{"text":"hello phone","conversationId":"c-phone"}"#;
+        let mut tts = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        write!(
+            tts,
+            "POST /remote/v1/tts HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            view.code,
+            body.len()
+        )
+        .unwrap();
+        let mut raw = Vec::new();
+        tts.read_to_end(&mut raw).unwrap();
+        let raw_text = String::from_utf8_lossy(&raw);
+        assert!(raw_text.contains("HTTP/1.1 200") || raw_text.contains("HTTP/1.0 200"));
+        assert!(raw_text
+            .to_ascii_lowercase()
+            .contains("content-type: audio/wav"));
+        assert!(raw_text.ends_with("RIFFdemo"));
+
+        // Scoped transcribe_remote works when paired and rejects oversized WAV payloads.
+        let (st_ok, ok_json) = call_as(
+            port,
+            "transcribe_remote",
+            &view.code,
+            FIREFOX_ANDROID,
+            r#"{"wav":"UklGRg==","conversationId":"c-phone"}"#,
+        );
+        assert_eq!(st_ok, 200);
+        assert_eq!(ok_json["ok"], json!(true));
+        assert_eq!(ok_json["value"]["words"], json!("hello from phone"));
+
+        // Exceeding MAX_BODY triggers 413 Request Too Large before dispatch.
+        let huge = format!(r#"{{"wav":"{}"}}"#, "A".repeat(MAX_BODY + 64));
+        let (st_big, _) = call_as(
+            port,
+            "transcribe_remote",
+            &view.code,
+            FIREFOX_ANDROID,
+            &huge,
+        );
+        assert_eq!(st_big, 413);
+
+        access.stop();
+    }
+
+    #[test]
+    fn needs_you_and_run_done_emit_scoped_remote_alerts_over_sse() {
+        let access = WebAccess::default();
+        let view = access
+            .start(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                0,
+                None,
+                Arc::new(|_, _| Ok(Value::Null)),
+                Arc::new(|_| None),
+            )
+            .expect("starts");
+        let port: u16 = view
+            .links
+            .last()
+            .and_then(|l| l.strip_prefix("http://127.0.0.1:"))
+            .and_then(|l| l.split('/').next())
+            .and_then(|p| p.parse().ok())
+            .expect("port");
+
+        access.adopt("web-chat-1");
+        let mut sock = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        let _ = sock.set_read_timeout(Some(Duration::from_secs(5)));
+        write!(
+            sock,
+            "GET /remote/v1/events HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\n\r\n",
+            view.code
+        )
+        .unwrap();
+        let mut lines = BufReader::new(sock);
+        let mut line = String::new();
+        while line != ": open\n" {
+            line.clear();
+            lines.read_line(&mut line).expect("sse open");
+        }
+
+        // Desktop-only chat event must NOT emit a remote alert.
+        access.broadcast(
+            "chat://event",
+            &json!({
+                "conversationId": "desktop-private",
+                "event": { "kind": "permission", "id": "p0", "title": "Secret", "action": "ls" }
+            })
+            .to_string(),
+        );
+        assert!(!access.notify_alert(&RemoteAlert {
+            id: "perm:desktop-private:p0".into(),
+            kind: "needs_you".into(),
+            title: "Needs you".into(),
+            body: "Secret".into(),
+            conversation_id: Some("desktop-private".into()),
+        }));
+
+        // Web-owned chat Needs-you permission card DOES emit remote://alert.
+        access.broadcast(
+            "chat://event",
+            &json!({
+                "conversationId": "web-chat-1",
+                "event": { "kind": "permission", "id": "p1", "title": "Run shell", "action": "npm test" }
+            })
+            .to_string(),
+        );
+        // Web-owned chat Done emits run_done alert.
+        access.broadcast(
+            "chat://event",
+            &json!({
+                "conversationId": "web-chat-1",
+                "event": { "kind": "done", "stop": "end_turn" }
+            })
+            .to_string(),
+        );
+
+        let mut collected = String::new();
+        while !collected.contains("run_done") {
+            line.clear();
+            lines.read_line(&mut line).expect("sse frame");
+            collected.push_str(&line);
+        }
+        assert!(collected.contains("remote://alert"));
+        assert!(collected.contains("needs_you"));
+        assert!(collected.contains("Run shell"));
+        assert!(collected.contains("run_done"));
+        assert!(!collected.contains("desktop-private"));
+
+        access.stop();
     }
 }

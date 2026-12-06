@@ -771,7 +771,7 @@ static HUSHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(
 const HUSHED: &str = "That reply was stopped.";
 
 /// Hushes so far; a piece notes this when the page asks for it.
-fn hushes() -> u64 {
+pub(crate) fn hushes() -> u64 {
     HUSHES.load(std::sync::atomic::Ordering::SeqCst)
 }
 
