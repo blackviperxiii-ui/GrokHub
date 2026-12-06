@@ -116,4 +116,41 @@ describe("WebAccess", () => {
       await screen.findByText("Web access couldn't start on port 4620: address in use"),
     ).toBeInTheDocument();
   });
+
+  it("renders one-scan QR SVG and switches between LAN and Tailscale targets", async () => {
+    const lanSvg = "<svg xmlns='http://www.w3.org/2000/svg'><rect id='lan'/></svg>";
+    const tsSvg = "<svg xmlns='http://www.w3.org/2000/svg'><rect id='ts'/></svg>";
+    api.getWebAccess.mockResolvedValue({
+      on: true,
+      code: ON.code,
+      links: [
+        "https://192.168.1.20:4620/#code=0123456789abcdef0123456789abcdef0123456789abcdef",
+        "https://100.104.28.72:4620/#code=0123456789abcdef0123456789abcdef0123456789abcdef",
+        "http://127.0.0.1:41873/#code=0123456789abcdef0123456789abcdef0123456789abcdef",
+      ],
+      fingerprint: PRINT,
+      qrSvg: lanSvg,
+      targets: [
+        {
+          label: "LAN",
+          url: "https://192.168.1.20:4620/#code=0123456789abcdef0123456789abcdef0123456789abcdef",
+          qrSvg: lanSvg,
+        },
+        {
+          label: "Tailscale",
+          url: "https://100.104.28.72:4620/#code=0123456789abcdef0123456789abcdef0123456789abcdef",
+          qrSvg: tsSvg,
+        },
+      ],
+    });
+    render(<WebAccess />);
+    const qrImg = await screen.findByRole("img", { name: /QR code to open .* over LAN/i });
+    expect(qrImg.getAttribute("src")).toContain(encodeURIComponent(lanSvg));
+    expect(screen.getByText(/Scan with your phone's camera to open and pair over LAN\./)).toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("tab", { name: "Tailscale" }));
+    const tsImg = await screen.findByRole("img", { name: /QR code to open .* over Tailscale/i });
+    expect(tsImg.getAttribute("src")).toContain(encodeURIComponent(tsSvg));
+    expect(screen.getByText(/Scan with your phone's camera to open and pair over Tailscale\./)).toBeInTheDocument();
+  });
 });

@@ -1,6 +1,6 @@
 import { errorText } from "./errorText";
 import { useEffect, useState } from "react";
-import { getWebAccess, setWebAccess, type WebAccess as Shape } from "./api";
+import { getWebAccess, setWebAccess, type WebAccess as Shape, type WebAccessTarget } from "./api";
 import { PRODUCT_NAME } from "./brand";
 import { usePoll } from "./features/poll/usePoll";
 
@@ -16,10 +16,19 @@ export const WEB_OFF_NOTE =
 /** How often Settings re-reads the code, so a renewed one shows here. */
 export const REFRESH_MS = 30_000;
 
+function resolveTargets(web: Shape): WebAccessTarget[] {
+  if (web.targets && web.targets.length > 0) return web.targets;
+  if (web.qrSvg && web.links.length > 0) {
+    return [{ label: "LAN", url: web.links[0], qrSvg: web.qrSvg }];
+  }
+  return [];
+}
+
 /** Settings → Web access: serve the web app on this computer's network. */
 export function WebAccess() {
   const [web, setWeb] = useState<Shape | null>(null);
   const [note, setNote] = useState<string | null>(null);
+  const [selectedLabel, setSelectedLabel] = useState<string>("LAN");
 
   useEffect(() => {
     getWebAccess().then(setWeb, (err) => setNote(errorText(err)));
@@ -41,6 +50,9 @@ export function WebAccess() {
     }
   }
 
+  const targets = web?.on ? resolveTargets(web) : [];
+  const activeTarget = targets.find((t) => t.label === selectedLabel) ?? targets[0] ?? null;
+
   return (
     <div className="web-access" aria-label="Web access" role="group">
       <h2>
@@ -49,13 +61,46 @@ export function WebAccess() {
       <p className="note">{WEB_NOTE}</p>
       {web?.on ? (
         <>
+          {activeTarget?.qrSvg && (
+            <figure className="web-access-qr" aria-label="Phone pairing QR code">
+              {targets.length > 1 && (
+                <div className="web-access-targets" role="tablist" aria-label="Network target">
+                  {targets.map((target) => (
+                    <button
+                      key={`${target.label}:${target.url}`}
+                      type="button"
+                      role="tab"
+                      className={target.label === activeTarget.label ? "web-target-btn active" : "web-target-btn quiet"}
+                      aria-selected={target.label === activeTarget.label}
+                      onClick={() => setSelectedLabel(target.label)}
+                    >
+                      {target.label}
+                    </button>
+                  ))}
+                </div>
+              )}
+              <img
+                src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(activeTarget.qrSvg)}`}
+                alt={`QR code to open ${PRODUCT_NAME} over ${activeTarget.label} and pair your phone`}
+                width={200}
+                height={200}
+              />
+              <figcaption className="note">
+                Scan with your phone's camera to open and pair over {activeTarget.label}.
+              </figcaption>
+            </figure>
+          )}
           <p>Open this link in a browser on the same network:</p>
           <ul className="links">
-            {web.links.map((link) => (
-              <li key={link}>
-                <code>{link}</code>
-              </li>
-            ))}
+            {web.links.map((link) => {
+              const target = targets.find((t) => t.url === link);
+              return (
+                <li key={link}>
+                  {target && <span className="web-access-target-badge">{target.label}</span>}{" "}
+                  <code>{link}</code>
+                </li>
+              );
+            })}
           </ul>
           <p>
             Or open the address without <code>#code=…</code> and enter the pairing code{" "}

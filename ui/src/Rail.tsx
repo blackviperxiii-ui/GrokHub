@@ -135,7 +135,10 @@ export function Rail({
           aria-description={pinHint}
           aria-current={view === name ? "page" : undefined}
           data-mobile-nav={name === "settings" || mobileViews.has(name) ? "true" : undefined}
-          onClick={() => onOpen(name)}
+          onClick={() => {
+            if (phoneRail) setMoreOpen(false);
+            onOpen(name);
+          }}
           onContextMenu={onContext}
         >
           <TabIcon view={name} size={20} />
@@ -176,7 +179,15 @@ export function Rail({
             </button>
           </Tooltip>
         )}
-        {moreOpen && overflow.map(renderSection)}
+        {moreOpen && (
+          <div
+            className={phoneRail ? "rail-overflow-sheet" : "rail-overflow"}
+            role={phoneRail ? "region" : undefined}
+            aria-label={phoneRail ? "More views" : undefined}
+          >
+            {overflow.map(renderSection)}
+          </div>
+        )}
         {phoneExtras.map((name) => renderItem(name))}
         {slot && renderItem(slot)}
       </div>

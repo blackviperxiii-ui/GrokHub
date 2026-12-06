@@ -1554,3 +1554,9 @@
   align-self: flex-start;
   margin-top: var(--space-4);
 }
+
+@media (max-width: 600px) {
+  .agents.page-shell .agents-head .page-head {
+    flex: none;
+  }
+}

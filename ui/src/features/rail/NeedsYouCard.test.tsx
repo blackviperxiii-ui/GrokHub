@@ -65,4 +65,17 @@ describe("NeedsYouCard", () => {
     );
     expect(screen.queryByRole("region", { name: "Needs you" })).toBeNull();
   });
+
+  it("renders inline on phone/remote and invokes quick approve and deny answers", () => {
+    const notices = collectNeedsYou(ITEMS);
+    const onJump = vi.fn();
+    const onAnswer = vi.fn();
+    render(<NeedsYouCard inline notices={notices} onJump={onJump} onAnswer={onAnswer} />);
+
+    expect(screen.getByRole("region", { name: "Needs you" })).toHaveClass("needs-you-inline");
+    fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+    expect(onAnswer).toHaveBeenCalledWith(notices[0], true);
+    fireEvent.click(screen.getByRole("button", { name: "Deny" }));
+    expect(onAnswer).toHaveBeenCalledWith(notices[0], false);
+  });
 });
