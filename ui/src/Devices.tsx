@@ -650,26 +650,6 @@ export function Devices({
           </button>
         </div>
       )}
-      <div className="devices-overview">
-        <div className="card device" aria-label="This computer">
-          <div className="card-title">{devices?.computer ?? "This computer"}</div>
-          <div className="card-status">This computer</div>
-          {devices?.on && devices.lan && <div className="card-detail-line">{devices.lan}</div>}
-        </div>
-        <div className="card device" aria-label="Web access">
-          <div className="card-title">Web access</div>
-          <div className="card-status">
-            {devices === null ? (devicesError ? "Couldn't load" : "Checking…") : devices.on ? "On" : "Off"}
-          </div>
-          {onOpenWebAccess && (
-            <div className="card-buttons">
-              <button type="button" className="quiet" onClick={onOpenWebAccess}>
-                Open Web access settings
-              </button>
-            </div>
-          )}
-        </div>
-      </div>
       <section className="devices-section" aria-label="Share with another computer">
         <h2>Share with another computer</h2>
         <p className="note">{SHARE_NOTE}</p>
@@ -811,27 +791,26 @@ export function Devices({
         <JoinCard scanKey={scanKey} />
         <FleetLinksCard />
       </section>
-      <section className="devices-section" aria-label="Companions section">
-        <h2>Companions</h2>
-        <p className="note">{COMPANIONS_NOTE}</p>
-        <CompanionsCard />
-      </section>
-      <section className="devices-section" aria-label="Run a task on this PC">
-        <h2>Run a task on this PC</h2>
-        <p className="note">{RUN_NOTE}</p>
-        <textarea
-          aria-label="Task for this PC"
-          rows={3}
-          placeholder="What should this computer do?"
-          value={task}
-          onChange={(e) => setTask(e.target.value)}
-        />
-        <div className="card-buttons">
-          <button type="button" disabled={!task.trim() || !onRun} onClick={runHere}>
-            Run it here
-          </button>
+      <div className="devices-overview">
+        <div className="card device" aria-label="This computer">
+          <div className="card-title">{devices?.computer ?? "This computer"}</div>
+          <div className="card-status">This computer</div>
+          {devices?.on && devices.lan && <div className="card-detail-line">{devices.lan}</div>}
         </div>
-      </section>
+        <div className="card device" aria-label="Web access">
+          <div className="card-title">Web access</div>
+          <div className="card-status">
+            {devices === null ? (devicesError ? "Couldn't load" : "Checking…") : devices.on ? "On" : "Off"}
+          </div>
+          {onOpenWebAccess && (
+            <div className="card-buttons">
+              <button type="button" className="quiet" onClick={onOpenWebAccess}>
+                Open Web access settings
+              </button>
+            </div>
+          )}
+        </div>
+      </div>
       <section className="devices-section" aria-label="Paired browsers section">
         <h2>Paired browsers</h2>
         <p className="note">{DEVICES_NOTE}</p>
@@ -863,6 +842,32 @@ export function Devices({
           </button>
         </div>
       </section>
+      <details className="devices-more" aria-label="More">
+        <summary>More</summary>
+        <div className="devices-more-body">
+          <section className="devices-section" aria-label="Companions section">
+            <h2>Companions</h2>
+            <p className="note">{COMPANIONS_NOTE}</p>
+            <CompanionsCard />
+          </section>
+          <section className="devices-section" aria-label="Run a task on this PC">
+            <h2>Run a task on this PC</h2>
+            <p className="note">{RUN_NOTE}</p>
+            <textarea
+              aria-label="Task for this PC"
+              rows={3}
+              placeholder="What should this computer do?"
+              value={task}
+              onChange={(e) => setTask(e.target.value)}
+            />
+            <div className="card-buttons">
+              <button type="button" disabled={!task.trim() || !onRun} onClick={runHere}>
+                Run it here
+              </button>
+            </div>
+          </section>
+        </div>
+      </details>
     </PageShell>
   );
 }

@@ -10,6 +10,7 @@ import {
   type UsageTokens,
 } from "./api";
 import { ago } from "./Devices";
+import { detectCodingPlans } from "./features/fleet/detectedTools";
 import { startPoll } from "./features/poll/startPoll";
 import { UsageMeter } from "./Progress";
 import { PageShell } from "./LayoutPrimitives";
@@ -395,7 +396,6 @@ export function Fleet({ shown = true }: { shown?: boolean }) {
   const [rows, setRows] = useState<FleetRow[] | null>(null);
   const [machinesFailed, setMachinesFailed] = useState(false);
   const [usageFailed, setUsageFailed] = useState(false);
-  const [rowsFailed, setRowsFailed] = useState(false);
   const [now, setNow] = useState(() => Date.now());
   const [busy, setBusy] = useState(false);
   const { note, fail, clear } = useNote();
@@ -441,12 +441,10 @@ export function Fleet({ shown = true }: { shown?: boolean }) {
       (next) => {
         if (seq !== rowsSeq.current) return;
         setRows(next);
-        setRowsFailed(false);
         setNow(Date.now());
       },
       (err) => {
         if (seq !== rowsSeq.current) return;
-        setRowsFailed(true);
         fail(err);
       },
     );
@@ -486,7 +484,6 @@ export function Fleet({ shown = true }: { shown?: boolean }) {
       const next = await setFleetRow(row);
       rowsSeq.current += 1;
       setRows(next);
-      setRowsFailed(false);
       setNow(Date.now());
       clear();
       return true;
@@ -497,6 +494,7 @@ export function Fleet({ shown = true }: { shown?: boolean }) {
   }
 
   const onlineCount = machines?.filter((m) => m.online).length ?? 0;
+  const detected = detectCodingPlans({ usage, rows });
 
   return (
     <PageShell className="devices fleet" aria-label="Fleet">
@@ -518,36 +516,23 @@ export function Fleet({ shown = true }: { shown?: boolean }) {
         </div>
         <Machines machines={machines} failed={machinesFailed} now={now} />
       </section>
-      <section className="fleet-section" aria-labelledby="fleet-plans-head">
-        <div className="fleet-section-head">
-          <h2 id="fleet-plans-head">Coding plans</h2>
-          {rows !== null && <span className="fleet-section-meta">{2 + rows.length} plans</span>}
-        </div>
-        <div className="fleet-plans">
-          <Claude usage={usage} failed={usageFailed} now={now} />
-          <Grok usage={usage} failed={usageFailed} now={now} />
-          {rows === null ? (
-            rowsFailed ? (
-              <div className="card device" aria-label="Manual coding plans">
-                <div className="card-status">Unavailable</div>
-              </div>
-            ) : (
-              <>
-                <div className="card device" aria-busy="true" aria-label="Loading coding plan">
-                  <div className="fleet-skel fleet-skel--short" aria-hidden="true" />
-                  <CardSkeleton />
-                </div>
-                <div className="card device" aria-busy="true" aria-label="Loading coding plan">
-                  <div className="fleet-skel fleet-skel--short" aria-hidden="true" />
-                  <CardSkeleton />
-                </div>
-              </>
-            )
-          ) : (
-            rows.map((row) => <ManualCard key={row.id} row={row} now={now} onSave={save} />)
-          )}
-        </div>
-      </section>
+      {detected.any && (
+        <section className="fleet-section" aria-labelledby="fleet-plans-head">
+          <div className="fleet-section-head">
+            <h2 id="fleet-plans-head">Coding plans</h2>
+            <span className="fleet-section-meta">
+              {detected.count} {detected.count === 1 ? "plan" : "plans"}
+            </span>
+          </div>
+          <div className="fleet-plans">
+            {detected.claude && <Claude usage={usage} failed={usageFailed} now={now} />}
+            {detected.grok && <Grok usage={usage} failed={usageFailed} now={now} />}
+            {detected.visibleRows.map((row) => (
+              <ManualCard key={row.id} row={row} now={now} onSave={save} />
+            ))}
+          </div>
+        </section>
+      )}
     </PageShell>
   );
 }
