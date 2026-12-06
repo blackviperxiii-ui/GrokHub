@@ -77,6 +77,8 @@ import {
   reviewLine,
   secretLine,
   sessionCommitsLine,
+  STOP_ALL_TEXT,
+  stopAllQuestion,
   taskProgress,
   taskRoute,
   TASKS_EMPTY,
@@ -369,14 +371,44 @@ describe("Agents", () => {
     expect(screen.queryByRole("button", { name: "Stop all" })).toBeNull();
   });
 
-  it("Stop all stops every task of the chat", async () => {
+  it("Stop all asks before stopping, Keep cancels, and confirming stops every task", async () => {
     api.getQueue.mockResolvedValue(QUEUE);
     api.stopTask.mockResolvedValue({ tasks: [], todos: [] });
     render(<Agents conversationId="shell-c1" onOpenChat={() => {}} />);
 
     await userEvent.click(await screen.findByRole("button", { name: "Stop all" }));
+    expect(api.stopTask).not.toHaveBeenCalled();
+
+    const dialog = screen.getByRole("alertdialog", { name: stopAllQuestion(2) });
+    expect(dialog).toHaveTextContent(`Stop 2 running helpers?${STOP_ALL_TEXT}Stop allKeep`);
+    const keep = within(dialog).getByRole("button", { name: "Keep" });
+    expect(keep).toHaveFocus();
+    await userEvent.click(keep);
+    expect(api.stopTask).not.toHaveBeenCalled();
+    expect(screen.queryByRole("alertdialog", { name: stopAllQuestion(2) })).toBeNull();
+    expect(screen.getByRole("listitem", { name: "cargo test --workspace" })).toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("button", { name: "Stop all" }));
+    const confirmDialog = screen.getByRole("alertdialog", { name: "Stop 2 running helpers?" });
+    await userEvent.click(within(confirmDialog).getByRole("button", { name: "Stop all" }));
     expect(api.stopTask).toHaveBeenCalledWith("shell-c1", undefined);
     expect(await screen.findByText(AGENTS_EMPTY)).toBeInTheDocument();
+  });
+
+  it("Helpers panel Stop all asks with singular count and Escape cancels without stopping", async () => {
+    api.getQueue.mockResolvedValue({
+      tasks: [{ id: "t1", title: "cargo test --workspace", status: "running", live: true }],
+      todos: [],
+    });
+    render(<Agents conversationId="shell-c1" />);
+
+    await userEvent.click(await screen.findByRole("button", { name: "Stop all" }));
+    expect(api.stopTask).not.toHaveBeenCalled();
+    expect(screen.getByRole("alertdialog", { name: "Stop 1 running helper?" })).toBeInTheDocument();
+
+    await userEvent.keyboard("{Escape}");
+    expect(api.stopTask).not.toHaveBeenCalled();
+    expect(screen.queryByRole("alertdialog", { name: "Stop 1 running helper?" })).toBeNull();
   });
 
   it("Steer sends the typed words to that live helper and closes its box", async () => {
