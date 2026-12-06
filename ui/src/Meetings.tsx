@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent, type MouseEvent } from "react";
+import { useCallback, useEffect, useId, useRef, useState, type FormEvent, type MouseEvent } from "react";
 import {
   getMeetings,
   meetingsAct,
@@ -8,6 +8,7 @@ import {
 } from "./api";
 import { PRODUCT_NAME } from "./brand";
 import { copyText } from "./features/clipboard/copyText";
+import { setDirtySource } from "./features/code/editorDirty";
 import { Toggle } from "./Toggle";
 import { PageShell } from "./LayoutPrimitives";
 import { PageHead, StatusLine, useNote } from "./ui";
@@ -17,6 +18,10 @@ export const MEETINGS_EMPTY =
 export const MEETINGS_EMPTY_READY = "No past meetings yet. Start one above and it will show up here.";
 export const JOIN_NEEDED = "Allow Join above to start a meeting.";
 export const RECORD_NEEDED = "Allow Record above to save notes, Talk and speech lines.";
+export const NOTES_READONLY_HINT = "Notes are read-only while Record is off.";
+export const NOTES_AUTOSAVE_MS = 2000;
+export const MEETINGS_CLOSE_LABEL = "Meeting notes";
+const MEETINGS_CLOSE_SOURCE = "meetings";
 
 export const JOIN_HINT =
   `Off until you allow it. Lets you start a meeting session in ${PRODUCT_NAME}. Nothing joins Meet, Zoom, or Teams for you.`;
@@ -143,16 +148,54 @@ export function Meetings() {
   const [query, setQuery] = useState("");
   const { note, ok, fail } = useNote();
   const [busy, setBusy] = useState(false);
+  const [autosaving, setAutosaving] = useState(false);
   const [attempt, setAttempt] = useState(0);
+  const notesHintId = useId();
   const searched = page?.query ?? "";
+  const hasUnsavedNotes = Boolean(
+    page?.live && page.consent.record && notes.trim() !== page.live.liveNotes.trim(),
+  );
+
+  const pageRef = useRef<MeetingsPage | null>(page);
+  const notesRef = useRef(notes);
+  const searchedRef = useRef(searched);
+  const autosaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const autosaveInFlightRef = useRef<Promise<MeetingsPage | null> | null>(null);
+  const failedNotesRef = useRef<string | null>(null);
+  const mountedRef = useRef(true);
+
+  const clearAutosaveTimer = useCallback(() => {
+    if (autosaveTimerRef.current !== null) {
+      clearTimeout(autosaveTimerRef.current);
+      autosaveTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    pageRef.current = page;
+    notesRef.current = notes;
+    searchedRef.current = searched;
+  }, [page, notes, searched]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      clearAutosaveTimer();
+      setDirtySource(MEETINGS_CLOSE_SOURCE, null, null);
+    };
+  }, [clearAutosaveTimer]);
 
   useEffect(() => {
     let live = true;
     getMeetings("").then(
       (got) => {
         if (!live) return;
+        const loadedNotes = got.live?.liveNotes ?? "";
+        pageRef.current = got;
+        notesRef.current = loadedNotes;
         setPage(got);
-        setNotes(got.live?.liveNotes ?? "");
+        setNotes(loadedNotes);
         setQuery(got.query);
         ok(null);
       },
@@ -165,16 +208,122 @@ export function Meetings() {
     };
   }, [fail, ok, attempt]);
 
+  const saveLiveNotes = useCallback(
+    async (snapshot: string, querySnapshot: string, doneMessage: string): Promise<MeetingsPage | null> => {
+      const request = meetingsAct({ kind: "followNotes", notes: snapshot }, querySnapshot).then(
+        (got) => {
+          if (!mountedRef.current) return got;
+          pageRef.current = got;
+          setPage(got);
+          failedNotesRef.current = null;
+          // Apply server-normalized/redacted text only when no newer edits arrived while saving.
+          if (got.live && notesRef.current === snapshot && got.live.liveNotes !== snapshot.trim()) {
+            notesRef.current = got.live.liveNotes;
+            setNotes(got.live.liveNotes);
+          }
+          const stillUnsaved = Boolean(
+            got.live &&
+              got.consent.record &&
+              notesRef.current.trim() !== got.live.liveNotes.trim(),
+          );
+          if (!stillUnsaved) {
+            setDirtySource(MEETINGS_CLOSE_SOURCE, null);
+          }
+          ok(doneMessage);
+          return got;
+        },
+        (err) => {
+          if (!mountedRef.current) return null;
+          failedNotesRef.current = snapshot;
+          fail(err);
+          return null;
+        },
+      );
+      autosaveInFlightRef.current = request;
+      try {
+        return await request;
+      } finally {
+        if (autosaveInFlightRef.current === request) {
+          autosaveInFlightRef.current = null;
+        }
+      }
+    },
+    [fail, ok],
+  );
+
+  const flushSaveNotes = useCallback(async (): Promise<void> => {
+    clearAutosaveTimer();
+    failedNotesRef.current = null;
+    if (autosaveInFlightRef.current) {
+      await autosaveInFlightRef.current;
+    }
+    const current = pageRef.current;
+    if (!current?.live || !current.consent.record) {
+      setDirtySource(MEETINGS_CLOSE_SOURCE, null);
+      return;
+    }
+    if (notesRef.current.trim() === current.live.liveNotes.trim()) {
+      setDirtySource(MEETINGS_CLOSE_SOURCE, null);
+      return;
+    }
+    await saveLiveNotes(notesRef.current, searchedRef.current, "Notes updated.");
+  }, [clearAutosaveTimer, saveLiveNotes]);
+
+  useEffect(() => {
+    if (!hasUnsavedNotes) {
+      setDirtySource(MEETINGS_CLOSE_SOURCE, null);
+      return;
+    }
+    setDirtySource(MEETINGS_CLOSE_SOURCE, MEETINGS_CLOSE_LABEL, {
+      save: flushSaveNotes,
+      discard: () => {
+        clearAutosaveTimer();
+        const saved = pageRef.current?.live?.liveNotes ?? "";
+        notesRef.current = saved;
+        failedNotesRef.current = null;
+        setNotes(saved);
+        setDirtySource(MEETINGS_CLOSE_SOURCE, null);
+      },
+    });
+  }, [hasUnsavedNotes, flushSaveNotes, clearAutosaveTimer]);
+
+  useEffect(() => {
+    clearAutosaveTimer();
+    if (!page?.live || !page.consent.record || busy || autosaving || !hasUnsavedNotes) return;
+    if (failedNotesRef.current === notes) return;
+
+    const snapshot = notes;
+    const querySnapshot = searched;
+    autosaveTimerRef.current = setTimeout(() => {
+      autosaveTimerRef.current = null;
+      setAutosaving(true);
+      void saveLiveNotes(snapshot, querySnapshot, "Notes autosaved.").finally(() => {
+        if (mountedRef.current) setAutosaving(false);
+      });
+    }, NOTES_AUTOSAVE_MS);
+
+    return () => {
+      clearAutosaveTimer();
+    };
+  }, [page?.live, page?.consent.record, busy, autosaving, hasUnsavedNotes, notes, searched, clearAutosaveTimer, saveLiveNotes]);
+
   async function run(work: () => Promise<MeetingsPage>, done?: string): Promise<MeetingsPage | null> {
     setBusy(true);
     try {
       const got = await work();
+      pageRef.current = got;
       setPage(got);
       ok(done ?? null);
       return got;
     } catch (err) {
       fail(err);
-      await getMeetings(searched).then(setPage, () => {});
+      await getMeetings(searched).then(
+        (got) => {
+          pageRef.current = got;
+          setPage(got);
+        },
+        () => {},
+      );
       return null;
     } finally {
       setBusy(false);
@@ -188,6 +337,7 @@ export function Meetings() {
 
   async function allowRecord(e: MouseEvent, on: boolean) {
     if (!pointer(e) || busy) return;
+    if (!on) clearAutosaveTimer();
     await run(
       () => meetingsAct({ kind: "setRecord", on }, searched),
       on ? "Record allowed." : "Record revoked.",
@@ -207,15 +357,27 @@ export function Meetings() {
     if (busy) return;
     if (await run(() => meetingsAct({ kind: "start", title }, searched), "Meeting live.")) {
       setTitle("");
+      notesRef.current = "";
+      failedNotesRef.current = null;
       setNotes("");
     }
   }
 
   async function saveNotes(event: FormEvent) {
     event.preventDefault();
-    if (busy) return;
-    const got = await run(() => meetingsAct({ kind: "followNotes", notes }, searched), "Notes updated.");
-    if (got) setNotes(got.live?.liveNotes ?? notes);
+    if (busy || !page?.consent.record) return;
+    clearAutosaveTimer();
+    failedNotesRef.current = null;
+    const got = await run(async () => {
+      if (autosaveInFlightRef.current) await autosaveInFlightRef.current;
+      return meetingsAct({ kind: "followNotes", notes: notesRef.current }, searched);
+    }, "Notes updated.");
+    if (got) {
+      const saved = got.live?.liveNotes ?? notesRef.current;
+      notesRef.current = saved;
+      setNotes(saved);
+      setDirtySource(MEETINGS_CLOSE_SOURCE, null);
+    }
   }
 
   async function sendTalk(event: FormEvent) {
@@ -241,12 +403,24 @@ export function Meetings() {
 
   async function endMeeting() {
     if (busy || !page?.live) return;
-    const unsaved = page.consent.record && notes.trim() !== page.live.liveNotes.trim();
+    clearAutosaveTimer();
+    failedNotesRef.current = null;
     const got = await run(async () => {
-      if (unsaved) await meetingsAct({ kind: "followNotes", notes }, searched);
+      if (autosaveInFlightRef.current) await autosaveInFlightRef.current;
+      const current = pageRef.current;
+      const unsaved = Boolean(
+        current?.live &&
+          current.consent.record &&
+          notesRef.current.trim() !== current.live.liveNotes.trim(),
+      );
+      if (unsaved) await meetingsAct({ kind: "followNotes", notes: notesRef.current }, searched);
       return meetingsAct({ kind: "end" }, searched);
     }, "Meeting ended.");
-    if (got) setNotes("");
+    if (got) {
+      notesRef.current = "";
+      setNotes("");
+      setDirtySource(MEETINGS_CLOSE_SOURCE, null);
+    }
   }
 
   async function search(event: FormEvent) {
@@ -355,13 +529,34 @@ export function Meetings() {
               <textarea
                 value={notes}
                 rows={4}
+                readOnly={!page.consent.record}
+                aria-describedby={!page.consent.record ? notesHintId : undefined}
                 placeholder="Decisions and action items as they land…"
-                onChange={(e) => setNotes(e.target.value)}
+                onChange={(e) => {
+                  if (!page.consent.record) return;
+                  const next = e.target.value;
+                  failedNotesRef.current = null;
+                  notesRef.current = next;
+                  setNotes(next);
+                }}
               />
             </label>
-            <button type="submit" disabled={busy || !page.consent.record}>
+            <button type="submit" disabled={busy || autosaving || !page.consent.record}>
               Save notes
             </button>
+            {!page.consent.record && (
+              <p id={notesHintId} className="hint">
+                {NOTES_READONLY_HINT}
+              </p>
+            )}
+            {page.consent.record && autosaving && (
+              <span className="hint" role="status">
+                Saving…
+              </span>
+            )}
+            {page.consent.record && !autosaving && hasUnsavedNotes && (
+              <span className="hint">Unsaved changes</span>
+            )}
           </form>
           <form className="journal-add" onSubmit={(e) => void sendTalk(e)}>
             <label>

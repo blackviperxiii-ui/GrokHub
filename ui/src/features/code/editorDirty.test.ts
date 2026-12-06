@@ -2,7 +2,6 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   clearEditorDraft,
   closeDecision,
-  discardDirtySources,
   EDITOR_DRAFT_KEY,
   editorCloseHandlers,
   isEditorDirty,
@@ -95,7 +94,7 @@ describe("editorDirty", () => {
     expect(isEditorDirty()).toBe(false);
 
     setDirtySource("memory", "Global notes");
-    discardDirtySources();
+    editorCloseHandlers()?.discard();
     expect(memDiscarded).toBe(1);
     expect(codeDiscarded).toBe(0);
     expect(isEditorDirty()).toBe(false);
