@@ -3695,7 +3695,19 @@ export interface PairedBrowser {
   chats: number;
 }
 
-/** The Devices page; desktop only, kept in memory only. */
+/** A phone or browser granted a revocable persistent token ("Remember this phone"). */
+export interface RememberedDevice {
+  /** Server device id used to revoke with `forgetDevice`. */
+  id: string;
+  /** The browser and its system, like "Safari on iPhone". */
+  name: string;
+  /** Unix ms when remembered. */
+  pairedAt: number;
+  /** Unix ms of last authenticated call or stream. */
+  lastUsed: number;
+}
+
+/** The Devices page; desktop only. Ephemeral browsers stay in memory; remembered phones are hashed on disk. */
 export interface Devices {
   /** This computer's name. */
   computer: string;
@@ -3705,13 +3717,20 @@ export interface Devices {
   lan: string;
   /** The most recently used first. */
   browsers: PairedBrowser[];
+  /** Remembered phones with persistent tokens. */
+  remembered?: RememberedDevice[];
 }
 
 export function getDevices(): Promise<Devices> {
   return invoke<Devices>("get_devices");
 }
 
-/** Signs out every browser: a new pairing code ends every pairing. */
+/** Revokes one remembered phone token immediately (`401`). */
+export function forgetDevice(id: string): Promise<Devices> {
+  return invoke<Devices>("forget_device", { id });
+}
+
+/** Signs out every browser and forgets remembered phones. */
 export function forgetAllDevices(): Promise<Devices> {
   return invoke<Devices>("forget_all_devices");
 }

@@ -5132,6 +5132,15 @@ fn get_devices(web: State<'_, Arc<remote::WebAccess>>) -> remote_devices::Device
     web.devices()
 }
 
+/// Devices → Forget one remembered phone immediately. Desktop only.
+#[tauri::command]
+fn forget_device(
+    web: State<'_, Arc<remote::WebAccess>>,
+    id: String,
+) -> remote_devices::DevicesView {
+    web.forget_device(&id)
+}
+
 /// Devices → Sign out all browsers: a new pairing code ends every pairing.
 #[tauri::command]
 fn forget_all_devices(web: State<'_, Arc<remote::WebAccess>>) -> remote_devices::DevicesView {
@@ -7475,6 +7484,7 @@ pub fn run() {
             get_web_access,
             set_web_access,
             get_devices,
+            forget_device,
             forget_all_devices,
             #[cfg(desktop)]
             get_share,

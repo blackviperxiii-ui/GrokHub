@@ -16,7 +16,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -202,6 +202,7 @@ pub fn web_command(name: &str) -> bool {
 pub enum Route {
     Hello,
     Events,
+    Remember,
     Call(String),
     /// Companion endpoint proxied over loopback to `NodeHost` (`/node/v1/*`, never `/mcp/*`).
     Node(String),
@@ -227,7 +228,8 @@ pub fn route(method: &Method, url: &str) -> Route {
         return match (method, rest) {
             (Method::Get, "/hello") => Route::Hello,
             (Method::Get, "/events") => Route::Events,
-            (_, "/hello" | "/events") => Route::Wrong(405),
+            (Method::Post, "/remember") => Route::Remember,
+            (_, "/hello" | "/events" | "/remember") => Route::Wrong(405),
             (Method::Post, _) => match rest.strip_prefix("/call/") {
                 Some(name) if !name.is_empty() => Route::Call(name.to_string()),
                 _ => Route::Wrong(404),
@@ -391,6 +393,8 @@ struct Running {
     server: Arc<Server>,
     /// The HTTPS front on the LAN, with its certificate's fingerprint.
     front: Option<(crate::remote_tls::Front, String)>,
+    /// Verified Tailscale MagicDNS hostname when Tailscale HTTPS is active.
+    tailscale_dns: Option<String>,
 }
 
 type Streams = Arc<Mutex<Hub>>;
@@ -517,6 +521,10 @@ pub struct WebAccess {
     chats: Chats,
     /// Running companion host port on loopback, for browser companion proxy calls.
     companion_port: Arc<Mutex<Option<u16>>>,
+    /// Persisted revocable phone tokens ("Remember this phone").
+    remembered: Arc<Mutex<crate::remote_devices::RememberedStore>>,
+    /// Config directory where `web-access/remembered-phones.json` lives.
+    store_dir: Mutex<Option<PathBuf>>,
 }
 
 impl WebAccess {
@@ -563,7 +571,22 @@ impl WebAccess {
                     None => ("http", run.port),
                 };
                 let ifaces = nyx_core::fleet_lan::live_ifaces();
-                let targets = build_targets(lan.0, lan.1, &code, lan_ip(), &ifaces);
+                let mut targets = build_targets(lan.0, lan.1, &code, lan_ip(), &ifaces);
+                if let Some(dns) = &run.tailscale_dns {
+                    let ts_url = format!("https://{dns}:{}/#code={code}", lan.1);
+                    let ts_qr =
+                        nyx_core::msg_channels::qr_svg(&ts_url, QR_MIN_PX).unwrap_or_default();
+                    let ts_target = WebAccessTarget {
+                        label: "Tailscale".to_string(),
+                        url: ts_url,
+                        qr_svg: ts_qr,
+                    };
+                    if let Some(existing) = targets.iter_mut().find(|t| t.label == "Tailscale") {
+                        *existing = ts_target;
+                    } else {
+                        targets.push(ts_target);
+                    }
+                }
                 let mut links: Vec<String> = targets.iter().map(|t| t.url.clone()).collect();
                 links.push(link(
                     "http",
@@ -610,6 +633,12 @@ impl WebAccess {
         {
             let mut running = self.running.lock().unwrap_or_else(|e| e.into_inner());
             if running.is_none() {
+                let store_dir = tls.map(Path::to_path_buf);
+                *self.store_dir.lock().unwrap_or_else(|e| e.into_inner()) = store_dir.clone();
+                if let Some(dir) = &store_dir {
+                    let loaded = crate::remote_devices::RememberedStore::load(dir);
+                    *self.remembered.lock().unwrap_or_else(|e| e.into_inner()) = loaded;
+                }
                 let plain = match tls {
                     Some(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
                     None => SocketAddr::new(bind, port),
@@ -622,7 +651,7 @@ impl WebAccess {
                         .into_iter()
                         .map(|(_, ip)| ip)
                         .collect();
-                let front = match tls {
+                let (front, tailscale_dns) = match tls {
                     Some(dir) => {
                         let mut hosts = vec!["localhost".to_string(), "127.0.0.1".to_string()];
                         for ip in &target_ips {
@@ -633,11 +662,30 @@ impl WebAccess {
                         }
                         let cert = crate::remote_tls::Cert::load_or_make(dir, &hosts)?;
                         let print = cert.fingerprint()?;
-                        let front =
-                            crate::remote_tls::serve(SocketAddr::new(bind, port), inner, &cert)?;
-                        Some((front, print))
+                        let ts_cert = if bind.is_loopback() {
+                            None
+                        } else {
+                            let ts = crate::fleet_remote::detect_tailscale();
+                            ts.running
+                                .then_some(ts.self_dns_name)
+                                .flatten()
+                                .map(|s| s.trim().trim_end_matches('.').to_string())
+                                .filter(|s| crate::remote_tls::valid_magic_dns(s))
+                                .and_then(|dns| {
+                                    crate::remote_tls::load_or_fetch_tailscale_cert(dir, &dns)
+                                        .map(|ts_cert| (dns, ts_cert))
+                                })
+                        };
+                        let front = crate::remote_tls::serve_sni(
+                            SocketAddr::new(bind, port),
+                            inner,
+                            &cert,
+                            ts_cert.as_ref().map(|(dns, c)| (dns.as_str(), c)),
+                        )?;
+                        let ts_dns = ts_cert.map(|(dns, _)| dns);
+                        (Some((front, print)), ts_dns)
                     }
-                    None => None,
+                    None => (None, None),
                 };
                 let port = inner.port();
                 let mut allowed_origins = vec![
@@ -652,6 +700,9 @@ impl WebAccess {
                         allowed_origins
                             .push(format!("https://{}", SocketAddr::new(*ip, front.port)));
                     }
+                    if let Some(dns) = &tailscale_dns {
+                        allowed_origins.push(format!("https://{dns}:{}", front.port));
+                    }
                     allowed_origins.push(format!("https://127.0.0.1:{}", front.port));
                     allowed_origins.push(format!("https://localhost:{}", front.port));
                 }
@@ -665,6 +716,8 @@ impl WebAccess {
                     assets,
                     companion_port: Arc::clone(&self.companion_port),
                     allowed_origins: Arc::new(allowed_origins),
+                    remembered: Arc::clone(&self.remembered),
+                    store_dir,
                 };
                 let accept = Arc::clone(&server);
                 std::thread::spawn(move || accept_loop(&accept, &job));
@@ -675,6 +728,7 @@ impl WebAccess {
                     port,
                     server,
                     front,
+                    tailscale_dns,
                 });
             }
         }
@@ -747,18 +801,64 @@ impl WebAccess {
                 (true, lan, browsers)
             }
         };
+        let remembered = self
+            .remembered
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .views();
         crate::remote_devices::DevicesView {
             computer: crate::remote_devices::computer_name(),
             on,
             lan,
             browsers,
+            remembered,
         }
     }
 
+    /// Revokes one remembered phone token immediately (`401`), persists the
+    /// removal, and drops active streams so the forgotten device disconnects.
+    pub fn forget_device(&self, id: &str) -> crate::remote_devices::DevicesView {
+        let removed = {
+            let mut rem = self.remembered.lock().unwrap_or_else(|e| e.into_inner());
+            let removed = rem.forget(id);
+            if removed {
+                if let Some(dir) = self
+                    .store_dir
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_deref()
+                {
+                    let _ = rem.save(dir);
+                }
+            }
+            removed
+        };
+        if removed {
+            self.streams
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+            self.chats.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        self.devices()
+    }
+
     /// Signs out every browser: a new pairing code, so the old one gets a
-    /// 401, every event stream ends and the browsers' chats are forgotten.
-    /// Web access stays on. Off: no change.
+    /// 401, clears all remembered phones, ends every event stream, and forgets
+    /// browsers' chats. Web access stays on. Off: still clears remembered phones.
     pub fn forget_all(&self) -> crate::remote_devices::DevicesView {
+        {
+            let mut rem = self.remembered.lock().unwrap_or_else(|e| e.into_inner());
+            rem.forget_all();
+            if let Some(dir) = self
+                .store_dir
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_deref()
+            {
+                let _ = rem.save(dir);
+            }
+        }
         if let Some(run) = self
             .running
             .lock()
@@ -805,6 +905,8 @@ struct Job {
     assets: Assets,
     companion_port: Arc<Mutex<Option<u16>>>,
     allowed_origins: Arc<Vec<String>>,
+    remembered: Arc<Mutex<crate::remote_devices::RememberedStore>>,
+    store_dir: Option<PathBuf>,
 }
 
 impl Job {
@@ -843,6 +945,8 @@ fn accept_loop(server: &Server, job: &Job) {
             assets: Arc::clone(&job.assets),
             companion_port: Arc::clone(&job.companion_port),
             allowed_origins: Arc::clone(&job.allowed_origins),
+            remembered: Arc::clone(&job.remembered),
+            store_dir: job.store_dir.clone(),
         };
         std::thread::spawn(move || handle(req, &job, slot));
     }
@@ -891,17 +995,27 @@ fn handle(mut req: Request, job: &Job, slot: Slot) {
         .map(|h| h.value.as_str().to_string())
         .unwrap_or_default();
     let now = Instant::now();
-    let paired = {
+    let now_ms = nyx_core::now_ms();
+    let (paired_code, remembered_hit) = {
         let mut live = live(&job.pairing, &job.streams, &job.chats, now);
-        let paired = live.admit(auth.as_deref(), now);
-        if paired {
-            live.browsers.saw(&agent, nyx_core::now_ms());
+        let by_code = live.admit(auth.as_deref(), now);
+        let by_remembered = if !by_code {
+            job.remembered
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .admit(auth.as_deref(), now_ms)
+        } else {
+            None
+        };
+        if by_code || by_remembered.is_some() {
+            live.browsers.saw(&agent, now_ms);
         }
-        paired
+        (by_code, by_remembered.is_some())
     };
+    let paired = paired_code || remembered_hit;
     match route(req.method(), req.url()) {
         Route::Hello => send_json(req, 200, &json!({ "kind": KIND, "version": VERSION })),
-        Route::Events if !paired => refuse(req),
+        Route::Events | Route::Remember if !paired => refuse(req),
         Route::Events => {
             // A stream lasts as long as the tab; it doesn't hold a call's place.
             drop(slot);
@@ -911,6 +1025,36 @@ fn handle(mut req: Request, job: &Job, slot: Slot) {
                 .find(|h| h.field.equiv("Last-Event-ID"))
                 .and_then(|h| h.value.as_str().trim().parse::<u64>().ok());
             stream(req, &job.streams, since);
+        }
+        Route::Remember => {
+            let mut body = Vec::new();
+            let _ = req.as_reader().take(4096).read_to_end(&mut body);
+            let custom_agent = serde_json::from_slice::<Value>(&body)
+                .ok()
+                .and_then(|v| v["name"].as_str().map(|s| s.trim().to_string()))
+                .filter(|s| !s.is_empty());
+            if remembered_hit && !paired_code {
+                return send_json(req, 200, &json!({ "ok": true, "alreadyRemembered": true }));
+            }
+            let agent_str = custom_agent.unwrap_or_else(|| agent.clone());
+            let mut rem = job.remembered.lock().unwrap_or_else(|e| e.into_inner());
+            let (record, token) = rem.remember(&agent_str, now_ms);
+            let view = crate::remote_devices::RememberedDeviceView {
+                id: record.id,
+                name: record.name,
+                paired_at: record.paired_at,
+                last_used: record.last_used,
+            };
+            if let Some(dir) = &job.store_dir {
+                if let Err(err) = rem.save(dir) {
+                    return send_json(req, 500, &json!({ "ok": false, "error": err }));
+                }
+            }
+            send_json(
+                req,
+                200,
+                &json!({ "ok": true, "token": token, "device": view }),
+            );
         }
         Route::Call(_) if !paired => refuse(req),
         Route::Call(command) => {
@@ -2832,5 +2976,131 @@ mod tests {
         );
         assert!(resp.contains(r#"{"name":"Nyx Agent"}"#), "{resp}");
         access.stop();
+    }
+
+    #[test]
+    fn remembered_phone_token_survives_idle_and_restart_scoped_and_revocable() {
+        assert!(
+            !web_command("forget_device"),
+            "forget_device must stay desktop-only"
+        );
+        assert!(
+            !web_command("forget_all_devices"),
+            "forget_all_devices must stay desktop-only"
+        );
+        assert!(
+            !web_command("get_devices"),
+            "get_devices must stay desktop-only"
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "grokhub-remembered-e2e-{}-{}",
+            std::process::id(),
+            nyx_core::now_ms()
+        ));
+        let dispatch: Dispatch = Arc::new(|command, _| match command {
+            "get_settings" => Ok(json!({ "model": "grok-4.7" })),
+            other => Ok(json!({ "cmd": other })),
+        });
+        let assets: Assets = Arc::new(|_| None);
+
+        let access = WebAccess::default();
+        let view = access
+            .start(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                0,
+                Some(&dir),
+                Arc::clone(&dispatch),
+                Arc::clone(&assets),
+            )
+            .expect("starts");
+        let port: u16 = view
+            .links
+            .last()
+            .and_then(|l| l.strip_prefix("http://127.0.0.1:"))
+            .and_then(|l| l.split('/').next())
+            .and_then(|p| p.parse().ok())
+            .expect("loopback port");
+
+        // Exchange short-lived code for a persistent remembered phone token.
+        let mut sock = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        write!(
+            sock,
+            "POST /remote/v1/remember HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\nUser-Agent: {FIREFOX_ANDROID}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}",
+            view.code
+        )
+        .expect("send remember");
+        let mut resp = String::new();
+        sock.read_to_string(&mut resp).expect("read remember");
+        let body: Value =
+            serde_json::from_str(resp.split("\r\n\r\n").nth(1).unwrap()).expect("json");
+        assert_eq!(body["ok"], json!(true), "{body}");
+        let token = body["token"].as_str().expect("token").to_string();
+        assert!(token.starts_with("nyxp_"));
+        let device_id = body["device"]["id"]
+            .as_str()
+            .expect("device id")
+            .to_string();
+
+        // Simulate 30m+ idle code rotation on the server: short code stops working, remembered token works.
+        {
+            let guard = access.running.lock().unwrap();
+            let run = guard.as_ref().unwrap();
+            let mut p = run.pairing.lock().unwrap();
+            assert!(p.renew_if_idle(Instant::now() + IDLE + Duration::from_secs(60)));
+            assert_ne!(p.code, view.code);
+        }
+        assert_eq!(
+            call_as(port, "get_settings", &view.code, FIREFOX_ANDROID, "").0,
+            401
+        );
+        assert_eq!(
+            call_as(port, "get_settings", &token, FIREFOX_ANDROID, "").0,
+            200
+        );
+
+        // Remembered token is strictly scoped to WEB_COMMANDS.
+        let (status, denied) = call_as(port, "halt_desktop", &token, FIREFOX_ANDROID, "");
+        assert_eq!(status, 200);
+        assert_eq!(denied["ok"], json!(false));
+        let (status, denied_forget) = call_as(port, "forget_device", &token, FIREFOX_ANDROID, "");
+        assert_eq!(status, 200);
+        assert_eq!(denied_forget["ok"], json!(false));
+
+        // Simulate full WebAccess stop & restart on the same dir: remembered token still authenticates.
+        access.stop();
+        let restarted = WebAccess::default();
+        let view2 = restarted
+            .start(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                0,
+                Some(&dir),
+                dispatch,
+                assets,
+            )
+            .expect("restarts");
+        let port2: u16 = view2
+            .links
+            .last()
+            .and_then(|l| l.strip_prefix("http://127.0.0.1:"))
+            .and_then(|l| l.split('/').next())
+            .and_then(|p| p.parse().ok())
+            .expect("loopback port 2");
+        assert_eq!(restarted.devices().remembered.len(), 1);
+        assert_eq!(
+            call_as(port2, "get_settings", &token, FIREFOX_ANDROID, "").0,
+            200
+        );
+
+        // Forget immediately revokes (401) and clears from disk.
+        let after = restarted.forget_device(&device_id);
+        assert!(after.remembered.is_empty());
+        assert_eq!(
+            call_as(port2, "get_settings", &token, FIREFOX_ANDROID, "").0,
+            401
+        );
+
+        restarted.stop();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
