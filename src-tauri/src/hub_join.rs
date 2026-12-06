@@ -340,6 +340,9 @@ pub fn join_with_access(
         return Err("Type the code the other computer shows under Sharing.".into());
     }
     let my_pk = load_local_public_key();
+    let sync_eph = nyx_core::fleet_sync_crypto::EphemeralX25519::generate()
+        .map_err(|e| format!("Couldn't start encrypted sync key agreement: {e}"))?;
+    let my_sync_pk = sync_eph.public_key_hex();
     let base_url = candidate_base_url(&address);
     require_tls_url(&base_url)?;
     let (pair_agent, observed_tls_fp) = if transport == TransportPath::Cloudflare {
@@ -359,6 +362,7 @@ pub fn join_with_access(
             "deviceId": me.0,
             "deviceName": me.1,
             "publicKey": my_pk,
+            "syncPublicKey": my_sync_pk,
         }))
         .map_err(|_| {
             nyx_core::join_unreachable(&address, nyx_core::host_network_privacy())
@@ -424,6 +428,23 @@ pub fn join_with_access(
         response_cert_fp
     };
 
+    let assigned_device_id = body
+        .get("deviceId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(me.0);
+    let hub_sync_pk = body
+        .get("syncPublicKey")
+        .or_else(|| hub.get("syncPublicKey"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or("The other computer didn't finish encrypted sync key agreement.")?;
+    let sync_root_key = sync_eph
+        .agree_hex(hub_sync_pk, code, assigned_device_id, &hub_id, true)
+        .map_err(|_| "Couldn't verify encrypted sync key exchange with the other computer.")?;
+
     let joined = Joined {
         address: address.clone(),
         hub_id: hub_id.clone(),
@@ -441,6 +462,12 @@ pub fn join_with_access(
             let _ = std::fs::remove_file(path(config_dir));
             return Err(why);
         }
+    }
+    if let Err(why) = store_sync_root_key_for(&hub_id, Some(&sync_root_key)) {
+        let _ = store_cert_fp_for(&hub_id, None);
+        let _ = store_token_for(&hub_id, None);
+        let _ = std::fs::remove_file(path(config_dir));
+        return Err(why);
     }
     if transport == TransportPath::Cloudflare {
         let _ = store_cf_access_for(&hub_id, cf_access);
@@ -515,6 +542,7 @@ pub fn leave(config_dir: &Path) -> Result<JoinView, String> {
     if let Some(joined) = prev {
         store_token_for(&joined.hub_id, None)?;
         store_cert_fp_for(&joined.hub_id, None)?;
+        let _ = store_sync_root_key_for(&joined.hub_id, None);
         let _ = store_cf_access_for(&joined.hub_id, None);
     } else {
         store_token(None)?;
@@ -558,6 +586,7 @@ pub fn unpair_peer(config_dir: &Path, hub_id: &str) -> Result<Vec<FleetLinkView>
     }
     store_token_for(hub_id, None)?;
     store_cert_fp_for(hub_id, None)?;
+    let _ = store_sync_root_key_for(hub_id, None);
     let _ = store_cf_access_for(hub_id, None);
     {
         let mut s = sends();
@@ -1068,6 +1097,7 @@ static TEST_TOKENS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
 static TEST_CERT_FP: Mutex<Option<String>> = Mutex::new(None);
 static TEST_CERT_FPS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
 static TEST_CF_ACCESS: OnceLock<Mutex<HashMap<String, (String, String)>>> = OnceLock::new();
+static TEST_SYNC_KEYS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
 
 fn test_tokens() -> &'static Mutex<HashMap<String, String>> {
     TEST_TOKENS.get_or_init(|| Mutex::new(HashMap::new()))
@@ -1079,6 +1109,53 @@ fn test_cert_fps() -> &'static Mutex<HashMap<String, String>> {
 
 fn test_cf_access() -> &'static Mutex<HashMap<String, (String, String)>> {
     TEST_CF_ACCESS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn test_sync_keys() -> &'static Mutex<HashMap<String, String>> {
+    TEST_SYNC_KEYS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Load a paired hub's 32-byte E2EE sync root key from the OS keychain (or test store).
+pub fn load_sync_root_key(hub_id: &str) -> Option<nyx_core::fleet_sync_crypto::SyncRootKey> {
+    if cfg!(test) {
+        let b64 = test_sync_keys()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(hub_id)
+            .cloned()?;
+        return nyx_core::fleet_sync_crypto::SyncRootKey::from_base64(&b64).ok();
+    }
+    let backend = nyx_agent::fleet_keys::os_backend();
+    nyx_agent::fleet_keys::load_sync_root_key(&backend, hub_id)
+        .ok()
+        .flatten()
+}
+
+fn store_sync_root_key_for(
+    hub_id: &str,
+    key: Option<&nyx_core::fleet_sync_crypto::SyncRootKey>,
+) -> Result<(), String> {
+    if cfg!(test) {
+        let mut map = test_sync_keys().lock().unwrap_or_else(|e| e.into_inner());
+        match key {
+            Some(k) => {
+                if !hub_id.trim().is_empty() {
+                    map.insert(hub_id.to_string(), k.to_base64().to_string());
+                }
+            }
+            None => {
+                if !hub_id.trim().is_empty() {
+                    map.remove(hub_id);
+                }
+            }
+        }
+        return Ok(());
+    }
+    if hub_id.trim().is_empty() {
+        return Err("Hub id is missing.".into());
+    }
+    let backend = nyx_agent::fleet_keys::os_backend();
+    nyx_agent::fleet_keys::store_sync_root_key(&backend, hub_id, key)
 }
 
 fn load_cf_access_for(hub_id: &str) -> Option<(String, String)> {
@@ -1787,6 +1864,88 @@ mod tests {
         assert!(!dir.join(FILE).exists());
         assert!(test_tokens().lock().unwrap().get("d-mitm").is_none());
         assert!(test_cert_fps().lock().unwrap().get("d-mitm").is_none());
+        assert!(test_sync_keys().lock().unwrap().get("d-mitm").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pairing_derives_matching_sync_root_key_in_keychain_and_unpair_deletes_it() {
+        #[derive(Default)]
+        struct HubKeyStore(Mutex<HashMap<String, String>>);
+        impl nyx_agent::keyring_blob::Backend for HubKeyStore {
+            fn get(&self, account: &str) -> Result<Option<String>, String> {
+                Ok(self.0.lock().unwrap().get(account).cloned())
+            }
+            fn set(&self, account: &str, value: &str) -> Result<(), String> {
+                self.0.lock().unwrap().insert(account.to_string(), value.to_string());
+                Ok(())
+            }
+            fn delete(&self, account: &str) -> Result<(), String> {
+                self.0.lock().unwrap().remove(account);
+                Ok(())
+            }
+        }
+
+        let dir = temp("sync-e2ee");
+        let hub_keys = Arc::new(HubKeyStore::default());
+        let mut st = HubState::empty();
+        st.sharing = true;
+        let code = st.rotate_pair().code;
+        let hub_id = st.device_id.clone();
+        let state = Arc::new(Mutex::new(st));
+        let cert = nyx_hub::Cert::ephemeral().unwrap();
+        let (port, _) = nyx_hub::serve_background_tls_with_sync_keys(
+            state.clone(),
+            0,
+            None,
+            cert,
+            hub_keys.clone(),
+        )
+        .unwrap();
+
+        join(&dir, &format!("127.0.0.1:{port}"), &code, ("d-laptop", "Laptop"), 10).unwrap();
+
+        // Both sides derived the identical 32-byte SyncRootKey and neither wrote it to disk.
+        let client_root = load_sync_root_key(&hub_id).expect("client sync root key in store");
+        let hub_root = nyx_agent::fleet_keys::load_sync_root_key(&*hub_keys, "d-laptop")
+            .unwrap()
+            .expect("hub sync root key in store");
+        assert_eq!(client_root.as_bytes(), hub_root.as_bytes());
+        assert_eq!(
+            state.lock().unwrap().peers[0].sync_key_id.as_deref(),
+            Some(hub_root.key_id().as_str())
+        );
+        let peers_raw = std::fs::read_to_string(dir.join(nyx_core::fleet_reconnect::PEERS_FILE)).unwrap();
+        assert!(!peers_raw.contains(&*client_root.to_base64()));
+
+        // Seal & open a sync chunk across the pair.
+        let aad = nyx_core::fleet_sync_crypto::SyncChunkAad {
+            hub_id: hub_id.clone(),
+            sender_id: "d-laptop".into(),
+            recipient_id: hub_id.clone(),
+            chunk_id: "memory-1".into(),
+            seq: 1,
+        };
+        let env = client_root
+            .derive_epoch_key(1, &hub_id, "d-laptop")
+            .unwrap()
+            .seal_chunk(&aad, b"hello encrypted fleet")
+            .unwrap();
+        let plain = hub_root
+            .derive_epoch_key(1, &hub_id, "d-laptop")
+            .unwrap()
+            .open_chunk(1, &aad, &env)
+            .unwrap();
+        assert_eq!(plain.as_slice(), b"hello encrypted fleet");
+
+        // Unpairing deletes both sides' sync keys and bumps epoch on the hub.
+        unpair_peer(&dir, &hub_id).unwrap();
+        assert!(load_sync_root_key(&hub_id).is_none());
+        assert!(nyx_agent::fleet_keys::load_sync_root_key(&*hub_keys, "d-laptop")
+            .unwrap()
+            .is_none());
+        assert_eq!(state.lock().unwrap().sync_epoch, 2);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

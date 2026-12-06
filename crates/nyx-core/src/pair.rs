@@ -20,6 +20,25 @@ pub fn normalize_code(c: &str) -> String {
         .collect()
 }
 
+/// Canonical transcript bytes binding a pairing code and both peer IDs for
+/// X25519 + HKDF-SHA256 sync key agreement. Returns `None` when the code or
+/// either ID is empty after normalization/trimming.
+pub fn pair_code_binding(code: &str, initiator_id: &str, responder_id: &str) -> Option<Vec<u8>> {
+    let norm = normalize_code(code);
+    let init = initiator_id.trim();
+    let resp = responder_id.trim();
+    if norm.is_empty() || init.is_empty() || resp.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(norm.len() + init.len() + resp.len() + 3);
+    out.extend_from_slice(norm.as_bytes());
+    out.push(0);
+    out.extend_from_slice(init.as_bytes());
+    out.push(0);
+    out.extend_from_slice(resp.as_bytes());
+    Some(out)
+}
+
 pub fn make_pair_code() -> String {
     let mut bytes = [0u8; 6];
     fill_random(&mut bytes);
@@ -116,6 +135,12 @@ mod tests {
         assert_eq!(normalize_code("abc-234"), "ABC234");
         assert_eq!(normalize_code("ab c-23 4"), "ABC234");
         assert_eq!(normalize_code(""), "");
+        assert_eq!(
+            pair_code_binding("k7m-2qx", "d-lap", "d-hub"),
+            pair_code_binding("K7M2QX", " d-lap ", " d-hub ")
+        );
+        assert!(pair_code_binding("---", "d-lap", "d-hub").is_none());
+        assert!(pair_code_binding("K7M2QX", " ", "d-hub").is_none());
     }
 
     #[test]

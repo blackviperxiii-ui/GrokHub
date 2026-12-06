@@ -3569,6 +3569,7 @@ dependencies = [
 name = "nyx-core"
 version = "3.11.0"
 dependencies = [
+ "base64 0.23.1",
  "bzip2",
  "dirs 7.0.0",
  "flate2",
@@ -3582,6 +3583,7 @@ dependencies = [
  "qrcode",
  "quick-xml 0.42.0",
  "regex",
+ "ring",
  "rusqlite",
  "rustls",
  "rustls-pki-types",
@@ -3595,6 +3597,7 @@ dependencies = [
  "url",
  "windows",
  "windows-sys 0.61.2",
+ "zeroize",
  "zip",
 ]
 

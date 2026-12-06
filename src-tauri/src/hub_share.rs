@@ -112,6 +112,7 @@ fn keep_theirs(mine: &mut HubState, theirs: HubState, ours: &Ours) {
     if mine.inhabit.is_none() && theirs.inhabit != ours.inhabit {
         mine.inhabit = theirs.inhabit;
     }
+    mine.sync_epoch = mine.sync_epoch.max(theirs.sync_epoch);
 }
 
 /// Who this hub is, whether it is sharing, and who is paired with it.
@@ -147,6 +148,8 @@ pub struct HubShare {
     /// Where paired computers message shared agents. It must be in place
     /// before the listener starts, which is once per launch.
     door: Option<Arc<A2aDoor>>,
+    /// Keychain backend used to delete a revoked peer's E2EE sync root key.
+    sync_keys: Option<nyx_hub::SyncKeyBackend>,
 }
 
 type Bind = fn(Arc<Mutex<HubState>>, u16, Option<Arc<A2aDoor>>) -> Result<u16, String>;
@@ -187,6 +190,7 @@ impl HubShare {
         let mut share = Self {
             door: Some(door),
             persist_tls_in_dir: true,
+            sync_keys: Some(Arc::new(nyx_agent::fleet_keys::os_backend())),
             ..Self::with(
                 config_dir,
                 nyx_hub::serve_lan_with,
@@ -201,6 +205,7 @@ impl HubShare {
     pub fn open_headless(config_dir: &Path) -> Self {
         let mut share = Self {
             persist_tls_in_dir: true,
+            sync_keys: Some(Arc::new(nyx_agent::fleet_keys::os_backend())),
             ..Self::with(
                 config_dir,
                 nyx_hub::serve_lan_with,
@@ -260,6 +265,7 @@ impl HubShare {
             persist_tls_in_dir: false,
             lan,
             door: None,
+            sync_keys: None,
         }
     }
 
@@ -395,11 +401,15 @@ impl HubShare {
         }
     }
 
-    /// Forget a paired peer on explicit unpair and revoke its bearer token.
+    /// Forget a paired peer on explicit unpair, revoke its bearer token and
+    /// E2EE sync key, and rotate `sync_epoch`.
     pub fn unpair_peer(&self, peer_id: &str) -> Result<ShareView, String> {
         let removed = lock(&self.hub).unpair_peer(peer_id);
         if !removed {
             return Err("That computer is not paired.".into());
+        }
+        if let Some(ref backend) = self.sync_keys {
+            let _ = nyx_agent::fleet_keys::store_sync_root_key(&**backend, peer_id, None);
         }
         self.recheck();
         self.persist();
@@ -1461,6 +1471,7 @@ mod tests {
         let after_unpair = restarted.unpair_peer("laptop-1").unwrap();
         assert!(after_unpair.peers.is_empty());
         assert_eq!(get(port, "/v1/status", &token)["ok"], serde_json::json!(false));
+        assert_eq!(lock(&restarted.hub).sync_epoch, 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
