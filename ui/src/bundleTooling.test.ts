@@ -9,16 +9,23 @@ const FORBIDDEN_PROD_STRINGS = [
   "Rollup Visualizer",
   "bundle-stats.html",
   "bundle-stats.json",
+  "agentation",
+  "PageFeedbackToolbar",
+  "PolyForm-Shield",
 ] as const;
 
 type RollupBuildResult = Awaited<ReturnType<typeof build>>;
 
-function collectJsOutputs(result: RollupBuildResult): Array<{ fileName: string; text: string }> {
+function collectOutputs(
+  result: RollupBuildResult,
+  includeLicenses = false,
+): Array<{ fileName: string; text: string }> {
   const bundles = Array.isArray(result) ? result : "output" in result ? [result] : [];
   const files: Array<{ fileName: string; text: string }> = [];
   for (const bundle of bundles) {
     for (const item of bundle.output) {
-      if (!item.fileName.endsWith(".js")) continue;
+      const isTarget = item.fileName.endsWith(".js") || (includeLicenses && item.fileName === "licenses.md");
+      if (!isTarget) continue;
       if (item.type === "chunk") {
         files.push({ fileName: item.fileName, text: item.code });
       } else {
@@ -31,19 +38,20 @@ function collectJsOutputs(result: RollupBuildResult): Array<{ fileName: string; 
 }
 
 describe("dev-only bundle tooling", () => {
-  it("never emits react-scan or visualizer runtime strings in production JS assets", async () => {
+  it("never emits react-scan, visualizer, or agentation in production JS assets", async () => {
     vi.stubEnv("VITE_REACT_SCAN", "1");
+    vi.stubEnv("TAURI_ENV_DEBUG", "");
     try {
       const result = await build({
         mode: "production",
         logLevel: "silent",
         build: { write: false },
       });
-      const jsOutputs = collectJsOutputs(result);
-      expect(jsOutputs.length).toBeGreaterThan(0);
+      const outputs = collectOutputs(result, true);
+      expect(outputs.some((f) => f.fileName.endsWith(".js"))).toBe(true);
 
       const matches: string[] = [];
-      for (const file of jsOutputs) {
+      for (const file of outputs) {
         for (const needle of FORBIDDEN_PROD_STRINGS) {
           if (file.text.includes(needle)) {
             matches.push(`${file.fileName}: matched "${needle}"`);
@@ -54,6 +62,16 @@ describe("dev-only bundle tooling", () => {
     } finally {
       vi.unstubAllEnvs();
     }
+  }, 30_000);
+
+  it("includes DevOverlay/agentation only in development/debug builds", async () => {
+    const result = await build({
+      mode: "development",
+      logLevel: "silent",
+      build: { write: false },
+    });
+    const jsOutputs = collectOutputs(result);
+    expect(jsOutputs.some((f) => f.text.includes("agentation") || f.fileName.includes("DevOverlay"))).toBe(true);
   }, 30_000);
 
   it("starts dev HTML transform cleanly without react-scan installed or enabled", async () => {
