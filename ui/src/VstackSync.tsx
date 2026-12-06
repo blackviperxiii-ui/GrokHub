@@ -10,6 +10,13 @@ export function vstackStatusLine(status: VstackStatus): string {
   return `${source} ${tag} · ${commit} · ${status.skillCount} skills`;
 }
 
+/** Last sync timestamp or offline-ready fallback line. */
+export function vstackLastSyncLine(status: VstackStatus): string {
+  return status.lastSyncMs != null
+    ? `Last sync: ${new Date(status.lastSyncMs).toLocaleString()}`
+    : "Last sync: Never synced (offline fallback ready)";
+}
+
 /** vstack sync status and Sync now. `onSynced` reloads the skill list. */
 export function VstackSyncBar({ onSynced }: { onSynced: () => void }) {
   const [status, setStatus] = useState<VstackStatus | null>(null);
@@ -45,15 +52,22 @@ export function VstackSyncBar({ onSynced }: { onSynced: () => void }) {
     }
   }
 
+  const displayedNote = note ?? status?.lastError ?? null;
+
   return (
     <div className="vstack-sync" role="group" aria-label="Built-in skills sync">
-      {status && <p className="note">{vstackStatusLine(status)}</p>}
+      {status && (
+        <>
+          <p className="note">{vstackStatusLine(status)}</p>
+          <p className="note">{vstackLastSyncLine(status)}</p>
+        </>
+      )}
       <button type="button" disabled={busy} onClick={() => void syncNow()}>
         {busy ? "Syncing…" : "Sync now"}
       </button>
-      {note && (
+      {displayedNote && (
         <p className="note" role="status">
-          {note}
+          {displayedNote}
         </p>
       )}
     </div>
