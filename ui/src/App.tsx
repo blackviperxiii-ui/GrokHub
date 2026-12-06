@@ -1,6 +1,8 @@
 import { Activity, lazy, Suspense, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { errorText } from "./errorText";
 import { PageBoundary } from "./features/page-boundary/PageBoundary";
+import { markCodeTabOpened } from "./features/fleet/detectedTools";
+import { useDeveloperSettings } from "./features/fleet/useDeveloperSettings";
 import { startPoll } from "./features/poll/startPoll";
 import {
   CORE_ONLY,
@@ -184,6 +186,7 @@ export function App() {
   const view = nav.view;
   const before = nav.before;
   const setView = useCallback((next: View) => {
+    if (next === "code") markCodeTabOpened();
     setNav((now) => {
       const opened = now.opened.has(next) ? now.opened : new Set(now.opened).add(next);
       const nextBefore = next !== "settings" ? next : now.before;
@@ -203,6 +206,7 @@ export function App() {
   // A browser is the web app from its first render: it must not run a
   // desktop-only step (the last chat, say) while its capabilities load.
   const [caps, setCaps] = useState<Capabilities>(() => (inShell() ? CORE_ONLY : WEB));
+  const dev = useDeveloperSettings(!caps.remote && Boolean(caps.code), view);
   // The palette (Ctrl+K, Command).
   const [palette, setPalette] = useState<false | "all">(false);
   const [railPrefs, setRailPrefs] = useState<RailPrefs>(() => loadRailPrefs());
@@ -301,6 +305,9 @@ export function App() {
     if (tabs.every((tab) => nav.opened.has(tab))) return nav.opened;
     return new Set([...nav.opened, ...tabs]);
   })();
+  useEffect(() => {
+    if (opened.has("code") && !caps.remote) markCodeTabOpened();
+  }, [opened, caps.remote]);
   // A screen recording or an audio check is running: the bar holding its
   // clock and Stop stays on screen in a narrow window too.
   const [recLive, setRecLive] = useState(false);
@@ -1036,6 +1043,7 @@ export function App() {
           <Page key="settings" shown={shown}>
             <Settings
               caps={caps}
+              shown={shown}
               goTo={goTo}
               onClose={() => setView(before)}
               backTo={VIEW_LABELS[before]}
@@ -1206,6 +1214,7 @@ export function App() {
             slash: COMPOSER_SLASH,
             chips: paletteChips.chips,
             onChip: paletteChips.picked,
+            showDeveloper: dev.visible,
           }}
           onPick={run}
           onClose={() => setPalette(false)}

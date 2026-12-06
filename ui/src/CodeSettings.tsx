@@ -12,6 +12,7 @@ import {
   type VstackStatus,
 } from "./api";
 import { CodeSecrets } from "./CodeSecrets";
+import { useDeveloperSettings } from "./features/fleet/useDeveloperSettings";
 import { Toggle } from "./Toggle";
 import "./features/code/Code.css";
 
@@ -245,13 +246,15 @@ export function VstackSettings() {
 }
 
 /** Settings → Code. */
-export function CodeSettings() {
+export function CodeSettings({ showDeveloper }: { showDeveloper?: boolean }) {
+  const dev = useDeveloperSettings(showDeveloper === undefined);
+  const visible = showDeveloper ?? dev.visible;
   return (
     <div className="code-settings" role="group" aria-label="Code settings">
       <p className="note">{CODE_SETTINGS_NOTE}</p>
       <VstackSettings />
-      <ShipSettings />
-      <DeploySettings />
+      {visible && <ShipSettings />}
+      {visible && <DeploySettings />}
       <CodeSecrets />
     </div>
   );

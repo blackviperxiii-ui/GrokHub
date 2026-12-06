@@ -2,13 +2,15 @@ import "@testing-library/jest-dom/vitest";
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { BehaviorPage, Capabilities, PrivacyPage, Settings as Shape } from "../../api";
+import type { BehaviorPage, Capabilities, CodeProjects, PrivacyPage, Settings as Shape } from "../../api";
+import { resetDeveloperSettingsFlags } from "../fleet/detectedTools";
 import { Palette, paletteRows } from "../../Palette";
 import { Settings } from "../../Settings";
 import { searchSettings } from "./settingsSearchIndex";
 
 const api = vi.hoisted(() => ({
   getSettings: vi.fn<() => Promise<Shape>>(),
+  codeProjects: vi.fn<() => Promise<CodeProjects>>(),
   getHaltKeys: vi.fn(() => Promise.resolve({ global: true })),
   getAutostart: vi.fn(() => Promise.resolve(false)),
   getBehavior: vi.fn<() => Promise<BehaviorPage>>(),
@@ -104,6 +106,8 @@ function privacyShape(): PrivacyPage {
 describe("Settings search & jump", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    resetDeveloperSettingsFlags();
+    api.codeProjects.mockResolvedValue({ bound: "/home/user/GrokHub", projects: [] });
     api.getSettings.mockResolvedValue(settingsShape());
     api.getBehavior.mockResolvedValue(behaviorShape());
     api.getPrivacy.mockResolvedValue(privacyShape());
@@ -206,5 +210,17 @@ describe("Settings search & jump", () => {
       section: "behavior",
       targetText: "Quiet hours start",
     });
+  });
+
+  it("excludes Code settings and Workflows from search until developer settings are shown", () => {
+    const withCode: Capabilities = { ...DESKTOP, code: true };
+    expect(searchSettings(withCode, "deploy")).toEqual([]);
+    expect(searchSettings(withCode, "workflows").map((e) => e.id)).not.toContain("playbooks-workflows");
+    expect(searchSettings(withCode, "developer")[0]?.id).toBe("general-show-developer");
+
+    expect(searchSettings(withCode, "deploy", { showDeveloper: true }).map((e) => e.id)).toContain("code-deploy");
+    expect(searchSettings(withCode, "workflows", { showDeveloper: true }).map((e) => e.id)).toContain(
+      "playbooks-workflows",
+    );
   });
 });

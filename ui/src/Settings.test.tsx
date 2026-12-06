@@ -1,7 +1,8 @@
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { Capabilities, Settings as Shape } from "./api";
+import type { Capabilities, CodeProjects, Settings as Shape } from "./api";
+import { markCodeTabOpened, resetDeveloperSettingsFlags } from "./features/fleet/detectedTools";
 import { PAGE_ERROR_MESSAGE } from "./features/page-boundary/ErrorCard";
 import settingsCss from "./features/settings/Settings.css?raw";
 import settingsSource from "./Settings.tsx?raw";
@@ -32,6 +33,7 @@ const api = vi.hoisted(() => ({
   setRetryRefusedLocally: vi.fn<(on: boolean) => Promise<Shape>>(),
   getHaltKeys: vi.fn(() => Promise.resolve({ global: true })),
   reportError: vi.fn(() => Promise.resolve({ id: "er-test" })),
+  codeProjects: vi.fn<() => Promise<CodeProjects>>(),
   getLibrary: vi.fn(() => Promise.resolve({ steamFound: true, games: [{ appId: 10101, name: "Rift Circuit", installed: true, lastPlayed: 0, playtimeMin: 10 }] })),
   getBattlenet: vi.fn(() => Promise.resolve({ found: false, games: [] })),
 }));
@@ -206,6 +208,8 @@ function shape(over: Partial<Shape>): Shape {
 describe("Settings", () => {
   beforeEach(() => {
     for (const fn of Object.values(api)) fn.mockReset();
+    resetDeveloperSettingsFlags();
+    api.codeProjects.mockResolvedValue({ bound: "/home/user/GrokHub", projects: [] });
     api.getSettings.mockResolvedValue(shape({}));
     api.getAutostart.mockResolvedValue(false);
     api.reportError.mockResolvedValue({ id: "er-test" });
@@ -504,7 +508,7 @@ describe("Settings", () => {
       Account: ["Account"],
       "Look & feel": ["Appearance"],
       "AI & chat": ["Defaults", "Personality", "Playbooks", "Pulse", "Local AI", "AI models"],
-      "Your PC": ["General", "Behavior", "Background", "Auto setup", "PC helpers", "Code"],
+      "Your PC": ["General", "Behavior", "Background", "Auto setup", "PC helpers"],
       "Privacy & safety": ["Privacy & data", "Permissions", "Web access"],
       "Help & updates": ["About", "Error reports", "Labs"],
     });
@@ -617,7 +621,7 @@ describe("Settings", () => {
 
     await openSection("Playbooks");
     expect(screen.getByText("Playbooks panel")).toBeInTheDocument();
-    expect(screen.getByText("Workflows panel")).toBeInTheDocument();
+    expect(screen.queryByText("Workflows panel")).toBeNull();
     expect(screen.queryByText("Personality panel")).toBeNull();
 
     await openSection("Permissions");
@@ -634,9 +638,15 @@ describe("Settings", () => {
     expect(screen.queryByText("Privacy panel")).toBeNull();
     expect(screen.queryByText("Learned panel")).toBeNull();
 
+    await openSection("General");
+    await userEvent.click(screen.getByRole("switch", { name: "Show developer settings" }));
+
+    await openSection("Playbooks");
+    expect(screen.getByText("Workflows panel")).toBeInTheDocument();
+
     await openSection("Code");
     expect(screen.getByText("Code panel")).toBeInTheDocument();
-    expect(screen.queryByText("Background panel")).toBeNull();
+    expect(screen.queryByText("Playbooks panel")).toBeNull();
 
     await openSection("Pulse");
     expect(screen.getByText("Interests panel")).toBeInTheDocument();
@@ -971,5 +981,51 @@ describe("Settings", () => {
 
     await userEvent.click(await screen.findByRole("switch", { name: "Retry refused tasks on my local model" }));
     expect(onToast).toHaveBeenCalledWith("success", "Refused-task retry saved", undefined, "Settings");
+  });
+
+  it("hides Code and Workflows in fresh state and reveals them via toggle, Code project, or Code tab opened", async () => {
+    const fresh = render(<Settings caps={DESKTOP} />);
+    const devToggle = await screen.findByRole("switch", { name: "Show developer settings" });
+    expect(devToggle).toHaveAttribute("aria-checked", "false");
+    expect(within(sideMenu()).queryByRole("button", { name: "Code" })).toBeNull();
+
+    await openSection("Playbooks");
+    expect(screen.getByText("Playbooks panel")).toBeInTheDocument();
+    expect(screen.queryByText("Workflows panel")).toBeNull();
+
+    await openSection("General");
+    await userEvent.click(screen.getByRole("switch", { name: "Show developer settings" }));
+    expect(screen.getByRole("switch", { name: "Show developer settings" })).toHaveAttribute("aria-checked", "true");
+    expect(within(sideMenu()).getByRole("button", { name: "Code" })).toBeInTheDocument();
+
+    await openSection("Playbooks");
+    expect(screen.getByText("Workflows panel")).toBeInTheDocument();
+    await openSection("Code");
+    expect(screen.getByText("Code panel")).toBeInTheDocument();
+
+    await openSection("General");
+    await userEvent.click(screen.getByRole("switch", { name: "Show developer settings" }));
+    expect(within(sideMenu()).queryByRole("button", { name: "Code" })).toBeNull();
+    fresh.unmount();
+
+    resetDeveloperSettingsFlags();
+    api.codeProjects.mockResolvedValueOnce({
+      bound: "/home/user/repo",
+      projects: [{ id: "p1", name: "repo", path: "/home/user/repo", current: true, missing: false }],
+    });
+    const withProject = render(<Settings caps={DESKTOP} />);
+    await screen.findByLabelText("Let Nyx Agent control the desktop");
+    await waitFor(() => expect(within(sideMenu()).getByRole("button", { name: "Code" })).toBeInTheDocument());
+    await openSection("Playbooks");
+    expect(screen.getByText("Workflows panel")).toBeInTheDocument();
+    withProject.unmount();
+
+    resetDeveloperSettingsFlags();
+    markCodeTabOpened();
+    render(<Settings caps={DESKTOP} />);
+    await screen.findByLabelText("Let Nyx Agent control the desktop");
+    expect(within(sideMenu()).getByRole("button", { name: "Code" })).toBeInTheDocument();
+    await openSection("Playbooks");
+    expect(screen.getByText("Workflows panel")).toBeInTheDocument();
   });
 });
