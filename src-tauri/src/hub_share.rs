@@ -70,6 +70,9 @@ pub struct ShareView {
     /// when it was burned by wrong guesses, or while a code is live.
     pub paired_since_code: bool,
     pub peers: Vec<PeerView>,
+    /// User-configured Cloudflare Tunnel HTTPS URL while sharing and away-from-home are enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tunnel_url: Option<String>,
 }
 
 /// A paired computer as the file knows it: its id and its token. A computer
@@ -482,6 +485,12 @@ impl HubShare {
         } else {
             (String::new(), Vec::new())
         };
+        let remote = nyx_core::fleet_remote::load_remote_settings(
+            self.path.parent().unwrap_or(Path::new("")),
+        );
+        let tunnel_url = (st.sharing && remote.away_from_home && remote.tunnel_enabled)
+            .then_some(remote.tunnel_hostname)
+            .flatten();
         ShareView {
             on: st.sharing,
             port,
@@ -490,6 +499,7 @@ impl HubShare {
             other_networks,
             paired_since_code,
             peers: peer_views(&st),
+            tunnel_url,
         }
     }
 
@@ -1152,6 +1162,30 @@ mod tests {
             )
         );
         assert!(!share.view().on);
+    }
+
+    #[test]
+    fn tunnel_url_only_appears_when_sharing_and_away_from_home_are_on() {
+        let dir = temp("tunnel-url");
+        let share = HubShare::with(&dir, loopback, no_lan);
+        assert!(share.view().tunnel_url.is_none());
+
+        nyx_core::fleet_remote::save_remote_settings(
+            &dir,
+            &nyx_core::fleet_remote::RemoteFleetSettings {
+                away_from_home: true,
+                tunnel_enabled: true,
+                tunnel_hostname: Some("https://hub.example.com".into()),
+            },
+        )
+        .unwrap();
+        // Still off while sharing is off.
+        assert!(share.view().tunnel_url.is_none());
+        let _ = share.start().unwrap();
+        assert_eq!(
+            share.view().tunnel_url.as_deref(),
+            Some("https://hub.example.com")
+        );
     }
 
     /// Answers with who asked what, or holds while `hold` is on until its

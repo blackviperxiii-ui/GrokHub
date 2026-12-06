@@ -18,6 +18,8 @@ use crate::keyring_blob::{self, Backend, OsBackend};
 pub const IDENTITY_ACCOUNT: &str = "fleet-identity-key";
 /// Keychain account prefix for per-peer bearer tokens (`fleet-peer-token:<hub_id>`).
 pub const PEER_TOKEN_PREFIX: &str = "fleet-peer-token:";
+/// Keychain account prefix for per-peer Cloudflare Access service tokens (`fleet-cf-access:<hub_id>`).
+pub const CF_ACCESS_PREFIX: &str = "fleet-cf-access:";
 /// Legacy single-hub keychain account migrated on first read.
 pub const LEGACY_JOIN_ACCOUNT: &str = "hub-join-token";
 
@@ -41,6 +43,11 @@ pub fn os_backend() -> OsBackend {
 /// Keychain account name for a paired remote hub's bearer token.
 pub fn peer_token_account(hub_id: &str) -> String {
     format!("{PEER_TOKEN_PREFIX}{}", hub_id.trim())
+}
+
+/// Keychain account name for optional per-peer Cloudflare Access credentials.
+pub fn cf_access_account(hub_id: &str) -> String {
+    format!("{CF_ACCESS_PREFIX}{}", hub_id.trim())
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
@@ -171,6 +178,60 @@ pub fn load_peer_token(backend: &dyn Backend, hub_id: &str) -> Result<Option<Str
     Ok(None)
 }
 
+/// Save or delete optional Cloudflare Access service token credentials in the
+/// OS keychain (never stored in config files or logs).
+pub fn store_cf_access_token(
+    backend: &dyn Backend,
+    hub_id: &str,
+    creds: Option<(&str, &str)>,
+) -> Result<(), String> {
+    let hub_id = hub_id.trim();
+    if hub_id.is_empty() {
+        return Err("Missing remote computer ID.".into());
+    }
+    let account = cf_access_account(hub_id);
+    let Some((id, secret)) = creds
+        .map(|(i, s)| (i.trim(), s.trim()))
+        .filter(|(i, s)| !i.is_empty() && !s.is_empty())
+    else {
+        return keyring_blob::delete(backend, &account);
+    };
+    let payload = Zeroizing::new(
+        serde_json::json!({ "clientId": id, "clientSecret": secret }).to_string(),
+    );
+    keyring_blob::set(backend, &account, &payload)
+}
+
+/// Load optional Cloudflare Access service token credentials from OS keychain.
+pub fn load_cf_access_token(
+    backend: &dyn Backend,
+    hub_id: &str,
+) -> Result<Option<(String, String)>, String> {
+    let hub_id = hub_id.trim();
+    if hub_id.is_empty() {
+        return Ok(None);
+    }
+    let account = cf_access_account(hub_id);
+    let Some(raw) = keyring_blob::get(backend, &account)? else {
+        return Ok(None);
+    };
+    let secret = Zeroizing::new(raw);
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(secret.trim()) else {
+        return Ok(None);
+    };
+    let id = val
+        .get("clientId")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let sec = val
+        .get("clientSecret")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    Ok(id.zip(sec).map(|(i, s)| (i.to_string(), s.to_string())))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -237,5 +298,17 @@ mod tests {
 
         store_peer_token(&store, "d-desk", None).unwrap();
         assert_eq!(load_peer_token(&store, "d-desk").unwrap(), None);
+    }
+
+    #[test]
+    fn cloudflare_access_token_roundtrips_in_keychain_and_clears() {
+        let store = Mem::default();
+        store_cf_access_token(&store, "d-remote", Some(("cid-123.access", "csec-xyz"))).unwrap();
+        assert_eq!(
+            load_cf_access_token(&store, "d-remote").unwrap(),
+            Some(("cid-123.access".into(), "csec-xyz".into()))
+        );
+        store_cf_access_token(&store, "d-remote", None).unwrap();
+        assert_eq!(load_cf_access_token(&store, "d-remote").unwrap(), None);
     }
 }

@@ -239,3 +239,36 @@
     }
   }
 }
+
+.remote-tools-list {
+  margin: 0;
+  padding-left: var(--space-16);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  font-size: var(--font-caption);
+  color: var(--muted);
+}
+
+.remote-tunnel-details summary {
+  cursor: pointer;
+  font-size: var(--font-caption);
+  color: var(--muted);
+}
+
+.remote-tunnel-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8);
+  margin-top: var(--space-8);
+}
+
+.remote-ingress-pre {
+  margin: var(--space-4) 0 0;
+  padding: var(--space-8);
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border);
+  background: var(--bg);
+  font-size: var(--font-caption);
+  overflow-x: auto;
+}
