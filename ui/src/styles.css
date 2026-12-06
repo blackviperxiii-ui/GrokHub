@@ -5667,6 +5667,11 @@ a.feed-title:focus-visible {
   margin-top: 4px;
 }
 
+.home-tile.skeleton .skeleton-line.wide {
+  flex: 0 0 auto;
+  width: 100%;
+}
+
 .skeleton .skeleton-line.short {
   width: 60%;
 }

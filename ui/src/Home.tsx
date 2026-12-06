@@ -496,6 +496,28 @@ const SLOW_MODULES = new Set([
   "game_mode",
 ]);
 
+const HOME_SKELETON_TILES: ReadonlyArray<{ size: SlotSize; extraLine?: boolean }> = [
+  { size: "large", extraLine: true },
+  { size: "medium" },
+  { size: "small" },
+  { size: "small" },
+];
+
+/** Placeholder bento tiles shown while Home's first layout read is in flight. */
+function HomeSkeleton() {
+  return (
+    <ul className="home-grid" aria-busy="true" aria-label="Loading tiles">
+      {HOME_SKELETON_TILES.map((tile, i) => (
+        <li key={i} className={`home-tile ${tile.size} skeleton`} aria-hidden="true">
+          <span className="skeleton-line wide" />
+          {tile.extraLine && <span className="skeleton-line" />}
+          <span className="skeleton-line short" />
+        </li>
+      ))}
+    </ul>
+  );
+}
+
 /** Home: the cabin's tile grid from the same home_layout.json, shell first
  * with each tile loading behind it. Edit Home saves that same file. */
 export function Home({
@@ -725,27 +747,7 @@ export function Home({
           {status}
         </p>
       )}
-      {page === null && !note && (
-        <ul className="home-grid" aria-busy="true" aria-label="Loading tiles">
-          <li className="home-tile large skeleton" aria-hidden="true">
-            <span className="skeleton-line wide" />
-            <span className="skeleton-line" />
-            <span className="skeleton-line short" />
-          </li>
-          <li className="home-tile medium skeleton" aria-hidden="true">
-            <span className="skeleton-line wide" />
-            <span className="skeleton-line short" />
-          </li>
-          <li className="home-tile small skeleton" aria-hidden="true">
-            <span className="skeleton-line wide" />
-            <span className="skeleton-line short" />
-          </li>
-          <li className="home-tile small skeleton" aria-hidden="true">
-            <span className="skeleton-line wide" />
-            <span className="skeleton-line short" />
-          </li>
-        </ul>
-      )}
+      {page === null && !note && <HomeSkeleton />}
       {page && (
         <>
           <ul className="home-grid" aria-label="Tiles">

@@ -1,0 +1,1 @@
+- Home: extracted `HomeSkeleton` with parameterized tile shapes during the first layout read and fixed `.home-tile.skeleton .skeleton-line.wide` so title skeleton bars stay fixed-height instead of stretching vertically in column-flex tiles while honoring reduced motion.

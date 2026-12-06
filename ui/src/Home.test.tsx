@@ -972,4 +972,18 @@ describe("Home", () => {
     expect(days[6]).toHaveClass("on", "today");
     expect(days[6]).toHaveAttribute("aria-label", "Sunday (today): XP earned");
   });
+
+  it("clears the loading skeleton and shows Try again if the first Home read fails", async () => {
+    let rejectLayout: (err: unknown) => void = () => {};
+    api.getHome.mockReturnValueOnce(new Promise<HomePage>((_resolve, reject) => (rejectLayout = reject)));
+    const { container } = render(<Home {...routes()} remote={false} />);
+    expect(screen.getByRole("list", { name: "Loading tiles" })).toHaveAttribute("aria-busy", "true");
+    expect(container.querySelectorAll(".home-tile.skeleton")).toHaveLength(4);
+
+    rejectLayout(new Error("Home unreachable"));
+    expect(await screen.findByText(/Home unreachable/)).toBeVisible();
+    expect(screen.queryByRole("list", { name: "Loading tiles" })).toBeNull();
+    expect(container.querySelectorAll(".home-tile.skeleton")).toHaveLength(0);
+    expect(screen.getByRole("button", { name: "Try again" })).toBeVisible();
+  });
 });

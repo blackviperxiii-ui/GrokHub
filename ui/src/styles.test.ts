@@ -303,6 +303,20 @@ describe("styles.css Code tab layout", () => {
       ".code-editor-host .cm-searchMatch { background: color-mix(in srgb, var(--steel) 35%, transparent); }",
     );
   });
+
+  it("keeps Home skeleton bars fixed-height in column tiles and disables animation for reduced motion", () => {
+    expect(rule(CSS, ".home-tile.skeleton .skeleton-line.wide {")).toBe(
+      ".home-tile.skeleton .skeleton-line.wide { flex: 0 0 auto; width: 100%; }",
+    );
+    const reduced = mediaBlocks(CSS, "(prefers-reduced-motion: reduce)").find((b) =>
+      b.includes(".skeleton .skeleton-line"),
+    );
+    expect(reduced).toBeTruthy();
+    expect(reduced).toContain("animation: none;");
+    expect(
+      rule(CSS, ':root[data-reduce-motion="true"] .skeleton .skeleton-line,\n:root[data-reduce-motion="true"] .skeleton .skeleton-block {'),
+    ).toContain("animation: none;");
+  });
 });
 
 describe("styles.css forced-colors", () => {
