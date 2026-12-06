@@ -4188,6 +4188,13 @@ button.danger:not(:disabled)::before {
   gap: 12px;
 }
 
+.msg-speak-btn,
+.alerts-enable {
+  min-height: 36px;
+  padding: 4px 10px;
+  font-size: 13px;
+}
+
 .settings dl {
   display: grid;
   grid-template-columns: max-content 1fr;

@@ -28,6 +28,12 @@ pub const STT_MODEL_ID: &str = "parakeet-tdt-0.6b-v3-int8";
 pub const WAV_MAX: usize = 10 * 1024 * 1024;
 /// Push to talk takes at most this long a recording.
 pub const SECONDS_MAX: u64 = 60;
+/// Remote phone push-to-talk raw WAV cap (fits cleanly inside the HTTP body cap).
+pub const REMOTE_WAV_MAX: usize = 700 * 1024;
+/// Remote phone push-to-talk maximum duration in seconds.
+pub const REMOTE_SECONDS_MAX: u64 = 20;
+/// Remote phone TTS text length cap (characters).
+pub const REMOTE_TTS_TEXT_MAX: usize = 2000;
 /// The answer is a short JSON object; more than this is not a transcript.
 const ANSWER_MAX: u64 = 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(60);
@@ -38,6 +44,9 @@ const BOUNDARY: &str = "----grokhubstt";
 pub const NO_KEY: &str =
     "Voice needs Grok sign-in or an xAI API key in Settings → Account, or Local AI enabled in Settings → Local AI.";
 pub const TOO_LONG: &str = "That recording is over 60 seconds. Hold the mic for a minute or less.";
+pub const REMOTE_TOO_LONG: &str =
+    "That remote recording is over 20 seconds. Hold the mic for 20 seconds or less.";
+pub const REMOTE_TTS_TOO_LONG: &str = "That reply is too long to speak on the phone at once.";
 pub const TOO_BIG: &str = "That recording is too big to send.";
 pub const NOT_WAV: &str = "That recording isn't a WAV file.";
 pub const EMPTY: &str = "Didn't catch any words. Hold the mic and speak, then let go.";
@@ -235,9 +244,63 @@ pub fn check(wav: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+/// Tighter size and duration bounds for remote phone push-to-talk audio.
+pub fn check_remote(wav: &[u8]) -> Result<(), String> {
+    if wav.len() > REMOTE_WAV_MAX {
+        return Err(TOO_BIG.into());
+    }
+    let seconds = wav_seconds(wav).ok_or_else(|| NOT_WAV.to_string())?;
+    if seconds > REMOTE_SECONDS_MAX as f64 + 0.5 {
+        return Err(REMOTE_TOO_LONG.into());
+    }
+    if seconds <= 0.0 {
+        return Err(EMPTY.into());
+    }
+    Ok(())
+}
+
 /// Turns one push-to-talk recording into text without an app handle or chat.
 pub fn transcribe(config_dir: &Path, wav: &[u8]) -> Result<Transcript, String> {
     transcribe_with(None, config_dir, "", wav)
+}
+
+/// Scoped remote push-to-talk transcription for paired mobile browsers.
+pub fn transcribe_remote(
+    app: Option<&tauri::AppHandle>,
+    config_dir: &Path,
+    chat: &str,
+    wav: &[u8],
+) -> Result<Transcript, String> {
+    check_remote(wav)?;
+    transcribe_with(app, config_dir, chat, wav)
+}
+
+/// Scoped and length-bounded TTS for paired mobile browsers, backed by the host
+/// speech router (`voice_live::speak_with`).
+pub fn speak_remote(
+    app: Option<&tauri::AppHandle>,
+    config_dir: &Path,
+    chat: &str,
+    voice: &str,
+    text: &str,
+    asked: u64,
+) -> Result<crate::voice_live::Spoken, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("Nothing to speak.".into());
+    }
+    if trimmed.chars().count() > REMOTE_TTS_TEXT_MAX {
+        return Err(REMOTE_TTS_TOO_LONG.into());
+    }
+    crate::voice_live::speak_with(
+        app,
+        config_dir,
+        &models_dir(config_dir),
+        chat,
+        voice,
+        trimmed,
+        asked,
+    )
 }
 
 /// Turns one recording made in `chat` into text via the shared voice router,
@@ -300,12 +363,8 @@ fn transcribe_with_env(
                         Ok(text) => return Ok(heard(*source, fell_back, "", text)),
                         Err(err) if err == EMPTY => return Err(err),
                         Err(err) => {
-                            if !env.loopback_override && err != *nyx_core::offline::OFFLINE_MSG
-                            {
-                                voice_route::note_xai_failure(
-                                    StageKind::Stt,
-                                    nyx_core::now_ms(),
-                                );
+                            if !env.loopback_override && err != *nyx_core::offline::OFFLINE_MSG {
+                                voice_route::note_xai_failure(StageKind::Stt, nyx_core::now_ms());
                             }
                             let has_local_after = sources[idx + 1..].contains(&SpeechSource::Local);
                             if !has_local_after
@@ -1114,5 +1173,47 @@ mod tests {
         );
         assert!(!nyx_agent::route::local_resident::held());
         assert_eq!(clips_left(), 0);
+    }
+
+    #[test]
+    fn remote_voice_bounds_enforce_size_duration_and_tts_text_cap() {
+        assert_eq!(check_remote(b"not-wav"), Err(NOT_WAV.to_string()));
+        assert_eq!(check_remote(&wav(0)), Err(EMPTY.to_string()));
+        assert_eq!(
+            check_remote(&vec![0u8; REMOTE_WAV_MAX + 1]),
+            Err(TOO_BIG.to_string())
+        );
+        // 8 kHz * 2 bytes/sample = 16 KB/sec -> 22s = 352 KB (under REMOTE_WAV_MAX, over 20s)
+        let mut long_wav = vec![0u8; 44];
+        long_wav[0..4].copy_from_slice(b"RIFF");
+        long_wav[4..8].copy_from_slice(&(36 + 352_000u32).to_le_bytes());
+        long_wav[8..12].copy_from_slice(b"WAVE");
+        long_wav[12..16].copy_from_slice(b"fmt ");
+        long_wav[16..20].copy_from_slice(&16u32.to_le_bytes());
+        long_wav[20..22].copy_from_slice(&1u16.to_le_bytes());
+        long_wav[22..24].copy_from_slice(&1u16.to_le_bytes());
+        long_wav[24..28].copy_from_slice(&8_000u32.to_le_bytes());
+        long_wav[28..32].copy_from_slice(&16_000u32.to_le_bytes());
+        long_wav[32..34].copy_from_slice(&2u16.to_le_bytes());
+        long_wav[34..36].copy_from_slice(&16u16.to_le_bytes());
+        long_wav[36..40].copy_from_slice(b"data");
+        long_wav[40..44].copy_from_slice(&352_000u32.to_le_bytes());
+        long_wav.resize(44 + 352_000, 0);
+        assert_eq!(check_remote(&long_wav), Err(REMOTE_TOO_LONG.to_string()));
+
+        // Valid short 1-second 16kHz PCM WAV passes check_remote.
+        assert!(check_remote(&wav(32_000)).is_ok());
+
+        // TTS rejects empty and oversized text.
+        let cfg = temp_dir("remote-tts-cap");
+        assert_eq!(
+            speak_remote(None, &cfg, "", "eve", "   ", 0),
+            Err("Nothing to speak.".to_string())
+        );
+        let too_long = "a".repeat(REMOTE_TTS_TEXT_MAX + 1);
+        assert_eq!(
+            speak_remote(None, &cfg, "", "eve", &too_long, 0),
+            Err(REMOTE_TTS_TOO_LONG.to_string())
+        );
     }
 }

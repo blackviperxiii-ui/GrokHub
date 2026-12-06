@@ -14,6 +14,8 @@ import { downsample, encodeWav, toBase64 } from "./wav";
 
 /** The desktop refuses more (src-tauri/src/voice.rs). */
 export const MAX_MS = 60_000;
+/** Phone companion PTT cap: matches Rust's 20s remote WAV limit. */
+export const REMOTE_MAX_MS = 20_000;
 export const MIC_DENIED = `${PRODUCT_NAME} isn't allowed to use the microphone. Allow it in your system settings, then hold the mic again.`;
 export const NO_MIC = "No microphone found.";
 export const CANT_RECORD = "This device can't record here.";
@@ -179,6 +181,7 @@ export function Mic({
   conversationId,
   busy,
   active,
+  maxMs = MAX_MS,
 }: {
   onText: (words: string) => void;
   /** A note for the chat's error line (no mic, permission, the desktop's refusal). */
@@ -191,6 +194,7 @@ export function Mic({
   conversationId?: string | null;
   busy: boolean;
   active: boolean;
+  maxMs?: number;
 }) {
   const [state, setState] = useState<State>("idle");
   const setNote = (note: string) => onError(note);
@@ -222,7 +226,7 @@ export function Mic({
         return null;
       },
     );
-    timer.current = setTimeout(() => void finish(), MAX_MS);
+    timer.current = setTimeout(() => void finish(), maxMs);
   }
 
   async function finish() {

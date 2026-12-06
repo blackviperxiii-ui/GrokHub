@@ -339,6 +339,36 @@ export function subscribe<T>(event: string, handler: (payload: T) => void): Prom
   });
 }
 
+/** Streams a spoken reply audio file from the paired desktop over `/remote/v1/tts`. */
+export async function fetchRemoteTtsAudio(
+  text: string,
+  conversationId?: string | null,
+): Promise<{ blob: Blob; voice: string }> {
+  const now = link;
+  if (!now) throw new Error(NOT_PAIRED);
+  const res = await fetch(`${now.base}${REMOTE_PREFIX}/tts`, {
+    method: "POST",
+    credentials: "omit",
+    cache: "no-store",
+    headers: {
+      "Content-Type": "application/json",
+      ...auth(now.code),
+    },
+    body: JSON.stringify({ text, conversationId: conversationId ?? null }),
+  });
+  if (res.status === 401) {
+    if (loadRememberedToken() === now.code) clearRememberedToken();
+    if (link === now) setLink(null);
+    throw new Error(CODE_REFUSED);
+  }
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ error: `TTS failed (${res.status})` }));
+    throw new Error((err as { error?: string }).error || `TTS failed (${res.status})`);
+  }
+  const voice = res.headers.get("X-Nyx-Voice") ?? "";
+  return { blob: await res.blob(), voice };
+}
+
 /** Lazy Tauri webview handle for desktop-only drag/drop events inside the shell. */
 export async function currentWebview() {
   const { getCurrentWebview } = await import("@tauri-apps/api/webview");

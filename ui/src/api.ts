@@ -135,8 +135,8 @@ export const CORE_ONLY: Capabilities = {
   library: false,
 };
 
-/** The web app gets chat, memory, automations, connectors and Pulse. */
-export const WEB: Capabilities = { ...CORE_ONLY, pulse: true, remote: true };
+/** The web app gets chat, memory, automations, connectors, Pulse and scoped voice. */
+export const WEB: Capabilities = { ...CORE_ONLY, voice: true, pulse: true, remote: true };
 
 export function getCapabilities(): Promise<Capabilities> {
   if (!inShell()) return Promise.resolve(WEB);
@@ -667,9 +667,12 @@ export interface HeardWords {
 }
 
 /** Push to talk: one WAV (base64) to text for the draft, heard with the
- * engine `conversationId` needs. Never sends. */
+ * engine `conversationId` needs (bounded on the phone companion). Never sends. */
 export function transcribe(wav: string, conversationId?: string | null): Promise<HeardWords> {
-  return invoke<HeardWords>("transcribe", { wav, conversationId: conversationId ?? null });
+  return invoke<HeardWords>(inShell() ? "transcribe" : "transcribe_remote", {
+    wav,
+    conversationId: conversationId ?? null,
+  });
 }
 
 /** What the open mic heard, as voice mode's backend reports it. */
@@ -747,9 +750,12 @@ export function voiceReplyHush(): Promise<void> {
 }
 
 /** One piece of the reply as speech, in the chat's voice, with the engine
- * `conversationId` needs. */
+ * `conversationId` needs (bounded on the phone companion). */
 export function voiceSpeak(text: string, conversationId?: string | null): Promise<Spoken> {
-  return invoke<Spoken>("voice_speak", { text, conversationId: conversationId ?? null });
+  return invoke<Spoken>(inShell() ? "voice_speak" : "speak_remote", {
+    text,
+    conversationId: conversationId ?? null,
+  });
 }
 
 /** Auto picks every voice source; Local only keeps them all on this computer. */
@@ -7240,4 +7246,19 @@ export function nyxLook(args: { tool?: string; mood?: Mood }): Promise<(NyxLook 
 /** Settings → Personality's picture paths, by preset id. Desktop only. */
 export function nyxTiles(ids: string[]): Promise<Record<string, string>> {
   return invoke<Record<string, string>>("nyx_tiles", { ids });
+}
+
+/** Alert emitted over SSE when a run finishes or needs the user's attention. */
+export interface RemoteAlert {
+  id: string;
+  kind: "needs_you" | "run_done" | "automation_done";
+  title: string;
+  body: string;
+  conversationId?: string | null;
+  url?: string;
+}
+
+/** Private local/Tailscale alert stream for Needs-you prompts and finished runs. */
+export function onRemoteAlert(handler: (alert: RemoteAlert) => void): Promise<UnlistenFn> {
+  return subscribe<RemoteAlert>("remote://alert", handler);
 }

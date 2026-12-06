@@ -1974,6 +1974,48 @@ async fn transcribe(
     .map_err(|e| e.to_string())?
 }
 
+/// Scoped remote push-to-talk transcription (size & duration capped for web/PWA).
+#[tauri::command]
+async fn transcribe_remote(
+    app: AppHandle,
+    state: State<'_, ShellState>,
+    wav: String,
+    conversation_id: Option<String>,
+) -> Result<voice::Transcript, String> {
+    use base64::Engine as _;
+    capabilities::needs(capabilities::current().voice, "Voice")?;
+    if wav.len() / 4 * 3 > voice::REMOTE_WAV_MAX + 3 {
+        return Err(voice::TOO_BIG.into());
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(wav.trim())
+        .map_err(|_| voice::NOT_WAV.to_string())?;
+    let config_dir = state.config_dir.clone();
+    let chat = conversation_id.unwrap_or_default();
+    tauri::async_runtime::spawn_blocking(move || {
+        voice::transcribe_remote(Some(&app), &config_dir, &chat, &bytes)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Scoped remote TTS synthesis (length-capped for web/PWA).
+#[tauri::command]
+async fn speak_remote(
+    app: AppHandle,
+    state: State<'_, ShellState>,
+    text: String,
+    conversation_id: Option<String>,
+) -> Result<voice_live::Spoken, String> {
+    capabilities::needs(capabilities::current().voice, "Voice")?;
+    let dir = state.config_dir.clone();
+    let speech_voice = personality::speech_voice(&dir, &current(&state));
+    let asked = voice_live::hushes();
+    let chat = conversation_id.unwrap_or_default();
+    off_main(move || voice::speak_remote(Some(&app), &dir, &chat, speech_voice, &text, asked))
+        .await?
+}
+
 /// Answers a question or a connector form in an open chat.
 #[tauri::command]
 fn answer_elicit(
@@ -5999,6 +6041,43 @@ fn remote_call(app: &AppHandle, command: &str, args: &Value) -> Result<Value, St
             reply_pick(state, arg(args, "key")?);
             Ok(Value::Null)
         }
+        "transcribe_remote" => {
+            use base64::Engine as _;
+            let chat = arg::<Option<String>>(args, "conversationId")?.unwrap_or_default();
+            if !chat.is_empty() {
+                web_may_take(&web, &state.config_dir, open_here, &chat)?;
+            }
+            let wav: String = arg(args, "wav")?;
+            if wav.len() / 4 * 3 > voice::REMOTE_WAV_MAX + 3 {
+                return Err(voice::TOO_BIG.into());
+            }
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(wav.trim())
+                .map_err(|_| voice::NOT_WAV.to_string())?;
+            out(voice::transcribe_remote(
+                Some(app),
+                &state.config_dir,
+                &chat,
+                &bytes,
+            )?)
+        }
+        "speak_remote" => {
+            let chat = arg::<Option<String>>(args, "conversationId")?.unwrap_or_default();
+            if !chat.is_empty() {
+                web_may_take(&web, &state.config_dir, open_here, &chat)?;
+            }
+            let text: String = arg(args, "text")?;
+            let speech_voice = personality::speech_voice(&state.config_dir, &current(&state));
+            let asked = voice_live::hushes();
+            out(voice::speak_remote(
+                Some(app),
+                &state.config_dir,
+                &chat,
+                speech_voice,
+                &text,
+                asked,
+            )?)
+        }
         _ => Err(remote::refused()),
     }
 }
@@ -6055,11 +6134,52 @@ fn start_scheduler(app: &tauri::App) {
     let config_dir = app.state::<ShellState>().config_dir.clone();
     let handle = app.handle().clone();
     let dir = config_dir.clone();
+    let dir_alerts = config_dir.clone();
     scheduler::start(
         config_dir,
         move || scheduled_route(&dir),
         move |fired| {
             let _ = handle.emit(scheduler::RAN_EVENT, fired);
+            let failed = fired.result.failed();
+            let body: String = if failed {
+                fired.result.error.clone()
+            } else {
+                fired.result.text.chars().take(160).collect()
+            };
+            let web = handle.state::<Arc<remote::WebAccess>>();
+            web.notify_alert(&remote::RemoteAlert {
+                id: format!("sched:{}:{}", fired.id, nyx_core::now_ms()),
+                kind: if failed {
+                    "run_error".into()
+                } else {
+                    "run_done".into()
+                },
+                title: fired.name.clone(),
+                body: body.clone(),
+                conversation_id: None,
+            });
+            let (trust, pairs) = channel_asks::private_alert_targets(&dir_alerts);
+            if !pairs.is_empty() {
+                let store = nyx_agent::channels_net::os_keychain();
+                let msg = nyx_core::msg_channels::AlertMessage {
+                    id: format!("sched:{}", fired.id),
+                    kind: if failed {
+                        nyx_core::msg_channels::AlertKind::RunError
+                    } else {
+                        nyx_core::msg_channels::AlertKind::RunDone
+                    },
+                    title: fired.name.clone(),
+                    body,
+                };
+                nyx_core::msg_channels::dispatch_private_alerts(&trust, &pairs, &msg, |t, text| {
+                    let to = channel_inbox::ReplyTo {
+                        channel: t.channel,
+                        sender: t.sender.clone(),
+                        to: t.to.clone(),
+                    };
+                    channels::send_answer(&dir_alerts, &store, &to, text)
+                });
+            }
         },
     );
 }
@@ -6081,6 +6201,18 @@ fn start_channel_inbox(app: AppHandle) {
             let dir = config_dir.as_path();
             let store = nyx_agent::channels_net::os_keychain();
             let waiting = inbox::decisions(dir);
+            let web = app.state::<Arc<remote::WebAccess>>();
+            for d in &waiting {
+                if !d.chat_id.is_empty() && web.owns(&d.chat_id) {
+                    web.notify_alert(&remote::RemoteAlert {
+                        id: format!("inbox:{}:{}", d.kind, d.id),
+                        kind: "needs_you".into(),
+                        title: "Needs you".into(),
+                        body: d.what.clone(),
+                        conversation_id: Some(d.chat_id.clone()),
+                    });
+                }
+            }
             let texts = asks.sync(&waiting, &mut nyx_core::fill_random);
             if !texts.is_empty() {
                 for to in channel_asks::targets(dir) {
@@ -7120,6 +7252,8 @@ pub fn run() {
             send_chat,
             toggle_message_reaction,
             transcribe,
+            transcribe_remote,
+            speak_remote,
             voice_live::voice_live_start,
             voice_live::voice_live_chat,
             voice_live::voice_live_stop,

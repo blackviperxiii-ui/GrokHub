@@ -89,3 +89,26 @@ self.addEventListener("fetch", (event) => {
     }),
   );
 });
+
+// Focus or open the phone companion at the Needs-you inbox / run when a notification is tapped.
+self.addEventListener("notificationclick", (event) => {
+  event.notification.close();
+  const target = (event.notification.data && event.notification.data.url) || "/";
+  event.waitUntil(
+    self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((list) => {
+      for (const client of list) {
+        if ("focus" in client) {
+          client.focus();
+          if ("navigate" in client && typeof target === "string") {
+            return client.navigate(target).catch(() => client);
+          }
+          return client;
+        }
+      }
+      if (self.clients.openWindow) {
+        return self.clients.openWindow(target);
+      }
+      return undefined;
+    }),
+  );
+});

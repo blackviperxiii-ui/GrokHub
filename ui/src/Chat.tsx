@@ -15,6 +15,7 @@ import {
 } from "react";
 import { MoreHorizontal, X } from "lucide-react";
 import { useVirtualizer } from "@tanstack/react-virtual";
+import { errorText } from "./errorText";
 import {
   addAutomation,
   answerElicit,
@@ -86,7 +87,8 @@ import { Lightbox } from "./FeedCard";
 import type { View } from "./Palette";
 import { Markdown } from "./Markdown";
 import { displayText } from "./md";
-import { appendDraft, Mic } from "./Mic";
+import { appendDraft, MAX_MS, Mic, REMOTE_MAX_MS } from "./Mic";
+import { fetchRemoteTtsAudio } from "./transport";
 import { Loading } from "./features/loading/Loading";
 import { useChatVoice } from "./features/voice/voiceContext";
 
@@ -808,9 +810,11 @@ const AssistantBubble = memo(function AssistantBubble({
   msgId,
   reactions,
   highlighted,
+  speaking,
   onMenu,
   onReply,
   onToggleReaction,
+  onSpeak,
 }: {
   text: string;
   streaming: boolean;
@@ -818,9 +822,11 @@ const AssistantBubble = memo(function AssistantBubble({
   msgId?: string;
   reactions?: ReactionEntry[];
   highlighted?: boolean;
+  speaking?: boolean;
   onMenu?: MenuAt;
   onReply?: (ref: ReplyRef) => void;
   onToggleReaction?: (msgId: string, emoji: string) => void;
+  onSpeak?: (id: string, text: string) => void;
 }) {
   "use memo";
   const longPress = useLongPressReveal();
@@ -868,6 +874,17 @@ const AssistantBubble = memo(function AssistantBubble({
               onToggleReaction={(emoji) => onToggleReaction(msgId, emoji)}
             />
           </Suspense>
+        )}
+        {!streaming && onSpeak && shown.trim() && (
+          <button
+            type="button"
+            className="quiet msg-speak-btn"
+            aria-label={speaking ? "Stop reading reply aloud" : "Listen to reply"}
+            aria-pressed={Boolean(speaking)}
+            onClick={() => onSpeak(msgId ?? shown.slice(0, 32), shown)}
+          >
+            {speaking ? "Stop" : "Listen"}
+          </button>
         )}
       </div>
       {msgId && onToggleReaction && (
@@ -1235,11 +1252,13 @@ function LogItem({
   item,
   msgId,
   highlighted,
+  speaking,
   busy,
   onMenu,
   onReply,
   onJumpReply,
   onToggleReaction,
+  onSpeak,
   onAnswerCard,
   onConfirm,
   onPanelAction,
@@ -1254,6 +1273,7 @@ function LogItem({
   item: Item;
   msgId?: string;
   highlighted?: boolean;
+  speaking?: boolean;
   busy: boolean;
   /** New thoughts in this chat start folded (thoughts.ts startsCollapsed). */
   thoughtsFolded: boolean;
@@ -1264,6 +1284,7 @@ function LogItem({
   onReply?: (ref: ReplyRef) => void;
   onJumpReply?: (id: string) => void;
   onToggleReaction?: (msgId: string, emoji: string) => void;
+  onSpeak?: (id: string, text: string) => void;
   /** Nyx's face beside each reply, when Nyx is on. */
   nyxUrl?: string;
   onAnswerCard: (item: ElicitItem, action: ElicitAction, value: string, field?: string) => void;
@@ -1313,9 +1334,11 @@ function LogItem({
               msgId={msgId}
               reactions={item.reactions}
               highlighted={highlighted}
+              speaking={speaking}
               onMenu={menu}
               onReply={busy || item.streaming ? undefined : onReply}
               onToggleReaction={item.streaming ? undefined : onToggleReaction}
+              onSpeak={item.streaming ? undefined : onSpeak}
             />
           </div>
         );
@@ -1327,9 +1350,11 @@ function LogItem({
           msgId={msgId}
           reactions={item.reactions}
           highlighted={highlighted}
+          speaking={speaking}
           onMenu={menu}
           onReply={busy || item.streaming ? undefined : onReply}
           onToggleReaction={item.streaming ? undefined : onToggleReaction}
+          onSpeak={item.streaming ? undefined : onSpeak}
         />
       );
     }
@@ -1623,6 +1648,7 @@ type VirtualRowHandlers = {
   startReply: (ref: ReplyRef) => void;
   jumpReply: (id: string) => void;
   toggleReaction: (msgId: string, emoji: string) => void;
+  speakRemote: (id: string, text: string) => void;
   answerCard: (item: ElicitItem, action: ElicitAction, value: string, field?: string) => void;
   settleConfirm: (item: Item, yes: boolean) => void;
   applyFix: (text: string) => void;
@@ -1704,6 +1730,8 @@ const MemoLogItemRow = memo(function MemoLogItemRow({
   item,
   msgId,
   highlighted,
+  speaking,
+  remote,
   busy,
   thoughtsFolded,
   canAct,
@@ -1714,6 +1742,8 @@ const MemoLogItemRow = memo(function MemoLogItemRow({
   item: Item;
   msgId?: string;
   highlighted: boolean;
+  speaking: boolean;
+  remote: boolean;
   busy: boolean;
   thoughtsFolded: boolean;
   canAct: boolean;
@@ -1728,6 +1758,7 @@ const MemoLogItemRow = memo(function MemoLogItemRow({
         item={item}
         msgId={msgId}
         highlighted={highlighted}
+        speaking={speaking}
         busy={busy}
         thoughtsFolded={thoughtsFolded}
         onFold={(fold) => handlers.foldThought(index, fold)}
@@ -1735,6 +1766,7 @@ const MemoLogItemRow = memo(function MemoLogItemRow({
         onReply={canAct ? handlers.startReply : undefined}
         onJumpReply={handlers.jumpReply}
         onToggleReaction={canAct ? handlers.toggleReaction : undefined}
+        onSpeak={remote ? handlers.speakRemote : undefined}
         nyxUrl={nyxUrl}
         onAnswerCard={handlers.answerCard}
         onConfirm={handlers.settleConfirm}
@@ -1902,6 +1934,45 @@ function ChatInner({
   const { VoiceButton, VoiceCaption, VoiceLine } = voice;
   /** Which engine push to talk heard the last words with, and why. */
   const [micLine, setMicLine] = useState("");
+  /** Message currently being read aloud over `/remote/v1/tts`. */
+  const [speakingId, setSpeakingId] = useState<string | null>(null);
+  const remoteAudioRef = useRef<{ audio: HTMLAudioElement; url: string } | null>(null);
+  function stopRemoteAudio() {
+    const cur = remoteAudioRef.current;
+    if (!cur) return;
+    cur.audio.pause();
+    URL.revokeObjectURL(cur.url);
+    remoteAudioRef.current = null;
+    setSpeakingId(null);
+  }
+  useEffect(() => () => stopRemoteAudio(), []);
+  async function speakRemoteMsg(id: string, text: string) {
+    if (speakingId === id) {
+      stopRemoteAudio();
+      return;
+    }
+    stopRemoteAudio();
+    setSpeakingId(id);
+    try {
+      const { blob } = await fetchRemoteTtsAudio(text, conversationId);
+      const url = URL.createObjectURL(blob);
+      const audio = new Audio(url);
+      remoteAudioRef.current = { audio, url };
+      const done = () => {
+        if (remoteAudioRef.current?.url === url) {
+          URL.revokeObjectURL(url);
+          remoteAudioRef.current = null;
+          setSpeakingId(null);
+        }
+      };
+      audio.onended = done;
+      audio.onerror = done;
+      await audio.play();
+    } catch (err) {
+      stopRemoteAudio();
+      setError(errorText(err));
+    }
+  }
   /** The next message: it sends after this render. */
   const [nextUp, setNextUp] = useState<{
     text: string;
@@ -3730,6 +3801,9 @@ function ChatInner({
     toggleReaction: (msgId, emoji) => {
       void handleToggleReaction(msgId, emoji);
     },
+    speakRemote: (id, text) => {
+      void speakRemoteMsg(id, text);
+    },
     answerCard,
     settleConfirm,
     applyFix: (text) => {
@@ -3756,6 +3830,9 @@ function ChatInner({
       jumpReply: jumpToMessage,
       toggleReaction: (msgId, emoji) => {
         void handleToggleReaction(msgId, emoji);
+      },
+      speakRemote: (id, text) => {
+        void speakRemoteMsg(id, text);
       },
       answerCard,
       settleConfirm,
@@ -3794,6 +3871,9 @@ function ChatInner({
   const stableToggleReaction = useCallback((msgId: string, emoji: string) => {
     rawRowHandlersRef.current.toggleReaction(msgId, emoji);
   }, []);
+  const stableSpeakRemote = useCallback((id: string, text: string) => {
+    rawRowHandlersRef.current.speakRemote(id, text);
+  }, []);
   const stableAnswerCard = useCallback(
     (item: ElicitItem, action: ElicitAction, value: string, field?: string) => {
       rawRowHandlersRef.current.answerCard(item, action, value, field);
@@ -3829,6 +3909,7 @@ function ChatInner({
       startReply: stableStartReply,
       jumpReply: stableJumpReply,
       toggleReaction: stableToggleReaction,
+      speakRemote: stableSpeakRemote,
       answerCard: stableAnswerCard,
       settleConfirm: stableSettleConfirm,
       applyFix: stableApplyFix,
@@ -3844,6 +3925,7 @@ function ChatInner({
       stableStartReply,
       stableJumpReply,
       stableToggleReaction,
+      stableSpeakRemote,
       stableAnswerCard,
       stableSettleConfirm,
       stableApplyFix,
@@ -4045,6 +4127,12 @@ function ChatInner({
                       highlighted={Boolean(
                         rowMsgIds[row.index] && rowMsgIds[row.index] === highlightedMsgId,
                       )}
+                      speaking={Boolean(
+                        speakingId &&
+                          row.item.kind === "assistant" &&
+                          speakingId === (rowMsgIds[row.index] ?? row.item.text.slice(0, 32)),
+                      )}
+                      remote={remote}
                       busy={busy}
                       thoughtsFolded={thoughtsFolded}
                       canAct={!remote}
@@ -4217,19 +4305,16 @@ function ChatInner({
             onPaste={attach.onPaste}
           />
         </div>
-        {!remote && (
-          <>
-            <Mic
-              onText={(words) => setDraft((now) => appendDraft(now, words))}
-              onError={setError}
-              onHint={setMicLine}
-              conversationId={conversationId}
-              busy={busy}
-              active={active}
-            />
-            <VoiceButton state={voice.state} session={voice.session} />
-          </>
-        )}
+        <Mic
+          onText={(words) => setDraft((now) => appendDraft(now, words))}
+          onError={setError}
+          onHint={setMicLine}
+          conversationId={conversationId}
+          busy={busy}
+          active={active}
+          maxMs={remote ? REMOTE_MAX_MS : MAX_MS}
+        />
+        {!remote && <VoiceButton state={voice.state} session={voice.session} />}
         {busyHere ? (
           <>
             {draft.trim() && !isSlashCommand(draft.trim(), remote) && (
