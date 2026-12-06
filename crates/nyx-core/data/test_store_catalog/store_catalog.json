@@ -1,0 +1,64 @@
+{
+  "schemaVersion": 1,
+  "version": 99,
+  "publishedAt": "2026-12-06T00:00:00Z",
+  "entries": [
+    {
+      "id": "tidy-notes",
+      "kind": "skill",
+      "name": "Tidy Notes",
+      "description": "Organize markdown notes under /home/user/notes.",
+      "version": "1.2.0",
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "sizeBytes": 1024,
+      "license": "MIT",
+      "author": "community",
+      "minTier": "T0",
+      "category": "Productivity",
+      "tags": [
+        "notes",
+        "markdown"
+      ],
+      "sourceUrl": "https://github.com/blackviperxiii-ui/GrokHub/releases/download/v9.9.9/tidy-notes.md"
+    },
+    {
+      "id": "everyday-life",
+      "kind": "skill_pack",
+      "name": "Everyday Life Pack",
+      "description": "Practical everyday workflows for the user.",
+      "version": "1.1.0",
+      "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "sizeBytes": 8192,
+      "license": "Apache-2.0",
+      "author": "community",
+      "minTier": "T0",
+      "category": "Everyday Life",
+      "tags": [
+        "meals",
+        "planning"
+      ],
+      "skills": [
+        "weekly-meal-plan",
+        "pantry-recipe-finder"
+      ]
+    },
+    {
+      "id": "rust-docs-core",
+      "kind": "knowledge_pack",
+      "name": "Rust Docs Core",
+      "description": "Offline Rust stdlib FTS5 reference pack for the user.",
+      "version": "2026.12.1",
+      "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "sizeBytes": 4194304,
+      "license": "MIT OR Apache-2.0",
+      "author": "rust-lang",
+      "minTier": "T1",
+      "category": "Coding",
+      "tags": [
+        "rust",
+        "docs"
+      ],
+      "sourceUrl": "https://github.com/blackviperxiii-ui/GrokHub/releases/download/v9.9.9/rust-docs-core.sqlite"
+    }
+  ]
+}

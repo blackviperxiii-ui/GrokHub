@@ -12,10 +12,13 @@ use std::path::Path;
 use serde::Serialize;
 
 use crate::skill::{
-    render_skill_md_with_meta, skill_dir_name, validate_skill_md_text, verify_and_record_skill,
-    SkillMd, SkillMeta,
+    is_allowed_spdx_license, parse_skill_meta, render_skill_md_with_meta, skill_dir_name,
+    validate_skill_md_text, verify_and_record_skill, verify_sha256_hex, SkillMd, SkillMeta,
 };
 use crate::skills_hub::InstallOutcome;
+
+/// Redistributable SPDX license for all built-in Skills Library packs.
+pub const LIBRARY_PACK_LICENSE: &str = "MIT";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -245,13 +248,32 @@ pub fn render_library_skill_md(skill: &LibrarySkill) -> String {
         tags: skill.tags.iter().map(|t| (*t).to_string()).collect(),
         pack: skill.pack.to_string(),
         origin: "library-pack".to_string(),
+        license: LIBRARY_PACK_LICENSE.to_string(),
         ..SkillMeta::default()
     };
     render_skill_md_with_meta(&md, &meta)
 }
 
-/// Validates rendered skill markdown with the same safety check used for
-/// agent-written and hub-installed skills, writes it atomically under
+fn validate_library_install_payload(
+    rendered: &str,
+    expected_sha256: Option<&str>,
+) -> Result<(), String> {
+    if let Some(expected) = expected_sha256 {
+        verify_sha256_hex(rendered.as_bytes(), expected)?;
+    }
+    validate_skill_md_text(rendered)?;
+    let meta = parse_skill_meta(rendered);
+    if !is_allowed_spdx_license(&meta.license) {
+        return Err(format!(
+            "Quarantined: library skill license `{}` is missing or not in the SPDX allowlist",
+            meta.license
+        ));
+    }
+    Ok(())
+}
+
+/// Validates rendered skill markdown with the same safety + SPDX license check
+/// used for community/store skills, writes it atomically under
 /// `{skills_dir}/{id}/SKILL.md`, and records it in `.skill-lock.json`.
 pub fn install_library_skill_text(
     skills_dir: &Path,
@@ -270,7 +292,7 @@ pub fn install_library_skill_text(
     if key.is_empty() {
         return Err("Skill has no usable name".into());
     }
-    validate_skill_md_text(rendered)?;
+    validate_library_install_payload(rendered, None)?;
     let dir = skills_dir.join(&key);
     let path = dir.join("SKILL.md");
     if path.is_file() {
@@ -287,6 +309,43 @@ pub fn install_library_skill_text(
     let scan = verify_and_record_skill(skills_dir, name, rendered);
     if let Some(reason) = scan.summary() {
         let _ = fs::remove_dir_all(&dir);
+        return Err(reason);
+    }
+    Ok(InstallOutcome {
+        name: key,
+        quarantined: None,
+    })
+}
+
+/// Stages and atomically updates a library/store skill `SKILL.md` after
+/// verifying SHA-256 (when provided), SPDX license allowlist, and `SKILL.md`
+/// safety scanner. Callers updating an existing skill wrap this in
+/// `ChangeLedger::record_skill_change` so prior bytes are snapshotted first.
+pub fn stage_and_update_library_skill_text(
+    skills_dir: &Path,
+    id: &str,
+    name: &str,
+    rendered: &str,
+    expected_sha256: Option<&str>,
+) -> Result<InstallOutcome, String> {
+    let key = {
+        let k = skill_dir_name(id);
+        if k.is_empty() {
+            skill_dir_name(name)
+        } else {
+            k
+        }
+    };
+    if key.is_empty() {
+        return Err("Skill has no usable name".into());
+    }
+    validate_library_install_payload(rendered, expected_sha256)?;
+    let dir = skills_dir.join(&key);
+    let path = dir.join("SKILL.md");
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    crate::work_file::write_private_atomic(&path, rendered.as_bytes())?;
+    let scan = verify_and_record_skill(skills_dir, name, rendered);
+    if let Some(reason) = scan.summary() {
         return Err(reason);
     }
     Ok(InstallOutcome {
@@ -406,6 +465,25 @@ mod tests {
             .unwrap_err();
         assert_eq!(sec_err, "Secrets never in markdown");
         assert!(!skills_dir.join("leaky-pack").exists());
+
+        let missing_lic = "---\nname: no-lic\n---\n\n# No Lic\n\n## Steps\n1. Safe\n";
+        let lic_err =
+            install_library_skill_text(&skills_dir, "no-lic", "No Lic", missing_lic).unwrap_err();
+        assert!(lic_err.contains("SPDX allowlist"), "{lic_err}");
+        assert!(!skills_dir.join("no-lic").exists());
+
+        let v2 = "---\nname: weekly-meal-plan\ndescription: Updated\nlicense: MIT\n---\n\n# Weekly Meal Plan\n\n## Steps\n1. Updated step\n";
+        let v2_sha = crate::skill::sha256_hex_bytes(v2.as_bytes());
+        let updated = stage_and_update_library_skill_text(
+            &skills_dir,
+            "weekly-meal-plan",
+            "Weekly Meal Plan",
+            v2,
+            Some(&v2_sha),
+        )
+        .expect("atomic skill update");
+        assert_eq!(updated.name, "weekly-meal-plan");
+        assert_eq!(fs::read_to_string(&skill_md).unwrap(), v2);
 
         let _ = fs::remove_dir_all(&root);
     }
