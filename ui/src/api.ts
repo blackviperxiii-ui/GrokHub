@@ -5419,6 +5419,11 @@ export function changeFilesFolder(): Promise<PrivacyPage> {
   return invoke<PrivacyPage>("change_files_folder");
 }
 
+/** Generic OS folder picker for Settings fields; `null` when closed. */
+export function pickFolder(title?: string): Promise<string | null> {
+  return invoke<string | null>("pick_folder", { title: title ?? null });
+}
+
 /** Settings → Background (src-tauri/src/background.rs). */
 export interface BackgroundPage {
   runner: string;

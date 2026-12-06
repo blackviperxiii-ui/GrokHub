@@ -7630,6 +7630,7 @@ pub fn run() {
             change_rows::change_row_keep,
             change_rows::change_row_restore,
             commands::privacy::save_defaults,
+            commands::privacy::pick_folder,
             commands::privacy::get_privacy,
             quiet_chip,
             commands::privacy::get_diagnostics,
