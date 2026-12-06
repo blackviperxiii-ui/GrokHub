@@ -44,7 +44,6 @@ export function Rail({
   pinned,
   collapsed,
   onOpen,
-  onChatMenu,
   onPin,
   onToggleSection,
   profile = null,
@@ -55,8 +54,6 @@ export function Rail({
   pinned: readonly View[];
   collapsed: readonly RailSectionId[];
   onOpen: (view: View) => void;
-  /** Chat's right-click menu (Clear chat), at the pointer; desktops only. */
-  onChatMenu: (at: { x: number; y: number }) => void;
   onPin: (view: View, pinned: boolean) => void;
   onToggleSection: (id: RailSectionId) => void;
   /** Your name and picture, at the foot; with `onProfile` it opens Settings → Account. */
@@ -120,12 +117,6 @@ export function Rail({
 
   function renderItem(name: View) {
     function onContext(event: MouseEvent) {
-      // Chat keeps Clear chat on desktop; Shift+right-click pins instead.
-      if (name === "chat" && !caps.remote && !event.shiftKey) {
-        event.preventDefault();
-        onChatMenu({ x: event.clientX, y: event.clientY });
-        return;
-      }
       if (name === "settings") return;
       event.preventDefault();
       onPin(name, !pinnedSet.has(name));

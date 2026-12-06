@@ -1,34 +1,13 @@
-// The Chat tab's right-click menu and its Clear chat confirm. Clearing deletes
-// the open chat's saved history for good, so the confirm says so plainly.
+// Clear chat confirmation dialog. Clearing deletes the open chat's saved
+// history for good, so the confirm says so plainly.
 import { useEffect, useRef } from "react";
 import { PRODUCT_NAME } from "./brand";
-import { Menu, MenuItem } from "./Menu";
-import { useDismiss, useModalFocus } from "./ui";
+import { useModalFocus } from "./ui";
 
 export const CLEAR_CHAT_LABEL = "Clear chat…";
 export const CLEAR_CHAT_QUESTION = "Clear this chat?";
 export const CLEAR_CHAT_WARNING = `This is permanent. Every message in this chat and the history ${PRODUCT_NAME} reads back are deleted from this computer, and they can't be brought back.`;
 export const CLEAR_CHAT_KEEPS = "Your other chats, the Workboard, memory and settings stay as they are.";
-
-/** The menu a right-click on the Chat tab opens, at the pointer. */
-export function ChatTabMenu({ at, onClear, onClose }: { at: { x: number; y: number }; onClear: () => void; onClose: () => void }) {
-  const ref = useDismiss<HTMLDivElement>(true, onClose);
-  const first = useRef<HTMLButtonElement>(null);
-  useEffect(() => first.current?.focus(), []);
-  return (
-    <Menu ref={ref} className="feed-menu tab-menu" aria-label="Chat" style={{ left: at.x, top: at.y }} onClose={onClose}>
-      <MenuItem
-        ref={first}
-        onClick={() => {
-          onClose();
-          onClear();
-        }}
-      >
-        {CLEAR_CHAT_LABEL}
-      </MenuItem>
-    </Menu>
-  );
-}
 
 /** Asks before Clear chat. Escape or Keep closes it; Clear chat confirms. */
 export function ClearChatDialog({ onConfirm, onClose }: { onConfirm: () => void; onClose: () => void }) {

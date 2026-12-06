@@ -28,7 +28,6 @@ describe("Rail", () => {
         pinned={[]}
         collapsed={[]}
         onOpen={onOpen}
-        onChatMenu={() => {}}
         onPin={() => {}}
         onToggleSection={() => {}}
       />,
@@ -72,7 +71,6 @@ describe("Rail", () => {
         pinned={[]}
         collapsed={[]}
         onOpen={() => {}}
-        onChatMenu={() => {}}
         onPin={() => {}}
         onToggleSection={() => {}}
       />,
@@ -91,7 +89,6 @@ describe("Rail", () => {
         pinned={[]}
         collapsed={["you"]}
         onOpen={() => {}}
-        onChatMenu={() => {}}
         onPin={() => {}}
         onToggleSection={onToggle}
       />,
@@ -123,5 +120,39 @@ describe("Rail", () => {
     expect(screen.getByRole("button", { name: "Home" })).toHaveAttribute("data-mobile-nav", "true");
     expect(screen.getByRole("button", { name: "Settings" })).toHaveAttribute("data-mobile-nav", "true");
     expect(screen.getByRole("button", { name: "Devices" })).not.toHaveAttribute("data-mobile-nav");
+  });
+
+  it("right-clicking any pinnable rail view including Chat pins and unpins uniformly without Shift", async () => {
+    const onPin = vi.fn();
+    const { rerender } = render(
+      <Rail
+        caps={DESKTOP}
+        view="chat"
+        pinned={[]}
+        collapsed={[]}
+        onOpen={() => {}}
+        onPin={onPin}
+        onToggleSection={() => {}}
+      />,
+    );
+    await userEvent.pointer({ keys: "[MouseRight]", target: screen.getByRole("button", { name: "Chat" }) });
+    expect(onPin).toHaveBeenCalledWith("chat", true);
+
+    rerender(
+      <Rail
+        caps={{ ...DESKTOP, remote: true }}
+        view="chat"
+        pinned={["chat"]}
+        collapsed={[]}
+        onOpen={() => {}}
+        onPin={onPin}
+        onToggleSection={() => {}}
+      />,
+    );
+    await userEvent.pointer({ keys: "[MouseRight]", target: screen.getByRole("button", { name: "Chat" }) });
+    expect(onPin).toHaveBeenCalledWith("chat", false);
+
+    await userEvent.pointer({ keys: "[MouseRight]", target: screen.getByRole("button", { name: "Settings" }) });
+    expect(onPin).toHaveBeenCalledTimes(2);
   });
 });
