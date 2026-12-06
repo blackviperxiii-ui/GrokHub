@@ -214,7 +214,18 @@ describe("Meetings", () => {
       }),
     );
     render(<Meetings />);
-    expect(await screen.findByText(/file the bug/)).toBeInTheDocument();
+    const standupSummary = (await screen.findByText("Standup")).closest("summary")!;
+    const chatSummary = screen.getByText("Chat").closest("summary")!;
+    expect(standupSummary.closest("details")).not.toHaveAttribute("open");
+    expect(chatSummary.closest("details")).not.toHaveAttribute("open");
+    expect(standupSummary).toHaveTextContent("1 action");
+    expect(chatSummary).toHaveTextContent("0 actions");
+
+    await userEvent.click(standupSummary);
+    await userEvent.click(chatSummary);
+    expect(standupSummary.closest("details")).toHaveAttribute("open");
+    expect(chatSummary.closest("details")).toHaveAttribute("open");
+    expect(screen.getByText(/file the bug/)).toBeInTheDocument();
     expect(screen.getByText(/due Friday/)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Copy action items" })).toBeInTheDocument();
     expect(screen.getByText("No action items.")).toBeInTheDocument();
@@ -422,7 +433,8 @@ describe("Meetings", () => {
     };
     api.getMeetings.mockResolvedValue(emptyPage({ past: [past] }));
     render(<Meetings />);
-    await userEvent.click(await screen.findByRole("button", { name: "Copy action items" }));
+    await userEvent.click((await screen.findByText("Standup")).closest("summary")!);
+    await userEvent.click(screen.getByRole("button", { name: "Copy action items" }));
     expect(writeText).toHaveBeenCalledWith("user: file the bug, due Friday");
     expect(await screen.findByText("Copied.")).toBeInTheDocument();
 
@@ -630,5 +642,78 @@ describe("Meetings", () => {
     await waitFor(() =>
       expect(api.meetingsAct).toHaveBeenCalledWith({ kind: "setJoin", on: false }, ""),
     );
+  });
+
+  it("collapses past meetings by default and expands and scrolls to the meeting when a search hit is clicked", async () => {
+    const past = [
+      {
+        id: "mtg1",
+        title: "Alpha Sync",
+        status: "ended",
+        startedMs: 1000,
+        endedMs: 61000,
+        liveNotes: "",
+        transcript: [{ id: "l1", atMs: 1500, kind: "note", speaker: "", text: "Budget approved" }],
+        actionItems: [],
+      },
+      {
+        id: "mtg2",
+        title: "Beta Launch",
+        status: "ended",
+        startedMs: 120000,
+        endedMs: 180000,
+        liveNotes: "",
+        transcript: [{ id: "l2", atMs: 125000, kind: "talk", speaker: "", text: "Ship release Friday" }],
+        actionItems: [
+          { owner: "user", action: "tag beta", due: "Friday", sourceQuote: "user will tag beta" },
+        ],
+      },
+    ];
+    api.getMeetings.mockResolvedValue(emptyPage({ consent: READY, past }));
+    api.meetingsAct.mockResolvedValueOnce(
+      emptyPage({
+        consent: READY,
+        past,
+        query: "release",
+        hits: [
+          {
+            meetingId: "mtg2",
+            meetingTitle: "Beta Launch",
+            lineId: "l2",
+            kind: "talk",
+            speaker: "",
+            text: "Ship release Friday",
+            atMs: 125000,
+          },
+        ],
+      }),
+    );
+
+    const origScroll = HTMLElement.prototype.scrollIntoView;
+    const scrollSpy = vi.fn();
+    HTMLElement.prototype.scrollIntoView = scrollSpy;
+    try {
+      render(<Meetings />);
+      const alphaDetails = (await screen.findByText("Alpha Sync")).closest("details")!;
+      const betaDetails = screen.getByText("Beta Launch").closest("details")!;
+      expect(alphaDetails).not.toHaveAttribute("open");
+      expect(betaDetails).not.toHaveAttribute("open");
+      expect(alphaDetails.querySelector("summary")).toHaveTextContent("0 actions");
+      expect(betaDetails.querySelector("summary")).toHaveTextContent("1 action");
+
+      await userEvent.type(screen.getByLabelText("Search transcripts"), "release");
+      await userEvent.click(screen.getByRole("button", { name: "Search" }));
+
+      const hitButton = await screen.findByRole("button", { name: /Beta Launch.*Ship release Friday/ });
+      await userEvent.click(hitButton);
+
+      expect(betaDetails).toHaveAttribute("open");
+      expect(alphaDetails).not.toHaveAttribute("open");
+      expect(scrollSpy).toHaveBeenCalled();
+      const highlighted = betaDetails.querySelector('[aria-current="location"]');
+      expect(highlighted).toHaveTextContent("Talk: Ship release Friday");
+    } finally {
+      HTMLElement.prototype.scrollIntoView = origScroll;
+    }
   });
 });
