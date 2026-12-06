@@ -5,7 +5,7 @@ import { useSettingSave, type SettingToast } from "./features/settings/useSettin
 import { ToastStack } from "./features/toasts/ToastStack";
 import { applyTheme } from "./theme";
 
-export const APPEARANCE_NOTE = `System follows your computer. Ops Dark, OLED Black and Soft Charcoal are the ${PRODUCT_NAME} dark themes (red primary, amber for the one call-to-action).`;
+export const APPEARANCE_NOTE = `System follows your computer. Ops Dark, OLED Black and Soft Charcoal are the ${PRODUCT_NAME} dark themes.`;
 
 const CHOICES: { value: Theme; label: string }[] = [
   { value: "system", label: "System" },

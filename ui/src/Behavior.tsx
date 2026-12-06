@@ -32,7 +32,7 @@ export const QUIET_NOTE = "Leave both empty for no quiet hours.";
 export const SCHEDULE_NOTE =
   "Quiet hours hold back Pulse digests and suggestions. PC alerts, such as low disk, and scheduled automations still go ahead.";
 export const DOCK_NOTE =
-  "Main pages become rearrangeable tabs in side-by-side panes: drag a tab to move it, drop it on a pane's edge to split, drag the divider to resize. Off keeps today's fixed layout. The layout is kept in shell.json.";
+  "Main pages become rearrangeable tabs in side-by-side panes: drag a tab to move it, drop it on a pane's edge to split, drag the divider to resize. Off keeps today's fixed layout. Your layout is saved on this computer.";
 
 function quietLabel(b: Shape) {
   return b.quietStart ? `${b.quietStart}–${b.quietEnd}` : "None";

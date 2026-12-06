@@ -3,7 +3,7 @@ import { useEffect, useState } from "react";
 import { getMemoryRetention, setMemoryRetention, type MemoryRetention as Shape } from "./api";
 
 export const RETENTION_NOTE =
-  "Unsure memory notes nothing links to are retired after this long, once a day. Retired notes stay on disk, marked forgotten. /memory prune runs it now.";
+  "Unsure memory notes nothing links to are retired after this long, once a day. Retired notes stay on disk, marked forgotten.";
 
 /** Settings → Behavior → Memory retention. Same app.json key as the cabin. */
 export function MemoryRetention() {

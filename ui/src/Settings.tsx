@@ -737,7 +737,7 @@ export const RETRY_REFUSED_LABEL = "Retry refused tasks on my local model";
 export const RETRY_REFUSED_NOTE = "When an online model refuses, your local model does the task instead.";
 
 /** Settings → About: stack line under the tagline. */
-export const ABOUT_STACK = `${PRODUCT_NAME} is built with Tauri.`;
+export const ABOUT_STACK = `${PRODUCT_NAME} runs locally on this computer.`;
 
 function About({ version }: { version: string }) {
   return (
