@@ -876,6 +876,24 @@ span.profile-avatar {
   min-width: 0;
 }
 
+.connector-head .toggle-row {
+  width: auto;
+  flex: none;
+}
+
+.connector-tools-disclosure summary {
+  cursor: pointer;
+  font-size: var(--font-caption);
+  color: var(--muted);
+}
+
+.connector-tools-controls {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8);
+  margin-top: var(--space-8);
+}
+
 .connector-status-row {
   display: flex;
   flex-wrap: wrap;
