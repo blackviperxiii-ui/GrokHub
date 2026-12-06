@@ -175,7 +175,6 @@ pub fn serve_background_tls(
 }
 
 /// Loopback TLS bind for tests with an explicit [`ComputeDoor`]. Returns `(port, cert_fingerprint)`.
-#[cfg(test)]
 pub fn serve_background_compute(
     state: Arc<Mutex<HubState>>,
     port: u16,
@@ -2866,5 +2865,213 @@ mod tests {
         assert_eq!(state.lock().unwrap().sync_epoch, 2);
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn t0_client_streams_sse_from_mock_tls_hub_and_fails_over_on_503_and_disconnect() {
+        use nyx_agent::{CancelToken, ContentPart, InputItem, ResponsesRequest};
+        use nyx_agent::route::fleet_compute::{
+            active_fleet_gpu_badge, clear_fleet_gpu_peers, client_registry_test_lock,
+            client_should_use_fleet_gpu, set_fleet_gpu_peers, FleetGpuPeer, HostGate, HostProvider,
+            HostSnapshot, UpstreamServer,
+        };
+        use nyx_agent::route::local::{self, Device};
+        use nyx_agent::route::local_http::FleetGpuRuntime;
+        use nyx_core::fleet::ComputeStatus;
+        use nyx_core::local_governor::Level;
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let _guard = client_registry_test_lock();
+        clear_fleet_gpu_peers();
+        local::set_device(Device {
+            battery_low: false,
+            low_end: true,
+        });
+
+        struct SseHost {
+            on_battery: bool,
+            base_url: String,
+        }
+        struct SseProvider {
+            host: Arc<Mutex<SseHost>>,
+            epoch: Arc<AtomicU64>,
+        }
+        impl HostProvider for SseProvider {
+            fn snapshot(&self, sharing_on: bool) -> HostSnapshot {
+                let h = self.host.lock().unwrap();
+                HostSnapshot {
+                    sharing_on,
+                    local_ai_on: true,
+                    tier: "T3".into(),
+                    on_battery: h.on_battery,
+                    governor_level: Level::Normal,
+                    paused_for_game: false,
+                    total_slots: 2,
+                    models: vec!["gemma-4-26b".into()],
+                }
+            }
+            fn live_endpoint(&self) -> Option<UpstreamServer> {
+                let h = self.host.lock().unwrap();
+                Some(UpstreamServer {
+                    base_url: h.base_url.clone(),
+                    token: "tok-sse".into(),
+                    slots: 2,
+                    default_model: "gemma-4-26b".into(),
+                    guard: None,
+                })
+            }
+            fn acquire_upstream(&self, _: Option<&str>) -> Result<UpstreamServer, String> {
+                self.live_endpoint().ok_or_else(|| "missing".into())
+            }
+            fn preemption_epoch(&self) -> u64 {
+                self.epoch.load(Ordering::SeqCst)
+            }
+        }
+
+        let llama = TcpListener::bind("127.0.0.1:0").unwrap();
+        let llama_port = llama.local_addr().unwrap().port();
+        let llama_srv = std::thread::spawn(move || {
+            fn read_full_http_req(sock: &mut std::net::TcpStream) {
+                let mut buf = [0u8; 4096];
+                let mut req_bytes = Vec::new();
+                while let Ok(n) = sock.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    req_bytes.extend_from_slice(&buf[..n]);
+                    if req_bytes.windows(4).any(|w| w == b"\r\n\r\n") && req_bytes.ends_with(b"}") {
+                        break;
+                    }
+                }
+            }
+            // Connection 1: healthy full SSE token stream ending with [DONE].
+            let (mut s1, _) = llama.accept().unwrap();
+            read_full_http_req(&mut s1);
+            let sse_ok = concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"hi \"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"from gpu\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n"
+            );
+            let _ = write!(
+                s1,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{}",
+                sse_ok
+            );
+            let _ = s1.flush();
+            let _ = s1.shutdown(std::net::Shutdown::Write);
+
+            // Connection 2: host drops mid-stream without finish_reason or [DONE].
+            let (mut s2, _) = llama.accept().unwrap();
+            read_full_http_req(&mut s2);
+            let sse_cut = "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n";
+            let _ = write!(
+                s2,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{}",
+                sse_cut
+            );
+            let _ = s2.flush();
+            let _ = s2.shutdown(std::net::Shutdown::Write);
+        });
+
+        let sim = Arc::new(Mutex::new(SseHost {
+            on_battery: false,
+            base_url: format!("http://127.0.0.1:{llama_port}"),
+        }));
+        let door: Arc<dyn ComputeDoor> = Arc::new(HostGate::new(Arc::new(SseProvider {
+            host: sim.clone(),
+            epoch: Arc::new(AtomicU64::new(0)),
+        })));
+        let mut st = sharing();
+        let code = st.rotate_pair().code;
+        let state = Arc::new(Mutex::new(st));
+        let cert = Cert::ephemeral().unwrap();
+        let (port, fp) = serve_background_compute(state, 0, cert, door).unwrap();
+
+        let (pair_ag, _) =
+            nyx_core::http::agent_capturing_tls(nyx_core::http::Opts::default()).unwrap();
+        let pair_json: Value = pair_ag
+            .post(&format!("https://127.0.0.1:{port}/v1/pair"))
+            .send_json(json!({ "code": code, "deviceId": "d-t0", "deviceName": "WeakBook" }))
+            .unwrap()
+            .into_json()
+            .unwrap();
+        let token = pair_json["token"].as_str().unwrap().to_string();
+
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let peer = FleetGpuPeer {
+            hub_id: "hub-t3".into(),
+            hub_name: "Desk GPU".into(),
+            base_url: format!("https://127.0.0.1:{port}"),
+            token: token.clone(),
+            cert_fingerprint: Some(fp),
+            cf_access: None,
+            status: ComputeStatus {
+                tier: "T3".into(),
+                models: vec!["gemma-4-26b".into()],
+                available_slots: 1,
+                busy: false,
+                paused_for_game: false,
+            },
+            seen_at_ms: now_ms,
+        };
+        set_fleet_gpu_peers(vec![peer.clone()]);
+        assert!(client_should_use_fleet_gpu());
+        assert_eq!(
+            active_fleet_gpu_badge().map(|b| b.hub_name),
+            Some("Desk GPU".to_string())
+        );
+
+        let req = ResponsesRequest {
+            model: local::FLEET_GPU_ROUTE_ID.into(),
+            input: vec![InputItem::Message {
+                role: "user".into(),
+                content: vec![ContentPart::InputText("say hi".into())],
+            }],
+            effort: None,
+            tools: Vec::new(),
+            hosted_search: false,
+            call_timeout: None,
+            text_format: None,
+            conversation_id: "c-fleet".into(),
+        };
+
+        // 1. Live SSE token stream succeeds over pinned TLS.
+        let mut streamed = Vec::new();
+        let rt = FleetGpuRuntime::new(peer.clone());
+        let out = rt
+            .chat_tools_stream(&req, &CancelToken::new(), &mut |d| {
+                streamed.push(d.to_string())
+            })
+            .expect("pinned TLS SSE stream should succeed");
+        assert_eq!(streamed, vec!["hi ", "from gpu"]);
+        assert_eq!(out.text, "hi from gpu");
+
+        // 2. Host disconnects mid-stream -> fails closed and cools host down for failover.
+        let cut_err = rt
+            .chat_tools_stream(&req, &CancelToken::new(), &mut |_| {})
+            .expect_err("truncated stream must fail closed");
+        assert!(cut_err.contains("disconnected"), "{cut_err}");
+        assert!(
+            !client_should_use_fleet_gpu(),
+            "failed peer must enter cooldown so weak client fails over cleanly"
+        );
+
+        // 3. Re-register peer, switch host to 503 host_busy -> immediate failover + cooldown.
+        set_fleet_gpu_peers(vec![peer.clone()]);
+        sim.lock().unwrap().on_battery = true;
+        let busy_err = rt
+            .chat_tools_stream(&req, &CancelToken::new(), &mut |_| {})
+            .expect_err("503 host_busy must fail cleanly for failover");
+        assert!(busy_err.contains("503"), "{busy_err}");
+        assert!(!client_should_use_fleet_gpu());
+
+        clear_fleet_gpu_peers();
+        local::set_device(Device::default());
+        llama_srv.join().unwrap();
     }
 }

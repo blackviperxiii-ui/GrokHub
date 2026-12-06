@@ -735,4 +735,34 @@ describe("Devices", () => {
       clientSecret: "csec",
     });
   });
+
+  it("renders a quiet Using Host GPU badge on JoinCard and FleetLinksCard when paired host GPU is active", async () => {
+    vi.useRealTimers();
+    api.getDevices.mockResolvedValue(OFF);
+    api.getShare.mockResolvedValue(SHARE_OFF_VIEW);
+    api.getCompanions.mockResolvedValue(COMPANIONS_OFF_VIEW);
+    api.nearbyShares.mockResolvedValue([]);
+    api.getHubJoin.mockResolvedValue({
+      ...JOINED,
+      hostGpu: { hubId: "d-desk", hubName: "Desk GPU", tier: "T3", model: "gemma-4-26b" },
+    });
+    api.getFleetLinks.mockResolvedValue([
+      {
+        hubId: "d-desk",
+        hubName: "Desk GPU",
+        address: "https://192.168.1.20:18766",
+        transport: "LAN",
+        status: "connected",
+        lastSeenAt: NOW - 30_000,
+        lastError: null,
+        usingHostGpu: true,
+      },
+    ]);
+
+    render(<Devices onOpenWebAccess={() => {}} />);
+    const joinCard = await screen.findByLabelText("Join");
+    expect(within(joinCard).getByText("Using Host GPU")).toBeInTheDocument();
+    const linksList = await screen.findByLabelText("Fleet links");
+    expect(within(linksList).getByText("Using Host GPU")).toBeInTheDocument();
+  });
 });

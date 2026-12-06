@@ -1290,6 +1290,11 @@ fn decide_inspect_inner(
         chat_local_fits_beside_code,
         code_surface,
         loaded_local_model: loaded_local_model_owned.as_deref(),
+        fleet_gpu_available: !retry
+            && !code_local_only
+            && !call.adult
+            && !gaming_guard
+            && super::fleet_compute::client_should_use_fleet_gpu(),
     };
     inspect(&input);
     let mut route = Router::choose(&input, &reg, &profiles, &table, now_ms);
@@ -2536,13 +2541,31 @@ pub fn stream_routed(
                     super::refusal_retry::local_model_name(&dir).as_deref(),
                 )));
             }
-            let step_out = super::local::serve_request_noting(class, &sent, cancel, &mut || {
-                if !class.trim().starts_with("background:") && !refusal_note_due {
-                    sink(StreamEvent::ReasoningDelta(
-                        super::local_live::loading_note(Some(reason)),
-                    ));
-                }
-            });
+            let mut fleet_streamed = false;
+            let step_out = super::local::serve_request_streaming(
+                class,
+                &sent,
+                cancel,
+                &mut |ev| match ev {
+                    None => {
+                        if !class.trim().starts_with("background:") && !refusal_note_due {
+                            sink(StreamEvent::ReasoningDelta(
+                                super::local_live::loading_note(Some(reason)),
+                            ));
+                        }
+                    }
+                    Some(delta) => {
+                        if !delta.is_empty() {
+                            fleet_streamed = true;
+                            super::adult::guard(
+                                &mut reply,
+                                &mut *sink,
+                                StreamEvent::TextDelta(delta.to_string()),
+                            );
+                        }
+                    }
+                },
+            );
             let step_out = match (step_out, refused.take()) {
                 // The local model answered: the refusal's text leaves the chat.
                 (Ok(turn), Some(r)) => {
@@ -2564,8 +2587,99 @@ pub fn stream_routed(
                 }
                 (step_out, _) => step_out,
             };
+            if let Err(err) = step_out {
+                if active_model == super::local::FLEET_GPU_ROUTE_ID
+                    && !matches!(err, ClientError::Cancelled)
+                    && attempt < 4
+                {
+                    if fleet_streamed {
+                        sink(StreamEvent::DraftDropped);
+                        reply = nyx_core::adult_guard::ReplyGuard::default();
+                    }
+                    let retry_now = nyx_core::now_ms();
+                    let next_dec = decide_retry(&dir, &call, retry_now);
+                    let cand_model = next_dec.send_model(&req.model);
+                    let cand_local = next_dec.on_device();
+                    let cand_provider = next_dec.on_provider() && !cand_local;
+                    let cand_dest = if cand_local {
+                        nyx_core::adult_guard::Dest::Local
+                    } else if cand_provider {
+                        super::providers::dest(&dir, &cand_model)
+                    } else {
+                        nyx_core::adult_guard::Dest::Xai
+                    };
+                    let offline_now = nyx_core::offline::enabled()
+                        || matches!(
+                            super::connectivity::state(),
+                            super::connectivity::NetState::Offline
+                        );
+                    let dec_ok = !next_dec.paused()
+                        && !user_bench.matches_model(&cand_model)
+                        && cand_model != active_model
+                        && (cand_local
+                            || (!offline_now && !super::adult::to_local(&sent.input, cand_dest)));
+                    let next = if dec_ok {
+                        Some((
+                            cand_model,
+                            next_dec.send_effort(req.effort.as_deref()),
+                            cand_local,
+                            cand_provider,
+                            Some(next_dec),
+                        ))
+                    } else if !offline_now
+                        && !must_stay
+                        && allow_cross_provider_failover
+                    {
+                        outage_stand_in(&dir, &call, retry_now)
+                            .filter(|m| {
+                                !tried.contains(m)
+                                    && !user_bench.matches_model(m)
+                                    && !super::adult::to_local(&sent.input, super::providers::dest(&dir, m))
+                            })
+                            .map(|stand_in| (stand_in, active_effort.clone(), false, true, None))
+                    } else {
+                        None
+                    }
+                    .or_else(|| {
+                        (!user_bench.blocks_local() && super::local::on_device_installed_ready()).then(|| {
+                            (
+                                super::local::live_tier().to_string(),
+                                sent.effort.clone(),
+                                true,
+                                false,
+                                None,
+                            )
+                        })
+                    });
+                    if let Some((next_model, next_effort, next_on_device, next_on_provider, next_dec)) =
+                        next
+                    {
+                        super::handoff::note_switch(&req.conversation_id, &active_model, &next_model, &err);
+                        last_fail_rule = Some(super::handoff::stop_rule(&err));
+                        switch_line(&mut *sink, &err);
+                        failed_hops.push((active_model.clone(), err, started.elapsed()));
+                        active_model = next_model;
+                        active_effort = next_effort;
+                        active_on_device = next_on_device;
+                        active_on_provider = next_on_provider;
+                        short_retried = false;
+                        if let Some(d) = next_dec {
+                            active_decision = d;
+                        }
+                        sent.model = active_model.clone();
+                        sent.effort = if active_on_device {
+                            active_effort.clone().or_else(|| req.effort.clone())
+                        } else {
+                            active_effort.clone()
+                        };
+                        continue;
+                    }
+                }
+                out = Err(err);
+                break;
+            }
             if let Ok(turn) = &step_out {
-                if !turn.text.is_empty() {
+                if !fleet_streamed && !turn.text.is_empty() {
                     super::adult::guard(
                         &mut reply,
                         &mut *sink,

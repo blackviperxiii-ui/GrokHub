@@ -1064,3 +1064,47 @@ fn measure_hardware_cache_before_after_timings() {
     invalidate_hardware_cache(&dir);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn local_ai_view_reports_active_fleet_host_gpu_badge_when_eligible() {
+    let _guard = nyx_agent::route::fleet_compute::client_registry_test_lock();
+    nyx_agent::route::fleet_compute::clear_fleet_gpu_peers();
+    nyx_agent::route::local::set_device(nyx_agent::route::local::Device {
+        battery_low: false,
+        low_end: true,
+    });
+
+    let dir = test_dir("fleet-host-gpu-badge");
+    let v_none = view_isolated(&dir);
+    assert_eq!(v_none.host_gpu, None);
+
+    nyx_agent::route::fleet_compute::set_fleet_gpu_peers(vec![
+        nyx_agent::route::fleet_compute::FleetGpuPeer {
+            hub_id: "hub-desk".into(),
+            hub_name: "Desk GPU".into(),
+            base_url: "https://192.168.1.40:18766".into(),
+            token: "tok-1".into(),
+            cert_fingerprint: Some("ab".repeat(32)),
+            cf_access: None,
+            status: nyx_core::fleet::ComputeStatus {
+                tier: "T3".into(),
+                models: vec!["gemma-4-26b".into()],
+                available_slots: 1,
+                busy: false,
+                paused_for_game: false,
+            },
+            seen_at_ms: nyx_core::now_ms(),
+        },
+    ]);
+
+    let v_some = view_isolated(&dir);
+    let badge = v_some.host_gpu.expect("host_gpu should be populated");
+    assert_eq!(badge.hub_id, "hub-desk");
+    assert_eq!(badge.hub_name, "Desk GPU");
+    assert_eq!(badge.tier, "T3");
+    assert_eq!(badge.model, "gemma-4-26b");
+
+    nyx_agent::route::fleet_compute::clear_fleet_gpu_peers();
+    nyx_agent::route::local::set_device(nyx_agent::route::local::Device::default());
+    let _ = std::fs::remove_dir_all(dir);
+}

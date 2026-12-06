@@ -160,7 +160,17 @@ export function JoinCard({ scanKey = 0 }: { scanKey?: number }) {
 
   return (
     <div className="card device" aria-label="Join">
-      <div className="card-title">Joined computer</div>
+      <div className="fleet-card-head">
+        <div className="card-title">Joined computer</div>
+        {join?.hostGpu && (
+          <span
+            className="fleet-pill fleet-pill--live"
+            title={`Using ${join.hostGpu.hubName} (${join.hostGpu.tier} · ${join.hostGpu.model})`}
+          >
+            Using Host GPU
+          </span>
+        )}
+      </div>
       <div className="card-status">{join === null ? "Checking…" : joinLine(join, now)}</div>
       {join !== null && !join.joined ? (
         <form

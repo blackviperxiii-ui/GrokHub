@@ -3387,6 +3387,16 @@ export interface LocalAiView {
   loadError: string | null;
   /** Preferred model is loading right now. */
   loadingModel: boolean;
+  /** Quiet badge when this weak client borrows a paired host's GPU. */
+  hostGpu?: HostGpuBadge | null;
+}
+
+/** Quiet badge when a paired weak client borrows a T2+ Fleet host's GPU. */
+export interface HostGpuBadge {
+  hubId: string;
+  hubName: string;
+  tier: string;
+  model: string;
 }
 
 /** Use Local AI on this computer: on or off, and its line. */
@@ -3976,6 +3986,8 @@ export interface HubJoin {
   lastSentAt: number | null;
   /** Why the last send failed; null after one that worked. */
   lastError: string | null;
+  /** Quiet badge when borrowing a paired host's GPU. */
+  hostGpu?: HostGpuBadge | null;
 }
 
 export function getHubJoin(): Promise<HubJoin> {
@@ -4009,6 +4021,7 @@ export interface FleetLink {
   status: "connected" | "reconnecting" | "offline";
   lastSeenAt: number | null;
   lastError: string | null;
+  usingHostGpu?: boolean;
 }
 
 /** Optional background link service status (src-tauri/src/fleet_service/mod.rs). */

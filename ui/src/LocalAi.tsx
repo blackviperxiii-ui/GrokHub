@@ -35,6 +35,7 @@ import { Toggle } from "./Toggle";
 import { VoiceRouteSettings } from "./VoiceRouteSettings";
 import { WakeWordSettings } from "./WakeWordSettings";
 import { PRODUCT_NAME } from "./brand";
+import "./features/fleet/Fleet.css";
 
 /** Whole percent for a download progress payload, or 0 while total is unknown. */
 function downloadPct(done: number, total: number | null): number {
@@ -525,6 +526,14 @@ export function LocalAi({
     <section className="local-ai" aria-label="Local AI">
       <div className="local-status-row">
         <p className="local-status">{status}</p>
+        {view.hostGpu && (
+          <span
+            className="fleet-pill fleet-pill--live"
+            title={`Borrowing ${view.hostGpu.hubName} (${view.hostGpu.tier} · ${view.hostGpu.model})`}
+          >
+            Using Host GPU
+          </span>
+        )}
         <button
           type="button"
           className="local-rescan"

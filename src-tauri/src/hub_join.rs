@@ -51,6 +51,26 @@ pub struct Joined {
 }
 
 /// What Devices shows.
+/// Quiet badge status when a weak paired client borrows an online `T2+` Fleet host's GPU.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostGpuBadge {
+    pub hub_id: String,
+    pub hub_name: String,
+    pub tier: String,
+    pub model: String,
+}
+
+/// Currently active Fleet GPU badge from `nyx_agent::route::fleet_compute`, if any.
+pub fn current_host_gpu_badge() -> Option<HostGpuBadge> {
+    nyx_agent::route::fleet_compute::active_fleet_gpu_badge().map(|b| HostGpuBadge {
+        hub_id: b.hub_id,
+        hub_name: b.hub_name,
+        tier: b.tier,
+        model: b.model,
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct JoinView {
@@ -60,6 +80,9 @@ pub struct JoinView {
     /// Why the last send failed, in words for the page; `None` after a send
     /// that worked.
     pub last_error: Option<String>,
+    /// Quiet status when this weak client borrows a paired host's GPU.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_gpu: Option<HostGpuBadge>,
 }
 
 #[derive(Default)]
@@ -83,6 +106,7 @@ pub struct FleetLinkView {
     pub status: String,
     pub last_seen_at: Option<u64>,
     pub last_error: Option<String>,
+    pub using_host_gpu: bool,
 }
 
 fn wake_signal() -> &'static (Mutex<bool>, Condvar) {
@@ -217,10 +241,12 @@ fn load(config_dir: &Path) -> Option<Joined> {
 pub fn view(config_dir: &Path) -> JoinView {
     let joined = load(config_dir);
     let sends = sends();
+    let host_gpu = joined.as_ref().and_then(|_| current_host_gpu_badge());
     JoinView {
         last_sent_at: joined.as_ref().and(sends.last_sent_at),
         last_error: joined.as_ref().and(sends.last_error.clone()),
         joined,
+        host_gpu,
     }
 }
 
@@ -508,6 +534,9 @@ pub fn join_with_access(
     }
     if !hub_id.is_empty() {
         let _ = upsert_peer(config_dir, record.clone());
+        let base = candidate_base_url(&address);
+        let is_cf = transport == TransportPath::Cloudflare;
+        sync_peer_compute(&base, token, &record, is_cf, cf_access, now);
     }
     {
         let mut s = sends();
@@ -540,11 +569,17 @@ pub fn leave(config_dir: &Path) -> Result<JoinView, String> {
     }
     *sends() = Sends::default();
     if let Some(joined) = prev {
+        if !joined.hub_id.is_empty() {
+            nyx_agent::route::fleet_compute::remove_fleet_gpu_peer(&joined.hub_id);
+        } else {
+            nyx_agent::route::fleet_compute::clear_fleet_gpu_peers();
+        }
         store_token_for(&joined.hub_id, None)?;
         store_cert_fp_for(&joined.hub_id, None)?;
         let _ = store_sync_root_key_for(&joined.hub_id, None);
         let _ = store_cf_access_for(&joined.hub_id, None);
     } else {
+        nyx_agent::route::fleet_compute::clear_fleet_gpu_peers();
         store_token(None)?;
         store_cert_fp(None)?;
     }
@@ -581,6 +616,7 @@ pub fn unpair_peer(config_dir: &Path, hub_id: &str) -> Result<Vec<FleetLinkView>
         }
     }
     let _ = remove_peer(config_dir, hub_id);
+    nyx_agent::route::fleet_compute::remove_fleet_gpu_peer(hub_id);
     if load(config_dir).is_some_and(|j| j.hub_id == hub_id) {
         let _ = std::fs::remove_file(path(config_dir));
     }
@@ -604,6 +640,7 @@ pub fn unpair_peer(config_dir: &Path, hub_id: &str) -> Result<Vec<FleetLinkView>
 pub fn fleet_links(config_dir: &Path) -> Vec<FleetLinkView> {
     let records = load_all_records(config_dir);
     let sends = sends();
+    let active_gpu = current_host_gpu_badge();
     records
         .into_iter()
         .map(|rec| {
@@ -632,6 +669,8 @@ pub fn fleet_links(config_dir: &Path) -> Vec<FleetLinkView> {
                     None,
                 ),
             };
+            let using_host_gpu = status == "connected"
+                && active_gpu.as_ref().is_some_and(|b| b.hub_id == rec.hub_id);
             FleetLinkView {
                 hub_id: rec.hub_id,
                 hub_name: rec.hub_name,
@@ -640,6 +679,7 @@ pub fn fleet_links(config_dir: &Path) -> Vec<FleetLinkView> {
                 status,
                 last_seen_at,
                 last_error,
+                using_host_gpu,
             }
         })
         .collect()
@@ -795,6 +835,62 @@ fn heartbeat_endpoint(
     .map_err(str::to_string)
 }
 
+fn sync_peer_compute(
+    base_url: &str,
+    token: &str,
+    record: &PeerIdentityRecord,
+    is_cloudflare: bool,
+    cf_access: Option<(&str, &str)>,
+    now_ms: u64,
+) {
+    if require_tls_url(base_url).is_err() {
+        nyx_agent::route::fleet_compute::remove_fleet_gpu_peer(&record.hub_id);
+        return;
+    }
+    let Ok(ag) = paired_agent(is_cloudflare, &record.hub_id, &record.hub_name) else {
+        nyx_agent::route::fleet_compute::remove_fleet_gpu_peer(&record.hub_id);
+        return;
+    };
+    let req = apply_cf_headers(
+        ag.get(&format!("{base_url}/v1/fleet"))
+            .header("Authorization", &format!("Bearer {token}"))
+            .any_status(),
+        is_cloudflare,
+        cf_access,
+    );
+    let Ok(resp) = req.call() else {
+        nyx_agent::route::fleet_compute::remove_fleet_gpu_peer(&record.hub_id);
+        return;
+    };
+    if resp.status() != 200 {
+        nyx_agent::route::fleet_compute::remove_fleet_gpu_peer(&record.hub_id);
+        return;
+    }
+    let body = reply_json(resp);
+    let Some(compute_val) = body.get("compute").filter(|v| !v.is_null()) else {
+        nyx_agent::route::fleet_compute::remove_fleet_gpu_peer(&record.hub_id);
+        return;
+    };
+    let Ok(status) = serde_json::from_value::<nyx_core::fleet::ComputeStatus>(compute_val.clone())
+    else {
+        nyx_agent::route::fleet_compute::remove_fleet_gpu_peer(&record.hub_id);
+        return;
+    };
+    let peer = nyx_agent::route::fleet_compute::FleetGpuPeer {
+        hub_id: record.hub_id.clone(),
+        hub_name: record.hub_name.clone(),
+        base_url: base_url.to_string(),
+        token: token.to_string(),
+        cert_fingerprint: (!is_cloudflare)
+            .then(|| load_cert_fp_for(&record.hub_id))
+            .flatten(),
+        cf_access: cf_access.map(|(a, b)| (a.to_string(), b.to_string())),
+        status,
+        seen_at_ms: now_ms,
+    };
+    nyx_agent::route::fleet_compute::upsert_fleet_gpu_peer(peer);
+}
+
 fn jitter_byte() -> u8 {
     let mut b = [0u8; 1];
     nyx_core::fill_random(&mut b);
@@ -891,6 +987,7 @@ pub fn reconnect_pass_with(
                             cf_ref,
                         );
                     }
+                    sync_peer_compute(&base, &token, &rec, is_cf, cf_ref, now);
                     succeeded = Some((cand.address, cand.transport));
                     break;
                 }
@@ -926,6 +1023,7 @@ pub fn reconnect_pass_with(
                 s.last_error = None;
             }
             None => {
+                nyx_agent::route::fleet_compute::remove_fleet_gpu_peer(&rec.hub_id);
                 if let Some(st) = s.states.get_mut(&rec.hub_id) {
                     st.on_failure(now, jitter_byte(), last_err.clone());
                 }
@@ -1946,6 +2044,64 @@ mod tests {
             .is_none());
         assert_eq!(state.lock().unwrap().sync_epoch, 2);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reconnect_syncs_host_compute_status_into_join_and_fleet_link_views() {
+        let _guard = nyx_agent::route::fleet_compute::client_registry_test_lock();
+        nyx_agent::route::fleet_compute::clear_fleet_gpu_peers();
+        nyx_agent::route::local::set_device(nyx_agent::route::local::Device {
+            battery_low: false,
+            low_end: true,
+        });
+
+        let dir = temp("sync-compute-view");
+        let cert = nyx_hub::Cert::ephemeral().unwrap();
+        let mut st = HubState::empty();
+        st.device_id = "hub-gpu".into();
+        st.device_name = "Desk GPU".into();
+        st.sharing = true;
+        let code = st.rotate_pair().code;
+        let state = Arc::new(Mutex::new(st));
+
+        struct FixedDoor;
+        impl nyx_agent::route::fleet_compute::ComputeDoor for FixedDoor {
+            fn compute_status(&self, sharing_on: bool) -> Option<nyx_core::fleet::ComputeStatus> {
+                sharing_on.then(|| nyx_core::fleet::ComputeStatus {
+                    tier: "T3".into(),
+                    models: vec!["gemma-4-26b".into()],
+                    available_slots: 1,
+                    busy: false,
+                    paused_for_game: false,
+                })
+            }
+            fn list_models(&self, _: bool) -> Result<Value, nyx_agent::route::fleet_compute::ComputeRejection> {
+                Ok(json!({ "ok": true, "data": [] }))
+            }
+            fn proxy_chat(&self, _: bool, _: Value) -> Result<nyx_agent::route::local_http::ProxyCompletion, nyx_agent::route::fleet_compute::ComputeRejection> {
+                Ok(nyx_agent::route::local_http::ProxyCompletion::Json { status: 200, body: json!({}) })
+            }
+        }
+
+        let (port, _fp) =
+            nyx_hub::serve_background_compute(state.clone(), 0, cert, Arc::new(FixedDoor)).unwrap();
+        let addr = format!("127.0.0.1:{port}");
+        let jv = join(&dir, &addr, &code, ("d-weak", "WeakBook"), nyx_core::now_ms()).unwrap();
+        let badge = jv.host_gpu.expect("JoinView should report host_gpu immediately");
+        assert_eq!(badge.hub_id, "hub-gpu");
+        assert_eq!(badge.hub_name, "Desk GPU");
+        assert_eq!(badge.tier, "T3");
+        assert_eq!(badge.model, "gemma-4-26b");
+
+        let links = fleet_links(&dir);
+        assert_eq!(links.len(), 1);
+        assert!(links[0].using_host_gpu);
+
+        unpair_peer(&dir, "hub-gpu").unwrap();
+        assert!(current_host_gpu_badge().is_none());
+        nyx_agent::route::fleet_compute::clear_fleet_gpu_peers();
+        nyx_agent::route::local::set_device(nyx_agent::route::local::Device::default());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

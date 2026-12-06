@@ -11,10 +11,11 @@
 //!   `503 host_busy` on fullscreen/game start, governor downgrade, or battery.
 
 use std::any::Any;
+use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use nyx_core::fleet::{tier_shares_compute, ComputeStatus};
 use nyx_core::http::StopSwitch;
@@ -259,6 +260,213 @@ pub fn os_door(config_dir: impl AsRef<Path>) -> Arc<dyn ComputeDoor> {
     Arc::new(HostGate::new(Arc::new(OsHostProvider::new(config_dir))))
 }
 
+/// Cooldown applied after a paired Fleet host GPU fails, times out, or returns `503`.
+pub const FLEET_GPU_FAIL_COOLDOWN_MS: u64 = 30_000;
+
+/// Paired online `T2+` Fleet host offering compute over pinned TLS.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FleetGpuPeer {
+    pub hub_id: String,
+    pub hub_name: String,
+    pub base_url: String,
+    pub token: String,
+    /// Pinned SHA-256 leaf cert fingerprint (required for LAN/Tailscale paths).
+    pub cert_fingerprint: Option<String>,
+    /// Optional Cloudflare Access credentials (`client_id`, `client_secret`).
+    pub cf_access: Option<(String, String)>,
+    pub status: ComputeStatus,
+    pub seen_at_ms: u64,
+}
+
+/// Quiet UI badge summary when a weak client borrows a paired host's GPU.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FleetGpuBadge {
+    pub hub_id: String,
+    pub hub_name: String,
+    pub tier: String,
+    pub model: String,
+}
+
+#[derive(Default)]
+struct FleetGpuRegistry {
+    peers: Vec<FleetGpuPeer>,
+    cooldown_until: HashMap<String, u64>,
+}
+
+fn fleet_gpu_registry() -> &'static Mutex<FleetGpuRegistry> {
+    static REG: OnceLock<Mutex<FleetGpuRegistry>> = OnceLock::new();
+    REG.get_or_init(|| Mutex::new(FleetGpuRegistry::default()))
+}
+
+pub(super) fn unix_ms_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+pub(super) fn is_cloudflare_url(base_url: &str) -> bool {
+    let trimmed = base_url.trim().to_ascii_lowercase();
+    let Some(rest) = trimmed.strip_prefix("https://") else {
+        return false;
+    };
+    let host = rest.split('/').next().unwrap_or("");
+    let host_no_port = host.rsplit_once(':').map_or(host, |(h, _)| h);
+    host_no_port.parse::<std::net::IpAddr>().is_err()
+        && !host_no_port.starts_with('[')
+        && !host_no_port.ends_with(".ts.net")
+        && host_no_port != "localhost"
+}
+
+fn peer_eligible(peer: &FleetGpuPeer, cooldown_until: Option<u64>, now_ms: u64) -> bool {
+    if !tier_shares_compute(&peer.status.tier)
+        || peer.status.busy
+        || peer.status.paused_for_game
+        || peer.status.available_slots == 0
+        || peer.status.models.is_empty()
+    {
+        return false;
+    }
+    if now_ms.saturating_sub(peer.seen_at_ms) >= nyx_core::fleet::STALE_MS {
+        return false;
+    }
+    if cooldown_until.is_some_and(|until| now_ms < until) {
+        return false;
+    }
+    if !is_cloudflare_url(&peer.base_url) && peer.cert_fingerprint.is_none() {
+        return false;
+    }
+    peer.base_url.starts_with("https://") && !peer.token.is_empty()
+}
+
+fn tier_rank(tier: &str) -> u8 {
+    match tier.trim() {
+        "T5" => 5,
+        "T4" => 4,
+        "T3" => 3,
+        "T2" => 2,
+        "T1" => 1,
+        _ => 0,
+    }
+}
+
+/// Replace all tracked paired Fleet GPU peers.
+pub fn set_fleet_gpu_peers(peers: Vec<FleetGpuPeer>) {
+    let mut reg = fleet_gpu_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    for p in &peers {
+        if tier_shares_compute(&p.status.tier)
+            && !p.status.busy
+            && !p.status.paused_for_game
+            && p.status.available_slots > 0
+        {
+            reg.cooldown_until.remove(&p.hub_id);
+        }
+    }
+    reg.peers = peers;
+}
+
+/// Insert or refresh one paired Fleet GPU peer after a heartbeat / `/v1/fleet` poll.
+pub fn upsert_fleet_gpu_peer(peer: FleetGpuPeer) {
+    let mut reg = fleet_gpu_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if tier_shares_compute(&peer.status.tier)
+        && !peer.status.busy
+        && !peer.status.paused_for_game
+        && peer.status.available_slots > 0
+    {
+        reg.cooldown_until.remove(&peer.hub_id);
+    }
+    if let Some(slot) = reg.peers.iter_mut().find(|p| p.hub_id == peer.hub_id) {
+        *slot = peer;
+    } else {
+        reg.peers.push(peer);
+    }
+}
+
+/// Drop a paired Fleet GPU peer on disconnect, sleep, unpair, or leave.
+pub fn remove_fleet_gpu_peer(hub_id: &str) {
+    let mut reg = fleet_gpu_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    reg.peers.retain(|p| p.hub_id != hub_id);
+    reg.cooldown_until.remove(hub_id);
+}
+
+/// Clear all tracked Fleet GPU peers (used in test isolation).
+pub fn clear_fleet_gpu_peers() {
+    let mut reg = fleet_gpu_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    reg.peers.clear();
+    reg.cooldown_until.clear();
+}
+
+/// Place `hub_id` on short failover cooldown after disconnect, timeout, or `503 host_busy`.
+pub fn mark_fleet_gpu_failed(hub_id: &str, now_ms: u64) {
+    let mut reg = fleet_gpu_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    reg.cooldown_until.insert(
+        hub_id.to_string(),
+        now_ms.saturating_add(FLEET_GPU_FAIL_COOLDOWN_MS),
+    );
+}
+
+/// True when this client PC is weak (`T0`/`T1` or `DeviceProfile::low_end()`).
+pub fn is_weak_client() -> bool {
+    if super::local::low_end() {
+        return true;
+    }
+    if let Some(d) = crate::device::current() {
+        return d.low_end()
+            || matches!(
+                d.tier(),
+                nyx_core::autotune::Tier::T0 | nyx_core::autotune::Tier::T1
+            );
+    }
+    matches!(OsHostProvider::host_tier().as_str(), "T0" | "T1")
+}
+
+/// Best currently eligible paired online `T2+` Fleet host GPU at `now_ms`.
+pub fn best_fleet_gpu_at(now_ms: u64) -> Option<FleetGpuPeer> {
+    let reg = fleet_gpu_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    reg.peers
+        .iter()
+        .filter(|p| peer_eligible(p, reg.cooldown_until.get(&p.hub_id).copied(), now_ms))
+        .max_by(|a, b| {
+            tier_rank(&a.status.tier)
+                .cmp(&tier_rank(&b.status.tier))
+                .then_with(|| a.status.available_slots.cmp(&b.status.available_slots))
+                .then_with(|| a.seen_at_ms.cmp(&b.seen_at_ms))
+        })
+        .cloned()
+}
+
+/// True when this weak client should auto-route to a paired `T2+` Fleet host GPU.
+pub fn client_should_use_fleet_gpu() -> bool {
+    best_fleet_gpu_at(unix_ms_now()).is_some() && is_weak_client()
+}
+
+/// Quiet status badge info for `Devices` & `LocalAi` UI when using a host GPU.
+pub fn active_fleet_gpu_badge() -> Option<FleetGpuBadge> {
+    let peer = best_fleet_gpu_at(unix_ms_now())?;
+    if !is_weak_client() {
+        return None;
+    }
+    let model = peer.status.models.first().cloned().unwrap_or_default();
+    Some(FleetGpuBadge {
+        hub_id: peer.hub_id,
+        hub_name: peer.hub_name,
+        tier: peer.status.tier,
+        model,
+    })
+}
+
 /// Stateful admission & slot-reservation controller over a [`HostProvider`].
 pub struct HostGate {
     provider: Arc<dyn HostProvider>,
@@ -498,6 +706,14 @@ impl ComputeDoor for HostGate {
             }),
         }
     }
+}
+
+/// Test lock guarding the global [`FleetGpuRegistry`] across parallel unit tests.
+pub fn client_registry_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
 }
 
 #[cfg(test)]

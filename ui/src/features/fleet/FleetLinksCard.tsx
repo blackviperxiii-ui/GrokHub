@@ -108,10 +108,13 @@ export function FleetLinksCard({ onUnpaired }: { onUnpaired?: () => void }) {
             <li key={link.hubId} className="card device">
               <div className="fleet-card-head">
                 <div className="card-title">{link.hubName}</div>
-                <span className={dotClass(link.status)} aria-label={`${link.hubName} status`}>
-                  <span className="fleet-dot" aria-hidden="true" />
-                  {LINK_STATUS_LABELS[link.status]}
-                </span>
+                <div className="fleet-card-head">
+                  {link.usingHostGpu && <span className="fleet-pill fleet-pill--live">Using Host GPU</span>}
+                  <span className={dotClass(link.status)} aria-label={`${link.hubName} status`}>
+                    <span className="fleet-dot" aria-hidden="true" />
+                    {LINK_STATUS_LABELS[link.status]}
+                  </span>
+                </div>
               </div>
               <div className="card-status">
                 {link.transport} · {link.address} · {agoText(link.lastSeenAt, now)}
