@@ -40,7 +40,7 @@ describe("Appearance", () => {
     expect(screen.getByRole("button", { name: "System" })).toHaveAttribute("aria-pressed", "false");
   });
 
-  it("applies the picked theme immediately and saves it", async () => {
+  it("applies the picked theme immediately, saves it, and shows a named toast", async () => {
     const onSaved = vi.fn();
     api.setTheme.mockResolvedValueOnce({ theme: "oled-black" });
     render(<Appearance theme="ops-dark" onSaved={onSaved} />);
@@ -49,6 +49,7 @@ describe("Appearance", () => {
     expect(themeSpy.applyTheme).toHaveBeenCalledWith("oled-black");
     expect(api.setTheme).toHaveBeenCalledWith("oled-black");
     expect(onSaved).toHaveBeenCalledWith("oled-black");
+    expect(await screen.findByText("Theme saved")).toBeVisible();
   });
 
   it("rolls back the theme and shows a plain error when saving fails", async () => {
@@ -60,7 +61,7 @@ describe("Appearance", () => {
     expect(themeSpy.applyTheme).toHaveBeenNthCalledWith(1, "light");
     expect(themeSpy.applyTheme).toHaveBeenNthCalledWith(2, "soft-charcoal");
     expect(onSaved).not.toHaveBeenCalled();
-    expect(await screen.findByText("theme store locked")).toBeVisible();
+    expect(await screen.findByRole("alert")).toHaveTextContent("theme store locked");
   });
 
   it("renders LookRows only when textSize is enabled", () => {
