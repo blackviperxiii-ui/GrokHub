@@ -14,9 +14,9 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use nyx_core::fleet::{MachineCard, HEARTBEAT_INTERVAL_MS};
+use nyx_core::fleet::MachineCard;
 use nyx_core::fleet_lan::{live_ifaces, network_fingerprint, NearbyShare};
 use nyx_core::fleet_reconnect::{
     candidate_base_url, detect_wake, key_fingerprint, load_peers, next_wait_ms,
@@ -64,11 +64,7 @@ struct Sends {
     states: HashMap<String, PeerReconnectState>,
 }
 
-static SENDS: Mutex<Sends> = Mutex::new(Sends {
-    last_sent_at: None,
-    last_error: None,
-    states: HashMap::new(),
-});
+static SENDS: OnceLock<Mutex<Sends>> = OnceLock::new();
 
 /// Quiet link status row for one paired remote hub (Devices UI).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -99,7 +95,10 @@ pub fn notify_wake() {
 }
 
 fn sends() -> std::sync::MutexGuard<'static, Sends> {
-    SENDS.lock().unwrap_or_else(|e| e.into_inner())
+    SENDS
+        .get_or_init(|| Mutex::new(Sends::default()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
 }
 
 /// Held by join, leave and each send from start to end, so a send that
