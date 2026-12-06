@@ -51,6 +51,14 @@ describe("the Notifications menu's model", () => {
     const spent = spendAction(n, n.items[0].id);
     expect(spent.items[0].action).toBeUndefined();
     expect(spent.items[0].text).toBe("Archived 2 finished cards");
+    const forget = pushNotice(NO_NOTICES, "info", 'Forgot "Drinks green tea"', 1, {
+      kind: "undoForget",
+      label: "Undo",
+      id: "mem-1",
+    });
+    const spentForget = spendAction(forget, forget.items[0].id);
+    expect(spentForget.items[0].action).toBeUndefined();
+    expect(spentForget.items[0].text).toBe('Forgot "Drinks green tea"');
     const open = pushNotice(NO_NOTICES, "success", 'Reply finished in "Trip"', 1, {
       kind: "chat",
       label: "Open chat",

@@ -564,6 +564,28 @@ impl AmrStore {
         }
     }
 
+    /// Undo a soft delete (`forget`): lift `nodes/<id>.tombstone` and restore
+    /// the node to `index.sqlite` when plain and non-proposed. Idempotent when
+    /// the node is already live; refuses scratch and missing nodes.
+    pub fn unforget(&self, id: &str) -> Result<(), AmrError> {
+        if self.scratch {
+            return Err(AmrError::Scratch);
+        }
+        let parsed = NodeId::parse(id)?;
+        if !self.node_exists(&parsed)? {
+            return Err(AmrError::MissingNode(parsed.as_str().to_string()));
+        }
+        self.revive(id)?;
+        if let Some(node) = self.live_node(id)
+            && !node.sensitivity.sealed()
+            && self.index_path().is_file()
+            && !is_proposed(&node)
+        {
+            AmrIndex::open(&self.index_path())?.add(&node)?;
+        }
+        Ok(())
+    }
+
     /// Every live node whose `source` starts with `prefix` (Spike-8a: the
     /// `scope:` nodes the local indexers write), sorted by file name, plus how
     /// many sealed nodes stayed shut. A paused or superseded node is still

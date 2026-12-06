@@ -1556,6 +1556,10 @@ export function forgetMemoryRow(id: string): Promise<MemoryNotes> {
   return invoke<MemoryNotes>("forget_memory_row", { id });
 }
 
+export function undoForgetMemoryRow(id: string): Promise<MemoryNotes> {
+  return invoke<MemoryNotes>("undo_forget_memory_row", { id });
+}
+
 export function approveMemoryRow(id: string): Promise<MemoryNotes> {
   return invoke<MemoryNotes>("approve_memory_row", { id });
 }
