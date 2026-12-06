@@ -6,13 +6,17 @@ import {
   getSkillDetail,
   getSkillLibrary,
   getSkills,
+  getStoreCatalog,
   installLibraryPack,
   installLibrarySkill,
   installSkillsHub,
+  installStoreItem,
   openSkillFolder,
   removeChatSkill,
+  removeStoreItem,
   restoreChatSkill,
   restoreSkill,
+  rollbackStoreItem,
   searchSkillsHub,
   setSkillCuratorEnabled,
   setSkillLocked,
@@ -24,6 +28,9 @@ import {
   type SkillRow,
   type SkillSource,
   type SkillsHubHit,
+  type StoreCatalogItem,
+  type StoreCatalogPage,
+  type StoreEntryKind,
 } from "./api";
 import { Toggle } from "./Toggle";
 import { PageShell } from "./LayoutPrimitives";
@@ -38,6 +45,12 @@ export const SKILLS_LIBRARY_NOTE =
 
 export const SKILLS_LIBRARY_FAILED =
   "The Skills Library couldn't load. Refresh to try again.";
+
+export const STORE_NOTE =
+  "One-tap install for verified skills, packs, and offline knowledge. Everything passes a safety check and open-source license check before it can run.";
+
+export const STORE_FAILED =
+  "The skill & pack store couldn't load. Refresh to try again.";
 
 /** The groups, in page order. Built-in skills are read-only. */
 export const SKILL_GROUPS: { source: SkillSource; label: string }[] = [
@@ -97,6 +110,48 @@ export function filterLibrarySkills(
       ...item.tags,
     ].some((text) => text.toLowerCase().includes(q));
   });
+}
+
+/** Filter unified store entries by category, tier, type, and search query. */
+export function filterStoreItems(
+  items: StoreCatalogItem[],
+  category: string,
+  tier: string,
+  kind: string,
+  query: string,
+): StoreCatalogItem[] {
+  const q = query.trim().toLowerCase();
+  return items.filter((item) => {
+    if (category && item.category !== category) return false;
+    if (tier && item.minTier !== tier) return false;
+    if (kind && item.kind !== kind) return false;
+    if (!q) return true;
+    return [
+      item.name,
+      item.description,
+      item.category,
+      item.license,
+      item.minTier,
+      ...item.tags,
+      ...item.skills,
+    ].some((text) => text.toLowerCase().includes(q));
+  });
+}
+
+function storeKindLabel(kind: StoreEntryKind): string {
+  switch (kind) {
+    case "skill":
+      return "Skill";
+    case "skill_pack":
+      return "Skill pack";
+    case "knowledge_pack":
+      return "Knowledge pack";
+  }
+}
+
+function formatFreeDiskLabel(mb: number): string {
+  if (mb >= 1024) return `${(mb / 1024).toFixed(1)} GB free`;
+  return `${mb} MB free`;
 }
 
 /** One form field: a title, a quiet hint, and the words themselves. */
@@ -171,10 +226,31 @@ export function Skills({
   const [installing, setInstalling] = useState<string | null>(null);
   const [addOpen, setAddOpen] = useState(false);
   const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [store, setStore] = useState<StoreCatalogPage | null>(null);
+  const [storeCategory, setStoreCategory] = useState("");
+  const [storeTier, setStoreTier] = useState("");
+  const [storeKind, setStoreKind] = useState("");
+  const [storeQuery, setStoreQuery] = useState("");
+  const [storeBusy, setStoreBusy] = useState(false);
+  const [storeFailed, setStoreFailed] = useState(false);
+  const [storeActing, setStoreActing] = useState<string | null>(null);
 
   useEffect(() => {
     if (making) newNameRef.current?.focus();
   }, [making]);
+
+  async function loadStore() {
+    if (remote || typeof getStoreCatalog !== "function") return;
+    try {
+      const page = await getStoreCatalog();
+      if (page) {
+        setStore(page);
+        setStoreFailed(false);
+      }
+    } catch {
+      setStoreFailed(true);
+    }
+  }
 
   async function loadLibrary() {
     if (remote || typeof getSkillLibrary !== "function") return;
@@ -194,7 +270,7 @@ export function Skills({
     setBusy(true);
     try {
       setRows((await getSkills()).rows);
-      await loadLibrary();
+      await Promise.all([loadLibrary(), loadStore()]);
       clear();
     } catch (err) {
       fail(err);
@@ -211,6 +287,13 @@ export function Skills({
           if (page) setLibrary(page);
         })
         .catch(() => setLibFailed(true));
+    }
+    if (!remote && typeof getStoreCatalog === "function") {
+      void getStoreCatalog()
+        ?.then((page) => {
+          if (page) setStore(page);
+        })
+        .catch(() => setStoreFailed(true));
     }
   }, [fail, remote]);
 
@@ -394,6 +477,7 @@ export function Skills({
       const done = await installLibraryPack(packId);
       setRows(done.page.rows);
       setLibrary(done.library);
+      await loadStore();
       ok(done.note);
     } catch (err) {
       fail(err);
@@ -403,9 +487,66 @@ export function Skills({
     }
   }
 
+  async function runStoreInstall(item: StoreCatalogItem) {
+    if (storeBusy || typeof installStoreItem !== "function") return;
+    setStoreBusy(true);
+    setStoreActing(`install:${item.id}`);
+    try {
+      const done = await installStoreItem(item.id);
+      setRows(done.page.rows);
+      setLibrary(done.library);
+      setStore(done.store);
+      ok(done.note);
+    } catch (err) {
+      fail(err);
+    } finally {
+      setStoreBusy(false);
+      setStoreActing(null);
+    }
+  }
+
+  async function runStoreRollback(item: StoreCatalogItem) {
+    if (storeBusy || typeof rollbackStoreItem !== "function") return;
+    setStoreBusy(true);
+    setStoreActing(`rollback:${item.id}`);
+    try {
+      const done = await rollbackStoreItem(item.id);
+      setRows(done.page.rows);
+      setLibrary(done.library);
+      setStore(done.store);
+      ok(done.note);
+    } catch (err) {
+      fail(err);
+    } finally {
+      setStoreBusy(false);
+      setStoreActing(null);
+    }
+  }
+
+  async function runStoreRemove(item: StoreCatalogItem) {
+    if (storeBusy || typeof removeStoreItem !== "function") return;
+    setStoreBusy(true);
+    setStoreActing(`remove:${item.id}`);
+    try {
+      const done = await removeStoreItem(item.id);
+      setRows(done.page.rows);
+      setLibrary(done.library);
+      setStore(done.store);
+      ok(done.note);
+    } catch (err) {
+      fail(err);
+    } finally {
+      setStoreBusy(false);
+      setStoreActing(null);
+    }
+  }
+
   const shown = rows ? filterSkills(rows, query) : [];
   const libraryItems = library
     ? filterLibrarySkills(library.items, libCategory, libQuery)
+    : [];
+  const storeItems = store
+    ? filterStoreItems(store.items, storeCategory, storeTier, storeKind, storeQuery)
     : [];
   const curatorOn =
     rows?.some((r) => r.source === "cabin" && r.curatorEnabled) ?? true;
@@ -535,12 +676,19 @@ export function Skills({
                     {!row.on && (
                       <div className="card-status">{SKILL_OFF_NOTE}</div>
                     )}
+                    {row.quarantined && (
+                      <div className="card-status store-block-reason" role="status">
+                        <span className="badge warn">Blocked</span>{" "}
+                        {row.quarantined.replace(/^Quarantined:\s*/i, "")}
+                      </div>
+                    )}
                     {!remote &&
                       !row.archived &&
                       row.source !== "builtin" &&
                       row.source !== "chat" && (
                       <Toggle
                         checked={row.on}
+                        disabled={Boolean(row.quarantined)}
                         onChange={(on) => void switchSkill(row, on)}
                       >
                         Chat can use it
@@ -721,6 +869,198 @@ export function Skills({
           </div>
         )}
       </section>
+      {!remote && !store && storeFailed && (
+        <section className="skill-group" aria-label="Skill & pack store">
+          <h3>Skill & pack store</h3>
+          <p className="note">{STORE_FAILED}</p>
+        </section>
+      )}
+      {!remote && store && store.items.length > 0 && (
+        <section className="skill-group" aria-label="Skill & pack store">
+          <div className="skill-row-head">
+            <h3>Skill & pack store</h3>
+            {store.freeDiskMb !== undefined && (
+              <span className="skill-category-tag">
+                {formatFreeDiskLabel(store.freeDiskMb)}
+              </span>
+            )}
+          </div>
+          <p className="note">{STORE_NOTE}</p>
+          <div className="skill-library-controls store-controls">
+            <input
+              type="search"
+              aria-label="Search store"
+              placeholder="Search skills, packs, or knowledge packs"
+              value={storeQuery}
+              onChange={(event) => setStoreQuery(event.target.value)}
+            />
+            <div className="skill-library-filters" role="group" aria-label="Store categories">
+              <button
+                type="button"
+                aria-pressed={storeCategory === ""}
+                className={storeCategory === "" ? "" : "quiet"}
+                onClick={() => setStoreCategory("")}
+              >
+                All
+              </button>
+              {store.categories.map((category) => (
+                <button
+                  key={category}
+                  type="button"
+                  aria-pressed={storeCategory === category}
+                  className={storeCategory === category ? "" : "quiet"}
+                  onClick={() => setStoreCategory(category)}
+                >
+                  {category}
+                </button>
+              ))}
+            </div>
+            <div className="skill-library-filters" role="group" aria-label="Store tiers">
+              <button
+                type="button"
+                aria-pressed={storeTier === ""}
+                className={storeTier === "" ? "" : "quiet"}
+                onClick={() => setStoreTier("")}
+              >
+                All tiers
+              </button>
+              {store.tiers.map((tier) => (
+                <button
+                  key={tier}
+                  type="button"
+                  aria-pressed={storeTier === tier}
+                  className={storeTier === tier ? "" : "quiet"}
+                  onClick={() => setStoreTier(tier)}
+                >
+                  {tier}
+                </button>
+              ))}
+            </div>
+            <div className="skill-library-filters" role="group" aria-label="Store types">
+              {(
+                [
+                  ["", "All types"],
+                  ["skill", "Skills"],
+                  ["skill_pack", "Skill packs"],
+                  ["knowledge_pack", "Knowledge packs"],
+                ] as const
+              ).map(([value, label]) => (
+                <button
+                  key={value || "all"}
+                  type="button"
+                  aria-pressed={storeKind === value}
+                  className={storeKind === value ? "" : "quiet"}
+                  onClick={() => setStoreKind(value)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+          {storeItems.length === 0 ? (
+            <p className="empty">No store items matched that filter.</p>
+          ) : (
+            <div className="rows" aria-label="Store items">
+              {storeItems.map((item) => {
+                const blocked = item.safetyStatus !== "verified";
+                return (
+                  <article
+                    key={item.id}
+                    className="card skill store-card"
+                    aria-label={item.name}
+                  >
+                    <div className="skill-row-head">
+                      <span className="card-title">{item.name}</span>
+                      <div className="store-meta-badges">
+                        <span className="skill-category-tag">
+                          {storeKindLabel(item.kind)}
+                        </span>
+                        <span className="skill-category-tag">{item.sizeLabel}</span>
+                        <span className="skill-category-tag">{item.license}</span>
+                        <span className="skill-category-tag">{item.minTier}</span>
+                        <span
+                          className={
+                            blocked ? "badge warn store-blocked" : "badge store-safe"
+                          }
+                        >
+                          {blocked ? "Blocked" : "Verified safe"}
+                        </span>
+                      </div>
+                    </div>
+                    <div className="card-status">{item.description}</div>
+                    {blocked ? (
+                      <div className="card-status store-block-reason" role="status">
+                        {item.safetyNote}
+                      </div>
+                    ) : (
+                      item.diskBlocked &&
+                      item.diskReason && (
+                        <div className="card-status store-disk-note" role="status">
+                          {item.diskReason}
+                        </div>
+                      )
+                    )}
+                    <div className="card-buttons">
+                      {!blocked && !item.installed && (
+                        <button
+                          type="button"
+                          disabled={storeBusy || item.diskBlocked}
+                          title={item.diskReason ?? undefined}
+                          onClick={() => void runStoreInstall(item)}
+                        >
+                          {storeActing === `install:${item.id}`
+                            ? "Installing…"
+                            : "Install"}
+                        </button>
+                      )}
+                      {!blocked && item.installed && item.updateAvailable && (
+                        <button
+                          type="button"
+                          disabled={storeBusy || item.diskBlocked}
+                          title={item.diskReason ?? undefined}
+                          onClick={() => void runStoreInstall(item)}
+                        >
+                          {storeActing === `install:${item.id}` ? "Updating…" : "Update"}
+                        </button>
+                      )}
+                      {!blocked && item.installed && !item.updateAvailable && (
+                        <span className="badge store-installed">
+                          Installed
+                          {item.installedVersion ? ` v${item.installedVersion}` : ""}
+                        </span>
+                      )}
+                      {!blocked && item.canRollback && (
+                        <button
+                          type="button"
+                          className="quiet"
+                          disabled={storeBusy}
+                          onClick={() => void runStoreRollback(item)}
+                        >
+                          {storeActing === `rollback:${item.id}`
+                            ? "Rolling back…"
+                            : "Roll back"}
+                        </button>
+                      )}
+                      {!blocked && item.installed && (
+                        <button
+                          type="button"
+                          className="quiet"
+                          disabled={storeBusy}
+                          onClick={() => void runStoreRemove(item)}
+                        >
+                          {storeActing === `remove:${item.id}`
+                            ? "Removing…"
+                            : "Remove"}
+                        </button>
+                      )}
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      )}
       {!remote && (
         <section className="skill-group" aria-label="Add skills">
           <button

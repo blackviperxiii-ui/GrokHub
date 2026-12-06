@@ -1097,4 +1097,13 @@ describe("LocalAi", () => {
     await screen.findByRole("combobox", { name: "Local model" });
     expect(screen.queryByRole("heading", { name: "Local AI" })).toBeNull();
   });
+
+  it("shows a link to open the Skill & pack store when provided", async () => {
+    const onOpenStore = vi.fn();
+    api.getLocalAi.mockResolvedValue(PROFILES["16 GB GPU"]);
+    render(<LocalAi onOpenStore={onOpenStore} />);
+    const btn = await screen.findByRole("button", { name: "Open skill & pack store" });
+    await userEvent.click(btn);
+    expect(onOpenStore).toHaveBeenCalledTimes(1);
+  });
 });

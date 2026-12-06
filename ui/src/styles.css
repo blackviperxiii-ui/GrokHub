@@ -7900,6 +7900,38 @@ button.primary:not(.quick-chip) {
   line-height: var(--lh-body);
 }
 
+.store-meta-badges {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.badge.store-safe {
+  color: var(--text);
+  background: color-mix(in srgb, var(--amber) 24%, transparent);
+  border: 1px solid color-mix(in srgb, var(--amber) 65%, transparent);
+}
+
+.badge.store-installed {
+  color: var(--muted);
+  border: 1px solid var(--border);
+  padding: 4px 10px;
+  border-radius: 999px;
+  line-height: var(--lh-caption);
+  font-size: var(--font-caption);
+  align-self: center;
+}
+
+.store-block-reason,
+.store-disk-note {
+  color: var(--red);
+}
+
+.store-link-card {
+  margin-top: 8px;
+}
+
 /* A card's one-line read of its own numbers: a dot in its tone, then the line. */
 .verdict {
   display: flex;

@@ -10,14 +10,21 @@ import type {
   SkillsHubHit,
   SkillsHubInstall,
   SkillLibraryInstall,
+  StoreActionOutcome,
+  StoreCatalogItem,
+  StoreCatalogPage,
   VstackStatus,
 } from "./api";
 
 const api = vi.hoisted(() => ({
   getSkills: vi.fn<() => Promise<SkillPage>>(),
   getSkillLibrary: vi.fn<() => Promise<SkillLibraryPage>>(),
+  getStoreCatalog: vi.fn<() => Promise<StoreCatalogPage>>(),
   installLibrarySkill: vi.fn<(id: string) => Promise<SkillLibraryInstall>>(),
   installLibraryPack: vi.fn<(packId: string) => Promise<SkillLibraryInstall>>(),
+  installStoreItem: vi.fn<(id: string) => Promise<StoreActionOutcome>>(),
+  rollbackStoreItem: vi.fn<(id: string) => Promise<StoreActionOutcome>>(),
+  removeStoreItem: vi.fn<(id: string) => Promise<StoreActionOutcome>>(),
   openSkillFolder:
     vi.fn<(source: SkillSource, name: string) => Promise<void>>(),
   setSkillOn: vi.fn<(name: string, on: boolean) => Promise<SkillPage>>(),
@@ -863,5 +870,208 @@ describe("Skills", () => {
 
     await userEvent.keyboard("{Escape}");
     expect(screen.queryByRole("form", { name: "New skill" })).toBeNull();
+  });
+
+  it("browses unified store, enforces safety/disk guards, installs, updates, rolls back, and removes", async () => {
+    const mealStore: StoreCatalogItem = {
+      id: "weekly-meal-plan",
+      kind: "skill",
+      name: "Weekly Meal Plan",
+      description: "Build a 7-day meal plan and grouped grocery list.",
+      version: "1.1.0",
+      license: "MIT",
+      sizeBytes: 4096,
+      sizeLabel: "4 KB",
+      minTier: "T0",
+      category: "Home & Meals",
+      tags: ["meals"],
+      author: "Nyx Agent",
+      skills: [],
+      safetyStatus: "verified",
+      safetyNote: "Verified safe",
+      installed: false,
+      updateAvailable: false,
+      canRollback: false,
+      diskBlocked: false,
+    };
+    const docsPack: StoreCatalogItem = {
+      id: "offline-rust-docs",
+      kind: "knowledge_pack",
+      name: "Rust Handbook Pack",
+      description: "Offline reference answers for local coding help.",
+      version: "2.0.0",
+      license: "Apache-2.0",
+      sizeBytes: 5 * 1024 * 1024,
+      sizeLabel: "5.0 MB",
+      minTier: "T1",
+      category: "Developer",
+      tags: ["rust", "offline"],
+      author: "Nyx Agent",
+      skills: [],
+      safetyStatus: "verified",
+      safetyNote: "Verified safe",
+      installed: true,
+      installedVersion: "1.9.0",
+      updateAvailable: true,
+      canRollback: true,
+      diskBlocked: false,
+    };
+    const blockedSkill: StoreCatalogItem = {
+      id: "unsafe-helper",
+      kind: "skill",
+      name: "Unsafe Helper",
+      description: "Suspicious item that should never activate.",
+      version: "1.0.0",
+      license: "MIT",
+      sizeBytes: 1024,
+      sizeLabel: "1 KB",
+      minTier: "T0",
+      category: "Utilities",
+      tags: [],
+      author: "Unknown",
+      skills: [],
+      safetyStatus: "blocked",
+      safetyNote: "Hidden unicode characters found in instructions.",
+      installed: false,
+      updateAvailable: false,
+      canRollback: false,
+      diskBlocked: false,
+    };
+    const initialStore: StoreCatalogPage = {
+      catalogVersion: 2,
+      freeDiskMb: 4096,
+      categories: ["Developer", "Home & Meals", "Utilities"],
+      tiers: ["T0", "T1"],
+      items: [mealStore, docsPack, blockedSkill],
+    };
+    const quarantinedRow = row({
+      name: "unsafe-local",
+      description: "Quarantined local skill",
+      on: false,
+      quarantined: "Quarantined: prompt override text detected.",
+    });
+
+    api.getSkills.mockResolvedValue({ rows: [...ROWS, quarantinedRow] });
+    api.getStoreCatalog.mockResolvedValue(initialStore);
+    api.installStoreItem.mockResolvedValue({
+      page: { rows: [...ROWS, quarantinedRow] },
+      library: { packs: [], categories: [], items: [] },
+      store: {
+        ...initialStore,
+        items: [{ ...mealStore, installed: true, installedVersion: "1.1.0", canRollback: true }, docsPack, blockedSkill],
+      },
+      note: "Installed Weekly Meal Plan. Chat can use it.",
+    });
+    api.rollbackStoreItem.mockResolvedValue({
+      page: { rows: [...ROWS, quarantinedRow] },
+      library: { packs: [], categories: [], items: [] },
+      store: {
+        ...initialStore,
+        items: [mealStore, { ...docsPack, installedVersion: "1.9.0", updateAvailable: true }, blockedSkill],
+      },
+      note: "Rolled back Rust Handbook Pack to 1.9.0.",
+    });
+    api.removeStoreItem.mockResolvedValue({
+      page: { rows: [...ROWS, quarantinedRow] },
+      library: { packs: [], categories: [], items: [] },
+      store: {
+        ...initialStore,
+        items: [mealStore, docsPack, blockedSkill],
+      },
+      note: "Removed Weekly Meal Plan.",
+    });
+
+    render(<Skills onUse={() => {}} onOpenConnectors={() => {}} />);
+    const storeSection = await screen.findByRole("region", { name: "Skill & pack store" });
+
+    // Quarantined skill in Your skills shows Blocked badge and keeps toggle disabled.
+    const qItem = screen.getByRole("listitem", { name: "unsafe-local" });
+    expect(within(qItem).getByText("Blocked")).toBeInTheDocument();
+    expect(within(qItem).getByText(/prompt override text detected/i)).toBeInTheDocument();
+    expect(within(qItem).getByRole("switch", { name: "Chat can use it" })).toBeDisabled();
+
+    // Quarantined item in Store shows Blocked badge + reason with zero Install button.
+    const blockedCard = within(storeSection).getByRole("article", { name: "Unsafe Helper" });
+    expect(within(blockedCard).getByText("Blocked")).toBeInTheDocument();
+    expect(within(blockedCard).getByText("Hidden unicode characters found in instructions.")).toBeInTheDocument();
+    expect(within(blockedCard).queryByRole("button", { name: "Install" })).toBeNull();
+
+    // Size, SPDX license, Tier, and Verified safe badges are displayed.
+    const mealCard = within(storeSection).getByRole("article", { name: "Weekly Meal Plan" });
+    expect(within(mealCard).getByText("4 KB")).toBeInTheDocument();
+    expect(within(mealCard).getByText("MIT")).toBeInTheDocument();
+    expect(within(mealCard).getByText("Verified safe")).toBeInTheDocument();
+
+    // Filter by tier T1 -> only Rust Handbook Pack shown.
+    await userEvent.click(within(storeSection).getByRole("button", { name: "T1" }));
+    expect(within(storeSection).getByRole("article", { name: "Rust Handbook Pack" })).toBeInTheDocument();
+    expect(within(storeSection).queryByRole("article", { name: "Weekly Meal Plan" })).toBeNull();
+
+    // Roll back knowledge pack in one click.
+    const docsCard = within(storeSection).getByRole("article", { name: "Rust Handbook Pack" });
+    await userEvent.click(within(docsCard).getByRole("button", { name: "Roll back" }));
+    expect(api.rollbackStoreItem).toHaveBeenCalledWith("offline-rust-docs");
+    expect(await screen.findByText("Rolled back Rust Handbook Pack to 1.9.0.")).toBeInTheDocument();
+
+    // Clear tier filter, install Weekly Meal Plan, then remove it in one click.
+    await userEvent.click(within(storeSection).getByRole("button", { name: "All tiers" }));
+    await userEvent.click(
+      within(within(storeSection).getByRole("article", { name: "Weekly Meal Plan" })).getByRole("button", { name: "Install" }),
+    );
+    expect(api.installStoreItem).toHaveBeenCalledWith("weekly-meal-plan");
+    expect(await screen.findByText("Installed Weekly Meal Plan. Chat can use it.")).toBeInTheDocument();
+
+    await userEvent.click(
+      within(within(storeSection).getByRole("article", { name: "Weekly Meal Plan" })).getByRole("button", { name: "Remove" }),
+    );
+    expect(api.removeStoreItem).toHaveBeenCalledWith("weekly-meal-plan");
+    expect(await screen.findByText("Removed Weekly Meal Plan.")).toBeInTheDocument();
+  });
+
+  it("disables store install when disk headroom guard triggers and hides store in remote mode", async () => {
+    api.getSkills.mockResolvedValue({ rows: ROWS });
+    api.getStoreCatalog.mockResolvedValue({
+      catalogVersion: 2,
+      freeDiskMb: 18,
+      categories: ["Developer"],
+      tiers: ["T1"],
+      items: [
+        {
+          id: "offline-rust-docs",
+          kind: "knowledge_pack",
+          name: "Rust Handbook Pack",
+          description: "Offline coding pack.",
+          version: "2.0.0",
+          license: "Apache-2.0",
+          sizeBytes: 10 * 1024 * 1024,
+          sizeLabel: "10.0 MB",
+          minTier: "T1",
+          category: "Developer",
+          tags: [],
+          author: "Nyx Agent",
+          skills: [],
+          safetyStatus: "verified",
+          safetyNote: "Verified safe",
+          installed: false,
+          updateAvailable: false,
+          canRollback: false,
+          diskBlocked: true,
+          diskReason: "Not enough free disk space. Needs at least 74 MB free to stay smooth, and 18 MB is available.",
+        },
+      ],
+    });
+    const { unmount } = render(<Skills onUse={() => {}} onOpenConnectors={() => {}} />);
+    const storeSection = await screen.findByRole("region", { name: "Skill & pack store" });
+    expect(within(storeSection).getByText("18 MB free")).toBeInTheDocument();
+    const card = within(storeSection).getByRole("article", { name: "Rust Handbook Pack" });
+    expect(within(card).getByText(/Needs at least 74 MB free/i)).toBeInTheDocument();
+    expect(within(card).getByRole("button", { name: "Install" })).toBeDisabled();
+    unmount();
+
+    api.getStoreCatalog.mockClear();
+    render(<Skills onUse={() => {}} onOpenConnectors={() => {}} remote />);
+    await screen.findByRole("listitem", { name: "deploy-site" });
+    expect(screen.queryByRole("region", { name: "Skill & pack store" })).toBeNull();
+    expect(api.getStoreCatalog).not.toHaveBeenCalled();
   });
 });
