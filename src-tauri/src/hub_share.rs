@@ -140,6 +140,8 @@ pub struct HubShare {
     /// Starts the listener on a port (0 for any free one), with the agent
     /// door when there is one; the app uses the real hub, tests use loopback.
     bind: Bind,
+    /// When true, `ensure_bound` uses `nyx_hub::serve_lan_with_dir` with `config_dir()`.
+    persist_tls_in_dir: bool,
     /// This computer's LAN address.
     lan: fn() -> Option<IpAddr>,
     /// Where paired computers message shared agents. It must be in place
@@ -184,6 +186,7 @@ impl HubShare {
     pub fn open(config_dir: &Path, door: Arc<A2aDoor>) -> Self {
         let mut share = Self {
             door: Some(door),
+            persist_tls_in_dir: true,
             ..Self::with(
                 config_dir,
                 nyx_hub::serve_lan_with,
@@ -196,11 +199,14 @@ impl HubShare {
 
     /// Headless hub for `--fleet-service` (no `A2aDoor`).
     pub fn open_headless(config_dir: &Path) -> Self {
-        let mut share = Self::with(
-            config_dir,
-            nyx_hub::serve_lan_with,
-            share_lan_ip,
-        );
+        let mut share = Self {
+            persist_tls_in_dir: true,
+            ..Self::with(
+                config_dir,
+                nyx_hub::serve_lan_with,
+                share_lan_ip,
+            )
+        };
         share.load_identity_public_key();
         share
     }
@@ -251,9 +257,14 @@ impl HubShare {
             at_code: Mutex::new(peers),
             bound: Mutex::new(None),
             bind,
+            persist_tls_in_dir: false,
             lan,
             door: None,
         }
+    }
+
+    fn config_dir(&self) -> &Path {
+        self.path.parent().unwrap_or(Path::new("."))
     }
 
     /// Start share: listens on the LAN and mints a pairing code when none is live.
@@ -308,7 +319,12 @@ impl HubShare {
         }
         let want = lock(&self.hub).port;
         let want = if want == 0 { DEFAULT_PORT } else { want };
-        let handle = nyx_hub::serve_lan_stoppable(self.hub.clone(), want, self.door.clone())?;
+        let handle = nyx_hub::serve_lan_stoppable_with_dir(
+            self.hub.clone(),
+            want,
+            self.door.clone(),
+            self.config_dir(),
+        )?;
         let port = handle.port();
         *lock(&self.bound) = Some(port);
         let (name, device_id, key_fp) = {
@@ -333,7 +349,17 @@ impl HubShare {
         }
         let want = lock(&self.hub).port;
         let want = if want == 0 { DEFAULT_PORT } else { want };
-        let port = (self.bind)(self.hub.clone(), want, self.door.clone()).map_err(|e| {
+        let res = if self.persist_tls_in_dir {
+            nyx_hub::serve_lan_with_dir(
+                self.hub.clone(),
+                want,
+                self.door.clone(),
+                self.config_dir(),
+            )
+        } else {
+            (self.bind)(self.hub.clone(), want, self.door.clone())
+        };
+        let port = res.map_err(|e| {
             if nyx_core::pair::lan_bind_in_use(&e) {
                 format!(
                     "Port {want} is already in use. Stop the other hub on this computer, then try again."
@@ -751,17 +777,84 @@ mod tests {
         assert!(!share.glance().0);
     }
 
+    #[derive(Debug)]
+    struct TestAcceptAnyCert;
+
+    impl rustls::client::danger::ServerCertVerifier for TestAcceptAnyCert {
+        fn verify_server_cert(
+            &self,
+            _: &rustls::pki_types::CertificateDer<'_>,
+            _: &[rustls::pki_types::CertificateDer<'_>],
+            _: &rustls::pki_types::ServerName<'_>,
+            _: &[u8],
+            _: rustls::pki_types::UnixTime,
+        ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        }
+        fn verify_tls12_signature(
+            &self,
+            _: &[u8],
+            _: &rustls::pki_types::CertificateDer<'_>,
+            _: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+        fn verify_tls13_signature(
+            &self,
+            _: &[u8],
+            _: &rustls::pki_types::CertificateDer<'_>,
+            _: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+            #[allow(deprecated)]
+            rustls::crypto::ring::default_provider()
+                .signature_verification_algorithms
+                .supported_schemes()
+        }
+    }
+
+    fn tls_raw(port: u16, req: &str) -> String {
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let cfg = Arc::new(
+            rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(TestAcceptAnyCert))
+                .with_no_client_auth(),
+        );
+        let name = rustls::pki_types::ServerName::try_from("127.0.0.1").unwrap();
+        let conn = rustls::ClientConnection::new(cfg, name).unwrap();
+        let sock = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut tls = rustls::StreamOwned::new(conn, sock);
+        tls.write_all(req.as_bytes()).unwrap();
+        tls.flush().unwrap();
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match tls.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                Err(e) => panic!("tls read failed: {e}"),
+            }
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
     fn pair(port: u16, code: &str, name: &str) -> (u16, String) {
         let body = format!(r#"{{"code":"{code}","deviceId":"laptop-1","deviceName":"{name}"}}"#);
-        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        write!(
-            s,
-            "POST /v1/pair HTTP/1.0\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-            body.len()
-        )
-        .unwrap();
-        let mut out = String::new();
-        s.read_to_string(&mut out).unwrap();
+        let out = tls_raw(
+            port,
+            &format!(
+                "POST /v1/pair HTTP/1.0\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+        );
         let status = out.split(' ').nth(1).unwrap().parse().unwrap();
         (status, out)
     }
@@ -777,7 +870,7 @@ mod tests {
         let on = share.start().unwrap();
         assert!(on.on);
         assert_eq!(on.code.len(), 7);
-        assert_eq!(on.address, format!("http://192.168.1.20:{}", on.port));
+        assert_eq!(on.address, format!("https://192.168.1.20:{}", on.port));
         assert_ne!(on.port, 0);
     }
 
@@ -786,7 +879,7 @@ mod tests {
         let dir = temp("pair");
         let share = HubShare::with(&dir, loopback, no_lan);
         let on = share.start().unwrap();
-        assert_eq!(on.address, format!("http://127.0.0.1:{}", on.port));
+        assert_eq!(on.address, format!("https://127.0.0.1:{}", on.port));
 
         let (status, body) = pair(on.port, "AAAAAA", "Laptop");
         assert_eq!(status, 403, "{body}");
@@ -796,6 +889,7 @@ mod tests {
         let (status, body) = pair(on.port, &on.code, "Laptop");
         assert_eq!(status, 200, "{body}");
         assert!(body.contains(r#""ok":true"#));
+        assert!(body.contains("certFingerprint"));
         let peers = share.view().peers;
         assert_eq!(peers.len(), 1);
         assert_eq!(peers[0].name, "Laptop");
@@ -878,14 +972,10 @@ mod tests {
     }
 
     fn get(port: u16, path: &str, token: &str) -> serde_json::Value {
-        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        write!(
-            s,
-            "GET {path} HTTP/1.0\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\n\r\n"
-        )
-        .unwrap();
-        let mut out = String::new();
-        s.read_to_string(&mut out).unwrap();
+        let out = tls_raw(
+            port,
+            &format!("GET {path} HTTP/1.0\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\n\r\n"),
+        );
         serde_json::from_str(out.split("\r\n\r\n").nth(1).unwrap()).unwrap()
     }
 
@@ -1005,15 +1095,13 @@ mod tests {
         let share = HubShare::with(&dir, loopback, no_lan);
         let on = share.start().unwrap();
         let body = serde_json::json!({ "snapshot": snap("desk-chat", 20) }).to_string();
-        let mut s = TcpStream::connect(("127.0.0.1", on.port)).unwrap();
-        write!(
-            s,
-            "PUT /v1/snapshot HTTP/1.0\r\nHost: 127.0.0.1\r\nAuthorization: Bearer t-desk\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-            body.len()
-        )
-        .unwrap();
-        let mut out = String::new();
-        s.read_to_string(&mut out).unwrap();
+        let out = tls_raw(
+            on.port,
+            &format!(
+                "PUT /v1/snapshot HTTP/1.0\r\nHost: 127.0.0.1\r\nAuthorization: Bearer t-desk\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+        );
         assert_eq!(out.split(' ').nth(1), Some("200"), "{out}");
         share.publish(snap("harbor-chat", 30)).unwrap();
         let mut ids = thread_ids(on.port);
@@ -1248,15 +1336,13 @@ mod tests {
     }
 
     fn a2a(port: u16, token: &str, method: &str, path: &str, body: &str) -> (u16, String) {
-        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        write!(
-            s,
-            "{method} {path} HTTP/1.0\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-            body.len()
-        )
-        .unwrap();
-        let mut out = String::new();
-        s.read_to_string(&mut out).unwrap();
+        let out = tls_raw(
+            port,
+            &format!(
+                "{method} {path} HTTP/1.0\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+        );
         let status = out.split(' ').nth(1).unwrap().parse().unwrap();
         let body = out.split_once("\r\n\r\n").map(|(_, b)| b.to_string());
         (status, body.unwrap_or_default())
@@ -1298,7 +1384,7 @@ mod tests {
                 "agents": [{
                     "id": "front-desk",
                     "name": "Front desk",
-                    "url": format!("http://127.0.0.1:{port}/a2a/v1/front-desk"),
+                    "url": format!("https://127.0.0.1:{port}/a2a/v1/front-desk"),
                 }],
             })
         );
@@ -1368,6 +1454,22 @@ mod tests {
         let after_unpair = restarted.unpair_peer("laptop-1").unwrap();
         assert!(after_unpair.peers.is_empty());
         assert_eq!(get(port, "/v1/status", &token)["ok"], serde_json::json!(false));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plaintext_http_to_hub_share_listener_is_rejected() {
+        let dir = temp("plain-reject");
+        let share = HubShare::with(&dir, loopback, no_lan);
+        let on = share.start().unwrap();
+        let mut plain = TcpStream::connect(("127.0.0.1", on.port)).unwrap();
+        plain
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let _ = write!(plain, "GET /v1/health HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n");
+        let mut got = Vec::new();
+        let _ = plain.read_to_end(&mut got);
+        assert!(!String::from_utf8_lossy(&got).contains("200 OK"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

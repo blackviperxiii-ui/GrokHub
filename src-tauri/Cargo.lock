@@ -3583,6 +3583,8 @@ dependencies = [
  "quick-xml 0.42.0",
  "regex",
  "rusqlite",
+ "rustls",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "sha1",
@@ -3634,9 +3636,13 @@ dependencies = [
  "nyx-agent",
  "nyx-core",
  "nyx-desktop",
+ "rcgen",
+ "rustls",
  "serde",
  "serde_json",
  "tiny_http",
+ "tokio",
+ "tokio-rustls",
  "winresource",
 ]
 

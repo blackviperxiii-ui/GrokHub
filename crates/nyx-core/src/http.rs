@@ -23,15 +23,20 @@
 
 use std::cell::RefCell;
 use std::fmt;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::net::{SocketAddr, ToSocketAddrs};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::WebPkiSupportedAlgorithms;
+use rustls::{ClientConfig, ClientConnection, DigitallySignedStruct, SignatureScheme, StreamOwned};
+use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
 use ureq::http::{Method, Uri};
 use ureq::unversioned::resolver::{ResolvedSocketAddrs, Resolver};
 use ureq::unversioned::transport::{
-    Buffers, ConnectionDetails, Connector, DefaultConnector, NextTimeout, Transport,
+    Buffers, ConnectionDetails, Connector, DefaultConnector, LazyBuffers, NextTimeout,
+    TcpConnector, Transport, TransportAdapter,
 };
 
 /// Bytes of an error answer's body kept on [`Error::Status`].
@@ -123,11 +128,94 @@ pub struct Agent {
     redirects: u32,
 }
 
+/// SHA-256 fingerprint of a DER-encoded X.509 certificate, formatted as
+/// uppercase colon-separated hex pairs (`AB:CD:…`).
+pub fn cert_sha256_fingerprint(der: &[u8]) -> String {
+    let hex = crate::model_download::sha256_hex(der).to_ascii_uppercase();
+    hex.as_bytes()
+        .chunks(2)
+        .map(|pair| String::from_utf8_lossy(pair).into_owned())
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
+/// Normalize a SHA-256 certificate fingerprint string into canonical
+/// uppercase colon-separated hex pairs (`AB:CD:…`), returning `None` if invalid.
+pub fn normalize_cert_fingerprint(raw: &str) -> Option<String> {
+    let hex: String = raw
+        .trim()
+        .chars()
+        .filter(|c| *c != ':' && *c != '-' && !c.is_ascii_whitespace())
+        .collect();
+    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let upper = hex.to_ascii_uppercase();
+    Some(
+        upper
+            .as_bytes()
+            .chunks(2)
+            .map(|pair| String::from_utf8_lossy(pair).into_owned())
+            .collect::<Vec<_>>()
+            .join(":"),
+    )
+}
+
 /// Build an agent. An env proxy is read only when [`Opts::reads_env_proxy`]
 /// says so: a proxy would be dialed instead of the target and skip the
 /// public-only resolver.
 pub fn agent(opts: Opts) -> Agent {
-    let proxy = if opts.reads_env_proxy() {
+    build_agent(opts, None)
+}
+
+/// Build an HTTPS-only agent that pins the server's leaf X.509 certificate to
+/// `expected_fingerprint` (SHA-256) and verifies the TLS handshake signature.
+/// Fails closed if `expected_fingerprint` is invalid or the server presents any
+/// other certificate.
+pub fn agent_pinned_tls(opts: Opts, expected_fingerprint: &str) -> Result<Agent, String> {
+    let expected = normalize_cert_fingerprint(expected_fingerprint)
+        .ok_or_else(|| "Invalid or missing pinned TLS certificate fingerprint.".to_string())?;
+    let config = pinned_client_config(Some(expected), None)?;
+    Ok(build_agent(opts, Some(config)))
+}
+
+/// Shared slot populated with the server certificate's SHA-256 fingerprint
+/// during [`agent_capturing_tls`] handshakes.
+pub type ObservedCertFingerprint = Arc<Mutex<Option<String>>>;
+
+/// Build an HTTPS-only agent for initial `POST /v1/pair` or pre-pair discovery,
+/// recording the server's leaf certificate SHA-256 fingerprint while verifying
+/// its TLS handshake signature.
+pub fn agent_capturing_tls(opts: Opts) -> Result<(Agent, ObservedCertFingerprint), String> {
+    let observed = Arc::new(Mutex::new(None));
+    let config = pinned_client_config(None, Some(Arc::clone(&observed)))?;
+    Ok((build_agent(opts, Some(config)), observed))
+}
+
+fn pinned_client_config(
+    expected_fingerprint: Option<String>,
+    observed_fingerprint: Option<Arc<Mutex<Option<String>>>>,
+) -> Result<Arc<ClientConfig>, String> {
+    // Workspace policy uses ring rather than aws-lc-rs.
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let supported = provider.signature_verification_algorithms;
+    let verifier = PinnedTlsVerifier {
+        expected_fingerprint,
+        observed_fingerprint,
+        supported,
+    };
+    let config = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("Couldn't configure TLS client: {e}"))?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(verifier))
+        .with_no_client_auth();
+    Ok(Arc::new(config))
+}
+
+fn build_agent(opts: Opts, pinned_tls: Option<Arc<ClientConfig>>) -> Agent {
+    let proxy = if pinned_tls.is_none() && opts.reads_env_proxy() {
         env_proxy()
     } else {
         None
@@ -149,18 +237,27 @@ pub fn agent(opts: Opts) -> Agent {
     } else if opts.saved_host {
         saved_host_resolve
     } else if opts.loopback_self_signed {
-        config = config.https_only(true).tls_config(
-            ureq::tls::TlsConfig::builder()
-                .disable_verification(true)
-                .build(),
-        );
+        if pinned_tls.is_none() {
+            config = config.https_only(true).tls_config(
+                ureq::tls::TlsConfig::builder()
+                    .disable_verification(true)
+                    .build(),
+            );
+        }
         loopback_only_resolve
     } else {
         opts.resolve.unwrap_or(system_resolve)
     };
+    let connector = match pinned_tls {
+        Some(tls_config) => {
+            config = config.https_only(true);
+            ConnectorKind::PinnedTls(PinnedTlsConnector::new(tls_config))
+        }
+        None => ConnectorKind::Default(DefaultConnector::new()),
+    };
     let inner = ureq::Agent::with_parts(
         config.build(),
-        TagConnect(DefaultConnector::new()),
+        TagConnect(connector),
         FnResolver(resolve),
     );
     Agent {
@@ -356,11 +453,32 @@ impl Resolver for FnResolver {
     }
 }
 
-/// ureq 3's own connector chain (CONNECT proxy, TCP, rustls), with each
-/// failure to open the connection marked as one, as ureq 2 reported it. A
-/// timeout keeps its own reason.
+/// ureq 3's own connector chain (CONNECT proxy, TCP, rustls) or a pinned
+/// self-signed TLS connector, with each failure to open the connection marked
+/// as one, as ureq 2 reported it. A timeout keeps its own reason.
 #[derive(Debug)]
-struct TagConnect(DefaultConnector);
+struct TagConnect(ConnectorKind);
+
+#[derive(Debug)]
+enum ConnectorKind {
+    Default(DefaultConnector),
+    PinnedTls(PinnedTlsConnector),
+}
+
+impl Connector<()> for ConnectorKind {
+    type Out = Box<dyn Transport>;
+
+    fn connect(
+        &self,
+        details: &ConnectionDetails,
+        chained: Option<()>,
+    ) -> Result<Option<Self::Out>, ureq::Error> {
+        match self {
+            ConnectorKind::Default(c) => c.connect(details, chained),
+            ConnectorKind::PinnedTls(c) => c.connect(details, chained),
+        }
+    }
+}
 
 impl Connector<()> for TagConnect {
     type Out = Box<dyn Transport>;
@@ -377,6 +495,153 @@ impl Connector<()> for TagConnect {
             other => Fail::Connect(other).into_ureq(),
         })?;
         Ok(open.map(|inner| Box::new(StopAware::new(inner)) as Box<dyn Transport>))
+    }
+}
+
+#[derive(Debug)]
+struct PinnedTlsVerifier {
+    expected_fingerprint: Option<String>,
+    observed_fingerprint: Option<Arc<Mutex<Option<String>>>>,
+    supported: WebPkiSupportedAlgorithms,
+}
+
+impl ServerCertVerifier for PinnedTlsVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        let got = cert_sha256_fingerprint(end_entity.as_ref());
+        if let Some(expected) = &self.expected_fingerprint {
+            if !crate::pair::ct_eq(got.as_bytes(), expected.as_bytes()) {
+                return Err(rustls::Error::InvalidCertificate(
+                    rustls::CertificateError::ApplicationVerificationFailure,
+                ));
+            }
+        }
+        if let Some(slot) = &self.observed_fingerprint {
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(got);
+        }
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.supported)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.supported)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.supported.supported_schemes()
+    }
+}
+
+#[derive(Debug)]
+struct PinnedTlsConnector {
+    tcp: TcpConnector,
+    config: Arc<ClientConfig>,
+}
+
+impl PinnedTlsConnector {
+    fn new(config: Arc<ClientConfig>) -> Self {
+        Self {
+            tcp: TcpConnector::default(),
+            config,
+        }
+    }
+}
+
+impl Connector<()> for PinnedTlsConnector {
+    type Out = Box<dyn Transport>;
+
+    fn connect(
+        &self,
+        details: &ConnectionDetails,
+        chained: Option<()>,
+    ) -> Result<Option<Self::Out>, ureq::Error> {
+        if !details.needs_tls() {
+            return Err(ureq::Error::BadUri(
+                "Plaintext HTTP is not allowed for pinned TLS connections".into(),
+            ));
+        }
+        let Some(ureq::unversioned::transport::Either::B(tcp)) =
+            self.tcp.connect(details, chained)?
+        else {
+            return Err(ureq::Error::ConnectionFailed);
+        };
+        let Some(auth) = details.uri.authority() else {
+            return Err(ureq::Error::BadUri("Missing host for TLS".into()));
+        };
+        let raw_host = auth.host().trim_start_matches('[').trim_end_matches(']');
+        let name = ServerName::try_from(raw_host)
+            .map_err(|_| ureq::Error::BadUri("Invalid TLS server name".into()))?
+            .to_owned();
+        let mut conn = ClientConnection::new(Arc::clone(&self.config), name)?;
+        let boxed: Box<dyn Transport> = Box::new(tcp);
+        let mut sock = TransportAdapter::new(boxed, details.current_time.clone());
+        sock.set_timeout(details.timeout);
+        conn.complete_io(&mut sock)?;
+        let stream = StreamOwned { conn, sock };
+        let buffers = LazyBuffers::new(
+            details.config.input_buffer_size(),
+            details.config.output_buffer_size(),
+        );
+        Ok(Some(Box::new(PinnedTlsTransport { buffers, stream })))
+    }
+}
+
+struct PinnedTlsTransport {
+    buffers: LazyBuffers,
+    stream: StreamOwned<ClientConnection, TransportAdapter>,
+}
+
+impl fmt::Debug for PinnedTlsTransport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PinnedTlsTransport").finish()
+    }
+}
+
+impl Transport for PinnedTlsTransport {
+    fn buffers(&mut self) -> &mut dyn Buffers {
+        &mut self.buffers
+    }
+
+    fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), ureq::Error> {
+        self.stream.get_mut().set_timeout(timeout);
+        let output = &self.buffers.output()[..amount];
+        self.stream.write_all(output)?;
+        Ok(())
+    }
+
+    fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
+        self.stream.get_mut().set_timeout(timeout);
+        let input = self.buffers.input_append_buf();
+        let amount = self.stream.read(input)?;
+        self.buffers.input_appended(amount);
+        Ok(amount > 0)
+    }
+
+    fn is_open(&mut self) -> bool {
+        self.stream.get_mut().get_mut().is_open()
+    }
+
+    fn is_tls(&self) -> bool {
+        true
     }
 }
 

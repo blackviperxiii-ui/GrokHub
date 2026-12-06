@@ -36,6 +36,7 @@ use serde_json::{json, Value};
 pub const SEND_EVERY: Duration = Duration::from_secs(60);
 const FILE: &str = "hub-join.json";
 const KEYRING_ACCOUNT: &str = "hub-join-token";
+const KEYRING_CERT_ACCOUNT: &str = "hub-join-cert-fingerprint";
 
 /// The hub this computer joined, as the file keeps it. The token is in the
 /// keychain.
@@ -153,12 +154,13 @@ fn apply_cf_headers(
 }
 
 /// `host:port` for what the user typed: the address Start share shows
-/// (`http://192.168.1.20:18766`), with or without `http://` or the port.
+/// (`https://192.168.1.20:18766`), with or without `https://` or the port.
 pub fn lan_address(raw: &str) -> Result<String, String> {
-    let text = raw
-        .trim()
-        .trim_start_matches("http://")
-        .trim_end_matches('/');
+    let trimmed = raw.trim().trim_end_matches('/');
+    let text = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed);
     if text.is_empty() {
         return Err("Type the address the other computer shows under Sharing.".into());
     }
@@ -222,15 +224,40 @@ pub fn view(config_dir: &Path) -> JoinView {
     }
 }
 
-fn agent() -> http::Agent {
+fn join_opts() -> http::Opts {
     // No redirects: a redirect could carry the token off the LAN.
-    http::agent(http::Opts {
+    http::Opts {
         connect: Duration::from_secs(3),
         read: Some(Duration::from_secs(5)),
         overall: Some(Duration::from_secs(10)),
         redirects: 0,
         ..Default::default()
-    })
+    }
+}
+
+fn agent() -> http::Agent {
+    http::agent(join_opts())
+}
+
+fn require_tls_url(base_url: &str) -> Result<(), String> {
+    if !base_url.starts_with("https://") {
+        return Err("Plaintext HTTP is not allowed for paired fleet calls.".into());
+    }
+    Ok(())
+}
+
+fn paired_agent(
+    is_cloudflare: bool,
+    hub_id: &str,
+    hub_name: &str,
+) -> Result<http::Agent, String> {
+    if is_cloudflare {
+        return Ok(agent());
+    }
+    let fp = load_cert_fp_for(hub_id).ok_or_else(|| {
+        format!("Missing pinned TLS certificate for {hub_name}. Join again to pin it.")
+    })?;
+    http::agent_pinned_tls(join_opts(), &fp)
 }
 
 /// The hub's words for a refusal, or a plain line for its status code.
@@ -314,8 +341,15 @@ pub fn join_with_access(
     }
     let my_pk = load_local_public_key();
     let base_url = candidate_base_url(&address);
+    require_tls_url(&base_url)?;
+    let (pair_agent, observed_tls_fp) = if transport == TransportPath::Cloudflare {
+        (agent(), None)
+    } else {
+        let (ag, slot) = http::agent_capturing_tls(join_opts())?;
+        (ag, Some(slot))
+    };
     let req = apply_cf_headers(
-        agent().post(&format!("{base_url}/v1/pair")).any_status(),
+        pair_agent.post(&format!("{base_url}/v1/pair")).any_status(),
         transport == TransportPath::Cloudflare,
         cf_access,
     );
@@ -362,6 +396,34 @@ pub fn join_with_access(
         .map(str::to_string);
     let key_fp = hub_pk.as_deref().map(key_fingerprint);
 
+    let response_cert_fp = body
+        .get("certFingerprint")
+        .or_else(|| hub.get("certFingerprint"))
+        .and_then(Value::as_str)
+        .and_then(http::normalize_cert_fingerprint);
+    let pinned_cert_fp = if let Some(slot) = observed_tls_fp {
+        let obs = slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .and_then(|s| http::normalize_cert_fingerprint(&s));
+        match (obs, response_cert_fp) {
+            (Some(obs_fp), Some(resp_fp))
+                if nyx_core::pair::ct_eq(obs_fp.as_bytes(), resp_fp.as_bytes()) =>
+            {
+                Some(obs_fp)
+            }
+            _ => {
+                return Err(
+                    "The other computer's TLS certificate did not match its pairing response."
+                        .into(),
+                );
+            }
+        }
+    } else {
+        response_cert_fp
+    };
+
     let joined = Joined {
         address: address.clone(),
         hub_id: hub_id.clone(),
@@ -372,6 +434,13 @@ pub fn join_with_access(
     if let Err(why) = store_token_for(&hub_id, Some(token)) {
         let _ = std::fs::remove_file(path(config_dir));
         return Err(why);
+    }
+    if let Some(ref fp) = pinned_cert_fp {
+        if let Err(why) = store_cert_fp_for(&hub_id, Some(fp)) {
+            let _ = store_token_for(&hub_id, None);
+            let _ = std::fs::remove_file(path(config_dir));
+            return Err(why);
+        }
     }
     if transport == TransportPath::Cloudflare {
         let _ = store_cf_access_for(&hub_id, cf_access);
@@ -445,9 +514,11 @@ pub fn leave(config_dir: &Path) -> Result<JoinView, String> {
     *sends() = Sends::default();
     if let Some(joined) = prev {
         store_token_for(&joined.hub_id, None)?;
+        store_cert_fp_for(&joined.hub_id, None)?;
         let _ = store_cf_access_for(&joined.hub_id, None);
     } else {
         store_token(None)?;
+        store_cert_fp(None)?;
     }
     notify_wake();
     Ok(view(config_dir))
@@ -465,17 +536,20 @@ pub fn unpair_peer(config_dir: &Path, hub_id: &str) -> Result<Vec<FleetLinkView>
             let base = candidate_base_url(&rec.last_address);
             let is_cf = nyx_core::fleet_reconnect::classify_endpoint(&rec.last_address)
                 == Some(TransportPath::Cloudflare);
-            let cf = load_cf_access_for(&rec.hub_id);
-            let cf_ref = cf.as_ref().map(|(a, b)| (a.as_str(), b.as_str()));
-            let req = apply_cf_headers(
-                agent()
-                    .post(&format!("{base}/v1/fleet/unpair"))
-                    .header("Authorization", &format!("Bearer {token}"))
-                    .any_status(),
-                is_cf,
-                cf_ref,
-            );
-            let _ = req.send_json(json!({}));
+            if require_tls_url(&base).is_ok()
+                && let Ok(ag) = paired_agent(is_cf, &rec.hub_id, &rec.hub_name)
+            {
+                let cf = load_cf_access_for(&rec.hub_id);
+                let cf_ref = cf.as_ref().map(|(a, b)| (a.as_str(), b.as_str()));
+                let req = apply_cf_headers(
+                    ag.post(&format!("{base}/v1/fleet/unpair"))
+                        .header("Authorization", &format!("Bearer {token}"))
+                        .any_status(),
+                    is_cf,
+                    cf_ref,
+                );
+                let _ = req.send_json(json!({}));
+            }
         }
     }
     let _ = remove_peer(config_dir, hub_id);
@@ -483,6 +557,7 @@ pub fn unpair_peer(config_dir: &Path, hub_id: &str) -> Result<Vec<FleetLinkView>
         let _ = std::fs::remove_file(path(config_dir));
     }
     store_token_for(hub_id, None)?;
+    store_cert_fp_for(hub_id, None)?;
     let _ = store_cf_access_for(hub_id, None);
     {
         let mut s = sends();
@@ -560,15 +635,17 @@ pub fn send(config_dir: &Path, card: &MachineCard, now: u64) {
 
 fn send_to_url(
     base_url: &str,
+    hub_id: &str,
     hub_name: &str,
     token: &str,
     card: &MachineCard,
     is_cloudflare: bool,
     cf_access: Option<(&str, &str)>,
 ) -> Result<(), String> {
+    require_tls_url(base_url)?;
+    let ag = paired_agent(is_cloudflare, hub_id, hub_name)?;
     let req = apply_cf_headers(
-        agent()
-            .post(&format!("{base_url}/v1/fleet"))
+        ag.post(&format!("{base_url}/v1/fleet"))
             .header("Authorization", &format!("Bearer {token}"))
             .any_status(),
         is_cloudflare,
@@ -606,7 +683,7 @@ fn send_to(joined: &Joined, card: &MachineCard) -> Result<(), String> {
         == Some(TransportPath::Cloudflare);
     let cf = is_cf.then(|| load_cf_access_for(&joined.hub_id)).flatten();
     let cf_ref = cf.as_ref().map(|(a, b)| (a.as_str(), b.as_str()));
-    send_to_url(&base, &joined.hub_name, &token, card, is_cf, cf_ref)
+    send_to_url(&base, &joined.hub_id, &joined.hub_name, &token, card, is_cf, cf_ref)
 }
 
 fn heartbeat_endpoint(
@@ -616,9 +693,10 @@ fn heartbeat_endpoint(
     is_cloudflare: bool,
     cf_access: Option<(&str, &str)>,
 ) -> Result<(), String> {
+    require_tls_url(base_url)?;
+    let ag = paired_agent(is_cloudflare, &record.hub_id, &record.hub_name)?;
     let req = apply_cf_headers(
-        agent()
-            .post(&format!("{base_url}/v1/fleet/heartbeat"))
+        ag.post(&format!("{base_url}/v1/fleet/heartbeat"))
             .header("Authorization", &format!("Bearer {token}"))
             .any_status(),
         is_cloudflare,
@@ -644,8 +722,7 @@ fn heartbeat_endpoint(
     if status == 404 {
         // Older hub without /v1/fleet/heartbeat: fall back to /v1/status identity check.
         let status_req = apply_cf_headers(
-            agent()
-                .get(&format!("{base_url}/v1/status"))
+            ag.get(&format!("{base_url}/v1/status"))
                 .header("Authorization", &format!("Bearer {token}"))
                 .any_status(),
             is_cloudflare,
@@ -771,7 +848,15 @@ pub fn reconnect_pass_with(
             match heartbeat_endpoint(&base, &token, &rec, is_cf, cf_ref) {
                 Ok(()) => {
                     if need_card {
-                        let _ = send_to_url(&base, &rec.hub_name, &token, card, is_cf, cf_ref);
+                        let _ = send_to_url(
+                            &base,
+                            &rec.hub_id,
+                            &rec.hub_name,
+                            &token,
+                            card,
+                            is_cf,
+                            cf_ref,
+                        );
                     }
                     succeeded = Some((cand.address, cand.transport));
                     break;
@@ -922,7 +1007,7 @@ where
                     peer.host_name.clone()
                 };
                 if !found.iter().any(|s: &NearbyShare| s.address == addr) {
-                    found.push(nearby_remote(&name, &format!("http://{addr}"), "tailscale"));
+                    found.push(nearby_remote(&name, &format!("https://{addr}"), "tailscale"));
                 }
                 break;
             }
@@ -933,7 +1018,10 @@ where
 
 fn probe_health_is_nyx_hub(addr: &str) -> bool {
     let base = candidate_base_url(addr);
-    let Ok(resp) = agent().get(&format!("{base}/v1/health")).any_status().call() else {
+    let Ok((ag, _)) = http::agent_capturing_tls(join_opts()) else {
+        return false;
+    };
+    let Ok(resp) = ag.get(&format!("{base}/v1/health")).any_status().call() else {
         return false;
     };
     if resp.status() != 200 {
@@ -961,13 +1049,19 @@ pub fn discover_nearby_all(config_dir: &Path) -> Result<Vec<NearbyShare>, String
     Ok(list)
 }
 
-/// The token in tests, which never touch the real keychain.
+/// The token and pinned cert fingerprint in tests, which never touch the real keychain.
 static TEST_TOKEN: Mutex<Option<String>> = Mutex::new(None);
 static TEST_TOKENS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+static TEST_CERT_FP: Mutex<Option<String>> = Mutex::new(None);
+static TEST_CERT_FPS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
 static TEST_CF_ACCESS: OnceLock<Mutex<HashMap<String, (String, String)>>> = OnceLock::new();
 
 fn test_tokens() -> &'static Mutex<HashMap<String, String>> {
     TEST_TOKENS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn test_cert_fps() -> &'static Mutex<HashMap<String, String>> {
+    TEST_CERT_FPS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn test_cf_access() -> &'static Mutex<HashMap<String, (String, String)>> {
@@ -1098,6 +1192,80 @@ fn store_token(token: Option<&str>) -> Result<(), String> {
     }
 }
 
+fn load_cert_fp_for(hub_id: &str) -> Option<String> {
+    if cfg!(test) {
+        if let Some(fp) = test_cert_fps()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(hub_id)
+            .cloned()
+        {
+            return Some(fp);
+        }
+        return TEST_CERT_FP.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    }
+    let backend = nyx_agent::fleet_keys::os_backend();
+    if !hub_id.trim().is_empty() {
+        if let Ok(Some(fp)) = nyx_agent::fleet_keys::load_peer_cert_fingerprint(&backend, hub_id) {
+            return Some(fp);
+        }
+    }
+    match nyx_agent::keyring_blob::get(&backend, KEYRING_CERT_ACCOUNT) {
+        Ok(Some(fp)) => http::normalize_cert_fingerprint(&fp),
+        _ => None,
+    }
+}
+
+fn store_cert_fp_for(hub_id: &str, fp: Option<&str>) -> Result<(), String> {
+    if cfg!(test) {
+        let mut map = test_cert_fps().lock().unwrap_or_else(|e| e.into_inner());
+        match fp {
+            Some(raw) => {
+                let norm = http::normalize_cert_fingerprint(raw)
+                    .ok_or_else(|| "Pinned TLS certificate fingerprint is invalid.".to_string())?;
+                if !hub_id.trim().is_empty() {
+                    map.insert(hub_id.to_string(), norm.clone());
+                }
+                *TEST_CERT_FP.lock().unwrap_or_else(|e| e.into_inner()) = Some(norm);
+            }
+            None => {
+                if !hub_id.trim().is_empty() {
+                    map.remove(hub_id);
+                }
+                *TEST_CERT_FP.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
+        }
+        return Ok(());
+    }
+    let backend = nyx_agent::fleet_keys::os_backend();
+    if !hub_id.trim().is_empty() {
+        nyx_agent::fleet_keys::store_peer_cert_fingerprint(&backend, hub_id, fp)?;
+    } else {
+        store_cert_fp(fp)?;
+    }
+    Ok(())
+}
+
+fn store_cert_fp(fp: Option<&str>) -> Result<(), String> {
+    if cfg!(test) {
+        *TEST_CERT_FP.lock().unwrap_or_else(|e| e.into_inner()) =
+            fp.and_then(http::normalize_cert_fingerprint);
+        return Ok(());
+    }
+    match fp {
+        Some(raw) => {
+            let norm = http::normalize_cert_fingerprint(raw)
+                .ok_or_else(|| "Pinned TLS certificate fingerprint is invalid.".to_string())?;
+            nyx_agent::keyring_blob::set(&join_backend(), KEYRING_CERT_ACCOUNT, &norm).map_err(
+                |e| format!("Couldn't keep the certificate pin in the system keychain: {e}"),
+            )
+        }
+        None => nyx_agent::keyring_blob::delete(&join_backend(), KEYRING_CERT_ACCOUNT).map_err(
+            |e| format!("Couldn't remove the certificate pin from the system keychain: {e}"),
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1110,15 +1278,22 @@ mod tests {
         dir
     }
 
-    /// A sharing hub on loopback with a live code.
-    fn hub() -> (Arc<Mutex<HubState>>, String, String) {
+    /// A sharing hub on loopback with a live code and TLS cert.
+    fn hub_with_cert(cert: nyx_hub::Cert) -> (Arc<Mutex<HubState>>, String, String, String) {
         let mut st = HubState::empty();
         st.sharing = true;
         st.device_name = "Desk".into();
         let code = st.rotate_pair().code;
         let state = Arc::new(Mutex::new(st));
-        let port = nyx_hub::serve_background(state.clone(), 0).expect("bind");
-        (state, format!("http://127.0.0.1:{port}"), code)
+        let (port, fp) =
+            nyx_hub::serve_background_tls(state.clone(), 0, None, cert).expect("bind");
+        (state, format!("https://127.0.0.1:{port}"), code, fp)
+    }
+
+    /// A sharing hub on loopback with a live code.
+    fn hub() -> (Arc<Mutex<HubState>>, String, String) {
+        let (state, url, code, _) = hub_with_cert(nyx_hub::Cert::ephemeral().unwrap());
+        (state, url, code)
     }
 
     fn card() -> MachineCard {
@@ -1153,7 +1328,7 @@ mod tests {
         );
         assert_eq!(
             lan_address("https://192.168.1.20:18766"),
-            Err("Type the number address the other computer shows, like 192.168.1.20.".into())
+            Ok("192.168.1.20:18766".into())
         );
         assert_eq!(
             lan_address("192.168.1.20:port"),
@@ -1188,7 +1363,7 @@ mod tests {
         let held = joined.joined.clone().expect("joined");
         assert_eq!(
             (held.hub_name.as_str(), held.joined_at, held.address),
-            ("Desk", 5, address.trim_start_matches("http://").to_string())
+            ("Desk", 5, address.trim_start_matches("https://").to_string())
         );
         let file = std::fs::read_to_string(dir.join(FILE)).unwrap();
         let token = TEST_TOKEN.lock().unwrap().clone().expect("token kept");
@@ -1245,6 +1420,19 @@ mod tests {
         use std::io::{Read, Write};
         let dir = temp("in-flight");
         std::fs::create_dir_all(&dir).unwrap();
+        let cert = nyx_hub::Cert::ephemeral().unwrap();
+        let fp = cert.fingerprint().unwrap();
+        let (cert_der, key_der) = cert.der().unwrap();
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let tls_cfg = Arc::new(
+            rustls::ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert_der], key_der)
+                .unwrap(),
+        );
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         // The hub holds its answer until Leave has started, so the send is
@@ -1252,7 +1440,9 @@ mod tests {
         let (asked, got_ask) = std::sync::mpsc::channel();
         let (leaving, got_leave) = std::sync::mpsc::channel::<()>();
         let server = std::thread::spawn(move || {
-            let (mut conn, _) = listener.accept().unwrap();
+            let (sock, _) = listener.accept().unwrap();
+            let srv = rustls::ServerConnection::new(tls_cfg).unwrap();
+            let mut conn = rustls::StreamOwned::new(srv, sock);
             let mut buf = [0u8; 4096];
             let _ = conn.read(&mut buf);
             asked.send(()).unwrap();
@@ -1265,6 +1455,7 @@ mod tests {
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
                 body.len()
             );
+            let _ = conn.flush();
             answered
         });
         std::fs::write(
@@ -1275,6 +1466,7 @@ mod tests {
         )
         .unwrap();
         store_token(Some("t-slow")).unwrap();
+        store_cert_fp(Some(&fp)).unwrap();
         let sending = {
             let dir = dir.clone();
             std::thread::spawn(move || send(&dir, &card(), 50))
@@ -1292,6 +1484,7 @@ mod tests {
         );
         assert_eq!(view(&dir), JoinView::default());
         assert_eq!(*TEST_TOKEN.lock().unwrap(), None);
+        assert_eq!(*TEST_CERT_FP.lock().unwrap(), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1330,7 +1523,8 @@ mod tests {
     #[test]
     fn reconnecting_after_ip_change_re_finds_hub_by_identity_and_unpair_forgets() {
         let dir = temp("reconnect-identity");
-        let (state1, addr1, code1) = hub();
+        let cert = nyx_hub::Cert::ephemeral().unwrap();
+        let (state1, addr1, code1, cert_fp) = hub_with_cert(cert.clone());
         state1.lock().unwrap().identity_public_key = Some("pk-desk-1".into());
         let hub_id = state1.lock().unwrap().device_id.clone();
 
@@ -1338,8 +1532,12 @@ mod tests {
         let peers_raw = std::fs::read_to_string(dir.join(nyx_core::fleet_reconnect::PEERS_FILE)).unwrap();
         let token = test_tokens().lock().unwrap().get(&hub_id).cloned().unwrap();
         assert!(!peers_raw.contains(&token), "token must never hit fleet-peers.json");
+        assert_eq!(
+            test_cert_fps().lock().unwrap().get(&hub_id).cloned().as_deref(),
+            Some(cert_fp.as_str())
+        );
 
-        // Simulate hub restart on a new address/port with the SAME identity and paired peer.
+        // Simulate hub restart on a new address/port with the SAME identity, TLS cert, and paired peer.
         let mut st2 = HubState::empty();
         st2.device_id = hub_id.clone();
         st2.device_name = "Desk".into();
@@ -1352,7 +1550,7 @@ mod tests {
             10,
         ));
         let state2 = Arc::new(Mutex::new(st2));
-        let port2 = nyx_hub::serve_background(state2.clone(), 0).expect("bind2");
+        let (port2, _) = nyx_hub::serve_background_tls(state2.clone(), 0, None, cert).expect("bind2");
 
         // Make the old hub reject/stop sharing so the client must fail over via mDNS identity!
         state1.lock().unwrap().sharing = false;
@@ -1382,6 +1580,7 @@ mod tests {
         assert!(after.is_empty());
         assert!(load_peers(&dir).is_empty());
         assert!(test_tokens().lock().unwrap().get(&hub_id).is_none());
+        assert!(test_cert_fps().lock().unwrap().get(&hub_id).is_none());
         assert!(state2.lock().unwrap().peers.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1432,8 +1631,148 @@ mod tests {
         });
         assert_eq!(offered.len(), 1);
         assert_eq!(offered[0].name, "studio");
-        assert_eq!(offered[0].address, "http://studio.tailnet.ts.net:18766");
+        assert_eq!(offered[0].address, "https://studio.tailnet.ts.net:18766");
         assert_eq!(offered[0].transport.as_deref(), Some("tailscale"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cert_pinning_succeeds_on_matching_cert_and_fails_closed_on_mismatch_or_plaintext_http() {
+        let dir = temp("tls-pinning");
+        let cert1 = nyx_hub::Cert::ephemeral().unwrap();
+        let (state1, addr1, code1, fp1) = hub_with_cert(cert1);
+        let hub_id = state1.lock().unwrap().device_id.clone();
+
+        join(&dir, &addr1, &code1, ("d-laptop", "Laptop"), 10).unwrap();
+        let token = test_tokens().lock().unwrap().get(&hub_id).cloned().unwrap();
+        assert_eq!(
+            test_cert_fps().lock().unwrap().get(&hub_id).cloned().as_deref(),
+            Some(fp1.as_str()),
+            "POST /v1/pair must pin cert fingerprint alongside token"
+        );
+
+        // Plaintext HTTP is rejected before dialing once paired.
+        let plain_send = send_to_url(
+            "http://127.0.0.1:18766",
+            &hub_id,
+            "Desk",
+            &token,
+            &card(),
+            false,
+            None,
+        )
+        .unwrap_err();
+        assert!(plain_send.contains("Plaintext HTTP"), "{plain_send}");
+
+        let rec = load_peers(&dir).into_iter().next().unwrap();
+        let plain_hb = heartbeat_endpoint("http://127.0.0.1:18766", &token, &rec, false, None)
+            .unwrap_err();
+        assert!(plain_hb.contains("Plaintext HTTP"), "{plain_hb}");
+
+        // Impostor hub with same hub_id + token but DIFFERENT TLS certificate must fail closed.
+        let mut impostor_st = HubState::empty();
+        impostor_st.device_id = hub_id.clone();
+        impostor_st.device_name = "Desk".into();
+        impostor_st.sharing = true;
+        impostor_st.peers.push(nyx_core::state::Peer::new(
+            "d-laptop",
+            "Laptop",
+            &token,
+            10,
+        ));
+        let impostor_state = Arc::new(Mutex::new(impostor_st));
+        let cert2 = nyx_hub::Cert::ephemeral().unwrap();
+        let (impostor_port, fp2) =
+            nyx_hub::serve_background_tls(impostor_state.clone(), 0, None, cert2).unwrap();
+        assert_ne!(fp1, fp2);
+
+        assert!(send_to_url(
+            &format!("https://127.0.0.1:{impostor_port}"),
+            &hub_id,
+            "Desk",
+            &token,
+            &card(),
+            false,
+            None,
+        )
+        .is_err());
+        assert!(heartbeat_endpoint(
+            &format!("https://127.0.0.1:{impostor_port}"),
+            &token,
+            &rec,
+            false,
+            None,
+        )
+        .is_err());
+        assert!(
+            impostor_state.lock().unwrap().fleet.is_empty(),
+            "mismatched cert must fail closed before sending any fleet data"
+        );
+
+        let _ = leave(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pairing_fails_closed_when_tls_cert_does_not_match_pair_body_fingerprint() {
+        use std::io::{Read, Write};
+        let dir = temp("mitm-pair");
+        let cert = nyx_hub::Cert::ephemeral().unwrap();
+        let (cert_der, key_der) = cert.der().unwrap();
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let tls_cfg = Arc::new(
+            rustls::ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert_der], key_der)
+                .unwrap(),
+        );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (sock, _) = listener.accept().unwrap();
+            let srv = rustls::ServerConnection::new(tls_cfg).unwrap();
+            let mut conn = rustls::StreamOwned::new(srv, sock);
+            let mut req_buf = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while let Ok(n) = conn.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                req_buf.extend_from_slice(&chunk[..n]);
+                if req_buf.windows(4).any(|w| w == b"\r\n\r\n") && req_buf.ends_with(b"}") {
+                    break;
+                }
+            }
+            let fake_fp = "FF:".repeat(31) + "FF";
+            let body = format!(
+                r#"{{"ok":true,"token":"tok-mitm","deviceId":"d-laptop","certFingerprint":"{fake_fp}","hub":{{"id":"d-mitm","name":"Mitm","certFingerprint":"{fake_fp}"}}}}"#
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = conn.write_all(resp.as_bytes());
+            conn.conn.send_close_notify();
+            let _ = conn.flush();
+            while matches!(conn.read(&mut chunk), Ok(n) if n > 0) {}
+        });
+
+        let err = join(
+            &dir,
+            &format!("https://127.0.0.1:{port}"),
+            "K7M2QX",
+            ("d-laptop", "Laptop"),
+            1,
+        )
+        .unwrap_err();
+        server.join().unwrap();
+        assert!(err.contains("TLS certificate did not match"), "{err}");
+        assert!(!dir.join(FILE).exists());
+        assert!(test_tokens().lock().unwrap().get("d-mitm").is_none());
+        assert!(test_cert_fps().lock().unwrap().get("d-mitm").is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -189,11 +189,11 @@ fn base_url(req: &Request, port: u16, lan: fn() -> Option<IpAddr>) -> String {
         .find(|h| h.field.equiv("Host"))
         .map(|h| h.value.as_str().trim());
     match host.and_then(authority) {
-        Some((host, Some(_))) => format!("http://{host}"),
-        Some((host, None)) => format!("http://{host}:{port}"),
+        Some((host, Some(_))) => format!("https://{host}"),
+        Some((host, None)) => format!("https://{host}:{port}"),
         None => {
             let ip = lan().unwrap_or(IpAddr::from([127, 0, 0, 1]));
-            format!("http://{}", SocketAddr::new(ip, port))
+            format!("https://{}", SocketAddr::new(ip, port))
         }
     }
 }

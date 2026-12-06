@@ -359,10 +359,17 @@ pub fn validate_peer_endpoint(raw: &str) -> Result<(String, TransportPath), Stri
             return Err("Credentials in URL are not allowed.".into());
         }
         if let Ok(ip) = host.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>() {
-            if is_tailscale_ip(&ip) {
-                let port = parsed.port().unwrap_or(443);
+            if is_lan_or_loopback(&ip) {
+                let port = parsed.port().unwrap_or(DEFAULT_PORT);
                 return Ok((
-                    format!("https://{}:{port}", format_host_ip(ip)),
+                    format!("{}:{port}", format_host_ip(ip)),
+                    TransportPath::LanDirect,
+                ));
+            }
+            if is_tailscale_ip(&ip) {
+                let port = parsed.port().unwrap_or(DEFAULT_PORT);
+                return Ok((
+                    format!("{}:{port}", format_host_ip(ip)),
                     TransportPath::Tailscale,
                 ));
             }
@@ -436,19 +443,23 @@ fn classify_ip_socket(addr: SocketAddr) -> Result<(String, TransportPath), Strin
     Err("Only LAN, Tailscale, or HTTPS Cloudflare tunnel addresses are allowed.".into())
 }
 
-/// Convert a validated `ResolvedCandidate.address` into a request base URL.
+/// Convert a validated `ResolvedCandidate.address` into an HTTPS request base URL.
+/// Explicit `http://` strings are kept intact so paired callers reject plaintext HTTP.
 pub fn candidate_base_url(address: &str) -> String {
-    if address.starts_with("https://") || address.starts_with("http://") {
-        address.trim_end_matches('/').to_string()
+    let trimmed = address.trim_end_matches('/');
+    if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+        trimmed.to_string()
     } else {
-        format!("http://{}", address.trim_end_matches('/'))
+        format!("https://{trimmed}")
     }
 }
 
 fn strip_scheme(raw: &str) -> String {
-    raw.trim()
-        .trim_start_matches("http://")
-        .trim_end_matches('/')
+    let trimmed = raw.trim().trim_end_matches('/');
+    trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed)
         .to_string()
 }
 
@@ -838,6 +849,22 @@ mod tests {
         assert_eq!(
             validate_peer_endpoint("https://fleet.example.com/"),
             Ok(("https://fleet.example.com".into(), TransportPath::Cloudflare))
+        );
+        assert_eq!(
+            validate_peer_endpoint("https://192.168.1.20:18766"),
+            Ok(("192.168.1.20:18766".into(), TransportPath::LanDirect))
+        );
+        assert_eq!(
+            validate_peer_endpoint("https://100.100.10.2:18766"),
+            Ok(("100.100.10.2:18766".into(), TransportPath::Tailscale))
+        );
+        assert_eq!(
+            candidate_base_url("192.168.1.20:18766"),
+            "https://192.168.1.20:18766"
+        );
+        assert_eq!(
+            candidate_base_url("http://192.168.1.20:18766"),
+            "http://192.168.1.20:18766"
         );
         assert!(validate_peer_endpoint("http://8.8.8.8:18766").is_err());
         assert!(validate_peer_endpoint("http://desk.example.com:18766").is_err());

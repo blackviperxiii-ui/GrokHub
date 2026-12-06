@@ -152,7 +152,11 @@ export function JoinCard({ scanKey = 0 }: { scanKey?: number }) {
     }
   }
 
-  const isHttps = address.trim().toLowerCase().startsWith("https://");
+  const trimmedAddress = address.trim().toLowerCase();
+  const isCloudflareHttps =
+    trimmedAddress.startsWith("https://") &&
+    !/^https:\/\/(\[[^\]]+\]|\d{1,3}(?:\.\d{1,3}){3})(?::\d+)?(?:\/|$)/.test(trimmedAddress) &&
+    !/^https:\/\/[^/:]+\.ts\.net(?::\d+)?(?:\/|$)/.test(trimmedAddress);
 
   return (
     <div className="card device" aria-label="Join">
@@ -164,7 +168,7 @@ export function JoinCard({ scanKey = 0 }: { scanKey?: number }) {
             e.preventDefault();
             if (!busy && address.trim() && code.trim()) {
               const cf =
-                isHttps && cfAccessId.trim() && cfAccessSecret.trim()
+                isCloudflareHttps && cfAccessId.trim() && cfAccessSecret.trim()
                   ? { clientId: cfAccessId.trim(), clientSecret: cfAccessSecret.trim() }
                   : undefined;
               void step(() => (cf ? joinHub(address, code, cf) : joinHub(address, code)));
@@ -193,7 +197,7 @@ export function JoinCard({ scanKey = 0 }: { scanKey?: number }) {
           )}
           <input
             aria-label="Other computer's address"
-            placeholder="http://192.168.1.20:18766"
+            placeholder="https://192.168.1.20:18766"
             value={address}
             onChange={(e) => setAddress(e.target.value)}
           />
@@ -204,7 +208,7 @@ export function JoinCard({ scanKey = 0 }: { scanKey?: number }) {
             value={code}
             onChange={(e) => setCode(e.target.value)}
           />
-          {isHttps && (
+          {isCloudflareHttps && (
             <>
               <input
                 aria-label="Cloudflare Access Client ID"

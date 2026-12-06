@@ -1,9 +1,12 @@
 use crate::a2a_route::{self, A2aDoor};
+use crate::tls::{self, Cert, Front};
 use nyx_core::inhabit::InhabitBundle;
 use nyx_core::{HubState, HUB_KIND};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::io::Read;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
@@ -43,14 +46,38 @@ pub fn serve(
     state: Arc<Mutex<HubState>>,
     port: u16,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let server = Server::http(("0.0.0.0", port))?;
-    accept_loop(state, &server, None);
+    let dir = nyx_core::paths::config_dir();
+    serve_with_dir(state, port, &dir)
+}
+
+/// Like [`serve`], loading/persisting the hub TLS certificate under `config_dir/hub-tls/`.
+pub fn serve_with_dir(
+    state: Arc<Mutex<HubState>>,
+    port: u16,
+    config_dir: &Path,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let cert = Cert::load_or_make(config_dir, &tls::default_hosts())
+        .map_err(std::io::Error::other)?;
+    let server = Server::http(("127.0.0.1", 0))?;
+    let inner = server
+        .server_addr()
+        .to_ip()
+        .ok_or_else(|| std::io::Error::other("missing loopback hub address"))?;
+    let front = tls::serve(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port),
+        inner,
+        &cert,
+    )
+    .map_err(std::io::Error::other)?;
+    let fp = front.fingerprint.clone();
+    accept_loop(state, &server, None, Some(&fp));
+    drop(front);
     Ok(())
 }
 
-/// Loopback bind for tests. Returns the bound port.
+/// Loopback TLS bind for tests. Returns the bound port.
 pub fn serve_background(state: Arc<Mutex<HubState>>, port: u16) -> Result<u16, String> {
-    serve_bind(state, "127.0.0.1", port, None)
+    serve_background_with(state, port, None)
 }
 
 /// [`serve_background`] with the agent door at `/a2a/v1`.
@@ -59,12 +86,23 @@ pub fn serve_background_with(
     port: u16,
     door: Option<Arc<A2aDoor>>,
 ) -> Result<u16, String> {
-    serve_bind(state, "127.0.0.1", port, door)
+    let cert = Cert::ephemeral()?;
+    Ok(serve_background_tls(state, port, door, cert)?.0)
 }
 
-/// LAN bind for the native cabin. Other computers pair against this.
+/// Loopback TLS bind for tests with an explicit certificate. Returns `(port, cert_fingerprint)`.
+pub fn serve_background_tls(
+    state: Arc<Mutex<HubState>>,
+    port: u16,
+    door: Option<Arc<A2aDoor>>,
+    cert: Cert,
+) -> Result<(u16, String), String> {
+    serve_bind(state, IpAddr::V4(Ipv4Addr::LOCALHOST), port, door, &cert)
+}
+
+/// LAN TLS bind for the native cabin. Other computers pair against this.
 pub fn serve_lan(state: Arc<Mutex<HubState>>, port: u16) -> Result<u16, String> {
-    serve_bind(state, "0.0.0.0", port, None)
+    serve_lan_with(state, port, None)
 }
 
 /// [`serve_lan`] with the agent door at `/a2a/v1`, for the app that answers
@@ -74,14 +112,27 @@ pub fn serve_lan_with(
     port: u16,
     door: Option<Arc<A2aDoor>>,
 ) -> Result<u16, String> {
-    serve_bind(state, "0.0.0.0", port, door)
+    serve_lan_with_dir(state, port, door, &nyx_core::paths::config_dir())
+}
+
+/// [`serve_lan_with`] loading/persisting the hub TLS certificate under `config_dir/hub-tls/`.
+pub fn serve_lan_with_dir(
+    state: Arc<Mutex<HubState>>,
+    port: u16,
+    door: Option<Arc<A2aDoor>>,
+    config_dir: &Path,
+) -> Result<u16, String> {
+    let cert = Cert::load_or_make(config_dir, &tls::default_hosts())?;
+    Ok(serve_bind(state, IpAddr::V4(Ipv4Addr::UNSPECIFIED), port, door, &cert)?.0)
 }
 
 /// Handle to a running LAN hub server so callers (such as `--fleet-service`)
 /// can cleanly unblock and release the port when handing off to the GUI shell.
 pub struct ServerHandle {
     server: Arc<Server>,
+    front: Mutex<Option<Front>>,
     port: u16,
+    cert_fingerprint: String,
 }
 
 impl ServerHandle {
@@ -89,7 +140,14 @@ impl ServerHandle {
         self.port
     }
 
+    pub fn cert_fingerprint(&self) -> &str {
+        &self.cert_fingerprint
+    }
+
     pub fn stop(&self) {
+        if let Some(mut front) = self.front.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            front.stop();
+        }
         self.server.unblock();
     }
 }
@@ -100,42 +158,73 @@ pub fn serve_lan_stoppable(
     port: u16,
     door: Option<Arc<A2aDoor>>,
 ) -> Result<ServerHandle, String> {
-    let server = Arc::new(Server::http(("0.0.0.0", port)).map_err(|e| e.to_string())?);
-    let bound = server
+    serve_lan_stoppable_with_dir(state, port, door, &nyx_core::paths::config_dir())
+}
+
+/// [`serve_lan_stoppable`] loading/persisting the hub TLS certificate under `config_dir/hub-tls/`.
+pub fn serve_lan_stoppable_with_dir(
+    state: Arc<Mutex<HubState>>,
+    port: u16,
+    door: Option<Arc<A2aDoor>>,
+    config_dir: &Path,
+) -> Result<ServerHandle, String> {
+    let cert = Cert::load_or_make(config_dir, &tls::default_hosts())?;
+    let server = Arc::new(Server::http(("127.0.0.1", 0)).map_err(|e| e.to_string())?);
+    let inner = server
         .server_addr()
         .to_ip()
-        .map(|a| a.port())
-        .unwrap_or(port);
+        .ok_or_else(|| "missing loopback hub address".to_string())?;
+    let front = tls::serve(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port),
+        inner,
+        &cert,
+    )?;
+    let bound = front.port;
+    let fp = front.fingerprint.clone();
     let srv = Arc::clone(&server);
+    let fp_for_loop = fp.clone();
     std::thread::spawn(move || {
-        accept_loop(state, &srv, door);
+        accept_loop(state, &srv, door, Some(&fp_for_loop));
     });
     Ok(ServerHandle {
         server,
+        front: Mutex::new(Some(front)),
         port: bound,
+        cert_fingerprint: fp,
     })
 }
 
 fn serve_bind(
     state: Arc<Mutex<HubState>>,
-    host: &str,
+    host: IpAddr,
     port: u16,
     door: Option<Arc<A2aDoor>>,
-) -> Result<u16, String> {
-    let server = Server::http((host, port)).map_err(|e| e.to_string())?;
-    let bound = server
+    cert: &Cert,
+) -> Result<(u16, String), String> {
+    let server = Server::http(("127.0.0.1", 0)).map_err(|e| e.to_string())?;
+    let inner = server
         .server_addr()
         .to_ip()
-        .map(|a| a.port())
-        .unwrap_or(port);
+        .ok_or_else(|| "missing loopback hub address".to_string())?;
+    let front = tls::serve(SocketAddr::new(host, port), inner, cert)?;
+    let bound = front.port;
+    let fp = front.fingerprint.clone();
+    let fp_for_loop = fp.clone();
     std::thread::spawn(move || {
-        accept_loop(state, &server, door);
+        let _front = front;
+        accept_loop(state, &server, door, Some(&fp_for_loop));
     });
-    Ok(bound)
+    Ok((bound, fp))
 }
 
-fn accept_loop(state: Arc<Mutex<HubState>>, server: &Server, door: Option<Arc<A2aDoor>>) {
+fn accept_loop(
+    state: Arc<Mutex<HubState>>,
+    server: &Server,
+    door: Option<Arc<A2aDoor>>,
+    cert_fingerprint: Option<&str>,
+) {
     let in_flight = Arc::new(AtomicUsize::new(0));
+    let cert_fingerprint = cert_fingerprint.map(Arc::<str>::from);
     for req in server.incoming_requests() {
         let Some(slot) = InFlight::enter(&in_flight, MAX_IN_FLIGHT) else {
             let _ = send_json(
@@ -147,9 +236,10 @@ fn accept_loop(state: Arc<Mutex<HubState>>, server: &Server, door: Option<Arc<A2
         };
         let state = state.clone();
         let door = door.clone();
+        let cert_fp = cert_fingerprint.clone();
         std::thread::spawn(move || {
             let _slot = slot;
-            let _ = handle(&state, door.as_ref(), req);
+            let _ = handle(&state, door.as_ref(), cert_fp.as_deref(), req);
         });
     }
 }
@@ -184,6 +274,7 @@ const SHARING_OFF: &str = "Sharing is off on this computer.";
 fn handle(
     state: &Arc<Mutex<HubState>>,
     door: Option<&Arc<A2aDoor>>,
+    cert_fingerprint: Option<&str>,
     mut req: Request,
 ) -> Result<(), ()> {
     let method = req.method().clone();
@@ -222,16 +313,26 @@ fn handle(
             door.recheck(state);
         }
         return match result {
-            Ok(peer) => send_json(
-                req,
-                200,
-                json!({
+            Ok(peer) => {
+                let mut hub_obj = json!({
+                    "id": hub_id,
+                    "name": hub_name,
+                    "publicKey": hub_pk,
+                });
+                if let Some(fp) = cert_fingerprint {
+                    hub_obj["certFingerprint"] = json!(fp);
+                }
+                let mut body = json!({
                     "ok": true,
                     "token": peer.token,
                     "deviceId": peer.id,
-                    "hub": { "id": hub_id, "name": hub_name, "publicKey": hub_pk }
-                }),
-            ),
+                    "hub": hub_obj,
+                });
+                if let Some(fp) = cert_fingerprint {
+                    body["certFingerprint"] = json!(fp);
+                }
+                send_json(req, 200, body)
+            }
             Err(nyx_core::state::PairError::NoCode) => send_json(
                 req,
                 400,
@@ -640,11 +741,83 @@ mod tests {
     use std::net::TcpStream;
     use std::sync::{Arc, Mutex};
 
-    fn http(port: u16, req: &str) -> (u16, String, Vec<u8>) {
-        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        s.write_all(req.as_bytes()).unwrap();
+    #[derive(Debug)]
+    struct TestAcceptAnyCert;
+
+    impl rustls::client::danger::ServerCertVerifier for TestAcceptAnyCert {
+        fn verify_server_cert(
+            &self,
+            _: &rustls::pki_types::CertificateDer<'_>,
+            _: &[rustls::pki_types::CertificateDer<'_>],
+            _: &rustls::pki_types::ServerName<'_>,
+            _: &[u8],
+            _: rustls::pki_types::UnixTime,
+        ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        }
+        fn verify_tls12_signature(
+            &self,
+            _: &[u8],
+            _: &rustls::pki_types::CertificateDer<'_>,
+            _: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+        fn verify_tls13_signature(
+            &self,
+            _: &[u8],
+            _: &rustls::pki_types::CertificateDer<'_>,
+            _: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+            #[allow(deprecated)]
+            rustls::crypto::ring::default_provider()
+                .signature_verification_algorithms
+                .supported_schemes()
+        }
+    }
+
+    fn tls_stream(port: u16) -> rustls::StreamOwned<rustls::ClientConnection, TcpStream> {
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let cfg = Arc::new(
+            rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(TestAcceptAnyCert))
+                .with_no_client_auth(),
+        );
+        let name = rustls::pki_types::ServerName::try_from("127.0.0.1").unwrap();
+        let conn = rustls::ClientConnection::new(cfg, name).unwrap();
+        let sock = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        sock.set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .unwrap();
+        rustls::StreamOwned::new(conn, sock)
+    }
+
+    fn read_tls_all(s: &mut impl Read, limit: usize) -> Vec<u8> {
         let mut buf = Vec::new();
-        s.take(MAX_BODY as u64 + 1).read_to_end(&mut buf).unwrap();
+        let mut chunk = [0u8; 4096];
+        while buf.len() < limit {
+            match s.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                Err(e) => panic!("tls read failed: {e}"),
+            }
+        }
+        buf.truncate(limit);
+        buf
+    }
+
+    fn http(port: u16, req: &str) -> (u16, String, Vec<u8>) {
+        let mut s = tls_stream(port);
+        s.write_all(req.as_bytes()).unwrap();
+        s.flush().unwrap();
+        let buf = read_tls_all(&mut s, MAX_BODY + 1);
         let text = String::from_utf8_lossy(&buf).into_owned();
         let status = text
             .split_whitespace()
@@ -666,8 +839,9 @@ mod tests {
         token: Option<&str>,
         body: Option<&str>,
     ) -> (u16, Value) {
-        let agent = nyx_core::http::agent(nyx_core::http::Opts::default());
-        let url = format!("http://127.0.0.1:{port}{path}");
+        let (agent, _) = nyx_core::http::agent_capturing_tls(nyx_core::http::Opts::default())
+            .expect("tls agent");
+        let url = format!("https://127.0.0.1:{port}{path}");
         let mut req = match method {
             "GET" => agent.get(&url),
             "POST" => agent.post(&url),
@@ -1399,10 +1573,10 @@ mod tests {
                 )
                 .into_bytes();
                 req.extend_from_slice(body);
-                let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+                let mut s = tls_stream(port);
                 s.write_all(&req).unwrap();
-                let mut out = Vec::new();
-                s.read_to_end(&mut out).unwrap();
+                s.flush().unwrap();
+                let out = read_tls_all(&mut s, MAX_BODY + 1);
                 let text = String::from_utf8_lossy(&out);
                 assert!(
                     text.starts_with("HTTP/1.0 400") || text.starts_with("HTTP/1.1 400"),
@@ -1636,5 +1810,63 @@ mod tests {
             Some("{}"),
         );
         assert_eq!(after_status, 401);
+    }
+
+    #[test]
+    fn tls_pair_returns_cert_fingerprint_and_rejects_plaintext_http() {
+        let mut st = sharing();
+        let code = st.rotate_pair().code;
+        let state = Arc::new(Mutex::new(st));
+        let cert = Cert::ephemeral().unwrap();
+        let expected_fp = cert.fingerprint().unwrap();
+        let (port, bound_fp) = serve_background_tls(state, 0, None, cert).expect("bind tls");
+        assert_eq!(bound_fp, expected_fp);
+
+        // Plaintext HTTP on the hub TLS port must fail closed.
+        let mut plain = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        plain
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let _ = write!(plain, "GET /v1/health HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n");
+        let mut got = Vec::new();
+        let _ = plain.read_to_end(&mut got);
+        assert!(!String::from_utf8_lossy(&got).contains("200 OK"));
+
+        // Pairing over TLS returns the cert fingerprint and pinned TLS round-trip works.
+        let (pair_agent, observed) =
+            nyx_core::http::agent_capturing_tls(nyx_core::http::Opts::default()).unwrap();
+        let pair_resp = pair_agent
+            .post(&format!("https://127.0.0.1:{port}/v1/pair"))
+            .send_json(json!({ "code": code, "deviceId": "d-pin", "deviceName": "PinLaptop" }))
+            .unwrap();
+        assert_eq!(pair_resp.status(), 200);
+        let pair_json: Value = pair_resp.into_json().unwrap();
+        assert_eq!(pair_json["certFingerprint"], expected_fp);
+        assert_eq!(pair_json["hub"]["certFingerprint"], expected_fp);
+        assert_eq!(
+            observed.lock().unwrap().as_deref(),
+            Some(expected_fp.as_str())
+        );
+
+        let token = pair_json["token"].as_str().unwrap();
+        let pinned =
+            nyx_core::http::agent_pinned_tls(nyx_core::http::Opts::default(), &expected_fp)
+                .unwrap();
+        let status_resp = pinned
+            .get(&format!("https://127.0.0.1:{port}/v1/status"))
+            .header("Authorization", &format!("Bearer {token}"))
+            .call()
+            .unwrap();
+        assert_eq!(status_resp.status(), 200);
+
+        // Mismatched pinned cert fingerprint fails closed.
+        let wrong_fp = "00:".repeat(31) + "00";
+        let wrong =
+            nyx_core::http::agent_pinned_tls(nyx_core::http::Opts::default(), &wrong_fp).unwrap();
+        assert!(wrong
+            .get(&format!("https://127.0.0.1:{port}/v1/status"))
+            .header("Authorization", &format!("Bearer {token}"))
+            .call()
+            .is_err());
     }
 }
