@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use nyx_core::fleet_lan::live_ifaces;
+use nyx_core::fleet_lan::live_ifaces_passive;
 use nyx_core::fleet_remote::{
     build_remote_fleet_view, load_remote_settings, normalize_tunnel_hostname,
     parse_cloudflared_version, parse_tailscale_status, parse_warp_status, save_remote_settings,
@@ -36,7 +36,7 @@ pub fn detect_tailscale() -> TailscaleClientStatus {
 
 pub fn detect_warp() -> WarpClientStatus {
     let raw = run_probe("warp-cli", &["status"]);
-    parse_warp_status(raw.as_deref(), &live_ifaces())
+    parse_warp_status(raw.as_deref(), &live_ifaces_passive())
 }
 
 pub fn detect_cloudflared() -> CloudflaredStatus {

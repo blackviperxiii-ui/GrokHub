@@ -6,6 +6,7 @@ import type { WebAccess as Shape } from "./api";
 const api = vi.hoisted(() => ({
   getWebAccess: vi.fn<() => Promise<Shape>>(),
   setWebAccess: vi.fn<(on: boolean) => Promise<Shape>>(),
+  setLanListeners: vi.fn<(allow: boolean) => Promise<boolean>>(),
 }));
 
 vi.mock("./api", () => api);
@@ -29,6 +30,7 @@ describe("WebAccess", () => {
   beforeEach(() => {
     api.getWebAccess.mockReset();
     api.setWebAccess.mockReset();
+    api.setLanListeners.mockReset();
   });
 
   it("turns web access on, shows the pairing links and code, and turns it off", async () => {
@@ -152,5 +154,21 @@ describe("WebAccess", () => {
     const tsImg = await screen.findByRole("img", { name: /QR code to open .* over Tailscale/i });
     expect(tsImg.getAttribute("src")).toContain(encodeURIComponent(tsSvg));
     expect(screen.getByText(/Scan with your phone's camera to open and pair over Tailscale\./)).toBeInTheDocument();
+  });
+
+  it("keeps LAN connections off by default and toggles them cleanly", async () => {
+    api.getWebAccess.mockResolvedValue({ ...OFF, lanAllowed: false });
+    api.setLanListeners.mockResolvedValue(true);
+    render(<WebAccess />);
+
+    const lanCheckbox = await screen.findByRole("checkbox", { name: /Allow LAN connections/i });
+    expect(lanCheckbox).not.toBeChecked();
+
+    await userEvent.click(lanCheckbox);
+    expect(api.setLanListeners).toHaveBeenLastCalledWith(true);
+
+    api.setLanListeners.mockResolvedValue(false);
+    await userEvent.click(lanCheckbox);
+    expect(api.setLanListeners).toHaveBeenLastCalledWith(false);
   });
 });

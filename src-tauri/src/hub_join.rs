@@ -17,7 +17,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 use nyx_core::fleet::MachineCard;
-use nyx_core::fleet_lan::{live_ifaces, nearby_remote, network_fingerprint, NearbyShare};
+use nyx_core::fleet_lan::{live_ifaces_passive, nearby_remote, network_fingerprint, NearbyShare};
 use nyx_core::fleet_reconnect::{
     candidate_base_url, detect_wake, key_fingerprint, load_peers, next_wait_ms,
     parse_tailscale_status_json, remove_peer, resolve_candidates, upsert_peer,
@@ -1517,12 +1517,12 @@ pub fn start_with_stop(
     stop: Arc<AtomicBool>,
 ) {
     std::thread::spawn(move || {
-        let mut last_net = network_fingerprint(&live_ifaces());
+        let mut last_net = network_fingerprint(&live_ifaces_passive());
         let mut last_wall_ms = nyx_core::now_ms();
         let mut planned_sleep_ms = 0u64;
         while !stop.load(Ordering::Relaxed) {
             let now = nyx_core::now_ms();
-            let cur_net = network_fingerprint(&live_ifaces());
+            let cur_net = network_fingerprint(&live_ifaces_passive());
             let net_changed = cur_net != last_net;
             let woke = detect_wake(last_wall_ms, now, planned_sleep_ms);
             if net_changed || woke {

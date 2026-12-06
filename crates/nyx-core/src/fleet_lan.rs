@@ -174,6 +174,16 @@ pub fn pick_share_addresses(ifaces: &[NetIface]) -> LanPick {
 /// Live adapters with the default-route IP marked `has_gateway`.
 pub fn live_ifaces() -> Vec<NetIface> {
     let gateway_ip = default_route_ip().map(|ip| ip.to_string());
+    read_ifaces(gateway_ip)
+}
+
+/// Live adapters inspected passively via OS interface enumeration, with zero
+/// UDP socket probes (`default_route_ip` is not called).
+pub fn live_ifaces_passive() -> Vec<NetIface> {
+    read_ifaces(None)
+}
+
+fn read_ifaces(gateway_ip: Option<String>) -> Vec<NetIface> {
     let Ok(list) = if_addrs::get_if_addrs() else {
         return Vec::new();
     };
@@ -217,6 +227,33 @@ fn default_route_ip() -> Option<IpAddr> {
     socket.connect((Ipv4Addr::new(192, 0, 2, 1), 9)).ok()?;
     let ip = socket.local_addr().ok()?.ip();
     (!ip.is_unspecified() && !ip.is_loopback()).then_some(ip)
+}
+
+/// `app.json` opt-in key controlling whether LAN-facing servers bind non-loopback (`0.0.0.0`).
+/// Defaults to `false` so a fresh install only binds `127.0.0.1` and never triggers OS firewall prompts.
+pub const LAN_ALLOW_KEY: &str = "allowLanListeners";
+
+/// Returns whether non-loopback LAN listener binds are explicitly enabled in `app.json`.
+pub fn lan_bind_allowed(config_dir: &std::path::Path) -> bool {
+    crate::app_json::bool_or(config_dir, LAN_ALLOW_KEY, false)
+}
+
+/// Persists the explicit Settings opt-in for non-loopback LAN listener binds in `app.json`.
+pub fn set_lan_bind_allowed(config_dir: &std::path::Path, allow: bool) -> Result<(), String> {
+    crate::app_json::patch(
+        config_dir,
+        &[(LAN_ALLOW_KEY, serde_json::Value::Bool(allow))],
+    )
+}
+
+/// Returns `Ipv4Addr::LOCALHOST` (`127.0.0.1`) by default, or `Ipv4Addr::UNSPECIFIED` (`0.0.0.0`)
+/// only when [`lan_bind_allowed`] is enabled in `config_dir`.
+pub fn bind_ip_for(config_dir: &std::path::Path) -> IpAddr {
+    if lan_bind_allowed(config_dir) {
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+    } else {
+        IpAddr::V4(Ipv4Addr::LOCALHOST)
+    }
 }
 
 /// Host network privacy for join errors. Windows reads NLM; others are Unknown.
@@ -590,5 +627,28 @@ mod tests {
             "Tailscale=100.104.28.72:0|Wi-Fi=10.0.0.42:1"
         );
         assert_ne!(network_fingerprint(&base), network_fingerprint(&moved));
+    }
+
+    #[test]
+    fn lan_listeners_default_to_loopback_and_toggle_cleanly() {
+        let dir = std::env::temp_dir().join(format!("nyx-lan-optin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        assert!(!lan_bind_allowed(&dir));
+        assert_eq!(bind_ip_for(&dir), IpAddr::V4(Ipv4Addr::LOCALHOST));
+
+        set_lan_bind_allowed(&dir, true).unwrap();
+        assert!(lan_bind_allowed(&dir));
+        assert_eq!(bind_ip_for(&dir), IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+
+        set_lan_bind_allowed(&dir, false).unwrap();
+        assert!(!lan_bind_allowed(&dir));
+        assert_eq!(bind_ip_for(&dir), IpAddr::V4(Ipv4Addr::LOCALHOST));
+
+        for iface in live_ifaces_passive() {
+            assert!(!iface.has_gateway);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -5128,12 +5128,72 @@ async fn home_pc_details() -> Result<Option<Vec<nyx_core::home::TileRow>>, Strin
 }
 
 #[tauri::command]
-fn get_web_access(web: State<'_, Arc<remote::WebAccess>>) -> remote::WebAccessView {
-    web.view()
+fn get_web_access(
+    app: AppHandle,
+    web: State<'_, Arc<remote::WebAccess>>,
+) -> remote::WebAccessView {
+    let mut view = web.view();
+    let config_dir = app.state::<ShellState>().config_dir.clone();
+    view.lan_allowed = nyx_core::fleet_lan::lan_bind_allowed(&config_dir);
+    view
 }
 
-/// Settings → Web access. On: serve the web app on the LAN with a new
-/// pairing code. Off: every paired browser is dropped.
+pub(crate) fn set_lan_listeners_in(
+    config_dir: &Path,
+    allow: bool,
+    web: Option<&remote::WebAccess>,
+    #[cfg(desktop)] share: Option<&hub_share::HubShare>,
+    #[cfg(desktop)] companions: Option<&companions::Companions>,
+) -> Result<bool, String> {
+    nyx_core::fleet_lan::set_lan_bind_allowed(config_dir, allow)?;
+    if !allow {
+        if let Some(web) = web {
+            web.stop();
+        }
+        #[cfg(desktop)]
+        if let Some(companions) = companions {
+            companions.set_web_origin(None);
+            let _ = companions.stop();
+        }
+        #[cfg(desktop)]
+        if let Some(share) = share {
+            let _ = share.stop_listener();
+        }
+    }
+    Ok(allow)
+}
+
+#[tauri::command]
+fn get_lan_listeners(app: AppHandle) -> bool {
+    let config_dir = &app.state::<ShellState>().config_dir;
+    nyx_core::fleet_lan::lan_bind_allowed(config_dir)
+}
+
+#[tauri::command]
+async fn set_lan_listeners(app: AppHandle, allow: bool) -> Result<bool, String> {
+    let config_dir = app.state::<ShellState>().config_dir.clone();
+    off_main(move || {
+        let web = app.try_state::<Arc<remote::WebAccess>>();
+        #[cfg(desktop)]
+        let share = app.try_state::<Arc<hub_share::HubShare>>();
+        #[cfg(desktop)]
+        let companions = app.try_state::<Arc<companions::Companions>>();
+        set_lan_listeners_in(
+            &config_dir,
+            allow,
+            web.as_deref().map(Arc::as_ref),
+            #[cfg(desktop)]
+            share.as_deref().map(Arc::as_ref),
+            #[cfg(desktop)]
+            companions.as_deref().map(Arc::as_ref),
+        )
+    })
+    .await?
+}
+
+/// Settings → Web access. On: serve the web app with a new pairing code
+/// (loopback `127.0.0.1` by default, or `0.0.0.0` when `allowLanListeners` is on).
+/// Off: every paired browser is dropped.
 #[tauri::command]
 fn set_web_access(
     app: AppHandle,
@@ -5141,15 +5201,17 @@ fn set_web_access(
     on: bool,
 ) -> Result<remote::WebAccessView, String> {
     capabilities::needs(capabilities::current().web_access, "Web access")?;
+    let config_dir = app.state::<ShellState>().config_dir.clone();
     if !on {
         web.stop();
         #[cfg(desktop)]
         if let Some(companions) = app.try_state::<Arc<companions::Companions>>() {
             companions.set_web_origin(None);
         }
-        return Ok(web.view());
+        let mut view = web.view();
+        view.lan_allowed = nyx_core::fleet_lan::lan_bind_allowed(&config_dir);
+        return Ok(view);
     }
-    let config_dir = app.state::<ShellState>().config_dir.clone();
     let dispatch_app = app.clone();
     let dispatch: remote::Dispatch =
         Arc::new(move |command, args| remote_call(&dispatch_app, command, &args));
@@ -5160,13 +5222,9 @@ fn set_web_access(
             .get(path.to_string())
             .map(|asset| (asset.bytes, asset.mime_type))
     });
-    let view = web.start(
-        std::net::Ipv4Addr::UNSPECIFIED.into(),
-        remote::PORT,
-        Some(&config_dir),
-        dispatch,
-        assets,
-    )?;
+    let bind = nyx_core::fleet_lan::bind_ip_for(&config_dir);
+    let mut view = web.start(bind, remote::PORT, Some(&config_dir), dispatch, assets)?;
+    view.lan_allowed = nyx_core::fleet_lan::lan_bind_allowed(&config_dir);
     #[cfg(desktop)]
     if let Some(companions) = app.try_state::<Arc<companions::Companions>>() {
         companions.set_web_origin(web.primary_origin());
@@ -7630,6 +7688,8 @@ pub fn run() {
             commands::models::download_hf_gguf,
             get_web_access,
             set_web_access,
+            get_lan_listeners,
+            set_lan_listeners,
             get_devices,
             forget_device,
             forget_all_devices,
@@ -9979,5 +10039,58 @@ mod halt_key_tests {
             parsed,
             Shortcut::new(Some(Modifiers::SUPER | Modifiers::SHIFT), Code::Escape)
         );
+    }
+}
+
+#[cfg(all(test, desktop))]
+mod lan_listeners_tests {
+    use super::set_lan_listeners_in;
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::sync::Arc;
+
+    #[test]
+    fn toggling_lan_listeners_off_stops_active_web_share_and_companions() {
+        let dir = std::env::temp_dir().join(format!("nyx-lib-lan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let web = super::remote::WebAccess::default();
+        let dispatch: super::remote::Dispatch = Arc::new(|_, _| Ok(serde_json::json!({})));
+        let assets: super::remote::Assets = Arc::new(|_| None);
+        web.start(
+            nyx_core::fleet_lan::bind_ip_for(&dir),
+            0,
+            Some(&dir),
+            dispatch,
+            assets,
+        )
+        .unwrap();
+        assert_eq!(web.bind_ip(), Some(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+
+        let share = super::hub_share::HubShare::open_headless(&dir);
+        let on = share.start().unwrap();
+        assert!(on.on);
+
+        let companions = super::companions::Companions::open(&dir);
+        assert_eq!(
+            companions.effective_bind(),
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        );
+
+        assert!(set_lan_listeners_in(&dir, true, Some(&web), Some(&share), Some(&companions)).unwrap());
+        assert!(nyx_core::fleet_lan::lan_bind_allowed(&dir));
+        assert_eq!(
+            companions.effective_bind(),
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+        );
+
+        assert!(!set_lan_listeners_in(&dir, false, Some(&web), Some(&share), Some(&companions)).unwrap());
+        assert!(!nyx_core::fleet_lan::lan_bind_allowed(&dir));
+        assert_eq!(web.bind_ip(), None);
+        assert!(!web.view().on);
+        assert!(!share.view().on);
+        assert!(!companions.view().on);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

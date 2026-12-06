@@ -120,7 +120,7 @@ pub fn serve_with_dir(
     port: u16,
     config_dir: &Path,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let cert = Cert::load_or_make(config_dir, &tls::default_hosts())
+    let cert = Cert::load_or_make(config_dir, &tls::default_hosts_for(config_dir))
         .map_err(std::io::Error::other)?;
     let server = Server::http(("127.0.0.1", 0))?;
     let inner = server
@@ -128,7 +128,7 @@ pub fn serve_with_dir(
         .to_ip()
         .ok_or_else(|| std::io::Error::other("missing loopback hub address"))?;
     let front = tls::serve(
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port),
+        SocketAddr::new(nyx_core::fleet_lan::bind_ip_for(config_dir), port),
         inner,
         &cert,
     )
@@ -247,12 +247,12 @@ pub fn serve_lan_with_dir(
     door: Option<Arc<A2aDoor>>,
     config_dir: &Path,
 ) -> Result<u16, String> {
-    let cert = Cert::load_or_make(config_dir, &tls::default_hosts())?;
+    let cert = Cert::load_or_make(config_dir, &tls::default_hosts_for(config_dir))?;
     let compute = Some(os_door(config_dir));
     let amr_store = Some(os_amr_store(config_dir));
     Ok(serve_bind_with(
         state,
-        IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        nyx_core::fleet_lan::bind_ip_for(config_dir),
         port,
         door,
         &cert,
@@ -268,11 +268,16 @@ pub fn serve_lan_with_dir(
 pub struct ServerHandle {
     server: Arc<Server>,
     front: Mutex<Option<Front>>,
+    bind_ip: IpAddr,
     port: u16,
     cert_fingerprint: String,
 }
 
 impl ServerHandle {
+    pub fn bind_ip(&self) -> IpAddr {
+        self.bind_ip
+    }
+
     pub fn port(&self) -> u16 {
         self.port
     }
@@ -305,14 +310,15 @@ pub fn serve_lan_stoppable_with_dir(
     door: Option<Arc<A2aDoor>>,
     config_dir: &Path,
 ) -> Result<ServerHandle, String> {
-    let cert = Cert::load_or_make(config_dir, &tls::default_hosts())?;
+    let cert = Cert::load_or_make(config_dir, &tls::default_hosts_for(config_dir))?;
     let server = Arc::new(Server::http(("127.0.0.1", 0)).map_err(|e| e.to_string())?);
     let inner = server
         .server_addr()
         .to_ip()
         .ok_or_else(|| "missing loopback hub address".to_string())?;
+    let bind_ip = nyx_core::fleet_lan::bind_ip_for(config_dir);
     let front = tls::serve(
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port),
+        SocketAddr::new(bind_ip, port),
         inner,
         &cert,
     )?;
@@ -336,6 +342,7 @@ pub fn serve_lan_stoppable_with_dir(
     Ok(ServerHandle {
         server,
         front: Mutex::new(Some(front)),
+        bind_ip,
         port: bound,
         cert_fingerprint: fp,
     })
@@ -3292,6 +3299,46 @@ mod tests {
         let hub_app = nyx_core::app_json::read(&hub_cfg).unwrap();
         assert_eq!(hub_app["AccessMode"], "full");
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn default_hub_binds_loopback_and_stops_cleanly_while_lan_requires_opt_in() {
+        let base = std::env::temp_dir().join(format!("nyx-hub-loopback-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let state = Arc::new(Mutex::new(sharing()));
+        assert_eq!(
+            tls::default_hosts_for(&base),
+            vec!["localhost".to_string(), "127.0.0.1".to_string(), "::1".to_string()]
+        );
+
+        let handle = serve_lan_stoppable_with_dir(state, 0, None, &base).expect("bind loopback hub");
+        assert_eq!(handle.bind_ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let port = handle.port();
+        assert_ne!(port, 0);
+
+        let resp = nyx_core::http::agent_pinned_tls(
+            nyx_core::http::Opts::default(),
+            handle.cert_fingerprint(),
+        )
+        .unwrap()
+        .get(&format!("https://127.0.0.1:{port}/v1/health"))
+        .call()
+        .expect("loopback tls health");
+        assert_eq!(resp.status(), 200);
+        handle.stop();
+        assert!(
+            std::net::TcpStream::connect(("127.0.0.1", port)).is_err(),
+            "stopping handle must close the loopback hub port"
+        );
+
+        nyx_core::fleet_lan::set_lan_bind_allowed(&base, true).unwrap();
+        assert_eq!(
+            nyx_core::fleet_lan::bind_ip_for(&base),
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 }

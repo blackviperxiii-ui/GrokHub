@@ -28,16 +28,24 @@ const IDLE: Duration = Duration::from_secs(60);
 /// A client that hasn't finished the handshake by then is dropped.
 const HANDSHAKE: Duration = Duration::from_secs(10);
 
-/// Default SANs included when generating a hub certificate.
+/// Default loopback SANs included when generating a hub certificate.
 pub fn default_hosts() -> Vec<String> {
-    let mut hosts = vec![
+    vec![
         "localhost".to_string(),
         "127.0.0.1".to_string(),
         "::1".to_string(),
-    ];
-    if let Some(ip) = nyx_core::live_primary_ip() {
-        if !hosts.contains(&ip) {
-            hosts.push(ip);
+    ]
+}
+
+/// SANs for a hub certificate in `config_dir`; only probes the LAN adapter IP
+/// when `allowLanListeners` is opted in.
+pub fn default_hosts_for(config_dir: &Path) -> Vec<String> {
+    let mut hosts = default_hosts();
+    if nyx_core::fleet_lan::lan_bind_allowed(config_dir) {
+        if let Some(ip) = nyx_core::live_primary_ip() {
+            if !hosts.contains(&ip) {
+                hosts.push(ip);
+            }
         }
     }
     hosts

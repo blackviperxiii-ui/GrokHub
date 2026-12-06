@@ -329,6 +329,9 @@ pub struct WebAccessView {
     /// Named pairing targets (LAN first, then Tailscale / other networks).
     #[serde(default)]
     pub targets: Vec<WebAccessTarget>,
+    /// Whether non-loopback LAN listeners are enabled in Settings (`allowLanListeners`).
+    #[serde(default)]
+    pub lan_allowed: bool,
 }
 
 const QR_MIN_PX: u32 = 220;
@@ -407,6 +410,8 @@ pub type Assets = Arc<dyn Fn(&str) -> Option<(Vec<u8>, String)> + Send + Sync>;
 
 struct Running {
     pairing: Shared,
+    /// Bind address for the active listener (`127.0.0.1` by default, `0.0.0.0` with LAN opt-in).
+    bind: IpAddr,
     /// The plain server's port: on loopback only when `front` serves the LAN.
     port: u16,
     server: Arc<Server>,
@@ -558,12 +563,25 @@ impl WebAccess {
 
     /// Preferred origin for the running Web access listener, suitable for
     /// `NodeHost::set_allowed_origin`.
+    /// Effective bind IP for the running Web access listener, if active.
+    pub fn bind_ip(&self) -> Option<IpAddr> {
+        self.running
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|r| r.bind)
+    }
+
     pub fn primary_origin(&self) -> Option<String> {
         let running = self.running.lock().unwrap_or_else(|e| e.into_inner());
         let run = running.as_ref()?;
         match &run.front {
             Some((front, _)) => {
-                let host = lan_ip().unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+                let host = if run.bind.is_loopback() {
+                    IpAddr::V4(Ipv4Addr::LOCALHOST)
+                } else {
+                    lan_ip().unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST))
+                };
                 Some(format!("https://{}", SocketAddr::new(host, front.port)))
             }
             None => Some(format!(
@@ -573,6 +591,12 @@ impl WebAccess {
         }
     }
     pub fn view(&self) -> WebAccessView {
+        let store_lan_allowed = self
+            .store_dir
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_deref()
+            .is_some_and(nyx_core::fleet_lan::lan_bind_allowed);
         let running = self.running.lock().unwrap_or_else(|e| e.into_inner());
         match running.as_ref() {
             None => WebAccessView {
@@ -582,6 +606,7 @@ impl WebAccess {
                 fingerprint: String::new(),
                 qr_svg: String::new(),
                 targets: Vec::new(),
+                lan_allowed: store_lan_allowed,
             },
             Some(run) => {
                 let code = live(&run.pairing, &self.streams, &self.chats, Instant::now())
@@ -591,8 +616,12 @@ impl WebAccess {
                     Some((front, _)) => ("https", front.port),
                     None => ("http", run.port),
                 };
-                let ifaces = nyx_core::fleet_lan::live_ifaces();
-                let mut targets = build_targets(lan.0, lan.1, &code, lan_ip(), &ifaces);
+                let mut targets = if run.bind.is_loopback() {
+                    Vec::new()
+                } else {
+                    let ifaces = nyx_core::fleet_lan::live_ifaces();
+                    build_targets(lan.0, lan.1, &code, lan_ip(), &ifaces)
+                };
                 if let Some(dns) = &run.tailscale_dns {
                     let ts_url = format!("https://{dns}:{}/#code={code}", lan.1);
                     let ts_qr =
@@ -609,6 +638,16 @@ impl WebAccess {
                     }
                 }
                 let mut links: Vec<String> = targets.iter().map(|t| t.url.clone()).collect();
+                if let Some((front, _)) = &run.front {
+                    if run.bind.is_loopback() {
+                        links.push(link(
+                            "https",
+                            IpAddr::V4(Ipv4Addr::LOCALHOST),
+                            front.port,
+                            &code,
+                        ));
+                    }
+                }
                 links.push(link(
                     "http",
                     IpAddr::V4(Ipv4Addr::LOCALHOST),
@@ -635,6 +674,7 @@ impl WebAccess {
                         .unwrap_or_default(),
                     qr_svg,
                     targets,
+                    lan_allowed: !run.bind.is_loopback() || store_lan_allowed,
                 }
             }
         }
@@ -667,11 +707,14 @@ impl WebAccess {
                 let server = Server::http(plain)
                     .map_err(|err| format!("Web access couldn't start on port {port}: {err}"))?;
                 let inner = server.server_addr().to_ip().unwrap_or(plain);
-                let target_ips: Vec<IpAddr> =
+                let target_ips: Vec<IpAddr> = if bind.is_loopback() {
+                    Vec::new()
+                } else {
                     collect_target_ips(lan_ip(), &nyx_core::fleet_lan::live_ifaces())
                         .into_iter()
                         .map(|(_, ip)| ip)
-                        .collect();
+                        .collect()
+                };
                 let (front, tailscale_dns) = match tls {
                     Some(dir) => {
                         let mut hosts = vec!["localhost".to_string(), "127.0.0.1".to_string()];
@@ -746,6 +789,7 @@ impl WebAccess {
                 std::thread::spawn(move || nudge_pool(&kick, inner));
                 *running = Some(Running {
                     pairing,
+                    bind,
                     port,
                     server,
                     front,
@@ -856,9 +900,16 @@ impl WebAccess {
                     Some((front, _)) => ("https", front.port),
                     None => ("http", run.port),
                 };
-                let lan = lan_ip()
-                    .map(|ip| format!("{scheme}://{}", SocketAddr::new(ip, port)))
-                    .unwrap_or_default();
+                let lan = if run.bind.is_loopback() {
+                    format!(
+                        "{scheme}://{}",
+                        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)
+                    )
+                } else {
+                    lan_ip()
+                        .map(|ip| format!("{scheme}://{}", SocketAddr::new(ip, port)))
+                        .unwrap_or_default()
+                };
                 (true, lan, browsers)
             }
         };
@@ -3452,5 +3503,40 @@ mod tests {
         assert!(!collected.contains("desktop-private"));
 
         access.stop();
+    }
+
+    #[test]
+    fn loopback_bind_serves_locally_and_stops_cleanly() {
+        let dir = std::env::temp_dir().join(format!("nyx-web-loopback-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let access = WebAccess::default();
+        assert_eq!(access.bind_ip(), None);
+        let dispatch: Dispatch = Arc::new(|_, _| Ok(json!({})));
+        let assets: Assets = Arc::new(|_| None);
+        let view = access
+            .start(
+                nyx_core::fleet_lan::bind_ip_for(&dir),
+                0,
+                Some(&dir),
+                dispatch,
+                assets,
+            )
+            .expect("start loopback web access");
+
+        assert!(view.on);
+        assert!(!view.lan_allowed);
+        assert_eq!(access.bind_ip(), Some(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        assert!(
+            view.links.iter().all(|l| l.contains("127.0.0.1")),
+            "loopback bind must not advertise LAN URLs: {:?}",
+            view.links
+        );
+
+        access.stop();
+        assert_eq!(access.bind_ip(), None);
+        assert!(!access.view().on);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
