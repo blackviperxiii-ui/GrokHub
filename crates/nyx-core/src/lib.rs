@@ -628,10 +628,11 @@ pub use organs::{
     MidThoughtGreet, RoomPlan, WallClock, PRESENCE_RING_MS,
 };
 pub use fleet_lan::{
-    advertise_share, advertise_share_with_identity, browse_nearby, host_network_privacy,
-    join_unreachable, live_ifaces, live_primary_ip, nearby_from, nearby_with_identity,
-    network_fingerprint, pick_share_addresses, registration_count, share_addresses,
-    share_copy_text, stop_advertise, LanPick, NearbyShare, NetIface, NetworkPrivacy, OtherNetwork,
+    advertise_share, advertise_share_with_identity, bind_ip_for, browse_nearby,
+    host_network_privacy, join_unreachable, lan_bind_allowed, live_ifaces, live_ifaces_passive,
+    live_primary_ip, nearby_from, nearby_with_identity, network_fingerprint, pick_share_addresses,
+    registration_count, set_lan_bind_allowed, share_addresses, share_copy_text, stop_advertise,
+    LanPick, NearbyShare, NetIface, NetworkPrivacy, OtherNetwork, LAN_ALLOW_KEY,
     NETWORK_PRIVACY_HINT, SHARE_SERVICE,
 };
 pub use pair::{

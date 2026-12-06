@@ -341,10 +341,16 @@ fn tighten_file(path: &Path) -> Option<String> {
 
 fn remote_lines(dir: &Path) -> Vec<DoctorLine> {
     let mut out = Vec::new();
-    // The hub listens on 0.0.0.0 by design; pairing is the gate.
+    // Default to 127.0.0.1 so fresh installs trigger no Windows Firewall prompt;
+    // non-loopback 0.0.0.0 requires Settings opt-in (`allowLanListeners`).
+    let hub_line = if nyx_core::fleet_lan::lan_bind_allowed(dir) {
+        "hub binds 0.0.0.0 (opt-in LAN enabled); pairing is the gate"
+    } else {
+        "hub binds 127.0.0.1 by default (opt-in LAN in Settings); pairing is the gate"
+    };
     out.push(DoctorLine {
         ok: true,
-        text: "hub binds 0.0.0.0 (LAN); pairing is the gate".into(),
+        text: hub_line.into(),
     });
     let cert = dir.join("web-access/cert.pem");
     let key = dir.join("web-access/key.pem");
@@ -509,7 +515,7 @@ mod tests {
             remote: vec![
                 DoctorLine {
                     ok: true,
-                    text: "hub binds 0.0.0.0 (LAN); pairing is the gate".into(),
+                    text: "hub binds 127.0.0.1 by default (opt-in LAN in Settings); pairing is the gate".into(),
                 },
                 DoctorLine {
                     ok: true,

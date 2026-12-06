@@ -134,10 +134,10 @@ pub struct HubShare {
     /// The paired computers when the current pairing code was made. A code
     /// that is gone was used if the list changed since, and burned otherwise.
     at_code: Mutex<Vec<PeerKey>>,
-    /// The port the listener is bound to, once it is. A listener can't be
-    /// unbound while the app runs, so stopping share keeps it and closes the
-    /// pairing instead.
+    /// The port the listener is bound to, once it is.
     bound: Mutex<Option<u16>>,
+    /// Handle for a stoppable `nyx-hub` listener started with `persist_tls_in_dir`.
+    server_handle: Mutex<Option<nyx_hub::ServerHandle>>,
     /// Starts the listener on a port (0 for any free one), with the agent
     /// door when there is one; the app uses the real hub, tests use loopback.
     bind: Bind,
@@ -261,6 +261,7 @@ impl HubShare {
             ours,
             at_code: Mutex::new(peers),
             bound: Mutex::new(None),
+            server_handle: Mutex::new(None),
             bind,
             persist_tls_in_dir: false,
             lan,
@@ -356,12 +357,17 @@ impl HubShare {
         let want = lock(&self.hub).port;
         let want = if want == 0 { DEFAULT_PORT } else { want };
         let res = if self.persist_tls_in_dir {
-            nyx_hub::serve_lan_with_dir(
+            nyx_hub::serve_lan_stoppable_with_dir(
                 self.hub.clone(),
                 want,
                 self.door.clone(),
                 self.config_dir(),
             )
+            .map(|handle| {
+                let port = handle.port();
+                *lock(&self.server_handle) = Some(handle);
+                port
+            })
         } else {
             (self.bind)(self.hub.clone(), want, self.door.clone())
         };
@@ -430,6 +436,17 @@ impl HubShare {
         self.view()
     }
 
+    /// Stops sharing AND tears down any stoppable `nyx-hub` listener handle.
+    /// Stops sharing AND tears down any stoppable `nyx-hub` listener handle.
+    pub fn stop_listener(&self) -> ShareView {
+        let _ = self.stop();
+        if let Some(handle) = lock(&self.server_handle).take() {
+            handle.stop();
+        }
+        *lock(&self.bound) = None;
+        self.view()
+    }
+
     fn publish_mdns(
         &self,
         name: &str,
@@ -437,6 +454,9 @@ impl HubShare {
         device_id: Option<&str>,
         key_fp: Option<&str>,
     ) {
+        if self.persist_tls_in_dir && !nyx_core::fleet_lan::lan_bind_allowed(self.config_dir()) {
+            return;
+        }
         let Some(ip) = (self.lan)().map(|ip| ip.to_string()) else {
             return;
         };
@@ -502,7 +522,13 @@ impl HubShare {
             .unwrap_or_default();
         let paired_since_code =
             st.sharing && code.is_empty() && peer_keys(&st) != *lock(&self.at_code);
-        let lan = (self.lan)().map(|ip| ip.to_string());
+        let allow_lan = !self.persist_tls_in_dir
+            || nyx_core::fleet_lan::lan_bind_allowed(self.config_dir());
+        let lan = if allow_lan {
+            (self.lan)().map(|ip| ip.to_string())
+        } else {
+            None
+        };
         let (address, other_networks) = if st.sharing {
             let primary = hub_pair_url(port, lan.as_deref());
             let others = if lan.is_some() {
@@ -1488,6 +1514,29 @@ mod tests {
         let mut got = Vec::new();
         let _ = plain.read_to_end(&mut got);
         assert!(!String::from_utf8_lossy(&got).contains("200 OK"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_starts_nothing_at_launch_and_binds_loopback_until_lan_opt_in() {
+        let dir = temp("open-loopback");
+        let share = HubShare::open_headless(&dir);
+        assert!(!share.resume().unwrap());
+        assert!(!share.view().on);
+        assert!(lock(&share.bound).is_none());
+
+        let on = share.start().unwrap();
+        assert!(on.on);
+        assert!(
+            on.address.starts_with("https://127.0.0.1:"),
+            "default loopback share should point to https://127.0.0.1, got {}",
+            on.address
+        );
+        assert!(on.other_networks.is_empty());
+
+        let stopped = share.stop_listener();
+        assert!(!stopped.on);
+        assert!(lock(&share.bound).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

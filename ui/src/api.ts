@@ -3694,6 +3694,8 @@ export interface WebAccess {
   qrSvg?: string;
   /** Named pairing targets (LAN first, then Tailscale / other networks). */
   targets?: WebAccessTarget[];
+  /** True when non-loopback LAN binds are opted in (`allowLanListeners`). */
+  lanAllowed?: boolean;
 }
 
 export function getWebAccess(): Promise<WebAccess> {
@@ -3702,6 +3704,14 @@ export function getWebAccess(): Promise<WebAccess> {
 
 export function setWebAccess(on: boolean): Promise<WebAccess> {
   return invoke<WebAccess>("set_web_access", { on });
+}
+
+export function getLanListeners(): Promise<boolean> {
+  return invoke<boolean>("get_lan_listeners");
+}
+
+export function setLanListeners(allow: boolean): Promise<boolean> {
+  return invoke<boolean>("set_lan_listeners", { allow });
 }
 
 /** A browser paired with Web access right now (src-tauri/src/remote_devices.rs). */

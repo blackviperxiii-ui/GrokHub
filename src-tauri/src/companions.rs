@@ -66,6 +66,7 @@ pub struct Tick {
 pub struct Companions {
     config: PathBuf,
     bind: IpAddr,
+    follow_lan_setting: bool,
     port: u16,
     lan: fn() -> Option<IpAddr>,
     host: Mutex<Option<NodeHost>>,
@@ -86,24 +87,39 @@ pub fn connection(id: &str) -> String {
 
 impl Companions {
     /// The host on the network, on the companion port.
+    /// Open the host backed by `config`, defaulting to loopback (`127.0.0.1`)
+    /// until the user opts in to LAN listeners in Settings (`allowLanListeners`).
     pub fn open(config: &Path) -> Self {
-        Self::with(
+        let mut c = Self::with(
             config,
-            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            nyx_core::fleet_lan::bind_ip_for(config),
             nodes::PORT,
             crate::remote::lan_ip,
-        )
+        );
+        c.follow_lan_setting = true;
+        c
     }
 
     fn with(config: &Path, bind: IpAddr, port: u16, lan: fn() -> Option<IpAddr>) -> Self {
         Companions {
             config: config.to_path_buf(),
             bind,
+            follow_lan_setting: false,
             port,
             lan,
             host: Mutex::new(None),
             online: Mutex::new(vec![]),
             web_origin: Mutex::new(None),
+        }
+    }
+
+    /// Effective bind IP: honors `allowLanListeners` in `app.json` when opened
+    /// via [`Self::open`], keeping test overrides explicit in [`Self::with`].
+    pub fn effective_bind(&self) -> IpAddr {
+        if self.follow_lan_setting {
+            nyx_core::fleet_lan::bind_ip_for(&self.config)
+        } else {
+            self.bind
         }
     }
 
@@ -139,9 +155,10 @@ impl Companions {
     fn start_host(&self, with_code: bool) -> Result<(), String> {
         let mut host = lock(&self.host);
         if host.is_none() {
+            let bind = self.effective_bind();
             let started = NodeHost::start(
                 &self.config.join(nodes::FILE),
-                self.bind,
+                bind,
                 self.port,
                 self.key(),
                 &crate::remote_devices::computer_name(),
@@ -219,11 +236,16 @@ impl Companions {
                     .collect(),
             };
         };
+        let address = if self.effective_bind().is_loopback() {
+            IpAddr::V4(Ipv4Addr::LOCALHOST).to_string()
+        } else {
+            (self.lan)().map(|ip| ip.to_string()).unwrap_or_default()
+        };
         CompanionsView {
             on: true,
             port: h.port(),
             code: h.pairing().map(|p| p.code).unwrap_or_default(),
-            address: (self.lan)().map(|ip| ip.to_string()).unwrap_or_default(),
+            address,
             companions: h.companions(),
         }
     }
@@ -701,5 +723,21 @@ mod tests {
         let view = third.view();
         assert!(!view.on, "stopped stays stopped");
         assert_eq!(view.companions.len(), 1, "the paired list stays while off");
+    }
+
+    #[test]
+    fn open_defaults_to_loopback_and_honors_lan_opt_in() {
+        let d = dirs();
+        let fresh = Companions::open(&d.config);
+        assert_eq!(fresh.effective_bind(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+        fresh.resume();
+        assert!(!fresh.view().on, "fresh install opens no companion listener");
+        assert!(lock(&fresh.host).is_none());
+
+        nyx_core::fleet_lan::set_lan_bind_allowed(&d.config, true).unwrap();
+        assert_eq!(fresh.effective_bind(), IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+
+        nyx_core::fleet_lan::set_lan_bind_allowed(&d.config, false).unwrap();
+        assert_eq!(fresh.effective_bind(), IpAddr::V4(Ipv4Addr::LOCALHOST));
     }
 }
