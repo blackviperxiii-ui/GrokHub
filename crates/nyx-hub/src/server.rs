@@ -523,7 +523,7 @@ fn handle(
                         Ok(Some((server_pk_hex, root_key)))
                     }
                     Err(_) => {
-                        let _ = st.unpair_peer(&peer.id);
+                        let _ = st.remove_peer_without_rotating(&peer.id);
                         Err((400u16, "Invalid sync key exchange.".to_string()))
                     }
                 }
@@ -538,7 +538,7 @@ fn handle(
                     &peer.id,
                     Some(&root_key),
                 ) {
-                    let _ = lock(state).unpair_peer(&peer.id);
+                    let _ = lock(state).remove_peer_without_rotating(&peer.id);
                     return send_json(req, 500, json!({ "ok": false, "error": why }));
                 }
                 Some(server_pk_hex)

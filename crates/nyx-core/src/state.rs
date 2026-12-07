@@ -294,14 +294,20 @@ impl HubState {
     /// Forget a paired peer on explicit unpair and rotate `sync_epoch` to lock
     /// out the revoked device. Returns true if removed.
     pub fn unpair_peer(&mut self, peer_id: &str) -> bool {
-        let before = self.peers.len();
-        self.peers.retain(|p| p.id != peer_id);
-        self.fleet.retain(|c| c.id != peer_id);
-        let removed = self.peers.len() != before;
+        let removed = self.remove_peer_without_rotating(peer_id);
         if removed {
             self.sync_epoch = self.sync_epoch.max(1).saturating_add(1);
         }
         removed
+    }
+
+    /// Roll back an incomplete pairing before keys are persisted, without
+    /// rotating `sync_epoch` for already-paired peers.
+    pub fn remove_peer_without_rotating(&mut self, peer_id: &str) -> bool {
+        let before = self.peers.len();
+        self.peers.retain(|p| p.id != peer_id);
+        self.fleet.retain(|c| c.id != peer_id);
+        self.peers.len() != before
     }
 
     /// Phone pairing is gone (#533), so a phone peer from an older
@@ -1138,6 +1144,15 @@ mod tests {
         assert_eq!(reloaded.sync_epoch, 2);
         assert!(reloaded.peers.is_empty());
         assert!(reloaded.peer_for_token(&secret).is_none());
+
+        // Rolling back an incomplete pairing must not rotate sync_epoch.
+        let code2 = reloaded.rotate_pair().code;
+        let rolled_back = reloaded
+            .pair_with_key(&code2, "d-rollback", "RollbackBox", Some("pk-2"))
+            .unwrap();
+        assert!(reloaded.remove_peer_without_rotating(&rolled_back.id));
+        assert_eq!(reloaded.sync_epoch, 2);
+        assert!(reloaded.peers.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

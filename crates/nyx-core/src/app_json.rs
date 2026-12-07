@@ -204,6 +204,11 @@ pub fn export_safe_app_prefs(
     config_dir: &Path,
     now_ms: u64,
 ) -> Result<Vec<crate::hub_sync::SyncPrefEntry>, String> {
+    if !path(config_dir).is_file() {
+        return Ok(Vec::new());
+    }
+    let _in_process = IN_PROCESS.lock().unwrap_or_else(|e| e.into_inner());
+    let _file = lock_file(config_dir)?;
     let map = read(config_dir)?;
     let mut meta = read_pref_sync_meta(config_dir);
     let mut meta_dirty = false;
@@ -238,8 +243,8 @@ pub fn export_safe_app_prefs(
             updated_ms,
         });
     }
-    if meta_dirty && path(config_dir).is_file() {
-        let _ = write_pref_sync_meta(config_dir, &meta);
+    if meta_dirty {
+        write_pref_sync_meta(config_dir, &meta)?;
     }
     Ok(out)
 }
@@ -256,7 +261,9 @@ pub fn merge_safe_app_prefs(
     if incoming.is_empty() {
         return Ok(0);
     }
-    let current = read(config_dir)?;
+    let _in_process = IN_PROCESS.lock().unwrap_or_else(|e| e.into_inner());
+    let _file = lock_file(config_dir)?;
+    let mut current = read(config_dir)?;
     let mut meta = read_pref_sync_meta(config_dir);
     let mut meta_dirty = false;
     let mut to_apply: Vec<(String, Value, String, u64)> = Vec::new();
@@ -302,11 +309,12 @@ pub fn merge_safe_app_prefs(
     }
 
     if !to_apply.is_empty() {
-        edit(config_dir, |map| {
-            for (k, v, _, _) in &to_apply {
-                map.insert(k.clone(), v.clone());
-            }
-        })?;
+        for (k, v, _, _) in &to_apply {
+            current.insert(k.clone(), v.clone());
+        }
+        let text = serde_json::to_string_pretty(&Value::Object(current))
+            .map_err(|e| e.to_string())?;
+        crate::pulse_writer::write_atomic(&path(config_dir), &text)?;
         for (k, _, h, ts) in &to_apply {
             meta.keys.insert(
                 k.clone(),
@@ -543,5 +551,31 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&d_a);
         let _ = std::fs::remove_dir_all(&d_b);
+    }
+
+    #[test]
+    fn concurrent_export_and_merge_safe_prefs_preserve_consistent_meta() {
+        let d = dir("pref-conc");
+        patch(&d, &[("theme", json!("classic")), ("personality", json!("calm"))]).unwrap();
+        let dir_a = d.clone();
+        let dir_b = d.clone();
+        let t1 = std::thread::spawn(move || export_safe_app_prefs(&dir_a, 1_791_600_000_000));
+        let t2 = std::thread::spawn(move || {
+            merge_safe_app_prefs(
+                &dir_b,
+                &[crate::hub_sync::SyncPrefEntry {
+                    key: "theme".into(),
+                    value: json!("ops-dark"),
+                    updated_ms: 1_791_600_005_000,
+                }],
+                1_791_600_005_000,
+            )
+        });
+        assert!(t1.join().unwrap().is_ok());
+        assert!(t2.join().unwrap().is_ok());
+        let final_map = read(&d).unwrap();
+        assert_eq!(final_map["theme"], json!("ops-dark"));
+        assert_eq!(final_map["personality"], json!("calm"));
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

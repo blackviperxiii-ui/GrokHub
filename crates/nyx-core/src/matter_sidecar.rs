@@ -86,6 +86,17 @@ fn entry_path(dir: &Path) -> PathBuf {
     }
 }
 
+/// Resolve the extracted sidecar entry, falling back to plain `ENTRY_NAME` when
+/// an archive uses the un-suffixed binary name on Windows (e.g. test archives).
+fn resolved_entry(dir: &Path) -> Option<PathBuf> {
+    let entry = entry_path(dir);
+    if entry.is_file() {
+        return Some(entry);
+    }
+    let alt = dir.join(ENTRY_NAME);
+    alt.is_file().then_some(alt)
+}
+
 /// Bytes of a seal receipt: `v1:<sha256>:<version>`.
 pub fn seal_receipt(sha256: &str, version: &str) -> String {
     format!("v1:{}:{}", sha256.to_ascii_lowercase(), version)
@@ -128,8 +139,10 @@ pub fn download_and_seal(
     fetch: &dyn Fetch,
 ) -> Result<PathBuf, String> {
     let dir = install_dir(config_dir);
-    if is_sealed(&dir, &manifest.asset.sha256, &manifest.version) && entry_path(&dir).is_file() {
-        return Ok(entry_path(&dir));
+    if is_sealed(&dir, &manifest.asset.sha256, &manifest.version) {
+        if let Some(entry) = resolved_entry(&dir) {
+            return Ok(entry);
+        }
     }
 
     let bytes = fetch.open(&manifest.asset.url)?;
@@ -147,21 +160,16 @@ pub fn download_and_seal(
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     extract_archive(&bytes, manifest.asset.archive_format().ok_or("format")?, &dir)?;
 
-    let entry = entry_path(&dir);
-    if !entry.is_file() {
-        // Accept a plain payload that is the entry itself (test archives).
-        let alt = dir.join(ENTRY_NAME);
-        if !alt.is_file() {
-            let _ = fs::remove_dir_all(&dir);
-            return Err("matter sidecar archive is missing the controller entry".into());
-        }
-    }
+    let Some(entry) = resolved_entry(&dir) else {
+        let _ = fs::remove_dir_all(&dir);
+        return Err("matter sidecar archive is missing the controller entry".into());
+    };
 
     seal_install(&dir, &manifest.asset.sha256, &manifest.version)?;
     if !is_sealed(&dir, &manifest.asset.sha256, &manifest.version) {
         return Err("matter sidecar seal write failed".into());
     }
-    Ok(entry_path(&dir))
+    Ok(entry)
 }
 
 fn extract_archive(bytes: &[u8], format: ArchiveFormat, dir: &Path) -> Result<(), String> {
