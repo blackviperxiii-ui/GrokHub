@@ -669,4 +669,27 @@ describe("helpers", () => {
     await userEvent.click(screen.getByRole("button", { name: LINK_REPO }));
     expect(screen.getByLabelText("Preferred branch")).toHaveValue("");
   });
+
+  it("shows archived load errors separately on the Archived tab and notifies Undo restore", async () => {
+    const onSessionRestored = vi.fn();
+    sessions.listArchivedProjectSessions.mockRejectedValueOnce(new Error("archive index corrupt"));
+    render(<CodeProjects onSwitched={() => {}} onNewSession={() => {}} onOpenSession={() => {}} onSessionRestored={onSessionRestored} />);
+    expect(await screen.findByRole("list", { name: "Sessions" })).toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("button", { name: /Archived/ }));
+    const alert = await screen.findByRole("alert", { name: "Archived Code sessions error" });
+    expect(alert).toHaveTextContent("archive index corrupt");
+    await userEvent.click(within(alert).getByRole("button", { name: "Retry" }));
+    await userEvent.click(screen.getByRole("button", { name: /Archived/ }));
+
+    await userEvent.click(await screen.findByRole("button", { name: "Session actions for Chat c" }));
+    await userEvent.click(screen.getByRole("menuitem", { name: "Delete" }));
+    await userEvent.click(
+      within(screen.getByRole("alertdialog", { name: "Delete Chat c?" })).getByRole("button", {
+        name: "Delete",
+      }),
+    );
+    await userEvent.click(await screen.findByRole("button", { name: "Undo" }));
+    expect(onSessionRestored).toHaveBeenCalledWith("c");
+  });
 });

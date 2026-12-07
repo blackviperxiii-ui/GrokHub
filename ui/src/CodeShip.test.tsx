@@ -13,7 +13,10 @@ const api = vi.hoisted(() => ({
 }));
 
 vi.mock("./api", () => api);
-const external = vi.hoisted(() => ({ openExternal: vi.fn<() => Promise<void>>() }));
+const external = vi.hoisted(() => ({
+  openExternal: vi.fn<() => Promise<void>>(),
+  externalUrlOk: (url: string) => /^https?:\/\//i.test(url),
+}));
 const clipboard = vi.hoisted(() => ({ copyText: vi.fn<(text: string) => Promise<boolean>>() }));
 vi.mock("./external", () => external);
 vi.mock("./features/clipboard/copyText", () => clipboard);
@@ -294,5 +297,23 @@ describe("Code tab → Push and PR", () => {
     await userEvent.click(screen.getByRole("button", { name: "Copy" }));
     expect(clipboard.copyText).toHaveBeenCalledWith(prUrl);
     expect(await screen.findByRole("status")).toHaveTextContent("Copied PR link.");
+  });
+
+  it("renders non-http PR URLs as plain text and reports openExternal failures", async () => {
+    api.codeShipPlan.mockImplementation((action) =>
+      Promise.resolve(action === "pr" ? plan("pr", { prUrl: "javascript:alert(1)" }) : plan("push")),
+    );
+    const { rerender } = render(<CodeShip refreshKey={0} />);
+    expect(await screen.findByText("PR open: javascript:alert(1)")).toBeInTheDocument();
+    expect(screen.queryByRole("link")).toBeNull();
+
+    const prUrl = "https://github.com/o/r/pull/43";
+    external.openExternal.mockRejectedValueOnce(new Error("No browser configured"));
+    api.codeShipPlan.mockImplementation((action) =>
+      Promise.resolve(action === "pr" ? plan("pr", { prUrl }) : plan("push")),
+    );
+    rerender(<CodeShip refreshKey={1} />);
+    await userEvent.click(await screen.findByRole("link", { name: `PR open: ${prUrl}` }));
+    expect(await screen.findByRole("status")).toHaveTextContent("No browser configured");
   });
 });

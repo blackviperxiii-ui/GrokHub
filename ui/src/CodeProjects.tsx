@@ -126,6 +126,8 @@ interface Props {
   openSession?: string;
   /** The session was deleted. The agent window leaves it when it is the one open. */
   onSessionDeleted?: (id: string) => void;
+  /** A soft-deleted session was restored via Undo. */
+  onSessionRestored?: (id: string) => void;
   /** A new value reads the open project and its sessions again (a reply
    * ended, or a command typed in the agent window ran). */
   refresh?: number;
@@ -142,11 +144,20 @@ export function CodeProjects({
   agentBusy = false,
   openSession,
   onSessionDeleted,
+  onSessionRestored,
   refresh = 0,
 }: Props) {
   const [list, setList] = useState<ProjectList | null>(null);
-  const [live, setLive] = useState<ProjectSession[]>([]);
-  const [archived, setArchived] = useState<ProjectSession[]>([]);
+  const [liveState, setLiveState] = useState<{
+    projectId?: string;
+    rows: ProjectSession[];
+    error: string | null;
+  }>({ rows: [], error: null });
+  const [archivedState, setArchivedState] = useState<{
+    projectId?: string;
+    rows: ProjectSession[];
+    error: string | null;
+  }>({ rows: [], error: null });
   const [picking, setPicking] = useState(false);
   const [naming, setNaming] = useState(false);
   const [linking, setLinking] = useState(false);
@@ -159,7 +170,6 @@ export function CodeProjects({
   const [workBranch, setWorkBranch] = useState("");
   const [busy, setBusy] = useState(false);
   const [note, setNote] = useState<string | null>(null);
-  const [loadError, setLoadError] = useState<string | null>(null);
   const [all, setAll] = useState(false);
   const [showArchived, setShowArchived] = useState(false);
   const [menu, setMenu] = useState<{ id: string; archived: boolean; at: { x: number; y: number } } | null>(null);
@@ -306,26 +316,56 @@ export function CodeProjects({
 
   const current = list?.projects.find((p) => p.current);
   const projectId = current?.id;
+  const live = liveState.projectId === projectId ? liveState.rows : [];
+  const archived = archivedState.projectId === projectId ? archivedState.rows : [];
+  const liveError = liveState.projectId === projectId ? liveState.error : null;
+  const archivedError = archivedState.projectId === projectId ? archivedState.error : null;
+
+  function setLiveRows(update: (rows: ProjectSession[]) => ProjectSession[]) {
+    setLiveState((s) => ({
+      projectId,
+      rows: update(s.projectId === projectId ? s.rows : []),
+      error: null,
+    }));
+  }
+
+  function setArchivedRows(update: (rows: ProjectSession[]) => ProjectSession[]) {
+    setArchivedState((s) => ({
+      projectId,
+      rows: update(s.projectId === projectId ? s.rows : []),
+      error: null,
+    }));
+  }
+
   useEffect(() => {
     if (!projectId) return;
     let cancel = false;
     listProjectSessions(projectId).then(
       (rows) => {
-        if (!cancel) {
-          setLive(rows);
-          setLoadError(null);
-        }
+        if (!cancel) setLiveState({ projectId, rows, error: null });
       },
       (err) => {
-        if (!cancel) setLoadError(errorText(err));
+        if (!cancel) {
+          setLiveState((s) => ({
+            projectId,
+            rows: s.projectId === projectId ? s.rows : [],
+            error: errorText(err),
+          }));
+        }
       },
     );
     listArchivedProjectSessions(projectId).then(
       (rows) => {
-        if (!cancel) setArchived(rows);
+        if (!cancel) setArchivedState({ projectId, rows, error: null });
       },
       (err) => {
-        if (!cancel) setLoadError((cur) => cur ?? errorText(err));
+        if (!cancel) {
+          setArchivedState((s) => ({
+            projectId,
+            rows: s.projectId === projectId ? s.rows : [],
+            error: errorText(err),
+          }));
+        }
       },
     );
     return () => {
@@ -339,8 +379,8 @@ export function CodeProjects({
 
   async function archive(row: ProjectSession) {
     setMenu(null);
-    setLive((rows) => rows.filter((item) => item.id !== row.id));
-    setArchived((rows) => byUpdated([...rows.filter((item) => item.id !== row.id), row]));
+    setLiveRows((rows) => rows.filter((item) => item.id !== row.id));
+    setArchivedRows((rows) => byUpdated([...rows.filter((item) => item.id !== row.id), row]));
     try {
       await archiveProjectSession(row.id);
     } catch (err) {
@@ -363,8 +403,8 @@ export function CodeProjects({
   async function restore(row: ProjectSession) {
     setMenu(null);
     setShowArchived(false);
-    setArchived((rows) => rows.filter((item) => item.id !== row.id));
-    setLive((rows) => byUpdated([...rows.filter((item) => item.id !== row.id), row]));
+    setArchivedRows((rows) => rows.filter((item) => item.id !== row.id));
+    setLiveRows((rows) => byUpdated([...rows.filter((item) => item.id !== row.id), row]));
     try {
       await restoreProjectSession(row.id);
     } catch (err) {
@@ -378,8 +418,8 @@ export function CodeProjects({
     const row = confirm;
     setConfirm(null);
     setMenu(null);
-    setLive((rows) => rows.filter((item) => item.id !== row.id));
-    setArchived((rows) => rows.filter((item) => item.id !== row.id));
+    setLiveRows((rows) => rows.filter((item) => item.id !== row.id));
+    setArchivedRows((rows) => rows.filter((item) => item.id !== row.id));
     try {
       await deleteProjectSession(row.id);
       setUndoDeleted(row);
@@ -398,7 +438,8 @@ export function CodeProjects({
     setNote(null);
     try {
       await chatTabRestoreDeleted(row.id);
-      setLive((rows) => byUpdated([...rows.filter((item) => item.id !== row.id), row]));
+      setLiveRows((rows) => byUpdated([...rows.filter((item) => item.id !== row.id), row]));
+      onSessionRestored?.(row.id);
       setReload((n) => n + 1);
     } catch (err) {
       setNote(errorText(err));
@@ -719,7 +760,16 @@ export function CodeProjects({
             </div>
           )}
           {showArchived ? (
-            archived.length === 0 ? (
+            archivedError ? (
+              <ErrorCard
+                message={archivedError}
+                label="Archived Code sessions error"
+                onRetry={() => {
+                  setArchivedState((s) => ({ ...s, error: null }));
+                  setReload((n) => n + 1);
+                }}
+              />
+            ) : archived.length === 0 ? (
               <p className="note">{ARCHIVED_EMPTY}</p>
             ) : (
               <ul className="rows code-project-list" aria-label="Archived">
@@ -743,12 +793,12 @@ export function CodeProjects({
                 ))}
               </ul>
             )
-          ) : loadError ? (
+          ) : liveError ? (
             <ErrorCard
-              message={loadError}
+              message={liveError}
               label="Code sessions error"
               onRetry={() => {
-                setLoadError(null);
+                setLiveState((s) => ({ ...s, error: null }));
                 setReload((n) => n + 1);
               }}
             />

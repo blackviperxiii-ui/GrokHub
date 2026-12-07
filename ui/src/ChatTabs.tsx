@@ -84,7 +84,7 @@ export function ChatTabs({
         if (n !== tick.current) return;
         setTabs(live);
         setArchived(arch);
-        setDeleted(trash);
+        setDeleted(trash.filter((tab) => !tab.project));
       },
       (err) => {
         if (n === tick.current) onError(String(err));

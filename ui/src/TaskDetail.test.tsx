@@ -76,4 +76,35 @@ describe("TaskDetailWindow", () => {
     expect(screen.getByText("All green")).toBeVisible();
     expect(screen.queryByText("Gateway timed out")).toBeNull();
   });
+
+  it("does not overlap in-flight polls on rapid visibilitychange and clears timers on unmount", async () => {
+    vi.useFakeTimers();
+    let resolvePending!: (d: TaskDetail) => void;
+    api.getTaskDetail.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolvePending = resolve;
+        }),
+    );
+
+    const view = render(
+      <TaskDetailWindow conversationId="conv-1" taskId="task-2" label="Worker" live onClose={() => {}} />,
+    );
+    expect(api.getTaskDetail).toHaveBeenCalledTimes(1);
+
+    Object.defineProperty(document, "visibilityState", { value: "hidden", configurable: true });
+    document.dispatchEvent(new Event("visibilitychange"));
+    Object.defineProperty(document, "visibilityState", { value: "visible", configurable: true });
+    document.dispatchEvent(new Event("visibilitychange"));
+    expect(api.getTaskDetail).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      resolvePending({ steps: ["Done"], result: "ok" });
+    });
+    view.unmount();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(DETAIL_POLL_MS * 2);
+    });
+    expect(api.getTaskDetail).toHaveBeenCalledTimes(1);
+  });
 });

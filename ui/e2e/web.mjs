@@ -329,7 +329,9 @@ async function main() {
 
     // Every view renders on what the desktop sends; a missing field here
     // once blanked the whole page.
-    // Connectors, Automations and Personal are on the grouped rail.
+    // Connectors and Automations sit inside More on the grouped rail; Personal sits in You.
+    const more = page.locator("nav.rail button.rail-more[aria-expanded='false']");
+    if (await more.count()) await more.click();
     await page.locator("nav.rail button", { hasText: "Connectors" }).click();
     await page.getByRole("button", { name: "Chat", exact: true }).waitFor({ timeout: 10000 });
     for (const view of ["Automations", "Personal"]) {

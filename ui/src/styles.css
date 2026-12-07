@@ -1440,12 +1440,14 @@ span.profile-avatar {
 @media (max-width: 600px) {
   .app {
     --tabbar: 52px;
-    padding-bottom: calc(12px + var(--tabbar) + env(safe-area-inset-bottom));
-    transition: padding-bottom 200ms ease;
+    --tabbar-space: var(--tabbar);
+    padding-bottom: calc(12px + var(--tabbar-space) + env(safe-area-inset-bottom));
   }
 
   .app.bar-away {
+    --tabbar-space: 0px;
     padding-bottom: 12px;
+    transition: padding-bottom 200ms ease;
   }
 
   .rail {
@@ -11435,7 +11437,7 @@ fieldset.channel label {
 @media (max-height: 740px) {
   .app {
     gap: var(--space-8);
-    padding-bottom: var(--space-8);
+    padding-bottom: calc(var(--space-8) + var(--tabbar-space, 0px) + env(safe-area-inset-bottom));
   }
 
   .topbar {
@@ -13224,7 +13226,7 @@ fieldset.channel label {
 @media (max-height: 500px) {
   .app {
     gap: 4px;
-    padding-bottom: 4px;
+    padding-bottom: calc(4px + var(--tabbar-space, 0px) + env(safe-area-inset-bottom));
   }
 
   .topbar {

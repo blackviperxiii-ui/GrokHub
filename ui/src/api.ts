@@ -1039,6 +1039,7 @@ export interface ChatTab {
   main: boolean;
   archivedAt?: number;
   deletedAt?: number;
+  project?: string;
 }
 
 /** Live tabs under the title bar (not archived, not soft-deleted). */

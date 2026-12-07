@@ -65,6 +65,8 @@ pub struct ChatTab {
     pub archived_at: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deleted_at: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
 }
 
 fn store_path(config_dir: &Path) -> PathBuf {
@@ -204,6 +206,7 @@ fn row_from(history: &history::ChatRow, store: &Store) -> ChatTab {
         main,
         archived_at: meta.and_then(|m| m.archived_at),
         deleted_at: meta.and_then(|m| m.deleted_at),
+        project: if main { None } else { history.project.clone() },
     }
 }
 
@@ -291,6 +294,7 @@ pub fn list_archived_project_sessions(config_dir: &Path, project: &str) -> Vec<C
 }
 
 /// Refuses Main and a chat that is not bound to a Code project. Changes nothing.
+#[cfg(test)]
 pub fn require_project_session(config_dir: &Path, id: &str) -> Result<(), String> {
     project_row(config_dir, id).map(|_| ())
 }
@@ -1011,7 +1015,11 @@ mod tests {
         assert!(dir.join("plan.md").exists());
         assert!(list_project_sessions(&config, "p1").is_empty());
         assert!(list_archived_project_sessions(&config, "p1").is_empty());
-        assert!(list_deleted(&config).iter().any(|tab| tab.id == "shell-code"));
+        let deleted_row = list_deleted(&config)
+            .into_iter()
+            .find(|tab| tab.id == "shell-code")
+            .expect("deleted project session listed");
+        assert_eq!(deleted_row.project.as_deref(), Some("p1"));
 
         // Restore brings it back to live project sessions and clears trash.
         let back = restore_deleted_tab(&config, "shell-code").expect("restore deleted");

@@ -41,6 +41,8 @@ export function TaskDetailWindow({
     let timer: number | undefined;
     let failures = 0;
     let pausedByHide = false;
+    let inFlight = false;
+    let seq = 0;
 
     function clearTimer() {
       if (timer !== undefined) {
@@ -68,16 +70,21 @@ export function TaskDetailWindow({
     }
 
     function read() {
+      if (inFlight || gone) return Promise.resolve();
+      inFlight = true;
+      const mySeq = ++seq;
       return getTaskDetail(conversationId, taskId).then(
         (next) => {
-          if (gone) return;
+          inFlight = false;
+          if (gone || mySeq !== seq) return;
           failures = 0;
           setDetail(next);
           setNote(null);
           scheduleNext();
         },
         (err) => {
-          if (gone) return;
+          inFlight = false;
+          if (gone || mySeq !== seq) return;
           failures += 1;
           const message = errorText(err);
           setNote((prev) => (prev === message ? prev : message));

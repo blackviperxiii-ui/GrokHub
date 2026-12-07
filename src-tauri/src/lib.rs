@@ -2412,11 +2412,17 @@ fn close_chat(state: State<'_, ShellState>, conversation_id: String) {
 }
 
 fn end_chat(state: &ShellState, conversation_id: &str) {
+    detach_chat(state, conversation_id, true);
+}
+
+fn detach_chat(state: &ShellState, conversation_id: &str, forget_code_session: bool) {
     drop_worker(state, conversation_id);
     // Drop the saved folder first, so a session with no turns can leave an
     // empty directory for `closed` to remove.
-    let coding = state.code_sessions.holds(conversation_id);
-    state.code_sessions.forget(conversation_id);
+    let coding = forget_code_session && state.code_sessions.holds(conversation_id);
+    if forget_code_session {
+        state.code_sessions.forget(conversation_id);
+    }
     if coding {
         lead::closed(&state.config_dir, conversation_id);
     }
@@ -2785,16 +2791,14 @@ async fn restore_project_session(
     off_main(move || chat_tabs::restore_project_session(&dir, &id)).await?
 }
 
-/// Code tab: stop a running reply, then remove the chat and its session dir.
-/// Main is refused before anything stops.
+/// Code tab: soft-delete the session in chat-tabs (keeping its session dir for Undo)
+/// and detach live runtime handles. Main is refused before anything stops.
 #[tauri::command]
 async fn delete_project_session(state: State<'_, ShellState>, id: String) -> Result<(), String> {
     let dir = state.config_dir.clone();
-    let check = id.clone();
-    off_main(move || chat_tabs::require_project_session(&dir, &check)).await??;
-    end_chat(&state, &id);
-    let dir = state.config_dir.clone();
-    off_main(move || chat_tabs::delete_project_session(&dir, &id)).await??;
+    let delete_id = id.clone();
+    off_main(move || chat_tabs::delete_project_session(&dir, &delete_id)).await??;
+    detach_chat(&state, &id, false);
     Ok(())
 }
 
