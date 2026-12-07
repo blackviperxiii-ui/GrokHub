@@ -51,16 +51,20 @@ fn catalog_version(text: &str) -> Option<u32> {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     text.hash(&mut h);
     let key = h.finish();
-    if let Some(&(_, v)) = SEEN.lock().ok()?.iter().find(|(k, _)| *k == key) {
+    if let Some(&(_, v)) = SEEN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(k, _)| *k == key)
+    {
         return v;
     }
     let v = crate::local_setup::parse_catalog(text).map(|(v, _)| v);
-    if let Ok(mut seen) = SEEN.lock() {
-        if seen.len() >= 8 {
-            seen.remove(0);
-        }
-        seen.push((key, v));
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.len() >= 8 {
+        seen.remove(0);
     }
+    seen.push((key, v));
     v
 }
 
@@ -74,7 +78,7 @@ pub fn saved_models(config_dir: &Path) -> Option<&'static [LocalModel]> {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     text.hash(&mut h);
     let key = h.finish();
-    let mut parsed = PARSED.lock().ok()?;
+    let mut parsed = PARSED.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(&(_, rows)) = parsed.iter().find(|(k, _)| *k == key) {
         return Some(rows);
     }
@@ -83,6 +87,9 @@ pub fn saved_models(config_dir: &Path) -> Option<&'static [LocalModel]> {
             .1
             .into_boxed_slice(),
     );
+    if parsed.len() >= 8 {
+        parsed.remove(0);
+    }
     parsed.push((key, rows));
     Some(rows)
 }

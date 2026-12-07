@@ -75,12 +75,14 @@ pub fn forward_command(cmd: &BridgedCommand) -> Result<String, String> {
     host.call_service(domain, service, Some(entity_id), data.as_ref())
 }
 
+type HaServiceCall<'a> = (&'a str, &'static str, Option<Map<String, Value>>);
+
 fn map_ha_command<'a>(
     entity_domain: &'a str,
     cluster: &str,
     command: &str,
     args: &Value,
-) -> Result<(&'a str, &'static str, Option<Map<String, Value>>), String> {
+) -> Result<HaServiceCall<'a>, String> {
     match (cluster, command) {
         ("OnOff", "On" | "on") => Ok((entity_domain, "turn_on", None)),
         ("OnOff", "Off" | "off") => Ok((entity_domain, "turn_off", None)),

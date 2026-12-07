@@ -156,7 +156,7 @@ impl Live {
 
     /// A session configured with an explicit Silero VAD v5 backend on its
     /// [`TurnDetector`].
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn with_vad_backend(
         open: Option<Opener>,
         chat: Arc<Mutex<String>>,
@@ -177,7 +177,7 @@ impl Live {
     /// [`WakePhase::InTurn`](nyx_core::wake_word::WakePhase::InTurn) handoff,
     /// splicing up to [`PRE_ROLL_MS`](nyx_core::voice_turn::PRE_ROLL_MS)
     /// (`500 ms`) of captured pre-roll 16 kHz audio at the front of the turn.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn from_wake_turn(
         open: Option<Opener>,
         chat: Arc<Mutex<String>>,
@@ -211,17 +211,17 @@ impl Live {
         }
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn last_vad_prob(&self) -> f32 {
         self.mic.last_vad_prob()
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn vad_stats(&self) -> VadStats {
         self.mic.vad_stats()
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn pre_roll_samples(&self) -> Vec<i16> {
         self.mic.detector().pre_roll_samples()
     }
@@ -776,7 +776,7 @@ pub(crate) fn hushes() -> u64 {
 }
 
 /// Bump the global reply hush counter and return the new generation.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn hush_now() -> u64 {
     HUSHES.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
 }
@@ -784,7 +784,7 @@ pub fn hush_now() -> u64 {
 /// Result of one hands-free wake-word to `Live` voice turn to STT/TTS pipeline,
 /// including barge-in interruption and `WakeConfig.stop_phrases` cancellation.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)]
+#[cfg(test)]
 pub struct HandsFreeTurnOutcome {
     pub profile_id: String,
     pub turn_samples: usize,
@@ -800,7 +800,8 @@ pub struct HandsFreeTurnOutcome {
 /// honor `WakeConfig.stop_phrases`, stream TTS via `tts_chunk` (e.g. `Kokoro-82M`),
 /// and hush immediately on [`BARGE_IN_MS`](nyx_core::voice_turn::BARGE_IN_MS)
 /// barge-in audio (`playback_blocks`).
-#[allow(clippy::too_many_arguments, dead_code)]
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 pub fn run_hands_free_turn_with(
     listen: &mut nyx_core::wake_word::WakeListener,
     profile_id: String,

@@ -452,7 +452,14 @@ impl Hub {
             self.log.pop_front();
         }
         self.log.push_back((self.last, text.clone()));
-        self.txs.retain(|tx| tx.try_send(text.clone()).is_ok());
+        self.txs.retain(|tx| match tx.try_send(text.clone()) {
+            Ok(()) => true,
+            Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                eprintln!("[remote] dropping slow SSE subscriber queue after full buffer");
+                false
+            }
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => false,
+        });
         !self.txs.is_empty()
     }
 
@@ -658,9 +665,13 @@ impl WebAccess {
                     .first()
                     .map(|t| t.qr_svg.clone())
                     .or_else(|| {
-                        links
-                            .first()
-                            .and_then(|url| nyx_core::msg_channels::qr_svg(url, QR_MIN_PX).ok())
+                        links.first().and_then(|url| {
+                            nyx_core::msg_channels::qr_svg(url, QR_MIN_PX)
+                                .inspect_err(|err| {
+                                    eprintln!("[remote] failed to render pairing QR SVG: {err}");
+                                })
+                                .ok()
+                        })
                     })
                     .unwrap_or_default();
                 WebAccessView {

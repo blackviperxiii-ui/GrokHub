@@ -1115,6 +1115,9 @@ mod tests {
     #[test]
     fn eager_schema_payload_stays_within_budget_per_profile() {
         use super::super::set::ToolSet;
+        let dir = crate::harness::test_dir("registry-budget");
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        let _empty = crate::mcp::install_test_tools(&[]);
         let full = ToolSet::FULL;
         let cases = [
             (
@@ -1146,6 +1149,7 @@ mod tests {
                 "{label}: {bytes} schema bytes > budget {budget}"
             );
         }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Order 979: legacy (every schema eager) vs deferred + tool_search on a

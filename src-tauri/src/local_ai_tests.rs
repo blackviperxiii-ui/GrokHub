@@ -519,7 +519,7 @@ fn limited_detection_is_named() {
     assert_eq!(
         limits(&machine(Vec::new(), 8_192), "linux", &wayland),
         [
-            "No GPU reader found (nvidia-smi or vulkaninfo), so models are sized for RAM.",
+            "No GPU reader found (nvidia-smi, the OS display list, or vulkaninfo), so models are sized for RAM.",
             "On Wayland Nyx Agent can't see which app is fullscreen, so Pause while gaming only sees games it can detect.",
         ]
     );
@@ -587,7 +587,7 @@ fn optional_makers_follow_the_defaults_and_are_never_preselected() {
         apple(16_384),
     ] {
         let (_, selected, picker) = page(&m);
-        assert_eq!(picker.models.iter().filter(|r| r.optional).count(), 26);
+        assert_eq!(picker.models.iter().filter(|r| r.optional).count(), 27);
         assert!(!picker.models.iter().any(|r| r.optional && r.preselected));
         assert!(!ls::model_by_id(&selected).is_some_and(|x| x.optional));
         // Within a bucket, no optional row sits above a default one.

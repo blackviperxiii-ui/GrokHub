@@ -1110,6 +1110,7 @@ const G12B_FILE: &str = "Huihui-gemma-4-12B-it-qat-q4_0-unquantized-abliterated-
 const G12B_MTP: &str = "Huihui-gemma-4-12B-it-abliterated-MTP-BF16.gguf";
 
 /// An NVIDIA card with `free_vram_mb` free and `free_ram_mb` of RAM free.
+#[cfg(unix)]
 fn card(free_vram_mb: u64, free_ram_mb: u64) -> LocalProfile {
     machine(
         vec![gpu(

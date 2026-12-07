@@ -2025,7 +2025,7 @@ mod tests {
         crate::plugins::install(&cfg, &ws, src.to_str().unwrap(), None);
         crate::plugins::act(&cfg, &ws, "skill-pack", crate::plugins::Act::Trust);
         let on = crate::plugins::act(&cfg, &ws, "skill-pack", crate::plugins::Act::Enable);
-        assert_eq!(on.note, "Enabled skill-pack.");
+        assert_eq!(on.note, "Turned on skill-pack.");
 
         let page = load(&cfg, &ws, Some(&home));
 

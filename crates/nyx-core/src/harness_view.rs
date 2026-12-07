@@ -66,6 +66,9 @@ pub fn is_discarded_attempt_text(text: &str) -> bool {
 
 /// Drop harness steering blocks that leaked into a stored or streamed string.
 pub fn strip_harness_steering(text: &str) -> String {
+    if !text.contains(CABIN_NOTE_OPEN) && !text.contains(NOTICE_OPEN) {
+        return text.to_string();
+    }
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while !rest.is_empty() {

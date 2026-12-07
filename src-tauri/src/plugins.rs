@@ -425,7 +425,7 @@ mod tests {
         // A refused part doesn't block the rest of the bundle.
         act(&cfg, &ws, "rich-demo", Act::Trust);
         let page = act(&cfg, &ws, "rich-demo", Act::Enable);
-        assert_eq!(page.note, "Enabled rich-demo.");
+        assert_eq!(page.note, "Turned on rich-demo.");
         let _ = std::fs::remove_dir_all(&root);
     }
 
