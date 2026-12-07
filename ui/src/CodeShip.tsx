@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { openExternal } from "./external";
+import { errorText } from "./errorText";
+import { externalUrlOk, openExternal } from "./external";
 import { copyText } from "./features/clipboard/copyText";
 import {
   codeActivity,
@@ -201,16 +202,22 @@ export function CodeShip({
         </button>
         {pr?.prUrl ? (
           <span className="code-ship-pr">
-            <a
-              className="note"
-              href={pr.prUrl}
-              onClick={(e) => {
-                e.preventDefault();
-                void openExternal(pr.prUrl!);
-              }}
-            >
-              PR open: {pr.prUrl}
-            </a>
+            {externalUrlOk(pr.prUrl) ? (
+              <a
+                className="note"
+                href={pr.prUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                onClick={(e) => {
+                  e.preventDefault();
+                  void openExternal(pr.prUrl!).catch((err) => setNote(errorText(err)));
+                }}
+              >
+                PR open: {pr.prUrl}
+              </a>
+            ) : (
+              <span className="note">PR open: {pr.prUrl}</span>
+            )}
             <button
               type="button"
               className="quiet"

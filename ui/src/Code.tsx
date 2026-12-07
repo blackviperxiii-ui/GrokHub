@@ -605,6 +605,11 @@ export function Code({
                     n: (now?.n ?? 0) + 1,
                   }))
                 }
+                onSessionRestored={(id) =>
+                  setSessionGone((now) =>
+                    now ? { ...now, ids: now.ids.filter((item) => item !== id) } : now,
+                  )
+                }
                 refresh={ended}
               />
             </div>
