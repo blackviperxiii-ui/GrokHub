@@ -1,11 +1,12 @@
 import { errorText } from "../../errorText";
+import { PRODUCT_NAME } from "../../brand";
 import { useEffect, useState } from "react";
 import { Toggle } from "../../Toggle";
 import { getMatterBridge, setMatterBridge, type MatterBridgeView } from "./api";
 
 export const BRIDGE_LABEL = "Matter bridge to Apple Home and Google Home";
 export const BRIDGE_HELP =
-  "Optional, off by default. Exposes selected Nyx Agent devices as a Matter bridge. Locks, garage/gate/door covers, and alarms are not offered by default.";
+  `Optional, off by default. Exposes selected ${PRODUCT_NAME} devices as a Matter bridge. Locks, garage/gate/door covers, and alarms are not offered by default.`;
 
 /** Optional Matter bridge toggle, device picker, certification notice, and QR. */
 export function MatterBridge({ onNote }: { onNote: (text: string) => void }) {

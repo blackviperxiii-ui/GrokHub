@@ -344,7 +344,15 @@ export function App() {
   const swept = useRef<number>(undefined);
   const noteSweep = useCallback(
     (sweep: BoardSwept | null) => {
-      if (!sweep || swept.current === sweep.at) return;
+      if (
+        !sweep ||
+        typeof sweep.at !== "number" ||
+        typeof sweep.text !== "string" ||
+        sweep.text.trim().length === 0 ||
+        swept.current === sweep.at
+      ) {
+        return;
+      }
       swept.current = sweep.at;
       notify("info", sweep.text, { kind: "undoSweep", label: "Undo" }, "Workboard");
     },

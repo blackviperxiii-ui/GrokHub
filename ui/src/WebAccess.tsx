@@ -3,6 +3,7 @@ import { useEffect, useState } from "react";
 import { getWebAccess, setLanListeners, setWebAccess, type WebAccess as Shape, type WebAccessTarget } from "./api";
 import { PRODUCT_NAME } from "./brand";
 import { usePoll } from "./features/poll/usePoll";
+import { useRovingTabs } from "./features/roving-tabs/useRovingTabs";
 
 export const PREVIEW_TIP =
   "A preview: it works over HTTPS with a certificate made on this computer, and has no sign-in beyond the pairing code.";
@@ -28,6 +29,7 @@ function resolveTargets(web: Shape): WebAccessTarget[] {
 
 /** Settings → Web access: serve the web app on this computer's network. */
 export function WebAccess() {
+  const { onKeyDown: onTargetTabsKeyDown } = useRovingTabs({ orientation: "horizontal" });
   const [web, setWeb] = useState<Shape | null>(null);
   const [note, setNote] = useState<string | null>(null);
   const [selectedLabel, setSelectedLabel] = useState<string>("LAN");
@@ -92,12 +94,13 @@ export function WebAccess() {
           {activeTarget?.qrSvg && (
             <figure className="web-access-qr" aria-label="Phone pairing QR code">
               {targets.length > 1 && (
-                <div className="web-access-targets" role="tablist" aria-label="Network target">
+                <div className="web-access-targets" role="tablist" aria-label="Network target" onKeyDown={onTargetTabsKeyDown}>
                   {targets.map((target) => (
                     <button
                       key={`${target.label}:${target.url}`}
                       type="button"
                       role="tab"
+                      tabIndex={target.label === activeTarget.label ? 0 : -1}
                       className={target.label === activeTarget.label ? "web-target-btn active" : "web-target-btn quiet"}
                       aria-selected={target.label === activeTarget.label}
                       onClick={() => setSelectedLabel(target.label)}

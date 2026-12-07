@@ -227,7 +227,6 @@ describe("Code React Compiler child skips", () => {
       await userEvent.click(reply);
     }
     await waitFor(() => expect(screen.getByTestId("agent-chat")).toBeInTheDocument());
-    // eslint-disable-next-line no-console
     console.log(
       JSON.stringify({
         metric: "shipBusyFlip",

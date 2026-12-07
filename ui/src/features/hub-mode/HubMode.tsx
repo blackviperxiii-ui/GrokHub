@@ -1,4 +1,5 @@
 import { errorText } from "../../errorText";
+import { PRODUCT_NAME } from "../../brand";
 import { useEffect, useState } from "react";
 import { Toggle } from "../../Toggle";
 import { MatterBridge } from "./MatterBridge";
@@ -12,7 +13,7 @@ import {
 
 export const HUB_MODE_LABEL = "Hub mode for this home";
 export const HUB_MODE_HELP =
-  "When no Matter hub is on the network, Nyx Agent becomes the primary controller. When one exists, it joins as multi-admin. Off by default.";
+  `When no Matter hub is on the network, ${PRODUCT_NAME} becomes the primary controller. When one exists, it joins as multi-admin. Off by default.`;
 export const SERVICE_LABEL = "Run as a background service";
 export const SERVICE_HELP =
   "Installs the existing login service that runs with the app closed (`--automations`). Unlock, open garage, and disarm still need someone at the app.";

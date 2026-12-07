@@ -91,6 +91,7 @@ export function NeedsYouCard({
                 {notice.canQuickAccept && (
                   <button
                     type="button"
+                    className="cta"
                     onClick={() => onAnswer(notice, true)}
                   >
                     Approve
@@ -98,7 +99,7 @@ export function NeedsYouCard({
                 )}
                 <button
                   type="button"
-                  className="quiet danger"
+                  className="quiet"
                   onClick={() => onAnswer(notice, false)}
                 >
                   {notice.kind === "elicit" ? "Deny" : "Cancel"}

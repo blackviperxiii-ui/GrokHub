@@ -155,4 +155,46 @@ describe("Rail", () => {
     await userEvent.pointer({ keys: "[MouseRight]", target: screen.getByRole("button", { name: "Settings" }) });
     expect(onPin).toHaveBeenCalledTimes(2);
   });
+
+  it("closes More overflow when crossing the phone-rail breakpoint", async () => {
+    const listeners = new Set<() => void>();
+    let matches = false;
+    const prev = window.matchMedia;
+    window.matchMedia = vi.fn(() => ({
+      get matches() {
+        return matches;
+      },
+      media: "(max-width: 600px)",
+      onchange: null,
+      addEventListener: (_: string, cb: () => void) => listeners.add(cb),
+      removeEventListener: (_: string, cb: () => void) => listeners.delete(cb),
+      addListener: () => {},
+      removeListener: () => {},
+      dispatchEvent: () => true,
+    })) as unknown as typeof window.matchMedia;
+    try {
+      render(
+        <Rail
+          caps={DESKTOP}
+          view="chat"
+          pinned={[]}
+          collapsed={[]}
+          onOpen={() => {}}
+          onPin={() => {}}
+          onToggleSection={() => {}}
+        />,
+      );
+      const more = screen.getByRole("button", { name: "More" });
+      await userEvent.click(more);
+      expect(more).toHaveAttribute("aria-expanded", "true");
+
+      await act(async () => {
+        matches = true;
+        for (const cb of listeners) cb();
+      });
+      expect(screen.getByRole("button", { name: "More" })).toHaveAttribute("aria-expanded", "false");
+    } finally {
+      window.matchMedia = prev;
+    }
+  });
 });

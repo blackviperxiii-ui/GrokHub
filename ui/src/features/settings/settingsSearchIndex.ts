@@ -457,15 +457,6 @@ const RAW_ENTRIES: readonly RawEntry[] = [
     targetText: "Let the Code tab deploy this project",
     requires: (c) => Boolean(c.code),
   },
-  {
-    id: "code-vstack",
-    section: "code",
-    label: "Coding skills",
-    help: "Coding skill tools and checks available to the Code workspace.",
-    keywords: ["coding skills"],
-    targetText: "Coding skills",
-    requires: (c) => Boolean(c.code),
-  },
 
   // Pulse
   {

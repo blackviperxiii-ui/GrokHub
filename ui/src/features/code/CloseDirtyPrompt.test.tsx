@@ -10,7 +10,10 @@ const win = vi.hoisted(() => ({
 
 vi.mock("@tauri-apps/api/window", () => ({ getCurrentWindow: () => win }));
 
-vi.mock("../../transport", () => ({ inShell: () => true }));
+vi.mock("../../transport", () => ({
+  inShell: () => true,
+  currentWindow: () => Promise.resolve(win),
+}));
 
 import { CloseDirtyPrompt } from "./CloseDirtyPrompt";
 import {

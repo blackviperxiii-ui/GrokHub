@@ -122,7 +122,6 @@ describe("Bubble renders (React Compiler group)", () => {
       priorMdDuringStream: (seen.markdownByText.get("Prior assistant bubble") ?? 0) - priorMdAfterBusy,
       streamMdKeys: [...seen.markdownByText.keys()].filter((t) => /\d/.test(t)).length,
     };
-    // eslint-disable-next-line no-console -- Order 0.157 proof numbers
     console.log("[Bubbles compiler]", JSON.stringify(delta));
     // Compiling UserBubble/AssistantBubble keeps prior Markdown from redrawing
     // when the turn goes busy (before: 1; after: 0).

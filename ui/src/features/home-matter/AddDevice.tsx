@@ -1,4 +1,5 @@
 import { errorText } from "../../errorText";
+import { PRODUCT_NAME } from "../../brand";
 import { useEffect, useState } from "react";
 import {
   checkMatterPairingCode,
@@ -8,7 +9,7 @@ import {
 } from "./api";
 
 export const MATTER_NOTE =
-  "Nyx Agent can join a device already in Apple Home or Google Home with a pairing code, or commission a factory-new device when no other controller is on the network. No account or fee.";
+  `${PRODUCT_NAME} can join a device already in Apple Home or Google Home with a pairing code, or commission a factory-new device when no other controller is on the network. No account or fee.`;
 
 export const JOIN_HINT =
   "In Apple Home or Google Home, open the device, turn on pairing / linked Matter apps, then enter the 11-digit code here.";

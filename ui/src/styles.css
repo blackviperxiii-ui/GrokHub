@@ -220,6 +220,8 @@
   --elev-tint: transparent;
   --vignette: none;
   --backdrop-grid: none;
+  /* QR codes need high-contrast black modules on white even in dark themes. */
+  --qr-bg: #ffffff;
   accent-color: var(--red);
   color-scheme: light dark;
   font-family: "Inter", system-ui, -apple-system, "Segoe UI", sans-serif;
@@ -4273,7 +4275,7 @@ button.danger:not(:disabled)::before {
 .web-access-qr img {
   display: block;
   border-radius: var(--radius-sm);
-  background: #ffffff;
+  background: var(--qr-bg);
   padding: 6px;
 }
 

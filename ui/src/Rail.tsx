@@ -61,12 +61,18 @@ export function Rail({
   onProfile?: () => void;
 }) {
   const [moreOpen, setMoreOpen] = useState(false);
-  const [phoneRail, setPhoneRail] = useState(false);
+  const [phoneRail, setPhoneRail] = useState(() =>
+    typeof window !== "undefined" && typeof window.matchMedia === "function"
+      ? window.matchMedia(PHONE_RAIL).matches
+      : false,
+  );
   useEffect(() => {
     if (typeof window.matchMedia !== "function") return;
     const mq = window.matchMedia(PHONE_RAIL);
-    const sync = () => setPhoneRail(mq.matches);
-    sync();
+    const sync = () => {
+      setPhoneRail(mq.matches);
+      setMoreOpen(false);
+    };
     mq.addEventListener("change", sync);
     return () => mq.removeEventListener("change", sync);
   }, []);

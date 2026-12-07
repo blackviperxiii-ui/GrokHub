@@ -25,7 +25,6 @@ export default function QuickOpen({
 
   useEffect(() => {
     let alive = true;
-    setLoadNote(null);
     void collectProjectFiles(codeFilesList).then(
       (got) => {
         if (!alive) return;
@@ -44,10 +43,7 @@ export default function QuickOpen({
   }, []);
 
   const rows = useMemo(() => (files ? rankQuickOpen(files, query).slice(0, SHOWN) : []), [files, query]);
-
-  useEffect(() => {
-    setAt(0);
-  }, [query, files]);
+  const activeAt = rows.length === 0 ? 0 : Math.min(at, rows.length - 1);
 
   function choose(index: number) {
     const row = rows[index];
@@ -71,7 +67,7 @@ export default function QuickOpen({
     }
     if (event.key === "Enter") {
       event.preventDefault();
-      choose(at);
+      choose(activeAt);
     }
   }
 
@@ -94,8 +90,11 @@ export default function QuickOpen({
           role="combobox"
           aria-expanded="true"
           aria-controls="code-quick-open-rows"
-          aria-activedescendant={rows.length === 0 ? undefined : `code-quick-open-row-${at}`}
-          onChange={(e) => setQuery(e.target.value)}
+          aria-activedescendant={rows.length === 0 ? undefined : `code-quick-open-row-${activeAt}`}
+          onChange={(e) => {
+            setQuery(e.target.value);
+            setAt(0);
+          }}
         />
         <ul id="code-quick-open-rows" role="listbox" aria-label={QUICK_OPEN_TITLE}>
           {files === null && (
@@ -118,7 +117,7 @@ export default function QuickOpen({
               key={row.path}
               id={`code-quick-open-row-${i}`}
               role="option"
-              aria-selected={i === at}
+              aria-selected={i === activeAt}
               onMouseEnter={() => setAt(i)}
               onClick={() => choose(i)}
             >

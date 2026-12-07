@@ -66,7 +66,7 @@ const BEHAVIOR = {
 const EMPTY_BOARD = {
   columns: [],
   cards: [],
-  swept: [],
+  swept: null,
   archived: [],
 };
 
