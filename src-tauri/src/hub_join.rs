@@ -1049,7 +1049,7 @@ pub fn reconnect_pass_with(
             || sync_meta
                 .last_sync_at
                 .is_none_or(|at| now.saturating_sub(at) >= SYNC_EVERY.as_millis() as u64);
-        let (due, need_card) = {
+        let (due, need_card, connected) = {
             let s = sends();
             let Some(st) = s.states.get(&rec.hub_id) else {
                 continue;
@@ -1058,9 +1058,13 @@ pub fn reconnect_pass_with(
             let card_due = st
                 .last_card_sent_ms
                 .is_none_or(|at| now.saturating_sub(at) >= SEND_EVERY.as_millis() as u64);
-            (due, card_due)
+            (
+                due,
+                card_due,
+                st.status == nyx_core::fleet_reconnect::LinkStatus::Connected,
+            )
         };
-        if !due && !sync_due {
+        if !due && !(sync_due && connected) {
             continue;
         }
         let Some(token) = load_token_for(&rec.hub_id) else {
@@ -1238,6 +1242,18 @@ enum SyncOutcome {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn validate_pull_min_epoch(local_epoch: u64, claimed_epoch: Option<u64>) -> Result<u64, String> {
+    let min_epoch = local_epoch.max(1);
+    if let Some(epoch) = claimed_epoch {
+        if epoch < min_epoch {
+            return Err(format!(
+                "Peer sync epoch {epoch} cannot downgrade past {min_epoch}."
+            ));
+        }
+    }
+    Ok(min_epoch)
+}
+
 fn sync_peer_at_endpoint(
     config_dir: &Path,
     record: &PeerIdentityRecord,
@@ -1299,10 +1315,8 @@ fn sync_peer_at_endpoint(
             _ => refusal(pull_status, &pull_body),
         });
     }
-    let sync_epoch = pull_body["syncEpoch"]
-        .as_u64()
-        .unwrap_or_else(|| meta.sync_epoch.max(1))
-        .max(1);
+    let claimed_epoch = pull_body["syncEpoch"].as_u64();
+    let min_epoch = validate_pull_min_epoch(meta.sync_epoch, claimed_epoch)?;
     let next_cursor = pull_body["nextCursor"]
         .as_u64()
         .unwrap_or(meta.remote_cursor);
@@ -1317,8 +1331,9 @@ fn sync_peer_at_endpoint(
         seq: env.seq,
     };
     let delta = store
-        .open_sealed_delta(&env, &root_key, sync_epoch, &aad)
+        .open_sealed_delta(&env, &root_key, min_epoch, &aad)
         .map_err(|e| e.to_string())?;
+    let sync_epoch = claimed_epoch.unwrap_or(min_epoch).max(env.epoch).max(min_epoch);
     match store.merge_delta(&delta, now_ms) {
         Ok(_) => {}
         Err(nyx_core::amr::AmrError::Paused(why)) => {
@@ -1331,6 +1346,7 @@ fn sync_peer_at_endpoint(
     let skills_dir = config_dir.join("skills");
     if !delta.skills.is_empty() {
         let report = nyx_core::skill::merge_sync_skills(&skills_dir, &delta.skills)?;
+        nyx_agent::invalidate_discover_cache();
         meta.quarantined_skills
             .retain(|name| nyx_core::skill::skill_quarantine_reason(&skills_dir, name).is_some());
         for name in report.quarantined_names {
@@ -2724,6 +2740,29 @@ mod tests {
         reconnect_pass_with(&peer_cfg, &c, future_now, &[], &[]);
         assert_eq!(fleet_links(&peer_cfg)[0].sync_state, "synced");
         assert!(!hub_store.recall("Offline queued note").is_empty());
+
+        // Downgraded pull syncEpoch below local meta.sync_epoch must be rejected.
+        assert!(validate_pull_min_epoch(2, Some(1)).is_err());
+        assert_eq!(validate_pull_min_epoch(2, Some(3)).unwrap(), 2);
+
+        // A backed-off offline_queued peer whose next_due_ms is in the future must not be probed early.
+        update_peer_sync_meta(&peer_cfg, &hub_id, |m| {
+            m.sync_state = "offline_queued".into();
+        });
+        {
+            let mut s = sends();
+            if let Some(st) = s.states.get_mut(&hub_id) {
+                st.status = nyx_core::fleet_reconnect::LinkStatus::Reconnecting;
+                st.attempt = 2;
+                st.next_due_ms = future_now + 60_000;
+            }
+        }
+        reconnect_pass_with(&peer_cfg, &c, future_now + 100, &[], &[]);
+        assert_eq!(
+            fleet_links(&peer_cfg)[0].sync_state,
+            "offline_queued",
+            "backed-off peer must wait for next_due_ms instead of bypassing backoff"
+        );
 
         unpair_peer(&peer_cfg, &hub_id).unwrap();
         assert!(!sync_cursors_path(&peer_cfg).exists());
