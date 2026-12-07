@@ -160,7 +160,8 @@ describe("composer attachments", () => {
     api.stageAttachment.mockRejectedValue("huge.png: file is too large");
     render(<Chat onOpenSettings={() => {}} />);
     paste([new File(["x"], "huge.png", { type: "image/png" })]);
-    expect(await screen.findByRole("status")).toHaveTextContent("huge.png: file is too large");
+    const refuse = await screen.findByText(/huge\.png: file is too large/);
+    expect(refuse).toHaveAttribute("role", "status");
     expect(screen.queryByRole("button", { name: "Remove huge.png" })).toBeNull();
   });
 
@@ -178,7 +179,8 @@ describe("composer attachments", () => {
     render(<Chat onOpenSettings={() => {}} remote />);
     expect(screen.queryByRole("button", { name: "Attach files" })).toBeNull();
     paste([new File([new Uint8Array(700 * 1024 + 1)], "big.txt")]);
-    expect(await screen.findByRole("status")).toHaveTextContent(`big.txt ${REMOTE_TOO_BIG}`);
+    const bigNote = await screen.findByText(`big.txt ${REMOTE_TOO_BIG}`);
+    expect(bigNote).toHaveAttribute("role", "status");
     expect(api.stageAttachment).not.toHaveBeenCalled();
   });
 
@@ -191,7 +193,10 @@ describe("composer attachments", () => {
     render(<Chat onOpenSettings={() => {}} />);
     await userEvent.click(screen.getByRole("button", { name: "Attach files" }));
     expect(await screen.findByText("File a.txt")).toBeVisible();
-    expect(screen.getByRole("status")).toHaveTextContent("tool.exe: file type is not supported");
+    expect(screen.getByText(/tool\.exe: file type is not supported/)).toHaveAttribute(
+      "role",
+      "status",
+    );
 
     await waitFor(() => expect(api.drop).not.toBeNull());
     api.drop?.(["/home/user/b.txt"]);
@@ -204,7 +209,8 @@ describe("composer attachments", () => {
     api.stageAttachment.mockImplementation(() => Promise.resolve(staged(`f${n++}.txt`)));
     render(<Chat onOpenSettings={() => {}} />);
     paste(Array.from({ length: 11 }, (_, i) => new File(["x"], `f${i}.txt`)));
-    expect(await screen.findByRole("status")).toHaveTextContent("f10.txt: too many attachments");
+    const capNote = await screen.findByText(/f10\.txt: too many attachments/);
+    expect(capNote).toHaveAttribute("role", "status");
     expect(api.stageAttachment).toHaveBeenCalledTimes(10);
     expect(screen.getByRole("button", { name: "too many attachments" })).toBeDisabled();
   });

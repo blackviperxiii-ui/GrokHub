@@ -1041,8 +1041,6 @@ export interface ChatTab {
   deletedAt?: number;
 }
 
-export type HangoutMode = "talk" | "type";
-
 /** Live tabs under the title bar (not archived, not soft-deleted). */
 export function listChatTabs(): Promise<ChatTab[]> {
   return invoke<ChatTab[]>("list_chat_tabs");
@@ -1088,14 +1086,6 @@ export function chatTabRestoreDeleted(id: string): Promise<ChatTab> {
 /** Clear chat: deletes the chat, or on Main swaps in an empty Main and returns it. */
 export function clearChat(id: string): Promise<Transcript | null> {
   return invoke<Transcript | null>("clear_chat", { id });
-}
-
-export function getHangoutMode(): Promise<HangoutMode> {
-  return invoke<HangoutMode>("get_hangout_mode");
-}
-
-export function setHangoutMode(mode: HangoutMode): Promise<HangoutMode> {
-  return invoke<HangoutMode>("set_hangout_mode", { mode });
 }
 
 /** A chat export on disk (src-tauri/src/export.rs). Open and Show in folder

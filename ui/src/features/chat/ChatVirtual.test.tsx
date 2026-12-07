@@ -8,7 +8,6 @@ const { api, markdownRenderCounts, chatListeners } = vi.hoisted(() => ({
     getStartChat: vi.fn(),
     getSettings: vi.fn(),
     getBehavior: vi.fn(),
-    getHangoutMode: vi.fn(),
     getQueue: vi.fn(),
     helperQuestions: vi.fn(),
     loadChat: vi.fn(),
@@ -152,7 +151,6 @@ describe("Chat message list virtualization", () => {
     api.getBehavior.mockResolvedValue({
       behavior: { autocomplete: false, composerGlow: false },
     });
-    api.getHangoutMode.mockResolvedValue("type");
     api.getQueue.mockResolvedValue({ items: [], todos: [] });
     api.helperQuestions.mockResolvedValue([]);
     api.sendChat.mockImplementation(() => new Promise(() => {}));

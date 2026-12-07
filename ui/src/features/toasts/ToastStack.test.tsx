@@ -3,7 +3,8 @@ import { act, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { NO_NOTICES, pushNotice, spendAction, type Notices } from "../../notices";
-import toastCss from "./Toasts.css?raw";
+import rawToastCss from "./Toasts.css?raw";
+const toastCss = rawToastCss.replace(/\r\n/g, "\n");
 import { ToastStack } from "./ToastStack";
 
 beforeEach(() => vi.useFakeTimers({ shouldAdvanceTime: true }));

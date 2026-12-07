@@ -1077,10 +1077,6 @@ export function initScript(theme = "ops-dark") {
         case "episode_halt":
         case "episode_dismiss":
           return null;
-        case "get_hangout_mode":
-          return "type";
-        case "set_hangout_mode":
-          return (args && args.mode) || "type";
         case "composer_ghost_suggest":
           return "";
         case "auto_setup":
@@ -1123,6 +1119,8 @@ export function initScript(theme = "ops-dark") {
         case "get_meetings":
           return { consent: { join: false, record: false }, live: null, past: [], hits: [], query: "" };
         case "list_automations":
+        case "list_automation_blueprints":
+        case "list_suggested_automations":
         case "list_connectors":
         case "list_skills":
         case "list_agents":

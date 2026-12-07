@@ -89,8 +89,6 @@ vi.mock("../../api", () => ({
     Promise.resolve({ board: { today: [], mine: [], suggested: [], season: { label: "", done: 0, trophies: [], badges: [] } } }),
   ),
   codeSessionPlan: vi.fn(() => Promise.resolve(null)),
-  getHangoutMode: vi.fn(() => Promise.resolve("type" as const)),
-  setHangoutMode: vi.fn(),
   listChatTabs: api.listChatTabs,
   listArchivedChats: vi.fn(() => Promise.resolve([])),
   listDeletedChats: vi.fn(() => Promise.resolve([])),
