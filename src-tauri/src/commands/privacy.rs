@@ -178,7 +178,9 @@ pub(crate) async fn diagnostics_save(
 ) -> Result<diagnostics::Saved, String> {
     capabilities::needs(capabilities::current().plugins, "Diagnostics")?;
     let dir = state.config_dir.clone();
-    off_main(move || diagnostics::save(&dir)).await?
+    let mut saved = off_main(move || diagnostics::save(&dir)).await??;
+    saved.token = state.saves.keep(std::path::PathBuf::from(&saved.path));
+    Ok(saved)
 }
 
 /// Settings → Error reports: list grouped by fingerprint.
