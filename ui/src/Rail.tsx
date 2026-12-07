@@ -104,7 +104,7 @@ export function Rail({
     const open = !folded.has(section.id);
     return (
       <div key={section.id} className="rail-section" data-section={section.id}>
-        <Tooltip label={section.label} placement="right">
+        <Tooltip label={section.label} placement={phoneRail ? "top" : "right"} touchHold={!phoneRail}>
           <button
             type="button"
             className="rail-section-toggle"
@@ -135,7 +135,7 @@ export function Rail({
           : "Right-click to pin.";
     const label = VIEW_LABELS[name];
     return (
-      <Tooltip key={name} label={label} placement="right">
+      <Tooltip key={name} label={label} placement={phoneRail ? "top" : "right"} touchHold={!phoneRail}>
         <button
           type="button"
           aria-description={pinHint}
@@ -166,7 +166,7 @@ export function Rail({
         {pinnedTop.map((name) => renderItem(name))}
         {primary.map(renderSection)}
         {overflow.length > 0 && (
-          <Tooltip label="More" placement="right">
+          <Tooltip label="More" placement={phoneRail ? "top" : "right"} touchHold={!phoneRail}>
             <button
               type="button"
               className="rail-more"
@@ -201,7 +201,7 @@ export function Rail({
         {rail.includes("settings") && renderItem("settings")}
         {profile &&
           (onProfile ? (
-            <Tooltip label={profile.shownName} placement="right">
+            <Tooltip label={profile.shownName} placement={phoneRail ? "top" : "right"} touchHold={!phoneRail}>
               <button
                 type="button"
                 className="rail-avatar"
@@ -212,7 +212,7 @@ export function Rail({
               </button>
             </Tooltip>
           ) : (
-            <Tooltip label={profile.shownName} placement="right">
+            <Tooltip label={profile.shownName} placement={phoneRail ? "top" : "right"} touchHold={!phoneRail}>
               <span className="rail-avatar" role="img" aria-label={profile.shownName}>
                 <Avatar profile={profile} className="rail-avatar-face" />
               </span>

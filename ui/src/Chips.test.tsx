@@ -134,12 +134,8 @@ describe("QuickChips", () => {
     expect(Math.abs(chipCenter - stripCenter)).toBeLessThanOrEqual(1);
   });
 
-  it("keeps the chip strip snug under the Hangout divider on the 8px gap", () => {
-    // Order 0.0904: divider moved to .hangout-header; open/reserve margin is 0
-    // so `.chat { gap: 8px }` is the only space under the line.
-    expect(stylesCss).toMatch(
-      /\.hangout-header\s*\{[^}]*border-bottom:\s*1px solid var\(--red-dim\)/s,
-    );
+  it("keeps the chip strip snug under the chat tabs on the 8px gap", () => {
+    expect(stylesCss).toMatch(/\.chat-tabs\s*\{[^}]*padding:\s*0 0 8px/s);
     expect(stylesCss).not.toMatch(
       /\.chat-tabs\s*\{[^}]*border-bottom:\s*1px solid/s,
     );
@@ -157,8 +153,8 @@ describe("QuickChips", () => {
           className="chat"
           style={{ display: "flex", flexDirection: "column", gap: 8, width: 480 }}
         >
-          <div className="hangout-header" style={{ height: 48, borderBottom: "1px solid #333" }}>
-            Hangout
+          <div className="chat-tabs" style={{ height: 48 }}>
+            Main
           </div>
           <QuickChips
             chips={[{ id: "a", label: "Quick brief" }, { id: "b", label: "Set a night job" }]}
@@ -170,7 +166,7 @@ describe("QuickChips", () => {
       );
     }
     const { container } = render(<Frame />);
-    const hangout = container.querySelector(".hangout-header") as HTMLElement;
+    const hangout = container.querySelector(".chat-tabs") as HTMLElement;
     const strip = container.querySelector(".quick-chips") as HTMLElement;
     Object.defineProperty(hangout, "getBoundingClientRect", {
       value: () => ({

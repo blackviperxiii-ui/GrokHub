@@ -75,8 +75,6 @@ const api = vi.hoisted(() => ({
   replyPick: vi.fn(() => Promise.resolve()),
   listChats: vi.fn(() => Promise.resolve([])),
   goalAct: vi.fn(() => Promise.resolve({ board: { today: [], mine: [], suggested: [], season: { label: "", done: 0, trophies: [], badges: [] } } })),
-  getHangoutMode: vi.fn(() => Promise.resolve("type" as const)),
-  setHangoutMode: vi.fn((mode: "talk" | "type") => Promise.resolve(mode)),
   listChatTabs: vi.fn(() => Promise.resolve([])),
   listArchivedChats: vi.fn(() => Promise.resolve([])),
   listDeletedChats: vi.fn(() => Promise.resolve([])),
@@ -152,8 +150,6 @@ vi.mock("./api", () => ({
   listChats: api.listChats,
   goalAct: api.goalAct,
   codeSessionPlan: api.codeSessionPlan,
-  getHangoutMode: api.getHangoutMode,
-  setHangoutMode: api.setHangoutMode,
   listChatTabs: api.listChatTabs,
   listArchivedChats: api.listArchivedChats,
   listDeletedChats: api.listDeletedChats,
@@ -473,7 +469,6 @@ describe("Chat", () => {
     await userEvent.type(box, "keep me in the box");
     await waitFor(() => expect(api.getSettings).toHaveBeenCalled());
     expect(screen.queryByRole("group", { name: "Hangout mode" })).toBeNull();
-    expect(api.getHangoutMode).not.toHaveBeenCalled();
     expect(screen.getByRole("button", { name: "Talk hands-free and hear the reply" })).toBeVisible();
     expect(box).toHaveValue("keep me in the box");
   });

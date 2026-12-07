@@ -312,9 +312,9 @@
 }
 
 .automations.page-shell :is(input, button, select, textarea):focus-visible {
-  outline: 2px solid var(--red);
+  outline: 2px solid transparent;
   outline-offset: 2px;
-  box-shadow: 0 0 0 4px color-mix(in srgb, var(--red) 14%, transparent);
+  box-shadow: var(--ring);
 }
 
 .auto-skel-grid {

@@ -235,6 +235,7 @@ export function Skills({
   const [storeBusy, setStoreBusy] = useState(false);
   const [storeFailed, setStoreFailed] = useState(false);
   const [storeActing, setStoreActing] = useState<string | null>(null);
+  const [acting, setActing] = useState(false);
 
   useEffect(() => {
     if (making) newNameRef.current?.focus();
@@ -310,77 +311,73 @@ export function Skills({
     }
   }
 
-  async function switchSkill(row: SkillRow, on: boolean) {
+  async function runRowAction(fn: () => Promise<void>) {
+    if (acting) return;
+    setActing(true);
     try {
-      setRows((await setSkillOn(row.name, on)).rows);
-      clear();
+      await fn();
     } catch (err) {
       fail(err);
+    } finally {
+      setActing(false);
     }
+  }
+
+  async function switchSkill(row: SkillRow, on: boolean) {
+    await runRowAction(async () => {
+      setRows((await setSkillOn(row.name, on)).rows);
+      clear();
+    });
   }
 
   async function archiveRow(row: SkillRow) {
-    try {
+    await runRowAction(async () => {
       setRows((await archiveSkill(row.name)).rows);
       setEdit((open) => (open?.name === row.name ? null : open));
       ok(`Archived ${row.name}. Restore anytime — the files stay.`);
-    } catch (err) {
-      fail(err);
-    }
+    });
   }
 
   async function restoreRow(row: SkillRow) {
-    try {
+    await runRowAction(async () => {
       setRows((await restoreSkill(row.name)).rows);
       ok(`Restored ${row.name}.`);
-    } catch (err) {
-      fail(err);
-    }
+    });
   }
 
   async function removeChatRow(row: SkillRow) {
-    try {
+    await runRowAction(async () => {
       setRows((await removeChatSkill(row.name)).rows);
       ok(`Removed ${row.name}. Restore it below anytime.`);
-    } catch (err) {
-      fail(err);
-    }
+    });
   }
 
   async function restoreChatRow(row: SkillRow) {
-    try {
+    await runRowAction(async () => {
       setRows((await restoreChatSkill(row.name)).rows);
       ok(`Restored ${row.name}.`);
-    } catch (err) {
-      fail(err);
-    }
+    });
   }
 
   async function pinRow(row: SkillRow, pinned: boolean) {
-    try {
+    await runRowAction(async () => {
       setRows((await setSkillPinned(row.name, pinned)).rows);
       clear();
-    } catch (err) {
-      fail(err);
-    }
+    });
   }
 
   async function lockRow(row: SkillRow, locked: boolean) {
-    try {
+    await runRowAction(async () => {
       setRows((await setSkillLocked(row.name, locked)).rows);
       clear();
-    } catch (err) {
-      fail(err);
-    }
+    });
   }
 
   async function flipCurator(enabled: boolean) {
-    try {
+    await runRowAction(async () => {
       setRows((await setSkillCuratorEnabled(enabled)).rows);
       ok(enabled ? "Skill curator on." : "Skill curator off.");
-    } catch (err) {
-      fail(err);
-    }
+    });
   }
 
   async function saveNew(event: FormEvent) {
@@ -902,6 +899,12 @@ export function Skills({
               Try again
             </button>
           </div>
+        </section>
+      )}
+      {!remote && store && store.items.length === 0 && (
+        <section className="skill-group store-section" aria-label="Skill & pack store">
+          <h3>Skill & pack store</h3>
+          <p className="note">No store packs available right now.</p>
         </section>
       )}
       {!remote && store && store.items.length > 0 && (

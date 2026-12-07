@@ -1292,3 +1292,13 @@
 .diff-text.diff-none {
   background: color-mix(in srgb, var(--muted) 6%, transparent);
 }
+
+@media (max-width: 600px) {
+  .code-tab.page-shell {
+    padding-block-end: calc(var(--tabbar, 52px) + var(--space-16));
+  }
+
+  .code-tab.page-shell .code-side-tabs [role="tab"] {
+    min-block-size: 40px;
+  }
+}

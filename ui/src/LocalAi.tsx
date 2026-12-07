@@ -221,7 +221,7 @@ export function LocalAi({
       }));
       if (event.message) setNote({ text: event.message, error: event.error !== null });
       if (event.state === "ready" || event.state === "missing") {
-        void getLocalAi().then(show).catch(() => undefined);
+        void getLocalAi().then((next) => refresh(next)).catch(() => undefined);
       }
     }).then((unlisten) => {
       if (dropped) unlisten();
@@ -242,7 +242,7 @@ export function LocalAi({
       setDraftState(event.state);
       if (event.message) setNote({ text: event.message, error: event.error !== null });
       if (event.state !== "downloading") {
-        void getLocalAi().then(show).catch(() => undefined);
+        void getLocalAi().then((next) => refresh(next)).catch(() => undefined);
       }
     }).then((unlisten) => {
       if (dropped) unlisten();

@@ -22,7 +22,6 @@ pub const TRASH_RETAIN_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 
 const STORE_FILE: &str = "shell-chat-tabs.json";
 
-pub const BAD_MODE: &str = "Hangout mode is talk or type.";
 pub const NOT_ARCHIVED: &str = "That chat is not archived.";
 pub const NOT_DELETED: &str = "That chat is not in Recently deleted.";
 pub const ALREADY_ARCHIVED: &str = "That chat is already archived.";
@@ -33,31 +32,6 @@ pub const MAIN_TITLE: &str = "Main";
 pub const MAIN_FIXED: &str =
     "Main always stays: it can't be archived, deleted, renamed or unpinned. Clear empties it.";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "lowercase")]
-pub enum HangoutMode {
-    #[default]
-    Type,
-    Talk,
-}
-
-impl HangoutMode {
-    pub fn parse(raw: &str) -> Result<Self, String> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "type" => Ok(Self::Type),
-            "talk" => Ok(Self::Talk),
-            _ => Err(BAD_MODE.into()),
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Type => "type",
-            Self::Talk => "talk",
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct TabMeta {
@@ -67,26 +41,14 @@ struct TabMeta {
     deleted_at: Option<u64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct Store {
-    #[serde(default)]
-    hangout_mode: HangoutMode,
     #[serde(default)]
     tabs: HashMap<String, TabMeta>,
     /// The Main chat's session id; none until the first launch makes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     main_id: Option<String>,
-}
-
-impl Default for Store {
-    fn default() -> Self {
-        Self {
-            hangout_mode: HangoutMode::Type,
-            tabs: HashMap::new(),
-            main_id: None,
-        }
-    }
 }
 
 /// One row on the tab strip or a restore menu.
@@ -536,18 +498,6 @@ fn purge_expired(config_dir: &Path, store: &mut Store, now_ms: u64) -> Result<Ve
     Ok(purged)
 }
 
-pub fn get_hangout_mode(config_dir: &Path) -> HangoutMode {
-    load_store(config_dir).hangout_mode
-}
-
-pub fn set_hangout_mode(config_dir: &Path, mode: HangoutMode) -> Result<HangoutMode, String> {
-    let _lock = store_lock();
-    let mut store = load_store(config_dir);
-    store.hangout_mode = mode;
-    save_store(config_dir, &store)?;
-    Ok(mode)
-}
-
 fn tidy_meta(store: &mut Store, id: &str) {
     let empty = store
         .tabs
@@ -874,18 +824,6 @@ mod tests {
             .join(format!("{fresh}.jsonl"))
             .is_file());
         assert_eq!(main_id(&config).as_deref(), Some("shell-main-71"));
-    }
-
-    #[test]
-    fn hangout_mode_round_trips() {
-        let config = temp_dir("hangout");
-        assert_eq!(get_hangout_mode(&config), HangoutMode::Type);
-        assert_eq!(
-            set_hangout_mode(&config, HangoutMode::Talk).expect("set"),
-            HangoutMode::Talk
-        );
-        assert_eq!(get_hangout_mode(&config), HangoutMode::Talk);
-        assert!(HangoutMode::parse("nope").is_err());
     }
 
     #[test]

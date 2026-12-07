@@ -10,6 +10,13 @@
   width: 100%;
 }
 
+@media (max-width: 600px) {
+  .rail .gh-tooltip-anchor {
+    width: auto;
+    flex: none;
+  }
+}
+
 .gh-tooltip {
   z-index: 40;
   max-width: min(280px, calc(100vw - 16px));

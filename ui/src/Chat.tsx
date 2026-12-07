@@ -90,6 +90,7 @@ import { displayText } from "./md";
 import { appendDraft, MAX_MS, Mic, REMOTE_MAX_MS } from "./Mic";
 import { fetchRemoteTtsAudio } from "./transport";
 import { Loading } from "./features/loading/Loading";
+import VoiceProvider from "./features/voice/VoiceProvider";
 import { useChatVoice } from "./features/voice/voiceContext";
 
 import { ElicitCard, type ElicitItem } from "./Modes";
@@ -1793,16 +1794,12 @@ const MemoLogItemRow = memo(function MemoLogItemRow({
  * Chat tab's Clear chat, already confirmed; a new `n` deletes the open chat's
  * saved history for good and starts a new one. On the desktop
  * the chat open at the last close comes back on mount. */
-const VoiceProvider = lazy(() => import("./features/voice/VoiceProvider"));
-
 export function Chat(props: Parameters<typeof ChatInner>[0]) {
   if (props.remote) return <ChatInner {...props} />;
   return (
-    <Suspense fallback={<Loading />}>
-      <VoiceProvider>
-        <ChatInner {...props} />
-      </VoiceProvider>
-    </Suspense>
+    <VoiceProvider>
+      <ChatInner {...props} />
+    </VoiceProvider>
   );
 }
 
@@ -2912,7 +2909,7 @@ function ChatInner({
     if (!findOpen) snapToEnd();
   });
   /** Re-snap after virtual measure / late layout while still following. */
-  const scheduleFollowSnap = useEffectEvent(() => {
+  function runFollowSnap() {
     if (findOpen || !followingRef.current) return;
     snapping.current = true;
     if (virtualRows.length > 0) {
@@ -2963,6 +2960,9 @@ function ChatInner({
         }
       });
     });
+  }
+  const scheduleFollowSnap = useEffectEvent(() => {
+    runFollowSnap();
   });
   const shouldSnapOnResume = useEffectEvent(() => !findOpen && followingRef.current);
   useLayoutEffect(() => {
@@ -4056,7 +4056,7 @@ function ChatInner({
           const shrank = lastLogHeight.current > 0 && el.clientHeight < lastLogHeight.current;
           lastLogHeight.current = el.clientHeight;
           if (shrank && followingRef.current) {
-            scheduleFollowSnap();
+            runFollowSnap();
             return;
           }
           const atEnd = atLogEnd(el);
@@ -4069,7 +4069,7 @@ function ChatInner({
           if (userScrollIntent.current) {
             setFollowingLatest(false);
           } else if (followingRef.current) {
-            scheduleFollowSnap();
+            runFollowSnap();
           }
         }}
       >
@@ -4176,7 +4176,7 @@ function ChatInner({
           className="jump-latest"
           onClick={() => {
             setFollowingLatest(true);
-            scheduleFollowSnap();
+            runFollowSnap();
           }}
         >
           {JUMP_TO_LATEST_LABEL}

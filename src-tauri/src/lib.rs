@@ -2798,22 +2798,6 @@ async fn delete_project_session(state: State<'_, ShellState>, id: String) -> Res
     Ok(())
 }
 
-#[tauri::command]
-async fn get_hangout_mode(state: State<'_, ShellState>) -> Result<chat_tabs::HangoutMode, String> {
-    let dir = state.config_dir.clone();
-    off_main(move || chat_tabs::get_hangout_mode(&dir)).await
-}
-
-#[tauri::command]
-async fn set_hangout_mode(
-    state: State<'_, ShellState>,
-    mode: String,
-) -> Result<chat_tabs::HangoutMode, String> {
-    let dir = state.config_dir.clone();
-    let parsed = chat_tabs::HangoutMode::parse(&mode)?;
-    off_main(move || chat_tabs::set_hangout_mode(&dir, parsed)).await?
-}
-
 /// Where History's Delete all is armed; the second click inside its window
 /// deletes (`history::delete_all`).
 static DELETE_ALL_ARM: Mutex<history::DeleteArm> = Mutex::new(history::DeleteArm::new());
@@ -7377,8 +7361,6 @@ pub fn run() {
             restore_project_session,
             delete_project_session,
             clear_chat,
-            get_hangout_mode,
-            set_hangout_mode,
             forget_message,
             stage_attachment,
             stage_attachment_paths,

@@ -1743,63 +1743,6 @@ span.profile-avatar {
   color: var(--text);
 }
 
-.hangout-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 4px 2px 8px;
-  /* Order 0.0904: the header divider sits under Hangout so chips can sit
-     snug on the 8px chat gap (no stacked margin above the strip). */
-  border-bottom: 1px solid var(--red-dim);
-  margin-bottom: 0;
-}
-
-.hangout-copy h2 {
-  margin: 0;
-  font-size: var(--font-prose);
-  font-weight: 600;
-}
-
-.hangout-copy p {
-  margin: 2px 0 0;
-  font-size: var(--font-caption);
-  color: var(--muted);
-}
-
-.hangout-modes {
-  display: flex;
-  gap: 8px;
-}
-
-/* TALK / TYPE: red outline tabs; the one on is a full red stroke on the open-tab fill. */
-.hangout-mode {
-  min-width: 64px;
-  min-height: 28px;
-  height: auto;
-  padding: 4px 12px;
-  border: 1px solid var(--red-dim);
-  border-radius: var(--radius-sm);
-  background: transparent;
-  color: var(--muted);
-  font-size: var(--font-body);
-  letter-spacing: 0.04em;
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .hangout-mode:hover:not(:disabled) {
-    border-color: var(--red);
-    color: var(--text);
-  }
-}
-
-.hangout-mode.on,
-.hangout-mode[aria-pressed="true"] {
-  color: var(--tab-open-text);
-  border-color: var(--red);
-  background: var(--tab-open-bg);
-}
-
 .log {
   flex: 1;
   min-width: 0;
@@ -1807,8 +1750,6 @@ span.profile-avatar {
   /* Backstop only: wide code, tables and media must shrink or scroll inside
      their own block, not widen this thread. */
   overflow-x: hidden;
-  /* Browser scroll anchoring fights pin-to-latest while virtual rows resize. */
-  overflow-anchor: none;
   display: flex;
   flex-direction: column;
   gap: 12px;
@@ -4198,8 +4139,8 @@ button.danger:not(:disabled)::before {
 .msg-speak-btn,
 .alerts-enable {
   min-height: 36px;
-  padding: 4px 10px;
-  font-size: 13px;
+  padding: 4px 12px;
+  font-size: var(--font-body);
 }
 
 .settings dl {
@@ -4276,13 +4217,13 @@ button.danger:not(:disabled)::before {
   display: block;
   border-radius: var(--radius-sm);
   background: var(--qr-bg);
-  padding: 6px;
+  padding: 8px;
 }
 
 .web-access-targets {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px;
+  gap: 8px;
 }
 
 .web-target-btn.active {
@@ -4293,7 +4234,7 @@ button.danger:not(:disabled)::before {
 
 .web-access-target-badge {
   display: inline-block;
-  padding: 1px 6px;
+  padding: 2px 8px;
   border: 1px solid var(--border);
   border-radius: var(--radius-xs);
   font-size: var(--font-caption);
@@ -6415,6 +6356,11 @@ th,
   overscroll-behavior: contain;
 }
 
+/* Browser scroll anchoring fights pin-to-latest while virtual rows resize. */
+.chat > .log {
+  overflow-anchor: none;
+}
+
 @media (min-width: 900px) {
   .log {
     scrollbar-gutter: stable;
@@ -7911,7 +7857,7 @@ button.primary:not(.quick-chip) {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
 }
 
 .badge.store-safe {
@@ -7923,7 +7869,7 @@ button.primary:not(.quick-chip) {
 .badge.store-installed {
   color: var(--muted);
   border: 1px solid var(--border);
-  padding: 4px 10px;
+  padding: 4px 12px;
   border-radius: 999px;
   line-height: var(--lh-caption);
   font-size: var(--font-caption);
@@ -9742,7 +9688,7 @@ fieldset.channel label {
 }
 
 .code-crumb > button {
-  padding: 2px 6px;
+  padding: 2px 8px;
   font: inherit;
   max-width: 12rem;
   overflow: hidden;
@@ -10080,7 +10026,7 @@ fieldset.channel label {
 .mic-privacy-indicator {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   font-size: var(--font-caption);
   white-space: nowrap;
 }
@@ -10088,8 +10034,8 @@ fieldset.channel label {
 .mic-privacy-badge {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 4px 10px;
+  gap: 8px;
+  padding: 4px 12px;
   border-radius: 999px;
   border: 1px solid color-mix(in srgb, var(--ok) 45%, var(--line));
   background: color-mix(in srgb, var(--ok) 12%, var(--surface));
@@ -11135,7 +11081,7 @@ fieldset.channel label {
 
 .channel-steps {
   margin: 4px 0 0;
-  padding-left: 18px;
+  padding-left: 16px;
   display: grid;
   gap: 4px;
   font-size: var(--font-caption);
@@ -11507,11 +11453,6 @@ fieldset.channel label {
 
   .page-head {
     margin-bottom: var(--space-4);
-  }
-
-  /* Hangout keeps the divider; do not add margin that floats chips away. */
-  .hangout-header {
-    margin-bottom: 0;
   }
 }
 
@@ -12233,7 +12174,7 @@ fieldset.channel label {
   width: 100%;
   max-width: none;
   box-sizing: border-box;
-  padding: 10px 12px;
+  padding: 8px 12px;
 }
 
 .needs-you-list {
@@ -12266,7 +12207,7 @@ fieldset.channel label {
 
 .needs-you-actions {
   display: flex;
-  gap: 6px;
+  gap: 8px;
   flex-shrink: 0;
 }
 
@@ -12833,11 +12774,7 @@ fieldset.channel label {
   outline-offset: 2px;
 }
 
-/* Chat Tabs & Hangout segmented control */
-.hangout-header {
-  border-bottom-color: color-mix(in srgb, var(--border) 50%, transparent);
-}
-
+/* Chat Tabs control */
 .chat-tab:not([aria-selected="true"]) {
   border-color: transparent;
   background: transparent;
@@ -12884,55 +12821,6 @@ fieldset.channel label {
     background: color-mix(in srgb, var(--red) 14%, var(--panel));
     color: var(--text);
     box-shadow: inset 0 -2px 0 var(--amber);
-  }
-}
-
-.hangout-modes {
-  display: inline-flex;
-  gap: 2px;
-  padding: 2px;
-  border-radius: var(--radius-sm);
-  background: var(--panel);
-  border: 1px solid color-mix(in srgb, var(--border) 80%, transparent);
-}
-
-.hangout-mode {
-  min-width: 60px;
-  min-height: 28px;
-  height: auto;
-  border-color: transparent;
-  border-radius: var(--radius-xs);
-  font-size: var(--font-caption);
-  font-weight: 600;
-  letter-spacing: 0.06em;
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .hangout-mode:not([aria-pressed="true"]):hover:not(:disabled) {
-    border-color: transparent;
-    background: var(--hover);
-    color: var(--text);
-  }
-}
-
-.hangout-mode.on,
-.hangout-mode[aria-pressed="true"] {
-  border-color: color-mix(in srgb, var(--red) 45%, transparent);
-}
-
-:root[data-theme="light"] .hangout-mode.on,
-:root[data-theme="light"] .hangout-mode[aria-pressed="true"] {
-  background: color-mix(in srgb, var(--red) 10%, var(--panel));
-  color: var(--text);
-  border-color: color-mix(in srgb, var(--red) 28%, var(--border));
-}
-
-@media (prefers-color-scheme: light) {
-  :root:not([data-theme]) .hangout-mode.on,
-  :root:not([data-theme]) .hangout-mode[aria-pressed="true"] {
-    background: color-mix(in srgb, var(--red) 10%, var(--panel));
-    color: var(--text);
-    border-color: color-mix(in srgb, var(--red) 28%, var(--border));
   }
 }
 
@@ -13367,19 +13255,6 @@ fieldset.channel label {
     height: auto;
   }
 
-  .chat-frame.page-shell .hangout-header {
-    padding: 2px 2px 4px;
-  }
-
-  .chat-frame.page-shell .hangout-copy p {
-    display: none;
-  }
-
-  .chat-frame.page-shell .hangout-mode {
-    min-height: 24px;
-    height: auto;
-  }
-
   .chat-frame.page-shell .activity-density {
     display: none;
   }
@@ -13425,10 +13300,10 @@ fieldset.channel label {
 
 
 
-/* Phones and narrow panes: the brand, the spacer and the window buttons keep
-   the first row, and every other top-bar control wraps onto a second row, so
-   nothing is pushed past the right edge or clipped. */
-@media (max-width: 600px) {
+/* Phones, narrow panes, and 200%-zoomed desktop windows: the brand, spacer,
+   and window buttons keep the first row, and every other top-bar control wraps
+   onto a second row cleanly without clipping status pills. */
+@media (max-width: 700px) {
   .topbar {
     flex-wrap: wrap;
     justify-content: flex-end;
@@ -13624,7 +13499,7 @@ fieldset.channel label {
     flex-direction: column;
     align-items: stretch;
     gap: 8px;
-    padding: 10px 12px;
+    padding: 8px 12px;
     border: 1px solid var(--border);
     border-radius: var(--radius-sm);
     background: var(--panel);
@@ -13656,7 +13531,7 @@ fieldset.channel label {
   .agents-head {
     flex-direction: column;
     align-items: stretch;
-    gap: 10px;
+    gap: 8px;
   }
 
   .agents-head .page-head {
@@ -13710,7 +13585,7 @@ fieldset.channel label {
     overflow-y: auto;
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: 8px;
     padding: 12px;
     background: var(--panel);
     border: 1px solid var(--border);
@@ -13744,7 +13619,7 @@ fieldset.channel label {
     min-height: 44px;
     height: auto;
     justify-content: flex-start;
-    gap: 10px;
+    gap: 8px;
     padding: 8px 12px;
   }
 
