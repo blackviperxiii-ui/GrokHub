@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock};
 use std::time::Duration;
 
 use nyx_core::fleet::MachineCard;
@@ -211,12 +211,18 @@ fn sends() -> std::sync::MutexGuard<'static, Sends> {
         .unwrap_or_else(|e| e.into_inner())
 }
 
-/// Held by join, leave and each send from start to end, so a send that
-/// began before Leave or a new join can't post after it or report into it.
-static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+/// Serializes operations targeting the same paired hub (`hub_id`), so
+/// background sync/heartbeat HTTP traffic for one peer never blocks
+/// `unpair_peer`, `leave`, `join`, or `sync_now` on another peer.
+static PEER_OP_LOCKS: LazyLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
-fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
-    ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner())
+fn peer_op_lock(key: &str) -> Arc<Mutex<()>> {
+    let mut map = PEER_OP_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    Arc::clone(
+        map.entry(key.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(()))),
+    )
 }
 
 /// Most of a hub's reply that is read: its answers are a few lines.
@@ -441,7 +447,8 @@ pub fn join_with_access(
                 .into(),
         );
     }
-    let _one = one_at_a_time();
+    let join_lock = peer_op_lock("__join__");
+    let _join_guard = join_lock.lock().unwrap_or_else(|e| e.into_inner());
     let code = code.trim();
     if code.is_empty() {
         return Err("Type the code the other computer shows under Sharing.".into());
@@ -649,7 +656,14 @@ pub fn join_with_access(
 /// The file goes first, so sending stops even when the keychain can't be
 /// reached; a token left there is replaced by the next join.
 pub fn leave(config_dir: &Path) -> Result<JoinView, String> {
-    let _one = one_at_a_time();
+    let prev = load(config_dir);
+    let lock_key = prev
+        .as_ref()
+        .map(|p| p.hub_id.as_str())
+        .filter(|id| !id.is_empty())
+        .unwrap_or("__leave__");
+    let op_lock = peer_op_lock(lock_key);
+    let _op_guard = op_lock.lock().unwrap_or_else(|e| e.into_inner());
     let prev = load(config_dir);
     match std::fs::remove_file(path(config_dir)) {
         Ok(()) => {}
@@ -686,7 +700,8 @@ pub fn leave(config_dir: &Path) -> Result<JoinView, String> {
 /// hub best-effort, removes it from `fleet-peers.json` (and `hub-join.json`
 /// when matching), and deletes its secret from the OS keychain.
 pub fn unpair_peer(config_dir: &Path, hub_id: &str) -> Result<Vec<FleetLinkView>, String> {
-    let _one = one_at_a_time();
+    let op_lock = peer_op_lock(hub_id);
+    let _op_guard = op_lock.lock().unwrap_or_else(|e| e.into_inner());
     let records = load_all_records(config_dir);
     let target = records.iter().find(|r| r.hub_id == hub_id).cloned();
     if let Some(rec) = &target {
@@ -795,7 +810,16 @@ pub fn fleet_links(config_dir: &Path) -> Vec<FleetLinkView> {
 
 /// Send `card` to the joined hub, if any, and keep how it went for the page.
 pub fn send(config_dir: &Path, card: &MachineCard, now: u64) {
-    let _one = one_at_a_time();
+    let Some(joined) = load(config_dir) else {
+        return;
+    };
+    let lock_key = if joined.hub_id.is_empty() {
+        "__leave__"
+    } else {
+        joined.hub_id.as_str()
+    };
+    let op_lock = peer_op_lock(lock_key);
+    let _op_guard = op_lock.lock().unwrap_or_else(|e| e.into_inner());
     let Some(joined) = load(config_dir) else {
         return;
     };
@@ -1025,7 +1049,6 @@ pub fn reconnect_pass_with(
     mdns_hits: &[NearbyShare],
     tailscale_peers: &[TailscalePeer],
 ) {
-    let _one = one_at_a_time();
     let records = load_all_records(config_dir);
     if records.is_empty() {
         return;
@@ -1041,6 +1064,10 @@ pub fn reconnect_pass_with(
         }
     }
     for mut rec in records {
+        let peer_lock = peer_op_lock(&rec.hub_id);
+        let Ok(_peer_guard) = peer_lock.try_lock() else {
+            continue;
+        };
         let sync_meta = load_sync_cursors(config_dir)
             .get(&rec.hub_id)
             .cloned()
@@ -1362,6 +1389,16 @@ fn sync_peer_at_endpoint(
         nyx_core::app_json::merge_safe_app_prefs(config_dir, &delta.prefs, now_ms)?;
     }
     meta.remote_cursor = next_cursor;
+    // Persist pull progress before attempting the push POST so a push failure
+    // never drops remote_cursor, sync_epoch, or quarantine updates on retry.
+    update_peer_sync_meta(config_dir, &record.hub_id, |m| {
+        m.remote_cursor = next_cursor;
+        m.sync_epoch = sync_epoch;
+        m.quarantined_skills = meta.quarantined_skills.clone();
+        if m.local_device_id.is_empty() {
+            m.local_device_id = device_id.clone();
+        }
+    });
 
     // 2. Push local AMR + skills + safe prefs if there is anything to share.
     let mut out_delta = store
@@ -1419,7 +1456,8 @@ pub fn sync_now(
     hub_id: &str,
     local_device_id: &str,
 ) -> Result<Vec<FleetLinkView>, String> {
-    let _one = one_at_a_time();
+    let op_lock = peer_op_lock(hub_id);
+    let _op_guard = op_lock.lock().unwrap_or_else(|e| e.into_inner());
     let now = nyx_core::now_ms();
     let records = load_all_records(config_dir);
     let mut rec = records

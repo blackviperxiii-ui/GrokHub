@@ -1,10 +1,11 @@
 //! Filesystem store. `at` does not create directories. `recall` never does either.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use nyx_proto::hub_sync::{
     AmrDelta, AmrMergeSummary, AmrSyncEdge, AmrSyncNode, AmrSyncTombstone, AMR_DELTA_CHUNK_ID,
@@ -71,6 +72,68 @@ const SYNC_DAY_MS: u64 = 24 * 60 * 60 * 1000;
 const SYNC_BACKUPS_DIR: &str = "sync-backups";
 const SYNC_BACKUP_PREFIX: &str = "sync-";
 const SYNC_META_FILE: &str = "sync-meta.json";
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+static ROOT_LOCKS: LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn normalize_root_key(path: &Path) -> PathBuf {
+    let resolved = if path.exists() {
+        fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    } else {
+        let mut tail = Vec::new();
+        let mut cur = path;
+        let base = loop {
+            if cur.exists() {
+                break fs::canonicalize(cur).unwrap_or_else(|_| cur.to_path_buf());
+            }
+            if let Some(name) = cur.file_name() {
+                tail.push(name.to_os_string());
+            } else {
+                break path.to_path_buf();
+            }
+            match cur.parent() {
+                Some(p) if !p.as_os_str().is_empty() => cur = p,
+                _ => break path.to_path_buf(),
+            }
+        };
+        let mut out = base;
+        for seg in tail.into_iter().rev() {
+            out.push(seg);
+        }
+        out
+    };
+    let mut clean = PathBuf::new();
+    for comp in resolved.components() {
+        match comp {
+            Component::CurDir => {}
+            _ => clean.push(comp.as_os_str()),
+        }
+    }
+    #[cfg(windows)]
+    {
+        return PathBuf::from(clean.to_string_lossy().to_ascii_lowercase());
+    }
+    #[cfg(not(windows))]
+    clean
+}
+
+fn root_mutex(root: &Path) -> Arc<Mutex<()>> {
+    let key = normalize_root_key(root);
+    let mut map = ROOT_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    Arc::clone(
+        map.entry(key)
+            .or_insert_with(|| Arc::new(Mutex::new(()))),
+    )
+}
+
+impl AmrStore {
+    fn with_root_lock<R>(&self, f: impl FnOnce() -> R) -> R {
+        let m = root_mutex(&self.root);
+        let _guard = m.lock().unwrap_or_else(|e| e.into_inner());
+        f()
+    }
+}
 
 /// Associated data for one sealed node: it can't be renamed to another id.
 fn node_aad(id: &str) -> String {
@@ -927,6 +990,15 @@ impl AmrStore {
         profile: &Profile,
         meta: &ContextMeta,
     ) -> Result<NodeId, AmrError> {
+        self.with_root_lock(|| self.remember_unchecked_with_meta_locked(draft, profile, meta))
+    }
+
+    fn remember_unchecked_with_meta_locked(
+        &self,
+        draft: &NodeDraft,
+        profile: &Profile,
+        meta: &ContextMeta,
+    ) -> Result<NodeId, AmrError> {
         if self.scratch {
             return Err(AmrError::Scratch);
         }
@@ -1011,33 +1083,7 @@ impl AmrStore {
         }
         // Temp + exclusive publish: create_new+write_all left an empty file visible
         // mid-write (Windows CI read trails before the body landed).
-        let tmp = path.with_file_name(format!(
-            ".{}.{}.tmp",
-            path.file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("node.md"),
-            std::process::id()
-        ));
-        let _ = fs::remove_file(&tmp);
-        let mut opts = OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            if draft.sensitivity.sealed() {
-                opts.mode(0o600);
-            }
-        }
-        let mut file = opts.open(&tmp).map_err(io_err)?;
-        file.write_all(bytes.as_bytes()).map_err(|err| {
-            let _ = fs::remove_file(&tmp);
-            io_err(err)
-        })?;
-        file.sync_all().map_err(|err| {
-            let _ = fs::remove_file(&tmp);
-            io_err(err)
-        })?;
-        drop(file);
+        let tmp = write_unique_temp(&path, bytes.as_bytes(), draft.sensitivity.sealed())?;
         publish_new_node(&tmp, &path).inspect_err(|_| {
             let _ = fs::remove_file(&tmp);
         })?;
@@ -1063,6 +1109,10 @@ impl AmrStore {
     /// tier. A sealed node is sealed again in memory: no plaintext reaches
     /// disk. A locked sealer writes nothing.
     pub(super) fn rewrite(&self, node: &Node) -> Result<(), AmrError> {
+        self.with_root_lock(|| self.rewrite_locked(node))
+    }
+
+    fn rewrite_locked(&self, node: &Node) -> Result<(), AmrError> {
         if self.scratch {
             return Err(AmrError::Scratch);
         }
@@ -1086,17 +1136,8 @@ impl AmrStore {
         } else {
             return Err(AmrError::MissingNode(id.as_str().to_string()));
         };
-        let tmp = path.with_extension(format!(
-            "{}.tmp",
-            path.extension().and_then(|e| e.to_str()).unwrap_or("md")
-        ));
-        fs::write(&tmp, bytes).map_err(io_err)?;
-        #[cfg(unix)]
-        if path.extension().and_then(|e| e.to_str()) == Some(SEALED_EXT) {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
-        }
-        replace_file(&tmp, &path)?;
+        let is_sealed = path.extension().and_then(|e| e.to_str()) == Some(SEALED_EXT);
+        write_atomic_file(&path, bytes.as_bytes(), is_sealed)?;
         if !node.sensitivity.sealed()
             && self.index_path().is_file()
             && !is_proposed(node)
@@ -1313,7 +1354,7 @@ impl AmrStore {
 
     /// Current local incremental sync cursor (`0` when no sync metadata exists yet).
     pub fn sync_cursor(&self) -> u64 {
-        read_sync_meta(&self.root).cursor
+        read_sync_meta(&self.root).map(|m| m.cursor).unwrap_or(0)
     }
 
     /// Sorted pre-merge backup folder names in `sync-backups/`.
@@ -1352,6 +1393,10 @@ impl AmrStore {
     /// Restore AMR `nodes/` and `edges/edges.jsonl` from a `sync-backups/<backup_name>`
     /// snapshot and rebuild `index.sqlite`. Returns `false` if the snapshot is missing.
     pub fn restore_sync_backup(&self, backup_name: &str) -> Result<bool, AmrError> {
+        self.with_root_lock(|| self.restore_sync_backup_locked(backup_name))
+    }
+
+    fn restore_sync_backup_locked(&self, backup_name: &str) -> Result<bool, AmrError> {
         if self.scratch {
             return Err(AmrError::Scratch);
         }
@@ -1399,7 +1444,7 @@ impl AmrStore {
             fs::remove_file(&dst_edges).map_err(io_err)?;
         }
         self.rebuild_sync_index()?;
-        let _ = self.refresh_sync_meta(wall_ms(), &BTreeMap::new(), &[]);
+        self.refresh_sync_meta_locked(wall_ms(), &BTreeMap::new(), &[])?;
         Ok(true)
     }
 
@@ -1421,7 +1466,18 @@ impl AmrStore {
         source_device_id: &str,
         now_ms: u64,
     ) -> Result<AmrDelta, AmrError> {
-        let meta = self.refresh_sync_meta(now_ms, &BTreeMap::new(), &[])?;
+        self.with_root_lock(|| {
+            let meta = self.refresh_sync_meta_locked(now_ms, &BTreeMap::new(), &[])?;
+            self.export_delta_since_at_with_meta(since_cursor, source_device_id, meta)
+        })
+    }
+
+    fn export_delta_since_at_with_meta(
+        &self,
+        since_cursor: u64,
+        source_device_id: &str,
+        meta: SyncMeta,
+    ) -> Result<AmrDelta, AmrError> {
         let mut nodes = Vec::new();
         for (id_str, node_meta) in &meta.nodes {
             if node_meta.rev <= since_cursor {
@@ -1564,6 +1620,10 @@ impl AmrStore {
     /// - Rolling pre-merge snapshots land in `sync-backups/` (7-day retention).
     /// - Local `index.sqlite` is rebuilt after any node/tombstone/pause change.
     pub fn merge_delta(&self, delta: &AmrDelta, now_ms: u64) -> Result<AmrMergeSummary, AmrError> {
+        self.with_root_lock(|| self.merge_delta_locked(delta, now_ms))
+    }
+
+    fn merge_delta_locked(&self, delta: &AmrDelta, now_ms: u64) -> Result<AmrMergeSummary, AmrError> {
         if self.scratch {
             return Err(AmrError::Scratch);
         }
@@ -1581,7 +1641,7 @@ impl AmrStore {
             return Ok(AmrMergeSummary::default());
         }
 
-        let current_meta = read_sync_meta(&self.root);
+        let current_meta = read_sync_meta(&self.root)?;
         let mut plan = MergePlan::default();
         let mut paused_overrides: BTreeMap<String, u64> = BTreeMap::new();
         let mut bump_tombstone_revs: Vec<String> = Vec::new();
@@ -1698,9 +1758,13 @@ impl AmrStore {
 
             let remote_wins_pause = (remote.paused_at_ms > local_paused_at)
                 || (remote.paused_at_ms == local_paused_at && remote.paused && !local.paused);
+            if remote.paused_at_ms > local_paused_at
+                || (remote.paused != local.paused && remote_wins_pause)
+            {
+                paused_overrides.insert(id_str.clone(), remote.paused_at_ms);
+            }
             if remote.paused != local.paused && remote_wins_pause {
                 plan.pauses.push((id, remote.paused));
-                paused_overrides.insert(id_str.clone(), remote.paused_at_ms);
             }
         }
 
@@ -1730,8 +1794,12 @@ impl AmrStore {
 
         let mut summary = AmrMergeSummary::default();
         if plan.is_empty() && new_edges.is_empty() {
-            if !bump_tombstone_revs.is_empty() {
-                let _ = self.refresh_sync_meta(now_ms, &paused_overrides, &bump_tombstone_revs)?;
+            if !bump_tombstone_revs.is_empty() || !paused_overrides.is_empty() {
+                let _ = self.refresh_sync_meta_locked(
+                    now_ms,
+                    &paused_overrides,
+                    &bump_tombstone_revs,
+                )?;
             }
             return Ok(summary);
         }
@@ -1807,7 +1875,7 @@ impl AmrStore {
         if index_dirty {
             self.rebuild_sync_index()?;
         }
-        self.refresh_sync_meta(now_ms, &paused_overrides, &bump_tombstone_revs)?;
+        self.refresh_sync_meta_locked(now_ms, &paused_overrides, &bump_tombstone_revs)?;
         Ok(summary)
     }
 
@@ -1902,32 +1970,36 @@ impl AmrStore {
         }
     }
 
-    fn refresh_sync_meta(
+    fn refresh_sync_meta_locked(
         &self,
         now_ms: u64,
         paused_overrides: &BTreeMap<String, u64>,
         bump_tombstones: &[String],
     ) -> Result<SyncMeta, AmrError> {
-        let mut meta = read_sync_meta(&self.root);
+        let mut meta = read_sync_meta(&self.root)?;
         let mut changed = false;
 
         let mut ids = BTreeSet::new();
-        if let Ok(read) = fs::read_dir(self.root.join("nodes")) {
-            for entry in read.flatten() {
-                let path = entry.path();
-                if matches!(
-                    path.extension().and_then(|e| e.to_str()),
-                    Some("md" | SEALED_EXT | TOMBSTONE_EXT)
-                ) && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
-                    && NodeId::parse(stem).is_ok()
-                {
-                    ids.insert(stem.to_string());
+        match fs::read_dir(self.root.join("nodes")) {
+            Ok(read) => {
+                for entry in read.flatten() {
+                    let path = entry.path();
+                    if matches!(
+                        path.extension().and_then(|e| e.to_str()),
+                        Some("md" | SEALED_EXT | TOMBSTONE_EXT)
+                    ) && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+                        && NodeId::parse(stem).is_ok()
+                    {
+                        ids.insert(stem.to_string());
+                    }
                 }
             }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(io_err(e)),
         }
 
-        for id_str in ids {
-            let Ok(id) = NodeId::parse(&id_str) else {
+        for id_str in &ids {
+            let Ok(id) = NodeId::parse(id_str) else {
                 continue;
             };
             let local = self.read_local_sync_state(&id);
@@ -1962,10 +2034,10 @@ impl AmrStore {
             );
             let tombstone_at_ms = local.tombstone.as_ref().map(|t| t.forgotten_at_ms);
 
-            let prev = meta.nodes.get(&id_str).cloned();
+            let prev = meta.nodes.get(id_str).cloned();
             if prev.as_ref().is_none_or(|p| p.fingerprint != fingerprint) {
                 meta.cursor = meta.cursor.saturating_add(1);
-                let paused_at_ms = if let Some(&override_ms) = paused_overrides.get(&id_str) {
+                let paused_at_ms = if let Some(&override_ms) = paused_overrides.get(id_str) {
                     override_ms
                 } else if let Some(ref p) = prev {
                     if p.paused != local.paused {
@@ -1997,7 +2069,21 @@ impl AmrStore {
                     },
                 );
                 changed = true;
+            } else if let Some(&override_ms) = paused_overrides.get(id_str)
+                && let Some(entry) = meta.nodes.get_mut(id_str)
+                && override_ms > entry.paused_at_ms
+            {
+                meta.cursor = meta.cursor.saturating_add(1);
+                entry.rev = meta.cursor;
+                entry.paused_at_ms = override_ms;
+                changed = true;
             }
+        }
+
+        let before_nodes = meta.nodes.len();
+        meta.nodes.retain(|k, _| ids.contains(k));
+        if meta.nodes.len() != before_nodes {
+            changed = true;
         }
 
         for id_str in bump_tombstones {
@@ -2010,13 +2096,20 @@ impl AmrStore {
             }
         }
 
+        let mut live_edges = BTreeSet::new();
         for edge in self.edges()? {
             let key = edge_key(&edge);
+            live_edges.insert(key.clone());
             if !meta.edges.contains_key(&key) {
                 meta.cursor = meta.cursor.saturating_add(1);
                 meta.edges.insert(key, meta.cursor);
                 changed = true;
             }
+        }
+        let before_edges = meta.edges.len();
+        meta.edges.retain(|k, _| live_edges.contains(k));
+        if meta.edges.len() != before_edges {
+            changed = true;
         }
 
         if changed
@@ -2079,12 +2172,14 @@ struct PlannedNodeWrite {
     is_new: bool,
 }
 
-fn read_sync_meta(root: &Path) -> SyncMeta {
+fn read_sync_meta(root: &Path) -> Result<SyncMeta, AmrError> {
     let path = root.join(SYNC_META_FILE);
-    let Ok(raw) = fs::read_to_string(path) else {
-        return SyncMeta::default();
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(SyncMeta::default()),
+        Err(err) => return Err(io_err(err)),
     };
-    serde_json::from_str(&raw).unwrap_or_default()
+    serde_json::from_str(&raw).map_err(|err| AmrError::Io(format!("corrupt {SYNC_META_FILE}: {err}")))
 }
 
 fn write_sync_meta(root: &Path, meta: &SyncMeta) -> Result<(), AmrError> {
@@ -2094,19 +2189,21 @@ fn write_sync_meta(root: &Path, meta: &SyncMeta) -> Result<(), AmrError> {
     write_atomic_file(&path, format!("{json}\n").as_bytes(), false)
 }
 
-fn write_atomic_file(path: &Path, bytes: &[u8], private_mode: bool) -> Result<(), AmrError> {
+fn write_unique_temp(path: &Path, bytes: &[u8], private_mode: bool) -> Result<PathBuf, AmrError> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(io_err)?;
     }
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_file_name(format!(
-        ".{}.{}.tmp",
+        ".{}.{}.{}.tmp",
         path.file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("amr"),
-        std::process::id()
+        std::process::id(),
+        seq,
     ));
     let mut opts = OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     if private_mode {
         use std::os::unix::fs::OpenOptionsExt;
@@ -2124,7 +2221,27 @@ fn write_atomic_file(path: &Path, bytes: &[u8], private_mode: bool) -> Result<()
         io_err(err)
     })?;
     drop(file);
-    fs::rename(&tmp, path).map_err(|err| {
+    Ok(tmp)
+}
+
+fn retry_windows_sharing<T>(mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    #[cfg(windows)]
+    {
+        for attempt in 0..5 {
+            match op() {
+                Err(err) if attempt < 4 && err.kind() == std::io::ErrorKind::PermissionDenied => {
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+                other => return other,
+            }
+        }
+    }
+    op()
+}
+
+fn write_atomic_file(path: &Path, bytes: &[u8], private_mode: bool) -> Result<(), AmrError> {
+    let tmp = write_unique_temp(path, bytes, private_mode)?;
+    retry_windows_sharing(|| fs::rename(&tmp, path)).map_err(|err| {
         let _ = fs::remove_file(&tmp);
         io_err(err)
     })
@@ -2353,38 +2470,17 @@ fn is_proposed(node: &Node) -> bool {
     node.tags.iter().any(|tag| tag == "proposed")
 }
 
-/// Replace `path` with `tmp`. std's rename replaces an existing file on
-/// Windows too, so there is never a moment with no file at `path`.
-fn replace_file(tmp: &Path, path: &Path) -> Result<(), AmrError> {
-    fs::rename(tmp, path).map_err(io_err)
-}
-
 /// Publish `tmp` as `path` only when `path` does not already exist.
 fn publish_new_node(tmp: &Path, path: &Path) -> Result<(), AmrError> {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
-        // hard_link fails if `path` exists; rename would replace and hide a race.
-        match fs::hard_link(tmp, path) {
+        // hard_link fails with AlreadyExists on both POSIX and Windows NTFS if `path`
+        // exists; fs::rename replaces an existing file on Windows too and would hide races.
+        match retry_windows_sharing(|| fs::hard_link(tmp, path)) {
             Ok(()) => {
                 let _ = fs::remove_file(tmp);
                 Ok(())
             }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                Err(AmrError::DuplicateId(
-                    path.file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("node")
-                        .to_string(),
-                ))
-            }
-            Err(err) => Err(io_err(err)),
-        }
-    }
-    #[cfg(windows)]
-    {
-        // Windows rename refuses to replace an existing destination.
-        match fs::rename(tmp, path) {
-            Ok(()) => Ok(()),
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
                 Err(AmrError::DuplicateId(
                     path.file_stem()
