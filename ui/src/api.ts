@@ -4198,6 +4198,7 @@ export interface DiagnosticsPreview {
 }
 
 export interface DiagnosticsSaved {
+  token: string;
   path: string;
   status: string;
 }

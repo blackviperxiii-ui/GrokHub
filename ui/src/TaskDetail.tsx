@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { getTaskDetail, type TaskDetail } from "./api";
-import { startPoll } from "./features/poll/startPoll";
+import { errorText } from "./errorText";
 import { useModalFocus } from "./ui";
 
 export const NO_STEPS = "No steps yet.";
@@ -9,6 +9,8 @@ export const LOADING_DETAIL = "Loading…";
 
 /** How often a running task's window reads its steps and result again. */
 export const DETAIL_POLL_MS = 2000;
+/** Maximum backoff between failed detail polls while open. */
+export const DETAIL_POLL_MAX_MS = 30000;
 
 /** A task's steps and result, read when the window opens and, while the task
  * still runs, every {@link DETAIL_POLL_MS}. Both are the task's own output,
@@ -36,23 +38,75 @@ export function TaskDetailWindow({
 
   useEffect(() => {
     let gone = false;
+    let timer: number | undefined;
+    let failures = 0;
+    let pausedByHide = false;
+
+    function clearTimer() {
+      if (timer !== undefined) {
+        window.clearTimeout(timer);
+        timer = undefined;
+      }
+    }
+
+    function scheduleNext() {
+      clearTimer();
+      if (gone || !live) return;
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+        pausedByHide = true;
+        return;
+      }
+      const delay = Math.min(DETAIL_POLL_MS * 2 ** failures, DETAIL_POLL_MAX_MS);
+      timer = window.setTimeout(() => {
+        if (gone) return;
+        if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+          pausedByHide = true;
+          return;
+        }
+        void read();
+      }, delay);
+    }
+
     function read() {
-      getTaskDetail(conversationId, taskId).then(
+      return getTaskDetail(conversationId, taskId).then(
         (next) => {
           if (gone) return;
+          failures = 0;
           setDetail(next);
           setNote(null);
+          scheduleNext();
         },
         (err) => {
-          if (!gone) setNote(String(err));
+          if (gone) return;
+          failures += 1;
+          const message = errorText(err);
+          setNote((prev) => (prev === message ? prev : message));
+          scheduleNext();
         },
       );
     }
-    read();
-    const stop = live ? startPoll(read, { intervalMs: DETAIL_POLL_MS }) : undefined;
+
+    function onVisibility() {
+      if (typeof document === "undefined" || !live) return;
+      if (document.visibilityState === "hidden") {
+        pausedByHide = true;
+        clearTimer();
+      } else if (pausedByHide) {
+        pausedByHide = false;
+        void read();
+      }
+    }
+
+    void read();
+    if (live && typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisibility);
+    }
     return () => {
       gone = true;
-      stop?.();
+      clearTimer();
+      if (live && typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisibility);
+      }
     };
   }, [conversationId, taskId, live]);
 
@@ -90,7 +144,7 @@ export function TaskDetailWindow({
           </p>
         )}
         {note && (
-          <p className="error" role="alert">
+          <p className="error" role={detail ? "status" : "alert"}>
             {note}
           </p>
         )}
