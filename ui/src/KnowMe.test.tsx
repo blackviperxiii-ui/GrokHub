@@ -62,13 +62,21 @@ describe("KnowMe", () => {
   it("lists signals, the last scan and each tag with where it came from", async () => {
     render(<KnowMe />);
     const signals = within(await screen.findByRole("list", { name: "What it looks at" }));
-    expect(signals.getByRole("switch", { name: "Game library" })).toBeChecked();
-    expect(signals.getByRole("switch", { name: "Dev tools" })).not.toBeChecked();
+    const gameSwitch = signals.getByRole("switch", { name: "Game library" });
+    const devSwitch = signals.getByRole("switch", { name: "Dev tools" });
+    expect(gameSwitch).toBeChecked();
+    expect(devSwitch).not.toBeChecked();
+    expect(gameSwitch).toHaveAccessibleDescription("Game names from Steam.");
+    expect(devSwitch).toHaveAccessibleDescription("Tool names on PATH.");
+    expect(signals.getByText("Game names from Steam.")).toBeVisible();
+    expect(signals.getByText("Tool names on PATH.")).toBeVisible();
+    expect(document.querySelector('[title="Game names from Steam."]')).toBeNull();
+    expect(document.querySelector('[title="Tool names on PATH."]')).toBeNull();
     expect(screen.getByText("Last scan 1m ago: looked at game library 3.")).toBeInTheDocument();
     const rust = within(screen.getByRole("listitem", { name: "Rust" }));
     expect(rust.getByText("from dev tools")).toBeInTheDocument();
     api.setKnowMeSignal.mockResolvedValue({ view: view(), status: "" });
-    await userEvent.click(signals.getByRole("switch", { name: "Dev tools" }));
+    await userEvent.click(devSwitch);
     expect(api.setKnowMeSignal).toHaveBeenCalledWith("dev", true);
   });
 

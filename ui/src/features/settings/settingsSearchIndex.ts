@@ -490,7 +490,7 @@ const RAW_ENTRIES: readonly RawEntry[] = [
     id: "pulse-know-me",
     section: "pulse",
     label: "Know me from this computer",
-    help: "What chats teach goes to USER.md, SOUL.md and MEMORY.md.",
+    help: "What chats teach goes to your profile, how your assistant behaves, and what you asked it to remember.",
     keywords: ["know me", "user.md", "soul.md", "memory.md"],
     targetText: "Know me from this computer",
     requires: (c) => c.pulse,

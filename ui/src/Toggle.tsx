@@ -11,12 +11,14 @@ export function Toggle({
   onChange,
   disabled = false,
   ariaLabel,
+  describedBy,
   children,
 }: {
   checked: boolean;
   onChange: (next: boolean) => void;
   disabled?: boolean;
   ariaLabel?: string;
+  describedBy?: string;
   children?: ReactNode;
 }) {
   return (
@@ -27,6 +29,7 @@ export function Toggle({
         role="switch"
         aria-checked={checked}
         aria-label={ariaLabel}
+        aria-describedby={describedBy}
         className="toggle"
         disabled={disabled}
         onClick={() => onChange(!checked)}

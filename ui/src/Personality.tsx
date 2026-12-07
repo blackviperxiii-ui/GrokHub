@@ -1,5 +1,5 @@
 import { errorText } from "./errorText";
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import {
   confirmAdult,
   deletePersonality,
@@ -18,6 +18,7 @@ import {
   type Verbosity,
 } from "./api";
 import { Toggle } from "./Toggle";
+import { ConfirmRow } from "./ui";
 import { NyxCard } from "./NyxCard";
 import { useNyxTiles } from "./nyx";
 import { PRODUCT_NAME } from "./brand";
@@ -78,14 +79,40 @@ export function Personality() {
   const [page, setPage] = useState<PersonalityPage | null>(null);
   const [draft, setDraft] = useState<PersonalityEdit | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [pendingDiscard, setPendingDiscard] = useState<
+    null | { kind: "close" } | { kind: "edit"; preset: Preset } | { kind: "duplicate"; preset: Preset }
+  >(null);
+  const nameRef = useRef<HTMLInputElement>(null);
   const [note, setNote] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   /** The 18+ check is showing: the switch was turned on before it was answered. */
   const [ageCheck, setAgeCheck] = useState(false);
 
+  const saved = draft && page?.presets.find((p) => p.id === draft.id);
+  const dirty = Boolean(
+    draft &&
+      saved &&
+      (draft.name !== saved.name ||
+        draft.description !== saved.description ||
+        draft.toneRules !== saved.toneRules ||
+        draft.emoji !== saved.emoji ||
+        draft.verbosity !== saved.verbosity),
+  );
+  const draftId = draft?.id ?? null;
+
   useEffect(() => {
     getPersonalities().then(setPage, (err) => setNote(errorText(err)));
   }, []);
+
+  useEffect(() => {
+    if (draftId) nameRef.current?.focus();
+  }, [draftId]);
+
+  useEffect(() => {
+    if (!confirmDelete) return;
+    const timer = setTimeout(() => setConfirmDelete(false), 4000);
+    return () => clearTimeout(timer);
+  }, [confirmDelete]);
 
   async function run(work: () => Promise<PersonalityPage>, done: string) {
     setBusy(true);
@@ -127,19 +154,28 @@ export function Personality() {
     if (adult) await run(confirmAdult, "Adults-only personalities on.");
   }
 
-  function edit(p: Preset) {
+  function openPreset(p: Preset) {
     setDraft(draftOf(p));
     setConfirmDelete(false);
+    setPendingDiscard(null);
     setNote(null);
   }
 
-  async function duplicate(p: Preset) {
+  function edit(p: Preset) {
+    if (dirty) {
+      setPendingDiscard({ kind: "edit", preset: p });
+      return;
+    }
+    openPreset(p);
+  }
+
+  async function runDuplicate(p: Preset) {
     setBusy(true);
     try {
       const [id, next] = await duplicatePersonality(p.id);
       setPage(next);
       const copy = next.presets.find((q) => q.id === id);
-      if (copy) edit(copy);
+      if (copy) openPreset(copy);
       setNote(`Made ${copy?.name ?? id}. Change it below.`);
     } catch (err) {
       setNote(errorText(err));
@@ -148,10 +184,21 @@ export function Personality() {
     }
   }
 
+  async function duplicate(p: Preset) {
+    if (dirty) {
+      setPendingDiscard({ kind: "duplicate", preset: p });
+      return;
+    }
+    await runDuplicate(p);
+  }
+
   async function save(event: FormEvent) {
     event.preventDefault();
     if (!draft) return;
-    await run(() => savePersonality(draft), `Saved ${draft.name.trim()}.`);
+    if (await run(() => savePersonality(draft), `Saved ${draft.name.trim()}.`)) {
+      setPendingDiscard(null);
+      setConfirmDelete(false);
+    }
   }
 
   async function remove() {
@@ -161,11 +208,37 @@ export function Personality() {
       return;
     }
     const name = draft.name;
-    if (await run(() => deletePersonality(draft.id), `Deleted ${name}.`))
+    if (await run(() => deletePersonality(draft.id), `Deleted ${name}.`)) {
       setDraft(null);
+      setPendingDiscard(null);
+      setConfirmDelete(false);
+    }
   }
 
-  const saved = draft && page?.presets.find((p) => p.id === draft.id);
+  function requestClose() {
+    if (dirty) {
+      setPendingDiscard({ kind: "close" });
+      return;
+    }
+    setDraft(null);
+    setConfirmDelete(false);
+    setPendingDiscard(null);
+  }
+
+  async function confirmDiscard() {
+    const action = pendingDiscard;
+    setPendingDiscard(null);
+    setConfirmDelete(false);
+    if (!action) return;
+    if (action.kind === "close") {
+      setDraft(null);
+    } else if (action.kind === "edit") {
+      openPreset(action.preset);
+    } else {
+      await runDuplicate(action.preset);
+    }
+  }
+
   const tiles = useNyxTiles(page?.presets.map((p) => p.id) ?? null, page?.explicit ?? false);
 
   return (
@@ -262,6 +335,7 @@ export function Personality() {
           <label>
             Name
             <input
+              ref={nameRef}
               value={draft.name}
               maxLength={32}
               onChange={(e) => setDraft({ ...draft, name: e.target.value })}
@@ -327,17 +401,27 @@ export function Personality() {
               className="quiet"
               disabled={busy}
               onClick={() => void remove()}
+              onBlur={() => setConfirmDelete(false)}
             >
               {confirmDelete ? "Really delete" : "Delete"}
             </button>
             <button
               type="button"
               className="quiet"
-              onClick={() => setDraft(null)}
+              onClick={requestClose}
             >
               Close
             </button>
           </div>
+          {pendingDiscard && (
+            <ConfirmRow
+              question="Discard changes?"
+              detail="Your edits to this personality haven't been saved."
+              action="Discard"
+              onConfirm={() => void confirmDiscard()}
+              onCancel={() => setPendingDiscard(null)}
+            />
+          )}
         </form>
       )}
       {page?.problems.map((problem) => (

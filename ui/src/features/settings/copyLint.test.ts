@@ -2,9 +2,12 @@ import { describe, expect, it } from "vitest";
 import appearanceSource from "../../Appearance.tsx?raw";
 import behaviorSource from "../../Behavior.tsx?raw";
 import codeSettingsSource from "../../CodeSettings.tsx?raw";
+import knowMeSource from "../../KnowMe.tsx?raw";
 import memoryRetentionSource from "../../MemoryRetention.tsx?raw";
 import pcFilesSource from "../../PcFiles.tsx?raw";
+import selfImproveSource from "../../SelfImprove.tsx?raw";
 import settingsSource from "../../Settings.tsx?raw";
+import voiceRouteSettingsSource from "../../VoiceRouteSettings.tsx?raw";
 import webAccessSource from "../../WebAccess.tsx?raw";
 import workflowsSource from "../../Workflows.tsx?raw";
 import settingsSearchIndexSource from "./settingsSearchIndex.ts?raw";
@@ -24,6 +27,11 @@ export const BANNED_COPY_TERMS: readonly BannedTerm[] = [
   { term: "SHA-256", pattern: /\bsha-?256\b/i },
   { term: "Tauri", pattern: /\btauri\b/i },
   { term: "call-to-action", pattern: /\bcall-to-action\b/i },
+  { term: "USER.md", pattern: /\buser\.md\b/i },
+  { term: "SOUL.md", pattern: /\bsoul\.md\b/i },
+  { term: "MEMORY.md", pattern: /\bmemory\.md\b/i },
+  { term: "Redact PII", pattern: /\bredact pii\b/i },
+  { term: "Copy as GitHub issue", pattern: /\bcopy as github issue\b/i },
 ];
 
 interface AllowRule {
@@ -46,7 +54,7 @@ export const COPY_ALLOWLIST: readonly AllowRule[] = [
   },
   {
     file: "settingsSearchIndex.ts",
-    match: /keywords:\s*\[[^\]]*"toml"[^\]]*\]/,
+    match: /keywords:\s*\[[^\]]*"(toml|user\.md|soul\.md|memory\.md)"[^\]]*\]/,
     reason: "Non-rendered search keyword alias in settings search index.",
   },
 ];
@@ -57,6 +65,9 @@ const SETTINGS_COPY_FILES: readonly { file: string; source: string }[] = [
   { file: "CodeSettings.tsx", source: codeSettingsSource },
   { file: "PcFiles.tsx", source: pcFilesSource },
   { file: "MemoryRetention.tsx", source: memoryRetentionSource },
+  { file: "KnowMe.tsx", source: knowMeSource },
+  { file: "SelfImprove.tsx", source: selfImproveSource },
+  { file: "VoiceRouteSettings.tsx", source: voiceRouteSettingsSource },
   { file: "WebAccess.tsx", source: webAccessSource },
   { file: "Settings.tsx", source: settingsSource },
   { file: "Appearance.tsx", source: appearanceSource },
