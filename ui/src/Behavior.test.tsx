@@ -11,6 +11,7 @@ const api = vi.hoisted(() => ({
 }));
 
 vi.mock("./api", () => api);
+vi.mock("./SelfImprove", () => ({ SelfImprove: () => null }));
 
 import {
   AUTOCOMPLETE_NOTE,

@@ -83,7 +83,7 @@ describe("SelfImprove", () => {
     render(<SelfImprove />);
     const ideas = within(await screen.findByRole("list", { name: "Saved ideas" }));
     expect(ideas.getByText("Idea: Retry the build")).toBeInTheDocument();
-    await user.click(ideas.getByRole("button", { name: "Copy as GitHub issue" }));
+    await user.click(ideas.getByRole("button", { name: "Copy idea" }));
     expect(api.selfImproveIssue).toHaveBeenCalledWith("Retry the build");
     expect(write).toHaveBeenCalledWith("## Retry the build\n\nRetry once on a flaky step.");
     expect(await screen.findByText("Issue copied. Paste it on GitHub yourself; Nyx Agent sent nothing.")).toBeInTheDocument();
@@ -93,5 +93,46 @@ describe("SelfImprove", () => {
     api.getSelfImprove.mockResolvedValue(view({ history: [], bars: [], domains: null, ideas: [] }));
     render(<SelfImprove />);
     expect(await screen.findByText(HISTORY_EMPTY)).toBeInTheDocument();
+  });
+
+  it("shows an error card with Retry when initial load fails and recovers on Retry", async () => {
+    api.getSelfImprove
+      .mockRejectedValueOnce(new Error("Ledger unreachable"))
+      .mockResolvedValueOnce(view());
+    render(<SelfImprove />);
+    expect(await screen.findByRole("alert", { name: "Self-improvement error" })).toHaveTextContent(
+      "Ledger unreachable",
+    );
+    await userEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByRole("list", { name: "Self-improvement history" })).toBeInTheDocument();
+  });
+
+  it("disables controls while a revert call is pending and ignores duplicate clicks", async () => {
+    const user = userEvent.setup();
+    let resolveRevert!: (line: string) => void;
+    api.selfImproveRevert.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveRevert = resolve;
+        }),
+    );
+    render(<SelfImprove />);
+    const list = within(await screen.findByRole("list", { name: "Self-improvement history" }));
+    await user.click(list.getByRole("button", { name: "Revert" }));
+    const ask = within(screen.getByRole("group", { name: "Revert Use ctrl+s in deploy?" }));
+    const confirmBtn = ask.getByRole("button", { name: "Revert" });
+    const quietSwitch = screen.getByRole("switch", { name: "Quiet self-review" });
+    const copyBtn = screen.getByRole("button", { name: "Copy idea" });
+
+    await user.click(confirmBtn);
+    expect(confirmBtn).toBeDisabled();
+    expect(quietSwitch).toBeDisabled();
+    expect(copyBtn).toBeDisabled();
+    await user.click(confirmBtn);
+    expect(api.selfImproveRevert).toHaveBeenCalledTimes(1);
+
+    resolveRevert("Reverted by you: Use ctrl+s in deploy");
+    expect(await screen.findByText("Reverted by you: Use ctrl+s in deploy")).toBeInTheDocument();
+    expect(quietSwitch).not.toBeDisabled();
   });
 });

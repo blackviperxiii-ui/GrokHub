@@ -3,6 +3,8 @@
 // on the newest kept change, runs by area, and saved code ideas with Copy as
 // GitHub issue. A code idea is never applied.
 import { useEffect, useState, type CSSProperties } from "react";
+import { errorText } from "./errorText";
+import { ErrorCard } from "./features/page-boundary/ErrorCard";
 import {
   getSelfImprove,
   selfImproveIssue,
@@ -22,50 +24,93 @@ export const HISTORY_EMPTY = "No self-changes yet. The Sunday self-review propos
 
 export function SelfImprove() {
   const [view, setView] = useState<SelfImproveView | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [attempt, setAttempt] = useState(0);
+  const [busy, setBusy] = useState(false);
   const [asking, setAsking] = useState<string | null>(null);
   const { note, ok, fail } = useNote();
 
   useEffect(() => {
-    getSelfImprove().then(setView, () => setView(null));
-  }, []);
-
-  if (!view) return null;
-
-  function quiet(on: boolean) {
-    setSelfImproveQuiet(on).then(
-      (v) => {
-        setView(v);
-        ok("Saved");
+    let cancelled = false;
+    getSelfImprove().then(
+      (next) => {
+        if (cancelled) return;
+        setView(next);
+        setLoadError(null);
       },
-      fail,
+      (err: unknown) => {
+        if (cancelled) return;
+        setView(null);
+        setLoadError(errorText(err));
+      },
     );
+    return () => {
+      cancelled = true;
+    };
+  }, [attempt]);
+
+  if (!view) {
+    return loadError ? (
+      <ErrorCard
+        message={loadError}
+        label="Self-improvement error"
+        onRetry={() => {
+          setLoadError(null);
+          setAttempt((n) => n + 1);
+        }}
+      />
+    ) : null;
   }
 
-  function revert(version: string) {
-    setAsking(null);
-    selfImproveRevert(version).then(
-      (line) => {
-        ok(line);
-        getSelfImprove().then(setView, () => {});
-      },
-      fail,
-    );
+  async function quiet(on: boolean) {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const next = await setSelfImproveQuiet(on);
+      setView(next);
+      ok("Saved");
+    } catch (err) {
+      fail(err);
+    } finally {
+      setBusy(false);
+    }
   }
 
-  function copyIssue(title: string) {
-    selfImproveIssue(title)
-      .then(async ({ text, copied }) => {
-        if (!(await copyText(text))) throw new Error("Can't copy here");
-        ok(copied);
-      })
-      .catch(fail);
+  async function revert(version: string) {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const line = await selfImproveRevert(version);
+      setAsking(null);
+      ok(line);
+      await getSelfImprove().then(setView, () => {});
+    } catch (err) {
+      setAsking(null);
+      fail(err);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function copyIssue(title: string) {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const { text, copied } = await selfImproveIssue(title);
+      if (!(await copyText(text))) throw new Error("Can't copy here");
+      ok(copied);
+    } catch (err) {
+      fail(err);
+    } finally {
+      setBusy(false);
+    }
   }
 
   const most = Math.max(1, ...view.bars.map((b) => b.runs));
   return (
     <section className="self-improve" aria-label="Self-improvement">
       <div className="pulse-auto-item">
-        <Toggle checked={view.quiet} onChange={quiet}>
+        <Toggle checked={view.quiet} disabled={busy} onChange={(on) => void quiet(on)}>
           {QUIET_ROW}
         </Toggle>
         <p className="note">{QUIET_HINT}</p>
@@ -106,11 +151,12 @@ export function SelfImprove() {
                     question={`Revert ${r.title.replace(/^Kept: /, "")}?`}
                     detail="The version before it comes back."
                     action="Revert"
-                    onConfirm={() => revert(r.revert ?? "")}
+                    busy={busy}
+                    onConfirm={() => void revert(r.revert ?? "")}
                     onCancel={() => setAsking(null)}
                   />
                 ) : (
-                  <button type="button" onClick={() => setAsking(r.revert)}>
+                  <button type="button" disabled={busy} onClick={() => setAsking(r.revert)}>
                     Revert
                   </button>
                 ))}
@@ -124,8 +170,8 @@ export function SelfImprove() {
             <li key={i.title} className="self-improve-item">
               <strong>Idea: {i.title}</strong>
               <p className="card-status">{i.text}</p>
-              <button type="button" className="quiet" onClick={() => copyIssue(i.title)}>
-                Copy as GitHub issue
+              <button type="button" className="quiet" disabled={busy} onClick={() => void copyIssue(i.title)}>
+                Copy idea
               </button>
             </li>
           ))}
