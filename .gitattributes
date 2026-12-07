@@ -1,10 +1,10 @@
 # The agent prompt ships through include_str!, so a CRLF checkout on Windows
 # would add a byte per line and push it past the prompt growth budget. Keep
 # it LF everywhere so both builds send the same prompt bytes.
-crates/grokhub-agent/src/prompt_template.md text eol=lf
+crates/nyx-agent/src/prompt_template.md text eol=lf
 
 # The signed test catalog: its signature covers these exact bytes.
-crates/grokhub-core/data/test_catalog/** -text
+crates/nyx-core/data/test_catalog/** -text
 
 # The signed store catalog fixture: its signature covers these exact bytes.
 crates/nyx-core/data/test_store_catalog/** -text
@@ -12,7 +12,7 @@ crates/nyx-core/data/test_store_catalog/** -text
 # The bundled vstack skills ship through include_str! / include_bytes! and are
 # hashed byte for byte by .github/scripts/vstack_sync.py check, so keep their
 # exact bytes everywhere without Git line-ending conversion.
-crates/grokhub-agent/assets/skills/** -text
+crates/nyx-agent/assets/skills/** -text
 
 # Signed release files for the install.sh test: the signature covers
 # these exact bytes.
@@ -20,4 +20,4 @@ scripts/testdata/** -text
 
 # The Obsidian board fixture loads through include_str! and the tests expect
 # LF; a CRLF checkout on Windows would hand them a CRLF note. Keep it LF.
-crates/grokhub-agent/fixtures/obsidian-vault/** text eol=lf
+crates/nyx-agent/fixtures/obsidian-vault/** text eol=lf

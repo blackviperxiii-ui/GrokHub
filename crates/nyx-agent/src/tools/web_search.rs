@@ -320,7 +320,7 @@ pub(crate) fn schema() -> Value {
     json!({
         "type": "function",
         "name": "web_search",
-        "description": "Search the public web and return titles, URLs, and snippets. Free and keyless by default: DuckDuckGo, then Brave, Startpage, Mojeek, Bing, public SearXNG, and Wikipedia; a saved SearXNG URL or Brave API key is used when present. Names the source that answered. Open promising links with web_fetch. Not read-only: it sends a network request. When search is down, it returns a knowledge-fallback line instead of failing the turn — answer from memory and do not repeat the same query.",
+        "description": "Search the public web for titles, URLs, snippets, and source (keyless default, or saved SearXNG/Brave key). Open links with web_fetch. Not read-only. If down, returns knowledge-fallback: answer from memory without repeating the query.",
         "parameters": {
             "type": "object",
             "properties": {

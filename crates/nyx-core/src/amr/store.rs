@@ -112,7 +112,7 @@ fn normalize_root_key(path: &Path) -> PathBuf {
     }
     #[cfg(windows)]
     {
-        return PathBuf::from(clean.to_string_lossy().to_ascii_lowercase());
+        PathBuf::from(clean.to_string_lossy().to_ascii_lowercase())
     }
     #[cfg(not(windows))]
     clean

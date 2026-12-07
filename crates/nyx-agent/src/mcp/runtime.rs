@@ -62,7 +62,7 @@ pub(crate) fn present(runtime: Runtime, has_bin: &dyn Fn(&str) -> bool) -> bool 
 /// The package-manager line that installs `runtime` on this OS.
 /// Prefers winget, then brew, then apt.
 pub(crate) fn install_line(runtime: Runtime, has_bin: &dyn Fn(&str) -> bool) -> Result<String, String> {
-    if cfg!(windows) || has_bin("winget") {
+    if has_bin("winget") {
         let id = match runtime {
             Runtime::Node => "OpenJS.NodeJS.LTS",
             Runtime::Uv => "astral-sh.uv",
@@ -71,7 +71,7 @@ pub(crate) fn install_line(runtime: Runtime, has_bin: &dyn Fn(&str) -> bool) -> 
             "winget install -e --id {id} --accept-package-agreements --accept-source-agreements"
         ));
     }
-    if cfg!(target_os = "macos") || has_bin("brew") {
+    if has_bin("brew") {
         let pkg = match runtime {
             Runtime::Node => "node",
             Runtime::Uv => "uv",

@@ -112,6 +112,7 @@ const GUARDED: &[(&str, usize, &str)] = &[
     ("src-tauri/src/shell_update.rs", 1, "shell self-update release list: guard_quiet + public_only; the plugin's check and download refuse first (offline::refuse)"),
     ("src-tauri/src/local_engine.rs", 2, "engine and HF downloads: runtime_download_url_ok, download_engine and model_download::download refuse while on"),
     ("src-tauri/src/model_library.rs", 1, "Local AI Hugging Face GGUF search and file list: offline::refuse first, then public_only, no redirects"),
+    ("src-tauri/src/skills.rs", 1, "Store catalog item download: github_download_url_ok + guard_quiet on every hop, public_only, no redirects"),
     ("crates/nyx-agent/src/vstack_sync.rs", 1, "runtime upstream vstack skills sync: offline::refuse + github host allowlist + guard_quiet on every hop, public_only"),
     // On-device model (loopback only).
     ("crates/nyx-agent/src/route/local_http.rs", 2, "llama-server chat and the /props context-window read, both loopback only"),

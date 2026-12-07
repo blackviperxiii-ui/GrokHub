@@ -385,7 +385,8 @@ pub fn grant(root: &Path) -> Result<(), String> {
 
 pub(crate) fn grant_sid(root: &Path, cap: &Sid) -> Result<(), String> {
     let canon = ensure_safe_grant_root(root)?;
-    static DONE: OnceLock<Mutex<HashSet<(PathBuf, Vec<u8>)>>> = OnceLock::new();
+    type GrantCache = Mutex<HashSet<(PathBuf, Vec<u8>)>>;
+    static DONE: OnceLock<GrantCache> = OnceLock::new();
     let done = DONE.get_or_init(Default::default);
     let cache_key = (canon, cap.0.clone());
     if done

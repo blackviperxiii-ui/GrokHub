@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 /// First path segments that make a backtick span a repo path.
 const REPO_DIRS: &[&str] = &[
     "crates",
+    "src-tauri",
     "scripts",
     "docs",
     "packaging",

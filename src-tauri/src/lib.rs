@@ -8439,7 +8439,7 @@ mod command_tests {
         // The check tells a hook that is gone, or that asks for a type the
         // app never manages (try_state then finds nothing, and nothing is
         // saved), from the real one.
-        let hook = "                if let Some(share) = app.try_state::<Arc<hub_share::HubShare>>() {\n                    share.save();\n                }\n";
+        let hook = "                if let Some(share) = app.try_state::<Arc<hub_share::HubShare>>() {\n                    nyx_core::stop_advertise();\n                    share.save();\n                }\n";
         assert_eq!(src.matches(hook).count(), 1);
         assert!(!quitting_saves_the_share(&src.replace(hook, "")));
         assert!(!quitting_saves_the_share(&src.replace(
