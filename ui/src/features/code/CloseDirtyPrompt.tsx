@@ -2,9 +2,8 @@
 // window is asked to close. Clean closes drop this listener and re-issue
 // close so the Rust tray / quit path runs; the listener attaches again when
 // the window is still alive. A beforeunload warn covers a browser refresh.
-import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useEffect, useRef, useState } from "react";
-import { inShell } from "../../transport";
+import { currentWindow, inShell } from "../../transport";
 import { useModalFocus } from "../../ui";
 import {
   clearEditorDraft,
@@ -51,7 +50,8 @@ export function CloseDirtyPrompt() {
       unlistenRef.current?.();
       unlistenRef.current = null;
       try {
-        await getCurrentWindow().close();
+        const win = await currentWindow();
+        await win.close();
       } catch {
         /* web or denied */
       }
@@ -61,7 +61,8 @@ export function CloseDirtyPrompt() {
     async function attach(): Promise<void> {
       if (!liveRef.current) return;
       try {
-        const unlisten = await getCurrentWindow().onCloseRequested(async (event) => {
+        const win = await currentWindow();
+        const unlisten = await win.onCloseRequested(async (event) => {
           // Never let the JS default destroy run: it would skip close-to-tray.
           event.preventDefault();
           const decision = closeDecision(isEditorDirty(), editorDirtyPath());
@@ -113,7 +114,8 @@ export function CloseDirtyPrompt() {
     unlistenRef.current?.();
     unlistenRef.current = null;
     try {
-      await getCurrentWindow().close();
+      const win = await currentWindow();
+      await win.close();
     } catch {
       /* web or denied */
     }

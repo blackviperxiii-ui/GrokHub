@@ -881,7 +881,7 @@ const AssistantBubble = memo(function AssistantBubble({
             className="quiet msg-speak-btn"
             aria-label={speaking ? "Stop reading reply aloud" : "Listen to reply"}
             aria-pressed={Boolean(speaking)}
-            onClick={() => onSpeak(msgId ?? shown.slice(0, 32), shown)}
+            onClick={() => onSpeak(msgId ?? shown, shown)}
           >
             {speaking ? "Stop" : "Listen"}
           </button>
@@ -1937,12 +1937,17 @@ function ChatInner({
   /** Message currently being read aloud over `/remote/v1/tts`. */
   const [speakingId, setSpeakingId] = useState<string | null>(null);
   const remoteAudioRef = useRef<{ audio: HTMLAudioElement; url: string } | null>(null);
+  const remoteAudioGen = useRef(0);
   function stopRemoteAudio() {
+    remoteAudioGen.current += 1;
     const cur = remoteAudioRef.current;
-    if (!cur) return;
-    cur.audio.pause();
-    URL.revokeObjectURL(cur.url);
-    remoteAudioRef.current = null;
+    if (cur) {
+      cur.audio.onended = null;
+      cur.audio.onerror = null;
+      cur.audio.pause();
+      URL.revokeObjectURL(cur.url);
+      remoteAudioRef.current = null;
+    }
     setSpeakingId(null);
   }
   useEffect(() => () => stopRemoteAudio(), []);
@@ -1952,9 +1957,11 @@ function ChatInner({
       return;
     }
     stopRemoteAudio();
+    const gen = remoteAudioGen.current;
     setSpeakingId(id);
     try {
       const { blob } = await fetchRemoteTtsAudio(text, conversationId);
+      if (remoteAudioGen.current !== gen) return;
       const url = URL.createObjectURL(blob);
       const audio = new Audio(url);
       remoteAudioRef.current = { audio, url };
@@ -1968,9 +1975,15 @@ function ChatInner({
       audio.onended = done;
       audio.onerror = done;
       await audio.play();
+      if (remoteAudioGen.current !== gen) {
+        audio.pause();
+        done();
+      }
     } catch (err) {
-      stopRemoteAudio();
-      setError(errorText(err));
+      if (remoteAudioGen.current === gen) {
+        stopRemoteAudio();
+        setError(errorText(err));
+      }
     }
   }
   /** The next message: it sends after this render. */
@@ -4130,7 +4143,7 @@ function ChatInner({
                       speaking={Boolean(
                         speakingId &&
                           row.item.kind === "assistant" &&
-                          speakingId === (rowMsgIds[row.index] ?? row.item.text.slice(0, 32)),
+                          speakingId === (rowMsgIds[row.index] ?? row.item.text),
                       )}
                       remote={remote}
                       busy={busy}

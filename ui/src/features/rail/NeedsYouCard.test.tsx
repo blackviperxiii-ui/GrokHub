@@ -73,9 +73,14 @@ describe("NeedsYouCard", () => {
     render(<NeedsYouCard inline notices={notices} onJump={onJump} onAnswer={onAnswer} />);
 
     expect(screen.getByRole("region", { name: "Needs you" })).toHaveClass("needs-you-inline");
-    fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+    const approve = screen.getByRole("button", { name: "Approve" });
+    const deny = screen.getByRole("button", { name: "Deny" });
+    expect(approve).toHaveClass("cta");
+    expect(deny).toHaveClass("quiet");
+    expect(deny).not.toHaveClass("danger");
+    fireEvent.click(approve);
     expect(onAnswer).toHaveBeenCalledWith(notices[0], true);
-    fireEvent.click(screen.getByRole("button", { name: "Deny" }));
+    fireEvent.click(deny);
     expect(onAnswer).toHaveBeenCalledWith(notices[0], false);
   });
 });

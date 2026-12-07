@@ -62,5 +62,10 @@ export function chatTabApiStubs() {
     restartShellUpdate: () => Promise.resolve(),
     undoForgetMemoryRow: () => Promise.resolve({} as never),
     codeProjects: () => Promise.resolve({ bound: "", projects: [] }),
+    onRemoteAlert: () => Promise.resolve(() => {}),
+    getWakeWord: () =>
+      Promise.resolve({ phase: "off", listeningActive: false, voiceBusy: false, gameMuted: false }),
+    wakeWordAct: () =>
+      Promise.resolve({ phase: "off", listeningActive: false, voiceBusy: false, gameMuted: false }),
   };
 }

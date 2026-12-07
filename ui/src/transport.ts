@@ -374,3 +374,9 @@ export async function currentWebview() {
   const { getCurrentWebview } = await import("@tauri-apps/api/webview");
   return getCurrentWebview();
 }
+
+/** Lazy Tauri window handle for desktop-only close/lifecycle hooks inside the shell. */
+export async function currentWindow() {
+  const { getCurrentWindow } = await import("@tauri-apps/api/window");
+  return getCurrentWindow();
+}

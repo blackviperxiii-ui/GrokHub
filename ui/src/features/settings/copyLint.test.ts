@@ -46,8 +46,8 @@ export const COPY_ALLOWLIST: readonly AllowRule[] = [
   },
   {
     file: "settingsSearchIndex.ts",
-    match: /id:\s*"code-vstack"|keywords:\s*\[[^\]]*"toml"[^\]]*\]/,
-    reason: "Internal search entry id and non-rendered search keyword alias in settings search index.",
+    match: /keywords:\s*\[[^\]]*"toml"[^\]]*\]/,
+    reason: "Non-rendered search keyword alias in settings search index.",
   },
 ];
 

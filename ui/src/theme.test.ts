@@ -36,7 +36,7 @@ describe("theme", () => {
   });
 
   it("gives the page the app icon as its favicon, sets color-scheme and theme-color", () => {
-    expect(indexHtml).toContain('<link rel="icon" type="image/svg+xml" href="../brand/app-icon.svg" />');
+    expect(indexHtml).toContain('<link rel="icon" type="image/svg+xml" href="/icons/app-icon.svg" />');
     expect(indexHtml).toContain('<meta name="color-scheme" content="light dark" />');
     expect(indexHtml).toContain('<meta name="theme-color" content="#0b0b0d" />');
   });

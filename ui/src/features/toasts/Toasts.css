@@ -153,11 +153,13 @@
 
 @media (max-width: 600px) {
   .toast-stack {
-    top: max(100px, 6.25rem);
+    top: max(112px, 6.75rem);
     right: 8px;
     left: 8px;
     width: auto;
     bottom: auto;
+    max-height: 40dvh;
+    overflow-y: auto;
   }
 }
 
