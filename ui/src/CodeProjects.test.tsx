@@ -16,6 +16,7 @@ const api = vi.hoisted(() => ({
   claudeSessionImport: vi.fn<(path: string) => Promise<import("./api").ClaudeImport>>(),
   claudeSessionPick: vi.fn<() => Promise<import("./api").ClaudeImport | null>>(),
   getQueue: vi.fn<(conversationId: string) => Promise<import("./api").Queue>>(),
+  chatTabRestoreDeleted: vi.fn<(id: string) => Promise<import("./api").ChatTab>>(),
   sessionToggleTodo: vi.fn<(conversationId: string, index: number, done: boolean) => Promise<import("./api").TodoWire[]>>(),
   workboardAddFromSession: vi.fn<(conversationId: string, title?: string) => Promise<import("./api").BoardPage>>(),
 }));
@@ -131,6 +132,13 @@ describe("CodeProjects", () => {
       return row ?? chat(id, "p1", 1);
     });
     sessions.deleteProjectSession.mockResolvedValue(undefined);
+    api.chatTabRestoreDeleted.mockResolvedValue({
+      id: "c",
+      title: "Chat c",
+      pinned: false,
+      updated: 20,
+      main: false,
+    });
     api.claudeSessionsList.mockResolvedValue([]);
     api.claudeSessionImport.mockResolvedValue({
       title: "Fix the auth bug",
@@ -495,6 +503,12 @@ describe("CodeProjects", () => {
     expect(calls.onOpenSession).not.toHaveBeenCalled();
     await waitFor(() => expect(sessionButtons(screen.getByRole("list", { name: "Sessions" }))).toHaveLength(1));
     expect(screen.queryByRole("list", { name: "Archived" })).not.toBeInTheDocument();
+
+    const status = await screen.findByRole("status");
+    expect(status).toHaveTextContent("Moved to Recently deleted");
+    await userEvent.click(within(status).getByRole("button", { name: "Undo" }));
+    expect(api.chatTabRestoreDeleted).toHaveBeenCalledWith("c");
+    await waitFor(() => expect(sessionButtons(screen.getByRole("list", { name: "Sessions" }))).toHaveLength(2));
   });
 
   it("tells the tab when the open session is deleted and hides it from Archived", async () => {
@@ -608,7 +622,7 @@ describe("helpers", () => {
     expect(api.workboardAddFromSession).toHaveBeenCalledWith("c", "Chat c");
   });
 
-  it("shows a compact done/total pill for Code session todos and expands TodoPlan inline", async () => {
+  it("loads Code session todos lazily on expand and toggles TodoPlan inline", async () => {
     api.getQueue.mockResolvedValue({
       tasks: [],
       todos: [
@@ -621,11 +635,38 @@ describe("helpers", () => {
       { id: "2", content: "Fix bug", status: "completed" },
     ]);
     show();
-    const pill = await screen.findByRole("button", { name: "Plan for Chat c: 1/2" });
+    const pill = await screen.findByRole("button", { name: "Plan for Chat c" });
+    expect(api.getQueue).not.toHaveBeenCalled();
     expect(pill).toHaveAttribute("aria-expanded", "false");
     await userEvent.click(pill);
-    expect(pill).toHaveAttribute("aria-expanded", "true");
+    await waitFor(() => expect(api.getQueue).toHaveBeenCalledTimes(1));
+    expect(api.getQueue).toHaveBeenCalledWith("c");
+    const counted = await screen.findByRole("button", { name: "Plan for Chat c: 1/2" });
+    expect(counted).toHaveAttribute("aria-expanded", "true");
     await userEvent.click(screen.getByRole("checkbox", { name: "Fix bug" }));
     expect(api.sessionToggleTodo).toHaveBeenCalledWith("c", 1, true);
+  });
+
+  it("shows ErrorCard with Retry instead of false empty state when listProjectSessions fails", async () => {
+    sessions.listProjectSessions.mockRejectedValueOnce(new Error("sessions store unavailable"));
+    show();
+    const alert = await screen.findByRole("alert", { name: "Code sessions error" });
+    expect(alert).toHaveTextContent("sessions store unavailable");
+    expect(screen.queryByText(SESSIONS_EMPTY)).not.toBeInTheDocument();
+    await userEvent.click(within(alert).getByRole("button", { name: "Retry" }));
+    expect(await screen.findByRole("list", { name: "Sessions" })).toBeInTheDocument();
+  });
+
+  it("isolates Preferred branch and Working branch inputs across forms", async () => {
+    show();
+    await screen.findByText("Harbor");
+    await userEvent.click(screen.getByRole("button", { name: LINK_REPO }));
+    await userEvent.type(screen.getByLabelText("Preferred branch"), "feat-link");
+    await userEvent.click(screen.getByRole("button", { name: "Set branch…" }));
+    const workInput = screen.getByLabelText("Working branch");
+    expect(workInput).toHaveValue("");
+    await userEvent.type(workInput, "feat-work");
+    await userEvent.click(screen.getByRole("button", { name: LINK_REPO }));
+    expect(screen.getByLabelText("Preferred branch")).toHaveValue("");
   });
 });

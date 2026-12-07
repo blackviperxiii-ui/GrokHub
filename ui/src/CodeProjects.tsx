@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent, type MouseEvent as ReactMouseEvent } from "react";
 import {
+  chatTabRestoreDeleted,
   claudeSessionImport,
   claudeSessionPick,
   claudeSessionsList,
@@ -17,6 +18,8 @@ import {
   type CodeProjects as ProjectList,
   type TodoWire,
 } from "./api";
+import { errorText } from "./errorText";
+import { ErrorCard } from "./features/page-boundary/ErrorCard";
 import {
   archiveProjectSession,
   deleteProjectSession,
@@ -152,13 +155,16 @@ export function CodeProjects({
   const [claudeRows, setClaudeRows] = useState<ClaudeSessionRow[] | null>(null);
   const [name, setName] = useState("");
   const [remoteUrl, setRemoteUrl] = useState("");
-  const [branchOverride, setBranchOverride] = useState("");
+  const [linkBranch, setLinkBranch] = useState("");
+  const [workBranch, setWorkBranch] = useState("");
   const [busy, setBusy] = useState(false);
   const [note, setNote] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [all, setAll] = useState(false);
   const [showArchived, setShowArchived] = useState(false);
   const [menu, setMenu] = useState<{ id: string; archived: boolean; at: { x: number; y: number } } | null>(null);
   const [confirm, setConfirm] = useState<ProjectSession | null>(null);
+  const [undoDeleted, setUndoDeleted] = useState<ProjectSession | null>(null);
   const [reload, setReload] = useState(0);
   const [sessionTodos, setSessionTodos] = useState<Record<string, TodoWire[]>>({});
   const [expandedSession, setExpandedSession] = useState<string | null>(null);
@@ -193,13 +199,15 @@ export function CodeProjects({
       setBranching(false);
       setName("");
       setRemoteUrl("");
-      setBranchOverride("");
+      setLinkBranch("");
+      setWorkBranch("");
+      setUndoDeleted(null);
       setAll(false);
       setShowArchived(false);
       setReload((n) => n + 1);
       if (moved) onSwitched();
     } catch (err) {
-      setNote(String(err));
+      setNote(errorText(err));
     } finally {
       setBusy(false);
     }
@@ -215,7 +223,7 @@ export function CodeProjects({
     event.preventDefault();
     const url = remoteUrl.trim();
     if (!url) return;
-    const branch = branchOverride.trim() || null;
+    const branch = linkBranch.trim() || null;
     void change(() => codeProjectLinkRemote(url, branch));
   }
 
@@ -223,7 +231,7 @@ export function CodeProjects({
     event.preventDefault();
     const current = list?.projects.find((p) => p.current);
     if (!current) return;
-    const branch = branchOverride.trim() || null;
+    const branch = workBranch.trim() || null;
     void change(() => codeProjectSetBranch(current.id, branch));
   }
 
@@ -303,15 +311,22 @@ export function CodeProjects({
     let cancel = false;
     listProjectSessions(projectId).then(
       (rows) => {
-        if (!cancel) setLive(rows);
+        if (!cancel) {
+          setLive(rows);
+          setLoadError(null);
+        }
       },
-      () => {},
+      (err) => {
+        if (!cancel) setLoadError(errorText(err));
+      },
     );
     listArchivedProjectSessions(projectId).then(
       (rows) => {
         if (!cancel) setArchived(rows);
       },
-      () => {},
+      (err) => {
+        if (!cancel) setLoadError((cur) => cur ?? errorText(err));
+      },
     );
     return () => {
       cancel = true;
@@ -367,10 +382,26 @@ export function CodeProjects({
     setArchived((rows) => rows.filter((item) => item.id !== row.id));
     try {
       await deleteProjectSession(row.id);
+      setUndoDeleted(row);
+      setNote(null);
       onSessionDeleted?.(row.id);
     } catch (err) {
-      setNote(String(err));
+      setNote(errorText(err));
       setReload((n) => n + 1);
+    }
+  }
+
+  async function undoDelete() {
+    if (!undoDeleted) return;
+    const row = undoDeleted;
+    setUndoDeleted(null);
+    setNote(null);
+    try {
+      await chatTabRestoreDeleted(row.id);
+      setLive((rows) => byUpdated([...rows.filter((item) => item.id !== row.id), row]));
+      setReload((n) => n + 1);
+    } catch (err) {
+      setNote(errorText(err));
     }
   }
 
@@ -387,25 +418,22 @@ export function CodeProjects({
     ? (menu.archived ? archived : live).find((row) => row.id === menu.id) ?? null
     : null;
   const shown = all ? sessions : sessions.slice(0, SESSIONS_SHOWN);
-  const shownIds = shown.map((row) => row.id).join(",");
 
   useEffect(() => {
-    if (!shownIds || typeof getQueue !== "function") return;
+    if (!expandedSession || typeof getQueue !== "function") return;
     let cancel = false;
-    const ids = shownIds.split(",");
-    for (const id of ids) {
-      Promise.resolve(getQueue(id)).then(
-        (queue) => {
-          if (cancel || !queue?.todos) return;
-          setSessionTodos((prev) => ({ ...prev, [id]: queue.todos }));
-        },
-        () => {},
-      );
-    }
+    const id = expandedSession;
+    Promise.resolve(getQueue(id)).then(
+      (queue) => {
+        if (cancel || !queue?.todos) return;
+        setSessionTodos((prev) => ({ ...prev, [id]: queue.todos }));
+      },
+      () => {},
+    );
     return () => {
       cancel = true;
     };
-  }, [shownIds, refresh, reload]);
+  }, [expandedSession, refresh, reload]);
   // With nothing open the list is the start of the tab.
   const showList = list !== null && (picking || !bound);
   const emptyWorkspace = list !== null && list.projects.length === 0 && !bound;
@@ -445,6 +473,8 @@ export function CodeProjects({
               aria-expanded={linking}
               onClick={() => {
                 setLinking((open) => !open);
+                setLinkBranch("");
+                setRemoteUrl("");
                 setNaming(false);
                 setBranching(false);
               }}
@@ -470,6 +500,7 @@ export function CodeProjects({
                 aria-expanded={branching}
                 onClick={() => {
                   setBranching((open) => !open);
+                  setWorkBranch("");
                   setLinking(false);
                   setNaming(false);
                 }}
@@ -479,6 +510,14 @@ export function CodeProjects({
             )}
           </div>
         </header>
+      )}
+      {undoDeleted && (
+        <p className="note" role="status">
+          Moved to Recently deleted ·{" "}
+          <button type="button" className="quiet" onClick={() => void undoDelete()}>
+            Undo
+          </button>
+        </p>
       )}
       {note && (
         <p className="note" role="status">
@@ -515,11 +554,11 @@ export function CodeProjects({
           <label>
             Preferred branch
             <input
-              value={branchOverride}
+              value={linkBranch}
               autoComplete="off"
               placeholder="beta (optional)"
               disabled={busy}
-              onChange={(e) => setBranchOverride(e.target.value)}
+              onChange={(e) => setLinkBranch(e.target.value)}
             />
           </label>
           <button type="submit" disabled={busy || !remoteUrl.trim()}>
@@ -535,12 +574,12 @@ export function CodeProjects({
           <label>
             Working branch
             <input
-              value={branchOverride}
+              value={workBranch}
               autoFocus
               autoComplete="off"
               placeholder={current.preferredBranch ?? "beta"}
               disabled={busy}
-              onChange={(e) => setBranchOverride(e.target.value)}
+              onChange={(e) => setWorkBranch(e.target.value)}
             />
           </label>
           <button type="submit" disabled={busy}>
@@ -704,6 +743,15 @@ export function CodeProjects({
                 ))}
               </ul>
             )
+          ) : loadError ? (
+            <ErrorCard
+              message={loadError}
+              label="Code sessions error"
+              onRetry={() => {
+                setLoadError(null);
+                setReload((n) => n + 1);
+              }}
+            />
           ) : sessions.length === 0 ? (
             <p className="note">{SESSIONS_EMPTY}</p>
           ) : (
@@ -725,17 +773,15 @@ export function CodeProjects({
                       <span className="card-title">{title}</span>
                       <span className="note">{whenLabel(c.updated)}</span>
                     </button>
-                    {summary.total > 0 && (
-                      <button
-                        type="button"
-                        className="quiet todo-plan-pill"
-                        aria-label={`Plan for ${title}: ${summary.done}/${summary.total}`}
-                        aria-expanded={openTodos}
-                        onClick={() => setExpandedSession((cur) => (cur === c.id ? null : c.id))}
-                      >
-                        {`${summary.done}/${summary.total}`}
-                      </button>
-                    )}
+                    <button
+                      type="button"
+                      className="quiet todo-plan-pill"
+                      aria-label={summary.total > 0 ? `Plan for ${title}: ${summary.done}/${summary.total}` : `Plan for ${title}`}
+                      aria-expanded={openTodos}
+                      onClick={() => setExpandedSession((cur) => (cur === c.id ? null : c.id))}
+                    >
+                      {summary.total > 0 ? `${summary.done}/${summary.total}` : "Plan"}
+                    </button>
                     <button
                       type="button"
                       className="quiet code-session-more"
@@ -889,7 +935,7 @@ function DeleteSessionDialog({ title, onCancel, onDelete }: { title: string; onC
         onClick={(event) => event.stopPropagation()}
       >
         <h2>{question}</h2>
-        <p>This removes the session and its saved files from this computer.</p>
+        <p>Moves the session to Recently deleted for 30 days.</p>
         <div className="card-buttons">
           <button ref={cancel} type="button" className="quiet" onClick={onCancel}>
             {CANCEL_DELETE}
