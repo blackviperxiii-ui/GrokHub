@@ -214,6 +214,91 @@ pub fn parse_and_validate_store_catalog(text: &str) -> Result<StoreCatalog, Stri
     Ok(catalog)
 }
 
+/// Verifies downloaded artifact metadata (SPDX license, exact byte length, and
+/// constant-time SHA-256 hex digest) without buffering the payload in RAM.
+pub fn verify_entry_digest_and_size(
+    entry: &StoreCatalogEntry,
+    actual_bytes: u64,
+    actual_sha256_hex: &str,
+) -> Result<String, String> {
+    if !is_allowed_spdx_license(&entry.license) {
+        return Err(format!(
+            "store entry `{}` license `{}` is not in the SPDX allowlist",
+            entry.id, entry.license
+        ));
+    }
+    if actual_bytes != entry.size_bytes {
+        return Err(format!(
+            "store entry `{}` size mismatch (expected {}, got {actual_bytes})",
+            entry.id, entry.size_bytes
+        ));
+    }
+    let want = entry.sha256.trim().to_ascii_lowercase();
+    if want.len() != 64 || !want.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("expected SHA-256 digest must be 64 hex characters".into());
+    }
+    let got = actual_sha256_hex.trim().to_ascii_lowercase();
+    if !crate::ct_eq_bytes(got.as_bytes(), want.as_bytes()) {
+        return Err(format!(
+            "store entry `{}` sha256 mismatch (expected {want}, got {got})",
+            entry.id
+        ));
+    }
+    Ok(got)
+}
+
+/// Stream `reader` into `dest` in 64 KiB chunks while enforcing `cap` bytes and
+/// computing SHA-256 without buffering the full payload in RAM.
+pub fn stream_reader_to_file(
+    reader: &mut dyn std::io::Read,
+    dest: &Path,
+    cap: u64,
+) -> Result<(u64, String), String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("Failed creating staging dir: {e}"))?;
+    }
+    let mut out = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(dest)
+        .map_err(|e| format!("Failed opening download file: {e}"))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        let n = match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) => {
+                drop(out);
+                let _ = std::fs::remove_file(dest);
+                return Err(format!("Failed reading store item: {e}"));
+            }
+        };
+        total = total.saturating_add(n as u64);
+        if total > cap {
+            drop(out);
+            let _ = std::fs::remove_file(dest);
+            return Err("Store download exceeded the maximum allowed size.".into());
+        }
+        hasher.update(&buf[..n]);
+        if let Err(e) = out.write_all(&buf[..n]) {
+            drop(out);
+            let _ = std::fs::remove_file(dest);
+            return Err(format!("Failed writing store item: {e}"));
+        }
+    }
+    if let Err(e) = out.sync_all() {
+        drop(out);
+        let _ = std::fs::remove_file(dest);
+        return Err(format!("Failed syncing downloaded store item: {e}"));
+    }
+    Ok((total, hex::encode(hasher.finalize())))
+}
+
 /// Verifies downloaded artifact bytes against a validated [`StoreCatalogEntry`]:
 /// checks SPDX license allowlist, exact byte length, and constant-time SHA-256.
 pub fn verify_entry_payload(entry: &StoreCatalogEntry, bytes: &[u8]) -> Result<String, String> {

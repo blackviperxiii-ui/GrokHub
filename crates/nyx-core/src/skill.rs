@@ -5,7 +5,8 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, RwLock};
+use std::time::SystemTime;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SkillMd {
@@ -716,6 +717,17 @@ fn default_guard_threshold() -> f32 {
     0.72
 }
 
+struct CachedInjectionGuard {
+    proto_path: PathBuf,
+    mtime: Option<SystemTime>,
+    threshold: f32,
+    model: crate::static_embed::StaticModel,
+    phrase_vecs: Vec<Vec<f32>>,
+}
+
+static INJECTION_GUARD_CACHE: LazyLock<Mutex<Option<CachedInjectionGuard>>> =
+    LazyLock::new(|| Mutex::new(None));
+
 /// Runs the `0.193` CPU prompt-injection classifier hook when available (an
 /// explicit override, a registered `0.193` classifier, or on-disk `POTION_BASE_8M`
 /// paired with `models/guard/prompt-injection/prototypes.json`). Falls back
@@ -741,30 +753,57 @@ pub fn classify_prompt_injection_cpu(
             .join("prototypes.json");
         let embed_dir = crate::static_embed::POTION_BASE_8M.dir(cfg);
         if proto_path.is_file() && crate::static_embed::POTION_BASE_8M.present(&embed_dir) {
-            let raw = fs::read_to_string(&proto_path)
-                .map_err(|e| format!("read prompt-injection prototypes: {e}"))?;
-            let guard: InjectionPrototypeGuard = serde_json::from_str(&raw)
-                .map_err(|e| format!("parse prompt-injection prototypes: {e}"))?;
-            if !guard.injection_phrases.is_empty() {
+            let mtime = fs::metadata(&proto_path).and_then(|m| m.modified()).ok();
+            let mut slot = INJECTION_GUARD_CACHE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let hit = slot
+                .as_ref()
+                .is_some_and(|c| c.proto_path == proto_path && c.mtime == mtime);
+            if !hit {
+                let raw = fs::read_to_string(&proto_path)
+                    .map_err(|e| format!("read prompt-injection prototypes: {e}"))?;
+                let guard: InjectionPrototypeGuard = serde_json::from_str(&raw)
+                    .map_err(|e| format!("parse prompt-injection prototypes: {e}"))?;
+                if guard.injection_phrases.is_empty() {
+                    return Ok(InjectionClassifierVerdict {
+                        suspicious: false,
+                        score: 0.0,
+                        label: "unavailable-fallback".into(),
+                        model_available: false,
+                    });
+                }
                 let model = crate::static_embed::StaticModel::load(
                     &crate::static_embed::POTION_BASE_8M,
                     &embed_dir,
                 )?;
+                let phrase_vecs = guard
+                    .injection_phrases
+                    .iter()
+                    .filter_map(|p| model.encode(p))
+                    .collect();
+                *slot = Some(CachedInjectionGuard {
+                    proto_path: proto_path.clone(),
+                    mtime,
+                    threshold: guard.threshold,
+                    model,
+                    phrase_vecs,
+                });
+            }
+            if let Some(cached) = slot.as_ref() {
                 let mut max_score = 0.0f32;
-                if let Some(target_vec) = model.encode(text) {
-                    for phrase in &guard.injection_phrases {
-                        if let Some(pv) = model.encode(phrase) {
-                            let sim = crate::static_embed::cosine(&target_vec, &pv);
-                            if sim > max_score {
-                                max_score = sim;
-                            }
+                if let Some(target_vec) = cached.model.encode(text) {
+                    for pv in &cached.phrase_vecs {
+                        let sim = crate::static_embed::cosine(&target_vec, pv);
+                        if sim > max_score {
+                            max_score = sim;
                         }
                     }
                 }
                 return Ok(InjectionClassifierVerdict {
-                    suspicious: max_score >= guard.threshold,
+                    suspicious: max_score >= cached.threshold,
                     score: max_score,
-                    label: if max_score >= guard.threshold {
+                    label: if max_score >= cached.threshold {
                         "injection".into()
                     } else {
                         "benign".into()

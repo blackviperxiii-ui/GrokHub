@@ -1927,4 +1927,133 @@ Glow stays white.
             "sealed nodes must never enter disk index.sqlite"
         );
     }
+
+    #[test]
+    fn duplicate_id_fails_without_overwriting_and_concurrent_stores_never_collide() {
+        let dir = Tmp::new("amr-dup-and-conc");
+        let a = AmrStore::at(&dir.path);
+        let b = AmrStore::at(&dir.path);
+        let first = sync_draft(
+            "fact-unique-1",
+            "2026-10-08T00:00:00Z",
+            "Original fact line.",
+            Sensitivity::Plain,
+        );
+        a.remember(&first).unwrap();
+
+        let dup = sync_draft(
+            "fact-unique-1",
+            "2026-10-09T00:00:00Z",
+            "Overwrite attempt.",
+            Sensitivity::Plain,
+        );
+        assert!(matches!(
+            b.remember(&dup),
+            Err(AmrError::DuplicateId(ref id)) if id == "fact-unique-1"
+        ));
+        let loaded = std::fs::read_to_string(dir.path.join("nodes/fact-unique-1.md")).unwrap();
+        assert!(loaded.contains("Original fact line."), "{loaded}");
+
+        let t1 = std::thread::spawn({
+            let a = a.clone();
+            move || {
+                for i in 0..8 {
+                    let d = sync_draft(
+                        &format!("conc-a-{i}"),
+                        "2026-10-08T00:00:00Z",
+                        &format!("Line a-{i}"),
+                        Sensitivity::Plain,
+                    );
+                    a.remember(&d).unwrap();
+                    let _ = a.export_delta_since_at(0, "dev-a", 1_791_500_000_000).unwrap();
+                }
+            }
+        });
+        let t2 = std::thread::spawn({
+            let b = b.clone();
+            move || {
+                for i in 0..8 {
+                    let d = sync_draft(
+                        &format!("conc-b-{i}"),
+                        "2026-10-08T00:00:00Z",
+                        &format!("Line b-{i}"),
+                        Sensitivity::Plain,
+                    );
+                    b.remember(&d).unwrap();
+                    let _ = b.export_delta_since_at(0, "dev-b", 1_791_500_000_000).unwrap();
+                }
+            }
+        });
+        t1.join().unwrap();
+        t2.join().unwrap();
+        assert!(a.recall("Line b-7").iter().any(|h| h.id == "conc-b-7"));
+    }
+
+    #[test]
+    fn merge_delta_advances_equal_bool_pause_timestamp_and_restore_prunes_meta() {
+        let dir = Tmp::new("amr-pause-prune");
+        let store = AmrStore::at(&dir.path);
+        let d1 = sync_draft(
+            "fact-pause-1",
+            "2026-10-08T00:00:00Z",
+            "Track pause clock.",
+            Sensitivity::Plain,
+        );
+        store.remember(&d1).unwrap();
+        std::fs::write(
+            dir.path.join("nodes/fact-pause-1.paused"),
+            "paused: you asked\n",
+        )
+        .unwrap();
+        let initial = store
+            .export_delta_since_at(0, "dev-a", 1_791_500_000_000)
+            .unwrap();
+        assert!(initial.nodes[0].paused);
+
+        // Same paused bool (`true`) but higher timestamp must advance local `paused_at_ms`.
+        let mut remote_node = initial.nodes[0].clone();
+        let bumped_pause_ms = initial.nodes[0].paused_at_ms.saturating_add(50_000);
+        remote_node.paused_at_ms = bumped_pause_ms;
+        let delta = nyx_proto::hub_sync::AmrDelta {
+            version: nyx_proto::hub_sync::AMR_DELTA_VERSION,
+            source_device_id: "dev-b".into(),
+            since_cursor: 0,
+            next_cursor: 10,
+            nodes: vec![remote_node],
+            edges: vec![],
+            skills: vec![],
+            prefs: vec![],
+        };
+        store.merge_delta(&delta, bumped_pause_ms + 1_000).unwrap();
+        let exported = store
+            .export_delta_since_at(0, "dev-a", bumped_pause_ms + 2_000)
+            .unwrap();
+        assert_eq!(exported.nodes[0].paused_at_ms, bumped_pause_ms);
+
+        // Adding a node during a second merge and restoring backup must prune removed entries from sync-meta.
+        let dir_remote = Tmp::new("amr-pause-prune-remote");
+        let remote_store = AmrStore::at(&dir_remote.path);
+        let post_backup = sync_draft(
+            "fact-post-backup",
+            "2026-10-09T00:00:00Z",
+            "Post backup node.",
+            Sensitivity::Plain,
+        );
+        remote_store.remember(&post_backup).unwrap();
+        let remote_delta = remote_store
+            .export_delta_since_at(0, "dev-b", bumped_pause_ms + 5_000)
+            .unwrap();
+        let merged2 = store
+            .merge_delta(&remote_delta, bumped_pause_ms + 6_000)
+            .unwrap();
+        let backup_name = merged2.backup_dir.unwrap();
+        assert!(store.restore_sync_backup(&backup_name).unwrap());
+        let after_restore = store
+            .export_delta_since_at(0, "dev-a", bumped_pause_ms + 7_000)
+            .unwrap();
+        assert!(after_restore
+            .nodes
+            .iter()
+            .all(|n| n.id != "fact-post-backup"));
+    }
 }

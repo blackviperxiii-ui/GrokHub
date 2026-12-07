@@ -1155,14 +1155,18 @@ pub(crate) fn store_catalog_with(
     }
 }
 
-fn download_store_bytes(config_dir: &Path, url: &str, cap: u64) -> Result<Vec<u8>, String> {
-    use std::io::Read;
+fn open_store_download_with<R>(
+    config_dir: &Path,
+    url: &str,
+    overall: Option<std::time::Duration>,
+    consume: impl FnOnce(&mut dyn std::io::Read) -> Result<R, String>,
+) -> Result<R, String> {
     if url.trim().is_empty() {
         return Err("No download address is configured for this store item.".into());
     }
     let agent = nyx_core::http::agent(nyx_core::http::Opts {
         connect: std::time::Duration::from_secs(20),
-        overall: Some(std::time::Duration::from_secs(60)),
+        overall,
         redirects: 0,
         public_only: true,
         ..Default::default()
@@ -1182,15 +1186,39 @@ fn download_store_bytes(config_dir: &Path, url: &str, cap: u64) -> Result<Vec<u8
     if resp.status() != 200 {
         return Err(format!("Download answered HTTP {}.", resp.status()));
     }
-    let mut body = Vec::new();
-    resp.into_reader()
-        .take(cap + 1)
-        .read_to_end(&mut body)
-        .map_err(|e| format!("Failed reading store item: {e}"))?;
-    if body.len() as u64 > cap {
-        return Err("Store download exceeded the maximum allowed size.".into());
-    }
-    Ok(body)
+    let mut reader = resp.into_reader();
+    consume(&mut reader)
+}
+
+fn download_store_bytes(config_dir: &Path, url: &str, cap: u64) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    open_store_download_with(
+        config_dir,
+        url,
+        Some(std::time::Duration::from_secs(60)),
+        |reader| {
+            let mut body = Vec::new();
+            reader
+                .take(cap + 1)
+                .read_to_end(&mut body)
+                .map_err(|e| format!("Failed reading store item: {e}"))?;
+            if body.len() as u64 > cap {
+                return Err("Store download exceeded the maximum allowed size.".into());
+            }
+            Ok(body)
+        },
+    )
+}
+
+fn download_store_to_file(
+    config_dir: &Path,
+    url: &str,
+    cap: u64,
+    dest: &Path,
+) -> Result<(u64, String), String> {
+    open_store_download_with(config_dir, url, None, |reader| {
+        nyx_core::stream_store_reader_to_file(reader, dest, cap)
+    })
 }
 
 fn store_action_outcome(
@@ -1328,18 +1356,6 @@ pub(crate) fn store_install_or_update_with(
             }
         }
         nyx_core::StoreEntryKind::KnowledgePack => {
-            let owned;
-            let bytes: &[u8] = if let Some(b) = payload {
-                b
-            } else {
-                owned = download_store_bytes(
-                    config_dir,
-                    &entry.source_url,
-                    nyx_core::KNOWLEDGE_PACK_MAX_BYTES,
-                )?;
-                &owned
-            };
-            nyx_core::verify_entry_payload(&entry, bytes)?;
             let manifest = nyx_core::KnowledgePackManifest {
                 id: entry.id.clone(),
                 name: entry.name.clone(),
@@ -1351,7 +1367,39 @@ pub(crate) fn store_install_or_update_with(
                 source_url: entry.source_url.clone(),
                 min_tier: entry.min_tier.clone(),
             };
-            nyx_core::install_knowledge_pack_bytes(config_dir, bytes, &manifest, None)?;
+            if let Some(bytes) = payload {
+                nyx_core::verify_entry_payload(&entry, bytes)?;
+                nyx_core::install_knowledge_pack_bytes(config_dir, bytes, &manifest, None)?;
+            } else {
+                if !nyx_core::is_allowed_spdx_license(&entry.license) {
+                    return Err(format!(
+                        "store entry `{}` license `{}` is not in the SPDX allowlist",
+                        entry.id, entry.license
+                    ));
+                }
+                struct StagingFile(PathBuf);
+                impl Drop for StagingFile {
+                    fn drop(&mut self) {
+                        let _ = fs::remove_file(&self.0);
+                    }
+                }
+                static DL_SEQ: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(0);
+                let seq = DL_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let stage = StagingFile(
+                    config_dir
+                        .join(".quarantine")
+                        .join(format!("pack-dl-{}-{seq}.sqlite.tmp", std::process::id())),
+                );
+                let (actual_bytes, actual_sha) = download_store_to_file(
+                    config_dir,
+                    &entry.source_url,
+                    nyx_core::KNOWLEDGE_PACK_MAX_BYTES,
+                    &stage.0,
+                )?;
+                nyx_core::verify_entry_digest_and_size(&entry, actual_bytes, &actual_sha)?;
+                nyx_core::install_knowledge_pack_from_file(config_dir, &stage.0, &manifest, None)?;
+            }
             format!("Installed {} ({}).", entry.name, entry.version)
         }
     };

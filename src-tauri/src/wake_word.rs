@@ -40,8 +40,25 @@ static KWS_HOOK: Mutex<Option<KwsHook>> = Mutex::new(None);
 /// Whether voice mode holds the mic, kept even before a listener exists so a
 /// listener built later starts paused.
 static VOICE_BUSY: AtomicBool = AtomicBool::new(false);
-/// Background OS mic-stream capture loop flag.
+/// Background OS mic-stream capture loop flag & handles.
 static CAPTURE_RUNNING: AtomicBool = AtomicBool::new(false);
+static CAPTURE_THREAD: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
+#[cfg(not(test))]
+static CAPTURE_CHILD: Mutex<Option<std::process::Child>> = Mutex::new(None);
+
+fn kill_active_capture_child() {
+    #[cfg(not(test))]
+    {
+        let mut child_opt = CAPTURE_CHILD
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .take();
+        if let Some(ref mut child) = child_opt {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
 
 fn store() -> MutexGuard<'static, ()> {
     STORE.lock().unwrap_or_else(|err| err.into_inner())
@@ -578,10 +595,17 @@ fn game_muted_now(config_dir: &Path) -> bool {
 /// `game_active && !allow_in_games`, or mic consent revocation occurs.
 #[cfg(not(test))]
 pub fn start_capture_loop(config_dir: PathBuf) {
-    if CAPTURE_RUNNING.swap(true, Ordering::SeqCst) {
+    let mut thread_slot = CAPTURE_THREAD
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    if thread_slot.as_ref().is_some_and(|h| !h.is_finished()) {
         return;
     }
-    std::thread::spawn(move || {
+    if let Some(done) = thread_slot.take() {
+        let _ = done.join();
+    }
+    CAPTURE_RUNNING.store(true, Ordering::SeqCst);
+    let handle = std::thread::spawn(move || {
         nyx_agent::indexers::power::lower_thread_priority();
         let frame_bytes =
             (nyx_core::voice_turn::RATE as usize * nyx_core::voice_turn::FRAME_MS as usize / 1000)
@@ -614,7 +638,12 @@ pub fn start_capture_loop(config_dir: PathBuf) {
                 std::thread::sleep(std::time::Duration::from_secs(2));
                 continue;
             };
-            if let Some(mut stdout) = child.stdout.take() {
+            let stdout = child.stdout.take();
+            *CAPTURE_CHILD
+                .lock()
+                .unwrap_or_else(|err| err.into_inner()) = Some(child);
+            let mut backoff_ms = 0u64;
+            if let Some(mut stdout) = stdout {
                 let mut buf = vec![0u8; frame_bytes];
                 while CAPTURE_RUNNING.load(Ordering::SeqCst)
                     && !is_voice_busy()
@@ -625,26 +654,59 @@ pub fn start_capture_loop(config_dir: PathBuf) {
                         Ok(()) => {
                             let samples = s16le(&buf);
                             match push_pcm_16k(&config_dir, &samples) {
+                                Ok(out) if matches!(out.paused_reason, Some(WakePauseReason::Cooldown)) => {}
+                                Ok(out)
+                                    if matches!(
+                                        out.paused_reason,
+                                        Some(
+                                            WakePauseReason::MicConsentOff
+                                                | WakePauseReason::ListenOff
+                                                | WakePauseReason::NotArmed
+                                        )
+                                    ) =>
+                                {
+                                    CAPTURE_RUNNING.store(false, Ordering::SeqCst);
+                                    break;
+                                }
                                 Ok(out) if out.paused_reason.is_some() => break,
-                                Err(_) => break,
+                                Err(_) => {
+                                    backoff_ms = 500;
+                                    break;
+                                }
                                 Ok(_) => {}
                             }
                         }
-                        Err(_) => break,
+                        Err(_) => {
+                            backoff_ms = 500;
+                            break;
+                        }
                     }
                 }
             }
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_active_capture_child();
             clear_audio_buffer();
+            if backoff_ms > 0 && CAPTURE_RUNNING.load(Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(backoff_ms));
+            }
         }
         clear_audio_buffer();
     });
+    *thread_slot = Some(handle);
 }
 
 /// Stop any active background mic capture thread and wipe the RAM ring buffer.
 pub fn stop_capture_loop() {
     CAPTURE_RUNNING.store(false, Ordering::SeqCst);
+    kill_active_capture_child();
+    let handle = CAPTURE_THREAD
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .take();
+    if let Some(h) = handle {
+        if h.thread().id() != std::thread::current().id() {
+            let _ = h.join();
+        }
+    }
     clear_audio_buffer();
 }
 
