@@ -1,6 +1,6 @@
 import { errorText } from "../../errorText";
 import { PRODUCT_NAME } from "../../brand";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   checkMatterPairingCode,
   commissionHomeMatter,
@@ -23,16 +23,21 @@ export function AddDevice({ onNote }: { onNote: (text: string) => void }) {
   const [code, setCode] = useState("");
   const [busy, setBusy] = useState(false);
   const [path, setPath] = useState<"join" | "new">("join");
+  const onNoteRef = useRef(onNote);
+
+  useEffect(() => {
+    onNoteRef.current = onNote;
+  }, [onNote]);
 
   useEffect(() => {
     getHomeMatter()
       .then((v) => {
         setView(v);
         setPath(v.defaultPath === "primary" ? "new" : "join");
-        if (v.note) onNote(v.note);
+        if (v.note) onNoteRef.current(v.note);
       })
-      .catch((err) => onNote(errorText(err)));
-  }, [onNote]);
+      .catch((err) => onNoteRef.current(errorText(err)));
+  }, []);
 
   async function refresh() {
     setBusy(true);

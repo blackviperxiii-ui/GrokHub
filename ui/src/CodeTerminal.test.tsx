@@ -515,6 +515,22 @@ describe("Code tab → Terminal", () => {
     const leaveTab = new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true });
     expect(xterm.state.keyHandler?.(leaveTab)).toBe(false);
     expect(screen.getByRole("button", { name: "After terminal" })).toHaveFocus();
+
+    // Real browser ordering: onKeyDownCapture receives the DOM event before xterm's custom key handler.
+    // Both phases must suppress Tab so it neither keeps focus nor leaks \t to the shell.
+    inside.focus();
+    const realEsc = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+    act(() => {
+      inside.dispatchEvent(realEsc);
+    });
+    expect(xterm.state.keyHandler?.(realEsc)).toBe(true);
+    const realTab = new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true });
+    act(() => {
+      inside.dispatchEvent(realTab);
+    });
+    expect(realTab.defaultPrevented).toBe(true);
+    expect(xterm.state.keyHandler?.(realTab)).toBe(false);
+    expect(screen.getByRole("button", { name: "After terminal" })).toHaveFocus();
   });
 
   it("toggles screenReaderMode on Terminal and remembers the setting", async () => {

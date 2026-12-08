@@ -364,7 +364,9 @@ export default function CodeTerminal() {
         role="group"
         aria-label="Terminal output"
         onKeyDownCapture={(e) => {
-          handleEscapeThenTab(e);
+          if (!handleEscapeThenTab(e.nativeEvent)) {
+            e.preventDefault();
+          }
         }}
       />
     </div>

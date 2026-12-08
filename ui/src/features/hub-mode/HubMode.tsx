@@ -1,6 +1,6 @@
 import { errorText } from "../../errorText";
 import { PRODUCT_NAME } from "../../brand";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Toggle } from "../../Toggle";
 import { MatterBridge } from "./MatterBridge";
 import { ThreadOtbr } from "./ThreadOtbr";
@@ -23,16 +23,21 @@ export function HubMode({ onNote }: { onNote: (text: string) => void }) {
   const [view, setView] = useState<HubModeView | null>(null);
   const [busy, setBusy] = useState(false);
   const [offer, setOffer] = useState<"join" | "primary">("primary");
+  const onNoteRef = useRef(onNote);
+
+  useEffect(() => {
+    onNoteRef.current = onNote;
+  }, [onNote]);
 
   useEffect(() => {
     getHubMode()
       .then((v) => {
         setView(v);
         setOffer(v.defaultOffer === "join" ? "join" : "primary");
-        if (v.note) onNote(v.note);
+        if (v.note) onNoteRef.current(v.note);
       })
-      .catch((err) => onNote(errorText(err)));
-  }, [onNote]);
+      .catch((err) => onNoteRef.current(errorText(err)));
+  }, []);
 
   async function flip(enabled: boolean) {
     setBusy(true);

@@ -94,6 +94,16 @@ export function PcFiles() {
     });
   }, []);
 
+  const onTidyNote = useCallback((msg: string | null) => setSectionNote("tidy", msg), [setSectionNote]);
+  const onResumeNote = useCallback((msg: string | null) => setSectionNote("resume", msg), [setSectionNote]);
+  const onNetNote = useCallback((msg: string | null) => setSectionNote("net", msg), [setSectionNote]);
+  const onHubNote = useCallback((msg: string) => setSectionNote("hub", msg), [setSectionNote]);
+  const onMatterNote = useCallback((msg: string) => setSectionNote("matter", msg), [setSectionNote]);
+  const onNetSaved = useCallback(
+    () => void getPcFiles().then(setPage, (err) => setSectionNote("net", errorText(err))),
+    [setSectionNote],
+  );
+
   const fetchPage = useCallback(() => {
     getPcFiles().then(
       (next) => {
@@ -226,7 +236,7 @@ export function PcFiles() {
           Suggest a Downloads cleanup
         </Toggle>
         <p className="note">{TIDY_NOTE}</p>
-        {page.downloadsTidy && <TidyReview onNote={(msg) => setSectionNote("tidy", msg)} />}
+        {page.downloadsTidy && <TidyReview onNote={onTidyNote} />}
         <SectionStatus text={notes.tidy} />
       </section>
 
@@ -308,7 +318,7 @@ export function PcFiles() {
                 })
               }
             />
-            <ResumeList folders={page.codeFolders} onNote={(msg) => setSectionNote("resume", msg)} />
+            <ResumeList folders={page.codeFolders} onNote={onResumeNote} />
           </>
         )}
         <SectionStatus
@@ -331,8 +341,8 @@ export function PcFiles() {
         {page.netLog && (
           <NetLog
             page={page}
-            onNote={(msg) => setSectionNote("net", msg)}
-            onSaved={() => void getPcFiles().then(setPage, (err) => setSectionNote("net", errorText(err)))}
+            onNote={onNetNote}
+            onSaved={onNetSaved}
           />
         )}
         <SectionStatus text={notes.net} />
@@ -450,12 +460,12 @@ export function PcFiles() {
       ) : null}
 
       <section className="pc-files-section" aria-label="Hub mode">
-        <HubMode onNote={(msg) => setSectionNote("hub", msg)} />
+        <HubMode onNote={onHubNote} />
         <SectionStatus text={notes.hub} />
       </section>
 
       <section className="pc-files-section" aria-label="Smart home devices">
-        <AddDevice onNote={(msg) => setSectionNote("matter", msg)} />
+        <AddDevice onNote={onMatterNote} />
         <SectionStatus text={notes.matter} />
       </section>
     </div>
