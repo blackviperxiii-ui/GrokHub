@@ -386,4 +386,29 @@ describe("Personality", () => {
     }
     expect(api.deletePersonality).not.toHaveBeenCalled();
   });
+
+  it("moves focus to Discard changes when Duplicate is clicked on a dirty editor and clears dirty on Save", async () => {
+    const updatedCopy = { ...COPY, name: "Pirate Two" };
+    api.getPersonalities.mockResolvedValue(page("default", [preset(), COPY]));
+    api.savePersonality.mockResolvedValue(page("default", [preset(), updatedCopy]));
+    render(<Personality />);
+    await screen.findByRole("list", { name: "Personalities" });
+
+    await userEvent.click(card("Pirate copy").getByRole("button", { name: "Edit" }));
+    const editor = within(screen.getByRole("form", { name: "Edit Pirate copy" }));
+    await userEvent.clear(editor.getByLabelText("Name"));
+    await userEvent.type(editor.getByLabelText("Name"), "Pirate Two");
+
+    // Duplicate on a card below opens Discard changes? and moves focus into the confirm row.
+    await userEvent.click(card("Pirate copy").getByRole("button", { name: "Duplicate" }));
+    const confirm = within(editor.getByRole("group", { name: "Discard changes?" }));
+    expect(confirm.getByRole("button", { name: "Keep" })).toHaveFocus();
+    await userEvent.click(confirm.getByRole("button", { name: "Keep" }));
+
+    // Saving clears dirty state so Close closes immediately with no prompt.
+    await userEvent.click(editor.getByRole("button", { name: "Save" }));
+    expect(await screen.findByRole("status")).toHaveTextContent("Saved Pirate Two.");
+    await userEvent.click(editor.getByRole("button", { name: "Close" }));
+    expect(screen.queryByRole("form")).toBeNull();
+  });
 });
