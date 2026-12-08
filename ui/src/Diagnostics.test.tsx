@@ -145,4 +145,22 @@ describe("Diagnostics", () => {
     expect(await screen.findByRole("switch", { name: "Include recent app logs" })).not.toBeDisabled();
     expect(modeSwitch).not.toBeDisabled();
   });
+
+  it("reports revealSaved errors cleanly via status", async () => {
+    api.getDiagnostics.mockResolvedValue(on);
+    api.diagnosticsPreview.mockResolvedValue(shown);
+    api.diagnosticsSave.mockResolvedValue({
+      token: "saved-1",
+      path: "/x/a.zip",
+      status: "Saved a.zip to Diagnostics",
+    });
+    api.revealSaved.mockRejectedValueOnce(new Error("File manager unavailable"));
+    render(<Diagnostics />);
+    await userEvent.click(await screen.findByRole("button", { name: "Make a bundle" }));
+    await userEvent.click(await screen.findByRole("button", { name: "Save" }));
+    await userEvent.click(await screen.findByRole("button", { name: "Show in folder" }));
+    const err = await screen.findByText("File manager unavailable");
+    expect(err).toHaveAttribute("role", "status");
+    expect(err).toHaveClass("status--error");
+  });
 });

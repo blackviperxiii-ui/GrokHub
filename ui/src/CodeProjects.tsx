@@ -177,6 +177,7 @@ export function CodeProjects({
   const [undoDeleted, setUndoDeleted] = useState<ProjectSession | null>(null);
   const [reload, setReload] = useState(0);
   const [sessionTodos, setSessionTodos] = useState<Record<string, TodoWire[]>>({});
+  const [todoLoad, setTodoLoad] = useState<Record<string, { status: "loaded" | "error"; error?: string }>>({});
   const [expandedSession, setExpandedSession] = useState<string | null>(null);
 
   // Runs each time the tab shows, so a project bound in chat and a session
@@ -466,10 +467,14 @@ export function CodeProjects({
     const id = expandedSession;
     Promise.resolve(getQueue(id)).then(
       (queue) => {
-        if (cancel || !queue?.todos) return;
-        setSessionTodos((prev) => ({ ...prev, [id]: queue.todos }));
+        if (cancel) return;
+        setSessionTodos((prev) => ({ ...prev, [id]: queue?.todos ?? [] }));
+        setTodoLoad((prev) => ({ ...prev, [id]: { status: "loaded" } }));
       },
-      () => {},
+      (err) => {
+        if (cancel) return;
+        setTodoLoad((prev) => ({ ...prev, [id]: { status: "error", error: errorText(err) } }));
+      },
     );
     return () => {
       cancel = true;
@@ -809,6 +814,7 @@ export function CodeProjects({
               {shown.map((c) => {
                 const title = c.title || "Untitled chat";
                 const todos = sessionTodos[c.id] ?? [];
+                const todoState = todoLoad[c.id];
                 const summary = summarizeTodos(todos);
                 const openTodos = expandedSession === c.id;
                 return (
@@ -842,16 +848,28 @@ export function CodeProjects({
                     >
                       …
                     </button>
-                    {openTodos && summary.total > 0 && (
+                    {openTodos && (
                       <div className="code-session-todos">
-                        <TodoPlan
-                          todos={todos}
-                          conversationId={c.id}
-                          surface="code"
-                          onTodos={(next) => setSessionTodos((prev) => ({ ...prev, [c.id]: next }))}
-                          onAddToBoard={() => void addToBoard(c)}
-                          onError={setNote}
-                        />
+                        {summary.total > 0 ? (
+                          <TodoPlan
+                            todos={todos}
+                            conversationId={c.id}
+                            surface="code"
+                            onTodos={(next) => setSessionTodos((prev) => ({ ...prev, [c.id]: next }))}
+                            onAddToBoard={() => void addToBoard(c)}
+                            onError={setNote}
+                          />
+                        ) : todoState?.status === "error" ? (
+                          <p className="note warn" role="status">
+                            {todoState.error}
+                          </p>
+                        ) : todoState?.status === "loaded" ? (
+                          <p className="note">No plan steps yet.</p>
+                        ) : (
+                          <p className="note" role="status">
+                            Loading plan…
+                          </p>
+                        )}
                       </div>
                     )}
                   </li>

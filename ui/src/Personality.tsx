@@ -83,6 +83,7 @@ export function Personality() {
     null | { kind: "close" } | { kind: "edit"; preset: Preset } | { kind: "duplicate"; preset: Preset }
   >(null);
   const nameRef = useRef<HTMLInputElement>(null);
+  const discardRef = useRef<HTMLDivElement>(null);
   const [note, setNote] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   /** The 18+ check is showing: the switch was turned on before it was answered. */
@@ -107,6 +108,12 @@ export function Personality() {
   useEffect(() => {
     if (draftId) nameRef.current?.focus();
   }, [draftId]);
+
+  useEffect(() => {
+    if (!pendingDiscard) return;
+    discardRef.current?.scrollIntoView?.({ block: "nearest" });
+    discardRef.current?.querySelector<HTMLButtonElement>("button.quiet")?.focus();
+  }, [pendingDiscard]);
 
   useEffect(() => {
     if (!confirmDelete) return;
@@ -414,13 +421,15 @@ export function Personality() {
             </button>
           </div>
           {pendingDiscard && (
-            <ConfirmRow
-              question="Discard changes?"
-              detail="Your edits to this personality haven't been saved."
-              action="Discard"
-              onConfirm={() => void confirmDiscard()}
-              onCancel={() => setPendingDiscard(null)}
-            />
+            <div ref={discardRef}>
+              <ConfirmRow
+                question="Discard changes?"
+                detail="Your edits to this personality haven't been saved."
+                action="Discard"
+                onConfirm={() => void confirmDiscard()}
+                onCancel={() => setPendingDiscard(null)}
+              />
+            </div>
           )}
         </form>
       )}

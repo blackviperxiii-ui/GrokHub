@@ -167,6 +167,11 @@ describe("styles.css views rail and top bar", () => {
     expect(row).toContain("flex-direction: row;");
     expect(row).toContain("flex-wrap: nowrap;");
     expect(row).not.toMatch(/overflow/);
+
+    const h740 = mediaBlocks(CSS, "(max-height: 740px)").find((b) => b.includes(".app {")) ?? "";
+    expect(rule(h740, ".app {")).toContain("var(--tabbar-space, 0px)");
+    const h500 = mediaBlocks(CSS, "(max-height: 500px)").find((b) => b.includes(".app {")) ?? "";
+    expect(rule(h500, ".app {")).toContain("var(--tabbar-space, 0px)");
   });
 
   it("opens Chat's right column at the widths NyxDock.tsx uses", () => {

@@ -692,4 +692,18 @@ describe("helpers", () => {
     await userEvent.click(await screen.findByRole("button", { name: "Undo" }));
     expect(onSessionRestored).toHaveBeenCalledWith("c");
   });
+
+  it("shows empty message and error status when expanding an empty or failing Plan", async () => {
+    api.getQueue
+      .mockResolvedValueOnce({ tasks: [], todos: [] })
+      .mockRejectedValueOnce(new Error("queue unavailable"));
+    show();
+    const pill = await screen.findByRole("button", { name: "Plan for Chat c" });
+    await userEvent.click(pill);
+    expect(await screen.findByText("No plan steps yet.")).toBeVisible();
+
+    const otherPill = screen.getByRole("button", { name: "Plan for Chat a" });
+    await userEvent.click(otherPill);
+    expect(await screen.findByRole("status")).toHaveTextContent("queue unavailable");
+  });
 });
