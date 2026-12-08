@@ -1,5 +1,5 @@
 import { errorText } from "./errorText";
-import { useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import {
   getMemoryGraph,
   type MemoryEdgeKind,
@@ -204,26 +204,52 @@ export function MemoryMap({
   const [hidden, setHidden] = useState<string[]>([]);
   const [onlyProposed, setOnlyProposed] = useState(false);
   const [picked, setPicked] = useState<string | null>(null);
+  const [activeId, setActiveId] = useState<string | null>(null);
+  const svgRef = useRef<SVGSVGElement | null>(null);
+  const loadAskRef = useRef(0);
 
-  useEffect(() => {
-    let dropped = false;
+  const loadGraph = useCallback(() => {
+    const req = ++loadAskRef.current;
     getMemoryGraph().then(
       (next) => {
-        if (dropped) return;
+        if (req !== loadAskRef.current) return;
         setGraph(next);
         setError(null);
       },
       (err: unknown) => {
-        if (!dropped) setError(errorText(err));
+        if (req === loadAskRef.current) setError(errorText(err));
       },
     );
-    return () => {
-      dropped = true;
-    };
-  }, [rows]);
+  }, []);
 
-  if (error) return <p className="note warn">The map couldn't load: {error}</p>;
-  if (!graph) return <p className="empty">Loading the map…</p>;
+  useEffect(() => {
+    const reqRef = loadAskRef;
+    loadGraph();
+    return () => {
+      reqRef.current += 1;
+    };
+  }, [loadGraph, rows]);
+
+  function retryLoad() {
+    setError(null);
+    loadGraph();
+  }
+
+  if (!graph) {
+    if (error) {
+      return (
+        <div className="memory-map">
+          <p className="note warn" role="status">
+            The map couldn't load: {error}
+          </p>
+          <button type="button" className="quiet" onClick={retryLoad}>
+            Try again
+          </button>
+        </div>
+      );
+    }
+    return <p className="empty">Loading the map…</p>;
+  }
   if (graph.nodes.length === 0) return <p className="empty">{MAP_EMPTY}</p>;
 
   const kinds = [...new Set(graph.nodes.map((node) => node.kind))].sort(
@@ -241,10 +267,31 @@ export function MemoryMap({
     return node ? nodeLabel(node) : id;
   };
   const choice = picked && shownIds.has(picked) ? byId.get(picked) : undefined;
+  const focusId =
+    (activeId && shownIds.has(activeId) ? activeId : null) ??
+    (picked && shownIds.has(picked) ? picked : null) ??
+    layout.placed[0]?.node.id ??
+    null;
   const pairs = disagreements(edges);
+
+  function moveFocus(index: number) {
+    const next = layout.placed[index]?.node.id;
+    if (!next) return;
+    setActiveId(next);
+    const els = svgRef.current?.querySelectorAll<SVGGElement>(".memory-map-node");
+    els?.[index]?.focus();
+  }
 
   return (
     <div className="memory-map">
+      {error && (
+        <p className="note warn" role="status">
+          The map couldn't refresh: {error}{" "}
+          <button type="button" className="quiet" onClick={retryLoad}>
+            Try again
+          </button>
+        </p>
+      )}
       <div className="memory-map-filters" role="group" aria-label="Map filters">
         {kinds.map((kind) => (
           <label key={kind} className="memory-map-filter">
@@ -274,6 +321,7 @@ export function MemoryMap({
       ) : (
         <div className="memory-map-canvas">
           <svg
+            ref={svgRef}
             width={layout.width}
             height={layout.height}
             viewBox={`0 0 ${layout.width} ${layout.height}`}
@@ -302,13 +350,14 @@ export function MemoryMap({
                 </path>
               );
             })}
-            {layout.placed.map(({ node, x, y }) => {
+            {layout.placed.map(({ node, x, y }, index) => {
               const name = nodeLabel(node);
               const state = [
                 node.proposed ? "a guess, not used" : "",
                 node.paused ? "not used" : "",
                 node.superseded ? "replaced" : "",
               ].filter(Boolean);
+              const len = layout.placed.length;
               return (
                 <g
                   key={node.id}
@@ -323,16 +372,38 @@ export function MemoryMap({
                     .filter(Boolean)
                     .join(" ")}
                   role="button"
-                  tabIndex={0}
+                  tabIndex={focusId === node.id ? 0 : -1}
                   aria-pressed={picked === node.id}
                   aria-label={`${kindLabel(node.kind)}: ${name}${state.length ? `, ${state.join(", ")}` : ""}`}
+                  onFocus={() => setActiveId(node.id)}
                   onClick={() => setPicked(picked === node.id ? null : node.id)}
                   onKeyDown={(e) => {
+                    if (e.key === "ArrowRight" || e.key === "ArrowDown") {
+                      e.preventDefault();
+                      moveFocus((index + 1) % len);
+                      return;
+                    }
+                    if (e.key === "ArrowLeft" || e.key === "ArrowUp") {
+                      e.preventDefault();
+                      moveFocus((index - 1 + len) % len);
+                      return;
+                    }
+                    if (e.key === "Home") {
+                      e.preventDefault();
+                      moveFocus(0);
+                      return;
+                    }
+                    if (e.key === "End") {
+                      e.preventDefault();
+                      moveFocus(len - 1);
+                      return;
+                    }
                     if (e.key !== "Enter" && e.key !== " ") return;
                     e.preventDefault();
                     setPicked(picked === node.id ? null : node.id);
                   }}
                 >
+                  <title>{name}</title>
                   <circle cx={x} cy={y} r={R} />
                   <text x={x + R + 6} y={y + 4}>
                     {short(name)}
@@ -434,9 +505,14 @@ function Picked({
   renderRow: (row: MemoryRow) => ReactNode;
   onPick: (id: string) => void;
 }) {
+  const panelRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    panelRef.current?.scrollIntoView?.({ block: "nearest" });
+    panelRef.current?.focus();
+  }, [node.id]);
   const versions = versionsOf(node.id, edges);
   return (
-    <div className="memory-map-picked" role="group" aria-label={`Picked: ${nodeLabel(node)}`}>
+    <div ref={panelRef} tabIndex={-1} className="memory-map-picked" role="group" aria-label={`Picked: ${nodeLabel(node)}`}>
       <h3>{kindLabel(node.kind)}</h3>
       {row ? <ul className="rows">{renderRow(row)}</ul> : <p className="note">{node.sealed ? MAP_PRIVATE_NOTE : nodeLabel(node)}</p>}
       {versions.length > 1 && (

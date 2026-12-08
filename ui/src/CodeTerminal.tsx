@@ -9,6 +9,53 @@ export const TERM_TITLE = "Terminal";
 export const TERM_NOTE =
   "Your own shell, started in the project folder. Secret values are hidden in what it shows. Commands typed here, git push included, skip the push guard above.";
 export const TERM_ENDED = "The shell ended.";
+export const TERM_ESCAPE_HINT = "Esc then Tab to leave";
+export const TERM_SR_KEY = "nyx.codeTerm.screenReaderMode";
+const ESCAPE_LATCH_MS = 1500;
+
+function readScreenReaderPref(): boolean {
+  try {
+    const saved = localStorage.getItem(TERM_SR_KEY);
+    return saved === "1" || saved === "true";
+  } catch {
+    return false;
+  }
+}
+
+function moveFocusOut(container: HTMLElement | null, reverse: boolean): boolean {
+  if (!container) return false;
+  const selector =
+    'a[href], button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])';
+  const focusables = Array.from(document.querySelectorAll<HTMLElement>(selector)).filter((el) => {
+    if (container.contains(el)) return false;
+    if (el.closest("[hidden]")) return false;
+    return true;
+  });
+  if (focusables.length === 0) return false;
+  const all = Array.from(document.querySelectorAll<HTMLElement>(selector)).filter(
+    (el) => container.contains(el) || !el.closest("[hidden]"),
+  );
+  const firstInside = all.findIndex((el) => container.contains(el));
+  const lastInside = all.reduce((acc, el, i) => (container.contains(el) ? i : acc), -1);
+  if (reverse) {
+    for (let i = (firstInside >= 0 ? firstInside - 1 : all.length - 1); i >= 0; i--) {
+      if (!container.contains(all[i]) && !all[i].closest("[hidden]")) {
+        all[i].focus();
+        return true;
+      }
+    }
+    focusables[focusables.length - 1]?.focus();
+    return true;
+  }
+  for (let i = lastInside + 1; i < all.length; i++) {
+    if (!container.contains(all[i]) && !all[i].closest("[hidden]")) {
+      all[i].focus();
+      return true;
+    }
+  }
+  focusables[0]?.focus();
+  return true;
+}
 
 /** A theme color from the page's own variables, so the terminal matches. */
 function themeColor(name: string, fallback: string): string {
@@ -47,6 +94,10 @@ export default function CodeTerminal() {
   const [ended, setEnded] = useState(false);
   const [live, setLive] = useState(false);
   const [note, setNote] = useState<string | null>(null);
+  const [srMode, setSrMode] = useState(readScreenReaderPref);
+  const srModeRef = useRef(srMode);
+  const escapeArmedUntil = useRef(0);
+  const handledKeyEvents = useRef(new WeakSet<object>());
   const host = useRef<HTMLDivElement | null>(null);
   const term = useRef<Terminal | null>(null);
   const fit = useRef<FitAddon | null>(null);
@@ -156,6 +207,7 @@ export default function CodeTerminal() {
           fontFamily: "ui-monospace, monospace",
           fontSize: 13,
           scrollback: 5000,
+          screenReaderMode: srModeRef.current,
           // The stock colors are made for a dark screen; this keeps each one readable on the panel.
           minimumContrastRatio: 4.5,
           theme: termTheme(),
@@ -165,6 +217,10 @@ export default function CodeTerminal() {
               void openExternal(uri).catch((err) => setNote(err instanceof Error ? err.message : String(err)));
             },
           },
+        });
+        t.attachCustomKeyEventHandler?.((event) => {
+          if (event.type !== "keydown") return true;
+          return handleEscapeThenTab(event);
         });
         const f = new FitAddon();
         t.loadAddon(f);
@@ -192,6 +248,7 @@ export default function CodeTerminal() {
       } else {
         term.current.reset();
         term.current.options.theme = termTheme();
+        term.current.options.screenReaderMode = srModeRef.current;
       }
       fit.current?.fit();
       const t = term.current;
@@ -218,6 +275,45 @@ export default function CodeTerminal() {
     }
   }
 
+  function handleEscapeThenTab(event: Pick<KeyboardEvent, "key" | "shiftKey" | "ctrlKey" | "altKey" | "metaKey" | "preventDefault">): boolean {
+    if (handledKeyEvents.current.has(event)) {
+      return false;
+    }
+    if (event.key === "Escape" && !event.ctrlKey && !event.altKey && !event.metaKey) {
+      escapeArmedUntil.current = Date.now() + ESCAPE_LATCH_MS;
+      return true;
+    }
+    if (event.key === "Tab") {
+      if (Date.now() <= escapeArmedUntil.current) {
+        escapeArmedUntil.current = 0;
+        handledKeyEvents.current.add(event);
+        event.preventDefault();
+        moveFocusOut(host.current, event.shiftKey);
+        return false;
+      }
+      escapeArmedUntil.current = 0;
+      return true;
+    }
+    if (!["Shift", "Control", "Alt", "Meta"].includes(event.key)) {
+      escapeArmedUntil.current = 0;
+    }
+    return true;
+  }
+
+  function toggleSrMode() {
+    const next = !srMode;
+    srModeRef.current = next;
+    setSrMode(next);
+    if (term.current) {
+      term.current.options.screenReaderMode = next;
+    }
+    try {
+      localStorage.setItem(TERM_SR_KEY, next ? "1" : "0");
+    } catch {
+      /* private mode */
+    }
+  }
+
   async function stop() {
     session.current = null;
     setLive(false);
@@ -233,17 +329,24 @@ export default function CodeTerminal() {
     <div className="code-terminal">
       <div className="code-editor-bar">
         <h3>{TERM_TITLE}</h3>
-        {live ? (
-          <button type="button" className="quiet" onClick={() => void stop()}>
-            Close terminal
+        <div className="card-buttons">
+          {live ? (
+            <button type="button" className="quiet" onClick={() => void stop()}>
+              Close terminal
+            </button>
+          ) : (
+            <button type="button" onClick={() => void start()} disabled={starting}>
+              {starting ? "Starting…" : ended ? "Start a new shell" : "Open terminal"}
+            </button>
+          )}
+          <button type="button" className="quiet" aria-pressed={srMode} onClick={toggleSrMode}>
+            Screen reader mode
           </button>
-        ) : (
-          <button type="button" onClick={() => void start()} disabled={starting}>
-            {starting ? "Starting…" : ended ? "Start a new shell" : "Open terminal"}
-          </button>
-        )}
+        </div>
       </div>
-      <p className="note">{TERM_NOTE}</p>
+      <p className="note">
+        {TERM_NOTE} <span className="code-term-hint">{TERM_ESCAPE_HINT}</span>
+      </p>
       {ended && (
         <p className="note" role="status">
           {TERM_ENDED}
@@ -254,7 +357,16 @@ export default function CodeTerminal() {
           {note}
         </p>
       )}
-      <div ref={host} className="code-terminal-host" hidden={!open} role="group" aria-label="Terminal output" />
+      <div
+        ref={host}
+        className="code-terminal-host"
+        hidden={!open}
+        role="group"
+        aria-label="Terminal output"
+        onKeyDownCapture={(e) => {
+          handleEscapeThenTab(e);
+        }}
+      />
     </div>
   );
 }
