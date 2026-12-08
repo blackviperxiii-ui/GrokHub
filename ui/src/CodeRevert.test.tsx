@@ -120,4 +120,38 @@ describe("Code tab → Roll back", () => {
     rerender(<CodeRevert refreshKey={1} />);
     expect(screen.queryByRole("group", { name: REVERT_CONFIRM })).toBeNull();
   });
+
+  it("offers Try again when commits fail to load and reloads cleanly", async () => {
+    const user = userEvent.setup();
+    api.codeRevertList.mockRejectedValueOnce("git log timed out");
+    api.codeRevertList.mockResolvedValueOnce(COMMITS);
+    render(<CodeRevert />);
+    expect(await screen.findByRole("status")).toHaveTextContent("git log timed out");
+    await user.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByText("Fix the header")).toBeInTheDocument();
+    expect(api.codeRevertList).toHaveBeenCalledTimes(2);
+  });
+
+  it("sends only one plan request on rapid double-click of Revert", async () => {
+    const user = userEvent.setup();
+    let resolvePlan: (p: CodeRevertPlan) => void = () => {};
+    api.codeRevertPlan.mockImplementationOnce(() => new Promise((res) => (resolvePlan = res)));
+    render(<CodeRevert />);
+    const btn = await screen.findByRole("button", { name: "Revert ccccccc" });
+    await user.dblClick(btn);
+    expect(api.codeRevertPlan).toHaveBeenCalledTimes(1);
+    expect(btn).toBeDisabled();
+    resolvePlan(plan());
+    expect(await screen.findByRole("group", { name: REVERT_CONFIRM })).toBeInTheDocument();
+  });
+
+  it("Escape closes the revert confirm without running a revert", async () => {
+    const user = userEvent.setup();
+    render(<CodeRevert />);
+    await user.click(await screen.findByRole("button", { name: "Revert ccccccc" }));
+    expect(await screen.findByRole("group", { name: REVERT_CONFIRM })).toBeInTheDocument();
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("group", { name: REVERT_CONFIRM })).toBeNull();
+    expect(api.codeRevertRun).not.toHaveBeenCalled();
+  });
 });

@@ -38,6 +38,9 @@ const api = vi.hoisted(() => ({
   companionFrame: vi.fn<
     (noteId: number, lastPlayed: number, steamAppId?: number | null) => Promise<CompanionFrame>
   >(),
+  companionNote: vi.fn<(appId: number) => Promise<{ game: string; note: string }>>(() =>
+    Promise.resolve({ game: "", note: "" }),
+  ),
   companionSetNote: vi.fn<(appId: number, text: string) => Promise<string>>(),
   gameWow: vi.fn(),
   gameWowAddon: vi.fn(),
@@ -173,6 +176,7 @@ describe("Library", () => {
     api.openChatArtifact.mockResolvedValue();
     api.revealChatArtifact.mockResolvedValue();
     api.companionFrame.mockResolvedValue({ note: "", news: [], guidesUrl: null });
+    api.companionNote.mockResolvedValue({ game: "", note: "" });
     api.getGameWatch.mockResolvedValue({ on: false, note: "" });
     api.gameWow.mockResolvedValue({
       title: "WORLD OF WARCRAFT",
