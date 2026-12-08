@@ -16,10 +16,14 @@
 use std::path::Path;
 use std::time::Duration;
 
-use nyx_core::home_lan::{self, LanScan};
+#[cfg(not(test))]
+use nyx_core::home_lan;
+use nyx_core::home_lan::LanScan;
+#[cfg(target_os = "linux")]
+use nyx_core::thread_otbr::OTBR_SYSTEMD_UNIT;
 use nyx_core::thread_otbr::{
     self, DongleSuggestion, OtbrDecision, ProbeOutcome, RcpCandidate, TargetOs,
-    OTBR_DEFAULTS_PATH, OTBR_LAUNCHD_LABEL, OTBR_LAUNCHD_PLIST_PATH, OTBR_SYSTEMD_UNIT,
+    OTBR_DEFAULTS_PATH, OTBR_LAUNCHD_LABEL, OTBR_LAUNCHD_PLIST_PATH,
 };
 use serde::Serialize;
 

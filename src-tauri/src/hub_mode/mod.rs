@@ -6,7 +6,9 @@
 
 use std::path::Path;
 
-use nyx_core::home_lan::{self, LanScan};
+#[cfg(not(test))]
+use nyx_core::home_lan;
+use nyx_core::home_lan::LanScan;
 use nyx_core::hub_mode::{self, HubModeSettings, HUB_NOTICE};
 use serde::Serialize;
 

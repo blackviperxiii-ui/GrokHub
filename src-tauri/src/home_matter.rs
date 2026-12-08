@@ -15,9 +15,7 @@ use nyx_agent::{
     list_matter_devices, register_matter_device, set_home_matter_host, MatterCommissionError,
     MatterOps,
 };
-use nyx_core::home_devices::{
-    kind_from_entity, normalize_pairing_code, CoverKind, DeviceKind, FABRIC_SLOTS_FULL,
-};
+use nyx_core::home_devices::{kind_from_entity, normalize_pairing_code, CoverKind, DeviceKind};
 use nyx_core::home_lan::{self, LanScan};
 use nyx_core::hub_mode;
 use nyx_core::matter_bridge::{
@@ -478,6 +476,7 @@ pub fn set_bridge(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nyx_core::home_devices::FABRIC_SLOTS_FULL;
     use nyx_core::home_lan::{BorderRouter, CommissionableDevice, MatterNode, ThreadNetwork};
 
     #[test]
