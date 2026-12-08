@@ -649,6 +649,7 @@ export function Code({
                   setJump((now) => ({ path: file, line, n: (now?.n ?? 0) + 1 }));
                 }}
                 shipped={shipped}
+                shown={shown}
                 tab={sideTab}
               />
             )}
@@ -670,6 +671,7 @@ function CodeWorkspace({
   jump,
   onJump,
   shipped = 0,
+  shown = true,
   tab,
 }: {
   agentBusy: boolean;
@@ -680,6 +682,7 @@ function CodeWorkspace({
   jump: { path: string; line: number; n: number } | null;
   onJump: (file: string, line: number) => void;
   shipped?: number;
+  shown?: boolean;
   tab: CodeSideTab;
 }) {
   "use memo";
@@ -1120,7 +1123,9 @@ function CodeWorkspace({
           }}
         />
       )}
-      {repo?.isRepo && <CodeDeploy onDeployed={() => setActivityKey((n) => n + 1)} />}
+      {repo?.isRepo && (
+        <CodeDeploy shown={shown} projectKey={repo.workspace} onDeployed={() => setActivityKey((n) => n + 1)} />
+      )}
     </>
   );
 }

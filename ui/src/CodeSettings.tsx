@@ -1,4 +1,5 @@
 import { errorText } from "./errorText";
+import { notifyDeployPlanChanged } from "./CodeDeploy";
 import { useEffect, useEffectEvent, useState } from "react";
 import {
   codeDeployPlan,
@@ -131,6 +132,7 @@ export function DeploySettings() {
     setNote(null);
     try {
       await codeDeploySave(enabled, text);
+      notifyDeployPlanChanged();
       const next = await codeDeployPlan();
       setPlan(next);
       setCommand(next.command);
