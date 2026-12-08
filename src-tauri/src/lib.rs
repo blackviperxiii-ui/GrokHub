@@ -7859,6 +7859,8 @@ pub fn run() {
             commands::pc::set_pc_models_folder,
             #[cfg(desktop)]
             commands::pc::add_pc_printer,
+            #[cfg(desktop)]
+            commands::pc::find_pc_printers,
             commands::pc::remove_pc_printer,
             commands::pc::set_pc_printer_on,
             #[cfg(desktop)]

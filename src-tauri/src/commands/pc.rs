@@ -249,10 +249,7 @@ pub(crate) async fn enable_thread_otbr(
     infra_if: Option<String>,
 ) -> Result<thread_otbr::OtbrView, String> {
     let dir = state.config_dir.clone();
-    off_main(move || {
-        thread_otbr::enable(&dir, device_path.as_deref(), infra_if.as_deref())
-    })
-    .await?
+    off_main(move || thread_otbr::enable(&dir, device_path.as_deref(), infra_if.as_deref())).await?
 }
 
 /// Read the optional Matter bridge settings, exposed choices, and QR pairing code.
@@ -318,6 +315,35 @@ pub(crate) async fn add_pc_printer(
     let dir = state.config_dir.clone();
     off_main(move || pc_files::save_printer(&dir, pc_files_run::identify_printer(&endpoint)?))
         .await?
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PcDiscoveredPrinter {
+    name: String,
+    kind: String,
+    endpoint: String,
+}
+
+/// Browse local mDNS read-only for Moonraker and OctoPrint 3D printers.
+#[cfg(desktop)]
+#[tauri::command]
+pub(crate) async fn find_pc_printers() -> Result<Vec<PcDiscoveredPrinter>, String> {
+    off_main(|| {
+        nyx_core::print_alerts::discover_lan_printers(
+            nyx_core::print_alerts::DEFAULT_PRINTER_SCAN_WINDOW,
+        )
+        .map(|list| {
+            list.into_iter()
+                .map(|p| PcDiscoveredPrinter {
+                    name: p.name,
+                    kind: p.kind.label().to_string(),
+                    endpoint: p.endpoint,
+                })
+                .collect()
+        })
+    })
+    .await?
 }
 
 #[tauri::command]
