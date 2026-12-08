@@ -25,7 +25,9 @@ use nyx_agent::route::voice_route::{
 };
 use nyx_core::voice_engine as ve;
 use nyx_core::voice_live::{Heard, OpenMic, ReplyVoice};
-use nyx_core::voice_turn::{s16le, wav, SileroVadBackend, TurnDetector, VadStats, RATE};
+use nyx_core::voice_turn::{s16le, wav, RATE};
+#[cfg(test)]
+use nyx_core::voice_turn::{SileroVadBackend, TurnDetector, VadStats};
 use serde::Serialize;
 
 use crate::stt_stream::{SttLink, SttNews};
@@ -195,6 +197,7 @@ impl Live {
     /// Splice `500 ms` (`PRE_ROLL_MS`) of wake-word pre-roll PCM into both the
     /// open-mic [`TurnDetector`] and the streaming `recent` queue so neither
     /// local STT (`Parakeet`) nor streaming STT drops initial syllables.
+    #[cfg(test)]
     pub fn splice_pre_roll(&mut self, pre_roll_16k: &[i16]) {
         self.mic.seed_pre_roll(pre_roll_16k);
         self.recent.clear();

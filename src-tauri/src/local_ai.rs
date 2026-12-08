@@ -1029,6 +1029,7 @@ pub fn set_preferred(config_dir: &Path, preferred: &str) -> Result<LocalAiView, 
     Ok(refreshed(config_dir))
 }
 
+#[cfg(unix)]
 fn run(cmd: &str, args: &[&str]) -> Option<String> {
     nyx_agent::device::run(cmd, args)
 }

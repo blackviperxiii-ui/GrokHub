@@ -497,6 +497,7 @@ fn bucket_name(b: Bucket) -> &'static str {
 }
 
 /// The page from catalog rows: pure, so the tests drive it.
+#[cfg(test)]
 fn build(
     rows: &[Row],
     p: &Profile,

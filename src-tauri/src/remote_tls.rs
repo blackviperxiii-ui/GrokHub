@@ -125,6 +125,7 @@ impl Cert {
             .join(":"))
     }
 
+    #[cfg(test)]
     fn server_config(&self) -> Result<Arc<ServerConfig>, String> {
         server_config_with_sni(self, None)
     }
@@ -154,6 +155,8 @@ fn server_config_with_sni(
     lan: &Cert,
     tailscale: Option<(&str, &Cert)>,
 ) -> Result<Arc<ServerConfig>, String> {
+    // Keep ring provider until workspace switches to aws-lc-rs.
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let lan_key = lan.certified_key(&provider)?;
     let ts_key = match tailscale {
@@ -530,6 +533,8 @@ mod tests {
         let (der, _) = cert.der().unwrap();
         let mut roots = rustls::RootCertStore::empty();
         roots.add(der).unwrap();
+        // Keep ring provider until workspace switches to aws-lc-rs.
+        #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         Arc::new(
             rustls::ClientConfig::builder_with_provider(provider)
