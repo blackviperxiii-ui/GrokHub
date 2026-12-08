@@ -25,15 +25,39 @@ const api = vi.hoisted(() => ({
   testHomeAssistant: vi.fn(),
 }));
 
+const childEffects = vi.hoisted(() => ({
+  emitOnMount: false,
+  hubCalls: 0,
+  matterCalls: 0,
+}));
+
 vi.mock("./pcFilesApi", () => api);
 vi.mock("./api", () => ({ pickFolder: api.pickFolder }));
 
-vi.mock("./features/hub-mode/HubMode", () => ({
-  HubMode: () => null,
-}));
-vi.mock("./features/home-matter/AddDevice", () => ({
-  AddDevice: () => null,
-}));
+vi.mock("./features/hub-mode/HubMode", async () => {
+  const { useEffect } = await import("react");
+  return {
+    HubMode: ({ onNote }: { onNote: (msg: string) => void }) => {
+      useEffect(() => {
+        childEffects.hubCalls += 1;
+        if (childEffects.emitOnMount) onNote("Hub ready");
+      }, [onNote]);
+      return null;
+    },
+  };
+});
+vi.mock("./features/home-matter/AddDevice", async () => {
+  const { useEffect } = await import("react");
+  return {
+    AddDevice: ({ onNote }: { onNote: (msg: string) => void }) => {
+      useEffect(() => {
+        childEffects.matterCalls += 1;
+        if (childEffects.emitOnMount) onNote("Matter ready");
+      }, [onNote]);
+      return null;
+    },
+  };
+});
 
 import { PcFiles } from "./PcFiles";
 
@@ -76,6 +100,9 @@ const HOME_OFF = {
 describe("PcFiles", () => {
   beforeEach(() => {
     for (const fn of Object.values(api)) fn.mockReset();
+    childEffects.emitOnMount = false;
+    childEffects.hubCalls = 0;
+    childEffects.matterCalls = 0;
     api.getPcFiles.mockResolvedValue(FRESH);
     api.getHomeAssistant.mockResolvedValue(HOME_OFF);
     api.findPcPrinters.mockResolvedValue([]);
@@ -352,5 +379,17 @@ describe("PcFiles", () => {
     expect(api.pcTidyTrash).toHaveBeenCalledTimes(1);
     resolveTrash({ moved: 1, note: "Moved 1 file (3 MB) to the Trash." });
     expect(await screen.findByText("Moved 1 file (3 MB) to the Trash.")).toBeVisible();
+  });
+
+  it("keeps HubMode and AddDevice note callbacks referentially stable across re-renders", async () => {
+    childEffects.emitOnMount = true;
+    api.setPcFilesSwitch.mockResolvedValue({ ...FRESH, netLog: true });
+    render(<PcFiles />);
+    expect(await screen.findByText("Hub ready")).toBeVisible();
+    expect(screen.getByText("Matter ready")).toBeVisible();
+    await userEvent.click(screen.getByRole("switch", { name: "Log internet drops" }));
+    expect(await screen.findByText("Saved.")).toBeVisible();
+    expect(childEffects.hubCalls).toBe(1);
+    expect(childEffects.matterCalls).toBe(1);
   });
 });
