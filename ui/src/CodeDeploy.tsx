@@ -209,6 +209,18 @@ export function CodeDeploy({
             {stopping ? "Stopping…" : "Stop"}
           </button>
         )}
+        {!busy && log && (
+          <button
+            type="button"
+            className="quiet"
+            onClick={() => {
+              setLog("");
+              setNote(null);
+            }}
+          >
+            Clear
+          </button>
+        )}
       </div>
       {note && (
         <p className="note" role="status">

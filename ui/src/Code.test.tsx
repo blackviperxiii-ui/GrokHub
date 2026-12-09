@@ -1604,4 +1604,38 @@ describe("Code tab", () => {
     expect(screen.queryByRole("log", { name: "Test output" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Ask agent to fix" })).toBeNull();
   });
+
+  it("closes an open diff and lets Review dismiss or ask the agent to fix a finding", async () => {
+    api.codeRepo.mockResolvedValue(repo());
+    api.codeDiff.mockResolvedValue({ path: "src/a.rs", text: "-old\n+new\n", cut: false });
+    api.loadChat.mockResolvedValue({
+      id: "shell-new-1",
+      title: "Code",
+      lines: [
+        { role: "user", text: CODE_REVIEW_PROMPT },
+        { role: "assistant", text: REVIEW_JSON },
+      ],
+      earlier: 0,
+    });
+    render(<Code shown onOpenSettings={() => {}} />);
+
+    await userEvent.click(await screen.findByRole("button", { name: /src\/a\.rs/ }));
+    expect(await screen.findByRole("region", { name: "Diff of src/a.rs" })).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Close diff" }));
+    expect(screen.queryByRole("region", { name: "Diff of src/a.rs" })).toBeNull();
+
+    await userEvent.click(screen.getByRole("button", { name: "Ask the agent to review" }));
+    await userEvent.click(screen.getByRole("button", { name: "stub reply" }));
+    await userEvent.click(screen.getByRole("button", { name: "stub reply" }));
+    expect(await screen.findByText("Needs attention")).toBeInTheDocument();
+
+    const fixButtons = screen.getAllByRole("button", { name: "Ask agent to fix" });
+    await userEvent.click(fixButtons[0]);
+    await waitFor(() =>
+      expect(screen.getByTestId("agent-chat")).toHaveTextContent("src/review.rs:12"),
+    );
+
+    await userEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    expect(screen.queryByText("Needs attention")).toBeNull();
+  });
 });

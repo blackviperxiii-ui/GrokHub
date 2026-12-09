@@ -8,12 +8,21 @@ export const QUICK_OPEN_TITLE = "Quick open";
 export const QUICK_OPEN_LABEL = "Open a file by name";
 const SHOWN = 40;
 
+/** Split `file:line` into `{ query, line }` when `:line` is a positive integer after a non-empty query. */
+export function parseQuickOpenQuery(raw: string): { query: string; line?: number } {
+  const match = /^(.*):(\d+)$/.exec(raw);
+  if (!match || !match[1]) return { query: raw };
+  const line = Number(match[2]);
+  if (!Number.isFinite(line) || line < 1) return { query: raw };
+  return { query: match[1], line };
+}
+
 /** Ctrl+P file picker: match-sorter over a BFS walk of the project. */
 export default function QuickOpen({
   onPick,
   onClose,
 }: {
-  onPick: (path: string) => void;
+  onPick: (path: string, line?: number) => void;
   onClose: () => void;
 }) {
   const box = useRef<HTMLDivElement>(null);
@@ -42,13 +51,19 @@ export default function QuickOpen({
     };
   }, []);
 
-  const rows = useMemo(() => (files ? rankQuickOpen(files, query).slice(0, SHOWN) : []), [files, query]);
+  const parsed = useMemo(() => parseQuickOpenQuery(query), [query]);
+  const rows = useMemo(() => (files ? rankQuickOpen(files, parsed.query).slice(0, SHOWN) : []), [files, parsed.query]);
   const activeAt = rows.length === 0 ? 0 : Math.min(at, rows.length - 1);
+
+  useEffect(() => {
+    if (rows.length === 0) return;
+    box.current?.querySelector(`#code-quick-open-row-${activeAt}`)?.scrollIntoView?.({ block: "nearest" });
+  }, [activeAt, rows.length]);
 
   function choose(index: number) {
     const row = rows[index];
     if (!row) return;
-    onPick(row.path);
+    onPick(row.path, parsed.line);
     onClose();
   }
 

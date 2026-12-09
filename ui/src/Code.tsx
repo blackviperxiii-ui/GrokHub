@@ -40,6 +40,7 @@ import {
   CODE_REVIEW_JSON_SCHEMA,
   CODE_REVIEW_PROMPT,
   parseCodeReview,
+  type ReviewFinding,
   type ReviewOutput,
   type ReviewSeverity,
 } from "./codeReview";
@@ -298,6 +299,25 @@ export function Code({
     (cmd: string, output: string) => {
       const tail = output.length > 4000 ? output.slice(-4000) : output;
       const text = `The test command \`${cmd}\` failed. Help me fix the failing tests based on this output:\n\n\`\`\`\n${tail.trim()}\n\`\`\``;
+      if (sessionNow.current && !busyNow.current) {
+        setPrefill((now) => ({ text, n: (now?.n ?? 0) + 1, conversationId: sessionNow.current }));
+      } else {
+        startSession(text);
+      }
+    },
+    [startSession],
+  );
+
+  /** Prefill the agent chat box with one review finding so the user can review and send. */
+  const askFixFinding = useCallback(
+    (item: ReviewFinding) => {
+      const place = item.file ? (item.lineStart === undefined ? item.file : `${item.file}:${item.lineStart}`) : "";
+      const parts = [
+        `Fix this code review finding (${item.severity})${place ? ` at \`${place}\`` : ""}: **${item.title}**`,
+        item.body,
+        item.recommendation ? `Recommendation: ${item.recommendation}` : "",
+      ].filter(Boolean);
+      const text = parts.join("\n\n");
       if (sessionNow.current && !busyNow.current) {
         setPrefill((now) => ({ text, n: (now?.n ?? 0) + 1, conversationId: sessionNow.current }));
       } else {
@@ -679,6 +699,8 @@ export function Code({
                   agentBusy={busy}
                   onReview={startReview}
                   onAskFix={askFix}
+                  onDismissReview={dropReview}
+                  onFixFinding={askFixFinding}
                   review={review}
                   reviewFilter={reviewFilter}
                   onReviewFilter={setReviewFilter}
@@ -707,6 +729,8 @@ function CodeWorkspace({
   agentBusy,
   onReview,
   onAskFix,
+  onDismissReview,
+  onFixFinding,
   review,
   reviewFilter,
   onReviewFilter,
@@ -720,6 +744,8 @@ function CodeWorkspace({
   agentBusy: boolean;
   onReview: () => void;
   onAskFix: (cmd: string, output: string) => void;
+  onDismissReview: () => void;
+  onFixFinding: (item: ReviewFinding) => void;
   review: ReviewOutput | null;
   reviewFilter: ReviewSeverity | "all";
   onReviewFilter: (next: ReviewSeverity | "all") => void;
@@ -824,6 +850,13 @@ function CodeWorkspace({
 
   const onDeployed = useCallback(() => {
     setActivityKey((n) => n + 1);
+  }, []);
+
+  const closeDiff = useCallback(() => {
+    openPath.current = null;
+    diffAsk.current += 1;
+    picked.current += 1;
+    setDiff(null);
   }, []);
 
   // Runs each time the tab shows. A command typed over the planned one stays;
@@ -1127,6 +1160,9 @@ function CodeWorkspace({
           onPickRange={pickRange}
           onPickLayout={pickLayout}
           onOpenDiff={open}
+          onCloseDiff={closeDiff}
+          onDismissReview={onDismissReview}
+          onFixFinding={onFixFinding}
           onReverted={onReverted}
           onDeployed={onDeployed}
         />
@@ -1164,6 +1200,9 @@ function CodeEditorSection({
   onPickRange,
   onPickLayout,
   onOpenDiff,
+  onCloseDiff,
+  onDismissReview,
+  onFixFinding,
   onReverted,
   onDeployed,
 }: {
@@ -1192,6 +1231,9 @@ function CodeEditorSection({
   onPickRange: (which: DiffRange) => void;
   onPickLayout: (next: DiffLayout) => void;
   onOpenDiff: (path: string) => void;
+  onCloseDiff: () => void;
+  onDismissReview: () => void;
+  onFixFinding: (item: ReviewFinding) => void;
   onReverted: () => void;
   onDeployed: () => void;
 }) {
@@ -1251,6 +1293,9 @@ function CodeEditorSection({
               <button type="button" className="quiet" onClick={() => onJump(diff.path, 1)}>
                 Open in Editor
               </button>
+              <button type="button" className="quiet" onClick={onCloseDiff}>
+                Close diff
+              </button>
             </>
           )}
           {range === "branch" && ranged && "base" in ranged && ranged.base && (
@@ -1290,6 +1335,9 @@ function CodeEditorSection({
           filter={reviewFilter}
           onFilter={onReviewFilter}
           onJump={onJump}
+          onDismiss={onDismissReview}
+          onFix={onFixFinding}
+          agentBusy={agentBusy}
         />
       )}
       {repo !== null &&

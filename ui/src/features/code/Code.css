@@ -970,7 +970,17 @@
 }
 
 .code-review-head {
-  align-items: center;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-8);
+}
+
+.code-review-summary {
+  flex: 1 1 auto;
+}
+
+.code-review-finding-actions {
+  margin-block-start: var(--space-4);
 }
 
 .code-review-list {
