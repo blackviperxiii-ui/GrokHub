@@ -13,7 +13,10 @@ const api = vi.hoisted(() => ({
   codeFileWrite: vi.fn<(path: string, text: string, root: string) => Promise<CodeFileText>>(),
 }));
 
+const clipboard = vi.hoisted(() => ({ copyText: vi.fn<(text: string) => Promise<boolean>>(() => Promise.resolve(true)) }));
+
 vi.mock("./api", () => api);
+vi.mock("./features/clipboard/copyText", () => clipboard);
 
 import CodeEditor, {
   EDITOR_DISCARD,
@@ -946,5 +949,70 @@ describe("Code tab → Editor", () => {
     rerender(<CodeEditor refresh={2} />);
     await settle();
     expect(editorView().state.doc.toString()).toBe("# Updated by agent\n// local work");
+  });
+
+  it("disambiguates duplicate tab basenames, copies path, supports Quick open :line, middle-click close, and Escape on discard", async () => {
+    clipboard.copyText.mockResolvedValue(true);
+    api.codeFilesList.mockImplementation(async (dir) => {
+      if (dir === "") {
+        return {
+          path: "",
+          entries: [
+            { name: "a", path: "a", dir: true },
+            { name: "b", path: "b", dir: true },
+            { name: "README.md", path: "README.md", dir: false },
+          ],
+          more: false,
+        };
+      }
+      if (dir === "a") return { path: "a", entries: [{ name: "lib.rs", path: "a/lib.rs", dir: false }], more: false };
+      if (dir === "b") return { path: "b", entries: [{ name: "lib.rs", path: "b/lib.rs", dir: false }], more: false };
+      return { path: dir, entries: [], more: false };
+    });
+    api.codeFileRead.mockImplementation(async (p) => {
+      if (p === "a/lib.rs") return { path: "a/lib.rs", text: "pub fn a() {}\n", root: DEMO };
+      if (p === "b/lib.rs") return { path: "b/lib.rs", text: "pub fn b() {}\n", root: DEMO };
+      return { path: "README.md", text: "line 1\nline 2\nline 3\n", root: DEMO };
+    });
+
+    render(<CodeEditor />);
+    await userEvent.click(await screen.findByRole("tab", { name: "a/" }));
+    await userEvent.click(await screen.findByRole("tab", { name: "lib.rs" }));
+    await userEvent.click(within(screen.getByRole("navigation", { name: "Folder path" })).getByRole("button", { name: "Project" }));
+    await userEvent.click(await screen.findByRole("tab", { name: "b/" }));
+    await userEvent.click(await screen.findByRole("tab", { name: "lib.rs" }));
+
+    const openNav = screen.getByRole("navigation", { name: "Open files" });
+    expect(within(openNav).getByRole("button", { name: "a/lib.rs" })).toBeVisible();
+    expect(within(openNav).getByRole("button", { name: "b/lib.rs" })).toBeVisible();
+
+    await userEvent.click(screen.getByRole("button", { name: "Copy path" }));
+    expect(clipboard.copyText).toHaveBeenCalledWith("b/lib.rs");
+    expect(await screen.findByRole("status")).toHaveTextContent("Copied path.");
+
+    // Middle-click closes a tab directly.
+    const tabA = within(openNav).getByRole("button", { name: "a/lib.rs" });
+    act(() => {
+      tabA.dispatchEvent(new MouseEvent("auxclick", { button: 1, bubbles: true }));
+    });
+    await waitFor(() => expect(within(openNav).queryByRole("button", { name: "a/lib.rs" })).toBeNull());
+
+    // Quick open with :line opens the file and jumps cursor to that line.
+    await userEvent.click(screen.getByRole("button", { name: "Quick open" }));
+    const combo = screen.getByRole("combobox", { name: "Open a file by name" });
+    await userEvent.type(combo, "README.md:2{Enter}");
+    await waitFor(() => expect(editorView().state.doc.toString()).toBe("line 1\nline 2\nline 3\n"));
+    const head = editorView().state.selection.main.head;
+    expect(editorView().state.doc.lineAt(head).number).toBe(2);
+
+    // Dirty discard prompt can be dismissed with Escape.
+    act(() => {
+      const v = editorView();
+      v.dispatch({ changes: { from: 0, insert: "dirty " } });
+    });
+    await userEvent.click(within(openNav).getByRole("button", { name: "Close README.md" }));
+    expect(screen.getByRole("group", { name: EDITOR_DISCARD })).toBeVisible();
+    await userEvent.keyboard("{Escape}");
+    expect(screen.queryByRole("group", { name: EDITOR_DISCARD })).toBeNull();
   });
 });

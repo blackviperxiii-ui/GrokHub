@@ -7,6 +7,7 @@ import { tags } from "@lezer/highlight";
 import { EditorState, type Extension } from "@codemirror/state";
 import { drawSelection, EditorView, highlightActiveLine, keymap, lineNumbers } from "@codemirror/view";
 import { codeFileRead, codeFilesList, codeFileWrite, type CodeFileListing, type CodeFileText } from "./api";
+import { copyText } from "./features/clipboard/copyText";
 import {
   clearEditorDraft,
   readEditorDraft,
@@ -30,11 +31,31 @@ export const FILE_CRUMBS_LABEL = "Folder path";
 export const FILE_PAGE_SIZE = 200;
 const MAX_OPEN_TABS = 8;
 
-type PendingAction = { kind: "open"; file: string } | { kind: "close"; file: string };
+type PendingAction = { kind: "open"; file: string; line?: number } | { kind: "close"; file: string };
 
 function baseName(file: string): string {
   const cut = file.lastIndexOf("/");
   return cut < 0 ? file : file.slice(cut + 1);
+}
+
+/** Disambiguate open tabs that share a filename using their immediate parent folder. */
+export function tabLabels(paths: string[]): Map<string, string> {
+  const counts = new Map<string, number>();
+  for (const p of paths) {
+    const base = baseName(p);
+    counts.set(base, (counts.get(base) ?? 0) + 1);
+  }
+  const labels = new Map<string, string>();
+  for (const p of paths) {
+    const base = baseName(p);
+    if ((counts.get(base) ?? 0) > 1) {
+      const parent = parentOf(p);
+      labels.set(p, parent ? `${baseName(parent)}/${base}` : p);
+    } else {
+      labels.set(p, base);
+    }
+  }
+  return labels;
 }
 
 /** Syntax colors from the app's own theme: keywords in the accent, strings
@@ -290,7 +311,7 @@ export default function CodeEditor({
 
   /** `discard` is true when the person chose to throw the open file's edits
    * away. True when the file is now on screen. */
-  async function open(file: string, discard = false): Promise<boolean> {
+  async function open(file: string, discard = false, line?: number): Promise<boolean> {
     setPending(null);
     setNote(null);
     const pick = ++picked.current;
@@ -303,11 +324,15 @@ export default function CodeEditor({
       const now = docText();
       if (!discard && now !== null && now !== saved.current) {
         setUnasked(true);
-        setPending({ kind: "open", file });
+        setPending({ kind: "open", file, line });
         return false;
       }
       if (discard) clearEditorDraft();
       show(got, language);
+      if (line !== undefined) {
+        revealLine(line);
+        setNote(`Opened ${got.path} at line ${line}.`);
+      }
       return true;
     } catch (err) {
       if (pick === picked.current) setNote(String(err));
@@ -347,14 +372,20 @@ export default function CodeEditor({
     })();
   }, [jump]);
 
-  function pick(file: string) {
+  function pick(file: string, line?: number) {
     // The newest pick wins: an older one still on its way is dropped.
     picked.current += 1;
-    if (file === path) return;
+    if (file === path) {
+      if (line !== undefined) {
+        revealLine(line);
+        setNote(`Opened ${file} at line ${line}.`);
+      }
+      return;
+    }
     if (dirty) {
       setUnasked(false);
-      setPending({ kind: "open", file });
-    } else void open(file);
+      setPending({ kind: "open", file, line });
+    } else void open(file, false, line);
   }
 
   function closeTab(file: string, discard = false) {
@@ -388,6 +419,25 @@ export default function CodeEditor({
       setPath(null);
     }
   }
+
+  function copyPath() {
+    if (!path) return;
+    void copyText(path).then(
+      (copied) => setNote(copied ? "Copied path." : "Can't copy here."),
+      () => setNote("Can't copy here."),
+    );
+  }
+
+  useEffect(() => {
+    if (pending === null) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      e.preventDefault();
+      setPending(null);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [pending]);
 
   function revert() {
     const cm = view.current;
@@ -674,37 +724,45 @@ export default function CodeEditor({
           </ul>
         </div>
         <div className="code-editor-pane">
-          {openTabs.length > 0 && (
-            <nav className="code-editor-tabs" aria-label="Open files">
-              {openTabs.map((tabPath) => {
-                const selected = tabPath === path;
-                const tabLabel = baseName(tabPath);
-                return (
-                  <div key={tabPath} className={selected ? "code-editor-tab is-active" : "code-editor-tab"}>
-                    <button
-                      type="button"
-                      className="quiet code-editor-tab-btn"
-                      aria-current={selected ? "true" : undefined}
-                      title={tabPath}
-                      onClick={() => pick(tabPath)}
-                    >
-                      {tabLabel}
-                      {selected && dirty && <span aria-hidden="true"> •</span>}
-                    </button>
-                    <button
-                      type="button"
-                      className="quiet code-editor-tab-close"
-                      aria-label={`Close ${tabPath}`}
-                      title={`Close ${tabPath}`}
-                      onClick={() => closeTab(tabPath)}
-                    >
-                      ×
-                    </button>
-                  </div>
-                );
-              })}
-            </nav>
-          )}
+          {openTabs.length > 0 && (() => {
+            const labels = tabLabels(openTabs);
+            return (
+              <nav className="code-editor-tabs" aria-label="Open files">
+                {openTabs.map((tabPath) => {
+                  const selected = tabPath === path;
+                  const tabLabel = labels.get(tabPath) ?? baseName(tabPath);
+                  return (
+                    <div key={tabPath} className={selected ? "code-editor-tab is-active" : "code-editor-tab"}>
+                      <button
+                        type="button"
+                        className="quiet code-editor-tab-btn"
+                        aria-current={selected ? "true" : undefined}
+                        title={tabPath}
+                        onClick={() => pick(tabPath)}
+                        onAuxClick={(e) => {
+                          if (e.button !== 1) return;
+                          e.preventDefault();
+                          closeTab(tabPath);
+                        }}
+                      >
+                        {tabLabel}
+                        {selected && dirty && <span aria-hidden="true"> •</span>}
+                      </button>
+                      <button
+                        type="button"
+                        className="quiet code-editor-tab-close"
+                        aria-label={`Close ${tabPath}`}
+                        title={`Close ${tabPath}`}
+                        onClick={() => closeTab(tabPath)}
+                      >
+                        ×
+                      </button>
+                    </div>
+                  );
+                })}
+              </nav>
+            );
+          })()}
           {path !== null && (
             <div className="code-editor-bar">
               <span className="code-editor-path">
@@ -712,6 +770,9 @@ export default function CodeEditor({
                 {dirty && <span className="code-editor-dirty"> · unsaved</span>}
               </span>
               <div className="card-buttons">
+                <button type="button" className="quiet" onClick={copyPath}>
+                  Copy path
+                </button>
                 <button type="button" className="quiet" onClick={revert} disabled={!dirty || saving}>
                   Revert
                 </button>
@@ -733,7 +794,7 @@ export default function CodeEditor({
               </p>
               <div className="card-buttons">
                 {pending.kind === "open" ? (
-                  <button type="button" onClick={() => void open(pending.file, true)}>
+                  <button type="button" onClick={() => void open(pending.file, true, pending.line)}>
                     Discard and open {pending.file}
                   </button>
                 ) : (
@@ -754,11 +815,11 @@ export default function CodeEditor({
       {quickOpen && (
         <QuickOpen
           onClose={() => setQuickOpen(false)}
-          onPick={(file) => {
+          onPick={(file, line) => {
             const slash = file.lastIndexOf("/");
             const folder = slash < 0 ? "" : file.slice(0, slash);
             if (folder !== listing?.path) void browse(folder);
-            pick(file);
+            pick(file, line);
           }}
         />
       )}

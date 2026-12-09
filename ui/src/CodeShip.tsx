@@ -60,6 +60,7 @@ export function CodeShip({
   const [pr, setPr] = useState<CodeShipPlan | null>(null);
   const [branchName, setBranchName] = useState("");
   const [busy, setBusy] = useState(false);
+  const [loadError, setLoadError] = useState(false);
   const [note, setNote] = useState<string | null>(null);
   const [output, setOutput] = useState("");
   const [activity, setActivity] = useState<CodeActivityEntry[]>([]);
@@ -70,6 +71,7 @@ export function CodeShip({
     setPush(nextPush);
     setPr(nextPr);
     setActivity(log);
+    setLoadError(false);
   }, []);
 
   const refresh = useCallback(async () => {
@@ -95,7 +97,9 @@ export function CodeShip({
         if (live) show(nextPush, nextPr, log);
       },
       (err) => {
-        if (live) setNote(String(err));
+        if (!live) return;
+        setLoadError(true);
+        setNote(String(err));
       },
     );
     return () => {
@@ -234,6 +238,33 @@ export function CodeShip({
         ) : (
           <button type="button" onClick={() => void start("pr")} disabled={busy || !pr}>
             Open PR into {base}
+          </button>
+        )}
+        {!push && !pr && loadError && (
+          <button
+            type="button"
+            className="quiet"
+            onClick={() => {
+              setNote(null);
+              void refresh().catch((err) => {
+                setLoadError(true);
+                setNote(String(err));
+              });
+            }}
+          >
+            Try again
+          </button>
+        )}
+        {!busy && output && (
+          <button
+            type="button"
+            className="quiet"
+            onClick={() => {
+              setOutput("");
+              setNote(null);
+            }}
+          >
+            Clear
           </button>
         )}
       </div>
