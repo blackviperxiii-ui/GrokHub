@@ -1,0 +1,1 @@
+- Updater checks both `GrokHub` and `Nyx-Agent` GitHub repos so installed copies keep updating across the rename.

@@ -10,22 +10,85 @@ use sha2::{Digest, Sha256};
 
 use crate::Channel;
 
-/// The newest full release (never a pre-release).
+/// Ordered GitHub repo slugs for release lookup. GrokHub is canonical today
+/// (first request succeeds before the rename). Nyx-Agent is the planned name;
+/// tried when the first name fails so installed copies keep updating.
+pub const RELEASE_REPO_SLUGS: &[&str] = &[
+    "blackviperxiii-ui/GrokHub",
+    "blackviperxiii-ui/Nyx-Agent",
+];
+
+/// The newest full release on the live name (never a pre-release).
 pub const GITHUB_LATEST_API: &str =
     "https://api.github.com/repos/blackviperxiii-ui/GrokHub/releases/latest";
 
-/// Newest first, drafts hidden for anonymous reads.
+/// Newest first on the live name, drafts hidden for anonymous reads.
 pub const GITHUB_RELEASES_API: &str =
     "https://api.github.com/repos/blackviperxiii-ui/GrokHub/releases?per_page=30";
 
-/// Where the channel's release is listed. Stable asks for `releases/latest`
-/// (never a pre-release), so a run of beta pre-releases can't push the
-/// newest stable off the first page of the list.
-pub fn releases_api(channel: Channel) -> &'static str {
+/// Stable or beta release-list URL for one `owner/repo` slug.
+pub fn releases_api_url(slug: &str, channel: Channel) -> String {
     match channel {
-        Channel::Stable => GITHUB_LATEST_API,
-        Channel::Beta => GITHUB_RELEASES_API,
+        Channel::Stable => format!("https://api.github.com/repos/{slug}/releases/latest"),
+        Channel::Beta => format!("https://api.github.com/repos/{slug}/releases?per_page=30"),
     }
+}
+
+/// Ordered release-list URLs for `channel` (GrokHub, then Nyx-Agent).
+pub fn releases_apis(channel: Channel) -> Vec<String> {
+    RELEASE_REPO_SLUGS
+        .iter()
+        .map(|slug| releases_api_url(slug, channel))
+        .collect()
+}
+
+/// First (live) API URL. Prefer [`releases_apis`] for lookup across the rename.
+pub fn releases_api(channel: Channel) -> String {
+    releases_api_url(RELEASE_REPO_SLUGS[0], channel)
+}
+
+/// `owner/repo` from a releases API URL, when the path matches.
+fn slug_from_releases_api(url: &str) -> Option<&str> {
+    let rest = url.strip_prefix("https://api.github.com/repos/")?;
+    let (slug, _) = rest.split_once("/releases")?;
+    Some(slug)
+}
+
+/// Try each release-list URL in order. `fetch` returns the body, or a short
+/// reason when that name fails (HTTP status, network, guard). An empty or
+/// unparseable list is non-fatal; only when every name fails is an error
+/// returned, naming each reason.
+pub fn find_release_from_apis<F>(
+    channel: Channel,
+    urls: &[String],
+    mut fetch: F,
+) -> Result<Release, String>
+where
+    F: FnMut(&str) -> Result<String, String>,
+{
+    let mut errors = Vec::new();
+    for url in urls {
+        let label = slug_from_releases_api(url).unwrap_or(url.as_str());
+        match fetch(url) {
+            Ok(body) => {
+                let releases = parse_releases(&body);
+                if let Some(r) = pick_release(&releases, channel) {
+                    return Ok(r.clone());
+                }
+                if releases.is_empty() {
+                    errors.push(format!("{label}: empty or unparseable release list"));
+                } else {
+                    errors.push(format!("{label}: no {} release yet", channel.as_str()));
+                }
+            }
+            Err(why) => errors.push(format!("{label}: {why}")),
+        }
+    }
+    Err(format!(
+        "couldn't find a {} release ({})",
+        channel.as_str(),
+        errors.join("; ")
+    ))
 }
 pub const SUMS_NAME: &str = "SHA256SUMS";
 pub const SIG_NAME: &str = "SHA256SUMS.minisig";
@@ -164,12 +227,12 @@ pub fn pick_release(releases: &[Release], channel: Channel) -> Option<&Release> 
         })
 }
 
-/// Release download prefixes this app trusts: the repo's current name and the
-/// name it is moving to (Nyx Agent). GitHub's API reports links under the
-/// repo's current name, so a build that trusts both keeps updating across the
-/// rename.
+/// Release download prefixes this app trusts: the live name, the planned
+/// hyphenated rename (`Nyx-Agent`), and the older no-hyphen spelling kept for
+/// any install that still sees it (cleanup after the rename lands).
 pub const RELEASE_DOWNLOAD_PREFIXES: &[&str] = &[
     "https://github.com/blackviperxiii-ui/GrokHub/releases/download/",
+    "https://github.com/blackviperxiii-ui/Nyx-Agent/releases/download/",
     "https://github.com/blackviperxiii-ui/NyxAgent/releases/download/",
 ];
 
@@ -460,12 +523,45 @@ mod tests {
     #[test]
     fn stable_asks_for_the_latest_release() {
         assert_eq!(
+            RELEASE_REPO_SLUGS,
+            &[
+                "blackviperxiii-ui/GrokHub",
+                "blackviperxiii-ui/Nyx-Agent"
+            ]
+        );
+        assert_eq!(
             releases_api(Channel::Stable),
             "https://api.github.com/repos/blackviperxiii-ui/GrokHub/releases/latest"
         );
         assert_eq!(
             releases_api(Channel::Beta),
             "https://api.github.com/repos/blackviperxiii-ui/GrokHub/releases?per_page=30"
+        );
+        assert_eq!(
+            releases_apis(Channel::Stable),
+            vec![
+                "https://api.github.com/repos/blackviperxiii-ui/GrokHub/releases/latest"
+                    .to_string(),
+                "https://api.github.com/repos/blackviperxiii-ui/Nyx-Agent/releases/latest"
+                    .to_string(),
+            ]
+        );
+        assert_eq!(
+            releases_apis(Channel::Beta),
+            vec![
+                "https://api.github.com/repos/blackviperxiii-ui/GrokHub/releases?per_page=30"
+                    .to_string(),
+                "https://api.github.com/repos/blackviperxiii-ui/Nyx-Agent/releases?per_page=30"
+                    .to_string(),
+            ]
+        );
+        assert_eq!(
+            releases_api_url("blackviperxiii-ui/Nyx-Agent", Channel::Stable),
+            "https://api.github.com/repos/blackviperxiii-ui/Nyx-Agent/releases/latest"
+        );
+        assert_eq!(
+            releases_api_url("blackviperxiii-ui/Nyx-Agent", Channel::Beta),
+            "https://api.github.com/repos/blackviperxiii-ui/Nyx-Agent/releases?per_page=30"
         );
     }
 
@@ -482,10 +578,15 @@ mod tests {
             "packaging/minisign.pub and RELEASE_PUBKEY must match"
         );
     }
+
     #[test]
     fn downloads_from_either_repo_name_pass_and_lookalikes_fail() {
         assert!(download_url_ok(
             "https://github.com/blackviperxiii-ui/GrokHub/releases/download/v3.9.0-beta.5/latest.json",
+            "latest.json"
+        ));
+        assert!(download_url_ok(
+            "https://github.com/blackviperxiii-ui/Nyx-Agent/releases/download/v3.9.0-beta.5/latest.json",
             "latest.json"
         ));
         assert!(download_url_ok(
@@ -497,9 +598,14 @@ mod tests {
             "nyx-agent-v3.10.0-linux-amd64.deb"
         ));
         assert!(download_url_ok(
+            "https://github.com/blackviperxiii-ui/Nyx-Agent/releases/download/v3.10.0/nyx-agent-v3.10.0-linux-amd64.deb",
+            "nyx-agent-v3.10.0-linux-amd64.deb"
+        ));
+        assert!(download_url_ok(
             "https://github.com/blackviperxiii-ui/NyxAgent/releases/download/v3.10.0/grokhub-shell-v3.10.0-linux-amd64.deb",
             "grokhub-shell-v3.10.0-linux-amd64.deb"
         ));
+        // No-hyphen lookalikes.
         assert!(!download_url_ok(
             "https://github.com/blackviperxiii-ui/NyxAgentX/releases/download/v3.9.0-beta.5/latest.json",
             "latest.json"
@@ -516,5 +622,132 @@ mod tests {
             "http://github.com/blackviperxiii-ui/NyxAgent/releases/download/v1/latest.json",
             "latest.json"
         ));
+        // Hyphenated lookalikes.
+        assert!(!download_url_ok(
+            "https://github.com/blackviperxiii-ui/Nyx-AgentX/releases/download/v3.9.0-beta.5/latest.json",
+            "latest.json"
+        ));
+        assert!(!download_url_ok(
+            "https://github.com/someone-else/Nyx-Agent/releases/download/v3.9.0-beta.5/latest.json",
+            "latest.json"
+        ));
+        assert!(!download_url_ok(
+            "https://github.com/blackviperxiii-ui/Nyx-Agent.evil.example/releases/download/v1/latest.json",
+            "latest.json"
+        ));
+        assert!(!download_url_ok(
+            "http://github.com/blackviperxiii-ui/Nyx-Agent/releases/download/v1/latest.json",
+            "latest.json"
+        ));
+    }
+
+    fn stable_body(repo: &str) -> String {
+        format!(
+            r#"{{"tag_name":"v3.12.0","prerelease":false,"draft":false,"created_at":"2026-12-01T00:00:00Z","assets":[
+              {{"name":"latest.json","browser_download_url":"https://github.com/{repo}/releases/download/v3.12.0/latest.json"}},
+              {{"name":"SHA256SUMS","browser_download_url":"https://github.com/{repo}/releases/download/v3.12.0/SHA256SUMS"}}]}}"#
+        )
+    }
+
+    #[test]
+    fn grokhub_success_skips_nyx_agent() {
+        let urls = releases_apis(Channel::Stable);
+        let mut hit = Vec::new();
+        let release = find_release_from_apis(Channel::Stable, &urls, |url| {
+            hit.push(url.to_string());
+            assert!(
+                url.contains("GrokHub"),
+                "only GrokHub should be requested, got {url}"
+            );
+            Ok(stable_body("blackviperxiii-ui/GrokHub"))
+        })
+        .expect("GrokHub release");
+        assert_eq!(release.tag, "v3.12.0");
+        assert_eq!(hit.len(), 1);
+        assert_eq!(
+            hit[0],
+            "https://api.github.com/repos/blackviperxiii-ui/GrokHub/releases/latest"
+        );
+    }
+
+    #[test]
+    fn grokhub_404_falls_back_to_nyx_agent() {
+        let urls = releases_apis(Channel::Stable);
+        let mut hit = Vec::new();
+        let release = find_release_from_apis(Channel::Stable, &urls, |url| {
+            hit.push(url.to_string());
+            if url.contains("GrokHub") {
+                Err("HTTP 404".into())
+            } else {
+                Ok(stable_body("blackviperxiii-ui/Nyx-Agent"))
+            }
+        })
+        .expect("Nyx-Agent fallback");
+        assert_eq!(release.tag, "v3.12.0");
+        assert_eq!(
+            hit,
+            vec![
+                "https://api.github.com/repos/blackviperxiii-ui/GrokHub/releases/latest"
+                    .to_string(),
+                "https://api.github.com/repos/blackviperxiii-ui/Nyx-Agent/releases/latest"
+                    .to_string(),
+            ]
+        );
+        let asset = release.asset("latest.json").unwrap();
+        assert!(download_url_ok(&asset.url, "latest.json"));
+        assert!(asset.url.contains("Nyx-Agent"));
+    }
+
+    #[test]
+    fn grokhub_301_not_followed_falls_back_to_nyx_agent() {
+        let urls = releases_apis(Channel::Beta);
+        let mut hit = Vec::new();
+        let beta_body = r#"[{"tag_name":"v3.12.0-beta.1","prerelease":true,"draft":false,"created_at":"2026-12-02T00:00:00Z","assets":[
+              {"name":"latest.json","browser_download_url":"https://github.com/blackviperxiii-ui/Nyx-Agent/releases/download/v3.12.0-beta.1/latest.json"}]}]"#
+            .to_string();
+        let release = find_release_from_apis(Channel::Beta, &urls, |url| {
+            hit.push(url.to_string());
+            if url.contains("GrokHub") {
+                Err("HTTP 301".into())
+            } else {
+                Ok(beta_body.clone())
+            }
+        })
+        .expect("Nyx-Agent after unfollowed 301");
+        assert_eq!(release.tag, "v3.12.0-beta.1");
+        assert_eq!(
+            hit,
+            vec![
+                "https://api.github.com/repos/blackviperxiii-ui/GrokHub/releases?per_page=30"
+                    .to_string(),
+                "https://api.github.com/repos/blackviperxiii-ui/Nyx-Agent/releases?per_page=30"
+                    .to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn both_endpoints_fail_names_each_reason() {
+        let urls = releases_apis(Channel::Stable);
+        let err = find_release_from_apis(Channel::Stable, &urls, |url| {
+            if url.contains("GrokHub") {
+                Err("HTTP 404".into())
+            } else {
+                Err("couldn't reach GitHub".into())
+            }
+        })
+        .expect_err("both names failed");
+        assert!(
+            err.contains("couldn't find a stable release"),
+            "combined error: {err}"
+        );
+        assert!(
+            err.contains("blackviperxiii-ui/GrokHub: HTTP 404"),
+            "GrokHub reason: {err}"
+        );
+        assert!(
+            err.contains("blackviperxiii-ui/Nyx-Agent: couldn't reach GitHub"),
+            "Nyx-Agent reason: {err}"
+        );
     }
 }

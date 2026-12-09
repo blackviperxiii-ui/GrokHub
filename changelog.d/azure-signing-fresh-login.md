@@ -1,0 +1,1 @@
+- CI: log in to Azure right before each Windows Authenticode signing step so the 5-minute GitHub OIDC token is still valid when the app binaries and installer are signed.

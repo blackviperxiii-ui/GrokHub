@@ -41,7 +41,10 @@ fn release(url: &str) -> Release {
 fn the_manifest_comes_only_from_this_repos_releases() {
     let good =
         "https://github.com/blackviperxiii-ui/GrokHub/releases/download/v3.5.0-beta.48/latest.json";
+    let renamed =
+        "https://github.com/blackviperxiii-ui/Nyx-Agent/releases/download/v3.5.0-beta.48/latest.json";
     assert_eq!(manifest_url(&release(good)), Ok(good.to_string()));
+    assert_eq!(manifest_url(&release(renamed)), Ok(renamed.to_string()));
     assert_eq!(
         manifest_url(&release(
             "https://example.org/blackviperxiii-ui/GrokHub/releases/download/v3.5.0-beta.48/latest.json"
