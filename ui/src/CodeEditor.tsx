@@ -28,6 +28,14 @@ export const FILE_FILTER_LABEL = "Filter files in this folder";
 export const FILE_TREE_LABEL = "Project files";
 export const FILE_CRUMBS_LABEL = "Folder path";
 export const FILE_PAGE_SIZE = 200;
+const MAX_OPEN_TABS = 8;
+
+type PendingAction = { kind: "open"; file: string } | { kind: "close"; file: string };
+
+function baseName(file: string): string {
+  const cut = file.lastIndexOf("/");
+  return cut < 0 ? file : file.slice(cut + 1);
+}
 
 /** Syntax colors from the app's own theme: keywords in the accent, strings
  * and numbers in steel, comments muted, everything else plain text. */
@@ -96,16 +104,19 @@ export function usesCrlf(text: string): boolean {
 export default function CodeEditor({
   refresh = 0,
   jump = null,
+  active = true,
 }: {
   refresh?: number;
   jump?: { path: string; line: number; n: number } | null;
+  active?: boolean;
 }) {
   const [listing, setListing] = useState<CodeFileListing | null>(null);
   const [path, setPath] = useState<string | null>(null);
+  const [openTabs, setOpenTabs] = useState<string[]>([]);
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
   const [note, setNote] = useState<string | null>(null);
-  const [pending, setPending] = useState<string | null>(null);
+  const [pending, setPending] = useState<PendingAction | null>(null);
   const [filter, setFilter] = useState("");
   const [focusTab, setFocusTab] = useState(0);
   const [visibleLimit, setVisibleLimit] = useState(FILE_PAGE_SIZE);
@@ -153,10 +164,10 @@ export default function CodeEditor({
     onMove: (index) => setFocusTab(index),
   });
 
-  // Ctrl/Cmd+P opens the file quick-open while the Editor side is mounted.
+  // Ctrl/Cmd+P opens the file quick-open while the Editor side is mounted and active.
   useEffect(() => {
     function onKey(event: KeyboardEvent) {
-      if (quickOpen) return;
+      if (!active || quickOpen) return;
       if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey) return;
       if (event.key.toLowerCase() !== "p") return;
       event.preventDefault();
@@ -164,7 +175,7 @@ export default function CodeEditor({
     }
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [quickOpen]);
+  }, [active, quickOpen]);
 
   const browse = useCallback(
     async (to: string) => {
@@ -268,6 +279,11 @@ export default function CodeEditor({
     if (host.current) view.current = new EditorView({ state, parent: host.current });
     else stash.current = state;
     setPath(file);
+    setOpenTabs((prev) => {
+      if (prev.includes(file)) return prev;
+      const next = [...prev, file];
+      return next.length > MAX_OPEN_TABS ? next.slice(next.length - MAX_OPEN_TABS) : next;
+    });
     setDirty(restore !== null);
     if (restore !== null) setNote(EDITOR_DRAFT_RESTORED);
   }, []);
@@ -287,7 +303,7 @@ export default function CodeEditor({
       const now = docText();
       if (!discard && now !== null && now !== saved.current) {
         setUnasked(true);
-        setPending(file);
+        setPending({ kind: "open", file });
         return false;
       }
       if (discard) clearEditorDraft();
@@ -337,9 +353,97 @@ export default function CodeEditor({
     if (file === path) return;
     if (dirty) {
       setUnasked(false);
-      setPending(file);
+      setPending({ kind: "open", file });
     } else void open(file);
   }
+
+  function closeTab(file: string, discard = false) {
+    if (file !== path) {
+      setOpenTabs((prev) => prev.filter((item) => item !== file));
+      return;
+    }
+    if (!discard && dirty) {
+      setUnasked(false);
+      setPending({ kind: "close", file });
+      return;
+    }
+    if (discard) clearEditorDraft();
+    const remaining = openTabs.filter((item) => item !== file);
+    setOpenTabs(remaining);
+    picked.current += 1;
+    opened.current += 1;
+    view.current?.destroy();
+    view.current = null;
+    stash.current = null;
+    saved.current = "";
+    crlf.current = false;
+    setDirty(false);
+    setEditorDirty(false, null);
+    setPending(null);
+    setNote(null);
+    if (remaining.length > 0) {
+      setPath(null);
+      void open(remaining[remaining.length - 1], true);
+    } else {
+      setPath(null);
+    }
+  }
+
+  function revert() {
+    const cm = view.current;
+    if (!cm || path === null || saving) return;
+    cm.dispatch({
+      changes: { from: 0, to: cm.state.doc.length, insert: saved.current },
+    });
+    setDirty(false);
+    clearEditorDraft();
+    setEditorDirty(false, null);
+    setPending(null);
+    setNote("Reverted unsaved edits.");
+  }
+
+  const dirtyRef = useRef(dirty);
+  const savingRef = useRef(saving);
+  const lastRefreshRef = useRef(refresh);
+  useEffect(() => {
+    dirtyRef.current = dirty;
+    savingRef.current = saving;
+  }, [dirty, saving]);
+
+  // Reload the open clean file from disk when a Refresh or finished agent turn arrives.
+  useEffect(() => {
+    if (refresh === lastRefreshRef.current) return;
+    lastRefreshRef.current = refresh;
+    const current = pathRef.current;
+    if (!current || dirtyRef.current || savingRef.current) return;
+    const openGen = opened.current;
+    void codeFileRead(current)
+      .then((got) => {
+        if (opened.current !== openGen || pathRef.current !== current) return;
+        const currentDoc = docText();
+        if (currentDoc !== saved.current) return;
+        const nextDisk = EditorState.create({ doc: got.text }).doc.toString();
+        if (nextDisk === saved.current) return;
+        root.current = got.root;
+        crlf.current = usesCrlf(got.text);
+        saved.current = nextDisk;
+        const cm = view.current;
+        if (cm) {
+          const head = Math.min(cm.state.selection.main.head, nextDisk.length);
+          cm.dispatch({
+            changes: { from: 0, to: cm.state.doc.length, insert: nextDisk },
+            selection: { anchor: head, head },
+          });
+        } else if (stash.current) {
+          stash.current = stash.current.update({
+            changes: { from: 0, to: stash.current.doc.length, insert: nextDisk },
+          }).state;
+        }
+        setDirty(false);
+        setNote(`Reloaded ${current} from disk.`);
+      })
+      .catch(() => {});
+  }, [refresh, docText]);
 
   async function save() {
     const body = docText();
@@ -474,7 +578,17 @@ export default function CodeEditor({
 
   return (
     <div className="code-editor">
-      <h3>{EDITOR_TITLE}</h3>
+      <div className="code-editor-head">
+        <h3>{EDITOR_TITLE}</h3>
+        <button
+          type="button"
+          className="quiet"
+          title="Quick open (Ctrl+P)"
+          onClick={() => setQuickOpen(true)}
+        >
+          Quick open
+        </button>
+      </div>
       <div className="code-split">
         <div className="code-browser">
           <nav className="code-crumbs" aria-label={FILE_CRUMBS_LABEL}>
@@ -560,15 +674,51 @@ export default function CodeEditor({
           </ul>
         </div>
         <div className="code-editor-pane">
+          {openTabs.length > 0 && (
+            <nav className="code-editor-tabs" aria-label="Open files">
+              {openTabs.map((tabPath) => {
+                const selected = tabPath === path;
+                const tabLabel = baseName(tabPath);
+                return (
+                  <div key={tabPath} className={selected ? "code-editor-tab is-active" : "code-editor-tab"}>
+                    <button
+                      type="button"
+                      className="quiet code-editor-tab-btn"
+                      aria-current={selected ? "true" : undefined}
+                      title={tabPath}
+                      onClick={() => pick(tabPath)}
+                    >
+                      {tabLabel}
+                      {selected && dirty && <span aria-hidden="true"> •</span>}
+                    </button>
+                    <button
+                      type="button"
+                      className="quiet code-editor-tab-close"
+                      aria-label={`Close ${tabPath}`}
+                      title={`Close ${tabPath}`}
+                      onClick={() => closeTab(tabPath)}
+                    >
+                      ×
+                    </button>
+                  </div>
+                );
+              })}
+            </nav>
+          )}
           {path !== null && (
             <div className="code-editor-bar">
               <span className="code-editor-path">
                 {path}
                 {dirty && <span className="code-editor-dirty"> · unsaved</span>}
               </span>
-              <button type="button" className={dirty ? undefined : "quiet"} onClick={() => void save()} disabled={!dirty || saving}>
-                {saving ? "Saving…" : "Save"}
-              </button>
+              <div className="card-buttons">
+                <button type="button" className="quiet" onClick={revert} disabled={!dirty || saving}>
+                  Revert
+                </button>
+                <button type="button" className={dirty ? undefined : "quiet"} onClick={() => void save()} disabled={!dirty || saving}>
+                  {saving ? "Saving…" : "Save"}
+                </button>
+              </div>
             </div>
           )}
           {note && (
@@ -582,9 +732,15 @@ export default function CodeEditor({
                 {EDITOR_DISCARD} {path} has edits that aren't saved.
               </p>
               <div className="card-buttons">
-                <button type="button" onClick={() => void open(pending, true)}>
-                  Discard and open {pending}
-                </button>
+                {pending.kind === "open" ? (
+                  <button type="button" onClick={() => void open(pending.file, true)}>
+                    Discard and open {pending.file}
+                  </button>
+                ) : (
+                  <button type="button" onClick={() => closeTab(pending.file, true)}>
+                    Discard and close
+                  </button>
+                )}
                 <button ref={keep} type="button" className="quiet" onClick={() => setPending(null)}>
                   Keep editing
                 </button>
