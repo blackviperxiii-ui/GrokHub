@@ -428,7 +428,6 @@ export function Fleet({ shown = true }: { shown?: boolean }) {
   const [rows, setRows] = useState<FleetRow[] | null>(null);
   const [machinesFailed, setMachinesFailed] = useState(false);
   const [usageFailed, setUsageFailed] = useState(false);
-  const [rowsFailed, setRowsFailed] = useState(false);
   const [now, setNow] = useState(() => Date.now());
   const [busy, setBusy] = useState(false);
   const { note, fail, clear } = useNote();
@@ -474,12 +473,10 @@ export function Fleet({ shown = true }: { shown?: boolean }) {
       (next) => {
         if (seq !== rowsSeq.current) return;
         setRows(next);
-        setRowsFailed(false);
         setNow(Date.now());
       },
       (err) => {
         if (seq !== rowsSeq.current) return;
-        setRowsFailed(true);
         fail(err);
       },
     );
@@ -519,7 +516,6 @@ export function Fleet({ shown = true }: { shown?: boolean }) {
       const next = await setFleetRow(row);
       rowsSeq.current += 1;
       setRows(next);
-      setRowsFailed(false);
       setNow(Date.now());
       clear();
       return true;
