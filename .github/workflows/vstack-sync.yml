@@ -54,8 +54,14 @@ jobs:
           # A PR opened with the workflow token starts no workflows by itself,
           # so this starts the checks beta requires.
           start_checks() {
-            gh workflow run ci.yml --ref "$branch"
-            gh workflow run pii-guard.yml --ref "$branch"
+            for wf in ci.yml pii-guard.yml; do
+              wf_state=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$wf" --jq .state)
+              if [[ "$wf_state" == "active" ]]; then
+                gh workflow run "$wf" --ref "$branch"
+              else
+                echo "::warning::Skipping $wf dispatch (state: $wf_state)"
+              fi
+            done
           }
           # One PR per tag. A closed one was closed on purpose. An open one whose
           # head has no checks yet (a run that stopped after opening it) gets them.
@@ -100,21 +106,14 @@ jobs:
             if [[ "$new_skills" == yes ]]; then
               echo "**Waiting for a person:** this release adds skills, so the PR is a draft. Read them, move any that don't fit the app to \`exclude\` in \`vstack.json\` (then run \`vstack_sync.py sync --tag $TAG\`), and mark the PR ready to merge it."
             else
-              echo "Auto-merge is on: this PR merges when CI is green."
+              echo "**Waiting for a person:** opened as a draft with no auto-merge so local patches are preserved and reviewed before merging."
             fi
             echo
             echo "Skipped / not verified: no person has read the changed skill text."
           } >> body.md
-          if [[ "$new_skills" == yes ]]; then
-            # auto-merge.yml leaves a draft alone until a person marks it ready.
-            gh pr create --draft --base beta --head "$branch" --title "vstack sync: $TAG" --body-file body.md
-            start_checks
-          else
-            gh pr create --base beta --head "$branch" --title "vstack sync: $TAG" --body-file body.md
-            start_checks
-            gh pr merge "$branch" --auto --squash \
-              || echo "::warning::could not turn on auto-merge for $branch"
-          fi
+          # Open sync PRs as draft with no auto-merge so local patches are never overwritten automatically.
+          gh pr create --draft --base beta --head "$branch" --title "vstack sync: $TAG" --body-file body.md
+          start_checks
           # Close older-tag sync PRs that only the bot touched: this PR carries
           # their changes. Leave newer ones and any a person pushed to.
           gh pr list --state open --base beta --json number,headRefName \
