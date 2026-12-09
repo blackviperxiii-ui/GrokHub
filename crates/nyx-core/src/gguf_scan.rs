@@ -453,25 +453,27 @@ fn verify_zero_padding(path: &Path, data_end: u64, trailing: u64) -> Result<(), 
     f.seek(SeekFrom::Start(data_end))
         .map_err(|e| format!("Blocked: {}: {e}", path.display()))?;
     let mut left = trailing;
+    let mut nonzero = 0u64;
     let mut buf = [0u8; 4096];
     while left > 0 {
         let n = usize::try_from(left.min(buf.len() as u64)).unwrap_or(buf.len());
         f.read_exact(&mut buf[..n])
             .map_err(|e| format!("Blocked: {}: {e}", path.display()))?;
-        if buf[..n].iter().any(|&b| b != 0) {
-            return Err(format!(
-                "Blocked: {trailing} non-zero bytes sit after the last tensor."
-            ));
-        }
+        nonzero += buf[..n].iter().filter(|&&b| b != 0).count() as u64;
         left -= n as u64;
+    }
+    if nonzero > 0 {
+        return Err(format!(
+            "Blocked: {nonzero} non-zero bytes sit after the last tensor."
+        ));
     }
     Ok(())
 }
 
 /// [`scan_file`] for a file of the given kind. A weights file (image, voice)
-/// needs no `general.architecture`. LLM and weights files may end with the
-/// alignment padding their writer adds after the last tensor; anything past
-/// that is blocked.
+/// needs no `general.architecture`. LLM and weights files may end with
+/// zero-filled alignment padding after the last tensor; anything past that,
+/// or any non-zero padding byte, is blocked.
 pub fn scan_file_for(path: &Path, expect: GgufExpect) -> Result<(), String> {
     let info = scan_file_structure(path, expect)?;
     for tmpl in &info.chat_templates {
@@ -699,13 +701,48 @@ mod tests {
         );
 
         // Within the 31-byte allowance, non-zero padding is still blocked.
+        // Count is the real number of non-zero bytes, not the trailing length.
         let nonzero = dir.join("pad31-nonzero.gguf");
-        fs::write(&nonzero, build_llm_ending_mod1(None, &[0xAB; 31])).unwrap();
+        let mut pad = vec![0u8; 31];
+        pad[7] = 0xAB;
+        pad[30] = 0xCD;
+        fs::write(&nonzero, build_llm_ending_mod1(None, &pad)).unwrap();
         assert_eq!(
             scan_file(&nonzero),
-            Err("Blocked: 31 non-zero bytes sit after the last tensor.".into())
+            Err("Blocked: 2 non-zero bytes sit after the last tensor.".into())
         );
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn metadata_only_first_shard_allows_27_zeros_and_blocks_28() {
+        // 0-tensor LLM header is 69 bytes (mod 32 = 5); allowed padding is 27.
+        let dir = tmp("meta-shard");
+        let ok = dir.join("00001-of-00002.gguf");
+        fs::write(&ok, metadata_only_gguf(&[0; 27])).unwrap();
+        assert_eq!(scan_file(&ok), Ok(()));
+
+        let over = dir.join("00001-of-00002-over.gguf");
+        fs::write(&over, metadata_only_gguf(&[0; 28])).unwrap();
+        assert_eq!(
+            scan_file(&over),
+            Err("Blocked: 28 bytes sit after the last tensor.".into())
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    fn metadata_only_gguf(trailing: &[u8]) -> Vec<u8> {
+        let mut out = b"GGUF".to_vec();
+        out.extend(3u32.to_le_bytes());
+        out.extend(0u64.to_le_bytes()); // no tensors: metadata-only first shard
+        out.extend(1u64.to_le_bytes());
+        out.extend(("general.architecture".len() as u64).to_le_bytes());
+        out.extend(b"general.architecture");
+        out.extend(8u32.to_le_bytes());
+        out.extend(("llama".len() as u64).to_le_bytes());
+        out.extend(b"llama");
+        out.extend_from_slice(trailing);
+        out
     }
 
     #[test]
