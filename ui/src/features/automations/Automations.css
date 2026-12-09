@@ -9,20 +9,70 @@
 }
 
 .auto-composer {
-  padding: var(--space-12);
-  border: 1px solid var(--border);
+  padding: var(--space-8) var(--space-12);
+  border: 1px solid color-mix(in srgb, var(--border) 68%, transparent);
   border-radius: var(--radius-md);
   background: var(--panel);
   box-shadow: var(--elev-1);
   transition: border-color var(--t-fast) var(--ease-out);
 }
 
+@media (hover: hover) and (pointer: fine) {
+  .auto-composer:hover {
+    border-color: color-mix(in srgb, var(--muted) 45%, var(--border));
+  }
+}
+
 .auto-composer:focus-within {
-  border-color: color-mix(in srgb, var(--red) 48%, var(--border));
+  border-color: var(--red);
+}
+
+.automations.page-shell .auto-composer .add {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-8);
 }
 
 .automations.page-shell .auto-composer .add input:not([type="checkbox"]) {
-  flex: 1 1 260px;
+  flex: 1 1 14rem;
+  min-width: 0;
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  padding: var(--space-8) var(--space-4);
+  box-shadow: none;
+}
+
+.automations.page-shell .auto-composer button.cta {
+  border-color: var(--red);
+  background: var(--red);
+  color: var(--on-red);
+  font-weight: 600;
+  transition:
+    background-color var(--t-fast) var(--ease-out),
+    border-color var(--t-fast) var(--ease-out),
+    color var(--t-fast) var(--ease-out),
+    transform var(--t-fast) var(--ease-out);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .automations.page-shell .auto-composer button.cta:hover:not(:disabled) {
+    background: var(--red-hover);
+    border-color: var(--red-hover);
+    box-shadow: none;
+  }
+}
+
+.automations.page-shell .auto-composer button.cta:active:not(:disabled) {
+  transform: translateY(1px);
+}
+
+.automations.page-shell .auto-composer button.cta:disabled {
+  border-color: color-mix(in srgb, var(--border) 55%, transparent);
+  background: color-mix(in srgb, var(--raised) 70%, var(--bg));
+  color: var(--muted);
+  cursor: not-allowed;
 }
 
 .auto-service {
@@ -30,9 +80,9 @@
   flex-direction: column;
   gap: var(--space-4);
   padding: var(--space-12) var(--space-16);
-  border: 1px solid var(--border);
+  border: 1px solid color-mix(in srgb, var(--border) 55%, transparent);
   border-radius: var(--radius-md);
-  background: color-mix(in srgb, var(--panel) 84%, var(--bg));
+  background: color-mix(in srgb, var(--panel) 60%, var(--bg));
 }
 
 .auto-service .note {
@@ -46,6 +96,11 @@
   margin-top: 0;
 }
 
+.auto-section > .empty,
+.auto-section > .note {
+  margin: 0;
+}
+
 .auto-section-head {
   display: flex;
   flex-wrap: wrap;
@@ -53,7 +108,7 @@
   justify-content: space-between;
   gap: var(--space-4) var(--space-12);
   padding-bottom: var(--space-8);
-  border-bottom: 1px solid var(--border);
+  border-bottom: 1px solid color-mix(in srgb, var(--border) 55%, transparent);
 }
 
 .automations.page-shell .auto-section-head h3 {
@@ -67,37 +122,56 @@
 .auto-section-meta {
   font-family: var(--font-family-display);
   font-size: var(--font-caption);
+  line-height: var(--lh-caption);
   letter-spacing: var(--tracking-label);
   text-transform: uppercase;
   color: var(--muted);
+  font-variant-numeric: tabular-nums;
 }
 
+/* Responsive grid: prevents jagged flex-start narrow cards on wide screens
+   and reflows smoothly to 1 column on narrow screens and 200% text zoom. */
 .automations.page-shell .rows {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 20rem), 1fr));
+  gap: var(--space-16);
   align-items: stretch;
 }
 
 .automations.page-shell .card.automation {
   display: flex;
   flex-direction: column;
+  align-self: stretch;
   gap: var(--space-8);
   height: 100%;
   box-sizing: border-box;
-  border-color: var(--border);
+  padding: var(--space-16);
+  border-color: color-mix(in srgb, var(--border) 68%, transparent);
   background: var(--panel);
   box-shadow: var(--elev-1);
+  --r-outer: var(--radius-md);
+  --pad: var(--space-16);
+  --bw: 1px;
   transition:
     border-color var(--t-fast) var(--ease-out),
     background-color var(--t-fast) var(--ease-out),
-    box-shadow var(--t-fast) var(--ease-out);
+    box-shadow var(--t-base) var(--ease-out);
 }
 
-.automations.page-shell .card.automation:hover,
 .automations.page-shell .card.automation:focus-within {
-  border-color: color-mix(in srgb, var(--red) 48%, var(--border));
+  border-color: color-mix(in srgb, var(--red) 55%, var(--border));
+  box-shadow: var(--elev-2);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .automations.page-shell .card.automation:hover {
+    border-color: color-mix(in srgb, var(--red) 48%, var(--border));
+    box-shadow: var(--elev-2);
+  }
 }
 
 .automations.page-shell .auto-card--paused {
-  background: color-mix(in srgb, var(--panel) 82%, var(--bg));
+  background: color-mix(in srgb, var(--panel) 74%, var(--bg));
 }
 
 .automations.page-shell .card.blueprint {
@@ -107,41 +181,61 @@
 .auto-card-head {
   display: flex;
   flex-wrap: wrap;
-  align-items: center;
+  align-items: flex-start;
   justify-content: space-between;
   gap: var(--space-8);
 }
 
+.auto-card-head .card-title {
+  flex: 1 1 10rem;
+  min-width: 0;
+  font-weight: 600;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.automations.page-shell .card.automation .card-title,
+.automations.page-shell .card.automation .card-status,
+.automations.page-shell .card.automation .card-check,
+.automations.page-shell .card.automation .card-health {
+  overflow-wrap: anywhere;
+}
+
+/* Borderless semantic pills matching .wb-pill across dark and light themes */
 .auto-pill {
   display: inline-flex;
   align-items: center;
   gap: var(--space-4);
-  padding: 2px var(--space-8);
+  padding: var(--space-2) var(--space-8);
   border-radius: var(--radius-xs);
-  border: 1px solid var(--border);
-  background: var(--raised);
+  border: 1px solid transparent;
+  background: color-mix(in srgb, var(--raised) 88%, var(--bg));
   font-family: var(--font-family-display);
   font-size: var(--font-badge);
+  line-height: var(--lh-caption);
   letter-spacing: var(--tracking-label);
   text-transform: uppercase;
-  color: var(--muted);
+  color: var(--steel);
+  white-space: nowrap;
 }
 
 .auto-pill--active {
-  color: var(--text);
-  border-color: color-mix(in srgb, var(--ok) 45%, var(--border));
+  color: var(--ok-text, var(--ok));
+  background: color-mix(in srgb, var(--ok) 14%, transparent);
+  font-weight: 500;
 }
 
 .auto-pill--running {
-  color: var(--text);
-  border-color: color-mix(in srgb, var(--amber) 45%, var(--border));
+  color: var(--warn-text);
+  background: var(--amber-wash);
+  font-weight: 600;
 }
 
 .auto-dot {
   width: 6px;
   height: 6px;
   border-radius: 999px;
-  background: var(--muted);
+  background: currentColor;
 }
 
 .auto-pill--active .auto-dot {
@@ -152,34 +246,80 @@
   background: var(--amber);
 }
 
+/* Card actions: one clear primary button, quiet borderless secondary controls */
 .automations.page-shell .card.automation .card-buttons {
   margin-top: auto;
-  padding-top: var(--space-4);
-  gap: var(--space-6, 6px);
+  padding-top: var(--space-8);
+  border-top: 1px solid color-mix(in srgb, var(--border) 34%, transparent);
+  gap: var(--space-4);
 }
 
 .automations.page-shell .card.automation .card-buttons button {
-  padding-inline: 10px;
+  min-height: 28px;
+  padding: var(--space-4) var(--space-12);
+  font-size: var(--font-caption);
+  line-height: var(--lh-caption);
+  font-weight: 500;
+  transition:
+    color var(--t-fast) var(--ease-out),
+    background-color var(--t-fast) var(--ease-out),
+    border-color var(--t-fast) var(--ease-out);
+}
+
+.automations.page-shell .card.automation .card-buttons button:not(.quiet):not(.danger) {
+  border-color: color-mix(in srgb, var(--red) 52%, var(--border));
+  background: color-mix(in srgb, var(--red) 14%, var(--raised));
+  color: var(--text);
+  font-weight: 600;
+}
+
+.automations.page-shell .card.automation .card-buttons button.quiet {
+  border-color: transparent;
+  background: transparent;
+  color: var(--muted);
+  padding-inline: var(--space-8);
+}
+
+.automations.page-shell .card.automation .card-buttons button.quiet:focus-visible {
+  color: var(--text);
 }
 
 .automations.page-shell .auto-remove-btn {
-  color: var(--danger-text);
+  color: var(--muted);
 }
 
-.automations.page-shell .auto-remove-btn:hover:not(:disabled) {
-  background: var(--red-wash);
-  border-color: color-mix(in srgb, var(--red) 45%, var(--border));
+@media (hover: hover) and (pointer: fine) {
+  .automations.page-shell .card.automation .card-buttons button:not(.quiet):not(.danger):hover:not(:disabled) {
+    background: var(--red);
+    border-color: var(--red);
+    color: var(--on-red);
+    box-shadow: none;
+  }
+
+  .automations.page-shell .card.automation .card-buttons button.quiet:hover:not(:disabled) {
+    background: var(--hover);
+    color: var(--text);
+    border-color: transparent;
+    box-shadow: none;
+  }
+
+  .automations.page-shell .card.automation .card-buttons .auto-remove-btn:hover:not(:disabled) {
+    background: var(--red-wash);
+    color: var(--danger-text);
+    border-color: transparent;
+    box-shadow: none;
+  }
 }
 
-.automations.page-shell input:focus-visible,
-.automations.page-shell button:focus-visible {
-  outline: none;
+.automations.page-shell :is(input, button, select, textarea):focus-visible {
+  outline: 2px solid transparent;
+  outline-offset: 2px;
   box-shadow: var(--ring);
 }
 
 .auto-skel-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(min(100%, 340px), 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 20rem), 1fr));
   gap: var(--space-16);
 }
 
@@ -194,7 +334,7 @@
 }
 
 @media (prefers-reduced-motion: no-preference) {
-  .auto-skel {
+  :root:not([data-reduce-motion="true"]) .auto-skel {
     animation: auto-pulse 1.4s ease-in-out infinite alternate;
   }
 
@@ -205,5 +345,32 @@
     to {
       opacity: 0.9;
     }
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .auto-composer,
+  .automations.page-shell .auto-composer button.cta,
+  .automations.page-shell .card.automation,
+  .automations.page-shell .card.automation .card-buttons button {
+    transition: none;
+  }
+}
+
+:root[data-reduce-motion="true"] .auto-composer,
+:root[data-reduce-motion="true"] .automations.page-shell .auto-composer button.cta,
+:root[data-reduce-motion="true"] .automations.page-shell .card.automation,
+:root[data-reduce-motion="true"] .automations.page-shell .card.automation .card-buttons button {
+  transition: none;
+}
+
+@media (forced-colors: active) {
+  .automations.page-shell :is(input, button, select, textarea):focus-visible {
+    outline: 2px solid Highlight;
+    box-shadow: none;
+  }
+
+  .auto-pill {
+    border-color: CanvasText;
   }
 }

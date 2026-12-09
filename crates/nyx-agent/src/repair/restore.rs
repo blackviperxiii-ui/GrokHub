@@ -46,6 +46,8 @@ impl SnapshotBackend {
 pub fn detect_backends(os: Os, has_bin: &dyn Fn(&str) -> bool) -> Vec<SnapshotBackend> {
     match os {
         Os::Windows => vec![SnapshotBackend::SystemRestore],
+        // Time Machine has no safe one-shot checkpoint from here; file backup only.
+        Os::Mac => Vec::new(),
         Os::Linux => [
             ("snapper", SnapshotBackend::Snapper),
             ("timeshift", SnapshotBackend::Timeshift),
@@ -114,22 +116,15 @@ impl RestorePoint for Snapshot {
     }
 }
 
-/// A Windows restore point through UAC that says what Windows did. The
-/// elevated window's own output never comes back, so its exit code carries
-/// the answer: made, skipped (Windows makes one a day at most), or refused
-/// (System Restore is off for the drive). It never turns System Restore on.
+/// A Windows restore point behind UAC. The raw script goes to
+/// [`crate::elevate::admin_ps`] when the step runs; it never turns System
+/// Restore on.
 fn system_restore_step(label: &str) -> String {
-    let inner = format!(
-        "$n = @(Get-ComputerRestorePoint).Count; \
-try {{ Checkpoint-Computer -Description {label} -RestorePointType MODIFY_SETTINGS -ErrorAction Stop }} catch {{ exit 3 }}; \
-if (@(Get-ComputerRestorePoint).Count -gt $n) {{ exit 0 }} else {{ exit 2 }}"
-    );
-    format!(
-        "{}; switch ($p.ExitCode) {{ 0 {{ 'Restore point {label} created.' }} \
-2 {{ 'Windows skipped the restore point: it makes one a day at most, and one was made in the last 24 hours.'; exit 2 }} \
-3 {{ 'No restore point: System Restore is off for this drive, or Windows refused it.'; exit 3 }} \
-default {{ 'The restore point did not finish (the admin prompt was closed or failed).'; exit 1 }} }}",
-        elevate(Os::Windows, &inner).replacen("Start-Process", "$p = Start-Process", 1).replacen("-Wait", "-Wait -PassThru", 1)
+    elevate(
+        Os::Windows,
+        &format!(
+            "Checkpoint-Computer -Description {label} -RestorePointType MODIFY_SETTINGS -ErrorAction Stop"
+        ),
     )
 }
 

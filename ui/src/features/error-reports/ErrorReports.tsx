@@ -8,6 +8,7 @@ import {
   type ErrorReportsPage,
 } from "../../api";
 import { StatusLine, useNote } from "../../ui";
+import { copyText } from "../clipboard/copyText";
 
 export const ERROR_REPORTS_NOTE =
   "Local only. Reports never include chat, prompts, or file contents. Paths, usernames, tokens and emails are redacted. Nothing is sent off this computer.";
@@ -73,11 +74,23 @@ export function ErrorReports() {
   const [page, setPage] = useState<ErrorReportsPage | null>(null);
   const [selected, setSelected] = useState<ErrorReport | null>(null);
   const [busy, setBusy] = useState(false);
-  const { note, ok, fail } = useNote();
+  const [attempt, setAttempt] = useState(0);
+  const { note, ok, fail, clear } = useNote();
 
   useEffect(() => {
-    getErrorReports().then(setPage, fail);
-  }, [fail]);
+    let live = true;
+    getErrorReports().then(
+      (got) => {
+        if (live) setPage(got);
+      },
+      (err) => {
+        if (live) fail(err);
+      },
+    );
+    return () => {
+      live = false;
+    };
+  }, [attempt, fail]);
 
   async function open(id: string) {
     try {
@@ -89,10 +102,9 @@ export function ErrorReports() {
   }
 
   async function copy(text: string, label: string) {
-    try {
-      await navigator.clipboard.writeText(text);
+    if (await copyText(text)) {
       ok(label);
-    } catch {
+    } else {
       fail("Can't copy here");
     }
   }
@@ -103,9 +115,10 @@ export function ErrorReports() {
       const ex = await exportErrorReports(save);
       if (save) {
         ok(ex.status);
-      } else {
-        await navigator.clipboard.writeText(ex.markdown);
+      } else if (await copyText(ex.markdown)) {
         ok("Markdown copied");
+      } else {
+        fail("Can't copy here");
       }
     } catch (err) {
       fail(err);
@@ -127,7 +140,40 @@ export function ErrorReports() {
     }
   }
 
-  if (!page) return <StatusLine note={note} className="note" />;
+  if (!page) {
+    if (note?.error) {
+      return (
+        <div className="error-reports" aria-label="Error reports">
+          <StatusLine note={note} className="note" />
+          <div className="card-buttons">
+            <button
+              type="button"
+              className="quiet"
+              onClick={() => {
+                clear();
+                setAttempt((n) => n + 1);
+              }}
+            >
+              Try again
+            </button>
+          </div>
+        </div>
+      );
+    }
+    return (
+      <div className="error-reports" aria-label="Error reports" aria-busy="true">
+        <p className="note settings-loading">Loading error reports…</p>
+        <ul className="rows" aria-hidden="true">
+          {[0, 1].map((i) => (
+            <li key={i} className="card skeleton">
+              <span className="skeleton-line wide" />
+              <span className="skeleton-line short" />
+            </li>
+          ))}
+        </ul>
+      </div>
+    );
+  }
 
   return (
     <div className="error-reports" aria-label="Error reports">

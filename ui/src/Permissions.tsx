@@ -1,3 +1,4 @@
+import { errorText } from "./errorText";
 import { useEffect, useState, type FormEvent } from "react";
 import {
   addPermissionRule,
@@ -47,7 +48,7 @@ export function Permissions() {
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
-    getPermissions().then(setPage, (err) => setNote(String(err)));
+    getPermissions().then(setPage, (err) => setNote(errorText(err)));
     getHubSendGrant().then(setHub, () => setHub(null));
   }, []);
 
@@ -58,7 +59,7 @@ export function Permissions() {
       setNote(done);
       return true;
     } catch (err) {
-      setNote(String(err));
+      setNote(errorText(err));
       // The cabin may have changed the list; show what the files hold now.
       await getPermissions().then(setPage, () => {});
       return false;
@@ -74,7 +75,7 @@ export function Permissions() {
       setHub(await (everyTime ? allowHubSendEveryTime() : askHubSendEachTime()));
       setNote(null);
     } catch (err) {
-      setNote(String(err));
+      setNote(errorText(err));
       await getHubSendGrant().then(setHub, () => {});
     } finally {
       setBusy(false);

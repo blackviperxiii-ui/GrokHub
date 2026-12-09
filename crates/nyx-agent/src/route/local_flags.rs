@@ -67,7 +67,7 @@ pub fn help_text(binary: &Path) -> Arc<str> {
             return t;
         }
     }
-    let mut cmd = Command::new(binary);
+    let mut cmd = nyx_core::proc_util::command(binary);
     cmd.arg("--help");
     let Some(o) = nyx_core::proc_util::capture_within(&mut cmd, PROBE_TIMEOUT, PROBE_CAP) else {
         return Arc::from("");
@@ -288,7 +288,7 @@ pub fn list_devices_text(binary: &Path) -> Arc<str> {
             return t;
         }
     }
-    let mut cmd = Command::new(binary);
+    let mut cmd = nyx_core::proc_util::command(binary);
     cmd.arg("--list-devices");
     let Some(o) = nyx_core::proc_util::capture_within(&mut cmd, PROBE_TIMEOUT, PROBE_CAP) else {
         return Arc::from("");

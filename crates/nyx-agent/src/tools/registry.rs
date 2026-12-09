@@ -245,6 +245,12 @@ fn current_index() -> String {
     }
 }
 
+/// The deferred tool index last frozen for this chat (name — blurb lines).
+/// Empty when no schemas were offered yet this session.
+pub(crate) fn deferred_index() -> String {
+    current_index()
+}
+
 fn loaded_names(session: &str) -> Vec<String> {
     loaded_by_session()
         .lock()
@@ -421,12 +427,17 @@ fn offer(gate: &Gate, cfg: Settings) -> Offer {
     let selfs: Vec<SelfRow> = if gate.readonly_session {
         self_rows()
             .into_iter()
-            .filter(|r| matches!(r.name.as_str(), "connection_list" | "connection_reload"))
+            .filter(|r| {
+                matches!(
+                    r.name.as_str(),
+                    "connection_list" | "connection_reload" | "connection_find"
+                )
+            })
             .collect()
     } else {
         self_rows()
     };
-    // Self-manage reads (`*_list`, `connection_reload`) stay eager; its writes stay deferred.
+    // Self-manage reads (`*_list`, `connection_reload`, `connection_find`) stay eager; its writes stay deferred.
     stable.extend(selfs.iter().filter(|r| r.read).map(|r| r.schema.clone()));
     let gk = gate_key(gate, chat_only);
     let frozen = (!session.is_empty()).then(|| {
@@ -1096,31 +1107,37 @@ mod tests {
     /// adds eager read-only `connection_reload` (+322 bytes -> chat/agent
     /// 13_272) and keeps `connection_list` + `connection_reload` on `plan/ask`.
     /// Order 0.117691 adds eager read-only `board_cards` (604-byte schema ->
-    /// chat/agent 13_941). To raise a budget, rerun this test and name the
-    /// delta in the PR.
+    /// chat/agent 13_941). Slice 2.4 adds eager `connection_find` (+768 bytes
+    /// -> chat/agent 14_709, plan/ask 9_968, background 10_114). #2710 lengthens
+    /// shell `outside_sandbox` (+122 bytes -> chat/agent 14_831, background
+    /// 10_236; plan/ask stays under 9_968). To raise a budget, rerun this test
+    /// and name the delta in the PR.
     #[test]
     fn eager_schema_payload_stays_within_budget_per_profile() {
         use super::super::set::ToolSet;
+        let dir = crate::harness::test_dir("registry-budget");
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        let _empty = crate::mcp::install_test_tools(&[]);
         let full = ToolSet::FULL;
         let cases = [
             (
                 "chat",
                 profile(PermMode::Auto, false, true),
                 full.clone(),
-                13_941,
+                14_831,
             ),
             (
                 "agent",
                 profile(PermMode::Always, false, true),
                 full.clone(),
-                13_941,
+                14_831,
             ),
-            ("plan/ask", profile(PermMode::Auto, true, true), full, 9_200),
+            ("plan/ask", profile(PermMode::Auto, true, true), full, 9_968),
             (
                 "background",
                 profile(PermMode::Auto, false, false),
                 ToolSet::background(),
-                9_300,
+                10_236,
             ),
         ];
         for (label, gate, set, budget) in cases {
@@ -1132,6 +1149,7 @@ mod tests {
                 "{label}: {bytes} schema bytes > budget {budget}"
             );
         }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Order 979: legacy (every schema eager) vs deferred + tool_search on a
@@ -1322,6 +1340,7 @@ mod tests {
                 "skill_list",
                 "connection_list",
                 "connection_reload",
+                "connection_find",
                 "automation_list",
                 "know_me_tags",
                 TOOL_SEARCH,
@@ -1404,6 +1423,7 @@ mod tests {
         let ro = chat(true, false);
         assert_eq!(decide(&ro, "scheduler_list", false, None), Decision::Run);
         assert_eq!(decide(&ro, "connection_list", false, None), Decision::Run);
+        assert_eq!(decide(&ro, "connection_find", false, None), Decision::Run);
         for name in [
             "scheduler_create",
             "image_generate",
@@ -1510,6 +1530,7 @@ mod tests {
         assert!(stable_names.contains(&LOAD_TOOL_SCHEMA));
         assert!(stable_names.contains(&"connection_list"));
         assert!(stable_names.contains(&"connection_reload"));
+        assert!(stable_names.contains(&"connection_find"));
         assert!(
             !stable_names.contains(&"notion__search"),
             "MCP tools stay deferred until loaded"
@@ -1663,6 +1684,10 @@ mod tests {
             assert!(
                 offered_names.contains(&"connection_reload"),
                 "{label} missing connection_reload"
+            );
+            assert!(
+                offered_names.contains(&"connection_find"),
+                "{label} missing connection_find"
             );
             let search = run_tool_search(&json!({"query": "notion"}));
             assert!(
@@ -1832,20 +1857,21 @@ mod tests {
     }
 
     #[test]
-    fn deferred_off_twenty_mcp_tools_are_all_offered() {
+    fn deferred_off_twenty_mcp_tools_yield_slots_to_the_preferred_chat_tools() {
         let dir = crate::harness::test_dir("registry-0-1291-ac3");
         let _cfg = crate::perm::ConfigGuard::set(&dir);
         let offered = with_mcp_tools(20, || {
             offered_with_deferred_off("conv-0-1291-ac3", "fix the typo in README")
         });
+        assert_eq!(offered.len(), 42, "{offered:?}");
+        for name in ["diagnose", "connection_add", "connection_disable"] {
+            assert!(offered.iter().any(|n| n == name), "{name}: {offered:?}");
+        }
         let mcp: Vec<&String> = offered.iter().filter(|n| n.contains("__")).collect();
-        assert_eq!(mcp.len(), 20, "{offered:?}");
-        assert!(
-            !offered
-                .iter()
-                .any(|n| n == "search_tool" || n == "use_tool"),
-            "{offered:?}"
-        );
+        // Eager `connection_find` takes one preferred slot, so twenty MCP
+        // tools leave fourteen `__` names in the 42-tool payload.
+        assert_eq!(mcp.len(), 14, "{offered:?}");
+        assert_eq!(&offered[40..], ["search_tool", "use_tool"], "{offered:?}");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1884,7 +1910,12 @@ mod tests {
             shell.starts_with("Run a command on the user's own PC: install or uninstall apps"),
             "{shell}"
         );
-        assert!(shell.contains("Not for repository or code work"), "{shell}");
+        assert!(
+            shell.contains(
+                "changing one (commit, push, reset and other git writes) is a Code session's job"
+            ),
+            "{shell}"
+        );
 
         let stop = || false;
         let ctx = crate::tools::ToolCtx {
@@ -1898,7 +1929,7 @@ mod tests {
         let refused = crate::tools::dispatch_for_job(
             &ctx,
             "run_terminal_command",
-            r#"{"command":"git status"}"#,
+            r#"{"command":"git push"}"#,
             None,
         );
         assert!(refused.failed);
@@ -1909,7 +1940,9 @@ mod tests {
             "{}",
             refused.text
         );
-        assert!(refused.text.contains("`git` is coding or repository work"));
+        assert!(refused
+            .text
+            .contains("`git push` would change a git repository"));
 
         let ran = crate::tools::dispatch_for_job(
             &ctx,
@@ -1923,7 +1956,53 @@ mod tests {
     }
 
     #[test]
-    fn chat_only_session_excludes_and_refuses_all_coding_tools_while_code_keeps_them() {
+    fn chat_write_to_a_full_path_is_backed_up_and_undo_restores_it() {
+        let dir = crate::harness::test_dir("registry-chat-undo");
+        let _cfg = crate::perm::ConfigGuard::set(dir.join("cfg"));
+        crate::file_checkpoint::clear_active_for_tests();
+        let session = "conv-chat-undo-test";
+        crate::code_guard::set_chat_only(session, true);
+        let workspace = dir.join("GrokHub-Work");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let home = dir.join("home").join("user");
+        std::fs::create_dir_all(&home).unwrap();
+        let home = home.canonicalize().unwrap();
+        let todo = home.join("todo.txt");
+        std::fs::write(&todo, "buy milk\n").unwrap();
+
+        let stop = || false;
+        let ctx = crate::tools::ToolCtx {
+            workspace: &workspace,
+            desktop: None,
+            stop: &stop,
+            tasks: None,
+            owner: None,
+            session: Some(session),
+        };
+        let step = crate::file_checkpoint::begin_step(session).unwrap();
+        let edited = crate::tools::dispatch_for_job(
+            &ctx,
+            "search_replace",
+            &serde_json::json!({ "file_path": todo, "old_string": "milk", "new_string": "eggs" })
+                .to_string(),
+            None,
+        );
+        assert!(!edited.failed, "{}", edited.text);
+        assert_eq!(std::fs::read_to_string(&todo).unwrap(), "buy eggs\n");
+
+        let restored = crate::file_checkpoint::restore_step(session, step).unwrap();
+        assert!(
+            restored.contains(&format!("Restored step {step}")),
+            "{restored}"
+        );
+        assert_eq!(std::fs::read_to_string(&todo).unwrap(), "buy milk\n");
+
+        crate::code_guard::set_chat_only(session, false);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chat_only_session_runs_file_tools_on_full_paths_and_refuses_repo_tools() {
         let dir = crate::harness::test_dir("registry-chat-isolation");
         let _cfg = crate::perm::ConfigGuard::set(&dir);
         let chat_session = "conv-chat-isolation-test";
@@ -1956,7 +2035,7 @@ mod tests {
             );
         }
 
-        // Direct dispatch refusal in chat_only session.
+        // Direct dispatch refusal in chat_only session for repo tools.
         let stop = || false;
         let ctx = crate::tools::ToolCtx {
             workspace: &dir,
@@ -1966,22 +2045,84 @@ mod tests {
             owner: None,
             session: Some(chat_session),
         };
-        for forbidden in ["read_file", "write", "search_replace", "grep"] {
+        for forbidden in ["repo_map", "lsp", "merge_work", "board_cards"] {
             let out = crate::tools::dispatch_for_job(&ctx, forbidden, "{}", None);
             assert!(out.failed, "dispatch must refuse {forbidden} in chat");
             assert_eq!(
                 out.text,
                 crate::tools::set::chat_code_tool_refusal(forbidden)
             );
-        }
-        // The host's own tool path (`tools::execute`) refuses them too.
-        for forbidden in ["read_file", "list_dir", "grep", "glob"] {
-            let out = crate::tools::execute(&dir, chat_session, forbidden, r#"{"path":"."}"#);
-            assert_eq!(
-                out.text,
-                crate::tools::set::chat_code_tool_refusal(forbidden)
+            assert!(!out.text.contains("Code tab"), "{}", out.text);
+            assert!(
+                out.text
+                    .contains("Chat can read, search and edit files itself"),
+                "{}",
+                out.text
             );
         }
+        // Chat offers the file tools and runs them on the user's own files
+        // by full path, outside the workspace.
+        for offered in [
+            "read_file",
+            "list_dir",
+            "grep",
+            "glob",
+            "write",
+            "search_replace",
+        ] {
+            assert!(
+                chat_names.contains(&offered),
+                "chat session should expose {offered}: {chat_names:?}"
+            );
+        }
+        let home = crate::harness::test_dir("registry-chat-home")
+            .canonicalize()
+            .unwrap();
+        let notes = home.join("notes.txt");
+        let wrote = crate::tools::dispatch_for_job(
+            &ctx,
+            "write",
+            &serde_json::json!({ "path": notes, "content": "chat wrote this\n" }).to_string(),
+            None,
+        );
+        assert!(!wrote.failed, "{}", wrote.text);
+        assert_eq!(
+            std::fs::read_to_string(&notes).unwrap(),
+            "chat wrote this\n"
+        );
+        let read = crate::tools::dispatch_for_job(
+            &ctx,
+            "read_file",
+            &serde_json::json!({ "target_file": notes }).to_string(),
+            None,
+        );
+        assert!(read.text.contains("chat wrote this"), "{}", read.text);
+        for (tool, pattern) in [("list_dir", ""), ("grep", "wrote"), ("glob", "*.txt")] {
+            let args = serde_json::json!({ "path": home, "pattern": pattern });
+            let out = crate::tools::execute(&dir, chat_session, tool, &args.to_string());
+            assert!(!out.failed, "{tool}: {}", out.text);
+            assert!(out.text.contains("notes.txt"), "{tool}: {}", out.text);
+        }
+        let up = crate::tools::dispatch_for_job(
+            &ctx,
+            "read_file",
+            &serde_json::json!({ "target_file": "../outside.txt" }).to_string(),
+            None,
+        );
+        assert!(up.failed, "{}", up.text);
+        // A Code session keeps its file tools inside the workspace.
+        let code_ctx = crate::tools::ToolCtx {
+            session: Some(code_session),
+            ..ctx
+        };
+        let code_read = crate::tools::dispatch_for_job(
+            &code_ctx,
+            "read_file",
+            &serde_json::json!({ "target_file": notes }).to_string(),
+            None,
+        );
+        assert!(code_read.failed, "{}", code_read.text);
+        let _ = std::fs::remove_dir_all(&home);
         let listed = crate::tools::execute(&dir, code_session, "list_dir", r#"{"path":"."}"#);
         assert!(!listed.failed, "{}", listed.text);
 
@@ -2018,5 +2159,78 @@ mod tests {
         crate::code_guard::set_chat_only(chat_session, false);
         crate::code_guard::set_chat_only(code_session, false);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Slice 3.7: every Chat surface (agent Chat, voice, desktop companion,
+    /// remote, Hangout, routines) shares this gate — file tools offered,
+    /// Code-only tools refused — with the literal names locked above.
+    #[test]
+    fn every_chat_surface_shares_the_file_tool_gate_and_keeps_code_only_tools_out() {
+        let gate = Gate {
+            mode: crate::gate::PermMode::Auto,
+            readonly_session: false,
+            attended: true,
+            desktop: false,
+        };
+        let chat_names: Vec<&str> = offered_defs(&gate, true).iter().map(|d| d.name).collect();
+        let code_names: Vec<&str> = offered_defs(&gate, false).iter().map(|d| d.name).collect();
+
+        for name in [
+            "read_file",
+            "list_dir",
+            "grep",
+            "glob",
+            "write",
+            "search_replace",
+        ] {
+            assert!(
+                chat_names.contains(&name),
+                "Chat surface gate missing file tool {name}: {chat_names:?}"
+            );
+            assert!(
+                code_names.contains(&name),
+                "Code session missing file tool {name}: {code_names:?}"
+            );
+            assert!(
+                crate::tools::CHAT_FILE_TOOLS.contains(&name),
+                "{name} must stay in CHAT_FILE_TOOLS"
+            );
+        }
+        // Offered Code-only defs (merge_work / ptc are refusal aliases for
+        // merge_subagent_work / run_tool_script and are not ToolDef names).
+        for name in [
+            "merge_subagent_work",
+            "board_cards",
+            "repo_map",
+            "lsp",
+            "run_tool_script",
+        ] {
+            assert!(
+                !chat_names.contains(&name),
+                "Chat surface must not offer Code-only tool {name}: {chat_names:?}"
+            );
+            assert!(
+                code_names.contains(&name),
+                "Code session missing Code-only tool {name}: {code_names:?}"
+            );
+        }
+        for name in [
+            "merge_work",
+            "merge_subagent_work",
+            "board_cards",
+            "repo_map",
+            "lsp",
+            "ptc",
+            "run_tool_script",
+        ] {
+            assert!(
+                !chat_names.contains(&name),
+                "Chat surface must not offer Code-only name {name}: {chat_names:?}"
+            );
+            assert!(
+                crate::tools::is_code_only_tool(name),
+                "{name} must stay Code-only"
+            );
+        }
     }
 }

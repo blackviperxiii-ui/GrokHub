@@ -1,0 +1,34 @@
+/* Keyboard / pointer / touch tooltips — panel on the shell tokens, no card chrome. */
+.gh-tooltip-anchor {
+  display: inline-flex;
+  max-width: 100%;
+  vertical-align: middle;
+}
+
+.rail .gh-tooltip-anchor {
+  display: flex;
+  width: 100%;
+}
+
+@media (max-width: 600px) {
+  .rail .gh-tooltip-anchor {
+    width: auto;
+    flex: none;
+  }
+}
+
+.gh-tooltip {
+  z-index: 40;
+  max-width: min(280px, calc(100vw - 16px));
+  padding: 6px 10px;
+  background: var(--panel);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  box-shadow: var(--elev-2);
+  font-family: inherit;
+  font-size: var(--font-caption);
+  line-height: 1.35;
+  pointer-events: none;
+  white-space: normal;
+}

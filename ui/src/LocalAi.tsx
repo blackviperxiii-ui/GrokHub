@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useEffectEvent, useRef, useState } from "react";
+import { errorText } from "./errorText";
 import {
   cancelLocalDrafterDownload,
   cancelLocalEngineDownload,
@@ -6,12 +7,14 @@ import {
   getLocalAi,
   onLocalDrafterEvent,
   onLocalEngineEvent,
+  rescanLocalAi,
   resetLocalAi,
   runLocalSpeedTest,
   saveLocalAi,
   setLocalDynamic,
   setPromptTidy,
   setLocalKeepLoaded,
+  setLocalPreferred,
   setLocalUse,
   startLocalDrafterDownload,
   startLocalEngineDownload,
@@ -27,10 +30,19 @@ import {
   type LocalManual,
 } from "./api";
 import { ModelLibrary, type LibraryFocus } from "./ModelLibrary";
+import { DownloadProgress, pctOf } from "./Progress";
 import { Toggle } from "./Toggle";
 import { VoiceRouteSettings } from "./VoiceRouteSettings";
 import { WakeWordSettings } from "./WakeWordSettings";
 import { PRODUCT_NAME } from "./brand";
+import "./features/fleet/Fleet.css";
+import "./features/settings/Settings.css";
+
+/** Whole percent for a download progress payload, or 0 while total is unknown. */
+function downloadPct(done: number, total: number | null): number {
+  if (!total || total <= 0) return 0;
+  return pctOf(done / total);
+}
 
 /** Shown once per file before a model file from outside the catalog is added. */
 export const MODEL_NOTICE =
@@ -71,6 +83,15 @@ function fileName(path: string): string {
   return path.split(/[\\/]/).pop() || path;
 }
 
+function cleanBlockedText(err: unknown): string {
+  const msg = errorText(err);
+  const m = msg.match(/^Blocked:\s*(.*)$/is);
+  if (!m) return msg;
+  const rest = m[1].trim();
+  if (!rest) return "This model file failed the safety check.";
+  return rest[0] >= "a" && rest[0] <= "z" ? rest[0].toUpperCase() + rest.slice(1) : rest;
+}
+
 /** A model file found on this PC or checked from a path, offered to add. */
 function FoundFile({ row, onAdd }: { row: LocalFileRow; onAdd: () => void }) {
   return (
@@ -78,13 +99,13 @@ function FoundFile({ row, onAdd }: { row: LocalFileRow; onAdd: () => void }) {
       <span className="local-model-name">{row.name}</span>
       {row.abliterated && <span className="badge warn">Safety training removed</span>}
       {row.thirdParty && !row.abliterated && <span className="badge">Third-party</span>}
-      {row.blocked && <span className="badge warn">Blocked</span>}
+      {row.blocked && <span className="badge warn">Not safe, skipped</span>}
       <span className="local-model-meta">
         {row.source} · {row.size} · {row.path}
       </span>
       {row.blocked ? (
         <span className="local-model-blocked" role="alert">
-          {row.blocked}
+          {cleanBlockedText(row.blocked)}
         </span>
       ) : (
         <button type="button" className="quiet add-file" onClick={onAdd}>
@@ -105,26 +126,45 @@ const READY_ENGINE: LocalEngineInfo = {
   error: null,
 };
 
-export function LocalAi({ focus }: { focus?: LibraryFocus } = {}) {
-  const [view, setView] = useState<LocalAiView | null>(null);
-  const [draft, setDraft] = useState<LocalAiConfig | null>(null);
-  const [engine, setEngine] = useState<LocalEngineInfo>(READY_ENGINE);
-  const [draftOffer, setDraftOffer] = useState<LocalDraftOffer | null>(null);
-  const [draftProgress, setDraftProgress] = useState<LocalDraftProgress | null>(null);
+let cachedLocalAiView: LocalAiView | null = null;
+
+/** Clears the cached UI snapshot between test runs. */
+export function resetLocalAiViewCache() {
+  cachedLocalAiView = null;
+}
+
+export function LocalAi({
+  focus,
+  onOpenStore,
+}: {
+  focus?: LibraryFocus;
+  onOpenStore?: () => void;
+} = {}) {
+  const [view, setView] = useState<LocalAiView | null>(() => cachedLocalAiView);
+  const [draft, setDraft] = useState<LocalAiConfig | null>(() => cachedLocalAiView?.config ?? null);
+  const [engine, setEngine] = useState<LocalEngineInfo>(() => cachedLocalAiView?.engine ?? READY_ENGINE);
+  const [draftOffer, setDraftOffer] = useState<LocalDraftOffer | null>(
+    () => cachedLocalAiView?.draftOffer ?? null,
+  );
+  const [draftProgress, setDraftProgress] = useState<LocalDraftProgress | null>(
+    () => cachedLocalAiView?.draftProgress ?? null,
+  );
   const [draftState, setDraftState] = useState<LocalDrafterState | null>(null);
   /** The drafter last seen downloading, so a paused one can resume. */
-  const [draftId, setDraftId] = useState<string | null>(null);
+  const [draftId, setDraftId] = useState<string | null>(() => cachedLocalAiView?.draftProgress?.id ?? null);
   const [filePath, setFilePath] = useState("");
   const [extraFiles, setExtraFiles] = useState<LocalFileRow[]>([]);
   const [notice, setNotice] = useState<LocalFileRow | null>(null);
   const [note, setNote] = useState<Note | null>(null);
   const [testing, setTesting] = useState(false);
-  const [allow, setAllow] = useState("");
-  const [deny, setDeny] = useState("");
+  const [rescanning, setRescanning] = useState(false);
+  const [allow, setAllow] = useState(() => cachedLocalAiView?.config.manual.allowApps.join("\n") ?? "");
+  const [deny, setDeny] = useState(() => cachedLocalAiView?.config.manual.denyApps.join("\n") ?? "");
   /** The Get or Resume label to show again once a download stops. */
   const idleButton = useRef("");
 
   const show = useCallback((next: LocalAiView) => {
+    cachedLocalAiView = next;
     setView(next);
     setDraft(next.config);
     setEngine(next.engine);
@@ -138,7 +178,7 @@ export function LocalAi({ focus }: { focus?: LibraryFocus } = {}) {
   }, []);
 
   const tell = (text: string) => setNote({ text, error: false });
-  const fail = (err: unknown) => setNote({ text: String(err), error: true });
+  const fail = (err: unknown) => setNote({ text: errorText(err), error: true });
 
   // Runs each time this section shows. With unsaved edits the form stays as it
   // is and only the status refreshes.
@@ -150,6 +190,7 @@ export function LocalAi({ focus }: { focus?: LibraryFocus } = {}) {
         allow !== base.manual.allowApps.join("\n") ||
         deny !== base.manual.denyApps.join("\n"));
     if (!edited) return show(next);
+    cachedLocalAiView = next;
     setView(next);
     setEngine(next.engine);
     setDraftOffer(next.draftOffer);
@@ -158,7 +199,7 @@ export function LocalAi({ focus }: { focus?: LibraryFocus } = {}) {
   useEffect(() => {
     getLocalAi().then(
       (next) => refresh(next),
-      (err: unknown) => setNote({ text: String(err), error: true }),
+      (err: unknown) => setNote({ text: errorText(err), error: true }),
     );
   }, []);
 
@@ -180,7 +221,7 @@ export function LocalAi({ focus }: { focus?: LibraryFocus } = {}) {
       }));
       if (event.message) setNote({ text: event.message, error: event.error !== null });
       if (event.state === "ready" || event.state === "missing") {
-        void getLocalAi().then(show).catch(() => undefined);
+        void getLocalAi().then((next) => refresh(next)).catch(() => undefined);
       }
     }).then((unlisten) => {
       if (dropped) unlisten();
@@ -201,7 +242,7 @@ export function LocalAi({ focus }: { focus?: LibraryFocus } = {}) {
       setDraftState(event.state);
       if (event.message) setNote({ text: event.message, error: event.error !== null });
       if (event.state !== "downloading") {
-        void getLocalAi().then(show).catch(() => undefined);
+        void getLocalAi().then((next) => refresh(next)).catch(() => undefined);
       }
     }).then((unlisten) => {
       if (dropped) unlisten();
@@ -218,17 +259,18 @@ export function LocalAi({ focus }: { focus?: LibraryFocus } = {}) {
   if (!view || !draft) {
     return (
       <section className="local-ai" aria-label="Local AI">
-        <h2>Local AI</h2>
-        <p className={noteClass} role="status">
-          {note?.text ?? "Reading this PC's hardware…"}
-        </p>
-        {note?.error && (
-          <div className="card-buttons">
-            <button type="button" className="quiet" onClick={retry}>
-              Try again
-            </button>
-          </div>
-        )}
+        <div className="local-empty-state">
+          <p className={noteClass} role="status">
+            {note?.text ?? "Reading this PC's hardware…"}
+          </p>
+          {note?.error && (
+            <div className="card-buttons">
+              <button type="button" className="quiet" onClick={retry}>
+                Try again
+              </button>
+            </div>
+          )}
+        </div>
       </section>
     );
   }
@@ -244,7 +286,7 @@ export function LocalAi({ focus }: { focus?: LibraryFocus } = {}) {
 
   function addFile(row: LocalFileRow) {
     if (row.blocked) {
-      fail(row.blocked);
+      fail(cleanBlockedText(row.blocked));
       return;
     }
     if (row.needsNotice && !config.noticeSeen.includes(row.path)) {
@@ -268,7 +310,7 @@ export function LocalAi({ focus }: { focus?: LibraryFocus } = {}) {
       setFilePath("");
       addFile(row);
     } catch (err) {
-      fail(err);
+      fail(cleanBlockedText(err));
     }
   }
 
@@ -282,7 +324,7 @@ export function LocalAi({ focus }: { focus?: LibraryFocus } = {}) {
       );
       tell("Local AI saved.");
     } catch (err) {
-      fail(err);
+      fail(cleanBlockedText(err));
     }
   }
 
@@ -291,7 +333,7 @@ export function LocalAi({ focus }: { focus?: LibraryFocus } = {}) {
       show(await resetLocalAi());
       tell("Advanced settings are back to their defaults.");
     } catch (err) {
-      fail(err);
+      fail(cleanBlockedText(err));
     }
   }
 
@@ -300,7 +342,7 @@ export function LocalAi({ focus }: { focus?: LibraryFocus } = {}) {
       setView(await setLocalDynamic(on));
       tell(on ? "Dynamic is on: each task gets the model best at it." : "Dynamic is off: one model answers every task.");
     } catch (err) {
-      fail(err);
+      fail(cleanBlockedText(err));
     }
   }
 
@@ -309,7 +351,7 @@ export function LocalAi({ focus }: { focus?: LibraryFocus } = {}) {
       setView(await setLocalUse(on));
       tell(on ? "Local AI is on for this computer." : "Local AI is off: nothing runs on the on-device model.");
     } catch (err) {
-      fail(err);
+      fail(cleanBlockedText(err));
     }
   }
 
@@ -318,7 +360,7 @@ export function LocalAi({ focus }: { focus?: LibraryFocus } = {}) {
       setView(await setPromptTidy(on));
       tell(on ? "Typo tidy is on: the on-device model fixes typos while it's loaded." : "Typo tidy is off: your messages go as you type them.");
     } catch (err) {
-      fail(err);
+      fail(cleanBlockedText(err));
     }
   }
 
@@ -326,7 +368,24 @@ export function LocalAi({ focus }: { focus?: LibraryFocus } = {}) {
     try {
       setView(await setLocalKeepLoaded(on));
     } catch (err) {
-      fail(err);
+      fail(cleanBlockedText(err));
+    }
+  }
+
+  async function pickModel(preferred: string) {
+    try {
+      setNote(null);
+      const next = await setLocalPreferred(preferred);
+      show(next);
+      if (!preferred) {
+        tell("Auto routing is back on.");
+      } else if (next.loadError) {
+        fail(next.loadError);
+      } else if (!next.loadingModel) {
+        tell(`Local: ${next.forcedLabel || preferred} is loaded and replaces online models.`);
+      }
+    } catch (err) {
+      fail(cleanBlockedText(err));
     }
   }
 
@@ -335,7 +394,7 @@ export function LocalAi({ focus }: { focus?: LibraryFocus } = {}) {
       setView(await unloadLocalModel());
       tell(view?.localUse.on === false ? "Unloaded the model." : "Unloaded the model. It loads again with the next reply.");
     } catch (err) {
-      fail(err);
+      fail(cleanBlockedText(err));
     }
   }
 
@@ -344,7 +403,7 @@ export function LocalAi({ focus }: { focus?: LibraryFocus } = {}) {
     try {
       tell(await runLocalSpeedTest());
     } catch (err) {
-      fail(err);
+      fail(cleanBlockedText(err));
     } finally {
       setTesting(false);
     }
@@ -361,7 +420,7 @@ export function LocalAi({ focus }: { focus?: LibraryFocus } = {}) {
       if (started.state !== "downloading") idleButton.current = started.button;
       setEngine(started);
     } catch (err) {
-      fail(err);
+      fail(cleanBlockedText(err));
     }
   }
 
@@ -374,7 +433,7 @@ export function LocalAi({ focus }: { focus?: LibraryFocus } = {}) {
       }
       await startLocalDrafterDownload(targetId);
     } catch (err) {
-      fail(err);
+      fail(cleanBlockedText(err));
     }
   }
 
@@ -395,7 +454,14 @@ export function LocalAi({ focus }: { focus?: LibraryFocus } = {}) {
     <div className="local-draft-offer" aria-label="Draft model offer">
       <h3>Draft model</h3>
       {draftOffer && <p className="note">{draftOffer.line}</p>}
-      {draftProgress && <p className="note local-draft-progress">{draftProgress.line}</p>}
+      {draftProgress && (
+        <DownloadProgress
+          line={draftProgress.line}
+          pct={downloadPct(draftProgress.done, draftProgress.total)}
+          label="Draft model download progress"
+          className="local-draft-progress"
+        />
+      )}
       <button
         type="button"
         className="quiet install-draft"
@@ -425,7 +491,7 @@ export function LocalAi({ focus }: { focus?: LibraryFocus } = {}) {
           : "Local AI keeps running while gaming or a fullscreen app is in front.",
       );
     } catch (err) {
-      fail(err);
+      fail(cleanBlockedText(err));
     }
   }
 
@@ -444,43 +510,123 @@ export function LocalAi({ focus }: { focus?: LibraryFocus } = {}) {
           : `${PRODUCT_NAME} keeps the current model even when measured speed is below 2 tok/s.`,
       );
     } catch (err) {
-      fail(err);
+      fail(cleanBlockedText(err));
+    }
+  }
+
+  async function rescan() {
+    setRescanning(true);
+    try {
+      show(await rescanLocalAi());
+    } catch (err) {
+      fail(cleanBlockedText(err));
+    } finally {
+      setRescanning(false);
     }
   }
 
   return (
     <section className="local-ai" aria-label="Local AI">
-      <h2>Local AI</h2>
-      <p className="local-status">{status}</p>
-      <div className="local-running" aria-label="Running now">
-        {view.running.lines.map((line) => (
-          <p key={line} className="note">
-            {line}
-          </p>
-        ))}
+      <div className="local-status-row">
+        <div className="local-status-summary">
+          <p className="local-status">{status}</p>
+          {view.hostGpu && (
+            <span
+              className="fleet-pill fleet-pill--live"
+              title={`Borrowing ${view.hostGpu.hubName} (${view.hostGpu.tier} · ${view.hostGpu.model})`}
+            >
+              Using Host GPU
+            </span>
+          )}
+        </div>
         <button
           type="button"
-          className="quiet"
-          onClick={() => void keepLoaded(!view.running.keptLoaded)}
-          disabled={!view.localUse.on}
+          className="quiet local-rescan"
+          onClick={() => void rescan()}
+          disabled={rescanning}
         >
-          {view.running.keptLoaded ? "Let it unload" : "Keep loaded"}
+          {rescanning ? "Rescanning…" : "Rescan"}
         </button>
-        <p className="note">{view.running.dynamicHint}</p>
-        <button type="button" className="quiet" onClick={() => void dynamic(!view.running.dynamic)}>
-          {view.running.dynamic ? "Turn off Dynamic" : "Turn on Dynamic"}
-        </button>
-        {view.running.loaded && (
-          <button type="button" className="quiet" onClick={() => void unloadNow()}>
-            Unload now
+      </div>
+      <div className="local-running" aria-label="Running now">
+        <div className="local-running-copy">
+          {view.running.lines.map((line) => (
+            <p key={line} className="note">
+              {line}
+            </p>
+          ))}
+          <p className="note">{view.running.dynamicHint}</p>
+        </div>
+        <div className="local-running-actions">
+          <button
+            type="button"
+            className="quiet"
+            onClick={() => void keepLoaded(!view.running.keptLoaded)}
+            disabled={!view.localUse.on}
+          >
+            {view.running.keptLoaded ? "Let it unload" : "Keep loaded"}
           </button>
-        )}
+          <button type="button" className="quiet" onClick={() => void dynamic(!view.running.dynamic)}>
+            {view.running.dynamic ? "Turn off Dynamic" : "Turn on Dynamic"}
+          </button>
+          {view.running.loaded && (
+            <button type="button" className="quiet" onClick={() => void unloadNow()}>
+              Unload now
+            </button>
+          )}
+        </div>
       </div>
       <div className="local-use" role="group" aria-label="Use Local AI">
         <Toggle checked={view.localUse.on} onChange={(on) => void switchLocal(on)}>
           Use Local AI on this computer
         </Toggle>
         <p className="note">{view.localUse.hint}</p>
+      </div>
+      <div className="local-preferred" role="group" aria-label="Local model">
+        <label>
+          Local model
+          <select
+            aria-label="Local model"
+            value={config.preferredModel || ""}
+            disabled={!view.localUse.on && !config.preferredModel}
+            onChange={(e) => void pickModel(e.target.value)}
+          >
+            <option value="">Auto</option>
+            {config.preferredModel &&
+              !view.modelChoices.some((c) => c.id === config.preferredModel) && (
+                <option value={config.preferredModel}>
+                  {view.forcedLabel || config.preferredModel}
+                </option>
+              )}
+            {view.modelChoices.map((choice) => (
+              <option key={choice.id} value={choice.id}>
+                {choice.name}
+              </option>
+            ))}
+          </select>
+        </label>
+        <p className="note">
+          Auto keeps normal routing. Picking a model force-loads it and uses it
+          everywhere instead of online models.
+        </p>
+        {view.loadingModel && (
+          <p className="note local-preferred-loading" role="status">
+            Loading the selected local model…
+          </p>
+        )}
+        {view.loadError && (
+          <div className="local-preferred-error" role="alert">
+            <p className="note error">{view.loadError}</p>
+            <button type="button" className="quiet" onClick={() => void pickModel("")}>
+              Back to Auto
+            </button>
+          </div>
+        )}
+        {view.forcedLabel && !view.loadError && (
+          <p className="note local-forced-chip" aria-label={`Local: ${view.forcedLabel}`}>
+            Local: {view.forcedLabel}
+          </p>
+        )}
       </div>
       <div className="local-tidy" role="group" aria-label="Typo tidy">
         <Toggle checked={view.tidy.on} disabled={!view.tidy.available && !view.tidy.on} onChange={(on) => void tidy(on)}>
@@ -503,7 +649,14 @@ export function LocalAi({ focus }: { focus?: LibraryFocus } = {}) {
       <div className="local-engine" aria-label="Local engine">
         <h3>Local engine</h3>
         <p className="note">{engine.hint || "Checking the local engine…"}</p>
-        {engine.progress && <p className="note local-engine-progress">{engine.progress.line}</p>}
+        {engine.progress && (
+          <DownloadProgress
+            line={engine.progress.line}
+            pct={downloadPct(engine.progress.done, engine.progress.total)}
+            label="Local engine download progress"
+            className="local-engine-progress"
+          />
+        )}
         {engine.error && (
           <p className="note error local-engine-error" role="status">
             {engine.error}
@@ -671,6 +824,21 @@ export function LocalAi({ focus }: { focus?: LibraryFocus } = {}) {
       )}
       <VoiceRouteSettings />
       <WakeWordSettings />
+      {onOpenStore && (
+        <div className="card store-link-card" aria-label="Skill & pack store">
+          <div className="skill-row-head">
+            <div>
+              <div className="card-title">Skill &amp; pack store</div>
+              <div className="card-status">
+                Browse verified skills, workflow packs, and offline knowledge packs.
+              </div>
+            </div>
+            <button type="button" className="quiet" onClick={onOpenStore}>
+              Open skill &amp; pack store
+            </button>
+          </div>
+        </div>
+      )}
       <ModelLibrary focus={focus} />
     </section>
   );

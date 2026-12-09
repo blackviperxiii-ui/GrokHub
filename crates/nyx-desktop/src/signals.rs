@@ -311,7 +311,7 @@ pub fn sleep_pc() -> Result<(), String> {
 
 #[cfg(unix)]
 fn run_ok(cmd: &str, args: &[&str]) -> Result<(), String> {
-    match Command::new(cmd).args(args).stdin(Stdio::null()).status() {
+    match nyx_core::proc_util::command(cmd).args(args).stdin(Stdio::null()).status() {
         Ok(s) if s.success() => Ok(()),
         Ok(_) => Err(format!("{cmd} refused to sleep the PC.")),
         Err(e) => Err(format!("Couldn't run {cmd}: {e}")),
@@ -320,7 +320,7 @@ fn run_ok(cmd: &str, args: &[&str]) -> Result<(), String> {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn run(cmd: &str, args: &[&str]) -> Option<String> {
-    let out = Command::new(cmd)
+    let out = nyx_core::proc_util::command(cmd)
         .args(args)
         .stdin(Stdio::null())
         .stderr(Stdio::null())

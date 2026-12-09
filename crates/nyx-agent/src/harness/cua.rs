@@ -297,7 +297,7 @@ pub fn find_cua_driver(override_path: &str) -> Option<PathBuf> {
 
 /// Run `<bin> --version` and check it against the pin.
 pub fn verify_cua_driver(bin: &Path) -> Result<(), String> {
-    let mut cmd = Command::new(bin);
+    let mut cmd = nyx_core::proc_util::command(bin);
     cmd.arg("--version")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -456,7 +456,7 @@ fn spawn_cua_serve(
     screen: &[(&str, Option<String>)],
 ) -> Result<Child, String> {
     let _ = std::fs::remove_file(socket);
-    let mut cmd = Command::new(bin);
+    let mut cmd = nyx_core::proc_util::command(bin);
     cmd.args(cua_serve_args(socket))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -532,7 +532,7 @@ pub fn spawn_cua_child(
     })?;
     let socket = cua_socket_path(config_dir);
     let mut serve = spawn_cua_serve(bin, &socket, &manifest, screen)?;
-    let mut cmd = Command::new(bin);
+    let mut cmd = nyx_core::proc_util::command(bin);
     cmd.args(cua_spawn_args(&socket))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

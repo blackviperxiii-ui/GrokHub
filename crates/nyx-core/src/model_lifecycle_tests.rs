@@ -48,6 +48,7 @@ fn row(id: &str, name: &str, file: &str, quant: &str, body: &[u8]) -> LocalModel
         abliterated: None,
         refusal_score: None,
         drafter: None,
+        vocab: None,
         projector: None,
         min_budget: Default::default(),
         tok_s: Default::default(),

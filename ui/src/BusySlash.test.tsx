@@ -106,6 +106,11 @@ async function replying(): Promise<string> {
 describe("slash commands typed while a reply runs", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      cb(performance.now());
+      return 1;
+    });
+    vi.spyOn(window, "cancelAnimationFrame").mockImplementation(() => {});
     api.getSettings.mockResolvedValue(SETTINGS);
     api.cancelChat.mockResolvedValue();
     api.slashHits.mockReset().mockResolvedValue([]);

@@ -1,16 +1,40 @@
-//! Chat-only Hangout (Order 0.5): casual turns answer as chat.
+//! Chat-only Hangout (Order 0.5): a greeting or banter answers as chat.
 //!
-//! Tools are offered only when the person asks for an action (search, file,
-//! command, or image) or the turn is a task / repair / research / background /
-//! picture ask. An identical web_search / web_fetch / image_generate call in
-//! the same session reuses the earlier result (see
-//! [`crate::perm::earlier_result`]). A tool call on a chat-only turn gets one
-//! plain [`CANT_DO_HERE`] and no retry.
+//! A turn keeps its tools unless it is clearly small talk. When the model
+//! calls a tool on a turn that was read as small talk, the run re-runs the
+//! step with the tools on (see `run/mod.rs`); it is never refused. An identical
+//! web_search / web_fetch / image_generate call in the same session reuses the
+//! earlier result (see [`crate::perm::earlier_result`]).
 
 use crate::brain::{is_picture_ask, is_video_ask, Brief, Intent};
 
-/// Plain refusal when a chat-only Hangout turn cannot run a tool.
-pub const CANT_DO_HERE: &str = "I can't do that here";
+/// Most words a rules-read chat line can have and still be banter.
+const BANTER_WORDS_MAX: usize = 12;
+
+/// Word starts that name work on the user's own PC, apps, accounts or setup.
+/// A turn with one of them keeps its tools, whatever the Brief says.
+const WORK_STEMS: &[&str] = &[
+    "fix",
+    "repair",
+    "troubleshoot",
+    "crash",
+    "driver",
+    "wifi",
+    "network",
+    "audio",
+    "optimi",
+    "connect",
+    "configur",
+    "mcp",
+    "connector",
+    "customi",
+    "theme",
+    "startup",
+    "updat",
+];
+
+/// Phrases that name the same kind of work.
+const WORK_PHRASES: &[&str] = &["clean up", "cleanup", "set up", "setup", "hook up", "hookup"];
 
 /// Verbs / phrases that ask for a web lookup.
 const SEARCH_ASK: &[&str] = &[
@@ -111,8 +135,9 @@ pub fn asks_for_action(text: &str) -> bool {
         return true;
     }
     if PC_PHRASES.iter().any(|p| t.contains(p))
+        || WORK_PHRASES.iter().any(|p| t.contains(p))
         || t.split(|c: char| !c.is_alphanumeric())
-            .any(|w| PC_WORDS.contains(&w))
+            .any(|w| PC_WORDS.contains(&w) || WORK_STEMS.iter().any(|stem| w.starts_with(stem)))
     {
         return true;
     }
@@ -132,17 +157,29 @@ pub fn asks_for_action(text: &str) -> bool {
     has_file_verb && has_file_noun
 }
 
-/// True when this turn should send no tools: casual chat or creative play with
-/// no action ask. A question keeps tools, since it may be about a file or an
-/// earlier chat. So does a task, repair, research, background, or picture ask
-/// (or any action ask), and an unclear ask: a `default` Brief is a guess, not
-/// a read that the turn is small talk.
+/// True when the first step may skip tools for `text`: a greeting, thanks or
+/// laughter by its own words, or a short line the Brief rules (not a guess from
+/// the local scorer or a model) read as chat.
+fn is_banter(brief: &Brief, text: &str) -> bool {
+    nyx_core::small_talk::is_small_talk(text)
+        || (brief.by == "rules"
+            && !text.trim().is_empty()
+            && text.split_whitespace().count() <= BANTER_WORDS_MAX)
+}
+
+/// True when this turn's first step should send no tools: it is clearly small
+/// talk (a greeting, thanks, laughter or banter) or creative play, with no
+/// action ask in it. Anything else keeps its tools: a question may be about a
+/// file or an earlier chat, a task, repair, research, background or picture ask
+/// is work, and an unclear ask (a `default` Brief) is a guess, not a read that
+/// the turn is small talk. A wrong read costs one step, since a tool call on a
+/// chat-only turn re-runs it with tools on.
 pub fn chat_only(brief: &Brief, text: &str) -> bool {
     if brief.by == "default" || asks_for_action(text) {
         return false;
     }
     match brief.intent {
-        Intent::Chat | Intent::Creative => true,
+        Intent::Chat | Intent::Creative => is_banter(brief, text),
         Intent::Question
         | Intent::Task
         | Intent::Repair
@@ -163,6 +200,80 @@ mod tests {
             confidence: 100,
             ..Default::default()
         }
+    }
+
+    fn ruled_brief(intent: Intent) -> Brief {
+        Brief {
+            by: "rules".into(),
+            ..brief(intent)
+        }
+    }
+
+    fn guessed(intent: Intent) -> Brief {
+        Brief {
+            by: "local".into(),
+            ..brief(intent)
+        }
+    }
+
+    #[test]
+    fn misclassified_pc_and_connector_asks_keep_their_tools() {
+        for ask in [
+            "my PC is acting weird",
+            "hook up Spotify",
+            "my wifi keeps dropping",
+            "fix my audio",
+            "clean up my downloads",
+            "set up the MCP connector",
+            "customize the theme",
+            "optimize startup",
+            "the driver crashed again",
+            "update my graphics driver",
+            "troubleshoot the network",
+        ] {
+            for by in ["local", "model", ""] {
+                let chat = Brief {
+                    by: by.into(),
+                    ..brief(Intent::Chat)
+                };
+                assert!(!chat_only(&chat, ask), "{ask} read by {by:?} lost its tools");
+            }
+        }
+        assert!(!chat_only(&guessed(Intent::Chat), "my PC is acting weird"));
+        assert!(!chat_only(&brief(Intent::Creative), "hook up Spotify"));
+    }
+
+    #[test]
+    fn the_rules_brief_of_a_pc_or_connector_ask_keeps_its_tools_even_mid_banter() {
+        let recent = ["lol".to_string(), "haha same".to_string()];
+        for ask in ["my PC is acting weird", "hook up Spotify"] {
+            for history in [&[][..], &recent[..]] {
+                let read = crate::brain::rules(&crate::brain::BriefInput {
+                    text: ask,
+                    recent: history,
+                    ..Default::default()
+                });
+                if let Some(read) = read {
+                    assert!(!chat_only(&read, ask), "{ask}: {read:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn only_clear_small_talk_skips_tools() {
+        for line in ["hey how are you", "lol", "thanks!", "good morning"] {
+            assert!(chat_only(&guessed(Intent::Chat), line), "{line}");
+        }
+        let ruled = ruled_brief(Intent::Chat);
+        assert!(chat_only(&ruled, "lol same"));
+        assert!(chat_only(&ruled, "how do I flirt with someone"));
+        assert!(!chat_only(&guessed(Intent::Chat), "how do I flirt with someone"));
+        assert!(!chat_only(
+            &ruled,
+            "so the other day my friend told me this whole long story about a trip they took \
+             and I have no idea what to say back to them"
+        ));
     }
 
     #[test]
@@ -187,11 +298,8 @@ mod tests {
     #[test]
     fn casual_chat_is_chat_only_and_a_search_ask_is_not() {
         assert!(chat_only(&brief(Intent::Chat), "hey how are you"));
-        assert!(chat_only(&brief(Intent::Chat), "lol same"));
-        assert!(chat_only(
-            &brief(Intent::Chat),
-            "how do I flirt with someone"
-        ));
+        assert!(chat_only(&ruled_brief(Intent::Chat), "lol same"));
+        assert!(chat_only(&ruled_brief(Intent::Chat), "how do I flirt with someone"));
         assert!(!chat_only(
             &brief(Intent::Chat),
             "search the web for rust release notes"

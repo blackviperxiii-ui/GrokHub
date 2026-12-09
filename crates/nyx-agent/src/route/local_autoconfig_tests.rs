@@ -462,7 +462,7 @@ fn a_drafter_is_reserved_before_the_context_is_sized() {
         Some(true)
     );
     // An E2B-sized draft model can't fit beside the whole 12B on this card at
-    // any context: the plan can't keep the pair, and the launch is refused.
+    // any context: the plan can't keep the pair, so the model starts alone.
     let e2b = GgufMeta {
         block_count: 35,
         embedding_length: 1_536,
@@ -1110,6 +1110,7 @@ const G12B_FILE: &str = "Huihui-gemma-4-12B-it-qat-q4_0-unquantized-abliterated-
 const G12B_MTP: &str = "Huihui-gemma-4-12B-it-abliterated-MTP-BF16.gguf";
 
 /// An NVIDIA card with `free_vram_mb` free and `free_ram_mb` of RAM free.
+#[cfg(unix)]
 fn card(free_vram_mb: u64, free_ram_mb: u64) -> LocalProfile {
     machine(
         vec![gpu(
@@ -1163,7 +1164,7 @@ fn forget_draft_status() {
 
 #[cfg(unix)]
 #[test]
-fn a_pair_that_does_not_fit_is_refused_and_one_that_does_loads_its_drafter() {
+fn a_pair_that_does_not_fit_starts_the_model_alone_and_one_that_does_loads_its_drafter() {
     use nyx_core::local_draft::Decision;
     let _one = LIVE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
     let (root, binary, model) = pair_rig("pair-launch");
@@ -1176,42 +1177,40 @@ fn a_pair_that_does_not_fit_is_refused_and_one_that_does_loads_its_drafter() {
     };
     local_spec::launched(&before, &root);
     // 1,000 MB of VRAM free plans for 800: the pair needs 1,160 at the
-    // shortest context, so the launch is refused and nothing is launched.
+    // shortest context, so the model starts alone, sized without room for
+    // the drafter, and Settings says why.
     set_profile(card(1_000, 24_000), root.join("local"));
     set_free_probe(Arc::new(|| FreeNow {
         vram_free_mb: Some(1_000),
         ram_free_mb: Some(24_000),
     }));
-    assert_eq!(launch_for(&binary, &model), Err(PAIR_NO_ROOM.to_string()));
-    // The refusal keeps where the launch sized the pair and what was free
-    // there, for the hold; it is taken once, and only for that model.
-    assert_eq!(take_refusal(&root.join("other.gguf")), None);
+    let (alone, _, _) = launch_for(&binary, &model)
+        .unwrap()
+        .expect("the model plans alone");
     assert_eq!(
-        take_refusal(&model),
-        Some(PairRefusal {
-            pool: Pool::Vram,
-            free_mb: Some(1_000),
-            state: GovState::Normal,
-            on_gpu: true,
-        })
+        (
+            alone.ngl,
+            alone.all_layers,
+            alone.ctx,
+            alone.kv,
+            alone.draft
+        ),
+        (17, 17, 8_192, KvType::Q8, None)
     );
-    assert_eq!(take_refusal(&model), None);
-    // Without a VRAM reading the GPU pair has no baseline: more free RAM
-    // can't release it, only an unload or a new governor state.
+    let no_room = (
+        "Gemma 4 12B draft model".to_string(),
+        Decision::Off("the draft model doesn't fit beside the model on this computer"),
+    );
+    assert_eq!(local_spec::draft_status(), Some(no_room.clone()));
+    // Without a VRAM reading the model still starts, alone.
     set_free_probe(Arc::new(|| FreeNow {
         vram_free_mb: None,
         ram_free_mb: Some(24_000),
     }));
-    assert_eq!(launch_for(&binary, &model), Err(PAIR_NO_ROOM.to_string()));
-    assert_eq!(
-        take_refusal(&model),
-        Some(PairRefusal {
-            pool: Pool::Vram,
-            free_mb: None,
-            state: GovState::Normal,
-            on_gpu: true,
-        })
-    );
+    let (blind, _, _) = launch_for(&binary, &model)
+        .unwrap()
+        .expect("the model plans alone");
+    assert_eq!(blind.draft, None);
     // A resident pair whose own 1,000 MB of VRAM leaves 1,000 free reads
     // as no room against the probe alone, and fits once its own memory is
     // added back, as a fresh start of it (or a speed test) would see.
@@ -1227,30 +1226,16 @@ fn a_pair_that_does_not_fit_is_refused_and_one_that_does_loads_its_drafter() {
     mark_resident();
     assert_eq!(
         draft_plan(&binary, &model).map(|p| p.decision),
-        Some(Decision::NoRoom)
+        Some(no_room.1)
     );
     assert_eq!(
         draft_plan_with(&binary, &model, Some(replan_free())).map(|p| p.decision),
         Some(Decision::NeedsTest)
     );
-    // With nothing loaded, that pick's pair can't start, so the refusal
-    // check leaves the running model alone though no start refused it yet.
-    let paths = super::super::local_sidecar::SidecarPaths {
-        binary: binary.clone(),
-        model: model.clone(),
-    };
-    assert!(local_spec::pair_wont_start(&paths));
-    probe(1_600);
-    assert!(
-        !local_spec::pair_wont_start(&paths),
-        "1,600 MB fits the pair"
-    );
     reset_free_probe();
-    assert_eq!(replan_for(&binary, &model), None);
-    assert_eq!(
-        local_spec::draft_status(),
-        Some(("what ran before".to_string(), Decision::On))
-    );
+    // A governor restart replans the model alone too, never refused.
+    let (replanned, _, _) = replan_for(&binary, &model).expect("replanned");
+    assert_eq!(replanned.draft, None);
     // 1,563 MB free plans for 1,250: alone the model takes 8,192 tokens at
     // q8 (712 MB), but the pair (1,424) fits only at 4,096 (1,224), so the
     // context shrinks and the heads load beside it on the GPU.
@@ -1273,12 +1258,6 @@ fn a_pair_that_does_not_fit_is_refused_and_one_that_does_loads_its_drafter() {
         local_spec::draft_status(),
         Some(("Gemma 4 12B draft model".to_string(), Decision::NeedsTest))
     );
-    // The planner sees the same pair.
-    let g12b = local_setup::model_by_id("gemma-4-12b-it-abliterated-q4_k").unwrap();
-    assert_eq!(
-        pair_view(&binary, &[(g12b, model.clone())]),
-        vec!["gemma-4-12b-it-abliterated-q4_k"]
-    );
     // An older out-of-memory record capped the layers: a pair ignores the
     // cap (it would refuse it on every launch) but keeps the context cap.
     let capped = Tuned {
@@ -1292,14 +1271,20 @@ fn a_pair_that_does_not_fit_is_refused_and_one_that_does_loads_its_drafter() {
     save_tuned(&dir, &key, &capped).unwrap();
     let (paired, _, _) = launch_for(&binary, &model).unwrap().expect("planned");
     assert_eq!((paired.ngl, paired.ctx), (17, 4_096));
-    // The Settings GPU layers override is what refuses it, and says so.
+    // The Settings GPU layers override splits the model, so the drafter
+    // stays off and Settings names the override as why.
     set_overrides(Overrides {
         ngl: Some(10),
         ..Overrides::default()
     });
+    let (split, _, _) = launch_for(&binary, &model).unwrap().expect("planned");
+    assert_eq!((split.ngl, split.draft), (10, None));
     assert_eq!(
-        launch_for(&binary, &model),
-        Err(format!("{PAIR_NO_ROOM}, because {PAIR_OVERRIDE}"))
+        local_spec::draft_status(),
+        Some((
+            "Gemma 4 12B draft model".to_string(),
+            Decision::Off("the GPU layers override keeps part of the model off the GPU")
+        ))
     );
     set_overrides(Overrides::default());
     // In the gaming setup the pair moves to RAM: 1,563 MB free plans for
@@ -1337,8 +1322,7 @@ fn a_pair_that_does_not_fit_is_refused_and_one_that_does_loads_its_drafter() {
     set_gaming_test(false);
     let (gaming, _, _) = gaming.unwrap().expect("planned");
     assert_eq!(gaming.draft.map(|d| d.on_gpu), Some(false));
-    // A standing verdict against the heads: the model loads alone, and the
-    // planner no longer counts the drafter.
+    // A standing verdict against the heads: the model loads alone.
     let device = "NVIDIA GeForce RTX";
     nyx_core::local_draft::save_verdict(
         &dir,
@@ -1357,10 +1341,6 @@ fn a_pair_that_does_not_fit_is_refused_and_one_that_does_loads_its_drafter() {
     .unwrap();
     let (alone, _, _) = launch_for(&binary, &model).unwrap().expect("planned");
     assert_eq!((alone.ctx, alone.draft), (8_192, None));
-    assert_eq!(
-        pair_view(&binary, &[(g12b, model.clone())]),
-        Vec::<&str>::new()
-    );
     forget_draft_status();
     if let Ok(mut l) = live().lock() {
         l.profile = None;
@@ -1369,29 +1349,49 @@ fn a_pair_that_does_not_fit_is_refused_and_one_that_does_loads_its_drafter() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+#[cfg(unix)]
 #[test]
-fn a_pair_refusal_names_the_gpu_layers_override_only_when_it_is_why() {
-    let whole = LaunchArgs {
-        ngl: 17,
-        all_layers: 17,
-        ..autoconfig(
-            &card(6_000, 24_000),
-            &dense_12b(),
-            Backend::Cuda,
-            GovState::Normal,
-            &Overrides::default(),
-            None,
-        )
+fn a_vram_short_pair_sends_no_draft_flags_to_the_engine() {
+    let _one = LIVE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let (root, binary, model) = pair_rig("pair-argv");
+    let argv = |vram: u64| {
+        set_profile(card(vram, 24_000), root.join("local"));
+        set_free_probe(Arc::new(move || FreeNow {
+            vram_free_mb: Some(vram),
+            ram_free_mb: Some(24_000),
+        }));
+        let (args, _, _) = launch_for(&binary, &model).unwrap().expect("planned");
+        super::super::local_sidecar::llama_args_with_launch(&model, "127.0.0.1", 8_080, &args)
     };
-    let because = "there isn't room for the model and its draft model together, because the GPU layers override keeps part of the model off the GPU";
-    assert_eq!(pair_refusal(Some(10), &whole, true), because);
-    assert_eq!(pair_refusal(Some(17), &whole, true), PAIR_NO_ROOM);
-    assert_eq!(pair_refusal(None, &whole, true), PAIR_NO_ROOM);
-    assert_eq!(
-        pair_refusal(Some(10), &whole, false),
-        PAIR_NO_ROOM,
-        "the pair runs in RAM"
+    let heads = root.join("drafters").join(G12B_MTP);
+    let heads = heads.to_string_lossy();
+    // Room for both: the heads go out with their draft flags.
+    let paired = argv(1_563);
+    assert!(
+        paired
+            .windows(2)
+            .any(|w| w[0] == "--spec-draft-model" && w[1] == heads),
+        "{paired:?}"
     );
+    // 1,000 MB free is short for the pair: the model starts with no draft
+    // flag and no drafter file.
+    let short = argv(1_000);
+    for flag in [
+        "--spec-type",
+        "--spec-draft-model",
+        "--spec-draft-ngl",
+        "--spec-draft-n-max",
+    ] {
+        assert!(!short.iter().any(|a| a == flag), "{flag} in {short:?}");
+    }
+    assert!(!short.iter().any(|a| *a == heads), "{short:?}");
+    forget_draft_status();
+    reset_free_probe();
+    if let Ok(mut l) = live().lock() {
+        l.profile = None;
+        l.tune_dir = None;
+    }
+    let _ = std::fs::remove_dir_all(root);
 }
 
 fn projector(off_gpu_flag: bool) -> Option<Box<ProjectorArgs>> {
@@ -1505,7 +1505,7 @@ fn a_projector_comes_out_of_the_room_before_the_layers_and_the_context() {
         (30, 16_384, KvType::Q8)
     );
     // With its drafter too there is no whole-GPU room left, so the drafter's
-    // check refuses the pair once the projector is counted in it.
+    // check finds no room for the pair once the projector is counted in it.
     let pair = plan(Some(&heads), 1_311);
     let with = LaunchArgs {
         projector: Some(Box::new(ProjectorArgs {
@@ -1571,41 +1571,50 @@ fn vision_rig(label: &str, mb: u64) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
 
 #[cfg(unix)]
 #[test]
-fn a_vision_launch_counts_its_projector_and_never_leaves_a_pair_refusal() {
+fn a_vision_launch_counts_its_projector_and_drops_a_drafter_that_does_not_fit() {
     let _one = LIVE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
     let (root, binary, model, file) = vision_rig("vision-launch", 200);
-    let probe = |vram: u64| {
+    let free = |vram: u64, ram: u64| {
         set_free_probe(Arc::new(move || FreeNow {
             vram_free_mb: Some(vram),
-            ram_free_mb: Some(24_000),
+            ram_free_mb: Some(ram),
         }));
     };
+    let probe = |vram: u64| free(vram, 24_000);
     // 1,600 MB free plans for 1,280: the pair (1,160 at the shortest
-    // context) fits, and the pair with a 230 MB projector doesn't.
+    // context) fits, and the pair with a 230 MB projector doesn't, so the
+    // vision launch keeps its projector and starts without the drafter.
     set_profile(card(1_600, 24_000), root.join("local"));
     probe(1_600);
     let (alone, _, _) = launch_for(&binary, &model)
         .unwrap()
         .expect("the pair plans");
     assert!(alone.draft.is_some() && alone.projector.is_none());
+    let (seeing, _, _) = vision_launch_with(&binary, &model, None)
+        .unwrap()
+        .expect("the model plans with its projector");
+    assert_eq!(
+        (seeing.ctx, seeing.draft, seeing.projector.map(|v| v.mb)),
+        (8_192, None, Some(230))
+    );
+    assert_eq!(vision_fit(&binary, &model, None), Ok(()));
+    // Too little memory for even the model and its projector: the launch
+    // is refused, and the check a picture turn makes before it stops
+    // anything says where it was sized, for its own hold.
+    free(400, 200);
     assert_eq!(
         vision_launch_with(&binary, &model, None),
         Err(PROJECTOR_NO_ROOM.to_string())
     );
-    // The pair itself fits, so nothing holds it.
-    assert_eq!(take_refusal(&model), None);
-    // The check a picture turn makes before it stops anything says the same,
-    // and where it was sized, for its own hold.
     assert_eq!(
         vision_fit(&binary, &model, None),
         Err(Some(PairRefusal {
             pool: Pool::Vram,
-            free_mb: Some(1_600),
+            free_mb: Some(400),
             state: GovState::Normal,
             on_gpu: true,
         }))
     );
-    assert_eq!(take_refusal(&model), None);
     probe(4_000);
     assert_eq!(vision_fit(&binary, &model, None), Ok(()));
     let (seeing, _, _) = vision_launch_with(&binary, &model, None)

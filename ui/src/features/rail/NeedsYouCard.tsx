@@ -7,6 +7,7 @@ export interface NeedsYouNotice {
   kind: "elicit" | "confirm";
   title: string;
   detail?: string;
+  canQuickAccept?: boolean;
 }
 
 /** Collects unanswered questions and heavy-skill confirmation cards in chat order. No
@@ -21,6 +22,7 @@ export function collectNeedsYou(items: readonly Item[]): NeedsYouNotice[] {
         index,
         kind: "elicit",
         title: label,
+        canQuickAccept: item.mode === "form" && item.fieldName === null,
       });
     } else if (item.kind === "heavySkillConfirm" && !item.answered) {
       out.push({
@@ -37,9 +39,13 @@ export function collectNeedsYou(items: readonly Item[]): NeedsYouNotice[] {
 export function NeedsYouCard({
   notices,
   onJump,
+  onAnswer,
+  inline = false,
 }: {
   notices: readonly NeedsYouNotice[];
   onJump?: (index: number) => void;
+  onAnswer?: (notice: NeedsYouNotice, approve: boolean) => void;
+  inline?: boolean;
 }) {
   const slot = useRailSlot({
     id: "needs-you",
@@ -52,29 +58,54 @@ export function NeedsYouCard({
     narrowMinHeight: 72,
   });
 
-  if (!slot.visible || notices.length === 0) return null;
+  if ((!inline && !slot.visible) || notices.length === 0) return null;
 
-  const shown = slot.placement.mode === "compact" ? notices.slice(0, 1) : notices.slice(0, 3);
+  const shown = !inline && slot.placement.mode === "compact" ? notices.slice(0, 1) : notices.slice(0, 3);
+  const omitFiller = !inline && slot.placement.omitFiller;
 
   return (
-    <section className="card side-glance rail-slot needs-you-card" aria-label="Needs you" {...slot.slotProps}>
+    <section
+      className={inline ? "card side-glance needs-you-card needs-you-inline" : "card side-glance rail-slot needs-you-card"}
+      aria-label="Needs you"
+      {...(inline ? {} : slot.slotProps)}
+    >
       <div className="side-head">
         <h3>Needs you</h3>
         <span className="side-count">{notices.length}</span>
       </div>
       <ul className="needs-you-list">
         {shown.map((notice) => (
-          <li key={`${notice.kind}:${notice.id}`}>
+          <li key={`${notice.kind}:${notice.id}`} className="needs-you-row">
             <button
               type="button"
               className="quiet needs-you-btn"
               onClick={() => onJump?.(notice.index)}
             >
               <span className="side-strong">{notice.title}</span>
-              {notice.detail && !slot.placement.omitFiller && (
+              {notice.detail && !omitFiller && (
                 <span className="home-muted">{notice.detail}</span>
               )}
             </button>
+            {onAnswer && (
+              <div className="needs-you-actions">
+                {notice.canQuickAccept && (
+                  <button
+                    type="button"
+                    className="cta"
+                    onClick={() => onAnswer(notice, true)}
+                  >
+                    Approve
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="quiet"
+                  onClick={() => onAnswer(notice, false)}
+                >
+                  {notice.kind === "elicit" ? "Deny" : "Cancel"}
+                </button>
+              </div>
+            )}
           </li>
         ))}
       </ul>

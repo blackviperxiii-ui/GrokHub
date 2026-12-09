@@ -21,12 +21,14 @@ import {
   type TileAction,
   type TileView,
 } from "./api";
-import { ChipRow, useChipRow } from "./Chips";
+import { engineStripChips, QuickChips, useChipRow } from "./Chips";
+import { errorText } from "./errorText";
 import { FollowUpRow } from "./Goals";
 import { HomeEdit } from "./HomeEdit";
 import { GameNote, useNoteStatus } from "./GameNote";
 import { PcSheet } from "./PcSheet";
 import { openExternal } from "./external";
+import { copyText } from "./features/clipboard/copyText";
 import { PageShell } from "./LayoutPrimitives";
 import { NyxCard } from "./NyxCard";
 import { useArtUrl } from "./nyx";
@@ -49,6 +51,8 @@ export interface HomeRoutes {
   /** Puts the text in the chat box; nothing is sent. */
   onAsk: (text: string) => void;
   onSettings: (section: Section) => void;
+  /** Opens Phone and chat apps inside Connectors. */
+  onOpenChannels?: () => void;
   /** Opens a module's details sheet (PC Rig → Details). */
   onDetails?: (module: string) => void;
 }
@@ -145,7 +149,7 @@ export function runAction(
             reload();
           },
           (err) => {
-            say(String(err));
+            say(errorText(err));
             reload();
           },
         );
@@ -158,9 +162,9 @@ export function runAction(
     case "copySetup":
       if (!remote) {
         void homeSetupSteps(a.module)
-          .then((steps) => navigator.clipboard.writeText(steps))
+          .then((steps) => copyText(steps))
           .then(
-            () => say(SETUP_COPIED),
+            (ok) => say(ok ? SETUP_COPIED : SETUP_NOT_COPIED),
             () => say(SETUP_NOT_COPIED),
           );
       }
@@ -196,6 +200,7 @@ export function staleLabel(updatedMs: number | null, refreshSecs: number | null 
 
 /** Any module in the shared tile model, cut to what its size holds. */
 function ViewBody({
+  slotName,
   view,
   size,
   go,
@@ -204,6 +209,7 @@ function ViewBody({
   say,
   stale,
 }: {
+  slotName: string;
   view: TileView;
   size: SlotSize;
   go: HomeRoutes;
@@ -241,10 +247,11 @@ function ViewBody({
   );
   // A Small tile is one tap; so is any tile whose state wants its one button.
   const tap = here(view.tap) ?? (size === "small" ? (usable[0]?.action ?? null) : null);
+  const goLabel = view.text.big ? `${slotName}: ${view.text.big}` : slotName;
   return (
     <div className={`home-stack state-${view.state}`}>
       {tap ? (
-        <Go label={view.text.big} onClick={() => run(tap)}>
+        <Go label={goLabel} onClick={() => run(tap)}>
           {head}
         </Go>
       ) : (
@@ -273,7 +280,12 @@ function ViewBody({
       {buttons.length > 0 && (
         <div className="home-buttons">
           {buttons.map((b) => (
-            <button key={b.label} type="button" className={b.primary ? "cta" : "quiet"} onClick={() => run(b.action)}>
+            <button
+              key={b.label}
+              type="button"
+              className={b.primary && size === "large" ? "cta" : b.primary ? "" : "quiet"}
+              onClick={() => run(b.action)}
+            >
               {b.label}
             </button>
           ))}
@@ -330,6 +342,7 @@ function body(
   reload: () => void,
   say: (text: string) => void,
   now: number,
+  xpBar: boolean,
 ): ReactNode {
   switch (tile.kind) {
     case "objectives": {
@@ -354,7 +367,7 @@ function body(
             ) : (
               <span className="home-muted">{NO_STEPS}</span>
             )}
-            <XpBar xp={tile.xp} />
+            <XpBar xp={tile.xp} compact={xpBar} />
           </Go>
           {tile.followUp && <FollowUpRow followUp={tile.followUp} onAsk={go.onAsk} />}
         </>
@@ -363,7 +376,7 @@ function body(
     case "streak":
       return (
         <Go label="Open Objectives" onClick={() => go.onOpen("objectives")}>
-          <XpBar xp={tile.xp} />
+          {!xpBar && <XpBar xp={tile.xp} />}
           <Weeks week={tile.xp.week} />
         </Go>
       );
@@ -453,6 +466,7 @@ function body(
     case "view":
       return (
         <ViewBody
+          slotName={slot.name}
           view={tile.view}
           size={slot.size}
           go={go}
@@ -484,6 +498,28 @@ const SLOW_MODULES = new Set([
   "game_mode",
 ]);
 
+const HOME_SKELETON_TILES: ReadonlyArray<{ size: SlotSize; extraLine?: boolean }> = [
+  { size: "large", extraLine: true },
+  { size: "medium" },
+  { size: "small" },
+  { size: "small" },
+];
+
+/** Placeholder bento tiles shown while Home's first layout read is in flight. */
+function HomeSkeleton() {
+  return (
+    <ul className="home-grid" aria-busy="true" aria-label="Loading tiles">
+      {HOME_SKELETON_TILES.map((tile, i) => (
+        <li key={i} className={`home-tile ${tile.size} skeleton`} aria-hidden="true">
+          <span className="skeleton-line wide" />
+          {tile.extraLine && <span className="skeleton-line" />}
+          <span className="skeleton-line short" />
+        </li>
+      ))}
+    </ul>
+  );
+}
+
 /** Home: the cabin's tile grid from the same home_layout.json, shell first
  * with each tile loading behind it. Edit Home saves that same file. */
 export function Home({
@@ -514,6 +550,14 @@ export function Home({
   const [reads, setReads] = useState(0);
   const reload = () => setReads((n) => n + 1);
   const [editing, setEditing] = useState(false);
+  const editTriggerRef = useRef<HTMLButtonElement>(null);
+  const wasEditingRef = useRef(false);
+  useEffect(() => {
+    if (wasEditingRef.current && !editing) {
+      editTriggerRef.current?.focus({ preventScroll: true });
+    }
+    wasEditingRef.current = editing;
+  }, [editing]);
   // The module whose details sheet is open (only "pc_loadout" has one).
   const [sheet, setSheet] = useState<string | null>(null);
   const routes: HomeRoutes = { ...go, onDetails: setSheet };
@@ -548,7 +592,7 @@ export function Home({
         },
         (err) => {
           if (gen !== genRef.current) return;
-          setSlotErrors((prev) => ({ ...prev, [module]: String(err) }));
+          setSlotErrors((prev) => ({ ...prev, [module]: errorText(err) }));
         },
       )
       .finally(() => {
@@ -580,7 +624,7 @@ export function Home({
       if (gen !== genRef.current) return;
       setNow(Date.now());
       if (shown.current) setOffline(true);
-      else setNote(String(err));
+      else setNote(errorText(err));
     } finally {
       if (gen === genRef.current) cycleBusy.current = false;
     }
@@ -654,9 +698,20 @@ export function Home({
         <h2>Home</h2>
         {page?.xpBar && <XpBar xp={page.xp} full />}
       </div>
-      <ChipRow chips={row.chips} onTap={tapChip} onHide={row.hide} />
+      <QuickChips
+        chips={engineStripChips(row.chips)}
+        reserve
+        onTap={(item) => {
+          const chip = row.chips.find((c) => c.id === item.id);
+          if (chip) tapChip(chip);
+        }}
+        onHide={(item) => {
+          const chip = row.chips.find((c) => c.id === item.id);
+          if (chip) row.hide(chip);
+        }}
+      />
       {note && (
-        <p className="note" role="status">
+        <p className="note status--error" role="status">
           {note}{" "}
           <button type="button" className="quiet" onClick={reload}>
             Try again
@@ -694,6 +749,7 @@ export function Home({
           {status}
         </p>
       )}
+      {page === null && !note && <HomeSkeleton />}
       {page && (
         <>
           <ul className="home-grid" aria-label="Tiles">
@@ -725,26 +781,38 @@ export function Home({
                   ) : pending ? (
                     <span className="home-muted">Loading…</span>
                   ) : (
-                    body(tile, slot, routes, remote, reload, say, now)
+                    body(tile, slot, routes, remote, reload, say, now, page.xpBar)
                   )}
                 </li>
               );
             })}
           </ul>
+          {!remote && (
+            <div className="home-tile home-phone-tile" aria-label="Message me from my phone">
+              <h3>Phone &amp; chat apps</h3>
+              <Go
+                label="Message me from my phone"
+                onClick={() => (go.onOpenChannels ? go.onOpenChannels() : go.onOpen("connectors"))}
+              >
+                <span className="home-strong">Message me from my phone</span>
+                <span className="home-muted">Easiest: Telegram · Scan QR to pair</span>
+              </Go>
+            </div>
+          )}
           <div className="home-glance" role="group" aria-label="At a glance">
             <button type="button" onClick={() => go.onOpen("memory")}>
               Memory · {page.glance.memories ?? "—"}
               {page.glance.proposed > 0 && ` (${page.glance.proposed} to review)`}
             </button>
             <button type="button" onClick={() => go.onOpen("connectors")}>
-              MCPs & Connectors · {page.glance.connected} / {page.glance.connectors} connected
+              Connectors · {page.glance.connected} / {page.glance.connectors} connected
               {page.glance.failing > 0 && ` · ${page.glance.failing} failing`}
             </button>
           </div>
           <p className="home-muted home-foot">
             {PRESETS[page.preset] ?? "Your own"} layout.{" "}
             {!editing && (
-              <button type="button" className="link" onClick={() => setEditing(true)}>
+              <button ref={editTriggerRef} type="button" className="link" onClick={() => setEditing(true)}>
                 Edit Home
               </button>
             )}

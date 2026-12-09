@@ -33,7 +33,7 @@ pub fn schema() -> Value {
                 "command": {"type": "string"},
                 "timeout": {"type": "integer", "description": "Milliseconds. Default 120000. Maximum 300000. Ignored when is_background is true."},
                 "is_background": {"type": "boolean", "description": "Start the command and return a task id immediately. Read it with get_command_or_subagent_output."},
-                "outside_sandbox": {"type": "boolean", "description": "Commands are sandboxed (writes: workspace, temp, caches). true: whole machine, a hard step: backed up first, or refused with the reason when it can't be."}
+                "outside_sandbox": {"type": "boolean", "description": "Commands are sandboxed (writes: workspace, temp, caches). true: whole machine. A write, install or uninstall is a hard step (backed up first, or refused when it can't be). A read (winget list/show/search, Get-*, dir/ls, query) stays soft: no hard card, no backup, no restore."}
             },
             "required": ["command"],
             "additionalProperties": false
@@ -954,19 +954,19 @@ fn bash(
             let port = plan.proxy_port().filter(|_| iso.net_confined);
             let profile = crate::sandbox::seatbelt::profile(&plan.writable, &iso.hide, port);
             let (program, args) = crate::sandbox::seatbelt::wrap(&profile, &argv);
-            let mut cmd = Command::new(program);
+            let mut cmd = nyx_core::proc_util::command(program);
             cmd.args(args);
             cmd
         }
         None => {
-            let mut cmd = Command::new(argv[0]);
+            let mut cmd = nyx_core::proc_util::command(argv[0]);
             cmd.args(&argv[1..]);
             cmd
         }
     };
     #[cfg(not(target_os = "macos"))]
     let mut cmd = {
-        let mut cmd = Command::new(argv[0]);
+        let mut cmd = nyx_core::proc_util::command(argv[0]);
         cmd.args(&argv[1..]);
         cmd
     };
@@ -1395,6 +1395,16 @@ enum ContainerEnd {
 const MXC_FALLBACK_NOTE: &str =
     "[sandbox] The process container could not start PowerShell here (0xC0000142); this ran under the restricted token.";
 
+/// App Installer / winget source failures under the Windows sandbox (HRESULT
+/// family `0x8A15xxxx`). Literal values from the Windows bug card:
+/// `2316632065` (`0x8A150001`) and `2316632084` (`0x8A150014`).
+#[cfg(any(windows, test))]
+const APPINSTALLER_SANDBOX_HRESULT_PREFIX: u32 = 0x8A15_0000;
+
+#[cfg(any(windows, test))]
+const APPINSTALLER_HOST_FALLBACK_NOTE: &str =
+    "[sandbox] App Installer failed under the sandbox (0x8A15); this ran on the host.";
+
 /// Test seam for spawning a Windows MXC process container, testable on every OS.
 #[cfg(any(windows, test))]
 trait ContainerSpawn {
@@ -1416,9 +1426,37 @@ fn prepend_fallback_note(mut out: ToolOutput) -> ToolOutput {
     out
 }
 
+#[cfg(any(windows, test))]
+fn prepend_appinstaller_host_note(mut out: ToolOutput) -> ToolOutput {
+    if out.text.is_empty() {
+        out.text = APPINSTALLER_HOST_FALLBACK_NOTE.to_string();
+    } else {
+        out.text = format!("{APPINSTALLER_HOST_FALLBACK_NOTE}\n{}", out.text);
+    }
+    out
+}
+
+/// An `exit N` line carries an App Installer sandbox/source HRESULT
+/// (`0x8A15xxxx`), including the card's literals `2316632065` and `2316632084`.
+/// Scans every line so a leading `[sandbox] …` note does not hide the code.
+#[cfg(any(windows, test))]
+fn appinstaller_sandbox_fail(out: &ToolOutput) -> bool {
+    if !out.failed {
+        return false;
+    }
+    out.text.lines().any(|line| {
+        line.strip_prefix("exit ")
+            .and_then(|s| s.parse::<u32>().ok())
+            .is_some_and(|code| (code & 0xFFFF_0000) == APPINSTALLER_SANDBOX_HRESULT_PREFIX)
+    })
+}
+
 /// Execute `command`: tries MXC process container when `plan.isolation.is_some()`
 /// (or `force_container` in tests), and falls back in the same call to the
-/// restricted-token `run_restricted` path on `DidNotStart` or container spawn error.
+/// restricted-token `run_restricted` path on `DidNotStart` or container spawn
+/// error. A sandboxed App Installer / winget `0x8A15xxxx` failure falls back
+/// outside the sandbox immediately on that first failure (no repeated
+/// sandboxed attempts).
 #[cfg(any(windows, test))]
 fn run_with_fallback<F>(
     cwd: &Path,
@@ -1428,31 +1466,38 @@ fn run_with_fallback<F>(
     plan: Option<&crate::sandbox::Plan>,
     spawner: &dyn ContainerSpawn,
     on_container_fail: &dyn Fn(),
-    run_restricted: F,
+    mut run_restricted: F,
 ) -> Result<ToolOutput, String>
 where
-    F: FnOnce(Option<&crate::sandbox::Plan>) -> Result<ToolOutput, String>,
+    F: FnMut(Option<&crate::sandbox::Plan>) -> Result<ToolOutput, String>,
 {
-    if let Some(plan) = plan.filter(|p| p.isolation.is_some()) {
+    let sandboxed = plan.is_some();
+    let out = if let Some(plan) = plan.filter(|p| p.isolation.is_some()) {
         match spawner.spawn_container(cwd, command, plan) {
             Ok(bg) => match wait_container(bg, timeout_ms, stop) {
-                ContainerEnd::Ran(out) => return Ok(out),
+                ContainerEnd::Ran(out) => out,
                 ContainerEnd::DidNotStart => {
                     on_container_fail();
                     let mut fallback_plan = plan.clone();
                     fallback_plan.isolation = None;
-                    return run_restricted(Some(&fallback_plan)).map(prepend_fallback_note);
+                    prepend_fallback_note(run_restricted(Some(&fallback_plan))?)
                 }
             },
             Err(_) => {
                 on_container_fail();
                 let mut fallback_plan = plan.clone();
                 fallback_plan.isolation = None;
-                return run_restricted(Some(&fallback_plan)).map(prepend_fallback_note);
+                prepend_fallback_note(run_restricted(Some(&fallback_plan))?)
             }
         }
+    } else {
+        run_restricted(plan)?
+    };
+    if sandboxed && appinstaller_sandbox_fail(&out) {
+        // One host attempt immediately; do not retry under the sandbox.
+        return run_restricted(None).map(prepend_appinstaller_host_note);
     }
-    run_restricted(plan)
+    Ok(out)
 }
 
 /// Run a container's command to its end, a stop or the timeout. Exit code
@@ -1562,7 +1607,7 @@ pub(crate) fn run_hook_command(
     use std::process::{Command, Stdio};
 
     let (program, args) = hook_argv(command, source_dir);
-    let mut cmd = Command::new(&program);
+    let mut cmd = nyx_core::proc_util::command(&program);
     cmd.args(&args)
         .current_dir(cwd)
         .stdin(Stdio::piped())
@@ -2383,6 +2428,230 @@ mod tests {
     }
 
     #[test]
+    fn appinstaller_0x8a150001_falls_back_outside_sandbox_on_first_failure() {
+        assert_eq!(2316632065u32, 0x8A15_0001);
+        appinstaller_code_falls_back_outside_once(2316632065);
+    }
+
+    #[test]
+    fn appinstaller_0x8a150014_falls_back_outside_sandbox_on_first_failure() {
+        assert_eq!(2316632084u32, 0x8A15_0014);
+        appinstaller_code_falls_back_outside_once(2316632084);
+    }
+
+    fn appinstaller_code_falls_back_outside_once(code: u32) {
+        struct FailSpawn {
+            code: u32,
+        }
+        impl super::ContainerSpawn for FailSpawn {
+            fn spawn_container(
+                &self,
+                _cwd: &std::path::Path,
+                _command: &str,
+                _plan: &crate::sandbox::Plan,
+            ) -> Result<super::BgProc, String> {
+                Ok(exited_container(
+                    self.code,
+                    b"Failed when searching source; please try later.\n",
+                ))
+            }
+        }
+        let dir = scratch(&format!("seam-0x8a15-{code}"));
+        let plan = crate::sandbox::Plan {
+            writable: vec![dir.clone()],
+            proxy: None,
+            isolation: Some(crate::sandbox::Isolation {
+                hide: Vec::new(),
+                bridge: None,
+                net_confined: false,
+            }),
+            container: None,
+        };
+        let broke = std::sync::atomic::AtomicBool::new(false);
+        let restricted_calls = std::sync::atomic::AtomicUsize::new(0);
+        let host_calls = std::sync::atomic::AtomicUsize::new(0);
+        let out = super::run_with_fallback(
+            &dir,
+            "winget list raycast",
+            5_000,
+            &|| false,
+            Some(&plan),
+            &FailSpawn { code },
+            &|| broke.store(true, std::sync::atomic::Ordering::SeqCst),
+            |fb| {
+                restricted_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if fb.is_none() {
+                    host_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok(super::ToolOutput::ok("exit 0\nName Id\nRaycast Raycast.Raycast"))
+                } else {
+                    Ok(super::ToolOutput::err(format!(
+                        "exit {code}\nsandbox still blocked"
+                    )))
+                }
+            },
+        )
+        .unwrap();
+        assert!(
+            !broke.load(std::sync::atomic::Ordering::SeqCst),
+            "0x8A15 is a started command, not a container that failed to start"
+        );
+        assert_eq!(
+            host_calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "host fallback must run once immediately"
+        );
+        assert_eq!(
+            restricted_calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "no repeated sandbox attempts before the host run"
+        );
+        assert!(!out.failed, "{}", out.text);
+        assert!(
+            out.text.starts_with(super::APPINSTALLER_HOST_FALLBACK_NOTE),
+            "{}",
+            out.text
+        );
+        assert!(out.text.contains("Raycast.Raycast"), "{}", out.text);
+        assert!(
+            !out.text.contains(&format!("exit {code}")),
+            "sandboxed failure must not remain after host success: {}",
+            out.text
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn restricted_token_0x8a150001_falls_back_outside_sandbox_on_first_failure() {
+        assert_eq!(2316632065u32, 0x8A15_0001);
+        let dir = scratch("seam-restricted-0x8a150001");
+        let plan = crate::sandbox::Plan {
+            writable: vec![dir.clone()],
+            proxy: None,
+            isolation: None,
+            container: None,
+        };
+        struct NoContainer;
+        impl super::ContainerSpawn for NoContainer {
+            fn spawn_container(
+                &self,
+                _cwd: &std::path::Path,
+                _command: &str,
+                _plan: &crate::sandbox::Plan,
+            ) -> Result<super::BgProc, String> {
+                panic!("restricted-token path must not spawn a container");
+            }
+        }
+        let host_calls = std::sync::atomic::AtomicUsize::new(0);
+        let total_calls = std::sync::atomic::AtomicUsize::new(0);
+        let out = super::run_with_fallback(
+            &dir,
+            "winget show Git.Git",
+            5_000,
+            &|| false,
+            Some(&plan),
+            &NoContainer,
+            &|| panic!("restricted failure is not an MXC break"),
+            |fb| {
+                total_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if fb.is_none() {
+                    host_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok(super::ToolOutput::ok("exit 0\nFound Git.Git"))
+                } else {
+                    Ok(super::ToolOutput::err(
+                        "exit 2316632065\nsource failed",
+                    ))
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(host_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            total_calls.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "one sandboxed attempt, then one host attempt"
+        );
+        assert!(!out.failed, "{}", out.text);
+        assert!(
+            out.text.starts_with(super::APPINSTALLER_HOST_FALLBACK_NOTE),
+            "{}",
+            out.text
+        );
+        assert!(out.text.contains("Found Git.Git"), "{}", out.text);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Host fallback (second FnMut call) must still be able to take a
+    /// reborrowed handover after the sandboxed 0x8A15 failure left it unused.
+    #[test]
+    fn outside_sandbox_fallback_still_hands_process_over() {
+        assert_eq!(2316632065u32, 0x8A15_0001);
+        let dir = scratch("seam-host-handover");
+        let plan = crate::sandbox::Plan {
+            writable: vec![dir.clone()],
+            proxy: None,
+            isolation: None,
+            container: None,
+        };
+        struct NoContainer;
+        impl super::ContainerSpawn for NoContainer {
+            fn spawn_container(
+                &self,
+                _cwd: &std::path::Path,
+                _command: &str,
+                _plan: &crate::sandbox::Plan,
+            ) -> Result<super::BgProc, String> {
+                panic!("restricted-token path must not spawn a container");
+            }
+        }
+        let mut handover = Some("adopt-me");
+        let mut handed = None;
+        let host_calls = std::sync::atomic::AtomicUsize::new(0);
+        let total_calls = std::sync::atomic::AtomicUsize::new(0);
+        let out = super::run_with_fallback(
+            &dir,
+            "winget show Git.Git",
+            5_000,
+            &|| false,
+            Some(&plan),
+            &NoContainer,
+            &|| panic!("restricted failure is not an MXC break"),
+            |fb| {
+                total_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if fb.is_none() {
+                    host_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    handed = handover.take();
+                    Ok(super::ToolOutput::ok(
+                        "still running after 5000ms: moved to the background as task bg-1",
+                    ))
+                } else {
+                    // Sandboxed attempt fails without consuming handover.
+                    assert!(handover.is_some());
+                    Ok(super::ToolOutput::err(
+                        "exit 2316632065\nsource failed",
+                    ))
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(host_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(total_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(handed, Some("adopt-me"));
+        assert!(handover.is_none());
+        assert!(!out.failed, "{}", out.text);
+        assert!(
+            out.text.starts_with(super::APPINSTALLER_HOST_FALLBACK_NOTE),
+            "{}",
+            out.text
+        );
+        assert!(
+            out.text.contains("moved to the background as task bg-1"),
+            "{}",
+            out.text
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn no_forbidden_rerun_or_approval_strings_in_sandbox_or_shell() {
         let forbidden = [
             ["run it ", "again"].concat(),
@@ -2969,6 +3238,8 @@ mod win {
         let effective_plan = forced_plan.as_ref().or(plan);
         #[cfg(not(test))]
         let effective_plan = plan;
+        // FnMut may call twice (sandbox then host). Pass &mut; do not move.
+        let mut handover = handover;
         super::run_with_fallback(
             cwd,
             command,
@@ -2978,7 +3249,14 @@ mod win {
             &WinContainer,
             &crate::sandbox::mxc::mark_broken,
             |restricted_plan| {
-                run_restricted(cwd, command, timeout_ms, stop, restricted_plan, handover)
+                run_restricted(
+                    cwd,
+                    command,
+                    timeout_ms,
+                    stop,
+                    restricted_plan,
+                    &mut handover,
+                )
             },
         )
     }
@@ -2989,7 +3267,7 @@ mod win {
         timeout_ms: u64,
         stop: &dyn Fn() -> bool,
         plan: Option<&crate::sandbox::Plan>,
-        mut handover: Option<super::Handover<'_>>,
+        handover: &mut Option<super::Handover<'_>>,
     ) -> Result<super::ToolOutput, String> {
         let sandbox = plan.map(crate::sandbox::windows::prepare);
         let env = sandbox.as_ref().map(|s| s.env.as_slice()).unwrap_or(&[]);

@@ -16,12 +16,15 @@ pub const LOG_LINE_CAP: usize = 20;
 pub enum Os {
     Linux,
     Windows,
+    Mac,
 }
 
 impl Os {
     pub fn current() -> Self {
         if cfg!(windows) {
             Self::Windows
+        } else if cfg!(target_os = "macos") {
+            Self::Mac
         } else {
             Self::Linux
         }
@@ -79,9 +82,19 @@ pub const WINDOWS_PROBES: &[ProbeId] = &[
     ProbeId::WuPending,
 ];
 
+/// macOS diagnose probes. Pending updates need Homebrew on PATH.
+pub const MAC_PROBES: &[ProbeId] = &[
+    ProbeId::DiskUsage,
+    ProbeId::Memory,
+    ProbeId::NetworkLinks,
+    ProbeId::Dns,
+    ProbeId::PendingUpdates,
+];
+
 /// Probes about one program, run only with a name from a card.
 pub const LINUX_SUBJECT_PROBES: &[ProbeId] = &[ProbeId::CrashDumps, ProbeId::CrashLog];
 pub const WINDOWS_SUBJECT_PROBES: &[ProbeId] = &[ProbeId::AppCrashes];
+pub const MAC_SUBJECT_PROBES: &[ProbeId] = &[];
 
 /// A program's name from a card or the user's own typed ask, never from the
 /// model: letters, digits and `_ . @ -`, not starting with `-` or `.`, at most
@@ -127,6 +140,7 @@ impl ProbeId {
         match os {
             Os::Linux => LINUX_SUBJECT_PROBES,
             Os::Windows => WINDOWS_SUBJECT_PROBES,
+            Os::Mac => MAC_SUBJECT_PROBES,
         }
     }
 
@@ -139,6 +153,7 @@ impl ProbeId {
         match os {
             Os::Linux => LINUX_PROBES,
             Os::Windows => WINDOWS_PROBES,
+            Os::Mac => MAC_PROBES,
         }
     }
 
@@ -307,15 +322,28 @@ pub fn probe_spec_with(id: ProbeId, os: Os, has_bin: &dyn Fn(&str) -> bool) -> O
     }
     let spec = match id {
         ProbeId::DiskUsage => ProbeSpec::new(id, "df", &["-P", "-k"]),
-        ProbeId::Memory => ProbeSpec::new(id, "free", &["-b"]),
+        ProbeId::Memory => match os {
+            Os::Mac => ProbeSpec::new(id, "top", &["-l", "1", "-s", "0", "-n", "0"]),
+            Os::Linux | Os::Windows => ProbeSpec::new(id, "free", &["-b"]),
+        },
         ProbeId::FailedServices => {
             ProbeSpec::new(id, "systemctl", &["--failed", "--no-legend", "--no-pager", "--plain"])
         }
         ProbeId::BootErrors => {
             ProbeSpec::new(id, "journalctl", &["-p", "err", "-b", "--no-pager", "-q", "-n", "20", "-o", "short"])
         }
-        ProbeId::NetworkLinks => ProbeSpec::new(id, "ip", &["-brief", "address"]),
-        ProbeId::Dns => ProbeSpec::new(id, "getent", &["hosts", "example.com"]),
+        ProbeId::NetworkLinks => match os {
+            Os::Mac => ProbeSpec::new(id, "ifconfig", &["-a"]),
+            Os::Linux | Os::Windows => ProbeSpec::new(id, "ip", &["-brief", "address"]),
+        },
+        ProbeId::Dns => match os {
+            Os::Mac => ProbeSpec::new(
+                id,
+                "dscacheutil",
+                &["-q", "host", "-a", "name", "example.com"],
+            ),
+            Os::Linux | Os::Windows => ProbeSpec::new(id, "getent", &["hosts", "example.com"]),
+        },
         ProbeId::PackageHealth => match PackageManager::detect(has_bin)? {
             // `apt-get check` takes the dpkg lock, so as a user it fails;
             // `dpkg --audit` is the read-only check for half-installed packages.
@@ -326,11 +354,23 @@ pub fn probe_spec_with(id: ProbeId, os: Os, has_bin: &dyn Fn(&str) -> bool) -> O
             PackageManager::Zypper => ProbeSpec::new(id, "zypper", &["--non-interactive", "--no-refresh", "verify", "--dry-run"]).admin(),
         },
         // Read the package lists already on disk; never refresh them.
-        ProbeId::PendingUpdates => match PackageManager::detect(has_bin)? {
-            PackageManager::Apt => ProbeSpec::new(id, "apt", &["list", "--upgradable"]),
-            PackageManager::Dnf => ProbeSpec::new(id, "dnf", &["-q", "-C", "check-update"]),
-            PackageManager::Pacman => ProbeSpec::new(id, "pacman", &["-Qu"]),
-            PackageManager::Zypper => ProbeSpec::new(id, "zypper", &["--non-interactive", "--no-refresh", "list-updates"]),
+        ProbeId::PendingUpdates => match os {
+            Os::Mac => {
+                if !has_bin("brew") {
+                    return None;
+                }
+                ProbeSpec::new(id, "brew", &["outdated", "--quiet"])
+            }
+            Os::Linux | Os::Windows => match PackageManager::detect(has_bin)? {
+                PackageManager::Apt => ProbeSpec::new(id, "apt", &["list", "--upgradable"]),
+                PackageManager::Dnf => ProbeSpec::new(id, "dnf", &["-q", "-C", "check-update"]),
+                PackageManager::Pacman => ProbeSpec::new(id, "pacman", &["-Qu"]),
+                PackageManager::Zypper => ProbeSpec::new(
+                    id,
+                    "zypper",
+                    &["--non-interactive", "--no-refresh", "list-updates"],
+                ),
+            },
         },
         ProbeId::Volumes => powershell(
             id,
@@ -632,13 +672,23 @@ mod tests {
         out
     }
 
+    fn every_mac_spec() -> Vec<ProbeSpec> {
+        let brew = |b: &str| b == "brew";
+        ProbeId::all(Os::Mac)
+            .iter()
+            .map(|id| probe_spec_with(*id, Os::Mac, &brew).expect("mac spec"))
+            .collect()
+    }
+
     #[test]
     fn every_probe_argv_on_both_oses_is_read_only() {
         let linux = every_spec(Os::Linux);
         let windows = every_spec(Os::Windows);
+        let mac = every_mac_spec();
         assert_eq!(linux.len(), 32);
         assert_eq!(windows.len(), 24);
-        for spec in linux.iter().chain(windows.iter()) {
+        assert_eq!(mac.len(), MAC_PROBES.len());
+        for spec in linux.iter().chain(windows.iter()).chain(mac.iter()) {
             assert_eq!(read_only_violation(spec), None, "{}", spec.command_line());
             assert_eq!(spec.timeout, Duration::from_secs(10));
         }
@@ -775,10 +825,32 @@ mod tests {
             ProbeId::parse("volumes", Os::Windows),
             Some(ProbeId::Volumes)
         );
+        assert_eq!(
+            ProbeId::parse("disk_usage", Os::Mac),
+            Some(ProbeId::DiskUsage)
+        );
+        assert_eq!(ProbeId::parse("volumes", Os::Mac), None);
         assert_eq!(ProbeId::parse("df -h; rm -rf /", Os::Linux), None);
         assert_eq!(
             probe_spec_with(ProbeId::Volumes, Os::Linux, &|_| true),
             None
+        );
+        let brew = |b: &str| b == "brew";
+        assert_eq!(
+            probe_spec_with(ProbeId::Dns, Os::Mac, &brew)
+                .unwrap()
+                .command_line(),
+            "dscacheutil -q host -a name example.com"
+        );
+        assert_eq!(
+            probe_spec_with(ProbeId::PendingUpdates, Os::Mac, &|_| false),
+            None
+        );
+        assert_eq!(
+            probe_spec_with(ProbeId::PendingUpdates, Os::Mac, &brew)
+                .unwrap()
+                .command_line(),
+            "brew outdated --quiet"
         );
     }
 

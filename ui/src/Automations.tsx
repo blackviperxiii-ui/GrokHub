@@ -352,7 +352,11 @@ export function Automations({
             Try again
           </button>
         )}
-        {rows?.length === 0 && <p className="empty">{AUTOMATIONS_EMPTY}</p>}
+        {rows?.length === 0 && (
+          <div className="wb-empty-state">
+            <p className="empty">{AUTOMATIONS_EMPTY}</p>
+          </div>
+        )}
         <ul className="rows">
           {rows?.map((row) => {
             const check = checkLine(row);
@@ -367,7 +371,7 @@ export function Automations({
             const pillLabel = isRunning ? "Running" : row.enabled ? "Active" : "Paused";
             return (
               <li
-                key={row.id}
+                key={row.id || row.name}
                 className={`card automation${row.enabled ? "" : " auto-card--paused"}`}
                 aria-label={row.name}
               >
@@ -469,7 +473,7 @@ export function Automations({
           <p className="note">{BLUEPRINTS_NOTE}</p>
           <ul className="rows">
             {blueprints.map((tile) => (
-              <li key={tile.id} className="card automation blueprint" aria-label={tile.title}>
+              <li key={tile.id || tile.title} className="card automation blueprint" aria-label={tile.title}>
                 <div className="auto-card-head">
                   <div className="card-title">{tile.title}</div>
                   <span className="auto-pill">
@@ -494,7 +498,7 @@ export function Automations({
                     }}
                   >
                     {tile.slots.map((slot) => (
-                      <label key={slot.key} className="blueprint-slot">
+                      <label key={slot.key || slot.label} className="blueprint-slot">
                         <span>{slot.label}</span>
                         <input
                           aria-label={`${tile.title} ${slot.label}`}
@@ -549,7 +553,7 @@ export function Automations({
           <p className="note">{SUGGESTED_NOTE}</p>
           <ul className="rows">
             {tiles.map((tile) => (
-              <li key={tile.seed} className="card automation" aria-label={tile.title}>
+              <li key={tile.seed || tile.title} className="card automation" aria-label={tile.title}>
                 <div className="card-title">{tile.title}</div>
                 <div className="card-status">{tile.body}</div>
                 <div className="card-buttons">

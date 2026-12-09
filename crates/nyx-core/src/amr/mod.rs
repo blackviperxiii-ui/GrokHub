@@ -95,7 +95,10 @@ pub use signal::{
     note_usage, note_user_edit, propose_line, pulse_ledger_dual, skip_remember_line,
     unsafe_to_learn, user_model_type, ChatLine, Correction, Noted, Usage, GUESS_CONFIDENCE,
 };
-pub use store::{AmrStore, ContextMeta, Encoder, ForgetReport, Meaning, RecallOpts, RecallReport};
+pub use store::{
+    AmrStore, ContextMeta, Encoder, ForgetReport, Meaning, RecallOpts, RecallReport,
+    SYNC_BACKUP_KEEP_DAYS,
+};
 pub use task_pref::{
     decide as decide_task, entries as task_entries, is_question as is_task_question,
     question as task_question, save as save_task_pref, Answer as TaskAnswer, Entry as TaskEntry,
@@ -106,10 +109,10 @@ pub use user_model::{
     canonical_topic, edit_node, forget_node, is_raw_chat_noise_node, mark_recall_used, memory_rows,
     memory_text, pause_node, personal_export, purge_raw_chat_noise, reflect_diff,
     reflect_threshold_log, reject_node, search_rows, stale_rows, strip_forgotten,
-    supersede_same_topic, topic_slug, undo_raw_chat_noise_cleanup, user_md_view, wipe_user_model,
-    ApprovalSample, MemoryRow, NoiseCleanupReport, PersonalGroup, ReflectDiff, SourceLink,
-    UserForget, WipeReport, NEAR_DUP_COSINE, PROPOSED_TAG, REFLECT_MIN_CONFIDENCE, USER_MD_HEAD,
-    USER_PER_CATEGORY,
+    supersede_same_topic, topic_slug, undo_forget_node, undo_raw_chat_noise_cleanup, user_md_view,
+    wipe_user_model, ApprovalSample, MemoryRow, NoiseCleanupReport, PersonalGroup, ReflectDiff,
+    SourceLink, UserForget, WipeReport, NEAR_DUP_COSINE, PROPOSED_TAG, REFLECT_MIN_CONFIDENCE,
+    USER_MD_HEAD, USER_PER_CATEGORY,
 };
 pub use wiki::{WikiReport, WIKI_DIR};
 pub use write::{
@@ -1608,5 +1611,449 @@ Glow stays white.
         assert_eq!(meta.why_saved, ctx_node.why_saved);
         assert_eq!(meta.learned, ctx_node.learned);
         assert_eq!(meta.continue_learning, ctx_node.continue_learning);
+    }
+
+    struct KeyedTestSealer {
+        tag: &'static str,
+    }
+
+    impl Sealer for KeyedTestSealer {
+        fn seal(&self, aad: &str, plain: &str) -> Result<String, String> {
+            Ok(format!(
+                "{}:{}:{}",
+                self.tag,
+                hex::encode(aad),
+                hex::encode(plain)
+            ))
+        }
+
+        fn open(&self, aad: &str, sealed: &str) -> Result<String, String> {
+            let prefix = format!("{}:{}:", self.tag, hex::encode(aad));
+            let rest = sealed.strip_prefix(&prefix).ok_or("wrong device key")?;
+            let bytes = hex::decode(rest).map_err(|e| e.to_string())?;
+            String::from_utf8(bytes).map_err(|e| e.to_string())
+        }
+    }
+
+    fn sync_draft(id: &str, updated: &str, body: &str, sensitivity: Sensitivity) -> NodeDraft {
+        NodeDraft {
+            id: id.into(),
+            node_type: NodeType::Fact,
+            created: "2026-10-07T00:00:00Z".into(),
+            updated: updated.into(),
+            source: "user".into(),
+            confidence: 0.9,
+            tags: vec!["sync".into()],
+            body: body.into(),
+            sensitivity,
+            consent_ref: String::new(),
+        }
+    }
+
+    fn seed_concurrent_node(store: &AmrStore, id: &str, updated: &str, body: &str) {
+        let mut node = Node {
+            id: id.into(),
+            node_type: NodeType::Fact,
+            created: "2026-10-07T00:00:00Z".into(),
+            updated: updated.into(),
+            source: "user".into(),
+            confidence: 0.9,
+            tags: vec!["sync".into()],
+            body: format!("{body}\n"),
+            ..Node::default()
+        };
+        node.profile.evidence = 1;
+        let path = store.root().join("nodes").join(format!("{id}.md"));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, node.to_markdown()).unwrap();
+    }
+
+    #[test]
+    fn amr_sync_concurrent_edits_converge_and_preserve_pre_merge_backup() {
+        let dir_a = Tmp::new("sync-peer-a");
+        let dir_b = Tmp::new("sync-peer-b");
+        let store_a = AmrStore::at(&dir_a.path);
+        let store_b = AmrStore::at(&dir_b.path);
+        store_a.init().unwrap();
+        store_b.init().unwrap();
+
+        // Both peers start with shared v0 and an equal-timestamp tie node.
+        seed_concurrent_node(
+            &store_a,
+            "n-shared",
+            "2026-10-07T00:05:00Z",
+            "Prefers green tea from Kyoto",
+        );
+        seed_concurrent_node(
+            &store_b,
+            "n-shared",
+            "2026-10-07T00:02:00Z",
+            "Prefers black tea",
+        );
+
+        // Equal-timestamp conflict tie broken deterministically by content digest.
+        seed_concurrent_node(&store_a, "n-tie", "2026-10-07T00:03:00Z", "Tie version alpha");
+        seed_concurrent_node(&store_b, "n-tie", "2026-10-07T00:03:00Z", "Tie version omega");
+
+        store_a
+            .remember(&sync_draft(
+                "n-only-a",
+                "2026-10-07T00:04:00Z",
+                "Peer A created node",
+                Sensitivity::Plain,
+            ))
+            .unwrap();
+        store_a
+            .link("n-only-a", "n-shared", EdgeRel::References)
+            .unwrap();
+
+        store_b
+            .remember(&sync_draft(
+                "n-only-b",
+                "2026-10-07T00:04:30Z",
+                "Peer B paused node",
+                Sensitivity::Plain,
+            ))
+            .unwrap();
+        store_b.set_paused("n-only-b", true).unwrap();
+        store_b.rebuild_index().unwrap();
+
+        let now = 1_791_500_000_000u64;
+        let delta_a = store_a.export_delta_since_at(0, "peer-a", now).unwrap();
+        let delta_b = store_b.export_delta_since_at(0, "peer-b", now).unwrap();
+
+        let sum_b = store_b.merge_delta(&delta_a, now + 10).unwrap();
+        let sum_a = store_a.merge_delta(&delta_b, now + 10).unwrap();
+        assert!(sum_b.backup_dir.is_some());
+        assert!(sum_a.backup_dir.is_some());
+
+        // Both peers converge deterministically on content, tie winner, pause state, and edges.
+        let shared_a = store_a.live_node("n-shared").unwrap();
+        let shared_b = store_b.live_node("n-shared").unwrap();
+        assert_eq!(shared_a.body, "Prefers green tea from Kyoto\n");
+        assert_eq!(shared_a.body, shared_b.body);
+
+        let tie_a = store_a.live_node("n-tie").unwrap();
+        let tie_b = store_b.live_node("n-tie").unwrap();
+        assert_eq!(tie_a.body, tie_b.body);
+
+        assert!(store_a.is_paused("n-only-b"));
+        assert!(store_b.is_paused("n-only-b"));
+        assert!(store_a.recall("Kyoto").iter().any(|h| h.id == "n-shared"));
+        assert!(store_b.recall("Kyoto").iter().any(|h| h.id == "n-shared"));
+        assert!(store_a.recall("Peer B paused").is_empty());
+        assert_eq!(store_a.edges().unwrap(), store_b.edges().unwrap());
+
+        // Index on B was rebuilt after merge.
+        {
+            let idx_b = AmrIndex::open(&store_b.index_path()).unwrap();
+            assert_eq!(idx_b.search("Kyoto").unwrap(), vec!["n-shared".to_string()]);
+            assert!(idx_b.search("Peer B paused").unwrap().is_empty());
+        }
+
+        // Pre-merge backup on B captured the overwritten "Prefers black tea" version.
+        let backup_name = sum_b.backup_dir.as_ref().unwrap();
+        let backed_raw = std::fs::read_to_string(
+            store_b
+                .sync_backups_dir()
+                .join(backup_name)
+                .join("nodes/n-shared.md"),
+        )
+        .unwrap();
+        assert!(backed_raw.contains("Prefers black tea"), "{backed_raw}");
+
+        // Restoring the pre-merge backup recovers the prior local version cleanly.
+        assert!(store_b.restore_sync_backup(backup_name).unwrap());
+        assert_eq!(
+            store_b.live_node("n-shared").unwrap().body,
+            "Prefers black tea\n"
+        );
+
+        // 7-day rolling pruning removes expired sync-backups while keeping recent ones.
+        let old_dir = store_a.sync_backups_dir().join("sync-1000");
+        std::fs::create_dir_all(&old_dir).unwrap();
+        store_a
+            .prune_sync_backups(now + (SYNC_BACKUP_KEEP_DAYS + 1) * 24 * 60 * 60 * 1000)
+            .unwrap();
+        assert!(!old_dir.exists());
+    }
+
+    #[test]
+    fn amr_sync_forget_tombstone_wins_and_never_resurrects_offline_edit() {
+        let dir_a = Tmp::new("tomb-a");
+        let dir_b = Tmp::new("tomb-b");
+        let store_a = AmrStore::at(&dir_a.path);
+        let store_b = AmrStore::at(&dir_b.path);
+        store_a.init().unwrap();
+        store_b.init().unwrap();
+
+        let initial = sync_draft(
+            "n-laptop",
+            "2026-10-07T00:00:00Z",
+            "Uses old laptop",
+            Sensitivity::Plain,
+        );
+        store_a.remember(&initial).unwrap();
+        store_b.remember(&initial).unwrap();
+        store_a.rebuild_index().unwrap();
+        store_b.rebuild_index().unwrap();
+
+        let base_cursor_a = store_a
+            .export_delta_since_at(0, "peer-a", 1_791_500_000_000)
+            .unwrap()
+            .next_cursor;
+        let base_cursor_b = store_b
+            .export_delta_since_at(0, "peer-b", 1_791_500_000_000)
+            .unwrap()
+            .next_cursor;
+
+        // Peer A edits offline with a LATER timestamp; Peer B forgets offline earlier.
+        seed_concurrent_node(
+            &store_a,
+            "n-laptop",
+            "2026-10-07T04:00:00Z",
+            "Uses upgraded workstation",
+        );
+        store_b.forget("n-laptop").unwrap();
+
+        // Peer A reconnects and pushes its newer offline edit to Peer B first:
+        // Peer B MUST NOT resurrect n-laptop.
+        let offline_delta_a = store_a
+            .export_delta_since_at(base_cursor_a, "peer-a", 1_791_500_005_000)
+            .unwrap();
+        let push_on_b = store_b
+            .merge_delta(&offline_delta_a, 1_791_500_006_000)
+            .unwrap();
+        assert_eq!(push_on_b.added + push_on_b.updated, 0);
+        assert!(store_b.is_forgotten("n-laptop"));
+        assert!(store_b.recall("laptop").is_empty());
+
+        // Peer A pulls Peer B's tombstone delta: n-laptop is deleted on Peer A,
+        // its offline edit is preserved in Peer A's sync-backups/, and index.sqlite drops it.
+        let delta_b = store_b
+            .export_delta_since_at(base_cursor_b, "peer-b", 1_791_500_007_000)
+            .unwrap();
+        let pull_on_a = store_a.merge_delta(&delta_b, 1_791_500_008_000).unwrap();
+        assert_eq!(pull_on_a.tombstoned, 1);
+        assert!(store_a.is_forgotten("n-laptop"));
+        assert!(store_a.recall("workstation").is_empty());
+        assert!(
+            AmrIndex::open(&store_a.index_path())
+                .unwrap()
+                .search("workstation")
+                .unwrap()
+                .is_empty()
+        );
+        let backed = std::fs::read_to_string(
+            store_a
+                .sync_backups_dir()
+                .join(pull_on_a.backup_dir.unwrap())
+                .join("nodes/n-laptop.md"),
+        )
+        .unwrap();
+        assert!(backed.contains("Uses upgraded workstation"), "{backed}");
+
+        // Reconnecting later again never resurrects the forgotten node.
+        let post_delta_a = store_a
+            .export_delta_since_at(base_cursor_a, "peer-a", 1_791_500_010_000)
+            .unwrap();
+        store_b.merge_delta(&post_delta_a, 1_791_500_011_000).unwrap();
+        assert!(store_a.is_forgotten("n-laptop"));
+        assert!(store_b.is_forgotten("n-laptop"));
+    }
+
+    #[test]
+    fn amr_sync_sealed_nodes_reencrypt_under_receiver_key_and_redact_secrets() {
+        let dir_a = Tmp::new("sealed-a");
+        let dir_b = Tmp::new("sealed-b");
+        let sealer_a = std::sync::Arc::new(KeyedTestSealer { tag: "peerA" });
+        let sealer_b = std::sync::Arc::new(KeyedTestSealer { tag: "peerB" });
+        let store_a = AmrStore::at(&dir_a.path).with_sealer(sealer_a.clone());
+        let store_b = AmrStore::at(&dir_b.path).with_sealer(sealer_b.clone());
+        let store_b_locked = AmrStore::at(&dir_b.path);
+        store_a.init().unwrap();
+        store_b.init().unwrap();
+
+        let personal = sync_draft(
+            "p-private",
+            "2026-10-07T00:00:00Z",
+            "Personal note about dentist and sk-secret-1234567890abcdef1234",
+            Sensitivity::Personal,
+        );
+        store_a.remember(&personal).unwrap();
+
+        let root_key = crate::fleet_sync_crypto::SyncRootKey::from_bytes([0x5Au8; 32]);
+        let delta = store_a
+            .export_delta_since_at(0, "peer-a", 1_791_500_000_000)
+            .unwrap();
+        assert_eq!(delta.nodes.len(), 1);
+        assert!(delta.nodes[0].sealed);
+        assert!(!delta.nodes[0].markdown.contains("sk-secret-1234567890"));
+
+        let env = store_a
+            .seal_delta(&delta, &root_key, 1, "hub-1", "peer-a", "hub-1")
+            .unwrap();
+        let aad = crate::fleet_sync_crypto::SyncChunkAad {
+            hub_id: "hub-1".into(),
+            sender_id: "peer-a".into(),
+            recipient_id: "hub-1".into(),
+            chunk_id: nyx_proto::hub_sync::AMR_DELTA_CHUNK_ID.into(),
+            seq: delta.next_cursor,
+        };
+
+        // Locked receiver fails closed without writing plaintext .md on disk.
+        assert!(matches!(
+            store_b_locked.merge_sealed_delta(&env, &root_key, 1, &aad, 1_791_500_001_000),
+            Err(AmrError::Paused(_))
+        ));
+        assert!(!dir_b.path.join("nodes/p-private.md").exists());
+
+        // Unlocked receiver decrypts E2EE delta and re-seals under its own local at_rest key.
+        let merged = store_b
+            .merge_sealed_delta(&env, &root_key, 1, &aad, 1_791_500_002_000)
+            .unwrap();
+        assert_eq!(merged.added, 1);
+        assert!(!dir_b.path.join("nodes/p-private.md").exists());
+        let raw_b = std::fs::read_to_string(dir_b.path.join("nodes/p-private.sealed")).unwrap();
+        assert!(raw_b.starts_with("peerB:"), "{raw_b}");
+        assert!(sealer_a.open("grokhub:amr-node:v1:p-private", raw_b.trim()).is_err());
+        assert!(store_b.recall("dentist").iter().any(|h| h.id == "p-private"));
+        assert!(
+            AmrIndex::open(&store_b.index_path())
+                .unwrap()
+                .ids()
+                .unwrap()
+                .is_empty(),
+            "sealed nodes must never enter disk index.sqlite"
+        );
+    }
+
+    #[test]
+    fn duplicate_id_fails_without_overwriting_and_concurrent_stores_never_collide() {
+        let dir = Tmp::new("amr-dup-and-conc");
+        let a = AmrStore::at(&dir.path);
+        let b = AmrStore::at(&dir.path);
+        let first = sync_draft(
+            "fact-unique-1",
+            "2026-10-08T00:00:00Z",
+            "Original fact line.",
+            Sensitivity::Plain,
+        );
+        a.remember(&first).unwrap();
+
+        let dup = sync_draft(
+            "fact-unique-1",
+            "2026-10-09T00:00:00Z",
+            "Overwrite attempt.",
+            Sensitivity::Plain,
+        );
+        assert!(matches!(
+            b.remember(&dup),
+            Err(AmrError::DuplicateId(ref id)) if id == "fact-unique-1"
+        ));
+        let loaded = std::fs::read_to_string(dir.path.join("nodes/fact-unique-1.md")).unwrap();
+        assert!(loaded.contains("Original fact line."), "{loaded}");
+
+        let t1 = std::thread::spawn({
+            let a = a.clone();
+            move || {
+                for i in 0..8 {
+                    let d = sync_draft(
+                        &format!("conc-a-{i}"),
+                        "2026-10-08T00:00:00Z",
+                        &format!("Line a-{i}"),
+                        Sensitivity::Plain,
+                    );
+                    a.remember(&d).unwrap();
+                    let _ = a.export_delta_since_at(0, "dev-a", 1_791_500_000_000).unwrap();
+                }
+            }
+        });
+        let t2 = std::thread::spawn({
+            let b = b.clone();
+            move || {
+                for i in 0..8 {
+                    let d = sync_draft(
+                        &format!("conc-b-{i}"),
+                        "2026-10-08T00:00:00Z",
+                        &format!("Line b-{i}"),
+                        Sensitivity::Plain,
+                    );
+                    b.remember(&d).unwrap();
+                    let _ = b.export_delta_since_at(0, "dev-b", 1_791_500_000_000).unwrap();
+                }
+            }
+        });
+        t1.join().unwrap();
+        t2.join().unwrap();
+        assert!(a.recall("Line b-7").iter().any(|h| h.id == "conc-b-7"));
+    }
+
+    #[test]
+    fn merge_delta_advances_equal_bool_pause_timestamp_and_restore_prunes_meta() {
+        let dir = Tmp::new("amr-pause-prune");
+        let store = AmrStore::at(&dir.path);
+        let d1 = sync_draft(
+            "fact-pause-1",
+            "2026-10-08T00:00:00Z",
+            "Track pause clock.",
+            Sensitivity::Plain,
+        );
+        store.remember(&d1).unwrap();
+        std::fs::write(
+            dir.path.join("nodes/fact-pause-1.paused"),
+            "paused: you asked\n",
+        )
+        .unwrap();
+        let initial = store
+            .export_delta_since_at(0, "dev-a", 1_791_500_000_000)
+            .unwrap();
+        assert!(initial.nodes[0].paused);
+
+        // Same paused bool (`true`) but higher timestamp must advance local `paused_at_ms`.
+        let mut remote_node = initial.nodes[0].clone();
+        let bumped_pause_ms = initial.nodes[0].paused_at_ms.saturating_add(50_000);
+        remote_node.paused_at_ms = bumped_pause_ms;
+        let delta = nyx_proto::hub_sync::AmrDelta {
+            version: nyx_proto::hub_sync::AMR_DELTA_VERSION,
+            source_device_id: "dev-b".into(),
+            since_cursor: 0,
+            next_cursor: 10,
+            nodes: vec![remote_node],
+            edges: vec![],
+            skills: vec![],
+            prefs: vec![],
+        };
+        store.merge_delta(&delta, bumped_pause_ms + 1_000).unwrap();
+        let exported = store
+            .export_delta_since_at(0, "dev-a", bumped_pause_ms + 2_000)
+            .unwrap();
+        assert_eq!(exported.nodes[0].paused_at_ms, bumped_pause_ms);
+
+        // Adding a node during a second merge and restoring backup must prune removed entries from sync-meta.
+        let dir_remote = Tmp::new("amr-pause-prune-remote");
+        let remote_store = AmrStore::at(&dir_remote.path);
+        let post_backup = sync_draft(
+            "fact-post-backup",
+            "2026-10-09T00:00:00Z",
+            "Post backup node.",
+            Sensitivity::Plain,
+        );
+        remote_store.remember(&post_backup).unwrap();
+        let remote_delta = remote_store
+            .export_delta_since_at(0, "dev-b", bumped_pause_ms + 5_000)
+            .unwrap();
+        let merged2 = store
+            .merge_delta(&remote_delta, bumped_pause_ms + 6_000)
+            .unwrap();
+        let backup_name = merged2.backup_dir.unwrap();
+        assert!(store.restore_sync_backup(&backup_name).unwrap());
+        let after_restore = store
+            .export_delta_since_at(0, "dev-a", bumped_pause_ms + 7_000)
+            .unwrap();
+        assert!(after_restore
+            .nodes
+            .iter()
+            .all(|n| n.id != "fact-post-backup"));
     }
 }

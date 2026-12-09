@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { Activity } from "react";
+import { Activity, Profiler } from "react";
 import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -8,13 +8,13 @@ import type { CodeDeployPlan } from "./api";
 const api = vi.hoisted(() => ({
   codeDeployPlan: vi.fn<() => Promise<CodeDeployPlan>>(),
   codeDeployRun: vi.fn<(command: string) => Promise<{ command: string; exit: number; output: string; cut: boolean }>>(),
-  onCodeDeployRun: vi.fn(() => Promise.resolve(() => {})),
+  onCodeDeployRun: vi.fn<(cb: (chunk: { text: string }) => void) => Promise<() => void>>(() => Promise.resolve(() => {})),
   codeRunStop: vi.fn<() => Promise<boolean>>(),
 }));
 
 vi.mock("./api", () => api);
 
-import { CodeDeploy, DEPLOY_NOTE, DEPLOY_OFF } from "./CodeDeploy";
+import { CodeDeploy, DEPLOY_NOTE, DEPLOY_OFF, LIVE_LOG_MAX_BYTES, notifyDeployPlanChanged } from "./CodeDeploy";
 
 function plan(over: Partial<CodeDeployPlan> = {}): CodeDeployPlan {
   return {
@@ -125,7 +125,8 @@ describe("Code tab → Deploy", () => {
     await act(async () => finish({ command: "npm run deploy -- --env staging", exit: -1, output: "uploading\n", cut: false }));
     expect(await screen.findByText("Deploy stopped.")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Stop" })).toBeNull();
-    const output = screen.getByRole("log", { name: "Deploy output" });
+    const output = screen.getByRole("region", { name: "Deploy output" });
+    expect(output).toHaveAttribute("aria-live", "off");
     expect(output).toHaveTextContent("uploading");
     expect(output).toHaveAttribute("tabindex", "0");
   });
@@ -166,7 +167,7 @@ describe("Code tab → Deploy", () => {
     expect(api.codeRunStop).toHaveBeenCalledTimes(1);
     await run.finish(2, "upload failed\n");
     expect(await screen.findByRole("status")).toHaveTextContent(/^Deploy exited with 2\.$/);
-    expect(screen.getByRole("log", { name: "Deploy output" })).toHaveTextContent("upload failed");
+    expect(screen.getByRole("region", { name: "Deploy output" })).toHaveTextContent("upload failed");
   });
 
   it("a deploy that fails after an earlier one was stopped shows its own exit code", async () => {
@@ -212,5 +213,116 @@ describe("Code tab → Deploy", () => {
     expect(await screen.findByRole("status")).toHaveTextContent(/^The run could not be stopped\.$/);
     await run.finish(1, "upload failed\n");
     expect(await screen.findByRole("status")).toHaveTextContent(/^Deploy exited with 1\.$/);
+  });
+
+  it("enables Deploy when Settings turns it on after mount or when the Code tab becomes shown again", async () => {
+    api.codeDeployPlan.mockResolvedValue(plan({ deployEnabled: false, command: "", blocked: DEPLOY_OFF }));
+    const view = render(<CodeDeploy shown={true} projectKey="/home/user/repo-a" />);
+    const button = await screen.findByRole("button", { name: "Deploy" });
+    expect(button).toBeDisabled();
+
+    api.codeDeployPlan.mockResolvedValue(plan({ deployEnabled: true, command: "npm run deploy", blocked: null }));
+    act(() => notifyDeployPlanChanged());
+    await waitFor(() => expect(button).toBeEnabled());
+    expect((button as HTMLButtonElement).disabled).toBe(false);
+
+    // Turning off then re-showing the kept-mounted tab picks up the flip back to enabled too.
+    api.codeDeployPlan.mockResolvedValue(plan({ deployEnabled: false, command: "", blocked: DEPLOY_OFF }));
+    view.rerender(<CodeDeploy shown={false} projectKey="/home/user/repo-a" />);
+    view.rerender(<CodeDeploy shown={true} projectKey="/home/user/repo-a" />);
+    await waitFor(() => expect((button as HTMLButtonElement).disabled).toBe(true));
+
+    api.codeDeployPlan.mockResolvedValue(plan({ deployEnabled: true, command: "npm run deploy", blocked: null }));
+    view.rerender(<CodeDeploy shown={false} projectKey="/home/user/repo-a" />);
+    view.rerender(<CodeDeploy shown={true} projectKey="/home/user/repo-a" />);
+    await waitFor(() => expect((button as HTMLButtonElement).disabled).toBe(false));
+  });
+
+  it("offers Try again on initial load failure and enables Deploy once reload succeeds", async () => {
+    api.codeDeployPlan.mockRejectedValueOnce("Deploy config unreadable");
+    render(<CodeDeploy />);
+    expect(await screen.findByRole("status")).toHaveTextContent("Deploy config unreadable");
+    const retry = screen.getByRole("button", { name: "Try again" });
+    expect((screen.getByRole("button", { name: "Deploy" }) as HTMLButtonElement).disabled).toBe(true);
+
+    api.codeDeployPlan.mockResolvedValueOnce(plan({ deployEnabled: true, command: "npm run deploy" }));
+    await userEvent.click(retry);
+    await waitFor(() =>
+      expect((screen.getByRole("button", { name: "Deploy" }) as HTMLButtonElement).disabled).toBe(false),
+    );
+    expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
+  });
+
+  it("refetches deploy state when projectKey switches projects", async () => {
+    api.codeDeployPlan.mockResolvedValueOnce(plan({ deployEnabled: true, command: "npm run deploy" }));
+    const view = render(<CodeDeploy shown={true} projectKey="/home/user/repo-a" />);
+    const button = await screen.findByRole("button", { name: "Deploy" });
+    expect((button as HTMLButtonElement).disabled).toBe(false);
+
+    api.codeDeployPlan.mockResolvedValueOnce(plan({ deployEnabled: false, command: "", blocked: DEPLOY_OFF }));
+    view.rerender(<CodeDeploy shown={true} projectKey="/home/user/repo-b" />);
+    await waitFor(() => expect((button as HTMLButtonElement).disabled).toBe(true));
+    expect(screen.getByText(DEPLOY_OFF)).toBeInTheDocument();
+  });
+
+  it("batches streamed chunks per animation frame, caps the live tail at ~200 KB, and shows full output at the end", async () => {
+    let emit: (chunk: { text: string }) => void = () => {};
+    api.onCodeDeployRun.mockImplementationOnce(async (cb) => {
+      emit = cb;
+      return () => {};
+    });
+    let finish: (result: { command: string; exit: number; output: string; cut: boolean }) => void = () => {};
+    api.codeDeployRun.mockImplementationOnce(() => new Promise((done) => (finish = done)));
+
+    const rafQueue: FrameRequestCallback[] = [];
+    const rafSpy = vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      rafQueue.push(cb);
+      return rafQueue.length;
+    });
+    const cancelSpy = vi.spyOn(window, "cancelAnimationFrame").mockImplementation(() => {});
+
+    try {
+      let renders = 0;
+      render(
+        <Profiler id="deploy" onRender={() => { renders += 1; }}>
+          <CodeDeploy />
+        </Profiler>,
+      );
+      await userEvent.click(await screen.findByRole("button", { name: "Deploy" }));
+      await screen.findByRole("button", { name: "Stop" });
+      const beforeChunks = renders;
+
+      // Emit 40 chunks totaling >240 KB within a single animation frame.
+      const chunkText = "A".repeat(6_000) + "\n";
+      act(() => {
+        for (let i = 0; i < 40; i++) {
+          emit({ text: `${String(i).padStart(2, "0")}:${chunkText}` });
+        }
+      });
+      // Batched: no intermediate render happened before requestAnimationFrame flushed.
+      expect(renders).toBe(beforeChunks);
+      expect(rafQueue.length).toBe(1);
+
+      act(() => {
+        const frame = rafQueue.shift();
+        frame?.(16);
+      });
+      // One React render for all 40 chunks.
+      expect(renders).toBe(beforeChunks + 1);
+
+      const liveOutput = screen.getByRole("region", { name: "Deploy output" });
+      expect(screen.queryByRole("log")).toBeNull();
+      expect(liveOutput).toHaveAttribute("aria-live", "off");
+      expect(liveOutput.textContent!.length).toBeLessThanOrEqual(LIVE_LOG_MAX_BYTES);
+      expect(liveOutput.textContent).toContain("39:");
+
+      const fullOutput = "START-MARKER\n" + "B".repeat(250_000) + "\nEND-MARKER";
+      await act(async () => finish({ command: "npm run deploy -- --env staging", exit: 0, output: fullOutput, cut: false }));
+      expect(await screen.findByText("Deploy finished.")).toBeInTheDocument();
+      expect(screen.getByRole("region", { name: "Deploy output" }).textContent).toBe(fullOutput);
+    } finally {
+      rafSpy.mockRestore();
+      cancelSpy.mockRestore();
+    }
   });
 });

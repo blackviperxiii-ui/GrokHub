@@ -1169,6 +1169,13 @@ fn decide_inspect_inner(
     if crate::code_panel::app_wide_local_only(config_dir) {
         local_gate.offline_switch = true;
     }
+    // Settings preferred model: force every surface onto the local home (and
+    // block online escape). Setting offline opens the offline:local pick so a
+    // cold start still loads the pin instead of pausing with no_route.
+    if super::local_sidecar::preferred_set(config_dir) {
+        local_gate.offline_switch = true;
+        local_gate.offline = true;
+    }
     local_gate.connector_malformed =
         super::session_metrics::malformed_over_threshold(config_dir, call.session)
             || super::session_metrics::malformed_over_threshold(config_dir, call.episode);
@@ -1283,6 +1290,11 @@ fn decide_inspect_inner(
         chat_local_fits_beside_code,
         code_surface,
         loaded_local_model: loaded_local_model_owned.as_deref(),
+        fleet_gpu_available: !retry
+            && !code_local_only
+            && !call.adult
+            && !gaming_guard
+            && super::fleet_compute::client_should_use_fleet_gpu(),
     };
     inspect(&input);
     let mut route = Router::choose(&input, &reg, &profiles, &table, now_ms);
@@ -2196,6 +2208,57 @@ fn app_written(text: &str) -> bool {
     TAGS.iter().any(|tag| t.starts_with(tag))
 }
 
+/// Whether this computer's model can take a turn an online model refused:
+/// the same guards the outage fallback to the local model uses (local not
+/// benched, no game holding it, chat able to sit beside the Code model).
+pub(crate) fn refusal_local_room(
+    dir: &Path,
+    class: &str,
+    session: &str,
+    code_local_only: bool,
+    user_bench: &super::user_bench::UserBench,
+) -> super::refusal_retry::LocalRoom {
+    use super::refusal_retry::LocalRoom;
+    if !super::local::available() {
+        return LocalRoom::Missing;
+    }
+    if user_bench.blocks_local()
+        || (super::auto_route::is_active(code_local_only) && super::gaming::is_active())
+    {
+        return LocalRoom::Blocked;
+    }
+    if is_chat_surface(
+        class,
+        session,
+        "",
+        code_local_only,
+        super::voice_route::active_reply_pref(dir),
+        super::voice_route::session_active(),
+    ) && super::local_sidecar::code_holds_sidecar()
+        && !super::local_resident::can_fit_chat_beside_code(dir)
+    {
+        return LocalRoom::Blocked;
+    }
+    LocalRoom::Ready
+}
+
+/// Rule id on a step that runs here because an online model refused the task.
+pub(crate) const REFUSAL_LOCAL_RULE: &str = "refusal:local_retry";
+
+/// An online refusal [`stream_routed`] is answering again on this computer's
+/// model: kept so a failed local answer still ends the turn on the refusal,
+/// as the chat showed it, and logged against the route that refused.
+struct Refused {
+    err: ClientError,
+    /// Its text already showed.
+    streamed: bool,
+    /// The reply guard that held its text.
+    guard: nyx_core::adult_guard::ReplyGuard,
+    /// The online model that refused, and whether it is a provider's.
+    model: String,
+    on_provider: bool,
+}
+
 /// The single helper every native model call goes through: the router picks
 /// the effort (for a listed class), the request is sent with it, and the route
 /// record logs what was sent.
@@ -2333,6 +2396,31 @@ pub fn stream_routed(
         active_decision.send_model(&req.model)
     };
     let mut active_effort = effort;
+    // A task an online model refused stays on this computer's model for the
+    // rest of the task (released when the top-level turn ends).
+    let mut refusal_note_due = false;
+    if !active_on_device
+        && !background
+        && super::refusal_retry::enabled()
+        && super::refusal_retry::held(&req.conversation_id)
+        && refusal_local_room(
+            &dir,
+            class,
+            &req.conversation_id,
+            code_local_only,
+            &user_bench,
+        ) == super::refusal_retry::LocalRoom::Ready
+    {
+        active_on_device = true;
+        active_on_provider = false;
+        active_model = super::local::live_tier().to_string();
+        active_decision
+            .route
+            .rule_ids
+            .push(REFUSAL_LOCAL_RULE.into());
+        refusal_note_due = super::refusal_retry::take_note_due(&req.conversation_id);
+        note_here(class, &req.conversation_id, true, must_stay);
+    }
     // A local tier has no effort menu, so the router picks none for it; the
     // sidecar maps the turn's own effort onto what the model's template renders.
     sent.effort = if active_on_device {
@@ -2418,6 +2506,8 @@ pub fn stream_routed(
     let mut last_fail_rule: Option<&'static str> = None;
     let mut emitted_fallback_msg = false;
     let mut short_retried = false;
+    // The refusal this call is answering again here.
+    let mut refused: Option<Refused> = None;
     let mut out = Err(ClientError::Protocol("no route".into()));
     for attempt in 0..5 {
         if active_on_device {
@@ -2444,15 +2534,152 @@ pub fn stream_routed(
                     super::local::LOCAL_FALLBACK_MSG.into(),
                 ));
             }
-            let step_out = super::local::serve_request_noting(class, &sent, cancel, &mut || {
-                if !class.trim().starts_with("background:") {
-                    sink(StreamEvent::ReasoningDelta(
-                        super::local_live::loading_note(Some(reason)),
-                    ));
+            // The one quiet line a refused task shows: which local model
+            // answers it. It stands in for the loading note.
+            if refusal_note_due {
+                sink(StreamEvent::ReasoningDelta(super::refusal_retry::note(
+                    super::refusal_retry::local_model_name(&dir).as_deref(),
+                )));
+            }
+            let mut fleet_streamed = false;
+            let step_out = super::local::serve_request_streaming(
+                class,
+                &sent,
+                cancel,
+                &mut |ev| match ev {
+                    None => {
+                        if !class.trim().starts_with("background:") && !refusal_note_due {
+                            sink(StreamEvent::ReasoningDelta(
+                                super::local_live::loading_note(Some(reason)),
+                            ));
+                        }
+                    }
+                    Some(delta) => {
+                        if !delta.is_empty() {
+                            fleet_streamed = true;
+                            super::adult::guard(
+                                &mut reply,
+                                &mut *sink,
+                                StreamEvent::TextDelta(delta.to_string()),
+                            );
+                        }
+                    }
+                },
+            );
+            let step_out = match (step_out, refused.take()) {
+                // The local model answered: the refusal's text leaves the chat.
+                (Ok(turn), Some(r)) => {
+                    if r.streamed {
+                        sink(StreamEvent::DraftDropped);
+                    }
+                    Ok(turn)
                 }
-            });
+                // It couldn't: the turn ends on the refusal, as the chat showed
+                // it, logged against the online model that refused; the local
+                // error is logged against the local model.
+                (Err(e), Some(r)) if !matches!(e, ClientError::Cancelled) => {
+                    failed_hops.push((active_model.clone(), e, started.elapsed()));
+                    reply = r.guard;
+                    active_model = r.model;
+                    active_on_device = false;
+                    active_on_provider = r.on_provider;
+                    Err(r.err)
+                }
+                (step_out, _) => step_out,
+            };
+            if let Err(err) = step_out {
+                if active_model == super::local::FLEET_GPU_ROUTE_ID
+                    && !matches!(err, ClientError::Cancelled)
+                    && attempt < 4
+                {
+                    if fleet_streamed {
+                        sink(StreamEvent::DraftDropped);
+                        reply = nyx_core::adult_guard::ReplyGuard::default();
+                    }
+                    let retry_now = nyx_core::now_ms();
+                    let next_dec = decide_retry(&dir, &call, retry_now);
+                    let cand_model = next_dec.send_model(&req.model);
+                    let cand_local = next_dec.on_device();
+                    let cand_provider = next_dec.on_provider() && !cand_local;
+                    let cand_dest = if cand_local {
+                        nyx_core::adult_guard::Dest::Local
+                    } else if cand_provider {
+                        super::providers::dest(&dir, &cand_model)
+                    } else {
+                        nyx_core::adult_guard::Dest::Xai
+                    };
+                    let offline_now = nyx_core::offline::enabled()
+                        || matches!(
+                            super::connectivity::state(),
+                            super::connectivity::NetState::Offline
+                        );
+                    let dec_ok = !next_dec.paused()
+                        && !user_bench.matches_model(&cand_model)
+                        && cand_model != active_model
+                        && (cand_local
+                            || (!offline_now && !super::adult::to_local(&sent.input, cand_dest)));
+                    let next = if dec_ok {
+                        Some((
+                            cand_model,
+                            next_dec.send_effort(req.effort.as_deref()),
+                            cand_local,
+                            cand_provider,
+                            Some(next_dec),
+                        ))
+                    } else if !offline_now
+                        && !must_stay
+                        && allow_cross_provider_failover
+                    {
+                        outage_stand_in(&dir, &call, retry_now)
+                            .filter(|m| {
+                                !tried.contains(m)
+                                    && !user_bench.matches_model(m)
+                                    && !super::adult::to_local(&sent.input, super::providers::dest(&dir, m))
+                            })
+                            .map(|stand_in| (stand_in, active_effort.clone(), false, true, None))
+                    } else {
+                        None
+                    }
+                    .or_else(|| {
+                        (!user_bench.blocks_local() && super::local::on_device_installed_ready()).then(|| {
+                            (
+                                super::local::live_tier().to_string(),
+                                sent.effort.clone(),
+                                true,
+                                false,
+                                None,
+                            )
+                        })
+                    });
+                    if let Some((next_model, next_effort, next_on_device, next_on_provider, next_dec)) =
+                        next
+                    {
+                        super::handoff::note_switch(&req.conversation_id, &active_model, &next_model, &err);
+                        last_fail_rule = Some(super::handoff::stop_rule(&err));
+                        switch_line(&mut *sink, &err);
+                        failed_hops.push((active_model.clone(), err, started.elapsed()));
+                        active_model = next_model;
+                        active_effort = next_effort;
+                        active_on_device = next_on_device;
+                        active_on_provider = next_on_provider;
+                        short_retried = false;
+                        if let Some(d) = next_dec {
+                            active_decision = d;
+                        }
+                        sent.model = active_model.clone();
+                        sent.effort = if active_on_device {
+                            active_effort.clone().or_else(|| req.effort.clone())
+                        } else {
+                            active_effort.clone()
+                        };
+                        continue;
+                    }
+                }
+                out = Err(err);
+                break;
+            }
             if let Ok(turn) = &step_out {
-                if !turn.text.is_empty() {
+                if !fleet_streamed && !turn.text.is_empty() {
                     super::adult::guard(
                         &mut reply,
                         &mut *sink,
@@ -2465,6 +2692,22 @@ pub fn stream_routed(
         }
         tried.push(active_model.clone());
         let mut streamed = false;
+        // A content-filter stop is a refusal only when a local retry is ready
+        // for it; otherwise the reply keeps what it streamed.
+        let _filter = super::refusal_retry::FilterRetries::set(
+            attempt < 4
+                && super::refusal_retry::enabled()
+                && super::refusal_retry::plan(
+                    true,
+                    refusal_local_room(
+                        &dir,
+                        class,
+                        &req.conversation_id,
+                        code_local_only,
+                        &user_bench,
+                    ),
+                ) == super::refusal_retry::Plan::RetryLocal,
+        );
         let step_out = if active_on_provider {
             let span_id = format!("{}:{now}:{attempt}", req.conversation_id);
             super::providers::stream_model(
@@ -2533,6 +2776,65 @@ pub fn stream_routed(
                         }
                         out = Err(ClientError::Cancelled);
                         break;
+                    }
+                }
+                // An online refusal re-runs here, with the same request,
+                // even though no outage rule would move it.
+                if matches!(err, ClientError::Refused { .. }) && !cancel.is_cancelled() {
+                    // Only a top-level task's own step keeps a hold or a
+                    // no-local note: its scope's end clears them.
+                    let keeps_refusal_state = !background
+                        && !in_helper()
+                        && super::refusal_retry::scoped(&req.conversation_id);
+                    let room = refusal_local_room(
+                        &dir,
+                        class,
+                        &req.conversation_id,
+                        code_local_only,
+                        &user_bench,
+                    );
+                    match super::refusal_retry::plan(true, room) {
+                        super::refusal_retry::Plan::RetryLocal if attempt < 4 => {
+                            if keeps_refusal_state {
+                                super::refusal_retry::hold(&req.conversation_id);
+                                refusal_note_due =
+                                    super::refusal_retry::take_note_due(&req.conversation_id);
+                            }
+                            let local = super::local::live_tier().to_string();
+                            super::handoff::note_switch(
+                                &req.conversation_id,
+                                &active_model,
+                                &local,
+                                &err,
+                            );
+                            last_fail_rule = Some(super::handoff::stop_rule(&err));
+                            refused = Some(Refused {
+                                err,
+                                streamed,
+                                guard: std::mem::take(&mut reply),
+                                model: std::mem::replace(&mut active_model, local),
+                                on_provider: active_on_provider,
+                            });
+                            active_on_device = true;
+                            active_on_provider = false;
+                            active_decision
+                                .route
+                                .rule_ids
+                                .push(REFUSAL_LOCAL_RULE.into());
+                            sent.model = active_model.clone();
+                            sent.effort = active_effort.clone().or_else(|| req.effort.clone());
+                            super::adult::unlock_local(&mut sent.input);
+                            note_here(class, &req.conversation_id, true, must_stay);
+                            if asks_route {
+                                let n = route_note(&active_model, sent.effort.as_deref(), true);
+                                super::ask::add_route_note(&mut sent.input, &n);
+                            }
+                            continue;
+                        }
+                        super::refusal_retry::Plan::NoLocal if keeps_refusal_state => {
+                            super::refusal_retry::note_refused_without_local(&req.conversation_id);
+                        }
+                        _ => {}
                     }
                 }
                 let retryable = attempt < 4

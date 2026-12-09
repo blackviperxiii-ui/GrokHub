@@ -312,9 +312,14 @@ describe("Code tab", () => {
     api.codeDiff.mockResolvedValue({ path: "src/a.rs", text: "-old\n+new\n", cut: false });
     render(<Code shown onOpenSettings={() => {}} />);
     expect(await screen.findByText(/On beta → origin\/beta · 1 ahead, 0 behind/)).toBeInTheDocument();
+    expect(screen.queryByRole("group", { name: "Diff layout" })).toBeNull();
+    const list = screen.getByRole("list", { name: "Changed files" });
+    expect(list.parentElement).toHaveClass("code-split", "code-split-single");
     await userEvent.click(screen.getByRole("button", { name: /src\/a\.rs/ }));
     expect(api.codeDiff).toHaveBeenCalledWith("src/a.rs");
     expect(await screen.findByLabelText("Diff of src/a.rs")).toHaveTextContent("+new");
+    expect(screen.getByRole("group", { name: "Diff layout" })).toBeInTheDocument();
+    expect(list.parentElement).not.toHaveClass("code-split-single");
   });
 
   it("Refresh reads the open diff again", async () => {
@@ -724,6 +729,9 @@ describe("Code tab", () => {
     unmount();
 
     render(<Code shown onOpenSettings={() => {}} />);
+    expect(await screen.findByRole("button", { name: /src\/a\.rs/ })).toBeInTheDocument();
+    expect(screen.queryByRole("group", { name: "Diff layout" })).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: /src\/a\.rs/ }));
     expect(await screen.findByRole("button", { name: "Split" })).toHaveAttribute("aria-pressed", "true");
   });
 
@@ -959,7 +967,7 @@ describe("Code tab", () => {
     Object.assign(window, { __TAURI_INTERNALS__: {} });
     api.codeRepo.mockResolvedValue(repo({ files: [] }));
     render(<Code shown onOpenSettings={() => {}} />);
-    expect(await screen.findByRole("button", { name: "README.md" })).toBeInTheDocument();
+    expect(await screen.findByRole("tab", { name: "README.md" })).toBeInTheDocument();
     expect(api.codeFilesList.mock.calls).toEqual([[""]]);
     // A file made outside the app.
     api.codeFilesList.mockResolvedValue({
@@ -968,7 +976,7 @@ describe("Code tab", () => {
       more: false,
     });
     await userEvent.click(screen.getByRole("button", { name: "Refresh" }));
-    expect(await screen.findByRole("button", { name: "made-outside.txt" })).toBeInTheDocument();
+    expect(await screen.findByRole("tab", { name: "made-outside.txt" })).toBeInTheDocument();
     expect(api.codeFilesList.mock.calls).toEqual([[""], [""]]);
   });
 
@@ -1108,11 +1116,11 @@ describe("Code tab", () => {
     api.codeRepo.mockResolvedValue(repo({ files: [] }));
     render(<Code shown onOpenSettings={() => {}} />);
     const handle = screen.getByRole("separator", { name: "Resize agent and editor" });
-    expect(handle).toHaveAttribute("aria-valuenow", "62");
+    expect(handle).toHaveAttribute("aria-valuenow", "50");
     handle.focus();
     await userEvent.keyboard("{ArrowLeft}");
-    expect(Number(localStorage.getItem("code.agentWidthPct"))).toBe(60);
-    expect(handle).toHaveAttribute("aria-valuenow", "60");
+    expect(Number(localStorage.getItem("code.agentWidthPct"))).toBe(48);
+    expect(handle).toHaveAttribute("aria-valuenow", "48");
   });
 
   it("shows the agent window beside the workspace, with the folder its session works in", async () => {
@@ -1513,5 +1521,16 @@ describe("Code tab", () => {
     await userEvent.click(runBtn);
     await waitFor(() => expect(api.codeTestRun).toHaveBeenCalledTimes(1));
     expect(document.querySelectorAll(".code-tests .cta")).toHaveLength(1);
+  });
+
+  it("keeps Editor toolbar buttons quiet so the canvas dominates and uses cta for error recovery", async () => {
+    api.codeRepo.mockRejectedValueOnce("repo offline").mockResolvedValueOnce(repo());
+    render(<Code shown onOpenSettings={() => {}} />);
+    const retry = await screen.findByRole("button", { name: "Try again" });
+    expect(retry).toHaveClass("cta");
+    await userEvent.click(retry);
+    const reviewBtn = await screen.findByRole("button", { name: "Ask the agent to review" });
+    expect(reviewBtn).toHaveClass("quiet");
+    expect(screen.getByRole("button", { name: "Refresh" })).toHaveClass("quiet");
   });
 });

@@ -1,10 +1,12 @@
 import { describe, expect, it } from "vitest";
 import RAW_CSS from "./styles.css?raw";
+import RAW_DESK_CSS from "./nyx-desk.css?raw";
 import { DOCK_MIN_WIDTH, SIDE_MIN_WIDTH } from "./NyxDock";
 
 // A Windows checkout reads the file with CRLF; the multi-line selectors
 // below are matched with LF.
 const CSS = RAW_CSS.replace(/\r\n/g, "\n");
+const DESK_CSS = RAW_DESK_CSS.replace(/\r\n/g, "\n");
 
 /** The body of every top-level `@media` block whose query is exactly `query`. */
 function mediaBlocks(sheet: string, query: string): string[] {
@@ -80,8 +82,8 @@ describe("styles.css concentric nested radii", () => {
   });
 
   it("derives nested menu item radii from outer − pad − border", () => {
-    expect(rule(CSS, ".nyx-desk-menu {")).toContain("--r-outer: var(--radius-menu);");
-    expect(rule(CSS, ".nyx-desk-menu button {")).toContain(nested);
+    expect(rule(DESK_CSS, ".nyx-desk-menu {")).toContain("--r-outer: var(--radius-menu);");
+    expect(rule(DESK_CSS, ".nyx-desk-menu button {")).toContain(nested);
     expect(rule(CSS, ".feed-menu {")).toContain("--r-outer: var(--radius-menu);");
     expect(rule(CSS, ".feed-menu button {")).toContain(nested);
     expect(rule(CSS, ".board-menu {")).toContain("--r-outer: var(--radius-menu);");
@@ -103,7 +105,17 @@ describe("styles.css OS-dark fallback", () => {
   it("matches the Ops Dark theme", () => {
     const fallback = block(':root:not([data-theme="light"])');
     const ops = block(':root[data-theme="dark"],\n:root[data-theme="ops-dark"]');
-    for (const name of ["--bg", "--panel", "--text", "--muted", "--danger", "--danger-text"]) {
+    for (const name of [
+      "--bg",
+      "--panel",
+      "--raised",
+      "--text",
+      "--muted",
+      "--accent",
+      "--field-border",
+      "--danger",
+      "--danger-text",
+    ]) {
       expect(resolve(fallback, name), name).toBe(resolve(ops, name));
     }
   });
@@ -155,6 +167,11 @@ describe("styles.css views rail and top bar", () => {
     expect(row).toContain("flex-direction: row;");
     expect(row).toContain("flex-wrap: nowrap;");
     expect(row).not.toMatch(/overflow/);
+
+    const h740 = mediaBlocks(CSS, "(max-height: 740px)").find((b) => b.includes(".app {")) ?? "";
+    expect(rule(h740, ".app {")).toContain("var(--tabbar-space, 0px)");
+    const h500 = mediaBlocks(CSS, "(max-height: 500px)").find((b) => b.includes(".app {")) ?? "";
+    expect(rule(h500, ".app {")).toContain("var(--tabbar-space, 0px)");
   });
 
   it("opens Chat's right column at the widths NyxDock.tsx uses", () => {
@@ -185,17 +202,20 @@ describe("styles.css views rail and top bar", () => {
     expect(rule(phone, ".composer-ghost-wrap {")).toContain("flex: 1 0 100%;");
   });
 
-  it("keeps the composer glow steady outside the motion gate, and breathes on another property", () => {
+  it("keeps the composer glow steady outside the motion gate, and breathes via opacity", () => {
     const bare = CSS.replace(/\/\*[\s\S]*?\*\//g, "");
     // Outside any @media: the steady light that stays under reduced motion.
     expect(rule(bare, ".composer.glowing .composer-ghost-wrap::before {")).toBe(
       ".composer.glowing .composer-ghost-wrap::before { opacity: 0.75; }",
     );
     expect(rule(bare, ".composer-ghost-wrap::before {")).toContain("transition: opacity var(--t-base) var(--ease-out);");
-    // The breath moves filter, never opacity, so the fade in and out still runs.
+    expect(rule(bare, ".composer-ghost-wrap::before {")).toContain(
+      "box-shadow: 0 0 18px 2px color-mix(in srgb, var(--red) 55%, transparent);",
+    );
+    // Breath is compositor opacity on the same pseudo (0.75↔0.45); shadow stays static.
     const breath = bare.slice(bare.indexOf("@keyframes composer-glow {"));
     expect(breath.slice(0, breath.indexOf("}\n}") + 3).replace(/\s+/g, " ")).toBe(
-      "@keyframes composer-glow { from { filter: opacity(1); } to { filter: opacity(0.6); } }",
+      "@keyframes composer-glow { from { opacity: 0.75; } to { opacity: 0.45; } }",
     );
     // A narrow Code tab scrolls edge to edge, so the embedded glow stays off the sides.
     const narrow = mediaBlocks(CSS, "(max-width: 899px)").find((b) => b.includes(".chat.embedded")) ?? "";
@@ -281,5 +301,58 @@ describe("styles.css Code tab layout", () => {
     expect(rule(CSS, ".code-editor-host .cm-editor.cm-focused {")).toBe(
       ".code-editor-host .cm-editor.cm-focused { outline: none; }",
     );
+    expect(rule(CSS, ".code-editor-host .cm-panel.cm-search {")).toBe(
+      ".code-editor-host .cm-panel.cm-search { background: var(--bg); color: var(--text); font-family: inherit; }",
+    );
+    expect(rule(CSS, ".code-editor-host .cm-searchMatch {")).toBe(
+      ".code-editor-host .cm-searchMatch { background: color-mix(in srgb, var(--steel) 35%, transparent); }",
+    );
+  });
+
+  it("keeps Home skeleton bars fixed-height in column tiles and disables animation for reduced motion", () => {
+    expect(rule(CSS, ".home-tile.skeleton .skeleton-line.wide {")).toBe(
+      ".home-tile.skeleton .skeleton-line.wide { flex: 0 0 auto; width: 100%; }",
+    );
+    const reduced = mediaBlocks(CSS, "(prefers-reduced-motion: reduce)").find((b) =>
+      b.includes(".skeleton .skeleton-line"),
+    );
+    expect(reduced).toBeTruthy();
+    expect(reduced).toContain("animation: none;");
+    expect(
+      rule(CSS, ':root[data-reduce-motion="true"] .skeleton .skeleton-line,\n:root[data-reduce-motion="true"] .skeleton .skeleton-block {'),
+    ).toContain("animation: none;");
+  });
+});
+
+describe("styles.css forced-colors", () => {
+  const forced = () => {
+    const blocks = mediaBlocks(CSS, "(forced-colors: active)");
+    const hit = blocks.find((b) => b.includes(".badge") && b.includes(".toggle"));
+    if (!hit) throw new Error("missing forced-colors block for toggles/badges");
+    return hit;
+  };
+
+  it("keeps focus, toggles, switches and badges on system colors", () => {
+    const block = forced();
+    expect(rule(block, ":is(button, a[href], summary, input, textarea, select, [tabindex]):focus-visible {")).toBe(
+      ":is(button, a[href], summary, input, textarea, select, [tabindex]):focus-visible { outline: 2px solid Highlight; outline-offset: 2px; }",
+    );
+    expect(rule(block, ".toggle,\n  .switch button,\n  label.switch input[type=\"checkbox\"][role=\"switch\"] {")).toBe(
+      '.toggle, .switch button, label.switch input[type="checkbox"][role="switch"] { border: 2px solid ButtonText; background: Canvas; color: ButtonText; }',
+    );
+    expect(
+      rule(
+        block,
+        ".toggle[aria-checked=\"true\"],\n  .switch button[aria-pressed=\"true\"],\n  label.switch input[type=\"checkbox\"][role=\"switch\"]:checked {",
+      ),
+    ).toBe(
+      '.toggle[aria-checked="true"], .switch button[aria-pressed="true"], label.switch input[type="checkbox"][role="switch"]:checked { background: Highlight; border-color: Highlight; color: HighlightText; }',
+    );
+    expect(rule(block, ".badge,\n  .work-badge,\n  .notice-badge,\n  .mods-badge {")).toBe(
+      ".badge, .work-badge, .notice-badge, .mods-badge { border: 1px solid CanvasText; color: CanvasText; background: Canvas; }",
+    );
+    expect(block).toContain("CanvasText");
+    expect(block).toContain("ButtonText");
+    expect(block).toContain("Highlight");
   });
 });

@@ -197,7 +197,7 @@ impl Runner for RealRunner {
         env: &[(&str, String)],
         timeout: Duration,
     ) -> Result<String, String> {
-        let mut cmd = std::process::Command::new(program);
+        let mut cmd = nyx_core::proc_util::command(program);
         cmd.args(args);
         for (key, value) in env {
             cmd.env(key, value);
@@ -207,7 +207,7 @@ impl Runner for RealRunner {
     }
 
     fn launch(&self, program: &str, args: &[String]) -> Result<(), String> {
-        let mut child = std::process::Command::new(program)
+        let mut child = nyx_core::proc_util::command(program)
             .args(args)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())

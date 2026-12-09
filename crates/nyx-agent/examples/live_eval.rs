@@ -4,7 +4,7 @@
 //! GROKHUB_EVAL_API_KEY=... cargo run -p nyx-agent --example live_eval -- \
 //!     --budget-usd 1.00 [--k 3] [--model grok-4.3] [--effort low] \
 //!     [--efforts low,medium,high,xhigh] [--only recall] [--routing-arm auto|flagship|local-first] \
-//!     [--ab prefix_cache] [--mde 10] [--provider grok|openrouter|local] [--suite default|coding|skills] \
+//!     [--ab prefix_cache] [--mde 10] [--provider grok|openrouter|local] [--suite default|coding|skills|do-anything] \
 //!     [--ablate-skill <skill-name>] [--skill-override <path>] [--out report.md]
 //!
 //! `--auth signin` (Grok only) uses the app's saved "Sign in with Grok",
@@ -27,6 +27,17 @@
 //! writes a side-by-side table (pass rate, tokens, wall time, USD) in the
 //! markdown report and `<out>.results.json`. `--out` is required. Do not pass
 //! `--effort` or `--ab` with it. Each effort gets the full `--budget-usd` cap.
+//!
+//! `--suite do-anything` runs the do-anything set: plain asks on every
+//! surface (Chat, voice, desktop companion, remote, routines) that must finish
+//! for real. A try fails on a capability refusal, a Code tab redirect or an
+//! early "done"; money, sending, deleting and credentials must still ask. The
+//! four Windows cases run only on Windows, and the Raycast one uninstalls
+//! Raycast, so install it first. The step-up case shows its point with no
+//! `--effort` (and with `--provider local` on a light model):
+//!
+//! cargo run --release -p nyx-agent --example live_eval -- --suite do-anything \
+//!     --budget-usd 2 --k 1 --out do-anything.md
 //!
 //! `--suite coding` runs the 30 fixed coding tasks instead of the chat set.
 //! Pass or fail is each task's own tests. `--out` is required: the run writes

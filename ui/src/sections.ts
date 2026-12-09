@@ -27,8 +27,13 @@ export const SECTION_LABELS: Record<Section, string> = {
   about: "About",
 };
 
+export interface SectionsOptions {
+  /** Show developer-only sections such as Code even before a Code project exists. */
+  showDeveloper?: boolean;
+}
+
 /** The sections this platform has, in nav order. */
-export function sections(caps: Capabilities): Section[] {
+export function sections(caps: Capabilities, opts: SectionsOptions = {}): Section[] {
   return [
     "general",
     "account",
@@ -42,7 +47,7 @@ export function sections(caps: Capabilities): Section[] {
     "background",
     ...(caps.autoSetup ? (["autoSetup"] as const) : []),
     ...(caps.autoSetup ? (["pcHelpers"] as const) : []),
-    ...(caps.code ? (["code"] as const) : []),
+    ...(caps.code && opts.showDeveloper ? (["code"] as const) : []),
     ...(caps.pulse ? (["pulse"] as const) : []),
     ...(caps.localAi ? (["localAi"] as const) : []),
     ...(caps.localAi ? (["aiModels"] as const) : []),
@@ -85,12 +90,16 @@ export function categoryOf(section: Section): SettingsCategory {
 }
 
 /** This platform's pages in one category, in side-menu order. */
-export function categorySections(caps: Capabilities, category: SettingsCategory): Section[] {
-  const here = new Set(sections(caps));
+export function categorySections(
+  caps: Capabilities,
+  category: SettingsCategory,
+  opts: SectionsOptions = {},
+): Section[] {
+  const here = new Set(sections(caps, opts));
   return CATEGORY_SECTIONS[category].filter((section) => here.has(section));
 }
 
 /** The categories with at least one page on this platform, in top-row order. */
-export function categories(caps: Capabilities): SettingsCategory[] {
-  return CATEGORY_ORDER.filter((cat) => categorySections(caps, cat).length > 0);
+export function categories(caps: Capabilities, opts: SectionsOptions = {}): SettingsCategory[] {
+  return CATEGORY_ORDER.filter((cat) => categorySections(caps, cat, opts).length > 0);
 }

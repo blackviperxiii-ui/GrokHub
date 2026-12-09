@@ -62,6 +62,9 @@ export interface Settings {
   grokCliProxy?: boolean;
   /** True while the unofficial Grok CLI proxy is auto-paused for 24h. */
   grokCliProxyPaused?: boolean;
+  /** Settings → Local AI → retry refused online tasks on the local model
+   * (on by default). Missing from an older desktop, which reads as on. */
+  retryRefusedLocally?: boolean;
   /** Billing team / blocked status line from returned xAI metadata only. */
   billingNote?: string | null;
 }
@@ -132,8 +135,8 @@ export const CORE_ONLY: Capabilities = {
   library: false,
 };
 
-/** The web app gets chat, memory, automations, connectors and Pulse. */
-export const WEB: Capabilities = { ...CORE_ONLY, pulse: true, remote: true };
+/** The web app gets chat, memory, automations, connectors, Pulse and scoped voice. */
+export const WEB: Capabilities = { ...CORE_ONLY, voice: true, pulse: true, remote: true };
 
 export function getCapabilities(): Promise<Capabilities> {
   if (!inShell()) return Promise.resolve(WEB);
@@ -471,6 +474,10 @@ export function setGrokCliProxy(on: boolean): Promise<Settings> {
   return invoke<Settings>("set_grok_cli_proxy", { on });
 }
 
+export function setRetryRefusedLocally(on: boolean): Promise<Settings> {
+  return invoke<Settings>("set_retry_refused_locally", { on });
+}
+
 export function saveDockLayout(layout: DockLayout): Promise<Settings> {
   return invoke<Settings>("save_dock_layout", { layout });
 }
@@ -660,9 +667,12 @@ export interface HeardWords {
 }
 
 /** Push to talk: one WAV (base64) to text for the draft, heard with the
- * engine `conversationId` needs. Never sends. */
+ * engine `conversationId` needs (bounded on the phone companion). Never sends. */
 export function transcribe(wav: string, conversationId?: string | null): Promise<HeardWords> {
-  return invoke<HeardWords>("transcribe", { wav, conversationId: conversationId ?? null });
+  return invoke<HeardWords>(inShell() ? "transcribe" : "transcribe_remote", {
+    wav,
+    conversationId: conversationId ?? null,
+  });
 }
 
 /** What the open mic heard, as voice mode's backend reports it. */
@@ -740,9 +750,12 @@ export function voiceReplyHush(): Promise<void> {
 }
 
 /** One piece of the reply as speech, in the chat's voice, with the engine
- * `conversationId` needs. */
+ * `conversationId` needs (bounded on the phone companion). */
 export function voiceSpeak(text: string, conversationId?: string | null): Promise<Spoken> {
-  return invoke<Spoken>("voice_speak", { text, conversationId: conversationId ?? null });
+  return invoke<Spoken>(inShell() ? "voice_speak" : "speak_remote", {
+    text,
+    conversationId: conversationId ?? null,
+  });
 }
 
 /** Auto picks every voice source; Local only keeps them all on this computer. */
@@ -778,6 +791,9 @@ export interface WakeWordPage {
   defaultProfile: string;
   phase: string;
   voiceBusy: boolean;
+  allowInGames: boolean;
+  gameMuted: boolean;
+  listeningActive: boolean;
   defaultPhrases: string[];
   defaultStop: string[];
   privacy: string;
@@ -790,8 +806,10 @@ export type WakeWordAct =
   | { kind: "setStopPhrases"; phrases: string[] }
   | { kind: "setRoutes"; routes: WakeWordRoute[] }
   | { kind: "setDefaultProfile"; profileId: string }
+  | { kind: "setAllowInGames"; on: boolean }
   | { kind: "arm" }
   | { kind: "disarm" }
+  | { kind: "endTurn" }
   | { kind: "setVoiceBusy"; busy: boolean };
 
 export interface WakeWordFeedResult {
@@ -1021,9 +1039,8 @@ export interface ChatTab {
   main: boolean;
   archivedAt?: number;
   deletedAt?: number;
+  project?: string;
 }
-
-export type HangoutMode = "talk" | "type";
 
 /** Live tabs under the title bar (not archived, not soft-deleted). */
 export function listChatTabs(): Promise<ChatTab[]> {
@@ -1070,14 +1087,6 @@ export function chatTabRestoreDeleted(id: string): Promise<ChatTab> {
 /** Clear chat: deletes the chat, or on Main swaps in an empty Main and returns it. */
 export function clearChat(id: string): Promise<Transcript | null> {
   return invoke<Transcript | null>("clear_chat", { id });
-}
-
-export function getHangoutMode(): Promise<HangoutMode> {
-  return invoke<HangoutMode>("get_hangout_mode");
-}
-
-export function setHangoutMode(mode: HangoutMode): Promise<HangoutMode> {
-  return invoke<HangoutMode>("set_hangout_mode", { mode });
 }
 
 /** A chat export on disk (src-tauri/src/export.rs). Open and Show in folder
@@ -1547,6 +1556,10 @@ export function editMemoryRow(id: string, text: string): Promise<MemoryNotes> {
 
 export function forgetMemoryRow(id: string): Promise<MemoryNotes> {
   return invoke<MemoryNotes>("forget_memory_row", { id });
+}
+
+export function undoForgetMemoryRow(id: string): Promise<MemoryNotes> {
+  return invoke<MemoryNotes>("undo_forget_memory_row", { id });
 }
 
 export function approveMemoryRow(id: string): Promise<MemoryNotes> {
@@ -2303,9 +2316,19 @@ export function imagineImage(name: string): Promise<string> {
   return invoke<string>("imagine_image", { name });
 }
 
+/** A cached ~256 px thumbnail of a gallery picture, by its bare name. */
+export function imagineThumb(name: string): Promise<string> {
+  return invoke<string>("imagine_thumb", { name });
+}
+
 /** A picture a chat's tool made, as a data URL. Only the app's media folders are read. */
 export function chatPicture(path: string): Promise<string> {
   return invoke<string>("chat_picture", { path });
+}
+
+/** A cached ~256 px thumbnail of a chat picture, as a data URL. */
+export function chatPictureThumb(path: string): Promise<string> {
+  return invoke<string>("chat_picture_thumb", { path });
 }
 
 /** A picture or short video a chat's tool made, as a data URL. */
@@ -3233,6 +3256,13 @@ export interface LocalAiConfig {
   ownFiles: string[];
   /** Model files whose notice was read. */
   noticeSeen: string[];
+  /** Catalog id or .gguf path to force-load. Empty string is Auto. */
+  preferredModel: string;
+}
+
+export interface LocalModelChoice {
+  id: string;
+  name: string;
 }
 
 export interface LocalModelRow {
@@ -3340,6 +3370,24 @@ export interface LocalAiView {
   localUse: LocalUse;
   /** Tidy typos on this computer. */
   tidy: LocalTidy;
+  /** Installed models for the preferred-model selector. */
+  modelChoices: LocalModelChoice[];
+  /** Short name for the forced-mode chip when preferred is set. */
+  forcedLabel: string | null;
+  /** Last failed preferred-model load; cleared on Auto or a good load. */
+  loadError: string | null;
+  /** Preferred model is loading right now. */
+  loadingModel: boolean;
+  /** Quiet badge when this weak client borrows a paired host's GPU. */
+  hostGpu?: HostGpuBadge | null;
+}
+
+/** Quiet badge when a paired weak client borrows a T2+ Fleet host's GPU. */
+export interface HostGpuBadge {
+  hubId: string;
+  hubName: string;
+  tier: string;
+  model: string;
 }
 
 /** Use Local AI on this computer: on or off, and its line. */
@@ -3379,9 +3427,14 @@ export type LocalDrafterEvent = {
   message: string | null;
 };
 
-/** Reads the hardware, so it can take a moment. */
+/** Reads the hardware profile (uses disk cache when fresh). */
 export function getLocalAi(): Promise<LocalAiView> {
   return invoke<LocalAiView>("get_local_ai");
+}
+
+/** Forces a full hardware rescan and refreshes the cache. */
+export function rescanLocalAi(): Promise<LocalAiView> {
+  return invoke<LocalAiView>("rescan_local_ai");
 }
 
 export function saveLocalAi(config: LocalAiConfig): Promise<LocalAiView> {
@@ -3398,6 +3451,11 @@ export function checkModelFile(path: string): Promise<LocalFileRow> {
 
 export function setLocalKeepLoaded(on: boolean): Promise<LocalAiView> {
   return invoke<LocalAiView>("set_local_keep_loaded", { on });
+}
+
+/** Empty string restores Auto. A non-empty id or path force-loads that model. */
+export function setLocalPreferred(preferred: string): Promise<LocalAiView> {
+  return invoke<LocalAiView>("set_local_preferred", { preferred });
 }
 
 export function setLocalDynamic(on: boolean): Promise<LocalAiView> {
@@ -3426,7 +3484,8 @@ export type LibraryRowState =
   | "downloading"
   | "downloaded"
   | "inUse"
-  | "wontRun";
+  | "wontRun"
+  | "notSafe";
 
 export interface LibraryRow {
   id: string;
@@ -3442,6 +3501,14 @@ export interface LibraryRow {
 export interface LibraryQueueOffer {
   ids: string[];
   line: string;
+  /** One line per lineup goal when present (best-lineup panel). */
+  roles?: string[];
+  /** GPU / VRAM / pick reason for the best-lineup panel. */
+  reason?: string | null;
+  /** Free space on the install drive, next to Download everything. */
+  freeDisk?: string | null;
+  /** Why Download everything is disabled (won't fit on disk). */
+  blocked?: string | null;
 }
 
 export interface LibraryTab {
@@ -3451,13 +3518,23 @@ export interface LibraryTab {
   all: LibraryQueueOffer | null;
 }
 
+/** Fitting alternative model offered when a row cannot safely download. */
+export interface SuggestedAlternative {
+  id: string;
+  name: string;
+  line: string;
+}
+
 /** Why a model's last download stopped; it shows under that model's row. */
 export interface LibraryRowError {
   /** free space, checksum read, download, verify or engine. */
   step: string;
   message: string;
-  /** The step, plus free and needed space when space is why. */
+  /** The step, plus free and needed space when space is why, or "Not safe, skipped". */
   detail: string;
+  notSafe?: boolean;
+  snippet?: string | null;
+  alternative?: SuggestedAlternative | null;
 }
 
 export interface LibraryStatus {
@@ -3500,6 +3577,11 @@ export function downloadModels(ids: string[]): Promise<LibraryView> {
 
 export function pauseModelDownloads(): Promise<void> {
   return invoke<void>("pause_model_downloads");
+}
+
+/** Stops the running catalog download and deletes its partial file. */
+export function cancelModelDownloads(): Promise<void> {
+  return invoke<void>("cancel_model_downloads");
 }
 
 export function removeLibraryModel(id: string): Promise<LibraryView> {
@@ -3583,6 +3665,13 @@ export function onLocalDrafterEvent(
   return subscribe<LocalDrafterEvent>("local-ai-drafter", handler);
 }
 
+/** One reachable network address and its QR code (src-tauri/src/remote.rs). */
+export interface WebAccessTarget {
+  label: string;
+  url: string;
+  qrSvg: string;
+}
+
 /** Settings → Web access (src-tauri/src/remote.rs). */
 export interface WebAccess {
   on: boolean;
@@ -3592,6 +3681,12 @@ export interface WebAccess {
   links: string[];
   /** SHA-256 of the HTTPS certificate, `AB:CD:…`; empty while off. */
   fingerprint: string;
+  /** One-scan QR code SVG for the primary link; empty while off. */
+  qrSvg?: string;
+  /** Named pairing targets (LAN first, then Tailscale / other networks). */
+  targets?: WebAccessTarget[];
+  /** True when non-loopback LAN binds are opted in (`allowLanListeners`). */
+  lanAllowed?: boolean;
 }
 
 export function getWebAccess(): Promise<WebAccess> {
@@ -3600,6 +3695,14 @@ export function getWebAccess(): Promise<WebAccess> {
 
 export function setWebAccess(on: boolean): Promise<WebAccess> {
   return invoke<WebAccess>("set_web_access", { on });
+}
+
+export function getLanListeners(): Promise<boolean> {
+  return invoke<boolean>("get_lan_listeners");
+}
+
+export function setLanListeners(allow: boolean): Promise<boolean> {
+  return invoke<boolean>("set_lan_listeners", { allow });
 }
 
 /** A browser paired with Web access right now (src-tauri/src/remote_devices.rs). */
@@ -3614,7 +3717,19 @@ export interface PairedBrowser {
   chats: number;
 }
 
-/** The Devices page; desktop only, kept in memory only. */
+/** A phone or browser granted a revocable persistent token ("Remember this phone"). */
+export interface RememberedDevice {
+  /** Server device id used to revoke with `forgetDevice`. */
+  id: string;
+  /** The browser and its system, like "Safari on iPhone". */
+  name: string;
+  /** Unix ms when remembered. */
+  pairedAt: number;
+  /** Unix ms of last authenticated call or stream. */
+  lastUsed: number;
+}
+
+/** The Devices page; desktop only. Ephemeral browsers stay in memory; remembered phones are hashed on disk. */
 export interface Devices {
   /** This computer's name. */
   computer: string;
@@ -3624,13 +3739,20 @@ export interface Devices {
   lan: string;
   /** The most recently used first. */
   browsers: PairedBrowser[];
+  /** Remembered phones with persistent tokens. */
+  remembered?: RememberedDevice[];
 }
 
 export function getDevices(): Promise<Devices> {
   return invoke<Devices>("get_devices");
 }
 
-/** Signs out every browser: a new pairing code ends every pairing. */
+/** Revokes one remembered phone token immediately (`401`). */
+export function forgetDevice(id: string): Promise<Devices> {
+  return invoke<Devices>("forget_device", { id });
+}
+
+/** Signs out every browser and forgets remembered phones. */
 export function forgetAllDevices(): Promise<Devices> {
   return invoke<Devices>("forget_all_devices");
 }
@@ -3642,6 +3764,14 @@ export interface SharePeer {
   name: string;
   /** Unix ms; 0 before its first call. */
   lastSeen: number;
+  /** True while sharing is on and a recent heartbeat landed. */
+  online?: boolean;
+}
+
+/** A VPN / overlay address under Other networks. */
+export interface OtherNetwork {
+  label: string;
+  address: string;
 }
 
 /** Devices → Start share (src-tauri/src/hub_share.rs); desktop only. */
@@ -3652,10 +3782,21 @@ export interface Share {
   code: string;
   /** What the other computer opens, without the code; empty while off. */
   address: string;
+  /** Tailscale / VPN join addresses; empty when none or while off. */
+  otherNetworks: OtherNetwork[];
   /** With no code while on: true when a computer paired with it, false when
    * it stopped working some other way (wrong guesses burned it). */
   pairedSinceCode: boolean;
   peers: SharePeer[];
+  /** Optional user-configured Cloudflare Tunnel URL while sharing + away-from-home are on. */
+  tunnelUrl?: string | null;
+}
+
+/** A nearby share found on LAN mDNS or Tailscale when away-from-home is enabled. */
+export interface NearbyShare {
+  name: string;
+  address: string;
+  transport?: string | null;
 }
 
 export function getShare(): Promise<Share> {
@@ -3672,6 +3813,16 @@ export function stopShare(): Promise<Share> {
 
 export function newShareCode(): Promise<Share> {
   return invoke<Share>("new_share_code");
+}
+
+/** Nearby Fleet shares on the LAN (src-tauri nearby_shares). */
+export function nearbyShares(): Promise<NearbyShare[]> {
+  return invoke<NearbyShare[]>("nearby_shares");
+}
+
+/** Address and code for the Sharing Copy button. */
+export function shareCopyText(address: string, code: string): string {
+  return `${address} ${code}`;
 }
 
 /** A phone or computer paired as a companion (src-tauri/src/companions.rs). */
@@ -3836,6 +3987,8 @@ export interface HubJoin {
   lastSentAt: number | null;
   /** Why the last send failed; null after one that worked. */
   lastError: string | null;
+  /** Quiet badge when borrowing a paired host's GPU. */
+  hostGpu?: HostGpuBadge | null;
 }
 
 export function getHubJoin(): Promise<HubJoin> {
@@ -3843,12 +3996,114 @@ export function getHubJoin(): Promise<HubJoin> {
 }
 
 /** Pair with another computer's Start share address and code, then send this computer's card. */
-export function joinHub(address: string, code: string): Promise<HubJoin> {
-  return invoke<HubJoin>("join_hub", { address, code });
+export function joinHub(
+  address: string,
+  code: string,
+  cfAccess?: { clientId: string; clientSecret: string },
+): Promise<HubJoin> {
+  return invoke<HubJoin>("join_hub", {
+    address,
+    code,
+    cfAccessId: cfAccess?.clientId ?? null,
+    cfAccessSecret: cfAccess?.clientSecret ?? null,
+  });
 }
 
 export function leaveHub(): Promise<HubJoin> {
   return invoke<HubJoin>("leave_hub");
+}
+
+/** Quiet link status for one paired remote hub (src-tauri/src/hub_join.rs). */
+export interface FleetLink {
+  hubId: string;
+  hubName: string;
+  address: string;
+  transport: string;
+  status: "connected" | "reconnecting" | "offline";
+  lastSeenAt: number | null;
+  lastError: string | null;
+  usingHostGpu?: boolean;
+  lastSyncAt?: number | null;
+  lastSyncError?: string | null;
+  syncState?: "idle" | "synced" | "offline_queued" | "paused" | "error";
+  quarantinedSkills?: string[];
+}
+
+/** Optional background link service status (src-tauri/src/fleet_service/mod.rs). */
+export interface FleetServiceView {
+  serviceInstalled: boolean;
+  closeToTray: boolean;
+}
+
+export function getFleetLinks(): Promise<FleetLink[]> {
+  return invoke<FleetLink[]>("get_fleet_links");
+}
+
+export function syncFleetPeer(hubId: string): Promise<FleetLink[]> {
+  return invoke<FleetLink[]>("sync_fleet_peer", { hubId });
+}
+
+export function unpairFleetPeer(hubId: string): Promise<FleetLink[]> {
+  return invoke<FleetLink[]>("unpair_fleet_peer", { hubId });
+}
+
+export function unpairSharePeer(peerId: string): Promise<Share> {
+  return invoke<Share>("unpair_share_peer", { peerId });
+}
+
+export function getFleetService(): Promise<FleetServiceView> {
+  return invoke<FleetServiceView>("get_fleet_service");
+}
+
+export function setFleetService(on: boolean): Promise<FleetServiceView> {
+  return invoke<FleetServiceView>("set_fleet_service", { on });
+}
+
+export interface TailscaleClientStatus {
+  installed: boolean;
+  running: boolean;
+  selfDnsName: string | null;
+  selfIps: string[];
+  onlinePeers: number;
+}
+
+export interface WarpClientStatus {
+  installed: boolean;
+  connected: boolean;
+  mode: string | null;
+  organization: string | null;
+  privateIps: string[];
+}
+
+export interface CloudflaredStatus {
+  installed: boolean;
+  version: string | null;
+}
+
+export interface RemoteFleetView {
+  awayFromHome: boolean;
+  offlineBlocked: boolean;
+  tailscale: TailscaleClientStatus;
+  cloudflareWarp: WarpClientStatus;
+  cloudflared: CloudflaredStatus;
+  tunnelEnabled: boolean;
+  tunnelHostname: string | null;
+  hubIngressPreview: string | null;
+  noToolsHint: string | null;
+  tailscaleUrl: string;
+  cloudflareUrl: string;
+}
+
+export function getRemoteFleetStatus(): Promise<RemoteFleetView> {
+  return invoke<RemoteFleetView>("get_remote_fleet_status");
+}
+
+export function setAwayFromHome(on: boolean): Promise<RemoteFleetView> {
+  return invoke<RemoteFleetView>("set_away_from_home", { on });
+}
+
+export function setCloudflareTunnel(enabled: boolean, hostname: string | null): Promise<RemoteFleetView> {
+  return invoke<RemoteFleetView>("set_cloudflare_tunnel", { enabled, hostname });
 }
 
 /** The chat's device glance (src-tauri/src/hub_share.rs); desktop only. */
@@ -3891,11 +4146,18 @@ export interface PluginRow {
   installedSha?: string;
 }
 
+export interface PluginActionResult {
+  ok: boolean;
+  note: string;
+}
+
 export interface PluginPage {
   rows: PluginRow[];
   marketUrl: string;
   /** What the last action did, or why it failed. */
   note: string;
+  /** Typed outcome from plugin actions; absent on initial load. */
+  result?: PluginActionResult | null;
 }
 
 export interface PluginEntry {
@@ -3937,6 +4199,7 @@ export interface DiagnosticsPreview {
 }
 
 export interface DiagnosticsSaved {
+  token: string;
   path: string;
   status: string;
 }
@@ -4554,6 +4817,14 @@ export interface UpdateView {
 
 /** Emitted when the background check (every 2 hours) finds an update. */
 export const UPDATE_EVENT = "update://available";
+/** Emitted as a shell update downloads, finishes, or fails. */
+export const UPDATE_PROGRESS_EVENT = "update://progress";
+
+export type ShellUpdatePhase =
+  | { kind: "idle" }
+  | { kind: "downloading"; version: string; pct: number | null }
+  | { kind: "ready"; version: string }
+  | { kind: "failed"; version?: string | null; note: string };
 
 export function getUpdateStatus(): Promise<UpdateView> {
   return invoke<UpdateView>("get_update_status");
@@ -4567,15 +4838,30 @@ export function checkShellUpdate(): Promise<UpdateView> {
   return invoke<UpdateView>("check_shell_update");
 }
 
-/** Downloads, verifies and installs the update, then restarts into it. */
+/** Downloads and verifies the update in the background; does not restart. */
 export function installShellUpdate(): Promise<void> {
   return invoke<void>("install_shell_update");
+}
+
+export function getShellUpdatePhase(): Promise<ShellUpdatePhase> {
+  return invoke<ShellUpdatePhase>("get_shell_update_phase");
+}
+
+/** Installs the staged update and restarts into it. */
+export function restartShellUpdate(): Promise<void> {
+  return invoke<void>("restart_shell_update");
 }
 
 export function onUpdateAvailable(
   handler: (view: UpdateView) => void,
 ): Promise<UnlistenFn> {
   return subscribe<UpdateView>(UPDATE_EVENT, handler);
+}
+
+export function onShellUpdateProgress(
+  handler: (phase: ShellUpdatePhase) => void,
+): Promise<UnlistenFn> {
+  return subscribe<ShellUpdatePhase>(UPDATE_PROGRESS_EVENT, handler);
 }
 
 /** The Skills page (src-tauri/src/skills.rs), including read-only built-in vstack skills. */
@@ -4766,6 +5052,63 @@ export function installLibraryPack(
   packId: string,
 ): Promise<SkillLibraryInstall> {
   return invoke<SkillLibraryInstall>("install_library_pack", { packId });
+}
+
+export type StoreEntryKind = "skill" | "skill_pack" | "knowledge_pack";
+
+export interface StoreCatalogItem {
+  id: string;
+  kind: StoreEntryKind;
+  name: string;
+  description: string;
+  version: string;
+  license: string;
+  sizeBytes: number;
+  sizeLabel: string;
+  minTier: string;
+  category: string;
+  tags: string[];
+  author: string;
+  skills: string[];
+  safetyStatus: "verified" | "blocked";
+  safetyNote: string;
+  installed: boolean;
+  installedVersion?: string;
+  updateAvailable: boolean;
+  canRollback: boolean;
+  diskBlocked: boolean;
+  diskReason?: string;
+}
+
+export interface StoreCatalogPage {
+  catalogVersion: number;
+  freeDiskMb?: number;
+  categories: string[];
+  tiers: string[];
+  items: StoreCatalogItem[];
+}
+
+export interface StoreActionOutcome {
+  page: SkillPage;
+  library: SkillLibraryPage;
+  store: StoreCatalogPage;
+  note: string;
+}
+
+export function getStoreCatalog(): Promise<StoreCatalogPage> {
+  return invoke<StoreCatalogPage>("get_store_catalog");
+}
+
+export function installStoreItem(id: string): Promise<StoreActionOutcome> {
+  return invoke<StoreActionOutcome>("install_store_item", { id });
+}
+
+export function rollbackStoreItem(id: string): Promise<StoreActionOutcome> {
+  return invoke<StoreActionOutcome>("rollback_store_item", { id });
+}
+
+export function removeStoreItem(id: string): Promise<StoreActionOutcome> {
+  return invoke<StoreActionOutcome>("remove_store_item", { id });
 }
 
 /** Confirm dialog for `loadout://skill/install?identifier=`. */
@@ -5128,7 +5471,7 @@ export interface Behavior {
   autocomplete: boolean;
   /** Soft light around the composer while a reply comes in. */
   composerGlow: boolean;
-  /** A few next steps to tap, under the box, on Home and after replies. */
+  /** A few next steps to tap under the chat header, on Home and after replies. */
   suggestions: boolean;
   /** Quiet hours for automations as HH:MM; both empty is none. */
   quietStart: string;
@@ -5214,6 +5557,8 @@ export interface PrivacyPage {
   offlineOnly: boolean;
   /** An on-device model can take the chat while Offline only is on. */
   localReady: boolean;
+  /** Settings → Local AI preferred model label when not Auto. */
+  forcedLocal?: string | null;
   /** "3 calls sent off-device this week". */
   sent: string;
   /** The same count as a number; null while the log is sealed and the keyring
@@ -5252,6 +5597,11 @@ export function openFilesFolder(): Promise<void> {
 /** The folder picker; the page as it is after (unchanged when closed). */
 export function changeFilesFolder(): Promise<PrivacyPage> {
   return invoke<PrivacyPage>("change_files_folder");
+}
+
+/** Generic OS folder picker for Settings fields; `null` when closed. */
+export function pickFolder(title?: string): Promise<string | null> {
+  return invoke<string | null>("pick_folder", { title: title ?? null });
 }
 
 /** Settings → Background (src-tauri/src/background.rs). */
@@ -6206,6 +6556,8 @@ export interface CodeFileListing {
   path: string;
   entries: CodeFileEntry[];
   more: boolean;
+  /** Total entries in the folder when known from the backend. */
+  total?: number;
 }
 
 export interface CodeFileText {
@@ -6216,8 +6568,15 @@ export interface CodeFileText {
 }
 
 /** One folder of the project (desktop app only). */
-export function codeFilesList(path: string): Promise<CodeFileListing> {
-  return invoke<CodeFileListing>("code_files_list", { path });
+export function codeFilesList(path: string, offset?: number, limit?: number): Promise<CodeFileListing> {
+  if (offset === undefined && limit === undefined) {
+    return invoke<CodeFileListing>("code_files_list", { path });
+  }
+  return invoke<CodeFileListing>("code_files_list", {
+    path,
+    ...(offset !== undefined ? { offset } : {}),
+    ...(limit !== undefined ? { limit } : {}),
+  });
 }
 
 /** A text file of the project, for the editor (desktop app only). */
@@ -6637,6 +6996,7 @@ export interface AiWebSearch {
   /** Why searches can't use the saved SearXNG URL; empty when they can. */
   searxngProblem: string;
   braveKeySet: boolean;
+  openrouterWebSearch?: boolean;
 }
 
 export interface AiBenchedRow {
@@ -6768,8 +7128,17 @@ export function revokeAiPremium(id: string): Promise<AiModelsView> {
   return invoke<AiModelsView>("revoke_ai_premium", { id });
 }
 
-export function saveWebSearch(backend: string, searxngUrl: string): Promise<AiModelsView> {
-  return invoke<AiModelsView>("save_web_search", { backend, searxngUrl });
+export function saveWebSearch(
+  backend: string,
+  searxngUrl: string,
+  openrouterWebSearch?: boolean,
+): Promise<AiModelsView> {
+  return invoke<AiModelsView>(
+    "save_web_search",
+    openrouterWebSearch === undefined
+      ? { backend, searxngUrl }
+      : { backend, searxngUrl, openrouterWebSearch },
+  );
 }
 
 /** An empty key removes the saved one. */
@@ -6957,4 +7326,19 @@ export function nyxLook(args: { tool?: string; mood?: Mood }): Promise<(NyxLook 
 /** Settings → Personality's picture paths, by preset id. Desktop only. */
 export function nyxTiles(ids: string[]): Promise<Record<string, string>> {
   return invoke<Record<string, string>>("nyx_tiles", { ids });
+}
+
+/** Alert emitted over SSE when a run finishes or needs the user's attention. */
+export interface RemoteAlert {
+  id: string;
+  kind: "needs_you" | "run_done" | "automation_done";
+  title: string;
+  body: string;
+  conversationId?: string | null;
+  url?: string;
+}
+
+/** Private local/Tailscale alert stream for Needs-you prompts and finished runs. */
+export function onRemoteAlert(handler: (alert: RemoteAlert) => void): Promise<UnlistenFn> {
+  return subscribe<RemoteAlert>("remote://alert", handler);
 }

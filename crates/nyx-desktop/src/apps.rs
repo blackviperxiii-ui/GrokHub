@@ -204,7 +204,7 @@ mod linux {
 
     /// Run one launcher with no shell. `Ok(None)` when the program is missing.
     fn run(program: &str, args: &[&str]) -> Result<Option<()>, String> {
-        let mut child = match Command::new(program)
+        let mut child = match nyx_core::proc_util::command(program)
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())

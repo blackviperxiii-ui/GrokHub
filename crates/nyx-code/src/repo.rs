@@ -14,7 +14,7 @@ use serde::Serialize;
 use std::ffi::OsStr;
 use std::io::Read;
 use std::path::{Component, Path};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 /// The most diff text one file sends to the window.
 pub const DIFF_CAP: usize = 256 * 1024;
@@ -64,7 +64,7 @@ pub(crate) fn git_env(
     args: &[&str],
     env: &[(&str, &OsStr)],
 ) -> Result<(i32, String), String> {
-    let mut c = Command::new("git");
+    let mut c = nyx_core::proc_util::command("git");
     c.arg("-c")
         .arg("core.fsmonitor=false")
         .arg("-c")

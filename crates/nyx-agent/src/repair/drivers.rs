@@ -385,8 +385,10 @@ pub fn driver_plan(
     rollback: Option<&Rollback>,
     game_running: bool,
 ) -> Result<FixPlan, DriverBlock> {
-    if os == Os::Windows {
-        return Err(DriverBlock::Windows);
+    match os {
+        Os::Windows => return Err(DriverBlock::Windows),
+        Os::Mac => return Err(DriverBlock::Unsupported),
+        Os::Linux => {}
     }
     if game_running {
         return Err(DriverBlock::GameRunning);
@@ -704,14 +706,14 @@ mod tests {
             false,
         )
         .unwrap();
-        assert_eq!(plan.steps[0].command, "pkexec pacman -Su --noconfirm");
+        assert_eq!(plan.steps[0].command, "pacman -Su --noconfirm");
         assert_eq!(plan.what, "Update your driver (nvidia-utils 560.35.03-1 to 565.57.01-1), then ask you to restart so it loads.");
         assert!(plan.steps[0].elevated);
         assert_ne!(plan.steps[0].class, StepClass::HardFloor);
         let undo = driver_rollback_plan(finding(), &v, &back, false).unwrap();
         assert_eq!(
             undo.steps[0].command,
-            "pkexec pacman -U --noconfirm /var/cache/pacman/pkg/nvidia-utils-560.35.03-1-x86_64.pkg.tar.zst"
+            "pacman -U --noconfirm /var/cache/pacman/pkg/nvidia-utils-560.35.03-1-x86_64.pkg.tar.zst"
         );
         let apt = vec![VerifiedDriver {
             pkg: "nvidia-driver-550".into(),
@@ -731,14 +733,14 @@ mod tests {
         .unwrap();
         assert_eq!(
             plan.steps[0].command,
-            "pkexec apt-get install --only-upgrade -y nvidia-driver-550=550.127.05-0ubuntu1"
+            "apt-get install --only-upgrade -y nvidia-driver-550=550.127.05-0ubuntu1"
         );
         assert_eq!(
             driver_rollback_plan(finding(), &apt, &apt_back, false)
                 .unwrap()
                 .steps[0]
                 .command,
-            "pkexec apt-get install -y --allow-downgrades nvidia-driver-550=550.120-0ubuntu1"
+            "apt-get install -y --allow-downgrades nvidia-driver-550=550.120-0ubuntu1"
         );
         assert_eq!(
             driver_plan(finding(), Os::Windows, None, &v, Some(&back), false).unwrap_err(),

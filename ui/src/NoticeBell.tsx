@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
+import { Tooltip } from "./features/floating/Tooltip";
 import { useDismiss } from "./ui";
 import { noticeAge, shownText, unreadBadge, type Notice, type Notices } from "./notices";
 
@@ -21,7 +22,11 @@ export function NoticeBell({
   now?: number;
 }) {
   const [open, setOpen] = useState(false);
-  const bell = useDismiss<HTMLDivElement>(open, () => setOpen(false));
+  const toggleRef = useRef<HTMLButtonElement>(null);
+  const bell = useDismiss<HTMLDivElement>(open, (reason) => {
+    setOpen(false);
+    if (reason === "escape") toggleRef.current?.focus();
+  });
   const badge = unreadBadge(notices.unread);
   // The clock for "5 min ago", read each time the menu opens.
   const [clock, setClock] = useState(() => Date.now());
@@ -30,36 +35,38 @@ export function NoticeBell({
 
   return (
     <div ref={bell} className="notice-bell">
-      <button
-        type="button"
-        className="notice-toggle"
-        aria-label={label}
-        title={label}
-        aria-expanded={open}
-        onClick={() => {
-          if (!open) {
-            setClock(Date.now());
-            onOpen();
-          }
-          setOpen((o) => !o);
-        }}
-      >
-        <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" focusable="false">
-          <path
-            d="M12 3a6 6 0 0 0-6 6v3.2L4.6 15a1 1 0 0 0 .9 1.5h13a1 1 0 0 0 .9-1.5L18 12.2V9a6 6 0 0 0-6-6Zm-2.5 15a2.5 2.5 0 0 0 5 0"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="1.8"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-          />
-        </svg>
-        {badge && (
-          <span className="notice-badge" aria-hidden="true">
-            {badge}
-          </span>
-        )}
-      </button>
+      <Tooltip label={label}>
+        <button
+          ref={toggleRef}
+          type="button"
+          className="notice-toggle"
+          aria-label={label}
+          aria-expanded={open}
+          onClick={() => {
+            if (!open) {
+              setClock(Date.now());
+              onOpen();
+            }
+            setOpen((o) => !o);
+          }}
+        >
+          <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" focusable="false">
+            <path
+              d="M12 3a6 6 0 0 0-6 6v3.2L4.6 15a1 1 0 0 0 .9 1.5h13a1 1 0 0 0 .9-1.5L18 12.2V9a6 6 0 0 0-6-6Zm-2.5 15a2.5 2.5 0 0 0 5 0"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.8"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+          </svg>
+          {badge && (
+            <span className="notice-badge" aria-hidden="true">
+              {badge}
+            </span>
+          )}
+        </button>
+      </Tooltip>
       {open && (
         <div className="notice-menu" role="region" aria-label="Notifications">
           <div className="notice-menu-head">

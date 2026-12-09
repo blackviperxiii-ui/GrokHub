@@ -614,7 +614,7 @@ pub fn server_log_path(binary: &Path) -> PathBuf {
 }
 
 fn llama_command(binary: &Path, args: &[String], token: &str) -> Command {
-    let mut cmd = Command::new(binary);
+    let mut cmd = nyx_core::proc_util::command(binary);
     // llama-server reads this from its child environment, not the process list.
     cmd.args(args).env("LLAMA_API_KEY", token);
     cmd
@@ -1361,6 +1361,7 @@ pub fn find_model(config_dir: &Path) -> Option<PathBuf> {
     nyx_core::brand::env_var_os_compat("NYX_LOCAL_MODEL", "GROKHUB_LOCAL_MODEL")
         .map(PathBuf::from)
         .filter(|p| p.is_file())
+        .or_else(|| resolve_preferred_file(config_dir))
         .or_else(|| resolve_model_file(config_dir))
 }
 
@@ -1480,30 +1481,28 @@ fn user_models_dir_for(config_dir: &Path) -> Option<PathBuf> {
     user_models_dir()
 }
 
+fn local_ai_json(config_dir: &Path) -> Option<serde_json::Value> {
+    let text = std::fs::read_to_string(config_dir.join("local_ai.json")).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
 /// Model files the user added in Settings → Local AI (`ownFiles` in
 /// `{config}/local_ai.json`) that are on disk and can be a chat model.
 pub fn own_files(config_dir: &Path) -> Vec<PathBuf> {
-    let text = match std::fs::read_to_string(config_dir.join("local_ai.json")) {
-        Ok(t) => t,
-        Err(_) => return Vec::new(),
-    };
-    let v: serde_json::Value = match serde_json::from_str(&text) {
-        Ok(v) => v,
-        Err(_) => return Vec::new(),
-    };
-    v.get("ownFiles")
-        .and_then(|x| x.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(serde_json::Value::as_str)
-                .map(|p| PathBuf::from(p.trim()))
-                .filter(|p| {
-                    p.extension()
-                        .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
-                        && p.is_file()
-                        && !helper_gguf(p)
-                })
-                .collect()
+    local_ai_json(config_dir)
+        .and_then(|v| {
+            v.get("ownFiles").and_then(|x| x.as_array()).map(|arr| {
+                arr.iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(|p| PathBuf::from(p.trim()))
+                    .filter(|p| {
+                        p.extension()
+                            .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+                            && p.is_file()
+                            && !helper_gguf(p)
+                    })
+                    .collect()
+            })
         })
         .unwrap_or_default()
 }
@@ -1513,9 +1512,115 @@ pub fn own_model(config_dir: &Path) -> Option<PathBuf> {
     own_files(config_dir).into_iter().next()
 }
 
+/// Settings → Local AI preferred model (catalog id or `.gguf` path). Empty /
+/// missing means Auto.
+pub fn preferred_model(config_dir: &Path) -> Option<String> {
+    local_ai_json(config_dir)
+        .and_then(|v| {
+            v.get("preferredModel")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+}
+
+/// True when Settings pins a model (not Auto).
+pub fn preferred_set(config_dir: &Path) -> bool {
+    preferred_model(config_dir).is_some()
+}
+
+/// Env override pins the home GGUF (`NYX_LOCAL_MODEL` / `GROKHUB_LOCAL_MODEL`).
+pub fn env_model_forced() -> bool {
+    nyx_core::brand::env_var_os_compat("NYX_LOCAL_MODEL", "GROKHUB_LOCAL_MODEL").is_some()
+}
+
+/// Home is pinned: env override or a Settings preferred model.
+pub fn home_forced(config_dir: &Path) -> bool {
+    env_model_forced() || preferred_set(config_dir)
+}
+
+/// Resolve a preferred catalog id or path to a GGUF on disk.
+pub fn resolve_preferred_file(config_dir: &Path) -> Option<PathBuf> {
+    let raw = preferred_model(config_dir)?;
+    let bare = raw
+        .strip_prefix(super::local::LOCAL_PREFIX)
+        .unwrap_or(raw.as_str());
+    let path = Path::new(bare);
+    if path.is_file()
+        && path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+        && !helper_gguf(path)
+    {
+        return Some(path.to_path_buf());
+    }
+    for (model, file) in on_disk(config_dir) {
+        if model.id == bare
+            || file == path
+            || file.file_name().and_then(|n| n.to_str()) == Some(bare)
+        {
+            return Some(file);
+        }
+    }
+    own_files(config_dir).into_iter().find(|p| {
+        *p == path || p.file_name().and_then(|n| n.to_str()) == Some(bare)
+    })
+}
+
+/// Installed chat models for the Settings selector: catalog id (or path) and
+/// display name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelChoice {
+    pub id: String,
+    pub name: String,
+}
+
+pub fn model_choices(config_dir: &Path) -> Vec<ModelChoice> {
+    let mut out: Vec<ModelChoice> = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for (model, path) in on_disk(config_dir) {
+        if seen.insert(model.id.to_string()) {
+            out.push(ModelChoice {
+                id: model.id.to_string(),
+                name: model.name.to_string(),
+            });
+        }
+        let _ = path;
+    }
+    for path in own_files(config_dir) {
+        let id = path.to_string_lossy().into_owned();
+        if seen.insert(id.clone()) {
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(id.as_str())
+                .to_string();
+            out.push(ModelChoice { id, name });
+        }
+    }
+    out
+}
+
+/// Short label for the forced-mode chip (`Local: <name>`), when preferred.
+pub fn preferred_label(config_dir: &Path) -> Option<String> {
+    let id = preferred_model(config_dir)?;
+    model_choices(config_dir)
+        .into_iter()
+        .find(|c| c.id == id || Path::new(&c.id) == Path::new(&id))
+        .map(|c| c.name)
+        .or_else(|| {
+            Path::new(&id)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::to_string)
+                .or(Some(id))
+        })
+}
+
 /// Auto's home model: downloads and added files scored on merit (size,
 /// published or measured speed), then the first `*.gguf` in the models
-/// folders. There is no picker.
+/// folders. Settings preferred and the env override win in [`find_model`].
 fn resolve_model_file(config_dir: &Path) -> Option<PathBuf> {
     let dirs = [
         user_models_dir_for(config_dir),
@@ -1579,16 +1684,22 @@ fn llama_server_name() -> &'static str {
     }
 }
 
-/// A GGUF that can't be the chat model: a catalog drafter or vision
-/// projector, or any `mmproj` file. Loading one as the model fails the start.
+/// A GGUF that can't be the chat model: any file of a catalog row that isn't
+/// a chat model (a drafter, vision projector, picture or voice model and its
+/// parts, such as a picture model's text encoder), or any `mmproj` file.
+/// Loading one as the model fails the start.
 pub fn helper_gguf(path: &Path) -> bool {
     use nyx_core::local_setup::{local_models, ModelKind};
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return false;
     };
+    let named = |file: &str| file.rsplit('/').next() == Some(name);
     name.to_ascii_lowercase().contains("mmproj")
         || local_models().iter().any(|m| {
-            matches!(m.kind, ModelKind::Drafter | ModelKind::VisionProjector) && m.owns_file(name)
+            !matches!(m.kind, ModelKind::Chat | ModelKind::Big)
+                && (named(m.file)
+                    || m.shards.iter().any(|s| named(s.file))
+                    || m.parts.iter().any(|p| named(p.file)))
         })
 }
 
@@ -2075,7 +2186,8 @@ fn load_for(
                 let ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
                 // A stand-in loaded another file than the one measured.
                 let cached = cached.filter(|_| model == measured);
-                let detail = super::local_warm::start_detail(name.as_deref(), cached);
+                let draft = side.launch.as_ref().and_then(|l| l.draft.as_deref());
+                let detail = super::local_warm::start_detail(name.as_deref(), cached, draft);
                 health::log_to(config_dir, "start", detail.as_deref(), Some(ms));
                 super::local_warm::note_loaded();
                 if let Some(a) = side.launch.clone() {
@@ -2127,8 +2239,7 @@ type Started = (
 );
 
 /// [`start`], and a smaller model on disk in its place when the start ran
-/// out of memory (one step) or the model and its drafter don't fit (smaller
-/// models until a pair fits). `home` is the Settings pick. Returns what
+/// out of memory (one step). `home` is the Settings pick. Returns what
 /// started, the model it loaded and why it stands in; a server that started
 /// keeps the models refused on the way. `vision` starts the model with its
 /// vision projector first ([`start_seeing`]).
@@ -2144,23 +2255,20 @@ fn start_or_stand_in(
     if vision {
         // Keep loaded and a forced file keep the pick: only it may load its
         // projector.
-        let pick_only = keep_loaded()
-            || nyx_core::brand::env_var_os_compat("NYX_LOCAL_MODEL", "GROKHUB_LOCAL_MODEL")
-                .is_some();
+        let pick_only = keep_loaded() || home_forced(config_dir);
         let (found, refused) = start_seeing(config_dir, home, &paths, planned, pick_only);
         holds = refused;
         if let Some(started) = found {
             return with_holds(started, holds);
         }
     }
-    let picked = paths.model.clone();
     let disk = on_disk(config_dir);
     let mut walk: Option<StandIn> = None;
     let mut refused = super::local_swap::Refusals::default();
     let mut started = start(&paths);
     while let Err(e) = &started {
-        // Heavy skills must not walk down to a weaker model after an OOM or
-        // pair-fit miss; the confirm card owns that choice.
+        // Heavy skills must not walk down to a weaker model after an OOM;
+        // the confirm card owns that choice.
         if super::local_swap::heavy_no_downgrade() {
             break;
         }
@@ -2168,24 +2276,15 @@ fn start_or_stand_in(
         let Some((model, why)) = next_step(e, &paths.model, &disk, oom_before) else {
             break;
         };
-        let hold = autoconfig::take_refusal(&paths.model)
-            .filter(|_| e.starts_with(autoconfig::PAIR_NO_ROOM))
-            .map_or(
-                super::local_swap::Hold::UntilUnload,
-                super::local_swap::Hold::Pair,
-            );
-        refused.models.push((paths.model.clone(), hold));
+        refused
+            .models
+            .push((paths.model.clone(), super::local_swap::Hold::UntilUnload));
         health::log_to(config_dir, health::start_failure(e), Some(e), None);
         walk = Some(why);
         let label = stand_in_label(&model, home, planned, walk);
         health::log_to(config_dir, "swap", Some(&swap_note(&model, label)), None);
         paths.model = model;
         started = start(&paths);
-    }
-    if let Err(e) = &started {
-        if e.starts_with(autoconfig::PAIR_NO_ROOM) {
-            started = Err(pair_no_room_error(&picked, e));
-        }
     }
     if let Ok(side) = started.as_mut() {
         note_pick_refused(home, &paths.model, &refused);
@@ -2336,42 +2435,20 @@ pub fn stand_in_for_refused(pick: &Path) -> Option<PathBuf> {
         .map(|(_, s)| s.clone())
 }
 
-/// The model to try after `failed` gave `err`, and why it stands in: a
-/// smaller model for a pair that doesn't fit, or one that ran out of memory.
-fn stand_in_for(
-    err: &str,
-    failed: &Path,
-    disk: &[(&'static LocalModel, PathBuf)],
-) -> Option<(PathBuf, super::local_swap::StandIn)> {
-    use super::local_swap::StandIn;
-    let why = if err.starts_with(autoconfig::PAIR_NO_ROOM) {
-        StandIn::Tight
-    } else if err.starts_with(OUT_OF_MEMORY) {
-        StandIn::OutOfMemory
-    } else {
-        return None;
-    };
-    super::local_swap::out_of_memory_stand_in(failed, disk).map(|m| (m, why))
-}
-
-/// One step of [`start_or_stand_in`]'s walk after `failed` gave `err`. Out
-/// of memory steps down once: after it (`oom_before`) a second one stops the
-/// walk, and a pair that doesn't fit still steps as
-/// [`StandIn::OutOfMemory`](super::local_swap::StandIn::OutOfMemory), so the
-/// planner holds the stand-in until the next unload.
+/// One step of [`start_or_stand_in`]'s walk after `failed` gave `err`: a
+/// smaller model on disk when it ran out of memory, once. After one
+/// (`oom_before`) the walk stops.
 fn next_step(
     err: &str,
     failed: &Path,
     disk: &[(&'static LocalModel, PathBuf)],
     oom_before: bool,
 ) -> Option<(PathBuf, super::local_swap::StandIn)> {
-    use super::local_swap::StandIn;
-    let (model, why) = stand_in_for(err, failed, disk)?;
-    match (why, oom_before) {
-        (StandIn::OutOfMemory, true) => None,
-        (_, true) => Some((model, StandIn::OutOfMemory)),
-        _ => Some((model, why)),
+    if oom_before || !err.starts_with(OUT_OF_MEMORY) {
+        return None;
     }
+    super::local_swap::out_of_memory_stand_in(failed, disk)
+        .map(|m| (m, super::local_swap::StandIn::OutOfMemory))
 }
 
 /// Why `model` runs instead of the pick `home`: the plan's reason
@@ -2395,27 +2472,6 @@ fn stand_in_label(
         (Some(m), Some(h)) if m > h => planned,
         _ => Some(why),
     }
-}
-
-/// The error when no model on disk fits with its drafter; `err` is the last
-/// refusal, which may name the Settings GPU layers override as the cause.
-fn pair_no_room_error(picked: &Path, err: &str) -> String {
-    let name = super::local_swap::catalog_for(picked).map_or_else(
-        || {
-            picked
-                .file_stem()
-                .map_or_else(|| "the model".into(), |s| s.to_string_lossy().into_owned())
-        },
-        |m| m.name.to_string(),
-    );
-    if err.contains(autoconfig::PAIR_OVERRIDE) {
-        return format!(
-            "There isn't room for {name} and its draft model together, because the GPU layers setting in Settings → Local model keeps part of the model off the GPU, and no smaller model on disk fits with its draft. Clear the GPU layers setting, or download a smaller model."
-        );
-    }
-    format!(
-        "There isn't room for {name} and its draft model together, and no smaller model on disk fits with its draft. Close some apps, or download a smaller model in Settings → Local model."
-    )
 }
 
 /// Wakes loads waiting for another load to finish (see [`load`]).
@@ -2866,9 +2922,7 @@ fn resolve_requested_home(
     on_disk: &[(&'static LocalModel, PathBuf)],
     running: Option<&Sidecar>,
 ) -> (PathBuf, bool) {
-    let forced =
-        nyx_core::brand::env_var_os_compat("NYX_LOCAL_MODEL", "GROKHUB_LOCAL_MODEL").is_some();
-    if forced {
+    if home_forced(config_dir) {
         return (default_home.to_path_buf(), false);
     }
     let Some(raw) = requested_model.map(str::trim).filter(|s| !s.is_empty()) else {
@@ -2926,16 +2980,13 @@ fn swap_plan_for(
     let on_disk = on_disk(config_dir);
     let (home, explicit_pick) =
         resolve_requested_home(config_dir, default_home, requested_model, &on_disk, running);
-    // Background work never loads a model, so it sizes no pairs (and never
-    // asks the engine for its flags).
+    // Background work never loads a model, so it never asks the engine
+    // which models can see pictures.
     let binary = match running {
         _ if want_need(want) == super::local_scale::Need::Background => None,
         Some(s) => Some(s.binary.clone()),
         None => resolve_paths(config_dir).map(|p| p.binary),
     };
-    let paired = binary
-        .as_deref()
-        .map_or_else(Vec::new, |b| autoconfig::pair_view(b, &on_disk));
     let now_ms = unix_ms();
     let scale = super::local_scale::scale_now(now_ms);
     let (loaded_paired, refused) = running_view(running, super::local_scale::room_at(now_ms));
@@ -2953,13 +3004,11 @@ fn swap_plan_for(
         home: &home,
         loaded,
         on_disk: &on_disk,
-        paired: &paired,
         loaded_paired,
         refused: &refused,
         low_battery: super::local::low_battery(),
         kept_loaded: keep_loaded(),
-        forced: nyx_core::brand::env_var_os_compat("NYX_LOCAL_MODEL", "GROKHUB_LOCAL_MODEL")
-            .is_some(),
+        forced: home_forced(config_dir),
         in_flight: in_flight(),
         background_in_flight: background_in_flight(),
         secs_since_swap: unix_secs().saturating_sub(LAST_SWAP_SECS.load(Ordering::SeqCst)),
@@ -3120,20 +3169,16 @@ fn want_chat(want: Want) -> Option<super::local_scale::ChatTier> {
 /// idle tick's RAM-warm.
 fn best_model_for(config_dir: &Path, home: &Path, kind: TaskKind) -> Option<PathBuf> {
     let on_disk = on_disk(config_dir);
-    let paired = resolve_paths(config_dir)
-        .map_or_else(Vec::new, |p| autoconfig::pair_view(&p.binary, &on_disk));
     let marks = super::local_task::marks(config_dir);
     match super::local_swap::plan(super::local_swap::Now {
         home,
         loaded: None,
         on_disk: &on_disk,
-        paired: &paired,
         loaded_paired: false,
         refused: &[],
         low_battery: super::local::low_battery(),
         kept_loaded: keep_loaded(),
-        forced: nyx_core::brand::env_var_os_compat("NYX_LOCAL_MODEL", "GROKHUB_LOCAL_MODEL")
-            .is_some(),
+        forced: home_forced(config_dir),
         in_flight: 0,
         background_in_flight: 0,
         secs_since_swap: u64::MAX,
@@ -3379,8 +3424,7 @@ pub fn tick_swap_back(config_dir: &Path) {
         on_disk: &on_disk,
         refused: &refused,
         dynamic: super::local_task::dynamic(config_dir),
-        forced: nyx_core::brand::env_var_os_compat("NYX_LOCAL_MODEL", "GROKHUB_LOCAL_MODEL")
-            .is_some(),
+        forced: home_forced(config_dir),
         kept_loaded: keep_loaded(),
         in_flight: in_flight(),
         secs_since_swap: unix_secs().saturating_sub(LAST_SWAP_SECS.load(Ordering::SeqCst)),

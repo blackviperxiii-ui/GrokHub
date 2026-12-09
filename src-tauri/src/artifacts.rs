@@ -40,24 +40,33 @@ pub enum Kind {
 }
 
 const LINK_CAP_PER_CHAT: usize = 40;
+/// Maximum artifacts returned by one scan so large chat histories stay bounded.
+pub const ARTIFACTS_CAP: usize = 1000;
 const NOT_OURS: &str = "Not a chat artifact.";
 const GONE: &str = "That artifact is gone.";
 
-/// Every artifact across this app's shell chats, newest first.
+/// Every artifact across this app's shell chats, newest first (capped at [`ARTIFACTS_CAP`]).
 pub fn list(config_dir: &Path) -> Vec<Artifact> {
     list_with(config_dir, &|_| true)
 }
 
 /// [`list`] with a chat-ownership filter for remote browser callers.
 pub fn list_with(config_dir: &Path, may_read: &dyn Fn(&str) -> bool) -> Vec<Artifact> {
+    let mut chats = history::list(config_dir);
+    // Scan newest-updated chats first so hitting ARTIFACTS_CAP keeps recent artifacts.
+    chats.sort_by(|a, b| b.updated.cmp(&a.updated).then_with(|| a.id.cmp(&b.id)));
     let mut out = Vec::new();
-    for chat in history::list(config_dir) {
+    for chat in chats {
         if !may_read(&chat.id) {
             continue;
         }
         out.extend(from_chat(config_dir, &chat));
+        if out.len() >= ARTIFACTS_CAP {
+            break;
+        }
     }
     out.sort_by(|a, b| b.created.cmp(&a.created).then_with(|| a.id.cmp(&b.id)));
+    out.truncate(ARTIFACTS_CAP);
     out
 }
 
@@ -508,5 +517,20 @@ mod tests {
         assert!(mine.iter().all(|a| a.chat_id == "shell-mine"), "{mine:?}");
         assert!(mine.iter().any(|a| a.kind == Kind::Image));
         assert!(!mine.iter().any(|a| a.path.contains("theirs")));
+    }
+
+    #[test]
+    fn list_caps_large_histories_at_artifacts_cap() {
+        let d = dirs("cap");
+        for c in 0..35 {
+            let id = format!("shell-cap-{c:02}");
+            let body = (0..40)
+                .map(|i| format!("https://example.com/chat-{c}/item-{i}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            write_session(&d.config, &id, &format!("Chat {c}"), &body);
+        }
+        let items = list(&d.config);
+        assert_eq!(items.len(), ARTIFACTS_CAP);
     }
 }

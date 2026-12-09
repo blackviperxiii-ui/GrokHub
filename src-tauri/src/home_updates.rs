@@ -442,7 +442,7 @@ pub fn system_sentence(ran: Elevated) -> Result<String, String> {
 #[cfg(windows)]
 fn update_apps() -> Result<String, String> {
     // A visible window: winget asks for agreements or admin itself.
-    std::process::Command::new("powershell.exe")
+    nyx_core::proc_util::command("powershell.exe")
         .args(["-NoProfile", "-Command", up::WINGET_UPGRADE_ALL])
         .spawn()
         .map(|_| "winget is updating your apps in its own window.".to_string())

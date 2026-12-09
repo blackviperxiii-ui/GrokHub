@@ -16,6 +16,7 @@ const api = vi.hoisted(() => ({
   claudeSessionImport: vi.fn<(path: string) => Promise<import("./api").ClaudeImport>>(),
   claudeSessionPick: vi.fn<() => Promise<import("./api").ClaudeImport | null>>(),
   getQueue: vi.fn<(conversationId: string) => Promise<import("./api").Queue>>(),
+  chatTabRestoreDeleted: vi.fn<(id: string) => Promise<import("./api").ChatTab>>(),
   sessionToggleTodo: vi.fn<(conversationId: string, index: number, done: boolean) => Promise<import("./api").TodoWire[]>>(),
   workboardAddFromSession: vi.fn<(conversationId: string, title?: string) => Promise<import("./api").BoardPage>>(),
 }));
@@ -131,6 +132,13 @@ describe("CodeProjects", () => {
       return row ?? chat(id, "p1", 1);
     });
     sessions.deleteProjectSession.mockResolvedValue(undefined);
+    api.chatTabRestoreDeleted.mockResolvedValue({
+      id: "c",
+      title: "Chat c",
+      pinned: false,
+      updated: 20,
+      main: false,
+    });
     api.claudeSessionsList.mockResolvedValue([]);
     api.claudeSessionImport.mockResolvedValue({
       title: "Fix the auth bug",
@@ -404,6 +412,60 @@ describe("CodeProjects", () => {
     expect(screen.getByRole("menuitem", { name: DELETE_SESSION })).toBeInTheDocument();
   });
 
+  it("flips the session menu at the bottom-right via the shared Menu and Home/End walk items", async () => {
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: 400 });
+    Object.defineProperty(window, "innerHeight", { configurable: true, value: 300 });
+    const spy = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      if (this.getAttribute("role") === "menu") {
+        const left = Number.parseFloat(this.style.left || "350");
+        const top = Number.parseFloat(this.style.top || "250");
+        return {
+          left,
+          top,
+          width: 160,
+          height: 140,
+          right: left + 160,
+          bottom: top + 140,
+          x: left,
+          y: top,
+          toJSON: () => ({}),
+        } as DOMRect;
+      }
+      return {
+        left: 350,
+        right: 380,
+        top: 220,
+        bottom: 250,
+        width: 30,
+        height: 30,
+        x: 350,
+        y: 220,
+        toJSON: () => ({}),
+      } as DOMRect;
+    });
+    show();
+    const list = await screen.findByRole("list", { name: "Sessions" });
+    fireEvent.contextMenu(sessionButtons(list)[0], { clientX: 350, clientY: 250 });
+    const menu = await screen.findByRole("menu", { name: "Session actions" });
+    expect(menu).toHaveAttribute("data-align", "end");
+    expect(menu).toHaveAttribute("data-side", "top");
+    const box = menu.getBoundingClientRect();
+    expect(box.left).toBeGreaterThanOrEqual(8);
+    expect(box.top).toBeGreaterThanOrEqual(8);
+    expect(box.right).toBeLessThanOrEqual(window.innerWidth - 8);
+    expect(box.bottom).toBeLessThanOrEqual(window.innerHeight - 8);
+    const first = screen.getByRole("menuitem", { name: ARCHIVE });
+    const last = screen.getByRole("menuitem", { name: DELETE_SESSION });
+    first.focus();
+    await userEvent.keyboard("{End}");
+    expect(last).toHaveFocus();
+    await userEvent.keyboard("{Home}");
+    expect(first).toHaveFocus();
+    spy.mockRestore();
+  });
+
   it("moves an archived session to Archived and restores it in updated order", async () => {
     show();
     const list = await screen.findByRole("list", { name: "Sessions" });
@@ -441,6 +503,12 @@ describe("CodeProjects", () => {
     expect(calls.onOpenSession).not.toHaveBeenCalled();
     await waitFor(() => expect(sessionButtons(screen.getByRole("list", { name: "Sessions" }))).toHaveLength(1));
     expect(screen.queryByRole("list", { name: "Archived" })).not.toBeInTheDocument();
+
+    const status = await screen.findByRole("status");
+    expect(status).toHaveTextContent("Moved to Recently deleted");
+    await userEvent.click(within(status).getByRole("button", { name: "Undo" }));
+    expect(api.chatTabRestoreDeleted).toHaveBeenCalledWith("c");
+    await waitFor(() => expect(sessionButtons(screen.getByRole("list", { name: "Sessions" }))).toHaveLength(2));
   });
 
   it("tells the tab when the open session is deleted and hides it from Archived", async () => {
@@ -462,6 +530,34 @@ describe("CodeProjects", () => {
     await userEvent.click(screen.getByRole("button", { name: "Archived (0)" }));
     expect(screen.getByText(ARCHIVED_EMPTY)).toBeInTheDocument();
     expect(screen.queryByText("Chat c")).not.toBeInTheDocument();
+  });
+
+  it("elevates Open folder as the single primary action in empty state and New session when open", async () => {
+    api.codeProjects.mockResolvedValueOnce({ bound: "", projects: [] });
+    const first = show();
+    expect(await screen.findByText(PROJECTS_EMPTY)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Open folder…" })).toHaveClass("cta");
+    expect(screen.getByRole("button", { name: LINK_REPO })).toHaveClass("quiet");
+    expect(screen.getByRole("button", { name: "New project" })).toHaveClass("quiet");
+    expect(document.querySelectorAll(".code-projects .cta")).toHaveLength(1);
+
+    api.codeProjects.mockResolvedValueOnce(onHarbor());
+    const second = render(<CodeProjects {...first} refresh={1} />);
+    expect(await within(second.container).findByRole("button", { name: "New session" })).toHaveClass("cta");
+    expect(within(second.container).getByRole("button", { name: "Switch project" })).toHaveClass("quiet");
+    expect(second.container.querySelectorAll(".code-projects .cta")).toHaveLength(1);
+  });
+
+  it("toggles Working branch behind Set branch… and saves the branch override", async () => {
+    api.codeProjectSetBranch.mockResolvedValue(onHarbor());
+    show();
+    await screen.findByText("Harbor");
+    expect(screen.queryByLabelText("Working branch")).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Set branch…" }));
+    const input = screen.getByLabelText("Working branch");
+    await userEvent.type(input, "release");
+    await userEvent.click(screen.getByRole("button", { name: "Set branch" }));
+    expect(api.codeProjectSetBranch).toHaveBeenCalledWith("p1", "release");
   });
 });
 
@@ -526,7 +622,7 @@ describe("helpers", () => {
     expect(api.workboardAddFromSession).toHaveBeenCalledWith("c", "Chat c");
   });
 
-  it("shows a compact done/total pill for Code session todos and expands TodoPlan inline", async () => {
+  it("loads Code session todos lazily on expand and toggles TodoPlan inline", async () => {
     api.getQueue.mockResolvedValue({
       tasks: [],
       todos: [
@@ -539,11 +635,75 @@ describe("helpers", () => {
       { id: "2", content: "Fix bug", status: "completed" },
     ]);
     show();
-    const pill = await screen.findByRole("button", { name: "Plan for Chat c: 1/2" });
+    const pill = await screen.findByRole("button", { name: "Plan for Chat c" });
+    expect(api.getQueue).not.toHaveBeenCalled();
     expect(pill).toHaveAttribute("aria-expanded", "false");
     await userEvent.click(pill);
-    expect(pill).toHaveAttribute("aria-expanded", "true");
+    await waitFor(() => expect(api.getQueue).toHaveBeenCalledTimes(1));
+    expect(api.getQueue).toHaveBeenCalledWith("c");
+    const counted = await screen.findByRole("button", { name: "Plan for Chat c: 1/2" });
+    expect(counted).toHaveAttribute("aria-expanded", "true");
     await userEvent.click(screen.getByRole("checkbox", { name: "Fix bug" }));
     expect(api.sessionToggleTodo).toHaveBeenCalledWith("c", 1, true);
+  });
+
+  it("shows ErrorCard with Retry instead of false empty state when listProjectSessions fails", async () => {
+    sessions.listProjectSessions.mockRejectedValueOnce(new Error("sessions store unavailable"));
+    show();
+    const alert = await screen.findByRole("alert", { name: "Code sessions error" });
+    expect(alert).toHaveTextContent("sessions store unavailable");
+    expect(screen.queryByText(SESSIONS_EMPTY)).not.toBeInTheDocument();
+    await userEvent.click(within(alert).getByRole("button", { name: "Retry" }));
+    expect(await screen.findByRole("list", { name: "Sessions" })).toBeInTheDocument();
+  });
+
+  it("isolates Preferred branch and Working branch inputs across forms", async () => {
+    show();
+    await screen.findByText("Harbor");
+    await userEvent.click(screen.getByRole("button", { name: LINK_REPO }));
+    await userEvent.type(screen.getByLabelText("Preferred branch"), "feat-link");
+    await userEvent.click(screen.getByRole("button", { name: "Set branch…" }));
+    const workInput = screen.getByLabelText("Working branch");
+    expect(workInput).toHaveValue("");
+    await userEvent.type(workInput, "feat-work");
+    await userEvent.click(screen.getByRole("button", { name: LINK_REPO }));
+    expect(screen.getByLabelText("Preferred branch")).toHaveValue("");
+  });
+
+  it("shows archived load errors separately on the Archived tab and notifies Undo restore", async () => {
+    const onSessionRestored = vi.fn();
+    sessions.listArchivedProjectSessions.mockRejectedValueOnce(new Error("archive index corrupt"));
+    render(<CodeProjects onSwitched={() => {}} onNewSession={() => {}} onOpenSession={() => {}} onSessionRestored={onSessionRestored} />);
+    expect(await screen.findByRole("list", { name: "Sessions" })).toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("button", { name: /Archived/ }));
+    const alert = await screen.findByRole("alert", { name: "Archived Code sessions error" });
+    expect(alert).toHaveTextContent("archive index corrupt");
+    await userEvent.click(within(alert).getByRole("button", { name: "Retry" }));
+    await userEvent.click(screen.getByRole("button", { name: /Archived/ }));
+
+    await userEvent.click(await screen.findByRole("button", { name: "Session actions for Chat c" }));
+    await userEvent.click(screen.getByRole("menuitem", { name: "Delete" }));
+    await userEvent.click(
+      within(screen.getByRole("alertdialog", { name: "Delete Chat c?" })).getByRole("button", {
+        name: "Delete",
+      }),
+    );
+    await userEvent.click(await screen.findByRole("button", { name: "Undo" }));
+    expect(onSessionRestored).toHaveBeenCalledWith("c");
+  });
+
+  it("shows empty message and error status when expanding an empty or failing Plan", async () => {
+    api.getQueue
+      .mockResolvedValueOnce({ tasks: [], todos: [] })
+      .mockRejectedValueOnce(new Error("queue unavailable"));
+    show();
+    const pill = await screen.findByRole("button", { name: "Plan for Chat c" });
+    await userEvent.click(pill);
+    expect(await screen.findByText("No plan steps yet.")).toBeVisible();
+
+    const otherPill = screen.getByRole("button", { name: "Plan for Chat a" });
+    await userEvent.click(otherPill);
+    expect(await screen.findByRole("status")).toHaveTextContent("queue unavailable");
   });
 });

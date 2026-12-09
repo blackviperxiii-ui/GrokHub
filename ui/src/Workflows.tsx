@@ -20,7 +20,7 @@ import "./features/workboard/Workboard.css";
 export const WORKFLOWS_NOTE =
   "Workflows put checked steps on a Workboard card: a step is done only when its check passes. Build your own, edit a copy of a built-in one, or share one as a file.";
 export const WORKFLOW_EDITOR_NOTE =
-  `Saved as workflows/<id>.toml in ${PRODUCT_NAME}'s settings folder. Write {name} for a value you fill in when the workflow goes on a card. A command that deletes, sends, pays, touches sign-ins or can't be undone must be risky, and a risky one runs on its rail or is refused.`;
+  `Saved in ${PRODUCT_NAME}'s workflows folder. Write {name} for a value you fill in when the workflow goes on a card. A command that deletes, sends, pays, touches sign-ins or can't be undone must be risky, and a risky one runs on its rail or is refused.`;
 
 const SOURCE_LABEL: Record<WorkflowLibraryRow["source"], string> = {
   shipped: "Built in",
@@ -314,7 +314,7 @@ function Importer(props: { busy: boolean; onImported: (page: WorkflowLibrary, na
         className="code"
         rows={6}
         spellCheck={false}
-        placeholder="Paste a .workflow.toml file here"
+        placeholder="Paste a shared workflow file here"
         value={text}
         onChange={(e) => {
           setText(e.target.value);
@@ -454,7 +454,7 @@ export function Workflows() {
       )}
       {page && page.rows.length === 0 && (
         <div className="wb-empty-state">
-          <p className="empty">No workflows yet. Select New workflow above or paste a .workflow.toml file below to start.</p>
+          <p className="empty">No workflows yet. Select New workflow above or import a shared workflow file below to start.</p>
         </div>
       )}
       {page && page.rows.length > 0 && (

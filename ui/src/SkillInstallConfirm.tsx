@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { confirmSkillInstall, type SkillInstallPreview } from "./api";
+import { errorText } from "./errorText";
 import { useModalFocus } from "./ui";
 
 /** Confirm dialog for a `loadout://skill/install` deep link. */
@@ -35,7 +36,7 @@ export function SkillInstallConfirm({
       const done = await confirmSkillInstall(preview.identifier);
       onDone(done.note);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(errorText(err));
       setBusy(false);
     }
   }

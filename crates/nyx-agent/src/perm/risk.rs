@@ -88,7 +88,8 @@ const GIT_UNSAFE_OPTIONS: &[&str] = &[
 ];
 
 const READONLY_HEADS: &[&str] = &[
-    "ls", "cat", "pwd", "whoami", "uptime", "ps", "head", "tail", "wc", "tr", "cut", "grep",
+    "ls", "dir", "cat", "pwd", "whoami", "uptime", "ps", "head", "tail", "wc", "tr", "cut",
+    "grep", "query",
 ];
 
 const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "fish"];
@@ -195,6 +196,10 @@ pub fn is_readonly(words: &[String]) -> bool {
     }
     let head = program_name(head_tok);
     if READONLY_HEADS.contains(&head.as_str()) {
+        return true;
+    }
+    // PowerShell Get-* cmdlets only read (Get-Process, Get-ChildItem, …).
+    if head.starts_with("get-") {
         return true;
     }
     if head == "sort" {

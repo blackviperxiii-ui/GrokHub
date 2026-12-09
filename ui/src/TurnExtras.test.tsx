@@ -2,7 +2,8 @@ import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import type { ChatEvent } from "./api";
-import css from "./styles.css?raw";
+import rawCss from "./styles.css?raw";
+const css = rawCss.replace(/\r\n/g, "\n");
 import { EvidenceCard, FindingsCard, ModelLine, RecapCard } from "./TurnExtras";
 
 type FindingsEvent = Extract<ChatEvent, { kind: "findings" }>;

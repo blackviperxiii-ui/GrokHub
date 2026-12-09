@@ -511,16 +511,37 @@ impl Objectives {
         true
     }
 
-    /// Undo a Drop: the goal is tracked again with its progress and what
-    /// it already paid.
+    /// Undo a Drop or Done: the goal is tracked again with its progress.
     pub fn restore(&mut self, id: &str, now: u64) -> bool {
         let Some(g) = self.find(id) else { return false };
-        if g.state != GoalState::Dropped {
-            return false;
+        match g.state {
+            GoalState::Dropped => {
+                g.state = GoalState::Tracking;
+                g.updated_ms = now;
+                true
+            }
+            GoalState::Done => {
+                if let Some(done_ms) = g.done_ms {
+                    if g.history
+                        .last()
+                        .is_some_and(|m| m.at == done_ms && m.value >= g.target)
+                    {
+                        g.history.pop();
+                    }
+                }
+                g.current = g
+                    .history
+                    .last()
+                    .map_or(g.start, |m| m.value)
+                    .min(g.target.saturating_sub(1));
+                g.paid.retain(|p| p.what != "done");
+                g.done_ms = None;
+                g.state = GoalState::Tracking;
+                g.updated_ms = now;
+                true
+            }
+            GoalState::Suggested | GoalState::Tracking => false,
         }
-        g.state = GoalState::Tracking;
-        g.updated_ms = now;
-        true
     }
 
     /// Tracked goals, most recently moved first.

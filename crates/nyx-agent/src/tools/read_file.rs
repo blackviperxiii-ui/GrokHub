@@ -4,7 +4,7 @@ use std::path::Path;
 use base64::Engine;
 use serde_json::{json, Value};
 
-use super::{confine, str_field, u32_field, ToolOutput};
+use super::{reach, str_field, u32_field, ToolOutput};
 
 const DEFAULT_LIMIT: u32 = 2000;
 const MAX_LIMIT: u32 = 5000;
@@ -55,7 +55,7 @@ pub fn run(workspace: &Path, session: Option<&str>, args: &Value) -> ToolOutput 
     let spooled = super::spool::find(workspace, &raw);
     let path = match &spooled {
         Some((path, _)) => path.clone(),
-        None => match confine(workspace, &raw) {
+        None => match reach(workspace, session, &raw) {
             Ok(p) => p,
             Err(e) => return ToolOutput::err(e),
         },

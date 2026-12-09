@@ -129,6 +129,7 @@ export function CardChat({
   }
 
   function onKey(event: KeyboardEvent<HTMLTextAreaElement>) {
+    if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
     if (event.key === "Enter" && !event.shiftKey) {
       event.preventDefault();
       void say();
@@ -164,7 +165,7 @@ export function CardChat({
               Stop
             </button>
           ) : (
-            <button type="submit" className="cta wb-primary-btn" disabled={Boolean(chat) && !draft.trim()}>
+            <button type="submit" className="cta" disabled={Boolean(chat) && !draft.trim()}>
               {chat ? "Send" : "Work on it"}
             </button>
           )}

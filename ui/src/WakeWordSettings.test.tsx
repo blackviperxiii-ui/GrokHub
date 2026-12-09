@@ -13,6 +13,9 @@ const basePage = (): WakeWordPage => ({
   defaultProfile: "",
   phase: "off",
   voiceBusy: false,
+  allowInGames: false,
+  gameMuted: false,
+  listeningActive: false,
   defaultPhrases: ["hey loadout", "hey grok"],
   defaultStop: ["stop listening", "that's enough", "cancel"],
   privacy:
@@ -43,6 +46,16 @@ describe("WakeWordSettings", () => {
           page.micConsent = true;
           page.enabled = true;
         }
+        if (a.kind === "setAllowInGames") {
+          page.micConsent = true;
+          page.allowInGames = Boolean(a.on);
+        }
+        if (a.kind === "arm") {
+          page.micConsent = true;
+          page.enabled = true;
+          page.phase = "armed";
+          page.listeningActive = true;
+        }
       }
       return page;
     });
@@ -56,6 +69,7 @@ describe("WakeWordSettings", () => {
     const mic = screen.getByRole("button", { name: "Allow mic for wake word" });
     expect(mic).toHaveAttribute("aria-pressed", "false");
     expect(screen.getByRole("button", { name: "Listen for wake phrases" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Allow in games" })).toBeDisabled();
     expect(screen.queryByRole("combobox")).toBeNull();
   });
 
@@ -64,5 +78,9 @@ describe("WakeWordSettings", () => {
     await screen.findByRole("button", { name: "Allow mic for wake word" });
     await userEvent.click(screen.getByRole("button", { name: "Allow mic for wake word" }));
     expect(api.wakeWordAct).toHaveBeenCalledWith({ kind: "setMicConsent", on: true });
+    const gamesToggle = screen.getByRole("button", { name: "Allow in games" });
+    expect(gamesToggle).toBeEnabled();
+    await userEvent.click(gamesToggle);
+    expect(api.wakeWordAct).toHaveBeenCalledWith({ kind: "setAllowInGames", on: true });
   });
 });

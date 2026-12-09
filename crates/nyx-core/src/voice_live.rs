@@ -6,7 +6,7 @@
 //! speaks the pieces in order. Threads, devices and speech services stay in
 //! the shell.
 
-use crate::voice_turn::{SpeechChunker, TurnDetector, TurnEvent};
+use crate::voice_turn::{SpeechChunker, TurnDetector, TurnEvent, VadStats};
 
 /// Reply text past this many bytes is never spoken.
 pub const SPOKEN_CAP: usize = crate::attach::TEXT_FILE_CAP;
@@ -52,10 +52,45 @@ impl OpenMic {
         Self::default()
     }
 
+    /// Build an open-mic gate around an explicit [`TurnDetector`] (for example,
+    /// one configured with a Silero VAD v5 backend).
+    pub fn with_detector(det: TurnDetector) -> Self {
+        Self {
+            det,
+            ..Self::default()
+        }
+    }
+
+    pub fn detector(&self) -> &TurnDetector {
+        &self.det
+    }
+
+    pub fn detector_mut(&mut self) -> &mut TurnDetector {
+        &mut self.det
+    }
+
+    pub fn last_vad_prob(&self) -> f32 {
+        self.det.last_vad_prob()
+    }
+
+    pub fn vad_stats(&self) -> VadStats {
+        self.det.vad_stats()
+    }
+
     /// Start listening for the next turn.
     pub fn listen(&mut self) {
         self.finish = false;
         self.fresh = false;
+        self.armed = true;
+    }
+
+    /// Arm a fresh listen pre-seeded with `500 ms` wake pre-roll samples so
+    /// the handed-off [`TurnDetector`] retains the lead-in on speech onset.
+    pub fn seed_pre_roll(&mut self, pre_roll: &[i16]) {
+        self.finish = false;
+        self.det.clear();
+        self.det.seed_pre_roll(pre_roll);
+        self.fresh = true;
         self.armed = true;
     }
 

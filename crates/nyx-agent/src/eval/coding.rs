@@ -66,7 +66,7 @@ fn run_oracle(ws: &Path) -> Result<(), String> {
     let name = format!("eval-test-bin-{}", BUILDS.fetch_add(1, Ordering::Relaxed));
     let bin = ws.join(&name);
     let compile = logged(
-        Command::new("rustc")
+        nyx_core::proc_util::command("rustc")
             .current_dir(ws)
             .env_remove("RUSTFLAGS")
             .env_remove("CARGO_ENCODED_RUSTFLAGS")
@@ -92,7 +92,7 @@ fn run_oracle(ws: &Path) -> Result<(), String> {
         }
     };
     let ran = logged(
-        Command::new(&program)
+        nyx_core::proc_util::command(&program)
             .current_dir(ws)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

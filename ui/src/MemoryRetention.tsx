@@ -1,8 +1,9 @@
+import { errorText } from "./errorText";
 import { useEffect, useState } from "react";
 import { getMemoryRetention, setMemoryRetention, type MemoryRetention as Shape } from "./api";
 
 export const RETENTION_NOTE =
-  "Unsure memory notes nothing links to are retired after this long, once a day. Retired notes stay on disk, marked forgotten. /memory prune runs it now.";
+  "Unsure memory notes nothing links to are retired after this long, once a day. Retired notes stay on disk, marked forgotten.";
 
 /** Settings → Behavior → Memory retention. Same app.json key as the cabin. */
 export function MemoryRetention() {
@@ -10,7 +11,7 @@ export function MemoryRetention() {
   const [note, setNote] = useState<string | null>(null);
 
   useEffect(() => {
-    getMemoryRetention().then(setRow, (err) => setNote(String(err)));
+    getMemoryRetention().then(setRow, (err) => setNote(errorText(err)));
   }, []);
 
   async function choose(days: number) {
@@ -19,7 +20,7 @@ export function MemoryRetention() {
       setRow(next);
       setNote(`Memory retention: ${next.label}`);
     } catch (err) {
-      setNote(String(err));
+      setNote(errorText(err));
     }
   }
 

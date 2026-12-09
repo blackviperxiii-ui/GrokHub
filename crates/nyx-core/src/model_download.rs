@@ -23,6 +23,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::gguf::GgufExpect;
 use crate::local_setup::{FileCheck, LocalModel, ModelKind};
 
 pub const INSTALLED_FILE: &str = "installed.json";
@@ -35,6 +36,16 @@ pub type Opened = (Box<dyn Read + Send>, u64, Option<u64>);
 pub trait Fetch {
     /// The file from `offset` on.
     fn open(&self, url: &str, offset: u64) -> Result<Opened, String>;
+    /// Bounded range `[start, end_inclusive]` for GGUF header preflight.
+    /// Return `None` when ranged preflight is not supported by the mock.
+    fn open_range(
+        &self,
+        _url: &str,
+        _start: u64,
+        _end_inclusive: u64,
+    ) -> Option<Result<Opened, String>> {
+        None
+    }
     /// The publisher's SHA-256 for `file` in `repo`, lowercase hex (at `main`).
     fn sha256(&self, repo: &str, file: &str) -> Result<String, String>;
     /// The publisher's SHA-256 for `file` in `repo` at `rev`, lowercase hex.
@@ -456,6 +467,12 @@ pub enum Outcome {
         step: Step,
         why: String,
     },
+    /// Blocked before download (or at verify) because the GGUF chat template
+    /// failed safety checks. Includes a friendly one-line reason and snippet.
+    Unsafe {
+        why: String,
+        snippet: Option<String>,
+    },
 }
 
 /// Where a model download stopped, for the line under its row.
@@ -506,6 +523,151 @@ pub fn space_needed_mb(dir: &Path, m: &LocalModel) -> u64 {
 }
 
 const CHUNK: usize = 256 * 1024;
+const PREFLIGHT_CHUNKS: [u64; 5] = [
+    64 * 1024,
+    256 * 1024,
+    1024 * 1024,
+    4 * 1024 * 1024,
+    8 * 1024 * 1024,
+];
+const MAX_PREFLIGHT_BYTES: u64 = 64 * 1024 * 1024;
+
+struct RangeReader<'a> {
+    fetch: &'a dyn Fetch,
+    url: &'a str,
+    pos: u64,
+    total: Option<u64>,
+    chunk_idx: usize,
+    cur: Option<Box<dyn Read + Send>>,
+    cur_end: u64,
+    unsupported: bool,
+    err: Option<String>,
+}
+
+impl<'a> RangeReader<'a> {
+    fn new(fetch: &'a dyn Fetch, url: &'a str) -> Self {
+        Self {
+            fetch,
+            url,
+            pos: 0,
+            total: None,
+            chunk_idx: 0,
+            cur: None,
+            cur_end: 0,
+            unsupported: false,
+            err: None,
+        }
+    }
+
+    fn refill(&mut self) -> std::io::Result<bool> {
+        if self.pos >= MAX_PREFLIGHT_BYTES || self.total.is_some_and(|t| self.pos >= t) {
+            return Ok(false);
+        }
+        let step = PREFLIGHT_CHUNKS
+            .get(self.chunk_idx)
+            .copied()
+            .unwrap_or(*PREFLIGHT_CHUNKS.last().unwrap_or(&(8 * 1024 * 1024)));
+        self.chunk_idx += 1;
+        let mut end = self
+            .pos
+            .saturating_add(step)
+            .min(MAX_PREFLIGHT_BYTES)
+            .saturating_sub(1);
+        if let Some(t) = self.total {
+            if t == 0 {
+                return Ok(false);
+            }
+            end = end.min(t - 1);
+        }
+        if end < self.pos {
+            return Ok(false);
+        }
+        let Some(opened) = self.fetch.open_range(self.url, self.pos, end) else {
+            self.unsupported = true;
+            return Ok(false);
+        };
+        let (reader, actual_start, total) = match opened {
+            Ok(x) => x,
+            Err(e) => {
+                self.err = Some(e.clone());
+                return Err(std::io::Error::other(e));
+            }
+        };
+        if let Some(t) = total {
+            self.total = Some(t);
+        }
+        if self.pos > 0 && actual_start == 0 {
+            return Err(std::io::Error::other(
+                "server ignored range offset during header preflight",
+            ));
+        }
+        let chunk_len = end.saturating_sub(self.pos).saturating_add(1);
+        self.cur = Some(Box::new(reader.take(chunk_len)));
+        self.cur_end = end.saturating_add(1);
+        Ok(true)
+    }
+}
+
+impl Read for RangeReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            if self.cur.is_none() && !self.refill()? {
+                return Ok(0);
+            }
+            if let Some(r) = self.cur.as_mut() {
+                let n = r.read(buf)?;
+                if n > 0 {
+                    self.pos = self.pos.saturating_add(n as u64);
+                    return Ok(n);
+                }
+            }
+            self.cur = None;
+            if self.pos < self.cur_end {
+                return Ok(0);
+            }
+        }
+    }
+}
+
+/// Read only the GGUF metadata header at `url` using bounded `Range` requests
+/// and run the locked template safety check before downloading the model.
+/// Returns `Ok(())` immediately if the `Fetch` implementation does not support
+/// `open_range`.
+pub fn preflight_gguf_url(
+    fetch: &dyn Fetch,
+    url: &str,
+    name: &str,
+    expect: GgufExpect,
+    upstream: Option<&str>,
+) -> Result<(), Outcome> {
+    let mut reader = RangeReader::new(fetch, url);
+    let parsed = crate::gguf::parse_header_scan(&mut reader, true, expect);
+    if reader.unsupported {
+        return Ok(());
+    }
+    if let Some(e) = reader.err {
+        return Err(Outcome::Failed {
+            step: Step::Download,
+            why: format!("Couldn't download {name}: {e}"),
+        });
+    }
+    let info = match parsed {
+        Ok(info) => info,
+        Err(why) => {
+            return Err(Outcome::Unsafe {
+                why: crate::gguf_scan::friendly_scan_reason(&why),
+                snippet: None,
+            });
+        }
+    };
+    if let Err(finding) = crate::gguf_scan::scan_header_info(&info, upstream) {
+        return Err(Outcome::Unsafe {
+            why: finding.reason,
+            snippet: Some(finding.snippet),
+        });
+    }
+    Ok(())
+}
 
 /// One file of a model's download.
 struct Item {
@@ -515,6 +677,25 @@ struct Item {
     file: &'static str,
     check: FileCheck,
     bytes: Option<u64>,
+    expect: GgufExpect,
+}
+
+/// How a model's GGUF files are checked: what llama.cpp loads (chat, draft,
+/// vision projector, guard, embedding) must name its architecture; diffusion
+/// and voice weights may carry tensors only.
+fn gguf_expect(kind: ModelKind) -> GgufExpect {
+    match kind {
+        ModelKind::Image | ModelKind::SpeechToText | ModelKind::TextToSpeech => GgufExpect::Weights,
+        ModelKind::Chat
+        | ModelKind::Big
+        | ModelKind::Drafter
+        | ModelKind::VisionProjector
+        | ModelKind::ImageGuard
+        | ModelKind::Embed
+        | ModelKind::Rerank
+        | ModelKind::Ocr
+        | ModelKind::Guard => GgufExpect::Llm,
+    }
 }
 
 /// Download `m` into `dir`, resuming any `.part`, then check each file: the
@@ -538,6 +719,7 @@ pub fn download(
         );
     }
     let rev = m.revision_or_main();
+    let expect = gguf_expect(m.kind);
     let mut items: Vec<Item> = if m.shards.is_empty() {
         vec![Item {
             repo: m.repo,
@@ -546,6 +728,7 @@ pub fn download(
             file: m.file,
             check: FileCheck::Sha256(m.sha256),
             bytes: None,
+            expect,
         }]
     } else {
         // Download continuation shards (2..=N) before shard 1 so the entry
@@ -560,6 +743,7 @@ pub fn download(
                 file: s.file,
                 check: FileCheck::Sha256(s.sha256),
                 bytes: Some(s.bytes),
+                expect,
             })
             .collect()
     };
@@ -570,6 +754,7 @@ pub fn download(
         file: p.file,
         check: p.check,
         bytes: Some(p.bytes),
+        expect,
     }));
     // A listing that drifted from the pin means a file was swapped upstream:
     // stop before pulling gigabytes that would fail the check anyway. A small
@@ -600,6 +785,36 @@ pub fn download(
     } else {
         (m.file, m.sha256)
     };
+    let upstream = crate::local_setup::official_template_for(m);
+    // Check every GGUF header (entry shard first, where chat_template lives)
+    // with a bounded Range fetch before pulling any gigabytes.
+    let preflight_order = items.iter().enumerate().rev();
+    for (i, it) in preflight_order {
+        let fin = dir.join(it.file);
+        if !fin
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+        {
+            continue;
+        }
+        let already_done = (i > 0 || !m.parts.is_empty() || !m.shards.is_empty())
+            && fs::metadata(&fin)
+                .is_ok_and(|md| md.is_file() && it.bytes.is_none_or(|b| md.len() == b));
+        if already_done {
+            continue;
+        }
+        let item_upstream = (it.file == rec_file).then_some(upstream).flatten();
+        let url = resolve_url_at(it.repo, it.rev, it.remote);
+        if let Err(err) = preflight_gguf_url(fetch, &url, m.name, it.expect, item_upstream) {
+            if matches!(err, Outcome::Unsafe { .. }) {
+                for item in &items {
+                    let _ = fs::remove_file(part_of(&dir.join(item.file)));
+                }
+            }
+            return err;
+        }
+    }
     let mut base = 0;
     let mut main_bytes = 0;
     for (i, it) in items.iter().enumerate() {
@@ -627,11 +842,13 @@ pub fn download(
                 v => v,
             })
         };
+        let item_upstream = (it.file == rec_file).then_some(upstream).flatten();
         match fetch_file(
             &fin,
             quarantine_root_for(dir),
             it,
             m.name,
+            item_upstream,
             fetch,
             ctl,
             &mut sub,
@@ -682,6 +899,7 @@ fn fetch_file(
     quarantine_root: &Path,
     it: &Item,
     name: &str,
+    upstream: Option<&str>,
     fetch: &dyn Fetch,
     ctl: &Control,
     on: &mut dyn FnMut(Progress),
@@ -769,14 +987,20 @@ fn fetch_file(
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
-        && let Err(why) = crate::gguf_scan::scan_file(&part)
+        && let Err(err) = crate::gguf_scan::scan_file_detailed(&part, it.expect, upstream)
     {
         let fname = fin.file_name().and_then(|n| n.to_str()).unwrap_or(it.file);
         let _ = crate::gguf_scan::quarantine_named(&part, quarantine_root, fname);
-        return Err(Outcome::Failed {
-            step: Step::Verify,
-            why,
-        });
+        return match err {
+            Ok(why) => Err(Outcome::Failed {
+                step: Step::Verify,
+                why,
+            }),
+            Err(finding) => Err(Outcome::Unsafe {
+                why: finding.reason,
+                snippet: Some(finding.snippet),
+            }),
+        };
     }
     if let Err(e) = fs::rename(&part, fin) {
         return failed(format!("Couldn't finish {}: {e}", fin.display()));
@@ -904,6 +1128,7 @@ mod tests {
             abliterated: None,
             refusal_score: None,
             drafter: None,
+            vocab: None,
             projector: None,
             min_budget: Default::default(),
             tok_s: Default::default(),
@@ -1146,6 +1371,11 @@ mod tests {
             progress_line(2_202_009_600, Some(4_907_335_680)),
             "2.1 GB of 4.6 GB"
         );
+        assert_eq!(
+            progress_line(2_250_799_767, Some(4_501_599_534)),
+            "2.1 GB of 4.2 GB"
+        );
+        assert_eq!(percent(2_250_799_767, Some(4_501_599_534)), 50);
         assert_eq!(progress_line(1_048_576 * 300, None), "300 MB");
         assert_eq!(
             (
@@ -1672,6 +1902,90 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
+    /// A picture model's GGUF as stable-diffusion.cpp writes it: no keys,
+    /// one F32 tensor of 4 values at the first 32-byte boundary.
+    fn weights_only_gguf() -> &'static [u8] {
+        let mut raw = b"GGUF".to_vec();
+        raw.extend(3u32.to_le_bytes());
+        raw.extend(1u64.to_le_bytes());
+        raw.extend(0u64.to_le_bytes());
+        let tname = "model.diffusion_model.w";
+        raw.extend((tname.len() as u64).to_le_bytes());
+        raw.extend(tname.as_bytes());
+        raw.extend(1u32.to_le_bytes());
+        raw.extend(4u64.to_le_bytes());
+        raw.extend(0u32.to_le_bytes());
+        raw.extend(0u64.to_le_bytes());
+        let data = raw.len().div_ceil(32) * 32;
+        raw.resize(data + 16, 0);
+        raw.leak()
+    }
+
+    struct OneFile(&'static [u8]);
+    impl Fetch for OneFile {
+        fn open(&self, _: &str, from: u64) -> Result<Opened, String> {
+            Ok((
+                Box::new(Cursor::new(&self.0[from as usize..])),
+                from,
+                Some(self.0.len() as u64),
+            ))
+        }
+        fn sha256(&self, _: &str, _: &str) -> Result<String, String> {
+            Ok(sha(self.0))
+        }
+    }
+
+    #[test]
+    fn a_picture_gguf_without_an_architecture_verifies_but_a_chat_one_is_blocked() {
+        let body = weights_only_gguf();
+        let models = tmp("weights-gguf");
+        let image = LocalModel {
+            id: "test-image",
+            file: "z-image-turbo/z.gguf",
+            remote_file: Some("z.gguf"),
+            sha256: sha(body).leak(),
+            kind: ModelKind::Image,
+            ..model()
+        };
+        let dir = kind_dir(&models, ModelKind::Image);
+        let out = download(&dir, &image, &OneFile(body), &Control::default(), &mut |_| {});
+        assert!(
+            matches!(out, Outcome::Done(ref r) if r.bytes == body.len() as u64),
+            "{out:?}"
+        );
+        assert_eq!(fs::read(dir.join("z-image-turbo/z.gguf")).unwrap(), body);
+        assert!(!models.join("quarantine").exists());
+
+        let chat = LocalModel {
+            sha256: sha(body).leak(),
+            ..model()
+        };
+        let chat_dir = tmp("weights-gguf-chat");
+        let out = download(&chat_dir, &chat, &OneFile(body), &Control::default(), &mut |_| {});
+        assert_eq!(
+            out,
+            Outcome::Failed {
+                step: Step::Verify,
+                why: "Blocked: GGUF header has no general.architecture".into(),
+            }
+        );
+        assert!(!chat_dir.join("test.gguf").exists());
+        assert!(chat_dir.join("quarantine/test.gguf").exists());
+        let _ = fs::remove_dir_all(models);
+        let _ = fs::remove_dir_all(chat_dir);
+    }
+
+    #[test]
+    fn only_picture_and_voice_weights_skip_the_architecture_check() {
+        use ModelKind::*;
+        for kind in [Image, SpeechToText, TextToSpeech] {
+            assert_eq!(gguf_expect(kind), GgufExpect::Weights, "{kind:?}");
+        }
+        for kind in [Chat, Big, Drafter, VisionProjector, ImageGuard, Embed, Rerank, Ocr, Guard] {
+            assert_eq!(gguf_expect(kind), GgufExpect::Llm, "{kind:?}");
+        }
+    }
+
     fn valid_gguf_named(tag: [u8; 5]) -> &'static [u8] {
         let mut v = BODY.to_vec();
         let n = v.len();
@@ -1894,5 +2208,200 @@ mod tests {
             "installed() must require complete() for sharded catalog models"
         );
         let _ = fs::remove_dir_all(dir);
+    }
+
+    fn build_fixture_gguf_with_template(
+        template: &str,
+        tensor_pad_bytes: usize,
+    ) -> (Vec<u8>, usize) {
+        let mut kv = Vec::new();
+        let push_str = |buf: &mut Vec<u8>, s: &str| {
+            buf.extend((s.len() as u64).to_le_bytes());
+            buf.extend(s.as_bytes());
+        };
+        push_str(&mut kv, "general.architecture");
+        kv.extend(8u32.to_le_bytes());
+        push_str(&mut kv, "qwen3moe");
+        push_str(&mut kv, "tokenizer.chat_template");
+        kv.extend(8u32.to_le_bytes());
+        push_str(&mut kv, template);
+
+        let mut out = b"GGUF".to_vec();
+        out.extend(3u32.to_le_bytes());
+        out.extend(1u64.to_le_bytes()); // 1 tensor
+        out.extend(2u64.to_le_bytes()); // 2 KV keys
+        out.extend(&kv);
+        let kv_end = out.len();
+
+        let tname = "tok_embeddings.weight";
+        out.extend((tname.len() as u64).to_le_bytes());
+        out.extend(tname.as_bytes());
+        out.extend(1u32.to_le_bytes());
+        out.extend((tensor_pad_bytes as u64 / 4).to_le_bytes());
+        out.extend(0u32.to_le_bytes()); // F32
+        out.extend(0u64.to_le_bytes());
+
+        let aligned = out.len().div_ceil(32) * 32;
+        out.resize(aligned + tensor_pad_bytes, 0x11);
+        (out, kv_end)
+    }
+
+    #[test]
+    fn ranged_header_preflight_allows_clean_qwen_and_blocks_zero_width_before_download() {
+        struct RangedServer {
+            entries: Vec<(&'static str, Vec<u8>, String)>,
+            range_requests: Mutex<Vec<(String, u64, u64)>>,
+            full_opens: Mutex<Vec<String>>,
+        }
+        impl Fetch for RangedServer {
+            fn open(&self, url: &str, from: u64) -> Result<Opened, String> {
+                let name = url.rsplit('/').next().unwrap().to_string();
+                self.full_opens.lock().unwrap().push(name.clone());
+                let (_, data, _) = self
+                    .entries
+                    .iter()
+                    .find(|(f, _, _)| *f == name)
+                    .ok_or_else(|| format!("404 {name}"))?;
+                Ok((
+                    Box::new(Cursor::new(data[from as usize..].to_vec())),
+                    from,
+                    Some(data.len() as u64),
+                ))
+            }
+            fn open_range(
+                &self,
+                url: &str,
+                start: u64,
+                end_inclusive: u64,
+            ) -> Option<Result<Opened, String>> {
+                let name = url.rsplit('/').next().unwrap().to_string();
+                let Some((_, data, _)) = self.entries.iter().find(|(f, _, _)| *f == name) else {
+                    return Some(Err(format!("404 {name}")));
+                };
+                let clamped_end = end_inclusive.min(data.len().saturating_sub(1) as u64);
+                self.range_requests
+                    .lock()
+                    .unwrap()
+                    .push((name, start, clamped_end));
+                let slice = data[start as usize..=clamped_end as usize].to_vec();
+                Some(Ok((
+                    Box::new(Cursor::new(slice)),
+                    start,
+                    Some(data.len() as u64),
+                )))
+            }
+            fn sha256(&self, _: &str, file: &str) -> Result<String, String> {
+                self.entries
+                    .iter()
+                    .find(|(f, _, _)| *f == file)
+                    .map(|(_, _, h)| h.clone())
+                    .ok_or_else(|| format!("404 {file}"))
+            }
+        }
+
+        let official_qwen = include_str!("../data/templates/qwen3.8-flash-next.jinja");
+
+        // 1) Clean official Qwen template passes preflight and completes download.
+        let (clean_bytes, _) = build_fixture_gguf_with_template(official_qwen, 256 * 1024);
+        let clean_sha: &'static str = sha(&clean_bytes).leak();
+        let clean_model = LocalModel {
+            id: "qwen-clean-fixture",
+            name: "Qwen Clean Fixture",
+            file: "clean.gguf",
+            sha256: clean_sha,
+            ..model()
+        };
+        let clean_srv = RangedServer {
+            entries: vec![("clean.gguf", clean_bytes, clean_sha.into())],
+            range_requests: Mutex::new(Vec::new()),
+            full_opens: Mutex::new(Vec::new()),
+        };
+        let dir1 = tmp("preflight-clean");
+        let out1 = download(
+            &dir1,
+            &clean_model,
+            &clean_srv,
+            &Control::default(),
+            &mut |_| {},
+        );
+        assert!(matches!(out1, Outcome::Done(_)), "{out1:?}");
+        assert!(
+            !clean_srv.range_requests.lock().unwrap().is_empty(),
+            "header preflight must run via ranged fetch"
+        );
+        assert_eq!(
+            *clean_srv.full_opens.lock().unwrap(),
+            vec!["clean.gguf".to_string()]
+        );
+        let _ = fs::remove_dir_all(dir1);
+
+        // 2) Zero-width injected text is blocked BEFORE download, with zero bytes
+        //    fetched beyond the header range and zero full open() calls.
+        let zw_tmpl = format!("{official_qwen}\u{200B}secret");
+        let (zw_bytes, kv_end) = build_fixture_gguf_with_template(&zw_tmpl, 512 * 1024);
+        let zw_sha: &'static str = sha(&zw_bytes).leak();
+        let (shard2_bytes, _) = build_fixture_gguf_with_template("{{ messages }}", 512 * 1024);
+        let shard2_sha: &'static str = sha(&shard2_bytes).leak();
+        let shards: &'static [crate::local_setup::ModelShard] = Box::leak(Box::new([
+            crate::local_setup::ModelShard {
+                file: "zw-00001-of-00002.gguf",
+                sha256: zw_sha,
+                bytes: zw_bytes.len() as u64,
+                place: crate::local_setup::ShardPlace::Mem,
+            },
+            crate::local_setup::ModelShard {
+                file: "zw-00002-of-00002.gguf",
+                sha256: shard2_sha,
+                bytes: shard2_bytes.len() as u64,
+                place: crate::local_setup::ShardPlace::Mem,
+            },
+        ]));
+        let zw_model = LocalModel {
+            id: "qwen-zw-fixture",
+            name: "Qwen ZW Fixture",
+            file: "zw-00001-of-00002.gguf",
+            sha256: zw_sha,
+            shards,
+            ..model()
+        };
+        let zw_srv = RangedServer {
+            entries: vec![
+                ("zw-00001-of-00002.gguf", zw_bytes, zw_sha.into()),
+                ("zw-00002-of-00002.gguf", shard2_bytes, shard2_sha.into()),
+            ],
+            range_requests: Mutex::new(Vec::new()),
+            full_opens: Mutex::new(Vec::new()),
+        };
+        let dir2 = tmp("preflight-zw");
+        let out2 = download(&dir2, &zw_model, &zw_srv, &Control::default(), &mut |_| {});
+        let Outcome::Unsafe { why, snippet } = out2 else {
+            panic!("expected Outcome::Unsafe, got {out2:?}");
+        };
+        assert!(!why.contains("Blocked:"), "{why}");
+        assert!(
+            snippet.as_deref().is_some_and(|s| s.contains("[U+200B]")),
+            "expected [U+200B] snippet, got {snippet:?}"
+        );
+        assert!(
+            zw_srv.full_opens.lock().unwrap().is_empty(),
+            "zero full download open() calls allowed when preflight blocks: {:?}",
+            *zw_srv.full_opens.lock().unwrap()
+        );
+        let ranges = zw_srv.range_requests.lock().unwrap().clone();
+        assert_eq!(
+            ranges.len(),
+            1,
+            "only shard 1 header range fetched: {ranges:?}"
+        );
+        assert_eq!(ranges[0].0, "zw-00001-of-00002.gguf");
+        assert!(
+            ranges[0].2 < (PREFLIGHT_CHUNKS[0] as u64) && (ranges[0].2 as usize) >= kv_end,
+            "fetched range {}..={} must stay within first header range",
+            ranges[0].1,
+            ranges[0].2
+        );
+        assert!(!dir2.join("zw-00002-of-00002.gguf").exists());
+        assert!(partial_bytes(&dir2, &zw_model).is_none());
+        let _ = fs::remove_dir_all(dir2);
     }
 }

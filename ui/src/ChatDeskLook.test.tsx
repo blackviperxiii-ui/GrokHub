@@ -242,8 +242,12 @@ describe("Chat and her desktop pedestal", () => {
       rerender(<Chat onOpenSettings={() => {}} />);
       expect(scrolls).toHaveBeenCalledWith({ block: "end" });
       // They scroll up to read: the caption no longer moves the log.
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 50));
+      });
       const log = screen.getByRole("log");
       Object.defineProperty(log, "scrollHeight", { configurable: true, value: 1000 });
+      fireEvent.wheel(log);
       fireEvent.scroll(log);
       scrolls.mockClear();
       voices.caption = "remind me to call";

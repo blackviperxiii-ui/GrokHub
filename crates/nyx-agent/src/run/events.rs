@@ -1,13 +1,10 @@
 //! Event emission, history note helpers, and halt/steer utilities for the agent loop.
 
 use crate::{ContentPart, FunctionCall, InputItem, Usage};
+use nyx_core::DISCARDED_ATTEMPT;
 
 use super::repeats::Repeats;
 use super::{LoopEvent, LoopIn};
-
-/// What replaces a failed attempt in the model's history so the draft is not
-/// treated as the answer.
-const DISCARDED_ATTEMPT: &str = "(previous attempt discarded)";
 
 pub(super) fn stop_with_note(
     history: &mut Vec<InputItem>,
@@ -42,6 +39,23 @@ pub(super) fn drop_failed_draft(
             _ => {}
         }
     }
+}
+
+/// Withdraw a refused reply before it runs again on this computer's model:
+/// the host cuts the bubble back, and the model's history loses the refusal
+/// entirely (its sealed reasoning too, back to `step_start`, the history's
+/// length before the step), so the retry sees the same request the refusing
+/// model saw.
+pub(super) fn drop_refused_draft(
+    history: &mut Vec<InputItem>,
+    step_start: usize,
+    on_event: &mut dyn FnMut(LoopEvent),
+    attempt_text: &str,
+) {
+    if !attempt_text.trim().is_empty() {
+        on_event(LoopEvent::DraftDropped);
+    }
+    history.truncate(step_start);
 }
 
 pub(super) fn emit_usage(

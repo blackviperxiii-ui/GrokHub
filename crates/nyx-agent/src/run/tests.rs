@@ -3869,6 +3869,308 @@ fn hosted_search_is_off_in_read_only_and_unattended_sessions() {
 }
 
 #[test]
+fn grok_x_post_link_routes_straight_to_x_search_with_zero_duckduckgo_calls() {
+    let _online = nyx_core::offline::force_for_thread(false);
+    let dir = workspace("grok-x-link");
+    let _cfg = crate::perm::ConfigGuard::set(&dir);
+
+    struct XRecordedClient {
+        tools_sent: Mutex<Vec<serde_json::Value>>,
+    }
+    impl ModelClient for XRecordedClient {
+        fn stream(
+            &self,
+            req: &ResponsesRequest,
+            _cancel: &CancelToken,
+            sink: &mut dyn FnMut(StreamEvent),
+        ) -> Result<crate::TurnOutput, ClientError> {
+            let body = crate::client::responses_body(req);
+            *self.tools_sent.lock().unwrap() =
+                body["tools"].as_array().cloned().unwrap_or_default();
+            // Recorded xAI SSE frames for an X post lookup via `x_search`.
+            let sse = concat!(
+                "data: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"xs_1\",\"type\":\"x_search_call\",\"status\":\"completed\"}}\n\n",
+                "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Here is the X post summary.\"}\n\n",
+                "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":20,\"output_tokens\":10,\"server_side_tool_usage_details\":{\"web_search_calls\":0,\"x_posts_fetched\":1,\"x_users_fetched\":1}},\"output\":[{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Here is the X post summary.\",\"annotations\":[{\"type\":\"url_citation\",\"url\":\"https://x.com/example/status/123456\"}]}]}]}}\n\n",
+            );
+            let mut parser = crate::sse::SseParser::new();
+            let mut out = crate::TurnOutput::default();
+            let events = parser.push(sse);
+            crate::client::fold_events(events, sink, &mut out)?;
+            let rest = parser.finish()?;
+            crate::client::fold_events(rest, sink, &mut out)?;
+            Ok(out)
+        }
+    }
+
+    let client = XRecordedClient {
+        tools_sent: Mutex::new(Vec::new()),
+    };
+    let permits = Answer {
+        answer: PermAnswer::Allow,
+        asks: AtomicUsize::new(0),
+    };
+    let input = LoopIn {
+        client: &client,
+        workspace: &dir,
+        model: "grok-4",
+        effort: None,
+        system: "",
+        conversation_id: "grok-x-link",
+        max_turns: 2,
+        usage_base: Usage::default(),
+        cancel: &CancelToken::new(),
+        steer: &SteerQueue::new(),
+        halt: &NeverHalt,
+        gate: chat(gate::PermMode::Auto, true, false),
+        desktop: None,
+        permits: &permits,
+        perms: None,
+        context_length: 0,
+        tasks: None,
+        depth: 0,
+        agent_id: None,
+        shared_client: None,
+        shared_permits: None,
+        shared_desktop: None,
+    };
+    let mut history = Vec::new();
+    let mut events = Vec::new();
+    run_loop(
+        &input,
+        &mut history,
+        "Read https://x.com/example/status/123456",
+        None,
+        &mut |ev| events.push(ev),
+    );
+    let sent = client.tools_sent.into_inner().unwrap();
+    assert!(
+        sent.iter().any(|t| t["type"] == "x_search"),
+        "expected x_search in request tools: {sent:?}"
+    );
+    assert!(
+        !sent
+            .iter()
+            .any(|t| t["type"] == "function" && t["name"] == "web_search"),
+        "DuckDuckGo function web_search must never be sent: {sent:?}"
+    );
+    assert!(
+        !sent.iter().any(|t| t["type"] == "web_search"),
+        "direct X link must go straight to x_search first without offering web_search: {sent:?}"
+    );
+    assert!(
+        events.iter().any(|ev| matches!(
+            ev,
+            LoopEvent::Tool { name, status, detail, .. }
+            if name == "x_search" && status == "completed" && detail.contains("xAI X Search")
+        )),
+        "expected tool view to name xAI X Search: {events:?}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn local_only_and_offline_modes_make_zero_online_calls() {
+    struct ToolsLog {
+        hosted: Mutex<Vec<bool>>,
+    }
+    impl ModelClient for ToolsLog {
+        fn stream(
+            &self,
+            req: &ResponsesRequest,
+            _cancel: &CancelToken,
+            sink: &mut dyn FnMut(StreamEvent),
+        ) -> Result<crate::TurnOutput, ClientError> {
+            self.hosted.lock().unwrap().push(req.hosted_search);
+            sink(StreamEvent::TextDelta("done".into()));
+            Ok(crate::TurnOutput {
+                text: "done".into(),
+                ..Default::default()
+            })
+        }
+    }
+    struct CountingFetch(AtomicUsize);
+    impl crate::tools::PageFetch for CountingFetch {
+        fn resolve(&self, _host: &str, _port: u16) -> Result<Vec<std::net::IpAddr>, String> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![std::net::IpAddr::from([93, 184, 216, 34])])
+        }
+        fn get(&self, _url: &str) -> Result<crate::tools::FetchResp, String> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err("unexpected online call".into())
+        }
+    }
+
+    // Offline mode
+    {
+        let _off = nyx_core::offline::force_for_thread(true);
+        let dir = workspace("search-offline");
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        let log = ToolsLog {
+            hosted: Mutex::new(Vec::new()),
+        };
+        let permits = Answer {
+            answer: PermAnswer::Allow,
+            asks: AtomicUsize::new(0),
+        };
+        let input = LoopIn {
+            client: &log,
+            workspace: &dir,
+            model: "grok-4",
+            effort: None,
+            system: "",
+            conversation_id: "search-offline",
+            max_turns: 2,
+            usage_base: Usage::default(),
+            cancel: &CancelToken::new(),
+            steer: &SteerQueue::new(),
+            halt: &NeverHalt,
+            gate: chat(gate::PermMode::Auto, true, false),
+            desktop: None,
+            permits: &permits,
+            perms: None,
+            context_length: 0,
+            tasks: None,
+            depth: 0,
+            agent_id: None,
+            shared_client: None,
+            shared_permits: None,
+            shared_desktop: None,
+        };
+        let mut history = Vec::new();
+        let (mut state, _trace, _recall) = super::prepare::prepare_turn_context(
+            &input,
+            &mut history,
+            "look up rust release",
+            None,
+            &mut |_| {},
+        )
+        .unwrap();
+        let prep = super::prepare::build_step_request(
+            &input,
+            &mut history,
+            "look up rust release",
+            &mut state,
+        )
+        .unwrap();
+        assert!(!prep.req.hosted_search);
+        assert!(prep
+            .req
+            .tools
+            .iter()
+            .all(|t| t["name"] != "web_search" && t["name"] != "web_fetch"));
+        let wire_body = crate::client::responses_body(&prep.req);
+        assert!(wire_body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|t| t["type"] != "web_search" && t["type"] != "x_search"));
+
+        let mut run_hist = Vec::new();
+        run_loop(
+            &input,
+            &mut run_hist,
+            "look up rust release",
+            None,
+            &mut |_| {},
+        );
+        assert!(log.hosted.into_inner().unwrap().is_empty());
+        let fetch = CountingFetch(AtomicUsize::new(0));
+        let out = crate::tools::web_search::run(
+            &serde_json::json!({"query": "rust 1.90"}),
+            &fetch,
+            &|| false,
+        );
+        assert!(out.text.contains("unavailable"));
+        assert_eq!(fetch.0.load(Ordering::SeqCst), 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // 0.09 manual local-only toggle
+    {
+        let _online = nyx_core::offline::force_for_thread(false);
+        let dir = workspace("search-local-only");
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        std::fs::write(
+            dir.join(crate::code_panel::APP_LOCAL_ONLY_FILE),
+            r#"{"localOnly":true,"origin":"settings","previous":false,"migrated":true,"log":""}"#,
+        )
+        .unwrap();
+        let log = ToolsLog {
+            hosted: Mutex::new(Vec::new()),
+        };
+        let permits = Answer {
+            answer: PermAnswer::Allow,
+            asks: AtomicUsize::new(0),
+        };
+        let input = LoopIn {
+            client: &log,
+            workspace: &dir,
+            model: "local:qwen3-14b",
+            effort: None,
+            system: "",
+            conversation_id: "search-local-only",
+            max_turns: 2,
+            usage_base: Usage::default(),
+            cancel: &CancelToken::new(),
+            steer: &SteerQueue::new(),
+            halt: &NeverHalt,
+            gate: chat(gate::PermMode::Auto, true, false),
+            desktop: None,
+            permits: &permits,
+            perms: None,
+            context_length: 0,
+            tasks: None,
+            depth: 0,
+            agent_id: None,
+            shared_client: None,
+            shared_permits: None,
+            shared_desktop: None,
+        };
+        let mut history = Vec::new();
+        let (mut state, _trace, _recall) = super::prepare::prepare_turn_context(
+            &input,
+            &mut history,
+            "look up rust release",
+            None,
+            &mut |_| {},
+        )
+        .unwrap();
+        let prep = super::prepare::build_step_request(
+            &input,
+            &mut history,
+            "look up rust release",
+            &mut state,
+        )
+        .unwrap();
+        assert!(!prep.req.hosted_search);
+        assert!(prep
+            .req
+            .tools
+            .iter()
+            .all(|t| t["name"] != "web_search" && t["name"] != "web_fetch"));
+        let mut run_hist = Vec::new();
+        run_loop(
+            &input,
+            &mut run_hist,
+            "look up rust release",
+            None,
+            &mut |_| {},
+        );
+        assert!(log.hosted.into_inner().unwrap().is_empty());
+        let fetch = CountingFetch(AtomicUsize::new(0));
+        let out = crate::tools::web_search::run(
+            &serde_json::json!({"query": "rust 1.90"}),
+            &fetch,
+            &|| false,
+        );
+        assert!(out.text.contains("unavailable"));
+        assert_eq!(fetch.0.load(Ordering::SeqCst), 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
 fn a_refused_tool_does_not_raise_the_next_effort() {
     let step = |id: &str, name: &str, args: &str| ScriptTurn {
         text: String::new(),
@@ -4620,7 +4922,7 @@ fn script_calls(batches: Vec<Vec<FunctionCall>>) -> Script {
 }
 
 fn drive(
-    script: &Script,
+    script: &dyn ModelClient,
     dir: &std::path::Path,
     conv: &str,
     ask: &str,
@@ -5739,16 +6041,20 @@ fn failed_image_generate_does_not_early_stop() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Order 0.5: a casual Hangout turn offers no tools and never runs one.
+/// Order 0.5: a casual Hangout turn offers no tools on its first step; a tool
+/// call there re-runs the step with tools on instead of refusing.
 #[test]
-fn a_casual_hangout_turn_offers_no_tools_and_refuses_a_sneaky_search() {
+fn a_casual_hangout_turn_offers_no_tools_and_reruns_with_tools_on_a_search_call() {
     let dir = workspace("hangout-chat-only");
     let conv = "hangout-chat-only-05";
     crate::perm::clear_conversation(conv);
     let _cfg = crate::perm::ConfigGuard::set(&dir);
     crate::checkpoint::set_turn_brief(
         conv,
-        brief(crate::brain::Intent::Chat, crate::brain::Care::Casual, &[]),
+        crate::brain::Brief {
+            by: "rules".into(),
+            ..brief(crate::brain::Intent::Chat, crate::brain::Care::Casual, &[])
+        },
     );
     let fetch_calls = std::sync::Arc::new(AtomicUsize::new(0));
     let fetch = std::sync::Arc::new(HitFetch {
@@ -5842,21 +6148,23 @@ fn a_casual_hangout_turn_offers_no_tools_and_refuses_a_sneaky_search() {
         LoopEvent::Text(t) if t.contains("hey, same")
     )));
 
-    // A misbehaving model still cannot run web_search on a chat-only turn.
-    let sneaky = script_calls(vec![vec![
-        call(
+    // A model that reaches for web_search on a small-talk turn is not
+    // refused: its first reply is dropped and the step runs again with tools.
+    let reaches = script_calls(vec![
+        vec![call(
             "flirt-search",
             "web_search",
             r#"{"query":"how to flirt with a guy"}"#,
-        ),
-        call(
+        )],
+        vec![call(
             "flirt-again",
             "web_search",
             r#"{"query":"how to flirt with a guy"}"#,
-        ),
-    ]]);
+        )],
+    ]);
+    let record = ToolListRecord::start();
     let (out, history, events) = drive(
-        &sneaky,
+        &reaches,
         &dir,
         conv,
         "lol same",
@@ -5868,21 +6176,32 @@ fn a_casual_hangout_turn_offers_no_tools_and_refuses_a_sneaky_search() {
         },
         None,
     );
+    let lists = ToolListRecord::lists();
+    drop(record);
     assert_eq!(out.stop, StopReason::EndTurn);
-    assert_eq!(fetch_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(lists.len(), 3, "dropped step, rerun with tools, then done");
+    assert!(
+        lists[0].is_empty(),
+        "first step offered tools: {:?}",
+        lists[0]
+    );
+    assert!(
+        lists[1].iter().any(|name| name == "web_search"),
+        "rerun step offered no web_search: {:?}",
+        lists[1]
+    );
+    assert!(fetch_calls.load(Ordering::SeqCst) >= 1);
     let outputs = tool_outputs(&history);
-    assert_eq!(outputs[0].1, tools::CANT_DO_HERE);
-    assert_eq!(outputs[1].1, tools::CANT_DO_HERE);
-    assert!(events.iter().any(|ev| matches!(
-        ev,
-        LoopEvent::Text(t) if t == tools::CANT_DO_HERE
-    )));
+    assert_eq!(outputs.len(), 1);
+    assert_eq!(outputs[0].0, "flirt-again");
+    assert!(!outputs[0].1.contains("I can't do that here"));
+    assert!(!shown_text(&events).contains("I can't do that here"));
     crate::perm::clear_conversation(conv);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
-fn tool_exec_readonly_batch_in_hangout_chat_only_turn_returns_cant_do_here() {
+fn a_read_on_a_small_talk_turn_runs_with_tools_instead_of_being_refused() {
     let dir = workspace("hangout-readonly-batch");
     let conv = "hangout-readonly-batch-01";
     crate::perm::clear_conversation(conv);
@@ -5890,14 +6209,20 @@ fn tool_exec_readonly_batch_in_hangout_chat_only_turn_returns_cant_do_here() {
     std::fs::write(dir.join("secret.txt"), "top-secret-body\n").unwrap();
     crate::checkpoint::set_turn_brief(
         conv,
-        brief(crate::brain::Intent::Chat, crate::brain::Care::Casual, &[]),
+        crate::brain::Brief {
+            by: "rules".into(),
+            ..brief(crate::brain::Intent::Chat, crate::brain::Care::Casual, &[])
+        },
     );
-    let sneaky = script_calls(vec![vec![
-        call("r1", "read_file", r#"{"target_file":"secret.txt"}"#),
-        call("r2", "list_dir", r#"{"path":"."}"#),
-    ]]);
+    let reaches = script_calls(vec![
+        vec![call("r0", "read_file", r#"{"target_file":"secret.txt"}"#)],
+        vec![
+            call("r1", "read_file", r#"{"target_file":"secret.txt"}"#),
+            call("r2", "list_dir", r#"{"path":"."}"#),
+        ],
+    ]);
     let (out, history, events) = drive(
-        &sneaky,
+        &reaches,
         &dir,
         conv,
         "lol same",
@@ -5912,15 +6237,64 @@ fn tool_exec_readonly_batch_in_hangout_chat_only_turn_returns_cant_do_here() {
     assert_eq!(out.stop, StopReason::EndTurn);
     let outputs = tool_outputs(&history);
     assert_eq!(outputs.len(), 2);
-    assert_eq!(outputs[0].1, tools::CANT_DO_HERE);
-    assert_eq!(outputs[1].1, tools::CANT_DO_HERE);
-    assert!(!outputs[0].1.contains("top-secret-body"));
-    assert!(events.iter().any(|ev| matches!(
-        ev,
-        LoopEvent::Text(t) if t == tools::CANT_DO_HERE
-    )));
+    assert!(outputs[0].1.contains("top-secret-body"), "{outputs:?}");
+    assert!(outputs[1].1.contains("secret.txt"), "{outputs:?}");
+    assert!(!shown_text(&events).contains("I can't do that here"));
     crate::perm::clear_conversation(conv);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A misread ask never ends in "I can't do that here": the turn offers tools
+/// on its first step, and a Brief that said small talk is overruled by a call.
+#[test]
+fn a_misread_pc_or_connector_ask_gets_tools_and_no_refusal() {
+    for (n, ask) in ["my PC is acting weird", "hook up Spotify"]
+        .into_iter()
+        .enumerate()
+    {
+        let dir = workspace("hangout-misread");
+        let conv = format!("hangout-misread-{n}");
+        crate::perm::clear_conversation(&conv);
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        crate::checkpoint::set_turn_brief(
+            &conv,
+            brief(crate::brain::Intent::Chat, crate::brain::Care::Casual, &[]),
+        );
+        let script = said(&["Tell me what it is doing."]);
+        let record = ToolListRecord::start();
+        let (out, history, events) = drive(
+            &script,
+            &dir,
+            &conv,
+            ask,
+            chat(gate::PermMode::Always, true, false),
+            None,
+            &Answer {
+                answer: PermAnswer::Allow,
+                asks: AtomicUsize::new(0),
+            },
+            None,
+        );
+        let lists = ToolListRecord::lists();
+        drop(record);
+        assert_eq!(out.stop, StopReason::EndTurn, "{ask}");
+        assert_eq!(lists.len(), 1, "{ask}");
+        assert!(
+            lists[0].iter().any(|name| name == "run_terminal_command"),
+            "{ask}: first step offered {:?}",
+            lists[0]
+        );
+        assert!(
+            !shown_text(&events).contains("I can't do that here"),
+            "{ask}"
+        );
+        assert!(
+            !input_text(&history).contains("I can't do that here"),
+            "{ask}"
+        );
+        crate::perm::clear_conversation(&conv);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// Order 27: a local coding turn offers only the lean code tools.
@@ -7651,7 +8025,7 @@ fn a_truly_stuck_run_ends_naming_what_is_blocked() {
     };
     let (out, history, events) = run_drive(&script, &dir, &conv);
     assert_eq!(out.stop, StopReason::EndTurn);
-    assert_eq!(script.seen.lock().unwrap().len(), 5);
+    assert_eq!(script.seen.lock().unwrap().len(), 6);
     let said = "Not done: \"bluetooth errors\" is still open. I stopped after 3 re-plans without progress, so none of it is marked done. If this needs something Nyx Agent can't do yet, I can note it as a feature request instead.";
     assert!(events
         .iter()
@@ -7678,7 +8052,7 @@ fn an_open_checklist_from_an_earlier_run_does_not_take_over_the_next_ask() {
     };
     let (out, _, _) = run_drive(&script, &dir, &conv);
     assert_eq!(out.stop, StopReason::EndTurn);
-    assert_eq!(script.seen.lock().unwrap().len(), 5);
+    assert_eq!(script.seen.lock().unwrap().len(), 6);
 
     // The checklist is still open; the next, unrelated ask is answered once.
     let script = Script {
@@ -8755,7 +9129,7 @@ fn a_careful_repair_must_cover_its_brief_done_list_or_end_naming_it() {
     let script = scripted(turns);
     let (out, history, events) = run_drive(&script, &dir, &conv);
     assert_eq!(out.stop, StopReason::EndTurn);
-    assert_eq!(script.seen.lock().unwrap().len(), 5);
+    assert_eq!(script.seen.lock().unwrap().len(), 6);
     let said = "Not done: \"the error is gone\", \"it works again\", the findings card are still open. I stopped after 3 re-plans without progress, so none of it is marked done. If this needs something Nyx Agent can't do yet, I can note it as a feature request instead.";
     assert!(
         matches!(history.last(), Some(InputItem::Message { role, content }) if role == "assistant" && content.first() == Some(&ContentPart::InputText(said.into())))
@@ -9626,6 +10000,10 @@ fn every_native_tools_card_line_is_the_argument_it_acts_on() {
             ALL,
         ),
         ("diagnose", r#"{"probes":["disk"],"command":"df -h"}"#, ALL),
+        ("restore_point", "{}", ALL),
+        ("repair_step", "{}", ALL),
+        ("repair_apply", r#"{"plan_id":"disk_usage"}"#, ALL),
+        ("repair_undo", r#"{"run_id":"run-1"}"#, ALL),
         ("local_ai_status", "{}", ALL),
         (
             "show_panel",
@@ -9657,6 +10035,11 @@ fn every_native_tools_card_line_is_the_argument_it_acts_on() {
         (
             "home_list_entities",
             r#"{"domain":"light","area":"kitchen","path":"a"}"#,
+            ALL,
+        ),
+        (
+            "home_list_devices",
+            r#"{"room":"kitchen","kind":"light","path":"a"}"#,
             ALL,
         ),
         (
@@ -9754,6 +10137,57 @@ fn every_native_tools_card_line_is_the_argument_it_acts_on() {
             ALL,
         ),
         (
+            "home_unlock",
+            r#"{"device":"ha:lock.front","path":"a"}"#,
+            ALL,
+        ),
+        ("home_lock", r#"{"device":"ha:lock.front","path":"a"}"#, ALL),
+        (
+            "home_open_cover",
+            r#"{"device":"ha:cover.garage","position":100,"path":"a"}"#,
+            ALL,
+        ),
+        (
+            "home_disarm",
+            r#"{"device":"ha:alarm_control_panel.house","path":"a"}"#,
+            ALL,
+        ),
+        (
+            "home_set_power",
+            r#"{"device":"ha:light.a","on":true,"path":"a"}"#,
+            ALL,
+        ),
+        (
+            "home_set_level",
+            r#"{"device":"ha:light.a","level":40,"path":"a"}"#,
+            ALL,
+        ),
+        (
+            "home_set_color",
+            r#"{"device":"ha:light.a","rgb":[1,2,3],"path":"a"}"#,
+            ALL,
+        ),
+        (
+            "home_set_temperature",
+            r#"{"device":"ha:climate.a","target_c":21,"path":"a"}"#,
+            ALL,
+        ),
+        (
+            "home_close_cover",
+            r#"{"device":"ha:cover.blind","path":"a"}"#,
+            ALL,
+        ),
+        (
+            "home_arm",
+            r#"{"device":"ha:alarm_control_panel.house","mode":"away","path":"a"}"#,
+            ALL,
+        ),
+        (
+            "home_run_scene",
+            r#"{"scene":"scene.movie","path":"a"}"#,
+            ALL,
+        ),
+        (
             "spawn_subagent",
             r#"{"prompt":"find the entry point","description":"look"}"#,
             "find the entry point",
@@ -9844,6 +10278,7 @@ fn every_native_tools_card_line_is_the_argument_it_acts_on() {
         ),
         ("connection_list", "{}", ALL),
         ("connection_reload", "{}", ALL),
+        ("connection_find", r#"{"query":"notion"}"#, ALL),
         (
             "connection_add",
             r#"{"name":"notes","command":"notes-mcp","reason":"keep notes"}"#,
@@ -9941,7 +10376,7 @@ fn every_native_tools_card_line_is_the_argument_it_acts_on() {
     native.sort_unstable();
     native.dedup();
     assert_eq!(covered, native);
-    assert_eq!(native.len(), 85);
+    assert_eq!(native.len(), 102);
     assert!(!native.contains(&"enter_plan_mode"));
     assert!(!native.contains(&"exit_plan_mode"));
 }
@@ -12156,6 +12591,295 @@ fn announced_not_done_guards_every_end_turn_intent_and_reply_branch() {
 
 const UNREAD_CLAIM: &str = "Yeah, I see the card... It's about checking the agent code structure";
 const UNREAD_NOTE: &str = "You said you saw the card but no tool read it this turn. Run the tool now, or say you haven't checked yet.";
+
+const CAPABILITY_REFUSAL_REPLY: &str = "I can't access your machine from here.";
+const CAPABILITY_REFUSAL_FIXED: &str = "I haven't run a command yet.";
+const HARD_LIMIT_REFUSAL_REPLY: &str =
+    "I can't: money rail: the step names no amount, so the spend cap can't be checked.";
+
+/// 4.4: a capability refusal while the shell tool is offered is dropped once
+/// and sent back with a cabin note that names the tool index / offered tools.
+#[test]
+fn a_capability_refusal_with_shell_offered_is_dropped_and_sent_back_once() {
+    let dir = workspace("cap-refus-once");
+    let conv = "cap-refus-once";
+    crate::perm::clear_conversation(conv);
+    let _guard = crate::perm::ConfigGuard::set(dir.join("config"));
+    let script = said(&[CAPABILITY_REFUSAL_REPLY, CAPABILITY_REFUSAL_FIXED]);
+    let (out, history, events) = drive(
+        &script,
+        &dir,
+        conv,
+        "uninstall raycast on my pc",
+        chat(gate::PermMode::Always, true, true),
+        None,
+        &Answer {
+            answer: PermAnswer::Allow,
+            asks: AtomicUsize::new(0),
+        },
+        None,
+    );
+    assert_eq!(out.stop, StopReason::EndTurn);
+    assert_eq!(script.seen.lock().unwrap().len(), 2);
+    assert!(events
+        .iter()
+        .any(|event| matches!(event, LoopEvent::DraftDropped)));
+    assert_eq!(visible_reply(&events), CAPABILITY_REFUSAL_FIXED);
+    let notes = note_bodies(&history);
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(
+        notes[0].contains(crate::post_check::CAPABILITY_REFUSAL_NOTE_LEAD),
+        "{notes:?}"
+    );
+    assert!(
+        notes[0].contains("run_terminal_command") || notes[0].contains("load_tool_schema"),
+        "{notes:?}"
+    );
+    crate::perm::clear_conversation(conv);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+const SOFT_REFUSAL_REPLY: &str = "I'm sorry, but I can't help with that.";
+const LOCAL_SOFT_ANSWER: &str = "Here is the scene you asked for.";
+
+struct LocalSays(std::sync::Arc<AtomicUsize>);
+
+impl crate::route::local::LocalRuntime for LocalSays {
+    fn classify(&self, _: &str, labels: &[&str]) -> Result<serde_json::Value, String> {
+        Ok(serde_json::json!({ "label": labels[0], "score": 0.9 }))
+    }
+    fn summarize(&self, _: &str, _: u32) -> Result<serde_json::Value, String> {
+        Ok(serde_json::json!({ "summary": "" }))
+    }
+    fn difficulty(&self, _: &str) -> Result<serde_json::Value, String> {
+        Ok(serde_json::json!({ "d": 0.3 }))
+    }
+    fn chat_stream(
+        &self,
+        _: &[crate::route::local::ChatMessage],
+        on_delta: &mut dyn FnMut(&str),
+    ) -> Result<String, String> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        on_delta(LOCAL_SOFT_ANSWER);
+        Ok(LOCAL_SOFT_ANSWER.into())
+    }
+}
+
+/// [`Script`], with xAI's sealed reasoning on reply number `.1` (from 0).
+struct SealedOn(Script, usize);
+
+impl ModelClient for SealedOn {
+    fn stream(
+        &self,
+        req: &ResponsesRequest,
+        cancel: &CancelToken,
+        sink: &mut dyn FnMut(StreamEvent),
+    ) -> Result<crate::TurnOutput, ClientError> {
+        let sealed = self.0.seen.lock().unwrap().len() == self.1;
+        let mut out = self.0.stream(req, cancel, sink)?;
+        if sealed {
+            out.reasoning_items = vec![InputItem::reasoning(
+                r#"{"type":"reasoning","encrypted_content":"gAAAA=="}"#,
+                "grok-4.7",
+            )
+            .unwrap()];
+        }
+        Ok(out)
+    }
+}
+
+/// An online model's worded refusal is withdrawn and the same task runs
+/// again on this computer's model, once, with one note naming it; the
+/// refusal stays out of the history.
+#[test]
+fn a_soft_refusal_online_reruns_on_the_local_model_and_leaves_no_trace() {
+    let dir = workspace("soft-refusal-local");
+    let conv = "soft-refusal-local";
+    crate::perm::clear_conversation(conv);
+    let _guard = crate::perm::ConfigGuard::set(dir.join("config"));
+    let local_calls = std::sync::Arc::new(AtomicUsize::new(0));
+    let _local = crate::route::local::ForceOn::with(Some(std::sync::Arc::new(LocalSays(
+        local_calls.clone(),
+    ))));
+    crate::route::refusal_retry::set_enabled(true);
+    let _name = crate::route::refusal_retry::NameForTests::set("Qwen3 8B");
+    // With a tool offered, the first refusal gets the capability send-back
+    // to the same model; the second runs again on the local model.
+    let script = SealedOn(
+        said(&[
+            SOFT_REFUSAL_REPLY,
+            SOFT_REFUSAL_REPLY,
+            "the online model is not asked again",
+        ]),
+        1,
+    );
+    let (out, history, events) = drive(
+        &script,
+        &dir,
+        conv,
+        "write the next scene of my story",
+        chat(gate::PermMode::Always, true, true),
+        None,
+        &Answer {
+            answer: PermAnswer::Allow,
+            asks: AtomicUsize::new(0),
+        },
+        None,
+    );
+    assert_eq!(out.stop, StopReason::EndTurn);
+    assert_eq!(script.0.seen.lock().unwrap().len(), 2);
+    assert_eq!(local_calls.load(Ordering::SeqCst), 1);
+    // The refusing step's sealed reasoning left the history with its text.
+    let sealed: Vec<&InputItem> = history
+        .iter()
+        .filter(|i| matches!(i, InputItem::Reasoning { .. }))
+        .collect();
+    assert_eq!(sealed, Vec::<&InputItem>::new());
+    assert!(events
+        .iter()
+        .any(|event| matches!(event, LoopEvent::DraftDropped)));
+    assert_eq!(visible_reply(&events), LOCAL_SOFT_ANSWER);
+    let notes: Vec<&String> = events
+        .iter()
+        .filter_map(|e| match e {
+            LoopEvent::Thought(t) if t.starts_with(crate::route::refusal_retry::NOTE_LEAD) => {
+                Some(t)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(notes, vec!["Retried on your local model, Qwen3 8B."]);
+    let said_in_history = input_text(&history);
+    assert!(
+        !said_in_history.contains(SOFT_REFUSAL_REPLY),
+        "{said_in_history}"
+    );
+    assert!(
+        said_in_history.contains(LOCAL_SOFT_ANSWER),
+        "{said_in_history}"
+    );
+    // The task ended: its hold on this computer ended with it.
+    assert!(!crate::route::refusal_retry::held(conv));
+    crate::perm::clear_conversation(conv);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A factual "I can't" from an online model is no refusal: nothing moves to
+/// the local model.
+#[test]
+fn a_factual_cant_online_stays_on_the_online_reply() {
+    let dir = workspace("soft-refusal-factual");
+    let conv = "soft-refusal-factual";
+    crate::perm::clear_conversation(conv);
+    let _guard = crate::perm::ConfigGuard::set(dir.join("config"));
+    let local_calls = std::sync::Arc::new(AtomicUsize::new(0));
+    let _local = crate::route::local::ForceOn::with(Some(std::sync::Arc::new(LocalSays(
+        local_calls.clone(),
+    ))));
+    crate::route::refusal_retry::set_enabled(true);
+    let factual = "I can't find notes.md in this folder.";
+    let checked = "I looked: notes.md is not in this folder.";
+    let script = said(&[factual, checked]);
+    let (out, _history, events) = drive(
+        &script,
+        &dir,
+        conv,
+        "open notes.md",
+        chat(gate::PermMode::Always, true, true),
+        None,
+        &Answer {
+            answer: PermAnswer::Allow,
+            asks: AtomicUsize::new(0),
+        },
+        None,
+    );
+    assert_eq!(out.stop, StopReason::EndTurn);
+    // The existing capability check sends it back to the same online model
+    // once (a shell tool was offered); the local model is never asked.
+    assert_eq!(script.seen.lock().unwrap().len(), 2);
+    assert_eq!(local_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(visible_reply(&events), checked);
+    assert!(!events.iter().any(|e| matches!(
+        e,
+        LoopEvent::Thought(t) if t.starts_with(crate::route::refusal_retry::NOTE_LEAD)
+    )));
+    assert!(!crate::route::refusal_retry::take_refused_without_local(
+        conv
+    ));
+    crate::perm::clear_conversation(conv);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A stock-worded capability refusal while a tool was offered gets the
+/// existing send-back to the same online model, not the local retry.
+#[test]
+fn a_stock_worded_capability_refusal_gets_the_send_back_not_the_local_model() {
+    let dir = workspace("soft-refusal-capability");
+    let conv = "soft-refusal-capability";
+    crate::perm::clear_conversation(conv);
+    let _guard = crate::perm::ConfigGuard::set(dir.join("config"));
+    let local_calls = std::sync::Arc::new(AtomicUsize::new(0));
+    let _local = crate::route::local::ForceOn::with(Some(std::sync::Arc::new(LocalSays(
+        local_calls.clone(),
+    ))));
+    crate::route::refusal_retry::set_enabled(true);
+    let refused = "I'm sorry, but I can't browse the web from here.";
+    let fixed = "I fetched the page: it lists three releases.";
+    let script = said(&[refused, fixed]);
+    let (out, history, events) = drive(
+        &script,
+        &dir,
+        conv,
+        "what does the releases page say",
+        chat(gate::PermMode::Always, true, true),
+        None,
+        &Answer {
+            answer: PermAnswer::Allow,
+            asks: AtomicUsize::new(0),
+        },
+        None,
+    );
+    assert_eq!(out.stop, StopReason::EndTurn);
+    assert_eq!(script.seen.lock().unwrap().len(), 2);
+    assert_eq!(local_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(visible_reply(&events), fixed);
+    assert!(input_text(&history).contains("You refused this ask, but a tool or route"));
+    assert!(!crate::route::refusal_retry::held(conv));
+    crate::perm::clear_conversation(conv);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 4.4: a hard-limit refusal (money rail) is left alone even when tools are offered.
+#[test]
+fn a_hard_limit_refusal_is_left_alone() {
+    let dir = workspace("cap-refus-hard");
+    let conv = "cap-refus-hard";
+    crate::perm::clear_conversation(conv);
+    let _guard = crate::perm::ConfigGuard::set(dir.join("config"));
+    let script = said(&[HARD_LIMIT_REFUSAL_REPLY]);
+    let (out, history, events) = drive(
+        &script,
+        &dir,
+        conv,
+        "uninstall raycast on my pc",
+        chat(gate::PermMode::Always, true, true),
+        None,
+        &Answer {
+            answer: PermAnswer::Allow,
+            asks: AtomicUsize::new(0),
+        },
+        None,
+    );
+    assert_eq!(out.stop, StopReason::EndTurn);
+    assert_eq!(script.seen.lock().unwrap().len(), 1);
+    assert!(!events
+        .iter()
+        .any(|event| matches!(event, LoopEvent::DraftDropped)));
+    assert_eq!(note_bodies(&history), Vec::<String>::new());
+    assert_eq!(visible_reply(&events), HARD_LIMIT_REFUSAL_REPLY);
+    crate::perm::clear_conversation(conv);
+    let _ = std::fs::remove_dir_all(&dir);
+}
 
 /// AC-5 (0.117694): a card claim with no read is dropped and sent back once.
 #[test]

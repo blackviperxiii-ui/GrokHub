@@ -1,3 +1,4 @@
+import { errorText } from "./errorText";
 import { useEffect, useState } from "react";
 import { getScreenshotOffer, setScreenshotExplain } from "./screenshotOfferApi";
 import { Toggle } from "./Toggle";
@@ -14,7 +15,7 @@ export function ScreenshotExplain() {
   useEffect(() => {
     getScreenshotOffer().then(
       (view) => setOn(view.enabled),
-      (err) => setNote(String(err)),
+      (err) => setNote(errorText(err)),
     );
   }, []);
 
@@ -23,7 +24,7 @@ export function ScreenshotExplain() {
       setOn((await setScreenshotExplain(next)).enabled);
       setNote(null);
     } catch (err) {
-      setNote(String(err));
+      setNote(errorText(err));
     }
   }
 

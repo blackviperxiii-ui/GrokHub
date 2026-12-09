@@ -38,6 +38,7 @@ const api = vi.hoisted(() => ({
     return Promise.resolve(() => {});
   }),
   onHalt: vi.fn(() => Promise.resolve(() => {})),
+  onRemoteAlert: vi.fn(() => Promise.resolve(() => {})),
   onAutomationRan: vi.fn(() => Promise.resolve(() => {})),
   onUpdateAvailable: vi.fn(() => Promise.resolve(() => {})),
   onLocalEngineEvent: vi.fn(() => Promise.resolve(() => {})),

@@ -127,6 +127,7 @@ describe("WorkflowDetail", () => {
   it("quotes the reviewer's reason and shows the screenshot proof", async () => {
     render(detail());
     const proofs = await screen.findAllByText("Proof");
+    expect(proofs[0].querySelector('svg[aria-hidden="true"]')).not.toBeNull();
     await userEvent.click(proofs[0]);
     expect(screen.getByText("The plan covers every ask.").tagName).toBe("BLOCKQUOTE");
     await userEvent.click(proofs[1]);

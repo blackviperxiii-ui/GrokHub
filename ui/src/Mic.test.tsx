@@ -114,9 +114,9 @@ describe("push to talk", () => {
     const mic = fakeMic();
     api.transcribe.mockResolvedValue({ words: "open the build log", line: null });
     render(<Chat onOpenSettings={() => {}} />);
-    await userEvent.type(screen.getByLabelText("Message"), "please");
+    await userEvent.type(await screen.findByLabelText("Message"), "please");
 
-    const button = screen.getByRole("button", { name: MIC });
+    const button = await screen.findByRole("button", { name: MIC });
     fireEvent.pointerDown(button);
     await waitFor(() => expect(mic.processor).not.toBeNull());
     expect(screen.getByRole("button", { name: /Listening/ })).toHaveAttribute("aria-pressed", "true");
@@ -145,7 +145,7 @@ describe("push to talk", () => {
     const mic = fakeMic();
     api.transcribe.mockResolvedValue({ words: "hi", line: null });
     render(<Chat onOpenSettings={() => {}} />);
-    const button = screen.getByRole("button", { name: MIC });
+    const button = await screen.findByRole("button", { name: MIC });
     fireEvent.pointerDown(button);
     await waitFor(() => expect(mic.processor).not.toBeNull());
     expect(mic.getUserMedia.mock.calls[0][0]).toEqual({
@@ -160,7 +160,7 @@ describe("push to talk", () => {
     const mic = fakeMic();
     api.transcribe.mockResolvedValue({ words: "one", line: null });
     render(<Chat onOpenSettings={() => {}} />);
-    const button = screen.getByRole("button", { name: MIC });
+    const button = await screen.findByRole("button", { name: MIC });
     fireEvent.pointerDown(button);
     await waitFor(() => expect(mic.processor).not.toBeNull());
     mic.feed(new Float32Array(4800).fill(0.25));
@@ -185,7 +185,7 @@ describe("push to talk", () => {
     const mic = fakeMic();
     api.transcribe.mockResolvedValue({ words: "done", line: null });
     render(<Chat onOpenSettings={() => {}} />);
-    const button = screen.getByRole("button", { name: MIC });
+    const button = await screen.findByRole("button", { name: MIC });
     fireEvent.pointerDown(button);
     await waitFor(() => expect(mic.processor).not.toBeNull());
     mic.feed(new Float32Array(4800).fill(0.25));
@@ -252,7 +252,7 @@ describe("push to talk", () => {
     });
     vi.stubGlobal("AudioContext", class {});
     render(<Chat onOpenSettings={() => {}} />);
-    const button = screen.getByRole("button", { name: MIC });
+    const button = await screen.findByRole("button", { name: MIC });
     fireEvent.pointerDown(button);
     fireEvent.pointerUp(button);
     expect(await screen.findByRole("alert")).toHaveTextContent(MIC_DENIED);
@@ -341,7 +341,7 @@ describe("push to talk", () => {
     const mic = fakeMic();
     api.transcribe.mockRejectedValue("Voice needs an xAI API key. Add one in Settings → Account.");
     render(<Chat onOpenSettings={() => {}} />);
-    const button = screen.getByRole("button", { name: MIC });
+    const button = await screen.findByRole("button", { name: MIC });
     fireEvent.pointerDown(button);
     await waitFor(() => expect(mic.processor).not.toBeNull());
     mic.feed(new Float32Array(480));
@@ -351,9 +351,9 @@ describe("push to talk", () => {
     );
   });
 
-  it("the web app has no mic", () => {
+  it("the web app offers push-to-talk mic", async () => {
     render(<Chat onOpenSettings={() => {}} remote />);
-    expect(screen.queryByRole("button", { name: MIC })).toBeNull();
+    expect(await screen.findByRole("button", { name: MIC })).toBeEnabled();
   });
 
   it("words go after the typed text with one space", () => {

@@ -23,7 +23,7 @@ PERSONAL_MAIL = re.compile(r"[\w.+-]+@(?:gmail|googlemail|yahoo|hotmail|outlook|
 HOME = re.compile(r"[/\\](?:home|Users)[/\\]+([A-Za-z_][A-Za-z0-9_-]*)")
 WORD = re.compile(r"[A-Za-z]+")
 # A page on a private task board: notion.so / notion.site pages and notion.com/p/ links.
-BOARD_LINK = re.compile(r"https?://(?:[\w-]+\.)?notion\.(?:so|site)/\S+|https?://(?:www\.)?notion\.com/p/\S+", re.I)
+BOARD_LINK = re.compile(r"https?://(?:[\w-]+\.)?notion\.(?:so|site)/\S+|https?://(?:[\w-]+\.)?notion\.com/p/\S+", re.I)
 sha = lambda s: hashlib.sha256(s.encode()).hexdigest()
 def blocked(text):
     # Whole email addresses, and every word, the ones inside an address too.

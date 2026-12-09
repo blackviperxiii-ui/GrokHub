@@ -20,14 +20,15 @@ import {
 import { isCodeSession } from "./CodeProjects";
 import { NO_STEPS, XpBar } from "./xp";
 import { NyxDeskControls } from "./NyxDock";
-import { RailProvider, useMaybeRail, useRailSlot } from "./features/rail/RailContext";
+import { startPoll } from "./features/poll/startPoll";
+import { RailProvider, type RailSlotHandlers, useMaybeRail, useRailSlot } from "./features/rail/RailContext";
 import type { View } from "./Palette";
 
 /** How often the cards read again while Chat shows, in ms. */
 const POLL_MS = 30_000;
 
 /** Reads `load` while `active`, then every POLL_MS; an error leaves null. */
-function usePoll<T>(active: boolean, load: () => Promise<T>, key: string): T | null {
+function usePolled<T>(active: boolean, load: () => Promise<T>, key: string): T | null {
   const [value, setValue] = useState<T | null>(null);
   useEffect(() => {
     if (!active) return;
@@ -44,10 +45,10 @@ function usePoll<T>(active: boolean, load: () => Promise<T>, key: string): T | n
           },
         );
     void read();
-    const timer = window.setInterval(() => void read(), POLL_MS);
+    const stop = startPoll(() => void read(), { intervalMs: POLL_MS });
     return () => {
       live = false;
-      window.clearInterval(timer);
+      stop();
     };
     // `load` is rebuilt every render; `key` says when what it reads changed.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -58,7 +59,7 @@ function usePoll<T>(active: boolean, load: () => Promise<T>, key: string): T | n
 const pcListeners = new Set<() => void>();
 let pcValue: TileView | null = null;
 let pcInFlight: Promise<void> | null = null;
-let pcTimer: number | undefined;
+let pcTimer: (() => void) | undefined;
 
 function readSharedPcSnapshot(): Promise<void> {
   if (pcInFlight) return pcInFlight;
@@ -86,7 +87,7 @@ function subscribePc(onStoreChange: () => void): () => void {
   pcListeners.add(onStoreChange);
   if (pcListeners.size === 1) {
     void readSharedPcSnapshot();
-    pcTimer = window.setInterval(() => void readSharedPcSnapshot(), POLL_MS);
+    pcTimer = startPoll(() => void readSharedPcSnapshot(), { intervalMs: POLL_MS });
   } else if (!pcInFlight && pcValue === null) {
     void readSharedPcSnapshot();
   }
@@ -94,7 +95,7 @@ function subscribePc(onStoreChange: () => void): () => void {
     pcListeners.delete(onStoreChange);
     if (pcListeners.size === 0) {
       if (pcTimer !== undefined) {
-        window.clearInterval(pcTimer);
+        pcTimer();
         pcTimer = undefined;
       }
       pcValue = null;
@@ -122,10 +123,10 @@ function Objectives({ page, onOpen }: { page: MissionPage; onOpen: () => void })
     priority: 2,
     value: "core",
     hasContent,
-    minHeight: 96,
+    minHeight: 195,
     maxHeight: 260,
-    compactHeight: 88,
-    narrowMinHeight: 84,
+    compactHeight: 180,
+    narrowMinHeight: 180,
   });
   if (!slot.visible || !hasContent || !mission) return null;
   const showXp = !slot.placement.omitFiller && slot.placement.mode !== "compact";
@@ -155,31 +156,51 @@ function Objectives({ page, onOpen }: { page: MissionPage; onOpen: () => void })
   );
 }
 
-function PcCard({ view, onOpen }: { view: TileView; onOpen: () => void }) {
-  const slot = useRailSlot({
-    id: "pc",
-    priority: 3,
-    value: "core",
-    hasContent: view.state !== "unsupported",
-    minHeight: 88,
-    maxHeight: 200,
-    compactHeight: 76,
-    narrowMinHeight: 72,
-  });
-  if (!slot.visible) return null;
+function PcSnapshotCard({
+  view,
+  variant,
+  slotProps,
+  onOpen,
+}: {
+  view: TileView;
+  variant: "rail" | "snapshot";
+  slotProps?: RailSlotHandlers;
+  onOpen: () => void;
+}) {
+  const rows = view.rows.slice(0, 2);
+  const showCaption = Boolean(view.text.caption && rows.length === 0);
+  const tiles =
+    variant === "snapshot"
+      ? [{ label: view.text.caption || "This PC", value: view.text.big, tone: view.text.tone }, ...rows]
+      : [];
+
   return (
-    <section className="card side-glance rail-slot" aria-label="PC rig" {...slot.slotProps}>
+    <section
+      className={variant === "rail" ? "card side-glance rail-slot" : "card side-glance"}
+      aria-label={variant === "rail" ? "PC rig" : "PC snapshot"}
+      {...(variant === "rail" ? slotProps : {})}
+    >
       <div className="side-head">
-        <h3>PC rig</h3>
-        <span className={`side-count tone-${view.text.tone}`}>{view.text.big}</span>
+        <h3>{variant === "rail" ? "PC rig" : "Snapshot"}</h3>
+        {variant === "rail" && <span className={`side-count tone-${view.text.tone}`}>{view.text.big}</span>}
       </div>
-      {view.text.caption && <p className="home-muted">{view.text.caption}</p>}
-      {view.rows.length > 0 && (
+      {variant === "rail" && showCaption && <p className="home-muted">{view.text.caption}</p>}
+      {variant === "rail" && rows.length > 0 && (
         <ul className="side-pairs">
-          {view.rows.slice(0, 2).map((row, i) => (
+          {rows.map((row, i) => (
             <li key={`${row.label}-${i}`}>
               <span className="home-muted">{row.label}</span>
               <span className={`tone-${row.tone}`}>{row.value}</span>
+            </li>
+          ))}
+        </ul>
+      )}
+      {variant === "snapshot" && (
+        <ul className="snapshot-tiles">
+          {tiles.map((tile, i) => (
+            <li key={`${tile.label}-${i}`} className={i === 0 ? "snapshot-tile lead" : "snapshot-tile"}>
+              <span className={`snapshot-value tone-${tile.tone}`}>{tile.value}</span>
+              <span className="home-muted">{tile.label}</span>
             </li>
           ))}
         </ul>
@@ -191,6 +212,21 @@ function PcCard({ view, onOpen }: { view: TileView; onOpen: () => void }) {
   );
 }
 
+function PcCard({ view, onOpen }: { view: TileView; onOpen: () => void }) {
+  const slot = useRailSlot({
+    id: "pc",
+    priority: 3,
+    value: "core",
+    hasContent: view.state !== "unsupported",
+    minHeight: 155,
+    maxHeight: 190,
+    compactHeight: 155,
+    narrowMinHeight: 170,
+  });
+  if (!slot.visible) return null;
+  return <PcSnapshotCard view={view} variant="rail" slotProps={slot.slotProps} onOpen={onOpen} />;
+}
+
 function FromPulse({ page, onOpen }: { page: PulsePage; onOpen: () => void }) {
   const posts = page.feed.slice(0, 2);
   const slot = useRailSlot({
@@ -198,10 +234,10 @@ function FromPulse({ page, onOpen }: { page: PulsePage; onOpen: () => void }) {
     priority: 4,
     value: "filler",
     hasContent: posts.length > 0,
-    minHeight: 88,
+    minHeight: 185,
     maxHeight: 220,
-    compactHeight: 76,
-    narrowMinHeight: 72,
+    compactHeight: 185,
+    narrowMinHeight: 180,
   });
   if (!slot.visible || posts.length === 0) return null;
   return (
@@ -244,10 +280,10 @@ export function ChatSide({
 }) {
   const rail = useMaybeRail();
   const id = conversationId ?? "";
-  const mission = usePoll(active, () => getMission(conversationId), `mission:${id}`);
+  const mission = usePolled(active, () => getMission(conversationId), `mission:${id}`);
   const snapshot = useSharedPcSnapshot(active && !remote);
-  const home = usePoll(active && remote, () => getHome(conversationId), `home:${id}`);
-  const feed = usePoll(active && pulse, () => getPulse(), "pulse");
+  const home = usePolled(active && remote, () => getHome(conversationId), `home:${id}`);
+  const feed = usePolled(active && pulse, () => getPulse(), "pulse");
   const slot = home?.slots.find((s) => s.module === "pc_loadout")?.tile;
   const pc = remote ? (slot?.kind === "view" ? slot.view : null) : snapshot;
   const content = (
@@ -289,8 +325,8 @@ export function ChatLeft({
   onOpenChat: (id: string) => void;
 }) {
   const id = conversationId ?? "";
-  const page = usePoll(active, () => getMission(conversationId), `mission:${id}`);
-  const chats = usePoll(active, () => listChats(), `chats:${id}`);
+  const page = usePolled(active, () => getMission(conversationId), `mission:${id}`);
+  const chats = usePolled(active, () => listChats(), `chats:${id}`);
   const mission = page?.mission ?? null;
   const steps = mission?.steps.filter((step) => step.status !== "cancelled") ?? [];
   const current = steps.find((step) => step.status !== "verified")?.id;
@@ -356,28 +392,9 @@ export function ChatLeft({
 export function ChatSnapshot({ active, onOpen }: { active: boolean; onOpen: (view: View) => void }) {
   const view = useSharedPcSnapshot(active);
   if (!view || view.state === "unsupported") return null;
-  const tiles = [
-    { label: view.text.caption || "This PC", value: view.text.big, tone: view.text.tone },
-    ...view.rows.slice(0, 2),
-  ];
   return (
     <aside className="chat-snapshot" aria-label="Snapshot">
-      <section className="card side-glance" aria-label="PC snapshot">
-        <div className="side-head">
-          <h3>Snapshot</h3>
-        </div>
-        <ul className="snapshot-tiles">
-          {tiles.map((tile, i) => (
-            <li key={`${tile.label}-${i}`} className={i === 0 ? "snapshot-tile lead" : "snapshot-tile"}>
-              <span className={`snapshot-value tone-${tile.tone}`}>{tile.value}</span>
-              <span className="home-muted">{tile.label}</span>
-            </li>
-          ))}
-        </ul>
-        <button type="button" className="quiet" onClick={() => onOpen("home")}>
-          Open Home
-        </button>
-      </section>
+      <PcSnapshotCard view={view} variant="snapshot" onOpen={() => onOpen("home")} />
     </aside>
   );
 }

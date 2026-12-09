@@ -6,13 +6,15 @@ import { useModalFocus } from "./ui";
 export function Shortcuts({
   keys,
   onClose,
+  title = "Keyboard shortcuts",
 }: {
   keys: readonly { keys: string; action: string }[];
   onClose: () => void;
+  title?: string;
 }) {
   const close = useRef<HTMLButtonElement>(null);
   const box = useRef<HTMLDivElement>(null);
-  useModalFocus(box);
+  useModalFocus(box, true, undefined, onClose);
   useEffect(() => {
     close.current?.focus();
   }, []);
@@ -24,7 +26,7 @@ export function Shortcuts({
         className="palette shortcuts"
         role="dialog"
         aria-modal="true"
-        aria-label="Keyboard shortcuts"
+        aria-label={title}
         onMouseDown={(e) => e.stopPropagation()}
         onKeyDown={(e) => {
           if (e.key === "Escape") {
@@ -33,7 +35,7 @@ export function Shortcuts({
           }
         }}
       >
-        <h2>Keyboard shortcuts</h2>
+        <h2>{title}</h2>
         <table>
           <tbody>
             {keys.map((row) => (

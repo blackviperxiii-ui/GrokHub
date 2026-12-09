@@ -87,12 +87,13 @@ fn wow_addon_line(addon: &WowAddonState) -> String {
     }
 }
 
+/// Only Remove stays as a button: install and update run on their own.
 fn wow_addon_button(addon: &WowAddonState) -> Option<&'static str> {
     match addon {
-        WowAddonState::NotInstalled => Some("Install addon"),
-        WowAddonState::Outdated { .. } => Some("Update addon"),
         WowAddonState::Current { .. } => Some("Remove addon"),
-        WowAddonState::Foreign => None,
+        WowAddonState::NotInstalled | WowAddonState::Outdated { .. } | WowAddonState::Foreign => {
+            None
+        }
     }
 }
 
@@ -114,9 +115,9 @@ fn wow_recent_lines(saved: &WowSaved, max: usize) -> Vec<String> {
         .collect()
 }
 
-fn wow_flavor_row(install: &Path, flavor: WowFlavor) -> WowFlavorRow {
+fn wow_flavor_row(install: &Path, flavor: WowFlavor) -> (WowFlavorRow, bool) {
     let dir = flavor.dir(install);
-    let _ = wow_addon::sync(install, &dir);
+    let changed = wow_addon::sync(install, &dir).unwrap_or(false);
     let addon = wow_addon::state(&dir);
     let saved = wow_saved::read_flavor(&dir);
     let characters: Vec<String> = saved
@@ -131,16 +132,19 @@ fn wow_flavor_row(install: &Path, flavor: WowFlavor) -> WowFlavorRow {
     } else {
         None
     };
-    WowFlavorRow {
-        install: install.to_string_lossy().into_owned(),
-        flavor: flavor.folder().to_string(),
-        label: flavor.label().to_string(),
-        addon_line: wow_addon_line(&addon),
-        action: wow_addon_button(&addon).map(str::to_string),
-        characters,
-        events,
-        empty_saved,
-    }
+    (
+        WowFlavorRow {
+            install: install.to_string_lossy().into_owned(),
+            flavor: flavor.folder().to_string(),
+            label: flavor.label().to_string(),
+            addon_line: wow_addon_line(&addon),
+            action: wow_addon_button(&addon).map(str::to_string),
+            characters,
+            events,
+            empty_saved,
+        },
+        changed,
+    )
 }
 
 fn wow_installs(games: &[BnetGame]) -> Vec<&BnetGame> {
@@ -163,10 +167,15 @@ pub fn wow_view_from(
     let installs = wow_installs(games);
     let mut flavors = Vec::new();
     let mut labels = Vec::new();
+    let mut changed = 0usize;
     for g in &installs {
         for f in bnet::wow_flavors(&g.install) {
             labels.push(f.label().to_string());
-            flavors.push(wow_flavor_row(&g.install, f));
+            let (row, did) = wow_flavor_row(&g.install, f);
+            if did {
+                changed += 1;
+            }
+            flavors.push(row);
         }
     }
     let running = running_dir.is_some();
@@ -185,18 +194,6 @@ pub fn wow_view_from(
     } else {
         None
     };
-    let missing = flavors
-        .iter()
-        .filter(|f| {
-            f.action.as_deref() == Some("Install addon")
-                || f.action.as_deref() == Some("Update addon")
-        })
-        .count();
-    let install_all = if missing > 1 {
-        Some(format!("Install addon in all {missing} versions"))
-    } else {
-        None
-    };
     let caption = if labels.is_empty() {
         "Battle.net".into()
     } else {
@@ -208,6 +205,19 @@ pub fn wow_view_from(
             format!("{joined} · Battle.net")
         }
     };
+    let note = if changed == 0 {
+        String::new()
+    } else if changed == 1 {
+        format!(
+            "Updated the {} addon for WoW. Type /reload in game (restart WoW the first time so it loads).",
+            brand::product_name()
+        )
+    } else {
+        format!(
+            "Updated the {} addon in {changed} WoW versions. Type /reload in game (restart WoW the first time so it loads).",
+            brand::product_name()
+        )
+    };
     WowView {
         title: "WORLD OF WARCRAFT".into(),
         running,
@@ -215,8 +225,8 @@ pub fn wow_view_from(
         logging,
         watcher_note: (!game_watch).then(|| WATCHER_OFF.to_string()),
         flavors,
-        install_all,
-        note: String::new(),
+        install_all: None,
+        note,
     }
 }
 
@@ -284,9 +294,8 @@ pub fn wow_addon_action(
                     })
             } else {
                 format!(
-                    "Installed the {} addon for WoW. Quit and restart WoW so it loads; then open the minimap menu or type /{}.",
-                    brand::product_name(),
-                    wow_addon::FOLDER.to_ascii_lowercase()
+                    "Updated the {} addon for WoW. Type /reload in game (restart WoW the first time so it loads).",
+                    brand::product_name()
                 )
             };
             Ok(view)
@@ -298,10 +307,9 @@ pub fn wow_addon_action(
             wow_addon::install(install, &dir)?;
             let mut view = wow_view(true);
             view.note = format!(
-                "Installed the {} addon for WoW {}. Quit and restart WoW so it loads; then open the minimap menu or type /{}.",
+                "Updated the {} addon for WoW {}. Type /reload in game (restart WoW the first time so it loads).",
                 brand::product_name(),
-                flavor.label(),
-                wow_addon::FOLDER.to_ascii_lowercase()
+                flavor.label()
             );
             Ok(view)
         }
@@ -312,7 +320,7 @@ pub fn wow_addon_action(
             wow_addon::remove(&dir)?;
             let mut view = wow_view(true);
             view.note = format!(
-                "Removed the {} addon from WoW {}. What it saved stays in WoW's WTF folder.",
+                "Removed the {} addon from WoW {}. What it saved stays in WoW's WTF folder. Opening this page again puts the addon back.",
                 brand::product_name(),
                 flavor.label()
             );

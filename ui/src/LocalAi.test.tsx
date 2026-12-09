@@ -13,11 +13,13 @@ import type {
 
 const api = vi.hoisted(() => ({
   getLocalAi: vi.fn<() => Promise<LocalAiView>>(),
+  rescanLocalAi: vi.fn<() => Promise<LocalAiView>>(),
   saveLocalAi: vi.fn<(config: LocalAiConfig) => Promise<LocalAiView>>(),
   resetLocalAi: vi.fn<() => Promise<LocalAiView>>(),
   checkModelFile: vi.fn<(path: string) => Promise<LocalFileRow>>(),
   runLocalSpeedTest: vi.fn<() => Promise<string>>(),
   setLocalKeepLoaded: vi.fn<(on: boolean) => Promise<LocalAiView>>(),
+  setLocalPreferred: vi.fn<(preferred: string) => Promise<LocalAiView>>(),
   setLocalDynamic: vi.fn<(on: boolean) => Promise<LocalAiView>>(),
   setPromptTidy: vi.fn<(on: boolean) => Promise<LocalAiView>>(),
   setLocalUse: vi.fn<(on: boolean) => Promise<LocalAiView>>(),
@@ -58,7 +60,7 @@ vi.mock("./ModelLibrary", () => ({ ModelLibrary: () => null }));
 vi.mock("./VoiceRouteSettings", () => ({ VoiceRouteSettings: () => null }));
 vi.mock("./WakeWordSettings", () => ({ WakeWordSettings: () => null }));
 
-import { ABLITERATED_NOTICE, LocalAi, MODEL_NOTICE } from "./LocalAi";
+import { ABLITERATED_NOTICE, LocalAi, MODEL_NOTICE, resetLocalAiViewCache } from "./LocalAi";
 import { PRODUCT_NAME } from "./brand";
 
 // Catalog ids as `local_setup` names them (every build is abliterated); Muse
@@ -133,6 +135,7 @@ function config(over: Partial<LocalAiConfig> = {}): LocalAiConfig {
     },
     ownFiles: [],
     noticeSeen: [],
+    preferredModel: "",
     ...over,
   };
 }
@@ -197,6 +200,12 @@ function view(
     },
     localUse: { on: true, hint: LOCAL_ON },
     tidy: { on: false, available: true, hint: "Off. Your messages go to the model exactly as you type them." },
+    modelChoices: models
+      .filter((m) => m.bucket !== "wontFit")
+      .map((m) => ({ id: m.id, name: m.name })),
+    forcedLabel: null,
+    loadError: null,
+    loadingModel: false,
     ...over,
   };
 }
@@ -299,19 +308,20 @@ function added(): string[] {
 
 describe("LocalAi", () => {
   beforeEach(() => {
+    resetLocalAiViewCache();
     for (const fn of Object.values(api)) fn.mockReset();
     engineEvents.length = 0;
     drafterEvents.length = 0;
   });
 
-  // Auto picks on merit; nothing on the page picks a model, a tier or a mode.
+  // Auto is the default; the Local model selector lists installed choices.
   it.each([
     ["T1 laptop", "Gemma 4 E2B"],
     ["8 GB GPU", "Gemma 4 E4B"],
     ["16 GB GPU", "Gemma 4 26B-A4B"],
     ["24 GB GPU", "Gemma 4 31B"],
     ["Apple 16 GB", "Gemma 4 E4B"],
-  ] as const)("%s shows Auto's pick, %s, with no model picker", async (profile, pick) => {
+  ] as const)("%s shows Auto's pick, %s, and defaults the selector to Auto", async (profile, pick) => {
     const v = PROFILES[profile];
     api.getLocalAi.mockResolvedValue(v);
     render(<LocalAi />);
@@ -319,14 +329,14 @@ describe("LocalAi", () => {
     expect(document.querySelector(".local-status")).toHaveTextContent(` · ${pick} · `);
     expect(screen.queryAllByRole("radio")).toEqual([]);
     expect(screen.queryByRole("button", { name: "Manual" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "Auto" })).toBeNull();
     expect(screen.queryByRole("group", { name: "Local AI mode" })).toBeNull();
     expect(screen.queryByText("Show all")).toBeNull();
     for (const row of v.picker.models) {
       expect(screen.queryByRole("listitem", { name: row.name })).toBeNull();
     }
-    const options = screen.queryAllByRole("option").map((o) => o.textContent ?? "");
-    expect(options.filter((o) => o in IDS || /gemma|model|tier/i.test(o))).toEqual([]);
+    const select = screen.getByRole("combobox", { name: "Local model" });
+    expect(select).toHaveValue("");
+    expect(within(select).getByRole("option", { name: "Auto" })).toBeInTheDocument();
     expect(
       screen.getByText("Auto picks the model for this PC. These settings only change how it runs."),
     ).toBeInTheDocument();
@@ -781,8 +791,10 @@ describe("LocalAi", () => {
     await userEvent.click(screen.getByRole("button", { name: "Get engine b11602 (32 MB)" }));
     expect(api.startLocalEngineDownload).toHaveBeenCalledTimes(1);
     expect(screen.getByRole("button", { name: "Cancel" })).toHaveClass("get-engine");
-    expect(screen.getByText("Downloading engine b11602: 0 of 32 MB")).toHaveClass(
-      "local-engine-progress",
+    expect(screen.getByText("Downloading engine b11602: 0 of 32 MB (0%)")).toBeInTheDocument();
+    expect(screen.getByRole("progressbar", { name: "Local engine download progress" })).toHaveAttribute(
+      "aria-valuenow",
+      "0",
     );
     expect(screen.queryByRole("button", { name: "Get engine b11602 (32 MB)" })).toBeNull();
 
@@ -863,8 +875,10 @@ describe("LocalAi", () => {
     render(<LocalAi />);
     const offer = await screen.findByLabelText("Draft model offer");
     expect(offer.closest("details")).toBeNull();
-    expect(within(offer).getByText("Downloading Gemma 4 E2B: 1.2 of 3.2 GB")).toHaveClass(
-      "local-draft-progress",
+    expect(within(offer).getByText("Downloading Gemma 4 E2B: 1.2 of 3.2 GB (38%)")).toBeInTheDocument();
+    expect(within(offer).getByRole("progressbar", { name: "Draft model download progress" })).toHaveAttribute(
+      "aria-valuenow",
+      "38",
     );
     await userEvent.click(within(offer).getByRole("button", { name: "Cancel draft download" }));
     expect(api.cancelLocalDrafterDownload).toHaveBeenCalledTimes(1);
@@ -872,6 +886,56 @@ describe("LocalAi", () => {
       "role",
       "status",
     );
+  });
+
+  it("shows draft size before start and 4.2 GB at 50% with Cancel cleanup", async () => {
+    const offer = {
+      ...GEMMA_OFFER,
+      sizeLabel: "4.2 GB",
+      button: "Install and run draft model (4.2 GB)",
+    };
+    const half = {
+      id: offer.id,
+      done: 2_250_799_767,
+      total: 4_501_599_534,
+      verifying: false,
+      line: "Downloading Gemma 4 E2B: 2.1 of 4.2 GB",
+    };
+    api.getLocalAi.mockResolvedValue({
+      ...PROFILES["16 GB GPU"],
+      draftOffers: [offer],
+      draftOffer: offer,
+      draftProgress: null,
+    });
+    render(<LocalAi />);
+    await openAdvanced();
+    expect(
+      await screen.findByRole("button", { name: "Install and run draft model (4.2 GB)" }),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("dialog")).toBeNull();
+
+    api.getLocalAi.mockResolvedValue({
+      ...PROFILES["16 GB GPU"],
+      draftOffers: [offer],
+      draftOffer: offer,
+      draftProgress: half,
+    });
+    api.startLocalDrafterDownload.mockResolvedValue(offer);
+    await userEvent.click(screen.getByRole("button", { name: "Install and run draft model (4.2 GB)" }));
+    drafterEvent({
+      state: "downloading",
+      progress: half,
+      error: null,
+      message: null,
+    });
+    expect(await screen.findByText("Downloading Gemma 4 E2B: 2.1 of 4.2 GB (50%)")).toBeInTheDocument();
+    expect(screen.getByRole("progressbar", { name: "Draft model download progress" })).toHaveAttribute(
+      "aria-valuenow",
+      "50",
+    );
+    api.cancelLocalDrafterDownload.mockResolvedValue(undefined);
+    await userEvent.click(screen.getByRole("button", { name: "Cancel draft download" }));
+    expect(api.cancelLocalDrafterDownload).toHaveBeenCalledTimes(1);
   });
 
   it("a paused draft download offers Resume until the panel re-reads", async () => {
@@ -934,7 +998,133 @@ describe("LocalAi", () => {
     render(<LocalAi />);
     await openAdvanced();
     const row = await screen.findByRole("listitem", { name: "evil.gguf" });
-    expect(row).toHaveTextContent("Blocked: 16 bytes sit after the last tensor.");
+    expect(row).toHaveTextContent("Not safe, skipped");
+    expect(row).toHaveTextContent("16 bytes sit after the last tensor.");
+    expect(row.textContent).not.toMatch(/\bBlocked:/i);
     expect(within(row).queryByRole("button", { name: "Add" })).toBeNull();
+  });
+
+  it("picks an installed model and force-loads it", async () => {
+    const base = PROFILES["8 GB GPU"];
+    const id = IDS["Gemma 4 E4B"];
+    api.getLocalAi.mockResolvedValue(base);
+    api.setLocalPreferred.mockResolvedValue({
+      ...base,
+      config: config({ preferredModel: id }),
+      forcedLabel: "Gemma 4 E4B",
+      loadingModel: true,
+      running: { ...base.running, keptLoaded: true },
+    });
+    render(<LocalAi />);
+    const select = await screen.findByRole("combobox", { name: "Local model" });
+    await userEvent.selectOptions(select, id);
+    expect(api.setLocalPreferred).toHaveBeenCalledWith(id);
+    expect(
+      await screen.findByText("Loading the selected local model…", {
+        selector: ".local-preferred-loading",
+      }),
+    ).toBeInTheDocument();
+    expect(screen.getByLabelText("Local: Gemma 4 E4B")).toHaveTextContent("Local: Gemma 4 E4B");
+  });
+
+  it("keeps the choice on a failed load and offers Back to Auto", async () => {
+    const base = PROFILES["8 GB GPU"];
+    const id = IDS["Gemma 4 E4B"];
+    api.getLocalAi.mockResolvedValue({
+      ...base,
+      config: config({ preferredModel: id }),
+      forcedLabel: "Gemma 4 E4B",
+      loadError: "Not enough memory to load this model.",
+      modelChoices: [{ id, name: "Gemma 4 E4B" }],
+    });
+    api.setLocalPreferred.mockResolvedValue({
+      ...base,
+      config: config({ preferredModel: "" }),
+      forcedLabel: null,
+      loadError: null,
+    });
+    render(<LocalAi />);
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Not enough memory to load this model.",
+    );
+    await userEvent.click(screen.getByRole("button", { name: "Back to Auto" }));
+    expect(api.setLocalPreferred).toHaveBeenCalledWith("");
+    await waitFor(() => expect(screen.getByRole("combobox", { name: "Local model" })).toHaveValue(""));
+  });
+
+  it("renders immediately without loading spinner when reopened with cached hardware view and rescans on Rescan link click", async () => {
+    const first = PROFILES["8 GB GPU"];
+    const updated = {
+      ...PROFILES["16 GB GPU"],
+      status: {
+        ...PROFILES["16 GB GPU"].status,
+        reason: "rescanned fresh hardware",
+      },
+    };
+    api.getLocalAi.mockResolvedValueOnce(first);
+    const { unmount } = render(<LocalAi />);
+    await screen.findByRole("combobox", { name: "Local model" });
+    unmount();
+
+    // Second open starts with cached view immediately (no "Reading this PC's hardware…" flash).
+    let resolveBackground: (v: LocalAiView) => void = () => {};
+    api.getLocalAi.mockImplementationOnce(() => new Promise<LocalAiView>((r) => (resolveBackground = r)));
+    api.rescanLocalAi.mockResolvedValueOnce(updated);
+
+    render(<LocalAi />);
+    expect(screen.queryByText("Reading this PC's hardware…")).toBeNull();
+    expect(document.querySelector(".local-status")).toHaveTextContent("Gemma 4 E4B");
+
+    resolveBackground(first);
+    await waitFor(() => expect(api.getLocalAi).toHaveBeenCalledTimes(2));
+
+    await userEvent.click(screen.getByRole("button", { name: "Rescan" }));
+    expect(api.rescanLocalAi).toHaveBeenCalledTimes(1);
+    await waitFor(() =>
+      expect(document.querySelector(".local-status")).toHaveTextContent("rescanned fresh hardware"),
+    );
+  });
+
+  it("does not render a duplicate Local AI heading inside Settings", async () => {
+    let resolveLoad: (v: LocalAiView) => void = () => {};
+    api.getLocalAi.mockImplementationOnce(() => new Promise<LocalAiView>((r) => (resolveLoad = r)));
+
+    render(<LocalAi />);
+    expect(screen.getByRole("region", { name: "Local AI" })).toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "Local AI" })).toBeNull();
+
+    resolveLoad(PROFILES["16 GB GPU"]);
+    await screen.findByRole("combobox", { name: "Local model" });
+    expect(screen.queryByRole("heading", { name: "Local AI" })).toBeNull();
+  });
+
+  it("shows a link to open the Skill & pack store when provided", async () => {
+    const onOpenStore = vi.fn();
+    api.getLocalAi.mockResolvedValue(PROFILES["16 GB GPU"]);
+    render(<LocalAi onOpenStore={onOpenStore} />);
+    const btn = await screen.findByRole("button", { name: "Open skill & pack store" });
+    await userEvent.click(btn);
+    expect(onOpenStore).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows the quiet Using Host GPU badge when borrowing a paired host GPU", async () => {
+    api.getLocalAi.mockResolvedValue({
+      ...PROFILES["T1 laptop"],
+      hostGpu: {
+        hubId: "d-desk",
+        hubName: "Desk GPU",
+        tier: "T3",
+        model: "gemma-4-26b",
+      },
+    });
+    const { unmount } = render(<LocalAi />);
+    expect(await screen.findByText("Using Host GPU")).toBeInTheDocument();
+
+    unmount();
+    resetLocalAiViewCache();
+    api.getLocalAi.mockResolvedValue(PROFILES["T1 laptop"]);
+    render(<LocalAi />);
+    await screen.findByRole("button", { name: "Rescan" });
+    expect(screen.queryByText("Using Host GPU")).toBeNull();
   });
 });

@@ -8,7 +8,6 @@ const { api, markdownRenderCounts, chatListeners } = vi.hoisted(() => ({
     getStartChat: vi.fn(),
     getSettings: vi.fn(),
     getBehavior: vi.fn(),
-    getHangoutMode: vi.fn(),
     getQueue: vi.fn(),
     helperQuestions: vi.fn(),
     loadChat: vi.fn(),
@@ -99,6 +98,11 @@ describe("Chat message list virtualization", () => {
   const origScrollHeightDesc = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollHeight");
 
   beforeEach(() => {
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      cb(performance.now());
+      return 1;
+    });
+    vi.spyOn(window, "cancelAnimationFrame").mockImplementation(() => {});
     markdownRenderCounts.clear();
     chatListeners.clear();
     resizeCallbacks = [];
@@ -147,7 +151,6 @@ describe("Chat message list virtualization", () => {
     api.getBehavior.mockResolvedValue({
       behavior: { autocomplete: false, composerGlow: false },
     });
-    api.getHangoutMode.mockResolvedValue("type");
     api.getQueue.mockResolvedValue({ items: [], todos: [] });
     api.helperQuestions.mockResolvedValue([]);
     api.sendChat.mockImplementation(() => new Promise(() => {}));
@@ -214,8 +217,10 @@ describe("Chat message list virtualization", () => {
     expect(log.scrollTop).toBe(119500);
 
     // Scroll up away from the bottom and verify late growth does not pull back down.
+    fireEvent.wheel(log, { deltaY: -40 });
     log.scrollTop = 2400;
     fireEvent.scroll(log);
+    expect(screen.getByRole("button", { name: "Jump to latest" })).toBeVisible();
 
     scrollHeightOverride = 120400;
     act(() => {
@@ -230,6 +235,7 @@ describe("Chat message list virtualization", () => {
     // Scrolling back within the bottom threshold re-pins and follows growth again.
     log.scrollTop = scrollHeightOverride - 500 - 10;
     fireEvent.scroll(log);
+    expect(screen.queryByRole("button", { name: "Jump to latest" })).toBeNull();
     scrollHeightOverride = 120900;
     act(() => {
       for (const cb of resizeCallbacks) cb([]);

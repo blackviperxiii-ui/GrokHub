@@ -1,0 +1,5 @@
+# Sidecar Node packages are not the shell frontend. Without this, `tauri`
+# walks the repo for the first package.json (depth 3) and picks
+# sidecars/matter-controller/, so beforeBuildCommand's relative ../ui
+# resolves to sidecars/ui and Release fails.
+sidecars

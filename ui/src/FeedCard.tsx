@@ -1,4 +1,14 @@
-import { useEffect, useRef, useState, type MouseEvent, type ReactNode, type RefObject } from "react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent,
+  type PointerEvent as ReactPointerEvent,
+  type ReactNode,
+  type RefObject,
+  type WheelEvent as ReactWheelEvent,
+} from "react";
 import { pulseImage, type PulseChip, type PulseIdea, type PulsePost } from "./api";
 import { externalUrlOk, openExternal } from "./external";
 import { Markdown } from "./Markdown";
@@ -192,40 +202,237 @@ function ShotButton({ shot, onOpen }: { shot: Shot; onOpen: (shot: Shot) => void
   );
 }
 
-/** One picture full size, with Download; `video` plays a clip instead. */
+export const LIGHTBOX_MIN_SCALE = 1;
+export const LIGHTBOX_MAX_SCALE = 4;
+export const LIGHTBOX_ZOOM_STEP = 0.5;
+export const LIGHTBOX_PAN_STEP = 40;
+
+export function clampLightboxScale(next: number): number {
+  const clamped = Math.min(LIGHTBOX_MAX_SCALE, Math.max(LIGHTBOX_MIN_SCALE, next));
+  return Math.round(clamped * 100) / 100;
+}
+
+export function lightboxAlt(alt?: string | null, name?: string | null): string {
+  const desc = alt?.trim();
+  if (desc) return desc;
+  const cleanName = name?.trim();
+  return cleanName ? `Image preview: ${cleanName}` : "Expanded image preview";
+}
+
+function isReducedMotion(): boolean {
+  return (
+    reducedMotion() ||
+    (typeof document !== "undefined" && document.documentElement.dataset.reduceMotion === "true")
+  );
+}
+
+/** One picture full size, with zoom, pan, keyboard controls, and Download;
+ * `video` plays a clip instead. When `src` is empty or null, opens in a loading state. */
 export function Lightbox({
   src,
   name,
+  alt,
   video = false,
   onClose,
 }: {
-  src: string;
+  src?: string | null;
   name: string;
+  alt?: string | null;
   video?: boolean;
   onClose: () => void;
 }) {
   const close = useRef<HTMLButtonElement>(null);
   const box = useRef<HTMLDivElement>(null);
-  useModalFocus(box);
+  const [scale, setScale] = useState(LIGHTBOX_MIN_SCALE);
+  const [offset, setOffset] = useState({ x: 0, y: 0 });
+  const [dragging, setDragging] = useState(false);
+  const pointers = useRef(new Map<number, { x: number; y: number }>());
+  const dragStart = useRef<{ x: number; y: number; ox: number; oy: number } | null>(null);
+  const pinchStart = useRef<{ dist: number; scale: number } | null>(null);
+  const canZoom = !video && Boolean(src);
+  const noMotion = isReducedMotion();
+
+  useModalFocus(box, true, undefined, onClose);
   useEffect(() => {
     close.current?.focus();
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
+  }, []);
+
+  function zoomTo(next: number) {
+    const clamped = clampLightboxScale(next);
+    setScale(clamped);
+    if (clamped <= LIGHTBOX_MIN_SCALE) {
+      setOffset({ x: 0, y: 0 });
+    }
+  }
+
+  function resetZoom() {
+    setScale(LIGHTBOX_MIN_SCALE);
+    setOffset({ x: 0, y: 0 });
+  }
+
+  function onWheel(e: ReactWheelEvent<HTMLDivElement>) {
+    if (!canZoom || e.deltaY === 0) return;
+    e.preventDefault();
+    zoomTo(scale + (e.deltaY < 0 ? LIGHTBOX_ZOOM_STEP : -LIGHTBOX_ZOOM_STEP));
+  }
+
+  function onKeyDown(e: ReactKeyboardEvent<HTMLDivElement>) {
+    if (!canZoom) return;
+    if (e.key === "+" || e.key === "=") {
+      e.preventDefault();
+      zoomTo(scale + LIGHTBOX_ZOOM_STEP);
+    } else if (e.key === "-" || e.key === "_") {
+      e.preventDefault();
+      zoomTo(scale - LIGHTBOX_ZOOM_STEP);
+    } else if (e.key === "0") {
+      e.preventDefault();
+      resetZoom();
+    } else if (scale > LIGHTBOX_MIN_SCALE && e.key === "ArrowLeft") {
+      e.preventDefault();
+      setOffset((o) => ({ ...o, x: o.x + LIGHTBOX_PAN_STEP }));
+    } else if (scale > LIGHTBOX_MIN_SCALE && e.key === "ArrowRight") {
+      e.preventDefault();
+      setOffset((o) => ({ ...o, x: o.x - LIGHTBOX_PAN_STEP }));
+    } else if (scale > LIGHTBOX_MIN_SCALE && e.key === "ArrowUp") {
+      e.preventDefault();
+      setOffset((o) => ({ ...o, y: o.y + LIGHTBOX_PAN_STEP }));
+    } else if (scale > LIGHTBOX_MIN_SCALE && e.key === "ArrowDown") {
+      e.preventDefault();
+      setOffset((o) => ({ ...o, y: o.y - LIGHTBOX_PAN_STEP }));
+    }
+  }
+
+  function onPointerDown(e: ReactPointerEvent<HTMLImageElement>) {
+    if (!canZoom) return;
+    pointers.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    e.currentTarget.setPointerCapture?.(e.pointerId);
+    if (pointers.current.size === 2) {
+      const [a, b] = Array.from(pointers.current.values());
+      const dist = Math.hypot(b.x - a.x, b.y - a.y);
+      if (dist > 0) pinchStart.current = { dist, scale };
+      dragStart.current = null;
+      setDragging(false);
+    } else if (pointers.current.size === 1 && scale > LIGHTBOX_MIN_SCALE) {
+      dragStart.current = { x: e.clientX, y: e.clientY, ox: offset.x, oy: offset.y };
+      setDragging(true);
+    }
+  }
+
+  function onPointerMove(e: ReactPointerEvent<HTMLImageElement>) {
+    if (!pointers.current.has(e.pointerId)) return;
+    pointers.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (pointers.current.size === 2 && pinchStart.current) {
+      const [a, b] = Array.from(pointers.current.values());
+      const dist = Math.hypot(b.x - a.x, b.y - a.y);
+      if (dist > 0) {
+        zoomTo(pinchStart.current.scale * (dist / pinchStart.current.dist));
+      }
+      return;
+    }
+    if (dragStart.current) {
+      const { x, y, ox, oy } = dragStart.current;
+      setOffset({ x: ox + (e.clientX - x), y: oy + (e.clientY - y) });
+    }
+  }
+
+  function onPointerEnd(e: ReactPointerEvent<HTMLImageElement>) {
+    pointers.current.delete(e.pointerId);
+    if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+      e.currentTarget.releasePointerCapture?.(e.pointerId);
+    }
+    if (pointers.current.size < 2) pinchStart.current = null;
+    if (pointers.current.size === 0) {
+      dragStart.current = null;
+      setDragging(false);
+    }
+  }
+
+  const imageAlt = lightboxAlt(alt, name);
   return (
-    <div ref={box} className="lightbox" role="dialog" aria-modal="true" aria-label="Image" onClick={onClose}>
-      {video ? (
-        <video src={src} controls autoPlay loop onClick={(e) => e.stopPropagation()} />
-      ) : (
-        <img src={src} alt="" onClick={(e) => e.stopPropagation()} />
-      )}
+    <div
+      ref={box}
+      className="lightbox"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Image"
+      onClick={onClose}
+      onWheel={onWheel}
+      onKeyDown={onKeyDown}
+    >
+      {src &&
+        (video ? (
+          <video src={src} controls autoPlay loop onClick={(e) => e.stopPropagation()} />
+        ) : (
+          <div className="lightbox-stage">
+            <img
+              src={src}
+              alt={imageAlt}
+              data-scale={scale}
+              data-dragging={dragging ? "true" : undefined}
+              draggable={false}
+              onClick={(e) => e.stopPropagation()}
+              onDoubleClick={(e) => {
+                e.stopPropagation();
+                if (scale > LIGHTBOX_MIN_SCALE) resetZoom();
+                else zoomTo(2);
+              }}
+              onPointerDown={onPointerDown}
+              onPointerMove={onPointerMove}
+              onPointerUp={onPointerEnd}
+              onPointerCancel={onPointerEnd}
+              style={{
+                transform: `translate3d(${offset.x}px, ${offset.y}px, 0) scale(${scale})`,
+                cursor: scale > LIGHTBOX_MIN_SCALE ? (dragging ? "grabbing" : "grab") : "zoom-in",
+                touchAction: "none",
+                transition: noMotion || dragging ? "none" : undefined,
+              }}
+            />
+          </div>
+        ))}
       <div className="lightbox-buttons" onClick={(e) => e.stopPropagation()}>
-        <a className="button quiet" href={src} download={name}>
-          Download
-        </a>
+        {src ? (
+          <a className="button quiet" href={src} download={name}>
+            Download
+          </a>
+        ) : (
+          <span className="button" role="status" aria-busy="true">
+            Loading {name}…
+          </span>
+        )}
+        {canZoom && (
+          <>
+            <button
+              type="button"
+              className="quiet"
+              aria-label="Zoom out"
+              disabled={scale <= LIGHTBOX_MIN_SCALE}
+              onClick={() => zoomTo(scale - LIGHTBOX_ZOOM_STEP)}
+            >
+              -
+            </button>
+            <span className="lightbox-scale" data-testid="lightbox-scale" data-scale={scale}>
+              {Math.round(scale * 100)}%
+            </span>
+            <button
+              type="button"
+              className="quiet"
+              aria-label="Zoom in"
+              disabled={scale >= LIGHTBOX_MAX_SCALE}
+              onClick={() => zoomTo(scale + LIGHTBOX_ZOOM_STEP)}
+            >
+              +
+            </button>
+            <button
+              type="button"
+              className="quiet"
+              aria-label="Reset zoom"
+              disabled={scale === LIGHTBOX_MIN_SCALE && offset.x === 0 && offset.y === 0}
+              onClick={resetZoom}
+            >
+              Reset
+            </button>
+          </>
+        )}
         <button ref={close} type="button" className="quiet" onClick={onClose}>
           Close
         </button>
@@ -435,10 +642,21 @@ export interface FeedCardProps {
   onUndo?: () => void;
   /** A Done for you card's Stop doing this. */
   onStop?: () => void;
+  /** Roving tabindex on the card element when part of a keyboard-navigable list. */
+  tabIndex?: number;
+  /** Whether this card is the active item in keyboard navigation. */
+  selected?: boolean;
+  /** Controlled expanded state for the full report / gallery / why region. */
+  open?: boolean;
+  /** Toggle handler when `open` is controlled by the parent list. */
+  onToggleOpen?: () => void;
+  /** Called when the card or any of its controls receives focus. */
+  onSelect?: () => void;
 }
 
-/** Elements whose own click is not a click on the card body. */
-const OWN_CLICK = "a, button, input, textarea, select, video, [role=menu], [role=dialog]";
+/** Elements whose own click or Enter key is not a card-level toggle. */
+const OWN_CLICK =
+  "a, button, input, textarea, select, summary, video, [role=menu], [role=menuitem], [role=dialog], [role=button], [role=link], [contenteditable]:not([contenteditable='false'])";
 
 /** One Feed post: icon, title (a link to the source when there is one),
  * where it is from and why, verdict, cited snippet and a digest's items, with
@@ -468,6 +686,11 @@ export function FeedCard({
   onIssue,
   onUndo,
   onStop,
+  tabIndex,
+  selected,
+  open: controlledOpen,
+  onToggleOpen,
+  onSelect,
 }: FeedCardProps) {
   const chips = post.chips ?? [];
   const primaryChips = chips.filter((chip) => !isOverflowChip(chip));
@@ -478,7 +701,9 @@ export function FeedCard({
   const openDone = post.done != null && !post.done.answered;
   const corner = useDismiss<HTMLDivElement>(menu, () => setMenu(false));
   // Per card; the card is keyed by post id, so it stays open across refreshes.
-  const [open, setOpen] = useState(() => Boolean(post.review));
+  const [localOpen, setLocalOpen] = useState(() => Boolean(post.review));
+  const open = controlledOpen ?? localOpen;
+  const toggleOpen = onToggleOpen ?? (() => setLocalOpen((o) => !o));
   const [shown, setShown] = useState<Shot | null>(null);
   const linked = externalUrlOk(post.link);
   const isPlainDigest =
@@ -493,14 +718,27 @@ export function FeedCard({
     void openExternal(post.link).catch((err) => onOpenFailed?.(err));
     onOpen?.();
   }
+  function activateCard() {
+    if (hasMore) toggleOpen();
+    else if (linked) openSource();
+    else if (post.model && onOpenModel) onOpenModel();
+  }
   // A pointer click on the card's own text toggles it; links, buttons, the
   // menu, the lightbox and a text selection keep their own meaning. The
-  // Show more button is the keyboard path.
+  // Show more button (or Enter on the card) is the keyboard path.
   function clickBody(e: MouseEvent<HTMLLIElement>) {
     if (!hasMore) return;
     if (e.target instanceof Element && e.target.closest(OWN_CLICK)) return;
     if (window.getSelection()?.toString()) return;
-    setOpen((o) => !o);
+    toggleOpen();
+  }
+  function onCardKeyDown(e: ReactKeyboardEvent<HTMLLIElement>) {
+    if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
+    if (e.key !== "Enter" || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
+    if (e.target instanceof Element && e.target.closest(OWN_CLICK)) return;
+    if (!hasMore && !linked && !(post.model && onOpenModel)) return;
+    e.preventDefault();
+    activateCard();
   }
   const cardClass = [
     "card",
@@ -512,7 +750,16 @@ export function FeedCard({
     .filter(Boolean)
     .join(" ");
   return (
-    <li className={cardClass} aria-label={post.title} data-card-id={post.id} onClick={clickBody}>
+    <li
+      className={cardClass}
+      aria-label={post.title}
+      data-card-id={post.id}
+      data-selected={selected ? "true" : undefined}
+      tabIndex={tabIndex}
+      onFocus={() => onSelect?.()}
+      onKeyDown={onCardKeyDown}
+      onClick={clickBody}
+    >
       <div className="feed-main">
         <div className="feed-head">
           <TopicIcon icon={post.icon} />
@@ -627,7 +874,7 @@ export function FeedCard({
               className="quiet feed-more"
               aria-expanded={open}
               aria-controls={regionId}
-              onClick={() => setOpen((o) => !o)}
+              onClick={toggleOpen}
             >
               {open ? "Show less" : "Show more"}
             </button>
@@ -661,7 +908,7 @@ export function FeedCard({
           )}
         </div>
       )}
-      {shown && <Lightbox src={shown.src} name={downloadName(shown)} onClose={() => setShown(null)} />}
+      {shown && <Lightbox src={shown.src} name={downloadName(shown)} alt={post.title} onClose={() => setShown(null)} />}
       {why && (
         <p className="card-status why" role="note">
           {why}

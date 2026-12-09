@@ -65,8 +65,16 @@ pub struct ShellSettings {
     /// so a Hangout reply does not open a Thought process card. A Code
     /// session still shows its thoughts.
     pub show_thinking: bool,
-    /// Settings → Let Grok control the desktop. Off until the person turns it on.
+    /// Settings → Let Grok control the desktop. On by default wherever the
+    /// platform can do it; the person can turn it off.
     pub desktop_control: bool,
+    /// The one-time move of `desktop_control` to its on-by-default value has
+    /// run (or the file was written by a build that has it). A file without
+    /// this key comes from an older build whose stored `false` was only its
+    /// default, so [`load`] turns the switch on once and saves this as true.
+    /// Every choice made after that stays.
+    #[serde(default)]
+    pub desktop_control_migrated: bool,
     /// Settings → Bot Desktop: the desktop tools work on a private screen
     /// of their own (Linux). Off until the person turns it on.
     pub bot_desktop: bool,
@@ -150,6 +158,10 @@ pub struct ShellSettings {
     /// Unofficial Grok CLI proxy toggle under Settings → Account. On by default.
     #[serde(default = "on")]
     pub grok_cli_proxy: bool,
+    /// Settings → Local AI → "Retry refused tasks on my local model": when an
+    /// online model refuses, the best local model does the task. On by default.
+    #[serde(default = "on")]
+    pub retry_refused_locally: bool,
 }
 
 /// One pane of the dock: its page tabs, the tab showing, and its share of
@@ -367,7 +379,8 @@ impl Default for ShellSettings {
             approvals: Approvals::Always,
             always_collapse_thoughts: false,
             show_thinking: false,
-            desktop_control: false,
+            desktop_control: crate::capabilities::current().desktop_control,
+            desktop_control_migrated: true,
             bot_desktop: false,
             personality: String::new(),
             explicit_personalities: false,
@@ -394,6 +407,7 @@ impl Default for ShellSettings {
             dock_panels: false,
             dock_layout: DockLayout::default(),
             grok_cli_proxy: true,
+            retry_refused_locally: true,
         }
     }
 }
@@ -471,10 +485,18 @@ pub fn load(config_dir: &Path) -> ShellSettings {
     }
     // A `model` or `effort` an older build saved is an unknown key now: it is
     // ignored here and gone from the file at the next save.
-    let mut settings = std::fs::read_to_string(path(config_dir))
+    let parsed = std::fs::read_to_string(path(config_dir))
         .ok()
-        .and_then(|raw| serde_json::from_str::<ShellSettings>(&raw).ok())
-        .unwrap_or_default();
+        .and_then(|raw| serde_json::from_str::<ShellSettings>(&raw).ok());
+    let readable = parsed.is_some();
+    let mut settings = parsed.unwrap_or_default();
+    // Desktop control became on by default: an older file has no record of a
+    // choice, so it moves to the new default once. Nothing else is touched.
+    if readable && !settings.desktop_control_migrated {
+        settings.desktop_control = crate::capabilities::current().desktop_control;
+        settings.desktop_control_migrated = true;
+        let _ = save(config_dir, &settings);
+    }
     // Adults-only already on from before the 18+ check: that was the person's
     // own opt-in, as the cabin reads it.
     if settings.explicit_personalities {
@@ -522,7 +544,8 @@ mod tests {
                 approvals: Approvals::Always,
                 always_collapse_thoughts: false,
                 show_thinking: false,
-                desktop_control: false,
+                desktop_control: true,
+                desktop_control_migrated: true,
                 bot_desktop: false,
                 personality: "nyx".into(),
                 explicit_personalities: false,
@@ -549,6 +572,7 @@ mod tests {
                 dock_panels: false,
                 dock_layout: DockLayout::default(),
                 grok_cli_proxy: true,
+                retry_refused_locally: true,
             }
         );
     }
@@ -592,6 +616,7 @@ mod tests {
             always_collapse_thoughts: true,
             show_thinking: true,
             desktop_control: true,
+            desktop_control_migrated: true,
             bot_desktop: true,
             personality: "pirate".into(),
             explicit_personalities: true,
@@ -642,6 +667,7 @@ mod tests {
                 focused: 1,
             },
             grok_cli_proxy: false,
+            retry_refused_locally: false,
         };
         save(&dir, &wanted).expect("save");
         assert_eq!(load(&dir), wanted);
@@ -707,7 +733,8 @@ mod tests {
                 approvals: Approvals::Always,
                 always_collapse_thoughts: false,
                 show_thinking: false,
-                desktop_control: false,
+                desktop_control: true,
+                desktop_control_migrated: true,
                 bot_desktop: false,
                 personality: String::new(),
                 explicit_personalities: false,
@@ -734,7 +761,68 @@ mod tests {
                 dock_panels: false,
                 dock_layout: DockLayout::default(),
                 grok_cli_proxy: true,
+                retry_refused_locally: true,
             }
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn desktop_control_is_on_by_default_on_a_desktop() {
+        assert!(ShellSettings::default().desktop_control);
+        assert!(ShellSettings::default().desktop_control_migrated);
+    }
+
+    #[test]
+    fn an_older_file_with_desktop_control_off_moves_to_on_once_and_keeps_everything_else() {
+        let dir = temp_dir("desktop-migrate");
+        std::fs::create_dir_all(&dir).expect("dir");
+        std::fs::write(
+            path(&dir),
+            r#"{"closeToTray":false,"workspace":"/work/notes","desktopControl":false,"personality":"pirate","theme":"light"}"#,
+        )
+        .expect("write");
+        let loaded = load(&dir);
+        assert!(loaded.desktop_control);
+        assert!(loaded.desktop_control_migrated);
+        assert!(!loaded.close_to_tray);
+        assert_eq!(loaded.workspace, "/work/notes");
+        assert_eq!(loaded.personality, "pirate");
+        assert_eq!(loaded.theme, Theme::Light);
+        let raw = std::fs::read_to_string(path(&dir)).expect("read");
+        assert!(raw.contains("\"desktopControl\": true"), "{raw}");
+        assert!(raw.contains("\"desktopControlMigrated\": true"), "{raw}");
+        assert!(raw.contains("\"workspace\": \"/work/notes\""), "{raw}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_choice_made_after_the_move_to_on_is_never_overridden() {
+        let dir = temp_dir("desktop-optout");
+        let mut chosen = load(&dir);
+        chosen.desktop_control = false;
+        save(&dir, &chosen).expect("save");
+        assert!(!load(&dir).desktop_control);
+        assert!(!load(&dir).desktop_control, "a second load keeps it off");
+        // The same holds for a file an older build wrote, once it has moved.
+        std::fs::write(path(&dir), r#"{"desktopControl":false}"#).expect("write");
+        assert!(load(&dir).desktop_control);
+        let mut off = load(&dir);
+        off.desktop_control = false;
+        save(&dir, &off).expect("save");
+        assert!(!load(&dir).desktop_control);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unreadable_file_is_not_rewritten_by_the_desktop_control_move() {
+        let dir = temp_dir("desktop-unreadable");
+        std::fs::create_dir_all(&dir).expect("dir");
+        std::fs::write(path(&dir), "{not json").expect("write");
+        let _ = load(&dir);
+        assert_eq!(
+            std::fs::read_to_string(path(&dir)).expect("read"),
+            "{not json"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -757,7 +845,8 @@ mod tests {
                 approvals: Approvals::Auto,
                 always_collapse_thoughts: false,
                 show_thinking: false,
-                desktop_control: false,
+                desktop_control: true,
+                desktop_control_migrated: true,
                 bot_desktop: false,
                 personality: "pirate".into(),
                 explicit_personalities: false,
@@ -784,6 +873,7 @@ mod tests {
                 dock_panels: false,
                 dock_layout: DockLayout::default(),
                 grok_cli_proxy: true,
+                retry_refused_locally: true,
             }
         );
         save(&dir, &loaded).expect("save");

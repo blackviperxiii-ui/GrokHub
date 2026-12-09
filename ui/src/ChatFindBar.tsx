@@ -1,6 +1,7 @@
 // The find bar over the chat (Ctrl+F): type to find, Enter for the next
 // match, Shift+Enter for the one before, Esc to close.
 import type { KeyboardEvent } from "react";
+import { ChevronDown, ChevronUp, X } from "lucide-react";
 
 export const FIND_LABEL = "Find in chat";
 export const FIND_PLACEHOLDER = "Find in this chat";
@@ -22,6 +23,7 @@ export function ChatFindBar({
   onClose: () => void;
 }) {
   function onKeyDown(event: KeyboardEvent<HTMLInputElement>) {
+    if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
     if (event.key === "Enter") {
       event.preventDefault();
       onStep(!event.shiftKey);
@@ -47,13 +49,13 @@ export function ChatFindBar({
         {label}
       </span>
       <button type="button" className="quiet" disabled={!hasHits} title="Previous (Shift+Enter)" aria-label="Previous match" onClick={() => onStep(false)}>
-        ↑
+        <ChevronUp size={16} strokeWidth={1.8} aria-hidden />
       </button>
       <button type="button" className="quiet" disabled={!hasHits} title="Next (Enter)" aria-label="Next match" onClick={() => onStep(true)}>
-        ↓
+        <ChevronDown size={16} strokeWidth={1.8} aria-hidden />
       </button>
       <button type="button" className="quiet" title="Close (Esc)" aria-label="Close find" onClick={onClose}>
-        ×
+        <X size={16} strokeWidth={1.8} aria-hidden />
       </button>
     </div>
   );

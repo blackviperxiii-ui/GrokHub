@@ -79,6 +79,7 @@ pub mod file_watch;
 pub mod findings;
 pub mod fix_plan;
 pub mod fleet;
+pub mod fleet_sync_crypto;
 pub mod focus_app;
 pub mod frame;
 pub mod game_companion;
@@ -103,6 +104,7 @@ pub mod governor;
 pub mod greeting;
 pub mod grok_loop;
 pub mod hands;
+pub mod harness_view;
 pub mod health;
 pub mod heartbeat;
 pub mod heartbeat_throttle;
@@ -111,6 +113,15 @@ pub mod history;
 pub mod hobby_paths;
 pub mod home;
 pub mod home_assistant;
+pub mod home_devices;
+pub mod home_lan;
+pub mod hub_mode;
+pub mod matter_bridge;
+pub mod matter_sidecar;
+pub mod thread_otbr;
+pub mod fleet_lan;
+pub mod fleet_reconnect;
+pub mod fleet_remote;
 pub mod host_plan;
 pub mod host_safety;
 pub mod http;
@@ -130,6 +141,7 @@ pub mod gw2_api;
 pub mod interests;
 pub mod journal;
 pub mod know_me;
+pub mod knowledge_pack;
 pub mod learn;
 pub mod learn_notes;
 pub mod learn_skill;
@@ -240,6 +252,7 @@ pub mod static_embed;
 pub mod steam;
 pub mod steam_achievements;
 pub mod steam_wishlist;
+pub mod store_catalog;
 pub mod stream;
 pub mod stt_stream;
 pub mod systems_brief;
@@ -493,6 +506,12 @@ pub use heartbeat::{
 pub use heartbeat_throttle::{
     ActOutcome, HeartbeatPace, HeartbeatThrottle, PaceGate, PaceHold, ProactiveAct, PACE_NORMAL,
 };
+pub use harness_view::{
+    hide_from_transcript, is_blocked_harness_instruction, is_discarded_attempt_text,
+    is_harness_steering_text, plain_tool_words, scrub_assistant_tool_ids,
+    scrub_blocked_harness_instruction, scrub_visible_assistant_text, strip_harness_steering,
+    DISCARDED_ATTEMPT, FRIENDLY_BLOCKED,
+};
 pub use history::{
     dedupe_hits, palette_file_shown, palette_forget_stale_walk, palette_row_action,
     palette_search_is_saved, search_corpus, search_corpus_tagged, search_place, search_text,
@@ -608,6 +627,14 @@ pub use organs::{
     should_keep_frame, thread_host_receipts, thread_host_receipts_from, LocalClock,
     MidThoughtGreet, RoomPlan, WallClock, PRESENCE_RING_MS,
 };
+pub use fleet_lan::{
+    advertise_share, advertise_share_with_identity, bind_ip_for, browse_nearby,
+    host_network_privacy, join_unreachable, lan_bind_allowed, live_ifaces, live_ifaces_passive,
+    live_primary_ip, nearby_from, nearby_with_identity, network_fingerprint, pick_share_addresses,
+    registration_count, set_lan_bind_allowed, share_addresses, share_copy_text, stop_advertise,
+    LanPick, NearbyShare, NetIface, NetworkPrivacy, OtherNetwork, LAN_ALLOW_KEY,
+    NETWORK_PRIVACY_HINT, SHARE_SERVICE,
+};
 pub use pair::{
     devices_shows_pair_code, hub_pair_url, lan_bind_in_use, make_pair_code, normalize_code,
     pair_code_is_live, parse_hostname_i, pick_lan_ipv4, start_hub_rotates_pair, CODE_ALPH,
@@ -691,14 +718,26 @@ pub use shortcuts::{
     palette_shortcut, perm_key, shortcut_help, ComposerEnter, ComposerGo, PermKey, SHORTCUTS,
 };
 pub use situation::{echoes_source, learn_from_turns, LearnedMove, MoveKind};
+pub use knowledge_pack::{
+    install_knowledge_pack_bytes, install_knowledge_pack_from_file,
+    install_knowledge_pack_with_cap, knowledge_dir, knowledge_pack_dir, rollback_knowledge_pack,
+    validate_staged_knowledge_pack, KnowledgePackInstallOutcome, KnowledgePackManifest,
+    KnowledgePackValidation, KNOWLEDGE_DIR, KNOWLEDGE_PACK_MAX_BYTES, KNOWLEDGE_QUARANTINE_DIR,
+    KNOWLEDGE_SAMPLE_ROWS,
+};
 pub use skill::{
-    apply_skill_follow, bump_skill_run, is_feedback_ask, is_hard_run, is_junk_skill,
-    load_skill_lock, match_skill, parse_skill_md, parse_skill_meta, patch_skill, prefer_patch,
-    propose_skill_from_turn, render_skill_md, render_skill_md_with_meta, save_skill_lock,
-    scan_skill_md, skill_dir_name, skill_follow_block, skill_lock_path, skill_quarantine_reason,
-    skill_safe, skill_use_in_chat_prompt, validate_skill_md_text, verify_and_record_skill,
-    SkillLockEntry, SkillLockfile, SkillMd, SkillMeta, SkillScan, SkillThreat, AUTO_SKILL_PITFALL,
-    SKILL_LOCK_FILE,
+    apply_skill_follow, bump_skill_run, classify_prompt_injection_cpu, is_allowed_spdx_license,
+    is_feedback_ask, is_hard_run, is_junk_skill, load_skill_lock, match_skill, parse_skill_md,
+    parse_skill_meta, patch_skill, prefer_patch, propose_skill_from_turn,
+    register_prompt_injection_classifier, render_skill_md, render_skill_md_with_meta,
+    save_skill_lock, scan_skill_markdown_references, scan_skill_md, scan_staged_skill_dir,
+    sha256_hex_bytes, skill_dir_name, skill_follow_block, skill_lock_path,
+    skill_quarantine_reason, skill_safe, skill_use_in_chat_prompt, validate_skill_md_text,
+    validate_skill_rel_path, verify_and_record_skill, verify_sha256_hex,
+    InjectionClassifierVerdict, PromptInjectionClassifier, SkillBundleScan, SkillFileThreat,
+    SkillLockEntry, SkillLockfile, SkillMd, SkillMeta, SkillScan, SkillThreat,
+    ALLOWED_SPDX_LICENSES, AUTO_SKILL_PITFALL, SKILL_BUNDLE_MAX_BYTES, SKILL_BUNDLE_MAX_FILES,
+    SKILL_LOCK_FILE, SKILL_MD_MAX_BYTES,
 };
 pub use skill_bundles::{
     builtin_bundles, bundle_by_slug, bundle_load_prompt, list_bundles, parse_bundle_yaml,
@@ -718,12 +757,15 @@ pub use skill_install_link::{
 };
 pub use skill_pack::{
     install_library_skill, install_library_skill_text, library_pack_by_id, library_packs,
-    library_skill_by_id, library_skills, render_library_skill_md, LibrarySkill, PackInfo,
-    EVERYDAY_LIFE_PACK, EVERYDAY_LIFE_SKILLS,
+    library_skill_by_id, library_skills, render_library_skill_md,
+    stage_and_update_library_skill_text, LibrarySkill, PackInfo, EVERYDAY_LIFE_PACK,
+    EVERYDAY_LIFE_SKILLS, LIBRARY_PACK_LICENSE,
 };
 pub use skills_hub::{
     fetch_skill_md, install_hub_skill, parse_clawhub_search, parse_github_tree_skills,
-    parse_skills_sh_search, parse_well_known_index, search_hub, HubHit, HubSource, InstallOutcome,
+    parse_skills_sh_search, parse_well_known_index, search_hub, stage_and_install_community_skill,
+    stage_and_install_community_skill_with_classifier, CommunitySkillPackage, HubHit, HubSource,
+    InstallOutcome, SKILL_QUARANTINE_DIR,
 };
 pub use slash::{
     filter_slash_commands, filter_slash_hits, grok_command_hits, is_cabin_slash_turn,
@@ -738,6 +780,20 @@ pub use state::{
     clear_pending_after_complete, is_phone_name, load_hub_state, merge_put_snapshot,
     save_hub_state, state_for_disk, swap_hub_snapshot, CompleteError, HubState, PairError,
     DEFAULT_PORT, HUB_KIND,
+};
+pub use store_catalog::{
+    adopt as adopt_store_catalog, assets as store_catalog_assets, bundled_store_catalog,
+    bundled_version as store_catalog_bundled_version, catalog_sha256_hex as store_catalog_sha256_hex,
+    check as check_store_catalog, current as current_store_catalog,
+    current_version as current_store_catalog_version, dir as store_catalog_dir,
+    due as store_catalog_due, forget as forget_store_catalog, parse_and_validate_store_catalog, refresh as refresh_store_catalog,
+    saved as saved_store_catalog, saved_channel as saved_store_catalog_channel,
+    saved_with as saved_store_catalog_with, stamp as stamp_store_catalog,
+    stream_reader_to_file as stream_store_reader_to_file, tidy as tidy_store_catalog,
+    tidy_with as tidy_store_catalog_with, verify_entry_digest_and_size, verify_entry_payload,
+    StoreCatalog, StoreCatalogEntry,
+    StoreEntryKind, STORE_CATALOG_DIR, STORE_CATALOG_FILE, STORE_CATALOG_MAX_BYTES,
+    STORE_CHECK_EVERY_MS,
 };
 pub use stream::{
     chat_include_usage, chat_stream_flag, fold_sse_acc, fold_stream_fields, fold_stream_token,
@@ -813,10 +869,13 @@ pub use voice::{
 };
 pub use wake_word::{
     effective_phrases, effective_stop, match_phrase, normalize_phrase, phrase_in_text,
-    route_profile, set_default_profile, set_enabled, set_mic_consent, set_phrases, set_routes,
-    set_stop_phrases, WakeAction, WakeConfig, WakeConsent, WakeListener, WakePhase, WakeRoute,
-    DEFAULT_PHRASES, DEFAULT_STOP, LISTEN_OFF, MAX_PHRASES, MAX_ROUTES, MAX_STOP, MIC_OFF,
-    PHRASE_MAX, VOICE_BUSY,
+    route_profile, set_allow_in_games, set_default_profile, set_enabled, set_mic_consent,
+    set_phrases, set_routes, set_stop_phrases, AcousticKwsEngine, DualGateConfig, KwsCandidate,
+    KwsVerification, LocalAcousticKws, WakeAction, WakeConfig, WakeConsent, WakeGateStep,
+    WakeListener, WakePauseReason, WakePhase, WakeRoute, WakeVadGate, BATTERY_PAUSED,
+    DEFAULT_PHRASES, DEFAULT_STOP, GAME_MUTED, KWS_STAGE1_THRESHOLD, KWS_STAGE2_THRESHOLD,
+    LISTEN_OFF, MAX_PHRASES, MAX_ROUTES, MAX_STOP, MIC_OFF, PHRASE_MAX, VOICE_BUSY,
+    WAKE_COOLDOWN_MS,
 };
 pub use windshield::{
     build_windshield, control_at, filter_atspi_rows, is_interactive_role, keep_atspi_row,

@@ -1,3 +1,4 @@
+import { errorText } from "./errorText";
 import { useEffect, useState } from "react";
 import {
   forgetPcRhythm,
@@ -27,7 +28,7 @@ export function PcHelpers() {
   const [note, setNote] = useState<string | null>(null);
 
   useEffect(() => {
-    getPcHelpers().then(setPage, (err) => setNote(String(err)));
+    getPcHelpers().then(setPage, (err) => setNote(errorText(err)));
   }, []);
 
   async function save(job: Promise<Shape>) {
@@ -35,13 +36,13 @@ export function PcHelpers() {
       setPage(await job);
       setNote("Saved.");
     } catch (err) {
-      setNote(String(err));
+      setNote(errorText(err));
     }
   }
 
   const retry = () => {
     setNote(null);
-    void getPcHelpers().then(setPage, (err) => setNote(String(err)));
+    void getPcHelpers().then(setPage, (err) => setNote(errorText(err)));
   };
 
   if (!page) {

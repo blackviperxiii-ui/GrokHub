@@ -11,7 +11,7 @@ const api = vi.hoisted(() => ({
 
 vi.mock("./api", () => api);
 
-import { doneLine, droppedLine, FollowUpRow, GOAL_MAX, GoalAsk, Goals, MINE_EMPTY, PLAN_IT, SHELF_EMPTY, TODAY_EMPTY, TRY_AGAIN, YOUR_WEEK } from "./Goals";
+import { doneLine, droppedLine, finishedLine, FollowUpRow, GOAL_MAX, GoalAsk, Goals, MINE_EMPTY, PLAN_IT, SHELF_EMPTY, TODAY_EMPTY, TRY_AGAIN, YOUR_WEEK } from "./Goals";
 
 const EMPTY: GoalBoard = { today: [], mine: [], suggested: [], season: { label: "Oct to Dec 2026", done: 0, trophies: [], badges: [] } };
 
@@ -183,13 +183,13 @@ describe("Goals", () => {
 
   it("the Undo goes away after the next press", async () => {
     api.getGoals.mockResolvedValue({ ...EMPTY, mine: [FISHING, ELDEN] });
-    api.goalAct.mockResolvedValueOnce({ board: { ...EMPTY, mine: [ELDEN] } });
-    api.goalAct.mockResolvedValueOnce({ board: EMPTY });
+    api.goalAct.mockResolvedValueOnce({ board: { ...EMPTY, mine: [FISHING] } });
+    api.goalAct.mockResolvedValueOnce({ board: { ...EMPTY, mine: [{ ...FISHING, detail: "94 / 99 · 5 levels to 99" }] } });
     render(<Goals />);
-    await userEvent.click(await screen.findByRole("button", { name: "Drop: Old School RuneScape · 99 Fishing" }));
+    await userEvent.click(await screen.findByRole("button", { name: "Drop: Elden Ring · Finish" }));
     await screen.findByRole("button", { name: "Undo" });
-    await userEvent.click(screen.getByRole("button", { name: "Done: Elden Ring · Finish" }));
-    await screen.findByText(MINE_EMPTY);
+    await userEvent.click(screen.getByRole("button", { name: "+1 on Old School RuneScape · 99 Fishing" }));
+    expect(await screen.findByText("94 / 99 · 5 levels to 99")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Undo" })).not.toBeInTheDocument();
   });
 
@@ -229,5 +229,39 @@ describe("Goals", () => {
     await userEvent.click(screen.getByRole("button", { name: "Not now" }));
     expect(api.goalAct).toHaveBeenCalledWith([{ act: "notNow", id: "g2" }]);
     expect(done).toHaveBeenCalled();
+  });
+
+  it("Done offers Undo and restores the finished goal back onto the board", async () => {
+    api.getGoals.mockResolvedValue({ ...EMPTY, mine: [FISHING, ELDEN] });
+    api.goalAct.mockResolvedValueOnce({
+      board: {
+        ...EMPTY,
+        mine: [ELDEN],
+        season: { label: "Oct to Dec 2026", done: 1, trophies: [{ ...FISHING, doneOn: "Dec 8" }], badges: [] },
+      },
+    });
+    api.goalAct.mockResolvedValueOnce({ board: { ...EMPTY, mine: [FISHING, ELDEN] } });
+    render(<Goals />);
+    await userEvent.click(await screen.findByRole("button", { name: "Done: Old School RuneScape · 99 Fishing" }));
+    expect(api.goalAct).toHaveBeenLastCalledWith([{ act: "done", id: "g1" }]);
+    expect(await screen.findByText(finishedLine("Old School RuneScape · 99 Fishing"), { exact: false })).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Undo" }));
+    expect(api.goalAct).toHaveBeenLastCalledWith([{ act: "restore", id: "g1" }]);
+    expect(await screen.findByText("93 / 99 · 6 levels to 99")).toBeInTheDocument();
+  });
+
+  it("GoalAsk error keeps Track and Not now buttons visible for retry with plain error text", async () => {
+    api.goalAct.mockRejectedValueOnce({ message: "InvokeError: Couldn't save that goal.\n  at invoke (api.ts:12:4)" });
+    api.goalAct.mockResolvedValueOnce({ board: EMPTY });
+    const done = vi.fn();
+    render(<GoalAsk id="g2" title={ELDEN.title} onDone={done} />);
+    await userEvent.click(screen.getByRole("button", { name: "Track" }));
+    const errStatus = await screen.findByRole("status");
+    expect(errStatus).toHaveTextContent("Couldn't save that goal.");
+    expect(screen.getByRole("button", { name: "Track" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Not now" })).toBeEnabled();
+    await userEvent.click(screen.getByRole("button", { name: "Track" }));
+    expect(api.goalAct).toHaveBeenCalledTimes(2);
+    expect(await screen.findByRole("status")).toHaveTextContent("Tracking it.");
   });
 });

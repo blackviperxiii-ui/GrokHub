@@ -607,9 +607,25 @@ fn mime(name: &str) -> Option<&'static str> {
     })
 }
 
-/// A gallery file as a data URL, by its bare name. A name with a path in it
-/// is refused before anything is read.
-pub fn image(config_dir: &Path, name: &str) -> Result<String, String> {
+/// Longest edge of a Library Creations / Artifacts thumbnail, in pixels.
+pub const THUMB_MAX_PX: u32 = 256;
+const THUMB_JPEG_QUALITY: u8 = 82;
+const THUMB_DECODE_MAX_PX: u32 = 16_384;
+const THUMB_DECODE_MAX_ALLOC: u64 = 256 * 1024 * 1024;
+const THUMB_PASSTHROUGH_BYTES: u64 = 128 * 1024;
+
+static THUMB_DECODE: Mutex<()> = Mutex::new(());
+static THUMB_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn thumbs_dir(config_dir: &Path) -> PathBuf {
+    config_dir.join("thumbs")
+}
+
+fn resolve_image_file(
+    config_dir: &Path,
+    name: &str,
+    only_pictures: bool,
+) -> Result<(PathBuf, &'static str), String> {
     const NOT_OURS: &str = "Not an Imagine file.";
     let bare = !name.is_empty()
         && !name.starts_with('.')
@@ -618,13 +634,39 @@ pub fn image(config_dir: &Path, name: &str) -> Result<String, String> {
     if !bare {
         return Err(NOT_OURS.into());
     }
-    let mime = mime(name).ok_or(NOT_OURS)?;
+    let mime = if only_pictures {
+        picture_mime(name)
+    } else {
+        mime(name)
+    }
+    .ok_or(NOT_OURS)?;
     let path = [wall_dir(config_dir), media_dir(config_dir)]
         .into_iter()
         .map(|dir| dir.join(name))
         .find(|p| p.is_file())
         .ok_or_else(|| "That file is gone.".to_string())?;
+    Ok((path, mime))
+}
+
+/// A gallery file as a data URL, by its bare name. A name with a path in it
+/// is refused before anything is read.
+pub fn image(config_dir: &Path, name: &str) -> Result<String, String> {
+    let (path, mime) = resolve_image_file(config_dir, name, false)?;
     data_url(&path, mime)
+}
+
+/// A cached ~256 px thumbnail of a gallery picture as a data URL, by its bare name.
+pub fn image_thumb(config_dir: &Path, name: &str) -> Result<String, String> {
+    let (path, mime) = resolve_image_file(config_dir, name, true)?;
+    thumb_data_url(config_dir, &path, mime)
+}
+
+fn encode_data_url(mime: &str, bytes: &[u8]) -> String {
+    use base64::Engine as _;
+    format!(
+        "data:{mime};base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    )
 }
 
 /// `path` as a data URL, up to the media file cap.
@@ -634,11 +676,169 @@ fn data_url(path: &Path, mime: &str) -> Result<String, String> {
         return Err("That file is too big to show.".into());
     }
     let bytes = std::fs::read(path).map_err(|_| "That file is gone.".to_string())?;
-    use base64::Engine as _;
-    Ok(format!(
-        "data:{mime};base64,{}",
-        base64::engine::general_purpose::STANDARD.encode(bytes)
-    ))
+    Ok(encode_data_url(mime, &bytes))
+}
+
+fn thumb_cache_key(rel: &str, len: u64, mtime_nanos: u128) -> String {
+    let mut h: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+    let prime: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= u128::from(b);
+            h = h.wrapping_mul(prime);
+        }
+        h ^= 0xff;
+        h = h.wrapping_mul(prime);
+    };
+    mix(rel.as_bytes());
+    mix(&len.to_le_bytes());
+    mix(&mtime_nanos.to_le_bytes());
+    format!("{h:032x}")
+}
+
+fn write_thumb_cache(path: &Path, bytes: &[u8]) {
+    let Some(dir) = path.parent() else {
+        return;
+    };
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let seq = THUMB_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(
+        "{}.{}.{}.tmp",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("thumb"),
+        std::process::id(),
+        seq
+    ));
+    if std::fs::write(&tmp, bytes).is_err() || std::fs::rename(&tmp, path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+/// Returns a cached ~256 px thumbnail data URL for `file`, generating and
+/// storing it under `thumbs/` on cache miss.
+fn thumb_data_url(config_dir: &Path, file: &Path, mime: &str) -> Result<String, String> {
+    use image::{ImageDecoder as _, ImageEncoder as _};
+
+    let (ext, out_mime) = match mime {
+        "image/jpeg" => ("jpg", "image/jpeg"),
+        "image/png" => ("png", "image/png"),
+        // WebP/GIF decoders are not enabled in this build; return original bounded by MEDIA_FILE_CAP.
+        _ => return data_url(file, mime),
+    };
+    let meta = std::fs::metadata(file).map_err(|e| e.to_string())?;
+    let len = meta.len();
+    if len > nyx_core::MEDIA_FILE_CAP {
+        return Err("That file is too big to show.".into());
+    }
+    let mtime_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0u128, |d| d.as_nanos());
+    let rel_key = match (config_dir.canonicalize(), file.canonicalize()) {
+        (Ok(croot), Ok(cfile)) => cfile
+            .strip_prefix(&croot)
+            .unwrap_or(&cfile)
+            .to_string_lossy()
+            .into_owned(),
+        _ => file
+            .strip_prefix(config_dir)
+            .unwrap_or(file)
+            .to_string_lossy()
+            .into_owned(),
+    };
+    let key = thumb_cache_key(&rel_key, len, mtime_nanos);
+    let cached = thumbs_dir(config_dir).join(format!("{key}.{ext}"));
+    if let Ok(bytes) = std::fs::read(&cached) {
+        if !bytes.is_empty() {
+            return Ok(encode_data_url(out_mime, &bytes));
+        }
+    }
+
+    let opened = std::fs::File::open(file).map_err(|_| "That picture is gone.".to_string())?;
+    let mut reader = image::ImageReader::new(std::io::BufReader::new(opened))
+        .with_guessed_format()
+        .map_err(|_| "That picture couldn't be read.".to_string())?;
+    if !matches!(
+        reader.format(),
+        Some(image::ImageFormat::Png | image::ImageFormat::Jpeg)
+    ) {
+        if len <= THUMB_PASSTHROUGH_BYTES {
+            return data_url(file, mime);
+        }
+        return Err("That picture couldn't be read.".into());
+    }
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(THUMB_DECODE_MAX_PX);
+    limits.max_image_height = Some(THUMB_DECODE_MAX_PX);
+    limits.max_alloc = Some(THUMB_DECODE_MAX_ALLOC);
+    reader.limits(limits);
+
+    let _one = THUMB_DECODE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut decoder = match reader.into_decoder() {
+        Ok(d) => d,
+        Err(_) if len <= THUMB_PASSTHROUGH_BYTES => {
+            drop(_one);
+            return data_url(file, mime);
+        }
+        Err(_) => return Err("That picture couldn't be read.".into()),
+    };
+    if decoder.total_bytes() > THUMB_DECODE_MAX_ALLOC {
+        return Err("That picture is too big to thumbnail.".into());
+    }
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let icc = decoder.icc_profile().ok().flatten();
+    let img = match image::DynamicImage::from_decoder(decoder) {
+        Ok(img) => img,
+        Err(_) if len <= THUMB_PASSTHROUGH_BYTES => {
+            drop(_one);
+            return data_url(file, mime);
+        }
+        Err(_) => return Err("That picture couldn't be read.".into()),
+    };
+
+    if img.width().max(img.height()) <= THUMB_MAX_PX
+        && orientation == image::metadata::Orientation::NoTransforms
+        && len <= THUMB_PASSTHROUGH_BYTES
+    {
+        drop(img);
+        drop(_one);
+        let bytes = std::fs::read(file).map_err(|_| "That picture is gone.".to_string())?;
+        write_thumb_cache(&cached, &bytes);
+        return Ok(encode_data_url(out_mime, &bytes));
+    }
+
+    let mut thumb = if img.width().max(img.height()) > THUMB_MAX_PX {
+        img.thumbnail(THUMB_MAX_PX, THUMB_MAX_PX)
+    } else {
+        img
+    };
+    drop(_one);
+    if orientation != image::metadata::Orientation::NoTransforms {
+        thumb.apply_orientation(orientation);
+    }
+
+    let mut out = Vec::new();
+    let written = if out_mime == "image/jpeg" {
+        let mut encoder =
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, THUMB_JPEG_QUALITY);
+        if let Some(icc) = icc {
+            let _ = encoder.set_icc_profile(icc);
+        }
+        thumb.to_rgb8().write_with_encoder(encoder)
+    } else {
+        let mut encoder = image::codecs::png::PngEncoder::new(&mut out);
+        if let Some(icc) = icc {
+            let _ = encoder.set_icc_profile(icc);
+        }
+        thumb.write_with_encoder(encoder)
+    };
+    written.map_err(|e| format!("Could not encode thumbnail: {e}"))?;
+    write_thumb_cache(&cached, &out);
+    Ok(encode_data_url(out_mime, &out))
 }
 
 /// The image type of a file name, or `None` for a video or anything else.
@@ -732,16 +932,11 @@ pub fn save_to_library_with(
         .ok_or_else(|| "Could not save to Library.".to_string())
 }
 
-/// A picture a chat's tool made, as a data URL. Only a picture file inside
-/// `{config}/media/` or a chat's `{config}/sessions/<id>/media/` is read,
-/// after links are followed, so a tool result can't point the chat at
-/// another file on this computer. `may_read` gets the chat id of a
-/// `sessions/<id>/media/` file, or `None` for `media/`, and can refuse it.
-pub fn chat_picture(
+fn resolve_chat_picture(
     config_dir: &Path,
     path: &str,
     may_read: &dyn Fn(Option<&str>) -> bool,
-) -> Result<String, String> {
+) -> Result<(PathBuf, &'static str), String> {
     const NOT_OURS: &str = "Not a picture this app made.";
     let mime = picture_mime(path).ok_or(NOT_OURS)?;
     let file = std::fs::canonicalize(path).map_err(|_| "That picture is gone.".to_string())?;
@@ -758,7 +953,32 @@ pub fn chat_picture(
     if !may_read(chat) || !file.is_file() {
         return Err(NOT_OURS.into());
     }
+    Ok((file, mime))
+}
+
+/// A picture a chat's tool made, as a data URL. Only a picture file inside
+/// `{config}/media/` or a chat's `{config}/sessions/<id>/media/` is read,
+/// after links are followed, so a tool result can't point the chat at
+/// another file on this computer. `may_read` gets the chat id of a
+/// `sessions/<id>/media/` file, or `None` for `media/`, and can refuse it.
+pub fn chat_picture(
+    config_dir: &Path,
+    path: &str,
+    may_read: &dyn Fn(Option<&str>) -> bool,
+) -> Result<String, String> {
+    let (file, mime) = resolve_chat_picture(config_dir, path, may_read)?;
     data_url(&file, mime)
+}
+
+/// A cached ~256 px thumbnail of a picture a chat's tool made, as a data URL.
+/// Enforces the exact same folder and chat-ownership checks as [`chat_picture`].
+pub fn chat_picture_thumb(
+    config_dir: &Path,
+    path: &str,
+    may_read: &dyn Fn(Option<&str>) -> bool,
+) -> Result<String, String> {
+    let (file, mime) = resolve_chat_picture(config_dir, path, may_read)?;
+    thumb_data_url(config_dir, &file, mime)
 }
 
 /// The run in flight, so Stop reaches it. One at a time.
@@ -1565,5 +1785,94 @@ mod tests {
             .tiles
             .iter()
             .any(|t| t.prompt == "ocean waves" && t.video));
+    }
+
+    fn real_png(w: u32, h: u32) -> Vec<u8> {
+        let img = image::RgbImage::from_fn(w, h, |x, y| {
+            image::Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8])
+        });
+        let mut out = Vec::new();
+        img.write_with_encoder(image::codecs::png::PngEncoder::new(&mut out))
+            .unwrap();
+        out
+    }
+
+    fn real_jpeg(w: u32, h: u32) -> Vec<u8> {
+        let img = image::RgbImage::from_fn(w, h, |x, y| {
+            image::Rgb([(x % 256) as u8, (y % 256) as u8, 96])
+        });
+        let mut out = Vec::new();
+        img.write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 90))
+            .unwrap();
+        out
+    }
+
+    fn decode_data_url(url: &str, prefix: &str) -> image::DynamicImage {
+        use base64::Engine as _;
+        let b64 = url
+            .strip_prefix(prefix)
+            .unwrap_or_else(|| panic!("expected prefix {prefix}, got {}", &url[..url.len().min(40)]));
+        let raw = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .unwrap();
+        image::load_from_memory(&raw).unwrap()
+    }
+
+    #[test]
+    fn image_and_chat_picture_thumbs_resize_to_256px_cache_and_enforce_scope() {
+        let d = dirs("thumbs");
+        let wdir = wall_dir(&d.config);
+        let chat_media = d.config.join("sessions").join("chat-1").join("media");
+        std::fs::create_dir_all(&wdir).unwrap();
+        std::fs::create_dir_all(&chat_media).unwrap();
+
+        let wall_png = real_png(1024, 512);
+        let wall_file = wdir.join("gen-1_a.png");
+        std::fs::write(&wall_file, &wall_png).unwrap();
+
+        let chat_jpg = real_jpeg(800, 600);
+        let chat_file = chat_media.join("photo.jpg");
+        std::fs::write(&chat_file, &chat_jpg).unwrap();
+
+        let wall_thumb_url = image_thumb(&d.config, "gen-1_a.png").unwrap();
+        let wall_thumb = decode_data_url(&wall_thumb_url, "data:image/png;base64,");
+        assert_eq!((wall_thumb.width(), wall_thumb.height()), (256, 128));
+
+        let chat_thumb_url =
+            chat_picture_thumb(&d.config, &chat_file.display().to_string(), &|_| true).unwrap();
+        let chat_thumb = decode_data_url(&chat_thumb_url, "data:image/jpeg;base64,");
+        assert_eq!((chat_thumb.width(), chat_thumb.height()), (256, 192));
+
+        // Cache files exist in thumbs/ and shrink payloads substantially.
+        let cached_files: Vec<_> = std::fs::read_dir(thumbs_dir(&d.config))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .collect();
+        assert_eq!(cached_files.len(), 2);
+        assert!(wall_thumb_url.len() < image(&d.config, "gen-1_a.png").unwrap().len());
+        assert!(
+            chat_thumb_url.len()
+                < chat_picture(&d.config, &chat_file.display().to_string(), &|_| true)
+                    .unwrap()
+                    .len()
+        );
+
+        // Cache hit returns identical data URL even without re-decoding.
+        assert_eq!(image_thumb(&d.config, "gen-1_a.png").unwrap(), wall_thumb_url);
+        assert_eq!(
+            chat_picture_thumb(&d.config, &chat_file.display().to_string(), &|_| true).unwrap(),
+            chat_thumb_url
+        );
+
+        // Security checks match image() and chat_picture().
+        assert_eq!(
+            image_thumb(&d.config, "../secret.png").unwrap_err(),
+            "Not an Imagine file."
+        );
+        assert_eq!(
+            chat_picture_thumb(&d.config, &chat_file.display().to_string(), &|_| false)
+                .unwrap_err(),
+            "Not a picture this app made."
+        );
     }
 }

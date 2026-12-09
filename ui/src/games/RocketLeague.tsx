@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { gameRl, type RocketLeagueView } from "../api";
+import { copyText } from "../features/clipboard/copyText";
 
 export function RocketLeague() {
   const [view, setView] = useState<RocketLeagueView | null>(null);
@@ -23,11 +24,10 @@ export function RocketLeague() {
 
   async function copySetting() {
     if (!view) return;
-    try {
-      await navigator.clipboard.writeText(view.iniLine);
+    if (await copyText(view.iniLine)) {
       setCopied(true);
-    } catch (e) {
-      setErr(String(e));
+    } else {
+      setErr("Couldn't copy.");
     }
   }
 

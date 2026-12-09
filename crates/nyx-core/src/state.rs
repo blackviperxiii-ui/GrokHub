@@ -24,14 +24,107 @@ pub struct PairCode {
     pub tries: u32,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Peer {
     pub id: String,
     pub name: String,
+    /// Ephemeral plaintext token returned once at `/v1/pair`; never persisted
+    /// to disk (`hub-state.json` stores [`Self::token_sha256`] only).
+    #[serde(default, skip_serializing)]
     pub token: String,
+    /// SHA-256 hex digest of the bearer token (empty only on in-memory test
+    /// fixtures constructed without calling `Peer::new`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub token_sha256: String,
+    /// Optional Ed25519 identity public key (hex) exchanged at pairing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_key: Option<String>,
+    /// Short non-secret SHA-256 fingerprint of the peer's E2EE sync root key
+    /// (the key itself lives only in the OS keychain).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_key_id: Option<String>,
+    /// Sync epoch when this peer last paired or rotated.
+    #[serde(default = "default_sync_epoch")]
+    pub sync_epoch: u64,
     #[serde(default)]
     pub last_seen: u64,
+    /// Unix ms of the last heartbeat/status/fleet ping received from this peer.
+    #[serde(default)]
+    pub last_heartbeat_ms: u64,
+}
+
+fn default_sync_epoch() -> u64 {
+    1
+}
+
+impl Peer {
+    /// Construct a peer storing only the SHA-256 digest of `token` for disk
+    /// persistence while keeping `token` in memory for the pairing reply.
+    pub fn new(id: impl Into<String>, name: impl Into<String>, token: impl Into<String>, last_seen: u64) -> Self {
+        let token = token.into();
+        let token_sha256 = if token.is_empty() {
+            String::new()
+        } else {
+            crate::companion_nodes::token_hash(&token)
+        };
+        Self {
+            id: id.into(),
+            name: name.into(),
+            token,
+            token_sha256,
+            public_key: None,
+            sync_key_id: None,
+            sync_epoch: 1,
+            last_seen,
+            last_heartbeat_ms: last_seen,
+        }
+    }
+
+    /// Stable key identifying this peer + credential epoch without exposing
+    /// the raw bearer token.
+    pub fn auth_key(&self) -> &str {
+        if !self.token_sha256.is_empty() {
+            &self.token_sha256
+        } else {
+            &self.token
+        }
+    }
+
+    /// Constant-time check against a presented bearer token.
+    pub fn matches_token(&self, candidate: &str) -> bool {
+        if candidate.is_empty() {
+            return false;
+        }
+        if !self.token_sha256.is_empty() {
+            let digest = crate::companion_nodes::token_hash(candidate);
+            return ct_eq(self.token_sha256.as_bytes(), digest.as_bytes());
+        }
+        !self.token.is_empty() && ct_eq(self.token.as_bytes(), candidate.as_bytes())
+    }
+
+    /// Disk-safe copy: guarantees `token_sha256` is populated and drops any
+    /// plaintext `token` so secrets never hit `hub-state.json`.
+    pub fn redacted_for_disk(&self) -> Self {
+        let token_sha256 = if !self.token_sha256.is_empty() {
+            self.token_sha256.clone()
+        } else if !self.token.is_empty() {
+            crate::companion_nodes::token_hash(&self.token)
+        } else {
+            String::new()
+        };
+        Self {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            token: String::new(),
+            token_sha256,
+            public_key: self.public_key.clone(),
+            sync_key_id: self.sync_key_id.clone(),
+            sync_epoch: self.sync_epoch,
+            last_seen: self.last_seen,
+            last_heartbeat_ms: self.last_heartbeat_ms,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -58,6 +151,13 @@ pub struct HubState {
     /// Kept while the hub runs; a computer re-sends its card each minute.
     #[serde(skip)]
     pub fleet: Vec<crate::fleet::MachineCard>,
+    /// This hub's Ed25519 identity public key (hex), loaded from the OS
+    /// keychain at startup and never stored in `hub-state.json`.
+    #[serde(skip)]
+    pub identity_public_key: Option<String>,
+    /// Monotonic E2EE sync epoch counter; incremented whenever a peer is revoked.
+    #[serde(default = "default_sync_epoch")]
+    pub sync_epoch: u64,
 }
 
 impl HubState {
@@ -75,6 +175,8 @@ impl HubState {
             inhabit: None,
             last_frame: None,
             fleet: vec![],
+            identity_public_key: None,
+            sync_epoch: 1,
         }
     }
 
@@ -136,10 +238,17 @@ impl HubState {
             n.chars().take(48).collect()
         };
         let token = new_token();
+        let token_sha256 = crate::companion_nodes::token_hash(&token);
+        let now = now_ms();
+        let sync_epoch = self.sync_epoch.max(1);
         if let Some(p) = self.peers.iter_mut().find(|p| p.id == id) {
             p.name = name;
             p.token = token;
-            p.last_seen = now_ms();
+            p.token_sha256 = token_sha256;
+            p.sync_key_id = None;
+            p.sync_epoch = sync_epoch;
+            p.last_seen = now;
+            p.last_heartbeat_ms = now;
             let out = p.clone();
             self.pair = None;
             return Ok(out);
@@ -148,11 +257,57 @@ impl HubState {
             id,
             name,
             token,
-            last_seen: now_ms(),
+            token_sha256,
+            public_key: None,
+            sync_key_id: None,
+            sync_epoch: self.sync_epoch.max(1),
+            last_seen: now,
+            last_heartbeat_ms: now,
         };
         self.peers.push(peer.clone());
         self.pair = None;
         Ok(peer)
+    }
+
+    /// Pair with an optional pinned identity public key from the joining peer.
+    pub fn pair_with_key(
+        &mut self,
+        code: &str,
+        device_id: &str,
+        device_name: &str,
+        public_key: Option<&str>,
+    ) -> Result<Peer, PairError> {
+        let mut peer = self.pair_with(code, device_id, device_name)?;
+        let pk = public_key
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if let Some(stored) = self.peers.iter_mut().find(|p| p.id == peer.id) {
+            if pk.is_some() {
+                stored.public_key = pk.clone();
+            }
+            peer.public_key = stored.public_key.clone();
+        }
+        Ok(peer)
+    }
+
+    /// Forget a paired peer on explicit unpair and rotate `sync_epoch` to lock
+    /// out the revoked device. Returns true if removed.
+    pub fn unpair_peer(&mut self, peer_id: &str) -> bool {
+        let removed = self.remove_peer_without_rotating(peer_id);
+        if removed {
+            self.sync_epoch = self.sync_epoch.max(1).saturating_add(1);
+        }
+        removed
+    }
+
+    /// Roll back an incomplete pairing before keys are persisted, without
+    /// rotating `sync_epoch` for already-paired peers.
+    pub fn remove_peer_without_rotating(&mut self, peer_id: &str) -> bool {
+        let before = self.peers.len();
+        self.peers.retain(|p| p.id != peer_id);
+        self.fleet.retain(|c| c.id != peer_id);
+        self.peers.len() != before
     }
 
     /// Phone pairing is gone (#533), so a phone peer from an older
@@ -176,22 +331,12 @@ impl HubState {
     }
 
     pub fn peer_for_token(&self, token: &str) -> Option<&Peer> {
-        if token.is_empty() {
-            return None;
-        }
         // Same constant-time compare as the pairing code: no early exit on a matching prefix.
-        self.peers
-            .iter()
-            .find(|p| ct_eq(p.token.as_bytes(), token.as_bytes()))
+        self.peers.iter().find(|p| p.matches_token(token))
     }
 
     pub fn peer_for_token_mut(&mut self, token: &str) -> Option<&mut Peer> {
-        if token.is_empty() {
-            return None;
-        }
-        self.peers
-            .iter_mut()
-            .find(|p| ct_eq(p.token.as_bytes(), token.as_bytes()))
+        self.peers.iter_mut().find(|p| p.matches_token(token))
     }
 
     pub fn complete_task(
@@ -361,13 +506,15 @@ pub fn state_for_disk(st: &HubState) -> HubState {
         sharing: st.sharing,
         port: st.port,
         pair: st.pair.clone(),
-        peers: st.peers.clone(),
+        peers: st.peers.iter().map(Peer::redacted_for_disk).collect(),
         inbox: st.inbox.clone(),
         snapshot: st.snapshot.clone(),
         last_incoming_at: st.last_incoming_at,
         inhabit: st.inhabit.clone(),
         last_frame: None,
         fleet: vec![],
+        identity_public_key: None,
+        sync_epoch: st.sync_epoch.max(1),
     }
 }
 
@@ -458,6 +605,13 @@ pub fn load_hub_state(path: &std::path::Path) -> Option<HubState> {
         Ok(mut st) => {
             st.last_frame = None;
             st.drop_phone_peers();
+            // Migrate any legacy plaintext tokens in memory to hashed form.
+            for p in &mut st.peers {
+                if p.token_sha256.is_empty() && !p.token.is_empty() {
+                    p.token_sha256 = crate::companion_nodes::token_hash(&p.token);
+                }
+                p.token.clear();
+            }
             Some(st)
         }
         Err(_) if raw.trim().is_empty() => None,
@@ -956,5 +1110,49 @@ mod tests {
         failed.complete("nope", vec![], Some("failed"));
         assert_eq!(failed.status, "failed");
         assert_eq!(failed.result.as_deref(), Some("nope"));
+    }
+
+    #[test]
+    fn peer_tokens_are_never_written_in_plaintext_and_unpair_forgets_peer() {
+        let dir = std::env::temp_dir().join(format!("grokhub-hashed-peer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("hub-state.json");
+        let mut st = HubState::empty();
+        let code = st.rotate_pair().code;
+        let peer = st
+            .pair_with_key(&code, "d-peer", "PeerBox", Some("pk-peer-hex"))
+            .unwrap();
+        let secret = peer.token.clone();
+        assert!(!secret.is_empty());
+        save_hub_state(&path, &st).unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !raw.contains(&secret),
+            "plaintext bearer token must never be stored in hub-state.json: {raw}"
+        );
+        assert!(raw.contains("tokenSha256"), "{raw}");
+
+        let mut reloaded = load_hub_state(&path).unwrap();
+        assert_eq!(reloaded.sync_epoch, 1);
+        assert_eq!(reloaded.peers.len(), 1);
+        assert!(reloaded.peers[0].token.is_empty());
+        assert_eq!(
+            reloaded.peer_for_token(&secret).map(|p| p.id.as_str()),
+            Some("d-peer")
+        );
+        assert!(reloaded.unpair_peer("d-peer"));
+        assert_eq!(reloaded.sync_epoch, 2);
+        assert!(reloaded.peers.is_empty());
+        assert!(reloaded.peer_for_token(&secret).is_none());
+
+        // Rolling back an incomplete pairing must not rotate sync_epoch.
+        let code2 = reloaded.rotate_pair().code;
+        let rolled_back = reloaded
+            .pair_with_key(&code2, "d-rollback", "RollbackBox", Some("pk-2"))
+            .unwrap();
+        assert!(reloaded.remove_peer_without_rotating(&rolled_back.id));
+        assert_eq!(reloaded.sync_epoch, 2);
+        assert!(reloaded.peers.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

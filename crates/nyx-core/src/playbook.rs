@@ -606,7 +606,32 @@ mod tests {
         let bad = BUILTIN[1].replacen("os = [\"macos\"]", "os = [\"bsd\"]", 1);
         assert_eq!(
             parse(&bad).unwrap_err(),
-            "step \"Check disk space (df -h)\": os `bsd` must be one of linux, windows, macos"
+            "step \"Check disk space\": os `bsd` must be one of linux, windows, macos"
+        );
+    }
+
+    #[test]
+    fn hangout_give_up_finds_another_way_instead_of_capability_refusal() {
+        let hangout = parse(BUILTIN[10]).unwrap();
+        assert_eq!(hangout.id, "chat-hangout");
+        let want = "they ask for something no tool can do; find another way (another tool, source or route, or an install) and continue, naming the block only when those run out, and stay in the chat";
+        assert!(
+            hangout.give_up.iter().any(|item| item == want),
+            "{:?}",
+            hangout.give_up
+        );
+        assert!(
+            !hangout
+                .give_up
+                .iter()
+                .any(|item| item.contains("I can't do that here")),
+            "{:?}",
+            hangout.give_up
+        );
+        assert!(
+            !BUILTIN[10].contains("I can't do that here"),
+            "{}",
+            BUILTIN[10]
         );
     }
 

@@ -139,4 +139,13 @@ describe("CardChat", () => {
     await waitFor(() => expect(api.workboardSay).toHaveBeenCalledWith("w-1", "go\n on", "shell-new"));
     await waitFor(() => expect(api.sendChat).toHaveBeenCalledWith("shell-1", "go on"));
   });
+
+  it("ignores Enter while IME composition is active", async () => {
+    render(<CardChat card={card({ chat: "shell-1" })} done={false} onPage={vi.fn()} onError={vi.fn()} />);
+    const box = screen.getByLabelText("Message the card's agent");
+    await userEvent.type(box, "nihon");
+    box.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", keyCode: 229, bubbles: true, cancelable: true }));
+    expect(api.workboardSay).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "Send" })).not.toHaveClass("wb-primary-btn");
+  });
 });

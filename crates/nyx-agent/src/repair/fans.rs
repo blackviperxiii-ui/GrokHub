@@ -131,6 +131,7 @@ pub fn fan_backend(
 ) -> FanBackend {
     match os {
         Os::Windows => FanBackend::Vendor,
+        Os::Mac => FanBackend::Unsupported,
         Os::Linux if has_bin("coolercontrold") => FanBackend::CoolerControl,
         Os::Linux if channels.is_empty() => FanBackend::Unsupported,
         Os::Linux => FanBackend::Hwmon(channels),
@@ -376,7 +377,7 @@ mod tests {
         assert_eq!(plan.steps.len(), 1);
         assert_eq!(
             plan.steps[0].command,
-            format!("pkexec sh -c 'echo 1 > {c}/pwm1_enable && echo 255 > {c}/pwm1 && echo 1 > {c}/pwm2_enable && echo 255 > {c}/pwm2'")
+            format!("sh -c 'echo 1 > {c}/pwm1_enable && echo 255 > {c}/pwm1 && echo 1 > {c}/pwm2_enable && echo 255 > {c}/pwm2'")
         );
         assert_eq!(plan.steps[0].plain, "Set your 2 fans to full speed.");
         assert!(plan.steps[0].elevated);
@@ -397,7 +398,7 @@ mod tests {
         let undo = restore_fans_plan(finding(), &saved, false).unwrap();
         assert_eq!(
             undo.steps[0].command,
-            format!("pkexec sh -c 'echo 5 > {c}/pwm1_enable && echo 1 > {c}/pwm2_enable && echo 120 > {c}/pwm2'")
+            format!("sh -c 'echo 5 > {c}/pwm1_enable && echo 1 > {c}/pwm2_enable && echo 120 > {c}/pwm2'")
         );
 
         // The re-check reads the files back.
@@ -488,7 +489,7 @@ mod tests {
         let pwm = [PathBuf::from("/sys/class/hwmon/hwmon2/pwm1")];
         assert_eq!(
             classify_step(
-                "pkexec sh -c 'echo 255 > /sys/class/hwmon/hwmon2/pwm1'",
+                "sh -c 'echo 255 > /sys/class/hwmon/hwmon2/pwm1'",
                 &pwm
             ),
             StepClass::Soft

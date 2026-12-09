@@ -1,4 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { errorText } from "./errorText";
+import { externalUrlOk, openExternal } from "./external";
+import { copyText } from "./features/clipboard/copyText";
 import {
   codeActivity,
   codeNewBranch,
@@ -198,7 +201,36 @@ export function CodeShip({
           {busy ? "Working…" : push?.branch ? `Push ${push.branch}` : "Push"}
         </button>
         {pr?.prUrl ? (
-          <span className="note">PR open: {pr.prUrl}</span>
+          <span className="code-ship-pr">
+            {externalUrlOk(pr.prUrl) ? (
+              <a
+                className="note"
+                href={pr.prUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                onClick={(e) => {
+                  e.preventDefault();
+                  void openExternal(pr.prUrl!).catch((err) => setNote(errorText(err)));
+                }}
+              >
+                PR open: {pr.prUrl}
+              </a>
+            ) : (
+              <span className="note">PR open: {pr.prUrl}</span>
+            )}
+            <button
+              type="button"
+              className="quiet"
+              onClick={() => {
+                void copyText(pr.prUrl!).then(
+                  (copied) => setNote(copied ? "Copied PR link." : "Can't copy here."),
+                  () => setNote("Can't copy here."),
+                );
+              }}
+            >
+              Copy
+            </button>
+          </span>
         ) : (
           <button type="button" onClick={() => void start("pr")} disabled={busy || !pr}>
             Open PR into {base}

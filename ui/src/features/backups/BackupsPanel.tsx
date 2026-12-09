@@ -1,4 +1,5 @@
 import { useEffect, useState, type MouseEvent } from "react";
+import { errorText } from "../../errorText";
 import { listActionBackups, undoActionBackup, type ActionBackupRow } from "./backupsApi";
 
 /** Only genuine pointer clicks trigger one-click Undo. */
@@ -35,7 +36,7 @@ export function BackupsPanel() {
       setRows(answer.rows);
       setStatus(answer.status);
     } catch (err) {
-      setStatus(String(err));
+      setStatus(errorText(err));
     } finally {
       setBusyId(null);
     }

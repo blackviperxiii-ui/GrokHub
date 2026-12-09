@@ -37,6 +37,7 @@ pub mod identity;
 pub mod intent;
 pub mod knn;
 pub mod ladder;
+pub mod fleet_compute;
 pub mod learn;
 pub mod light_start;
 pub mod live;
@@ -81,6 +82,7 @@ pub mod policy;
 pub mod providers;
 pub mod quota;
 pub mod reactions;
+pub mod refusal_retry;
 pub mod refresh;
 pub mod score;
 pub mod session_metrics;
@@ -382,7 +384,8 @@ pub fn call_model(
     crate::harness::replay::clear_last();
     let allow_failover = voice_route::active_reply_pref(&dir).is_none()
         && !crate::code_panel::call_code_local_only(&call.session, &call.conversation_id)
-        && !crate::code_panel::app_wide_local_only(&dir);
+        && !crate::code_panel::app_wide_local_only(&dir)
+        && !local_sidecar::preferred_set(&dir);
     let session_key = if call.session.is_empty() {
         call.conversation_id.as_str()
     } else {
@@ -457,15 +460,22 @@ pub fn call_model(
                 break;
             }
             Err(err)
-                if !on_device
+                if (!on_device || sent.model == local::FLEET_GPU_ROUTE_ID)
                     && allow_failover
                     && attempt < 3
-                    && ((on_provider && live::provider_fallible(&err))
+                    && (sent.model == local::FLEET_GPU_ROUTE_ID
+                        || (on_provider && live::provider_fallible(&err))
                         || (!on_provider && live::xai_cant_answer(&err))) =>
             {
                 let retry_now = nyx_core::now_ms();
-                live::cool_down_for(&dir, &sent.model, &err, retry_now);
-                let next = live::decide(&dir, &rc, retry_now);
+                if sent.model != local::FLEET_GPU_ROUTE_ID {
+                    live::cool_down_for(&dir, &sent.model, &err, retry_now);
+                }
+                let next = if sent.model == local::FLEET_GPU_ROUTE_ID {
+                    live::decide_retry(&dir, &rc, retry_now)
+                } else {
+                    live::decide(&dir, &rc, retry_now)
+                };
                 let next_model = next.send_model(&call.model);
                 let next_local = next.on_device();
                 let next_provider = next.on_provider() && !next_local;
@@ -478,6 +488,7 @@ pub fn call_model(
                 };
                 let next_ok = !next.paused()
                     && !bench.matches_model(&next_model)
+                    && next_model != sent.model
                     && (next_local
                         || (!tried.contains(&next_model)
                             && !adult::to_local(&sent.input, next_dest)));
@@ -699,6 +710,8 @@ pub struct RouteInput<'a> {
     pub code_surface: bool,
     /// The local model id currently loaded in the single local sidecar, if any.
     pub loaded_local_model: Option<&'a str>,
+    /// True when this weak client (`T0`/`T1`) can borrow an online paired `T2+` Fleet host's GPU.
+    pub fleet_gpu_available: bool,
 }
 
 /// The lowest rung an xAI reasoning model takes without a listing that says otherwise.
@@ -2444,6 +2457,13 @@ impl Router {
                     }
                 },
             }
+        } else if input.fleet_gpu_available && !input.adult {
+            rules.push("local:fleet_gpu".into());
+            ModelPick {
+                model: local::FLEET_GPU_ROUTE_ID.to_string(),
+                no_route: false,
+                replaced: None,
+            }
         } else if let Some(id) = coding_local {
             rules.push("local:coding_first".into());
             ModelPick {
@@ -4037,6 +4057,38 @@ mod tests {
         let d = Router::choose(&fast_inp, &reg, &BTreeMap::new(), &no_table(), 10);
         assert_eq!(d.model, "grok-4.7");
     }
+
+    #[test]
+    fn weak_client_picks_local_fleet_gpu_and_skips_adult() {
+        let reg = listed(&["grok-4.5", "grok-4.7"]);
+        let none = BTreeMap::new();
+        let mut inp = input("chat:default", "grok-4.7", 0.4);
+        inp.fleet_gpu_available = true;
+        let d = Router::choose(&inp, &reg, &none, &no_table(), 10);
+        assert_eq!(d.model, local::FLEET_GPU_ROUTE_ID);
+        assert_eq!(d.provider, local::PROVIDER_LOCAL);
+        assert!(d.rule_ids.iter().any(|r| r == "local:fleet_gpu"), "{:?}", d.rule_ids);
+
+        // Failover retry clears fleet_gpu_available -> routes to cloud immediately.
+        inp.fleet_gpu_available = false;
+        let d2 = Router::choose(&inp, &reg, &none, &no_table(), 10);
+        assert_eq!(d2.model, "grok-4.5");
+        assert_eq!(d2.provider, PROVIDER_XAI);
+
+        // Explicit 18+ turns stay strictly on-device, never offloaded to another peer.
+        let reg_local = listed(&["grok-4.5", "grok-4.7", "local:tiny"]);
+        let mut adult_inp = input("chat:default", "grok-4.7", 0.4);
+        adult_inp.fleet_gpu_available = true;
+        adult_inp.adult = true;
+        adult_inp.local = local::LocalGate {
+            enabled: true,
+            tier: "local:tiny".into(),
+            ..local::LocalGate::default()
+        };
+        let a = Router::choose(&adult_inp, &reg_local, &none, &no_table(), 10);
+        assert_ne!(a.model, local::FLEET_GPU_ROUTE_ID);
+        assert!(a.rule_ids.iter().any(|r| r == "adult:local_only"), "{:?}", a.rule_ids);
+    }
 }
 
 #[cfg(test)]
@@ -4044,6 +4096,9 @@ mod r3a_tests;
 
 #[cfg(test)]
 mod offline_tests;
+
+#[cfg(test)]
+mod refusal_retry_tests;
 
 #[cfg(test)]
 mod local_bootstrap_tests;

@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Stdio};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -288,7 +288,7 @@ fn default_toolchain() -> Option<String> {
         return Some(pinned);
     }
     let rustup = find_binary("rustup")?;
-    let out = Command::new(rustup)
+    let out = nyx_core::proc_util::command(rustup)
         .arg("default")
         .current_dir(std::env::temp_dir())
         .stdin(Stdio::null())
@@ -465,7 +465,7 @@ pub fn find_binary(name: &str) -> Option<PathBuf> {
             let full = dir.join(cand);
             if full.is_file() {
                 if name == "rust-analyzer" {
-                    let ok = Command::new(&full)
+                    let ok = nyx_core::proc_util::command(&full)
                         .arg("--version")
                         .stdin(Stdio::null())
                         .stdout(Stdio::null())
@@ -540,7 +540,7 @@ impl LspClient {
             Mode::Full => workspace.to_path_buf(),
             Mode::Sandboxed => std::env::temp_dir(),
         };
-        let mut cmd = Command::new(bin);
+        let mut cmd = nyx_core::proc_util::command(bin);
         cmd.args(args)
             .current_dir(cwd)
             .envs(launch.env.iter().map(|(name, value)| (name, value)))
@@ -1298,6 +1298,7 @@ pub(crate) fn run_with_resolver(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use std::process::Command;
 
     fn scratch_crate(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(

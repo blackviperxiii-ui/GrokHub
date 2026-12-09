@@ -2550,6 +2550,8 @@ fn holds_git(text: &str) -> bool {
 /// program: one of its brace forms matches `git` (or `git.exe`) or the
 /// start of `git-…`, in any letter case, and it has no literal extension
 /// other than `.exe`. `[1]` or `?` can't, `*`, `g?t` and `[g]it` can.
+/// A `*literal*` contains-filter (`*raycast*`) is not a git name just
+/// because some `git-<name>` helper could share those letters.
 fn glob_may_be_git(leaf: &str) -> bool {
     let lower = leaf.to_ascii_lowercase();
     let ext = lower
@@ -2566,11 +2568,39 @@ fn glob_may_be_git(leaf: &str) -> bool {
         let Some(pattern) = glob_tokens(form) else {
             return true;
         };
+        if let Some(literal) = contains_filter_literal(&pattern) {
+            // `*` (or `**`) matches every name, including git. A non-empty
+            // `*literal*` only names git when the literal itself does
+            // (`*git*`, `*git-push*`), not a package filter (`*raycast*`).
+            return literal.is_empty()
+                || holds_git(&literal)
+                || literal.starts_with("git");
+        }
         ["git", "git.exe", "git.com", "git.cmd", "git.bat"]
             .iter()
             .any(|name| glob_matches(&pattern, name.as_bytes(), false))
             || glob_matches(&pattern, b"git-", true)
     })
+}
+
+/// When `pattern` is a `*literal*` contains-filter (only literal bytes
+/// between a leading and trailing `*`), that middle text; `Some("")` for
+/// bare `*`. `None` when the pattern is not that shape (`*-push`, `g*`).
+fn contains_filter_literal(pattern: &[GlobPart]) -> Option<String> {
+    let [GlobPart::Any, middle @ .., GlobPart::Any] = pattern else {
+        if pattern.len() == 1 && matches!(pattern.first(), Some(GlobPart::Any)) {
+            return Some(String::new());
+        }
+        return None;
+    };
+    let mut literal = String::new();
+    for part in middle {
+        match part {
+            GlobPart::Char(b) => literal.push(char::from(*b)),
+            _ => return None,
+        }
+    }
+    Some(literal)
 }
 
 /// The words bash's brace expansion makes of `text` (`{g,x}it` is `git`
@@ -3933,7 +3963,7 @@ const BUILTINS_SINCE_2_0: &[&str] = &[
 /// when git can't be run or lists nothing. It runs outside any repository,
 /// so no repository's config is read.
 fn list_cmds(kinds: &str) -> Option<Vec<String>> {
-    let mut cmd = std::process::Command::new("git");
+    let mut cmd = nyx_core::proc_util::command("git");
     cmd.arg(format!("--list-cmds={kinds}"))
         .current_dir(std::env::temp_dir());
     let out = nyx_core::proc_util::output_within(&mut cmd, Duration::from_secs(3), 1 << 20)?;

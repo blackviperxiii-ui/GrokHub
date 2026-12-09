@@ -1,12 +1,21 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { MeetingsAct, MeetingsPage } from "./api";
 import {
+  dirtySources,
+  editorDirtyPath,
+  isEditorDirty,
+  resetEditorDirtyForTests,
+} from "./features/code/editorDirty";
+import {
   JOIN_NEEDED,
+  MEETINGS_CLOSE_LABEL,
   MEETINGS_EMPTY,
   MEETINGS_EMPTY_READY,
   Meetings,
+  NOTES_AUTOSAVE_MS,
+  NOTES_READONLY_HINT,
   RECORD_NEEDED,
   REDACT_PII_HINT,
   REDACT_PII_TITLE,
@@ -36,8 +45,14 @@ function emptyPage(over: Partial<MeetingsPage> = {}): MeetingsPage {
 
 describe("Meetings", () => {
   beforeEach(() => {
+    resetEditorDirtyForTests();
     api.getMeetings.mockReset().mockResolvedValue(emptyPage());
     api.meetingsAct.mockReset();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    resetEditorDirtyForTests();
   });
 
   it("loads empty and requires pointer Allow before start", async () => {
@@ -199,7 +214,18 @@ describe("Meetings", () => {
       }),
     );
     render(<Meetings />);
-    expect(await screen.findByText(/file the bug/)).toBeInTheDocument();
+    const standupSummary = (await screen.findByText("Standup")).closest("summary")!;
+    const chatSummary = screen.getByText("Chat").closest("summary")!;
+    expect(standupSummary.closest("details")).not.toHaveAttribute("open");
+    expect(chatSummary.closest("details")).not.toHaveAttribute("open");
+    expect(standupSummary).toHaveTextContent("1 action");
+    expect(chatSummary).toHaveTextContent("0 actions");
+
+    await userEvent.click(standupSummary);
+    await userEvent.click(chatSummary);
+    expect(standupSummary.closest("details")).toHaveAttribute("open");
+    expect(chatSummary.closest("details")).toHaveAttribute("open");
+    expect(screen.getByText(/file the bug/)).toBeInTheDocument();
     expect(screen.getByText(/due Friday/)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Copy action items" })).toBeInTheDocument();
     expect(screen.getByText("No action items.")).toBeInTheDocument();
@@ -345,12 +371,20 @@ describe("Meetings", () => {
     unmount();
 
     api.getMeetings.mockResolvedValue(
-      liveMeeting("", { consent: { join: true, record: false, redactPii: false } }),
+      liveMeeting("Existing note", { consent: { join: true, record: false, redactPii: false } }),
     );
     render(<Meetings />);
     expect(await screen.findByText(RECORD_NEEDED)).toBeInTheDocument();
+    expect(screen.getByText(NOTES_READONLY_HINT)).toBeInTheDocument();
     expect(screen.queryByText(JOIN_NEEDED)).toBeNull();
     expect(screen.getByRole("button", { name: "Save notes" })).toBeDisabled();
+    const notes = screen.getByLabelText("Live notes");
+    expect(notes).toHaveAttribute("readonly");
+    expect(notes).toHaveAccessibleDescription(NOTES_READONLY_HINT);
+    expect(notes).toHaveValue("Existing note");
+    await userEvent.type(notes, " ignored");
+    expect(notes).toHaveValue("Existing note");
+    expect(api.meetingsAct).not.toHaveBeenCalled();
   });
 
   it("offers a start-one-above empty state once Join and Record are allowed", async () => {
@@ -399,7 +433,8 @@ describe("Meetings", () => {
     };
     api.getMeetings.mockResolvedValue(emptyPage({ past: [past] }));
     render(<Meetings />);
-    await userEvent.click(await screen.findByRole("button", { name: "Copy action items" }));
+    await userEvent.click((await screen.findByText("Standup")).closest("summary")!);
+    await userEvent.click(screen.getByRole("button", { name: "Copy action items" }));
     expect(writeText).toHaveBeenCalledWith("user: file the bug, due Friday");
     expect(await screen.findByText("Copied.")).toBeInTheDocument();
 
@@ -417,5 +452,268 @@ describe("Meetings", () => {
     expect(await screen.findByText(MEETINGS_EMPTY)).toBeInTheDocument();
     expect(screen.queryByText("meetings.json: bad")).toBeNull();
     expect(api.getMeetings).toHaveBeenCalledTimes(2);
+  });
+
+  it("debounces autosave ~2 s when Record is on and resets on continued typing", async () => {
+    vi.useFakeTimers();
+    api.getMeetings.mockResolvedValue(liveMeeting());
+    api.meetingsAct.mockResolvedValueOnce(liveMeeting("Action: send recap"));
+
+    render(<Meetings />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const notes = screen.getByLabelText("Live notes");
+    expect(notes).not.toHaveAttribute("readonly");
+
+    fireEvent.change(notes, { target: { value: "Action:" } });
+    expect(screen.getByText("Unsaved changes")).toBeInTheDocument();
+    expect(isEditorDirty()).toBe(true);
+    expect(editorDirtyPath()).toBe(MEETINGS_CLOSE_LABEL);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(NOTES_AUTOSAVE_MS - 500);
+    });
+    expect(api.meetingsAct).not.toHaveBeenCalled();
+
+    fireEvent.change(notes, { target: { value: "Action: send recap" } });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(NOTES_AUTOSAVE_MS - 500);
+    });
+    expect(api.meetingsAct).not.toHaveBeenCalled();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(500);
+    });
+    expect(api.meetingsAct).toHaveBeenCalledTimes(1);
+    expect(api.meetingsAct).toHaveBeenCalledWith(
+      { kind: "followNotes", notes: "Action: send recap" },
+      "",
+    );
+    expect(screen.getByText("Notes autosaved.")).toBeInTheDocument();
+    expect(screen.queryByText("Unsaved changes")).toBeNull();
+    expect(isEditorDirty()).toBe(false);
+  });
+
+  it("keeps unsaved edits in the box on autosave failure without retry spam", async () => {
+    vi.useFakeTimers();
+    api.getMeetings.mockResolvedValue(liveMeeting("Initial"));
+    api.meetingsAct.mockRejectedValueOnce("disk full");
+
+    render(<Meetings />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const notes = screen.getByLabelText("Live notes");
+    fireEvent.change(notes, { target: { value: "Initial + unsaved" } });
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(NOTES_AUTOSAVE_MS);
+    });
+    expect(api.meetingsAct).toHaveBeenCalledTimes(1);
+    expect(screen.getByText("disk full")).toBeInTheDocument();
+    expect(notes).toHaveValue("Initial + unsaved");
+    expect(isEditorDirty()).toBe(true);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(NOTES_AUTOSAVE_MS * 2);
+    });
+    expect(api.meetingsAct).toHaveBeenCalledTimes(1);
+  });
+
+  it("preserves newer edits typed while autosave is in flight", async () => {
+    vi.useFakeTimers();
+    let resolveSave!: (page: MeetingsPage) => void;
+    api.getMeetings.mockResolvedValue(liveMeeting());
+    api.meetingsAct
+      .mockImplementationOnce(
+        () =>
+          new Promise<MeetingsPage>((resolve) => {
+            resolveSave = resolve;
+          }),
+      )
+      .mockResolvedValueOnce(liveMeeting("First + Second"));
+
+    render(<Meetings />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const notes = screen.getByLabelText("Live notes");
+    fireEvent.change(notes, { target: { value: "First" } });
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(NOTES_AUTOSAVE_MS);
+    });
+    expect(api.meetingsAct).toHaveBeenCalledTimes(1);
+
+    fireEvent.change(notes, { target: { value: "First + Second" } });
+    await act(async () => {
+      resolveSave(liveMeeting("First"));
+      await Promise.resolve();
+    });
+    expect(notes).toHaveValue("First + Second");
+    expect(isEditorDirty()).toBe(true);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(NOTES_AUTOSAVE_MS);
+    });
+    expect(api.meetingsAct).toHaveBeenCalledTimes(2);
+    expect(api.meetingsAct).toHaveBeenLastCalledWith(
+      { kind: "followNotes", notes: "First + Second" },
+      "",
+    );
+    expect(isEditorDirty()).toBe(false);
+  });
+
+  it("registers unsaved notes with the close prompt for save and discard", async () => {
+    api.getMeetings.mockResolvedValue(liveMeeting("Saved line"));
+    api.meetingsAct.mockResolvedValueOnce(liveMeeting("Saved line\nNew line"));
+
+    const { unmount } = render(<Meetings />);
+    const notes = await screen.findByLabelText("Live notes");
+    expect(isEditorDirty()).toBe(false);
+
+    await userEvent.type(notes, "{Enter}New line");
+    expect(isEditorDirty()).toBe(true);
+    expect(editorDirtyPath()).toBe(MEETINGS_CLOSE_LABEL);
+
+    const entry = dirtySources().find((item) => item.id === "meetings");
+    expect(entry?.handlers).not.toBeNull();
+
+    await act(async () => {
+      await entry?.handlers?.save();
+    });
+    expect(api.meetingsAct).toHaveBeenCalledWith(
+      { kind: "followNotes", notes: "Saved line\nNew line" },
+      "",
+    );
+    expect(isEditorDirty()).toBe(false);
+
+    await userEvent.type(notes, " discarded");
+    expect(isEditorDirty()).toBe(true);
+    const afterEdit = dirtySources().find((item) => item.id === "meetings");
+    act(() => {
+      afterEdit?.handlers?.discard();
+    });
+    expect(notes).toHaveValue("Saved line\nNew line");
+    expect(isEditorDirty()).toBe(false);
+
+    await userEvent.type(notes, " unmount");
+    expect(isEditorDirty()).toBe(true);
+    unmount();
+    expect(isEditorDirty()).toBe(false);
+  });
+
+  it("lets Revoke activate from keyboard (detail: 0) while keeping Allow pointer-only", async () => {
+    api.getMeetings.mockResolvedValue(emptyPage());
+    const { unmount } = render(<Meetings />);
+    const allowButtons = await screen.findAllByRole("button", { name: "Allow" });
+    expect(allowButtons).toHaveLength(2);
+
+    fireEvent.click(allowButtons[0]!, { detail: 0 });
+    fireEvent.click(allowButtons[1]!, { detail: 0 });
+    allowButtons[0]!.focus();
+    await userEvent.keyboard("{Enter}");
+    expect(api.meetingsAct).not.toHaveBeenCalled();
+    unmount();
+
+    api.getMeetings.mockResolvedValue(emptyPage({ consent: READY }));
+    api.meetingsAct
+      .mockResolvedValueOnce(
+        emptyPage({ consent: { join: true, record: false, redactPii: false } }),
+      )
+      .mockResolvedValueOnce(emptyPage());
+
+    render(<Meetings />);
+    const revokeButtons = await screen.findAllByRole("button", { name: "Revoke" });
+    expect(revokeButtons).toHaveLength(2);
+
+    fireEvent.click(revokeButtons[1]!, { detail: 0 });
+    await waitFor(() =>
+      expect(api.meetingsAct).toHaveBeenCalledWith({ kind: "setRecord", on: false }, ""),
+    );
+
+    const remainingRevoke = screen.getByRole("button", { name: "Revoke" });
+    remainingRevoke.focus();
+    await userEvent.keyboard("{Enter}");
+    await waitFor(() =>
+      expect(api.meetingsAct).toHaveBeenCalledWith({ kind: "setJoin", on: false }, ""),
+    );
+  });
+
+  it("collapses past meetings by default and expands and scrolls to the meeting when a search hit is clicked", async () => {
+    const past = [
+      {
+        id: "mtg1",
+        title: "Alpha Sync",
+        status: "ended",
+        startedMs: 1000,
+        endedMs: 61000,
+        liveNotes: "",
+        transcript: [{ id: "l1", atMs: 1500, kind: "note", speaker: "", text: "Budget approved" }],
+        actionItems: [],
+      },
+      {
+        id: "mtg2",
+        title: "Beta Launch",
+        status: "ended",
+        startedMs: 120000,
+        endedMs: 180000,
+        liveNotes: "",
+        transcript: [{ id: "l2", atMs: 125000, kind: "talk", speaker: "", text: "Ship release Friday" }],
+        actionItems: [
+          { owner: "user", action: "tag beta", due: "Friday", sourceQuote: "user will tag beta" },
+        ],
+      },
+    ];
+    api.getMeetings.mockResolvedValue(emptyPage({ consent: READY, past }));
+    api.meetingsAct.mockResolvedValueOnce(
+      emptyPage({
+        consent: READY,
+        past,
+        query: "release",
+        hits: [
+          {
+            meetingId: "mtg2",
+            meetingTitle: "Beta Launch",
+            lineId: "l2",
+            kind: "talk",
+            speaker: "",
+            text: "Ship release Friday",
+            atMs: 125000,
+          },
+        ],
+      }),
+    );
+
+    const origScroll = HTMLElement.prototype.scrollIntoView;
+    const scrollSpy = vi.fn();
+    HTMLElement.prototype.scrollIntoView = scrollSpy;
+    try {
+      render(<Meetings />);
+      const alphaDetails = (await screen.findByText("Alpha Sync")).closest("details")!;
+      const betaDetails = screen.getByText("Beta Launch").closest("details")!;
+      expect(alphaDetails).not.toHaveAttribute("open");
+      expect(betaDetails).not.toHaveAttribute("open");
+      expect(alphaDetails.querySelector("summary")).toHaveTextContent("0 actions");
+      expect(betaDetails.querySelector("summary")).toHaveTextContent("1 action");
+
+      await userEvent.type(screen.getByLabelText("Search transcripts"), "release");
+      await userEvent.click(screen.getByRole("button", { name: "Search" }));
+
+      const hitButton = await screen.findByRole("button", { name: /Beta Launch.*Ship release Friday/ });
+      await userEvent.click(hitButton);
+
+      expect(betaDetails).toHaveAttribute("open");
+      expect(alphaDetails).not.toHaveAttribute("open");
+      expect(scrollSpy).toHaveBeenCalled();
+      const highlighted = betaDetails.querySelector('[aria-current="location"]');
+      expect(highlighted).toHaveTextContent("Talk: Ship release Friday");
+    } finally {
+      HTMLElement.prototype.scrollIntoView = origScroll;
+    }
   });
 });

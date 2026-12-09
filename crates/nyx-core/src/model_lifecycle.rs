@@ -547,7 +547,9 @@ fn replace(config_dir: &Path, dirs: &Dirs, env: &dyn Env, e: &Retired, new_id: &
                     Outcome::Done(_) => {
                         let _ = fs::write(staged.join(VERIFIED), new.id);
                     }
-                    Outcome::Failed { why, .. } => return failed(e, new, &why),
+                    Outcome::Failed { why, .. } | Outcome::Unsafe { why, .. } => {
+                        return failed(e, new, &why)
+                    }
                     Outcome::BadChecksum => {
                         return failed(e, new, "the download didn't match its checksum.")
                     }

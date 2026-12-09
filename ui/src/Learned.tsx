@@ -1,3 +1,4 @@
+import { errorText } from "./errorText";
 import { useEffect, useState } from "react";
 import {
   editMemoryRow,
@@ -28,12 +29,13 @@ export const LEARNED_EMPTY = "Nothing learned yet. It builds up as you use quick
 export const TRUST_NOTE = `How far ${PRODUCT_NAME} may go in each area. Watch only keeps learning and shows nothing. Offer only asks every time. Act when sure makes a change once you've said yes to it three times, and it can always be undone. Deleting, spending, sending and permissions always ask.`;
 export const TRUST_ASKING = "Too much was undone lately, so everything asks first for a few days.";
 export const TRUST_RESTING = "An area that got worse asks first for a month.";
-export const CARRY_NOTE = `A backup is one file on this computer with everything ${PRODUCT_NAME} learned. Copy it into the config folder on another computer and take it in there. The fault report lists what ${PRODUCT_NAME} measured going wrong with itself, in ids and counts only. Nothing here is sent anywhere.`;
+export const CARRY_NOTE = `A backup saves everything ${PRODUCT_NAME} learned into one file on this computer so you can copy it to another computer. The report shows any errors ${PRODUCT_NAME} ran into, using numbers only. Nothing leaves your computer.`;
 export const IMPORT_WARN = "Taking in a backup replaces what was learned on this computer. What is here now is kept once, so you can put it back.";
 export const ASKS_NOTE = `${PRODUCT_NAME} tried these on a share of real work and they held. It asks because of how far you let this area go. A change made this way can still be undone.`;
 export const ASK_YES = "Yes noted. The change goes in the next time it looks.";
 export const ASK_NO = "No noted. It won't ask about this again for a month.";
-export const DECISIONS_EMPTY = "No decisions yet. They show up here once there is something it could change for you.";
+export const DECISIONS_EMPTY = "No changes made yet. When it adjusts something for you, it shows up here.";
+export const LOOPS_NOTE = `Things ${PRODUCT_NAME} noticed in your Personal cards and is still tracking. You can edit, pause, or forget any of them.`;
 
 const DIAL: Record<TrustDial, string> = {
   watch: "Watch only",
@@ -154,6 +156,13 @@ function Trust({ trust, busy, run }: { trust: LearnedTrust; busy: boolean; run: 
           </ul>
         </>
       )}
+    </>
+  );
+}
+
+function Decisions({ trust }: { trust: LearnedTrust }) {
+  return (
+    <>
       <h3>What it decided</h3>
       {trust.decisions.length === 0 && <p className="empty">{DECISIONS_EMPTY}</p>}
       {trust.decisions.length > 0 && (
@@ -209,7 +218,7 @@ export function Learned() {
   const [said, setSaid] = useState<string | null>(null);
 
   useEffect(() => {
-    getLearned().then(setView, (err) => setNote(String(err)));
+    getLearned().then(setView, (err) => setNote(errorText(err)));
     if (typeof getMemory === "function") {
       getMemory().then(
         (notes) => setLoops(contextualLoops(notes)),
@@ -226,7 +235,7 @@ export function Learned() {
       setLoopEditId(null);
       setNote(done);
     } catch (err) {
-      setNote(String(err));
+      setNote(errorText(err));
     } finally {
       setBusy(false);
     }
@@ -239,7 +248,7 @@ export function Learned() {
       setView(await learnedAct(act));
       setNote(done);
     } catch (err) {
-      setNote(String(err));
+      setNote(errorText(err));
     } finally {
       setBusy(false);
     }
@@ -254,7 +263,7 @@ export function Learned() {
       setSaid(await learnedSay(line));
       if (line === "import" || line === "restore") setView(await getLearned());
     } catch (err) {
-      setSaid(String(err));
+      setSaid(errorText(err));
     } finally {
       setBusy(false);
     }
@@ -312,152 +321,158 @@ export function Learned() {
           Plus counts for {view.singleChips === 1 ? "1 single quick chip" : `${view.singleChips} single quick chips`}, which rank the chip rows.
         </p>
       )}
-      {loops.length > 0 && (
-        <section aria-label="Active learning loops">
-          <h3>Active learning loops</h3>
-          <p className="note">
-            Contextual takeaways and ongoing follow-ups from your Personal cards. Pause, reword, or forget a loop to steer what {PRODUCT_NAME} keeps learning.
-          </p>
-          <ul className="rows" aria-label="Contextual learning loops">
-            {loops.map((loop) => (
-              <li
-                key={loop.id}
-                className={loop.paused ? "card muted" : "card"}
-                aria-label={loop.text}
-              >
-                {loopEditId === loop.id ? (
-                  <input
-                    aria-label={`Steer ${loop.text}`}
-                    value={loopDraft}
-                    onChange={(e) => setLoopDraft(e.target.value)}
-                  />
-                ) : (
-                  <div className="card-title">{loop.text}</div>
-                )}
-                <div className="card-status">
-                  {loop.group} · {loop.category}
-                  {loop.paused ? " · Paused" : " · Active"}
-                </div>
-                {loop.learned && (
-                  <div className="card-status">
-                    <strong>Learned:</strong> {loop.learned}
-                  </div>
-                )}
-                {loop.continueLearning && (
-                  <div className="card-status">
-                    <strong>Continue learning:</strong> {loop.continueLearning}
-                  </div>
-                )}
-                <div className="card-buttons">
-                  {loopEditId === loop.id ? (
-                    <>
-                      <button
-                        type="button"
-                        disabled={busy || !loopDraft.trim()}
-                        onClick={() =>
-                          void runLoop(
-                            editMemoryRow(loop.id, loopDraft.trim()),
-                            `Updated ${loopDraft.trim()}.`,
-                          )
-                        }
-                      >
-                        Save
-                      </button>
-                      <button
-                        type="button"
-                        className="quiet"
-                        onClick={() => setLoopEditId(null)}
-                      >
-                        Cancel
-                      </button>
-                    </>
-                  ) : (
-                    <>
-                      {!loop.paused && (
-                        <button
-                          type="button"
-                          className="quiet"
-                          disabled={busy}
-                          aria-label={`Edit loop ${loop.text}`}
-                          onClick={() => {
-                            setLoopEditId(loop.id);
-                            setLoopDraft(loop.text);
-                          }}
-                        >
-                          Edit
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        className="quiet"
-                        disabled={busy}
-                        aria-label={`${loop.paused ? "Resume" : "Pause"} loop ${loop.text}`}
-                        onClick={() =>
-                          void runLoop(
-                            pauseMemoryRow(loop.id, !loop.paused),
-                            loop.paused
-                              ? `Resumed learning loop: ${loop.text}.`
-                              : `Paused learning loop: ${loop.text}.`,
-                          )
-                        }
-                      >
-                        {loop.paused ? "Resume loop" : "Pause loop"}
-                      </button>
-                      <button
-                        type="button"
-                        className="quiet"
-                        disabled={busy}
-                        aria-label={`Forget loop ${loop.text}`}
-                        onClick={() =>
-                          void runLoop(forgetMemoryRow(loop.id), `Forgot ${loop.text}.`)
-                        }
-                      >
-                        Forget
-                      </button>
-                    </>
-                  )}
-                </div>
-              </li>
-            ))}
-          </ul>
-        </section>
-      )}
       {view && <Trust trust={view.trust} busy={busy} run={run} />}
-      {view && (
-        <>
-          <h3>Backup and report</h3>
-          <p className="note">{CARRY_NOTE}</p>
-          <div className="card-buttons">
-            <button type="button" className="quiet" disabled={busy} onClick={() => void say("backup")}>
-              Save a backup
-            </button>
-            <button type="button" className="quiet" disabled={busy} onClick={() => setImporting(true)}>
-              Take in a backup…
-            </button>
-            <button type="button" className="quiet" disabled={busy} onClick={() => void say("restore")}>
-              Put back what was here
-            </button>
-            <button type="button" className="quiet" disabled={busy} onClick={() => void say("report")}>
-              Show the fault report
-            </button>
+      {(view || loops.length > 0) && (
+        <details className="learned-details">
+          <summary>Details</summary>
+          <div className="learned-details-body">
+            {loops.length > 0 && (
+              <section aria-label="Active learning loops">
+                <h3>Active learning loops</h3>
+                <p className="note">{LOOPS_NOTE}</p>
+                <ul className="rows" aria-label="Contextual learning loops">
+                  {loops.map((loop) => (
+                    <li
+                      key={loop.id}
+                      className={loop.paused ? "card muted" : "card"}
+                      aria-label={loop.text}
+                    >
+                      {loopEditId === loop.id ? (
+                        <input
+                          aria-label={`Steer ${loop.text}`}
+                          value={loopDraft}
+                          onChange={(e) => setLoopDraft(e.target.value)}
+                        />
+                      ) : (
+                        <div className="card-title">{loop.text}</div>
+                      )}
+                      <div className="card-status">
+                        {loop.group} · {loop.category}
+                        {loop.paused ? " · Paused" : " · Active"}
+                      </div>
+                      {loop.learned && (
+                        <div className="card-status">
+                          <strong>Learned:</strong> {loop.learned}
+                        </div>
+                      )}
+                      {loop.continueLearning && (
+                        <div className="card-status">
+                          <strong>Continue learning:</strong> {loop.continueLearning}
+                        </div>
+                      )}
+                      <div className="card-buttons">
+                        {loopEditId === loop.id ? (
+                          <>
+                            <button
+                              type="button"
+                              disabled={busy || !loopDraft.trim()}
+                              onClick={() =>
+                                void runLoop(
+                                  editMemoryRow(loop.id, loopDraft.trim()),
+                                  `Updated ${loopDraft.trim()}.`,
+                                )
+                              }
+                            >
+                              Save
+                            </button>
+                            <button
+                              type="button"
+                              className="quiet"
+                              onClick={() => setLoopEditId(null)}
+                            >
+                              Cancel
+                            </button>
+                          </>
+                        ) : (
+                          <>
+                            {!loop.paused && (
+                              <button
+                                type="button"
+                                className="quiet"
+                                disabled={busy}
+                                aria-label={`Edit loop ${loop.text}`}
+                                onClick={() => {
+                                  setLoopEditId(loop.id);
+                                  setLoopDraft(loop.text);
+                                }}
+                              >
+                                Edit
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              className="quiet"
+                              disabled={busy}
+                              aria-label={`${loop.paused ? "Resume" : "Pause"} loop ${loop.text}`}
+                              onClick={() =>
+                                void runLoop(
+                                  pauseMemoryRow(loop.id, !loop.paused),
+                                  loop.paused
+                                    ? `Resumed learning loop: ${loop.text}.`
+                                    : `Paused learning loop: ${loop.text}.`,
+                                )
+                              }
+                            >
+                              {loop.paused ? "Resume loop" : "Pause loop"}
+                            </button>
+                            <button
+                              type="button"
+                              className="quiet"
+                              disabled={busy}
+                              aria-label={`Forget loop ${loop.text}`}
+                              onClick={() =>
+                                void runLoop(forgetMemoryRow(loop.id), `Forgot ${loop.text}.`)
+                              }
+                            >
+                              Forget
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              </section>
+            )}
+            {view && <Decisions trust={view.trust} />}
+            {view && (
+              <>
+                <h3>Backup and report</h3>
+                <p className="note">{CARRY_NOTE}</p>
+                <div className="card-buttons">
+                  <button type="button" className="quiet" disabled={busy} onClick={() => void say("backup")}>
+                    Save a backup
+                  </button>
+                  <button type="button" className="quiet" disabled={busy} onClick={() => setImporting(true)}>
+                    Take in a backup…
+                  </button>
+                  <button type="button" className="quiet" disabled={busy} onClick={() => void say("restore")}>
+                    Put back what was here
+                  </button>
+                  <button type="button" className="quiet" disabled={busy} onClick={() => void say("report")}>
+                    Show the fault report
+                  </button>
+                </div>
+                {importing && (
+                  <div className="confirm">
+                    <p className="note warn">{IMPORT_WARN}</p>
+                    <button type="button" disabled={busy} onClick={() => void say("import")}>
+                      Take in the backup
+                    </button>
+                    <button type="button" className="quiet" onClick={() => setImporting(false)}>
+                      Cancel
+                    </button>
+                  </div>
+                )}
+                {said && (
+                  <pre className="note" role="status" aria-label="Backup and report" style={{ whiteSpace: "pre-wrap" }}>
+                    {said}
+                  </pre>
+                )}
+              </>
+            )}
           </div>
-          {importing && (
-            <div className="confirm">
-              <p className="note warn">{IMPORT_WARN}</p>
-              <button type="button" disabled={busy} onClick={() => void say("import")}>
-                Take in the backup
-              </button>
-              <button type="button" className="quiet" onClick={() => setImporting(false)}>
-                Cancel
-              </button>
-            </div>
-          )}
-          {said && (
-            <pre className="note" role="status" aria-label="Backup and report" style={{ whiteSpace: "pre-wrap" }}>
-              {said}
-            </pre>
-          )}
-        </>
+        </details>
       )}
       {view && !empty && !confirming && (
         <div className="card-buttons">

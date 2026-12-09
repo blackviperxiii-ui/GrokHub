@@ -83,6 +83,14 @@ pub(crate) struct HttpConn {
     reader: Option<JoinHandle<()>>,
 }
 
+impl HttpConn {
+    /// The `Mcp-Session-Id` the server gave on `initialize`, if any.
+    #[cfg(test)]
+    pub(crate) fn session_id(&self) -> Option<&str> {
+        self.session_id.as_deref()
+    }
+}
+
 pub(crate) fn connect(
     server: &str,
     url: &str,
@@ -902,16 +910,17 @@ pub(crate) mod tests {
 
     /// A Streamable HTTP MCP server that counts every request and each
     /// `tools/call`, and records what it saw.
-    struct Counting {
+    pub(crate) struct Counting {
         port: u16,
-        requests: Arc<AtomicUsize>,
+        pub(crate) requests: Arc<AtomicUsize>,
         calls: Arc<AtomicUsize>,
         seen: Seen,
+        inits: Arc<AtomicUsize>,
         stop: Arc<AtomicBool>,
     }
 
     impl Counting {
-        fn start() -> Self {
+        pub(crate) fn start() -> Self {
             Self::answering(rpc::LATEST)
         }
 
@@ -925,15 +934,22 @@ pub(crate) mod tests {
             let port = listener.local_addr().unwrap().port();
             let requests = Arc::new(AtomicUsize::new(0));
             let calls = Arc::new(AtomicUsize::new(0));
+            let inits = Arc::new(AtomicUsize::new(0));
             let seen = Seen::default();
             let stop = Arc::new(AtomicBool::new(false));
-            let (r, c, w, s) = (requests.clone(), calls.clone(), seen.clone(), stop.clone());
+            let (r, c, i, w, s) = (
+                requests.clone(),
+                calls.clone(),
+                inits.clone(),
+                seen.clone(),
+                stop.clone(),
+            );
             std::thread::spawn(move || {
                 while !s.load(Ordering::SeqCst) {
                     match listener.accept() {
                         Ok((sock, _)) => {
                             r.fetch_add(1, Ordering::SeqCst);
-                            answer(sock, &c, &mode, &w);
+                            answer(sock, &c, &i, &mode, &w);
                         }
                         Err(_) => std::thread::sleep(Duration::from_millis(5)),
                     }
@@ -944,12 +960,18 @@ pub(crate) mod tests {
                 requests,
                 calls,
                 seen,
+                inits,
                 stop,
             }
         }
 
-        fn url(&self) -> String {
+        pub(crate) fn url(&self) -> String {
             format!("http://mcp.example.test:{}/mcp", self.port)
+        }
+
+        /// How many `initialize` handshakes this mock has answered.
+        pub(crate) fn connects(&self) -> usize {
+            self.inits.load(Ordering::SeqCst)
         }
     }
 
@@ -996,12 +1018,18 @@ pub(crate) mod tests {
     fn reply(sock: &mut TcpStream, status: &str, ctype: &str, out: &str) {
         let _ = write!(
             sock,
-            "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nMcp-Session-Id: s-1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}",
+            "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nMcp-Session-Id: sess-1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}",
             out.len()
         );
     }
 
-    fn answer(mut sock: TcpStream, calls: &AtomicUsize, mode: &Mode, seen: &Seen) {
+    fn answer(
+        mut sock: TcpStream,
+        calls: &AtomicUsize,
+        inits: &AtomicUsize,
+        mode: &Mode,
+        seen: &Seen,
+    ) {
         let _ = sock.set_nonblocking(false);
         let _ = sock.set_read_timeout(Some(Duration::from_secs(3)));
         let Some(req) = read_req(&sock) else {
@@ -1042,6 +1070,7 @@ pub(crate) mod tests {
                 let Mode::Session(version) = mode else {
                     return;
                 };
+                inits.fetch_add(1, Ordering::SeqCst);
                 json!({"protocolVersion": version, "capabilities": {}, "serverInfo": {"name": "count", "version": "0"}})
             }
             "server/discover" => {
@@ -1407,7 +1436,7 @@ pub(crate) mod tests {
         );
         // The probe's answer carried a session id too; only initialize's is kept.
         let sessions: Vec<Option<String>> = reqs(&server).into_iter().map(|r| r.session).collect();
-        let s1 = Some("s-1".to_string());
+        let s1 = Some("sess-1".to_string());
         assert_eq!(
             sessions,
             vec![None, None, s1.clone(), s1.clone(), s1.clone(), s1]

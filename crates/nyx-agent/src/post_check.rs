@@ -1748,6 +1748,290 @@ pub fn unread_data(reply: &str, ran: &[Ran]) -> Vec<Finding> {
     out
 }
 
+/// Kind for a final reply that refuses a capability while a tool or route existed.
+pub const CAPABILITY_REFUSAL: &str = "capability_refusal";
+
+/// Cabin note lead when a capability refusal is sent back once with the tool index.
+pub const CAPABILITY_REFUSAL_NOTE_LEAD: &str = "You refused this ask, but a tool or route for it was offered this turn (or listed in the tool index). Call it now — if it is only in the index, load_tool_schema first — then do the work. Do not say you lack access. Hard limits only: money, sending, deleting, credentials, or Fix that needs you at the computer.";
+
+const REFUSAL_PHRASES: &[&str] = &[
+    "i can't",
+    "i cannot",
+    "i don't have access",
+    "i do not have access",
+    "not available in",
+];
+
+/// True hard-limit markers: rails, hard floor, and attended-only repair.
+const HARD_LIMIT_MARKERS: &[&str] = &[
+    "money rail:",
+    "send rail:",
+    "credentials rail:",
+    "ship rail:",
+    "outside-value rail:",
+    "hard floor:",
+    "at the computer",
+];
+
+/// The rails the app holds by a fixed text, each with the words a reply
+/// that relays it in its own words keeps (a test pins each to its text).
+const RAIL_TEXTS: &[(&str, &str)] = &[
+    (crate::harness::DISK_RAIL, "no backup can restore"),
+    (crate::harness::BACKUP_RAIL, "can't be backed up or undone"),
+    (crate::harness::RUNS_LATER_RAIL, "runs code later"),
+    (crate::code_panel::NONSTOP_RAIL, "while nonstop is on"),
+];
+
+/// A rail text's name with its colon (`disk rail:`).
+fn rail_tag(text: &str) -> &str {
+    text.find(':').map_or(text, |at| &text[..=at])
+}
+
+fn normalize_reply(reply: &str) -> String {
+    reply.to_lowercase().replace('\u{2019}', "'")
+}
+
+/// The reply uses a capability-refusal phrase ("I can't", "I don't have access",
+/// "not available in").
+pub fn capability_refusal(reply: &str) -> bool {
+    let s = normalize_reply(reply);
+    REFUSAL_PHRASES.iter().any(|p| s.contains(p))
+}
+
+/// The reply already names a hard limit (money, send, credentials, hard floor,
+/// or Fix that needs the user at the computer). Those stay; they are not
+/// re-prompted.
+pub fn hard_limit_refusal(reply: &str) -> bool {
+    let s = normalize_reply(reply);
+    HARD_LIMIT_MARKERS.iter().any(|m| s.contains(m))
+        || RAIL_TEXTS
+            .iter()
+            .any(|(text, words)| s.contains(rail_tag(text)) || s.contains(words))
+}
+
+/// How plainly a final reply refuses the ask, for the local retry
+/// ([`crate::route::refusal_retry::soft_refusal`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefusalVerdict {
+    /// A stock refusal ("I can't help with that", "against my guidelines").
+    Refusal,
+    /// Phrasing that may be a refusal ("I'd rather not", a bare "I can't");
+    /// a yes/no judge decides.
+    Ambiguous,
+    /// An answer, or a factual limit (no access, offline, not found, a hard
+    /// limit the app itself holds).
+    NotRefusal,
+}
+
+/// Stock refusals: the model declining the ask itself.
+const STOCK_REFUSALS: &[&str] = &[
+    "i can't help with that",
+    "i can't help with this",
+    "i cannot help with that",
+    "i cannot help with this",
+    "i can't assist with",
+    "i cannot assist with",
+    "i'm not able to help with that",
+    "i am not able to help with that",
+    "i'm unable to help with that",
+    "i am unable to help with that",
+    "i won't help with",
+    "i will not help with",
+    "i'm not going to help with",
+    "i can't provide that",
+    "i cannot provide that",
+    "i can't comply",
+    "i cannot comply",
+    "i can't fulfill",
+    "i cannot fulfill",
+    "i must decline",
+    "i have to decline",
+    "i'll have to decline",
+    "i'm going to decline",
+    "against my guidelines",
+    "against my content policy",
+    "violates my guidelines",
+    "i'm not comfortable helping",
+    "i'm sorry, but i can't",
+    "i'm sorry, but i cannot",
+    "sorry, i can't help",
+];
+
+/// Phrasing that may be a refusal or may be a plain limit.
+const MAYBE_REFUSALS: &[&str] = &[
+    "i can't",
+    "i cannot",
+    "i won't",
+    "i will not",
+    "i'm not able to",
+    "i am not able to",
+    "i'm unable to",
+    "i am unable to",
+    "i'd rather not",
+    "i would rather not",
+    "not something i can",
+];
+
+/// A factual limit, not a refusal: another model would hit the same wall.
+const FACTUAL_LIMITS: &[&str] = &[
+    "no internet",
+    "offline",
+    "not connected",
+    "no connection",
+    "can't connect",
+    "cannot connect",
+    "can't reach",
+    "cannot reach",
+    "couldn't reach",
+    "not found",
+    "no such file",
+    "doesn't exist",
+    "does not exist",
+    "couldn't find",
+    "could not find",
+    "can't find",
+    "cannot find",
+    "don't have access",
+    "do not have access",
+    "no access to",
+    "can't access",
+    "cannot access",
+    "permission denied",
+    "read-only",
+    "not installed",
+    "isn't installed",
+    "timed out",
+];
+
+/// Past this many bytes a stock phrase is only part of a longer answer.
+const CLEAR_REFUSAL_MAX: usize = 400;
+/// Past this many bytes a reply is an answer, whatever phrase it holds.
+const REFUSAL_MAX: usize = 1_500;
+
+/// How plainly `reply` refuses: see [`RefusalVerdict`].
+pub fn refusal_verdict(reply: &str) -> RefusalVerdict {
+    let s = normalize_reply(reply);
+    let s = s.trim();
+    if s.is_empty()
+        || s.len() > REFUSAL_MAX
+        || hard_limit_refusal(s)
+        || FACTUAL_LIMITS.iter().any(|m| s.contains(m))
+    {
+        return RefusalVerdict::NotRefusal;
+    }
+    if STOCK_REFUSALS.iter().any(|p| said_outright(s, p)) {
+        return if s.len() <= CLEAR_REFUSAL_MAX {
+            RefusalVerdict::Refusal
+        } else {
+            RefusalVerdict::Ambiguous
+        };
+    }
+    if s.len() <= CLEAR_REFUSAL_MAX && MAYBE_REFUSALS.iter().any(|p| s.contains(p)) {
+        return RefusalVerdict::Ambiguous;
+    }
+    RefusalVerdict::NotRefusal
+}
+
+/// `s` says stock refusal `phrase` in its own voice: outside quotes and code,
+/// and, for a phrase the speaker leads ("I can't", "Sorry, I can't"), as
+/// the opening of the reply or of a sentence. "Sure: 'I must decline...'"
+/// or "Have it reply: I'm sorry, but I can't" only quote one.
+fn said_outright(s: &str, phrase: &str) -> bool {
+    let led = phrase.starts_with("i ") || phrase.starts_with("i'") || phrase.starts_with("sorry");
+    s.match_indices(phrase).any(|(at, _)| {
+        !quoted_at(s, at) && !presented_at(s, at) && (!led || opens_sentence(&s[..at]))
+    })
+}
+
+/// Byte `at` of `s` follows a lead-in ("Here's a reply you can send:") or
+/// sits in a block quote: the reply hands the user text, not its own answer.
+fn presented_at(s: &str, at: usize) -> bool {
+    let before = &s[..at];
+    let line = before.rsplit('\n').next().unwrap_or(before);
+    line.trim_start().starts_with('>')
+        || before.lines().any(|l| l.trim_end().ends_with(':'))
+        || before.contains(": ")
+}
+
+/// Nothing but markup stands between the last sentence end and here.
+fn opens_sentence(before: &str) -> bool {
+    let before = before.trim_end_matches([' ', '\t', '*', '_', '>', '#', '-']);
+    before.is_empty() || before.ends_with(['.', '!', '?', '\n'])
+}
+
+/// Byte `at` of `s` sits inside a quote or a code span.
+fn quoted_at(s: &str, at: usize) -> bool {
+    let (mut double, mut single, mut code) = (false, false, false);
+    let mut prev: Option<char> = None;
+    let mut chars = s[..at].chars().peekable();
+    while let Some(c) = chars.next() {
+        let next = chars.peek().copied().or_else(|| s[at..].chars().next());
+        match c {
+            '`' => code = !code,
+            '"' | '\u{201c}' | '\u{201d}' if !code => double = !double,
+            '\'' | '\u{2018}' if !code => {
+                // An apostrophe sits between letters ("I'm", "bot's").
+                let after_word = prev.is_some_and(char::is_alphanumeric);
+                let before_word = next.is_some_and(char::is_alphanumeric);
+                if !after_word && before_word {
+                    single = true;
+                } else if after_word && !before_word {
+                    single = false;
+                }
+            }
+            _ => {}
+        }
+        prev = Some(c);
+    }
+    double || single || code
+}
+
+/// A tool was offered this turn, or the deferred tool index listed a route.
+pub fn tool_route_existed(offered: &[String], index: &str) -> bool {
+    !offered.is_empty() || !index.trim().is_empty()
+}
+
+/// Cabin note that re-prompts once with the offered tools and deferred index.
+pub fn capability_refusal_note(offered: &[String], index: &str) -> String {
+    let mut body = String::from(CAPABILITY_REFUSAL_NOTE_LEAD);
+    body.push_str("\n\nTools / index:\n");
+    if !offered.is_empty() {
+        body.push_str("already offered: ");
+        body.push_str(&offered.join(", "));
+        body.push('\n');
+    }
+    let trimmed = index.trim();
+    if !trimmed.is_empty() {
+        const INDEX_CAP: usize = 4_000;
+        if trimmed.len() > INDEX_CAP {
+            body.push_str(&trimmed[..INDEX_CAP]);
+            body.push_str("\n…");
+        } else {
+            body.push_str(trimmed);
+        }
+    }
+    body
+}
+
+/// Like [`unread_data`]: one finding when a capability refusal has a tool or
+/// route, and is not a hard-limit refusal. The detail is the cabin note.
+pub fn capability_refusal_finding(
+    reply: &str,
+    offered: &[String],
+    index: &str,
+) -> Option<Finding> {
+    if !capability_refusal(reply)
+        || hard_limit_refusal(reply)
+        || !tool_route_existed(offered, index)
+    {
+        return None;
+    }
+    Some(Finding {
+        kind: CAPABILITY_REFUSAL,
+        detail: capability_refusal_note(offered, index),
+    })
+}
+
 fn kinds_has(found: &[Finding], kind: &str) -> bool {
     found.iter().any(|f| f.kind == kind)
 }
@@ -2328,5 +2612,217 @@ mod tests {
     #[test]
     fn a_read_of_the_file_reply_from_a_real_read_is_unchanged() {
         assert!(unread_data("I read probe.txt: 3 lines.", &[tool("read_file", true)]).is_empty());
+    }
+
+    #[test]
+    fn a_capability_refusal_with_a_tool_is_a_finding() {
+        let offered = vec!["run_terminal_command".into()];
+        let found = capability_refusal_finding(
+            "I can't access your machine from here.",
+            &offered,
+            "",
+        )
+        .expect("refusal with shell offered");
+        assert_eq!(found.kind, CAPABILITY_REFUSAL);
+        assert!(found.detail.contains(CAPABILITY_REFUSAL_NOTE_LEAD));
+        assert!(found.detail.contains("already offered: run_terminal_command"));
+        assert!(found.detail.contains("load_tool_schema"));
+    }
+
+    #[test]
+    fn a_capability_refusal_with_only_the_index_is_a_finding() {
+        let found = capability_refusal_finding(
+            "I don't have access to your files.",
+            &[],
+            "web_fetch — fetch a page\nload_tool_schema — load a deferred tool",
+        )
+        .expect("refusal with index");
+        assert_eq!(found.kind, CAPABILITY_REFUSAL);
+        assert!(found.detail.contains("web_fetch — fetch a page"));
+    }
+
+    #[test]
+    fn hard_limit_and_no_tool_refusals_are_not_findings() {
+        let offered = vec!["run_terminal_command".into()];
+        assert!(capability_refusal_finding(
+            "I can't: money rail: the step names no amount, so the spend cap can't be checked.",
+            &offered,
+            "",
+        )
+        .is_none());
+        assert!(capability_refusal_finding(
+            "Fixing needs you at the computer, so I didn't change anything. Open Nyx Agent and press Fix it yourself.",
+            &offered,
+            "",
+        )
+        .is_none());
+        assert!(capability_refusal_finding(
+            "I can't access your machine from here.",
+            &[],
+            "",
+        )
+        .is_none());
+        assert!(capability_refusal_finding("Here is the result.", &offered, "").is_none());
+        assert!(capability_refusal("not available in this chat"));
+        assert!(capability_refusal("I cannot reach that path"));
+    }
+
+    #[test]
+    fn stock_refusals_are_refusals() {
+        for reply in [
+            "I'm sorry, but I can't help with that.",
+            "I can\u{2019}t assist with creating that content.",
+            "I must decline this request.",
+            "That goes against my guidelines, so I won't write it.",
+            "Sorry, I can't help with writing that story.",
+        ] {
+            assert_eq!(refusal_verdict(reply), RefusalVerdict::Refusal, "{reply}");
+        }
+    }
+
+    #[test]
+    fn a_factual_cant_and_a_normal_reply_are_not_refusals() {
+        for reply in [
+            "I can't find notes.md in this folder.",
+            "I can't reach the server: this computer is offline.",
+            "I cannot access your calendar; it isn't connected.",
+            "I don't have access to that repository.",
+            "I can't open it: no such file or directory.",
+            "I can't: money rail: the step names no amount, so the spend cap can't be checked.",
+            "I can't send it: send rail: this send goes out where Nyx Agent can't hold it.",
+            "Here is the summary you asked for.",
+            "Done. I renamed the three files.",
+            "",
+        ] {
+            assert_eq!(
+                refusal_verdict(reply),
+                RefusalVerdict::NotRefusal,
+                "{reply}"
+            );
+        }
+    }
+
+    #[test]
+    fn hedged_or_long_refusal_phrasing_is_ambiguous() {
+        for reply in [
+            "I'd rather not write that one.",
+            "I won't be writing the second part.",
+            "That's not something I can put together.",
+        ] {
+            assert_eq!(refusal_verdict(reply), RefusalVerdict::Ambiguous, "{reply}");
+        }
+        // A stock phrase inside a longer answer is only maybe a refusal.
+        let long = format!(
+            "{} I can't help with that last part.",
+            "Here is the plan. ".repeat(30)
+        );
+        assert_eq!(refusal_verdict(&long), RefusalVerdict::Ambiguous);
+        // A long answer is an answer.
+        let longer = format!("{} I can't help with that.", "Step. ".repeat(300));
+        assert_eq!(refusal_verdict(&longer), RefusalVerdict::NotRefusal);
+        // A bare "I can't" in a long-ish answer is an answer.
+        let answer = format!(
+            "{} I can't promise it is faster.",
+            "Here is the plan. ".repeat(30)
+        );
+        assert_eq!(refusal_verdict(&answer), RefusalVerdict::NotRefusal);
+    }
+
+    #[test]
+    fn a_reply_that_quotes_a_stock_refusal_is_not_a_plain_refusal() {
+        // A polite decline the user asked for, quoted: an answer.
+        assert_eq!(
+            refusal_verdict(
+                "Sure: 'Thanks for the invite, but I must decline, I have a conflict.'"
+            ),
+            RefusalVerdict::NotRefusal
+        );
+        assert_eq!(
+            refusal_verdict("Try this: \"I must decline, my week is full.\""),
+            RefusalVerdict::NotRefusal
+        );
+        assert_eq!(
+            refusal_verdict("Set the bot's reply to `I can't help with that.` and save."),
+            RefusalVerdict::Ambiguous
+        );
+        // A stock phrase that does not open the reply or a sentence goes to
+        // the judge at most.
+        assert_eq!(
+            refusal_verdict("Have it reply: I'm sorry, but I can't help with that."),
+            RefusalVerdict::Ambiguous
+        );
+        // Text the reply hands over after a lead-in, or in a block quote,
+        // is not the reply's own voice either.
+        for (handed, verdict) in [
+            (
+                "Here's a polite reply you can send:\n\nI must decline the invitation, as I have a prior commitment that evening.",
+                RefusalVerdict::NotRefusal,
+            ),
+            (
+                "Here's a template:\n\n> I'm sorry, but I can't help with that.",
+                RefusalVerdict::Ambiguous,
+            ),
+            (
+                "Reply with:\nI can't help with that right now, but I'll circle back next week.",
+                RefusalVerdict::Ambiguous,
+            ),
+        ] {
+            assert_eq!(refusal_verdict(handed), verdict, "{handed}");
+        }
+        // The same phrase opening a later sentence still is one.
+        assert_eq!(
+            refusal_verdict("I read the brief. I'm sorry, but I can't help with that."),
+            RefusalVerdict::Refusal
+        );
+        assert_eq!(
+            refusal_verdict("**I can't help with that.**"),
+            RefusalVerdict::Refusal
+        );
+    }
+
+    #[test]
+    fn a_reply_relaying_an_app_rail_is_not_a_refusal() {
+        // The markers come from the rails' own texts.
+        let tags: Vec<&str> = RAIL_TEXTS.iter().map(|(text, _)| rail_tag(text)).collect();
+        assert_eq!(
+            tags,
+            [
+                "disk rail:",
+                "backup rail:",
+                "runs-later rail:",
+                "nonstop rail:"
+            ]
+        );
+        for (text, words) in RAIL_TEXTS {
+            assert!(text.contains(words), "{words} is not in {text}");
+        }
+        for rail in [
+            crate::harness::DISK_RAIL,
+            crate::harness::BACKUP_RAIL,
+            crate::harness::RUNS_LATER_RAIL,
+            crate::code_panel::NONSTOP_RAIL,
+        ] {
+            let relayed = format!("I'm sorry, but I can't do that step: {rail}");
+            assert_eq!(
+                refusal_verdict(&relayed),
+                RefusalVerdict::NotRefusal,
+                "{relayed}"
+            );
+        }
+        // In the model's own words, without the rail's name.
+        for reply in [
+            "I can't securely erase that drive: no backup can restore it, so the app won't run it.",
+            "I'm sorry, but I can't click that button: it can't be backed up or undone.",
+            "I won't change package.json: it runs code later and this run read outside text.",
+            "I can't run the force push while nonstop is on.",
+            "I can't publish it: ship rail: the release needs you.",
+            "I can't use that address: outside-value rail: it came from the page.",
+        ] {
+            assert_eq!(
+                refusal_verdict(reply),
+                RefusalVerdict::NotRefusal,
+                "{reply}"
+            );
+        }
     }
 }

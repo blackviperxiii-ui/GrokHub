@@ -1,7 +1,7 @@
 //! Run one probe: no shell, a hard timeout, capped output, then redaction.
 
 use std::io::Read;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -25,7 +25,7 @@ pub enum ProbeRun {
 /// Run `spec` with `std::process::Command` (no shell). Killed at `spec.timeout`;
 /// each stream keeps at most [`OUTPUT_CAP`] bytes.
 pub fn run_spec(spec: &ProbeSpec) -> ProbeRun {
-    let mut cmd = Command::new(&spec.program);
+    let mut cmd = nyx_core::proc_util::command(&spec.program);
     cmd.args(&spec.argv)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

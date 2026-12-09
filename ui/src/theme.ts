@@ -31,21 +31,56 @@ function syncThemeColor(theme?: string) {
   meta.content = color;
 }
 
+let osSchemeMedia: MediaQueryList | null = null;
+let osSchemeHandler: (() => void) | null = null;
+
+function syncOsSchemeListener(pinned: boolean) {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+  if (osSchemeMedia && osSchemeHandler) {
+    osSchemeMedia.removeEventListener?.("change", osSchemeHandler);
+    osSchemeMedia = null;
+    osSchemeHandler = null;
+  }
+  if (pinned) return;
+  const mq = window.matchMedia("(prefers-color-scheme: light)");
+  if (!mq || typeof mq.addEventListener !== "function") return;
+  const handle = () => {
+    if (!document.documentElement.dataset.theme) syncThemeColor();
+  };
+  mq.addEventListener("change", handle);
+  osSchemeMedia = mq;
+  osSchemeHandler = handle;
+}
+
 /** The last theme Settings applied, kept so the next start paints in it. */
 const CACHE_KEY = "shell.theme";
 
 /** Puts Settings → Appearance on the page. Dark maps to Ops Dark tokens. */
 export function applyTheme(theme: Theme | undefined) {
   const root = document.documentElement;
-  if (theme && PINNED.includes(theme)) root.dataset.theme = theme;
+  const pinned = Boolean(theme && PINNED.includes(theme));
+  if (pinned && theme) root.dataset.theme = theme;
   else delete root.dataset.theme;
-  syncThemeColor(theme && PINNED.includes(theme) ? theme : undefined);
+  syncThemeColor(pinned ? theme : undefined);
+  syncOsSchemeListener(pinned);
   try {
-    if (theme && PINNED.includes(theme)) localStorage.setItem(CACHE_KEY, theme);
+    if (pinned && theme) localStorage.setItem(CACHE_KEY, theme);
     else localStorage.removeItem(CACHE_KEY);
   } catch {
     // Storage can be off (private windows); the theme still applies.
   }
+}
+
+/** Host OS for CSS (Linux drops backdrop blur). Values match `std::env::consts::OS` names where they overlap. */
+export function applyHostOs(ua = typeof navigator !== "undefined" ? navigator.userAgent : "") {
+  const root = document.documentElement;
+  let os = "other";
+  if (/Android/i.test(ua)) os = "android";
+  else if (/iPhone|iPad|iPod/i.test(ua)) os = "ios";
+  else if (/Windows/i.test(ua)) os = "windows";
+  else if (/Mac OS|Macintosh/i.test(ua)) os = "macos";
+  else if (/Linux/i.test(ua)) os = "linux";
+  root.dataset.os = os;
 }
 
 /** Before the first paint: the theme from last time, until Settings loads. */
@@ -55,12 +90,15 @@ export function applyCachedTheme() {
     cached = localStorage.getItem(CACHE_KEY);
   } catch {
     syncThemeColor();
+    syncOsSchemeListener(false);
     return;
   }
   if (cached && (PINNED as string[]).includes(cached)) {
     document.documentElement.dataset.theme = cached;
     syncThemeColor(cached);
+    syncOsSchemeListener(true);
   } else {
     syncThemeColor();
+    syncOsSchemeListener(false);
   }
 }

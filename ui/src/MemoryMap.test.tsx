@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { MemoryGraph, MemoryGraphEdge, MemoryGraphNode, MemoryRow } from "./api";
@@ -205,9 +205,51 @@ describe("MemoryMap", () => {
     expect(api.getMemoryGraph).toHaveBeenCalledTimes(2);
   });
 
-  it("says why when the map can't load", async () => {
-    api.getMemoryGraph.mockRejectedValue(new Error("memory store is off"));
+  it("says why when the map can't load and offers Try again", async () => {
+    api.getMemoryGraph.mockRejectedValueOnce(new Error("memory store is off"));
+    api.getMemoryGraph.mockResolvedValueOnce(GRAPH);
     renderMap();
     expect(await screen.findByText("The map couldn't load: memory store is off")).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByRole("group", { name: /^Memory map/ })).toBeVisible();
+  });
+
+  it("uses one roving tab stop with arrow-key movement, shows full <title> labels, focuses picked cards, and keeps loaded map on reload errors", async () => {
+    const longLabel = "Prefers mechanical tactile keyboards with quiet switches in the evening";
+    const graphWithLong: MemoryGraph = {
+      ...GRAPH,
+      nodes: [{ ...GRAPH.nodes[2], label: longLabel }, GRAPH.nodes[3], GRAPH.nodes[0]],
+      edges: [],
+    };
+    api.getMemoryGraph.mockResolvedValueOnce(graphWithLong);
+    const viewRender = (rows = ROWS) => render(<MemoryMap rows={rows} renderRow={() => null} onKeep={vi.fn()} />);
+    const { rerender } = viewRender();
+
+    const mapGroup = await screen.findByRole("group", { name: /^Memory map/ });
+    const dotButtons = within(mapGroup).getAllByRole("button");
+    expect(dotButtons).toHaveLength(3);
+    // Single tab stop: only first dot has tabIndex=0, others have -1.
+    expect(dotButtons.map((d) => d.getAttribute("tabindex"))).toEqual(["0", "-1", "-1"]);
+    // Full untruncated label lives inside SVG <title> while <text> is truncated.
+    expect(dotButtons[0].querySelector("title")?.textContent).toBe(longLabel);
+    expect(dotButtons[0].querySelector("text")?.textContent).not.toBe(longLabel);
+
+    act(() => dotButtons[0].focus());
+    expect(dotButtons[0]).toHaveFocus();
+    fireEvent.keyDown(dotButtons[0], { key: "ArrowDown" });
+    expect(dotButtons[1]).toHaveFocus();
+    expect(dotButtons[1]).toHaveAttribute("tabindex", "0");
+    expect(dotButtons[0]).toHaveAttribute("tabindex", "-1");
+
+    // Picking a dot via Enter focuses the Picked card below the map.
+    fireEvent.keyDown(dotButtons[1], { key: "Enter" });
+    expect(screen.getByRole("group", { name: "Picked: Likes coffee only" })).toHaveFocus();
+
+    // A failed reload after rows change preserves the already-loaded map and shows Try again.
+    api.getMemoryGraph.mockRejectedValueOnce("Disk busy");
+    rerender(<MemoryMap rows={[ROWS[0]]} renderRow={() => null} onKeep={vi.fn()} />);
+    expect(await screen.findByRole("status")).toHaveTextContent("The map couldn't refresh: Disk busy");
+    expect(screen.getByRole("group", { name: /^Memory map/ })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Try again" })).toBeVisible();
   });
 });

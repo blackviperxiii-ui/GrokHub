@@ -187,13 +187,20 @@ pub const LOCAL_CLASSES: &[&str] = &[
     "background:triage",
     "background:redact",
     "background:summarize",
+    // Routine / scheduled upkeep (preferred pin and Local AI on).
+    "background:memory",
+    "background:dream",
 ];
-/// Extra classes allowed on-device while offline (chat + summaries; not cloud-only).
+/// Extra classes allowed on-device while offline (chat + summaries + routine
+/// upkeep; not cloud-only). Preferred-model mode sets `offline` so these run
+/// on the pin with zero online calls.
 pub const OFFLINE_CLASSES: &[&str] = &[
     "background:classify",
     "background:triage",
     "background:redact",
     "background:summarize",
+    "background:memory",
+    "background:dream",
     "chat:quick",
     "chat:default",
     "desktop:soft",
@@ -265,11 +272,16 @@ impl Default for LocalCapacity {
     }
 }
 
+/// Whether the on-device runtime itself is ready, ignoring remote Fleet GPU peers.
+pub fn on_device_installed_ready() -> bool {
+    (ENABLED.load(Ordering::SeqCst) && installed() && !start_failed_recently()) || test_on()
+}
+
 impl LocalCapacity {
     pub fn now() -> Self {
         Self {
-            ready: (ENABLED.load(Ordering::SeqCst) && installed() && !start_failed_recently())
-                || test_on(),
+            ready: on_device_installed_ready()
+                || super::fleet_compute::client_should_use_fleet_gpu(),
             level: super::local_gov::level(),
         }
     }
@@ -729,9 +741,14 @@ pub fn tier_for(d: Device) -> &'static str {
     TIERS[usize::from(d.battery_low || d.low_end).min(TIERS.len() - 1)]
 }
 
+/// Sentinels / synthetic local model ID for routing a weak client (`T0`/`T1`)
+/// to a paired online `T2+` Fleet host's GPU over pinned TLS.
+pub const FLEET_GPU_ROUTE_ID: &str = "local:fleet_gpu";
+
 /// The downshift ladder: only which tier is live changes.
 pub fn set_device(d: Device) {
     LOW_BATTERY.store(d.battery_low, Ordering::SeqCst);
+    LOW_END.store(d.low_end, Ordering::SeqCst);
     let t = tier_for(d);
     TIER.store(
         TIERS.iter().position(|x| *x == t).unwrap_or(0),
@@ -740,10 +757,16 @@ pub fn set_device(d: Device) {
 }
 
 static LOW_BATTERY: AtomicBool = AtomicBool::new(false);
+static LOW_END: AtomicBool = AtomicBool::new(false);
 
 /// The device's battery is low (the last [`set_device`]).
 pub fn low_battery() -> bool {
     LOW_BATTERY.load(Ordering::SeqCst)
+}
+
+/// The device profile is low-end (`low_end` from the last [`set_device`]).
+pub fn low_end() -> bool {
+    LOW_END.load(Ordering::SeqCst)
 }
 
 pub fn live_tier() -> &'static str {
@@ -1169,6 +1192,16 @@ pub trait LocalRuntime: Send + Sync {
             ..Default::default()
         })
     }
+
+    /// Stream deltas during [`chat_tools`] when the underlying runtime supports live streaming.
+    fn chat_tools_stream(
+        &self,
+        req: &crate::client::ResponsesRequest,
+        cancel: &CancelToken,
+        _on_delta: &mut dyn FnMut(&str),
+    ) -> Result<TurnOutput, String> {
+        self.chat_tools(req, cancel)
+    }
 }
 
 /// The installed runtime: test fake, else HTTP client to a loopback sidecar.
@@ -1218,6 +1251,11 @@ pub(crate) fn needs_loading_note() -> bool {
 }
 
 pub(crate) fn needs_loading_note_for(requested_model: Option<&str>) -> bool {
+    if requested_model.is_some_and(|m| m.trim() == FLEET_GPU_ROUTE_ID)
+        && super::fleet_compute::client_should_use_fleet_gpu()
+    {
+        return false;
+    }
     if let Some(rt) = test_runtime() {
         return !rt.warmed();
     }
@@ -1459,6 +1497,89 @@ pub fn serve_request(
     serve_request_noting(class, req, cancel, &mut || {})
 }
 
+fn try_fleet_gpu_streaming(
+    req: &crate::client::ResponsesRequest,
+    cancel: &CancelToken,
+    on_delta: &mut dyn FnMut(&str),
+) -> Result<TurnOutput, ClientError> {
+    let mut last_err = "no eligible paired Fleet GPU host".to_string();
+    while let Some(peer) =
+        super::fleet_compute::best_fleet_gpu_at(super::local_sidecar::unix_ms())
+    {
+        if cancel.is_cancelled() {
+            return Err(ClientError::Cancelled);
+        }
+        let mut streamed_from_peer = false;
+        let rt = super::local_http::FleetGpuRuntime::new(peer);
+        let res = rt.chat_tools_stream(req, cancel, &mut |delta| {
+            if !delta.is_empty() {
+                streamed_from_peer = true;
+                on_delta(delta);
+            }
+        });
+        match res {
+            Ok(turn) => return Ok(turn),
+            Err(_) if cancel.is_cancelled() => return Err(ClientError::Cancelled),
+            Err(err) => {
+                last_err = err;
+                if streamed_from_peer {
+                    break;
+                }
+            }
+        }
+    }
+    Err(ClientError::Protocol(last_err))
+}
+
+fn try_fleet_gpu_within(
+    class: &str,
+    text: &str,
+    effort: Option<&str>,
+    cancel: &CancelToken,
+) -> Result<TurnOutput, ClientError> {
+    let mut last_err = "no eligible paired Fleet GPU host".to_string();
+    let class = class_row(class).map(|r| r.class).unwrap_or(class);
+    while let Some(peer) =
+        super::fleet_compute::best_fleet_gpu_at(super::local_sidecar::unix_ms())
+    {
+        if cancel.is_cancelled() {
+            return Err(ClientError::Cancelled);
+        }
+        let rt = super::local_http::FleetGpuRuntime::new(peer);
+        let res = if matches!(class, "chat:quick" | "chat:default" | "desktop:soft") {
+            let mut deltas = String::new();
+            rt.chat_stream_at(
+                &[ChatMessage {
+                    role: "user".into(),
+                    content: text.into(),
+                }],
+                effort,
+                &mut |d| deltas.push_str(d),
+            )
+            .map(|out| TurnOutput {
+                text: if out.is_empty() { deltas } else { out },
+                ..Default::default()
+            })
+        } else {
+            let answer = if class == "background:summarize" {
+                rt.summarize(text, 60)
+            } else {
+                rt.classify(text, CLASS_LABELS)
+            };
+            answer.map(|v| TurnOutput {
+                text: v.to_string(),
+                ..Default::default()
+            })
+        };
+        match res {
+            Ok(turn) => return Ok(turn),
+            Err(_) if cancel.is_cancelled() => return Err(ClientError::Cancelled),
+            Err(err) => last_err = err,
+        }
+    }
+    Err(ClientError::Protocol(last_err))
+}
+
 /// [`serve_request`] that tells the chat, before the wait, when this turn
 /// will cold-start the server or switch its model file.
 pub(super) fn serve_request_noting(
@@ -1466,6 +1587,21 @@ pub(super) fn serve_request_noting(
     req: &crate::client::ResponsesRequest,
     cancel: &CancelToken,
     on_load: &mut dyn FnMut(),
+) -> Result<TurnOutput, ClientError> {
+    serve_request_streaming(class, req, cancel, &mut |ev| {
+        if ev.is_none() {
+            on_load();
+        }
+    })
+}
+
+/// [`serve_request_noting`] that emits `None` when a local cold-start load begins
+/// and `Some(delta)` as remote Fleet GPU text chunks stream in.
+pub(super) fn serve_request_streaming(
+    class: &str,
+    req: &crate::client::ResponsesRequest,
+    cancel: &CancelToken,
+    on_event: &mut dyn FnMut(Option<&str>),
 ) -> Result<TurnOutput, ClientError> {
     let (text, picture) = super::live::last_user_text(&req.input);
     let class_norm = class_row(class).map(|r| r.class).unwrap_or(class);
@@ -1542,11 +1678,18 @@ pub(super) fn serve_request_noting(
         super::local_swap::NonCodingOnlyGuard::arm(!is_code_turn && !local_only_reuse);
     let _coding_only =
         super::local_swap::CodingOnlyGuard::arm(code_local_only && !local_only_reuse);
+    if req.model.trim() == FLEET_GPU_ROUTE_ID {
+        let out = try_fleet_gpu_streaming(req, cancel, &mut |d| on_event(Some(d)));
+        if !helper && out.is_ok() {
+            super::local_live::note_reply(&req.conversation_id, None);
+        }
+        return out;
+    }
     // After the turn's model choice and surface guards are set, so a switch is
     // the same one the load is about to make. The note is sent before that
     // load waits.
     if needs_loading_note_for(Some(&req.model)) {
-        on_load();
+        on_event(None);
     }
     let Some(rt) = runtime_for(Some(&req.model), local_only_reuse) else {
         return Err(ClientError::Protocol(no_runtime_msg()));
@@ -1633,14 +1776,12 @@ pub(super) fn serve_request_noting(
         if let (Ok(o), false) = (&out, cancel.is_cancelled()) {
             super::light_start::note_reply(
                 super::local_sidecar::unix_ms(),
-                super::light_start::weak_answer(
-                    &text,
-                    &super::light_start::Reply {
-                        text: &o.text,
-                        has_calls: !o.calls.is_empty(),
-                        out_of_budget: o.out_of_budget(),
-                    },
-                ),
+                &text,
+                &super::light_start::Reply {
+                    text: &o.text,
+                    has_calls: !o.calls.is_empty(),
+                    out_of_budget: o.out_of_budget(),
+                },
             );
         }
     }
@@ -1727,6 +1868,9 @@ fn serve_within_at(
             }
             Some(_) => {}
         }
+    }
+    if requested_model.is_some_and(|m| m.trim() == FLEET_GPU_ROUTE_ID) {
+        return try_fleet_gpu_within(class, text, effort, cancel);
     }
     let Some(rt) = runtime_for(requested_model, false) else {
         return Err(ClientError::Protocol(no_runtime_msg()));

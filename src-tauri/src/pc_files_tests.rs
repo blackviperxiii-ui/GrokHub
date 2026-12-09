@@ -115,6 +115,13 @@ fn only_printers_on_this_network_can_be_watched() {
         "10.0.0.8:5000"
     );
     assert_eq!(lan_endpoint("127.0.0.1:7125").unwrap(), "127.0.0.1:7125");
+    assert_eq!(lan_endpoint("[::1]:7125").unwrap(), "[::1]:7125");
+    assert_eq!(lan_endpoint("http://[::1]:5000/").unwrap(), "[::1]:5000");
+    assert_eq!(
+        lan_endpoint("[2001:db8::1]:7125").unwrap_err(),
+        "Only printers on this network (or this PC) can be watched."
+    );
+    assert!(lan_endpoint("[::1").is_err());
     assert_eq!(
         lan_endpoint("8.8.8.8:80").unwrap_err(),
         "Only printers on this network (or this PC) can be watched."

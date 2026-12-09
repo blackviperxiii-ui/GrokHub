@@ -14,15 +14,21 @@ pub const TOOL_SET_OUTSIDE: &str = "tool_set_outside";
 /// Named refusal when a normal Chat session attempts a coding/repo/shell tool.
 pub const CHAT_CODE_TOOL_REFUSED: &str = "chat_code_tool_refused";
 
-/// Repo, filesystem, and coding tools reserved for Code sessions and
-/// explicit workspace jobs — never offered to or runnable from normal Chat.
-pub const CODE_ONLY_TOOLS: &[&str] = &[
+/// File tools every Chat surface offers and runs under the same gate,
+/// backups and Undo: Chat (`agent.rs`), voice, the desktop companion,
+/// remote, Hangout and routines.
+pub const CHAT_FILE_TOOLS: &[&str] = &[
     "read_file",
     "list_dir",
     "grep",
     "glob",
     "write",
     "search_replace",
+];
+
+/// Repo and review-flow tools reserved for Code sessions and explicit
+/// workspace jobs, never offered to or runnable from normal Chat.
+pub const CODE_ONLY_TOOLS: &[&str] = &[
     "merge_subagent_work",
     "merge_work",
     "repo_map",
@@ -42,7 +48,7 @@ pub const PC_TOOLS: &[&str] = &[
     "monitor",
 ];
 
-/// True when `name` is a coding/repo/file tool excluded from normal Chat.
+/// True when `name` is a repo or review-flow tool excluded from normal Chat.
 pub fn is_code_only_tool(name: &str) -> bool {
     CODE_ONLY_TOOLS.contains(&name.trim())
 }
@@ -50,7 +56,7 @@ pub fn is_code_only_tool(name: &str) -> bool {
 /// Refusal text when a normal Chat session attempts a code-only tool.
 pub fn chat_code_tool_refusal(name: &str) -> String {
     format!(
-        "{CHAT_CODE_TOOL_REFUSED}: `{name}` is a coding/workspace tool and is not available in normal Chat (use the Code tab)."
+        "{CHAT_CODE_TOOL_REFUSED}: `{name}` works on a code repository and its review flow, which is a Code session's job. Chat can read, search and edit files itself (read_file, list_dir, grep, glob, write, search_replace) and run commands with the shell."
     )
 }
 
@@ -240,6 +246,7 @@ fn is_mcp_name(name: &str) -> bool {
         || name == super::registry::LOAD_TOOL_SCHEMA
         || name == "connection_list"
         || name == "connection_reload"
+        || name == "connection_find"
         || name.contains("__")
 }
 
@@ -292,6 +299,7 @@ const BACKGROUND_TOOLS: &[&str] = &[
     "skill_list",
     "connection_list",
     "connection_reload",
+    "connection_find",
     "automation_list",
     "know_me_tags",
 ];
@@ -314,6 +322,42 @@ mod tests {
 
     fn names(tools: &[Value]) -> Vec<&str> {
         tools.iter().filter_map(|t| t["name"].as_str()).collect()
+    }
+
+    /// Slice 3.7: the shared Chat file gate and Code-only list are fixed
+    /// literal names, so a rename or drop fails this test before a surface
+    /// drifts.
+    #[test]
+    fn chat_file_and_code_only_tool_lists_are_the_literal_names() {
+        assert_eq!(
+            CHAT_FILE_TOOLS,
+            [
+                "read_file",
+                "list_dir",
+                "grep",
+                "glob",
+                "write",
+                "search_replace",
+            ]
+        );
+        assert_eq!(
+            CODE_ONLY_TOOLS,
+            [
+                "merge_subagent_work",
+                "merge_work",
+                "repo_map",
+                "lsp",
+                "ptc",
+                "run_tool_script",
+                "board_cards",
+            ]
+        );
+        for name in CHAT_FILE_TOOLS {
+            assert!(!is_code_only_tool(name), "{name}");
+        }
+        for name in CODE_ONLY_TOOLS {
+            assert!(is_code_only_tool(name), "{name}");
+        }
     }
 
     #[test]

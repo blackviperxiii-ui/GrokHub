@@ -63,6 +63,318 @@ const ECHO_GRACE_MS: u32 = 500;
 /// a voice: a hum, a fan, a kettle.
 const STEADY_DB: f32 = 1.0;
 
+/// Catalog id for Silero VAD v5 (~2 MB ONNX, MIT).
+pub const SILERO_VAD_MODEL_ID: &str = "silero-vad-v5";
+/// Silero VAD v5 window length at 16 kHz (32 ms).
+pub const SILERO_VAD_WINDOW_SAMPLES: usize = 512;
+/// Silero VAD v5 prepended context length at 16 kHz (4 ms).
+pub const SILERO_VAD_CONTEXT_SAMPLES: usize = 64;
+/// Total input tensor width for Silero VAD v5 (`[1, 576]` at 16 kHz).
+pub const SILERO_VAD_INPUT_SAMPLES: usize = SILERO_VAD_CONTEXT_SAMPLES + SILERO_VAD_WINDOW_SAMPLES;
+/// Recurrent state elements for Silero VAD v5 (`[2, 1, 128]`).
+pub const SILERO_VAD_STATE_LEN: usize = 2 * 128;
+/// Default Silero VAD speech onset probability threshold.
+pub const SILERO_VAD_THRESHOLD: f32 = 0.50;
+/// Hysteresis release threshold so voiced syllables don't chop mid-word.
+pub const SILERO_VAD_NEG_THRESHOLD: f32 = 0.35;
+/// Fast energy pre-gate (dBFS) below which near-digital silence skips neural
+/// scoring altogether to keep idle CPU well under 3%.
+pub const SILERO_VAD_FAST_SILENCE_DBFS: f32 = -65.0;
+/// 16 kHz mono samples kept in the 500 ms pre-roll ring buffer (8,000 samples).
+pub const PRE_ROLL_SAMPLES: usize = (RATE * PRE_ROLL_MS / 1000) as usize;
+
+/// Pluggable Silero VAD v5 inference backend (`[1, 576]` input + `[2, 1, 128]`
+/// recurrent state at 16 kHz). Tests and runtime ONNX loaders implement this;
+/// when no model backend is loaded, [`TurnDetector`] falls back to its built-in
+/// adaptive acoustic gate.
+pub trait SileroVadBackend: Send + std::fmt::Debug {
+    /// Score one Silero VAD v5 input window (`context_64 + window_512`) and
+    /// update `state` in place, returning speech probability in `0.0..=1.0`.
+    fn infer(
+        &mut self,
+        input_576: &[f32; SILERO_VAD_INPUT_SAMPLES],
+        state: &mut [f32; SILERO_VAD_STATE_LEN],
+    ) -> f32;
+
+    /// Backend identifier for diagnostics (e.g. `"silero-vad-v5"`).
+    fn name(&self) -> &'static str;
+
+    /// Clone boxed backend so [`TurnDetector`] remains `Clone`.
+    fn clone_box(&self) -> Box<dyn SileroVadBackend>;
+}
+
+impl Clone for Box<dyn SileroVadBackend> {
+    fn clone(&self) -> Self {
+        self.clone_box()
+    }
+}
+
+/// Counters proving the VAD gate skips inference on dead silence.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VadStats {
+    pub windows_scored: u64,
+    pub windows_fast_skipped: u64,
+}
+
+/// Silero VAD v5 512-sample window + 64-sample context + `[2, 1, 128]` state
+/// machine. Zero heap allocations per audio frame.
+#[derive(Debug, Clone)]
+pub struct SileroVadGate {
+    context: [f32; SILERO_VAD_CONTEXT_SAMPLES],
+    state: [f32; SILERO_VAD_STATE_LEN],
+    pending: [i16; SILERO_VAD_WINDOW_SAMPLES],
+    pending_len: usize,
+    last_prob: f32,
+    speech_active: bool,
+    threshold: f32,
+    neg_threshold: f32,
+    stats: VadStats,
+    backend: Option<Box<dyn SileroVadBackend>>,
+}
+
+impl Default for SileroVadGate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SileroVadGate {
+    /// Create a gate in adaptive acoustic fallback mode (no external ONNX loaded).
+    pub fn new() -> Self {
+        Self {
+            context: [0.0; SILERO_VAD_CONTEXT_SAMPLES],
+            state: [0.0; SILERO_VAD_STATE_LEN],
+            pending: [0; SILERO_VAD_WINDOW_SAMPLES],
+            pending_len: 0,
+            last_prob: 0.0,
+            speech_active: false,
+            threshold: SILERO_VAD_THRESHOLD,
+            neg_threshold: SILERO_VAD_NEG_THRESHOLD,
+            stats: VadStats::default(),
+            backend: None,
+        }
+    }
+
+    /// Create a gate backed by a Silero VAD v5 inference backend.
+    pub fn with_backend(backend: Box<dyn SileroVadBackend>) -> Self {
+        Self {
+            backend: Some(backend),
+            ..Self::new()
+        }
+    }
+
+    pub fn has_backend(&self) -> bool {
+        self.backend.is_some()
+    }
+
+    pub fn set_backend(&mut self, backend: Option<Box<dyn SileroVadBackend>>) {
+        self.backend = backend;
+        self.reset();
+    }
+
+    pub fn last_prob(&self) -> f32 {
+        self.last_prob
+    }
+
+    pub fn is_speech(&self) -> bool {
+        self.speech_active
+    }
+
+    pub fn stats(&self) -> VadStats {
+        self.stats
+    }
+
+    pub fn reset(&mut self) {
+        self.context.fill(0.0);
+        self.state.fill(0.0);
+        self.pending.fill(0);
+        self.pending_len = 0;
+        self.last_prob = 0.0;
+        self.speech_active = false;
+    }
+
+    /// Feed 16 kHz mono samples, scoring any full 512-sample Silero windows.
+    /// Returns current speech decision (hysteresis-smoothed).
+    pub fn push_samples(&mut self, samples: &[i16]) -> bool {
+        let mut offset = 0;
+        while offset < samples.len() {
+            let take = (SILERO_VAD_WINDOW_SAMPLES - self.pending_len).min(samples.len() - offset);
+            self.pending[self.pending_len..self.pending_len + take]
+                .copy_from_slice(&samples[offset..offset + take]);
+            self.pending_len += take;
+            offset += take;
+            if self.pending_len == SILERO_VAD_WINDOW_SAMPLES {
+                let window = self.pending;
+                self.pending_len = 0;
+                self.score_window(&window);
+            }
+        }
+        self.speech_active
+    }
+
+    fn score_window(&mut self, window: &[i16; SILERO_VAD_WINDOW_SAMPLES]) {
+        let db = dbfs(window);
+        if db < SILERO_VAD_FAST_SILENCE_DBFS {
+            self.stats.windows_fast_skipped += 1;
+            self.update_context(window);
+            self.last_prob = 0.0;
+            self.speech_active = false;
+            return;
+        }
+        self.stats.windows_scored += 1;
+        let prob = if let Some(backend) = self.backend.as_mut() {
+            let mut input = [0.0f32; SILERO_VAD_INPUT_SAMPLES];
+            input[..SILERO_VAD_CONTEXT_SAMPLES].copy_from_slice(&self.context);
+            for (dst, &s) in input[SILERO_VAD_CONTEXT_SAMPLES..]
+                .iter_mut()
+                .zip(window.iter())
+            {
+                *dst = f32::from(s) / 32768.0;
+            }
+            backend.infer(&input, &mut self.state).clamp(0.0, 1.0)
+        } else {
+            // Lightweight acoustic speech-likelihood fallback when no ONNX model
+            // is loaded: maps dBFS above floor & zero-crossing band to [0, 1].
+            acoustic_speech_prob(window, db)
+        };
+        self.update_context(window);
+        self.last_prob = prob;
+        if self.speech_active {
+            if prob < self.neg_threshold {
+                self.speech_active = false;
+            }
+        } else if prob >= self.threshold {
+            self.speech_active = true;
+        }
+    }
+
+    fn update_context(&mut self, window: &[i16; SILERO_VAD_WINDOW_SAMPLES]) {
+        let tail = &window[SILERO_VAD_WINDOW_SAMPLES - SILERO_VAD_CONTEXT_SAMPLES..];
+        for (dst, &s) in self.context.iter_mut().zip(tail.iter()) {
+            *dst = f32::from(s) / 32768.0;
+        }
+    }
+}
+
+/// Pure-Rust acoustic speech likelihood used only when no Silero ONNX model is
+/// attached. Broadband white noise has high zero-crossing rate (> 0.35); voiced
+/// speech fundamentals stay in a lower ZCR band with meaningful RMS energy.
+fn acoustic_speech_prob(window: &[i16], db: f32) -> f32 {
+    if db < ABS_MIN_DB {
+        return 0.0;
+    }
+    let mut zc = 0usize;
+    for pair in window.windows(2) {
+        if (pair[0] >= 0) != (pair[1] >= 0) {
+            zc += 1;
+        }
+    }
+    let zcr = zc as f32 / window.len().max(1) as f32;
+    let level = ((db - ABS_MIN_DB) / 30.0).clamp(0.0, 1.0);
+    if zcr > 0.35 {
+        // Hiss / broadband noise penalty.
+        (level * 0.25).clamp(0.0, 1.0)
+    } else {
+        (0.35 + level * 0.65).clamp(0.0, 1.0)
+    }
+}
+
+/// Strictly RAM-only fixed-capacity circular buffer for 16 kHz mono `i16` PCM.
+/// Zero heap allocations after creation and zero disk or network I/O.
+#[derive(Debug, Clone)]
+pub struct PcmRingBuffer {
+    buf: Vec<i16>,
+    head: usize,
+    len: usize,
+}
+
+impl Default for PcmRingBuffer {
+    fn default() -> Self {
+        Self::pre_roll()
+    }
+}
+
+impl PcmRingBuffer {
+    /// Create a RAM ring buffer holding up to `capacity_samples` samples.
+    pub fn new(capacity_samples: usize) -> Self {
+        let cap = capacity_samples.max(1);
+        Self {
+            buf: vec![0; cap],
+            head: 0,
+            len: 0,
+        }
+    }
+
+    /// Standard 500 ms pre-roll ring buffer at 16 kHz (`8,000` samples = 16 KB).
+    pub fn pre_roll() -> Self {
+        Self::new(PRE_ROLL_SAMPLES)
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.buf.len()
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Push 16 kHz mono samples into RAM, overwriting the oldest samples when full.
+    pub fn push(&mut self, samples: &[i16]) {
+        let cap = self.buf.len();
+        if cap == 0 || samples.is_empty() {
+            return;
+        }
+        let slice = if samples.len() >= cap {
+            self.head = 0;
+            self.len = 0;
+            &samples[samples.len() - cap..]
+        } else {
+            samples
+        };
+        for &s in slice {
+            let idx = (self.head + self.len) % cap;
+            if self.len < cap {
+                self.buf[idx] = s;
+                self.len += 1;
+            } else {
+                self.buf[self.head] = s;
+                self.head = (self.head + 1) % cap;
+            }
+        }
+    }
+
+    /// Copy all buffered samples in chronological order (oldest to newest).
+    pub fn snapshot(&self) -> Vec<i16> {
+        let mut out = Vec::with_capacity(self.len);
+        self.copy_into(&mut out);
+        out
+    }
+
+    /// Append all buffered samples in chronological order into `out`.
+    pub fn copy_into(&self, out: &mut Vec<i16>) {
+        if self.len == 0 {
+            return;
+        }
+        let cap = self.buf.len();
+        let first = (cap - self.head).min(self.len);
+        out.extend_from_slice(&self.buf[self.head..self.head + first]);
+        if self.len > first {
+            out.extend_from_slice(&self.buf[..self.len - first]);
+        }
+    }
+
+    /// Wipe all audio samples from RAM (used on consent revoke, disarm, or battery pause).
+    pub fn clear(&mut self) {
+        self.buf.fill(0);
+        self.head = 0;
+        self.len = 0;
+    }
+}
+
 const fn frames(ms: u32) -> u32 {
     ms / FRAME_MS
 }
@@ -112,6 +424,7 @@ pub struct TurnDetector {
     checked_in: bool,
     paused: bool,
     playing: bool,
+    vad: SileroVadGate,
 }
 
 impl Default for TurnDetector {
@@ -144,7 +457,61 @@ impl TurnDetector {
             checked_in: false,
             paused: false,
             playing: false,
+            vad: SileroVadGate::new(),
         }
+    }
+
+    /// Construct a turn detector gated by a Silero VAD v5 backend.
+    pub fn with_silero_backend(backend: Box<dyn SileroVadBackend>) -> Self {
+        Self {
+            vad: SileroVadGate::with_backend(backend),
+            ..Self::new()
+        }
+    }
+
+    /// Attach or clear a Silero VAD v5 backend (`None` restores adaptive fallback).
+    pub fn set_silero_backend(&mut self, backend: Option<Box<dyn SileroVadBackend>>) {
+        self.vad.set_backend(backend);
+    }
+
+    pub fn has_silero_backend(&self) -> bool {
+        self.vad.has_backend()
+    }
+
+    pub fn last_vad_prob(&self) -> f32 {
+        self.vad.last_prob()
+    }
+
+    pub fn vad_stats(&self) -> VadStats {
+        self.vad.stats()
+    }
+
+    /// Snapshot of the current RAM pre-roll buffer (up to [`PRE_ROLL_MS`]).
+    pub fn pre_roll_samples(&self) -> Vec<i16> {
+        self.pre_roll.iter().copied().collect()
+    }
+
+    /// Seed the RAM pre-roll buffer with up to [`PRE_ROLL_SAMPLES`] (`500 ms`)
+    /// from the wake-word gate so the next speech onset seamlessly preserves
+    /// the lead-in audio.
+    pub fn seed_pre_roll(&mut self, samples_in: &[i16]) {
+        self.pre_roll.clear();
+        let cap = samples(PRE_ROLL_MS);
+        let tail = if samples_in.len() > cap {
+            &samples_in[samples_in.len() - cap..]
+        } else {
+            samples_in
+        };
+        for &s in tail {
+            self.pre_roll.push_back(s);
+        }
+    }
+
+    /// Snapshot of the turn audio captured so far (500 ms pre-roll + speech).
+    pub fn turn_audio_snapshot(&self) -> Vec<i16> {
+        let mut out = self.turn.clone();
+        out.extend_from_slice(&self.pending);
+        out
     }
 
     /// True while a turn is under way (someone has started talking).
@@ -213,6 +580,7 @@ impl TurnDetector {
         self.voiced_db_sum = 0.0;
         self.voiced_db_sq = 0.0;
         self.pre_roll.clear();
+        self.vad.reset();
         self.reset_quiet();
     }
 
@@ -220,15 +588,23 @@ impl TurnDetector {
         self.recent_db.iter().copied().fold(f32::INFINITY, f32::min)
     }
 
-    /// Is this frame someone talking?
-    fn voiced(&mut self, db: f32) -> bool {
+    /// Is this frame someone talking? When a Silero VAD v5 backend is attached,
+    /// Silero gates speech frames (plus echo margin while a reply plays); otherwise
+    /// the adaptive floor/dBFS gate runs while keeping Silero window stats updated.
+    fn voiced(&mut self, frame: &[i16], db: f32) -> bool {
         self.recent_db.push_back(db);
         while self.recent_db.len() > frames(FLOOR_WINDOW_MS) as usize {
             self.recent_db.pop_front();
         }
+        let silero_voiced = self.vad.push_samples(frame);
         let over_floor = db >= (self.floor() + MARGIN_DB).max(ABS_MIN_DB);
+        let base_voiced = if self.vad.has_backend() {
+            silero_voiced
+        } else {
+            over_floor
+        };
         if !self.playing {
-            return over_floor;
+            return base_voiced;
         }
         self.playing_frames = self.playing_frames.saturating_add(1);
         let echo = *self.echo_db.get_or_insert(db);
@@ -243,7 +619,7 @@ impl TurnDetector {
             (false, false, false) => 0.05,
         };
         self.echo_db = Some(echo + (db - echo) * k);
-        over_floor && over_echo && !grace
+        base_voiced && over_echo && !grace
     }
 
     fn onset_frames(&self) -> u32 {
@@ -271,7 +647,7 @@ impl TurnDetector {
 
     fn frame(&mut self, frame: &[i16], out: &mut Vec<TurnEvent>) {
         let db = dbfs(frame);
-        let voiced = self.voiced(db);
+        let voiced = self.voiced(frame, db);
         if voiced {
             self.voiced_db_sum += f64::from(db);
             self.voiced_db_sq += f64::from(db) * f64::from(db);
@@ -524,6 +900,62 @@ pub fn mic_argv(bin: &str) -> Option<&'static [&'static str]> {
             "16",
             "-e",
             "signed-integer",
+            "-",
+        ]),
+        _ => None,
+    }
+}
+
+/// Platform-aware endless raw 16 kHz mono `s16le` mic capture tools (stdout, RAM-only).
+pub fn platform_mic_recorders(os: &str) -> &'static [&'static str] {
+    match os {
+        "linux" => MIC_RECORDERS,
+        "macos" => &["rec", "ffmpeg"],
+        "windows" => &["ffmpeg"],
+        _ => &[],
+    }
+}
+
+/// Arguments for `bin` on `os` to stream the default mic as 16 kHz mono `s16le`
+/// to stdout without writing anything to disk.
+pub fn platform_mic_argv(os: &str, bin: &str) -> Option<&'static [&'static str]> {
+    match (os, bin) {
+        ("linux", _) => mic_argv(bin),
+        ("macos", "rec") => mic_argv("rec"),
+        ("macos", "ffmpeg") => Some(&[
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-fflags",
+            "nobuffer",
+            "-f",
+            "avfoundation",
+            "-i",
+            ":0",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-f",
+            "s16le",
+            "-",
+        ]),
+        ("windows", "ffmpeg") => Some(&[
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-fflags",
+            "nobuffer",
+            "-f",
+            "dshow",
+            "-i",
+            "audio=default",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-f",
+            "s16le",
             "-",
         ]),
         _ => None,

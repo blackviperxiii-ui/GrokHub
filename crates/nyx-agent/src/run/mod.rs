@@ -335,8 +335,18 @@ struct TurnState {
     unbacked_noted: bool,
     announced_noted: bool,
     unread_noted: bool,
+    /// A capability-refusal reply was sent back once with the tool index.
+    capability_refus_noted: bool,
+    /// An online model's refusal ran again on this computer's model (or had
+    /// no local model to go to); a task does this once.
+    refusal_retried: bool,
+    /// The history's length before this step's reply went into it.
+    step_start: usize,
     announced_repair: bool,
     require_tool_next: bool,
+    /// A chat-only turn whose model reached for a tool: the step ran again
+    /// with tools on, and so does every step after it.
+    tools_forced: bool,
     handback_noted: bool,
     mcp_miss_noted: bool,
     last_step_failed: bool,
@@ -366,6 +376,7 @@ struct TurnState {
     guard_key: String,
     trimmed: bool,
     prompt_mark: Option<(u64, usize)>,
+    native_search_failed: bool,
 }
 
 impl TurnState {
@@ -456,8 +467,12 @@ impl TurnState {
             unbacked_noted: false,
             announced_noted: false,
             unread_noted: false,
+            capability_refus_noted: false,
+            refusal_retried: false,
+            step_start: 0,
             announced_repair: false,
             require_tool_next: false,
+            tools_forced: false,
             handback_noted: false,
             mcp_miss_noted: false,
             last_step_failed: false,
@@ -492,6 +507,7 @@ impl TurnState {
             ),
             trimmed: false,
             prompt_mark: None,
+            native_search_failed: false,
         }
     }
 }
@@ -696,6 +712,17 @@ fn run_turn(
                     return finish(input, stop, state.usage, state.compacted_once, fire);
                 }
             }
+        }
+        if input.depth == 0
+            && !state.tools_forced
+            && prepare::turn_is_chat_only(input.conversation_id, user_text)
+        {
+            // The turn was read as small talk and offered no tools, yet the
+            // model asked for one. The read was wrong: drop those calls and
+            // run the step again with the tools on.
+            state.tools_forced = true;
+            state.turns = state.turns.saturating_sub(1);
+            continue;
         }
         let (calls_len, denied_in_reply, batch_schema_repair, batch_schema_plain, step_ran_start) =
             match tool_exec::execute_tool_batch(

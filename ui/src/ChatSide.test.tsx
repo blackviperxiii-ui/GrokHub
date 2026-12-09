@@ -28,6 +28,8 @@ vi.mock("./transport", async (importOriginal) => ({
 }));
 
 import { ChatLeft, ChatSide, ChatSnapshot, RECENT_EMPTY, recentChats } from "./ChatSide";
+import { NyxDock } from "./NyxDock";
+import { RailProvider } from "./features/rail/RailContext";
 import { NO_STEPS } from "./xp";
 
 const XP = { level: 14, title: "Grinder", xp: 2340, nextLevelXp: 2600, frac: 0.9, today: 0, week: { days: [], streak: 0 } } as unknown as MissionPage["xp"];
@@ -138,10 +140,25 @@ describe("ChatSide", () => {
     // Empty Objectives filler stays out of the rail when nothing is active.
     expect(screen.queryByRole("region", { name: "Objectives" })).toBeNull();
     // The PC card is this PC's own tile, whether or not Home holds it.
+    // Its duplicate caption stays hidden when rows already show those metrics.
     const pc = await screen.findByRole("region", { name: "PC rig" });
-    expect(within(pc).getByText("GPU 74° · driver latest")).toBeVisible();
+    expect(within(pc).getByText("92%")).toBeVisible();
+    expect(within(pc).getByText("74°")).toBeVisible();
+    expect(within(pc).getByText("Latest")).toBeVisible();
+    expect(within(pc).queryByText("GPU 74° · driver latest")).toBeNull();
     expect(api.getPcSnapshot).toHaveBeenCalledTimes(1);
     expect(api.getHome).not.toHaveBeenCalled();
+  });
+
+  it("shows the PC rig caption when no detail rows are present", async () => {
+    api.getMission.mockResolvedValue({ mission: null, xp: XP });
+    api.getPcSnapshot.mockResolvedValue({
+      ...(PC_SLOT.tile.view as TileView),
+      rows: [],
+    });
+    render(<ChatSide active pulse={false} onOpen={() => {}} />);
+    const pc = await screen.findByRole("region", { name: "PC rig" });
+    expect(within(pc).getByText("GPU 74° · driver latest")).toBeVisible();
   });
 
   it("a paired browser takes the PC card from the host's Home, and none when Home lacks it", async () => {
@@ -209,6 +226,29 @@ describe("ChatSide", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("drops overflowing From Pulse cleanly under calibrated 900px wide and 700px narrow heights when NyxDock is present", async () => {
+    const { rerender } = render(
+      <RailProvider className="chat-side" bounds={{ width: 320, height: 814 }}>
+        <NyxDock url="/nyx.jpg" mood="hanging-out" />
+        <ChatSide active conversationId="c1" pulse onOpen={() => {}} />
+      </RailProvider>,
+    );
+    expect(await screen.findByRole("region", { name: "Objectives" })).toBeVisible();
+    expect(await screen.findByRole("region", { name: "PC rig" })).toBeVisible();
+    expect(screen.getByRole("complementary", { name: "Nyx" })).toBeVisible();
+    expect(screen.queryByRole("region", { name: "From Pulse" })).toBeNull();
+
+    rerender(
+      <RailProvider className="chat-side" bounds={{ width: 180, height: 626 }}>
+        <NyxDock url="/nyx.jpg" mood="hanging-out" />
+        <ChatSide active conversationId="c1" pulse onOpen={() => {}} />
+      </RailProvider>,
+    );
+    expect(await screen.findByRole("region", { name: "Objectives" })).toBeVisible();
+    expect(await screen.findByRole("region", { name: "PC rig" })).toBeVisible();
+    expect(screen.queryByRole("region", { name: "From Pulse" })).toBeNull();
   });
 });
 

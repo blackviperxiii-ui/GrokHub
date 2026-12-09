@@ -519,7 +519,7 @@ fn limited_detection_is_named() {
     assert_eq!(
         limits(&machine(Vec::new(), 8_192), "linux", &wayland),
         [
-            "No GPU reader found (nvidia-smi or vulkaninfo), so models are sized for RAM.",
+            "No GPU reader found (nvidia-smi, the OS display list, or vulkaninfo), so models are sized for RAM.",
             "On Wayland Nyx Agent can't see which app is fullscreen, so Pause while gaming only sees games it can detect.",
         ]
     );
@@ -587,7 +587,7 @@ fn optional_makers_follow_the_defaults_and_are_never_preselected() {
         apple(16_384),
     ] {
         let (_, selected, picker) = page(&m);
-        assert_eq!(picker.models.iter().filter(|r| r.optional).count(), 23);
+        assert_eq!(picker.models.iter().filter(|r| r.optional).count(), 27);
         assert!(!picker.models.iter().any(|r| r.optional && r.preselected));
         assert!(!ls::model_by_id(&selected).is_some_and(|x| x.optional));
         // Within a bucket, no optional row sits above a default one.
@@ -781,6 +781,56 @@ fn auto_switch_too_slow_defaults_off_and_applies_to_sidecar() {
 }
 
 #[test]
+fn preferred_model_persists_empty_is_auto_and_failed_load_keeps_the_choice() {
+    let dir = std::env::temp_dir().join(format!(
+        "grokhub-local-ai-preferred-{}-{}",
+        std::process::id(),
+        nyx_core::now_ms()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    assert_eq!(load(&dir).preferred_model, "");
+    assert!(!local_sidecar::preferred_set(&dir));
+
+    save(
+        &dir,
+        &LocalAiConfig {
+            preferred_model: "gemma-4-e4b-it-abliterated-q4_k".into(),
+            ..LocalAiConfig::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        load(&dir).preferred_model,
+        "gemma-4-e4b-it-abliterated-q4_k"
+    );
+    assert!(local_sidecar::preferred_set(&dir));
+    assert!(local_sidecar::home_forced(&dir));
+
+    // No engine/model on this temp dir: force-load fails, choice stays.
+    let view = set_preferred(&dir, "gemma-4-e4b-it-abliterated-q4_k").expect("set");
+    assert_eq!(view.config.preferred_model, "gemma-4-e4b-it-abliterated-q4_k");
+    assert!(
+        view.load_error.is_some(),
+        "failed load must surface an error: {:?}",
+        view.load_error
+    );
+    assert_eq!(
+        load(&dir).preferred_model,
+        "gemma-4-e4b-it-abliterated-q4_k",
+        "failed load must not clear the choice"
+    );
+
+    let auto = set_preferred(&dir, "").expect("auto");
+    assert_eq!(auto.config.preferred_model, "");
+    assert!(auto.load_error.is_none());
+    assert!(!local_sidecar::preferred_set(&dir));
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn the_machine_reading_files_bench_speeds_under_the_key_the_engine_uses() {
     let gpus = vec![gpu("NVIDIA GeForce RTX 4070", 12_282)];
     let m = machine(gpus.clone(), 32_768);
@@ -804,4 +854,257 @@ fn the_machine_reading_files_bench_speeds_under_the_key_the_engine_uses() {
         bench_key_from(&machine(Vec::new(), 8_192), None),
         "cpu:0:8192:Unknown"
     );
+}
+
+fn test_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "grokhub-local-ai-{tag}-{}-{}",
+        std::process::id(),
+        nyx_core::now_ms()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn cached_machine_does_not_call_scanner_when_cache_is_fresh() {
+    let dir = test_dir("hw-cache-fresh");
+    let expected = machine(vec![gpu("NVIDIA GeForce RTX 4070", 12_282)], 32_768);
+    let now = 1_700_000_000_000u64;
+    let mut scans = 0usize;
+    let mut bg_scheduled = 0usize;
+
+    let first = cached_machine_with(
+        &dir,
+        now,
+        || {
+            scans += 1;
+            expected.clone()
+        },
+        || bg_scheduled += 1,
+    );
+    assert_eq!(scans, 1);
+    assert_eq!(bg_scheduled, 0);
+    assert_eq!(first, expected);
+    assert!(hardware_cache_path(&dir).is_file());
+
+    // Subsequent open reads from memory cache: 0 scanner calls.
+    let second = cached_machine_with(
+        &dir,
+        now + 60_000,
+        || {
+            scans += 1;
+            expected.clone()
+        },
+        || bg_scheduled += 1,
+    );
+    assert_eq!(scans, 1);
+    assert_eq!(bg_scheduled, 0);
+    assert_eq!(second, expected);
+
+    // Simulate fresh process by dropping in-memory entry; still hits disk cache with 0 scans.
+    mem_cache().lock().unwrap().remove(&dir);
+    let third = cached_machine_with(
+        &dir,
+        now + 120_000,
+        || {
+            scans += 1;
+            expected.clone()
+        },
+        || bg_scheduled += 1,
+    );
+    assert_eq!(scans, 1);
+    assert_eq!(bg_scheduled, 0);
+    assert_eq!(third, expected);
+
+    invalidate_hardware_cache(&dir);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn fingerprint_change_triggers_rescan() {
+    let dir = test_dir("hw-cache-fp");
+    let now = 1_700_000_000_000u64;
+    let mut g_old = gpu("NVIDIA GeForce RTX 4070", 12_282);
+    g_old.driver = "550.54".into();
+    let m_old = machine(vec![g_old], 32_768);
+
+    let mut scans = 0usize;
+    cached_machine_with(
+        &dir,
+        now,
+        || {
+            scans += 1;
+            m_old.clone()
+        },
+        || {},
+    );
+    assert_eq!(scans, 1);
+
+    // Same fingerprint: skips full scan.
+    let same = check_fingerprint_with(
+        &dir,
+        now + 5_000,
+        || HardwareFingerprint::from_machine(&m_old),
+        || {
+            scans += 1;
+            m_old.clone()
+        },
+    );
+    assert!(!same);
+    assert_eq!(scans, 1);
+
+    // Driver version changed: triggers rescan and updates disk cache.
+    let mut g_new = gpu("NVIDIA GeForce RTX 4070", 12_282);
+    g_new.driver = "560.94".into();
+    let m_new = machine(vec![g_new], 32_768);
+    let changed = check_fingerprint_with(
+        &dir,
+        now + 10_000,
+        || HardwareFingerprint::from_machine(&m_new),
+        || {
+            scans += 1;
+            m_new.clone()
+        },
+    );
+    assert!(changed);
+    assert_eq!(scans, 2);
+    assert_eq!(
+        cached_machine_with(&dir, now + 15_000, || panic!("should use updated cache"), || {}),
+        m_new
+    );
+
+    invalidate_hardware_cache(&dir);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn weekly_ttl_returns_cached_immediately_and_schedules_background_rescan() {
+    let dir = test_dir("hw-cache-ttl");
+    let now = 1_700_000_000_000u64;
+    let m = machine(vec![gpu("NVIDIA GeForce RTX 4070", 12_282)], 32_768);
+    cached_machine_with(&dir, now, || m.clone(), || {});
+
+    let mut bg = 0usize;
+    let mut fg_scans = 0usize;
+    let out = cached_machine_with(
+        &dir,
+        now + HARDWARE_CACHE_TTL_MS + 1,
+        || {
+            fg_scans += 1;
+            m.clone()
+        },
+        || bg += 1,
+    );
+    assert_eq!(out, m);
+    assert_eq!(fg_scans, 0, "stale weekly cache must return immediately without blocking");
+    assert_eq!(bg, 1, "background rescan should be scheduled once");
+
+    // Second open while background rescan is in flight must not duplicate the background job.
+    cached_machine_with(&dir, now + HARDWARE_CACHE_TTL_MS + 2, || m.clone(), || bg += 1);
+    assert_eq!(bg, 1);
+
+    bg_rescans().lock().unwrap().remove(&dir);
+    invalidate_hardware_cache(&dir);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn vram_or_model_load_error_invalidates_cache() {
+    let dir = test_dir("hw-cache-vram-err");
+    let now = 1_700_000_000_000u64;
+    let m = machine(vec![gpu("NVIDIA GeForce RTX 4070", 12_282)], 32_768);
+    cached_machine_with(&dir, now, || m.clone(), || {});
+    assert!(hardware_cache_path(&dir).is_file());
+
+    assert!(!maybe_invalidate_on_load_error(&dir, "Network timeout"));
+    assert!(hardware_cache_path(&dir).is_file());
+
+    assert!(maybe_invalidate_on_load_error(
+        &dir,
+        "cudaMalloc failed: out of memory allocating VRAM"
+    ));
+    assert!(!hardware_cache_path(&dir).exists());
+
+    let mut scans = 0usize;
+    cached_machine_with(
+        &dir,
+        now + 1000,
+        || {
+            scans += 1;
+            m.clone()
+        },
+        || {},
+    );
+    assert_eq!(scans, 1, "cache miss after invalidation must rescan");
+
+    invalidate_hardware_cache(&dir);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn measure_hardware_cache_before_after_timings() {
+    let dir = test_dir("hw-cache-timing");
+    let uncached_start = std::time::Instant::now();
+    let scanned = force_rescan_machine(&dir);
+    let uncached_elapsed = uncached_start.elapsed();
+
+    let cached_start = std::time::Instant::now();
+    let hit = cached_machine(&dir);
+    let cached_elapsed = cached_start.elapsed();
+
+    assert_eq!(scanned.gpus.len(), hit.gpus.len());
+    eprintln!(
+        "TIMING_HW_CACHE: uncached_scan_ms={:.3}, cached_hit_ms={:.3}",
+        uncached_elapsed.as_secs_f64() * 1000.0,
+        cached_elapsed.as_secs_f64() * 1000.0
+    );
+
+    invalidate_hardware_cache(&dir);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn local_ai_view_reports_active_fleet_host_gpu_badge_when_eligible() {
+    let _guard = nyx_agent::route::fleet_compute::client_registry_test_lock();
+    nyx_agent::route::fleet_compute::clear_fleet_gpu_peers();
+    nyx_agent::route::local::set_device(nyx_agent::route::local::Device {
+        battery_low: false,
+        low_end: true,
+    });
+
+    let dir = test_dir("fleet-host-gpu-badge");
+    let v_none = view_isolated(&dir);
+    assert_eq!(v_none.host_gpu, None);
+
+    nyx_agent::route::fleet_compute::set_fleet_gpu_peers(vec![
+        nyx_agent::route::fleet_compute::FleetGpuPeer {
+            hub_id: "hub-desk".into(),
+            hub_name: "Desk GPU".into(),
+            base_url: "https://192.168.1.40:18766".into(),
+            token: "tok-1".into(),
+            cert_fingerprint: Some("ab".repeat(32)),
+            cf_access: None,
+            status: nyx_core::fleet::ComputeStatus {
+                tier: "T3".into(),
+                models: vec!["gemma-4-26b".into()],
+                available_slots: 1,
+                busy: false,
+                paused_for_game: false,
+            },
+            seen_at_ms: nyx_core::now_ms(),
+        },
+    ]);
+
+    let v_some = view_isolated(&dir);
+    let badge = v_some.host_gpu.expect("host_gpu should be populated");
+    assert_eq!(badge.hub_id, "hub-desk");
+    assert_eq!(badge.hub_name, "Desk GPU");
+    assert_eq!(badge.tier, "T3");
+    assert_eq!(badge.model, "gemma-4-26b");
+
+    nyx_agent::route::fleet_compute::clear_fleet_gpu_peers();
+    nyx_agent::route::local::set_device(nyx_agent::route::local::Device::default());
+    let _ = std::fs::remove_dir_all(dir);
 }

@@ -11,6 +11,8 @@ fn pc(gpus: &[u64], ram_mb: u64, free_disk_mb: u64) -> Profile {
         free_disk_mb,
         simd: CpuSimd::Avx2,
         llama_build: None,
+        gpu_name: String::new(),
+        amd_windows: false,
     }
 }
 
@@ -85,7 +87,8 @@ fn the_queue_puts_the_everyday_model_first_and_each_draft_model_after_its_chat_m
     assert_eq!(dedup.len(), ids.len(), "each model once");
     let line = lineup_line(&l);
     assert!(
-        line.starts_with(&format!("{} models, ", l.queue.len())),
+        line.starts_with(&format!("Downloads {} models", l.queue.len()))
+            || line.starts_with("Downloads 1 model"),
         "{line}"
     );
     for g in Goal::ALL {
@@ -170,6 +173,16 @@ fn nothing_to_fetch_says_so_and_a_pc_without_avx_gets_no_chat_models() {
 }
 
 #[test]
+fn lineup_line_has_no_stray_double_period_after_role_notes() {
+    let p = pc(&[8_192], 16_384, 500_000);
+    let l = lineup_for(&p, &[], Some(500_000));
+    let line = lineup_line(&l);
+    assert!(!line.contains(".."), "{line}");
+    assert_eq!(lineup_roles(&l).len(), Goal::ALL.len());
+    assert!(lineup_head(&l).ends_with('.'), "{}", lineup_head(&l));
+}
+
+#[test]
 fn a_gpu_starts_from_its_tiers_speed_estimate() {
     let e2b = ls::model_by_id(E2B).expect("catalog model");
     let speeds = e2b.profile.tok_s_tier;
@@ -179,5 +192,79 @@ fn a_gpu_starts_from_its_tiers_speed_estimate() {
     assert!(
         speeds.t4 > speeds.t1,
         "a bigger card reads the weights faster"
+    );
+}
+
+fn named_pc(
+    gpus: &[u64],
+    ram_mb: u64,
+    gpu_name: &str,
+    amd_windows: bool,
+    unified: bool,
+) -> Profile {
+    Profile {
+        gpu_name: gpu_name.into(),
+        amd_windows,
+        unified,
+        ..pc(gpus, ram_mb, 500_000)
+    }
+}
+
+#[test]
+fn tier_fixtures_pick_literal_performance_and_video() {
+    // 16 GB AMD desktop: Everyday is the fast MoE; Performance steps up to 31B.
+    let amd = named_pc(
+        &[16_384],
+        65_536,
+        "AMD Radeon RX 9070 XT",
+        false,
+        false,
+    );
+    let l = lineup_for(&amd, &[], None);
+    assert_eq!(id(slot(&l, Goal::Everyday)), Some(G26));
+    assert_eq!(id(slot(&l, Goal::Performance)), Some(G31));
+    assert_eq!(id(slot(&l, Goal::Video)), Some("wan2.2-ti2v-5b-q4_k_m"));
+    assert_eq!(
+        l.reason,
+        "Picked Gemma 4 31B for AMD Radeon RX 9070 XT (16 GB VRAM)."
+    );
+
+    // 8 GB NVIDIA: Everyday E4B, Performance MoE, video fits.
+    let nvidia = named_pc(&[8_192], 32_768, "NVIDIA GeForce RTX 3070", false, false);
+    let l = lineup_for(&nvidia, &[], None);
+    assert_eq!(id(slot(&l, Goal::Everyday)), Some(E4B));
+    assert_eq!(id(slot(&l, Goal::Performance)), Some(G26));
+    assert_eq!(id(slot(&l, Goal::Video)), Some("wan2.2-ti2v-5b-q4_k_m"));
+
+    // CPU-only: no Performance step-up, no video.
+    let cpu = named_pc(&[], 32_768, "", false, false);
+    let l = lineup_for(&cpu, &[], None);
+    assert!(slot(&l, Goal::Performance).pick.is_none());
+    assert!(slot(&l, Goal::Video).pick.is_none());
+    assert_eq!(slot(&l, Goal::Video).note, "No video model fits this PC.");
+
+    // Apple unified 32 GB: video + Performance use unified budget.
+    let apple = named_pc(&[], 32_768, "Apple GPU", false, true);
+    let l = lineup_for(&apple, &[], None);
+    assert!(slot(&l, Goal::Performance).pick.is_some());
+    assert_eq!(id(slot(&l, Goal::Video)), Some("wan2.2-ti2v-5b-q4_k_m"));
+    assert!(l.reason.contains("Apple unified memory"), "{}", l.reason);
+}
+
+#[test]
+fn amd_windows_video_fits_but_isnt_supported_yet() {
+    let amd = named_pc(
+        &[16_384],
+        65_536,
+        "AMD Radeon RX 9070 XT",
+        true,
+        false,
+    );
+    let l = lineup_for(&amd, &[], None);
+    assert_eq!(id(slot(&l, Goal::Performance)), Some(G31));
+    assert!(slot(&l, Goal::Video).pick.is_none());
+    assert_eq!(
+        slot(&l, Goal::Video).note,
+        "Fits, but AMD video on Windows isn't supported yet"
     );
 }

@@ -8,7 +8,7 @@ use nyx_core::proc_util::hide_windows_console;
 use serde::{Deserialize, Serialize};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::Mutex;
 
 /// The on-disk store, in the app config folder.
@@ -342,13 +342,13 @@ pub(crate) fn exec(
 
     #[cfg(windows)]
     let mut c = {
-        let mut c = Command::new("cmd");
+        let mut c = nyx_core::proc_util::command("cmd");
         c.args(["/C", command]);
         c
     };
     #[cfg(not(windows))]
     let mut c = {
-        let mut c = Command::new("sh");
+        let mut c = nyx_core::proc_util::command("sh");
         c.args(["-c", command]);
         c
     };
@@ -439,7 +439,7 @@ pub fn stop() -> bool {
 /// Kill the run's whole process group: its shell and what the shell started.
 #[cfg(unix)]
 fn kill_tree(pid: u32) -> bool {
-    Command::new("kill")
+    nyx_core::proc_util::command("kill")
         .args(["-KILL", "--", &format!("-{pid}")])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -451,7 +451,7 @@ fn kill_tree(pid: u32) -> bool {
 /// Kill the run's shell and every process under it.
 #[cfg(not(unix))]
 fn kill_tree(pid: u32) -> bool {
-    let mut c = Command::new("taskkill");
+    let mut c = nyx_core::proc_util::command("taskkill");
     c.args(["/PID", &pid.to_string(), "/T", "/F"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -512,6 +512,7 @@ fn clear_current(pid: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
 
     #[test]
     fn output_cap_ends_on_a_whole_character() {

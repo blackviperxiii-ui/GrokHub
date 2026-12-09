@@ -578,7 +578,7 @@ mod linux {
         let kde = std::env::var("XDG_CURRENT_DESKTOP")
             .is_ok_and(|d| d.to_ascii_uppercase().contains("KDE"));
         let (bin, args) = dialog_argv(kde, &on_path)?;
-        run_dialog(std::process::Command::new(bin).args(args), asker, gone)
+        run_dialog(nyx_core::proc_util::command(bin).args(args), asker, gone)
     }
 
     /// How often an open dialog checks that its asker is still there.

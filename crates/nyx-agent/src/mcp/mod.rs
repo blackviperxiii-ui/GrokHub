@@ -11,12 +11,15 @@ mod elicit;
 mod headers;
 mod http;
 mod idem;
+mod launch;
 mod names;
 mod oauth;
+mod runtime;
 #[cfg(test)]
 mod readonly_tests;
 mod rpc;
 mod stdio;
+mod verify;
 
 pub use config::{
     config_file, import_documents, import_paths, is_desktop_server, load_servers, load_servers_for,
@@ -26,13 +29,23 @@ pub use elicit::{
     alias_elicit, attach_elicit, detach_elicit, unalias_elicit, ElicitInbox, ElicitNote, ElicitView,
 };
 pub(crate) use elicit::{
-    ask_secret, hook_session, offer_url, try_take_elicit, wait_elicit, ElicitAnswer,
+    ask_choice, ask_secret, attended, hook_session, offer_url, try_take_elicit, wait_elicit,
+    ElicitAnswer,
 };
 
 #[cfg(test)]
-pub(crate) use oauth::tests::{approving_browser, AuthMcp};
+pub(crate) use oauth::tests::{approving_browser, AuthMcp, Fixture};
 
 pub(crate) use elicit::with_elicit;
+pub(crate) use launch::open_browser;
+pub(crate) use runtime::{
+    ensure_for_command as ensure_runtime, looks_like_missing_runtime, needed as runtime_needed,
+};
+pub(crate) use verify::{check as verify_server, Probe};
+#[cfg(test)]
+pub(crate) use launch::override_for_thread as override_browser;
+#[cfg(test)]
+pub(crate) use runtime::override_for_thread as override_runtime;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -377,6 +390,15 @@ enum Conn {
 }
 
 impl Conn {
+    /// The HTTP `Mcp-Session-Id`, when this is a session-era HTTP client.
+    #[cfg(test)]
+    fn session_id(&self) -> Option<&str> {
+        match self {
+            Conn::Http(conn) => conn.session_id(),
+            Conn::Stdio(_) => None,
+        }
+    }
+
     fn call(
         &mut self,
         name: &str,
@@ -627,21 +649,66 @@ pub fn configured() -> Vec<DoctorRow> {
         let held = lock_state();
         workspace_of(&held)
     };
+    // Live slots already hold clients at process scope. The Connectors page
+    // only lists; remount must not paint "not checked" over a live connection
+    // and must never start a new one.
+    let slots = slots_now();
     config::load_servers_for(&workspace)
         .into_iter()
-        .map(|(name, def)| DoctorRow {
-            sign_in: sign_in_state(&name, &def),
-            name,
-            status: if def.enabled {
+        .map(|(name, def)| {
+            let sign_in = sign_in_state(&name, &def);
+            let detail = config::target_label(&def);
+            if !def.enabled {
+                return DoctorRow {
+                    sign_in,
+                    name,
+                    status: "disabled".into(),
+                    tool_count: 0,
+                    last_error: String::new(),
+                    detail,
+                    tools: Vec::new(),
+                };
+            }
+            let Some(slot) = slots.get(&name) else {
+                return DoctorRow {
+                    sign_in,
+                    name,
+                    status: "not checked".into(),
+                    tool_count: 0,
+                    last_error: String::new(),
+                    detail,
+                    tools: Vec::new(),
+                };
+            };
+            let inner = lock_slot(slot);
+            let tools = doctor_tools(&inner.def, &inner.tools);
+            let offered = tools.iter().filter(|tool| tool.enabled).count();
+            let status = if inner.conn.is_some() && inner.last_error.is_none() {
+                "connected"
+            } else if inner.connecting {
+                "connecting"
+            } else if inner
+                .last_error
+                .as_deref()
+                .is_some_and(nyx_core::offline::is_refusal)
+            {
+                "paused"
+            } else if inner.last_error.is_some() {
+                "error"
+            } else if !inner.tried {
                 "not checked"
             } else {
-                "disabled"
+                "stopped"
+            };
+            DoctorRow {
+                sign_in,
+                name,
+                status: status.into(),
+                tool_count: offered,
+                last_error: inner.last_error.clone().unwrap_or_default(),
+                detail,
+                tools,
             }
-            .into(),
-            tool_count: 0,
-            last_error: String::new(),
-            detail: config::target_label(&def),
-            tools: Vec::new(),
         })
         .collect()
 }
@@ -1738,7 +1805,79 @@ fn normalize_args(value: Option<&Value>) -> Value {
 }
 
 fn call_qualified(rec: &ToolRec, args: &Value, stop: &dyn Fn() -> bool) -> ToolOutput {
-    call_qualified_inner(rec, args, stop, true)
+    if let Some(why) = notion_attach_refusal(&rec.server, &rec.raw, args) {
+        return ToolOutput::err(why);
+    }
+    let mut out = call_qualified_inner(rec, args, stop, true);
+    if out.failed {
+        if let Some(note) = notion_attach_blocker(&rec.server, &rec.raw) {
+            if !out.text.contains(note) {
+                out.text.push('\n');
+                out.text.push_str(note);
+            }
+        }
+    }
+    out
+}
+
+/// Notion create-attachment needs content, a public HTTPS URL, or an uploaded
+/// file id — never a local path. Catch the common misuse before a retry spiral.
+fn notion_attach_refusal(server: &str, tool: &str, args: &Value) -> Option<String> {
+    if !server.eq_ignore_ascii_case("notion") {
+        return None;
+    }
+    let attach = tool == "notion-create-attachment" || tool == "create-attachment";
+    if !attach {
+        return None;
+    }
+    let local_path = |s: &str| {
+        let t = s.trim();
+        t.starts_with("file:")
+            || t.starts_with('/')
+            || t.starts_with("~/")
+            || (t.len() > 2 && t.as_bytes()[1] == b':' && t.as_bytes()[0].is_ascii_alphabetic())
+            || t.contains('\\')
+    };
+    let source_url = args.get("source_url").and_then(Value::as_str).unwrap_or("");
+    let content = args.get("content").and_then(Value::as_str).unwrap_or("");
+    let path_arg = args
+        .get("path")
+        .or_else(|| args.get("file_path"))
+        .or_else(|| args.get("local_path"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if local_path(source_url) || local_path(path_arg) || (local_path(content) && content.len() < 512)
+    {
+        return Some(NOTION_ATTACH_BLOCKER.into());
+    }
+    let has_content = !content.is_empty();
+    let has_url = !source_url.is_empty();
+    let has_id = args
+        .get("source_file_id")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    if !(has_content || has_url || has_id) {
+        return Some(NOTION_ATTACH_BLOCKER.into());
+    }
+    None
+}
+
+const NOTION_ATTACH_BLOCKER: &str = "Couldn't attach that file to Notion. Use UTF-8 text as \
+content, a public HTTPS URL as source_url, or create-file-upload then source_file_id for a local \
+file. Say what is blocking in one plain line; do not retry the same call.";
+
+fn notion_attach_blocker(server: &str, tool: &str) -> Option<&'static str> {
+    if !server.eq_ignore_ascii_case("notion") {
+        return None;
+    }
+    matches!(
+        tool,
+        "notion-create-attachment"
+            | "create-attachment"
+            | "notion-create-file-upload"
+            | "create-file-upload"
+    )
+    .then_some(NOTION_ATTACH_BLOCKER)
 }
 
 fn call_qualified_inner(
@@ -4161,6 +4300,57 @@ mod tests {
         assert!(super::browser_sign_in_ready_in(&[entry], github, github));
     }
 
+    /// Test 6: a live mock session survives leaving the Connectors page.
+    /// `configured()` (the remount list path) must keep `connected` with
+    /// `sess-1` and must not call `initialize` again.
+    #[test]
+    fn leaving_connectors_keeps_sess_1_without_reconnect() {
+        use super::{configured, doctor, invalidate, lock_conn, restart, shutdown_all};
+        use std::sync::atomic::Ordering;
+        let dir = crate::harness::test_dir("mcp-page-leave-sess");
+        let _guard = ConfigGuard::set(&dir);
+        let server = super::http::tests::Counting::start();
+        let doc = format!(
+            r#"{{"mcpServers": {{"box": {{"url": "{}", "type": "http", "bearerToken": "sk-abcdefghijklmnopqrstuv"}}}}}}"#,
+            server.url()
+        );
+        std::fs::write(dir.join("mcp.json"), doc).unwrap();
+        invalidate();
+        restart("box").unwrap();
+        let row = doctor().into_iter().find(|r| r.name == "box").unwrap();
+        assert_eq!(row.status, "connected");
+        let connects = server.connects();
+        assert_eq!(connects, 1, "one initialize");
+        let session = {
+            let slots = slots_now();
+            let slot = slots.get("box").expect("box slot");
+            let inner = lock_slot(slot);
+            let conn = inner.conn.as_ref().expect("live conn");
+            let held = lock_conn(conn);
+            held.session_id().map(str::to_string)
+        };
+        assert_eq!(session.as_deref(), Some("sess-1"));
+
+        // Remount list path: Activity show → listConnectors → configured().
+        let listed = configured();
+        let again = listed.into_iter().find(|r| r.name == "box").unwrap();
+        assert_eq!(again.status, "connected");
+        assert_eq!(server.connects(), connects, "no second initialize");
+        let session_again = {
+            let slots = slots_now();
+            let slot = slots.get("box").expect("box slot");
+            let inner = lock_slot(slot);
+            let conn = inner.conn.as_ref().expect("live conn");
+            let held = lock_conn(conn);
+            held.session_id().map(str::to_string)
+        };
+        assert_eq!(session_again.as_deref(), Some("sess-1"));
+        assert!(server.requests.load(Ordering::SeqCst) > 0, "mock was reached");
+        shutdown_all();
+        drop(server);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_saved_sign_in_connects_on_a_fresh_load() {
         let (dir, server) = oauth_fixture("mcp-oauth-fresh");
@@ -4517,5 +4707,35 @@ mod tests {
         );
         shutdown_all();
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn notion_create_attachment_refuses_a_local_path_with_one_blocker() {
+        let why = super::notion_attach_refusal(
+            "notion",
+            "notion-create-attachment",
+            &json!({"filename": "note.md", "source_url": "/home/user/note.md"}),
+        );
+        assert_eq!(why.as_deref(), Some(super::NOTION_ATTACH_BLOCKER));
+        let empty = super::notion_attach_refusal(
+            "notion",
+            "notion-create-attachment",
+            &json!({"filename": "note.md"}),
+        );
+        assert_eq!(empty.as_deref(), Some(super::NOTION_ATTACH_BLOCKER));
+        let ok = super::notion_attach_refusal(
+            "notion",
+            "notion-create-attachment",
+            &json!({
+                "filename": "note.md",
+                "content": "# Hello\n",
+            }),
+        );
+        assert_eq!(ok, None);
+        assert_eq!(
+            super::notion_attach_blocker("notion", "notion-create-attachment"),
+            Some(super::NOTION_ATTACH_BLOCKER)
+        );
+        assert_eq!(super::notion_attach_blocker("github", "create-issue"), None);
     }
 }

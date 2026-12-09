@@ -4,24 +4,28 @@
 //! restore point (file backups always, a system snapshot when there is one)
 //! and writes its span before anything else. [`ApplyRun::next_action`] walks the
 //! steps one at a time: each goes through `harness::decide` again; soft ones
-//! go to Grok Build (path B, under the pill), hard ones go the same way
-//! after the restore point with no card, and a step a rail refuses is skipped
-//! and never run. The cabin never runs a step itself and never
-//! types into a password, polkit or UAC prompt: the user does.
+//! go to Grok Build (path B, under the pill) or the agent loop, hard ones go
+//! the same way after the restore point with no card, and a step a rail
+//! refuses is skipped and never run. Elevated steps run through
+//! [`super::elevate`] (pkexec / UAC / osascript); nothing types into that prompt.
 //!
 //! Verify re-runs the probe that found the problem. Only a passing re-check
 //! writes `pass` on the verify span, and only then does the result say fixed.
 //! Undo puts every backed-up file back byte for byte (it needs an `UndoAsk`)
 //! and shows the plain way back to a system snapshot.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::json;
 
+use crate::elevate::Elevated;
 use crate::harness::{self, AccessMode, GateOutcome, Origin, Span, UndoAsk, VERIFY_TOOL};
 
+use super::elevate::{step_mark, stop_reason};
 use super::fix::{gate_text, FixPlan, StepClass};
 use super::interpret::Severity;
 use super::probes::{Os, ProbeId};
@@ -38,6 +42,8 @@ pub const REPAIR_TOOL: &str = "repair_step";
 pub const APPLY_TOOL: &str = "repair_apply";
 /// Span tool for Undo.
 pub const UNDO_TOOL: &str = "repair_undo";
+/// What restore_point / repair_step return until a later slice wires them.
+pub const NOT_YET: &str = "not yet available";
 /// What Grok Build replies when a step worked.
 pub const STEP_OK: &str = "STEP_OK";
 /// What Grok Build replies when a step didn't.
@@ -46,6 +52,10 @@ pub const STEP_FAILED: &str = "STEP_FAILED";
 pub static UNATTENDED: std::sync::LazyLock<&'static str> = std::sync::LazyLock::new(|| {
     nyx_core::brand::filled("Fixing needs you at the computer, so I didn't change anything. Open {product} and press Fix it yourself.")
 });
+
+/// Finished apply runs, keyed by `run_id`, so `repair_undo` can find them.
+static RUNS: std::sync::LazyLock<Mutex<HashMap<String, ApplyRun>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Who is asking, and where spans go.
 pub struct ApplyCtx<'a> {
@@ -61,9 +71,13 @@ pub struct ApplyCtx<'a> {
 /// What the cabin does next.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
-    /// Send `prompt` to Grok Build. A hard step runs after the restore
-    /// point, with no card.
-    Gb { prompt: String, command: String },
+    /// Send `prompt` to Grok Build, or run `command` in the agent loop.
+    /// Elevated steps use [`super::elevate::run`] instead of a typed password.
+    Gb {
+        prompt: String,
+        command: String,
+        elevated: bool,
+    },
     /// Re-run this probe off the UI thread, then call [`ApplyRun::record_verify`].
     Verify(ProbeId),
     /// Nothing more to do. [`ApplyRun::result_text`] says how it went.
@@ -320,6 +334,7 @@ impl ApplyRun {
                     return Action::Gb {
                         prompt: gb_prompt(&q.command, n, total, q.elevated),
                         command: q.command,
+                        elevated: q.elevated,
                     };
                 }
             }
@@ -365,6 +380,89 @@ impl ApplyRun {
         self.cursor += 1;
         self.phase = Phase::Ready;
         ok
+    }
+
+    /// Record an elevated step's OS-prompt answer. Maps
+    /// [`Elevated::Dismissed`] to [`StepMark::Skipped`].
+    pub fn step_elevated_finished(&mut self, outcome: &Elevated) -> bool {
+        let mark = step_mark(outcome);
+        self.set_mark(mark);
+        let ok = matches!(outcome, Elevated::Done);
+        if let Some(q) = self.queue.get(self.cursor).cloned() {
+            let args = json!({ "step": self.cursor + 1, "command": q.command }).to_string();
+            if !ok && q.restore {
+                self.snapshot = None;
+                self.write(Span::deny(
+                    &self.session_id,
+                    RESTORE_TOOL,
+                    &args,
+                    "failed: no system snapshot, file backup kept",
+                    "soft",
+                ));
+            } else if !ok {
+                let why = match outcome {
+                    Elevated::Dismissed => "dismissed",
+                    Elevated::NoPrompt => "no prompt",
+                    Elevated::Failed(_) => "failed",
+                    Elevated::Done => "failed",
+                };
+                self.write(Span::deny(
+                    &self.session_id,
+                    REPAIR_TOOL,
+                    &args,
+                    why,
+                    "soft",
+                ));
+                if let Some(stop) = stop_reason(outcome, &q.plain) {
+                    self.stopped = Some(stop);
+                }
+            }
+        }
+        self.cursor += 1;
+        self.phase = Phase::Ready;
+        ok
+    }
+
+    /// Drive every step and the re-check. Elevated steps use `elevate`; soft
+    /// ones use `soft` (a STEP_OK / STEP_FAILED reply); `verify` re-runs the
+    /// probe. Stores the run so [`take_run`] / undo can find it.
+    pub fn drive(
+        ctx: &ApplyCtx<'_>,
+        plan: FixPlan,
+        elevate: &dyn Fn(Os, &str) -> Elevated,
+        soft: &dyn Fn(Os, &str) -> String,
+        verify: &dyn Fn(ProbeId) -> DiagnoseReport,
+    ) -> Result<(Self, String), String> {
+        let mut run = Self::begin(ctx, plan)?;
+        loop {
+            match run.next_action() {
+                Action::Gb {
+                    command,
+                    elevated,
+                    ..
+                } => {
+                    if elevated {
+                        let outcome = elevate(ctx.os, &command);
+                        run.step_elevated_finished(&outcome);
+                    } else {
+                        let reply = soft(ctx.os, &command);
+                        run.step_finished(&reply);
+                    }
+                }
+                Action::Verify(probe) => {
+                    run.record_verify(&verify(probe));
+                }
+                Action::Done => break,
+            }
+        }
+        let id = run.id.clone();
+        let text = format!(
+            "{}\n{}\nrun_id: {id}",
+            checklist_text(&run),
+            run.result_text()
+        );
+        store_run(run.clone());
+        Ok((run, text))
     }
 
     /// Halt or a closed cabin: stop with a span.
@@ -512,4 +610,58 @@ fn run_id() -> String {
         .map(|d| d.as_millis())
         .unwrap_or(0);
     format!("{ms}-{}", NEXT.fetch_add(1, Ordering::Relaxed))
+}
+
+/// Plain checklist for the model: one line per step with its mark.
+pub fn checklist_text(run: &ApplyRun) -> String {
+    let mut out = String::from("Steps:");
+    for (i, line) in run.checklist().iter().enumerate() {
+        let mark = match line.mark {
+            StepMark::Pending => "pending",
+            StepMark::Running => "running",
+            StepMark::Done => "done",
+            StepMark::Failed => "failed",
+            StepMark::Skipped => "skipped",
+        };
+        out.push_str(&format!("\n{}. {} [{mark}]", i + 1, line.plain));
+    }
+    out
+}
+
+/// Keep a finished run so `repair_undo` can find it by id.
+pub fn store_run(run: ApplyRun) {
+    if let Ok(mut map) = RUNS.lock() {
+        map.insert(run.id.clone(), run);
+    }
+}
+
+/// Take a stored run by id (leaves it in the map for a second undo).
+pub fn get_run(id: &str) -> Option<ApplyRun> {
+    RUNS.lock().ok()?.get(id).cloned()
+}
+
+/// Remove a stored run after a successful undo.
+pub fn take_run(id: &str) -> Option<ApplyRun> {
+    RUNS.lock().ok()?.remove(id)
+}
+
+/// Run a soft (non-elevated) repair command once.
+pub fn run_soft(os: Os, command: &str) -> String {
+    use std::time::Duration;
+    let mut cmd = match os {
+        Os::Linux | Os::Mac => {
+            let mut c = nyx_core::proc_util::command("sh");
+            c.arg("-c").arg(command);
+            c
+        }
+        Os::Windows => {
+            let mut c = nyx_core::proc_util::command("powershell.exe");
+            c.args(["-NoProfile", "-NonInteractive", "-Command", command]);
+            c
+        }
+    };
+    match nyx_core::proc_util::output_within(&mut cmd, Duration::from_secs(60), 64 * 1024) {
+        Some(_) => STEP_OK.to_string(),
+        None => format!("{STEP_FAILED} the command did not finish cleanly"),
+    }
 }

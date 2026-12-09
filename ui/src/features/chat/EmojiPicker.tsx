@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { Plus, Reply } from "lucide-react";
 import type { ReactionEntry } from "../../api";
 
 export const QUICK_REACTIONS = ["🔥", "❤️", "👍", "😂", "🤔", "👎", "😡"] as const;
@@ -148,6 +149,7 @@ export function MessageActionBar({
         title="Reply"
         onClick={onReply}
       >
+        <Reply size={14} strokeWidth={1.8} aria-hidden />
         Reply
       </button>
       <div className="msg-quick-emojis" role="group" aria-label="Quick reactions">
@@ -174,7 +176,7 @@ export function MessageActionBar({
           title="More emojis"
           onClick={() => setPickerOpen((open) => !open)}
         >
-          +
+          <Plus size={14} strokeWidth={1.8} aria-hidden />
         </button>
       </div>
       {pickerOpen && (

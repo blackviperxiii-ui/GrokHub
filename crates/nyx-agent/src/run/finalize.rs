@@ -4,7 +4,9 @@ use std::path::Path;
 
 use crate::{ContentPart, InputItem};
 
-use super::events::{cabin_note, drop_failed_draft, stop_for_halt, stop_with_note, take_steers};
+use super::events::{
+    cabin_note, drop_failed_draft, drop_refused_draft, stop_for_halt, stop_with_note, take_steers,
+};
 use super::{LoopEvent, LoopIn, StopReason};
 
 /// Outcome of handling a model reply that emitted no tool calls.
@@ -13,6 +15,44 @@ pub(super) enum EmptyReplyOutcome {
     ContinueStep,
     /// End the turn with `(stop_reason, fire_stop_hook)`.
     Finish(StopReason, bool),
+}
+
+/// What a final reply from this step becomes when it refused the task:
+/// `None` when the step ran here, the switch is off, the user's settings
+/// keep the task off this computer, or the reply is no refusal. The cheap
+/// checks run first; only an ambiguous reply asks the local judge.
+fn soft_refusal_plan(
+    input: &LoopIn<'_>,
+    user_text: &str,
+    last_assistant: &str,
+) -> Option<crate::route::refusal_retry::Plan> {
+    use crate::route::refusal_retry::{self as retry, Plan};
+    // A helper or background step keeps no hold, and only a running task's
+    // scope clears one.
+    if crate::route::live::step_on_device()
+        || !retry::enabled()
+        || crate::route::live::in_helper()
+        || crate::route::live::current_class()
+            .trim()
+            .starts_with("background:")
+        || !retry::scoped(input.conversation_id)
+    {
+        return None;
+    }
+    let dir = crate::perm::app_config_dir();
+    let code_local_only = crate::code_panel::call_code_local_only(input.conversation_id, "");
+    let room = crate::route::live::refusal_local_room(
+        &dir,
+        crate::route::live::current_class(),
+        input.conversation_id,
+        code_local_only,
+        &crate::route::user_bench::load(&dir),
+    );
+    let plan = retry::plan(true, room);
+    if plan == Plan::AsIs {
+        return None;
+    }
+    retry::soft_refusal(user_text, last_assistant, &retry::LocalJudge).then_some(plan)
 }
 
 /// Evaluates an empty-calls assistant reply through credit, written-call,
@@ -94,6 +134,34 @@ pub(super) fn handle_empty_reply(
     if take_steers(input, history, &mut state.repeats) {
         return EmptyReplyOutcome::ContinueStep;
     }
+    // An online model refused the task in words: the same request runs
+    // again on this computer's model, once, and the task stays there. A
+    // capability refusal while a tool existed gets its own send-back to the
+    // same model below instead.
+    if input.depth == 0
+        && !state.refusal_retried
+        && !(!state.capability_refus_noted
+            && crate::post_check::capability_refusal_finding(
+                last_assistant,
+                &offered_tool_names(&state.last_tools),
+                &crate::tools::registry::deferred_index(),
+            )
+            .is_some())
+    {
+        match soft_refusal_plan(input, user_text, last_assistant) {
+            Some(crate::route::refusal_retry::Plan::RetryLocal) => {
+                state.refusal_retried = true;
+                crate::route::refusal_retry::hold(input.conversation_id);
+                drop_refused_draft(history, state.step_start, on_event, last_assistant);
+                return EmptyReplyOutcome::ContinueStep;
+            }
+            Some(crate::route::refusal_retry::Plan::NoLocal) => {
+                state.refusal_retried = true;
+                crate::route::refusal_retry::note_refused_without_local(input.conversation_id);
+            }
+            _ => {}
+        }
+    }
     // A card, issue or file the reply says it saw is one a tool read
     // this turn. The first miss sends the reply back; a repeat keeps
     // the reply and ends it with a line saying nothing was read.
@@ -112,6 +180,24 @@ pub(super) fn handle_empty_reply(
                 history.push(cabin_note(&finding.detail));
                 return EmptyReplyOutcome::ContinueStep;
             }
+        }
+    }
+    // Same once-then-keep shape as unread: a capability refusal ("I can't",
+    // "I don't have access", "not available in") while a tool or route
+    // existed is dropped and sent back once with the tool index. Hard-limit
+    // refusals (money, send, credentials, hard floor, attended-only repair)
+    // are left alone.
+    if input.depth == 0 && !state.capability_refus_noted {
+        let offered = offered_tool_names(&state.last_tools);
+        let index = crate::tools::registry::deferred_index();
+        if let Some(finding) =
+            crate::post_check::capability_refusal_finding(last_assistant, &offered, &index)
+        {
+            state.capability_refus_noted = true;
+            crate::route::ladder::note_low_check();
+            drop_failed_draft(history, on_event, last_assistant);
+            history.push(cabin_note(&finding.detail));
+            return EmptyReplyOutcome::ContinueStep;
         }
     }
     // Item 24: the reply's totals, test counts, claimed commits,
@@ -370,6 +456,20 @@ pub(super) fn handle_empty_reply(
         );
     }
     EmptyReplyOutcome::Finish(StopReason::EndTurn, state.stop_hook_active)
+}
+
+/// Names on the tool list this turn actually sent.
+fn offered_tool_names(tools: &[serde_json::Value]) -> Vec<String> {
+    tools
+        .iter()
+        .filter_map(|tool| {
+            let function = tool.get("function").unwrap_or(tool);
+            function
+                .get("name")
+                .and_then(|name| name.as_str())
+                .map(str::to_string)
+        })
+        .collect()
 }
 
 enum VerifyStep {

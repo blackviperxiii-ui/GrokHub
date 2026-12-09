@@ -1,5 +1,7 @@
 import {
+  lazy,
   memo,
+  Suspense,
   useCallback,
   useEffect,
   useEffectEvent,
@@ -11,7 +13,9 @@ import {
   type KeyboardEvent,
   type ReactNode,
 } from "react";
+import { MoreHorizontal, X } from "lucide-react";
 import { useVirtualizer } from "@tanstack/react-virtual";
+import { errorText } from "./errorText";
 import {
   addAutomation,
   answerElicit,
@@ -28,7 +32,6 @@ import {
   composerGhostSuggest,
   downloadModels,
   getBehavior,
-  getHangoutMode,
   getQueue,
   getStartChat,
   getSettings,
@@ -45,7 +48,6 @@ import {
   runSlash,
   saveChatMediaToLibrary,
   sendChat,
-  setHangoutMode,
   sideChat,
   steerChat,
   tellMain,
@@ -53,7 +55,6 @@ import {
   workboardAddFromSession,
   type ChatEvent,
   type ElicitAction,
-  type HangoutMode,
   type ImagineKind,
   type ImagineTile,
   type ReactionEntry,
@@ -69,8 +70,8 @@ import {
   type TurnRead,
 } from "./api";
 import { GameNote, useNoteStatus } from "./GameNote";
-import { ChipRow, useChipRow } from "./Chips";
-import { ChatTabs, HangoutHeader } from "./ChatTabs";
+import { engineStripChips, QuickChips, useChipRow, type StripChip } from "./Chips";
+import { ChatTabs } from "./ChatTabs";
 import { GoalAsk } from "./Goals";
 import { ATTACH_MAX, AttachButton, AttachChips, useAttachments } from "./AttachChips";
 import {
@@ -86,13 +87,18 @@ import { Lightbox } from "./FeedCard";
 import type { View } from "./Palette";
 import { Markdown } from "./Markdown";
 import { displayText } from "./md";
-import { appendDraft, Mic } from "./Mic";
-import { useVoiceMode, VoiceButton, VoiceCaption, VoiceLine } from "./VoiceMode";
+import { appendDraft, MAX_MS, Mic, REMOTE_MAX_MS } from "./Mic";
+import { fetchRemoteTtsAudio } from "./transport";
+import { Loading } from "./features/loading/Loading";
+import VoiceProvider from "./features/voice/VoiceProvider";
+import { useChatVoice } from "./features/voice/voiceContext";
+
 import { ElicitCard, type ElicitItem } from "./Modes";
 import { SIDE_MARK, SideCards, withSide, type Side } from "./Side";
 import { DOCK_MIN_WIDTH, NyxDock, SIDE_MIN_WIDTH } from "./NyxDock";
 import { RailProvider } from "./features/rail/RailContext";
 import { NeedsYouCard, collectNeedsYou } from "./features/rail/NeedsYouCard";
+import { NeedsYouLiveRegion } from "./features/chat/NeedsYouLiveRegion";
 import { RailTodoPlan, TodoPlan, summarizeTodos } from "./features/todos/TodoPlan";
 import { TodoProgress } from "./Progress";
 import { useMinWidth } from "./useMinWidth";
@@ -113,14 +119,13 @@ import { needsSettings } from "./ui";
 import { SavedCard } from "./SavedCard";
 import { settingAsk } from "./autoSetupApi";
 import { Episode } from "./Episode";
-import { ScreenshotOffer } from "./ScreenshotOffer";
+import { useScreenshotOffer } from "./ScreenshotOffer";
 import { openImport } from "./onboardApi";
 import { SendHoldBar, type SendHoldItem } from "./features/send-hold/SendHoldBar";
-import { ActivityDensityPicker } from "./features/activity-density/ActivityDensityPicker";
+import { ACTIVITY_DENSITY_EVENT } from "./features/activity-density/ActivityDensityPicker";
 import {
   hiddenRows,
   loadActivityDensity,
-  saveActivityDensity,
   showsThinking,
   THINKING_LABEL,
   type ActivityDensity,
@@ -143,6 +148,8 @@ import { dialogOpen, isChatShortcut } from "./chatKeys";
 import { splitSources } from "./replySources";
 import { SourceChips } from "./SourceChips";
 import { HelperStrip } from "./HelperStrip";
+import { ShellUpdateStrip } from "./features/shell-update/ShellUpdateStrip";
+import { useShellUpdate } from "./features/shell-update/useShellUpdate";
 import {
   collapseAll,
   COLLAPSE,
@@ -165,7 +172,15 @@ import {
   usedToolsLabel,
   type ToolRow,
 } from "./toolsUsed";
-import { MessageActionBar, ReactionPills } from "./features/chat/EmojiPicker";
+import { collapseExactRepeat, endsForCollapse } from "./features/chat/collapseExactRepeat";
+export { collapseExactRepeat, endsForCollapse } from "./features/chat/collapseExactRepeat";
+
+const MessageActionBar = lazy(() =>
+  import("./features/chat/EmojiPicker").then((m) => ({ default: m.MessageActionBar })),
+);
+const ReactionPills = lazy(() =>
+  import("./features/chat/EmojiPicker").then((m) => ({ default: m.ReactionPills })),
+);
 
 export type Item =
   /** `sent` is what went to the model when the bubble shows something else:
@@ -246,6 +261,8 @@ type Ended = "ended" | "halted";
 /** The stop reason of a turn Halt ended (`agent::HALTED`). */
 export const HALTED_STOP = "halted";
 export const HALTED_LINE = "Halted. This reply stopped, and nothing more ran.";
+/** Shown when the user scrolls up during a run (or a long log) so they can re-pin. */
+export const JUMP_TO_LATEST_LABEL = "Jump to latest";
 
 /** Text to put back in the box, after what is typed there. */
 /** The log row a find match is on: each row sits right after its hidden
@@ -308,28 +325,78 @@ export const CHAT_EMPTY = `Ask ${PRODUCT_NAME} anything.`;
 /** The Code tab's agent window, before its first message. */
 export const AGENT_EMPTY = "Tell the agent what to build or fix in this project.";
 export const AGENT_PLACEHOLDER = "Message the agent";
+/** Harness steering and discarded stubs never become chat bubbles (defense in depth). */
+function hideHarnessLine(role: string, text: string): boolean {
+  const t = text.trimStart();
+  if (t.startsWith("<cabin-note>") || t.startsWith("<background-notice>")) return true;
+  if (role === "assistant" && text.trim() === "(previous attempt discarded)") return true;
+  return false;
+}
+
+/** Stall ladder Blocked instruction — never shown; same class as cabin-note. */
+const BLOCKED_TELL_USER =
+  "Tell the user exactly what is blocked and what is needed to continue";
+const FRIENDLY_BLOCKED =
+  "I hit a wall on that step and couldn't finish. Try a different approach, or ask again with more detail.";
+
+/** Raw MCP ids in assistant prose read as plain words; harness Blocked lines become a friendly note. */
+function scrubAssistantText(text: string): string {
+  if (text.includes(BLOCKED_TELL_USER)) {
+    const trimmed = text.trim();
+    if (trimmed.startsWith("Blocked after") || trimmed.includes("Blocked after stall recovery")) {
+      return FRIENDLY_BLOCKED;
+    }
+    const kept = text
+      .split("\n")
+      .filter((line) => !line.includes(BLOCKED_TELL_USER))
+      .join("\n")
+      .trim();
+    return kept || FRIENDLY_BLOCKED;
+  }
+  return text.replace(
+    /\b([a-z][a-z0-9_-]*__[a-z][a-z0-9_-]*)\b/g,
+    (id) => {
+      const parts = id.split("__");
+      const rest = parts.slice(1).join("__");
+      const server = parts[0] ?? "";
+      let body = rest;
+      if (server && rest.startsWith(`${server}-`)) body = rest.slice(server.length + 1);
+      else if (server && rest.startsWith(`${server}_`)) body = rest.slice(server.length + 1);
+      const words = body.replace(/[_-]+/g, " ").trim();
+      return words ? words.charAt(0).toUpperCase() + words.slice(1) : id;
+    },
+  );
+}
+
 /** A saved chat's lines as the log shows them. */
 export function itemsFrom(transcript: Transcript): Item[] {
-  return transcript.lines.map((line): Item => {
+  return transcript.lines.flatMap((line): Item[] => {
+    if (hideHarnessLine(line.role, line.text)) return [];
     if (line.role === "user") {
-      return {
-        kind: "user",
-        text: line.text,
-        ...(line.id ? { msgId: line.id } : {}),
-        ...(line.replyTo ? { replyTo: line.replyTo } : {}),
-        ...(line.reactions?.length ? { reactions: line.reactions } : {}),
-      };
+      return [
+        {
+          kind: "user",
+          text: line.text,
+          ...(line.id ? { msgId: line.id } : {}),
+          ...(line.replyTo ? { replyTo: line.replyTo } : {}),
+          ...(line.reactions?.length ? { reactions: line.reactions } : {}),
+        },
+      ];
     }
-    if (line.role === "tools") return { kind: "tools", text: line.text };
-    if (line.role === "thought") return { kind: "thought", text: line.text };
-    return {
-      kind: "assistant",
-      text: line.text,
-      streaming: false,
-      ...(line.unverified?.length ? { unverified: line.unverified } : {}),
-      ...(line.id ? { msgId: line.id } : {}),
-      ...(line.reactions?.length ? { reactions: line.reactions } : {}),
-    };
+    if (line.role === "tools") return [{ kind: "tools", text: line.text }];
+    if (line.role === "thought") return [{ kind: "thought", text: line.text }];
+    const text = scrubAssistantText(line.text);
+    if (!text.trim()) return [];
+    return [
+      {
+        kind: "assistant",
+        text,
+        streaming: false,
+        ...(line.unverified?.length ? { unverified: line.unverified } : {}),
+        ...(line.id ? { msgId: line.id } : {}),
+        ...(line.reactions?.length ? { reactions: line.reactions } : {}),
+      },
+    ];
   });
 }
 
@@ -379,18 +446,8 @@ export function isScratchChat(conversationId: string): boolean {
 }
 
 /** Folds one engine event into the log. Errors and Done are handled by the caller. */
-/** `Hey there.` emitted twice in one bubble stays one copy. `haha` stays. */
-export function collapseExactRepeat(text: string): string {
-  const chars = [...text];
-  if (chars.length < 2 || chars.length % 2 !== 0) return text;
-  const mid = chars.length / 2;
-  const unit = chars.slice(0, mid).join("");
-  if (unit !== chars.slice(mid).join("")) return text;
-  return /[.!?]$/.test(unit.trimEnd()) ? unit : text;
-}
-
 function sameTurnReply(items: Item[], text: string): boolean {
-  if (!/[.!?]$/.test(text.trimEnd())) return false;
+  if (!endsForCollapse(text)) return false;
   for (let i = items.length - 1; i >= 0; i--) {
     const item = items[i];
     if (item.kind === "user") return false;
@@ -417,9 +474,10 @@ export function applyEvent(items: Item[], event: ChatEvent): Item[] {
     case "text": {
       const last = items[items.length - 1];
       if (last?.kind === "assistant" && last.streaming) {
-        if (event.text === last.text && /[.!?]$/.test(last.text.trimEnd())) return items;
-        const joined = collapseExactRepeat(last.text + event.text);
-        return [...items.slice(0, -1), { ...last, text: joined }];
+        if (event.text === last.text && endsForCollapse(last.text)) return items;
+        const joined = last.text + event.text;
+        const text = endsForCollapse(joined) ? collapseExactRepeat(joined) : joined;
+        return [...items.slice(0, -1), { ...last, text }];
       }
       if (sameTurnReply(items, event.text)) return items;
       return [...items, { kind: "assistant", text: event.text, streaming: true }];
@@ -554,7 +612,7 @@ export function applyEvent(items: Item[], event: ChatEvent): Item[] {
             it.kind === "sendHold" && it.id === event.id ? { ...it, state: event.state } : it,
           )
         : [...items, { ...event, since: Date.now() }];
-    // A reply's follow-ups join the chip row under the box (`useChipRow`).
+    // A reply's follow-ups join the QuickChips strip under the header (`useChipRow`).
     default:
       return items;
   }
@@ -624,8 +682,8 @@ function contextMenuAt(onMenu?: MenuAt) {
   };
 }
 
-/** The quiet ··· on a bubble; its menu opens under it. The dots come from
- *  CSS so the bubble's text stays the message alone (copy, smoke checks). */
+/** The quiet ··· on a bubble; its menu opens under it. The lucide mark is
+ *  aria-hidden so the bubble's text stays the message alone (copy, smoke). */
 function MoreButton({ onMenu }: { onMenu: MenuAt }) {
   return (
     <button
@@ -637,7 +695,9 @@ function MoreButton({ onMenu }: { onMenu: MenuAt }) {
         const box = event.currentTarget.getBoundingClientRect();
         onMenu(box.left, box.bottom);
       }}
-    />
+    >
+      <MoreHorizontal size={16} strokeWidth={1.8} aria-hidden />
+    </button>
   );
 }
 
@@ -693,6 +753,7 @@ const UserBubble = memo(function UserBubble({
   onJumpReply?: (id: string) => void;
   onToggleReaction?: (msgId: string, emoji: string) => void;
 }) {
+  "use memo";
   const longPress = useLongPressReveal();
   const activeEmojis = reactions?.map((r) => r.emoji) ?? [];
   return (
@@ -722,18 +783,22 @@ const UserBubble = memo(function UserBubble({
           {onMenu && <MoreButton onMenu={onMenu} />}
         </div>
         {msgId && onReply && onToggleReaction && (
-          <MessageActionBar
-            activeEmojis={activeEmojis}
-            onReply={() => onReply({ id: msgId, role: "user", text })}
-            onToggleReaction={(emoji) => onToggleReaction(msgId, emoji)}
-          />
+          <Suspense fallback={<Loading />}>
+            <MessageActionBar
+              activeEmojis={activeEmojis}
+              onReply={() => onReply({ id: msgId, role: "user", text })}
+              onToggleReaction={(emoji) => onToggleReaction(msgId, emoji)}
+            />
+          </Suspense>
         )}
       </div>
       {msgId && onToggleReaction && (
-        <ReactionPills
-          reactions={reactions}
-          onToggleReaction={(emoji) => onToggleReaction(msgId, emoji)}
-        />
+        <Suspense fallback={<Loading />}>
+          <ReactionPills
+            reactions={reactions}
+            onToggleReaction={(emoji) => onToggleReaction(msgId, emoji)}
+          />
+        </Suspense>
       )}
     </div>
   );
@@ -746,9 +811,11 @@ const AssistantBubble = memo(function AssistantBubble({
   msgId,
   reactions,
   highlighted,
+  speaking,
   onMenu,
   onReply,
   onToggleReaction,
+  onSpeak,
 }: {
   text: string;
   streaming: boolean;
@@ -756,10 +823,13 @@ const AssistantBubble = memo(function AssistantBubble({
   msgId?: string;
   reactions?: ReactionEntry[];
   highlighted?: boolean;
+  speaking?: boolean;
   onMenu?: MenuAt;
   onReply?: (ref: ReplyRef) => void;
   onToggleReaction?: (msgId: string, emoji: string) => void;
+  onSpeak?: (id: string, text: string) => void;
 }) {
+  "use memo";
   const longPress = useLongPressReveal();
   const activeEmojis = reactions?.map((r) => r.emoji) ?? [];
   // Capped like the cabin's bubble, so a runaway stream can't stall the page.
@@ -793,23 +863,38 @@ const AssistantBubble = memo(function AssistantBubble({
               <SourceChips sources={split.sources} />
             </>
           ) : (
-            <Markdown text={shown} />
+            <Markdown text={shown} streaming={streaming} />
           )}
           {onMenu && <MoreButton onMenu={onMenu} />}
         </div>
         {!streaming && msgId && onReply && onToggleReaction && (
-          <MessageActionBar
-            activeEmojis={activeEmojis}
-            onReply={() => onReply({ id: msgId, role: "assistant", text: shown })}
-            onToggleReaction={(emoji) => onToggleReaction(msgId, emoji)}
-          />
+          <Suspense fallback={<Loading />}>
+            <MessageActionBar
+              activeEmojis={activeEmojis}
+              onReply={() => onReply({ id: msgId, role: "assistant", text: shown })}
+              onToggleReaction={(emoji) => onToggleReaction(msgId, emoji)}
+            />
+          </Suspense>
+        )}
+        {!streaming && onSpeak && shown.trim() && (
+          <button
+            type="button"
+            className="quiet msg-speak-btn"
+            aria-label={speaking ? "Stop reading reply aloud" : "Listen to reply"}
+            aria-pressed={Boolean(speaking)}
+            onClick={() => onSpeak(msgId ?? shown, shown)}
+          >
+            {speaking ? "Stop" : "Listen"}
+          </button>
         )}
       </div>
       {msgId && onToggleReaction && (
-        <ReactionPills
-          reactions={reactions}
-          onToggleReaction={(emoji) => onToggleReaction(msgId, emoji)}
-        />
+        <Suspense fallback={<Loading />}>
+          <ReactionPills
+            reactions={reactions}
+            onToggleReaction={(emoji) => onToggleReaction(msgId, emoji)}
+          />
+        </Suspense>
       )}
     </div>
   );
@@ -924,7 +1009,40 @@ export function makingLine(kind: ImagineKind, count: number): string {
 export const IMAGINE_PROMPT_HINT =
   "Type a prompt after /imagine to generate an image in chat (or /imagine-video for a short video).";
 
-const ToolCard = memo(function ToolCard({
+export const TOOL_DETAIL_CHAR_CAP = 320;
+export const TOOL_DETAIL_LINE_CAP = 8;
+
+/** Pretty-prints valid JSON objects or arrays; leaves other tool output unchanged. */
+export function formatToolDetail(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) return raw;
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (parsed !== null && typeof parsed === "object") {
+      return JSON.stringify(parsed, null, 2);
+    }
+  } catch {
+    // Non-JSON text stays verbatim.
+  }
+  return raw;
+}
+
+/** Clips formatted tool output to a compact preview with a flag for Show more. */
+export function previewToolDetail(formatted: string): { text: string; truncated: boolean } {
+  const lines = formatted.split("\n");
+  const overLines = lines.length > TOOL_DETAIL_LINE_CAP;
+  const overChars = formatted.length > TOOL_DETAIL_CHAR_CAP;
+  if (!overLines && !overChars) {
+    return { text: formatted, truncated: false };
+  }
+  let clipped = overLines ? lines.slice(0, TOOL_DETAIL_LINE_CAP).join("\n") : formatted;
+  if (clipped.length > TOOL_DETAIL_CHAR_CAP) {
+    clipped = clipped.slice(0, TOOL_DETAIL_CHAR_CAP);
+  }
+  return { text: `${clipped.trimEnd()}…`, truncated: true };
+}
+
+export const ToolCard = memo(function ToolCard({
   title,
   status,
   detail,
@@ -946,6 +1064,7 @@ const ToolCard = memo(function ToolCard({
   const [saving, setSaving] = useState(false);
   const [saveErr, setSaveErr] = useState<string | null>(null);
   const [lightbox, setLightbox] = useState(false);
+  const [detailExpanded, setDetailExpanded] = useState(false);
   useEffect(() => {
     if (!mediaPath) return;
     let live = true;
@@ -963,6 +1082,10 @@ const ToolCard = memo(function ToolCard({
   }, [mediaPath, isVideo]);
   const url = shown && shown.path === mediaPath ? shown.url : null;
   const fileName = mediaPath?.split(/[/\\]/).pop() || (isVideo ? "video.mp4" : "image.png");
+  const lightboxDescription =
+    detail && !detail.startsWith("IMAGINE:") ? detail : `${title} picture (${fileName})`;
+  const formattedDetail = detail ? formatToolDetail(detail) : "";
+  const detailView = formattedDetail ? previewToolDetail(formattedDetail) : null;
   async function saveToLibrary() {
     if (!mediaPath || saving || saved || typeof saveChatMediaToLibrary !== "function") return;
     setSaving(true);
@@ -1007,9 +1130,29 @@ const ToolCard = memo(function ToolCard({
         </div>
       )}
       {lightbox && url && (
-        <Lightbox src={url} name={fileName} video={isVideo} onClose={() => setLightbox(false)} />
+        <Lightbox
+          src={url}
+          name={fileName}
+          alt={lightboxDescription}
+          video={isVideo}
+          onClose={() => setLightbox(false)}
+        />
       )}
-      {detail && <pre className="card-detail">{detail}</pre>}
+      {detailView && (
+        <>
+          <pre className="card-detail">{detailExpanded ? formattedDetail : detailView.text}</pre>
+          {detailView.truncated && (
+            <button
+              type="button"
+              className="quiet"
+              aria-expanded={detailExpanded}
+              onClick={() => setDetailExpanded((v) => !v)}
+            >
+              {detailExpanded ? "Show less" : "Show more"}
+            </button>
+          )}
+        </>
+      )}
     </div>
   );
 });
@@ -1045,7 +1188,15 @@ function ChatMediaTile({ tile }: { tile: ImagineTile }) {
         </button>
         <span className="card-status">Saved to Library</span>
       </div>
-      {open && <Lightbox src={src} name={tile.name} video={tile.video} onClose={() => setOpen(false)} />}
+      {open && (
+        <Lightbox
+          src={src}
+          name={tile.name}
+          alt={label}
+          video={tile.video}
+          onClose={() => setOpen(false)}
+        />
+      )}
     </div>
   );
 }
@@ -1094,19 +1245,21 @@ const ChatMediaCard = memo(function ChatMediaCard({
   );
 });
 
-/** One entry in the log. It and Chat are compiled ("use memo"), and Chat passes
- * the same handlers every render, so a reply streaming in redraws only the
- * bubble it changes; a card above it is not drawn again. Cards come in as a
- * transition and fade in where the webview has view transitions. */
+/** One entry in the log. It, Chat, UserBubble and AssistantBubble are compiled
+ * ("use memo"), and Chat passes the same handlers every render, so a reply
+ * streaming in redraws only the bubble it changes; a card above it is not
+ * drawn again. */
 function LogItem({
   item,
   msgId,
   highlighted,
+  speaking,
   busy,
   onMenu,
   onReply,
   onJumpReply,
   onToggleReaction,
+  onSpeak,
   onAnswerCard,
   onConfirm,
   onPanelAction,
@@ -1121,6 +1274,7 @@ function LogItem({
   item: Item;
   msgId?: string;
   highlighted?: boolean;
+  speaking?: boolean;
   busy: boolean;
   /** New thoughts in this chat start folded (thoughts.ts startsCollapsed). */
   thoughtsFolded: boolean;
@@ -1131,6 +1285,7 @@ function LogItem({
   onReply?: (ref: ReplyRef) => void;
   onJumpReply?: (id: string) => void;
   onToggleReaction?: (msgId: string, emoji: string) => void;
+  onSpeak?: (id: string, text: string) => void;
   /** Nyx's face beside each reply, when Nyx is on. */
   nyxUrl?: string;
   onAnswerCard: (item: ElicitItem, action: ElicitAction, value: string, field?: string) => void;
@@ -1180,9 +1335,11 @@ function LogItem({
               msgId={msgId}
               reactions={item.reactions}
               highlighted={highlighted}
+              speaking={speaking}
               onMenu={menu}
               onReply={busy || item.streaming ? undefined : onReply}
               onToggleReaction={item.streaming ? undefined : onToggleReaction}
+              onSpeak={item.streaming ? undefined : onSpeak}
             />
           </div>
         );
@@ -1194,9 +1351,11 @@ function LogItem({
           msgId={msgId}
           reactions={item.reactions}
           highlighted={highlighted}
+          speaking={speaking}
           onMenu={menu}
           onReply={busy || item.streaming ? undefined : onReply}
           onToggleReaction={item.streaming ? undefined : onToggleReaction}
+          onSpeak={item.streaming ? undefined : onSpeak}
         />
       );
     }
@@ -1490,6 +1649,7 @@ type VirtualRowHandlers = {
   startReply: (ref: ReplyRef) => void;
   jumpReply: (id: string) => void;
   toggleReaction: (msgId: string, emoji: string) => void;
+  speakRemote: (id: string, text: string) => void;
   answerCard: (item: ElicitItem, action: ElicitAction, value: string, field?: string) => void;
   settleConfirm: (item: Item, yes: boolean) => void;
   applyFix: (text: string) => void;
@@ -1571,6 +1731,8 @@ const MemoLogItemRow = memo(function MemoLogItemRow({
   item,
   msgId,
   highlighted,
+  speaking,
+  remote,
   busy,
   thoughtsFolded,
   canAct,
@@ -1581,6 +1743,8 @@ const MemoLogItemRow = memo(function MemoLogItemRow({
   item: Item;
   msgId?: string;
   highlighted: boolean;
+  speaking: boolean;
+  remote: boolean;
   busy: boolean;
   thoughtsFolded: boolean;
   canAct: boolean;
@@ -1595,6 +1759,7 @@ const MemoLogItemRow = memo(function MemoLogItemRow({
         item={item}
         msgId={msgId}
         highlighted={highlighted}
+        speaking={speaking}
         busy={busy}
         thoughtsFolded={thoughtsFolded}
         onFold={(fold) => handlers.foldThought(index, fold)}
@@ -1602,6 +1767,7 @@ const MemoLogItemRow = memo(function MemoLogItemRow({
         onReply={canAct ? handlers.startReply : undefined}
         onJumpReply={handlers.jumpReply}
         onToggleReaction={canAct ? handlers.toggleReaction : undefined}
+        onSpeak={remote ? handlers.speakRemote : undefined}
         nyxUrl={nyxUrl}
         onAnswerCard={handlers.answerCard}
         onConfirm={handlers.settleConfirm}
@@ -1628,7 +1794,16 @@ const MemoLogItemRow = memo(function MemoLogItemRow({
  * Chat tab's Clear chat, already confirmed; a new `n` deletes the open chat's
  * saved history for good and starts a new one. On the desktop
  * the chat open at the last close comes back on mount. */
-export function Chat({
+export function Chat(props: Parameters<typeof ChatInner>[0]) {
+  if (props.remote) return <ChatInner {...props} />;
+  return (
+    <VoiceProvider>
+      <ChatInner {...props} />
+    </VoiceProvider>
+  );
+}
+
+function ChatInner({
   onOpenSettings,
   onSignIn = onOpenSettings,
   onOpenView,
@@ -1706,8 +1881,6 @@ export function Chat({
   const [toolFolds, setToolFolds] = useState<Record<string, Fold>>({});
   const [density, setDensity] = useState<ActivityDensity>(loadActivityDensity);
   const [draft, setDraft] = useState("");
-  /** Hangout TALK / TYPE — keeps the draft when switching (card 732). */
-  const [hangoutMode, setHangout] = useState<HangoutMode>("type");
   /** Older lines of a reopened chat not shown yet. */
   const [earlier, setEarlier] = useState(0);
   /** The person already moved on, so the last chat must not land on top. */
@@ -1723,6 +1896,7 @@ export function Chat({
     openNow.current = conversationId;
   }, [conversationId]);
   const busyHere = busy && runIn === conversationId;
+  const shellUpdate = useShellUpdate(!remote);
   const [error, setError] = useState<string | null>(null);
   const busyRef = useRef(false);
   const steeringRef = useRef(false);
@@ -1752,10 +1926,63 @@ export function Chat({
    * by line, for when Stop puts it back in the box. */
   const backUntyped = useRef(new Map<string, string[]>());
   const deskChat = useRef(Symbol("chat"));
-  const voice = useVoiceMode();
+  const voice = useChatVoice();
   const voiceSession = voice.session;
+  const { VoiceButton, VoiceCaption, VoiceLine } = voice;
   /** Which engine push to talk heard the last words with, and why. */
   const [micLine, setMicLine] = useState("");
+  /** Message currently being read aloud over `/remote/v1/tts`. */
+  const [speakingId, setSpeakingId] = useState<string | null>(null);
+  const remoteAudioRef = useRef<{ audio: HTMLAudioElement; url: string } | null>(null);
+  const remoteAudioGen = useRef(0);
+  function stopRemoteAudio() {
+    remoteAudioGen.current += 1;
+    const cur = remoteAudioRef.current;
+    if (cur) {
+      cur.audio.onended = null;
+      cur.audio.onerror = null;
+      cur.audio.pause();
+      URL.revokeObjectURL(cur.url);
+      remoteAudioRef.current = null;
+    }
+    setSpeakingId(null);
+  }
+  useEffect(() => () => stopRemoteAudio(), []);
+  async function speakRemoteMsg(id: string, text: string) {
+    if (speakingId === id) {
+      stopRemoteAudio();
+      return;
+    }
+    stopRemoteAudio();
+    const gen = remoteAudioGen.current;
+    setSpeakingId(id);
+    try {
+      const { blob } = await fetchRemoteTtsAudio(text, conversationId);
+      if (remoteAudioGen.current !== gen) return;
+      const url = URL.createObjectURL(blob);
+      const audio = new Audio(url);
+      remoteAudioRef.current = { audio, url };
+      const done = () => {
+        if (remoteAudioRef.current?.url === url) {
+          URL.revokeObjectURL(url);
+          remoteAudioRef.current = null;
+          setSpeakingId(null);
+        }
+      };
+      audio.onended = done;
+      audio.onerror = done;
+      await audio.play();
+      if (remoteAudioGen.current !== gen) {
+        audio.pause();
+        done();
+      }
+    } catch (err) {
+      if (remoteAudioGen.current === gen) {
+        stopRemoteAudio();
+        setError(errorText(err));
+      }
+    }
+  }
   /** The next message: it sends after this render. */
   const [nextUp, setNextUp] = useState<{
     text: string;
@@ -1811,6 +2038,25 @@ export function Chat({
     busy,
     active,
   });
+  const shot = useScreenshotOffer({
+    conversationId,
+    active,
+    remote,
+    busy,
+    onAttached: (outcome, prompt) => {
+      attach.adopt([outcome]);
+      if (outcome.staged) {
+        boxUntyped.current = [...boxUntyped.current, prompt];
+        setDraft((now) => (now.trim() ? now : prompt));
+      }
+    },
+  });
+  // Engine + screenshot offer share the header strip. Elicit ReplyChips stay on
+  // the card (still via QuickChips) so Prefill fills that card's box.
+  const stripChips: StripChip[] = useMemo(
+    () => [...shot.chips, ...engineStripChips(row.chips)],
+    [shot.chips, row.chips],
+  );
   const signedOutCard = useSignedOutCard({
     active: items.length === 0 && !busy && !!settings && !settings.hasApiKey && !settings.signedIn,
     remote,
@@ -2098,16 +2344,6 @@ export function Chat({
   }, [remote, embedded]);
 
   useEffect(() => {
-    if (remote || embedded) return;
-    getHangoutMode().then(setHangout, () => {});
-  }, [remote, embedded]);
-
-  function pickHangout(mode: HangoutMode) {
-    setHangout(mode);
-    setHangoutMode(mode).catch((err) => setError(String(err)));
-  }
-
-  useEffect(() => {
     onConversation?.(conversationId);
   }, [conversationId, onConversation]);
   useEffect(() => {
@@ -2254,7 +2490,41 @@ export function Chat({
     let stop: (() => void) | undefined;
     let dropped = false;
     let stopGap: (() => void) | undefined;
+    let pendingText = "";
+    let textFrame: number | null = null;
+    let textScheduled = false;
     const sidePrefix = `${conversationId}${SIDE_MARK}`;
+
+    const flushPendingText = () => {
+      if (textFrame !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(textFrame);
+      }
+      textFrame = null;
+      textScheduled = false;
+      const chunk = pendingText;
+      pendingText = "";
+      if (!chunk) return;
+      setItems((now) => applyEvent(now, { kind: "text", text: chunk }));
+    };
+
+    const queueText = (piece: string) => {
+      pendingText += piece;
+      if (textScheduled) return;
+      textScheduled = true;
+      if (typeof requestAnimationFrame !== "function") {
+        flushPendingText();
+        return;
+      }
+      textFrame = requestAnimationFrame(() => {
+        textFrame = null;
+        textScheduled = false;
+        const chunk = pendingText;
+        pendingText = "";
+        if (!chunk || dropped) return;
+        setItems((now) => applyEvent(now, { kind: "text", text: chunk }));
+      });
+    };
+
     void onChatEvent(({ conversationId: id, event, helper }) => {
       // A side answer streams into its own card, never the chat.
       if (id.startsWith(sidePrefix)) {
@@ -2280,7 +2550,10 @@ export function Chat({
       }
       // A helper's question or a report shows whether or not a reply runs.
       if (helper) {
-        if (id === conversationId) setItems((now) => withHelperEvent(now, event));
+        if (id === conversationId) {
+          flushPendingText();
+          setItems((now) => withHelperEvent(now, event));
+        }
         return;
       }
       if (id === conversationId && event.kind === "todos") {
@@ -2289,21 +2562,26 @@ export function Chat({
       }
       // An event that lands after the turn ended must not reopen it.
       if (id !== conversationId || !busyRef.current) return;
-      if (event.kind === "error") setError(event.message);
-      else if (event.kind === "suggestions") setFollowed((n) => n + 1);
+      if (event.kind === "error") {
+        flushPendingText();
+        setError(event.message);
+      } else if (event.kind === "suggestions") setFollowed((n) => n + 1);
       else if (event.kind === "goal") setGoalAsk({ id: event.id, title: event.title });
       else if (event.kind === "done") {
+        flushPendingText();
         replyDone.current = true;
         setError(stillBusy);
         setItems(event.stop === HALTED_STOP ? settleHalted : settle);
-      }
-      else if (event.kind === "text") {
+      } else if (event.kind === "text") {
         voiceSession.feed(event.text, id);
-        setItems((now) => applyEvent(now, event));
+        queueText(event.text);
       }
       // Not a transition: one would hold the page's next updates while the
       // card eases in, and typing in the box then loses its first letters.
-      else setItems((now) => applyEvent(now, event));
+      else {
+        flushPendingText();
+        setItems((now) => applyEvent(now, event));
+      }
     }).then((unlisten) => {
       if (dropped) unlisten();
       else stop = unlisten;
@@ -2344,6 +2622,12 @@ export function Chat({
     );
     return () => {
       dropped = true;
+      if (textFrame !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(textFrame);
+      }
+      textFrame = null;
+      textScheduled = false;
+      pendingText = "";
       stop?.();
       stopGap?.();
       stopTasks?.();
@@ -2581,14 +2865,33 @@ export function Chat({
     }
   }, [virtualItems]);
 
-  // The log follows new rows and late layout changes to the real bottom edge
-  // while pinned; scrolling up unpins and scrolling back re-pins. Folding a
-  // thought or finding in chat keeps the view where the person left it.
+  // Stick to the latest output while following. Virtualization (#2550) can
+  // leave a gap after the first snap (estimate → measure); that used to flip
+  // logAtEnd false and never re-pin. Keep following until the user scrolls up,
+  // re-snap when the virtual list grows, and offer Jump to latest.
   const scrolledFor = useRef<Item[]>([]);
   const logAtEnd = useRef(true);
+  const followingRef = useRef(true);
+  const [following, setFollowing] = useState(true);
   const lastLogHeight = useRef(0);
   const snapping = useRef(false);
+  /** Wheel / touch: only these un-pin. Layout snaps must not look like scroll-away. */
+  const userScrollIntent = useRef(false);
   const skipNextResize = useRef(false);
+  const followRaf = useRef(0);
+  function setFollowingLatest(next: boolean) {
+    followingRef.current = next;
+    logAtEnd.current = next;
+    if (next) {
+      userScrollIntent.current = false;
+    } else if (followRaf.current && typeof cancelAnimationFrame === "function") {
+      // Drop a pending follow snap so it cannot re-pin after the user scrolls up.
+      cancelAnimationFrame(followRaf.current);
+      followRaf.current = 0;
+      snapping.current = false;
+    }
+    setFollowing((was) => (was === next ? was : next));
+  }
   function runSnap() {
     snapping.current = true;
     if (virtualRows.length > 0) {
@@ -2596,18 +2899,74 @@ export function Chat({
     }
     scrollLogToBottom(logRef.current, endRef.current);
     if (logRef.current) lastLogHeight.current = logRef.current.clientHeight;
+    // Programmatic snaps must not look like a user scroll-away.
+    followingRef.current = true;
+    logAtEnd.current = true;
     snapping.current = false;
   }
   const snapToEnd = useEffectEvent(runSnap);
   const snapIfNotFinding = useEffectEvent(() => {
     if (!findOpen) snapToEnd();
   });
-  const snapIfPinnedAndNotFinding = useEffectEvent(() => {
-    if (!findOpen && logAtEnd.current) snapToEnd();
-  });
-  const shouldSnapOnResume = useEffectEvent(() => !findOpen && logAtEnd.current);
-  useLayoutEffect(() => {
+  /** Re-snap after virtual measure / late layout while still following. */
+  function runFollowSnap() {
+    if (findOpen || !followingRef.current) return;
+    snapping.current = true;
+    if (virtualRows.length > 0) {
+      virtualizer.scrollToEnd();
+    }
+    scrollLogToBottom(logRef.current, endRef.current);
+    if (logRef.current) lastLogHeight.current = logRef.current.clientHeight;
+    followingRef.current = true;
     logAtEnd.current = true;
+    if (typeof requestAnimationFrame !== "function") {
+      snapping.current = false;
+      return;
+    }
+    if (followRaf.current) cancelAnimationFrame(followRaf.current);
+    followRaf.current = requestAnimationFrame(() => {
+      if (findOpen || !followingRef.current) {
+        followRaf.current = 0;
+        snapping.current = false;
+        return;
+      }
+      const log = logRef.current;
+      if (log && !atLogEnd(log)) {
+        if (virtualRows.length > 0) virtualizer.scrollToEnd();
+        scrollLogToBottom(log, endRef.current);
+        if (log) lastLogHeight.current = log.clientHeight;
+      }
+      followRaf.current = requestAnimationFrame(() => {
+        followRaf.current = 0;
+        const again = logRef.current;
+        if (!findOpen && followingRef.current && again) {
+          if (!atLogEnd(again)) {
+            if (virtualRows.length > 0) virtualizer.scrollToEnd();
+            scrollLogToBottom(again, endRef.current);
+            lastLogHeight.current = again.clientHeight;
+          }
+          followingRef.current = true;
+          logAtEnd.current = true;
+        }
+        snapping.current = false;
+        // A wheel/touch during the settle window un-pins once snapping ends.
+        if (
+          userScrollIntent.current &&
+          again &&
+          !atLogEnd(again) &&
+          followingRef.current
+        ) {
+          setFollowingLatest(false);
+        }
+      });
+    });
+  }
+  const scheduleFollowSnap = useEffectEvent(() => {
+    runFollowSnap();
+  });
+  const shouldSnapOnResume = useEffectEvent(() => !findOpen && followingRef.current);
+  useLayoutEffect(() => {
+    setFollowingLatest(true);
     skipNextResize.current = false;
     snapIfNotFinding();
   }, [conversationId]);
@@ -2618,28 +2977,31 @@ export function Chat({
       return;
     }
     skipNextResize.current = false;
-    if (logAtEnd.current) snapToEnd();
+    if (followingRef.current) scheduleFollowSnap();
   });
   useLayoutEffect(() => {
     const before = scrolledFor.current;
     scrolledFor.current = items;
     followEnd(before);
   }, [items]);
+  // Virtual total size grows when measureElement catches up; keep following.
+  // (Thinking / busy flips are covered by items + ResizeObserver on the log.)
+  useLayoutEffect(() => {
+    if (followingRef.current && !skipNextResize.current) scheduleFollowSnap();
+  }, [virtualTotalSize]);
+  useEffect(() => {
+    return () => {
+      if (followRaf.current && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(followRaf.current);
+      }
+    };
+  }, []);
   const wasActive = useRef(active);
   useLayoutEffect(() => {
     const resumed = !wasActive.current && active;
     wasActive.current = active;
     if (!resumed || !shouldSnapOnResume()) return;
-    snapToEnd();
-    const raf =
-      typeof requestAnimationFrame === "function"
-        ? requestAnimationFrame(() => {
-            snapIfPinnedAndNotFinding();
-          })
-        : 0;
-    return () => {
-      if (raf && typeof cancelAnimationFrame === "function") cancelAnimationFrame(raf);
-    };
+    scheduleFollowSnap();
   }, [active]);
   useEffect(() => {
     const log = logRef.current;
@@ -2649,7 +3011,7 @@ export function Chat({
         skipNextResize.current = false;
         return;
       }
-      snapIfPinnedAndNotFinding();
+      if (followingRef.current) scheduleFollowSnap();
     };
     log.addEventListener("load", onLateLayout, true);
     if (typeof ResizeObserver === "undefined") {
@@ -2687,8 +3049,8 @@ export function Chat({
     if (findOpen) {
       const row = log && findRow(log, current);
       if (row && log && wasInView(row, log, shrunk)) row.scrollIntoView?.({ block: "nearest" });
-    } else if (logAtEnd.current) {
-      snapToEnd();
+    } else if (followingRef.current) {
+      scheduleFollowSnap();
     }
   });
   // What shows: a caption appears and goes with listening, too.
@@ -2843,6 +3205,10 @@ export function Chat({
   });
   // Push to talk's line belongs to the chat it was heard for.
   useEffect(() => setMicLine(""), [conversationId]);
+  // Switching away from Chat tears down voice mode cleanly.
+  useEffect(() => {
+    if (!active && voice.state !== "off") void voiceSession.stop();
+  }, [active, voice.state, voiceSession]);
 
   /** A panel button sends its action as a turn, or steers it into a running
    * reply, so any step it leads to asks like any other. */
@@ -3342,6 +3708,7 @@ export function Chat({
   }
 
   function onKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
+    if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
     if (slashOpen) {
       if (event.key === "ArrowDown" || event.key === "ArrowUp") {
         event.preventDefault();
@@ -3403,10 +3770,19 @@ export function Chat({
   function foldTools(key: string, fold: Fold) {
     setToolFolds((now) => ({ ...now, [key]: fold }));
   }
-  function pickDensity(mode: ActivityDensity) {
-    setDensity(mode);
-    saveActivityDensity(mode);
-  }
+  useEffect(() => {
+    function onDensity(event: Event) {
+      const next = (event as CustomEvent<ActivityDensity>).detail;
+      if (typeof next === "string") setDensity(next);
+      else setDensity(loadActivityDensity());
+    }
+    window.addEventListener(ACTIVITY_DENSITY_EVENT, onDensity);
+    window.addEventListener("storage", onDensity);
+    return () => {
+      window.removeEventListener(ACTIVITY_DENSITY_EVENT, onDensity);
+      window.removeEventListener("storage", onDensity);
+    };
+  }, []);
 
   // The "…" bubble shows only while nothing else in the log is moving.
   const last = items[items.length - 1];
@@ -3438,6 +3814,9 @@ export function Chat({
     toggleReaction: (msgId, emoji) => {
       void handleToggleReaction(msgId, emoji);
     },
+    speakRemote: (id, text) => {
+      void speakRemoteMsg(id, text);
+    },
     answerCard,
     settleConfirm,
     applyFix: (text) => {
@@ -3464,6 +3843,9 @@ export function Chat({
       jumpReply: jumpToMessage,
       toggleReaction: (msgId, emoji) => {
         void handleToggleReaction(msgId, emoji);
+      },
+      speakRemote: (id, text) => {
+        void speakRemoteMsg(id, text);
       },
       answerCard,
       settleConfirm,
@@ -3502,6 +3884,9 @@ export function Chat({
   const stableToggleReaction = useCallback((msgId: string, emoji: string) => {
     rawRowHandlersRef.current.toggleReaction(msgId, emoji);
   }, []);
+  const stableSpeakRemote = useCallback((id: string, text: string) => {
+    rawRowHandlersRef.current.speakRemote(id, text);
+  }, []);
   const stableAnswerCard = useCallback(
     (item: ElicitItem, action: ElicitAction, value: string, field?: string) => {
       rawRowHandlersRef.current.answerCard(item, action, value, field);
@@ -3537,6 +3922,7 @@ export function Chat({
       startReply: stableStartReply,
       jumpReply: stableJumpReply,
       toggleReaction: stableToggleReaction,
+      speakRemote: stableSpeakRemote,
       answerCard: stableAnswerCard,
       settleConfirm: stableSettleConfirm,
       applyFix: stableApplyFix,
@@ -3552,6 +3938,7 @@ export function Chat({
       stableStartReply,
       stableJumpReply,
       stableToggleReaction,
+      stableSpeakRemote,
       stableAnswerCard,
       stableSettleConfirm,
       stableApplyFix,
@@ -3572,31 +3959,69 @@ export function Chat({
       onDragOver={attach.onDragOver}
       onDrop={attach.onDrop}
     >
+      <NeedsYouLiveRegion notices={needsYou} />
       {!remote && !embedded && (
-        <>
-          <ChatTabs
-            activeId={conversationId}
-            active={active}
-            busy={busy}
-            draftEmpty={items.length === 0}
-            onSwitch={openChat}
-            onNew={() => startOver()}
-            onClear={async (id) => {
-              touched.current = true;
-              const fresh = await clearChat(id);
-              if (id !== conversationId) return;
-              if (fresh) showClearedMain(fresh);
-              else startFresh();
-            }}
-            onError={setError}
-          />
-          <HangoutHeader mode={hangoutMode} onMode={pickHangout} />
-        </>
+        <ChatTabs
+          activeId={conversationId}
+          active={active}
+          busy={busy}
+          draftEmpty={items.length === 0}
+          onSwitch={openChat}
+          onNew={() => startOver()}
+          onClear={async (id) => {
+            touched.current = true;
+            const fresh = await clearChat(id);
+            if (id !== conversationId) return;
+            if (fresh) showClearedMain(fresh);
+            else startFresh();
+          }}
+          onError={setError}
+        />
       )}
-      {!embedded && <ActivityDensityPicker mode={density} onMode={pickDensity} />}
+      <QuickChips
+        chips={stripChips}
+        busy={busy || shot.busy}
+        keys={active}
+        reserve
+        onTap={(item) => {
+          if (item.id.startsWith("shot:")) {
+            shot.onTap(item.id);
+            return;
+          }
+          const chip = row.chips.find((c) => c.id === item.id);
+          if (chip) tapChip(chip);
+        }}
+        onHide={(item) => {
+          const chip = row.chips.find((c) => c.id === item.id);
+          if (chip) row.hide(chip);
+        }}
+      />
+      {shot.note && (
+        <p className="note warn" role="status">
+          {shot.note}
+        </p>
+      )}
       <Inbox
         onOpenChat={openChat}
       />
+      {needsYou.length > 0 && (!leftWide || remote) && (
+        <NeedsYouCard
+          inline
+          notices={needsYou}
+          onJump={(index) => {
+            virtualRevealRef.current.jumpToItem(index);
+          }}
+          onAnswer={(notice, approve) => {
+            const item = items[notice.index];
+            if (!item) return;
+            if (item.kind === "elicit") {
+              void answerCard(item, approve ? "accept" : "cancel", "", item.fieldName ?? undefined);
+            } else if (item.kind === "heavySkillConfirm" && !approve) {
+              void answerHeavySkill(item, "cancel");
+            }
+          }}
+        />
+      )}
       {find && (
         <ChatFindBar
           query={find.query}
@@ -3619,16 +4044,33 @@ export function Chat({
         role="log"
         aria-live="polite"
         tabIndex={0}
+        onWheel={() => {
+          userScrollIntent.current = true;
+        }}
+        onTouchMove={() => {
+          userScrollIntent.current = true;
+        }}
         onScroll={(e) => {
           const el = e.currentTarget;
           if (snapping.current || (el.clientHeight === 0 && el.scrollHeight === 0)) return;
           const shrank = lastLogHeight.current > 0 && el.clientHeight < lastLogHeight.current;
           lastLogHeight.current = el.clientHeight;
-          if (shrank && logAtEnd.current) {
-            runSnap();
+          if (shrank && followingRef.current) {
+            runFollowSnap();
             return;
           }
-          logAtEnd.current = atLogEnd(el);
+          const atEnd = atLogEnd(el);
+          logAtEnd.current = atEnd;
+          if (atEnd) {
+            if (!followingRef.current) setFollowingLatest(true);
+            return;
+          }
+          // Only a real user scroll un-pins; content growth re-snaps instead.
+          if (userScrollIntent.current) {
+            setFollowingLatest(false);
+          } else if (followingRef.current) {
+            runFollowSnap();
+          }
         }}
       >
         {signedOutCard ??
@@ -3698,6 +4140,12 @@ export function Chat({
                       highlighted={Boolean(
                         rowMsgIds[row.index] && rowMsgIds[row.index] === highlightedMsgId,
                       )}
+                      speaking={Boolean(
+                        speakingId &&
+                          row.item.kind === "assistant" &&
+                          speakingId === (rowMsgIds[row.index] ?? row.item.text),
+                      )}
+                      remote={remote}
                       busy={busy}
                       thoughtsFolded={thoughtsFolded}
                       canAct={!remote}
@@ -3720,8 +4168,20 @@ export function Chat({
             <Orb state={orbFor(activity)} label={orbLabel(activity)} />
           </div>
         )}
-        <div ref={endRef} />
+        <div ref={endRef} data-log-end="" />
       </div>
+      {!following && (items.length > 0 || busy) && (
+        <button
+          type="button"
+          className="jump-latest"
+          onClick={() => {
+            setFollowingLatest(true);
+            runFollowSnap();
+          }}
+        >
+          {JUMP_TO_LATEST_LABEL}
+        </button>
+      )}
       {msgMenu && (
         <MessageMenu at={msgMenu.at} onDelete={() => pickDelete(msgMenu.i)} onClose={() => setMsgMenu(null)} />
       )}
@@ -3759,19 +4219,6 @@ export function Chat({
           else setNextUp((now) => ({ text, n: (now?.n ?? 0) + 1 }));
         }}
       />
-      <ScreenshotOffer
-        conversationId={conversationId}
-        active={active}
-        remote={remote}
-        busy={busy}
-        onAttached={(outcome, prompt) => {
-          attach.adopt([outcome]);
-          if (outcome.staged) {
-            boxUntyped.current = [...boxUntyped.current, prompt];
-            setDraft((now) => (now.trim() ? now : prompt));
-          }
-        }}
-      />
       <AttachChips files={attach.files} note={attach.note} onRemove={attach.remove} busy={busy} />
       {!remote && <VoiceCaption text={voice.caption} state={voice.state} />}
       {!remote && <VoiceLine text={voice.state === "off" ? micLine : voice.line} />}
@@ -3805,6 +4252,14 @@ export function Chat({
           )}
         </div>
       )}
+      {!remote && (
+        <ShellUpdateStrip
+          phase={shellUpdate.phase}
+          onRestart={shellUpdate.restart}
+          onRetry={shellUpdate.retry}
+          restarting={shellUpdate.restarting}
+        />
+      )}
       {!remote && <HelperStrip conversationId={conversationId} />}
       {replyTo && (
         <div className="reply-banner" role="region" aria-label="Replying to message">
@@ -3820,7 +4275,7 @@ export function Chat({
             aria-label="Cancel reply"
             onClick={() => setReplyTo(null)}
           >
-            ×
+            <X size={16} strokeWidth={1.8} aria-hidden />
           </button>
         </div>
       )}
@@ -3863,19 +4318,16 @@ export function Chat({
             onPaste={attach.onPaste}
           />
         </div>
-        {!remote && (
-          <>
-            <Mic
-              onText={(words) => setDraft((now) => appendDraft(now, words))}
-              onError={setError}
-              onHint={setMicLine}
-              conversationId={conversationId}
-              busy={busy}
-              active={active}
-            />
-            <VoiceButton state={voice.state} session={voice.session} />
-          </>
-        )}
+        <Mic
+          onText={(words) => setDraft((now) => appendDraft(now, words))}
+          onError={setError}
+          onHint={setMicLine}
+          conversationId={conversationId}
+          busy={busy}
+          active={active}
+          maxMs={remote ? REMOTE_MAX_MS : MAX_MS}
+        />
+        {!remote && <VoiceButton state={voice.state} session={voice.session} />}
         {busyHere ? (
           <>
             {draft.trim() && !isSlashCommand(draft.trim(), remote) && (
@@ -3906,15 +4358,16 @@ export function Chat({
             Send
           </button>
         )}
-        <button type="button" className="quiet" onClick={() => startOver()} disabled={busy}>
-          {embedded ? "New session" : "New chat"}
-        </button>
+        {(embedded || remote) && (
+          <button type="button" className="quiet" onClick={() => startOver()} disabled={busy}>
+            {embedded ? "New session" : "New chat"}
+          </button>
+        )}
       </form>
       {goalAsk && !busy ? (
         <GoalAsk key={goalAsk.id} id={goalAsk.id} title={goalAsk.title} onDone={() => setGoalAsk(null)} />
       ) : null}
       {!remote && <BudgetCard busy={busy} onOpenSettings={onOpenSettings} />}
-      <ChipRow chips={row.chips} busy={busy} keys={active} onTap={tapChip} onHide={row.hide} />
       {noteSaved && (
         <p className="note" role="status">
           {noteSaved}

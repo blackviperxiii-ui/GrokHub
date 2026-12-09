@@ -1,13 +1,18 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   call,
+  clearRememberedToken,
   CODE_REFUSED,
   GAP_EVENT,
+  isRemembered,
+  loadRememberedToken,
   NOT_GROKHUB,
   NOT_PAIRED,
   onPairChange,
   pair,
   paired,
+  rememberPhone,
+  REMEMBERED_TOKEN_KEY,
   subscribe,
   unpair,
   UNREACHABLE,
@@ -303,5 +308,81 @@ describe("transport (web app)", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("remembers a phone via /remember, keeps token on UNREACHABLE, clears only on 401", async () => {
+    const persistent = "nyxp_persistent_abc123";
+    let allowPersistent = true;
+    const body = new ReadableStream<Uint8Array>({
+      start() {},
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        const path = url.slice(BASE.length);
+        const auth = new Headers(init?.headers).get("Authorization");
+        if (path === "/remote/v1/hello") return Response.json({ kind: "grokhub-remote", version: 1 });
+        if (path === "/remote/v1/events") {
+          const valid = auth === `Bearer ${CODE}` || (allowPersistent && auth === `Bearer ${persistent}`);
+          if (!valid) return new Response("", { status: 401 });
+          return new Response(body.locked ? "" : body, {
+            headers: { "Content-Type": "text/event-stream" },
+          });
+        }
+        if (path === "/remote/v1/remember") {
+          return Response.json({ ok: true, token: persistent });
+        }
+        if (path === "/remote/v1/call/get_settings") {
+          if (!allowPersistent && auth === `Bearer ${persistent}`) {
+            return new Response("", { status: 401 });
+          }
+          if (auth === "Bearer transient") {
+            return Promise.reject(new Error("offline"));
+          }
+          return Response.json({ ok: true, value: { model: "grok-4.7" } });
+        }
+        return new Response("", { status: 404 });
+      }),
+    );
+
+    await pair(CODE, BASE);
+    expect(await rememberPhone()).toBe(true);
+    expect(isRemembered()).toBe(true);
+    expect(loadRememberedToken()).toBe(persistent);
+    expect(localStorage.getItem(REMEMBERED_TOKEN_KEY)).toBe(persistent);
+
+    // Network failure / UNREACHABLE during a subsequent request does NOT clear localStorage.
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => Promise.reject(new Error("offline"))),
+    );
+    await expect(call("get_settings")).rejects.toBe(UNREACHABLE);
+    expect(loadRememberedToken()).toBe(persistent);
+
+    // Revocation (401) DOES clear localStorage immediately.
+    allowPersistent = false;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url.endsWith("/call/get_settings")) return new Response("", { status: 401 });
+        return Response.json({ kind: "grokhub-remote", version: 1 });
+      }),
+    );
+    await expect(call("get_settings")).rejects.toBe(CODE_REFUSED);
+    expect(loadRememberedToken()).toBe("");
+    clearRememberedToken();
+  });
+
+  it("does not write localStorage when /remember returns non-JSON HTML fallback", async () => {
+    desktop({
+      "/remote/v1/remember": () =>
+        new Response("<!doctype html><html></html>", {
+          status: 200,
+          headers: { "Content-Type": "text/html; charset=utf-8" },
+        }),
+    });
+    await pair(CODE, BASE);
+    expect(await rememberPhone()).toBe(false);
+    expect(localStorage.length).toBe(0);
   });
 });

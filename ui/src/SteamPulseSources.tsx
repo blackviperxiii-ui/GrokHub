@@ -1,3 +1,4 @@
+import { errorText } from "./errorText";
 import { useEffect, useState, type FormEvent } from "react";
 import {
   forgetSteamId,
@@ -33,8 +34,33 @@ export function SteamPulseSources() {
   const [note, setNote] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
+  function loadSources() {
+    setBusy(true);
+    setNote(null);
+    getSteamPulse()
+      .then(
+        (next) => {
+          setPage(next);
+          setNote(null);
+        },
+        (err) => setNote(errorText(err)),
+      )
+      .finally(() => setBusy(false));
+  }
+
   useEffect(() => {
-    getSteamPulse().then(setPage, (err) => setNote(String(err)));
+    let live = true;
+    getSteamPulse().then(
+      (next) => {
+        if (live) setPage(next);
+      },
+      (err) => {
+        if (live) setNote(errorText(err));
+      },
+    );
+    return () => {
+      live = false;
+    };
   }, []);
 
   async function run(work: () => Promise<SteamPulse>) {
@@ -45,7 +71,7 @@ export function SteamPulseSources() {
       setNote(null);
       return next;
     } catch (err) {
-      setNote(String(err));
+      setNote(errorText(err));
       return null;
     } finally {
       setBusy(false);
@@ -81,6 +107,7 @@ export function SteamPulseSources() {
         {page?.canUseLocal && (
           <button
             type="button"
+            className="quiet"
             disabled={busy}
             onClick={() => void run(() => saveSteamId("", true))}
           >
@@ -102,10 +129,10 @@ export function SteamPulseSources() {
     return (
       <div className="labs-row">
         <span className="note">{STEAM_ID_SAVED}</span>
-        <button type="button" disabled={busy} onClick={() => void run(() => checkOn(current))}>
+        <button type="button" className="quiet" disabled={busy} onClick={() => void run(() => checkOn(current))}>
           Check now
         </button>
-        <button type="button" disabled={busy} onClick={() => void run(() => forgetSteamId())}>
+        <button type="button" className="quiet" disabled={busy} onClick={() => void run(() => forgetSteamId())}>
           Forget
         </button>
       </div>
@@ -116,8 +143,16 @@ export function SteamPulseSources() {
     <div className="steam-pulse-sources" role="group" aria-label="Steam Pulse sources">
       <h2>Steam sources</h2>
       {note && (
-        <p className="note" role="status">
+        <p className="status status--error" role="status">
           {note}
+          {page === null && (
+            <>
+              {" "}
+              <button type="button" className="quiet" disabled={busy} onClick={loadSources}>
+                {busy ? "Retrying…" : "Try again"}
+              </button>
+            </>
+          )}
         </p>
       )}
       {page === null && !note && <p className="empty">Loading Steam sources…</p>}

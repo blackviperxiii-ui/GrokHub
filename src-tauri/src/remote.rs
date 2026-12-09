@@ -16,7 +16,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -44,6 +44,20 @@ const REPLAY: usize = 4096;
 const STREAM_QUEUE: usize = REPLAY + 64;
 /// Sent instead of the missed frames when they are older than [`REPLAY`].
 pub const GAP_EVENT: &str = "remote://gap";
+/// Private local-first alert emitted on SSE when a Needs-you card opens or a run ends.
+pub const ALERT_EVENT: &str = "remote://alert";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAlert {
+    pub id: String,
+    /// `"needs_you"`, `"run_done"`, or `"run_error"`.
+    pub kind: String,
+    pub title: String,
+    pub body: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<String>,
+}
 /// How long the pairing code lasts with no paired browser calling, opening a
 /// stream or getting a chat event. Keep in step with `WEB_OFF_NOTE` in
 /// ui/src/WebAccess.tsx.
@@ -105,6 +119,7 @@ pub const WEB_COMMANDS: &[&str] = &[
     "slash_hits",
     "run_slash",
     "forget_memory_row",
+    "undo_forget_memory_row",
     "approve_memory_row",
     "set_memory_writes",
     "pause_memory_row",
@@ -148,7 +163,9 @@ pub const WEB_COMMANDS: &[&str] = &[
     "imagine_generate",
     "imagine_cancel",
     "imagine_image",
+    "imagine_thumb",
     "chat_picture",
+    "chat_picture_thumb",
     "chat_media",
     "save_chat_media_to_library",
     "list_chat_artifacts",
@@ -189,6 +206,9 @@ pub const WEB_COMMANDS: &[&str] = &[
     // Chips read and teach chip memory only; a tap acts on the page.
     "quick_chips",
     "chip_outcome",
+    // Scoped remote voice push-to-talk and bounded TTS reply audio.
+    "transcribe_remote",
+    "speak_remote",
 ];
 
 pub fn web_command(name: &str) -> bool {
@@ -199,6 +219,8 @@ pub fn web_command(name: &str) -> bool {
 pub enum Route {
     Hello,
     Events,
+    Remember,
+    Tts,
     Call(String),
     /// Companion endpoint proxied over loopback to `NodeHost` (`/node/v1/*`, never `/mcp/*`).
     Node(String),
@@ -224,7 +246,9 @@ pub fn route(method: &Method, url: &str) -> Route {
         return match (method, rest) {
             (Method::Get, "/hello") => Route::Hello,
             (Method::Get, "/events") => Route::Events,
-            (_, "/hello" | "/events") => Route::Wrong(405),
+            (Method::Post, "/remember") => Route::Remember,
+            (Method::Post, "/tts") => Route::Tts,
+            (_, "/hello" | "/events" | "/remember" | "/tts") => Route::Wrong(405),
             (Method::Post, _) => match rest.strip_prefix("/call/") {
                 Some(name) if !name.is_empty() => Route::Call(name.to_string()),
                 _ => Route::Wrong(404),
@@ -279,6 +303,17 @@ pub fn lan_ip() -> Option<IpAddr> {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct WebAccessTarget {
+    /// Network label, e.g. "LAN" or "Tailscale".
+    pub label: String,
+    /// Full pairing link with `#code=…`.
+    pub url: String,
+    /// One-scan QR code SVG (`nyx_core::msg_channels::qr_svg`).
+    pub qr_svg: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct WebAccessView {
     pub on: bool,
     /// Empty while off.
@@ -288,6 +323,84 @@ pub struct WebAccessView {
     /// SHA-256 of the HTTPS certificate, `AB:CD:…`, to compare with the
     /// browser's. Empty while off.
     pub fingerprint: String,
+    /// One-scan QR code SVG for the primary pairing target; empty while off.
+    #[serde(default)]
+    pub qr_svg: String,
+    /// Named pairing targets (LAN first, then Tailscale / other networks).
+    #[serde(default)]
+    pub targets: Vec<WebAccessTarget>,
+    /// Whether non-loopback LAN listeners are enabled in Settings (`allowLanListeners`).
+    #[serde(default)]
+    pub lan_allowed: bool,
+}
+
+const QR_MIN_PX: u32 = 220;
+
+/// Collects reachable LAN and overlay (`fleet_lan::is_other_network()`) IPs
+/// with human labels, keeping LAN first and Tailscale before other overlays.
+pub fn collect_target_ips(
+    default_lan: Option<IpAddr>,
+    ifaces: &[nyx_core::fleet_lan::NetIface],
+) -> Vec<(String, IpAddr)> {
+    let mut out: Vec<(String, IpAddr)> = Vec::new();
+    let pick = nyx_core::fleet_lan::pick_share_addresses(ifaces);
+    let primary = default_lan.or_else(|| {
+        pick.primary_ip
+            .as_deref()
+            .and_then(|s| s.parse::<IpAddr>().ok())
+    });
+    if let Some(ip) = primary {
+        if !ip.is_unspecified() && !ip.is_loopback() {
+            out.push(("LAN".to_string(), ip));
+        }
+    }
+    let mut overlays: Vec<(String, IpAddr)> = Vec::new();
+    for iface in ifaces {
+        if nyx_core::fleet_lan::is_hidden_adapter(&iface.name) {
+            continue;
+        }
+        let Some(label) = nyx_core::fleet_lan::is_other_network(&iface.name, &iface.ip) else {
+            continue;
+        };
+        let Ok(ip) = iface.ip.parse::<IpAddr>() else {
+            continue;
+        };
+        if ip.is_unspecified() || ip.is_loopback() {
+            continue;
+        }
+        if let IpAddr::V4(v4) = ip {
+            if v4.is_link_local() || v4.is_multicast() {
+                continue;
+            }
+        }
+        if out.iter().any(|(_, existing)| *existing == ip)
+            || overlays.iter().any(|(_, existing)| *existing == ip)
+        {
+            continue;
+        }
+        overlays.push((label.to_string(), ip));
+    }
+    overlays.sort_by_key(|(label, _)| if label == "Tailscale" { 0u8 } else { 1u8 });
+    out.extend(overlays);
+    out
+}
+
+/// Builds pairing targets with one-scan QR SVGs (`qrcode` crate via `qr_svg`).
+pub fn build_targets(
+    scheme: &str,
+    port: u16,
+    code: &str,
+    default_lan: Option<IpAddr>,
+    ifaces: &[nyx_core::fleet_lan::NetIface],
+) -> Vec<WebAccessTarget> {
+    collect_target_ips(default_lan, ifaces)
+        .into_iter()
+        .map(|(label, ip)| {
+            let url = link(scheme, ip, port, code);
+            let qr_svg = nyx_core::msg_channels::qr_svg(&url, QR_MIN_PX).unwrap_or_default();
+            WebAccessTarget { label, url, qr_svg }
+        })
+        .collect()
 }
 
 /// Runs a web command (one of [`WEB_COMMANDS`]) with its JSON arguments.
@@ -297,11 +410,15 @@ pub type Assets = Arc<dyn Fn(&str) -> Option<(Vec<u8>, String)> + Send + Sync>;
 
 struct Running {
     pairing: Shared,
+    /// Bind address for the active listener (`127.0.0.1` by default, `0.0.0.0` with LAN opt-in).
+    bind: IpAddr,
     /// The plain server's port: on loopback only when `front` serves the LAN.
     port: u16,
     server: Arc<Server>,
     /// The HTTPS front on the LAN, with its certificate's fingerprint.
     front: Option<(crate::remote_tls::Front, String)>,
+    /// Verified Tailscale MagicDNS hostname when Tailscale HTTPS is active.
+    tailscale_dns: Option<String>,
 }
 
 type Streams = Arc<Mutex<Hub>>;
@@ -335,7 +452,14 @@ impl Hub {
             self.log.pop_front();
         }
         self.log.push_back((self.last, text.clone()));
-        self.txs.retain(|tx| tx.try_send(text.clone()).is_ok());
+        self.txs.retain(|tx| match tx.try_send(text.clone()) {
+            Ok(()) => true,
+            Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                eprintln!("[remote] dropping slow SSE subscriber queue after full buffer");
+                false
+            }
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => false,
+        });
         !self.txs.is_empty()
     }
 
@@ -428,6 +552,12 @@ pub struct WebAccess {
     chats: Chats,
     /// Running companion host port on loopback, for browser companion proxy calls.
     companion_port: Arc<Mutex<Option<u16>>>,
+    /// Persisted revocable phone tokens ("Remember this phone").
+    remembered: Arc<Mutex<crate::remote_devices::RememberedStore>>,
+    /// Config directory where `web-access/remembered-phones.json` lives.
+    store_dir: Mutex<Option<PathBuf>>,
+    /// Deduplication set for emitted remote alert ids.
+    sent_alerts: Mutex<HashSet<String>>,
 }
 
 impl WebAccess {
@@ -440,12 +570,25 @@ impl WebAccess {
 
     /// Preferred origin for the running Web access listener, suitable for
     /// `NodeHost::set_allowed_origin`.
+    /// Effective bind IP for the running Web access listener, if active.
+    pub fn bind_ip(&self) -> Option<IpAddr> {
+        self.running
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|r| r.bind)
+    }
+
     pub fn primary_origin(&self) -> Option<String> {
         let running = self.running.lock().unwrap_or_else(|e| e.into_inner());
         let run = running.as_ref()?;
         match &run.front {
             Some((front, _)) => {
-                let host = lan_ip().unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+                let host = if run.bind.is_loopback() {
+                    IpAddr::V4(Ipv4Addr::LOCALHOST)
+                } else {
+                    lan_ip().unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST))
+                };
                 Some(format!("https://{}", SocketAddr::new(host, front.port)))
             }
             None => Some(format!(
@@ -455,6 +598,12 @@ impl WebAccess {
         }
     }
     pub fn view(&self) -> WebAccessView {
+        let store_lan_allowed = self
+            .store_dir
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_deref()
+            .is_some_and(nyx_core::fleet_lan::lan_bind_allowed);
         let running = self.running.lock().unwrap_or_else(|e| e.into_inner());
         match running.as_ref() {
             None => WebAccessView {
@@ -462,6 +611,9 @@ impl WebAccess {
                 code: String::new(),
                 links: Vec::new(),
                 fingerprint: String::new(),
+                qr_svg: String::new(),
+                targets: Vec::new(),
+                lan_allowed: store_lan_allowed,
             },
             Some(run) => {
                 let code = live(&run.pairing, &self.streams, &self.chats, Instant::now())
@@ -471,16 +623,57 @@ impl WebAccess {
                     Some((front, _)) => ("https", front.port),
                     None => ("http", run.port),
                 };
-                let mut links: Vec<String> = lan_ip()
-                    .map(|ip| link(lan.0, ip, lan.1, &code))
-                    .into_iter()
-                    .collect();
+                let mut targets = if run.bind.is_loopback() {
+                    Vec::new()
+                } else {
+                    let ifaces = nyx_core::fleet_lan::live_ifaces();
+                    build_targets(lan.0, lan.1, &code, lan_ip(), &ifaces)
+                };
+                if let Some(dns) = &run.tailscale_dns {
+                    let ts_url = format!("https://{dns}:{}/#code={code}", lan.1);
+                    let ts_qr =
+                        nyx_core::msg_channels::qr_svg(&ts_url, QR_MIN_PX).unwrap_or_default();
+                    let ts_target = WebAccessTarget {
+                        label: "Tailscale".to_string(),
+                        url: ts_url,
+                        qr_svg: ts_qr,
+                    };
+                    if let Some(existing) = targets.iter_mut().find(|t| t.label == "Tailscale") {
+                        *existing = ts_target;
+                    } else {
+                        targets.push(ts_target);
+                    }
+                }
+                let mut links: Vec<String> = targets.iter().map(|t| t.url.clone()).collect();
+                if let Some((front, _)) = &run.front {
+                    if run.bind.is_loopback() {
+                        links.push(link(
+                            "https",
+                            IpAddr::V4(Ipv4Addr::LOCALHOST),
+                            front.port,
+                            &code,
+                        ));
+                    }
+                }
                 links.push(link(
                     "http",
                     IpAddr::V4(Ipv4Addr::LOCALHOST),
                     run.port,
                     &code,
                 ));
+                let qr_svg = targets
+                    .first()
+                    .map(|t| t.qr_svg.clone())
+                    .or_else(|| {
+                        links.first().and_then(|url| {
+                            nyx_core::msg_channels::qr_svg(url, QR_MIN_PX)
+                                .inspect_err(|err| {
+                                    eprintln!("[remote] failed to render pairing QR SVG: {err}");
+                                })
+                                .ok()
+                        })
+                    })
+                    .unwrap_or_default();
                 WebAccessView {
                     on: true,
                     code,
@@ -490,6 +683,9 @@ impl WebAccess {
                         .as_ref()
                         .map(|(_, print)| print.clone())
                         .unwrap_or_default(),
+                    qr_svg,
+                    targets,
+                    lan_allowed: !run.bind.is_loopback() || store_lan_allowed,
                 }
             }
         }
@@ -509,6 +705,12 @@ impl WebAccess {
         {
             let mut running = self.running.lock().unwrap_or_else(|e| e.into_inner());
             if running.is_none() {
+                let store_dir = tls.map(Path::to_path_buf);
+                *self.store_dir.lock().unwrap_or_else(|e| e.into_inner()) = store_dir.clone();
+                if let Some(dir) = &store_dir {
+                    let loaded = crate::remote_devices::RememberedStore::load(dir);
+                    *self.remembered.lock().unwrap_or_else(|e| e.into_inner()) = loaded;
+                }
                 let plain = match tls {
                     Some(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
                     None => SocketAddr::new(bind, port),
@@ -516,17 +718,49 @@ impl WebAccess {
                 let server = Server::http(plain)
                     .map_err(|err| format!("Web access couldn't start on port {port}: {err}"))?;
                 let inner = server.server_addr().to_ip().unwrap_or(plain);
-                let front = match tls {
+                let target_ips: Vec<IpAddr> = if bind.is_loopback() {
+                    Vec::new()
+                } else {
+                    collect_target_ips(lan_ip(), &nyx_core::fleet_lan::live_ifaces())
+                        .into_iter()
+                        .map(|(_, ip)| ip)
+                        .collect()
+                };
+                let (front, tailscale_dns) = match tls {
                     Some(dir) => {
                         let mut hosts = vec!["localhost".to_string(), "127.0.0.1".to_string()];
-                        hosts.extend(lan_ip().map(|ip| ip.to_string()));
+                        for ip in &target_ips {
+                            let s = ip.to_string();
+                            if !hosts.contains(&s) {
+                                hosts.push(s);
+                            }
+                        }
                         let cert = crate::remote_tls::Cert::load_or_make(dir, &hosts)?;
                         let print = cert.fingerprint()?;
-                        let front =
-                            crate::remote_tls::serve(SocketAddr::new(bind, port), inner, &cert)?;
-                        Some((front, print))
+                        let ts_cert = if bind.is_loopback() {
+                            None
+                        } else {
+                            let ts = crate::fleet_remote::detect_tailscale();
+                            ts.running
+                                .then_some(ts.self_dns_name)
+                                .flatten()
+                                .map(|s| s.trim().trim_end_matches('.').to_string())
+                                .filter(|s| crate::remote_tls::valid_magic_dns(s))
+                                .and_then(|dns| {
+                                    crate::remote_tls::load_or_fetch_tailscale_cert(dir, &dns)
+                                        .map(|ts_cert| (dns, ts_cert))
+                                })
+                        };
+                        let front = crate::remote_tls::serve_sni(
+                            SocketAddr::new(bind, port),
+                            inner,
+                            &cert,
+                            ts_cert.as_ref().map(|(dns, c)| (dns.as_str(), c)),
+                        )?;
+                        let ts_dns = ts_cert.map(|(dns, _)| dns);
+                        (Some((front, print)), ts_dns)
                     }
-                    None => None,
+                    None => (None, None),
                 };
                 let port = inner.port();
                 let mut allowed_origins = vec![
@@ -537,9 +771,12 @@ impl WebAccess {
                     format!("http://localhost:{port}"),
                 ];
                 if let Some((front, _)) = &front {
-                    if let Some(ip) = lan_ip() {
+                    for ip in &target_ips {
                         allowed_origins
-                            .push(format!("https://{}", SocketAddr::new(ip, front.port)));
+                            .push(format!("https://{}", SocketAddr::new(*ip, front.port)));
+                    }
+                    if let Some(dns) = &tailscale_dns {
+                        allowed_origins.push(format!("https://{dns}:{}", front.port));
                     }
                     allowed_origins.push(format!("https://127.0.0.1:{}", front.port));
                     allowed_origins.push(format!("https://localhost:{}", front.port));
@@ -554,6 +791,8 @@ impl WebAccess {
                     assets,
                     companion_port: Arc::clone(&self.companion_port),
                     allowed_origins: Arc::new(allowed_origins),
+                    remembered: Arc::clone(&self.remembered),
+                    store_dir,
                 };
                 let accept = Arc::clone(&server);
                 std::thread::spawn(move || accept_loop(&accept, &job));
@@ -561,9 +800,11 @@ impl WebAccess {
                 std::thread::spawn(move || nudge_pool(&kick, inner));
                 *running = Some(Running {
                     pairing,
+                    bind,
                     port,
                     server,
                     front,
+                    tailscale_dns,
                 });
             }
         }
@@ -587,8 +828,42 @@ impl WebAccess {
             .clear();
     }
 
+    /// Emits a scoped `remote://alert` notification on active paired SSE streams.
+    /// Returns false if web access is off, already sent, or scoped to an unowned chat.
+    pub fn notify_alert(&self, alert: &RemoteAlert) -> bool {
+        if self
+            .running
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_none()
+        {
+            return false;
+        }
+        if let Some(chat) = alert.conversation_id.as_deref() {
+            if !chat.is_empty() && !self.owns(chat) {
+                return false;
+            }
+        }
+        {
+            let mut seen = self.sent_alerts.lock().unwrap_or_else(|e| e.into_inner());
+            if !seen.insert(alert.id.clone()) {
+                return false;
+            }
+            if seen.len() > 512 {
+                seen.clear();
+                seen.insert(alert.id.clone());
+            }
+        }
+        let payload = serde_json::to_value(alert).unwrap_or(Value::Null);
+        let mut streams = self.streams.lock().unwrap_or_else(|e| e.into_inner());
+        let delivered = streams.send(ALERT_EVENT, &payload);
+        drop(streams);
+        delivered
+    }
+
     /// Hands an event to every paired browser, and keeps it for a tab that
-    /// is reconnecting.
+    /// is reconnecting. Also emits scoped `remote://alert` frames for
+    /// Needs-you asks and completed runs on web-owned chats.
     pub fn broadcast(&self, event: &str, payload: &str) {
         let mut streams = self.streams.lock().unwrap_or_else(|e| e.into_inner());
         let payload: Value = serde_json::from_str(payload).unwrap_or(Value::Null);
@@ -602,6 +877,7 @@ impl WebAccess {
             return;
         }
         let delivered = streams.send(event, &payload);
+        let seq = streams.last;
         drop(streams);
         // A browser getting its chat's events is using the pairing.
         if delivered {
@@ -612,6 +888,11 @@ impl WebAccess {
                 .as_ref()
             {
                 run.pairing.lock().unwrap_or_else(|e| e.into_inner()).used = Instant::now();
+            }
+        }
+        if event == "chat://event" {
+            if let Some(alert) = chat_alert_from_event(chat, &payload["event"], seq) {
+                let _ = self.notify_alert(&alert);
             }
         }
     }
@@ -630,24 +911,77 @@ impl WebAccess {
                     Some((front, _)) => ("https", front.port),
                     None => ("http", run.port),
                 };
-                let lan = lan_ip()
-                    .map(|ip| format!("{scheme}://{}", SocketAddr::new(ip, port)))
-                    .unwrap_or_default();
+                let lan = if run.bind.is_loopback() {
+                    format!(
+                        "{scheme}://{}",
+                        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)
+                    )
+                } else {
+                    lan_ip()
+                        .map(|ip| format!("{scheme}://{}", SocketAddr::new(ip, port)))
+                        .unwrap_or_default()
+                };
                 (true, lan, browsers)
             }
         };
+        let remembered = self
+            .remembered
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .views();
         crate::remote_devices::DevicesView {
             computer: crate::remote_devices::computer_name(),
             on,
             lan,
             browsers,
+            remembered,
         }
     }
 
+    /// Revokes one remembered phone token immediately (`401`), persists the
+    /// removal, and drops active streams so the forgotten device disconnects.
+    pub fn forget_device(&self, id: &str) -> crate::remote_devices::DevicesView {
+        let removed = {
+            let mut rem = self.remembered.lock().unwrap_or_else(|e| e.into_inner());
+            let removed = rem.forget(id);
+            if removed {
+                if let Some(dir) = self
+                    .store_dir
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_deref()
+                {
+                    let _ = rem.save(dir);
+                }
+            }
+            removed
+        };
+        if removed {
+            self.streams
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+            self.chats.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        self.devices()
+    }
+
     /// Signs out every browser: a new pairing code, so the old one gets a
-    /// 401, every event stream ends and the browsers' chats are forgotten.
-    /// Web access stays on. Off: no change.
+    /// 401, clears all remembered phones, ends every event stream, and forgets
+    /// browsers' chats. Web access stays on. Off: still clears remembered phones.
     pub fn forget_all(&self) -> crate::remote_devices::DevicesView {
+        {
+            let mut rem = self.remembered.lock().unwrap_or_else(|e| e.into_inner());
+            rem.forget_all();
+            if let Some(dir) = self
+                .store_dir
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_deref()
+            {
+                let _ = rem.save(dir);
+            }
+        }
         if let Some(run) = self
             .running
             .lock()
@@ -694,6 +1028,8 @@ struct Job {
     assets: Assets,
     companion_port: Arc<Mutex<Option<u16>>>,
     allowed_origins: Arc<Vec<String>>,
+    remembered: Arc<Mutex<crate::remote_devices::RememberedStore>>,
+    store_dir: Option<PathBuf>,
 }
 
 impl Job {
@@ -732,6 +1068,8 @@ fn accept_loop(server: &Server, job: &Job) {
             assets: Arc::clone(&job.assets),
             companion_port: Arc::clone(&job.companion_port),
             allowed_origins: Arc::clone(&job.allowed_origins),
+            remembered: Arc::clone(&job.remembered),
+            store_dir: job.store_dir.clone(),
         };
         std::thread::spawn(move || handle(req, &job, slot));
     }
@@ -780,17 +1118,27 @@ fn handle(mut req: Request, job: &Job, slot: Slot) {
         .map(|h| h.value.as_str().to_string())
         .unwrap_or_default();
     let now = Instant::now();
-    let paired = {
+    let now_ms = nyx_core::now_ms();
+    let (paired_code, remembered_hit) = {
         let mut live = live(&job.pairing, &job.streams, &job.chats, now);
-        let paired = live.admit(auth.as_deref(), now);
-        if paired {
-            live.browsers.saw(&agent, nyx_core::now_ms());
+        let by_code = live.admit(auth.as_deref(), now);
+        let by_remembered = if !by_code {
+            job.remembered
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .admit(auth.as_deref(), now_ms)
+        } else {
+            None
+        };
+        if by_code || by_remembered.is_some() {
+            live.browsers.saw(&agent, now_ms);
         }
-        paired
+        (by_code, by_remembered.is_some())
     };
+    let paired = paired_code || remembered_hit;
     match route(req.method(), req.url()) {
         Route::Hello => send_json(req, 200, &json!({ "kind": KIND, "version": VERSION })),
-        Route::Events if !paired => refuse(req),
+        Route::Events | Route::Remember | Route::Tts if !paired => refuse(req),
         Route::Events => {
             // A stream lasts as long as the tab; it doesn't hold a call's place.
             drop(slot);
@@ -800,6 +1148,78 @@ fn handle(mut req: Request, job: &Job, slot: Slot) {
                 .find(|h| h.field.equiv("Last-Event-ID"))
                 .and_then(|h| h.value.as_str().trim().parse::<u64>().ok());
             stream(req, &job.streams, since);
+        }
+        Route::Remember => {
+            let mut body = Vec::new();
+            let _ = req.as_reader().take(4096).read_to_end(&mut body);
+            let custom_agent = serde_json::from_slice::<Value>(&body)
+                .ok()
+                .and_then(|v| v["name"].as_str().map(|s| s.trim().to_string()))
+                .filter(|s| !s.is_empty());
+            if remembered_hit && !paired_code {
+                return send_json(req, 200, &json!({ "ok": true, "alreadyRemembered": true }));
+            }
+            let agent_str = custom_agent.unwrap_or_else(|| agent.clone());
+            let mut rem = job.remembered.lock().unwrap_or_else(|e| e.into_inner());
+            let (record, token) = rem.remember(&agent_str, now_ms);
+            let view = crate::remote_devices::RememberedDeviceView {
+                id: record.id,
+                name: record.name,
+                paired_at: record.paired_at,
+                last_used: record.last_used,
+            };
+            if let Some(dir) = &job.store_dir {
+                if let Err(err) = rem.save(dir) {
+                    return send_json(req, 500, &json!({ "ok": false, "error": err }));
+                }
+            }
+            send_json(
+                req,
+                200,
+                &json!({ "ok": true, "token": token, "device": view }),
+            );
+        }
+        Route::Tts => {
+            let mut body = Vec::new();
+            let read = req.as_reader().take(16 * 1024 + 1).read_to_end(&mut body);
+            if read.is_err() || body.len() > 16 * 1024 {
+                return send_json(
+                    req,
+                    413,
+                    &json!({ "ok": false, "error": "That TTS request is too big." }),
+                );
+            }
+            let Ok(args) = serde_json::from_slice::<Value>(&body) else {
+                return send_json(req, 400, &json!({ "ok": false, "error": "Bad TTS JSON." }));
+            };
+            match (job.dispatch)("speak_remote", args) {
+                Ok(spoken) => {
+                    use base64::Engine as _;
+                    let mime = spoken["mime"].as_str().unwrap_or("audio/mpeg");
+                    let audio_b64 = spoken["audio"].as_str().unwrap_or_default();
+                    let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(audio_b64)
+                    else {
+                        return send_json(
+                            req,
+                            500,
+                            &json!({ "ok": false, "error": "Malformed speech audio." }),
+                        );
+                    };
+                    let mut res = Response::from_data(bytes).with_status_code(200);
+                    for (name, value) in [
+                        ("Content-Type", mime),
+                        ("Cache-Control", "no-store"),
+                        ("X-Content-Type-Options", "nosniff"),
+                        ("Referrer-Policy", "no-referrer"),
+                    ] {
+                        if let Some(h) = header(name, value) {
+                            res.add_header(h);
+                        }
+                    }
+                    let _ = req.respond(res);
+                }
+                Err(error) => send_json(req, 400, &json!({ "ok": false, "error": error })),
+            }
         }
         Route::Call(_) if !paired => refuse(req),
         Route::Call(command) => {
@@ -1052,6 +1472,60 @@ fn send_json(req: Request, status: u16, body: &Value) {
     );
 }
 
+fn chat_alert_from_event(chat: &str, event: &Value, seq: u64) -> Option<RemoteAlert> {
+    let kind = event["kind"].as_str()?;
+    match kind {
+        "permission" => {
+            let call_id = event["id"].as_str().unwrap_or_default();
+            let title = event["title"].as_str().unwrap_or("Approval needed");
+            let action = event["action"].as_str().unwrap_or("");
+            Some(RemoteAlert {
+                id: format!("perm:{chat}:{call_id}"),
+                kind: "needs_you".to_string(),
+                title: format!("Needs you: {title}"),
+                body: action.to_string(),
+                conversation_id: Some(chat.to_string()),
+            })
+        }
+        "elicit" => {
+            let call_id = event["id"].as_str().unwrap_or_default();
+            let title = event["title"].as_str().unwrap_or("Input needed");
+            let message = event["message"].as_str().unwrap_or("");
+            Some(RemoteAlert {
+                id: format!("elicit:{chat}:{call_id}"),
+                kind: "needs_you".to_string(),
+                title: format!("Needs you: {title}"),
+                body: message.to_string(),
+                conversation_id: Some(chat.to_string()),
+            })
+        }
+        "done" => {
+            let stop = event["stop"].as_str().unwrap_or("");
+            if stop == "cancelled" || stop == crate::agent::HALTED {
+                return None;
+            }
+            Some(RemoteAlert {
+                id: format!("done:{chat}:{seq}"),
+                kind: "run_done".to_string(),
+                title: "Reply finished".to_string(),
+                body: "Response is ready.".to_string(),
+                conversation_id: Some(chat.to_string()),
+            })
+        }
+        "error" => {
+            let msg = event["message"].as_str().unwrap_or("Run failed.");
+            Some(RemoteAlert {
+                id: format!("err:{chat}:{seq}"),
+                kind: "run_error".to_string(),
+                title: "Reply failed".to_string(),
+                body: msg.to_string(),
+                conversation_id: Some(chat.to_string()),
+            })
+        }
+        _ => None,
+    }
+}
+
 fn refuse(req: Request) {
     send_json(
         req,
@@ -1084,16 +1558,23 @@ fn page(req: Request, path: &str, assets: &Assets) {
     // An unknown path is the app's own route: the page handles it.
     let found = assets(file).or_else(|| assets("index.html"));
     match found {
-        Some((bytes, mime)) => send(
-            req,
-            200,
-            bytes,
-            &mime,
-            &[
-                ("Content-Security-Policy", PAGE_CSP),
-                ("X-Frame-Options", "DENY"),
-            ],
-        ),
+        Some((bytes, mime)) => {
+            let content_type = if file.ends_with(".webmanifest") {
+                "application/manifest+json; charset=utf-8"
+            } else {
+                &mime
+            };
+            send(
+                req,
+                200,
+                bytes,
+                content_type,
+                &[
+                    ("Content-Security-Policy", PAGE_CSP),
+                    ("X-Frame-Options", "DENY"),
+                ],
+            );
+        }
         None => send_json(
             req,
             404,
@@ -1214,6 +1695,8 @@ mod tests {
             "set_update_channel",
             "check_shell_update",
             "install_shell_update",
+            "get_shell_update_phase",
+            "restart_shell_update",
         ] {
             assert!(!web_command(name), "{name} must stay on the desktop");
         }
@@ -1298,6 +1781,7 @@ mod tests {
             "get_memory",
             "edit_memory_row",
             "forget_memory_row",
+            "undo_forget_memory_row",
             "approve_memory_row",
             "set_memory_writes",
             "pause_memory_row",
@@ -1326,7 +1810,9 @@ mod tests {
             "imagine_generate",
             "imagine_cancel",
             "imagine_image",
+            "imagine_thumb",
             "chat_picture",
+            "chat_picture_thumb",
             "get_skills",
             "nyx_look",
             "get_queue",
@@ -1628,7 +2114,7 @@ mod tests {
     /// its own handler list, so a new one is refused the day it is added.
     #[test]
     fn only_the_reviewed_commands_are_on_the_web_list() {
-        const REVIEWED: [&str; 107] = [
+        const REVIEWED: [&str; 112] = [
             "add_automation",
             "add_memory",
             "add_personal_fact",
@@ -1640,6 +2126,7 @@ mod tests {
             "cancel_chat",
             "chat_media",
             "chat_picture",
+            "chat_picture_thumb",
             "check_connectors",
             "chip_outcome",
             "close_chat",
@@ -1675,6 +2162,7 @@ mod tests {
             "imagine_cancel",
             "imagine_generate",
             "imagine_image",
+            "imagine_thumb",
             "list_automation_blueprints",
             "list_automations",
             "list_chat_artifacts",
@@ -1723,10 +2211,13 @@ mod tests {
             "set_memory_writes",
             "sign_out_connector",
             "slash_hits",
+            "speak_remote",
             "stage_attachment",
             "steer_chat",
             "stop_task",
             "tidy_memory_ledger",
+            "transcribe_remote",
+            "undo_forget_memory_row",
             "workboard_act",
             "workboard_add",
             "workboard_delete_archived",
@@ -1833,6 +2324,7 @@ mod tests {
             "open_data_folder",
             "open_files_folder",
             "change_files_folder",
+            "pick_folder",
             "get_storage",
             "storage_reset",
             "storage_bring_over",
@@ -2617,6 +3109,445 @@ mod tests {
         );
 
         access.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn targets_include_lan_and_tailscale_qr_svgs_and_hide_virtual_adapters() {
+        let ifaces = vec![
+            nyx_core::fleet_lan::NetIface {
+                name: "Ethernet".into(),
+                ip: "192.168.1.42".into(),
+                has_gateway: true,
+            },
+            nyx_core::fleet_lan::NetIface {
+                name: "Tailscale".into(),
+                ip: "100.104.28.72".into(),
+                has_gateway: false,
+            },
+            nyx_core::fleet_lan::NetIface {
+                name: "vEthernet (WSL)".into(),
+                ip: "172.20.0.1".into(),
+                has_gateway: false,
+            },
+        ];
+        let targets = build_targets("https", PORT, "pair-code-123", None, &ifaces);
+        assert_eq!(targets.len(), 2);
+        assert_eq!(targets[0].label, "LAN");
+        assert_eq!(
+            targets[0].url,
+            "https://192.168.1.42:4620/#code=pair-code-123"
+        );
+        assert!(targets[0].qr_svg.contains("<svg"), "LAN QR must be SVG");
+        assert_eq!(targets[1].label, "Tailscale");
+        assert_eq!(
+            targets[1].url,
+            "https://100.104.28.72:4620/#code=pair-code-123"
+        );
+        assert!(
+            targets[1].qr_svg.contains("<svg"),
+            "Tailscale QR must be SVG"
+        );
+        assert!(!targets.iter().any(|t| t.url.contains("172.20.0.1")));
+    }
+
+    #[test]
+    fn manifest_webmanifest_is_served_with_manifest_mime_type() {
+        let access = WebAccess::default();
+        let assets: Assets = Arc::new(|path| {
+            (path == "manifest.webmanifest").then(|| {
+                (
+                    br#"{"name":"Nyx Agent"}"#.to_vec(),
+                    "application/octet-stream".into(),
+                )
+            })
+        });
+        let view = access
+            .start(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                0,
+                None,
+                Arc::new(|_, _| Ok(Value::Null)),
+                assets,
+            )
+            .expect("starts");
+        let port: u16 = view
+            .links
+            .last()
+            .and_then(|l| l.strip_prefix("http://127.0.0.1:"))
+            .and_then(|l| l.split('/').next())
+            .and_then(|p| p.parse().ok())
+            .expect("port");
+        let mut sock = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        write!(
+            sock,
+            "GET /manifest.webmanifest HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+        )
+        .expect("write");
+        let mut resp = String::new();
+        sock.read_to_string(&mut resp).expect("read");
+        assert!(
+            resp.starts_with("HTTP/1.1 200") || resp.starts_with("HTTP/1.0 200"),
+            "{resp}"
+        );
+        assert!(
+            resp.to_ascii_lowercase()
+                .contains("content-type: application/manifest+json; charset=utf-8"),
+            "{resp}"
+        );
+        assert!(resp.contains(r#"{"name":"Nyx Agent"}"#), "{resp}");
+        access.stop();
+    }
+
+    #[test]
+    fn remembered_phone_token_survives_idle_and_restart_scoped_and_revocable() {
+        assert!(
+            !web_command("forget_device"),
+            "forget_device must stay desktop-only"
+        );
+        assert!(
+            !web_command("forget_all_devices"),
+            "forget_all_devices must stay desktop-only"
+        );
+        assert!(
+            !web_command("get_devices"),
+            "get_devices must stay desktop-only"
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "grokhub-remembered-e2e-{}-{}",
+            std::process::id(),
+            nyx_core::now_ms()
+        ));
+        let dispatch: Dispatch = Arc::new(|command, _| match command {
+            "get_settings" => Ok(json!({ "model": "grok-4.7" })),
+            other => Ok(json!({ "cmd": other })),
+        });
+        let assets: Assets = Arc::new(|_| None);
+
+        let access = WebAccess::default();
+        let view = access
+            .start(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                0,
+                Some(&dir),
+                Arc::clone(&dispatch),
+                Arc::clone(&assets),
+            )
+            .expect("starts");
+        let port: u16 = view
+            .links
+            .last()
+            .and_then(|l| l.strip_prefix("http://127.0.0.1:"))
+            .and_then(|l| l.split('/').next())
+            .and_then(|p| p.parse().ok())
+            .expect("loopback port");
+
+        // Exchange short-lived code for a persistent remembered phone token.
+        let mut sock = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        write!(
+            sock,
+            "POST /remote/v1/remember HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\nUser-Agent: {FIREFOX_ANDROID}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}",
+            view.code
+        )
+        .expect("send remember");
+        let mut resp = String::new();
+        sock.read_to_string(&mut resp).expect("read remember");
+        let body: Value =
+            serde_json::from_str(resp.split("\r\n\r\n").nth(1).unwrap()).expect("json");
+        assert_eq!(body["ok"], json!(true), "{body}");
+        let token = body["token"].as_str().expect("token").to_string();
+        assert!(token.starts_with("nyxp_"));
+        let device_id = body["device"]["id"]
+            .as_str()
+            .expect("device id")
+            .to_string();
+
+        // Simulate 30m+ idle code rotation on the server: short code stops working, remembered token works.
+        {
+            let guard = access.running.lock().unwrap();
+            let run = guard.as_ref().unwrap();
+            let mut p = run.pairing.lock().unwrap();
+            assert!(p.renew_if_idle(Instant::now() + IDLE + Duration::from_secs(60)));
+            assert_ne!(p.code, view.code);
+        }
+        assert_eq!(
+            call_as(port, "get_settings", &view.code, FIREFOX_ANDROID, "").0,
+            401
+        );
+        assert_eq!(
+            call_as(port, "get_settings", &token, FIREFOX_ANDROID, "").0,
+            200
+        );
+
+        // Remembered token is strictly scoped to WEB_COMMANDS.
+        let (status, denied) = call_as(port, "halt_desktop", &token, FIREFOX_ANDROID, "");
+        assert_eq!(status, 200);
+        assert_eq!(denied["ok"], json!(false));
+        let (status, denied_forget) = call_as(port, "forget_device", &token, FIREFOX_ANDROID, "");
+        assert_eq!(status, 200);
+        assert_eq!(denied_forget["ok"], json!(false));
+
+        // Simulate full WebAccess stop & restart on the same dir: remembered token still authenticates.
+        access.stop();
+        let restarted = WebAccess::default();
+        let view2 = restarted
+            .start(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                0,
+                Some(&dir),
+                dispatch,
+                assets,
+            )
+            .expect("restarts");
+        let port2: u16 = view2
+            .links
+            .last()
+            .and_then(|l| l.strip_prefix("http://127.0.0.1:"))
+            .and_then(|l| l.split('/').next())
+            .and_then(|p| p.parse().ok())
+            .expect("loopback port 2");
+        assert_eq!(restarted.devices().remembered.len(), 1);
+        assert_eq!(
+            call_as(port2, "get_settings", &token, FIREFOX_ANDROID, "").0,
+            200
+        );
+
+        // Forget immediately revokes (401) and clears from disk.
+        let after = restarted.forget_device(&device_id);
+        assert!(after.remembered.is_empty());
+        assert_eq!(
+            call_as(port2, "get_settings", &token, FIREFOX_ANDROID, "").0,
+            401
+        );
+
+        restarted.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn voice_ptt_and_tts_stream_enforce_scoping_and_bounds() {
+        assert!(web_command("transcribe_remote"));
+        assert!(web_command("speak_remote"));
+
+        let access = WebAccess::default();
+        let dispatch: Dispatch = Arc::new(|command, args| match command {
+            "transcribe_remote" => {
+                let wav = args["wav"].as_str().unwrap_or("");
+                if wav.len() / 4 * 3 > crate::voice::REMOTE_WAV_MAX + 3 {
+                    Err(crate::voice::TOO_BIG.into())
+                } else {
+                    Ok(json!({ "words": "hello from phone", "line": null }))
+                }
+            }
+            "speak_remote" => {
+                use base64::Engine as _;
+                let text = args["text"].as_str().unwrap_or("");
+                if text.trim().is_empty() {
+                    return Err("Nothing to speak.".into());
+                }
+                Ok(json!({
+                    "mime": "audio/wav",
+                    "audio": base64::engine::general_purpose::STANDARD.encode(b"RIFFdemo"),
+                    "line": null
+                }))
+            }
+            _ => Err(format!("unexpected {command}")),
+        });
+        let view = access
+            .start(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                0,
+                None,
+                dispatch,
+                Arc::new(|_| None),
+            )
+            .expect("starts");
+        let port: u16 = view
+            .links
+            .last()
+            .and_then(|l| l.strip_prefix("http://127.0.0.1:"))
+            .and_then(|l| l.split('/').next())
+            .and_then(|p| p.parse().ok())
+            .expect("port");
+
+        // Unauthenticated /remote/v1/tts is refused (401).
+        let unauth_body = r#"{"text":"hi"}"#;
+        let mut unauth = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        write!(
+            unauth,
+            "POST /remote/v1/tts HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{unauth_body}",
+            unauth_body.len()
+        )
+        .unwrap();
+        let mut unauth_resp = String::new();
+        unauth.read_to_string(&mut unauth_resp).unwrap();
+        assert!(unauth_resp.starts_with("HTTP/1.1 401") || unauth_resp.starts_with("HTTP/1.0 401"));
+
+        // Authenticated /remote/v1/tts returns audio bytes cleanly.
+        let body = r#"{"text":"hello phone","conversationId":"c-phone"}"#;
+        let mut tts = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        write!(
+            tts,
+            "POST /remote/v1/tts HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            view.code,
+            body.len()
+        )
+        .unwrap();
+        let mut raw = Vec::new();
+        tts.read_to_end(&mut raw).unwrap();
+        let raw_text = String::from_utf8_lossy(&raw);
+        assert!(raw_text.contains("HTTP/1.1 200") || raw_text.contains("HTTP/1.0 200"));
+        assert!(raw_text
+            .to_ascii_lowercase()
+            .contains("content-type: audio/wav"));
+        assert!(raw_text.ends_with("RIFFdemo"));
+
+        // Scoped transcribe_remote works when paired and rejects oversized WAV payloads.
+        let (st_ok, ok_json) = call_as(
+            port,
+            "transcribe_remote",
+            &view.code,
+            FIREFOX_ANDROID,
+            r#"{"wav":"UklGRg==","conversationId":"c-phone"}"#,
+        );
+        assert_eq!(st_ok, 200);
+        assert_eq!(ok_json["ok"], json!(true));
+        assert_eq!(ok_json["value"]["words"], json!("hello from phone"));
+
+        // Exceeding MAX_BODY triggers 413 Request Too Large before dispatch.
+        let huge = format!(r#"{{"wav":"{}"}}"#, "A".repeat(MAX_BODY + 64));
+        let (st_big, _) = call_as(
+            port,
+            "transcribe_remote",
+            &view.code,
+            FIREFOX_ANDROID,
+            &huge,
+        );
+        assert_eq!(st_big, 413);
+
+        access.stop();
+    }
+
+    #[test]
+    fn needs_you_and_run_done_emit_scoped_remote_alerts_over_sse() {
+        let access = WebAccess::default();
+        let view = access
+            .start(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                0,
+                None,
+                Arc::new(|_, _| Ok(Value::Null)),
+                Arc::new(|_| None),
+            )
+            .expect("starts");
+        let port: u16 = view
+            .links
+            .last()
+            .and_then(|l| l.strip_prefix("http://127.0.0.1:"))
+            .and_then(|l| l.split('/').next())
+            .and_then(|p| p.parse().ok())
+            .expect("port");
+
+        access.adopt("web-chat-1");
+        let mut sock = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        let _ = sock.set_read_timeout(Some(Duration::from_secs(5)));
+        write!(
+            sock,
+            "GET /remote/v1/events HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\n\r\n",
+            view.code
+        )
+        .unwrap();
+        let mut lines = BufReader::new(sock);
+        let mut line = String::new();
+        while line != ": open\n" {
+            line.clear();
+            lines.read_line(&mut line).expect("sse open");
+        }
+
+        // Desktop-only chat event must NOT emit a remote alert.
+        access.broadcast(
+            "chat://event",
+            &json!({
+                "conversationId": "desktop-private",
+                "event": { "kind": "permission", "id": "p0", "title": "Secret", "action": "ls" }
+            })
+            .to_string(),
+        );
+        assert!(!access.notify_alert(&RemoteAlert {
+            id: "perm:desktop-private:p0".into(),
+            kind: "needs_you".into(),
+            title: "Needs you".into(),
+            body: "Secret".into(),
+            conversation_id: Some("desktop-private".into()),
+        }));
+
+        // Web-owned chat Needs-you permission card DOES emit remote://alert.
+        access.broadcast(
+            "chat://event",
+            &json!({
+                "conversationId": "web-chat-1",
+                "event": { "kind": "permission", "id": "p1", "title": "Run shell", "action": "npm test" }
+            })
+            .to_string(),
+        );
+        // Web-owned chat Done emits run_done alert.
+        access.broadcast(
+            "chat://event",
+            &json!({
+                "conversationId": "web-chat-1",
+                "event": { "kind": "done", "stop": "end_turn" }
+            })
+            .to_string(),
+        );
+
+        let mut collected = String::new();
+        while !collected.contains("run_done") {
+            line.clear();
+            lines.read_line(&mut line).expect("sse frame");
+            collected.push_str(&line);
+        }
+        assert!(collected.contains("remote://alert"));
+        assert!(collected.contains("needs_you"));
+        assert!(collected.contains("Run shell"));
+        assert!(collected.contains("run_done"));
+        assert!(!collected.contains("desktop-private"));
+
+        access.stop();
+    }
+
+    #[test]
+    fn loopback_bind_serves_locally_and_stops_cleanly() {
+        let dir = std::env::temp_dir().join(format!("nyx-web-loopback-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let access = WebAccess::default();
+        assert_eq!(access.bind_ip(), None);
+        let dispatch: Dispatch = Arc::new(|_, _| Ok(json!({})));
+        let assets: Assets = Arc::new(|_| None);
+        let view = access
+            .start(
+                nyx_core::fleet_lan::bind_ip_for(&dir),
+                0,
+                Some(&dir),
+                dispatch,
+                assets,
+            )
+            .expect("start loopback web access");
+
+        assert!(view.on);
+        assert!(!view.lan_allowed);
+        assert_eq!(access.bind_ip(), Some(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        assert!(
+            view.links.iter().all(|l| l.contains("127.0.0.1")),
+            "loopback bind must not advertise LAN URLs: {:?}",
+            view.links
+        );
+
+        access.stop();
+        assert_eq!(access.bind_ip(), None);
+        assert!(!access.view().on);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

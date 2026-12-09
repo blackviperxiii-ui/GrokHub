@@ -1,5 +1,6 @@
 import { Component, type ErrorInfo, type ReactNode } from "react";
 import { reportError } from "../../api";
+import { APP_ERROR_MESSAGE, ErrorCard } from "../page-boundary/ErrorCard";
 
 type Props = { children: ReactNode; label?: string };
 type State = { error: Error | null };
@@ -23,12 +24,11 @@ export class ErrorBoundary extends Component<Props, State> {
   render(): ReactNode {
     if (this.state.error) {
       return (
-        <div className="error-boundary" role="alert" aria-label={this.props.label ?? "UI error"}>
-          <p>Something broke in this pane. It was logged under Settings → Error reports.</p>
-          <button type="button" onClick={() => this.setState({ error: null })}>
-            Try again
-          </button>
-        </div>
+        <ErrorCard
+          message={APP_ERROR_MESSAGE}
+          className="card error-boundary"
+          label={this.props.label ?? "UI error"}
+        />
       );
     }
     return this.props.children;
