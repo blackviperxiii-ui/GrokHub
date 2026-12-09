@@ -1,1 +1,0 @@
-- Catalog: correct the measured GPU speed of `gpt-oss-120b-heretic-v2-mxfp4` and `qwen3.8-flash-next-abliterated-iq4_xs` to 10 tok/s each (Vulkan llama.cpp on a 16 GB-VRAM GPU); catalog version 11.

@@ -113,8 +113,8 @@ pub fn bearer(store: &dyn OAuthAccountStore) -> Result<Option<String>, String> {
         Ok((false, _)) => return Err(IMAGINE_SIGN_IN_AGAIN.into()),
         Err(CallError::NoAnswer(e) | CallError::Other(e)) => return Err(e),
     };
-    let next = parse_token_json(&v, nyx_core::now_ms())
-        .map_err(|_| IMAGINE_SIGN_IN_AGAIN.to_string())?;
+    let next =
+        parse_token_json(&v, nyx_core::now_ms()).map_err(|_| IMAGINE_SIGN_IN_AGAIN.to_string())?;
     let merged = merge_imagine_refresh(&tokens, imagine_tokens_from_xai(&next));
     store.save_account(XAI_OAUTH_ACCOUNT, &merged)?;
     Ok(Some(merged.access_token))

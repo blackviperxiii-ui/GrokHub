@@ -11,6 +11,7 @@ const api = vi.hoisted(() => ({
 }));
 
 vi.mock("./api", () => api);
+vi.mock("./SelfImprove", () => ({ SelfImprove: () => null }));
 
 import {
   AUTOCOMPLETE_NOTE,
@@ -87,7 +88,7 @@ describe("Behavior", () => {
     expect(screen.getByText(LANE_NOTE)).toBeInTheDocument();
     await userEvent.selectOptions(lane, "life");
     expect(api.saveBehavior).toHaveBeenLastCalledWith(true, { ...OFF, lane: "life" });
-    expect(await screen.findByText("Saved.")).toBeInTheDocument();
+    expect(await screen.findByText("Suggestions preference saved")).toBeInTheDocument();
     expect(screen.getByLabelText("Suggestions lean toward")).toHaveValue("life");
   });
 
@@ -143,7 +144,7 @@ describe("Behavior", () => {
     await userEvent.type(screen.getByLabelText("Quiet hours end"), "07:00");
     await userEvent.click(screen.getByRole("button", { name: "Save quiet hours" }));
     expect(api.saveBehavior).toHaveBeenLastCalledWith(true, { ...OFF, quietStart: "22:00", quietEnd: "07:00" });
-    expect(await screen.findByText("Quiet hours saved.")).toBeInTheDocument();
+    expect(await screen.findByText("Quiet hours saved")).toBeInTheDocument();
     expect(screen.queryByLabelText(/in the tray/)).toBeNull();
   });
 
@@ -191,13 +192,56 @@ describe("Behavior", () => {
     expect(screen.queryByRole("button", { name: "Add rule" })).toBeNull();
   });
 
-  it("counts the controls it keeps: 8 with the tray, no dock", async () => {
+  it("counts the controls it keeps and verifies the split groups, settings key set, and defaults", async () => {
+    api.saveBehavior.mockResolvedValueOnce(page({ autocomplete: true }));
     render(<Behavior tray />);
     await screen.findByLabelText("Sentence autocomplete");
+
+    expect(screen.getByRole("heading", { name: "Chat & writing" })).toBeVisible();
+    expect(screen.getByRole("heading", { name: "Notifications & quiet hours" })).toBeVisible();
+    expect(screen.getByRole("heading", { name: "Housekeeping (automatic)" })).toBeVisible();
+    expect(screen.queryByRole("region", { name: "Action backups" })).toBeNull();
+
     expect(screen.getAllByRole("switch")).toHaveLength(4);
-    expect(screen.getAllByRole("combobox")).toHaveLength(1);
+    expect(screen.getAllByRole("combobox")).toHaveLength(2);
+    expect(screen.getByRole("combobox", { name: "Activity log" })).toHaveValue("all");
     expect(screen.getByLabelText("Quiet hours start")).toBeVisible();
     expect(screen.getByLabelText("Quiet hours end")).toBeVisible();
     expect(screen.getByRole("button", { name: "Save quiet hours" })).toBeVisible();
+
+    await userEvent.click(screen.getByLabelText("Sentence autocomplete"));
+    const [savedTray, savedBehavior] = api.saveBehavior.mock.calls[0];
+    expect(savedTray).toBe(true);
+    expect(Object.keys(savedBehavior).sort()).toEqual([
+      "autocomplete",
+      "composerGlow",
+      "lane",
+      "quietEnd",
+      "quietStart",
+      "suggestions",
+    ]);
+    expect(savedBehavior).toEqual({
+      autocomplete: true,
+      composerGlow: false,
+      lane: "coding",
+      quietEnd: "",
+      quietStart: "",
+      suggestions: true,
+    });
+    expect(await screen.findByText("Sentence autocomplete saved")).toBeVisible();
+  });
+
+  it("shows a named toast on toggle and an inline alert error when saving fails", async () => {
+    api.saveBehavior
+      .mockResolvedValueOnce(page({ composerGlow: true }))
+      .mockRejectedValueOnce(new Error("settings file is locked"));
+    render(<Behavior tray />);
+
+    await userEvent.click(await screen.findByLabelText("Composer glow"));
+    expect(await screen.findByText("Composer glow saved")).toBeVisible();
+
+    await userEvent.click(screen.getByLabelText("Sentence autocomplete"));
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("settings file is locked");
   });
 });

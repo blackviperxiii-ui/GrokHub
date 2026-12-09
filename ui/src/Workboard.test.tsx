@@ -35,6 +35,11 @@ const api = vi.hoisted(() => ({
   workboardPlaybook:
     vi.fn<(id: string, playbook: string, name: string) => Promise<BoardWork>>(),
   workboardRecur: vi.fn<(id: string, choice: number) => Promise<BoardPage>>(),
+  workboardSay: vi.fn(),
+  sendChat: vi.fn(),
+  cancelChat: vi.fn(),
+  loadChat: vi.fn(),
+  onChatEvent: vi.fn(),
   getPlaybooks: vi.fn<() => Promise<PlaybookPage>>(),
   getSessionsBoard: vi.fn(),
   sessionsBoardStamp: vi.fn(),
@@ -49,10 +54,6 @@ const api = vi.hoisted(() => ({
 
 vi.mock("./api", () => api);
 vi.mock("./Chat", () => ({ newConversationId: () => "shell-new" }));
-vi.mock("./WorkboardChat", async (actual) => ({
-  ...(await actual<typeof import("./WorkboardChat")>()),
-  CardChat: () => null,
-}));
 vi.mock("./SessionsBoard", () => ({
   SessionsBoard: () => <div aria-label="Sessions board">Sessions stub</div>,
 }));
@@ -158,6 +159,11 @@ function inCard(name: string) {
   return within(screen.getByRole("listitem", { name }));
 }
 
+async function openMore(cardName: string) {
+  await userEvent.click(inCard(cardName).getByRole("button", { name: "More" }));
+  return within(screen.getByRole("menu", { name: "More actions" }));
+}
+
 /** The page's own note line. A drag adds a screen-reader live region that also has role status. */
 function statusNote() {
   const note = screen.getAllByRole("status").find((el) => el.tagName === "P");
@@ -247,6 +253,8 @@ describe("Workboard", () => {
     for (const fn of Object.values(api))
       if (typeof fn === "function") fn.mockReset();
     api.workboardStamp.mockResolvedValue(1);
+    api.loadChat.mockResolvedValue({ id: "", title: "", lines: [], earlier: 0 });
+    api.onChatEvent.mockResolvedValue(() => {});
   });
   afterEach(() => {
     vi.useRealTimers();
@@ -266,6 +274,23 @@ describe("Workboard", () => {
     expect(screen.queryByRole("button", { name: "Add card" })).toBeNull();
     await userEvent.click(screen.getByRole("tab", { name: "Cards" }));
     expect(await screen.findByRole("button", { name: "Add card" })).toBeInTheDocument();
+  });
+
+  it("moves Board kind with Arrow / Home / End", async () => {
+    api.getWorkboard.mockResolvedValue(board({}));
+    render(<Workboard onWork={() => {}} />);
+    const cards = await screen.findByRole("tab", { name: "Cards" });
+    const sessions = screen.getByRole("tab", { name: "Sessions" });
+    cards.focus();
+    await userEvent.keyboard("{ArrowRight}");
+    expect(sessions).toHaveAttribute("aria-selected", "true");
+    expect(sessions).toHaveFocus();
+    expect(screen.getByLabelText("Sessions board")).toBeInTheDocument();
+    await userEvent.keyboard("{Home}");
+    expect(cards).toHaveAttribute("aria-selected", "true");
+    expect(cards).toHaveFocus();
+    await userEvent.keyboard("{End}");
+    expect(sessions).toHaveAttribute("aria-selected", "true");
   });
 
   it("says what to do on an empty board, and adds a card to Todo", async () => {
@@ -370,6 +395,42 @@ describe("Workboard", () => {
     expect(target).not.toHaveAttribute("data-drop-above");
   });
 
+  it("opts the dragged Workboard card out of content-visibility: auto while dragging", async () => {
+    const style = document.createElement("style");
+    style.textContent = `
+      .workboard.page-shell .card.board-card {
+        content-visibility: auto;
+        contain-intrinsic-size: auto 4.5rem;
+      }
+      .workboard.page-shell .card.board-card[data-dragging="yes"] {
+        content-visibility: visible;
+      }
+    `;
+    document.head.appendChild(style);
+    try {
+      api.getWorkboard.mockResolvedValue(TODO);
+      layoutBoard();
+      render(<Workboard onWork={() => {}} />);
+      // Query by class: content-visibility:auto can drop skipped rows from the a11y tree in jsdom.
+      await waitFor(() => expect(document.querySelector(".card.board-card")).toBeTruthy());
+      const item = document.querySelector(".card.board-card") as HTMLElement;
+      expect(getComputedStyle(item).contentVisibility).toBe("auto");
+
+      const from = centerOf(item);
+      fireEvent.mouseDown(item, { button: 0, ...from });
+      fireEvent.mouseMove(document, { clientX: from.clientX + 10, clientY: from.clientY + 10 });
+      await screen.findByRole("region", { name: "Follow up" });
+      await waitFor(() => expect(item).toHaveAttribute("data-dragging", "yes"));
+      expect(getComputedStyle(item).contentVisibility).toBe("visible");
+      expect(getComputedStyle(item).contentVisibility).not.toBe("auto");
+
+      fireEvent.mouseUp(document, from);
+      await settleClick();
+    } finally {
+      style.remove();
+    }
+  });
+
   it("a drop on the card's own lane does nothing", async () => {
     api.getWorkboard.mockResolvedValue(TODO);
     layoutBoard();
@@ -388,7 +449,8 @@ describe("Workboard", () => {
     layoutBoard();
     render(<Workboard onWork={() => {}} />);
     await screen.findByRole("listitem", { name: "Write release notes" });
-    await userEvent.click(inCard("Write release notes").getByRole("button", { name: "Edit" }));
+    const more = await openMore("Write release notes");
+    await userEvent.click(more.getByRole("menuitem", { name: "Edit" }));
     const item = screen.getByRole("listitem", { name: "Write release notes" });
     const field = within(item).getByRole("textbox", { name: "Title" });
     const from = centerOf(item);
@@ -523,25 +585,22 @@ describe("Workboard", () => {
     }
   });
 
-  it("moves a card from the keyboard with the Move menu", async () => {
+  it("moves a card from the keyboard with the More menu", async () => {
     api.getWorkboard.mockResolvedValue(TODO);
     api.workboardAct.mockResolvedValue(MOVED);
     render(<Workboard onWork={() => {}} />);
-    const move = await screen.findAllByRole("button", { name: "Move" });
-    move[0].focus();
+    const more = await screen.findAllByRole("button", { name: "More" });
+    more[0].focus();
     await userEvent.keyboard("{Enter}");
 
-    const menu = screen.getByRole("menu", { name: "Move to" });
-    expect(
-      within(menu)
-        .getAllByRole("menuitem")
-        .map((b) => b.textContent),
-    ).toEqual(["Follow up", "Doing", "Needs Attention", "Done"]);
-    expect(
-      within(menu).getByRole("menuitem", { name: "Follow up" }),
-    ).toHaveFocus();
+    const menu = screen.getByRole("menu", { name: "More actions" });
+    expect(within(menu).getByRole("menuitem", { name: "Add notes" })).toHaveFocus();
+    await userEvent.keyboard("{ArrowDown}{ArrowDown}{ArrowDown}");
+    expect(within(menu).getByRole("menuitem", { name: "Move to Doing" })).toHaveFocus();
+    await userEvent.keyboard("{ArrowUp}");
+    expect(within(menu).getByRole("menuitem", { name: "Move to Follow up" })).toHaveFocus();
     await userEvent.keyboard("{ArrowDown}");
-    expect(within(menu).getByRole("menuitem", { name: "Doing" })).toHaveFocus();
+    expect(within(menu).getByRole("menuitem", { name: "Move to Doing" })).toHaveFocus();
     await userEvent.keyboard("{Enter}");
 
     expect(api.workboardAct).toHaveBeenCalledWith("w-1", {
@@ -554,14 +613,14 @@ describe("Workboard", () => {
     ).toBeVisible();
   });
 
-  it("Escape closes the Move menu without moving", async () => {
+  it("Escape closes the More menu without moving", async () => {
     api.getWorkboard.mockResolvedValue(TODO);
     render(<Workboard onWork={() => {}} />);
-    const move = (await screen.findAllByRole("button", { name: "Move" }))[0];
-    await userEvent.click(move);
+    const more = (await screen.findAllByRole("button", { name: "More" }))[0];
+    await userEvent.click(more);
     await userEvent.keyboard("{Escape}");
     expect(screen.queryByRole("menu")).toBeNull();
-    expect(move).toHaveFocus();
+    expect(more).toHaveFocus();
     expect(api.workboardAct).not.toHaveBeenCalled();
   });
 
@@ -595,11 +654,10 @@ describe("Workboard", () => {
     render(<Workboard onWork={() => {}} />);
     await screen.findByRole("listitem", { name: "Write release notes" });
     expect(
-      inCard("Write release notes").getByRole("button", { name: "Edit" }),
-    ).toBeVisible();
-    expect(
       inCard("Write release notes").queryByRole("button", { name: "Work" }),
     ).toBeNull();
+    const more = await openMore("Write release notes");
+    expect(more.getByRole("menuitem", { name: "Edit" })).toBeVisible();
   });
 
   it("asks before deleting, and Keep leaves the card", async () => {
@@ -609,9 +667,8 @@ describe("Workboard", () => {
     );
     render(<Workboard onWork={() => {}} />);
     await screen.findByRole("listitem", { name: "Write release notes" });
-    await userEvent.click(
-      inCard("Write release notes").getByRole("button", { name: "Delete" }),
-    );
+    const moreFirst = await openMore("Write release notes");
+    await userEvent.click(moreFirst.getByRole("menuitem", { name: "Delete" }));
     expect(api.workboardAct).not.toHaveBeenCalled();
     const ask = inCard("Write release notes").getByRole("group", {
       name: "Delete this card?",
@@ -620,13 +677,9 @@ describe("Workboard", () => {
 
     await userEvent.click(within(ask).getByRole("button", { name: "Keep" }));
     expect(api.workboardAct).not.toHaveBeenCalled();
-    expect(
-      inCard("Write release notes").getByRole("button", { name: "Delete" }),
-    ).toBeVisible();
 
-    await userEvent.click(
-      inCard("Write release notes").getByRole("button", { name: "Delete" }),
-    );
+    const moreSecond = await openMore("Write release notes");
+    await userEvent.click(moreSecond.getByRole("menuitem", { name: "Delete" }));
     await userEvent.click(
       inCard("Write release notes").getByRole("button", {
         name: "Delete card",
@@ -641,7 +694,7 @@ describe("Workboard", () => {
     );
   });
 
-  it("saves notes for the agent", async () => {
+  it("saves notes for the agent and shows the confirmation note on that card", async () => {
     api.getWorkboard.mockResolvedValue(TODO);
     api.workboardAct.mockResolvedValue(
       board({
@@ -651,9 +704,8 @@ describe("Workboard", () => {
     );
     render(<Workboard onWork={() => {}} />);
     await screen.findByRole("listitem", { name: "Write release notes" });
-    await userEvent.click(
-      inCard("Write release notes").getByRole("button", { name: "Add notes" }),
-    );
+    const more = await openMore("Write release notes");
+    await userEvent.click(more.getByRole("menuitem", { name: "Add notes" }));
     await userEvent.type(
       screen.getByLabelText("Notes for the agent"),
       "Use the fragments",
@@ -663,12 +715,13 @@ describe("Workboard", () => {
       kind: "notes",
       notes: "Use the fragments",
     });
-    expect(
-      inCard("Write release notes").getByText("Notes: Use the fragments"),
-    ).toBeVisible();
-    expect(
-      inCard("Write release notes").getByRole("button", { name: "Edit notes" }),
-    ).toBeVisible();
+    const targetCard = inCard("Write release notes");
+    expect(targetCard.getByText("Notes: Use the fragments")).toBeVisible();
+    expect(targetCard.getByRole("status")).toHaveTextContent(
+      "Notes saved. Work hands them to the chat.",
+    );
+    const moreAfter = await openMore("Write release notes");
+    expect(moreAfter.getByRole("menuitem", { name: "Edit notes" })).toBeVisible();
   });
 
   it("shows archived cards on the toggle and restores one", async () => {
@@ -814,9 +867,8 @@ describe("Workboard", () => {
     );
     render(<Workboard onWork={() => {}} />);
     await screen.findByRole("listitem", { name: "Write release notes" });
-    await userEvent.click(
-      inCard("Write release notes").getByRole("button", { name: "Archive" }),
-    );
+    const more = await openMore("Write release notes");
+    await userEvent.click(more.getByRole("menuitem", { name: "Archive" }));
     expect(await findStatusNote()).toHaveTextContent(
       "That card is gone. The page now shows what is left.",
     );
@@ -1318,7 +1370,20 @@ describe("Workboard", () => {
       index: 2,
       done: true,
     });
-    await userEvent.click(screen.getByRole("button", { name: "Unlink" }));
+    const more = await openMore("Linked mission");
+    await userEvent.click(more.getByRole("menuitem", { name: "Unlink" }));
+    expect(api.workboardAct).not.toHaveBeenCalledWith("w-linked", { kind: "unlink" });
+    const ask = inCard("Linked mission").getByRole("group", { name: "Unlink Linked mission?" });
+    await userEvent.click(within(ask).getByRole("button", { name: "Keep" }));
+    expect(api.workboardAct).not.toHaveBeenCalledWith("w-linked", { kind: "unlink" });
+
+    const moreAgain = await openMore("Linked mission");
+    await userEvent.click(moreAgain.getByRole("menuitem", { name: "Unlink" }));
+    await userEvent.click(
+      within(inCard("Linked mission").getByRole("group", { name: "Unlink Linked mission?" })).getByRole("button", {
+        name: "Unlink",
+      }),
+    );
     expect(api.workboardAct).toHaveBeenCalledWith("w-linked", {
       kind: "unlink",
     });
@@ -1346,9 +1411,23 @@ describe("Workboard", () => {
   it("focuses Card title from empty-state New card CTA", async () => {
     api.getWorkboard.mockResolvedValue(board({}));
     render(<Workboard onWork={() => {}} />);
+    expect(await screen.findByRole("heading", { name: "Board is clear" })).toBeVisible();
     const cta = await screen.findByRole("button", { name: "New card" });
     await userEvent.click(cta);
     expect(screen.getByLabelText("Card title")).toHaveFocus();
+  });
+
+  it("renders a fresh New badge inside metadata rather than squeezing the title row", async () => {
+    api.getWorkboard.mockResolvedValue(
+      board({
+        followUp: [card({ id: "fu-fresh", title: "Nightly summary", fresh: true, owner: "Agent" })],
+      }),
+    );
+    render(<Workboard onWork={() => {}} />);
+    const item = await screen.findByRole("listitem", { name: "Nightly summary" });
+    const badge = within(item).getByText("New");
+    expect(badge).toHaveClass("work-badge", "fresh");
+    expect(item.querySelector(".work-head")?.textContent).not.toContain("New");
   });
 
   it("hides redundant ring/TodoProgress on workflow and step-free cards, shows Running badge, and quiets blocked Work", async () => {
@@ -1399,7 +1478,7 @@ describe("Workboard", () => {
     expect(screen.queryByRole("region", { name: "Follow up" })).toBeNull();
   });
 
-  it("clamps MoveMenu when it would overflow the right viewport edge", async () => {
+  it("clamps More menu when it would overflow the right viewport edge", async () => {
     api.getWorkboard.mockResolvedValue(TODO);
     const spy = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
       if (this.classList.contains("board-menu")) {
@@ -1418,9 +1497,67 @@ describe("Workboard", () => {
       return { left: 0, right: 0, top: 0, bottom: 0, width: 0, height: 0, x: 0, y: 0, toJSON: () => ({}) } as DOMRect;
     });
     render(<Workboard onWork={() => {}} />);
-    const move = (await screen.findAllByRole("button", { name: "Move" }))[0];
-    await userEvent.click(move);
-    expect(screen.getByRole("menu", { name: "Move to" })).toHaveAttribute("data-align", "end");
+    const more = (await screen.findAllByRole("button", { name: "More" }))[0];
+    await userEvent.click(more);
+    expect(screen.getByRole("menu", { name: "More actions" })).toHaveAttribute("data-align", "end");
     spy.mockRestore();
+  });
+
+  it("keeps card chat draft on Escape in chat or IME composing Escape, and preserves draft across collapse/reopen", async () => {
+    api.getWorkboard.mockResolvedValue(TODO);
+    render(<Workboard onWork={() => {}} onResume={() => {}} />);
+    await userEvent.click(await screen.findByRole("button", { name: /Write release notes/ }));
+
+    const chatBox = screen.getByLabelText("Message the card's agent");
+    await userEvent.type(chatBox, "keep this draft");
+    await userEvent.keyboard("{Escape}");
+    expect(screen.getByLabelText("Message the card's agent")).toHaveValue("keep this draft");
+    expect(screen.getByRole("button", { name: "Log" })).toBeVisible();
+
+    const logBtn = screen.getByRole("button", { name: "Log" });
+    logBtn.focus();
+    fireEvent.keyDown(logBtn, { key: "Escape", isComposing: true });
+    expect(screen.getByRole("button", { name: "Log" })).toBeVisible();
+
+    await userEvent.keyboard("{Escape}");
+    expect(screen.queryByRole("button", { name: "Log" })).toBeNull();
+
+    await userEvent.click(screen.getByRole("button", { name: /Write release notes/ }));
+    expect(screen.getByLabelText("Message the card's agent")).toHaveValue("keep this draft");
+  });
+
+  it("asks before Stop run and shows card-scoped errors on that card", async () => {
+    const runningCard = card({
+      id: "w-run",
+      title: "Build installer",
+      running: true,
+      steps: [{ text: "Compile", status: "doing" }],
+    });
+    api.getWorkboard.mockResolvedValue(board({ doing: [runningCard] }));
+    api.workboardAct
+      .mockRejectedValueOnce("Still busy in another window")
+      .mockResolvedValueOnce(board({ doing: [{ ...runningCard, running: false, steps: [] }] }));
+    render(<Workboard onWork={() => {}} />);
+    await screen.findByRole("listitem", { name: "Build installer" });
+
+    const more = await openMore("Build installer");
+    expect(more.queryByRole("menuitem", { name: "Cancel" })).toBeNull();
+    await userEvent.click(more.getByRole("menuitem", { name: "Stop run" }));
+    expect(api.workboardAct).not.toHaveBeenCalled();
+
+    const ask = inCard("Build installer").getByRole("group", { name: "Stop running Build installer?" });
+    await userEvent.click(within(ask).getByRole("button", { name: "Keep" }));
+    expect(api.workboardAct).not.toHaveBeenCalled();
+
+    const moreRetry = await openMore("Build installer");
+    await userEvent.click(moreRetry.getByRole("menuitem", { name: "Stop run" }));
+    await userEvent.click(
+      within(inCard("Build installer").getByRole("group", { name: "Stop running Build installer?" })).getByRole(
+        "button",
+        { name: "Stop run" },
+      ),
+    );
+    expect(api.workboardAct).toHaveBeenCalledWith("w-run", { kind: "cancel" });
+    expect(await inCard("Build installer").findByRole("status")).toHaveTextContent("Still busy in another window");
   });
 });

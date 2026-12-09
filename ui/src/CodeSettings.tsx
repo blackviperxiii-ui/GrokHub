@@ -1,18 +1,18 @@
+import { errorText } from "./errorText";
+import { notifyDeployPlanChanged } from "./CodeDeploy";
 import { useEffect, useEffectEvent, useState } from "react";
 import {
   codeDeployPlan,
   codeDeploySave,
   getCodeShip,
   saveCodeShip,
-  vstackSyncNow,
-  vstackSyncStatus,
   type CodeDeployPlan,
   type CodeShipSettings,
-  type VstackStatus,
 } from "./api";
 import { CodeSecrets } from "./CodeSecrets";
+import { useDeveloperSettings } from "./features/fleet/useDeveloperSettings";
 import { Toggle } from "./Toggle";
-import "./Code.css";
+import "./features/code/Code.css";
 
 export const CODE_SETTINGS_NOTE =
   "Tests, deploys, pushes and PRs run when you click them, with no confirm. The rules below decide what can run.";
@@ -43,7 +43,7 @@ export function ShipSettings() {
   useEffect(() => {
     getCodeShip().then(
       (next) => refresh(next),
-      (err) => setNote(String(err)),
+      (err) => setNote(errorText(err)),
     );
   }, []);
 
@@ -55,7 +55,7 @@ export function ShipSettings() {
       setBase(saved.autoBase);
       setExtra(saved.extraProtected.join(", "));
     } catch (err) {
-      setNote(String(err));
+      setNote(errorText(err));
     }
   }
 
@@ -123,7 +123,7 @@ export function DeploySettings() {
   useEffect(() => {
     codeDeployPlan().then(
       (next) => refresh(next),
-      (err) => setNote(String(err)),
+      (err) => setNote(errorText(err)),
     );
   }, []);
 
@@ -132,11 +132,12 @@ export function DeploySettings() {
     setNote(null);
     try {
       await codeDeploySave(enabled, text);
+      notifyDeployPlanChanged();
       const next = await codeDeployPlan();
       setPlan(next);
       setCommand(next.command);
     } catch (err) {
-      setNote(String(err));
+      setNote(errorText(err));
     } finally {
       setBusy(false);
     }
@@ -185,72 +186,15 @@ export function DeploySettings() {
   );
 }
 
-/** Settings → Code → Coding skills (vstack): active version/commit, last sync time, and Sync now. */
-export function VstackSettings() {
-  const [status, setStatus] = useState<VstackStatus | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [note, setNote] = useState<string | null>(null);
-
-  useEffect(() => {
-    vstackSyncStatus().then(
-      (next) => setStatus(next),
-      (err) => setNote(String(err)),
-    );
-  }, []);
-
-  async function syncNow() {
-    setBusy(true);
-    setNote(null);
-    try {
-      const next = await vstackSyncNow();
-      setStatus(next);
-    } catch (err) {
-      setNote(String(err));
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  const shortCommit = status ? status.commit.slice(0, 12) : "";
-  const sourceLabel = status?.source === "synced" ? "synced from upstream" : "bundled fallback";
-  const lastSyncLabel = status?.lastSyncMs != null ? new Date(status.lastSyncMs).toLocaleString() : "Never synced (offline fallback ready)";
-  const displayedNote = note ?? status?.lastError ?? null;
-
-  return (
-    <div className="code-settings" role="group" aria-label="Coding skills (vstack)">
-      <h3>Coding skills (vstack)</h3>
-      {status ? (
-        <>
-          <p className="note">
-            In use: <code>{status.version}</code> (<code>{shortCommit}</code>) · {status.skillCount} skills · {sourceLabel}
-          </p>
-          <p className="note">Last sync: {lastSyncLabel}</p>
-          <div className="code-test-row">
-            <button type="button" disabled={busy} onClick={() => void syncNow()}>
-              {busy ? "Syncing…" : "Sync now"}
-            </button>
-          </div>
-        </>
-      ) : (
-        !note && <p className="empty">Loading…</p>
-      )}
-      {displayedNote && (
-        <p className="note" role="status">
-          {displayedNote}
-        </p>
-      )}
-    </div>
-  );
-}
-
 /** Settings → Code. */
-export function CodeSettings() {
+export function CodeSettings({ showDeveloper }: { showDeveloper?: boolean }) {
+  const dev = useDeveloperSettings(showDeveloper === undefined);
+  const visible = showDeveloper ?? dev.visible;
   return (
     <div className="code-settings" role="group" aria-label="Code settings">
       <p className="note">{CODE_SETTINGS_NOTE}</p>
-      <VstackSettings />
-      <ShipSettings />
-      <DeploySettings />
+      {visible && <ShipSettings />}
+      {visible && <DeploySettings />}
       <CodeSecrets />
     </div>
   );

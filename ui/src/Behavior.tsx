@@ -1,8 +1,16 @@
-import { useEffect, useEffectEvent, useState, type FormEvent } from "react";
+import { errorText } from "./errorText";
+import { useEffect, useEffectEvent, useState, type FormEvent, type ReactNode } from "react";
 import { getBehavior, saveBehavior, type Behavior as Shape, type BehaviorPage, type Lane } from "./api";
 import { PRODUCT_NAME } from "./brand";
 import { ChangeRows } from "./ChangeRows";
-import { BackupsPanel } from "./features/backups/BackupsPanel";
+import { ActivityDensityPicker } from "./features/activity-density/ActivityDensityPicker";
+import {
+  loadActivityDensity,
+  saveActivityDensity,
+  type ActivityDensity,
+} from "./features/activity-density/density";
+import { useSettingSave, type SettingToast } from "./features/settings/useSettingSave";
+import { ToastStack } from "./features/toasts/ToastStack";
 import { SelfImprove } from "./SelfImprove";
 import { Toggle } from "./Toggle";
 
@@ -10,7 +18,9 @@ export const AUTOCOMPLETE_NOTE =
   "Muted ghost text finishes your line in the composer; Tab accepts. Off by default.";
 export const COMPOSER_GLOW_NOTE = "Soft light around the composer while a reply comes in. Off by default.";
 export const SUGGESTIONS_NOTE =
-  "A few next steps to tap, under the box, on Home and after replies. They learn from what you pick.";
+  "A few next steps to tap under the chat header, on Home and after replies. They learn from what you pick.";
+export const ACTIVITY_DENSITY_NOTE =
+  "How much tool and thinking activity the chat log shows. Formerly under the chat header.";
 export const LANE_NOTE =
   "When two suggestions in a chat are close, the one on this side goes first. A much stronger one still leads.";
 const LANES: { value: Lane; label: string }[] = [
@@ -22,7 +32,7 @@ export const QUIET_NOTE = "Leave both empty for no quiet hours.";
 export const SCHEDULE_NOTE =
   "Quiet hours hold back Pulse digests and suggestions. PC alerts, such as low disk, and scheduled automations still go ahead.";
 export const DOCK_NOTE =
-  "Main pages become rearrangeable tabs in side-by-side panes: drag a tab to move it, drop it on a pane's edge to split, drag the divider to resize. Off keeps today's fixed layout. The layout is kept in shell.json.";
+  "Main pages become rearrangeable tabs in side-by-side panes: drag a tab to move it, drop it on a pane's edge to split, drag the divider to resize. Off keeps today's fixed layout. Your layout is saved on this computer.";
 
 function quietLabel(b: Shape) {
   return b.quietStart ? `${b.quietStart}–${b.quietEnd}` : "None";
@@ -34,20 +44,30 @@ export function Behavior({
   tray,
   readOnly = false,
   onCloseToTray,
+  onToast,
   dock,
+  chatExtras,
+  notificationExtras,
+  housekeepingExtras,
 }: {
   /** This platform has a tray. */
   tray: boolean;
   readOnly?: boolean;
   /** Settings keeps its own copy of the tray choice for General's save. */
   onCloseToTray?: (on: boolean) => void;
+  onToast?: SettingToast;
   /** Dockable panels, on the desktop shell only; absent anywhere else. */
   dock?: { on: boolean; onToggle: (on: boolean) => void } | null;
+  chatExtras?: ReactNode;
+  notificationExtras?: ReactNode;
+  housekeepingExtras?: ReactNode;
 }) {
   const [page, setPage] = useState<BehaviorPage | null>(null);
   const [start, setStart] = useState("");
   const [end, setEnd] = useState("");
   const [note, setNote] = useState<string | null>(null);
+  const [density, setDensity] = useState<ActivityDensity>(loadActivityDensity);
+  const { error, errorScope, localNotices, notifySaved, runSave } = useSettingSave<"chat" | "notifications">(onToast);
 
   function show(next: BehaviorPage) {
     setPage(next);
@@ -66,7 +86,7 @@ export function Behavior({
   useEffect(() => {
     getBehavior().then(
       (next) => refresh(next),
-      (err) => setNote(String(err)),
+      (err) => setNote(errorText(err)),
     );
   }, []);
 
@@ -101,19 +121,20 @@ export function Behavior({
     );
   }
 
-  async function save(closeToTray: boolean, next: Shape, done: string) {
-    try {
-      const saved = await saveBehavior(closeToTray, next);
-      show(saved);
-      if (saved.closeToTray !== loaded.closeToTray) onCloseToTray?.(saved.closeToTray);
-      setNote(done);
-    } catch (err) {
-      setNote(String(err));
-    }
+  async function save(
+    closeToTray: boolean,
+    next: Shape,
+    done: string,
+    scope: "chat" | "notifications",
+  ) {
+    const saved = await runSave(done, () => saveBehavior(closeToTray, next), scope);
+    if (!saved) return;
+    show(saved);
+    if (saved.closeToTray !== loaded.closeToTray) onCloseToTray?.(saved.closeToTray);
   }
 
-  function change(over: Partial<Shape>) {
-    void save(loaded.closeToTray, { ...b, ...over }, "Saved.");
+  function change(over: Partial<Shape>, done: string) {
+    void save(loaded.closeToTray, { ...b, ...over }, done, "chat");
   }
 
   function saveQuiet(event: FormEvent) {
@@ -121,77 +142,109 @@ export function Behavior({
     void save(
       loaded.closeToTray,
       { ...b, quietStart: start, quietEnd: end },
-      start || end ? "Quiet hours saved." : "No quiet hours.",
+      start || end ? "Quiet hours saved" : "No quiet hours",
+      "notifications",
     );
   }
 
   return (
     <div className="behavior" role="group" aria-label="Behavior">
-      {tray && (
-        <Toggle checked={loaded.closeToTray} onChange={(on) => void save(on, b, "Saved.")}>
-          Closing the window keeps {PRODUCT_NAME} in the tray
+      <section className="settings-group" aria-label="Chat & writing">
+        <h2>Chat &amp; writing</h2>
+        <Toggle checked={b.suggestions} onChange={(on) => change({ suggestions: on }, "Suggestions saved")}>
+          Suggestions
         </Toggle>
-      )}
-      <Toggle checked={b.suggestions} onChange={(on) => change({ suggestions: on })}>
-        Suggestions
-      </Toggle>
-      <p className="note">{SUGGESTIONS_NOTE}</p>
-      {b.suggestions && (
-        <>
-          <label>
-            Suggestions lean toward
-            <select value={b.lane} onChange={(e) => change({ lane: e.target.value as Lane })}>
-              {LANES.map((l) => (
-                <option key={l.value} value={l.value}>
-                  {l.label}
-                </option>
-              ))}
-            </select>
-          </label>
-          <p className="note">{LANE_NOTE}</p>
-        </>
-      )}
-      <Toggle checked={b.autocomplete} onChange={(on) => change({ autocomplete: on })}>
-        Sentence autocomplete
-      </Toggle>
-      <p className="note">{AUTOCOMPLETE_NOTE}</p>
-      <Toggle checked={b.composerGlow} onChange={(on) => change({ composerGlow: on })}>
-        Composer glow
-      </Toggle>
-      <p className="note">{COMPOSER_GLOW_NOTE}</p>
-      {dock && (
-        <>
-          <h2>Pages</h2>
-          <Toggle checked={dock.on} onChange={dock.onToggle}>
-            Dockable panels
+        <p className="note">{SUGGESTIONS_NOTE}</p>
+        {b.suggestions && (
+          <>
+            <label>
+              Suggestions lean toward
+              <select
+                value={b.lane}
+                onChange={(e) => change({ lane: e.target.value as Lane }, "Suggestions preference saved")}
+              >
+                {LANES.map((l) => (
+                  <option key={l.value} value={l.value}>
+                    {l.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <p className="note">{LANE_NOTE}</p>
+          </>
+        )}
+        <Toggle checked={b.autocomplete} onChange={(on) => change({ autocomplete: on }, "Sentence autocomplete saved")}>
+          Sentence autocomplete
+        </Toggle>
+        <p className="note">{AUTOCOMPLETE_NOTE}</p>
+        <Toggle checked={b.composerGlow} onChange={(on) => change({ composerGlow: on }, "Composer glow saved")}>
+          Composer glow
+        </Toggle>
+        <p className="note">{COMPOSER_GLOW_NOTE}</p>
+        <ActivityDensityPicker
+          mode={density}
+          onMode={(mode) => {
+            setDensity(mode);
+            saveActivityDensity(mode);
+            notifySaved("Activity log saved");
+          }}
+        />
+        <p className="note">{ACTIVITY_DENSITY_NOTE}</p>
+        {dock && (
+          <>
+            <h3>Pages</h3>
+            <Toggle checked={dock.on} onChange={dock.onToggle}>
+              Dockable panels
+            </Toggle>
+            <p className="note">{DOCK_NOTE}</p>
+          </>
+        )}
+        {error && errorScope === "chat" && (
+          <p className="note warn" role="alert">
+            {error}
+          </p>
+        )}
+        {chatExtras}
+      </section>
+      <section className="settings-group" aria-label="Notifications & quiet hours">
+        <h2>Notifications &amp; quiet hours</h2>
+        {tray && (
+          <Toggle
+            checked={loaded.closeToTray}
+            onChange={(on) => void save(on, b, "Close to tray saved", "notifications")}
+          >
+            Closing the window keeps {PRODUCT_NAME} in the tray
           </Toggle>
-          <p className="note">{DOCK_NOTE}</p>
-        </>
-      )}
-      <h2>Automations &amp; limits</h2>
-      <form onSubmit={saveQuiet}>
-        <div className="behavior-quiet-grid">
-          <label>
-            Quiet hours start
-            <input type="time" value={start} onChange={(e) => setStart(e.target.value)} />
-          </label>
-          <label>
-            Quiet hours end
-            <input type="time" value={end} onChange={(e) => setEnd(e.target.value)} />
-          </label>
-        </div>
-        <p className="note">{QUIET_NOTE}</p>
-        <button type="submit">Save quiet hours</button>
-      </form>
-      <p className="note">{SCHEDULE_NOTE}</p>
-      <SelfImprove />
-      <ChangeRows />
-      <BackupsPanel />
-      {note && (
-        <p className="note" role="status">
-          {note}
-        </p>
-      )}
+        )}
+        <form onSubmit={saveQuiet}>
+          <div className="behavior-quiet-grid">
+            <label>
+              Quiet hours start
+              <input type="time" value={start} onChange={(e) => setStart(e.target.value)} />
+            </label>
+            <label>
+              Quiet hours end
+              <input type="time" value={end} onChange={(e) => setEnd(e.target.value)} />
+            </label>
+          </div>
+          <p className="note">{QUIET_NOTE}</p>
+          <button type="submit">Save quiet hours</button>
+        </form>
+        <p className="note">{SCHEDULE_NOTE}</p>
+        {error && errorScope === "notifications" && (
+          <p className="note warn" role="alert">
+            {error}
+          </p>
+        )}
+        {notificationExtras}
+      </section>
+      <section className="settings-group" aria-label="Housekeeping (automatic)">
+        <h2>Housekeeping (automatic)</h2>
+        {housekeepingExtras}
+        <SelfImprove />
+        <ChangeRows />
+      </section>
+      {!onToast && <ToastStack notices={localNotices} onAction={() => {}} />}
     </div>
   );
 }

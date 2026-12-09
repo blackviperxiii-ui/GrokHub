@@ -23,7 +23,7 @@ pub const T5_BUDGET_MB: u64 = 24_576;
 
 /// What the CPU can run. llama.cpp's x86 builds need AVX at least; models
 /// marked `needs_avx2` need AVX2.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CpuSimd {
     Avx2,
     AvxOnly,
@@ -84,11 +84,19 @@ pub struct Profile {
     pub simd: CpuSimd,
     /// The llama.cpp build number (`b11602` → 11602); `None` when unknown.
     pub llama_build: Option<u32>,
+    /// Best discrete GPU name for lineup reason lines; empty when none.
+    pub gpu_name: String,
+    /// AMD discrete GPU on Windows: local video isn't supported there yet.
+    pub amd_windows: bool,
 }
 
 impl Profile {
     /// The wizard's reading. Apple Silicon is unified; the engine is the pinned one.
     pub fn from_hardware(hw: &Hardware, simd: CpuSimd) -> Self {
+        let amd_windows = cfg!(windows)
+            && hw.vram_mb > 0
+            && crate::local_profile::GpuVendor::from_name(&hw.gpu)
+                == crate::local_profile::GpuVendor::Amd;
         Profile {
             gpus_vram_mb: if hw.vram_mb > 0 {
                 vec![hw.vram_mb]
@@ -101,6 +109,8 @@ impl Profile {
             simd,
             llama_build: crate::runtime_download::manifest_for_host()
                 .and_then(|m| build_number(&m.version)),
+            gpu_name: hw.gpu.trim().to_string(),
+            amd_windows,
         }
     }
 
@@ -339,6 +349,19 @@ impl BenchCache {
         out
     }
 
+    /// [`Self::load`], less every measurement taken on another machine. An
+    /// entry with no machine (an older file) is kept: its origin is unknown.
+    pub fn load_for(config_dir: &Path, machine: &str) -> Self {
+        Self::load(config_dir).for_machine(machine)
+    }
+
+    /// The entries measured on `machine`, plus the ones with no machine.
+    pub fn for_machine(mut self, machine: &str) -> Self {
+        self.entries
+            .retain(|_, e| e.machine.as_deref().is_none_or(|m| m == machine));
+        self
+    }
+
     /// Saves the cache atomically under `local/bench_cache_v2.json` without
     /// deleting any legacy file.
     pub fn save(&self, config_dir: &Path) -> Result<(), String> {
@@ -453,17 +476,39 @@ pub fn quick_floor(p: &Profile) -> f64 {
 /// then take the best `quality x speed ^ SPEED_WEIGHT`; a tie goes to the
 /// faster. The router steps up to a more capable model on disk when a task
 /// needs it, so the default doesn't have to be the biggest that fits.
+#[derive(Clone, Copy)]
+struct DefaultCandidate {
+    id: &'static str,
+    speed: f64,
+    quality: u8,
+    official: bool,
+}
+
+fn narrow_candidates(
+    from: Vec<DefaultCandidate>,
+    keep: impl Fn(&DefaultCandidate) -> bool,
+) -> Vec<DefaultCandidate> {
+    let kept: Vec<_> = from.iter().copied().filter(&keep).collect();
+    if kept.is_empty() {
+        from
+    } else {
+        kept
+    }
+}
+
 fn recommended_default(
     picks: &[Pick],
     floor: f64,
     speed: impl Fn(&LocalModel) -> f64,
 ) -> Option<&'static str> {
-    let pool: Vec<(&'static str, f64, u8)> = picks
+    let pool = picks
         .iter()
         .filter(|x| matches!(x.bucket, Bucket::Fast | Bucket::Ok) && !x.model.optional)
-        .map(|x| {
-            let q = crate::local_skills::resolved(x.model).quality;
-            (x.model.id, speed(x.model), q)
+        .map(|x| DefaultCandidate {
+            id: x.model.id,
+            speed: speed(x.model),
+            quality: crate::local_skills::resolved(x.model).quality,
+            official: crate::local_setup::is_official_build(x.model),
         })
         .collect();
     best_default(pool, floor)
@@ -476,34 +521,30 @@ pub fn default_among(p: &Profile, models: &[&'static LocalModel]) -> Option<&'st
     let pool = models
         .iter()
         .filter(|m| m.is_chat() && !m.optional)
-        .map(|m| {
-            (
-                m.id,
-                speed_here(p, m, None),
-                crate::local_skills::resolved(m).quality,
-            )
+        .map(|m| DefaultCandidate {
+            id: m.id,
+            speed: speed_here(p, m, None),
+            quality: crate::local_skills::resolved(m).quality,
+            official: crate::local_setup::is_official_build(m),
         })
         .collect();
     let id = best_default(pool, quick_floor(p))?;
     models.iter().copied().find(|m| m.id == id)
 }
 
-fn best_default(pool: Vec<(&'static str, f64, u8)>, floor: f64) -> Option<&'static str> {
-    let narrowed = |keep: &dyn Fn(&(&'static str, f64, u8)) -> bool,
-                    from: Vec<(&'static str, f64, u8)>| {
-        let kept: Vec<_> = from.iter().copied().filter(|r| keep(r)).collect();
-        if kept.is_empty() {
-            from
-        } else {
-            kept
-        }
-    };
-    let pool = narrowed(&|r| r.1 >= floor, pool);
-    let pool = narrowed(&|r| r.2 >= CAPABLE_QUALITY, pool);
-    let value = |r: &(&'static str, f64, u8)| f64::from(r.2) * r.1.max(0.0).powf(SPEED_WEIGHT);
+fn best_default(pool: Vec<DefaultCandidate>, floor: f64) -> Option<&'static str> {
+    let pool = narrow_candidates(pool, |r| r.official);
+    let pool = narrow_candidates(pool, |r| r.speed >= floor);
+    let pool = narrow_candidates(pool, |r| r.quality >= CAPABLE_QUALITY);
+    let value =
+        |r: &DefaultCandidate| f64::from(r.quality) * r.speed.max(0.0).powf(SPEED_WEIGHT);
     pool.into_iter()
-        .max_by(|a, b| value(a).total_cmp(&value(b)).then(a.1.total_cmp(&b.1)))
-        .map(|r| r.0)
+        .max_by(|a, b| {
+            value(a)
+                .total_cmp(&value(b))
+                .then(a.speed.total_cmp(&b.speed))
+        })
+        .map(|r| r.id)
 }
 
 fn rate(p: &Profile, m: &LocalModel, bench: Option<&BenchEntry>) -> (Bucket, String) {
@@ -606,7 +647,9 @@ fn rate(p: &Profile, m: &LocalModel, bench: Option<&BenchEntry>) -> (Bucket, Str
                 match min {
                     None => (
                         Bucket::Slow,
-                        format!("Runs on the CPU here at about {est} tok/s, so it may be slow."),
+                        format!(
+                            "Runs on the CPU here at about {est} tok/s, so it may be slow.{optional}"
+                        ),
                     ),
                     Some(min) if budget < min => {
                         let tail = if mem == Memory::Gpu {
@@ -617,7 +660,7 @@ fn rate(p: &Profile, m: &LocalModel, bench: Option<&BenchEntry>) -> (Bucket, Str
                         (
                             Bucket::Slow,
                             format!(
-                                "Needs {} of {}; this PC has {}, {tail}.",
+                                "Needs {} of {}; this PC has {}, {tail}.{optional}",
                                 size_label(min),
                                 mem.words(),
                                 size_label(budget)
@@ -783,3 +826,65 @@ pub fn auto_home(files: &[AutoFile]) -> Option<PathBuf> {
 #[cfg(test)]
 #[path = "local_picker_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod optional_slow_tests {
+    use super::*;
+
+    #[test]
+    fn optional_models_carry_the_optional_note_in_every_slow_branch() {
+        let mut opt = *crate::local_setup::model_by_id("qwen4-35b-a3b-q4_k_m").unwrap();
+        assert!(opt.optional);
+        let expected_tail = crate::brand::filled(" Optional: {product} never picks it for you.");
+
+        // Arm 1: `Some(min) if budget < min` -> `Bucket::Slow` with `{optional}` suffix.
+        // Capacity = 6 GB VRAM + 32 GB RAM = 38 GB (>= mem_need 23_552 MB),
+        // while GPU budget = 6 GB (< min_budget.gpu 8_192 MB).
+        let p_under_min = Profile {
+            gpus_vram_mb: vec![6_144],
+            unified: false,
+            ram_mb: 32_768,
+            free_disk_mb: 500_000,
+            simd: CpuSimd::Avx2,
+            llama_build: Some(13_000),
+            gpu_name: String::new(),
+            amd_windows: false,
+        };
+        let bench = BenchEntry {
+            decode_tok_s: 12.0,
+            prefill_tok_s: None,
+            machine: None,
+            engine_build: None,
+        };
+        for m_bench in [None, Some(&bench)] {
+            let (b_under, reason_under) = rate(&p_under_min, &opt, m_bench);
+            assert_eq!(b_under, Bucket::Slow);
+            assert!(
+                reason_under.contains(expected_tail),
+                "got: {reason_under}"
+            );
+        }
+
+        // Arm 2: `None =>` (`min_budget.cpu == None`) -> `Bucket::Slow` with `{optional}` suffix.
+        opt.min_budget.cpu = None;
+        opt.tok_s.cpu = 6;
+        let p_cpu_no_min = Profile {
+            gpus_vram_mb: Vec::new(),
+            unified: false,
+            ram_mb: 32_768,
+            free_disk_mb: 500_000,
+            simd: CpuSimd::Avx2,
+            llama_build: Some(13_000),
+            gpu_name: String::new(),
+            amd_windows: false,
+        };
+        for m_bench in [None, Some(&bench)] {
+            let (b_no_min, reason_no_min) = rate(&p_cpu_no_min, &opt, m_bench);
+            assert_eq!(b_no_min, Bucket::Slow);
+            assert!(
+                reason_no_min.contains(expected_tail),
+                "got: {reason_no_min}"
+            );
+        }
+    }
+}

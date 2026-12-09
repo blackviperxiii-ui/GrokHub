@@ -163,10 +163,40 @@ impl Provider {
         format!("{}/models", self.api_root())
     }
 
+    /// Base URL for native Gemini `generateContent` (`https://generativelanguage.googleapis.com/v1beta`).
+    fn gemini_root(&self) -> String {
+        let base = self.base_url.trim_end_matches('/');
+        let root = base
+            .strip_suffix("/openai")
+            .unwrap_or(base)
+            .trim_end_matches('/');
+        if root.ends_with("/v1beta") || root.ends_with("/v1") || root.ends_with("/v1alpha") {
+            root.to_string()
+        } else {
+            format!("{root}/v1beta")
+        }
+    }
+
     pub fn call_url(&self) -> String {
         match self.kind {
             ProviderKind::OpenAiCompatible => format!("{}/chat/completions", self.api_root()),
             ProviderKind::Anthropic => format!("{}/messages", self.api_root()),
+        }
+    }
+
+    /// Route-aware endpoint URL for the resolved [`crate::tools::search_route::SearchRoute`].
+    pub fn call_url_for(
+        &self,
+        route: crate::tools::search_route::SearchRoute,
+        wire_model: &str,
+    ) -> String {
+        use crate::tools::search_route::SearchRoute;
+        match route {
+            SearchRoute::OpenAiNative => format!("{}/responses", self.api_root()),
+            SearchRoute::GeminiNative => {
+                format!("{}/models/{wire_model}:generateContent", self.gemini_root())
+            }
+            _ => self.call_url(),
         }
     }
 
@@ -186,6 +216,28 @@ impl Provider {
             }
         }
         h
+    }
+
+    fn headers_for(
+        &self,
+        key: &str,
+        route: crate::tools::search_route::SearchRoute,
+        anthropic_web_fetch: bool,
+    ) -> Vec<(String, String)> {
+        use crate::tools::search_route::SearchRoute;
+        match route {
+            SearchRoute::GeminiNative => vec![
+                ("User-Agent".to_string(), USER_AGENT.to_string()),
+                ("Content-Type".into(), "application/json".into()),
+                ("x-goog-api-key".into(), key.to_string()),
+            ],
+            SearchRoute::AnthropicNative if anthropic_web_fetch => {
+                let mut h = self.headers(key);
+                h.push(("anthropic-beta".into(), "web-fetch-2025-09-10".into()));
+                h
+            }
+            _ => self.headers(key),
+        }
     }
 }
 
@@ -855,9 +907,7 @@ fn noted(
 }
 
 /// Every request is sent with `any_status`, so a 4xx/5xx comes back as an answer.
-fn reply(
-    r: Result<nyx_core::http::Response, nyx_core::http::Error>,
-) -> Result<HttpReply, String> {
+fn reply(r: Result<nyx_core::http::Response, nyx_core::http::Error>) -> Result<HttpReply, String> {
     let resp = noted(r)?;
     let status = resp.status();
     let headers = resp.headers();
@@ -1481,10 +1531,260 @@ pub fn request_body(
     }
 }
 
+/// OpenAI Responses API (`/v1/responses`) request body with native `web_search` enabled.
+pub fn openai_responses_body(model: &str, effort: Option<&str>, req: &ResponsesRequest) -> Value {
+    let mut input: Vec<Value> = Vec::new();
+    for item in &req.input {
+        match item {
+            InputItem::Message { role, content } => {
+                let wire_content = if has_image(content) {
+                    Value::Array(
+                        content
+                            .iter()
+                            .map(|c| match c {
+                                ContentPart::InputText(t) => {
+                                    json!({"type": "input_text", "text": t})
+                                }
+                                ContentPart::InputImage(u) => {
+                                    json!({"type": "input_image", "image_url": u})
+                                }
+                            })
+                            .collect(),
+                    )
+                } else {
+                    Value::String(texts(content))
+                };
+                input.push(json!({"type": "message", "role": role, "content": wire_content}));
+            }
+            InputItem::FunctionCall {
+                call_id,
+                name,
+                arguments,
+            } => {
+                input.push(json!({
+                    "type": "function_call",
+                    "call_id": call_id,
+                    "name": name,
+                    "arguments": arguments,
+                }));
+            }
+            InputItem::FunctionCallOutput { call_id, output } => {
+                input.push(json!({
+                    "type": "function_call_output",
+                    "call_id": call_id,
+                    "output": output,
+                }));
+            }
+            InputItem::ServerCompaction { digest, .. } => {
+                if let Some(text) = crate::compact::fallback_digest_message(digest) {
+                    input.push(json!({"type": "message", "role": "user", "content": text}));
+                }
+            }
+            InputItem::Reasoning { .. } => {}
+        }
+    }
+    let mut tools: Vec<Value> = req
+        .tools
+        .iter()
+        .filter(|t| !crate::tools::search_route::is_function_web_search(t))
+        .filter_map(function_tool)
+        .map(|(name, description, parameters)| {
+            json!({
+                "type": "function",
+                "name": name,
+                "description": description,
+                "parameters": parameters,
+            })
+        })
+        .collect();
+    tools.push(json!({"type": "web_search"}));
+    let mut body = json!({
+        "model": model,
+        "stream": false,
+        "input": input,
+        "tools": tools,
+    });
+    if let Some(e) = effort
+        .map(str::trim)
+        .filter(|e| !e.is_empty() && *e != "none")
+    {
+        body["reasoning"] = json!({"effort": e});
+    }
+    body
+}
+
+/// Google Gemini `generateContent` body with `google_search` grounding tool.
+pub fn gemini_body(req: &ResponsesRequest) -> Value {
+    let mut system: Vec<String> = Vec::new();
+    let mut contents: Vec<Value> = Vec::new();
+    let push_part = |contents: &mut Vec<Value>, role: &str, part: Value| match contents.last_mut() {
+        Some(m) if m["role"] == role => {
+            if let Some(parts) = m["parts"].as_array_mut() {
+                parts.push(part);
+            }
+        }
+        _ => contents.push(json!({"role": role, "parts": [part]})),
+    };
+    for item in &req.input {
+        match item {
+            InputItem::Message { role, content }
+                if matches!(role.as_str(), "system" | "developer") =>
+            {
+                let t = texts(content);
+                if !t.is_empty() {
+                    system.push(t);
+                }
+            }
+            InputItem::Message { role, content } => {
+                let gem_role = if role == "assistant" { "model" } else { "user" };
+                for c in content {
+                    let part = match c {
+                        ContentPart::InputText(t) => json!({"text": t}),
+                        ContentPart::InputImage(u) => {
+                            if let Some((head, data)) = u
+                                .strip_prefix("data:")
+                                .and_then(|r| r.split_once(";base64,"))
+                            {
+                                json!({"inlineData": {"mimeType": head, "data": data}})
+                            } else {
+                                json!({"text": format!("[image: {u}]")})
+                            }
+                        }
+                    };
+                    push_part(&mut contents, gem_role, part);
+                }
+            }
+            InputItem::FunctionCall {
+                name, arguments, ..
+            } => {
+                let args: Value = serde_json::from_str(arguments).unwrap_or_else(|_| json!({}));
+                push_part(
+                    &mut contents,
+                    "model",
+                    json!({"functionCall": {"name": name, "args": args}}),
+                );
+            }
+            InputItem::FunctionCallOutput {
+                call_id, output, ..
+            } => {
+                let name = call_id.split(':').next().unwrap_or(call_id);
+                push_part(
+                    &mut contents,
+                    "user",
+                    json!({"functionResponse": {"name": name, "response": {"output": output}}}),
+                );
+            }
+            InputItem::ServerCompaction { digest, .. } => {
+                if let Some(text) = crate::compact::fallback_digest_message(digest) {
+                    push_part(&mut contents, "user", json!({"text": text}));
+                }
+            }
+            InputItem::Reasoning { .. } => {}
+        }
+    }
+    let fn_decls: Vec<Value> = req
+        .tools
+        .iter()
+        .filter(|t| !crate::tools::search_route::is_function_web_search(t))
+        .filter_map(function_tool)
+        .map(|(name, description, parameters)| {
+            json!({
+                "name": name,
+                "description": description,
+                "parameters": parameters,
+            })
+        })
+        .collect();
+    let mut tools = vec![json!({"google_search": {}})];
+    if !fn_decls.is_empty() {
+        tools.push(json!({"functionDeclarations": fn_decls}));
+    }
+    let mut body = json!({
+        "contents": contents,
+        "tools": tools,
+    });
+    if !system.is_empty() {
+        body["systemInstruction"] = json!({"parts": [{"text": system.join("\n\n")}]});
+    }
+    body
+}
+
+/// Build the provider body for a resolved [`crate::tools::search_route::SearchRoute`].
+/// Returns `(body, anthropic_web_fetch_enabled)`.
+pub fn request_body_for(
+    route: crate::tools::search_route::SearchRoute,
+    kind: ProviderKind,
+    model: &str,
+    effort: Option<&str>,
+    req: &ResponsesRequest,
+    max_output: Option<u64>,
+    dest: nyx_core::adult_guard::Dest,
+) -> (Value, bool) {
+    use crate::tools::search_route::{
+        is_function_web_fetch, strip_function_web_fetch, strip_function_web_search, SearchRoute,
+    };
+    match route {
+        SearchRoute::OpenAiNative => (openai_responses_body(model, effort, req), false),
+        SearchRoute::GeminiNative => (gemini_body(req), false),
+        SearchRoute::AnthropicNative => {
+            let has_fetch = dest == nyx_core::adult_guard::Dest::Anthropic
+                && req.tools.iter().any(is_function_web_fetch);
+            let mut stripped = req.clone();
+            strip_function_web_search(&mut stripped.tools);
+            if has_fetch {
+                strip_function_web_fetch(&mut stripped.tools);
+            }
+            let mut body = anthropic_body(model, effort, &stripped, max_output);
+            let mut tools = body
+                .get("tools")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            tools.push(json!({"type": "web_search_20250305", "name": "web_search"}));
+            if has_fetch {
+                tools.push(json!({"type": "web_fetch_20250910", "name": "web_fetch"}));
+            }
+            body["tools"] = Value::Array(tools);
+            (body, has_fetch)
+        }
+        SearchRoute::OpenRouterNative => {
+            let mut stripped = req.clone();
+            strip_function_web_search(&mut stripped.tools);
+            let mut body = request_body(kind, model, effort, &stripped, max_output);
+            body["plugins"] = json!([{"id": "web"}]);
+            (body, false)
+        }
+        SearchRoute::Disabled => {
+            let mut stripped = req.clone();
+            strip_function_web_search(&mut stripped.tools);
+            strip_function_web_fetch(&mut stripped.tools);
+            (
+                request_body(kind, model, effort, &stripped, max_output),
+                false,
+            )
+        }
+        SearchRoute::LocalChain | SearchRoute::XaiNative { .. } => {
+            (request_body(kind, model, effort, req, max_output), false)
+        }
+    }
+}
+
 // ---- Replies -----------------------------------------------------------------
 
 fn u64_at(v: &Value, path: &[&str]) -> u64 {
     path.iter().fold(v, |v, k| &v[*k]).as_u64().unwrap_or(0)
+}
+
+/// The OpenAI-compatible `finish_reason` (and the Responses API's
+/// `incomplete_details.reason`) for a reply the host's content filter stopped.
+pub const CONTENT_FILTER: &str = "content_filter";
+
+/// A reply the provider's content filter stopped: the model declining, the
+/// same error class as Anthropic's `refusal` stop reason.
+pub fn content_filter_refusal() -> ClientError {
+    ClientError::Refused {
+        message: "its content filter stopped the reply".into(),
+    }
 }
 
 /// A `/chat/completions` answer as a turn. OpenRouter's `usage.cost` (USD)
@@ -1529,6 +1829,14 @@ pub fn parse_openai_reply(body: &str) -> Result<TurnOutput, ClientError> {
     // Cut off at the output limit: the run loop holds its tool calls, and with
     // no answer text the router reads it as a spent budget (E14).
     let truncated = v["choices"][0]["finish_reason"].as_str() == Some("length");
+    if v["choices"][0]["finish_reason"].as_str() == Some(CONTENT_FILTER)
+        && super::refusal_retry::content_filter_retries()
+    {
+        return Err(content_filter_refusal());
+    }
+    let mut sources: Vec<String> = Vec::new();
+    collect_url_annotations(&msg["annotations"], &mut sources);
+    collect_citation_urls(&v["citations"], &mut sources);
     Ok(TurnOutput {
         truncated,
         truncate_reason: truncated.then(|| "max_output_tokens".to_string()),
@@ -1536,6 +1844,7 @@ pub fn parse_openai_reply(body: &str) -> Result<TurnOutput, ClientError> {
         reasoning: reasoning.to_string(),
         reasoning_items,
         calls,
+        sources,
         usage: Usage {
             input_tokens: u64_at(u, &["prompt_tokens"]),
             output_tokens: u64_at(u, &["completion_tokens"]),
@@ -1548,6 +1857,187 @@ pub fn parse_openai_reply(body: &str) -> Result<TurnOutput, ClientError> {
         },
         ..TurnOutput::default()
     })
+}
+
+fn push_unique(list: &mut Vec<String>, item: String) {
+    let trimmed = item.trim();
+    if !trimmed.is_empty() && !list.iter().any(|existing| existing == trimmed) {
+        list.push(trimmed.to_string());
+    }
+}
+
+fn collect_url_annotations(annotations: &Value, sources: &mut Vec<String>) {
+    for note in annotations.as_array().into_iter().flatten() {
+        let typ = note["type"].as_str().unwrap_or("");
+        let url = if typ == "url_citation" {
+            note["url_citation"]["url"]
+                .as_str()
+                .or_else(|| note["url"].as_str())
+        } else {
+            note["url"].as_str()
+        };
+        if let Some(u) = url {
+            push_unique(sources, u.to_string());
+        }
+    }
+}
+
+fn collect_citation_urls(citations: &Value, sources: &mut Vec<String>) {
+    for c in citations.as_array().into_iter().flatten() {
+        if let Some(u) = c.as_str() {
+            push_unique(sources, u.to_string());
+        } else if let Some(u) = c["url"].as_str() {
+            push_unique(sources, u.to_string());
+        }
+    }
+}
+
+/// Parse an OpenAI `/v1/responses` non-streamed reply into a [`TurnOutput`].
+pub fn parse_openai_responses_reply(body: &str) -> Result<TurnOutput, ClientError> {
+    let v: Value = serde_json::from_str(body)
+        .map_err(|e| ClientError::Protocol(format!("provider reply: {e}")))?;
+    let Some(output) = v["output"].as_array() else {
+        return Err(ClientError::Protocol("provider reply has no output".into()));
+    };
+    let mut out = TurnOutput::default();
+    for item in output {
+        match item["type"].as_str() {
+            Some("web_search_call") => {
+                out.push_search_source(crate::tools::search_route::SOURCE_OPENAI_SEARCH);
+                if item["status"].as_str() == Some("failed") {
+                    out.set_native_search_error("OpenAI web_search failed");
+                }
+            }
+            Some("message") => {
+                for part in item["content"].as_array().into_iter().flatten() {
+                    if let Some(t) = part["text"].as_str() {
+                        out.text.push_str(t);
+                    }
+                    collect_url_annotations(&part["annotations"], &mut out.sources);
+                }
+            }
+            Some("function_call") => {
+                let name = item["name"].as_str().unwrap_or("").to_string();
+                if !name.is_empty() {
+                    let arguments = match &item["arguments"] {
+                        Value::String(s) => s.clone(),
+                        other if !other.is_null() => other.to_string(),
+                        _ => "{}".into(),
+                    };
+                    out.calls.push(FunctionCall {
+                        call_id: item["call_id"]
+                            .as_str()
+                            .or_else(|| item["id"].as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        name,
+                        arguments,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    if out.text.is_empty() {
+        if let Some(t) = v["output_text"].as_str() {
+            out.text = t.to_string();
+        }
+    }
+    let incomplete = v["status"].as_str() == Some("incomplete");
+    let reason = v["incomplete_details"]["reason"].as_str();
+    if incomplete
+        && reason == Some(CONTENT_FILTER)
+        && super::refusal_retry::content_filter_retries()
+    {
+        return Err(content_filter_refusal());
+    }
+    if incomplete {
+        out.truncated = true;
+        out.truncate_reason = reason.map(str::to_string);
+    }
+    let u = &v["usage"];
+    out.usage = Usage {
+        input_tokens: u64_at(u, &["input_tokens"]),
+        output_tokens: u64_at(u, &["output_tokens"]),
+        reasoning_tokens: u64_at(u, &["output_tokens_details", "reasoning_tokens"]),
+        cached_tokens: u64_at(u, &["input_tokens_details", "cached_tokens"]),
+        ..Usage::default()
+    };
+    Ok(out)
+}
+
+/// Parse a Google Gemini `generateContent` JSON reply into a [`TurnOutput`].
+pub fn parse_gemini_reply(body: &str) -> Result<TurnOutput, ClientError> {
+    let v: Value = serde_json::from_str(body)
+        .map_err(|e| ClientError::Protocol(format!("provider reply: {e}")))?;
+    let cand = &v["candidates"][0];
+    if cand.is_null() {
+        return Err(ClientError::Protocol(
+            "provider reply has no candidates".into(),
+        ));
+    }
+    let finish = cand["finishReason"].as_str();
+    if matches!(finish, Some("SAFETY" | "PROHIBITED_CONTENT" | "RECITATION"))
+        && super::refusal_retry::content_filter_retries()
+    {
+        return Err(content_filter_refusal());
+    }
+    let mut out = TurnOutput::default();
+    let mut call_idx = 0usize;
+    for part in cand["content"]["parts"].as_array().into_iter().flatten() {
+        if part["thought"].as_bool() == Some(true) {
+            out.reasoning.push_str(part["text"].as_str().unwrap_or(""));
+        } else if let Some(t) = part["text"].as_str() {
+            out.text.push_str(t);
+        } else if part["functionCall"].is_object() {
+            let fc = &part["functionCall"];
+            let name = fc["name"].as_str().unwrap_or("").to_string();
+            if !name.is_empty() {
+                call_idx += 1;
+                out.calls.push(FunctionCall {
+                    call_id: format!("{name}:gemini-{call_idx}"),
+                    name,
+                    arguments: if fc["args"].is_null() {
+                        "{}".into()
+                    } else {
+                        fc["args"].to_string()
+                    },
+                });
+            }
+        }
+    }
+    let grounding = &cand["groundingMetadata"];
+    let had_queries = grounding["webSearchQueries"]
+        .as_array()
+        .is_some_and(|q| !q.is_empty());
+    let had_chunks = grounding["groundingChunks"]
+        .as_array()
+        .is_some_and(|c| !c.is_empty());
+    if had_queries || had_chunks {
+        out.push_search_source(crate::tools::search_route::SOURCE_GOOGLE_SEARCH);
+    }
+    for chunk in grounding["groundingChunks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        if let Some(url) = chunk["web"]["uri"].as_str() {
+            push_unique(&mut out.sources, url.to_string());
+        }
+    }
+    if finish == Some("MAX_TOKENS") {
+        out.truncated = true;
+        out.truncate_reason = Some("max_output_tokens".into());
+    }
+    let u = &v["usageMetadata"];
+    out.usage = Usage {
+        input_tokens: u64_at(u, &["promptTokenCount"]),
+        output_tokens: u64_at(u, &["candidatesTokenCount"]),
+        reasoning_tokens: u64_at(u, &["thoughtsTokenCount"]),
+        cached_tokens: u64_at(u, &["cachedContentTokenCount"]),
+        ..Usage::default()
+    };
+    Ok(out)
 }
 
 /// An Anthropic `stop_reason` folded into the turn, shared by the
@@ -1601,13 +2091,47 @@ pub fn parse_anthropic_reply(body: &str) -> Result<TurnOutput, ClientError> {
     };
     for b in blocks {
         match b["type"].as_str() {
-            Some("text") => out.text.push_str(b["text"].as_str().unwrap_or("")),
+            Some("text") => {
+                out.text.push_str(b["text"].as_str().unwrap_or(""));
+                collect_citation_urls(&b["citations"], &mut out.sources);
+            }
             Some("thinking") => out.reasoning.push_str(b["thinking"].as_str().unwrap_or("")),
             Some("tool_use") => out.calls.push(FunctionCall {
                 call_id: b["id"].as_str().unwrap_or("").to_string(),
                 name: b["name"].as_str().unwrap_or("").to_string(),
                 arguments: b["input"].to_string(),
             }),
+            Some("server_tool_use") => match b["name"].as_str() {
+                Some("web_search") => {
+                    out.push_search_source(crate::tools::search_route::SOURCE_ANTHROPIC_SEARCH)
+                }
+                Some("web_fetch") => {
+                    out.push_search_source(crate::tools::search_route::SOURCE_ANTHROPIC_FETCH)
+                }
+                _ => {}
+            },
+            Some("web_search_tool_result") => {
+                out.push_search_source(crate::tools::search_route::SOURCE_ANTHROPIC_SEARCH);
+                if b["content"]["type"].as_str() == Some("web_search_tool_result_error") {
+                    let code = b["content"]["error_code"].as_str().unwrap_or("unavailable");
+                    out.set_native_search_error(format!("Anthropic web_search error: {code}"));
+                } else {
+                    for hit in b["content"].as_array().into_iter().flatten() {
+                        if let Some(url) = hit["url"].as_str() {
+                            push_unique(&mut out.sources, url.to_string());
+                        }
+                    }
+                }
+            }
+            Some("web_fetch_tool_result") => {
+                out.push_search_source(crate::tools::search_route::SOURCE_ANTHROPIC_FETCH);
+                if b["content"]["type"].as_str() == Some("web_fetch_tool_result_error") {
+                    let code = b["content"]["error_code"].as_str().unwrap_or("unavailable");
+                    out.set_native_search_error(format!("Anthropic web_fetch error: {code}"));
+                } else if let Some(url) = b["content"]["url"].as_str() {
+                    push_unique(&mut out.sources, url.to_string());
+                }
+            }
             _ => {}
         }
     }
@@ -1684,16 +2208,57 @@ impl AnthropicStream {
             "message_start" => self.usage(&v["message"]["usage"]),
             "content_block_start" => {
                 let b = &v["content_block"];
-                if b["type"].as_str() == Some("tool_use") {
-                    let at = v["index"].as_u64().unwrap_or(0) as usize;
-                    self.tools.insert(
-                        at,
-                        StreamTool {
-                            id: b["id"].as_str().unwrap_or("").to_string(),
-                            name: b["name"].as_str().unwrap_or("").to_string(),
-                            json: String::new(),
-                        },
-                    );
+                match b["type"].as_str() {
+                    Some("tool_use") => {
+                        let at = v["index"].as_u64().unwrap_or(0) as usize;
+                        self.tools.insert(
+                            at,
+                            StreamTool {
+                                id: b["id"].as_str().unwrap_or("").to_string(),
+                                name: b["name"].as_str().unwrap_or("").to_string(),
+                                json: String::new(),
+                            },
+                        );
+                    }
+                    Some("server_tool_use") => match b["name"].as_str() {
+                        Some("web_search") => self.out.push_search_source(
+                            crate::tools::search_route::SOURCE_ANTHROPIC_SEARCH,
+                        ),
+                        Some("web_fetch") => self
+                            .out
+                            .push_search_source(crate::tools::search_route::SOURCE_ANTHROPIC_FETCH),
+                        _ => {}
+                    },
+                    Some("web_search_tool_result") => {
+                        self.out.push_search_source(
+                            crate::tools::search_route::SOURCE_ANTHROPIC_SEARCH,
+                        );
+                        if b["content"]["type"].as_str() == Some("web_search_tool_result_error") {
+                            let code = b["content"]["error_code"].as_str().unwrap_or("unavailable");
+                            self.out.set_native_search_error(format!(
+                                "Anthropic web_search error: {code}"
+                            ));
+                        } else {
+                            for hit in b["content"].as_array().into_iter().flatten() {
+                                if let Some(url) = hit["url"].as_str() {
+                                    push_unique(&mut self.out.sources, url.to_string());
+                                }
+                            }
+                        }
+                    }
+                    Some("web_fetch_tool_result") => {
+                        self.out
+                            .push_search_source(crate::tools::search_route::SOURCE_ANTHROPIC_FETCH);
+                        if b["content"]["type"].as_str() == Some("web_fetch_tool_result_error") {
+                            let code = b["content"]["error_code"].as_str().unwrap_or("unavailable");
+                            self.out.set_native_search_error(format!(
+                                "Anthropic web_fetch error: {code}"
+                            ));
+                        } else if let Some(url) = b["content"]["url"].as_str() {
+                            push_unique(&mut self.out.sources, url.to_string());
+                        }
+                    }
+                    _ => {}
                 }
             }
             "content_block_delta" => {
@@ -1718,6 +2283,11 @@ impl AnthropicStream {
                         let at = v["index"].as_u64().unwrap_or(0) as usize;
                         if let Some(tool) = self.tools.get_mut(&at) {
                             tool.json.push_str(d["partial_json"].as_str().unwrap_or(""));
+                        }
+                    }
+                    "citations_delta" => {
+                        if let Some(url) = d["citation"]["url"].as_str() {
+                            push_unique(&mut self.out.sources, url.to_string());
                         }
                     }
                     _ => {}
@@ -1771,8 +2341,7 @@ impl AnthropicStream {
 /// An `error` event on the stream, as the client's own error classes:
 /// the HTTP layer never saw these, the stream itself carried them.
 fn anthropic_stream_error(e: &Value) -> ClientError {
-    let message =
-        nyx_core::redact_secrets(e["message"].as_str().unwrap_or("the stream failed"));
+    let message = nyx_core::redact_secrets(e["message"].as_str().unwrap_or("the stream failed"));
     match e["type"].as_str().unwrap_or("") {
         "overloaded_error" => ClientError::Server {
             status: 529,
@@ -1882,6 +2451,9 @@ impl OpenAiStream {
         }
         let choice = &v["choices"][0];
         let d = &choice["delta"];
+        collect_url_annotations(&d["annotations"], &mut self.out.sources);
+        collect_url_annotations(&choice["message"]["annotations"], &mut self.out.sources);
+        collect_citation_urls(&v["citations"], &mut self.out.sources);
         if let Some(t) = d["content"].as_str().filter(|t| !t.is_empty()) {
             self.shown = true;
             self.out.text.push_str(t);
@@ -1941,6 +2513,9 @@ impl OpenAiStream {
         if reason == "length" {
             self.out.truncated = true;
             self.out.truncate_reason = Some("max_output_tokens".into());
+        }
+        if reason == CONTENT_FILTER && super::refusal_retry::content_filter_retries() {
+            return Err(content_filter_refusal());
         }
         self.out.calls = std::mem::take(&mut self.tools)
             .into_values()
@@ -2201,8 +2776,7 @@ pub fn policy_refusal(status: u16, message: &str) -> bool {
 }
 
 /// OpenRouter's own free router, a model id like any other.
-pub const OPENROUTER_FREE_ROUTER: &str =
-    nyx_core::model_registry::discover::OPENROUTER_FREE_ROUTER;
+pub const OPENROUTER_FREE_ROUTER: &str = nyx_core::model_registry::discover::OPENROUTER_FREE_ROUTER;
 
 /// A free tier on OpenRouter: a `:free` variant or its free router. Takes the
 /// wire model (`google/x:free`) or the registry id (`openrouter/google/x:free`).
@@ -2388,6 +2962,8 @@ struct ReadyCall {
     key: Zeroizing<String>,
     url: String,
     openrouter: bool,
+    search_route: crate::tools::search_route::SearchRoute,
+    anthropic_web_fetch: bool,
     backup_wire: Option<String>,
     reg: Arc<Registry>,
     body: Value,
@@ -2405,6 +2981,7 @@ enum Prep {
 /// grant (one egress line, `span_id` on it; with no grant the send rail
 /// refuses and nothing is sent) and the body.
 /// `stream` asks Anthropic or OpenRouter for its event stream.
+#[allow(clippy::too_many_arguments)]
 fn prepare_call(
     config_dir: &Path,
     class: &str,
@@ -2415,7 +2992,11 @@ fn prepare_call(
     span_id: &str,
     cancel: &CancelToken,
     stream: bool,
+    native_failed: bool,
 ) -> Result<Prep, ClientError> {
+    use crate::tools::search_route::{
+        classify_provider, is_x_query, latest_user_text, openrouter_opt_in, resolve, RouteCtx,
+    };
     let (pid, wire_model) = split_provider_model(model)
         .ok_or_else(|| ClientError::Protocol(format!("`{model}` is not a provider model")))?;
     let p = provider(config_dir, pid)
@@ -2438,12 +3019,28 @@ fn prepare_call(
         )));
     }
     let openrouter = p.is_openrouter();
+    let local_only = crate::code_panel::app_wide_local_only(config_dir)
+        || crate::code_panel::session_local_only(&req.conversation_id);
+    let user_text = latest_user_text(&req.input);
+    let provider_kind = classify_provider(to, Some(p.kind), wire_model);
+    let search_route = resolve(&RouteCtx {
+        provider: provider_kind,
+        model: wire_model,
+        hosted_allowed: req.hosted_search,
+        offline: nyx_core::offline::enabled(),
+        local_only,
+        chat_only: false,
+        lean_coding: false,
+        native_failed,
+        openrouter_opt_in: openrouter_opt_in(config_dir),
+        x_intent: is_x_query(&user_text),
+    });
     // The prompt calls the assistant Grok: every call that reaches a provider
     // is told which model really answers, so it says so when asked.
     super::identity::stamp(&mut req.to_mut().input, model, None, effort);
     let key = key(config_dir, &p.id)
         .ok_or_else(|| ClientError::Protocol(format!("no key for {}: add it in Settings", p.id)))?;
-    let url = p.call_url();
+    let url = p.call_url_for(search_route, wire_model);
     let egress = EgressReq {
         span_id,
         ..EgressReq::new(&url, data)
@@ -2458,7 +3055,15 @@ fn prepare_call(
     }
     let (reg, profiles) = super::live::snapshot(config_dir);
     let max_output = reg.get(model).and_then(|r| r.meta.max_output);
-    let mut body = request_body(p.kind, wire_model, effort, &req, max_output);
+    let (mut body, anthropic_web_fetch) = request_body_for(
+        search_route,
+        p.kind,
+        wire_model,
+        effort,
+        &req,
+        max_output,
+        to,
+    );
     let backup = openrouter
         .then(|| call_backup(config_dir, &reg, &profiles, class, model, effort, &req))
         .flatten();
@@ -2486,6 +3091,8 @@ fn prepare_call(
         key,
         url,
         openrouter,
+        search_route,
+        anthropic_web_fetch,
         backup_wire: backup_wire.map(str::to_string),
         reg,
         body,
@@ -2493,12 +3100,45 @@ fn prepare_call(
     })))
 }
 
-/// Send one routed call to a provider you added: `model` is its registry id
-/// (`<provider>/<model>`), `effort` the router's pick from that model's own
-/// list, `class` the call's class (an OpenRouter call's backup is ranked for
-/// it). It goes only under your grant (one egress line, `span_id` on it);
-/// with no grant the send rail refuses it and nothing is sent.
-pub fn call_model(
+fn note_openrouter_source(route: crate::tools::search_route::SearchRoute, turn: &mut TurnOutput) {
+    if route == crate::tools::search_route::SearchRoute::OpenRouterNative
+        && !turn.sources.is_empty()
+    {
+        turn.push_search_source(crate::tools::search_route::SOURCE_OPENROUTER_WEB);
+    }
+}
+
+fn parse_turn_for_route(
+    route: crate::tools::search_route::SearchRoute,
+    kind: ProviderKind,
+    body: &str,
+) -> Result<TurnOutput, ClientError> {
+    use crate::tools::search_route::SearchRoute;
+    let mut turn = match route {
+        SearchRoute::OpenAiNative => parse_openai_responses_reply(body)?,
+        SearchRoute::GeminiNative => parse_gemini_reply(body)?,
+        _ => match kind {
+            ProviderKind::OpenAiCompatible => parse_openai_reply(body)?,
+            ProviderKind::Anthropic => parse_anthropic_reply(body)?,
+        },
+    };
+    note_openrouter_source(route, &mut turn);
+    Ok(turn)
+}
+
+fn native_http_fallback_worthy(err: &ClientError) -> bool {
+    crate::tools::search_route::is_native_search_error(err)
+        || matches!(
+            err,
+            ClientError::Protocol(m)
+                if m.starts_with("HTTP 400")
+                    || m.starts_with("HTTP 404")
+                    || m.starts_with("HTTP 422")
+        )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn call_model_once(
     config_dir: &Path,
     class: &str,
     model: &str,
@@ -2507,21 +3147,30 @@ pub fn call_model(
     data: &[DataClass],
     span_id: &str,
     cancel: &CancelToken,
-) -> Result<TurnOutput, ClientError> {
+    native_failed: bool,
+) -> Result<(TurnOutput, crate::tools::search_route::SearchRoute), ClientError> {
     let ready = match prepare_call(
-        config_dir, class, model, effort, req, data, span_id, cancel, false,
+        config_dir,
+        class,
+        model,
+        effort,
+        req,
+        data,
+        span_id,
+        cancel,
+        false,
+        native_failed,
     )? {
-        Prep::Held(turn) => return Ok(*turn),
+        Prep::Held(turn) => return Ok((*turn, crate::tools::search_route::SearchRoute::Disabled)),
         Prep::Ready(r) => r,
     };
+    let route = ready.search_route;
     let body = ready.body.to_string();
+    let headers = ready
+        .p
+        .headers_for(&ready.key, route, ready.anthropic_web_fetch);
     let r = transport_for(config_dir)
-        .post_within(
-            &ready.url,
-            &ready.p.headers(&ready.key),
-            &body,
-            ready.call_timeout,
-        )
+        .post_within(&ready.url, &headers, &body, ready.call_timeout)
         .map_err(|e| ClientError::Transport(nyx_core::redact_secrets(&e)))?;
     // Cancelled while on the wire (a replaced or timed-out request): drop the reply.
     if cancel.is_cancelled() {
@@ -2542,10 +3191,7 @@ pub fn call_model(
         );
         return Err(error_of(r.status, &r.body, &r.headers, ready.openrouter));
     }
-    let mut turn = match ready.p.kind {
-        ProviderKind::OpenAiCompatible => parse_openai_reply(&r.body),
-        ProviderKind::Anthropic => parse_anthropic_reply(&r.body),
-    }?;
+    let mut turn = parse_turn_for_route(route, ready.p.kind, &r.body)?;
     if ready.p.kind == ProviderKind::Anthropic {
         note_anthropic_turn(
             config_dir,
@@ -2562,19 +3208,49 @@ pub fn call_model(
         .ok()
         .and_then(|v| v["model"].as_str().map(str::to_string));
     tag_reasoning(&mut turn, &ready, answered.as_deref());
-    Ok(turn)
+    Ok((turn, route))
 }
 
-/// [`call_model`] for the chat's streamed path: an Anthropic or an
-/// OpenRouter call is sent as an event stream and the answer reaches
-/// `sink` as it is written, with the native stream's failure rules (a
-/// mid-stream failure before anything showed fails over like any
-/// provider error; one after text showed is a cut-off the turn stops
-/// with). Any other OpenAI-compatible host you added keeps the
-/// whole-reply call — its answer goes out as one delta, the way the
-/// chat has always shown it, since not every such host streams the
-/// same way. A held reply goes out as one delta too.
-pub fn stream_model(
+/// Send one routed call to a provider you added: `model` is its registry id
+/// (`<provider>/<model>`), `effort` the router's pick from that model's own
+/// list, `class` the call's class (an OpenRouter call's backup is ranked for
+/// it). It goes only under your grant (one egress line, `span_id` on it);
+/// with no grant the send rail refuses it and nothing is sent.
+pub fn call_model(
+    config_dir: &Path,
+    class: &str,
+    model: &str,
+    effort: Option<&str>,
+    req: &ResponsesRequest,
+    data: &[DataClass],
+    span_id: &str,
+    cancel: &CancelToken,
+) -> Result<TurnOutput, ClientError> {
+    match call_model_once(
+        config_dir, class, model, effort, req, data, span_id, cancel, false,
+    ) {
+        Ok((turn, route))
+            if route.is_native()
+                && turn.native_search_error().is_some()
+                && turn.text.trim().is_empty()
+                && turn.calls.is_empty() =>
+        {
+            call_model_once(
+                config_dir, class, model, effort, req, data, span_id, cancel, true,
+            )
+            .map(|(fallback_turn, _)| fallback_turn)
+        }
+        Ok((turn, _)) => Ok(turn),
+        Err(err) if req.hosted_search && native_http_fallback_worthy(&err) => call_model_once(
+            config_dir, class, model, effort, req, data, span_id, cancel, true,
+        )
+        .map(|(fallback_turn, _)| fallback_turn),
+        Err(err) => Err(err),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_model_once(
     config_dir: &Path,
     class: &str,
     model: &str,
@@ -2584,39 +3260,64 @@ pub fn stream_model(
     span_id: &str,
     cancel: &CancelToken,
     sink: &mut dyn FnMut(StreamEvent),
-) -> Result<TurnOutput, ClientError> {
+    native_failed: bool,
+) -> Result<(TurnOutput, crate::tools::search_route::SearchRoute, bool), ClientError> {
     let streams = split_provider_model(model)
         .and_then(|(pid, _)| provider(config_dir, pid))
         .is_some_and(|p| p.kind == ProviderKind::Anthropic || p.is_openrouter());
     if !streams {
-        let turn = call_model(config_dir, class, model, effort, req, data, span_id, cancel)?;
-        if !turn.text.is_empty() {
+        let (turn, route) = call_model_once(
+            config_dir,
+            class,
+            model,
+            effort,
+            req,
+            data,
+            span_id,
+            cancel,
+            native_failed,
+        )?;
+        let streamed_text = !turn.text.is_empty();
+        if streamed_text {
             sink(StreamEvent::TextDelta(turn.text.clone()));
         }
-        return Ok(turn);
+        return Ok((turn, route, streamed_text));
     }
     let ready = match prepare_call(
-        config_dir, class, model, effort, req, data, span_id, cancel, true,
+        config_dir,
+        class,
+        model,
+        effort,
+        req,
+        data,
+        span_id,
+        cancel,
+        true,
+        native_failed,
     )? {
         Prep::Held(turn) => {
-            if !turn.text.is_empty() {
+            let streamed_text = !turn.text.is_empty();
+            if streamed_text {
                 sink(StreamEvent::TextDelta(turn.text.clone()));
             }
-            return Ok(*turn);
+            return Ok((
+                *turn,
+                crate::tools::search_route::SearchRoute::Disabled,
+                streamed_text,
+            ));
         }
         Prep::Ready(r) => r,
     };
+    let route = ready.search_route;
     let body = ready.body.to_string();
+    let headers = ready
+        .p
+        .headers_for(&ready.key, route, ready.anthropic_web_fetch);
     // Stop hangs up the socket even before the first byte, so the provider
     // stops generating (and billing) a reply nobody will read.
     let stop = cancel.stop_switch();
     let opened = nyx_core::http::with_stop(&stop, || {
-        transport_for(config_dir).post_streamed(
-            &ready.url,
-            &ready.p.headers(&ready.key),
-            &body,
-            ready.call_timeout,
-        )
+        transport_for(config_dir).post_streamed(&ready.url, &headers, &body, ready.call_timeout)
     });
     if opened.is_err() && cancel.is_cancelled() {
         return Err(ClientError::Cancelled);
@@ -2648,11 +3349,83 @@ pub fn stream_model(
     }
     let headers = std::mem::take(&mut s.headers);
     if ready.p.kind == ProviderKind::OpenAiCompatible {
-        return read_openrouter_reply(config_dir, model, &ready, s.reader, &headers, cancel, sink);
+        let mut turn =
+            read_openrouter_reply(config_dir, model, &ready, s.reader, &headers, cancel, sink)?;
+        note_openrouter_source(route, &mut turn);
+        let streamed_text = !turn.text.is_empty();
+        return Ok((turn, route, streamed_text));
     }
-    let (mut turn, cache_write) = read_anthropic_stream(s.reader, cancel, sink)?;
+    let mut streamed_text = false;
+    let (mut turn, cache_write) = read_anthropic_stream(s.reader, cancel, &mut |ev| {
+        if matches!(&ev, StreamEvent::TextDelta(t) if !t.is_empty()) {
+            streamed_text = true;
+        }
+        sink(ev);
+    })?;
     note_anthropic_turn(config_dir, &ready, model, &mut turn, cache_write, &headers);
-    Ok(turn)
+    Ok((turn, route, streamed_text))
+}
+
+/// [`call_model`] for the chat's streamed path: an Anthropic or an
+/// OpenRouter call is sent as an event stream and the answer reaches
+/// `sink` as it is written, with the native stream's failure rules (a
+/// mid-stream failure before anything showed fails over like any
+/// provider error; one after text showed is a cut-off the turn stops
+/// with). Any other OpenAI-compatible host you added keeps the
+/// whole-reply call — its answer goes out as one delta, the way the
+/// chat has always shown it, since not every such host streams the
+/// same way. A held reply goes out as one delta too.
+pub fn stream_model(
+    config_dir: &Path,
+    class: &str,
+    model: &str,
+    effort: Option<&str>,
+    req: &ResponsesRequest,
+    data: &[DataClass],
+    span_id: &str,
+    cancel: &CancelToken,
+    sink: &mut dyn FnMut(StreamEvent),
+) -> Result<TurnOutput, ClientError> {
+    let mut streamed_any = false;
+    let first = stream_model_once(
+        config_dir,
+        class,
+        model,
+        effort,
+        req,
+        data,
+        span_id,
+        cancel,
+        &mut |ev| {
+            if matches!(&ev, StreamEvent::TextDelta(t) if !t.is_empty()) {
+                streamed_any = true;
+            }
+            sink(ev);
+        },
+        false,
+    );
+    match first {
+        Ok((turn, route, _))
+            if !streamed_any
+                && route.is_native()
+                && turn.native_search_error().is_some()
+                && turn.text.trim().is_empty()
+                && turn.calls.is_empty() =>
+        {
+            stream_model_once(
+                config_dir, class, model, effort, req, data, span_id, cancel, sink, true,
+            )
+            .map(|(fallback_turn, _, _)| fallback_turn)
+        }
+        Ok((turn, _, _)) => Ok(turn),
+        Err(err) if !streamed_any && req.hosted_search && native_http_fallback_worthy(&err) => {
+            stream_model_once(
+                config_dir, class, model, effort, req, data, span_id, cancel, sink, true,
+            )
+            .map(|(fallback_turn, _, _)| fallback_turn)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 /// Claude's account state rides on its replies, streamed or whole:
@@ -2806,6 +3579,7 @@ pub fn probe_model(
         PROBE_DATA,
         span_id,
         &cancel,
+        false,
         false,
     )? {
         // Held back before the wire (a cancel, a spend hold): that says
@@ -2970,6 +3744,76 @@ mod tests {
         assert_eq!(frames[0]["n"], 1);
         assert_eq!(frames[1]["n"], 2);
         assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn an_openai_content_filter_finish_is_a_refusal_even_after_text_showed() {
+        let _retry = super::super::refusal_retry::FilterRetries::set(true);
+        let refused = ClientError::Refused {
+            message: "its content filter stopped the reply".into(),
+        };
+        let raw = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Sure, here\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"content_filter\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let mut st = OpenAiStream::default();
+        let mut shown = String::new();
+        read_stream(
+            Cursor::new(raw.as_bytes().to_vec()),
+            &CancelToken::new(),
+            &mut |ev| {
+                if let StreamEvent::TextDelta(t) = ev {
+                    shown.push_str(&t);
+                }
+            },
+            &mut st,
+        )
+        .unwrap();
+        assert_eq!(shown, "Sure, here");
+        let was_shown = st.shown;
+        let err = st
+            .finish()
+            .map_err(|e| cut_off_if_shown(was_shown, e))
+            .unwrap_err();
+        assert_eq!(err, refused);
+        let whole = r#"{"choices":[{"message":{"content":""},"finish_reason":"content_filter"}]}"#;
+        assert_eq!(parse_openai_reply(whole).unwrap_err(), refused);
+        let stop = r#"{"choices":[{"message":{"content":"Hi"},"finish_reason":"stop"}]}"#;
+        assert_eq!(parse_openai_reply(stop).unwrap().text, "Hi");
+    }
+
+    #[test]
+    fn with_no_local_retry_ready_a_content_filter_finish_keeps_the_reply() {
+        let _retry = super::super::refusal_retry::FilterRetries::set(false);
+        let raw = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Sure, here\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{}\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"content_filter\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let mut st = OpenAiStream::default();
+        read_stream(
+            Cursor::new(raw.as_bytes().to_vec()),
+            &CancelToken::new(),
+            &mut |_| {},
+            &mut st,
+        )
+        .unwrap();
+        let (turn, _) = st.finish().expect("the streamed reply stays");
+        assert_eq!(turn.text, "Sure, here");
+        assert_eq!(
+            turn.calls,
+            vec![FunctionCall {
+                call_id: "c1".into(),
+                name: "read_file".into(),
+                arguments: "{}".into(),
+            }]
+        );
+        assert!(!turn.truncated);
+        let whole =
+            r#"{"choices":[{"message":{"content":"Partly"},"finish_reason":"content_filter"}]}"#;
+        assert_eq!(parse_openai_reply(whole).unwrap().text, "Partly");
     }
 
     #[test]

@@ -1,6 +1,5 @@
 import {
   useEffect,
-  useLayoutEffect,
   useRef,
   useState,
   type CSSProperties,
@@ -31,12 +30,15 @@ import { SessionsBoard } from "./SessionsBoard";
 import { CardChat, ownChat } from "./WorkboardChat";
 import { CardTriage, dueLocalValue, priorityChip } from "./WorkboardTriage";
 import { PageShell } from "./LayoutPrimitives";
+import { errorText } from "./errorText";
 import { Menu, MenuItem } from "./Menu";
-import { PageHead, StatusLine, useNote } from "./ui";
+import { ConfirmRow, PageHead, StatusLine, useNote, type Note } from "./ui";
 import { WorkflowDetail } from "./ProofDrawer";
 import { WorkflowRail, hasWorkflow } from "./WorkflowRail";
 import { WorkflowPicker, addCard, attachPick, type WorkflowPick } from "./WorkflowPicker";
 import { ago } from "./ago";
+import { startPoll } from "./features/poll/startPoll";
+import { useRovingTabs } from "./features/roving-tabs/useRovingTabs";
 import {
   BoardCardPreview,
   BoardDndProvider,
@@ -52,7 +54,7 @@ import {
   laneOf,
   type DragTarget,
 } from "./features/workboard-drag/dragTargets";
-import "./Workboard.css";
+import "./features/workboard/Workboard.css";
 
 export type WorkboardKind = "cards" | "sessions";
 
@@ -136,11 +138,16 @@ export function Workboard({
   onOpenChat?: (id: string) => void;
 }) {
   const [kind, setKind] = useState<WorkboardKind>("cards");
+  const kindOrder: WorkboardKind[] = ["cards", "sessions"];
+  const { onKeyDown: onKindTabsKeyDown } = useRovingTabs({
+    onMove: (index) => setKind(kindOrder[index] ?? kind),
+  });
   const [page, setPage] = useState<BoardPage | null>(null);
   const [pick, setPick] = useState<WorkflowPick>(null);
   const [title, setTitle] = useState("");
   const [detail, setDetail] = useState("");
   const { note, ok: noteOk, fail: noteFail, clear: noteClear } = useNote();
+  const [cardNote, setCardNote] = useState<{ id: string; note: NonNullable<Note> } | null>(null);
   const [busy, setBusy] = useState(false);
   const [showArchived, setShowArchived] = useState(false);
   const [query, setQuery] = useState("");
@@ -149,6 +156,9 @@ export function Workboard({
   const [dragging, setDragging] = useState<ActiveDrag | null>(null);
   const [dragOver, setDragOver] = useState<DragTarget | null>(null);
   const [open, setOpen] = useState<string | null>(null);
+  const [chatDrafts, setChatDrafts] = useState<Record<string, string>>({});
+  const [blockDrafts, setBlockDrafts] = useState<Record<string, string | null>>({});
+  const [stepsDrafts, setStepsDrafts] = useState<Record<string, string | null>>({});
   const titleInput = useRef<HTMLInputElement>(null);
 
   // The clock for "5m ago": read when the board or a log loads, and each minute.
@@ -182,9 +192,15 @@ export function Workboard({
   useEffect(() => {
     if (!open) return;
     function onKey(e: KeyboardEvent) {
-      if (e.key !== "Escape" || e.defaultPrevented) return;
+      if (e.key !== "Escape" || e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
       const target = e.target as HTMLElement | null;
-      if (target?.closest("[role='menu'], [role='listbox'], select")) return;
+      if (
+        target?.closest(
+          "input, textarea, [contenteditable='true'], [contenteditable=''], [role='menu'], [role='listbox'], select",
+        )
+      ) {
+        return;
+      }
       e.preventDefault();
       setOpen(null);
     }
@@ -206,7 +222,7 @@ export function Workboard({
   useEffect(() => {
     if (stamp === undefined) return;
     let live = true;
-    const timer = window.setInterval(() => {
+    const stop = startPoll(() => {
       const gen = mutationGenRef.current;
       workboardStamp().then(
         (current) => {
@@ -222,10 +238,10 @@ export function Workboard({
         },
         () => {},
       );
-    }, STAMP_EVERY_MS);
+    }, { intervalMs: STAMP_EVERY_MS });
     return () => {
       live = false;
-      window.clearInterval(timer);
+      stop();
     };
   }, [stamp]);
 
@@ -236,18 +252,52 @@ export function Workboard({
     setOpen(openCard.id);
   }
 
-  async function run(work: () => Promise<BoardPage>, done?: string) {
+  function hasCard(nextPage: BoardPage | null, id: string): boolean {
+    return Boolean(nextPage?.columns.some((col) => col.cards.some((c) => c.id === id)));
+  }
+
+  function setCardStatus(id: string, nextPage: BoardPage | null, msg: string, isError: boolean) {
+    if (hasCard(nextPage, id)) {
+      setCardNote({ id, note: { text: msg, error: isError } });
+      noteClear();
+    } else {
+      setCardNote(null);
+      if (isError) noteFail(msg);
+      else noteOk(msg);
+    }
+  }
+
+  function noteCardFail(id: string, err: unknown) {
+    setCardStatus(id, page, errorText(err), true);
+  }
+
+  async function run(work: () => Promise<BoardPage>, done?: string, cardId?: string) {
     mutationGenRef.current += 1;
     setBusy(true);
     try {
-      setPage(await work());
-      if (done) noteOk(done);
-      else noteClear();
+      const nextPage = await work();
+      setPage(nextPage);
+      if (done) {
+        if (cardId) setCardStatus(cardId, nextPage, done, false);
+        else {
+          setCardNote(null);
+          noteOk(done);
+        }
+      } else {
+        if (cardId) setCardNote((prev) => (prev?.id === cardId ? null : prev));
+        noteClear();
+      }
       return true;
     } catch (err) {
-      noteFail(err);
       // The cabin may have changed it; show what the file holds now.
-      await getWorkboard().then(setPage, () => {});
+      const latest = await getWorkboard().catch(() => null);
+      if (latest) setPage(latest);
+      if (cardId) {
+        setCardStatus(cardId, latest ?? page, errorText(err), true);
+      } else {
+        setCardNote(null);
+        noteFail(err);
+      }
       return false;
     } finally {
       setBusy(false);
@@ -266,24 +316,27 @@ export function Workboard({
   }
 
   function act(card: BoardCard, what: BoardAct, done?: string) {
-    return run(() => workboardAct(card.id, what), done);
+    return run(() => workboardAct(card.id, what), done, card.id);
   }
 
   function work(card: BoardCard) {
-    return startWork(() => workboardWork(card.id));
+    return startWork(() => workboardWork(card.id), card.id);
   }
 
-  async function startWork(start: () => Promise<BoardWork>) {
+  async function startWork(start: () => Promise<BoardWork>, cardId?: string) {
     mutationGenRef.current += 1;
     setBusy(true);
     try {
       const started = await start();
       setPage(started.page);
+      if (cardId) setCardNote((prev) => (prev?.id === cardId ? null : prev));
       noteClear();
       onWork(started.prompt);
     } catch (err) {
-      noteFail(err);
-      await getWorkboard().then(setPage, () => {});
+      const latest = await getWorkboard().catch(() => null);
+      if (latest) setPage(latest);
+      if (cardId) setCardStatus(cardId, latest ?? page, errorText(err), true);
+      else noteFail(err);
     } finally {
       setBusy(false);
     }
@@ -297,15 +350,17 @@ export function Workboard({
       const started = await workboardResume(card.id, ownChat(card) ?? newConversationId());
       setPage(started.page);
       if (started.background) {
-        noteOk("Resumed in the background from where it left off.");
+        setCardStatus(card.id, started.page, "Resumed in the background from where it left off.", false);
         return;
       }
+      setCardNote((prev) => (prev?.id === card.id ? null : prev));
       noteClear();
       onResume?.({ conversationId: started.conversationId, prompt: started.prompt });
     } catch (err) {
-      noteFail(err);
       // A card that is gone leaves the page: show what the file holds now.
-      await getWorkboard().then(setPage, () => {});
+      const latest = await getWorkboard().catch(() => null);
+      if (latest) setPage(latest);
+      setCardStatus(card.id, latest ?? page, errorText(err), true);
     } finally {
       setBusy(false);
     }
@@ -345,11 +400,17 @@ export function Workboard({
         <PageHead title="Workboard">
           Track tasks, active runs, and verified workflows across lanes.
         </PageHead>
-        <div className="workboard-kinds" role="tablist" aria-label="Board kind">
+        <div
+          className="workboard-kinds"
+          role="tablist"
+          aria-label="Board kind"
+          onKeyDown={onKindTabsKeyDown}
+        >
           <button
             type="button"
             role="tab"
             aria-selected={kind === "cards"}
+            tabIndex={kind === "cards" ? 0 : -1}
             className={kind === "cards" ? "active" : undefined}
             onClick={() => setKind("cards")}
           >
@@ -359,6 +420,7 @@ export function Workboard({
             type="button"
             role="tab"
             aria-selected={kind === "sessions"}
+            tabIndex={kind === "sessions" ? 0 : -1}
             className={kind === "sessions" ? "active" : undefined}
             onClick={() => setKind("sessions")}
           >
@@ -419,6 +481,7 @@ export function Workboard({
       )}
       {page && total === 0 && (
         <div className="wb-empty-state">
+          <h2 className="wb-empty-title">Board is clear</h2>
           <p className="empty">{BOARD_EMPTY}</p>
           <button type="button" className="wb-primary-btn" onClick={() => titleInput.current?.focus()}>
             New card
@@ -475,20 +538,34 @@ export function Workboard({
                       now={now}
                       isOpen={open === card.id}
                       resumable={resumable && Boolean(onResume)}
+                      cardNote={cardNote?.id === card.id ? cardNote.note : null}
+                      chatDraft={chatDrafts[card.id] ?? ""}
+                      onChatDraftChange={(next) =>
+                        setChatDrafts((prev) => ({ ...prev, [card.id]: next }))
+                      }
+                      blockDraft={card.id in blockDrafts ? blockDrafts[card.id] : null}
+                      onBlockDraftChange={(next) =>
+                        setBlockDrafts((prev) => ({ ...prev, [card.id]: next }))
+                      }
+                      stepsDraft={card.id in stepsDrafts ? stepsDrafts[card.id] : null}
+                      onStepsDraftChange={(next) =>
+                        setStepsDrafts((prev) => ({ ...prev, [card.id]: next }))
+                      }
                       onToggle={() => setOpen(open === card.id ? null : card.id)}
                       onAct={(what, done) => act(card, what, done)}
                       onWork={() => void work(card)}
                       onResume={() => void resume(card)}
-                      onPlaybook={(id, name) => void startWork(() => workboardPlaybook(card.id, id, name))}
+                      onPlaybook={(id, name) => void startWork(() => workboardPlaybook(card.id, id, name), card.id)}
                       onRecur={(choice) =>
                         void run(
                           () => workboardRecur(card.id, choice),
                           "It recurs now. Each run reports back on this card.",
+                          card.id,
                         )
                       }
                       onNow={() => setNow(Date.now())}
                       onPage={setPage}
-                      onError={noteFail}
+                      onError={(err) => noteCardFail(card.id, err)}
                     />
                   ))}
                 </ul>
@@ -638,6 +715,7 @@ function ArchivedRow({ card, busy, now, onAct }: { card: BoardCard; busy: boolea
       <div className="card-buttons">
         <button
           type="button"
+          className="wb-card-primary"
           disabled={busy}
           onClick={() => void onAct({ kind: "restore" }, `Restored ${card.title} to Todo.`)}
         >
@@ -649,18 +727,34 @@ function ArchivedRow({ card, busy, now, onAct }: { card: BoardCard; busy: boolea
   );
 }
 
-/** Move to: one menu item per other column. Arrow keys walk it, Escape
- * closes it and puts focus back on Move. */
-function MoveMenu({
+/** Compact secondary actions menu: notes, edit, move to lane, unlink, stop run,
+ * archive, and delete. Arrow keys walk it, Escape closes it and returns focus to More. */
+function CardMoreMenu({
+  card,
   lane,
   lanes,
   busy,
+  canStop,
+  onNotes,
+  onEdit,
   onMove,
+  onUnlink,
+  onStop,
+  onArchive,
+  onDelete,
 }: {
+  card: BoardCard;
   lane: BoardLane;
   lanes: Lanes;
   busy: boolean;
+  canStop: boolean;
+  onNotes: () => void;
+  onEdit: () => void;
   onMove: (to: BoardLane) => void;
+  onUnlink: () => void;
+  onStop: () => void;
+  onArchive: () => void;
+  onDelete: () => void;
 }) {
   const [open, setOpen] = useState(false);
   const wrap = useRef<HTMLSpanElement>(null);
@@ -683,20 +777,6 @@ function MoveMenu({
     return () => document.removeEventListener("mousedown", onDown, true);
   }, [open]);
 
-  useLayoutEffect(() => {
-    const el = menu.current;
-    if (!open || !el) return;
-    delete el.dataset.align;
-    delete el.dataset.side;
-    const rect = el.getBoundingClientRect();
-    if (rect.width > 0 && rect.right > window.innerWidth - 8) {
-      el.dataset.align = "end";
-    }
-    if (rect.height > 0 && rect.bottom > window.innerHeight - 8) {
-      el.dataset.side = "top";
-    }
-  }, [open]);
-
   function close() {
     setOpen(false);
     button.current?.focus();
@@ -713,10 +793,26 @@ function MoveMenu({
         disabled={busy}
         onClick={() => setOpen((v) => !v)}
       >
-        Move
+        More
       </button>
       {open && (
-        <Menu ref={menu} className="board-menu" aria-label="Move to" onClose={close}>
+        <Menu ref={menu} className="board-menu" aria-label="More actions" onClose={close}>
+          <MenuItem
+            onClick={() => {
+              setOpen(false);
+              onNotes();
+            }}
+          >
+            {card.notes ? "Edit notes" : "Add notes"}
+          </MenuItem>
+          <MenuItem
+            onClick={() => {
+              setOpen(false);
+              onEdit();
+            }}
+          >
+            Edit
+          </MenuItem>
           {dests.map((d) => (
             <MenuItem
               key={d.lane}
@@ -725,9 +821,46 @@ function MoveMenu({
                 onMove(d.lane);
               }}
             >
-              {d.label}
+              {`Move to ${d.label}`}
             </MenuItem>
           ))}
+          {card.chat && (
+            <MenuItem
+              onClick={() => {
+                setOpen(false);
+                onUnlink();
+              }}
+            >
+              Unlink
+            </MenuItem>
+          )}
+          {canStop && (
+            <MenuItem
+              onClick={() => {
+                setOpen(false);
+                onStop();
+              }}
+            >
+              Stop run
+            </MenuItem>
+          )}
+          <MenuItem
+            onClick={() => {
+              close();
+              onArchive();
+            }}
+          >
+            Archive
+          </MenuItem>
+          <MenuItem
+            className="danger"
+            onClick={() => {
+              setOpen(false);
+              onDelete();
+            }}
+          >
+            Delete
+          </MenuItem>
         </Menu>
       )}
     </span>
@@ -744,6 +877,12 @@ function CardDetail({
   busy,
   now,
   resumable,
+  chatDraft,
+  onChatDraftChange,
+  blockDraft,
+  onBlockDraftChange,
+  stepsDraft,
+  onStepsDraftChange,
   onAct,
   onWork,
   onResume,
@@ -762,6 +901,12 @@ function CardDetail({
   busy: boolean;
   now: number;
   resumable: boolean;
+  chatDraft: string;
+  onChatDraftChange: (next: string) => void;
+  blockDraft: string | null;
+  onBlockDraftChange: (next: string | null) => void;
+  stepsDraft: string | null;
+  onStepsDraftChange: (next: string | null) => void;
   checking: number | null;
   onChecking: (step: number | null) => void;
   onAct: OnAct;
@@ -792,6 +937,10 @@ function CardDetail({
         lane={lane}
         busy={busy}
         desktop={resumable}
+        blocking={blockDraft}
+        onBlockingChange={onBlockDraftChange}
+        steps={stepsDraft}
+        onStepsChange={onStepsDraftChange}
         onAct={onAct}
         onWork={onWork}
         onPlaybook={onPlaybook}
@@ -875,7 +1024,14 @@ function CardDetail({
         </dl>
       )}
       {resumable && lane !== "followUp" && (
-        <CardChat card={card} done={lane === "done"} onPage={onPage} onError={onError} />
+        <CardChat
+          card={card}
+          done={lane === "done"}
+          draft={chatDraft}
+          onDraftChange={onChatDraftChange}
+          onPage={onPage}
+          onError={onError}
+        />
       )}
       <div className="card-buttons">
         {card.canResume && (
@@ -953,6 +1109,13 @@ function BoardCardRow({
   now,
   isOpen,
   resumable,
+  cardNote,
+  chatDraft,
+  onChatDraftChange,
+  blockDraft,
+  onBlockDraftChange,
+  stepsDraft,
+  onStepsDraftChange,
   onToggle,
   onAct,
   onWork,
@@ -972,6 +1135,13 @@ function BoardCardRow({
   now: number;
   isOpen: boolean;
   resumable: boolean;
+  cardNote: Note;
+  chatDraft: string;
+  onChatDraftChange: (next: string) => void;
+  blockDraft: string | null;
+  onBlockDraftChange: (next: string | null) => void;
+  stepsDraft: string | null;
+  onStepsDraftChange: (next: string | null) => void;
   onToggle: () => void;
   onAct: OnAct;
   onWork: () => void;
@@ -986,8 +1156,12 @@ function BoardCardRow({
   const [notes, setNotes] = useState<string | null>(null);
   const [editPick, setEditPick] = useState<WorkflowPick>(null);
   const [checking, setChecking] = useState<number | null>(null);
+  const [confirmAction, setConfirmAction] = useState<null | "stop" | "unlink" | "delete">(null);
   const [done, total] = card.progress;
   const canDrag = editing === null && notes === null;
+  const canStop =
+    (card.running || card.steps.some((s) => s.status === "planned" || s.status === "doing")) &&
+    lane !== "done";
   const { attach, attachHandle, rowProps, handleProps, dragging, dropAbove } = useBoardCard(
     { id: card.id, lane },
     { draggable: !busy && canDrag, droppable: lane !== "followUp" },
@@ -1080,7 +1254,6 @@ function BoardCardRow({
               />
             )}
             <span className="card-title">{card.title}</span>
-            {card.fresh && <span className="card-status"> · new</span>}
             <svg className="work-caret" width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
               <path
                 d="M4.25 2.5L7.75 6L4.25 9.5"
@@ -1100,6 +1273,7 @@ function BoardCardRow({
             />
           )}
           <div className="work-meta">
+            {card.fresh && <span className="work-badge fresh">New</span>}
             <span className={`work-badge ${card.owner === "Agent" ? "agent" : "you"}`}>{card.owner}</span>
             {!hasWorkflow(card) && card.running && <span className="work-badge running">Running</span>}
             {card.kind && <span className="work-badge kind">{card.kind}</span>}
@@ -1167,6 +1341,12 @@ function BoardCardRow({
           busy={busy}
           now={now}
           resumable={resumable}
+          chatDraft={chatDraft}
+          onChatDraftChange={onChatDraftChange}
+          blockDraft={blockDraft}
+          onBlockDraftChange={onBlockDraftChange}
+          stepsDraft={stepsDraft}
+          onStepsDraftChange={onStepsDraftChange}
           onAct={onAct}
           onWork={onWork}
           onResume={onResume}
@@ -1179,7 +1359,51 @@ function BoardCardRow({
           onChecking={setChecking}
         />
       )}
-      {editing === null && notes === null && (
+      <StatusLine note={cardNote} className="note" />
+      {editing === null && notes === null && confirmAction === "delete" && (
+        <span className="board-confirm" role="group" aria-label="Delete this card?">
+          <span>Delete this card for good?</span>
+          <button
+            type="button"
+            className="danger"
+            disabled={busy}
+            onClick={() => {
+              setConfirmAction(null);
+              void onAct({ kind: "delete" }, `Deleted ${card.title}.`);
+            }}
+          >
+            Delete card
+          </button>
+          <button type="button" className="quiet" onClick={() => setConfirmAction(null)}>
+            Keep
+          </button>
+        </span>
+      )}
+      {editing === null && notes === null && confirmAction === "unlink" && (
+        <ConfirmRow
+          question={`Unlink ${card.title}?`}
+          action="Unlink"
+          busy={busy}
+          onConfirm={() => {
+            setConfirmAction(null);
+            void onAct({ kind: "unlink" }, `Unlinked ${card.title}.`);
+          }}
+          onCancel={() => setConfirmAction(null)}
+        />
+      )}
+      {editing === null && notes === null && confirmAction === "stop" && (
+        <ConfirmRow
+          question={`Stop running ${card.title}?`}
+          action="Stop run"
+          busy={busy}
+          onConfirm={() => {
+            setConfirmAction(null);
+            void onAct({ kind: "cancel" }, `Stopped ${card.title}.`);
+          }}
+          onCancel={() => setConfirmAction(null)}
+        />
+      )}
+      {editing === null && notes === null && confirmAction === null && (
         <div className="card-buttons">
           {lane !== "done" && (
             <button
@@ -1191,54 +1415,20 @@ function BoardCardRow({
               Work
             </button>
           )}
-          <button type="button" className="quiet" disabled={busy} onClick={() => setNotes(card.notes)}>
-            {card.notes ? "Edit notes" : "Add notes"}
-          </button>
-          <button
-            type="button"
-            className="quiet"
-            disabled={busy}
-            onClick={() => setEditing({ title: card.title, detail: card.detail })}
-          >
-            Edit
-          </button>
-          <MoveMenu
+          <CardMoreMenu
+            card={card}
             lane={lane}
             lanes={lanes}
             busy={busy}
+            canStop={canStop}
+            onNotes={() => setNotes(card.notes)}
+            onEdit={() => setEditing({ title: card.title, detail: card.detail })}
             onMove={(to) => void onAct({ kind: "move", to })}
+            onUnlink={() => setConfirmAction("unlink")}
+            onStop={() => setConfirmAction("stop")}
+            onArchive={() => void onAct({ kind: "archive" }, `Archived ${card.title}.`)}
+            onDelete={() => setConfirmAction("delete")}
           />
-          {card.chat && (
-            <button
-              type="button"
-              className="quiet"
-              disabled={busy}
-              onClick={() => void onAct({ kind: "unlink" }, `Unlinked ${card.title}.`)}
-            >
-              Unlink
-            </button>
-          )}
-          {(card.running ||
-            card.steps.some((s) => s.status === "planned" || s.status === "doing")) &&
-            lane !== "done" && (
-              <button
-                type="button"
-                className="quiet"
-                disabled={busy}
-                onClick={() => void onAct({ kind: "cancel" }, `Cancelled ${card.title}.`)}
-              >
-                Cancel
-              </button>
-            )}
-          <button
-            type="button"
-            className="quiet"
-            disabled={busy}
-            onClick={() => void onAct({ kind: "archive" }, `Archived ${card.title}.`)}
-          >
-            Archive
-          </button>
-          <DeleteButton card={card} busy={busy} onAct={onAct} />
         </div>
       )}
     </li>

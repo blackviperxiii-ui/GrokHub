@@ -1,9 +1,9 @@
 //! Run one script with the OS's own admin prompt in front of it: polkit's
-//! password dialog (`pkexec`) on Linux, the UAC prompt on Windows. The user
-//! types the password or presses Yes in that prompt themselves; nothing here
-//! sees it. Saying no to the prompt is an answer, not an error.
+//! password dialog (`pkexec`) on Linux, the UAC prompt on Windows, and
+//! `osascript` with administrator privileges on macOS. The user types the
+//! password or presses Yes in that prompt themselves; nothing here sees it.
+//! Saying no to the prompt is an answer, not an error.
 
-use std::process::Command;
 
 /// How an elevated run went.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,7 +28,7 @@ const UAC_CANCELLED: i32 = 1223;
 
 /// Runs `script` as root with `/bin/sh -e` behind the polkit prompt.
 pub fn root_sh(script: &str) -> Elevated {
-    let out = Command::new("pkexec")
+    let out = nyx_core::proc_util::command("pkexec")
         .arg("/bin/sh")
         .arg("-e")
         .arg("-c")
@@ -53,11 +53,51 @@ pub fn pkexec_outcome(code: Option<i32>, stderr: &str) -> Elevated {
     }
 }
 
+/// Runs `script` as root behind macOS's administrator password dialog
+/// (`osascript` → `do shell script … with administrator privileges`).
+pub fn admin_sh(script: &str) -> Elevated {
+    use std::time::Duration;
+    let apple = format!(
+        "do shell script \"{}\" with administrator privileges",
+        escape_applescript(script)
+    );
+    let mut cmd = nyx_core::proc_util::command("osascript");
+    cmd.arg("-e").arg(&apple);
+    // Admin prompts can sit open; five minutes is enough for the user to answer.
+    match nyx_core::proc_util::capture_within(&mut cmd, Duration::from_secs(300), 64 * 1024) {
+        None => Elevated::NoPrompt,
+        Some(cap) if cap.success => Elevated::Done,
+        Some(cap) => osascript_outcome(Some(1), &cap.stderr),
+    }
+}
+
+/// Escape a shell script so it is safe inside an AppleScript double-quoted string.
+pub fn escape_applescript(script: &str) -> String {
+    script.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+/// What osascript's exit code and error text mean for the admin dialog.
+pub fn osascript_outcome(code: Option<i32>, stderr: &str) -> Elevated {
+    match code {
+        Some(0) => Elevated::Done,
+        _ if stderr.contains("User canceled")
+            || stderr.contains("(-128)")
+            || stderr.contains("user cancelled") =>
+        {
+            Elevated::Dismissed
+        }
+        _ if stderr.to_ascii_lowercase().contains("no user interaction allowed") => {
+            Elevated::NoPrompt
+        }
+        _ => Elevated::Failed(last_line(stderr)),
+    }
+}
+
 /// Runs a PowerShell `script` as administrator behind the UAC prompt, and
 /// waits for it.
 pub fn admin_ps(script: &str) -> Elevated {
     let outer = uac_wrapper(script);
-    let mut cmd = Command::new("powershell.exe");
+    let mut cmd = nyx_core::proc_util::command("powershell.exe");
     cmd.args(["-NoProfile", "-NonInteractive", "-EncodedCommand"])
         .arg(encode_ps(&outer));
     #[cfg(windows)]
@@ -141,5 +181,26 @@ mod tests {
         assert!(outer.contains("-Verb RunAs -Wait -PassThru"));
         assert!(outer.contains("exit 1223"));
         assert!(!outer.contains("O''Brien"), "{outer}");
+    }
+
+    #[test]
+    fn osascript_codes_read_as_answers() {
+        assert_eq!(osascript_outcome(Some(0), ""), Elevated::Done);
+        assert_eq!(
+            osascript_outcome(Some(1), "execution error: User canceled. (-128)\n"),
+            Elevated::Dismissed
+        );
+        assert_eq!(
+            osascript_outcome(Some(1), "execution error: No user interaction allowed.\n"),
+            Elevated::NoPrompt
+        );
+        assert_eq!(
+            osascript_outcome(Some(1), "sh: brew: command not found\n"),
+            Elevated::Failed("sh: brew: command not found".into())
+        );
+        assert_eq!(
+            escape_applescript(r#"echo "hi" && true"#),
+            r#"echo \"hi\" && true"#
+        );
     }
 }

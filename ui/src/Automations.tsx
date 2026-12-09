@@ -23,7 +23,7 @@ import { PageShell } from "./LayoutPrimitives";
 import { Routines } from "./Routines";
 import { Toggle } from "./Toggle";
 import { ConfirmRow, PageHead } from "./ui";
-import "./Automations.css";
+import "./features/automations/Automations.css";
 
 export function resultLine(result: RunResult): string {
   if (result.error) return result.error;
@@ -32,7 +32,7 @@ export function resultLine(result: RunResult): string {
 
 /** Row copy for a script-first check: command plus onChange / noAgent gate. */
 export function checkLine(row: AutomationRow): string | null {
-  const cmd = row.checkCommand.trim();
+  const cmd = (row.checkCommand ?? "").trim();
   if (!cmd) return null;
   const bits = [`checks \`${cmd}\` first`];
   if (row.gate.onChange) bits.push("only when it changes");
@@ -42,13 +42,13 @@ export function checkLine(row: AutomationRow): string | null {
 
 /** Row copy for a condition or event-stream wait. */
 export function waitLine(row: AutomationRow): string | null {
-  const w = row.wait.trim();
+  const w = (row.wait ?? "").trim();
   return w || null;
 }
 
 /** Row copy for delivery / run / completion. */
 export function lifecycleLine(row: AutomationRow): string | null {
-  const line = row.lifecycle.trim();
+  const line = (row.lifecycle ?? "").trim();
   return line || null;
 }
 
@@ -371,7 +371,7 @@ export function Automations({
             const pillLabel = isRunning ? "Running" : row.enabled ? "Active" : "Paused";
             return (
               <li
-                key={row.id}
+                key={row.id || row.name}
                 className={`card automation${row.enabled ? "" : " auto-card--paused"}`}
                 aria-label={row.name}
               >
@@ -473,7 +473,7 @@ export function Automations({
           <p className="note">{BLUEPRINTS_NOTE}</p>
           <ul className="rows">
             {blueprints.map((tile) => (
-              <li key={tile.id} className="card automation blueprint" aria-label={tile.title}>
+              <li key={tile.id || tile.title} className="card automation blueprint" aria-label={tile.title}>
                 <div className="auto-card-head">
                   <div className="card-title">{tile.title}</div>
                   <span className="auto-pill">
@@ -498,7 +498,7 @@ export function Automations({
                     }}
                   >
                     {tile.slots.map((slot) => (
-                      <label key={slot.key} className="blueprint-slot">
+                      <label key={slot.key || slot.label} className="blueprint-slot">
                         <span>{slot.label}</span>
                         <input
                           aria-label={`${tile.title} ${slot.label}`}
@@ -553,7 +553,7 @@ export function Automations({
           <p className="note">{SUGGESTED_NOTE}</p>
           <ul className="rows">
             {tiles.map((tile) => (
-              <li key={tile.seed} className="card automation" aria-label={tile.title}>
+              <li key={tile.seed || tile.title} className="card automation" aria-label={tile.title}>
                 <div className="card-title">{tile.title}</div>
                 <div className="card-status">{tile.body}</div>
                 <div className="card-buttons">

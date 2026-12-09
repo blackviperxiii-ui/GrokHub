@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { X } from "lucide-react";
 import { shownText, type Notice, type Notices } from "../../notices";
 import { dismissToast, NO_TOASTS, syncToasts, toastDuration, visibleToasts } from "./toasts";
 import "./Toasts.css";
@@ -43,12 +44,15 @@ function ToastItem({
     };
   }, [timerKey, ms, paused, notice.id, onDismiss]);
 
+  // Live-region role stays on an inner node so the <li> keeps its listitem
+  // role (axe "list" rule). The stack itself stays a real <ul>.
+  const liveRole = notice.kind === "error" ? "alert" : "status";
+
   return (
     <li
       ref={itemRef}
       data-toast-id={notice.id}
       className={`toast ${notice.kind}`}
-      role={notice.kind === "error" ? "alert" : "status"}
       onMouseEnter={() => {
         hoveredRef.current = true;
         setPaused(true);
@@ -62,29 +66,29 @@ function ToastItem({
         if (!e.currentTarget.contains(e.relatedTarget) && !hoveredRef.current) setPaused(false);
       }}
     >
-      <span className="toast-text">{shownText(notice)}</span>
-      {notice.action && (
+      <div role={liveRole} className="toast-body">
+        <span className="toast-text">{shownText(notice)}</span>
+        {notice.action && (
+          <button
+            type="button"
+            className="toast-action"
+            onClick={() => {
+              onDismiss(notice.id, false);
+              onAction(notice);
+            }}
+          >
+            {notice.action.label}
+          </button>
+        )}
         <button
           type="button"
-          className="toast-action"
-          onClick={() => {
-            onDismiss(notice.id, false);
-            onAction(notice);
-          }}
+          className="toast-close"
+          aria-label="Dismiss"
+          onClick={() => onDismiss(notice.id, true)}
         >
-          {notice.action.label}
+          <X size={12} strokeWidth={1.8} aria-hidden focusable={false} />
         </button>
-      )}
-      <button
-        type="button"
-        className="toast-close"
-        aria-label="Dismiss"
-        onClick={() => onDismiss(notice.id, true)}
-      >
-        <svg viewBox="0 0 24 24" width="12" height="12" aria-hidden="true" focusable="false">
-          <path d="M6 6l12 12M18 6 6 18" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
-        </svg>
-      </button>
+      </div>
     </li>
   );
 }

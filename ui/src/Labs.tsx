@@ -7,9 +7,6 @@ import { useDesktopNyx } from "./useDesktopNyx";
 import { useNote } from "./ui";
 
 export const LABS_NOTE = "Early features. They work, but they may change.";
-export const CHANNEL_NOTE = "Switch between beta and stable in About, under Updates.";
-export const CHANNEL_NOTE_REMOTE =
-  "Switch between beta and stable on your computer, in About, under Updates.";
 export const DESKTOP_NYX_TIP = `Puts a pop-out on ${COMPANION_NAME}'s dock. Popped out, she stands on a holo pedestal in a small see-through window over your desktop.`;
 export const DESKTOP_NYX_GAME = "On the desktop, hidden while you game.";
 export const DESKTOP_NYX_WAYLAND =
@@ -19,9 +16,7 @@ export const DESKTOP_NYX_WAYLAND =
 export function Labs() {
   return (
     <div className="labs" role="group" aria-label="Labs">
-      <h2>Labs</h2>
       <p className="note">{LABS_NOTE}</p>
-      <p className="note">{inShell() ? CHANNEL_NOTE : CHANNEL_NOTE_REMOTE}</p>
       {inShell() && <DesktopCompanion />}
       <Diagnostics />
     </div>

@@ -36,6 +36,9 @@ const install = vi.hoisted(() => ({
 
 vi.mock("./modsInstallApi", () => install);
 
+const clip = vi.hoisted(() => ({ copyText: vi.fn(() => Promise.resolve(true)) }));
+vi.mock("./features/clipboard/copyText", () => clip);
+
 import { Mods, NO_GAMES, NOTHING, RAIL_FAILED, shortCount, SUBTITLE } from "./Mods";
 
 function game(over: Partial<ModGame> = {}): ModGame {
@@ -107,6 +110,7 @@ beforeEach(() => {
   api.modsHideGame.mockResolvedValue();
   api.modsIcon.mockResolvedValue(null);
   api.openUrl.mockResolvedValue();
+  clip.copyText.mockResolvedValue(true);
 });
 
 describe("shortCount", () => {
@@ -301,5 +305,19 @@ describe("Mods", () => {
     await user.click(within(screen.getByRole("group", { name: "Source" })).getByRole("button", { name: "CurseForge" }));
     expect(screen.queryByRole("complementary", { name: "Sodium details" })).not.toBeInTheDocument();
     await waitFor(() => expect(api.modsBrowse).toHaveBeenCalledWith("minecraft", "curseforge", "popular", 0));
+  });
+
+  it("shows the link with Copy when Open page fails to open a browser", async () => {
+    const user = userEvent.setup();
+    api.openUrl.mockRejectedValueOnce(new Error("No browser"));
+    render(<Mods />);
+    const list = within(await screen.findByRole("list", { name: "Mods" }));
+    await user.click(list.getAllByRole("button", { name: "Open page" })[0]);
+    expect(api.openUrl).toHaveBeenCalledWith("https://modrinth.com/mod/sodium");
+    expect(await list.findByText("Couldn't open browser.")).toBeInTheDocument();
+    expect(list.getByText("https://modrinth.com/mod/sodium")).toBeInTheDocument();
+    await user.click(list.getByRole("button", { name: "Copy" }));
+    expect(clip.copyText).toHaveBeenCalledWith("https://modrinth.com/mod/sodium");
+    expect(await list.findByText("Copied.")).toBeInTheDocument();
   });
 });

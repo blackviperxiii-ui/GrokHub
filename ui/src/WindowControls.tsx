@@ -4,6 +4,7 @@
 // Close asks the window to close, so "keep in the tray" still applies.
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useEffect, useState } from "react";
+import { Tooltip } from "./features/floating/Tooltip";
 
 const PATHS = {
   minimize: "M6 12h12",
@@ -60,22 +61,24 @@ export function WindowControls() {
       .then(call)
       .catch(() => {});
   };
+  const maxLabel = maximized ? "Restore" : "Maximize";
   return (
     <div className="window-controls">
-      <button type="button" aria-label="Minimize" title="Minimize" onClick={act(() => getCurrentWindow().minimize())}>
-        <Glyph name="minimize" />
-      </button>
-      <button
-        type="button"
-        aria-label={maximized ? "Restore" : "Maximize"}
-        title={maximized ? "Restore" : "Maximize"}
-        onClick={act(() => getCurrentWindow().toggleMaximize())}
-      >
-        <Glyph name={maximized ? "restore" : "maximize"} />
-      </button>
-      <button type="button" className="window-close" aria-label="Close" title="Close" onClick={act(() => getCurrentWindow().close())}>
-        <Glyph name="close" />
-      </button>
+      <Tooltip label="Minimize">
+        <button type="button" aria-label="Minimize" onClick={act(() => getCurrentWindow().minimize())}>
+          <Glyph name="minimize" />
+        </button>
+      </Tooltip>
+      <Tooltip label={maxLabel}>
+        <button type="button" aria-label={maxLabel} onClick={act(() => getCurrentWindow().toggleMaximize())}>
+          <Glyph name={maximized ? "restore" : "maximize"} />
+        </button>
+      </Tooltip>
+      <Tooltip label="Close">
+        <button type="button" className="window-close" aria-label="Close" onClick={act(() => getCurrentWindow().close())}>
+          <Glyph name="close" />
+        </button>
+      </Tooltip>
     </div>
   );
 }

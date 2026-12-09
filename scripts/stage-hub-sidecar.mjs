@@ -41,7 +41,7 @@ if (profile !== "dev" && profile !== "release") {
 }
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const host = execFileSync("rustc", ["-vV"], { encoding: "utf8" })
+const host = execFileSync("rustc", ["-vV"], { encoding: "utf8", windowsHide: true })
   .split("\n")
   .find((l) => l.startsWith("host: "))
   ?.slice("host: ".length)
@@ -67,7 +67,7 @@ const cargoArgs = dev
 if (!dev) {
   rmSync(from, { force: true });
 }
-execFileSync("cargo", cargoArgs, { cwd: root, stdio: "inherit" });
+execFileSync("cargo", cargoArgs, { cwd: root, stdio: "inherit", windowsHide: true });
 
 const to = path.join(root, "src-tauri", `nyx-hub-${host}${exe}`);
 copyFileSync(from, to);

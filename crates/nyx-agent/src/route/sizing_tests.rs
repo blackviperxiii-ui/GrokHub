@@ -356,8 +356,7 @@ fn with_no_cloud_route_the_warm_model_is_a_fallback_not_a_default() {
     // fallback path (its rules, its cabin note), never the warm default.
     let mut reg = fleet();
     for id in ["grok-4.7", "grok-4.3"] {
-        reg.models.get_mut(id).unwrap().state =
-            nyx_core::model_registry::ModelState::Quarantined;
+        reg.models.get_mut(id).unwrap().state = nyx_core::model_registry::ModelState::Quarantined;
     }
     let r = Router::choose(
         &warm_ask(TaskSize::Tiny, Level::Normal, true),

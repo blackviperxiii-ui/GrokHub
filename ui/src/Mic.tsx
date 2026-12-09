@@ -4,13 +4,18 @@
 // once and keeps the half second before the press; letting go keeps a short
 // tail so the last word is not cut off.
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { Mic as MicIcon } from "lucide-react";
 import { transcribe } from "./api";
 import { PRODUCT_NAME } from "./brand";
+import { errorText } from "./errorText";
+import { Tooltip } from "./features/floating/Tooltip";
 import { Orb } from "./Orb";
 import { downsample, encodeWav, toBase64 } from "./wav";
 
 /** The desktop refuses more (src-tauri/src/voice.rs). */
 export const MAX_MS = 60_000;
+/** Phone companion PTT cap: matches Rust's 20s remote WAV limit. */
+export const REMOTE_MAX_MS = 20_000;
 export const MIC_DENIED = `${PRODUCT_NAME} isn't allowed to use the microphone. Allow it in your system settings, then hold the mic again.`;
 export const NO_MIC = "No microphone found.";
 export const CANT_RECORD = "This device can't record here.";
@@ -163,7 +168,7 @@ function micNote(err: unknown): string {
   if (name === "NotAllowedError" || name === "SecurityError") return MIC_DENIED;
   if (name === "NotFoundError" || name === "OverconstrainedError") return NO_MIC;
   if (err instanceof Error && err.message === CANT_RECORD) return CANT_RECORD;
-  return String(err);
+  return errorText(err);
 }
 
 type State = "idle" | "recording" | "transcribing";
@@ -176,6 +181,7 @@ export function Mic({
   conversationId,
   busy,
   active,
+  maxMs = MAX_MS,
 }: {
   onText: (words: string) => void;
   /** A note for the chat's error line (no mic, permission, the desktop's refusal). */
@@ -188,6 +194,7 @@ export function Mic({
   conversationId?: string | null;
   busy: boolean;
   active: boolean;
+  maxMs?: number;
 }) {
   const [state, setState] = useState<State>("idle");
   const setNote = (note: string) => onError(note);
@@ -219,7 +226,7 @@ export function Mic({
         return null;
       },
     );
-    timer.current = setTimeout(() => void finish(), MAX_MS);
+    timer.current = setTimeout(() => void finish(), maxMs);
   }
 
   async function finish() {
@@ -244,7 +251,7 @@ export function Mic({
       onText(heard.words);
       if (heard.line && chatNow.current === chat) onHint?.(heard.line);
     } catch (err) {
-      setNote(String(err));
+      setNote(errorText(err));
     } finally {
       setState("idle");
     }
@@ -289,33 +296,31 @@ export function Mic({
   const label =
     state === "recording" ? "Listening… let go to stop" : state === "transcribing" ? "Turning speech into text" : "Hold to talk (Ctrl+G)";
   return (
-    <button
-      type="button"
-      className={state === "recording" ? "quiet mic recording" : "quiet mic"}
-      aria-label={label}
-      title={label}
-      aria-pressed={state === "recording"}
-      disabled={busy || state === "transcribing"}
-      onPointerDown={(e) => {
-        e.preventDefault();
-        // A finger that slides off the button while talking keeps the hold.
-        e.currentTarget.setPointerCapture?.(e.pointerId);
-        start();
-      }}
-      onPointerUp={() => void finish()}
-      onPointerCancel={() => void finish()}
-      onLostPointerCapture={() => void finish()}
-    >
-      {state === "transcribing" ? (
-        <Orb state="composing" />
-      ) : state === "recording" ? (
-        <Orb state="listening" />
-      ) : (
-        <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
-          <rect x="9" y="3" width="6" height="11" rx="3" />
-          <path d="M5 11a7 7 0 0 0 14 0M12 18v3" />
-        </svg>
-      )}
-    </button>
+    <Tooltip label={label} touchHold={false}>
+      <button
+        type="button"
+        className={state === "recording" ? "quiet mic recording" : "quiet mic"}
+        aria-label={label}
+        aria-pressed={state === "recording"}
+        disabled={busy || state === "transcribing"}
+        onPointerDown={(e) => {
+          e.preventDefault();
+          // A finger that slides off the button while talking keeps the hold.
+          e.currentTarget.setPointerCapture?.(e.pointerId);
+          start();
+        }}
+        onPointerUp={() => void finish()}
+        onPointerCancel={() => void finish()}
+        onLostPointerCapture={() => void finish()}
+      >
+        {state === "transcribing" ? (
+          <Orb state="composing" />
+        ) : state === "recording" ? (
+          <Orb state="listening" />
+        ) : (
+          <MicIcon size={18} strokeWidth={1.8} aria-hidden />
+        )}
+      </button>
+    </Tooltip>
   );
 }

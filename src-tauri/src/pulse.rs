@@ -11,6 +11,7 @@
 //! run.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use nyx_core::card_chips::{card_chips, remind_later, ChipAct, DayShape};
@@ -397,29 +398,39 @@ fn save(config_dir: &Path, cards: &[UpdateCard]) -> Result<(), String> {
     std::fs::rename(&tmp, path(config_dir)).map_err(|e| e.to_string())
 }
 
+/// MEMORY.md under `config_dir`: [`nyx_agent::global_memory_path`] with that
+/// folder pinned, so a worker thread reads the folder it was handed.
+fn memory_md(config_dir: &Path) -> PathBuf {
+    let _pinned = nyx_agent::perm::ConfigGuard::set(config_dir);
+    nyx_agent::global_memory_path()
+}
+
 /// The Pulse ledger's own file beside MEMORY.md, shared with the cabin.
-fn ledger_path() -> PathBuf {
-    nyx_agent::global_memory_path().with_file_name(pc::LEDGER_FILE)
+fn ledger_path(config_dir: &Path) -> PathBuf {
+    memory_md(config_dir).with_file_name(pc::LEDGER_FILE)
 }
 
 /// The ledger file, with any lines an older build left in MEMORY.md in front.
 /// The cabin moves those over; the shell only reads them.
-fn ledger() -> Vec<pc::LedgerEntry> {
-    let own = std::fs::read_to_string(ledger_path()).unwrap_or_default();
-    let notes = std::fs::read_to_string(nyx_agent::global_memory_path()).unwrap_or_default();
+fn ledger(config_dir: &Path) -> Vec<pc::LedgerEntry> {
+    let own = std::fs::read_to_string(ledger_path(config_dir)).unwrap_or_default();
+    let notes = std::fs::read_to_string(memory_md(config_dir)).unwrap_or_default();
     let (_, older) = pc::split_ledger(&notes);
     pc::parse_ledger(&pc::merge_ledger(&own, &older))
 }
 
+/// Tells apart the temp files of ledger writes in flight in this process.
+static NOTE_SEQ: AtomicU64 = AtomicU64::new(0);
+
 /// Appends one ledger line through a temp file and a rename, so a crash never
 /// leaves the ledger half written. A line that would carry a secret is left
 /// out, as the cabin's `append_memory` does; the card action still goes on.
-fn note(title: &str, reason: LedgerReason, date: &str) -> Result<(), String> {
+fn note(config_dir: &Path, title: &str, reason: LedgerReason, date: &str) -> Result<(), String> {
     let line = pc::ledger_line(date, title, reason);
     if !nyx_core::is_plain_text(&line) {
         return Ok(());
     }
-    let path = ledger_path();
+    let path = ledger_path(config_dir);
     if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
         return Err(format!(
             "The Pulse ledger is a link to another file. {} does not follow it.",
@@ -438,9 +449,10 @@ fn note(title: &str, reason: LedgerReason, date: &str) -> Result<(), String> {
     let parent = path.parent().ok_or("The Pulse ledger has no folder.")?;
     std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     let tmp = parent.join(format!(
-        "{}.shell-{}.tmp",
+        "{}.shell-{}-{}.tmp",
         pc::LEDGER_FILE,
-        std::process::id()
+        std::process::id(),
+        NOTE_SEQ.fetch_add(1, Ordering::Relaxed)
     ));
     std::fs::write(&tmp, body).map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, &path).map_err(|e| {
@@ -703,7 +715,7 @@ fn build(
     now_ms: u64,
     learned: &reactions::Reactions,
 ) -> Page {
-    let ledger = ledger();
+    let ledger = ledger(config_dir);
     let memory = pc::PulseMemoryContext::from_store(
         &nyx_core::amr::AmrStore::at(config_dir.join("amr")),
         now_ms,
@@ -909,7 +921,7 @@ pub fn act(config_dir: &Path, id: &str, act: Act, day: &Day, now_ms: u64) -> Res
             remove(&mut cards)
         }
         Act::NotThis => {
-            note(&card.title, LedgerReason::NotThis, &day.date)?;
+            note(config_dir, &card.title, LedgerReason::NotThis, &day.date)?;
             if card.kind != UpdateKind::Idea && feed_post {
                 source_less_like(config_dir, &card, InterestSignal::NotInterested, now_ms)?;
             }
@@ -920,7 +932,7 @@ pub fn act(config_dir: &Path, id: &str, act: Act, day: &Day, now_ms: u64) -> Res
             if card.reaction == Some(CardReaction::Up) {
                 false
             } else {
-                note(&card.title, LedgerReason::Liked, &day.date)?;
+                note(config_dir, &card.title, LedgerReason::Liked, &day.date)?;
                 learn_taste(config_dir, &card, Some(Reaction::Like), None, now_ms)?;
                 pulse_feed::with_state(config_dir, |s| {
                     s.note_engaged(now_ms);
@@ -978,13 +990,13 @@ pub fn act(config_dir: &Path, id: &str, act: Act, day: &Day, now_ms: u64) -> Res
         }
         Act::Ignore => remove(&mut cards),
         Act::Accept => {
-            note(&card.title, LedgerReason::Accepted, &day.date)?;
+            note(config_dir, &card.title, LedgerReason::Accepted, &day.date)?;
             nyx_core::mark_update_opened(&mut cards, id)
         }
         Act::AddSkill => {
             // Checked before the ledger note, so a refusal changes nothing.
             let (md, write) = skill_to_add(config_dir, &card)?;
-            note(&card.title, LedgerReason::Accepted, &day.date)?;
+            note(config_dir, &card.title, LedgerReason::Accepted, &day.date)?;
             if write {
                 nyx_agent::skill_write::save_skill_logged(
                     config_dir,
@@ -999,7 +1011,7 @@ pub fn act(config_dir: &Path, id: &str, act: Act, day: &Day, now_ms: u64) -> Res
             if card.reaction == Some(CardReaction::Up) {
                 false
             } else {
-                note(&card.title, LedgerReason::Liked, &day.date)?;
+                note(config_dir, &card.title, LedgerReason::Liked, &day.date)?;
                 idea_feedback(config_dir, &card, InterestSignal::MoreLikeThis, now_ms)?;
                 pulse_feed::with_ideas_state(config_dir, |s| s.note_more_like(&card.title))?;
                 if let Some(saved) = cards.iter_mut().find(|c| c.id == id) {
@@ -1009,7 +1021,7 @@ pub fn act(config_dir: &Path, id: &str, act: Act, day: &Day, now_ms: u64) -> Res
             }
         }
         Act::NotInterested => {
-            note(&card.title, LedgerReason::NotThis, &day.date)?;
+            note(config_dir, &card.title, LedgerReason::NotThis, &day.date)?;
             // The one dislike button on an idea: card taste learns from it too.
             learn_taste(config_dir, &card, Some(Reaction::Dislike), None, now_ms)?;
             idea_feedback(config_dir, &card, InterestSignal::NotInterested, now_ms)?;
@@ -1527,7 +1539,7 @@ mod tests {
 
     /// The Pulse ledger file.
     fn memory() -> String {
-        std::fs::read_to_string(ledger_path()).unwrap_or_default()
+        std::fs::read_to_string(ledger_path(&nyx_agent::perm::config_dir())).unwrap_or_default()
     }
 
     /// MEMORY.md itself.
@@ -1898,9 +1910,30 @@ mod tests {
     }
 
     #[test]
+    fn the_ledger_note_lands_in_the_folder_it_was_handed() {
+        let d = dirs("handed", &sample());
+        let other = d.config.with_extension("other");
+        std::fs::create_dir_all(&other).expect("other");
+        let config = d.config.clone();
+        std::thread::spawn(move || {
+            // A worker thread whose own pinned folder is another one.
+            let _elsewhere = nyx_agent::perm::ConfigGuard::set(&other);
+            act(&config, "idea-1", Act::Accept, &day(), NOW).expect("accept");
+            assert!(!other.join("memory").join(pc::LEDGER_FILE).exists());
+            let _ = std::fs::remove_dir_all(&other);
+        })
+        .join()
+        .expect("worker");
+        assert_eq!(
+            std::fs::read_to_string(d.config.join("memory").join(pc::LEDGER_FILE)).expect("ledger"),
+            "- [2026-10-25] pulse: accepted \"Tidy the workboard\" reason=accepted\n"
+        );
+    }
+
+    #[test]
     fn a_refused_ledger_note_leaves_taste_learning_and_the_card_alone() {
         let d = dirs("refused", &sample());
-        let path = ledger_path();
+        let path = ledger_path(&d.config);
         std::fs::create_dir_all(path.parent().expect("dir")).expect("mkdir");
         std::fs::write(&path, vec![b'-'; NOTES_CAP as usize + 1]).expect("big ledger");
         let err = act(&d.config, "idea-1", Act::NotThis, &day(), NOW).expect_err("refused");
@@ -2195,7 +2228,7 @@ mod tests {
             "- earlier note\n- [2026-10-24] pulse: liked \"Old board\" reason=liked\n",
             "the shell never rewrites MEMORY.md"
         );
-        let titles: Vec<String> = ledger().into_iter().map(|e| e.title).collect();
+        let titles: Vec<String> = ledger(&d.config).into_iter().map(|e| e.title).collect();
         assert_eq!(
             titles,
             ["Old board", "Tidy the workboard"],
@@ -2530,6 +2563,8 @@ mod tests {
             free_disk_mb: 200_000,
             simd: CpuSimd::Avx2,
             llama_build: Some(99_999),
+            gpu_name: String::new(),
+            amd_windows: false,
         };
         let up = lm::upgrade(
             &gpu24,

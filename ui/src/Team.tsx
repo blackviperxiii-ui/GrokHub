@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import {
   clearAgentTasks,
   getAgentTasks,
@@ -18,9 +18,10 @@ import {
   type TeamPage,
 } from "./teamApi";
 import { ago } from "./Devices";
+import { startPoll } from "./features/poll/startPoll";
 import { PageShell } from "./LayoutPrimitives";
 import { ConfirmRow, PageHead, StatusLine, useNote } from "./ui";
-import "./Team.css";
+import "./features/team/Team.css";
 
 export const KINDS: { kind: AgentKind; label: string; hint: string }[] = [
   { kind: "role", label: "Role", hint: "A job to hand off, like research or writing." },
@@ -63,6 +64,7 @@ export const SHARE_LEGEND = "Paired computers that can message it";
 export const NO_COMPUTERS = "No computer is paired yet. Pair one in Devices, under Share.";
 export const GONE_COMPUTER = "A computer that's no longer paired";
 export const SHARE_PAUSED = "Sharing is paused, so no computer can message it until you tick one.";
+export const DISCARD_QUESTION = "Discard unsaved changes?";
 
 const POLL_MS = 5000;
 const kindLabel = (kind: AgentKind) => KINDS.find((k) => k.kind === kind)?.label ?? kind;
@@ -128,6 +130,86 @@ type AgentDraft = { profile: AgentProfile; add: boolean };
 type TeamDraft = { team: AgentTeam; add: boolean };
 type Confirm = { kind: "agent" | "team"; id: string } | "log" | null;
 
+function sameList(a?: string[], b?: string[]): boolean {
+  const left = a ?? [];
+  const right = b ?? [];
+  return left.length === right.length && left.every((value, idx) => value === right[idx]);
+}
+
+function agentProfileChanged(a: AgentProfile, b: AgentProfile): boolean {
+  return (
+    a.name !== b.name ||
+    a.kind !== b.kind ||
+    a.access !== b.access ||
+    a.about !== b.about ||
+    a.desktop !== b.desktop ||
+    a.share !== b.share ||
+    (a.team ?? "") !== (b.team ?? "") ||
+    (a.model_tier ?? "") !== (b.model_tier ?? "") ||
+    !sameList(a.talks_to, b.talks_to) ||
+    !sameList(a.share_with, b.share_with)
+  );
+}
+
+function teamChanged(a: AgentTeam, b: AgentTeam): boolean {
+  return a.name !== b.name || a.lead !== b.lead;
+}
+
+function useDiscardGuard<T>() {
+  const [draft, setDraft] = useState<T | null>(null);
+  const [pending, setPending] = useState<{ next: T | null } | null>(null);
+  const dirtyRef = useRef(false);
+
+  const setDirty = useCallback((dirty: boolean) => {
+    dirtyRef.current = dirty;
+    if (!dirty) setPending(null);
+  }, []);
+
+  const open = useCallback((next: T) => {
+    if (!dirtyRef.current) {
+      setPending(null);
+      setDraft(next);
+      return;
+    }
+    setPending({ next });
+  }, []);
+
+  const requestCancel = useCallback(() => {
+    if (!dirtyRef.current) {
+      setPending(null);
+      setDraft(null);
+      return;
+    }
+    setPending((now) => (now ? null : { next: null }));
+  }, []);
+
+  const confirmDiscard = useCallback(() => {
+    dirtyRef.current = false;
+    const next = pending?.next ?? null;
+    setPending(null);
+    setDraft(next);
+  }, [pending]);
+
+  const keepEditing = useCallback(() => setPending(null), []);
+
+  const closeSaved = useCallback(() => {
+    dirtyRef.current = false;
+    setPending(null);
+    setDraft(null);
+  }, []);
+
+  return {
+    draft,
+    askingDiscard: pending !== null,
+    setDirty,
+    open,
+    requestCancel,
+    confirmDiscard,
+    keepEditing,
+    closeSaved,
+  };
+}
+
 function taskPillClass(state: AgentTaskState): string {
   switch (state) {
     case "TASK_STATE_COMPLETED":
@@ -162,12 +244,20 @@ function SkeletonCard({ text }: { text: string }) {
 export function Team({ shown = true }: { shown?: boolean }) {
   const [page, setPage] = useState<TeamPage | null>(null);
   const [tasks, setTasks] = useState<AgentTask[] | null>(null);
-  const [agent, setAgent] = useState<AgentDraft | null>(null);
-  const [team, setTeam] = useState<TeamDraft | null>(null);
+  const agentGuard = useDiscardGuard<AgentDraft>();
+  const teamGuard = useDiscardGuard<TeamDraft>();
+  const agent = agentGuard.draft;
+  const team = teamGuard.draft;
   const [confirm, setConfirm] = useState<Confirm>(null);
   const [busy, setBusy] = useState(false);
   const { note, ok, fail, clear } = useNote();
   const tasksSeq = useRef(0);
+  const pollErrRef = useRef<string | null>(null);
+  const noteRef = useRef(note);
+
+  useEffect(() => {
+    noteRef.current = note;
+  }, [note]);
 
   const [attempt, setAttempt] = useState(0);
 
@@ -178,7 +268,10 @@ export function Team({ shown = true }: { shown?: boolean }) {
         if (live) setPage(got);
       },
       (err) => {
-        if (live) fail(err);
+        if (live) {
+          pollErrRef.current = null;
+          fail(err);
+        }
       },
     );
     return () => {
@@ -192,22 +285,36 @@ export function Team({ shown = true }: { shown?: boolean }) {
     const load = () => {
       const seq = ++tasksSeq.current;
       return getAgentTasks().then(
-        (now) => live && seq === tasksSeq.current && setTasks(now),
+        (now) => {
+          if (!live || seq !== tasksSeq.current) return;
+          setTasks(now);
+          const prevErr = pollErrRef.current;
+          if (prevErr !== null) {
+            pollErrRef.current = null;
+            if (noteRef.current?.error && noteRef.current.text === prevErr) {
+              clear();
+            }
+          }
+        },
         (err: unknown) => {
           if (!live || seq !== tasksSeq.current) return;
           setTasks((kept) => kept ?? []);
-          fail(err);
+          const msg = String(err);
+          if (pollErrRef.current !== msg) {
+            pollErrRef.current = msg;
+            fail(err);
+          }
         },
       );
     };
     void load();
-    const timer = window.setInterval(() => void load(), POLL_MS);
+    const stop = startPoll(() => void load(), { intervalMs: POLL_MS });
     return () => {
       live = false;
       tasksSeq.current += 1;
-      window.clearInterval(timer);
+      stop();
     };
-  }, [shown, fail]);
+  }, [shown, fail, clear]);
 
   async function run(work: () => Promise<TeamPage>, done: string) {
     setBusy(true);
@@ -232,14 +339,14 @@ export function Team({ shown = true }: { shown?: boolean }) {
     const named = { ...profile, name: profile.name.trim() };
     const saved = add ? { ...named, id: idFor(named.name, taken) } : named;
     const done = add ? `Made ${saved.name}.` : `Saved ${saved.name}.`;
-    if (await run(() => saveAgent(saved, add), done)) setAgent(null);
+    if (await run(() => saveAgent(saved, add), done)) agentGuard.closeSaved();
   }
 
   async function submitTeam(draft: AgentTeam, add: boolean) {
     const taken = page?.teams.map((t) => t.id) ?? [];
     const named = { ...draft, name: draft.name.trim() };
     const saved = add ? { ...named, id: idFor(named.name, taken) } : named;
-    if (await run(() => saveTeam(saved, add), `Saved ${saved.name}.`)) setTeam(null);
+    if (await run(() => saveTeam(saved, add), `Saved ${saved.name}.`)) teamGuard.closeSaved();
   }
 
   async function clearLog() {
@@ -258,8 +365,8 @@ export function Team({ shown = true }: { shown?: boolean }) {
   }
 
   return (
-    <PageShell className="team" aria-label="Team">
-      <PageHead title="Team">{TEAM_LEDE}</PageHead>
+    <PageShell className="team" aria-label="Agents">
+      <PageHead title="Agents">{TEAM_LEDE}</PageHead>
       <StatusLine note={note} />
       {page?.problem && (
         <p className="status status--error" role="alert">
@@ -298,7 +405,7 @@ export function Team({ shown = true }: { shown?: boolean }) {
                   className="quiet"
                   title={k.hint}
                   disabled={busy}
-                  onClick={() => setAgent({ profile: newProfile(k.kind), add: true })}
+                  onClick={() => agentGuard.open({ profile: newProfile(k.kind), add: true })}
                 >
                   New {k.label.toLowerCase()}
                 </button>
@@ -310,8 +417,12 @@ export function Team({ shown = true }: { shown?: boolean }) {
                 draft={agent}
                 page={page}
                 busy={busy}
+                askingDiscard={agentGuard.askingDiscard}
+                onDirtyChange={agentGuard.setDirty}
                 onSave={(p) => void submitAgent(p, true)}
-                onCancel={() => setAgent(null)}
+                onCancel={agentGuard.requestCancel}
+                onConfirmDiscard={agentGuard.confirmDiscard}
+                onKeepEditing={agentGuard.keepEditing}
               />
             )}
             {page.agents.length === 0 && <p className="empty">{AGENTS_EMPTY}</p>}
@@ -325,8 +436,12 @@ export function Team({ shown = true }: { shown?: boolean }) {
                           draft={agent}
                           page={page}
                           busy={busy}
+                          askingDiscard={agentGuard.askingDiscard}
+                          onDirtyChange={agentGuard.setDirty}
                           onSave={(p) => void submitAgent(p, false)}
-                          onCancel={() => setAgent(null)}
+                          onCancel={agentGuard.requestCancel}
+                          onConfirmDiscard={agentGuard.confirmDiscard}
+                          onKeepEditing={agentGuard.keepEditing}
                         />
                       </li>
                     );
@@ -371,7 +486,7 @@ export function Team({ shown = true }: { shown?: boolean }) {
                             type="button"
                             className="quiet"
                             disabled={busy}
-                            onClick={() => setAgent({ profile: a, add: false })}
+                            onClick={() => agentGuard.open({ profile: a, add: false })}
                           >
                             Edit
                           </button>
@@ -414,7 +529,7 @@ export function Team({ shown = true }: { shown?: boolean }) {
                         : "Every agent already leads a team"
                   }
                   onClick={() =>
-                    setTeam({ team: { id: "", name: "", lead: freeLead?.id ?? "" }, add: true })
+                    teamGuard.open({ team: { id: "", name: "", lead: freeLead?.id ?? "" }, add: true })
                   }
                 >
                   New team
@@ -426,8 +541,12 @@ export function Team({ shown = true }: { shown?: boolean }) {
                 draft={team}
                 page={page}
                 busy={busy}
+                askingDiscard={teamGuard.askingDiscard}
+                onDirtyChange={teamGuard.setDirty}
                 onSave={(t) => void submitTeam(t, true)}
-                onCancel={() => setTeam(null)}
+                onCancel={teamGuard.requestCancel}
+                onConfirmDiscard={teamGuard.confirmDiscard}
+                onKeepEditing={teamGuard.keepEditing}
               />
             )}
             {page.teams.length > 0 && (
@@ -440,8 +559,12 @@ export function Team({ shown = true }: { shown?: boolean }) {
                         draft={team}
                         page={page}
                         busy={busy}
+                        askingDiscard={teamGuard.askingDiscard}
+                        onDirtyChange={teamGuard.setDirty}
                         onSave={(next) => void submitTeam(next, false)}
-                        onCancel={() => setTeam(null)}
+                        onCancel={teamGuard.requestCancel}
+                        onConfirmDiscard={teamGuard.confirmDiscard}
+                        onKeepEditing={teamGuard.keepEditing}
                       />
                     </li>
                   ) : (
@@ -470,7 +593,7 @@ export function Team({ shown = true }: { shown?: boolean }) {
                             type="button"
                             className="quiet"
                             disabled={busy}
-                            onClick={() => setTeam({ team: t, add: false })}
+                            onClick={() => teamGuard.open({ team: t, add: false })}
                           >
                             Edit
                           </button>
@@ -572,14 +695,22 @@ function AgentForm({
   draft,
   page,
   busy,
+  askingDiscard,
+  onDirtyChange,
   onSave,
   onCancel,
+  onConfirmDiscard,
+  onKeepEditing,
 }: {
   draft: AgentDraft;
   page: TeamPage;
   busy: boolean;
+  askingDiscard: boolean;
+  onDirtyChange: (dirty: boolean) => void;
   onSave: (profile: AgentProfile) => void;
   onCancel: () => void;
+  onConfirmDiscard: () => void;
+  onKeepEditing: () => void;
 }) {
   const [p, setP] = useState(draft.profile);
   // Null until read, and where there's no hub to share from (a phone).
@@ -596,6 +727,13 @@ function AgentForm({
   const picked = sharedWith(p);
   // A computer unpaired since keeps its tick until the person clears it.
   const gone = computers ? picked.filter((id) => !computers.some((c) => c.id === id)) : [];
+  const dirty = agentProfileChanged(p, draft.profile);
+
+  useEffect(() => {
+    onDirtyChange(dirty);
+  }, [dirty, onDirtyChange]);
+
+  useEffect(() => () => onDirtyChange(false), [onDirtyChange]);
 
   useEffect(() => nameRef.current?.focus(), []);
 
@@ -761,14 +899,24 @@ function AgentForm({
           </select>
         </label>
       )}
-      <div className="card-buttons">
-        <button type="submit" className="primary" disabled={busy || !p.name.trim()}>
-          {draft.add ? `Make ${label.toLowerCase()}` : "Save"}
-        </button>
-        <button type="button" className="quiet" onClick={onCancel}>
-          Cancel
-        </button>
-      </div>
+      {askingDiscard ? (
+        <ConfirmRow
+          question={DISCARD_QUESTION}
+          action="Discard"
+          busy={busy}
+          onConfirm={onConfirmDiscard}
+          onCancel={onKeepEditing}
+        />
+      ) : (
+        <div className="card-buttons">
+          <button type="submit" className="primary" disabled={busy || !p.name.trim()}>
+            {draft.add ? `Make ${label.toLowerCase()}` : "Save"}
+          </button>
+          <button type="button" className="quiet" onClick={onCancel}>
+            Cancel
+          </button>
+        </div>
+      )}
     </form>
   );
 }
@@ -777,17 +925,30 @@ function TeamForm({
   draft,
   page,
   busy,
+  askingDiscard,
+  onDirtyChange,
   onSave,
   onCancel,
+  onConfirmDiscard,
+  onKeepEditing,
 }: {
   draft: TeamDraft;
   page: TeamPage;
   busy: boolean;
+  askingDiscard: boolean;
+  onDirtyChange: (dirty: boolean) => void;
   onSave: (team: AgentTeam) => void;
   onCancel: () => void;
+  onConfirmDiscard: () => void;
+  onKeepEditing: () => void;
 }) {
   const [t, setT] = useState(draft.team);
   const nameRef = useRef<HTMLInputElement>(null);
+  const dirty = teamChanged(t, draft.team);
+  useEffect(() => {
+    onDirtyChange(dirty);
+  }, [dirty, onDirtyChange]);
+  useEffect(() => () => onDirtyChange(false), [onDirtyChange]);
   useEffect(() => nameRef.current?.focus(), []);
   // An agent leads one team at most.
   const leads = page.agents.filter(
@@ -834,14 +995,24 @@ function TeamForm({
           ))}
         </select>
       </label>
-      <div className="card-buttons">
-        <button type="submit" className="primary" disabled={busy || !t.name.trim() || !t.lead}>
-          {draft.add ? "Make team" : "Save"}
-        </button>
-        <button type="button" className="quiet" onClick={onCancel}>
-          Cancel
-        </button>
-      </div>
+      {askingDiscard ? (
+        <ConfirmRow
+          question={DISCARD_QUESTION}
+          action="Discard"
+          busy={busy}
+          onConfirm={onConfirmDiscard}
+          onCancel={onKeepEditing}
+        />
+      ) : (
+        <div className="card-buttons">
+          <button type="submit" className="primary" disabled={busy || !t.name.trim() || !t.lead}>
+            {draft.add ? "Make team" : "Save"}
+          </button>
+          <button type="button" className="quiet" onClick={onCancel}>
+            Cancel
+          </button>
+        </div>
+      )}
     </form>
   );
 }

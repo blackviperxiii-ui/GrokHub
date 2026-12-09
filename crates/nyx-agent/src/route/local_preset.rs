@@ -337,6 +337,7 @@ mod tests {
             ctx: 16_384,
             kv: KvType::Q8,
             threads: 8,
+            cpu_threads: 8,
             threads_batch: None,
             flash_attn: true,
             mlock: false,

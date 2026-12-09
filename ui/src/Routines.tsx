@@ -1,4 +1,4 @@
-import { useEffect, useState, type MouseEvent } from "react";
+import { useCallback, useEffect, useState, type MouseEvent } from "react";
 import {
   allowRoutine,
   applyRoutineFix,
@@ -10,10 +10,11 @@ import {
   undoRoutine,
   type RoutineRow,
 } from "./routinesApi";
+import { inShell } from "./transport";
 import { Toggle } from "./Toggle";
 import { ConfirmRow } from "./ui";
 import { ago } from "./ago";
-import "./Workboard.css";
+import "./features/workboard/Workboard.css";
 
 export const ROUTINES_NOTE =
   "Routines are fixed steps saved from a chat turn. They run with no model unless a step needs one, so they're fast and cheap.";
@@ -24,7 +25,12 @@ function pointer(e: MouseEvent) {
   return e.detail > 0;
 }
 
-type Asking = { name: string; act: "allow" | "undo" | "fix" };
+function isUnsupportedError(err: unknown): boolean {
+  if (!inShell()) return true;
+  return /unknown command|not supported|not available|paired browser|not served/i.test(String(err));
+}
+
+type Asking = { name: string; act: "allow" | "undo" | "fix" | "dismiss" };
 
 export function consentLine(row: RoutineRow): string | null {
   const changes = row.changes.join(", ");
@@ -55,24 +61,73 @@ export function runsLine(row: RoutineRow, now: number): string {
 export function Routines() {
   const [rows, setRows] = useState<RoutineRow[] | null>(null);
   const [hidden, setHidden] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);
+  const [rowNotes, setRowNotes] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState<string | null>(null);
   const [asking, setAsking] = useState<Asking | null>(null);
   const [results, setResults] = useState<Record<string, string>>({});
+  const [now, setNow] = useState(() => Date.now());
+
+  const load = useCallback(() => {
+    listRoutines().then(
+      (next) => {
+        setHidden(false);
+        setLoadError(null);
+        setRows(next);
+        setNow(Date.now());
+      },
+      (err) => {
+        if (isUnsupportedError(err)) setHidden(true);
+        else setLoadError(String(err));
+      },
+    );
+  }, []);
 
   useEffect(() => {
-    // Not served to a paired browser: the section stays away there.
-    listRoutines().then(setRows, () => setHidden(true));
-  }, []);
+    load();
+  }, [load]);
+
+  useEffect(() => {
+    if (hidden) return;
+    let live = true;
+    const id = window.setInterval(() => {
+      setNow(Date.now());
+      void listRoutines().then(
+        (next) => {
+          if (live) setRows(next);
+        },
+        () => {},
+      );
+    }, 60_000);
+    return () => {
+      live = false;
+      window.clearInterval(id);
+    };
+  }, [hidden]);
+
+  function setRowNote(name: string, msg: string | null) {
+    setRowNotes((prev) => {
+      if (msg === null) {
+        if (!(name in prev)) return prev;
+        const next = { ...prev };
+        delete next[name];
+        return next;
+      }
+      return { ...prev, [name]: msg };
+    });
+  }
 
   async function act(name: string, work: () => Promise<RoutineRow[]>) {
     setBusy(name);
     setAsking(null);
     try {
       setRows(await work());
+      setNow(Date.now());
+      setRowNote(name, null);
       setNote(null);
     } catch (err) {
-      setNote(String(err));
+      setRowNote(name, String(err));
       // A routine saved since the list loaded is refused: load it again, so
       // the next Allow shows what it does now.
       await listRoutines().then(setRows, () => {});
@@ -86,10 +141,19 @@ export function Routines() {
     setBusy(name);
     setAsking(null);
     try {
-      setNote(await work());
-      setRows(await listRoutines());
+      const msg = await work();
+      const next = await listRoutines();
+      setRows(next);
+      setNow(Date.now());
+      if (next.some((r) => r.name === name)) {
+        setRowNote(name, msg);
+        setNote(null);
+      } else {
+        setRowNote(name, null);
+        setNote(msg);
+      }
     } catch (err) {
-      setNote(String(err));
+      setRowNote(name, String(err));
     } finally {
       setBusy(null);
     }
@@ -101,10 +165,11 @@ export function Routines() {
     setAsking(null);
     try {
       const got = await runRoutineNow(name);
-      setResults((now) => ({ ...now, [name]: got.error || got.text }));
+      setResults((cur) => ({ ...cur, [name]: got.error || got.text }));
       setRows(await listRoutines());
+      setNow(Date.now());
     } catch (err) {
-      setResults((now) => ({ ...now, [name]: String(err) }));
+      setResults((cur) => ({ ...cur, [name]: String(err) }));
     } finally {
       setBusy(null);
     }
@@ -115,17 +180,33 @@ export function Routines() {
     setAsking(next);
   }
 
-  if (hidden || rows === null) return null;
-  const now = Date.now();
+  if (hidden || (rows === null && !loadError)) return null;
 
   return (
     <section className="routines" aria-label="Routines">
       <div className="wb-section-head">
         <h3>Routines</h3>
-        {rows.length > 0 && <span className="wb-section-meta">{rows.length}</span>}
+        {rows && rows.length > 0 && <span className="wb-section-meta">{rows.length}</span>}
       </div>
       <p className="note">{ROUTINES_NOTE}</p>
-      {rows.length === 0 && (
+      {rows === null && loadError && (
+        <div>
+          <p className="note" role="alert">
+            {loadError}
+          </p>
+          <button
+            type="button"
+            className="quiet"
+            onClick={() => {
+              setLoadError(null);
+              load();
+            }}
+          >
+            Try again
+          </button>
+        </div>
+      )}
+      {rows && rows.length === 0 && (
         <div className="wb-empty-state">
           <p className="empty">{ROUTINES_EMPTY}</p>
         </div>
@@ -136,10 +217,11 @@ export function Routines() {
         </p>
       )}
       <ul className="rows">
-        {rows.map((row) => {
+        {(rows ?? []).map((row) => {
           const broken = row.problems.length > 0;
           const consent = consentLine(row);
           const isAsking = asking?.name === row.name ? asking.act : null;
+          const rowNote = rowNotes[row.name];
           // A Run now's full report, else the newest run's last line.
           const shown = results[row.name] ?? row.lastLine;
           return (
@@ -175,6 +257,11 @@ export function Routines() {
                   <pre className="card-detail">{`Now:  ${row.fix.before}\nFixed: ${row.fix.after}`}</pre>
                 </div>
               )}
+              {rowNote && (
+                <p className="note" role="status">
+                  {rowNote}
+                </p>
+              )}
               {isAsking === "fix" && row.fix && (
                 <ConfirmRow
                   question={`Fix step ${row.fix.step} in ${row.name}?`}
@@ -182,6 +269,15 @@ export function Routines() {
                   action="Fix"
                   busy={busy !== null}
                   onConfirm={() => void change(row.name, () => applyRoutineFix(row.name))}
+                  onCancel={() => setAsking(null)}
+                />
+              )}
+              {isAsking === "dismiss" && row.fix && (
+                <ConfirmRow
+                  question={`Dismiss the suggested fix for ${row.name}?`}
+                  action="Dismiss"
+                  busy={busy !== null}
+                  onConfirm={() => void act(row.name, () => dismissRoutineFix(row.name))}
                   onCancel={() => setAsking(null)}
                 />
               )}
@@ -223,7 +319,7 @@ export function Routines() {
                         type="button"
                         className="quiet"
                         disabled={busy !== null}
-                        onClick={() => void act(row.name, () => dismissRoutineFix(row.name))}
+                        onClick={() => setAsking({ name: row.name, act: "dismiss" })}
                       >
                         Dismiss fix
                       </button>

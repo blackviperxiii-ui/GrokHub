@@ -1,3 +1,4 @@
+import { errorText } from "./errorText";
 import { useEffect, useState, type FormEvent } from "react";
 import {
   addInterest,
@@ -26,7 +27,7 @@ export function Interests() {
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
-    getInterests().then(setPage, (err) => setNote(String(err)));
+    getInterests().then(setPage, (err) => setNote(errorText(err)));
   }, []);
 
   async function run(work: () => Promise<InterestPage>) {
@@ -37,7 +38,7 @@ export function Interests() {
       setNote(next.note || null);
       return true;
     } catch (err) {
-      setNote(String(err));
+      setNote(errorText(err));
       return false;
     } finally {
       setBusy(false);

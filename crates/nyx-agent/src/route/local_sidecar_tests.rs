@@ -64,8 +64,7 @@ fn two_chat_turns_keep_one_server() {
     clear_paths_cache();
     let paths = resolve_paths(&dir).expect("the test engine and model");
     let _on = crate::route::local::ForceOn::with(None);
-    let _need =
-        super::super::local_scale::NeedGuard::set(super::super::local_scale::Need::Normal);
+    let _need = super::super::local_scale::NeedGuard::set(super::super::local_scale::Need::Normal);
     let mut planted = idle_child_sidecar(600, unix_secs());
     planted.model = paths.model.clone();
     planted.binary = paths.binary.clone();
@@ -244,8 +243,8 @@ fn a_server_that_exited_reads_ready_and_is_reaped() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The tests below share the process-wide slot; `cargo test` runs them on threads.
-static SLOT_TESTS: Mutex<()> = Mutex::new(());
+/// The tests below share the process-wide slot with `local_sampler_tests`.
+use super::SLOT_TESTS;
 
 #[test]
 fn keep_warm_holds_the_model_while_needed_and_unloads_after_the_timeout() {
@@ -544,9 +543,8 @@ fn an_ask_waits_for_background_work_then_stops_waiting_at_the_deadline() {
     let _one = SLOT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
     stop_global();
     let helper = {
-        let _bg = super::super::local_scale::NeedGuard::set(
-            super::super::local_scale::Need::Background,
-        );
+        let _bg =
+            super::super::local_scale::NeedGuard::set(super::super::local_scale::Need::Background);
         busy()
     };
     let began = Instant::now();
@@ -711,6 +709,7 @@ fn gpu_launch() -> LaunchArgs {
         ctx: 8192,
         kv: autoconfig::KvType::Q8,
         threads: 4,
+        cpu_threads: 4,
         threads_batch: None,
         flash_attn: true,
         mlock: false,
@@ -728,7 +727,8 @@ fn gpu_launch() -> LaunchArgs {
 #[test]
 fn gaming_runs_the_model_on_the_cpu_with_half_the_threads() {
     let g = autoconfig::gaming_launch(&LaunchArgs {
-        threads: 16,
+        threads: 4,
+        cpu_threads: 16,
         threads_batch: Some(16),
         ..gpu_launch()
     });
@@ -791,7 +791,7 @@ fn a_drafter_or_vision_projector_file_is_never_the_chat_model() {
             .iter()
             .filter(|m| m.kind == ModelKind::VisionProjector)
             .count(),
-        5
+        7
     );
     for m in helpers {
         assert!(helper_gguf(&dir.join(m.file)), "{}", m.file);
@@ -800,6 +800,10 @@ fn a_drafter_or_vision_projector_file_is_never_the_chat_model() {
         "Huihui-gemma-4-E2B-it-qat-q4_0-unquantized-abliterated-Q4_K.gguf"
     )));
     assert!(helper_gguf(&dir.join("mmproj-gemma-4-E4B-it-BF16.gguf")));
+    // A picture model and its text encoder aren't chat models either, so the
+    // Local AI page never lists or blocks them.
+    assert!(helper_gguf(&dir.join("z_image_turbo-Q4_K.gguf")));
+    assert!(helper_gguf(&dir.join("Qwen3-4B-Instruct-2507-Q4_K_M.gguf")));
 }
 
 #[test]
@@ -1178,7 +1182,7 @@ fn a_failed_start_sheds_its_projector_before_its_drafter() {
 }
 
 #[test]
-fn a_pair_that_does_not_fit_steps_down_until_one_does() {
+fn only_running_out_of_memory_steps_down_and_only_once() {
     use super::super::local_swap::StandIn;
     let m = |id: &str| nyx_core::local_setup::model_by_id(id).unwrap();
     let file = |id: &str| PathBuf::from("/home/user/models").join(m(id).file);
@@ -1191,21 +1195,6 @@ fn a_pair_that_does_not_fit_steps_down_until_one_does() {
         .iter()
         .map(|id| (m(id), file(id)))
         .collect();
-    let no_room = autoconfig::PAIR_NO_ROOM;
-    // Each pair refused in turn walks down to the smallest model, then stops.
-    assert_eq!(
-        next_step(no_room, &file(g12b), &disk, false),
-        Some((file(e4b), StandIn::Tight))
-    );
-    assert_eq!(
-        next_step(no_room, &file(e4b), &disk, false),
-        Some((file(e2b), StandIn::Tight))
-    );
-    assert_eq!(
-        next_step(no_room, &file(e2b), &disk, false),
-        None,
-        "nothing smaller on disk"
-    );
     // Out of memory steps once; a second one ends the walk.
     let drafted = LaunchArgs {
         draft: Some(Box::new(super::super::local_spec::DraftArgs {
@@ -1222,32 +1211,19 @@ fn a_pair_that_does_not_fit_steps_down_until_one_does() {
         Some((file(e4b), StandIn::OutOfMemory))
     );
     assert_eq!(next_step(&oom, &file(e4b), &disk, true), None);
-    // A pair refused after that still stands in as out of memory, so the
-    // planner holds it until the next unload.
     assert_eq!(
-        next_step(no_room, &file(e4b), &disk, true),
-        Some((file(e2b), StandIn::OutOfMemory))
+        next_step(&oom, &file(e2b), &disk, false),
+        None,
+        "nothing smaller on disk"
     );
-    assert_eq!(
-        next_step(
-            "local model server stopped before it was ready",
-            &file(g12b),
-            &disk,
-            false
-        ),
-        None
-    );
-    assert_eq!(
-        pair_no_room_error(&file(g12b), no_room),
-        "There isn't room for Gemma 4 12B and its draft model together, and no smaller model on disk fits with its draft. Close some apps, or download a smaller model in Settings → Local model."
-    );
-    assert_eq!(
-        pair_no_room_error(
-            &file(g12b),
-            &format!("{no_room}, because {}", autoconfig::PAIR_OVERRIDE)
-        ),
-        "There isn't room for Gemma 4 12B and its draft model together, because the GPU layers setting in Settings → Local model keeps part of the model off the GPU, and no smaller model on disk fits with its draft. Clear the GPU layers setting, or download a smaller model."
-    );
+    // Any other failed start stays on the pick: a drafter that doesn't fit
+    // never reaches the walk, since the model then starts alone.
+    for err in [
+        "local model server stopped before it was ready",
+        "there isn't room for the model and its draft model together",
+    ] {
+        assert_eq!(next_step(err, &file(g12b), &disk, false), None, "{err}");
+    }
 }
 
 #[test]
@@ -1360,6 +1336,7 @@ fn llama_command_passes_api_key_only_in_child_environment() {
         ctx: 4096,
         kv: autoconfig::KvType::Q8,
         threads: 2,
+        cpu_threads: 2,
         threads_batch: None,
         flash_attn: false,
         mlock: false,
@@ -1425,6 +1402,7 @@ fn s4_ac4_rocm_table_emits_token_embd_cpu_override_and_windows_env() {
         ctx: 16_384,
         kv: autoconfig::KvType::Q8,
         threads: 8,
+        cpu_threads: 8,
         threads_batch: None,
         flash_attn: true,
         mlock: true,
@@ -1543,8 +1521,7 @@ fn fake_server_health_and_chat_contract() {
         "wrong",
         Duration::from_secs(1)
     ));
-    let rt =
-        super::super::local_http::HttpLocalRuntime::new(fake.base_url(), fake.token.clone());
+    let rt = super::super::local_http::HttpLocalRuntime::new(fake.base_url(), fake.token.clone());
     let v = rt
         .classify("hello", &["routine", "sensitive"])
         .expect("classify");
@@ -1759,8 +1736,7 @@ fn an_added_model_file_loads_when_it_is_the_only_one_or_scores_best() {
     // An old Settings pick is no longer read.
     std::fs::write(
         dir.join("local_ai.json"),
-        serde_json::json!({ "localModel": { "selected": own.display().to_string() } })
-            .to_string(),
+        serde_json::json!({ "localModel": { "selected": own.display().to_string() } }).to_string(),
     )
     .unwrap();
     assert_ne!(resolve_model_file(&dir), Some(own.clone()));
@@ -1864,8 +1840,7 @@ fn running(pid: u32) -> bool {
         .args(["-o", "stat=", "-p", &pid.to_string()])
         .output()
         .is_ok_and(|out| {
-            out.status.success()
-                && !String::from_utf8_lossy(&out.stdout).trim().starts_with('Z')
+            out.status.success() && !String::from_utf8_lossy(&out.stdout).trim().starts_with('Z')
         })
 }
 
@@ -1944,10 +1919,7 @@ fn a_game_cuts_a_running_gpu_turn_at_once_and_says_why() {
     *global_slot().lock().unwrap() = Some(idle_child_sidecar(600, unix_secs()));
     let pid = global_pid().unwrap();
     let turn = busy();
-    local_gov::apply(
-        nyx_core::local_governor::Level::Unload,
-        "a game is running",
-    );
+    local_gov::apply(nyx_core::local_governor::Level::Unload, "a game is running");
     let began = Instant::now();
     tick_governor();
     assert_eq!(global_pid(), None, "cut with a request still in flight");
@@ -1973,10 +1945,7 @@ fn a_game_cuts_a_cpu_only_turn_too_and_posts_a_notice() {
     *global_slot().lock().unwrap() = Some(side);
     let pid = global_pid().unwrap();
     let turn = busy();
-    local_gov::apply(
-        nyx_core::local_governor::Level::Unload,
-        "a game is running",
-    );
+    local_gov::apply(nyx_core::local_governor::Level::Unload, "a game is running");
     tick_governor();
     assert_eq!(global_pid(), None, "the CPU server went too");
     assert!(!running(pid));
@@ -2249,6 +2218,7 @@ fn select_launch_args_only_reports_embedding_model_when_router_mode_launches() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(unix)]
 fn tiny_gguf_bytes() -> Vec<u8> {
     let mut gguf = Vec::new();
     gguf.extend_from_slice(b"GGUF");
@@ -2352,8 +2322,7 @@ fn spawn_refuses_and_quarantines_hostile_non_catalog_gguf() {
     let model = dir.join("evil-non-catalog.gguf");
     std::fs::write(&model, &gguf).unwrap();
 
-    let err =
-        spawn_llama(&bin, &model, "127.0.0.1", 8080, "tok", None, false, false).unwrap_err();
+    let err = spawn_llama(&bin, &model, "127.0.0.1", 8080, "tok", None, false, false).unwrap_err();
     assert_eq!(err, "Blocked: 8 bytes sit after the last tensor.");
     assert!(!model.exists());
     assert!(dir.join("quarantine/evil-non-catalog.gguf").exists());
@@ -2373,10 +2342,8 @@ fn auto_switch_too_slow_activates_smaller_downloaded_model_only_when_enabled() {
     let models = dir.join("models");
     std::fs::create_dir_all(&models).unwrap();
 
-    let big =
-        nyx_core::local_setup::model_by_id("gemma-4-12b-it-abliterated-q4_k").expect("12b");
-    let small =
-        nyx_core::local_setup::model_by_id("gemma-4-e4b-it-abliterated-q4_k").expect("e4b");
+    let big = nyx_core::local_setup::model_by_id("gemma-4-12b-it-abliterated-q4_k").expect("12b");
+    let small = nyx_core::local_setup::model_by_id("gemma-4-e4b-it-abliterated-q4_k").expect("e4b");
     let big_path = nyx_core::model_download::final_path(&models, big);
     let small_path = nyx_core::model_download::final_path(&models, small);
     std::fs::write(&big_path, b"big").unwrap();
@@ -2449,4 +2416,262 @@ fn warming_guard_resets_on_panic_and_failed_co_run_reports_failure() {
     assert!(!take_co_run_failed());
     assert!(CO_RUN_PICK.lock().unwrap().is_none());
     super::local_gov::reset_for_test();
+}
+
+#[test]
+fn user_models_dir_isolates_across_crate_boundaries_when_config_or_models_overridden() {
+    let home = PathBuf::from("/real-home");
+    let custom_cfg = nyx_core::test_support::shell::tmp_dir("isolated-cfg");
+    let custom_models = nyx_core::test_support::shell::tmp_dir("isolated-models");
+
+    // Cross-crate calls have is_test == false: overriding GROKHUB_CONFIG / NYX_CONFIG
+    // must still isolate model discovery from host ~/nyx/models.
+    assert_eq!(
+        user_models_dir_with(false, false, Some(&custom_cfg), None, Some(&home)),
+        None
+    );
+    assert_eq!(
+        user_models_dir_with(false, true, None, None, Some(&home)),
+        None
+    );
+    // Explicit NYX_MODELS_DIR wins even in tests or with config overrides.
+    assert_eq!(
+        user_models_dir_with(
+            true,
+            true,
+            Some(&custom_cfg),
+            Some(&custom_models),
+            Some(&home)
+        ),
+        Some(custom_models.clone())
+    );
+    // Unpinned production without overrides still discovers ~/nyx/models (or ~/grokhub/models).
+    assert_eq!(
+        user_models_dir_with(false, false, None, None, Some(&home)),
+        Some(home.join(nyx_core::brand::INTERNAL_ID).join("models"))
+    );
+}
+
+#[test]
+fn unified_ladder_selection_and_loading_note_share_one_path() {
+    let _one = SLOT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    stop_global();
+    let dir = crate::harness::test_dir("sidecar-unified-ladder");
+    let _cfg = crate::perm::ConfigGuard::set(&dir);
+    std::fs::create_dir_all(dir.join("bin")).unwrap();
+    let models = dir.join("models");
+    std::fs::create_dir_all(&models).unwrap();
+    std::fs::write(dir.join("bin").join(llama_server_name()), b"x").unwrap();
+
+    let light = nyx_core::local_setup::model_by_id("gemma-4-e2b-it-abliterated-q4_k").unwrap();
+    let standard = nyx_core::local_setup::model_by_id("gemma-4-12b-it-abliterated-q4_k").unwrap();
+    let coding = nyx_core::local_setup::model_by_id("qwen3-coder-30b-a3b-heretic-q4_k_m").unwrap();
+    let light_path = nyx_core::model_download::final_path(&models, light);
+    let standard_path = nyx_core::model_download::final_path(&models, standard);
+    let coding_path = nyx_core::model_download::final_path(&models, coding);
+    std::fs::write(&light_path, b"light").unwrap();
+    std::fs::write(&standard_path, b"standard").unwrap();
+    std::fs::write(&coding_path, b"coding").unwrap();
+    nyx_core::model_download::activate(&models, standard).unwrap();
+    clear_paths_cache();
+
+    // Plant running Light sidecar so will_start_or_switch_for & swap_plan_for can inspect it.
+    let mut planted = idle_child_sidecar(600, unix_secs());
+    planted.model = light_path.clone();
+    *global_slot().lock().unwrap() = Some(planted);
+    LAST_SWAP_SECS.store(unix_secs(), Ordering::SeqCst);
+
+    // Asking for Light keeps Light (no switch).
+    assert!(!will_start_or_switch_for(&dir, Some(light.id)));
+    // Asking for Standard (local_ladder escalation) triggers immediate switch even inside cooldown/QUIET_SECS!
+    assert!(will_start_or_switch_for(&dir, Some(standard.id)));
+
+    // Refusal check: under CodingOnlyGuard with no coding model selected/allowed vs NonCodingOnlyGuard
+    // when running is coding and no non-coding model is on disk.
+    {
+        let mut slot = global_slot().lock().unwrap();
+        slot.as_mut().unwrap().model = coding_path.clone();
+    }
+    {
+        let _nc = super::super::local_swap::NonCodingOnlyGuard::arm(true);
+        // Non-coding models exist on disk, so Chat switches off coding to Standard (not blocked).
+        assert!(will_start_or_switch_for(&dir, Some(standard.id)));
+        // When only a coding file is on disk, acquire_for_request_model refuses to serve Chat on it.
+        std::fs::remove_file(&light_path).unwrap();
+        std::fs::remove_file(&standard_path).unwrap();
+        clear_paths_cache();
+        let _on = crate::route::local::ForceOn::with(None);
+        let err = acquire_for_request_model(&dir, None, false)
+            .err()
+            .expect("must refuse coding model under NonCodingOnlyGuard");
+        assert!(err.contains("non-coding"), "unexpected error: {err}");
+    }
+
+    stop_global();
+    clear_paths_cache();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_idle_timer_steps_a_warm_big_model_back_to_the_light_one_after_its_grace_window() {
+    use super::super::light_start as ls;
+    let _one = SLOT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let _turns = ls::TURN_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    stop_global();
+    let dir = crate::harness::test_dir("sidecar-swap-back");
+    let _cfg = crate::perm::ConfigGuard::set(&dir);
+    std::fs::create_dir_all(dir.join("bin")).unwrap();
+    let models = dir.join("models");
+    std::fs::create_dir_all(&models).unwrap();
+    std::fs::write(dir.join("bin").join(llama_server_name()), b"x").unwrap();
+    let light = nyx_core::local_setup::model_by_id("gemma-4-e2b-it-abliterated-q4_k").unwrap();
+    let big = nyx_core::local_setup::model_by_id("gemma-4-12b-it-abliterated-q4_k").unwrap();
+    let light_path = nyx_core::model_download::final_path(&models, light);
+    let big_path = nyx_core::model_download::final_path(&models, big);
+    std::fs::write(&light_path, b"light").unwrap();
+    std::fs::write(&big_path, b"big").unwrap();
+    nyx_core::model_download::activate(&models, big).unwrap();
+    clear_paths_cache();
+    let _on = crate::route::local::ForceOn::with(None);
+
+    ls::reset_turns();
+    ls::remember(ls::Start {
+        class: ls::TaskClass::Coding,
+        tier: ls::Tier::Heavy,
+        pressure: ls::Pressure::Normal,
+        escalated: false,
+        weak: false,
+        ambiguous: false,
+        triaged: false,
+        grace_secs: 120,
+        turn: 1,
+    });
+    let mut planted = idle_child_sidecar(600, unix_secs());
+    planted.model = big_path.clone();
+    *global_slot().lock().unwrap() = Some(planted);
+    LAST_SWAP_SECS.store(0, Ordering::SeqCst);
+
+    LAST_REPLY_DONE_MS.store(unix_ms().saturating_sub(10_000), Ordering::SeqCst);
+    tick_swap_back(&dir);
+    assert_eq!(
+        global_slot().lock().unwrap().as_ref().map(|s| s.model.clone()),
+        Some(big_path.clone()),
+        "ten seconds after the reply the big model stays"
+    );
+
+    LAST_REPLY_DONE_MS.store(unix_ms().saturating_sub(3_600_000), Ordering::SeqCst);
+    set_quiet_hours(true);
+    tick_swap_back(&dir);
+    assert_eq!(
+        global_slot().lock().unwrap().as_ref().map(|s| s.model.clone()),
+        Some(big_path.clone()),
+        "inside quiet hours the swap-back never loads the light model"
+    );
+    set_quiet_hours(false);
+    tick_swap_back(&dir);
+    assert!(
+        global_slot().lock().unwrap().is_none(),
+        "an hour after the reply the big model is stopped for the light one"
+    );
+
+    ls::reset_turns();
+    stop_global();
+    clear_paths_cache();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn quiet_hours_unload_an_idle_warm_model() {
+    let _one = SLOT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    stop_global();
+    LAST_DONE_SECS.store(0, Ordering::SeqCst);
+    LAST_NEEDED_SECS.store(0, Ordering::SeqCst);
+    let long_ago = unix_secs().saturating_sub(3_600);
+    *global_slot().lock().unwrap() = Some(idle_child_sidecar(100_000, long_ago));
+
+    set_quiet_hours(false);
+    tick_quiet_unload();
+    assert!(
+        global_slot().lock().unwrap().is_some(),
+        "outside quiet hours the idle model stays (its own idle timer is 100000 s)"
+    );
+
+    set_quiet_hours(true);
+    *global_slot().lock().unwrap() = Some(idle_child_sidecar(100_000, unix_secs()));
+    tick_quiet_unload();
+    assert!(
+        global_slot().lock().unwrap().is_some(),
+        "a model used just now stays through the base grace window"
+    );
+
+    *global_slot().lock().unwrap() = Some(idle_child_sidecar(100_000, long_ago));
+    tick_quiet_unload();
+    assert!(
+        global_slot().lock().unwrap().is_none(),
+        "an hour idle inside quiet hours unloads it"
+    );
+
+    set_quiet_hours(false);
+    stop_global();
+}
+
+#[test]
+fn a_triage_asks_only_a_warm_idle_server_and_never_loads_one() {
+    let _one = SLOT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    stop_global();
+    let dir = crate::harness::test_dir("triage-endpoint");
+    assert!(idle_endpoint().is_none(), "nothing is loaded");
+    assert_eq!(super::super::local_triage::triage(&dir, "a long message"), None);
+    assert!(global_slot().lock().unwrap().is_none(), "triage never loads a model");
+
+    let planted = idle_child_sidecar(600, unix_secs());
+    let model = planted.model.clone();
+    let token = planted.token.clone();
+    *global_slot().lock().unwrap() = Some(planted);
+    let (url, tok, m) = idle_endpoint().expect("a warm idle server");
+    assert!(url.starts_with("http://127.0.0.1:"), "{url}");
+    assert_eq!((tok, m), (token, model));
+
+    let _busy = global_slot().lock().unwrap().as_ref().unwrap().busy();
+    assert!(idle_endpoint().is_none(), "a request is running");
+    drop(_busy);
+
+    stop_global();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn preferred_model_pins_home_and_resolves_a_path_on_disk() {
+    let dir = crate::harness::test_dir("preferred-home");
+    assert!(!preferred_set(&dir));
+    assert!(!home_forced(&dir));
+
+    let model = dir.join("pinned.gguf");
+    std::fs::write(&model, b"GGUF").unwrap();
+    std::fs::write(
+        dir.join("local_ai.json"),
+        serde_json::json!({
+            "preferredModel": model.to_string_lossy(),
+            "ownFiles": [model.to_string_lossy()],
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    assert_eq!(
+        preferred_model(&dir).as_deref(),
+        Some(model.to_string_lossy().as_ref())
+    );
+    assert!(preferred_set(&dir));
+    assert!(home_forced(&dir));
+    assert_eq!(resolve_preferred_file(&dir).as_deref(), Some(model.as_path()));
+    assert_eq!(find_model(&dir).as_deref(), Some(model.as_path()));
+
+    std::fs::write(
+        dir.join("local_ai.json"),
+        serde_json::json!({ "preferredModel": "" }).to_string(),
+    )
+    .unwrap();
+    assert!(!preferred_set(&dir));
+    let _ = std::fs::remove_dir_all(&dir);
 }

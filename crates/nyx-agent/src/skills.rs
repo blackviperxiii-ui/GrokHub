@@ -77,10 +77,7 @@ pub fn invalidate_discover_cache() {
 }
 
 fn active_synced_root() -> Option<PathBuf> {
-    nyx_core::vstack_sync::active_synced_skills_dir(
-        &crate::perm::config_dir(),
-        BUILTIN_VSTACK_TAG,
-    )
+    nyx_core::vstack_sync::active_synced_skills_dir(&crate::perm::config_dir(), BUILTIN_VSTACK_TAG)
 }
 
 fn synced_skill_folders(root: &Path) -> Vec<(String, PathBuf)> {
@@ -615,8 +612,10 @@ pub fn discover(workspace: &Path, home: Option<&Path>, plugin_dirs: &[PathBuf]) 
     discover_for(workspace, home, plugin_dirs, false)
 }
 
-/// The skills a normal Chat session can load: [`discover`] plus the preloaded
-/// Chat skills the user has not removed.
+/// The skills a normal Chat session can load: the user's and Cabin skills
+/// from [`discover`] plus the preloaded Chat skills the user has not
+/// removed. Built-in (vstack), project and plugin skills are coding skills
+/// and never listed here ([`is_coding_skill_source`]).
 pub fn discover_chat(workspace: &Path, home: Option<&Path>, plugin_dirs: &[PathBuf]) -> Vec<Skill> {
     discover_for(workspace, home, plugin_dirs, true)
 }
@@ -636,6 +635,9 @@ fn discover_for(
     skills.retain(|s| {
         if s.source == SkillSource::Chat {
             return chat && !removed.contains(&normalize_name(&s.name));
+        }
+        if chat && is_coding_skill_source(s.source) {
+            return false;
         }
         if s.source == SkillSource::Builtin {
             return true;
@@ -2192,7 +2194,10 @@ mod tests {
                 &serde_json::json!({ "name": blocked }),
             );
             assert!(out.failed, "{blocked} must be refused in Chat");
-            assert_eq!(out.text, format!("skill `{blocked}`: {CHAT_CODING_SKILL_REFUSED}"));
+            assert_eq!(
+                out.text,
+                format!("skill `{blocked}`: {CHAT_CODING_SKILL_REFUSED}")
+            );
         }
 
         // Non-coding Cabin skill still loads in Chat.
@@ -2201,8 +2206,16 @@ mod tests {
             Some(chat_session),
             &serde_json::json!({ "name": "meal-planner" }),
         );
-        assert!(!ok_chat.failed, "non-coding skill should load in Chat: {}", ok_chat.text);
-        assert!(ok_chat.text.contains("Plan healthy dinners."), "{}", ok_chat.text);
+        assert!(
+            !ok_chat.failed,
+            "non-coding skill should load in Chat: {}",
+            ok_chat.text
+        );
+        assert!(
+            ok_chat.text.contains("Plan healthy dinners."),
+            "{}",
+            ok_chat.text
+        );
 
         // Code session still loads vstack skills.
         for allowed in ["vstack-help", "viper-mode"] {
@@ -2211,7 +2224,11 @@ mod tests {
                 Some(code_session),
                 &serde_json::json!({ "name": allowed }),
             );
-            assert!(!ok_code.failed, "{allowed} should load in Code: {}", ok_code.text);
+            assert!(
+                !ok_code.failed,
+                "{allowed} should load in Code: {}",
+                ok_code.text
+            );
             assert!(!ok_code.text.is_empty());
         }
 
@@ -2246,10 +2263,23 @@ mod tests {
             .collect();
         assert_eq!(want.len(), 28);
         want.sort();
+        fs::create_dir_all(repo.join(".grok/skills/repo-lint")).unwrap();
+        fs::write(
+            repo.join(".grok/skills/repo-lint/SKILL.md"),
+            "---\nname: repo-lint\ndescription: Lint this repo.\n---\nRun the linter.\n",
+        )
+        .unwrap();
         let chat = discover_chat(&repo, None, &[]);
         assert_eq!(names_of(&chat, SkillSource::Chat), want);
+        let coding: Vec<&str> = chat
+            .iter()
+            .filter(|s| is_coding_skill_source(s.source))
+            .map(|s| s.name.as_str())
+            .collect();
+        assert_eq!(coding, Vec::<&str>::new());
         let code = discover(&repo, None, &[]);
         assert_eq!(names_of(&code, SkillSource::Chat), Vec::<String>::new());
+        assert_eq!(names_of(&code, SkillSource::Project), ["repo-lint"]);
         assert!(!reminder(&code).contains("write-and-edit"));
 
         let chat_session = "conv-chat-skills-chat";
@@ -2287,7 +2317,10 @@ mod tests {
             Some(chat_session),
             &serde_json::json!({ "name": "tdd" }),
         );
-        assert_eq!(vstack.text, format!("skill `tdd`: {CHAT_CODING_SKILL_REFUSED}"));
+        assert_eq!(
+            vstack.text,
+            format!("skill `tdd`: {CHAT_CODING_SKILL_REFUSED}")
+        );
 
         crate::code_guard::set_chat_only(chat_session, false);
         let _ = fs::remove_dir_all(&root);
@@ -2336,7 +2369,10 @@ mod tests {
             &serde_json::json!({ "name": "brainstorm" }),
         );
         assert!(!back.failed, "{}", back.text);
-        assert_eq!(names_of(&discover_chat(&repo, None, &[]), SkillSource::Chat).len(), 28);
+        assert_eq!(
+            names_of(&discover_chat(&repo, None, &[]), SkillSource::Chat).len(),
+            28
+        );
 
         crate::code_guard::set_chat_only(chat_session, false);
         let _ = fs::remove_dir_all(&root);

@@ -296,9 +296,12 @@ fn a_folder_grant_writes_one_games_summary_and_reads_no_file() {
     assert_eq!(ScopeIndex::load(&fx.cfg).for_scope(&scope.key()).len(), 0);
     let store = scope_store(&fx.cfg);
     assert_eq!(store.live_from_source("scope:files:").0.len(), 0);
+    let drive = nyx_core::amr::drive_label(&lib.display().to_string());
     assert_eq!(
         summaries(&fx, nyx_core::amr::FILES_ROLLUP_SOURCE),
-        vec!["Has Call of Duty HQ and World of Warcraft installed on this computer\n".to_string()]
+        vec![format!(
+            "Has Call of Duty HQ and World of Warcraft installed on {drive}\n"
+        )]
     );
     assert_no_file_read(&fx, &[".idx", ".ff", "id_ed25519"]);
     let disk = fx.config_bytes();
@@ -322,10 +325,7 @@ fn a_folder_grant_writes_one_games_summary_and_reads_no_file() {
     assert_eq!(fx.nodes(), 1);
     let node = &store.nodes_from(nyx_core::amr::FILES_ROLLUP_SOURCE)[0];
     assert_eq!(node.profile.evidence, 2);
-    assert_eq!(
-        node.profile.category,
-        Some(nyx_core::amr::Category::Games)
-    );
+    assert_eq!(node.profile.category, Some(nyx_core::amr::Category::Games));
     assert_eq!(node.confidence, 0.95, "0.9 plus one evidence step");
 }
 
@@ -547,10 +547,7 @@ fn a_history_grant_writes_topic_summaries_and_no_site() {
         let out = sched.tick(&fx.env(now, false, &power));
         assert_eq!(ran(&out), counts, "{out:?}");
         assert_eq!(fx.nodes(), 3);
-        assert_eq!(
-            summaries(&fx, nyx_core::amr::HISTORY_ROLLUP_SOURCE),
-            want
-        );
+        assert_eq!(summaries(&fx, nyx_core::amr::HISTORY_ROLLUP_SOURCE), want);
     }
     assert_eq!(
         ScopeIndex::load(&fx.cfg)
@@ -885,9 +882,10 @@ fn forget_these_lists_a_grants_rollup_slot_and_it_stays_forgotten() {
     assert_eq!(ran(&sched.tick(&fx.env(NOW, false, &power))), (1, 0));
     let listed = ScopeIndex::load(&fx.cfg).for_grant(&scope.key());
     let lines: Vec<&str> = listed.iter().map(|f| f.line.as_str()).collect();
+    let drive = nyx_core::amr::drive_label(&lib.display().to_string());
     assert_eq!(
         lines,
-        vec!["Has World of Warcraft installed on this computer"]
+        vec![format!("Has World of Warcraft installed on {drive}")]
     );
     assert_eq!(listed[0].id, scope_node_id(&scope.key(), "rollup-1"));
     assert_eq!(

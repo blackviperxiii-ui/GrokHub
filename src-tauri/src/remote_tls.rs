@@ -16,6 +16,8 @@ use std::time::Duration;
 
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::server::{ClientHello, ResolvesServerCert};
+use rustls::sign::CertifiedKey;
 use rustls::ServerConfig;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{oneshot, Semaphore};
@@ -87,6 +89,30 @@ impl Cert {
         Ok((cert, key))
     }
 
+    fn der_chain(&self) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), String> {
+        let certs = CertificateDer::pem_slice_iter(self.cert_pem.as_bytes())
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Bad web access certificate: {e}"))?;
+        if certs.is_empty() {
+            return Err("Bad web access certificate: no certificates found".to_string());
+        }
+        let key = PrivateKeyDer::from_pem_slice(self.key_pem.as_bytes())
+            .map_err(|e| format!("Bad web access key: {e}"))?;
+        Ok((certs, key))
+    }
+
+    fn certified_key(
+        &self,
+        provider: &rustls::crypto::CryptoProvider,
+    ) -> Result<Arc<CertifiedKey>, String> {
+        let (certs, key) = self.der_chain()?;
+        let signing_key = provider
+            .key_provider
+            .load_private_key(key)
+            .map_err(|e| format!("Bad web access key: {e}"))?;
+        Ok(Arc::new(CertifiedKey::new(certs, signing_key)))
+    }
+
     /// SHA-256 of the certificate, as browsers show it: `AB:CD:…`.
     pub fn fingerprint(&self) -> Result<String, String> {
         let (cert, _) = self.der()?;
@@ -99,17 +125,132 @@ impl Cert {
             .join(":"))
     }
 
+    #[cfg(test)]
     fn server_config(&self) -> Result<Arc<ServerConfig>, String> {
-        let (cert, key) = self.der()?;
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let config = ServerConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .map_err(|e| e.to_string())?
-            .with_no_client_auth()
-            .with_single_cert(vec![cert], key)
-            .map_err(|e| format!("Bad web access certificate: {e}"))?;
-        Ok(Arc::new(config))
+        server_config_with_sni(self, None)
     }
+}
+
+#[derive(Debug)]
+struct SniCertResolver {
+    lan: Arc<CertifiedKey>,
+    tailscale: Option<(String, Arc<CertifiedKey>)>,
+}
+
+impl ResolvesServerCert for SniCertResolver {
+    fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        if let Some((dns_name, cert)) = &self.tailscale {
+            if client_hello
+                .server_name()
+                .is_some_and(|sni| sni.trim_end_matches('.').eq_ignore_ascii_case(dns_name))
+            {
+                return Some(Arc::clone(cert));
+            }
+        }
+        Some(Arc::clone(&self.lan))
+    }
+}
+
+fn server_config_with_sni(
+    lan: &Cert,
+    tailscale: Option<(&str, &Cert)>,
+) -> Result<Arc<ServerConfig>, String> {
+    // Keep ring provider until workspace switches to aws-lc-rs.
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let lan_key = lan.certified_key(&provider)?;
+    let ts_key = match tailscale {
+        Some((dns_name, cert)) => {
+            let normalized = dns_name.trim().trim_end_matches('.').to_ascii_lowercase();
+            Some((normalized, cert.certified_key(&provider)?))
+        }
+        None => None,
+    };
+    let resolver = Arc::new(SniCertResolver {
+        lan: lan_key,
+        tailscale: ts_key,
+    });
+    let config = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| e.to_string())?
+        .with_no_client_auth()
+        .with_cert_resolver(resolver);
+    Ok(Arc::new(config))
+}
+
+/// Returns true if `name` is a valid Tailscale MagicDNS hostname safe to pass
+/// to `tailscale cert`.
+pub fn valid_magic_dns(name: &str) -> bool {
+    let trimmed = name.trim().trim_end_matches('.');
+    if trimmed.is_empty()
+        || trimmed.len() > 253
+        || trimmed.starts_with('-')
+        || !trimmed.contains('.')
+    {
+        return false;
+    }
+    trimmed.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
+}
+
+/// Fetches or loads a Tailscale MagicDNS HTTPS certificate for `dns_name`.
+/// Returns `None` gracefully if `tailscale cert` fails or isn't enabled.
+pub fn load_or_fetch_tailscale_cert(config_dir: &Path, dns_name: &str) -> Option<Cert> {
+    let dns_name = dns_name.trim().trim_end_matches('.');
+    if !valid_magic_dns(dns_name) {
+        return None;
+    }
+    let dir = config_dir.join(DIR);
+    let _ = std::fs::create_dir_all(&dir);
+    let tmp_cert = dir.join(".tmp-tailscale-cert.pem");
+    let tmp_key = dir.join(".tmp-tailscale-key.pem");
+    let fetched = nyx_core::proc_util::command("tailscale")
+        .args(["cert", "--cert-file"])
+        .arg(&tmp_cert)
+        .arg("--key-file")
+        .arg(&tmp_key)
+        .arg(dns_name)
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|_| {
+            let cert = Cert {
+                cert_pem: std::fs::read_to_string(&tmp_cert).ok()?,
+                key_pem: std::fs::read_to_string(&tmp_key).ok()?,
+            };
+            cert.der_chain().ok().map(|_| cert)
+        });
+    let _ = std::fs::remove_file(&tmp_cert);
+    let _ = std::fs::remove_file(&tmp_key);
+    if let Some(cert) = fetched {
+        if nyx_core::state::write_private_synced(
+            &dir.join("tailscale-key.pem"),
+            cert.key_pem.as_bytes(),
+        )
+        .is_ok()
+            && std::fs::write(dir.join("tailscale-cert.pem"), &cert.cert_pem).is_ok()
+            && std::fs::write(dir.join("tailscale-host"), dns_name).is_ok()
+        {
+            return Some(cert);
+        }
+        return Some(cert);
+    }
+    let saved_host = std::fs::read_to_string(dir.join("tailscale-host")).ok()?;
+    if saved_host.trim() != dns_name {
+        return None;
+    }
+    let cached = Cert {
+        cert_pem: std::fs::read_to_string(dir.join("tailscale-cert.pem")).ok()?,
+        key_pem: std::fs::read_to_string(dir.join("tailscale-key.pem")).ok()?,
+    };
+    cached.der_chain().ok().map(|_| cached)
 }
 
 /// The TLS front, serving until dropped.
@@ -254,7 +395,19 @@ where
 /// Accepts TLS on `bind` and passes each decrypted connection to `inner`.
 /// Binds before it returns, so a port in use is an error here.
 pub fn serve(bind: SocketAddr, inner: SocketAddr, cert: &Cert) -> Result<Front, String> {
-    serve_with(bind, inner, cert, MAX_PER_PEER, IDLE)
+    serve_sni(bind, inner, cert, None)
+}
+
+/// Accepts TLS with SNI cert selection so Tailscale MagicDNS connections
+/// receive the Tailscale certificate while LAN IP connections receive `lan`.
+pub fn serve_sni(
+    bind: SocketAddr,
+    inner: SocketAddr,
+    lan: &Cert,
+    tailscale: Option<(&str, &Cert)>,
+) -> Result<Front, String> {
+    let config = server_config_with_sni(lan, tailscale)?;
+    serve_with(bind, inner, config, MAX_PER_PEER, IDLE)
 }
 
 /// [`serve`] with its limits given: the connections one address may hold,
@@ -262,11 +415,11 @@ pub fn serve(bind: SocketAddr, inner: SocketAddr, cert: &Cert) -> Result<Front, 
 fn serve_with(
     bind: SocketAddr,
     inner: SocketAddr,
-    cert: &Cert,
+    config: Arc<ServerConfig>,
     per_peer: usize,
     idle: Duration,
 ) -> Result<Front, String> {
-    let acceptor = TlsAcceptor::from(cert.server_config()?);
+    let acceptor = TlsAcceptor::from(config);
     let listener = std::net::TcpListener::bind(bind)
         .map_err(|e| format!("Web access couldn't start on port {}: {e}", bind.port()))?;
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
@@ -380,6 +533,8 @@ mod tests {
         let (der, _) = cert.der().unwrap();
         let mut roots = rustls::RootCertStore::empty();
         roots.add(der).unwrap();
+        // Keep ring provider until workspace switches to aws-lc-rs.
+        #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         Arc::new(
             rustls::ClientConfig::builder_with_provider(provider)
@@ -494,7 +649,7 @@ mod tests {
 
     fn front(inner: SocketAddr, cert: &Cert, per_peer: usize, idle: Duration) -> Front {
         let bind = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
-        serve_with(bind, inner, cert, per_peer, idle).unwrap()
+        serve_with(bind, inner, cert.server_config().unwrap(), per_peer, idle).unwrap()
     }
 
     #[test]
@@ -679,6 +834,69 @@ mod tests {
         assert_eq!(
             (String::from_utf8_lossy(&reply).into_owned(), closed),
             (REPLY.to_string(), true)
+        );
+    }
+
+    #[test]
+    fn valid_magic_dns_rejects_invalid_and_flag_inputs() {
+        assert!(valid_magic_dns("desk.tail1234.ts.net"));
+        assert!(valid_magic_dns("desk.tail1234.ts.net."));
+        assert!(!valid_magic_dns(""));
+        assert!(!valid_magic_dns("localhost"));
+        assert!(!valid_magic_dns("-bad.ts.net"));
+        assert!(!valid_magic_dns("bad..ts.net"));
+        assert!(!valid_magic_dns("desk.ts.net --extra"));
+    }
+
+    #[test]
+    fn sni_selects_tailscale_cert_for_magic_dns_and_lan_for_ip() {
+        let inner = inner_server(|mut sock| {
+            let mut buf = [0u8; 256];
+            let n = sock.read(&mut buf).unwrap_or(0);
+            let line = String::from_utf8_lossy(&buf[..n])
+                .lines()
+                .next()
+                .unwrap_or("")
+                .to_string();
+            let _ = write!(
+                sock,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{line}",
+                line.len()
+            );
+        });
+        let lan_cert = Cert::make(&hosts("192.168.1.20")).unwrap();
+        let ts_cert = Cert::make(&hosts("desk.tail1234.ts.net")).unwrap();
+        let front = serve_sni(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            inner,
+            &lan_cert,
+            Some(("desk.tail1234.ts.net", &ts_cert)),
+        )
+        .unwrap();
+
+        // Connecting by LAN IP trusts only lan_cert.
+        assert!(get(connect(front.port, &lan_cert)).0.contains("200 OK"));
+
+        // Connecting with Tailscale MagicDNS SNI presents ts_cert.
+        let name = rustls::pki_types::ServerName::try_from("desk.tail1234.ts.net").unwrap();
+        let conn = rustls::ClientConnection::new(client(&ts_cert), name).unwrap();
+        let sock = TcpStream::connect((Ipv4Addr::LOCALHOST, front.port)).unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let tls = rustls::StreamOwned::new(conn, sock);
+        assert!(get(tls).0.contains("200 OK"));
+
+        // Conversely, using client(&lan_cert) for MagicDNS SNI fails verification.
+        let bad_name = rustls::pki_types::ServerName::try_from("desk.tail1234.ts.net").unwrap();
+        let bad_conn = rustls::ClientConnection::new(client(&lan_cert), bad_name).unwrap();
+        let bad_sock = TcpStream::connect((Ipv4Addr::LOCALHOST, front.port)).unwrap();
+        bad_sock
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut bad_tls = rustls::StreamOwned::new(bad_conn, bad_sock);
+        assert!(
+            write!(bad_tls, "GET /remote/v1/hello HTTP/1.1\r\nHost: x\r\n\r\n").is_err()
+                || bad_tls.read_to_end(&mut Vec::new()).is_err()
         );
     }
 }

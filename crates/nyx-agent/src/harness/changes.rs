@@ -53,6 +53,8 @@ pub const POLICY_LEDGER_FILE: &str = "policy.jsonl";
 pub const PLAYBOOK_LEDGER_FILE: &str = "playbooks.jsonl";
 /// The saved routines ledger inside [`CHANGES_DIR`] (script-first runtime).
 pub const ROUTINE_LEDGER_FILE: &str = "routines.jsonl";
+/// Smart-home device state snapshots (named home tools undo).
+pub const DEVICE_LEDGER_FILE: &str = "devices.jsonl";
 /// Scope-guard findings inside [`CHANGES_DIR`].
 pub const FINDINGS_FILE: &str = "findings.jsonl";
 /// Detector name on a scope-guard finding.
@@ -94,10 +96,12 @@ pub enum ChangeKind {
     Playbook,
     /// A saved routine, `{config}/routines/<name>/routine.json`.
     Routine,
+    /// A smart-home device state snapshot under `{config}/home-devices/`.
+    Device,
 }
 
 impl ChangeKind {
-    pub const ALL: [ChangeKind; 8] = [
+    pub const ALL: [ChangeKind; 9] = [
         Self::Skill,
         Self::Connection,
         Self::Automation,
@@ -106,6 +110,7 @@ impl ChangeKind {
         Self::Policy,
         Self::Playbook,
         Self::Routine,
+        Self::Device,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -118,6 +123,7 @@ impl ChangeKind {
             Self::Policy => "policy",
             Self::Playbook => "playbook",
             Self::Routine => "routine",
+            Self::Device => "device",
         }
     }
 
@@ -135,6 +141,7 @@ impl ChangeKind {
             Self::Policy => POLICY_LEDGER_FILE,
             Self::Playbook => PLAYBOOK_LEDGER_FILE,
             Self::Routine => ROUTINE_LEDGER_FILE,
+            Self::Device => DEVICE_LEDGER_FILE,
         }
     }
 
@@ -148,6 +155,7 @@ impl ChangeKind {
             Self::Policy => "policy",
             Self::Playbook => "playbooks",
             Self::Routine => "routines",
+            Self::Device => "devices",
         }
     }
 
@@ -1332,6 +1340,41 @@ pub fn restore_skill(
     restore_change(config_dir, &SkillTarget { skills_dir, name }, ask)
 }
 
+/// Stage, verify (optional SHA-256, SPDX allowlist, and quarantine safety gate),
+/// and atomically update a store skill while snapshotting its prior bytes in
+/// [`SKILL_LEDGER_FILE`] so [`undo_skill_change`] can roll back in one click.
+pub fn update_store_skill(
+    config_dir: &Path,
+    skills_dir: &Path,
+    id: &str,
+    name: &str,
+    rendered: &str,
+    expected_sha256: Option<&str>,
+    reason: &str,
+) -> Result<Option<Change>, String> {
+    let key = {
+        let k = nyx_core::skill_dir_name(id);
+        if k.is_empty() {
+            nyx_core::skill_dir_name(name)
+        } else {
+            k
+        }
+    };
+    if key.is_empty() {
+        return Err("Skill name is empty.".into());
+    }
+    record_skill_change(config_dir, skills_dir, &key, Origin::User, reason, || {
+        nyx_core::stage_and_update_library_skill_text(
+            skills_dir,
+            id,
+            name,
+            rendered,
+            expected_sha256,
+        )
+        .map(|_| ())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1708,5 +1751,49 @@ mod tests {
             Some(V2),
             "nothing is touched"
         );
+    }
+
+    #[test]
+    fn store_skill_update_records_snapshot_and_rolls_back_to_prior_bytes() {
+        let (root, skills) = dirs("ledger-store-skill");
+        let v1 = "---\nname: grocery-list\nlicense: MIT\n---\n\n# grocery-list\n\n## Steps\nlist items v1\n";
+        let v2 = "---\nname: grocery-list\nlicense: Apache-2.0\n---\n\n# grocery-list\n\n## Steps\nlist items v2\n";
+        nyx_core::install_library_skill_text(&skills, "grocery-list", "grocery-list", v1).unwrap();
+
+        let v2_hash = nyx_core::store_catalog_sha256_hex(v2.as_bytes());
+        let bad_license = "---\nname: grocery-list\nlicense: GPL-3.0-only\n---\n\n# grocery-list\n\n## Steps\nblocked\n";
+        let err = update_store_skill(
+            &root,
+            &skills,
+            "grocery-list",
+            "grocery-list",
+            bad_license,
+            None,
+            "store update v2",
+        )
+        .unwrap_err();
+        assert!(err.contains("SPDX"), "{err}");
+        assert_eq!(md(&skills, "grocery-list").as_deref(), Some(v1));
+        assert!(ChangeLedger::load(&root).all().is_empty());
+
+        let change = update_store_skill(
+            &root,
+            &skills,
+            "grocery-list",
+            "grocery-list",
+            v2,
+            Some(&v2_hash),
+            "store update v2",
+        )
+        .unwrap()
+        .expect("ledger change recorded");
+        assert_eq!(change.before_hash, content_hash(v1.as_bytes()));
+        assert_eq!(change.after_hash, content_hash(v2.as_bytes()));
+        assert_eq!(md(&skills, "grocery-list").as_deref(), Some(v2));
+
+        let reverted =
+            undo_skill_change(&root, &skills, "grocery-list", UndoAsk::from_click()).unwrap();
+        assert_eq!(reverted.now.as_deref(), Some(v1.as_bytes()));
+        assert_eq!(md(&skills, "grocery-list").as_deref(), Some(v1));
     }
 }

@@ -153,6 +153,7 @@ fn uncoverable_classes_unchanged_and_a_send_runs_on_the_send_rail() {
             HardClass::Credentials,
             HardClass::OutsideValue,
             HardClass::Ship,
+            HardClass::PhysicalAccess,
         ]
     );
     assert_eq!(

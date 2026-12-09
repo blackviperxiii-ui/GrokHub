@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import css from "./styles.css?raw";
+import deskCss from "./nyx-desk.css?raw";
 
 /**
  * The glam motion (pulsing dot, tab underline, card entrance, XP and streak
@@ -128,7 +129,7 @@ function rules(source: string): { media: string | null; selector: string; body: 
 }
 
 describe("the desktop companion's motion and reduce motion", () => {
-  const all = rules(css);
+  const all = rules(deskCss);
   const DESK = ["nyx-desk-bob", "nyx-desk-breath", "nyx-desk-think", "nyx-desk-spin"];
   const stopped = (selector: string, media: string | null, root: boolean) =>
     all.some(
@@ -142,8 +143,8 @@ describe("the desktop companion's motion and reduce motion", () => {
     const figure = all.find((r) => r.selector === ".nyx-desk-figure" && r.media === null && /animation:/.test(r.body));
     expect(figure?.body).toMatch(/transform-origin:\s*50% 100%/);
     expect(figure?.body).toMatch(/nyx-desk-bob 5s ease-in-out infinite,\s*nyx-desk-breath 4s ease-in-out infinite/);
-    expect(css).toMatch(/@keyframes nyx-desk-breath \{\s*0%,\s*100% \{\s*scale: 1;\s*\}\s*50% \{\s*scale: 1\.006 1\.012;\s*\}\s*\}/);
-    expect(css).toMatch(/@keyframes nyx-desk-bob \{\s*0%,\s*100% \{\s*translate: 0 0;\s*\}\s*50% \{\s*translate: 0 -3px;\s*\}\s*\}/);
+    expect(deskCss).toMatch(/@keyframes nyx-desk-breath \{\s*0%,\s*100% \{\s*scale: 1;\s*\}\s*50% \{\s*scale: 1\.006 1\.012;\s*\}\s*\}/);
+    expect(deskCss).toMatch(/@keyframes nyx-desk-bob \{\s*0%,\s*100% \{\s*translate: 0 0;\s*\}\s*50% \{\s*translate: 0 -3px;\s*\}\s*\}/);
   });
 
   it("hops her up by --nyx-hop, and not under either reduce-motion setting", () => {
@@ -160,13 +161,18 @@ describe("the desktop companion's motion and reduce motion", () => {
       all.find((r) => r.media === null && r.selector === `.nyx-desk[data-look="${look}"] .nyx-desk-pedestal`)?.body ?? "";
     expect(pedestal("listening")).toMatch(/filter:\s*brightness\(1\.35\)/);
     expect(pedestal("speaking")).toMatch(/filter:\s*brightness\(1\.2\)/);
-    expect(pedestal("thinking")).toMatch(/animation:\s*nyx-desk-think 0\.286s ease-in-out infinite alternate/);
-    expect(css).toMatch(/@keyframes nyx-desk-think \{\s*from \{\s*filter: brightness\(1\);\s*\}\s*to \{\s*filter: brightness\(1\.18\);\s*\}\s*\}/);
+    const think = all.find(
+      (r) => r.media === null && r.selector === `.nyx-desk[data-look="thinking"] .nyx-desk-pedestal::before`,
+    )?.body ?? "";
+    expect(think).toMatch(/animation:\s*nyx-desk-think 0\.286s ease-in-out infinite alternate/);
+    expect(deskCss).toMatch(
+      /@keyframes nyx-desk-think \{\s*from \{\s*opacity: 0\.15;\s*\}\s*to \{\s*opacity: 0\.45;\s*\}\s*\}/,
+    );
   });
 
   it("stops every desk animation under both reduce-motion settings", () => {
     // One name at a time: a rule can run two of them.
-    const uses = DESK.flatMap((name) => animationUses(css, [name]));
+    const uses = DESK.flatMap((name) => animationUses(deskCss, [name]));
     expect([...new Set(uses.map((u) => u.name))].sort()).toEqual([...DESK].sort());
     for (const use of uses) {
       for (const sel of use.selectors) {
@@ -179,10 +185,48 @@ describe("the desktop companion's motion and reduce motion", () => {
   it("keeps a steady glow while thinking under reduce motion", () => {
     const steady = all.filter(
       (r) =>
-        r.selector.endsWith('.nyx-desk[data-look="thinking"] .nyx-desk-pedestal') &&
+        r.selector.endsWith('.nyx-desk[data-look="thinking"] .nyx-desk-pedestal::before') &&
         /animation:\s*none/.test(r.body) &&
-        /filter:\s*brightness\(1\.1\)/.test(r.body),
+        /opacity:\s*0\.3/.test(r.body),
     );
     expect(steady.map((r) => r.media)).toEqual([null, "@media (prefers-reduced-motion: reduce)"]);
+  });
+
+  it("keeps infinite glow breath off box-shadow and filter keyframes", () => {
+    const sheets = [css, deskCss].map((raw) => raw.replace(/\/\*[\s\S]*?\*\//g, ""));
+    for (const text of sheets) {
+      const frames = new Map<string, string>();
+      for (const m of text.matchAll(/@keyframes\s+([\w-]+)\s*\{/g)) {
+        const name = m[1];
+        const start = m.index! + m[0].length - 1;
+        let depth = 0;
+        for (let i = start; i < text.length; i++) {
+          if (text[i] === "{") depth++;
+          else if (text[i] === "}") {
+            depth--;
+            if (depth === 0) {
+              frames.set(name, text.slice(start, i + 1));
+              break;
+            }
+          }
+        }
+      }
+      const infinite = new Set<string>();
+      for (const m of text.matchAll(/animation(?:-name)?\s*:\s*([^;]+)/g)) {
+        const val = m[1];
+        if (!/\binfinite\b/.test(val)) continue;
+        for (const name of frames.keys()) {
+          if (new RegExp(`(^|[\\s,])${name}([\\s,]|$)`).test(val)) infinite.add(name);
+        }
+      }
+      for (const name of infinite) {
+        const body = frames.get(name) ?? "";
+        expect(body, name).not.toMatch(/box-shadow\s*:/);
+        expect(body, name).not.toMatch(/filter\s*:/);
+      }
+    }
+    const main = sheets[0];
+    expect(main).toMatch(/prefers-reduced-transparency:\s*reduce/);
+    expect(main).toMatch(/:root\[data-os="linux"\]/);
   });
 });

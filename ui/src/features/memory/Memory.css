@@ -1,6 +1,14 @@
 /* Dedicated styles for Personal contextual cards and memory boundaries.
    Consumes tokens defined in styles.css across light and dark Nyx Agent themes. */
 
+.memory.page-shell {
+  gap: var(--space-16);
+}
+
+.memory.page-shell .page-head {
+  margin-bottom: 0;
+}
+
 .memory-hero-actions {
   display: flex;
   flex-wrap: wrap;
@@ -8,15 +16,23 @@
   gap: var(--space-8);
 }
 
+.memory-hero-actions button {
+  border-radius: var(--radius-sm);
+  border-color: color-mix(in srgb, var(--border) 78%, transparent);
+}
+
 .memory-boundary {
+  --r-outer: var(--radius-md);
+  --pad: var(--space-16);
+  --bw: 1px;
   display: flex;
   flex-direction: column;
-  gap: var(--space-8);
-  padding: var(--space-12) var(--space-16);
-  border-radius: var(--radius-md);
-  border: 1px solid var(--border);
-  background: var(--panel);
-  box-shadow: var(--elev-1);
+  gap: var(--space-12);
+  padding: var(--space-12) var(--pad);
+  border-radius: var(--r-outer);
+  border: var(--bw) solid color-mix(in srgb, var(--border) 55%, transparent);
+  background: color-mix(in srgb, var(--panel) 65%, var(--bg));
+  box-shadow: none;
 }
 
 .memory-boundary-head {
@@ -24,10 +40,11 @@
   flex-wrap: wrap;
   align-items: baseline;
   justify-content: space-between;
-  gap: var(--space-8);
+  gap: var(--space-4) var(--space-12);
 }
 
 .memory-boundary-title {
+  font-family: var(--font-family-display);
   font-size: var(--font-caption);
   font-weight: 600;
   text-transform: uppercase;
@@ -53,9 +70,9 @@
   flex-direction: column;
   gap: var(--space-2);
   padding: var(--space-8) var(--space-12);
-  border-radius: var(--radius-sm);
+  border-radius: max(var(--radius-xs), calc(var(--r-outer) - var(--pad) - var(--bw)));
   border: 0;
-  background: var(--raised);
+  background: color-mix(in srgb, var(--raised) 82%, transparent);
 }
 
 .memory-boundary-item dt {
@@ -71,15 +88,32 @@
   color: var(--muted);
 }
 
+.memory.page-shell .add {
+  flex-wrap: wrap;
+  gap: var(--space-8);
+}
+
+.memory.page-shell .add select {
+  flex: 0 1 auto;
+}
+
+.memory.page-shell .add input:not([type="checkbox"]) {
+  flex: 1 1 220px;
+  min-width: 0;
+}
+
 .memory-noise-banner {
+  --r-outer: var(--radius-md);
+  --pad: var(--space-12);
+  --bw: 1px;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: var(--space-12) var(--space-16);
-  padding: var(--space-12) var(--space-16);
-  border-radius: var(--radius-md);
-  border: 1px solid color-mix(in srgb, var(--amber) 40%, var(--border));
+  padding: var(--pad) var(--space-16);
+  border-radius: var(--r-outer);
+  border: var(--bw) solid color-mix(in srgb, var(--amber) 36%, transparent);
   background: var(--amber-wash);
 }
 
@@ -93,6 +127,26 @@
   display: flex;
   flex-wrap: wrap;
   gap: var(--space-8);
+}
+
+.memory-noise-actions button {
+  border-radius: max(var(--radius-xs), calc(var(--r-outer) - var(--pad) - var(--bw)));
+}
+
+.memory-empty-filter {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-8) var(--space-12);
+  padding: var(--space-12) var(--space-16);
+  border-radius: var(--radius-sm);
+  border: 1px dashed color-mix(in srgb, var(--border) 68%, transparent);
+  background: color-mix(in srgb, var(--panel) 55%, var(--bg));
+}
+
+.memory-empty-filter .empty {
+  margin: 0;
 }
 
 .memory-group {
@@ -114,25 +168,46 @@
 }
 
 .memory.page-shell .card.memory-card {
+  --r-outer: var(--radius-md);
+  --pad: var(--space-16);
+  --bw: 1px;
   max-width: 100%;
   width: 100%;
   flex-direction: column;
   flex-wrap: nowrap;
   align-items: stretch;
   gap: var(--space-12);
-  padding: var(--space-16);
-  border: 1px solid color-mix(in srgb, var(--red) 38%, var(--border));
+  padding: var(--pad);
+  border-radius: var(--r-outer);
+  border: var(--bw) solid color-mix(in srgb, var(--border) 74%, transparent);
   background: var(--panel);
   box-shadow: var(--elev-1);
+  transition:
+    border-color var(--t-fast) var(--ease-out),
+    background-color var(--t-fast) var(--ease-out),
+    box-shadow var(--t-base) var(--ease-out);
+}
+
+.memory.page-shell .card.memory-card:focus-within {
+  border-color: color-mix(in srgb, var(--red) 48%, var(--border));
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .memory.page-shell .card.memory-card:hover {
+    border-color: color-mix(in srgb, var(--red) 35%, var(--border));
+    box-shadow: var(--elev-2);
+  }
 }
 
 .memory.page-shell .card.memory-card.paused {
-  opacity: 0.78;
-  border-color: var(--border);
+  opacity: 0.84;
+  background: color-mix(in srgb, var(--panel) 65%, var(--bg));
+  border-color: color-mix(in srgb, var(--border) 50%, transparent);
+  box-shadow: none;
 }
 
 .memory.page-shell .card.memory-card.proposed {
-  border-color: color-mix(in srgb, var(--amber) 48%, var(--border));
+  border-color: color-mix(in srgb, var(--amber) 45%, var(--border));
 }
 
 .memory-card-head {
@@ -155,7 +230,7 @@
   align-items: center;
   padding: var(--space-2) var(--space-8);
   border-radius: var(--radius-xs);
-  border: 1px solid var(--border);
+  border: 1px solid transparent;
   background: var(--raised);
   color: var(--steel);
   font-size: var(--font-caption);
@@ -164,27 +239,29 @@
 }
 
 .memory-badge-category {
-  border-color: color-mix(in srgb, var(--red) 35%, var(--border));
-  background: var(--red-wash);
+  background: color-mix(in srgb, var(--red) 10%, var(--raised));
   color: var(--text);
 }
 
 .memory-badge-state {
-  border-color: color-mix(in srgb, var(--amber) 40%, var(--border));
+  border-color: color-mix(in srgb, var(--amber) 36%, transparent);
   background: var(--amber-wash);
   color: var(--warn-text);
+  font-weight: 600;
 }
 
 .memory-badge-active {
-  border-color: color-mix(in srgb, var(--ok) 45%, var(--border));
+  border-color: color-mix(in srgb, var(--ok) 32%, transparent);
+  background: color-mix(in srgb, var(--ok) 12%, var(--raised));
   color: var(--ok-text);
+  font-weight: 600;
 }
 
 .memory-card-context {
   margin: 0;
-  font-size: var(--font-body);
+  font-size: var(--font-prose);
   font-weight: 500;
-  line-height: var(--lh-body);
+  line-height: var(--lh-prose);
   color: var(--text);
   overflow-wrap: anywhere;
 }
@@ -200,7 +277,7 @@
   margin: 0;
   padding: var(--space-8) 0 0;
   border: 0;
-  border-top: 1px solid color-mix(in srgb, var(--border) 65%, transparent);
+  border-top: 1px solid color-mix(in srgb, var(--border) 50%, transparent);
   background: transparent;
 }
 
@@ -236,10 +313,15 @@
   align-items: center;
   justify-content: space-between;
   gap: var(--space-8);
+  padding-top: var(--space-4);
 }
 
 .memory-card-foot .card-status {
   font-size: var(--font-caption);
+}
+
+.memory-row-actions button {
+  border-radius: max(var(--radius-xs), calc(var(--r-outer) - var(--pad) - var(--bw)));
 }
 
 .memory-keep {
@@ -249,16 +331,119 @@
   gap: var(--space-8);
 }
 
+.memory-files {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-12);
+  margin-top: var(--space-8);
+  padding-top: var(--space-24);
+  border-top: 1px solid color-mix(in srgb, var(--border) 55%, transparent);
+}
+
+.memory-files h2 {
+  margin: 0;
+}
+
+.memory-tabs-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-8);
+}
+
+.memory-tabs,
+.memory-tab-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-8);
+}
+
+.memory-tabs .chip:not(.on) {
+  border-color: color-mix(in srgb, var(--border) 72%, transparent);
+}
+
 .memory-reflect-card {
   display: flex;
   flex-direction: column;
   gap: var(--space-8);
   padding: var(--space-12);
   border-radius: var(--radius-sm);
-  border: 1px solid var(--border);
+  border: 1px solid color-mix(in srgb, var(--border) 68%, transparent);
   background: var(--panel);
 }
 
 .memory-reflect-card .card-detail {
   margin: 0;
+}
+
+.memory.page-shell .memory-categories .chip {
+  border-color: color-mix(in srgb, var(--border) 68%, transparent);
+  transition:
+    border-color var(--t-fast) var(--ease-out),
+    background-color var(--t-fast) var(--ease-out),
+    color var(--t-fast) var(--ease-out);
+}
+
+.memory.page-shell button:focus-visible,
+.memory.page-shell input:focus-visible,
+.memory.page-shell select:focus-visible,
+.memory.page-shell textarea:focus-visible,
+.memory.page-shell summary:focus-visible {
+  outline: 2px solid var(--red);
+  outline-offset: 2px;
+}
+
+.memory-skel-stack {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-12);
+}
+
+.memory-skel-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8);
+  padding: var(--space-16);
+  border-radius: var(--radius-md);
+  border: 1px solid color-mix(in srgb, var(--border) 55%, transparent);
+  background: var(--panel);
+}
+
+.memory-skel-line {
+  height: 12px;
+  border-radius: var(--radius-xs);
+  background: color-mix(in srgb, var(--border) 65%, transparent);
+}
+
+.memory-skel-line--short {
+  width: 45%;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  :root:not([data-reduce-motion="true"]) .memory-skel-line {
+    animation: memory-pulse 1.4s ease-in-out infinite alternate;
+  }
+
+  @keyframes memory-pulse {
+    from {
+      opacity: 0.45;
+    }
+    to {
+      opacity: 0.9;
+    }
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .memory.page-shell .card.memory-card,
+  .memory.page-shell .memory-categories .chip {
+    transition: none;
+  }
+}
+
+:root[data-reduce-motion="true"] .memory.page-shell .card.memory-card,
+:root[data-reduce-motion="true"] .memory.page-shell .memory-categories .chip {
+  transition: none;
 }

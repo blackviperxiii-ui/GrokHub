@@ -29,6 +29,8 @@ fn gaming_pc(_: &Path) -> Machine {
             free_disk_mb: 200_000,
             simd: CpuSimd::Avx2,
             llama_build: Some(99_999),
+            gpu_name: String::new(),
+            amd_windows: false,
         },
         installed: model_by_id(TWELVE_B),
     }

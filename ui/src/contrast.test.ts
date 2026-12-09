@@ -81,6 +81,9 @@ const PAIRS: [string, string, number][] = [
   ["muted", "bg", 4.5],
   ["muted", "panel", 4.5],
   ["muted", "raised", 4.5],
+  // Muted captions on the user bubble and a selected row (light used to sit at 4.40 / 4.05).
+  ["muted", "user", 4.5],
+  ["muted", "selected", 4.5],
   // The open tab's label on its fill (solid red on light, red-tinted on dark).
   ["tab-open-text", "tab-open-bg", 4.5],
   ["steel", "panel", 4.5],
@@ -94,8 +97,10 @@ const PAIRS: [string, string, number][] = [
   ["danger-text", "hover", 4.5],
   ["accent", "bg", 3],
   ["accent", "panel", 3],
+  ["accent", "raised", 3],
   ["field-border", "bg", 3],
   ["field-border", "panel", 3],
+  ["field-border", "raised", 3],
   // Red and amber used as small text (queued badges, medium severity).
   ["red-text", "bg", 4.5],
   ["red-text", "panel", 4.5],

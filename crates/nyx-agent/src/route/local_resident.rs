@@ -262,9 +262,9 @@ pub fn projector_mem(
     }
 }
 
-/// Megabytes in a file on disk, or 0.
+/// Megabytes in a file (or split GGUF shard set) on disk, or 0.
 fn file_mb(p: &Path) -> u64 {
-    std::fs::metadata(p).map_or(0, |m| m.len() / (1024 * 1024))
+    nyx_core::gguf::model_bytes(p) / (1024 * 1024)
 }
 
 /// The loaded chat server as an entry.
@@ -686,6 +686,7 @@ mod tests {
             ctx: 8192,
             kv: KvType::Q8,
             threads: 4,
+            cpu_threads: 4,
             threads_batch: None,
             flash_attn: true,
             mlock: false,
@@ -727,6 +728,7 @@ mod tests {
             ctx: 8192,
             kv: KvType::Q8,
             threads: 4,
+            cpu_threads: 4,
             threads_batch: None,
             flash_attn: true,
             mlock: false,
@@ -903,7 +905,7 @@ mod tests {
 
     #[test]
     fn try_reserve_decline_keeps_prev_hold_until_reserve_after_gives_up() {
-        let _one = crate::perm::ConfigGuard::set(&crate::harness::test_dir("res-prev"));
+        let _one = crate::perm::ConfigGuard::set(crate::harness::test_dir("res-prev"));
         super::super::local_scale::clear_room();
         super::super::local_scale::set_room(
             Room {

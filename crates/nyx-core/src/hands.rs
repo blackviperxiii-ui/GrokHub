@@ -331,8 +331,7 @@ mod tests {
                 "{name} must not install the relative-Exec .desktop unchanged"
             );
         }
-        let desktop =
-            include_str!("../../../packaging/nyx-agent.desktop").replace("\r\n", "\n");
+        let desktop = include_str!("../../../packaging/nyx-agent.desktop").replace("\r\n", "\n");
         let lines: Vec<&str> = desktop.lines().collect();
         assert!(lines.contains(&"X-KDE-DBUS-Restricted-Interfaces=org.kde.KWin.ScreenShot2"));
         assert!(
@@ -520,11 +519,9 @@ mod tests {
                 "{name} names the removed cabin crate"
             );
         }
-        let unit =
-            include_str!("../../../packaging/systemd/nyx-hub.service").replace("\r\n", "\n");
+        let unit = include_str!("../../../packaging/systemd/nyx-hub.service").replace("\r\n", "\n");
         assert!(
-            unit.lines()
-                .any(|l| l == "ExecStart=%h/.local/bin/nyx-hub"),
+            unit.lines().any(|l| l == "ExecStart=%h/.local/bin/nyx-hub"),
             "the PKGBUILD sed matches this exact line: {unit}"
         );
     }

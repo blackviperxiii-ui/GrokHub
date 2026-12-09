@@ -2,12 +2,12 @@
 //! into the app.
 //!
 //! The addon only listens to Blizzard's public addon events and writes the
-//! `NyxAgentDB` saved variable (see its README). The app installs it into a
-//! flavor's `Interface/AddOns/NyxAgent` when the user clicks Install, keeps
-//! that copy in step with the version built into the app, migrates legacy
-//! `Loadout` / `Nyx Agent` copies written by older versions of this app, and
-//! removes only app-owned copies on Remove. A folder that this app didn't
-//! write is never touched.
+//! `NyxAgentDB` saved variable (see its README). The app installs it into each
+//! detected flavor's `Interface/AddOns/NyxAgent` on its own (Windows, macOS,
+//! and Linux under Proton), quietly replaces an older app-owned copy, migrates
+//! legacy `Loadout` / `Nyx Agent` copies written by older versions of this
+//! app, and removes only app-owned copies on Remove. A folder that this app
+//! didn't write is never touched.
 //!
 //! WoW marks an addon whose `## Interface:` is older than the client as out
 //! of date and won't load it, so the toc written for a flavor carries the
@@ -216,7 +216,9 @@ pub fn state(flavor_dir: &Path) -> AddonState {
         DirKind::Missing => {
             let addons = addons_root(flavor_dir);
             for legacy in LEGACY_FOLDERS {
-                if let DirKind::Owned { version, .. } = inspect_dir(&child_any_case(&addons, legacy)) {
+                if let DirKind::Owned { version, .. } =
+                    inspect_dir(&child_any_case(&addons, legacy))
+                {
                     return AddonState::Outdated { version };
                 }
             }
@@ -291,7 +293,10 @@ pub fn remove(flavor_dir: &Path) -> Result<(), String> {
         ));
     }
     if matches!(inspect_dir(&dir), DirKind::Owned { .. }) {
-        remove_owned_files(&dir, &[TOC_FILE, LUA_FILE, LEGACY_TOC_FILE, LEGACY_LUA_FILE])?;
+        remove_owned_files(
+            &dir,
+            &[TOC_FILE, LUA_FILE, LEGACY_TOC_FILE, LEGACY_LUA_FILE],
+        )?;
     }
     let addons = addons_root(flavor_dir);
     for legacy in LEGACY_FOLDERS {
@@ -306,25 +311,41 @@ pub fn remove(flavor_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Bring an installed, older copy up to the built-in version. `Ok(true)`
-/// when it was updated; a flavor without the addon is left as it is.
+/// Install when missing, or replace an older app-owned copy. `Ok(true)`
+/// when the disk changed; Foreign and Current flavors are left alone.
 pub fn sync(install_root: &Path, flavor_dir: &Path) -> Result<bool, String> {
     match state(flavor_dir) {
-        AddonState::Outdated { .. } => install(install_root, flavor_dir).map(|()| true),
+        AddonState::NotInstalled | AddonState::Outdated { .. } => {
+            install(install_root, flavor_dir).map(|()| true)
+        }
         _ => Ok(false),
     }
 }
 
 /// Install or update the addon in every flavor of an install that lacks
-/// it or has an older copy, on the user's one click. Each flavor's result
-/// comes back; a flavor already current, or holding someone else's
-/// `Nyx Agent` folder, is left alone and not listed.
+/// it or has an older copy. Each flavor's result comes back; a flavor
+/// already current, or holding someone else's `Nyx Agent` folder, is left
+/// alone and not listed.
 pub fn install_all(install_root: &Path) -> Vec<(WowFlavor, Result<(), String>)> {
     states(install_root)
         .into_iter()
         .filter(|(_, s)| matches!(s, AddonState::NotInstalled | AddonState::Outdated { .. }))
         .map(|(f, _)| (f, install(install_root, &f.dir(install_root))))
         .collect()
+}
+
+/// Quietly install or update every flavor of every install. Returns how
+/// many flavors changed on disk.
+pub fn ensure_all(installs: &[&Path]) -> usize {
+    let mut n = 0;
+    for install in installs {
+        for (flavor, _) in states(install) {
+            if sync(install, &flavor.dir(install)).unwrap_or(false) {
+                n += 1;
+            }
+        }
+    }
+    n
 }
 
 /// The flavors of an install and each one's addon state.
@@ -358,7 +379,7 @@ us|1|def|1.15.8.63829|wow_classic_era\n";
     #[test]
     fn the_built_in_addon_declares_its_saved_variable_and_version() {
         assert_eq!(toc_field(TOC, "## SavedVariables:"), Some("NyxAgentDB"));
-        assert_eq!(bundled_version(), "1.3.0");
+        assert_eq!(bundled_version(), "1.4.0");
         assert!(toc_field(TOC, MARK).is_some());
         assert!(LUA.contains("NyxAgentDB"));
         // Read-only: no protected or automation calls.
@@ -399,7 +420,7 @@ us|1|def|1.15.8.63829|wow_classic_era\n";
         .unwrap();
         let toc = toc_for(&root);
         assert!(
-            toc.contains("## Interface: 120107, 120105, 120100, 120007, 120005, 120001, 120000, 110207, 50504, 50501, 40402, 38002, 20506, 16001, 11509, 11508
+            toc.contains("## Interface: 120200, 120107, 120105, 120100, 120007, 120005, 120001, 120000, 110207, 50504, 50503, 50501, 40402, 38002, 30405, 20506, 20505, 16001, 11509, 11508
 "),
             "{toc}"
         );
@@ -570,9 +591,38 @@ us|1|def|1.15.8.63829|wow_classic_era\n";
             .split(',')
             .map(|n| n.trim().parse().unwrap())
             .collect();
-        for live in [120105, 50504, 20506, 11509] {
+        for live in [120200, 120107, 50504, 38002, 20506, 16001, 11509] {
             assert!(ifaces.contains(&live), "{live} missing from {ifaces:?}");
         }
+    }
+
+    #[test]
+    fn sync_installs_a_missing_copy_and_updates_an_older_one() {
+        let root = tmp("ensure");
+        std::fs::write(root.join(".build.info"), BUILD_INFO).unwrap();
+        let retail = root.join("_retail_");
+        std::fs::create_dir_all(retail.join("WTF")).unwrap();
+        assert_eq!(state(&retail), AddonState::NotInstalled);
+        assert_eq!(sync(&root, &retail), Ok(true));
+        assert!(matches!(state(&retail), AddonState::Current { .. }));
+        assert_eq!(sync(&root, &retail), Ok(false));
+        let toc = addon_dir(&retail).join("NyxAgent.toc");
+        std::fs::write(
+            &toc,
+            TOC.replace(
+                &format!("## Version: {}", bundled_version()),
+                "## Version: 1.3.0",
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            state(&retail),
+            AddonState::Outdated {
+                version: "1.3.0".into()
+            }
+        );
+        assert_eq!(ensure_all(&[&root]), 1);
+        assert!(matches!(state(&retail), AddonState::Current { .. }));
     }
 
     #[test]

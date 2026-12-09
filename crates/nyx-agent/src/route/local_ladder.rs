@@ -212,7 +212,9 @@ mod tests {
     use crate::route::table::RoutingTable;
     use crate::route::{ladder, local_resident, local_swap, RouteInput, Router};
     use nyx_core::model_registry::profile::ModelProfile;
-    use nyx_core::model_registry::{Credential, Listing, ModelMeta, Prices, Registry, SourceKind};
+    use nyx_core::model_registry::{
+        CatalogSource, Credential, Listing, ModelMeta, Prices, Registry, SourceKind,
+    };
     use serde_json::{json, Value};
     use std::collections::BTreeMap;
     use std::path::Path;
@@ -354,11 +356,19 @@ mod tests {
             Some(CODE_STANDARD)
         );
         assert_eq!(
-            pick_for_tier(LocalSurface::Chat, LocalTier::Light, &[CODE_LIGHT, CODE_STANDARD]),
+            pick_for_tier(
+                LocalSurface::Chat,
+                LocalTier::Light,
+                &[CODE_LIGHT, CODE_STANDARD]
+            ),
             None
         );
         assert_eq!(
-            pick_for_tier(LocalSurface::Code, LocalTier::Light, &[CHAT_LIGHT, CHAT_STANDARD]),
+            pick_for_tier(
+                LocalSurface::Code,
+                LocalTier::Light,
+                &[CHAT_LIGHT, CHAT_STANDARD]
+            ),
             None
         );
     }
@@ -376,8 +386,15 @@ mod tests {
         // Turn 1: casual prompt -> Light non-coding local model.
         let inp1 = base_input("chat:default", false, "hi there", 0.2, gate.clone());
         let r1 = Router::choose(&inp1, &reg, &profiles, &table, 10);
-        assert_eq!((r1.provider.as_str(), r1.model.as_str()), ("local", CHAT_LIGHT));
-        assert!(r1.rule_ids.contains(&"local:ladder:light".into()), "{:?}", r1.rule_ids);
+        assert_eq!(
+            (r1.provider.as_str(), r1.model.as_str()),
+            ("local", CHAT_LIGHT)
+        );
+        assert!(
+            r1.rule_ids.contains(&"local:ladder:light".into()),
+            "{:?}",
+            r1.rule_ids
+        );
 
         // Turn 2: harder reasoning prompt -> hot-swap up to Standard non-coding local model.
         let mut inp2 = base_input(
@@ -389,7 +406,10 @@ mod tests {
         );
         inp2.steer = ladder::Steer::Harder;
         let r2 = Router::choose(&inp2, &reg, &profiles, &table, 20);
-        assert_eq!((r2.provider.as_str(), r2.model.as_str()), ("local", CHAT_STANDARD));
+        assert_eq!(
+            (r2.provider.as_str(), r2.model.as_str()),
+            ("local", CHAT_STANDARD)
+        );
         assert!(
             r2.rule_ids.contains(&"local:ladder:standard".into()),
             "{:?}",
@@ -399,8 +419,15 @@ mod tests {
         // Turn 3: simple follow-up -> hot-swap back down to Light non-coding local model.
         let inp3 = base_input("chat:default", false, "thanks!", 0.1, gate.clone());
         let r3 = Router::choose(&inp3, &reg, &profiles, &table, 30);
-        assert_eq!((r3.provider.as_str(), r3.model.as_str()), ("local", CHAT_LIGHT));
-        assert!(r3.rule_ids.contains(&"local:ladder:light".into()), "{:?}", r3.rule_ids);
+        assert_eq!(
+            (r3.provider.as_str(), r3.model.as_str()),
+            ("local", CHAT_LIGHT)
+        );
+        assert!(
+            r3.rule_ids.contains(&"local:ladder:light".into()),
+            "{:?}",
+            r3.rule_ids
+        );
 
         // When ONLY coding local models are installed (and none is currently loaded),
         // Chat must NEVER pick a coding model in local-only mode.
@@ -409,7 +436,10 @@ mod tests {
         let r4 = Router::choose(&inp4, &coding_only_reg, &profiles, &table, 40);
         assert_ne!(r4.model.as_str(), CODE_LIGHT);
         assert_ne!(r4.model.as_str(), CODE_STANDARD);
-        assert!(r4.no_route, "chat with only coding local models should not load one: {r4:?}");
+        assert!(
+            r4.no_route,
+            "chat with only coding local models should not load one: {r4:?}"
+        );
     }
 
     #[test]
@@ -423,10 +453,23 @@ mod tests {
         gate.offline_switch = true;
 
         // Light coding turn.
-        let inp1 = base_input("code:edit-small", true, "rename foo to bar", 0.2, gate.clone());
+        let inp1 = base_input(
+            "code:edit-small",
+            true,
+            "rename foo to bar",
+            0.2,
+            gate.clone(),
+        );
         let r1 = Router::choose(&inp1, &reg, &profiles, &table, 10);
-        assert_eq!((r1.provider.as_str(), r1.model.as_str()), ("local", CODE_LIGHT));
-        assert!(r1.rule_ids.contains(&"local:ladder:light".into()), "{:?}", r1.rule_ids);
+        assert_eq!(
+            (r1.provider.as_str(), r1.model.as_str()),
+            ("local", CODE_LIGHT)
+        );
+        assert!(
+            r1.rule_ids.contains(&"local:ladder:light".into()),
+            "{:?}",
+            r1.rule_ids
+        );
 
         // Hard coding turn escalates to Standard coding model.
         let mut inp2 = base_input(
@@ -438,7 +481,10 @@ mod tests {
         );
         inp2.steer = ladder::Steer::Harder;
         let r2 = Router::choose(&inp2, &reg, &profiles, &table, 20);
-        assert_eq!((r2.provider.as_str(), r2.model.as_str()), ("local", CODE_STANDARD));
+        assert_eq!(
+            (r2.provider.as_str(), r2.model.as_str()),
+            ("local", CODE_STANDARD)
+        );
         assert!(
             r2.rule_ids.contains(&"local:ladder:standard".into()),
             "{:?}",
@@ -448,8 +494,15 @@ mod tests {
         // Calm follow-up drops back to Light coding model.
         let inp3 = base_input("code:edit-small", true, "fix typo in comment", 0.15, gate);
         let r3 = Router::choose(&inp3, &reg, &profiles, &table, 30);
-        assert_eq!((r3.provider.as_str(), r3.model.as_str()), ("local", CODE_LIGHT));
-        assert!(r3.rule_ids.contains(&"local:ladder:light".into()), "{:?}", r3.rule_ids);
+        assert_eq!(
+            (r3.provider.as_str(), r3.model.as_str()),
+            ("local", CODE_LIGHT)
+        );
+        assert!(
+            r3.rule_ids.contains(&"local:ladder:light".into()),
+            "{:?}",
+            r3.rule_ids
+        );
     }
 
     #[test]
@@ -465,7 +518,10 @@ mod tests {
         chat_local_only.local.offline_switch = true;
         chat_local_only.loaded_local_model = Some(CODE_LIGHT);
         let r = Router::choose(&chat_local_only, &reg, &profiles, &table, 10);
-        assert_eq!((r.provider.as_str(), r.model.as_str()), ("local", CODE_LIGHT));
+        assert_eq!(
+            (r.provider.as_str(), r.model.as_str()),
+            ("local", CODE_LIGHT)
+        );
         assert!(
             r.rule_ids.contains(&"local:reuse_loaded".into()),
             "{:?}",
@@ -492,7 +548,10 @@ mod tests {
         code_mismatch.local.offline_switch = false;
         code_mismatch.loaded_local_model = Some(CHAT_STANDARD);
         let r = Router::choose(&code_mismatch, &reg, &profiles, &table, 30);
-        assert_eq!((r.provider.as_str(), r.model.as_str()), ("xai", CLOUD_MODEL));
+        assert_eq!(
+            (r.provider.as_str(), r.model.as_str()),
+            ("xai", CLOUD_MODEL)
+        );
         assert!(
             r.rule_ids.contains(&"local:loaded_mismatch_online".into()),
             "{:?}",
@@ -506,7 +565,10 @@ mod tests {
         chat_mismatch.local_warm = true;
         chat_mismatch.loaded_local_model = Some(CODE_STANDARD);
         let r = Router::choose(&chat_mismatch, &reg, &profiles, &table, 40);
-        assert_eq!((r.provider.as_str(), r.model.as_str()), ("xai", CLOUD_MODEL));
+        assert_eq!(
+            (r.provider.as_str(), r.model.as_str()),
+            ("xai", CLOUD_MODEL)
+        );
         assert!(
             r.rule_ids.contains(&"local:loaded_mismatch_online".into()),
             "{:?}",
@@ -522,5 +584,130 @@ mod tests {
             assert!(local_swap::non_coding_only());
         }
         assert!(!local_swap::non_coding_only());
+    }
+
+    #[test]
+    fn local_source_lists_installed_catalog_models_so_ladder_picks_are_reachable() {
+        let dir = crate::harness::test_dir("ladder-local-source");
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        let models = dir.join("models");
+        std::fs::create_dir_all(&models).unwrap();
+
+        for id in [CHAT_LIGHT, CHAT_STANDARD, CODE_LIGHT, CODE_STANDARD] {
+            let m = nyx_core::local_setup::model_by_id(id).unwrap();
+            let p = nyx_core::model_download::final_path(&models, m);
+            std::fs::write(&p, b"gguf").unwrap();
+        }
+
+        let _on = local::ForceOn::with(Some(Arc::new(FakeRt)));
+        let listing = local::LocalSource.fetch().expect("LocalSource fetch");
+        let ids: Vec<&str> = listing.models.iter().map(|m| m.id.as_str()).collect();
+        for expected in [
+            "local:small",
+            "local:tiny",
+            CHAT_LIGHT,
+            CHAT_STANDARD,
+            CODE_LIGHT,
+            CODE_STANDARD,
+        ] {
+            assert!(ids.contains(&expected), "missing {expected} in {ids:?}");
+        }
+
+        let mut reg = Registry::default();
+        reg.entitlement.credential = Credential::Plan;
+        reg.apply_refresh(&[listing], &[], 1);
+        let profiles: BTreeMap<String, ModelProfile> = BTreeMap::new();
+        let table = RoutingTable::default();
+        let mut gate = LocalGate::now(false, false, false);
+        gate.offline = true;
+        gate.offline_switch = true;
+
+        let chat_light = Router::choose(
+            &base_input("chat:default", false, "hi", 0.2, gate.clone()),
+            &reg,
+            &profiles,
+            &table,
+            10,
+        );
+        assert_eq!(chat_light.model, CHAT_LIGHT);
+
+        let mut hard_code = base_input(
+            "code:refactor",
+            true,
+            "Refactor the distributed task scheduler to eliminate worker deadlocks across shards.",
+            0.85,
+            gate,
+        );
+        hard_code.steer = ladder::Steer::Harder;
+        let code_std = Router::choose(&hard_code, &reg, &profiles, &table, 20);
+        assert_eq!(code_std.model, CODE_STANDARD);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    const QWEN4: &str = "qwen4-35b-a3b-q4_k_m";
+    const QWEN4_UNRESTRICTED: &str = "qwen4-35b-a3b-miniplus-abliterated";
+
+    fn install(models: &Path, id: &str) {
+        let m = nyx_core::local_setup::model_by_id(id).unwrap();
+        if !m.shards.is_empty() {
+            for s in m.shards {
+                std::fs::File::create(models.join(s.file))
+                    .unwrap()
+                    .set_len(s.bytes)
+                    .unwrap();
+            }
+        } else {
+            std::fs::write(nyx_core::model_download::final_path(models, m), b"gguf").unwrap();
+        }
+        for p in m.parts {
+            std::fs::File::create(models.join(p.file))
+                .unwrap()
+                .set_len(p.bytes)
+                .unwrap();
+        }
+    }
+
+    fn listed_ids() -> Vec<String> {
+        let _on = local::ForceOn::with(Some(Arc::new(FakeRt)));
+        let listing = local::LocalSource.fetch().expect("LocalSource fetch");
+        listing.models.iter().map(|m| m.id.clone()).collect()
+    }
+
+    #[test]
+    fn qwen4_joins_the_ladder_once_downloaded_and_the_unrestricted_build_only_when_opted_in() {
+        let dir = crate::harness::test_dir("ladder-qwen4");
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        let models = dir.join("models");
+        std::fs::create_dir_all(&models).unwrap();
+        for id in [CHAT_LIGHT, CHAT_STANDARD] {
+            install(&models, id);
+        }
+
+        let ids = listed_ids();
+        assert!(!ids.iter().any(|i| i.starts_with("qwen4-")), "{ids:?}");
+
+        install(&models, QWEN4);
+        let ids = listed_ids();
+        assert!(ids.iter().any(|i| i == QWEN4), "{ids:?}");
+        assert!(!ids.iter().any(|i| i == QWEN4_UNRESTRICTED), "{ids:?}");
+
+        let cands = [CHAT_LIGHT, CHAT_STANDARD, QWEN4];
+        assert_eq!(
+            pick_for_tier(LocalSurface::Chat, LocalTier::Light, &cands),
+            Some(CHAT_LIGHT)
+        );
+        assert_eq!(
+            pick_for_tier(LocalSurface::Chat, LocalTier::Standard, &cands),
+            Some(QWEN4)
+        );
+        assert!(!fits_surface(LocalSurface::Code, QWEN4));
+        assert!(!fits_surface(LocalSurface::Chat, "qwen4-35b-a3b-mtp"));
+        assert!(!fits_surface(LocalSurface::Chat, "qwen4-35b-a3b-mmproj"));
+
+        install(&models, QWEN4_UNRESTRICTED);
+        let ids = listed_ids();
+        assert!(ids.iter().any(|i| i == QWEN4_UNRESTRICTED), "{ids:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

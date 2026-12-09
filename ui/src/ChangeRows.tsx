@@ -9,7 +9,8 @@ import {
   type ChangeRowsView,
 } from "./changeRowsApi";
 import { ConfirmRow } from "./ui";
-import "./Code.css";
+import { errorText } from "./errorText";
+import "./features/code/Code.css";
 
 /** Undo, Keep and Restore answer a pointer click only: Enter or Space on a focused pill does nothing. */
 function pointer(e: MouseEvent) {
@@ -26,7 +27,7 @@ export function ChangeRows() {
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
-    getChangeRows().then(setView, (err) => setStatus(String(err)));
+    getChangeRows().then(setView, (err) => setStatus(errorText(err)));
   }, []);
 
   async function run(work: () => Promise<ChangeAnswer>) {
@@ -37,7 +38,7 @@ export function ChangeRows() {
       setView(got.view);
       setStatus(got.status);
     } catch (err) {
-      setStatus(String(err));
+      setStatus(errorText(err));
     } finally {
       setBusy(false);
     }

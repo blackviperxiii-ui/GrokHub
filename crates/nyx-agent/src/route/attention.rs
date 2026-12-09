@@ -541,10 +541,7 @@ mod tests {
     fn rank_models_puts_degraded_last_and_deescalate_falls_back_when_empty() {
         let mut reg = Registry::default();
         for (id, state) in [
-            (
-                "grok-4.7",
-                nyx_core::model_registry::ModelState::Degraded,
-            ),
+            ("grok-4.7", nyx_core::model_registry::ModelState::Degraded),
             ("grok-4.6", nyx_core::model_registry::ModelState::Live),
         ] {
             let mut r = nyx_core::model_registry::ModelRecord::default();

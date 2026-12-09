@@ -399,10 +399,14 @@ mod tests {
         ledger.xai.team_blocked = Some(true);
         ledger.xai.recheck_at_ms = NOON + 60_000;
 
-        let mut fresh_or = nyx_core::model_registry::quota::OpenRouterQuota::default();
-        fresh_or.state = OpenRouterState::Paid;
-        let mut fresh_xai = nyx_core::model_registry::quota::XaiQuota::default();
-        fresh_xai.team_blocked = Some(false);
+        let fresh_or = nyx_core::model_registry::quota::OpenRouterQuota {
+            state: OpenRouterState::Paid,
+            ..Default::default()
+        };
+        let fresh_xai = nyx_core::model_registry::quota::XaiQuota {
+            team_blocked: Some(false),
+            ..Default::default()
+        };
 
         let (changed, unblocked) =
             apply_checked_quota(&mut ledger, Some(fresh_or), Some(fresh_xai), NOON);

@@ -118,6 +118,155 @@ pub fn tts_installed(config_dir: &Path) -> bool {
     installed(config_dir) && tts_path(config_dir).is_file()
 }
 
+/// Permissive redistributable licenses allowed for on-device KWS and post-VAD
+/// verification weights (excludes non-commercial / copyleft-encumbered checkpoints).
+pub const PERMISSIVE_KWS_LICENSES: &[&str] = &[
+    "Apache-2.0",
+    "MIT",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "CC-BY-4.0",
+    "CC0-1.0",
+    "ISC",
+];
+
+/// True only when `license` is an approved permissive, redistributable license.
+pub fn is_permissive_kws_license(license: &str) -> bool {
+    let trimmed = license.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("-nc") || lower.contains("non-commercial") || lower.contains("proprietary") {
+        return false;
+    }
+    PERMISSIVE_KWS_LICENSES
+        .iter()
+        .any(|allowed| allowed.eq_ignore_ascii_case(trimmed))
+}
+
+/// Descriptor for an on-device streaming/clip keyword spotting model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KwsModelSpec {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub license: &'static str,
+    pub repo: &'static str,
+    pub encoder_file: &'static str,
+    pub decoder_file: &'static str,
+    pub joiner_file: &'static str,
+    pub tokens_file: &'static str,
+    pub download_mb: u64,
+}
+
+/// Redistributable Apache-2.0 Zipformer KWS model (~4 MB) for `sherpa-onnx`.
+pub const SHERPA_KWS_ZIPFORMER_EN: KwsModelSpec = KwsModelSpec {
+    id: "sherpa-onnx-kws-zipformer-gigaspeech-3.3M",
+    name: "Sherpa Zipformer KWS (3.3M)",
+    license: "Apache-2.0",
+    repo: "csukuangfj/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01",
+    encoder_file: "encoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx",
+    decoder_file: "decoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx",
+    joiner_file: "joiner-epoch-12-avg-2-chunk-16-left-64.int8.onnx",
+    tokens_file: "tokens.txt",
+    download_mb: 5,
+};
+
+/// The keyword-spotting program in the same `sherpa-onnx` archive.
+pub fn kws_path(config_dir: &Path) -> PathBuf {
+    let p = SHERPA
+        .dir(config_dir)
+        .join("bin/sherpa-onnx-keyword-spotter");
+    if cfg!(windows) {
+        p.with_extension("exe")
+    } else {
+        p
+    }
+}
+
+/// Both the `sherpa-onnx` engine and `sherpa-onnx-keyword-spotter` are installed.
+pub fn kws_installed(config_dir: &Path) -> bool {
+    installed(config_dir) && kws_path(config_dir).is_file()
+}
+
+/// Folder under `models_dir` where `spec` files live.
+pub fn kws_model_dir(models_dir: &Path, spec: &KwsModelSpec) -> PathBuf {
+    md::kind_dir(models_dir, ModelKind::SpeechToText).join(spec.id)
+}
+
+/// True when `spec` has a permissive license and all required ONNX files exist.
+pub fn kws_model_ready(models_dir: &Path, spec: &KwsModelSpec) -> bool {
+    if !is_permissive_kws_license(spec.license) {
+        return false;
+    }
+    let dir = kws_model_dir(models_dir, spec);
+    [
+        spec.encoder_file,
+        spec.decoder_file,
+        spec.joiner_file,
+        spec.tokens_file,
+    ]
+    .iter()
+    .all(|f| dir.join(f).is_file())
+}
+
+/// Arguments for `sherpa-onnx-keyword-spotter` on a WAV clip, or `None` if
+/// license/files are invalid or missing.
+pub fn kws_args(
+    models_dir: &Path,
+    spec: &KwsModelSpec,
+    keywords_file: &Path,
+    wav: &Path,
+) -> Option<Vec<String>> {
+    if !kws_model_ready(models_dir, spec) {
+        return None;
+    }
+    let dir = kws_model_dir(models_dir, spec);
+    let arg = |k: &str, p: PathBuf| format!("--{k}={}", p.display());
+    Some(vec![
+        arg("encoder", dir.join(spec.encoder_file)),
+        arg("decoder", dir.join(spec.decoder_file)),
+        arg("joiner", dir.join(spec.joiner_file)),
+        arg("tokens", dir.join(spec.tokens_file)),
+        arg("keywords-file", keywords_file.to_path_buf()),
+        format!("--num-threads={THREADS}"),
+        wav.display().to_string(),
+    ])
+}
+
+/// Format normalized open-vocabulary wake phrases into sherpa-onnx keywords lines.
+pub fn kws_keywords_text(phrases: &[String]) -> String {
+    phrases
+        .iter()
+        .map(|p| p.trim())
+        .filter(|p| !p.is_empty())
+        .map(|p| format!("{p} @{p}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Parse a `sherpa-onnx-keyword-spotter` JSON output line (`keyword` + optional `score`).
+pub fn kws_hit_from(output: &str) -> Option<(String, f32)> {
+    output
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with('{'))
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .find_map(|v| {
+            let kw = v.get("keyword")?.as_str()?.trim().to_string();
+            if kw.is_empty() {
+                return None;
+            }
+            let score = v
+                .get("score")
+                .and_then(|s| s.as_f64())
+                .map(|s| s as f32)
+                .unwrap_or(0.85)
+                .clamp(0.0, 1.0);
+            Some((kw, score))
+        })
+}
+
 /// The first catalog voice whose files are all in `models_dir`'s voice folder.
 pub fn voice_model(models_dir: &Path) -> Option<&'static LocalModel> {
     let dir = md::kind_dir(models_dir, ModelKind::TextToSpeech);
@@ -418,5 +567,31 @@ mod tests {
         } else {
             "bin/sherpa-onnx-offline-tts"
         }));
+    }
+
+    #[test]
+    fn kws_license_guard_and_sherpa_kws_args_enforce_permissive_weights() {
+        assert!(is_permissive_kws_license("Apache-2.0"));
+        assert!(is_permissive_kws_license("CC-BY-4.0"));
+        assert!(is_permissive_kws_license("MIT"));
+        assert!(!is_permissive_kws_license("CC-BY-NC-4.0"));
+        assert!(!is_permissive_kws_license("Non-Commercial"));
+        assert!(!is_permissive_kws_license(""));
+
+        assert!(is_permissive_kws_license(SHERPA_KWS_ZIPFORMER_EN.license));
+        assert!(kws_path(Path::new("/c")).ends_with(if cfg!(windows) {
+            "bin/sherpa-onnx-keyword-spotter.exe"
+        } else {
+            "bin/sherpa-onnx-keyword-spotter"
+        }));
+        assert_eq!(
+            kws_hit_from("{\"keyword\": \"hey loadout\", \"score\": 0.91}"),
+            Some(("hey loadout".to_string(), 0.91))
+        );
+        assert_eq!(kws_hit_from("{\"keyword\": \"\"}"), None);
+        assert_eq!(
+            kws_keywords_text(&["hey loadout".into(), "hey nyx".into()]),
+            "hey loadout @hey loadout\nhey nyx @hey nyx"
+        );
     }
 }

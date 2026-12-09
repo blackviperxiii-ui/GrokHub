@@ -69,6 +69,7 @@ vi.mock("./api", async () => {
   helperQuestions: () => Promise.resolve([]),
   onEventGap: () => Promise.resolve(() => {}),
   // The scheduler has its own tests (App.test.tsx, Automations.test.tsx).
+  onRemoteAlert: () => Promise.resolve(() => {}),
   onAutomationRan: () => Promise.resolve(() => {}),
   onUpdateAvailable: () => Promise.resolve(() => {}),
   onLocalEngineEvent: () => Promise.resolve(() => {}),

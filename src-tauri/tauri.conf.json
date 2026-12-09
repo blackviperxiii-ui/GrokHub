@@ -1,14 +1,23 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Nyx Agent",
-  "version": "3.10.0",
+  "version": "3.12.0",
   "identifier": "dev.nyxagent.shell",
   "build": {
     "frontendDist": "../ui/dist",
     "devUrl": "http://localhost:5173",
-    "beforeDevCommand": "npm --prefix ../ui run dev",
-    "beforeBuildCommand": "npm --prefix ../ui run build",
-    "beforeBundleCommand": "node ../scripts/shell-fps-probe.mjs"
+    "beforeDevCommand": {
+      "cwd": "../ui",
+      "script": "npm run dev"
+    },
+    "beforeBuildCommand": {
+      "cwd": "../ui",
+      "script": "npm run build"
+    },
+    "beforeBundleCommand": {
+      "cwd": ".",
+      "script": "node ../scripts/shell-fps-probe.mjs"
+    }
   },
   "app": {
     "windows": [

@@ -32,8 +32,8 @@ vi.mock("./external", async (importOriginal) => ({
   ...ext,
 }));
 
-import { Connectors, PAGE_TITLE } from "./Connectors";
-import { GITHUB_TOKEN_URL } from "./GithubTokenSignIn";
+import { Connectors, PAGE_TITLE, TOOL_SEARCH_THRESHOLD } from "./Connectors";
+import { GITHUB_TOKEN_URL } from "./features/connectors/GithubTokenSignIn";
 
 function row(over: Partial<ConnectorRow>): ConnectorRow {
   return {
@@ -86,9 +86,41 @@ describe("Connectors", () => {
     await userEvent.click(screen.getByRole("button", { name: "Check all" }));
     expect(await within(box).findByText("Connected · 2 tools")).toBeInTheDocument();
     expect(api.checkConnectors).toHaveBeenCalledTimes(1);
+    const summary = within(box).getByText("Tools (2)");
+    expect(summary.closest("details")).not.toHaveAttribute("open");
+    await userEvent.click(summary);
     const tools = within(box).getByRole("list", { name: "box tools" });
+    expect(within(tools).queryByRole("checkbox")).toBeNull();
     expect(within(tools).getByRole("switch", { name: "box search on" })).toBeChecked();
     expect(within(tools).getByRole("switch", { name: "box create on" })).not.toBeChecked();
+  });
+
+  it("keeps a live connected row after remount without calling Check", async () => {
+    const live = row({
+      status: "connected",
+      tools: 1,
+      toolRows: [{ name: "echo", enabled: true }],
+    });
+    api.listConnectors.mockResolvedValue([live]);
+    const first = render(<Connectors />);
+    expect(await screen.findByText("Connected · 1 tool")).toBeInTheDocument();
+    expect(api.checkConnectors).not.toHaveBeenCalled();
+    first.unmount();
+
+    api.listConnectors.mockClear();
+    api.listConnectors.mockResolvedValue([live]);
+    render(<Connectors />);
+    expect(await screen.findByText("Connected · 1 tool")).toBeInTheDocument();
+    expect(api.listConnectors).toHaveBeenCalledTimes(1);
+    expect(api.checkConnectors).not.toHaveBeenCalled();
+  });
+
+  it("lists a server whose payload has no tool rows", async () => {
+    api.listConnectors.mockResolvedValue([row({ toolRows: undefined } as unknown as Partial<ConnectorRow>)]);
+    render(<Connectors />);
+    const box = await screen.findByRole("listitem", { name: "box" });
+    expect(box).toHaveTextContent("node fake-mcp.mjs");
+    expect(within(box).queryByRole("list", { name: "box tools" })).toBeNull();
   });
 
   it("turns one tool off for chat", async () => {
@@ -117,6 +149,7 @@ describe("Connectors", () => {
     });
     render(<Connectors />);
     const box = await screen.findByRole("listitem", { name: "box" });
+    await userEvent.click(within(box).getByText("Tools (2)"));
     await userEvent.click(within(box).getByRole("switch", { name: "box create on" }));
     expect(api.setConnectorToolEnabled).toHaveBeenCalledWith("box", "create", false);
     expect(await screen.findByRole("status")).toHaveTextContent("Turned off box's create");
@@ -474,5 +507,100 @@ describe("Connectors", () => {
     const github = screen.getByRole("region", { name: "GitHub" });
     expect(await within(github).findByText(/Paste a personal access token/)).toBeInTheDocument();
     expect(within(github).getByRole("button", { name: "Who am I" })).toBeDisabled();
+  });
+
+  it("preserves saved per-tool state in a closed Tools disclosure without changing defaults", async () => {
+    api.listConnectors.mockResolvedValue([
+      row({
+        status: "connected",
+        tools: 2,
+        toolRows: [
+          { name: "read", enabled: true },
+          { name: "write", enabled: false },
+          { name: "delete", enabled: false },
+          { name: "list", enabled: true },
+        ],
+      }),
+    ]);
+    render(<Connectors />);
+    const box = await screen.findByRole("listitem", { name: "box" });
+    const summary = within(box).getByText("Tools (4)");
+    expect(summary.closest("details")).not.toHaveAttribute("open");
+    expect(api.setConnectorToolEnabled).not.toHaveBeenCalled();
+    expect(within(box).queryByRole("searchbox")).toBeNull();
+
+    await userEvent.click(summary);
+    expect(within(box).getByRole("switch", { name: "box read on" })).toBeChecked();
+    expect(within(box).getByRole("switch", { name: "box write on" })).not.toBeChecked();
+    expect(within(box).getByRole("switch", { name: "box delete on" })).not.toBeChecked();
+    expect(within(box).getByRole("switch", { name: "box list on" })).toBeChecked();
+    expect(api.setConnectorToolEnabled).not.toHaveBeenCalled();
+  });
+
+  it("supports Turn all on, Turn all off, and search when there are many tools", async () => {
+    const many = Array.from({ length: TOOL_SEARCH_THRESHOLD + 2 }, (_, i) => ({
+      name: i % 2 === 0 ? `issue_${i}` : `repo_${i}`,
+      enabled: i < 2,
+    }));
+    api.listConnectors.mockResolvedValue([
+      row({ status: "connected", tools: 2, toolRows: many }),
+    ]);
+    api.setConnectorToolEnabled.mockImplementation(async (_name, tool, on) => {
+      const idx = many.findIndex((t) => t.name === tool);
+      if (idx >= 0) many[idx] = { ...many[idx]!, enabled: on };
+      return {
+        status: `${on ? "Turned on" : "Turned off"} box's ${tool}`,
+        rows: [row({ status: "connected", tools: many.filter((t) => t.enabled).length, toolRows: [...many] })],
+      };
+    });
+
+    render(<Connectors />);
+    const box = await screen.findByRole("listitem", { name: "box" });
+    await userEvent.click(within(box).getByText(`Tools (${many.length})`));
+
+    const search = within(box).getByRole("searchbox", { name: "Search box tools" });
+    await userEvent.type(search, "issue");
+    expect(within(box).getByRole("switch", { name: "box issue_0 on" })).toBeInTheDocument();
+    expect(within(box).queryByRole("switch", { name: "box repo_1 on" })).toBeNull();
+    await userEvent.clear(search);
+    expect(within(box).getByRole("switch", { name: "box repo_1 on" })).toBeInTheDocument();
+
+    await userEvent.click(within(box).getByRole("button", { name: "Turn all on" }));
+    expect(api.setConnectorToolEnabled).toHaveBeenCalledTimes(many.length - 2);
+    expect(await screen.findByRole("status")).toHaveTextContent("Turned on all box tools");
+
+    api.setConnectorToolEnabled.mockClear();
+    await userEvent.click(within(box).getByRole("button", { name: "Turn all off" }));
+    expect(api.setConnectorToolEnabled).toHaveBeenCalledTimes(many.length);
+    expect(await screen.findByRole("status")).toHaveTextContent("Turned off all box tools");
+  });
+
+  it("toggles connector and tool Toggle switches from the keyboard", async () => {
+    api.listConnectors.mockResolvedValue([
+      row({
+        status: "connected",
+        tools: 1,
+        toolRows: [{ name: "search", enabled: true }],
+      }),
+    ]);
+    api.setConnectorToolEnabled.mockResolvedValue({
+      status: "Turned off box's search",
+      rows: [
+        row({
+          status: "connected",
+          tools: 0,
+          toolRows: [{ name: "search", enabled: false }],
+        }),
+      ],
+    });
+    render(<Connectors />);
+    const box = await screen.findByRole("listitem", { name: "box" });
+    await userEvent.click(within(box).getByText("Tools (1)"));
+
+    const toolSwitch = within(box).getByRole("switch", { name: "box search on" });
+    toolSwitch.focus();
+    await userEvent.keyboard(" ");
+    expect(api.setConnectorToolEnabled).toHaveBeenCalledWith("box", "search", false);
+    expect(within(box).getByRole("switch", { name: "box search on" })).not.toBeChecked();
   });
 });

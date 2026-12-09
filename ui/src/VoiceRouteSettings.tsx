@@ -1,8 +1,10 @@
+import { errorText } from "./errorText";
 import { useEffect, useState } from "react";
 import { getVoiceRoute, setVoiceRoute, type VoiceRouteConfig, type VoiceRouteMode } from "./api";
+import { ErrorCard } from "./features/page-boundary/ErrorCard";
 import { Toggle } from "./Toggle";
 
-export const REDACT_DICTATION_TITLE = "Redact PII in dictation";
+export const REDACT_DICTATION_TITLE = "Hide personal details in dictation";
 export const REDACT_DICTATION_HINT =
   "Off until you turn it on. Push to talk and voice mode ask xAI speech to text to replace names, contact details, card numbers and bank numbers with tags such as [NAME_1]. Speech heard on this computer is not masked.";
 
@@ -24,6 +26,7 @@ const MODE_OPTIONS: readonly [VoiceRouteMode, string, string][] = [
 export function VoiceRouteSettings() {
   const [config, setConfig] = useState<VoiceRouteConfig | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [attempt, setAttempt] = useState(0);
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
@@ -31,17 +34,31 @@ export function VoiceRouteSettings() {
     let cancelled = false;
     void getVoiceRoute()
       .then((next) => {
-        if (!cancelled) setConfig(next);
+        if (!cancelled) {
+          setConfig(next);
+          setError(null);
+        }
       })
       .catch((err: unknown) => {
-        if (!cancelled) setError(err instanceof Error ? err.message : String(err));
+        if (!cancelled) setError(errorText(err));
       });
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [attempt]);
 
-  if (!config) return null;
+  if (!config) {
+    return error ? (
+      <ErrorCard
+        message={error}
+        label="Voice routing error"
+        onRetry={() => {
+          setError(null);
+          setAttempt((n) => n + 1);
+        }}
+      />
+    ) : null;
+  }
 
   async function save(next: VoiceRouteConfig) {
     if (busy) return;
@@ -51,7 +68,7 @@ export function VoiceRouteSettings() {
       const saved = await setVoiceRoute(next);
       setConfig(saved);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(errorText(err));
     } finally {
       setBusy(false);
     }

@@ -20,7 +20,7 @@ const B11602_HELP: &str = "\
 const B12017_HELP: &str =
     include_str!("../../../nyx-core/tests/fixtures/llama_server_help_b12017.txt");
 
-/// The whole `llama-server --help` of the pinned llama.cpp b12963.
+/// The whole `llama-server --help` of llama.cpp b12963; the pinned b12977 prints the same text.
 const B12963_HELP: &str =
     include_str!("../../../nyx-core/tests/fixtures/llama_server_help_b12963.txt");
 
@@ -218,7 +218,13 @@ fn a_drafter_fits_beside_a_moe_with_experts_in_ram() {
     );
     assert!(pair.fit);
     assert_eq!(
-        (pair.ngl, pair.all_layers, pair.n_cpu_moe, pair.fallback_offload, pair.ctx),
+        (
+            pair.ngl,
+            pair.all_layers,
+            pair.n_cpu_moe,
+            pair.fallback_offload,
+            pair.ctx
+        ),
         (31, 31, None, Some((31, Some(24))), 16_384)
     );
     assert_eq!(fits(&card, &moe, &pair, GovState::Normal, &e2b), Some(true));
@@ -276,7 +282,45 @@ fn tmp(label: &str) -> PathBuf {
     d
 }
 
+static HOME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+struct HomeGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    prev_home: Option<std::ffi::OsString>,
+    prev_profile: Option<std::ffi::OsString>,
+}
+
+impl HomeGuard {
+    fn set(home: &Path) -> Self {
+        let lock = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_home = std::env::var_os("HOME");
+        let prev_profile = std::env::var_os("USERPROFILE");
+        unsafe { std::env::set_var("HOME", home) };
+        unsafe { std::env::set_var("USERPROFILE", home) };
+        Self {
+            _lock: lock,
+            prev_home,
+            prev_profile,
+        }
+    }
+}
+
+impl Drop for HomeGuard {
+    fn drop(&mut self) {
+        for (name, prev) in [
+            ("HOME", self.prev_home.take()),
+            ("USERPROFILE", self.prev_profile.take()),
+        ] {
+            match prev {
+                Some(v) => unsafe { std::env::set_var(name, v) },
+                None => unsafe { std::env::remove_var(name) },
+            }
+        }
+    }
+}
+
 struct Rig {
+    _home: HomeGuard,
     dir: PathBuf,
     model: PathBuf,
     meta: GgufMeta,
@@ -288,6 +332,7 @@ struct Rig {
 impl Rig {
     fn new(label: &str, model_file: &str, drafter: Option<(&str, &[&str])>) -> Self {
         let dir = tmp(label);
+        let home = HomeGuard::set(&dir);
         let model = dir.join(model_file);
         write_gguf(&model, "gemma4", VOCAB, 0);
         if let Some((file, vocab)) = drafter {
@@ -298,6 +343,7 @@ impl Rig {
         let p = machine(vec![nvidia(24_576, 23_000)], 65_536, 48_000);
         let a = args(&p, &meta, Backend::Cuda, GovState::Normal);
         Rig {
+            _home: home,
             dir,
             model,
             meta,
@@ -333,7 +379,11 @@ const G12B_MTP: &str = "Huihui-gemma-4-12B-it-abliterated-MTP-BF16.gguf";
 #[test]
 fn a_matching_catalog_drafter_loads_with_the_model_before_and_after_the_speed_test() {
     let rig = Rig::new("pair", G12B_FILE, Some((G12B_MTP, VOCAB)));
-    let key = "NVIDIA GeForce RTX|Huihui-gemma-4-12B-it-qat-q4_0-unquantized-abliterated-Q4_K.gguf|Huihui-gemma-4-12B-it-abliterated-MTP-BF16.gguf";
+    let key = format!(
+        "{}|{G12B_FILE}|{G12B_MTP}",
+        verdict_device("NVIDIA GeForce RTX", &rig.dir)
+    );
+    let key = key.as_str();
     let heads = DraftArgs {
         kind: DraftKind::Mtp,
         model: Some(rig.dir.join("drafters").join(G12B_MTP)),
@@ -365,17 +415,21 @@ fn a_matching_catalog_drafter_loads_with_the_model_before_and_after_the_speed_te
     );
     assert!(args.windows(2).any(|w| w[1] == "4"), "{args:?}");
     assert_eq!(rig.plan(GovState::RampUp).decision, Decision::On);
-    // Throttle's halved budget leaves no room for the pair: the model is
-    // refused, never run alone, so a smaller model takes its place.
+    // Throttle's halved budget leaves no room for the pair: the drafter is
+    // off and the model starts alone.
     let throttled = rig.plan(GovState::Throttle);
     assert_eq!(
         (throttled.decision, throttled.draft),
-        (Decision::NoRoom, None)
+        (
+            Decision::Off("the draft model doesn't fit beside the model on this computer"),
+            None
+        )
     );
+    // A speed test forcing the drafter on can't make room for it either.
     set_force(Some(true));
-    let forced = rig.plan(GovState::Throttle).decision;
+    let forced = rig.plan(GovState::Throttle);
     set_force(None);
-    assert_eq!(forced, Decision::NoRoom);
+    assert_eq!((forced.decision, forced.draft), (throttled.decision, None));
     ld::save_verdict(
         &rig.dir,
         key,
@@ -444,7 +498,11 @@ fn a_community_model_pairs_with_any_drafter_that_tokenizes_the_same() {
     assert_eq!(p.name.as_deref(), Some("someone-e2b.gguf"));
     assert_eq!(
         p.key.as_deref(),
-        Some("NVIDIA GeForce RTX|my-gemma-finetune.Q5_K_M.gguf|someone-e2b.gguf")
+        Some(format!(
+            "{}|my-gemma-finetune.Q5_K_M.gguf|someone-e2b.gguf",
+            verdict_device("NVIDIA GeForce RTX", &rig.dir)
+        ))
+        .as_deref()
     );
 }
 
@@ -457,7 +515,11 @@ fn mtp_heads_draft_without_a_second_file() {
     assert_eq!(p.name.as_deref(), Some("the model's own prediction heads"));
     assert_eq!(
         p.key.as_deref(),
-        Some("NVIDIA GeForce RTX|Huihui-gemma-4-12B-it-qat-q4_0-unquantized-abliterated-Q4_K.gguf|mtp")
+        Some(format!(
+            "{}|{G12B_FILE}|mtp",
+            verdict_device("NVIDIA GeForce RTX", &rig.dir)
+        ))
+        .as_deref()
     );
     // An engine without draft-mtp can't use them.
     rig.flags.kinds.retain(|k| k != "draft-mtp");
@@ -562,6 +624,7 @@ fn every_launch_flag_is_live_in(help: &str) {
         ctx: 16_384,
         kv: KvType::Q8,
         threads: 8,
+        cpu_threads: 8,
         threads_batch: Some(16),
         flash_attn: true,
         mlock: true,
@@ -662,7 +725,11 @@ fn a_drafter_in_another_download_folder_still_pairs() {
 #[test]
 fn live_replies_that_keep_few_guesses_turn_the_drafter_off_until_a_retest() {
     let rig = Rig::new("live", G12B_FILE, Some((G12B_MTP, VOCAB)));
-    let key = "NVIDIA GeForce RTX|Huihui-gemma-4-12B-it-qat-q4_0-unquantized-abliterated-Q4_K.gguf|Huihui-gemma-4-12B-it-abliterated-MTP-BF16.gguf";
+    let key = format!(
+        "{}|{G12B_FILE}|{G12B_MTP}",
+        verdict_device("NVIDIA GeForce RTX", &rig.dir)
+    );
+    let key = key.as_str();
     let keep = Verdict {
         keep: true,
         acceptance: 0.6,
@@ -731,11 +798,6 @@ fn a_refused_pick_times_the_model_that_started_in_its_place_even_once_it_unloade
     // The pick loading clears it.
     note(&pick, &pick, &Refusals::default());
     assert_eq!(timed_model(&paths), pick);
-    // A pair that doesn't fit reads in plain words, never the internal reason.
-    assert_eq!(
-        start_line("refusal check", autoconfig::PAIR_NO_ROOM),
-        "The refusal check runs once the model and its draft model fit together."
-    );
     assert_eq!(
         start_line(
             "refusal check",
@@ -770,16 +832,27 @@ fn a_game_runs_the_pair_on_the_cpu_and_keeps_its_own_speed_test() {
             device,
         })
     };
-    // Throttle no longer turns the drafter off: the pair runs in RAM.
+    // A pair that would share the processor with the model waits for its
+    // own speed test instead of loading untested.
+    const SHARES_CPU: &str = "it would share the processor with the model";
     let throttled = at("cpu");
-    assert_eq!(throttled.decision, Decision::NeedsTest);
-    assert_eq!(throttled.draft.map(|d| d.on_gpu), Some(false));
+    assert_eq!(throttled.decision, Decision::Held(SHARES_CPU));
+    assert_eq!(throttled.draft, None);
     let first = at(GAMING_DEVICE);
-    assert_eq!(first.decision, Decision::NeedsTest, "no gaming verdict yet");
+    assert_eq!(first.decision, Decision::Held(SHARES_CPU));
+    assert_eq!(first.draft, None, "no gaming verdict yet");
+    set_force(Some(true));
+    let timed = at(GAMING_DEVICE);
+    set_force(None);
     assert_eq!(
-        first.draft.as_ref().map(|d| d.on_gpu),
+        timed.decision,
+        Decision::On,
+        "the speed test loads the pair"
+    );
+    assert_eq!(
+        timed.draft.map(|d| d.on_gpu),
         Some(false),
-        "the untested pair runs together, off the GPU"
+        "the untested pair is timed together, off the GPU"
     );
     let key = first.key.expect("verdict key");
     assert!(key.starts_with("cpu-gaming|"), "{key}");
@@ -856,4 +929,48 @@ fn forget_on_drop_clears_running_status_on_early_exit() {
         assert!(draft_status().is_some());
     }
     assert_eq!(draft_status(), None);
+}
+
+#[test]
+fn an_untested_pair_waits_for_its_speed_test_unless_it_sits_on_a_gpu_with_memory_to_spare() {
+    let mut rig = Rig::new("held", G12B_FILE, Some((G12B_MTP, VOCAB)));
+    let gpu = rig.plan(GovState::Normal);
+    assert_eq!(gpu.decision, Decision::NeedsTest, "64 GB and the GPU");
+    assert!(gpu.draft.is_some());
+    rig.p.ram_mb = LOW_RAM_MB;
+    let small = rig.plan(GovState::Normal);
+    assert_eq!(
+        small.decision,
+        Decision::Held("this computer has little memory")
+    );
+    assert_eq!(small.draft, None);
+    let key = small.key.clone().expect("the test still has its key");
+    let keep = Verdict {
+        keep: true,
+        acceptance: 0.6,
+        gain: 1.3,
+        retest_at: None,
+    };
+    ld::save_verdict(&rig.dir, &key, keep).unwrap();
+    let tested = rig.plan(GovState::Normal);
+    assert_eq!(tested.decision, Decision::On);
+    assert!(
+        tested.draft.is_some(),
+        "a passed test drafts on a small machine"
+    );
+}
+
+#[test]
+fn a_verdict_from_another_engine_build_is_not_trusted() {
+    let rig = Rig::new("build", G12B_FILE, Some((G12B_MTP, VOCAB)));
+    let other = format!("NVIDIA GeForce RTX|b1|{G12B_FILE}|{G12B_MTP}");
+    let keep = Verdict {
+        keep: false,
+        acceptance: 0.1,
+        gain: 0.8,
+        retest_at: None,
+    };
+    ld::save_verdict(&rig.dir, &other, keep).unwrap();
+    assert_eq!(rig.plan(GovState::Normal).decision, Decision::NeedsTest);
+    assert!(verdict_device("NVIDIA GeForce RTX", &rig.dir).starts_with("NVIDIA GeForce RTX|b"));
 }

@@ -12,9 +12,7 @@ use std::time::Duration;
 
 use nyx_agent::harness::{self as hx, GateOutcome};
 use nyx_agent::AccessMode;
-use nyx_core::desktop_mcp::{
-    CallGate, DesktopBackend, DesktopServer, DesktopWindows, RpcOutcome,
-};
+use nyx_core::desktop_mcp::{CallGate, DesktopBackend, DesktopServer, DesktopWindows, RpcOutcome};
 use serde_json::{json, Value};
 
 /// How long `open_app` / `focus_window` may take to show a change.
@@ -582,10 +580,7 @@ mod tests {
             self.frame = self.frame.wrapping_add(1);
             Ok(())
         }
-        fn key_combo(
-            &mut self,
-            _combo: &nyx_core::desktop_mcp::KeyCombo,
-        ) -> Result<(), String> {
+        fn key_combo(&mut self, _combo: &nyx_core::desktop_mcp::KeyCombo) -> Result<(), String> {
             self.keys += 1;
             Ok(())
         }

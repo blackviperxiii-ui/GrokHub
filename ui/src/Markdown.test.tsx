@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -10,15 +10,21 @@ const shell = vi.hoisted(() => ({
 vi.mock("./api", () => ({ openUrl: shell.openUrl }));
 vi.mock("./transport", () => ({ inShell: () => shell.inShell }));
 
-import { COPIED_LABEL, COPY_LABEL, Markdown } from "./Markdown";
+import { setShikiHighlightForTests } from "./features/chat/shikiHighlight";
+import { highlightWithShiki, resetShikiHighlighter } from "./features/chat/shikiCore";
+import { COPIED_LABEL, COPY_LABEL, Markdown, mdBlockRenderCounts } from "./Markdown";
+import { codeTokens, mdLines } from "./md";
 
 beforeEach(() => {
   shell.inShell = false;
   shell.openUrl.mockClear();
+  setShikiHighlightForTests(null);
 });
 
-afterEach(() => {
+afterEach(async () => {
   vi.useRealTimers();
+  setShikiHighlightForTests(null);
+  await resetShikiHighlighter();
 });
 
 describe("Markdown", () => {
@@ -54,6 +60,7 @@ describe("Markdown", () => {
   });
 
   it("renders a code block with its language, colours and a Copy that copies the body", async () => {
+    setShikiHighlightForTests(highlightWithShiki);
     const writeText = vi.fn<(text: string) => Promise<void>>(() => Promise.resolve());
     Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
     const body = 'let x = "hi"; // note\nx + 1';
@@ -61,15 +68,37 @@ describe("Markdown", () => {
     const block = screen.getByRole("group", { name: "rust code" });
     expect(within(block).getByText("rust")).toBeInTheDocument();
     expect(block.querySelector("pre")!.textContent).toBe(body);
+    // Sync codeTokens paints first; Shiki then upgrades to the same classes.
     expect(block.querySelector(".md-tok-keyword")).toHaveTextContent("let");
     expect(block.querySelector(".md-tok-str")).toHaveTextContent('"hi"');
     expect(block.querySelector(".md-tok-comment")).toHaveTextContent("// note");
+    await waitFor(() => {
+      expect(block.querySelector(".md-tok-keyword")).toHaveTextContent("let");
+      expect(block.querySelector(".md-tok-str")).toHaveTextContent('"hi"');
+      expect(block.querySelector(".md-tok-comment")).toHaveTextContent("// note");
+    });
     const copy = within(block).getByRole("button", { name: COPY_LABEL });
     await userEvent.click(copy);
     expect(writeText).toHaveBeenCalledWith(body);
     expect(copy).toHaveTextContent(COPIED_LABEL);
     expect(copy).toHaveAccessibleName(COPY_LABEL);
     expect(within(block).getByRole("status")).toHaveTextContent(COPIED_LABEL);
+  });
+
+  it("falls back to codeTokens when Shiki grammar loading fails", async () => {
+    setShikiHighlightForTests(async () => null);
+    const body = 'let x = "hi"; // note';
+    render(<Markdown text={"```ts\n" + body + "\n```"} />);
+    const block = screen.getByRole("group", { name: "ts code" });
+    await waitFor(() => {
+      expect(block.querySelector("pre")!.textContent).toBe(body);
+    });
+    expect(block.querySelector(".md-tok-keyword")).toHaveTextContent("let");
+    expect(block.querySelector(".md-tok-str")).toHaveTextContent('"hi"');
+    expect(block.querySelector(".md-tok-comment")).toHaveTextContent("// note");
+    // Same classes the sync highlighter would have painted.
+    const expected = mdLines(body).flatMap((line) => codeTokens("ts", line));
+    expect(expected.some(([tok, text]) => tok === "keyword" && text === "let")).toBe(true);
   });
 
   it("renders a half-streamed fence as code without crashing", () => {
@@ -149,5 +178,56 @@ describe("Markdown", () => {
     const { container } = render(<Markdown text={"```html\n<script>alert(1)</script>\n```"} />);
     expect(container.querySelector("script")).toBeNull();
     expect(container.querySelector("pre")!.textContent).toBe("<script>alert(1)</script>");
+  });
+
+  it("repairs half-streamed markers only when streaming", () => {
+    const { container: raw } = render(<Markdown text={"**bold"} />);
+    expect(raw.querySelector("strong")).toBeNull();
+    expect(raw.textContent).toBe("**bold");
+
+    const { container: live } = render(<Markdown text={"**bold"} streaming />);
+    expect(live.querySelector("strong")).toHaveTextContent("bold");
+
+    const { container: done } = render(<Markdown text={"**bold**"} />);
+    expect(done.querySelector("strong")).toHaveTextContent("bold");
+  });
+
+  it("repairs half-streamed italic, link label, and inline code while streaming", () => {
+    const { container: italic } = render(<Markdown text={"_it"} streaming />);
+    expect(italic.querySelector("em")).toHaveTextContent("it");
+
+    const { container: link } = render(<Markdown text={"[text](htt"} streaming />);
+    expect(link.querySelector("a")).toBeNull();
+    expect(link.textContent).toBe("text");
+
+    const { container: code } = render(<Markdown text={"`code"} streaming />);
+    expect(code.querySelector("code.md-inline-code")).toHaveTextContent("code");
+  });
+
+  it("keeps earlier memoized blocks from re-rendering when only the last para grows", () => {
+    mdBlockRenderCounts.clear();
+    const { rerender } = render(
+      <Markdown text={"# Title\n\nFirst para.\n\nGrowing"} streaming />,
+    );
+    expect(mdBlockRenderCounts.get("heading:1:Title")).toBe(1);
+    expect(mdBlockRenderCounts.get("para:First para.")).toBe(1);
+    const tipBefore = mdBlockRenderCounts.get("para:Growing") ?? 0;
+
+    rerender(<Markdown text={"# Title\n\nFirst para.\n\nGrowing tip"} streaming />);
+    expect(mdBlockRenderCounts.get("heading:1:Title")).toBe(1);
+    expect(mdBlockRenderCounts.get("para:First para.")).toBe(1);
+    expect(mdBlockRenderCounts.get("para:Growing tip")).toBeGreaterThanOrEqual(1);
+    expect(mdBlockRenderCounts.get("para:Growing") ?? 0).toBe(tipBefore);
+  });
+
+  it("useDeferredValue streaming ends on the exact raw text", () => {
+    const raw = "Final line with  spaces.\n\nAnd a fence:\n```\nok\n```";
+    const { rerender, container } = render(<Markdown text={"Final line with  spa"} streaming />);
+    rerender(<Markdown text={raw} streaming />);
+    rerender(<Markdown text={raw} />);
+    expect(container.textContent).toContain("Final line with  spaces.");
+    expect(container.querySelector("pre")?.textContent).toBe("ok");
+    const { container: steady } = render(<Markdown text={raw} />);
+    expect(container.querySelector(".md")?.innerHTML).toBe(steady.querySelector(".md")?.innerHTML);
   });
 });

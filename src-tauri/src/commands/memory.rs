@@ -84,19 +84,19 @@ pub(crate) fn forget_memory_row(
 }
 
 #[tauri::command]
+pub(crate) fn undo_forget_memory_row(
+    state: State<'_, ShellState>,
+    id: String,
+) -> Result<memory::Notes, String> {
+    memory::undo_forget_row(&workspace(&state), &id)
+}
+
+#[tauri::command]
 pub(crate) fn approve_memory_row(
     state: State<'_, ShellState>,
     id: String,
 ) -> Result<memory::Notes, String> {
     memory::approve_row(&workspace(&state), &id)
-}
-
-#[tauri::command]
-pub(crate) fn reject_memory_row(
-    state: State<'_, ShellState>,
-    id: String,
-) -> Result<memory::Notes, String> {
-    memory::reject_row(&workspace(&state), &id)
 }
 
 #[tauri::command]

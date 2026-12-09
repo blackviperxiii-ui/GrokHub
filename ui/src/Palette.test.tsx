@@ -10,10 +10,18 @@ import {
   paletteRows,
   railSections,
   railViews,
+  VIEW_LABELS,
   type PaletteExtras,
   type PaletteSources,
 } from "./Palette";
-import { answersTo, PALETTE_SYNONYMS, shellKeys, type ChatHit, type CommandRunners } from "./paletteCommands";
+import {
+  answersTo,
+  PALETTE_SYNONYMS,
+  rankPaletteRows,
+  shellKeys,
+  type ChatHit,
+  type CommandRunners,
+} from "./paletteCommands";
 
 vi.mock("./api", () => ({}));
 
@@ -54,11 +62,11 @@ describe("paletteRows", () => {
       "Journal",
       "Meetings",
       "Automations",
+      "Running now",
       "Agents",
-      "Team",
       "Personal",
       "Skills",
-      "MCPs & Connectors",
+      "Connectors",
       "Marketplace",
       "Workboard",
       "Devices",
@@ -94,11 +102,11 @@ describe("paletteRows", () => {
       "Journal",
       "Meetings",
       "Automations",
+      "Running now",
       "Agents",
-      "Team",
       "Personal",
       "Skills",
-      "MCPs & Connectors",
+      "Connectors",
       "Workboard",
       "Updates & Drivers",
       "Settings",
@@ -115,7 +123,7 @@ describe("paletteRows", () => {
       "Settings: Error reports",
       "Settings: About",
     ]);
-    expect(labels(WEB, "")).toEqual(["Home", "Objectives", "Chat", "Automations", "Agents", "Personal", "Skills", "MCPs & Connectors", "Workboard", "Settings"]);
+    expect(labels(WEB, "")).toEqual(["Home", "Objectives", "Chat", "Automations", "Running now", "Personal", "Skills", "Connectors", "Workboard", "Settings"]);
   });
 
   it("lists Mods right after Library on a desktop that has it, never on the web", () => {
@@ -128,7 +136,10 @@ describe("paletteRows", () => {
   it("lists the Code tab and its Settings page when the Code tab is on", () => {
     const rows = labels({ ...DESKTOP, code: true }, "");
     expect(rows.slice(rows.indexOf("Chat"), rows.indexOf("Chat") + 2)).toEqual(["Chat", "Code"]);
-    expect(rows).toContain("Settings: Code");
+    expect(rows).not.toContain("Settings: Code");
+    expect(withExtras({ ...DESKTOP, code: true }, "", { ...EXTRAS, showDeveloper: true })).toContain(
+      "Settings: Code",
+    );
     expect(labels(DESKTOP, "")).not.toContain("Settings: Code");
   });
 
@@ -162,10 +173,10 @@ describe("paletteRows", () => {
       "Objectives",
       "Chat",
       "Automations",
-      "Agents",
+      "Running now",
       "Personal",
       "Skills",
-      "MCPs & Connectors",
+      "Connectors",
       "Workboard",
       "Settings",
       "New chat",
@@ -199,6 +210,30 @@ describe("paletteRows", () => {
     expect(withExtras(DESKTOP, "hotk")).toEqual(["Shortcuts", "Ask Nyx Agent: hotk"]);
     // A synonym answers to its start, not to any part of it.
     expect(answersTo("Pulse", "eed")).toBe(false);
+  });
+
+  it("ranks an exact command name first", () => {
+    expect(withExtras(DESKTOP, "Halt")[0]).toBe("Halt");
+    expect(withExtras(DESKTOP, "halt")[0]).toBe("Halt");
+  });
+
+  it("ranks a synonym ahead of any fuzzy hit", () => {
+    expect(withExtras(DESKTOP, "feed")[0]).toBe("Pulse");
+    // A synonym hit suppresses the fuzzy tail, so weak MATCHES cannot outrank it.
+    expect(
+      rankPaletteRows(
+        [{ label: "Settings" }, { label: "Pulse" }, { label: "Shortcuts" }],
+        "Settngs",
+        (row) => row.label === "Pulse",
+      ).map((row) => row.label),
+    ).toEqual(["Pulse"]);
+  });
+
+  it("finds a typo via fuzzy fallback", () => {
+    const rows = labels(DESKTOP, "Settngs");
+    expect(rows[0]).toBe("Settings");
+    expect(rows).toContain("Settings");
+    expect(rows.at(-1)).toBe("Ask Nyx Agent: Settngs");
   });
 
   it("names a row the palette lists for every synonym", () => {
@@ -241,6 +276,67 @@ describe("paletteRows", () => {
       { label: "Ask Nyx Agent: zzz", action: { kind: "ask", text: "zzz" } },
     ]);
   });
+
+  it("matches the rail and view label snapshot", () => {
+    expect(VIEW_LABELS).toMatchInlineSnapshot(`
+      {
+        "agents": "Running now",
+        "automations": "Automations",
+        "chat": "Chat",
+        "code": "Code",
+        "command": "Command line",
+        "connectors": "Connectors",
+        "devices": "Devices",
+        "fleet": "Fleet",
+        "history": "History",
+        "home": "Home",
+        "journal": "Journal",
+        "library": "Library",
+        "marketplace": "Marketplace",
+        "meetings": "Meetings",
+        "memory": "Personal",
+        "mods": "Mods",
+        "objectives": "Objectives",
+        "pulse": "Pulse",
+        "settings": "Settings",
+        "skills": "Skills",
+        "team": "Agents",
+        "updates": "Updates & Drivers",
+        "workboard": "Workboard",
+      }
+    `);
+  });
+
+  it("resolves renamed and legacy palette queries to the right view ids", () => {
+    expect(paletteRows(DESKTOP, "running now")).toEqual([
+      { label: "Running now", action: { kind: "view", view: "agents" } },
+      { label: "Ask Nyx Agent: running now", action: { kind: "ask", text: "running now" } },
+    ]);
+    expect(paletteRows(DESKTOP, "team")).toEqual([
+      { label: "Agents", action: { kind: "view", view: "team" } },
+      { label: "Ask Nyx Agent: team", action: { kind: "ask", text: "team" } },
+    ]);
+    expect(paletteRows(DESKTOP, "agents")).toEqual([
+      { label: "Agents", action: { kind: "view", view: "team" } },
+      { label: "Running now", action: { kind: "view", view: "agents" } },
+      { label: "Ask Nyx Agent: agents", action: { kind: "ask", text: "agents" } },
+    ]);
+  });
+
+  it("uses the shared Settings search index for tray, quiet hours, and offline", () => {
+    expect(paletteRows(DESKTOP, "tray")[0]).toEqual({
+      label: "Settings: Behavior",
+      action: { kind: "settings", section: "behavior", targetText: "keeps Nyx Agent in the tray" },
+    });
+    expect(paletteRows(DESKTOP, "quiet hours")[0]).toEqual({
+      label: "Settings: Behavior",
+      action: { kind: "settings", section: "behavior", targetText: "Quiet hours start" },
+    });
+    expect(paletteRows(DESKTOP, "offline")[0]).toEqual({
+      label: "Settings: Privacy & data",
+      action: { kind: "settings", section: "privacy", targetText: "Offline only" },
+    });
+  });
 });
 
 describe("hasPage", () => {
@@ -259,7 +355,7 @@ describe("hasPage", () => {
 });
 
 describe("the grouped rail", () => {
-  it("puts every desktop page on the rail, in group order, with no More list", () => {
+  it("puts every desktop page in railViews, in group order", () => {
     expect(railViews(DESKTOP)).toEqual([
       "home",
       "objectives",
@@ -338,6 +434,14 @@ describe("the grouped rail", () => {
       "objectives",
       "command",
     ]);
+  });
+
+  it("keeps old agents and team pins resolving to Running now and Agents", () => {
+    const pinned = railViews(DESKTOP, { pinned: ["agents", "team"] });
+    expect(pinned.slice(0, 2)).toEqual(["agents", "team"]);
+    expect(pinned.slice(0, 2).map((v) => VIEW_LABELS[v])).toEqual(["Running now", "Agents"]);
+    const work = railSections(DESKTOP, { pinned: ["agents", "team"] }).find((s) => s.id === "work");
+    expect(work?.views).toEqual(["workboard", "automations", "objectives"]);
   });
 });
 

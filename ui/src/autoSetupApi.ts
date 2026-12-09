@@ -1,7 +1,7 @@
 // Auto setup (src-tauri/src/auto_setup.rs): the app sets itself up for this
 // PC and the person, and keeps tuning. Desktop only: the web app and the
 // tests get `null` and show nothing.
-import type { Theme } from "./apiTypes";
+import type { Theme } from "./features/api-types/apiTypes";
 import { applyTheme } from "./theme";
 import { call, inShell } from "./transport";
 
@@ -25,7 +25,7 @@ export type Value =
   | { t: "hours"; v: [number, number] }
   | { t: "pick"; v: string };
 
-export type Pace = "quick" | "detailed";
+export type Pace = "quick" | "detailed" | "instant";
 
 export interface Line {
   key: Key;

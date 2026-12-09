@@ -9,10 +9,17 @@ pub mod node_client;
 pub mod node_host;
 pub mod oauth_cli;
 mod server;
+pub mod tls;
 pub mod update;
 
 pub use a2a_route::{A2aDoor, PeerAsk, PeerTurns};
-pub use server::{serve, serve_background, serve_background_with, serve_lan, serve_lan_with};
+pub use server::{
+    serve, serve_background, serve_background_compute, serve_background_tls,
+    serve_background_tls_with_sync, serve_background_tls_with_sync_keys, serve_background_with,
+    serve_lan, serve_lan_stoppable, serve_lan_stoppable_with_dir, serve_lan_with,
+    serve_lan_with_dir, serve_with_dir, ServerHandle, SyncKeyBackend,
+};
+pub use tls::Cert;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Launch {
@@ -159,7 +166,11 @@ pub fn run(port: u16, path: PathBuf, banner: &str) -> Result<(), String> {
             }
         });
     }
-    serve(shared, port).map_err(|e| e.to_string())
+    let dir = path
+        .parent()
+        .map(PathBuf::from)
+        .unwrap_or_else(nyx_core::paths::config_dir);
+    serve_with_dir(shared, port, &dir).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -301,14 +312,8 @@ mod tests {
             parse_args(&args(&["nyx-hub", "routine", "undo", "x"])),
             Launch::RoutineManage
         );
-        assert_eq!(
-            parse_args(&args(&["nyx-hub", "routine"])),
-            Launch::Serve
-        );
-        assert_eq!(
-            parse_args(&args(&["nyx-hub", "node", "run"])),
-            Launch::Node
-        );
+        assert_eq!(parse_args(&args(&["nyx-hub", "routine"])), Launch::Serve);
+        assert_eq!(parse_args(&args(&["nyx-hub", "node", "run"])), Launch::Node);
         // Allow seals its grant with the keyring key, so the CLI needs the
         // keyring like a routine run does.
         assert!(parse_args(&args(&["nyx-hub", "routine", "allow", "x"])).uses_os_stores());
@@ -337,10 +342,7 @@ mod tests {
             parse_args(&args(&["nyx-hub", "--mcp-desktop"])),
             Launch::McpDesktop
         );
-        assert_eq!(
-            parse_args(&args(&["nyx-hub", "--mcp-cua"])),
-            Launch::McpCua
-        );
+        assert_eq!(parse_args(&args(&["nyx-hub", "--mcp-cua"])), Launch::McpCua);
         assert_eq!(
             parse_args(&args(&["nyx-hub", "--mcp-bridge"])),
             Launch::McpBridge
@@ -353,14 +355,8 @@ mod tests {
             parse_args(&args(&["nyx-hub", "--doctor", "--fix"])),
             Launch::Doctor { fix: true }
         );
-        assert_eq!(
-            parse_args(&args(&["nyx-hub", "--oauth"])),
-            Launch::OAuth
-        );
-        assert_eq!(
-            parse_args(&args(&["nyx-hub", "--update"])),
-            Launch::Update
-        );
+        assert_eq!(parse_args(&args(&["nyx-hub", "--oauth"])), Launch::OAuth);
+        assert_eq!(parse_args(&args(&["nyx-hub", "--update"])), Launch::Update);
         assert_eq!(
             parse_args(&args(&["nyx-hub", "--help", "--doctor"])),
             Launch::Help

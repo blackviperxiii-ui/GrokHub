@@ -65,6 +65,7 @@ pub struct Preview {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Saved {
+    pub token: String,
     pub path: String,
     pub status: String,
 }
@@ -356,6 +357,7 @@ pub fn save(config_dir: &Path) -> Result<Saved, String> {
     let path = nyx_core::write_diagnostics_zip(&path, &export)?;
     let place = nyx_core::diagnostics_place(config_dir, &path);
     Ok(Saved {
+        token: String::new(),
         status: nyx_core::diagnostics_saved_status(&path, place),
         path: path.display().to_string(),
     })

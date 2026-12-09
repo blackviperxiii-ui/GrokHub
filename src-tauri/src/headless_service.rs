@@ -209,7 +209,7 @@ pub fn remove() -> Result<String, String> {
 }
 
 fn run(program: &str, args: &[&str]) -> Result<(), String> {
-    let mut cmd = std::process::Command::new(program);
+    let mut cmd = nyx_core::proc_util::command(program);
     cmd.args(args);
     nyx_core::proc_util::hide_windows_console(&mut cmd);
     let out = cmd

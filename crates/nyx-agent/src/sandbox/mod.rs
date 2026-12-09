@@ -9,8 +9,11 @@
 //! A command runs outside the sandbox only when it really needs the whole
 //! machine: the whole command is one privilege raise (`sudo`, `pkexec`,
 //! `doas`, `su`, `run0`, which no-new-privileges would break; the OS
-//! password dialog still asks), or the gate classed it hard with no rail
-//! (the user approved it on a hard card), which includes a call that sets
+//! password dialog still asks), a package-manager read (`winget list` /
+//! `show` / `search` and the same verbs on brew, apt, dnf, pacman, snap,
+//! flatpak, scoop, choco) that the Windows sandbox breaks with App Installer
+//! `0x8A15…` codes, or the gate classed it hard with no rail (the user
+//! approved it on a hard card), which includes a call that sets
 //! `outside_sandbox`. A raise inside a longer command (`cd x && sudo y`),
 //! with something set or wrapped around it (`PATH=… sudo`, `env sudo`,
 //! `exec -a sudo …`), or from a path that is not a system bin folder
@@ -545,12 +548,14 @@ fn masked_clause(network_guard: bool) -> String {
 }
 
 /// Whether this call runs on the whole machine: the whole command raises
-/// privileges, or the gate classed it hard and it has no rail (so the user
+/// privileges, it is a package-manager read that fails under the Windows
+/// sandbox, or the gate classed it hard and it has no rail (so the user
 /// approved it on a card). A hard step its rail let run had no card, so it
-/// stays in the sandbox.
+/// stays in the sandbox. Package-manager reads skip the sandbox with no
+/// hard card and no backup prompt.
 pub fn runs_outside(tool: &str, args: &Value) -> bool {
     let command = args.get("command").and_then(Value::as_str).unwrap_or("");
-    if raises_privileges(command) {
+    if raises_privileges(command) || package_manager_read(command) {
         return true;
     }
     let arguments = args.to_string();
@@ -558,6 +563,144 @@ pub fn runs_outside(tool: &str, args: &Value) -> bool {
         crate::harness::classify(tool, &arguments),
         crate::harness::HardHit::Class(_)
     ) && !crate::harness::runs_on_rail(tool, &arguments)
+}
+
+/// Package managers whose list / show / search (and close peers) need the
+/// host: winget under the Windows sandbox exits `0x8A15…`, and the other
+/// managers read system state the sandbox hides.
+const PACKAGE_MANAGER_READS: &[(&str, &[&str])] = &[
+    ("winget", &["list", "show", "search"]),
+    ("brew", &["list", "info", "search"]),
+    ("apt", &["list", "search", "show", "policy"]),
+    ("apt-get", &["search", "show", "policy"]),
+    ("dnf", &["list", "search", "info"]),
+    ("yum", &["list", "search", "info"]),
+    ("snap", &["list", "find", "info"]),
+    ("flatpak", &["list", "search", "info"]),
+    ("scoop", &["list", "search", "info"]),
+    ("choco", &["list", "search", "info"]),
+];
+
+/// pacman query / search flags that only read (no install).
+const PACMAN_READ_FLAGS: &[&str] = &["-ss", "-qs", "-si", "-qi", "-sl", "-ql", "-qo", "-qk"];
+
+/// Whether `command` is a package-manager read (list / show / search and
+/// peers). True even when wrapped (`powershell -Command "winget list"`).
+pub fn package_manager_read(command: &str) -> bool {
+    package_manager_verb_match(command, PACKAGE_MANAGER_READS, PACMAN_READ_FLAGS)
+}
+
+/// Install / uninstall / upgrade (and peers) for the same managers as
+/// [`package_manager_read`]. A mixed script that both lists and uninstalls
+/// matches here so the outside-sandbox hard step stays on.
+const PACKAGE_MANAGER_WRITES: &[(&str, &[&str])] = &[
+    ("winget", &["install", "uninstall", "upgrade", "remove"]),
+    ("brew", &["install", "uninstall", "reinstall", "upgrade", "remove"]),
+    ("apt", &["install", "remove", "purge", "upgrade", "dist-upgrade", "full-upgrade"]),
+    (
+        "apt-get",
+        &["install", "remove", "purge", "upgrade", "dist-upgrade"],
+    ),
+    ("dnf", &["install", "remove", "erase", "upgrade", "update"]),
+    ("yum", &["install", "remove", "erase", "upgrade", "update"]),
+    ("snap", &["install", "remove", "refresh"]),
+    ("flatpak", &["install", "uninstall", "remove", "update"]),
+    ("scoop", &["install", "uninstall", "update"]),
+    ("choco", &["install", "uninstall", "upgrade"]),
+];
+
+/// pacman flags that change packages (install / remove / upgrade). Exact
+/// tokens only — `-Ss` is a read and must not match `-S`.
+const PACMAN_WRITE_FLAGS: &[&str] = &[
+    "-s", "-sy", "-syy", "-syu", "-syyu", "-su", "-r", "-rn", "-rs", "-rd", "-u",
+];
+
+/// Whether `command` installs, uninstalls, or upgrades via a package manager.
+pub fn package_manager_write(command: &str) -> bool {
+    package_manager_verb_match(command, PACKAGE_MANAGER_WRITES, PACMAN_WRITE_FLAGS)
+}
+
+fn package_manager_verb_match(
+    command: &str,
+    table: &[(&str, &[&str])],
+    pacman_flags: &[&str],
+) -> bool {
+    let words = package_manager_words(command);
+    let mut i = 0;
+    while i < words.len() {
+        let name = package_manager_leaf(&words[i]);
+        if name == "pacman" {
+            if words[i + 1..]
+                .iter()
+                .map(|w| package_manager_leaf(w))
+                .any(|f| pacman_flags.iter().any(|p| f == *p))
+            {
+                return true;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some((_, verbs)) = table.iter().find(|(m, _)| *m == name) {
+            if let Some(verb) = words[i + 1..]
+                .iter()
+                .map(|w| package_manager_leaf(w))
+                .find(|w| !w.is_empty() && !w.starts_with('-') && !w.starts_with('/'))
+            {
+                if verbs.iter().any(|v| *v == verb) {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn package_manager_leaf(w: &str) -> String {
+    let w = w.rsplit(['/', '\\']).next().unwrap_or(w);
+    let w = w
+        .strip_suffix(".exe")
+        .or_else(|| w.strip_suffix(".cmd"))
+        .or_else(|| w.strip_suffix(".bat"))
+        .unwrap_or(w);
+    w.to_ascii_lowercase()
+}
+
+/// Shell-ish words for package-manager detection: splits on whitespace and
+/// common separators, drops quotes. A quoted script
+/// (`powershell -Command "winget list"`) is split again so `winget` and
+/// `list` stay separate tokens.
+fn package_manager_words(command: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let push = |out: &mut Vec<String>, cur: &mut String| {
+        if cur.is_empty() {
+            return;
+        }
+        // Quoted scripts keep spaces until here; flatten so nested
+        // `winget list` is still two words.
+        for part in cur.split_whitespace() {
+            out.push(part.to_string());
+        }
+        cur.clear();
+    };
+    for c in command.chars() {
+        match (quote, c) {
+            (Some(q), c) if c == q => {
+                quote = None;
+                push(&mut out, &mut cur);
+            }
+            (Some(_), c) => cur.push(c),
+            (None, '"' | '\'') => quote = Some(c),
+            (None, c) if c.is_whitespace() || matches!(c, ';' | '|' | '&' | '\n' | '\r' | '`') => {
+                push(&mut out, &mut cur);
+            }
+            (None, c) => cur.push(c),
+        }
+    }
+    push(&mut out, &mut cur);
+    out
 }
 
 /// Heads that raise privileges; no-new-privileges would make them fail.
@@ -632,12 +775,19 @@ pub fn writable_roots(
     let config = config_dir
         .canonicalize()
         .unwrap_or_else(|_| config_dir.to_path_buf());
+    #[cfg(not(windows))]
     let mut wanted: Vec<PathBuf> = vec![
         std::env::temp_dir(),
         PathBuf::from("/tmp"),
         PathBuf::from("/var/tmp"),
         PathBuf::from("/dev"),
     ];
+    #[cfg(windows)]
+    let mut wanted: Vec<PathBuf> = {
+        let ws_temp = windows::workspace_temp_dir(workspace);
+        let _ = std::fs::create_dir_all(&ws_temp);
+        vec![ws_temp]
+    };
     if let Some(home) = home {
         for dir in CACHE_DIRS {
             let path = home.join(dir);

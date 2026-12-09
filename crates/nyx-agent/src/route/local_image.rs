@@ -11,7 +11,7 @@
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::time::{Duration, Instant};
 
 use nyx_core::image_engine as ie;
@@ -386,7 +386,7 @@ pub const RETRY_FAILED: &str = "It failed again with lighter settings, so it mos
 
 /// One `sd-cli` run with `args`, waited out.
 fn draw(cli: &Path, args: &[String], stop: &dyn Fn() -> bool) -> Result<(), String> {
-    let mut cmd = Command::new(cli);
+    let mut cmd = nyx_core::proc_util::command(cli);
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -473,7 +473,7 @@ fn judge(
     let (model, mmproj) = ie::guard_files(models_dir, g).ok_or("The guard's files are missing.")?;
     let port = sidecar::free_loopback_port()?;
     let token = format!("{:x}{:x}", nyx_core::now_ms(), std::process::id());
-    let mut cmd = Command::new(&bin);
+    let mut cmd = nyx_core::proc_util::command(&bin);
     cmd.args(guard_args(&model, &mmproj, port))
         .env("LLAMA_API_KEY", &token)
         .stdin(Stdio::null())
@@ -581,6 +581,7 @@ pub fn guard_body(png: &[u8]) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
 
     #[test]
     fn nothing_is_drawn_without_the_engine_and_the_model_on_disk() {
@@ -886,7 +887,9 @@ mod tests {
         let first = draw(&cli, &args, &|| false).unwrap_err();
         assert!(first.starts_with(ENGINE_STOPPED), "{first}");
         assert!(
-            first.ends_with(": [ERROR] ggml_vulkan: Device memory allocation of size 2147483648 failed."),
+            first.ends_with(
+                ": [ERROR] ggml_vulkan: Device memory allocation of size 2147483648 failed."
+            ),
             "{first}"
         );
         assert!(!out.is_file());

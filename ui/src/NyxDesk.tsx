@@ -15,22 +15,44 @@ import { FRAME_MS, SMOOTH_FRAMES, smoothLevelAt, TALK_HOP, talkHop } from "./lip
 import { Menu, MenuItem } from "./Menu";
 import { useDesktopNyx } from "./useDesktopNyx";
 
-/** Every outfit picture, including gaming (the chat dock leaves that out). */
+/** Every outfit picture, including gaming (the chat dock leaves that out),
+ * fetched when it first shows. */
 const ART = import.meta.glob<string>(["../../brand/nyx/**/*.jpg", "../../brand/nyx-*.jpg"], {
   query: "?url",
   import: "default",
-  eager: true,
 });
 
-export function deskArtUrl(path: string): string | null {
-  return Object.hasOwn(ART, `../../${path}`) ? ART[`../../${path}`] : null;
+export async function deskArtUrl(path: string): Promise<string | null> {
+  const key = `../../${path}`;
+  if (!Object.hasOwn(ART, key)) return null;
+  try {
+    return await ART[key]();
+  } catch {
+    return null;
+  }
+}
+
+function useDeskArtUrl(path: string | undefined): string | null {
+  const [got, setGot] = useState<{ path: string; url: string | null } | null>(null);
+  useEffect(() => {
+    if (!path) return;
+    let live = true;
+    void deskArtUrl(path).then((url) => {
+      if (live) setGot({ path, url });
+    });
+    return () => {
+      live = false;
+    };
+  }, [path]);
+  // The last picture stays up while the next one loads.
+  return path ? (got?.url ?? null) : null;
 }
 
 /** How far a press on her moves before it drags her window. */
 const DRAG_AFTER_PX = 4;
 
 /** Her float (px) and breath (share of her height, and of her width) in
- * styles.css `nyx-desk-bob` and `nyx-desk-breath`. */
+ * nyx-desk.css `nyx-desk-bob` and `nyx-desk-breath`. */
 const FLOAT_PX = 3;
 const BREATH_LIFT = 0.012;
 const BREATH_SWELL = 0.006;
@@ -51,6 +73,7 @@ export function figureReach(r: DesktopNyxHitBox): DesktopNyxHitBox {
 export function NyxDesk() {
   // The dock's wardrobe, Labs and the tray change her too.
   const [state, setState] = useDesktopNyx();
+  const url = useDeskArtUrl(state?.outfitFile);
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
   const artRef = useRef<HTMLDivElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
@@ -180,7 +203,6 @@ export function NyxDesk() {
     return <div className="nyx-desk" aria-label={COMPANION_NAME} />;
   }
 
-  const url = deskArtUrl(state.outfitFile);
   const name = state.companion || COMPANION_NAME;
 
   return (

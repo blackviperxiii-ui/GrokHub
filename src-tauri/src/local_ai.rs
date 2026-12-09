@@ -1,19 +1,23 @@
 //! Settings → Local AI: what Auto picks for this PC (`local_picker::score`),
-//! the model files the user added, the Advanced engine tuning, what hardware
-//! detection could not see, and the tray's state chip. There is no model
-//! picker: Auto picks the model, and a model file the user adds loads when no
-//! downloaded catalog model is there.
+//! the model files the user added, an optional preferred-model pin (empty =
+//! Auto), the Advanced engine tuning, what hardware detection could not see,
+//! and the tray's state chip. Auto is the default: when `preferredModel` is
+//! set, that installed model force-loads, stays loaded, and replaces online
+//! routes until the user returns to Auto.
 //!
 //! Choices live in `local_ai.json` in the GrokHub config folder, the added
-//! files under `ownFiles`. A file from before (with the old Auto / Manual
-//! `mode` and a `localModel.selected` pick) is read by [`load`]: a picked
-//! model file becomes an added file, a catalog pick goes back to Auto, and
-//! tuning saved under Auto is dropped. The `app.json` `localModel` on/off
-//! switch is separate: `local_use` owns it, and the typo tidy (`prompt_tidy`)
-//! only reads it. The game, idle and battery switches and the app lists go to
-//! `local/governor.json`, which the cabin's governor reads.
+//! files under `ownFiles`, the pin under `preferredModel`. A file from before
+//! (with the old Auto / Manual `mode` and a `localModel.selected` pick) is
+//! read by [`load`]: a picked model file becomes an added file, a catalog
+//! pick goes back to Auto, and tuning saved under Auto is dropped. The
+//! `app.json` `localModel` on/off switch is separate: `local_use` owns it, and
+//! the typo tidy (`prompt_tidy`) only reads it. The game, idle and battery
+//! switches and the app lists go to `local/governor.json`, which the cabin's
+//! governor reads.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use nyx_agent::route::{
     local_autoconfig, local_gov, local_live, local_perf, local_sidecar, local_task,
@@ -28,6 +32,9 @@ use serde::{Deserialize, Serialize};
 use crate::local_engine::{self, DraftOffer, DraftProgress, EngineInfo};
 
 pub const FILE: &str = "local_ai.json";
+pub const HARDWARE_CACHE_FILE: &str = "local-ai-hardware-cache.json";
+pub const HARDWARE_CACHE_VERSION: u32 = 1;
+pub const HARDWARE_CACHE_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 
 const CTX_MIN: u32 = 2_048;
 const CTX_MAX: u32 = 131_072;
@@ -87,6 +94,9 @@ pub struct LocalAiConfig {
     pub own_files: Vec<String>,
     /// Third-party model files whose notice the user has read.
     pub notice_seen: Vec<String>,
+    /// Catalog id or `.gguf` path to force-load. Empty string is Auto.
+    #[serde(default)]
+    pub preferred_model: String,
 }
 
 impl Default for LocalAiConfig {
@@ -99,6 +109,7 @@ impl Default for LocalAiConfig {
             manual: Manual::default(),
             own_files: Vec::new(),
             notice_seen: Vec::new(),
+            preferred_model: String::new(),
         }
     }
 }
@@ -147,6 +158,7 @@ impl LocalAiConfig {
         m.deny_apps = app_list(&m.deny_apps);
         self.own_files = paths(&self.own_files);
         self.notice_seen = paths(&self.notice_seen);
+        self.preferred_model = self.preferred_model.trim().to_string();
         self
     }
 
@@ -230,6 +242,19 @@ fn from_old(raw: &serde_json::Value, mut config: LocalAiConfig) -> LocalAiConfig
 
 static SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Last preferred-model load failure shown in Settings until Auto or a retry.
+static MANUAL_LOAD_ERROR: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+fn take_manual_load_error() -> Option<String> {
+    MANUAL_LOAD_ERROR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+fn set_manual_load_error(err: Option<String>) {
+    *MANUAL_LOAD_ERROR.lock().unwrap_or_else(|e| e.into_inner()) = err;
+}
 
 fn write(path: &Path, text: &str) -> Result<(), String> {
     let dir = path.parent().ok_or("no folder for the settings file")?;
@@ -248,12 +273,16 @@ fn write(path: &Path, text: &str) -> Result<(), String> {
 
 /// Hands Advanced choices to the live engine: launch overrides and the idle
 /// unload timeout (`local_perf` for the next start, the running sidecar at once).
+/// A preferred model keeps Keep loaded on across restarts of this process.
 pub fn apply(config: &LocalAiConfig) {
     local_autoconfig::set_overrides(config.overrides());
     let secs = config.idle_unload_secs();
     local_perf::set_idle_unload_secs(Some(secs));
     local_sidecar::set_idle_unload_secs(secs);
     local_sidecar::set_auto_switch_too_slow(config.auto_switch_too_slow);
+    if !config.preferred_model.trim().is_empty() {
+        local_sidecar::set_keep_loaded(true);
+    }
 }
 
 fn save_locked(config_dir: &Path, config: &LocalAiConfig) -> Result<(), String> {
@@ -278,15 +307,17 @@ pub fn save(config_dir: &Path, config: &LocalAiConfig) -> Result<(), String> {
 }
 
 /// Which reader found the GPUs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GpuReader {
     NvidiaSmi,
+    /// Linux DRM or the Windows display-adapter registry.
+    Platform,
     Vulkan,
     None,
 }
 
 /// One hardware read. `None` is a reading that failed.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Machine {
     pub gpus: Vec<Gpu>,
     pub reader: GpuReader,
@@ -299,24 +330,293 @@ pub struct Machine {
     pub ram_speed_mhz: Option<u32>,
 }
 
+/// Stable GPU identity fields used to detect hardware/driver changes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GpuFingerprint {
+    pub name: String,
+    pub driver: String,
+    pub vram_mb: u64,
+}
+
+/// Cheap hardware fingerprint stored alongside the cached machine profile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HardwareFingerprint {
+    pub gpus: Vec<GpuFingerprint>,
+    pub ram_mb: Option<u64>,
+}
+
+impl HardwareFingerprint {
+    pub fn from_gpus_ram(gpus: &[Gpu], ram_mb: Option<u64>) -> Self {
+        Self {
+            gpus: gpus
+                .iter()
+                .map(|g| GpuFingerprint {
+                    name: g.name.clone(),
+                    driver: g.driver.clone(),
+                    vram_mb: g.vram_mb,
+                })
+                .collect(),
+            ram_mb,
+        }
+    }
+
+    pub fn from_machine(machine: &Machine) -> Self {
+        Self::from_gpus_ram(&machine.gpus, machine.ram_mb)
+    }
+}
+
+/// On-disk + in-memory cached hardware profile so opening Local AI doesn't rescan.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CachedHardware {
+    pub version: u32,
+    pub scanned_at_ms: u64,
+    pub fingerprint: HardwareFingerprint,
+    pub machine: Machine,
+}
+
+static HARDWARE_MEM_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedHardware>>> = OnceLock::new();
+static BG_RESCANS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+
+fn mem_cache() -> &'static Mutex<HashMap<PathBuf, CachedHardware>> {
+    HARDWARE_MEM_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn bg_rescans() -> &'static Mutex<HashSet<PathBuf>> {
+    BG_RESCANS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+pub fn hardware_cache_path(config_dir: &Path) -> PathBuf {
+    config_dir.join(HARDWARE_CACHE_FILE)
+}
+
+fn read_disk_cache(config_dir: &Path) -> Option<CachedHardware> {
+    let raw = std::fs::read_to_string(hardware_cache_path(config_dir)).ok()?;
+    let cached: CachedHardware = serde_json::from_str(&raw).ok()?;
+    (cached.version == HARDWARE_CACHE_VERSION).then_some(cached)
+}
+
+fn write_cache(config_dir: &Path, entry: &CachedHardware) {
+    {
+        let mut guard = mem_cache().lock().unwrap_or_else(|e| e.into_inner());
+        guard.insert(config_dir.to_path_buf(), entry.clone());
+    }
+    let _ = std::fs::create_dir_all(config_dir);
+    let path = hardware_cache_path(config_dir);
+    if let Ok(json) = serde_json::to_string_pretty(entry) {
+        let tmp = config_dir.join(format!("{HARDWARE_CACHE_FILE}.tmp"));
+        if std::fs::write(&tmp, &json).is_ok() && std::fs::rename(&tmp, &path).is_ok() {
+            return;
+        }
+        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::write(&path, json);
+    }
+}
+
+fn load_cached_hardware(config_dir: &Path) -> Option<CachedHardware> {
+    if let Some(hit) = mem_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(config_dir)
+        .filter(|c| c.version == HARDWARE_CACHE_VERSION)
+        .cloned()
+    {
+        return Some(hit);
+    }
+    let disk = read_disk_cache(config_dir)?;
+    mem_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(config_dir.to_path_buf(), disk.clone());
+    Some(disk)
+}
+
+/// Drops both in-memory and on-disk cached hardware for `config_dir`.
+pub fn invalidate_hardware_cache(config_dir: &Path) {
+    mem_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(config_dir);
+    let _ = std::fs::remove_file(hardware_cache_path(config_dir));
+}
+
+/// Invalidates the hardware cache when an error indicates VRAM exhaustion or a
+/// model-load failure that may stem from a stale GPU/driver profile.
+pub fn maybe_invalidate_on_load_error(config_dir: &Path, err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    let vram_or_load = lower.contains("vram")
+        || lower.contains("out of memory")
+        || lower.contains("not enough memory")
+        || lower.contains("oom")
+        || lower.contains("cudamalloc")
+        || lower.contains("failed to load")
+        || lower.contains("vulkan");
+    if vram_or_load {
+        invalidate_hardware_cache(config_dir);
+        true
+    } else {
+        false
+    }
+}
+
+/// Returns a cached [`Machine`] immediately if present, scheduling a non-blocking
+/// background refresh once per `config_dir` when older than [`HARDWARE_CACHE_TTL_MS`].
+pub(crate) fn cached_machine_with(
+    config_dir: &Path,
+    now_ms: u64,
+    mut full_scan: impl FnMut() -> Machine,
+    mut schedule_bg: impl FnMut(),
+) -> Machine {
+    if let Some(cached) = load_cached_hardware(config_dir) {
+        if now_ms.saturating_sub(cached.scanned_at_ms) >= HARDWARE_CACHE_TTL_MS {
+            let mut active = bg_rescans().lock().unwrap_or_else(|e| e.into_inner());
+            if active.insert(config_dir.to_path_buf()) {
+                drop(active);
+                schedule_bg();
+            }
+        }
+        return cached.machine;
+    }
+    let machine = full_scan();
+    let entry = CachedHardware {
+        version: HARDWARE_CACHE_VERSION,
+        scanned_at_ms: now_ms,
+        fingerprint: HardwareFingerprint::from_machine(&machine),
+        machine: machine.clone(),
+    };
+    write_cache(config_dir, &entry);
+    machine
+}
+
+/// Reads cached hardware profile from memory/disk or scans once on cache miss.
+pub fn cached_machine(config_dir: &Path) -> Machine {
+    cached_machine_with(
+        config_dir,
+        nyx_core::now_ms(),
+        || read_machine(config_dir),
+        || {
+            let dir_bg = config_dir.to_path_buf();
+            std::thread::spawn(move || {
+                let _ = force_rescan_machine(&dir_bg);
+                bg_rescans()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&dir_bg);
+            });
+        },
+    )
+}
+
+/// Forces an immediate full hardware rescan and updates both caches.
+pub fn force_rescan_machine(config_dir: &Path) -> Machine {
+    let machine = read_machine(config_dir);
+    let entry = CachedHardware {
+        version: HARDWARE_CACHE_VERSION,
+        scanned_at_ms: nyx_core::now_ms(),
+        fingerprint: HardwareFingerprint::from_machine(&machine),
+        machine: machine.clone(),
+    };
+    write_cache(config_dir, &entry);
+    machine
+}
+
+/// Checks whether the cache is missing, expired, or has a different fingerprint;
+/// runs `full_scan` only when needed. Returns `true` if a rescan ran.
+pub(crate) fn check_fingerprint_with(
+    config_dir: &Path,
+    now_ms: u64,
+    read_fp: impl FnOnce() -> HardwareFingerprint,
+    full_scan: impl FnOnce() -> Machine,
+) -> bool {
+    let Some(cached) = load_cached_hardware(config_dir) else {
+        let machine = full_scan();
+        let entry = CachedHardware {
+            version: HARDWARE_CACHE_VERSION,
+            scanned_at_ms: now_ms,
+            fingerprint: HardwareFingerprint::from_machine(&machine),
+            machine,
+        };
+        write_cache(config_dir, &entry);
+        return true;
+    };
+    let stale = now_ms.saturating_sub(cached.scanned_at_ms) >= HARDWARE_CACHE_TTL_MS;
+    if !stale && read_fp() == cached.fingerprint {
+        return false;
+    }
+    let machine = full_scan();
+    let entry = CachedHardware {
+        version: HARDWARE_CACHE_VERSION,
+        scanned_at_ms: now_ms,
+        fingerprint: HardwareFingerprint::from_machine(&machine),
+        machine,
+    };
+    write_cache(config_dir, &entry);
+    true
+}
+
+fn read_cheap_fingerprint() -> HardwareFingerprint {
+    let unified = cfg!(all(target_os = "macos", target_arch = "aarch64"));
+    let gpus = if unified {
+        Vec::new()
+    } else {
+        read_gpus().0
+    };
+    HardwareFingerprint::from_gpus_ram(&gpus, ram_mb())
+}
+
+/// Runs the lightweight startup fingerprint check off the UI thread.
+pub fn check_fingerprint_at_startup(config_dir: &Path) -> bool {
+    check_fingerprint_with(
+        config_dir,
+        nyx_core::now_ms(),
+        read_cheap_fingerprint,
+        || read_machine(config_dir),
+    )
+}
+
 impl Machine {
     /// The picker's view. Integrated GPUs share RAM and are left out; a disk
     /// that couldn't be read never hides a model.
     pub fn profile(&self) -> Profile {
+        let discrete: Vec<&Gpu> = self
+            .gpus
+            .iter()
+            .filter(|g| g.discrete() && g.vram_mb > 0)
+            .collect();
+        let main = discrete.iter().copied().max_by_key(|g| g.vram_mb);
+        let amd_windows = cfg!(windows)
+            && main.is_some_and(|g| g.vendor == lp::GpuVendor::Amd);
         Profile {
-            gpus_vram_mb: self
-                .gpus
-                .iter()
-                .filter(|g| !g.integrated && !g.unified && g.vram_mb > 0)
-                .map(|g| g.vram_mb)
-                .collect(),
+            gpus_vram_mb: discrete.iter().map(|g| g.vram_mb).collect(),
             unified: self.unified,
             ram_mb: self.ram_mb.unwrap_or(0),
             free_disk_mb: self.free_disk_mb.unwrap_or(u64::MAX),
             simd: self.simd,
             llama_build: self.llama_build,
+            gpu_name: main.map(|g| g.name.clone()).unwrap_or_default(),
+            amd_windows,
         }
     }
+}
+
+/// The speed tests' machine key for this reading, the same one the engine
+/// files its first-load measurement under: the live hardware profile's when
+/// there is one, else the one this reading gives.
+pub fn bench_machine_key(m: &Machine) -> String {
+    bench_key_from(m, nyx_agent::route::local_autoconfig::profile().as_ref())
+}
+
+fn bench_key_from(m: &Machine, live: Option<&lp::LocalProfile>) -> String {
+    if let Some(p) = live {
+        return nyx_agent::route::local_bench::machine_key_for_profile(p);
+    }
+    let main = m.gpus.iter().max_by_key(|g| g.vram_mb);
+    nyx_agent::route::local_bench::machine_key(
+        main.map_or("cpu", |g| g.name.as_str()),
+        m.gpus.iter().map(|g| g.vram_mb).sum(),
+        m.ram_mb.unwrap_or(0),
+        m.disk_kind,
+    )
 }
 
 /// What detection couldn't see, in words. `env` reads environment variables.
@@ -329,7 +629,7 @@ pub fn limits(m: &Machine, os: &str, env: &dyn Fn(&str) -> Option<String>) -> Ve
     match (m.reader, blind_card) {
         _ if m.unified => {}
         (GpuReader::None, _) => out.push(
-            "No GPU reader found (nvidia-smi or vulkaninfo), so models are sized for RAM.".into(),
+            "No GPU reader found (nvidia-smi, the OS display list, or vulkaninfo), so models are sized for RAM.".into(),
         ),
         (GpuReader::Vulkan, Some(g)) => out.push(format!(
             "Vulkan found {} but can't read its memory, so models are sized for RAM.",
@@ -440,7 +740,7 @@ fn row(p: &Profile, x: &Pick, bench: &BenchCache) -> ModelRow {
     ModelRow {
         id: m.id.into(),
         name: m.name.into(),
-        size: ls::size_label(m.download_mb),
+        size: ls::size_label(ls::total_download_mb(m)),
         quant: m.quant.into(),
         ctx: m.ctx_default,
         tok_s: speed(p, m, bench),
@@ -460,7 +760,7 @@ pub fn file_row(path: &Path, bytes: u64, source: &'static str, seen: &[String]) 
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let third_party = !ls::local_models().iter().any(|m| m.file == name);
+    let third_party = !ls::local_models().iter().any(|m| m.owns_file(&name));
     let abliterated = ls::file_is_uncensored(&name);
     let shown = path.display().to_string();
     FileRow {
@@ -479,7 +779,10 @@ pub fn file_row(path: &Path, bytes: u64, source: &'static str, seen: &[String]) 
 
 fn file_row_from(f: &FoundModel, seen: &[String]) -> FileRow {
     let mut r = file_row(&f.path, f.bytes, source_name(f.source), seen);
-    r.blocked = f.blocked.clone();
+    r.blocked = f
+        .blocked
+        .as_deref()
+        .map(nyx_core::gguf_scan::friendly_scan_reason);
     r
 }
 
@@ -600,6 +903,14 @@ pub fn status(
     }
 }
 
+/// One installed model the Settings selector can pin.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelChoice {
+    pub id: String,
+    pub name: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LocalAiView {
@@ -622,6 +933,17 @@ pub struct LocalAiView {
     pub local_use: crate::local_use::LocalUseView,
     /// Tidy typos on this computer.
     pub tidy: crate::prompt_tidy::TidyView,
+    /// Installed models for the preferred-model selector.
+    pub model_choices: Vec<ModelChoice>,
+    /// Short name for the forced-mode chip when preferred is set.
+    pub forced_label: Option<String>,
+    /// Last failed preferred-model load; cleared on Auto or a good load.
+    pub load_error: Option<String>,
+    /// Preferred model is loading right now.
+    pub loading_model: bool,
+    /// Quiet badge when this weak client borrows a paired host's GPU.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_gpu: Option<crate::hub_join::HostGpuBadge>,
 }
 
 /// The running-model rows and their two controls.
@@ -679,31 +1001,48 @@ pub fn unload_now(config_dir: &Path) -> LocalAiView {
     refreshed(config_dir)
 }
 
+/// Pin `preferred` (catalog id or path) or clear it for Auto. A pin force-loads
+/// immediately, keeps the model loaded, and turns Local AI on. A failed load
+/// keeps the choice and surfaces [`LocalAiView::load_error`] with no online
+/// fallback.
+pub fn set_preferred(config_dir: &Path, preferred: &str) -> Result<LocalAiView, String> {
+    let preferred = preferred.trim().to_string();
+    let mut config = load(config_dir).clamped(max_threads());
+    config.preferred_model = preferred.clone();
+    save(config_dir, &config)?;
+    local_sidecar::clear_paths_cache();
+    if preferred.is_empty() {
+        set_manual_load_error(None);
+        return Ok(refreshed(config_dir));
+    }
+    if !crate::local_use::is_on(config_dir) {
+        crate::local_use::set(config_dir, true)?;
+    }
+    local_sidecar::set_keep_loaded(true);
+    match local_sidecar::ensure_global(config_dir) {
+        Ok(()) => set_manual_load_error(None),
+        Err(err) => {
+            maybe_invalidate_on_load_error(config_dir, &err);
+            set_manual_load_error(Some(err));
+        }
+    }
+    Ok(refreshed(config_dir))
+}
+
+#[cfg(unix)]
 fn run(cmd: &str, args: &[&str]) -> Option<String> {
     nyx_agent::device::run(cmd, args)
 }
 
 pub(crate) fn read_gpus() -> (Vec<Gpu>, GpuReader) {
-    let nvidia = run(
-        "nvidia-smi",
-        &[
-            "--query-gpu=name,memory.total,memory.free,driver_version",
-            "--format=csv,noheader,nounits",
-        ],
-    )
-    .map(|s| lp::parse_nvidia_smi_all(&s))
-    .unwrap_or_default();
-    if !nvidia.is_empty() {
-        return (nvidia, GpuReader::NvidiaSmi);
-    }
-    let vulkan = run("vulkaninfo", &["--summary"])
-        .map(|s| lp::parse_vulkan_summary(&s))
-        .unwrap_or_default();
-    if vulkan.is_empty() {
-        (vulkan, GpuReader::None)
-    } else {
-        (vulkan, GpuReader::Vulkan)
-    }
+    let (gpus, source) = nyx_agent::device::read_gpus();
+    let reader = match source {
+        nyx_agent::device::GpuSource::NvidiaSmi => GpuReader::NvidiaSmi,
+        nyx_agent::device::GpuSource::Platform => GpuReader::Platform,
+        nyx_agent::device::GpuSource::Vulkan => GpuReader::Vulkan,
+        nyx_agent::device::GpuSource::None => GpuReader::None,
+    };
+    (gpus, reader)
 }
 
 #[cfg(target_os = "linux")]
@@ -757,8 +1096,9 @@ pub(crate) fn existing(dir: &Path) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// Reads this machine: GPUs (nvidia-smi, else Vulkan), RAM, free disk under
-/// the models folder, SIMD and the pinned engine build. Runs commands.
+/// Reads this machine: GPUs (`nvidia-smi`, else DRM / Windows registry, else
+/// Vulkan), RAM, free disk under the models folder, SIMD and the pinned
+/// engine build. Runs commands.
 pub fn read_machine(config_dir: &Path) -> Machine {
     let unified = cfg!(all(target_os = "macos", target_arch = "aarch64"));
     let (gpus, reader) = if unified {
@@ -832,7 +1172,8 @@ fn found_models(config_dir: &Path) -> Vec<FoundModel> {
                 .unwrap_or_default();
             let why = nyx_core::gguf_scan::scan_file(&p)
                 .err()
-                .unwrap_or_else(|| "Blocked: quarantined model file.".into());
+                .map(|w| nyx_core::gguf_scan::friendly_scan_reason(&w))
+                .unwrap_or_else(|| "This quarantined model file failed the safety check.".into());
             out.push(FoundModel {
                 name,
                 path: p,
@@ -879,17 +1220,50 @@ fn with_files_added_since(config_dir: &Path, mut page: LocalAiConfig) -> LocalAi
     page
 }
 
-/// Everything the page shows. Runs the hardware readers.
+/// Everything the page shows. Uses the cached hardware profile when fresh.
 pub fn view(config_dir: &Path) -> LocalAiView {
+    let machine = cached_machine(config_dir);
+    view_for_machine(config_dir, &machine)
+}
+
+/// Re-runs the full hardware scan, updates the cache, and rebuilds the view.
+pub fn rescan(config_dir: &Path) -> LocalAiView {
+    let machine = force_rescan_machine(config_dir);
+    let v = view_for_machine(config_dir, &machine);
+    refresh_tray(&v.status);
+    v
+}
+
+fn view_for_machine(config_dir: &Path, machine: &Machine) -> LocalAiView {
+    let found = found_models(config_dir);
+    let set_up = local_sidecar::resolve_paths(config_dir).is_some();
+    view_with(
+        config_dir,
+        machine,
+        &found,
+        local_engine::engine_info(config_dir),
+        set_up,
+        |selected| local_engine::draft_offer(config_dir, selected),
+        local_engine::draft_offers(config_dir),
+    )
+}
+
+fn view_with(
+    config_dir: &Path,
+    machine: &Machine,
+    found: &[FoundModel],
+    engine: EngineInfo,
+    set_up: bool,
+    draft_offer: impl FnOnce(&str) -> Option<DraftOffer>,
+    draft_offers: Vec<DraftOffer>,
+) -> LocalAiView {
     let config = load(config_dir).clamped(max_threads());
     note_shown(config_dir, &config.own_files);
     // A restart must still honor Advanced: apply before the page is painted.
     apply(&config);
-    let machine = read_machine(config_dir);
     let p = machine.profile();
-    let bench = BenchCache::load(config_dir);
-    let picker = picker(&p, &bench, &found_models(config_dir), &config);
-    let set_up = local_sidecar::resolve_paths(config_dir).is_some();
+    let bench = BenchCache::load_for(config_dir, &bench_machine_key(machine));
+    let picker = picker(&p, &bench, found, &config);
     let mut status = status(
         &p,
         &picker,
@@ -902,13 +1276,33 @@ pub fn view(config_dir: &Path) -> LocalAiView {
     if let Some(notice) = local_gov::notice().filter(|_| set_up && status.state != "Off") {
         status.reason = format!("{}. {notice}", status.reason);
     }
-    let selected = picker.selected.as_str();
+    let draft_offer = draft_offer(picker.selected.as_str());
     let env = |k: &str| std::env::var(k).ok();
+    let model_choices = local_sidecar::model_choices(config_dir)
+        .into_iter()
+        .map(|c| ModelChoice {
+            id: c.id,
+            name: c.name,
+        })
+        .collect();
+    let forced_label = local_sidecar::preferred_label(config_dir);
+    let loading_model = matches!(
+        local_sidecar::runtime(config_dir),
+        local_sidecar::Runtime::Loading
+    );
+    let load_error = if config.preferred_model.trim().is_empty() {
+        None
+    } else {
+        take_manual_load_error().or_else(|| match local_sidecar::runtime(config_dir) {
+            local_sidecar::Runtime::Error(why) => Some(why),
+            _ => None,
+        })
+    };
     LocalAiView {
-        limits: limits(&machine, std::env::consts::OS, &env),
-        engine: local_engine::engine_info(config_dir),
-        draft_offer: local_engine::draft_offer(config_dir, selected),
-        draft_offers: local_engine::draft_offers(config_dir),
+        limits: limits(machine, std::env::consts::OS, &env),
+        engine,
+        draft_offer,
+        draft_offers,
         draft_progress: local_engine::draft_progress(),
         running: running(config_dir, crate::local_use::is_on(config_dir)),
         local_use: crate::local_use::view(config_dir),
@@ -917,6 +1311,11 @@ pub fn view(config_dir: &Path) -> LocalAiView {
         status,
         picker,
         max_threads: max_threads(),
+        model_choices,
+        forced_label,
+        load_error,
+        loading_model,
+        host_gpu: crate::hub_join::current_host_gpu_badge(),
     }
 }
 
@@ -952,7 +1351,11 @@ pub fn speed_test(config_dir: &Path) -> Result<String, String> {
     if local_sidecar::resolve_paths(config_dir).is_none() {
         return Err("Set up a local engine and model first, then run the speed test.".into());
     }
-    nyx_agent::route::local_bench::run_for_ui()
+    let result = nyx_agent::route::local_bench::run_for_ui();
+    if let Err(err) = &result {
+        maybe_invalidate_on_load_error(config_dir, err);
+    }
+    result
 }
 
 /// Why the speed test won't run while Use Local AI on this computer is off.
@@ -961,7 +1364,16 @@ pub const SPEED_TEST_LOCAL_OFF: &str =
 
 /// Saves the page's choices, clamped, and reads the page again.
 pub fn save_view(config_dir: &Path, config: LocalAiConfig) -> Result<LocalAiView, String> {
-    let before = local_sidecar::find_model(config_dir);
+    save_view_with(config_dir, config, true, refreshed)
+}
+
+fn save_view_with(
+    config_dir: &Path,
+    config: LocalAiConfig,
+    watch_model_change: bool,
+    refresh: impl FnOnce(&Path) -> LocalAiView,
+) -> Result<LocalAiView, String> {
+    let before = watch_model_change.then(|| local_sidecar::find_model(config_dir));
     {
         let _held = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let config = with_files_added_since(config_dir, config);
@@ -969,10 +1381,53 @@ pub fn save_view(config_dir: &Path, config: LocalAiConfig) -> Result<LocalAiView
     }
     // A newly added (or removed) model file loads on the next request, not
     // after a restart.
-    if local_sidecar::find_model(config_dir) != before {
+    if let Some(before) = before
+        && local_sidecar::find_model(config_dir) != before
+    {
         local_sidecar::stop_global();
     }
-    Ok(refreshed(config_dir))
+    Ok(refresh(config_dir))
+}
+
+#[cfg(test)]
+pub(crate) fn view_isolated(config_dir: &Path) -> LocalAiView {
+    let machine = Machine {
+        gpus: Vec::new(),
+        reader: GpuReader::None,
+        unified: false,
+        ram_mb: Some(16_384),
+        free_disk_mb: Some(100_000),
+        simd: CpuSimd::Avx2,
+        llama_build: None,
+        disk_kind: lp::DiskKind::Unknown,
+        ram_speed_mhz: None,
+    };
+    let engine = EngineInfo {
+        state: "missing".into(),
+        version: String::new(),
+        size_label: String::new(),
+        hint: String::new(),
+        button: String::new(),
+        progress: None,
+        error: None,
+    };
+    view_with(
+        config_dir,
+        &machine,
+        &[],
+        engine,
+        false,
+        |_| None,
+        Vec::new(),
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn save_view_isolated(
+    config_dir: &Path,
+    config: LocalAiConfig,
+) -> Result<LocalAiView, String> {
+    save_view_with(config_dir, config, false, view_isolated)
 }
 
 /// Reset Advanced: the tuning and app lists go back to the defaults; the
@@ -1009,12 +1464,13 @@ pub fn tray_label(status: &Status) -> String {
 
 pub const TRAY_CHECKING: &str = "Local AI: checking…";
 
-/// Keeps the tray's state line so a save can update it, and fills it in off
-/// the main thread (the hardware read runs commands).
+/// Keeps the tray's state line so a save can update it, and verifies the
+/// hardware fingerprint once at startup off the main thread.
 #[cfg(desktop)]
 pub fn start_tray(item: tauri::menu::MenuItem<tauri::Wry>, config_dir: PathBuf) {
     if TRAY_ITEM.set(item).is_ok() {
         std::thread::spawn(move || {
+            check_fingerprint_at_startup(&config_dir);
             refreshed(&config_dir);
         });
     }

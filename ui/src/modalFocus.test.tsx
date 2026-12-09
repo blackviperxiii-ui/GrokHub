@@ -1,8 +1,8 @@
 import "@testing-library/jest-dom/vitest";
-import { useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Capabilities, FixView } from "./api";
 import type { AutoReply } from "./autoSetupApi";
 import type { OnboardAct, OnboardReply } from "./onboardApi";
@@ -43,6 +43,7 @@ import { OnboardStage } from "./GetToKnowYou";
 import { Palette } from "./Palette";
 import { FixWindow } from "./PulseFix";
 import { Shortcuts } from "./Shortcuts";
+import { modalTabStops, useModalFocus } from "./ui";
 
 const CAPS: Capabilities = {
   desktopControl: false,
@@ -69,17 +70,41 @@ const WELCOME: AutoReply = {
   said: null,
 };
 
-/** A page with a button that opens the window, and one more behind it. */
+/** App chrome with a button that opens the window; the window portals beside it. */
 function Host({ dialog }: { dialog: (close: () => void) => ReactNode }) {
   const [open, setOpen] = useState(false);
   return (
-    <div>
-      <button type="button">before</button>
-      <button type="button" onClick={() => setOpen(true)}>
-        opener
-      </button>
+    <>
+      <div data-app-root>
+        <button type="button">before</button>
+        <button type="button" onClick={() => setOpen(true)}>
+          opener
+        </button>
+        <button type="button">behind</button>
+      </div>
       {open && dialog(() => setOpen(false))}
-      <button type="button">behind</button>
+    </>
+  );
+}
+
+function FixtureModal({
+  onClose,
+  children,
+}: {
+  onClose: () => void;
+  children?: ReactNode;
+}) {
+  const box = useRef<HTMLDivElement>(null);
+  useModalFocus(box, true, undefined, onClose);
+  useEffect(() => {
+    box.current?.querySelector<HTMLElement>("button, summary, [contenteditable], audio")?.focus();
+  }, []);
+  return (
+    <div ref={box} role="dialog" aria-modal="true" aria-label="Fixture">
+      {children}
+      <button type="button" onClick={onClose}>
+        Close
+      </button>
     </div>
   );
 }
@@ -92,7 +117,7 @@ const WINDOWS: [string, (close: () => void) => ReactNode, string, string][] = [
   ["PC health options", (c) => <FixWindow id="gpu-hot" label="GPU ran hot" onAsk={() => {}} onClose={c} />, "Close", "Ask"],
   ["Command palette", (c) => <Palette caps={CAPS} onPick={() => {}} onClose={c} />, "Search pages and commands", "Close"],
   ["Keyboard shortcuts", (c) => <Shortcuts keys={[{ keys: "Ctrl+K", action: "Command palette" }]} onClose={c} />, "Close", "Close"],
-  ["First run", (c) => <FirstRun reply={WELCOME} act={(a) => a.act === "finish" && c()} />, "Make things bigger", "Just set it up"],
+  ["First run", (c) => <FirstRun reply={WELCOME} act={(a) => a.act === "finish" && c()} />, "Make things bigger", "Get started"],
   ["Get to know you", () => <OnboardStage after />, "Skip for now", "Start"],
 ];
 
@@ -213,4 +238,116 @@ describe("a window over the page", () => {
     expect(focus.mock.calls).toEqual([[{ preventScroll: true }]]);
     expect(opener).toHaveFocus();
   });
+
+  it("marks the app root inert so controls outside the window are not reachable", async () => {
+    render(<Host dialog={(c) => <ClearChatDialog onConfirm={c} onClose={c} />} />);
+    const opener = screen.getByRole("button", { name: "opener" });
+    const behind = screen.getByRole("button", { name: "behind" });
+    await userEvent.click(opener);
+    const root = document.querySelector<HTMLElement>("[data-app-root]");
+    await waitFor(() => expect(root).toHaveAttribute("inert"));
+    expect(behind.closest("[inert]")).toBe(root);
+    await userEvent.keyboard("{Escape}");
+    await waitFor(() => expect(root).not.toHaveAttribute("inert"));
+    expect(opener).toHaveFocus();
+  });
+
+  it("nested windows: only the top one is interactive; closing restores inert on the app root alone", async () => {
+    function Nested() {
+      const [clearOpen, setClearOpen] = useState(true);
+      const [palette, setPalette] = useState(false);
+      return (
+        <>
+          <div data-app-root>
+            <button type="button">behind</button>
+          </div>
+          {clearOpen && (
+            <ClearChatDialog onConfirm={() => setPalette(true)} onClose={() => setClearOpen(false)} />
+          )}
+          {palette && <Palette caps={CAPS} onPick={() => {}} onClose={() => setPalette(false)} />}
+        </>
+      );
+    }
+    render(<Nested />);
+    const root = document.querySelector<HTMLElement>("[data-app-root]");
+    const clear = await screen.findByRole("alertdialog", { name: "Clear this chat?" });
+    await waitFor(() => expect(root).toHaveAttribute("inert"));
+    await userEvent.click(screen.getByRole("button", { name: "Clear chat" }));
+    const palette = await screen.findByRole("dialog", { name: "Command palette" });
+    await waitFor(() => expect(clear).toHaveAttribute("inert"));
+    expect(root).toHaveAttribute("inert");
+    expect(palette).not.toHaveAttribute("inert");
+    for (let i = 0; i < 4; i++) {
+      await userEvent.tab();
+      expect(palette).toContainElement(document.activeElement as HTMLElement);
+    }
+    await userEvent.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Command palette" })).toBeNull());
+    expect(screen.getByRole("alertdialog", { name: "Clear this chat?" })).not.toHaveAttribute("inert");
+    expect(root).toHaveAttribute("inert");
+    await userEvent.keyboard("{Escape}");
+    await waitFor(() => expect(document.querySelector('[aria-modal="true"]')).toBeNull());
+    expect(root).not.toHaveAttribute("inert");
+  });
+
+  it("Tabs through summary, audio[controls], and contenteditable in that order", async () => {
+    render(
+      <Host
+        dialog={(c) => (
+          <FixtureModal onClose={c}>
+            <details>
+              <summary>More</summary>
+              <p>hidden</p>
+            </details>
+            <audio controls tabIndex={0} src="data:audio/wav;base64,AA==" />
+            <div contentEditable="true" tabIndex={0} suppressContentEditableWarning>
+              note
+            </div>
+          </FixtureModal>
+        )}
+      />,
+    );
+    await userEvent.click(screen.getByRole("button", { name: "opener" }));
+    const box = await waitFor(() => {
+      const found = document.querySelector<HTMLElement>('[aria-label="Fixture"]');
+      expect(found).not.toBeNull();
+      return found as HTMLElement;
+    });
+    const stops = modalTabStops(box);
+    expect(stops.map((s) => s.tagName.toLowerCase())).toEqual(["summary", "audio", "div", "button"]);
+    expect(stops[2]).toHaveAttribute("contenteditable", "true");
+    stops[0].focus();
+    expect(stops[0]).toHaveFocus();
+    await userEvent.tab();
+    expect(stops[1]).toHaveFocus();
+    await userEvent.tab();
+    expect(stops[2]).toHaveFocus();
+  });
+
+  it("Lightbox Escape uses one shared modal keydown listener", async () => {
+    const docKeys: EventListener[] = [];
+    const winKeys: EventListener[] = [];
+    const docAdd = document.addEventListener.bind(document);
+    const winAdd = window.addEventListener.bind(window);
+    vi.spyOn(document, "addEventListener").mockImplementation((type, fn, opts) => {
+      if (type === "keydown") docKeys.push(fn as EventListener);
+      return docAdd(type, fn as EventListener, opts);
+    });
+    vi.spyOn(window, "addEventListener").mockImplementation((type, fn, opts) => {
+      if (type === "keydown") winKeys.push(fn as EventListener);
+      return winAdd(type, fn as EventListener, opts);
+    });
+    render(<Host dialog={(c) => <Lightbox src="data:image/png;base64,AA==" name="a.png" onClose={c} />} />);
+    await userEvent.click(screen.getByRole("button", { name: "opener" }));
+    await waitFor(() => expect(document.querySelector('[aria-modal="true"]')).not.toBeNull());
+    expect(winKeys).toHaveLength(0);
+    expect(docKeys).toHaveLength(1);
+    await userEvent.keyboard("{Escape}");
+    await waitFor(() => expect(document.querySelector('[aria-modal="true"]')).toBeNull());
+    expect(screen.getByRole("button", { name: "opener" })).toHaveFocus();
+  });
+});
+
+afterEach(() => {
+  document.querySelectorAll("[data-app-root][inert]").forEach((el) => el.removeAttribute("inert"));
 });

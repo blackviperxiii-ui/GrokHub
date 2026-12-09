@@ -1,1 +1,0 @@
-- Shell: decompose `src-tauri/src/lib.rs` into domain `src-tauri/src/commands/` submodules (`code`, `connectors`, `games`, `imagine`, `memory`, `models`, `pc`, `privacy`, `pulse`, `skills`), remove dead `storage_change` command, and update parity tests and sync-command baseline.

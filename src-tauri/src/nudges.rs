@@ -96,7 +96,7 @@ const PROBE_CAP: u64 = 4 * 1024 * 1024;
 /// `timeout`. The shared bounded runner does the waiting and the stop.
 #[cfg(target_os = "linux")]
 fn probe(cmd: &str, args: &[&str], timeout: std::time::Duration) -> Option<String> {
-    let mut command = std::process::Command::new(cmd);
+    let mut command = nyx_core::proc_util::command(cmd);
     command.args(args);
     nyx_core::proc_util::output_within(&mut command, timeout, PROBE_CAP)
 }

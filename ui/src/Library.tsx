@@ -1,15 +1,18 @@
-import { useEffect, useEffectEvent, useRef, useState, type CSSProperties } from "react";
+import { useEffect, useEffectEvent, useRef, useState, type CSSProperties, type RefObject } from "react";
+import { FileStack, Images } from "lucide-react";
 import {
   battlenetOpenFolder,
   battlenetPlay,
   chatMedia,
   chatPicture,
+  chatPictureThumb,
   getBattlenet,
   getImagine,
   getLibrary,
   getMission,
   imagineCancel,
   imagineImage,
+  imagineThumb,
   libraryCover,
   libraryPlay,
   listChatArtifacts,
@@ -25,6 +28,7 @@ import {
   type Mission,
 } from "./api";
 import { Lightbox } from "./FeedCard";
+import { copyText } from "./features/clipboard/copyText";
 import { FluidGrid, PageShell, SplitPane } from "./LayoutPrimitives";
 import { useModalFocus } from "./ui";
 import { GameCompanion, type CompanionTarget } from "./GameCompanion";
@@ -59,6 +63,7 @@ export const NO_STEAM = "Steam isn't installed on this computer, or its library 
 export const NO_GAMES = "No Steam or Battle.net games are installed yet.";
 export const NO_MATCH = "No games match.";
 export const NO_OBJECTIVE = "No open mission names a game yet.";
+export const GALLERY_PAGE_SIZE = 60;
 export const CREATIONS_EMPTY =
   "Nothing saved yet. Images and videos you save from Chat, and living wall covers, show up here.";
 export const ARTIFACTS_EMPTY =
@@ -209,22 +214,14 @@ function Art({
   );
 }
 
-function Tile({
-  tile,
-  src,
-  picked,
-  onPick,
-  onWant,
-}: {
-  tile: LibraryTile;
-  src: string | null | undefined;
-  picked: boolean;
-  onPick: () => void;
-  onWant: () => void;
-}) {
-  const ref = useRef<HTMLButtonElement>(null);
-  const want = useEffectEvent(onWant);
+function useNearViewport(
+  ref: RefObject<Element | null>,
+  onVisible: () => void,
+  enabled = true,
+) {
+  const want = useEffectEvent(onVisible);
   useEffect(() => {
+    if (!enabled) return;
     const el = ref.current;
     if (!el || typeof IntersectionObserver === "undefined") {
       want();
@@ -241,7 +238,24 @@ function Tile({
     );
     seen.observe(el);
     return () => seen.disconnect();
-  }, []);
+  }, [enabled, ref]);
+}
+
+function Tile({
+  tile,
+  src,
+  picked,
+  onPick,
+  onWant,
+}: {
+  tile: LibraryTile;
+  src: string | null | undefined;
+  picked: boolean;
+  onPick: () => void;
+  onWant: () => void;
+}) {
+  const ref = useRef<HTMLButtonElement>(null);
+  useNearViewport(ref, onWant);
   return (
     <li>
       <button
@@ -279,11 +293,14 @@ function companionTarget(tile: LibraryTile): CompanionTarget {
 }
 
 function CreationThumb({ tile, onOpen }: { tile: ImagineTile; onOpen: () => void }) {
+  const ref = useRef<HTMLButtonElement>(null);
+  const [near, setNear] = useState(false);
   const [src, setSrc] = useState("");
+  useNearViewport(ref, () => setNear(true), !tile.video);
   useEffect(() => {
-    if (tile.video || typeof imagineImage !== "function") return;
+    if (!near || tile.video || typeof imagineThumb !== "function") return;
     let live = true;
-    imagineImage(tile.name).then(
+    imagineThumb(tile.name).then(
       (url) => {
         if (live) setSrc(url);
       },
@@ -292,11 +309,17 @@ function CreationThumb({ tile, onOpen }: { tile: ImagineTile; onOpen: () => void
     return () => {
       live = false;
     };
-  }, [tile.name, tile.video]);
+  }, [near, tile.name, tile.video]);
   const label = tile.title || tile.prompt || "Saved creation";
   return (
     <li className={tile.tall ? "imagine-tile tall" : "imagine-tile"}>
-      <button type="button" className="media-item" aria-label={`Open ${label}`} onClick={onOpen}>
+      <button
+        ref={ref}
+        type="button"
+        className="media-item"
+        aria-label={`Open ${label}`}
+        onClick={onOpen}
+      >
         {tile.video ? (
           <span className="imagine-video" aria-hidden="true">
             ▶ Video
@@ -312,33 +335,74 @@ function CreationThumb({ tile, onOpen }: { tile: ImagineTile; onOpen: () => void
   );
 }
 
-function OpenedCreation({ tile, onClose }: { tile: ImagineTile; onClose: () => void }) {
+export function friendlyOpenError(name: string, err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err ?? "");
+  const detail = raw.replace(/^Error:\s*/i, "").trim();
+  return detail ? `Couldn't open ${name}: ${detail}` : `Couldn't open ${name}. Please try again.`;
+}
+
+function MediaLightbox({
+  name,
+  label,
+  alt,
+  video,
+  load,
+  onClose,
+  onFail,
+}: {
+  name: string;
+  label: string;
+  alt?: string | null;
+  video: boolean;
+  load: () => Promise<string>;
+  onClose: () => void;
+  onFail: (message: string) => void;
+}) {
   const [src, setSrc] = useState("");
-  const [error, setError] = useState<string | null>(null);
+  const runLoad = useEffectEvent(load);
+  const reportFail = useEffectEvent(onFail);
   useEffect(() => {
-    if (typeof imagineImage !== "function") return;
     let live = true;
-    imagineImage(tile.name).then(
+    runLoad().then(
       (url) => {
         if (live) setSrc(url);
       },
       (err) => {
-        if (live) setError(String(err));
+        if (live) reportFail(friendlyOpenError(label, err));
       },
     );
     return () => {
       live = false;
     };
-  }, [tile.name]);
-  if (error) {
-    return (
-      <p className="error" role="alert">
-        {error}
-      </p>
-    );
-  }
-  if (!src) return null;
-  return <Lightbox src={src} name={tile.name} video={tile.video} onClose={onClose} />;
+  }, [label]);
+  return <Lightbox src={src} name={name} alt={alt} video={video} onClose={onClose} />;
+}
+
+function OpenedCreation({
+  tile,
+  onClose,
+  onFail,
+}: {
+  tile: ImagineTile;
+  onClose: () => void;
+  onFail: (message: string) => void;
+}) {
+  const desc = tile.prompt || tile.title;
+  return (
+    <MediaLightbox
+      name={tile.name}
+      label={tile.title || tile.prompt || tile.name}
+      alt={desc}
+      video={tile.video}
+      load={() =>
+        typeof imagineImage === "function"
+          ? imagineImage(tile.name)
+          : Promise.reject(new Error("Preview isn't available right now."))
+      }
+      onClose={onClose}
+      onFail={onFail}
+    />
+  );
 }
 
 function ArtifactThumb({
@@ -348,11 +412,14 @@ function ArtifactThumb({
   item: ChatArtifact;
   onOpen: () => void;
 }) {
+  const ref = useRef<HTMLButtonElement>(null);
+  const [near, setNear] = useState(false);
   const [src, setSrc] = useState("");
+  useNearViewport(ref, () => setNear(true), item.kind === "image");
   useEffect(() => {
-    if (item.kind !== "image" || typeof chatPicture !== "function") return;
+    if (!near || item.kind !== "image" || typeof chatPictureThumb !== "function") return;
     let live = true;
-    chatPicture(item.path).then(
+    chatPictureThumb(item.path).then(
       (url) => {
         if (live) setSrc(url);
       },
@@ -361,9 +428,15 @@ function ArtifactThumb({
     return () => {
       live = false;
     };
-  }, [item.kind, item.path]);
+  }, [near, item.kind, item.path]);
   return (
-    <button type="button" className="media-item" aria-label={`Open ${item.name}`} onClick={onOpen}>
+    <button
+      ref={ref}
+      type="button"
+      className="media-item"
+      aria-label={`Open ${item.name}`}
+      onClick={onOpen}
+    >
       {item.kind === "video" ? (
         <span className="imagine-video" aria-hidden="true">
           ▶ Video
@@ -379,6 +452,48 @@ function ArtifactThumb({
   );
 }
 
+function OpenErrorBanner({
+  message,
+  onDismiss,
+}: {
+  message: string | null;
+  onDismiss: () => void;
+}) {
+  if (!message) return null;
+  return (
+    <div className="library-creations-status">
+      <p className="error" role="alert">
+        {message}
+      </p>
+      <button type="button" className="quiet" onClick={onDismiss}>
+        Dismiss
+      </button>
+    </div>
+  );
+}
+
+function GalleryMore({
+  shown,
+  total,
+  onMore,
+}: {
+  shown: number;
+  total: number;
+  onMore: () => void;
+}) {
+  if (shown >= total) return null;
+  return (
+    <div className="library-creations-status">
+      <button type="button" className="quiet" onClick={onMore}>
+        Show more
+      </button>
+      <span className="card-status">
+        Showing {shown} of {total}
+      </span>
+    </div>
+  );
+}
+
 function ArtifactsGallery({
   query,
   onOpenChat,
@@ -387,10 +502,12 @@ function ArtifactsGallery({
   onOpenChat?: (id: string) => void;
 }) {
   const [items, setItems] = useState<ChatArtifact[] | null>(null);
-  const [open, setOpen] = useState<ChatArtifact | null>(null);
-  const [preview, setPreview] = useState<{ id: string; url: string } | null>(null);
+  const [open, setOpen] = useState<{ item: ChatArtifact; attempt: number } | null>(null);
   const [note, setNote] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [openError, setOpenError] = useState<string | null>(null);
+  const [more, setMore] = useState<{ query: string; extra: number }>({ query: "", extra: 0 });
+  const attemptRef = useRef(0);
 
   useEffect(() => {
     if (typeof listChatArtifacts !== "function") return;
@@ -408,31 +525,15 @@ function ArtifactsGallery({
     };
   }, []);
 
-  const openId = open?.id;
-  const openPath = open?.path;
-  const openKind = open?.kind;
-  useEffect(() => {
-    if (!openId || !openPath || (openKind !== "image" && openKind !== "video")) {
-      return;
-    }
-    let live = true;
-    const loader = openKind === "video" ? chatMedia : chatPicture;
-    if (typeof loader !== "function") return;
-    loader(openPath).then(
-      (url) => {
-        if (live) setPreview({ id: openId, url });
-      },
-      (err) => {
-        if (live) setNote(String(err));
-      },
-    );
-    return () => {
-      live = false;
-    };
-  }, [openId, openPath, openKind]);
-
-  const previewUrl = open && preview?.id === open.id ? preview.url : null;
   const visible = filterArtifacts(items ?? [], query);
+  const extra = more.query === query ? more.extra : 0;
+  const shown = visible.slice(0, GALLERY_PAGE_SIZE + extra);
+
+  function openArtifact(item: ChatArtifact) {
+    setOpenError(null);
+    attemptRef.current += 1;
+    setOpen({ item, attempt: attemptRef.current });
+  }
 
   async function run(step: () => Promise<void>) {
     setNote(null);
@@ -444,12 +545,7 @@ function ArtifactsGallery({
   }
 
   async function copyPath(path: string) {
-    try {
-      await navigator.clipboard.writeText(path);
-      setNote("Copied.");
-    } catch {
-      setNote("Couldn't copy.");
-    }
+    setNote((await copyText(path)) ? "Copied." : "Couldn't copy.");
   }
 
   return (
@@ -459,70 +555,95 @@ function ArtifactsGallery({
           {error}
         </p>
       )}
+      <OpenErrorBanner message={openError} onDismiss={() => setOpenError(null)} />
       {note && (
         <p className="note" role="status">
           {note}
         </p>
       )}
       {items === null && !error && <p className="empty">Loading chat artifacts…</p>}
-      {items !== null && items.length === 0 && <p className="empty">{ARTIFACTS_EMPTY}</p>}
+      {items !== null && items.length === 0 && (
+        <p className="empty empty-with-icon">
+          <FileStack size={28} strokeWidth={1.8} aria-hidden className="empty-icon" />
+          {ARTIFACTS_EMPTY}
+        </p>
+      )}
       {items !== null && items.length > 0 && visible.length === 0 && (
         <p className="empty">No artifacts match.</p>
       )}
-      {visible.length > 0 && (
-        <ul className="imagine-gallery" aria-label="Artifacts">
-          {visible.map((item) => (
-            <li key={item.id} className="imagine-tile artifact-tile">
-              <ArtifactThumb item={item} onOpen={() => setOpen(item)} />
-              <span className="imagine-caption">{item.name}</span>
-              <span className="card-status">
-                {artifactKindLabel(item.kind)}
-                {item.chatTitle ? ` · ${item.chatTitle}` : ""}
-              </span>
-              <div className="card-media-actions">
-                {onOpenChat && (
-                  <button type="button" className="quiet" onClick={() => onOpenChat(item.chatId)}>
-                    Open chat
+      {shown.length > 0 && (
+        <>
+          <ul className="imagine-gallery" aria-label="Artifacts">
+            {shown.map((item) => (
+              <li key={item.id} className="imagine-tile artifact-tile">
+                <ArtifactThumb item={item} onOpen={() => openArtifact(item)} />
+                <span className="imagine-caption">{item.name}</span>
+                <span className="card-status">
+                  {artifactKindLabel(item.kind)}
+                  {item.chatTitle ? ` · ${item.chatTitle}` : ""}
+                </span>
+                <div className="card-media-actions">
+                  {onOpenChat && (
+                    <button type="button" className="quiet" onClick={() => onOpenChat(item.chatId)}>
+                      Open chat
+                    </button>
+                  )}
+                  <button type="button" className="quiet" onClick={() => openArtifact(item)}>
+                    Open
                   </button>
-                )}
-                <button type="button" className="quiet" onClick={() => setOpen(item)}>
-                  Open
-                </button>
-                {item.kind !== "link" && typeof revealChatArtifact === "function" && (
-                  <button
-                    type="button"
-                    className="quiet"
-                    onClick={() => void run(() => revealChatArtifact(item.path))}
-                  >
-                    Show in folder
+                  {item.kind !== "link" && typeof revealChatArtifact === "function" && (
+                    <button
+                      type="button"
+                      className="quiet"
+                      onClick={() => void run(() => revealChatArtifact(item.path))}
+                    >
+                      Show in folder
+                    </button>
+                  )}
+                  <button type="button" className="quiet" onClick={() => void copyPath(item.path)}>
+                    Copy
                   </button>
-                )}
-                <button type="button" className="quiet" onClick={() => void copyPath(item.path)}>
-                  Copy
-                </button>
-              </div>
-            </li>
-          ))}
-        </ul>
+                </div>
+              </li>
+            ))}
+          </ul>
+          <GalleryMore
+            shown={shown.length}
+            total={visible.length}
+            onMore={() => setMore({ query, extra: extra + GALLERY_PAGE_SIZE })}
+          />
+        </>
       )}
-      {open && (open.kind === "image" || open.kind === "video") && previewUrl && (
-        <Lightbox
-          src={previewUrl}
-          name={open.name}
-          video={open.kind === "video"}
+      {open && (open.item.kind === "image" || open.item.kind === "video") && (
+        <MediaLightbox
+          key={`${open.item.id}:${open.attempt}`}
+          name={open.item.name}
+          label={open.item.name}
+          alt={open.item.chatTitle ? `${open.item.name} from ${open.item.chatTitle}` : undefined}
+          video={open.item.kind === "video"}
+          load={() => {
+            const loader = open.item.kind === "video" ? chatMedia : chatPicture;
+            return typeof loader === "function"
+              ? loader(open.item.path)
+              : Promise.reject(new Error("Preview isn't available right now."));
+          }}
           onClose={() => setOpen(null)}
+          onFail={(msg) => {
+            setOpen(null);
+            setOpenError(msg);
+          }}
         />
       )}
-      {open && open.kind !== "image" && open.kind !== "video" && (
+      {open && open.item.kind !== "image" && open.item.kind !== "video" && (
         <ArtifactDialog
-          name={open.name}
+          name={open.item.name}
           onOpen={() =>
             void run(async () => {
-              if (typeof openChatArtifact === "function") await openChatArtifact(open.path);
-              else if (open.kind === "link") window.open(open.path, "_blank", "noopener");
+              if (typeof openChatArtifact === "function") await openChatArtifact(open.item.path);
+              else if (open.item.kind === "link") window.open(open.item.path, "_blank", "noopener");
             })
           }
-          onCopy={() => void copyPath(open.path)}
+          onCopy={() => void copyPath(open.item.path)}
           onClose={() => setOpen(null)}
         />
       )}
@@ -572,10 +693,19 @@ function ArtifactDialog({
 
 function CreationsGallery({ query }: { query: string }) {
   const [tiles, setTiles] = useState<ImagineTile[] | null>(null);
-  const [open, setOpen] = useState<ImagineTile | null>(null);
+  const [open, setOpen] = useState<{ tile: ImagineTile; attempt: number } | null>(null);
   const [wall, setWall] = useState<string | null>(null);
   const [status, setStatus] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [openError, setOpenError] = useState<string | null>(null);
+  const [more, setMore] = useState<{ query: string; extra: number }>({ query: "", extra: 0 });
+  const attemptRef = useRef(0);
+
+  function openTile(tile: ImagineTile) {
+    setOpenError(null);
+    attemptRef.current += 1;
+    setOpen({ tile, attempt: attemptRef.current });
+  }
 
   useEffect(() => {
     if (typeof getImagine !== "function") return;
@@ -636,6 +766,8 @@ function CreationsGallery({ query }: { query: string }) {
   const visible = (tiles ?? []).filter(
     (t) => !q || t.title.toLowerCase().includes(q) || t.prompt.toLowerCase().includes(q),
   );
+  const extra = more.query === query ? more.extra : 0;
+  const shown = visible.slice(0, GALLERY_PAGE_SIZE + extra);
 
   return (
     <div className="library-creations">
@@ -656,19 +788,42 @@ function CreationsGallery({ query }: { query: string }) {
           {error}
         </p>
       )}
+      <OpenErrorBanner message={openError} onDismiss={() => setOpenError(null)} />
       {tiles === null && !error && <p className="empty">Loading saved creations…</p>}
-      {tiles !== null && tiles.length === 0 && <p className="empty">{CREATIONS_EMPTY}</p>}
+      {tiles !== null && tiles.length === 0 && (
+        <p className="empty empty-with-icon">
+          <Images size={28} strokeWidth={1.8} aria-hidden className="empty-icon" />
+          {CREATIONS_EMPTY}
+        </p>
+      )}
       {tiles !== null && tiles.length > 0 && visible.length === 0 && (
         <p className="empty">No creations match.</p>
       )}
-      {visible.length > 0 && (
-        <ul className="imagine-gallery" aria-label="Creations">
-          {visible.map((item) => (
-            <CreationThumb key={item.id} tile={item} onOpen={() => setOpen(item)} />
-          ))}
-        </ul>
+      {shown.length > 0 && (
+        <>
+          <ul className="imagine-gallery" aria-label="Creations">
+            {shown.map((item) => (
+              <CreationThumb key={item.id} tile={item} onOpen={() => openTile(item)} />
+            ))}
+          </ul>
+          <GalleryMore
+            shown={shown.length}
+            total={visible.length}
+            onMore={() => setMore({ query, extra: extra + GALLERY_PAGE_SIZE })}
+          />
+        </>
       )}
-      {open && <OpenedCreation tile={open} onClose={() => setOpen(null)} />}
+      {open && (
+        <OpenedCreation
+          key={`${open.tile.id}:${open.attempt}`}
+          tile={open.tile}
+          onClose={() => setOpen(null)}
+          onFail={(msg) => {
+            setOpen(null);
+            setOpenError(msg);
+          }}
+        />
+      )}
     </div>
   );
 }

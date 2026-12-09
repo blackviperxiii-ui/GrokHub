@@ -18,7 +18,7 @@ rollback = "If a line lands wrong, own it lightly and keep talking."
 give_up = [
   "they hand you a real task; then follow that ask instead",
   "they ask for a search, a file, a command or an image; then use that tool",
-  "they ask for something no tool can do; say \"I can't do that here\" once and stay in the chat",
+  "they ask for something no tool can do; find another way (another tool, source or route, or an install) and continue, naming the block only when those run out, and stay in the chat",
 ]
 
 [applies_when]

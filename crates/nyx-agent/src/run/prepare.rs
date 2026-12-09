@@ -149,7 +149,8 @@ pub(super) fn holds_outside_text(history: &[InputItem]) -> bool {
     })
 }
 
-/// Order 0.5: this Hangout turn is chat-only (no tools offered).
+/// Order 0.5: this Hangout turn is small talk, so its first step offers no
+/// tools. A tool call on such a turn re-runs the step with tools on.
 pub(super) fn turn_is_chat_only(conversation_id: &str, user_text: &str) -> bool {
     // A Code tab turn is never small talk.
     !crate::code_guard::is_set(conversation_id)
@@ -361,7 +362,9 @@ pub(super) fn prepare_turn_context(
     match crate::hooks::on_user_prompt(input.conversation_id, input.workspace, user_text) {
         crate::hooks::PromptHook::Block { reason } => {
             history.pop();
-            return Err(StopReason::Error(format!("Prompt blocked by hook: {reason}")));
+            return Err(StopReason::Error(format!(
+                "Prompt blocked by hook: {reason}"
+            )));
         }
         crate::hooks::PromptHook::Continue { context } if !context.is_empty() => {
             if let Some(InputItem::Message { content, .. }) = history.last_mut() {
@@ -452,13 +455,17 @@ pub(super) fn build_step_request(
     crate::image_budget::apply_image_budget(&mut wire);
     // Order 0.5: casual Hangout sends no tools unless this ask is an
     // action or the Brief is a task. A missing Brief keeps today's list.
-    let chat_only = turn_is_chat_only(input.conversation_id, user_text);
+    let chat_only = !state.tools_forced && turn_is_chat_only(input.conversation_id, user_text);
     let turn_brief = crate::checkpoint::turn_brief(input.conversation_id);
-    let model_now = state.step_model.as_deref().unwrap_or(input.model).to_string();
+    let model_now = state
+        .step_model
+        .as_deref()
+        .unwrap_or(input.model)
+        .to_string();
     // Order 27: local coding turns get the lean code-tool set (and lean
     // prompt). Hangout chat-only still wins with an empty list.
-    let lean_coding = !chat_only
-        && tools::coding::wants(input.conversation_id, &model_now, turn_brief.as_ref());
+    let lean_coding =
+        !chat_only && tools::coding::wants(input.conversation_id, &model_now, turn_brief.as_ref());
     if chat_only {
         crate::prompt::apply_no_tool_prompt(&mut wire);
     } else if lean_coding {
@@ -471,7 +478,11 @@ pub(super) fn build_step_request(
             input.context_length,
         );
     }
-    let tools = if chat_only {
+    let config_dir = crate::perm::app_config_dir();
+    let local_only = nyx_core::offline::enabled()
+        || crate::code_panel::app_wide_local_only(&config_dir)
+        || crate::code_panel::call_code_local_only(input.conversation_id, &model_now);
+    let mut tools = if chat_only {
         Vec::new()
     } else {
         if input.depth == 0 {
@@ -527,6 +538,10 @@ pub(super) fn build_step_request(
             raw_tools
         }
     };
+    if local_only {
+        tools::search_route::strip_function_web_search(&mut tools);
+        tools::search_route::strip_function_web_fetch(&mut tools);
+    }
     let mut req = ResponsesRequest {
         text_format: None,
         model: model_now,
@@ -536,6 +551,8 @@ pub(super) fn build_step_request(
         tools,
         hosted_search: !chat_only
             && !lean_coding
+            && !local_only
+            && !state.native_search_failed
             && hosted_for_step(
                 &state.gate,
                 input.perms,

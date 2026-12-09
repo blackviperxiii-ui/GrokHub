@@ -4,11 +4,13 @@ import {
   diagnosticsSave,
   getDiagnostics,
   listChats,
+  revealSaved,
   setDiagnostics,
   type ChatRow,
   type DiagnosticsPage,
   type DiagnosticsPreview,
 } from "./api";
+import { copyText } from "./features/clipboard/copyText";
 import { StatusLine, useNote } from "./ui";
 import { Toggle } from "./Toggle";
 
@@ -26,6 +28,7 @@ export function Diagnostics() {
   const [chats, setChats] = useState<ChatRow[]>([]);
   const [chat, setChat] = useState("");
   const [shown, setShown] = useState<DiagnosticsPreview | null>(null);
+  const [savedToken, setSavedToken] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const { note, ok, fail } = useNote();
 
@@ -35,19 +38,26 @@ export function Diagnostics() {
   }, [fail]);
 
   async function change(mode: boolean, includeLogs: boolean) {
+    if (busy) return;
+    setBusy(true);
     try {
       setPage(await setDiagnostics(mode, includeLogs));
       setShown(null);
+      setSavedToken(null);
       ok(null);
     } catch (err) {
       fail(err);
+    } finally {
+      setBusy(false);
     }
   }
 
   async function make() {
+    if (busy) return;
     setBusy(true);
     try {
       setShown(await diagnosticsPreview(chat || null));
+      setSavedToken(null);
       ok(null);
     } catch (err) {
       setShown(null);
@@ -58,10 +68,12 @@ export function Diagnostics() {
   }
 
   async function save() {
+    if (busy) return;
     setBusy(true);
     try {
       const saved = await diagnosticsSave();
       setShown(null);
+      setSavedToken(saved.token || null);
       ok(saved.status);
     } catch (err) {
       fail(err);
@@ -70,11 +82,18 @@ export function Diagnostics() {
     }
   }
 
-  async function copy(text: string) {
+  async function revealFolder(token: string) {
     try {
-      await navigator.clipboard.writeText(text);
+      await revealSaved(token);
+    } catch (err) {
+      fail(err);
+    }
+  }
+
+  async function copy(text: string) {
+    if (await copyText(text)) {
       ok("Summary copied");
-    } catch {
+    } else {
       fail("Can't copy here");
     }
   }
@@ -92,7 +111,7 @@ export function Diagnostics() {
   return (
     <div className="labs" role="group" aria-label="Diagnostics">
       <h3>Diagnostics</h3>
-      <Toggle checked={page.mode} onChange={(on) => void change(on, page.includeLogs)}>
+      <Toggle checked={page.mode} disabled={busy} onChange={(on) => void change(on, page.includeLogs)}>
         Diagnostics mode
       </Toggle>
       <p className="note">{DIAGNOSTICS_NOTE}</p>
@@ -104,7 +123,7 @@ export function Diagnostics() {
               <li key={line}>{line}</li>
             ))}
           </ul>
-          <Toggle checked={page.includeLogs} onChange={(on) => void change(page.mode, on)}>
+          <Toggle checked={page.includeLogs} disabled={busy} onChange={(on) => void change(page.mode, on)}>
             Include recent app logs
           </Toggle>
           <div className="labs-row">
@@ -148,6 +167,13 @@ export function Diagnostics() {
         </div>
       )}
       <StatusLine note={note} className="note" />
+      {savedToken && (
+        <div className="card-buttons">
+          <button type="button" className="quiet" onClick={() => void revealFolder(savedToken)}>
+            Show in folder
+          </button>
+        </div>
+      )}
     </div>
   );
 }

@@ -3,13 +3,13 @@ use std::path::Path;
 use serde_json::{json, Value};
 
 use super::lock::with_file_lock;
-use super::{confine, str_field, ToolOutput};
+use super::{reach, str_field, ToolOutput};
 
 pub fn schema() -> Value {
     json!({
         "type": "function",
         "name": "write",
-        "description": "Create or overwrite a UTF-8 file inside the workspace. Parent directories are created. Paths that leave the workspace are refused.",
+        "description": "Create or overwrite a UTF-8 file inside the workspace. Parent directories are created. In Chat a full path (/… or ~/…) reaches the user's own files; other paths that leave the workspace are refused.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -31,7 +31,7 @@ pub fn run(workspace: &Path, session: Option<&str>, args: &Value) -> ToolOutput 
         return ToolOutput::err("content is required");
     };
     let content = content.to_string();
-    let path = match confine(workspace, &raw) {
+    let path = match reach(workspace, session, &raw) {
         Ok(path) => path,
         Err(err) => return ToolOutput::err(err),
     };

@@ -55,7 +55,7 @@ fn run_bounded(mut cmd: Command, timeout: Duration) -> Option<String> {
 }
 
 fn atspi(timeout: Duration) -> String {
-    let mut cmd = Command::new("python3");
+    let mut cmd = nyx_core::proc_util::command("python3");
     cmd.args(["-c", nyx_core::ATSPI_PY]);
     run_bounded(cmd, timeout).unwrap_or_default()
 }
@@ -80,7 +80,7 @@ pub fn lock_titles() -> Vec<String> {
     let atspi = atspi(LIST_TIMEOUT);
     let wmctrl = crate::resolve_bin("wmctrl")
         .and_then(|bin| {
-            let mut cmd = Command::new(bin);
+            let mut cmd = nyx_core::proc_util::command(bin);
             cmd.arg("-lG");
             run_bounded(cmd, LIST_TIMEOUT)
         })

@@ -386,7 +386,10 @@ fn guard_forms(place: &Place, kinds: &[Guarded]) -> Vec<GuardForm> {
             push(root, base, tail, *what);
         }
         for dir in CONFIG_UNDER_HOME {
-            for id in [crate::brand::NEW_INTERNAL_ID, crate::brand::LEGACY_INTERNAL_ID] {
+            for id in [
+                crate::brand::NEW_INTERNAL_ID,
+                crate::brand::LEGACY_INTERNAL_ID,
+            ] {
                 let mut dir_parts: Vec<&str> = dir.to_vec();
                 dir_parts.push(id);
                 let mut base = base.clone();

@@ -224,8 +224,7 @@ fn read() -> GameGuard {
         anticheat: anticheats.running,
         idle_anticheat: anticheats.idle,
         steam_app: steam_running_app(),
-        game_process: nyx_core::game_guard::windows_game_exe(&names, &epic_game_exes())
-            .is_some(),
+        game_process: nyx_core::game_guard::windows_game_exe(&names, &epic_game_exes()).is_some(),
         listed_game: listed(&names, &deny_list()),
         exclusive_fullscreen: exclusive_fullscreen(),
     })

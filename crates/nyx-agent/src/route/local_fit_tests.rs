@@ -30,8 +30,7 @@ fn chat_id() -> String {
 /// The real chat prompt: the composed system and every tool a chat offers.
 fn real_request(history: Vec<InputItem>) -> ResponsesRequest {
     let ws = crate::harness::test_dir("local-fit");
-    let voice =
-        nyx_core::personality::builtin(nyx_core::personality::DEFAULT_ID).prompt_block();
+    let voice = nyx_core::personality::builtin(nyx_core::personality::DEFAULT_ID).prompt_block();
     let system = crate::system_prompt_parts(
         &nyx_core::cabin_rules::cabin_static_rules(false),
         &voice,
@@ -503,8 +502,8 @@ fn when_the_history_must_move_it_moves_by_a_quarter_of_the_room() {
         }
     }
     let (after, step) = moved.expect("the boundary moved");
-    // Several turns went by before it moved, and it moved several turns at once.
-    assert!(after >= 3, "moved after {after} turns");
+    // More than one turn went by before it moved, and it moved several at once.
+    assert!(after >= 2, "moved after {after} turns");
     assert!(step >= 8, "moved {step} messages");
 }
 

@@ -26,6 +26,8 @@ use nyx_agent::route::voice_route::{
 use nyx_core::voice_engine as ve;
 use nyx_core::voice_live::{Heard, OpenMic, ReplyVoice};
 use nyx_core::voice_turn::{s16le, wav, RATE};
+#[cfg(test)]
+use nyx_core::voice_turn::{SileroVadBackend, TurnDetector, VadStats};
 use serde::Serialize;
 
 use crate::stt_stream::{SttLink, SttNews};
@@ -130,8 +132,7 @@ static EPOCHS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(
 
 /// How much audio before a start the stream gets: the detector's pre-roll
 /// plus its longest onset window (talking over the end of a reply).
-const RECENT_MS: u32 =
-    nyx_core::voice_turn::PRE_ROLL_MS + nyx_core::voice_turn::BARGE_IN_WINDOW_MS;
+const RECENT_MS: u32 = nyx_core::voice_turn::PRE_ROLL_MS + nyx_core::voice_turn::BARGE_IN_WINDOW_MS;
 
 impl Live {
     /// [`Live::new_for`] in no chat, for tests.
@@ -153,6 +154,79 @@ impl Live {
         };
         live.listen(false);
         live
+    }
+
+    /// A session configured with an explicit Silero VAD v5 backend on its
+    /// [`TurnDetector`].
+    #[cfg(test)]
+    pub fn with_vad_backend(
+        open: Option<Opener>,
+        chat: Arc<Mutex<String>>,
+        backend: Box<dyn SileroVadBackend>,
+    ) -> Self {
+        let mut live = Self {
+            mic: OpenMic::with_detector(TurnDetector::with_silero_backend(backend)),
+            open,
+            chat,
+            epoch: EPOCHS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
+            ..Self::default()
+        };
+        live.listen(false);
+        live
+    }
+
+    /// Start a hands-free [`Live`] session directly from a wake-word
+    /// [`WakePhase::InTurn`](nyx_core::wake_word::WakePhase::InTurn) handoff,
+    /// splicing up to [`PRE_ROLL_MS`](nyx_core::voice_turn::PRE_ROLL_MS)
+    /// (`500 ms`) of captured pre-roll 16 kHz audio at the front of the turn.
+    #[cfg(test)]
+    pub fn from_wake_turn(
+        open: Option<Opener>,
+        chat: Arc<Mutex<String>>,
+        pre_roll_16k: &[i16],
+        backend: Option<Box<dyn SileroVadBackend>>,
+    ) -> Self {
+        let mut live = match backend {
+            Some(b) => Self::with_vad_backend(open, chat, b),
+            None => Self::new_for(open, chat),
+        };
+        live.splice_pre_roll(pre_roll_16k);
+        live
+    }
+
+    /// Splice `500 ms` (`PRE_ROLL_MS`) of wake-word pre-roll PCM into both the
+    /// open-mic [`TurnDetector`] and the streaming `recent` queue so neither
+    /// local STT (`Parakeet`) nor streaming STT drops initial syllables.
+    #[cfg(test)]
+    pub fn splice_pre_roll(&mut self, pre_roll_16k: &[i16]) {
+        self.mic.seed_pre_roll(pre_roll_16k);
+        self.recent.clear();
+        self.heard = 0;
+        self.spoke = false;
+        let max_samples = (RATE * nyx_core::voice_turn::PRE_ROLL_MS / 1000) as usize;
+        let tail = if pre_roll_16k.len() > max_samples {
+            &pre_roll_16k[pre_roll_16k.len() - max_samples..]
+        } else {
+            pre_roll_16k
+        };
+        for chunk in tail.chunks(1600) {
+            self.hold_recent(chunk.to_vec());
+        }
+    }
+
+    #[cfg(test)]
+    pub fn last_vad_prob(&self) -> f32 {
+        self.mic.last_vad_prob()
+    }
+
+    #[cfg(test)]
+    pub fn vad_stats(&self) -> VadStats {
+        self.mic.vad_stats()
+    }
+
+    #[cfg(test)]
+    pub fn pre_roll_samples(&self) -> Vec<i16> {
+        self.mic.detector().pre_roll_samples()
     }
 
     /// Voice mode moved to `id`. A stream a chat that runs here may not have
@@ -592,8 +666,7 @@ fn speak_with_env(
                                 })
                             }
                             Err(err) => {
-                                if !env.loopback_override
-                                    && err != *nyx_core::offline::OFFLINE_MSG
+                                if !env.loopback_override && err != *nyx_core::offline::OFFLINE_MSG
                                 {
                                     voice_route::note_xai_failure(
                                         StageKind::Tts,
@@ -648,8 +721,8 @@ fn speak_xai(config_dir: &Path, to: &TtsTarget, voice: &str, text: &str) -> Resu
         config_dir,
         &hx::EgressReq::new(&to.url, &[hx::DataClass::Chat]),
     )?;
-    let body = serde_json::to_vec(&nyx_core::tts_request_body(text, voice))
-        .map_err(|e| e.to_string())?;
+    let body =
+        serde_json::to_vec(&nyx_core::tts_request_body(text, voice)).map_err(|e| e.to_string())?;
     let agent = nyx_core::http::agent(nyx_core::http::Opts {
         overall: Some(TTS_TIMEOUT),
         redirects: 0,
@@ -701,8 +774,142 @@ static HUSHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(
 const HUSHED: &str = "That reply was stopped.";
 
 /// Hushes so far; a piece notes this when the page asks for it.
-fn hushes() -> u64 {
+pub(crate) fn hushes() -> u64 {
     HUSHES.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Bump the global reply hush counter and return the new generation.
+#[cfg(test)]
+pub fn hush_now() -> u64 {
+    HUSHES.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
+}
+
+/// Result of one hands-free wake-word to `Live` voice turn to STT/TTS pipeline,
+/// including barge-in interruption and `WakeConfig.stop_phrases` cancellation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg(test)]
+pub struct HandsFreeTurnOutcome {
+    pub profile_id: String,
+    pub turn_samples: usize,
+    pub transcript: String,
+    pub stopped_by_phrase: bool,
+    pub spoken_chunks: usize,
+    pub barge_in_triggered: bool,
+    pub final_phase: nyx_core::wake_word::WakePhase,
+}
+
+/// Execute a hands-free voice turn seeded from `WakePhase::InTurn` (`pre_roll_16k`
+/// together with `speech_blocks`), transcribe offline via `stt_wav` (e.g. `Parakeet`),
+/// honor `WakeConfig.stop_phrases`, stream TTS via `tts_chunk` (e.g. `Kokoro-82M`),
+/// and hush immediately on [`BARGE_IN_MS`](nyx_core::voice_turn::BARGE_IN_MS)
+/// barge-in audio (`playback_blocks`).
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub fn run_hands_free_turn_with(
+    listen: &mut nyx_core::wake_word::WakeListener,
+    profile_id: String,
+    pre_roll_16k: &[i16],
+    speech_blocks: &[&[i16]],
+    reply_text: &str,
+    playback_blocks: &[&[i16]],
+    stt_wav: impl FnOnce(&[u8]) -> Result<String, String>,
+    mut tts_chunk: impl FnMut(&str, u64) -> Result<Spoken, String>,
+) -> Result<HandsFreeTurnOutcome, String> {
+    use nyx_core::wake_word::WakeAction;
+
+    listen.mark_in_turn();
+    let mut live = Live::from_wake_turn(None, Arc::default(), pre_roll_16k, None);
+    let mut turn_samples = 0usize;
+
+    for block in speech_blocks {
+        let bytes: Vec<u8> = block.iter().flat_map(|s| s.to_le_bytes()).collect();
+        for ev in live.push(&bytes)? {
+            if let LiveEvent::Turn { .. } = ev {
+                break;
+            }
+        }
+    }
+    let pending = live.take_turn().or_else(|| {
+        live.mic.finish();
+        let _ = live.push(&[]);
+        live.take_turn()
+    });
+    if let Some(Pending::Audio { ref samples, .. }) = pending {
+        turn_samples = samples.len();
+    }
+    let transcript = hear(pending, stt_wav)?;
+    if matches!(listen.feed_local(&transcript), Ok(WakeAction::Stop)) {
+        live.reply_hush();
+        let _ = hush_now();
+        listen.finish_turn();
+        return Ok(HandsFreeTurnOutcome {
+            profile_id,
+            turn_samples,
+            transcript,
+            stopped_by_phrase: true,
+            spoken_chunks: 0,
+            barge_in_triggered: false,
+            final_phase: listen.phase(),
+        });
+    }
+
+    let chunks = live.reply_finish(reply_text);
+    let asked = hushes();
+    let mut spoken_chunks = 0usize;
+    let mut barge_in_triggered = false;
+
+    if !chunks.is_empty() {
+        live.listen(true);
+        let mut cursor = 0usize;
+        for chunk in chunks {
+            if let Some(block) = playback_blocks.get(cursor) {
+                cursor += 1;
+                let bytes: Vec<u8> = block.iter().flat_map(|s| s.to_le_bytes()).collect();
+                let events = live.push(&bytes)?;
+                if events.iter().any(|ev| matches!(ev, LiveEvent::Started)) {
+                    barge_in_triggered = true;
+                    live.reply_hush();
+                    let _ = hush_now();
+                    break;
+                }
+            }
+            if hushes() != asked {
+                barge_in_triggered = true;
+                break;
+            }
+            match tts_chunk(&chunk, asked) {
+                Ok(_) => spoken_chunks += 1,
+                Err(e) if e == HUSHED => {
+                    barge_in_triggered = true;
+                    break;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        if !barge_in_triggered {
+            for block in playback_blocks.iter().skip(cursor) {
+                let bytes: Vec<u8> = block.iter().flat_map(|s| s.to_le_bytes()).collect();
+                let events = live.push(&bytes)?;
+                if events.iter().any(|ev| matches!(ev, LiveEvent::Started)) {
+                    barge_in_triggered = true;
+                    live.reply_hush();
+                    let _ = hush_now();
+                    break;
+                }
+            }
+        }
+    }
+
+    listen.finish_turn();
+    Ok(HandsFreeTurnOutcome {
+        profile_id,
+        turn_samples,
+        transcript,
+        stopped_by_phrase: false,
+        spoken_chunks,
+        barge_in_triggered,
+        final_phase: listen.phase(),
+    })
 }
 
 /// Said when the on-device voice, needing `mb`, doesn't fit in free memory now.
@@ -751,7 +958,7 @@ fn speak_on_device(
         let _ = std::fs::remove_file(&out);
         return None;
     };
-    let mut cmd = Command::new(ve::tts_path(config_dir));
+    let mut cmd = nyx_core::proc_util::command(ve::tts_path(config_dir));
     cmd.args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -905,6 +1112,20 @@ pub(crate) fn voice_live_stop() {
     voice_route::set_session_active(false);
     SESSION.lock().unwrap_or_else(|e| e.into_inner()).take();
     crate::wake_word::set_voice_busy_flag(false);
+}
+
+/// Route a 16 kHz mono s16le block to the always-on wake ring buffer when
+/// voice mode does not own the mic. Returns `Ok(None)` while voice mode is active.
+pub(crate) fn push_to_wake_if_idle(
+    config_dir: &Path,
+    bytes: &[u8],
+) -> Result<Option<crate::wake_word::WakeAudioOutcome>, String> {
+    if crate::wake_word::is_voice_busy()
+        || SESSION.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    {
+        return Ok(None);
+    }
+    crate::wake_word::push_pcm_bytes(config_dir, bytes).map(Some)
 }
 
 /// One block of the open mic (base64 of 16 kHz mono s16le).

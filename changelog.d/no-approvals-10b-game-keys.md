@@ -1,1 +1,0 @@
-- Change: Guild Wars 2 and Destiny 2 API keys save to the keychain as soon as you press Save key, with no Save or Deny card after it.

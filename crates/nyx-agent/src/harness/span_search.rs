@@ -97,8 +97,7 @@ pub fn search_spans(
             let Some(title) = titles.get(&span.chat_id) else {
                 continue;
             };
-            let claim =
-                nyx_core::redact_held_secrets(&nyx_core::redact_secrets(&span.claim), held);
+            let claim = nyx_core::redact_held_secrets(&nyx_core::redact_secrets(&span.claim), held);
             let claim: String = claim.chars().take(ROW_CLAIM_CAP).collect();
             let hay = format!("{title} {} {} {claim}", span.tool, span.decision).to_lowercase();
             if !words.iter().all(|w| hay.contains(w.as_str())) {

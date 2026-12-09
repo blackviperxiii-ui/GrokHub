@@ -155,6 +155,12 @@ struct Went {
 
 /// Runs (or dry-runs) `spec.routine`.
 pub fn run(spec: &RunSpec<'_>) -> Report {
+    run_in_session(spec, None)
+}
+
+/// [`run`] from inside chat `session`'s tool call: every step is that
+/// chat's call, so a normal Chat's or a scratch chat's limits hold for it.
+pub fn run_in_session(spec: &RunSpec<'_>, session: Option<&str>) -> Report {
     let mut report = Report {
         lines: Vec::new(),
         ended: Ended::Finished,
@@ -228,6 +234,7 @@ pub fn run(spec: &RunSpec<'_>) -> Report {
         spec,
         gate,
         policy: &policy,
+        session,
     };
     let steps = &spec.routine.steps;
     let mut repaired = std::collections::BTreeSet::new();
@@ -429,6 +436,8 @@ struct Runner<'a> {
     spec: &'a RunSpec<'a>,
     gate: Gate,
     policy: &'a crate::perm::Policy,
+    /// The chat whose tool call started the run, if one did.
+    session: Option<&'a str>,
 }
 
 impl Runner<'_> {
@@ -540,6 +549,11 @@ impl Runner<'_> {
 
     /// The gate's answer for one call; a soft step runs on `approve`.
     fn cleared(&self, step: &str, tool: &str, arguments: &str) -> Result<(), String> {
+        let chat_only = self.session.is_some_and(crate::code_guard::is_chat_only);
+        if chat_only && tools::set::is_code_only_tool(tool) {
+            return Err(tools::set::chat_code_tool_refusal(tool));
+        }
+        let _wide = crate::perm::WideReach::enter(chat_only);
         let class = gate::class_of(
             &self.gate,
             tool,
@@ -570,7 +584,7 @@ impl Runner<'_> {
             stop: self.spec.stop,
             tasks: None,
             owner: None,
-            session: None,
+            session: self.session,
         };
         let out = tools::dispatch(&ctx, tool, arguments);
         let text = nyx_core::redact_secrets(&out.text);
@@ -653,6 +667,9 @@ impl Runner<'_> {
     /// `{{step.field}}`.
     fn preview(&self, kind: &StepKind, values: &Values) -> String {
         // A dry run calls no `approve`: a soft step reads as what it needs.
+        let _wide = crate::perm::WideReach::enter(
+            self.session.is_some_and(crate::code_guard::is_chat_only),
+        );
         let gated = |tool: &str, arguments: &str| match gate::class_of(
             &self.gate,
             tool,

@@ -1,7 +1,11 @@
-import { useState, type FormEvent } from "react";
-import { saveDefaults, type Approvals, type Settings } from "./api";
+import { errorText } from "./errorText";
+import { useId, useState, type FormEvent } from "react";
+import { pickFolder, saveDefaults, type Approvals, type Settings } from "./api";
 import { APPROVALS, APPROVALS_LABEL } from "./approvals";
 import { PRODUCT_NAME } from "./brand";
+import { checkFolderPath } from "./folderPath";
+import { useSettingSave, type SettingToast } from "./features/settings/useSettingSave";
+import { ToastStack } from "./features/toasts/ToastStack";
 import { Toggle } from "./Toggle";
 
 const SHOW_THINKING = "Show thinking";
@@ -14,15 +18,20 @@ export function Defaults({
   settings,
   readOnly = false,
   onSaved,
+  onToast,
 }: {
   settings: Settings;
   readOnly?: boolean;
   onSaved?: (next: Settings) => void;
+  onToast?: SettingToast;
 }) {
+  const workId = useId();
   const [workspace, setWorkspace] = useState(settings.workspace);
   const [approvals, setApprovals] = useState<Approvals>(settings.approvals);
   const [thinking, setThinking] = useState(Boolean(settings.showThinking));
-  const [note, setNote] = useState<string | null>(null);
+  const [workError, setWorkError] = useState<string | null>(null);
+  const [picking, setPicking] = useState(false);
+  const { error, localNotices, notifySaved, runSave } = useSettingSave(onToast);
   // Settings stays mounted while hidden and reads the settings again each time
   // it shows. A field edited here and not saved keeps the edit; an untouched
   // one takes the fresh value (Auto setup can save it too).
@@ -51,45 +60,100 @@ export function Defaults({
     );
   }
 
-  async function persist(nextWorkspace: string, nextApprovals: Approvals, nextThinking: boolean) {
-    try {
-      const next = await saveDefaults(
+  async function persist(
+    nextWorkspace: string,
+    nextApprovals: Approvals,
+    nextThinking: boolean,
+    label: string,
+    fromWorkspace = false,
+  ) {
+    const saveCall = () =>
+      saveDefaults(
         nextWorkspace.trim(),
         nextApprovals,
         Boolean(settings.alwaysCollapseThoughts),
         nextThinking,
       );
-      setWorkspace(next.workspace);
-      setApprovals(next.approvals);
-      setThinking(Boolean(next.showThinking));
-      onSaved?.(next);
-      setNote("Defaults saved.");
-    } catch (err) {
-      setNote(String(err));
+    let next: Settings | undefined;
+    if (fromWorkspace) {
+      try {
+        next = await saveCall();
+        setWorkError(null);
+        notifySaved(label);
+      } catch (err) {
+        setWorkError(errorText(err));
+        return;
+      }
+    } else {
+      next = await runSave(label, saveCall);
+      if (!next) return;
     }
+    setWorkspace(next.workspace);
+    setApprovals(next.approvals);
+    setThinking(Boolean(next.showThinking));
+    onSaved?.(next);
   }
 
   function saveWorkspace(event?: FormEvent) {
     event?.preventDefault();
-    const trimmed = workspace.trim();
-    if (trimmed === settings.workspace) {
-      setWorkspace(trimmed);
+    let valid: string;
+    try {
+      valid = checkFolderPath(workspace, { allowEmpty: true });
+    } catch (err) {
+      setWorkError(errorText(err));
       return;
     }
-    void persist(trimmed, approvals, thinking);
+    setWorkError(null);
+    if (valid === settings.workspace) {
+      setWorkspace(valid);
+      return;
+    }
+    void persist(valid, approvals, thinking, "Work folder saved", true);
+  }
+
+  async function browseWorkspace() {
+    if (picking) return;
+    setPicking(true);
+    try {
+      const picked = await pickFolder("Choose a work folder");
+      if (!picked) return;
+      const valid = checkFolderPath(picked, { allowEmpty: false });
+      setWorkError(null);
+      setWorkspace(valid);
+      if (valid !== settings.workspace) {
+        await persist(valid, approvals, thinking, "Work folder saved", true);
+      }
+    } catch (err) {
+      setWorkError(errorText(err));
+    } finally {
+      setPicking(false);
+    }
   }
 
   return (
     <form onSubmit={saveWorkspace}>
-      <label>
-        Work folder
+      <label htmlFor={workId}>Work folder</label>
+      <div className="card-buttons folder-row">
         <input
+          id={workId}
           value={workspace}
           placeholder={settings.workspacePath}
-          onChange={(e) => setWorkspace(e.target.value)}
+          aria-invalid={workError ? true : undefined}
+          onChange={(e) => {
+            setWorkspace(e.target.value);
+            if (workError) setWorkError(null);
+          }}
           onBlur={() => saveWorkspace()}
         />
-      </label>
+        <button type="button" onClick={() => void browseWorkspace()} disabled={picking}>
+          {picking ? "Choosing…" : "Browse"}
+        </button>
+      </div>
+      {workError && (
+        <p className="note warn" role="alert">
+          {workError}
+        </p>
+      )}
       <p className="note">
         {PRODUCT_NAME} works in <code>{settings.workspacePath}</code>.
       </p>
@@ -100,7 +164,7 @@ export function Defaults({
           onChange={(e) => {
             const next = e.target.value as Approvals;
             setApprovals(next);
-            void persist(workspace, next, thinking);
+            void persist(workspace, next, thinking, "Defaults saved");
           }}
         >
           {(Object.keys(APPROVALS) as Approvals[]).map((value) => (
@@ -115,17 +179,18 @@ export function Defaults({
         checked={thinking}
         onChange={(next) => {
           setThinking(next);
-          void persist(workspace, approvals, next);
+          void persist(workspace, approvals, next, "Show thinking saved");
         }}
       >
         {SHOW_THINKING}
       </Toggle>
       <p className="note">Hangout shows a Thought process card while a reply is running. Off by default.</p>
-      {note && (
-        <p className="note" role="status">
-          {note}
+      {error && (
+        <p className="note warn" role="alert">
+          {error}
         </p>
       )}
+      {!onToast && <ToastStack notices={localNotices} onAction={() => {}} />}
     </form>
   );
 }

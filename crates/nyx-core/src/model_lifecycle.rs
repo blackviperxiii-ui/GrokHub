@@ -53,9 +53,7 @@ impl Folder {
             ModelKind::Drafter => Self::Drafters,
             ModelKind::Image | ModelKind::ImageGuard => Self::Image,
             ModelKind::SpeechToText | ModelKind::TextToSpeech => Self::Voice,
-            ModelKind::Embed | ModelKind::Rerank | ModelKind::Ocr | ModelKind::Guard => {
-                Self::Other
-            }
+            ModelKind::Embed | ModelKind::Rerank | ModelKind::Ocr | ModelKind::Guard => Self::Other,
         }
     }
 }
@@ -484,9 +482,7 @@ fn failed(e: &Retired, new: &LocalModel, why: &str) -> Step {
 }
 
 fn already_live_successor(dir: &Path, e: &Retired, new: &LocalModel) -> bool {
-    e.id != new.id
-        && recorded(dir).is_some_and(|rec| rec.id == new.id)
-        && md::complete(dir, new)
+    e.id != new.id && recorded(dir).is_some_and(|rec| rec.id == new.id) && md::complete(dir, new)
 }
 
 fn replace(config_dir: &Path, dirs: &Dirs, env: &dyn Env, e: &Retired, new_id: &str) -> Step {
@@ -551,7 +547,9 @@ fn replace(config_dir: &Path, dirs: &Dirs, env: &dyn Env, e: &Retired, new_id: &
                     Outcome::Done(_) => {
                         let _ = fs::write(staged.join(VERIFIED), new.id);
                     }
-                    Outcome::Failed { why, .. } => return failed(e, new, &why),
+                    Outcome::Failed { why, .. } | Outcome::Unsafe { why, .. } => {
+                        return failed(e, new, &why)
+                    }
                     Outcome::BadChecksum => {
                         return failed(e, new, "the download didn't match its checksum.")
                     }
@@ -568,7 +566,11 @@ fn replace(config_dir: &Path, dirs: &Dirs, env: &dyn Env, e: &Retired, new_id: &
                 if let Some(parent) = to.parent()
                     && let Err(err) = fs::create_dir_all(parent)
                 {
-                    return failed(e, new, &format!("couldn't create {}: {err}.", parent.display()));
+                    return failed(
+                        e,
+                        new,
+                        &format!("couldn't create {}: {err}.", parent.display()),
+                    );
                 }
                 if let Err(err) = fs::rename(&from, &to) {
                     return failed(e, new, &format!("couldn't move it into place: {err}."));
@@ -600,9 +602,15 @@ fn replace(config_dir: &Path, dirs: &Dirs, env: &dyn Env, e: &Retired, new_id: &
         let same_id = e.id == new.id;
         prune_refs(config_dir, old_dir, (!same_id).then_some(&e.id[..]), &gone);
         notice = Some(if e.name == new.name {
-            format!("Updated {} to its newer build and removed the old files.", e.name)
+            format!(
+                "Updated {} to its newer build and removed the old files.",
+                e.name
+            )
         } else {
-            format!("Updated {} to {} and removed the old files.", e.name, new.name)
+            format!(
+                "Updated {} to {} and removed the old files.",
+                e.name, new.name
+            )
         });
     }
     Step::Gone(notice)

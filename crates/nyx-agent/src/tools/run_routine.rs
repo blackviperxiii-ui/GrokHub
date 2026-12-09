@@ -97,7 +97,7 @@ pub fn run_in(config_dir: &Path, ctx: &ToolCtx<'_>, args: &Value) -> ToolOutput 
         Err(e) => return ToolOutput::err(e),
     };
     let consent = crate::routine_consent::approver(config_dir, routine);
-    let report = routine_run::run(&RunSpec {
+    let spec = RunSpec {
         routine,
         dir,
         workspace: ctx.workspace,
@@ -112,7 +112,8 @@ pub fn run_in(config_dir: &Path, ctx: &ToolCtx<'_>, args: &Value) -> ToolOutput 
         stop: ctx.stop,
         brain: None,
         words: None,
-    });
+    };
+    let report = routine_run::run_in_session(&spec, ctx.session);
     crate::routine_log::record(config_dir, routine, "chat", &report);
     // Step outputs are outside text.
     let text = super::fence::fence("routine", &report.text());

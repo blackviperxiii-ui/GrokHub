@@ -967,7 +967,7 @@ describe("Code tab", () => {
     Object.assign(window, { __TAURI_INTERNALS__: {} });
     api.codeRepo.mockResolvedValue(repo({ files: [] }));
     render(<Code shown onOpenSettings={() => {}} />);
-    expect(await screen.findByRole("button", { name: "README.md" })).toBeInTheDocument();
+    expect(await screen.findByRole("tab", { name: "README.md" })).toBeInTheDocument();
     expect(api.codeFilesList.mock.calls).toEqual([[""]]);
     // A file made outside the app.
     api.codeFilesList.mockResolvedValue({
@@ -976,7 +976,7 @@ describe("Code tab", () => {
       more: false,
     });
     await userEvent.click(screen.getByRole("button", { name: "Refresh" }));
-    expect(await screen.findByRole("button", { name: "made-outside.txt" })).toBeInTheDocument();
+    expect(await screen.findByRole("tab", { name: "made-outside.txt" })).toBeInTheDocument();
     expect(api.codeFilesList.mock.calls).toEqual([[""], [""]]);
   });
 
@@ -1521,5 +1521,121 @@ describe("Code tab", () => {
     await userEvent.click(runBtn);
     await waitFor(() => expect(api.codeTestRun).toHaveBeenCalledTimes(1));
     expect(document.querySelectorAll(".code-tests .cta")).toHaveLength(1);
+  });
+
+  it("keeps Editor toolbar buttons quiet so the canvas dominates and uses cta for error recovery", async () => {
+    api.codeRepo.mockRejectedValueOnce("repo offline").mockResolvedValueOnce(repo());
+    render(<Code shown onOpenSettings={() => {}} />);
+    const retry = await screen.findByRole("button", { name: "Try again" });
+    expect(retry).toHaveClass("cta");
+    await userEvent.click(retry);
+    const reviewBtn = await screen.findByRole("button", { name: "Ask the agent to review" });
+    expect(reviewBtn).toHaveClass("quiet");
+    expect(screen.getByRole("button", { name: "Refresh" })).toHaveClass("quiet");
+  });
+
+  it("preserves open diff and test output across side-tab switches", async () => {
+    api.codeRepo.mockResolvedValue(repo());
+    api.codeDiff.mockResolvedValue({ path: "src/a.rs", text: "-old\n+keep me\n", cut: false });
+    api.codeTestPlan.mockResolvedValue({ command: "cargo test", remembered: "cargo test" });
+    render(<Code shown onOpenSettings={() => {}} />);
+
+    await userEvent.click(await screen.findByRole("button", { name: /src\/a\.rs/ }));
+    expect(await screen.findByLabelText("Diff of src/a.rs")).toBeInTheDocument();
+
+    await openSideTab("Tests");
+    await waitFor(() => expect(screen.getByLabelText("Test command")).toHaveValue("cargo test"));
+    await userEvent.click(screen.getByRole("button", { name: "Run tests" }));
+    await waitFor(() => expect(api.codeTestRun).toHaveBeenCalledTimes(1));
+
+    await openSideTab("Editor");
+    expect(screen.getByLabelText("Diff of src/a.rs")).toBeVisible();
+  });
+
+  it("refreshes uncommitted changed files when an agent turn finishes and lets Diff jump into Editor", async () => {
+    Object.assign(window, { __TAURI_INTERNALS__: {} });
+    const initial = repo({ files: [{ path: "src/a.rs", status: "modified", staged: false }] });
+    const afterTurn = repo({
+      files: [
+        { path: "src/a.rs", status: "modified", staged: false },
+        { path: "src/new_file.rs", status: "added", staged: false },
+      ],
+    });
+    api.codeRepo.mockResolvedValueOnce(initial).mockResolvedValue(afterTurn);
+    api.codeDiff.mockResolvedValue({ path: "src/new_file.rs", text: "-old\n+pub fn hi() {}\n", cut: false });
+    api.codeFileRead.mockResolvedValue({ path: "src/new_file.rs", text: "pub fn hi() {}\n", root: "/work/demo" });
+    render(<Code shown onOpenSettings={() => {}} />);
+    expect(await screen.findByRole("button", { name: /src\/a\.rs/ })).toBeInTheDocument();
+
+    // Simulate agent turn start then finish.
+    await userEvent.click(screen.getByRole("button", { name: "stub reply" }));
+    await userEvent.click(screen.getByRole("button", { name: "stub reply" }));
+    await userEvent.click(await screen.findByRole("button", { name: /src\/new_file\.rs/ }));
+    expect(await screen.findByLabelText("Diff of src/new_file.rs")).toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("button", { name: "Open in Editor" }));
+    await waitFor(() => expect(api.codeFileRead).toHaveBeenCalledWith("src/new_file.rs"));
+  });
+
+  it("resets split pane width on double-click and supports Enter, Clear, and Ask agent to fix in Tests", async () => {
+    localStorage.setItem("code.agentWidthPct", "64");
+    api.codeRepo.mockResolvedValue(repo({ files: [] }));
+    api.codeTestPlan.mockResolvedValue({ command: "npm test", remembered: "npm test" });
+    api.codeTestRun.mockResolvedValue({ command: "npm test", exit: 1, output: "FAIL src/foo.test.ts", cut: false });
+    render(<Code shown onOpenSettings={() => {}} />);
+
+    const handle = screen.getByRole("separator", { name: "Resize agent and editor" });
+    expect(handle).toHaveAttribute("aria-valuenow", "64");
+    await userEvent.dblClick(handle);
+    expect(handle).toHaveAttribute("aria-valuenow", "50");
+    expect(localStorage.getItem("code.agentWidthPct")).toBe("50");
+
+    await openSideTab("Tests");
+    const input = await screen.findByLabelText("Test command");
+    await waitFor(() => expect(input).toHaveValue("npm test"));
+    await userEvent.type(input, "{Enter}");
+    await waitFor(() => expect(api.codeTestRun).toHaveBeenCalledWith("npm test"));
+    expect(await screen.findByRole("status")).toHaveTextContent("Tests exited with 1.");
+
+    await userEvent.click(screen.getByRole("button", { name: "Ask agent to fix" }));
+    await waitFor(() => expect(screen.getByTestId("agent-chat")).toHaveTextContent("FAIL src/foo.test.ts"));
+
+    await userEvent.click(screen.getByRole("button", { name: "Clear" }));
+    expect(screen.queryByRole("log", { name: "Test output" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Ask agent to fix" })).toBeNull();
+  });
+
+  it("closes an open diff and lets Review dismiss or ask the agent to fix a finding", async () => {
+    api.codeRepo.mockResolvedValue(repo());
+    api.codeDiff.mockResolvedValue({ path: "src/a.rs", text: "-old\n+new\n", cut: false });
+    api.loadChat.mockResolvedValue({
+      id: "shell-new-1",
+      title: "Code",
+      lines: [
+        { role: "user", text: CODE_REVIEW_PROMPT },
+        { role: "assistant", text: REVIEW_JSON },
+      ],
+      earlier: 0,
+    });
+    render(<Code shown onOpenSettings={() => {}} />);
+
+    await userEvent.click(await screen.findByRole("button", { name: /src\/a\.rs/ }));
+    expect(await screen.findByRole("region", { name: "Diff of src/a.rs" })).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Close diff" }));
+    expect(screen.queryByRole("region", { name: "Diff of src/a.rs" })).toBeNull();
+
+    await userEvent.click(screen.getByRole("button", { name: "Ask the agent to review" }));
+    await userEvent.click(screen.getByRole("button", { name: "stub reply" }));
+    await userEvent.click(screen.getByRole("button", { name: "stub reply" }));
+    expect(await screen.findByText("Needs attention")).toBeInTheDocument();
+
+    const fixButtons = screen.getAllByRole("button", { name: "Ask agent to fix" });
+    await userEvent.click(fixButtons[0]);
+    await waitFor(() =>
+      expect(screen.getByTestId("agent-chat")).toHaveTextContent("src/review.rs:12"),
+    );
+
+    await userEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    expect(screen.queryByText("Needs attention")).toBeNull();
   });
 });

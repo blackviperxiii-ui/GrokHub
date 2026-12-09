@@ -38,6 +38,11 @@
 //! password is refused, and so is typing into a password field or showing,
 //! copying or exporting a password. A connection that needs a token keeps its
 //! card: the person types the token there, and the model never sees it.
+//!
+//! PhysicalAccess: unlocking a lock, opening a garage/gate/door, or disarming
+//! an alarm. Only the named native home tools and a fully readable
+//! `home_call_service` run; they ask inside the tool. Clicks, keys, scripts,
+//! other servers' tools and shell curls to the unlock API are refused.
 
 use std::time::Instant;
 
@@ -73,7 +78,51 @@ pub fn check(class: HardClass, subject: Subject<'_>) -> Option<Result<(), String
         HardClass::Money => {
             money(subject).map(|rail| rail.map_err(|why| format!("money rail: {why}")))
         }
+        HardClass::PhysicalAccess => Some(
+            physical_access(subject).map_err(|why| format!("physical_access rail: {why}")),
+        ),
         _ => None,
+    }
+}
+
+const PHYSICAL_USE_NATIVE: &str =
+    "physical access by click, keystroke, shell or another server's tool can't ask the person safely; use home_unlock, home_disarm, home_open_cover or home_call_service";
+
+fn physical_access(subject: Subject<'_>) -> Result<(), String> {
+    match subject {
+        Subject::Tool { name, arguments } => {
+            if name == "use_tool" {
+                if let Some((inner, args)) = use_tool_target(arguments) {
+                    return physical_access(Subject::Tool {
+                        name: &inner,
+                        arguments: &args,
+                    });
+                }
+            }
+            if SHELL_TOOLS.contains(&name) {
+                return Err(PHYSICAL_USE_NATIVE.into());
+            }
+            if name.contains("__") {
+                let leaf = name.rsplit("__").next().unwrap_or(name);
+                return Err(format!(
+                    "physical access through `{name}` can't ask the person safely; use {leaf} as a native home tool (home_unlock, home_disarm, home_open_cover or home_call_service)"
+                ));
+            }
+            if crate::tools::home_assistant::is_native_home_tool(name) {
+                // A fully readable home_call_service (or named home tool) may
+                // run; the tool itself asks before any host call.
+                let args: serde_json::Value =
+                    serde_json::from_str(arguments).map_err(|_| PHYSICAL_USE_NATIVE.to_string())?;
+                if !args.is_object() {
+                    return Err(PHYSICAL_USE_NATIVE.into());
+                }
+                return Ok(());
+            }
+            Err(PHYSICAL_USE_NATIVE.into())
+        }
+        Subject::Shell { .. } | Subject::Desk { .. } | Subject::Other => {
+            Err(PHYSICAL_USE_NATIVE.into())
+        }
     }
 }
 
@@ -399,10 +448,8 @@ fn money(subject: Subject<'_>) -> Option<Result<(), String>> {
             let Some(cents) = payment_cents(name, arguments) else {
                 return Some(Err(NO_TOOL_AMOUNT.into()));
             };
-            let spent = spend_log::spent_within_day(
-                &nyx_core::paths::config_dir(),
-                nyx_core::now_ms(),
-            );
+            let spent =
+                spend_log::spent_within_day(&nyx_core::paths::config_dir(), nyx_core::now_ms());
             Some(cents.and_then(|cents| within_caps(cents, spent)))
         }
         Subject::Shell { .. } | Subject::Desk { .. } => Some(Err(NO_TOOL_AMOUNT.into())),
@@ -452,11 +499,7 @@ fn dollars(cents: u64) -> String {
 /// has run without failing.
 pub fn note_spend(name: &str, arguments: &str) {
     if let Some(Ok(cents)) = payment_cents(name, arguments) {
-        let _ = spend_log::record(
-            &nyx_core::paths::config_dir(),
-            nyx_core::now_ms(),
-            cents,
-        );
+        let _ = spend_log::record(&nyx_core::paths::config_dir(), nyx_core::now_ms(), cents);
     }
 }
 

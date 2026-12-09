@@ -211,10 +211,7 @@ fn folder_facts(config_dir: &Path, facts: &mut Vec<String>) {
         }
         if let Some(rec) = nyx_core::model_download::installed(&dir) {
             facts.push(format!("Last finished download there: {}.", rec.file));
-        } else if dir
-            .join(nyx_core::model_download::INSTALLED_FILE)
-            .is_file()
-        {
+        } else if dir.join(nyx_core::model_download::INSTALLED_FILE).is_file() {
             facts.push(
                 "The download record there names a file that's gone or a different size.".into(),
             );
@@ -324,9 +321,13 @@ fn draft_fact(drafter: &str, decision: ld::Decision) -> String {
         ld::Decision::On => format!("Draft model {drafter}: on."),
         ld::Decision::Off(why) => format!("Draft model {drafter}: off, because {why}."),
         ld::Decision::NeedsTest => format!("Draft model {drafter}: on; speed test pending."),
-        ld::Decision::NoRoom => {
-            format!("Draft model {drafter}: no room beside the model, so a smaller model runs.")
+        ld::Decision::Held(why) => {
+            format!("Draft model {drafter}: held back until its speed test passes, because {why}.")
         }
+        ld::Decision::NoRoom => format!(
+            "Draft model {drafter}: off, because {}.",
+            local_spec::DRAFT_NO_ROOM
+        ),
     }
 }
 
@@ -354,7 +355,7 @@ mod tests {
         );
         assert_eq!(
             draft_fact(d, ld::Decision::NoRoom),
-            "Draft model Gemma 4 12B draft model: no room beside the model, so a smaller model runs."
+            "Draft model Gemma 4 12B draft model: off, because the draft model doesn't fit beside the model on this computer."
         );
     }
 

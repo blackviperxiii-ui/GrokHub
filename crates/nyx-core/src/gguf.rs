@@ -131,6 +131,16 @@ const MAX_TENSORS: u64 = 1 << 16;
 const MAX_ARRAY: u64 = 1 << 20;
 const MAX_DIMS: u32 = 8;
 
+/// What a GGUF file is expected to be. A language model (chat, draft, vision
+/// projector) names its `general.architecture`; diffusion, voice and other
+/// weight files written by stable-diffusion.cpp style converters often carry
+/// no keys at all, only tensors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GgufExpect {
+    Llm,
+    Weights,
+}
+
 /// Header + tensor layout needed by the GGUF safety scanner.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GgufScanInfo {
@@ -138,6 +148,15 @@ pub struct GgufScanInfo {
     pub chat_templates: Vec<String>,
     pub data_end: u64,
     pub alignment: u64,
+    pub tensor_count: u64,
+}
+
+/// Metadata-only header info parsed before tensor table or weight bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeaderScanInfo {
+    pub arch: String,
+    pub chat_templates: Vec<String>,
+    pub is_split_continuation: bool,
     pub tensor_count: u64,
 }
 
@@ -281,6 +300,15 @@ fn item_of(t: u32, r: &mut impl Read) -> Result<u64, String> {
     Ok(int_of(t, r)?.unwrap_or(0))
 }
 
+/// A `[PAD<n>]` filler the GGUF converter adds to round a vocabulary up to
+/// the embedding size. Sizes of one family differ only in these, so the
+/// tokenizer hash leaves them out (llama.cpp drafts across such a gap).
+fn is_pad_token(s: &str) -> bool {
+    s.strip_prefix("[PAD")
+        .and_then(|rest| rest.strip_suffix(']'))
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// `tokens` hashes each item of a string array instead of skipping it;
 /// `keep` returns every item of a number array; `keep_texts` returns every
 /// item of a string array.
@@ -304,6 +332,9 @@ fn value(
                     Some(h) => {
                         for _ in 0..len {
                             let s = string(r)?;
+                            if is_pad_token(&s) {
+                                continue;
+                            }
                             h.update((s.len() as u64).to_le_bytes());
                             h.update(s.as_bytes());
                         }
@@ -356,26 +387,37 @@ fn is_expert_tensor(name: &str) -> bool {
         .any(|seg| seg.starts_with("ffn_") && seg.ends_with("_exps"))
 }
 
-fn parse_inner(
-    r: &mut impl Read,
-    file_bytes: u64,
+struct ParsedKv {
+    tensors: u64,
+    ints: Vec<(String, u64)>,
+    pattern: Option<Vec<u64>>,
+    heads: Vec<u64>,
+    arch: String,
+    vocab_model: String,
+    vocab: Option<Sha256>,
+    chat_templates: Vec<String>,
+    is_split_continuation: bool,
+}
+
+fn parse_kv_section(
+    r: &mut CountRead<'_, impl Read>,
     allow_split_continuation: bool,
-) -> Result<GgufScanInfo, String> {
-    let mut r = CountRead { inner: r, read: 0 };
+    expect: GgufExpect,
+) -> Result<ParsedKv, String> {
     let mut magic = [0u8; 4];
     r.read_exact(&mut magic).map_err(|e| e.to_string())?;
     if &magic != b"GGUF" {
         return Err("not a GGUF file".into());
     }
-    let version = u32_le(&mut r)?;
+    let version = u32_le(r)?;
     if !(2..=3).contains(&version) {
         return Err(format!("GGUF version {version} is not supported"));
     }
-    let tensors = u64_le(&mut r)?;
+    let tensors = u64_le(r)?;
     if tensors > MAX_TENSORS {
         return Err(format!("GGUF header lists {tensors} tensors"));
     }
-    let kv = u64_le(&mut r)?;
+    let kv = u64_le(r)?;
     if kv > MAX_KV {
         return Err(format!("GGUF header lists {kv} keys"));
     }
@@ -387,14 +429,14 @@ fn parse_inner(
     let mut vocab: Option<Sha256> = None;
     let mut chat_templates = Vec::new();
     for _ in 0..kv {
-        let key = string(&mut r)?;
-        let t = u32_le(&mut r)?;
+        let key = string(r)?;
+        let t = u32_le(r)?;
         let sink = (key == "tokenizer.ggml.tokens").then(|| vocab.insert(Sha256::new()));
         let is_pattern = key.ends_with(".attention.sliding_window_pattern");
         let is_heads = key.ends_with(".attention.head_count_kv");
         let is_chat_template =
             key == "tokenizer.chat_template" || key.starts_with("tokenizer.chat_template.");
-        match value(t, &mut r, sink, is_pattern || is_heads, is_chat_template)? {
+        match value(t, r, sink, is_pattern || is_heads, is_chat_template)? {
             Value::Text(s) if key == "general.architecture" => arch = s,
             Value::Text(s) if key == "tokenizer.ggml.model" => vocab_model = s,
             Value::Text(s) if is_chat_template => chat_templates.push(s),
@@ -411,7 +453,46 @@ fn parse_inner(
             _ => {}
         }
     }
-    let tokenizer = vocab.map(|h| {
+    let is_split_continuation = ints.iter().any(|(k, v)| k == "split.no" && *v > 0);
+    match expect {
+        GgufExpect::Llm
+            if arch.is_empty() && !(allow_split_continuation && is_split_continuation) =>
+        {
+            return Err("GGUF header has no general.architecture".into());
+        }
+        GgufExpect::Weights if tensors == 0 => {
+            return Err("GGUF header lists no tensors".into());
+        }
+        _ => {}
+    }
+    Ok(ParsedKv {
+        tensors,
+        ints,
+        pattern,
+        heads,
+        arch,
+        vocab_model,
+        vocab,
+        chat_templates,
+        is_split_continuation,
+    })
+}
+
+fn parse_inner(
+    r: &mut impl Read,
+    file_bytes: u64,
+    allow_split_continuation: bool,
+    expect: GgufExpect,
+) -> Result<GgufScanInfo, String> {
+    let mut r = CountRead { inner: r, read: 0 };
+    let parsed = parse_kv_section(&mut r, allow_split_continuation, expect)?;
+    let tensors = parsed.tensors;
+    let ints = parsed.ints;
+    let pattern = parsed.pattern;
+    let heads = parsed.heads;
+    let arch = parsed.arch;
+    let vocab_model = parsed.vocab_model;
+    let tokenizer = parsed.vocab.map(|h| {
         let tokens = hex::encode(h.finalize());
         hex::encode(Sha256::digest(format!("{vocab_model}\0{tokens}")))
     });
@@ -421,10 +502,7 @@ fn parse_inner(
             .find(|(k, _)| *k == key)
             .map_or(0, |(_, v)| u32::try_from(*v).unwrap_or(u32::MAX))
     };
-    let is_split_continuation = ints.iter().any(|(k, v)| k == "split.no" && *v > 0);
-    if arch.is_empty() && !(allow_split_continuation && is_split_continuation) {
-        return Err("GGUF header has no general.architecture".into());
-    }
+    let chat_templates = parsed.chat_templates;
     let alignment = ints
         .iter()
         .find(|(k, _)| k == "general.alignment")
@@ -524,18 +602,137 @@ fn parse_inner(
 
 /// The header of a GGUF v2/v3 stream.
 pub fn parse_meta(r: &mut impl Read, file_bytes: u64) -> Result<GgufMeta, String> {
-    parse_inner(r, file_bytes, false).map(|info| info.meta)
+    parse_inner(r, file_bytes, false, GgufExpect::Llm).map(|info| info.meta)
 }
 
 /// Header + chat templates + tensor table layout of a GGUF v2/v3 stream.
 pub fn parse_scan_info(r: &mut impl Read, file_bytes: u64) -> Result<GgufScanInfo, String> {
-    parse_inner(r, file_bytes, true)
+    parse_inner(r, file_bytes, true, GgufExpect::Llm)
+}
+
+/// [`parse_scan_info`] for a file of the given kind: [`GgufExpect::Weights`]
+/// needs no `general.architecture` but at least one tensor.
+pub fn parse_scan_info_for(
+    r: &mut impl Read,
+    file_bytes: u64,
+    expect: GgufExpect,
+) -> Result<GgufScanInfo, String> {
+    parse_inner(r, file_bytes, true, expect)
+}
+
+/// Read only the GGUF metadata header (magic, counts, KV pairs) without
+/// reading the tensor table or weight bytes.
+pub fn parse_header_scan(
+    r: &mut impl Read,
+    allow_split_continuation: bool,
+    expect: GgufExpect,
+) -> Result<HeaderScanInfo, String> {
+    let mut r = CountRead { inner: r, read: 0 };
+    let parsed = parse_kv_section(&mut r, allow_split_continuation, expect)?;
+    Ok(HeaderScanInfo {
+        arch: parsed.arch,
+        chat_templates: parsed.chat_templates,
+        is_split_continuation: parsed.is_split_continuation,
+        tensor_count: parsed.tensors,
+    })
+}
+
+/// Ordered sibling shard paths for a split GGUF filename (`<stem>-DDDDD-of-DDDDD.gguf`),
+/// or `None` when `path` does not follow llama.cpp's split-shard naming.
+pub fn split_shard_paths(path: &Path) -> Option<Vec<std::path::PathBuf>> {
+    let name = path.file_name()?.to_str()?;
+    let (stem, ext) = name.rsplit_once('.')?;
+    if !ext.eq_ignore_ascii_case("gguf") || stem.len() < 15 {
+        return None;
+    }
+    let suffix_start = stem.len() - 15;
+    if !stem.is_char_boundary(suffix_start) {
+        return None;
+    }
+    let (prefix, tail) = stem.split_at(suffix_start);
+    if prefix.is_empty() || !tail.starts_with('-') || &tail[6..10] != "-of-" {
+        return None;
+    }
+    let idx_str = &tail[1..6];
+    let cnt_str = &tail[10..15];
+    if !idx_str.bytes().all(|b| b.is_ascii_digit())
+        || !cnt_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let idx: u32 = idx_str.parse().ok()?;
+    let count: u32 = cnt_str.parse().ok()?;
+    if count < 2 || idx == 0 || idx > count || count > 99_999 {
+        return None;
+    }
+    let parent = path.parent();
+    Some(
+        (1..=count)
+            .map(|i| {
+                let shard = format!("{prefix}-{i:05}-of-{count:05}.{ext}");
+                match parent {
+                    Some(p) if !p.as_os_str().is_empty() => p.join(shard),
+                    _ => std::path::PathBuf::from(shard),
+                }
+            })
+            .collect(),
+    )
+}
+
+/// Existing shard files on disk for `path` (all present split shards in order,
+/// or `vec![path]` for a single-file GGUF).
+pub fn existing_shards(path: &Path) -> Vec<std::path::PathBuf> {
+    if let Some(shards) = split_shard_paths(path) {
+        let found: Vec<_> = shards.into_iter().filter(|p| p.is_file()).collect();
+        if !found.is_empty() {
+            return found;
+        }
+    }
+    if path.is_file() {
+        vec![path.to_path_buf()]
+    } else {
+        Vec::new()
+    }
+}
+
+/// Total bytes on disk across `path` and any present sibling GGUF shards.
+pub fn model_bytes(path: &Path) -> u64 {
+    let shards = existing_shards(path);
+    if shards.is_empty() {
+        std::fs::metadata(path).map_or(0, |m| m.len())
+    } else {
+        shards
+            .iter()
+            .map(|p| std::fs::metadata(p).map_or(0, |m| m.len()))
+            .sum()
+    }
 }
 
 pub fn read_meta(path: &Path) -> Result<GgufMeta, String> {
     let f = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let bytes = f.metadata().map(|m| m.len()).unwrap_or(0);
-    parse_meta(&mut BufReader::new(f), bytes)
+    let shard1_bytes = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let mut meta = parse_meta(&mut BufReader::new(f), shard1_bytes)?;
+    if let Some(shards) = split_shard_paths(path) {
+        let mut total_bytes = 0u64;
+        for shard in &shards {
+            if shard == path {
+                total_bytes = total_bytes.saturating_add(shard1_bytes);
+                continue;
+            }
+            let Ok(sf) = File::open(shard) else {
+                continue;
+            };
+            let s_bytes = sf.metadata().map(|m| m.len()).unwrap_or(0);
+            total_bytes = total_bytes.saturating_add(s_bytes);
+            if meta.is_moe()
+                && let Ok(info) = parse_scan_info(&mut BufReader::new(sf), s_bytes)
+            {
+                meta.expert_bytes = meta.expert_bytes.saturating_add(info.meta.expert_bytes);
+            }
+        }
+        meta.file_mb = total_bytes / (1_024 * 1_024);
+    }
+    Ok(meta)
 }
 
 pub fn read_scan_info(path: &Path) -> Result<GgufScanInfo, String> {
@@ -788,6 +985,24 @@ mod tests {
             big.tokenizer,
             with("gemma4", &["<pad>", "<eos>", "helloworld"]).tokenizer
         );
+        // A family's sizes pad their vocabularies to different lengths with
+        // [PAD<n>] fillers (Qwen2.5-Coder 7B to 152064, 0.5B to 151936): the
+        // same vocabulary. A real token that only looks like one still counts.
+        let seven_b = with(
+            "gemma4",
+            &["<pad>", "<eos>", "hello", "world", "[PAD4]", "[PAD5]"],
+        );
+        let half_b = with("gemma4", &["<pad>", "<eos>", "hello", "world", "[PAD4]"]);
+        assert_eq!(seven_b.tokenizer, big.tokenizer);
+        assert_eq!(half_b.tokenizer, big.tokenizer);
+        assert_ne!(
+            with("gemma4", &["<pad>", "<eos>", "hello", "world", "[PAD]"]).tokenizer,
+            big.tokenizer
+        );
+        assert_ne!(
+            with("gemma4", &["<pad>", "<eos>", "hello", "world", "[PAD4x]"]).tokenizer,
+            big.tokenizer
+        );
         let none = Header::new().text("general.architecture", "llama");
         assert_eq!(
             parse_meta(&mut none.bytes().as_slice(), 0)
@@ -831,6 +1046,55 @@ mod tests {
         assert_eq!(read_meta(&path).unwrap().block_count, 16);
         assert!(read_meta(&dir.join("missing.gguf")).is_err());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A stable-diffusion.cpp style GGUF: no keys at all, one F32 tensor of
+    /// 4 values (16 bytes), data at a 32-byte boundary, then `pad` bytes.
+    fn weights_only_gguf(tensors: u64, pad: usize) -> Vec<u8> {
+        let mut raw = b"GGUF".to_vec();
+        raw.extend(3u32.to_le_bytes());
+        raw.extend(tensors.to_le_bytes());
+        raw.extend(0u64.to_le_bytes()); // no keys
+        for i in 0..tensors {
+            let tname = format!("model.diffusion_model.w{i}");
+            raw.extend((tname.len() as u64).to_le_bytes());
+            raw.extend(tname.as_bytes());
+            raw.extend(1u32.to_le_bytes()); // n_dims
+            raw.extend(4u64.to_le_bytes()); // 4 elems
+            raw.extend(0u32.to_le_bytes()); // F32
+            raw.extend((i * 32).to_le_bytes()); // offset
+        }
+        let data = raw.len().div_ceil(32) * 32;
+        let last_end = if tensors == 0 { 0 } else { (tensors - 1) * 32 + 16 };
+        raw.resize(data + last_end as usize + pad, 0);
+        raw
+    }
+
+    #[test]
+    fn a_weights_gguf_needs_tensors_but_no_architecture_and_an_llm_still_needs_one() {
+        let raw = weights_only_gguf(1, 0);
+        let len = raw.len() as u64;
+        let info = parse_scan_info_for(&mut raw.as_slice(), len, GgufExpect::Weights).unwrap();
+        assert_eq!(info.tensor_count, 1);
+        assert_eq!(info.meta.arch, "");
+        assert_eq!(info.data_end, len);
+        assert_eq!(
+            parse_scan_info_for(&mut raw.as_slice(), len, GgufExpect::Llm),
+            Err("GGUF header has no general.architecture".into())
+        );
+        assert_eq!(
+            parse_scan_info(&mut raw.as_slice(), len),
+            Err("GGUF header has no general.architecture".into())
+        );
+        assert_eq!(
+            parse_meta(&mut raw.as_slice(), len),
+            Err("GGUF header has no general.architecture".into())
+        );
+        let empty = weights_only_gguf(0, 0);
+        assert_eq!(
+            parse_scan_info_for(&mut empty.as_slice(), empty.len() as u64, GgufExpect::Weights),
+            Err("GGUF header lists no tensors".into())
+        );
     }
 
     #[test]
@@ -919,5 +1183,51 @@ mod tests {
         let meta = parse_meta(&mut raw.as_slice(), 100 * 1_024 * 1_024).unwrap();
         assert_eq!(meta.expert_bytes, 4_320);
         assert!(meta.is_moe());
+    }
+
+    #[test]
+    fn split_gguf_sums_all_shards_and_scans_continuation_experts() {
+        let dir = std::env::temp_dir().join(format!("gh-gguf-split-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Shard 1: metadata only (0 tensors), like Qwen4-35B-A3B shard 00001-of-00002.
+        let s1 = dir.join("model-00001-of-00002.gguf");
+        let h1 = Header::new()
+            .text("general.architecture", "qwen3moe")
+            .u32("qwen3moe.block_count", 2)
+            .u32("qwen3moe.context_length", 32_768)
+            .u32("qwen3moe.attention.head_count", 16)
+            .u32("qwen3moe.attention.head_count_kv", 4)
+            .u32("qwen3moe.embedding_length", 2_048)
+            .u32("qwen3moe.expert_count", 64);
+        std::fs::write(&s1, h1.bytes()).unwrap();
+
+        // Shard 2: continuation header + routed expert tensor + padding to 4 MiB.
+        let s2 = dir.join("model-00002-of-00002.gguf");
+        let h2 = Header::new().u32("split.no", 1).u32("split.count", 2);
+        let mut raw2 = b"GGUF".to_vec();
+        raw2.extend(3u32.to_le_bytes());
+        raw2.extend(1u64.to_le_bytes()); // 1 tensor
+        raw2.extend(h2.1.to_le_bytes());
+        raw2.extend(&h2.0);
+        let tname = "blk.0.ffn_gate_exps.weight";
+        raw2.extend((tname.len() as u64).to_le_bytes());
+        raw2.extend(tname.as_bytes());
+        raw2.extend(2u32.to_le_bytes());
+        raw2.extend(256u64.to_le_bytes());
+        raw2.extend(1_024u64.to_le_bytes()); // 1024 Q4_K blocks = 147_456 bytes
+        raw2.extend(12u32.to_le_bytes());
+        raw2.extend(0u64.to_le_bytes());
+        raw2.resize(4 * 1_024 * 1_024, 0);
+        std::fs::write(&s2, &raw2).unwrap();
+
+        let expected_bytes = h1.bytes().len() as u64 + raw2.len() as u64;
+        assert_eq!(model_bytes(&s1), expected_bytes);
+        assert_eq!(existing_shards(&s1), vec![s1.clone(), s2]);
+        let meta = read_meta(&s1).unwrap();
+        assert_eq!(meta.file_mb, expected_bytes / (1_024 * 1_024));
+        assert_eq!(meta.expert_bytes, 1_024 * 144);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

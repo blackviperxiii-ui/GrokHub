@@ -19,6 +19,7 @@ vi.mock("./teamApi", () => api);
 
 import {
   AGENTS_EMPTY,
+  DISCARD_QUESTION,
   GONE_COMPUTER,
   idFor,
   KEPT_FOLDER,
@@ -28,6 +29,7 @@ import {
   SHARE_PAUSED,
   Team,
   TASKS_EMPTY,
+  TEAM_LEDE,
   TEAM_RULE,
 } from "./Team";
 
@@ -188,6 +190,14 @@ describe("idFor", () => {
 });
 
 describe("Team", () => {
+  it("renders the Agents heading and one-line helper lede", async () => {
+    render(<Team />);
+    expect(await screen.findByText(TEAM_LEDE)).toBeInTheDocument();
+    const shell = document.querySelector("section.page-shell.team");
+    expect(shell).toHaveAttribute("aria-label", "Agents");
+    expect(within(shell as HTMLElement).getAllByRole("heading", { name: "Agents" })[0]).toBeInTheDocument();
+  });
+
   it("shows each agent's kind, access, team and who it talks to without empty double-middots", async () => {
     api.getTeam.mockResolvedValue({
       ...PAGE,
@@ -529,5 +539,124 @@ describe("the task log when a read fails", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("shows a repeated poll error once, does not re-emit over newer status, and clears on recovery", async () => {
+    const asked: AgentTask = {
+      id: "task-1",
+      from: "person",
+      to: "writer",
+      state: "TASK_STATE_COMPLETED",
+      asked: "Status check?",
+      reply: "All green.",
+      started_ms: 1,
+      ended_ms: 2,
+    };
+    api.saveAgent.mockResolvedValue(PAGE);
+    api.getAgentTasks
+      .mockResolvedValueOnce([asked])
+      .mockRejectedValueOnce("the log is busy")
+      .mockRejectedValueOnce("the log is busy")
+      .mockResolvedValueOnce([asked])
+      .mockRejectedValueOnce("the log is busy")
+      .mockResolvedValueOnce([asked]);
+
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"], shouldAdvanceTime: true });
+    try {
+      render(<Team />);
+      expect(await screen.findByText("Status check?")).toBeInTheDocument();
+      expect(screen.queryByRole("status")).toBeNull();
+
+      // Poll 2 fails -> error shown once.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5000);
+      });
+      expect(screen.getByRole("status")).toHaveTextContent("the log is busy");
+
+      // Saving an agent shows "Saved Writer."; Poll 3 failing with the same error does not bring it back.
+      await userEvent.click((await card("Writer")).getByRole("button", { name: "Edit" }));
+      await userEvent.click(screen.getByRole("button", { name: "Save" }));
+      expect(screen.getByRole("status")).toHaveTextContent("Saved Writer.");
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5000);
+      });
+      expect(screen.getByRole("status")).toHaveTextContent("Saved Writer.");
+
+      // Poll 4 succeeds (resets poll error state), then Poll 5 fails -> shows error again.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5000);
+      });
+      expect(screen.getByRole("status")).toHaveTextContent("Saved Writer.");
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5000);
+      });
+      expect(screen.getByRole("status")).toHaveTextContent("the log is busy");
+
+      // Poll 6 succeeds while poll error is displayed -> clears it.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5000);
+      });
+      expect(screen.queryByRole("status")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("discard confirmation on dirty Team forms", () => {
+  it("asks before discarding a changed AgentForm on Escape, Cancel, or kind switch", async () => {
+    render(<Team />);
+    await userEvent.click(await screen.findByRole("button", { name: "New role" }));
+    const roleForm = within(screen.getByRole("form", { name: "New role" }));
+    await userEvent.type(roleForm.getByLabelText("Name"), "Researcher");
+    await userEvent.type(roleForm.getByLabelText("How it works and what it knows"), "Checks primary sources.");
+
+    // Escape asks instead of wiping typed text.
+    await userEvent.keyboard("{Escape}");
+    expect(roleForm.getByRole("group", { name: DISCARD_QUESTION })).toBeInTheDocument();
+    await userEvent.click(roleForm.getByRole("button", { name: "Keep" }));
+    expect(roleForm.queryByRole("group", { name: DISCARD_QUESTION })).toBeNull();
+    expect(roleForm.getByLabelText("Name")).toHaveValue("Researcher");
+    expect(roleForm.getByLabelText("How it works and what it knows")).toHaveValue("Checks primary sources.");
+
+    // Switching kind (which would remount key={kind}) asks before discarding.
+    await userEvent.click(screen.getByRole("button", { name: "New family" }));
+    expect(screen.getByRole("form", { name: "New role" })).toBeInTheDocument();
+    expect(roleForm.getByRole("group", { name: DISCARD_QUESTION })).toBeInTheDocument();
+    await userEvent.click(roleForm.getByRole("button", { name: "Keep" }));
+    expect(roleForm.getByLabelText("How it works and what it knows")).toHaveValue("Checks primary sources.");
+
+    await userEvent.click(screen.getByRole("button", { name: "New family" }));
+    await userEvent.click(roleForm.getByRole("button", { name: "Discard" }));
+    expect(screen.queryByRole("form", { name: "New role" })).toBeNull();
+    expect(screen.getByRole("form", { name: "New family" })).toBeInTheDocument();
+
+    // Cancel on a changed Edit form asks and keeps edits on Keep, closes on Discard.
+    const familyForm = within(screen.getByRole("form", { name: "New family" }));
+    await userEvent.type(familyForm.getByLabelText("Name"), "Kin");
+    await userEvent.click(familyForm.getByRole("button", { name: "Cancel" }));
+    expect(familyForm.getByRole("group", { name: DISCARD_QUESTION })).toBeInTheDocument();
+    await userEvent.click(familyForm.getByRole("button", { name: "Discard" }));
+    expect(screen.queryByRole("form", { name: "New family" })).toBeNull();
+  });
+
+  it("asks before discarding a changed TeamForm on Escape or switching to another team", async () => {
+    render(<Team />);
+    await userEvent.click(await screen.findByRole("button", { name: "New team" }));
+    const newForm = within(screen.getByRole("form", { name: "New team" }));
+    await userEvent.type(newForm.getByLabelText("Name"), "Ops");
+
+    await userEvent.keyboard("{Escape}");
+    expect(newForm.getByRole("group", { name: DISCARD_QUESTION })).toBeInTheDocument();
+    await userEvent.click(newForm.getByRole("button", { name: "Keep" }));
+    expect(newForm.getByLabelText("Name")).toHaveValue("Ops");
+
+    await userEvent.click((await card("Desk")).getByRole("button", { name: "Edit" }));
+    expect(newForm.getByRole("group", { name: DISCARD_QUESTION })).toBeInTheDocument();
+    await userEvent.click(newForm.getByRole("button", { name: "Discard" }));
+    expect(screen.queryByRole("form", { name: "New team" })).toBeNull();
+    expect(screen.getByRole("form", { name: "Edit Desk" })).toBeInTheDocument();
   });
 });

@@ -1,1 +1,0 @@
-- Settings: Behavior no longer repeats the habit and learning loops that Memory and Learned already manage; Background drops the "Server-governed" limits line, Labs drops a stale Marketplace pointer, and the Workboard tidy row loses a duplicated archive line.

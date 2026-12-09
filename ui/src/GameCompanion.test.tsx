@@ -1,13 +1,14 @@
 import "@testing-library/jest-dom/vitest";
-import { render, screen, waitFor } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { CompanionFrame } from "./api";
+import type { CompanionFrame, CompanionNote } from "./api";
 
 const api = vi.hoisted(() => ({
   companionFrame: vi.fn<
     (noteId: number, lastPlayed: number, steamAppId?: number | null) => Promise<CompanionFrame>
   >(),
+  companionNote: vi.fn<(appId: number) => Promise<CompanionNote>>(),
   companionSetNote: vi.fn<(appId: number, text: string) => Promise<string>>(),
 }));
 
@@ -19,6 +20,8 @@ import { GameCompanion, NEWS_UNAVAILABLE, NO_NEWS, noteIdFor } from "./GameCompa
 describe("GameCompanion", () => {
   beforeEach(() => {
     for (const fn of Object.values(api)) fn.mockReset();
+    api.companionNote.mockResolvedValue({ game: "Portal 2", note: "" });
+    api.companionSetNote.mockImplementation(async (_id, text) => text);
   });
 
   it("keys notes by Steam app id or Battle.net seed", () => {
@@ -26,7 +29,8 @@ describe("GameCompanion", () => {
     expect(noteIdFor({ kind: "battlenet", seed: 42 })).toBe(42);
   });
 
-  it("renders notes, news, guides and the empty game-screen slot", async () => {
+  it("renders notes, news, guides and hides the empty game-screen slot when no children exist", async () => {
+    api.companionNote.mockResolvedValue({ game: "Portal 2", note: "try co-op" });
     api.companionFrame.mockResolvedValue({
       note: "try co-op",
       news: [{ title: "Patch notes", url: "https://example.com/p" }],
@@ -34,15 +38,15 @@ describe("GameCompanion", () => {
     });
     render(<GameCompanion target={{ kind: "steam", appId: 620, lastPlayed: 1_700_000_000 }} />);
     await screen.findByDisplayValue("try co-op");
+    expect(api.companionNote).toHaveBeenCalledWith(620);
     expect(api.companionFrame).toHaveBeenCalledWith(620, 1_700_000_000, 620);
     expect(screen.getByRole("link", { name: "Patch notes" })).toHaveAttribute(
       "href",
       "https://example.com/p",
     );
     expect(screen.getByRole("link", { name: "Top-rated community guides" })).toBeVisible();
-    expect(screen.getByLabelText("Game screen")).toHaveTextContent(
-      "Game details land here in a later update.",
-    );
+    expect(screen.queryByLabelText("Game screen")).toBeNull();
+    expect(screen.queryByText("Game details land here in a later update.")).toBeNull();
 
     api.companionSetNote.mockResolvedValue("finish it");
     await userEvent.clear(screen.getByLabelText("Game note"));
@@ -73,7 +77,8 @@ describe("GameCompanion", () => {
     api.companionFrame.mockResolvedValue({ note: "", news: [], guidesUrl: null });
     rerender(<GameCompanion target={{ kind: "battlenet", seed: 9 }} />);
     await waitFor(() => expect(api.companionFrame).toHaveBeenCalledWith(9, 0, null));
-    expect(await screen.findByText(NEWS_UNAVAILABLE)).toBeVisible();
+    expect(NEWS_UNAVAILABLE).toBe("News isn't available for this game");
+    expect(await screen.findByText("News isn't available for this game")).toBeVisible();
   });
 
   it("mounts children into the game-screen slot", async () => {
@@ -84,5 +89,58 @@ describe("GameCompanion", () => {
       </GameCompanion>,
     );
     expect(await screen.findByText("WoW screen")).toBeVisible();
+  });
+
+  it("keeps note editable and saveable when news fails, and retries news inside its block", async () => {
+    api.companionNote.mockResolvedValue({ game: "Portal 2", note: "saved earlier" });
+    api.companionFrame.mockRejectedValueOnce("Steam news offline");
+    render(<GameCompanion target={{ kind: "steam", appId: 620, lastPlayed: 1_700_000_000 }} />);
+
+    expect(await screen.findByDisplayValue("saved earlier")).toBeVisible();
+    const news = screen.getByLabelText("News since last played");
+    expect(await within(news).findByRole("status")).toHaveTextContent("Steam news offline");
+    const retry = within(news).getByRole("button", { name: "Try again" });
+
+    api.companionSetNote.mockResolvedValue("saved even without news");
+    await userEvent.clear(screen.getByLabelText("Game note"));
+    await userEvent.type(screen.getByLabelText("Game note"), "saved even without news");
+    await userEvent.click(screen.getByRole("button", { name: "Save note" }));
+    expect(api.companionSetNote).toHaveBeenCalledWith(620, "saved even without news");
+
+    api.companionFrame.mockResolvedValueOnce({
+      note: "saved earlier",
+      news: [{ title: "Recovered news", url: "https://example.com/ok" }],
+      guidesUrl: null,
+    });
+    await userEvent.click(retry);
+    expect(await within(news).findByRole("link", { name: "Recovered news" })).toBeVisible();
+  });
+
+  it("does not overwrite text typed while the saved note is still loading", async () => {
+    let resolveNote: (v: CompanionNote) => void = () => {};
+    api.companionNote.mockImplementationOnce(() => new Promise((res) => (resolveNote = res)));
+    api.companionFrame.mockResolvedValue({ note: "stale server note", news: [], guidesUrl: null });
+    render(<GameCompanion target={{ kind: "steam", appId: 620, lastPlayed: 1_700_000_000 }} />);
+
+    const box = screen.getByLabelText("Game note");
+    await userEvent.type(box, "my fresh draft");
+    resolveNote({ game: "Portal 2", note: "stale server note" });
+    await waitFor(() => expect(api.companionFrame).toHaveBeenCalled());
+    expect(box).toHaveValue("my fresh draft");
+  });
+
+  it("autosaves an unsaved note when switching games before Save is clicked", async () => {
+    api.companionNote.mockResolvedValue({ game: "Portal 2", note: "" });
+    api.companionFrame.mockResolvedValue({ note: "", news: [], guidesUrl: null });
+    const { rerender, unmount } = render(
+      <GameCompanion key="steam-620" target={{ kind: "steam", appId: 620, lastPlayed: 1_700_000_000 }} />,
+    );
+    await waitFor(() => expect(api.companionNote).toHaveBeenCalledWith(620));
+    await userEvent.type(screen.getByLabelText("Game note"), "remember turret puzzle");
+
+    // Switching games cleanly unmounts/remounts by key (as Library.tsx does) and flushes the note.
+    rerender(<GameCompanion key="battlenet-9" target={{ kind: "battlenet", seed: 9 }} />);
+    await waitFor(() => expect(api.companionSetNote).toHaveBeenCalledWith(620, "remember turret puzzle"));
+    unmount();
   });
 });

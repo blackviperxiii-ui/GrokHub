@@ -284,12 +284,16 @@ mod tests {
         let b = board(&o, NOW + 5, 0);
         assert_eq!(b.mine.len(), 1);
         assert_eq!(b.mine[0].detail, "30 / 99 · 69 levels to 99");
-        // Only a dropped goal can be restored: a done one stays on the shelf.
+        // Undoing a Done goal also puts it back on the active board with its prior progress.
         apply(&mut o, &[GoalAct::Done { id: id.clone() }], &[], NOW + 6);
-        apply(&mut o, &[GoalAct::Restore { id }], &[], NOW + 7);
-        let b = board(&o, NOW + 8, 0);
-        assert!(b.mine.is_empty());
-        assert_eq!(b.season.done, 1);
+        assert!(board(&o, NOW + 7, 0).mine.is_empty());
+        assert_eq!(board(&o, NOW + 7, 0).season.done, 1);
+        apply(&mut o, &[GoalAct::Restore { id }], &[], NOW + 8);
+        let b = board(&o, NOW + 9, 0);
+        assert_eq!(b.mine.len(), 1);
+        assert_eq!(b.mine[0].detail, "30 / 99 · 69 levels to 99");
+        assert_eq!(b.season.done, 0);
+        assert!(b.season.trophies.is_empty());
         let a: GoalAct = serde_json::from_str(r#"{"act":"restore","id":"g1"}"#).unwrap();
         assert_eq!(a, GoalAct::Restore { id: "g1".into() });
     }

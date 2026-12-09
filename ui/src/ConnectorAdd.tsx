@@ -7,6 +7,7 @@ import {
   type ConnectorsChanged,
 } from "./api";
 import { ConnectorKey } from "./ConnectorKey";
+import { useRovingTabs } from "./features/roving-tabs/useRovingTabs";
 import { ExternalLink, StatusLine, useNote } from "./ui";
 
 export const PASTE_HINT = '{"mcpServers": {"name": {"command": "npx", "args": ["…"]}}}';
@@ -138,27 +139,14 @@ export function ConnectorAdd({
   }, [busy, picking, onClose]);
 
   const tabOrder: ("catalog" | "paste")[] = ["catalog", "paste"];
+  const { onKeyDown: onTabListKeyDown } = useRovingTabs({
+    onMove: (index) => setTab(tabOrder[index] ?? tab),
+  });
 
   return (
     <div className="connector-add" role="dialog" aria-label="Add a connector">
       <div className="connector-add-head">
-        <div
-          role="tablist"
-          aria-label="How to add"
-          onKeyDown={(e) => {
-            const idx = tabOrder.indexOf(tab);
-            let nextIdx = -1;
-            if (e.key === "ArrowRight") nextIdx = (idx + 1) % tabOrder.length;
-            else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + tabOrder.length) % tabOrder.length;
-            else if (e.key === "Home") nextIdx = 0;
-            else if (e.key === "End") nextIdx = tabOrder.length - 1;
-            if (nextIdx < 0) return;
-            e.preventDefault();
-            setTab(tabOrder[nextIdx]);
-            const btns = e.currentTarget.querySelectorAll<HTMLElement>('[role="tab"]');
-            btns[nextIdx]?.focus();
-          }}
-        >
+        <div role="tablist" aria-label="How to add" onKeyDown={onTabListKeyDown}>
           <button
             type="button"
             role="tab"

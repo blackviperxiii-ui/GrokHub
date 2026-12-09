@@ -1,1 +1,0 @@
-- Local routing & tool calls: mark Qwen2.5-Coder-7B non-coding in the catalog (no tool-call training), promote `openai-gpt-oss-20b-heretic-mxfp4_moe` as the preferred `gpt-oss` coding pick over stock, and add tolerant Harmony tool-call recovery plus a single retry on `llama-server` tool-parse failures.

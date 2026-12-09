@@ -88,7 +88,7 @@ fn desktop_schema(i: usize) -> Value {
 
 /// Read-only tools, sent first. All eager except `scheduler_list`.
 pub fn read_defs() -> &'static [ToolDef] {
-    static DEFS: [ToolDef; 21] = [
+    static DEFS: [ToolDef; 26] = [
         ToolDef {
             name: "read_file",
             blurb: "Read a workspace file",
@@ -174,6 +174,34 @@ pub fn read_defs() -> &'static [ToolDef] {
             visible: always,
         },
         ToolDef {
+            name: crate::repair::RESTORE_TOOL,
+            blurb: "Take a restore point before a repair",
+            defer: true,
+            schema: crate::repair::restore_point_schema,
+            visible: always,
+        },
+        ToolDef {
+            name: crate::repair::REPAIR_TOOL,
+            blurb: "Run one repair step",
+            defer: true,
+            schema: crate::repair::repair_step_schema,
+            visible: always,
+        },
+        ToolDef {
+            name: crate::repair::APPLY_TOOL,
+            blurb: "Apply a diagnose fix plan by plan_id",
+            defer: true,
+            schema: crate::repair::repair_apply_schema,
+            visible: always,
+        },
+        ToolDef {
+            name: crate::repair::UNDO_TOOL,
+            blurb: "Undo a repair apply run by run_id",
+            defer: true,
+            schema: crate::repair::repair_undo_schema,
+            visible: always,
+        },
+        ToolDef {
             name: local_ai::STATUS,
             blurb: "Diagnose the local model by reading its own folders",
             defer: true,
@@ -216,6 +244,13 @@ pub fn read_defs() -> &'static [ToolDef] {
             visible: home_assistant_on,
         },
         ToolDef {
+            name: home_assistant::LIST_DEVICES,
+            blurb: "List smart-home devices by room or kind",
+            defer: true,
+            schema: home_assistant::list_devices_schema,
+            visible: home_assistant_on,
+        },
+        ToolDef {
             name: home_assistant::GET_STATE,
             blurb: "Read one Home Assistant entity's state",
             defer: true,
@@ -243,7 +278,7 @@ pub fn read_defs() -> &'static [ToolDef] {
 /// Mutating and gated tools. Edit and shell stay eager (the general coding set);
 /// scheduler, media, desktop, connection and the rest are deferred.
 pub fn action_defs() -> &'static [ToolDef] {
-    static DEFS: [ToolDef; 27] = [
+    static DEFS: [ToolDef; 38] = [
         ToolDef {
             name: "send_subagent_message",
             blurb: "Send a message to a spawned subagent",
@@ -398,6 +433,83 @@ pub fn action_defs() -> &'static [ToolDef] {
             blurb: "Call a Home Assistant service to control a device",
             defer: true,
             schema: home_assistant::call_service_schema,
+            visible: home_assistant_action_on,
+        },
+        ToolDef {
+            name: home_assistant::SET_POWER,
+            blurb: "Turn a smart-home device on or off",
+            defer: true,
+            schema: home_assistant::set_power_schema,
+            visible: home_assistant_action_on,
+        },
+        ToolDef {
+            name: home_assistant::SET_LEVEL,
+            blurb: "Set brightness or cover position 0–100",
+            defer: true,
+            schema: home_assistant::set_level_schema,
+            visible: home_assistant_action_on,
+        },
+        ToolDef {
+            name: home_assistant::SET_COLOR,
+            blurb: "Set a light's color or color temperature",
+            defer: true,
+            schema: home_assistant::set_color_schema,
+            visible: home_assistant_action_on,
+        },
+        ToolDef {
+            name: home_assistant::SET_TEMPERATURE,
+            blurb: "Set a thermostat target temperature",
+            defer: true,
+            schema: home_assistant::set_temperature_schema,
+            visible: home_assistant_action_on,
+        },
+        ToolDef {
+            name: home_assistant::UNLOCK,
+            blurb: "Unlock a lock (asks first)",
+            defer: true,
+            schema: home_assistant::unlock_schema,
+            visible: home_assistant_action_on,
+        },
+        ToolDef {
+            name: home_assistant::LOCK,
+            blurb: "Lock a lock",
+            defer: true,
+            schema: home_assistant::lock_schema,
+            visible: home_assistant_action_on,
+        },
+        ToolDef {
+            name: home_assistant::OPEN_COVER,
+            blurb: "Open a cover (garage/gate ask first)",
+            defer: true,
+            schema: home_assistant::open_cover_schema,
+            visible: home_assistant_action_on,
+        },
+        ToolDef {
+            name: home_assistant::CLOSE_COVER,
+            blurb: "Close a cover",
+            defer: true,
+            schema: home_assistant::close_cover_schema,
+            visible: home_assistant_action_on,
+        },
+        ToolDef {
+            name: home_assistant::ARM,
+            blurb: "Arm a security system",
+            defer: true,
+            schema: home_assistant::arm_schema,
+            visible: home_assistant_action_on,
+        },
+        ToolDef {
+            name: home_assistant::DISARM,
+            blurb: "Disarm a security system (asks first)",
+            defer: true,
+            schema: home_assistant::disarm_schema,
+            visible: home_assistant_action_on,
+        },
+        ToolDef {
+            name: home_assistant::RUN_SCENE,
+            blurb: "Run a smart-home scene",
+            defer: true,
+            schema: home_assistant::run_scene_schema,
             visible: home_assistant_action_on,
         },
         ToolDef {

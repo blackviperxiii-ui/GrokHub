@@ -2,8 +2,9 @@
 // row says "Sharing" while this computer's hub is on, or "Last frame" with a
 // thumbnail of the newest screenshot. Tapping it opens Devices.
 import { useEffect, useState } from "react";
-import "./Settings.css";
+import "./features/settings/Settings.css";
 import { getDeviceGlance, type DeviceGlance } from "./api";
+import { startPoll } from "./features/poll/startPoll";
 
 /** How often the row re-reads, so a share started elsewhere shows. */
 export const GLANCE_MS = 15_000;
@@ -41,10 +42,10 @@ export function DeviceGlanceRow({ active = true, onOpen }: { active?: boolean; o
         );
     }
     read();
-    const timer = window.setInterval(read, GLANCE_MS);
+    const stop = startPoll(read, { intervalMs: GLANCE_MS });
     return () => {
       live = false;
-      window.clearInterval(timer);
+      stop();
     };
   }, [active]);
 

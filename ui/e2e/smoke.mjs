@@ -708,7 +708,7 @@ async function connectors(s, config) {
     mcpFile,
     JSON.stringify({ mcpServers: { box: { command: process.execPath, args: [script] } } }),
   );
-  await tab(s, "MCPs & Connectors");
+  await tab(s, "Connectors");
   await waitFor("the connector row", async () => {
     const t = await textOf(s, ".card.connector .card-status");
     return t === "Not checked" ? t : null;
@@ -1087,8 +1087,8 @@ async function peerDoor(s, config) {
   const auth = { Authorization: `Bearer ${token}` };
   console.log(`paired ${PEER_PC} with the hub on port ${port}`);
 
-  await tab(s, "Team");
-  await press("New role", "//section[@aria-label='Team']//button[normalize-space()='New role']");
+  await tab(s, "Agents");
+  await press("New role", "//section[@aria-label='Agents']//button[normalize-space()='New role']");
   const form = "form[aria-label='New role']";
   await typeInto(s, await waitFor("the agent form", () => find(s, `${form} input`)), PEER_AGENT);
   await typeInto(s, await find(s, `${form} textarea`), "Answers when the garden shop is open.");
@@ -1105,7 +1105,7 @@ async function peerDoor(s, config) {
   if (made.share !== true || JSON.stringify(made.share_with) !== JSON.stringify([PEER_PC])) {
     throw new Error(`the agent was saved as ${JSON.stringify(made)}`);
   }
-  const card = await waitFor("the agent's card", () => find(s, `section[aria-label='Team'] li[aria-label='${PEER_AGENT}']`));
+  const card = await waitFor("the agent's card", () => find(s, `section[aria-label='Agents'] li[aria-label='${PEER_AGENT}']`));
   const cardSays = await cardText(s, card, (t) => t.includes("shared with 1 computer"));
   if (!cardSays.includes("Role · Ask first · shared with 1 computer")) throw new Error(`the card said ${JSON.stringify(cardSays)}`);
 
@@ -1147,7 +1147,7 @@ async function peerDoor(s, config) {
   });
   console.log(`after stop share the door answers ${closed}`);
 
-  await tab(s, "Team");
+  await tab(s, "Agents");
   await press("Remove", `//li[@aria-label='${PEER_AGENT}']//button[normalize-space()='Remove']`);
   await press("Remove to confirm", `//div[@aria-label='Remove ${PEER_AGENT}?']//button[normalize-space()='Remove']`);
   await waitFor("the shared agent gone from agent-team.json", async () => {
@@ -1160,9 +1160,9 @@ async function peerDoor(s, config) {
 // exchange in the task log (agent-tasks.jsonl), then remove the agent so the
 // steps after this one see the chat's usual tools.
 async function team(s, config) {
-  await tab(s, "Team");
+  await tab(s, "Agents");
   const one = async (xpath) => (await wd("POST", `${s}/elements`, { using: "xpath", value: xpath }))[0];
-  const newRole = await waitFor("New role", () => one("//section[@aria-label='Team']//button[normalize-space()='New role']"));
+  const newRole = await waitFor("New role", () => one("//section[@aria-label='Agents']//button[normalize-space()='New role']"));
   await wd("POST", `${s}/element/${newRole[ELEMENT]}/click`, {});
   const form = "form[aria-label='New role']";
   await typeInto(s, await waitFor("the agent form", () => find(s, `${form} input`)), TEAM_NAME);
@@ -1176,7 +1176,7 @@ async function team(s, config) {
   if (made.kind !== "role" || made.access !== "ask" || made.name !== TEAM_NAME) {
     throw new Error(`the agent was saved as ${JSON.stringify(made)}`);
   }
-  await waitFor("the agent's card", () => find(s, `section[aria-label='Team'] li[aria-label='${TEAM_NAME}']`));
+  await waitFor("the agent's card", () => find(s, `section[aria-label='Agents'] li[aria-label='${TEAM_NAME}']`));
   console.log(`Team page made ${TEAM_ID} (${made.kind}, ${made.access})`);
 
   await tab(s, "Chat");
@@ -1198,7 +1198,7 @@ async function team(s, config) {
   }
   console.log(`task log: ${JSON.stringify({ from: logged.from, to: logged.to, state: logged.state, reply: logged.reply })}`);
 
-  await tab(s, "Team");
+  await tab(s, "Agents");
   const row = await waitFor("the task log row", () =>
     find(s, `ul[aria-label='Task log'] li[aria-label='You asked ${TEAM_NAME}']`),
   );
@@ -2128,7 +2128,7 @@ async function noSidewaysScroll(s, when) {
  * pass may leave over the composer. */
 const FIRST_RUN_SKIP =
   "//div[contains(@class,'first-run-backdrop')]//div[@role='dialog']" +
-  "//button[normalize-space()='Skip setup' or normalize-space()='Skip for now']";
+  "//button[normalize-space()='Not now' or normalize-space()='Skip setup' or normalize-space()='Skip for now']";
 
 async function skipFirstRun(s) {
   // The windows open one after another, so give the first one time to land.

@@ -1,1 +1,0 @@
-- Settings slim 1: auto-save `Defaults` without a Save button, remove the `Always collapse` toggle (preserving stored `alwaysCollapseThoughts`), show `Priority service tier` only when an xAI API key is saved, and show `Bot Desktop` only when desktop control is enabled.

@@ -515,6 +515,11 @@ mod tests {
         assert!(!checked[0].needs_sign_in);
         assert!(checked[0].can_disconnect);
 
+        // Remount / leave-and-return uses list, not check: stay connected.
+        let after_leave = list(&d.workspace);
+        assert_eq!(after_leave[0].status, "connected", "{:?}", after_leave[0]);
+        assert_eq!(after_leave[0].tools, 1);
+
         let tool = checked[0].tool_rows[0].name.clone();
         let off = set_tool_enabled(&d.workspace, "box", &tool, false).expect("tool off");
         assert_eq!(off.status, format!("Turned off box's {tool}"));

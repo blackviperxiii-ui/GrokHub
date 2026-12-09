@@ -8,10 +8,10 @@ pub mod board_notion;
 pub mod board_obsidian;
 pub mod brain;
 mod builtin_skills;
-pub mod chat_skills;
 pub mod cache_watch;
 pub mod channels_email;
 pub mod channels_net;
+pub mod chat_skills;
 pub mod check_decide;
 mod checkpoint;
 pub mod circuit_breaker;
@@ -34,7 +34,8 @@ pub mod elevate;
 pub mod episode;
 mod eval;
 mod events;
-mod file_checkpoint;
+pub mod file_checkpoint;
+pub mod fleet_keys;
 mod gate;
 pub mod grounding;
 pub mod harness;
@@ -45,6 +46,7 @@ mod image_budget;
 pub mod imagine_keychain;
 pub mod indexers;
 pub mod keyring_blob;
+pub mod matter;
 mod lead;
 mod loopback;
 mod lru_map;
@@ -200,9 +202,8 @@ pub use plan_skills::{
 pub use prompt::{
     apply_no_tool_prompt, assemble, chat_volatile_tail, code_skills_section, paths_block,
     prompt_need_from_job, system_prompt, system_prompt_chat_parts, system_prompt_from_chat,
-    system_prompt_parts,
-    system_prompt_with, tool_set_from_job, AssembledPrompt, ChatTail, DynamicTail, PromptNeed,
-    PromptProfile, DYNAMIC_BOUNDARY,
+    system_prompt_parts, system_prompt_with, tool_set_from_job, AssembledPrompt, ChatTail,
+    DynamicTail, PromptNeed, PromptProfile, DYNAMIC_BOUNDARY,
 };
 pub use reflect_pass::{reflect_sessions, ReflectModel, ReflectPass};
 pub use repo_rules::{
@@ -236,10 +237,9 @@ pub use session_tools::{
 pub use skills::{
     active_always_on, active_builtin_bodies, builtin_names, builtin_text,
     discover as discover_skills, discover_all as discover_all_skills,
-    discover_chat as discover_chat_skills, heavy_skill_in_prompt,
-    invalidate_discover_cache, is_vstack_skill_name, set_skill_off_in, skill_is_off_in,
-    skill_name_key, skill_quarantine_in, skills_off_in, Skill, SkillSource, BUILTIN_ALWAYS_ON,
-    BUILTIN_SKILL_BODIES,
+    discover_chat as discover_chat_skills, heavy_skill_in_prompt, invalidate_discover_cache,
+    is_vstack_skill_name, set_skill_off_in, skill_is_off_in, skill_name_key, skill_quarantine_in,
+    skills_off_in, Skill, SkillSource, BUILTIN_ALWAYS_ON, BUILTIN_SKILL_BODIES,
 };
 pub use sse::SseParser;
 pub use subagent::{
@@ -256,8 +256,19 @@ pub use tasks::{
 };
 pub use tools::control::{take_automation_changes, AutomationChange};
 pub use tools::home_assistant::{
-    available as home_assistant_available, clear_host as clear_home_assistant_host,
-    set_host as set_home_assistant_host, HomeAssistantOps, OFF_MSG as HOME_ASSISTANT_OFF,
+    apply_silence_undo as home_silence_undo, available as home_assistant_available,
+    clear_host as clear_home_assistant_host, known_devices as known_home_assistant_devices,
+    set_host as set_home_assistant_host,
+    set_kind as set_home_device_kind, set_script_body as set_home_script_body, HomeAssistantOps,
+    ScriptBody as HomeScriptBody, ScriptStep as HomeScriptStep, OFF_MSG as HOME_ASSISTANT_OFF,
+};
+pub use tools::home_device_change::DeviceTarget as HomeDeviceTarget;
+pub use tools::home_matter::{
+    available as home_matter_available, clear_host as clear_home_matter_host,
+    commission_pairing_code, listed_devices as list_matter_devices,
+    register_device as register_matter_device,
+    set_host as set_home_matter_host, set_kind as set_matter_device_kind, MatterCommissionError,
+    MatterOps, OFF_MSG as HOME_MATTER_OFF,
 };
 pub use tools::lsp::{shutdown_all as lsp_shutdown_all, shutdown_session as lsp_shutdown_session};
 pub use tools::mods::{set_host as set_mods_host, ModsOps};
@@ -268,7 +279,8 @@ pub use tools::{
     run_media_tool, schemas_for, schemas_for_job, seal_brave_key, searxng_url_problem,
     tool_schemas, tool_set_for_kind, tool_set_refusal, DeferredToolsSettings, DesktopOps,
     ImagineApi, ImagineSource, ToolOutput, ToolSet, WebSearchBackend, WebSearchSettings,
-    CHAT_CODE_TOOL_REFUSED, CODE_ONLY_TOOLS, PC_TOOLS, READ_ONLY_PHASE, TOOL_SET_OUTSIDE,
+    CHAT_CODE_TOOL_REFUSED, CHAT_FILE_TOOLS, CODE_ONLY_TOOLS, PC_TOOLS, READ_ONLY_PHASE,
+    TOOL_SET_OUTSIDE,
     WEB_SEARCH_BACKENDS,
 };
 pub use unattended::{run_unattended, UnattendedDone, UnattendedRun};

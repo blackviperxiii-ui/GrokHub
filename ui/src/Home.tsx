@@ -21,15 +21,17 @@ import {
   type TileAction,
   type TileView,
 } from "./api";
-import { ChipRow, useChipRow } from "./Chips";
+import { engineStripChips, QuickChips, useChipRow } from "./Chips";
+import { errorText } from "./errorText";
 import { FollowUpRow } from "./Goals";
 import { HomeEdit } from "./HomeEdit";
 import { GameNote, useNoteStatus } from "./GameNote";
 import { PcSheet } from "./PcSheet";
 import { openExternal } from "./external";
+import { copyText } from "./features/clipboard/copyText";
 import { PageShell } from "./LayoutPrimitives";
 import { NyxCard } from "./NyxCard";
-import { artUrl } from "./nyx";
+import { useArtUrl } from "./nyx";
 import type { View } from "./Palette";
 import type { Section } from "./sections";
 import { NO_STEPS, Weeks, XpBar } from "./xp";
@@ -49,6 +51,8 @@ export interface HomeRoutes {
   /** Puts the text in the chat box; nothing is sent. */
   onAsk: (text: string) => void;
   onSettings: (section: Section) => void;
+  /** Opens Phone and chat apps inside Connectors. */
+  onOpenChannels?: () => void;
   /** Opens a module's details sheet (PC Rig → Details). */
   onDetails?: (module: string) => void;
 }
@@ -145,7 +149,7 @@ export function runAction(
             reload();
           },
           (err) => {
-            say(String(err));
+            say(errorText(err));
             reload();
           },
         );
@@ -158,9 +162,9 @@ export function runAction(
     case "copySetup":
       if (!remote) {
         void homeSetupSteps(a.module)
-          .then((steps) => navigator.clipboard.writeText(steps))
+          .then((steps) => copyText(steps))
           .then(
-            () => say(SETUP_COPIED),
+            (ok) => say(ok ? SETUP_COPIED : SETUP_NOT_COPIED),
             () => say(SETUP_NOT_COPIED),
           );
       }
@@ -305,6 +309,31 @@ function Go({ label, onClick, children }: { label: string; onClick: () => void; 
   );
 }
 
+function PersonalityTile({
+  tile,
+  remote,
+  onOpen,
+}: {
+  tile: Extract<HomeTile, { kind: "personality" }>;
+  remote: boolean;
+  onOpen: () => void;
+}) {
+  const url = useArtUrl(tile.picture);
+  const inner = (
+    <>
+      {url && <NyxCard className="home-nyx" url={url} path={tile.picture} draggable={false} />}
+      <span className="home-strong">{tile.name || "Default voice"}</span>
+    </>
+  );
+  return remote ? (
+    <div className="home-stack">{inner}</div>
+  ) : (
+    <Go label="Open Personality settings" onClick={onOpen}>
+      {inner}
+    </Go>
+  );
+}
+
 function body(
   tile: HomeTile,
   slot: HomeSlot,
@@ -416,22 +445,8 @@ function body(
         </div>
       );
     }
-    case "personality": {
-      const url = tile.picture ? artUrl(tile.picture) : null;
-      const inner = (
-        <>
-          {url && <NyxCard className="home-nyx" url={url} path={tile.picture} draggable={false} />}
-          <span className="home-strong">{tile.name || "Default voice"}</span>
-        </>
-      );
-      return remote ? (
-        <div className="home-stack">{inner}</div>
-      ) : (
-        <Go label="Open Personality settings" onClick={() => go.onSettings("personality")}>
-          {inner}
-        </Go>
-      );
-    }
+    case "personality":
+      return <PersonalityTile tile={tile} remote={remote} onOpen={() => go.onSettings("personality")} />;
     case "upNext":
       return (
         <Go label="Open Library" onClick={() => go.onOpen("library")}>
@@ -482,6 +497,28 @@ const SLOW_MODULES = new Set([
   "connection",
   "game_mode",
 ]);
+
+const HOME_SKELETON_TILES: ReadonlyArray<{ size: SlotSize; extraLine?: boolean }> = [
+  { size: "large", extraLine: true },
+  { size: "medium" },
+  { size: "small" },
+  { size: "small" },
+];
+
+/** Placeholder bento tiles shown while Home's first layout read is in flight. */
+function HomeSkeleton() {
+  return (
+    <ul className="home-grid" aria-busy="true" aria-label="Loading tiles">
+      {HOME_SKELETON_TILES.map((tile, i) => (
+        <li key={i} className={`home-tile ${tile.size} skeleton`} aria-hidden="true">
+          <span className="skeleton-line wide" />
+          {tile.extraLine && <span className="skeleton-line" />}
+          <span className="skeleton-line short" />
+        </li>
+      ))}
+    </ul>
+  );
+}
 
 /** Home: the cabin's tile grid from the same home_layout.json, shell first
  * with each tile loading behind it. Edit Home saves that same file. */
@@ -555,7 +592,7 @@ export function Home({
         },
         (err) => {
           if (gen !== genRef.current) return;
-          setSlotErrors((prev) => ({ ...prev, [module]: String(err) }));
+          setSlotErrors((prev) => ({ ...prev, [module]: errorText(err) }));
         },
       )
       .finally(() => {
@@ -587,7 +624,7 @@ export function Home({
       if (gen !== genRef.current) return;
       setNow(Date.now());
       if (shown.current) setOffline(true);
-      else setNote(String(err));
+      else setNote(errorText(err));
     } finally {
       if (gen === genRef.current) cycleBusy.current = false;
     }
@@ -661,7 +698,18 @@ export function Home({
         <h2>Home</h2>
         {page?.xpBar && <XpBar xp={page.xp} full />}
       </div>
-      <ChipRow chips={row.chips} onTap={tapChip} onHide={row.hide} />
+      <QuickChips
+        chips={engineStripChips(row.chips)}
+        reserve
+        onTap={(item) => {
+          const chip = row.chips.find((c) => c.id === item.id);
+          if (chip) tapChip(chip);
+        }}
+        onHide={(item) => {
+          const chip = row.chips.find((c) => c.id === item.id);
+          if (chip) row.hide(chip);
+        }}
+      />
       {note && (
         <p className="note status--error" role="status">
           {note}{" "}
@@ -701,27 +749,7 @@ export function Home({
           {status}
         </p>
       )}
-      {page === null && !note && (
-        <ul className="home-grid" aria-busy="true" aria-label="Loading tiles">
-          <li className="home-tile large skeleton" aria-hidden="true">
-            <span className="skeleton-line wide" />
-            <span className="skeleton-line" />
-            <span className="skeleton-line short" />
-          </li>
-          <li className="home-tile medium skeleton" aria-hidden="true">
-            <span className="skeleton-line wide" />
-            <span className="skeleton-line short" />
-          </li>
-          <li className="home-tile small skeleton" aria-hidden="true">
-            <span className="skeleton-line wide" />
-            <span className="skeleton-line short" />
-          </li>
-          <li className="home-tile small skeleton" aria-hidden="true">
-            <span className="skeleton-line wide" />
-            <span className="skeleton-line short" />
-          </li>
-        </ul>
-      )}
+      {page === null && !note && <HomeSkeleton />}
       {page && (
         <>
           <ul className="home-grid" aria-label="Tiles">
@@ -759,13 +787,25 @@ export function Home({
               );
             })}
           </ul>
+          {!remote && (
+            <div className="home-tile home-phone-tile" aria-label="Message me from my phone">
+              <h3>Phone &amp; chat apps</h3>
+              <Go
+                label="Message me from my phone"
+                onClick={() => (go.onOpenChannels ? go.onOpenChannels() : go.onOpen("connectors"))}
+              >
+                <span className="home-strong">Message me from my phone</span>
+                <span className="home-muted">Easiest: Telegram · Scan QR to pair</span>
+              </Go>
+            </div>
+          )}
           <div className="home-glance" role="group" aria-label="At a glance">
             <button type="button" onClick={() => go.onOpen("memory")}>
               Memory · {page.glance.memories ?? "—"}
               {page.glance.proposed > 0 && ` (${page.glance.proposed} to review)`}
             </button>
             <button type="button" onClick={() => go.onOpen("connectors")}>
-              MCPs & Connectors · {page.glance.connected} / {page.glance.connectors} connected
+              Connectors · {page.glance.connected} / {page.glance.connectors} connected
               {page.glance.failing > 0 && ` · ${page.glance.failing} failing`}
             </button>
           </div>

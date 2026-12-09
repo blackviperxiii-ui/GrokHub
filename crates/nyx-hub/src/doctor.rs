@@ -20,6 +20,7 @@ const SECRET_FILES: &[&str] = &[
     "secrets.json",
     "hub-state.json",
     "code-secrets.json",
+    "hub-tls/key.pem",
     "web-access/key.pem",
 ];
 
@@ -94,8 +95,7 @@ fn shell_auth() -> bool {
     fn map_err(_: keyring::Error) -> String {
         String::new()
     }
-    let backend =
-        nyx_agent::keyring_blob::OsBackend::new(nyx_core::brand::INTERNAL_ID, map_err);
+    let backend = nyx_agent::keyring_blob::OsBackend::new(nyx_core::brand::INTERNAL_ID, map_err);
     [SHELL_KEY_ACCOUNT, SHELL_SIGN_IN_ACCOUNT]
         .iter()
         .any(|account| {
@@ -126,10 +126,11 @@ pub fn skill_count(dir: &Path) -> usize {
 /// logs nothing).
 fn hub_health(dir: &Path, port: u16) -> Option<String> {
     use nyx_agent::harness as hx;
-    let url = format!("http://127.0.0.1:{port}/v1/health");
+    let url = format!("https://127.0.0.1:{port}/v1/health");
     hx::guard_quiet(dir, &hx::EgressReq::new(&url, &[])).ok()?;
     let agent = nyx_core::http::agent(nyx_core::http::Opts {
         overall: Some(Duration::from_millis(400)),
+        loopback_self_signed: true,
         ..Default::default()
     });
     agent
@@ -164,11 +165,8 @@ pub fn gather(dir: &Path, port: u16, fix: bool) -> Facts {
 /// without xAI (same sources as the shell's `ai_ready`, minus xAI itself).
 fn other_ai(dir: &Path) -> bool {
     nyx_agent::route::local::installed()
-        || !nyx_agent::route::providers::usable(
-            dir,
-            nyx_agent::route::providers::call_data(false),
-        )
-        .is_empty()
+        || !nyx_agent::route::providers::usable(dir, nyx_agent::route::providers::call_data(false))
+            .is_empty()
 }
 
 /// Safe repairs only: tighten the config dir and known secret files. Never
@@ -343,10 +341,16 @@ fn tighten_file(path: &Path) -> Option<String> {
 
 fn remote_lines(dir: &Path) -> Vec<DoctorLine> {
     let mut out = Vec::new();
-    // The hub listens on 0.0.0.0 by design; pairing is the gate.
+    // Default to 127.0.0.1 so fresh installs trigger no Windows Firewall prompt;
+    // non-loopback 0.0.0.0 requires Settings opt-in (`allowLanListeners`).
+    let hub_line = if nyx_core::fleet_lan::lan_bind_allowed(dir) {
+        "hub binds 0.0.0.0 (opt-in LAN enabled); pairing is the gate"
+    } else {
+        "hub binds 127.0.0.1 by default (opt-in LAN in Settings); pairing is the gate"
+    };
     out.push(DoctorLine {
         ok: true,
-        text: "hub binds 0.0.0.0 (LAN); pairing is the gate".into(),
+        text: hub_line.into(),
     });
     let cert = dir.join("web-access/cert.pem");
     let key = dir.join("web-access/key.pem");
@@ -511,7 +515,7 @@ mod tests {
             remote: vec![
                 DoctorLine {
                     ok: true,
-                    text: "hub binds 0.0.0.0 (LAN); pairing is the gate".into(),
+                    text: "hub binds 127.0.0.1 by default (opt-in LAN in Settings); pairing is the gate".into(),
                 },
                 DoctorLine {
                     ok: true,
@@ -533,10 +537,7 @@ mod tests {
     fn other_ai_without_xai_is_ok_on_the_auth_row() {
         let mut facts = empty_facts();
         facts.other_ai = true;
-        facts.hub_health = Some(format!(
-            r#"{{"ok":true,"kind":"{}"}}"#,
-            nyx_core::HUB_KIND
-        ));
+        facts.hub_health = Some(format!(r#"{{"ok":true,"kind":"{}"}}"#, nyx_core::HUB_KIND));
         let (text, ok) = report(&facts);
         assert!(ok, "{text}");
         assert!(

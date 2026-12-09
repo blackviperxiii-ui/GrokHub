@@ -18,6 +18,8 @@ fn profile(gpus: &[u64], unified: bool, ram_mb: u64) -> Profile {
         free_disk_mb: 500_000,
         simd: CpuSimd::Avx2,
         llama_build: Some(11_602),
+        gpu_name: String::new(),
+        amd_windows: false,
     }
 }
 
@@ -474,7 +476,7 @@ fn the_catalog_is_huihui_ai_abliterated_gemma_4_all_pinned() {
             m.id
         );
         assert!(m.download_mb > 0 && m.run_mb > m.download_mb, "{}", m.id);
-        assert!(m.min_llama_build.is_none_or(|b| b <= 12_963), "{}", m.id);
+        assert!(m.min_llama_build.is_none_or(|b| b <= 12_977), "{}", m.id);
     }
     // The defaults the picker chooses from stay the five Gemma 4 builds.
     let models: Vec<&LocalModel> = all.into_iter().filter(|m| !m.optional).collect();
@@ -550,7 +552,7 @@ fn the_catalog_is_huihui_ai_abliterated_gemma_4_all_pinned() {
     // The pinned engine is new enough for every row, and its x86 builds carry
     // the AVX-only CPU variants.
     let pinned = crate::runtime_download::manifest_for_key("linux-x86_64").expect("pinned");
-    assert_eq!(build_number(&pinned.version), Some(12_963));
+    assert_eq!(build_number(&pinned.version), Some(12_977));
 }
 
 #[test]
@@ -847,4 +849,154 @@ fn legacy_bench_json_loads_without_deleting_legacy_files() {
     assert_eq!(e.decode_tok_s, 14.5);
     assert_eq!(e.prefill_tok_s, None);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_bench_cache_for_one_machine_never_returns_another_machines_speed() {
+    let mut bench = BenchCache::new();
+    bench.insert_measured(
+        "old-gpu:8192:16384:ssd",
+        "qwen",
+        Some(9000),
+        40.0,
+        Some(900.0),
+    );
+    bench.insert_measured("this-pc:0:8192:ssd", "qwen", Some(8000), 6.0, Some(60.0));
+    bench.insert("legacy".into(), 12.0);
+
+    // Without a machine the newest engine build wins, whichever PC it was on.
+    assert_eq!(bench.get("qwen"), Some(40.0));
+
+    let here = bench.clone().for_machine("this-pc:0:8192:ssd");
+    assert_eq!(here.get("qwen"), Some(6.0));
+    assert_eq!(here.get("legacy"), Some(12.0));
+    assert_eq!(here.len(), 2);
+
+    let other = bench.for_machine("another-pc:0:4096:hdd");
+    assert_eq!(other.get("qwen"), None);
+    assert_eq!(other.get("legacy"), Some(12.0));
+}
+
+#[test]
+fn load_for_reads_only_this_machines_file_entries() {
+    let dir = std::env::temp_dir().join(format!("bench-scope-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut bench = BenchCache::new();
+    bench.insert_measured("a:0:8192:ssd", "m", None, 11.0, None);
+    bench.insert_measured("b:0:8192:ssd", "m", None, 22.0, None);
+    bench.save(&dir).unwrap();
+    assert_eq!(
+        BenchCache::load_for(&dir, "a:0:8192:ssd").get("m"),
+        Some(11.0)
+    );
+    assert_eq!(
+        BenchCache::load_for(&dir, "b:0:8192:ssd").get("m"),
+        Some(22.0)
+    );
+    assert_eq!(BenchCache::load_for(&dir, "c:0:8192:ssd").get("m"), None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+const QWEN4_ROWS: [&str; 3] = [
+    "qwen4-35b-a3b-q4_k_m",
+    "qwen4-35b-a3b-q8_0",
+    "qwen4-35b-a3b-miniplus-abliterated",
+];
+
+fn qwen4(p: &Profile) -> Vec<(&'static str, Bucket, bool)> {
+    score(p, local_models(), &BenchCache::new())
+        .into_iter()
+        .filter(|x| QWEN4_ROWS.contains(&x.model.id))
+        .map(|x| (x.model.id, x.bucket, x.preselected))
+        .collect()
+}
+
+fn qwen4_ready(p: Profile) -> Profile {
+    Profile {
+        llama_build: Some(12_969),
+        ..p
+    }
+}
+
+#[test]
+fn qwen4_rows_are_hidden_until_the_engine_has_qwen4_moe() {
+    let p = Profile {
+        llama_build: Some(12_963),
+        ..gpu(&[24_576], 65_536)
+    };
+    for x in score(&p, local_models(), &BenchCache::new())
+        .into_iter()
+        .filter(|x| x.model.id.starts_with("qwen4-35b-a3b-"))
+    {
+        assert_eq!(x.bucket, H, "{}", x.model.id);
+        assert!(
+            x.reason
+                .starts_with("Needs llama.cpp b12969 or newer; this engine is b12963."),
+            "{}: {}",
+            x.model.id,
+            x.reason
+        );
+    }
+}
+
+#[test]
+fn qwen4_rows_follow_the_hardware_once_the_engine_is_new_enough() {
+    // 16 GB of RAM and no GPU: the 22 GB resident set does not fit.
+    for (id, bucket, _) in qwen4(&qwen4_ready(cpu_only(16_384))) {
+        assert_eq!(bucket, H, "{id}");
+    }
+    // 32 GB of RAM: the Q4_K_M and the unrestricted build fit, the Q8_0 does not.
+    let got = qwen4(&qwen4_ready(cpu_only(32_768)));
+    assert_eq!(
+        got.iter().map(|(id, b, _)| (*id, *b)).collect::<Vec<_>>(),
+        vec![
+            ("qwen4-35b-a3b-q8_0", H),
+            ("qwen4-35b-a3b-q4_k_m", R),
+            ("qwen4-35b-a3b-miniplus-abliterated", R),
+        ]
+    );
+    // 64 GB of RAM: all three fit.
+    for (id, bucket, _) in qwen4(&qwen4_ready(cpu_only(65_536))) {
+        assert_ne!(bucket, H, "{id}");
+    }
+}
+
+#[test]
+fn qwen4_rows_are_never_preselected_for_first_run() {
+    for ram in [32_768, 65_536, 131_072] {
+        for p in [
+            qwen4_ready(cpu_only(ram)),
+            qwen4_ready(gpu(&[24_576], ram)),
+            Profile {
+                simd: CpuSimd::Neon,
+                ..qwen4_ready(apple(ram))
+            },
+        ] {
+            for (id, _, preselected) in qwen4(&p) {
+                assert!(!preselected, "{id} at {ram} MB");
+            }
+            assert!(
+                pre(&score(&p, local_models(), &BenchCache::new()))
+                    .is_none_or(|n| !n.starts_with("Qwen4")),
+            );
+        }
+    }
+}
+
+#[test]
+fn the_pinned_engine_runs_qwen4_so_its_rows_show_on_a_big_enough_machine() {
+    let pinned = crate::runtime_download::manifest_for_key("linux-x86_64")
+        .expect("pinned engine")
+        .version;
+    assert_eq!(pinned, "b12977");
+    let p = Profile {
+        llama_build: build_number(&pinned),
+        ..cpu_only(65_536)
+    };
+    let got = qwen4(&p);
+    assert_eq!(got.len(), 3);
+    for (id, bucket, preselected) in got {
+        assert_ne!(bucket, H, "{id}");
+        assert!(!preselected, "{id}");
+    }
 }

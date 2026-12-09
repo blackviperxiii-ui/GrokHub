@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import "./Settings.css";
+import "./features/settings/Settings.css";
 import {
   checkConnectors,
   connectGithubToken,
@@ -18,10 +18,13 @@ import { Channels } from "./Channels";
 import { ConnectorAdd } from "./ConnectorAdd";
 import { ConnectorKey } from "./ConnectorKey";
 import { Github } from "./Github";
-import { GithubTokenSignIn } from "./GithubTokenSignIn";
+import { GithubTokenSignIn } from "./features/connectors/GithubTokenSignIn";
 import { Hooks } from "./Hooks";
 import { PageShell } from "./LayoutPrimitives";
+import { Toggle } from "./Toggle";
 import { ConfirmRow, PageHead, StatusLine, useNote } from "./ui";
+
+export const TOOL_SEARCH_THRESHOLD = 6;
 
 export const DISCONNECT_DETAIL =
   "Its entry leaves your connections, and its sign-in and saved token are deleted.";
@@ -36,7 +39,7 @@ export const TOKEN_NOTE = "Needs a token. This server takes a pasted token, not 
 
 export const REMOTE_NOTE = `Add, sign in and switch connectors in ${PRODUCT_NAME} on your computer.`;
 
-export const PAGE_TITLE = "MCPs & Connectors";
+export const PAGE_TITLE = "Connectors";
 
 /** The error a revoked or expired sign-in leaves on a row. */
 const SIGN_IN_AGAIN = /sign in again/i;
@@ -56,10 +59,91 @@ export function statusLine(row: ConnectorRow): string {
   }
 }
 
+function ConnectorTools({
+  row,
+  busy,
+  onToggleTool,
+  onSetAll,
+}: {
+  row: ConnectorRow;
+  busy: boolean;
+  onToggleTool: (tool: string, on: boolean) => void;
+  onSetAll: (on: boolean) => void;
+}) {
+  const [query, setQuery] = useState("");
+  const tools = row.toolRows ?? [];
+  if (tools.length === 0) return null;
+
+  const needle = query.trim().toLowerCase();
+  const showSearch = tools.length >= TOOL_SEARCH_THRESHOLD;
+  const shown = showSearch && needle ? tools.filter((t) => t.name.toLowerCase().includes(needle)) : tools;
+  const allOn = tools.every((t) => t.enabled);
+  const allOff = tools.every((t) => !t.enabled);
+
+  return (
+    <details className="connector-tools-disclosure">
+      <summary>{`Tools (${tools.length})`}</summary>
+      <div className="connector-tools-controls">
+        <div className="card-buttons">
+          <button
+            type="button"
+            className="quiet"
+            disabled={busy || !row.enabled || allOn}
+            onClick={() => onSetAll(true)}
+          >
+            Turn all on
+          </button>
+          <button
+            type="button"
+            className="quiet"
+            disabled={busy || !row.enabled || allOff}
+            onClick={() => onSetAll(false)}
+          >
+            Turn all off
+          </button>
+        </div>
+        {showSearch && (
+          <input
+            type="search"
+            aria-label={`Search ${row.name} tools`}
+            placeholder="Filter tools…"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+          />
+        )}
+      </div>
+      {shown.length === 0 ? (
+        <p className="empty">No matching tools.</p>
+      ) : (
+        <ul className="connector-tools" aria-label={`${row.name} tools`}>
+          {shown.map((tool) => (
+            <li key={tool.name}>
+              <Toggle
+                checked={tool.enabled}
+                disabled={busy || !row.enabled}
+                ariaLabel={`${row.name} ${tool.name} on`}
+                onChange={(on) => onToggleTool(tool.name, on)}
+              >
+                {tool.name}
+              </Toggle>
+            </li>
+          ))}
+        </ul>
+      )}
+    </details>
+  );
+}
+
 /** The MCP servers in `mcp.json`, shared with the cabin and chat, then the
  * hooks. The web remote lists and checks connectors; adding, signing in, the
  * switch and hooks stay on the computer. */
-export function Connectors({ remote = false }: { remote?: boolean }) {
+export function Connectors({
+  remote = false,
+  focusChannels = 0,
+}: {
+  remote?: boolean;
+  focusChannels?: number;
+}) {
   const [rows, setRows] = useState<ConnectorRow[] | null>(null);
   const { note, ok, fail, clear } = useNote();
   const [busy, setBusy] = useState<string | null>(null);
@@ -94,6 +178,25 @@ export function Connectors({ remote = false }: { remote?: boolean }) {
       const changed = await step();
       setRows(changed.rows);
       ok(changed.status);
+    } catch (err) {
+      fail(err);
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function setAllTools(row: ConnectorRow, on: boolean) {
+    const targets = (row.toolRows ?? []).filter((tool) => tool.enabled !== on);
+    if (targets.length === 0) return;
+    setBusy(row.name);
+    setAsking(null);
+    try {
+      let last: ConnectorsChanged | null = null;
+      for (const tool of targets) {
+        last = await setConnectorToolEnabled(row.name, tool.name, on);
+        setRows(last.rows);
+      }
+      if (last) ok(on ? `Turned on all ${row.name} tools` : `Turned off all ${row.name} tools`);
     } catch (err) {
       fail(err);
     } finally {
@@ -192,19 +295,12 @@ export function Connectors({ remote = false }: { remote?: boolean }) {
               <div className="connector-head">
                 <div className="card-title">{row.name}</div>
                 {!remote && row.canDisconnect && (
-                  <label className="switch">
-                    <input
-                      type="checkbox"
-                      role="switch"
-                      aria-label={`${row.name} on`}
-                      checked={row.enabled}
-                      disabled={busy !== null}
-                      onChange={(e) => {
-                        const on = e.target.checked;
-                        void act(row.name, () => setConnectorEnabled(row.name, on));
-                      }}
-                    />
-                  </label>
+                  <Toggle
+                    checked={row.enabled}
+                    disabled={busy !== null}
+                    ariaLabel={`${row.name} on`}
+                    onChange={(on) => void act(row.name, () => setConnectorEnabled(row.name, on))}
+                  />
                 )}
               </div>
               <div className="connector-status-row">
@@ -220,27 +316,15 @@ export function Connectors({ remote = false }: { remote?: boolean }) {
               {wantsSignIn && <div className="card-status">{SIGN_IN_NOTE}</div>}
               {row.keyHint !== null && <div className="card-status">{TOKEN_NOTE}</div>}
               {row.error && <div className="card-health">{row.error}</div>}
-              {!remote && row.toolRows.length > 0 && (
-                <ul className="connector-tools" aria-label={`${row.name} tools`}>
-                  {row.toolRows.map((tool) => (
-                    <li key={tool.name}>
-                      <label className="switch">
-                        <span>{tool.name}</span>
-                        <input
-                          type="checkbox"
-                          role="switch"
-                          aria-label={`${row.name} ${tool.name} on`}
-                          checked={tool.enabled}
-                          disabled={busy !== null || !row.enabled}
-                          onChange={(e) => {
-                            const on = e.target.checked;
-                            void act(row.name, () => setConnectorToolEnabled(row.name, tool.name, on));
-                          }}
-                        />
-                      </label>
-                    </li>
-                  ))}
-                </ul>
+              {!remote && (
+                <ConnectorTools
+                  row={row}
+                  busy={busy !== null}
+                  onToggleTool={(tool, on) =>
+                    void act(row.name, () => setConnectorToolEnabled(row.name, tool, on))
+                  }
+                  onSetAll={(on) => void setAllTools(row, on)}
+                />
               )}
               {!remote && row.keyHint !== null && asking !== row.name && (
                 <ConnectorKey
@@ -321,7 +405,7 @@ export function Connectors({ remote = false }: { remote?: boolean }) {
         })}
       </ul>
       {!remote && <Github />}
-      {!remote && <Channels />}
+      {!remote && <Channels focusTrigger={focusChannels} />}
       {!remote && <Hooks />}
     </PageShell>
   );

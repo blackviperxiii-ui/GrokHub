@@ -875,7 +875,8 @@ mod tests {
             &mut |ev| match ev {
                 crate::client::StreamEvent::TextDelta(t) => shown.push_str(&t),
                 crate::client::StreamEvent::ReasoningDelta(t) => thought.push_str(&t),
-                crate::client::StreamEvent::RateWait(_) => {}
+                crate::client::StreamEvent::RateWait(_)
+                | crate::client::StreamEvent::DraftDropped => {}
             },
             "chat:default",
         )

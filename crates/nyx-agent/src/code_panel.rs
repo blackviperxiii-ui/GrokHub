@@ -10,8 +10,8 @@
 //!   and never force-push.
 //! - Backups are never auto-deleted; exceeding the retention threshold only
 //!   surfaces a warning.
-//! - Hard-class and dangerous commands still ask even when nonstop and
-//!   Allow always are on.
+//! - Hard-class and dangerous commands are refused while nonstop is on,
+//!   whatever Allow always says; nothing waits for an answer.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};

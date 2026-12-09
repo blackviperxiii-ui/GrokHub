@@ -68,6 +68,11 @@ const QUESTION: ChatEvent = {
 
 describe("Chat renders and subscriptions", () => {
   beforeEach(() => {
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      cb(performance.now());
+      return 1;
+    });
+    vi.spyOn(window, "cancelAnimationFrame").mockImplementation(() => {});
     seen.handler = null;
     seen.subscriptions = 0;
     seen.cardRenders = 0;

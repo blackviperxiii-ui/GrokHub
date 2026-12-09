@@ -15,6 +15,7 @@ export { convertFileSrc, type UnlistenFn };
 
 export const REMOTE_PREFIX = "/remote/v1";
 export const REMOTE_KIND = "grokhub-remote";
+export const REMEMBERED_TOKEN_KEY = "nyx.web.remembered_token";
 
 export const NOT_PAIRED = `Pair this browser with ${PRODUCT_NAME} on your computer first.`;
 export const CODE_REFUSED = `${PRODUCT_NAME} on your computer refused that pairing code. Pair again.`;
@@ -43,6 +44,44 @@ interface Link {
 let link: Link | null = null;
 const handlers = new Map<string, Set<(payload: unknown) => void>>();
 const pairListeners = new Set<(paired: boolean) => void>();
+
+function storage(): Storage | null {
+  try {
+    return typeof window !== "undefined" ? window.localStorage : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Returns the persisted phone token from localStorage when "Remember this phone" was kept. */
+export function loadRememberedToken(): string {
+  try {
+    return storage()?.getItem(REMEMBERED_TOKEN_KEY)?.trim() ?? "";
+  } catch {
+    return "";
+  }
+}
+
+function saveRememberedToken(token: string) {
+  try {
+    storage()?.setItem(REMEMBERED_TOKEN_KEY, token);
+  } catch {
+    // Storage unavailable (private browsing / quota).
+  }
+}
+
+/** Removes any persisted phone token (called on 401 revocation or explicit sign-out). */
+export function clearRememberedToken() {
+  try {
+    storage()?.removeItem(REMEMBERED_TOKEN_KEY);
+  } catch {
+    // Storage unavailable.
+  }
+}
+
+export function isRemembered(): boolean {
+  return loadRememberedToken().length > 0;
+}
 
 export function paired(): boolean {
   return link !== null;
@@ -86,7 +125,10 @@ export async function pair(code: string, base: string = window.location.origin):
   if (!hello.ok || info?.kind !== REMOTE_KIND) throw new Error(NOT_GROKHUB);
   const stream = new AbortController();
   const first = await openStream(root, trimmed, stream.signal);
-  if (first?.status === 401) throw new Error(CODE_REFUSED);
+  if (first?.status === 401) {
+    if (trimmed === loadRememberedToken()) clearRememberedToken();
+    throw new Error(CODE_REFUSED);
+  }
   if (!first?.ok || !first.body) {
     // The desktop says why it turned the stream away ("Too many open tabs.").
     const said = first ? ((await first.json().catch(() => null)) as { error?: unknown } | null) : null;
@@ -96,6 +138,41 @@ export async function pair(code: string, base: string = window.location.origin):
   const now: Link = { base: root, code: trimmed, stream, seen: 0, waiting: new Set() };
   setLink(now);
   void keepStream(now, first);
+}
+
+/**
+ * Exchanges the short-lived pairing session for a revocable persistent phone token
+ * stored in localStorage. Returns false silently on unsupported/mock servers.
+ */
+export async function rememberPhone(name?: string): Promise<boolean> {
+  const now = link;
+  if (!now) return false;
+  let res: Response;
+  try {
+    res = await fetch(`${now.base}${REMOTE_PREFIX}/remember`, {
+      method: "POST",
+      headers: { ...auth(now.code), "Content-Type": "application/json" },
+      body: JSON.stringify(name ? { name } : {}),
+      credentials: "omit",
+      cache: "no-store",
+    });
+  } catch {
+    return false;
+  }
+  if (!res.ok) return false;
+  const ctype = res.headers.get("content-type") ?? "";
+  if (!ctype.toLowerCase().includes("application/json")) return false;
+  const reply = (await res.json().catch(() => null)) as
+    | { ok?: unknown; token?: unknown; alreadyRemembered?: unknown }
+    | null;
+  if (!reply || reply.ok !== true) return false;
+  if (typeof reply.token === "string" && reply.token.trim()) {
+    const token = reply.token.trim();
+    saveRememberedToken(token);
+    if (link === now) now.code = token;
+    return true;
+  }
+  return reply.alreadyRemembered === true;
 }
 
 function openStream(
@@ -119,7 +196,7 @@ function openStream(
  * from the last event seen, so the desktop sends what this tab missed.
  */
 async function keepStream(now: Link, first: Response) {
-  const { base, code } = now;
+  const { base } = now;
   const signal = now.stream.signal;
   let res: Response | null = first;
   while (!signal.aborted) {
@@ -127,8 +204,9 @@ async function keepStream(now: Link, first: Response) {
     if (signal.aborted) return;
     await new Promise((done) => setTimeout(done, 1000));
     if (signal.aborted) return;
-    res = await openStream(base, code, signal, now.seen);
+    res = await openStream(base, now.code, signal, now.seen);
     if (res?.status === 401) {
+      if (now.code === loadRememberedToken()) clearRememberedToken();
       if (link?.stream.signal === signal) setLink(null);
       return;
     }
@@ -229,6 +307,7 @@ export async function call<T>(command: string, args?: Record<string, unknown>): 
     throw UNREACHABLE;
   }
   if (res.status === 401) {
+    if (now.code === loadRememberedToken()) clearRememberedToken();
     if (link === now) setLink(null);
     throw CODE_REFUSED;
   }
@@ -260,8 +339,44 @@ export function subscribe<T>(event: string, handler: (payload: T) => void): Prom
   });
 }
 
+/** Streams a spoken reply audio file from the paired desktop over `/remote/v1/tts`. */
+export async function fetchRemoteTtsAudio(
+  text: string,
+  conversationId?: string | null,
+): Promise<{ blob: Blob; voice: string }> {
+  const now = link;
+  if (!now) throw new Error(NOT_PAIRED);
+  const res = await fetch(`${now.base}${REMOTE_PREFIX}/tts`, {
+    method: "POST",
+    credentials: "omit",
+    cache: "no-store",
+    headers: {
+      "Content-Type": "application/json",
+      ...auth(now.code),
+    },
+    body: JSON.stringify({ text, conversationId: conversationId ?? null }),
+  });
+  if (res.status === 401) {
+    if (loadRememberedToken() === now.code) clearRememberedToken();
+    if (link === now) setLink(null);
+    throw new Error(CODE_REFUSED);
+  }
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ error: `TTS failed (${res.status})` }));
+    throw new Error((err as { error?: string }).error || `TTS failed (${res.status})`);
+  }
+  const voice = res.headers.get("X-Nyx-Voice") ?? "";
+  return { blob: await res.blob(), voice };
+}
+
 /** Lazy Tauri webview handle for desktop-only drag/drop events inside the shell. */
 export async function currentWebview() {
   const { getCurrentWebview } = await import("@tauri-apps/api/webview");
   return getCurrentWebview();
+}
+
+/** Lazy Tauri window handle for desktop-only close/lifecycle hooks inside the shell. */
+export async function currentWindow() {
+  const { getCurrentWindow } = await import("@tauri-apps/api/window");
+  return getCurrentWindow();
 }

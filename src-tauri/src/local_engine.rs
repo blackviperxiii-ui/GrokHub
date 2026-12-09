@@ -483,6 +483,35 @@ impl md::Fetch for HfFetch {
         Ok((Box::new(resp.into_reader()), start, total))
     }
 
+    fn open_range(
+        &self,
+        url: &str,
+        start: u64,
+        end_inclusive: u64,
+    ) -> Option<Result<md::Opened, String>> {
+        let range = format!("bytes={start}-{end_inclusive}");
+        Some(hf_get(url, Some(&range)).map(|resp| {
+            let (actual_start, total) = if resp.status() == 206 {
+                (
+                    start,
+                    resp.header("content-range")
+                        .and_then(md::content_range_total),
+                )
+            } else {
+                (
+                    0,
+                    resp.header("content-length")
+                        .and_then(|v| v.trim().parse().ok()),
+                )
+            };
+            (
+                Box::new(resp.into_reader()) as Box<dyn std::io::Read + Send>,
+                actual_start,
+                total,
+            )
+        }))
+    }
+
     fn sha256(&self, repo: &str, file: &str) -> Result<String, String> {
         self.sha256_at(repo, "main", file)
     }
@@ -719,6 +748,7 @@ pub fn start_drafter(
         .ok_or_else(|| {
             "That draft model is already installed, or this model has no draft pair.".to_string()
         })?;
+    crate::model_library::set_declined(&config_dir, d, false);
     let Some(busy) = Busy::claim(&DRAFTER_BUSY) else {
         return Ok(draft_offer(&config_dir, &target_id));
     };
@@ -784,6 +814,13 @@ pub fn start_drafter(
                 )
             }
             md::Outcome::Failed { why, .. } => ("error", Some(why.clone()), Some(why.clone())),
+            md::Outcome::Unsafe { why, snippet } => {
+                let msg = match snippet.as_deref() {
+                    Some(s) if !s.is_empty() => format!("{why} ({s})"),
+                    _ => why.clone(),
+                };
+                ("error", Some(msg.clone()), Some(msg))
+            }
             md::Outcome::BadChecksum => {
                 let msg = format!(
                     "{} didn't match its published checksum, so it was deleted. Try the download again.",

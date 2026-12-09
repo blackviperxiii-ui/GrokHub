@@ -27,6 +27,7 @@ pub mod feedback;
 pub mod frontier_usage;
 pub mod gaming;
 pub mod goal;
+pub mod grok_skip;
 pub mod guard;
 pub mod handoff;
 pub mod heal;
@@ -36,14 +37,16 @@ pub mod identity;
 pub mod intent;
 pub mod knn;
 pub mod ladder;
+pub mod fleet_compute;
 pub mod learn;
+pub mod light_start;
 pub mod live;
 pub mod local;
 pub mod local_autoconfig;
+pub mod local_backend;
 pub mod local_bench;
 pub mod local_doctor;
 pub mod local_effort;
-pub mod local_ladder;
 pub mod local_fit;
 pub mod local_flags;
 pub mod local_game_reload;
@@ -54,6 +57,7 @@ pub mod local_health;
 pub mod local_http;
 pub mod local_image;
 pub mod local_kv;
+pub mod local_ladder;
 pub mod local_live;
 pub mod local_perf;
 pub mod local_pin;
@@ -67,6 +71,7 @@ pub mod local_sidecar;
 pub mod local_spec;
 pub mod local_swap;
 pub mod local_task;
+pub mod local_triage;
 pub mod local_tie;
 pub mod local_tune;
 pub mod local_vision;
@@ -77,6 +82,7 @@ pub mod policy;
 pub mod providers;
 pub mod quota;
 pub mod reactions;
+pub mod refusal_retry;
 pub mod refresh;
 pub mod score;
 pub mod session_metrics;
@@ -378,7 +384,8 @@ pub fn call_model(
     crate::harness::replay::clear_last();
     let allow_failover = voice_route::active_reply_pref(&dir).is_none()
         && !crate::code_panel::call_code_local_only(&call.session, &call.conversation_id)
-        && !crate::code_panel::app_wide_local_only(&dir);
+        && !crate::code_panel::app_wide_local_only(&dir)
+        && !local_sidecar::preferred_set(&dir);
     let session_key = if call.session.is_empty() {
         call.conversation_id.as_str()
     } else {
@@ -416,7 +423,7 @@ pub fn call_model(
                     || rule == "code:local_only:heavy_stand_in"
             });
             local_live::note_under_bar(&call.conversation_id, under_bar);
-            local::serve(&call.class, &text, cancel)
+            local::serve_model(&call.class, Some(&sent.model), &text, cancel)
         } else if on_provider {
             let span_id = format!("{session_key}:{now}:{attempt}");
             providers::call_model(
@@ -453,15 +460,22 @@ pub fn call_model(
                 break;
             }
             Err(err)
-                if !on_device
+                if (!on_device || sent.model == local::FLEET_GPU_ROUTE_ID)
                     && allow_failover
                     && attempt < 3
-                    && ((on_provider && live::provider_fallible(&err))
+                    && (sent.model == local::FLEET_GPU_ROUTE_ID
+                        || (on_provider && live::provider_fallible(&err))
                         || (!on_provider && live::xai_cant_answer(&err))) =>
             {
                 let retry_now = nyx_core::now_ms();
-                live::cool_down_for(&dir, &sent.model, &err, retry_now);
-                let next = live::decide(&dir, &rc, retry_now);
+                if sent.model != local::FLEET_GPU_ROUTE_ID {
+                    live::cool_down_for(&dir, &sent.model, &err, retry_now);
+                }
+                let next = if sent.model == local::FLEET_GPU_ROUTE_ID {
+                    live::decide_retry(&dir, &rc, retry_now)
+                } else {
+                    live::decide(&dir, &rc, retry_now)
+                };
                 let next_model = next.send_model(&call.model);
                 let next_local = next.on_device();
                 let next_provider = next.on_provider() && !next_local;
@@ -474,6 +488,7 @@ pub fn call_model(
                 };
                 let next_ok = !next.paused()
                     && !bench.matches_model(&next_model)
+                    && next_model != sent.model
                     && (next_local
                         || (!tried.contains(&next_model)
                             && !adult::to_local(&sent.input, next_dest)));
@@ -695,6 +710,8 @@ pub struct RouteInput<'a> {
     pub code_surface: bool,
     /// The local model id currently loaded in the single local sidecar, if any.
     pub loaded_local_model: Option<&'a str>,
+    /// True when this weak client (`T0`/`T1`) can borrow an online paired `T2+` Fleet host's GPU.
+    pub fleet_gpu_available: bool,
 }
 
 /// The lowest rung an xAI reasoning model takes without a listing that says otherwise.
@@ -1134,18 +1151,16 @@ impl Router {
             .iter()
             .copied()
             .filter(|id| {
-                reg.get(id).is_some_and(|r| {
-                    r.route() == nyx_core::model_registry::Route::OpenRouterFree
-                })
+                reg.get(id)
+                    .is_some_and(|r| r.route() == nyx_core::model_registry::Route::OpenRouterFree)
             })
             .collect();
         let openrouter_paid: Vec<&str> = openrouter_all
             .iter()
             .copied()
             .filter(|id| {
-                reg.get(id).is_some_and(|r| {
-                    r.route() == nyx_core::model_registry::Route::OpenRouterPaid
-                })
+                reg.get(id)
+                    .is_some_and(|r| r.route() == nyx_core::model_registry::Route::OpenRouterPaid)
             })
             .collect();
         let non_openrouter: Vec<&str> = cloud_ids
@@ -1668,11 +1683,23 @@ impl Router {
             .map(String::as_str)
             .filter(|id| !input.user_bench.matches_model(id))
             .filter(|id| {
-                !local::is_local(id)
-                    || local::admits(&input.local, id, input.class, input.ctx_tokens)
-                    || ((warm_chat || input.adult)
-                        && local::admits(&warm_gate, id, input.class, input.ctx_tokens))
-                    || (coding_first && local::admits_coding(&warm_gate, id, input.ctx_tokens))
+                if local::is_local(id) {
+                    local::admits(&input.local, id, input.class, input.ctx_tokens)
+                        || ((warm_chat || input.adult)
+                            && local::admits(&warm_gate, id, input.class, input.ctx_tokens))
+                        || (coding_first && local::admits_coding(&warm_gate, id, input.ctx_tokens))
+                } else if local::is_local_model(reg, id) {
+                    local::eligible(&input.local, input.class, input.ctx_tokens)
+                        || ((warm_chat || input.adult)
+                            && local::eligible(&warm_gate, input.class, input.ctx_tokens))
+                        || (coding_first
+                            && local::is_coding_local_id(id)
+                            && warm_gate.enabled
+                            && !warm_gate.hard_tool
+                            && input.ctx_tokens <= local::ctx_cap())
+                } else {
+                    true
+                }
             })
             .filter(|id| policy::fits(reg, profiles, id, fit_for(id), &input.spend, now_ms))
             .collect();
@@ -1682,8 +1709,7 @@ impl Router {
         let ids: Vec<&str> = if for_picture
             && ids.iter().any(|id| {
                 !local::is_local_model(reg, id) && local_vision::reads_pictures(reg, profiles, id)
-            })
-        {
+            }) {
             rules.push(local_vision::NO_VISION_RULE.into());
             ids.into_iter()
                 .filter(|id| {
@@ -1732,13 +1758,13 @@ impl Router {
                     .iter()
                     .copied()
                     .filter(|id| {
-                        local::is_local(id)
+                        local::is_local_model(reg, id)
                             || (reg.get(id).and_then(|r| r.meta.card.tier.as_deref()) == Some(tier)
                                 && in_auto_pool(reg, id)
                                 && auto_ok(reg, profiles, input.lane(), id))
                     })
                     .collect();
-                if kept.iter().all(|id| local::is_local(id)) {
+                if kept.iter().all(|id| local::is_local_model(reg, id)) {
                     rules.push(AGENT_TIER_MISSING_RULE.into());
                     ids
                 } else {
@@ -1960,28 +1986,28 @@ impl Router {
             && (local::eligible(&code_local_gate, input.class, input.ctx_tokens)
                 || input.class.trim().starts_with("code:")
                 || input.class.trim() == "debug");
-        let coding_local_candidates: Vec<&str> = if surface == local_ladder::LocalSurface::Code
-            && has_named_local_models
-        {
-            reg.models
-                .keys()
-                .map(String::as_str)
-                .filter(|id| {
-                    code_class_elig
-                        && !input.user_bench.matches_model(id)
-                        && local::is_local_model(reg, id)
-                        && local_ladder::fits_surface(local_ladder::LocalSurface::Code, id)
-                        && policy::fits(reg, profiles, id, code_local_fit, &input.spend, now_ms)
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let coding_local_candidates: Vec<&str> =
+            if surface == local_ladder::LocalSurface::Code && has_named_local_models {
+                reg.models
+                    .keys()
+                    .map(String::as_str)
+                    .filter(|id| {
+                        code_class_elig
+                            && !input.user_bench.matches_model(id)
+                            && local::is_local_model(reg, id)
+                            && local_ladder::fits_surface(local_ladder::LocalSurface::Code, id)
+                            && policy::fits(reg, profiles, id, code_local_fit, &input.spend, now_ms)
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
         let pick_surface_local = |rules: &mut Vec<String>| -> Option<&str> {
             if is_background || !has_named_local_models {
                 return match surface {
-                    local_ladder::LocalSurface::Code if !is_background => code_local_id
-                        .or_else(|| ids.iter().find(|id| local::is_local(id)).copied()),
+                    local_ladder::LocalSurface::Code if !is_background => {
+                        code_local_id.or_else(|| ids.iter().find(|id| local::is_local(id)).copied())
+                    }
                     _ => ids
                         .iter()
                         .find(|id| local::is_local(id))
@@ -2431,6 +2457,13 @@ impl Router {
                     }
                 },
             }
+        } else if input.fleet_gpu_available && !input.adult {
+            rules.push("local:fleet_gpu".into());
+            ModelPick {
+                model: local::FLEET_GPU_ROUTE_ID.to_string(),
+                no_route: false,
+                replaced: None,
+            }
         } else if let Some(id) = coding_local {
             rules.push("local:coding_first".into());
             ModelPick {
@@ -2455,10 +2488,9 @@ impl Router {
             let cloud_down = !cloud_can_answer(reg, profiles, fit.grok_build, &input.spend, now_ms);
             let cloud_benched = !input.user_bench.is_empty()
                 && cloud_ids.is_empty()
-                && reg
-                    .models
-                    .keys()
-                    .any(|id| !local::is_local_model(reg, id) && input.user_bench.matches_model(id));
+                && reg.models.keys().any(|id| {
+                    !local::is_local_model(reg, id) && input.user_bench.matches_model(id)
+                });
             let chat_blocked_by_code = input.chat_online_first
                 && input.code_holds_local
                 && !(local_ladder::parallel_local_allowed() && input.chat_local_fits_beside_code);
@@ -3577,8 +3609,7 @@ mod tests {
         assert_eq!(route.span_id, rec.span_ref());
         assert_eq!(route.reason, "balanced · Low: an independent check.");
         let health =
-            std::fs::read_to_string(nyx_core::model_registry::store::health_path(&dir))
-                .unwrap();
+            std::fs::read_to_string(nyx_core::model_registry::store::health_path(&dir)).unwrap();
         assert_eq!(health.lines().count(), 14);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -4026,6 +4057,38 @@ mod tests {
         let d = Router::choose(&fast_inp, &reg, &BTreeMap::new(), &no_table(), 10);
         assert_eq!(d.model, "grok-4.7");
     }
+
+    #[test]
+    fn weak_client_picks_local_fleet_gpu_and_skips_adult() {
+        let reg = listed(&["grok-4.5", "grok-4.7"]);
+        let none = BTreeMap::new();
+        let mut inp = input("chat:default", "grok-4.7", 0.4);
+        inp.fleet_gpu_available = true;
+        let d = Router::choose(&inp, &reg, &none, &no_table(), 10);
+        assert_eq!(d.model, local::FLEET_GPU_ROUTE_ID);
+        assert_eq!(d.provider, local::PROVIDER_LOCAL);
+        assert!(d.rule_ids.iter().any(|r| r == "local:fleet_gpu"), "{:?}", d.rule_ids);
+
+        // Failover retry clears fleet_gpu_available -> routes to cloud immediately.
+        inp.fleet_gpu_available = false;
+        let d2 = Router::choose(&inp, &reg, &none, &no_table(), 10);
+        assert_eq!(d2.model, "grok-4.5");
+        assert_eq!(d2.provider, PROVIDER_XAI);
+
+        // Explicit 18+ turns stay strictly on-device, never offloaded to another peer.
+        let reg_local = listed(&["grok-4.5", "grok-4.7", "local:tiny"]);
+        let mut adult_inp = input("chat:default", "grok-4.7", 0.4);
+        adult_inp.fleet_gpu_available = true;
+        adult_inp.adult = true;
+        adult_inp.local = local::LocalGate {
+            enabled: true,
+            tier: "local:tiny".into(),
+            ..local::LocalGate::default()
+        };
+        let a = Router::choose(&adult_inp, &reg_local, &none, &no_table(), 10);
+        assert_ne!(a.model, local::FLEET_GPU_ROUTE_ID);
+        assert!(a.rule_ids.iter().any(|r| r == "adult:local_only"), "{:?}", a.rule_ids);
+    }
 }
 
 #[cfg(test)]
@@ -4033,6 +4096,9 @@ mod r3a_tests;
 
 #[cfg(test)]
 mod offline_tests;
+
+#[cfg(test)]
+mod refusal_retry_tests;
 
 #[cfg(test)]
 mod local_bootstrap_tests;

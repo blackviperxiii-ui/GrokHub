@@ -1390,6 +1390,52 @@ fn install_offer_event(
     })
 }
 
+/// Which download card, if any, follows a turn's reply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OfferAfter {
+    /// No card.
+    Nothing,
+    /// An on-device reply for this task kind: a model not on this PC that
+    /// would do it clearly better.
+    Better(nyx_core::local_skills::TaskKind),
+    /// An online model refused, the retry switch is on and no local model is
+    /// installed to retry on: a model that fits this PC.
+    Refused,
+}
+
+/// The card after a turn. `refused_no_local`: the agent noted an online
+/// refusal with no local model to retry on. `retry_on`: Settings → "Retry
+/// refused tasks on my local model". `on_device`: the task kind of the
+/// on-device reply, when one answered.
+fn offer_after(
+    refused_no_local: bool,
+    retry_on: bool,
+    on_device: Option<nyx_core::local_skills::TaskKind>,
+) -> OfferAfter {
+    if refused_no_local && retry_on {
+        return OfferAfter::Refused;
+    }
+    on_device.map_or(OfferAfter::Nothing, OfferAfter::Better)
+}
+
+/// The card for `offer`, asked at most once in 30 days per task as
+/// [`crate::model_library::install_offer`] rules.
+fn offer_card(config_dir: &std::path::Path, offer: OfferAfter) -> Option<UiEvent> {
+    match offer {
+        OfferAfter::Nothing => None,
+        OfferAfter::Better(kind) => install_offer_event(config_dir, kind),
+        OfferAfter::Refused => {
+            let (prompt, yes) =
+                crate::model_library::refusal_install_offer(config_dir, nyx_core::now_ms())?;
+            Some(UiEvent::Confirm {
+                command: "/download".into(),
+                prompt,
+                yes,
+            })
+        }
+    }
+}
+
 /// Hangout thoughts reach the page only when Show thinking is on. A Code
 /// session always keeps them.
 fn keep_thought_event(show_thinking: bool, code_session: bool) -> bool {
@@ -1695,6 +1741,8 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                     raw.push_str(text);
                     *text = markers.feed(text);
                     *text = tool_tags.feed(text);
+                    // Harness steering and raw MCP ids never reach the bubble.
+                    *text = nyx_core::scrub_visible_assistant_text(text);
                     if text.is_empty() {
                         return;
                     }
@@ -1752,14 +1800,17 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                     let mut tail = tool_tags.feed(&tail);
                     tail.push_str(&tool_tags.finish());
                     if !tail.is_empty() {
-                        let tail = nyx_core::strip_prompt_echo(&tail, &echo);
+                        let mut tail = nyx_core::strip_prompt_echo(&tail, &echo);
+                        tail = nyx_core::scrub_visible_assistant_text(&tail);
                         if !tail.is_empty() {
                             reply_fold.push_text(&tail);
                             reply = reply_fold.text().to_string();
                             emit(UiEvent::Text { text: tail });
                         }
                     }
-                    reply = nyx_core::collapse_exact_repeat(&reply);
+                    reply = nyx_core::scrub_visible_assistant_text(
+                        &nyx_core::collapse_exact_repeat(&reply),
+                    );
                     reply_fold.replace(reply.clone());
                     // The turn's extras, before Done as the Goal card is:
                     // the recap card for its Finished block, then the
@@ -1768,6 +1819,8 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                     // line is taken either way, so it never outlives its turn.
                     let model_line = model_line_event(route.session, &conversation_id);
                     let device_kind = nyx_agent::route::local_live::take_kind(&conversation_id);
+                    let refused_no_local =
+                        nyx_agent::route::refusal_retry::take_refused_without_local(&conversation_id);
                     if route.session != SessionMode::Btw {
                         if let Some(card) = recap_event(&reply, &tool_rows) {
                             emit(card);
@@ -1775,15 +1828,17 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                         if let Some(receipt) = evidence_event(&config_dir, &conversation_id) {
                             emit(receipt);
                         }
+                        let on_device = model_line.is_some();
                         if let Some(line) = model_line {
                             emit(line);
-                            // A model not on this PC that would have done
-                            // this task clearly better: one card, asked once.
-                            if let Some(card) =
-                                device_kind.and_then(|k| install_offer_event(&config_dir, k))
-                            {
-                                emit(card);
-                            }
+                        }
+                        let offer = offer_after(
+                            refused_no_local,
+                            nyx_agent::route::refusal_retry::enabled(),
+                            on_device.then_some(device_kind).flatten(),
+                        );
+                        if let Some(card) = offer_card(&config_dir, offer) {
+                            emit(card);
                         }
                     }
                     let btw = route.session == SessionMode::Btw;
@@ -1911,6 +1966,23 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refused_turn_with_no_local_model_gets_the_install_card_only_with_the_switch_on() {
+        use nyx_core::local_skills::TaskKind;
+        assert_eq!(offer_after(true, true, None), OfferAfter::Refused);
+        assert_eq!(offer_after(true, false, None), OfferAfter::Nothing);
+        assert_eq!(offer_after(false, true, None), OfferAfter::Nothing);
+        assert_eq!(
+            offer_after(false, true, Some(TaskKind::Code)),
+            OfferAfter::Better(TaskKind::Code)
+        );
+        assert_eq!(
+            offer_after(true, false, Some(TaskKind::Write)),
+            OfferAfter::Better(TaskKind::Write)
+        );
+    }
+
     use nyx_agent::{
         ClientError, ContentPart, FunctionCall, InputItem, ResponsesRequest, StreamEvent,
         TurnOutput,
@@ -2689,7 +2761,10 @@ mod tests {
         assert_eq!(run.result.join().expect("join"), Ok("end_turn".to_string()));
         assert!(no_card(&run.events));
         assert_eq!(
-            std::fs::read_to_string(workspace.join("ran.txt")).expect("ran"),
+            std::fs::read_to_string(workspace.join("ran.txt"))
+                .expect("ran")
+                .trim_start_matches('\u{feff}')
+                .replace("\r\n", "\n"),
             "ran\n"
         );
     }
@@ -3230,27 +3305,94 @@ mod tests {
         assert!(!code_prompt.contains(voice), "{code_prompt}");
     }
 
+    /// Slice 3.7: Chat, voice, desktop companion, remote and routines share one
+    /// file-tool gate. The turn path marks chat-only here; remote's send_chat
+    /// reaches that path; voice and desktop_nyx modules stay Chat surfaces;
+    /// the literal tool names match `nyx_agent::{CHAT_FILE_TOOLS,CODE_ONLY_TOOLS}`.
     #[test]
-    fn normal_chat_session_refuses_coding_tools_and_skips_at_file_expansion() {
+    fn chat_surfaces_share_the_file_tool_gate_with_literal_names() {
+        let agent = include_str!("agent.rs");
+        let remote = include_str!("remote.rs");
+        let voice = include_str!("voice.rs");
+        let voice_live = include_str!("voice_live.rs");
+        let desktop_nyx = include_str!("desktop_nyx.rs");
+        let code_agent = include_str!("code_agent.rs");
+
+        assert!(
+            agent.contains("nyx_agent::code_guard::set_chat_only(&conversation_id, !code_session);"),
+            "agent.rs must mark normal Chat sessions chat-only on every turn"
+        );
+        assert!(
+            code_agent.contains("code_guard::set_chat_only(conversation_id, !coding);"),
+            "code_agent::bind must keep Chat sessions chat-only"
+        );
+        assert!(
+            remote.contains("\"send_chat\"") && remote.contains("WEB_COMMANDS"),
+            "remote.rs must expose send_chat so browser Chat uses the same turn path"
+        );
+        // Surface modules exist and stay Chat-facing (no private Code-only bind).
+        assert!(voice.contains("voice_route") || voice.contains("SpeechSource"));
+        assert!(voice_live.contains("conversation_id"));
+        assert!(desktop_nyx.contains("companion") || desktop_nyx.contains("Talk"));
+        for surface in [agent, remote, voice, voice_live, desktop_nyx] {
+            assert!(
+                !surface.contains("set_chat_only(")
+                    || surface.contains("nyx_agent::code_guard::set_chat_only"),
+                "only the agent turn path sets chat-only among Chat surfaces"
+            );
+        }
+
+        assert_eq!(
+            nyx_agent::CHAT_FILE_TOOLS,
+            [
+                "read_file",
+                "list_dir",
+                "grep",
+                "glob",
+                "write",
+                "search_replace",
+            ]
+        );
+        assert_eq!(
+            nyx_agent::CODE_ONLY_TOOLS,
+            [
+                "merge_subagent_work",
+                "merge_work",
+                "repo_map",
+                "lsp",
+                "ptc",
+                "run_tool_script",
+                "board_cards",
+            ]
+        );
+    }
+
+    #[test]
+    fn normal_chat_session_edits_files_refuses_git_writes_and_skips_at_file_expansion() {
         let (workspace, config) = (temp_dir("chat-iso-ws"), temp_dir("chat-iso-cfg"));
         std::fs::write(workspace.join("mine.txt"), "MINE-4242\n").expect("seed");
+        let outside = config.join("outside.txt");
 
-        // Normal Chat (not bound as Code, lead = false) refuses write, read_file, and a coding shell command.
-        for (id, tool, args) in [
+        // Normal Chat (not bound as Code, lead = false) reads and writes files,
+        // in the workspace and by full path outside it.
+        for (id, tool, args, shows) in [
             (
                 "chat-iso-write",
                 "write",
-                serde_json::json!({"path": "nope.txt", "content": "hi"}),
+                serde_json::json!({"path": "notes.txt", "content": "hi"}),
+                "notes.txt",
+            ),
+            (
+                "chat-iso-write-full",
+                "write",
+                serde_json::json!({"path": outside, "content": "full path"}),
+                "outside.txt",
             ),
             (
                 "chat-iso-read",
                 "read_file",
                 serde_json::json!({"target_file": "mine.txt"}),
-            ),
-            (
-                "chat-iso-shell",
-                "run_terminal_command",
-                serde_json::json!({"command": "git status > ran.txt"}),
+                "MINE-4242",
             ),
         ] {
             crate::code_agent::bind(&config, id, false);
@@ -3265,21 +3407,43 @@ mod tests {
                 &config,
             );
             assert_eq!(run.result.join().expect("join"), Ok("end_turn".to_string()));
-            let out = client.tool_output().expect("refusal output");
-            let expected = if tool == "run_terminal_command" {
-                format!(
-                    "{}: `git` is coding or repository work and is not available in normal Chat (use the Code tab). Nothing ran. The shell here is for the user's own PC: installing and uninstalling apps, settings and local actions.",
-                    nyx_agent::CHAT_CODE_TOOL_REFUSED
-                )
-            } else {
-                format!(
-                    "{}: `{tool}` is a coding/workspace tool and is not available in normal Chat (use the Code tab).",
-                    nyx_agent::CHAT_CODE_TOOL_REFUSED
-                )
-            };
-            assert_eq!(out, expected);
+            let out = client.tool_output().expect("tool output");
+            assert!(!out.contains(nyx_agent::CHAT_CODE_TOOL_REFUSED), "{out}");
+            assert!(out.contains(shows), "{tool}: {out}");
         }
-        assert!(!workspace.join("nope.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(workspace.join("notes.txt")).expect("notes"),
+            "hi"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&outside).expect("outside"),
+            "full path"
+        );
+
+        // A git repository write is still refused.
+        let id = "chat-iso-shell";
+        crate::code_agent::bind(&config, id, false);
+        let client = OneTool::new(
+            "run_terminal_command",
+            serde_json::json!({"command": "git commit -am wip > ran.txt"}),
+        );
+        let run = start_as(
+            Who { id, lead: false },
+            PermMode::Always,
+            false,
+            SessionMode::Chat,
+            Arc::clone(&client),
+            &workspace,
+            &config,
+        );
+        assert_eq!(run.result.join().expect("join"), Ok("end_turn".to_string()));
+        assert_eq!(
+            client.tool_output().expect("refusal output"),
+            format!(
+                "{}: `git commit` would change a git repository, which Chat doesn't do. Nothing ran. Reading a repository works here (git status, log, diff, show, gh pr view); commits, pushes, resets and other repository changes belong to a Code session.",
+                nyx_agent::CHAT_CODE_TOOL_REFUSED
+            )
+        );
         assert!(!workspace.join("ran.txt").exists());
 
         // Normal Chat also skips `@file:` expansion.

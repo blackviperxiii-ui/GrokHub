@@ -3,14 +3,24 @@
 //! Preferences live in `wake_word.json`. The shell only accepts local
 //! transcript snippets for matching — never cloud STT for always-listen.
 
+#[cfg(not(test))]
+use std::io::Read;
 use std::path::{Path, PathBuf};
+#[cfg(not(test))]
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{LazyLock, Mutex, MutexGuard};
 
+use nyx_agent::indexers::power::{OsPower, PowerSource};
+use nyx_core::voice_engine::is_permissive_kws_license;
+#[cfg(not(test))]
+use nyx_core::voice_turn::{platform_mic_argv, platform_mic_recorders};
+use nyx_core::voice_turn::{s16le, to_voice_rate, SileroVadBackend, VadStats};
 use nyx_core::{
-    effective_phrases, effective_stop, set_default_profile, set_enabled, set_mic_consent,
-    set_phrases, set_routes, set_stop_phrases, WakeAction, WakeConfig, WakeListener, WakePhase,
-    WakeRoute, MIC_OFF,
+    effective_phrases, effective_stop, set_allow_in_games, set_default_profile, set_enabled,
+    set_mic_consent, set_phrases, set_routes, set_stop_phrases, AcousticKwsEngine,
+    LocalAcousticKws, WakeAction, WakeConfig, WakeGateStep, WakeListener, WakePauseReason,
+    WakePhase, WakeRoute, WakeVadGate, MIC_OFF,
 };
 use serde::{Deserialize, Serialize};
 
@@ -19,12 +29,43 @@ const STORE_CAP: u64 = 256 * 1024;
 
 static STORE: Mutex<()> = Mutex::new(());
 static LISTENER: Mutex<Option<(PathBuf, WakeListener)>> = Mutex::new(None);
+/// Strictly RAM-only 500 ms pre-roll ring buffer + Silero VAD v5 gate.
+static VAD_GATE: LazyLock<Mutex<WakeVadGate>> = LazyLock::new(|| Mutex::new(WakeVadGate::new()));
+/// Default permissive on-device acoustic KWS + post-VAD verification engine.
+static KWS_ENGINE: LazyLock<Mutex<Box<dyn AcousticKwsEngine>>> =
+    LazyLock::new(|| Mutex::new(Box::new(LocalAcousticKws::new())));
+/// Optional local on-device KWS callback registered by downstream speech stages.
+type KwsHook = Box<dyn FnMut(&[i16]) -> Option<String> + Send>;
+static KWS_HOOK: Mutex<Option<KwsHook>> = Mutex::new(None);
 /// Whether voice mode holds the mic, kept even before a listener exists so a
 /// listener built later starts paused.
 static VOICE_BUSY: AtomicBool = AtomicBool::new(false);
+/// Background OS mic-stream capture loop flag & handles.
+static CAPTURE_RUNNING: AtomicBool = AtomicBool::new(false);
+static CAPTURE_THREAD: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
+#[cfg(not(test))]
+static CAPTURE_CHILD: Mutex<Option<std::process::Child>> = Mutex::new(None);
+
+fn kill_active_capture_child() {
+    #[cfg(not(test))]
+    {
+        let mut child_opt = CAPTURE_CHILD
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .take();
+        if let Some(ref mut child) = child_opt {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
 
 fn store() -> MutexGuard<'static, ()> {
     STORE.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+fn vad_gate() -> MutexGuard<'static, WakeVadGate> {
+    VAD_GATE.lock().unwrap_or_else(|err| err.into_inner())
 }
 
 fn path(config_dir: &Path) -> PathBuf {
@@ -33,8 +74,13 @@ fn path(config_dir: &Path) -> PathBuf {
 
 #[cfg(test)]
 fn reset_listener() {
+    CAPTURE_RUNNING.store(false, Ordering::SeqCst);
     let mut slot = LISTENER.lock().unwrap_or_else(|err| err.into_inner());
     *slot = None;
+    *KWS_HOOK.lock().unwrap_or_else(|err| err.into_inner()) = None;
+    *KWS_ENGINE.lock().unwrap_or_else(|err| err.into_inner()) = Box::new(LocalAcousticKws::new());
+    vad_gate().clear_audio();
+    *vad_gate() = WakeVadGate::new();
     VOICE_BUSY.store(false, Ordering::SeqCst);
 }
 
@@ -56,6 +102,9 @@ pub struct Page {
     pub default_profile: String,
     pub phase: String,
     pub voice_busy: bool,
+    pub allow_in_games: bool,
+    pub game_muted: bool,
+    pub listening_active: bool,
     /// Built-in defaults shown when the saved lists are empty.
     pub default_phrases: Vec<String>,
     pub default_stop: Vec<String>,
@@ -87,8 +136,10 @@ pub enum Act {
     SetStopPhrases { phrases: Vec<String> },
     SetRoutes { routes: Vec<RouteIn> },
     SetDefaultProfile { profile_id: String },
+    SetAllowInGames { on: bool },
     Arm,
     Disarm,
+    EndTurn,
     SetVoiceBusy { busy: bool },
 }
 
@@ -110,6 +161,13 @@ fn phase_label(phase: WakePhase) -> &'static str {
 
 fn page_of(listen: &WakeListener) -> Page {
     let cfg = &listen.config;
+    let game_muted = OsGameState.game_active() && !cfg.allow_in_games;
+    let listening_active = cfg.consent.mic
+        && cfg.enabled
+        && listen.phase() != WakePhase::Off
+        && !listen.voice_busy()
+        && !game_muted
+        && !OsPower.on_battery();
     Page {
         mic_consent: cfg.consent.mic,
         enabled: cfg.enabled,
@@ -126,6 +184,9 @@ fn page_of(listen: &WakeListener) -> Page {
         default_profile: cfg.default_profile.clone(),
         phase: phase_label(listen.phase()).to_string(),
         voice_busy: listen.voice_busy(),
+        allow_in_games: cfg.allow_in_games,
+        game_muted,
+        listening_active,
         default_phrases: effective_phrases(&WakeConfig::default()),
         default_stop: effective_stop(&WakeConfig::default()),
         privacy: "Wake listening stays on this computer. Mic access is opt-in; audio for wake matching is never sent to the cloud."
@@ -235,20 +296,33 @@ pub fn act(config_dir: &Path, act: Act) -> Result<Page, String> {
             Act::SetDefaultProfile { profile_id } => {
                 set_default_profile(&mut listen.config, &profile_id)
             }
+            Act::SetAllowInGames { on } => set_allow_in_games(&mut listen.config, on),
             Act::Arm => {
                 listen.arm().map_err(|e| e.to_string())?;
             }
-            Act::Disarm => listen.disarm(),
+            Act::Disarm => {
+                listen.disarm();
+                vad_gate().clear_audio();
+            }
+            Act::EndTurn => {
+                listen.finish_turn();
+            }
             Act::SetVoiceBusy { busy } => {
                 VOICE_BUSY.store(busy, Ordering::SeqCst);
                 listen.set_voice_busy(busy);
+                if busy {
+                    vad_gate().clear_audio();
+                }
             }
         }
-        // Turning listen off or clearing consent drops the phase.
+        // Turning listen off or clearing consent drops the phase and wipes RAM audio.
         if !listen.config.enabled || !listen.config.consent.mic {
             listen.disarm();
+            vad_gate().clear_audio();
         }
         save(config_dir, &listen.config)?;
+        #[cfg(not(test))]
+        sync_capture_loop(config_dir, listen);
         Ok(page_of(listen))
     })
 }
@@ -257,9 +331,383 @@ pub fn act(config_dir: &Path, act: Act) -> Result<Page, String> {
 pub fn feed_local(config_dir: &Path, text: &str) -> Result<FeedResult, String> {
     with_listener(config_dir, |listen| {
         listen.config = load_unlocked(config_dir)?;
-        let action = listen.feed_local(text).map_err(|e| e.to_string())?;
+        let action = listen.feed(text).map_err(|e| e.to_string())?;
         Ok(feed_view(action, listen.phase()))
     })
+}
+
+/// Snapshot the RAM-only 500 ms pre-roll ring buffer for handoff into [`crate::voice_live::Live`].
+pub fn snapshot_pre_roll() -> Vec<i16> {
+    vad_gate().turn_or_pre_roll()
+}
+
+/// Return the wake listener from [`WakePhase::InTurn`] back to [`WakePhase::Armed`]
+/// once a hands-free turn finishes or is stopped.
+pub fn end_turn(config_dir: &Path) -> Result<Page, String> {
+    act(config_dir, Act::EndTurn)
+}
+
+/// Source of foreground game / exclusive fullscreen state (`local_governor` / `game_watch`).
+pub trait GameStateSource: Send + Sync {
+    fn game_active(&self) -> bool;
+}
+
+/// Production game-state probe backed by `nyx_desktop::game_guard`.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct OsGameState;
+
+impl GameStateSource for OsGameState {
+    fn game_active(&self) -> bool {
+        #[cfg(any(target_os = "linux", windows))]
+        {
+            nyx_desktop::game_guard::peek().gaming
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
+        {
+            false
+        }
+    }
+}
+
+/// Replace the active acoustic KWS engine (only permissive redistributable licenses
+/// are accepted; non-commercial engines are rejected).
+pub fn set_kws_engine(engine: Box<dyn AcousticKwsEngine>) -> Result<(), String> {
+    if !is_permissive_kws_license(engine.license()) {
+        return Err(format!(
+            "Refusing KWS engine with non-permissive license: {}",
+            engine.license()
+        ));
+    }
+    *KWS_ENGINE.lock().unwrap_or_else(|err| err.into_inner()) = engine;
+    Ok(())
+}
+
+/// Outcome of pushing one 16 kHz mono block through the RAM ring buffer & Silero VAD gate.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WakeAudioOutcome {
+    pub feed: FeedResult,
+    pub kws_ran: bool,
+    pub paused_reason: Option<WakePauseReason>,
+    pub audio_len: usize,
+    pub ring_len: usize,
+    pub vad_prob: f32,
+}
+
+/// True while voice mode / push-to-talk owns the mic.
+pub fn is_voice_busy() -> bool {
+    VOICE_BUSY.load(Ordering::SeqCst)
+}
+
+/// Clear the RAM ring buffer and VAD state immediately.
+pub fn clear_audio_buffer() {
+    vad_gate().clear_audio();
+}
+
+/// Attach an optional Silero VAD v5 backend to the shell's wake gate.
+pub fn set_silero_backend(backend: Option<Box<dyn SileroVadBackend>>) {
+    vad_gate().set_silero_backend(backend);
+}
+
+/// Register a local on-device keyword-spotting hook (used by downstream KWS stages).
+pub fn set_kws_hook(hook: Option<KwsHook>) {
+    *KWS_HOOK.lock().unwrap_or_else(|err| err.into_inner()) = hook;
+}
+
+/// Current Silero VAD window statistics.
+pub fn vad_stats() -> VadStats {
+    vad_gate().vad_stats()
+}
+
+fn outcome_of(
+    step: WakeGateStep,
+    listen: &WakeListener,
+    ring_len: usize,
+    vad_prob: f32,
+) -> WakeAudioOutcome {
+    match step {
+        WakeGateStep::Paused(reason) => WakeAudioOutcome {
+            feed: feed_view(WakeAction::None, listen.phase()),
+            kws_ran: false,
+            paused_reason: Some(reason),
+            audio_len: 0,
+            ring_len,
+            vad_prob,
+        },
+        WakeGateStep::Listening { kws_ran } => WakeAudioOutcome {
+            feed: feed_view(WakeAction::None, listen.phase()),
+            kws_ran,
+            paused_reason: None,
+            audio_len: 0,
+            ring_len,
+            vad_prob,
+        },
+        WakeGateStep::Action { action, audio_len } => WakeAudioOutcome {
+            feed: feed_view(action, listen.phase()),
+            kws_ran: true,
+            paused_reason: None,
+            audio_len,
+            ring_len,
+            vad_prob,
+        },
+    }
+}
+
+/// Push 16 kHz mono PCM samples through the strictly RAM-only 500 ms pre-roll
+/// ring buffer and Silero VAD gate, invoking `run_kws` only on voiced frames
+/// while respecting `WakeConfig.consent.mic`, `voice_busy`, and `power.on_battery()`.
+pub fn push_pcm_with_kws<F>(
+    config_dir: &Path,
+    samples: &[i16],
+    power: &dyn PowerSource,
+    run_kws: F,
+) -> Result<WakeAudioOutcome, String>
+where
+    F: FnMut(&[i16]) -> Option<String>,
+{
+    let on_bat = power.on_battery();
+    with_listener(config_dir, |listen| {
+        listen.config = load_unlocked(config_dir)?;
+        if !listen.config.consent.mic || !listen.config.enabled {
+            listen.disarm();
+        }
+        let mut gate = vad_gate();
+        gate.set_on_battery(on_bat);
+        let step = gate.push_16k_mono(listen, samples, run_kws);
+        let ring_len = gate.ring_len();
+        let vad_prob = gate.last_vad_prob();
+        Ok(outcome_of(step, listen, ring_len, vad_prob))
+    })
+}
+
+/// Push 16 kHz mono PCM through the VAD gate + dual-gate permissive acoustic KWS
+/// + 1.5 s refractory cooldown + game-mute guard (`local_governor` / `game_watch`).
+pub fn push_pcm_acoustic_with(
+    config_dir: &Path,
+    samples: &[i16],
+    now_ms: u64,
+    power: &dyn PowerSource,
+    game: &dyn GameStateSource,
+    engine: &mut dyn AcousticKwsEngine,
+) -> Result<WakeAudioOutcome, String> {
+    let on_bat = power.on_battery();
+    let in_game = game.game_active();
+    with_listener(config_dir, |listen| {
+        listen.config = load_unlocked(config_dir)?;
+        if !listen.config.consent.mic || !listen.config.enabled {
+            listen.disarm();
+        }
+        let mut gate = vad_gate();
+        gate.set_on_battery(on_bat);
+        gate.set_game_active(in_game);
+        let step = gate.push_acoustic_at(listen, samples, now_ms, engine);
+        let ring_len = gate.ring_len();
+        let vad_prob = gate.last_vad_prob();
+        Ok(outcome_of(step, listen, ring_len, vad_prob))
+    })
+}
+
+/// Push 16 kHz mono PCM samples using the OS power probe (`indexers::power::on_battery()`),
+/// OS game guard (`nyx_desktop::game_guard`), and either the registered KWS hook or the
+/// permissive acoustic KWS engine. Strictly RAM-only, zero cloud audio prior to wake.
+pub fn push_pcm_16k(config_dir: &Path, samples: &[i16]) -> Result<WakeAudioOutcome, String> {
+    let has_hook = KWS_HOOK
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .is_some();
+    if has_hook {
+        push_pcm_with_kws(config_dir, samples, &OsPower, |voiced| {
+            let mut guard = KWS_HOOK.lock().unwrap_or_else(|err| err.into_inner());
+            guard.as_mut().and_then(|f| f(voiced))
+        })
+    } else {
+        let mut engine = KWS_ENGINE.lock().unwrap_or_else(|err| err.into_inner());
+        push_pcm_acoustic_with(
+            config_dir,
+            samples,
+            nyx_core::now_ms(),
+            &OsPower,
+            &OsGameState,
+            engine.as_mut(),
+        )
+    }
+}
+
+/// Decode little-endian 16-bit mono 16 kHz bytes and feed [`push_pcm_16k`].
+pub fn push_pcm_bytes(config_dir: &Path, bytes_s16le: &[u8]) -> Result<WakeAudioOutcome, String> {
+    if bytes_s16le.len() > crate::voice_live::BLOCK_MAX || !bytes_s16le.len().is_multiple_of(2) {
+        return Err(crate::voice_live::BAD_BLOCK.into());
+    }
+    let samples = s16le(bytes_s16le);
+    push_pcm_16k(config_dir, &samples)
+}
+
+/// Downmix + linearly resample arbitrary PCM to 16 kHz mono and feed [`push_pcm_16k`].
+pub fn push_pcm_resampled(
+    config_dir: &Path,
+    interleaved: &[i16],
+    channels: u16,
+    rate: u32,
+) -> Result<WakeAudioOutcome, String> {
+    let mono_16k = to_voice_rate(interleaved, channels, rate);
+    push_pcm_16k(config_dir, &mono_16k)
+}
+
+#[cfg(not(test))]
+fn sync_capture_loop(config_dir: &Path, listen: &WakeListener) {
+    let should_run =
+        listen.config.consent.mic && listen.config.enabled && listen.phase() != WakePhase::Off;
+    if should_run {
+        start_capture_loop(config_dir.to_path_buf());
+    } else {
+        stop_capture_loop();
+    }
+}
+
+#[cfg(not(test))]
+fn find_mic_recorder() -> Option<(&'static str, PathBuf, &'static [&'static str])> {
+    let path_env = std::env::var_os("PATH")?;
+    let os = std::env::consts::OS;
+    for &bin in platform_mic_recorders(os) {
+        let exe_name = if cfg!(windows) {
+            format!("{bin}.exe")
+        } else {
+            bin.to_string()
+        };
+        for dir in std::env::split_paths(&path_env) {
+            let candidate = dir.join(&exe_name);
+            if candidate.is_file() {
+                if let Some(argv) = platform_mic_argv(os, bin) {
+                    return Some((bin, candidate, argv));
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(test))]
+fn game_muted_now(config_dir: &Path) -> bool {
+    OsGameState.game_active() && !load_unlocked(config_dir).is_ok_and(|c| c.allow_in_games)
+}
+
+/// Start the continuous 16 kHz mono RAM-only mic capture loop if not running.
+/// Automatically yields & wipes RAM whenever `on_battery()`, `VOICE_BUSY`,
+/// `game_active && !allow_in_games`, or mic consent revocation occurs.
+#[cfg(not(test))]
+pub fn start_capture_loop(config_dir: PathBuf) {
+    let mut thread_slot = CAPTURE_THREAD
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    if thread_slot.as_ref().is_some_and(|h| !h.is_finished()) {
+        return;
+    }
+    if let Some(done) = thread_slot.take() {
+        let _ = done.join();
+    }
+    CAPTURE_RUNNING.store(true, Ordering::SeqCst);
+    let handle = std::thread::spawn(move || {
+        nyx_agent::indexers::power::lower_thread_priority();
+        let frame_bytes =
+            (nyx_core::voice_turn::RATE as usize * nyx_core::voice_turn::FRAME_MS as usize / 1000)
+                * 2;
+        while CAPTURE_RUNNING.load(Ordering::SeqCst) {
+            if is_voice_busy()
+                || nyx_agent::indexers::power::on_battery()
+                || game_muted_now(&config_dir)
+            {
+                clear_audio_buffer();
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                continue;
+            }
+            let Some((_bin, path, argv)) = find_mic_recorder() else {
+                // No CLI stream recorder on PATH; WebView push bridge handles capture.
+                CAPTURE_RUNNING.store(false, Ordering::SeqCst);
+                return;
+            };
+            let mut cmd = nyx_core::proc_util::command(path);
+            cmd.args(argv)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x0800_0000);
+            }
+            let Ok(mut child) = cmd.spawn() else {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                continue;
+            };
+            let stdout = child.stdout.take();
+            *CAPTURE_CHILD
+                .lock()
+                .unwrap_or_else(|err| err.into_inner()) = Some(child);
+            let mut backoff_ms = 0u64;
+            if let Some(mut stdout) = stdout {
+                let mut buf = vec![0u8; frame_bytes];
+                while CAPTURE_RUNNING.load(Ordering::SeqCst)
+                    && !is_voice_busy()
+                    && !nyx_agent::indexers::power::on_battery()
+                    && !game_muted_now(&config_dir)
+                {
+                    match stdout.read_exact(&mut buf) {
+                        Ok(()) => {
+                            let samples = s16le(&buf);
+                            match push_pcm_16k(&config_dir, &samples) {
+                                Ok(out) if matches!(out.paused_reason, Some(WakePauseReason::Cooldown)) => {}
+                                Ok(out)
+                                    if matches!(
+                                        out.paused_reason,
+                                        Some(
+                                            WakePauseReason::MicConsentOff
+                                                | WakePauseReason::ListenOff
+                                                | WakePauseReason::NotArmed
+                                        )
+                                    ) =>
+                                {
+                                    CAPTURE_RUNNING.store(false, Ordering::SeqCst);
+                                    break;
+                                }
+                                Ok(out) if out.paused_reason.is_some() => break,
+                                Err(_) => {
+                                    backoff_ms = 500;
+                                    break;
+                                }
+                                Ok(_) => {}
+                            }
+                        }
+                        Err(_) => {
+                            backoff_ms = 500;
+                            break;
+                        }
+                    }
+                }
+            }
+            kill_active_capture_child();
+            clear_audio_buffer();
+            if backoff_ms > 0 && CAPTURE_RUNNING.load(Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(backoff_ms));
+            }
+        }
+        clear_audio_buffer();
+    });
+    *thread_slot = Some(handle);
+}
+
+/// Stop any active background mic capture thread and wipe the RAM ring buffer.
+pub fn stop_capture_loop() {
+    CAPTURE_RUNNING.store(false, Ordering::SeqCst);
+    kill_active_capture_child();
+    let handle = CAPTURE_THREAD
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .take();
+    if let Some(h) = handle {
+        if h.thread().id() != std::thread::current().id() {
+            let _ = h.join();
+        }
+    }
+    clear_audio_buffer();
 }
 
 /// Pause or resume wake matching when open-mic / push-to-talk owns the mic.
@@ -267,6 +715,9 @@ pub fn feed_local(config_dir: &Path, text: &str) -> Result<FeedResult, String> {
 pub fn set_voice_busy_flag(busy: bool) {
     let mut slot = LISTENER.lock().unwrap_or_else(|err| err.into_inner());
     VOICE_BUSY.store(busy, Ordering::SeqCst);
+    if busy {
+        vad_gate().clear_audio();
+    }
     if let Some((_, listen)) = slot.as_mut() {
         listen.set_voice_busy(busy);
     }
@@ -294,6 +745,7 @@ mod tests {
 
     #[test]
     fn consent_arm_feed_and_stop_round_trip() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset_listener();
         let root = temp_config("round");
         let page = load(&root).unwrap();
@@ -344,6 +796,7 @@ mod tests {
 
     #[test]
     fn voice_mode_started_before_wake_loads_still_pauses_wake() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset_listener();
         let root = temp_config("early-voice");
         // Voice mode takes the mic before the wake listener exists.
@@ -370,10 +823,212 @@ mod tests {
 
     #[test]
     fn enable_without_mic_fails() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset_listener();
         let root = temp_config("nomic");
         let err = act(&root, Act::SetEnabled { on: true }).unwrap_err();
         assert!(err.contains("mic") || err.contains("Mic"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    struct FakePower(AtomicBool);
+
+    impl PowerSource for FakePower {
+        fn on_battery(&self) -> bool {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    #[test]
+    fn shell_ring_buffer_vad_gate_respects_consent_busy_battery_and_stays_ram_only() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_listener();
+        let root = temp_config("vad-gate");
+        let power = FakePower(AtomicBool::new(false));
+        let speech: Vec<i16> = (0..12_800)
+            .map(|i| {
+                let t = i as f32 / 16_000.0;
+                let env = 0.1 + 0.9 * (2.0 * std::f32::consts::PI * 2.0 * t).sin().abs();
+                (7000.0 * env * (2.0 * std::f32::consts::PI * 220.0 * t).sin()) as i16
+            })
+            .collect();
+
+        // 1. Without consent.mic = true, audio is rejected and KWS never runs.
+        let out = push_pcm_with_kws(&root, &speech, &power, |_| panic!("mic consent off"))
+            .expect("outcome");
+        assert_eq!(out.paused_reason, Some(WakePauseReason::MicConsentOff));
+        assert!(!out.kws_ran);
+        assert_eq!(out.ring_len, 0);
+
+        // Arm wake listening with consent.mic = true.
+        act(&root, Act::SetMicConsent { on: true }).unwrap();
+        act(&root, Act::SetEnabled { on: true }).unwrap();
+        act(&root, Act::Arm).unwrap();
+
+        // 2. Silence skips KWS and populates the 500 ms RAM ring buffer (8,000 samples).
+        let silence = vec![0i16; 16_000];
+        let out = push_pcm_with_kws(&root, &silence, &power, |_| panic!("silence skips KWS"))
+            .expect("silence");
+        assert!(!out.kws_ran);
+        assert_eq!(out.ring_len, nyx_core::voice_turn::PRE_ROLL_SAMPLES);
+
+        // 3. On battery pauses capture, wipes RAM ring buffer, and skips KWS.
+        power.0.store(true, Ordering::SeqCst);
+        let out = push_pcm_with_kws(&root, &speech, &power, |_| panic!("paused on battery"))
+            .expect("battery");
+        assert_eq!(out.paused_reason, Some(WakePauseReason::OnBattery));
+        assert_eq!(out.ring_len, 0);
+        power.0.store(false, Ordering::SeqCst);
+
+        // 4. voice_busy pauses capture, wipes RAM ring buffer, and skips KWS.
+        act(&root, Act::SetVoiceBusy { busy: true }).unwrap();
+        let out = push_pcm_with_kws(&root, &speech, &power, |_| {
+            panic!("paused while voice busy")
+        })
+        .expect("busy");
+        assert_eq!(out.paused_reason, Some(WakePauseReason::VoiceBusy));
+        assert_eq!(out.ring_len, 0);
+        act(&root, Act::SetVoiceBusy { busy: false }).unwrap();
+
+        // 5. Quiet pre-roll + voiced onset preserves 500 ms pre-roll and triggers turn.
+        let preroll = vec![12i16; nyx_core::voice_turn::PRE_ROLL_SAMPLES];
+        let _ = push_pcm_with_kws(&root, &preroll, &power, |_| None).unwrap();
+        let mut saw_preroll = false;
+        let out = push_pcm_with_kws(&root, &speech, &power, |audio| {
+            saw_preroll = audio.len() >= nyx_core::voice_turn::PRE_ROLL_SAMPLES
+                && audio
+                    .windows(preroll.len())
+                    .any(|w| w == preroll.as_slice());
+            Some("hey loadout".into())
+        })
+        .unwrap();
+        assert!(out.kws_ran);
+        assert!(saw_preroll, "500 ms pre-roll must reach KWS");
+        assert_eq!(out.feed.kind, "start_turn");
+
+        // 6. Strictly RAM-only: no audio/wav files written to config_dir.
+        let entries: Vec<_> = std::fs::read_dir(&root)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["wake_word.json".to_string()]);
+
+        reset_listener();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    struct FakeGame(AtomicBool);
+
+    impl GameStateSource for FakeGame {
+        fn game_active(&self) -> bool {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    struct NonCommercialKws;
+
+    impl AcousticKwsEngine for NonCommercialKws {
+        fn license(&self) -> &'static str {
+            "CC-BY-NC-4.0"
+        }
+
+        fn spot(
+            &mut self,
+            _voiced_16k: &[i16],
+            _phrases: &[String],
+        ) -> Option<nyx_core::KwsCandidate> {
+            None
+        }
+
+        fn verify(
+            &mut self,
+            _voiced_16k: &[i16],
+            _candidate: &nyx_core::KwsCandidate,
+        ) -> Option<nyx_core::KwsVerification> {
+            None
+        }
+
+        fn clone_box(&self) -> Box<dyn AcousticKwsEngine> {
+            Box::new(self.clone())
+        }
+    }
+
+    #[test]
+    fn shell_acoustic_kws_dual_gate_cooldown_and_game_mute() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_listener();
+        let root = temp_config("kws-guards");
+        let power = FakePower(AtomicBool::new(false));
+        let game = FakeGame(AtomicBool::new(false));
+
+        // Reject non-permissive weights.
+        assert!(set_kws_engine(Box::new(NonCommercialKws)).is_err());
+
+        act(&root, Act::SetMicConsent { on: true }).unwrap();
+        act(&root, Act::SetEnabled { on: true }).unwrap();
+        act(
+            &root,
+            Act::SetPhrases {
+                phrases: vec!["hey nyx".into()],
+            },
+        )
+        .unwrap();
+        act(&root, Act::Arm).unwrap();
+
+        let speech: Vec<i16> = (0..4_000) // 250 ms
+            .map(|i| {
+                let t = i as f32 / 16_000.0;
+                let env = 0.1 + 0.9 * (2.0 * std::f32::consts::PI * 2.0 * t).sin().abs();
+                (7000.0 * env * (2.0 * std::f32::consts::PI * 220.0 * t).sin()) as i16
+            })
+            .collect();
+        let mut engine = LocalAcousticKws::new();
+        engine.register_template("hey nyx", &speech);
+        let preroll = vec![10i16; nyx_core::voice_turn::PRE_ROLL_SAMPLES];
+
+        // 1. game = true mutes trigger by default.
+        game.0.store(true, Ordering::SeqCst);
+        let out = push_pcm_acoustic_with(&root, &speech, 1_000, &power, &game, &mut engine)
+            .expect("game mute");
+        assert_eq!(out.paused_reason, Some(WakePauseReason::GameActive));
+        assert_eq!(out.ring_len, 0);
+
+        // 2. Game ends -> custom wake phrase triggers start_turn.
+        game.0.store(false, Ordering::SeqCst);
+        let _ = push_pcm_acoustic_with(&root, &preroll, 1_500, &power, &game, &mut engine)
+            .expect("preroll");
+        let out = push_pcm_acoustic_with(&root, &speech, 2_000, &power, &game, &mut engine)
+            .expect("wake trigger");
+        assert_eq!(out.feed.kind, "start_turn");
+        assert_eq!(out.feed.phrase.as_deref(), Some("hey nyx"));
+
+        // 3. Re-arm within 1.5 s cooldown (t=2_500) -> suppressed.
+        act(&root, Act::Disarm).unwrap();
+        act(&root, Act::Arm).unwrap();
+        let out = push_pcm_acoustic_with(&root, &speech, 2_500, &power, &game, &mut engine)
+            .expect("cooldown");
+        assert_eq!(out.paused_reason, Some(WakePauseReason::Cooldown));
+
+        // 4. Opt-in allow_in_games = true + after cooldown (t=3_600) -> triggers even with game = true.
+        let page = act(&root, Act::SetAllowInGames { on: true }).unwrap();
+        assert!(page.allow_in_games);
+        game.0.store(true, Ordering::SeqCst);
+        let _ = push_pcm_acoustic_with(&root, &preroll, 3_550, &power, &game, &mut engine)
+            .expect("preroll 2");
+        let out = push_pcm_acoustic_with(&root, &speech, 3_600, &power, &game, &mut engine)
+            .expect("allowed in game");
+        assert_eq!(out.feed.kind, "start_turn");
+        assert_eq!(out.feed.phase, "in_turn");
+        assert!(!snapshot_pre_roll().is_empty());
+
+        let finished = end_turn(&root).unwrap();
+        assert_eq!(finished.phase, "armed");
+
+        reset_listener();
         let _ = std::fs::remove_dir_all(&root);
     }
 }

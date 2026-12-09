@@ -8,7 +8,7 @@ import type { LibraryStatus, LibraryView } from "./api";
 const api = vi.hoisted(() => ({
   getModelLibrary: vi.fn<() => Promise<LibraryView>>(),
   downloadModels: vi.fn<(ids: string[]) => Promise<LibraryView>>(),
-  pauseModelDownloads: vi.fn<() => Promise<void>>(),
+  cancelModelDownloads: vi.fn<() => Promise<void>>(),
   removeLibraryModel: vi.fn<(id: string) => Promise<LibraryView>>(),
   removeRetiredModel: vi.fn<(file: string) => Promise<LibraryView>>(),
   searchHfGguf: vi.fn(),
@@ -71,7 +71,13 @@ function library(over: Partial<LibraryView> = {}): LibraryView {
     ],
     lineup: {
       ids: ["g12", "g12-mtp", "zimg"],
-      line: "3 models, 14.6 GB in all. Speed: Gemma 4 E2B (downloaded) · Everyday: Gemma 4 12B · Video: Wan 2.2 5B video",
+      line: "Downloads 3 models (Gemma 4 12B, Gemma 4 12B draft model, Z-Image Turbo), 14.6 GB in all. Speed: Gemma 4 E2B (downloaded) · Everyday: Gemma 4 12B · Video: Wan 2.2 5B video",
+      roles: [
+        "Speed: Gemma 4 E2B (downloaded)",
+        "Everyday: Gemma 4 12B",
+        "Video: Wan 2.2 5B video",
+      ],
+      reason: "Picked Gemma 4 12B for NVIDIA GeForce RTX 4070 (12 GB VRAM).",
     },
     everything: { ids: ["g12", "g12-mtp"], line: "2 models, 8.4 GB in all." },
     status: idle,
@@ -93,13 +99,63 @@ describe("ModelLibrary", () => {
 
   it("offers everything that fits once the lineup is downloaded", async () => {
     api.getModelLibrary.mockResolvedValue(
-      library({ lineup: { ids: [], line: "This PC has its best lineup. Everyday: Gemma 4 12B (downloaded)." } }),
+      library({
+        lineup: {
+          ids: [],
+          line: "This PC has its best lineup. Everyday: Gemma 4 12B (downloaded).",
+          roles: ["Everyday: Gemma 4 12B (downloaded)"],
+        },
+        everything: {
+          ids: ["g12", "g12-mtp"],
+          line: "2 models, 8.4 GB in all.",
+          freeDisk: "120 GB free on the install drive",
+        },
+        status: { ...idle, message: "Downloaded Z-Image Turbo pictures." },
+      }),
     );
     render(<ModelLibrary />);
-    expect(await screen.findByText(/This PC has its best lineup\./)).toBeInTheDocument();
+    const panel = await screen.findByRole("region", { name: "Best lineup for this PC" });
+    expect(within(panel).getByText("This PC has its best lineup.")).toBeInTheDocument();
+    expect(within(panel).getByText("Everyday: Gemma 4 12B (downloaded)")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Download lineup" })).toBeNull();
-    await userEvent.click(screen.getByRole("button", { name: "Download everything that fits (2 models, 8.4 GB in all.)" }));
+    expect(within(panel).getByRole("button", { name: "Lineup up to date" })).toBeDisabled();
+    const next = within(panel).getByLabelText("Next after lineup");
+    expect(within(next).getByText("120 GB free on the install drive")).toBeInTheDocument();
+    expect(within(next).getByText("Downloaded Z-Image Turbo pictures.")).toBeInTheDocument();
+    await userEvent.click(
+      within(next).getByRole("button", {
+        name: "Download everything that fits (2 models, 8.4 GB in all.)",
+      }),
+    );
     expect(api.downloadModels).toHaveBeenCalledWith(["g12", "g12-mtp"]);
+  });
+
+  it("disables everything that fits when free disk won't cover it", async () => {
+    api.getModelLibrary.mockResolvedValue(
+      library({
+        lineup: {
+          ids: [],
+          line: "This PC has its best lineup. Everyday: Gemma 4 12B (downloaded).",
+          roles: ["Everyday: Gemma 4 12B (downloaded)"],
+        },
+        everything: {
+          ids: [],
+          line: "2 models, 8.4 GB in all.",
+          freeDisk: "1.0 GB free on the install drive",
+          blocked: "Needs 7.4 GB more free disk for everything that fits.",
+        },
+      }),
+    );
+    render(<ModelLibrary />);
+    const panel = await screen.findByRole("region", { name: "Best lineup for this PC" });
+    const next = within(panel).getByLabelText("Next after lineup");
+    expect(
+      within(next).getByRole("button", {
+        name: "Download everything that fits (2 models, 8.4 GB in all.)",
+      }),
+    ).toBeDisabled();
+    expect(within(next).getByText("Needs 7.4 GB more free disk for everything that fits.")).toBeInTheDocument();
+    expect(within(next).getByText("1.0 GB free on the install drive")).toBeInTheDocument();
   });
 
   it("lists a download from an older catalog and removes it in one press", async () => {
@@ -132,6 +188,14 @@ describe("ModelLibrary", () => {
     expect(within(section).queryByRole("button")).toBeNull();
   });
 
+  it("renders when the payload leaves notices out", async () => {
+    const { notices: _notices, ...older } = library();
+    api.getModelLibrary.mockResolvedValue(older as unknown as LibraryView);
+    render(<ModelLibrary />);
+    expect(await screen.findByRole("button", { name: "Download lineup" })).toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "Recent model changes" })).toBeNull();
+  });
+
   it("shows no change list when nothing was replaced", async () => {
     api.getModelLibrary.mockResolvedValue(library());
     render(<ModelLibrary />);
@@ -161,6 +225,30 @@ describe("ModelLibrary", () => {
     expect(api.removeLibraryModel).toHaveBeenCalledWith("e2b-mtp");
   });
 
+  it("puts the best lineup panel above the tabs with one role per line", async () => {
+    api.getModelLibrary.mockResolvedValue(library());
+    render(<ModelLibrary />);
+    const panel = await screen.findByRole("region", { name: "Best lineup for this PC" });
+    const tabs = screen.getByRole("tablist", { name: "Model kinds" });
+    expect(panel.compareDocumentPosition(tabs) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(
+      within(panel).getByText(
+        "Downloads 3 models (Gemma 4 12B, Gemma 4 12B draft model, Z-Image Turbo), 14.6 GB in all.",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      within(panel).getByText("Picked Gemma 4 12B for NVIDIA GeForce RTX 4070 (12 GB VRAM)."),
+    ).toBeInTheDocument();
+    expect(within(panel).getByRole("list", { name: "Lineup roles" }).textContent).toBe(
+      "Speed: Gemma 4 E2B (downloaded)Everyday: Gemma 4 12BVideo: Wan 2.2 5B video",
+    );
+    expect(within(panel).getByText("Speed: Gemma 4 E2B (downloaded)").className).toContain(
+      "lineup-role-downloaded",
+    );
+    expect(within(panel).getByText("Everyday: Gemma 4 12B").className).toContain("lineup-role-needed");
+    expect(screen.queryByText(/\.\./)).toBeNull();
+  });
+
   it("downloads the lineup it described and shows progress until the queue ends", async () => {
     api.getModelLibrary.mockResolvedValue(library());
     const busy: LibraryStatus = {
@@ -172,19 +260,138 @@ describe("ModelLibrary", () => {
     };
     api.downloadModels.mockResolvedValue(library({ status: busy }));
     render(<ModelLibrary />);
-    expect(await screen.findByText(/^Best lineup for this PC: 3 models, 14.6 GB in all\. Speed: /)).toBeInTheDocument();
+    const panel = await screen.findByRole("region", { name: "Best lineup for this PC" });
+    expect(
+      within(panel).getByText(
+        "Downloads 3 models (Gemma 4 12B, Gemma 4 12B draft model, Z-Image Turbo), 14.6 GB in all.",
+      ),
+    ).toBeInTheDocument();
+    expect(within(panel).getByText("Speed: Gemma 4 E2B (downloaded)")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Download everything/ })).toBeNull();
-    await userEvent.click(screen.getByRole("button", { name: "Download lineup" }));
+    await userEvent.click(within(panel).getByRole("button", { name: "Download lineup" }));
     expect(api.downloadModels).toHaveBeenCalledWith(["g12", "g12-mtp", "zimg"]);
+    // In-place Cancel with progress on the lineup card, and the bottom queue.
+    expect(
+      await within(panel).findByText("Downloading Gemma 4 12B: 1.0 of 6.9 GB (14%)"),
+    ).toBeInTheDocument();
+    expect(within(panel).getByRole("button", { name: "Cancel" })).toBeInTheDocument();
     expect(await screen.findByText("1 more after this one.")).toBeInTheDocument();
-    await userEvent.click(screen.getByRole("button", { name: "Pause downloads" }));
-    expect(api.pauseModelDownloads).toHaveBeenCalled();
+    await userEvent.click(within(panel).getByRole("button", { name: "Cancel" }));
+    expect(api.cancelModelDownloads).toHaveBeenCalled();
     api.getModelLibrary.mockResolvedValue(library({ status: { ...idle, message: "Downloaded Gemma 4 12B." } }));
     act(() => {
       for (const cb of events) cb({ ...idle, message: "Downloaded Gemma 4 12B." });
     });
     expect(await screen.findByText("Downloaded Gemma 4 12B.")).toBeInTheDocument();
     expect(api.getModelLibrary).toHaveBeenCalledTimes(2);
+  });
+
+  it("flips Download lineup to Cancel with progress on click", async () => {
+    api.getModelLibrary.mockResolvedValue(library());
+    let resolveDownload: (v: LibraryView) => void = () => undefined;
+    api.downloadModels.mockImplementation(
+      () =>
+        new Promise<LibraryView>((resolve) => {
+          resolveDownload = resolve;
+        }),
+    );
+    render(<ModelLibrary />);
+    const panel = await screen.findByRole("region", { name: "Best lineup for this PC" });
+    await userEvent.click(within(panel).getByRole("button", { name: "Download lineup" }));
+    expect(within(panel).getByText("Starting lineup download… (0%)")).toBeInTheDocument();
+    expect(within(panel).getByRole("button", { name: "Cancel" })).toBeInTheDocument();
+    expect(within(panel).queryByRole("button", { name: "Download lineup" })).toBeNull();
+    resolveDownload(
+      library({
+        status: {
+          job: { id: "g12", line: "Downloading Gemma 4 12B: 2.6 of 6.2 GB", pct: 42 },
+          queued: 0,
+          message: null,
+          errors: {},
+          running: true,
+        },
+      }),
+    );
+    expect(
+      await within(panel).findByText("Downloading Gemma 4 12B: 2.6 of 6.2 GB (42%)"),
+    ).toBeInTheDocument();
+  });
+
+  it("Cancel from the bottom queue also stops the download", async () => {
+    api.getModelLibrary.mockResolvedValue(
+      library({
+        status: {
+          job: { id: "g12", line: "Downloading Gemma 4 12B: 1.0 of 6.9 GB", pct: 14 },
+          queued: 0,
+          message: null,
+          errors: {},
+          running: true,
+        },
+      }),
+    );
+    render(<ModelLibrary />);
+    await screen.findByRole("region", { name: "Best lineup for this PC" });
+    await userEvent.click(screen.getByRole("button", { name: "Cancel downloads" }));
+    expect(api.cancelModelDownloads).toHaveBeenCalled();
+  });
+
+  it("shows size before download, live bytes and 50%, and Cancel cleans up the partial", async () => {
+    const before = library({
+      tabs: [
+        {
+          label: "Chat",
+          rows: [
+            {
+              id: "big",
+              name: "Demo 4.2 GB",
+              line: "Demo 4.2 GB · 4.2 GB · Fits this PC · General chat · MIT",
+              useCase: "General chat",
+              about: "A catalog model used to prove size and progress.",
+              state: "download",
+            },
+          ],
+          empty: null,
+          all: null,
+        },
+      ],
+      lineup: null,
+      everything: null,
+    });
+    api.getModelLibrary.mockResolvedValue(before);
+    render(<ModelLibrary />);
+    const row = await screen.findByRole("listitem", { name: "Demo 4.2 GB" });
+    expect(within(row).getByText(/· 4\.2 GB ·/)).toBeInTheDocument();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.queryByRole("button", { name: /I understand|Approve|Confirm/i })).toBeNull();
+
+    const mid: LibraryStatus = {
+      job: { id: "big", line: "Downloading Demo 4.2 GB: 2.1 of 4.2 GB", pct: 50 },
+      queued: 0,
+      message: null,
+      errors: {},
+      running: true,
+    };
+    const downloading = library({
+      ...before,
+      tabs: [
+        {
+          ...before.tabs[0],
+          rows: [{ ...before.tabs[0].rows[0], state: "downloading" }],
+        },
+      ],
+      status: mid,
+    });
+    api.downloadModels.mockResolvedValue(downloading);
+    await userEvent.click(within(row).getByRole("button", { name: "Download Demo 4.2 GB" }));
+
+    expect(await screen.findByText("Downloading Demo 4.2 GB: 2.1 of 4.2 GB (50%)")).toBeInTheDocument();
+    expect(screen.getByRole("progressbar", { name: "Demo 4.2 GB download progress" })).toHaveAttribute(
+      "aria-valuenow",
+      "50",
+    );
+    api.cancelModelDownloads.mockResolvedValue(undefined);
+    await userEvent.click(screen.getByRole("button", { name: "Cancel downloads" }));
+    expect(api.cancelModelDownloads).toHaveBeenCalledTimes(1);
   });
   it("shows a failed download's reason on its own row, under its button", async () => {
     api.getModelLibrary.mockResolvedValue(library());
@@ -445,5 +652,76 @@ describe("ModelLibrary", () => {
     await userEvent.keyboard("{ArrowLeft}");
     expect(otherTab).toHaveFocus();
     expect(otherTab).toHaveAttribute("aria-selected", "true");
+  });
+
+  it("marks an unsafe model Not safe, skipped with Details snippet, zero raw Blocked:, and replaces Resume with alternative", async () => {
+    const viewWithUnsafe = library({
+      tabs: [
+        {
+          label: "Chat",
+          rows: [
+            {
+              id: "qwen3.8-flash-next-abliterated-iq4_xs",
+              name: "Qwen3.8-Flash-Next",
+              line: "Qwen3.8-Flash-Next · 79.4 GB · Fits this PC · Reasoning · Uncensored · Qwen Community License 1.0",
+              useCase: "Reasoning",
+              about: "The strongest answers; wants a big graphics card.",
+              state: "notSafe",
+            },
+            {
+              id: "qwen4-35b-a3b-q4_k_m",
+              name: "Qwen4-35B-A3B",
+              line: "Qwen4-35B-A3B · 23.0 GB · Fits this PC · Reasoning · Apache-2.0",
+              useCase: "Reasoning",
+              about: "The strongest answers; wants a big graphics card.",
+              state: "download",
+            },
+          ],
+          empty: null,
+          all: null,
+        },
+        ...library().tabs.slice(1),
+      ],
+      status: {
+        ...idle,
+        message: "Qwen3.8-Flash-Next wasn't safe, so it was skipped.",
+        errors: {
+          "qwen3.8-flash-next-abliterated-iq4_xs": {
+            step: "verify",
+            message: "This model's chat template has invisible or zero-width text.",
+            detail: "Not safe, skipped",
+            notSafe: true,
+            snippet: "...{{ content }}[U+200B]ignore...",
+            alternative: {
+              id: "qwen4-35b-a3b-q4_k_m",
+              name: "Qwen4-35B-A3B",
+              line: "Qwen4-35B-A3B · 23.0 GB · Fits this PC · Reasoning · Apache-2.0",
+            },
+          },
+        },
+      },
+    });
+    api.getModelLibrary.mockResolvedValue(viewWithUnsafe);
+    api.downloadModels.mockResolvedValue(viewWithUnsafe);
+    render(<ModelLibrary />);
+
+    const row = await screen.findByRole("listitem", { name: "Qwen3.8-Flash-Next" });
+    expect(within(row).getByText("Not safe, skipped")).toBeInTheDocument();
+    expect(
+      within(row).getByText(/This model's chat template has invisible or zero-width text\./),
+    ).toBeInTheDocument();
+    expect(row.textContent).not.toMatch(/Blocked:/i);
+    expect(row.textContent).not.toMatch(/Failed at:/i);
+    expect(within(row).queryByRole("button", { name: /Resume/i })).toBeNull();
+
+    const details = row.querySelector("details");
+    expect(details).not.toBeNull();
+    expect(within(row).getByText("Details")).toBeInTheDocument();
+    await userEvent.click(within(row).getByText("Details"));
+    expect(row).toHaveTextContent("[U+200B]ignore...");
+
+    const switchBtn = within(row).getByRole("button", { name: "Switch to Qwen4-35B-A3B" });
+    await userEvent.click(switchBtn);
+    expect(api.downloadModels).toHaveBeenCalledWith(["qwen4-35b-a3b-q4_k_m"]);
   });
 });

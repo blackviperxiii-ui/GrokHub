@@ -1,7 +1,7 @@
-import { render, screen, within } from "@testing-library/react";
+import { act, cleanup, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { Companions, Devices as Shape, HubJoin, Share } from "./api";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { Companions, Devices as Shape, FleetLink, FleetServiceView, HubJoin, Share } from "./api";
 
 const api = vi.hoisted(() => ({
   getDevices: vi.fn<() => Promise<Shape>>(),
@@ -10,9 +10,18 @@ const api = vi.hoisted(() => ({
   startShare: vi.fn<() => Promise<Share>>(),
   stopShare: vi.fn<() => Promise<Share>>(),
   newShareCode: vi.fn<() => Promise<Share>>(),
+  unpairSharePeer: vi.fn<(peerId: string) => Promise<Share>>(),
+  nearbyShares: vi.fn<() => Promise<{ name: string; address: string }[]>>(),
+  shareCopyText: (address: string, code: string) => `${address} ${code}`,
   getHubJoin: vi.fn<() => Promise<HubJoin>>(),
   joinHub: vi.fn<(address: string, code: string) => Promise<HubJoin>>(),
   leaveHub: vi.fn<() => Promise<HubJoin>>(),
+  getFleetLinks: vi.fn<() => Promise<FleetLink[]>>(),
+  syncFleetPeer: vi.fn<(hubId: string) => Promise<FleetLink[]>>(),
+  unpairFleetPeer: vi.fn<(hubId: string) => Promise<FleetLink[]>>(),
+  getFleetService: vi.fn<() => Promise<FleetServiceView>>(),
+  setFleetService: vi.fn<(on: boolean) => Promise<FleetServiceView>>(),
+  getRemoteFleetStatus: vi.fn<() => Promise<null>>(() => Promise.resolve(null)),
   getCompanions: vi.fn<() => Promise<Companions>>(),
   startCompanions: vi.fn<() => Promise<Companions>>(),
   stopCompanions: vi.fn<() => Promise<Companions>>(),
@@ -27,6 +36,7 @@ vi.mock("./api", () => api);
 import {
   ago,
   browserLine,
+  COMPANION_REFRESH_MS,
   companionLine,
   COMPANIONS_OFF,
   NO_OFFERS,
@@ -39,10 +49,17 @@ import {
   PAIR_STEP,
   CODE_GONE,
   PAIRED_NOTE,
+  COPY_FAILED,
+  COPY_SHARE,
+  COPIED_SHARE,
+  NEARBY_EMPTY,
+  OTHER_NETWORKS,
+  REFRESH_MS,
   RUN_NOTE,
   SHARE_OFF,
   SIGNED_OUT,
 } from "./Devices";
+import { shareCopyText } from "./api";
 
 const MINUTE = 60_000;
 const NOW = Date.now();
@@ -55,12 +72,21 @@ const ON: Shape = {
     { name: "Safari on iPhone", firstSeen: NOW - 3 * 60 * MINUTE, lastCall: NOW - 5 * MINUTE, chats: 1 },
   ],
 };
-const SHARE_OFF_VIEW: Share = { on: false, port: 18766, code: "", address: "", pairedSinceCode: false, peers: [] };
+const SHARE_OFF_VIEW: Share = {
+  on: false,
+  port: 18766,
+  code: "",
+  address: "",
+  otherNetworks: [],
+  pairedSinceCode: false,
+  peers: [],
+};
 const SHARE_ON_VIEW: Share = {
   on: true,
   port: 18766,
   code: "K7M2QX",
-  address: "http://192.168.1.20:18766",
+  address: "https://192.168.1.20:18766",
+  otherNetworks: [],
   pairedSinceCode: false,
   peers: [],
 };
@@ -130,6 +156,13 @@ describe("ago", () => {
 });
 
 describe("Devices", () => {
+  afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+    Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "visible" });
+    Object.defineProperty(document, "hidden", { configurable: true, get: () => false });
+  });
+
   beforeEach(() => {
     api.getDevices.mockReset();
     api.forgetAllDevices.mockReset();
@@ -137,11 +170,21 @@ describe("Devices", () => {
     api.startShare.mockReset();
     api.stopShare.mockReset();
     api.newShareCode.mockReset();
+    api.unpairSharePeer.mockReset();
+    api.nearbyShares.mockReset();
     api.getShare.mockResolvedValue(SHARE_OFF_VIEW);
+    api.nearbyShares.mockResolvedValue([]);
     api.getHubJoin.mockReset();
     api.joinHub.mockReset();
     api.leaveHub.mockReset();
     api.getHubJoin.mockResolvedValue(NOT_JOINED);
+    api.getFleetLinks.mockReset();
+    api.syncFleetPeer.mockReset();
+    api.unpairFleetPeer.mockReset();
+    api.getFleetService.mockReset();
+    api.setFleetService.mockReset();
+    api.getFleetLinks.mockResolvedValue([]);
+    api.getFleetService.mockResolvedValue({ serviceInstalled: false, closeToTray: true });
     for (const fn of [
       api.getCompanions,
       api.startCompanions,
@@ -155,10 +198,31 @@ describe("Devices", () => {
     api.getCompanions.mockResolvedValue(COMPANIONS_OFF_VIEW);
   });
 
+  it("shows Share and Join first and keeps Companions and Run a task behind closed More until expanded", async () => {
+    api.getDevices.mockResolvedValue(OFF);
+    render(<Devices onOpenWebAccess={() => {}} onRun={vi.fn()} />);
+
+    const shareSection = await screen.findByRole("region", { name: "Share with another computer" });
+    const joinSection = screen.getByRole("region", { name: "Join another computer" });
+    const moreDetails = screen.getByLabelText("More");
+
+    expect(shareSection.compareDocumentPosition(joinSection) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(joinSection.compareDocumentPosition(moreDetails) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(moreDetails).not.toHaveAttribute("open");
+    expect(screen.getByRole("generic", { name: "Companions" })).not.toBeVisible();
+    expect(screen.getByLabelText("Task for this PC")).not.toBeVisible();
+
+    await userEvent.click(within(moreDetails).getByText("More"));
+    expect(moreDetails).toHaveAttribute("open");
+    expect(screen.getByRole("generic", { name: "Companions" })).toBeVisible();
+    expect(screen.getByLabelText("Task for this PC")).toBeVisible();
+  });
+
   it("starts companions and shows the code and the command to type on the companion", async () => {
     api.getDevices.mockResolvedValue(OFF);
     api.startCompanions.mockResolvedValue(COMPANIONS_ON);
     render(<Devices onOpenWebAccess={() => {}} />);
+    await userEvent.click(screen.getByText("More"));
     const card = await screen.findByRole("generic", { name: "Companions" });
     expect(await within(card).findByText(COMPANIONS_OFF)).toBeInTheDocument();
     await userEvent.click(within(card).getByRole("button", { name: "Start companions" }));
@@ -178,6 +242,7 @@ describe("Devices", () => {
     api.approveCompanion.mockResolvedValue({ ...COMPANIONS_ON, code: "", companions: [PIXEL_YES] });
     api.removeCompanion.mockResolvedValue({ ...COMPANIONS_ON, code: "", companions: [] });
     render(<Devices onOpenWebAccess={() => {}} />);
+    await userEvent.click(screen.getByText("More"));
     const row = await screen.findByRole("listitem", { name: "Pixel" });
     expect(within(row).getByText("Android · Waiting for your yes · Paired 5 min ago")).toBeInTheDocument();
     expect(within(screen.getByRole("listitem", { name: "Box" })).getByText(NO_OFFERS)).toBeInTheDocument();
@@ -206,6 +271,7 @@ describe("Devices", () => {
       companions: [{ ...PIXEL_YES, allowed: ["camera", "sms"] }],
     });
     render(<Devices onOpenWebAccess={() => {}} />);
+    await userEvent.click(screen.getByText("More"));
     const row = await screen.findByRole("listitem", { name: "Pixel" });
     await userEvent.click(within(row).getByRole("checkbox", { name: "Text messages" }));
     await userEvent.click(within(row).getByRole("button", { name: "Save" }));
@@ -223,10 +289,10 @@ describe("Devices", () => {
     const join = within(card).getByRole("button", { name: "Join" });
     expect(join).toBeDisabled();
 
-    await userEvent.type(within(card).getByLabelText("Other computer's address"), "http://192.168.1.20:18766");
+    await userEvent.type(within(card).getByLabelText("Other computer's address"), "https://192.168.1.20:18766");
     await userEvent.type(within(card).getByLabelText("Other computer's code"), "K7M2QX");
     await userEvent.click(join);
-    expect(api.joinHub).toHaveBeenCalledWith("http://192.168.1.20:18766", "K7M2QX");
+    expect(api.joinHub).toHaveBeenCalledWith("https://192.168.1.20:18766", "K7M2QX");
     expect(await within(card).findByText(/^Sending to Desk \(192\.168\.1\.20:18766\)\. Last sent/)).toBeInTheDocument();
     expect(within(card).queryByLabelText("Other computer's code")).toBeNull();
 
@@ -305,6 +371,8 @@ describe("Devices", () => {
     api.getDevices.mockResolvedValue(OFF);
     api.startShare.mockResolvedValue(SHARE_ON_VIEW);
     api.stopShare.mockResolvedValue(SHARE_OFF_VIEW);
+    const writeText = vi.fn<(text: string) => Promise<void>>(() => Promise.resolve());
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
     render(<Devices onOpenWebAccess={() => {}} />);
     const card = await screen.findByLabelText("Share");
     expect(await within(card).findByText(SHARE_OFF)).toBeInTheDocument();
@@ -312,13 +380,55 @@ describe("Devices", () => {
     await userEvent.click(within(card).getByRole("button", { name: "Start share" }));
     expect(api.startShare).toHaveBeenCalledTimes(1);
     expect(await screen.findByLabelText("Pairing code")).toHaveTextContent("K7M2QX");
-    expect(card).toHaveTextContent(`${PAIR_STEP} http://192.168.1.20:18766`);
+    expect(screen.getByLabelText("Join address")).toHaveTextContent("https://192.168.1.20:18766");
+    expect(card).toHaveTextContent(PAIR_STEP);
     expect(card).toHaveTextContent("On, port 18766");
+    expect(shareCopyText("https://192.168.1.98:18766", "NLB-ZKU")).toBe(
+      "https://192.168.1.98:18766 NLB-ZKU",
+    );
+
+    await userEvent.click(within(card).getByRole("button", { name: COPY_SHARE }));
+    expect(writeText).toHaveBeenCalledWith("https://192.168.1.20:18766 K7M2QX");
+    expect(await screen.findByRole("status")).toHaveTextContent(COPIED_SHARE);
 
     await userEvent.click(within(card).getByRole("button", { name: "Stop share" }));
     expect(api.stopShare).toHaveBeenCalledTimes(1);
     expect(await within(card).findByText(SHARE_OFF)).toBeInTheDocument();
     expect(screen.queryByLabelText("Pairing code")).toBeNull();
+  });
+
+  it("lists Tailscale under Other networks", async () => {
+    api.getDevices.mockResolvedValue(OFF);
+    api.getShare.mockResolvedValue({
+      ...SHARE_ON_VIEW,
+      address: "https://192.168.1.98:18766",
+      code: "NLB-ZKU",
+      otherNetworks: [{ label: "Tailscale", address: "https://100.104.28.72:18766" }],
+    });
+    render(<Devices onOpenWebAccess={() => {}} />);
+    const card = await screen.findByLabelText("Share");
+    expect(await within(card).findByLabelText("Join address")).toHaveTextContent(
+      "https://192.168.1.98:18766",
+    );
+    expect(within(card).getByLabelText(OTHER_NETWORKS)).toHaveTextContent(
+      "Tailscale: https://100.104.28.72:18766",
+    );
+  });
+
+  it("a nearby share fills the join address and leaves only the code", async () => {
+    api.getDevices.mockResolvedValue(OFF);
+    api.nearbyShares.mockResolvedValue([
+      { name: "Beast", address: "https://192.168.1.98:18766" },
+    ]);
+    render(<Devices onOpenWebAccess={() => {}} />);
+    const card = await screen.findByLabelText("Join");
+    expect(await within(card).findByRole("button", { name: /Beast/ })).toBeInTheDocument();
+    await userEvent.click(within(card).getByRole("button", { name: /Beast/ }));
+    expect(within(card).getByLabelText("Other computer's address")).toHaveValue(
+      "https://192.168.1.98:18766",
+    );
+    expect(within(card).getByLabelText("Other computer's code")).toHaveValue("");
+    expect(within(card).queryByText(NEARBY_EMPTY)).toBeNull();
   });
 
   it("makes a new code and lists a paired computer", async () => {
@@ -381,11 +491,21 @@ describe("Devices", () => {
     render(<Devices onOpenWebAccess={() => {}} />);
     const rows = within(await screen.findByRole("list", { name: "Paired computers" })).getAllByRole("listitem");
     expect(rows.map((row) => row.textContent)).toEqual([
-      "ComputerPaired, not used yet",
-      "ComputerLast used 5 min ago",
+      "ComputerOfflinePaired, not used yetUnpair",
+      "ComputerOfflineLast used 5 min agoUnpair",
     ]);
     expect(errors).not.toHaveBeenCalled();
     errors.mockRestore();
+
+    api.unpairSharePeer.mockResolvedValue({
+      ...SHARE_ON_VIEW,
+      peers: [{ id: "pc-b", name: "Computer", lastSeen: NOW - 5 * MINUTE }],
+    });
+    await userEvent.click(within(rows[0]).getByRole("button", { name: "Unpair" }));
+    expect(api.unpairSharePeer).toHaveBeenCalledWith("pc-a");
+    expect(
+      within(await screen.findByRole("list", { name: "Paired computers" })).getAllByRole("listitem"),
+    ).toHaveLength(1);
   });
 
   it("shows why share could not start", async () => {
@@ -399,6 +519,7 @@ describe("Devices", () => {
   it("says the task runs here, under the usual approvals", async () => {
     api.getDevices.mockResolvedValue(OFF);
     render(<Devices onOpenWebAccess={() => {}} onRun={vi.fn()} />);
+    await userEvent.click(screen.getByText("More"));
     expect(await screen.findByRole("button", { name: "Run it here" })).toBeInTheDocument();
     expect(screen.getByText(RUN_NOTE)).toBeInTheDocument();
     expect(RUN_NOTE).toBe(
@@ -410,6 +531,7 @@ describe("Devices", () => {
     api.getDevices.mockResolvedValue(OFF);
     const run = vi.fn();
     render(<Devices onOpenWebAccess={() => {}} onRun={run} />);
+    await userEvent.click(screen.getByText("More"));
     const button = await screen.findByRole("button", { name: "Run it here" });
     expect(button).toBeDisabled();
     await userEvent.type(screen.getByLabelText("Task for this PC"), "  tidy my downloads  ");
@@ -422,14 +544,14 @@ describe("Devices", () => {
     api.getDevices.mockResolvedValue(OFF);
     api.getHubJoin.mockResolvedValue({ joined: null, lastSentAt: null, lastError: null });
     api.joinHub.mockResolvedValue({
-      joined: { hubId: "hub-1", hubName: "Desk", address: "http://192.168.1.20:18766", joinedAt: 1_700_000_000_000 },
+      joined: { hubId: "hub-1", hubName: "Desk", address: "https://192.168.1.20:18766", joinedAt: 1_700_000_000_000 },
       lastSentAt: null,
       lastError: null,
     });
     render(<Devices onOpenWebAccess={() => {}} />);
-    await userEvent.type(await screen.findByLabelText("Other computer's address"), "http://192.168.1.20:18766");
+    await userEvent.type(await screen.findByLabelText("Other computer's address"), "https://192.168.1.20:18766");
     await userEvent.type(screen.getByLabelText("Other computer's code"), "123456{Enter}");
-    expect(api.joinHub).toHaveBeenCalledWith("http://192.168.1.20:18766", "123456");
+    expect(api.joinHub).toHaveBeenCalledWith("https://192.168.1.20:18766", "123456");
     expect(await screen.findByRole("button", { name: "Leave" })).toBeInTheDocument();
   });
 
@@ -445,13 +567,260 @@ describe("Devices", () => {
     expect(screen.queryByRole("button", { name: "Try again" })).not.toBeInTheDocument();
   });
 
-  it("links Paired browsers off-state to onOpenWebAccess when provided", async () => {
+  it("keeps a single Web access entry point when Web access is off", async () => {
     api.getDevices.mockResolvedValue(OFF);
     const open = vi.fn();
     render(<Devices onOpenWebAccess={open} />);
     const pairedSection = await screen.findByRole("region", { name: "Paired browsers section" });
-    const turnOn = within(pairedSection).getByRole("button", { name: "Turn on Web access" });
-    await userEvent.click(turnOn);
+    expect(within(pairedSection).getByText(OFF_NOTE)).toBeInTheDocument();
+    expect(within(pairedSection).queryByRole("button", { name: "Turn on Web access" })).not.toBeInTheDocument();
+    const openButtons = screen.getAllByRole("button", { name: "Open Web access settings" });
+    expect(openButtons).toHaveLength(1);
+    await userEvent.click(openButtons[0]);
     expect(open).toHaveBeenCalledTimes(1);
+  });
+
+  it("copies share address, share pairing code, companion code, and pairing command with fallback and failure feedback", async () => {
+    api.getDevices.mockResolvedValue(OFF);
+    api.getShare.mockResolvedValue(SHARE_ON_VIEW);
+    api.getCompanions.mockResolvedValue(COMPANIONS_ON);
+    const writeText = vi.fn<(text: string) => Promise<void>>(() => Promise.resolve());
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+
+    render(<Devices onOpenWebAccess={() => {}} />);
+    await userEvent.click(screen.getByText("More"));
+    const shareCard = await screen.findByLabelText("Share");
+    const companionsCard = await screen.findByLabelText("Companions");
+
+    await userEvent.click(await within(shareCard).findByRole("button", { name: "Copy address" }));
+    expect(writeText).toHaveBeenLastCalledWith("https://192.168.1.20:18766");
+    expect(await screen.findByRole("status")).toHaveTextContent("Copied address.");
+
+    await userEvent.click(within(shareCard).getByRole("button", { name: "Copy pairing code" }));
+    expect(writeText).toHaveBeenLastCalledWith("K7M2QX");
+    expect(await screen.findByRole("status")).toHaveTextContent("Copied pairing code.");
+
+    await userEvent.click(await within(companionsCard).findByRole("button", { name: "Copy companion pairing code" }));
+    expect(writeText).toHaveBeenLastCalledWith("ABC-123");
+
+    await userEvent.click(within(companionsCard).getByRole("button", { name: "Copy pairing command" }));
+    expect(writeText).toHaveBeenLastCalledWith("nyx-hub node pair 192.168.1.20 ABC-123");
+
+    // Fallback: when navigator.clipboard.writeText rejects, execCommand("copy") succeeds.
+    writeText.mockRejectedValue(new Error("blocked"));
+    const execMock = vi.fn(() => true);
+    Object.defineProperty(document, "execCommand", { value: execMock, configurable: true });
+    await userEvent.click(within(shareCard).getByRole("button", { name: "Copy address" }));
+    expect(execMock).toHaveBeenCalledWith("copy");
+
+    // Failure: when both clipboard API and execCommand fail, shows Couldn't copy.
+    execMock.mockReturnValue(false);
+    await userEvent.click(within(companionsCard).getByRole("button", { name: "Copy pairing command" }));
+    expect(await within(companionsCard).findByRole("status")).toHaveTextContent(COPY_FAILED);
+  });
+
+  it("gates pollers when features are off and polls/pauses via usePoll when on", async () => {
+    vi.useFakeTimers();
+    api.getDevices.mockResolvedValue(OFF);
+    api.getShare.mockResolvedValue(SHARE_OFF_VIEW);
+    api.getCompanions.mockResolvedValue(COMPANIONS_OFF_VIEW);
+    api.getHubJoin.mockResolvedValue(NOT_JOINED);
+
+    render(<Devices onOpenWebAccess={() => {}} />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(api.getDevices).toHaveBeenCalledTimes(1);
+    expect(api.getShare).toHaveBeenCalledTimes(1);
+    expect(api.getCompanions).toHaveBeenCalledTimes(1);
+    expect(api.getHubJoin).toHaveBeenCalledTimes(1);
+    expect(api.nearbyShares).toHaveBeenCalledTimes(1);
+
+    // Off-state cards do not poll; JoinCard scans nearbyShares only while not joined.
+    await act(async () => {
+      vi.advanceTimersByTime(REFRESH_MS);
+    });
+    expect(api.getDevices).toHaveBeenCalledTimes(1);
+    expect(api.getShare).toHaveBeenCalledTimes(1);
+    expect(api.getCompanions).toHaveBeenCalledTimes(1);
+    expect(api.getHubJoin).toHaveBeenCalledTimes(1);
+    expect(api.nearbyShares).toHaveBeenCalledTimes(2);
+
+    // Remount with features active: pollers run on interval and pause while hidden.
+    cleanup();
+    for (const fn of [api.getDevices, api.getShare, api.getCompanions, api.getHubJoin, api.nearbyShares]) {
+      fn.mockClear();
+    }
+    api.getDevices.mockResolvedValue(ON);
+    api.getShare.mockResolvedValue(SHARE_ON_VIEW);
+    api.getCompanions.mockResolvedValue(COMPANIONS_ON);
+    api.getHubJoin.mockResolvedValue(JOINED);
+
+    render(<Devices onOpenWebAccess={() => {}} />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(api.getCompanions).toHaveBeenCalledTimes(1);
+    expect(api.getDevices).toHaveBeenCalledTimes(1);
+    expect(api.getShare).toHaveBeenCalledTimes(1);
+    expect(api.getHubJoin).toHaveBeenCalledTimes(1);
+    expect(api.nearbyShares).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      vi.advanceTimersByTime(COMPANION_REFRESH_MS);
+    });
+    expect(api.getCompanions).toHaveBeenCalledTimes(2);
+
+    await act(async () => {
+      vi.advanceTimersByTime(REFRESH_MS - COMPANION_REFRESH_MS);
+    });
+    expect(api.getDevices).toHaveBeenCalledTimes(2);
+    expect(api.getShare).toHaveBeenCalledTimes(2);
+    expect(api.getHubJoin).toHaveBeenCalledTimes(2);
+    // Already joined: nearbyShares no longer polls.
+    expect(api.nearbyShares).toHaveBeenCalledTimes(1);
+
+    // Hidden document pauses pollers; returning visible flushes once.
+    act(() => {
+      Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "hidden" });
+      Object.defineProperty(document, "hidden", { configurable: true, get: () => true });
+      document.dispatchEvent(new Event("visibilitychange"));
+      vi.advanceTimersByTime(REFRESH_MS * 2);
+    });
+    expect(api.getDevices).toHaveBeenCalledTimes(2);
+    expect(api.getShare).toHaveBeenCalledTimes(2);
+    expect(api.getCompanions).toHaveBeenCalledTimes(4);
+
+    await act(async () => {
+      Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "visible" });
+      Object.defineProperty(document, "hidden", { configurable: true, get: () => false });
+      document.dispatchEvent(new Event("visibilitychange"));
+      await Promise.resolve();
+    });
+    expect(api.getDevices).toHaveBeenCalledTimes(3);
+    expect(api.getShare).toHaveBeenCalledTimes(3);
+    expect(api.getCompanions).toHaveBeenCalledTimes(5);
+    expect(api.getHubJoin).toHaveBeenCalledTimes(3);
+  });
+
+  it("offers Tailscale Nyx peers in nearby shares and sends optional Cloudflare Access headers only for https", async () => {
+    vi.useRealTimers();
+    api.getDevices.mockResolvedValue(OFF);
+    api.getShare.mockResolvedValue(SHARE_OFF_VIEW);
+    api.getCompanions.mockResolvedValue(COMPANIONS_OFF_VIEW);
+    api.getHubJoin.mockResolvedValue(NOT_JOINED);
+    api.nearbyShares.mockResolvedValue([
+      { name: "studio", address: "https://studio.tailnet.ts.net:18766", transport: "tailscale" } as never,
+    ]);
+    api.joinHub.mockResolvedValue(JOINED);
+
+    render(<Devices onOpenWebAccess={() => {}} />);
+    const joinCard = await screen.findByLabelText("Join");
+    const tsBtn = await within(joinCard).findByRole("button", { name: /studio/i });
+    expect(tsBtn).toHaveTextContent("Tailscale");
+    await userEvent.click(tsBtn);
+
+    const addrInput = within(joinCard).getByLabelText("Other computer's address") as HTMLInputElement;
+    expect(addrInput.value).toBe("https://studio.tailnet.ts.net:18766");
+    expect(within(joinCard).queryByLabelText("Cloudflare Access Client ID")).not.toBeInTheDocument();
+
+    await userEvent.clear(addrInput);
+    await userEvent.type(addrInput, "https://hub.example.com");
+    await userEvent.type(within(joinCard).getByLabelText("Other computer's code"), "K7M2QX");
+    await userEvent.type(within(joinCard).getByLabelText("Cloudflare Access Client ID"), "cid.access");
+    await userEvent.type(within(joinCard).getByLabelText("Cloudflare Access Client Secret"), "csec");
+    await userEvent.click(within(joinCard).getByRole("button", { name: "Join" }));
+
+    expect(api.joinHub).toHaveBeenCalledWith("https://hub.example.com", "K7M2QX", {
+      clientId: "cid.access",
+      clientSecret: "csec",
+    });
+  });
+
+  it("renders a quiet Using Host GPU badge on JoinCard and FleetLinksCard when paired host GPU is active", async () => {
+    vi.useRealTimers();
+    api.getDevices.mockResolvedValue(OFF);
+    api.getShare.mockResolvedValue(SHARE_OFF_VIEW);
+    api.getCompanions.mockResolvedValue(COMPANIONS_OFF_VIEW);
+    api.nearbyShares.mockResolvedValue([]);
+    api.getHubJoin.mockResolvedValue({
+      ...JOINED,
+      hostGpu: { hubId: "d-desk", hubName: "Desk GPU", tier: "T3", model: "gemma-4-26b" },
+    });
+    api.getFleetLinks.mockResolvedValue([
+      {
+        hubId: "d-desk",
+        hubName: "Desk GPU",
+        address: "https://192.168.1.20:18766",
+        transport: "LAN",
+        status: "connected",
+        lastSeenAt: NOW - 30_000,
+        lastError: null,
+        usingHostGpu: true,
+      },
+    ]);
+
+    render(<Devices onOpenWebAccess={() => {}} />);
+    const joinCard = await screen.findByLabelText("Join");
+    expect(within(joinCard).getByText("Using Host GPU")).toBeInTheDocument();
+    const linksList = await screen.findByLabelText("Fleet links");
+    expect(within(linksList).getByText("Using Host GPU")).toBeInTheDocument();
+  });
+
+  it("triggers immediate peer sync from Joined computer and shows Fleet links sync and revoke controls", async () => {
+    const link: FleetLink = {
+      hubId: "d-desk",
+      hubName: "Desk",
+      address: "192.168.1.20:18766",
+      transport: "LAN",
+      status: "connected",
+      lastSeenAt: NOW - 30_000,
+      lastError: null,
+      lastSyncAt: null,
+      lastSyncError: null,
+      syncState: "idle",
+      quarantinedSkills: [],
+    };
+    const syncedLink: FleetLink = {
+      ...link,
+      lastSyncAt: NOW,
+      syncState: "synced",
+      quarantinedSkills: ["evil-skill"],
+    };
+    api.getDevices.mockResolvedValue(OFF);
+    api.getHubJoin.mockResolvedValue(JOINED);
+    api.getFleetLinks.mockResolvedValueOnce([link]).mockResolvedValue([syncedLink]);
+    api.syncFleetPeer.mockResolvedValue([syncedLink]);
+
+    render(<Devices onOpenWebAccess={() => {}} />);
+
+    const joinCard = await screen.findByLabelText("Join");
+    const syncBtn = await within(joinCard).findByRole("button", { name: "Sync now" });
+    const fleetList = await screen.findByRole("list", { name: "Fleet links" });
+    expect(fleetList).toHaveTextContent("Sync: Waiting to sync");
+    expect(within(fleetList).getByRole("button", { name: "Revoke" })).toBeInTheDocument();
+
+    await userEvent.click(syncBtn);
+    expect(api.syncFleetPeer).toHaveBeenCalledWith("d-desk");
+    expect(await screen.findByRole("list", { name: "Fleet links" })).toHaveTextContent(
+      "Quarantined 1 unverified skill: evil-skill",
+    );
+  });
+
+  it("shows visible Online/Offline status text on paired computers", async () => {
+    api.getDevices.mockResolvedValue(OFF);
+    api.getShare.mockResolvedValue({
+      ...SHARE_ON_VIEW,
+      peers: [
+        { id: "pc-on", name: "Studio", online: true, lastSeen: NOW - MINUTE },
+        { id: "pc-off", name: "Mini", online: false, lastSeen: 0 },
+      ],
+    });
+    render(<Devices onOpenWebAccess={() => {}} />);
+    const list = await screen.findByRole("list", { name: "Paired computers" });
+    const rows = within(list).getAllByRole("listitem");
+    expect(rows[0]).toHaveTextContent("Online");
+    expect(rows[1]).toHaveTextContent("Offline");
   });
 });

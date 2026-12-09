@@ -103,12 +103,10 @@ fn passes(kind: Kind, amr: bool) -> bool {
             if amr {
                 let store = crate::memory::amr_store();
                 store.init().unwrap();
-                let old =
-                    nyx_core::amr::remember_line(&store, &line("harbor lunch is at nine"), 1)
-                        .unwrap();
-                let new =
-                    nyx_core::amr::remember_line(&store, &line("harbor lunch is at noon"), 2)
-                        .unwrap();
+                let old = nyx_core::amr::remember_line(&store, &line("harbor lunch is at nine"), 1)
+                    .unwrap();
+                let new = nyx_core::amr::remember_line(&store, &line("harbor lunch is at noon"), 2)
+                    .unwrap();
                 store
                     .link(new.id(), old.id(), nyx_core::amr::EdgeRel::Supersedes)
                     .unwrap();

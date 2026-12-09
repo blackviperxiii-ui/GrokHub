@@ -8,7 +8,6 @@ import {
   modsNewFinds,
   modsNotForMe,
   modsSearch,
-  openUrl,
   type ModGame,
   type ModGamesView,
   type ModList,
@@ -20,9 +19,11 @@ import {
   InstalledTab,
   InstallSheet,
   ModDrawerPanel,
+  OpenUrlFallback,
   RequestedCard,
   StepLine,
   useInstall,
+  useOpenUrl,
 } from "./ModsInstall";
 import { PageShell } from "./LayoutPrimitives";
 import { PageHead } from "./ui";
@@ -110,6 +111,7 @@ function ModIcon({ iconUrl }: { iconUrl: string | null }) {
 /** One mod row: name, author, summary, counts, Open page, and View, which
  * opens its drawer with the files to install. */
 function Row({ mod, open, onView }: { mod: ModRow; open: boolean; onView: () => void }) {
+  const link = useOpenUrl(mod.pageUrl);
   return (
     <li className="mods-row card" aria-current={open || undefined}>
       <ModIcon iconUrl={mod.iconUrl} />
@@ -123,13 +125,14 @@ function Row({ mod, open, onView }: { mod: ModRow; open: boolean; onView: () => 
         </p>
       </div>
       <div className="mods-row-actions">
-        <button type="button" onClick={() => void openUrl(mod.pageUrl).catch(() => {})}>
+        <button type="button" onClick={() => void link.open()}>
           Open page
         </button>
         <button type="button" aria-expanded={open} onClick={onView}>
           View
         </button>
       </div>
+      <OpenUrlFallback url={mod.pageUrl} state={link} className="mods-row-fallback" />
     </li>
   );
 }

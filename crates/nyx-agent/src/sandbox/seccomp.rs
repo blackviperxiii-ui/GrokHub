@@ -8,7 +8,8 @@
 //! `io_uring` is refused too, since its requests skip this filter.
 //!
 //! Only these calls are checked, so connected sockets, pipes and everything
-//! else behave as usual. Installed after the relay is running (the relay
+//! else behave as usual. A syscall made under another architecture (a
+//! 32-bit binary on a 64-bit kernel) is refused. Installed after the relay is running (the relay
 //! itself needs a Unix socket) and before Landlock.
 
 use std::io;
@@ -56,10 +57,12 @@ pub fn program() -> Vec<libc::sock_filter> {
     }
     let eperm = RET_ERRNO | libc::EPERM as u32;
     vec![
-        // 0: another architecture's syscall numbers mean something else.
+        // 0: another architecture's syscall numbers mean something else, so
+        // the checks below can't read them (a 32-bit `socket` under
+        // IA32_EMULATION); its calls are refused outright.
         stmt(LD, SECCOMP_DATA_ARCH),
         jeq(AUDIT_ARCH, 1, 0),
-        stmt(RET, RET_ALLOW),
+        stmt(RET, eperm),
         // 3
         stmt(LD, SECCOMP_DATA_NR),
         jeq(libc::SYS_socket as u32, 4, 0),
@@ -102,4 +105,71 @@ pub fn install(program: &[libc::sock_filter]) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Runs the filter on one syscall the way the kernel does and returns
+    /// its verdict.
+    fn verdict(arch: u32, nr: u32, arg0: u32) -> u32 {
+        let prog = program();
+        let mut acc = 0u32;
+        let mut pc = 0usize;
+        loop {
+            let ins = prog[pc];
+            if ins.code == LD {
+                acc = match ins.k {
+                    SECCOMP_DATA_NR => nr,
+                    SECCOMP_DATA_ARCH => arch,
+                    SECCOMP_DATA_ARG0 => arg0,
+                    other => panic!("loads an unknown field {other}"),
+                };
+                pc += 1;
+            } else if ins.code == RET {
+                return ins.k;
+            } else {
+                let hit = acc == ins.k;
+                pc += 1 + usize::from(if hit { ins.jt } else { ins.jf });
+            }
+        }
+    }
+
+    #[test]
+    fn a_foreign_architecture_is_refused_and_native_calls_are_sorted() {
+        if AUDIT_ARCH == 0 {
+            assert!(program().is_empty());
+            return;
+        }
+        let eperm = RET_ERRNO | libc::EPERM as u32;
+        let socket = libc::SYS_socket as u32;
+        // i386's AUDIT_ARCH and its `socket` number.
+        assert_eq!(verdict(0x4000_0003, 359, libc::AF_UNIX as u32), eperm);
+        assert_eq!(verdict(0x4000_0003, 3, 0), eperm);
+        assert_eq!(verdict(AUDIT_ARCH, socket, libc::AF_UNIX as u32), eperm);
+        assert_eq!(verdict(AUDIT_ARCH, socket, AF_VSOCK), eperm);
+        assert_eq!(verdict(AUDIT_ARCH, socket, libc::AF_INET as u32), RET_ALLOW);
+        assert_eq!(
+            verdict(AUDIT_ARCH, libc::SYS_io_uring_setup as u32, 0),
+            eperm
+        );
+        assert_eq!(
+            verdict(AUDIT_ARCH, libc::SYS_io_uring_enter as u32, 0),
+            eperm
+        );
+        assert_eq!(
+            verdict(AUDIT_ARCH, libc::SYS_io_uring_register as u32, 0),
+            eperm
+        );
+        assert_eq!(verdict(AUDIT_ARCH, libc::SYS_read as u32, 0), RET_ALLOW);
+        assert_eq!(
+            verdict(
+                AUDIT_ARCH,
+                libc::SYS_socketpair as u32,
+                libc::AF_UNIX as u32
+            ),
+            RET_ALLOW
+        );
+    }
 }

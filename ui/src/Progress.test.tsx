@@ -2,6 +2,7 @@ import { render, screen } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import {
   clampFrac,
+  DownloadProgress,
   GlowBar,
   pctOf,
   STATUS_STAGES,
@@ -139,5 +140,21 @@ describe("TodoProgress", () => {
     expect(screen.getByText("5/5")).toBeInTheDocument();
     expect(bar).not.toHaveClass("glow-bar--hot");
     expect(bar).toHaveAttribute("aria-valuenow", "100");
+  });
+});
+
+describe("DownloadProgress", () => {
+  it("shows the byte line, 50%, and a progress bar for 4.2 GB", () => {
+    render(
+      <DownloadProgress
+        line="Downloading Demo: 2.1 of 4.2 GB"
+        pct={50}
+        label="Demo download progress"
+      />,
+    );
+    expect(screen.getByText("Downloading Demo: 2.1 of 4.2 GB (50%)")).toBeInTheDocument();
+    const bar = screen.getByRole("progressbar", { name: "Demo download progress" });
+    expect(bar).toHaveAttribute("aria-valuenow", "50");
+    expect(bar).toHaveClass("glow-bar--progress");
   });
 });

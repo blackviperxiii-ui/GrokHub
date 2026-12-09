@@ -153,16 +153,20 @@ pub(crate) async fn unbench_ai_model(
     off_main(move || ai_models::unbench_model(&dir, &id)).await?
 }
 
-/// Settings → AI models → Web search: the backend and SearXNG URL.
+/// Settings → AI models → Web search: the backend, SearXNG URL, and optional OpenRouter opt-in.
 #[tauri::command]
 pub(crate) async fn save_web_search(
     state: State<'_, ShellState>,
     backend: String,
     searxng_url: String,
+    openrouter_web_search: Option<bool>,
 ) -> Result<ai_models::AiModelsView, String> {
     capabilities::needs(capabilities::current().local_ai, "AI models")?;
     let dir = state.config_dir.clone();
-    off_main(move || ai_models::save_web_search(&dir, &backend, &searxng_url)).await?
+    off_main(move || {
+        ai_models::save_web_search_with(&dir, &backend, &searxng_url, openrouter_web_search)
+    })
+    .await?
 }
 
 /// Settings → AI models → Web search: the Brave Search key, to the keyring.
@@ -193,6 +197,15 @@ pub(crate) async fn get_local_ai(
     capabilities::needs(capabilities::current().local_ai, "Local AI")?;
     let dir = state.config_dir.clone();
     off_main(move || local_ai::refreshed(&dir)).await
+}
+
+#[tauri::command]
+pub(crate) async fn rescan_local_ai(
+    state: State<'_, ShellState>,
+) -> Result<local_ai::LocalAiView, String> {
+    capabilities::needs(capabilities::current().local_ai, "Local AI")?;
+    let dir = state.config_dir.clone();
+    off_main(move || local_ai::rescan(&dir)).await
 }
 
 #[tauri::command]
@@ -274,6 +287,17 @@ pub(crate) async fn set_local_keep_loaded(
     off_main(move || local_ai::set_keep_loaded(&dir, on)).await
 }
 
+/// Settings → Local AI → model selector (empty = Auto).
+#[tauri::command]
+pub(crate) async fn set_local_preferred(
+    state: State<'_, ShellState>,
+    preferred: String,
+) -> Result<local_ai::LocalAiView, String> {
+    capabilities::needs(capabilities::current().local_ai, "Local AI")?;
+    let dir = state.config_dir.clone();
+    off_main(move || local_ai::set_preferred(&dir, &preferred)).await?
+}
+
 #[tauri::command]
 pub(crate) async fn unload_local_model(
     state: State<'_, ShellState>,
@@ -306,6 +330,11 @@ pub(crate) async fn download_models(
 #[tauri::command]
 pub(crate) fn pause_model_downloads() -> Result<(), String> {
     model_library::pause()
+}
+
+#[tauri::command]
+pub(crate) fn cancel_model_downloads() -> Result<(), String> {
+    model_library::cancel()
 }
 
 #[tauri::command]

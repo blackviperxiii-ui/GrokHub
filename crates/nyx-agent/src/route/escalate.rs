@@ -81,12 +81,17 @@ fn set_held(session: &str, model: Option<&str>) {
     }
 }
 
-/// One top-level turn: the router steers to the step-4 model only inside it.
+/// One top-level turn: the router steers to the step-4 model only inside it,
+/// and a refused task stays on this computer's model only inside it
+/// ([`super::refusal_retry::hold`]).
 pub struct TurnScope(String);
 
 impl TurnScope {
     pub fn begin(session: &str) -> Self {
         set_held(session, None);
+        super::refusal_retry::release(session);
+        super::refusal_retry::clear_refused_without_local(session);
+        super::refusal_retry::enter_scope(session);
         Self(session.to_string())
     }
 }
@@ -99,6 +104,8 @@ pub fn hold(session: &str, model: &str) {
 impl Drop for TurnScope {
     fn drop(&mut self) {
         set_held(&self.0, None);
+        super::refusal_retry::release(&self.0);
+        super::refusal_retry::leave_scope(&self.0);
     }
 }
 
@@ -137,8 +144,10 @@ fn registry() -> std::sync::Arc<Registry> {
 
 /// Step 4 for this session: stays on device under `Local only` or offline.
 pub fn stronger_route(conversation_id: &str, current: &str) -> Option<String> {
+    let dir = crate::perm::config_dir();
     let local_only = crate::code_panel::session_local_only(conversation_id)
-        || crate::code_panel::app_wide_local_only(&crate::perm::config_dir())
+        || crate::code_panel::app_wide_local_only(&dir)
+        || super::local_sidecar::preferred_set(&dir)
         || nyx_core::offline::enabled();
     pick_stronger(&registry(), current, local_only)
 }

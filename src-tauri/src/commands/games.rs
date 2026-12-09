@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 #[cfg(desktop)]
 use crate::living_wall;
@@ -180,8 +180,13 @@ pub(crate) async fn set_game_companion(
     state: State<'_, ShellState>,
     on: bool,
 ) -> Result<CompanionSwitch, String> {
-    let note = turn_companion(&app, &state, on)?;
-    Ok(companion_switch(&state.config_dir, note))
+    let dir = state.config_dir.clone();
+    off_main(move || {
+        let state = app.state::<ShellState>();
+        let note = turn_companion(&app, &state, on)?;
+        Ok(companion_switch(&dir, note))
+    })
+    .await?
 }
 
 #[tauri::command]

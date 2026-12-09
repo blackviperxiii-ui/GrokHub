@@ -53,9 +53,15 @@ def pr_state(pr: object) -> str:
 
 def state_via_gh(repo: str, number: int) -> str:
     # REST, not `gh pr view`: some hosts allow the REST API but block GraphQL.
+    extra = (
+        {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
+        if sys.platform == "win32"
+        else {}
+    )
     p = subprocess.run(
         ["gh", "api", "--hostname", "github.com", f"repos/{repo}/pulls/{number}"],
         capture_output=True, text=True, timeout=60,
+        **extra,
     )
     if p.returncode:
         lines = (p.stderr or p.stdout).strip().splitlines()

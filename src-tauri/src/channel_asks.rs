@@ -118,6 +118,24 @@ pub fn targets(config_dir: &Path) -> Vec<ReplyTo> {
     out
 }
 
+/// Paired Telegram/Signal approvers and their reachable destinations for
+/// private self-DM alert forwarding.
+pub fn private_alert_targets(config_dir: &Path) -> (DmTrust, Vec<(ChannelKind, String, String)>) {
+    let approvers: Approvers = read_json(&approvers_path(config_dir));
+    let reach: Reach = read_json(&reach_path(config_dir));
+    let trust = DmTrust::load(config_dir);
+    let mut pairs = Vec::new();
+    for kind in [ChannelKind::Telegram, ChannelKind::Signal] {
+        let key = kind_key(kind);
+        for sender in approvers.get(key).into_iter().flatten() {
+            if let Some(to) = reach.get(key).and_then(|c| c.get(sender)) {
+                pairs.push((kind, sender.clone(), to.clone()));
+            }
+        }
+    }
+    (trust, pairs)
+}
+
 /// One decision sent to chats.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ask {

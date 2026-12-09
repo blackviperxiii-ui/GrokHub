@@ -593,8 +593,8 @@ fn taste_summary(
     note
 }
 
-/// Settings → Pulse → Sources as the desktop app saved them in `app.json`
-/// (`pulseSources`), or every source on when it has none.
+/// The source lists and per-kind switches in `app.json` (`pulseSources`),
+/// or every source on when it has none. Only `pulse_auto` changes them.
 fn source_settings(config_dir: &Path) -> ps::SourceSettings {
     std::fs::read_to_string(config_dir.join("app.json"))
         .ok()
@@ -619,7 +619,10 @@ fn write_post(
         nyx_core::interests::load(&config_dir.join(nyx_core::interests::FILE_NAME));
     let cache_path = config_dir.join(ps::CACHE_FILE);
     let mut cache = ps::load_cache(&cache_path);
-    let _ = crate::pulse_auto::run(config_dir, &profile, &cache.source_bias);
+    // The post still goes out on the lists as they are.
+    if let Err(why) = crate::pulse_auto::run(config_dir, &profile, &cache.source_bias) {
+        eprintln!("pulse: sources and feed box not updated: {why}");
+    }
     let taste_store = nyx_core::card_taste::load(config_dir);
     let reactions_store =
         nyx_core::reactions::load(&config_dir.join(nyx_core::reactions::FILE_NAME));
@@ -966,21 +969,28 @@ fn tick(
     let Ok((client, model)) = client() else {
         return;
     };
-    if RUNNING.swap(true, Ordering::SeqCst) {
+    one_run(|| {
+        let games = played_games(config_dir, nyx_core::steam::detect_root().as_deref());
+        let _ = run_once_with_games(
+            config_dir,
+            &model,
+            client.as_ref(),
+            net().as_ref(),
+            &games,
+            now,
+        );
+        let _ = run_ideas(config_dir, &model, client.as_ref(), now);
+        let _ = crate::pulse_digests::run_due(config_dir, now);
+    });
+}
+
+/// Runs `run` unless a run is already going. The flag clears even when `run`
+/// panics, so one bad pass never stops every later tick.
+fn one_run(run: impl FnOnce()) {
+    let Some(_running) = crate::local_engine::Busy::claim(&RUNNING) else {
         return;
-    }
-    let games = played_games(config_dir, nyx_core::steam::detect_root().as_deref());
-    let _ = run_once_with_games(
-        config_dir,
-        &model,
-        client.as_ref(),
-        net().as_ref(),
-        &games,
-        now,
-    );
-    let _ = run_ideas(config_dir, &model, client.as_ref(), now);
-    let _ = crate::pulse_digests::run_due(config_dir, now);
-    RUNNING.store(false, Ordering::SeqCst);
+    };
+    run();
 }
 
 /// Quiet hours as saved in Settings → Behavior, on the person's clock. No
@@ -1173,17 +1183,57 @@ impl LiveNet {
     }
 }
 
+/// A redirect's `Location` read against the URL that sent it, as a browser
+/// does (RFC 3986): absolute, protocol-relative (`//host/path`), from the
+/// host (`/path`), a new query, or beside the sender (`v2/feed.xml`). Every
+/// hop is checked again before it is fetched.
 fn redirect_target(from: &str, location: &str) -> String {
     if location.starts_with("https://") || location.starts_with("http://") {
         return location.to_string();
     }
     let (scheme, rest) = from.split_once("://").unwrap_or(("https", from));
-    let host = rest.split('/').next().unwrap_or("");
-    if location.starts_with('/') {
-        format!("{scheme}://{host}{location}")
-    } else {
-        format!("{scheme}://{host}/{location}")
+    if let Some(elsewhere) = location.strip_prefix("//") {
+        return format!("{scheme}://{elsewhere}");
     }
+    let (host, tail) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
+    let path = match tail.split(['?', '#']).next() {
+        Some(p) if !p.is_empty() => p,
+        _ => "/",
+    };
+    if location.starts_with('?') {
+        return format!("{scheme}://{host}{path}{location}");
+    }
+    let joined = if location.starts_with('/') {
+        location.to_string()
+    } else {
+        format!("{}{location}", &path[..=path.rfind('/').unwrap_or(0)])
+    };
+    format!("{scheme}://{host}{}", without_dot_segments(&joined))
+}
+
+/// `/a/./b/../c?x` → `/a/c?x`: the dot segments of a joined redirect path.
+fn without_dot_segments(target: &str) -> String {
+    let (path, after) = target.split_at(target.find(['?', '#']).unwrap_or(target.len()));
+    let mut kept: Vec<&str> = Vec::new();
+    let parts: Vec<&str> = path.split('/').skip(1).collect();
+    for (i, part) in parts.iter().enumerate() {
+        let last = i + 1 == parts.len();
+        match *part {
+            "." => {
+                if last {
+                    kept.push("");
+                }
+            }
+            ".." => {
+                kept.pop();
+                if last {
+                    kept.push("");
+                }
+            }
+            other => kept.push(other),
+        }
+    }
+    format!("/{}{after}", kept.join("/"))
 }
 
 impl Net for LiveNet {
@@ -1230,6 +1280,17 @@ mod tests {
     use super::*;
     use nyx_agent::{ClientError, StreamEvent, TurnOutput};
     use std::sync::Mutex as StdMutex;
+
+    #[test]
+    fn a_panicking_run_never_stops_later_ticks() {
+        let panicked = std::panic::catch_unwind(|| one_run(|| panic!("a bad pass")));
+        assert!(panicked.is_err());
+        assert!(!RUNNING.load(std::sync::atomic::Ordering::SeqCst));
+        let mut ran = false;
+        one_run(|| ran = true);
+        assert!(ran, "the next tick runs");
+        assert!(!RUNNING.load(std::sync::atomic::Ordering::SeqCst));
+    }
 
     const NOW: u64 = 1_800_000_000_000;
 
@@ -1943,6 +2004,43 @@ mod tests {
         assert_eq!(
             redirect_target("https://a.example.com/x", "https://b.example.com/"),
             "https://b.example.com/"
+        );
+    }
+
+    #[test]
+    fn redirects_resolve_like_a_browser() {
+        let from = "https://example.com/blog/rss.xml";
+        assert_eq!(
+            redirect_target(from, "//cdn.example.com/feed.xml"),
+            "https://cdn.example.com/feed.xml"
+        );
+        assert_eq!(
+            redirect_target(from, "v2/feed.xml"),
+            "https://example.com/blog/v2/feed.xml"
+        );
+        assert_eq!(
+            redirect_target(from, "../atom.xml?x=1"),
+            "https://example.com/atom.xml?x=1"
+        );
+        assert_eq!(
+            redirect_target(from, "./v2/../feed.xml"),
+            "https://example.com/blog/feed.xml"
+        );
+        assert_eq!(
+            redirect_target(from, "?page=2"),
+            "https://example.com/blog/rss.xml?page=2"
+        );
+        assert_eq!(
+            redirect_target("https://example.com?a=1", "feed.xml"),
+            "https://example.com/feed.xml"
+        );
+        assert_eq!(
+            redirect_target("http://example.com/a/b/", "../../../c"),
+            "http://example.com/c"
+        );
+        assert_eq!(
+            redirect_target("https://example.com/a/b", "/x/./y/.."),
+            "https://example.com/x/"
         );
     }
 

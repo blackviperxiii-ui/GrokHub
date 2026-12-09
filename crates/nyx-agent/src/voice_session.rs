@@ -349,8 +349,7 @@ impl Session {
             // A Code tab chat never hands its work to another voice over a mood.
             frustrated: frustrated && !code,
             adult: self.heat.is_some()
-                && nyx_core::adult_guard::check(view.text)
-                    == nyx_core::adult_guard::Risk::Explicit,
+                && nyx_core::adult_guard::check(view.text) == nyx_core::adult_guard::Risk::Explicit,
             hour,
         };
         let pinned = self.cfg.pinned || !self.cfg.dynamic || self.asked_style;
@@ -636,10 +635,7 @@ mod tests {
         let id = "vs-talk";
         register(id, cfg("nyx", None));
         let first = step(id, view("yo", "chat", "calm"));
-        assert!(
-            first.ends_with(nyx_core::conversation::SHORT),
-            "{first}"
-        );
+        assert!(first.ends_with(nyx_core::conversation::SHORT), "{first}");
         note_reply(id, "Certainly! Task complete.", false);
         assert_eq!(
             pending_tells(id),

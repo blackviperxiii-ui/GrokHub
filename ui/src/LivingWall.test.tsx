@@ -23,6 +23,8 @@ describe("LivingWall", () => {
     api.setLivingWall.mockResolvedValue({ on: true });
     render(<LivingWall />);
     const sw = await screen.findByRole("switch", { name: LIVING_WALL_TITLE });
+    expect(screen.queryByRole("heading", { name: LIVING_WALL_TITLE })).toBeNull();
+    expect(screen.getByRole("group", { name: LIVING_WALL_TITLE })).toBeInTheDocument();
     expect(sw).toHaveAttribute("aria-checked", "false");
     expect(screen.getByText(LIVING_WALL_HELP)).toBeVisible();
     await userEvent.click(sw);

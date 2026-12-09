@@ -687,14 +687,22 @@ pub(crate) async fn code_deploy_run(
     })
     .await?
 }
-/// Code tab editor: one folder of the project.
+/// Code tab editor: one folder of the project, paged by `offset` and `limit`.
 #[tauri::command]
 pub(crate) async fn code_files_list(
     state: State<'_, ShellState>,
     path: String,
+    offset: Option<usize>,
+    limit: Option<usize>,
 ) -> Result<code_files::Listing, String> {
     let dir = workspace(&state);
-    off_main(move || code_files::list(&dir, &path)).await?
+    off_main(move || {
+        let page_size = limit
+            .unwrap_or(code_files::PAGE_DEFAULT)
+            .clamp(1, code_files::LIST_MAX);
+        code_files::list_page(&dir, &path, offset.unwrap_or(0), page_size)
+    })
+    .await?
 }
 
 /// Code tab editor: open a text file of the project.

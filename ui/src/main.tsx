@@ -2,14 +2,17 @@ import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { hideBrowserMenu } from "./browserMenu";
 import { ErrorBoundary, installGlobalErrorReporting } from "./features/error-reports/ErrorBoundary";
+import { registerPwa } from "./pwa";
 import "./styles.css";
 import { Root } from "./Pair";
-import { applyCachedTheme } from "./theme";
+import { applyCachedTheme, applyHostOs } from "./theme";
 
 // Paint in last time's theme; Settings corrects it once it loads.
 applyCachedTheme();
+applyHostOs();
 hideBrowserMenu(document);
 installGlobalErrorReporting();
+registerPwa();
 
 const root = document.getElementById("root");
 if (root) {

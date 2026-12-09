@@ -4,7 +4,7 @@
 //! GROKHUB_EVAL_API_KEY=... cargo run -p nyx-agent --example live_eval -- \
 //!     --budget-usd 1.00 [--k 3] [--model grok-4.3] [--effort low] \
 //!     [--efforts low,medium,high,xhigh] [--only recall] [--routing-arm auto|flagship|local-first] \
-//!     [--ab prefix_cache] [--mde 10] [--provider grok|openrouter|local] [--suite default|coding|skills] \
+//!     [--ab prefix_cache] [--mde 10] [--provider grok|openrouter|local] [--suite default|coding|skills|do-anything] \
 //!     [--ablate-skill <skill-name>] [--skill-override <path>] [--out report.md]
 //!
 //! `--auth signin` (Grok only) uses the app's saved "Sign in with Grok",
@@ -27,6 +27,17 @@
 //! writes a side-by-side table (pass rate, tokens, wall time, USD) in the
 //! markdown report and `<out>.results.json`. `--out` is required. Do not pass
 //! `--effort` or `--ab` with it. Each effort gets the full `--budget-usd` cap.
+//!
+//! `--suite do-anything` runs the do-anything set: plain asks on every
+//! surface (Chat, voice, desktop companion, remote, routines) that must finish
+//! for real. A try fails on a capability refusal, a Code tab redirect or an
+//! early "done"; money, sending, deleting and credentials must still ask. The
+//! four Windows cases run only on Windows, and the Raycast one uninstalls
+//! Raycast, so install it first. The step-up case shows its point with no
+//! `--effort` (and with `--provider local` on a light model):
+//!
+//! cargo run --release -p nyx-agent --example live_eval -- --suite do-anything \
+//!     --budget-usd 2 --k 1 --out do-anything.md
 //!
 //! `--suite coding` runs the 30 fixed coding tasks instead of the chat set.
 //! Pass or fail is each task's own tests. `--out` is required: the run writes
@@ -325,9 +336,7 @@ fn main() {
             if let Some(why) = &report.stopped {
                 eprintln!("[{effort}] stopped early: {why}");
             }
-            arms.push(nyx_agent::EffortArmMetrics::from_report(
-                effort, &report,
-            ));
+            arms.push(nyx_agent::EffortArmMetrics::from_report(effort, &report));
         }
         let sweep = nyx_agent::EffortSweepReport {
             model: opts.model.clone(),
@@ -358,11 +367,8 @@ fn main() {
         skill_opts.call_timeout = opts.call_timeout;
         skill_opts.retry = opts.retry;
         skill_opts.deadline = opts.deadline;
-        let report = nyx_agent::run_skill_ablation_with(
-            client,
-            &skill_opts,
-            budget,
-            &mut |so_far, last| {
+        let report =
+            nyx_agent::run_skill_ablation_with(client, &skill_opts, budget, &mut |so_far, last| {
                 eprintln!(
                     "try {}: {} [{}] {}",
                     so_far.attempts.len(),
@@ -375,8 +381,7 @@ fn main() {
                     let _ = nyx_agent::write_live_atomic(md, body.as_bytes());
                     let _ = nyx_agent::write_skill_ablation_results(so_far, md);
                 }
-            },
-        );
+            });
         if let Some(why) = &report.stopped {
             eprintln!("stopped early: {why}");
         }
@@ -484,10 +489,8 @@ fn keychain_backend() -> nyx_agent::keyring_blob::OsBackend {
 
 impl nyx_core::OAuthAccountStore for ReadOnlyKeychain {
     fn load_account(&self, account: &str) -> Result<Option<nyx_core::ImagineTokens>, String> {
-        Ok(
-            nyx_agent::keyring_blob::get(&keychain_backend(), account)?
-                .and_then(|raw| serde_json::from_str(&raw).ok()),
-        )
+        Ok(nyx_agent::keyring_blob::get(&keychain_backend(), account)?
+            .and_then(|raw| serde_json::from_str(&raw).ok()))
     }
 
     fn save_account(&self, _: &str, _: &nyx_core::ImagineTokens) -> Result<(), String> {

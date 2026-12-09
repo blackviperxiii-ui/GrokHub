@@ -1,2 +1,0 @@
-- Removed: the first-run question "Before I do something on your PC, should I ask?" and its hidden "When I ask first" setting. Nothing asks first, so the answer did nothing. An older auto_setup.json that still has it loads, keeps everything else, and drops that answer.
-- Removed: the "Ask" position of the permission pill in the automatic-pause check. Pause an automation that keeps failing no longer waits on "Ask me first", and its Settings note no longer mentions it.

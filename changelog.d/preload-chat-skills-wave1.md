@@ -1,1 +1,0 @@
-- Chat: eight preloaded skills (Write & Edit, Summarize, Cited Research, Explain Clearly, Day & Week Planner, Brainstorm, Recipe & Meals, Game Master) load in the Chat tab only, never in Code, and never send, post or spend on their own. Remove or restore each one from the Skills page, one at a time; a removed skill stays removed across updates.

@@ -329,24 +329,18 @@ pub fn forget_row(workspace: &Path, id: &str) -> Result<Notes, String> {
     load(workspace)
 }
 
+/// Undo forgetting a learned line, restoring it and its search index entry.
+pub fn undo_forget_row(workspace: &Path, id: &str) -> Result<Notes, String> {
+    let store = open_store()?;
+    nyx_core::amr::undo_forget_node(&store, id).map_err(|err| err.to_string())?;
+    load(workspace)
+}
+
 /// Activate a proposed line.
 pub fn approve_row(workspace: &Path, id: &str) -> Result<Notes, String> {
     let store = open_store()?;
     nyx_core::amr::approve_node(&store, id, nyx_core::now_ms())
         .map_err(|err| err.to_string())?;
-    load(workspace)
-}
-
-/// Drop a proposed line.
-pub fn reject_row(workspace: &Path, id: &str) -> Result<Notes, String> {
-    let store = open_store()?;
-    nyx_core::amr::reject_node(
-        &store,
-        id,
-        nyx_core::amr::UserForget::from_click(),
-        nyx_core::now_ms(),
-    )
-    .map_err(|err| err.to_string())?;
     load(workspace)
 }
 
@@ -1873,6 +1867,10 @@ mod tests {
         let notes = forget_row(&d.workspace, id).unwrap();
         assert!(notes.rows.is_empty());
         assert!(!notes.writes_on);
+        let restored = undo_forget_row(&d.workspace, id).unwrap();
+        assert_eq!(restored.rows.len(), 1);
+        assert_eq!(restored.rows[0].text, "Lunch is at noon on Friday");
+        assert!(!restored.writes_on);
     }
 
     #[test]

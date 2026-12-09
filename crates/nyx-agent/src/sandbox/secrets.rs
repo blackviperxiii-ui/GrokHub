@@ -141,6 +141,16 @@ mod tests {
     }
 
     #[test]
+    fn a_config_folder_inside_the_workspace_is_still_hidden() {
+        let ws = std::env::temp_dir().join(format!("loadout-cfg-in-ws-{}", std::process::id()));
+        let config = ws.join(".config/loadout");
+        std::fs::create_dir_all(&config).unwrap();
+        let got = hidden(None, &config, &ws);
+        assert_eq!(got, vec![config.canonicalize().unwrap()]);
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
     fn an_agents_shell_sees_only_its_own_workspace_of_the_app_folder() {
         use nyx_core::agent_team::{Kind, Profile, TeamFile, VERSION};
         let app = std::env::temp_dir().join(format!("loadout-agent-hide-{}", std::process::id()));

@@ -9,6 +9,7 @@ const api = vi.hoisted(() => ({
   setDiagnostics: vi.fn<(mode: boolean, logs: boolean) => Promise<DiagnosticsPage>>(),
   diagnosticsPreview: vi.fn<(chat: string | null) => Promise<DiagnosticsPreview>>(),
   diagnosticsSave: vi.fn<() => Promise<DiagnosticsSaved>>(),
+  revealSaved: vi.fn<(token: string) => Promise<void>>(),
   listChats: vi.fn<() => Promise<ChatRow[]>>(),
 }));
 
@@ -61,10 +62,15 @@ describe("Diagnostics", () => {
     expect(await screen.findByRole("switch", { name: "Include recent app logs" })).toHaveAttribute("aria-checked", "true");
   });
 
-  it("one click previews the bundle for no chat, and Save writes it and clears the preview", async () => {
+  it("one click previews the bundle for no chat, and Save writes it and offers Show in folder", async () => {
     api.getDiagnostics.mockResolvedValue(on);
     api.diagnosticsPreview.mockResolvedValue(shown);
-    api.diagnosticsSave.mockResolvedValue({ path: "/x/a.zip", status: "Saved a.zip to Diagnostics" });
+    api.diagnosticsSave.mockResolvedValue({
+      token: "saved-1",
+      path: "/x/a.zip",
+      status: "Saved a.zip to Diagnostics",
+    });
+    api.revealSaved.mockResolvedValue(undefined);
     render(<Diagnostics />);
     await userEvent.click(await screen.findByRole("button", { name: "Make a bundle" }));
     expect(api.diagnosticsPreview).toHaveBeenCalledWith(null);
@@ -73,6 +79,8 @@ describe("Diagnostics", () => {
     await userEvent.click(screen.getByRole("button", { name: "Save" }));
     expect(await screen.findByText("Saved a.zip to Diagnostics")).toBeVisible();
     expect(screen.queryByLabelText("Diagnostics preview")).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Show in folder" }));
+    expect(api.revealSaved).toHaveBeenCalledWith("saved-1");
   });
 
   it("a picked chat goes to the preview, and Copy summary copies the cabin's line", async () => {
@@ -110,6 +118,48 @@ describe("Diagnostics", () => {
     api.getDiagnostics.mockRejectedValue("Diagnostics unavailable");
     render(<Diagnostics />);
     const err = await screen.findByText("Diagnostics unavailable");
+    expect(err).toHaveAttribute("role", "status");
+    expect(err).toHaveClass("status--error");
+  });
+
+  it("disables both toggles while a change is saving so concurrent clicks cannot race", async () => {
+    let resolveToggle!: (page: DiagnosticsPage) => void;
+    api.getDiagnostics.mockResolvedValue(on);
+    api.setDiagnostics.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveToggle = resolve;
+        }),
+    );
+    render(<Diagnostics />);
+    const modeSwitch = await screen.findByRole("switch", { name: "Diagnostics mode" });
+    const logsSwitch = screen.getByRole("switch", { name: "Include recent app logs" });
+
+    await userEvent.click(logsSwitch);
+    expect(modeSwitch).toBeDisabled();
+    expect(logsSwitch).toBeDisabled();
+    await userEvent.click(modeSwitch);
+    expect(api.setDiagnostics).toHaveBeenCalledTimes(1);
+
+    resolveToggle({ ...on, includeLogs: true });
+    expect(await screen.findByRole("switch", { name: "Include recent app logs" })).not.toBeDisabled();
+    expect(modeSwitch).not.toBeDisabled();
+  });
+
+  it("reports revealSaved errors cleanly via status", async () => {
+    api.getDiagnostics.mockResolvedValue(on);
+    api.diagnosticsPreview.mockResolvedValue(shown);
+    api.diagnosticsSave.mockResolvedValue({
+      token: "saved-1",
+      path: "/x/a.zip",
+      status: "Saved a.zip to Diagnostics",
+    });
+    api.revealSaved.mockRejectedValueOnce(new Error("File manager unavailable"));
+    render(<Diagnostics />);
+    await userEvent.click(await screen.findByRole("button", { name: "Make a bundle" }));
+    await userEvent.click(await screen.findByRole("button", { name: "Save" }));
+    await userEvent.click(await screen.findByRole("button", { name: "Show in folder" }));
+    const err = await screen.findByText("File manager unavailable");
     expect(err).toHaveAttribute("role", "status");
     expect(err).toHaveClass("status--error");
   });

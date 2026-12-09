@@ -1,7 +1,14 @@
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { MemoryFiles, MemoryHit, MemoryNotes, ReflectResult } from "./api";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { MemoryFiles, MemoryHit, MemoryNotes, MemoryRow, ReflectResult } from "./api";
+
+const win = vi.hoisted(() => ({
+  onCloseRequested: vi.fn(),
+  close: vi.fn(),
+}));
+
+vi.mock("@tauri-apps/api/window", () => ({ getCurrentWindow: () => win }));
 
 const api = vi.hoisted(() => ({
   getMemory: vi.fn<() => Promise<MemoryNotes>>(),
@@ -31,6 +38,7 @@ const api = vi.hoisted(() => ({
   searchMemory: vi.fn<(query: string) => Promise<MemoryHit[]>>(),
   editMemoryRow: vi.fn<(id: string, text: string) => Promise<MemoryNotes>>(),
   forgetMemoryRow: vi.fn<(id: string) => Promise<MemoryNotes>>(),
+  undoForgetMemoryRow: vi.fn<(id: string) => Promise<MemoryNotes>>(),
   approveMemoryRow: vi.fn<(id: string) => Promise<MemoryNotes>>(),
   undoProfileCleanup: vi.fn<() => Promise<MemoryNotes>>(),
   cleanupRawChatNoise: vi.fn<
@@ -69,7 +77,17 @@ vi.mock("./MemoryMap", () => ({
   ),
 }));
 
-import { Memory } from "./Memory";
+import { Memory, rowMeta } from "./Memory";
+import { CloseDirtyPrompt } from "./features/code/CloseDirtyPrompt";
+import {
+  EDITOR_CLOSE_ASK,
+  EDITOR_CLOSE_CANCEL,
+  EDITOR_CLOSE_DISCARD,
+  EDITOR_CLOSE_SAVE,
+  editorDirtyPath,
+  isEditorDirty,
+  resetEditorDirtyForTests,
+} from "./features/code/editorDirty";
 
 function memFiles(over: Partial<MemoryFiles> = {}): MemoryFiles {
   return {
@@ -170,9 +188,27 @@ const GENERATED_USER_MD =
   "Generated from About you. Change a fact on Personal; edits here are replaced.\n\n# User\n\n## Games\n\n- Plays World of Warcraft\n";
 
 describe("Memory", () => {
+  let closeHandler: ((event: { preventDefault: () => void }) => void | Promise<void>) | null = null;
+
   beforeEach(() => {
+    resetEditorDirtyForTests();
+    closeHandler = null;
     for (const fn of Object.values(api)) fn.mockReset();
     api.getMemoryFiles.mockResolvedValue(memFiles());
+    win.close.mockReset().mockResolvedValue(undefined);
+    win.onCloseRequested.mockReset().mockImplementation(async (handler) => {
+      closeHandler = handler;
+      return vi.fn();
+    });
+  });
+
+  afterEach(() => {
+    resetEditorDirtyForTests();
+  });
+
+  it("rowMeta leaves the date out when a row has none", () => {
+    expect(rowMeta({ ...DOG, updated: undefined } as unknown as MemoryRow)).toBe("you wrote it");
+    expect(rowMeta(DOG as MemoryRow)).toBe("you wrote it · 2026-11-01");
   });
 
   it("shows SOUL USER MEMORY tabs with Reflect and Restore", async () => {
@@ -189,11 +225,19 @@ describe("Memory", () => {
     );
     expect(screen.getByRole("tab", { name: "SOUL.md" })).toBeInTheDocument();
     expect(screen.getByRole("tab", { name: "USER.md" })).toBeInTheDocument();
+    const fileTabs = screen.getByRole("tablist", { name: "Memory file tabs" });
+    expect(within(fileTabs).queryByRole("button", { name: "Reflect" })).toBeNull();
     expect(screen.getByRole("button", { name: "Reflect" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Restore" })).toBeEnabled();
     expect(screen.getByLabelText("MEMORY.md")).toHaveValue("- 2026-11-01: spare key\n");
-    await userEvent.click(screen.getByRole("tab", { name: "SOUL.md" }));
+    const memoryTab = screen.getByRole("tab", { name: "MEMORY.md" });
+    memoryTab.focus();
+    await userEvent.keyboard("{Home}");
+    expect(screen.getByRole("tab", { name: "SOUL.md" })).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByRole("tab", { name: "SOUL.md" })).toHaveFocus();
     expect(screen.getByLabelText("SOUL.md")).toHaveValue("Be brief.\n");
+    await userEvent.keyboard("{End}");
+    expect(screen.getByRole("tab", { name: "MEMORY.md" })).toHaveAttribute("aria-selected", "true");
     await userEvent.click(screen.getByRole("button", { name: "Reflect" }));
     expect(api.reflectMemory).toHaveBeenCalled();
     expect(await screen.findByText("Reflect: nothing new")).toBeInTheDocument();
@@ -231,11 +275,16 @@ describe("Memory", () => {
     expect(box).toHaveValue("token [redacted]\n");
   });
 
-  it("a save refused because chat changed the file shows the new text", async () => {
+  it("a rejected notes save keeps the draft and offers Keep mine and Load the file", async () => {
     api.getMemory
       .mockResolvedValueOnce(notes())
       .mockResolvedValueOnce(notes({ global: "I like short answers\nadded from chat\n" }));
-    api.saveMemory.mockRejectedValue("This file changed since you opened it, maybe from chat.");
+    api.saveMemory
+      .mockRejectedValueOnce("This file changed since you opened it, maybe from chat.")
+      .mockResolvedValueOnce({
+        notes: notes({ global: "I like short answers\nmine" }),
+        redacted: false,
+      });
     render(<Memory />);
     const box = await screen.findByLabelText("Global notes");
     await userEvent.type(box, "mine");
@@ -249,7 +298,233 @@ describe("Memory", () => {
     expect(
       await screen.findByText("This file changed since you opened it, maybe from chat."),
     ).toBeInTheDocument();
-    await waitFor(() => expect(box).toHaveValue("I like short answers\nadded from chat\n"));
+    expect(box).toHaveValue("I like short answers\nmine");
+
+    const prompt = screen.getByRole("group", { name: "Save failed for Global notes" });
+    await userEvent.click(within(prompt).getByRole("button", { name: "Keep mine" }));
+    expect(screen.queryByRole("group", { name: "Save failed for Global notes" })).toBeNull();
+    expect(box).toHaveValue("I like short answers\nmine");
+    expect(screen.getByRole("button", { name: "Save global notes" })).toBeEnabled();
+
+    await userEvent.click(screen.getByRole("button", { name: "Save global notes" }));
+    expect(api.saveMemory).toHaveBeenLastCalledWith(
+      true,
+      "I like short answers\nmine",
+      "I like short answers\nadded from chat\n",
+    );
+    expect(await screen.findByText("Saved.")).toBeInTheDocument();
+  });
+
+  it("Load the file on a rejected notes save replaces the draft with the file on disk", async () => {
+    api.getMemory
+      .mockResolvedValueOnce(notes())
+      .mockResolvedValueOnce(notes({ workspace: "the build needs node 22\nfrom disk\n" }));
+    api.saveMemory.mockRejectedValueOnce("Project notes changed on disk.");
+    render(<Memory />);
+    const box = await screen.findByLabelText("Project notes");
+    await userEvent.type(box, "local draft");
+    await userEvent.click(screen.getByRole("button", { name: "Save project notes" }));
+
+    expect(await screen.findByText("Project notes changed on disk.")).toBeInTheDocument();
+    expect(box).toHaveValue("the build needs node 22\nlocal draft");
+    const prompt = screen.getByRole("group", { name: "Save failed for Project notes" });
+    await userEvent.click(within(prompt).getByRole("button", { name: "Load the file" }));
+    expect(box).toHaveValue("the build needs node 22\nfrom disk\n");
+    expect(screen.getByRole("button", { name: "Save project notes" })).toBeDisabled();
+    expect(isEditorDirty()).toBe(false);
+  });
+
+  it("keeps unsaved edits per file tab across clicks, arrow keys, and Remove/Keep raw lines", async () => {
+    api.getMemory.mockResolvedValue(notes());
+    api.getMemoryFiles.mockResolvedValue(
+      memFiles({ rawTidyDone: false, rawLines: ["old chat line"] }),
+    );
+    api.applyMemoryRawTidy.mockResolvedValue(
+      memFiles({ memory: "- 2026-11-01: spare key\n", rawTidyDone: true, rawLines: [] }),
+    );
+    api.dismissMemoryRawTidy.mockResolvedValue(
+      memFiles({ rawTidyDone: true, rawLines: ["old chat line"] }),
+    );
+    render(<Memory />);
+    const memBox = await screen.findByLabelText("MEMORY.md");
+    await userEvent.type(memBox, "my note");
+    expect(memBox).toHaveValue("- 2026-11-01: spare key\nmy note");
+
+    // Click to SOUL.md, edit it, then move back with keyboard keys.
+    const soulTab = screen.getByRole("tab", { name: "SOUL.md" });
+    await userEvent.click(soulTab);
+    const soulBox = screen.getByLabelText("SOUL.md");
+    expect(soulBox).toHaveValue("Be brief.\n");
+    await userEvent.type(soulBox, "Use bullet points.");
+    expect(soulBox).toHaveValue("Be brief.\nUse bullet points.");
+
+    soulTab.focus();
+    await userEvent.keyboard("{ArrowRight}{ArrowRight}");
+    expect(screen.getByRole("tab", { name: "MEMORY.md" })).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByLabelText("MEMORY.md")).toHaveValue("- 2026-11-01: spare key\nmy note");
+    expect(screen.getByRole("button", { name: "Save MEMORY.md" })).toBeEnabled();
+
+    // Remove raw chat lines does not drop unsaved drafts on MEMORY.md or SOUL.md.
+    await userEvent.click(screen.getByRole("button", { name: "Remove them" }));
+    expect(
+      await screen.findByText("Removed old chat lines. MEMORY.md.prev keeps a copy."),
+    ).toBeInTheDocument();
+    expect(screen.getByLabelText("MEMORY.md")).toHaveValue("- 2026-11-01: spare key\nmy note");
+
+    await userEvent.click(screen.getByRole("tab", { name: "SOUL.md" }));
+    expect(screen.getByLabelText("SOUL.md")).toHaveValue("Be brief.\nUse bullet points.");
+    expect(screen.getByRole("button", { name: "Save SOUL.md" })).toBeEnabled();
+  });
+
+  it("Keep them on raw chat lines preserves unsaved tab drafts", async () => {
+    api.getMemory.mockResolvedValue(notes());
+    api.getMemoryFiles.mockResolvedValue(
+      memFiles({ rawTidyDone: false, rawLines: ["old chat line"] }),
+    );
+    api.dismissMemoryRawTidy.mockResolvedValue(
+      memFiles({ rawTidyDone: true, rawLines: ["old chat line"] }),
+    );
+    render(<Memory />);
+    await userEvent.type(await screen.findByLabelText("MEMORY.md"), "keep this draft");
+    await userEvent.click(screen.getByRole("button", { name: "Keep them" }));
+    expect(await screen.findByText("Kept the old chat lines.")).toBeInTheDocument();
+    expect(screen.getByLabelText("MEMORY.md")).toHaveValue(
+      "- 2026-11-01: spare key\nkeep this draft",
+    );
+  });
+
+  it("a rejected file tab save keeps the draft and offers Keep mine and Load the file", async () => {
+    api.getMemory.mockResolvedValue(notes());
+    api.getMemoryFiles
+      .mockResolvedValueOnce(memFiles())
+      .mockResolvedValueOnce(memFiles({ soul: "Be brief.\nupdated on disk\n" }))
+      .mockResolvedValueOnce(memFiles({ soul: "Be brief.\nloaded copy\n" }));
+    api.saveMemoryFile
+      .mockRejectedValueOnce("SOUL.md changed since you opened it.")
+      .mockResolvedValueOnce({
+        files: memFiles({ soul: "Be brief.\nmine" }),
+        redacted: false,
+      })
+      .mockRejectedValueOnce("Disk write failed.");
+
+    render(<Memory />);
+    await userEvent.click(await screen.findByRole("tab", { name: "SOUL.md" }));
+    const soulBox = screen.getByLabelText("SOUL.md");
+    await userEvent.type(soulBox, "mine");
+    await userEvent.click(screen.getByRole("button", { name: "Save SOUL.md" }));
+
+    expect(api.saveMemoryFile).toHaveBeenCalledWith("SOUL.md", "Be brief.\nmine", "Be brief.\n");
+    expect(await screen.findByText("SOUL.md changed since you opened it.")).toBeInTheDocument();
+    expect(soulBox).toHaveValue("Be brief.\nmine");
+
+    const prompt = screen.getByRole("group", { name: "Save failed for SOUL.md" });
+    await userEvent.click(within(prompt).getByRole("button", { name: "Keep mine" }));
+    expect(soulBox).toHaveValue("Be brief.\nmine");
+    await userEvent.click(screen.getByRole("button", { name: "Save SOUL.md" }));
+    expect(api.saveMemoryFile).toHaveBeenLastCalledWith(
+      "SOUL.md",
+      "Be brief.\nmine",
+      "Be brief.\nupdated on disk\n",
+    );
+    expect(await screen.findByText("Saved.")).toBeInTheDocument();
+
+    // A second rejected save followed by Load the file replaces the draft with the disk copy.
+    await userEvent.type(soulBox, "another edit");
+    await userEvent.click(screen.getByRole("button", { name: "Save SOUL.md" }));
+    expect(await screen.findByText("Disk write failed.")).toBeInTheDocument();
+    expect(soulBox).toHaveValue("Be brief.\nmineanother edit");
+    await userEvent.click(
+      within(screen.getByRole("group", { name: "Save failed for SOUL.md" })).getByRole("button", {
+        name: "Load the file",
+      }),
+    );
+    expect(soulBox).toHaveValue("Be brief.\nloaded copy\n");
+    expect(screen.getByRole("button", { name: "Save SOUL.md" })).toBeDisabled();
+  });
+
+  it("registers dirty memory edits with editorDirty and integrates with CloseDirtyPrompt Save/Discard/Cancel", async () => {
+    const w = window as unknown as Record<string, unknown>;
+    w.__TAURI_INTERNALS__ = {};
+    try {
+      api.getMemory.mockResolvedValue(notes());
+      api.saveMemoryFile.mockResolvedValue({
+        files: memFiles({ soul: "Be brief.\nsaved on close" }),
+        redacted: false,
+      });
+      api.saveMemory.mockResolvedValue({
+        notes: notes({ global: "I like short answers\nsaved note" }),
+        redacted: false,
+      });
+      render(
+        <>
+          <Memory />
+          <CloseDirtyPrompt />
+        </>,
+      );
+      await waitFor(() => expect(closeHandler).not.toBeNull());
+
+      await userEvent.click(await screen.findByRole("tab", { name: "SOUL.md" }));
+      await userEvent.type(screen.getByLabelText("SOUL.md"), "saved on close");
+      await userEvent.type(screen.getByLabelText("Global notes"), "saved note");
+      await waitFor(() => expect(isEditorDirty()).toBe(true));
+      expect(editorDirtyPath()).toBe("SOUL.md, Global notes");
+
+      // Cancel keeps edits open and does not close the window.
+      await act(async () => {
+        await closeHandler?.({ preventDefault: vi.fn() });
+      });
+      const dialog = screen.getByRole("alertdialog", { name: EDITOR_CLOSE_ASK });
+      expect(dialog).toHaveTextContent("SOUL.md, Global notes has edits that aren't saved.");
+      await userEvent.click(within(dialog).getByRole("button", { name: EDITOR_CLOSE_CANCEL }));
+      expect(screen.queryByRole("alertdialog", { name: EDITOR_CLOSE_ASK })).toBeNull();
+      expect(win.close).not.toHaveBeenCalled();
+
+      // Save persists all dirty editors, clears dirty state, and closes.
+      await act(async () => {
+        await closeHandler?.({ preventDefault: vi.fn() });
+      });
+      await userEvent.click(screen.getByRole("button", { name: EDITOR_CLOSE_SAVE }));
+      await waitFor(() => expect(win.close).toHaveBeenCalledTimes(1));
+      expect(api.saveMemoryFile).toHaveBeenCalledWith(
+        "SOUL.md",
+        "Be brief.\nsaved on close",
+        "Be brief.\n",
+      );
+      expect(api.saveMemory).toHaveBeenCalledWith(
+        true,
+        "I like short answers\nsaved note",
+        "I like short answers\n",
+      );
+      expect(isEditorDirty()).toBe(false);
+
+      // Edit again and Discard reverts the draft, clears dirty state, and closes.
+      await userEvent.type(screen.getByLabelText("SOUL.md"), "discard me");
+      await waitFor(() => expect(editorDirtyPath()).toBe("SOUL.md"));
+      await act(async () => {
+        await closeHandler?.({ preventDefault: vi.fn() });
+      });
+      await userEvent.click(screen.getByRole("button", { name: EDITOR_CLOSE_DISCARD }));
+      await waitFor(() => expect(win.close).toHaveBeenCalledTimes(2));
+      expect(screen.getByLabelText("SOUL.md")).toHaveValue("Be brief.\nsaved on close");
+      expect(isEditorDirty()).toBe(false);
+
+      // A failed Save from CloseDirtyPrompt keeps the edits and does not close.
+      api.saveMemoryFile.mockRejectedValueOnce("Cannot write SOUL.md.");
+      await userEvent.type(screen.getByLabelText("SOUL.md"), "unsaved after fail");
+      await waitFor(() => expect(editorDirtyPath()).toBe("SOUL.md"));
+      await act(async () => {
+        await closeHandler?.({ preventDefault: vi.fn() });
+      });
+      await userEvent.click(screen.getByRole("button", { name: EDITOR_CLOSE_SAVE }));
+      expect(await screen.findByText("Cannot write SOUL.md.")).toBeInTheDocument();
+      expect(win.close).toHaveBeenCalledTimes(2);
+      expect(isEditorDirty()).toBe(true);
+      expect(screen.getByLabelText("SOUL.md")).toHaveValue(
+        "Be brief.\nsaved on closeunsaved after fail",
+      );
+    } finally {
+      delete w.__TAURI_INTERNALS__;
+    }
   });
 
   it("Remember adds a global note and shows the status", async () => {
@@ -819,5 +1094,111 @@ describe("Memory", () => {
     } finally {
       delete w.__TAURI_INTERNALS__;
     }
+  });
+
+  it("Forget shows a 10 s Undo toast and clicking Undo restores the row", async () => {
+    api.getMemory.mockResolvedValue(notes({ rows: [DOG, LUNCH] }));
+    api.forgetMemoryRow.mockResolvedValue(notes({ rows: [LUNCH] }));
+    api.undoForgetMemoryRow.mockResolvedValue(notes({ rows: [DOG, LUNCH] }));
+    render(<Memory />);
+
+    const list = await screen.findByRole("list", { name: "About you" });
+    expect(list).toHaveTextContent("Has a dog called Biscuit");
+    await userEvent.click(screen.getByRole("button", { name: "Forget Has a dog called Biscuit" }));
+    expect(api.forgetMemoryRow).toHaveBeenCalledWith("mem-dog");
+    expect(await screen.findByText("Forgotten.")).toBeInTheDocument();
+    expect(screen.getByRole("list", { name: "About you" })).not.toHaveTextContent(
+      "Has a dog called Biscuit",
+    );
+
+    const toasts = screen.getByRole("list", { name: "Recent notifications" });
+    expect(toasts).toHaveTextContent('Forgot "Has a dog called Biscuit"');
+    await userEvent.click(within(toasts).getByRole("button", { name: "Undo" }));
+    expect(api.undoForgetMemoryRow).toHaveBeenCalledWith("mem-dog");
+    expect(await screen.findByText("Restored to Personal.")).toBeInTheDocument();
+    expect(screen.getByRole("list", { name: "About you" })).toHaveTextContent(
+      "Has a dog called Biscuit",
+    );
+    expect(screen.queryByRole("list", { name: "Recent notifications" })).toBeNull();
+  });
+
+  it("Forget Undo toast stays open for 10 s and dismisses once the 10 s window expires", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      api.getMemory.mockResolvedValue(notes({ rows: [LUNCH] }));
+      api.forgetMemoryRow.mockResolvedValue(notes({ rows: [] }));
+      render(<Memory />);
+
+      await userEvent.click(await screen.findByRole("button", { name: "Forget Lunch is at noon on Friday" }));
+      expect(api.forgetMemoryRow).toHaveBeenCalledWith("mem-lunch");
+      const toasts = await screen.findByRole("list", { name: "Recent notifications" });
+      expect(within(toasts).getByRole("button", { name: "Undo" })).toBeVisible();
+
+      act(() => {
+        vi.advanceTimersByTime(9_000);
+      });
+      expect(
+        within(screen.getByRole("list", { name: "Recent notifications" })).getByRole("button", {
+          name: "Undo",
+        }),
+      ).toBeVisible();
+
+      act(() => {
+        vi.advanceTimersByTime(1_000);
+      });
+      expect(screen.queryByRole("list", { name: "Recent notifications" })).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("Map keep-one shows an Undo toast and Undo restores the dropped row to the map", async () => {
+    const w = window as unknown as Record<string, unknown>;
+    w.__TAURI_INTERNALS__ = {};
+    try {
+      api.getMemory.mockResolvedValue(notes({ amr: true, rows: [DOG, LUNCH] }));
+      api.forgetMemoryRow.mockResolvedValue(notes({ amr: true, rows: [DOG] }));
+      api.undoForgetMemoryRow.mockResolvedValue(notes({ amr: true, rows: [DOG, LUNCH] }));
+      render(<Memory />);
+
+      await userEvent.click(await screen.findByRole("tab", { name: "Map" }));
+      expect(screen.getByText("Map of 2 lines")).toBeVisible();
+      await userEvent.click(screen.getByRole("button", { name: "Keep the dog line" }));
+      expect(api.forgetMemoryRow).toHaveBeenCalledWith("mem-lunch");
+      expect(screen.getByText("Map of 1 lines")).toBeVisible();
+
+      const toasts = await screen.findByRole("list", { name: "Recent notifications" });
+      expect(toasts).toHaveTextContent('Forgot "Lunch is at noon on Friday"');
+      await userEvent.click(within(toasts).getByRole("button", { name: "Undo" }));
+      expect(api.undoForgetMemoryRow).toHaveBeenCalledWith("mem-lunch");
+      expect(await screen.findByText("Map of 2 lines")).toBeVisible();
+    } finally {
+      delete w.__TAURI_INTERNALS__;
+    }
+  });
+
+  it("shows an error when Forget Undo fails", async () => {
+    api.getMemory.mockResolvedValue(notes({ rows: [DOG] }));
+    api.forgetMemoryRow.mockResolvedValue(notes({ rows: [] }));
+    api.undoForgetMemoryRow.mockRejectedValue("Could not restore mem-dog.");
+    render(<Memory />);
+
+    await userEvent.click(await screen.findByRole("button", { name: "Forget Has a dog called Biscuit" }));
+    const toasts = await screen.findByRole("list", { name: "Recent notifications" });
+    await userEvent.click(within(toasts).getByRole("button", { name: "Undo" }));
+    expect(api.undoForgetMemoryRow).toHaveBeenCalledWith("mem-dog");
+    expect(await screen.findByText("Could not restore mem-dog.")).toBeInTheDocument();
+    expect(screen.getByText(/Nothing learned yet/)).toBeInTheDocument();
+  });
+
+  it("offers Clear filters when search returns no matches and restores rows on click", async () => {
+    api.getMemory.mockResolvedValue(notes({ rows: [DOG, NIGHTS] }));
+    render(<Memory />);
+    const searchInput = await screen.findByRole("searchbox", { name: "Search what it knows" });
+    await userEvent.type(searchInput, "nonexistent");
+    expect(screen.getByText("None matched.")).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Clear filters" }));
+    expect(screen.getByText("Has a dog called Biscuit")).toBeInTheDocument();
+    expect(searchInput).toHaveValue("");
   });
 });

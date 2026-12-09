@@ -33,7 +33,7 @@ pub fn schema() -> Value {
                 "command": {"type": "string"},
                 "timeout": {"type": "integer", "description": "Milliseconds. Default 120000. Maximum 300000. Ignored when is_background is true."},
                 "is_background": {"type": "boolean", "description": "Start the command and return a task id immediately. Read it with get_command_or_subagent_output."},
-                "outside_sandbox": {"type": "boolean", "description": "Commands are sandboxed (writes: workspace, temp, caches). true: whole machine, a hard step: backed up first, or refused with the reason when it can't be."}
+                "outside_sandbox": {"type": "boolean", "description": "Commands are sandboxed (writes: workspace, temp, caches). true: whole machine. A write, install or uninstall is a hard step (backed up first, or refused when it can't be). A read (winget list/show/search, Get-*, dir/ls, query) stays soft: no hard card, no backup, no restore."}
             },
             "required": ["command"],
             "additionalProperties": false
@@ -137,32 +137,164 @@ pub(crate) fn grabs_screen(command: &str) -> bool {
     })
 }
 
-/// Each simple command of `command` as its program (lowercase, no folder or
-/// `.exe`) and the words after it, skipping `sudo`, `env`, `timeout` and
-/// leading `NAME=value` words. `bash -c '…'` scripts are opened up.
+/// Each program a command runs, as its name (lowercase, no folder or
+/// `.exe`) and the words after it: every simple command, `bash -c '…'`
+/// scripts opened up, and the program behind a launcher. `sudo -u user git`,
+/// `timeout -s KILL 5 git`, `env -i git`, `nice git`, `xargs git`,
+/// `find . -exec git … ;` and `eval 'git …'` all name `git` too. Leading
+/// `NAME=value` words and shell keywords (`do`, `then`, a subshell's `(`) are
+/// skipped.
 pub(crate) fn program_heads(command: &str) -> Vec<(String, Vec<String>)> {
-    simple_commands(command)
-        .into_iter()
-        .filter_map(|cmd| {
-            let mut words = cmd.words.into_iter().skip_while(|w| {
-                is_assignment(w)
-                    || matches!(
-                        w.as_str(),
-                        "sudo" | "doas" | "env" | "timeout" | "nohup" | "time" | "command" | "exec"
-                    )
-                    || w.chars().all(|c| c.is_ascii_digit())
-            });
-            let first = words.next()?;
-            let leaf = first.rsplit(['/', '\\']).next().unwrap_or(&first).to_ascii_lowercase();
-            let name = leaf
-                .strip_suffix(".exe")
-                .or_else(|| leaf.strip_suffix(".cmd"))
-                .or_else(|| leaf.strip_suffix(".bat"))
-                .unwrap_or(&leaf)
-                .to_string();
-            Some((name, words.collect()))
-        })
-        .collect()
+    let mut out = Vec::new();
+    for cmd in simple_commands(command) {
+        resolve_heads(&cmd.words, 0, &mut out);
+    }
+    out
+}
+
+/// Words a shell puts in front of a command without being it.
+const COMMAND_PREFIXES: [&str; 12] = [
+    "if", "then", "else", "elif", "do", "while", "until", "!", "(", "{", "builtin", "command",
+];
+
+/// Launchers and the options of theirs that take a value in the next word.
+const LAUNCHERS: [(&str, &[&str]); 14] = [
+    (
+        "sudo",
+        &[
+            "-u", "-g", "-h", "-p", "-C", "-D", "-R", "-T", "-U", "-r", "-t",
+        ],
+    ),
+    ("doas", &["-u", "-C"]),
+    ("env", &["-u", "-C", "--unset", "--chdir"]),
+    ("timeout", &["-s", "-k", "--signal", "--kill-after"]),
+    ("nice", &["-n", "--adjustment"]),
+    ("ionice", &["-c", "-n", "-p", "-P", "-u"]),
+    ("nohup", &[]),
+    ("time", &["-f", "-o", "--format", "--output"]),
+    ("exec", &["-a"]),
+    ("setsid", &[]),
+    ("stdbuf", &["-i", "-o", "-e"]),
+    (
+        "xargs",
+        &["-I", "-i", "-n", "-P", "-d", "-L", "-s", "-E", "-a", "-l"],
+    ),
+    ("watch", &["-n", "-d"]),
+    ("chronic", &[]),
+];
+
+fn resolve_heads(words: &[String], depth: u8, out: &mut Vec<(String, Vec<String>)>) {
+    let mut i = 0;
+    while let Some(word) = words.get(i) {
+        let bare = word.trim_start_matches(['(', '{']);
+        if is_assignment(word) || COMMAND_PREFIXES.contains(&bare) || bare.is_empty() {
+            i += 1;
+            continue;
+        }
+        let name = program_name(bare);
+        let rest = &words[i + 1..];
+        if depth >= 4 {
+            out.push((name, rest.to_vec()));
+            return;
+        }
+        match name.as_str() {
+            "eval" | "invoke-expression" | "iex" => {
+                for cmd in simple_commands(&rest.join(" ")) {
+                    resolve_heads(&cmd.words, depth + 1, out);
+                }
+                out.push((name, rest.to_vec()));
+                return;
+            }
+            "find" => {
+                let mut k = 0;
+                while let Some(flag) = rest.get(k) {
+                    k += 1;
+                    if matches!(flag.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir") {
+                        let end = rest[k..]
+                            .iter()
+                            .position(|w| matches!(w.as_str(), ";" | "+"))
+                            .map_or(rest.len(), |p| k + p);
+                        resolve_heads(&rest[k..end], depth + 1, out);
+                        k = end;
+                    }
+                }
+                out.push((name, rest.to_vec()));
+                return;
+            }
+            _ if is_shell(&name) => {
+                for script in shell_run(rest).scripts {
+                    for cmd in simple_commands(script) {
+                        resolve_heads(&cmd.words, depth + 1, out);
+                    }
+                }
+                out.push((name, rest.to_vec()));
+                return;
+            }
+            _ => {}
+        }
+        let Some((_, valued)) = LAUNCHERS.iter().find(|(l, _)| *l == name) else {
+            out.push((name, rest.to_vec()));
+            return;
+        };
+        i += 1;
+        let mut positional_left = usize::from(name == "timeout");
+        while let Some(arg) = words.get(i) {
+            if arg == "--" {
+                i += 1;
+                break;
+            }
+            if name == "env" {
+                if let Some((payload, next)) = env_split_string(words, i) {
+                    // `env -S 'git status'` runs the words of its payload.
+                    let mut opened = vec![name.clone()];
+                    for cmd in split_commands(payload) {
+                        opened.extend(cmd.words);
+                    }
+                    opened.extend_from_slice(&words[next.min(words.len())..]);
+                    resolve_heads(&opened, depth + 1, out);
+                    return;
+                }
+            }
+            if arg.starts_with('-') && arg.len() > 1 {
+                i += 1 + usize::from(valued.contains(&arg.as_str()));
+            } else if is_assignment(arg) && name == "env" {
+                i += 1;
+            } else if positional_left > 0
+                || (arg.chars().all(|c| c.is_ascii_digit()) && name != "xargs")
+            {
+                positional_left = positional_left.saturating_sub(1);
+                i += 1;
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+/// `env`'s `-S` / `--split-string` payload at `words[i]`, and the index of
+/// the word after it.
+fn env_split_string(words: &[String], i: usize) -> Option<(&str, usize)> {
+    let arg = words.get(i)?;
+    if arg == "-S" || arg == "--split-string" {
+        return words.get(i + 1).map(|p| (p.as_str(), i + 2));
+    }
+    arg.strip_prefix("--split-string=")
+        .or_else(|| arg.strip_prefix("-S").filter(|p| !p.is_empty()))
+        .map(|p| (p, i + 1))
+}
+
+/// A program word as its lowercase name without folder or `.exe`/`.cmd`/`.bat`.
+fn program_name(word: &str) -> String {
+    let leaf = word
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(word)
+        .to_ascii_lowercase();
+    leaf.strip_suffix(".exe")
+        .or_else(|| leaf.strip_suffix(".cmd"))
+        .or_else(|| leaf.strip_suffix(".bat"))
+        .unwrap_or(&leaf)
+        .to_string()
 }
 
 /// The tool call a command stands for when the whole command is one
@@ -202,8 +334,103 @@ struct SimpleCommand {
     needs_shell: bool,
 }
 
-/// Programs that run a script given with `-c`.
-const SHELLS: [&str; 4] = ["bash", "sh", "zsh", "dash"];
+/// Programs that run a script given with `-c`, or read one from their input.
+const SHELLS: [&str; 12] = [
+    "bash", "sh", "zsh", "dash", "ksh", "mksh", "ash", "fish", "csh", "tcsh", "yash", "posh",
+];
+
+/// True when `name` (as [`program_heads`] gives it) is a POSIX-style shell.
+pub(crate) fn is_shell(name: &str) -> bool {
+    SHELLS.contains(&name)
+}
+
+/// What a shell runs, read from the words after its name.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct ShellRun<'a> {
+    /// Scripts given on the line: `-c '…'` (after any other flags, as in
+    /// `bash -e -c`), fish's `-C` / `--init-command`, and a `<<<` here-string.
+    pub scripts: Vec<&'a str>,
+    /// The shell reads its commands from a pipe (`… | bash`, `bash -s`):
+    /// no `-c`, no script file and no input redirect.
+    pub stdin: bool,
+}
+
+/// [`ShellRun`] for a shell given `args`.
+pub(crate) fn shell_run(args: &[String]) -> ShellRun<'_> {
+    let mut run = ShellRun::default();
+    let mut command = false;
+    let mut from_s = false;
+    let mut redirected = false;
+    let mut positional: Option<&str> = None;
+    let mut options = true;
+    let mut i = 0;
+    while let Some(arg) = args.get(i) {
+        i += 1;
+        if arg.starts_with('<') || arg.starts_with('>') || arg.starts_with("&>") {
+            let op_only = arg.chars().all(|c| matches!(c, '<' | '>' | '&'));
+            let operand = if op_only {
+                i += 1;
+                args.get(i - 1).map(String::as_str)
+            } else {
+                Some(arg.trim_start_matches(['<', '>', '&']))
+            };
+            if arg.starts_with("<<<") {
+                run.scripts.extend(operand);
+            }
+            if arg.starts_with('<') {
+                redirected = true;
+            }
+            continue;
+        }
+        if !options {
+            positional.get_or_insert(arg);
+            continue;
+        }
+        if arg == "--" || arg == "-" {
+            options = false;
+            continue;
+        }
+        if let Some(long) = arg.strip_prefix("--") {
+            match long.split_once('=') {
+                Some(("command" | "init-command", script)) => run.scripts.push(script),
+                Some(_) => {}
+                None if long == "command" => command = true,
+                None if long == "init-command" => {
+                    run.scripts.extend(args.get(i).map(String::as_str));
+                    i += 1;
+                }
+                None if matches!(long, "rcfile" | "init-file") => i += 1,
+                None => {}
+            }
+            continue;
+        }
+        let flags = arg.strip_prefix(['-', '+']).unwrap_or("");
+        if !flags.is_empty() && flags.chars().all(|c| c.is_ascii_alphabetic()) {
+            if arg.starts_with('-') {
+                command |= flags.contains('c');
+                from_s |= flags.contains('s');
+            }
+            // fish's `-C` takes a script; bash's (noclobber) takes nothing.
+            let fish_init = args.get(i).filter(|v| !v.starts_with('-'));
+            if let Some(script) = fish_init.filter(|_| flags.ends_with('C') && arg.starts_with('-'))
+            {
+                run.scripts.push(script);
+                i += 1;
+            } else if flags.ends_with(['o', 'O']) {
+                i += 1;
+            }
+            continue;
+        }
+        options = false;
+        positional = Some(arg);
+    }
+    if command {
+        run.scripts.extend(positional);
+    } else {
+        run.stdin = from_s || (positional.is_none() && !redirected);
+    }
+    run
+}
 
 /// `command` split on `&&`, `||`, `;`, `|`, `&` and newlines outside quotes,
 /// with each `bash -c '…'` script opened up into its own commands.
@@ -213,26 +440,29 @@ fn simple_commands(command: &str) -> Vec<SimpleCommand> {
     out
 }
 
+/// Every word of every simple command in `command`, quotes taken off.
+pub(crate) fn line_words(command: &str) -> Vec<String> {
+    simple_commands(command)
+        .into_iter()
+        .flat_map(|cmd| cmd.words)
+        .collect()
+}
+
 fn open_scripts(command: &str, depth: u8, out: &mut Vec<SimpleCommand>) {
     for cmd in split_commands(command) {
-        let script = cmd
+        let head = cmd
             .words
             .iter()
             .position(|w| !is_assignment(w))
             .filter(|_| depth < 3)
-            .filter(|&i| {
-                let leaf = cmd.words[i]
-                    .rsplit(['/', '\\'])
-                    .next()
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                let program = leaf.strip_suffix(".exe").unwrap_or(&leaf);
-                SHELLS.contains(&program) && cmd.words.get(i + 1).is_some_and(|f| is_c_flag(f))
-            })
-            .and_then(|i| cmd.words.get(i + 2));
-        match script {
-            Some(script) => open_scripts(script, depth + 1, out),
-            None => out.push(cmd),
+            .filter(|&i| is_shell(&program_name(&cmd.words[i])));
+        let scripts = head.map_or_else(Vec::new, |i| shell_run(&cmd.words[i + 1..]).scripts);
+        if scripts.is_empty() {
+            out.push(cmd);
+            continue;
+        }
+        for script in scripts {
+            open_scripts(script, depth + 1, out);
         }
     }
 }
@@ -305,12 +535,6 @@ fn is_assignment(word: &str) -> bool {
         name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
             && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
     })
-}
-
-/// `-c`, `-lc`, `-ic`: the flag that hands a shell its script.
-fn is_c_flag(word: &str) -> bool {
-    word.strip_prefix('-')
-        .is_some_and(|flags| flags.contains('c') && flags.chars().all(|c| c.is_ascii_alphabetic()))
 }
 
 /// The cabin tool a simple command runs, and its words after the name. The
@@ -730,19 +954,19 @@ fn bash(
             let port = plan.proxy_port().filter(|_| iso.net_confined);
             let profile = crate::sandbox::seatbelt::profile(&plan.writable, &iso.hide, port);
             let (program, args) = crate::sandbox::seatbelt::wrap(&profile, &argv);
-            let mut cmd = Command::new(program);
+            let mut cmd = nyx_core::proc_util::command(program);
             cmd.args(args);
             cmd
         }
         None => {
-            let mut cmd = Command::new(argv[0]);
+            let mut cmd = nyx_core::proc_util::command(argv[0]);
             cmd.args(&argv[1..]);
             cmd
         }
     };
     #[cfg(not(target_os = "macos"))]
     let mut cmd = {
-        let mut cmd = Command::new(argv[0]);
+        let mut cmd = nyx_core::proc_util::command(argv[0]);
         cmd.args(&argv[1..]);
         cmd
     };
@@ -1171,6 +1395,16 @@ enum ContainerEnd {
 const MXC_FALLBACK_NOTE: &str =
     "[sandbox] The process container could not start PowerShell here (0xC0000142); this ran under the restricted token.";
 
+/// App Installer / winget source failures under the Windows sandbox (HRESULT
+/// family `0x8A15xxxx`). Literal values from the Windows bug card:
+/// `2316632065` (`0x8A150001`) and `2316632084` (`0x8A150014`).
+#[cfg(any(windows, test))]
+const APPINSTALLER_SANDBOX_HRESULT_PREFIX: u32 = 0x8A15_0000;
+
+#[cfg(any(windows, test))]
+const APPINSTALLER_HOST_FALLBACK_NOTE: &str =
+    "[sandbox] App Installer failed under the sandbox (0x8A15); this ran on the host.";
+
 /// Test seam for spawning a Windows MXC process container, testable on every OS.
 #[cfg(any(windows, test))]
 trait ContainerSpawn {
@@ -1192,9 +1426,37 @@ fn prepend_fallback_note(mut out: ToolOutput) -> ToolOutput {
     out
 }
 
+#[cfg(any(windows, test))]
+fn prepend_appinstaller_host_note(mut out: ToolOutput) -> ToolOutput {
+    if out.text.is_empty() {
+        out.text = APPINSTALLER_HOST_FALLBACK_NOTE.to_string();
+    } else {
+        out.text = format!("{APPINSTALLER_HOST_FALLBACK_NOTE}\n{}", out.text);
+    }
+    out
+}
+
+/// An `exit N` line carries an App Installer sandbox/source HRESULT
+/// (`0x8A15xxxx`), including the card's literals `2316632065` and `2316632084`.
+/// Scans every line so a leading `[sandbox] …` note does not hide the code.
+#[cfg(any(windows, test))]
+fn appinstaller_sandbox_fail(out: &ToolOutput) -> bool {
+    if !out.failed {
+        return false;
+    }
+    out.text.lines().any(|line| {
+        line.strip_prefix("exit ")
+            .and_then(|s| s.parse::<u32>().ok())
+            .is_some_and(|code| (code & 0xFFFF_0000) == APPINSTALLER_SANDBOX_HRESULT_PREFIX)
+    })
+}
+
 /// Execute `command`: tries MXC process container when `plan.isolation.is_some()`
 /// (or `force_container` in tests), and falls back in the same call to the
-/// restricted-token `run_restricted` path on `DidNotStart` or container spawn error.
+/// restricted-token `run_restricted` path on `DidNotStart` or container spawn
+/// error. A sandboxed App Installer / winget `0x8A15xxxx` failure falls back
+/// outside the sandbox immediately on that first failure (no repeated
+/// sandboxed attempts).
 #[cfg(any(windows, test))]
 fn run_with_fallback<F>(
     cwd: &Path,
@@ -1204,31 +1466,38 @@ fn run_with_fallback<F>(
     plan: Option<&crate::sandbox::Plan>,
     spawner: &dyn ContainerSpawn,
     on_container_fail: &dyn Fn(),
-    run_restricted: F,
+    mut run_restricted: F,
 ) -> Result<ToolOutput, String>
 where
-    F: FnOnce(Option<&crate::sandbox::Plan>) -> Result<ToolOutput, String>,
+    F: FnMut(Option<&crate::sandbox::Plan>) -> Result<ToolOutput, String>,
 {
-    if let Some(plan) = plan.filter(|p| p.isolation.is_some()) {
+    let sandboxed = plan.is_some();
+    let out = if let Some(plan) = plan.filter(|p| p.isolation.is_some()) {
         match spawner.spawn_container(cwd, command, plan) {
             Ok(bg) => match wait_container(bg, timeout_ms, stop) {
-                ContainerEnd::Ran(out) => return Ok(out),
+                ContainerEnd::Ran(out) => out,
                 ContainerEnd::DidNotStart => {
                     on_container_fail();
                     let mut fallback_plan = plan.clone();
                     fallback_plan.isolation = None;
-                    return run_restricted(Some(&fallback_plan)).map(prepend_fallback_note);
+                    prepend_fallback_note(run_restricted(Some(&fallback_plan))?)
                 }
             },
             Err(_) => {
                 on_container_fail();
                 let mut fallback_plan = plan.clone();
                 fallback_plan.isolation = None;
-                return run_restricted(Some(&fallback_plan)).map(prepend_fallback_note);
+                prepend_fallback_note(run_restricted(Some(&fallback_plan))?)
             }
         }
+    } else {
+        run_restricted(plan)?
+    };
+    if sandboxed && appinstaller_sandbox_fail(&out) {
+        // One host attempt immediately; do not retry under the sandbox.
+        return run_restricted(None).map(prepend_appinstaller_host_note);
     }
-    run_restricted(plan)
+    Ok(out)
 }
 
 /// Run a container's command to its end, a stop or the timeout. Exit code
@@ -1338,7 +1607,7 @@ pub(crate) fn run_hook_command(
     use std::process::{Command, Stdio};
 
     let (program, args) = hook_argv(command, source_dir);
-    let mut cmd = Command::new(&program);
+    let mut cmd = nyx_core::proc_util::command(&program);
     cmd.args(&args)
         .current_dir(cwd)
         .stdin(Stdio::piped())
@@ -1514,7 +1783,7 @@ pub(crate) fn plain_dir(path: &str) -> String {
 /// error shows the command's whole line and the right column. Each
 /// switch is tried on its own, so one that fails leaves the others.
 #[cfg(any(windows, test))]
-const PS_PRELUDE: &str = "$GrokHubUtf8 = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = $GrokHubUtf8; $ProgressPreference = 'SilentlyContinue'; try { [Console]::OutputEncoding = $GrokHubUtf8 } catch {}; try { [Console]::InputEncoding = $GrokHubUtf8 } catch {}\n";
+const PS_PRELUDE: &str = "$GrokHubUtf8 = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = $GrokHubUtf8; $PSDefaultParameterValues['Out-File:Encoding'] = 'utf8'; $ProgressPreference = 'SilentlyContinue'; try { [Console]::OutputEncoding = $GrokHubUtf8 } catch {}; try { [Console]::InputEncoding = $GrokHubUtf8 } catch {}\n";
 
 /// Runs after the prelude, before the command: nothing the agent types can
 /// make Windows show its "Select an app to open" chooser. Running or opening
@@ -1835,9 +2104,8 @@ mod tests {
 
     #[test]
     fn the_powershell_script_for_cargo_test_is_the_prelude_the_command_and_the_exit_epilogue() {
-        let expected = concat!(
-            "$GrokHubUtf8 = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = $GrokHubUtf8; $ProgressPreference = 'SilentlyContinue'; try { [Console]::OutputEncoding = $GrokHubUtf8 } catch {}; try { [Console]::InputEncoding = $GrokHubUtf8 } catch {}\n",
-        );
+        let expected =
+            "$GrokHubUtf8 = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = $GrokHubUtf8; $PSDefaultParameterValues['Out-File:Encoding'] = 'utf8'; $ProgressPreference = 'SilentlyContinue'; try { [Console]::OutputEncoding = $GrokHubUtf8 } catch {}; try { [Console]::InputEncoding = $GrokHubUtf8 } catch {}\n";
         let epilogue = concat!(
             "cargo test\n",
             "$GrokHubOk = $?; $GrokHubCode = $global:LASTEXITCODE; $GrokHubErr = if ($Error.Count -gt 0) { $Error[0] } else { $null }\n",
@@ -1870,7 +2138,10 @@ mod tests {
         ] {
             assert!(guard.contains(part), "missing {part}");
         }
-        assert!(!guard.contains("SilentlyContinue"), "errors must not reach $Error");
+        assert!(
+            !guard.contains("SilentlyContinue"),
+            "errors must not reach $Error"
+        );
         // The same words as the shared check the Code tab and the app use.
         assert_eq!(
             nyx_core::open_guard::no_program_message("check_test"),
@@ -1905,7 +2176,9 @@ mod tests {
             &|| false,
         );
         assert!(
-            started.text.contains("'where.exe' is a file with no program to open it"),
+            started
+                .text
+                .contains("'where.exe' is a file with no program to open it"),
             "{}",
             started.text
         );
@@ -1925,7 +2198,12 @@ mod tests {
             &json!({"command": "Get-Content check_test; Remove-Item check_test; Test-Path check_test; cmd /c \"exit 0\""}),
             &|| false,
         );
-        assert_eq!(kept.text.trim_end().replace("\r\n", "\n"), "exit 0\nFalse", "{}", kept.text);
+        assert_eq!(
+            kept.text.trim_end().replace("\r\n", "\n"),
+            "exit 0\nFalse",
+            "{}",
+            kept.text
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -2146,6 +2424,230 @@ mod tests {
             out.text
         );
         assert!(out.text.contains("container-check"), "{}", out.text);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn appinstaller_0x8a150001_falls_back_outside_sandbox_on_first_failure() {
+        assert_eq!(2316632065u32, 0x8A15_0001);
+        appinstaller_code_falls_back_outside_once(2316632065);
+    }
+
+    #[test]
+    fn appinstaller_0x8a150014_falls_back_outside_sandbox_on_first_failure() {
+        assert_eq!(2316632084u32, 0x8A15_0014);
+        appinstaller_code_falls_back_outside_once(2316632084);
+    }
+
+    fn appinstaller_code_falls_back_outside_once(code: u32) {
+        struct FailSpawn {
+            code: u32,
+        }
+        impl super::ContainerSpawn for FailSpawn {
+            fn spawn_container(
+                &self,
+                _cwd: &std::path::Path,
+                _command: &str,
+                _plan: &crate::sandbox::Plan,
+            ) -> Result<super::BgProc, String> {
+                Ok(exited_container(
+                    self.code,
+                    b"Failed when searching source; please try later.\n",
+                ))
+            }
+        }
+        let dir = scratch(&format!("seam-0x8a15-{code}"));
+        let plan = crate::sandbox::Plan {
+            writable: vec![dir.clone()],
+            proxy: None,
+            isolation: Some(crate::sandbox::Isolation {
+                hide: Vec::new(),
+                bridge: None,
+                net_confined: false,
+            }),
+            container: None,
+        };
+        let broke = std::sync::atomic::AtomicBool::new(false);
+        let restricted_calls = std::sync::atomic::AtomicUsize::new(0);
+        let host_calls = std::sync::atomic::AtomicUsize::new(0);
+        let out = super::run_with_fallback(
+            &dir,
+            "winget list raycast",
+            5_000,
+            &|| false,
+            Some(&plan),
+            &FailSpawn { code },
+            &|| broke.store(true, std::sync::atomic::Ordering::SeqCst),
+            |fb| {
+                restricted_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if fb.is_none() {
+                    host_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok(super::ToolOutput::ok("exit 0\nName Id\nRaycast Raycast.Raycast"))
+                } else {
+                    Ok(super::ToolOutput::err(format!(
+                        "exit {code}\nsandbox still blocked"
+                    )))
+                }
+            },
+        )
+        .unwrap();
+        assert!(
+            !broke.load(std::sync::atomic::Ordering::SeqCst),
+            "0x8A15 is a started command, not a container that failed to start"
+        );
+        assert_eq!(
+            host_calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "host fallback must run once immediately"
+        );
+        assert_eq!(
+            restricted_calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "no repeated sandbox attempts before the host run"
+        );
+        assert!(!out.failed, "{}", out.text);
+        assert!(
+            out.text.starts_with(super::APPINSTALLER_HOST_FALLBACK_NOTE),
+            "{}",
+            out.text
+        );
+        assert!(out.text.contains("Raycast.Raycast"), "{}", out.text);
+        assert!(
+            !out.text.contains(&format!("exit {code}")),
+            "sandboxed failure must not remain after host success: {}",
+            out.text
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn restricted_token_0x8a150001_falls_back_outside_sandbox_on_first_failure() {
+        assert_eq!(2316632065u32, 0x8A15_0001);
+        let dir = scratch("seam-restricted-0x8a150001");
+        let plan = crate::sandbox::Plan {
+            writable: vec![dir.clone()],
+            proxy: None,
+            isolation: None,
+            container: None,
+        };
+        struct NoContainer;
+        impl super::ContainerSpawn for NoContainer {
+            fn spawn_container(
+                &self,
+                _cwd: &std::path::Path,
+                _command: &str,
+                _plan: &crate::sandbox::Plan,
+            ) -> Result<super::BgProc, String> {
+                panic!("restricted-token path must not spawn a container");
+            }
+        }
+        let host_calls = std::sync::atomic::AtomicUsize::new(0);
+        let total_calls = std::sync::atomic::AtomicUsize::new(0);
+        let out = super::run_with_fallback(
+            &dir,
+            "winget show Git.Git",
+            5_000,
+            &|| false,
+            Some(&plan),
+            &NoContainer,
+            &|| panic!("restricted failure is not an MXC break"),
+            |fb| {
+                total_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if fb.is_none() {
+                    host_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok(super::ToolOutput::ok("exit 0\nFound Git.Git"))
+                } else {
+                    Ok(super::ToolOutput::err(
+                        "exit 2316632065\nsource failed",
+                    ))
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(host_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            total_calls.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "one sandboxed attempt, then one host attempt"
+        );
+        assert!(!out.failed, "{}", out.text);
+        assert!(
+            out.text.starts_with(super::APPINSTALLER_HOST_FALLBACK_NOTE),
+            "{}",
+            out.text
+        );
+        assert!(out.text.contains("Found Git.Git"), "{}", out.text);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Host fallback (second FnMut call) must still be able to take a
+    /// reborrowed handover after the sandboxed 0x8A15 failure left it unused.
+    #[test]
+    fn outside_sandbox_fallback_still_hands_process_over() {
+        assert_eq!(2316632065u32, 0x8A15_0001);
+        let dir = scratch("seam-host-handover");
+        let plan = crate::sandbox::Plan {
+            writable: vec![dir.clone()],
+            proxy: None,
+            isolation: None,
+            container: None,
+        };
+        struct NoContainer;
+        impl super::ContainerSpawn for NoContainer {
+            fn spawn_container(
+                &self,
+                _cwd: &std::path::Path,
+                _command: &str,
+                _plan: &crate::sandbox::Plan,
+            ) -> Result<super::BgProc, String> {
+                panic!("restricted-token path must not spawn a container");
+            }
+        }
+        let mut handover = Some("adopt-me");
+        let mut handed = None;
+        let host_calls = std::sync::atomic::AtomicUsize::new(0);
+        let total_calls = std::sync::atomic::AtomicUsize::new(0);
+        let out = super::run_with_fallback(
+            &dir,
+            "winget show Git.Git",
+            5_000,
+            &|| false,
+            Some(&plan),
+            &NoContainer,
+            &|| panic!("restricted failure is not an MXC break"),
+            |fb| {
+                total_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if fb.is_none() {
+                    host_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    handed = handover.take();
+                    Ok(super::ToolOutput::ok(
+                        "still running after 5000ms: moved to the background as task bg-1",
+                    ))
+                } else {
+                    // Sandboxed attempt fails without consuming handover.
+                    assert!(handover.is_some());
+                    Ok(super::ToolOutput::err(
+                        "exit 2316632065\nsource failed",
+                    ))
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(host_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(total_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(handed, Some("adopt-me"));
+        assert!(handover.is_none());
+        assert!(!out.failed, "{}", out.text);
+        assert!(
+            out.text.starts_with(super::APPINSTALLER_HOST_FALLBACK_NOTE),
+            "{}",
+            out.text
+        );
+        assert!(
+            out.text.contains("moved to the background as task bg-1"),
+            "{}",
+            out.text
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -2736,6 +3238,8 @@ mod win {
         let effective_plan = forced_plan.as_ref().or(plan);
         #[cfg(not(test))]
         let effective_plan = plan;
+        // FnMut may call twice (sandbox then host). Pass &mut; do not move.
+        let mut handover = handover;
         super::run_with_fallback(
             cwd,
             command,
@@ -2745,7 +3249,14 @@ mod win {
             &WinContainer,
             &crate::sandbox::mxc::mark_broken,
             |restricted_plan| {
-                run_restricted(cwd, command, timeout_ms, stop, restricted_plan, handover)
+                run_restricted(
+                    cwd,
+                    command,
+                    timeout_ms,
+                    stop,
+                    restricted_plan,
+                    &mut handover,
+                )
             },
         )
     }
@@ -2756,7 +3267,7 @@ mod win {
         timeout_ms: u64,
         stop: &dyn Fn() -> bool,
         plan: Option<&crate::sandbox::Plan>,
-        mut handover: Option<super::Handover<'_>>,
+        handover: &mut Option<super::Handover<'_>>,
     ) -> Result<super::ToolOutput, String> {
         let sandbox = plan.map(crate::sandbox::windows::prepare);
         let env = sandbox.as_ref().map(|s| s.env.as_slice()).unwrap_or(&[]);

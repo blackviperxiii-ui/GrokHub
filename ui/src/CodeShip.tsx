@@ -1,4 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { errorText } from "./errorText";
+import { externalUrlOk, openExternal } from "./external";
+import { copyText } from "./features/clipboard/copyText";
 import {
   codeActivity,
   codeNewBranch,
@@ -57,6 +60,7 @@ export function CodeShip({
   const [pr, setPr] = useState<CodeShipPlan | null>(null);
   const [branchName, setBranchName] = useState("");
   const [busy, setBusy] = useState(false);
+  const [loadError, setLoadError] = useState(false);
   const [note, setNote] = useState<string | null>(null);
   const [output, setOutput] = useState("");
   const [activity, setActivity] = useState<CodeActivityEntry[]>([]);
@@ -67,6 +71,7 @@ export function CodeShip({
     setPush(nextPush);
     setPr(nextPr);
     setActivity(log);
+    setLoadError(false);
   }, []);
 
   const refresh = useCallback(async () => {
@@ -92,7 +97,9 @@ export function CodeShip({
         if (live) show(nextPush, nextPr, log);
       },
       (err) => {
-        if (live) setNote(String(err));
+        if (!live) return;
+        setLoadError(true);
+        setNote(String(err));
       },
     );
     return () => {
@@ -198,10 +205,66 @@ export function CodeShip({
           {busy ? "Working…" : push?.branch ? `Push ${push.branch}` : "Push"}
         </button>
         {pr?.prUrl ? (
-          <span className="note">PR open: {pr.prUrl}</span>
+          <span className="code-ship-pr">
+            {externalUrlOk(pr.prUrl) ? (
+              <a
+                className="note"
+                href={pr.prUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                onClick={(e) => {
+                  e.preventDefault();
+                  void openExternal(pr.prUrl!).catch((err) => setNote(errorText(err)));
+                }}
+              >
+                PR open: {pr.prUrl}
+              </a>
+            ) : (
+              <span className="note">PR open: {pr.prUrl}</span>
+            )}
+            <button
+              type="button"
+              className="quiet"
+              onClick={() => {
+                void copyText(pr.prUrl!).then(
+                  (copied) => setNote(copied ? "Copied PR link." : "Can't copy here."),
+                  () => setNote("Can't copy here."),
+                );
+              }}
+            >
+              Copy
+            </button>
+          </span>
         ) : (
           <button type="button" onClick={() => void start("pr")} disabled={busy || !pr}>
             Open PR into {base}
+          </button>
+        )}
+        {!push && !pr && loadError && (
+          <button
+            type="button"
+            className="quiet"
+            onClick={() => {
+              setNote(null);
+              void refresh().catch((err) => {
+                setLoadError(true);
+                setNote(String(err));
+              });
+            }}
+          >
+            Try again
+          </button>
+        )}
+        {!busy && output && (
+          <button
+            type="button"
+            className="quiet"
+            onClick={() => {
+              setOutput("");
+              setNote(null);
+            }}
+          >
+            Clear
           </button>
         )}
       </div>

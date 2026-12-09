@@ -9,14 +9,10 @@ pub const TOOL_CAP: usize = 40;
 
 /// Session kind used for ranking preference (never to deny connected tools).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)] // Remaining variants (Hangout, CardRun, Routine) are wired in Slice 2 / callers.
 pub enum SessionKind {
     Chat,
     Code,
-    Hangout,
-    CardRun,
     Helper,
-    Routine,
 }
 
 /// Ranking context derived from the user ask, active card, and session usage.
@@ -92,17 +88,23 @@ fn matches_connector(name: &str, connector: &str) -> bool {
 
 fn is_session_preferred(name: &str, kind: SessionKind) -> bool {
     match kind {
-        SessionKind::Code | SessionKind::Helper | SessionKind::Routine => matches!(
+        SessionKind::Code | SessionKind::Helper => matches!(
             name,
             "lsp" | "apply_patch" | "patch" | "subagent_wait" | "session_search"
         ),
-        SessionKind::CardRun => {
-            name.contains("__") || matches!(name, "work_get" | "work_update" | "work_list")
+        SessionKind::Chat => {
+            matches!(
+                name,
+                "image_generate"
+                    | "video_generate"
+                    | "show_panel"
+                    | "memory_search"
+                    | "diagnose"
+                    | "run_terminal_command"
+                    | "tool_search"
+            ) || name.starts_with("connection_")
+                || super::desktop::NAMES.contains(&name)
         }
-        SessionKind::Chat | SessionKind::Hangout => matches!(
-            name,
-            "image_generate" | "video_generate" | "show_panel" | "memory_search"
-        ),
     }
 }
 
@@ -314,5 +316,55 @@ mod tests {
         assert_eq!(names.len(), 42);
         assert_eq!(&names[40..], ["search_tool", "use_tool"]);
         assert_eq!(res.parked.len(), 6);
+    }
+
+    #[test]
+    fn chat_prefers_repair_desktop_terminal_connection_and_discovery_tools() {
+        let preferred = [
+            "diagnose",
+            "screenshot",
+            "click",
+            "move",
+            "drag",
+            "scroll",
+            "type",
+            "key",
+            "run_terminal_command",
+            "connection_add",
+            "connection_disable",
+            "connection_delete",
+            "tool_search",
+        ];
+        for name in preferred {
+            assert!(is_session_preferred(name, SessionKind::Chat), "{name}");
+        }
+        for name in [
+            "connections",
+            "connection",
+            "diagnose_all",
+            "lsp",
+            "apply_patch",
+        ] {
+            assert!(!is_session_preferred(name, SessionKind::Chat), "{name}");
+        }
+        assert!(!is_session_preferred("diagnose", SessionKind::Code));
+        assert!(!is_session_preferred("screenshot", SessionKind::Helper));
+    }
+
+    #[test]
+    fn chat_ranker_keeps_repair_tools_ahead_of_other_natives() {
+        let mut candidates = Vec::new();
+        for i in 0..45 {
+            candidates.push(schema(&format!("native_{i:02}")));
+        }
+        for name in ["connection_add", "diagnose", "screenshot"] {
+            candidates.push(schema(name));
+        }
+        let res = rank_and_cap(candidates, &RankCtx::default());
+        let names: Vec<&str> = res.kept.iter().filter_map(|t| t["name"].as_str()).collect();
+        assert_eq!(names.len(), 40);
+        assert_eq!(&names[..3], ["connection_add", "diagnose", "screenshot"]);
+        assert_eq!(names[3], "native_00");
+        assert_eq!(res.parked.len(), 8);
     }
 }

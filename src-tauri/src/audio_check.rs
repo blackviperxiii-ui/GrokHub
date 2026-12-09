@@ -168,7 +168,7 @@ fn quiet(cmd: &mut std::process::Command) {
 #[cfg(desktop)]
 fn pactl_text(args: &[&str]) -> Option<String> {
     let bin = tool_path("pactl")?;
-    let mut cmd = std::process::Command::new(bin);
+    let mut cmd = nyx_core::proc_util::command(bin);
     cmd.args(args)
         .env("LC_ALL", "C")
         .stdin(std::process::Stdio::null())
@@ -216,7 +216,7 @@ fn record_clip(device: Option<&str>) -> Result<(u32, Vec<u8>), String> {
         });
     };
     let want = (ac::CLIP_RATE * 2 * ac::CLIP_SECS) as usize;
-    let mut cmd = std::process::Command::new(path);
+    let mut cmd = nyx_core::proc_util::command(path);
     cmd.args(&argv)
         .env("LC_ALL", "C")
         .stdin(std::process::Stdio::null())

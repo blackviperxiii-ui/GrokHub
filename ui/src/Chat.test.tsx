@@ -7,6 +7,7 @@ import type {
   ChatEnvelope,
   ChatEvent,
   ElicitAction,
+  LocalAiView,
   QuickChip,
   SessionMode,
   Settings,
@@ -27,6 +28,7 @@ const api = vi.hoisted(() => ({
       (id: string, callId: string, action: ElicitAction, field?: string | null, value?: string) => Promise<void>
     >(),
   getSettings: vi.fn<() => Promise<Settings>>(),
+  getLocalAi: vi.fn<() => Promise<LocalAiView>>(() => Promise.reject(new Error("no local AI here"))),
   getBehavior: vi.fn(() =>
     Promise.resolve({
       closeToTray: true,
@@ -73,8 +75,6 @@ const api = vi.hoisted(() => ({
   replyPick: vi.fn(() => Promise.resolve()),
   listChats: vi.fn(() => Promise.resolve([])),
   goalAct: vi.fn(() => Promise.resolve({ board: { today: [], mine: [], suggested: [], season: { label: "", done: 0, trophies: [], badges: [] } } })),
-  getHangoutMode: vi.fn(() => Promise.resolve("type" as const)),
-  setHangoutMode: vi.fn((mode: "talk" | "type") => Promise.resolve(mode)),
   listChatTabs: vi.fn(() => Promise.resolve([])),
   listArchivedChats: vi.fn(() => Promise.resolve([])),
   listDeletedChats: vi.fn(() => Promise.resolve([])),
@@ -122,6 +122,7 @@ vi.mock("./api", () => ({
   companionSetNote: api.companionSetNote,
   answerElicit: api.answerElicit,
   getSettings: api.getSettings,
+  getLocalAi: api.getLocalAi,
   getBehavior: api.getBehavior,
   composerGhostSuggest: api.composerGhostSuggest,
   saveSettings: api.saveSettings,
@@ -149,8 +150,6 @@ vi.mock("./api", () => ({
   listChats: api.listChats,
   goalAct: api.goalAct,
   codeSessionPlan: api.codeSessionPlan,
-  getHangoutMode: api.getHangoutMode,
-  setHangoutMode: api.setHangoutMode,
   listChatTabs: api.listChatTabs,
   listArchivedChats: api.listArchivedChats,
   listDeletedChats: api.listDeletedChats,
@@ -179,6 +178,11 @@ vi.mock("./api", () => ({
   stageAttachmentPaths: vi.fn(),
   pickAttachments: vi.fn(),
   removeAttachment: vi.fn(),
+  // Chat mounts useShellUpdate; idle keeps the strip quiet in these tests.
+  getShellUpdatePhase: () => Promise.resolve({ kind: "idle" as const }),
+  onShellUpdateProgress: () => Promise.resolve(() => {}),
+  installShellUpdate: () => Promise.resolve(),
+  restartShellUpdate: () => Promise.resolve(),
 }));
 
 import {
@@ -189,6 +193,7 @@ import {
   CHAT_EMPTY,
   EARLIER_STEP,
   EVENTS_LOST,
+  formatToolDetail,
   HALTED_LINE,
   NO_PLAN,
   isScratchChat,
@@ -197,9 +202,15 @@ import {
   newConversationId,
   OPEN_BUSY,
   PLAN_NEXT,
+  previewToolDetail,
+  TOOL_DETAIL_CHAR_CAP,
+  ToolCard,
   type Item,
 } from "./Chat";
 import { ASK_TRACKED } from "./Goals";
+import { PRODUCT_NAME } from "./brand";
+import { NEEDS_YOU_ANNOUNCE_LABEL } from "./features/chat/NeedsYouLiveRegion";
+import { DISMISSED_KEY } from "./features/signed-out/SignedOutCard";
 
 const SAVED: Transcript = {
   id: "shell-saved",
@@ -280,9 +291,34 @@ function question(id: string, message: string, labels: string[]): ChatEvent {
   };
 }
 
+/** Only what the signed-out card reads: the router switch, the status word and the picked model. */
+function localAi(state: string, on: boolean): LocalAiView {
+  return {
+    localUse: { on, hint: "" },
+    status: { state },
+    picker: {
+      selected: "qwen-small",
+      onThisPc: [],
+      models: [
+        { id: "big", name: "Big Model", size: "40 GB", bucket: "wontFit", preselected: false },
+        { id: "qwen-small", name: "Qwen Small", size: "2.1 GB", bucket: "fast", preselected: true },
+      ],
+    },
+  } as unknown as LocalAiView;
+}
+
 describe("Chat", () => {
   beforeEach(() => {
+    // Stream text batches per animation frame; run the frame sync so existing
+    // emit→assert tests keep seeing the concatenated bubble immediately.
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      cb(performance.now());
+      return 1;
+    });
+    vi.spyOn(window, "cancelAnimationFrame").mockImplementation(() => {});
     api.getDeviceGlance.mockReset().mockResolvedValue(null);
+    api.getLocalAi.mockReset().mockRejectedValue(new Error("no local AI here"));
+    localStorage.removeItem(DISMISSED_KEY);
     for (const fn of [
       api.sendChat,
       api.cancelChat,
@@ -427,19 +463,14 @@ describe("Chat", () => {
     expect(api.sendChat).not.toHaveBeenCalled();
   });
 
-  it("TALK and TYPE keep the draft in the box", async () => {
-    api.getHangoutMode.mockResolvedValue("type");
-    api.setHangoutMode.mockImplementation(async (mode) => mode);
+  it("omits the duplicate Hangout TALK/TYPE header while keeping voice controls and the draft", async () => {
     render(<Chat onOpenSettings={() => {}} />);
     const box = screen.getByRole("textbox", { name: "Message" });
-    await userEvent.type(box, "keep me while switching");
-    expect(await screen.findByRole("group", { name: "Hangout mode" })).toBeVisible();
-    await userEvent.click(screen.getByRole("button", { name: "TALK" }));
-    await waitFor(() => expect(api.setHangoutMode).toHaveBeenCalledWith("talk"));
-    expect(box).toHaveValue("keep me while switching");
-    await userEvent.click(screen.getByRole("button", { name: "TYPE" }));
-    await waitFor(() => expect(api.setHangoutMode).toHaveBeenCalledWith("type"));
-    expect(box).toHaveValue("keep me while switching");
+    await userEvent.type(box, "keep me in the box");
+    await waitFor(() => expect(api.getSettings).toHaveBeenCalled());
+    expect(screen.queryByRole("group", { name: "Hangout mode" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Talk hands-free and hear the reply" })).toBeVisible();
+    expect(box).toHaveValue("keep me in the box");
   });
 
   it("a send prefill (the Command line's run) goes as a chat message, leaving the box alone", async () => {
@@ -792,7 +823,11 @@ describe("Chat", () => {
     finish();
     // The turn has settled: the reply stopped streaming, so nothing new is coming.
     await waitFor(() => expect(document.querySelector(".bubble.assistant.streaming")).toBeNull());
-    await waitFor(() => expect(screen.getByRole("button", { name: "New chat" })).toBeEnabled());
+    await waitFor(() => expect(screen.getByRole("button", { name: "Start new chat" })).toBeEnabled());
+    // Let any settle rAF from the finished turn drain before watching Collapse/Expand.
+    await act(async () => {
+      await new Promise((done) => setTimeout(done, 40));
+    });
     // jsdom draws nothing, so it has no scrollIntoView; the log calls it when there is one.
     const scroll = vi.fn();
     Element.prototype.scrollIntoView = scroll;
@@ -957,8 +992,8 @@ describe("Chat", () => {
     finish();
 
     api.sendChat.mockResolvedValue("end_turn");
-    await waitFor(() => expect(screen.getByRole("button", { name: "New chat" })).toBeEnabled());
-    await userEvent.click(screen.getByRole("button", { name: "New chat" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Start new chat" })).toBeEnabled());
+    await userEvent.click(screen.getByRole("button", { name: "Start new chat" }));
     holdTurn();
     const next = await startTurn("second");
     expect(next).not.toBe(id);
@@ -1231,7 +1266,7 @@ describe("Chat", () => {
     expect(await screen.findByText(ASK_TRACKED)).toBeInTheDocument();
   });
 
-  it("a reply's follow-ups join the row under the box, and a tap sends one in its reply's mode", async () => {
+  it("a reply's follow-ups join the QuickChips strip, and a tap sends one in its reply's mode", async () => {
     let finish = holdTurn();
     render(<Chat onOpenSettings={() => {}} />);
     const id = await startTurn("the build failed");
@@ -1252,7 +1287,12 @@ describe("Chat", () => {
       within(row)
         .getAllByRole("button")
         .filter((b) => !b.getAttribute("aria-label")?.startsWith("Hide"));
-    expect(taps().map((b) => b.textContent)).toEqual(["Fix the cause", "Add a test", "Explain it"]);
+    expect(taps().map((b) => b.textContent)).toEqual([
+      "Fix the cause",
+      "Add a test",
+      "Explain it",
+      "Fourth",
+    ]);
     expect(taps()[0]).toHaveAttribute("title", "Why this? Suggested in the reply  (Alt+1)");
     finish = holdTurn();
     await userEvent.click(within(row).getByRole("button", { name: "Fix the cause" }));
@@ -1903,6 +1943,33 @@ describe("Chat", () => {
     expect(report.compareDocumentPosition(reply) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 
+  it("batches text chunks that arrive before one animation frame into one bubble update", async () => {
+    const frames: FrameRequestCallback[] = [];
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      frames.push(cb);
+      return frames.length;
+    });
+    vi.spyOn(window, "cancelAnimationFrame").mockImplementation((id) => {
+      frames[id - 1] = () => {};
+    });
+
+    const finish = holdTurn();
+    render(<Chat onOpenSettings={() => {}} />);
+    const id = await startTurn("batch me");
+    // Scroll/layout may have queued frames during mount; only count stream frames.
+    const before = frames.length;
+    emit(id, { kind: "text", text: "one" });
+    emit(id, { kind: "text", text: "two" });
+    emit(id, { kind: "text", text: "three" });
+    expect(screen.queryByText("onetwothree")).toBeNull();
+    expect(frames.length - before).toBe(1);
+    act(() => {
+      frames[frames.length - 1]?.(performance.now());
+    });
+    expect(await screen.findByText("onetwothree")).toBeInTheDocument();
+    finish();
+  });
+
   it("a turn's end retires its own cards but leaves a helper's question open", async () => {
     const finish = holdTurn();
     render(<Chat onOpenSettings={() => {}} />);
@@ -1938,12 +2005,13 @@ describe("Chat", () => {
     expect(openSettings).toHaveBeenCalledTimes(1);
   });
 
-  it("New chat closes the old conversation and starts a fresh one", async () => {
+  it("Start new chat closes the old conversation and starts a fresh one without a duplicate composer New chat button", async () => {
     api.sendChat.mockResolvedValue("end_turn");
     render(<Chat onOpenSettings={() => {}} />);
+    expect(screen.queryByRole("button", { name: "New chat" })).toBeNull();
     const first = await startTurn("one");
     const fresh = () =>
-      screen.getByRole("button", { name: "New chat" });
+      screen.getByRole("button", { name: "Start new chat" });
     await waitFor(() => expect(fresh()).toBeEnabled());
 
     await userEvent.click(fresh());
@@ -2016,6 +2084,69 @@ describe("Chat", () => {
     expect(screen.getByRole("log")).toHaveFocus();
   });
 
+  it("an elicit card announces the question in a polite live region", async () => {
+    holdTurn();
+    render(<Chat onOpenSettings={() => {}} />);
+    await waitFor(() => expect(api.getSettings).toHaveBeenCalled());
+    const id = await startTurn("deploy it");
+    const live = screen.getByRole("status", { name: NEEDS_YOU_ANNOUNCE_LABEL });
+    expect(live).toHaveAttribute("aria-live", "polite");
+    expect(live).toHaveTextContent("");
+    emit(id, {
+      kind: "elicit",
+      id: "ask-deploy",
+      server: "Question",
+      message: "Run PowerShell on which deployment?",
+      mode: "form",
+      url: "",
+      fieldName: null,
+      fieldTitle: "Deployment plan",
+      secret: false,
+      options: [
+        { label: "Staging", description: "", recommended: false },
+        { label: "Prod", description: "", recommended: false },
+      ],
+    });
+    await waitFor(() =>
+      expect(live).toHaveTextContent("Needs you: Question: Deployment plan"),
+    );
+    expect(screen.getByRole("group", { name: `${PRODUCT_NAME} asks` })).toBeVisible();
+  });
+
+  it("a Needs-you confirm announces in a polite live region", async () => {
+    holdTurn();
+    render(<Chat onOpenSettings={() => {}} />);
+    await waitFor(() => expect(api.getSettings).toHaveBeenCalled());
+    const id = await startTurn("run the walkthrough");
+    const live = screen.getByRole("status", { name: NEEDS_YOU_ANNOUNCE_LABEL });
+    expect(live).toHaveTextContent("");
+    emit(id, {
+      kind: "heavySkillConfirm",
+      id: "hs-announce",
+      skill: "qa-walkthrough",
+      prompt: "/qa-walkthrough src/",
+      bestLocal: "local:gpt-oss:20b",
+      reason: "weak local model",
+      cloudModel: null,
+    });
+    await waitFor(() =>
+      expect(live).toHaveTextContent("Needs you: Confirm: qa-walkthrough"),
+    );
+  });
+
+  it("an ordinary streaming reply does not fire the Needs-you announcement", async () => {
+    holdTurn();
+    render(<Chat onOpenSettings={() => {}} />);
+    await waitFor(() => expect(api.getSettings).toHaveBeenCalled());
+    const id = await startTurn("say hello");
+    const live = screen.getByRole("status", { name: NEEDS_YOU_ANNOUNCE_LABEL });
+    expect(live).toHaveTextContent("");
+    emit(id, { kind: "text", text: "Hello there." });
+    emit(id, { kind: "text", text: " More words." });
+    expect(await screen.findByText("Hello there. More words.")).toBeVisible();
+    expect(live).toHaveTextContent("");
+  });
+
   describe("model badge on the page", () => {
     const QWEN = { model: "qwen3-coder-30b-a3b-heretic-q4_k_m", text: "Qwen3-Coder 30B-A3B" };
     const GROK = { model: "grok-4.7", text: "Grok 4.7" };
@@ -2078,8 +2209,8 @@ describe("Chat", () => {
       const first = await answer("Message", "one", 1, QWEN);
       await answer("Message", "two", 2, QWEN);
       expect(onPage()).toEqual(["reply:Reply 1.", "badge:Qwen3-Coder 30B-A3B", "reply:Reply 2."]);
-      await waitFor(() => expect(screen.getByRole("button", { name: "New chat" })).toBeEnabled());
-      await userEvent.click(screen.getByRole("button", { name: "New chat" }));
+      await waitFor(() => expect(screen.getByRole("button", { name: "Start new chat" })).toBeEnabled());
+      await userEvent.click(screen.getByRole("button", { name: "Start new chat" }));
       const next = await answer("Message", "three", 3, QWEN);
       expect(next).not.toBe(first);
       expect(onPage()).toEqual(["reply:Reply 3.", "badge:Qwen3-Coder 30B-A3B"]);
@@ -2105,6 +2236,12 @@ describe("applyEvent", () => {
       "Hey there.",
       "Rough week, sorry you're sick.",
     ]);
+  });
+
+  it("does not collapse a mid-stream append that lacks . ! ?", () => {
+    let items: Item[] = [{ kind: "assistant", text: "haha", streaming: true }];
+    items = applyEvent(items, { kind: "text", text: "haha" });
+    expect(items).toEqual([{ kind: "assistant", text: "hahahaha", streaming: true }]);
   });
 
   it("drops a failed draft so one bubble shows only the final attempt", () => {
@@ -2454,6 +2591,68 @@ describe("applyEvent", () => {
     expect(screen.queryByRole("region", { name: "Sign in" })).toBeNull();
   });
 
+  it("signed out with a local model set up, nothing asks for a sign-in", async () => {
+    api.getSettings.mockResolvedValue({ ...SETTINGS, hasApiKey: false });
+    api.getLocalAi.mockResolvedValue(localAi("Normal", true));
+    render(<Chat onOpenSettings={() => {}} grokSignIn />);
+    expect(await screen.findByText(CHAT_EMPTY)).toBeVisible();
+    await waitFor(() => expect(api.getLocalAi).toHaveBeenCalled());
+    expect(screen.queryByRole("region", { name: "Sign in" })).toBeNull();
+    expect(screen.queryByRole("region", { name: "Get started" })).toBeNull();
+  });
+
+  it("signed out with no local model yet, one calm card offers the picked model first", async () => {
+    api.getSettings.mockResolvedValue({ ...SETTINGS, hasApiKey: false });
+    api.getLocalAi.mockResolvedValue(localAi("Not set up", true));
+    const onSignIn = vi.fn();
+    const onOpenSection = vi.fn();
+    render(
+      <Chat onOpenSettings={() => {}} onSignIn={onSignIn} onOpenSection={onOpenSection} grokSignIn />,
+    );
+    const card = await screen.findByRole("region", { name: "Get started" });
+    expect(card).toHaveTextContent("Chat with a model on this computer");
+    expect(card).toHaveTextContent(
+      `${PRODUCT_NAME} can set up Qwen Small (2.1 GB), picked to fit this computer. ` +
+        "No account needed. It runs on this computer and stays private.",
+    );
+    expect(within(card).getAllByRole("button").map((b) => b.textContent)).toEqual([
+      "Set up a local model",
+      "sign in with Grok",
+      "add an API key",
+      "Not now",
+    ]);
+    expect(screen.queryByRole("region", { name: "Sign in" })).toBeNull();
+    await userEvent.click(within(card).getByRole("button", { name: "Set up a local model" }));
+    expect(onOpenSection).toHaveBeenCalledWith("localAi");
+    await userEvent.click(within(card).getByRole("button", { name: "sign in with Grok" }));
+    expect(onSignIn).toHaveBeenCalledTimes(1);
+  });
+
+  it("Not now dismisses the suggestion for good, and a new chat does not bring it back", async () => {
+    api.getSettings.mockResolvedValue({ ...SETTINGS, hasApiKey: false });
+    api.getLocalAi.mockResolvedValue(localAi("Off", false));
+    const { unmount } = render(<Chat onOpenSettings={() => {}} />);
+    const card = await screen.findByRole("region", { name: "Get started" });
+    await userEvent.click(within(card).getByRole("button", { name: "Not now" }));
+    expect(await screen.findByText(CHAT_EMPTY)).toBeVisible();
+    expect(screen.queryByRole("region", { name: "Get started" })).toBeNull();
+    expect(localStorage.getItem(DISMISSED_KEY)).toBe("1");
+    unmount();
+    render(<Chat onOpenSettings={() => {}} />);
+    expect(await screen.findByText(CHAT_EMPTY)).toBeVisible();
+    await waitFor(() => expect(api.getLocalAi).toHaveBeenCalledTimes(2));
+    expect(screen.queryByRole("region", { name: "Get started" })).toBeNull();
+  });
+
+  it("while the local model is still being read, the chat shows no sign-in nag", async () => {
+    api.getSettings.mockResolvedValue({ ...SETTINGS, hasApiKey: false });
+    api.getLocalAi.mockReturnValue(new Promise(() => {}));
+    render(<Chat onOpenSettings={() => {}} grokSignIn />);
+    expect(await screen.findByText(CHAT_EMPTY)).toBeVisible();
+    expect(screen.queryByRole("region", { name: "Sign in" })).toBeNull();
+    expect(screen.queryByRole("region", { name: "Get started" })).toBeNull();
+  });
+
   it("signed out on the web app, it says to sign in on the computer", async () => {
     api.getSettings.mockResolvedValue({ ...SETTINGS, hasApiKey: false });
     render(<Chat onOpenSettings={() => {}} remote />);
@@ -2531,6 +2730,51 @@ describe("Chat history", () => {
       { kind: "tools", text: "read_file, web_search" },
       { kind: "assistant", text: "Try **blue**.", streaming: false },
     ]);
+  });
+
+  it("hides cabin-note and discarded stubs, and rewrites raw MCP ids", () => {
+    const leaked: Transcript = {
+      ...SAVED,
+      lines: [
+        { role: "user", text: "attach the file" },
+        {
+          role: "user",
+          text: "<cabin-note>\nRedirect: the last several steps did no new work\n</cabin-note>",
+        },
+        { role: "assistant", text: "(previous attempt discarded)" },
+        {
+          role: "assistant",
+          text: "switching to notion__notion-get-self",
+        },
+      ],
+    };
+    expect(itemsFrom(leaked)).toEqual([
+      { kind: "user", text: "attach the file" },
+      { kind: "assistant", text: "switching to Get self", streaming: false },
+    ]);
+  });
+
+  it("replaces leaked stall Blocked harness text with a friendly line", () => {
+    const harness =
+      "Blocked after 5 recovery attempts: tool web_search failed twice with `Web search found no source that answered`. Tell the user exactly what is blocked and what is needed to continue.";
+    const leaked: Transcript = {
+      ...SAVED,
+      lines: [
+        { role: "user", text: "why are my headphones distorted" },
+        { role: "assistant", text: harness },
+      ],
+    };
+    const items = itemsFrom(leaked);
+    expect(items).toEqual([
+      { kind: "user", text: "why are my headphones distorted" },
+      {
+        kind: "assistant",
+        text: "I hit a wall on that step and couldn't finish. Try a different approach, or ask again with more detail.",
+        streaming: false,
+      },
+    ]);
+    expect(JSON.stringify(items)).not.toContain("Tell the user exactly what is blocked");
+    expect(JSON.stringify(items)).not.toContain("Blocked after 5 recovery attempts");
   });
 
   it("turns a saved thought into a thought above the reply, open or folded as the chat starts", async () => {
@@ -3058,7 +3302,7 @@ describe("Chat steering", () => {
 
   it("in a casual Hangout chat a follow-up typed during a reply steers that same reply", async () => {
     render(<Chat onOpenSettings={() => {}} />);
-    expect(await screen.findByRole("group", { name: "Hangout mode" })).toBeVisible();
+    expect(screen.queryByRole("group", { name: "Hangout mode" })).toBeNull();
     await steerMidTurn("Message", "haha ok and the tests too", "Got it, I'll fold that in after this step");
   });
 
@@ -3387,6 +3631,8 @@ describe("Chat activity density", () => {
     api.getSettings.mockReset().mockResolvedValue(SETTINGS);
     api.getStartChat.mockReset().mockResolvedValue(null);
     api.steerChat.mockReset().mockResolvedValue(true);
+    api.quickChips.mockReset().mockResolvedValue([]);
+    api.chipOutcome.mockReset().mockResolvedValue(true);
     api.handler = null;
     localStorage.clear();
   });
@@ -3407,20 +3653,16 @@ describe("Chat activity density", () => {
     return { id, finish };
   }
 
-  function pick(label: string) {
-    return userEvent.selectOptions(screen.getByRole("combobox", { name: "Activity log" }), label);
+  async function setDensity(mode: string) {
+    localStorage.setItem("shell.activityDensity", mode);
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent("shell-activity-density", { detail: mode }));
+    });
   }
 
-  it("offers exactly the four modes and starts on Show all", async () => {
+  it("chat header has no Activity log select", () => {
     render(<Chat onOpenSettings={() => {}} />);
-    const select = screen.getByRole("combobox", { name: "Activity log" });
-    expect(within(select).getAllByRole("option").map((o) => o.textContent)).toEqual([
-      "Show all",
-      "Hide successful",
-      "Hide all",
-      "Zen",
-    ]);
-    expect(select).toHaveValue("all");
+    expect(screen.queryByRole("combobox", { name: "Activity log" })).toBeNull();
   });
 
   it("Show all keeps the prompt, the intermediate message, the tool group and the reply", async () => {
@@ -3433,7 +3675,7 @@ describe("Chat activity density", () => {
 
   it("Hide successful keeps the running and the failed tool and drops the finished one", async () => {
     await turnWithTools();
-    await pick("Hide successful");
+    await setDensity("hide-successful");
     expect(screen.getByText("Used 2 tools")).toBeVisible();
     await userEvent.click(screen.getByRole("button", { name: "Expand" }));
     expect(screen.getByText("grep_files")).toBeVisible();
@@ -3447,7 +3689,7 @@ describe("Chat activity density", () => {
     render(<Chat onOpenSettings={() => {}} />);
     const id = await startTurn("quiet");
     emit(id, { kind: "tool", id: "t1", title: "read_file", status: "completed", detail: "" });
-    await pick("Hide successful");
+    await setDensity("hide-successful");
     expect(document.querySelector('[data-role="tools"]')).toBeNull();
     emit(id, { kind: "done", stop: "end_turn" });
     finish();
@@ -3456,10 +3698,12 @@ describe("Chat activity density", () => {
   it("Hide all drops every tool card, shows Thinking while the turn runs and clears it at the end", async () => {
     const { id, finish } = await turnWithTools();
     emit(id, { kind: "tool", id: "t-last", title: "list_dir", status: "running", detail: "" });
-    await pick("Hide all");
+    await setDensity("hide-all");
     expect(document.querySelector('[data-role="tools"]')).toBeNull();
     expect(document.querySelector(".card.tool")).toBeNull();
-    expect(screen.getByRole("status")).toHaveTextContent("Thinking…");
+    expect(
+      screen.getAllByRole("status").some((el) => (el.textContent || "").includes("Thinking…")),
+    ).toBe(true);
     emit(id, { kind: "done", stop: "end_turn" });
     finish();
     await waitFor(() => expect(screen.queryByText("Thinking…")).toBeNull());
@@ -3470,7 +3714,7 @@ describe("Chat activity density", () => {
     const { id, finish } = await turnWithTools();
     emit(id, { kind: "done", stop: "end_turn" });
     finish();
-    await pick("Zen");
+    await setDensity("zen");
     expect(screen.getByText("do things")).toBeVisible();
     expect(screen.getByText("All finished.")).toBeVisible();
     expect(screen.queryByText("Looking around.")).toBeNull();
@@ -3491,7 +3735,7 @@ describe("Chat activity density", () => {
     emit(id, { kind: "text", text: "Second answer." });
     emit(id, { kind: "done", stop: "end_turn" });
     finish();
-    await pick("Zen");
+    await setDensity("zen");
     expect(screen.getByText("initial task")).toBeVisible();
     expect(screen.getByText("First answer.")).toBeVisible();
     expect(screen.getByText("also check tests")).toBeVisible();
@@ -3501,12 +3745,100 @@ describe("Chat activity density", () => {
   });
 
   it("the chosen mode is stored and read back after a restart", async () => {
-    const first = render(<Chat onOpenSettings={() => {}} />);
-    await pick("Zen");
-    expect(localStorage.getItem("shell.activityDensity")).toBe("zen");
-    first.unmount();
+    localStorage.setItem("shell.activityDensity", "zen");
     render(<Chat onOpenSettings={() => {}} />);
-    expect(screen.getByRole("combobox", { name: "Activity log" })).toHaveValue("zen");
+    expect(screen.queryByRole("combobox", { name: "Activity log" })).toBeNull();
+    expect(localStorage.getItem("shell.activityDensity")).toBe("zen");
+  });
+
+  it("ignores Enter during IME composition in composer and find bar", async () => {
+    api.getStartChat.mockResolvedValue({
+      id: "shell-ime",
+      title: "ime",
+      lines: [
+        { role: "user", text: "match one" },
+        { role: "assistant", text: "match two" },
+      ],
+      earlier: 0,
+    });
+    render(<Chat onOpenSettings={() => {}} />);
+    await screen.findByText("match two");
+
+    const composer = screen.getByLabelText("Message");
+    await userEvent.type(composer, "nihongo");
+    fireEvent.keyDown(composer, { key: "Enter", isComposing: true });
+    fireEvent.keyDown(composer, { key: "Enter", keyCode: 229 });
+    expect(api.sendChat).not.toHaveBeenCalled();
+
+    await userEvent.keyboard("{Control>}f{/Control}");
+    const findInput = screen.getByRole("textbox", { name: "Find in this chat" });
+    await userEvent.type(findInput, "match");
+    const bar = screen.getByRole("search", { name: "Find in chat" });
+    expect(bar).toHaveTextContent("2 of 2");
+    fireEvent.keyDown(findInput, { key: "Enter", isComposing: true });
+    fireEvent.keyDown(findInput, { key: "Enter", keyCode: 229 });
+    expect(bar).toHaveTextContent("2 of 2");
+  });
+
+  it("shows Undoing… on SendHoldBar while Undo is pending", async () => {
+    const finish = holdTurn();
+    let resolveUndo: () => void = () => {};
+    api.undoSendHold.mockImplementationOnce(() => new Promise<void>((r) => (resolveUndo = r)));
+    render(<Chat onOpenSettings={() => {}} />);
+    const id = await startTurn("send email");
+    emit(id, { kind: "sendHold", id: "sh-1", label: "Mail to team", seconds: 5, state: "holding" });
+
+    const undo = await screen.findByRole("button", { name: "Undo" });
+    await userEvent.click(undo);
+    expect(api.undoSendHold).toHaveBeenCalledWith("sh-1");
+    expect(screen.getByRole("button", { name: "Undoing…" })).toBeDisabled();
+
+    emit(id, { kind: "sendHold", id: "sh-1", label: "Mail to team", seconds: 5, state: "undone" });
+    resolveUndo();
+    expect(await screen.findByText("Undone. Nothing was sent.")).toBeVisible();
+    emit(id, { kind: "done", stop: "end_turn" });
+    finish();
+  });
+
+  it("truncates long tool output with Show more and pretty-prints JSON in preview and expanded views", async () => {
+    const longBody = `${"x".repeat(TOOL_DETAIL_CHAR_CAP + 40)}TAIL_MARKER_END`;
+    const { unmount } = render(
+      <ToolCard title="read_file" status="completed" detail={longBody} />,
+    );
+    const pre1 = document.querySelector(".card-detail") as HTMLElement;
+    expect(pre1.textContent).not.toContain("TAIL_MARKER_END");
+    expect(pre1.textContent?.endsWith("…")).toBe(true);
+    const showMore1 = screen.getByRole("button", { name: "Show more" });
+    expect(showMore1).toHaveAttribute("aria-expanded", "false");
+    await userEvent.click(showMore1);
+    expect(pre1.textContent).toBe(longBody);
+    expect(screen.getByRole("button", { name: "Show less" })).toHaveAttribute("aria-expanded", "true");
+    unmount();
+
+    const minifiedJson = JSON.stringify({
+      alpha: 1,
+      beta: "two",
+      gamma: true,
+      delta: [10, 20],
+      epsilon: "five",
+      zeta: "six",
+      eta: "seven",
+      theta: "eight",
+      iota: "nine",
+      kappa: "ten",
+    });
+    const prettyJson = formatToolDetail(minifiedJson);
+    expect(prettyJson).toContain('\n  "alpha": 1,');
+    expect(previewToolDetail(prettyJson).truncated).toBe(true);
+
+    render(<ToolCard title="fetch_json" status="completed" detail={minifiedJson} />);
+    const pre2 = document.querySelector(".card-detail") as HTMLElement;
+    // Preview is pretty-printed (indented keys and newlines), not minified.
+    expect(pre2.textContent).toContain('\n  "alpha": 1,');
+    expect(pre2.textContent).not.toContain('"kappa"');
+    await userEvent.click(screen.getByRole("button", { name: "Show more" }));
+    expect(pre2.textContent).toBe(prettyJson);
+    expect(pre2.textContent).toContain('\n  "kappa": "ten"');
   });
 
   it("ignores Enter during IME composition in composer and find bar", async () => {

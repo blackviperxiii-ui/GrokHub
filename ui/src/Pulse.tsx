@@ -1,3 +1,4 @@
+import { errorText } from "./errorText";
 import { Fragment, useCallback, useEffect, useEffectEvent, useRef, useState } from "react";
 import {
   getFeedPrompt,
@@ -21,13 +22,19 @@ import {
   type PulsePage,
   type PulseReviewDone,
 } from "./api";
+import { copyText } from "./features/clipboard/copyText";
+import { dialogOpen } from "./chatKeys";
+import { externalUrlOk, openExternal } from "./external";
 import { FeedCard, IdeaRow, SkeletonRows } from "./FeedCard";
 import { SavedPage } from "./SavedPage";
 import { FixWindow } from "./PulseFix";
 import { LiveWindow } from "./PulseLive";
+import { startPoll } from "./features/poll/startPoll";
 import { PageShell } from "./LayoutPrimitives";
+import { reducedMotion } from "./rubberBand";
+import { Shortcuts } from "./Shortcuts";
 import { StatusLine, useModalFocus, useNote } from "./ui";
-import "./Workboard.css";
+import "./features/workboard/Workboard.css";
 
 export const FEED_EMPTY = "No posts yet. Add interests to tell me what your feed should cover.";
 export const IDEAS_EMPTY = "Nothing for you yet. I'll add one when I spot something worth doing.";
@@ -53,6 +60,36 @@ export const LOAD_RETRY_MS = 5000;
 /** After a save, how often and how many times to look for the new post. */
 const POLL_MS = 4000;
 const POLL_TRIES = 8;
+
+/** Keyboard shortcuts listed by the Pulse `?` shortcut sheet. */
+export const PULSE_SHORTCUTS: readonly { keys: string; action: string }[] = [
+  { keys: "j", action: "Next post" },
+  { keys: "k", action: "Previous post" },
+  { keys: "Enter", action: "Open or collapse post" },
+  { keys: "l", action: "Like or unlike post" },
+  { keys: "s", action: "Save post" },
+  { keys: "?", action: "This sheet" },
+  { keys: "Esc", action: "Close this sheet" },
+];
+
+/** True when `target` is a text field or editable element where single-key shortcuts must not fire. */
+function isTypingTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof Element)) return false;
+  if (target instanceof HTMLElement && target.isContentEditable) return true;
+  return Boolean(
+    target.closest("input, textarea, select, [contenteditable]:not([contenteditable='false'])"),
+  );
+}
+
+/** True when `target` is a control whose own Enter action should run instead of opening a card. */
+function isInteractiveTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof Element)) return false;
+  return Boolean(
+    target.closest(
+      "a, button, input, textarea, select, summary, video, [role='button'], [role='menuitem'], [role='link'], [role='tab'], [role='option']",
+    ),
+  );
+}
 
 type Tab = "feed" | "ideas" | "saved";
 
@@ -84,10 +121,10 @@ function Instructions({ onClose, onSaved }: { onClose: () => void; onSaved: () =
       (p) => {
         if (!live) return;
         setError(null);
-        setText((now) => now ?? p.text);
+        setText((now) => now ?? p?.text ?? "");
       },
       (err) => {
-        if (live) setError(String(err));
+        if (live) setError(errorText(err));
       },
     );
     return () => {
@@ -110,7 +147,7 @@ function Instructions({ onClose, onSaved }: { onClose: () => void; onSaved: () =
       await saveFeedPrompt(text);
       onSaved();
     } catch (err) {
-      setError(String(err));
+      setError(errorText(err));
     } finally {
       setSaving(false);
     }
@@ -243,7 +280,10 @@ export function Pulse({
   const { note, ok, fail, clear } = useNote();
   const [busy, setBusy] = useState(false);
   const [editing, setEditing] = useState(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [paged, setPaged] = useState(PAGE_SIZE);
+  const [selected, setSelected] = useState<{ id: string; index: number } | null>(null);
+  const [openById, setOpenById] = useState<Record<string, boolean>>({});
   /** The PC health idea whose options window is open. */
   const [fixing, setFixing] = useState<PulseIdea | null>(null);
   /** A Live offer's checklist dialog. */
@@ -324,16 +364,15 @@ export function Pulse({
 
   // New posts land in the background; look once a minute while Pulse is open.
   useEffect(() => {
-    const every = setInterval(() => {
-      if (acting.current || document.visibilityState === "hidden") return;
+    return startPoll(() => {
+      if (acting.current) return;
       getPulse().then(
         (next) => {
           if (!acting.current) landed(next);
         },
         () => {},
       );
-    }, REFRESH_MS);
-    return () => clearInterval(every);
+    }, { intervalMs: REFRESH_MS });
   }, [landed]);
 
   const total = page?.feed.length ?? 0;
@@ -351,8 +390,51 @@ export function Pulse({
     return () => seen.disconnect();
   }, [more, shown]);
 
-  const dwellIds = (page?.feed.slice(0, shown) ?? []).map((p) => p.id).join(",");
+  const visibleFeed = page?.feed.slice(0, shown) ?? [];
+  const activeIndex = (() => {
+    if (!selected || visibleFeed.length === 0) return -1;
+    const exact = visibleFeed.findIndex((p) => p.id === selected.id);
+    if (exact >= 0) return exact;
+    return Math.min(selected.index, visibleFeed.length - 1);
+  })();
+  const activePost = activeIndex >= 0 ? visibleFeed[activeIndex] : null;
+  const tabStopIndex = activeIndex >= 0 ? activeIndex : 0;
+
+  const dwellIds = visibleFeed.map((p) => p.id).join(",");
   useFeedDwell(feedList, dwellIds, tab === "feed" && page !== null);
+
+  function focusCard(id: string) {
+    const list = feedList.current;
+    if (!list) return;
+    const el = Array.from(list.children).find(
+      (child): child is HTMLElement => child instanceof HTMLElement && child.dataset.cardId === id,
+    );
+    if (!el) return;
+    el.focus({ preventScroll: true });
+    if (typeof el.scrollIntoView === "function") {
+      el.scrollIntoView({ block: "nearest", behavior: reducedMotion() ? "auto" : "smooth" });
+    }
+  }
+
+  function togglePostOpen(post: { id: string; review?: string }) {
+    setOpenById((prev) => ({
+      ...prev,
+      [post.id]: !(prev[post.id] ?? Boolean(post.review)),
+    }));
+  }
+
+  function activatePost(post: PulsePage["feed"][number]) {
+    const hasMore = Boolean(post.more || post.why) || post.images.length > 1;
+    if (hasMore) {
+      togglePostOpen(post);
+    } else if (externalUrlOk(post.link)) {
+      void openExternal(post.link).catch((err) => fail(err));
+      void pulseAct(post.id, "opened").catch(() => {});
+    } else if (post.model && onOpenModel) {
+      onOpenModel(post.model);
+      void pulseAct(post.id, "opened").catch(() => {});
+    }
+  }
 
   async function act(id: string, what: PulseAct, done?: string) {
     setBusy(true);
@@ -399,7 +481,7 @@ export function Pulse({
   function copyIssue(id: string) {
     pulseReviewIssue(id)
       .then(async ({ text, copied }) => {
-        await navigator.clipboard.writeText(text);
+        if (!(await copyText(text))) throw new Error("Can't copy here");
         ok(copied);
       })
       .catch(fail);
@@ -482,6 +564,70 @@ export function Pulse({
 
   const ideaCount = page?.ideas.reduce((n, g) => n + g.ideas.length, 0) ?? 0;
 
+  const onFeedKey = useEffectEvent((event: KeyboardEvent) => {
+    if (tab !== "feed") return;
+    const list = feedList.current;
+    if (!list || list.closest("[hidden]")) return;
+    if (event.defaultPrevented) return;
+    if (event.isComposing || event.keyCode === 229) return;
+    if (isTypingTarget(event.target)) return;
+
+    if (event.key === "?" && !event.ctrlKey && !event.metaKey && !event.altKey) {
+      if (!shortcutsOpen && (editing || fixing !== null || live !== null || dialogOpen())) return;
+      event.preventDefault();
+      setShortcutsOpen((o) => !o);
+      return;
+    }
+
+    if (shortcutsOpen || editing || fixing !== null || live !== null || dialogOpen()) return;
+    if (event.target instanceof Element && event.target.closest('[role="menu"]')) return;
+    if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
+
+    const key = event.key.toLowerCase();
+    if (key === "j" || key === "k") {
+      if (visibleFeed.length === 0) return;
+      event.preventDefault();
+      const step = key === "j" ? 1 : -1;
+      const nextIndex =
+        activeIndex < 0 ? 0 : Math.min(Math.max(activeIndex + step, 0), visibleFeed.length - 1);
+      const nextPost = visibleFeed[nextIndex];
+      if (!nextPost) return;
+      if (nextIndex >= visibleFeed.length - 1 && more) {
+        setPaged((n) => n + PAGE_SIZE);
+      }
+      setSelected({ id: nextPost.id, index: nextIndex });
+      focusCard(nextPost.id);
+      return;
+    }
+
+    if (event.key === "Enter") {
+      if (isInteractiveTarget(event.target) || !activePost) return;
+      event.preventDefault();
+      activatePost(activePost);
+      return;
+    }
+
+    if (key === "l") {
+      if (!activePost || busy) return;
+      event.preventDefault();
+      void act(activePost.id, activePost.loved ? "unlove" : "love");
+      return;
+    }
+
+    if (key === "s") {
+      if (!activePost || busy || !activePost.save || activePost.saved) return;
+      event.preventDefault();
+      void act(activePost.id, "save", "Saved. It's on the Saved page.");
+    }
+  });
+
+  useEffect(() => {
+    if (tab !== "feed") return;
+    const onKeyDown = (event: KeyboardEvent) => onFeedKey(event);
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [tab]);
+
   return (
     <PageShell className="pulse" aria-label="Pulse">
       <div className="pulse-head">
@@ -508,27 +654,39 @@ export function Pulse({
           </button>
         </div>
         {tab === "feed" && (
-          <button
-            type="button"
-            className="quiet icon-button pulse-instructions-btn"
-            aria-label="Edit feed instructions"
-            title="Edit feed instructions"
-            aria-expanded={editing}
-            onClick={() => setEditing((e) => !e)}
-          >
-            <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
-              <path
-                d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12M20 18h0"
-                stroke="currentColor"
-                strokeWidth="2"
-                strokeLinecap="round"
-                fill="none"
-              />
-              <circle cx="16" cy="6" r="2" stroke="currentColor" strokeWidth="2" fill="none" />
-              <circle cx="10" cy="12" r="2" stroke="currentColor" strokeWidth="2" fill="none" />
-              <circle cx="18" cy="18" r="2" stroke="currentColor" strokeWidth="2" fill="none" />
-            </svg>
-          </button>
+          <div className="pulse-head-actions">
+            <button
+              type="button"
+              className="quiet icon-button pulse-shortcuts-btn"
+              aria-label="Keyboard shortcuts"
+              title="Keyboard shortcuts (?)"
+              aria-expanded={shortcutsOpen}
+              onClick={() => setShortcutsOpen((o) => !o)}
+            >
+              ?
+            </button>
+            <button
+              type="button"
+              className="quiet icon-button pulse-instructions-btn"
+              aria-label="Edit feed instructions"
+              title="Edit feed instructions"
+              aria-expanded={editing}
+              onClick={() => setEditing((e) => !e)}
+            >
+              <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
+                <path
+                  d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12M20 18h0"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                  fill="none"
+                />
+                <circle cx="16" cy="6" r="2" stroke="currentColor" strokeWidth="2" fill="none" />
+                <circle cx="10" cy="12" r="2" stroke="currentColor" strokeWidth="2" fill="none" />
+                <circle cx="18" cy="18" r="2" stroke="currentColor" strokeWidth="2" fill="none" />
+              </svg>
+            </button>
+          </div>
         )}
       </div>
       {editing && tab === "feed" && (
@@ -551,13 +709,23 @@ export function Pulse({
       )}
       {tab === "saved" && <SavedPage onError={fail} onClear={clear} />}
       {tab === "feed" && (
-        <ul className="rows feed" aria-busy={page === null && !loadFailed} ref={feedList}>
+        <ul
+          className="rows feed"
+          aria-label="Pulse feed"
+          aria-busy={page === null && !loadFailed}
+          ref={feedList}
+        >
           {page === null && !note && !loadFailed && <SkeletonRows />}
-          {page?.feed.slice(0, shown).map((post, i) => (
+          {visibleFeed.map((post, i) => (
             <Fragment key={post.id}>
               <FeedCard
                 post={post}
                 busy={busy}
+                tabIndex={i === tabStopIndex ? 0 : -1}
+                selected={i === activeIndex}
+                open={openById[post.id] ?? Boolean(post.review)}
+                onToggleOpen={() => togglePostOpen(post)}
+                onSelect={() => setSelected({ id: post.id, index: i })}
                 onLove={() => void act(post.id, post.loved ? "unlove" : "love")}
                 onDiscuss={() => void discuss(post.id)}
                 onDismiss={() => void act(post.id, "dismiss")}
@@ -664,6 +832,13 @@ export function Pulse({
             setLive(null);
             getPulse().then(setPage, () => {});
           }}
+        />
+      )}
+      {shortcutsOpen && (
+        <Shortcuts
+          title="Pulse keyboard shortcuts"
+          keys={PULSE_SHORTCUTS}
+          onClose={() => setShortcutsOpen(false)}
         />
       )}
     </PageShell>

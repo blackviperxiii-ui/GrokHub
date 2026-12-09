@@ -310,7 +310,7 @@ pub(crate) fn run_bin_raw(
     ms: u64,
 ) -> Result<std::process::Output, RunBinErr> {
     let program = resolve_bin(bin).unwrap_or_else(|| std::path::PathBuf::from(bin));
-    let mut child = std::process::Command::new(program)
+    let mut child = nyx_core::proc_util::command(program)
         .args(args)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -665,10 +665,7 @@ impl DesktopBackend for LiveBackend {
     fn list_monitors(&mut self) -> Result<Vec<nyx_core::desktop_mcp::MonitorGeom>, String> {
         self.ensure()?.list_monitors()
     }
-    fn screenshot(
-        &mut self,
-        monitor: &str,
-    ) -> Result<nyx_core::desktop_mcp::CapturedShot, String> {
+    fn screenshot(&mut self, monitor: &str) -> Result<nyx_core::desktop_mcp::CapturedShot, String> {
         self.ensure()?.screenshot(monitor)
     }
     fn move_abs(&mut self, x: i32, y: i32) -> Result<(), String> {

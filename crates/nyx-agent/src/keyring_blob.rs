@@ -426,6 +426,9 @@ mod tests {
             "xai-oauth",
             "shell-console-key",
             "code-secret:repo:DEPLOY_TOKEN",
+            "fleet-identity-key",
+            "fleet-peer-token:d-desk",
+            "fleet-cf-access:d-desk",
             "hub-join-token",
             "desktop-portal-restore",
             "learned-tier-key",
@@ -545,7 +548,9 @@ mod tests {
             Some("console-new")
         );
         delete_with_migration(&new, &legacy, "shell-console-key").unwrap();
-        assert!(get_with_migration(&new, &legacy, "shell-console-key").unwrap().is_none());
+        assert!(get_with_migration(&new, &legacy, "shell-console-key")
+            .unwrap()
+            .is_none());
         assert!(get(&legacy, "shell-console-key").unwrap().is_none());
     }
 }

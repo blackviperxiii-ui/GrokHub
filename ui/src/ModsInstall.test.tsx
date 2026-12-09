@@ -8,6 +8,9 @@ import type { ModRequested, ModSheet } from "./modsInstallApi";
 const api = vi.hoisted(() => ({ openUrl: vi.fn(() => Promise.resolve()) }));
 vi.mock("./api", () => api);
 
+const clip = vi.hoisted(() => ({ copyText: vi.fn(() => Promise.resolve(true)) }));
+vi.mock("./features/clipboard/copyText", () => clip);
+
 const inst = vi.hoisted(() => ({
   modsFiles: vi.fn(),
   modsInstalled: vi.fn(),
@@ -159,6 +162,8 @@ beforeEach(() => {
   });
   inst.modsPlanInstall.mockResolvedValue(INSTALL_SHEET);
   inst.modsConfirm.mockResolvedValue("Better Crops 1.0.0 is in. Uninstall puts every file back.");
+  api.openUrl.mockResolvedValue();
+  clip.copyText.mockResolvedValue(true);
 });
 
 describe("the install sheet", () => {
@@ -205,6 +210,45 @@ describe("the install sheet", () => {
     await user.click(files.getByRole("button", { name: "Download on Nexus Mods" }));
     expect(api.openUrl).toHaveBeenCalledWith("https://www.nexusmods.com/f/8");
     expect(inst.modsWaitForBrowser).toHaveBeenCalledWith("stardew", "nexus", "2100", "8");
+  });
+
+  it("rejected openUrl on browser download skips the wait, shows the link with Copy, and recovers on retry", async () => {
+    const user = userEvent.setup();
+    api.openUrl.mockRejectedValueOnce(new Error("No browser"));
+    clip.copyText.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    render(<Drawer />);
+    const files = within(await screen.findByRole("region", { name: "Files" }));
+    await user.click(files.getByRole("button", { name: "Download on Nexus Mods" }));
+    expect(api.openUrl).toHaveBeenCalledWith("https://www.nexusmods.com/f/8");
+    expect(inst.modsWaitForBrowser).not.toHaveBeenCalled();
+    const fallback = await files.findByRole("status");
+    expect(within(fallback).getByText("Couldn't open browser.")).toBeInTheDocument();
+    expect(within(fallback).getByText("https://www.nexusmods.com/f/8")).toBeInTheDocument();
+
+    await user.click(within(fallback).getByRole("button", { name: "Copy" }));
+    expect(clip.copyText).toHaveBeenCalledWith("https://www.nexusmods.com/f/8");
+    expect(await within(fallback).findByText("Couldn't copy.")).toBeInTheDocument();
+
+    await user.click(within(fallback).getByRole("button", { name: "Copy" }));
+    expect(await within(fallback).findByText("Copied.")).toBeInTheDocument();
+
+    await user.click(files.getByRole("button", { name: "Download on Nexus Mods" }));
+    await waitFor(() =>
+      expect(inst.modsWaitForBrowser).toHaveBeenCalledWith("stardew", "nexus", "2100", "8"),
+    );
+    expect(files.queryByText("Couldn't open browser.")).not.toBeInTheDocument();
+  });
+
+  it("unsubscribes onModsJob even when the component unmounts before subscribe resolves", async () => {
+    const unlisten = vi.fn();
+    let resolveSub: (fn: () => void) => void = () => {};
+    inst.onModsJob.mockReturnValueOnce(new Promise<() => void>((r) => (resolveSub = r)));
+    const { unmount } = render(<Drawer />);
+    await screen.findByRole("region", { name: "Files" });
+    unmount();
+    expect(unlisten).not.toHaveBeenCalled();
+    await act(async () => resolveSub(unlisten));
+    expect(unlisten).toHaveBeenCalledTimes(1);
   });
 
   it("shows why the plan failed", async () => {
@@ -263,6 +307,36 @@ describe("the drawer", () => {
     expect(drawer.getByText("Main file")).toBeInTheDocument();
     expect(drawer.queryByText("Nexus Mods lists no files for this mod.")).not.toBeInTheDocument();
     expect(drawer.queryByRole("button", { name: "Install" })).not.toBeInTheDocument();
+  });
+
+  it("shows the link with Copy when Open on source or Subscribe in Steam fails", async () => {
+    const user = userEvent.setup();
+    inst.modsFiles.mockResolvedValue({
+      files: [
+        {
+          id: "9",
+          name: "Workshop file",
+          line: "1.0.0 · Steam Workshop",
+          offer: { kind: "steam", url: "https://steamcommunity.com/sharedfiles/filedetails/?id=999" },
+          waiting: false,
+        },
+      ],
+      blocked: null,
+      needs: [],
+      about: "",
+      note: null,
+    });
+    api.openUrl.mockRejectedValue(new Error("No browser"));
+    render(<Drawer />);
+    const drawer = within(await screen.findByRole("complementary", { name: "Better Crops details" }));
+    await user.click(drawer.getByRole("button", { name: "Open on Nexus Mods" }));
+    expect(await drawer.findByText("https://www.nexusmods.com/stardewvalley/mods/2100")).toBeInTheDocument();
+    await user.click(drawer.getByRole("button", { name: "Subscribe in Steam" }));
+    expect(await drawer.findByText("https://steamcommunity.com/sharedfiles/filedetails/?id=999")).toBeInTheDocument();
+    const copyButtons = drawer.getAllByRole("button", { name: "Copy" });
+    expect(copyButtons).toHaveLength(2);
+    await user.click(copyButtons[1]);
+    expect(clip.copyText).toHaveBeenCalledWith("https://steamcommunity.com/sharedfiles/filedetails/?id=999");
   });
 });
 
@@ -441,5 +515,34 @@ describe("the Installed tab", () => {
       await screen.findByText("No mods found for this game yet. Mods Nyx Agent installs will list here too."),
     ).toBeInTheDocument();
     expect(inst.modsInstalled).toHaveBeenLastCalledWith("minecraft");
+  });
+
+  it("renders duplicate-name other mods with unique keys and falls back with Copy when Open rejects", async () => {
+    const user = userEvent.setup();
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      inst.modsInstalled.mockResolvedValue({
+        ours: [],
+        others: [
+          { name: "Shared Addon", detail: "1.0 MB, from Steam Workshop", link: "https://steamcommunity.com/sharedfiles/filedetails/?id=101" },
+          { name: "Shared Addon", detail: "2.0 MB, from Steam Workshop", link: "https://steamcommunity.com/sharedfiles/filedetails/?id=102" },
+        ],
+        recovered: null,
+      });
+      api.openUrl.mockRejectedValueOnce(new Error("No browser"));
+      render(<Installed />);
+      const rows = within(await screen.findByRole("list", { name: "Installed mods" }));
+      expect(rows.getAllByText("Shared Addon")).toHaveLength(2);
+      expect(errSpy).not.toHaveBeenCalled();
+
+      const openButtons = rows.getAllByRole("button", { name: "Open" });
+      await user.click(openButtons[0]);
+      expect(await rows.findByText("https://steamcommunity.com/sharedfiles/filedetails/?id=101")).toBeInTheDocument();
+      await user.click(rows.getByRole("button", { name: "Copy" }));
+      expect(clip.copyText).toHaveBeenCalledWith("https://steamcommunity.com/sharedfiles/filedetails/?id=101");
+      expect(await rows.findByText("Copied.")).toBeInTheDocument();
+    } finally {
+      errSpy.mockRestore();
+    }
   });
 });

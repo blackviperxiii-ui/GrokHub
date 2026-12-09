@@ -1,1 +1,0 @@
-- Updates & Drivers: fix `Check again` staying permanently disabled and headline staying stuck on `"Checking what's waiting…"` after an initial load/offline error.

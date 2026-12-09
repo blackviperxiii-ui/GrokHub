@@ -1,9 +1,13 @@
-import { useEffect, useRef, useState } from "react";
-import "./Settings.css";
+import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { ArrowLeft } from "lucide-react";
+import "./features/settings/Settings.css";
+import { searchSettings, type SettingsSearchEntry } from "./features/settings/settingsSearchIndex";
 import {
   clearApiKey,
-  getHaltKeys,
   getAutostart,
+  getBattlenet,
+  getHaltKeys,
+  getLibrary,
   getSettings,
   saveSettings,
   setApiKey,
@@ -11,6 +15,7 @@ import {
   setDockPanels,
   setGrokCliProxy,
   setNotifications,
+  setRetryRefusedLocally,
   setSummonHotkey,
   type Capabilities,
   type Profile,
@@ -62,18 +67,25 @@ import {
 import { Toggle } from "./Toggle";
 import { Updates } from "./Updates";
 import { WebAccess } from "./WebAccess";
-import { ChatArchive } from "./ChatArchive";
-import { MemoryRetention } from "./MemoryRetention";
-import { WorkboardTidy } from "./WorkboardTidy";
+import { BackupsPanel } from "./features/backups/BackupsPanel";
+import { KeepThingsTidy } from "./features/settings/KeepThingsTidy";
+import { type SettingToast } from "./features/settings/useSettingSave";
+import { ToastStack } from "./features/toasts/ToastStack";
+import { NO_NOTICES, pushNotice, type Notices } from "./notices";
 import { LOGO_MARK_URL, PRODUCT_NAME, TAGLINE } from "./brand";
+import { useDeveloperSettings } from "./features/fleet/useDeveloperSettings";
 import { PageShell } from "./LayoutPrimitives";
 import { StatusLine, useNote } from "./ui";
+import { PageBoundary } from "./features/page-boundary/PageBoundary";
 
 export const DESKTOP_NOTE =
   `${PRODUCT_NAME} can see your screen, click and type. A step it can't undo is refused; sending, paying and passwords stay on their rails. Nothing waits for your OK.`;
 
 export const GENERAL_EMPTY =
   "Nothing here on this device. The work folder and approvals are in Defaults.";
+
+export const DEVELOPER_SETTINGS_NOTE =
+  "Show Code settings and Workflows before you open a Code project.";
 
 export const HALT_KEYS_NOTE =
   "Halt stops desktop control and every reply: the Halt button, Ctrl+Alt+H in this window, the tray's Halt, or Super+Shift+Esc from any app.";
@@ -88,35 +100,52 @@ export const SUMMON_KEYS =
 /** `goTo`: a section the command palette picked. A new `n` opens it. */
 export function Settings({
   caps,
+  shown = true,
   goTo,
   onClose,
   backTo,
   onProfile,
+  onToast,
+  onOpenStore,
 }: {
   caps: Capabilities;
-  goTo?: { section: Section; n: number; model?: string };
+  shown?: boolean;
+  goTo?: { section: Section; n: number; model?: string; targetText?: string };
   /** Leaves Settings for the screen that was open before it. */
   onClose?: () => void;
   /** The name of that screen, for the Back button ("Back to Chat"). */
   backTo?: string;
   /** The profile after a change in Account, so the rail shows it at once. */
   onProfile?: (p: Profile) => void;
+  onToast?: SettingToast;
+  /** Opens the unified Skills & Knowledge Packs Store page. */
+  onOpenStore?: () => void;
 }) {
   const [settings, setSettings] = useState<Shape | null>(null);
+  const [localNotices, setLocalNotices] = useState<Notices>(NO_NOTICES);
+  const emitToast: SettingToast = (kind, text, action, from) => {
+    if (onToast) onToast(kind, text, action, from);
+    else setLocalNotices((now) => pushNotice(now, kind, text, Date.now(), action, from));
+  };
   /** Super+Shift+Esc registered system-wide; null until read. */
   const [globalHalt, setGlobalHalt] = useState<boolean | null>(null);
   /** As the OS has it; null until read. */
   const [autostart, setAutostartShown] = useState<boolean | null>(null);
   const [key, setKey] = useState("");
+  const [searchQuery, setSearchQuery] = useState("");
+  const [searchPick, setSearchPick] = useState(0);
   const { note, ok, fail, clear } = useNote();
-  const available = sections(caps);
+  const dev = useDeveloperSettings(!caps.remote && Boolean(caps.code), shown);
+  const devOpts = { showDeveloper: dev.visible };
+  const available = sections(caps, devOpts);
   const pickSection = (wanted?: Section): Section => (wanted && available.includes(wanted) ? wanted : "general");
   const [section, setSection] = useState<Section>(() => pickSection(goTo?.section));
   const tabs = useRef<HTMLElement>(null);
   const page = useRef<HTMLDivElement>(null);
   const pane = useRef<HTMLDivElement>(null);
+  const searchInput = useRef<HTMLInputElement>(null);
   // On a phone the categories are one row that scrolls; the next one peeks in.
-  usePeek(tabs, "x", settings !== null && categories(caps).length);
+  usePeek(tabs, "x", settings !== null && categories(caps, devOpts).length);
 
   // A new palette pick opens its section. Settings stays mounted between visits,
   // so showing it again keeps the section that was open.
@@ -124,10 +153,16 @@ export function Settings({
   // A Pulse card's model, shown once: picking a section here drops it, so
   // coming back to Local AI later doesn't jump to it again.
   const [modelFocus, setModelFocus] = useState(goTo?.model);
+  const [jumpTarget, setJumpTarget] = useState<{ text: string; n: number } | undefined>(() =>
+    goTo?.targetText ? { text: goTo.targetText, n: goTo.n } : undefined,
+  );
   if (goTo && goTo.n !== goToN) {
     setGoToN(goTo.n);
     setSection(pickSection(goTo.section));
     setModelFocus(goTo.model);
+    setJumpTarget(goTo.targetText ? { text: goTo.targetText, n: goTo.n } : undefined);
+    setSearchQuery("");
+    setSearchPick(0);
     clear();
   }
 
@@ -175,8 +210,80 @@ export function Settings({
     if (page.current) page.current.scrollTop = 0;
   }, [section, goTo]);
 
+  // Jump to and highlight the setting row picked from Settings search or Command palette.
+  const settingsLoaded = settings !== null;
+  useEffect(() => {
+    if (!settingsLoaded || !jumpTarget || caps.remote) return;
+    const container = pane.current?.querySelector<HTMLElement>("section.settings");
+    if (!container) return;
+
+    const clearHighlights = () => {
+      for (const prev of container.querySelectorAll<HTMLElement>(".setting-search-hit")) {
+        prev.classList.remove("setting-search-hit");
+        prev.removeAttribute("data-search-hit");
+      }
+    };
+
+    let clearTimer: number | undefined;
+    let observer: MutationObserver | undefined;
+    let stopTimer: number | undefined;
+
+    const tryHighlight = (): boolean => {
+      const target = findSettingRow(container, jumpTarget.text);
+      if (!target) return false;
+      clearHighlights();
+      target.highlight.classList.add("setting-search-hit");
+      target.highlight.setAttribute("data-search-hit", "true");
+      const reduced = typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      target.highlight.scrollIntoView?.({ block: "center", behavior: reduced ? "auto" : "smooth" });
+      target.focusTarget.focus?.({ preventScroll: true });
+      clearTimer = window.setTimeout(() => {
+        target.highlight.classList.remove("setting-search-hit");
+        target.highlight.removeAttribute("data-search-hit");
+      }, 3600);
+      return true;
+    };
+
+    if (!tryHighlight()) {
+      observer = new MutationObserver(() => {
+        if (tryHighlight()) {
+          observer?.disconnect();
+          observer = undefined;
+        }
+      });
+      observer.observe(container, { childList: true, subtree: true });
+      stopTimer = window.setTimeout(() => {
+        observer?.disconnect();
+        observer = undefined;
+      }, 5000);
+    }
+
+    return () => {
+      observer?.disconnect();
+      if (clearTimer !== undefined) window.clearTimeout(clearTimer);
+      if (stopTimer !== undefined) window.clearTimeout(stopTimer);
+      clearHighlights();
+    };
+  }, [jumpTarget, section, settingsLoaded, caps.remote]);
+
+  const [gamesDetected, setGamesDetected] = useState(false);
+
+  useEffect(() => {
+    if (section !== "behavior" || !caps.library || caps.remote) return;
+    let live = true;
+    Promise.allSettled([getLibrary(), getBattlenet()]).then(([lib, bnet]) => {
+      if (!live) return;
+      const steamHits = lib.status === "fulfilled" && lib.value.games.length > 0;
+      const bnetHits = bnet.status === "fulfilled" && bnet.value.games.length > 0;
+      setGamesDetected(steamHits || bnetHits);
+    });
+    return () => {
+      live = false;
+    };
+  }, [section, caps.library, caps.remote]);
+
   const category = categoryOf(section);
-  const catSections = categorySections(caps, category);
+  const catSections = categorySections(caps, category, devOpts);
   const singleSection = catSections.length <= 1;
 
   useEffect(() => {
@@ -203,15 +310,17 @@ export function Settings({
     try {
       setAutostartShown(await setAutostart(on));
       clear();
+      emitToast("success", "Start at login saved", undefined, "Settings");
     } catch (err) {
       fail(err);
     }
   }
 
-  async function flip(change: () => Promise<Shape>) {
+  async function flip(change: () => Promise<Shape>, toastLabel?: string) {
     try {
       setSettings(await change());
       clear();
+      if (toastLabel) emitToast("success", toastLabel, undefined, "Settings");
     } catch (err) {
       fail(err);
     }
@@ -255,18 +364,19 @@ export function Settings({
         {onClose && (
           <header className="settings-top">
             <button type="button" className="settings-back" onClick={onClose}>
-              <span aria-hidden="true">←</span> {backTo ? `Back to ${backTo}` : "Back"}
+              <ArrowLeft size={16} strokeWidth={1.8} aria-hidden />{" "}
+              {backTo ? `Back to ${backTo}` : "Back"}
             </button>
             <span className="settings-title">Settings</span>
           </header>
         )}
         {note ? (
-          <>
+          <div className="settings-empty-state">
             <StatusLine note={note} className="note" />
             <button type="button" onClick={retryLoad}>
               Try again
             </button>
-          </>
+          </div>
         ) : (
           <p className="note settings-loading" role="status">
             Loading settings…
@@ -283,7 +393,43 @@ export function Settings({
   function open(next: Section) {
     setSection(next);
     setModelFocus(undefined);
+    setJumpTarget(undefined);
     clear();
+  }
+
+  const trimmedSearch = searchQuery.trim();
+  const searchResults = trimmedSearch ? searchSettings(caps, trimmedSearch, devOpts) : [];
+  const searchIndex = searchResults.length > 0 ? Math.min(searchPick, searchResults.length - 1) : -1;
+
+  function jumpToSearchHit(entry: SettingsSearchEntry) {
+    setSection(pickSection(entry.section));
+    setModelFocus(undefined);
+    setJumpTarget((now) => ({ text: entry.targetText, n: (now?.n ?? 0) + 1 }));
+    setSearchQuery("");
+    setSearchPick(0);
+    clear();
+  }
+
+  function onSearchKeyDown(event: ReactKeyboardEvent<HTMLInputElement>) {
+    if (event.key === "Escape") {
+      if (!trimmedSearch) return;
+      event.preventDefault();
+      event.stopPropagation();
+      setSearchQuery("");
+      setSearchPick(0);
+      return;
+    }
+    if (searchResults.length === 0) return;
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      setSearchPick((searchIndex + 1) % searchResults.length);
+    } else if (event.key === "ArrowUp") {
+      event.preventDefault();
+      setSearchPick((searchIndex - 1 + searchResults.length) % searchResults.length);
+    } else if (event.key === "Enter") {
+      event.preventDefault();
+      jumpToSearchHit(searchResults[Math.max(0, searchIndex)]);
+    }
   }
 
   return (
@@ -291,10 +437,61 @@ export function Settings({
       <header className="settings-top">
         {onClose && (
           <button type="button" className="settings-back" onClick={onClose}>
-            <span aria-hidden="true">←</span> {backTo ? `Back to ${backTo}` : "Back"}
+            <ArrowLeft size={16} strokeWidth={1.8} aria-hidden />{" "}
+            {backTo ? `Back to ${backTo}` : "Back"}
           </button>
         )}
         <span className="settings-title">Settings</span>
+        <div className="settings-search">
+          <input
+            ref={searchInput}
+            type="search"
+            className="settings-search-input"
+            aria-label="Search settings"
+            placeholder="Search settings…"
+            value={searchQuery}
+            role="combobox"
+            aria-expanded={trimmedSearch.length > 0}
+            aria-controls="settings-search-results"
+            aria-activedescendant={searchIndex >= 0 ? `settings-search-hit-${searchIndex}` : undefined}
+            onChange={(e) => {
+              setSearchQuery(e.target.value);
+              setSearchPick(0);
+            }}
+            onKeyDown={onSearchKeyDown}
+          />
+          {trimmedSearch.length > 0 && (
+            <ul
+              id="settings-search-results"
+              className="settings-search-results"
+              role="listbox"
+              aria-label="Matching settings"
+            >
+              {searchResults.length === 0 ? (
+                <li className="settings-search-empty">No settings match “{trimmedSearch}”.</li>
+              ) : (
+                searchResults.map((entry, i) => (
+                  <li
+                    key={entry.id}
+                    id={`settings-search-hit-${i}`}
+                    role="option"
+                    aria-selected={i === searchIndex}
+                    className="settings-search-item"
+                    onMouseEnter={() => setSearchPick(i)}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => jumpToSearchHit(entry)}
+                  >
+                    <div className="settings-search-item-head">
+                      <span className="settings-search-item-label">{entry.label}</span>
+                      <span className="settings-search-item-section">{entry.sectionLabel}</span>
+                    </div>
+                    {entry.help && <span className="settings-search-item-help">{entry.help}</span>}
+                  </li>
+                ))
+              )}
+            </ul>
+          )}
+        </div>
       </header>
       <nav
         ref={tabs}
@@ -302,12 +499,12 @@ export function Settings({
         aria-label="Settings categories"
         onKeyDown={(e) => onArrowFocus(e)}
       >
-        {categories(caps).map((cat) => (
+        {categories(caps, devOpts).map((cat) => (
           <button
             key={cat}
             type="button"
             aria-pressed={category === cat}
-            onClick={() => open(categorySections(caps, cat)[0])}
+            onClick={() => open(categorySections(caps, cat, devOpts)[0])}
           >
             {CATEGORY_LABELS[cat]}
           </button>
@@ -319,67 +516,88 @@ export function Settings({
             <h1>{SECTION_LABELS[section]}</h1>
           </header>
           <section className="settings" aria-label={SECTION_LABELS[section]}>
-            {section === "general" && general()}
-            {section === "account" && account()}
-            <StatusLine note={note} className="note" />
-            {section === "defaults" && <Defaults settings={loaded} onSaved={setSettings} />}
-            {section === "behavior" && (
-              <Behavior
-                tray={caps.tray}
-                onCloseToTray={(closeToTray) => setSettings({ ...loaded, closeToTray })}
-                dock={
-                  inShell()
-                    ? { on: loaded.dockPanels, onToggle: (on) => void flip(() => setDockPanels(on)) }
-                    : null
-                }
-              />
-            )}
-            {section === "behavior" && <ScreenshotExplain />}
-            {section === "behavior" && caps.pulse && (
-              <GameCompanionSetting
-                notifications={Boolean(loaded.notifications && caps.notifications)}
-              />
-            )}
-            {section === "behavior" && <GameWatch />}
-            {section === "behavior" && <LivingWall />}
-            {section === "behavior" && <MemoryRetention />}
-            {section === "behavior" && <ChatArchive />}
-            {section === "behavior" && <WorkboardTidy />}
-            {section === "appearance" && (
-              <Appearance
-                theme={loaded.theme}
-                textSize={Boolean(caps.autoSetup)}
-                onSaved={(theme) => setSettings({ ...loaded, theme })}
-              />
-            )}
-            {section === "personality" && <Personality />}
-            {section === "playbooks" && (
-              <>
-                <Playbooks />
-                <Workflows />
-              </>
-            )}
-            {section === "permissions" && <Permissions />}
-            {section === "privacy" && <Privacy />}
-            {section === "privacy" && <Learned />}
-            {section === "background" && <Background />}
-            {section === "autoSetup" && caps.autoSetup && <AutoSetupPage />}
-            {section === "pcHelpers" && caps.autoSetup && <PcHelpers />}
-            {section === "code" && caps.code && <CodeSettings />}
-            {section === "pulse" && caps.pulse && <Interests />}
-            {section === "pulse" && caps.pulse && <SteamPulseSources />}
-            {section === "pulse" && caps.pulse && caps.localAi && <LocalModelsSource />}
-            {section === "pulse" && caps.pulse && <KnowMe />}
-            {section === "pulse" && caps.pulse && <PulseAuto />}
-            {section === "pulse" && caps.pulse && <PcHealth />}
-            {section === "localAi" && caps.localAi && (
-              <LocalAi focus={modelFocus && goToN !== undefined ? { id: modelFocus, n: goToN } : undefined} />
-            )}
-            {section === "aiModels" && caps.localAi && <AiModels />}
-            {section === "webAccess" && caps.webAccess && <WebAccess />}
-            {section === "labs" && caps.plugins && <Labs />}
-            {section === "errorReports" && <ErrorReports />}
-            {section === "about" && <About version={loaded.version} />}
+            <PageBoundary key={section}>
+              {section === "general" && general()}
+              {section === "account" && account()}
+              <StatusLine note={note} className="note" />
+              {section === "defaults" && <Defaults settings={loaded} onSaved={setSettings} onToast={emitToast} />}
+              {section === "behavior" && (
+                <Behavior
+                  tray={caps.tray}
+                  onCloseToTray={(closeToTray) => setSettings({ ...loaded, closeToTray })}
+                  onToast={emitToast}
+                  dock={
+                    inShell()
+                      ? { on: loaded.dockPanels, onToggle: (on) => void flip(() => setDockPanels(on), "Dockable panels saved") }
+                      : null
+                  }
+                  chatExtras={<ScreenshotExplain />}
+                  notificationExtras={
+                    gamesDetected ? (
+                      <>
+                        {caps.pulse && (
+                          <GameCompanionSetting
+                            notifications={Boolean(loaded.notifications && caps.notifications)}
+                          />
+                        )}
+                        <GameWatch />
+                      </>
+                    ) : null
+                  }
+                  housekeepingExtras={
+                    <>
+                      <KeepThingsTidy />
+                      <LivingWall />
+                    </>
+                  }
+                />
+              )}
+              {section === "appearance" && (
+                <Appearance
+                  theme={loaded.theme}
+                  textSize={Boolean(caps.autoSetup)}
+                  onSaved={(theme) => setSettings({ ...loaded, theme })}
+                  onToast={emitToast}
+                />
+              )}
+              {section === "personality" && <Personality />}
+              {section === "playbooks" && (
+                <>
+                  <Playbooks />
+                  {dev.visible && <Workflows />}
+                </>
+              )}
+              {section === "permissions" && <Permissions />}
+              {section === "privacy" && <Privacy />}
+              {section === "privacy" && <Learned />}
+              {section === "background" && <Background />}
+              {section === "autoSetup" && caps.autoSetup && <AutoSetupPage />}
+              {section === "pcHelpers" && caps.autoSetup && <PcHelpers />}
+              {section === "code" && caps.code && dev.visible && <CodeSettings showDeveloper={dev.visible} />}
+              {section === "pulse" && caps.pulse && <Interests />}
+              {section === "pulse" && caps.pulse && <SteamPulseSources />}
+              {section === "pulse" && caps.pulse && caps.localAi && <LocalModelsSource />}
+              {section === "pulse" && caps.pulse && <KnowMe />}
+              {section === "pulse" && caps.pulse && <PulseAuto />}
+              {section === "pulse" && caps.pulse && <PcHealth />}
+              {section === "localAi" && caps.localAi && refusalRetry()}
+              {section === "localAi" && caps.localAi && (
+                <LocalAi
+                  focus={modelFocus && goToN !== undefined ? { id: modelFocus, n: goToN } : undefined}
+                  onOpenStore={onOpenStore}
+                />
+              )}
+              {section === "aiModels" && caps.localAi && <AiModels />}
+              {section === "webAccess" && caps.webAccess && <WebAccess />}
+              {section === "labs" && caps.plugins && <Labs />}
+              {section === "errorReports" && <ErrorReports />}
+              {section === "about" && (
+                <>
+                  <About version={loaded.version} />
+                  <BackupsPanel />
+                </>
+              )}
+            </PageBoundary>
           </section>
         </div>
         <aside className="settings-side" data-single={singleSection ? "true" : undefined}>
@@ -393,6 +611,7 @@ export function Settings({
               <button
                 key={name}
                 type="button"
+                title={SECTION_LABELS[name]}
                 aria-pressed={section === name}
                 onClick={() => open(name)}
               >
@@ -402,12 +621,22 @@ export function Settings({
           </nav>
         </aside>
       </div>
+      {!onToast && <ToastStack notices={localNotices} onAction={() => {}} />}
     </div>
   );
 
   function general() {
     const onThisComputer = basics();
-    if (!caps.desktopControl) return onThisComputer ?? <p className="note">{GENERAL_EMPTY}</p>;
+    const devGroup = developerGroup();
+    if (!caps.desktopControl) {
+      if (!onThisComputer && !devGroup) return <p className="note">{GENERAL_EMPTY}</p>;
+      return (
+        <>
+          {onThisComputer}
+          {devGroup}
+        </>
+      );
+    }
     return (
       <>
         <Toggle checked={settings?.desktopControl ?? false} onChange={flipDesktopControl} disabled={!settings}>
@@ -418,7 +647,32 @@ export function Settings({
         {settings?.desktopControl && <BotDesktop />}
         <BrowserAttach />
         {onThisComputer}
+        {devGroup}
       </>
+    );
+  }
+
+  function developerGroup() {
+    if (!caps.code || caps.remote) return null;
+    return (
+      <div className="settings-group" role="group" aria-label="Developer">
+        <h2>Developer</h2>
+        <Toggle
+          checked={dev.showDeveloper}
+          onChange={(on) => {
+            dev.setShowDeveloper(on);
+            emitToast(
+              "success",
+              on ? "Developer settings shown" : "Developer settings hidden",
+              undefined,
+              "Settings",
+            );
+          }}
+        >
+          Show developer settings
+        </Toggle>
+        <p className="note">{DEVELOPER_SETTINGS_NOTE}</p>
+      </div>
     );
   }
 
@@ -440,7 +694,7 @@ export function Settings({
         {caps.summonHotkey && (
           <Toggle
             checked={loaded.summonHotkey}
-            onChange={(on) => void flip(() => setSummonHotkey(on))}
+            onChange={(on) => void flip(() => setSummonHotkey(on), "Summon hotkey saved")}
           >
             Bring up {PRODUCT_NAME} from anywhere with {SUMMON_KEYS}
           </Toggle>
@@ -448,11 +702,26 @@ export function Settings({
         {caps.notifications && (
           <Toggle
             checked={loaded.notifications}
-            onChange={(on) => void flip(() => setNotifications(on))}
+            onChange={(on) => void flip(() => setNotifications(on), "Notifications saved")}
           >
             Notify me when the agent finishes or is blocked while {PRODUCT_NAME} is in the background
           </Toggle>
         )}
+      </div>
+    );
+  }
+
+  /** Settings → Local AI: a refused online task reruns on the local model. */
+  function refusalRetry() {
+    return (
+      <div className="settings-group" role="group" aria-label="Refused tasks">
+        <Toggle
+          checked={loaded.retryRefusedLocally !== false}
+          onChange={(on) => void flip(() => setRetryRefusedLocally(on), "Refused-task retry saved")}
+        >
+          {RETRY_REFUSED_LABEL}
+        </Toggle>
+        <p className="note">{RETRY_REFUSED_NOTE}</p>
       </div>
     );
   }
@@ -511,8 +780,12 @@ export function Settings({
   }
 }
 
+/** Settings → Local AI: the refused-task retry switch and its hint. */
+export const RETRY_REFUSED_LABEL = "Retry refused tasks on my local model";
+export const RETRY_REFUSED_NOTE = "When an online model refuses, your local model does the task instead.";
+
 /** Settings → About: stack line under the tagline. */
-export const ABOUT_STACK = `${PRODUCT_NAME} is built with Tauri.`;
+export const ABOUT_STACK = `${PRODUCT_NAME} runs locally on this computer.`;
 
 function About({ version }: { version: string }) {
   return (
@@ -547,7 +820,8 @@ function RemoteSettings({
       {onClose && (
         <header className="settings-top">
           <button type="button" className="settings-back" onClick={onClose}>
-            <span aria-hidden="true">←</span> {backTo ? `Back to ${backTo}` : "Back"}
+            <ArrowLeft size={16} strokeWidth={1.8} aria-hidden />{" "}
+            {backTo ? `Back to ${backTo}` : "Back"}
           </button>
           <span className="settings-title">Settings</span>
         </header>
@@ -575,4 +849,51 @@ function RemoteSettings({
       </div>
     </PageShell>
   );
+}
+
+const SETTING_ROW_SELECTORS = [
+  "label.toggle-row",
+  "label",
+  "summary",
+  ".chip-group",
+  "form",
+  ".settings-group",
+  ".card",
+  "li",
+  "dt",
+  "h2",
+  "h3",
+  "p",
+] as const;
+
+const FOCUSABLE_SELECTOR =
+  'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])';
+
+function findSettingRow(
+  container: HTMLElement,
+  text: string,
+): { highlight: HTMLElement; focusTarget: HTMLElement } | null {
+  const needle = text.replace(/\s+/g, " ").trim().toLowerCase();
+  if (!needle) return null;
+
+  for (const selector of SETTING_ROW_SELECTORS) {
+    const candidates = container.querySelectorAll<HTMLElement>(selector);
+    for (const el of candidates) {
+      const normalized = (el.textContent ?? "").replace(/\s+/g, " ").trim().toLowerCase();
+      const aria = (el.getAttribute("aria-label") ?? "").replace(/\s+/g, " ").trim().toLowerCase();
+      if (!normalized.includes(needle) && !aria.includes(needle)) continue;
+
+      const highlight =
+        selector === "label" ? (el.closest<HTMLElement>("form") ?? el) : el;
+      const focusTarget =
+        el.querySelector<HTMLElement>(FOCUSABLE_SELECTOR) ??
+        highlight.querySelector<HTMLElement>(FOCUSABLE_SELECTOR) ??
+        highlight;
+      if (focusTarget === highlight && !focusTarget.hasAttribute("tabindex") && !focusTarget.matches(FOCUSABLE_SELECTOR)) {
+        focusTarget.tabIndex = -1;
+      }
+      return { highlight, focusTarget };
+    }
+  }
+  return null;
 }

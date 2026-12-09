@@ -2287,7 +2287,7 @@ mod tests {
                 assert_eq!(permits.asks.load(Ordering::SeqCst), asks, "{tag}: {cmd}");
                 assert_eq!(
                     ran,
-                    tag == "supervised",
+                    cfg!(unix) && tag == "supervised",
                     "the planted -O program: {tag}: {cmd}"
                 );
                 let blocked = history.iter().any(|item| {
@@ -2500,7 +2500,7 @@ mod tests {
                 assert_eq!(judge_calls(&fake), judged, "{tag}: {cmd}");
                 assert_eq!(permits.asks.load(Ordering::SeqCst), asks, "{tag}: {cmd}");
                 let planted: &[&str] = match tag {
-                    "supervised" => &["PWNED_git_log"],
+                    "supervised" if cfg!(unix) => &["PWNED_git_log"],
                     _ => &[],
                 };
                 assert_eq!(markers, planted, "{tag}: {cmd}");

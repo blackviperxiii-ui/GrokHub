@@ -25,9 +25,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use nyx_core::model_registry::cost_class::{probe_class, CostClass};
-use nyx_core::model_registry::probe::{
-    ProbeCall, ProbeKind, ProbeReply, ProbeTransport, DAY_MS,
-};
+use nyx_core::model_registry::probe::{ProbeCall, ProbeKind, ProbeReply, ProbeTransport, DAY_MS};
 use nyx_core::model_registry::profile::ModelProfile;
 use nyx_core::model_registry::store::{models_dir, read_json};
 use nyx_core::model_registry::{ModelState, Registry};
@@ -1027,8 +1025,10 @@ mod reason_eval_tests {
         rec.not_found = vec![10_000, 20_000];
         reg.models.insert("grok-4.7".into(), rec);
         let mut profiles = BTreeMap::new();
-        let mut prof = ModelProfile::default();
-        prof.usable = true;
+        let prof = ModelProfile {
+            usable: true,
+            ..Default::default()
+        };
         profiles.insert("grok-4.7".into(), prof);
         let inp = TableInputs {
             reg: &reg,
@@ -1063,9 +1063,11 @@ mod reason_eval_tests {
             &[],
             1,
         );
-        let mut prof = ModelProfile::default();
-        prof.usable = true;
-        prof.source_hash = "h1".into();
+        let mut prof = ModelProfile {
+            usable: true,
+            source_hash: "h1".into(),
+            ..Default::default()
+        };
         prof.metadata.efforts = meta.efforts.clone();
         let mut profiles = BTreeMap::new();
         profiles.insert("grok-4.7".into(), prof);

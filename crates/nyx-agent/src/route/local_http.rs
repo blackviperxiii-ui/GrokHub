@@ -154,11 +154,15 @@ impl HttpLocalRuntime {
     pub const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 
     fn agent() -> nyx_core::http::Agent {
-        nyx_core::http::agent(nyx_core::http::Opts {
+        Self::agent_with(nyx_core::http::Opts {
             connect: std::time::Duration::from_secs(5),
             read: Some(Self::READ_TIMEOUT),
             ..Default::default()
         })
+    }
+
+    fn agent_with(opts: nyx_core::http::Opts) -> nyx_core::http::Agent {
+        nyx_core::http::agent(opts)
     }
 
     fn post_chat(
@@ -627,15 +631,9 @@ impl LocalRuntime for HttpLocalRuntime {
                     super::local_harmony::HarmonyOutcome::Malformed => {
                         let mut retry_body =
                             super::local_harmony::retry_body_for_parse_failure(&body);
-                        let mut retried =
+                        let retried =
                             self.send_and_read_tools(&mut retry_body, budget, &stop, cancel)?;
-                        if retried.calls.is_empty() {
-                            let _ = super::local_harmony::recover_harmony_turn(
-                                &mut retried,
-                                &offered,
-                            );
-                        }
-                        Ok(retried)
+                        retry_outcome(retried, &offered)
                     }
                 }
             }
@@ -648,15 +646,25 @@ impl LocalRuntime for HttpLocalRuntime {
                     return Err(err);
                 }
                 let mut retry_body = super::local_harmony::retry_body_for_parse_failure(&body);
-                let mut retried =
+                let retried =
                     self.send_and_read_tools(&mut retry_body, budget, &stop, cancel)?;
-                if retried.calls.is_empty() {
-                    let _ = super::local_harmony::recover_harmony_turn(&mut retried, &offered);
-                }
-                Ok(retried)
+                retry_outcome(retried, &offered)
             }
         }
     }
+}
+
+/// The turn a parse-failure retry produced: its calls (recovered from Harmony
+/// markup when need be), or its plain reply. Markup that still can't be read
+/// is an error, so it never reaches the chat as the model's words.
+fn retry_outcome(mut retried: TurnOutput, offered: &[&str]) -> Result<TurnOutput, String> {
+    if retried.calls.is_empty()
+        && super::local_harmony::recover_harmony_turn(&mut retried, offered)
+            == super::local_harmony::HarmonyOutcome::Malformed
+    {
+        return Err(super::local_harmony::UNREADABLE_TOOL_CALL.to_string());
+    }
+    Ok(retried)
 }
 
 impl HttpLocalRuntime {
@@ -920,12 +928,22 @@ struct CallParts {
 /// `index`), plus the last chunk's usage and timings. `cancelled` is asked
 /// between chunks; returning stops reading, which closes the stream.
 fn assemble_sse(reader: impl BufRead, cancelled: &dyn Fn() -> bool) -> Result<Value, String> {
+    let (v, _) = assemble_sse_deltas(reader, cancelled, &mut |_| {})?;
+    Ok(v)
+}
+
+fn assemble_sse_deltas(
+    reader: impl BufRead,
+    cancelled: &dyn Fn() -> bool,
+    on_delta: &mut dyn FnMut(&str),
+) -> Result<(Value, bool), String> {
     let mut content = String::new();
     let mut reasoning = String::new();
     let mut calls: Vec<CallParts> = Vec::new();
     let mut finish = Value::Null;
     let mut usage = Value::Null;
     let mut timings = Value::Null;
+    let mut saw_done = false;
     let mut content_guard = super::local_repeat::LoopGuard::default();
     let mut reason_guard = super::local_repeat::LoopGuard::default();
     for line in reader.lines() {
@@ -936,7 +954,11 @@ fn assemble_sse(reader: impl BufRead, cancelled: &dyn Fn() -> bool) -> Result<Va
         let Some(data) = line.strip_prefix("data:").map(str::trim) else {
             continue;
         };
-        if data.is_empty() || data == "[DONE]" {
+        if data.is_empty() {
+            continue;
+        }
+        if data == "[DONE]" {
+            saw_done = true;
             continue;
         }
         let Ok(v) = serde_json::from_str::<Value>(data) else {
@@ -957,7 +979,11 @@ fn assemble_sse(reader: impl BufRead, cancelled: &dyn Fn() -> bool) -> Result<Va
         }
         let delta = &choice["delta"];
         if let Some(t) = delta["content"].as_str() {
-            content.push_str(super::local_repeat::keep_prefix(&mut content_guard, t));
+            let kept = super::local_repeat::keep_prefix(&mut content_guard, t);
+            if !kept.is_empty() {
+                on_delta(kept);
+                content.push_str(kept);
+            }
         }
         if let Some(t) = delta["reasoning_content"].as_str() {
             reasoning.push_str(super::local_repeat::keep_prefix(&mut reason_guard, t));
@@ -1028,7 +1054,7 @@ fn assemble_sse(reader: impl BufRead, cancelled: &dyn Fn() -> bool) -> Result<Va
     if !timings.is_null() {
         reply["timings"] = timings;
     }
-    Ok(reply)
+    Ok((reply, saw_done || !finish.is_null()))
 }
 
 /// A `/v1/chat/completions` body with what [`super::local_effort::Thinking::plan`]
@@ -1190,6 +1216,397 @@ pub fn from_global_sidecar(busy: super::local_sidecar::Busy) -> Option<Arc<dyn L
         .with_sight(end.sees_pictures);
     rt.busy = Some(Arc::new(busy));
     Some(Arc::new(rt))
+}
+
+/// Response returned by [`proxy_chat_completions`] from local `llama-server`.
+pub enum ProxyCompletion {
+    Json {
+        status: u16,
+        body: Value,
+    },
+    Stream {
+        status: u16,
+        reader: Box<dyn std::io::Read + Send>,
+    },
+}
+
+/// Proxy `GET /v1/models` to the loopback `llama-server` with `stop` abort wiring.
+pub fn proxy_models(
+    base_url: &str,
+    token: &str,
+    stop: &nyx_core::http::StopSwitch,
+) -> Result<(u16, Value), String> {
+    if !loopback_base(base_url) {
+        return Err("local model URL must be loopback (127.0.0.1 / localhost)".into());
+    }
+    let base = base_url.trim_end_matches('/');
+    let url = format!("{base}/v1/models");
+    let auth = format!("Bearer {token}");
+    let resp = nyx_core::http::with_stop(stop, || {
+        HttpLocalRuntime::agent()
+            .get(&url)
+            .header("Authorization", &auth)
+            .any_status()
+            .call()
+    })
+    .map_err(request_failed_http)?;
+    let status = resp.status();
+    let text = nyx_core::http::with_stop(stop, || resp.into_string())
+        .map_err(request_failed_io)?;
+    let body = serde_json::from_str::<Value>(&text)
+        .unwrap_or_else(|_| json!({ "ok": status < 400, "error": status_message(status, &text) }));
+    Ok((status, body))
+}
+
+/// Proxy `POST /v1/chat/completions` to the loopback `llama-server` on non-zero `slot`
+/// (`slot >= 1`; slot 0 stays reserved for host interactive chat), aborting immediately when `stop` trips.
+pub fn proxy_chat_completions(
+    base_url: &str,
+    token: &str,
+    mut body: Value,
+    slot: u32,
+    stop: &nyx_core::http::StopSwitch,
+) -> Result<ProxyCompletion, String> {
+    if !loopback_base(base_url) {
+        return Err("local model URL must be loopback (127.0.0.1 / localhost)".into());
+    }
+    if slot == 0 {
+        return Err("slot 0 is reserved for host interactive chat".into());
+    }
+    if !body.is_object() {
+        return Err("Request body must be a JSON object.".into());
+    }
+    string_content(&mut body);
+    body["id_slot"] = json!(slot);
+    let stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
+    let base = base_url.trim_end_matches('/');
+    let url = format!("{base}/v1/chat/completions");
+    let auth = format!("Bearer {token}");
+
+    enum Inner {
+        Json(u16, String),
+        Stream(u16, Box<dyn std::io::Read + Send>),
+    }
+
+    let inner = nyx_core::http::with_stop(stop, || -> Result<Inner, nyx_core::http::Error> {
+        let resp = HttpLocalRuntime::agent()
+            .post(&url)
+            .header("Authorization", &auth)
+            .header("Content-Type", "application/json")
+            .any_status()
+            .send_json(body)?;
+        let status = resp.status();
+        if stream && status == 200 {
+            Ok(Inner::Stream(status, Box::new(resp.into_reader())))
+        } else {
+            let text = resp.into_string().unwrap_or_default();
+            Ok(Inner::Json(status, text))
+        }
+    })
+    .map_err(request_failed_http)?;
+
+    match inner {
+        Inner::Stream(status, reader) => Ok(ProxyCompletion::Stream { status, reader }),
+        Inner::Json(status, text) => {
+            let body = serde_json::from_str::<Value>(&text).unwrap_or_else(|_| {
+                json!({ "ok": status < 400, "error": status_message(status, &text) })
+            });
+            Ok(ProxyCompletion::Json { status, body })
+        }
+    }
+}
+
+/// Default connect timeout (`2s`) for remote paired Fleet GPU requests so slow or sleeping
+/// hosts fail over quickly instead of stalling chat.
+pub const FLEET_GPU_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Default per-chunk / socket read idle timeout (`15s`) for remote paired Fleet GPU streams.
+pub const FLEET_GPU_STREAM_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Remote [`LocalRuntime`] client that borrows a paired `T2+` Fleet host's GPU
+/// via `POST /v1/compute/chat/completions` over pinned TLS (or Cloudflare Access HTTPS).
+#[derive(Clone)]
+pub struct FleetGpuRuntime {
+    peer: super::fleet_compute::FleetGpuPeer,
+    model: String,
+    connect_timeout: std::time::Duration,
+    idle_timeout: std::time::Duration,
+}
+
+impl std::fmt::Debug for FleetGpuRuntime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FleetGpuRuntime")
+            .field("hub_id", &self.peer.hub_id)
+            .field("hub_name", &self.peer.hub_name)
+            .field("base_url", &self.peer.base_url)
+            .field("model", &self.model)
+            .finish()
+    }
+}
+
+impl FleetGpuRuntime {
+    pub fn new(peer: super::fleet_compute::FleetGpuPeer) -> Self {
+        let model = peer
+            .status
+            .models
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "local".to_string());
+        Self {
+            peer,
+            model,
+            connect_timeout: FLEET_GPU_CONNECT_TIMEOUT,
+            idle_timeout: FLEET_GPU_STREAM_IDLE_TIMEOUT,
+        }
+    }
+
+    pub fn with_model(mut self, model: impl Into<String>) -> Self {
+        let trimmed = model.into();
+        if !trimmed.is_empty() {
+            self.model = trimmed;
+        }
+        self
+    }
+
+    pub fn with_timeouts(
+        mut self,
+        connect: std::time::Duration,
+        idle: std::time::Duration,
+    ) -> Self {
+        self.connect_timeout = connect;
+        self.idle_timeout = idle;
+        self
+    }
+
+    fn fail_peer(&self, err: String) -> String {
+        super::fleet_compute::mark_fleet_gpu_failed(
+            &self.peer.hub_id,
+            super::fleet_compute::unix_ms_now(),
+        );
+        err
+    }
+
+    fn agent(&self) -> Result<nyx_core::http::Agent, String> {
+        let trimmed = self.peer.base_url.trim();
+        if !trimmed.to_ascii_lowercase().starts_with("https://") {
+            return Err("fleet compute URL must be https://".into());
+        }
+        let opts = nyx_core::http::Opts {
+            connect: self.connect_timeout,
+            read: Some(self.idle_timeout),
+            ..Default::default()
+        };
+        if let Some(fp) = self.peer.cert_fingerprint.as_deref() {
+            return nyx_core::http::agent_pinned_tls(opts, fp);
+        }
+        if !super::fleet_compute::is_cloudflare_url(trimmed) {
+            return Err("fleet compute host missing pinned TLS certificate fingerprint".into());
+        }
+        if nyx_core::offline::enabled() {
+            return Err("offline mode blocks Cloudflare Fleet tunnel".into());
+        }
+        Ok(HttpLocalRuntime::agent_with(opts))
+    }
+
+    fn post_compute(
+        &self,
+        body: &Value,
+        stop: Option<&nyx_core::http::StopSwitch>,
+    ) -> Result<nyx_core::http::Response, String> {
+        let agent = self.agent()?;
+        let url = format!(
+            "{}/v1/compute/chat/completions",
+            self.peer.base_url.trim_end_matches('/')
+        );
+        let auth = format!("Bearer {}", self.peer.token);
+        let cf = self.peer.cf_access.clone();
+        let payload = body.clone();
+        let send = || {
+            let mut req = agent
+                .post(&url)
+                .header("Authorization", &auth)
+                .header("Content-Type", "application/json");
+            if let Some((cid, csec)) = cf.as_ref() {
+                req = req
+                    .header("CF-Access-Client-Id", cid)
+                    .header("CF-Access-Client-Secret", csec);
+            }
+            req.any_status().send_json(payload)
+        };
+        let res = match stop {
+            Some(sw) => nyx_core::http::with_stop(sw, send),
+            None => send(),
+        };
+        match res {
+            Ok(resp) if resp.status() >= 400 => {
+                let code = resp.status();
+                let text = resp.into_string().unwrap_or_default();
+                Err(self.fail_peer(status_message(code, &text)))
+            }
+            Ok(resp) => Ok(resp),
+            Err(nyx_core::http::Error::Status { code, body, .. }) => {
+                Err(self.fail_peer(status_message(code, &body)))
+            }
+            Err(err) => Err(self.fail_peer(request_failed_http(err))),
+        }
+    }
+
+    fn ask_json(&self, system: &str, text: &str, lean: &Lean) -> Result<Value, String> {
+        let messages = [
+            ChatMessage {
+                role: "system".into(),
+                content: system.into(),
+            },
+            ChatMessage {
+                role: "user".into(),
+                content: text.into(),
+            },
+        ];
+        let mut body = chat_body(&self.model, &messages, false, &super::local_effort::Sent::default());
+        lean.apply(&mut body);
+        let resp = self.post_compute(&body, None)?;
+        let v: Value = resp
+            .into_json()
+            .map_err(|e| self.fail_peer(format!("fleet compute JSON: {e}")))?;
+        let raw = content_from_completion(&v)
+            .ok_or_else(|| self.fail_peer("fleet compute returned no content".into()))?;
+        parse_json_object(&raw)
+            .ok_or_else(|| self.fail_peer(format!("fleet compute non-JSON output: {raw}")))
+    }
+
+    /// Stream an OpenAI-format tool/text turn from the paired Fleet GPU host,
+    /// firing `on_delta` on each arriving chunk and failing closed if the host
+    /// disconnects before `[DONE]`/`finish_reason` or hits an idle timeout.
+    pub fn chat_tools_stream(
+        &self,
+        req: &ResponsesRequest,
+        cancel: &CancelToken,
+        on_delta: &mut dyn FnMut(&str),
+    ) -> Result<TurnOutput, String> {
+        if cancel.is_cancelled() {
+            return Err("cancelled".into());
+        }
+        let mut body = openai_body(&self.model, None, req);
+        if super::local_image::forced() || require_tool() {
+            body["tool_choice"] = json!("required");
+        }
+        body["stream"] = json!(true);
+        body["stream_options"] = json!({ "include_usage": true });
+        string_content(&mut body);
+        let stop = cancel.stop_switch();
+        let resp = self.post_compute(&body, Some(&stop))?;
+        let text = if resp.content_type().contains("event-stream")
+            || resp.content_type().contains("stream")
+        {
+            let reader = nyx_core::http::with_stop(&stop, || resp.into_reader());
+            let (reply, finished) =
+                assemble_sse_deltas(BufReader::new(reader), &|| cancel.is_cancelled(), on_delta)
+                    .map_err(|e| {
+                        if cancel.is_cancelled() {
+                            e
+                        } else {
+                            self.fail_peer(e)
+                        }
+                    })?;
+            if !finished {
+                return Err(self.fail_peer("fleet GPU host disconnected before completion".into()));
+            }
+            note_chat_timings(&reply);
+            reply.to_string()
+        } else {
+            resp.into_string()
+                .map_err(|e| self.fail_peer(format!("fleet compute read: {e}")))?
+        };
+        parse_openai_reply(&text).map_err(|e| self.fail_peer(e.to_string()))
+    }
+}
+
+impl LocalRuntime for FleetGpuRuntime {
+    fn classify(&self, text: &str, labels: &[&str]) -> Result<Value, String> {
+        let labels_csv = labels.join(", ");
+        let system = format!(
+            "Reply with one JSON object only: {{\"label\": \"<one of: {labels_csv}>\", \"score\": <0.0-1.0>}}. No markdown."
+        );
+        self.ask_json(&system, text, &Lean::classify(labels))
+    }
+
+    fn summarize(&self, text: &str, max_words: u32) -> Result<Value, String> {
+        let system = format!(
+            "Reply with one JSON object only: {{\"summary\": \"...\"}} of at most {max_words} words. No markdown."
+        );
+        self.ask_json(&system, text, &Lean::summarize(max_words))
+    }
+
+    fn difficulty(&self, text: &str) -> Result<Value, String> {
+        let system =
+            "Reply with one JSON object only: {\"d\": <0.0-1.0>} for task difficulty. No markdown.";
+        self.ask_json(system, text, &Lean::difficulty())
+    }
+
+    fn chat_stream(
+        &self,
+        messages: &[ChatMessage],
+        on_delta: &mut dyn FnMut(&str),
+    ) -> Result<String, String> {
+        self.chat_stream_at(messages, None, on_delta)
+    }
+
+    fn chat_stream_at(
+        &self,
+        messages: &[ChatMessage],
+        effort: Option<&str>,
+        on_delta: &mut dyn FnMut(&str),
+    ) -> Result<String, String> {
+        let mut body = chat_body(
+            &self.model,
+            messages,
+            true,
+            &super::local_effort::Thinking::default().plan(effort),
+        );
+        body["stream_options"] = json!({ "include_usage": true });
+        let resp = self.post_compute(&body, None)?;
+        let ctype = resp.content_type().to_string();
+        if ctype.contains("text/event-stream") || ctype.contains("stream") {
+            let (reply, finished) =
+                assemble_sse_deltas(BufReader::new(resp.into_reader()), &|| false, on_delta)
+                    .map_err(|e| self.fail_peer(e))?;
+            if !finished {
+                return Err(self.fail_peer("fleet GPU host disconnected before completion".into()));
+            }
+            note_chat_timings(&reply);
+            return reply["choices"][0]["message"]["content"]
+                .as_str()
+                .map(str::to_string)
+                .ok_or_else(|| self.fail_peer("fleet GPU stream ended with no content".into()));
+        }
+        let v: Value = resp
+            .into_json()
+            .map_err(|e| self.fail_peer(format!("fleet compute JSON: {e}")))?;
+        note_chat_timings(&v);
+        let text = content_from_completion(&v)
+            .ok_or_else(|| self.fail_peer("fleet compute returned no content".into()))?;
+        if !text.is_empty() {
+            on_delta(&text);
+        }
+        Ok(text)
+    }
+
+    fn chat_tools(
+        &self,
+        req: &ResponsesRequest,
+        cancel: &CancelToken,
+    ) -> Result<TurnOutput, String> {
+        self.chat_tools_stream(req, cancel, &mut |_| {})
+    }
+
+    fn chat_tools_stream(
+        &self,
+        req: &ResponsesRequest,
+        cancel: &CancelToken,
+        on_delta: &mut dyn FnMut(&str),
+    ) -> Result<TurnOutput, String> {
+        FleetGpuRuntime::chat_tools_stream(self, req, cancel, on_delta)
+    }
 }
 
 #[cfg(test)]
@@ -1958,10 +2375,7 @@ mod tests {
     #[test]
     fn a_long_error_body_is_capped() {
         let marker = "UNIQUE_TAIL_MARKER";
-        let body = format!(
-            "{}{marker}",
-            "x".repeat(nyx_core::http::STATUS_BODY_CAP)
-        );
+        let body = format!("{}{marker}", "x".repeat(nyx_core::http::STATUS_BODY_CAP));
         let (base, server) = http_hits(1, move |_, _| (400, body.clone()));
         let rt = HttpLocalRuntime::new(&base, "t");
         let err = rt
@@ -2190,7 +2604,27 @@ mod tests {
             .filter(|(path, _)| path.contains("POST /v1/chat/completions"))
             .collect();
         assert_eq!(posts.len(), 2);
-        assert!(posts[1].1.contains(super::super::local_harmony::PARSE_RETRY_PROMPT));
+        assert!(posts[1]
+            .1
+            .contains(super::super::local_harmony::PARSE_RETRY_PROMPT));
+    }
+
+    #[test]
+    fn chat_tools_errors_when_the_retry_is_still_unreadable_tool_markup() {
+        let markup = "<|channel|>commentary to=functions.read_file <|constrain|>json<|message|>{\"path\":";
+        let reply = json!({"choices": [{"message": {"role": "assistant", "content": markup}}]})
+            .to_string();
+        let (base, server) = http_hits(2, move |_, _| (200, reply.clone()));
+        let rt = HttpLocalRuntime::new(&base, "t");
+        let req = tool_followup(Vec::new());
+        let err = rt.chat_tools(&req, &CancelToken::new()).unwrap_err();
+        assert_eq!(err, "the on-device model produced an unreadable tool call");
+        let hits = server.join().unwrap();
+        let posts: Vec<_> = hits
+            .iter()
+            .filter(|(path, _)| path.contains("POST /v1/chat/completions"))
+            .collect();
+        assert_eq!(posts.len(), 2);
     }
 
     #[test]
@@ -2268,5 +2702,48 @@ mod tests {
         assert_eq!(out.calls[0].arguments, r#"{"path":"Cargo.toml"}"#);
         let hits = server.join().unwrap();
         assert_eq!(hits.len(), 2);
+    }
+
+    #[test]
+    fn fleet_gpu_runtime_rejects_unpinned_lan_and_plaintext_and_marks_cooldown() {
+        let _guard = super::super::fleet_compute::client_registry_test_lock();
+        super::super::fleet_compute::clear_fleet_gpu_peers();
+
+        let status = nyx_core::fleet::ComputeStatus {
+            tier: "T3".into(),
+            models: vec!["gemma-4-26b".into()],
+            available_slots: 1,
+            busy: false,
+            paused_for_game: false,
+        };
+        let peer_http = super::super::fleet_compute::FleetGpuPeer {
+            hub_id: "hub-plain".into(),
+            hub_name: "Desk".into(),
+            base_url: "http://192.168.1.50:18766".into(),
+            token: "tok".into(),
+            cert_fingerprint: Some("ab".repeat(32)),
+            cf_access: None,
+            status: status.clone(),
+            seen_at_ms: u64::MAX / 2,
+        };
+        let err_http = FleetGpuRuntime::new(peer_http)
+            .chat_tools(&tool_followup(Vec::new()), &CancelToken::new())
+            .expect_err("plaintext http must fail");
+        assert!(err_http.contains("https://"), "{err_http}");
+
+        let peer_unpinned = super::super::fleet_compute::FleetGpuPeer {
+            hub_id: "hub-unpinned".into(),
+            hub_name: "Desk".into(),
+            base_url: "https://192.168.1.50:18766".into(),
+            token: "tok".into(),
+            cert_fingerprint: None,
+            cf_access: None,
+            status,
+            seen_at_ms: u64::MAX / 2,
+        };
+        let err_pin = FleetGpuRuntime::new(peer_unpinned)
+            .chat_tools(&tool_followup(Vec::new()), &CancelToken::new())
+            .expect_err("unpinned LAN must fail closed");
+        assert!(err_pin.contains("fingerprint"), "{err_pin}");
     }
 }

@@ -1,3 +1,4 @@
+import { errorText } from "./errorText";
 import { useCallback, useEffect, useEffectEvent, useRef, useState } from "react";
 import {
   pulseLiveAllow,
@@ -9,7 +10,7 @@ import {
   type LiveView,
 } from "./api";
 import { useModalFocus } from "./ui";
-import "./Workboard.css";
+import "./features/workboard/Workboard.css";
 
 export const START_FIX = "Start fix";
 export const STOP_FIX = "Stop fix";
@@ -83,7 +84,7 @@ export function LiveWindow({
     try {
       setView(await act());
     } catch (err) {
-      setError(String(err));
+      setError(errorText(err));
     } finally {
       setBusy(false);
     }

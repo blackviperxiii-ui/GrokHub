@@ -2,7 +2,7 @@
 // suggested apps (MCP Connectors), skills, local-model offer, IDE import,
 // sandbox confirmation (never turns it off), first task, and a short tour.
 import { useCallback, useEffect, useRef, useState } from "react";
-import "./Settings.css";
+import "./features/settings/Settings.css";
 import {
   addCatalogConnector,
   connectorCatalog,
@@ -15,6 +15,8 @@ import {
   type SkillRow,
 } from "./api";
 import { PRODUCT_NAME } from "./brand";
+import { errorText } from "./errorText";
+import { startPoll } from "./features/poll/startPoll";
 import {
   finishFirstRunV2,
   FIRST_RUN_V2_EVENT,
@@ -50,10 +52,13 @@ const SKILL_HINTS = ["how", "viper-mode", "tdd", "verify-this", "land-it", "qa-w
 
 export function FirstRunV2({
   after,
+  auto = true,
   onAsk,
 }: {
   /** True once Auto Setup's first-run window is closed. */
   after: boolean;
+  /** False: never opens by itself; only Settings opens it. */
+  auto?: boolean;
   /** Send a first chat message (opens Chat). */
   onAsk: (text: string) => void;
 }) {
@@ -79,7 +84,7 @@ export function FirstRunV2({
 
   // Wait until Get to know you is no longer pending.
   useEffect(() => {
-    if (!after) return;
+    if (!after || !auto) return;
     let live = true;
     onboard({ act: "view" }).then(
       (reply) => {
@@ -94,7 +99,7 @@ export function FirstRunV2({
     return () => {
       live = false;
     };
-  }, [after]);
+  }, [after, auto]);
 
   useEffect(() => {
     const onOpen = (e: Event) => {
@@ -119,8 +124,8 @@ export function FirstRunV2({
 
   // When Get to know you closes (skip/save), re-check so this wizard can open.
   useEffect(() => {
-    if (!after || !onboardPending) return;
-    const timer = window.setInterval(() => {
+    if (!after || !auto || !onboardPending) return;
+    return startPoll(() => {
       onboard({ act: "view" }).then(
         (reply) => {
           setOnboardPending(reply?.pending === true);
@@ -128,9 +133,8 @@ export function FirstRunV2({
         },
         () => setOnboardPending(false),
       );
-    }, 800);
-    return () => window.clearInterval(timer);
-  }, [after, onboardPending]);
+    }, { intervalMs: 800 });
+  }, [after, auto, onboardPending]);
 
   useEffect(() => {
     if (shown) box.current?.focus();
@@ -147,7 +151,7 @@ export function FirstRunV2({
           const wanted = new Set(SUGGESTED_APPS.map((a) => a.id));
           setApps(view.rows.filter((r) => wanted.has(r.id)).slice(0, 8));
         },
-        (err) => setError(String(err)),
+        (err) => setError(errorText(err)),
       );
     }
     if (step === "skills" && skills === null) {
@@ -161,11 +165,11 @@ export function FirstRunV2({
           setSkills(ranked.slice(0, 8));
           setPickedSkills(new Set(ranked.filter((s) => s.on).map((s) => s.name).slice(0, 8)));
         },
-        (err) => setError(String(err)),
+        (err) => setError(errorText(err)),
       );
     }
     if (step === "local" && local === null) {
-      getLocalAi().then(setLocal, (err) => setError(String(err)));
+      getLocalAi().then(setLocal, (err) => setError(errorText(err)));
     }
     if (step === "import" && sources.length === 0) {
       onboard({ act: "view" }).then(
@@ -368,7 +372,7 @@ export function FirstRunV2({
         await signInConnector(name).catch(() => {});
       }
     } catch (err) {
-      setError(String(err));
+      setError(errorText(err));
     } finally {
       setBusy(false);
     }
@@ -386,7 +390,7 @@ export function FirstRunV2({
         return next;
       });
     } catch (err) {
-      setError(String(err));
+      setError(errorText(err));
     } finally {
       setBusy(false);
     }
@@ -424,7 +428,7 @@ export function FirstRunV2({
       if (next?.note) setError(next.note);
       else setError(`Added notes from ${source.label}. Review them in Settings → Personal.`);
     } catch (err) {
-      setError(String(err));
+      setError(errorText(err));
     } finally {
       setBusy(false);
     }

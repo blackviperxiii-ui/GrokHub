@@ -1,8 +1,20 @@
 // Renders a reply's Markdown (./markdown) as React elements. Text only ever lands in the
 // DOM as text nodes: no dangerouslySetInnerHTML, so `<script>` or raw HTML in a
 // reply shows as the characters it is.
-import { memo, useEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from "react";
+import {
+  memo,
+  useDeferredValue,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type MouseEvent,
+  type ReactNode,
+} from "react";
+import { Copy } from "lucide-react";
 import { openUrl } from "./api";
+import { repairStreamingMarkdown } from "./features/chat/repairStreamingMarkdown";
+import { highlightCodeBlock } from "./features/chat/shikiHighlight";
 import {
   codeTokens,
   mdBlocks,
@@ -10,42 +22,17 @@ import {
   mdLinkOk,
   mdPlain,
   mdSpans,
+  type CodeTok,
   type MdBlock,
   type MdSpan,
 } from "./md";
+import { copyText } from "./features/clipboard/copyText";
 import { inShell } from "./transport";
 
 export const COPY_LABEL = "Copy";
 export const COPIED_LABEL = "Copied";
 export const COPY_FAILED_LABEL = "Can't copy";
 const COPY_FLASH_MS = 1500;
-
-/** Puts `text` on the clipboard. Falls back to a hidden textarea where the
- * async API is missing (a web app served over plain http). */
-async function copyText(text: string): Promise<boolean> {
-  try {
-    if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(text);
-      return true;
-    }
-  } catch {
-    // Try the fallback below.
-  }
-  const area = document.createElement("textarea");
-  area.value = text;
-  area.setAttribute("readonly", "");
-  area.style.position = "fixed";
-  area.style.opacity = "0";
-  document.body.appendChild(area);
-  area.select();
-  try {
-    return document.execCommand?.("copy") ?? false;
-  } catch {
-    return false;
-  } finally {
-    area.remove();
-  }
-}
 
 function Link({ text, url }: { text: string; url: string }) {
   // md_spans only builds http(s) links; check again before anything opens.
@@ -99,11 +86,66 @@ const SR_ONLY_STYLE = {
   whiteSpace: "nowrap",
 } as const;
 
-function CodeBlock({ lang, body }: { lang: string; body: string }) {
+/** Test-only: render counts for memoized blocks, keyed by a stable signature. */
+export const mdBlockRenderCounts = new Map<string, number>();
+
+function blockSignature(block: MdBlock): string {
+  switch (block.kind) {
+    case "heading":
+      return `heading:${block.level}:${block.text}`;
+    case "bullet":
+      return `bullet:${block.depth}:${block.text}`;
+    case "numbered":
+      return `numbered:${block.depth}:${block.num}:${block.text}`;
+    case "task":
+      return `task:${block.depth}:${block.done}:${block.text}`;
+    case "quote":
+      return `quote:${block.text}`;
+    case "rule":
+      return "rule";
+    case "table":
+      return `table:${block.header.join("\0")}\0${block.align.join(",")}\0${block.rows.map((r) => r.join("\0")).join("\n")}`;
+    case "code":
+      return `code:${block.lang}:${block.body}`;
+    case "para":
+      return `para:${block.text}`;
+    case "blank":
+      return "blank";
+    default: {
+      const _exhaustive: never = block;
+      return _exhaustive;
+    }
+  }
+}
+
+function sameBlock(a: MdBlock, b: MdBlock): boolean {
+  return a === b || blockSignature(a) === blockSignature(b);
+}
+
+function fallbackTokLines(lang: string, body: string): [CodeTok, string][][] {
+  return mdLines(body).map((line) => codeTokens(lang, line));
+}
+
+const CodeBlock = memo(function CodeBlock({ lang, body }: { lang: string; body: string }) {
   const [label, setLabel] = useState(COPY_LABEL);
   const [status, setStatus] = useState("");
+  const syncLines = useMemo(() => fallbackTokLines(lang, body), [lang, body]);
+  const highlightKey = `${lang}\0${body}`;
+  const [upgrade, setUpgrade] = useState<{ key: string; lines: [CodeTok, string][][] } | null>(null);
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   useEffect(() => () => clearTimeout(timer.current), []);
+  // Sync highlighter paints first; Shiki upgrades from a worker when it can.
+  useEffect(() => {
+    let cancelled = false;
+    void highlightCodeBlock(lang, body).then((lines) => {
+      if (cancelled || !lines) return;
+      setUpgrade({ key: highlightKey, lines });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [lang, body, highlightKey]);
+  const tokLines = upgrade?.key === highlightKey ? upgrade.lines : syncLines;
   async function copy() {
     const ok = await copyText(body);
     const next = ok ? COPIED_LABEL : COPY_FAILED_LABEL;
@@ -116,7 +158,6 @@ function CodeBlock({ lang, body }: { lang: string; body: string }) {
     }, COPY_FLASH_MS);
   }
   const tag = lang || "code";
-  const lines = mdLines(body);
   return (
     <div className="md-code" role="group" aria-label={`${tag} code`}>
       <div className="md-code-head">
@@ -128,6 +169,7 @@ function CodeBlock({ lang, body }: { lang: string; body: string }) {
           title="Copy this code"
           onClick={() => void copy()}
         >
+          <Copy size={14} strokeWidth={1.8} aria-hidden />
           {label}
         </button>
         <span role="status" aria-live="polite" style={SR_ONLY_STYLE}>
@@ -136,10 +178,10 @@ function CodeBlock({ lang, body }: { lang: string; body: string }) {
       </div>
       <pre>
         <code>
-          {lines.map((line, n) => (
+          {tokLines.map((tokens, n) => (
             <span key={n}>
               {n > 0 && "\n"}
-              {codeTokens(lang, line).map(([tok, text], t) =>
+              {tokens.map(([tok, text], t) =>
                 tok === "plain" ? (
                   text
                 ) : (
@@ -154,7 +196,7 @@ function CodeBlock({ lang, body }: { lang: string; body: string }) {
       </pre>
     </div>
   );
-}
+});
 
 function Table({ block }: { block: Extract<MdBlock, { kind: "table" }> }) {
   return (
@@ -245,49 +287,67 @@ function Item({ item }: { item: ListBlock }) {
   }
 }
 
-function Block({ block }: { block: MdBlock }): ReactNode {
-  switch (block.kind) {
-    case "heading": {
-      const H = `h${block.level}` as "h1";
-      return <H className="md-heading">{mdPlain(block.text)}</H>;
+const Block = memo(
+  function Block({ block }: { block: MdBlock }): ReactNode {
+    if (import.meta.env.MODE === "test") {
+      const key = blockSignature(block);
+      mdBlockRenderCounts.set(key, (mdBlockRenderCounts.get(key) ?? 0) + 1);
     }
-    case "quote":
-      return (
-        <blockquote className="md-quote">
-          {mdLines(block.text).map((line, i) =>
-            line.trim() === "" ? (
-              <div key={i} className="md-gap" />
-            ) : (
-              <p key={i}>
-                <Inline line={line} />
-              </p>
-            ),
-          )}
-        </blockquote>
-      );
-    case "rule":
-      return <hr className="md-rule" />;
-    case "table":
-      return <Table block={block} />;
-    case "code":
-      return <CodeBlock lang={block.lang} body={block.body} />;
-    case "blank":
-      return <div className="md-gap" />;
-    case "para":
-      return (
-        <p className="md-para">
-          <Inline line={block.text} />
-        </p>
-      );
-    default:
-      return null;
-  }
-}
+    switch (block.kind) {
+      case "heading": {
+        const H = `h${block.level}` as "h1";
+        return <H className="md-heading">{mdPlain(block.text)}</H>;
+      }
+      case "quote":
+        return (
+          <blockquote className="md-quote">
+            {mdLines(block.text).map((line, i) =>
+              line.trim() === "" ? (
+                <div key={i} className="md-gap" />
+              ) : (
+                <p key={i}>
+                  <Inline line={line} />
+                </p>
+              ),
+            )}
+          </blockquote>
+        );
+      case "rule":
+        return <hr className="md-rule" />;
+      case "table":
+        return <Table block={block} />;
+      case "code":
+        return <CodeBlock lang={block.lang} body={block.body} />;
+      case "blank":
+        return <div className="md-gap" />;
+      case "para":
+        return (
+          <p className="md-para">
+            <Inline line={block.text} />
+          </p>
+        );
+      default:
+        return null;
+    }
+  },
+  (prev, next) => sameBlock(prev.block, next.block),
+);
 
 /** One reply as Markdown. Memoized on the text, so a streaming reply re-parses
- * only its own bubble as it grows. */
-export const Markdown = memo(function Markdown({ text }: { text: string }) {
-  const groups = useMemo(() => group(mdBlocks(text)), [text]);
+ * only its own bubble as it grows. When `streaming`, remend closes half-open
+ * markers first; finished messages omit that pass and stay byte-identical.
+ * Streaming text is deferred so earlier blocks stay responsive while the tip grows. */
+export const Markdown = memo(function Markdown({
+  text,
+  streaming = false,
+}: {
+  text: string;
+  streaming?: boolean;
+}) {
+  const deferredText = useDeferredValue(text);
+  const live = streaming ? deferredText : text;
+  const source = streaming ? repairStreamingMarkdown(live) : text;
+  const groups = useMemo(() => group(mdBlocks(source)), [source]);
   return (
     <div className="md">
       {groups.map((g, i) => {

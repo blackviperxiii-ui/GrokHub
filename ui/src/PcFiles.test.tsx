@@ -5,11 +5,13 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { FilesHelpers } from "./pcFilesApi";
 
 const api = vi.hoisted(() => ({
+  pickFolder: vi.fn<(title?: string) => Promise<string | null>>(),
   getPcFiles: vi.fn(),
   setPcFilesSwitch: vi.fn(),
   setPcFolders: vi.fn(),
   setPcModelsFolder: vi.fn(),
   addPcPrinter: vi.fn(),
+  findPcPrinters: vi.fn(),
   removePcPrinter: vi.fn(),
   setPcPrinterOn: vi.fn(),
   pcTidyReview: vi.fn(),
@@ -23,7 +25,39 @@ const api = vi.hoisted(() => ({
   testHomeAssistant: vi.fn(),
 }));
 
+const childEffects = vi.hoisted(() => ({
+  emitOnMount: false,
+  hubCalls: 0,
+  matterCalls: 0,
+}));
+
 vi.mock("./pcFilesApi", () => api);
+vi.mock("./api", () => ({ pickFolder: api.pickFolder }));
+
+vi.mock("./features/hub-mode/HubMode", async () => {
+  const { useEffect } = await import("react");
+  return {
+    HubMode: ({ onNote }: { onNote: (msg: string) => void }) => {
+      useEffect(() => {
+        childEffects.hubCalls += 1;
+        if (childEffects.emitOnMount) onNote("Hub ready");
+      }, [onNote]);
+      return null;
+    },
+  };
+});
+vi.mock("./features/home-matter/AddDevice", async () => {
+  const { useEffect } = await import("react");
+  return {
+    AddDevice: ({ onNote }: { onNote: (msg: string) => void }) => {
+      useEffect(() => {
+        childEffects.matterCalls += 1;
+        if (childEffects.emitOnMount) onNote("Matter ready");
+      }, [onNote]);
+      return null;
+    },
+  };
+});
 
 import { PcFiles } from "./PcFiles";
 
@@ -66,8 +100,12 @@ const HOME_OFF = {
 describe("PcFiles", () => {
   beforeEach(() => {
     for (const fn of Object.values(api)) fn.mockReset();
+    childEffects.emitOnMount = false;
+    childEffects.hubCalls = 0;
+    childEffects.matterCalls = 0;
     api.getPcFiles.mockResolvedValue(FRESH);
     api.getHomeAssistant.mockResolvedValue(HOME_OFF);
+    api.findPcPrinters.mockResolvedValue([]);
   });
 
   it("shows every switch off, as in the cabin, and none of their extras", async () => {
@@ -209,5 +247,149 @@ describe("PcFiles", () => {
     await userEvent.click(screen.getByRole("button", { name: "Test connection" }));
     expect(api.testHomeAssistant).toHaveBeenCalled();
     expect(await screen.findByText("Connected. Home Assistant API is reachable.")).toBeVisible();
+  });
+
+  it("picks models and code folders with Browse", async () => {
+    api.getPcFiles.mockResolvedValue({ ...FRESH, modelDrop: true, resumeCode: true });
+    api.pickFolder.mockResolvedValueOnce("/picked/models").mockResolvedValueOnce("/picked/code");
+    api.setPcModelsFolder.mockResolvedValue({ ...FRESH, modelDrop: true, resumeCode: true, modelsFolder: "/picked/models" });
+    api.setPcFolders.mockResolvedValue({ ...FRESH, modelDrop: true, resumeCode: true, modelsFolder: "/picked/models", codeFolders: ["/picked/code"] });
+
+    render(<PcFiles />);
+    const browseButtons = await screen.findAllByRole("button", { name: "Browse" });
+    expect(browseButtons).toHaveLength(2);
+
+    await userEvent.click(browseButtons[0]);
+    expect(api.pickFolder).toHaveBeenNthCalledWith(1, "Choose a models folder");
+    expect(api.setPcModelsFolder).toHaveBeenCalledWith("/picked/models");
+    expect(screen.getByLabelText("Models folder")).toHaveValue("/picked/models");
+
+    await userEvent.click(browseButtons[1]);
+    expect(api.pickFolder).toHaveBeenNthCalledWith(2, "Choose a code folder");
+    expect(api.setPcFolders).toHaveBeenCalledWith("codeFolders", ["/picked/code"]);
+    expect(await screen.findByRole("button", { name: "Remove /picked/code" })).toBeVisible();
+  });
+
+  it("shows an inline errorText error without saving when a PC folder path is invalid", async () => {
+    api.getPcFiles.mockResolvedValue({ ...FRESH, modelDrop: true, resumeCode: true });
+    render(<PcFiles />);
+
+    await userEvent.type(await screen.findByLabelText("Models folder"), "relative/models");
+    await userEvent.click(screen.getByRole("button", { name: "Save folder" }));
+    expect(api.setPcModelsFolder).not.toHaveBeenCalled();
+
+    await userEvent.type(screen.getByLabelText("Add to code folders"), "./bad-code");
+    await userEvent.click(screen.getByRole("button", { name: "Add folder" }));
+    expect(api.setPcFolders).not.toHaveBeenCalled();
+
+    const alerts = await screen.findAllByRole("alert");
+    expect(alerts.map((a) => a.textContent)).toEqual([
+      "relative/models isn't a full folder path.",
+      "./bad-code isn't a full folder path.",
+    ]);
+  });
+
+  it("shows Try again on initial load failure and keeps Home Assistant visible with retry on failure", async () => {
+    api.getPcFiles.mockRejectedValueOnce("Couldn't read PC helpers");
+    api.getPcFiles.mockResolvedValueOnce(FRESH);
+    api.getHomeAssistant.mockRejectedValueOnce("Keychain locked");
+    api.getHomeAssistant.mockResolvedValueOnce(HOME_OFF);
+    render(<PcFiles />);
+
+    expect(await screen.findByRole("status")).toHaveTextContent("Couldn't read PC helpers");
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    await screen.findByRole("switch", { name: "Log internet drops" });
+
+    const ha = screen.getByRole("region", { name: "Home Assistant" });
+    expect(await within(ha).findByRole("status")).toHaveTextContent("Keychain locked");
+    await userEvent.click(within(ha).getByRole("button", { name: "Try again" }));
+    expect(await screen.findByRole("switch", { name: "Let chat control Home Assistant devices" })).toBeVisible();
+  });
+
+  it("places save status near its section and catches NetLog onSaved refresh failures", async () => {
+    api.getPcFiles.mockResolvedValueOnce({ ...FRESH, netLog: true });
+    api.getPcFiles.mockRejectedValueOnce("Refresh failed after speed test");
+    api.pcSpeedTest.mockResolvedValue(120);
+    render(<PcFiles />);
+
+    const net = await screen.findByRole("region", { name: "Internet log" });
+    await userEvent.click(await within(net).findByRole("button", { name: "Test speed now" }));
+    expect(await within(net).findByRole("status")).toHaveTextContent("Refresh failed after speed test");
+  });
+
+  it("discovers LAN printers with Find printers on my network and adds one with one click", async () => {
+    const found = { name: "Voron 2.4", kind: "Moonraker", endpoint: "192.168.1.50:7125" };
+    const saved = { key: "192.168.1.50:7125", name: "Voron 2.4", kind: "Moonraker", enabled: true };
+    api.getPcFiles.mockResolvedValue({ ...FRESH, printAlerts: true });
+    api.findPcPrinters.mockResolvedValueOnce([found]);
+    api.addPcPrinter.mockResolvedValueOnce({ ...FRESH, printAlerts: true, printers: [saved] });
+    render(<PcFiles />);
+
+    await userEvent.click(await screen.findByRole("button", { name: "Find printers on my network" }));
+    const list = await screen.findByRole("list", { name: "Printers found on your network" });
+    expect(within(list).getByText("Voron 2.4 (Moonraker · 192.168.1.50:7125)")).toBeVisible();
+    await userEvent.click(within(list).getByRole("button", { name: "Add Voron 2.4" }));
+    expect(api.addPcPrinter).toHaveBeenCalledWith("192.168.1.50:7125");
+    expect(await screen.findByRole("button", { name: "Watch Voron 2.4" })).toBeVisible();
+  });
+
+  it("offers Undo to restore the exact saved entry after removing a printer or folder", async () => {
+    const printer = { key: "192.168.1.50:7125", name: "Voron", kind: "Moonraker", enabled: true };
+    api.getPcFiles.mockResolvedValue({ ...FRESH, printAlerts: true, printers: [printer], resumeCode: true, codeFolders: ["/repo-a"] });
+    api.removePcPrinter.mockResolvedValueOnce({ ...FRESH, printAlerts: true, printers: [], resumeCode: true, codeFolders: ["/repo-a"] });
+    api.addPcPrinter.mockResolvedValueOnce({ ...FRESH, printAlerts: true, printers: [printer], resumeCode: true, codeFolders: ["/repo-a"] });
+    api.setPcFolders.mockResolvedValueOnce({ ...FRESH, printAlerts: true, printers: [printer], resumeCode: true, codeFolders: [] });
+    api.setPcFolders.mockResolvedValueOnce({ ...FRESH, printAlerts: true, printers: [printer], resumeCode: true, codeFolders: ["/repo-a"] });
+
+    render(<PcFiles />);
+    const printersSection = await screen.findByRole("region", { name: "3D printers" });
+    await userEvent.click(await within(printersSection).findByRole("button", { name: "Remove Voron" }));
+    expect(api.removePcPrinter).toHaveBeenCalledWith("192.168.1.50:7125");
+    await userEvent.click(await within(printersSection).findByRole("button", { name: "Undo" }));
+    expect(api.addPcPrinter).toHaveBeenCalledWith("192.168.1.50:7125");
+    expect(await within(printersSection).findByRole("button", { name: "Watch Voron" })).toBeVisible();
+
+    const codeSection = screen.getByRole("region", { name: "Code reminders" });
+    await userEvent.click(within(codeSection).getByRole("button", { name: "Remove /repo-a" }));
+    expect(api.setPcFolders).toHaveBeenLastCalledWith("codeFolders", []);
+    await userEvent.click(await within(codeSection).findByRole("button", { name: "Undo" }));
+    expect(api.setPcFolders).toHaveBeenLastCalledWith("codeFolders", ["/repo-a"]);
+  });
+
+  it("prevents duplicate requests on rapid double-clicks of toggles and Move to Trash", async () => {
+    let resolveSwitch: (v: FilesHelpers) => void = () => {};
+    let resolveTrash: (v: { moved: number; note: string }) => void = () => {};
+    api.getPcFiles.mockResolvedValue({ ...FRESH, downloadsTidy: true });
+    api.setPcFilesSwitch.mockImplementationOnce(() => new Promise((res) => (resolveSwitch = res)));
+    api.pcTidyReview.mockResolvedValue([
+      { name: "setup.exe", bytes: 3_000_000, size: "3 MB", kind: "Old installer", why: "Already installed" },
+    ]);
+    api.pcTidyTrash.mockImplementationOnce(() => new Promise((res) => (resolveTrash = res)));
+
+    render(<PcFiles />);
+    await userEvent.dblClick(await screen.findByRole("switch", { name: "Log internet drops" }));
+    expect(api.setPcFilesSwitch).toHaveBeenCalledTimes(1);
+    resolveSwitch({ ...FRESH, downloadsTidy: true, netLog: true });
+    await screen.findByText("No drops logged yet.");
+
+    await userEvent.click(screen.getByRole("button", { name: "Review Downloads cleanup" }));
+    await userEvent.click(await screen.findByRole("button", { name: "setup.exe · 3 MB" }));
+    await userEvent.click(screen.getByRole("button", { name: "Move picked files to the Trash…" }));
+    await userEvent.dblClick(screen.getByRole("button", { name: "Move to Trash" }));
+    expect(api.pcTidyTrash).toHaveBeenCalledTimes(1);
+    resolveTrash({ moved: 1, note: "Moved 1 file (3 MB) to the Trash." });
+    expect(await screen.findByText("Moved 1 file (3 MB) to the Trash.")).toBeVisible();
+  });
+
+  it("keeps HubMode and AddDevice note callbacks referentially stable across re-renders", async () => {
+    childEffects.emitOnMount = true;
+    api.setPcFilesSwitch.mockResolvedValue({ ...FRESH, netLog: true });
+    render(<PcFiles />);
+    expect(await screen.findByText("Hub ready")).toBeVisible();
+    expect(screen.getByText("Matter ready")).toBeVisible();
+    await userEvent.click(screen.getByRole("switch", { name: "Log internet drops" }));
+    expect(await screen.findByText("Saved.")).toBeVisible();
+    expect(childEffects.hubCalls).toBe(1);
+    expect(childEffects.matterCalls).toBe(1);
   });
 });

@@ -2,7 +2,14 @@ import "@testing-library/jest-dom/vitest";
 import { act, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { PluginAct, PluginEntry, PluginMarket, PluginPage, PluginRow } from "./api";
+import type {
+  PluginAct,
+  PluginActionResult,
+  PluginEntry,
+  PluginMarket,
+  PluginPage,
+  PluginRow,
+} from "./api";
 
 const api = vi.hoisted(() => ({
   getPlugins: vi.fn<() => Promise<PluginPage>>(),
@@ -39,7 +46,7 @@ import {
   compareVersions,
   entryStatus,
   filterEntries,
-  noteWorked,
+  pageOutcome,
 } from "./Marketplace";
 
 function row(over: Partial<PluginRow> = {}): PluginRow {
@@ -56,8 +63,20 @@ function row(over: Partial<PluginRow> = {}): PluginRow {
   };
 }
 
-function page(rows: PluginRow[], note = "", marketUrl = ""): PluginPage {
-  return { rows, note, marketUrl };
+function page(
+  rows: PluginRow[],
+  note: string | PluginActionResult = "",
+  marketUrl = "",
+): PluginPage {
+  if (typeof note === "string") {
+    return {
+      rows,
+      marketUrl,
+      note,
+      result: note ? { ok: true, note } : null,
+    };
+  }
+  return { rows, marketUrl, note: note.note, result: note };
 }
 
 function entry(over: Partial<PluginEntry> = {}): PluginEntry {
@@ -104,6 +123,11 @@ describe("Marketplace", () => {
     await userEvent.keyboard("{ArrowRight}");
     expect(screen.getByRole("tab", { name: "Plugins" })).toHaveAttribute("aria-selected", "true");
     await screen.findByText(PLUGINS_EMPTY);
+    await userEvent.keyboard("{End}");
+    expect(screen.getByRole("tab", { name: "Connectors" })).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByRole("tab", { name: "Connectors" })).toHaveFocus();
+    await userEvent.keyboard("{Home}");
+    expect(screen.getByRole("tab", { name: "Plugins" })).toHaveAttribute("aria-selected", "true");
     await userEvent.click(screen.getByRole("button", { name: "Connectors" }));
     expect(screen.getByText("Connectors list")).toBeVisible();
 
@@ -137,7 +161,7 @@ describe("Marketplace plugins", () => {
     });
     render(<PluginsTab />);
     await screen.findByRole("list", { name: "Installed plugins" });
-    await userEvent.click(screen.getByRole("button", { name: "Fetch list" }));
+    await userEvent.click(screen.getByRole("button", { name: "Load catalog" }));
 
     expect(marketCard("ship-kit").getByText("Installed")).toBeVisible();
     expect(marketCard("ship-kit").queryByRole("button")).toBeNull();
@@ -167,14 +191,14 @@ describe("Marketplace plugins", () => {
     });
     render(<PluginsTab />);
     await screen.findByText(PLUGINS_EMPTY);
-    await userEvent.click(screen.getByRole("button", { name: "Fetch list" }));
+    await userEvent.click(screen.getByRole("button", { name: "Load catalog" }));
     const names = () =>
       within(screen.getByRole("list", { name: "Marketplace" }))
         .getAllByRole("listitem")
         .map((li) => li.getAttribute("aria-label"));
     expect(names()).toEqual(["ship-kit", "deploy-kit"]);
 
-    const search = screen.getByRole("searchbox", { name: "Search the index" });
+    const search = screen.getByRole("searchbox", { name: "Search catalog" });
     await userEvent.type(search, "release");
     expect(names()).toEqual(["deploy-kit"]);
     await userEvent.clear(search);
@@ -188,25 +212,31 @@ describe("Marketplace plugins", () => {
     expect(screen.queryByText(MARKET_EMPTY)).toBeNull();
   });
 
-  it("labels plugins a preview and says what to do when empty", async () => {
+  it("labels plugins a preview and says what to do when empty without auto-fetching featured", async () => {
     api.getPlugins.mockResolvedValue(page([]));
     render(<PluginsTab />);
-    expect(await screen.findByText(PLUGINS_EMPTY)).toBeVisible();
+    expect(await screen.findByText("No plugins installed")).toBeVisible();
+    expect(screen.getByText(PLUGINS_EMPTY)).toBeVisible();
+    expect(api.fetchPluginMarket).not.toHaveBeenCalled();
     expect(screen.queryByText(/cabin/)).toBeNull();
     expect(
       screen.getByRole("heading", { name: "Plugins Preview" }),
     ).toBeVisible();
     expect(screen.getByText("Preview")).toHaveAttribute(
       "title",
-      "A preview: plugins work, but how they install and trust may change.",
+      "Preview: plugins work, though how they install and get trusted may change.",
     );
     expect(PLUGINS_TIP).not.toMatch(/cabin/i);
     expect(screen.getByText(PLUGINS_MCP_NOTE)).toBeVisible();
     expect(
-      screen.getByText("Nothing from the bundle runs. It installs off and untrusted."),
+      screen.getByText(
+        "Nothing runs on install. New plugins stay off and untrusted until you review them.",
+      ),
     ).toBeVisible();
     expect(
-      screen.getByText("An https index URL. Fetch only lists entries; Install is a separate step."),
+      screen.getByText(
+        "An https catalog URL. Loading only lists plugins; installing is a separate step.",
+      ),
     ).toBeVisible();
     expect(screen.queryByText(MARKET_EMPTY)).toBeNull();
   });
@@ -236,7 +266,7 @@ describe("Marketplace plugins", () => {
     expect(card("ship-kit").getByText("hooks: path escapes the bundle")).toHaveClass("warn");
     expect(card("ship-kit").getByText("skills/ship")).not.toHaveClass("warn");
     expect(card("ship-kit").getByText("Not trusted · off · has refused parts")).toBeVisible();
-    expect(card("ship-kit").getByText("Remove the installed copy.")).toBeVisible();
+    expect(card("ship-kit").getByText("Remove this plugin from your computer.")).toBeVisible();
   });
 
   it("says when a bundle can't be trusted, and shows an unlabelled summary whole", async () => {
@@ -259,7 +289,7 @@ describe("Marketplace plugins", () => {
     const whole = card("odd-kit").getByText(/^odd-kit 9/);
     expect(whole.textContent).toBe("odd-kit 9\nfree text");
     expect(whole).toHaveClass("plugin-whole");
-    expect(card("odd-kit").queryByText("Remove the installed copy.")).toBeNull();
+    expect(card("odd-kit").queryByText("Remove this plugin from your computer.")).toBeNull();
   });
 
   it("opens the Connectors tab from the MCP note", async () => {
@@ -281,21 +311,22 @@ describe("Marketplace plugins", () => {
     render(<PluginsTab />);
     await screen.findByText(PLUGINS_EMPTY);
     expect(screen.queryByText(MARKET_EMPTY)).toBeNull();
-    await userEvent.click(screen.getByRole("button", { name: "Fetch list" }));
-    expect(await screen.findByText("No marketplace entries.")).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "Load catalog" }));
+    expect(await screen.findByText("This catalog has no plugins.")).toBeVisible();
   });
 
   it("a fetch that fails says why and never calls the index empty", async () => {
     api.getPlugins.mockResolvedValue(page([], "", "https://example.com/index.json"));
     api.fetchPluginMarket.mockResolvedValue({
       entries: [],
-      page: page([], "marketplace fetch failed: 404", "https://example.com/index.json"),
+      page: page([], { ok: false, note: "marketplace fetch failed: 404" }, "https://example.com/index.json"),
       read: false,
     });
     render(<PluginsTab />);
     await screen.findByText(PLUGINS_EMPTY);
-    await userEvent.click(screen.getByRole("button", { name: "Fetch list" }));
+    await userEvent.click(screen.getByRole("button", { name: "Load catalog" }));
     expect(await screen.findByText("marketplace fetch failed: 404")).toBeVisible();
+    expect(screen.getByRole("status")).toHaveClass("status--error");
     expect(screen.queryByText(MARKET_EMPTY)).toBeNull();
   });
 
@@ -304,15 +335,15 @@ describe("Marketplace plugins", () => {
     api.fetchPluginMarket
       .mockResolvedValueOnce({
         entries: [],
-        page: page([], "0 entries. Nothing was installed.", "https://example.com/index.json"),
+        page: page([], "0 plugins listed. Nothing was installed.", "https://example.com/index.json"),
         read: true,
       })
       .mockRejectedValueOnce(new Error("Can't reach your computer."));
     render(<PluginsTab />);
     await screen.findByText(PLUGINS_EMPTY);
-    await userEvent.click(screen.getByRole("button", { name: "Fetch list" }));
+    await userEvent.click(screen.getByRole("button", { name: "Load catalog" }));
     expect(await screen.findByText(MARKET_EMPTY)).toBeVisible();
-    await userEvent.click(screen.getByRole("button", { name: "Fetch list" }));
+    await userEvent.click(screen.getByRole("button", { name: "Load catalog" }));
     expect(await screen.findByText(/Can't reach your computer\./)).toBeVisible();
     expect(screen.queryByText(MARKET_EMPTY)).toBeNull();
   });
@@ -330,16 +361,16 @@ describe("Marketplace plugins", () => {
             source: "https://example.com/ship-kit.git",
           },
         ],
-        page: page([], "1 entries. Nothing was installed.", "https://example.com/index.json"),
+        page: page([], "1 plugin listed. Nothing was installed.", "https://example.com/index.json"),
         read: true,
       })
       .mockReturnValueOnce(new Promise((_, reject) => (refuse = reject)));
     render(<PluginsTab />);
     await screen.findByText(PLUGINS_EMPTY);
-    const fetchList = screen.getByRole("button", { name: "Fetch list" });
-    await userEvent.click(fetchList);
+    const loadCatalog = screen.getByRole("button", { name: "Load catalog" });
+    await userEvent.click(loadCatalog);
     expect(await screen.findByText("Ship helpers")).toBeVisible();
-    await userEvent.click(fetchList);
+    await userEvent.click(loadCatalog);
     expect(api.fetchPluginMarket).toHaveBeenCalledTimes(2);
     expect(screen.getByRole("list", { name: "Marketplace" })).toBeVisible();
     await act(async () => refuse(new Error("Can't reach your computer.")));
@@ -348,7 +379,7 @@ describe("Marketplace plugins", () => {
     expect(screen.queryByText(MARKET_EMPTY)).toBeNull();
   });
 
-  it("installs a bundle off, then trusts it, turns it on and off, and removes it", async () => {
+  it("installs a plugin off, then trusts it, turns it on and off, and removes it", async () => {
     api.getPlugins.mockResolvedValue(page([]));
     api.installPlugin.mockResolvedValue(
       page([row()], "Installed ship-kit. It stays off until you trust it."),
@@ -357,19 +388,19 @@ describe("Marketplace plugins", () => {
       .mockResolvedValueOnce(
         page(
           [row({ trusted: true })],
-          "Trusted ship-kit. It stays off until you enable it.",
+          "Trusted ship-kit. It stays off until you turn it on.",
         ),
       )
       .mockResolvedValueOnce(
-        page([row({ trusted: true, enabled: true })], "Enabled ship-kit."),
+        page([row({ trusted: true, enabled: true })], "Turned on ship-kit."),
       )
       .mockResolvedValueOnce(
-        page([row({ trusted: true })], "Disabled ship-kit."),
+        page([row({ trusted: true })], "Turned off ship-kit."),
       )
       .mockResolvedValueOnce(page([], "Removed ship-kit."));
     render(<PluginsTab />);
 
-    const box = await screen.findByLabelText("Install a bundle");
+    const box = await screen.findByLabelText("Install a plugin");
     await userEvent.type(box, "https://example.com/ship-kit.git{Enter}");
     expect(api.installPlugin).toHaveBeenCalledWith(
       "https://example.com/ship-kit.git",
@@ -391,33 +422,34 @@ describe("Marketplace plugins", () => {
 
     await userEvent.click(screen.getByRole("button", { name: "Turn off" }));
     expect(api.pluginAct).toHaveBeenLastCalledWith("ship-kit", "disable");
-    expect(screen.getByRole("status")).toHaveTextContent("Disabled ship-kit.");
+    expect(screen.getByRole("status")).toHaveTextContent("Turned off ship-kit.");
 
     await userEvent.click(screen.getByRole("button", { name: "Remove" }));
     expect(api.pluginAct).toHaveBeenLastCalledWith("ship-kit", "remove");
     expect(screen.getByText(PLUGINS_EMPTY)).toBeVisible();
   });
 
-  it("keeps the typed source when the install fails, and offers no Remove for a found bundle", async () => {
+  it("keeps the typed source when the install fails, and offers no Remove for a found plugin", async () => {
     api.getPlugins.mockResolvedValue(
       page([row({ name: "home-kit", installed: false })]),
     );
     api.installPlugin.mockResolvedValue(
       page(
         [row({ name: "home-kit", installed: false })],
-        "marketplace entry is not an https, ssh, or file URL, or an absolute path",
+        { ok: false, note: "marketplace entry is not an https, ssh, or file URL, or an absolute path" },
       ),
     );
     render(<PluginsTab />);
     expect(await screen.findByText("home-kit 1.2.0")).toBeVisible();
     expect(screen.queryByRole("button", { name: "Remove" })).toBeNull();
 
-    const box = screen.getByLabelText("Install a bundle");
+    const box = screen.getByLabelText("Install a plugin");
     await userEvent.type(box, "relative/path{Enter}");
     expect(box).toHaveValue("relative/path");
     expect(screen.getByRole("status")).toHaveTextContent(
       "marketplace entry is not an https, ssh, or file URL, or an absolute path",
     );
+    expect(screen.getByRole("status")).toHaveClass("status--error");
   });
 
   it("fetches a marketplace list and installs an entry from it", async () => {
@@ -435,7 +467,7 @@ describe("Marketplace plugins", () => {
       ],
       page: page(
         [],
-        "1 entries. Nothing was installed.",
+        "1 plugin listed. Nothing was installed.",
         "https://example.com/index.json",
       ),
       read: true,
@@ -444,16 +476,16 @@ describe("Marketplace plugins", () => {
       page([row()], "Installed ship-kit. It stays off until you trust it."),
     );
     render(<PluginsTab />);
-    expect(await screen.findByLabelText("Marketplace index")).toHaveValue(
+    expect(await screen.findByLabelText("Plugin catalog")).toHaveValue(
       "https://example.com/index.json",
     );
-    await userEvent.click(screen.getByRole("button", { name: "Fetch list" }));
+    await userEvent.click(screen.getByRole("button", { name: "Load catalog" }));
     expect(api.fetchPluginMarket).toHaveBeenCalledWith(
       "https://example.com/index.json",
     );
     expect(api.installPlugin).not.toHaveBeenCalled();
     expect(screen.getByRole("status")).toHaveTextContent(
-      "1 entries. Nothing was installed.",
+      "1 plugin listed. Nothing was installed.",
     );
 
     const market = within(screen.getByRole("list", { name: "Marketplace" }));
@@ -482,7 +514,8 @@ describe("Marketplace plugins", () => {
     });
     render(<PluginsTab />);
     await screen.findByText(PLUGINS_EMPTY);
-    await userEvent.click(screen.getByRole("button", { name: OFFICIAL_CATALOG_LABEL }));
+    expect(OFFICIAL_CATALOG_LABEL).toBe("Browse featured");
+    await userEvent.click(screen.getByRole("button", { name: "Browse featured" }));
     expect(api.fetchPluginMarket).toHaveBeenCalledWith(XAI_OFFICIAL_PRESET_ID);
     expect(api.installPlugin).not.toHaveBeenCalled();
     const card = within(screen.getByRole("listitem", { name: "vercel" }));
@@ -505,7 +538,7 @@ describe("Marketplace plugins", () => {
     );
     render(<PluginsTab />);
     await screen.findByText(PLUGINS_EMPTY);
-    await userEvent.click(screen.getByRole("button", { name: "Fetch list" }));
+    await userEvent.click(screen.getByRole("button", { name: "Load catalog" }));
     await userEvent.click(screen.getByRole("button", { name: "Install ship-kit" }));
     expect(api.installPlugin).toHaveBeenCalledWith(
       "https://example.com/ship-kit.git",
@@ -518,8 +551,8 @@ describe("Marketplace plugin notes", () => {
   it("shows a backend failure as an error and a success as ok", async () => {
     api.getPlugins.mockResolvedValue(page([row()]));
     api.pluginAct
-      .mockResolvedValueOnce(page([row()], "trust ship-kit 1.2.0 before enabling"))
-      .mockResolvedValueOnce(page([row({ trusted: true })], "Trusted ship-kit. It stays off until you enable it."));
+      .mockResolvedValueOnce(page([row()], { ok: false, note: "trust ship-kit 1.2.0 before enabling" }))
+      .mockResolvedValueOnce(page([row({ trusted: true })], { ok: true, note: "Trusted ship-kit. It stays off until you turn it on." }));
     render(<PluginsTab />);
     await screen.findByRole("list", { name: "Installed plugins" });
     await userEvent.click(screen.getByRole("button", { name: "Trust" }));
@@ -529,27 +562,57 @@ describe("Marketplace plugin notes", () => {
     expect(screen.getByRole("status")).toHaveClass("status--ok");
   });
 
-  it("treats the fetch and clear notes as ok and a failed fetch as an error", async () => {
-    expect(noteWorked("1 entries. Nothing was installed.")).toBe(true);
-    expect(noteWorked("12 entries. Nothing was installed.")).toBe(true);
-    expect(noteWorked("Marketplace URL cleared.")).toBe(true);
-    expect(noteWorked("Removed ship-kit.")).toBe(true);
-    expect(noteWorked("marketplace index: HTTP status client error (404)")).toBe(false);
-    expect(noteWorked("ship-kit is already installed")).toBe(false);
+  it("treats a reworded success as success and a failed result starting with Installed as error", async () => {
+    expect(pageOutcome(page([], { ok: true, note: "Added demo-kit and saved its files." }))).toEqual({
+      ok: true,
+      note: "Added demo-kit and saved its files.",
+    });
+    expect(pageOutcome(page([], { ok: false, note: "Installed copy could not be verified." }))).toEqual({
+      ok: false,
+      note: "Installed copy could not be verified.",
+    });
+
+    api.getPlugins.mockResolvedValue(page([]));
+    api.installPlugin
+      .mockResolvedValueOnce(
+        page([row()], { ok: true, note: "Added ship-kit and saved its files." }),
+      )
+      .mockResolvedValueOnce(
+        page([row()], { ok: false, note: "Installed copy could not be verified." }),
+      );
+    api.pluginAct.mockResolvedValueOnce(
+      page([row({ trusted: true })], { ok: true, note: "Ready to roll." }),
+    );
+    render(<PluginsTab />);
+
+    const box = await screen.findByLabelText("Install a plugin");
+    await userEvent.type(box, "https://example.com/ship-kit.git{Enter}");
+    expect(box).toHaveValue("");
+    expect(screen.getByRole("status")).toHaveTextContent("Added ship-kit and saved its files.");
+    expect(screen.getByRole("status")).toHaveClass("status--ok");
+
+    await userEvent.click(screen.getByRole("button", { name: "Trust" }));
+    expect(screen.getByRole("status")).toHaveTextContent("Ready to roll.");
+    expect(screen.getByRole("status")).toHaveClass("status--ok");
+
+    await userEvent.type(box, "https://example.com/bad-kit.git{Enter}");
+    expect(box).toHaveValue("https://example.com/bad-kit.git");
+    expect(screen.getByRole("status")).toHaveTextContent("Installed copy could not be verified.");
+    expect(screen.getByRole("status")).toHaveClass("status--error");
   });
 
-  it("leaves a typed bundle source alone when an entry from the list installs", async () => {
+  it("leaves a typed plugin source alone when an entry from the list installs", async () => {
     api.getPlugins.mockResolvedValue(page([], "", "https://example.com/index.json"));
     api.fetchPluginMarket.mockResolvedValue({
       entries: [entry()],
-      page: page([], "1 entries. Nothing was installed.", "https://example.com/index.json"),
+      page: page([], "1 plugin listed. Nothing was installed.", "https://example.com/index.json"),
       read: true,
     });
     api.installPlugin.mockResolvedValue(page([row()], "Installed ship-kit. It stays off until you trust it."));
     render(<PluginsTab />);
-    const box = await screen.findByLabelText("Install a bundle");
+    const box = await screen.findByLabelText("Install a plugin");
     await userEvent.type(box, "/home/user/my-bundle");
-    await userEvent.click(screen.getByRole("button", { name: "Fetch list" }));
+    await userEvent.click(screen.getByRole("button", { name: "Load catalog" }));
     await userEvent.click(await screen.findByRole("button", { name: "Install ship-kit" }));
     expect(api.installPlugin).toHaveBeenCalledWith("https://example.com/ship-kit.git");
     expect(box).toHaveValue("/home/user/my-bundle");
@@ -560,8 +623,8 @@ describe("Marketplace plugin notes", () => {
     let done: (p: PluginPage) => void = () => {};
     api.installPlugin.mockReturnValue(new Promise((resolve) => (done = resolve)));
     render(<PluginsTab />);
-    await userEvent.type(await screen.findByLabelText("Install a bundle"), "https://example.com/ship-kit.git{Enter}");
-    expect(screen.getByRole("status")).toHaveTextContent("Installing the bundle…");
+    await userEvent.type(await screen.findByLabelText("Install a plugin"), "https://example.com/ship-kit.git{Enter}");
+    expect(screen.getByRole("status")).toHaveTextContent("Installing plugin…");
     await act(async () => done(page([row()], "Installed ship-kit. It stays off until you trust it.")));
     expect(screen.getByRole("status")).toHaveTextContent("Installed ship-kit. It stays off until you trust it.");
   });

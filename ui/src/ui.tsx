@@ -3,6 +3,7 @@
 // error when it is one, an inline "are you sure" row for destructive actions,
 // outside links that open in the browser, and the title that opens a page.
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode, type RefObject } from "react";
+import { errorText } from "./errorText";
 import { externalUrlOk, openExternal } from "./external";
 
 /** Close a pop-up on Escape or on a press outside `ref`. Only listens while open. */
@@ -36,32 +37,86 @@ export function useDismiss<T extends HTMLElement>(
   return ref;
 }
 
-const TABBABLE = "a[href], button, input, select, textarea, video[controls], [tabindex]";
+const TABBABLE =
+  'a[href], button, input, select, textarea, summary, audio[controls], video[controls], [contenteditable]:not([contenteditable="false"]), [tabindex]';
 /** The open windows, newest last. Only the newest one on screen holds the keyboard. */
 const modals: RefObject<HTMLElement | null>[] = [];
+/** Inert marks from the last sync; cleared on the next. */
+let inerted: HTMLElement[] = [];
+
+function setInert(el: HTMLElement, on: boolean) {
+  el.inert = on;
+  el.toggleAttribute("inert", on);
+}
+
+function shownModals() {
+  return modals.filter((m) => m.current && !m.current.closest("[hidden]"));
+}
+
+function syncModalInert() {
+  for (const el of inerted) setInert(el, false);
+  inerted = [];
+  const shown = shownModals();
+  const top = shown[shown.length - 1];
+  const topEl = top?.current;
+  const root =
+    document.querySelector<HTMLElement>("[data-app-root]") ?? document.getElementById("root");
+  // Only inert the app root when the top window sits beside it (not under it).
+  if (root && topEl && !root.contains(topEl)) {
+    setInert(root, true);
+    inerted.push(root);
+  }
+  for (const m of modals) {
+    const el = m.current;
+    if (!el || !shown.includes(m) || m === top) continue;
+    setInert(el, true);
+    inerted.push(el);
+  }
+}
+
+/** Focusable stops inside a window, including summary / audio / contenteditable. */
+export function modalTabStops(el: HTMLElement): HTMLElement[] {
+  return [...el.querySelectorAll<HTMLElement>(TABBABLE)].filter(
+    (s) =>
+      !s.matches(":disabled") &&
+      (s.tabIndex >= 0 || s.matches('audio[controls], [contenteditable]:not([contenteditable="false"])')),
+  );
+}
 
 /** Keep the keyboard in the window `box` holds while `open`: Tab wraps from its
- * last control to its first, and closing gives focus back to where it was unless
- * `canRestore` returns false (for navigation picks). */
+ * last control to its first, Escape may close via `onEscape`, and closing gives
+ * focus back to where it was unless `canRestore` returns false (for navigation picks). */
 export function useModalFocus(
   box: RefObject<HTMLElement | null>,
   open = true,
   canRestore?: () => boolean,
+  onEscape?: () => void,
 ) {
+  const escapeRef = useRef(onEscape);
+  useEffect(() => {
+    escapeRef.current = onEscape;
+  });
   // A layout effect, so the opener is read before the window's own effect moves focus inside.
   useLayoutEffect(() => {
     if (!open) return;
     const opener = document.activeElement;
     modals.push(box);
+    syncModalInert();
     function onKey(event: KeyboardEvent) {
       const el = box.current;
-      if (event.key !== "Tab" || !el) return;
+      if (!el) return;
       // A window left open on a page that is now hidden holds nothing.
-      const shown = modals.filter((m) => m.current && !m.current.closest("[hidden]"));
+      const shown = shownModals();
       if (shown[shown.length - 1] !== box) return;
-      const stops = [...el.querySelectorAll<HTMLElement>(TABBABLE)].filter(
-        (s) => s.tabIndex >= 0 && !s.matches(":disabled"),
-      );
+      if (event.key === "Escape") {
+        const close = escapeRef.current;
+        if (!close) return;
+        event.preventDefault();
+        close();
+        return;
+      }
+      if (event.key !== "Tab") return;
+      const stops = modalTabStops(el);
       const at = document.activeElement;
       const outside = !el.contains(at);
       const edge = event.shiftKey ? stops[0] : stops[stops.length - 1];
@@ -74,6 +129,7 @@ export function useModalFocus(
     return () => {
       document.removeEventListener("keydown", onKey);
       modals.splice(modals.indexOf(box), 1);
+      syncModalInert();
       // The opener may be far off screen (a shortcut opened the window): don't scroll to it.
       if ((!canRestore || canRestore()) && opener instanceof HTMLElement && opener.isConnected) {
         opener.focus({ preventScroll: true });
@@ -106,7 +162,7 @@ export function useNote() {
   const set = useMemo(
     () => ({
       ok: (text: string | null | undefined) => setNote(text ? { text, error: false } : null),
-      fail: (err: unknown) => setNote({ text: String(err), error: true }),
+      fail: (err: unknown) => setNote({ text: errorText(err), error: true }),
       clear: () => setNote(null),
     }),
     [],

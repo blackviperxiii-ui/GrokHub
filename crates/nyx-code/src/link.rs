@@ -5,7 +5,7 @@
 use nyx_core::proc_util::hide_windows_console;
 use nyx_core::redact::redact_secrets;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 /// Result of linking or refreshing a project's git source.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,7 +83,7 @@ pub fn remote_url(dir: &Path) -> Option<String> {
 /// The URL `origin` is set to in `dir`'s own config, as cloned (before any
 /// `insteadOf` rule rewrites it).
 fn configured_origin(dir: &Path) -> Option<String> {
-    let mut c = Command::new("git");
+    let mut c = nyx_core::proc_util::command("git");
     c.arg("-c")
         .arg("core.fsmonitor=false")
         .args(["config", "--get", "remote.origin.url"])
@@ -138,7 +138,7 @@ pub fn clone_remote(url: &str, dest: &Path, github_token: Option<&str>) -> Resul
     let parent = dest.parent().ok_or_else(|| "Bad clone path.".to_string())?;
     std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
 
-    let mut c = Command::new("git");
+    let mut c = nyx_core::proc_util::command("git");
     c.arg("-c")
         .arg("core.fsmonitor=false")
         .args(["clone", "--", &clone_url(url)])
@@ -300,9 +300,7 @@ fn clone_dest(work_root: &Path, name: &str, url: &str) -> Dest {
             return Dest::Reuse(cand);
         }
     }
-    Dest::Clone(
-        free.unwrap_or_else(|| work_root.join(format!("{name}-{}", nyx_core::now_ms()))),
-    )
+    Dest::Clone(free.unwrap_or_else(|| work_root.join(format!("{name}-{}", nyx_core::now_ms()))))
 }
 
 /// Query names whose value is a credential (`?access_token=…`).
@@ -390,7 +388,7 @@ fn github_auth_env(github_token: Option<&str>) -> Vec<(&'static str, String)> {
 }
 
 fn git_ok(dir: &Path, args: &[&str]) -> bool {
-    let mut c = Command::new("git");
+    let mut c = nyx_core::proc_util::command("git");
     c.arg("-c")
         .arg("core.fsmonitor=false")
         .args(args)
@@ -407,6 +405,7 @@ fn git_ok(dir: &Path, args: &[&str]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
 
     #[test]
     fn clone_is_refused_offline_and_makes_no_folder() {
@@ -418,11 +417,22 @@ mod tests {
         assert!(!tmp.exists());
     }
 
+    /// git with no global or system config: a signing key or hook set
+    /// there would make each commit slow or fail.
     fn sh_git(dir: &Path, args: &[&str]) {
         let out = Command::new("git")
-            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+            ])
             .args(args)
             .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
             .output()
             .unwrap();
         assert!(

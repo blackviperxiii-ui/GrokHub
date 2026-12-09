@@ -464,11 +464,7 @@ fn the_shared_logs_feed_one_engine() {
         view::run("always skill:pause-probe", 0),
         "`skill:pause-probe` is a rule now. Nothing counts against it until you forget it."
     );
-    hub::note(nyx_core::learn::Signal::new(
-        4,
-        Kind::Failed,
-        probe.clone(),
-    ));
+    hub::note(nyx_core::learn::Signal::new(4, Kind::Failed, probe.clone()));
     let pinned = hub::view(nyx_core::now_ms());
     let line = pinned
         .rows

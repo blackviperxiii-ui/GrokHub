@@ -11,7 +11,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use nyx_agent::channels_email::EmailLink;
 use nyx_agent::channels_net::{
@@ -186,12 +187,24 @@ struct Worker {
     stop: Arc<AtomicBool>,
     running: Arc<AtomicBool>,
     problem: Arc<Mutex<Option<String>>>,
+    thread: JoinHandle<()>,
 }
 
 static WORKERS: Mutex<BTreeMap<ChannelKind, Worker>> = Mutex::new(BTreeMap::new());
 
+/// Workers asked to stop whose thread may still be finishing a long poll.
+static STOPPING: Mutex<BTreeMap<ChannelKind, JoinHandle<()>>> = Mutex::new(BTreeMap::new());
+
+/// How long a new worker waits for the one it replaces: a long poll's wait
+/// and a little more for the reply.
+const STOP_WAIT: Duration = Duration::from_secs(POLL_WAIT_S + 10);
+
 fn workers() -> std::sync::MutexGuard<'static, BTreeMap<ChannelKind, Worker>> {
     WORKERS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn stopping() -> std::sync::MutexGuard<'static, BTreeMap<ChannelKind, JoinHandle<()>>> {
+    STOPPING.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// The page as it is now. `store` says which bots have a token.
@@ -342,15 +355,25 @@ fn telegram_loop(
     }
 }
 
-/// Start `kind`'s worker with `token`, after any running one stops.
+/// Start `kind`'s worker with `token`, after any running one stops. Called
+/// off the main thread: it can wait out a long poll in flight.
 fn start(config_dir: &Path, kind: ChannelKind, token: &str) -> Result<(), String> {
     stop(kind);
+    let before = stopping().remove(&kind);
+    if let Some(before) = before {
+        if !wait_out(before, STOP_WAIT) {
+            eprintln!(
+                "channels: the last {} worker is still busy; starting anyway",
+                name(kind)
+            );
+        }
+    }
     let stop_flag = Arc::new(AtomicBool::new(false));
     let running = Arc::new(AtomicBool::new(true));
     let problem = Arc::new(Mutex::new(None));
     let dir: PathBuf = config_dir.to_path_buf();
     let (s, r, p) = (stop_flag.clone(), running.clone(), problem.clone());
-    match kind {
+    let thread = match kind {
         ChannelKind::Telegram => {
             let link = TelegramLink::new(token)?;
             std::thread::Builder::new()
@@ -359,7 +382,7 @@ fn start(config_dir: &Path, kind: ChannelKind, token: &str) -> Result<(), String
                     telegram_loop(&dir, link, &s, &p);
                     r.store(false, Ordering::SeqCst);
                 })
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| e.to_string())?
         }
         ChannelKind::Discord => {
             let mut link = DiscordLink::new(token)?;
@@ -371,7 +394,7 @@ fn start(config_dir: &Path, kind: ChannelKind, token: &str) -> Result<(), String
                     }
                     r.store(false, Ordering::SeqCst);
                 })
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| e.to_string())?
         }
         ChannelKind::Slack => {
             let mut link = SlackLink::new(token)?;
@@ -383,7 +406,7 @@ fn start(config_dir: &Path, kind: ChannelKind, token: &str) -> Result<(), String
                     }
                     r.store(false, Ordering::SeqCst);
                 })
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| e.to_string())?
         }
         ChannelKind::Signal => {
             let mut link = SignalLink::new(token)?;
@@ -398,7 +421,7 @@ fn start(config_dir: &Path, kind: ChannelKind, token: &str) -> Result<(), String
                     }
                     r.store(false, Ordering::SeqCst);
                 })
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| e.to_string())?
         }
         ChannelKind::Email => {
             let link = EmailLink::new(token)?;
@@ -413,25 +436,44 @@ fn start(config_dir: &Path, kind: ChannelKind, token: &str) -> Result<(), String
                     }
                     r.store(false, Ordering::SeqCst);
                 })
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| e.to_string())?
         }
-    }
+    };
     workers().insert(
         kind,
         Worker {
             stop: stop_flag,
             running,
             problem,
+            thread,
         },
     );
     Ok(())
 }
 
-/// Ask `kind`'s worker to stop. A long poll in flight ends on its own.
+/// Ask `kind`'s worker to stop. A long poll in flight ends on its own; the
+/// next [`start`] waits for it.
 fn stop(kind: ChannelKind) {
-    if let Some(worker) = workers().remove(&kind) {
-        worker.stop.store(true, Ordering::SeqCst);
+    let Some(worker) = workers().remove(&kind) else {
+        return;
+    };
+    worker.stop.store(true, Ordering::SeqCst);
+    stopping().insert(kind, worker.thread);
+}
+
+/// Waits up to `limit` for a stopped worker's thread to end, so two pollers
+/// never read one bot at once (Telegram answers a second long poll with a
+/// conflict). False when it is still going; it then ends on its own.
+fn wait_out(thread: JoinHandle<()>, limit: Duration) -> bool {
+    let until = Instant::now() + limit;
+    while !thread.is_finished() {
+        if Instant::now() >= until {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
+    let _ = thread.join();
+    true
 }
 
 /// A quit step: every worker is asked to stop.
@@ -708,6 +750,44 @@ pub fn set_asks(
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn a_stopped_worker_is_waited_out_before_its_replacement() {
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let ended = Arc::new(AtomicBool::new(false));
+        let (s, e) = (stop_flag.clone(), ended.clone());
+        let thread = std::thread::spawn(move || {
+            while !s.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            // The reply to the last long poll still on its way.
+            std::thread::sleep(Duration::from_millis(150));
+            e.store(true, Ordering::SeqCst);
+        });
+        workers().insert(
+            ChannelKind::Slack,
+            Worker {
+                stop: stop_flag,
+                running: Arc::new(AtomicBool::new(true)),
+                problem: Arc::new(Mutex::new(None)),
+                thread,
+            },
+        );
+        stop(ChannelKind::Slack);
+        assert!(!workers().contains_key(&ChannelKind::Slack));
+        assert!(!ended.load(Ordering::SeqCst), "stop alone doesn't wait");
+        let before = stopping()
+            .remove(&ChannelKind::Slack)
+            .expect("kept to wait on");
+        assert!(wait_out(before, Duration::from_secs(5)));
+        assert!(ended.load(Ordering::SeqCst), "the old worker ended first");
+
+        let stuck = std::thread::spawn(|| std::thread::sleep(Duration::from_millis(400)));
+        assert!(
+            !wait_out(stuck, Duration::from_millis(50)),
+            "a stuck one is left"
+        );
+    }
 
     #[derive(Default)]
     struct MemoryStore(Mutex<BTreeMap<String, String>>);

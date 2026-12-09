@@ -132,15 +132,16 @@ pub use changes::{
     ledger_path, note_proposal_finding, read_scope_findings, record_change, record_outside_edit,
     record_skill_change, restore_change, restore_skill, scope_guard, skill_history_dir,
     skill_ledger_path, snippet_path, take_self_changes, undo_change, undo_change_at,
-    undo_skill_change, Change, ChangeKind, ChangeLedger, ChangeOp, ChangeTarget, Reverted,
-    RoutineTarget, ScopeFinding, SkillTarget, SnippetTarget, UndoAsk, AUTOMATION_LEDGER_FILE,
-    CHANGES_DIR, CONNECTION_LEDGER_FILE, FINDINGS_FILE, HISTORY_CAP, LEDGER_LINE_CAP,
-    LEDGER_SCOPE_VIOLATION, MODEL_LEDGER_FILE, SKILL_LEDGER_FILE, SNIPPET_LEDGER_FILE,
+    undo_skill_change, update_store_skill, Change, ChangeKind, ChangeLedger, ChangeOp,
+    ChangeTarget, Reverted, RoutineTarget, ScopeFinding, SkillTarget, SnippetTarget, UndoAsk,
+    AUTOMATION_LEDGER_FILE, CHANGES_DIR, CONNECTION_LEDGER_FILE, FINDINGS_FILE, HISTORY_CAP,
+    LEDGER_LINE_CAP, LEDGER_SCOPE_VIOLATION, MODEL_LEDGER_FILE, SKILL_LEDGER_FILE,
+    SNIPPET_LEDGER_FILE,
 };
 pub use consent::{
     consent_path, grant_destination, grant_premium, grant_scope, revoke_grant, scope_excluded,
-    scope_refusal, ConsentLedger, Grant, Scope, UserClick, CONSENT_FILE, SCOPE_HARD_EXCLUDES,
-    SCOPE_KINDS,
+    scope_refusal, ConsentLedger, Grant, Scope, UserClick, CONSENT_FILE,
+    DEFAULT_SYSTEM_STATE_GRANT_ID, SCOPE_HARD_EXCLUDES, SCOPE_KINDS,
 };
 pub use cua::{
     check_cua_version, cua_as_desk, cua_manifest, cua_manifest_path, cua_platform, cua_serve_args,
@@ -158,10 +159,11 @@ pub use detect::{
     DONE_WITHOUT_CRITERIA, UNSUPPORTED_ASSURANCE,
 };
 pub use egress::{
-    append_egress, current_origin, current_recall, egress_dest, egress_path, guard_egress,
-    guard_provider, guard_quiet, is_local_dest, is_model_host, model_text_classes, read_egress,
-    read_egress_report, record_approved_once, DataClass, EgressBasis, EgressLine, EgressRead,
-    EgressReq, OriginScope, RecallScope, EGRESS_FILE, HUB_DEST, HUB_SYNC_DATA, XAI_MODEL_ENDPOINTS,
+    append_egress, connector_host_block, current_origin, current_recall, egress_dest, egress_path,
+    guard_egress, guard_provider, guard_quiet, is_local_dest, is_model_host, model_text_classes,
+    read_egress, read_egress_report, record_approved_once, record_connector_ask, DataClass,
+    EgressBasis, EgressLine, EgressRead, EgressReq, OriginScope, RecallScope, EGRESS_FILE,
+    HUB_DEST, HUB_SYNC_DATA, XAI_MODEL_ENDPOINTS,
 };
 pub use evidence::{
     evidence_summary, latest_evidence_turn, run_evidence, RunEvidence, EVIDENCE_LINES_CAP,

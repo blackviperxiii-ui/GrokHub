@@ -187,13 +187,20 @@ pub const LOCAL_CLASSES: &[&str] = &[
     "background:triage",
     "background:redact",
     "background:summarize",
+    // Routine / scheduled upkeep (preferred pin and Local AI on).
+    "background:memory",
+    "background:dream",
 ];
-/// Extra classes allowed on-device while offline (chat + summaries; not cloud-only).
+/// Extra classes allowed on-device while offline (chat + summaries + routine
+/// upkeep; not cloud-only). Preferred-model mode sets `offline` so these run
+/// on the pin with zero online calls.
 pub const OFFLINE_CLASSES: &[&str] = &[
     "background:classify",
     "background:triage",
     "background:redact",
     "background:summarize",
+    "background:memory",
+    "background:dream",
     "chat:quick",
     "chat:default",
     "desktop:soft",
@@ -265,11 +272,16 @@ impl Default for LocalCapacity {
     }
 }
 
+/// Whether the on-device runtime itself is ready, ignoring remote Fleet GPU peers.
+pub fn on_device_installed_ready() -> bool {
+    (ENABLED.load(Ordering::SeqCst) && installed() && !start_failed_recently()) || test_on()
+}
+
 impl LocalCapacity {
     pub fn now() -> Self {
         Self {
-            ready: (ENABLED.load(Ordering::SeqCst) && installed() && !start_failed_recently())
-                || test_on(),
+            ready: on_device_installed_ready()
+                || super::fleet_compute::client_should_use_fleet_gpu(),
             level: super::local_gov::level(),
         }
     }
@@ -677,8 +689,7 @@ pub fn is_coding_local_id(id: &str) -> bool {
     }
     let bare = raw.strip_prefix(LOCAL_PREFIX).unwrap_or(raw);
     if nyx_core::local_setup::model_by_id(bare).is_some() {
-        return nyx_core::local_setup::use_case(bare)
-            == nyx_core::local_setup::UseCase::Coding;
+        return nyx_core::local_setup::use_case(bare) == nyx_core::local_setup::UseCase::Coding;
     }
     let needle = coding_key(bare);
     if needle.is_empty() || needle == "small" || needle == "tiny" {
@@ -686,13 +697,11 @@ pub fn is_coding_local_id(id: &str) -> bool {
     }
     nyx_core::local_setup::local_models()
         .iter()
-        .filter(|m| {
-            nyx_core::local_setup::use_case(m.id) == nyx_core::local_setup::UseCase::Coding
-        })
+        .filter(|m| nyx_core::local_setup::use_case(m.id) == nyx_core::local_setup::UseCase::Coding)
         .any(|m| {
             let cat = coding_key(m.id);
             let name = coding_key(m.name);
-            let file = coding_key(m.file);
+            let file = coding_key(m.shards.first().map_or(m.file, |s| s.file));
             // Stock gpt-oss builds suffered Harmony tool-call parse failures;
             // only the heretic/uncensored gpt-oss row qualifies for coding routing.
             if cat.contains("gptoss") && !nyx_core::local_setup::file_is_uncensored(bare) {
@@ -732,9 +741,14 @@ pub fn tier_for(d: Device) -> &'static str {
     TIERS[usize::from(d.battery_low || d.low_end).min(TIERS.len() - 1)]
 }
 
+/// Sentinels / synthetic local model ID for routing a weak client (`T0`/`T1`)
+/// to a paired online `T2+` Fleet host's GPU over pinned TLS.
+pub const FLEET_GPU_ROUTE_ID: &str = "local:fleet_gpu";
+
 /// The downshift ladder: only which tier is live changes.
 pub fn set_device(d: Device) {
     LOW_BATTERY.store(d.battery_low, Ordering::SeqCst);
+    LOW_END.store(d.low_end, Ordering::SeqCst);
     let t = tier_for(d);
     TIER.store(
         TIERS.iter().position(|x| *x == t).unwrap_or(0),
@@ -743,10 +757,16 @@ pub fn set_device(d: Device) {
 }
 
 static LOW_BATTERY: AtomicBool = AtomicBool::new(false);
+static LOW_END: AtomicBool = AtomicBool::new(false);
 
 /// The device's battery is low (the last [`set_device`]).
 pub fn low_battery() -> bool {
     LOW_BATTERY.load(Ordering::SeqCst)
+}
+
+/// The device profile is low-end (`low_end` from the last [`set_device`]).
+pub fn low_end() -> bool {
+    LOW_END.load(Ordering::SeqCst)
 }
 
 pub fn live_tier() -> &'static str {
@@ -1045,6 +1065,23 @@ pub fn tier_meta(id: &str) -> ModelMeta {
     }
 }
 
+pub fn catalog_model_meta(m: &nyx_core::local_setup::LocalModel) -> ModelMeta {
+    let c = caps();
+    ModelMeta {
+        id: m.id.into(),
+        context_length: Some(u64::from(m.ctx_default).max(c.context).max(LOCAL_CTX_CAP)),
+        efforts: Some(Vec::new()),
+        tool_calling: Some(true),
+        prices: Prices {
+            prompt: Some(0),
+            cached: Some(0),
+            completion: Some(0),
+            ..Prices::default()
+        },
+        ..ModelMeta::default()
+    }
+}
+
 impl CatalogSource for LocalSource {
     fn kind(&self) -> SourceKind {
         SourceKind::Local
@@ -1054,10 +1091,19 @@ impl CatalogSource for LocalSource {
         if !available() {
             return Err("the local model is off".into());
         }
-        Ok(Listing::new(
-            SourceKind::Local,
-            TIERS.iter().map(|t| tier_meta(t)).collect(),
-        ))
+        let mut models: Vec<ModelMeta> = TIERS.iter().map(|t| tier_meta(t)).collect();
+        let allow_disk = !cfg!(test)
+            || crate::perm::config_pinned()
+            || nyx_core::paths::env_config_dir().is_some()
+            || test_runtime().is_none();
+        if allow_disk && let Some(dir) = config_dir() {
+            for (m, _) in super::local_sidecar::on_disk(&dir) {
+                if !models.iter().any(|existing| existing.id == m.id) {
+                    models.push(catalog_model_meta(m));
+                }
+            }
+        }
+        Ok(Listing::new(SourceKind::Local, models))
     }
 }
 
@@ -1146,17 +1192,34 @@ pub trait LocalRuntime: Send + Sync {
             ..Default::default()
         })
     }
+
+    /// Stream deltas during [`chat_tools`] when the underlying runtime supports live streaming.
+    fn chat_tools_stream(
+        &self,
+        req: &crate::client::ResponsesRequest,
+        cancel: &CancelToken,
+        _on_delta: &mut dyn FnMut(&str),
+    ) -> Result<TurnOutput, String> {
+        self.chat_tools(req, cancel)
+    }
 }
 
 /// The installed runtime: test fake, else HTTP client to a loopback sidecar.
 pub fn runtime() -> Option<Arc<dyn LocalRuntime>> {
+    runtime_for(None, false)
+}
+
+fn runtime_for(
+    requested_model: Option<&str>,
+    allow_loaded_reuse: bool,
+) -> Option<Arc<dyn LocalRuntime>> {
     if !available() {
         return None;
     }
     if let Some(rt) = test_runtime() {
         return Some(rt);
     }
-    let busy = ensure_production_runtime()?;
+    let busy = ensure_production_runtime_for(requested_model, allow_loaded_reuse)?;
     super::local_http::from_global_sidecar(busy)
 }
 
@@ -1182,21 +1245,35 @@ pub fn warm_runtime() -> Option<Arc<dyn LocalRuntime>> {
 /// on-device server, or switch the model file it is serving. A server already
 /// serving that file stays up between turns and the note stays quiet. Idle
 /// unload still uses the timeout from Settings.
+#[cfg(test)]
 pub(crate) fn needs_loading_note() -> bool {
+    needs_loading_note_for(None)
+}
+
+pub(crate) fn needs_loading_note_for(requested_model: Option<&str>) -> bool {
+    if requested_model.is_some_and(|m| m.trim() == FLEET_GPU_ROUTE_ID)
+        && super::fleet_compute::client_should_use_fleet_gpu()
+    {
+        return false;
+    }
     if let Some(rt) = test_runtime() {
         return !rt.warmed();
     }
     let Some(dir) = config_dir() else {
         return true;
     };
-    super::local_sidecar::will_start_or_switch(&dir)
+    super::local_sidecar::will_start_or_switch_for(&dir, requested_model)
 }
 
 /// Start the sidecar if needed; the guard marks this caller's request in
 /// flight for as long as it holds the runtime.
-fn ensure_production_runtime() -> Option<super::local_sidecar::Busy> {
+fn ensure_production_runtime_for(
+    requested_model: Option<&str>,
+    allow_loaded_reuse: bool,
+) -> Option<super::local_sidecar::Busy> {
     let dir = config_dir()?;
-    match super::local_sidecar::acquire_for_request(&dir) {
+    match super::local_sidecar::acquire_for_request_model(&dir, requested_model, allow_loaded_reuse)
+    {
         Ok(busy) => {
             set_bootstrap_error(None);
             Some(busy)
@@ -1291,7 +1368,17 @@ const CLASS_LABELS: &[&str] = &["routine", "needs_attention", "sensitive"];
 /// Answer one local call on the device. No network, no egress line. A heavy
 /// background step first waits (up to [`HEAVY_WAIT`]) for RampUp; Stop ends the wait.
 pub fn serve(class: &str, text: &str, cancel: &CancelToken) -> Result<TurnOutput, ClientError> {
-    serve_within(class, text, HEAVY_WAIT, cancel)
+    serve_within_model(class, None, text, HEAVY_WAIT, cancel)
+}
+
+/// [`serve`] honoring an explicit routed model pick when one was selected.
+pub(crate) fn serve_model(
+    class: &str,
+    model: Option<&str>,
+    text: &str,
+    cancel: &CancelToken,
+) -> Result<TurnOutput, ClientError> {
+    serve_within_model(class, model, text, HEAVY_WAIT, cancel)
 }
 
 /// The task kind a device turn picks its model for. A typed chat turn
@@ -1334,6 +1421,71 @@ pub(crate) fn request_kind(
     kind
 }
 
+/// What the router starts this turn with: the lightest model that handles
+/// it well, from the words and from what the machine has free right now.
+fn start_for_turn(
+    class: &str,
+    text: &str,
+    ctx_tokens: u64,
+    picture: bool,
+    conversation_id: &str,
+    own: Own,
+) -> super::light_start::Start {
+    use super::light_start as ls;
+    if own != Own::NewTurn {
+        if let Some(start) = ls::continuing() {
+            return start;
+        }
+    }
+    let now_ms = super::local_sidecar::unix_ms();
+    let info = if own == Own::NewTurn {
+        ls::begin_turn(now_ms, text)
+    } else {
+        ls::peek_turn(now_ms, text)
+    };
+    let coding = crate::tools::coding::wants_on_device(conversation_id)
+        || crate::code_guard::is_set(conversation_id);
+    let classified = ls::classify(&ls::Turn {
+        class,
+        text,
+        ctx_tokens,
+        coding,
+        picture,
+    });
+    let own_cpu = super::local_sidecar::secs_since_reply(now_ms).saturating_mul(1_000) < ls::OWN_CPU_QUIET_MS;
+    let load = ls::Load::from_scale(&super::local_scale::scale_now(now_ms), own_cpu);
+    let pressure = ls::pressure(&load);
+    let wants_triage = ls::triage_wanted(classified, pressure, own == Own::NewTurn, picture);
+    let answer = wants_triage
+        .then(|| super::local_triage::triage(&crate::perm::app_config_dir(), text))
+        .flatten();
+    let classified = ls::after_triage(classified, answer);
+    let mut start = ls::start_for(
+        classified,
+        pressure,
+        info.retry,
+        info.weak,
+        ls::grace_secs(info.last_kind, info.recent_turns, pressure),
+        info.turn,
+    );
+    start.triaged = answer.is_some();
+    if own == Own::NewTurn {
+        ls::remember(start);
+    }
+    start
+}
+
+/// Whose request reaches the start of a turn.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Own {
+    /// A person's new message.
+    NewTurn,
+    /// A tool step of the turn in progress.
+    Step,
+    /// A background helper's step: never a person's turn.
+    Helper,
+}
+
 /// Chat path that keeps function tools (cabin `web_search` / `web_fetch`) so the
 /// agent loop can run them and round-trip results. Background classes stay
 /// text-only via [`serve`].
@@ -1345,6 +1497,89 @@ pub fn serve_request(
     serve_request_noting(class, req, cancel, &mut || {})
 }
 
+fn try_fleet_gpu_streaming(
+    req: &crate::client::ResponsesRequest,
+    cancel: &CancelToken,
+    on_delta: &mut dyn FnMut(&str),
+) -> Result<TurnOutput, ClientError> {
+    let mut last_err = "no eligible paired Fleet GPU host".to_string();
+    while let Some(peer) =
+        super::fleet_compute::best_fleet_gpu_at(super::local_sidecar::unix_ms())
+    {
+        if cancel.is_cancelled() {
+            return Err(ClientError::Cancelled);
+        }
+        let mut streamed_from_peer = false;
+        let rt = super::local_http::FleetGpuRuntime::new(peer);
+        let res = rt.chat_tools_stream(req, cancel, &mut |delta| {
+            if !delta.is_empty() {
+                streamed_from_peer = true;
+                on_delta(delta);
+            }
+        });
+        match res {
+            Ok(turn) => return Ok(turn),
+            Err(_) if cancel.is_cancelled() => return Err(ClientError::Cancelled),
+            Err(err) => {
+                last_err = err;
+                if streamed_from_peer {
+                    break;
+                }
+            }
+        }
+    }
+    Err(ClientError::Protocol(last_err))
+}
+
+fn try_fleet_gpu_within(
+    class: &str,
+    text: &str,
+    effort: Option<&str>,
+    cancel: &CancelToken,
+) -> Result<TurnOutput, ClientError> {
+    let mut last_err = "no eligible paired Fleet GPU host".to_string();
+    let class = class_row(class).map(|r| r.class).unwrap_or(class);
+    while let Some(peer) =
+        super::fleet_compute::best_fleet_gpu_at(super::local_sidecar::unix_ms())
+    {
+        if cancel.is_cancelled() {
+            return Err(ClientError::Cancelled);
+        }
+        let rt = super::local_http::FleetGpuRuntime::new(peer);
+        let res = if matches!(class, "chat:quick" | "chat:default" | "desktop:soft") {
+            let mut deltas = String::new();
+            rt.chat_stream_at(
+                &[ChatMessage {
+                    role: "user".into(),
+                    content: text.into(),
+                }],
+                effort,
+                &mut |d| deltas.push_str(d),
+            )
+            .map(|out| TurnOutput {
+                text: if out.is_empty() { deltas } else { out },
+                ..Default::default()
+            })
+        } else {
+            let answer = if class == "background:summarize" {
+                rt.summarize(text, 60)
+            } else {
+                rt.classify(text, CLASS_LABELS)
+            };
+            answer.map(|v| TurnOutput {
+                text: v.to_string(),
+                ..Default::default()
+            })
+        };
+        match res {
+            Ok(turn) => return Ok(turn),
+            Err(_) if cancel.is_cancelled() => return Err(ClientError::Cancelled),
+            Err(err) => last_err = err,
+        }
+    }
+    Err(ClientError::Protocol(last_err))
+}
+
 /// [`serve_request`] that tells the chat, before the wait, when this turn
 /// will cold-start the server or switch its model file.
 pub(super) fn serve_request_noting(
@@ -1352,6 +1587,21 @@ pub(super) fn serve_request_noting(
     req: &crate::client::ResponsesRequest,
     cancel: &CancelToken,
     on_load: &mut dyn FnMut(),
+) -> Result<TurnOutput, ClientError> {
+    serve_request_streaming(class, req, cancel, &mut |ev| {
+        if ev.is_none() {
+            on_load();
+        }
+    })
+}
+
+/// [`serve_request_noting`] that emits `None` when a local cold-start load begins
+/// and `Some(delta)` as remote Fleet GPU text chunks stream in.
+pub(super) fn serve_request_streaming(
+    class: &str,
+    req: &crate::client::ResponsesRequest,
+    cancel: &CancelToken,
+    on_event: &mut dyn FnMut(Option<&str>),
 ) -> Result<TurnOutput, ClientError> {
     let (text, picture) = super::live::last_user_text(&req.input);
     let class_norm = class_row(class).map(|r| r.class).unwrap_or(class);
@@ -1365,10 +1615,28 @@ pub(super) fn serve_request_noting(
         super::local_scale::NeedGuard::set(super::local_scale::need(class_norm, tokens, &text));
     let kind = request_kind(class_norm, tokens, &text, picture, &req.input);
     let _kind = super::local_task::KindGuard::set(kind);
+    let helper = super::local_scale::helper_turn(class, &req.conversation_id);
+    let own = if helper {
+        Own::Helper
+    } else if matches!(
+        req.input.last(),
+        Some(crate::client::InputItem::Message { role, .. }) if role == "user"
+    ) {
+        Own::NewTurn
+    } else {
+        Own::Step
+    };
+    let _start = super::light_start::StartGuard::set(Some(start_for_turn(
+        class_norm,
+        &text,
+        tokens,
+        picture,
+        &req.conversation_id,
+        own,
+    )));
     // The chat's tier: the person's words this turn, else the chat's setting.
     // The router decides the model from it; the model never picks it.
     let config_dir = crate::perm::app_config_dir();
-    let helper = super::local_scale::helper_turn(class, &req.conversation_id);
     let care_first = crate::brain::care_first_enabled(&config_dir);
     let mut standing = super::local_pin::get(&config_dir, &req.conversation_id);
     // "From now on, be quick" keeps the tier after a restart; "back to auto"
@@ -1396,26 +1664,34 @@ pub(super) fn serve_request_noting(
         super::local_vision::note_waited();
     }
     super::local_sidecar::take_ask_outcome();
-    if heavy(class_norm, tokens) && super::local_gov::level() != Level::RampUp {
-        match super::local_gov::wait_for_ramp_up(HEAVY_WAIT, &|| cancel.is_cancelled()) {
-            None => return Err(ClientError::Cancelled),
-            Some(Level::Unload) => {
-                return Err(ClientError::Protocol(LOCAL_PAUSED_MSG.into()));
-            }
-            Some(_) => {}
+    // Arm surface guards BEFORE checking needs_loading_note_for so the
+    // loading note and runtime acquisition observe the exact same swap plan.
+    let code_local_only = crate::code_panel::call_code_local_only(&req.conversation_id, "");
+    let is_code_turn = crate::code_guard::is_set(&req.conversation_id) || code_local_only;
+    let loaded_matches_req = super::local_sidecar::loaded()
+        .is_some_and(|l| super::local_sidecar::model_matches_id(&l.model, &req.model));
+    let local_only_reuse = loaded_matches_req
+        || ((super::connectivity::state().prefer_local() || nyx_core::offline::enabled())
+            && super::local_sidecar::loaded().is_some()
+            && TIERS.contains(&req.model.trim()));
+    let _non_coding =
+        super::local_swap::NonCodingOnlyGuard::arm(!is_code_turn && !local_only_reuse);
+    let _coding_only =
+        super::local_swap::CodingOnlyGuard::arm(code_local_only && !local_only_reuse);
+    if req.model.trim() == FLEET_GPU_ROUTE_ID {
+        let out = try_fleet_gpu_streaming(req, cancel, &mut |d| on_event(Some(d)));
+        if !helper && out.is_ok() {
+            super::local_live::note_reply(&req.conversation_id, None);
         }
+        return out;
     }
-    // After the turn's model choice is set, so a switch is the same one the
-    // load is about to make. The note is sent before that load waits.
-    if needs_loading_note() {
-        on_load();
+    // After the turn's model choice and surface guards are set, so a switch is
+    // the same one the load is about to make. The note is sent before that
+    // load waits.
+    if needs_loading_note_for(Some(&req.model)) {
+        on_event(None);
     }
-    let is_code_turn = crate::code_guard::is_set(&req.conversation_id)
-        || crate::code_panel::call_code_local_only(&req.conversation_id, "");
-    let local_only_reuse = super::connectivity::state().prefer_local()
-        && super::local_sidecar::loaded().is_some();
-    let _non_coding = super::local_swap::NonCodingOnlyGuard::arm(!is_code_turn && !local_only_reuse);
-    let Some(rt) = runtime() else {
+    let Some(rt) = runtime_for(Some(&req.model), local_only_reuse) else {
         return Err(ClientError::Protocol(no_runtime_msg()));
     };
     if is_code_turn {
@@ -1496,6 +1772,19 @@ pub(super) fn serve_request_noting(
         }
     };
     note_task_reply(kind, &out, cancel);
+    if own == Own::NewTurn || own == Own::Step {
+        if let (Ok(o), false) = (&out, cancel.is_cancelled()) {
+            super::light_start::note_reply(
+                super::local_sidecar::unix_ms(),
+                &text,
+                &super::light_start::Reply {
+                    text: &o.text,
+                    has_calls: !o.calls.is_empty(),
+                    out_of_budget: o.out_of_budget(),
+                },
+            );
+        }
+    }
     // The line under the reply: which model answered and why. A helper's
     // steps never show one.
     let ask = super::local_sidecar::take_ask_outcome();
@@ -1538,18 +1827,30 @@ fn note_task_reply(kind: Option<TaskKind>, out: &Result<TurnOutput, String>, can
     super::local_task::note_reply(&crate::perm::app_config_dir(), &model, kind, ok);
 }
 
+#[cfg(test)]
 pub(crate) fn serve_within(
     class: &str,
     text: &str,
     heavy_wait: std::time::Duration,
     cancel: &CancelToken,
 ) -> Result<TurnOutput, ClientError> {
-    serve_within_at(class, text, None, heavy_wait, cancel)
+    serve_within_model(class, None, text, heavy_wait, cancel)
+}
+
+fn serve_within_model(
+    class: &str,
+    requested_model: Option<&str>,
+    text: &str,
+    heavy_wait: std::time::Duration,
+    cancel: &CancelToken,
+) -> Result<TurnOutput, ClientError> {
+    serve_within_at(class, requested_model, text, None, heavy_wait, cancel)
 }
 
 /// [`serve_within`] with the turn's reasoning effort, which only chat uses.
 fn serve_within_at(
     class: &str,
+    requested_model: Option<&str>,
     text: &str,
     effort: Option<&str>,
     heavy_wait: std::time::Duration,
@@ -1568,7 +1869,10 @@ fn serve_within_at(
             Some(_) => {}
         }
     }
-    let Some(rt) = runtime() else {
+    if requested_model.is_some_and(|m| m.trim() == FLEET_GPU_ROUTE_ID) {
+        return try_fleet_gpu_within(class, text, effort, cancel);
+    }
+    let Some(rt) = runtime_for(requested_model, false) else {
         return Err(ClientError::Protocol(no_runtime_msg()));
     };
     let class = class_row(class).map(|r| r.class).unwrap_or(class);
@@ -1807,5 +2111,31 @@ mod w3_tests {
         };
         let err = serve_request("chat:default", &req, &cancel).unwrap_err();
         assert!(matches!(err, ClientError::Cancelled), "{err:?}");
+    }
+
+    #[test]
+    fn needs_loading_note_reflects_test_runtime_warm_state() {
+        struct WarmRt(bool);
+        impl LocalRuntime for WarmRt {
+            fn classify(&self, _: &str, labels: &[&str]) -> Result<Value, String> {
+                Ok(serde_json::json!({"label": labels[0], "score": 0.9}))
+            }
+            fn summarize(&self, _: &str, _: u32) -> Result<Value, String> {
+                Ok(serde_json::json!({"summary": "ok"}))
+            }
+            fn difficulty(&self, _: &str) -> Result<Value, String> {
+                Ok(serde_json::json!({"d": 0.2}))
+            }
+            fn warmed(&self) -> bool {
+                self.0
+            }
+        }
+        let _cold = ForceOn::with(Some(Arc::new(WarmRt(false))));
+        assert!(needs_loading_note());
+        assert!(needs_loading_note_for(Some("local:small")));
+        drop(_cold);
+        let _warm = ForceOn::with(Some(Arc::new(WarmRt(true))));
+        assert!(!needs_loading_note());
+        assert!(!needs_loading_note_for(Some("local:small")));
     }
 }

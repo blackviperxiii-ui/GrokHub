@@ -176,8 +176,8 @@ describe("Wow", () => {
           install: "/home/user/Games/wow",
           flavor: "_retail_",
           label: "Retail",
-          addonLine: "Nyx Agent addon not installed",
-          action: "Install addon",
+          addonLine: "Nyx Agent addon 1.4.0",
+          action: "Remove addon",
           characters: [],
           events: [],
           emptySaved:
@@ -185,19 +185,20 @@ describe("Wow", () => {
         },
       ],
       installAll: null,
-      note: "",
+      note: "Updated the Nyx Agent addon for WoW. Type /reload in game (restart WoW the first time so it loads).",
     });
     render(<Wow />);
     expect(await screen.findByText("WORLD OF WARCRAFT")).toBeVisible();
-    expect(screen.getByText(/Retail · Nyx Agent addon not installed/)).toBeVisible();
+    expect(screen.getByText(/Retail · Nyx Agent addon 1\.4\.0/)).toBeVisible();
     expect(
       screen.getByText(/Log in, then \/reload or log out/),
     ).toBeVisible();
-    await userEvent.click(screen.getByRole("button", { name: "Install addon" }));
+    expect(screen.getByText(/Type \/reload in game/)).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "Remove addon" }));
     expect(api.gameWowAddon).toHaveBeenCalledWith(
       "/home/user/Games/wow",
       "_retail_",
-      "install",
+      "remove",
     );
   });
 });

@@ -1,3 +1,4 @@
+import { errorText } from "./errorText";
 import { useEffect, useState } from "react";
 import { getGameCompanion, setGameCompanion, setGameCompanionPing } from "./api";
 import { Toggle } from "./Toggle";
@@ -22,7 +23,7 @@ export function GameCompanionSetting({ notifications }: { notifications: boolean
         setOn(view.on);
         setPing(view.ping);
       },
-      (err) => setNote(String(err)),
+      (err) => setNote(errorText(err)),
     );
   }, []);
 
@@ -34,7 +35,7 @@ export function GameCompanionSetting({ notifications }: { notifications: boolean
       setPing(view.ping);
       setNote(view.note || null);
     } catch (err) {
-      setNote(String(err));
+      setNote(errorText(err));
     } finally {
       setBusy(false);
     }

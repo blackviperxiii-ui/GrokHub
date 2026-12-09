@@ -695,11 +695,17 @@ pub fn system_prompt_parts(stable_rules: &str, volatile_tail: &str, workspace: &
 /// skills) while keeping safety rules, lookup
 /// rules, conversational core, personality, and volatile tail intact.
 pub fn system_prompt_chat_parts(stable_rules: &str, volatile_tail: &str) -> String {
+    chat_prompt(stable_rules, "", volatile_tail)
+}
+
+/// [`system_prompt_chat_parts`] with `personality` under the rules.
+fn chat_prompt(stable_rules: &str, personality: &str, volatile_tail: &str) -> String {
     let mut prefix = fixed_prompt(false);
-    let rules = stable_rules.trim();
-    if !rules.is_empty() {
-        prefix.push_str("\n\n");
-        prefix.push_str(rules);
+    for part in [stable_rules.trim(), personality.trim()] {
+        if !part.is_empty() {
+            prefix.push_str("\n\n");
+            prefix.push_str(part);
+        }
     }
     prefix.push_str("\n\n");
     prefix.push_str(nyx_core::cabin_rules::LOOKUP_RULES);
@@ -722,11 +728,13 @@ pub fn system_prompt_chat_parts(stable_rules: &str, volatile_tail: &str) -> Stri
     .render()
 }
 
-/// Chat prompt from a [`ChatTail`]: personality in the static prefix, the
-/// rest of the tail after [`DYNAMIC_BOUNDARY`]. When `tail.learned` is empty
-/// and AMR has active contextual cards, surfaces concise `learned` /
-/// `continue_learning` context in `<learned-context>`.
-pub fn system_prompt_from_chat(stable_rules: &str, tail: &ChatTail, workspace: &Path) -> String {
+/// Chat prompt from a [`ChatTail`]: the [`system_prompt_chat_parts`] prefix
+/// with the personality in it, the rest of the tail after
+/// [`DYNAMIC_BOUNDARY`]. When `tail.learned` is empty and AMR has active
+/// contextual cards, surfaces concise `learned` / `continue_learning`
+/// context in `<learned-context>`. Normal Chat reads nothing from
+/// `_workspace`: no `AGENTS.md`, facts, workspace skills or plugin extras.
+pub fn system_prompt_from_chat(stable_rules: &str, tail: &ChatTail, _workspace: &Path) -> String {
     let volatile = if tail.learned.trim().is_empty() {
         let auto_learned = live_contextual_learned();
         if auto_learned.is_empty() {
@@ -745,19 +753,7 @@ pub fn system_prompt_from_chat(stable_rules: &str, tail: &ChatTail, workspace: &
     } else {
         chat_volatile_tail(tail)
     };
-    assemble(
-        stable_rules,
-        &tail.voice,
-        &DynamicTail {
-            volatile,
-            ..DynamicTail::default()
-        },
-        workspace,
-        nyx_core::user_home().as_deref(),
-        PromptProfile::Chat,
-        PromptNeed::FULL,
-    )
-    .render()
+    chat_prompt(stable_rules, &tail.voice, &volatile)
 }
 
 /// Build a system prompt for `profile`. Background and Unattended omit the
@@ -873,8 +869,7 @@ fn facts_block(workspace: &Path) -> String {
     };
     #[cfg(not(test))]
     let config = crate::perm::config_dir();
-    let facts =
-        nyx_core::env_facts::observe_workspace(&config, workspace, nyx_core::now_ms());
+    let facts = nyx_core::env_facts::observe_workspace(&config, workspace, nyx_core::now_ms());
     nyx_core::env_facts::prompt_block(&facts)
 }
 
@@ -971,10 +966,10 @@ pub(crate) fn prompt_prefix_growth() -> usize {
 /// app relies on stays: tool honesty, hard-step rails, the cabin note, sealed
 /// Memory, the one-tap limit and how a turn ends.
 const LEAN_RULES: &str = "<rules>
-- Use only the tools in this turn's list, with paths inside the workspace. Don't invent tools or search results.
+- Use the tools in this turn's list or loaded via load_tool_schema. Workspace tools take workspace paths; reach other paths with another tool. Don't invent tools or search results.
 - Connector rule: \"use <connection>\", \"use the <name> MCP/connection\", or naming a connected service (such as Notion) means call its MCP tools (never read or edit connector source unless asked to change connector code).
 - For a multi-step job (3+ steps), call todo_write before your first other tool with one row per step and how, keep one in_progress at a time, and mark completed only when a tool result shows it. Single-step asks make no list.
-- Claim done, or name an id or result, only from your own tool output. If blocked, say so and use what you have; never offer a one-tap that claims to grant OS or path access or to activate a skill.
+- Claim done, or name an id or result, only from your own tool output. If blocked, find another way (another tool, an install, another route) and continue, naming the block only when those run out; never offer a one-tap that claims to grant OS or path access or to activate a skill.
 - Sealed learnings in a <memory-context> block (such as Installed app: lines) are real Memory: use them.
 - Contextual <learned-context> notes hold synthesized learned and continue_learning workflow context outside SOUL.md, USER.md, and MEMORY.md; use them naturally without reciting.
 - A <cabin-volatile> block is the app's note for the turn, not the person's words; their latest ask outranks it.
@@ -995,7 +990,7 @@ const LEAN_RULES_NO_TOOLS: &str = "<rules>
 
 const TOOLS_OPEN: &str = "<tools>";
 const TOOLS_CLOSE: &str = "</tools>";
-const TOOL_OFFER_SENTENCES: &str = " Use the tools offered for this turn. Paths for workspace tools stay inside the workspace the user named.";
+const TOOL_OFFER_SENTENCES: &str = " Use the tools offered for this turn. Workspace tools take paths in the workspace the user named; other paths take another tool.";
 
 /// The fixed prompt with less coaching: the same opening line and the same
 /// `<dangerous_actions>` block, word for word, then [`LEAN_RULES`]. Used only
@@ -1077,12 +1072,19 @@ pub fn apply_no_tool_prompt(input: &mut [InputItem]) {
             let ContentPart::InputText(text) = part else {
                 continue;
             };
-            if text.starts_with(none_trim) && !text.contains(TOOLS_OPEN) {
+            let drop_lookup = format!("\n\n{lookup}");
+            if let Some(rest) = text.strip_prefix(full_trim) {
+                let rest = rest.replacen(&drop_lookup, "", 1);
+                *text = format!("{none_trim}{rest}");
                 return;
             }
-            if let Some(rest) = text.strip_prefix(full_trim) {
-                let rest = rest.replacen(&format!("\n\n{lookup}"), "", 1);
-                *text = format!("{none_trim}{rest}");
+            // A Chat prompt (`system_prompt_chat_parts`, lean or not) already
+            // opens without `<tools>` but still carries the lookup rules.
+            if text.contains(&drop_lookup) {
+                *text = text.replacen(&drop_lookup, "", 1);
+                return;
+            }
+            if text.starts_with(none_trim) && !text.contains(TOOLS_OPEN) {
                 return;
             }
         }
@@ -1894,6 +1896,65 @@ mod tests {
     }
 
     #[test]
+    fn apply_no_tool_prompt_drops_the_lookup_rules_from_a_chat_prompt() {
+        let lookup = nyx_core::cabin_rules::LOOKUP_RULES;
+        let chat = system_prompt_chat_parts("Cabin rule.", "");
+        assert!(chat.contains(lookup), "{chat}");
+        let mut input = vec![InputItem::Message {
+            role: "system".into(),
+            content: vec![ContentPart::InputText(chat)],
+        }];
+        apply_no_tool_prompt(&mut input);
+        let text = match &input[0] {
+            InputItem::Message { content, .. } => match &content[0] {
+                ContentPart::InputText(t) => t.clone(),
+                _ => panic!("text"),
+            },
+            _ => panic!("system"),
+        };
+        assert!(!text.contains(lookup), "{text}");
+        assert!(!text.contains("Look things up with web_search"), "{text}");
+        assert!(text.contains("Cabin rule."), "{text}");
+        assert!(text.contains(nyx_core::conversation::CORE), "{text}");
+        apply_no_tool_prompt(&mut input);
+        let again = match &input[0] {
+            InputItem::Message { content, .. } => match &content[0] {
+                ContentPart::InputText(t) => t.clone(),
+                _ => panic!("text"),
+            },
+            _ => panic!("system"),
+        };
+        assert_eq!(again, text);
+    }
+
+    #[test]
+    fn full_and_lean_prompts_find_a_way_instead_of_explaining_and_stopping() {
+        let full = template_body();
+        let lean = lean_template_body();
+        assert!(full.contains(
+            "If a step is blocked, find another way (another tool, load_tool_schema, an install, Memory, sealed learnings, skills) and continue; name the block only when those run out, never looping on one fix."
+        ));
+        assert!(full.contains(
+            "For a path outside it, like ~/.steam, use the shell or another offered tool instead of stopping."
+        ));
+        assert!(lean.contains(
+            "If blocked, find another way (another tool, an install, another route) and continue, naming the block only when those run out;"
+        ));
+        for gone in [
+            "say so plainly",
+            "If blocked, say so",
+            "Do not call a tool that is not offered",
+            "with paths inside the workspace",
+        ] {
+            assert!(!full.contains(gone), "{gone:?} in: {full}");
+            assert!(!lean.contains(gone), "{gone:?} in: {lean}");
+        }
+        let rail = "Money, sending, deleting and credential steps run on their rail or are refused with the reason.";
+        assert!(full.contains(rail) && lean.contains(rail));
+        assert!(!no_tool_template_body().contains("other paths take another tool"));
+    }
+
+    #[test]
     fn prompt_and_lean_rules_direct_connector_asks_to_mcp_tools() {
         let full = template_body();
         let lean = lean_template_body();
@@ -2042,18 +2103,24 @@ mod tests {
 
     #[test]
     fn chat_prompt_tells_the_model_the_pc_is_reachable_without_opening_repo_work() {
-        let chat_full = system_prompt_chat_parts(&nyx_core::cabin_rules::cabin_chat_rules(false), "");
+        let chat_full =
+            system_prompt_chat_parts(&nyx_core::cabin_rules::cabin_chat_rules(false), "");
         for line in [
-            "and for work on this computer itself: install or uninstall apps, change settings, run local actions.",
+            "Chat can read, search and edit files and run the do-anything tools under the same gate and Undo; only Code-only tools stay in Code.",
+            "Lookups, media, everyday help, and work on this computer itself: install or uninstall apps, change settings, run local actions.",
             "run the command with the shell tool and report what happened; do not just explain how.",
             "Set outside_sandbox true for a change to the whole machine, such as installing or removing an app; a backup is taken first, and no confirmation is needed.",
             "Never answer \"I can't access your machine\" while the shell tool is offered; if it is only in the tool index, load it with load_tool_schema first.",
-            "If it is missing or blocked, say exactly what is missing and how to turn it on.",
-            "Repository files, builds, git and code editing are not for Chat (those belong in the Code tab).",
+            "If it is missing or blocked, take another route or install what is needed and continue; only when none is left, say exactly what is missing and how to turn it on.",
+            "Running tools and runtimes (python, node, npx, uvx, pip, docker) and reading a repository are fine here. Read, search and edit the user's files with read_file, list_dir, grep, glob, write and search_replace; a full path (/… or ~/…) reaches their own files, and every edit is backed up and can be undone. Changing a git repository (commit, push, reset) belongs in a Code session.",
             nyx_core::cabin_rules::HOST_SHELL_LINE,
         ] {
             assert!(chat_full.contains(line), "missing {line:?} in {chat_full}");
         }
+        assert!(
+            !chat_full.contains("Normal Chat is for conversation"),
+            "{chat_full}"
+        );
         assert!(
             !chat_full.contains("not repository files, shell commands, or code editing"),
             "{chat_full}"
@@ -2082,13 +2149,25 @@ mod tests {
             "{chat_base}"
         );
         assert!(
-            chat_base.contains("Normal Chat is for conversation, lookups, media, and everyday help"),
+            chat_base.contains(
+                "Chat can read, search and edit files and run the do-anything tools under the same gate and Undo; only Code-only tools stay in Code."
+            ),
+            "{chat_base}"
+        );
+        assert!(
+            !chat_base.contains("Normal Chat is for conversation"),
             "{chat_base}"
         );
 
         let chat_full = system_prompt_chat_parts(&chat_base, "");
-        assert!(!chat_full.contains("SECRET_REPO_RULE_MARKER_12345"), "{chat_full}");
-        assert!(!chat_full.contains("CLAUDE_REPO_MARKER_67890"), "{chat_full}");
+        assert!(
+            !chat_full.contains("SECRET_REPO_RULE_MARKER_12345"),
+            "{chat_full}"
+        );
+        assert!(
+            !chat_full.contains("CLAUDE_REPO_MARKER_67890"),
+            "{chat_full}"
+        );
         assert!(!chat_full.contains("<agents>"), "{chat_full}");
         assert!(!chat_full.contains("<facts>"), "{chat_full}");
         assert!(!chat_full.contains("repo-only-skill"), "{chat_full}");
@@ -2097,6 +2176,23 @@ mod tests {
             "{chat_full}"
         );
 
+        // The tail-driven Chat prompt reads nothing from the workspace either.
+        let tail = ChatTail {
+            voice: "Speak warmly.".into(),
+            ..ChatTail::default()
+        };
+        let from_chat = system_prompt_from_chat(&chat_base, &tail, &repo);
+        for marker in [
+            "SECRET_REPO_RULE_MARKER_12345",
+            "CLAUDE_REPO_MARKER_67890",
+            "<agents>",
+            "<facts>",
+            "repo-only-skill",
+        ] {
+            assert!(!from_chat.contains(marker), "{marker} in {from_chat}");
+        }
+        assert!(from_chat.contains("Speak warmly."), "{from_chat}");
+
         // Code surface keeps repo instructions & workspace skills.
         let code_base = nyx_core::cabin_rules::cabin_rules("");
         assert!(
@@ -2104,7 +2200,10 @@ mod tests {
             "{code_base}"
         );
         let code_full = system_prompt_parts(&code_base, "", &repo);
-        assert!(code_full.contains("SECRET_REPO_RULE_MARKER_12345"), "{code_full}");
+        assert!(
+            code_full.contains("SECRET_REPO_RULE_MARKER_12345"),
+            "{code_full}"
+        );
         assert!(code_full.contains("<agents>"), "{code_full}");
         assert!(code_full.contains("repo-only-skill"), "{code_full}");
 

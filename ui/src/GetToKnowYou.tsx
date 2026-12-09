@@ -2,6 +2,7 @@
 // skippable screens draft USER.md, SOUL.md and MEMORY.md (and Personal rows
 // when AMR is on); nothing is written until Review's Save. It resumes where
 // the person left off, and Settings → Personal opens it again.
+import { errorText } from "./errorText";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { PRODUCT_NAME } from "./brand";
 import {
@@ -53,7 +54,16 @@ const TRACK_STEPS = ORDER.map((id) => ({ id, label: STEP_LABELS[id] }));
 /** The stage. `after` is true once Auto Setup's first-run window is closed:
  * it never shows over that window. */
 /** `onSaved`: after a Save, which may name the profile. */
-export function OnboardStage({ after, onSaved }: { after: boolean; onSaved?: () => void }) {
+export function OnboardStage({
+  after,
+  auto = true,
+  onSaved,
+}: {
+  after: boolean;
+  /** False: never opens by itself; only Settings or /import open it. */
+  auto?: boolean;
+  onSaved?: () => void;
+}) {
   const [reply, setReply] = useState<OnboardReply | null>(null);
   const [step, setStep] = useState<Step>("welcome");
   const [answers, setAnswers] = useState<Answers>(EMPTY_ANSWERS);
@@ -79,7 +89,7 @@ export function OnboardStage({ after, onSaved }: { after: boolean; onSaved?: () 
       if (a.act === "openclaw" && next.drafts) setAdded(true);
       return next;
     } catch (err) {
-      setError(String(err));
+      setError(errorText(err));
       return null;
     }
   }, []);
@@ -96,15 +106,15 @@ export function OnboardStage({ after, onSaved }: { after: boolean; onSaved?: () 
   }, [run]);
 
   useEffect(() => {
-    if (!after) return;
-    onboard({ act: "view" }).then(take, (err) => setError(String(err)));
-  }, [after, take]);
+    if (!after || !auto) return;
+    onboard({ act: "view" }).then(take, (err) => setError(errorText(err)));
+  }, [after, auto, take]);
 
   useEffect(() => {
     const onOpen = (e: Event) => {
       const asked = (e as CustomEvent<{ import?: boolean } | undefined>).detail?.import === true;
       if (!asked) {
-        onboard({ act: "reopen" }).then(take, (err) => setError(String(err)));
+        onboard({ act: "reopen" }).then(take, (err) => setError(errorText(err)));
         return;
       }
       // /import: straight to Review with the OpenClaw notes added, never saved
@@ -121,7 +131,7 @@ export function OnboardStage({ after, onSaved }: { after: boolean; onSaved?: () 
           if (base?.drafts) return run({ act: "openclaw", drafts: base.drafts });
           setImporting(false);
         })
-        .catch((err) => setError(String(err)));
+        .catch((err) => setError(errorText(err)));
     };
     window.addEventListener(OPEN_EVENT, onOpen);
     return () => window.removeEventListener(OPEN_EVENT, onOpen);

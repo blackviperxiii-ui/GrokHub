@@ -1,3 +1,0 @@
-- Pulse: the "What should your feed cover?" box now drives everything. Pulse adds "Show more of" and "Show less of" lines for what the user keeps and skips, and never rewrites a line the user changed or removed.
-- Pulse sources run on their own: a large free starter list (news, tech, AI, gaming, hardware, science, world, business, sports, entertainment, local news, how-to and more) is followed from the first run, shaped by the Life and work answers, and sources the user keeps skipping are dropped.
-- Settings no longer shows Pulse source switches; daily drop and the release radar now start on.

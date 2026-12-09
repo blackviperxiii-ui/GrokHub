@@ -96,8 +96,7 @@ fn guarded_get(
     });
     let check = |hop: &str| vstack_url_ok(config_dir, hop, what);
     let headers = [("user-agent", crate::USER_AGENT), ("accept", accept)];
-    let resp =
-        nyx_core::http::get_following(&agent, url, &headers, REDIRECTS_MAX, what, &check)?;
+    let resp = nyx_core::http::get_following(&agent, url, &headers, REDIRECTS_MAX, what, &check)?;
     if resp.status() != 200 {
         return Err(format!("{what}: GitHub answered HTTP {}", resp.status()));
     }

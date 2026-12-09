@@ -1,3 +1,4 @@
+import { errorText } from "./errorText";
 import { useEffect, useState } from "react";
 import {
   getKnowMe,
@@ -15,7 +16,7 @@ import { ConfirmRow } from "./ui";
 export const KNOW_ME_INTRO =
   "Learn your games, hobbies and setup from names and counts on this computer, never file contents, browser data, mail, messages or keys. Only the tags below are kept.";
 export const KNOW_ME_MEMORY_NOTE =
-  "What chats teach goes to USER.md (you), SOUL.md (how your assistant behaves) and MEMORY.md (what you asked it to remember).";
+  "What chats teach goes to your profile, how your assistant behaves, and what you asked it to remember.";
 export const KNOW_ME_SWITCH = "Know me from this computer";
 export const KNOWS_HEAD = "What I know about you";
 export const NOTHING_YET = "Nothing yet. Scan now fills this in.";
@@ -34,7 +35,7 @@ export function KnowMe() {
   const [asking, setAsking] = useState<string | null>(null);
 
   useEffect(() => {
-    getKnowMe().then(setView, (err) => setStatus(String(err)));
+    getKnowMe().then(setView, (err) => setStatus(errorText(err)));
   }, []);
 
   async function run(work: () => Promise<KnowMeAnswer>, scan = false) {
@@ -46,7 +47,7 @@ export function KnowMe() {
       setView(got.view);
       setStatus(got.status || null);
     } catch (err) {
-      setStatus(String(err));
+      setStatus(errorText(err));
     } finally {
       setBusy(false);
       setScanning(false);
@@ -66,13 +67,24 @@ export function KnowMe() {
       {view.on && (
         <>
           <ul style={SIGNALS} aria-label="What it looks at">
-            {view.signals.map((s) => (
-              <li key={s.id}>
-                <Toggle checked={s.on} disabled={busy} onChange={(on) => void run(() => setKnowMeSignal(s.id, on))}>
-                  <span title={s.reads}>{s.label}</span>
-                </Toggle>
-              </li>
-            ))}
+            {view.signals.map((s) => {
+              const hintId = `know-me-signal-${s.id}`;
+              return (
+                <li key={s.id}>
+                  <Toggle
+                    checked={s.on}
+                    disabled={busy}
+                    describedBy={hintId}
+                    onChange={(on) => void run(() => setKnowMeSignal(s.id, on))}
+                  >
+                    {s.label}
+                  </Toggle>
+                  <p id={hintId} className="note">
+                    {s.reads}
+                  </p>
+                </li>
+              );
+            })}
           </ul>
           <div className="labs-row">
             {scanning ? (

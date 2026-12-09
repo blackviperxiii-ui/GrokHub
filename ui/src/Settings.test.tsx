@@ -1,8 +1,12 @@
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { Capabilities, Settings as Shape } from "./api";
+import type { Capabilities, CodeProjects, Settings as Shape } from "./api";
+import { markCodeTabOpened, resetDeveloperSettingsFlags } from "./features/fleet/detectedTools";
+import { PAGE_ERROR_MESSAGE } from "./features/page-boundary/ErrorCard";
+import settingsCss from "./features/settings/Settings.css?raw";
 import settingsSource from "./Settings.tsx?raw";
+import stylesCss from "./styles.css?raw";
 
 const api = vi.hoisted(() => ({
   getSettings: vi.fn<() => Promise<Shape>>(),
@@ -26,10 +30,17 @@ const api = vi.hoisted(() => ({
   setSummonHotkey: vi.fn<(on: boolean) => Promise<Shape>>(),
   setNotifications: vi.fn<(on: boolean) => Promise<Shape>>(),
   setGrokCliProxy: vi.fn<(on: boolean) => Promise<Shape>>(),
+  setRetryRefusedLocally: vi.fn<(on: boolean) => Promise<Shape>>(),
   getHaltKeys: vi.fn(() => Promise.resolve({ global: true })),
+  reportError: vi.fn(() => Promise.resolve({ id: "er-test" })),
+  codeProjects: vi.fn<() => Promise<CodeProjects>>(),
+  getLibrary: vi.fn(() => Promise.resolve({ steamFound: true, games: [{ appId: 10101, name: "Rift Circuit", installed: true, lastPlayed: 0, playtimeMin: 10 }] })),
+  getBattlenet: vi.fn(() => Promise.resolve({ found: false, games: [] })),
 }));
 
 vi.mock("./api", () => api);
+const reloadUiMock = vi.hoisted(() => ({ reloadUi: vi.fn() }));
+vi.mock("./features/page-boundary/reloadUi", () => reloadUiMock);
 // The profile group has its own tests (Profile.test.tsx).
 vi.mock("./Profile", () => ({
   ProfileSettings: ({ onProfile }: { onProfile?: (p: unknown) => void }) => (
@@ -48,7 +59,13 @@ vi.mock("./LocalAi", () => ({
 vi.mock("./AiModels", () => ({ AiModels: () => <p>AI models panel</p> }));
 vi.mock("./WebAccess", () => ({ WebAccess: () => <p>Web access panel</p> }));
 vi.mock("./Labs", () => ({ Labs: () => <p>Labs panel</p> }));
-vi.mock("./Personality", () => ({ Personality: () => <p>Personality panel</p> }));
+const personality = vi.hoisted(() => ({ throws: false }));
+vi.mock("./Personality", () => ({
+  Personality: () => {
+    if (personality.throws) throw new Error("personality blew up");
+    return <p>Personality panel</p>;
+  },
+}));
 vi.mock("./Playbooks", () => ({ Playbooks: () => <p>Playbooks panel</p> }));
 vi.mock("./Workflows", () => ({ Workflows: () => <p>Workflows panel</p> }));
 vi.mock("./Interests", () => ({ Interests: () => <p>Interests panel</p> }));
@@ -80,14 +97,37 @@ vi.mock("./SteamPulseSources", () => ({ SteamPulseSources: () => <p>Steam Pulse 
 vi.mock("./LocalModelsSource", () => ({ LocalModelsSource: () => <p>Local models source</p> }));
 vi.mock("./KnowMe", () => ({ KnowMe: () => <p>Know me panel</p> }));
 vi.mock("./Behavior", () => ({
-  Behavior: ({ readOnly, onCloseToTray }: { readOnly?: boolean; onCloseToTray?: (on: boolean) => void }) =>
+  Behavior: ({
+    readOnly,
+    onCloseToTray,
+    chatExtras,
+    notificationExtras,
+    housekeepingExtras,
+  }: {
+    readOnly?: boolean;
+    onCloseToTray?: (on: boolean) => void;
+    chatExtras?: React.ReactNode;
+    notificationExtras?: React.ReactNode;
+    housekeepingExtras?: React.ReactNode;
+  }) =>
     readOnly ? (
       <p>Behavior read-only</p>
     ) : (
-      <button type="button" onClick={() => onCloseToTray?.(false)}>
-        Behavior panel
-      </button>
+      <>
+        <button type="button" onClick={() => onCloseToTray?.(false)}>
+          Behavior panel
+        </button>
+        {chatExtras}
+        {notificationExtras}
+        {housekeepingExtras}
+      </>
     ),
+}));
+vi.mock("./features/backups/BackupsPanel", () => ({
+  BackupsPanel: () => <p>Action backups panel</p>,
+}));
+vi.mock("./features/settings/KeepThingsTidy", () => ({
+  KeepThingsTidy: () => <p>Keep things tidy: Automatic</p>,
 }));
 vi.mock("./Privacy", () => ({
   Privacy: ({ readOnly }: { readOnly?: boolean }) => <p>{readOnly ? "Privacy read-only" : "Privacy panel"}</p>,
@@ -168,8 +208,43 @@ function shape(over: Partial<Shape>): Shape {
 describe("Settings", () => {
   beforeEach(() => {
     for (const fn of Object.values(api)) fn.mockReset();
+    resetDeveloperSettingsFlags();
+    api.codeProjects.mockResolvedValue({ bound: "/home/user/GrokHub", projects: [] });
     api.getSettings.mockResolvedValue(shape({}));
     api.getAutostart.mockResolvedValue(false);
+    api.reportError.mockResolvedValue({ id: "er-test" });
+    api.getLibrary.mockResolvedValue({
+      steamFound: true,
+      games: [{ appId: 10101, name: "Rift Circuit", installed: true, lastPlayed: 0, playtimeMin: 10 }],
+    });
+    api.getBattlenet.mockResolvedValue({ found: false, games: [] });
+    personality.throws = false;
+  });
+
+  it("a section that throws keeps both menus, and another section still opens", async () => {
+    personality.throws = true;
+    const quiet = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      render(<Settings caps={DESKTOP} />);
+      await screen.findByLabelText("Let Nyx Agent control the desktop");
+      await openSection("Personality");
+      expect(await screen.findByRole("alert")).toHaveTextContent(PAGE_ERROR_MESSAGE);
+      expect(screen.getByRole("button", { name: "Reload" })).toBeInTheDocument();
+      expect(api.reportError).toHaveBeenCalledWith(
+        "ui",
+        "personality blew up",
+        expect.stringContaining("personality blew up"),
+      );
+      expect(screen.getByRole("navigation", { name: "Settings categories" })).toBeInTheDocument();
+      expect(sideMenu()).toBeInTheDocument();
+
+      personality.throws = false;
+      await openSection("Appearance");
+      expect(screen.queryByRole("alert")).toBeNull();
+      expect(screen.getByRole("region", { name: "Appearance" })).toBeInTheDocument();
+    } finally {
+      quiet.mockRestore();
+    }
   });
 
   it("General saves desktop control, keeping what Defaults and Behavior saved", async () => {
@@ -433,7 +508,7 @@ describe("Settings", () => {
       Account: ["Account"],
       "Look & feel": ["Appearance"],
       "AI & chat": ["Defaults", "Personality", "Playbooks", "Pulse", "Local AI", "AI models"],
-      "Your PC": ["General", "Behavior", "Background", "Auto setup", "PC helpers", "Code"],
+      "Your PC": ["General", "Behavior", "Background", "Auto setup", "PC helpers"],
       "Privacy & safety": ["Privacy & data", "Permissions", "Web access"],
       "Help & updates": ["About", "Error reports", "Labs"],
     });
@@ -461,20 +536,35 @@ describe("Settings", () => {
     expect(seen).toContain("Account");
   });
 
-  it("Behavior's game companion row knows whether notifications are on, and stays off a browser and a phone", async () => {
+  it("Behavior's game companion row knows whether notifications are on, and stays off a browser, a phone, and PCs with no detected games", async () => {
     const { unmount } = render(<Settings caps={BASICS} />);
     await screen.findByLabelText("Let Nyx Agent control the desktop");
     await openSection("Behavior");
-    expect(screen.getByText("Game companion row with notifications")).toBeInTheDocument();
+    expect(await screen.findByText("Game companion row with notifications")).toBeInTheDocument();
+    expect(screen.getByText("Game watcher row")).toBeInTheDocument();
     unmount();
 
     api.getSettings.mockResolvedValue(shape({ notifications: false }));
     const off = render(<Settings caps={BASICS} />);
     await screen.findByLabelText("Let Nyx Agent control the desktop");
     await openSection("Behavior");
-    expect(screen.getByText("Game companion row")).toBeInTheDocument();
+    expect(await screen.findByText("Game companion row")).toBeInTheDocument();
     off.unmount();
 
+    api.getLibrary.mockResolvedValue({ steamFound: false, games: [] });
+    api.getBattlenet.mockResolvedValue({ found: false, games: [] });
+    const noGames = render(<Settings caps={BASICS} />);
+    await screen.findByLabelText("Let Nyx Agent control the desktop");
+    await openSection("Behavior");
+    await waitFor(() => expect(api.getLibrary).toHaveBeenCalled());
+    expect(screen.queryByText(/^Game companion row/)).toBeNull();
+    expect(screen.queryByText("Game watcher row")).toBeNull();
+    noGames.unmount();
+
+    api.getLibrary.mockResolvedValue({
+      steamFound: true,
+      games: [{ appId: 10101, name: "Rift Circuit", installed: true, lastPlayed: 0, playtimeMin: 10 }],
+    });
     const noPulse = render(<Settings caps={{ ...BASICS, pulse: false }} />);
     await screen.findByLabelText("Let Nyx Agent control the desktop");
     await openSection("Behavior");
@@ -509,10 +599,12 @@ describe("Settings", () => {
     await openSection("Behavior");
     expect(screen.getByRole("button", { name: "Behavior panel" })).toBeInTheDocument();
     expect(screen.getByText("Screenshot explain row")).toBeInTheDocument();
-    expect(screen.getByText("Game watcher row")).toBeInTheDocument();
+    expect(await screen.findByText("Game watcher row")).toBeInTheDocument();
     // DESKTOP has no notifications, so the ping says it stays quiet.
     expect(screen.getByText("Game companion row")).toBeInTheDocument();
+    expect(screen.getByText("Keep things tidy: Automatic")).toBeInTheDocument();
     expect(screen.getByText("Living wall row")).toBeInTheDocument();
+    expect(screen.queryByText("Action backups panel")).toBeNull();
     expect(screen.queryByLabelText("Work folder")).toBeNull();
 
     await openSection("Appearance");
@@ -529,7 +621,7 @@ describe("Settings", () => {
 
     await openSection("Playbooks");
     expect(screen.getByText("Playbooks panel")).toBeInTheDocument();
-    expect(screen.getByText("Workflows panel")).toBeInTheDocument();
+    expect(screen.queryByText("Workflows panel")).toBeNull();
     expect(screen.queryByText("Personality panel")).toBeNull();
 
     await openSection("Permissions");
@@ -546,9 +638,15 @@ describe("Settings", () => {
     expect(screen.queryByText("Privacy panel")).toBeNull();
     expect(screen.queryByText("Learned panel")).toBeNull();
 
+    await openSection("General");
+    await userEvent.click(screen.getByRole("switch", { name: "Show developer settings" }));
+
+    await openSection("Playbooks");
+    expect(screen.getByText("Workflows panel")).toBeInTheDocument();
+
     await openSection("Code");
     expect(screen.getByText("Code panel")).toBeInTheDocument();
-    expect(screen.queryByText("Background panel")).toBeNull();
+    expect(screen.queryByText("Playbooks panel")).toBeNull();
 
     await openSection("Pulse");
     expect(screen.getByText("Interests panel")).toBeInTheDocument();
@@ -724,6 +822,38 @@ describe("Settings", () => {
     expect(await screen.findByText("proxy toggle failed")).toBeVisible();
   });
 
+  it("Local AI has the refused-task retry switch, on by default, and turning it off saves", async () => {
+    api.getSettings.mockResolvedValue(shape({}));
+    api.setRetryRefusedLocally.mockResolvedValue(shape({ retryRefusedLocally: false }));
+    render(<Settings caps={DESKTOP} />);
+    await openSection("Local AI");
+
+    const retry = await screen.findByRole("switch", { name: "Retry refused tasks on my local model" });
+    expect(retry).toHaveAttribute("aria-checked", "true");
+    expect(screen.getByText("When an online model refuses, your local model does the task instead.")).toBeVisible();
+    await userEvent.click(retry);
+    expect(api.setRetryRefusedLocally).toHaveBeenCalledWith(false);
+    await waitFor(() =>
+      expect(screen.getByRole("switch", { name: "Retry refused tasks on my local model" })).toHaveAttribute(
+        "aria-checked",
+        "false",
+      ),
+    );
+  });
+
+  it("surfaces errors when the refused-task retry switch fails to save", async () => {
+    api.getSettings.mockResolvedValue(shape({ retryRefusedLocally: false }));
+    api.setRetryRefusedLocally.mockRejectedValue("retry switch failed");
+    render(<Settings caps={DESKTOP} />);
+    await openSection("Local AI");
+
+    const retry = await screen.findByRole("switch", { name: "Retry refused tasks on my local model" });
+    expect(retry).toHaveAttribute("aria-checked", "false");
+    await userEvent.click(retry);
+    expect(api.setRetryRefusedLocally).toHaveBeenCalledWith(true);
+    expect(await screen.findByText("retry switch failed")).toBeVisible();
+  });
+
   it("shows Priority service tier only when an xAI API key is saved", async () => {
     const { unmount } = render(<Settings caps={DESKTOP} />);
     await openSection("Account");
@@ -763,5 +893,145 @@ describe("Settings", () => {
     await openSection("Appearance");
     expect(container.querySelector(".settings-body")).toHaveAttribute("data-single", "true");
     expect(sideMenu()).toBeInTheDocument();
+  });
+
+  it("sets title tooltips on side-nav buttons and keeps nav within its container without horizontal overflow", async () => {
+    const { container } = render(<Settings caps={DESKTOP} />);
+    await screen.findByLabelText("Let Nyx Agent control the desktop");
+
+    for (const label of ["Local AI", "Privacy & data", "Error reports"]) {
+      await openSection(label);
+      const side = container.querySelector<HTMLElement>(".settings-side")!;
+      const nav = sideMenu();
+      const buttons = Array.from(nav.querySelectorAll("button"));
+      expect(buttons.length).toBeGreaterThan(1);
+      for (const button of buttons) {
+        expect(button).toHaveAttribute("title", button.textContent ?? "");
+      }
+      expect(side.scrollWidth).toBeLessThanOrEqual(side.clientWidth);
+      expect(nav.scrollWidth).toBeLessThanOrEqual(nav.clientWidth);
+    }
+
+    expect(settingsCss).toMatch(/\.settings-page\.page-shell \.settings-side\s*\{[^}]*overflow-x:\s*hidden;/s);
+    expect(settingsCss).toMatch(/\.settings-page\.page-shell \.settings-nav\s*\{[^}]*margin:\s*0;/s);
+    expect(settingsCss).toMatch(
+      /\.settings-page\.page-shell \.settings-nav button\s*\{[^}]*overflow:\s*hidden;[^}]*text-overflow:\s*ellipsis;[^}]*white-space:\s*nowrap;/s,
+    );
+    expect(settingsCss).toMatch(
+      /\.settings-page\.page-shell \.settings-nav button\[aria-pressed="true"\]\s*\{[^}]*border-color:\s*transparent;[^}]*box-shadow:\s*inset 2px 0 0 var\(--amber\);/s,
+    );
+    expect(stylesCss).toMatch(/\.settings-side\s*\{[^}]*overflow-x:\s*hidden;/s);
+    expect(stylesCss).toMatch(
+      /\.settings-nav button\s*\{[^}]*overflow:\s*hidden;[^}]*text-overflow:\s*ellipsis;[^}]*white-space:\s*nowrap;/s,
+    );
+  });
+
+  it("clears settings search on Escape without closing Settings and shows empty state when unmatched", async () => {
+    const onClose = vi.fn();
+    render(<Settings caps={DESKTOP} onClose={onClose} backTo="Chat" />);
+    const search = await screen.findByRole("combobox", { name: "Search settings" });
+
+    await userEvent.type(search, "zzzzunknown");
+    expect(screen.getByText(/No settings match/)).toBeInTheDocument();
+
+    await userEvent.keyboard("{Escape}");
+    expect(onClose).not.toHaveBeenCalled();
+    expect(search).toHaveValue("");
+
+    await userEvent.keyboard("{Escape}");
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("places Action backups visibly under Help & updates (About) and preserves the 20 settings section keys", async () => {
+    const { SECTION_LABELS } = await import("./sections");
+    expect(Object.keys(SECTION_LABELS)).toEqual([
+      "general",
+      "account",
+      "defaults",
+      "behavior",
+      "appearance",
+      "personality",
+      "playbooks",
+      "permissions",
+      "privacy",
+      "background",
+      "autoSetup",
+      "pcHelpers",
+      "code",
+      "pulse",
+      "localAi",
+      "aiModels",
+      "webAccess",
+      "labs",
+      "errorReports",
+      "about",
+    ]);
+
+    render(<Settings caps={DESKTOP} />);
+    await screen.findByLabelText("Let Nyx Agent control the desktop");
+    await openSection("About");
+    expect(screen.getByText("Action backups panel")).toBeInTheDocument();
+  });
+
+  it("shows a named toast via the existing toast stack when saving Settings switches", async () => {
+    const onToast = vi.fn();
+    api.setRetryRefusedLocally.mockResolvedValueOnce(shape({ retryRefusedLocally: false }));
+    render(<Settings caps={DESKTOP} onToast={onToast} />);
+    await openSection("Local AI");
+
+    await userEvent.click(await screen.findByRole("switch", { name: "Retry refused tasks on my local model" }));
+    expect(onToast).toHaveBeenCalledWith("success", "Refused-task retry saved", undefined, "Settings");
+  });
+
+  it("hides Code and Workflows in fresh state and reveals them via toggle, Code project, or Code tab opened", async () => {
+    const fresh = render(<Settings caps={DESKTOP} />);
+    const devToggle = await screen.findByRole("switch", { name: "Show developer settings" });
+    expect(devToggle).toHaveAttribute("aria-checked", "false");
+    expect(within(sideMenu()).queryByRole("button", { name: "Code" })).toBeNull();
+
+    await openSection("Playbooks");
+    expect(screen.getByText("Playbooks panel")).toBeInTheDocument();
+    expect(screen.queryByText("Workflows panel")).toBeNull();
+
+    await openSection("General");
+    await userEvent.click(screen.getByRole("switch", { name: "Show developer settings" }));
+    expect(screen.getByRole("switch", { name: "Show developer settings" })).toHaveAttribute("aria-checked", "true");
+    expect(within(sideMenu()).getByRole("button", { name: "Code" })).toBeInTheDocument();
+
+    await openSection("Playbooks");
+    expect(screen.getByText("Workflows panel")).toBeInTheDocument();
+    await openSection("Code");
+    expect(screen.getByText("Code panel")).toBeInTheDocument();
+
+    await openSection("General");
+    await userEvent.click(screen.getByRole("switch", { name: "Show developer settings" }));
+    expect(within(sideMenu()).queryByRole("button", { name: "Code" })).toBeNull();
+    fresh.unmount();
+
+    resetDeveloperSettingsFlags();
+    api.codeProjects.mockResolvedValueOnce({
+      bound: "/home/user/repo",
+      projects: [{ id: "p1", name: "repo", path: "/home/user/repo", current: true, missing: false }],
+    });
+    const withProject = render(<Settings caps={DESKTOP} />);
+    await screen.findByLabelText("Let Nyx Agent control the desktop");
+    await waitFor(() => expect(within(sideMenu()).getByRole("button", { name: "Code" })).toBeInTheDocument());
+    await openSection("Playbooks");
+    expect(screen.getByText("Workflows panel")).toBeInTheDocument();
+    withProject.unmount();
+
+    resetDeveloperSettingsFlags();
+    markCodeTabOpened();
+    render(<Settings caps={DESKTOP} />);
+    await screen.findByLabelText("Let Nyx Agent control the desktop");
+    expect(within(sideMenu()).getByRole("button", { name: "Code" })).toBeInTheDocument();
+    await openSection("Playbooks");
+    expect(screen.getByText("Workflows panel")).toBeInTheDocument();
+  });
+
+  it("flattens nested Local AI library card chrome and defines reduced-motion rules in Settings.css", () => {
+    expect(settingsCss).toMatch(/\.local-ai \.local-library\s*\{[^}]*border:\s*0;[^}]*background:\s*transparent;/s);
+    expect(settingsCss).toMatch(/@media\s*\(prefers-reduced-motion:\s*reduce\)/);
+    expect(settingsCss).toMatch(/:root\[data-reduce-motion="true"\]/);
   });
 });

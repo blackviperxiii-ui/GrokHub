@@ -10,10 +10,12 @@ import {
   type UsageTokens,
 } from "./api";
 import { ago } from "./Devices";
+import { detectCodingPlans } from "./features/fleet/detectedTools";
+import { startPoll } from "./features/poll/startPoll";
 import { UsageMeter } from "./Progress";
 import { PageShell } from "./LayoutPrimitives";
 import { PageHead, StatusLine, useNote } from "./ui";
-import "./Fleet.css";
+import "./features/fleet/Fleet.css";
 
 /** Machines re-read this often while the page shows, so a computer that went to sleep dims. */
 export const MACHINES_MS = 60_000;
@@ -91,15 +93,43 @@ function CardSkeleton() {
   );
 }
 
-function Machines({ machines, failed, now }: { machines: FleetMachine[] | null; failed: boolean; now: number }) {
+function Machines({
+  machines,
+  failed,
+  onRetry,
+  now,
+}: {
+  machines: FleetMachine[] | null;
+  failed: boolean;
+  onRetry: () => void;
+  now: number;
+}) {
   if (machines === null) {
-    if (failed) return <p className="empty">Couldn’t load machines.</p>;
+    if (failed) {
+      return (
+        <div className="fleet-empty">
+          <p className="empty">Couldn’t load machines.</p>
+          <button type="button" className="quiet" onClick={onRetry}>
+            Try again
+          </button>
+        </div>
+      );
+    }
     return (
       <div className="fleet-skel-grid" aria-busy="true">
         <div className="card device">
           <div className="card-status">Checking…</div>
           <CardSkeleton />
         </div>
+      </div>
+    );
+  }
+  if (machines.length === 0) {
+    return (
+      <div className="fleet-empty">
+        <p className="empty">
+          No machines reported yet. Open Devices → Share with another computer to link another PC, or refresh in a moment.
+        </p>
       </div>
     );
   }
@@ -123,7 +153,11 @@ function Machines({ machines, failed, now }: { machines: FleetMachine[] | null; 
           </li>
         ))}
       </ul>
-      {machines.length === 1 && <p className="empty">{NO_OTHERS}</p>}
+      {machines.length === 1 && (
+        <div className="fleet-empty">
+          <p className="empty">{NO_OTHERS}</p>
+        </div>
+      )}
     </>
   );
 }
@@ -456,17 +490,17 @@ export function Fleet({ shown = true }: { shown?: boolean }) {
     void readMachines();
     void readUsage();
     void readRows();
-    const machinesTimer = window.setInterval(() => void readMachines(), MACHINES_MS);
-    const usageTimer = window.setInterval(() => {
+    const stopMachines = startPoll(() => void readMachines(), { intervalMs: MACHINES_MS });
+    const stopUsage = startPoll(() => {
       void readUsage();
       void readRows();
-    }, USAGE_MS);
+    }, { intervalMs: USAGE_MS });
     return () => {
       machinesSeq.current += 1;
       usageSeq.current += 1;
       rowsSeq.current += 1;
-      window.clearInterval(machinesTimer);
-      window.clearInterval(usageTimer);
+      stopMachines();
+      stopUsage();
     };
   }, [shown, readMachines, readUsage, readRows]);
 
@@ -496,12 +530,13 @@ export function Fleet({ shown = true }: { shown?: boolean }) {
   }
 
   const onlineCount = machines?.filter((m) => m.online).length ?? 0;
+  const detected = detectCodingPlans({ usage, rows });
 
   return (
     <PageShell className="devices fleet" aria-label="Fleet">
       <div className="fleet-top">
         <PageHead title="Fleet">{FLEET_NOTE}</PageHead>
-        <button type="button" className="fleet-refresh" disabled={busy} onClick={() => void refresh()}>
+        <button type="button" className="quiet fleet-refresh" disabled={busy} onClick={() => void refresh()}>
           {busy ? "Refreshing…" : "Refresh"}
         </button>
       </div>
@@ -515,38 +550,25 @@ export function Fleet({ shown = true }: { shown?: boolean }) {
             </span>
           )}
         </div>
-        <Machines machines={machines} failed={machinesFailed} now={now} />
+        <Machines machines={machines} failed={machinesFailed} onRetry={() => void refresh()} now={now} />
       </section>
-      <section className="fleet-section" aria-labelledby="fleet-plans-head">
-        <div className="fleet-section-head">
-          <h2 id="fleet-plans-head">Coding plans</h2>
-          {rows !== null && <span className="fleet-section-meta">{2 + rows.length} plans</span>}
-        </div>
-        <div className="fleet-plans">
-          <Claude usage={usage} failed={usageFailed} now={now} />
-          <Grok usage={usage} failed={usageFailed} now={now} />
-          {rows === null ? (
-            rowsFailed ? (
-              <div className="card device" aria-label="Manual coding plans">
-                <div className="card-status">Unavailable</div>
-              </div>
-            ) : (
-              <>
-                <div className="card device" aria-busy="true" aria-label="Loading coding plan">
-                  <div className="fleet-skel fleet-skel--short" aria-hidden="true" />
-                  <CardSkeleton />
-                </div>
-                <div className="card device" aria-busy="true" aria-label="Loading coding plan">
-                  <div className="fleet-skel fleet-skel--short" aria-hidden="true" />
-                  <CardSkeleton />
-                </div>
-              </>
-            )
-          ) : (
-            rows.map((row) => <ManualCard key={row.id} row={row} now={now} onSave={save} />)
-          )}
-        </div>
-      </section>
+      {detected.any && (
+        <section className="fleet-section" aria-labelledby="fleet-plans-head">
+          <div className="fleet-section-head">
+            <h2 id="fleet-plans-head">Coding plans</h2>
+            <span className="fleet-section-meta">
+              {detected.count} {detected.count === 1 ? "plan" : "plans"}
+            </span>
+          </div>
+          <div className="fleet-plans">
+            {detected.claude && <Claude usage={usage} failed={usageFailed} now={now} />}
+            {detected.grok && <Grok usage={usage} failed={usageFailed} now={now} />}
+            {detected.visibleRows.map((row) => (
+              <ManualCard key={row.id} row={row} now={now} onSave={save} />
+            ))}
+          </div>
+        </section>
+      )}
     </PageShell>
   );
 }

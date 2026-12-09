@@ -402,8 +402,7 @@ fn match_announced_clause(clause: &str) -> Option<&'static str> {
 /// in that step (`ran_this_step == false`). Past tense (`"I reran it"`) and
 /// statements backed by a tool call return `None`.
 pub fn announced_not_done(reply: &str, ran_this_step: bool) -> Option<&'static str> {
-    if ran_this_step || reply.trim().is_empty() || nyx_core::recap::split_recap(reply).is_some()
-    {
+    if ran_this_step || reply.trim().is_empty() || nyx_core::recap::split_recap(reply).is_some() {
         return None;
     }
     let text = reply

@@ -221,12 +221,9 @@ fn refresh(config_dir: &Path, now_ms: u64, sign_in: &SignIn) -> (RefreshDone, Ve
     // rebuilds the table from metadata.
     let plan = bearer.as_deref().filter(|_| credential == Credential::Plan);
     if let Some(b) = plan {
-        while probe_next(
-            config_dir,
-            credential,
-            nyx_core::now_ms(),
-            &mut |m, c| probe_model(config_dir, b, m, c),
-        )
+        while probe_next(config_dir, credential, nyx_core::now_ms(), &mut |m, c| {
+            probe_model(config_dir, b, m, c)
+        })
         .is_some()
         {}
     }

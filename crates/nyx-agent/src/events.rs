@@ -483,9 +483,7 @@ impl NativeEngine {
         // Playbooks 8: a banned ask is never sent, stored or sorted. The chat
         // shows a plain local notice and no model is called.
         if nyx_core::adult_guard::hold(text).is_some() {
-            emit(AcpEvent::Text(
-                nyx_core::adult_guard::HELD_NOTICE.into(),
-            ));
+            emit(AcpEvent::Text(nyx_core::adult_guard::HELD_NOTICE.into()));
             emit(AcpEvent::Done {
                 stop_reason: "end_turn".into(),
             });

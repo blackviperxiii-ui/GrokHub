@@ -7,9 +7,7 @@ use std::io::Read;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use nyx_core::desktop_mcp::{
-    argb32_premul_to_rgba, parse_screenshot2_metadata, ScreenShot2Meta,
-};
+use nyx_core::desktop_mcp::{argb32_premul_to_rgba, parse_screenshot2_metadata, ScreenShot2Meta};
 use zbus::zvariant::{Fd, OwnedValue, Value};
 
 const PATH: &str = "/org/kde/KWin/ScreenShot2";

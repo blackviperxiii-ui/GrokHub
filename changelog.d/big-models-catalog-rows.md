@@ -1,1 +1,0 @@
-- Catalog: add `gpt-oss-120b-heretic-v2-mxfp4` and `qwen3.8-flash-next-abliterated-iq4_xs` (`kind = "big"`) with pinned SHA-256s, revision SHAs, license URLs, and N-gram SSD shard placement (`--ple`).

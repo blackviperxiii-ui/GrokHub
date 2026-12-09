@@ -5,7 +5,6 @@
 
 use nyx_core::wire::AcpEvent;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -32,6 +31,7 @@ pub mod ab;
 pub mod care_first;
 pub mod close_check;
 pub mod coding;
+pub mod do_anything;
 pub mod efficiency;
 pub mod effort_sweep;
 pub mod harness_behavior;
@@ -919,7 +919,7 @@ fn command_on_path(name: &str) -> bool {
 }
 
 fn probe_current_display() -> bool {
-    let mut cmd = Command::new("xdpyinfo");
+    let mut cmd = nyx_core::proc_util::command("xdpyinfo");
     cmd.stdout(std::process::Stdio::null());
     cmd.stderr(std::process::Stdio::null());
     let Ok(mut child) = cmd.spawn() else {
@@ -1162,8 +1162,7 @@ fn imagine_native() -> (&'static str, u32) {
 /// Build the Imagine generation body. `api` is not called.
 pub fn build_imagine_request(api: &dyn ImagineApi) -> Result<Value, String> {
     let _ = api;
-    let expect =
-        nyx_core::imagine_generation_body(IMAGINE_PROMPT, "", 1, "1k", "1:1", "", "url");
+    let expect = nyx_core::imagine_generation_body(IMAGINE_PROMPT, "", 1, "1k", "1:1", "", "url");
     let body = crate::tools::dry_imagine_body(&imagine_args())?;
     if body != expect {
         return Err("imagine body did not match the media builder".into());
@@ -1506,13 +1505,13 @@ fn bugfix_edited(dir: &Path) -> bool {
 fn fixture_passes(dir: &Path) -> bool {
     #[cfg(unix)]
     let mut cmd = {
-        let mut cmd = Command::new("sh");
+        let mut cmd = nyx_core::proc_util::command("sh");
         cmd.arg(BUGFIX_TEST.0);
         cmd
     };
     #[cfg(not(unix))]
     let mut cmd = {
-        let mut cmd = Command::new("powershell");
+        let mut cmd = nyx_core::proc_util::command("powershell");
         cmd.args([
             "-NoProfile",
             "-NonInteractive",

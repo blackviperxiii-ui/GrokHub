@@ -25,7 +25,7 @@
 ## What depends on it
 - Computer-to-computer pairing and `/sync`, the Devices page, `packaging/systemd/nyx-hub.service`, and `scripts/install.sh` (enables that unit).
 ## Non-obvious
-- `serve` binds `0.0.0.0`, so the hub is LAN-visible by design; pairing (15 min codes, burned after 10 wrong guesses) is the gate.
+- `serve` defaults to `127.0.0.1` so a fresh install never triggers a Windows Firewall prompt; opt-in LAN mode (`allowLanListeners` in Settings) allows `0.0.0.0`, with pairing (15 min codes, burned after 10 wrong guesses) as the gate.
 - Standalone `main.rs` finds state via `GROKHUB_CONFIG`, then `HOME/.config/GrokHub`, then the cwd; it does not use `%APPDATA%` like `config_dir()` in `crates/nyx-core/src/paths.rs`.
 - `HUB_KIND` (`grokhub-hub-v1`) is what `--doctor` and paired computers probe; changing it is a protocol break.
 - The shell only fills `HubState.snapshot` when a peer is paired and after the `hub` destination grant or a one-time hard Send approve; revoking clears it. The `/v1/snapshot` route itself is unchanged.

@@ -10,14 +10,21 @@ import type {
   SkillsHubHit,
   SkillsHubInstall,
   SkillLibraryInstall,
+  StoreActionOutcome,
+  StoreCatalogItem,
+  StoreCatalogPage,
   VstackStatus,
 } from "./api";
 
 const api = vi.hoisted(() => ({
   getSkills: vi.fn<() => Promise<SkillPage>>(),
   getSkillLibrary: vi.fn<() => Promise<SkillLibraryPage>>(),
+  getStoreCatalog: vi.fn<() => Promise<StoreCatalogPage>>(),
   installLibrarySkill: vi.fn<(id: string) => Promise<SkillLibraryInstall>>(),
   installLibraryPack: vi.fn<(packId: string) => Promise<SkillLibraryInstall>>(),
+  installStoreItem: vi.fn<(id: string) => Promise<StoreActionOutcome>>(),
+  rollbackStoreItem: vi.fn<(id: string) => Promise<StoreActionOutcome>>(),
+  removeStoreItem: vi.fn<(id: string) => Promise<StoreActionOutcome>>(),
   openSkillFolder:
     vi.fn<(source: SkillSource, name: string) => Promise<void>>(),
   setSkillOn: vi.fn<(name: string, on: boolean) => Promise<SkillPage>>(),
@@ -149,8 +156,17 @@ describe("Skills", () => {
     expect(
       screen.getByRole("list", { name: "Plugin skills" }),
     ).toBeInTheDocument();
-    expect(SKILL_GROUPS.map((g) => g.label)).toContain("Built-in (vstack)");
+    expect(SKILL_GROUPS.map((g) => g.label)).toContain("Built-in");
+    expect(SKILL_GROUPS.map((g) => g.label)).not.toContain("Built-in (vstack)");
     expect(screen.queryByRole("list", { name: "User skills" })).toBeNull();
+    expect(screen.getByRole("region", { name: "Your skills" })).toBeVisible();
+    // Add skills (Library) and Advanced (Hub + Curator) are collapsed by default.
+    expect(screen.getByRole("button", { name: "Add skills" })).toHaveAttribute("aria-expanded", "false");
+    expect(screen.getByRole("button", { name: "Advanced" })).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByRole("region", { name: "Skills Library" })).toBeNull();
+    expect(screen.queryByLabelText("Online skill search")).toBeNull();
+    expect(screen.queryByLabelText("Skill curator")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Search online" })).toBeNull();
 
     const search = screen.getByLabelText("Search skills");
     await userEvent.type(search, "warnings");
@@ -213,13 +229,15 @@ describe("Skills", () => {
     });
     render(<Skills onUse={() => {}} onOpenConnectors={() => {}} />);
 
-    expect(await screen.findByText("bundled v1.4.0 · 11cca98b4a55 · 58 skills")).toBeInTheDocument();
-    const list = screen.getByRole("list", { name: "Built-in (vstack)" });
+    await screen.findByRole("list", { name: "Built-in" });
+    const list = screen.getByRole("list", { name: "Built-in" });
     expect(within(list).getAllByRole("listitem")).toHaveLength(71);
     expect(within(list).getByRole("listitem", { name: "viper-mode" })).toHaveTextContent("Read-only.");
     expect(within(list).queryByRole("switch")).toBeNull();
     await userEvent.type(screen.getByLabelText("Search skills"), "arena");
     expect(names()).toEqual(["arena"]);
+    await userEvent.click(screen.getByRole("button", { name: "Advanced" }));
+    expect(await screen.findByText("bundled v1.4.0 · 11cca98b4a55 · 58 skills")).toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "Sync now" }));
     expect(api.vstackSyncNow).toHaveBeenCalledTimes(1);
     expect(await screen.findByText("Bake off designs. refreshed")).toBeInTheDocument();
@@ -411,17 +429,19 @@ describe("Skills", () => {
     expect(screen.queryByRole("form", { name: "Edit deploy-site" })).toBeNull();
   });
 
-  it("the web app gets no New skill, no Edit, and no Skills Hub", async () => {
+  it("the web app gets no New skill, no Edit, no Add skills, and no Advanced", async () => {
     api.getSkills.mockResolvedValue({ rows: ROWS });
     render(<Skills onUse={() => {}} onOpenConnectors={() => {}} remote />);
 
     await screen.findByRole("listitem", { name: "deploy-site" });
     expect(screen.queryByRole("button", { name: "New skill" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Edit" })).toBeNull();
-    expect(screen.queryByLabelText("Skills Hub")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Add skills" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Advanced" })).toBeNull();
+    expect(screen.queryByLabelText("Online skill search")).toBeNull();
   });
 
-  it("Skills Hub search lists hits and Install refreshes the page", async () => {
+  it("Online skill search stays hidden under Advanced, lists hits, and Install refreshes the page", async () => {
     api.getSkills.mockResolvedValue({ rows: ROWS });
     api.searchSkillsHub.mockResolvedValue([
       {
@@ -442,13 +462,18 @@ describe("Skills", () => {
     });
     render(<Skills onUse={() => {}} onOpenConnectors={() => {}} />);
 
+    await screen.findByRole("listitem", { name: "deploy-site" });
+    expect(screen.queryByText(SKILLS_HUB_NOTE)).toBeNull();
+    expect(SKILLS_HUB_NOTE).not.toMatch(/ClawHub|SkillsSH/i);
+    await userEvent.click(screen.getByRole("button", { name: "Advanced" }));
     expect(await screen.findByText(SKILLS_HUB_NOTE)).toBeInTheDocument();
+    expect(screen.getByLabelText("Skill curator")).toBeInTheDocument();
     await userEvent.type(
-      screen.getByLabelText("Search Skills Hub"),
+      screen.getByLabelText("Search online skills"),
       "find skills",
     );
-    await userEvent.click(screen.getByRole("button", { name: "Search Hub" }));
-    const hub = await screen.findByRole("list", { name: "Skills Hub results" });
+    await userEvent.click(screen.getByRole("button", { name: "Search online" }));
+    const hub = await screen.findByRole("list", { name: "Online skill results" });
     expect(within(hub).getByRole("listitem", { name: "find-skills" })).toHaveTextContent(
       "clawhub",
     );
@@ -466,7 +491,7 @@ describe("Skills", () => {
         await screen.findByRole("list", { name: "App skills" }),
       ).findByRole("listitem", { name: "find-skills" }),
     ).toBeInTheDocument();
-    expect(screen.queryByRole("list", { name: "Skills Hub results" })).toBeNull();
+    expect(screen.queryByRole("list", { name: "Online skill results" })).toBeNull();
     expect(
       screen.getByText("Installed find-skills. Chat can use it."),
     ).toBeInTheDocument();
@@ -581,6 +606,9 @@ describe("Skills", () => {
 
     render(<Skills onUse={() => {}} onOpenConnectors={() => {}} />);
 
+    await screen.findByRole("listitem", { name: "deploy-site" });
+    expect(screen.queryByRole("region", { name: "Skills Library" })).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Add skills" }));
     const lib = await screen.findByRole("region", { name: "Skills Library" });
     expect(within(lib).getByText(SKILLS_LIBRARY_NOTE)).toBeInTheDocument();
     expect(within(lib).getByText(/0 of 2 installed/)).toBeInTheDocument();
@@ -645,15 +673,16 @@ describe("Skills", () => {
     render(<Skills onUse={() => {}} onOpenConnectors={() => {}} />);
 
     await screen.findByRole("listitem", { name: "deploy-site" });
-    await userEvent.type(screen.getByLabelText("Search Skills Hub"), "a");
-    await userEvent.click(screen.getByRole("button", { name: "Search Hub" }));
-    await screen.findByRole("list", { name: "Skills Hub results" });
-    await userEvent.click(screen.getByRole("button", { name: "Search Hub" }));
+    await userEvent.click(screen.getByRole("button", { name: "Advanced" }));
+    await userEvent.type(screen.getByLabelText("Search online skills"), "a");
+    await userEvent.click(screen.getByRole("button", { name: "Search online" }));
+    await screen.findByRole("list", { name: "Online skill results" });
+    await userEvent.click(screen.getByRole("button", { name: "Search online" }));
     expect(await screen.findByRole("status")).toHaveTextContent(
       "Couldn't reach ClawHub: offline",
     );
-    expect(screen.queryByText("No hub skills matched that search.")).toBeNull();
-    expect(screen.queryByRole("list", { name: "Skills Hub results" })).toBeNull();
+    expect(screen.queryByText("No online skills matched that search.")).toBeNull();
+    expect(screen.queryByRole("list", { name: "Online skill results" })).toBeNull();
   });
 
   it("an install in flight says Installing… on that button only, and a hub install refreshes the library", async () => {
@@ -689,9 +718,10 @@ describe("Skills", () => {
     render(<Skills onUse={() => {}} onOpenConnectors={() => {}} />);
 
     await screen.findByRole("listitem", { name: "deploy-site" });
-    await userEvent.type(screen.getByLabelText("Search Skills Hub"), "skill");
-    await userEvent.click(screen.getByRole("button", { name: "Search Hub" }));
-    const hub = await screen.findByRole("list", { name: "Skills Hub results" });
+    await userEvent.click(screen.getByRole("button", { name: "Advanced" }));
+    await userEvent.type(screen.getByLabelText("Search online skills"), "skill");
+    await userEvent.click(screen.getByRole("button", { name: "Search online" }));
+    const hub = await screen.findByRole("list", { name: "Online skill results" });
     await userEvent.click(
       within(within(hub).getByRole("listitem", { name: "a-skill" })).getByRole(
         "button",
@@ -745,6 +775,8 @@ describe("Skills", () => {
       });
     render(<Skills onUse={() => {}} onOpenConnectors={() => {}} />);
 
+    await screen.findByRole("listitem", { name: "deploy-site" });
+    await userEvent.click(screen.getByRole("button", { name: "Add skills" }));
     expect(await screen.findByText(SKILLS_LIBRARY_FAILED)).toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "Refresh" }));
     expect(
@@ -838,5 +870,267 @@ describe("Skills", () => {
 
     await userEvent.keyboard("{Escape}");
     expect(screen.queryByRole("form", { name: "New skill" })).toBeNull();
+  });
+
+  it("browses unified store, enforces safety/disk guards, installs, updates, rolls back, and removes", async () => {
+    const mealStore: StoreCatalogItem = {
+      id: "weekly-meal-plan",
+      kind: "skill",
+      name: "Weekly Meal Plan",
+      description: "Build a 7-day meal plan and grouped grocery list.",
+      version: "1.1.0",
+      license: "MIT",
+      sizeBytes: 4096,
+      sizeLabel: "4 KB",
+      minTier: "T0",
+      category: "Home & Meals",
+      tags: ["meals"],
+      author: "Nyx Agent",
+      skills: [],
+      safetyStatus: "verified",
+      safetyNote: "Verified safe",
+      installed: false,
+      updateAvailable: false,
+      canRollback: false,
+      diskBlocked: false,
+    };
+    const docsPack: StoreCatalogItem = {
+      id: "offline-rust-docs",
+      kind: "knowledge_pack",
+      name: "Rust Handbook Pack",
+      description: "Offline reference answers for local coding help.",
+      version: "2.0.0",
+      license: "Apache-2.0",
+      sizeBytes: 5 * 1024 * 1024,
+      sizeLabel: "5.0 MB",
+      minTier: "T1",
+      category: "Developer",
+      tags: ["rust", "offline"],
+      author: "Nyx Agent",
+      skills: [],
+      safetyStatus: "verified",
+      safetyNote: "Verified safe",
+      installed: true,
+      installedVersion: "1.9.0",
+      updateAvailable: true,
+      canRollback: true,
+      diskBlocked: false,
+    };
+    const blockedSkill: StoreCatalogItem = {
+      id: "unsafe-helper",
+      kind: "skill",
+      name: "Unsafe Helper",
+      description: "Suspicious item that should never activate.",
+      version: "1.0.0",
+      license: "MIT",
+      sizeBytes: 1024,
+      sizeLabel: "1 KB",
+      minTier: "T0",
+      category: "Utilities",
+      tags: [],
+      author: "Unknown",
+      skills: [],
+      safetyStatus: "blocked",
+      safetyNote: "Hidden unicode characters found in instructions.",
+      installed: false,
+      updateAvailable: false,
+      canRollback: false,
+      diskBlocked: false,
+    };
+    const initialStore: StoreCatalogPage = {
+      catalogVersion: 2,
+      freeDiskMb: 4096,
+      categories: ["Developer", "Home & Meals", "Utilities"],
+      tiers: ["T0", "T1"],
+      items: [mealStore, docsPack, blockedSkill],
+    };
+    const quarantinedRow = row({
+      name: "unsafe-local",
+      description: "Quarantined local skill",
+      on: false,
+      quarantined: "Quarantined: prompt override text detected.",
+    });
+
+    api.getSkills.mockResolvedValue({ rows: [...ROWS, quarantinedRow] });
+    api.getStoreCatalog.mockResolvedValue(initialStore);
+    api.installStoreItem.mockResolvedValue({
+      page: { rows: [...ROWS, quarantinedRow] },
+      library: { packs: [], categories: [], items: [] },
+      store: {
+        ...initialStore,
+        items: [{ ...mealStore, installed: true, installedVersion: "1.1.0", canRollback: true }, docsPack, blockedSkill],
+      },
+      note: "Installed Weekly Meal Plan. Chat can use it.",
+    });
+    api.rollbackStoreItem.mockResolvedValue({
+      page: { rows: [...ROWS, quarantinedRow] },
+      library: { packs: [], categories: [], items: [] },
+      store: {
+        ...initialStore,
+        items: [mealStore, { ...docsPack, installedVersion: "1.9.0", updateAvailable: true }, blockedSkill],
+      },
+      note: "Rolled back Rust Handbook Pack to 1.9.0.",
+    });
+    api.removeStoreItem.mockResolvedValue({
+      page: { rows: [...ROWS, quarantinedRow] },
+      library: { packs: [], categories: [], items: [] },
+      store: {
+        ...initialStore,
+        items: [mealStore, docsPack, blockedSkill],
+      },
+      note: "Removed Weekly Meal Plan.",
+    });
+
+    render(<Skills onUse={() => {}} onOpenConnectors={() => {}} />);
+    const storeSection = await screen.findByRole("region", { name: "Skill & pack store" });
+
+    // Quarantined skill in Your skills shows Blocked badge and keeps toggle disabled.
+    const qItem = screen.getByRole("listitem", { name: "unsafe-local" });
+    expect(within(qItem).getByText("Blocked")).toBeInTheDocument();
+    expect(within(qItem).getByText(/prompt override text detected/i)).toBeInTheDocument();
+    expect(within(qItem).getByRole("switch", { name: "Chat can use it" })).toBeDisabled();
+
+    // Quarantined item in Store shows Blocked badge + reason with zero Install button.
+    const blockedCard = within(storeSection).getByRole("article", { name: "Unsafe Helper" });
+    expect(within(blockedCard).getByText("Blocked")).toBeInTheDocument();
+    expect(within(blockedCard).getByText("Hidden unicode characters found in instructions.")).toBeInTheDocument();
+    expect(within(blockedCard).queryByRole("button", { name: "Install" })).toBeNull();
+
+    // Size, SPDX license, Tier, and Verified safe badges are displayed.
+    const mealCard = within(storeSection).getByRole("article", { name: "Weekly Meal Plan" });
+    expect(within(mealCard).getByText("4 KB")).toBeInTheDocument();
+    expect(within(mealCard).getByText("MIT")).toBeInTheDocument();
+    expect(within(mealCard).getByText("Verified safe")).toBeInTheDocument();
+
+    // Filter by tier T1 -> only Rust Handbook Pack shown.
+    await userEvent.click(within(storeSection).getByRole("button", { name: "T1" }));
+    expect(within(storeSection).getByRole("article", { name: "Rust Handbook Pack" })).toBeInTheDocument();
+    expect(within(storeSection).queryByRole("article", { name: "Weekly Meal Plan" })).toBeNull();
+
+    // Roll back knowledge pack in one click.
+    const docsCard = within(storeSection).getByRole("article", { name: "Rust Handbook Pack" });
+    await userEvent.click(within(docsCard).getByRole("button", { name: "Roll back" }));
+    expect(api.rollbackStoreItem).toHaveBeenCalledWith("offline-rust-docs");
+    expect(await screen.findByText("Rolled back Rust Handbook Pack to 1.9.0.")).toBeInTheDocument();
+
+    // Clear tier filter, install Weekly Meal Plan, then remove it in one click.
+    await userEvent.click(within(storeSection).getByRole("button", { name: "All tiers" }));
+    await userEvent.click(
+      within(within(storeSection).getByRole("article", { name: "Weekly Meal Plan" })).getByRole("button", { name: "Install" }),
+    );
+    expect(api.installStoreItem).toHaveBeenCalledWith("weekly-meal-plan");
+    expect(await screen.findByText("Installed Weekly Meal Plan. Chat can use it.")).toBeInTheDocument();
+
+    await userEvent.click(
+      within(within(storeSection).getByRole("article", { name: "Weekly Meal Plan" })).getByRole("button", { name: "Remove" }),
+    );
+    expect(api.removeStoreItem).toHaveBeenCalledWith("weekly-meal-plan");
+    expect(await screen.findByText("Removed Weekly Meal Plan.")).toBeInTheDocument();
+  });
+
+  it("disables store install when disk headroom guard triggers and hides store in remote mode", async () => {
+    api.getSkills.mockResolvedValue({ rows: ROWS });
+    api.getStoreCatalog.mockResolvedValue({
+      catalogVersion: 2,
+      freeDiskMb: 18,
+      categories: ["Developer"],
+      tiers: ["T1"],
+      items: [
+        {
+          id: "offline-rust-docs",
+          kind: "knowledge_pack",
+          name: "Rust Handbook Pack",
+          description: "Offline coding pack.",
+          version: "2.0.0",
+          license: "Apache-2.0",
+          sizeBytes: 10 * 1024 * 1024,
+          sizeLabel: "10.0 MB",
+          minTier: "T1",
+          category: "Developer",
+          tags: [],
+          author: "Nyx Agent",
+          skills: [],
+          safetyStatus: "verified",
+          safetyNote: "Verified safe",
+          installed: false,
+          updateAvailable: false,
+          canRollback: false,
+          diskBlocked: true,
+          diskReason: "Not enough free disk space. Needs at least 74 MB free to stay smooth, and 18 MB is available.",
+        },
+      ],
+    });
+    const { unmount } = render(<Skills onUse={() => {}} onOpenConnectors={() => {}} />);
+    const storeSection = await screen.findByRole("region", { name: "Skill & pack store" });
+    expect(within(storeSection).getByText("18 MB free")).toBeInTheDocument();
+    const card = within(storeSection).getByRole("article", { name: "Rust Handbook Pack" });
+    expect(within(card).getByText(/Needs at least 74 MB free/i)).toBeInTheDocument();
+    expect(within(card).getByRole("button", { name: "Install" })).toBeDisabled();
+    unmount();
+
+    api.getStoreCatalog.mockClear();
+    render(<Skills onUse={() => {}} onOpenConnectors={() => {}} remote />);
+    await screen.findByRole("listitem", { name: "deploy-site" });
+    expect(screen.queryByRole("region", { name: "Skill & pack store" })).toBeNull();
+    expect(api.getStoreCatalog).not.toHaveBeenCalled();
+  });
+
+  it("offers Clear search, Clear filters, and store Try again recovery actions", async () => {
+    api.getSkills.mockResolvedValue({ rows: ROWS });
+    api.getStoreCatalog
+      .mockRejectedValueOnce(new Error("store offline"))
+      .mockResolvedValueOnce({
+        catalogVersion: 2,
+        freeDiskMb: 2048,
+        categories: ["Developer"],
+        tiers: ["T0"],
+        items: [
+          {
+            id: "dev-helper",
+            kind: "skill",
+            name: "Dev Helper",
+            description: "Inspect git diffs cleanly.",
+            version: "1.0.0",
+            license: "MIT",
+            sizeBytes: 2048,
+            sizeLabel: "2 KB",
+            minTier: "T0",
+            category: "Developer",
+            tags: [],
+            author: "Nyx Agent",
+            skills: [],
+            safetyStatus: "verified",
+            safetyNote: "Verified safe",
+            installed: false,
+            updateAvailable: false,
+            canRollback: false,
+            diskBlocked: false,
+          },
+        ],
+      });
+
+    render(<Skills onUse={() => {}} onOpenConnectors={() => {}} />);
+    await screen.findByRole("listitem", { name: "deploy-site" });
+
+    // Skills search empty state offers Clear search.
+    const skillSearch = screen.getByRole("searchbox", { name: "Search skills" });
+    await userEvent.type(skillSearch, "no-such-skill");
+    expect(screen.getByText(SKILLS_NONE_MATCHED)).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Clear search" }));
+    expect(skillSearch).toHaveValue("");
+    expect(screen.getByRole("listitem", { name: "deploy-site" })).toBeInTheDocument();
+
+    // Store failure offers Try again and loads catalog on retry.
+    const failedRegion = await screen.findByRole("region", { name: "Skill & pack store" });
+    expect(within(failedRegion).getByText(/couldn't load/i)).toBeInTheDocument();
+    await userEvent.click(within(failedRegion).getByRole("button", { name: "Try again" }));
+    const loadedRegion = await screen.findByRole("region", { name: "Skill & pack store" });
+    expect(within(loadedRegion).getByRole("article", { name: "Dev Helper" })).toBeInTheDocument();
+
+    // Filtered-empty store offers Clear filters.
+    await userEvent.type(within(loadedRegion).getByRole("searchbox", { name: "Search store" }), "zzz");
+    expect(within(loadedRegion).getByText("No store items matched that filter.")).toBeInTheDocument();
+    await userEvent.click(within(loadedRegion).getByRole("button", { name: "Clear filters" }));
+    expect(within(loadedRegion).getByRole("article", { name: "Dev Helper" })).toBeInTheDocument();
   });
 });

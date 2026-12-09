@@ -9,7 +9,7 @@
 //! while switched on. Cards land in the same Pulse store the feed reads.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -103,13 +103,23 @@ pub fn start(config_dir: PathBuf) {
 
 /// Runs whichever check is on and due. One run at a time.
 pub fn tick(dir: &Path, now: u64) {
-    if !crate::capabilities::current().pulse || RUNNING.swap(true, Ordering::SeqCst) {
+    if !crate::capabilities::current().pulse {
         return;
     }
-    let post = |card| crate::pulse::add_post(dir, card).unwrap_or(false);
-    wishlist(dir, now, &mut get, &post);
-    achievements(dir, now, &mut get, &post);
-    RUNNING.store(false, Ordering::SeqCst);
+    one_run(|| {
+        let post = |card| crate::pulse::add_post(dir, card).unwrap_or(false);
+        wishlist(dir, now, &mut get, &post);
+        achievements(dir, now, &mut get, &post);
+    });
+}
+
+/// Runs `run` unless a run is already going. The flag clears even when `run`
+/// panics, so one bad check never stops every later tick.
+fn one_run(run: impl FnOnce()) {
+    let Some(_running) = crate::local_engine::Busy::claim(&RUNNING) else {
+        return;
+    };
+    run();
 }
 
 fn wishlist(
@@ -510,6 +520,17 @@ pub fn turn(dir: &Path, module: &str, on: bool) -> Result<String, String> {
 mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    #[test]
+    fn a_panicking_run_never_stops_later_ticks() {
+        let panicked = std::panic::catch_unwind(|| one_run(|| panic!("a bad pass")));
+        assert!(panicked.is_err());
+        assert!(!RUNNING.load(std::sync::atomic::Ordering::SeqCst));
+        let mut ran = false;
+        one_run(|| ran = true);
+        assert!(ran, "the next tick runs");
+        assert!(!RUNNING.load(std::sync::atomic::Ordering::SeqCst));
+    }
 
     fn dir(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("steam-checks-{name}-{}", std::process::id()));

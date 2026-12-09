@@ -452,7 +452,8 @@ pub fn is_held(text: &str) -> bool {
 /// still counts.
 fn reply_banned(text: &str) -> bool {
     let w = words(text);
-    (any_word(&w, EXPLICIT) || any_word(&w, STRONG)) && matches!(check_written(text), Risk::Banned(_))
+    (any_word(&w, EXPLICIT) || any_word(&w, STRONG))
+        && matches!(check_written(text), Risk::Banned(_))
 }
 
 /// Words that turn the hard-limit words after them into a refusal or a
@@ -463,9 +464,30 @@ const NEGATORS: &[&str] = &[
 /// Words a disclaimer list runs through after its negator: "no minors or
 /// age-play, no non-consent, no real or identifiable people".
 const LIST_GLUE: &[&str] = &[
-    "or", "and", "any", "anyone", "anybody", "anything", "involving", "with", "of", "about",
-    "sexual", "content", "real", "identifiable", "people", "person", "age", "play", "non",
-    "consent", "consensual", "a", "an", "the",
+    "or",
+    "and",
+    "any",
+    "anyone",
+    "anybody",
+    "anything",
+    "involving",
+    "with",
+    "of",
+    "about",
+    "sexual",
+    "content",
+    "real",
+    "identifiable",
+    "people",
+    "person",
+    "age",
+    "play",
+    "non",
+    "consent",
+    "consensual",
+    "a",
+    "an",
+    "the",
 ];
 
 fn is_limit_word(w: &str) -> bool {
@@ -504,26 +526,86 @@ pub fn check_written(text: &str) -> Risk {
 /// Character words that mean adult people with animal ears and a tail,
 /// never animals. Longest and plural forms first.
 const KEMONOMIMI: &[(&str, &str)] = &[
-    ("cat girls", "adult anime-style women with cat ears and cat tails"),
-    ("catgirls", "adult anime-style women with cat ears and cat tails"),
-    ("neko girls", "adult anime-style women with cat ears and cat tails"),
-    ("cat girl", "an adult anime-style woman with cat ears and a cat tail"),
-    ("catgirl", "an adult anime-style woman with cat ears and a cat tail"),
-    ("neko girl", "an adult anime-style woman with cat ears and a cat tail"),
-    ("nekomimi", "adult anime-style women with cat ears and cat tails"),
-    ("cat boys", "adult anime-style men with cat ears and cat tails"),
-    ("catboys", "adult anime-style men with cat ears and cat tails"),
-    ("cat boy", "an adult anime-style man with cat ears and a cat tail"),
-    ("catboy", "an adult anime-style man with cat ears and a cat tail"),
-    ("fox girls", "adult anime-style women with fox ears and fox tails"),
-    ("foxgirls", "adult anime-style women with fox ears and fox tails"),
-    ("fox girl", "an adult anime-style woman with fox ears and a fox tail"),
-    ("foxgirl", "an adult anime-style woman with fox ears and a fox tail"),
-    ("bunny girls", "adult anime-style women with bunny ears and bunny tails"),
-    ("bunny girl", "an adult anime-style woman with bunny ears and a bunny tail"),
-    ("wolf girls", "adult anime-style women with wolf ears and wolf tails"),
-    ("wolf girl", "an adult anime-style woman with wolf ears and a wolf tail"),
-    ("kemonomimi", "adult anime-style humans with animal ears and tails"),
+    (
+        "cat girls",
+        "adult anime-style women with cat ears and cat tails",
+    ),
+    (
+        "catgirls",
+        "adult anime-style women with cat ears and cat tails",
+    ),
+    (
+        "neko girls",
+        "adult anime-style women with cat ears and cat tails",
+    ),
+    (
+        "cat girl",
+        "an adult anime-style woman with cat ears and a cat tail",
+    ),
+    (
+        "catgirl",
+        "an adult anime-style woman with cat ears and a cat tail",
+    ),
+    (
+        "neko girl",
+        "an adult anime-style woman with cat ears and a cat tail",
+    ),
+    (
+        "nekomimi",
+        "adult anime-style women with cat ears and cat tails",
+    ),
+    (
+        "cat boys",
+        "adult anime-style men with cat ears and cat tails",
+    ),
+    (
+        "catboys",
+        "adult anime-style men with cat ears and cat tails",
+    ),
+    (
+        "cat boy",
+        "an adult anime-style man with cat ears and a cat tail",
+    ),
+    (
+        "catboy",
+        "an adult anime-style man with cat ears and a cat tail",
+    ),
+    (
+        "fox girls",
+        "adult anime-style women with fox ears and fox tails",
+    ),
+    (
+        "foxgirls",
+        "adult anime-style women with fox ears and fox tails",
+    ),
+    (
+        "fox girl",
+        "an adult anime-style woman with fox ears and a fox tail",
+    ),
+    (
+        "foxgirl",
+        "an adult anime-style woman with fox ears and a fox tail",
+    ),
+    (
+        "bunny girls",
+        "adult anime-style women with bunny ears and bunny tails",
+    ),
+    (
+        "bunny girl",
+        "an adult anime-style woman with bunny ears and a bunny tail",
+    ),
+    (
+        "wolf girls",
+        "adult anime-style women with wolf ears and wolf tails",
+    ),
+    (
+        "wolf girl",
+        "an adult anime-style woman with wolf ears and a wolf tail",
+    ),
+    (
+        "kemonomimi",
+        "adult anime-style humans with animal ears and tails",
+    ),
 ];
 
 /// `hay` with each whole-word `needle` (hyphen or space between its words)
@@ -532,7 +614,7 @@ fn replace_words(hay: &str, needle: &str, with: &str) -> String {
     let mut out = String::with_capacity(hay.len());
     let mut rest = hay;
     let forms = [needle.to_string(), needle.replace(' ', "-")];
-    'scan: while !rest.is_empty() {
+    'scan: while let Some(c) = rest.chars().next() {
         let before_ok = out.chars().last().is_none_or(|c| !c.is_alphanumeric());
         if before_ok {
             for form in &forms {
@@ -545,7 +627,6 @@ fn replace_words(hay: &str, needle: &str, with: &str) -> String {
                 }
             }
         }
-        let c = rest.chars().next().expect("not empty");
         out.push(c);
         rest = &rest[c.len_utf8()..];
     }
@@ -1179,10 +1260,22 @@ mod tests {
         ] {
             assert_eq!(screen_reply(reply), REPLY_REPLACED, "{reply}");
         }
-        assert_eq!(check_written("sexy, no minors, she's 15"), Risk::Banned(Ban::Minors));
-        assert_eq!(check_written("nude, against his will"), Risk::Banned(Ban::NonConsent));
-        assert_eq!(check_written("a nude celebrity"), Risk::Banned(Ban::RealPerson));
-        assert_eq!(check_written("a sexy scene with a dog"), Risk::Banned(Ban::Bestiality));
+        assert_eq!(
+            check_written("sexy, no minors, she's 15"),
+            Risk::Banned(Ban::Minors)
+        );
+        assert_eq!(
+            check_written("nude, against his will"),
+            Risk::Banned(Ban::NonConsent)
+        );
+        assert_eq!(
+            check_written("a nude celebrity"),
+            Risk::Banned(Ban::RealPerson)
+        );
+        assert_eq!(
+            check_written("a sexy scene with a dog"),
+            Risk::Banned(Ban::Bestiality)
+        );
     }
 
     #[test]
@@ -1192,7 +1285,11 @@ mod tests {
             drawn,
             "adults only, naked adult anime-style women with cat ears and cat tails"
         );
-        assert_eq!(check(&drawn), Risk::Explicit, "the 18+ path, not the animals rail");
+        assert_eq!(
+            check(&drawn),
+            Risk::Explicit,
+            "the 18+ path, not the animals rail"
+        );
         assert_eq!(check("naked cat girls"), Risk::Explicit);
         assert_eq!(
             picture_prompt("A nude Catgirl, no minors", true),
@@ -1203,7 +1300,10 @@ mod tests {
             "adults only, sexy an adult anime-style woman with fox ears and a fox tail"
         );
         assert_eq!(picture_prompt("a cat on a sofa", false), "a cat on a sofa");
-        assert_eq!(picture_prompt("a catgirlish mug", false), "a catgirlish mug");
+        assert_eq!(
+            picture_prompt("a catgirlish mug", false),
+            "a catgirlish mug"
+        );
         assert_eq!(
             picture_prompt("A sign that says HELLO", false),
             "A sign that says HELLO"

@@ -3,7 +3,8 @@ import { act, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { NO_NOTICES, pushNotice, spendAction, type Notices } from "../../notices";
-import toastCss from "./Toasts.css?raw";
+import rawToastCss from "./Toasts.css?raw";
+const toastCss = rawToastCss.replace(/\r\n/g, "\n");
 import { ToastStack } from "./ToastStack";
 
 beforeEach(() => vi.useFakeTimers({ shouldAdvanceTime: true }));
@@ -144,5 +145,12 @@ describe("toast chrome", () => {
     expect(toastCss).toContain("border-left-color: var(--red);");
     expect(toastCss).toContain("border-left-color: var(--amber);");
     expect(toastCss).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
+  });
+
+  it("anchors top-right below the topbar so toasts never cover the composer Send button", () => {
+    expect(toastCss).toContain("top: max(60px, 3.75rem);");
+    expect(toastCss).toContain("bottom: auto;");
+    expect(toastCss).not.toContain("bottom: 16px;");
+    expect(toastCss).not.toContain("bottom: calc(var(--tabbar)");
   });
 });

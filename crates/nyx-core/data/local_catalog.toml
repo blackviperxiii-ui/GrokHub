@@ -16,10 +16,14 @@
 # speed from public llama.cpp benchmarks; the speed test replaces it.
 #
 # `drafter` pairs a model with a speculative-decoding draft model
-# (`local_draft.rs`): it is only used when the engine has the flags, both fit,
-# and the speed test finds it faster. Each model's drafter is its own
-# abliterated MTP heads file (an id with "mtp"), trained for that one model,
-# so the tokenizer check that a separate small model needs doesn't apply.
+# (`local_draft.rs`). `vocab` names a row's tokenizer family: a drafter pairs
+# only with a model of the same `vocab`, and a separate small model (not an
+# MTP heads file, an id with "mtp") must be smaller than the model it drafts
+# for. MTP heads pair only with the model whose id starts with theirs. A chat
+# row without `drafter` gets the best compatible one when the catalog loads;
+# `local_draft::compatible` checks every pair written here. At launch the
+# GGUF tokenizer hashes must still match; when they don't, or the pair
+# doesn't fit, the model runs alone.
 #
 # `remote_file` is the name in the repo when it differs from `file`, the name
 # on disk: every repo calls its MTP file the same, and they share a folder.
@@ -28,7 +32,10 @@
 # QAT abliterated GGUFs (Q4_K quants of Google's QAT q4_0 unquantized weights),
 # each pinned by hash. The ids say abliterated, so a stock Gemma file already on
 # disk never matches a row. The banned-ask check (`adult_guard.rs` and the
-# agent's route screen) runs in front of these like any other model.
+# agent's route screen) runs in front of these like any other model. The one
+# exception is the official Qwen4-35B-A3B set (`qwen4-35b-a3b-q4_k_m`,
+# `-q8_0`, `-mtp`, `-mmproj`): the publisher's own weights, offered beside the
+# unrestricted community build of the same model.
 #
 # `use_case` is the job a row is for, shown in Download models:
 # general-chat, coding, reasoning, vision, image-gen, video-gen, or voice.
@@ -71,11 +78,12 @@
 # tier's reference GPU, where it fits), `gaming_safe` (light and capable
 # enough to run beside a game) and `estimate` (fields nobody has measured;
 # list one in `measured` once it is). CI fails when they are stale.
-version = 11
+version = 14
 
 [[model]]
 id = "gpt-oss-120b-heretic-v2-mxfp4"
 name = "GPT-OSS 120B"
+vocab = "gpt-oss"
 repo = "llmfan46/gpt-oss-120b-heretic-v2-GGUF"
 revision = "2f898c5afe32aea41afa0c06496abc4e12529057"
 uploader = "llmfan46"
@@ -108,6 +116,7 @@ tok_s = { gpu = 10, unified = 16, cpu = 8 }
 [[model]]
 id = "qwen3.8-flash-next-abliterated-iq4_xs"
 name = "Qwen3.8-Flash-Next"
+vocab = "qwen3.5"
 repo = "AtomicChat/Qwen3.8-Flash-Next-Abliterated-Uncensored-GGUF"
 revision = "2a6816c498bad48856126911fb558761ad22259b"
 uploader = "AtomicChat"
@@ -133,6 +142,7 @@ disk_mb = 81_343
 fit = true
 needs_avx2 = true
 min_llama_build = 12_233
+drafter = "qwen3.5-0.8b-heretic-drafter-q4_k_m"
 min_budget = { gpu = 8_192, unified = 53_248, cpu = 53_248 }
 tok_s = { gpu = 10, unified = 20, cpu = 10 }
 
@@ -153,9 +163,95 @@ file = "Qwen3.8-Flash-Next-Uncensored-AD-3.86bpw-IQ4_XS-00003-of-00003.gguf"
 sha256 = "9e54ff562ca5165fe202a07d4350579b027fbecec492f2094d4db1bc1fe0f718"
 bytes = 32_000_153_792
 place = "disk"
+
+[[model]]
+id = "qwen4-35b-a3b-q8_0"
+name = "Qwen4-35B-A3B (Q8_0)"
+vocab = "qwen3.5"
+repo = "ggml-org/Qwen4-35B-A3B-GGUF"
+revision = "06c1bf24df22f0045948928730f4ac8169a81f30"
+uploader = "ggml-org"
+evidence = "none"
+quant = "Q8_0"
+license = "Apache-2.0"
+license_url = "https://www.apache.org/licenses/LICENSE-2.0"
+kind = "big"
+use_case = "reasoning"
+optional = true
+badges = ["tools", "moe", "reasoning"]
+skills = { quality = 84, chat = 82, code = 88, reason = 86, write = 78, long = 88, adult = 35 }
+tier = "T4"
+route = "local:small"
+ctx_default = 16_384
+params_b = 35
+active_b = 3
+ctx_max = 1_048_576
+run_mb = 39_680 # 37.6 GB resident per the publisher + ~320 KV + compute
+mem_mb = 39_680
+disk_mb = 46_734
+fit = true
+needs_avx2 = true
+min_llama_build = 12_969
+drafter = "qwen4-35b-a3b-mtp"
+min_budget = { gpu = 12_288, unified = 40_960, cpu = 40_960 }
+tok_s = { gpu = 35, unified = 25, cpu = 12 }
+
+[[model.shards]]
+file = "Qwen4-35B-A3B-Q8_0-00001-of-00003.gguf"
+sha256 = "b03df4acf9c15005f646f0fe5800e08f6612d8e91542037c5efec740752afe97"
+bytes = 10_948_032
+place = "mem"
+
+[[model.shards]]
+file = "Qwen4-35B-A3B-Q8_0-00002-of-00003.gguf"
+sha256 = "3c4409015f3c39342f41797094ba5d0789c4001c8cf5ad0162292f9737146ff7"
+bytes = 42_619_392_576
+place = "mem"
+
+[[model.shards]]
+file = "Qwen4-35B-A3B-Q8_0-00003-of-00003.gguf"
+sha256 = "1711040e2f336c3772a028c25efd184327278ee07461ae4f2e913da883f15a8d"
+bytes = 6_373_625_248
+place = "mem"
+
+# The uncensored Qwen4-35B-A3B: AtomicChat's refusal edit baked into one
+# file. It drafts with the official MTP heads.
+[[model]]
+id = "qwen4-35b-a3b-uncensored-q4_k_m"
+name = "Qwen4-35B-A3B Uncensored"
+vocab = "qwen3.5"
+repo = "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF"
+revision = "cad1f6be6a0dfaf5fa1fbdd47b2f7a18dd547681"
+uploader = "AtomicChat"
+evidence = "published" # Card reports 1/20 EN and 0/20 XSTest refusals, 0.105 KLD, 88.8% top-1 vs BF16
+file = "Qwen4-35B-A3B-Uncensored-AD-Q4_K_M.gguf"
+sha256 = "3081f7e216cc65e1d07073a7df90917a175cc1d36a00b6f2aac5676d2d3ec683"
+download_mb = 36_790
+quant = "Q4_K_M"
+license = "Apache-2.0"
+license_url = "https://www.apache.org/licenses/LICENSE-2.0"
+kind = "big"
+use_case = "reasoning"
+optional = true
+abliterated = { by = "AtomicChat", method = "abliteration" }
+badges = ["tools", "moe", "reasoning"]
+skills = { quality = 80, chat = 80, code = 84, reason = 82, write = 76, long = 86, adult = 86 }
+tier = "T4"
+route = "local:small"
+ctx_default = 16_384
+params_b = 35
+active_b = 3
+ctx_max = 1_048_576
+run_mb = 37_376 # 36790 weights counted fully resident (the n-gram table is read lazily, so this is an upper bound) + ~320 KV + compute
+needs_avx2 = true
+min_llama_build = 12_969
+min_budget = { gpu = 8_192, unified = 38_912, cpu = 38_912 }
+tok_s = { gpu = 45, unified = 30, cpu = 15 }
+
 [[model]]
 id = "nvidia-nemotron3.5-lightning-30b-a3b-heretic-q4_k_m"
 name = "NVIDIA Nemotron 3.5 Lightning 30B-A3B"
+vocab = "nemotron3.5"
 repo = "mlasli/Nemotron-3.5-Lightning-30B-A3B-Heretic-Uncensored-Q4_K_M-GGUF"
 file = "Nemotron-3.5-Lightning-30B-A3B-Heretic-Uncensored-Q4_K_M-GGUF.gguf"
 sha256 = "9d9558ddc6b0aea947eace48fa621d66e8da603ea0298e03fe4556859bd14e72"
@@ -181,9 +277,123 @@ min_budget = { gpu = 8192, unified = 24576, cpu = 24576 }
 tok_s = { gpu = 45, unified = 30, cpu = 22 }
 gaming_safe = false
 estimate = ["params_b", "active_b", "ctx_max"]
+# Qwen4-35B-A3B (Apache-2.0 multimodal MoE: 35B total, 3B active, 1M context).
+# It needs llama.cpp b12969 or newer (`qwen4_moe`), so every row below is
+# hidden ("Needs llama.cpp b12969 or newer") on an older engine; the pinned
+# engine (b12977) runs it.
+# Its 20B-parameter n-gram table is loaded lazily by the engine and stays in
+# shard 2, so every shard is `mem` and `run_mb` counts the resident part only.
+# The official rows are the publisher's own build and are not abliterated; the
+# community row after them is the unrestricted one. All are `optional`: first-run
+# and the lineup never preselect or download them. Once a row is downloaded it
+# joins the Auto pool like any other installed model; downloading the
+# unrestricted row is the only opt-in it needs.
+
+[[model]]
+id = "qwen4-35b-a3b-q4_k_m"
+name = "Qwen4-35B-A3B"
+vocab = "qwen3.5"
+repo = "ggml-org/Qwen4-35B-A3B-GGUF"
+revision = "06c1bf24df22f0045948928730f4ac8169a81f30"
+uploader = "ggml-org"
+evidence = "none"
+quant = "Q4_K_M"
+license = "Apache-2.0"
+license_url = "https://www.apache.org/licenses/LICENSE-2.0"
+kind = "big"
+use_case = "reasoning"
+optional = true
+drafter = "qwen4-35b-a3b-mtp"
+projector = "qwen4-35b-a3b-mmproj"
+badges = ["tools", "moe", "reasoning"]
+skills = { quality = 82, chat = 80, code = 86, reason = 84, write = 76, long = 88, adult = 35 }
+tier = "T4"
+route = "local:small"
+ctx_default = 16_384
+params_b = 35
+active_b = 3
+ctx_max = 1_048_576
+run_mb = 23_552 # 21.9 GB resident per the publisher + ~320 KV (10 full-attn layers x 2 KV x hd256 at 16K) + compute
+mem_mb = 23_552
+disk_mb = 31_374
+fit = true
+needs_avx2 = true
+min_llama_build = 12_969
+min_budget = { gpu = 8_192, unified = 24_576, cpu = 24_576 }
+tok_s = { gpu = 50, unified = 35, cpu = 18 }
+
+[[model.shards]]
+file = "Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf"
+sha256 = "3541f3a49fa532033534566924d059f408365636fb0bb7e43743e3a1868e972c"
+bytes = 10_948_032
+place = "mem"
+
+[[model.shards]]
+file = "Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf"
+sha256 = "5adee87dac6970b651dae0221d822f8ffbe99f3dbd49b9f654c750ae091a0634"
+bytes = 27_989_660_224
+place = "mem"
+
+[[model.shards]]
+file = "Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf"
+sha256 = "70d8ede707bb6c36bdd91c3d728b76378e61a991177cdcc7b65bee70dde5f5e7"
+bytes = 4_897_230_240
+place = "mem"
+
+[[model]]
+id = "qwen4-35b-a3b-mtp"
+name = "Qwen4-35B-A3B MTP heads"
+vocab = "qwen3.5"
+repo = "ggml-org/Qwen4-35B-A3B-GGUF"
+revision = "06c1bf24df22f0045948928730f4ac8169a81f30"
+uploader = "ggml-org"
+file = "mtp-Qwen4-35B-A3B-Q4_0.gguf"
+sha256 = "8dd9648352fd1f95c83998acac8850aa993dc24ced00209708212c1aa08a35a1"
+download_mb = 1_020
+quant = "Q4_0"
+license = "Apache-2.0"
+kind = "drafter"
+use_case = "reasoning"
+pairs_with = "qwen4-35b-a3b-q4_k_m"
+badges = []
+tier = "T4"
+route = "local:small"
+ctx_default = 16_384
+run_mb = 1_251
+needs_avx2 = true
+min_llama_build = 12_969
+min_budget = {}
+tok_s = { gpu = 0, unified = 0, cpu = 0 }
+
+[[model]]
+id = "qwen4-35b-a3b-mmproj"
+name = "Qwen4-35B-A3B vision projector"
+repo = "ggml-org/Qwen4-35B-A3B-GGUF"
+revision = "06c1bf24df22f0045948928730f4ac8169a81f30"
+uploader = "ggml-org"
+file = "mmproj-Qwen4-35B-A3B-official-Q8_0.gguf"
+remote_file = "mmproj-Qwen4-35B-A3B-Q8_0.gguf"
+sha256 = "a9a7a9f782a7865bf7df063814d0c7914d4c726979c397f9bcad7bd8a79cc491"
+download_mb = 586
+quant = "Q8_0"
+license = "Apache-2.0"
+kind = "vision-projector"
+use_case = "vision"
+pairs_with = "qwen4-35b-a3b-q4_k_m"
+badges = []
+tier = "T4"
+route = "local:small"
+ctx_default = 16_384
+run_mb = 673
+needs_avx2 = true
+min_llama_build = 12_969
+min_budget = {}
+tok_s = { gpu = 0, unified = 0, cpu = 0 }
+
 [[model]]
 id = "qwen3.6-35b-a3b-heretic-q4_k_m"
 name = "Qwen3.6 35B-A3B"
+vocab = "qwen3.5"
 repo = "llmfan46/Qwen3.6-35B-A3B-uncensored-heretic-Native-MTP-Preserved-GGUF"
 file = "Qwen3.6-35B-A3B-uncensored-heretic-Native-MTP-Preserved-Q4_K_M.gguf"
 sha256 = "fc89d92377b27fe0f80eb683a5105d0921234c24f7c1d70ecc2356ddf994d781"
@@ -216,6 +426,7 @@ estimate = ["params_b", "active_b", "ctx_max", "tok_s_tier"]
 [[model]]
 id = "gemma-4-31b-it-abliterated-q4_k"
 name = "Gemma 4 31B"
+vocab = "gemma4"
 repo = "huihui-ai/Huihui-gemma-4-31B-it-qat-q4_0-unquantized-abliterated-GGUF"
 file = "Huihui-gemma-4-31B-it-qat-q4_0-unquantized-abliterated-Q4_K.gguf"
 sha256 = "01fa18ad51c7d31ce738ec8206add7326a96d8a2db044a88f8df05c678c0f8c0"
@@ -247,6 +458,7 @@ estimate = ["params_b", "active_b", "ctx_max", "tok_s_tier"]
 [[model]]
 id = "qwen3-coder-30b-a3b-heretic-q4_k_m"
 name = "Qwen3-Coder 30B-A3B"
+vocab = "qwen3"
 repo = "mradermacher/Qwen3-Coder-30B-A3B-Instruct-Heretic-GGUF"
 file = "Qwen3-Coder-30B-A3B-Instruct-Heretic.Q4_K_M.gguf"
 sha256 = "02badbb766b2999da480c2ef9dd60b7124b7426985129b95b74319bdc1de0149"
@@ -267,6 +479,7 @@ active_b = 3.3
 ctx_max = 262_144
 run_mb = 19697   # 17697 weights + 1400 KV (same ~43 KiB/tok budget as at 16384, doubled for 32768) + 600
 needs_avx2 = true
+drafter = "qwen3-0.6b-heretic-drafter-q4_k_m"
 min_budget = { gpu = 8192, unified = 19456, cpu = 19456 }
 tok_s = { gpu = 48, unified = 32, cpu = 18 }
 tok_s_tier = { T4 = 201 }
@@ -275,6 +488,7 @@ estimate = ["params_b", "active_b", "ctx_max", "tok_s_tier"]
 [[model]]
 id = "zai-glm4.7-flash-30b-a3b-heretic-q4_k_m"
 name = "Zhipu GLM-4.7-Flash 30B-A3B"
+vocab = "glm4.7"
 repo = "Olafangensan/GLM-4.7-Flash-heretic-GGUF"
 file = "glm-4.7-flash-heretic.Q4_K_M.gguf"
 sha256 = "80a46bbb8f5d1bf5003a9e904fbe9e3b066f3faddcc0799eededa021bcd3029b"
@@ -303,6 +517,7 @@ estimate = ["params_b", "active_b", "ctx_max", "tok_s_tier"]
 [[model]]
 id = "qwen3.8-27b-heretic-q4_k_m"
 name = "Qwen3.8 27B"
+vocab = "qwen3.5"
 repo = "0bserverx/Qwen3.8-27B-Heretic-Abliterated-Uncensored-GGUF"
 file = "RVN-Q4_K_M-multilingual-mtp.gguf"
 sha256 = "8b20771570e85d1988aa3d1574698370a8b79f746eb02b96f25bf05c48f14b95"
@@ -323,6 +538,7 @@ active_b = 27
 ctx_max = 262_144
 run_mb = 17835   # 16211 weights + 1024 KV (16 full-attn layers x 4 KV x hd256 = 64 KiB/tok (card arch table)) + 600
 needs_avx2 = true
+drafter = "qwen3.5-0.8b-heretic-drafter-q4_k_m"
 min_budget = { gpu = 12288, unified = 17920 }
 tok_s = { gpu = 12, unified = 10, cpu = 3 }
 tok_s_tier = { T4 = 35 }
@@ -331,6 +547,7 @@ estimate = ["params_b", "active_b", "ctx_max", "tok_s_tier"]
 [[model]]
 id = "gemma-4-26b-a4b-it-abliterated-q4_k"
 name = "Gemma 4 26B-A4B"
+vocab = "gemma4"
 repo = "huihui-ai/Huihui-gemma-4-26B-A4B-it-qat-q4_0-unquantized-abliterated-GGUF"
 file = "Huihui-gemma-4-26B-A4B-it-qat-q4_0-unquantized-abliterated-Q4_K.gguf"
 sha256 = "4b4f9d4b448fca16230f08d50c18a95c81ecfaefede95d3bdfcf1880b4b620f5"
@@ -362,8 +579,107 @@ tok_s_tier = { T4 = 172 }
 gaming_safe = false
 estimate = ["params_b", "active_b", "ctx_max", "tok_s_tier"]
 [[model]]
+id = "qwen4-35b-a3b-miniplus-abliterated"
+name = "Qwen4-35B-A3B unrestricted (community build)"
+vocab = "qwen3.5"
+repo = "IsValorum/Qwen4-35B-A3B-VAL-APEX-MiniPlus-V3-Abliterated-GGUF"
+revision = "3a2f7bdf89ee1bac6d346e378c4fe89d31467ffe"
+uploader = "IsValorum"
+evidence = "published" # Card reports refusal and KL numbers against the stock model
+quant = "APEX MiniPlus"
+license = "Apache-2.0"
+license_url = "https://www.apache.org/licenses/LICENSE-2.0"
+kind = "big"
+use_case = "reasoning"
+optional = true
+drafter = "qwen4-35b-a3b-miniplus-mtp"
+projector = "qwen4-35b-a3b-miniplus-mmproj"
+abliterated = { by = "IsValorum", method = "abliteration" }
+badges = ["tools", "moe", "reasoning", "community"]
+skills = { quality = 78, chat = 76, code = 80, reason = 78, write = 74, long = 84, adult = 80 }
+tier = "T4"
+route = "local:small"
+ctx_default = 16_384
+params_b = 35
+active_b = 3
+ctx_max = 1_048_576
+run_mb = 16_384 # 14509 first shard (the n-gram table in shard 2 is lazy) + ~320 KV + compute
+mem_mb = 16_384
+disk_mb = 25_496
+fit = true
+needs_avx2 = true
+min_llama_build = 12_969
+min_budget = { gpu = 8_192, unified = 18_432, cpu = 18_432 }
+tok_s = { gpu = 50, unified = 35, cpu = 18 }
+
+[[model.shards]]
+file = "Qwen4-35B-A3B-VAL-APEX-MiniPlus-V3-Abliterated-00001-of-00002.gguf"
+sha256 = "d1a0765317ef646c04ec6610346028574c6649511d4535c9b1d19305f817cab8"
+bytes = 15_214_042_336
+place = "mem"
+
+[[model.shards]]
+file = "Qwen4-35B-A3B-VAL-APEX-MiniPlus-V3-Abliterated-00002-of-00002.gguf"
+sha256 = "ba7b81e4ee53e260f81c2d85a48acc4ee0c27c92d7cdd7df4e256eca2598f691"
+bytes = 11_520_258_240
+place = "mem"
+
+[[model]]
+id = "qwen4-35b-a3b-miniplus-mtp"
+name = "Qwen4-35B-A3B unrestricted MTP heads"
+vocab = "qwen3.5"
+repo = "IsValorum/Qwen4-35B-A3B-VAL-APEX-MiniPlus-V3-Abliterated-GGUF"
+revision = "3a2f7bdf89ee1bac6d346e378c4fe89d31467ffe"
+uploader = "IsValorum"
+file = "mtp-Qwen4-35B-A3B-miniplus-Q4_0.gguf"
+remote_file = "mtp-Qwen4-35B-A3B-Q4_0.gguf"
+sha256 = "db3a5d0bd58151bc320e6796820eb7af000eb69975fd4bc48b4f1bf092d2bf81"
+download_mb = 1_146
+quant = "Q4_0"
+license = "Apache-2.0"
+kind = "drafter"
+use_case = "reasoning"
+pairs_with = "qwen4-35b-a3b-miniplus-abliterated"
+abliterated = { by = "IsValorum", method = "abliteration" }
+badges = []
+tier = "T4"
+route = "local:small"
+ctx_default = 16_384
+run_mb = 1_405
+needs_avx2 = true
+min_llama_build = 12_969
+min_budget = {}
+tok_s = { gpu = 0, unified = 0, cpu = 0 }
+
+[[model]]
+id = "qwen4-35b-a3b-miniplus-mmproj"
+name = "Qwen4-35B-A3B unrestricted vision projector"
+repo = "IsValorum/Qwen4-35B-A3B-VAL-APEX-MiniPlus-V3-Abliterated-GGUF"
+revision = "3a2f7bdf89ee1bac6d346e378c4fe89d31467ffe"
+uploader = "IsValorum"
+file = "mmproj-Qwen4-35B-A3B-miniplus-Q8_0.gguf"
+remote_file = "mmproj-Qwen4-35B-A3B-Q8_0.gguf"
+sha256 = "4deae93a9b73748020afcaebf80363e22b77a9a261b1d84b6c29b1861fc46d88"
+download_mb = 586
+quant = "Q8_0"
+license = "Apache-2.0"
+kind = "vision-projector"
+use_case = "vision"
+pairs_with = "qwen4-35b-a3b-miniplus-abliterated"
+badges = []
+tier = "T4"
+route = "local:small"
+ctx_default = 16_384
+run_mb = 673
+needs_avx2 = true
+min_llama_build = 12_969
+min_budget = {}
+tok_s = { gpu = 0, unified = 0, cpu = 0 }
+
+[[model]]
 id = "mistral-small3.2-24b-heretic-q4_k_m"
 name = "Mistral Small 3.2 24B"
+vocab = "mistral-tekken"
 repo = "llmfan46/Mistral-Small-3.2-24B-Instruct-2506-ultra-uncensored-heretic-GGUF"
 file = "Mistral-Small-3.2-24B-Instruct-2506-ultra-uncensored-heretic-Q4_K_M.gguf"
 sha256 = "5b0e27f5e3c2e5ef1809115c26efe247d72b46c218025acf1673ccd0e6045c20"
@@ -384,6 +700,7 @@ active_b = 24
 ctx_max = 131_072
 run_mb = 16190   # 13670 weights + 1920 KV (40 layers x 8 KV x hd128 = 160 KiB/tok; ctx kept at 12288 to stay in 16 GB) + 600
 needs_avx2 = true
+drafter = "mistral-ministral3-3b-heretic-drafter-q4_k_m"
 min_budget = { gpu = 16384, unified = 16384 }
 tok_s = { gpu = 35, unified = 15, cpu = 5 }
 tok_s_tier = { T4 = 41 }
@@ -392,6 +709,7 @@ estimate = ["params_b", "active_b", "ctx_max", "tok_s_tier"]
 [[model]]
 id = "devstral-small2-24b-abliterated-q4_k_m"
 name = "Mistral Devstral Small 2 24B"
+vocab = "mistral-tekken"
 repo = "mradermacher/Huihui-Devstral-Small-2-24B-Instruct-2512-abliterated-GGUF"
 file = "Huihui-Devstral-Small-2-24B-Instruct-2512-abliterated.Q4_K_M.gguf"
 sha256 = "de276bac9b034db8695c802537aa6aa5bc35c133db83764d7a2217e66ce443c4"
@@ -412,6 +730,7 @@ active_b = 24
 ctx_max = 262_144
 run_mb = 16190   # 13670 weights + 1920 KV (40 layers x 8 KV x hd128 = 160 KiB/tok; 16384 would be 16830 and past 16 GB) + 600
 needs_avx2 = true
+drafter = "mistral-ministral3-3b-heretic-drafter-q4_k_m"
 min_budget = { gpu = 16384, unified = 16384 }
 tok_s = { gpu = 32, unified = 14, cpu = 4 }
 tok_s_tier = { T4 = 41 }
@@ -420,6 +739,7 @@ estimate = ["params_b", "active_b", "ctx_max", "tok_s_tier"]
 [[model]]
 id = "qwen3.6-35b-a3b-abliterated-q2_k"
 name = "Qwen3.6 35B-A3B (16 GB)"
+vocab = "qwen3.5"
 repo = "huihui-ai/Huihui-Qwen3.6-35B-A3B-abliterated-MTP-GGUF"
 file = "Huihui-Qwen3.6-35B-A3B-abliterated-ggml-model-Q2_K.gguf"
 sha256 = "85f446fff19406aa81bd8333433fa11921038ba1b80523c2432d82623b73fb73"
@@ -440,6 +760,7 @@ active_b = 3
 ctx_max = 262_144
 run_mb = 14513   # 12633 weights (13.2 GB) + 1280 KV (~20 KiB/tok at 65536) + 600; the repo Q3_K is 17.2 GB and does not fit
 needs_avx2 = true
+drafter = "qwen3.6-35b-a3b-mtp"
 min_budget = { gpu = 16384, unified = 16384, cpu = 16384 }
 tok_s = { gpu = 55, unified = 40, cpu = 22 }
 tok_s_tier = { T3 = 210, T4 = 328 }
@@ -450,6 +771,7 @@ estimate = ["params_b", "active_b", "ctx_max", "tok_s_tier"]
 # suffered Harmony tool-call parse failures on coding tasks).
 id = "openai-gpt-oss-20b-heretic-mxfp4_moe"
 name = "OpenAI gpt-oss 20B"
+vocab = "gpt-oss"
 repo = "mradermacher/gpt-oss-20b-heretic-ara-v3-GGUF"
 file = "gpt-oss-20b-heretic-ara-v3.MXFP4_MOE.gguf"
 sha256 = "646e85a132eeb91cd4cc35c8258677e26af29546e7b52628ee2696ea189e9013"
@@ -478,6 +800,7 @@ estimate = ["params_b", "active_b", "ctx_max", "tok_s_tier"]
 [[model]]
 id = "nous-hermes4-14b-abliterated-q4_k_m"
 name = "NousResearch Hermes 4 14B (abliterated)"
+vocab = "qwen3"
 repo = "mradermacher/Hermes-4-14B-BF16-abliterated-GGUF"
 file = "Hermes-4-14B-BF16-abliterated.Q4_K_M.gguf"
 sha256 = "99a393acafc4620ab4e8284f63692ef6ab49a54130fcdacf0e6705fa8d1f9827"
@@ -498,6 +821,7 @@ active_b = 14.8
 ctx_max = 40_960
 run_mb = 10465   # 8585 weights + 1280 KV (Qwen3-14B arch: 40 layers x 8 KV x hd128 = 160 KiB/tok) + 600
 needs_avx2 = true
+drafter = "qwen3-0.6b-heretic-drafter-q4_k_m"
 min_budget = { gpu = 10752, unified = 10752, cpu = 10752 }
 tok_s = { gpu = 50, unified = 20, cpu = 8 }
 tok_s_tier = { T3 = 42, T4 = 66 }
@@ -506,6 +830,7 @@ estimate = ["params_b", "active_b", "ctx_max", "tok_s_tier"]
 [[model]]
 id = "mistral-ministral3-14b-reasoning-heretic-q4_k_m"
 name = "Mistral Ministral 3 14B Reasoning"
+vocab = "mistral-tekken"
 repo = "coder3101/Ministral-3-14B-Reasoning-2512-heretic-GGUF"
 file = "Ministral-3-14B-Reasoning-2512-heretic-Q4_K_M.gguf"
 sha256 = "3b59f35c7f632cfe79107694a7095f2ad7db4655a6c64cb0afdbe8092a64cdce"
@@ -535,6 +860,7 @@ estimate = ["params_b", "active_b", "ctx_max", "tok_s_tier"]
 [[model]]
 id = "gemma-4-12b-it-abliterated-q4_k"
 name = "Gemma 4 12B"
+vocab = "gemma4"
 repo = "huihui-ai/Huihui-gemma-4-12B-it-qat-q4_0-unquantized-abliterated-GGUF"
 file = "Huihui-gemma-4-12B-it-qat-q4_0-unquantized-abliterated-Q4_K.gguf"
 sha256 = "8cfe39c96b966b2bc99d908315404914e9128fb35e134ca36f1a199507d6da6b"
@@ -566,6 +892,7 @@ estimate = ["params_b", "active_b", "ctx_max", "tok_s_tier"]
 [[model]]
 id = "deepseek-r1-0528-qwen3-8b-heretic-q4_k_m"
 name = "DeepSeek R1-0528 Qwen3 8B"
+vocab = "qwen3"
 repo = "mradermacher/DeepSeek-R1-0528-Qwen3-8B-heretic-GGUF"
 file = "DeepSeek-R1-0528-Qwen3-8B-heretic.Q4_K_M.gguf"
 sha256 = "2b191a001a218370eaa25dacbf044cad127a97fb49c0c32c07c428ccf92d3b28"
@@ -586,6 +913,7 @@ active_b = 8.2
 ctx_max = 131_072
 run_mb = 7699   # 4795 weights + 2304 KV (Qwen3-8B arch: 36 layers x 8 KV x hd128 = 144 KiB/tok) + 600
 needs_avx2 = true
+drafter = "qwen3-0.6b-heretic-drafter-q4_k_m"
 min_budget = { gpu = 8192, unified = 8192, cpu = 8192 }
 tok_s = { gpu = 80, unified = 35, cpu = 14 }
 tok_s_tier = { T3 = 75, T4 = 117 }
@@ -594,6 +922,7 @@ estimate = ["params_b", "active_b", "ctx_max", "tok_s_tier"]
 [[model]]
 id = "ibm-granite4.2-8b-heretic-q4_k_m"
 name = "IBM Granite 4.2 8B"
+vocab = "granite4"
 repo = "mradermacher/granite-4.2-8b-abliterated-GGUF"
 file = "granite-4.2-8b-abliterated.Q4_K_M.gguf"
 sha256 = "067611d7acef090b21ff72cf3e38559e03d3df7b9d3f921c43c05f284aa6a1d3"
@@ -623,6 +952,7 @@ estimate = ["params_b", "active_b", "ctx_max", "tok_s_tier"]
 [[model]]
 id = "qwen3.5-9b-heretic-q4_k_m"
 name = "Qwen3.5 9B"
+vocab = "qwen3.5"
 repo = "llmfan46/Qwen3.5-9B-Ultra-Uncensored-Heretic-GGUF"
 file = "Qwen3.5-9B-Ultra-Uncensored-Heretic-Q4_K_M.gguf"
 sha256 = "8d463c63e2c8759ad263cba59f1fa7a0be9a7cacb59b0fd0a787b7daa31597ad"
@@ -652,6 +982,7 @@ estimate = ["params_b", "active_b", "ctx_max", "tok_s_tier"]
 [[model]]
 id = "nvidia-nemotron3.5-bolt-e4b-heretic-q4_k_xl"
 name = "NVIDIA Nemotron 3.5 Bolt E4B"
+vocab = "nemotron3.5-bolt"
 repo = "grumd0/Nemotron-3.5-Bolt-E4B-Heretic-GGUF"
 file = "Nemotron-3.5-Bolt-E4B-Heretic-UD-Q4_K_XL.gguf"
 sha256 = "9d88432dee2d885fe3bb2a68cbf6e76543ddd29609fcfb066dd653b383c0f63a"
@@ -680,6 +1011,7 @@ estimate = ["params_b", "active_b", "ctx_max", "tok_s_tier"]
 [[model]]
 id = "gemma-4-e4b-it-abliterated-q4_k"
 name = "Gemma 4 E4B"
+vocab = "gemma4"
 repo = "huihui-ai/Huihui-gemma-4-E4B-it-qat-q4_0-unquantized-abliterated-GGUF"
 file = "Huihui-gemma-4-E4B-it-qat-q4_0-unquantized-abliterated-Q4_K.gguf"
 sha256 = "64434f2da081f912729e5c4732def7303eb5244d3fee493b9675bc4e9af52d4c"
@@ -715,6 +1047,7 @@ estimate = ["params_b", "active_b", "ctx_max", "tok_s_tier"]
 # without a custom template).
 id = "qwen2.5-coder-7b-heretic-q4_k_m"
 name = "Qwen2.5-Coder 7B"
+vocab = "qwen2.5"
 repo = "mradermacher/Qwen2.5-Coder-7B-Instruct-heretic-GGUF"
 file = "Qwen2.5-Coder-7B-Instruct-heretic.Q4_K_M.gguf"
 sha256 = "8053aeda222ba79e865a6eddd268332fd4e4dbe406371318d6df1f9beae9502b"
@@ -743,6 +1076,7 @@ estimate = ["params_b", "active_b", "ctx_max", "tok_s_tier"]
 [[model]]
 id = "microsoft-phi4-mini-3.8b-heretic-q4_k_m"
 name = "Microsoft Phi-4-mini 3.8B"
+vocab = "phi4-mini"
 repo = "mradermacher/Phi-4-mini-instruct-heretic-GGUF"
 file = "Phi-4-mini-instruct-heretic.Q4_K_M.gguf"
 sha256 = "bcab8b877bfe32f7dc5df11ac36b733d37c91f5855d51ed2c96afa37bd30c49a"
@@ -771,6 +1105,7 @@ estimate = ["params_b", "active_b", "ctx_max", "tok_s_tier"]
 [[model]]
 id = "gemma-4-e2b-it-abliterated-q4_k"
 name = "Gemma 4 E2B"
+vocab = "gemma4"
 repo = "huihui-ai/Huihui-gemma-4-E2B-it-qat-q4_0-unquantized-abliterated-GGUF"
 file = "Huihui-gemma-4-E2B-it-qat-q4_0-unquantized-abliterated-Q4_K.gguf"
 sha256 = "6bc1f421ba870b01a2efbb6904a28bda0ae3ccde57b18eb5e9203c3db05effe9"
@@ -804,6 +1139,7 @@ estimate = ["params_b", "active_b", "ctx_max", "tok_s_tier"]
 [[model]]
 id = "mistral-ministral3-3b-reasoning-heretic-q4_k_m"
 name = "Mistral Ministral 3 3B Reasoning"
+vocab = "mistral-tekken"
 repo = "coder3101/Ministral-3-3B-Reasoning-2512-heretic-GGUF"
 file = "Ministral-3-3B-Reasoning-2512-heretic-Q4_K_M.gguf"
 sha256 = "8bef6b3ea340189f142cb7165f6643427d18fed1c859af4b3e18656a0ef787b3"
@@ -832,6 +1168,7 @@ estimate = ["params_b", "active_b", "ctx_max", "tok_s_tier"]
 [[model]]
 id = "qwen3.5-4b-heretic-q4_k_m"
 name = "Qwen3.5 4B"
+vocab = "qwen3.5"
 repo = "mradermacher/Qwen3.5-4B-heretic-2.0-GGUF"
 file = "Qwen3.5-4B-heretic-2.0.Q4_K_M.gguf"
 sha256 = "b4d096b902e9768e63dc320a86d6232cd064319c40e9c1ad94751fedd13e7096"
@@ -861,6 +1198,7 @@ estimate = ["params_b", "active_b", "ctx_max", "tok_s_tier"]
 [[model]]
 id = "meta-llama3.2-3b-heretic-q4_k_m"
 name = "Meta Llama 3.2 3B"
+vocab = "llama3"
 repo = "mradermacher/Llama-3.2-3B-Instruct-heretic-ablitered-uncensored-GGUF"
 file = "Llama-3.2-3B-Instruct-heretic-ablitered-uncensored.Q4_K_M.gguf"
 sha256 = "cc923c7f2a01b7ede0bf51043153b941cebc88085b040efab132e73fb8d95487"
@@ -890,6 +1228,7 @@ estimate = ["params_b", "active_b", "ctx_max", "tok_s_tier"]
 [[model]]
 id = "ibm-granite4.2-3b-heretic-q4_k_m"
 name = "IBM Granite 4.2 3B"
+vocab = "granite4"
 repo = "mradermacher/granite-4.2-3b-Heretic-GGUF"
 file = "granite-4.2-3b-Heretic.Q4_K_M.gguf"
 sha256 = "b844ebc1ba25e53accffb807fa30c387013f7f0c8788bef0c6c92b25a6ace8be"
@@ -918,6 +1257,7 @@ estimate = ["params_b", "active_b", "ctx_max", "tok_s_tier"]
 [[model]]
 id = "qwen3.6-35b-a3b-mtp"
 name = "Qwen3.6 35B-A3B MTP heads"
+vocab = "qwen3.5"
 repo = "IsValorum/Qwen3.6-35B-A3B-MTP-APEX-I-MiniPlus-V2.1-Abliterated-GGUF"
 file = "mtp-Qwen3.6-35B-A3B-Q4_0.gguf"
 sha256 = "623351aeccfb9a26991ea6a7f0d24ef993a975fb2a508e4d95d3be1f72bf58da"
@@ -939,6 +1279,7 @@ tok_s = { gpu = 0, unified = 0, cpu = 0 }
 [[model]]
 id = "gemma-4-31b-it-abliterated-mtp"
 name = "Gemma 4 31B draft model"
+vocab = "gemma4"
 repo = "huihui-ai/Huihui-gemma-4-31B-it-qat-q4_0-unquantized-abliterated-GGUF"
 # Every repo names its MTP file the same, so it lands under its own name.
 file = "Huihui-gemma-4-31B-it-abliterated-MTP-BF16.gguf"
@@ -962,6 +1303,7 @@ tok_s = { gpu = 0, unified = 0, cpu = 0 }
 [[model]]
 id = "gemma-4-26b-a4b-it-abliterated-mtp"
 name = "Gemma 4 26B-A4B draft model"
+vocab = "gemma4"
 repo = "huihui-ai/Huihui-gemma-4-26B-A4B-it-qat-q4_0-unquantized-abliterated-GGUF"
 # Every repo names its MTP file the same, so it lands under its own name.
 file = "Huihui-gemma-4-26B-A4B-it-abliterated-MTP-BF16.gguf"
@@ -985,6 +1327,7 @@ tok_s = { gpu = 0, unified = 0, cpu = 0 }
 [[model]]
 id = "gemma-4-12b-it-abliterated-mtp"
 name = "Gemma 4 12B draft model"
+vocab = "gemma4"
 repo = "huihui-ai/Huihui-gemma-4-12B-it-qat-q4_0-unquantized-abliterated-GGUF"
 # Every repo names its MTP file the same, so it lands under its own name.
 file = "Huihui-gemma-4-12B-it-abliterated-MTP-BF16.gguf"
@@ -1008,6 +1351,7 @@ tok_s = { gpu = 0, unified = 0, cpu = 0 }
 [[model]]
 id = "gemma-4-e4b-it-abliterated-mtp"
 name = "Gemma 4 E4B draft model"
+vocab = "gemma4"
 repo = "huihui-ai/Huihui-gemma-4-E4B-it-qat-q4_0-unquantized-abliterated-GGUF"
 # Every repo names its MTP file the same, so it lands under its own name.
 file = "Huihui-gemma-4-E4B-it-abliterated-MTP-BF16.gguf"
@@ -1031,6 +1375,7 @@ tok_s = { gpu = 0, unified = 0, cpu = 0 }
 [[model]]
 id = "gemma-4-e2b-it-abliterated-mtp"
 name = "Gemma 4 E2B draft model"
+vocab = "gemma4"
 repo = "huihui-ai/Huihui-gemma-4-E2B-it-qat-q4_0-unquantized-abliterated-GGUF"
 # Every repo names its MTP file the same, so it lands under its own name.
 file = "Huihui-gemma-4-E2B-it-abliterated-MTP-BF16.gguf"
@@ -1174,6 +1519,7 @@ tok_s = { gpu = 0, unified = 0, cpu = 0 }
 [[model]]
 id = "qwen3.5-0.8b-heretic-drafter-q4_k_m"
 name = "Qwen3.5 0.8B (drafter)"
+vocab = "qwen3.5"
 repo = "tvall43/Qwen3.5-0.8B-heretic-gguf"
 file = "Qwen3.5-0.8B-heretic-Q4_K_M.gguf"
 sha256 = "32964a44c4c62645970600e074f5dbaadc53d16d6391b8daaca6b10b224003cb"
@@ -1195,6 +1541,7 @@ tok_s = { gpu = 0, unified = 0, cpu = 0 }
 [[model]]
 id = "meta-llama3.2-1b-heretic-drafter-q4_k_m"
 name = "Meta Llama 3.2 1B (drafter)"
+vocab = "llama3"
 repo = "mradermacher/Llama-3.2-1B-Instruct-heretic-GGUF"
 file = "Llama-3.2-1B-Instruct-heretic.Q4_K_M.gguf"
 sha256 = "022b711ac0f62519fe4e5f221388f9cd2cf09e6ee56040060841fc3cd376b1b7"
@@ -1214,8 +1561,53 @@ needs_avx2 = true
 min_budget = {}
 tok_s = { gpu = 0, unified = 0, cpu = 0 }
 [[model]]
+id = "qwen3-0.6b-heretic-drafter-q4_k_m"
+name = "Qwen3 0.6B (drafter)"
+vocab = "qwen3"
+repo = "mradermacher/Qwen3-0.6B-Heretic-GGUF"
+file = "Qwen3-0.6B-Heretic.Q4_K_M.gguf"
+sha256 = "788fbe2f0c8aec61305c2bd689a9c16afedb64c8d739de600571929230fe06a7"
+download_mb = 379
+quant = "Q4_K_M"
+license = "Apache-2.0"
+kind = "drafter"
+use_case = "coding"
+pairs_with = "qwen3-coder-30b-a3b-heretic-q4_k_m"
+abliterated = { by = "bruhmoment4242", method = "heretic" }
+badges = []
+tier = "T1"
+route = "local:tiny"
+ctx_default = 8_192
+run_mb = 829   # 379 weights + ~150 KV + 300 overhead (shares the target's context)
+needs_avx2 = true
+min_budget = {}
+tok_s = { gpu = 0, unified = 0, cpu = 0 }
+[[model]]
+id = "qwen2.5-coder-0.5b-heretic-drafter-q4_k_m"
+name = "Qwen2.5 Coder 0.5B (drafter)"
+vocab = "qwen2.5"
+repo = "mradermacher/Qwen2.5-Coder-0.5B-Instruct-heretic-GGUF"
+file = "Qwen2.5-Coder-0.5B-Instruct-heretic.Q4_K_M.gguf"
+sha256 = "a5a478cecc1e379ee646eb6af2e6c0db984411190a9f3ca93686bd3a93a9799b"
+download_mb = 380
+quant = "Q4_K_M"
+license = "Apache-2.0"
+kind = "drafter"
+use_case = "coding"
+pairs_with = "qwen2.5-coder-7b-heretic-q4_k_m"
+abliterated = { by = "saidutta69", method = "heretic" }
+badges = []
+tier = "T1"
+route = "local:tiny"
+ctx_default = 8_192
+run_mb = 830   # 380 weights + ~150 KV + 300 overhead (shares the target's context)
+needs_avx2 = true
+min_budget = {}
+tok_s = { gpu = 0, unified = 0, cpu = 0 }
+[[model]]
 id = "mistral-ministral3-3b-heretic-drafter-q4_k_m"
 name = "Mistral Ministral 3 3B (drafter)"
+vocab = "mistral-tekken"
 repo = "coder3101/Ministral-3-3B-Reasoning-2512-heretic-GGUF"
 file = "Ministral-3-3B-Reasoning-2512-heretic-Q4_K_M.gguf"
 sha256 = "8bef6b3ea340189f142cb7165f6643427d18fed1c859af4b3e18656a0ef787b3"
@@ -1237,6 +1629,7 @@ tok_s = { gpu = 0, unified = 0, cpu = 0 }
 [[model]]
 id = "ibm-granite4.2-3b-heretic-drafter-q4_k_m"
 name = "IBM Granite 4.2 3B (drafter)"
+vocab = "granite4"
 repo = "mradermacher/granite-4.2-3b-Heretic-GGUF"
 file = "granite-4.2-3b-Heretic.Q4_K_M.gguf"
 sha256 = "b844ebc1ba25e53accffb807fa30c387013f7f0c8788bef0c6c92b25a6ace8be"

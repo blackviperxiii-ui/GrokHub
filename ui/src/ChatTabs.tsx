@@ -7,9 +7,9 @@ import {
   useEffectEvent,
   useRef,
   useState,
-  type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
 } from "react";
+import { Home, MoreHorizontal, Pin, Plus } from "lucide-react";
 import {
   chatTabArchive,
   chatTabPin,
@@ -25,6 +25,8 @@ import {
 } from "./api";
 import { dialogOpen, isChatShortcut } from "./chatKeys";
 import { ClearChatDialog } from "./ClearChat";
+import { Tooltip } from "./features/floating/Tooltip";
+import { useRovingTabs } from "./features/roving-tabs/useRovingTabs";
 import { Menu, MenuItem } from "./Menu";
 import { useDismiss } from "./ui";
 
@@ -82,7 +84,7 @@ export function ChatTabs({
         if (n !== tick.current) return;
         setTabs(live);
         setArchived(arch);
-        setDeleted(trash);
+        setDeleted(trash.filter((tab) => !tab.project));
       },
       (err) => {
         if (n === tick.current) onError(String(err));
@@ -218,31 +220,7 @@ export function ChatTabs({
     refresh();
   }
 
-  function onTabListKeyDown(event: ReactKeyboardEvent<HTMLDivElement>) {
-    if (
-      event.key !== "ArrowLeft" &&
-      event.key !== "ArrowRight" &&
-      event.key !== "Home" &&
-      event.key !== "End"
-    ) {
-      return;
-    }
-    const list = Array.from(
-      event.currentTarget.querySelectorAll<HTMLElement>('[role="tab"]:not(:disabled)'),
-    );
-    if (list.length === 0) return;
-    const current = list.indexOf(document.activeElement as HTMLElement);
-    if (current < 0) return;
-    let next = current;
-    if (event.key === "ArrowRight") next = (current + 1) % list.length;
-    else if (event.key === "ArrowLeft") next = (current - 1 + list.length) % list.length;
-    else if (event.key === "Home") next = 0;
-    else if (event.key === "End") next = list.length - 1;
-    event.preventDefault();
-    const target = list[next];
-    target?.focus();
-    target?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
-  }
+  const { onKeyDown: onTabListKeyDown } = useRovingTabs();
 
   return (
     <div className="chat-tabs">
@@ -280,11 +258,9 @@ export function ChatTabs({
                 }}
               >
                 {tab.main ? (
-                  <svg className="chat-tab-main-mark" viewBox="0 0 12 12" aria-hidden="true">
-                    <path d="M1.5 6 6 2l4.5 4M3 5v5h6V5" fill="none" stroke="currentColor" strokeWidth="1.4" />
-                  </svg>
+                  <Home className="chat-tab-main-mark" size={11} strokeWidth={1.8} aria-hidden />
                 ) : tab.pinned ? (
-                  <span className="chat-tab-pin" aria-hidden="true">*</span>
+                  <Pin className="chat-tab-pin" size={11} strokeWidth={1.8} aria-hidden />
                 ) : null}
                 {label}
               </button>
@@ -304,27 +280,36 @@ export function ChatTabs({
             </button>
           )}
         </div>
-        <button type="button" className="chat-tab-plus" title="New chat" aria-label="Start new chat" onClick={onNew}>
-          +
-        </button>
-        <button
-          type="button"
-          className="chat-tab-tools"
-          title="Chat tools"
-          aria-label="Chat tools"
-          aria-haspopup="menu"
-          aria-expanded={menu?.kind === "tools"}
-          onClick={(e) => {
-            if (e.clientX === 0 && e.clientY === 0) {
-              const box = e.currentTarget.getBoundingClientRect();
-              setMenu({ kind: "tools", at: { x: box.left, y: box.bottom } });
-            } else {
-              setMenu({ kind: "tools", at: { x: e.clientX, y: e.clientY } });
-            }
-          }}
-        >
-          ...
-        </button>
+        <Tooltip label="New chat">
+          <button
+            type="button"
+            className="chat-tab-plus"
+            aria-label="Start new chat"
+            disabled={busy}
+            onClick={onNew}
+          >
+            <Plus size={16} strokeWidth={1.8} aria-hidden />
+          </button>
+        </Tooltip>
+        <Tooltip label="Chat tools">
+          <button
+            type="button"
+            className="chat-tab-tools"
+            aria-label="Chat tools"
+            aria-haspopup="menu"
+            aria-expanded={menu?.kind === "tools"}
+            onClick={(e) => {
+              if (e.clientX === 0 && e.clientY === 0) {
+                const box = e.currentTarget.getBoundingClientRect();
+                setMenu({ kind: "tools", at: { x: box.left, y: box.bottom } });
+              } else {
+                setMenu({ kind: "tools", at: { x: e.clientX, y: e.clientY } });
+              }
+            }}
+          >
+            <MoreHorizontal size={16} strokeWidth={1.8} aria-hidden />
+          </button>
+        </Tooltip>
       </div>
 
       {menu?.kind === "tab" && (
@@ -537,37 +522,5 @@ function ToolsMenu({
         ))
       )}
     </Menu>
-  );
-}
-
-/** Hangout header: TYPE / TALK on the shell's existing Mic path. */
-export function HangoutHeader({
-  mode,
-  onMode,
-}: {
-  mode: "talk" | "type";
-  onMode: (mode: "talk" | "type") => void;
-}) {
-  const talk = mode === "talk";
-  return (
-    <div className="hangout-header" aria-label="Hangout">
-      <div className="hangout-copy">
-        <h2>Hangout</h2>
-        <p>{talk ? "Voice on · just talking" : "Here · tap Talk to speak"}</p>
-      </div>
-      <div className="hangout-modes" role="group" aria-label="Hangout mode">
-        <button type="button" aria-pressed={talk} className={talk ? "hangout-mode on" : "hangout-mode"} onClick={() => onMode("talk")}>
-          TALK
-        </button>
-        <button
-          type="button"
-          aria-pressed={!talk}
-          className={!talk ? "hangout-mode on" : "hangout-mode"}
-          onClick={() => onMode("type")}
-        >
-          TYPE
-        </button>
-      </div>
-    </div>
   );
 }

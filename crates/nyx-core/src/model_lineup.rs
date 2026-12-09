@@ -76,6 +76,8 @@ pub struct Lineup {
     /// What isn't on disk yet, most needed first, each draft model right
     /// after its chat model. Stops before the disk runs out.
     pub queue: Vec<&'static LocalModel>,
+    /// Why the Performance (or Everyday) pick fits this PC: GPU, VRAM, model.
+    pub reason: String,
 }
 
 impl Lineup {
@@ -121,7 +123,20 @@ fn row_of<'a>(rows: &'a [Row], id: &str) -> Option<&'a Row> {
 /// The recommended lineup for `p`. `free_disk_mb` bounds the queue (`None`
 /// skips the disk check).
 pub fn recommend(rows: &[Row], p: &Profile, free_disk_mb: Option<u64>) -> Lineup {
-    let chat = |r: &&Row| pickable(r, ModelKind::Chat);
+    recommend_skipping(rows, p, free_disk_mb, &[])
+}
+
+/// [`recommend`] while excluding any model ids in `skipped` (e.g. models that
+/// failed the safety check).
+pub fn recommend_skipping(
+    rows: &[Row],
+    p: &Profile,
+    free_disk_mb: Option<u64>,
+    skipped: &[&str],
+) -> Lineup {
+    let pickable_here =
+        |r: &&Row, kind: ModelKind| pickable(r, kind) && !skipped.contains(&r.model.id);
+    let chat = |r: &&Row| pickable_here(r, ModelKind::Chat);
     // Everyday: the picker's default rule (speedy, then capable) among the
     // chat models that run well.
     let well: Vec<&'static LocalModel> = rows
@@ -132,48 +147,61 @@ pub fn recommend(rows: &[Row], p: &Profile, free_disk_mb: Option<u64>) -> Lineup
         .collect();
     let everyday = crate::local_picker::default_among(p, &well).and_then(|m| row_of(rows, m.id));
     let home_mb = everyday.map(|r| r.model.run_mb);
-    // Speed: the fastest one smaller than Everyday; on a tie, the smaller.
+    // Speed: official builds rank above uncensored/community re-uploads, then
+    // fastest smaller than Everyday; on a tie, the smaller.
     let speed = home_mb.and_then(|home| {
         rows.iter()
             .filter(chat)
             .filter(|r| r.fit == Fit::Yes && r.model.run_mb < home)
             .max_by(|a, b| {
-                est_tok_s(p, a.model)
-                    .cmp(&est_tok_s(p, b.model))
-                    .then(b.model.run_mb.cmp(&a.model.run_mb))
+                ls::is_official_build(a.model)
+                    .cmp(&ls::is_official_build(b.model))
+                    .then_with(|| est_tok_s(p, a.model).cmp(&est_tok_s(p, b.model)))
+                    .then_with(|| b.model.run_mb.cmp(&a.model.run_mb))
             })
     });
-    // Performance: the biggest one past Everyday that still runs fast enough.
+    // Performance: official builds rank above uncensored/community re-uploads,
+    // then biggest past Everyday that still runs fast enough.
     let performance = home_mb.and_then(|home| {
         rows.iter()
             .filter(chat)
             .filter(|r| r.fit != Fit::No && r.model.run_mb > home)
             .filter(|r| r.model.run_mb <= p.capacity())
             .filter(|r| est_tok_s(p, r.model) >= PERFORMANCE_FLOOR_TOK_S)
-            .max_by_key(|r| r.model.run_mb)
+            .max_by_key(|r| (ls::is_official_build(r.model), r.model.run_mb))
     });
     // Image: the biggest picture model memory holds, with the picture guard.
     // A video row shares the image kind so it downloads in that folder.
     let picture = |r: &&Row| ls::use_case(r.model.id) != UseCase::VideoGen;
     let image = rows
         .iter()
-        .filter(|r| pickable(r, ModelKind::Image) && r.fit != Fit::No)
+        .filter(|r| pickable_here(r, ModelKind::Image) && r.fit != Fit::No)
         .filter(picture)
         .filter(|r| r.model.run_mb <= p.capacity())
-        .max_by_key(|r| r.model.run_mb);
+        .max_by_key(|r| (ls::is_official_build(r.model), r.model.run_mb));
     let (mem, vram) = p.budget();
-    let video = (matches!(mem, Memory::Gpu | Memory::Unified) && vram >= 8_192)
+    let video_fit = (matches!(mem, Memory::Gpu | Memory::Unified) && vram >= 8_192)
         .then(|| {
             rows.iter()
-                .filter(|r| pickable(r, ModelKind::Image) && r.fit != Fit::No)
+                .filter(|r| pickable_here(r, ModelKind::Image) && r.fit != Fit::No)
                 .filter(|r| ls::use_case(r.model.id) == UseCase::VideoGen)
                 .filter(|r| r.model.run_mb <= p.capacity())
-                .max_by_key(|r| r.model.run_mb)
+                .max_by_key(|r| (ls::is_official_build(r.model), r.model.run_mb))
         })
         .flatten();
+    // A model that fits still stays out of the queue when this OS/vendor
+    // can't run local video yet (AMD on Windows).
+    let (video, video_none) = match video_fit {
+        Some(_) if p.amd_windows => (
+            None,
+            "Fits, but AMD video on Windows isn't supported yet".into(),
+        ),
+        Some(r) => (Some(r), String::new()),
+        None => (None, "No video model fits this PC.".into()),
+    };
     let guard = rows
         .iter()
-        .find(|r| pickable(r, ModelKind::ImageGuard) && r.fit != Fit::No);
+        .find(|r| pickable_here(r, ModelKind::ImageGuard) && r.fit != Fit::No);
 
     let drafter_of = |r: &Row| -> Vec<&'static LocalModel> {
         r.model
@@ -228,13 +256,9 @@ pub fn recommend(rows: &[Row], p: &Profile, free_disk_mb: Option<u64>) -> Lineup
             guard.map(|g| vec![g.model]).unwrap_or_default(),
             "No picture model fits this PC.".into(),
         ),
-        slot(
-            Goal::Video,
-            video,
-            Vec::new(),
-            "No video model fits this PC.".into(),
-        ),
+        slot(Goal::Video, video, Vec::new(), video_none),
     ];
+    let reason = pick_reason(p, performance.or(everyday));
 
     // The queue: most needed first. Each pick with its extras, or none of them.
     let mut room = free_disk_mb.map(|f| f.saturating_sub(DISK_HEADROOM_MB));
@@ -281,7 +305,46 @@ pub fn recommend(rows: &[Row], p: &Profile, free_disk_mb: Option<u64>) -> Lineup
         standard += new_standard;
         queue.extend(want);
     }
-    Lineup { slots, queue }
+    Lineup {
+        slots,
+        queue,
+        reason,
+    }
+}
+
+/// One plain line: GPU + VRAM + the Performance (or Everyday) pick.
+fn pick_reason(p: &Profile, pick: Option<&Row>) -> String {
+    let Some(row) = pick else {
+        return String::new();
+    };
+    let vram: u64 = p.gpus_vram_mb.iter().copied().sum();
+    if p.unified {
+        return format!(
+            "Picked {} for Apple unified memory ({} usable).",
+            row.model.name,
+            ls::size_label(p.budget().1)
+        );
+    }
+    if !p.gpu_name.is_empty() && vram > 0 {
+        return format!(
+            "Picked {} for {} ({} VRAM).",
+            row.model.name,
+            p.gpu_name,
+            ls::size_label(vram)
+        );
+    }
+    if vram > 0 {
+        return format!(
+            "Picked {} for a GPU with {} VRAM.",
+            row.model.name,
+            ls::size_label(vram)
+        );
+    }
+    format!(
+        "Picked {} for {} of spare RAM.",
+        row.model.name,
+        ls::size_label(p.budget().1)
+    )
 }
 
 /// One goal in a few words: "Speed: Gemma 4 E2B", "Video: none yet".
@@ -294,20 +357,49 @@ pub fn slot_line(s: &Slot) -> String {
     }
 }
 
-/// What the button will fetch, said before it does: how many, how big, and
-/// which goal each fills.
-pub fn lineup_line(l: &Lineup) -> String {
-    let head = if l.queue.is_empty() {
-        "This PC has its best lineup.".to_string()
-    } else {
-        let mb: u64 = l.queue.iter().map(|m| ls::total_download_mb(m)).sum();
-        match l.queue.len() {
-            1 => format!("1 model, {}.", ls::size_label(mb)),
-            n => format!("{n} models, {} in all.", ls::size_label(mb)),
+/// How many models the lineup still needs, and how big that fetch is.
+/// Names what will download when the queue is short enough to list.
+pub fn lineup_head(l: &Lineup) -> String {
+    if l.queue.is_empty() {
+        return "This PC has its best lineup.".to_string();
+    }
+    let mb: u64 = l.queue.iter().map(|m| ls::total_download_mb(m)).sum();
+    let names: Vec<&str> = l.queue.iter().map(|m| m.name).collect();
+    let listed = match names.as_slice() {
+        [one] => format!(" ({one})"),
+        [a, b] => format!(" ({a}, {b})"),
+        [a, b, ..] if names.len() <= 4 => {
+            let rest = names[2..].join(", ");
+            format!(" ({a}, {b}, {rest})")
         }
+        [a, b, ..] => format!(" ({a}, {b}, and {} more)", names.len() - 2),
+        [] => String::new(),
     };
-    let roles: Vec<String> = l.slots.iter().map(slot_line).collect();
-    format!("{head} {}.", roles.join(" · "))
+    match l.queue.len() {
+        1 => format!("Downloads 1 model{listed}, {}.", ls::size_label(mb)),
+        n => format!(
+            "Downloads {n} models{listed}, {} in all.",
+            ls::size_label(mb)
+        ),
+    }
+}
+
+/// One line per goal, in display order: downloaded vs still needed.
+pub fn lineup_roles(l: &Lineup) -> Vec<String> {
+    l.slots.iter().map(slot_line).collect()
+}
+
+/// What the button will fetch, said before it does: how many, how big, and
+/// which goal each fills. No trailing period after roles — a role note can
+/// already end with one.
+pub fn lineup_line(l: &Lineup) -> String {
+    let head = lineup_head(l);
+    let roles = lineup_roles(l);
+    if roles.is_empty() {
+        head
+    } else {
+        format!("{head} {}", roles.join(" · "))
+    }
 }
 
 #[cfg(test)]

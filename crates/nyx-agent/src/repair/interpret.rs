@@ -386,8 +386,11 @@ fn volumes(out: &ProbeOutput) -> Vec<Finding> {
     found
 }
 
-/// `free -b`: the `Mem:` row, total and available (last column).
+/// `free -b` (Linux) or `top -l 1` PhysMem (macOS).
 fn memory(out: &ProbeOutput) -> Vec<Finding> {
+    if out.program == "top" {
+        return memory_top(out);
+    }
     let Some(line) = out.stdout.lines().find(|l| l.starts_with("Mem:")) else {
         return Vec::new();
     };
@@ -402,13 +405,32 @@ fn memory(out: &ProbeOutput) -> Vec<Finding> {
     if total == 0 || cols.len() < 6 {
         return Vec::new();
     }
-    let pct = avail * 100 / total;
+    memory_pct(avail * 100 / total, line.trim())
+}
+
+/// `top -l 1`: `PhysMem: 11G used (...), 5G unused.`
+fn memory_top(out: &ProbeOutput) -> Vec<Finding> {
+    let Some(line) = out.stdout.lines().find(|l| l.contains("PhysMem:")) else {
+        return Vec::new();
+    };
+    let (Some(used), Some(unused)) = (mem_size_before(line, "used"), mem_size_before(line, "unused"))
+    else {
+        return Vec::new();
+    };
+    let total = used.saturating_add(unused);
+    if total == 0 {
+        return Vec::new();
+    }
+    memory_pct(unused * 100 / total, line.trim())
+}
+
+fn memory_pct(pct: u64, detail: &str) -> Vec<Finding> {
     let finding = if pct < MEM_WARN_PCT {
         Finding::new(
             ProbeId::Memory,
             Severity::Warning,
             format!("Your computer is low on memory (only {pct}% free), which can make it slow. Closing a few apps or browser tabs will help."),
-            line.trim(),
+            detail,
         )
     } else {
         Finding::new(
@@ -419,6 +441,24 @@ fn memory(out: &ProbeOutput) -> Vec<Finding> {
         )
     };
     vec![finding]
+}
+
+/// Bytes from a `12G` / `512M` / `2048K` token just before `marker` in `line`.
+fn mem_size_before(line: &str, marker: &str) -> Option<u64> {
+    let lower = line.to_ascii_lowercase();
+    let idx = lower.find(marker)?;
+    let before = line[..idx].trim_end();
+    let token = before.split(|c: char| c.is_whitespace() || c == ',').next_back()?;
+    let (num, unit) = token.split_at(token.len().saturating_sub(1));
+    let n: u64 = num.parse().ok()?;
+    let mult = match unit.to_ascii_lowercase().as_str() {
+        "k" => 1024,
+        "m" => 1024 * 1024,
+        "g" => 1024 * 1024 * 1024,
+        "t" => 1024u64.pow(4),
+        _ => return None,
+    };
+    Some(n.saturating_mul(mult))
 }
 
 /// `systemctl --failed --plain --no-legend`: one unit per line, name first.
@@ -543,8 +583,11 @@ fn log_errors(probe: ProbeId, out: &ProbeOutput) -> Vec<Finding> {
     found
 }
 
-/// `ip -brief address`: name, state, addresses.
+/// `ip -brief address` (Linux) or `ifconfig -a` (macOS).
 fn network_links(out: &ProbeOutput) -> Vec<Finding> {
+    if out.program == "ifconfig" {
+        return network_links_ifconfig(out);
+    }
     const VIRTUAL: &[&str] = &[
         "lo",
         "docker",
@@ -580,9 +623,63 @@ fn network_links(out: &ProbeOutput) -> Vec<Finding> {
             up_no_addr.push(name.to_string());
         }
     }
+    network_links_result(&up_with_addr, &up_no_addr, out.stdout.trim())
+}
+
+/// `ifconfig -a`: interface blocks with `flags=…<UP,…>` and indented `inet`.
+fn network_links_ifconfig(out: &ProbeOutput) -> Vec<Finding> {
+    let mut up_with_addr = Vec::new();
+    let mut up_no_addr = Vec::new();
+    let mut current: Option<(String, bool, bool)> = None;
+    let flush = |slot: &mut Option<(String, bool, bool)>,
+                 with_addr: &mut Vec<String>,
+                 no_addr: &mut Vec<String>| {
+        if let Some((name, up, has_inet)) = slot.take() {
+            if name == "lo" || name.starts_with("lo") || name.starts_with("awdl")
+                || name.starts_with("llw") || name.starts_with("utun")
+                || name.starts_with("bridge")
+            {
+                return;
+            }
+            if up && has_inet {
+                with_addr.push(name);
+            } else if up {
+                no_addr.push(name);
+            }
+        }
+    };
+    for line in out.stdout.lines() {
+        if !line.starts_with([' ', '\t']) {
+            flush(&mut current, &mut up_with_addr, &mut up_no_addr);
+            let name = line.split(':').next().unwrap_or("").trim();
+            if name.is_empty() {
+                continue;
+            }
+            let up = line.contains("<UP") || line.contains(",UP,") || line.contains(",UP>");
+            current = Some((name.to_string(), up, false));
+            continue;
+        }
+        if let Some((_, _, has_inet)) = current.as_mut() {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("inet ") {
+                *has_inet = true;
+            }
+        }
+    }
+    flush(&mut current, &mut up_with_addr, &mut up_no_addr);
+    network_links_result(&up_with_addr, &up_no_addr, out.stdout.trim())
+}
+
+fn network_links_result(
+    up_with_addr: &[String],
+    up_no_addr: &[String],
+    detail: &str,
+) -> Vec<Finding> {
     let kind = |n: &str| {
         if n.starts_with("wl") {
             "Wi-Fi"
+        } else if n.starts_with("en") {
+            "a network link"
         } else {
             "a cable"
         }
@@ -603,14 +700,14 @@ fn network_links(out: &ProbeOutput) -> Vec<Finding> {
             ProbeId::NetworkLinks,
             Severity::Warning,
             format!("Your {} is on but didn't get an address from the router. Turning it off and on again, or restarting the router, often fixes this.", kind(name)),
-            out.stdout.trim(),
+            detail,
         )];
     }
     vec![Finding::new(
         ProbeId::NetworkLinks,
         Severity::Warning,
         "You're not connected to any network. Wi-Fi may be off, or the cable may be unplugged.",
-        out.stdout.trim(),
+        detail,
     )]
 }
 
@@ -786,6 +883,8 @@ pub fn pending_update_count(out: &ProbeOutput) -> Option<usize> {
             .filter(|l| l.contains(" -> ") || l.split_whitespace().count() == 2)
             .count(),
         "zypper" => lines.filter(|l| l.starts_with("v ")).count(),
+        // `brew outdated --quiet`: one package name per line.
+        "brew" => lines.count(),
         // dnf check-update: `name.arch  version  repo` rows.
         _ => lines
             .filter(|l| l.split_whitespace().count() == 3 && l.contains('.'))
@@ -952,6 +1051,16 @@ Swap:     2000000000  1900000000   100000000
             plains(ProbeId::Memory, &out("free", 0, fine)),
             vec![(Severity::Ok, "Memory is fine (68% free).".into())]
         );
+        let mac_low = "Processes: 400 total\nPhysMem: 15G used (2G wired), 900M unused.\n";
+        assert_eq!(
+            plains(ProbeId::Memory, &out("top", 0, mac_low)),
+            vec![(Severity::Warning, "Your computer is low on memory (only 5% free), which can make it slow. Closing a few apps or browser tabs will help.".into())]
+        );
+        let mac_fine = "PhysMem: 8G used (1G wired), 8G unused.\n";
+        assert_eq!(
+            plains(ProbeId::Memory, &out("top", 0, mac_fine)),
+            vec![(Severity::Ok, "Memory is fine (50% free).".into())]
+        );
     }
 
     #[test]
@@ -1043,6 +1152,14 @@ Swap:     2000000000  1900000000   100000000
             plains(ProbeId::NetworkLinks, &out("ip", 0, down)),
             vec![(Severity::Warning, "You're not connected to any network. Wi-Fi may be off, or the cable may be unplugged.".into())]
         );
+        let mac = "lo0: flags=8049<UP,LOOPBACK,RUNNING,MULTICAST> mtu 16384\n\tinet 127.0.0.1 netmask 0xff000000\nen0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500\n\tinet 192.168.1.10 netmask 0xffffff00 broadcast 192.168.1.255\n";
+        assert_eq!(
+            plains(ProbeId::NetworkLinks, &out("ifconfig", 0, mac)),
+            vec![(
+                Severity::Ok,
+                "You're connected to a network over a network link (en0).".into()
+            )]
+        );
         assert_eq!(
             plains(ProbeId::Dns, &out("getent", 2, "")),
             vec![(Severity::Warning, DNS_BROKEN.into())]
@@ -1051,6 +1168,13 @@ Swap:     2000000000  1900000000   100000000
             plains(
                 ProbeId::Dns,
                 &out("getent", 0, "93.184.215.14   example.com\n")
+            ),
+            vec![(Severity::Ok, "Looking up website names works.".into())]
+        );
+        assert_eq!(
+            plains(
+                ProbeId::Dns,
+                &out("dscacheutil", 0, "name: example.com\nip_address: 93.184.215.14\n")
             ),
             vec![(Severity::Ok, "Looking up website names works.".into())]
         );
@@ -1149,6 +1273,20 @@ Swap:     2000000000  1900000000   100000000
         );
         assert_eq!(
             plains(ProbeId::PendingUpdates, &out("apt", 0, "Listing...\n")),
+            vec![(
+                Severity::Ok,
+                "Your apps are up to date, as of the last update check.".into()
+            )]
+        );
+        assert_eq!(
+            plains(ProbeId::PendingUpdates, &out("brew", 0, "node\nffmpeg\n")),
+            vec![(
+                Severity::Info,
+                "2 updates are waiting to install. Installing them often fixes bugs.".into()
+            )]
+        );
+        assert_eq!(
+            plains(ProbeId::PendingUpdates, &out("brew", 0, "")),
             vec![(
                 Severity::Ok,
                 "Your apps are up to date, as of the last update check.".into()

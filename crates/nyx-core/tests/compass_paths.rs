@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 /// First path segments that make a backtick span a repo path.
 const REPO_DIRS: &[&str] = &[
     "crates",
+    "src-tauri",
     "scripts",
     "docs",
     "packaging",
@@ -346,8 +347,10 @@ fn a_moved_file_or_renamed_identifier_is_reported() {
         vec![
             "fixture.md: repo path `crates/nyx-core/src/app_jsn.rs` does not exist".to_string(),
             "fixture.md: identifier `load_json_v2` (`load_json_v2`) is not in the tree".to_string(),
-            "fixture.md: identifier `nyx_core::NoSuchThing` (`nyx_core`) is not in the tree".to_string(),
-            "fixture.md: identifier `nyx_core::NoSuchThing` (`NoSuchThing`) is not in the tree".to_string(),
+            "fixture.md: identifier `nyx_core::NoSuchThing` (`nyx_core`) is not in the tree"
+                .to_string(),
+            "fixture.md: identifier `nyx_core::NoSuchThing` (`NoSuchThing`) is not in the tree"
+                .to_string(),
             "fixture.md: link (gone.md) does not resolve".to_string(),
         ]
     );

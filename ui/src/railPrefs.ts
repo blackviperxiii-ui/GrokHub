@@ -1,7 +1,7 @@
 /** Sidebar prefs: pins, and which sections are folded.
  * Kept in localStorage so the rail remembers without a shell.json bump.
  * A legacy `mode` field is ignored. */
-import type { View } from "./viewRegistry";
+import type { View } from "./features/views/viewRegistry";
 
 export type RailSectionId = "core" | "work" | "make" | "you" | "pc";
 
@@ -23,6 +23,12 @@ export const RAIL_SECTIONS: readonly RailSectionDef[] = [
   { id: "you", label: "You", views: ["memory", "pulse", "journal", "meetings", "history"] },
   { id: "pc", label: "PC", views: ["devices", "fleet", "updates"] },
 ];
+
+/** Always on the lean default rail. */
+export const PRIMARY_RAIL_SECTIONS: readonly RailSectionId[] = ["core", "you"];
+
+/** Shown after the More control. Palette still reaches these without More. */
+export const OVERFLOW_RAIL_SECTIONS: readonly RailSectionId[] = ["work", "make", "pc"];
 
 export interface RailPrefs {
   /** Pages pinned to the top of the rail, in order. Settings cannot be pinned. */

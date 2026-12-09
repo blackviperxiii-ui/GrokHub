@@ -8,6 +8,7 @@ import {
   type ErrorReportsPage,
 } from "../../api";
 import { StatusLine, useNote } from "../../ui";
+import { copyText } from "../clipboard/copyText";
 
 export const ERROR_REPORTS_NOTE =
   "Local only. Reports never include chat, prompts, or file contents. Paths, usernames, tokens and emails are redacted. Nothing is sent off this computer.";
@@ -101,10 +102,9 @@ export function ErrorReports() {
   }
 
   async function copy(text: string, label: string) {
-    try {
-      await navigator.clipboard.writeText(text);
+    if (await copyText(text)) {
       ok(label);
-    } catch {
+    } else {
       fail("Can't copy here");
     }
   }
@@ -115,9 +115,10 @@ export function ErrorReports() {
       const ex = await exportErrorReports(save);
       if (save) {
         ok(ex.status);
-      } else {
-        await navigator.clipboard.writeText(ex.markdown);
+      } else if (await copyText(ex.markdown)) {
         ok("Markdown copied");
+      } else {
+        fail("Can't copy here");
       }
     } catch (err) {
       fail(err);

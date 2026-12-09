@@ -949,10 +949,7 @@ mod tests {
         fn list_monitors(&mut self) -> Result<Vec<MonitorGeom>, String> {
             Ok(Vec::new())
         }
-        fn screenshot(
-            &mut self,
-            _: &str,
-        ) -> Result<nyx_core::desktop_mcp::CapturedShot, String> {
+        fn screenshot(&mut self, _: &str) -> Result<nyx_core::desktop_mcp::CapturedShot, String> {
             Err("no".into())
         }
         fn move_abs(&mut self, _: i32, _: i32) -> Result<(), String> {

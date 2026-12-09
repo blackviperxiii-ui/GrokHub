@@ -74,10 +74,7 @@ mod app_native_unattended {
         assert!(set.allows("read_file"));
         assert!(!set.allows("write"));
         let refusal = nyx_agent::tool_set_refusal("write");
-        assert!(
-            refusal.contains(nyx_agent::TOOL_SET_OUTSIDE),
-            "{refusal}"
-        );
+        assert!(refusal.contains(nyx_agent::TOOL_SET_OUTSIDE), "{refusal}");
         let session = "native-unattended-sp2-outside";
         let _guard = nyx_agent::bind_job_tool_set(session, set.clone());
         let schemas = nyx_agent::schemas_for_job(

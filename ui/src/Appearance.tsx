@@ -1,10 +1,11 @@
-import { useState } from "react";
 import { setTheme, type Theme } from "./api";
 import { LookRows } from "./AutoSetup";
 import { PRODUCT_NAME } from "./brand";
+import { useSettingSave, type SettingToast } from "./features/settings/useSettingSave";
+import { ToastStack } from "./features/toasts/ToastStack";
 import { applyTheme } from "./theme";
 
-export const APPEARANCE_NOTE = `System follows your computer. Ops Dark, OLED Black and Soft Charcoal are the ${PRODUCT_NAME} dark themes (red primary, amber for the one call-to-action).`;
+export const APPEARANCE_NOTE = `System follows your computer. Ops Dark, OLED Black and Soft Charcoal are the ${PRODUCT_NAME} dark themes.`;
 
 const CHOICES: { value: Theme; label: string }[] = [
   { value: "system", label: "System" },
@@ -23,24 +24,24 @@ export function Appearance({
   theme,
   textSize = false,
   onSaved,
+  onToast,
 }: {
   theme: Theme;
   /** Text size, reduce motion and Objectives beside chat (auto setup's), on a desktop. */
   textSize?: boolean;
   onSaved: (theme: Theme) => void;
+  onToast?: SettingToast;
 }) {
   const shown = displayTheme(theme);
-  const [note, setNote] = useState<string | null>(null);
+  const { error, localNotices, runSave } = useSettingSave(onToast);
 
   async function choose(next: Theme) {
     applyTheme(next);
-    try {
-      const saved = await setTheme(next);
+    const saved = await runSave("Theme saved", () => setTheme(next));
+    if (saved) {
       onSaved(saved.theme);
-      setNote(null);
-    } catch (err) {
+    } else {
       applyTheme(theme);
-      setNote(String(err));
     }
   }
 
@@ -64,8 +65,13 @@ export function Appearance({
           </button>
         ))}
       </div>
-      {note && <p className="note warn">{note}</p>}
+      {error && (
+        <p className="note warn" role="alert">
+          {error}
+        </p>
+      )}
       {textSize && <LookRows />}
+      {!onToast && <ToastStack notices={localNotices} onAction={() => {}} />}
     </div>
   );
 }

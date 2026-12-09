@@ -6,9 +6,7 @@
 use std::path::{Path, PathBuf};
 
 use nyx_core::amr::PersonalGroup;
-use nyx_core::onboard_identity::{
-    self as oi, Answers, Drafts, Existing, Progress, Stage, Step,
-};
+use nyx_core::onboard_identity::{self as oi, Answers, Drafts, Existing, Progress, Stage, Step};
 use nyx_core::openclaw::{
     default_ide_roots, default_openclaw_paths, import_dest, import_memory_file, is_core,
     is_ide_importable, is_openclaw_workspace, merge_imported_memory, preview_mcp_json,

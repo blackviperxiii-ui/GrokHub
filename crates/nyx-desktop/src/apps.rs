@@ -181,9 +181,7 @@ mod linux {
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
-    use nyx_core::desktop_mcp::{
-        DesktopWindows, WindowGeom, APPS_MSG, GEOMETRY_MSG, TRASH_MSG,
-    };
+    use nyx_core::desktop_mcp::{DesktopWindows, WindowGeom, APPS_MSG, GEOMETRY_MSG, TRASH_MSG};
     use x11rb::connection::Connection;
     use x11rb::protocol::xproto::{
         AtomEnum, ClientMessageEvent, ConnectionExt as _, EventMask, Window,
@@ -206,7 +204,7 @@ mod linux {
 
     /// Run one launcher with no shell. `Ok(None)` when the program is missing.
     fn run(program: &str, args: &[&str]) -> Result<Option<()>, String> {
-        let mut child = match Command::new(program)
+        let mut child = match nyx_core::proc_util::command(program)
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())

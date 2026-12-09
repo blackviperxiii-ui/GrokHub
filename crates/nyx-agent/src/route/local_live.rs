@@ -98,7 +98,7 @@ pub fn snapshot(config_dir: &Path) -> LocalLive {
         .file_name()
         .map(|f| f.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let row = local_setup::local_models().iter().find(|m| m.file == file);
+    let row = super::local_swap::catalog_for(&l.model);
     let (tok_s, kept) = local_spec::reply_stats();
     let busy = local_sidecar::in_flight() > 0;
     let idle = local_sidecar::secs_since_use();
@@ -106,9 +106,10 @@ pub fn snapshot(config_dir: &Path) -> LocalLive {
         model: Some(row.map_or(file.clone(), |m| m.name.to_string())),
         quant: row.map(|m| m.quant.to_string()),
         place: Some(place_of(l.launch.as_ref(), l.bare_cpu)),
-        size_mb: std::fs::metadata(&l.model)
-            .ok()
-            .map(|m| m.len() / (1024 * 1024)),
+        size_mb: l
+            .model
+            .is_file()
+            .then(|| nyx_core::gguf::model_bytes(&l.model) / (1024 * 1024)),
         ctx: l.launch.as_ref().map(|a| a.ctx),
         busy,
         tok_s,
@@ -183,8 +184,12 @@ pub fn lines(l: &LocalLive) -> Vec<String> {
             Decision::NeedsTest => format!(
                 "Draft model: {drafter} is on; its speed test is pending and runs on its own when the computer is idle."
             ),
+            Decision::Held(why) => format!(
+                "Draft model: {drafter} is held back until its speed test passes, because {why}; the test runs on its own when the computer is idle."
+            ),
             Decision::NoRoom => format!(
-                "Draft model: {drafter} doesn't fit beside the model, so a smaller model runs."
+                "Draft model: {drafter} is off because {}.",
+                local_spec::DRAFT_NO_ROOM
             ),
             Decision::Off(why) => format!("Draft model: {drafter} is off because {why}."),
         });
@@ -287,6 +292,7 @@ pub fn routing_reason(rules: &[String], handoff_rule: Option<&str>) -> &'static 
             "handoff:credit" => "cloud account is out of credit",
             "handoff:auth" => "cloud sign-in or API key was refused",
             "handoff:free_cap" => "cloud free tier hit its limit",
+            "handoff:refused" => "the online model declined this task",
             _ => "cloud model was unavailable",
         }
     } else if has("local:cloud_down") {
@@ -370,6 +376,32 @@ pub fn take_under_bar(conversation_id: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Under this many tokens a second a reply reads slower than most people
+/// read, and the picker rates the model Slow.
+pub const SLOW_TOK_S: f64 = 5.0;
+
+/// The model the slow hint was last said for, so a chat sees it once per
+/// loaded model and not under every reply.
+static SLOW_SAID: Mutex<Option<String>> = Mutex::new(None);
+
+/// The plain line for a model answering at `tok_s`.
+pub fn slow_line(tok_s: f64) -> String {
+    format!(
+        "This computer's model is answering slowly, about {tok_s:.1} tokens a second. A smaller model in Settings will feel quicker."
+    )
+}
+
+/// [`slow_line`] when `model`'s reply ran under [`SLOW_TOK_S`] and `said`
+/// doesn't already hold `model`; it then holds it.
+fn slow_hint(said: &mut Option<String>, model: &str, tok_s: Option<f64>) -> Option<String> {
+    let t = tok_s.filter(|t| *t > 0.0 && *t < SLOW_TOK_S)?;
+    if said.as_deref() == Some(model) {
+        return None;
+    }
+    *said = Some(model.to_string());
+    Some(slow_line(t))
+}
+
 pub fn take_warning(conversation_id: &str) -> Option<String> {
     WARN_LINE.lock().ok()?.remove(conversation_id)
 }
@@ -408,6 +440,13 @@ pub fn note_reply(conversation_id: &str, ask: Option<(AskOutcome, PathBuf)>) {
         conversation_id,
         chat_line_with_reason(&name, draft, l.stand_in, ask, None),
     );
+    let slow = SLOW_SAID
+        .lock()
+        .ok()
+        .and_then(|mut said| slow_hint(&mut said, &name, local_spec::reply_stats().0));
+    if let (Some(line), Ok(mut warns)) = (slow, WARN_LINE.lock()) {
+        warns.entry(conversation_id.to_string()).or_insert(line);
+    }
     if let Ok(mut kinds) = LAST_KIND.lock() {
         match super::local_task::current_kind() {
             Some(kind) => kinds.insert(conversation_id.to_string(), kind),
@@ -705,8 +744,14 @@ mod tests {
         };
         assert_eq!(
             lines(&no_room)[3],
-            "Draft model: X doesn't fit beside the model, so a smaller model runs."
+            "Draft model: X is off because the draft model doesn't fit beside the model on this computer."
         );
+        // What a launch now records when the drafter doesn't fit: the same line.
+        let alone = LocalLive {
+            draft: Some(("X".into(), Decision::Off(local_spec::DRAFT_NO_ROOM), None)),
+            ..loaded()
+        };
+        assert_eq!(lines(&alone)[3], lines(&no_room)[3]);
     }
 
     #[test]
@@ -1027,5 +1072,21 @@ mod tests {
         note_step_here("voice-c1", false, false);
         assert!(!runs_here("voice-c1"));
         assert!(runs_here("voice-c2"));
+    }
+
+    #[test]
+    fn a_slow_reply_says_so_once_per_model() {
+        let mut said = None;
+        assert_eq!(super::slow_hint(&mut said, "Gemma 4 12B", None), None);
+        assert_eq!(super::slow_hint(&mut said, "Gemma 4 12B", Some(5.0)), None);
+        assert_eq!(super::slow_hint(&mut said, "Gemma 4 12B", Some(41.3)), None);
+        assert_eq!(said, None, "a fast reply says nothing and keeps nothing");
+        assert_eq!(
+            super::slow_hint(&mut said, "Gemma 4 12B", Some(3.2)).as_deref(),
+            Some("This computer's model is answering slowly, about 3.2 tokens a second. A smaller model in Settings will feel quicker.")
+        );
+        assert_eq!(super::slow_hint(&mut said, "Gemma 4 12B", Some(2.0)), None);
+        assert!(super::slow_hint(&mut said, "Qwen3 8B", Some(4.9)).is_some());
+        assert_eq!(said.as_deref(), Some("Qwen3 8B"));
     }
 }

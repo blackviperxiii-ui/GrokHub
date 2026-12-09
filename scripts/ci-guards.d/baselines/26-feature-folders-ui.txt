@@ -295,8 +295,6 @@ ui/src/PulseAuto.tsx
 ui/src/PulseFix.tsx
 ui/src/PulseLive.test.tsx
 ui/src/PulseLive.tsx
-ui/src/PulseSources.test.tsx
-ui/src/PulseSources.tsx
 ui/src/Rail.test.tsx
 ui/src/Rail.tsx
 ui/src/railPrefs.test.ts

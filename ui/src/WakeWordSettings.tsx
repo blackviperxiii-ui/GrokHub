@@ -1,4 +1,6 @@
+import { errorText } from "./errorText";
 import { useEffect, useState } from "react";
+import { WAKE_UPDATED_EVENT } from "./MicPrivacyIndicator";
 import {
   getWakeWord,
   wakeWordAct,
@@ -49,7 +51,7 @@ export function WakeWordSettings() {
         setProfile(next.defaultProfile);
       })
       .catch((err: unknown) => {
-        if (!cancelled) setError(err instanceof Error ? err.message : String(err));
+        if (!cancelled) setError(errorText(err));
       });
     return () => {
       cancelled = true;
@@ -67,8 +69,9 @@ export function WakeWordSettings() {
       setStopText(next.stopPhrases.join("\n"));
       setRoutesText(routesToText(next.routes));
       setProfile(next.defaultProfile);
+      window.dispatchEvent(new CustomEvent<WakeWordPage>(WAKE_UPDATED_EVENT, { detail: next }));
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(errorText(err));
     }
   }
 
@@ -118,10 +121,21 @@ export function WakeWordSettings() {
         >
           {page.phase === "armed" || page.phase === "in_turn" ? "Stop arming" : "Arm listening"}
         </button>
+        <button
+          type="button"
+          className="quiet"
+          aria-pressed={page.allowInGames}
+          disabled={!page.micConsent}
+          onClick={() => void save({ kind: "setAllowInGames", on: !page.allowInGames })}
+        >
+          Allow in games
+        </button>
       </div>
       <p className="note">
         Phase: {page.phase}
+        {page.listeningActive ? " · listening locally (RAM pre-roll only)" : ""}
         {page.voiceBusy ? " · paused while voice mode owns the mic" : ""}
+        {page.gameMuted ? " · paused in fullscreen game" : ""}
       </p>
       <label className="note">
         Wake phrases

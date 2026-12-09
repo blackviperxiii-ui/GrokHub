@@ -98,6 +98,7 @@ pub fn apply(level: Level, reason: &'static str) {
         let _ = append_log(dir, now_ms(), g.level, level, reason);
     }
     g.level = level;
+    super::fleet_compute::on_governor_change(level, reason);
     changed().notify_all();
 }
 

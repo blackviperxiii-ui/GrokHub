@@ -249,7 +249,7 @@ describe("Home", () => {
     expect(bar).toHaveAttribute("aria-valuenow", "48");
     expect(screen.getByText("1,240 / 1,500 XP")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Memory · 12 (2 to review)" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "MCPs & Connectors · 2 / 3 connected · 1 failing" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Connectors · 2 / 3 connected · 1 failing" })).toBeInTheDocument();
     expect(screen.getByText(/Mission Control layout\./)).toBeInTheDocument();
   });
 
@@ -679,8 +679,26 @@ describe("Home", () => {
     expect(api.pulseAct).toHaveBeenCalledWith("i1", "accept");
     await userEvent.click(screen.getByRole("button", { name: /^Memory/ }));
     expect(go.onOpen).toHaveBeenLastCalledWith("memory");
-    await userEvent.click(screen.getByRole("button", { name: /^MCPs & Connectors/ }));
+    await userEvent.click(screen.getByRole("button", { name: /^Connectors/ }));
     expect(go.onOpen).toHaveBeenLastCalledWith("connectors");
+    await userEvent.click(screen.getByRole("button", { name: "Message me from my phone" }));
+    expect(go.onOpen).toHaveBeenLastCalledWith("connectors");
+  });
+
+  it("routes the Message me from my phone tile through onOpenChannels on desktop and hides it remotely", async () => {
+    api.getHome.mockResolvedValue(PAGE);
+    const onOpenChannels = vi.fn();
+    const go = { ...routes(), onOpenChannels };
+    const { unmount } = render(<Home {...go} remote={false} />);
+    const phoneBtn = await screen.findByRole("button", { name: "Message me from my phone" });
+    expect(phoneBtn).toHaveTextContent("Easiest: Telegram · Scan QR to pair");
+    await userEvent.click(phoneBtn);
+    expect(onOpenChannels).toHaveBeenCalledTimes(1);
+    unmount();
+
+    render(<Home {...go} remote />);
+    await screen.findByRole("list", { name: "Tiles" });
+    expect(screen.queryByRole("button", { name: "Message me from my phone" })).toBeNull();
   });
 
   it("the objective surface follows the Objectives module, not the large slot", async () => {
@@ -865,7 +883,7 @@ describe("Home", () => {
     api.getHome.mockResolvedValue({
       ...PAGE,
       slots: PAGE.slots.map((s) =>
-        s.module === "pc_loadout" ? { ...s, tile: { kind: "view", view: { ...PC, buttons: [...PC.buttons, retry] } } } : s,
+        s.module === "pc_loadout" ? { ...s, tile: { kind: "view", view: { ...PC, buttons: [retry, ...PC.buttons] } } } : s,
       ),
     });
     const user = userEvent.setup();
@@ -971,5 +989,19 @@ describe("Home", () => {
     expect(days).toHaveLength(7);
     expect(days[6]).toHaveClass("on", "today");
     expect(days[6]).toHaveAttribute("aria-label", "Sunday (today): XP earned");
+  });
+
+  it("clears the loading skeleton and shows Try again if the first Home read fails", async () => {
+    let rejectLayout: (err: unknown) => void = () => {};
+    api.getHome.mockReturnValueOnce(new Promise<HomePage>((_resolve, reject) => (rejectLayout = reject)));
+    const { container } = render(<Home {...routes()} remote={false} />);
+    expect(screen.getByRole("list", { name: "Loading tiles" })).toHaveAttribute("aria-busy", "true");
+    expect(container.querySelectorAll(".home-tile.skeleton")).toHaveLength(4);
+
+    rejectLayout(new Error("Home unreachable"));
+    expect(await screen.findByText(/Home unreachable/)).toBeVisible();
+    expect(screen.queryByRole("list", { name: "Loading tiles" })).toBeNull();
+    expect(container.querySelectorAll(".home-tile.skeleton")).toHaveLength(0);
+    expect(screen.getByRole("button", { name: "Try again" })).toBeVisible();
   });
 });

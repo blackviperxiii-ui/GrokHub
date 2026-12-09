@@ -1,66 +1,325 @@
-//! The shell in normal Chat is for the user's own PC: installing and
-//! uninstalling apps, settings, local actions. Repository and coding work
-//! stays in the Code tab, so a coding command is turned back here and a Chat
-//! command never starts inside a repository. The gate, the sandbox and the
-//! backup rails still decide first for everything that does run.
-
-use std::path::{Path, PathBuf};
+//! The shell in normal Chat runs anything the user's PC work needs: apps,
+//! settings, local actions and runtimes such as python, node, npx, uvx, pip
+//! and docker — including launching or testing an MCP server or a user tool.
+//! The one thing it does not do is change a git repository (commit, push,
+//! reset and the like): reading one is fine, writing one is a Code session's
+//! job. The gate, the sandbox and the backup rails still decide first for
+//! everything that does run.
 
 use super::set::CHAT_CODE_TOOL_REFUSED;
-use super::shell::program_heads;
+use super::shell::{is_shell, line_words, program_heads, shell_run};
 
-/// Programs that mean repository, build or coding work.
-const CODING_PROGRAMS: &[&str] = &[
-    "git", "gh", "cargo", "rustc", "rustup", "rustfmt", "npm", "npx", "pnpm", "yarn", "bun",
-    "deno", "node", "tsc", "make", "cmake", "ninja", "gradle", "gradlew", "mvn", "go", "dotnet",
-    "javac", "gcc", "g++", "clang", "clang++", "pytest", "python", "python3", "py", "pip",
-    "pip3", "poetry", "uv", "ruby", "gem", "bundle", "rake", "php", "composer", "docker",
-    "kubectl", "vim", "nvim", "nano", "emacs",
+/// git verbs that only read a repository, or make a new one.
+const GIT_READS: &[&str] = &[
+    "status",
+    "log",
+    "diff",
+    "show",
+    "blame",
+    "annotate",
+    "shortlog",
+    "describe",
+    "rev-parse",
+    "rev-list",
+    "ls-files",
+    "ls-tree",
+    "ls-remote",
+    "cat-file",
+    "grep",
+    "version",
+    "help",
+    "whatchanged",
+    "show-ref",
+    "for-each-ref",
+    "name-rev",
+    "merge-base",
+    "check-ignore",
+    "count-objects",
+    "var",
+    "clone",
+    "init",
 ];
 
-/// File names that mark a repository or its agent rules.
-const REPO_MARKERS: &[&str] = &[
-    "agents.md",
-    "claude.md",
-    "cargo.toml",
-    "package.json",
-    "tsconfig.json",
-    "pyproject.toml",
+/// git verbs that only read when every argument is a flag and none of
+/// [`LISTING_WRITE_FLAGS`] is there (`git branch -a`, `git tag --list`).
+/// `git stash` is not one: alone or with flags it saves the work away.
+const GIT_LISTINGS: &[&str] = &["branch", "tag", "remote", "worktree", "submodule"];
+
+/// Flags that turn a listing verb into a write.
+const LISTING_WRITE_FLAGS: &[&str] = &[
+    "-d",
+    "-D",
+    "-m",
+    "-M",
+    "-c",
+    "-C",
+    "-f",
+    "-u",
+    "-s",
+    "-e",
+    "--delete",
+    "--move",
+    "--copy",
+    "--force",
+    "--set-upstream-to",
+    "--unset-upstream",
+    "--edit-description",
+    "--annotate",
+    "--sign",
+    "--edit",
 ];
 
-/// Shell wrappers whose script argument is read for coding programs too.
+/// Second words of a listing verb that only read.
+const LISTING_READS: &[&str] = &["list", "show", "get-url", "status", "summary"];
+
+/// `git config` flags that only read.
+const CONFIG_READS: &[&str] = &[
+    "--get",
+    "--get-all",
+    "--get-regexp",
+    "--get-urlmatch",
+    "--list",
+    "-l",
+];
+
+/// `git config` flags that write.
+const CONFIG_WRITES: &[&str] = &[
+    "--add",
+    "--unset",
+    "--unset-all",
+    "--replace-all",
+    "--rename-section",
+    "--remove-section",
+    "--edit",
+    "-e",
+];
+
+/// git options before the verb that take the next word as their value.
+const GIT_VALUED: &[&str] = &[
+    "-C",
+    "-c",
+    "--git-dir",
+    "--work-tree",
+    "--namespace",
+    "--exec-path",
+    "--config-env",
+];
+
+/// `gh` commands that only read: the first word alone, or with a second word.
+const GH_READS: &[&str] = &[
+    "version",
+    "help",
+    "search",
+    "browse",
+    "status",
+    "--version",
+    "--help",
+];
+const GH_SECOND_READS: &[&str] = &[
+    "list", "view", "status", "diff", "checks", "clone", "search",
+];
+
+/// Git front ends that write a repository however they are called.
+const GIT_FRONT_ENDS: &[&str] = &["hub", "lazygit", "gitui"];
+
+/// Shell wrappers whose script argument is read too.
 const WRAPPERS: &[&str] = &["powershell", "pwsh", "cmd"];
 
 /// What the Chat shell tool says it is for.
-pub const PC_SHELL_DESCRIPTION: &str = "Run a command on the user's own PC: install or uninstall apps (winget or the Microsoft Store on Windows, brew on a Mac, apt, dnf, pacman, snap or flatpak on Linux), change settings, start, stop or inspect local apps and services. Bash on Linux and macOS, PowerShell on Windows. Not for repository or code work (that is the Code tab). timeout is milliseconds (default 120000, max 300000). Timeout may move it to the background; halt kills it. A command that changes the whole machine (installing or removing an app) sets outside_sandbox true; it is backed up first or refused with the reason.";
+pub const PC_SHELL_DESCRIPTION: &str = "Run a command on the user's own PC: install or uninstall apps (winget or the Microsoft Store on Windows, brew on a Mac, apt, dnf, pacman, snap or flatpak on Linux), change settings, start, stop or inspect local apps and services, and run tools and runtimes (python, node, npx, uvx, pip, docker, editors). Bash on Linux and macOS, PowerShell on Windows. Reading a git repository is fine (git status, log, diff); changing one (commit, push, reset and other git writes) is a Code session's job and is refused here. timeout is milliseconds (default 120000, max 300000). Timeout may move it to the background; halt kills it. A command that changes the whole machine (installing or removing an app) sets outside_sandbox true; it is backed up first or refused with the reason.";
 
-/// The refusal for a command that is repository or coding work, or `None`
-/// when it is a plain PC command.
+/// The refusal for a command that would change a git repository, or `None`
+/// when it is anything else.
 pub fn refusal(command: &str) -> Option<String> {
-    coding_word(command, 0).map(|word| {
-        format!(
-            "{CHAT_CODE_TOOL_REFUSED}: `{word}` is coding or repository work and is not available in normal Chat (use the Code tab). Nothing ran. The shell here is for the user's own PC: installing and uninstalling apps, settings and local actions."
-        )
-    })
+    let call = repo_write(command, 0)?;
+    let what = if call == ".git" {
+        "`.git` is a repository's own folder, which Chat doesn't touch"
+    } else {
+        &format!("`{call}` would change a git repository, which Chat doesn't do")
+    };
+    Some(format!(
+        "{CHAT_CODE_TOOL_REFUSED}: {what}. Nothing ran. Reading a repository works here (git status, log, diff, show, gh pr view); commits, pushes, resets and other repository changes belong to a Code session."
+    ))
 }
 
-fn coding_word(command: &str, depth: u8) -> Option<String> {
-    if let Some(word) = raw_scan(command) {
-        return Some(word);
+fn repo_write(command: &str, depth: u8) -> Option<String> {
+    if let Some(call) = raw_scan(command) {
+        return Some(call);
     }
-    for (program, args) in program_heads(command) {
-        if CODING_PROGRAMS.contains(&program.as_str()) {
-            return Some(program);
+    if depth < 4 {
+        if let Some(call) = substitutions(command)
+            .iter()
+            .find_map(|inner| repo_write(inner, depth + 1))
+        {
+            return Some(call);
+        }
+    }
+    let heads = program_heads(command);
+    for (program, args) in &heads {
+        if let Some(call) = writes_repo(program, args) {
+            return Some(call);
         }
         if depth < 2 && WRAPPERS.contains(&program.as_str()) {
-            if let Some(word) =
-                wrapper_script(&program, &args).and_then(|s| coding_word(&s, depth + 1))
+            if let Some(call) =
+                wrapper_script(program, args).and_then(|s| repo_write(&s, depth + 1))
             {
-                return Some(word);
+                return Some(call);
             }
         }
     }
+    // A shell fed by a pipe or here-document (`echo 'git push' | bash`)
+    // runs words from elsewhere on the line: each is read as a script.
+    let piped = heads
+        .iter()
+        .any(|(program, args)| is_shell(program) && shell_run(args).stdin);
+    if piped && depth < 4 {
+        return line_words(command)
+            .iter()
+            .filter(|word| word.as_str() != command)
+            .find_map(|word| repo_write(word, depth + 1));
+    }
     None
+}
+
+/// The call as `program verb` when this program and its words would change
+/// a repository. `git-commit` is read as `git commit`.
+fn writes_repo(program: &str, args: &[String]) -> Option<String> {
+    // A subshell's `)` stays on its last word: `(git push)` reads `push)`.
+    let program = program.trim_end_matches(')');
+    let args: Vec<String> = args
+        .iter()
+        .map(|w| w.trim_end_matches(')').to_owned())
+        .collect();
+    if GIT_FRONT_ENDS.contains(&program) {
+        return Some(program.to_string());
+    }
+    if let Some(verb) = program.strip_prefix("git-") {
+        let mut words = vec![verb.to_string()];
+        words.extend(args);
+        return git_write(&words);
+    }
+    match program {
+        "git" => git_write(&args),
+        "gh" => gh_write(&args),
+        _ => None,
+    }
+}
+
+fn git_write(args: &[String]) -> Option<String> {
+    let mut i = 0;
+    while let Some(arg) = args.get(i) {
+        if !arg.starts_with('-') {
+            break;
+        }
+        i += 1 + usize::from(GIT_VALUED.contains(&arg.as_str()));
+    }
+    let verb = args.get(i)?;
+    let rest = &args[i + 1..];
+    let reads = GIT_READS.contains(&verb.as_str())
+        || (verb == "reflog"
+            && rest
+                .first()
+                .is_none_or(|w| w == "show" || w.starts_with('-')))
+        || (verb == "stash" && rest.first().is_some_and(|w| w == "list" || w == "show"))
+        || (verb == "config" && config_reads(rest))
+        || (GIT_LISTINGS.contains(&verb.as_str()) && listing_reads(rest));
+    (!reads).then(|| format!("git {verb}"))
+}
+
+fn listing_reads(rest: &[String]) -> bool {
+    if rest
+        .iter()
+        .any(|w| LISTING_WRITE_FLAGS.contains(&w.as_str()))
+    {
+        return false;
+    }
+    let lists = rest.iter().any(|w| w == "-l" || w == "--list");
+    let flags_only = rest.iter().all(|w| w.starts_with('-'));
+    let read_word = rest
+        .first()
+        .is_some_and(|w| LISTING_READS.contains(&w.as_str()));
+    lists || flags_only || read_word
+}
+
+fn config_reads(rest: &[String]) -> bool {
+    if rest.iter().any(|w| CONFIG_WRITES.contains(&w.as_str())) {
+        return false;
+    }
+    let positional = rest.iter().filter(|w| !w.starts_with('-')).count();
+    rest.iter().any(|w| CONFIG_READS.contains(&w.as_str())) || positional == 1
+}
+
+fn gh_write(args: &[String]) -> Option<String> {
+    let mut words = Vec::new();
+    let mut i = 0;
+    while let Some(arg) = args.get(i) {
+        if matches!(arg.as_str(), "-R" | "--repo") {
+            i += 2;
+            continue;
+        }
+        if !arg.starts_with('-') || GH_READS.contains(&arg.as_str()) {
+            words.push(arg.as_str());
+        }
+        i += 1;
+        if words.len() == 2 {
+            break;
+        }
+    }
+    let first = *words.first()?;
+    // `gh api` takes a path, not a subcommand, and is refused whatever it names.
+    let second = words.get(1).copied().filter(|_| first != "api");
+    let reads = GH_READS.contains(&first)
+        || (first == "auth" && second == Some("status"))
+        || second.is_some_and(|w| GH_SECOND_READS.contains(&w));
+    (!reads).then(|| match second {
+        Some(second) => format!("gh {first} {second}"),
+        None => format!("gh {first}"),
+    })
+}
+
+/// The scripts inside `$(…)`, `<(…)`, `>(…)` and backticks, which a shell
+/// runs before the command that holds them, so `echo $(git status)` runs git.
+/// A `(` or `)` inside quotes or after a `\` does not open or close one.
+fn substitutions(command: &str) -> Vec<String> {
+    let chars: Vec<char> = command.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let opens = chars[i] == '(' && i > 0 && matches!(chars[i - 1], '$' | '<' | '>');
+        if opens {
+            let mut depth = 1;
+            let mut quote: Option<char> = None;
+            let mut j = i + 1;
+            while j < chars.len() && depth > 0 {
+                match (quote, chars[j]) {
+                    (Some('\''), '\'') => quote = None,
+                    (Some('\''), _) => {}
+                    (_, '\\') => j += 1,
+                    (Some(_), '"') => quote = None,
+                    (Some(_), _) => {}
+                    (None, '\'' | '"') => quote = Some(chars[j]),
+                    (None, '(') => depth += 1,
+                    (None, ')') => depth -= 1,
+                    (None, _) => {}
+                }
+                j += 1;
+            }
+            let j = j.min(chars.len());
+            let end = if depth == 0 { j - 1 } else { j };
+            out.push(chars[i + 1..end].iter().collect());
+            i += 1;
+        } else if chars[i] == '`' {
+            let end = chars[i + 1..]
+                .iter()
+                .position(|c| *c == '`')
+                .map_or(chars.len(), |p| i + 1 + p);
+            out.push(chars[i + 1..end].iter().collect());
+            i = end + 1;
+        } else {
+            i += 1;
+        }
+    }
+    out
 }
 
 fn wrapper_script(program: &str, args: &[String]) -> Option<String> {
@@ -114,46 +373,41 @@ fn wrapper_script(program: &str, args: &[String]) -> Option<String> {
         .map(|rest| rest.join(" "))
 }
 
-/// Paths in the raw text, read with `\` as a folder separator: a `.git`
-/// folder, a repo marker file, or a coding program's `.exe` by path. The
-/// word splitter treats `\` as an escape, so Windows paths need this pass.
+/// Calls read from the raw text with `\` as a folder separator, since the
+/// word splitter treats `\` as an escape: a path into a `.git` folder, or a
+/// git or gh program named by path (`C:\Program Files\Git\cmd\git.exe push`).
 fn raw_scan(command: &str) -> Option<String> {
-    let text = command.replace('\\', "/").to_ascii_lowercase();
-    for token in text
-        .split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ';' | ')' | '(' | '|' | ','))
-    {
-        if token.split('/').any(|part| part == ".git") {
+    let text = command.replace('\\', "/");
+    let tokens: Vec<&str> = text
+        .split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '(' | ')' | ','))
+        .filter(|t| !t.is_empty())
+        .collect();
+    for (i, token) in tokens.iter().enumerate() {
+        let lower = token.to_ascii_lowercase();
+        if lower.split('/').any(|part| part == ".git") {
             return Some(".git".into());
         }
-        let leaf = token.rsplit('/').next().unwrap_or(token);
-        if REPO_MARKERS.contains(&leaf) {
-            return Some(leaf.to_string());
+        if !lower.contains('/') {
+            continue;
         }
-        if token.contains('/') {
-            let stem = [".exe", ".cmd", ".bat"]
-                .iter()
-                .find_map(|ext| leaf.strip_suffix(ext));
-            if let Some(stem) = stem.filter(|s| CODING_PROGRAMS.contains(s)) {
-                return Some(stem.to_string());
-            }
+        let leaf = lower.rsplit('/').next().unwrap_or(&lower);
+        let stem = [".exe", ".cmd", ".bat"]
+            .iter()
+            .find_map(|ext| leaf.strip_suffix(ext))
+            .unwrap_or(leaf);
+        if !matches!(stem, "git" | "gh") {
+            continue;
+        }
+        let args: Vec<String> = tokens[i + 1..]
+            .iter()
+            .take_while(|t| !matches!(**t, ";" | "|" | "&&" | "||" | "&"))
+            .map(|t| t.to_string())
+            .collect();
+        if let Some(call) = writes_repo(stem, &args) {
+            return Some(call);
         }
     }
     None
-}
-
-/// True when `dir` or a parent holds a `.git` entry.
-fn inside_repo(dir: &Path) -> bool {
-    dir.ancestors().any(|d| d.join(".git").exists())
-}
-
-/// Where a Chat command starts: the chat's folder, unless that folder is
-/// inside a repository, which Chat never works in; then `fallback`.
-pub fn workdir(workspace: &Path, fallback: impl FnOnce() -> PathBuf) -> PathBuf {
-    if inside_repo(workspace) {
-        fallback()
-    } else {
-        workspace.to_path_buf()
-    }
 }
 
 #[cfg(test)]
@@ -162,6 +416,10 @@ mod tests {
 
     fn refused(command: &str) -> bool {
         refusal(command).is_some()
+    }
+
+    fn call_of(command: &str) -> String {
+        repo_write(command, 0).unwrap_or_default()
     }
 
     #[test]
@@ -188,57 +446,301 @@ mod tests {
     }
 
     #[test]
-    fn coding_and_repo_commands_are_refused_with_the_named_prefix() {
+    fn mcp_and_user_tool_runtimes_are_not_refused() {
         for command in [
-            "git status",
-            "cargo test",
-            "npm run build",
-            "cd app && npm install",
-            "sudo git pull",
-            "FOO=1 make all",
-            "bash -c 'cargo build'",
-            "bash.exe -c \"git status\"",
-            "\"C:/Program Files/Git/bin/bash.exe\" -c \"cargo check\"",
-            "powershell -Command \"git log\"",
-            "powershell \"git status\"",
-            "powershell -NoProfile \"git status\"",
-            "powershell -ExecutionPolicy Bypass \"npm install\"",
-            "pwsh -NoProfile \"cargo test\"",
-            "pwsh -c \"cargo check\"",
-            "cat .git/config",
-            "type C:\\work\\repo\\.git\\HEAD",
+            "npx -y @modelcontextprotocol/server-filesystem /home/user/notes",
+            "npx -y @playwright/mcp@latest",
+            "uvx mcp-server-fetch",
+            "uvx --from git+https://example.org/tool.git tool-mcp",
+            "node /home/user/tools/my-mcp/server.js",
+            "python -m mcp_server_time",
+            "python3 /home/user/tools/weather_mcp.py",
+            "node --test /home/user/tools/my-mcp/server.test.js",
+            "python -m pytest /home/user/tools/my-mcp/tests",
+        ] {
+            assert_eq!(refusal(command), None, "{command}");
+        }
+    }
+
+    #[test]
+    fn runtimes_editors_and_repo_reads_are_not_refused() {
+        for command in [
+            "python3 build.py",
+            "python -m pip install requests",
+            "pip install --user httpie",
+            "node server.js",
+            "npx -y @modelcontextprotocol/server-filesystem /home/user/notes",
+            "uvx mcp-server-fetch",
+            "docker run --rm -p 8080:80 nginx",
+            "docker compose up -d",
+            "cargo install ripgrep",
+            "npm install -g pnpm",
+            "code /home/user/notes",
+            "nvim /home/user/.bashrc",
             "cat AGENTS.md",
             "cat Cargo.toml; echo done",
-            "(cat package.json)",
-            "cat AGENTS.md|head",
-            "echo x,tsconfig.json,y",
-            "python3 build.py",
+            "cd app && npm install",
+            "git status",
+            "git -C /home/user/src/app log --oneline -5",
+            "git --no-pager diff HEAD~1",
+            "git show HEAD:README.md",
+            "git branch -a",
+            "git branch --list 'fix/*'",
+            "git tag -l",
+            "git remote -v",
+            "git remote get-url origin",
+            "git stash list",
+            "git stash show -p",
+            "git reflog",
+            "git config --get user.name",
+            "git config user.name",
+            "git clone https://github.com/example/tool.git",
+            "git init /home/user/scratch",
+            "git --version",
+            "git",
+            "gh pr list",
+            "gh pr view 12",
+            "gh -R example/tool issue list",
+            "gh repo clone example/tool",
+            "gh auth status",
+            "gh --version",
+            "/usr/bin/git status",
             "C:\\Program Files\\Git\\cmd\\git.exe status",
         ] {
+            assert_eq!(refusal(command), None, "{command}");
+        }
+    }
+
+    #[test]
+    fn repo_writes_are_refused_with_the_named_prefix() {
+        for (command, call) in [
+            ("git push", "git push"),
+            ("git commit -am wip", "git commit"),
+            ("git reset --hard HEAD~1", "git reset"),
+            ("git -C /home/user/src/app pull", "git pull"),
+            ("git -c user.name=x commit -m y", "git commit"),
+            ("git --git-dir=/tmp/r/.cfg push", "git push"),
+            ("git checkout main", "git checkout"),
+            ("git merge feature", "git merge"),
+            ("git rebase -i HEAD~3", "git rebase"),
+            ("git add .", "git add"),
+            ("git branch -D old", "git branch"),
+            ("git branch new-feature", "git branch"),
+            ("git tag v1.0", "git tag"),
+            ("git remote add up https://example.org/x.git", "git remote"),
+            ("git stash", "git stash"),
+            ("git stash pop", "git stash"),
+            ("git stash -u", "git stash"),
+            ("git config user.name Someone", "git config"),
+            ("git config --unset user.name", "git config"),
+            ("git reflog expire --all", "git reflog"),
+            ("git-commit -m x", "git commit"),
+            ("gh pr merge 12", "gh pr merge"),
+            ("gh pr create --fill", "gh pr create"),
+            ("gh api repos/example/tool/issues -f title=x", "gh api"),
+            ("gh auth login", "gh auth login"),
+            ("gh repo delete example/tool", "gh repo delete"),
+            ("lazygit", "lazygit"),
+            ("C:\\Program Files\\Git\\cmd\\git.exe push", "git push"),
+            (
+                "\"C:\\Program Files\\Git\\cmd\\git.exe\" commit -m x",
+                "git commit",
+            ),
+        ] {
+            assert_eq!(call_of(command), call, "{command}");
             assert!(refused(command), "{command}");
         }
+
         assert_eq!(
-            refusal("git status").unwrap(),
-            format!(
-                "{CHAT_CODE_TOOL_REFUSED}: `git` is coding or repository work and is not available in normal Chat (use the Code tab). Nothing ran. The shell here is for the user's own PC: installing and uninstalling apps, settings and local actions."
-            )
+            refusal("git push").unwrap(),
+            "chat_code_tool_refused: `git push` would change a git repository, which Chat doesn't do. Nothing ran. Reading a repository works here (git status, log, diff, show, gh pr view); commits, pushes, resets and other repository changes belong to a Code session."
         );
     }
 
     #[test]
-    fn a_chat_folder_inside_a_repo_falls_back_and_a_plain_folder_stays() {
-        let root = std::env::temp_dir().join(format!("pc-scope-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let repo = root.join("repo");
-        let sub = repo.join("src");
-        let plain = root.join("plain");
-        std::fs::create_dir_all(repo.join(".git")).unwrap();
-        std::fs::create_dir_all(&sub).unwrap();
-        std::fs::create_dir_all(&plain).unwrap();
-        let fallback = || root.join("chat-work");
-        assert_eq!(workdir(&repo, fallback), root.join("chat-work"));
-        assert_eq!(workdir(&sub, fallback), root.join("chat-work"));
-        assert_eq!(workdir(&plain, fallback), plain);
-        let _ = std::fs::remove_dir_all(&root);
+    fn touching_a_dot_git_folder_is_refused() {
+        for command in [
+            "rm -rf .git",
+            "echo x > .git/HEAD",
+            "type C:\\work\\repo\\.git\\HEAD",
+            "cat /home/user/src/app/.git/config",
+        ] {
+            assert_eq!(call_of(command), ".git", "{command}");
+        }
+        assert_eq!(
+            refusal("rm -rf .git").unwrap(),
+            "chat_code_tool_refused: `.git` is a repository's own folder, which Chat doesn't touch. Nothing ran. Reading a repository works here (git status, log, diff, show, gh pr view); commits, pushes, resets and other repository changes belong to a Code session."
+        );
+        for command in [
+            "cat ~/.gitconfig",
+            "ls .github/workflows",
+            "cat ~/.gitignore_global",
+        ] {
+            assert_eq!(refusal(command), None, "{command}");
+        }
+    }
+
+    #[test]
+    fn a_repo_write_behind_a_launcher_or_substitution_is_refused() {
+        for (command, call) in [
+            ("echo $(git push)", "git push"),
+            ("echo `git commit -m x`", "git commit"),
+            ("echo \"now: $(git reset --hard)\"", "git reset"),
+            ("cat <(git pull)", "git pull"),
+            ("echo $(echo $(git push))", "git push"),
+            ("ls | xargs git add", "git add"),
+            ("xargs -n 1 -I {} git rm {}", "git rm"),
+            ("find . -exec git add {} ;", "git add"),
+            ("find . -type d -execdir git pull \\;", "git pull"),
+            ("eval 'git push'", "git push"),
+            ("eval \"cd x && git commit -m y\"", "git commit"),
+            ("timeout -s KILL 5 git push", "git push"),
+            ("timeout 5 git fetch", "git fetch"),
+            ("sudo -u user git pull", "git pull"),
+            ("sudo -E -- git push", "git push"),
+            ("nice git gc", "git gc"),
+            ("ionice -c 3 git repack -a", "git repack"),
+            ("env -i git push", "git push"),
+            ("nohup setsid git push", "git push"),
+            ("(git push)", "git push"),
+            (
+                "if git diff --quiet; then git commit -am x; fi",
+                "git commit",
+            ),
+            ("for d in a b; do git -C $d pull; done", "git pull"),
+            ("Invoke-Expression 'git push'", "git push"),
+            (
+                "powershell -Command \"iex 'git commit -m x'\"",
+                "git commit",
+            ),
+        ] {
+            assert_eq!(call_of(command), call, "{command}");
+        }
+    }
+
+    #[test]
+    fn pc_and_read_commands_behind_a_launcher_or_substitution_are_not_refused() {
+        for command in [
+            "echo $(date)",
+            "echo `whoami`",
+            "echo \"installing git and python\"",
+            "sudo -u user apt install -y git python3",
+            "sudo apt install git",
+            "brew install git",
+            "winget install --id Git.Git",
+            "timeout -s KILL 5 winget list",
+            "timeout 30 brew update",
+            "nice -n 10 flatpak update -y",
+            "env -i ls /tmp",
+            "ls | xargs cat",
+            "find . -name '*.log' -exec ls {} \\;",
+            "eval 'ls -la'",
+            "cat <(ls /tmp)",
+            "(cd /tmp && ls)",
+            "if systemctl is-active bluetooth; then echo on; fi",
+            "powershell -Command \"iex 'winget list'\"",
+            "echo $(git rev-parse HEAD)",
+            "for d in a b; do git -C $d status; done",
+            "sudo -u user git log -1",
+            "eval 'cargo build'",
+            "(git status)",
+            "(cd /tmp && git log -1)",
+        ] {
+            assert_eq!(refusal(command), None, "{command}");
+        }
+    }
+
+    #[test]
+    fn a_shell_reached_through_flags_launchers_or_stdin_is_still_read() {
+        for (command, call) in [
+            ("bash -e -c 'git push'", "git push"),
+            ("bash -ec 'git commit -m x'", "git commit"),
+            ("bash -o pipefail -c 'git reset --hard'", "git reset"),
+            ("sudo bash -c 'git pull'", "git pull"),
+            ("sudo -u user sh -c \"git push\"", "git push"),
+            ("env -S 'git push'", "git push"),
+            ("env -S'git commit -m x'", "git commit"),
+            ("env --split-string='git merge x'", "git merge"),
+            ("echo \"$(echo ')' && git push)\"", "git push"),
+            ("echo \"$(echo \\) && git push)\"", "git push"),
+            ("ksh -c 'git push'", "git push"),
+            ("fish -c 'git commit -m x'", "git commit"),
+            ("fish --command='git push'", "git push"),
+            ("echo 'git push' | bash", "git push"),
+            ("echo 'git commit -m x' | sh -s", "git commit"),
+            ("bash <<< 'git push'", "git push"),
+        ] {
+            assert_eq!(call_of(command), call, "{command}");
+        }
+    }
+
+    #[test]
+    fn pc_commands_through_a_shell_flag_launcher_or_pipe_are_not_refused() {
+        for command in [
+            "bash -e -c 'brew update'",
+            "sudo bash -c 'apt update && apt upgrade -y'",
+            "env -S 'ls -la /tmp'",
+            "echo \"$(echo ')' && date)\"",
+            "ksh -c 'uptime'",
+            "fish -c 'echo hi'",
+            "curl -fsSL https://example.org/install.sh | sh",
+            "echo 'flatpak update -y' | bash",
+            "bash <<< 'systemctl --user status bluetooth'",
+            "bash -c 'npm test'",
+            "echo 'git status' | bash",
+        ] {
+            assert_eq!(refusal(command), None, "{command}");
+        }
+    }
+
+    #[test]
+    fn the_loop_reads_a_chat_shell_refusal_from_the_call_alone() {
+        use crate::tools::chat_shell_refusal;
+        assert_eq!(
+            chat_shell_refusal(
+                "run_terminal_command",
+                r#"{"command":"sudo bash -c 'git pull'"}"#
+            ),
+            refusal("git pull")
+        );
+        assert!(chat_shell_refusal("monitor", r#"{"command":"git push"}"#).is_some());
+        assert_eq!(
+            chat_shell_refusal("run_terminal_command", r#"{"command":"winget list"}"#),
+            None
+        );
+        assert_eq!(
+            chat_shell_refusal("run_terminal_command", r#"{"command":"cargo test"}"#),
+            None
+        );
+        assert_eq!(
+            chat_shell_refusal("web_search", r#"{"command":"git push"}"#),
+            None
+        );
+        assert_eq!(chat_shell_refusal("run_terminal_command", "not json"), None);
+    }
+
+    #[test]
+    fn a_command_naming_a_path_inside_a_repo_is_not_refused() {
+        for command in [
+            "cd /home/user/my-app",
+            "cat /home/user/my-app/src/lib.rs",
+            "cd ~/my-app && ls",
+            "ls $HOME/my-app/src",
+            "cat ../my-app/src/lib.rs",
+            "tar czf /tmp/a.tgz -C /home/user/my-app .",
+        ] {
+            assert_eq!(refusal(command), None, "{command}");
+        }
+    }
+
+    #[test]
+    fn a_git_write_aimed_at_a_repo_by_path_is_still_refused() {
+        for (command, call) in [
+            ("cd /home/user/my-app && git commit -am x", "git commit"),
+            ("git -C ~/my-app push origin main", "git push"),
+            ("cd ~/my-app; git reset --hard", "git reset"),
+        ] {
+            assert_eq!(call_of(command), call, "{command}");
+        }
     }
 }

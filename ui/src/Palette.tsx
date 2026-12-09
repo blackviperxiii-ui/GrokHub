@@ -6,6 +6,7 @@ import {
   commandRows,
   NO_CHATS,
   NO_SLASH,
+  rankPaletteRows,
   SETTINGS_KEYS,
   slashRows,
   type ChatHit,
@@ -15,12 +16,14 @@ import {
   type SlashHit,
   type SlashSource,
 } from "./paletteCommands";
+import { paletteSettingsMatch } from "./features/settings/settingsSearchIndex";
+import { useDeveloperSettings } from "./features/fleet/useDeveloperSettings";
 import { revealItem, usePeek } from "./peek";
 import { SECTION_LABELS, sections, type Section } from "./sections";
 import { PRODUCT_NAME } from "./brand";
 import { RAIL_SECTIONS, type RailPrefs, type RailSectionDef, type RailSectionId } from "./railPrefs";
 import { useModalFocus } from "./ui";
-import { VIEW_LABELS, hasPage, pageViews, views, type View } from "./viewRegistry";
+import { VIEW_LABELS, hasPage, pageViews, views, type View } from "./features/views/viewRegistry";
 
 export type { RailPrefs, RailSectionDef, RailSectionId, View };
 export { RAIL_SECTIONS, VIEW_LABELS, hasPage, pageViews, views };
@@ -28,7 +31,7 @@ export { RAIL_SECTIONS, VIEW_LABELS, hasPage, pageViews, views };
 /** What a palette row does. */
 export type PaletteAction =
   | { kind: "view"; view: View }
-  | { kind: "settings"; section: Section }
+  | { kind: "settings"; section: Section; targetText?: string }
   | { kind: "ask"; text: string }
   | { kind: "command"; id: CommandId }
   | { kind: "chat"; id: string };
@@ -52,6 +55,8 @@ export interface PaletteSources {
   chips?: readonly QuickChip[];
   /** A suggestion was picked. */
   onChip?: (chip: QuickChip) => void;
+  /** Whether developer-only Settings sections (Code) are unlocked. */
+  showDeveloper?: boolean;
 }
 
 /** Pages and Settings sections only. */
@@ -64,6 +69,7 @@ export interface PaletteExtras {
   chats: readonly ChatHit[];
   slash: readonly SlashHit[];
   chips?: readonly QuickChip[];
+  showDeveloper?: boolean;
 }
 
 const NO_EXTRAS: PaletteExtras = { runners: {}, signedOut: false, chats: [], slash: [] };
@@ -104,22 +110,12 @@ export function railSections(caps: Capabilities, opts: RailNavOpts = { pinned: [
   })).filter((section) => section.views.length > 0);
 }
 
-/** Words a Settings section answers to beyond its name, so "dark" or "theme"
- * finds Appearance instead of only offering to ask. Shell-only: the cabin's
- * table in paletteSynonyms.json stays as the cabin had it. */
-const SECTION_WORDS: Partial<Record<Section, readonly string[]>> = {
-  general: ["autostart", "start at login", "summon", "notifications", "desktop control", "halt"],
-  appearance: ["theme", "dark mode", "light mode", "colors", "text size", "reduce motion"],
-  account: ["api key", "grok", "profile"],
-  defaults: ["workspace", "work folder", "approvals", "thinking", "thoughts"],
-  behavior: ["tray", "dock", "quiet hours", "autocomplete", "suggestions", "memory retention", "archive"],
-  personality: ["voice", "tone", "adults", "18+", "heat"],
-  aiModels: ["provider"],
-  webAccess: ["remote", "phone", "browser", "pair"],
-  errorReports: ["errors", "crash", "self heal", "heal", "bug report"],
-  about: ["version", "updates", "changelog"],
+/** Older view words that still find the renamed views in the palette without
+ * modifying paletteSynonyms.json (which is shared with a Rust test). */
+const VIEW_WORDS: Partial<Record<View, readonly string[]>> = {
+  agents: ["agents", "tasks", "to-dos"],
+  team: ["team"],
 };
-
 /** The rows for `query`, in order: suggestions (while nothing is typed),
  * pages, commands, slash commands (for a query that starts with `/`), recent
  * chats, Settings sections, then Ask with the typed text, which puts it in the
@@ -133,29 +129,29 @@ export function paletteRows(caps: Capabilities, query: string, extras: PaletteEx
     ...(view === "settings" ? { keys: SETTINGS_KEYS } : {}),
   }));
   // The web app's Settings is one page on the desktop's terms.
-  const settings: PaletteRow[] = (caps.remote ? [] : sections(caps)).map((section) => ({
-    label: `Settings: ${SECTION_LABELS[section]}`,
-    action: { kind: "settings", section },
-  }));
-  const named = (rows: PaletteRow[]) => (q ? rows.filter((row) => answersTo(row.label, q)) : rows);
+  const devOpts = { showDeveloper: extras.showDeveloper };
+  const settingMatches = new Map<Section, string>();
+  const settings: PaletteRow[] = (caps.remote ? [] : sections(caps, devOpts)).map((section) => {
+    const hit = q ? paletteSettingsMatch(caps, section, q, devOpts) : undefined;
+    if (hit) settingMatches.set(section, hit.targetText);
+    return {
+      label: `Settings: ${SECTION_LABELS[section]}`,
+      action: hit ? { kind: "settings", section, targetText: hit.targetText } : { kind: "settings", section },
+    };
+  });
   const views = pageViews(caps);
   const suggested = q ? [] : (extras.chips ?? []).flatMap((chip) => chipRow(chip, views) ?? []);
-  const all = [
-    ...suggested,
-    ...named(pages),
-    ...named(commandRows(caps, extras)),
-    ...(slash ? slashRows(extras.slash) : []),
-    ...(slash ? [] : chatRows(extras.chats)),
-    ...(q
-      ? settings.filter(
-          (row) =>
-            answersTo(row.label, q) ||
-            (row.action.kind === "settings" && (SECTION_WORDS[row.action.section] ?? []).some((w) => w.startsWith(q))),
-        )
-      : settings),
-  ];
-  if (!q) return all;
-  return [...all, { label: `Ask ${PRODUCT_NAME}: ${query.trim()}`, action: { kind: "ask", text: query.trim() } }];
+  const commands = commandRows(caps, extras);
+  const slashOrChats = slash ? slashRows(extras.slash) : chatRows(extras.chats);
+  if (!q) return [...suggested, ...pages, ...commands, ...slashOrChats, ...settings];
+  const ranked = rankPaletteRows([...pages, ...commands, ...slashOrChats, ...settings], q, (row) =>
+    row.action.kind === "settings"
+      ? settingMatches.has(row.action.section)
+      : row.action.kind === "view"
+        ? (VIEW_WORDS[row.action.view] ?? []).some((w) => w.startsWith(q))
+        : false,
+  );
+  return [...ranked, { label: `Ask ${PRODUCT_NAME}: ${query.trim()}`, action: { kind: "ask", text: query.trim() } }];
 }
 
 const NOTHING_FOUND = { chats: [], slash: [] };
@@ -211,12 +207,16 @@ export function Palette({
       live = false;
     };
   }, []);
+  const dev = useDeveloperSettings(sources.showDeveloper === undefined && !caps.remote);
   const inboxLabel = `Decisions waiting · ${waiting}`;
   const inboxRow: PaletteRow[] =
     waiting > 0 && (!query.trim() || answersTo(inboxLabel, query.trim().toLowerCase()))
       ? [{ label: inboxLabel, action: { kind: "view", view: "chat" } }]
       : [];
-  const rows = [...inboxRow, ...paletteRows(caps, query, { ...sources, ...found })];
+  const rows = [
+    ...inboxRow,
+    ...paletteRows(caps, query, { ...sources, ...found, showDeveloper: sources.showDeveloper ?? dev.visible }),
+  ];
   const none = rows.length === 0;
   const { onChip } = sources;
   const { chats: findChats, slash: findSlash } = sources;
