@@ -1,0 +1,1 @@
+- CI: document the beta merge gate (required Cursor checks and one approving review).
