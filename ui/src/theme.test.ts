@@ -49,7 +49,6 @@ describe("theme", () => {
     applyHostOs("Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0)");
     expect(document.documentElement.dataset.os).toBe("macos");
   });
-
   it("syncs theme-color when OS color scheme changes under system theme", () => {
     let matches = false;
     const holder: { fn: (() => void) | null } = { fn: null };

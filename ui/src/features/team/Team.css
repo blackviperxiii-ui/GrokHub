@@ -255,6 +255,9 @@
   outline: 2px solid transparent;
   outline-offset: 2px;
   box-shadow: var(--ring);
+
+  outline: 2px solid var(--red);
+  outline-offset: 2px;
 }
 
 .team-skel-grid {

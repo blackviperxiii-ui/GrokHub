@@ -173,7 +173,6 @@ function PcSnapshotCard({
     variant === "snapshot"
       ? [{ label: view.text.caption || "This PC", value: view.text.big, tone: view.text.tone }, ...rows]
       : [];
-
   return (
     <section
       className={variant === "rail" ? "card side-glance rail-slot" : "card side-glance"}

@@ -20,6 +20,9 @@
   outline: 2px solid transparent;
   outline-offset: 2px;
   box-shadow: var(--ring);
+
+  outline: 2px solid var(--red);
+  outline-offset: 2px;
 }
 
 @media (forced-colors: active) {
@@ -397,7 +400,7 @@
 
 .workboard.page-shell section.board-column {
   gap: var(--space-12);
-  padding: var(--space-12);
+  padding: var(--space-8);
   min-height: 120px;
   border-radius: var(--radius-lg);
   border-color: color-mix(in srgb, var(--border) 42%, transparent);
