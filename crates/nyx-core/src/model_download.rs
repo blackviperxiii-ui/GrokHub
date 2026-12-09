@@ -28,6 +28,14 @@ use crate::local_setup::{FileCheck, LocalModel, ModelKind};
 
 pub const INSTALLED_FILE: &str = "installed.json";
 
+/// How many times a checksum read or file open/read is tried on a transient
+/// failure (timeout, DNS, reset, HTTP 5xx, HTTP 429) before giving up.
+pub const DOWNLOAD_ATTEMPTS: u32 = 3;
+
+/// Backoff after attempt 1 and 2 (1 s, then 3 s). The third try has no wait
+/// after it. Production sleeps; unit tests skip the wait.
+const BACKOFF_MS: [u64; 2] = [1_000, 3_000];
+
 /// An open download: the reader, the offset the server actually started at
 /// (0 when it ignored the range) and the full size if known.
 pub type Opened = (Box<dyn Read + Send>, u64, Option<u64>);
@@ -52,6 +60,157 @@ pub trait Fetch {
     fn sha256_at(&self, repo: &str, _rev: &str, file: &str) -> Result<String, String> {
         self.sha256(repo, file)
     }
+}
+
+/// HTTP `Range` value for resuming at `offset`. `None` when starting from 0.
+pub fn range_from(offset: u64) -> Option<String> {
+    (offset > 0).then(|| format!("bytes={offset}-"))
+}
+
+/// Why a network error may or may not be retried.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NetClass {
+    /// Retry with backoff; `label` is the plain cause in the give-up line.
+    Transient(&'static str),
+    /// HTTP 403/404: fail once with a status + repo line.
+    Http(u16),
+    /// Anything else: fail once, pass the raw cause through.
+    Other,
+}
+
+fn http_status(err: &str) -> Option<u16> {
+    const MARK: &str = "status code ";
+    let i = err.rfind(MARK)?;
+    err[i + MARK.len()..]
+        .split(|c: char| !c.is_ascii_digit())
+        .next()
+        .filter(|s| !s.is_empty())?
+        .parse()
+        .ok()
+}
+
+fn classify_net(err: &str) -> NetClass {
+    if let Some(code) = http_status(err) {
+        return match code {
+            429 => NetClass::Transient("HTTP 429"),
+            500..=599 => NetClass::Transient("HTTP 5xx"),
+            403 | 404 => NetClass::Http(code),
+            _ => NetClass::Other,
+        };
+    }
+    let e = err.to_ascii_lowercase();
+    if e.contains("dns") {
+        NetClass::Transient("DNS")
+    } else if e.contains("timed out") || e.contains("timeout") {
+        NetClass::Transient("timeout")
+    } else if e.contains("connection reset")
+        || e.contains("connection aborted")
+        || e.contains("broken pipe")
+        || e.contains("forcibly closed")
+        || e.contains("unexpected eof")
+        || e.contains("unexpected end of file")
+        || e.contains("connection refused")
+    {
+        // Dropped bodies often show up as EOF / Windows "forcibly closed" /
+        // broken pipe rather than a literal "connection reset".
+        NetClass::Transient("connection reset")
+    } else {
+        NetClass::Other
+    }
+}
+
+fn classify_io(err: &std::io::Error) -> NetClass {
+    use std::io::ErrorKind::{
+        BrokenPipe, ConnectionAborted, ConnectionRefused, ConnectionReset, Interrupted,
+        TimedOut, UnexpectedEof, WouldBlock,
+    };
+    match err.kind() {
+        TimedOut | Interrupted | WouldBlock => NetClass::Transient("timeout"),
+        ConnectionReset | ConnectionAborted | BrokenPipe | UnexpectedEof | ConnectionRefused => {
+            NetClass::Transient("connection reset")
+        }
+        _ => classify_net(&err.to_string()),
+    }
+}
+
+fn sleep_backoff(attempt: u32) {
+    #[cfg(not(test))]
+    {
+        let ms = match attempt {
+            1 => BACKOFF_MS[0],
+            2 => BACKOFF_MS[1],
+            _ => 9_000,
+        };
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+    }
+    #[cfg(test)]
+    {
+        let _ = (attempt, BACKOFF_MS);
+    }
+}
+
+fn checksum_http_err(name: &str, repo: &str, code: u16) -> String {
+    // Keep the literal "status code N" so `download_file_unavailable` still
+    // classifies 401/403/404 as a missing file, not a resume hint.
+    format!(
+        "Checksum read for {name} got status code {code} from {repo}. The file may be private, gated, or moved upstream."
+    )
+}
+
+fn checksum_gave_up(name: &str, cause: &str) -> String {
+    format!(
+        "Checksum read for {name} failed after {DOWNLOAD_ATTEMPTS} tries ({cause}). Try again later."
+    )
+}
+
+fn checksum_other(name: &str, why: &str) -> String {
+    format!("Checksum read for {name} failed: {why}")
+}
+
+fn download_http_err(name: &str, repo: &str, code: u16) -> String {
+    format!(
+        "Download of {name} got status code {code} from {repo}. The file may be private, gated, or moved upstream."
+    )
+}
+
+fn download_gave_up(name: &str, cause: &str) -> String {
+    format!(
+        "Download of {name} failed after {DOWNLOAD_ATTEMPTS} tries ({cause}). Try again later."
+    )
+}
+
+fn download_other(name: &str, why: &str) -> String {
+    format!("Couldn't download {name}: {why}")
+}
+
+/// Read the publisher checksum with retries on transient failures.
+fn sha256_at_retry(
+    fetch: &dyn Fetch,
+    repo: &str,
+    rev: &str,
+    remote: &str,
+    name: &str,
+) -> Result<String, String> {
+    let mut last = String::new();
+    for attempt in 1..=DOWNLOAD_ATTEMPTS {
+        match fetch.sha256_at(repo, rev, remote) {
+            Ok(h) => return Ok(h),
+            Err(e) => {
+                last = e;
+                match classify_net(&last) {
+                    NetClass::Transient(cause) => {
+                        if attempt == DOWNLOAD_ATTEMPTS {
+                            return Err(checksum_gave_up(name, cause));
+                        }
+                        sleep_backoff(attempt);
+                    }
+                    NetClass::Http(code) => return Err(checksum_http_err(name, repo, code)),
+                    NetClass::Other => return Err(checksum_other(name, &last)),
+                }
+            }
+        }
+    }
+    Err(checksum_other(name, &last))
 }
 
 pub fn download_url(m: &LocalModel) -> String {
@@ -759,11 +918,12 @@ pub fn download(
     // A listing that drifted from the pin means a file was swapped upstream:
     // stop before pulling gigabytes that would fail the check anyway. A small
     // git file has no SHA-256 listed; its pinned oid is checked after.
+    // Transient network failures (timeout, DNS, reset, 5xx, 429) are retried.
     for it in &items {
         let FileCheck::Sha256(pin) = it.check else {
             continue;
         };
-        match fetch.sha256_at(it.repo, it.rev, it.remote) {
+        match sha256_at_retry(fetch, it.repo, it.rev, it.remote, m.name) {
             // A masked or missing listing hash comes back as this same pin.
             Ok(h) if h == pin => {}
             Ok(_) => {
@@ -772,12 +932,7 @@ pub fn download(
                     m.name, product = crate::brand::product_name()
                 ))
             }
-            Err(e) => {
-                return failed(
-                    Step::Checksum,
-                    format!("Couldn't read the checksum for {}: {e}", m.name),
-                )
-            }
+            Err(e) => return failed(Step::Checksum, e),
         }
     }
     let (rec_file, rec_sha) = if let Some(s) = m.shards.first() {
@@ -892,8 +1047,17 @@ fn quarantine_root_for(dir: &Path) -> &Path {
     }
 }
 
+/// How one open/read attempt stopped before verify.
+enum PullErr {
+    /// Pause / cancel / disk / permanent HTTP / non-retryable open.
+    Fatal(Outcome),
+    /// Transient network failure after `done` bytes are on the `.part`.
+    Transient { cause: &'static str, done: u64 },
+}
+
 /// One file: resume its `.part`, check it, rename it into place. Ok is its
-/// size; Err is how it stopped (a pause carries this file's bytes).
+/// size; Err is how it stopped (a pause carries this file's bytes). Transient
+/// open/read failures retry with backoff and a Range resume from the `.part`.
 fn fetch_file(
     fin: &Path,
     quarantine_root: &Path,
@@ -916,64 +1080,192 @@ fn fetch_file(
         return failed(format!("Couldn't create {}: {e}", parent.display()));
     }
     let part = part_of(fin);
-    let have = fs::metadata(&part).map(|md| md.len()).unwrap_or(0);
-    let (mut body, start, total) =
-        match fetch.open(&resolve_url_at(it.repo, it.rev, it.remote), have) {
-            Ok(x) => x,
-            Err(e) => return failed(format!("Couldn't download {name}: {e}")),
-        };
-    // The server ignored the range: start the file over.
+    let mut have = fs::metadata(&part).map(|md| md.len()).unwrap_or(0);
+    let mut last_cause = "timeout";
+    for attempt in 1..=DOWNLOAD_ATTEMPTS {
+        match pull_bytes(&part, it, name, fetch, ctl, on, have) {
+            Ok(done) => {
+                return verify_and_install(fin, quarantine_root, &part, it, upstream, done, on);
+            }
+            Err(PullErr::Fatal(o)) => return Err(o),
+            Err(PullErr::Transient { cause, done }) => {
+                have = done;
+                last_cause = cause;
+                if attempt == DOWNLOAD_ATTEMPTS {
+                    return failed(download_gave_up(name, cause));
+                }
+                sleep_backoff(attempt);
+            }
+        }
+    }
+    failed(download_gave_up(name, last_cause))
+}
+
+fn reget_path(part: &Path) -> PathBuf {
+    let mut s = part.as_os_str().to_owned();
+    s.push(".reget");
+    s.into()
+}
+
+/// Open from `have` and write until EOF or a stop. Does not verify.
+///
+/// When the server ignores Range (`start == 0`) but a `.part` already has
+/// bytes, the new body goes to a sibling `.reget` file first. The existing
+/// `.part` is only replaced once that body finishes (or outgrows it on
+/// pause), so a dropped restart cannot wipe earlier progress.
+fn pull_bytes(
+    part: &Path,
+    it: &Item,
+    name: &str,
+    fetch: &dyn Fetch,
+    ctl: &Control,
+    on: &mut dyn FnMut(Progress),
+    have: u64,
+) -> Result<u64, PullErr> {
+    let fatal = |why: String| {
+        Err(PullErr::Fatal(Outcome::Failed {
+            step: Step::Download,
+            why,
+        }))
+    };
+    let url = resolve_url_at(it.repo, it.rev, it.remote);
+    let (mut body, start, total) = match fetch.open(&url, have) {
+        Ok(x) => x,
+        Err(e) => {
+            return match classify_net(&e) {
+                NetClass::Transient(cause) => Err(PullErr::Transient {
+                    cause,
+                    done: have,
+                }),
+                NetClass::Http(code) => fatal(download_http_err(name, it.repo, code)),
+                NetClass::Other => fatal(download_other(name, &e)),
+            };
+        }
+    };
+    // Drop a leftover `.reget` from a previous crash before this attempt.
+    let _ = fs::remove_file(reget_path(part));
+    // Range honored → append. Range ignored with an existing `.part` → stage
+    // into `.reget` so a failed restart cannot truncate saved bytes. Fresh
+    // start (no `.part`) → create the `.part` as before.
+    let staging = (start == 0 && have > 0).then(|| reget_path(part));
+    let write_path = staging.as_deref().unwrap_or(part);
     let mut out = match if start == 0 {
-        File::create(&part)
+        File::create(write_path)
     } else {
-        OpenOptions::new().append(true).open(&part)
+        OpenOptions::new().append(true).open(part)
     } {
         Ok(f) => f,
-        Err(e) => return failed(format!("Couldn't write {}: {e}", part.display())),
+        Err(e) => return fatal(format!("Couldn't write {}: {e}", write_path.display())),
+    };
+    // Keep the longer of the previous `.part` and a staging restart that
+    // already outgrew it; never leave a truncated `.part` after a drop.
+    let keep_best = |done: u64| -> u64 {
+        if let Some(tmp) = &staging {
+            if done > have {
+                let _ = fs::rename(tmp, part);
+                return done;
+            }
+            let _ = fs::remove_file(tmp);
+            return have;
+        }
+        done
     };
     let mut done = start;
     on(Progress::Bytes { done, total });
     let mut buf = vec![0u8; CHUNK];
     loop {
         match ctl.state() {
-            PAUSE => return Err(Outcome::Paused { done }),
+            PAUSE => {
+                drop(out);
+                let kept = keep_best(done);
+                return Err(PullErr::Fatal(Outcome::Paused { done: kept }));
+            }
             CANCEL => {
                 drop(out);
-                let _ = fs::remove_file(&part);
-                return Err(Outcome::Cancelled);
+                if let Some(tmp) = &staging {
+                    let _ = fs::remove_file(tmp);
+                }
+                let _ = fs::remove_file(part);
+                return Err(PullErr::Fatal(Outcome::Cancelled));
             }
             _ => {}
         }
         let n = match body.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => n,
-            Err(e) => return failed(format!("The download of {name} stopped: {e}")),
+            Err(e) => {
+                let why = e.to_string();
+                return match classify_io(&e) {
+                    NetClass::Transient(cause) => {
+                        drop(out);
+                        Err(PullErr::Transient {
+                            cause,
+                            done: keep_best(done),
+                        })
+                    }
+                    _ => {
+                        drop(out);
+                        let _ = keep_best(done);
+                        fatal(format!("The download of {name} stopped: {why}"))
+                    }
+                };
+            }
         };
         if let Err(e) = out.write_all(&buf[..n]) {
-            return failed(format!("Couldn't write {}: {e}", part.display()));
+            drop(out);
+            let _ = keep_best(done);
+            return fatal(format!("Couldn't write {}: {e}", write_path.display()));
         }
         done += n as u64;
         on(Progress::Bytes { done, total });
     }
     if let Err(e) = out.flush() {
-        return failed(format!("Couldn't write {}: {e}", part.display()));
+        drop(out);
+        let _ = keep_best(done);
+        return fatal(format!("Couldn't write {}: {e}", write_path.display()));
     }
     drop(out);
     if total.is_some_and(|t| done < t) {
-        return failed(format!(
-            "The download of {name} ended early ({done} of {} bytes).",
-            total.unwrap_or(0)
-        ));
+        // Short body: treat as a dropped connection so the next attempt can
+        // Range-resume from the bytes kept on disk.
+        return Err(PullErr::Transient {
+            cause: "connection reset",
+            done: keep_best(done),
+        });
     }
+    if let Some(tmp) = &staging {
+        if let Err(e) = fs::rename(tmp, part) {
+            let _ = fs::remove_file(tmp);
+            return fatal(format!("Couldn't finish {}: {e}", part.display()));
+        }
+    }
+    Ok(done)
+}
+
+fn verify_and_install(
+    fin: &Path,
+    quarantine_root: &Path,
+    part: &Path,
+    it: &Item,
+    upstream: Option<&str>,
+    done: u64,
+    on: &mut dyn FnMut(Progress),
+) -> Result<u64, Outcome> {
+    let failed = |why: String| {
+        Err(Outcome::Failed {
+            step: Step::Download,
+            why,
+        })
+    };
     on(Progress::Verifying);
     let (got, want) = match it.check {
-        FileCheck::Sha256(h) => (sha256_file(&part), h),
-        FileCheck::GitOid(o) => (git_oid_file(&part), o),
+        FileCheck::Sha256(h) => (sha256_file(part), h),
+        FileCheck::GitOid(o) => (git_oid_file(part), o),
     };
     match got {
         Ok(got) if got == want => {}
         Ok(_) => {
-            let _ = fs::remove_file(&part);
+            let _ = fs::remove_file(part);
             return Err(Outcome::BadChecksum);
         }
         Err(e) => {
@@ -987,10 +1279,10 @@ fn fetch_file(
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
-        && let Err(err) = crate::gguf_scan::scan_file_detailed(&part, it.expect, upstream)
+        && let Err(err) = crate::gguf_scan::scan_file_detailed(part, it.expect, upstream)
     {
         let fname = fin.file_name().and_then(|n| n.to_str()).unwrap_or(it.file);
-        let _ = crate::gguf_scan::quarantine_named(&part, quarantine_root, fname);
+        let _ = crate::gguf_scan::quarantine_named(part, quarantine_root, fname);
         return match err {
             Ok(why) => Err(Outcome::Failed {
                 step: Step::Verify,
@@ -1002,7 +1294,7 @@ fn fetch_file(
             }),
         };
     }
-    if let Err(e) = fs::rename(&part, fin) {
+    if let Err(e) = fs::rename(part, fin) {
         return failed(format!("Couldn't finish {}: {e}", fin.display()));
     }
     Ok(done)
@@ -1261,26 +1553,16 @@ mod tests {
     }
 
     #[test]
-    fn a_dropped_connection_keeps_the_part_and_the_next_run_resumes_from_it() {
+    fn a_dropped_connection_retries_in_one_run_and_resumes_from_the_part() {
         let dir = tmp("resume");
         let srv = FakeServer::new();
         *srv.cut.lock().unwrap() = Some(20);
-        let out = download(&dir, &model(), &srv, &Control::default(), &mut |_| {});
-        assert_eq!(
-            out,
-            Outcome::Failed {
-                step: Step::Download,
-                why: "The download of Test Model stopped: connection reset".into()
-            }
-        );
-        assert_eq!(partial_bytes(&dir, &model()), Some(20));
-        assert_eq!(bytes_on_disk(&dir, &model()), 20);
-        // A restart: a fresh call picks up at byte 20.
         let out = download(&dir, &model(), &srv, &Control::default(), &mut |_| {});
         assert!(
             matches!(out, Outcome::Done(ref r) if r.bytes == BODY.len() as u64),
             "{out:?}"
         );
+        // First open from 0, cut at 20; retry opens at 20 with Range resume.
         assert_eq!(*srv.opens.lock().unwrap(), vec![0, 20]);
         assert_eq!(fs::read(dir.join("test.gguf")).unwrap(), BODY);
         let _ = fs::remove_dir_all(dir);
@@ -1805,7 +2087,7 @@ mod tests {
             out,
             Outcome::Failed {
                 step: Step::Checksum,
-                why: format!("Couldn't read the checksum for {}: {err}", m.name),
+                why: checksum_other(m.name, &err),
             }
         );
         assert_eq!(*srv.opens.lock().unwrap(), 0);
@@ -2403,5 +2685,398 @@ mod tests {
         assert!(!dir2.join("zw-00002-of-00002.gguf").exists());
         assert!(partial_bytes(&dir2, &zw_model).is_none());
         let _ = fs::remove_dir_all(dir2);
+    }
+
+    /// Fails `open` / `sha256` with `err` for the first `fail_opens` /
+    /// `fail_sha` calls, then serves `BODY` and its hash.
+    struct Flaky {
+        body: Vec<u8>,
+        hash: String,
+        err: String,
+        fail_opens: Mutex<u32>,
+        fail_sha: Mutex<u32>,
+        opens: Mutex<Vec<u64>>,
+        sha_calls: Mutex<u32>,
+    }
+
+    impl Flaky {
+        fn new(err: &str, fail_opens: u32, fail_sha: u32) -> Self {
+            Self {
+                body: BODY.to_vec(),
+                hash: sha(BODY),
+                err: err.into(),
+                fail_opens: Mutex::new(fail_opens),
+                fail_sha: Mutex::new(fail_sha),
+                opens: Mutex::new(Vec::new()),
+                sha_calls: Mutex::new(0),
+            }
+        }
+    }
+
+    impl Fetch for Flaky {
+        fn open(&self, url: &str, offset: u64) -> Result<Opened, String> {
+            assert_eq!(
+                url,
+                "https://huggingface.co/acme/test-GGUF/resolve/main/test.gguf"
+            );
+            self.opens.lock().unwrap().push(offset);
+            let mut left = self.fail_opens.lock().unwrap();
+            if *left > 0 {
+                *left -= 1;
+                return Err(self.err.clone());
+            }
+            let start = offset as usize;
+            Ok((
+                Box::new(Cursor::new(self.body[start..].to_vec())),
+                offset,
+                Some(self.body.len() as u64),
+            ))
+        }
+        fn sha256(&self, repo: &str, file: &str) -> Result<String, String> {
+            assert_eq!((repo, file), ("acme/test-GGUF", "test.gguf"));
+            *self.sha_calls.lock().unwrap() += 1;
+            let mut left = self.fail_sha.lock().unwrap();
+            if *left > 0 {
+                *left -= 1;
+                return Err(self.err.clone());
+            }
+            Ok(self.hash.clone())
+        }
+    }
+
+    #[test]
+    fn timeout_twice_then_success_takes_three_open_attempts() {
+        let dir = tmp("timeout-retry");
+        let srv = Flaky::new("timed out reading response", 2, 0);
+        let out = download(&dir, &model(), &srv, &Control::default(), &mut |_| {});
+        assert_eq!(
+            out,
+            Outcome::Done(Installed {
+                id: "test-model".into(),
+                file: "test.gguf".into(),
+                sha256: sha(BODY),
+                bytes: BODY.len() as u64,
+            })
+        );
+        assert_eq!(*srv.opens.lock().unwrap(), vec![0, 0, 0]);
+        assert_eq!(*srv.sha_calls.lock().unwrap(), 1);
+        assert_eq!(fs::read(dir.join("test.gguf")).unwrap(), BODY);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn http_403_on_checksum_fails_once_with_status_and_repo() {
+        let dir = tmp("checksum-403");
+        let srv = Flaky::new(
+            "https://huggingface.co/api/models/acme/test-GGUF/tree/main: status code 403",
+            0,
+            99,
+        );
+        let out = download(&dir, &model(), &srv, &Control::default(), &mut |_| {});
+        let why = checksum_http_err("Test Model", "acme/test-GGUF", 403);
+        assert_eq!(
+            out,
+            Outcome::Failed {
+                step: Step::Checksum,
+                why: why.clone(),
+            }
+        );
+        assert_eq!(why, "Checksum read for Test Model got status code 403 from acme/test-GGUF. The file may be private, gated, or moved upstream.");
+        assert!(crate::model_library::download_file_unavailable(&why));
+        assert_eq!(*srv.sha_calls.lock().unwrap(), 1);
+        assert!(srv.opens.lock().unwrap().is_empty());
+        assert!(partial_bytes(&dir, &model()).is_none());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn http_403_on_file_request_is_not_retried() {
+        let dir = tmp("download-403");
+        let srv = Flaky::new(
+            "https://huggingface.co/acme/test-GGUF/resolve/main/test.gguf: status code 403",
+            99,
+            0,
+        );
+        let out = download(&dir, &model(), &srv, &Control::default(), &mut |_| {});
+        let why = download_http_err("Test Model", "acme/test-GGUF", 403);
+        assert_eq!(
+            out,
+            Outcome::Failed {
+                step: Step::Download,
+                why: why.clone(),
+            }
+        );
+        assert_eq!(why, "Download of Test Model got status code 403 from acme/test-GGUF. The file may be private, gated, or moved upstream.");
+        assert!(crate::model_library::download_file_unavailable(&why));
+        assert_eq!(*srv.opens.lock().unwrap(), vec![0]);
+        assert_eq!(*srv.sha_calls.lock().unwrap(), 1);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn checksum_timeout_then_dns_then_success_takes_three_attempts() {
+        let dir = tmp("checksum-seq");
+        struct SeqSha {
+            body: Vec<u8>,
+            hash: String,
+            errs: Mutex<Vec<&'static str>>,
+            sha_calls: Mutex<u32>,
+            opens: Mutex<u32>,
+        }
+        impl Fetch for SeqSha {
+            fn open(&self, _: &str, offset: u64) -> Result<Opened, String> {
+                *self.opens.lock().unwrap() += 1;
+                Ok((
+                    Box::new(Cursor::new(self.body[offset as usize..].to_vec())),
+                    offset,
+                    Some(self.body.len() as u64),
+                ))
+            }
+            fn sha256(&self, _: &str, _: &str) -> Result<String, String> {
+                *self.sha_calls.lock().unwrap() += 1;
+                if let Some(e) = self.errs.lock().unwrap().pop() {
+                    return Err(e.into());
+                }
+                Ok(self.hash.clone())
+            }
+        }
+        let srv = SeqSha {
+            body: BODY.to_vec(),
+            hash: sha(BODY),
+            // pop() from the end: timeout first, DNS second, then ok.
+            errs: Mutex::new(vec![
+                "Dns Failed: timed out resolving",
+                "timed out reading response",
+            ]),
+            sha_calls: Mutex::new(0),
+            opens: Mutex::new(0),
+        };
+        let out = download(&dir, &model(), &srv, &Control::default(), &mut |_| {});
+        assert_eq!(
+            out,
+            Outcome::Done(Installed {
+                id: "test-model".into(),
+                file: "test.gguf".into(),
+                sha256: sha(BODY),
+                bytes: BODY.len() as u64,
+            })
+        );
+        assert_eq!(*srv.sha_calls.lock().unwrap(), DOWNLOAD_ATTEMPTS);
+        assert_eq!(*srv.opens.lock().unwrap(), 1);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn dns_on_checksum_retries_then_names_dns_in_the_final_error() {
+        let dir = tmp("checksum-dns");
+        let srv = Flaky::new("Dns Failed: timed out resolving", 0, 99);
+        let out = download(&dir, &model(), &srv, &Control::default(), &mut |_| {});
+        assert_eq!(
+            out,
+            Outcome::Failed {
+                step: Step::Checksum,
+                why: checksum_gave_up("Test Model", "DNS"),
+            }
+        );
+        assert_eq!(*srv.sha_calls.lock().unwrap(), DOWNLOAD_ATTEMPTS);
+        assert!(srv.opens.lock().unwrap().is_empty());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn hash_mismatch_deletes_the_part_and_installs_nothing() {
+        let dir = tmp("hash-mismatch-ac");
+        let mut srv = FakeServer::new();
+        srv.body = b"not the pinned bytes!!".to_vec();
+        let out = download(&dir, &model(), &srv, &Control::default(), &mut |_| {});
+        assert_eq!(out, Outcome::BadChecksum);
+        assert_eq!(dir.join("test.gguf").exists(), false);
+        assert_eq!(partial_bytes(&dir, &model()), None);
+        assert_eq!(installed(&dir), None);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn resume_from_a_100_byte_part_sends_range_bytes_100() {
+        assert_eq!(range_from(0), None);
+        assert_eq!(range_from(100).as_deref(), Some("bytes=100-"));
+
+        // Non-GGUF so verify skips the header scan; size is exactly 250 so the
+        // Range resume from a 100-byte .part matches the AC fixture.
+        let body: Vec<u8> = (0u8..250).collect();
+        let hash: &'static str = sha(&body).leak();
+        let dir = tmp("range-100");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("weights.bin.part"), &body[..100]).unwrap();
+
+        struct RangeSpy {
+            body: Vec<u8>,
+            hash: String,
+            opens: Mutex<Vec<u64>>,
+            ranges: Mutex<Vec<Option<String>>>,
+        }
+        impl Fetch for RangeSpy {
+            fn open(&self, url: &str, offset: u64) -> Result<Opened, String> {
+                assert_eq!(
+                    url,
+                    "https://huggingface.co/acme/test-GGUF/resolve/main/weights.bin"
+                );
+                self.opens.lock().unwrap().push(offset);
+                self.ranges.lock().unwrap().push(range_from(offset));
+                let start = offset as usize;
+                Ok((
+                    Box::new(Cursor::new(self.body[start..].to_vec())),
+                    offset,
+                    Some(self.body.len() as u64),
+                ))
+            }
+            fn sha256(&self, _: &str, _: &str) -> Result<String, String> {
+                Ok(self.hash.clone())
+            }
+        }
+
+        let m = LocalModel {
+            file: "weights.bin",
+            remote_file: Some("weights.bin"),
+            sha256: hash,
+            ..model()
+        };
+        let srv = RangeSpy {
+            body: body.clone(),
+            hash: hash.into(),
+            opens: Mutex::new(Vec::new()),
+            ranges: Mutex::new(Vec::new()),
+        };
+        let out = download(&dir, &m, &srv, &Control::default(), &mut |_| {});
+        assert_eq!(
+            out,
+            Outcome::Done(Installed {
+                id: "test-model".into(),
+                file: "weights.bin".into(),
+                sha256: hash.into(),
+                bytes: 250,
+            })
+        );
+        assert_eq!(*srv.opens.lock().unwrap(), vec![100]);
+        assert_eq!(
+            *srv.ranges.lock().unwrap(),
+            vec![Some("bytes=100-".into())]
+        );
+        assert_eq!(fs::read(dir.join("weights.bin")).unwrap(), body);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn classify_net_maps_timeout_dns_reset_and_http_codes() {
+        assert_eq!(
+            classify_net("timed out reading response"),
+            NetClass::Transient("timeout")
+        );
+        assert_eq!(
+            classify_net("Dns Failed: timed out resolving"),
+            NetClass::Transient("DNS")
+        );
+        assert_eq!(
+            classify_net("connection reset"),
+            NetClass::Transient("connection reset")
+        );
+        assert_eq!(
+            classify_net("unexpected eof"),
+            NetClass::Transient("connection reset")
+        );
+        assert_eq!(
+            classify_net("An existing connection was forcibly closed by the remote host."),
+            NetClass::Transient("connection reset")
+        );
+        assert_eq!(
+            classify_net("broken pipe"),
+            NetClass::Transient("connection reset")
+        );
+        assert_eq!(
+            classify_io(&std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "reader closed"
+            )),
+            NetClass::Transient("connection reset")
+        );
+        assert_eq!(
+            classify_net("https://huggingface.co/x: status code 429"),
+            NetClass::Transient("HTTP 429")
+        );
+        assert_eq!(
+            classify_net("https://huggingface.co/x: status code 503"),
+            NetClass::Transient("HTTP 5xx")
+        );
+        assert_eq!(
+            classify_net("https://huggingface.co/x: status code 403"),
+            NetClass::Http(403)
+        );
+        assert_eq!(
+            classify_net("https://huggingface.co/x: status code 404"),
+            NetClass::Http(404)
+        );
+        assert_eq!(
+            classify_net("Hugging Face lists no checksum for f in r."),
+            NetClass::Other
+        );
+    }
+
+    #[test]
+    fn ignored_range_on_retry_keeps_the_part_when_the_restart_drops() {
+        // First attempt writes 40 bytes then resets. Retry ignores Range
+        // (start=0) and drops after 10 bytes — the 40-byte `.part` must stay.
+        let dir = tmp("reget-keep");
+        fs::create_dir_all(&dir).unwrap();
+        struct IgnoreRangeThenDrop {
+            opens: Mutex<u32>,
+            body: Vec<u8>,
+            hash: String,
+        }
+        impl Fetch for IgnoreRangeThenDrop {
+            fn open(&self, _url: &str, offset: u64) -> Result<Opened, String> {
+                let n = {
+                    let mut c = self.opens.lock().unwrap();
+                    *c += 1;
+                    *c
+                };
+                let total = Some(self.body.len() as u64);
+                if n == 1 {
+                    // Honor range; cut after 40 bytes with a reset.
+                    let start = offset as usize;
+                    return Ok((
+                        Box::new(Broken(Cursor::new(self.body[start..40].to_vec()))),
+                        offset,
+                        total,
+                    ));
+                }
+                // Ignore range: always start at 0, then reset after 10 bytes.
+                Ok((
+                    Box::new(Broken(Cursor::new(self.body[..10].to_vec()))),
+                    0,
+                    total,
+                ))
+            }
+            fn sha256(&self, _: &str, _: &str) -> Result<String, String> {
+                Ok(self.hash.clone())
+            }
+        }
+        let body = BODY.to_vec();
+        let srv = IgnoreRangeThenDrop {
+            opens: Mutex::new(0),
+            hash: sha(&body),
+            body,
+        };
+        let out = download(&dir, &model(), &srv, &Control::default(), &mut |_| {});
+        assert_eq!(
+            out,
+            Outcome::Failed {
+                step: Step::Download,
+                why: download_gave_up("Test Model", "connection reset"),
+            }
+        );
+        assert_eq!(partial_bytes(&dir, &model()), Some(40));
+        assert_eq!(*srv.opens.lock().unwrap(), DOWNLOAD_ATTEMPTS);
+        assert!(!dir.join("test.gguf.part.reget").exists());
+        let _ = fs::remove_dir_all(dir);
     }
 }

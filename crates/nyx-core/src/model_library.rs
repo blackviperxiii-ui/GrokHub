@@ -348,7 +348,13 @@ pub fn row_error(m: &LocalModel, out: &Outcome) -> Option<RowError> {
         }
         Outcome::Failed { step, why } => Some(RowError {
             step: step.label(),
-            message: crate::gguf_scan::friendly_scan_reason(why),
+            message: if download_file_unavailable(why) {
+                format!(
+                    "{why} The file isn't available on Hugging Face (removed, private, or gated)."
+                )
+            } else {
+                crate::gguf_scan::friendly_scan_reason(why)
+            },
             detail: failed_at(*step),
             not_safe: false,
             snippet: None,
@@ -669,6 +675,39 @@ mod tests {
         assert!(!download_file_unavailable(
             "The download of Gemma 4 31B stopped: reset"
         ));
+        // Plain retry messages keep the literal "status code N" so the row
+        // shows "isn't available" instead of "Download it again".
+        let plain_403 = "Download of Gemma 4 31B got status code 403 from acme/x. The file may be private, gated, or moved upstream.";
+        assert!(download_file_unavailable(plain_403));
+        let gone_plain = row_error(
+            m,
+            &Outcome::Failed {
+                step: Step::Download,
+                why: plain_403.into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            gone_plain.message,
+            format!(
+                "{plain_403} The file isn't available on Hugging Face (removed, private, or gated)."
+            )
+        );
+        let checksum_403 = "Checksum read for Gemma 4 31B got status code 403 from acme/x. The file may be private, gated, or moved upstream.";
+        let checksum_gone = row_error(
+            m,
+            &Outcome::Failed {
+                step: Step::Checksum,
+                why: checksum_403.into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            checksum_gone.message,
+            format!(
+                "{checksum_403} The file isn't available on Hugging Face (removed, private, or gated)."
+            )
+        );
         let bad = row_error(m, &Outcome::BadChecksum).unwrap();
         assert_eq!(
             (bad.step, bad.detail.as_str()),
