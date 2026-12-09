@@ -76,7 +76,7 @@ You don't need Notion access: the issue is your copy of the card.
 1. Open issues with your label: nyx, cursor or antigravity.
 2. Do High priority first, then lowest Order (both are shown on the card, linked from the issue).
 3. Each issue links its Notion card and copies its Evidence / Fix / Acceptance.
-4. Don't start a new issue while you already have 2 open PRs.
+4. Don't start a new issue while you already have 2 open PRs or the repo has 3 open PRs.
 
 ### Board terms used in issues
 - Status: Idea, Ready, Doing, Waiting, Needs you, Done, Notes.
@@ -105,7 +105,7 @@ You don't need Notion access: the issue is your copy of the card.
 - Squash-merge style: one clean subject line, no Co-authored-by lines.
 - No force-pushes.
 - Run fmt, lint and tests locally before pushing, then push once.
-- At most 2 open PRs per coder.
+- At most 2 open PRs per coder, within the repo-wide hard limit of 3 open PRs.
 - Merges: open the PR with the hold label and stop; auto-merge skips held PRs
   and runs only for a PR labelled `merge-ok`. The builder never creates or applies
   `merge-ok`. The maintainer's integrator verifies, removes hold, applies `merge-ok`
@@ -119,8 +119,8 @@ Coders with Notion access: see `docs/agents/board-guide-notion.md`.
 - **One Ready card per PR.** Cards start Draft; only Ready cards (with clear done-criteria) get built. Fuzzy or large work gets a scout pass first. Keep PRs small; no grab-bag PRs.
 - **Current code.** Before starting, and again before merge, pull the latest and confirm you're on current code. Each PR states the `beta` (or default-branch) SHA it started from and exactly what it was tested on.
 - **Real tests.** Tests must exercise real behavior (run the script or code against temp dirs or fixtures). Tests that only assert some text exists in a file don't count as proof.
-- **Independent review.** A different agent than the builder reviews every PR (Grok Bot or a second agent), plus the Cursor PR Router. `merge-ok` is added only after that review passes.
+- **Independent review.** A different agent than the builder reviews every PR. `merge-ok` is added only after that review passes.
 - **No self-merging.** Builders never merge or approve their own PRs.
-- **WIP cap.** At most 3 open PRs per repo. Finish and fix existing PRs before opening new ones.
+- **WIP cap.** At most 3 open PRs per repo, with at most 2 per coder. The repo cap of 3 is the hard limit. Finish and fix existing PRs before opening new ones.
 - **Releases.** Merged work soaks on `beta`, with one manual beta release a week. Never promote `beta` to `main` without the maintainer's explicit say-so.
 - **Hold.** Never merge or approve PRs labeled `hold`.
