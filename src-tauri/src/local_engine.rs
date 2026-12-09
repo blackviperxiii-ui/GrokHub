@@ -465,7 +465,7 @@ fn hf_get(url: &str, range: Option<&str>) -> Result<nyx_core::http::Response, St
 
 impl md::Fetch for HfFetch {
     fn open(&self, url: &str, offset: u64) -> Result<md::Opened, String> {
-        let range = (offset > 0).then(|| format!("bytes={offset}-"));
+        let range = md::range_from(offset);
         let resp = hf_get(url, range.as_deref())?;
         let (start, total) = if resp.status() == 206 {
             (
