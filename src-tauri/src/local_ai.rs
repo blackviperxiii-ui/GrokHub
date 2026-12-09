@@ -871,14 +871,35 @@ pub fn status(
     level: Level,
     reason: &str,
 ) -> Status {
+    status_for(p, picker, bench, on, set_up, level, reason, None)
+}
+
+/// The Auto status line's parts, optionally pinned to the actually loaded or
+/// explicitly forced model (`active`) so header and Running now agree.
+pub fn status_for(
+    p: &Profile,
+    picker: &Picker,
+    bench: &BenchCache,
+    on: bool,
+    set_up: bool,
+    level: Level,
+    reason: &str,
+    active: Option<(&str, Option<&ls::LocalModel>)>,
+) -> Status {
     let (mem, budget) = p.budget();
-    let catalog = ls::model_by_id(&picker.selected);
-    let model = match catalog {
-        Some(m) => m.name.to_string(),
-        None => Path::new(&picker.selected)
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "None (cloud only)".into()),
+    let (model, catalog) = match active {
+        Some((name, cat)) => (name.to_string(), cat),
+        None => {
+            let catalog = ls::model_by_id(&picker.selected);
+            let model = match catalog {
+                Some(m) => m.name.to_string(),
+                None => Path::new(&picker.selected)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "None (cloud only)".into()),
+            };
+            (model, catalog)
+        }
     };
     let (state, reason) = if !on {
         (
@@ -941,6 +962,9 @@ pub struct LocalAiView {
     pub load_error: Option<String>,
     /// Preferred model is loading right now.
     pub loading_model: bool,
+    /// Active unload/load step when a model transition is in progress.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub loading_step: Option<local_sidecar::LoadStep>,
     /// Quiet badge when this weak client borrows a paired host's GPU.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host_gpu: Option<crate::hub_join::HostGpuBadge>,
@@ -1006,6 +1030,20 @@ pub fn unload_now(config_dir: &Path) -> LocalAiView {
 /// keeps the choice and surfaces [`LocalAiView::load_error`] with no online
 /// fallback.
 pub fn set_preferred(config_dir: &Path, preferred: &str) -> Result<LocalAiView, String> {
+    set_preferred_with(
+        config_dir,
+        preferred,
+        local_sidecar::ensure_preferred,
+        refreshed,
+    )
+}
+
+fn set_preferred_with(
+    config_dir: &Path,
+    preferred: &str,
+    ensure: impl FnOnce(&Path) -> Result<local_sidecar::PreferredEnsure, String>,
+    refresh: impl FnOnce(&Path) -> LocalAiView,
+) -> Result<LocalAiView, String> {
     let preferred = preferred.trim().to_string();
     let mut config = load(config_dir).clamped(max_threads());
     config.preferred_model = preferred.clone();
@@ -1013,20 +1051,32 @@ pub fn set_preferred(config_dir: &Path, preferred: &str) -> Result<LocalAiView, 
     local_sidecar::clear_paths_cache();
     if preferred.is_empty() {
         set_manual_load_error(None);
-        return Ok(refreshed(config_dir));
+        return Ok(refresh(config_dir));
     }
     if !crate::local_use::is_on(config_dir) {
         crate::local_use::set(config_dir, true)?;
     }
     local_sidecar::set_keep_loaded(true);
-    match local_sidecar::ensure_global(config_dir) {
-        Ok(()) => set_manual_load_error(None),
+    local_sidecar::clear_refusals();
+    match ensure(config_dir) {
+        Ok(
+            local_sidecar::PreferredEnsure::Loaded | local_sidecar::PreferredEnsure::DeferredBusy,
+        ) => {
+            set_manual_load_error(None);
+        }
+        Ok(local_sidecar::PreferredEnsure::Mismatch) => {
+            let wanted =
+                local_sidecar::preferred_label(config_dir).unwrap_or_else(|| preferred.clone());
+            set_manual_load_error(Some(format!(
+                "Could not load {wanted}; the active server is not running that model."
+            )));
+        }
         Err(err) => {
             maybe_invalidate_on_load_error(config_dir, &err);
             set_manual_load_error(Some(err));
         }
     }
-    Ok(refreshed(config_dir))
+    Ok(refresh(config_dir))
 }
 
 #[cfg(unix)]
@@ -1264,7 +1314,24 @@ fn view_with(
     let p = machine.profile();
     let bench = BenchCache::load_for(config_dir, &bench_machine_key(machine));
     let picker = picker(&p, &bench, found, &config);
-    let mut status = status(
+    let live = local_live::snapshot(config_dir);
+    let loaded_catalog = local_sidecar::loaded()
+        .and_then(|l| nyx_agent::route::local_swap::catalog_for(&l.model));
+    let forced_label = local_sidecar::preferred_label(config_dir);
+    let forced_catalog = (!config.preferred_model.trim().is_empty())
+        .then(|| config.preferred_model.trim())
+        .and_then(|id| {
+            ls::model_by_id(id).or_else(|| {
+                local_sidecar::resolve_preferred_file(config_dir)
+                    .and_then(|p| nyx_agent::route::local_swap::catalog_for(&p))
+            })
+        });
+    let active_display: Option<(String, Option<&ls::LocalModel>)> = live
+        .model
+        .clone()
+        .map(|name| (name, loaded_catalog))
+        .or_else(|| forced_label.clone().map(|name| (name, forced_catalog)));
+    let mut status = status_for(
         &p,
         &picker,
         &bench,
@@ -1272,6 +1339,9 @@ fn view_with(
         set_up,
         local_gov::level(),
         local_gov::reason(),
+        active_display
+            .as_ref()
+            .map(|(name, cat)| (name.as_str(), *cat)),
     );
     if let Some(notice) = local_gov::notice().filter(|_| set_up && status.state != "Off") {
         status.reason = format!("{}. {notice}", status.reason);
@@ -1285,11 +1355,11 @@ fn view_with(
             name: c.name,
         })
         .collect();
-    let forced_label = local_sidecar::preferred_label(config_dir);
+    let loading_step = local_sidecar::load_step();
     let loading_model = matches!(
         local_sidecar::runtime(config_dir),
         local_sidecar::Runtime::Loading
-    );
+    ) || loading_step.is_some();
     let load_error = if config.preferred_model.trim().is_empty() {
         None
     } else {
@@ -1315,6 +1385,7 @@ fn view_with(
         forced_label,
         load_error,
         loading_model,
+        loading_step,
         host_gpu: crate::hub_join::current_host_gpu_badge(),
     }
 }

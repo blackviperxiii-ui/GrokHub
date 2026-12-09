@@ -949,6 +949,13 @@ span.profile-avatar {
   gap: var(--space-8);
 }
 
+.local-preferred-progress {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  width: min(100%, 340px);
+}
+
 .local-ai .local-engine,
 .local-ai .local-draft-offer,
 .local-ai .store-link-card {

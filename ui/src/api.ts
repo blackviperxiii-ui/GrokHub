@@ -3378,6 +3378,8 @@ export interface LocalAiView {
   loadError: string | null;
   /** Preferred model is loading right now. */
   loadingModel: boolean;
+  /** Active unload/load step when a model transition is in progress. */
+  loadingStep?: LocalModelLoadEvent | null;
   /** Quiet badge when this weak client borrows a paired host's GPU. */
   hostGpu?: HostGpuBadge | null;
 }
@@ -3425,6 +3427,12 @@ export type LocalDrafterEvent = {
   progress: LocalDraftProgress | null;
   error: string | null;
   message: string | null;
+};
+
+export type LocalModelLoadEvent = {
+  phase: "unloading" | "loading" | "idle";
+  model: string;
+  label: string;
 };
 
 /** Reads the hardware profile (uses disk cache when fresh). */
@@ -3663,6 +3671,12 @@ export function onLocalDrafterEvent(
   handler: (event: LocalDrafterEvent) => void,
 ): Promise<UnlistenFn> {
   return subscribe<LocalDrafterEvent>("local-ai-drafter", handler);
+}
+
+export function onLocalModelLoad(
+  handler: (event: LocalModelLoadEvent) => void,
+): Promise<UnlistenFn> {
+  return subscribe<LocalModelLoadEvent>("local-model-load", handler);
 }
 
 /** One reachable network address and its QR code (src-tauri/src/remote.rs). */

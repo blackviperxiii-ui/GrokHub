@@ -539,20 +539,22 @@ pub fn plan(n: Now<'_>) -> Plan {
         };
     };
     let running_forbidden = !n.forced && !path_allowed(running);
+    let forced_mismatch = n.forced && running != target;
     let settled = running == target
         // The stand-in for a pick that ran out of memory stays until the next
         // unload, so a request doesn't retry a start that just failed. So
         // does what runs for a model a start refused, even where this
         // planner thought it fits. Never keep a model forbidden by the active
-        // surface constraint (`coding_only` / `non_coding_only`).
-        || (!running_forbidden && why == Some(StandIn::OutOfMemory) && stand_in.is_none())
+        // surface constraint (`coding_only` / `non_coding_only`), or when a
+        // forced pick targets a different model.
+        || (!forced_mismatch && !running_forbidden && why == Some(StandIn::OutOfMemory) && stand_in.is_none())
         || n.refused.contains(&target)
-        || (!running_forbidden && stays_big(&n, running, why, stand_in));
+        || (!forced_mismatch && !running_forbidden && stays_big(&n, running, why, stand_in));
     // A chat's ask is the person's own word: it skips the cooldown, the wait
     // for a quiet chat and the app's own background requests, but never
     // swaps a model mid-reply. Entering or leaving the 18+ specialist, an
-    // explicit ladder pick, or replacing a surface-forbidden running model
-    // swaps right away too.
+    // explicit ladder pick, a forced pick switch, or replacing a
+    // surface-forbidden running model swaps right away too.
     let asked = n.chat.is_some();
     let leaving_adult =
         why == Some(StandIn::BestFor(TaskKind::Adult)) && n.task != Some(TaskKind::Adult);
@@ -565,9 +567,13 @@ pub fn plan(n: Now<'_>) -> Plan {
     let leaving_light = why == Some(StandIn::StartLight)
         && stand_in != Some(StandIn::StartLight)
         && n.start.is_some_and(|s| s.tier > Tier::Light);
-    let immediate_swap =
-        asked || adult_boundary || n.explicit_pick || running_forbidden || leaving_light;
-    let busy = if asked || n.explicit_pick || running_forbidden {
+    let immediate_swap = asked
+        || adult_boundary
+        || n.explicit_pick
+        || running_forbidden
+        || leaving_light
+        || forced_mismatch;
+    let busy = if asked || n.explicit_pick || running_forbidden || forced_mismatch {
         replies_in_flight(&n)
     } else {
         n.in_flight
@@ -1291,7 +1297,7 @@ pub fn uncensored_ready(home: &Path, on_disk: &[(&'static LocalModel, PathBuf)])
     uncensored(home) || on_disk.iter().any(|(m, p)| m.uncensored() && p.is_file())
 }
 
-pub(crate) fn catalog_for(file: &Path) -> Option<&'static LocalModel> {
+pub fn catalog_for(file: &Path) -> Option<&'static LocalModel> {
     let name = file.file_name()?.to_str()?;
     local_setup::local_models()
         .iter()

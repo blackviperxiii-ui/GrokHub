@@ -488,16 +488,36 @@ pub fn retry_for_turn(class: &str) {
     }
 }
 
-/// Why a local call found no runtime: the start failure when the files are on
-/// disk, else [`NO_RUNTIME_MSG`].
+/// Why a local call found no runtime: the start failure, pause, or toggle
+/// state when the files are on disk, else [`NO_RUNTIME_MSG`].
 pub fn no_runtime_msg() -> String {
-    match start_failure() {
-        Some(why) => format!(
+    if let Some(why) = start_failure() {
+        return format!(
             "{START_FAILED_HEAD}{}. It tries again on your next message.",
             why.trim().trim_end_matches('.')
-        ),
-        None => NO_RUNTIME_MSG.into(),
+        );
     }
+    if production_assets_present() {
+        if !toggle_on() {
+            return "Use Local AI on this computer is turned off in Settings.".into();
+        }
+        if super::local_gov::paused() {
+            return format!(
+                "{START_FAILED_HEAD}it is paused because {}.",
+                super::local_gov::reason().trim().trim_end_matches('.')
+            );
+        }
+        if let Err(why) = super::local_gov::may_start(super::local_sidecar::unix_ms()) {
+            return format!("{START_FAILED_HEAD}{}.", why.trim().trim_end_matches('.'));
+        }
+        if super::local_sidecar::stop_pending() {
+            return "The on-device model is unloading right now. Try again in a moment.".into();
+        }
+        return format!(
+            "{START_FAILED_HEAD}the local server isn't running yet. It tries again on your next message."
+        );
+    }
+    NO_RUNTIME_MSG.into()
 }
 
 /// How [`no_runtime_msg`] starts when the files are there but didn't start.
@@ -2137,5 +2157,47 @@ mod w3_tests {
         let _warm = ForceOn::with(Some(Arc::new(WarmRt(true))));
         assert!(!needs_loading_note());
         assert!(!needs_loading_note_for(Some("local:small")));
+    }
+
+    #[test]
+    fn no_runtime_msg_names_real_cause_when_files_are_on_disk() {
+        let dir = crate::harness::test_dir("no-runtime-banner-on-disk");
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        std::fs::create_dir_all(dir.join("models")).unwrap();
+        std::fs::write(
+            dir.join("bin").join(if cfg!(windows) {
+                "llama-server.exe"
+            } else {
+                "llama-server"
+            }),
+            b"stub",
+        )
+        .unwrap();
+        std::fs::write(dir.join("models").join("flash-next.gguf"), b"GGUF").unwrap();
+        super::super::local_sidecar::clear_paths_cache();
+
+        let _pin = crate::perm::ConfigGuard::set(&dir);
+        let _on = ForceOn::with(None);
+        super::super::local_gov::reset_for_test();
+
+        set_bootstrap_error(Some("CUDA out of memory".into()));
+        let msg = no_runtime_msg();
+        assert!(msg.starts_with(START_FAILED_HEAD), "{msg}");
+        assert_ne!(msg, NO_RUNTIME_MSG);
+        assert!(msg.contains("CUDA out of memory"), "{msg}");
+        clear_start_error();
+
+        super::super::local_gov::apply(
+            nyx_core::local_governor::Level::Unload,
+            "a game is in front",
+        );
+        let paused = no_runtime_msg();
+        assert!(paused.starts_with(START_FAILED_HEAD), "{paused}");
+        assert_ne!(paused, NO_RUNTIME_MSG);
+        assert!(paused.contains("a game is in front"), "{paused}");
+        super::super::local_gov::reset_for_test();
+
+        super::super::local_sidecar::clear_paths_cache();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

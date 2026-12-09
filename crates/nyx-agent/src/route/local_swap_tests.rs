@@ -2372,3 +2372,39 @@ fn sharded_catalog_for_with_own_and_on_disk_require_complete_shards() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn forced_model_switch_ignores_background_work_but_waits_for_replies() {
+    let disk = disk();
+    let big = file(BIG);
+    let small = file(SMALL);
+    let base = Now {
+        loaded: Some((&small, None)),
+        forced: true,
+        kept_loaded: true,
+        secs_since_swap: 5,
+        ..now(&big, &disk)
+    };
+
+    assert_eq!(
+        plan(Now {
+            in_flight: 2,
+            background_in_flight: 2,
+            ..base
+        }),
+        Plan::Load {
+            model: big.clone(),
+            stand_in: None,
+        },
+        "background requests in flight must not block a forced model switch"
+    );
+
+    assert_eq!(
+        plan(Now {
+            in_flight: 2,
+            background_in_flight: 1,
+            ..base
+        }),
+        Plan::Keep,
+        "an active user reply keeps its model until it finishes"
+    );
+}
