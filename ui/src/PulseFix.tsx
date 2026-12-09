@@ -1,3 +1,4 @@
+import { errorText } from "./errorText";
 import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { pulseFix, type FixKind, type FixView, type PulseVerdict } from "./api";
 import { PRODUCT_NAME } from "./brand";
@@ -47,7 +48,7 @@ export function FixWindow({
   useModalFocus(box);
 
   useEffect(() => {
-    pulseFix(id).then(setView, (err) => setError(String(err)));
+    pulseFix(id).then(setView, (err) => setError(errorText(err)));
   }, [id]);
 
   const closeOnEscape = useEffectEvent(onClose);

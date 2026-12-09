@@ -9,6 +9,12 @@ export interface PrinterRow {
   enabled: boolean;
 }
 
+export interface DiscoveredPrinter {
+  name: string;
+  kind: string;
+  endpoint: string;
+}
+
 export interface FilesHelpers {
   downloadsTidy: boolean;
   modelDrop: boolean;
@@ -75,6 +81,10 @@ export function setPcModelsFolder(folder: string): Promise<FilesHelpers> {
 
 export function addPcPrinter(endpoint: string): Promise<FilesHelpers> {
   return invoke<FilesHelpers>("add_pc_printer", { endpoint });
+}
+
+export function findPcPrinters(): Promise<DiscoveredPrinter[]> {
+  return invoke<DiscoveredPrinter[]>("find_pc_printers");
 }
 
 export function removePcPrinter(key: string): Promise<FilesHelpers> {

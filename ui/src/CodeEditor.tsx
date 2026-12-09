@@ -1,15 +1,33 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type UIEvent } from "react";
+import { closeBrackets, closeBracketsKeymap } from "@codemirror/autocomplete";
 import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands";
-import { bracketMatching, HighlightStyle, indentOnInput, syntaxHighlighting } from "@codemirror/language";
+import { bracketMatching, HighlightStyle, indentOnInput, StreamLanguage, syntaxHighlighting } from "@codemirror/language";
+import { highlightSelectionMatches, search, searchKeymap } from "@codemirror/search";
 import { tags } from "@lezer/highlight";
 import { EditorState, type Extension } from "@codemirror/state";
 import { drawSelection, EditorView, highlightActiveLine, keymap, lineNumbers } from "@codemirror/view";
 import { codeFileRead, codeFilesList, codeFileWrite, type CodeFileListing, type CodeFileText } from "./api";
+import {
+  clearEditorDraft,
+  readEditorDraft,
+  registerEditorCloseHandlers,
+  setEditorDirty,
+  writeEditorDraft,
+} from "./features/code/editorDirty";
+import { filterEntries } from "./features/code/filterEntries";
+import { folderCrumbs } from "./features/code/folderCrumbs";
+import QuickOpen from "./features/code/QuickOpen";
+import { useRovingTabs } from "./features/roving-tabs/useRovingTabs";
 import { useCardFocus } from "./ui";
 
 export const EDITOR_TITLE = "Editor";
 export const EDITOR_EMPTY = "Pick a file on the left to open it.";
 export const EDITOR_DISCARD = "Discard unsaved changes?";
+export const EDITOR_DRAFT_RESTORED = "Restored unsaved edits from the last session.";
+export const FILE_FILTER_LABEL = "Filter files in this folder";
+export const FILE_TREE_LABEL = "Project files";
+export const FILE_CRUMBS_LABEL = "Folder path";
+export const FILE_PAGE_SIZE = 200;
 
 /** Syntax colors from the app's own theme: keywords in the accent, strings
  * and numbers in steel, comments muted, everything else plain text. */
@@ -35,6 +53,25 @@ export async function languageFor(path: string): Promise<Extension[]> {
     const { javascript } = await import("@codemirror/lang-javascript");
     return [javascript({ typescript: ts, jsx: ext.endsWith("x") })];
   }
+  if (ext === "py") return [(await import("@codemirror/lang-python")).python()];
+  if (ext === "go") return [(await import("@codemirror/lang-go")).go()];
+  if (ext === "html" || ext === "htm") return [(await import("@codemirror/lang-html")).html()];
+  if (ext === "css") return [(await import("@codemirror/lang-css")).css()];
+  if (ext === "yaml" || ext === "yml") return [(await import("@codemirror/lang-yaml")).yaml()];
+  if (ext === "toml") {
+    const { toml } = await import("@codemirror/legacy-modes/mode/toml");
+    return [StreamLanguage.define(toml)];
+  }
+  if (ext === "sql") return [(await import("@codemirror/lang-sql")).sql()];
+  if (ext === "sh" || ext === "bash" || ext === "zsh") {
+    const { shell } = await import("@codemirror/legacy-modes/mode/shell");
+    return [StreamLanguage.define(shell)];
+  }
+  if (["c", "h", "cpp", "cc", "cxx", "hpp", "hxx", "hh"].includes(ext)) {
+    return [(await import("@codemirror/lang-cpp")).cpp()];
+  }
+  if (ext === "java") return [(await import("@codemirror/lang-java")).java()];
+  if (ext === "php") return [(await import("@codemirror/lang-php")).php()];
   return [];
 }
 
@@ -69,6 +106,11 @@ export default function CodeEditor({
   const [saving, setSaving] = useState(false);
   const [note, setNote] = useState<string | null>(null);
   const [pending, setPending] = useState<string | null>(null);
+  const [filter, setFilter] = useState("");
+  const [focusTab, setFocusTab] = useState(0);
+  const [visibleLimit, setVisibleLimit] = useState(FILE_PAGE_SIZE);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [quickOpen, setQuickOpen] = useState(false);
   // True when the discard card was raised by a file that arrived late, not by a click just now.
   const [unasked, setUnasked] = useState(false);
   const host = useRef<HTMLDivElement | null>(null);
@@ -85,6 +127,9 @@ export default function CodeEditor({
   const folder = useRef("");
   // Counts folder listings asked for: only the newest answer is shown.
   const listed = useRef(0);
+  const loadingMoreRef = useRef(false);
+  const treeRef = useRef<HTMLUListElement | null>(null);
+  const sentinelRef = useRef<HTMLLIElement | null>(null);
   // A card nobody just asked for leaves focus where it is: the person may be
   // typing in the editor, and the next Space would press the card's button.
   const keep = useCardFocus<HTMLButtonElement>(unasked ? null : pending);
@@ -96,7 +141,30 @@ export default function CodeEditor({
   const list = useCallback((next: CodeFileListing) => {
     folder.current = next.path;
     setListing(next);
+    setFilter("");
+    setFocusTab(0);
+    setVisibleLimit(FILE_PAGE_SIZE);
+    loadingMoreRef.current = false;
+    setLoadingMore(false);
   }, []);
+
+  const { onKeyDown: onTreeKeyDown } = useRovingTabs({
+    orientation: "vertical",
+    onMove: (index) => setFocusTab(index),
+  });
+
+  // Ctrl/Cmd+P opens the file quick-open while the Editor side is mounted.
+  useEffect(() => {
+    function onKey(event: KeyboardEvent) {
+      if (quickOpen) return;
+      if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey) return;
+      if (event.key.toLowerCase() !== "p") return;
+      event.preventDefault();
+      setQuickOpen(true);
+    }
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [quickOpen]);
 
   const browse = useCallback(
     async (to: string) => {
@@ -163,8 +231,13 @@ export default function CodeEditor({
     opened.current += 1;
     root.current = got.root;
     crlf.current = usesCrlf(text);
+    // Disk text as the editor holds it (LF). A draft for this path from a prior
+    // session comes back as the open text when it differs.
+    const disk = EditorState.create({ doc: text }).doc.toString();
+    const draft = readEditorDraft();
+    const restore = draft && draft.path === file && draft.text !== disk ? draft.text : null;
     const state = EditorState.create({
-      doc: text,
+      doc: restore ?? text,
       extensions: [
         lineNumbers(),
         history(),
@@ -172,10 +245,15 @@ export default function CodeEditor({
         highlightActiveLine(),
         indentOnInput(),
         bracketMatching(),
+        closeBrackets(),
+        search(),
+        highlightSelectionMatches(),
         syntaxHighlighting(HIGHLIGHT),
         keymap.of([
           { key: "Mod-s", preventDefault: true, run: () => (saveRef.current(), true) },
           indentWithTab,
+          ...closeBracketsKeymap,
+          ...searchKeymap,
           ...defaultKeymap,
           ...historyKeymap,
         ]),
@@ -186,12 +264,12 @@ export default function CodeEditor({
         ...language,
       ],
     });
-    // The editor joins lines with LF, whatever the file uses.
-    saved.current = state.doc.toString();
+    saved.current = disk;
     if (host.current) view.current = new EditorView({ state, parent: host.current });
     else stash.current = state;
     setPath(file);
-    setDirty(false);
+    setDirty(restore !== null);
+    if (restore !== null) setNote(EDITOR_DRAFT_RESTORED);
   }, []);
 
   /** `discard` is true when the person chose to throw the open file's edits
@@ -212,6 +290,7 @@ export default function CodeEditor({
         setPending(file);
         return false;
       }
+      if (discard) clearEditorDraft();
       show(got, language);
       return true;
     } catch (err) {
@@ -277,7 +356,12 @@ export default function CodeEditor({
       // Another file may have been opened since; its unsaved mark is its own.
       if (at === opened.current) {
         saved.current = body;
-        setDirty(docText() !== body);
+        const still = docText() !== body;
+        setDirty(still);
+        clearEditorDraft();
+        // Update the shared flag now so a close-prompt Save can finish without
+        // waiting for the React effect.
+        setEditorDirty(still, still ? file : null);
       }
       setNote(`Saved ${file}.`);
     } catch (err) {
@@ -291,36 +375,190 @@ export default function CodeEditor({
     saveRef.current = () => void save();
   });
 
+  // Shared dirty flag for the window-close prompt, and a localStorage draft for restart.
+  useEffect(() => {
+    setEditorDirty(dirty, dirty ? path : null);
+    if (dirty && path) {
+      const text = docText();
+      if (text !== null) writeEditorDraft({ path, text, saved: saved.current, root: root.current });
+    }
+  }, [dirty, path, docText]);
+
+  useEffect(() => {
+    registerEditorCloseHandlers({
+      save: () => save(),
+      // The window is closing: drop the draft and the dirty mark. No need to
+      // rewrite the editor buffer.
+      discard: () => {
+        setDirty(false);
+        clearEditorDraft();
+        setEditorDirty(false, null);
+      },
+    });
+    return () => registerEditorCloseHandlers(null);
+  });
+
   const entries = Array.isArray(listing?.entries) ? listing.entries : [];
+  const shown = filterEntries(entries, filter);
+  const shownCount = shown.length;
+  const rendered = shown.slice(0, visibleLimit);
+  const hasMore = visibleLimit < shownCount || Boolean(listing?.more);
+  const crumbs = folderCrumbs(listing?.path ?? "");
+  const focusAt = rendered.length === 0 ? 0 : Math.min(focusTab, rendered.length - 1);
+
+  const loadMore = useCallback(async () => {
+    if (visibleLimit < shownCount) {
+      setVisibleLimit((n) => n + FILE_PAGE_SIZE);
+      return;
+    }
+    if (!listing?.more || loadingMoreRef.current) return;
+    loadingMoreRef.current = true;
+    setLoadingMore(true);
+    const ask = listed.current;
+    const at = listing.path;
+    const offset = listing.entries.length;
+    try {
+      const next = await codeFilesList(at, offset);
+      if (ask !== listed.current) return;
+      setListing((prev) => {
+        if (!prev || prev.path !== at) return prev;
+        const seen = new Set(prev.entries.map((item) => item.path));
+        const merged = [...prev.entries];
+        for (const item of next.entries) {
+          if (!seen.has(item.path)) {
+            seen.add(item.path);
+            merged.push(item);
+          }
+        }
+        return {
+          path: prev.path,
+          entries: merged,
+          more: next.more,
+          total: next.total ?? prev.total,
+        };
+      });
+      setVisibleLimit((n) => n + Math.max(FILE_PAGE_SIZE, next.entries.length));
+    } catch (err) {
+      if (ask === listed.current) setNote(String(err));
+    } finally {
+      if (ask === listed.current) {
+        loadingMoreRef.current = false;
+        setLoadingMore(false);
+      }
+    }
+  }, [listing, shownCount, visibleLimit]);
+
+  useEffect(() => {
+    const sentinel = sentinelRef.current;
+    const rootEl = treeRef.current;
+    if (!hasMore || !sentinel || !rootEl || typeof IntersectionObserver === "undefined") return;
+    const observer = new IntersectionObserver(
+      (obsEntries) => {
+        if (obsEntries.some((entry) => entry.isIntersecting)) {
+          void loadMore();
+        }
+      },
+      { root: rootEl, rootMargin: "120px" },
+    );
+    observer.observe(sentinel);
+    return () => observer.disconnect();
+  }, [hasMore, loadMore]);
+
+  function onTreeScroll(e: UIEvent<HTMLUListElement>) {
+    if (!hasMore) return;
+    const el = e.currentTarget;
+    if (el.scrollTop + el.clientHeight >= el.scrollHeight - 80) {
+      void loadMore();
+    }
+  }
 
   return (
     <div className="code-editor">
       <h3>{EDITOR_TITLE}</h3>
       <div className="code-split">
-        <ul className="rows code-tree" aria-label="Project files">
-          {listing && listing.path !== "" && (
-            <li>
-              <button type="button" className="code-file quiet" onClick={() => void browse(parentOf(listing.path))}>
-                ../ <span className="note">(up from {listing.path})</span>
-              </button>
-            </li>
-          )}
-          {entries.map((e) => (
-            <li key={e.path}>
-              <button
-                type="button"
-                className={`code-file quiet${e.dir ? " is-dir" : ""}`}
-                aria-pressed={!e.dir && e.path === path}
-                onClick={() => (e.dir ? void browse(e.path) : pick(e.path))}
-              >
-                {e.dir ? `${e.name}/` : e.name}
-              </button>
-            </li>
-          ))}
-          {listing === null && !note && <li className="note">Loading files…</li>}
-          {listing && entries.length === 0 && <li className="note">No files in this folder.</li>}
-          {listing?.more && <li className="note">This folder has more entries than this list shows.</li>}
-        </ul>
+        <div className="code-browser">
+          <nav className="code-crumbs" aria-label={FILE_CRUMBS_LABEL}>
+            {crumbs.map((crumb, i) => (
+              <span key={crumb.path || "root"} className="code-crumb">
+                {i > 0 && <span className="code-crumb-sep" aria-hidden="true">/</span>}
+                <button
+                  type="button"
+                  className="quiet"
+                  aria-current={i === crumbs.length - 1 ? "location" : undefined}
+                  disabled={i === crumbs.length - 1}
+                  onClick={() => void browse(crumb.path)}
+                >
+                  {crumb.label}
+                </button>
+              </span>
+            ))}
+          </nav>
+          <input
+            className="code-file-filter"
+            type="search"
+            aria-label={FILE_FILTER_LABEL}
+            placeholder={FILE_FILTER_LABEL}
+            value={filter}
+            onChange={(e) => {
+              setFilter(e.target.value);
+              setFocusTab(0);
+              setVisibleLimit(FILE_PAGE_SIZE);
+            }}
+          />
+          <ul
+            ref={treeRef}
+            className="rows code-tree"
+            role="tablist"
+            aria-orientation="vertical"
+            aria-label={FILE_TREE_LABEL}
+            onKeyDown={onTreeKeyDown}
+            onScroll={onTreeScroll}
+          >
+            {rendered.map((e, i) => (
+              <li key={e.path} role="presentation">
+                <button
+                  type="button"
+                  role="tab"
+                  tabIndex={i === focusAt ? 0 : -1}
+                  className={`code-file quiet${e.dir ? " is-dir" : ""}`}
+                  aria-selected={!e.dir && e.path === path}
+                  onFocus={() => setFocusTab(i)}
+                  onClick={() => (e.dir ? void browse(e.path) : pick(e.path))}
+                  onKeyDown={(event) => {
+                    if (event.key !== "Enter" && event.key !== " ") return;
+                    event.preventDefault();
+                    if (e.dir) void browse(e.path);
+                    else pick(e.path);
+                  }}
+                >
+                  {e.dir ? `${e.name}/` : e.name}
+                </button>
+              </li>
+            ))}
+            {listing === null && !note && <li className="note">Loading files…</li>}
+            {listing && entries.length === 0 && <li className="note">No files in this folder.</li>}
+            {listing && entries.length > 0 && shown.length === 0 && (
+              <li className="note">No files match this filter.</li>
+            )}
+            {hasMore && (
+              <li ref={sentinelRef} className="note" role="presentation">
+                <span>
+                  {listing?.total !== undefined
+                    ? `Showing ${rendered.length} of ${listing.total}`
+                    : `Showing ${rendered.length}+`}
+                </span>{" "}
+                <button
+                  type="button"
+                  className="quiet"
+                  disabled={loadingMore}
+                  onClick={() => void loadMore()}
+                >
+                  {loadingMore ? "Loading…" : "Load more"}
+                </button>
+              </li>
+            )}
+          </ul>
+        </div>
         <div className="code-editor-pane">
           {path !== null && (
             <div className="code-editor-bar">
@@ -357,6 +595,17 @@ export default function CodeEditor({
           <div ref={host} className="code-editor-host" hidden={path === null} />
         </div>
       </div>
+      {quickOpen && (
+        <QuickOpen
+          onClose={() => setQuickOpen(false)}
+          onPick={(file) => {
+            const slash = file.lastIndexOf("/");
+            const folder = slash < 0 ? "" : file.slice(0, slash);
+            if (folder !== listing?.path) void browse(folder);
+            pick(file);
+          }}
+        />
+      )}
     </div>
   );
 }

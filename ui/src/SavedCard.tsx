@@ -1,4 +1,5 @@
 import { openSaved, revealSaved, type SavedFile } from "./api";
+import { copyText } from "./features/clipboard/copyText";
 import { StatusLine, useNote } from "./ui";
 
 /** A chat export on disk: its name (a click opens it), Open, Show in folder
@@ -16,10 +17,9 @@ export function SavedCard({ saved, onClose }: { saved: SavedFile; onClose?: () =
   }
 
   async function copy() {
-    try {
-      await navigator.clipboard.writeText(saved.path);
+    if (await copyText(saved.path)) {
       ok("Copied the file's path.");
-    } catch {
+    } else {
       fail("Couldn't copy the path.");
     }
   }

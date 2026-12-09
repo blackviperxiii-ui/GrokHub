@@ -227,6 +227,55 @@ pub(crate) async fn install_library_pack(
         .await?
 }
 
+/// Unified Skills & Knowledge Packs store catalog. Desktop only.
+#[tauri::command]
+pub(crate) async fn get_store_catalog(
+    state: State<'_, ShellState>,
+) -> Result<skills::StoreCatalogPage, String> {
+    let (dir, workspace) = (state.config_dir.clone(), workspace(&state));
+    let home = nyx_core::user_home();
+    off_main(move || skills::store_catalog(&dir, &workspace, home.as_deref())).await
+}
+
+/// One-tap install or update of a verified store catalog item. Desktop only.
+#[tauri::command]
+pub(crate) async fn install_store_item(
+    state: State<'_, ShellState>,
+    id: String,
+) -> Result<skills::StoreActionOutcome, String> {
+    let (dir, workspace) = (state.config_dir.clone(), workspace(&state));
+    let home = nyx_core::user_home();
+    off_main(move || skills::store_install_or_update(&dir, &workspace, home.as_deref(), &id))
+        .await?
+}
+
+/// One-click rollback of a store skill, skill pack, or knowledge pack. Desktop only.
+#[tauri::command]
+pub(crate) async fn rollback_store_item(
+    state: State<'_, ShellState>,
+    id: String,
+) -> Result<skills::StoreActionOutcome, String> {
+    let (dir, workspace) = (state.config_dir.clone(), workspace(&state));
+    let home = nyx_core::user_home();
+    off_main(move || {
+        skills::store_rollback(&dir, &workspace, home.as_deref(), &id, || {
+            nyx_agent::harness::UndoAsk::from_click()
+        })
+    })
+    .await?
+}
+
+/// One-click remove/archive of an installed store item. Desktop only.
+#[tauri::command]
+pub(crate) async fn remove_store_item(
+    state: State<'_, ShellState>,
+    id: String,
+) -> Result<skills::StoreActionOutcome, String> {
+    let (dir, workspace) = (state.config_dir.clone(), workspace(&state));
+    let home = nyx_core::user_home();
+    off_main(move || skills::store_remove(&dir, &workspace, home.as_deref(), &id)).await?
+}
+
 /// Preview a `loadout://skill/install?identifier=` target (source + destination).
 #[tauri::command]
 pub(crate) async fn preview_skill_install(

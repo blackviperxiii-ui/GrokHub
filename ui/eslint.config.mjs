@@ -64,10 +64,22 @@ export default [
       "no-restricted-imports": [
         "error",
         {
+          paths: [
+            {
+              name: "lucide-react",
+              importNames: ["default", "*"],
+              message:
+                "Use named imports only: import { Copy } from 'lucide-react'. No default, star, or string lookup.",
+            },
+          ],
           patterns: [
             {
               group: ["@tauri-apps/api", "@tauri-apps/api/*"],
               message: "Use ./transport (or ./api) instead of importing @tauri-apps/api/* directly.",
+            },
+            {
+              group: ["lucide-react/*"],
+              message: "Import icons by name from 'lucide-react', not deep paths.",
             },
           ],
         },

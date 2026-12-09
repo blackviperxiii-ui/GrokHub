@@ -112,6 +112,7 @@ const GUARDED: &[(&str, usize, &str)] = &[
     ("src-tauri/src/shell_update.rs", 1, "shell self-update release list: guard_quiet + public_only; the plugin's check and download refuse first (offline::refuse)"),
     ("src-tauri/src/local_engine.rs", 2, "engine and HF downloads: runtime_download_url_ok, download_engine and model_download::download refuse while on"),
     ("src-tauri/src/model_library.rs", 1, "Local AI Hugging Face GGUF search and file list: offline::refuse first, then public_only, no redirects"),
+    ("src-tauri/src/skills.rs", 1, "Store catalog item download: github_download_url_ok + guard_quiet on every hop, public_only, no redirects"),
     ("crates/nyx-agent/src/vstack_sync.rs", 1, "runtime upstream vstack skills sync: offline::refuse + github host allowlist + guard_quiet on every hop, public_only"),
     // On-device model (loopback only).
     ("crates/nyx-agent/src/route/local_http.rs", 2, "llama-server chat and the /props context-window read, both loopback only"),
@@ -128,7 +129,9 @@ const GUARDED: &[(&str, usize, &str)] = &[
     ("crates/nyx-hub/src/node_client.rs", 1, "`node` companion dials only the app's companion host at a private number address (host_address refuses public ones), so Offline only never blocks it and it never leaves the LAN"),
     ("src-tauri/src/remote.rs", 3, "UDP connect to TEST-NET-1 to read the LAN address (sends nothing), an empty TCP connect to its own web access server to wake its worker pool, and a loopback TCP connect that forwards browser companion requests to the local Companions host"),
     ("src-tauri/src/remote_tls.rs", 1, "Web access TLS front proxies to its own loopback server"),
+    ("crates/nyx-hub/src/tls.rs", 1, "nyx-hub TLS front proxies decrypted LAN/Tailscale connections to its own loopback inner server"),
     ("src-tauri/src/hub_join.rs", 1, "Join another computer: pairs with and sends the machine card to a hub on this network or this computer only (number address checked before every call), no redirects"),
+    ("crates/nyx-core/src/fleet_lan.rs", 1, "default_route_ip binds an ephemeral UDP socket to read the local interface IP via TEST-NET-1 (sends nothing); mDNS discovery stays on link-local LAN"),
     // Game companions: loopback game clients only (game-data paths are not changed).
     ("crates/nyx-core/src/game_watch_league.rs", 1, "League live client API on 127.0.0.1 (facade agent, loopback-only resolver)"),
     ("crates/nyx-core/src/game_watch_rl.rs", 1, "Rocket League Stats API on 127.0.0.1, read only"),
@@ -143,6 +146,7 @@ const GUARDED: &[(&str, usize, &str)] = &[
     ("crates/nyx-agent/src/file_checkpoint.rs", 1, "/rewind snapshot's list of git verbs that change the working tree"),
     ("crates/nyx-agent/src/drive.rs", 1, "tool label word list (\"fetch\" for fetch_page)"),
     ("crates/nyx-agent/src/harness/rails.rs", 1, "fetcher command word list (`\"fetch\"` in FETCHERS)"),
+    ("crates/nyx-agent/src/tools/pc_scope.rs", 3, "Chat shell scope's git and gh read-verb lists (`\"clone\"`, `\"ls-remote\"`)"),
     ("crates/nyx-agent/src/mcp/rpc.rs", 1, "read-only MCP tool verb list (`\"fetch\"` in READ_VERBS)"),
     ("crates/nyx-agent/src/route/intent.rs", 2, "intent keyword word list (`\"fetch\"` and `\"pull\"`)"),
     ("crates/nyx-agent/src/post_check.rs", 1, "unread-card phrase check (`\"pull\"` + `\"request\"`)"),

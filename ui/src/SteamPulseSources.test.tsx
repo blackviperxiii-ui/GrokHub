@@ -118,4 +118,20 @@ describe("SteamPulseSources", () => {
     await screen.findByRole("switch", { name: WISHLIST_LABEL });
     expect(screen.queryByRole("group", { name: "Steam account" })).toBeNull();
   });
+
+  it("shows status--error and a quiet Try again button on load error, and marks secondary actions quiet", async () => {
+    api.getSteamPulse
+      .mockRejectedValueOnce("Steam config unreadable.")
+      .mockResolvedValueOnce(base({ wishlistOn: true, hasId: true }));
+    render(<SteamPulseSources />);
+    const status = await screen.findByRole("status");
+    expect(status).toHaveClass("status", "status--error");
+    expect(status).toHaveTextContent("Steam config unreadable.");
+    const retry = screen.getByRole("button", { name: "Try again" });
+    expect(retry).toHaveClass("quiet");
+    await userEvent.click(retry);
+    expect(await screen.findByRole("group", { name: "Steam account" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Check now" })).toHaveClass("quiet");
+    expect(screen.getByRole("button", { name: "Forget" })).toHaveClass("quiet");
+  });
 });

@@ -27,6 +27,7 @@ import {
   type TodoState,
 } from "./api";
 import { CodeShip } from "./CodeShip";
+import { startPoll } from "./features/poll/startPoll";
 import { StatusTracker, statusFromWork } from "./Progress";
 import { TaskDetailWindow } from "./TaskDetail";
 import { inShell } from "./transport";
@@ -39,6 +40,8 @@ export const POLL_MS = 2000;
 /** A live panel reads when it is told of a change; this read is for a change
  * it was never told of. */
 export const LIVE_FALLBACK_MS = 15000;
+
+export const AGENTS_LEDE = "Background jobs and to-dos for the open chat.";
 
 export const AGENTS_NO_CHAT =
   "No chat open yet. Send a message in Chat, and its to-dos and background tasks show up here.";
@@ -586,7 +589,6 @@ export function Agents({
     let gone = false;
     let asked = 0;
     function read() {
-      if (document.hidden) return;
       const mine = ++asked;
       getQueue(id).then(
         (next) => {
@@ -600,12 +602,10 @@ export function Agents({
       );
     }
     read();
-    const timer = window.setInterval(read, POLL_MS);
-    document.addEventListener("visibilitychange", read);
+    const stopPoll = startPoll(read, { intervalMs: POLL_MS });
     return () => {
       gone = true;
-      window.clearInterval(timer);
-      document.removeEventListener("visibilitychange", read);
+      stopPoll();
     };
   }, [conversationId, active, live]);
 
@@ -617,7 +617,7 @@ export function Agents({
     let stop: (() => void) | undefined;
     let stopGap: (() => void) | undefined;
     function read() {
-      if (dropped || document.hidden) return;
+      if (dropped) return;
       // Reads can overlap; only the answer to the newest one is shown.
       const mine = ++asked;
       getQueue(id).then(
@@ -652,14 +652,12 @@ export function Agents({
       },
       () => {},
     );
-    const timer = window.setInterval(read, LIVE_FALLBACK_MS);
-    document.addEventListener("visibilitychange", read);
+    const stopPoll = startPoll(read, { intervalMs: LIVE_FALLBACK_MS });
     return () => {
       dropped = true;
       stop?.();
       stopGap?.();
-      window.clearInterval(timer);
-      document.removeEventListener("visibilitychange", read);
+      stopPoll();
     };
   }, [conversationId, active, live]);
 
@@ -905,6 +903,16 @@ export function Agents({
   const hubTitle = onOpenChat ? "Tasks" : "Helpers and commands";
 
   const shownTask = detail ? tasks.find((task) => task.id === detail) : undefined;
+  const stopAllButton = running > 0 && (
+    <button
+      type="button"
+      className="danger"
+      disabled={busy !== null}
+      onClick={() => void stop()}
+    >
+      {busy === "*" ? "Stopping…" : "Stop all"}
+    </button>
+  );
 
   function run(job: QueuedJob) {
     const key = jobKey(job);
@@ -917,40 +925,20 @@ export function Agents({
       ref={section}
       className={onOpenChat ? "page-shell agents" : "page-shell agents helpers-panel"}
       data-layout-shell="true"
-      aria-label={onOpenChat ? "Agents" : "Helpers"}
+      aria-label={onOpenChat ? "Running now" : "Helpers"}
     >
       {onOpenChat ? (
         <div className="agents-head">
-          <PageHead title="Agents">Background jobs and to-dos for the open chat.</PageHead>
+          <PageHead title="Running now">{AGENTS_LEDE}</PageHead>
           <div className="agents-toolbar">
             <button type="button" className="wb-primary-btn" disabled={!conversationId} onClick={onOpenChat}>
               Open chat
             </button>
-            {running > 0 && (
-              <button
-                type="button"
-                className="danger"
-                disabled={busy !== null}
-                onClick={() => void stop()}
-              >
-                {busy === "*" ? "Stopping…" : "Stop all"}
-              </button>
-            )}
+            {stopAllButton}
           </div>
         </div>
       ) : (
-        running > 0 && (
-          <div className="card-buttons">
-            <button
-              type="button"
-              className="danger"
-              disabled={busy !== null}
-              onClick={() => void stop()}
-            >
-              {busy === "*" ? "Stopping…" : "Stop all"}
-            </button>
-          </div>
-        )
+        running > 0 && <div className="card-buttons">{stopAllButton}</div>
       )}
       {!onOpenChat && <p className="note">{TASKS_NOTE}</p>}
       {note && (

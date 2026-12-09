@@ -487,6 +487,225 @@ pub fn parse_wikipedia_opensearch(body: &str, max: usize) -> Vec<WebHit> {
         .collect()
 }
 
+/// Brave Search HTML (keyless).
+pub fn brave_html_url(query: &str) -> String {
+    format!("https://search.brave.com/search?q={}", query_value(query))
+}
+
+/// Parse Brave Search HTML result cards (`snippet` / `title` anchors).
+pub fn parse_brave_html(body: &str, max: usize) -> Vec<WebHit> {
+    parse_marked_https_results(
+        body,
+        max,
+        &["search.brave.com", "brave.com", "cdn.search.brave.com"],
+        Some("snippet"),
+    )
+}
+
+/// Startpage HTML (keyless).
+pub fn startpage_html_url(query: &str) -> String {
+    format!(
+        "https://www.startpage.com/sp/search?query={}",
+        query_value(query)
+    )
+}
+
+/// Parse Startpage result rows (`w-gl__result-title` or plain https titles).
+pub fn parse_startpage_html(body: &str, max: usize) -> Vec<WebHit> {
+    parse_marked_https_results(
+        body,
+        max,
+        &["startpage.com", "www.startpage.com", "startpage.com"],
+        Some("w-gl__description"),
+    )
+}
+
+/// Mojeek HTML (keyless).
+pub fn mojeek_html_url(query: &str) -> String {
+    format!("https://www.mojeek.com/search?q={}", query_value(query))
+}
+
+/// Parse Mojeek result titles (`a.title` / https links).
+pub fn parse_mojeek_html(body: &str, max: usize) -> Vec<WebHit> {
+    parse_marked_https_results(
+        body,
+        max,
+        &["mojeek.com", "www.mojeek.com"],
+        Some("s"),
+    )
+}
+
+/// Bing HTML (keyless).
+pub fn bing_html_url(query: &str) -> String {
+    format!("https://www.bing.com/search?q={}", query_value(query))
+}
+
+/// Parse Bing `b_algo` result rows.
+pub fn parse_bing_html(body: &str, max: usize) -> Vec<WebHit> {
+    let mut out: Vec<WebHit> = Vec::new();
+    let mut rest = body;
+    while out.len() < max {
+        let Some(at) = rest.find("b_algo") else {
+            break;
+        };
+        rest = &rest[at..];
+        let window_end = rest[1..]
+            .find("b_algo")
+            .map(|i| i + 1)
+            .unwrap_or(rest.len().min(6_000));
+        let window = &rest[..window_end];
+        rest = &rest[window_end.min(rest.len())..];
+        let Some(href_at) = window.find("<a") else {
+            continue;
+        };
+        let tag_rest = &window[href_at..];
+        let Some(tag_end) = tag_rest.find('>') else {
+            continue;
+        };
+        let tag = &tag_rest[..=tag_end];
+        let Some(url) = html_attr(tag, "href").filter(|u| http_url(u) && !bing_nav_url(u)) else {
+            continue;
+        };
+        let after = &tag_rest[tag_end + 1..];
+        let Some(close) = after.find("</a>") else {
+            continue;
+        };
+        let title = one_line(&decode_entities(&strip_tags(&after[..close])), 200);
+        if title.is_empty() || out.iter().any(|h| h.url == url) {
+            continue;
+        }
+        let snippet = window
+            .find("b_caption")
+            .or_else(|| window.find("<p"))
+            .and_then(|s| {
+                let body = &window[s..];
+                let gt = body.find('>')?;
+                let text = &body[gt + 1..];
+                let end = text
+                    .find("</p>")
+                    .or_else(|| text.find("</div>"))
+                    .unwrap_or(text.len().min(400));
+                Some(one_line(&decode_entities(&strip_tags(&text[..end])), 400))
+            })
+            .unwrap_or_default();
+        out.push(WebHit {
+            title,
+            url,
+            snippet,
+        });
+    }
+    if out.is_empty() {
+        return parse_marked_https_results(
+            body,
+            max,
+            &["bing.com", "www.bing.com", "microsoft.com"],
+            Some("b_caption"),
+        );
+    }
+    out
+}
+
+/// A public SearXNG HTML search URL (no `format=json`; most publics disable JSON).
+pub fn public_searxng_html_url(base: &str, query: &str) -> String {
+    let base = base.trim_end_matches('/');
+    format!("{base}/search?q={}", query_value(query))
+}
+
+/// Public instances tried when the free chain needs another whole-web index.
+/// Flaky by nature; a block is remembered like any other source.
+pub const PUBLIC_SEARXNG_BASES: &[&str] = &[
+    "https://searx.be",
+    "https://search.ononoki.org",
+];
+
+/// Parse SearXNG HTML result articles (`article` / `result` with an https title).
+pub fn parse_searxng_html(body: &str, max: usize) -> Vec<WebHit> {
+    parse_marked_https_results(
+        body,
+        max,
+        &[
+            "searx.be",
+            "search.ononoki.org",
+            "searx.space",
+            "searxng.org",
+        ],
+        Some("content"),
+    )
+}
+
+fn bing_nav_url(url: &str) -> bool {
+    let host = crate::pulse::source_host(url).unwrap_or_default();
+    host == "bing.com"
+        || host == "www.bing.com"
+        || host == "microsoft.com"
+        || host.ends_with(".bing.com")
+        || url.contains("go.microsoft.com")
+}
+
+/// Collect https result anchors, skipping the search host itself. Optional
+/// `snippet_mark` is a class/id fragment that often sits under each hit.
+fn parse_marked_https_results(
+    body: &str,
+    max: usize,
+    skip_hosts: &[&str],
+    snippet_mark: Option<&str>,
+) -> Vec<WebHit> {
+    let mut out: Vec<WebHit> = Vec::new();
+    let mut rest = body;
+    while out.len() < max {
+        let Some(at) = rest.find("<a") else {
+            break;
+        };
+        rest = &rest[at..];
+        let Some(tag_end) = rest.find('>') else {
+            break;
+        };
+        let tag = &rest[..=tag_end];
+        rest = &rest[tag_end + 1..];
+        let Some(close) = rest.find("</a>") else {
+            break;
+        };
+        let title_raw = &rest[..close];
+        rest = &rest[close + 4..];
+        let Some(href) = html_attr(tag, "href") else {
+            continue;
+        };
+        if !http_url(&href) {
+            continue;
+        }
+        let Some(host) = crate::pulse::source_host(&href) else {
+            continue;
+        };
+        if skip_hosts.iter().any(|s| host == *s || host.ends_with(&format!(".{s}"))) {
+            continue;
+        }
+        let title = one_line(&decode_entities(&strip_tags(title_raw)), 200);
+        if title.is_empty() || title.len() < 3 || out.iter().any(|h| h.url == href) {
+            continue;
+        }
+        let window = rest.get(..3_000).unwrap_or(rest);
+        let window = &window[..window.find("<a").unwrap_or(window.len())];
+        let snippet = snippet_mark
+            .and_then(|mark| {
+                let at = window.to_ascii_lowercase().find(&mark.to_ascii_lowercase())?;
+                let after = &window[at..];
+                let gt = after.find('>')?;
+                let text = &after[gt + 1..];
+                let end = text
+                    .find('<')
+                    .unwrap_or(text.len().min(400));
+                Some(one_line(&decode_entities(&strip_tags(&text[..end])), 400))
+            })
+            .unwrap_or_default();
+        out.push(WebHit {
+            title,
+            url: href,
+            snippet,
+        });
+    }
+    out
+}
+
 /// A search reply that is a block, not an answer: rate limited or forbidden,
 /// a challenge or captcha page, DuckDuckGo's anomaly page, or an empty 200.
 /// A page that still has result links is never a block.
@@ -495,7 +714,12 @@ pub fn search_blocked(status: u16, body: &str) -> bool {
         return true;
     }
     let lower = body.to_ascii_lowercase();
-    let has_results = lower.contains("result-link") || lower.contains("result__a");
+    let has_results = lower.contains("result-link")
+        || lower.contains("result__a")
+        || lower.contains("b_algo")
+        || lower.contains("w-gl__result")
+        || lower.contains("snippet-description")
+        || lower.contains("class=\"result\"");
     let challenge = !has_results
         && (duckduckgo_lite_blocked(body)
             || [
@@ -504,6 +728,8 @@ pub fn search_blocked(status: u16, body: &str) -> bool {
                 "hcaptcha",
                 "challenge-platform",
                 "cf-chl",
+                "enable javascript",
+                "are you a human",
             ]
             .iter()
             .any(|m| lower.contains(m)));
@@ -2745,6 +2971,42 @@ mod tests {
         assert_eq!(hits[1].url, "https://en.wikipedia.org/wiki/Rust");
         assert!(parse_wikipedia_opensearch("not json", 8).is_empty());
         assert!(parse_wikipedia_opensearch(r#"["q",[],[],[]]"#, 8).is_empty());
+    }
+
+    #[test]
+    fn free_fallback_html_parsers_read_title_url_and_snippet() {
+        let brave = parse_brave_html(
+            r#"<a href="https://support.microsoft.com/audio">Distorted audio</a>
+            <div class="snippet">Check the sample rate.</div>"#,
+            4,
+        );
+        assert_eq!(brave.len(), 1, "{brave:?}");
+        assert_eq!(brave[0].url, "https://support.microsoft.com/audio");
+        assert_eq!(brave[0].title, "Distorted audio");
+        let bing = parse_bing_html(
+            r#"<li class="b_algo"><h2><a href="https://learn.microsoft.com/sound">Sound tips</a></h2>
+            <div class="b_caption"><p>Fix crackling headphones.</p></div></li>"#,
+            4,
+        );
+        assert_eq!(bing.len(), 1, "{bing:?}");
+        assert_eq!(bing[0].url, "https://learn.microsoft.com/sound");
+        assert_eq!(
+            brave_html_url("q"),
+            "https://search.brave.com/search?q=q"
+        );
+        assert_eq!(
+            bing_html_url("q"),
+            "https://www.bing.com/search?q=q"
+        );
+        assert_eq!(
+            startpage_html_url("q"),
+            "https://www.startpage.com/sp/search?query=q"
+        );
+        assert_eq!(mojeek_html_url("q"), "https://www.mojeek.com/search?q=q");
+        assert_eq!(
+            public_searxng_html_url("https://searx.be", "q"),
+            "https://searx.be/search?q=q"
+        );
     }
 
     #[test]

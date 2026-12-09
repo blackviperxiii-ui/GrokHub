@@ -44,7 +44,8 @@ pub struct DraftStep {
     pub touches: Vec<PathBuf>,
     /// What the step does, in plain words, for the card.
     pub plain: String,
-    /// The OS will show its own password prompt (polkit or UAC). The user types it.
+    /// The OS will show its own password prompt (polkit, UAC, or macOS admin).
+    /// The user types it.
     pub elevated: bool,
 }
 
@@ -201,6 +202,14 @@ impl FixPlan {
             }
         }
         all
+    }
+
+    /// Stable id for `repair_apply { plan_id }`. Network findings share one plan.
+    pub fn plan_id(&self) -> &'static str {
+        match self.finding.probe {
+            ProbeId::NetworkLinks | ProbeId::Dns | ProbeId::NetTest => "network",
+            other => other.key(),
+        }
     }
 }
 
@@ -406,6 +415,7 @@ const CLEAN_FILES: &[&[&str]] = &[
     &["dnf", "clean"],
     &["yum", "clean"],
     &["zypper", "clean"],
+    &["brew", "cleanup"],
     &["journalctl", "--vacuum*"],
     &["cleanmgr"],
     &["clear-recyclebin"],
@@ -545,13 +555,11 @@ fn disables_boot_critical(words: &[String]) -> bool {
         || (has_seq(words, &["sc", "config"]) && words.iter().any(|w| w == "disabled"))
 }
 
-/// Run `command` with the OS's own admin prompt in front of it: polkit's
-/// `pkexec` on Linux, a UAC `RunAs` on Windows. The user types the password.
-pub fn elevate(os: Os, command: &str) -> String {
-    match os {
-        Os::Linux => format!("pkexec {command}"),
-        Os::Windows => format!("Start-Process powershell -Verb RunAs -Wait -ArgumentList '-NoProfile -Command {command}'"),
-    }
+/// Mark `command` as needing the OS admin prompt. The raw command is kept;
+/// [`super::elevate::run`] shows the prompt when the step runs (pkexec /
+/// UAC / osascript). Callers still chain [`.elevated()`](DraftStep::elevated).
+pub fn elevate(_os: Os, command: &str) -> String {
+    command.to_string()
 }
 
 /// A name from probe output that is safe to put on a command line.
@@ -639,6 +647,22 @@ fn plan_for(f: &Finding, os: Os, has_bin: &dyn Fn(&str) -> bool) -> Option<FixPl
                     "systemctl restart systemd-networkd",
                     "Restart the part that connects you to the network.",
                 ),
+                Os::Mac if dns_only => DraftStep::new(
+                    elevate(
+                        os,
+                        "dscacheutil -flushcache; killall -HUP mDNSResponder",
+                    ),
+                    "Clear the list of website addresses and restart the part that looks them up.",
+                )
+                .elevated(),
+                Os::Mac => DraftStep::new(
+                    elevate(
+                        os,
+                        "networksetup -setairportpower Wi-Fi off; networksetup -setairportpower Wi-Fi on",
+                    ),
+                    "Turn Wi-Fi off and on again.",
+                )
+                .elevated(),
             };
             let what = if dns_only {
                 "I'll clear the list of website addresses your computer remembers, so it looks them up fresh."
@@ -686,6 +710,16 @@ fn plan_for(f: &Finding, os: Os, has_bin: &dyn Fn(&str) -> bool) -> Option<FixPl
                     ),
                 )
                 .elevated()],
+                Os::Mac => names
+                    .iter()
+                    .map(|n| {
+                        DraftStep::new(
+                            elevate(os, &format!("launchctl kickstart -k system/{n}")),
+                            format!("Restart the background service {n}."),
+                        )
+                        .elevated()
+                    })
+                    .collect(),
             };
             let shown: Vec<&str> = names
                 .iter()
@@ -727,6 +761,14 @@ fn plan_for(f: &Finding, os: Os, has_bin: &dyn Fn(&str) -> bool) -> Option<FixPl
                     )
                     .elevated()
                 }
+                Os::Mac if has_bin("brew") => DraftStep::new(
+                    "brew cleanup",
+                    "Delete old copies of app installers Homebrew kept after updates.",
+                ),
+                Os::Mac => DraftStep::new(
+                    "rm -rf \"${TMPDIR:-/tmp}/\"*",
+                    "Delete the temporary files apps left behind.",
+                ),
             };
             plan(
                 "I'll delete files your computer doesn't need to run anything, to free up space.",

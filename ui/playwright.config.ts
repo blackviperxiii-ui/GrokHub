@@ -1,0 +1,36 @@
+import { defineConfig, devices } from "@playwright/test";
+
+/** Local-only WebKit smoke, axe, and screenshot baselines (Order 0.171). */
+export default defineConfig({
+  testDir: "./e2e/pw",
+  fullyParallel: false,
+  forbidOnly: !!process.env.CI,
+  retries: 0,
+  workers: 1,
+  reporter: "list",
+  timeout: 90_000,
+  expect: {
+    toHaveScreenshot: {
+      maxDiffPixelRatio: 0.02,
+      animations: "disabled",
+    },
+  },
+  use: {
+    baseURL: "http://127.0.0.1:5188",
+    trace: "off",
+    screenshot: "off",
+    video: "off",
+  },
+  projects: [
+    {
+      name: "webkit",
+      use: { ...devices["Desktop Safari"] },
+    },
+  ],
+  webServer: {
+    command: "node node_modules/vite/bin/vite.js --host 127.0.0.1 --port 5188 --strictPort",
+    url: "http://127.0.0.1:5188",
+    reuseExistingServer: !process.env.CI,
+    timeout: 120_000,
+  },
+});

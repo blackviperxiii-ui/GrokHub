@@ -78,23 +78,144 @@ fn a_read_only_routine_runs_unattended_with_no_model_call() {
 }
 
 #[test]
-fn a_routine_run_from_normal_chat_cannot_use_coding_tools() {
+fn a_routine_run_from_normal_chat_reads_files_but_cannot_use_repo_tools() {
     let dir = temp("chat-scope");
     let r = disk_usage(&dir);
     let stop = || false;
     let session = format!("chat-routine-scope-{}", std::process::id());
     crate::code_guard::set_chat_only(&session, true);
     let report = run_in_session(&spec(&r, &dir, &stop), Some(&session));
+    assert_eq!(report.ended, Ended::Finished);
+    assert_eq!(report.result.as_deref(), Some("The disk is 93% full."));
+
+    // The same file by its full path, as a routine on the user's own PC names it.
+    let full = dir.canonicalize().unwrap().join("usage.txt");
+    let mut by_path = spec(&r, &dir, &stop);
+    by_path
+        .inputs
+        .insert("file".into(), json!(full.to_string_lossy()));
+    let report = run_in_session(&by_path, Some(&session));
+    assert_eq!(report.ended, Ended::Finished);
+
+    let map = routine(json!({
+        "version": 1, "name": "map",
+        "steps": [{ "id": "map", "tool": "repo_map", "args": {} }],
+        "result": "{{map.stdout}}"
+    }));
+    let report = run_in_session(&spec(&map, &dir, &stop), Some(&session));
     assert_eq!(
         report.ended,
         Ended::Stopped {
-            at: "read".into(),
-            why: crate::tools::chat_code_tool_refusal("read_file")
+            at: "map".into(),
+            why: crate::tools::chat_code_tool_refusal("repo_map")
         }
     );
     crate::code_guard::set_chat_only(&session, false);
-    let report = run_in_session(&spec(&r, &dir, &stop), Some(&session));
-    assert_eq!(report.ended, Ended::Finished);
+}
+
+/// Slice 3.7: a Chat-scoped routine runs every file tool and stops on every
+/// Code-only tool by the literal name.
+#[test]
+fn a_chat_routine_runs_each_file_tool_and_stops_on_each_code_only_tool() {
+    let dir = temp("chat-parity");
+    std::fs::write(dir.join("note.txt"), "parity\n").unwrap();
+    let stop = || false;
+    let session = format!("chat-routine-parity-{}", std::process::id());
+    crate::code_guard::set_chat_only(&session, true);
+
+    let file_steps = [
+        (
+            "read-file",
+            "read_file",
+            json!({ "id": "s", "tool": "read_file", "args": { "target_file": "note.txt" } }),
+        ),
+        (
+            "list-dir",
+            "list_dir",
+            json!({ "id": "s", "tool": "list_dir", "args": { "path": "." } }),
+        ),
+        (
+            "grep",
+            "grep",
+            json!({ "id": "s", "tool": "grep", "args": { "path": ".", "pattern": "parity" } }),
+        ),
+        (
+            "glob",
+            "glob",
+            json!({ "id": "s", "tool": "glob", "args": { "path": ".", "pattern": "*.txt" } }),
+        ),
+        (
+            "write",
+            "write",
+            json!({ "id": "s", "tool": "write", "args": { "path": "out.txt", "content": "x\n" } }),
+        ),
+        (
+            "search-replace",
+            "search_replace",
+            json!({
+                "id": "s",
+                "tool": "search_replace",
+                "args": {
+                    "file_path": "note.txt",
+                    "old_string": "parity",
+                    "new_string": "ok"
+                }
+            }),
+        ),
+    ];
+    let yes = Yes::default();
+    for (slug, tool, step) in file_steps {
+        // search_replace needs the seed line; rewrite it each pass.
+        std::fs::write(dir.join("note.txt"), "parity\n").unwrap();
+        let r = routine(json!({
+            "version": 1, "name": slug,
+            "steps": [step],
+            "result": "ok"
+        }));
+        let attended = RunSpec {
+            approve: Some(&yes),
+            ..spec(&r, &dir, &stop)
+        };
+        let report = run_in_session(&attended, Some(&session));
+        assert_eq!(
+            report.ended,
+            Ended::Finished,
+            "{tool}: {}",
+            report.text()
+        );
+    }
+
+    // Offered Code-only tool names (merge_work / ptc are refusal aliases).
+    for (slug, tool) in [
+        ("merge-subagent-work", "merge_subagent_work"),
+        ("board-cards", "board_cards"),
+        ("repo-map", "repo_map"),
+        ("lsp", "lsp"),
+        ("run-tool-script", "run_tool_script"),
+    ] {
+        let r = routine(json!({
+            "version": 1, "name": slug,
+            "steps": [{ "id": "s", "tool": tool, "args": {} }],
+            "result": "{{s.stdout}}"
+        }));
+        let report = run_in_session(&spec(&r, &dir, &stop), Some(&session));
+        assert_eq!(
+            report.ended,
+            Ended::Stopped {
+                at: "s".into(),
+                why: crate::tools::chat_code_tool_refusal(tool)
+            },
+            "{tool}: {}",
+            report.text()
+        );
+    }
+    for alias in ["merge_work", "ptc"] {
+        assert!(
+            crate::tools::is_code_only_tool(alias),
+            "{alias} must stay Code-only"
+        );
+    }
+    crate::code_guard::set_chat_only(&session, false);
 }
 
 #[test]

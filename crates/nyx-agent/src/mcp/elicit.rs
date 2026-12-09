@@ -229,16 +229,7 @@ fn elicit_result(answer: ElicitAnswer) -> Value {
 }
 
 fn ask(server: &str, id: &Value, params: &Value) -> ElicitAnswer {
-    let attended = HOOK.with(|slot| {
-        let ptr = slot.get();
-        if ptr.is_null() {
-            false
-        } else {
-            // SAFETY: the frame lives on this thread's stack for the whole `with_elicit` body.
-            unsafe { (*ptr).attended }
-        }
-    });
-    if !attended {
+    if !attended() {
         return ElicitAnswer::Decline;
     }
     let view = view_for(server, id, params);
@@ -277,6 +268,77 @@ fn ask(server: &str, id: &Value, params: &Value) -> ElicitAnswer {
     })
 }
 
+/// Ask the user to tap one of `options` on the cabin's elicit card. Returns
+/// the label they tapped. `None` when the run is unattended, there is no card,
+/// or the user declines / cancels. `confirm` is marked recommended when it
+/// appears in `options`.
+pub(crate) fn ask_choice(
+    server: &str,
+    message: &str,
+    confirm: &str,
+    options: &[&str],
+) -> Option<String> {
+    if !attended() {
+        return None;
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let wait_id = format!("{server}-choice-{nanos}");
+    let choices: Vec<nyx_core::wire::ElicitChoice> = options
+        .iter()
+        .map(|label| nyx_core::wire::ElicitChoice {
+            label: (*label).to_string(),
+            description: String::new(),
+            recommended: *label == confirm,
+        })
+        .collect();
+    let view = ElicitView {
+        id: wait_id.clone(),
+        server_name: server.to_string(),
+        message: message.to_string(),
+        mode: "form".into(),
+        url: String::new(),
+        elicitation_id: wait_id.clone(),
+        field_name: Some("answer".into()),
+        field_title: "Your answer".into(),
+        secret: false,
+        options: choices,
+    };
+    let emitted = HOOK.with(|slot| {
+        let ptr = slot.get();
+        if ptr.is_null() {
+            false
+        } else {
+            // SAFETY: same stack frame as with_elicit; emit does not re-enter this frame.
+            let (emit_fn, emit_ptr) = unsafe { ((*ptr).emit_fn, (*ptr).emit) };
+            emit_fn(emit_ptr, view);
+            true
+        }
+    });
+    if !emitted {
+        return None;
+    }
+    HOOK.with(|slot| {
+        let ptr = slot.get();
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: same stack frame. The wait callback does not re-enter this frame.
+        let (wait_fn, wait_ptr) = unsafe { ((*ptr).wait_fn, (*ptr).wait) };
+        match wait_fn(wait_ptr, &wait_id) {
+            ElicitAnswer::Accept(content) => content
+                .get("answer")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(str::to_string),
+            _ => None,
+        }
+    })
+}
+
 /// Ask the user for one secret value on the cabin's elicit card (masked
 /// field). `None` when the run is unattended, there is no card, or the user
 /// declines. The value goes straight back to the caller: it is never logged.
@@ -307,12 +369,10 @@ pub(crate) fn ask_secret(server: &str, message: &str, title: &str) -> Option<Str
     }
 }
 
-/// Show a sign-in link on the cabin's URL elicit card without waiting. The
-/// agent never opens the browser; the user clicks the link. Returns the card
-/// id so a later [`try_take_elicit`] can see Decline / Cancel. `None` when
-/// unattended or there is no elicit hook.
-pub(crate) fn offer_url(server: &str, message: &str, url: &str) -> Option<String> {
-    let attended = HOOK.with(|slot| {
+/// A user is at the app for this run: the cabin's elicit hook is set and
+/// marked attended. Automations and background runs are not.
+pub(crate) fn attended() -> bool {
+    HOOK.with(|slot| {
         let ptr = slot.get();
         if ptr.is_null() {
             false
@@ -320,8 +380,15 @@ pub(crate) fn offer_url(server: &str, message: &str, url: &str) -> Option<String
             // SAFETY: the frame lives on this thread's stack for the whole `with_elicit` body.
             unsafe { (*ptr).attended }
         }
-    });
-    if !attended {
+    })
+}
+
+/// Show a sign-in link on the cabin's URL elicit card without waiting. The
+/// link is the fallback for a browser that did not open on its own. Returns
+/// the card id so a later [`try_take_elicit`] can see Decline / Cancel. `None`
+/// when unattended or there is no elicit hook.
+pub(crate) fn offer_url(server: &str, message: &str, url: &str) -> Option<String> {
+    if !attended() {
         return None;
     }
     let nanos = std::time::SystemTime::now()

@@ -164,6 +164,55 @@ export function TodoProgress({
   );
 }
 
+/** Model or engine download: byte line, whole percent, and a progress bar. */
+export function DownloadProgress({
+  line,
+  pct,
+  label,
+  className = "",
+}: {
+  line: string;
+  pct: number;
+  label: string;
+  className?: string;
+}) {
+  const now = Math.max(0, Math.min(100, Math.floor(pct)));
+  return (
+    <div className={`download-progress${className ? ` ${className}` : ""}`}>
+      <p className="note download-progress-line">
+        {line} ({now}%)
+      </p>
+      <GlowBar frac={now / 100} label={label} tone="progress" className="download-progress-bar" />
+    </div>
+  );
+}
+
+/** Live download with an in-place Cancel that stops the same queue. */
+export function DownloadCancelBar({
+  line,
+  pct,
+  label,
+  onCancel,
+  cancelLabel = "Cancel",
+  className = "",
+}: {
+  line: string;
+  pct: number;
+  label: string;
+  onCancel: () => void;
+  cancelLabel?: string;
+  className?: string;
+}) {
+  return (
+    <div className={`download-cancel-bar${className ? ` ${className}` : ""}`}>
+      <DownloadProgress line={line} pct={pct} label={label} />
+      <button type="button" className="quiet" onClick={onCancel}>
+        {cancelLabel}
+      </button>
+    </div>
+  );
+}
+
 /** Vertical status tracker for Command Center / helper work. */
 export function StatusTracker({
   current,

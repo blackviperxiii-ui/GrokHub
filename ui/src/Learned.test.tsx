@@ -16,7 +16,23 @@ const api = vi.hoisted(() => ({
 
 vi.mock("./api", () => api);
 
-import { ASK_NO, ASK_YES, DECISIONS_EMPTY, IMPORT_WARN, LEARNED_EMPTY, LEARNED_PAUSED, Learned, TRUST_ASKING, TRUST_RESTING, scoreLine, waitingLine } from "./Learned";
+import {
+  ASK_NO,
+  ASK_YES,
+  ASKS_NOTE,
+  CARRY_NOTE,
+  DECISIONS_EMPTY,
+  IMPORT_WARN,
+  LEARNED_EMPTY,
+  LEARNED_PAUSED,
+  LOOPS_NOTE,
+  Learned,
+  TRUST_ASKING,
+  TRUST_NOTE,
+  TRUST_RESTING,
+  scoreLine,
+  waitingLine,
+} from "./Learned";
 
 function row(over: Partial<LearnedRow> = {}): LearnedRow {
   return {
@@ -192,11 +208,12 @@ describe("Learned", () => {
       }),
     });
     render(<Learned />);
-    expect(await screen.findByText(DECISIONS_EMPTY)).toBeVisible();
-    expect(screen.getByLabelText("Settings")).toHaveValue("act");
+    expect(await screen.findByLabelText("Settings")).toHaveValue("act");
     expect(screen.getByLabelText("Model choice")).toHaveValue("watch");
     expect(screen.getByText("It may make 5 more changes on its own today.")).toBeVisible();
     expect(screen.queryByText(TRUST_ASKING)).toBeNull();
+    await userEvent.click(screen.getByText("Details"));
+    expect(screen.getByText(DECISIONS_EMPTY)).toBeVisible();
     await userEvent.selectOptions(screen.getByLabelText("Model choice"), "Offer only");
     expect(api.learnedAct).toHaveBeenCalledWith({ kind: "trust", area: "router", dial: "offer" });
     expect(screen.getByRole("status")).toHaveTextContent("Model choice is set to offer only.");
@@ -262,7 +279,8 @@ describe("Learned", () => {
     api.getLearned.mockResolvedValue({ rows: [], singleChips: 0, paused: false, trust: trust() });
     api.learnedSay.mockResolvedValueOnce("Saved a backup to learned-backup.json.").mockResolvedValueOnce("Nothing to report.");
     render(<Learned />);
-    await userEvent.click(await screen.findByRole("button", { name: "Save a backup" }));
+    await userEvent.click(await screen.findByText("Details"));
+    await userEvent.click(screen.getByRole("button", { name: "Save a backup" }));
     expect(api.learnedSay).toHaveBeenLastCalledWith("backup");
     expect(screen.getByRole("status", { name: "Backup and report" })).toHaveTextContent("Saved a backup to learned-backup.json.");
     await userEvent.click(screen.getByRole("button", { name: "Show the fault report" }));
@@ -277,7 +295,8 @@ describe("Learned", () => {
       .mockResolvedValueOnce({ rows: [row({ key: "skill:tidy", title: "Skill tidy" })], singleChips: 0, paused: false, trust: trust() });
     api.learnedSay.mockResolvedValue("Took in the backup.");
     render(<Learned />);
-    await userEvent.click(await screen.findByRole("button", { name: "Take in a backup…" }));
+    await userEvent.click(await screen.findByText("Details"));
+    await userEvent.click(screen.getByRole("button", { name: "Take in a backup…" }));
     expect(api.learnedSay).not.toHaveBeenCalled();
     expect(screen.getByText(IMPORT_WARN)).toBeVisible();
     await userEvent.click(screen.getByRole("button", { name: "Take in the backup" }));
@@ -291,7 +310,8 @@ describe("Learned", () => {
     api.getLearned.mockResolvedValue({ rows: [], singleChips: 0, paused: false, trust: trust() });
     api.learnedSay.mockRejectedValue("no reach");
     render(<Learned />);
-    await userEvent.click(await screen.findByRole("button", { name: "Put back what was here" }));
+    await userEvent.click(await screen.findByText("Details"));
+    await userEvent.click(screen.getByRole("button", { name: "Put back what was here" }));
     expect(api.learnedSay).toHaveBeenCalledWith("restore");
     expect(screen.getByRole("status", { name: "Backup and report" })).toHaveTextContent("no reach");
   });
@@ -346,6 +366,7 @@ describe("Learned", () => {
     api.forgetMemoryRow.mockResolvedValue(memNotes([]));
 
     render(<Learned />);
+    await userEvent.click(await screen.findByText("Details"));
     const loopList = await screen.findByRole("list", { name: "Contextual learning loops" });
     expect(loopList).toHaveTextContent("Run lint, build, and tests in one pass");
     expect(loopList).toHaveTextContent("Check which command catches regressions fastest");
@@ -373,5 +394,59 @@ describe("Learned", () => {
     );
     expect(api.forgetMemoryRow).toHaveBeenCalledWith("ctx-loop-1");
     expect(screen.queryByRole("list", { name: "Contextual learning loops" })).toBeNull();
+  });
+
+  it("keeps How far it may go and Waiting for your yes visible by default while loops, decisions, and backup/report wait under closed Details", async () => {
+    const ask = {
+      key: "rule:router/chat:default/order",
+      title: "Router: which model goes first for chat:default",
+      why: "This area is set to offer only.",
+    };
+    const loopRow: MemoryNotes["rows"][number] = {
+      id: "ctx-loop-1",
+      text: "Verify builds with full test runs",
+      source: "reflected from chat",
+      updated: "2026-12-02T00:00:00Z",
+      proposed: false,
+      paused: false,
+      group: "How you like things done",
+      corrects: "",
+      category: "workflow",
+      aliases: [],
+      whySaved: "User rejects unverified edits",
+      learned: "Run lint and tests in one pass",
+      continueLearning: "Check fast commands",
+    };
+    api.getLearned.mockResolvedValue({
+      rows: [row()],
+      singleChips: 0,
+      paused: false,
+      trust: trust({ asks: [ask] }),
+    });
+    api.getMemory.mockResolvedValue(memNotes([loopRow]));
+
+    render(<Learned />);
+    expect(await screen.findByRole("heading", { name: "How far it may go" })).toBeVisible();
+    expect(screen.getByText(TRUST_NOTE)).toBeVisible();
+    expect(screen.getByLabelText("Settings")).toBeVisible();
+    expect(screen.getByLabelText("What matters most")).toBeVisible();
+
+    expect(screen.getByRole("heading", { name: "Waiting for your yes" })).toBeVisible();
+    expect(screen.getByText(ASKS_NOTE)).toBeVisible();
+    expect(screen.getByRole("listitem", { name: ask.title })).toBeVisible();
+
+    const summary = screen.getByText("Details");
+    const details = summary.closest("details") as HTMLDetailsElement;
+    expect(details).not.toBeNull();
+    expect(details.open).toBe(false);
+    expect(screen.getByRole("heading", { name: "Active learning loops", hidden: true })).not.toBeVisible();
+    expect(screen.getByRole("heading", { name: "What it decided", hidden: true })).not.toBeVisible();
+    expect(screen.getByRole("heading", { name: "Backup and report", hidden: true })).not.toBeVisible();
+
+    await userEvent.click(summary);
+    expect(details.open).toBe(true);
+    expect(screen.getByText(LOOPS_NOTE)).toBeVisible();
+    expect(screen.getByText(DECISIONS_EMPTY)).toBeVisible();
+    expect(screen.getByText(CARRY_NOTE)).toBeVisible();
   });
 });

@@ -1,5 +1,7 @@
+import { errorText } from "./errorText";
 import { useEffect, useEffectEvent, useRef, useState, type FormEvent } from "react";
 import { App } from "./App";
+import * as transport from "./transport";
 import { inShell, onPairChange, pair, paired } from "./transport";
 import { LOGO_MARK_URL, PRODUCT_NAME } from "./brand";
 
@@ -33,38 +35,68 @@ function linkHasCode(): boolean {
   return match !== null && decoded(match[1]) !== "";
 }
 
+function savedToken(): string {
+  return "loadRememberedToken" in transport && typeof transport.loadRememberedToken === "function"
+    ? transport.loadRememberedToken()
+    : "";
+}
+
+function hasSavedToken(): boolean {
+  return savedToken().length > 0;
+}
+
 /** The web app's first screen: pair this browser with the desktop. */
 export function Pair({ onPaired }: { onPaired: () => void }) {
   const [code, setCode] = useState("");
-  // A pairing link starts connecting as the screen opens, so it starts busy.
-  const [busy, setBusy] = useState(linkHasCode);
+  // A pairing link or saved phone token starts connecting as the screen opens, so it starts busy.
+  const [busy, setBusy] = useState(() => linkHasCode() || hasSavedToken());
+  const [remember, setRemember] = useState(true);
   const busyRef = useRef(busy);
+  const rememberRef = useRef(remember);
   useEffect(() => {
     busyRef.current = busy;
   }, [busy]);
+  useEffect(() => {
+    rememberRef.current = remember;
+  }, [remember]);
   const [note, setNote] = useState<string | null>(null);
 
-  function attempt(value: string): Promise<void> {
+  function attempt(value: string, allowRemember = true): Promise<void> {
     return pair(value)
-      .then(() => onPaired())
-      .catch((err: unknown) => setNote(err instanceof Error ? err.message : String(err)))
+      .then(async () => {
+        if (
+          allowRemember &&
+          rememberRef.current &&
+          "rememberPhone" in transport &&
+          typeof transport.rememberPhone === "function"
+        ) {
+          await transport.rememberPhone().catch(() => false);
+        }
+        onPaired();
+      })
+      .catch((err: unknown) => setNote(errorText(err)))
       .finally(() => setBusy(false));
   }
 
   function connect(value: string) {
     setBusy(true);
     setNote(null);
-    void attempt(value);
+    void attempt(value, true);
   }
 
   // On mount and on same-tab `#code=` navigation: the link's code is gone after it is taken.
-  const pairFromLink = useEffectEvent((value: string) => void attempt(value));
+  const pairFromLink = useEffectEvent((value: string, allowRemember: boolean) => void attempt(value, allowRemember));
   const reconnectFromLink = useEffectEvent((value: string) => {
     if (!busyRef.current) connect(value);
   });
   useEffect(() => {
     const fromLink = takeCodeFromLink();
-    if (fromLink) pairFromLink(fromLink);
+    if (fromLink) {
+      pairFromLink(fromLink, true);
+    } else {
+      const saved = savedToken();
+      if (saved) pairFromLink(saved, false);
+    }
     function onHashChange() {
       const next = takeCodeFromLink();
       if (next) reconnectFromLink(next);
@@ -96,6 +128,14 @@ export function Pair({ onPaired }: { onPaired: () => void }) {
             value={code}
             onChange={(e) => setCode(e.target.value)}
           />
+        </label>
+        <label className="pair-remember">
+          <input
+            type="checkbox"
+            checked={remember}
+            onChange={(e) => setRemember(e.target.checked)}
+          />
+          <span>Remember this phone</span>
         </label>
         <button type="submit" disabled={busy || !code.trim()}>
           {busy ? "Connecting…" : "Connect"}

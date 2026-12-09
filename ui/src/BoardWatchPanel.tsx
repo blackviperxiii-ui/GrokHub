@@ -1,3 +1,4 @@
+import { errorText } from "./errorText";
 import { useCallback, useEffect, useState } from "react";
 import {
   boardWatchBoards,
@@ -156,7 +157,7 @@ export function BoardWatchPanel({ refresh = 0 }: Props) {
       },
       (err) => {
         if (!active) return;
-        setError(String(err));
+        setError(errorText(err));
       },
     );
     return () => {
@@ -172,7 +173,7 @@ export function BoardWatchPanel({ refresh = 0 }: Props) {
       const next = await boardWatchSave(saveBody(body, enabled));
       apply(next);
     } catch (err) {
-      setError(String(err));
+      setError(errorText(err));
     } finally {
       setBusy(false);
     }
@@ -185,7 +186,7 @@ export function BoardWatchPanel({ refresh = 0 }: Props) {
     try {
       apply(await boardWatchMark({ projectId: row.projectId, cardId: row.card.id, state }));
     } catch (err) {
-      setError(String(err));
+      setError(errorText(err));
     } finally {
       setBusy(false);
     }
@@ -203,7 +204,7 @@ export function BoardWatchPanel({ refresh = 0 }: Props) {
         setDraft({ ...draft, boardId: first.id });
       }
     } catch (err) {
-      setError(String(err));
+      setError(errorText(err));
     } finally {
       setBusy(false);
     }
@@ -241,7 +242,7 @@ export function BoardWatchPanel({ refresh = 0 }: Props) {
               (next) => {
                 if (next) apply(next);
               },
-              (err) => setError(String(err)),
+              (err) => setError(errorText(err)),
             );
           }}
         >

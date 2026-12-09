@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { undoSendHold, type ChatEvent } from "../../api";
+import { errorText } from "../../errorText";
 
 /** An approved send waiting out its Undo window. `since` is when the bar
  * appeared, for the countdown. */
@@ -42,7 +43,7 @@ export function SendHoldBar({ item }: { item: SendHoldItem }) {
       await undoSendHold(item.id);
     } catch (err) {
       setAsked(false);
-      setError(String(err));
+      setError(errorText(err));
     }
   }
 
@@ -53,7 +54,7 @@ export function SendHoldBar({ item }: { item: SendHoldItem }) {
         <span className="send-hold-what">{item.label}</span>
       </span>
       <button type="button" className="send-hold-undo" disabled={asked} onClick={() => void undo()}>
-        Undo
+        {asked ? "Undoing…" : "Undo"}
       </button>
       {error && (
         <p className="send-hold-error" role="alert">

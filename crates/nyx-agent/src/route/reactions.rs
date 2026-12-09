@@ -640,7 +640,12 @@ mod tests {
     fn body<'a>(src: &'a str, name: &str) -> &'a str {
         let start = src.find(name).unwrap_or_else(|| panic!("{name} not found"));
         let rest = &src[start..];
-        &rest[..rest.find("\n}\n").map_or(rest.len(), |e| e + 3)]
+        let end = ["\r\n}\r\n", "\n}\n"]
+            .into_iter()
+            .filter_map(|pat| rest.find(pat).map(|i| i + pat.len()))
+            .min()
+            .unwrap_or(rest.len());
+        &rest[..end]
     }
 
     #[test]

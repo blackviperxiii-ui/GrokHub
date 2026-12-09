@@ -6,7 +6,7 @@ use std::path::Path;
 use serde_json::{json, Value};
 
 use super::lock::with_file_lock;
-use super::{confine, str_field, ToolOutput};
+use super::{reach, str_field, ToolOutput};
 
 pub fn schema() -> Value {
     json!({
@@ -61,7 +61,7 @@ pub fn run(workspace: &Path, session: Option<&str>, args: &Value) -> ToolOutput 
         .get("replace_all")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    let path = match confine(workspace, &raw) {
+    let path = match reach(workspace, session, &raw) {
         Ok(path) => path,
         Err(err) => return ToolOutput::err(err),
     };

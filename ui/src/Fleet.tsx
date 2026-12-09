@@ -10,6 +10,8 @@ import {
   type UsageTokens,
 } from "./api";
 import { ago } from "./Devices";
+import { detectCodingPlans } from "./features/fleet/detectedTools";
+import { startPoll } from "./features/poll/startPoll";
 import { UsageMeter } from "./Progress";
 import { PageShell } from "./LayoutPrimitives";
 import { PageHead, StatusLine, useNote } from "./ui";
@@ -91,15 +93,43 @@ function CardSkeleton() {
   );
 }
 
-function Machines({ machines, failed, now }: { machines: FleetMachine[] | null; failed: boolean; now: number }) {
+function Machines({
+  machines,
+  failed,
+  onRetry,
+  now,
+}: {
+  machines: FleetMachine[] | null;
+  failed: boolean;
+  onRetry: () => void;
+  now: number;
+}) {
   if (machines === null) {
-    if (failed) return <p className="empty">Couldn’t load machines.</p>;
+    if (failed) {
+      return (
+        <div className="fleet-empty">
+          <p className="empty">Couldn’t load machines.</p>
+          <button type="button" className="quiet" onClick={onRetry}>
+            Try again
+          </button>
+        </div>
+      );
+    }
     return (
       <div className="fleet-skel-grid" aria-busy="true">
         <div className="card device">
           <div className="card-status">Checking…</div>
           <CardSkeleton />
         </div>
+      </div>
+    );
+  }
+  if (machines.length === 0) {
+    return (
+      <div className="fleet-empty">
+        <p className="empty">
+          No machines reported yet. Open Devices → Share with another computer to link another PC, or refresh in a moment.
+        </p>
       </div>
     );
   }
@@ -123,7 +153,11 @@ function Machines({ machines, failed, now }: { machines: FleetMachine[] | null; 
           </li>
         ))}
       </ul>
-      {machines.length === 1 && <p className="empty">{NO_OTHERS}</p>}
+      {machines.length === 1 && (
+        <div className="fleet-empty">
+          <p className="empty">{NO_OTHERS}</p>
+        </div>
+      )}
     </>
   );
 }
@@ -282,6 +316,11 @@ function ManualCard({ row, now, onSave }: { row: FleetRow; now: number; onSave: 
     }
   }
 
+  const shortInvalid = bad && pctValue(windowPct) === undefined;
+  const longInvalid = bad && pctValue(periodPct) === undefined;
+  const hasError = shortInvalid || longInvalid;
+  const errorId = `fleet-${row.id}-pct-error`;
+
   const filled = row.updatedAt > 0;
   const periodOver = row.periodPct !== null && row.periodResetsAtMs !== null && row.periodResetsAtMs <= now;
   return (
@@ -330,18 +369,35 @@ function ManualCard({ row, now, onSave }: { row: FleetRow; now: number; onSave: 
           <div className="fleet-edit-grid">
             <label>
               Short window % used
-              <input ref={firstField} inputMode="numeric" value={windowPct} onChange={(e) => setWindowPct(e.target.value)} />
+              <input
+                ref={firstField}
+                inputMode="numeric"
+                value={windowPct}
+                aria-invalid={shortInvalid || undefined}
+                aria-describedby={shortInvalid ? errorId : undefined}
+                onChange={(e) => setWindowPct(e.target.value)}
+              />
             </label>
             <label>
               This period % used
-              <input inputMode="numeric" value={periodPct} onChange={(e) => setPeriodPct(e.target.value)} />
+              <input
+                inputMode="numeric"
+                value={periodPct}
+                aria-invalid={longInvalid || undefined}
+                aria-describedby={longInvalid ? errorId : undefined}
+                onChange={(e) => setPeriodPct(e.target.value)}
+              />
             </label>
           </div>
           <label>
             Period resets on
             <input type="date" value={periodDay} onChange={(e) => setPeriodDay(e.target.value)} />
           </label>
-          {bad && <p className="status status--error">{PCT_ONLY}</p>}
+          {hasError && (
+            <p id={errorId} className="status status--error" role="alert">
+              {PCT_ONLY}
+            </p>
+          )}
         </div>
       )}
       <div className="card-detail-line">{ROW_FROM[row.id]}</div>
@@ -431,17 +487,17 @@ export function Fleet({ shown = true }: { shown?: boolean }) {
     void readMachines();
     void readUsage();
     void readRows();
-    const machinesTimer = window.setInterval(() => void readMachines(), MACHINES_MS);
-    const usageTimer = window.setInterval(() => {
+    const stopMachines = startPoll(() => void readMachines(), { intervalMs: MACHINES_MS });
+    const stopUsage = startPoll(() => {
       void readUsage();
       void readRows();
-    }, USAGE_MS);
+    }, { intervalMs: USAGE_MS });
     return () => {
       machinesSeq.current += 1;
       usageSeq.current += 1;
       rowsSeq.current += 1;
-      window.clearInterval(machinesTimer);
-      window.clearInterval(usageTimer);
+      stopMachines();
+      stopUsage();
     };
   }, [shown, readMachines, readUsage, readRows]);
 
@@ -470,12 +526,13 @@ export function Fleet({ shown = true }: { shown?: boolean }) {
   }
 
   const onlineCount = machines?.filter((m) => m.online).length ?? 0;
+  const detected = detectCodingPlans({ usage, rows });
 
   return (
     <PageShell className="devices fleet" aria-label="Fleet">
       <div className="fleet-top">
         <PageHead title="Fleet">{FLEET_NOTE}</PageHead>
-        <button type="button" className="cta fleet-refresh" disabled={busy} onClick={() => void refresh()}>
+        <button type="button" className="quiet fleet-refresh" disabled={busy} onClick={() => void refresh()}>
           {busy ? "Refreshing…" : "Refresh"}
         </button>
       </div>
@@ -489,19 +546,25 @@ export function Fleet({ shown = true }: { shown?: boolean }) {
             </span>
           )}
         </div>
-        <Machines machines={machines} failed={machinesFailed} now={now} />
+        <Machines machines={machines} failed={machinesFailed} onRetry={() => void refresh()} now={now} />
       </section>
-      <section className="fleet-section" aria-labelledby="fleet-plans-head">
-        <div className="fleet-section-head">
-          <h2 id="fleet-plans-head">Coding plans</h2>
-          {rows !== null && <span className="fleet-section-meta">{2 + rows.length} plans</span>}
-        </div>
-        <div className="fleet-plans">
-          <Claude usage={usage} failed={usageFailed} now={now} />
-          <Grok usage={usage} failed={usageFailed} now={now} />
-          {rows?.map((row) => <ManualCard key={row.id} row={row} now={now} onSave={save} />)}
-        </div>
-      </section>
+      {detected.any && (
+        <section className="fleet-section" aria-labelledby="fleet-plans-head">
+          <div className="fleet-section-head">
+            <h2 id="fleet-plans-head">Coding plans</h2>
+            <span className="fleet-section-meta">
+              {detected.count} {detected.count === 1 ? "plan" : "plans"}
+            </span>
+          </div>
+          <div className="fleet-plans">
+            {detected.claude && <Claude usage={usage} failed={usageFailed} now={now} />}
+            {detected.grok && <Grok usage={usage} failed={usageFailed} now={now} />}
+            {detected.visibleRows.map((row) => (
+              <ManualCard key={row.id} row={row} now={now} onSave={save} />
+            ))}
+          </div>
+        </section>
+      )}
     </PageShell>
   );
 }

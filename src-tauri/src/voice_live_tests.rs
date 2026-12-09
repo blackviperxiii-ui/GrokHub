@@ -1149,3 +1149,220 @@ fn a_stream_lent_by_an_earlier_session_never_reaches_a_new_one() {
     })
     .expect("voice mode on");
 }
+
+#[derive(Debug, Clone)]
+struct TestSileroVad;
+
+impl nyx_core::voice_turn::SileroVadBackend for TestSileroVad {
+    fn infer(
+        &mut self,
+        input_576: &[f32; nyx_core::voice_turn::SILERO_VAD_INPUT_SAMPLES],
+        _state: &mut [f32; nyx_core::voice_turn::SILERO_VAD_STATE_LEN],
+    ) -> f32 {
+        let win = &input_576[nyx_core::voice_turn::SILERO_VAD_CONTEXT_SAMPLES..];
+        let rms = (win.iter().map(|&x| x * x).sum::<f32>() / win.len() as f32).sqrt();
+        if rms > 0.05 {
+            0.90
+        } else {
+            0.05
+        }
+    }
+
+    fn name(&self) -> &'static str {
+        "test-silero-v5"
+    }
+
+    fn clone_box(&self) -> Box<dyn nyx_core::voice_turn::SileroVadBackend> {
+        Box::new(self.clone())
+    }
+}
+
+#[test]
+fn live_with_silero_vad_backend_skips_silence_and_keeps_500ms_preroll() {
+    let mut live = Live::with_vad_backend(None, Arc::default(), Box::new(TestSileroVad));
+    let silence = vec![0i16; (RATE * 700 / 1000) as usize];
+    assert_eq!(send(&mut live, &silence), vec![]);
+    assert_eq!(live.last_vad_prob(), 0.0);
+    assert_eq!(
+        live.pre_roll_samples().len(),
+        (RATE * (nyx_core::voice_turn::PRE_ROLL_MS + nyx_core::voice_turn::ONSET_MS) / 1000)
+            as usize
+    );
+    let mut audio = tone(1500);
+    audio.extend(vec![0i16; (RATE * 1500 / 1000) as usize]);
+    let events = send(&mut live, &audio);
+    assert_eq!(events.first(), Some(&LiveEvent::Started), "{events:?}");
+    let Some(Pending::Audio { samples, .. }) = live.take_turn() else {
+        panic!("expected recorded audio turn");
+    };
+    assert!(
+        samples.len() >= (RATE * nyx_core::voice_turn::PRE_ROLL_MS / 1000) as usize,
+        "turn must keep 500 ms pre-roll"
+    );
+    assert!(live.vad_stats().windows_fast_skipped > 0);
+}
+
+#[test]
+fn hands_free_wake_turn_splices_500ms_preroll_and_completes_stt_tts() {
+    use nyx_core::wake_word::{
+        set_enabled, set_mic_consent, WakeAction, WakeConfig, WakeListener, WakePhase,
+    };
+
+    let mut cfg = WakeConfig::default();
+    set_mic_consent(&mut cfg, true);
+    set_enabled(&mut cfg, true).unwrap();
+    let mut listen = WakeListener::new(cfg);
+    listen.arm().unwrap();
+    assert_eq!(
+        listen.feed_local("hey grok").unwrap(),
+        WakeAction::StartTurn {
+            phrase: "hey grok".into(),
+            profile_id: String::new(),
+        }
+    );
+    assert_eq!(listen.phase(), WakePhase::InTurn);
+
+    let pre_samples = (RATE * nyx_core::voice_turn::PRE_ROLL_MS / 1000) as usize;
+    let mut pre_roll: Vec<i16> = vec![42; pre_samples];
+    pre_roll[pre_samples - 1] = 43;
+
+    let spoken = tone(1200);
+    let silence = hush(1600);
+    let speech_blocks: Vec<&[i16]> = spoken.chunks(1600).chain(silence.chunks(1600)).collect();
+
+    let mut stt_wav_len = 0usize;
+    let mut tts_calls = Vec::new();
+    let outcome = run_hands_free_turn_with(
+        &mut listen,
+        String::new(),
+        &pre_roll,
+        &speech_blocks,
+        "Your local schedule is clear today. Anything else?",
+        &[],
+        |wav_bytes| {
+            stt_wav_len = wav_bytes.len();
+            assert_eq!(&wav_bytes[0..4], b"RIFF");
+            Ok("check my schedule today".to_string())
+        },
+        |chunk, _asked| {
+            tts_calls.push(chunk.to_string());
+            Ok(Spoken {
+                mime: "audio/wav",
+                audio: "UklGRg==".into(),
+                line: Some("Kokoro-82M (local)".into()),
+            })
+        },
+    )
+    .expect("hands-free turn succeeds");
+
+    assert!(!outcome.stopped_by_phrase);
+    assert!(!outcome.barge_in_triggered);
+    assert_eq!(outcome.transcript, "check my schedule today");
+    assert!(
+        outcome.turn_samples >= pre_samples + spoken.len(),
+        "turn_samples={} must include 500 ms pre-roll ({pre_samples}) + speech ({})",
+        outcome.turn_samples,
+        spoken.len()
+    );
+    assert!(stt_wav_len > 44 + pre_samples * 2);
+    assert_eq!(outcome.spoken_chunks, tts_calls.len());
+    assert!(outcome.spoken_chunks >= 1);
+    assert_eq!(outcome.final_phase, WakePhase::Armed);
+    assert!(nyx_core::voice_engine::is_permissive_kws_license(
+        "CC-BY-4.0"
+    ));
+    assert!(nyx_core::voice_engine::is_permissive_kws_license(
+        "Apache-2.0"
+    ));
+}
+
+#[test]
+fn hands_free_turn_barge_in_400ms_hushes_tts_and_honors_stop_phrase() {
+    use nyx_core::wake_word::{
+        set_enabled, set_mic_consent, set_stop_phrases, WakeAction, WakeConfig, WakeListener,
+        WakePhase,
+    };
+
+    let mut cfg = WakeConfig::default();
+    set_mic_consent(&mut cfg, true);
+    set_enabled(&mut cfg, true).unwrap();
+    set_stop_phrases(&mut cfg, &["abort reply".into()]);
+    let mut listen = WakeListener::new(cfg);
+    listen.arm().unwrap();
+    assert!(matches!(
+        listen.feed_local("hey grok").unwrap(),
+        WakeAction::StartTurn { .. }
+    ));
+
+    let pre_roll = hush(nyx_core::voice_turn::PRE_ROLL_MS);
+    let spoken = tone(1200);
+    let silence = hush(1500);
+    let speech_blocks: Vec<&[i16]> = spoken.chunks(1600).chain(silence.chunks(1600)).collect();
+
+    // First learn 600ms quiet playback echo (past ECHO_GRACE_MS = 500ms),
+    // then 600ms sustained loud speech (> BARGE_IN_MS = 400ms).
+    let echo_floor = hush(600);
+    let barge_audio: Vec<i16> = tone(nyx_core::voice_turn::BARGE_IN_MS + 200);
+    let playback_blocks: Vec<&[i16]> = echo_floor
+        .chunks(1600)
+        .chain(barge_audio.chunks(1600))
+        .collect();
+
+    let long_reply =
+        "Sentence one is brief. Sentence two continues playing long enough for barge-in. Sentence three should be skipped.";
+    let outcome = run_hands_free_turn_with(
+        &mut listen,
+        String::new(),
+        &pre_roll,
+        &speech_blocks,
+        long_reply,
+        &playback_blocks,
+        |_| Ok("explain the barge-in timing".into()),
+        |_chunk, asked| {
+            if hushes() != asked {
+                return Err(HUSHED.into());
+            }
+            Ok(Spoken {
+                mime: "audio/wav",
+                audio: "UklGRg==".into(),
+                line: None,
+            })
+        },
+    )
+    .expect("barge-in run succeeds");
+
+    assert!(
+        outcome.barge_in_triggered,
+        "400 ms speech over reply must trigger barge-in"
+    );
+    assert_eq!(outcome.final_phase, WakePhase::Armed);
+
+    assert!(matches!(
+        listen.feed_local("hey grok").unwrap(),
+        WakeAction::StartTurn { .. }
+    ));
+    let mut tts_called = false;
+    let stop_outcome = run_hands_free_turn_with(
+        &mut listen,
+        String::new(),
+        &pre_roll,
+        &speech_blocks,
+        "This reply must never be spoken.",
+        &[],
+        |_| Ok("please abort reply right now".into()),
+        |_, _| {
+            tts_called = true;
+            Ok(Spoken {
+                mime: "audio/wav",
+                audio: String::new(),
+                line: None,
+            })
+        },
+    )
+    .expect("stop phrase turn succeeds");
+
+    assert!(stop_outcome.stopped_by_phrase);
+    assert!(!tts_called, "stop phrase must abort before any TTS plays");
+    assert_eq!(stop_outcome.spoken_chunks, 0);
+    assert_eq!(stop_outcome.final_phase, WakePhase::Armed);
+}

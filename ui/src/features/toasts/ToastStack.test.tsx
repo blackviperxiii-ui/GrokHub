@@ -3,7 +3,8 @@ import { act, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { NO_NOTICES, pushNotice, spendAction, type Notices } from "../../notices";
-import toastCss from "./Toasts.css?raw";
+import rawToastCss from "./Toasts.css?raw";
+const toastCss = rawToastCss.replace(/\r\n/g, "\n");
 import { ToastStack } from "./ToastStack";
 
 beforeEach(() => vi.useFakeTimers({ shouldAdvanceTime: true }));
@@ -81,6 +82,51 @@ describe("ToastStack", () => {
     const { container } = render(<ToastStack notices={NO_NOTICES} onAction={() => {}} />);
     expect(container).toBeEmptyDOMElement();
   });
+
+  it("pauses auto-dismiss on pointer hover and keyboard focus, then resumes", () => {
+    const notices = pushNotice(NO_NOTICES, "success", "Saved", 0);
+    render(<ToastStack notices={notices} onAction={() => {}} />);
+    const toast = screen.getByRole("status");
+    act(() => vi.advanceTimersByTime(2_000));
+    act(() => {
+      toast.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
+    });
+    act(() => vi.advanceTimersByTime(5_000));
+    expect(screen.getByRole("status")).toBeInTheDocument();
+    act(() => {
+      toast.dispatchEvent(new MouseEvent("mouseout", { bubbles: true }));
+    });
+    const dismiss = screen.getByRole("button", { name: "Dismiss" });
+    act(() => {
+      dismiss.focus();
+    });
+    act(() => vi.advanceTimersByTime(5_000));
+    expect(screen.getByRole("status")).toBeInTheDocument();
+    act(() => {
+      dismiss.blur();
+    });
+    act(() => vi.advanceTimersByTime(1_999));
+    expect(screen.getByRole("status")).toBeInTheDocument();
+    act(() => vi.advanceTimersByTime(1));
+    expect(screen.queryByRole("status")).toBeNull();
+  });
+
+  it("advances focus to the next toast on Dismiss, and hides when suppressed", async () => {
+    let notices = pushNotice(NO_NOTICES, "success", "First", 0);
+    const { rerender } = render(<ToastStack notices={notices} onAction={() => {}} />);
+    notices = pushNotice(notices, "info", "Second", 10);
+    rerender(<ToastStack notices={notices} onAction={() => {}} />);
+    const dismissButtons = screen.getAllByRole("button", { name: "Dismiss" });
+    expect(dismissButtons).toHaveLength(2);
+    act(() => {
+      dismissButtons[0].focus();
+    });
+    await userEvent.click(dismissButtons[0]);
+    const remainingDismiss = screen.getByRole("button", { name: "Dismiss" });
+    expect(remainingDismiss).toHaveFocus();
+    rerender(<ToastStack notices={notices} onAction={() => {}} suppressed />);
+    expect(screen.queryByRole("list", { name: "Recent notifications" })).toBeNull();
+  });
 });
 
 describe("toast chrome", () => {
@@ -99,5 +145,12 @@ describe("toast chrome", () => {
     expect(toastCss).toContain("border-left-color: var(--red);");
     expect(toastCss).toContain("border-left-color: var(--amber);");
     expect(toastCss).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
+  });
+
+  it("anchors top-right below the topbar so toasts never cover the composer Send button", () => {
+    expect(toastCss).toContain("top: max(60px, 3.75rem);");
+    expect(toastCss).toContain("bottom: auto;");
+    expect(toastCss).not.toContain("bottom: 16px;");
+    expect(toastCss).not.toContain("bottom: calc(var(--tabbar)");
   });
 });

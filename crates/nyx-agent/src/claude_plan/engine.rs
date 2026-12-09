@@ -5,7 +5,7 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -245,7 +245,7 @@ impl ClaudePlanEngine {
         if nyx_core::offline::enabled() {
             return fail(emit, OFFLINE_PLAN.into());
         }
-        let mut cmd = Command::new(&self.cli);
+        let mut cmd = nyx_core::proc_util::command(&self.cli);
         cmd.args(self.args())
             .current_dir(&self.workspace)
             .stdin(Stdio::piped())
@@ -610,7 +610,7 @@ fn interrupt(child: &mut Child) {
     }
     #[cfg(windows)]
     {
-        let mut tree = Command::new("taskkill");
+        let mut tree = nyx_core::proc_util::command("taskkill");
         tree.args(["/F", "/T", "/PID", &child.id().to_string()])
             .stdin(Stdio::null())
             .stdout(Stdio::null())

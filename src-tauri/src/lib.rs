@@ -74,6 +74,10 @@ pub mod episode;
 pub mod error_reports;
 pub mod export;
 pub mod fleet;
+#[cfg(desktop)]
+pub mod fleet_remote;
+#[cfg(desktop)]
+pub mod fleet_service;
 pub mod game_companion;
 pub mod game_watch;
 pub mod games;
@@ -139,6 +143,9 @@ mod composer_ghost;
 mod focus_help;
 pub mod github;
 pub mod home_assistant;
+pub mod home_matter;
+pub mod hub_mode;
+pub mod thread_otbr;
 pub mod hook_command;
 pub mod learn_skill;
 pub mod onboard;
@@ -314,6 +321,8 @@ pub struct SettingsView {
     pub grok_cli_proxy: bool,
     /// True while the unofficial Grok CLI proxy is auto-paused for 24h.
     pub grok_cli_proxy_paused: bool,
+    /// Settings → Local AI → retry refused online tasks on the local model.
+    pub retry_refused_locally: bool,
     /// Billing team / blocked status line from returned xAI metadata only.
     pub billing_note: Option<String>,
 }
@@ -359,6 +368,7 @@ fn view(settings: &ShellSettings) -> SettingsView {
         grok_cli_proxy_paused: nyx_agent::providers::grok_cli_proxy::is_paused(
             nyx_core::now_ms(),
         ),
+        retry_refused_locally: settings.retry_refused_locally,
         billing_note,
     }
 }
@@ -745,6 +755,24 @@ async fn set_grok_cli_proxy(
         nyx_agent::providers::grok_cli_proxy::clear_pause();
         nyx_agent::credit_guard::clear_credit_cooldown("xai:oauth");
     }
+    *state.settings.lock().unwrap_or_else(|e| e.into_inner()) = next.clone();
+    Ok(view(&next))
+}
+
+/// Settings → Local AI → "Retry refused tasks on my local model" (on by default).
+#[tauri::command]
+async fn set_retry_refused_locally(
+    state: State<'_, ShellState>,
+    on: bool,
+) -> Result<SettingsView, String> {
+    let next = ShellSettings {
+        retry_refused_locally: on,
+        ..current(&state)
+    };
+    let dir = state.config_dir.clone();
+    let saved_next = next.clone();
+    off_main(move || settings::save(&dir, &saved_next)).await??;
+    nyx_agent::route::refusal_retry::set_enabled(on);
     *state.settings.lock().unwrap_or_else(|e| e.into_inner()) = next.clone();
     Ok(view(&next))
 }
@@ -1807,6 +1835,7 @@ async fn chat_turn(
     // own. A card's chat does not: its card settled already. The window
     // sends the ask back as it was, so its note above keeps its typed words.
     if let (Err(err), false) = (&stop, card) {
+        local_ai::maybe_invalidate_on_load_error(&ended_dir, err);
         model_wait::turn_failed(&ended_dir, &ended_chat, &asked, err, nyx_core::now_ms());
     }
     if coding {
@@ -1943,6 +1972,48 @@ async fn transcribe(
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+/// Scoped remote push-to-talk transcription (size & duration capped for web/PWA).
+#[tauri::command]
+async fn transcribe_remote(
+    app: AppHandle,
+    state: State<'_, ShellState>,
+    wav: String,
+    conversation_id: Option<String>,
+) -> Result<voice::Transcript, String> {
+    use base64::Engine as _;
+    capabilities::needs(capabilities::current().voice, "Voice")?;
+    if wav.len() / 4 * 3 > voice::REMOTE_WAV_MAX + 3 {
+        return Err(voice::TOO_BIG.into());
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(wav.trim())
+        .map_err(|_| voice::NOT_WAV.to_string())?;
+    let config_dir = state.config_dir.clone();
+    let chat = conversation_id.unwrap_or_default();
+    tauri::async_runtime::spawn_blocking(move || {
+        voice::transcribe_remote(Some(&app), &config_dir, &chat, &bytes)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Scoped remote TTS synthesis (length-capped for web/PWA).
+#[tauri::command]
+async fn speak_remote(
+    app: AppHandle,
+    state: State<'_, ShellState>,
+    text: String,
+    conversation_id: Option<String>,
+) -> Result<voice_live::Spoken, String> {
+    capabilities::needs(capabilities::current().voice, "Voice")?;
+    let dir = state.config_dir.clone();
+    let speech_voice = personality::speech_voice(&dir, &current(&state));
+    let asked = voice_live::hushes();
+    let chat = conversation_id.unwrap_or_default();
+    off_main(move || voice::speak_remote(Some(&app), &dir, &chat, speech_voice, &text, asked))
+        .await?
 }
 
 /// Answers a question or a connector form in an open chat.
@@ -2341,11 +2412,17 @@ fn close_chat(state: State<'_, ShellState>, conversation_id: String) {
 }
 
 fn end_chat(state: &ShellState, conversation_id: &str) {
+    detach_chat(state, conversation_id, true);
+}
+
+fn detach_chat(state: &ShellState, conversation_id: &str, forget_code_session: bool) {
     drop_worker(state, conversation_id);
     // Drop the saved folder first, so a session with no turns can leave an
     // empty directory for `closed` to remove.
-    let coding = state.code_sessions.holds(conversation_id);
-    state.code_sessions.forget(conversation_id);
+    let coding = forget_code_session && state.code_sessions.holds(conversation_id);
+    if forget_code_session {
+        state.code_sessions.forget(conversation_id);
+    }
     if coding {
         lead::closed(&state.config_dir, conversation_id);
     }
@@ -2714,33 +2791,15 @@ async fn restore_project_session(
     off_main(move || chat_tabs::restore_project_session(&dir, &id)).await?
 }
 
-/// Code tab: stop a running reply, then remove the chat and its session dir.
-/// Main is refused before anything stops.
+/// Code tab: soft-delete the session in chat-tabs (keeping its session dir for Undo)
+/// and detach live runtime handles. Main is refused before anything stops.
 #[tauri::command]
 async fn delete_project_session(state: State<'_, ShellState>, id: String) -> Result<(), String> {
     let dir = state.config_dir.clone();
-    let check = id.clone();
-    off_main(move || chat_tabs::require_project_session(&dir, &check)).await??;
-    end_chat(&state, &id);
-    let dir = state.config_dir.clone();
-    off_main(move || chat_tabs::delete_project_session(&dir, &id)).await??;
+    let delete_id = id.clone();
+    off_main(move || chat_tabs::delete_project_session(&dir, &delete_id)).await??;
+    detach_chat(&state, &id, false);
     Ok(())
-}
-
-#[tauri::command]
-async fn get_hangout_mode(state: State<'_, ShellState>) -> Result<chat_tabs::HangoutMode, String> {
-    let dir = state.config_dir.clone();
-    off_main(move || chat_tabs::get_hangout_mode(&dir)).await
-}
-
-#[tauri::command]
-async fn set_hangout_mode(
-    state: State<'_, ShellState>,
-    mode: String,
-) -> Result<chat_tabs::HangoutMode, String> {
-    let dir = state.config_dir.clone();
-    let parsed = chat_tabs::HangoutMode::parse(&mode)?;
-    off_main(move || chat_tabs::set_hangout_mode(&dir, parsed)).await?
 }
 
 /// Where History's Delete all is armed; the second click inside its window
@@ -3833,18 +3892,26 @@ async fn meetings_act(
 }
 
 #[tauri::command]
-async fn get_wake_word(state: State<'_, ShellState>) -> Result<wake_word::Page, String> {
+async fn get_wake_word(
+    app: AppHandle,
+    state: State<'_, ShellState>,
+) -> Result<wake_word::Page, String> {
     let dir = state.config_dir.clone();
-    off_main(move || wake_word::load(&dir)).await?
+    let page = off_main(move || wake_word::load(&dir)).await??;
+    os_extras::sync_tray_wake(&app, page.listening_active);
+    Ok(page)
 }
 
 #[tauri::command]
 async fn wake_word_act(
+    app: AppHandle,
     state: State<'_, ShellState>,
     act: wake_word::Act,
 ) -> Result<wake_word::Page, String> {
     let dir = state.config_dir.clone();
-    off_main(move || wake_word::act(&dir, act)).await?
+    let page = off_main(move || wake_word::act(&dir, act)).await??;
+    os_extras::sync_tray_wake(&app, page.listening_active);
+    Ok(page)
 }
 
 /// Feed one on-device transcript snippet into the wake matcher. Must not be
@@ -3856,6 +3923,33 @@ async fn wake_word_feed_local(
 ) -> Result<wake_word::FeedResult, String> {
     let dir = state.config_dir.clone();
     off_main(move || wake_word::feed_local(&dir, &text)).await?
+}
+
+/// Feed one 16 kHz mono s16le base64 audio block into the strictly RAM-only
+/// wake ring buffer + Silero VAD gate (desktop-only, never exposed to web).
+#[tauri::command]
+async fn wake_word_push_pcm(
+    state: State<'_, ShellState>,
+    block: String,
+) -> Result<wake_word::FeedResult, String> {
+    use base64::Engine as _;
+    if block.len() / 4 * 3 > voice_live::BLOCK_MAX + 3 {
+        return Err(voice_live::BAD_BLOCK.into());
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(block.trim())
+        .map_err(|_| voice_live::BAD_BLOCK.to_string())?;
+    let dir = state.config_dir.clone();
+    off_main(move || match voice_live::push_to_wake_if_idle(&dir, &bytes)? {
+        Some(outcome) => Ok(outcome.feed),
+        None => Ok(wake_word::FeedResult {
+            kind: "none".into(),
+            phrase: None,
+            profile_id: None,
+            phase: "paused".into(),
+        }),
+    })
+    .await?
 }
 
 #[tauri::command]
@@ -5022,12 +5116,72 @@ async fn home_pc_details() -> Result<Option<Vec<nyx_core::home::TileRow>>, Strin
 }
 
 #[tauri::command]
-fn get_web_access(web: State<'_, Arc<remote::WebAccess>>) -> remote::WebAccessView {
-    web.view()
+fn get_web_access(
+    app: AppHandle,
+    web: State<'_, Arc<remote::WebAccess>>,
+) -> remote::WebAccessView {
+    let mut view = web.view();
+    let config_dir = app.state::<ShellState>().config_dir.clone();
+    view.lan_allowed = nyx_core::fleet_lan::lan_bind_allowed(&config_dir);
+    view
 }
 
-/// Settings → Web access. On: serve the web app on the LAN with a new
-/// pairing code. Off: every paired browser is dropped.
+pub(crate) fn set_lan_listeners_in(
+    config_dir: &Path,
+    allow: bool,
+    web: Option<&remote::WebAccess>,
+    #[cfg(desktop)] share: Option<&hub_share::HubShare>,
+    #[cfg(desktop)] companions: Option<&companions::Companions>,
+) -> Result<bool, String> {
+    nyx_core::fleet_lan::set_lan_bind_allowed(config_dir, allow)?;
+    if !allow {
+        if let Some(web) = web {
+            web.stop();
+        }
+        #[cfg(desktop)]
+        if let Some(companions) = companions {
+            companions.set_web_origin(None);
+            let _ = companions.stop();
+        }
+        #[cfg(desktop)]
+        if let Some(share) = share {
+            let _ = share.stop_listener();
+        }
+    }
+    Ok(allow)
+}
+
+#[tauri::command]
+fn get_lan_listeners(app: AppHandle) -> bool {
+    let config_dir = &app.state::<ShellState>().config_dir;
+    nyx_core::fleet_lan::lan_bind_allowed(config_dir)
+}
+
+#[tauri::command]
+async fn set_lan_listeners(app: AppHandle, allow: bool) -> Result<bool, String> {
+    let config_dir = app.state::<ShellState>().config_dir.clone();
+    off_main(move || {
+        let web = app.try_state::<Arc<remote::WebAccess>>();
+        #[cfg(desktop)]
+        let share = app.try_state::<Arc<hub_share::HubShare>>();
+        #[cfg(desktop)]
+        let companions = app.try_state::<Arc<companions::Companions>>();
+        set_lan_listeners_in(
+            &config_dir,
+            allow,
+            web.as_deref().map(Arc::as_ref),
+            #[cfg(desktop)]
+            share.as_deref().map(Arc::as_ref),
+            #[cfg(desktop)]
+            companions.as_deref().map(Arc::as_ref),
+        )
+    })
+    .await?
+}
+
+/// Settings → Web access. On: serve the web app with a new pairing code
+/// (loopback `127.0.0.1` by default, or `0.0.0.0` when `allowLanListeners` is on).
+/// Off: every paired browser is dropped.
 #[tauri::command]
 fn set_web_access(
     app: AppHandle,
@@ -5035,15 +5189,17 @@ fn set_web_access(
     on: bool,
 ) -> Result<remote::WebAccessView, String> {
     capabilities::needs(capabilities::current().web_access, "Web access")?;
+    let config_dir = app.state::<ShellState>().config_dir.clone();
     if !on {
         web.stop();
         #[cfg(desktop)]
         if let Some(companions) = app.try_state::<Arc<companions::Companions>>() {
             companions.set_web_origin(None);
         }
-        return Ok(web.view());
+        let mut view = web.view();
+        view.lan_allowed = nyx_core::fleet_lan::lan_bind_allowed(&config_dir);
+        return Ok(view);
     }
-    let config_dir = app.state::<ShellState>().config_dir.clone();
     let dispatch_app = app.clone();
     let dispatch: remote::Dispatch =
         Arc::new(move |command, args| remote_call(&dispatch_app, command, &args));
@@ -5054,13 +5210,9 @@ fn set_web_access(
             .get(path.to_string())
             .map(|asset| (asset.bytes, asset.mime_type))
     });
-    let view = web.start(
-        std::net::Ipv4Addr::UNSPECIFIED.into(),
-        remote::PORT,
-        Some(&config_dir),
-        dispatch,
-        assets,
-    )?;
+    let bind = nyx_core::fleet_lan::bind_ip_for(&config_dir);
+    let mut view = web.start(bind, remote::PORT, Some(&config_dir), dispatch, assets)?;
+    view.lan_allowed = nyx_core::fleet_lan::lan_bind_allowed(&config_dir);
     #[cfg(desktop)]
     if let Some(companions) = app.try_state::<Arc<companions::Companions>>() {
         companions.set_web_origin(web.primary_origin());
@@ -5074,6 +5226,15 @@ fn set_web_access(
 #[tauri::command]
 fn get_devices(web: State<'_, Arc<remote::WebAccess>>) -> remote_devices::DevicesView {
     web.devices()
+}
+
+/// Devices → Forget one remembered phone immediately. Desktop only.
+#[tauri::command]
+fn forget_device(
+    web: State<'_, Arc<remote::WebAccess>>,
+    id: String,
+) -> remote_devices::DevicesView {
+    web.forget_device(&id)
 }
 
 /// Devices → Sign out all browsers: a new pairing code ends every pairing.
@@ -5123,8 +5284,9 @@ async fn fleet_machines(
     let share = Arc::clone(&share);
     off_main(move || {
         let now = nyx_core::now_ms();
-        let (id, name, held) = share.fleet();
-        fleet::machines(fleet::local_card(&id, &name, now), held, now)
+        let (id, name, held, heartbeats) = share.fleet_with_liveness();
+        let local = fleet::local_card_with_compute(&id, &name, share.compute_status(), now);
+        fleet::machines_with_liveness(local, held, &heartbeats, now)
     })
     .await
 }
@@ -5174,15 +5336,22 @@ async fn join_hub(
     share: State<'_, Arc<hub_share::HubShare>>,
     address: String,
     code: String,
+    cf_access_id: Option<String>,
+    cf_access_secret: Option<String>,
 ) -> Result<hub_join::JoinView, String> {
     let config_dir = state.config_dir.clone();
     let share = Arc::clone(&share);
     off_main(move || {
         let (id, name, _) = share.fleet();
-        hub_join::join(
+        let cf = cf_access_id
+            .as_deref()
+            .zip(cf_access_secret.as_deref())
+            .filter(|(a, b)| !a.trim().is_empty() && !b.trim().is_empty());
+        hub_join::join_with_access(
             &config_dir,
             &address,
             &code,
+            cf,
             (&id, &name),
             nyx_core::now_ms(),
         )?;
@@ -5197,6 +5366,15 @@ async fn join_hub(
 async fn leave_hub(state: State<'_, ShellState>) -> Result<hub_join::JoinView, String> {
     let config_dir = state.config_dir.clone();
     off_main(move || hub_join::leave(&config_dir)).await?
+}
+
+/// Nearby Fleet shares found on the LAN (mDNS) and over Tailscale when
+/// "Connect away from home" is enabled. Desktop only.
+#[cfg(desktop)]
+#[tauri::command]
+async fn nearby_shares(state: State<'_, ShellState>) -> Result<Vec<nyx_core::NearbyShare>, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || hub_join::discover_nearby_all(&dir)).await?
 }
 
 /// Settings → Permissions → Paired computers: standing hub send grant.
@@ -5586,6 +5764,10 @@ fn remote_call(app: &AppHandle, command: &str, args: &Value) -> Result<Value, St
             state,
             arg(args, "id")?,
         )?),
+        "undo_forget_memory_row" => out(commands::memory::undo_forget_memory_row(
+            state,
+            arg(args, "id")?,
+        )?),
         "approve_memory_row" => out(commands::memory::approve_memory_row(
             state,
             arg(args, "id")?,
@@ -5714,12 +5896,24 @@ fn remote_call(app: &AppHandle, command: &str, args: &Value) -> Result<Value, St
             state,
             arg(args, "name")?,
         ))?),
+        "imagine_thumb" => out(block_on(commands::imagine::imagine_thumb(
+            state,
+            arg(args, "name")?,
+        ))?),
         // A browser sees only the pictures of the chats it started.
         "chat_picture" => {
             let path: String = arg(args, "path")?;
             out(imagine::chat_picture(&state.config_dir, &path, &|chat| {
                 chat.is_some_and(|id| web.owns(id))
             })?)
+        }
+        "chat_picture_thumb" => {
+            let path: String = arg(args, "path")?;
+            out(imagine::chat_picture_thumb(
+                &state.config_dir,
+                &path,
+                &|chat| chat.is_some_and(|id| web.owns(id)),
+            )?)
         }
         "chat_media" => {
             let path: String = arg(args, "path")?;
@@ -5894,6 +6088,43 @@ fn remote_call(app: &AppHandle, command: &str, args: &Value) -> Result<Value, St
             reply_pick(state, arg(args, "key")?);
             Ok(Value::Null)
         }
+        "transcribe_remote" => {
+            use base64::Engine as _;
+            let chat = arg::<Option<String>>(args, "conversationId")?.unwrap_or_default();
+            if !chat.is_empty() {
+                web_may_take(&web, &state.config_dir, open_here, &chat)?;
+            }
+            let wav: String = arg(args, "wav")?;
+            if wav.len() / 4 * 3 > voice::REMOTE_WAV_MAX + 3 {
+                return Err(voice::TOO_BIG.into());
+            }
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(wav.trim())
+                .map_err(|_| voice::NOT_WAV.to_string())?;
+            out(voice::transcribe_remote(
+                Some(app),
+                &state.config_dir,
+                &chat,
+                &bytes,
+            )?)
+        }
+        "speak_remote" => {
+            let chat = arg::<Option<String>>(args, "conversationId")?.unwrap_or_default();
+            if !chat.is_empty() {
+                web_may_take(&web, &state.config_dir, open_here, &chat)?;
+            }
+            let text: String = arg(args, "text")?;
+            let speech_voice = personality::speech_voice(&state.config_dir, &current(&state));
+            let asked = voice_live::hushes();
+            out(voice::speak_remote(
+                Some(app),
+                &state.config_dir,
+                &chat,
+                speech_voice,
+                &text,
+                asked,
+            )?)
+        }
         _ => Err(remote::refused()),
     }
 }
@@ -5950,11 +6181,52 @@ fn start_scheduler(app: &tauri::App) {
     let config_dir = app.state::<ShellState>().config_dir.clone();
     let handle = app.handle().clone();
     let dir = config_dir.clone();
+    let dir_alerts = config_dir.clone();
     scheduler::start(
         config_dir,
         move || scheduled_route(&dir),
         move |fired| {
             let _ = handle.emit(scheduler::RAN_EVENT, fired);
+            let failed = fired.result.failed();
+            let body: String = if failed {
+                fired.result.error.clone()
+            } else {
+                fired.result.text.chars().take(160).collect()
+            };
+            let web = handle.state::<Arc<remote::WebAccess>>();
+            web.notify_alert(&remote::RemoteAlert {
+                id: format!("sched:{}:{}", fired.id, nyx_core::now_ms()),
+                kind: if failed {
+                    "run_error".into()
+                } else {
+                    "run_done".into()
+                },
+                title: fired.name.clone(),
+                body: body.clone(),
+                conversation_id: None,
+            });
+            let (trust, pairs) = channel_asks::private_alert_targets(&dir_alerts);
+            if !pairs.is_empty() {
+                let store = nyx_agent::channels_net::os_keychain();
+                let msg = nyx_core::msg_channels::AlertMessage {
+                    id: format!("sched:{}", fired.id),
+                    kind: if failed {
+                        nyx_core::msg_channels::AlertKind::RunError
+                    } else {
+                        nyx_core::msg_channels::AlertKind::RunDone
+                    },
+                    title: fired.name.clone(),
+                    body,
+                };
+                nyx_core::msg_channels::dispatch_private_alerts(&trust, &pairs, &msg, |t, text| {
+                    let to = channel_inbox::ReplyTo {
+                        channel: t.channel,
+                        sender: t.sender.clone(),
+                        to: t.to.clone(),
+                    };
+                    channels::send_answer(&dir_alerts, &store, &to, text)
+                });
+            }
         },
     );
 }
@@ -5976,6 +6248,18 @@ fn start_channel_inbox(app: AppHandle) {
             let dir = config_dir.as_path();
             let store = nyx_agent::channels_net::os_keychain();
             let waiting = inbox::decisions(dir);
+            let web = app.state::<Arc<remote::WebAccess>>();
+            for d in &waiting {
+                if !d.chat_id.is_empty() && web.owns(&d.chat_id) {
+                    web.notify_alert(&remote::RemoteAlert {
+                        id: format!("inbox:{}:{}", d.kind, d.id),
+                        kind: "needs_you".into(),
+                        title: "Needs you".into(),
+                        body: d.what.clone(),
+                        conversation_id: Some(d.chat_id.clone()),
+                    });
+                }
+            }
             let texts = asks.sync(&waiting, &mut nyx_core::fill_random);
             if !texts.is_empty() {
                 for to in channel_asks::targets(dir) {
@@ -6152,7 +6436,37 @@ async fn install_shell_update(app: AppHandle, state: State<'_, ShellState>) -> R
         if !shell_update::UpdateView::now(&dir).updatable {
             return Err("This install doesn't update itself.".into());
         }
-        shell_update::plugin::install(&app, &dir).await
+        // Download only: restart is a separate tap so chat stays free.
+        shell_update::plugin::download(&app, &dir).await
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = (app, dir);
+        Err("Updates aren't available on this device.".into())
+    }
+}
+
+#[tauri::command]
+fn get_shell_update_phase() -> shell_update::UpdatePhase {
+    #[cfg(desktop)]
+    {
+        shell_update::plugin::phase()
+    }
+    #[cfg(not(desktop))]
+    {
+        shell_update::UpdatePhase::Idle
+    }
+}
+
+#[tauri::command]
+async fn restart_shell_update(app: AppHandle, state: State<'_, ShellState>) -> Result<(), String> {
+    let dir = state.config_dir.clone();
+    #[cfg(desktop)]
+    {
+        if !shell_update::UpdateView::now(&dir).updatable {
+            return Err("This install doesn't update itself.".into());
+        }
+        shell_update::plugin::apply(&app, &dir).await
     }
     #[cfg(not(desktop))]
     {
@@ -6530,7 +6844,7 @@ pub fn run() {
             {
                 let running = shell_update::version();
                 if let Some(old) = update_rollback::on_launch(&config_dir, &running) {
-                    let mut cmd = std::process::Command::new(&old);
+                    let mut cmd = nyx_core::proc_util::command(&old);
                     cmd.args(std::env::args_os().skip(1));
                     let _ = cmd.spawn();
                     std::process::exit(0);
@@ -6548,6 +6862,7 @@ pub fn run() {
             let t_settings = std::time::Instant::now();
             let loaded = settings::load(&config_dir);
             nyx_agent::providers::grok_cli_proxy::set_enabled(loaded.grok_cli_proxy);
+            nyx_agent::route::refusal_retry::set_enabled(loaded.retry_refused_locally);
             startup_timing::mark_step_if_slow("settings_load", t_settings);
             #[cfg(desktop)]
             {
@@ -6693,6 +7008,14 @@ pub fn run() {
                     &shell_update::version(),
                 ));
                 app.manage(Arc::new(hub_share::HubShare::open(&config, door)));
+                fleet_service::start_shell_lease(config.clone());
+                let share_for_resume = Arc::clone(&app.state::<Arc<hub_share::HubShare>>());
+                std::thread::spawn(move || {
+                    if share_for_resume.resume().is_err() {
+                        std::thread::sleep(std::time::Duration::from_millis(2200));
+                        let _ = share_for_resume.resume();
+                    }
+                });
             }
             #[cfg(desktop)]
             hub_join::start(
@@ -6714,6 +7037,13 @@ pub fn run() {
                     web_for_companions.set_companion_port(host.active_port());
                     companions::watch(handle, host);
                 });
+            }
+            // Installed chat models get their missing draft models, quietly.
+            #[cfg(desktop)]
+            {
+                let handle = app.handle().clone();
+                let dir = app.state::<ShellState>().config_dir.clone();
+                std::thread::spawn(move || model_library::fetch_missing_drafters(handle, dir));
             }
             // Chat events reach paired browsers too; each page keeps its own
             // conversation's.
@@ -6740,6 +7070,8 @@ pub fn run() {
             }
             // Home Assistant tools when the user has consented and configured them.
             home_assistant::register(app.state::<ShellState>().config_dir.clone());
+            // Matter tools: no required setup; sidecar downloads on first use.
+            home_matter::register(app.state::<ShellState>().config_dir.clone());
             #[cfg(desktop)]
             start_scheduler(app);
             #[cfg(desktop)]
@@ -6952,6 +7284,7 @@ pub fn run() {
             set_theme,
             set_dock_panels,
             set_grok_cli_proxy,
+            set_retry_refused_locally,
             save_dock_layout,
             open_external,
             set_api_key,
@@ -6966,6 +7299,8 @@ pub fn run() {
             send_chat,
             toggle_message_reaction,
             transcribe,
+            transcribe_remote,
+            speak_remote,
             voice_live::voice_live_start,
             voice_live::voice_live_chat,
             voice_live::voice_live_stop,
@@ -7030,8 +7365,6 @@ pub fn run() {
             restore_project_session,
             delete_project_session,
             clear_chat,
-            get_hangout_mode,
-            set_hangout_mode,
             forget_message,
             stage_attachment,
             stage_attachment_paths,
@@ -7057,6 +7390,7 @@ pub fn run() {
             commands::memory::search_memory,
             commands::memory::edit_memory_row,
             commands::memory::forget_memory_row,
+            commands::memory::undo_forget_memory_row,
             commands::memory::approve_memory_row,
             commands::memory::set_memory_writes,
             commands::memory::pause_memory_row,
@@ -7166,6 +7500,7 @@ pub fn run() {
             get_wake_word,
             wake_word_act,
             wake_word_feed_local,
+            wake_word_push_pcm,
             journal_add,
             journal_act,
             journal_to_mission,
@@ -7219,6 +7554,10 @@ pub fn run() {
             commands::skills::get_skill_library,
             commands::skills::install_library_skill,
             commands::skills::install_library_pack,
+            commands::skills::get_store_catalog,
+            commands::skills::install_store_item,
+            commands::skills::rollback_store_item,
+            commands::skills::remove_store_item,
             commands::skills::preview_skill_install,
             commands::skills::confirm_skill_install,
             commands::skills::take_skill_install_offer,
@@ -7277,7 +7616,9 @@ pub fn run() {
             commands::imagine::imagine_generate,
             commands::imagine::imagine_cancel,
             commands::imagine::imagine_image,
+            commands::imagine::imagine_thumb,
             commands::imagine::chat_picture,
+            commands::imagine::chat_picture_thumb,
             commands::imagine::chat_media,
             commands::imagine::save_chat_media_to_library,
             commands::imagine::list_chat_artifacts,
@@ -7307,6 +7648,7 @@ pub fn run() {
             commands::models::save_brave_key,
             commands::models::revoke_ai_premium,
             commands::models::get_local_ai,
+            commands::models::rescan_local_ai,
             commands::models::save_local_ai,
             commands::models::start_local_engine_download,
             commands::models::cancel_local_engine_download,
@@ -7316,6 +7658,7 @@ pub fn run() {
             commands::models::check_model_file,
             commands::models::run_local_speed_test,
             commands::models::set_local_keep_loaded,
+            commands::models::set_local_preferred,
             commands::models::set_local_dynamic,
             commands::models::set_local_use,
             commands::models::set_prompt_tidy,
@@ -7323,6 +7666,7 @@ pub fn run() {
             commands::models::get_model_library,
             commands::models::download_models,
             commands::models::pause_model_downloads,
+            commands::models::cancel_model_downloads,
             commands::models::remove_library_model,
             commands::models::remove_retired_model,
             commands::models::search_hf_gguf,
@@ -7330,7 +7674,10 @@ pub fn run() {
             commands::models::download_hf_gguf,
             get_web_access,
             set_web_access,
+            get_lan_listeners,
+            set_lan_listeners,
             get_devices,
+            forget_device,
             forget_all_devices,
             #[cfg(desktop)]
             get_share,
@@ -7367,7 +7714,27 @@ pub fn run() {
             #[cfg(desktop)]
             leave_hub,
             #[cfg(desktop)]
+            nearby_shares,
+            #[cfg(desktop)]
             fleet_usage,
+            #[cfg(desktop)]
+            fleet_service::get_fleet_links,
+            #[cfg(desktop)]
+            fleet_service::unpair_fleet_peer,
+            #[cfg(desktop)]
+            fleet_service::sync_fleet_peer,
+            #[cfg(desktop)]
+            fleet_service::unpair_share_peer,
+            #[cfg(desktop)]
+            fleet_service::get_fleet_service,
+            #[cfg(desktop)]
+            fleet_service::set_fleet_service,
+            #[cfg(desktop)]
+            fleet_remote::get_remote_fleet_status,
+            #[cfg(desktop)]
+            fleet_remote::set_away_from_home,
+            #[cfg(desktop)]
+            fleet_remote::set_cloudflare_tunnel,
             #[cfg(desktop)]
             get_fleet_rows,
             #[cfg(desktop)]
@@ -7383,6 +7750,8 @@ pub fn run() {
             set_update_channel,
             check_shell_update,
             install_shell_update,
+            get_shell_update_phase,
+            restart_shell_update,
             #[cfg(desktop)]
             os_extras::get_autostart,
             #[cfg(desktop)]
@@ -7475,11 +7844,23 @@ pub fn run() {
             commands::pc::set_home_assistant,
             commands::pc::set_home_assistant_token,
             commands::pc::test_home_assistant,
+            commands::pc::get_home_matter,
+            commands::pc::commission_home_matter,
+            commands::pc::check_matter_pairing_code,
+            commands::pc::get_hub_mode,
+            commands::pc::set_hub_mode,
+            commands::pc::set_hub_mode_service,
+            commands::pc::get_thread_otbr,
+            commands::pc::enable_thread_otbr,
+            commands::pc::get_matter_bridge,
+            commands::pc::set_matter_bridge,
             commands::pc::set_pc_files_switch,
             commands::pc::set_pc_folders,
             commands::pc::set_pc_models_folder,
             #[cfg(desktop)]
             commands::pc::add_pc_printer,
+            #[cfg(desktop)]
+            commands::pc::find_pc_printers,
             commands::pc::remove_pc_printer,
             commands::pc::set_pc_printer_on,
             #[cfg(desktop)]
@@ -7501,6 +7882,7 @@ pub fn run() {
             change_rows::change_row_keep,
             change_rows::change_row_restore,
             commands::privacy::save_defaults,
+            commands::privacy::pick_folder,
             commands::privacy::get_privacy,
             quiet_chip,
             commands::privacy::get_diagnostics,
@@ -7634,8 +8016,11 @@ pub fn run() {
                 // A computer that paired since Devices last looked stays paired.
                 #[cfg(desktop)]
                 if let Some(share) = app.try_state::<Arc<hub_share::HubShare>>() {
+                    nyx_core::stop_advertise();
                     share.save();
                 }
+                #[cfg(desktop)]
+                fleet_service::release_shell_lease(&app.state::<ShellState>().config_dir);
             }
             // macOS hands a clicked nyx:// link to the running app as an event,
             // not as argv, so a skill install link would otherwise do nothing.
@@ -7677,8 +8062,10 @@ fn quit_steps() {
 pub(crate) fn before_update_exit(app: &AppHandle) {
     quit_steps();
     if let Some(share) = app.try_state::<Arc<hub_share::HubShare>>() {
+        nyx_core::stop_advertise();
         share.save();
     }
+    fleet_service::release_shell_lease(&app.state::<ShellState>().config_dir);
     app.cleanup_before_exit();
 }
 
@@ -8040,7 +8427,7 @@ mod command_tests {
         // The check tells a hook that is gone, or that asks for a type the
         // app never manages (try_state then finds nothing, and nothing is
         // saved), from the real one.
-        let hook = "                if let Some(share) = app.try_state::<Arc<hub_share::HubShare>>() {\n                    share.save();\n                }\n";
+        let hook = "                if let Some(share) = app.try_state::<Arc<hub_share::HubShare>>() {\n                    nyx_core::stop_advertise();\n                    share.save();\n                }\n";
         assert_eq!(src.matches(hook).count(), 1);
         assert!(!quitting_saves_the_share(&src.replace(hook, "")));
         assert!(!quitting_saves_the_share(&src.replace(
@@ -9640,5 +10027,58 @@ mod halt_key_tests {
             parsed,
             Shortcut::new(Some(Modifiers::SUPER | Modifiers::SHIFT), Code::Escape)
         );
+    }
+}
+
+#[cfg(all(test, desktop))]
+mod lan_listeners_tests {
+    use super::set_lan_listeners_in;
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::sync::Arc;
+
+    #[test]
+    fn toggling_lan_listeners_off_stops_active_web_share_and_companions() {
+        let dir = std::env::temp_dir().join(format!("nyx-lib-lan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let web = super::remote::WebAccess::default();
+        let dispatch: super::remote::Dispatch = Arc::new(|_, _| Ok(serde_json::json!({})));
+        let assets: super::remote::Assets = Arc::new(|_| None);
+        web.start(
+            nyx_core::fleet_lan::bind_ip_for(&dir),
+            0,
+            Some(&dir),
+            dispatch,
+            assets,
+        )
+        .unwrap();
+        assert_eq!(web.bind_ip(), Some(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+
+        let share = super::hub_share::HubShare::open_headless(&dir);
+        let on = share.start().unwrap();
+        assert!(on.on);
+
+        let companions = super::companions::Companions::open(&dir);
+        assert_eq!(
+            companions.effective_bind(),
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        );
+
+        assert!(set_lan_listeners_in(&dir, true, Some(&web), Some(&share), Some(&companions)).unwrap());
+        assert!(nyx_core::fleet_lan::lan_bind_allowed(&dir));
+        assert_eq!(
+            companions.effective_bind(),
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+        );
+
+        assert!(!set_lan_listeners_in(&dir, false, Some(&web), Some(&share), Some(&companions)).unwrap());
+        assert!(!nyx_core::fleet_lan::lan_bind_allowed(&dir));
+        assert_eq!(web.bind_ip(), None);
+        assert!(!web.view().on);
+        assert!(!share.view().on);
+        assert!(!companions.view().on);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

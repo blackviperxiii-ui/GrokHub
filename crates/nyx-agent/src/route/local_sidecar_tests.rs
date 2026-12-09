@@ -800,6 +800,10 @@ fn a_drafter_or_vision_projector_file_is_never_the_chat_model() {
         "Huihui-gemma-4-E2B-it-qat-q4_0-unquantized-abliterated-Q4_K.gguf"
     )));
     assert!(helper_gguf(&dir.join("mmproj-gemma-4-E4B-it-BF16.gguf")));
+    // A picture model and its text encoder aren't chat models either, so the
+    // Local AI page never lists or blocks them.
+    assert!(helper_gguf(&dir.join("z_image_turbo-Q4_K.gguf")));
+    assert!(helper_gguf(&dir.join("Qwen3-4B-Instruct-2507-Q4_K_M.gguf")));
 }
 
 #[test]
@@ -1178,7 +1182,7 @@ fn a_failed_start_sheds_its_projector_before_its_drafter() {
 }
 
 #[test]
-fn a_pair_that_does_not_fit_steps_down_until_one_does() {
+fn only_running_out_of_memory_steps_down_and_only_once() {
     use super::super::local_swap::StandIn;
     let m = |id: &str| nyx_core::local_setup::model_by_id(id).unwrap();
     let file = |id: &str| PathBuf::from("/home/user/models").join(m(id).file);
@@ -1191,21 +1195,6 @@ fn a_pair_that_does_not_fit_steps_down_until_one_does() {
         .iter()
         .map(|id| (m(id), file(id)))
         .collect();
-    let no_room = autoconfig::PAIR_NO_ROOM;
-    // Each pair refused in turn walks down to the smallest model, then stops.
-    assert_eq!(
-        next_step(no_room, &file(g12b), &disk, false),
-        Some((file(e4b), StandIn::Tight))
-    );
-    assert_eq!(
-        next_step(no_room, &file(e4b), &disk, false),
-        Some((file(e2b), StandIn::Tight))
-    );
-    assert_eq!(
-        next_step(no_room, &file(e2b), &disk, false),
-        None,
-        "nothing smaller on disk"
-    );
     // Out of memory steps once; a second one ends the walk.
     let drafted = LaunchArgs {
         draft: Some(Box::new(super::super::local_spec::DraftArgs {
@@ -1222,32 +1211,19 @@ fn a_pair_that_does_not_fit_steps_down_until_one_does() {
         Some((file(e4b), StandIn::OutOfMemory))
     );
     assert_eq!(next_step(&oom, &file(e4b), &disk, true), None);
-    // A pair refused after that still stands in as out of memory, so the
-    // planner holds it until the next unload.
     assert_eq!(
-        next_step(no_room, &file(e4b), &disk, true),
-        Some((file(e2b), StandIn::OutOfMemory))
+        next_step(&oom, &file(e2b), &disk, false),
+        None,
+        "nothing smaller on disk"
     );
-    assert_eq!(
-        next_step(
-            "local model server stopped before it was ready",
-            &file(g12b),
-            &disk,
-            false
-        ),
-        None
-    );
-    assert_eq!(
-        pair_no_room_error(&file(g12b), no_room),
-        "There isn't room for Gemma 4 12B and its draft model together, and no smaller model on disk fits with its draft. Close some apps, or download a smaller model in Settings → Local model."
-    );
-    assert_eq!(
-        pair_no_room_error(
-            &file(g12b),
-            &format!("{no_room}, because {}", autoconfig::PAIR_OVERRIDE)
-        ),
-        "There isn't room for Gemma 4 12B and its draft model together, because the GPU layers setting in Settings → Local model keeps part of the model off the GPU, and no smaller model on disk fits with its draft. Clear the GPU layers setting, or download a smaller model."
-    );
+    // Any other failed start stays on the pick: a drafter that doesn't fit
+    // never reaches the walk, since the model then starts alone.
+    for err in [
+        "local model server stopped before it was ready",
+        "there isn't room for the model and its draft model together",
+    ] {
+        assert_eq!(next_step(err, &file(g12b), &disk, false), None, "{err}");
+    }
 }
 
 #[test]
@@ -2661,5 +2637,41 @@ fn a_triage_asks_only_a_warm_idle_server_and_never_loads_one() {
     drop(_busy);
 
     stop_global();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn preferred_model_pins_home_and_resolves_a_path_on_disk() {
+    let dir = crate::harness::test_dir("preferred-home");
+    assert!(!preferred_set(&dir));
+    assert!(!home_forced(&dir));
+
+    let model = dir.join("pinned.gguf");
+    std::fs::write(&model, b"GGUF").unwrap();
+    std::fs::write(
+        dir.join("local_ai.json"),
+        serde_json::json!({
+            "preferredModel": model.to_string_lossy(),
+            "ownFiles": [model.to_string_lossy()],
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    assert_eq!(
+        preferred_model(&dir).as_deref(),
+        Some(model.to_string_lossy().as_ref())
+    );
+    assert!(preferred_set(&dir));
+    assert!(home_forced(&dir));
+    assert_eq!(resolve_preferred_file(&dir).as_deref(), Some(model.as_path()));
+    assert_eq!(find_model(&dir).as_deref(), Some(model.as_path()));
+
+    std::fs::write(
+        dir.join("local_ai.json"),
+        serde_json::json!({ "preferredModel": "" }).to_string(),
+    )
+    .unwrap();
+    assert!(!preferred_set(&dir));
     let _ = std::fs::remove_dir_all(&dir);
 }

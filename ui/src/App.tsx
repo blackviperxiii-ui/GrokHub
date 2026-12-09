@@ -1,5 +1,9 @@
 import { Activity, lazy, Suspense, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { errorText } from "./errorText";
 import { PageBoundary } from "./features/page-boundary/PageBoundary";
+import { markCodeTabOpened } from "./features/fleet/detectedTools";
+import { useDeveloperSettings } from "./features/fleet/useDeveloperSettings";
+import { startPoll } from "./features/poll/startPoll";
 import {
   CORE_ONLY,
   getCapabilities,
@@ -13,18 +17,22 @@ import {
   onCompanionEvent,
   onHalt,
   onLocalEngineEvent,
+  onRemoteAlert,
   onSkillInstallOffer,
   onUpdateAvailable,
   saveDockLayout,
   shareSchedulerClock,
   takeSkillInstallOffer,
   uiReady,
+  undoForgetMemoryRow,
   WEB,
   workboardSweepUndo,
   type BoardSwept,
   type Capabilities,
   type DockLayout,
+  type MemoryNotes,
   type Profile,
+  type RemoteAlert,
   type SkillInstallPreview,
 } from "./api";
 import { SkillInstallConfirm } from "./SkillInstallConfirm";
@@ -56,6 +64,7 @@ import {
 } from "./notices";
 import { Chat, newConversationId, type Prefill } from "./Chat";
 import { useChipRow } from "./Chips";
+import { MicPrivacyIndicator } from "./MicPrivacyIndicator";
 import { RecordIndicator } from "./RecordIndicator";
 import { HALT_DONE, HALT_FAILED, HaltButton, HaltNote, haltShown, isHaltKey } from "./Halt";
 import { NO_SOURCES, Palette, type PaletteAction } from "./Palette";
@@ -77,7 +86,6 @@ import { LOGO_MARK_URL, PRODUCT_NAME } from "./brand";
 import { Rail } from "./Rail";
 import { ChatLeft, ChatSide, ChatSnapshot } from "./ChatSide";
 import { StatusPills } from "./StatusPills";
-import { ChatTabMenu, ClearChatDialog } from "./ClearChat";
 import {
   Dock,
   cleanLayout,
@@ -98,12 +106,16 @@ import {
   preloadViews,
   type View,
 } from "./features/views/viewRegistry";
-import { AutoNote, FirstRun, useAutoSetup } from "./AutoSetup";
-import { FirstRunV2 } from "./FirstRunV2";
+import { AutoNote, useAutoSetup } from "./AutoSetup";
 import { OnboardStage } from "./GetToKnowYou";
 import { LocalSetupNote } from "./features/first-run/LocalSetupNote";
 import { useLocalSetup } from "./features/first-run/useLocalSetup";
+import { CloseDirtyPrompt } from "./features/code/CloseDirtyPrompt";
 import { WindowControls } from "./WindowControls";
+import { Loading } from "./features/loading/Loading";
+
+const FirstRun = lazy(() => import("./AutoSetup").then((m) => ({ default: m.FirstRun })));
+const FirstRunV2 = lazy(() => import("./FirstRunV2").then((m) => ({ default: m.FirstRunV2 })));
 
 const Agents = lazy(VIEW_LOADERS.agents);
 const Connectors = lazy(VIEW_LOADERS.connectors);
@@ -132,13 +144,12 @@ const CLOCK_SHARE_MS = 5 * 60 * 1000;
 
 /** A page that stays mounted once it has opened. Hidden, it keeps its state
  * (a half-typed form stays) and its effects stop; they run again when it
- * shows, so its lists reload. */
+ * shows, so its lists reload. Reload is read-only: Connectors never closes
+ * app-level MCP clients on hide or remount. */
 function Page({ shown, children }: { shown: boolean; children: ReactNode }) {
   return (
     <Activity mode={shown ? "visible" : "hidden"}>
-      <PageBoundary>
-        <Suspense fallback={null}>{children}</Suspense>
-      </PageBoundary>
+      <PageBoundary>{children}</PageBoundary>
     </Activity>
   );
 }
@@ -177,6 +188,7 @@ export function App() {
   const view = nav.view;
   const before = nav.before;
   const setView = useCallback((next: View) => {
+    if (next === "code") markCodeTabOpened();
     setNav((now) => {
       const opened = now.opened.has(next) ? now.opened : new Set(now.opened).add(next);
       const nextBefore = next !== "settings" ? next : now.before;
@@ -196,6 +208,7 @@ export function App() {
   // A browser is the web app from its first render: it must not run a
   // desktop-only step (the last chat, say) while its capabilities load.
   const [caps, setCaps] = useState<Capabilities>(() => (inShell() ? CORE_ONLY : WEB));
+  const dev = useDeveloperSettings(!caps.remote && Boolean(caps.code), view);
   // The palette (Ctrl+K, Command).
   const [palette, setPalette] = useState<false | "all">(false);
   const [railPrefs, setRailPrefs] = useState<RailPrefs>(() => loadRailPrefs());
@@ -234,18 +247,18 @@ export function App() {
   const [sheet, setSheet] = useState(false);
   const paletteChips = useChipRow({ surface: "palette", active: palette === "all" });
   const [signedOut, setSignedOut] = useState(false);
-  const [goTo, setGoTo] = useState<{ section: Section; n: number; model?: string }>();
+  const [goTo, setGoTo] = useState<{ section: Section; n: number; model?: string; targetText?: string }>();
+  const [channelsFocus, setChannelsFocus] = useState(0);
   const [notices, setNotices] = useState<Notices>(NO_NOTICES);
+  const [notifPerm, setNotifPerm] = useState<NotificationPermission>(() =>
+    typeof Notification !== "undefined" ? Notification.permission : "denied",
+  );
   const [open, setOpen] = useState<{ id: string; n: number }>();
   /** Open a Code project session in the agent window (not Hangout Chat). */
   const [codeOpen, setCodeOpen] = useState<{ id: string; n: number }>();
   /** The chat History deleted last, and every chat it has deleted: Delete all
    * reports its chats in one tick, so one id would lose all but the last. */
   const [deleted, setDeleted] = useState<{ id: string; ids: string[]; n: number }>();
-  /** The Chat tab's right-click menu, at the pointer; then its confirm; then the clear. */
-  const [tabMenu, setTabMenu] = useState<{ x: number; y: number } | null>(null);
-  const [askClear, setAskClear] = useState(false);
-  const [clear, setClear] = useState<{ n: number }>();
   const [skillInstall, setSkillInstall] = useState<SkillInstallPreview | null>(null);
   const [activity, setActivity] = useState<Record<string, ActivityItem>>({});
   // Which work card each chat works, from the Workboard's last load.
@@ -293,9 +306,13 @@ export function App() {
     if (tabs.every((tab) => nav.opened.has(tab))) return nav.opened;
     return new Set([...nav.opened, ...tabs]);
   })();
+  useEffect(() => {
+    if (opened.has("code") && !caps.remote) markCodeTabOpened();
+  }, [opened, caps.remote]);
   // A screen recording or an audio check is running: the bar holding its
   // clock and Stop stays on screen in a narrow window too.
   const [recLive, setRecLive] = useState(false);
+  const [memoryRestored, setMemoryRestored] = useState<{ notes: MemoryNotes; n: number } | null>(null);
   const barAway = useHidingBar(palette !== false || (canHalt && recLive));
   useOverscroll();
   const notify = useCallback((kind: NoticeKind, text: string, action?: NoticeAction, from?: string) => {
@@ -327,7 +344,15 @@ export function App() {
   const swept = useRef<number>(undefined);
   const noteSweep = useCallback(
     (sweep: BoardSwept | null) => {
-      if (!sweep || swept.current === sweep.at) return;
+      if (
+        !sweep ||
+        typeof sweep.at !== "number" ||
+        typeof sweep.text !== "string" ||
+        sweep.text.trim().length === 0 ||
+        swept.current === sweep.at
+      ) {
+        return;
+      }
       swept.current = sweep.at;
       notify("info", sweep.text, { kind: "undoSweep", label: "Undo" }, "Workboard");
     },
@@ -510,7 +535,7 @@ export function App() {
   const halt = useCallback(() => {
     haltDesktop().then(
       () => setHaltNote(HALT_DONE),
-      (err) => setHaltNote(`${HALT_FAILED} ${String(err)}`),
+      (err) => setHaltNote(`${HALT_FAILED} ${errorText(err)}`),
     );
   }, []);
   // The shell's scheduler fires jobs at local times, so it needs this
@@ -518,8 +543,7 @@ export function App() {
   useEffect(() => {
     const share = () => void shareSchedulerClock().catch(() => {});
     share();
-    const timer = window.setInterval(share, CLOCK_SHARE_MS);
-    return () => window.clearInterval(timer);
+    return startPoll(share, { intervalMs: CLOCK_SHARE_MS });
   }, []);
   // A companion's wake opens a new chat; what it heard is sent in the open one.
   useEffect(() => {
@@ -597,6 +621,46 @@ export function App() {
       stop?.();
     };
   }, [notifyRun]);
+  useEffect(() => {
+    let dropped = false;
+    let stop: (() => void) | undefined;
+    void onRemoteAlert((alert: RemoteAlert) => {
+      if (dropped) return;
+      const action = alert.conversationId
+        ? { kind: "chat" as const, label: "Open chat", id: alert.conversationId }
+        : undefined;
+      notify(alert.kind === "needs_you" ? "info" : "success", alert.body, action, alert.title);
+      if (
+        caps.remote &&
+        typeof Notification !== "undefined" &&
+        Notification.permission === "granted"
+      ) {
+        const targetUrl = alert.url || "/";
+        if (typeof navigator !== "undefined" && "serviceWorker" in navigator) {
+          void navigator.serviceWorker.ready
+            .then((reg) =>
+              reg.showNotification(alert.title, {
+                body: alert.body,
+                tag: alert.id,
+                data: { url: targetUrl, conversationId: alert.conversationId },
+              }),
+            )
+            .catch(() => {
+              new Notification(alert.title, { body: alert.body, tag: alert.id });
+            });
+        } else {
+          new Notification(alert.title, { body: alert.body, tag: alert.id });
+        }
+      }
+    }).then((unlisten) => {
+      if (dropped) unlisten();
+      else stop = unlisten;
+    });
+    return () => {
+      dropped = true;
+      stop?.();
+    };
+  }, [caps.remote, notify]);
   /** A fresh conversation, as the chat's own New chat button starts. */
   const newChat = useCallback(() => {
     setPrefill((now) => ({ text: "", n: (now?.n ?? 0) + 1, conversationId: newConversationId() }));
@@ -736,7 +800,7 @@ export function App() {
     else if (action.kind === "command") runners[action.id]?.();
     else if (action.kind === "chat") openSaved(action.id);
     else {
-      setGoTo((now) => ({ section: action.section, n: (now?.n ?? 0) + 1 }));
+      setGoTo((now) => ({ section: action.section, n: (now?.n ?? 0) + 1, targetText: action.targetText }));
       setView("settings");
     }
   }
@@ -756,10 +820,19 @@ export function App() {
     }
     else if (action.kind === "automations") setView("automations");
     else if (action.kind === "settings") run({ kind: "settings", section: action.section });
+    else if (action.kind === "undoForget") {
+      undoForgetMemoryRow(action.id).then(
+        (restored) => {
+          setMemoryRestored((now) => ({ notes: restored, n: (now?.n ?? 0) + 1 }));
+          notify("success", "Restored to Personal.", undefined, "Personal");
+        },
+        (err) => notify("error", `Undo didn't go through: ${errorText(err)}`, undefined, "Personal"),
+      );
+    }
     else
       workboardSweepUndo().then(
         () => notify("success", "Put the archived cards back in Todo.", undefined, "Workboard"),
-        (err) => notify("error", `Undo didn't go through: ${String(err)}`, undefined, "Workboard"),
+        (err) => notify("error", `Undo didn't go through: ${errorText(err)}`, undefined, "Workboard"),
       );
   }
   /** One page's node, mounted only once it has opened and this platform has
@@ -788,7 +861,6 @@ export function App() {
                 prefill={prefill}
                 open={open}
                 deleted={deleted}
-                clear={clear}
                 onConversation={setChatSession}
                 active={active}
                 remote={Boolean(caps.remote)}
@@ -853,6 +925,10 @@ export function App() {
               onOpenChat={openSaved}
               onAsk={ask}
               onSettings={(section) => run({ kind: "settings", section })}
+              onOpenChannels={() => {
+                setChannelsFocus((n) => n + 1);
+                openView("connectors");
+              }}
             />
           </Page>
         ) : null;
@@ -904,19 +980,17 @@ export function App() {
         // Code hides its own pages: its agent window stays mounted like Chat.
         return opened.has("code") && !caps.remote ? (
           <PageBoundary key="code" shown={shown}>
-            <Suspense fallback={null}>
-              <Code
-                shown={shown}
-                onOpenSettings={() => setView("settings")}
-                onSignIn={() => run({ kind: "settings", section: "account" })}
-                onOpenView={openView}
-                onOpenPalette={() => setPalette("all")}
-                grokSignIn={Boolean(caps.grokSignIn)}
-                onSession={onAgentSession}
-                deleted={deleted}
-                open={codeOpen}
-              />
-            </Suspense>
+            <Code
+              shown={shown}
+              onOpenSettings={() => setView("settings")}
+              onSignIn={() => run({ kind: "settings", section: "account" })}
+              onOpenView={openView}
+              onOpenPalette={() => setPalette("all")}
+              grokSignIn={Boolean(caps.grokSignIn)}
+              onSession={onAgentSession}
+              deleted={deleted}
+              open={codeOpen}
+            />
           </PageBoundary>
         ) : null;
       case "command":
@@ -963,7 +1037,17 @@ export function App() {
       case "memory":
         return opened.has("memory") ? (
           <Page key="memory" shown={shown}>
-            <Memory />
+            <Memory
+              onForget={(id, text) =>
+                notify(
+                  "info",
+                  `Forgot "${text}"`,
+                  { kind: "undoForget", label: "Undo", id },
+                  "Personal",
+                )
+              }
+              restored={memoryRestored}
+            />
           </Page>
         ) : null;
       case "skills":
@@ -975,7 +1059,7 @@ export function App() {
       case "connectors":
         return opened.has("connectors") ? (
           <Page key="connectors" shown={shown}>
-            <Connectors remote={Boolean(caps.remote)} />
+            <Connectors remote={Boolean(caps.remote)} focusChannels={channelsFocus} />
           </Page>
         ) : null;
       case "marketplace":
@@ -1007,10 +1091,13 @@ export function App() {
           <Page key="settings" shown={shown}>
             <Settings
               caps={caps}
+              shown={shown}
               goTo={goTo}
               onClose={() => setView(before)}
               backTo={VIEW_LABELS[before]}
               onProfile={setProfile}
+              onToast={notify}
+              onOpenStore={() => setView("skills")}
             />
           </Page>
         ) : null;
@@ -1038,169 +1125,191 @@ export function App() {
         ) : null;
     }
   }
+  const modalOpen =
+    palette === "all" ||
+    sheet ||
+    Boolean(skillInstall) ||
+    Boolean(caps.autoSetup && auto.reply?.firstRun);
+
   return (
     <div className={barAway ? "app bar-away" : "app"}>
-      <header className="topbar" {...(drags ? { "data-tauri-drag-region": "" } : {})}>
-        <div className="brand-mark" {...(drags ? { "data-tauri-drag-region": "deep" } : {})}>
-          <img src={LOGO_MARK_URL} alt="" width={22} height={22} />
-          <span>{PRODUCT_NAME}</span>
-        </div>
-        <div className="topbar-fill" {...(drags ? { "data-tauri-drag-region": "" } : {})} />
-        <StatusPills
-          remote={Boolean(caps.remote)}
-          refresh={`${view === "settings"}:${busy}`}
-          onSettings={(section) => run({ kind: "settings", section })}
-        />
-        {canHalt && haltShown(desktopOn, busy) && <HaltButton onHalt={halt} />}
-        <ActivityDock
-          items={Object.values(activity)}
-          onOpenChat={() => setView("chat")}
-          onOpenAutomations={() => setView("automations")}
-          cardFor={(chat) => cardChats[chat]}
-          onOpenCard={(id) => {
-            setOpenCard((now) => ({ id, n: (now?.n ?? 0) + 1 }));
-            setView("workboard");
-          }}
-        />
-        {canHalt && (
-          <RecordIndicator
-            onEvent={(event) =>
-              notify(
-                event.ok ? "success" : "error",
-                event.text,
-                event.chat ? { kind: "chat", label: "Open report", id: event.chat } : undefined,
-                event.kind === "audio" ? "Audio check" : "Screen recording",
-              )
-            }
-            onLive={setRecLive}
+      <div data-app-root className="app-root">
+        <a className="skip-link" href="#main">
+          Skip to content
+        </a>
+        <header className="topbar" {...(drags ? { "data-tauri-drag-region": "" } : {})}>
+          <div className="brand-mark" {...(drags ? { "data-tauri-drag-region": "deep" } : {})}>
+            <img src={LOGO_MARK_URL} alt="" width={22} height={22} />
+            <span>{PRODUCT_NAME}</span>
+          </div>
+          <div className="topbar-fill" {...(drags ? { "data-tauri-drag-region": "" } : {})} />
+          <StatusPills
+            remote={Boolean(caps.remote)}
+            refresh={`${view === "settings"}:${busy}`}
+            onSettings={(section) => run({ kind: "settings", section })}
           />
-        )}
-        <NoticeBell
-          notices={notices}
-          onOpen={() => setNotices(markRead)}
-          onClear={() => setNotices(clearNotices)}
-          onAction={noticeAction}
-        />
-        <button
-          type="button"
-          className="palette-open"
-          aria-label="Command"
-          title="Command palette (Ctrl+K)"
-          onClick={() => setPalette("all")}
-        >
-          <span>Command</span>
-          <kbd className="palette-key-hint" aria-hidden="true">
-            Ctrl+K
-          </kbd>
-        </button>
-        {drags && <WindowControls />}
-      </header>
-      <div className="app-body">
-        <Rail
-          caps={caps}
-          view={view}
-          pinned={railPrefs.pinned}
-          collapsed={railPrefs.collapsed}
-          onOpen={setView}
-          onChatMenu={setTabMenu}
-          onPin={setRailPin}
-          onToggleSection={toggleRailSection}
-          profile={profile}
-          // The web app's Settings has no Account page: the avatar only shows there.
-          onProfile={caps.remote ? undefined : () => run({ kind: "settings", section: "account" })}
-        />
-        <main className="views">
-          {haltNote && <HaltNote text={haltNote} onDismiss={() => setHaltNote(undefined)} />}
+          {canHalt && haltShown(desktopOn, busy) && <HaltButton onHalt={halt} />}
+          <ActivityDock
+            items={Object.values(activity)}
+            onOpenChat={() => setView("chat")}
+            onOpenAutomations={() => setView("automations")}
+            cardFor={(chat) => cardChats[chat]}
+            onOpenCard={(id) => {
+              setOpenCard((now) => ({ id, n: (now?.n ?? 0) + 1 }));
+              setView("workboard");
+            }}
+          />
+          {canHalt && (
+            <MicPrivacyIndicator
+              onOpenSettings={() => run({ kind: "settings", section: "localAi" })}
+            />
+          )}
+          {canHalt && (
+            <RecordIndicator
+              onEvent={(event) =>
+                notify(
+                  event.ok ? "success" : "error",
+                  event.text,
+                  event.chat ? { kind: "chat", label: "Open report", id: event.chat } : undefined,
+                  event.kind === "audio" ? "Audio check" : "Screen recording",
+                )
+              }
+              onLive={setRecLive}
+            />
+          )}
+          {caps.remote && notifPerm === "default" && (
+            <button
+              type="button"
+              className="quiet alerts-enable"
+              onClick={() => {
+                if (typeof Notification === "undefined") return;
+                void Notification.requestPermission().then(setNotifPerm);
+              }}
+            >
+              Enable alerts
+            </button>
+          )}
+          <NoticeBell
+            notices={notices}
+            onOpen={() => setNotices(markRead)}
+            onClear={() => setNotices(clearNotices)}
+            onAction={noticeAction}
+          />
+          <button
+            type="button"
+            className="palette-open"
+            aria-label="Command"
+            title="Command palette (Ctrl+K)"
+            onClick={() => setPalette("all")}
+          >
+            <span>Command</span>
+            <kbd className="palette-key-hint" aria-hidden="true">
+              Ctrl+K
+            </kbd>
+          </button>
+          {drags && <WindowControls />}
+        </header>
+        <div className="app-body">
+          <Rail
+            caps={caps}
+            view={view}
+            pinned={railPrefs.pinned}
+            collapsed={railPrefs.collapsed}
+            onOpen={setView}
+            onPin={setRailPin}
+            onToggleSection={toggleRailSection}
+            profile={profile}
+            // The web app's Settings has no Account page: the avatar only shows there.
+            onProfile={caps.remote ? undefined : () => run({ kind: "settings", section: "account" })}
+          />
+          <main id="main" className="views" tabIndex={-1}>
+            {haltNote && <HaltNote text={haltNote} onDismiss={() => setHaltNote(undefined)} />}
+            {caps.autoSetup && caps.localAi && !auto.reply?.firstRun && (
+              <LocalSetupNote phase={helper.phase} onStop={helper.stop} onResume={helper.resume} onClose={helper.dismiss} />
+            )}
+            {caps.autoSetup && auto.note && !auto.reply?.firstRun && (
+              <AutoNote note={auto.note} act={auto.act} onClose={auto.closeNote} />
+            )}
+            {/* Chat and Automations stay mounted so a reply or a Run now in flight
+                is not lost when another tab opens. */}
+            {dockOn ? (
+              <>
+                {/* Pages the dock does not hold still take the whole area; the
+                    dock stays mounted underneath, so Chat never unmounts. */}
+                <div hidden={isDockable(view)}>
+                  {NON_DOCKABLE_VIEWS.map((name) => pageNode(name, view === name))}
+                </div>
+                <div hidden={!isDockable(view)}>
+                  <Dock
+                    layout={syncedDockLayout}
+                    onLayout={setDockLayout}
+                    onFocusPage={setView}
+                    renderPage={(page, active) => pageNode(page, true, active)}
+                  />
+                </div>
+              </>
+            ) : (
+              VIEW_ORDER.map((name) => pageNode(name, view === name))
+            )}
+          </main>
+        </div>
+      </div>
           {caps.autoSetup && auto.reply?.firstRun && (
-            <FirstRun reply={auto.reply} act={auto.act} helperSize={helper.size} onGetStarted={helper.begin} />
+            <Suspense fallback={<Loading />}>
+              <FirstRun reply={auto.reply} act={auto.act} helperSize={helper.size} onGetStarted={helper.begin} />
+            </Suspense>
           )}
           {caps.autoSetup && (
             <OnboardStage after={auto.reply !== null && !auto.reply.firstRun} auto={false} onSaved={readProfile} />
           )}
           {caps.autoSetup && (
-            <FirstRunV2 after={auto.reply !== null && !auto.reply.firstRun} auto={false} onAsk={askNow} />
+            <Suspense fallback={<Loading />}>
+              <FirstRunV2 after={auto.reply !== null && !auto.reply.firstRun} auto={false} onAsk={askNow} />
+            </Suspense>
           )}
-          {caps.autoSetup && caps.localAi && !auto.reply?.firstRun && (
-            <LocalSetupNote phase={helper.phase} onStop={helper.stop} onResume={helper.resume} onClose={helper.dismiss} />
-          )}
-          {caps.autoSetup && auto.note && !auto.reply?.firstRun && (
-            <AutoNote note={auto.note} act={auto.act} onClose={auto.closeNote} />
-          )}
-          {palette === "all" && (
-            <Palette
-              caps={caps}
-              sources={{
-                ...NO_SOURCES,
-                runners,
-                signedOut,
-                slash: COMPOSER_SLASH,
-                chips: paletteChips.chips,
-                onChip: paletteChips.picked,
-              }}
-              onPick={run}
-              onClose={() => setPalette(false)}
-            />
-          )}
-          {tabMenu && <ChatTabMenu at={tabMenu} onClear={() => setAskClear(true)} onClose={() => setTabMenu(null)} />}
-          {sheet && (
-            <Shortcuts
-              keys={[
-                ...shellKeys(caps, runners),
-                ...(dockOn
-                  ? [
-                      { keys: "F6", action: "Next pane" },
-                      { keys: "Shift+F6", action: "Previous pane" },
-                    ]
-                  : []),
-              ]}
-              onClose={() => setSheet(false)}
-            />
-          )}
-          {/* Chat and Automations stay mounted so a reply or a Run now in flight
-              is not lost when another tab opens. */}
-          {skillInstall && (
-            <SkillInstallConfirm
-              preview={skillInstall}
-              onDone={(note) => {
-                setSkillInstall(null);
-                setView("skills");
-                setNotices((now) => pushNotice(now, "success", note, Date.now()));
-              }}
-              onCancel={() => setSkillInstall(null)}
-            />
-          )}
-          {askClear && (
-            <ClearChatDialog
-              onConfirm={() => {
-                setAskClear(false);
-                setView("chat");
-                setClear((now) => ({ n: (now?.n ?? 0) + 1 }));
-              }}
-              onClose={() => setAskClear(false)}
-            />
-          )}
-          {dockOn ? (
-            <>
-              {/* Pages the dock does not hold still take the whole area; the
-                  dock stays mounted underneath, so Chat never unmounts. */}
-              <div hidden={isDockable(view)}>
-                {NON_DOCKABLE_VIEWS.map((name) => pageNode(name, view === name))}
-              </div>
-              <div hidden={!isDockable(view)}>
-                <Dock
-                  layout={syncedDockLayout}
-                  onLayout={setDockLayout}
-                  onFocusPage={setView}
-                  renderPage={(page, active) => pageNode(page, true, active)}
-                />
-              </div>
-            </>
-          ) : (
-            VIEW_ORDER.map((name) => pageNode(name, view === name))
-          )}
-        </main>
-      </div>
-      <ToastStack notices={notices} onAction={noticeAction} />
+      {palette === "all" && (
+        <Palette
+          caps={caps}
+          sources={{
+            ...NO_SOURCES,
+            runners,
+            signedOut,
+            slash: COMPOSER_SLASH,
+            chips: paletteChips.chips,
+            onChip: paletteChips.picked,
+            showDeveloper: dev.visible,
+          }}
+          onPick={run}
+          onClose={() => setPalette(false)}
+        />
+      )}
+      {sheet && (
+        <Shortcuts
+          keys={[
+            ...shellKeys(caps, runners),
+            ...(dockOn
+              ? [
+                  { keys: "F6", action: "Next pane" },
+                  { keys: "Shift+F6", action: "Previous pane" },
+                ]
+              : []),
+          ]}
+          onClose={() => setSheet(false)}
+        />
+      )}
+      {skillInstall && (
+        <SkillInstallConfirm
+          preview={skillInstall}
+          onDone={(note) => {
+            setSkillInstall(null);
+            setView("skills");
+            setNotices((now) => pushNotice(now, "success", note, Date.now()));
+          }}
+          onCancel={() => setSkillInstall(null)}
+        />
+      )}
+      <CloseDirtyPrompt />
+      <ToastStack notices={notices} onAction={noticeAction} suppressed={modalOpen} />
     </div>
   );
 }

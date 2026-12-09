@@ -1,3 +1,4 @@
+import { errorText } from "./errorText";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { getQueue, onTasksChanged, steerTask, stopTask, type Queue, type QueueTask } from "./api";
 
@@ -76,14 +77,14 @@ export function HelperStrip({ conversationId }: { conversationId: string }) {
         setNote(null);
         show(queue);
       },
-      (err) => setNote(String(err)),
+      (err) => setNote(errorText(err)),
     );
   }
 
   function halt(id: string) {
     stopTask(conversationId, id).then(
       (queue) => show(queue),
-      (err) => setNote(String(err)),
+      (err) => setNote(errorText(err)),
     );
   }
 

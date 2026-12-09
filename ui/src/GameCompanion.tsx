@@ -1,10 +1,12 @@
-import { useEffect, useState, type ReactNode } from "react";
-import { companionFrame, companionSetNote, type CompanionFrame } from "./api";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { companionFrame, companionNote, companionSetNote, type CompanionFrame } from "./api";
+import { errorText } from "./errorText";
 import { GameWatch } from "./GameWatch";
 import { ExternalLink } from "./ui";
 
 export const NO_NEWS = "No news since you last played.";
-export const NEWS_UNAVAILABLE = "Couldn't read the news for it just now.";
+export const NEWS_UNAVAILABLE = "News isn't available for this game";
+const AUTOSAVE_MS = 600;
 
 export type CompanionTarget =
   | { kind: "steam"; appId: number; lastPlayed: number }
@@ -17,7 +19,7 @@ export function noteIdFor(target: CompanionTarget): number {
 
 /**
  * Per-game companion frame: notes, news since last played, guides link, and
- * a slot for the per-game screens (cards 712 / 713).
+ * an optional slot for per-game screens.
  */
 export function GameCompanion({
   target,
@@ -27,44 +29,128 @@ export function GameCompanion({
   children?: ReactNode;
 }) {
   const [frame, setFrame] = useState<CompanionFrame | null>(null);
+  const [newsError, setNewsError] = useState<string | null>(null);
+  const [noteLoaded, setNoteLoaded] = useState(false);
+  const [dirty, setDirty] = useState(false);
   const [draft, setDraft] = useState("");
   const [status, setStatus] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+
   const noteId = noteIdFor(target);
   const steamAppId = target.kind === "steam" ? target.appId : null;
   const lastPlayed = target.kind === "steam" ? target.lastPlayed : 0;
 
-  // Parent remounts with `key` when the game changes, so frame/draft start
-  // empty without a synchronous setState in this effect.
+  const dirtyRef = useRef(false);
+  const draftRef = useRef("");
+  const lastSavedRef = useRef("");
+  const savingTextRef = useRef<string | null>(null);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const newsAskRef = useRef(0);
+
+  const clearTimer = useCallback(() => {
+    if (timerRef.current !== null) {
+      clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+  }, []);
+
+  const persist = useCallback(
+    async (text: string, quiet = false) => {
+      clearTimer();
+      if (savingTextRef.current === text) return;
+      savingTextRef.current = text;
+      setBusy(true);
+      try {
+        const saved = await companionSetNote(noteId, text);
+        lastSavedRef.current = saved;
+        if (draftRef.current === text) {
+          dirtyRef.current = false;
+          setDirty(false);
+          draftRef.current = saved;
+          setDraft(saved);
+        }
+        setFrame((f) => (f ? { ...f, note: saved } : f));
+        if (!quiet || saved !== "") {
+          setStatus(saved ? "Note saved." : "Note cleared.");
+        }
+      } catch (err) {
+        setStatus(errorText(err));
+      } finally {
+        if (savingTextRef.current === text) {
+          savingTextRef.current = null;
+        }
+        setBusy(false);
+      }
+    },
+    [clearTimer, noteId],
+  );
+
+  // Load saved note independently from news, and autosave dirty edits on game switch / unmount.
   useEffect(() => {
     let live = true;
-    companionFrame(noteId, lastPlayed, steamAppId).then(
-      (f) => {
+    companionNote(noteId).then(
+      (n) => {
         if (!live) return;
-        setFrame(f);
-        setDraft(f.note);
+        lastSavedRef.current = n.note;
+        setNoteLoaded(true);
+        if (!dirtyRef.current) {
+          draftRef.current = n.note;
+          setDraft(n.note);
+        }
       },
       (err) => {
-        if (live) setStatus(String(err));
+        if (live) setStatus(errorText(err));
       },
     );
     return () => {
       live = false;
+      clearTimer();
+      if (dirtyRef.current && draftRef.current !== lastSavedRef.current && savingTextRef.current !== draftRef.current) {
+        const pending = draftRef.current;
+        dirtyRef.current = false;
+        void companionSetNote(noteId, pending).catch(() => {});
+      }
     };
+  }, [clearTimer, noteId]);
+
+  const fetchNews = useCallback(() => {
+    const req = ++newsAskRef.current;
+    companionFrame(noteId, lastPlayed, steamAppId).then(
+      (f) => {
+        if (req !== newsAskRef.current) return;
+        setFrame(f);
+        setNewsError(null);
+      },
+      (err) => {
+        if (req !== newsAskRef.current) return;
+        setNewsError(errorText(err));
+      },
+    );
   }, [noteId, lastPlayed, steamAppId]);
 
-  async function save() {
-    setBusy(true);
-    try {
-      const saved = await companionSetNote(noteId, draft);
-      setDraft(saved);
-      setFrame((f) => (f ? { ...f, note: saved } : f));
-      setStatus(saved ? "Note saved." : "Note cleared.");
-    } catch (err) {
-      setStatus(String(err));
-    } finally {
-      setBusy(false);
-    }
+  useEffect(() => {
+    const ref = newsAskRef;
+    fetchNews();
+    return () => {
+      ref.current += 1;
+    };
+  }, [fetchNews]);
+
+  function retryNews() {
+    setNewsError(null);
+    fetchNews();
+  }
+
+  function onEdit(next: string) {
+    dirtyRef.current = true;
+    setDirty(true);
+    draftRef.current = next;
+    setDraft(next);
+    clearTimer();
+    timerRef.current = setTimeout(() => {
+      timerRef.current = null;
+      if (dirtyRef.current) void persist(draftRef.current, true);
+    }, AUTOSAVE_MS);
   }
 
   return (
@@ -81,20 +167,35 @@ export function GameCompanion({
           rows={3}
           value={draft}
           maxLength={500}
-          onChange={(e) => setDraft(e.target.value)}
+          onChange={(e) => onEdit(e.target.value)}
+          onBlur={() => {
+            if (dirtyRef.current && draftRef.current !== lastSavedRef.current) {
+              void persist(draftRef.current, true);
+            }
+          }}
           placeholder="Leave a note for next time"
         />
       </label>
-      <button type="button" disabled={busy || frame === null} onClick={() => void save()}>
+      <button type="button" disabled={busy || (!noteLoaded && !dirty)} onClick={() => void persist(draft)}>
         Save note
       </button>
       <div className="game-companion-news" aria-label="News since last played">
         <h3>Since you last played</h3>
-        {frame === null && !status && <p className="card-status">Loading…</p>}
-        {frame && frame.news.length === 0 && (
+        {frame === null && !newsError && <p className="card-status">Loading…</p>}
+        {newsError && (
+          <>
+            <p className="note status--error" role="status">
+              {newsError}
+            </p>
+            <button type="button" className="quiet" onClick={retryNews}>
+              Try again
+            </button>
+          </>
+        )}
+        {!newsError && frame && frame.news.length === 0 && (
           <p className="card-status">{target.kind === "steam" ? NO_NEWS : NEWS_UNAVAILABLE}</p>
         )}
-        {frame && frame.news.length > 0 && (
+        {!newsError && frame && frame.news.length > 0 && (
           <ul>
             {frame.news.map((n) => (
               <li key={n.url}>
@@ -110,9 +211,11 @@ export function GameCompanion({
         </p>
       )}
       <GameWatch compact />
-      <div className="game-companion-slot" aria-label="Game screen">
-        {children ?? <p className="card-status">Game details land here in a later update.</p>}
-      </div>
+      {children && (
+        <div className="game-companion-slot" aria-label="Game screen">
+          {children}
+        </div>
+      )}
     </div>
   );
 }

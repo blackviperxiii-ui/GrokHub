@@ -78,6 +78,16 @@ pub(crate) async fn imagine_image(
     off_main(move || imagine::image(&dir, &name)).await?
 }
 
+/// A cached ~256 px thumbnail of a gallery picture, as a data URL.
+#[tauri::command]
+pub(crate) async fn imagine_thumb(
+    state: State<'_, ShellState>,
+    name: String,
+) -> Result<String, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || imagine::image_thumb(&dir, &name)).await?
+}
+
 /// A picture a chat's tool made, as a data URL for its tool card. Only the
 /// app's media folders are read (`imagine::chat_picture`).
 #[tauri::command]
@@ -87,6 +97,16 @@ pub(crate) async fn chat_picture(
 ) -> Result<String, String> {
     let dir = state.config_dir.clone();
     off_main(move || imagine::chat_picture(&dir, &path, &|_| true)).await?
+}
+
+/// A cached ~256 px thumbnail of a picture a chat's tool made, as a data URL.
+#[tauri::command]
+pub(crate) async fn chat_picture_thumb(
+    state: State<'_, ShellState>,
+    path: String,
+) -> Result<String, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || imagine::chat_picture_thumb(&dir, &path, &|_| true)).await?
 }
 
 /// A picture or short video a chat's tool made, as a data URL for its tool card.

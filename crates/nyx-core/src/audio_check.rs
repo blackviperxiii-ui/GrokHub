@@ -597,10 +597,9 @@ pub fn parse_sound_devices(text: &str) -> Vec<(String, bool)> {
 /// Reads the audio devices without changing or recording anything: `pactl`
 /// on Linux, the sound device list on Windows. Empty when neither answers.
 pub fn read_facts() -> AudioFacts {
-    use std::process::Command;
     use std::time::Duration;
     let run = |bin: &str, args: &[&str]| {
-        let mut cmd = Command::new(bin);
+        let mut cmd = crate::proc_util::command(bin);
         cmd.args(args).env("LC_ALL", "C");
         crate::proc_util::output_within(&mut cmd, Duration::from_secs(4), 256 * 1024)
     };

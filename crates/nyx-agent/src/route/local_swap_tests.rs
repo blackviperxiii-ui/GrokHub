@@ -1,4 +1,4 @@
-use super::super::light_start::{Pressure, TaskClass};
+use super::super::light_start::{self, Pressure, TaskClass, Tier};
 use super::super::local_scale;
 use super::*;
 
@@ -37,7 +37,6 @@ fn now<'a>(home: &'a Path, on_disk: &'a [(&'static LocalModel, PathBuf)]) -> Now
         home,
         loaded: None,
         on_disk,
-        paired: &[],
         loaded_paired: false,
         refused: &[],
         low_battery: false,
@@ -475,34 +474,23 @@ fn less_free_memory_than_the_pick_needs_runs_the_largest_model_that_fits() {
 }
 
 #[test]
-fn a_pick_that_fits_only_without_its_drafter_steps_down_to_a_pair_that_fits() {
+fn a_pick_that_fits_only_without_its_drafter_still_loads_and_never_steps_down() {
     let disk = disk();
     let home = file(BIG);
-    // 11 GB free RAM: 8,800 MB usable.
+    // 11 GB free RAM: 8,800 MB usable. The 12B pair would need 9,477 MB,
+    // but its drafter stays off at launch when it doesn't fit, so the
+    // planner sizes the 12B alone (8,399 MB): it fits, and the pick loads.
     let room = local_scale::Room {
         free_vram_mb: None,
         free_ram_mb: 11_000,
         ..free_room()
     };
-    // The 12B pair needs 9,477 MB; the E4B pair 6,288 fits.
     let paired = Now {
         scale: with_room(room),
-        paired: &[BIG, MID],
         ..now(&home, &disk)
     };
     assert_eq!(
         plan(paired),
-        Plan::Load {
-            model: file(MID),
-            stand_in: Some(StandIn::Tight)
-        }
-    );
-    // Without its drafter on disk the 12B alone (8,399 MB) fits.
-    assert_eq!(
-        plan(Now {
-            paired: &[],
-            ..paired
-        }),
         Plan::Load {
             model: home.clone(),
             stand_in: None
@@ -530,7 +518,7 @@ fn the_planner_tries_a_pair_the_launch_may_load_and_leaves_the_call_to_it() {
     // A 12 GB card with 11,000 MB free and 1,000 MB of RAM free: 11,800 MB
     // usable. The 12B pair (9,477 MB at its default context) is over the
     // launch's 8,800 MB GPU budget, but the launch may still load it at a
-    // shorter context, so the planner tries the pick.
+    // shorter context, or alone, so the planner tries the pick.
     let room = local_scale::Room {
         free_vram_mb: Some(11_000),
         free_ram_mb: 1_000,
@@ -538,7 +526,6 @@ fn the_planner_tries_a_pair_the_launch_may_load_and_leaves_the_call_to_it() {
     };
     let n = Now {
         scale: with_room(room),
-        paired: &[BIG, MID, SMALL],
         ..now(&home, &disk)
     };
     assert_eq!(
@@ -548,8 +535,9 @@ fn the_planner_tries_a_pair_the_launch_may_load_and_leaves_the_call_to_it() {
             stand_in: None
         }
     );
-    // A 12B that runs without its drafter frees only itself (8,399 MB): with
-    // 1,000 MB free RAM and no VRAM reading the pair no longer fits.
+    // A 12B that runs without its drafter frees only itself (8,399 MB), and
+    // the planner sizes the 12B alone too: with 1,000 MB free RAM and no
+    // VRAM reading it still fits, so it stays rather than stepping down.
     let tight = local_scale::Room {
         free_vram_mb: None,
         free_ram_mb: 1_000,
@@ -558,35 +546,20 @@ fn the_planner_tries_a_pair_the_launch_may_load_and_leaves_the_call_to_it() {
     let running_alone = Now {
         loaded: Some((&home, None)),
         scale: with_room(tight),
-        paired: &[BIG, MID],
         ..now(&home, &disk)
     };
-    assert_eq!(
-        plan(running_alone),
-        Plan::Load {
-            model: file(MID),
-            stand_in: Some(StandIn::Tight)
-        }
-    );
-    assert_eq!(
-        plan(Now {
-            loaded_paired: true,
-            ..running_alone
-        }),
-        Plan::Keep
-    );
+    assert_eq!(plan(running_alone), Plan::Keep);
 }
 
 #[test]
 fn a_stand_in_for_a_refused_pair_stays_while_the_refusal_holds() {
     let disk = disk();
     let home = file(BIG);
-    // The planner thinks the 12B fits (no reading), but its launch refused
-    // the pair and the E4B stood in.
+    // The planner thinks the 12B fits (no reading), but its start was
+    // refused and the E4B stood in.
     let refused = [home.clone()];
     let n = Now {
         loaded: Some((&file(MID), Some(StandIn::Tight))),
-        paired: &[BIG, MID],
         ..now(&home, &disk)
     };
     assert_eq!(
@@ -939,15 +912,12 @@ fn a_game_takes_the_lightest_gaming_safe_model_over_a_lighter_one_that_isnt() {
 
 use super::super::local_scale::{chat_tier, helper_turn, Source, SpeedQuality};
 
-const PAIRED: &[&str] = &[BIG, MID, SMALL];
-
 #[test]
 fn a_speed_ask_loads_the_fastest_pair_that_fits_below_the_pick() {
     let disk = disk();
     let home = file(MID);
     let n = Now {
         scale: with_room(free_room()),
-        paired: PAIRED,
         chat: Some((SpeedQuality::Speed, Source::Words)),
         ..now(&home, &disk)
     };
@@ -987,7 +957,6 @@ fn a_performance_ask_loads_the_bigger_pair_now_past_the_cooldown_and_with_dynami
         loaded: Some((&home, None)),
         loaded_paired: true,
         scale: with_room(free_room()),
-        paired: PAIRED,
         need: Need::Normal,
         dynamic: false,
         secs_since_swap: 5,
@@ -1054,11 +1023,12 @@ fn a_performance_ask_loads_the_bigger_pair_now_past_the_cooldown_and_with_dynami
 }
 
 #[test]
-fn a_performance_ask_whose_pair_does_not_fit_stays_on_the_pick_and_says_so() {
+fn a_performance_ask_whose_drafter_does_not_fit_loads_the_bigger_model_alone() {
     let disk = disk();
     let home = file(MID);
     // 10,500 MB of VRAM: the 12B alone fits with headroom (10,447 MB), but
-    // not with its drafter (11,525 MB).
+    // not with its drafter (11,525 MB). The drafter stays off at launch, so
+    // the ask still gets the 12B.
     let room = local_scale::Room {
         free_vram_mb: Some(10_500),
         free_ram_mb: 0,
@@ -1066,36 +1036,19 @@ fn a_performance_ask_whose_pair_does_not_fit_stays_on_the_pick_and_says_so() {
     };
     let n = Now {
         scale: with_room(room),
-        paired: PAIRED,
         chat: Some((SpeedQuality::Quality, Source::Words)),
         ..now(&home, &disk)
     };
     assert_eq!(
         plan(n),
         Plan::Load {
-            model: home.clone(),
-            stand_in: None
-        }
-    );
-    let ask = ask_outcome(&n);
-    assert_eq!(
-        ask,
-        Some(AskOutcome::Refused(SpeedQuality::Quality, Refused::NoRoom))
-    );
-    assert_eq!(
-        super::super::local_live::chat_line("Gemma 4 E4B", true, None, ask),
-        "Gemma 4 E4B"
-    );
-    // Without its drafter on disk the 12B loads alone.
-    assert_eq!(
-        plan(Now {
-            paired: &[MID, SMALL],
-            ..n
-        }),
-        Plan::Load {
             model: file(BIG),
             stand_in: Some(StandIn::Asked(SpeedQuality::Quality, Source::Words))
         }
+    );
+    assert_eq!(
+        ask_outcome(&n),
+        Some(AskOutcome::Got(SpeedQuality::Quality, Source::Words))
     );
 }
 
@@ -1108,7 +1061,6 @@ fn a_speed_ask_while_a_bigger_model_runs_loads_the_smaller_one_now() {
         loaded: Some((&big, Some(StandIn::Performance))),
         loaded_paired: true,
         scale: with_room(free_room()),
-        paired: PAIRED,
         need: Need::Hard,
         secs_since_swap: 5,
         ..now(&home, &disk)
@@ -1149,7 +1101,6 @@ fn keep_loaded_a_low_battery_a_game_and_a_reply_in_flight_beat_an_ask() {
     let n = Now {
         loaded: Some((&home, None)),
         scale: with_room(free_room()),
-        paired: PAIRED,
         chat: Some((SpeedQuality::Speed, Source::Pin)),
         ..now(&home, &disk)
     };
@@ -1293,7 +1244,6 @@ fn keep_it_short_alone_and_a_helpers_brief_swap_nothing() {
     let base = Now {
         loaded: Some((&home, None)),
         scale: with_room(free_room()),
-        paired: PAIRED,
         ..now(&home, &disk)
     };
     let short = Now {
@@ -1364,7 +1314,6 @@ fn a_performance_ask_on_a_low_battery_loads_nothing_bigger_even_with_no_smaller_
     let n = Now {
         low_battery: true,
         scale: with_room(free_room()),
-        paired: PAIRED,
         chat: Some((SpeedQuality::Quality, Source::Words)),
         ..now(&home, &disk)
     };
@@ -1421,13 +1370,12 @@ fn a_speed_ask_for_the_model_already_running_keeps_it_and_the_line_says_it_got_s
             saving: true,
             ..with_room(free_room())
         },
-        paired: PAIRED,
         chat: Some((SpeedQuality::Speed, Source::Words)),
         ..now(&home, &disk)
     };
-    // Too little memory for the pick's pair: the walk loaded E2B. 700 MB
-    // free with E2B's pair (4,307 MB) resident leaves 5,007 MB: E4B's pair
-    // (6,288 MB) doesn't fit, E2B's does.
+    // Too little memory for the pick: E2B stood in. 700 MB free with E2B's
+    // pair (4,307 MB) resident leaves 5,007 MB: E4B even alone (5,868 MB)
+    // doesn't fit, E2B does.
     let tight = Now {
         loaded: Some((&small, Some(StandIn::Tight))),
         scale: with_room(local_scale::Room {
@@ -1463,13 +1411,12 @@ fn a_speed_ask_for_the_model_already_running_keeps_it_and_the_line_says_it_got_s
 }
 
 #[test]
-fn a_speed_ask_sizes_each_model_with_its_drafter() {
+fn a_speed_ask_sizes_each_model_alone() {
     let disk = disk();
     let home = file(MID);
-    // 4,100 MB of VRAM and no RAM to spare: E2B alone (3,888 MB) fits, its
-    // pair (4,307 MB) doesn't, nor E4B's (6,288 MB). No pair fits below
-    // the pick, so the plan leaves the pick to the launch's walk rather
-    // than load E2B without its draft.
+    // 4,100 MB of VRAM and no RAM to spare: E2B alone (3,888 MB) fits,
+    // though its pair (4,307 MB) doesn't. Its drafter stays off at launch,
+    // so the ask loads E2B alone.
     let room = local_scale::Room {
         free_vram_mb: Some(4_100),
         free_ram_mb: 0,
@@ -1477,28 +1424,19 @@ fn a_speed_ask_sizes_each_model_with_its_drafter() {
     };
     let n = Now {
         scale: with_room(room),
-        paired: PAIRED,
         chat: Some((SpeedQuality::Speed, Source::Words)),
         ..now(&home, &disk)
     };
     assert_eq!(
         plan(n),
         Plan::Load {
-            model: home.clone(),
-            stand_in: None
+            model: file(SMALL),
+            stand_in: Some(StandIn::Asked(SpeedQuality::Speed, Source::Words))
         }
     );
     assert_eq!(
         ask_outcome(&n),
-        Some(AskOutcome::Refused(SpeedQuality::Speed, Refused::NoRoom))
-    );
-    // With no drafters on disk, E2B alone fits and loads for Speed.
-    assert_eq!(
-        plan(Now { paired: &[], ..n }),
-        Plan::Load {
-            model: file(SMALL),
-            stand_in: Some(StandIn::Asked(SpeedQuality::Speed, Source::Words))
-        }
+        Some(AskOutcome::Got(SpeedQuality::Speed, Source::Words))
     );
 }
 
@@ -1541,18 +1479,16 @@ fn a_picture_loads_the_model_that_can_see_it_and_steps_down_when_it_cannot_fit()
     let disk = disk();
     let home = file(MID);
     let mid = file(MID);
-    let paired = [BIG, MID, SMALL];
     // The E4B runs with its drafter; its projector is on disk, so is the
     // E2B's, and the 12B's isn't.
     let seeing = [MID, SMALL];
     let running = Now {
         loaded: Some((&mid, None)),
-        paired: &paired,
         loaded_paired: true,
         ..now(&home, &disk)
     };
-    // Freeing the E4B pair (6,288) and 1,100 more fits it with its
-    // projector (7,375): the pick reloads with it.
+    // Freeing the E4B pair (6,288) and 1,100 more fits it alone with its
+    // projector (6,955): the pick reloads with it.
     assert_eq!(
         vision_plan(
             &Now {
@@ -1566,7 +1502,7 @@ fn a_picture_loads_the_model_that_can_see_it_and_steps_down_when_it_cannot_fit()
             stand_in: None
         })
     );
-    // 500 more doesn't: the E2B with its drafter and projector (5,390) does.
+    // 500 more doesn't: the E2B alone with its projector (4,971) does.
     let tight = Now {
         scale: gpu_room(500),
         ..running
@@ -1595,10 +1531,25 @@ fn a_picture_loads_the_model_that_can_see_it_and_steps_down_when_it_cannot_fit()
     assert_eq!(vision_plan(&running, &[]), None);
     let full = Now {
         loaded: None,
-        scale: gpu_room(5_000),
+        scale: gpu_room(4_900),
         ..running
     };
     assert_eq!(vision_plan(&full, &seeing), None);
+    // 5,000 MB fits the E2B alone with its projector (4,971), sized without
+    // the drafter that stays off at launch.
+    assert_eq!(
+        vision_plan(
+            &Now {
+                scale: gpu_room(5_000),
+                ..full
+            },
+            &seeing
+        ),
+        Some(Plan::Load {
+            model: file(SMALL),
+            stand_in: Some(StandIn::Tight)
+        })
+    );
     // Without a room reading the launch decides: the pick loads its own.
     assert_eq!(
         vision_plan(&running, &seeing),
@@ -2261,6 +2212,35 @@ fn a_turn_that_needs_more_leaves_the_light_model_at_once() {
         }),
         Plan::Keep,
         "another quick turn stays on it"
+    );
+}
+
+#[test]
+fn an_early_light_task_step_up_leaves_the_light_model_at_once() {
+    let disk = disk();
+    let big = file(BIG);
+    let small = file(SMALL);
+    let light_coding = start_at(TaskClass::Coding, Tier::Light, Pressure::Starved);
+    let miss = light_start::Reply {
+        text: "I'll patch main.rs now.",
+        has_calls: false,
+        out_of_budget: false,
+    };
+    let stepped = light_start::early_step_up(light_coding, &miss).expect("no-tool miss steps up");
+    assert_eq!(stepped.tier, Tier::Standard);
+    assert!(stepped.escalated);
+    assert_eq!(
+        plan(Now {
+            loaded: Some((&small, Some(StandIn::StartLight))),
+            start: Some(stepped),
+            secs_since_swap: 5,
+            ..now(&big, &disk)
+        }),
+        Plan::Load {
+            model: big.clone(),
+            stand_in: None
+        },
+        "after an early step-up the pick loads now, not after stall step 4"
     );
 }
 

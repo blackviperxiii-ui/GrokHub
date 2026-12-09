@@ -5,8 +5,8 @@ use tauri::{AppHandle, Manager, State};
 #[cfg(desktop)]
 use crate::pc_files_run;
 use crate::{
-    attach, composer_ghost, home_assistant, model_client, model_mods, off_main, pc_files,
-    pc_helpers, screenshot_offer, stage_paths, ShellState,
+    attach, composer_ghost, home_assistant, home_matter, hub_mode, model_client, model_mods,
+    off_main, pc_files, pc_helpers, screenshot_offer, stage_paths, thread_otbr, ShellState,
 };
 
 /// The composer's screenshot offer: one look at the watched folders, off
@@ -182,6 +182,96 @@ pub(crate) async fn test_home_assistant(state: State<'_, ShellState>) -> Result<
     off_main(move || home_assistant::test_connection(&dir)).await?
 }
 
+/// Passive read-only Matter / Thread LAN browse for the Add a device panel.
+#[tauri::command]
+pub(crate) async fn get_home_matter(
+    state: State<'_, ShellState>,
+) -> Result<home_matter::HomeMatterView, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || home_matter::scan_view_in(&dir)).await
+}
+
+/// Join / commission a Matter device with an 11-digit pairing code.
+#[tauri::command]
+pub(crate) async fn commission_home_matter(
+    state: State<'_, ShellState>,
+    code: String,
+) -> Result<home_matter::CommissionResult, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || home_matter::commission(&dir, &code)).await
+}
+
+/// Normalize an 11-digit Matter pairing code (no commission).
+#[tauri::command]
+pub(crate) async fn check_matter_pairing_code(code: String) -> Result<String, String> {
+    off_main(move || home_matter::check_pairing_code(&code)).await?
+}
+
+/// Settings → Your PC → PC helpers → Hub mode (detect + notice + service).
+#[tauri::command]
+pub(crate) async fn get_hub_mode(
+    state: State<'_, ShellState>,
+) -> Result<hub_mode::HubModeView, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || hub_mode::view(&dir)).await
+}
+
+/// Flip hub mode on or off.
+#[tauri::command]
+pub(crate) async fn set_hub_mode(
+    state: State<'_, ShellState>,
+    enabled: bool,
+) -> Result<hub_mode::HubModeView, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || hub_mode::set_enabled(&dir, enabled)).await?
+}
+
+/// Install or remove the login service offered from hub mode.
+#[tauri::command]
+pub(crate) async fn set_hub_mode_service(on: bool) -> Result<bool, String> {
+    off_main(move || hub_mode::set_service(on)).await?
+}
+
+/// Detect USB Thread RCP radios and per-OS OTBR status.
+#[tauri::command]
+pub(crate) async fn get_thread_otbr(
+    state: State<'_, ShellState>,
+) -> Result<thread_otbr::OtbrView, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || thread_otbr::view(&dir)).await
+}
+
+/// Start or install Thread OTBR for the current OS when no border router exists.
+#[tauri::command]
+pub(crate) async fn enable_thread_otbr(
+    state: State<'_, ShellState>,
+    device_path: Option<String>,
+    infra_if: Option<String>,
+) -> Result<thread_otbr::OtbrView, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || thread_otbr::enable(&dir, device_path.as_deref(), infra_if.as_deref())).await?
+}
+
+/// Read the optional Matter bridge settings, exposed choices, and QR pairing code.
+#[tauri::command]
+pub(crate) async fn get_matter_bridge(
+    state: State<'_, ShellState>,
+) -> Result<home_matter::MatterBridgeView, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || home_matter::bridge_view(&dir)).await
+}
+
+/// Enable/disable the optional Matter bridge or update which devices it exposes.
+#[tauri::command]
+pub(crate) async fn set_matter_bridge(
+    state: State<'_, ShellState>,
+    enabled: bool,
+    exposed_ids: Option<Vec<String>>,
+) -> Result<home_matter::MatterBridgeView, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || home_matter::set_bridge(&dir, enabled, exposed_ids)).await?
+}
+
 /// Turn one of those switches on or off (`downloadsTidy`, `modelDrop`,
 /// `backupNudge`, `resumeCode`, `netLog`, `printAlerts`, `printCamera`).
 #[tauri::command]
@@ -225,6 +315,35 @@ pub(crate) async fn add_pc_printer(
     let dir = state.config_dir.clone();
     off_main(move || pc_files::save_printer(&dir, pc_files_run::identify_printer(&endpoint)?))
         .await?
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PcDiscoveredPrinter {
+    name: String,
+    kind: String,
+    endpoint: String,
+}
+
+/// Browse local mDNS read-only for Moonraker and OctoPrint 3D printers.
+#[cfg(desktop)]
+#[tauri::command]
+pub(crate) async fn find_pc_printers() -> Result<Vec<PcDiscoveredPrinter>, String> {
+    off_main(|| {
+        nyx_core::print_alerts::discover_lan_printers(
+            nyx_core::print_alerts::DEFAULT_PRINTER_SCAN_WINDOW,
+        )
+        .map(|list| {
+            list.into_iter()
+                .map(|p| PcDiscoveredPrinter {
+                    name: p.name,
+                    kind: p.kind.label().to_string(),
+                    endpoint: p.endpoint,
+                })
+                .collect()
+        })
+    })
+    .await?
 }
 
 #[tauri::command]

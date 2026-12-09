@@ -339,6 +339,98 @@ impl DmTrust {
     }
 }
 
+/// Channels suitable for private self-DM alerts (`Telegram` / `Signal` Note to Self).
+pub fn is_private_alert_channel(kind: ChannelKind) -> bool {
+    matches!(kind, ChannelKind::Telegram | ChannelKind::Signal)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlertKind {
+    NeedsYou,
+    RunDone,
+    RunError,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlertTarget {
+    pub channel: ChannelKind,
+    pub sender: String,
+    pub to: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlertMessage {
+    pub id: String,
+    pub kind: AlertKind,
+    pub title: String,
+    pub body: String,
+}
+
+/// Formats a concise self-DM alert for `Needs-you` asks and finished runs.
+pub fn format_self_dm_alert(alert: &AlertMessage) -> String {
+    let prefix = match alert.kind {
+        AlertKind::NeedsYou => "Needs you",
+        AlertKind::RunDone => "Finished",
+        AlertKind::RunError => "Run failed",
+    };
+    let title = alert.title.trim();
+    let body = alert.body.trim();
+    if body.is_empty() {
+        format!("{prefix}: {title}")
+    } else if title.is_empty() {
+        format!("{prefix}: {body}")
+    } else {
+        format!("{prefix}: {title} — {body}")
+    }
+}
+
+/// Resolves already-paired Telegram/Signal self-DM targets from `trust` and
+/// known `reach` tuples `(channel, sender, destination)`.
+pub fn private_alert_targets(
+    trust: &DmTrust,
+    paired_reach: &[(ChannelKind, String, String)],
+) -> Vec<AlertTarget> {
+    let mut out = Vec::new();
+    for (channel, sender, to) in paired_reach {
+        if !is_private_alert_channel(*channel) || to.trim().is_empty() {
+            continue;
+        }
+        if !trust.is_paired(*channel, sender) {
+            continue;
+        }
+        if out
+            .iter()
+            .any(|t: &AlertTarget| t.channel == *channel && t.sender == *sender)
+        {
+            continue;
+        }
+        out.push(AlertTarget {
+            channel: *channel,
+            sender: sender.clone(),
+            to: to.clone(),
+        });
+    }
+    out
+}
+
+/// Dispatches an alert over every paired private self-DM channel and returns
+/// the number of successful sends.
+pub fn dispatch_private_alerts(
+    trust: &DmTrust,
+    paired_reach: &[(ChannelKind, String, String)],
+    alert: &AlertMessage,
+    mut send: impl FnMut(&AlertTarget, &str) -> Result<(), String>,
+) -> usize {
+    let text = format_self_dm_alert(alert);
+    let mut delivered = 0usize;
+    for target in private_alert_targets(trust, paired_reach) {
+        if send(&target, &text).is_ok() {
+            delivered += 1;
+        }
+    }
+    delivered
+}
+
 /// HMAC-SHA256 (RFC 2104).
 /// `text` as a QR code in SVG, dark modules on a white ground with the quiet
 /// zone kept, at least `min_px` wide.
@@ -1150,5 +1242,54 @@ mod tests {
             Received::Unknown
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn private_alerts_only_dispatch_to_paired_telegram_or_signal_self_dms() {
+        let mut trust = DmTrust::default();
+        trust.pair(ChannelKind::Telegram, "tg-self");
+        trust.pair(ChannelKind::Signal, "+15550000001");
+        trust.pair(ChannelKind::Discord, "disc-1");
+        let reach = vec![
+            (ChannelKind::Telegram, "tg-self".into(), "777".into()),
+            (
+                ChannelKind::Signal,
+                "+15550000001".into(),
+                "+15550000001".into(),
+            ),
+            (ChannelKind::Telegram, "tg-unpaired".into(), "999".into()),
+            (ChannelKind::Discord, "disc-1".into(), "chan-1".into()),
+        ];
+
+        let alert = AlertMessage {
+            id: "perm:chat-1:c1".into(),
+            kind: AlertKind::NeedsYou,
+            title: "Run shell command".into(),
+            body: "git status".into(),
+        };
+        let mut delivered: Vec<(ChannelKind, String, String)> = Vec::new();
+        let sent = dispatch_private_alerts(&trust, &reach, &alert, |target, text| {
+            delivered.push((target.channel, target.to.clone(), text.to_string()));
+            Ok(())
+        });
+
+        assert_eq!(sent, 2);
+        assert_eq!(delivered.len(), 2);
+        assert_eq!(delivered[0].0, ChannelKind::Telegram);
+        assert_eq!(delivered[0].1, "777");
+        assert!(delivered[0].2.contains("Needs you: Run shell command"));
+        assert!(delivered[0].2.contains("git status"));
+        assert_eq!(delivered[1].0, ChannelKind::Signal);
+        assert_eq!(delivered[1].1, "+15550000001");
+
+        let done_alert = AlertMessage {
+            id: "done:chat-1:1".into(),
+            kind: AlertKind::RunDone,
+            title: "Daily summary".into(),
+            body: "All checks passed.".into(),
+        };
+        let done_text = format_self_dm_alert(&done_alert);
+        assert!(done_text.contains("Finished: Daily summary"));
+        assert!(done_text.contains("All checks passed."));
     }
 }

@@ -1,17 +1,70 @@
 //! First-class Home Assistant tools. Offered only when the app registers a
-//! host (consent + URL + token). Read tools list and inspect devices; the
-//! control tool calls a service and goes through the normal ask gate.
+//! host (consent + URL + token). Physical-access steps (unlock, open a
+//! garage/gate/door, disarm) ask the person first via [`ask_choice`], even
+//! under Always, and refuse when nobody is here.
 
+use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
+#[cfg(not(test))]
+use std::sync::LazyLock;
 
+use nyx_core::home_devices::{
+    exposes, kind_from_entity, Action, ArmMode, CoverKind, DeviceKind,
+};
 use serde_json::{json, Map, Value};
 
 use super::{str_field, ToolOutput};
+use crate::harness::HardClass;
+use crate::mcp;
 
 pub const LIST_ENTITIES: &str = "home_list_entities";
+pub const LIST_DEVICES: &str = "home_list_devices";
 pub const GET_STATE: &str = "home_get_state";
 pub const LIST_SERVICES: &str = "home_list_services";
 pub const CALL_SERVICE: &str = "home_call_service";
+pub const SET_POWER: &str = "home_set_power";
+pub const SET_LEVEL: &str = "home_set_level";
+pub const SET_COLOR: &str = "home_set_color";
+pub const SET_TEMPERATURE: &str = "home_set_temperature";
+pub const UNLOCK: &str = "home_unlock";
+pub const LOCK: &str = "home_lock";
+pub const OPEN_COVER: &str = "home_open_cover";
+pub const CLOSE_COVER: &str = "home_close_cover";
+pub const ARM: &str = "home_arm";
+pub const DISARM: &str = "home_disarm";
+pub const RUN_SCENE: &str = "home_run_scene";
+
+/// One step inside a script or automation sequence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScriptStep {
+    pub domain: String,
+    pub service: String,
+    pub entity_id: Option<String>,
+}
+
+/// Known script/automation body. Missing from the map means opaque (fail closed).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScriptBody {
+    Opaque,
+    Steps(Vec<ScriptStep>),
+}
+
+/// One scene member and the state the scene drives it to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SceneMember {
+    pub entity_id: String,
+    pub target_state: String,
+}
+
+/// Known scene body. Missing from the map means opaque (fail closed).
+/// `Members` is filled when the host learns a scene's targets (tests and
+/// host registration); list refresh seeds unknown scenes as Opaque.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SceneBody {
+    Opaque,
+    #[allow(dead_code)] // set via `set_scene_body` from tests / host registration
+    Members(Vec<SceneMember>),
+}
 
 /// The app side: already checked consent and credentials.
 pub trait HomeAssistantOps: Send + Sync {
@@ -28,10 +81,34 @@ pub trait HomeAssistantOps: Send + Sync {
 }
 
 static HOST: RwLock<Option<Arc<dyn HomeAssistantOps>>> = RwLock::new(None);
+#[cfg(not(test))]
+static KIND_MAP: LazyLock<RwLock<HashMap<String, DeviceKind>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
+#[cfg(not(test))]
+static SCRIPT_MAP: LazyLock<RwLock<HashMap<String, ScriptBody>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
+#[cfg(not(test))]
+static PENDING_SILENCE: RwLock<Option<String>> = RwLock::new(None);
+#[cfg(not(test))]
+static SCENE_MAP: LazyLock<RwLock<HashMap<String, SceneBody>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
+#[cfg(not(test))]
+static CODE_MAP: LazyLock<RwLock<HashMap<String, String>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
 
 #[cfg(test)]
 thread_local! {
     static TEST_HOST: std::cell::RefCell<Option<Arc<dyn HomeAssistantOps>>> =
+        const { std::cell::RefCell::new(None) };
+    static TEST_KINDS: std::cell::RefCell<HashMap<String, DeviceKind>> =
+        std::cell::RefCell::new(HashMap::new());
+    static TEST_SCRIPTS: std::cell::RefCell<HashMap<String, ScriptBody>> =
+        std::cell::RefCell::new(HashMap::new());
+    static TEST_SCENES: std::cell::RefCell<HashMap<String, SceneBody>> =
+        std::cell::RefCell::new(HashMap::new());
+    static TEST_CODES: std::cell::RefCell<HashMap<String, String>> =
+        std::cell::RefCell::new(HashMap::new());
+    static TEST_SILENCE: std::cell::RefCell<Option<String>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -41,6 +118,247 @@ pub fn set_host(host: Arc<dyn HomeAssistantOps>) {
 
 pub fn clear_host() {
     *HOST.write().unwrap_or_else(|e| e.into_inner()) = None;
+    clear_kind_and_script_maps();
+    let _ = take_pending_silence();
+}
+
+fn clear_kind_and_script_maps() {
+    #[cfg(test)]
+    {
+        TEST_KINDS.with(|m| m.borrow_mut().clear());
+        TEST_SCRIPTS.with(|m| m.borrow_mut().clear());
+        TEST_SCENES.with(|m| m.borrow_mut().clear());
+        TEST_CODES.with(|m| m.borrow_mut().clear());
+    }
+    #[cfg(not(test))]
+    {
+        KIND_MAP.write().unwrap_or_else(|e| e.into_inner()).clear();
+        SCRIPT_MAP
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        SCENE_MAP.write().unwrap_or_else(|e| e.into_inner()).clear();
+        CODE_MAP.write().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+}
+
+/// Set or clear the device kind for an entity id (e.g. `cover.garage`).
+pub fn set_kind(entity_id: &str, kind: DeviceKind) {
+    #[cfg(test)]
+    TEST_KINDS.with(|m| {
+        m.borrow_mut().insert(entity_id.to_string(), kind);
+    });
+    #[cfg(not(test))]
+    {
+        KIND_MAP
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(entity_id.to_string(), kind);
+    }
+}
+
+/// Remember a script or automation's sequence for physical-access resolution.
+pub fn set_script_body(entity_id: &str, body: ScriptBody) {
+    #[cfg(test)]
+    TEST_SCRIPTS.with(|m| {
+        m.borrow_mut().insert(entity_id.to_string(), body);
+    });
+    #[cfg(not(test))]
+    {
+        SCRIPT_MAP
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(entity_id.to_string(), body);
+    }
+}
+
+/// Remember a scene's members for physical-access resolution.
+pub fn set_scene_body(entity_id: &str, body: SceneBody) {
+    #[cfg(test)]
+    TEST_SCENES.with(|m| {
+        m.borrow_mut().insert(entity_id.to_string(), body);
+    });
+    #[cfg(not(test))]
+    {
+        SCENE_MAP
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(entity_id.to_string(), body);
+    }
+}
+
+/// Store a lock/alarm code in the in-process map (tests) or keychain account
+/// `home-code-<entity_id>` (release).
+pub fn set_home_code(entity_id: &str, code: &str) {
+    #[cfg(test)]
+    TEST_CODES.with(|m| {
+        m.borrow_mut()
+            .insert(entity_id.to_string(), code.to_string());
+    });
+    #[cfg(not(test))]
+    {
+        CODE_MAP
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(entity_id.to_string(), code.to_string());
+        let account = format!("home-code-{entity_id}");
+        let backend = crate::keyring_blob::OsBackend::new(
+            nyx_core::brand::INTERNAL_ID,
+            |e| format!("keychain: {e}"),
+        );
+        let _ = crate::keyring_blob::set(&backend, &account, code);
+    }
+}
+
+fn get_home_code(entity_id: &str) -> Option<String> {
+    #[cfg(test)]
+    {
+        TEST_CODES.with(|m| m.borrow().get(entity_id).cloned())
+    }
+    #[cfg(not(test))]
+    {
+        if let Some(c) = CODE_MAP
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(entity_id)
+            .cloned()
+        {
+            return Some(c);
+        }
+        let account = format!("home-code-{entity_id}");
+        let backend = crate::keyring_blob::OsBackend::new(
+            nyx_core::brand::INTERNAL_ID,
+            |e| format!("keychain: {e}"),
+        );
+        match crate::keyring_blob::get(&backend, &account) {
+            Ok(Some(c)) if !c.trim().is_empty() => {
+                CODE_MAP
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(entity_id.to_string(), c.clone());
+                Some(c)
+            }
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn clear_maps() {
+    TEST_KINDS.with(|m| m.borrow_mut().clear());
+    TEST_SCRIPTS.with(|m| m.borrow_mut().clear());
+    TEST_SCENES.with(|m| m.borrow_mut().clear());
+    TEST_CODES.with(|m| m.borrow_mut().clear());
+    TEST_SILENCE.with(|s| *s.borrow_mut() = None);
+}
+
+fn kind_of(entity_id: &str) -> Option<DeviceKind> {
+    #[cfg(test)]
+    {
+        TEST_KINDS.with(|m| m.borrow().get(entity_id).copied())
+    }
+    #[cfg(not(test))]
+    {
+        KIND_MAP
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(entity_id)
+            .copied()
+    }
+}
+
+/// Public kind lookup for undo / DeviceTarget.
+pub(crate) fn kind_of_public(entity_id: &str) -> Option<DeviceKind> {
+    kind_of(entity_id)
+}
+
+/// Snapshot of known Home Assistant entity ids and their inferred kinds.
+pub fn known_devices() -> Vec<(String, DeviceKind)> {
+    #[cfg(test)]
+    {
+        TEST_KINDS.with(|m| m.borrow().iter().map(|(k, v)| (k.clone(), *v)).collect())
+    }
+    #[cfg(not(test))]
+    {
+        KIND_MAP
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(k, v)| (k.clone(), *v))
+            .collect()
+    }
+}
+
+/// Host handle for DeviceTarget restore.
+pub(crate) fn host_arc() -> Option<Arc<dyn HomeAssistantOps>> {
+    host()
+}
+
+fn script_body(entity_id: &str) -> Option<ScriptBody> {
+    #[cfg(test)]
+    {
+        TEST_SCRIPTS.with(|m| m.borrow().get(entity_id).cloned())
+    }
+    #[cfg(not(test))]
+    {
+        SCRIPT_MAP
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(entity_id)
+            .cloned()
+    }
+}
+
+fn scene_body(entity_id: &str) -> Option<SceneBody> {
+    #[cfg(test)]
+    {
+        TEST_SCENES.with(|m| m.borrow().get(entity_id).cloned())
+    }
+    #[cfg(not(test))]
+    {
+        SCENE_MAP
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(entity_id)
+            .cloned()
+    }
+}
+
+fn set_pending_silence(entity_id: Option<&str>) {
+    #[cfg(test)]
+    TEST_SILENCE.with(|s| *s.borrow_mut() = entity_id.map(str::to_string));
+    #[cfg(not(test))]
+    {
+        *PENDING_SILENCE.write().unwrap_or_else(|e| e.into_inner()) =
+            entity_id.map(str::to_string);
+    }
+}
+
+fn take_pending_silence() -> Option<String> {
+    #[cfg(test)]
+    {
+        TEST_SILENCE.with(|s| s.borrow_mut().take())
+    }
+    #[cfg(not(test))]
+    {
+        PENDING_SILENCE
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+}
+
+/// One-tap Silence undo after `alarm_trigger`. Sends
+/// `alarm_control_panel.alarm_silence` to the pending entity.
+pub fn apply_silence_undo() -> Result<String, String> {
+    let entity = take_pending_silence().ok_or_else(|| "no Silence undo pending".to_string())?;
+    let host = host().ok_or_else(|| OFF_MSG.to_string())?;
+    host.call_service(
+        "alarm_control_panel",
+        "alarm_silence",
+        Some(entity.as_str()),
+        None,
+    )
 }
 
 #[cfg(test)]
@@ -49,6 +367,7 @@ pub(crate) struct TestHost;
 #[cfg(test)]
 impl TestHost {
     pub(crate) fn set(host: Arc<dyn HomeAssistantOps>) -> Self {
+        clear_maps();
         TEST_HOST.with(|h| *h.borrow_mut() = Some(host));
         Self
     }
@@ -58,6 +377,7 @@ impl TestHost {
 impl Drop for TestHost {
     fn drop(&mut self) {
         TEST_HOST.with(|h| *h.borrow_mut() = None);
+        clear_maps();
     }
 }
 
@@ -75,16 +395,276 @@ fn host() -> Option<Arc<dyn HomeAssistantOps>> {
     }
 }
 
-/// Tools are offered only where the app hosts them with consent.
+/// Tools are offered when Home Assistant is hosted, or when a Matter host is set.
 pub fn available() -> bool {
+    host().is_some() || super::home_matter::available()
+}
+
+/// True when a Home Assistant host is registered (Matter-only does not count).
+pub fn ha_available() -> bool {
     host().is_some()
 }
 
 pub const OFF_MSG: &str =
     "Home Assistant is off. Turn it on under Settings → Your PC → PC helpers, add the address and a long-lived access token, then try again.";
 
+const SAID_NO: &str = "you said no";
+const UNATTENDED: &str =
+    "Nobody is at the app to approve physical access, so this step did not run.";
+
 fn need_host() -> Result<Arc<dyn HomeAssistantOps>, ToolOutput> {
-    host().ok_or_else(|| ToolOutput::err(OFF_MSG))
+    host().ok_or_else(|| {
+        if super::home_matter::available() {
+            ToolOutput::err(
+                "That tool needs a Home Assistant device (ha:…). Matter devices use matter:<fabric>:<node>:<endpoint>.",
+            )
+        } else {
+            ToolOutput::err(OFF_MSG)
+        }
+    })
+}
+
+/// Hard class for a home tool call, or `None` when free.
+pub(crate) fn exposure_class(name: &str, arguments: &str) -> Option<HardClass> {
+    let leaf = name.rsplit("__").next().unwrap_or(name);
+    let args: Value = serde_json::from_str(arguments).unwrap_or(Value::Null);
+    match leaf {
+        UNLOCK | DISARM => Some(HardClass::PhysicalAccess),
+        LOCK | ARM | CLOSE_COVER | SET_POWER | SET_LEVEL | SET_COLOR | SET_TEMPERATURE => None,
+        OPEN_COVER => {
+            let device = device_entity(&args).unwrap_or_default();
+            let kind = if device.starts_with("matter:") {
+                super::home_matter::kind_of_public(&device)
+                    .unwrap_or(DeviceKind::Cover(CoverKind::Unknown))
+            } else {
+                kind_of(&device).unwrap_or(DeviceKind::Cover(CoverKind::Unknown))
+            };
+            exposes(kind, Action::OpenCover { position: cover_position(&args) })
+                .then_some(HardClass::PhysicalAccess)
+        }
+        RUN_SCENE => scene_exposure(&args),
+        CALL_SERVICE => call_service_exposure(&args),
+        _ => None,
+    }
+}
+
+fn scene_exposure(args: &Value) -> Option<HardClass> {
+    let scene = device_entity(args)
+        .or_else(|| opt_str(args, "scene"))
+        .unwrap_or_default();
+    if scene.is_empty() {
+        return Some(HardClass::PhysicalAccess);
+    }
+    match scene_body(&scene) {
+        None | Some(SceneBody::Opaque) => Some(HardClass::PhysicalAccess),
+        Some(SceneBody::Members(members)) => {
+            for m in &members {
+                let target = m.target_state.trim().to_ascii_lowercase();
+                let kind = kind_of(&m.entity_id)
+                    .unwrap_or_else(|| kind_from_entity(&m.entity_id, None));
+                let hard = match kind {
+                    DeviceKind::Lock => target == "unlocked",
+                    DeviceKind::Alarm => target == "disarmed",
+                    DeviceKind::Cover(c) => {
+                        (target == "open" || target == "opening") && c.exposes_open()
+                    }
+                    _ => false,
+                };
+                if hard {
+                    return Some(HardClass::PhysicalAccess);
+                }
+            }
+            None
+        }
+    }
+}
+
+fn call_service_exposure(args: &Value) -> Option<HardClass> {
+    let domain = str_field(args, "domain");
+    let service = str_field(args, "service");
+    if domain.is_empty() || service.is_empty() {
+        return None;
+    }
+    let entity_id = opt_str(args, "entity_id").or_else(|| {
+        args.get("data")
+            .and_then(|d| d.get("entity_id"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    });
+    if domain == "script" || (domain == "automation" && service == "trigger") {
+        return script_exposure(entity_id.as_deref().unwrap_or(""), &domain, &service);
+    }
+    // Unclear target scope fails closed.
+    if entity_id.as_deref().map(str::trim).unwrap_or("").is_empty() {
+        return Some(HardClass::PhysicalAccess);
+    }
+    let action = service_action(&domain, &service, entity_id.as_deref(), args)?;
+    let kind = resolve_kind(entity_id.as_deref(), &domain, action);
+    exposes(kind, action).then_some(HardClass::PhysicalAccess)
+}
+
+fn script_exposure(entity_id: &str, domain: &str, service: &str) -> Option<HardClass> {
+    let id = if entity_id.is_empty() {
+        format!("{domain}.{service}")
+    } else if entity_id.contains('.') {
+        entity_id.to_string()
+    } else {
+        format!("{domain}.{entity_id}")
+    };
+    match script_body(&id) {
+        None | Some(ScriptBody::Opaque) => Some(HardClass::PhysicalAccess),
+        Some(ScriptBody::Steps(steps)) => {
+            for step in &steps {
+                let args = json!({
+                    "domain": step.domain,
+                    "service": step.service,
+                    "entity_id": step.entity_id,
+                });
+                if call_service_exposure(&args).is_some() {
+                    return Some(HardClass::PhysicalAccess);
+                }
+            }
+            None
+        }
+    }
+}
+
+fn service_action(
+    domain: &str,
+    service: &str,
+    entity_id: Option<&str>,
+    args: &Value,
+) -> Option<Action> {
+    match (domain, service) {
+        ("lock", "unlock") | ("lock", "open") => Some(Action::Unlock),
+        ("lock", "lock") => Some(Action::Lock),
+        ("alarm_control_panel", "alarm_disarm") => Some(Action::Disarm),
+        ("alarm_control_panel", "alarm_arm_home") => Some(Action::Arm {
+            mode: ArmMode::Home,
+        }),
+        ("alarm_control_panel", "alarm_arm_away") => Some(Action::Arm {
+            mode: ArmMode::Away,
+        }),
+        ("alarm_control_panel", "alarm_arm_night") => Some(Action::Arm {
+            mode: ArmMode::Night,
+        }),
+        ("alarm_control_panel", "alarm_arm_vacation") => Some(Action::Arm {
+            mode: ArmMode::Vacation,
+        }),
+        ("alarm_control_panel", "alarm_arm_custom_bypass") => Some(Action::Arm {
+            mode: ArmMode::CustomBypass,
+        }),
+        ("alarm_control_panel", "alarm_trigger" | "alarm_silence") => None,
+        ("cover", "open_cover") => Some(Action::OpenCover {
+            position: cover_position(args),
+        }),
+        ("cover", "close_cover") => Some(Action::CloseCover),
+        ("cover", "toggle") => Some(Action::OpenCover { position: None }),
+        ("cover", "set_cover_position") => {
+            let pos = cover_position(args).unwrap_or(0);
+            if pos > 0 {
+                Some(Action::OpenCover {
+                    position: Some(pos),
+                })
+            } else {
+                Some(Action::CloseCover)
+            }
+        }
+        ("homeassistant", "toggle" | "turn_on") => {
+            let id = entity_id.unwrap_or("");
+            if id.starts_with("lock.") {
+                Some(Action::Unlock)
+            } else if id.starts_with("cover.") {
+                Some(Action::OpenCover { position: None })
+            } else if id.starts_with("alarm_control_panel.") {
+                Some(Action::Disarm)
+            } else {
+                None
+            }
+        }
+        ("light" | "switch" | "input_boolean", "turn_on") => Some(Action::SetPower { on: true }),
+        ("light" | "switch" | "input_boolean", "turn_off") => Some(Action::SetPower { on: false }),
+        _ => None,
+    }
+}
+
+fn resolve_kind(entity_id: Option<&str>, domain: &str, action: Action) -> DeviceKind {
+    if let Some(id) = entity_id {
+        if let Some(k) = kind_of(id) {
+            return k;
+        }
+        if let Some(k) = kind_from_domain_prefix(id) {
+            return k;
+        }
+    }
+    match (domain, action) {
+        ("lock", _) => DeviceKind::Lock,
+        ("alarm_control_panel", _) => DeviceKind::Alarm,
+        ("cover", Action::OpenCover { .. } | Action::CloseCover) => {
+            // Missing map entry fails closed for open.
+            DeviceKind::Cover(CoverKind::Unknown)
+        }
+        ("light", _) => DeviceKind::Light,
+        ("switch" | "input_boolean", _) => DeviceKind::Switch,
+        _ => DeviceKind::Other,
+    }
+}
+
+fn kind_from_domain_prefix(entity_id: &str) -> Option<DeviceKind> {
+    let domain = entity_id.split_once('.')?.0;
+    match domain {
+        "lock" => Some(DeviceKind::Lock),
+        "alarm_control_panel" => Some(DeviceKind::Alarm),
+        "cover" => None, // needs map; caller uses Unknown for open
+        "light" => Some(DeviceKind::Light),
+        "switch" | "input_boolean" => Some(DeviceKind::Switch),
+        _ => None,
+    }
+}
+
+fn cover_position(args: &Value) -> Option<u8> {
+    args.get("data")
+        .and_then(|d| d.get("position"))
+        .or_else(|| args.get("position"))
+        .and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_i64().map(|n| n as u64))
+                .or_else(|| v.as_f64().map(|n| n as u64))
+        })
+        .map(|n| n.min(100) as u8)
+}
+
+fn device_entity(args: &Value) -> Option<String> {
+    let raw = opt_str(args, "device").or_else(|| opt_str(args, "entity_id"))?;
+    if let Some(rest) = raw.strip_prefix("ha:") {
+        Some(rest.to_string())
+    } else {
+        Some(raw)
+    }
+}
+
+/// Native home tools the physical-access rail allows.
+pub(crate) fn is_native_home_tool(name: &str) -> bool {
+    let leaf = name.rsplit("__").next().unwrap_or(name);
+    matches!(
+        leaf,
+        CALL_SERVICE
+            | UNLOCK
+            | LOCK
+            | OPEN_COVER
+            | CLOSE_COVER
+            | ARM
+            | DISARM
+            | RUN_SCENE
+            | SET_POWER
+            | SET_LEVEL
+            | SET_COLOR
+            | SET_TEMPERATURE
+            | LIST_ENTITIES
+            | LIST_DEVICES
+            | GET_STATE
+            | LIST_SERVICES
+    ) && !name.contains("__")
 }
 
 pub fn list_entities_schema() -> Value {
@@ -115,12 +695,15 @@ pub fn get_state_schema() -> Value {
         "parameters": {
             "type": "object",
             "properties": {
+                "device": {
+                    "type": "string",
+                    "description": "Device id, e.g. ha:light.living_room."
+                },
                 "entity_id": {
                     "type": "string",
                     "description": "Entity id, e.g. light.living_room."
                 }
             },
-            "required": ["entity_id"],
             "additionalProperties": false
         }
     })
@@ -146,7 +729,7 @@ pub fn list_services_schema() -> Value {
 pub fn call_service_schema() -> Value {
     json!({
         "name": CALL_SERVICE,
-        "description": "Call a Home Assistant service to control a local device. Dangerous host/script domains are blocked.",
+        "description": "Call a Home Assistant service to control a local device. Dangerous host/script domains are blocked. Unlock, open garage/gate/door, and disarm ask first.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -173,42 +756,652 @@ pub fn call_service_schema() -> Value {
     })
 }
 
+pub fn unlock_schema() -> Value {
+    json!({
+        "name": UNLOCK,
+        "description": "Unlock a lock. Asks the person first, even under Always Allow.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "device": {
+                    "type": "string",
+                    "description": "Device id, e.g. ha:lock.front."
+                }
+            },
+            "required": ["device"],
+            "additionalProperties": false
+        }
+    })
+}
+
+pub fn lock_schema() -> Value {
+    json!({
+        "name": LOCK,
+        "description": "Lock a lock. Runs freely (securing the home).",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "device": {
+                    "type": "string",
+                    "description": "Device id, e.g. ha:lock.front."
+                }
+            },
+            "required": ["device"],
+            "additionalProperties": false
+        }
+    })
+}
+
+pub fn open_cover_schema() -> Value {
+    json!({
+        "name": OPEN_COVER,
+        "description": "Open a cover. Garage, gate, and door ask first; blinds and shades run freely.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "device": {
+                    "type": "string",
+                    "description": "Device id, e.g. ha:cover.garage."
+                },
+                "position": {
+                    "type": "integer",
+                    "description": "Optional open position 0–100."
+                }
+            },
+            "required": ["device"],
+            "additionalProperties": false
+        }
+    })
+}
+
+pub fn disarm_schema() -> Value {
+    json!({
+        "name": DISARM,
+        "description": "Disarm a security system. Asks the person first, even under Always Allow.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "device": {
+                    "type": "string",
+                    "description": "Device id, e.g. ha:alarm_control_panel.house."
+                }
+            },
+            "required": ["device"],
+            "additionalProperties": false
+        }
+    })
+}
+
+pub fn list_devices_schema() -> Value {
+    json!({
+        "name": LIST_DEVICES,
+        "description": "List smart-home devices, optionally filtered by room or kind.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "room": {
+                    "type": "string",
+                    "description": "Optional room or friendly-name needle."
+                },
+                "kind": {
+                    "type": "string",
+                    "description": "Optional kind filter, e.g. light, lock, cover."
+                }
+            },
+            "additionalProperties": false
+        }
+    })
+}
+
+pub fn set_power_schema() -> Value {
+    json!({
+        "name": SET_POWER,
+        "description": "Turn a device on or off. Records undo.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "device": { "type": "string", "description": "Device id, e.g. ha:light.kitchen." },
+                "on": { "type": "boolean", "description": "True to turn on, false to turn off." }
+            },
+            "required": ["device", "on"],
+            "additionalProperties": false
+        }
+    })
+}
+
+pub fn set_level_schema() -> Value {
+    json!({
+        "name": SET_LEVEL,
+        "description": "Set brightness or position 0–100. Records undo.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "device": { "type": "string", "description": "Device id, e.g. ha:light.kitchen." },
+                "level": { "type": "integer", "description": "Level 0–100." }
+            },
+            "required": ["device", "level"],
+            "additionalProperties": false
+        }
+    })
+}
+
+pub fn set_color_schema() -> Value {
+    json!({
+        "name": SET_COLOR,
+        "description": "Set light color (rgb or color temperature). Records undo.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "device": { "type": "string", "description": "Device id, e.g. ha:light.kitchen." },
+                "rgb": {
+                    "type": "array",
+                    "items": { "type": "integer" },
+                    "description": "Optional RGB [r,g,b]."
+                },
+                "color_temp_k": {
+                    "type": "integer",
+                    "description": "Optional color temperature in kelvin."
+                }
+            },
+            "required": ["device"],
+            "additionalProperties": false
+        }
+    })
+}
+
+pub fn set_temperature_schema() -> Value {
+    json!({
+        "name": SET_TEMPERATURE,
+        "description": "Set thermostat target temperature. Records undo.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "device": { "type": "string", "description": "Device id, e.g. ha:climate.house." },
+                "target_c": { "type": "number", "description": "Target °C." },
+                "target_f": { "type": "number", "description": "Target °F." },
+                "mode": { "type": "string", "description": "Optional HVAC mode." }
+            },
+            "required": ["device"],
+            "additionalProperties": false
+        }
+    })
+}
+
+pub fn close_cover_schema() -> Value {
+    json!({
+        "name": CLOSE_COVER,
+        "description": "Close a cover. Runs freely (securing).",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "device": { "type": "string", "description": "Device id, e.g. ha:cover.blind." }
+            },
+            "required": ["device"],
+            "additionalProperties": false
+        }
+    })
+}
+
+pub fn arm_schema() -> Value {
+    json!({
+        "name": ARM,
+        "description": "Arm a security system. Runs freely (securing).",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "device": {
+                    "type": "string",
+                    "description": "Device id, e.g. ha:alarm_control_panel.house."
+                },
+                "mode": {
+                    "type": "string",
+                    "description": "Arm mode: home, away, night, vacation, custom_bypass."
+                }
+            },
+            "required": ["device", "mode"],
+            "additionalProperties": false
+        }
+    })
+}
+
+pub fn run_scene_schema() -> Value {
+    json!({
+        "name": RUN_SCENE,
+        "description": "Run a scene. Asks first when a member would unlock, open a garage/gate/door, or disarm.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "scene": { "type": "string", "description": "Scene id, e.g. ha:scene.movie." }
+            },
+            "required": ["scene"],
+            "additionalProperties": false
+        }
+    })
+}
+
+pub(crate) fn ask_physical(message: &str, confirm: &str) -> Result<(), ToolOutput> {
+    if !mcp::attended() {
+        return Err(ToolOutput::err(UNATTENDED));
+    }
+    match mcp::ask_choice("home", message, confirm, &[confirm, "Cancel"]) {
+        Some(label) if label == confirm => Ok(()),
+        Some(_) | None => Err(ToolOutput::err(SAID_NO)),
+    }
+}
+
+fn confirm_label(domain: &str, service: &str) -> &'static str {
+    match (domain, service) {
+        ("lock", "unlock") | ("lock", "open") => "Unlock",
+        ("alarm_control_panel", "alarm_disarm") => "Disarm",
+        ("cover", _) => "Open",
+        ("script", _) | ("automation", _) | ("scene", _) => "Run",
+        _ => "Allow",
+    }
+}
+
+fn require_device(args: &Value) -> Result<String, ToolOutput> {
+    match device_entity(args) {
+        Some(e) if !e.is_empty() => Ok(e),
+        _ => Err(ToolOutput::err("device is required.")),
+    }
+}
+
+fn code_data(entity: &str) -> Result<Option<Map<String, Value>>, ToolOutput> {
+    if let Some(code) = get_home_code(entity) {
+        let mut data = Map::new();
+        data.insert("code".into(), json!(code));
+        return Ok(Some(data));
+    }
+    if !mcp::attended() {
+        return Ok(None);
+    }
+    match mcp::ask_secret(
+        "home",
+        &format!("Enter the code for {entity} (saved in the keychain)."),
+        "Code",
+    ) {
+        Some(code) => {
+            set_home_code(entity, &code);
+            let mut data = Map::new();
+            data.insert("code".into(), json!(code));
+            Ok(Some(data))
+        }
+        None => Ok(None),
+    }
+}
+
+fn cover_records_undo(entity: &str) -> bool {
+    matches!(
+        kind_of(entity).unwrap_or(DeviceKind::Cover(CoverKind::Unknown)),
+        DeviceKind::Cover(
+            CoverKind::Blind
+                | CoverKind::Shade
+                | CoverKind::Curtain
+                | CoverKind::Awning
+                | CoverKind::Shutter
+                | CoverKind::Window
+                | CoverKind::Damper
+        )
+    )
+}
+
+fn refresh_kinds_from_list(text: &str) {
+    for line in text.lines() {
+        let Some(rest) = line.strip_prefix("- ") else {
+            continue;
+        };
+        let entity = rest.split_whitespace().next().unwrap_or("");
+        if !entity.contains('.') {
+            continue;
+        }
+        set_kind(entity, kind_from_entity(entity, None));
+        // Until a scene's members are known, treat it as opaque (fail closed).
+        if entity.starts_with("scene.") && scene_body(entity).is_none() {
+            set_scene_body(entity, SceneBody::Opaque);
+        }
+    }
+}
+
+fn arm_service(mode: &str) -> Result<&'static str, ToolOutput> {
+    Ok(match mode.trim().to_ascii_lowercase().as_str() {
+        "home" => "alarm_arm_home",
+        "away" => "alarm_arm_away",
+        "night" => "alarm_arm_night",
+        "vacation" => "alarm_arm_vacation",
+        "custom_bypass" | "custom" => "alarm_arm_custom_bypass",
+        other => {
+            return Err(ToolOutput::err(format!(
+                "Unknown arm mode `{other}` (use home, away, night, vacation, custom_bypass)."
+            )))
+        }
+    })
+}
+
+fn domain_of(entity: &str) -> &str {
+    entity.split_once('.').map(|(d, _)| d).unwrap_or(entity)
+}
+
+fn ok_or(result: Result<String, String>) -> ToolOutput {
+    match result {
+        Ok(text) => ToolOutput::ok(text),
+        Err(err) => ToolOutput::err(err),
+    }
+}
+
+fn with_undo(entity: &str, reason: &str, apply: impl FnOnce() -> Result<String, String>) -> ToolOutput {
+    match super::home_device_change::record_free(entity, reason, apply) {
+        Ok((text, _)) => ToolOutput::ok(text),
+        Err(err) => ToolOutput::err(err),
+    }
+}
+
 pub fn run(name: &str, args: &Value) -> ToolOutput {
+    // Matter device ids always go through the Matter backend.
+    if let Some(raw) = opt_str(args, "device").or_else(|| opt_str(args, "entity_id")) {
+        if raw.starts_with("matter:") {
+            return super::home_matter::run(name, args, &raw);
+        }
+    }
+    if matches!(name, LIST_DEVICES | LIST_ENTITIES)
+        && !ha_available()
+        && super::home_matter::available()
+    {
+        return super::home_matter::run(LIST_DEVICES, args, "matter:");
+    }
     let host = match need_host() {
         Ok(h) => h,
         Err(e) => return e,
     };
-    let result = match name {
+    match name {
         LIST_ENTITIES => {
             let domain = opt_str(args, "domain");
             let area = opt_str(args, "area");
-            host.list_entities(domain.as_deref(), area.as_deref())
+            ok_or(host.list_entities(domain.as_deref(), area.as_deref()))
+        }
+        LIST_DEVICES => {
+            let room = opt_str(args, "room");
+            let kind_filter = opt_str(args, "kind").map(|k| k.to_ascii_lowercase());
+            let domain = kind_filter.as_deref().and_then(|k| match k {
+                "light" | "lock" | "cover" | "switch" | "climate" | "scene" | "sensor" => Some(k),
+                "alarm" => Some("alarm_control_panel"),
+                "thermostat" => Some("climate"),
+                _ => None,
+            });
+            match host.list_entities(domain, room.as_deref()) {
+                Ok(text) => {
+                    refresh_kinds_from_list(&text);
+                    ToolOutput::ok(text)
+                }
+                Err(err) => ToolOutput::err(err),
+            }
         }
         GET_STATE => {
-            let id = str_field(args, "entity_id");
+            let id = device_entity(args)
+                .or_else(|| opt_str(args, "entity_id"))
+                .unwrap_or_default();
             if id.is_empty() {
-                return ToolOutput::err("entity_id is required.");
+                return ToolOutput::err("device or entity_id is required.");
             }
-            host.get_state(&id)
+            ok_or(host.get_state(&id))
         }
         LIST_SERVICES => {
             let domain = opt_str(args, "domain");
-            host.list_services(domain.as_deref())
+            ok_or(host.list_services(domain.as_deref()))
         }
-        CALL_SERVICE => {
-            let domain = str_field(args, "domain");
-            let service = str_field(args, "service");
-            if domain.is_empty() || service.is_empty() {
-                return ToolOutput::err("domain and service are required.");
+        CALL_SERVICE => run_call_service(&host, args),
+        SET_POWER => {
+            let entity = match require_device(args) {
+                Ok(e) => e,
+                Err(e) => return e,
+            };
+            let on = args.get("on").and_then(Value::as_bool).unwrap_or(false);
+            let domain = domain_of(&entity);
+            let service = if on { "turn_on" } else { "turn_off" };
+            with_undo(&entity, "home_set_power", || {
+                host.call_service(domain, service, Some(entity.as_str()), None)
+            })
+        }
+        SET_LEVEL => {
+            let entity = match require_device(args) {
+                Ok(e) => e,
+                Err(e) => return e,
+            };
+            let level = args
+                .get("level")
+                .and_then(|v| v.as_u64().or_else(|| v.as_i64().map(|n| n as u64)))
+                .unwrap_or(0)
+                .min(100);
+            let domain = domain_of(&entity);
+            with_undo(&entity, "home_set_level", || {
+                let mut data = Map::new();
+                if domain == "cover" {
+                    data.insert("position".into(), json!(level));
+                    host.call_service(
+                        "cover",
+                        "set_cover_position",
+                        Some(entity.as_str()),
+                        Some(&data),
+                    )
+                } else {
+                    data.insert("brightness_pct".into(), json!(level));
+                    host.call_service("light", "turn_on", Some(entity.as_str()), Some(&data))
+                }
+            })
+        }
+        SET_COLOR => {
+            let entity = match require_device(args) {
+                Ok(e) => e,
+                Err(e) => return e,
+            };
+            let rgb = args.get("rgb").cloned();
+            let color_temp_k = args.get("color_temp_k").cloned();
+            if rgb.is_none() && color_temp_k.is_none() {
+                return ToolOutput::err("rgb or color_temp_k is required.");
             }
-            let entity_id = opt_str(args, "entity_id");
-            let data = args.get("data").and_then(Value::as_object);
-            host.call_service(&domain, &service, entity_id.as_deref(), data)
+            with_undo(&entity, "home_set_color", || {
+                let mut data = Map::new();
+                if let Some(rgb) = rgb {
+                    data.insert("rgb_color".into(), rgb);
+                }
+                if let Some(k) = color_temp_k {
+                    data.insert("color_temp_kelvin".into(), k);
+                }
+                host.call_service("light", "turn_on", Some(entity.as_str()), Some(&data))
+            })
         }
-        other => return ToolOutput::err(format!("Unknown Home Assistant tool `{other}`.")),
-    };
-    match result {
-        Ok(text) => ToolOutput::ok(text),
+        SET_TEMPERATURE => {
+            let entity = match require_device(args) {
+                Ok(e) => e,
+                Err(e) => return e,
+            };
+            let target_c = args.get("target_c").cloned();
+            let target_f = args.get("target_f").and_then(Value::as_f64);
+            let mode = opt_str(args, "mode");
+            if target_c.is_none() && target_f.is_none() {
+                return ToolOutput::err("target_c or target_f is required.");
+            }
+            with_undo(&entity, "home_set_temperature", || {
+                let mut data = Map::new();
+                if let Some(c) = target_c {
+                    data.insert("temperature".into(), c);
+                } else if let Some(f) = target_f {
+                    let c = (f - 32.0) * 5.0 / 9.0;
+                    data.insert("temperature".into(), json!((c * 10.0).round() / 10.0));
+                }
+                if let Some(mode) = mode {
+                    data.insert("hvac_mode".into(), json!(mode));
+                }
+                host.call_service(
+                    "climate",
+                    "set_temperature",
+                    Some(entity.as_str()),
+                    Some(&data),
+                )
+            })
+        }
+        UNLOCK => {
+            let entity = match require_device(args) {
+                Ok(e) => e,
+                Err(e) => return e,
+            };
+            if let Err(e) = ask_physical(&format!("Unlock {entity}?"), "Unlock") {
+                return e;
+            }
+            let data = match code_data(&entity) {
+                Ok(d) => d,
+                Err(e) => return e,
+            };
+            ok_or(host.call_service(
+                "lock",
+                "unlock",
+                Some(entity.as_str()),
+                data.as_ref(),
+            ))
+        }
+        LOCK => {
+            let entity = match require_device(args) {
+                Ok(e) => e,
+                Err(e) => return e,
+            };
+            // Securing: free, no undo ledger line.
+            ok_or(host.call_service("lock", "lock", Some(entity.as_str()), None))
+        }
+        OPEN_COVER => {
+            let entity = match require_device(args) {
+                Ok(e) => e,
+                Err(e) => return e,
+            };
+            let args_json = args.to_string();
+            let hard = exposure_class(OPEN_COVER, &args_json).is_some();
+            if hard {
+                if let Err(e) = ask_physical(&format!("Open {entity}?"), "Open") {
+                    return e;
+                }
+            }
+            let pos = cover_position(args);
+            let apply = || {
+                let mut data = Map::new();
+                if let Some(p) = pos {
+                    data.insert("position".into(), json!(p));
+                }
+                let data_ref = if data.is_empty() { None } else { Some(&data) };
+                host.call_service("cover", "open_cover", Some(entity.as_str()), data_ref)
+            };
+            if cover_records_undo(&entity) && !hard {
+                with_undo(&entity, "home_open_cover", apply)
+            } else {
+                ok_or(apply())
+            }
+        }
+        CLOSE_COVER => {
+            let entity = match require_device(args) {
+                Ok(e) => e,
+                Err(e) => return e,
+            };
+            let apply = || host.call_service("cover", "close_cover", Some(entity.as_str()), None);
+            if cover_records_undo(&entity) {
+                with_undo(&entity, "home_close_cover", apply)
+            } else {
+                ok_or(apply())
+            }
+        }
+        ARM => {
+            let entity = match require_device(args) {
+                Ok(e) => e,
+                Err(e) => return e,
+            };
+            let mode = str_field(args, "mode");
+            let service = match arm_service(&mode) {
+                Ok(s) => s,
+                Err(e) => return e,
+            };
+            let data = match code_data(&entity) {
+                Ok(d) => d,
+                Err(e) => return e,
+            };
+            ok_or(host.call_service(
+                "alarm_control_panel",
+                service,
+                Some(entity.as_str()),
+                data.as_ref(),
+            ))
+        }
+        DISARM => {
+            let entity = match require_device(args) {
+                Ok(e) => e,
+                Err(e) => return e,
+            };
+            if let Err(e) = ask_physical(&format!("Disarm {entity}?"), "Disarm") {
+                return e;
+            }
+            let data = match code_data(&entity) {
+                Ok(d) => d,
+                Err(e) => return e,
+            };
+            ok_or(host.call_service(
+                "alarm_control_panel",
+                "alarm_disarm",
+                Some(entity.as_str()),
+                data.as_ref(),
+            ))
+        }
+        RUN_SCENE => {
+            let scene = device_entity(args)
+                .or_else(|| opt_str(args, "scene"))
+                .unwrap_or_default();
+            if scene.is_empty() {
+                return ToolOutput::err("scene is required.");
+            }
+            let args_json = json!({"scene": scene, "device": format!("ha:{scene}")}).to_string();
+            if exposure_class(RUN_SCENE, &args_json).is_some() {
+                if let Err(e) = ask_physical(&format!("Run scene {scene}?"), "Run") {
+                    return e;
+                }
+            }
+            // Scene undo: snapshot members before activate when free.
+            if exposure_class(RUN_SCENE, &args_json).is_none() {
+                with_undo(&scene, "home_run_scene", || {
+                    host.call_service("scene", "turn_on", Some(scene.as_str()), None)
+                })
+            } else {
+                ok_or(host.call_service("scene", "turn_on", Some(scene.as_str()), None))
+            }
+        }
+        other => ToolOutput::err(format!("Unknown Home Assistant tool `{other}`.")),
+    }
+}
+
+fn run_call_service(host: &Arc<dyn HomeAssistantOps>, args: &Value) -> ToolOutput {
+    let domain = str_field(args, "domain");
+    let service = str_field(args, "service");
+    if domain.is_empty() || service.is_empty() {
+        return ToolOutput::err("domain and service are required.");
+    }
+    let entity_id = opt_str(args, "entity_id");
+    let data = args.get("data").and_then(Value::as_object);
+    let args_json = args.to_string();
+    if exposure_class(CALL_SERVICE, &args_json).is_some() {
+        let target = entity_id.as_deref().unwrap_or("device");
+        let confirm = confirm_label(&domain, &service);
+        if let Err(e) = ask_physical(
+            &format!("{confirm} {target}? ({domain}.{service})"),
+            confirm,
+        ) {
+            return e;
+        }
+    }
+    match host.call_service(&domain, &service, entity_id.as_deref(), data) {
+        Ok(text) => {
+            if domain == "alarm_control_panel" && service == "alarm_trigger" {
+                set_pending_silence(entity_id.as_deref());
+                ToolOutput::ok(format!(
+                    "{text}\nSilence undo ready for {}.",
+                    entity_id.as_deref().unwrap_or("alarm")
+                ))
+            } else {
+                ToolOutput::ok(text)
+            }
+        }
         Err(err) => ToolOutput::err(err),
     }
 }
@@ -227,8 +1420,32 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
 
+    use crate::harness::{hard_class, HardClass};
+    use crate::mcp::{with_elicit, ElicitAnswer, ElicitView};
+
     struct Fake {
         calls: Mutex<Vec<String>>,
+        states: Mutex<HashMap<String, Value>>,
+    }
+
+    impl Fake {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                calls: Mutex::new(Vec::new()),
+                states: Mutex::new(HashMap::new()),
+            })
+        }
+
+        fn set_brightness(&self, entity_id: &str, pct: u64) {
+            self.states.lock().unwrap().insert(
+                entity_id.to_string(),
+                json!({
+                    "entity_id": entity_id,
+                    "state": "on",
+                    "attributes": { "brightness_pct": pct }
+                }),
+            );
+        }
     }
 
     impl HomeAssistantOps for Fake {
@@ -245,6 +1462,9 @@ mod tests {
         }
         fn get_state(&self, entity_id: &str) -> Result<String, String> {
             self.calls.lock().unwrap().push(format!("get:{entity_id}"));
+            if let Some(v) = self.states.lock().unwrap().get(entity_id) {
+                return Ok(serde_json::to_string_pretty(v).unwrap_or_default());
+            }
             Ok(format!(
                 "entity_id: {entity_id}\nstate: on\nattributes:\n{{}}"
             ))
@@ -261,12 +1481,24 @@ mod tests {
             domain: &str,
             service: &str,
             entity_id: Option<&str>,
-            _data: Option<&Map<String, Value>>,
+            data: Option<&Map<String, Value>>,
         ) -> Result<String, String> {
-            self.calls
-                .lock()
-                .unwrap()
-                .push(format!("call:{domain}.{service}:{entity_id:?}"));
+            if domain == "light" && service == "turn_on" {
+                if let Some(pct) = data.and_then(|d| d.get("brightness_pct")) {
+                    let line = format!("turn_on brightness_pct={pct}");
+                    self.calls.lock().unwrap().push(line.clone());
+                    if let Some(id) = entity_id {
+                        if let Some(n) = pct.as_u64() {
+                            self.set_brightness(id, n);
+                        }
+                    }
+                    return Ok("ok".into());
+                }
+            }
+            self.calls.lock().unwrap().push(format!(
+                "call:{domain}.{service}:{}",
+                entity_id.unwrap_or("")
+            ));
             Ok("ok".into())
         }
     }
@@ -281,9 +1513,7 @@ mod tests {
 
     #[test]
     fn with_a_host_list_and_call_reach_it() {
-        let fake = Arc::new(Fake {
-            calls: Mutex::new(Vec::new()),
-        });
+        let fake = Fake::new();
         let _g = TestHost::set(fake.clone());
         assert!(available());
         let listed = run(LIST_ENTITIES, &json!({"domain":"light"}));
@@ -299,8 +1529,429 @@ mod tests {
             calls,
             vec![
                 "list:Some(\"light\"):None".to_string(),
-                "call:light.turn_on:Some(\"light.a\")".to_string()
+                "call:light.turn_on:light.a".to_string()
             ]
         );
+    }
+
+    #[test]
+    fn hard_class_literal_acceptance() {
+        assert_eq!(
+            hard_class(
+                CALL_SERVICE,
+                r#"{"domain":"lock","service":"unlock","entity_id":"lock.front"}"#
+            ),
+            Some(HardClass::PhysicalAccess)
+        );
+        assert_eq!(
+            hard_class(
+                CALL_SERVICE,
+                r#"{"domain":"light","service":"turn_on","entity_id":"light.kitchen"}"#
+            ),
+            None
+        );
+        set_kind("cover.garage", DeviceKind::Cover(CoverKind::Garage));
+        assert_eq!(
+            hard_class(
+                CALL_SERVICE,
+                r#"{"domain":"homeassistant","service":"toggle","entity_id":"cover.garage"}"#
+            ),
+            Some(HardClass::PhysicalAccess)
+        );
+        set_kind("cover.living_blind", DeviceKind::Cover(CoverKind::Blind));
+        assert_eq!(
+            hard_class(
+                CALL_SERVICE,
+                r#"{"domain":"cover","service":"open_cover","entity_id":"cover.living_blind"}"#
+            ),
+            None
+        );
+        assert_eq!(
+            hard_class(
+                CALL_SERVICE,
+                r#"{"domain":"alarm_control_panel","service":"alarm_trigger","entity_id":"alarm_control_panel.house"}"#
+            ),
+            None
+        );
+        assert_eq!(
+            hard_class(UNLOCK, r#"{"device":"ha:lock.front"}"#),
+            Some(HardClass::PhysicalAccess)
+        );
+        assert_eq!(hard_class(LOCK, r#"{"device":"ha:lock.front"}"#), None);
+        set_kind("cover.garage", DeviceKind::Cover(CoverKind::Garage));
+        assert_eq!(
+            hard_class(OPEN_COVER, r#"{"device":"ha:cover.garage"}"#),
+            Some(HardClass::PhysicalAccess)
+        );
+        clear_maps();
+        assert_eq!(
+            hard_class(OPEN_COVER, r#"{"device":"ha:cover.garage"}"#),
+            Some(HardClass::PhysicalAccess)
+        );
+        set_kind("cover.blind", DeviceKind::Cover(CoverKind::Blind));
+        assert_eq!(
+            hard_class(OPEN_COVER, r#"{"device":"ha:cover.blind"}"#),
+            None
+        );
+        set_scene_body(
+            "scene.movie",
+            SceneBody::Members(vec![SceneMember {
+                entity_id: "lock.front".into(),
+                target_state: "unlocked".into(),
+            }]),
+        );
+        assert_eq!(
+            hard_class(RUN_SCENE, r#"{"scene":"scene.movie"}"#),
+            Some(HardClass::PhysicalAccess)
+        );
+        set_scene_body("scene.opaque", SceneBody::Opaque);
+        assert_eq!(
+            hard_class(RUN_SCENE, r#"{"scene":"scene.opaque"}"#),
+            Some(HardClass::PhysicalAccess)
+        );
+        clear_maps();
+    }
+
+    #[test]
+    fn script_resolve_lights_unlock_and_opaque() {
+        set_script_body(
+            "script.lights_on",
+            ScriptBody::Steps(vec![ScriptStep {
+                domain: "light".into(),
+                service: "turn_on".into(),
+                entity_id: Some("light.kitchen".into()),
+            }]),
+        );
+        assert_eq!(
+            hard_class(
+                CALL_SERVICE,
+                r#"{"domain":"script","service":"turn_on","entity_id":"script.lights_on"}"#
+            ),
+            None
+        );
+        set_script_body(
+            "script.unlock_front",
+            ScriptBody::Steps(vec![ScriptStep {
+                domain: "lock".into(),
+                service: "unlock".into(),
+                entity_id: Some("lock.front".into()),
+            }]),
+        );
+        assert_eq!(
+            hard_class(
+                CALL_SERVICE,
+                r#"{"domain":"script","service":"turn_on","entity_id":"script.unlock_front"}"#
+            ),
+            Some(HardClass::PhysicalAccess)
+        );
+        set_script_body("script.opaque", ScriptBody::Opaque);
+        assert_eq!(
+            hard_class(
+                CALL_SERVICE,
+                r#"{"domain":"script","service":"turn_on","entity_id":"script.opaque"}"#
+            ),
+            Some(HardClass::PhysicalAccess)
+        );
+        clear_maps();
+    }
+
+    #[test]
+    fn always_attended_unlock_cancel_and_unattended() {
+        let fake = Fake::new();
+        let _g = TestHost::set(fake.clone());
+        let args = json!({"domain":"lock","service":"unlock","entity_id":"lock.front"});
+
+        let mut emit = |_v: ElicitView| {};
+        let mut wait = |_id: &str| ElicitAnswer::Accept(json!({"answer":"Unlock"}));
+        let out = with_elicit(true, "home-unlock-yes", &mut emit, &mut wait, || {
+            run(CALL_SERVICE, &args)
+        });
+        assert!(!out.failed);
+        assert_eq!(
+            fake.calls.lock().unwrap().clone(),
+            vec!["call:lock.unlock:lock.front".to_string()]
+        );
+
+        fake.calls.lock().unwrap().clear();
+        let mut wait = |_id: &str| ElicitAnswer::Accept(json!({"answer":"Cancel"}));
+        let out = with_elicit(true, "home-unlock-no", &mut emit, &mut wait, || {
+            run(CALL_SERVICE, &args)
+        });
+        assert!(out.failed);
+        assert!(out.text.contains("you said no"));
+        assert_eq!(fake.calls.lock().unwrap().clone(), Vec::<String>::new());
+
+        fake.calls.lock().unwrap().clear();
+        let mut cards = 0usize;
+        let mut emit = |_v: ElicitView| {
+            cards += 1;
+        };
+        let mut wait = |_id: &str| panic!("unattended must not wait");
+        let out = with_elicit(false, "home-unlock-away", &mut emit, &mut wait, || {
+            run(CALL_SERVICE, &args)
+        });
+        assert!(out.failed);
+        assert_eq!(cards, 0);
+        assert_eq!(fake.calls.lock().unwrap().clone(), Vec::<String>::new());
+    }
+
+    /// Hub mode / `--automations`: hard steps refuse when nobody is at the app.
+    #[test]
+    fn home_disarm_unattended_returns_error_and_records_no_call() {
+        let fake = Fake::new();
+        let _g = TestHost::set(fake.clone());
+        let args = json!({"device":"ha:alarm_control_panel.house"});
+        let mut cards = 0usize;
+        let mut emit = |_v: ElicitView| {
+            cards += 1;
+        };
+        let mut wait = |_id: &str| panic!("unattended must not wait");
+        let out = with_elicit(false, "home-disarm-away", &mut emit, &mut wait, || {
+            run(DISARM, &args)
+        });
+        assert!(out.failed);
+        assert_eq!(out.text, UNATTENDED);
+        assert_eq!(cards, 0);
+        assert_eq!(fake.calls.lock().unwrap().clone(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn script_lights_free_under_always_and_unlock_script_asks() {
+        let fake = Fake::new();
+        let _g = TestHost::set(fake.clone());
+        set_script_body(
+            "script.lights_on",
+            ScriptBody::Steps(vec![ScriptStep {
+                domain: "light".into(),
+                service: "turn_on".into(),
+                entity_id: Some("light.kitchen".into()),
+            }]),
+        );
+        let out = run(
+            CALL_SERVICE,
+            &json!({"domain":"script","service":"turn_on","entity_id":"script.lights_on"}),
+        );
+        assert!(!out.failed);
+        assert_eq!(
+            fake.calls.lock().unwrap().clone(),
+            vec!["call:script.turn_on:script.lights_on".to_string()]
+        );
+
+        fake.calls.lock().unwrap().clear();
+        set_script_body(
+            "script.unlock_front",
+            ScriptBody::Steps(vec![ScriptStep {
+                domain: "lock".into(),
+                service: "unlock".into(),
+                entity_id: Some("lock.front".into()),
+            }]),
+        );
+        let mut cards = Vec::new();
+        let mut emit = |v: ElicitView| cards.push(v);
+        let mut wait = |_id: &str| ElicitAnswer::Accept(json!({"answer":"Run"}));
+        let out = with_elicit(true, "home-script-unlock", &mut emit, &mut wait, || {
+            run(
+                CALL_SERVICE,
+                &json!({"domain":"script","service":"turn_on","entity_id":"script.unlock_front"}),
+            )
+        });
+        assert!(!out.failed);
+        assert!(!cards.is_empty());
+        assert_eq!(
+            fake.calls.lock().unwrap().clone(),
+            vec!["call:script.turn_on:script.unlock_front".to_string()]
+        );
+    }
+
+    #[test]
+    fn alarm_trigger_is_free_and_silence_undo_calls_host() {
+        let fake = Fake::new();
+        let _g = TestHost::set(fake.clone());
+        let out = run(
+            CALL_SERVICE,
+            &json!({
+                "domain":"alarm_control_panel",
+                "service":"alarm_trigger",
+                "entity_id":"alarm_control_panel.house"
+            }),
+        );
+        assert!(!out.failed);
+        assert!(out.text.contains("Silence"));
+        assert_eq!(
+            fake.calls.lock().unwrap().clone(),
+            vec!["call:alarm_control_panel.alarm_trigger:alarm_control_panel.house".to_string()]
+        );
+        apply_silence_undo().unwrap();
+        assert_eq!(
+            fake.calls.lock().unwrap().clone(),
+            vec![
+                "call:alarm_control_panel.alarm_trigger:alarm_control_panel.house".to_string(),
+                "call:alarm_control_panel.alarm_silence:alarm_control_panel.house".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn set_level_undo_lock_no_line_and_put_refuses_unlock() {
+        use crate::harness::{undo_change, ChangeLedger, ChangeKind, ChangeTarget, UndoAsk};
+        use super::super::home_device_change::{self, DeviceTarget};
+
+        let dir = std::env::temp_dir().join(format!(
+            "grokhub-home-undo-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+
+        let fake = Fake::new();
+        fake.set_brightness("light.kitchen", 80);
+        let _g = TestHost::set(fake.clone());
+
+        let out = run(
+            SET_LEVEL,
+            &json!({"device":"ha:light.kitchen","level":20}),
+        );
+        assert!(!out.failed, "{}", out.text);
+        fake.calls.lock().unwrap().clear();
+
+        let target = DeviceTarget {
+            config_dir: &dir,
+            entity_id: "light.kitchen",
+        };
+        undo_change(&dir, &target, UndoAsk::from_typing()).unwrap();
+        let calls = fake.calls.lock().unwrap().clone();
+        assert!(
+            calls.iter().any(|c| c == "turn_on brightness_pct=80"),
+            "expected restore brightness_pct=80, got {calls:?}"
+        );
+
+        // home_lock writes no ledger line.
+        let before = ChangeLedger::load_kind(&dir, ChangeKind::Device)
+            .all()
+            .len();
+        let locked = run(LOCK, &json!({"device":"ha:lock.front"}));
+        assert!(!locked.failed);
+        let after = ChangeLedger::load_kind(&dir, ChangeKind::Device)
+            .all()
+            .len();
+        assert_eq!(before, after, "home_lock must not write a ledger line");
+
+        // put refuses unlock snapshot; host gets no call.
+        fake.calls.lock().unwrap().clear();
+        let unlock_snap = serde_json::to_vec_pretty(&json!({
+            "entity_id": "lock.front",
+            "state": "unlocked",
+            "attributes": {}
+        }))
+        .unwrap();
+        set_kind("lock.front", DeviceKind::Lock);
+        let err = DeviceTarget {
+            config_dir: &dir,
+            entity_id: "lock.front",
+        }
+        .put(Some(&unlock_snap))
+        .unwrap_err();
+        assert!(err.contains("Won't undo"), "{err}");
+        assert_eq!(fake.calls.lock().unwrap().clone(), Vec::<String>::new());
+
+        // No-op set writes no line.
+        fake.set_brightness("light.kitchen", 20);
+        home_device_change::sync_mirror(&dir, "light.kitchen").unwrap();
+        let before = ChangeLedger::load_kind(&dir, ChangeKind::Device)
+            .all()
+            .len();
+        let out = run(
+            SET_LEVEL,
+            &json!({"device":"ha:light.kitchen","level":20}),
+        );
+        assert!(!out.failed);
+        let after = ChangeLedger::load_kind(&dir, ChangeKind::Device)
+            .all()
+            .len();
+        assert_eq!(before, after, "unchanged call must write no ledger line");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn uncoverable_len_rail_class_of_and_routine_consent() {
+        use crate::gate::{self, Class, Gate, PermMode};
+        use crate::harness::{decide, GateOutcome, Step, UNCOVERABLE_CLASSES};
+        use crate::routine_consent::{approver, grant};
+        use crate::routine_run::Approve;
+        use nyx_core::routine::Routine;
+        use std::path::PathBuf;
+        use std::sync::Arc;
+
+        assert_eq!(UNCOVERABLE_CLASSES.len(), 6);
+
+        match decide(Step::Tool {
+            name: "pi__home_unlock",
+            arguments: r#"{"device":"ha:lock.front"}"#,
+        }) {
+            GateOutcome::Refuse { reason } => {
+                assert!(reason.contains("home_unlock"), "{reason}")
+            }
+            other => panic!("{other:?}"),
+        }
+
+        let gate = Gate {
+            mode: PermMode::Always,
+            readonly_session: false,
+            attended: true,
+            desktop: false,
+        };
+        let ws = PathBuf::from("/tmp");
+        match gate::class_of(
+            &gate,
+            UNLOCK,
+            r#"{"device":"ha:lock.front"}"#,
+            true,
+            None,
+            &ws,
+            None,
+        ) {
+            Class::Refused(r) => assert!(r.contains("physical_access"), "{r}"),
+            other => panic!("{other:?}"),
+        }
+        match gate::class_of(
+            &gate,
+            LOCK,
+            r#"{"device":"ha:lock.front"}"#,
+            true,
+            None,
+            &ws,
+            None,
+        ) {
+            Class::Runs => {}
+            other => panic!("{other:?}"),
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "grokhub-pa-consent-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::harness::use_key_store_for(
+            &dir,
+            Arc::new(crate::harness::MemoryKeyStore::new()),
+        );
+        let r = Routine::parse(
+            r#"{"version":1,"name":"unlock","steps":[{"id":"u","tool":"home_unlock","args":{"device":"ha:lock.front"}}]}"#,
+        )
+        .unwrap();
+        grant(&dir, &r, 1).unwrap();
+        let consented = approver(&dir, &r).unwrap();
+        assert!(!consented.approve("u", UNLOCK, r#"{"device":"ha:lock.front"}"#));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

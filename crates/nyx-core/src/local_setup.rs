@@ -259,6 +259,9 @@ pub struct LocalModel {
     pub refusal_score: Option<u8>,
     /// The id of its drafter, when it has one.
     pub drafter: Option<&'static str>,
+    /// Tokenizer family (`qwen3.5`, `gemma4`, ...): a drafter pairs only with a
+    /// model of the same family (`local_draft::compatible`).
+    pub vocab: Option<&'static str>,
     /// The id of its vision projector, when it has one.
     pub projector: Option<&'static str>,
     pub min_budget: Budgets,
@@ -390,6 +393,8 @@ struct CatalogRow {
     #[serde(default)]
     drafter: Option<String>,
     #[serde(default)]
+    vocab: Option<String>,
+    #[serde(default)]
     projector: Option<String>,
     min_budget: Budgets,
     tok_s: TokS,
@@ -453,10 +458,16 @@ struct AbliterationRow {
 
 const CATALOG_TOML: &str = include_str!("../data/local_catalog.toml");
 
-const VETTED_TEMPLATES: &[(&str, &str)] = &[(
-    "chatml.jinja",
-    include_str!("../data/templates/chatml.jinja"),
-)];
+const VETTED_TEMPLATES: &[(&str, &str)] = &[
+    (
+        "chatml.jinja",
+        include_str!("../data/templates/chatml.jinja"),
+    ),
+    (
+        "qwen3.8-flash-next.jinja",
+        include_str!("../data/templates/qwen3.8-flash-next.jinja"),
+    ),
+];
 
 /// Embedded vetted template text for `file` under `data/templates/`.
 pub fn vetted_template(file: &str) -> Option<&'static str> {
@@ -632,6 +643,7 @@ fn to_parsed(r: CatalogRow) -> Option<(LocalModel, UseCase)> {
             }),
             refusal_score: r.refusal_score,
             drafter: r.drafter.map(leak),
+            vocab: r.vocab.filter(|s| !s.trim().is_empty()).map(leak),
             projector: r.projector.map(leak),
             min_budget: r.min_budget,
             tok_s: r.tok_s,
@@ -674,6 +686,7 @@ fn parse_loaded(text: &str) -> Option<LoadedCatalog> {
         jobs.insert(model.id, job);
         models.push(model);
     }
+    crate::local_draft::auto_pair(&mut models);
     models
         .iter()
         .any(|m| m.is_chat() && !m.optional)
@@ -775,6 +788,91 @@ impl LocalModel {
     pub fn owns_file(&self, file_name: &str) -> bool {
         self.matches_entry_file(file_name) || self.shards.iter().any(|s| s.file == file_name)
     }
+}
+
+/// Official vendor / llama.cpp publishers whose un-abliterated builds rank
+/// above uncensored or community re-uploads in the lineup.
+const OFFICIAL_PUBLISHERS: &[&str] = &[
+    "Qwen",
+    "ggml-org",
+    "google",
+    "meta-llama",
+    "mistralai",
+    "nvidia",
+    "microsoft",
+    "ibm-granite",
+    "openai",
+    "deepseek-ai",
+    "zai-org",
+];
+
+/// True when `m` is an official (non-abliterated, official-publisher) build
+/// rather than an uncensored or community re-upload.
+pub fn is_official_build(m: &LocalModel) -> bool {
+    if m.uncensored() || name_says_uncensored(m.name) || name_says_uncensored(m.file) {
+        return false;
+    }
+    let owner = m.repo.split('/').next().unwrap_or("");
+    OFFICIAL_PUBLISHERS
+        .iter()
+        .any(|p| p.eq_ignore_ascii_case(owner))
+}
+
+/// Embedded official upstream template for `m` when one is bundled.
+pub fn official_template_for(m: &LocalModel) -> Option<&'static str> {
+    if let Some(file) = m.template_file {
+        return vetted_template(file);
+    }
+    if m.id.starts_with("qwen3.8-flash-next") {
+        return vetted_template("qwen3.8-flash-next.jinja");
+    }
+    None
+}
+
+fn base_model_key(name: &str) -> String {
+    let mut s = name.trim().to_ascii_lowercase();
+    if let Some((head, _)) = s.split_once(" (") {
+        s = head.trim().to_string();
+    }
+    for suffix in [" uncensored", " abliterated", " heretic"] {
+        if let Some(head) = s.strip_suffix(suffix) {
+            s = head.trim().to_string();
+        }
+    }
+    s
+}
+
+/// An official verified build of the same model in the catalog when one exists.
+pub fn verified_build_for(m: &LocalModel) -> Option<&'static LocalModel> {
+    verified_build_for_in(m, local_models())
+}
+
+/// [`verified_build_for`] over an explicit catalog slice (useful in tests).
+pub fn verified_build_for_in<'a>(
+    m: &LocalModel,
+    catalog: &'a [LocalModel],
+) -> Option<&'a LocalModel> {
+    if is_official_build(m) {
+        return None;
+    }
+    let key = base_model_key(m.name);
+    let mut candidates: Vec<&'a LocalModel> = catalog
+        .iter()
+        .filter(|cand| {
+            cand.id != m.id
+                && cand.kind == m.kind
+                && is_official_build(cand)
+                && base_model_key(cand.name) == key
+        })
+        .collect();
+    // Prefer matching quant, then smaller download footprint.
+    candidates.sort_by_key(|cand| {
+        (
+            !cand.quant.eq_ignore_ascii_case(m.quant),
+            total_download_mb(cand),
+        )
+    });
+    candidates.into_iter().next()
 }
 
 /// What a model file's name says when its safety training was removed. The
@@ -1156,7 +1254,7 @@ mod tests {
     #[test]
     fn the_catalog_stays_inside_26_standard_chat_models_and_checks_big_rows() {
         let all = local_models();
-        assert_eq!(all.len(), 56, "catalog parsed");
+        assert_eq!(all.len(), 59, "catalog parsed");
         let chat: Vec<_> = standard_models().map(|m| m.id).collect();
         assert_eq!(
             chat.len(),
@@ -1636,12 +1734,12 @@ bytes = 9
     #[test]
     fn big_rows_stay_outside_the_standard_26_model_cap() {
         let (v_base, catalog) = parse_catalog(CATALOG_TOML).expect("bundled catalog loads");
-        assert_eq!(v_base, 12);
+        assert_eq!(v_base, 14);
         assert!(
             standard_models_in(&catalog).count() <= STANDARD_MODEL_CAP,
             "standard chat models stay within the 26-model cap"
         );
-        assert_eq!(big_models_in(&catalog).count(), 5);
+        assert_eq!(big_models_in(&catalog).count(), 6);
         for m in big_models_in(&catalog) {
             assert_eq!(m.kind, ModelKind::Big);
             assert!(m.is_chat());
@@ -1659,7 +1757,7 @@ bytes = 9
             standard_models_in(&combined).count() <= STANDARD_MODEL_CAP,
             "standard chat models stay within the 26-model cap"
         );
-        assert_eq!(big_models_in(&combined).count(), 7);
+        assert_eq!(big_models_in(&combined).count(), 8);
     }
 
     #[test]
@@ -1827,7 +1925,7 @@ place = "disk"
 
         // AC-2: both Big rows stay outside STANDARD_MODEL_CAP (26) and pass TRUSTED_UPLOADERS.
         assert_eq!(standard_models().count(), STANDARD_MODEL_CAP);
-        assert_eq!(big_models().count(), 5);
+        assert_eq!(big_models().count(), 6);
         for big in big_models() {
             assert!(big.optional, "{} must stay optional", big.id);
             let owner = big.repo.split('/').next().unwrap_or("");
@@ -1846,6 +1944,22 @@ place = "disk"
                 );
             }
         }
+
+        // The uncensored Qwen4-35B-A3B is one pinned AtomicChat file, an
+        // optional pool candidate that no lineup preselects.
+        let q4u = model_by_id("qwen4-35b-a3b-uncensored-q4_k_m").expect("uncensored qwen4 row");
+        assert_eq!(q4u.repo, "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF");
+        assert_eq!(q4u.revision, Some("cad1f6be6a0dfaf5fa1fbdd47b2f7a18dd547681"));
+        assert_eq!(
+            q4u.sha256,
+            "3081f7e216cc65e1d07073a7df90917a175cc1d36a00b6f2aac5676d2d3ec683"
+        );
+        assert_eq!(q4u.download_mb, 36_790);
+        assert_eq!(q4u.min_llama_build, Some(12_969));
+        assert_eq!(q4u.drafter, Some("qwen4-35b-a3b-mtp"));
+        assert_eq!(q4u.abliterated.map(|a| a.by), Some("AtomicChat"));
+        assert_eq!(q4u.evidence, Evidence::Published);
+        assert!(q4u.optional);
 
         // AC-3: gpt-oss-120b heretic v2 carries published evidence, Apache-2.0, and ~64 GB mem_mb.
         let gpt = model_by_id("gpt-oss-120b-heretic-v2-mxfp4")
@@ -1938,9 +2052,9 @@ place = "disk"
                 "mmproj-Qwen4-35B-A3B-miniplus-Q8_0.gguf"
             ]
         );
-        // The Q8_0 step-up has no paired heads or projector yet.
+        // The Q8_0 step-up drafts with the official heads; no projector yet.
         let q8 = model_by_id("qwen4-35b-a3b-q8_0").unwrap();
-        assert_eq!((q8.drafter, q8.projector), (None, None));
+        assert_eq!((q8.drafter, q8.projector), (Some("qwen4-35b-a3b-mtp"), None));
         assert_eq!(
             model_by_id("qwen4-35b-a3b-mmproj").unwrap().sha256,
             "a9a7a9f782a7865bf7df063814d0c7914d4c726979c397f9bcad7bd8a79cc491"

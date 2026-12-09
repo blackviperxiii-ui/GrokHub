@@ -12,6 +12,8 @@ mod glob;
 mod grep;
 pub(crate) mod hangout;
 pub(crate) mod home_assistant;
+pub(crate) mod home_device_change;
+pub(crate) mod home_matter;
 mod html_md;
 mod list_dir;
 pub(crate) mod local_ai;
@@ -33,6 +35,7 @@ pub(crate) mod run_routine;
 pub(crate) mod save_routine;
 mod schema_check;
 mod search_replace;
+pub mod search_route;
 pub(crate) mod seen;
 mod session_search;
 pub(crate) mod set;
@@ -46,7 +49,6 @@ pub(crate) mod web_search;
 pub(crate) mod workspace_tools;
 mod write;
 
-pub use hangout::CANT_DO_HERE;
 pub use registry::Settings as DeferredToolsSettings;
 #[cfg(test)]
 pub(crate) use schema_check::PLAIN_SCHEMA_ERROR;
@@ -54,7 +56,7 @@ pub(crate) use schema_check::{schema_message, schema_miss};
 pub use set::{chat_code_tool_refusal, is_code_only_tool};
 pub use set::{
     schemas_for_job, tool_set_for_kind, tool_set_refusal, ToolSet, CHAT_CODE_TOOL_REFUSED,
-    CODE_ONLY_TOOLS, PC_TOOLS, TOOL_SET_OUTSIDE,
+    CHAT_FILE_TOOLS, CODE_ONLY_TOOLS, PC_TOOLS, TOOL_SET_OUTSIDE,
 };
 pub(crate) use web_fetch::{dial_host, parse_public_url};
 pub use web_fetch::{fetch_public_markdown, public_only_resolve};
@@ -294,7 +296,20 @@ pub fn dispatch_for_job(
         "connection_delete" => connections::delete(&args),
         local_ai::SELFTEST => local_ai::selftest(&args),
         mods::PREPARE => mods::run(name, &args),
-        home_assistant::CALL_SERVICE => home_assistant::run(name, &args),
+        home_assistant::CALL_SERVICE
+        | home_assistant::SET_POWER
+        | home_assistant::SET_LEVEL
+        | home_assistant::SET_COLOR
+        | home_assistant::SET_TEMPERATURE
+        | home_assistant::UNLOCK
+        | home_assistant::LOCK
+        | home_assistant::OPEN_COVER
+        | home_assistant::CLOSE_COVER
+        | home_assistant::ARM
+        | home_assistant::DISARM
+        | home_assistant::RUN_SCENE => home_assistant::run(name, &args),
+        crate::repair::APPLY_TOOL => crate::repair::apply_tool_run(&args),
+        crate::repair::UNDO_TOOL => crate::repair::undo_tool_run(&args),
         "web_fetch" => web_fetch::run_with_ports(&args, ctx.workspace),
         "web_search" => web_search::run_with_ports(&args, ctx.stop),
         "image_generate" | "image_edit" | "video_generate" | "video_edit" | "video_extend" => {
@@ -327,45 +342,25 @@ fn run_desktop<'a>(ctx: &ToolCtx<'a>) -> Option<&'a dyn DesktopOps> {
     ctx.desktop.filter(|_| allowed())
 }
 
-/// Normal Chat's shell and monitor are for the user's own PC: a coding or
-/// repo command is turned back, and a command never starts inside a repository.
+/// Normal Chat's shell and monitor run anything but a git repository write,
+/// which is turned back before it runs.
 pub(super) fn with_pc_scope(
     ctx: &ToolCtx<'_>,
     args: &Value,
     run: impl FnOnce(&ToolCtx<'_>, &Value) -> ToolOutput,
 ) -> ToolOutput {
-    if !ctx.session.is_some_and(crate::code_guard::is_chat_only) {
-        return run(ctx, args);
+    if ctx.session.is_some_and(crate::code_guard::is_chat_only) {
+        let typed = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
+        if let Some(why) = pc_scope::refusal(typed) {
+            return ToolOutput::err(why);
+        }
     }
-    let typed = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
-    if let Some(why) = pc_scope::refusal(typed) {
-        return ToolOutput::err(why);
-    }
-    let home = nyx_core::paths::user_home();
-    let dir = pc_scope::workdir(ctx.workspace, || {
-        let home = home.as_ref().map(|h| h.to_string_lossy().into_owned());
-        nyx_core::paths::ensure_chat_workspace("", cfg!(windows), home.as_deref(), None)
-    });
-    if let Some(why) = pc_scope::repo_path_refusal(typed, &dir, home.as_deref()) {
-        return ToolOutput::err(why);
-    }
-    if dir == ctx.workspace {
-        return run(ctx, args);
-    }
-    let chat_ctx = ToolCtx {
-        workspace: &dir,
-        desktop: ctx.desktop,
-        stop: ctx.stop,
-        tasks: ctx.tasks.clone(),
-        owner: ctx.owner,
-        session: ctx.session,
-    };
-    run(&chat_ctx, args)
+    run(ctx, args)
 }
 
-/// Why normal Chat may not run this shell or monitor call at all (a coding
-/// or repo command), read from its words alone so the loop can refuse it
-/// before the gate. The repo-path check still runs at dispatch.
+/// Why normal Chat may not run this shell or monitor call at all (a git
+/// repository write), read from its words alone so the loop can refuse it
+/// before the gate.
 pub(crate) fn chat_shell_refusal(name: &str, arguments: &str) -> Option<String> {
     if !matches!(name, "run_terminal_command" | "monitor") {
         return None;
@@ -374,8 +369,7 @@ pub(crate) fn chat_shell_refusal(name: &str, arguments: &str) -> Option<String> 
     pc_scope::refusal(args.get("command")?.as_str()?)
 }
 
-/// Normal Chat's shell is for the user's own PC: a coding or repo command is
-/// turned back, and a command never starts inside a repository.
+/// Normal Chat's shell runs anything but a git repository write.
 fn run_shell(ctx: &ToolCtx<'_>, args: &Value) -> ToolOutput {
     with_pc_scope(ctx, args, run_shell_in)
 }
@@ -456,13 +450,13 @@ fn dispatch_readonly(ctx: &ToolCtx<'_>, name: &str, args: &Value) -> ToolOutput 
     match name {
         "read_file" => read_file::run(ctx.workspace, ctx.session, args),
         board_cards::NAME => board_cards::run(ctx.workspace, args),
-        "list_dir" => list_dir::run(ctx.workspace, args),
+        "list_dir" => list_dir::run(ctx.workspace, ctx.session, args),
         // A scratch chat's search skips every MEMORY.md.
         "grep" if ctx.session.is_some_and(crate::scratch::is_scratch) => {
-            grep::run_in(ctx.workspace, args, true)
+            grep::run_in(ctx.workspace, ctx.session, args, true)
         }
-        "grep" => grep::run(ctx.workspace, args),
-        "glob" => glob::run(ctx.workspace, args),
+        "grep" => grep::run(ctx.workspace, ctx.session, args),
+        "glob" => glob::run(ctx.workspace, ctx.session, args),
         lsp::NAME => lsp::run(ctx.workspace, ctx.session, args),
         repo_map::NAME => repo_map::run(ctx.workspace, args),
         "get_command_or_subagent_output" => control::output(ctx.tasks.as_ref(), args),
@@ -473,12 +467,16 @@ fn dispatch_readonly(ctx: &ToolCtx<'_>, name: &str, args: &Value) -> ToolOutput 
         registry::LOAD_TOOL_SCHEMA => registry::run_load_tool_schema(args),
         "skill" => crate::skills::tool_run_for_session(ctx.workspace, ctx.session, args),
         "diagnose" => crate::repair::tool_run(args),
+        crate::repair::RESTORE_TOOL | crate::repair::REPAIR_TOOL => {
+            crate::repair::stub_tool_run(args)
+        }
         local_ai::STATUS => local_ai::status(args),
         models_check::NAME => models_check::run(args),
         session_search::NAME => session_search::run(ctx.session, args),
         ptc::NAME => ptc::run(ctx, args),
         mods::SEARCH | mods::DETAIL | mods::INSTALLED => mods::run(name, args),
         home_assistant::LIST_ENTITIES
+        | home_assistant::LIST_DEVICES
         | home_assistant::GET_STATE
         | home_assistant::LIST_SERVICES => home_assistant::run(name, args),
         other => ToolOutput::err(format!("{READ_ONLY_PHASE}: `{other}` is not available.")),
@@ -641,6 +639,39 @@ pub fn confine(root: &Path, raw: &str) -> Result<PathBuf, String> {
         return Err("path escapes the workspace".into());
     }
     Ok(acc)
+}
+
+/// Where a file tool's path lands. A normal Chat session reaches the user's
+/// own files: a full path (`/…`, `C:\…`, `~/…`) is taken as written, without
+/// `..`. Everything else, and every Code session, stays inside the workspace.
+pub fn reach(workspace: &Path, session: Option<&str>, raw: &str) -> Result<PathBuf, String> {
+    match session.filter(|s| crate::code_guard::is_chat_only(s)) {
+        Some(_) => match full_path(raw) {
+            Some(path) => {
+                if path.components().any(|c| matches!(c, Component::ParentDir)) {
+                    return Err("path escapes the workspace".into());
+                }
+                Ok(canonical_prefix(&path).unwrap_or(path))
+            }
+            None => confine(workspace, raw),
+        },
+        None => confine(workspace, raw),
+    }
+}
+
+/// `raw` as an absolute path, with a leading `~` read as the user's home.
+/// `None` for a relative path.
+pub fn full_path(raw: &str) -> Option<PathBuf> {
+    let raw = raw.trim();
+    let home = nyx_core::user_home;
+    let path = if raw == "~" {
+        home()?
+    } else if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
+        home()?.join(rest)
+    } else {
+        PathBuf::from(raw)
+    };
+    path.is_absolute().then_some(path)
 }
 
 /// `path` with its longest existing ancestor canonicalized and the rest as

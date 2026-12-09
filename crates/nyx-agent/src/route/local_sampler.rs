@@ -91,6 +91,12 @@ impl Sampler {
     /// known game steps down at its first sample.
     pub fn observe(&mut self, s: &Signals, now_ms: u64) -> Option<Want> {
         let want = g::target(s, &self.rules).map(|w| self.beside_game(w));
+        let allowed_fg = s
+            .foreground
+            .as_deref()
+            .is_some_and(|app| self.rules.allow.iter().any(|a| a.trim().eq_ignore_ascii_case(app)));
+        let fullscreen_or_game = s.game == Some(true)
+            || (s.fullscreen == Some(true) && !allowed_fg && self.rules.pause_for_games);
         if let Some(level) = self.gov.observe_want(want, now_ms) {
             local_gov::apply(level, want.map_or("normal use", |w| w.reason));
         } else if let Some(w) = want {
@@ -100,6 +106,9 @@ impl Sampler {
         } else if self.gov.level == Level::Normal && local_gov::reason() != "normal use" {
             local_gov::apply(Level::Normal, "normal use");
         }
+        super::fleet_compute::set_sample_paused_for_game(
+            fullscreen_or_game || (self.gov.level == Level::Unload && g::game_reason(local_gov::reason())),
+        );
         want
     }
 
@@ -124,6 +133,7 @@ impl Sampler {
             self.gov = Governor::new();
             local_gov::apply(Level::Normal, "normal use");
         }
+        super::fleet_compute::set_sample_paused_for_game(false);
         self.game = GameRun::default();
         let _ = local_sidecar::take_co_run_failed();
         local_sidecar::tick_idle_unload();

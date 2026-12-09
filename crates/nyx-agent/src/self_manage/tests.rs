@@ -30,7 +30,7 @@ fn native(g: &Gate, name: &str, args: &serde_json::Value) -> Decision {
 #[test]
 fn class_table_names_every_tool_once() {
     let names: Vec<&str> = SELF_TOOLS.iter().map(|(n, _)| *n).collect();
-    assert_eq!(names.len(), 20);
+    assert_eq!(names.len(), 21);
     let schema_names: Vec<String> = mcp_tools()
         .iter()
         .map(|t| t["name"].as_str().unwrap().to_string())
@@ -48,6 +48,7 @@ fn class_table_names_every_tool_once() {
             ("skill_delete", "delete"),
             ("connection_list", "read"),
             ("connection_reload", "read"),
+            ("connection_find", "read"),
             ("connection_add", "soft"),
             ("connection_modify", "soft"),
             ("connection_disable", "soft"),
@@ -229,7 +230,12 @@ fn every_path_sees_the_same_classes() {
         readonly_session: true,
         ..gate(PermMode::Auto, true)
     };
-    for name in ["skill_list", "connection_list", "automation_list"] {
+    for name in [
+        "skill_list",
+        "connection_list",
+        "connection_find",
+        "automation_list",
+    ] {
         assert_eq!(native(&plan, name, &json!({})), Decision::Run, "{name}");
     }
     assert_eq!(

@@ -1,5 +1,7 @@
 import { useEffect, useState } from "react";
 import "./features/settings/Settings.css";
+import { errorText } from "./errorText";
+import { startPoll } from "./features/poll/startPoll";
 import { answerBudgetCard, budgetCard, type BudgetCardData } from "./spendApi";
 
 /** How often an idle chat looks for a new budget card. */
@@ -27,10 +29,10 @@ export function BudgetCard({ busy, onOpenSettings }: { busy: boolean; onOpenSett
         })
         .catch(() => {});
     void look();
-    const timer = setInterval(() => void look(), LOOK_MS);
+    const stop = startPoll(() => void look(), { intervalMs: LOOK_MS });
     return () => {
       dropped = true;
-      clearInterval(timer);
+      stop();
     };
   }, [busy]);
 
@@ -45,7 +47,7 @@ export function BudgetCard({ busy, onOpenSettings }: { busy: boolean; onOpenSett
       setSaid(done.status || null);
     } catch (err) {
       setCard(null);
-      setSaid(String(err));
+      setSaid(errorText(err));
     } finally {
       setPressing(false);
     }

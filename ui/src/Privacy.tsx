@@ -1,3 +1,4 @@
+import { errorText } from "./errorText";
 import { useEffect, useState } from "react";
 import {
   changeFilesFolder,
@@ -29,7 +30,7 @@ export function Privacy({ readOnly = false }: { readOnly?: boolean }) {
   const [note, setNote] = useState<string | null>(null);
 
   useEffect(() => {
-    const load = () => getPrivacy().then(setPage, (err) => setNote(String(err)));
+    const load = () => getPrivacy().then(setPage, (err) => setNote(errorText(err)));
     void load();
     window.addEventListener("focus", load);
     return () => window.removeEventListener("focus", load);
@@ -45,7 +46,7 @@ export function Privacy({ readOnly = false }: { readOnly?: boolean }) {
       setPage(next);
       setNote(on ? (next.localReady ? "Offline only is on." : OFFLINE_NOT_READY) : "Offline only is off.");
     } catch (err) {
-      setNote(String(err));
+      setNote(errorText(err));
     }
   }
 
@@ -53,7 +54,7 @@ export function Privacy({ readOnly = false }: { readOnly?: boolean }) {
     try {
       await open();
     } catch (err) {
-      setNote(String(err));
+      setNote(errorText(err));
     }
   }
 
@@ -64,7 +65,7 @@ export function Privacy({ readOnly = false }: { readOnly?: boolean }) {
       setPage(next);
       if (next.filesFolder !== before) setNote("Your files go to the new folder from now on.");
     } catch (err) {
-      setNote(String(err));
+      setNote(errorText(err));
     }
   }
 

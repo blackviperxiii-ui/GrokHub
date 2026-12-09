@@ -4,7 +4,10 @@
 //! credentials and host IPs live only in the user's config dir.
 
 use std::collections::BTreeMap;
+use std::net::IpAddr;
+use std::time::{Duration, Instant};
 
+use mdns_sd::{instance_name_unescaped, ServiceDaemon, ServiceEvent};
 use serde::{Deserialize, Serialize};
 
 use crate::pulse::PulseMeta;
@@ -750,6 +753,185 @@ pub fn parse_control_action(action: &str) -> Option<(String, ControlKind)> {
     Some((printer, control))
 }
 
+/// mDNS service types checked read-only by "Find printers on my network".
+pub const MOONRAKER_MDNS: &str = "_moonraker._tcp.local.";
+pub const OCTOPRINT_MDNS: &str = "_octoprint._tcp.local.";
+pub const HTTP_MDNS: &str = "_http._tcp.local.";
+pub const DEFAULT_PRINTER_SCAN_WINDOW: Duration = Duration::from_secs(2);
+
+/// One 3D printer found via read-only mDNS browsing on the local network.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredPrinter {
+    pub name: String,
+    pub kind: PrinterKind,
+    pub endpoint: String,
+}
+
+/// True only for private, loopback, or IPv4 link-local addresses on this LAN.
+pub fn is_lan_ip(ip: &IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_private() || v4.is_loopback() || v4.is_link_local(),
+        IpAddr::V6(v6) => v6.is_loopback(),
+    }
+}
+
+/// Match mDNS service types (and HTTP hints) to Moonraker or OctoPrint.
+pub fn printer_kind_from_mdns(
+    service_type: &str,
+    instance_name: &str,
+    txt: &[(&str, &str)],
+) -> Option<PrinterKind> {
+    let ty = service_type
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if ty.starts_with("_moonraker._tcp") {
+        return Some(PrinterKind::Moonraker);
+    }
+    if ty.starts_with("_octoprint._tcp") {
+        return Some(PrinterKind::OctoPrint);
+    }
+    if ty.starts_with("_http._tcp") {
+        let lower_name = instance_name.to_ascii_lowercase();
+        let has_hint = |needle: &str| {
+            lower_name.contains(needle)
+                || txt.iter().any(|(k, v)| {
+                    k.to_ascii_lowercase().contains(needle)
+                        || v.to_ascii_lowercase().contains(needle)
+                })
+        };
+        if has_hint("moonraker")
+            || has_hint("mainsail")
+            || has_hint("fluidd")
+            || has_hint("klipper")
+        {
+            return Some(PrinterKind::Moonraker);
+        }
+        if has_hint("octoprint") {
+            return Some(PrinterKind::OctoPrint);
+        }
+    }
+    None
+}
+
+fn clean_mdns_instance_label(
+    instance_name: &str,
+    service_type: &str,
+    kind: PrinterKind,
+    endpoint: &str,
+) -> String {
+    let trimmed = instance_name.trim().trim_end_matches('.');
+    let st = service_type.trim().trim_end_matches('.');
+    let without_svc = if !st.is_empty()
+        && trimmed
+            .to_ascii_lowercase()
+            .ends_with(&format!(".{}", st.to_ascii_lowercase()))
+    {
+        &trimmed[..trimmed.len() - st.len() - 1]
+    } else {
+        trimmed
+    };
+    let clean = without_svc.trim();
+    if clean.is_empty() {
+        format!("{} @ {endpoint}", kind.label())
+    } else {
+        clean.to_string()
+    }
+}
+
+/// Pure parser from mDNS service type, instance name, resolved IPs, port, and
+/// TXT properties into a LAN-validated printer candidate.
+pub fn parse_discovered_printer(
+    service_type: &str,
+    instance_name: &str,
+    ips: &[IpAddr],
+    port: u16,
+    txt: &[(&str, &str)],
+) -> Option<DiscoveredPrinter> {
+    if port == 0 {
+        return None;
+    }
+    let kind = printer_kind_from_mdns(service_type, instance_name, txt)?;
+    let lan_ip = ips
+        .iter()
+        .find(|ip| ip.is_ipv4() && is_lan_ip(ip))
+        .or_else(|| ips.iter().find(|ip| is_lan_ip(ip)))?;
+    let endpoint = match lan_ip {
+        IpAddr::V4(v4) => format!("{v4}:{port}"),
+        IpAddr::V6(v6) => format!("[{v6}]:{port}"),
+    };
+    let name = clean_mdns_instance_label(instance_name, service_type, kind, &endpoint);
+    Some(DiscoveredPrinter {
+        name,
+        kind,
+        endpoint,
+    })
+}
+
+/// Read-only mDNS browse for Moonraker and OctoPrint 3D printers on the LAN.
+/// Publishes nothing; stops after `window`.
+pub fn discover_lan_printers(window: Duration) -> Result<Vec<DiscoveredPrinter>, String> {
+    let mdns = ServiceDaemon::new().map_err(|e| e.to_string())?;
+    let rxs = [
+        (
+            MOONRAKER_MDNS,
+            mdns.browse(MOONRAKER_MDNS).map_err(|e| e.to_string())?,
+        ),
+        (
+            OCTOPRINT_MDNS,
+            mdns.browse(OCTOPRINT_MDNS).map_err(|e| e.to_string())?,
+        ),
+        (
+            HTTP_MDNS,
+            mdns.browse(HTTP_MDNS).map_err(|e| e.to_string())?,
+        ),
+    ];
+
+    let mut found: Vec<DiscoveredPrinter> = Vec::new();
+    let deadline = Instant::now() + window;
+    while Instant::now() < deadline {
+        let mut progressed = false;
+        for (svc, rx) in &rxs {
+            while let Ok(event) = rx.try_recv() {
+                progressed = true;
+                if let ServiceEvent::ServiceResolved(info) = event {
+                    let instance = instance_name_unescaped(info.get_fullname());
+                    let ips: Vec<IpAddr> = info
+                        .get_addresses_v4()
+                        .into_iter()
+                        .map(IpAddr::V4)
+                        .collect();
+                    let pairs: Vec<(String, String)> = info
+                        .get_properties()
+                        .iter()
+                        .map(|p| (p.key().to_string(), p.val_str().to_string()))
+                        .collect();
+                    let txt_refs: Vec<(&str, &str)> = pairs
+                        .iter()
+                        .map(|(k, v)| (k.as_str(), v.as_str()))
+                        .collect();
+                    if let Some(p) =
+                        parse_discovered_printer(svc, &instance, &ips, info.get_port(), &txt_refs)
+                    {
+                        if !found.iter().any(|existing| existing.endpoint == p.endpoint) {
+                            found.push(p);
+                        }
+                    }
+                }
+            }
+        }
+        if !progressed {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    for (svc, _) in rxs {
+        let _ = mdns.stop_browse(svc);
+    }
+    let _ = mdns.shutdown();
+    Ok(found)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1071,5 +1253,71 @@ mod tests {
             detect_alert(Some(PrintState::Printing), PrintState::Complete),
             Some(AlertKind::Finished)
         );
+    }
+
+    #[test]
+    fn mdns_printer_service_type_parser_extracts_host_port_and_filters_non_lan() {
+        let voron = parse_discovered_printer(
+            "_moonraker._tcp.local.",
+            "Voron 2.4._moonraker._tcp.local.",
+            &["192.168.1.50".parse().unwrap()],
+            7125,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            voron,
+            DiscoveredPrinter {
+                name: "Voron 2.4".into(),
+                kind: PrinterKind::Moonraker,
+                endpoint: "192.168.1.50:7125".into(),
+            }
+        );
+
+        let prusa = parse_discovered_printer(
+            "_octoprint._tcp.local.",
+            "Prusa MK4._octoprint._tcp.local.",
+            &["10.0.0.22".parse().unwrap()],
+            5000,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            prusa,
+            DiscoveredPrinter {
+                name: "Prusa MK4".into(),
+                kind: PrinterKind::OctoPrint,
+                endpoint: "10.0.0.22:5000".into(),
+            }
+        );
+
+        let http_mainsail = parse_discovered_printer(
+            "_http._tcp.local.",
+            "MainsailOS on ender3",
+            &["172.16.4.9".parse().unwrap()],
+            80,
+            &[("path", "/")],
+        )
+        .unwrap();
+        assert_eq!(http_mainsail.kind, PrinterKind::Moonraker);
+        assert_eq!(http_mainsail.endpoint, "172.16.4.9:80");
+
+        // Unrelated HTTP service and non-LAN public IP are rejected.
+        assert!(parse_discovered_printer(
+            "_http._tcp.local.",
+            "Home Router Admin",
+            &["192.168.1.1".parse().unwrap()],
+            80,
+            &[],
+        )
+        .is_none());
+        assert!(parse_discovered_printer(
+            "_moonraker._tcp.local.",
+            "Public Printer",
+            &["8.8.8.8".parse().unwrap()],
+            7125,
+            &[],
+        )
+        .is_none());
     }
 }

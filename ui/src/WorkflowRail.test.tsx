@@ -120,4 +120,37 @@ describe("WorkflowRail", () => {
   it("words a blocked card with no reason plainly", () => {
     expect(blockedSentence(card())).toBe("It stopped on a check that ran out of tries.");
   });
+
+  it("shows inline step progress count and surfaces Needs you gate pill on doing or blocked human gates", () => {
+    const humanDoing = card({
+      progress: [3, 4],
+      steps: [
+        STEPS[0],
+        { ...STEPS[1], status: "done" },
+        { ...STEPS[2], status: "done" },
+        { ...STEPS[3], status: "doing" },
+      ],
+    });
+    const { rerender } = render(
+      <WorkflowRail card={humanDoing} blocked={false} checking={null} busy={false} onPage={vi.fn()} onError={vi.fn()} />,
+    );
+    expect(screen.getByText("3/4")).toBeInTheDocument();
+    const pill = screen.getByText("Needs you");
+    expect(pill).toHaveClass("wf-pill", "needs-you");
+    expect(pill.tagName).toBe("SPAN");
+
+    const humanBlocked = card({
+      progress: [3, 4],
+      steps: [
+        STEPS[0],
+        { ...STEPS[1], status: "done" },
+        { ...STEPS[2], status: "done" },
+        { ...STEPS[3], status: "failed" },
+      ],
+    });
+    rerender(
+      <WorkflowRail card={humanBlocked} blocked checking={null} busy={false} onPage={vi.fn()} onError={vi.fn()} />,
+    );
+    expect(screen.getByText("Needs you")).toBeInTheDocument();
+  });
 });

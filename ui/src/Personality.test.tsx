@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Heat, PersonalityEdit, PersonalityPage, Preset } from "./api";
@@ -322,6 +322,7 @@ describe("Personality", () => {
     );
     expect(editor.queryByRole("button", { name: "Reset" })).toBeNull();
     await userEvent.click(editor.getByRole("button", { name: "Close" }));
+    await userEvent.click(within(editor.getByRole("group", { name: "Discard changes?" })).getByRole("button", { name: "Discard" }));
     expect(screen.queryByRole("form", { name: "Edit Pirate copy" })).toBeNull();
     await userEvent.click(
       card("Pirate copy").getByRole("button", { name: "Edit" }),
@@ -329,5 +330,85 @@ describe("Personality", () => {
     expect(
       within(screen.getByRole("form", { name: "Edit Pirate copy" })).getByLabelText("Name"),
     ).toHaveValue("Pirate copy");
+  });
+
+  it("asks before discarding dirty edits and focuses Name when Edit opens", async () => {
+    api.getPersonalities.mockResolvedValue(page("default", [preset(), COPY]));
+    render(<Personality />);
+    await screen.findByRole("list", { name: "Personalities" });
+    await userEvent.click(card("Pirate copy").getByRole("button", { name: "Edit" }));
+    const editor = within(screen.getByRole("form", { name: "Edit Pirate copy" }));
+    const nameInput = editor.getByLabelText("Name");
+    expect(nameInput).toHaveFocus();
+
+    // Clean close exits immediately without a discard prompt.
+    await userEvent.click(editor.getByRole("button", { name: "Close" }));
+    expect(screen.queryByRole("form", { name: "Edit Pirate copy" })).toBeNull();
+
+    // Dirty close shows Discard changes?, Keep keeps edits, Discard drops them.
+    await userEvent.click(card("Pirate copy").getByRole("button", { name: "Edit" }));
+    const reopened = within(screen.getByRole("form", { name: "Edit Pirate copy" }));
+    await userEvent.type(reopened.getByLabelText("Name"), " edited");
+    await userEvent.click(reopened.getByRole("button", { name: "Close" }));
+    const confirm = within(reopened.getByRole("group", { name: "Discard changes?" }));
+    await userEvent.click(confirm.getByRole("button", { name: "Keep" }));
+    expect(reopened.getByLabelText("Name")).toHaveValue("Pirate copy edited");
+
+    await userEvent.click(reopened.getByRole("button", { name: "Close" }));
+    await userEvent.click(
+      within(reopened.getByRole("group", { name: "Discard changes?" })).getByRole("button", { name: "Discard" }),
+    );
+    expect(screen.queryByRole("form", { name: "Edit Pirate copy" })).toBeNull();
+  });
+
+  it("resets the Delete arm on blur and after four seconds", async () => {
+    api.getPersonalities.mockResolvedValue(page("default", [preset(), COPY]));
+    render(<Personality />);
+    await screen.findByRole("list", { name: "Personalities" });
+    await userEvent.click(card("Pirate copy").getByRole("button", { name: "Edit" }));
+    const editor = within(screen.getByRole("form", { name: "Edit Pirate copy" }));
+
+    await userEvent.click(editor.getByRole("button", { name: "Delete" }));
+    const armed = editor.getByRole("button", { name: "Really delete" });
+    fireEvent.blur(armed);
+    expect(editor.getByRole("button", { name: "Delete" })).toBeInTheDocument();
+
+    vi.useFakeTimers();
+    try {
+      fireEvent.click(editor.getByRole("button", { name: "Delete" }));
+      expect(editor.getByRole("button", { name: "Really delete" })).toBeInTheDocument();
+      act(() => {
+        vi.advanceTimersByTime(4000);
+      });
+      expect(editor.getByRole("button", { name: "Delete" })).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(api.deletePersonality).not.toHaveBeenCalled();
+  });
+
+  it("moves focus to Discard changes when Duplicate is clicked on a dirty editor and clears dirty on Save", async () => {
+    const updatedCopy = { ...COPY, name: "Pirate Two" };
+    api.getPersonalities.mockResolvedValue(page("default", [preset(), COPY]));
+    api.savePersonality.mockResolvedValue(page("default", [preset(), updatedCopy]));
+    render(<Personality />);
+    await screen.findByRole("list", { name: "Personalities" });
+
+    await userEvent.click(card("Pirate copy").getByRole("button", { name: "Edit" }));
+    const editor = within(screen.getByRole("form", { name: "Edit Pirate copy" }));
+    await userEvent.clear(editor.getByLabelText("Name"));
+    await userEvent.type(editor.getByLabelText("Name"), "Pirate Two");
+
+    // Duplicate on a card below opens Discard changes? and moves focus into the confirm row.
+    await userEvent.click(card("Pirate copy").getByRole("button", { name: "Duplicate" }));
+    const confirm = within(editor.getByRole("group", { name: "Discard changes?" }));
+    expect(confirm.getByRole("button", { name: "Keep" })).toHaveFocus();
+    await userEvent.click(confirm.getByRole("button", { name: "Keep" }));
+
+    // Saving clears dirty state so Close closes immediately with no prompt.
+    await userEvent.click(editor.getByRole("button", { name: "Save" }));
+    expect(await screen.findByRole("status")).toHaveTextContent("Saved Pirate Two.");
+    await userEvent.click(editor.getByRole("button", { name: "Close" }));
+    expect(screen.queryByRole("form")).toBeNull();
   });
 });

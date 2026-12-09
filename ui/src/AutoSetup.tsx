@@ -3,6 +3,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { autoSetup, TEXT_STEPS, type Act, type AutoReply, type Note } from "./autoSetupApi";
 import { PRODUCT_NAME } from "./brand";
+import { errorText } from "./errorText";
+import { startPoll } from "./features/poll/startPoll";
 import { Toggle } from "./Toggle";
 import { useModalFocus } from "./ui";
 
@@ -38,7 +40,7 @@ export function useAutoSetup() {
 
   useEffect(() => {
     act({ act: "pass", back: false });
-    const timer = window.setInterval(() => act({ act: "pass", back: false }), LOOK_MS);
+    const stop = startPoll(() => act({ act: "pass", back: false }), { intervalMs: LOOK_MS });
     const onVisible = () => {
       if (document.hidden) {
         hiddenAt.current = Date.now();
@@ -46,11 +48,13 @@ export function useAutoSetup() {
       }
       const away = hiddenAt.current !== null && Date.now() - hiddenAt.current >= AWAY_MS;
       hiddenAt.current = null;
-      act({ act: "pass", back: away });
+      // Short returns are covered by startPoll's resume flush; a long away
+      // needs the back:true pass so Auto setup can offer a visible change.
+      if (away) act({ act: "pass", back: true });
     };
     document.addEventListener("visibilitychange", onVisible);
     return () => {
-      window.clearInterval(timer);
+      stop();
       document.removeEventListener("visibilitychange", onVisible);
     };
   }, [act]);
@@ -210,7 +214,7 @@ export function AutoSetupPage() {
         if (next) setReply(next);
         if (done) setNote(done);
       },
-      (err) => setNote(String(err)),
+      (err) => setNote(errorText(err)),
     );
   }
 
@@ -296,7 +300,7 @@ export function LookRows() {
         if (next) setReply(next);
         setNote(null);
       },
-      (err) => setNote(String(err)),
+      (err) => setNote(errorText(err)),
     );
   }
 

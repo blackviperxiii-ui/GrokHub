@@ -108,23 +108,28 @@ probe = "wu_pending"
 os = ["windows"]
 
 [[phase.step]]
-name = "Check disk space (df -h)"
+name = "Check disk space"
+probe = "disk_usage"
 os = ["macos"]
 
 [[phase.step]]
-name = "Read the last hour's errors from the system log"
+name = "Check memory"
+probe = "memory"
 os = ["macos"]
 
 [[phase.step]]
-name = "List background services that keep failing (launchctl list)"
+name = "Check network links"
+probe = "network_links"
 os = ["macos"]
 
 [[phase.step]]
-name = "List macOS updates (softwareupdate --list)"
+name = "Check name lookups (DNS)"
+probe = "dns"
 os = ["macos"]
 
 [[phase.step]]
-name = "Check the network and name lookups"
+name = "List Homebrew outdated packages when brew is on PATH"
+probe = "pending_updates"
 os = ["macos"]
 
 [[phase.step]]
@@ -172,7 +177,18 @@ run = "ipconfig /flushdns"
 os = ["windows"]
 
 [[phase.step]]
-name = "Restart a stuck background service with launchctl kickstart"
+name = "Restart a stuck background service"
+run = "launchctl kickstart -k system/example"
+os = ["macos"]
+
+[[phase.step]]
+name = "Clear cached website addresses"
+run = "dscacheutil -flushcache; killall -HUP mDNSResponder"
+os = ["macos"]
+
+[[phase.step]]
+name = "Turn Wi-Fi off and on again"
+run = "networksetup -setairportpower Wi-Fi off; networksetup -setairportpower Wi-Fi on"
 os = ["macos"]
 
 [[phase.step]]
@@ -249,6 +265,16 @@ os = ["windows"]
 name = "Delete temporary files to free space"
 run = "Remove-Item -Path $env:TEMP\\* -Recurse -Force"
 os = ["windows"]
+
+[[phase.step]]
+name = "Delete old Homebrew installer copies to free space"
+run = "brew cleanup"
+os = ["macos"]
+
+[[phase.step]]
+name = "Delete temporary files to free space"
+run = "rm -rf \"${TMPDIR:-/tmp}/\"*"
+os = ["macos"]
 
 [[phase.step]]
 name = "Install macOS updates"

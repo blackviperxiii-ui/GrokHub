@@ -1,6 +1,6 @@
 import "@testing-library/jest-dom/vitest";
 import { Activity } from "react";
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CodeTermChunk } from "./api";
@@ -11,6 +11,7 @@ const xterm = vi.hoisted(() => {
   const state = {
     written: [] as string[],
     onData: null as ((data: string) => void) | null,
+    keyHandler: null as ((event: KeyboardEvent) => boolean) | null,
     disposed: 0,
     resets: 0,
     // The newest terminal's options: what it was made with, then what the
@@ -43,6 +44,9 @@ const xterm = vi.hoisted(() => {
     onData(fn: (data: string) => void) {
       state.onData = fn;
     }
+    attachCustomKeyEventHandler(fn: (event: KeyboardEvent) => boolean) {
+      state.keyHandler = fn;
+    }
     dispose() {
       state.disposed += 1;
     }
@@ -74,7 +78,7 @@ vi.mock("./api", () => api);
 const external = vi.hoisted(() => ({ openExternal: vi.fn<(url: string) => Promise<void>>(() => Promise.resolve()) }));
 vi.mock("./external", () => external);
 
-import CodeTerminal, { TERM_ENDED, TERM_NOTE } from "./CodeTerminal";
+import CodeTerminal, { TERM_ENDED, TERM_ESCAPE_HINT, TERM_NOTE, TERM_SR_KEY } from "./CodeTerminal";
 
 function emit(chunk: CodeTermChunk) {
   act(() => api.listeners.forEach((fn) => fn(chunk)));
@@ -119,9 +123,11 @@ describe("Code tab → Terminal", () => {
     api.onCodeTerm.mockClear();
     xterm.state.written = [];
     xterm.state.onData = null;
+    xterm.state.keyHandler = null;
     xterm.state.disposed = 0;
     xterm.state.resets = 0;
     xterm.state.options = {};
+    localStorage.removeItem(TERM_SR_KEY);
     xterm.state.rows = 24;
     xterm.state.cols = 80;
     api.codeTermWrite.mockReset();
@@ -142,7 +148,8 @@ describe("Code tab → Terminal", () => {
 
   it("opens a shell at the terminal's size, shows its output and sends typing", async () => {
     render(<CodeTerminal />);
-    expect(screen.getByText(TERM_NOTE)).toBeInTheDocument();
+    expect(screen.getByText(TERM_NOTE, { exact: false })).toBeInTheDocument();
+    expect(screen.getByText(TERM_ESCAPE_HINT)).toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "Open terminal" }));
     await waitFor(() => expect(api.codeTermOpen).toHaveBeenCalledWith(24, 80));
     expect(await screen.findByRole("button", { name: "Close terminal" })).toBeInTheDocument();
@@ -479,5 +486,64 @@ describe("Code tab → Terminal", () => {
     const pane = screen.getByRole("group", { name: "Terminal output" });
     expect(pane).toHaveClass("code-terminal-host");
     expect(pane).not.toHaveAttribute("tabindex");
+  });
+
+  it("lets Tab alone go to the shell while Esc then Tab leaves the terminal", async () => {
+    render(
+      <div>
+        <CodeTerminal />
+        <button type="button">After terminal</button>
+      </div>,
+    );
+    expect(screen.getByText("Esc then Tab to leave")).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "Open terminal" }));
+    await screen.findByRole("button", { name: "Close terminal" });
+
+    const pane = screen.getByRole("group", { name: "Terminal output" });
+    const inside = document.createElement("textarea");
+    pane.appendChild(inside);
+    inside.focus();
+    expect(inside).toHaveFocus();
+
+    // Plain Tab is forwarded to xterm (returns true) and stays inside the terminal.
+    const plainTab = new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true });
+    expect(xterm.state.keyHandler?.(plainTab)).toBe(true);
+    expect(inside).toHaveFocus();
+
+    // Esc then Tab disarms xterm handling (returns false) and moves focus outside.
+    fireEvent.keyDown(inside, { key: "Escape" });
+    const leaveTab = new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true });
+    expect(xterm.state.keyHandler?.(leaveTab)).toBe(false);
+    expect(screen.getByRole("button", { name: "After terminal" })).toHaveFocus();
+
+    // Real browser ordering: onKeyDownCapture receives the DOM event before xterm's custom key handler.
+    // Both phases must suppress Tab so it neither keeps focus nor leaks \t to the shell.
+    inside.focus();
+    const realEsc = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+    act(() => {
+      inside.dispatchEvent(realEsc);
+    });
+    expect(xterm.state.keyHandler?.(realEsc)).toBe(true);
+    const realTab = new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true });
+    act(() => {
+      inside.dispatchEvent(realTab);
+    });
+    expect(realTab.defaultPrevented).toBe(true);
+    expect(xterm.state.keyHandler?.(realTab)).toBe(false);
+    expect(screen.getByRole("button", { name: "After terminal" })).toHaveFocus();
+  });
+
+  it("toggles screenReaderMode on Terminal and remembers the setting", async () => {
+    render(<CodeTerminal />);
+    const toggle = screen.getByRole("button", { name: "Screen reader mode" });
+    expect(toggle).toHaveAttribute("aria-pressed", "false");
+    await userEvent.click(screen.getByRole("button", { name: "Open terminal" }));
+    await screen.findByRole("button", { name: "Close terminal" });
+    expect(xterm.state.options.screenReaderMode).toBe(false);
+
+    await userEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-pressed", "true");
+    expect(xterm.state.options.screenReaderMode).toBe(true);
+    expect(localStorage.getItem(TERM_SR_KEY)).toBe("1");
   });
 });

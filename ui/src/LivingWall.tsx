@@ -39,7 +39,6 @@ export function LivingWall() {
   if (on === null) return null;
   return (
     <div role="group" aria-label={LIVING_WALL_TITLE}>
-      <h2>{LIVING_WALL_TITLE}</h2>
       <Toggle checked={on} disabled={busy} onChange={(next) => void change(next)}>
         {LIVING_WALL_TITLE}
       </Toggle>

@@ -68,6 +68,9 @@ describe("Updates & Drivers", () => {
     await userEvent.click(within(own).getByRole("button", { name: "Update" }));
     expect(api.installShellUpdate).toHaveBeenCalledTimes(1);
     expect(api.runUpdateOffer).not.toHaveBeenCalled();
+    expect(
+      await screen.findByText(/Downloading in the background\. Chat stays free/),
+    ).toBeInTheDocument();
   });
 
   it("holds a heavy update while a game runs and says why", async () => {

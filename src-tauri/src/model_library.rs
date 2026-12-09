@@ -3,14 +3,14 @@
 //! one background worker that downloads the queue a model at a time from
 //! Hugging Face and reports progress on [`LIBRARY_EVENT`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use nyx_agent::route::local_sidecar;
 use nyx_core::local_picker::{BenchCache, Bucket, Profile};
-use nyx_core::local_setup::{self as ls, LocalModel, ModelKind, ModelTab};
-use nyx_core::local_skills::TaskKind;
+use nyx_core::local_setup::{self as ls, LocalModel, ModelKind, ModelTab, DISK_HEADROOM_MB};
+use nyx_core::local_skills::{skill, TaskKind};
 use nyx_core::model_download::{self as md, Control, Outcome, Progress, Step};
 use nyx_core::model_library::{self as lib, Fit, Row, RowError};
 use nyx_core::model_lineup as lineup;
@@ -47,6 +47,18 @@ pub struct LibraryRow {
 pub struct QueueOffer {
     pub ids: Vec<String>,
     pub line: String,
+    /// One line per lineup goal when this offer is the best-lineup panel.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub roles: Vec<String>,
+    /// GPU / VRAM / pick reason for the best-lineup panel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Free space on the install drive, shown next to Download everything.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub free_disk: Option<String>,
+    /// Why Download everything is disabled (won't fit on disk).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -208,6 +220,8 @@ struct State {
     message: Option<String>,
     /// Each model's last failure until it is downloaded again or finishes.
     errors: BTreeMap<&'static str, RowError>,
+    /// Models that failed safety checks and are skipped from lineup/resume.
+    unsafe_skipped: BTreeSet<&'static str>,
     worker: bool,
 }
 
@@ -280,9 +294,84 @@ fn offer_with(
     on_disk: impl Fn(&LocalModel) -> bool,
     rows: impl FnOnce() -> Vec<Row>,
 ) -> Option<(String, String)> {
+    ask_once(
+        config_dir,
+        kind.key(),
+        now_ms,
+        || offer::worth_offering(ls::local_models(), kind, on_disk),
+        rows,
+        |m| offer::prompt(m, kind),
+    )
+}
+
+/// The task kind key a refused online task's offer is kept under.
+const REFUSED_KEY: &str = "refused";
+
+/// The card after an online model refused and no chat model is on this PC
+/// to retry on: the best chat model that fits this PC well, under the same
+/// once-in-30-days rule as [`install_offer`]. Reads this PC only when an
+/// offer is due, so call it off the main thread.
+pub fn refusal_install_offer(config_dir: &Path, now_ms: u64) -> Option<(String, String)> {
+    let here = |m: &LocalModel| on_disk(config_dir, m);
+    refusal_offer_with(config_dir, now_ms, here, || {
+        let m = crate::local_ai::read_machine(config_dir);
+        let bench = BenchCache::load_for(config_dir, &crate::local_ai::bench_machine_key(&m));
+        lib::rows(&m.profile(), &bench, here)
+    })
+}
+
+/// [`refusal_install_offer`] with what's downloaded told by `on_disk` and
+/// this PC's rows read by `rows`, only when needed.
+fn refusal_offer_with(
+    config_dir: &Path,
+    now_ms: u64,
+    on_disk: impl Fn(&LocalModel) -> bool,
+    rows: impl FnOnce() -> Vec<Row>,
+) -> Option<(String, String)> {
+    let wanted = || {
+        let chat = || {
+            ls::local_models()
+                .iter()
+                .filter(|m| m.kind == ModelKind::Chat)
+        };
+        // Any chat model on disk, a big one included, is one to retry on.
+        if ls::local_models()
+            .iter()
+            .any(|m| matches!(m.kind, ModelKind::Chat | ModelKind::Big) && on_disk(m))
+        {
+            return Vec::new();
+        }
+        let mut wanted: Vec<&'static LocalModel> = chat().filter(|m| m.offered).collect();
+        wanted.sort_by(|a, b| {
+            skill(b, TaskKind::Chat)
+                .cmp(&skill(a, TaskKind::Chat))
+                .then(a.run_mb.cmp(&b.run_mb))
+        });
+        wanted
+    };
+    ask_once(config_dir, REFUSED_KEY, now_ms, wanted, rows, |m| {
+        format!(
+            "{} can do tasks like this on this computer. Download it? ({})",
+            m.name,
+            ls::size_label(m.download_mb)
+        )
+    })
+}
+
+/// The shared offer rule: nothing for `key` within 30 days, no model offered
+/// within 30 days or already queued, this PC read at most hourly per `key`
+/// when nothing fits, and the first of `wanted` that fits well asked once.
+fn ask_once(
+    config_dir: &Path,
+    key: &'static str,
+    now_ms: u64,
+    wanted: impl FnOnce() -> Vec<&'static LocalModel>,
+    rows: impl FnOnce() -> Vec<Row>,
+    prompt: impl FnOnce(&LocalModel) -> String,
+) -> Option<(String, String)> {
     static CHECKED: Mutex<BTreeMap<(PathBuf, &'static str), u64>> = Mutex::new(BTreeMap::new());
     let mut shown = read_offers(config_dir);
-    if !offer::due(&shown.kinds, kind.key(), now_ms) {
+    if !offer::due(&shown.kinds, key, now_ms) {
         return None;
     }
     let pending: Vec<&str> = match state().lock() {
@@ -294,7 +383,7 @@ fn offer_with(
             .collect(),
         Err(_) => return None,
     };
-    let wanted: Vec<&'static LocalModel> = offer::worth_offering(ls::local_models(), kind, on_disk)
+    let wanted: Vec<&'static LocalModel> = wanted()
         .into_iter()
         .filter(|m| offer::due(&shown.models, m.id, now_ms) && !pending.contains(&m.id))
         .collect();
@@ -302,25 +391,25 @@ fn offer_with(
         return None;
     }
     let mut checked = CHECKED.lock().ok()?;
-    let key = (config_dir.to_path_buf(), kind.key());
+    let check = (config_dir.to_path_buf(), key);
     if checked
-        .get(&key)
+        .get(&check)
         .is_some_and(|&at| now_ms >= at && now_ms - at < FIT_CHECK_EVERY_MS)
     {
         return None;
     }
     let Some(m) = offer::first_fitting(&wanted, &rows()) else {
-        checked.insert(key, now_ms);
+        checked.insert(check, now_ms);
         return None;
     };
     shown.models.insert(m.id.to_string(), now_ms);
-    shown.kinds.insert(kind.key().to_string(), now_ms);
+    shown.kinds.insert(key.to_string(), now_ms);
     let path = offers_path(config_dir);
     let text = serde_json::to_string_pretty(&shown).ok()?;
     // Asked only once it is kept: an offer that can't be remembered would
     // come back after every reply.
     nyx_core::pulse_writer::write_atomic(&path, &text).ok()?;
-    Some((offer::prompt(m, kind), format!("/download {}", m.id)))
+    Some((prompt(m), format!("/download {}", m.id)))
 }
 
 fn status_of(s: &State) -> LibraryStatus {
@@ -353,6 +442,47 @@ fn offer(q: Vec<&'static LocalModel>) -> Option<QueueOffer> {
     (!q.is_empty()).then(|| QueueOffer {
         line: lib::queue_line(&q),
         ids: q.iter().map(|m| m.id.to_string()).collect(),
+        roles: Vec::new(),
+        reason: None,
+        free_disk: None,
+        blocked: None,
+    })
+}
+
+fn everything_offer(rows: &[Row], free_mb: Option<u64>, skipped: &[&str]) -> Option<QueueOffer> {
+    let q = lib::queue_skipping(rows, None, free_mb, skipped);
+    let want: Vec<_> = rows
+        .iter()
+        .filter(|r| !r.on_disk && r.fit != Fit::No)
+        .map(|r| r.model)
+        .collect();
+    if q.is_empty() && want.is_empty() {
+        return None;
+    }
+    let free_disk = free_mb.map(|mb| format!("{} free on the install drive", ls::size_label(mb)));
+    if q.is_empty() {
+        let need: u64 = want.iter().map(|m| ls::total_download_mb(m)).sum();
+        let free = free_mb.unwrap_or(0);
+        let short = need.saturating_sub(free.saturating_sub(DISK_HEADROOM_MB));
+        return Some(QueueOffer {
+            ids: Vec::new(),
+            line: lib::queue_line(&want),
+            roles: Vec::new(),
+            reason: None,
+            free_disk,
+            blocked: Some(format!(
+                "Needs {} more free disk for everything that fits.",
+                ls::size_label(short.max(1))
+            )),
+        });
+    }
+    Some(QueueOffer {
+        line: lib::queue_line(&q),
+        ids: q.iter().map(|m| m.id.to_string()).collect(),
+        roles: Vec::new(),
+        reason: None,
+        free_disk,
+        blocked: None,
     })
 }
 
@@ -367,6 +497,7 @@ fn bucket_name(b: Bucket) -> &'static str {
 }
 
 /// The page from catalog rows: pure, so the tests drive it.
+#[cfg(test)]
 fn build(
     rows: &[Row],
     p: &Profile,
@@ -376,6 +507,25 @@ fn build(
     status: LibraryStatus,
     queued: &[&str],
 ) -> LibraryView {
+    build_with_skipped(rows, p, free_mb, in_use, partial, status, queued, &[])
+}
+
+fn build_with_skipped(
+    rows: &[Row],
+    p: &Profile,
+    free_mb: Option<u64>,
+    in_use: Option<&str>,
+    partial: impl Fn(&LocalModel) -> bool,
+    status: LibraryStatus,
+    queued: &[&str],
+    extra_skipped: &[&str],
+) -> LibraryView {
+    let mut skipped: Vec<&str> = extra_skipped.to_vec();
+    for (id, err) in &status.errors {
+        if err.not_safe && !skipped.contains(&id.as_str()) {
+            skipped.push(id.as_str());
+        }
+    }
     let busy = status.job.as_ref().map(|j| j.id.clone());
     let row = |r: &Row| {
         let m = r.model;
@@ -383,12 +533,15 @@ fn build(
         if r.fit != Fit::Yes && !r.why.is_empty() {
             about = format!("{about} {}", r.why);
         }
+        let not_safe = skipped.contains(&m.id);
         let state = if busy.as_deref() == Some(m.id) {
             "downloading"
         } else if in_use == Some(m.file) {
             "inUse"
         } else if r.on_disk {
             "downloaded"
+        } else if not_safe {
+            "notSafe"
         } else if r.bucket == Bucket::WontFit {
             "wontRun"
         } else if queued.contains(&m.id) {
@@ -416,18 +569,22 @@ fn build(
                 label: t.label(),
                 empty: shown.is_empty().then(|| lib::empty_tab_line(t)),
                 rows: shown,
-                all: offer(lib::queue(rows, Some(t), free_mb)),
+                all: offer(lib::queue_skipping(rows, Some(t), free_mb, &skipped)),
             }
         })
         .collect();
-    let l = lineup::recommend(rows, p, free_mb);
+    let l = lineup::recommend_skipping(rows, p, free_mb, &skipped);
     LibraryView {
         tabs,
         lineup: Some(QueueOffer {
             line: lineup::lineup_line(&l),
             ids: l.queue.iter().map(|m| m.id.to_string()).collect(),
+            roles: lineup::lineup_roles(&l),
+            reason: (!l.reason.is_empty()).then_some(l.reason.clone()),
+            free_disk: None,
+            blocked: None,
         }),
-        everything: offer(lib::queue(rows, None, free_mb)),
+        everything: everything_offer(rows, free_mb, &skipped),
         status,
         retired: Vec::new(),
         notices: Vec::new(),
@@ -452,11 +609,15 @@ pub fn view(config_dir: &Path) -> LibraryView {
     let p = machine.profile();
     let rows = lib::rows(&p, &bench, |m| on_disk(config_dir, m));
     let loaded = in_use_file(config_dir);
-    let (status, queued) = match state().lock() {
-        Ok(s) => (status_of(&s), s.queue.iter().map(|m| m.id).collect()),
-        Err(_) => (status_of(&State::default()), Vec::new()),
+    let (status, queued, skipped) = match state().lock() {
+        Ok(s) => (
+            status_of(&s),
+            s.queue.iter().map(|m| m.id).collect(),
+            s.unsafe_skipped.iter().copied().collect(),
+        ),
+        Err(_) => (status_of(&State::default()), Vec::new(), Vec::new()),
     };
-    let mut page = build(
+    let mut page = build_with_skipped(
         &rows,
         &p,
         free_mb(config_dir),
@@ -464,6 +625,7 @@ pub fn view(config_dir: &Path) -> LibraryView {
         |m| md::partial_bytes(&dir_for(config_dir, m), m).is_some(),
         status,
         &queued,
+        &skipped,
     );
     page.retired = retired_rows(|m| dir_for(config_dir, m), loaded.as_deref());
     page.notices = crate::model_lifecycle::notices(config_dir, nyx_core::now_ms());
@@ -500,6 +662,20 @@ pub fn download(
         .iter()
         .map(|id| ls::model_by_id(id).ok_or_else(|| format!("{id} isn't in the catalog.")))
         .collect::<Result<Vec<_>, _>>()?;
+    // A draft model asked for by name is wanted again, even if turned down.
+    for d in models.iter().filter(|m| m.kind == ModelKind::Drafter) {
+        set_declined(&config_dir, d, false);
+    }
+    queue_with_drafters(app, config_dir, models)
+}
+
+/// Queue `models`, each chat model with its missing draft model.
+fn queue_with_drafters(
+    app: AppHandle,
+    config_dir: PathBuf,
+    models: Vec<&'static LocalModel>,
+) -> Result<LibraryView, String> {
+    let models = with_drafters(models, |m| missing_drafter(&config_dir, m));
     let start = {
         let mut s = state().lock().map_err(|e| e.to_string())?;
         enqueue(&mut s, models)
@@ -513,11 +689,80 @@ pub fn download(
     Ok(view(&config_dir))
 }
 
+/// `models`, each chat model followed by its draft model when that isn't on
+/// disk yet (`missing`), so a model drafts from its first reply with no
+/// extra click.
+fn with_drafters(
+    models: Vec<&'static LocalModel>,
+    missing: impl Fn(&LocalModel) -> Option<&'static LocalModel>,
+) -> Vec<&'static LocalModel> {
+    let mut out: Vec<&'static LocalModel> = Vec::new();
+    for m in models {
+        let d = m.is_chat().then(|| missing(m)).flatten();
+        for x in std::iter::once(m).chain(d) {
+            if !out.iter().any(|q| q.id == x.id) {
+                out.push(x);
+            }
+        }
+    }
+    out
+}
+
+/// `m`'s catalog draft model when no drafters folder has it yet and the
+/// user didn't turn it down.
+fn missing_drafter(config_dir: &Path, m: &LocalModel) -> Option<&'static LocalModel> {
+    local_engine::draft_offer(config_dir, m.id)
+        .and_then(|o| ls::model_by_id(&o.id))
+        .filter(|d| !declined(config_dir, d))
+}
+
+/// Marks a draft model the user removed, paused or cancelled, so it isn't
+/// fetched again on its own. It sits in the drafters folder (`dir`).
+fn declined_marker(dir: &Path, d: &LocalModel) -> PathBuf {
+    dir.join(format!("{}.declined", d.id))
+}
+
+fn declined(config_dir: &Path, d: &LocalModel) -> bool {
+    declined_marker(&dir_for(config_dir, d), d).is_file()
+}
+
+/// Records (`true`) or clears the user turning `d` down.
+pub(crate) fn set_declined(config_dir: &Path, d: &LocalModel, on: bool) {
+    mark_declined(&dir_for(config_dir, d), d, on);
+}
+
+fn mark_declined(dir: &Path, d: &LocalModel, on: bool) {
+    let path = declined_marker(dir, d);
+    if on {
+        let _ = std::fs::create_dir_all(dir);
+        let _ = std::fs::write(path, b"");
+    } else {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// On start: queue the missing draft model of every chat model already on
+/// disk, unless the app is offline.
+pub fn fetch_missing_drafters(app: AppHandle, config_dir: PathBuf) {
+    if nyx_core::offline::enabled() {
+        return;
+    }
+    let models: Vec<&'static LocalModel> = ls::local_models()
+        .iter()
+        .filter(|m| m.is_chat() && on_disk(&config_dir, m))
+        .filter_map(|m| missing_drafter(&config_dir, m))
+        .collect();
+    if !models.is_empty() {
+        let _ = queue_with_drafters(app, config_dir, models);
+    }
+}
+
 /// Queue `models` behind anything queued; each one's last error goes, since
 /// it is being tried again. `true` when the worker has to start.
 fn enqueue(s: &mut State, models: Vec<&'static LocalModel>) -> bool {
     for m in models {
         s.errors.remove(m.id);
+        s.unsafe_skipped.remove(m.id);
         if !s.queue.iter().any(|q| q.id == m.id)
             && s.run.as_ref().is_none_or(|r| r.model.id != m.id)
         {
@@ -552,7 +797,12 @@ fn settle(s: &mut State, m: &'static LocalModel, end: Result<String, Halt>) {
             s.message = Some(said);
         }
         Err(Halt::Failed(e)) => {
-            s.message = Some(format!("{} didn't download. Its row says why.", m.name));
+            if e.not_safe {
+                s.unsafe_skipped.insert(m.id);
+                s.message = Some(format!("{} wasn't safe, so it was skipped.", m.name));
+            } else {
+                s.message = Some(format!("{} didn't download. Its row says why.", m.name));
+            }
             s.errors.insert(m.id, e);
         }
     }
@@ -580,6 +830,9 @@ fn work(app: &AppHandle, config_dir: &Path) {
         };
         let Some(m) = next else { break };
         let end = fetch_one(app, config_dir, m);
+        if m.kind == ModelKind::Drafter && matches!(end, Err(Halt::Stop(_))) {
+            set_declined(config_dir, m, true);
+        }
         if let Ok(mut s) = state().lock() {
             settle(&mut s, m, end);
         }
@@ -588,8 +841,28 @@ fn work(app: &AppHandle, config_dir: &Path) {
     emit(app);
 }
 
+fn suggested_alternative_for_pc(
+    config_dir: &Path,
+    m: &LocalModel,
+    extra_skipped: &[&str],
+) -> Option<lib::SuggestedAlternative> {
+    let machine = crate::local_ai::read_machine(config_dir);
+    let bench = BenchCache::load_for(config_dir, &crate::local_ai::bench_machine_key(&machine));
+    let rows = lib::rows(&machine.profile(), &bench, |x| on_disk(config_dir, x));
+    lib::suggested_alternative_for(m, &rows, extra_skipped)
+}
+
 /// Download one model: `Ok` with what to say, or how it stopped.
 fn fetch_one(app: &AppHandle, config_dir: &Path, m: &'static LocalModel) -> Result<String, Halt> {
+    fetch_one_inner(app, config_dir, m, true)
+}
+
+fn fetch_one_inner(
+    app: &AppHandle,
+    config_dir: &Path,
+    m: &'static LocalModel,
+    allow_swap: bool,
+) -> Result<String, Halt> {
     // The draft model offer's own download may hold this file already.
     let _busy = if m.kind == ModelKind::Drafter {
         match Busy::claim(&DRAFTER_BUSY) {
@@ -665,7 +938,48 @@ fn fetch_one(app: &AppHandle, config_dir: &Path, m: &'static LocalModel) -> Resu
         },
         (out, _) => out,
     };
-    if let Some(e) = lib::row_error(m, &out) {
+    if let Some(mut e) = lib::row_error(m, &out) {
+        if e.not_safe {
+            let skipped: Vec<&'static str> = state()
+                .lock()
+                .map(|mut s| {
+                    s.unsafe_skipped.insert(m.id);
+                    s.unsafe_skipped.iter().copied().collect()
+                })
+                .unwrap_or_else(|_| vec![m.id]);
+            // Automatically swap, with no prompt, to a verified official build
+            // of the same model if one exists and isn't already skipped.
+            if allow_swap
+                && let Some(verified) = ls::verified_build_for(m)
+                && !skipped.contains(&verified.id)
+                && !on_disk(config_dir, verified)
+            {
+                match fetch_one_inner(app, config_dir, verified, false) {
+                    Ok(_) => {
+                        return Ok(format!(
+                            "{} wasn't safe, so {} switched automatically to {}.",
+                            m.name,
+                            nyx_core::brand::product_name(),
+                            verified.name
+                        ));
+                    }
+                    Err(Halt::Stop(msg)) => return Err(Halt::Stop(msg)),
+                    Err(Halt::Failed(alt_err)) => {
+                        if let Ok(mut s) = state().lock() {
+                            if alt_err.not_safe {
+                                s.unsafe_skipped.insert(verified.id);
+                            }
+                            s.errors.insert(verified.id, alt_err);
+                        }
+                    }
+                }
+            }
+            let latest_skipped: Vec<&str> = state()
+                .lock()
+                .map(|s| s.unsafe_skipped.iter().copied().collect())
+                .unwrap_or_else(|_| vec![m.id]);
+            e.alternative = suggested_alternative_for_pc(config_dir, m, &latest_skipped);
+        }
         return Err(Halt::Failed(e));
     }
     match out {
@@ -678,8 +992,14 @@ fn fetch_one(app: &AppHandle, config_dir: &Path, m: &'static LocalModel) -> Resu
         // Done: a failure already returned above.
         _ => {
             if m.kind == ModelKind::Drafter {
-                // The next reply loads with it; the speed test decides.
-                local_sidecar::stop_global();
+                if local_sidecar::in_flight() == 0 {
+                    // The next reply loads with it.
+                    local_sidecar::stop_global();
+                } else {
+                    // A reply in flight finishes; the server then relaunches
+                    // with the draft model.
+                    nyx_agent::route::local_gov::request_restart();
+                }
             }
             Ok(format!("Downloaded {}.", m.name))
         }
@@ -695,6 +1015,15 @@ pub fn pause() -> Result<(), String> {
     Ok(())
 }
 
+/// Cancel the running download; the queue stops and the `.part` is removed.
+pub fn cancel() -> Result<(), String> {
+    let s = state().lock().map_err(|e| e.to_string())?;
+    if let Some(r) = &s.run {
+        r.ctl.cancel();
+    }
+    Ok(())
+}
+
 /// Remove a downloaded model that isn't in use.
 pub fn remove(config_dir: &Path, id: &str) -> Result<LibraryView, String> {
     let m = ls::model_by_id(id).ok_or_else(|| format!("{id} isn't in the catalog."))?;
@@ -706,6 +1035,9 @@ pub fn remove(config_dir: &Path, id: &str) -> Result<LibraryView, String> {
         local_sidecar::stop_global();
     }
     md::remove(&dir_for(config_dir, m), m)?;
+    if m.kind == ModelKind::Drafter {
+        set_declined(config_dir, m, true);
+    }
     Ok(view(config_dir))
 }
 
@@ -893,6 +1225,18 @@ fn download_hf_into(
         return Ok(format!("{name} is already on this PC. Added to Auto."));
     }
     let url = nyx_core::hf_gguf::file_url(repo, path);
+    if let Err(err) =
+        md::preflight_gguf_url(fetch, &url, name, nyx_core::gguf::GgufExpect::Llm, None)
+    {
+        return Err(match err {
+            Outcome::Unsafe { why, snippet } => match snippet {
+                Some(s) if !s.is_empty() => format!("{why} ({s})"),
+                _ => why,
+            },
+            Outcome::Failed { why, .. } => why,
+            _ => "This model file failed the safety check.".into(),
+        });
+    }
     let (mut reader, _, total) = fetch.open(&url, 0)?;
     let part = {
         let mut s = dest.as_os_str().to_owned();
@@ -969,6 +1313,51 @@ mod tests {
     use super::*;
     use nyx_core::local_setup::CpuSimd;
 
+    #[test]
+    fn a_turned_down_draft_model_is_marked_until_asked_for_again() {
+        let dir = std::env::temp_dir().join(format!("gh-declined-{}", std::process::id()));
+        let d = ls::model_by_id("qwen3-0.6b-heretic-drafter-q4_k_m").unwrap();
+        let marker = dir.join("qwen3-0.6b-heretic-drafter-q4_k_m.declined");
+        assert!(!marker.exists());
+        mark_declined(&dir, d, true);
+        assert!(marker.is_file());
+        mark_declined(&dir, d, false);
+        assert!(!marker.exists());
+        // Clearing what isn't there is fine.
+        mark_declined(&dir, d, false);
+        assert!(!marker.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_chat_model_download_brings_its_missing_draft_model_once() {
+        let ids = |v: Vec<&'static LocalModel>| v.iter().map(|m| m.id).collect::<Vec<_>>();
+        let pick = |id: &str| ls::model_by_id(id).unwrap();
+        let asked = vec![
+            pick("qwen3.5-9b-heretic-q4_k_m"),
+            pick("qwen3.5-4b-heretic-q4_k_m"),
+            pick("z-image-turbo-q4_k"),
+        ];
+        let none_on_disk = |m: &LocalModel| m.drafter.and_then(ls::model_by_id);
+        assert_eq!(
+            ids(with_drafters(asked.clone(), none_on_disk)),
+            [
+                "qwen3.5-9b-heretic-q4_k_m",
+                "qwen3.5-0.8b-heretic-drafter-q4_k_m",
+                "qwen3.5-4b-heretic-q4_k_m",
+                "z-image-turbo-q4_k"
+            ]
+        );
+        assert_eq!(
+            ids(with_drafters(asked, |_| None)),
+            [
+                "qwen3.5-9b-heretic-q4_k_m",
+                "qwen3.5-4b-heretic-q4_k_m",
+                "z-image-turbo-q4_k"
+            ]
+        );
+    }
+
     const MID: &str = "gemma-4-12b-it-abliterated-q4_k";
     const MID_DRAFT: &str = "gemma-4-12b-it-abliterated-mtp";
 
@@ -980,6 +1369,8 @@ mod tests {
             free_disk_mb: 500_000,
             simd: CpuSimd::Avx2,
             llama_build: None,
+            gpu_name: String::new(),
+            amd_windows: false,
         }
     }
 
@@ -1263,6 +1654,43 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_task_with_no_local_model_offers_one_that_fits_once() {
+        // The best everyday chat model that fits this 12 GB GPU well.
+        const PICK: &str = "qwen3.8-27b-heretic-q4_k_m";
+        let dir = config("offer-refused");
+        let read = std::cell::Cell::new(0);
+        let pc_rows = || {
+            read.set(read.get() + 1);
+            rows(&[])
+        };
+        // A chat model is here, so the agent retries on it: no card, no PC read.
+        assert_eq!(refusal_offer_with(&dir, 1_000, on(&[MID]), pc_rows), None);
+        assert_eq!(read.get(), 0);
+        // A big chat model counts as one too.
+        assert_eq!(
+            refusal_offer_with(&dir, 1_000, on(&["gpt-oss-120b-heretic-v2-mxfp4"]), pc_rows),
+            None
+        );
+        assert_eq!(read.get(), 0);
+        assert_eq!(
+            refusal_offer_with(&dir, 1_000, on(&[]), pc_rows),
+            Some((
+                "Qwen3.8 27B can do tasks like this on this computer. Download it? (15.8 GB)"
+                    .to_string(),
+                format!("/download {PICK}"),
+            ))
+        );
+        assert_eq!(read.get(), 1);
+        // Asked once: the next refusal within 30 days shows no card.
+        assert_eq!(refusal_offer_with(&dir, 2_000, on(&[]), pc_rows), None);
+        assert_eq!(read.get(), 1);
+        let kept = read_offers(&dir);
+        assert_eq!(kept.kinds.get("refused"), Some(&1_000));
+        assert_eq!(kept.models.get(PICK), Some(&1_000));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn a_download_clicked_as_the_worker_exits_still_downloads() {
         let mut s = State::default();
         let m = ls::model_by_id(MID).unwrap();
@@ -1429,5 +1857,50 @@ mod tests {
         assert!(models.join("quarantine/Evil-Q4_K_M.gguf").exists());
         assert!(crate::local_ai::load(&dir).own_files.is_empty());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn unsafe_row_skips_resume_hides_from_lineup_and_exposes_alternative_and_snippet() {
+        let mid = ls::model_by_id(MID).unwrap();
+        let all_rows = rows(&[]);
+        let alt = lib::suggested_alternative_for(mid, &all_rows, &[MID]).unwrap();
+        let mut err = lib::row_error(
+            mid,
+            &Outcome::Unsafe {
+                why: "This model's chat template has invisible or zero-width text.".into(),
+                snippet: Some("...[U+200B]...".into()),
+            },
+        )
+        .unwrap();
+        err.alternative = Some(alt.clone());
+        let mut st = idle();
+        st.errors.insert(MID.into(), err);
+
+        // Even when partial bytes exist on disk, an unsafe row must be `notSafe`,
+        // never `resume`, and never queued in `lineup` or `everything`.
+        let v = build_with_skipped(
+            &all_rows,
+            &pc(),
+            Some(500_000),
+            None,
+            |m| m.id == MID,
+            st,
+            &[],
+            &[MID],
+        );
+        assert_eq!(row(&v, MID).state, "notSafe");
+        assert!(v
+            .lineup
+            .as_ref()
+            .is_some_and(|l| !l.ids.iter().any(|id| id == MID)));
+        assert!(v
+            .everything
+            .as_ref()
+            .is_some_and(|e| !e.ids.iter().any(|id| id == MID)));
+        let json = serde_json::to_value(&v.status.errors[MID]).unwrap();
+        assert_eq!(json["notSafe"], true);
+        assert_eq!(json["detail"], "Not safe, skipped");
+        assert_eq!(json["snippet"], "...[U+200B]...");
+        assert_eq!(json["alternative"]["id"], alt.id);
     }
 }

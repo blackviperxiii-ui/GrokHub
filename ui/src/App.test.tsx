@@ -50,6 +50,7 @@ const api = vi.hoisted(() => ({
     return Promise.resolve(() => {});
   }),
   onLocalEngineEvent: vi.fn(() => Promise.resolve(() => {})),
+  onRemoteAlert: vi.fn(() => Promise.resolve(() => {})),
   onCompanionEvent: vi.fn((handler: (event: unknown) => void) => {
     companionHandlers.push(handler);
     return Promise.resolve(() => {});
@@ -63,10 +64,13 @@ const api = vi.hoisted(() => ({
   chipOutcome: vi.fn(() => Promise.resolve(true)),
   recordStatus: vi.fn<() => Promise<RecordStatus>>(() => Promise.resolve({ recording: null, listening: null, diagnosing: null, events: [] })),
   recordStop: vi.fn(() => Promise.resolve(false)),
+  getWakeWord: vi.fn(() => Promise.resolve({ phase: "off", listeningActive: false, voiceBusy: false, gameMuted: false })),
+  wakeWordAct: vi.fn(() => Promise.resolve({ phase: "off", listeningActive: false, voiceBusy: false, gameMuted: false })),
   getPrivacy: vi.fn(() => Promise.reject(new Error("not mocked"))),
   getPersonalities: vi.fn(() => Promise.reject(new Error("not mocked"))),
   // No avatar on the rail unless a test gives a profile.
   getProfile: vi.fn<() => Promise<Profile>>(() => Promise.reject(new Error("not mocked"))),
+  reportError: vi.fn(() => Promise.resolve({ id: "er-test" })),
 }));
 
 vi.mock("./gameSession", () => ({
@@ -80,6 +84,8 @@ vi.mock("./api", async () => {
   const { chatTabApiStubs } = await import("./chatTabApiStubs");
   return { ...chatTabApiStubs(), ...api };
 });
+const reloadUiMock = vi.hoisted(() => ({ reloadUi: vi.fn() }));
+vi.mock("./features/page-boundary/reloadUi", () => reloadUiMock);
 const paneThrows = vi.hoisted(() => ({ chat: false, automations: false }));
 // Each page has its own tests; here only the tabs matter.
 vi.mock("./Chat", () => ({
@@ -297,6 +303,7 @@ vi.mock("./Settings", () => ({
 }));
 
 import { App } from "./App";
+import { resetDeveloperSettingsFlags } from "./features/fleet/detectedTools";
 import { dispatch } from "./transport";
 import { HALT_DONE } from "./Halt";
 
@@ -310,9 +317,13 @@ const DESKTOP: Capabilities = {
   library: true,
 };
 
-/** Page buttons on the rail (mode / section chrome stay out of this list). */
+/** Page buttons on the rail (mode / section / More chrome stay out of this list). */
 function isPageRailButton(item: HTMLElement) {
-  return !item.classList.contains("rail-mode-btn") && !item.classList.contains("rail-section-toggle");
+  return (
+    !item.classList.contains("rail-mode-btn") &&
+    !item.classList.contains("rail-section-toggle") &&
+    !item.classList.contains("rail-more")
+  );
 }
 
 /** The rail's items, top to bottom, by their (visually hidden) labels. */
@@ -332,11 +343,17 @@ function view(name: string) {
 /** Opens a page from the grouped rail, after capabilities have painted it. */
 async function openPage(name: string) {
   const nav = await screen.findByRole("navigation", { name: "Views" });
-  await userEvent.click(await within(nav).findByRole("button", { name }));
+  let button = within(nav).queryByRole("button", { name });
+  if (!button) {
+    await userEvent.click(within(nav).getByRole("button", { name: "More" }));
+    button = await within(nav).findByRole("button", { name });
+  }
+  await userEvent.click(button);
 }
 
 describe("App", () => {
   beforeEach(() => {
+    resetDeveloperSettingsFlags();
     paneThrows.chat = false;
     paneThrows.automations = false;
     api.getCapabilities.mockReset();
@@ -347,34 +364,49 @@ describe("App", () => {
     ]);
   });
 
-  it("puts every page in the five groups, with no Simple or Advanced switch, and hands Settings the report", async () => {
+  it("defaults to Core and You, reveals the rest from More, and hands Settings the report", async () => {
     api.getCapabilities.mockResolvedValue(DESKTOP);
     render(<App />);
     await userEvent.click(await screen.findByRole("button", { name: "Pulse" }));
     expect(await screen.findByText("Pulse page")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Simple" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Advanced" })).not.toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "More" })).not.toBeInTheDocument();
-    for (const group of ["Core", "Work", "Make", "You", "PC"]) {
+    for (const group of ["Core", "You"]) {
+      expect(screen.getByRole("button", { name: group })).toHaveAttribute("aria-expanded", "true");
+    }
+    expect(screen.queryByRole("button", { name: "Work" })).not.toBeInTheDocument();
+    expect(rail()).toEqual([
+      "Home",
+      "Chat",
+      "Library",
+      "Personal",
+      "Pulse",
+      "Journal",
+      "Meetings",
+      "History",
+      "Settings",
+    ]);
+    await userEvent.click(screen.getByRole("button", { name: "More" }));
+    for (const group of ["Work", "Make", "PC"]) {
       expect(screen.getByRole("button", { name: group })).toHaveAttribute("aria-expanded", "true");
     }
     expect(rail()).toEqual([
       "Home",
       "Chat",
       "Library",
-      "Workboard",
-      "Automations",
-      "Agents",
-      "Team",
-      "Objectives",
-      "Skills",
-      "MCPs & Connectors",
-      "Marketplace",
       "Personal",
       "Pulse",
       "Journal",
       "Meetings",
       "History",
+      "Workboard",
+      "Automations",
+      "Running now",
+      "Agents",
+      "Objectives",
+      "Skills",
+      "Connectors",
+      "Marketplace",
       "Devices",
       "Fleet",
       "Updates & Drivers",
@@ -394,7 +426,7 @@ describe("App", () => {
     try {
       render(<App />);
       await screen.findByRole("button", { name: "Pulse" });
-      expect(await screen.findByRole("alert")).toHaveTextContent("This page hit a snag: chat blew up");
+      expect(await screen.findByRole("alert")).toHaveTextContent("This page hit a snag. Reload to keep going.");
       expect(screen.getByRole("navigation", { name: "Views" })).toBeInTheDocument();
       expect(screen.getByRole("banner")).toBeInTheDocument();
       await userEvent.click(screen.getByRole("button", { name: "Home" }));
@@ -411,7 +443,7 @@ describe("App", () => {
     expect(rail()[0]).toBe("Home");
     expect(view("Chat")).toHaveAttribute("aria-current", "page");
     expect(screen.queryByText(/Home page/)).toBeNull();
-    expect(rail()).toContain("Objectives");
+    expect(rail()).not.toContain("Objectives");
     await userEvent.click(screen.getByRole("button", { name: "Home" }));
     expect(await screen.findByText("Home page for the last chat")).toBeVisible();
     await userEvent.click(screen.getByRole("button", { name: "Objectives tile" }));
@@ -420,7 +452,7 @@ describe("App", () => {
     expect(view("Home")).toHaveAttribute("aria-current", "page");
   });
 
-  it("marks the open page on the rail and keeps every other page there", async () => {
+  it("marks the open page on the rail and keeps overflow pages after More", async () => {
     api.getCapabilities.mockResolvedValue(DESKTOP);
     render(<App />);
     await screen.findByRole("button", { name: "Pulse" });
@@ -528,7 +560,8 @@ describe("App", () => {
     const nav = screen.getByRole("navigation", { name: "Views" });
     for (const tab of within(nav).getAllByRole("button").filter(isPageRailButton)) {
       expect(tab.querySelector("svg.tab-icon")).not.toBeNull();
-      expect(tab).toHaveAttribute("title", tab.textContent);
+      expect(tab).not.toHaveAttribute("title");
+      expect(tab.querySelector(".rail-label")?.textContent).toBe(tab.textContent);
     }
   });
 
@@ -565,17 +598,27 @@ describe("App", () => {
     expect(rail()).toEqual([
       "Home",
       "Chat",
-      "Workboard",
-      "Automations",
-      "Agents",
-      "Team",
-      "Objectives",
-      "Skills",
-      "MCPs & Connectors",
       "Personal",
       "Journal",
       "Meetings",
       "History",
+      "Settings",
+    ]);
+    await userEvent.click(screen.getByRole("button", { name: "More" }));
+    expect(rail()).toEqual([
+      "Home",
+      "Chat",
+      "Personal",
+      "Journal",
+      "Meetings",
+      "History",
+      "Workboard",
+      "Automations",
+      "Running now",
+      "Agents",
+      "Objectives",
+      "Skills",
+      "Connectors",
       "Updates & Drivers",
       "Settings",
     ]);
@@ -585,18 +628,7 @@ describe("App", () => {
     api.getCapabilities.mockResolvedValue({ ...api.CORE_ONLY, remote: true });
     render(<App />);
     await waitFor(() => expect(api.getCapabilities).toHaveBeenCalled());
-    expect(rail()).toEqual([
-      "Home",
-      "Chat",
-      "Workboard",
-      "Automations",
-      "Agents",
-      "Objectives",
-      "Skills",
-      "MCPs & Connectors",
-      "Personal",
-      "Settings",
-    ]);
+    expect(rail()).toEqual(["Home", "Chat", "Personal", "Settings"]);
     expect(rail()).not.toContain("Journal");
     expect(rail()).not.toContain("History");
     await openPage("Workboard");
@@ -645,32 +677,28 @@ describe("App", () => {
     expect(view("Chat")).toHaveAttribute("aria-current", "page");
   });
 
-  it("right-clicking the Chat tab offers Clear chat, which asks first and says it's permanent", async () => {
+  it("right-clicking the Chat rail item pins and unpins uniformly instead of opening a Clear chat menu", async () => {
     api.getCapabilities.mockResolvedValue(DESKTOP);
     render(<App />);
     await screen.findByRole("button", { name: "Pulse" });
-    const tab = view("Chat");
-    await userEvent.pointer({ keys: "[MouseRight]", target: tab });
-    await userEvent.click(screen.getByRole("menuitem", { name: "Clear chat…" }));
-    const ask = screen.getByRole("alertdialog", { name: "Clear this chat?" });
-    expect(within(ask).getByText(/This is permanent/)).toBeVisible();
-    await userEvent.click(within(ask).getByRole("button", { name: "Keep" }));
+    expect(view("Chat")).toHaveAttribute("aria-description", "Right-click to pin.");
+    await userEvent.pointer({ keys: "[MouseRight]", target: view("Chat") });
+    expect(screen.queryByRole("menuitem", { name: "Clear chat…" })).toBeNull();
     expect(screen.queryByRole("alertdialog")).toBeNull();
-    expect(screen.queryByText(/Cleared/)).toBeNull();
+    expect(view("Chat")).toHaveAttribute("aria-description", "Pinned. Right-click to unpin.");
+    expect(rail()[0]).toBe("Chat");
 
-    await userEvent.pointer({ keys: "[MouseRight]", target: tab });
-    await userEvent.click(screen.getByRole("menuitem", { name: "Clear chat…" }));
-    await userEvent.click(screen.getByRole("button", { name: "Clear chat" }));
-    expect(screen.getByText("Cleared 1")).toBeInTheDocument();
-    expect(screen.queryByRole("alertdialog")).toBeNull();
+    await userEvent.pointer({ keys: "[MouseRight]", target: view("Chat") });
+    expect(view("Chat")).toHaveAttribute("aria-description", "Right-click to pin.");
   });
 
-  it("the web app's Chat tab has no Clear chat", async () => {
+  it("right-clicking the web app's Chat rail item also pins and unpins uniformly with no Clear chat menu", async () => {
     api.getCapabilities.mockResolvedValue({ ...api.CORE_ONLY, remote: true });
     render(<App />);
-    const tab = await screen.findByRole("button", { name: "Chat" });
-    await userEvent.pointer({ keys: "[MouseRight]", target: tab });
+    const chatBtn = await screen.findByRole("button", { name: "Chat" });
+    await userEvent.pointer({ keys: "[MouseRight]", target: chatBtn });
     expect(screen.queryByRole("menuitem", { name: "Clear chat…" })).toBeNull();
+    expect(view("Chat")).toHaveAttribute("aria-description", "Pinned. Right-click to unpin.");
   });
 
   it("a chat the Code tab's agent window has open shows there, not in Chat as a second copy", async () => {
@@ -705,19 +733,19 @@ describe("App", () => {
   it("Run on a queued job opens Chat in the job's chat and sends its prompt", async () => {
     api.getCapabilities.mockResolvedValue(DESKTOP);
     render(<App />);
-    await openPage("Agents");
+    await openPage("Running now");
     await userEvent.click(await screen.findByRole("button", { name: "Run queued job" }));
     expect(view("Chat")).toHaveAttribute("aria-current", "page");
     expect(screen.getByText("Chat page: Summarize the logs in shell-t7")).toBeInTheDocument();
     expect(screen.getByText("Sends Summarize the logs")).toBeInTheDocument();
   });
 
-  it("Agents does not follow the agent window's session, which has its own Tasks panel", async () => {
+  it("Running now does not follow the agent window's session, which has its own Tasks panel", async () => {
     api.getCapabilities.mockResolvedValue({ ...DESKTOP, code: true });
     render(<App />);
     await userEvent.click(await screen.findByRole("button", { name: "Code" }));
     await userEvent.click(await screen.findByRole("button", { name: "Agent window shows shell-old" }));
-    await openPage("Agents");
+    await openPage("Running now");
     act(() => {
       for (const handler of chatHandlers) handler({ conversationId: "shell-old", event: { kind: "text", text: "hi" } });
     });
@@ -728,10 +756,10 @@ describe("App", () => {
     expect(screen.getByRole("button", { name: "Agents for shell-c7" })).toBeVisible();
   });
 
-  it("Agents follows the chat the window last heard from and links back to Chat", async () => {
+  it("Running now follows the chat the window last heard from and links back to Chat", async () => {
     api.getCapabilities.mockResolvedValue(DESKTOP);
     render(<App />);
-    await openPage("Agents");
+    await openPage("Running now");
     expect(await screen.findByRole("button", { name: "Agents for no chat" })).toBeVisible();
     act(() => {
       for (const handler of chatHandlers) handler({ conversationId: "shell-c7", event: { kind: "text", text: "hi" } });
@@ -801,9 +829,23 @@ describe("App", () => {
     expect(await screen.findByRole("button", { name: "Mods" })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Simple" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Advanced" })).not.toBeInTheDocument();
+    expect(rail()[0]).toBe("Mods");
+    await userEvent.click(screen.getByRole("button", { name: "More" }));
     expect(screen.getByRole("button", { name: "PC" })).toHaveAttribute("aria-expanded", "false");
     expect(screen.queryByRole("button", { name: "Devices" })).not.toBeInTheDocument();
-    expect(rail()[0]).toBe("Mods");
+    localStorage.removeItem("shell.railPrefs");
+  });
+
+  it("resolves old agents and team rail pins to Running now and Agents", async () => {
+    localStorage.setItem("shell.railPrefs", JSON.stringify({ pinned: ["agents", "team"], collapsed: [] }));
+    api.getCapabilities.mockResolvedValue(DESKTOP);
+    render(<App />);
+    expect(await screen.findByRole("button", { name: "Running now" })).toBeInTheDocument();
+    expect(rail().slice(0, 2)).toEqual(["Running now", "Agents"]);
+    await userEvent.click(screen.getByRole("button", { name: "Running now" }));
+    expect(await screen.findByRole("button", { name: "Agents for no chat" })).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "Agents" }));
+    expect(await screen.findByText("Agents you set up, and what they were asked.")).toBeVisible();
     localStorage.removeItem("shell.railPrefs");
   });
 
@@ -845,7 +887,11 @@ describe("App", () => {
     });
     render(<App />);
     const avatar = await screen.findByRole("button", { name: "Pat, Account settings" });
-    expect(avatar).toHaveAttribute("title", "Pat");
+    expect(avatar).not.toHaveAttribute("title");
+    await act(async () => {
+      avatar.focus();
+    });
+    expect(await screen.findByRole("tooltip")).toHaveTextContent("Pat");
     expect(avatar.querySelector("img")).toHaveAttribute("src", "data:image/png;base64,iVBORw0KGgo=");
     await userEvent.click(avatar);
     expect(await screen.findByText("Settings for a desktop at account")).toBeVisible();
@@ -1302,24 +1348,43 @@ describe("App", () => {
     expect(dock).not.toHaveTextContent(/queued|Next up|in line/i);
   });
 
-  it("catches a render throw in a tab and recovers on Try again without unmounting the shell", async () => {
+  it("catches a render throw in a tab and offers Reload without unmounting the shell", async () => {
     api.getCapabilities.mockResolvedValue(DESKTOP);
     memoryThrows.current = true;
+    reloadUiMock.reloadUi.mockClear();
     const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
     try {
       render(<App />);
       await openPage("Personal");
       const alert = await screen.findByRole("alert");
-      expect(alert).toHaveTextContent("This page hit a snag: Corrupt vector index");
+      expect(alert).toHaveTextContent("This page hit a snag. Reload to keep going.");
       expect(screen.getByRole("navigation", { name: "Views" })).toBeVisible();
-
-      memoryThrows.current = false;
-      await userEvent.click(within(alert).getByRole("button", { name: "Try again" }));
-      expect(await screen.findByText("Memory page")).toBeVisible();
-      expect(screen.queryByRole("alert")).toBeNull();
+      await userEvent.click(within(alert).getByRole("button", { name: "Reload" }));
+      expect(reloadUiMock.reloadUi).toHaveBeenCalledTimes(1);
     } finally {
       memoryThrows.current = false;
       errSpy.mockRestore();
     }
   });
+
+  it("hides Settings: Code in the command palette until the Code tab has been opened", async () => {
+    api.getCapabilities.mockResolvedValue({ ...DESKTOP, code: true });
+    render(<App />);
+    await screen.findByRole("navigation", { name: "Views" });
+
+    await userEvent.keyboard("{Control>}k{/Control}");
+    let paletteDialog = await screen.findByRole("dialog", { name: "Command palette" });
+    expect(within(paletteDialog).queryByRole("option", { name: "Settings: Code" })).toBeNull();
+    await userEvent.keyboard("{Escape}");
+
+    await openPage("Code");
+    expect(await screen.findByText("Code page")).toBeInTheDocument();
+
+    await userEvent.keyboard("{Control>}k{/Control}");
+    paletteDialog = await screen.findByRole("dialog", { name: "Command palette" });
+    expect(within(paletteDialog).getByRole("option", { name: "Settings: Code" })).toBeInTheDocument();
+  });
 });
+
+
+

@@ -123,7 +123,7 @@ fn rows_from(
 ) -> Vec<Row> {
     let picks = local_picker::score(p, catalog, bench);
     let pick = |id: &str| picks.iter().find(|x| x.model.id == id);
-    catalog
+    let mut rows: Vec<Row> = catalog
         .iter()
         .map(|m| (m, on_disk(m)))
         .filter(|&(m, on_disk)| on_disk || m.offered)
@@ -156,7 +156,11 @@ fn rows_from(
                 on_disk,
             }
         })
-        .collect()
+        .collect();
+    // Official builds rank above uncensored or community re-uploads,
+    // preserving catalog order within each group.
+    rows.sort_by_key(|r| !ls::is_official_build(r.model));
+    rows
 }
 
 /// What "Download all that fit" fetches, for one tab or (`None`) every tab:
@@ -168,7 +172,22 @@ pub fn queue(
     tab: Option<ModelTab>,
     free_disk_mb: Option<u64>,
 ) -> Vec<&'static LocalModel> {
-    let want = |r: &&Row| !r.on_disk && r.fit != Fit::No && tab.is_none_or(|t| r.tab() == t);
+    queue_skipping(rows, tab, free_disk_mb, &[])
+}
+
+/// [`queue`] while excluding any model ids in `skipped` (e.g. unsafe models).
+pub fn queue_skipping(
+    rows: &[Row],
+    tab: Option<ModelTab>,
+    free_disk_mb: Option<u64>,
+    skipped: &[&str],
+) -> Vec<&'static LocalModel> {
+    let want = |r: &&Row| {
+        !r.on_disk
+            && r.fit != Fit::No
+            && !skipped.contains(&r.model.id)
+            && tab.is_none_or(|t| r.tab() == t)
+    };
     let mut room = free_disk_mb.map(|f| f.saturating_sub(DISK_HEADROOM_MB));
     let mut standard = rows
         .iter()
@@ -176,6 +195,10 @@ pub fn queue(
         .count();
     let mut out: Vec<&'static LocalModel> = Vec::new();
     let mut take = |m: &'static LocalModel, out: &mut Vec<&'static LocalModel>| -> bool {
+        // A draft model several chat models share is fetched once.
+        if out.iter().any(|q| q.id == m.id) {
+            return true;
+        }
         let need = ls::total_download_mb(m);
         if let Some(left) = room.as_mut() {
             if *left < need {
@@ -231,6 +254,19 @@ pub fn queue_line(q: &[&LocalModel]) -> String {
     }
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+/// A fitting alternative model offered when a row cannot safely download.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SuggestedAlternative {
+    pub id: String,
+    pub name: String,
+    pub line: String,
+}
+
 /// Why a model's last download stopped. It shows under that model's own row
 /// until the model is downloaded again or finishes.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -240,8 +276,15 @@ pub struct RowError {
     pub step: &'static str,
     /// What happened and what to do next.
     pub message: String,
-    /// One short line: the step, plus free and needed space when space is why.
+    /// One short line: the step, plus free and needed space when space is why,
+    /// or `"Not safe, skipped"` when safety-blocked.
     pub detail: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub not_safe: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snippet: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alternative: Option<SuggestedAlternative>,
 }
 
 fn failed_at(step: Step) -> String {
@@ -259,34 +302,130 @@ pub fn download_file_unavailable(why: &str) -> bool {
 /// The row error for how `m`'s download ended; `None` when it finished or
 /// the user paused or cancelled it.
 pub fn row_error(m: &LocalModel, out: &Outcome) -> Option<RowError> {
-    let (step, message) = match out {
+    match out {
+        Outcome::Unsafe { why, snippet } => Some(RowError {
+            step: Step::Verify.label(),
+            message: crate::gguf_scan::friendly_scan_reason(why),
+            detail: "Not safe, skipped".into(),
+            not_safe: true,
+            snippet: snippet.clone(),
+            alternative: None,
+        }),
         Outcome::Failed {
             step: step @ Step::Download,
             why,
-        } => (
-            *step,
-            if download_file_unavailable(why) {
+        } => Some(RowError {
+            step: step.label(),
+            message: if download_file_unavailable(why) {
                 format!(
                     "{why} The file isn't available on Hugging Face (removed, private, or gated)."
                 )
             } else {
                 format!("{why} Download it again to pick up where it stopped.")
             },
-        ),
-        Outcome::Failed { step, why } => (*step, why.clone()),
-        Outcome::BadChecksum => (
-            Step::Verify,
-            format!(
+            detail: failed_at(*step),
+            not_safe: false,
+            snippet: None,
+            alternative: None,
+        }),
+        Outcome::Failed {
+            step: step @ Step::Verify,
+            why,
+        } => {
+            let is_block = why.trim_start().starts_with("Blocked:");
+            Some(RowError {
+                step: step.label(),
+                message: crate::gguf_scan::friendly_scan_reason(why),
+                detail: if is_block {
+                    "Not safe, skipped".into()
+                } else {
+                    failed_at(*step)
+                },
+                not_safe: is_block,
+                snippet: None,
+                alternative: None,
+            })
+        }
+        Outcome::Failed { step, why } => Some(RowError {
+            step: step.label(),
+            message: crate::gguf_scan::friendly_scan_reason(why),
+            detail: failed_at(*step),
+            not_safe: false,
+            snippet: None,
+            alternative: None,
+        }),
+        Outcome::BadChecksum => Some(RowError {
+            step: Step::Verify.label(),
+            message: format!(
                 "{} didn't match its published checksum, so it was deleted. Download it again to start over.",
                 m.name
             ),
-        ),
-        Outcome::Done(_) | Outcome::Paused { .. } | Outcome::Cancelled => return None,
-    };
-    Some(RowError {
-        step: step.label(),
-        message,
-        detail: failed_at(step),
+            detail: failed_at(Step::Verify),
+            not_safe: false,
+            snippet: None,
+            alternative: None,
+        }),
+        Outcome::Done(_) | Outcome::Paused { .. } | Outcome::Cancelled => None,
+    }
+}
+
+/// The best fitting alternative model in `rows` for `m` when `m` is unsafe or
+/// skipped, preferring an official build of the same model or same use case.
+pub fn suggested_alternative_for(
+    m: &LocalModel,
+    rows: &[Row],
+    skipped: &[&str],
+) -> Option<SuggestedAlternative> {
+    if let Some(verified) = ls::verified_build_for(m)
+        && let Some(r) = rows.iter().find(|r| {
+            r.model.id == verified.id && r.fit != Fit::No && !skipped.contains(&r.model.id)
+        })
+    {
+        return Some(SuggestedAlternative {
+            id: r.model.id.into(),
+            name: r.model.name.into(),
+            line: row_line(r),
+        });
+    }
+    let m_use = ls::use_case(m.id);
+    let m_tab = m.kind.tab();
+    let best = rows
+        .iter()
+        .filter(|r| {
+            r.model.id != m.id
+                && !skipped.contains(&r.model.id)
+                && r.fit != Fit::No
+                && r.tab() == m_tab
+                && !r.on_disk
+        })
+        .max_by_key(|r| {
+            (
+                ls::is_official_build(r.model),
+                r.fit == Fit::Yes,
+                ls::use_case(r.model.id) == m_use,
+                crate::local_skills::resolved(r.model).quality,
+            )
+        })
+        .or_else(|| {
+            rows.iter()
+                .filter(|r| {
+                    r.model.id != m.id
+                        && !skipped.contains(&r.model.id)
+                        && r.fit != Fit::No
+                        && r.tab() == m_tab
+                })
+                .max_by_key(|r| {
+                    (
+                        ls::is_official_build(r.model),
+                        r.fit == Fit::Yes,
+                        crate::local_skills::resolved(r.model).quality,
+                    )
+                })
+        })?;
+    Some(SuggestedAlternative {
+        id: best.model.id.into(),
+        name: best.model.name.into(),
+        line: row_line(best),
     })
 }
 
@@ -306,6 +445,9 @@ pub fn space_error(m: &LocalModel, free_mb: u64, needed_mb: u64) -> RowError {
             ls::size_label(free_mb),
             ls::size_label(needed_mb)
         ),
+        not_safe: false,
+        snippet: None,
+        alternative: None,
     }
 }
 
@@ -322,6 +464,8 @@ mod tests {
             free_disk_mb,
             simd: CpuSimd::Avx2,
             llama_build: None,
+            gpu_name: String::new(),
+            amd_windows: false,
         }
     }
 
@@ -405,6 +549,13 @@ mod tests {
         let mid = ids.iter().position(|i| *i == MID).unwrap();
         assert_eq!(ids[mid + 1], MID_DRAFT, "{ids:?}");
         assert_eq!(ids.iter().filter(|i| **i == MID_DRAFT).count(), 1);
+        // The 0.8B drafter three Qwen3.5-vocabulary models share comes once.
+        let shared = "qwen3.5-0.8b-heretic-drafter-q4_k_m";
+        assert_eq!(ids.iter().filter(|i| **i == shared).count(), 1, "{ids:?}");
+        let mut unique = ids.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), ids.len(), "{ids:?}");
         // A projector comes after its chat model, never without it.
         for (at, id) in ids.iter().enumerate() {
             let m = ls::model_by_id(id).unwrap();
@@ -526,5 +677,46 @@ mod tests {
         // A pause or cancel is the user's own stop, not an error on the row.
         assert_eq!(row_error(m, &Outcome::Paused { done: 5 }), None);
         assert_eq!(row_error(m, &Outcome::Cancelled), None);
+    }
+
+    #[test]
+    fn official_builds_rank_above_uncensored_reuploads_and_unsafe_rows_suggest_alternatives() {
+        let rows = rows(&pc(16_384, 500_000), &BenchCache::new(), |_| false);
+        let official_pos = rows
+            .iter()
+            .position(|r| r.model.id == "qwen4-35b-a3b-q4_k_m")
+            .unwrap();
+        let uncensored_pos = rows
+            .iter()
+            .position(|r| r.model.id == "qwen4-35b-a3b-uncensored-q4_k_m")
+            .unwrap();
+        assert!(
+            official_pos < uncensored_pos,
+            "official build ({official_pos}) must rank above uncensored re-upload ({uncensored_pos})"
+        );
+
+        let flash = ls::model_by_id("qwen3.8-flash-next-abliterated-iq4_xs").unwrap();
+        let err = row_error(
+            flash,
+            &Outcome::Unsafe {
+                why: "This model's chat template has invisible or zero-width text.".into(),
+                snippet: Some("...[U+200B]...".into()),
+            },
+        )
+        .unwrap();
+        assert!(err.not_safe);
+        assert_eq!(err.detail, "Not safe, skipped");
+        assert!(!err.message.contains("Blocked:"));
+        assert_eq!(err.snippet.as_deref(), Some("...[U+200B]..."));
+
+        let alt = suggested_alternative_for(flash, &rows, &[flash.id]).unwrap();
+        assert_ne!(alt.id, flash.id);
+
+        // Uncensored Qwen4-35B-A3B has a verified official build of the same model.
+        let uncensored_qwen4 = ls::model_by_id("qwen4-35b-a3b-uncensored-q4_k_m").unwrap();
+        assert_eq!(
+            ls::verified_build_for(uncensored_qwen4).map(|m| m.id),
+            Some("qwen4-35b-a3b-q4_k_m")
+        );
     }
 }

@@ -23,6 +23,15 @@ fn main() {
         Some(nyx_shell::AUTOMATIONS_ARG) => nyx_shell::run_automations(),
         Some(INSTALL_ARG) => finish(nyx_shell::headless_service::install()),
         Some(REMOVE_ARG) => finish(nyx_shell::headless_service::remove()),
+        Some(nyx_shell::fleet_service::FLEET_SERVICE_ARG) => {
+            nyx_shell::fleet_service::run_fleet_service()
+        }
+        Some(nyx_shell::fleet_service::INSTALL_FLEET_ARG) => {
+            finish(nyx_shell::fleet_service::install())
+        }
+        Some(nyx_shell::fleet_service::REMOVE_FLEET_ARG) => {
+            finish(nyx_shell::fleet_service::remove())
+        }
         _ => {}
     }
     nyx_shell::run()
@@ -64,6 +73,9 @@ nyx-agent --autostart  start in the tray (also --agent, --tray)\n  \
 nyx-agent --automations  run scheduled automations with no window\n  \
 nyx-agent --install-automations  keep automations running with the app closed\n  \
 nyx-agent --remove-automations   stop that\n  \
+nyx-agent --fleet-service        keep paired Fleet links connected with no window\n  \
+nyx-agent --install-fleet-service  keep Fleet links running when the app is quit\n  \
+nyx-agent --remove-fleet-service   stop that\n  \
 nyx-agent --version\n\n\
 Headless tools (--mcp-self, bench local, --askpass) are in nyx-hub.\n"
                 ))

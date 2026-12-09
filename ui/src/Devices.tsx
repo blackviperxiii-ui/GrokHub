@@ -1,29 +1,41 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import "./features/settings/Settings.css";
+import "./features/fleet/Fleet.css";
 import {
   approveCompanion,
   forgetAllDevices,
+  forgetDevice,
   getCompanions,
   getDevices,
   getHubJoin,
   getShare,
   joinHub,
   leaveHub,
+  nearbyShares,
   newCompanionCode,
   newShareCode,
   removeCompanion,
   setCompanionAllowed,
+  shareCopyText,
   startCompanions,
   startShare,
   stopCompanions,
   stopShare,
+  syncFleetPeer,
+  unpairSharePeer,
   type Companion,
   type Companions,
   type Devices as Shape,
   type HubJoin,
+  type NearbyShare,
   type PairedBrowser,
+  type RememberedDevice,
   type Share,
 } from "./api";
+import { copyText } from "./features/clipboard/copyText";
+import { FleetLinksCard } from "./features/fleet/FleetLinksCard";
+import { RemoteFleetCard } from "./features/fleet/RemoteFleetCard";
+import { usePoll } from "./features/poll/usePoll";
 import { PageShell } from "./LayoutPrimitives";
 import { PageHead, StatusLine, useNote } from "./ui";
 
@@ -36,9 +48,10 @@ export const OFF_NOTE = "Web access is off, so no browser can use this computer.
 export const NONE_PAIRED = "No browser is paired right now.";
 export const SIGNED_OUT =
   "Signed out every browser. To use this computer again, a browser pairs with the new code in Settings → Web access.";
+export const DEVICE_FORGOTTEN = "Forgot that phone. It must pair again to connect.";
 
 export const SHARE_NOTE =
-  "Share lets another computer running this app pair with this one on your network. It is off until you start it and ends when the app quits.";
+  "Share lets another computer running this app pair with this one on your network. Once paired, connections persist and reconnect automatically.";
 export const SHARE_OFF = "Not sharing. Start share to pair another computer.";
 export const PAIR_STEP = "Open this address on the other computer and enter the code.";
 export const PAIRED_NOTE = "Paired. Make a new code after another computer joins.";
@@ -46,6 +59,21 @@ export const CODE_GONE = "That code stopped working. Make a new one.";
 export const JOIN_NOTE =
   "Join another computer's share to show this one on its Fleet page. Only this computer's CPU, memory and app version are sent, once a minute, on your network.";
 export const JOIN_OFF = "Not joined. Type the address and code the other computer shows under Sharing.";
+export const NEARBY_EMPTY = "No nearby shares found yet. You can still type an address.";
+export const OTHER_NETWORKS = "Other networks";
+export const COPY_SHARE = "Copy";
+export const COPIED_SHARE = "Copied";
+export const COPY_FAILED = "Couldn't copy.";
+
+async function copyWithNote(
+  text: string,
+  copiedLabel: string,
+  onOk: (message: string) => void,
+  onFail: (err: unknown) => void,
+) {
+  if (await copyText(text)) onOk(copiedLabel);
+  else onFail(COPY_FAILED);
+}
 
 /** "Sending to Desk (192.168.1.20:18766)" and how the last send went. */
 export function joinLine(join: HubJoin, now: number): string {
@@ -57,37 +85,61 @@ export function joinLine(join: HubJoin, now: number): string {
 }
 
 /** Devices → Join another computer: pair with its share and send this computer's card. */
-export function JoinCard() {
+export function JoinCard({
+  scanKey = 0,
+  onChanged,
+}: {
+  scanKey?: number;
+  onChanged?: () => void;
+}) {
   const [join, setJoin] = useState<HubJoin | null>(null);
   const [address, setAddress] = useState("");
   const [code, setCode] = useState("");
+  const [cfAccessId, setCfAccessId] = useState("");
+  const [cfAccessSecret, setCfAccessSecret] = useState("");
+  const [nearby, setNearby] = useState<NearbyShare[]>([]);
   const [busy, setBusy] = useState(false);
   const [now, setNow] = useState(() => Date.now());
   const { note, fail, clear } = useNote();
   const genRef = useRef(0);
+  const mountedRef = useRef(false);
+
+  const read = useCallback(() => {
+    const gen = genRef.current;
+    getHubJoin().then(
+      (next) => {
+        if (!mountedRef.current || gen !== genRef.current) return;
+        setJoin(next);
+        setNow(Date.now());
+      },
+      (err) => {
+        if (mountedRef.current && gen === genRef.current) fail(err);
+      },
+    );
+  }, [fail]);
+
+  const scan = useCallback(() => {
+    nearbyShares().then(
+      (list) => {
+        if (mountedRef.current) setNearby(list);
+      },
+      () => {
+        if (mountedRef.current) setNearby([]);
+      },
+    );
+  }, []);
 
   useEffect(() => {
-    let live = true;
-    function read() {
-      const gen = genRef.current;
-      getHubJoin().then(
-        (next) => {
-          if (!live || gen !== genRef.current) return;
-          setJoin(next);
-          setNow(Date.now());
-        },
-        (err) => {
-          if (live && gen === genRef.current) fail(err);
-        },
-      );
-    }
+    mountedRef.current = true;
     read();
-    const timer = window.setInterval(read, REFRESH_MS);
+    scan();
     return () => {
-      live = false;
-      window.clearInterval(timer);
+      mountedRef.current = false;
     };
-  }, [fail]);
+  }, [read, scan, scanKey]);
+
+  usePoll(read, { intervalMs: REFRESH_MS, enabled: Boolean(join?.joined) });
+  usePoll(scan, { intervalMs: REFRESH_MS, enabled: join !== null && !join.joined });
 
   async function step(run: () => Promise<HubJoin>) {
     const gen = ++genRef.current;
@@ -98,7 +150,10 @@ export function JoinCard() {
       setJoin(next);
       setNow(Date.now());
       setCode("");
+      setCfAccessId("");
+      setCfAccessSecret("");
       clear();
+      onChanged?.();
     } catch (err) {
       fail(err);
     } finally {
@@ -106,33 +161,115 @@ export function JoinCard() {
     }
   }
 
+  async function handleSyncNow(hubId: string) {
+    setBusy(true);
+    try {
+      await syncFleetPeer(hubId);
+      setNow(Date.now());
+      clear();
+      read();
+      onChanged?.();
+    } catch (err) {
+      fail(err);
+      onChanged?.();
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const trimmedAddress = address.trim().toLowerCase();
+  const isCloudflareHttps =
+    trimmedAddress.startsWith("https://") &&
+    !/^https:\/\/(\[[^\]]+\]|\d{1,3}(?:\.\d{1,3}){3})(?::\d+)?(?:\/|$)/.test(trimmedAddress) &&
+    !/^https:\/\/[^/:]+\.ts\.net(?::\d+)?(?:\/|$)/.test(trimmedAddress);
+
   return (
     <div className="card device" aria-label="Join">
-      <div className="card-title">Joined computer</div>
+      <div className="fleet-card-head">
+        <div className="card-title">Joined computer</div>
+        {join?.hostGpu && (
+          <span
+            className="fleet-pill fleet-pill--live fleet-pill--gpu"
+            title={`Using ${join.hostGpu.hubName} (${join.hostGpu.tier} · ${join.hostGpu.model})`}
+          >
+            Using Host GPU
+          </span>
+        )}
+      </div>
       <div className="card-status">{join === null ? "Checking…" : joinLine(join, now)}</div>
       {join !== null && !join.joined ? (
         <form
+          className="devices-join-form"
           onSubmit={(e) => {
             e.preventDefault();
-            if (!busy && address.trim() && code.trim()) void step(() => joinHub(address, code));
+            if (!busy && address.trim() && code.trim()) {
+              const cf =
+                isCloudflareHttps && cfAccessId.trim() && cfAccessSecret.trim()
+                  ? { clientId: cfAccessId.trim(), clientSecret: cfAccessSecret.trim() }
+                  : undefined;
+              void step(() => (cf ? joinHub(address, code, cf) : joinHub(address, code)));
+            }
           }}
         >
-          <input
-            aria-label="Other computer's address"
-            placeholder="http://192.168.1.20:18766"
-            value={address}
-            onChange={(e) => setAddress(e.target.value)}
-          />
-          <input
-            aria-label="Other computer's code"
-            placeholder="Code"
-            autoComplete="off"
-            value={code}
-            onChange={(e) => setCode(e.target.value)}
-          />
+          {nearby.length > 0 ? (
+            <ul className="nearby-shares" aria-label="Nearby shares">
+              {nearby.map((share) => (
+                <li key={share.address}>
+                  <button
+                    type="button"
+                    className="quiet nearby-share"
+                    disabled={busy}
+                    onClick={() => setAddress(share.address)}
+                  >
+                    <span className="nearby-share-head">
+                      {share.name}
+                      {share.transport === "tailscale" && <span className="fleet-pill">Tailscale</span>}
+                    </span>
+                    <span className="nearby-share-address">{share.address}</span>
+                  </button>
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <p className="empty nearby-empty">{NEARBY_EMPTY}</p>
+          )}
+          <div className="devices-join-fields">
+            <input
+              aria-label="Other computer's address"
+              placeholder="https://192.168.1.20:18766"
+              value={address}
+              onChange={(e) => setAddress(e.target.value)}
+            />
+            <input
+              aria-label="Other computer's code"
+              placeholder="Code"
+              autoComplete="off"
+              value={code}
+              onChange={(e) => setCode(e.target.value)}
+            />
+          </div>
+          {isCloudflareHttps && (
+            <>
+              <input
+                aria-label="Cloudflare Access Client ID"
+                placeholder="Cloudflare Access Client ID (optional)"
+                autoComplete="off"
+                value={cfAccessId}
+                onChange={(e) => setCfAccessId(e.target.value)}
+              />
+              <input
+                type="password"
+                aria-label="Cloudflare Access Client Secret"
+                placeholder="Cloudflare Access Client Secret (optional)"
+                autoComplete="off"
+                value={cfAccessSecret}
+                onChange={(e) => setCfAccessSecret(e.target.value)}
+              />
+            </>
+          )}
           <StatusLine note={note} />
           <div className="card-buttons">
-            <button type="submit" disabled={busy || !address.trim() || !code.trim()}>
+            <button type="submit" className="primary" disabled={busy || !address.trim() || !code.trim()}>
               {busy ? "Joining…" : "Join"}
             </button>
           </div>
@@ -142,9 +279,19 @@ export function JoinCard() {
           <StatusLine note={note} />
           <div className="card-buttons">
             {join?.joined ? (
-              <button type="button" className="quiet" disabled={busy} onClick={() => void step(leaveHub)}>
-                Leave
-              </button>
+              <>
+                <button
+                  type="button"
+                  className="quiet"
+                  disabled={busy}
+                  onClick={() => void handleSyncNow(join.joined!.hubId)}
+                >
+                  Sync now
+                </button>
+                <button type="button" className="quiet" disabled={busy} onClick={() => void step(leaveHub)}>
+                  Leave
+                </button>
+              </>
             ) : (
               <button type="button" disabled>
                 Join
@@ -251,11 +398,16 @@ export function CompanionRow({
       )}
       <div className="card-buttons">
         {companion.approved ? (
-          <button type="button" disabled={busy || sameSet(picked, saved)} onClick={() => onSave(picked)}>
+          <button
+            type="button"
+            className={sameSet(picked, saved) ? "quiet" : "primary"}
+            disabled={busy || sameSet(picked, saved)}
+            onClick={() => onSave(picked)}
+          >
             Save
           </button>
         ) : (
-          <button type="button" disabled={busy} onClick={() => onSave(picked)}>
+          <button type="button" className="primary" disabled={busy} onClick={() => onSave(picked)}>
             Allow
           </button>
         )}
@@ -272,31 +424,33 @@ export function CompanionsCard() {
   const [view, setView] = useState<Companions | null>(null);
   const [busy, setBusy] = useState(false);
   const [now, setNow] = useState(() => Date.now());
-  const { note, fail, clear } = useNote();
+  const { note, ok, fail, clear } = useNote();
   const genRef = useRef(0);
+  const mountedRef = useRef(false);
+
+  const read = useCallback(() => {
+    const gen = genRef.current;
+    getCompanions().then(
+      (next) => {
+        if (!mountedRef.current || gen !== genRef.current) return;
+        setView(next);
+        setNow(Date.now());
+      },
+      (err) => {
+        if (mountedRef.current && gen === genRef.current) fail(err);
+      },
+    );
+  }, [fail]);
 
   useEffect(() => {
-    let live = true;
-    function read() {
-      const gen = genRef.current;
-      getCompanions().then(
-        (next) => {
-          if (!live || gen !== genRef.current) return;
-          setView(next);
-          setNow(Date.now());
-        },
-        (err) => {
-          if (live && gen === genRef.current) fail(err);
-        },
-      );
-    }
+    mountedRef.current = true;
     read();
-    const timer = window.setInterval(read, COMPANION_REFRESH_MS);
     return () => {
-      live = false;
-      window.clearInterval(timer);
+      mountedRef.current = false;
     };
-  }, [fail]);
+  }, [read]);
+
+  usePoll(read, { intervalMs: COMPANION_REFRESH_MS, enabled: Boolean(view?.on) });
 
   async function step(run: () => Promise<Companions>) {
     const gen = ++genRef.current;
@@ -323,11 +477,33 @@ export function CompanionsCard() {
         </div>
         {view?.on && view.code && (
           <>
-            <p className="device-code" aria-label="Companion pairing code">
-              {view.code}
-            </p>
+            <div className="device-copy-row">
+              <p className="device-code" aria-label="Companion pairing code">
+                {view.code}
+              </p>
+              <button
+                type="button"
+                className="quiet"
+                aria-label="Copy companion pairing code"
+                disabled={busy}
+                onClick={() => void copyWithNote(view.code, "Copied pairing code.", ok, fail)}
+              >
+                {COPY_SHARE}
+              </button>
+            </div>
             <div className="card-detail-line">{COMPANION_STEP}</div>
-            <code className="card-detail-line">{pairCommand(view)}</code>
+            <div className="device-copy-row">
+              <code className="card-detail-line">{pairCommand(view)}</code>
+              <button
+                type="button"
+                className="quiet"
+                aria-label="Copy pairing command"
+                disabled={busy}
+                onClick={() => void copyWithNote(pairCommand(view), "Copied pairing command.", ok, fail)}
+              >
+                {COPY_SHARE}
+              </button>
+            </div>
           </>
         )}
         <StatusLine note={note} />
@@ -342,7 +518,7 @@ export function CompanionsCard() {
               </button>
             </>
           ) : (
-            <button type="button" disabled={busy || view === null} onClick={() => void step(startCompanions)}>
+            <button type="button" className="primary" disabled={busy || view === null} onClick={() => void step(startCompanions)}>
               Start companions
             </button>
           )}
@@ -392,11 +568,13 @@ export function Devices({
   onOpenWebAccess,
   onRun,
 }: {
-  onOpenWebAccess: () => void;
+  onOpenWebAccess?: () => void;
   onRun?: (text: string) => void;
 }) {
   const [share, setShare] = useState<Share | null>(null);
   const [task, setTask] = useState("");
+  const [scanKey, setScanKey] = useState(0);
+  const [linksKey, setLinksKey] = useState(0);
   const [devices, setDevices] = useState<Shape | null>(null);
   const { note, ok, fail, clear } = useNote();
   const [devicesError, setDevicesError] = useState(false);
@@ -406,60 +584,54 @@ export function Devices({
   const [now, setNow] = useState(() => Date.now());
   const devicesGenRef = useRef(0);
   const shareGenRef = useRef(0);
+  const mountedRef = useRef(false);
 
-  useEffect(() => {
-    let live = true;
-    function read() {
-      const gen = devicesGenRef.current;
-      getDevices().then(
-        (next) => {
-          if (!live || gen !== devicesGenRef.current) return;
-          setDevices(next);
-          setDevicesError(false);
-          setNow(Date.now());
-        },
-        (err) => {
-          if (live && gen === devicesGenRef.current) {
-            setDevicesError(true);
-            fail(err);
-          }
-        },
-      );
-    }
-    read();
-    const timer = window.setInterval(read, REFRESH_MS);
-    return () => {
-      live = false;
-      window.clearInterval(timer);
-    };
+  const readDevices = useCallback(() => {
+    const gen = devicesGenRef.current;
+    getDevices().then(
+      (next) => {
+        if (!mountedRef.current || gen !== devicesGenRef.current) return;
+        setDevices(next);
+        setDevicesError(false);
+        setNow(Date.now());
+      },
+      (err) => {
+        if (mountedRef.current && gen === devicesGenRef.current) {
+          setDevicesError(true);
+          fail(err);
+        }
+      },
+    );
+  }, [fail]);
+
+  const readShare = useCallback(() => {
+    const gen = shareGenRef.current;
+    getShare().then(
+      (next) => {
+        if (!mountedRef.current || gen !== shareGenRef.current) return;
+        setShare(next);
+        setShareError(false);
+      },
+      (err) => {
+        if (mountedRef.current && gen === shareGenRef.current) {
+          setShareError(true);
+          fail(err);
+        }
+      },
+    );
   }, [fail]);
 
   useEffect(() => {
-    let live = true;
-    function read() {
-      const gen = shareGenRef.current;
-      getShare().then(
-        (next) => {
-          if (live && gen === shareGenRef.current) {
-            setShare(next);
-            setShareError(false);
-          }
-        },
-        (err) => {
-          if (live && gen === shareGenRef.current) {
-            setShareError(true);
-            fail(err);
-          }
-        },
-      );
-    }
-    read();
-    const timer = window.setInterval(read, REFRESH_MS);
+    mountedRef.current = true;
+    readDevices();
+    readShare();
     return () => {
-      live = false;
-      window.clearInterval(timer);
+      mountedRef.current = false;
     };
-  }, [fail]);
+  }, [readDevices, readShare]);
+
+  usePoll(readDevices, { intervalMs: REFRESH_MS, enabled: Boolean(devices?.on) });
+  usePoll(readShare, { intervalMs: REFRESH_MS, enabled: Boolean(share?.on) });
 
   async function retryLoad() {
     setRetrying(true);
@@ -530,6 +702,21 @@ export function Devices({
     }
   }
 
+  async function forgetOne(phone: RememberedDevice) {
+    const gen = ++devicesGenRef.current;
+    setBusy(true);
+    try {
+      const next = await forgetDevice(phone.id);
+      if (gen !== devicesGenRef.current) return;
+      setDevices(next);
+      ok(DEVICE_FORGOTTEN);
+    } catch (err) {
+      fail(err);
+    } finally {
+      setBusy(false);
+    }
+  }
+
   return (
     <PageShell className="devices" aria-label="Devices">
       <PageHead title="Devices" />
@@ -541,29 +728,26 @@ export function Devices({
           </button>
         </div>
       )}
-      <div className="devices-overview">
-        <div className="card device" aria-label="This computer">
-          <div className="card-title">{devices?.computer ?? "This computer"}</div>
-          <div className="card-status">This computer</div>
-          {devices?.on && devices.lan && <div className="card-detail-line">{devices.lan}</div>}
-        </div>
-        <div className="card device" aria-label="Web access">
-          <div className="card-title">Web access</div>
-          <div className="card-status">
-            {devices === null ? (devicesError ? "Couldn't load" : "Checking…") : devices.on ? "On" : "Off"}
-          </div>
-          <div className="card-buttons">
-            <button type="button" className="quiet" onClick={onOpenWebAccess}>
-              Open Web access settings
-            </button>
-          </div>
-        </div>
-      </div>
       <section className="devices-section" aria-label="Share with another computer">
-        <h2>Share with another computer</h2>
+        <div className="devices-section-head">
+          <h2>Share with another computer</h2>
+          {share && (
+            <span className="fleet-section-meta">
+              {share.on ? `${share.peers.length} paired` : "Off"}
+            </span>
+          )}
+        </div>
         <p className="note">{SHARE_NOTE}</p>
         <div className="card device" aria-label="Share">
-          <div className="card-title">Sharing</div>
+          <div className="fleet-card-head">
+            <div className="card-title">Sharing</div>
+            {share && (
+              <span className={`fleet-pill${share.on ? " fleet-pill--live" : ""}`}>
+                <span className="fleet-dot" aria-hidden="true" />
+                {share.on ? "Active" : "Off"}
+              </span>
+            )}
+          </div>
           <div className="card-status">
             {share === null
               ? shareError
@@ -575,10 +759,54 @@ export function Devices({
           </div>
           {share?.on && share.code && (
             <>
-              <p className="device-code" aria-label="Pairing code">
-                {share.code}
-              </p>
-              <div className="card-detail-line">{`${PAIR_STEP} ${share.address}`}</div>
+              <p className="note">{PAIR_STEP}</p>
+              <div className="share-join" aria-label="Join details">
+                <div className="device-copy-row">
+                  <p className="share-address" aria-label="Join address">
+                    {share.address}
+                  </p>
+                  {share.address && (
+                    <button
+                      type="button"
+                      className="quiet"
+                      aria-label="Copy address"
+                      disabled={busy}
+                      onClick={() => void copyWithNote(share.address, "Copied address.", ok, fail)}
+                    >
+                      {COPY_SHARE}
+                    </button>
+                  )}
+                </div>
+                <div className="device-copy-row">
+                  <p className="device-code" aria-label="Pairing code">
+                    {share.code}
+                  </p>
+                  <button
+                    type="button"
+                    className="quiet"
+                    aria-label="Copy pairing code"
+                    disabled={busy}
+                    onClick={() => void copyWithNote(share.code, "Copied pairing code.", ok, fail)}
+                  >
+                    {COPY_SHARE}
+                  </button>
+                </div>
+              </div>
+              {(share.otherNetworks.length > 0 || share.tunnelUrl) && (
+                <div className="other-networks" aria-label={OTHER_NETWORKS}>
+                  <div className="card-detail-line">{OTHER_NETWORKS}</div>
+                  <ul>
+                    {share.otherNetworks.map((net) => (
+                      <li key={net.address}>
+                        {net.label}: {net.address}
+                      </li>
+                    ))}
+                    {share.tunnelUrl && (
+                      <li key={share.tunnelUrl}>Cloudflare Tunnel: {share.tunnelUrl}</li>
+                    )}
+                  </ul>
+                </div>
+              )}
             </>
           )}
           {share?.on && !share.code && (
@@ -587,6 +815,18 @@ export function Devices({
           <div className="card-buttons">
             {share?.on ? (
               <>
+                {share.code && share.address && (
+                  <button
+                    type="button"
+                    className="quiet"
+                    disabled={busy}
+                    onClick={() =>
+                      void copyWithNote(shareCopyText(share.address, share.code), COPIED_SHARE, ok, fail)
+                    }
+                  >
+                    {COPY_SHARE}
+                  </button>
+                )}
                 <button type="button" className="quiet" disabled={busy} onClick={() => void shareStep(newShareCode)}>
                   New code
                 </button>
@@ -595,7 +835,7 @@ export function Devices({
                 </button>
               </>
             ) : (
-              <button type="button" disabled={busy || share === null} onClick={() => void shareStep(startShare)}>
+              <button type="button" className="primary" disabled={busy || share === null} onClick={() => void shareStep(startShare)}>
                 Start share
               </button>
             )}
@@ -605,9 +845,28 @@ export function Devices({
           <ul className="rows" aria-label="Paired computers">
             {share.peers.map((peer) => (
               <li key={peer.id} className="card device">
-                <div className="card-title">{peer.name}</div>
+                <div className="fleet-card-head">
+                  <div className="card-title">{peer.name}</div>
+                  <span
+                    className={peer.online ? "fleet-pill fleet-pill--live" : "fleet-pill"}
+                    aria-label={peer.online ? `${peer.name} connected` : `${peer.name} offline`}
+                  >
+                    <span className="fleet-dot" aria-hidden="true" />
+                    {peer.online ? "Online" : "Offline"}
+                  </span>
+                </div>
                 <div className="card-status">
                   {peer.lastSeen > 0 ? `Last used ${ago(peer.lastSeen, now)}` : "Paired, not used yet"}
+                </div>
+                <div className="card-buttons">
+                  <button
+                    type="button"
+                    className="quiet"
+                    disabled={busy}
+                    onClick={() => void shareStep(() => unpairSharePeer(peer.id))}
+                  >
+                    Unpair
+                  </button>
                 </div>
               </li>
             ))}
@@ -615,36 +874,80 @@ export function Devices({
         )}
       </section>
       <section className="devices-section" aria-label="Join another computer">
-        <h2>Join another computer</h2>
-        <p className="note">{JOIN_NOTE}</p>
-        <JoinCard />
-      </section>
-      <section className="devices-section" aria-label="Companions section">
-        <h2>Companions</h2>
-        <p className="note">{COMPANIONS_NOTE}</p>
-        <CompanionsCard />
-      </section>
-      <section className="devices-section" aria-label="Run a task on this PC">
-        <h2>Run a task on this PC</h2>
-        <p className="note">{RUN_NOTE}</p>
-        <textarea
-          aria-label="Task for this PC"
-          rows={3}
-          placeholder="What should this computer do?"
-          value={task}
-          onChange={(e) => setTask(e.target.value)}
-        />
-        <div className="card-buttons">
-          <button type="button" disabled={!task.trim() || !onRun} onClick={runHere}>
-            Run it here
-          </button>
+        <div className="devices-section-head">
+          <h2>Join another computer</h2>
         </div>
+        <p className="note">{JOIN_NOTE}</p>
+        <RemoteFleetCard
+          onChanged={() => {
+            setScanKey((k) => k + 1);
+            void getShare().then(setShare, () => {});
+          }}
+        />
+        <JoinCard scanKey={scanKey} onChanged={() => setLinksKey((k) => k + 1)} />
+        <FleetLinksCard refreshKey={scanKey + linksKey} />
       </section>
+      <div className="devices-overview">
+        <div className="card device" aria-label="This computer">
+          <div className="card-title">{devices?.computer ?? "This computer"}</div>
+          <div className="card-status">This computer</div>
+          {devices?.on && devices.lan && <div className="card-detail-line">{devices.lan}</div>}
+        </div>
+        <div className="card device" aria-label="Web access">
+          <div className="card-title">Web access</div>
+          <div className="card-status">
+            {devices === null ? (devicesError ? "Couldn't load" : "Checking…") : devices.on ? "On" : "Off"}
+          </div>
+          {onOpenWebAccess && (
+            <div className="card-buttons">
+              <button type="button" className="quiet" onClick={onOpenWebAccess}>
+                Open Web access settings
+              </button>
+            </div>
+          )}
+        </div>
+      </div>
       <section className="devices-section" aria-label="Paired browsers section">
-        <h2>Paired browsers</h2>
+        <div className="devices-section-head">
+          <h2>Paired browsers</h2>
+          {devices && (
+            <span className="fleet-section-meta">
+              {devices.browsers.length + (devices.remembered?.length ?? 0)} active
+            </span>
+          )}
+        </div>
         <p className="note">{DEVICES_NOTE}</p>
-        {devices && !devices.on && <p className="empty">{OFF_NOTE}</p>}
-        {devices?.on && devices.browsers.length === 0 && <p className="empty">{NONE_PAIRED}</p>}
+        {devices && !devices.on && (devices.remembered?.length ?? 0) === 0 && (
+          <p className="empty">{OFF_NOTE}</p>
+        )}
+        {devices?.on && devices.browsers.length === 0 && (devices.remembered?.length ?? 0) === 0 && (
+          <p className="empty">{NONE_PAIRED}</p>
+        )}
+        {(devices?.remembered?.length ?? 0) > 0 && (
+          <ul className="rows" aria-label="Remembered phones">
+            {devices!.remembered!.map((phone) => (
+              <li key={phone.id} className="card device">
+                <div className="device-remembered-row">
+                  <div>
+                    <div className="card-title">{phone.name}</div>
+                    <div className="card-status">
+                      Remembered · Paired {ago(phone.pairedAt, now)} · Last used{" "}
+                      {ago(phone.lastUsed, now)}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="quiet"
+                    disabled={busy}
+                    onClick={() => void forgetOne(phone)}
+                  >
+                    Forget
+                  </button>
+                </div>
+              </li>
+            ))}
+          </ul>
+        )}
         {devices?.on && devices.browsers.length > 0 && (
           <ul className="rows" aria-label="Paired browsers">
             {devices.browsers.map((browser, i) => (
@@ -659,13 +962,39 @@ export function Devices({
           <button
             type="button"
             className="danger"
-            disabled={busy || !devices?.on}
+            disabled={busy || (!devices?.on && (devices?.remembered?.length ?? 0) === 0)}
             onClick={() => void signOutAll()}
           >
             {busy ? "Signing out…" : "Sign out all browsers"}
           </button>
         </div>
       </section>
+      <details className="devices-more" aria-label="More">
+        <summary>More</summary>
+        <div className="devices-more-body">
+          <section className="devices-section" aria-label="Companions section">
+            <h2>Companions</h2>
+            <p className="note">{COMPANIONS_NOTE}</p>
+            <CompanionsCard />
+          </section>
+          <section className="devices-section" aria-label="Run a task on this PC">
+            <h2>Run a task on this PC</h2>
+            <p className="note">{RUN_NOTE}</p>
+            <textarea
+              aria-label="Task for this PC"
+              rows={3}
+              placeholder="What should this computer do?"
+              value={task}
+              onChange={(e) => setTask(e.target.value)}
+            />
+            <div className="card-buttons">
+              <button type="button" className="primary" disabled={!task.trim() || !onRun} onClick={runHere}>
+                Run it here
+              </button>
+            </div>
+          </section>
+        </div>
+      </details>
     </PageShell>
   );
 }

@@ -34,6 +34,8 @@ const READONLY: &[&str] = &[
     // Saves only the user's own answer; the gate never reads it.
     "preference",
     "diagnose",
+    "restore_point",
+    "repair_step",
     "local_ai_status",
     "models_check",
     "session_search",
@@ -41,6 +43,7 @@ const READONLY: &[&str] = &[
     "mods_detail",
     "mods_installed",
     "home_list_entities",
+    "home_list_devices",
     "home_get_state",
     "home_list_services",
     // Checks a panel spec for the chat to draw; only on with generative UI.
@@ -59,6 +62,17 @@ const CONTROL: &[&str] = &[
     "local_ai_selftest",
     "mods_prepare_install",
     "home_call_service",
+    "home_set_power",
+    "home_set_level",
+    "home_set_color",
+    "home_set_temperature",
+    "home_unlock",
+    "home_lock",
+    "home_open_cover",
+    "home_close_cover",
+    "home_arm",
+    "home_disarm",
+    "home_run_scene",
     "spawn_subagent",
     "send_subagent_message",
     "merge_subagent_work",
@@ -72,6 +86,9 @@ const CONTROL: &[&str] = &[
     // holds it (see `decide_with`); anywhere else it is a soft step like a
     // command.
     "run_tool_script",
+    // Apply / undo a diagnose fix plan (attended, system_state).
+    "repair_apply",
+    "repair_undo",
 ];
 const DESKTOP: &[&str] = &[
     "screenshot",
@@ -514,6 +531,16 @@ pub fn class_of(
     workspace: &Path,
     policy: Option<&crate::perm::Policy>,
 ) -> Class {
+    // Physical access asks inside the tool; routines and auto-review never
+    // pre-consent to it.
+    if crate::harness::hard_class(name, arguments) == Some(crate::harness::HardClass::PhysicalAccess)
+    {
+        return Class::Refused(format!(
+            "hard-class {}: {} — asks the person in the tool; routines cannot pre-consent",
+            crate::harness::HardClass::PhysicalAccess.as_str(),
+            crate::harness::HardClass::PhysicalAccess.label()
+        ));
+    }
     let present = Gate {
         mode: PermMode::Auto,
         attended: true,
@@ -1072,6 +1099,45 @@ mod tests {
             ),
             Decision::Run
         );
+    }
+
+    /// A task moved to this computer's model after an online refusal keeps
+    /// every rail: the gate reads the step, never which model wrote it.
+    #[test]
+    fn a_refused_task_on_the_local_model_still_hits_the_send_rail_and_hard_floor() {
+        let _local = crate::route::live::StepOnDeviceForTests::set(true);
+        crate::route::refusal_retry::hold("gate-refusal-local");
+        assert!(crate::route::refusal_retry::held("gate-refusal-local"));
+        let always = gate(PermMode::Always, false, true, true);
+        assert_eq!(
+            decide_with(&always, "hard_send_stub", "{}", true, None, Path::new("."), None),
+            Decision::Refuse("send rail: this send goes out where Nyx Agent can't hold it for Undo, count it or check its recipient; send it with a connector's send tool".into())
+        );
+        assert_eq!(
+            decide_with(
+                &always,
+                "drive__delete_file",
+                "{}",
+                true,
+                None,
+                Path::new("."),
+                None
+            ),
+            Decision::Refuse(crate::harness::BACKUP_RAIL.into())
+        );
+        assert_eq!(
+            decide_with(
+                &always,
+                "run_terminal_command",
+                r#"{"command":"rm -rf /"}"#,
+                true,
+                None,
+                Path::new("."),
+                None,
+            ),
+            Decision::Refuse("hard floor: rm -rf /".into())
+        );
+        crate::route::refusal_retry::release("gate-refusal-local");
     }
 
     #[test]

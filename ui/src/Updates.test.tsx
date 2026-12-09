@@ -1,15 +1,20 @@
 import { act, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { UpdateChannel, UpdateView } from "./api";
+import type { ShellUpdatePhase, UpdateChannel, UpdateView } from "./api";
+import { RESTART } from "./features/shell-update/phase";
 
 const api = vi.hoisted(() => ({
   getUpdateStatus: vi.fn<() => Promise<UpdateView>>(),
   setUpdateChannel: vi.fn<(channel: UpdateChannel) => Promise<UpdateView>>(),
   checkShellUpdate: vi.fn<() => Promise<UpdateView>>(),
   installShellUpdate: vi.fn<() => Promise<void>>(),
+  restartShellUpdate: vi.fn<() => Promise<void>>(),
+  getShellUpdatePhase: vi.fn<() => Promise<ShellUpdatePhase>>(),
   onUpdateAvailable: vi.fn<(handler: (view: UpdateView) => void) => Promise<() => void>>(),
+  onShellUpdateProgress: vi.fn<(handler: (phase: ShellUpdatePhase) => void) => Promise<() => void>>(),
   handler: null as ((view: UpdateView) => void) | null,
+  progress: null as ((phase: ShellUpdatePhase) => void) | null,
 }));
 
 vi.mock("./api", () => api);
@@ -33,12 +38,20 @@ describe("Updates", () => {
       api.setUpdateChannel,
       api.checkShellUpdate,
       api.installShellUpdate,
+      api.restartShellUpdate,
+      api.getShellUpdatePhase,
       api.onUpdateAvailable,
+      api.onShellUpdateProgress,
     ]) {
       fn.mockReset();
     }
+    api.getShellUpdatePhase.mockResolvedValue({ kind: "idle" });
     api.onUpdateAvailable.mockImplementation(async (handler) => {
       api.handler = handler;
+      return () => {};
+    });
+    api.onShellUpdateProgress.mockImplementation(async (handler) => {
+      api.progress = handler;
       return () => {};
     });
   });
@@ -63,16 +76,22 @@ describe("Updates", () => {
     expect(await screen.findByRole("radio", { name: "Beta" })).toBeChecked();
   });
 
-  it("checks, offers the found version and installs it on a click", async () => {
+  it("checks, downloads the found version, and restarts only on a later tap", async () => {
     api.getUpdateStatus.mockResolvedValue(BETA);
     api.checkShellUpdate.mockResolvedValue({ ...BETA, available: "3.5.0-beta.48" });
     api.installShellUpdate.mockResolvedValue();
+    api.restartShellUpdate.mockResolvedValue();
     render(<Updates />);
     await userEvent.click(await screen.findByRole("button", { name: "Check now" }));
-    const install = await screen.findByRole("button", { name: "Install 3.5.0-beta.48 and restart" });
+    const download = await screen.findByRole("button", { name: "Download 3.5.0-beta.48" });
     expect(api.installShellUpdate).not.toHaveBeenCalled();
-    await userEvent.click(install);
+    await userEvent.click(download);
     expect(api.installShellUpdate).toHaveBeenCalledTimes(1);
+    expect(api.restartShellUpdate).not.toHaveBeenCalled();
+
+    act(() => api.progress?.({ kind: "ready", version: "3.5.0-beta.48" }));
+    await userEvent.click(await screen.findByRole("button", { name: RESTART }));
+    expect(api.restartShellUpdate).toHaveBeenCalledTimes(1);
   });
 
   it("says so when there's nothing newer", async () => {
@@ -83,12 +102,12 @@ describe("Updates", () => {
     expect(await screen.findByRole("status")).toHaveTextContent(UP_TO_DATE);
   });
 
-  it("shows a background find without installing it", async () => {
+  it("shows a background find without downloading it", async () => {
     api.getUpdateStatus.mockResolvedValue(BETA);
     render(<Updates />);
     await screen.findByRole("button", { name: "Check now" });
     act(() => api.handler?.({ ...BETA, available: "3.5.0-beta.49" }));
-    expect(screen.getByRole("button", { name: "Install 3.5.0-beta.49 and restart" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Download 3.5.0-beta.49" })).toBeInTheDocument();
     expect(api.installShellUpdate).not.toHaveBeenCalled();
   });
 

@@ -1,7 +1,7 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { NyxDesk } from "./NyxDesk";
-import "./styles.css";
+import "./nyx-desk.css";
 
 const root = document.getElementById("root");
 if (root) {

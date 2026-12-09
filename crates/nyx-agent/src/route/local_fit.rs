@@ -15,8 +15,9 @@
 //! 4. AGENTS.md: at most a quarter of the window, cut at a line, saying so.
 //! 5. History: keep the newest whole turns that fit, and say earlier turns
 //!    were left out.
-//! 6. Still too big: the spare core tools go ([`SPARE_TOOLS`]), then
-//!    AGENTS.md gives way.
+//! 6. Still too big: the spare core tools go ([`SPARE_TOOLS`], including
+//!    `web_fetch` last), then remaining tool schemas shrink to required
+//!    fields, then AGENTS.md gives way.
 //!
 //! The saved chat is never changed; only the request sent to the device is.
 //!
@@ -47,8 +48,17 @@ pub const CORE_TOOLS: &[&str] = &[
 ];
 
 /// Core tools that go, in this order, when nothing else is left to cut:
-/// the background-output reader, then the finders the shell also covers.
-pub const SPARE_TOOLS: &[&str] = &["get_command_or_subagent_output", "glob", "grep", "list_dir"];
+/// the background-output reader, then the finders the shell also covers,
+/// then `web_fetch` (still reachable through `tool_search` + `load_tool_schema`).
+/// `web_search` stays offered so a talk turn is never told it can search
+/// without the tool in the list.
+pub const SPARE_TOOLS: &[&str] = &[
+    "get_command_or_subagent_output",
+    "glob",
+    "grep",
+    "list_dir",
+    "web_fetch",
+];
 
 /// System sections that are guidance, not safety, dropped in this order.
 /// The Code tab's always-on skills (about 10k tokens) go last, so they stay
@@ -252,6 +262,22 @@ fn fit_from(
         out.tools.retain(|t| t["name"].as_str() != Some(name));
         done.tools_cut |= out.tools.len() < before;
         s.spare = s.spare.max(i + 1);
+    }
+    // Chat file-tool schemas grew past a bare 4k fit by a couple of tokens
+    // once SPARE_TOOLS are gone; shrink those schemas the way a kept picture
+    // tool already is. Leave `tool_search` / `load_tool_schema` / `web_search`
+    // alone so deferred tools stay reachable and talk turns keep the lookup.
+    if !fits(&out) {
+        const TRIM: &[&str] = &["read_file", "write", "search_replace", "run_terminal_command"];
+        for t in out.tools.iter_mut() {
+            if t["name"]
+                .as_str()
+                .is_some_and(|name| TRIM.contains(&name))
+            {
+                required_only(t);
+            }
+        }
+        done.tools_cut = true;
     }
     let over = request_tokens(&out).saturating_sub(budget);
     if over > 0 {

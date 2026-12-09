@@ -1,5 +1,6 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { getGoals, goalAct, type FollowUp, type GoalAct, type GoalBoard, type GoalCard, type YourWeek } from "./api";
+import { errorText } from "./errorText";
 import { StatusLine, useNote } from "./ui";
 
 export const ADD_HINT = "What do you want to do?";
@@ -12,6 +13,11 @@ export const TRY_AGAIN = "Try again";
 /** The line after a Drop; its Undo puts the goal back with its progress. */
 export function droppedLine(title: string): string {
   return `Dropped ${title}.`;
+}
+
+/** The line after Done; its Undo puts the finished goal back on the board. */
+export function finishedLine(title: string): string {
+  return `Finished ${title}.`;
 }
 
 function Bar({ frac, label }: { frac: number; label: string }) {
@@ -40,25 +46,27 @@ export const ASK_TRACKED = "Tracking it. It's on Objectives under My goals.";
  * now hides it for 30 days. Left alone, it waits in the suggested tray. */
 export function GoalAsk({ id, title, onDone }: { id: string; title: string; onDone: () => void }) {
   const [busy, setBusy] = useState(false);
-  const [said, setSaid] = useState<string | null>(null);
+  const [tracked, setTracked] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   async function press(act: "track" | "notNow") {
     setBusy(true);
+    setError(null);
     try {
       await goalAct([{ act, id }]);
-      if (act === "track") setSaid(ASK_TRACKED);
+      if (act === "track") setTracked(true);
       else onDone();
     } catch (err) {
-      setSaid(String(err));
+      setError(errorText(err));
     } finally {
       setBusy(false);
     }
   }
 
-  if (said) {
+  if (tracked) {
     return (
       <p className="goal-ask home-muted" role="status">
-        {said}
+        {ASK_TRACKED}
       </p>
     );
   }
@@ -73,6 +81,11 @@ export function GoalAsk({ id, title, onDone }: { id: string; title: string; onDo
       <button type="button" className="quiet" disabled={busy} onClick={() => void press("notNow")}>
         Not now
       </button>
+      {error && (
+        <span className="note status--error" role="status">
+          {error}
+        </span>
+      )}
     </div>
   );
 }
@@ -132,7 +145,7 @@ export function Goals({ onChange, onAsk }: { onChange?: () => void; onAsk?: (tex
   const [board, setBoard] = useState<GoalBoard | null>(null);
   const [draft, setDraft] = useState("");
   const { note, ok, fail, clear } = useNote();
-  const [dropped, setDropped] = useState<GoalCard | null>(null);
+  const [undo, setUndo] = useState<{ goal: GoalCard; kind: "done" | "drop" } | null>(null);
   const [busy, setBusy] = useState(false);
 
   function load() {
@@ -144,14 +157,14 @@ export function Goals({ onChange, onAsk }: { onChange?: () => void; onAsk?: (tex
     getGoals().then(setBoard, fail);
   }, [fail]);
 
-  async function press(acts: GoalAct[], dropping?: GoalCard) {
+  async function press(acts: GoalAct[], undoing?: { goal: GoalCard; kind: "done" | "drop" }) {
     setBusy(true);
     try {
       const saved = await goalAct(acts);
       setBoard(saved.board);
       if (saved.note) fail(saved.note);
       else ok(null);
-      setDropped(dropping && !saved.note ? dropping : null);
+      setUndo(undoing && !saved.note ? undoing : null);
       if (!saved.note && acts.some((a) => a.act === "add")) setDraft("");
       onChange?.();
     } catch (err) {
@@ -216,10 +229,10 @@ export function Goals({ onChange, onAsk }: { onChange?: () => void; onAsk?: (tex
           </button>
         </form>
         <StatusLine note={note} className="note" />
-        {dropped && (
+        {undo && (
           <p className="note" role="status">
-            {droppedLine(dropped.title)}{" "}
-            <button type="button" className="quiet" disabled={busy} onClick={() => void press([{ act: "restore", id: dropped.id }])}>
+            {undo.kind === "done" ? finishedLine(undo.goal.title) : droppedLine(undo.goal.title)}{" "}
+            <button type="button" className="quiet" disabled={busy} onClick={() => void press([{ act: "restore", id: undo.goal.id }])}>
               Undo
             </button>
           </p>
@@ -248,7 +261,7 @@ export function Goals({ onChange, onAsk }: { onChange?: () => void; onAsk?: (tex
                     className="quiet"
                     disabled={busy}
                     aria-label={`Done: ${g.title}`}
-                    onClick={() => void press([{ act: "done", id: g.id }])}
+                    onClick={() => void press([{ act: "done", id: g.id }], { goal: g, kind: "done" })}
                   >
                     Done
                   </button>
@@ -257,7 +270,7 @@ export function Goals({ onChange, onAsk }: { onChange?: () => void; onAsk?: (tex
                     className="quiet"
                     disabled={busy}
                     aria-label={`Drop: ${g.title}`}
-                    onClick={() => void press([{ act: "drop", id: g.id }], g)}
+                    onClick={() => void press([{ act: "drop", id: g.id }], { goal: g, kind: "drop" })}
                   >
                     Drop
                   </button>

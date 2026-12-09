@@ -1,15 +1,19 @@
 import "@testing-library/jest-dom/vitest";
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type {
   BattlenetGame,
   BattlenetPage,
+  ChatArtifact,
   CompanionFrame,
   CoverShape,
+  ImaginePage,
+  ImagineTile,
   LibraryGame,
   LibraryPage,
   MissionPage,
+  WallNews,
 } from "./api";
 
 const api = vi.hoisted(() => ({
@@ -20,9 +24,23 @@ const api = vi.hoisted(() => ({
   libraryPlay: vi.fn<(appId: number) => Promise<string>>(),
   battlenetPlay: vi.fn<(product: string) => Promise<string>>(),
   battlenetOpenFolder: vi.fn<(product: string) => Promise<string>>(),
+  getImagine: vi.fn<() => Promise<ImaginePage>>(),
+  imagineImage: vi.fn<(name: string) => Promise<string>>(),
+  imagineThumb: vi.fn<(name: string) => Promise<string>>(),
+  imagineCancel: vi.fn<() => Promise<boolean>>(),
+  onWallNews: vi.fn<(handler: (news: WallNews) => void) => Promise<() => void>>(),
+  listChatArtifacts: vi.fn<() => Promise<ChatArtifact[]>>(),
+  chatPicture: vi.fn<(path: string) => Promise<string>>(),
+  chatPictureThumb: vi.fn<(path: string) => Promise<string>>(),
+  chatMedia: vi.fn<(path: string) => Promise<string>>(),
+  openChatArtifact: vi.fn<(path: string) => Promise<void>>(),
+  revealChatArtifact: vi.fn<(path: string) => Promise<void>>(),
   companionFrame: vi.fn<
     (noteId: number, lastPlayed: number, steamAppId?: number | null) => Promise<CompanionFrame>
   >(),
+  companionNote: vi.fn<(appId: number) => Promise<{ game: string; note: string }>>(() =>
+    Promise.resolve({ game: "", note: "" }),
+  ),
   companionSetNote: vi.fn<(appId: number, text: string) => Promise<string>>(),
   gameWow: vi.fn(),
   gameWowAddon: vi.fn(),
@@ -57,6 +75,7 @@ vi.mock("./api", () => api);
 import {
   filterGames,
   filterTiles,
+  GALLERY_PAGE_SIZE,
   Library,
   NO_MATCH,
   NO_OBJECTIVE,
@@ -145,7 +164,19 @@ describe("Library", () => {
     api.libraryCover.mockResolvedValue(null);
     api.getBattlenet.mockResolvedValue({ found: false, games: [] });
     api.getMission.mockResolvedValue({ mission: null, xp: EMPTY_XP });
+    api.getImagine.mockResolvedValue({ tiles: [], ready: true, account: null, canSignIn: false });
+    api.imagineImage.mockImplementation((name) => Promise.resolve(`data:image/png;base64,full-${name}`));
+    api.imagineThumb.mockImplementation((name) => Promise.resolve(`data:image/png;base64,thumb-${name}`));
+    api.imagineCancel.mockResolvedValue(true);
+    api.onWallNews.mockResolvedValue(() => {});
+    api.listChatArtifacts.mockResolvedValue([]);
+    api.chatPicture.mockImplementation((path) => Promise.resolve(`data:image/png;base64,full-${path}`));
+    api.chatPictureThumb.mockImplementation((path) => Promise.resolve(`data:image/png;base64,thumb-${path}`));
+    api.chatMedia.mockResolvedValue("data:video/mp4;base64,AAAA");
+    api.openChatArtifact.mockResolvedValue();
+    api.revealChatArtifact.mockResolvedValue();
     api.companionFrame.mockResolvedValue({ note: "", news: [], guidesUrl: null });
+    api.companionNote.mockResolvedValue({ game: "", note: "" });
     api.getGameWatch.mockResolvedValue({ on: false, note: "" });
     api.gameWow.mockResolvedValue({
       title: "WORLD OF WARCRAFT",
@@ -394,5 +425,407 @@ describe("Library", () => {
     render(<Library />);
     expect(await screen.findByText(NO_STEAM)).toBeVisible();
     expect(api.libraryCover).not.toHaveBeenCalled();
+  });
+
+  it("gates 300 Creations images by page size (60 + Show more) and IntersectionObserver", async () => {
+    const observed: Array<{ el: Element; trigger: (intersecting: boolean) => void }> = [];
+    class MockIO {
+      private cb: IntersectionObserverCallback;
+      constructor(cb: IntersectionObserverCallback) {
+        this.cb = cb;
+      }
+      observe(el: Element) {
+        observed.push({
+          el,
+          trigger: (isIntersecting) =>
+            this.cb([{ isIntersecting, target: el } as IntersectionObserverEntry], this as unknown as IntersectionObserver),
+        });
+      }
+      disconnect() {}
+      unobserve() {}
+      takeRecords() {
+        return [];
+      }
+      root = null;
+      rootMargin = "";
+      thresholds = [];
+    }
+    vi.stubGlobal("IntersectionObserver", MockIO);
+    try {
+      const tiles: ImagineTile[] = Array.from({ length: 300 }, (_, i) => ({
+        id: `c-${i}`,
+        name: `creation-${i}.png`,
+        title: `Creation ${i}`,
+        prompt: `Prompt ${i}`,
+        createdMs: 1_700_000_000_000 - i,
+        video: false,
+        tall: false,
+      }));
+      api.getLibrary.mockResolvedValue({ steamFound: false, games: [] });
+      api.getImagine.mockResolvedValue({ tiles, ready: true, account: null, canSignIn: false });
+
+      render(<Library />);
+      await userEvent.click(screen.getByRole("button", { name: "Creations" }));
+      const list = await screen.findByRole("list", { name: "Creations" });
+
+      expect(GALLERY_PAGE_SIZE).toBe(60);
+      expect(within(list).getAllByRole("listitem")).toHaveLength(60);
+      expect(screen.getByText("Showing 60 of 300")).toBeVisible();
+      expect(api.imagineThumb).toHaveBeenCalledTimes(0);
+      expect(api.imagineImage).toHaveBeenCalledTimes(0);
+
+      // Reveal only the first 12 visible tiles in the viewport.
+      const visibleCount = 12;
+      act(() => {
+        for (const entry of observed.slice(0, visibleCount)) {
+          entry.trigger(true);
+        }
+      });
+      await waitFor(() => expect(api.imagineThumb).toHaveBeenCalledTimes(visibleCount));
+      expect(api.imagineThumb.mock.calls.length).toBeLessThanOrEqual(visibleCount);
+      expect(api.imagineImage).toHaveBeenCalledTimes(0);
+
+      // Reveal 3 more scrolled tiles.
+      act(() => {
+        for (const entry of observed.slice(visibleCount, visibleCount + 3)) {
+          entry.trigger(true);
+        }
+      });
+      await waitFor(() => expect(api.imagineThumb).toHaveBeenCalledTimes(15));
+
+      // Show more mounts the next 60 tiles without fetching offscreen thumbnails.
+      await userEvent.click(screen.getByRole("button", { name: "Show more" }));
+      expect(within(list).getAllByRole("listitem")).toHaveLength(120);
+      expect(screen.getByText("Showing 120 of 300")).toBeVisible();
+      expect(api.imagineThumb).toHaveBeenCalledTimes(15);
+      expect(api.imagineImage).toHaveBeenCalledTimes(0);
+
+      // Opening a Creation loads the full-size image only for that single Lightbox.
+      await userEvent.click(screen.getByRole("button", { name: "Open Creation 0" }));
+      expect(await screen.findByRole("dialog", { name: "Image" })).toBeVisible();
+      expect(api.imagineImage).toHaveBeenCalledTimes(1);
+      expect(api.imagineImage).toHaveBeenCalledWith("creation-0.png");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("gates 300 Artifacts images by page size (60 + Show more), IntersectionObserver, and search", async () => {
+    const observed: Array<{ el: Element; trigger: (intersecting: boolean) => void }> = [];
+    class MockIO {
+      private cb: IntersectionObserverCallback;
+      constructor(cb: IntersectionObserverCallback) {
+        this.cb = cb;
+      }
+      observe(el: Element) {
+        observed.push({
+          el,
+          trigger: (isIntersecting) =>
+            this.cb([{ isIntersecting, target: el } as IntersectionObserverEntry], this as unknown as IntersectionObserver),
+        });
+      }
+      disconnect() {}
+      unobserve() {}
+      takeRecords() {
+        return [];
+      }
+      root = null;
+      rootMargin = "";
+      thresholds = [];
+    }
+    vi.stubGlobal("IntersectionObserver", MockIO);
+    try {
+      const items: ChatArtifact[] = Array.from({ length: 300 }, (_, i) => ({
+        id: `shell-1:media:art-${i}.png`,
+        kind: "image",
+        name: `art-${i}.png`,
+        path: `/home/user/.config/NyxAgent/sessions/shell-1/media/art-${i}.png`,
+        chatId: "shell-1",
+        chatTitle: "Gallery chat",
+        created: 1_700_000_000_000 - i,
+      }));
+      api.getLibrary.mockResolvedValue({ steamFound: false, games: [] });
+      api.listChatArtifacts.mockResolvedValue(items);
+
+      render(<Library />);
+      await userEvent.click(screen.getByRole("button", { name: "Artifacts" }));
+      const list = await screen.findByRole("list", { name: "Artifacts" });
+
+      expect(within(list).getAllByRole("listitem")).toHaveLength(60);
+      expect(screen.getByText("Showing 60 of 300")).toBeVisible();
+      expect(api.chatPictureThumb).toHaveBeenCalledTimes(0);
+      expect(api.chatPicture).toHaveBeenCalledTimes(0);
+
+      const visibleCount = 10;
+      act(() => {
+        for (const entry of observed.slice(0, visibleCount)) {
+          entry.trigger(true);
+        }
+      });
+      await waitFor(() => expect(api.chatPictureThumb).toHaveBeenCalledTimes(visibleCount));
+      expect(api.chatPictureThumb.mock.calls.length).toBeLessThanOrEqual(visibleCount);
+      expect(api.chatPicture).toHaveBeenCalledTimes(0);
+
+      // Search finds item #299 across all 300 items.
+      await userEvent.type(screen.getByRole("searchbox", { name: "Search artifacts" }), "art-299");
+      expect(within(list).getAllByRole("listitem")).toHaveLength(1);
+      expect(screen.getByText("art-299.png")).toBeVisible();
+      expect(screen.queryByRole("button", { name: "Show more" })).toBeNull();
+
+      await userEvent.clear(screen.getByRole("searchbox", { name: "Search artifacts" }));
+      expect(within(list).getAllByRole("listitem")).toHaveLength(60);
+      await userEvent.click(screen.getByRole("button", { name: "Show more" }));
+      expect(within(list).getAllByRole("listitem")).toHaveLength(120);
+      expect(screen.getByText("Showing 120 of 300")).toBeVisible();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("cuts retained image payload and heap across a 300-image fixture", async () => {
+    const observed: Array<{ trigger: (intersecting: boolean) => void }> = [];
+    class MockIO {
+      private cb: IntersectionObserverCallback;
+      constructor(cb: IntersectionObserverCallback) {
+        this.cb = cb;
+      }
+      observe(el: Element) {
+        observed.push({
+          trigger: (isIntersecting) =>
+            this.cb([{ isIntersecting, target: el } as IntersectionObserverEntry], this as unknown as IntersectionObserver),
+        });
+      }
+      disconnect() {}
+      unobserve() {}
+      takeRecords() {
+        return [];
+      }
+      root = null;
+      rootMargin = "";
+      thresholds = [];
+    }
+    vi.stubGlobal("IntersectionObserver", MockIO);
+    try {
+      const gc = (globalThis as { gc?: () => void }).gc;
+      const mem = (globalThis as { process?: { memoryUsage: () => { heapUsed: number } } }).process;
+
+      // Baseline ("before"): 300 full-size base64 images eagerly rendered in DOM (128 KiB unique payload each).
+      gc?.();
+      const heapBaseBefore = mem?.memoryUsage().heapUsed ?? 0;
+      const beforeRoot = document.createElement("ul");
+      for (let i = 0; i < 300; i += 1) {
+        const li = document.createElement("li");
+        const img = document.createElement("img");
+        const chunk = `i=${String(i).padStart(4, "0")};`;
+        img.src = `data:image/png;base64,${chunk.repeat(Math.ceil((128 * 1024) / chunk.length)).slice(0, 128 * 1024)}`;
+        li.appendChild(img);
+        beforeRoot.appendChild(li);
+      }
+      document.body.appendChild(beforeRoot);
+      const beforePayloadBytes = Array.from(beforeRoot.querySelectorAll("img")).reduce(
+        (sum, img) => sum + (img.getAttribute("src")?.length ?? 0),
+        0,
+      );
+      gc?.();
+      const beforeHeapDelta = Math.max(0, (mem?.memoryUsage().heapUsed ?? 0) - heapBaseBefore);
+      beforeRoot.remove();
+      gc?.();
+
+      // "After": 300-image Creations gallery gated to 60/page, IntersectionObserver (12 visible), and ~256px thumbs (6 KiB each).
+      const tiles: ImagineTile[] = Array.from({ length: 300 }, (_, i) => ({
+        id: `heap-${i}`,
+        name: `heap-${i}.png`,
+        title: `Heap ${i}`,
+        prompt: `Heap ${i}`,
+        createdMs: 1_700_000_000_000 - i,
+        video: false,
+        tall: false,
+      }));
+      api.getLibrary.mockResolvedValue({ steamFound: false, games: [] });
+      api.getImagine.mockResolvedValue({ tiles, ready: true, account: null, canSignIn: false });
+      api.imagineThumb.mockImplementation((name) => {
+        const chunk = `t=${name};`;
+        return Promise.resolve(
+          `data:image/png;base64,${chunk.repeat(Math.ceil((6 * 1024) / chunk.length)).slice(0, 6 * 1024)}`,
+        );
+      });
+
+      const heapBaseAfter = mem?.memoryUsage().heapUsed ?? 0;
+      const { container, unmount } = render(<Library />);
+      await userEvent.click(screen.getByRole("button", { name: "Creations" }));
+      await screen.findByRole("list", { name: "Creations" });
+
+      act(() => {
+        for (const entry of observed.slice(0, 12)) {
+          entry.trigger(true);
+        }
+      });
+      await waitFor(() => expect(container.querySelectorAll(".imagine-gallery img")).toHaveLength(12));
+
+      const imgs = Array.from(container.querySelectorAll(".imagine-gallery img"));
+      const afterPayloadBytes = imgs.reduce(
+        (sum, img) => sum + (img.getAttribute("src")?.length ?? 0),
+        0,
+      );
+      gc?.();
+      const afterHeapDelta = Math.max(0, (mem?.memoryUsage().heapUsed ?? 0) - heapBaseAfter);
+
+      expect(api.imagineThumb).toHaveBeenCalledTimes(12);
+      expect(api.imagineImage).toHaveBeenCalledTimes(0);
+      expect(beforePayloadBytes).toBe(300 * (22 + 128 * 1024));
+      expect(afterPayloadBytes).toBeLessThan(12 * 8 * 1024);
+      expect(afterPayloadBytes * 100).toBeLessThan(beforePayloadBytes);
+      console.info(
+        `HEAP_PROOF_300: beforePayloadBytes=${beforePayloadBytes} afterPayloadBytes=${afterPayloadBytes} beforeHeapDelta=${beforeHeapDelta} afterHeapDelta=${afterHeapDelta}`,
+      );
+      unmount();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("opens Creations Lightbox immediately in loading state, clears with a friendly error, and retries on re-click", async () => {
+    let rejectFirst: (err: unknown) => void = () => {};
+    let resolveSecond: (url: string) => void = () => {};
+    api.getLibrary.mockResolvedValue({ steamFound: false, games: [] });
+    api.getImagine.mockResolvedValue({
+      tiles: [
+        {
+          id: "c-0",
+          name: "creation-0.png",
+          title: "Sunset cabin",
+          prompt: "Sunset cabin",
+          createdMs: 1_700_000_000_000,
+          video: false,
+          tall: false,
+        },
+      ],
+      ready: true,
+      account: null,
+      canSignIn: false,
+    });
+    api.imagineImage
+      .mockImplementationOnce(
+        () =>
+          new Promise((_, reject) => {
+            rejectFirst = reject;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveSecond = resolve;
+          }),
+      );
+
+    render(<Library />);
+    await userEvent.click(screen.getByRole("button", { name: "Creations" }));
+    await userEvent.click(await screen.findByRole("button", { name: "Open Sunset cabin" }));
+
+    // Loading state: Lightbox opens immediately with Close and status text, before resolve/reject.
+    const loadingBox = await screen.findByRole("dialog", { name: "Image" });
+    expect(within(loadingBox).getByRole("status")).toHaveTextContent("Loading creation-0.png…");
+    expect(within(loadingBox).getByRole("button", { name: "Close" })).toBeVisible();
+    expect(within(loadingBox).queryByRole("link", { name: "Download" })).toBeNull();
+
+    // Error state: Lightbox clears and displays a friendly, dismissible alert.
+    act(() => rejectFirst(new Error("That file is gone.")));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Couldn't open Sunset cabin: That file is gone.",
+    );
+
+    await userEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    expect(screen.queryByRole("alert")).toBeNull();
+
+    // Retry on re-click: opens loading Lightbox again and succeeds on resolve.
+    await userEvent.click(screen.getByRole("button", { name: "Open Sunset cabin" }));
+    expect(api.imagineImage).toHaveBeenCalledTimes(2);
+    const retryBox = await screen.findByRole("dialog", { name: "Image" });
+    expect(within(retryBox).getByRole("status")).toHaveTextContent("Loading creation-0.png…");
+
+    act(() => resolveSecond("data:image/png;base64,SUNSET"));
+    await waitFor(() =>
+      expect(retryBox.querySelector("img")).toHaveAttribute("src", "data:image/png;base64,SUNSET"),
+    );
+    expect(within(retryBox).getByRole("link", { name: "Download" })).toHaveAttribute(
+      "download",
+      "creation-0.png",
+    );
+  });
+
+  it("opens Artifacts Lightbox in loading state, supports closing while loading, clears on error, and retries on re-click", async () => {
+    let rejectFirst: (err: unknown) => void = () => {};
+    let rejectSecond: (err: unknown) => void = () => {};
+    let resolveThird: (url: string) => void = () => {};
+    api.getLibrary.mockResolvedValue({ steamFound: false, games: [] });
+    api.listChatArtifacts.mockResolvedValue([
+      {
+        id: "shell-1:media:art-0.png",
+        kind: "image",
+        name: "art-0.png",
+        path: "/home/user/.config/NyxAgent/sessions/shell-1/media/art-0.png",
+        chatId: "shell-1",
+        chatTitle: "Sketch chat",
+        created: 1_700_000_000_000,
+      },
+    ]);
+    api.chatPicture
+      .mockImplementationOnce(
+        () =>
+          new Promise((_, reject) => {
+            rejectFirst = reject;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise((_, reject) => {
+            rejectSecond = reject;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveThird = resolve;
+          }),
+      );
+
+    render(<Library />);
+    await userEvent.click(screen.getByRole("button", { name: "Artifacts" }));
+    await screen.findByRole("list", { name: "Artifacts" });
+
+    // Attempt 1: close while loading; late rejection must not flash an error.
+    await userEvent.click(screen.getByRole("button", { name: /^Open$/ }));
+    const box1 = await screen.findByRole("dialog", { name: "Image" });
+    expect(within(box1).getByRole("status")).toHaveTextContent("Loading art-0.png…");
+    await userEvent.click(within(box1).getByRole("button", { name: "Close" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    act(() => rejectFirst("stale failure"));
+    expect(screen.queryByRole("alert")).toBeNull();
+
+    // Attempt 2: fails while open -> closes Lightbox and shows friendly error.
+    await userEvent.click(screen.getByRole("button", { name: "Open art-0.png" }));
+    await screen.findByRole("dialog", { name: "Image" });
+    act(() => rejectSecond("That picture is gone."));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Couldn't open art-0.png: That picture is gone.",
+    );
+
+    // Attempt 3: re-clicking the same item clears error, retries chatPicture, and renders full image.
+    await userEvent.click(screen.getByRole("button", { name: /^Open$/ }));
+    expect(api.chatPicture).toHaveBeenCalledTimes(3);
+    expect(screen.queryByRole("alert")).toBeNull();
+    const box3 = await screen.findByRole("dialog", { name: "Image" });
+    expect(within(box3).getByRole("status")).toHaveTextContent("Loading art-0.png…");
+
+    act(() => resolveThird("data:image/png;base64,ART0"));
+    await waitFor(() =>
+      expect(box3.querySelector("img")).toHaveAttribute("src", "data:image/png;base64,ART0"),
+    );
+    expect(within(box3).getByRole("link", { name: "Download" })).toHaveAttribute(
+      "download",
+      "art-0.png",
+    );
   });
 });

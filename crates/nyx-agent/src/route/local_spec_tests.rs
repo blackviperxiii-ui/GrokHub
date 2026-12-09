@@ -415,17 +415,21 @@ fn a_matching_catalog_drafter_loads_with_the_model_before_and_after_the_speed_te
     );
     assert!(args.windows(2).any(|w| w[1] == "4"), "{args:?}");
     assert_eq!(rig.plan(GovState::RampUp).decision, Decision::On);
-    // Throttle's halved budget leaves no room for the pair: the model is
-    // refused, never run alone, so a smaller model takes its place.
+    // Throttle's halved budget leaves no room for the pair: the drafter is
+    // off and the model starts alone.
     let throttled = rig.plan(GovState::Throttle);
     assert_eq!(
         (throttled.decision, throttled.draft),
-        (Decision::NoRoom, None)
+        (
+            Decision::Off("the draft model doesn't fit beside the model on this computer"),
+            None
+        )
     );
+    // A speed test forcing the drafter on can't make room for it either.
     set_force(Some(true));
-    let forced = rig.plan(GovState::Throttle).decision;
+    let forced = rig.plan(GovState::Throttle);
     set_force(None);
-    assert_eq!(forced, Decision::NoRoom);
+    assert_eq!((forced.decision, forced.draft), (throttled.decision, None));
     ld::save_verdict(
         &rig.dir,
         key,
@@ -794,11 +798,6 @@ fn a_refused_pick_times_the_model_that_started_in_its_place_even_once_it_unloade
     // The pick loading clears it.
     note(&pick, &pick, &Refusals::default());
     assert_eq!(timed_model(&paths), pick);
-    // A pair that doesn't fit reads in plain words, never the internal reason.
-    assert_eq!(
-        start_line("refusal check", autoconfig::PAIR_NO_ROOM),
-        "The refusal check runs once the model and its draft model fit together."
-    );
     assert_eq!(
         start_line(
             "refusal check",

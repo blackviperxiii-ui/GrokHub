@@ -310,7 +310,7 @@ pub(crate) fn run_bin_raw(
     ms: u64,
 ) -> Result<std::process::Output, RunBinErr> {
     let program = resolve_bin(bin).unwrap_or_else(|| std::path::PathBuf::from(bin));
-    let mut child = std::process::Command::new(program)
+    let mut child = nyx_core::proc_util::command(program)
         .args(args)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())

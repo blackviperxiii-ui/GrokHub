@@ -25,7 +25,9 @@ Ops Dark and OLED Black share the primary red.
 
 `--accent` points at `--red` with light `--accent-text` on the fill.
 `--border` points at `--line`. Soft Charcoal uses red `#C8304A` and dim
-`#5A2530`.
+`#5A2530`; its field border is the brighter `#E8384F` so strokes clear 3:1
+on the charcoal panel and raised surfaces. Light muted/steel is `#5C5C58`
+so captions stay ≥4.5:1 on the user bubble and selected rows.
 
 Contrast notes: `#D7263D` on `#0B0B0D` is 3.96:1 (OK for strokes at 3:1, not
 for small text at 4.5:1). Use `--red-hover` for red text. Amber `#FF9F1A` is

@@ -132,4 +132,14 @@ describe("Edit Home", () => {
     expect(await screen.findByRole("status")).toHaveTextContent("Couldn't save Home");
     expect(onDone).not.toHaveBeenCalled();
   });
+
+  it("focuses the panel/first control on mount, marks Save primary, and closes on Escape", async () => {
+    const onDone = vi.fn();
+    render(<HomeEdit onDone={onDone} />);
+    const save = await screen.findByRole("button", { name: "Save" });
+    expect(save).toHaveClass("primary");
+    expect(screen.getByRole("button", { name: "Mission Control" })).toHaveFocus();
+    await userEvent.keyboard("{Escape}");
+    expect(onDone).toHaveBeenCalledWith(false);
+  });
 });

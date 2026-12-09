@@ -261,13 +261,20 @@ pub fn lan_endpoint(raw: &str) -> Result<String, String> {
         .rsplit_once(':')
         .ok_or("Type the printer as address:port, like 192.168.1.50:7125.")?;
     let port: u16 = port.parse().map_err(|_| "That port isn't a number.")?;
-    let ip: IpAddr = host
+    let host_ip = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    let ip: IpAddr = host_ip
         .parse()
         .map_err(|_| "Type the printer's number address, like 192.168.1.50.")?;
     if !is_lan(&ip) {
         return Err("Only printers on this network (or this PC) can be watched.".into());
     }
-    Ok(format!("{host}:{port}"))
+    match ip {
+        IpAddr::V4(v4) => Ok(format!("{v4}:{port}")),
+        IpAddr::V6(v6) => Ok(format!("[{v6}]:{port}")),
+    }
 }
 
 pub fn is_lan(ip: &IpAddr) -> bool {

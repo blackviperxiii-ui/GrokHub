@@ -53,12 +53,16 @@ const EMPTY_ROWS: FleetRow[] = [
   { id: "cursor", windowPct: null, windowResetsAtMs: null, periodPct: null, periodResetsAtMs: null, updatedAt: 0 },
   { id: "antigravity", windowPct: null, windowResetsAtMs: null, periodPct: null, periodResetsAtMs: null, updatedAt: 0 },
 ];
+const ACTIVE_ROWS: FleetRow[] = [
+  { id: "cursor", windowPct: 20, windowResetsAtMs: null, periodPct: null, periodResetsAtMs: null, updatedAt: NOW - MINUTE },
+  { id: "antigravity", windowPct: 10, windowResetsAtMs: null, periodPct: null, periodResetsAtMs: null, updatedAt: NOW - MINUTE },
+];
 
 beforeEach(() => {
   vi.clearAllMocks();
   api.fleetMachines.mockResolvedValue([DESK, LAPTOP]);
   api.fleetUsage.mockResolvedValue(USAGE);
-  api.getFleetRows.mockResolvedValue(EMPTY_ROWS);
+  api.getFleetRows.mockResolvedValue(ACTIVE_ROWS);
 });
 
 describe("Fleet lines", () => {
@@ -130,17 +134,33 @@ describe("Fleet page", () => {
     expect(bar).toHaveClass("glow-bar--hot", "fleet-bar");
     expect(grok.querySelector(".usage-ring--hot .usage-ring-pct")).toHaveTextContent("90%");
 
-    expect(screen.getByLabelText("Cursor")).toHaveTextContent("Not filled in yet.");
-    expect(screen.getByLabelText("Antigravity")).toHaveTextContent("Not filled in yet.");
+    expect(screen.getByLabelText("Cursor")).toHaveTextContent("You filled this in 1 min ago.");
+    expect(screen.getByLabelText("Antigravity")).toHaveTextContent("You filled this in 1 min ago.");
   });
 
-  it("says what's missing instead of a blank", async () => {
+  it("hides Coding plans cards until the matching tool is detected", async () => {
     api.fleetMachines.mockResolvedValue([DESK]);
     api.fleetUsage.mockResolvedValue({ claude: null, grok: null });
-    render(<Fleet />);
+    api.getFleetRows.mockResolvedValue(EMPTY_ROWS);
+    const first = render(<Fleet />);
     expect(await screen.findByText(NO_OTHERS)).toBeInTheDocument();
-    expect(await screen.findByText(NO_CLAUDE)).toBeInTheDocument();
-    expect(screen.getByText(NO_GROK)).toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "Coding plans" })).not.toBeInTheDocument();
+    expect(screen.queryByText(NO_CLAUDE)).not.toBeInTheDocument();
+    expect(screen.queryByText(NO_GROK)).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Claude")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Grok")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Cursor")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Antigravity")).not.toBeInTheDocument();
+    first.unmount();
+
+    // Only Claude detected -> shows 1 plan and keeps Grok/Cursor/Antigravity hidden.
+    api.fleetUsage.mockResolvedValue({ claude: USAGE.claude, grok: null });
+    render(<Fleet />);
+    expect(await screen.findByLabelText("Claude")).toBeInTheDocument();
+    expect(screen.getByText("1 plan")).toBeInTheDocument();
+    expect(screen.queryByLabelText("Grok")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Cursor")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Antigravity")).not.toBeInTheDocument();
   });
 
   it("marks a rolling Claude window", async () => {
@@ -152,20 +172,20 @@ describe("Fleet page", () => {
   });
 
   it("saves a Cursor row the user fills in, clamped to 100", async () => {
-    const saved: FleetRow = { id: "cursor", windowPct: null, windowResetsAtMs: null, periodPct: 100, periodResetsAtMs: null, updatedAt: NOW };
-    api.setFleetRow.mockResolvedValue([saved, EMPTY_ROWS[1]]);
+    const saved: FleetRow = { id: "cursor", windowPct: 20, windowResetsAtMs: null, periodPct: 100, periodResetsAtMs: null, updatedAt: NOW };
+    api.setFleetRow.mockResolvedValue([saved, ACTIVE_ROWS[1]]);
     render(<Fleet />);
     const cursor = await screen.findByLabelText("Cursor");
-    await userEvent.click(within(cursor).getByRole("button", { name: "Fill in" }));
+    await userEvent.click(within(cursor).getByRole("button", { name: "Update" }));
     await userEvent.type(within(cursor).getByLabelText("This period % used"), "140");
     await userEvent.click(within(cursor).getByRole("button", { name: "Save" }));
     expect(api.setFleetRow).toHaveBeenCalledWith({
       id: "cursor",
-      windowPct: null,
+      windowPct: 20,
       windowResetsAtMs: null,
       periodPct: 100,
       periodResetsAtMs: null,
-      updatedAt: 0,
+      updatedAt: ACTIVE_ROWS[0].updatedAt,
     });
     expect(await within(cursor).findByText("You filled this in just now.")).toBeInTheDocument();
     expect(within(cursor).getByRole("progressbar", { name: "Cursor period used" })).toHaveAttribute("aria-valuenow", "100");
@@ -216,16 +236,16 @@ describe("Fleet page", () => {
   it("stops showing Checking when initial load fails and ignores stale usage polls after save", async () => {
     api.fleetMachines.mockRejectedValueOnce("machines offline");
     api.fleetUsage.mockRejectedValueOnce("usage offline");
+    api.getFleetRows.mockResolvedValueOnce(EMPTY_ROWS);
     const first = render(<Fleet />);
     expect(await screen.findByText("Couldn’t load machines.")).toBeInTheDocument();
-    expect(within(screen.getByLabelText("Claude")).getByText("Unavailable")).toBeInTheDocument();
-    expect(within(screen.getByLabelText("Grok")).getByText("Unavailable")).toBeInTheDocument();
     expect(screen.queryByText("Checking…")).not.toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "Coding plans" })).not.toBeInTheDocument();
     first.unmount();
 
     api.fleetMachines.mockResolvedValue([DESK]);
     api.fleetUsage.mockResolvedValueOnce(USAGE);
-    api.getFleetRows.mockResolvedValue(EMPTY_ROWS);
+    api.getFleetRows.mockResolvedValue(ACTIVE_ROWS);
     render(<Fleet />);
     const cursor = await screen.findByLabelText("Cursor");
 
@@ -234,9 +254,11 @@ describe("Fleet page", () => {
     await userEvent.click(screen.getByRole("button", { name: "Refresh" }));
 
     const saved: FleetRow = { id: "cursor", windowPct: 55, windowResetsAtMs: null, periodPct: null, periodResetsAtMs: null, updatedAt: NOW };
-    api.setFleetRow.mockResolvedValueOnce([saved, EMPTY_ROWS[1]]);
-    await userEvent.click(within(cursor).getByRole("button", { name: "Fill in" }));
-    await userEvent.type(within(cursor).getByLabelText("Short window % used"), "55");
+    api.setFleetRow.mockResolvedValueOnce([saved, ACTIVE_ROWS[1]]);
+    await userEvent.click(within(cursor).getByRole("button", { name: "Update" }));
+    const field = within(cursor).getByLabelText("Short window % used");
+    await userEvent.clear(field);
+    await userEvent.type(field, "55");
     await userEvent.click(within(cursor).getByRole("button", { name: "Save" }));
     expect(await within(cursor).findByText("Short window: 55% used")).toBeInTheDocument();
 
@@ -253,22 +275,22 @@ describe("Fleet page", () => {
     expect(container.querySelector(".fleet-plans")).toContainElement(screen.getByLabelText("Grok"));
     expect(container.querySelector(".fleet-plans")).toContainElement(cursor);
 
-    await userEvent.click(within(cursor).getByRole("button", { name: "Fill in" }));
+    await userEvent.click(within(cursor).getByRole("button", { name: "Update" }));
     const shortInput = within(cursor).getByLabelText("Short window % used");
     shortInput.focus();
     await userEvent.keyboard("{Escape}");
     expect(within(cursor).queryByLabelText("Short window % used")).not.toBeInTheDocument();
-    expect(within(cursor).getByRole("button", { name: "Fill in" })).toBeInTheDocument();
+    expect(within(cursor).getByRole("button", { name: "Update" })).toBeInTheDocument();
   });
 
   it("keeps the manual cards when usage can't be read", async () => {
     api.fleetUsage.mockRejectedValue("Couldn't read Claude's folder.");
     render(<Fleet />);
     expect(await screen.findByRole("status")).toHaveTextContent("Couldn't read Claude's folder.");
-    expect(within(screen.getByLabelText("Claude")).getByText("Unavailable")).toBeInTheDocument();
-    expect(screen.getByLabelText("Cursor")).toHaveTextContent("Not filled in yet.");
-    expect(screen.getByLabelText("Antigravity")).toHaveTextContent("Not filled in yet.");
-    expect(screen.getByText("4 plans")).toBeInTheDocument();
+    expect(screen.queryByLabelText("Claude")).not.toBeInTheDocument();
+    expect(screen.getByLabelText("Cursor")).toHaveTextContent("You filled this in 1 min ago.");
+    expect(screen.getByLabelText("Antigravity")).toHaveTextContent("You filled this in 1 min ago.");
+    expect(screen.getByText("2 plans")).toBeInTheDocument();
   });
 
   it("doesn't call a Grok limit that already reset high usage", async () => {
@@ -296,15 +318,49 @@ describe("Fleet page", () => {
   });
 
   it("puts the cursor in the first field, saves on Enter and hands focus back to Update", async () => {
-    const saved: FleetRow = { ...EMPTY_ROWS[0], windowPct: 55, updatedAt: NOW };
-    api.setFleetRow.mockResolvedValue([saved, EMPTY_ROWS[1]]);
+    const saved: FleetRow = { ...ACTIVE_ROWS[0], windowPct: 55, updatedAt: NOW };
+    api.setFleetRow.mockResolvedValue([saved, ACTIVE_ROWS[1]]);
     render(<Fleet />);
     const cursor = await screen.findByLabelText("Cursor");
-    await userEvent.click(within(cursor).getByRole("button", { name: "Fill in" }));
-    expect(within(cursor).getByLabelText("Short window % used")).toHaveFocus();
+    await userEvent.click(within(cursor).getByRole("button", { name: "Update" }));
+    const shortInput = within(cursor).getByLabelText("Short window % used");
+    expect(shortInput).toHaveFocus();
+    await userEvent.clear(shortInput);
     await userEvent.keyboard("55{Enter}");
-    expect(api.setFleetRow).toHaveBeenCalledWith({ ...EMPTY_ROWS[0], windowPct: 55 });
+    expect(api.setFleetRow).toHaveBeenCalledWith({ ...ACTIVE_ROWS[0], windowPct: 55 });
     expect(await within(cursor).findByText("Short window: 55% used")).toBeInTheDocument();
     await waitFor(() => expect(within(cursor).getByRole("button", { name: "Update" })).toHaveFocus());
+  });
+
+  it("renders Refresh without .cta and links invalid % fields via aria-invalid and aria-describedby", async () => {
+    let resolveRows!: (rows: FleetRow[]) => void;
+    api.getFleetRows.mockReturnValueOnce(new Promise<FleetRow[]>((r) => { resolveRows = r; }));
+    render(<Fleet />);
+
+    expect(screen.getByRole("button", { name: "Refresh" })).not.toHaveClass("cta");
+    expect(screen.queryByLabelText("Loading coding plan")).not.toBeInTheDocument();
+
+    resolveRows(ACTIVE_ROWS);
+    const cursor = await screen.findByLabelText("Cursor");
+    await userEvent.click(within(cursor).getByRole("button", { name: "Update" }));
+    const shortInput = within(cursor).getByLabelText("Short window % used");
+    const longInput = within(cursor).getByLabelText("This period % used");
+    await userEvent.clear(shortInput);
+    await userEvent.type(shortInput, "nope");
+    await userEvent.click(within(cursor).getByRole("button", { name: "Save" }));
+
+    expect(shortInput).toHaveAttribute("aria-invalid", "true");
+    expect(shortInput).toHaveAccessibleDescription(PCT_ONLY);
+    expect(longInput).not.toHaveAttribute("aria-invalid");
+  });
+
+  it("offers Try again when initial machines load fails and recovers on click", async () => {
+    api.fleetMachines.mockRejectedValueOnce("machines offline").mockResolvedValueOnce([DESK]);
+    api.fleetUsage.mockResolvedValue({ claude: null, grok: null });
+    api.getFleetRows.mockResolvedValue(EMPTY_ROWS);
+    render(<Fleet />);
+    const retry = await screen.findByRole("button", { name: "Try again" });
+    await userEvent.click(retry);
+    expect(await screen.findByText("desk-1")).toBeInTheDocument();
   });
 });

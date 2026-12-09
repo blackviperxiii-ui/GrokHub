@@ -435,6 +435,10 @@ pub enum StreamEvent {
     ReasoningDelta(String),
     /// xAI asked to slow down: the call waits this long, then tries again.
     RateWait(Duration),
+    /// The text this call already streamed is withdrawn: an online refusal
+    /// is being answered again on this computer's model, and the refusal
+    /// must not stay in the chat or the history.
+    DraftDropped,
 }
 
 /// What xAI's hosted search did in one reply (`usage.server_side_tool_usage_details`).
@@ -485,6 +489,56 @@ pub struct TurnOutput {
     pub sources: Vec<String>,
     /// Hosted search the reply ran and was billed for.
     pub hosted: HostedUsage,
+    /// Boxed native-search metadata (sources that answered & native search errors)
+    /// so `TurnOutput` size stays unchanged inside enum variants.
+    pub search_meta: Option<Box<SearchMeta>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SearchMeta {
+    pub search_sources: Vec<String>,
+    pub native_search_error: Option<String>,
+}
+
+impl TurnOutput {
+    pub fn search_sources(&self) -> &[String] {
+        self.search_meta
+            .as_deref()
+            .map_or(&[], |m| m.search_sources.as_slice())
+    }
+
+    pub fn push_search_source(&mut self, source: impl Into<String>) {
+        let source = source.into();
+        let trimmed = source.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let meta = self
+            .search_meta
+            .get_or_insert_with(|| Box::new(SearchMeta::default()));
+        if !meta
+            .search_sources
+            .iter()
+            .any(|existing| existing == trimmed)
+        {
+            meta.search_sources.push(trimmed.to_string());
+        }
+    }
+
+    pub fn native_search_error(&self) -> Option<&str> {
+        self.search_meta
+            .as_deref()
+            .and_then(|m| m.native_search_error.as_deref())
+    }
+
+    pub fn set_native_search_error(&mut self, err: impl Into<String>) {
+        let meta = self
+            .search_meta
+            .get_or_insert_with(|| Box::new(SearchMeta::default()));
+        if meta.native_search_error.is_none() {
+            meta.native_search_error = Some(err.into());
+        }
+    }
 }
 
 impl TurnOutput {
@@ -534,10 +588,12 @@ pub enum ClientError {
     /// Not retried: a second attempt would show the text twice and bill again,
     /// so the turn stops with what was shown. Holds the first error's text.
     CutOff(String),
-    /// The model declined to answer (Anthropic's `refusal` stop reason).
-    /// Its own class, not a generic failure: the turn stops and the user
-    /// hears it was a refusal. Never retried and never failed over — the
-    /// refusal is about this ask, not about the route's health.
+    /// The model declined to answer (Anthropic's `refusal` stop reason, or a
+    /// `content_filter` finish on an OpenAI-compatible or xAI reply). Its own
+    /// class, not a generic failure: never retried on the same route and
+    /// never failed over as an outage — the refusal is about this ask, not
+    /// about the route's health. An online refusal re-runs on this
+    /// computer's model when [`crate::route::refusal_retry`] allows it.
     Refused {
         message: String,
     },
@@ -1036,13 +1092,13 @@ pub fn responses_body(req: &ResponsesRequest) -> Value {
     };
     let (input, has_image) = input_wire(&req.input, Some(model));
     let mut tools = req.tools.clone();
-    if req.hosted_search {
-        // xAI hosted search: drop the cabin function tool of the same name so
-        // OpenRouter / local keep `web_search` as a function while Grok does not
-        // see both hosted and cabin search at once.
-        tools.retain(|t| !crate::tools::web_search::is_function_web_search(t));
-        tools.push(json!({"type": "web_search"}));
-        tools.push(json!({"type": "x_search"}));
+    if nyx_core::offline::enabled() {
+        crate::tools::search_route::strip_function_web_search(&mut tools);
+        crate::tools::search_route::strip_function_web_fetch(&mut tools);
+    } else if req.hosted_search {
+        let user_text = crate::tools::search_route::latest_user_text(&req.input);
+        let prefer_x = crate::tools::search_route::is_x_query(&user_text);
+        crate::tools::search_route::apply_xai_search_tools(&mut tools, prefer_x);
     }
     let hosted_turns = (req.hosted_search && is_grok_model(model))
         .then(|| hosted_max_turns(req.conversation_id.trim()));
@@ -2204,6 +2260,8 @@ pub(crate) fn fold_events(
     sink: &mut dyn FnMut(StreamEvent),
     out: &mut TurnOutput,
 ) -> Result<(), ClientError> {
+    let mut new_sources: Vec<String> = Vec::new();
+    let mut new_err: Option<String> = None;
     let TurnOutput {
         text,
         reasoning,
@@ -2214,6 +2272,7 @@ pub(crate) fn fold_events(
         truncate_reason,
         sources,
         hosted,
+        search_meta: _,
     } = out;
     for ev in events {
         match ev {
@@ -2227,6 +2286,28 @@ pub(crate) fn fold_events(
             }
             SseEvent::FunctionCall(call) => calls.push(call),
             SseEvent::ReasoningItem(raw) => {
+                if let Ok(item) = serde_json::from_str::<Value>(&raw) {
+                    let typ = item.get("type").and_then(Value::as_str);
+                    let custom_name = item.get("name").and_then(Value::as_str).unwrap_or("");
+                    if typ == Some("x_search_call")
+                        || (typ == Some("custom_tool_call") && custom_name.starts_with("x_"))
+                    {
+                        new_sources.push(crate::tools::search_route::xai_source_label(true).into());
+                        if item.get("status").and_then(Value::as_str) == Some("failed")
+                            && new_err.is_none()
+                        {
+                            new_err = Some("xAI x_search failed".into());
+                        }
+                    } else if typ == Some("web_search_call") {
+                        new_sources
+                            .push(crate::tools::search_route::xai_source_label(false).into());
+                        if item.get("status").and_then(Value::as_str) == Some("failed")
+                            && new_err.is_none()
+                        {
+                            new_err = Some("xAI web_search failed".into());
+                        }
+                    }
+                }
                 reasoning_items.extend(InputItem::reasoning(&raw, ""));
             }
             SseEvent::Sources(urls) => {
@@ -2236,13 +2317,27 @@ pub(crate) fn fold_events(
                     }
                 }
             }
-            SseEvent::Hosted(next) => *hosted = next,
+            SseEvent::Hosted(next) => {
+                if next.x_posts_fetched > 0 || next.x_users_fetched > 0 {
+                    new_sources.push(crate::tools::search_route::xai_source_label(true).into());
+                }
+                if next.web_search_calls > 0 {
+                    new_sources.push(crate::tools::search_route::xai_source_label(false).into());
+                }
+                *hosted = next;
+            }
             SseEvent::Completed {
                 usage: next,
                 incomplete,
                 incomplete_reason,
             } => {
                 *usage = next;
+                if incomplete
+                    && incomplete_reason.as_deref() == Some(crate::route::providers::CONTENT_FILTER)
+                    && crate::route::refusal_retry::content_filter_retries()
+                {
+                    return Err(crate::route::providers::content_filter_refusal());
+                }
                 if incomplete {
                     *truncated = true;
                     if let Some(reason) = incomplete_reason {
@@ -2252,6 +2347,12 @@ pub(crate) fn fold_events(
             }
             SseEvent::Error(message) => return Err(stream_error(message)),
         }
+    }
+    for s in new_sources {
+        out.push_search_source(s);
+    }
+    if let Some(err) = new_err {
+        out.set_native_search_error(err);
     }
     Ok(())
 }
@@ -2906,6 +3007,68 @@ mod tests {
             matches!(folded, Err(ClientError::Server { status: 503, .. })),
             "{folded:?}"
         );
+    }
+
+    #[test]
+    fn an_xai_content_filter_stop_is_a_refusal_and_the_output_limit_is_not() {
+        let _retry = crate::route::refusal_retry::FilterRetries::set(true);
+        let mut parser = crate::sse::SseParser::new();
+        let events = parser.push(concat!(
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Sure\"}\n\n",
+            "data: {\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"content_filter\"},\"output\":[]}}\n\n",
+        ));
+        let mut out = TurnOutput::default();
+        let mut shown = String::new();
+        let folded = fold_events(
+            events,
+            &mut |ev| {
+                if let StreamEvent::TextDelta(t) = ev {
+                    shown.push_str(&t);
+                }
+            },
+            &mut out,
+        );
+        assert_eq!(
+            folded,
+            Err(ClientError::Refused {
+                message: "its content filter stopped the reply".into()
+            })
+        );
+        assert_eq!(shown, "Sure");
+        let mut out = TurnOutput::default();
+        let folded = fold_events(
+            vec![SseEvent::Completed {
+                usage: Usage::default(),
+                incomplete: true,
+                incomplete_reason: Some("max_output_tokens".into()),
+            }],
+            &mut |_| {},
+            &mut out,
+        );
+        assert_eq!(folded, Ok(()));
+        assert!(out.truncated);
+    }
+
+    #[test]
+    fn with_no_local_retry_ready_an_xai_content_filter_stop_is_a_truncation() {
+        let _retry = crate::route::refusal_retry::FilterRetries::set(false);
+        let mut out = TurnOutput::default();
+        let folded = fold_events(
+            vec![
+                SseEvent::TextDelta("Sure".into()),
+                SseEvent::Completed {
+                    usage: Usage::default(),
+                    incomplete: true,
+                    incomplete_reason: Some("content_filter".into()),
+                },
+            ],
+            &mut |_| {},
+            &mut out,
+        );
+        assert_eq!(folded, Ok(()));
+        assert_eq!(out.text, "Sure");
+        assert!(out.truncated);
+        assert_eq!(out.truncate_reason.as_deref(), Some("content_filter"));
     }
 
     /// 2.10.87: native path. A saved `minimal` goes out as `low`; `off` sends none.

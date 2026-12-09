@@ -1151,7 +1151,7 @@ mod tests {
     }
 
     #[test]
-    fn monitor_enforces_pc_scope_refusal_and_workdir_in_chat_only_session() {
+    fn monitor_enforces_pc_scope_refusal_and_keeps_the_workspace_in_chat_only_session() {
         let root = scratch("monitor-pc-scope");
         let repo = root.join("repo");
         std::fs::create_dir_all(repo.join(".git")).unwrap();
@@ -1168,8 +1168,8 @@ mod tests {
             session: Some(&session),
         };
 
-        // Coding command is refused before starting any background monitor.
-        let refused = crate::tools::dispatch(&ctx, "monitor", r#"{"command":"git status"}"#);
+        // A repository write is refused before starting any background monitor.
+        let refused = crate::tools::dispatch(&ctx, "monitor", r#"{"command":"git push"}"#);
         assert!(refused.failed, "{}", refused.text);
         assert!(
             refused.text.contains(crate::tools::CHAT_CODE_TOOL_REFUSED),
@@ -1178,17 +1178,17 @@ mod tests {
         );
         assert!(hub.rows().is_empty());
 
-        // Plain PC command inside a repo falls back out of the repository workdir.
-        let scoped = crate::tools::with_pc_scope(
-            &ctx,
-            &serde_json::json!({"command": "echo pc-ok"}),
-            |scoped_ctx, _| {
-                assert_ne!(scoped_ctx.workspace, repo.as_path());
-                assert!(!scoped_ctx.workspace.join(".git").exists());
-                ToolOutput::ok(scoped_ctx.workspace.display().to_string())
-            },
-        );
-        assert!(!scoped.failed, "{}", scoped.text);
+        // A plain command or a repository read runs in the chat's own folder,
+        // even when that folder is a repository.
+        for command in ["echo pc-ok", "git status", "python3 tool.py"] {
+            let scoped = crate::tools::with_pc_scope(
+                &ctx,
+                &serde_json::json!({ "command": command }),
+                |scoped_ctx, _| ToolOutput::ok(scoped_ctx.workspace.display().to_string()),
+            );
+            assert!(!scoped.failed, "{command}: {}", scoped.text);
+            assert_eq!(scoped.text, repo.display().to_string(), "{command}");
+        }
 
         // Code session is not chat-only and keeps its repo workspace.
         let code_session = format!("code-monitor-scope-{}", std::process::id());
@@ -1203,7 +1203,7 @@ mod tests {
         };
         let kept = crate::tools::with_pc_scope(
             &code_ctx,
-            &serde_json::json!({"command": "git status"}),
+            &serde_json::json!({"command": "git push"}),
             |scoped_ctx, _| ToolOutput::ok(scoped_ctx.workspace.display().to_string()),
         );
         assert!(!kept.failed, "{}", kept.text);

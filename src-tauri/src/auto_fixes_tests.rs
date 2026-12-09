@@ -187,12 +187,24 @@ fn a_switched_on_look_runs_once_and_its_receipt_lands_on_the_card() {
 }
 
 #[test]
-fn without_the_system_state_grant_the_receipt_says_what_to_turn_on() {
+fn with_system_state_turned_off_the_receipt_says_what_to_turn_on() {
     let d = scratch("scope");
+    nyx_agent::harness::use_key_store_for(
+        &d,
+        std::sync::Arc::new(nyx_agent::harness::MemoryKeyStore::new()),
+    );
+    let grant = nyx_agent::harness::grant_scope(
+        &d,
+        &nyx_agent::harness::Scope::SystemState,
+        None,
+        nyx_agent::harness::UserClick::from_click(),
+    )
+    .unwrap();
+    assert_eq!(nyx_agent::harness::revoke_grant(&d, &grant.id), Ok(true));
     set_fix(&d, "crashCheck", true).unwrap();
     let card = crash_card("crash-1", "bluetoothd");
     assert!(crate::pulse::add_post(&d, card.clone()).unwrap());
-    // The real look, with no grant in this config folder: it asks and runs nothing.
+    // The real look, with the scope turned off in this config folder: it asks and runs nothing.
     let look = |name: &repair::ProgramName| crash_look(&d, name);
     assert_eq!(after_post(&d, &[card], NOW, &look), 1);
     assert_eq!(

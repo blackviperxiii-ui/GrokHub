@@ -20,6 +20,25 @@ pub fn normalize_code(c: &str) -> String {
         .collect()
 }
 
+/// Canonical transcript bytes binding a pairing code and both peer IDs for
+/// X25519 + HKDF-SHA256 sync key agreement. Returns `None` when the code or
+/// either ID is empty after normalization/trimming.
+pub fn pair_code_binding(code: &str, initiator_id: &str, responder_id: &str) -> Option<Vec<u8>> {
+    let norm = normalize_code(code);
+    let init = initiator_id.trim();
+    let resp = responder_id.trim();
+    if norm.is_empty() || init.is_empty() || resp.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(norm.len() + init.len() + resp.len() + 3);
+    out.extend_from_slice(norm.as_bytes());
+    out.push(0);
+    out.extend_from_slice(init.as_bytes());
+    out.push(0);
+    out.extend_from_slice(resp.as_bytes());
+    Some(out)
+}
+
 pub fn make_pair_code() -> String {
     let mut bytes = [0u8; 6];
     fill_random(&mut bytes);
@@ -56,7 +75,7 @@ pub fn pick_lan_ipv4(candidates: &[&str]) -> Option<String> {
     best.map(|(_, s)| s)
 }
 
-fn lan_rank(ip: std::net::Ipv4Addr) -> Option<u8> {
+pub(crate) fn lan_rank(ip: std::net::Ipv4Addr) -> Option<u8> {
     if ip.is_loopback() || ip.is_unspecified() || ip.is_link_local() || ip.is_multicast() {
         return None;
     }
@@ -78,8 +97,8 @@ fn lan_rank(ip: std::net::Ipv4Addr) -> Option<u8> {
 
 pub fn hub_pair_url(port: u16, lan_ip: Option<&str>) -> String {
     match lan_ip.filter(|s| !s.is_empty()) {
-        Some(ip) => format!("http://{ip}:{port}"),
-        None => format!("http://127.0.0.1:{port}"),
+        Some(ip) => format!("https://{ip}:{port}"),
+        None => format!("https://127.0.0.1:{port}"),
     }
 }
 
@@ -116,6 +135,12 @@ mod tests {
         assert_eq!(normalize_code("abc-234"), "ABC234");
         assert_eq!(normalize_code("ab c-23 4"), "ABC234");
         assert_eq!(normalize_code(""), "");
+        assert_eq!(
+            pair_code_binding("k7m-2qx", "d-lap", "d-hub"),
+            pair_code_binding("K7M2QX", " d-lap ", " d-hub ")
+        );
+        assert!(pair_code_binding("---", "d-lap", "d-hub").is_none());
+        assert!(pair_code_binding("K7M2QX", " ", "d-hub").is_none());
     }
 
     #[test]
@@ -150,9 +175,9 @@ mod tests {
         assert_eq!(pick_lan_ipv4(&["127.0.0.1", "0.0.0.0"]), None);
         assert_eq!(
             hub_pair_url(18766, Some("192.168.1.40")),
-            "http://192.168.1.40:18766"
+            "https://192.168.1.40:18766"
         );
-        assert_eq!(hub_pair_url(18766, None), "http://127.0.0.1:18766");
+        assert_eq!(hub_pair_url(18766, None), "https://127.0.0.1:18766");
         assert!(
             !hub_pair_url(18766, pick_lan_ipv4(&["192.168.1.40"]).as_deref()).contains("<lan>")
         );

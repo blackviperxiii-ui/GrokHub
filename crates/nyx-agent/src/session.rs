@@ -1461,15 +1461,29 @@ pub fn export_markdown(id: &str) -> Result<String, String> {
         match record {
             Record::Item(InputItem::Message { role, .. }) if role == "system" => {}
             Record::Item(InputItem::Message { role, content }) => {
+                let text = visible_text(role, content);
+                let shown_role = if role == "assistant" {
+                    "assistant"
+                } else {
+                    "user"
+                };
+                if nyx_core::hide_from_transcript(shown_role, &text) {
+                    continue;
+                }
+                let text = if shown_role == "assistant" {
+                    nyx_core::scrub_visible_assistant_text(&text)
+                } else {
+                    text
+                };
+                if text.trim().is_empty() {
+                    continue;
+                }
                 let heading = if role == "assistant" {
                     "Assistant"
                 } else {
                     "User"
                 };
-                out.push_str(&format!(
-                    "\n## {heading}\n\n{}\n",
-                    visible_text(role, content)
-                ));
+                out.push_str(&format!("\n## {heading}\n\n{text}\n"));
             }
             Record::Item(InputItem::FunctionCall {
                 name, arguments, ..
@@ -1755,6 +1769,18 @@ fn pairs_of(info: &SessionInfo, tools: bool, thoughts: bool) -> Vec<(String, Str
                 } else {
                     "user"
                 };
+                // Harness steering and discarded stubs stay model-only.
+                if nyx_core::hide_from_transcript(role, &text) {
+                    continue;
+                }
+                let text = if role == "assistant" {
+                    nyx_core::scrub_visible_assistant_text(&text)
+                } else {
+                    text
+                };
+                if text.trim().is_empty() {
+                    continue;
+                }
                 pairs.push((role.to_string(), text));
             }
             Record::Item(InputItem::FunctionCall {
@@ -4180,6 +4206,83 @@ mod tests {
         assert!(md.contains("hi there"));
         assert!(!md.contains("Talk style for this turn"));
         assert!(!md.contains("cabin-volatile"));
+    }
+
+    #[test]
+    fn harness_steering_and_discarded_attempts_never_show_in_chat_history_or_export() {
+        let (_dir, _guard) = isolated("steering-leak");
+        let id = "native-steering-leak";
+        let redirect = crate::compact::cabin_note_text(
+            "Redirect: the last several steps did no new work (every call failed).",
+        );
+        let refusal = crate::compact::cabin_note_text(
+            "You refused this ask, but a tool or route for it was offered this turn \
+             (or listed in the tool index). Call it now — automation_list, \
+             connection_reload, github__search_issues, notion__notion-get-self.",
+        );
+        record_turn(
+            id,
+            "/work",
+            "grok-4.7",
+            &[
+                user("check my board"),
+                assistant(nyx_core::DISCARDED_ATTEMPT),
+                user(&redirect),
+                user(&refusal),
+                assistant(
+                    "The notion attachment tool keeps failing, so switching to \
+                     notion__notion-get-self",
+                ),
+            ],
+            &Usage::default(),
+            "SuperGrok pool",
+            "check my board",
+        )
+        .unwrap();
+        let loaded = load_session(id).unwrap();
+        // Model history still holds steering and the discarded stub.
+        let raw = format!("{:?}", loaded.input());
+        assert!(raw.contains("<cabin-note>"), "{raw}");
+        assert!(raw.contains(nyx_core::DISCARDED_ATTEMPT), "{raw}");
+        assert!(raw.contains("notion__notion-get-self"), "{raw}");
+
+        let pairs = transcript_pairs(&loaded);
+        let joined = pairs
+            .iter()
+            .map(|(r, t)| format!("{r}:{t}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !joined.contains("<cabin-note>"),
+            "cabin-note leaked into transcript: {joined}"
+        );
+        assert!(
+            !joined.contains("Redirect: the last several steps"),
+            "{joined}"
+        );
+        assert!(
+            !joined.contains("You refused this ask"),
+            "{joined}"
+        );
+        assert!(
+            !joined.contains("notion__notion-get-self"),
+            "raw tool id in transcript: {joined}"
+        );
+        assert!(
+            !joined.contains(nyx_core::DISCARDED_ATTEMPT),
+            "discarded stub in transcript: {joined}"
+        );
+        assert!(
+            joined.contains("Get self") || joined.contains("get self"),
+            "plain tool words missing: {joined}"
+        );
+        assert!(joined.contains("check my board"), "{joined}");
+
+        let md = export_markdown(id).unwrap();
+        assert!(!md.contains("<cabin-note>"), "{md}");
+        assert!(!md.contains("Redirect: the last several steps"), "{md}");
+        assert!(!md.contains(nyx_core::DISCARDED_ATTEMPT), "{md}");
+        assert!(!md.contains("notion__notion-get-self"), "{md}");
     }
 
     #[test]

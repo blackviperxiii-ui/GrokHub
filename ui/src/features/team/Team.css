@@ -65,9 +65,20 @@
     box-shadow var(--t-fast) var(--ease-out);
 }
 
-.team.page-shell .card:hover,
 .team.page-shell .card:focus-within {
   border-color: color-mix(in srgb, var(--red) 48%, var(--border));
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .team.page-shell .card:hover {
+    border-color: color-mix(in srgb, var(--red) 48%, var(--border));
+  }
+}
+
+.team.page-shell .card.team-task {
+  background: color-mix(in srgb, var(--panel) 78%, var(--bg));
+  border-color: color-mix(in srgb, var(--border) 75%, transparent);
+  box-shadow: none;
 }
 
 .team-card-head {
@@ -82,7 +93,7 @@
   display: inline-flex;
   align-items: center;
   gap: var(--space-4);
-  padding: 2px var(--space-8);
+  padding: var(--space-2) var(--space-8);
   border-radius: var(--radius-xs);
   border: 1px solid var(--border);
   background: var(--raised);
@@ -136,9 +147,11 @@
   color: var(--danger-text);
 }
 
-.team.page-shell .team-remove-btn:hover:not(:disabled) {
-  background: var(--red-wash);
-  border-color: color-mix(in srgb, var(--red) 45%, var(--border));
+@media (hover: hover) and (pointer: fine) {
+  .team.page-shell .team-remove-btn:hover:not(:disabled) {
+    background: var(--red-wash);
+    border-color: color-mix(in srgb, var(--red) 45%, var(--border));
+  }
 }
 
 .team-task details {
@@ -148,14 +161,90 @@
 }
 
 .team-task summary {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-4);
+  min-height: 28px;
   cursor: pointer;
   color: var(--muted);
   font-size: var(--font-caption);
   font-weight: 500;
 }
 
-.team-task summary:hover {
-  color: var(--text);
+@media (hover: hover) and (pointer: fine) {
+  .team-task summary:hover {
+    color: var(--text);
+  }
+}
+
+.team-form .team-check {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-8);
+  min-height: 28px;
+  cursor: pointer;
+}
+
+.team-form .team-check input[type="checkbox"] {
+  appearance: none;
+  position: relative;
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  min-width: 24px;
+  min-height: 24px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  cursor: pointer;
+}
+
+.team-form .team-check input[type="checkbox"]::before {
+  content: "";
+  width: 18px;
+  height: 18px;
+  border-radius: var(--radius-xs);
+  border: 1.5px solid var(--field-border);
+  background: var(--panel);
+  box-sizing: border-box;
+  transition:
+    background-color var(--t-fast) var(--ease-out),
+    border-color var(--t-fast) var(--ease-out);
+}
+
+.team-form .team-check input[type="checkbox"]:checked::before {
+  background: var(--red);
+  border-color: var(--red);
+}
+
+.team-form .team-check input[type="checkbox"]:checked::after {
+  content: "";
+  position: absolute;
+  width: 5px;
+  height: 9px;
+  border-right: 2px solid var(--on-red);
+  border-bottom: 2px solid var(--on-red);
+  transform: translateY(-1px) rotate(45deg);
+}
+
+@media (forced-colors: active) {
+  .team-form .team-check input[type="checkbox"]::before {
+    border-color: ButtonText;
+    background: Canvas;
+  }
+
+  .team-form .team-check input[type="checkbox"]:checked::before {
+    border-color: Highlight;
+    background: Highlight;
+  }
+
+  .team-form .team-check input[type="checkbox"]:checked::after {
+    border-color: HighlightText;
+  }
 }
 
 .team.page-shell input:focus-visible,
@@ -163,7 +252,8 @@
 .team.page-shell textarea:focus-visible,
 .team.page-shell button:focus-visible,
 .team.page-shell summary:focus-visible {
-  outline: none;
+  outline: 2px solid transparent;
+  outline-offset: 2px;
   box-shadow: var(--ring);
 }
 
@@ -184,7 +274,7 @@
 }
 
 @media (prefers-reduced-motion: no-preference) {
-  .team-skel {
+  :root:not([data-reduce-motion="true"]) .team-skel {
     animation: team-pulse 1.4s ease-in-out infinite alternate;
   }
 

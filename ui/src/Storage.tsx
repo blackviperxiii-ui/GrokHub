@@ -1,3 +1,4 @@
+import { errorText } from "./errorText";
 import { useEffect, useState } from "react";
 import { getStorage, storageBringOver, storageOpen, storageReset, type StorageAnswer, type StorageView } from "./storageApi";
 import { ConfirmRow } from "./ui";
@@ -12,7 +13,7 @@ export function Storage() {
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
-    getStorage().then(setView, (err) => setStatus(String(err)));
+    getStorage().then(setView, (err) => setStatus(errorText(err)));
   }, []);
 
   async function run(work: () => Promise<StorageAnswer>) {
@@ -23,7 +24,7 @@ export function Storage() {
       setView(got.view);
       setStatus(got.status);
     } catch (err) {
-      setStatus(String(err));
+      setStatus(errorText(err));
     } finally {
       setBusy(false);
     }
@@ -33,7 +34,7 @@ export function Storage() {
     try {
       await storageOpen(key);
     } catch (err) {
-      setStatus(String(err));
+      setStatus(errorText(err));
     }
   }
 

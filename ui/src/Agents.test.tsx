@@ -60,6 +60,7 @@ vi.mock("./transport", async (original) => ({
 import {
   Agents,
   AGENTS_EMPTY,
+  AGENTS_LEDE,
   AGENTS_NO_CHAT,
   CHECKS_BLOCKED,
   CHECKS_NOTE,
@@ -325,6 +326,9 @@ describe("Agents", () => {
 
   it("asks for a chat first and reads nothing without one", () => {
     render(<Agents onOpenChat={() => {}} />);
+    expect(screen.getByRole("region", { name: "Running now" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Running now" })).toBeInTheDocument();
+    expect(screen.getByText(AGENTS_LEDE)).toBeInTheDocument();
     expect(screen.getByText(AGENTS_NO_CHAT)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Open chat" })).toBeDisabled();
     expect(api.getQueue).not.toHaveBeenCalled();
@@ -369,14 +373,41 @@ describe("Agents", () => {
     expect(screen.queryByRole("button", { name: "Stop all" })).toBeNull();
   });
 
-  it("Stop all stops every task of the chat", async () => {
+  it("Stop all stops all 2 running helpers immediately without a confirm modal", async () => {
     api.getQueue.mockResolvedValue(QUEUE);
     api.stopTask.mockResolvedValue({ tasks: [], todos: [] });
     render(<Agents conversationId="shell-c1" onOpenChat={() => {}} />);
 
-    await userEvent.click(await screen.findByRole("button", { name: "Stop all" }));
+    const tasks = await screen.findByRole("list", { name: "Tasks" });
+    expect(within(tasks).getAllByRole("button", { name: "Stop" })).toHaveLength(2);
+
+    await userEvent.click(screen.getByRole("button", { name: "Stop all" }));
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(api.stopTask).toHaveBeenCalledTimes(1);
     expect(api.stopTask).toHaveBeenCalledWith("shell-c1", undefined);
     expect(await screen.findByText(AGENTS_EMPTY)).toBeInTheDocument();
+  });
+
+  it("Helpers panel Stop all stops its 1 running helper immediately without a confirm modal", async () => {
+    api.getQueue.mockResolvedValue({
+      tasks: [{ id: "t1", title: "cargo test --workspace", status: "running", live: true }],
+      todos: [],
+    });
+    api.stopTask.mockResolvedValue({
+      tasks: [{ id: "t1", title: "cargo test --workspace", status: "stopped", live: false }],
+      todos: [],
+    });
+    render(<Agents conversationId="shell-c1" />);
+
+    const helpers = await screen.findByRole("list", { name: "Helpers and commands" });
+    expect(within(helpers).getAllByRole("button", { name: "Stop" })).toHaveLength(1);
+
+    await userEvent.click(screen.getByRole("button", { name: "Stop all" }));
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(api.stopTask).toHaveBeenCalledTimes(1);
+    expect(api.stopTask).toHaveBeenCalledWith("shell-c1", undefined);
+    expect(await screen.findByText("Stopped · t1")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Stop all" })).toBeNull();
   });
 
   it("Steer sends the typed words to that live helper and closes its box", async () => {

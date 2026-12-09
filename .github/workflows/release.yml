@@ -148,6 +148,9 @@ jobs:
       - name: Release names
         shell: bash
         run: ./scripts/name-shell-bundles.sh "$RUNNER_OS"
+      - name: Package unsigned Windows Store MSIX
+        if: runner.os == 'Windows'
+        run: node scripts/package-windows-msix.mjs
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: shell-${{ runner.os }}
@@ -227,6 +230,8 @@ jobs:
           files=("dist-release/nyx-agent-v$ver-linux-amd64.AppImage" "dist-release/nyx-agent-v$ver-linux-amd64.deb" "dist-release/Nyx-Agent-Setup-$ver.exe")
           mac="dist-release/nyx-agent-v$ver-macos-arm64.app.tar.gz"
           if [ -e "$mac" ]; then files+=("$mac"); fi
+          msix="dist-release/Nyx-Agent-$ver-x64.msix"
+          if [ -e "$msix" ]; then files+=("$msix"); fi
           for f in "${files[@]}"; do
             minisign -S -s "$key" -m "$f" -t "nyx agent $TAG"
             minisign -V -p packaging/minisign.pub -m "$f"
@@ -240,6 +245,11 @@ jobs:
       - name: Write SHA256SUMS
         working-directory: dist-release
         run: |
+          ver="$(tr -d '[:space:]' < ../VERSION)"
+          if [ ! -s "Nyx-Agent-$ver-x64.msix" ]; then
+            echo "::error::missing dist-release/Nyx-Agent-$ver-x64.msix" >&2
+            exit 1
+          fi
           sha256sum -- * | sort -k2 > SHA256SUMS
           cat SHA256SUMS
       - name: Sign SHA256SUMS
@@ -283,14 +293,19 @@ jobs:
             `curl -fsSL https://raw.githubusercontent.com/${{ github.repository }}/main/scripts/install.sh | bash`,
             which checks the signature first (`--from-source` builds a clone instead).
 
-            **Windows:** run `Nyx-Agent-Setup-*.exe`.
+            **Windows (Microsoft Store — Windows 11 Smart App Control path):** install
+            from Microsoft Store (the Store signs `Nyx-Agent-*.msix` on ingestion so
+            Windows 11 Smart App Control allows it without a paid certificate).
+
+            **Windows (direct download):** run `Nyx-Agent-Setup-*.exe` (not
+            Authenticode-signed; Windows SmartScreen or Smart App Control may block it).
 
             **macOS (Apple silicon):** `nyx-agent-v*-macos-arm64.dmg` (tagged and
             nightly releases; per-merge beta builds skip it). The .dmg isn't
             signed yet, so right-click the app and choose Open the first time.
 
             ## Verify
-            `SHA256SUMS` lists every file's SHA-256 and `SHA256SUMS.minisig` signs it.
+            `SHA256SUMS` lists every file's SHA-256 (including `Nyx-Agent-Setup-*.exe`,
+            `Nyx-Agent-*.msix`, Linux, and macOS bundles) and `SHA256SUMS.minisig` signs it.
             `minisign -V -p minisign.pub -m SHA256SUMS`, then `sha256sum -c SHA256SUMS --ignore-missing`.
             The public key is `packaging/minisign.pub` in the repo. Nyx Agent's updater checks both before it installs.
-            The Windows installer isn't Authenticode-signed yet, so SmartScreen may ask before it runs.

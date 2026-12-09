@@ -1,5 +1,6 @@
 // Get to know you (src-tauri/src/onboard.rs): the stage after Auto Setup's
 // first run that drafts USER.md, SOUL.md and MEMORY.md for review.
+import { errorText } from "./errorText";
 import { call, inShell } from "./transport";
 
 export type Step = "welcome" | "about" | "soul" | "life" | "review" | "done";
@@ -106,7 +107,7 @@ export async function openImport(): Promise<string | null> {
     const seen = await onboard({ act: "view" });
     if (!seen?.openclaw) return NO_WORKSPACE;
   } catch (err) {
-    return String(err);
+    return errorText(err);
   }
   window.dispatchEvent(new CustomEvent(OPEN_EVENT, { detail: { import: true } }));
   return null;

@@ -13,10 +13,18 @@ export function personalityName(page: { current: string; presets: { id: string; 
 }
 
 /** The local pill's text: calls, never bytes, as Privacy & data counts them. */
-export function localText(page: { offlineOnly: boolean; sentCalls?: number | null } | null): string {
+export function localText(
+  page: {
+    offlineOnly: boolean;
+    sentCalls?: number | null;
+    forcedLocal?: string | null;
+  } | null,
+): string {
   const calls = page?.sentCalls;
   const count = typeof calls === "number" ? calls : null;
   if (page?.offlineOnly) return count === null ? "Offline only" : `Offline only · ${count} sent`;
+  const forced = page?.forcedLocal?.trim();
+  if (forced) return `Local: ${forced}`;
   if (count === 0) return "Local · 0 sent";
   return count === null ? "Local first" : `Local first · ${count} sent`;
 }
@@ -114,6 +122,7 @@ export function StatusPills({
           type="button"
           className="pill pill-personality"
           aria-label={voice}
+          title={`${voice}. Opens Personality.`}
           onClick={() => onSettings("personality")}
         >
           <span className="pill-dot" aria-hidden="true" />

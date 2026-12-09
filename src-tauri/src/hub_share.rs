@@ -41,6 +41,17 @@ pub struct PeerView {
     pub name: String,
     /// Unix ms; 0 when it has not called since pairing.
     pub last_seen: u64,
+    /// True while sharing is on and a recent heartbeat/call landed within `DEAD_PEER_MS`.
+    #[serde(default)]
+    pub online: bool,
+}
+
+/// A VPN / overlay join address under Other networks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OtherNetworkView {
+    pub label: String,
+    pub address: String,
 }
 
 /// What Devices shows about sharing.
@@ -53,10 +64,15 @@ pub struct ShareView {
     pub code: String,
     /// The address the other computer opens, without the code.
     pub address: String,
+    /// Tailscale / VPN addresses; empty when none or while off.
+    pub other_networks: Vec<OtherNetworkView>,
     /// True when the code is gone because a computer paired with it; false
     /// when it was burned by wrong guesses, or while a code is live.
     pub paired_since_code: bool,
     pub peers: Vec<PeerView>,
+    /// User-configured Cloudflare Tunnel HTTPS URL while sharing and away-from-home are enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tunnel_url: Option<String>,
 }
 
 /// A paired computer as the file knows it: its id and its token. A computer
@@ -66,7 +82,7 @@ type PeerKey = (String, String);
 fn peer_keys(st: &HubState) -> Vec<PeerKey> {
     st.peers
         .iter()
-        .map(|p| (p.id.clone(), p.token.clone()))
+        .map(|p| (p.id.clone(), p.auth_key().to_string()))
         .collect()
 }
 
@@ -96,6 +112,7 @@ fn keep_theirs(mine: &mut HubState, theirs: HubState, ours: &Ours) {
     if mine.inhabit.is_none() && theirs.inhabit != ours.inhabit {
         mine.inhabit = theirs.inhabit;
     }
+    mine.sync_epoch = mine.sync_epoch.max(theirs.sync_epoch);
 }
 
 /// Who this hub is, whether it is sharing, and who is paired with it.
@@ -117,29 +134,45 @@ pub struct HubShare {
     /// The paired computers when the current pairing code was made. A code
     /// that is gone was used if the list changed since, and burned otherwise.
     at_code: Mutex<Vec<PeerKey>>,
-    /// The port the listener is bound to, once it is. A listener can't be
-    /// unbound while the app runs, so stopping share keeps it and closes the
-    /// pairing instead.
+    /// The port the listener is bound to, once it is.
     bound: Mutex<Option<u16>>,
+    /// Handle for a stoppable `nyx-hub` listener started with `persist_tls_in_dir`.
+    server_handle: Mutex<Option<nyx_hub::ServerHandle>>,
     /// Starts the listener on a port (0 for any free one), with the agent
     /// door when there is one; the app uses the real hub, tests use loopback.
     bind: Bind,
+    /// When true, `ensure_bound` uses `nyx_hub::serve_lan_with_dir` with `config_dir()`.
+    persist_tls_in_dir: bool,
     /// This computer's LAN address.
     lan: fn() -> Option<IpAddr>,
     /// Where paired computers message shared agents. It must be in place
     /// before the listener starts, which is once per launch.
     door: Option<Arc<A2aDoor>>,
+    /// Keychain backend used to delete a revoked peer's E2EE sync root key.
+    sync_keys: Option<nyx_hub::SyncKeyBackend>,
 }
 
 type Bind = fn(Arc<Mutex<HubState>>, u16, Option<Arc<A2aDoor>>) -> Result<u16, String>;
 
+/// Preferred Fleet share LAN IP: real adapter with a gateway, not VPN overlays.
+fn share_lan_ip() -> Option<IpAddr> {
+    nyx_core::live_primary_ip()?.parse().ok()
+}
+
 fn peer_views(st: &HubState) -> Vec<PeerView> {
+    let now = now_ms();
     st.peers
         .iter()
-        .map(|p| PeerView {
-            id: p.id.clone(),
-            name: p.name.clone(),
-            last_seen: p.last_seen,
+        .map(|p| {
+            let online = st.sharing
+                && p.last_heartbeat_ms > 0
+                && nyx_core::fleet::peer_online(None, p.last_heartbeat_ms, now);
+            PeerView {
+                id: p.id.clone(),
+                name: p.name.clone(),
+                last_seen: p.last_seen,
+                online,
+            }
         })
         .collect()
 }
@@ -149,16 +182,47 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl HubShare {
-    /// The hub as the config folder has it: its paired computers stay, but
-    /// sharing is off, and no pairing code, share or hand-off carries over.
+    /// The hub as the config folder has it: its paired computers stay, and its
+    /// identity public key is loaded from the OS keychain (private key stays
+    /// in the keychain). Call [`Self::resume`] after `open` to restore paired
+    /// peer listening across restarts/crashes/reboots.
     pub fn open(config_dir: &Path, door: Arc<A2aDoor>) -> Self {
-        Self {
+        let mut share = Self {
             door: Some(door),
+            persist_tls_in_dir: true,
+            sync_keys: Some(Arc::new(nyx_agent::fleet_keys::os_backend())),
             ..Self::with(
                 config_dir,
                 nyx_hub::serve_lan_with,
-                crate::remote::lan_ip,
+                share_lan_ip,
             )
+        };
+        share.load_identity_public_key();
+        share
+    }
+
+    /// Headless hub for `--fleet-service` (no `A2aDoor`).
+    pub fn open_headless(config_dir: &Path) -> Self {
+        let mut share = Self {
+            persist_tls_in_dir: true,
+            sync_keys: Some(Arc::new(nyx_agent::fleet_keys::os_backend())),
+            ..Self::with(
+                config_dir,
+                nyx_hub::serve_lan_with,
+                share_lan_ip,
+            )
+        };
+        share.load_identity_public_key();
+        share
+    }
+
+    fn load_identity_public_key(&mut self) {
+        if cfg!(test) {
+            return;
+        }
+        let backend = nyx_agent::fleet_keys::os_backend();
+        if let Ok(id) = nyx_agent::fleet_keys::ensure_identity(&backend) {
+            lock(&self.hub).identity_public_key = Some(id.public_key_hex);
         }
     }
 
@@ -197,42 +261,163 @@ impl HubShare {
             ours,
             at_code: Mutex::new(peers),
             bound: Mutex::new(None),
+            server_handle: Mutex::new(None),
             bind,
+            persist_tls_in_dir: false,
             lan,
             door: None,
+            sync_keys: None,
         }
+    }
+
+    fn config_dir(&self) -> &Path {
+        self.path.parent().unwrap_or(Path::new("."))
     }
 
     /// Start share: listens on the LAN and mints a pairing code when none is live.
     pub fn start(&self) -> Result<ShareView, String> {
-        let mut bound = lock(&self.bound);
-        let port = match *bound {
-            Some(port) => port,
-            None => {
-                let want = lock(&self.hub).port;
-                let want = if want == 0 { DEFAULT_PORT } else { want };
-                let port = (self.bind)(self.hub.clone(), want, self.door.clone()).map_err(|e| {
-                    if nyx_core::pair::lan_bind_in_use(&e) {
-                        format!(
-                            "Port {want} is already in use. Stop the other hub on this computer, then try again."
-                        )
-                    } else {
-                        "Sharing could not start on this computer's network.".to_string()
-                    }
-                })?;
-                *bound = Some(port);
-                port
-            }
-        };
-        drop(bound);
-        {
+        let port = self.ensure_bound()?;
+        let (name, device_id, key_fp) = {
             let mut st = lock(&self.hub);
             st.sharing = true;
             st.port = port;
             if start_hub_rotates_pair(st.pair.as_ref().map(|p| p.expires_at), now_ms()) {
                 self.rotate(&mut st);
             }
+            let key_fp = st
+                .identity_public_key
+                .as_deref()
+                .map(nyx_core::fleet_reconnect::key_fingerprint);
+            (st.device_name.clone(), st.device_id.clone(), key_fp)
+        };
+        self.persist();
+        self.publish_mdns(&name, port, Some(&device_id), key_fp.as_deref());
+        Ok(self.view())
+    }
+
+    /// Resume listening for already-paired peers at startup (after app restart,
+    /// crash, update, or reboot) WITHOUT opening a pairing code. No-op when no
+    /// peers are paired.
+    pub fn resume(&self) -> Result<bool, String> {
+        if lock(&self.hub).peers.is_empty() {
+            return Ok(false);
         }
+        let port = self.ensure_bound()?;
+        let (name, device_id, key_fp) = {
+            let mut st = lock(&self.hub);
+            st.sharing = true;
+            st.pair = None;
+            st.port = port;
+            let key_fp = st
+                .identity_public_key
+                .as_deref()
+                .map(nyx_core::fleet_reconnect::key_fingerprint);
+            (st.device_name.clone(), st.device_id.clone(), key_fp)
+        };
+        self.publish_mdns(&name, port, Some(&device_id), key_fp.as_deref());
+        Ok(true)
+    }
+
+    /// Resume listening as a stoppable server for `--fleet-service` so it can
+    /// cleanly release port 18766 when the GUI shell starts.
+    pub fn resume_stoppable(&self) -> Result<Option<nyx_hub::ServerHandle>, String> {
+        if lock(&self.hub).peers.is_empty() {
+            return Ok(None);
+        }
+        let want = lock(&self.hub).port;
+        let want = if want == 0 { DEFAULT_PORT } else { want };
+        let handle = nyx_hub::serve_lan_stoppable_with_dir(
+            self.hub.clone(),
+            want,
+            self.door.clone(),
+            self.config_dir(),
+        )?;
+        let port = handle.port();
+        *lock(&self.bound) = Some(port);
+        let (name, device_id, key_fp) = {
+            let mut st = lock(&self.hub);
+            st.sharing = true;
+            st.pair = None;
+            st.port = port;
+            let key_fp = st
+                .identity_public_key
+                .as_deref()
+                .map(nyx_core::fleet_reconnect::key_fingerprint);
+            (st.device_name.clone(), st.device_id.clone(), key_fp)
+        };
+        self.publish_mdns(&name, port, Some(&device_id), key_fp.as_deref());
+        Ok(Some(handle))
+    }
+
+    fn ensure_bound(&self) -> Result<u16, String> {
+        let mut bound = lock(&self.bound);
+        if let Some(port) = *bound {
+            return Ok(port);
+        }
+        let want = lock(&self.hub).port;
+        let want = if want == 0 { DEFAULT_PORT } else { want };
+        let res = if self.persist_tls_in_dir {
+            nyx_hub::serve_lan_stoppable_with_dir(
+                self.hub.clone(),
+                want,
+                self.door.clone(),
+                self.config_dir(),
+            )
+            .map(|handle| {
+                let port = handle.port();
+                *lock(&self.server_handle) = Some(handle);
+                port
+            })
+        } else {
+            (self.bind)(self.hub.clone(), want, self.door.clone())
+        };
+        let port = res.map_err(|e| {
+            if nyx_core::pair::lan_bind_in_use(&e) {
+                format!(
+                    "Port {want} is already in use. Stop the other hub on this computer, then try again."
+                )
+            } else {
+                "Sharing could not start on this computer's network.".to_string()
+            }
+        })?;
+        *bound = Some(port);
+        Ok(port)
+    }
+
+    /// Re-advertise mDNS when sharing is active and the host's IP/network changed.
+    pub fn refresh_mdns_on_network_change(&self) {
+        let Some(port) = *lock(&self.bound) else {
+            return;
+        };
+        let (sharing, name, device_id, key_fp) = {
+            let st = lock(&self.hub);
+            let key_fp = st
+                .identity_public_key
+                .as_deref()
+                .map(nyx_core::fleet_reconnect::key_fingerprint);
+            (
+                st.sharing,
+                st.device_name.clone(),
+                st.device_id.clone(),
+                key_fp,
+            )
+        };
+        if sharing {
+            self.publish_mdns(&name, port, Some(&device_id), key_fp.as_deref());
+        }
+    }
+
+    /// Forget a paired peer on explicit unpair, revoke its bearer token and
+    /// E2EE sync key, and rotate `sync_epoch`.
+    pub fn unpair_peer(&self, peer_id: &str) -> Result<ShareView, String> {
+        let removed = lock(&self.hub).unpair_peer(peer_id);
+        if !removed {
+            return Err("That computer is not paired.".into());
+        }
+        if let Some(ref backend) = self.sync_keys {
+            let _ = nyx_agent::fleet_keys::store_sync_root_key(&**backend, peer_id, None);
+        }
+        self.recheck();
         self.persist();
         Ok(self.view())
     }
@@ -240,6 +425,7 @@ impl HubShare {
     /// Stop sharing: the pairing code goes, so no new computer can pair,
     /// and the paired computers' turns with shared agents stop.
     pub fn stop(&self) -> ShareView {
+        nyx_core::stop_advertise();
         {
             let mut st = lock(&self.hub);
             st.sharing = false;
@@ -248,6 +434,37 @@ impl HubShare {
         self.recheck();
         self.persist();
         self.view()
+    }
+
+    /// Stops sharing AND tears down any stoppable `nyx-hub` listener handle.
+    /// Stops sharing AND tears down any stoppable `nyx-hub` listener handle.
+    pub fn stop_listener(&self) -> ShareView {
+        let _ = self.stop();
+        if let Some(handle) = lock(&self.server_handle).take() {
+            handle.stop();
+        }
+        *lock(&self.bound) = None;
+        self.view()
+    }
+
+    fn publish_mdns(
+        &self,
+        name: &str,
+        port: u16,
+        device_id: Option<&str>,
+        key_fp: Option<&str>,
+    ) {
+        if self.persist_tls_in_dir && !nyx_core::fleet_lan::lan_bind_allowed(self.config_dir()) {
+            return;
+        }
+        let Some(ip) = (self.lan)().map(|ip| ip.to_string()) else {
+            return;
+        };
+        if let Err(e) =
+            nyx_core::advertise_share_with_identity(name, &ip, port, device_id, key_fp)
+        {
+            eprintln!("fleet share mDNS: {e}");
+        }
     }
 
     /// The agent door looks again at who may reach which agent and stops
@@ -305,18 +522,46 @@ impl HubShare {
             .unwrap_or_default();
         let paired_since_code =
             st.sharing && code.is_empty() && peer_keys(&st) != *lock(&self.at_code);
-        let lan = (self.lan)().map(|ip| ip.to_string());
+        let allow_lan = !self.persist_tls_in_dir
+            || nyx_core::fleet_lan::lan_bind_allowed(self.config_dir());
+        let lan = if allow_lan {
+            (self.lan)().map(|ip| ip.to_string())
+        } else {
+            None
+        };
+        let (address, other_networks) = if st.sharing {
+            let primary = hub_pair_url(port, lan.as_deref());
+            let others = if lan.is_some() {
+                nyx_core::share_addresses(port)
+                    .1
+                    .into_iter()
+                    .map(|n| OtherNetworkView {
+                        label: n.label,
+                        address: n.address,
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            (primary, others)
+        } else {
+            (String::new(), Vec::new())
+        };
+        let remote = nyx_core::fleet_remote::load_remote_settings(
+            self.path.parent().unwrap_or(Path::new("")),
+        );
+        let tunnel_url = (st.sharing && remote.away_from_home && remote.tunnel_enabled)
+            .then_some(remote.tunnel_hostname)
+            .flatten();
         ShareView {
             on: st.sharing,
             port,
             code,
-            address: if st.sharing {
-                hub_pair_url(port, lan.as_deref())
-            } else {
-                String::new()
-            },
+            address,
+            other_networks,
             paired_since_code,
             peers: peer_views(&st),
+            tunnel_url,
         }
     }
 
@@ -349,6 +594,13 @@ impl HubShare {
         }
     }
 
+    /// Live host compute status for `MachineCard` / `/v1/fleet` (present when
+    /// Fleet share is active on a `T2+`/`T3+` AC host). Memory only.
+    pub fn compute_status(&self) -> Option<nyx_core::fleet::ComputeStatus> {
+        let sharing = lock(&self.hub).sharing;
+        nyx_agent::route::fleet_compute::os_door(self.config_dir()).compute_status(sharing)
+    }
+
     /// This hub's id and name, and the last machine card from each paired
     /// computer. Memory only.
     pub fn fleet(&self) -> (String, String, Vec<nyx_core::fleet::MachineCard>) {
@@ -357,6 +609,29 @@ impl HubShare {
             st.device_id.clone(),
             st.device_name.clone(),
             st.fleet.clone(),
+        )
+    }
+
+    /// Like [`Self::fleet`], plus each peer's latest heartbeat timestamp.
+    pub fn fleet_with_liveness(
+        &self,
+    ) -> (
+        String,
+        String,
+        Vec<nyx_core::fleet::MachineCard>,
+        Vec<(String, u64)>,
+    ) {
+        let st = lock(&self.hub);
+        let heartbeats = st
+            .peers
+            .iter()
+            .map(|p| (p.id.clone(), p.last_heartbeat_ms))
+            .collect();
+        (
+            st.device_id.clone(),
+            st.device_name.clone(),
+            st.fleet.clone(),
+            heartbeats,
         )
     }
 
@@ -545,17 +820,84 @@ mod tests {
         assert!(!share.glance().0);
     }
 
+    #[derive(Debug)]
+    struct TestAcceptAnyCert;
+
+    impl rustls::client::danger::ServerCertVerifier for TestAcceptAnyCert {
+        fn verify_server_cert(
+            &self,
+            _: &rustls::pki_types::CertificateDer<'_>,
+            _: &[rustls::pki_types::CertificateDer<'_>],
+            _: &rustls::pki_types::ServerName<'_>,
+            _: &[u8],
+            _: rustls::pki_types::UnixTime,
+        ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        }
+        fn verify_tls12_signature(
+            &self,
+            _: &[u8],
+            _: &rustls::pki_types::CertificateDer<'_>,
+            _: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+        fn verify_tls13_signature(
+            &self,
+            _: &[u8],
+            _: &rustls::pki_types::CertificateDer<'_>,
+            _: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+            #[allow(deprecated)]
+            rustls::crypto::ring::default_provider()
+                .signature_verification_algorithms
+                .supported_schemes()
+        }
+    }
+
+    fn tls_raw(port: u16, req: &str) -> String {
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let cfg = Arc::new(
+            rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(TestAcceptAnyCert))
+                .with_no_client_auth(),
+        );
+        let name = rustls::pki_types::ServerName::try_from("127.0.0.1").unwrap();
+        let conn = rustls::ClientConnection::new(cfg, name).unwrap();
+        let sock = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut tls = rustls::StreamOwned::new(conn, sock);
+        tls.write_all(req.as_bytes()).unwrap();
+        tls.flush().unwrap();
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match tls.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                Err(e) => panic!("tls read failed: {e}"),
+            }
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
     fn pair(port: u16, code: &str, name: &str) -> (u16, String) {
         let body = format!(r#"{{"code":"{code}","deviceId":"laptop-1","deviceName":"{name}"}}"#);
-        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        write!(
-            s,
-            "POST /v1/pair HTTP/1.0\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-            body.len()
-        )
-        .unwrap();
-        let mut out = String::new();
-        s.read_to_string(&mut out).unwrap();
+        let out = tls_raw(
+            port,
+            &format!(
+                "POST /v1/pair HTTP/1.0\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+        );
         let status = out.split(' ').nth(1).unwrap().parse().unwrap();
         (status, out)
     }
@@ -571,7 +913,7 @@ mod tests {
         let on = share.start().unwrap();
         assert!(on.on);
         assert_eq!(on.code.len(), 7);
-        assert_eq!(on.address, format!("http://192.168.1.20:{}", on.port));
+        assert_eq!(on.address, format!("https://192.168.1.20:{}", on.port));
         assert_ne!(on.port, 0);
     }
 
@@ -580,7 +922,7 @@ mod tests {
         let dir = temp("pair");
         let share = HubShare::with(&dir, loopback, no_lan);
         let on = share.start().unwrap();
-        assert_eq!(on.address, format!("http://127.0.0.1:{}", on.port));
+        assert_eq!(on.address, format!("https://127.0.0.1:{}", on.port));
 
         let (status, body) = pair(on.port, "AAAAAA", "Laptop");
         assert_eq!(status, 403, "{body}");
@@ -590,6 +932,7 @@ mod tests {
         let (status, body) = pair(on.port, &on.code, "Laptop");
         assert_eq!(status, 200, "{body}");
         assert!(body.contains(r#""ok":true"#));
+        assert!(body.contains("certFingerprint"));
         let peers = share.view().peers;
         assert_eq!(peers.len(), 1);
         assert_eq!(peers[0].name, "Laptop");
@@ -647,12 +990,9 @@ mod tests {
         let share = HubShare::with(&dir, loopback, no_lan);
         // The cabin pairs a computer and syncs after this app launched.
         let mut theirs = HubState::empty();
-        theirs.peers.push(nyx_core::state::Peer {
-            id: "desk-2".into(),
-            name: "Desk".into(),
-            token: "t-desk".into(),
-            last_seen: 5,
-        });
+        theirs
+            .peers
+            .push(nyx_core::state::Peer::new("desk-2", "Desk", "t-desk", 5));
         theirs.snapshot = Some(Arc::new(serde_json::json!({ "chats": 3 })));
         save_hub_state(&path, &theirs).unwrap();
 
@@ -660,7 +1000,8 @@ mod tests {
         let disk = load_hub_state(&path).unwrap();
         assert_eq!(disk.peers.len(), 1);
         assert_eq!(disk.peers[0].id, "desk-2");
-        assert_eq!(disk.peers[0].token, "t-desk");
+        assert!(disk.peers[0].token.is_empty());
+        assert!(disk.peers[0].matches_token("t-desk"));
         assert_eq!(
             disk.snapshot.as_deref(),
             Some(&serde_json::json!({ "chats": 3 }))
@@ -674,14 +1015,10 @@ mod tests {
     }
 
     fn get(port: u16, path: &str, token: &str) -> serde_json::Value {
-        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        write!(
-            s,
-            "GET {path} HTTP/1.0\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\n\r\n"
-        )
-        .unwrap();
-        let mut out = String::new();
-        s.read_to_string(&mut out).unwrap();
+        let out = tls_raw(
+            port,
+            &format!("GET {path} HTTP/1.0\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\n\r\n"),
+        );
         serde_json::from_str(out.split("\r\n\r\n").nth(1).unwrap()).unwrap()
     }
 
@@ -698,12 +1035,9 @@ mod tests {
         let dir = temp("stale");
         let path = dir.join("hub-state.json");
         let mut before = HubState::empty();
-        before.peers.push(nyx_core::state::Peer {
-            id: "desk-2".into(),
-            name: "Desk".into(),
-            token: "t-desk".into(),
-            last_seen: 5,
-        });
+        before
+            .peers
+            .push(nyx_core::state::Peer::new("desk-2", "Desk", "t-desk", 5));
         before.snapshot = Some(Arc::new(serde_json::json!({ "threads": ["old chat"] })));
         before.inhabit = Some(bundle("old soul"));
         save_hub_state(&path, &before).unwrap();
@@ -727,12 +1061,9 @@ mod tests {
 
     fn desk_saved(path: &Path) {
         let mut before = HubState::empty();
-        before.peers.push(nyx_core::state::Peer {
-            id: "desk-2".into(),
-            name: "Desk".into(),
-            token: "t-desk".into(),
-            last_seen: 5,
-        });
+        before
+            .peers
+            .push(nyx_core::state::Peer::new("desk-2", "Desk", "t-desk", 5));
         save_hub_state(path, &before).unwrap();
     }
 
@@ -807,15 +1138,13 @@ mod tests {
         let share = HubShare::with(&dir, loopback, no_lan);
         let on = share.start().unwrap();
         let body = serde_json::json!({ "snapshot": snap("desk-chat", 20) }).to_string();
-        let mut s = TcpStream::connect(("127.0.0.1", on.port)).unwrap();
-        write!(
-            s,
-            "PUT /v1/snapshot HTTP/1.0\r\nHost: 127.0.0.1\r\nAuthorization: Bearer t-desk\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-            body.len()
-        )
-        .unwrap();
-        let mut out = String::new();
-        s.read_to_string(&mut out).unwrap();
+        let out = tls_raw(
+            on.port,
+            &format!(
+                "PUT /v1/snapshot HTTP/1.0\r\nHost: 127.0.0.1\r\nAuthorization: Bearer t-desk\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+        );
         assert_eq!(out.split(' ').nth(1), Some("200"), "{out}");
         share.publish(snap("harbor-chat", 30)).unwrap();
         let mut ids = thread_ids(on.port);
@@ -966,6 +1295,30 @@ mod tests {
         assert!(!share.view().on);
     }
 
+    #[test]
+    fn tunnel_url_only_appears_when_sharing_and_away_from_home_are_on() {
+        let dir = temp("tunnel-url");
+        let share = HubShare::with(&dir, loopback, no_lan);
+        assert!(share.view().tunnel_url.is_none());
+
+        nyx_core::fleet_remote::save_remote_settings(
+            &dir,
+            &nyx_core::fleet_remote::RemoteFleetSettings {
+                away_from_home: true,
+                tunnel_enabled: true,
+                tunnel_hostname: Some("https://hub.example.com".into()),
+            },
+        )
+        .unwrap();
+        // Still off while sharing is off.
+        assert!(share.view().tunnel_url.is_none());
+        let _ = share.start().unwrap();
+        assert_eq!(
+            share.view().tunnel_url.as_deref(),
+            Some("https://hub.example.com")
+        );
+    }
+
     /// Answers with who asked what, or holds while `hold` is on until its
     /// turn is canceled.
     struct Desk {
@@ -1026,15 +1379,13 @@ mod tests {
     }
 
     fn a2a(port: u16, token: &str, method: &str, path: &str, body: &str) -> (u16, String) {
-        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        write!(
-            s,
-            "{method} {path} HTTP/1.0\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-            body.len()
-        )
-        .unwrap();
-        let mut out = String::new();
-        s.read_to_string(&mut out).unwrap();
+        let out = tls_raw(
+            port,
+            &format!(
+                "{method} {path} HTTP/1.0\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+        );
         let status = out.split(' ').nth(1).unwrap().parse().unwrap();
         let body = out.split_once("\r\n\r\n").map(|(_, b)| b.to_string());
         (status, body.unwrap_or_default())
@@ -1076,7 +1427,7 @@ mod tests {
                 "agents": [{
                     "id": "front-desk",
                     "name": "Front desk",
-                    "url": format!("http://127.0.0.1:{port}/a2a/v1/front-desk"),
+                    "url": format!("https://127.0.0.1:{port}/a2a/v1/front-desk"),
                 }],
             })
         );
@@ -1115,6 +1466,77 @@ mod tests {
         assert_eq!(desk.canceled.load(SeqCst), 0, "nothing told the door yet");
         share.recheck();
         wait_for("the turn to stop", || desk.canceled.load(SeqCst) == 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resume_restores_paired_peer_listener_without_code_and_unpair_revokes() {
+        let dir = temp("resume-unpair");
+        let share = HubShare::with(&dir, loopback, no_lan);
+        let on = share.start().unwrap();
+        let (status, out) = pair(on.port, &on.code, "Laptop");
+        assert_eq!(status, 200, "{out}");
+        let reply: Value = serde_json::from_str(out.split_once("\r\n\r\n").unwrap().1).unwrap();
+        let token = reply["token"].as_str().unwrap().to_string();
+        share.save();
+        drop(share);
+
+        let restarted = HubShare::with(&dir, loopback, no_lan);
+        assert!(restarted.resume().unwrap());
+        let view = restarted.view();
+        assert!(view.on);
+        assert_eq!(view.code, "", "resume never mints an unsolicited pairing code");
+        assert_eq!(view.peers.len(), 1);
+        assert_ne!(restarted.view().port, 0);
+
+        let port = view.port;
+        assert_eq!(
+            get(port, "/v1/status", &token)["ok"],
+            serde_json::json!(true)
+        );
+        let after_unpair = restarted.unpair_peer("laptop-1").unwrap();
+        assert!(after_unpair.peers.is_empty());
+        assert_eq!(get(port, "/v1/status", &token)["ok"], serde_json::json!(false));
+        assert_eq!(lock(&restarted.hub).sync_epoch, 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plaintext_http_to_hub_share_listener_is_rejected() {
+        let dir = temp("plain-reject");
+        let share = HubShare::with(&dir, loopback, no_lan);
+        let on = share.start().unwrap();
+        let mut plain = TcpStream::connect(("127.0.0.1", on.port)).unwrap();
+        plain
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let _ = write!(plain, "GET /v1/health HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n");
+        let mut got = Vec::new();
+        let _ = plain.read_to_end(&mut got);
+        assert!(!String::from_utf8_lossy(&got).contains("200 OK"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_starts_nothing_at_launch_and_binds_loopback_until_lan_opt_in() {
+        let dir = temp("open-loopback");
+        let share = HubShare::open_headless(&dir);
+        assert!(!share.resume().unwrap());
+        assert!(!share.view().on);
+        assert!(lock(&share.bound).is_none());
+
+        let on = share.start().unwrap();
+        assert!(on.on);
+        assert!(
+            on.address.starts_with("https://127.0.0.1:"),
+            "default loopback share should point to https://127.0.0.1, got {}",
+            on.address
+        );
+        assert!(on.other_networks.is_empty());
+
+        let stopped = share.stop_listener();
+        assert!(!stopped.on);
+        assert!(lock(&share.bound).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -7,6 +7,7 @@ import {
 } from "./api";
 import { PageShell } from "./LayoutPrimitives";
 import { PageHead } from "./ui";
+import "./features/code/Code.css";
 
 export const COMMAND_TITLE = "Command line";
 export const COMMAND_ABOUT =

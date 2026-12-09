@@ -272,6 +272,19 @@ pub(super) fn stream_and_decode_step(
                 None => on_event(LoopEvent::Thought(text)),
             },
             StreamEvent::RateWait(wait) => on_event(LoopEvent::Thought(rate_wait_note(wait))),
+            // An online refusal is answered again on this computer's model:
+            // what it streamed leaves the chat, and the step keeps only the
+            // new answer.
+            StreamEvent::DraftDropped => {
+                let showed = !prepared.hold_stream && !shown.is_empty();
+                shown.clear();
+                held_text.clear();
+                tool_tags = nyx_core::tool_tags::ToolTagFilter::new();
+                think_tags = nyx_core::ThinkTagFold::new();
+                if showed {
+                    on_event(LoopEvent::DraftDropped);
+                }
+            }
         },
         prepared.class,
     );
@@ -311,6 +324,17 @@ pub(super) fn stream_and_decode_step(
     }
     let mut turn = match streamed {
         Ok(turn) => {
+            if prepared.req.hosted_search
+                && !state.native_search_failed
+                && shown.trim().is_empty()
+                && turn.native_search_error().is_some()
+                && turn.text.trim().is_empty()
+                && turn.calls.is_empty()
+            {
+                state.native_search_failed = true;
+                state.turns = state.turns.saturating_sub(1);
+                return StepOutcome::RetryStep;
+            }
             // Failover PR 7: the step landed; its failures stop
             // shadowing the next step's hand-off packet.
             crate::route::handoff::clear_chain(input.conversation_id);
@@ -369,6 +393,15 @@ pub(super) fn stream_and_decode_step(
             }
         }
         Err(err) => {
+            if prepared.req.hosted_search
+                && !state.native_search_failed
+                && shown.trim().is_empty()
+                && crate::tools::search_route::is_native_search_error(&err)
+            {
+                state.native_search_failed = true;
+                state.turns = state.turns.saturating_sub(1);
+                return StepOutcome::RetryStep;
+            }
             // A provider that refuses one MCP tool's schema would fail
             // every turn: offer that tool bare and send the step again.
             if shown.is_empty()
@@ -444,8 +477,38 @@ pub(super) fn stream_and_decode_step(
             state.cited.push(url.clone());
         }
     }
+    let search_sources = turn.search_sources();
+    if !search_sources.is_empty() {
+        let tool_name = if search_sources
+            .iter()
+            .any(|s| s == crate::tools::search_route::xai_source_label(true))
+        {
+            "x_search"
+        } else {
+            "web_search"
+        };
+        let detail = if turn.sources.is_empty() {
+            format!("Results from {}.", search_sources.join(", "))
+        } else {
+            let preview: Vec<&str> = turn.sources.iter().take(5).map(String::as_str).collect();
+            format!(
+                "Results from {} ({} sources): {}",
+                search_sources.join(", "),
+                turn.sources.len(),
+                preview.join(", ")
+            )
+        };
+        on_event(LoopEvent::Tool {
+            id: format!("native-search-{}", state.turns),
+            name: tool_name.to_string(),
+            status: "completed".to_string(),
+            detail,
+            image: None,
+        });
+    }
     // xAI's sealed reasoning goes first, as it came: the next request sends it
     // back so the model keeps its working and the prompt cache keeps matching.
+    state.step_start = history.len();
     history.extend(turn.reasoning_items.iter().cloned());
     if !turn.text.is_empty() {
         // Strip Hermes `<think>` (and THINKING:) so stored assistant text

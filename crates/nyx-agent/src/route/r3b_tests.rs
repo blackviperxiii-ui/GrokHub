@@ -2355,7 +2355,7 @@ fn an_18_plus_chat_keeps_answering_after_its_local_model_is_unloaded() {
             &mut |ev| match ev {
                 StreamEvent::TextDelta(t) => shown.push_str(&t),
                 StreamEvent::ReasoningDelta(t) => thought.push_str(&t),
-                StreamEvent::RateWait(_) => {}
+                StreamEvent::RateWait(_) | StreamEvent::DraftDropped => {}
             },
             class,
         );
@@ -3718,7 +3718,7 @@ fn the_switch_line_shows_on_work_turns_and_never_on_small_talk() {
             &mut |ev| match ev {
                 StreamEvent::TextDelta(t) => shown.push_str(&t),
                 StreamEvent::ReasoningDelta(t) => thought.push_str(&t),
-                StreamEvent::RateWait(_) => {}
+                StreamEvent::RateWait(_) | StreamEvent::DraftDropped => {}
             },
             "chat:default",
         )
@@ -4752,5 +4752,403 @@ fn an_anthropic_reply_is_priced_at_its_whole_input() {
         ),
         (165, 7, CLAUDE_CACHED_TICKS)
     );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+struct SequenceWire {
+    replies: Mutex<Vec<Result<HttpReply, String>>>,
+    sent: Mutex<Vec<Sent>>,
+}
+
+impl SequenceWire {
+    fn new(replies: Vec<Result<HttpReply, String>>) -> Self {
+        Self {
+            replies: Mutex::new(replies),
+            sent: Mutex::new(Vec::new()),
+        }
+    }
+    fn sent(&self) -> Vec<Sent> {
+        self.sent.lock().unwrap().clone()
+    }
+}
+
+impl ProviderTransport for SequenceWire {
+    fn get(&self, url: &str, headers: &[(String, String)]) -> Result<HttpReply, String> {
+        self.sent
+            .lock()
+            .unwrap()
+            .push((url.into(), headers.to_vec(), String::new()));
+        Ok(HttpReply {
+            status: 200,
+            body: "{}".into(),
+            headers: Vec::new(),
+        })
+    }
+    fn post(
+        &self,
+        url: &str,
+        headers: &[(String, String)],
+        body: &str,
+    ) -> Result<HttpReply, String> {
+        self.sent
+            .lock()
+            .unwrap()
+            .push((url.into(), headers.to_vec(), body.into()));
+        let mut q = self.replies.lock().unwrap();
+        if q.is_empty() {
+            Ok(HttpReply {
+                status: 500,
+                body: r#"{"error":{"message":"unexpected extra request"}}"#.into(),
+                headers: Vec::new(),
+            })
+        } else {
+            q.remove(0)
+        }
+    }
+}
+
+fn search_req(model: &str, prompt: &str) -> ResponsesRequest {
+    ResponsesRequest {
+        text_format: None,
+        model: model.into(),
+        effort: None,
+        input: vec![InputItem::Message {
+            role: "user".into(),
+            content: vec![ContentPart::InputText(prompt.into())],
+        }],
+        conversation_id: "conv-search-test".into(),
+        tools: vec![
+            crate::tools::web_search::schema(),
+            json!({
+                "type": "function",
+                "name": "web_fetch",
+                "description": "Fetch a page.",
+                "parameters": {"type": "object", "properties": {"url": {"type": "string"}}}
+            }),
+        ],
+        hosted_search: true,
+        call_timeout: None,
+    }
+}
+
+/// Recorded Anthropic native replay: uses `web_search_20250305` and `web_fetch_20250910`
+/// without falling back to local DuckDuckGo.
+#[test]
+fn recorded_anthropic_native_web_search_and_web_fetch() {
+    let _online = nyx_core::offline::force_for_thread(false);
+    let sse = concat!(
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"usage\":{\"input_tokens\":50,\"output_tokens\":1}}}\n\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"server_tool_use\",\"id\":\"srv_1\",\"name\":\"web_search\"}}\n\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"web_search_tool_result\",\"tool_use_id\":\"srv_1\",\"content\":[{\"type\":\"web_search_result\",\"url\":\"https://docs.anthropic.com/en/docs/build-with-claude/tool-use/web-search-tool\",\"title\":\"Web search\"}]}}\n\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+        "data: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"server_tool_use\",\"id\":\"srv_2\",\"name\":\"web_fetch\"}}\n\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":2}\n\n",
+        "data: {\"type\":\"content_block_start\",\"index\":3,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":3,\"delta\":{\"type\":\"text_delta\",\"text\":\"Anthropic answer\"}}\n\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":3,\"delta\":{\"type\":\"citations_delta\",\"citation\":{\"type\":\"web_search_result_location\",\"url\":\"https://docs.anthropic.com/en/docs/build-with-claude/tool-use/web-fetch-tool\"}}}\n\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":3}\n\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":9}}\n\n",
+        "data: {\"type\":\"message_stop\"}\n\n",
+    );
+    let dir = test_dir("recorded-anthropic-search");
+    providers::use_vault_for(&dir, Arc::new(MemoryVault::default()));
+    let wire = Arc::new(SequenceWire::new(vec![Ok(HttpReply {
+        status: 200,
+        body: sse.into(),
+        headers: Vec::new(),
+    })]));
+    providers::use_transport_for(&dir, wire.clone());
+    add_provider(&dir, "https://api.anthropic.com/v1", KEY, NOW).unwrap();
+    grant_destination(
+        &dir,
+        "api.anthropic.com",
+        CALL_DATA,
+        UserClick::from_click(),
+    )
+    .unwrap();
+    let out = providers::stream_model(
+        &dir,
+        "chat:default",
+        "anthropic/claude-sonnet-4-6",
+        None,
+        &search_req(
+            "anthropic/claude-sonnet-4-6",
+            "Search latest Anthropic docs",
+        ),
+        CALL_DATA,
+        "conv-a:1",
+        &CancelToken::new(),
+        &mut |_| {},
+    )
+    .unwrap();
+    let sent = wire.sent();
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].0.ends_with("/v1/messages"), "url={}", sent[0].0);
+    assert!(
+        sent[0]
+            .1
+            .iter()
+            .any(|(k, v)| k == "anthropic-beta" && v == "web-fetch-2025-09-10"),
+        "expected web-fetch beta header: {:?}",
+        sent[0].1
+    );
+    let body: serde_json::Value = serde_json::from_str(&sent[0].2).unwrap();
+    let tools = body["tools"].as_array().unwrap();
+    assert!(tools
+        .iter()
+        .any(|t| t["type"] == "web_search_20250305" && t["name"] == "web_search"));
+    assert!(tools
+        .iter()
+        .any(|t| t["type"] == "web_fetch_20250910" && t["name"] == "web_fetch"));
+    assert!(
+        !tools.iter().any(|t| t.get("input_schema").is_some()
+            && (t["name"] == "web_search" || t["name"] == "web_fetch")),
+        "function web_search/web_fetch must be stripped when Anthropic native tools run: {tools:?}"
+    );
+    assert_eq!(out.text, "Anthropic answer");
+    assert_eq!(
+        out.search_sources(),
+        &[
+            crate::tools::search_route::SOURCE_ANTHROPIC_SEARCH.to_string(),
+            crate::tools::search_route::SOURCE_ANTHROPIC_FETCH.to_string(),
+        ]
+    );
+    assert_eq!(out.sources.len(), 2);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Recorded OpenAI native replay: hits `/v1/responses` with `{"type":"web_search"}` and parses
+/// `web_search_call` + `url_citation`.
+#[test]
+fn recorded_openai_responses_native_web_search() {
+    let _online = nyx_core::offline::force_for_thread(false);
+    let dir = test_dir("recorded-openai-search");
+    providers::use_vault_for(&dir, Arc::new(MemoryVault::default()));
+    let wire = Arc::new(SequenceWire::new(vec![Ok(HttpReply {
+        status: 200,
+        body: r#"{"id":"resp_1","status":"completed","output":[{"id":"ws_1","type":"web_search_call","status":"completed"},{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"output_text","text":"OpenAI result","annotations":[{"type":"url_citation","url":"https://openai.com/index/responses"}]}]}],"usage":{"input_tokens":30,"output_tokens":10}}"#.into(),
+        headers: Vec::new(),
+    })]));
+    providers::use_transport_for(&dir, wire.clone());
+    add_provider(&dir, "https://api.openai.com/v1", KEY, NOW).unwrap();
+    grant_destination(&dir, "api.openai.com", CALL_DATA, UserClick::from_click()).unwrap();
+
+    let out = providers::call_model(
+        &dir,
+        "chat:default",
+        "openai/gpt-5",
+        None,
+        &search_req("openai/gpt-5", "Latest OpenAI news"),
+        CALL_DATA,
+        "conv-o:1",
+        &CancelToken::new(),
+    )
+    .unwrap();
+    let sent = wire.sent();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].0, "https://api.openai.com/v1/responses");
+    let body: serde_json::Value = serde_json::from_str(&sent[0].2).unwrap();
+    let tools = body["tools"].as_array().unwrap();
+    assert!(tools.iter().any(|t| t["type"] == "web_search"));
+    assert!(!tools
+        .iter()
+        .any(|t| t["type"] == "function" && t["name"] == "web_search"));
+    assert_eq!(out.text, "OpenAI result");
+    assert_eq!(
+        out.search_sources(),
+        &[crate::tools::search_route::SOURCE_OPENAI_SEARCH.to_string()]
+    );
+    assert_eq!(out.sources, vec!["https://openai.com/index/responses"]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Recorded Google Gemini native replay: hits native `generateContent` with `google_search`
+/// grounding and `x-goog-api-key`.
+#[test]
+fn recorded_google_gemini_native_search() {
+    let _online = nyx_core::offline::force_for_thread(false);
+    let dir = test_dir("recorded-gemini-search");
+    providers::use_vault_for(&dir, Arc::new(MemoryVault::default()));
+    let wire = Arc::new(SequenceWire::new(vec![Ok(HttpReply {
+        status: 200,
+        body: r#"{"candidates":[{"content":{"role":"model","parts":[{"text":"Gemini grounded reply"}]},"finishReason":"STOP","groundingMetadata":{"webSearchQueries":["gemini search"],"groundingChunks":[{"web":{"uri":"https://ai.google.dev/gemini-api/docs/google-search","title":"Google Search"}}]}}],"usageMetadata":{"promptTokenCount":20,"candidatesTokenCount":8}}"#.into(),
+        headers: Vec::new(),
+    })]));
+    providers::use_transport_for(&dir, wire.clone());
+    add_provider(
+        &dir,
+        "https://generativelanguage.googleapis.com/v1beta/openai",
+        KEY,
+        NOW,
+    )
+    .unwrap();
+    grant_destination(
+        &dir,
+        "generativelanguage.googleapis.com",
+        CALL_DATA,
+        UserClick::from_click(),
+    )
+    .unwrap();
+
+    let out = providers::call_model(
+        &dir,
+        "chat:default",
+        "generativelanguage/gemini-2.5-flash",
+        None,
+        &search_req(
+            "generativelanguage/gemini-2.5-flash",
+            "Latest Gemini updates",
+        ),
+        CALL_DATA,
+        "conv-g:1",
+        &CancelToken::new(),
+    )
+    .unwrap();
+    let sent = wire.sent();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+        sent[0].0,
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
+    );
+    assert!(sent[0]
+        .1
+        .iter()
+        .any(|(k, v)| k == "x-goog-api-key" && v == KEY));
+    let body: serde_json::Value = serde_json::from_str(&sent[0].2).unwrap();
+    let tools = body["tools"].as_array().unwrap();
+    assert!(tools.iter().any(|t| t.get("google_search").is_some()));
+    assert_eq!(out.text, "Gemini grounded reply");
+    assert_eq!(
+        out.search_sources(),
+        &[crate::tools::search_route::SOURCE_GOOGLE_SEARCH.to_string()]
+    );
+    assert_eq!(
+        out.sources,
+        vec!["https://ai.google.dev/gemini-api/docs/google-search"]
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Recorded OpenRouter behavior: defaults to the local chain (`function web_search`, no `plugins`),
+/// and sends `plugins: [{"id":"web"}]` only after explicit user opt-in.
+#[test]
+fn recorded_openrouter_defaults_local_and_uses_web_plugin_on_opt_in() {
+    let _online = nyx_core::offline::force_for_thread(false);
+    let (dir, wire) = setup("recorded-openrouter-optin");
+    add_provider(&dir, OR_URL, KEY, NOW).unwrap();
+    grant_destination(&dir, OR_DEST, CALL_DATA, UserClick::from_click()).unwrap();
+
+    // Default: opt-in is false -> keeps local function `web_search`, omits OpenRouter `plugins`.
+    providers::call_model(
+        &dir,
+        "chat:default",
+        OR_MODEL,
+        None,
+        &search_req(OR_MODEL, "Check current weather"),
+        CALL_DATA,
+        "conv-or:1",
+        &CancelToken::new(),
+    )
+    .unwrap();
+    let default_body: serde_json::Value = serde_json::from_str(&wire.bodies()[0]).unwrap();
+    assert!(default_body.get("plugins").is_none());
+    assert!(default_body["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|t| t["function"]["name"] == "web_search"));
+
+    // Opt-in enabled: injects `plugins: [{"id": "web"}]` and strips local function `web_search`.
+    crate::tools::web_search::Settings {
+        backend: crate::tools::web_search::Backend::DuckDuckGo,
+        searxng_url: String::new(),
+        openrouter_web_search: true,
+    }
+    .save(&dir)
+    .unwrap();
+    let opt_wire = Arc::new(SequenceWire::new(vec![Ok(HttpReply {
+        status: 200,
+        body: r#"{"choices":[{"message":{"role":"assistant","content":"OpenRouter web answer","annotations":[{"type":"url_citation","url_citation":{"url":"https://openrouter.ai/docs/features/web-search"}}]}}],"usage":{"prompt_tokens":15,"completion_tokens":5,"cost":0.0675}}"#.into(),
+        headers: Vec::new(),
+    })]));
+    providers::use_transport_for(&dir, opt_wire.clone());
+
+    let out = providers::call_model(
+        &dir,
+        "chat:default",
+        OR_MODEL,
+        None,
+        &search_req(OR_MODEL, "Check current weather"),
+        CALL_DATA,
+        "conv-or:2",
+        &CancelToken::new(),
+    )
+    .unwrap();
+    let sent = opt_wire.sent();
+    assert_eq!(sent.len(), 1);
+    let body: serde_json::Value = serde_json::from_str(&sent[0].2).unwrap();
+    assert_eq!(body["plugins"], json!([{"id": "web"}]));
+    assert!(!body["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|t| t["function"]["name"] == "web_search"));
+    assert_eq!(
+        out.search_sources(),
+        &[crate::tools::search_route::SOURCE_OPENROUTER_WEB.to_string()]
+    );
+    assert_eq!(
+        out.sources,
+        vec!["https://openrouter.ai/docs/features/web-search"]
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Recorded native search error falls back ONCE to local chain with zero identical native retries.
+#[test]
+fn recorded_native_search_error_falls_back_once_to_local_chain() {
+    let _online = nyx_core::offline::force_for_thread(false);
+    let dir = test_dir("recorded-native-fallback");
+    providers::use_vault_for(&dir, Arc::new(MemoryVault::default()));
+    let wire = Arc::new(SequenceWire::new(vec![
+        Ok(HttpReply {
+            status: 400,
+            body: r#"{"error":{"message":"web_search tool is unsupported on this model"}}"#.into(),
+            headers: Vec::new(),
+        }),
+        Ok(HttpReply {
+            status: 200,
+            body: r#"{"choices":[{"message":{"role":"assistant","content":"Fallback chat answer","tool_calls":[{"id":"call_1","type":"function","function":{"name":"web_search","arguments":"{\"query\":\"rust 1.90\"}"}}]}}],"usage":{"prompt_tokens":10,"completion_tokens":5}}"#.into(),
+            headers: Vec::new(),
+        }),
+    ]));
+    providers::use_transport_for(&dir, wire.clone());
+    add_provider(&dir, "https://api.openai.com/v1", KEY, NOW).unwrap();
+    grant_destination(&dir, "api.openai.com", CALL_DATA, UserClick::from_click()).unwrap();
+
+    let out = providers::call_model(
+        &dir,
+        "chat:default",
+        "openai/gpt-5",
+        None,
+        &search_req("openai/gpt-5", "Look up rust 1.90"),
+        CALL_DATA,
+        "conv-fb:1",
+        &CancelToken::new(),
+    )
+    .unwrap();
+    let sent = wire.sent();
+    assert_eq!(sent.len(), 2, "must try native once, then fall back once");
+    assert_eq!(sent[0].0, "https://api.openai.com/v1/responses");
+    assert_eq!(sent[1].0, "https://api.openai.com/v1/chat/completions");
+    let fallback_body: serde_json::Value = serde_json::from_str(&sent[1].2).unwrap();
+    assert!(fallback_body["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|t| t["function"]["name"] == "web_search"));
+    assert_eq!(out.calls.len(), 1);
+    assert_eq!(out.calls[0].name, "web_search");
     let _ = std::fs::remove_dir_all(dir);
 }

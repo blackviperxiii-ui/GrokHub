@@ -305,9 +305,9 @@ fn run_webp_transcoder(
     timeout: std::time::Duration,
 ) -> Option<Vec<u8>> {
     use std::io::{Read, Write};
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
 
-    let mut cmd = Command::new(program);
+    let mut cmd = nyx_core::proc_util::command(program);
     cmd.args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

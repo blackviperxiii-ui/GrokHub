@@ -33,10 +33,10 @@ describe("VoiceRouteSettings", () => {
     ).toBeInTheDocument();
   });
 
-  it("shows the saved Redact PII in dictation switch and saves a flip with the mode kept", async () => {
+  it("shows the saved Hide personal details in dictation switch and saves a flip with the mode kept", async () => {
     api.getVoiceRoute.mockResolvedValue({ mode: "local_only", redactPii: true });
     render(<VoiceRouteSettings />);
-    const sw = await screen.findByRole("switch", { name: "Redact PII in dictation" });
+    const sw = await screen.findByRole("switch", { name: "Hide personal details in dictation" });
     expect(sw).toHaveAttribute("aria-checked", "true");
     expect(
       screen.getByText(
@@ -46,7 +46,7 @@ describe("VoiceRouteSettings", () => {
 
     await userEvent.click(sw);
     expect(api.setVoiceRoute).toHaveBeenCalledWith({ mode: "local_only", redactPii: false });
-    expect(screen.getByRole("switch", { name: "Redact PII in dictation" })).toHaveAttribute(
+    expect(screen.getByRole("switch", { name: "Hide personal details in dictation" })).toHaveAttribute(
       "aria-checked",
       "false",
     );
@@ -69,7 +69,7 @@ describe("VoiceRouteSettings", () => {
     expect(await screen.findByText("Could not save voice-route.json")).toHaveClass("note", "error");
     expect(within(group).getByRole("button", { name: "Auto" })).toHaveAttribute("aria-pressed", "true");
     expect(within(group).getByRole("button", { name: "Local only" })).toHaveAttribute("aria-pressed", "false");
-    expect(screen.getByRole("switch", { name: "Redact PII in dictation" })).toHaveAttribute(
+    expect(screen.getByRole("switch", { name: "Hide personal details in dictation" })).toHaveAttribute(
       "aria-checked",
       "false",
     );
@@ -86,7 +86,7 @@ describe("VoiceRouteSettings", () => {
     render(<VoiceRouteSettings />);
     const group = await screen.findByRole("group", { name: "Voice routing mode" });
     const localBtn = within(group).getByRole("button", { name: "Local only" });
-    const sw = screen.getByRole("switch", { name: "Redact PII in dictation" });
+    const sw = screen.getByRole("switch", { name: "Hide personal details in dictation" });
 
     await userEvent.click(localBtn);
     expect(localBtn).toBeDisabled();
@@ -101,5 +101,18 @@ describe("VoiceRouteSettings", () => {
     );
     expect(localBtn).not.toBeDisabled();
     expect(sw).not.toBeDisabled();
+  });
+
+  it("shows an error card with Retry when initial load fails and recovers on Retry", async () => {
+    api.getVoiceRoute
+      .mockRejectedValueOnce(new Error("Voice routing offline"))
+      .mockResolvedValueOnce({ mode: "local_only", redactPii: false });
+    render(<VoiceRouteSettings />);
+    expect(await screen.findByRole("alert", { name: "Voice routing error" })).toHaveTextContent(
+      "Voice routing offline",
+    );
+    await userEvent.click(screen.getByRole("button", { name: "Retry" }));
+    const group = await screen.findByRole("group", { name: "Voice routing mode" });
+    expect(within(group).getByRole("button", { name: "Local only" })).toHaveAttribute("aria-pressed", "true");
   });
 });

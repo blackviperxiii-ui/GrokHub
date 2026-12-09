@@ -66,7 +66,7 @@ const BEHAVIOR = {
 const EMPTY_BOARD = {
   columns: [],
   cards: [],
-  swept: [],
+  swept: null,
   archived: [],
 };
 
@@ -472,6 +472,10 @@ const EMPTY_LOCAL_AI = {
     hint: "On. Set up a local engine and model below and it starts helping.",
   },
   tidy: { on: false, available: false, hint: "Off. Set up a local engine and model first." },
+  modelChoices: [],
+  forcedLabel: null,
+  loadError: null,
+  loadingModel: false,
 };
 
 const EMPTY_PULSE_AUTO = {
@@ -795,9 +799,14 @@ export function initScript(theme = "ops-dark") {
         case "interest_act":
           return fix.interests;
         case "get_plugins":
+          return fix.plugins;
         case "plugin_act":
         case "install_plugin":
-          return fix.plugins;
+          return {
+            ...fix.plugins,
+            note: "Done.",
+            result: { ok: true, note: "Done." },
+          };
         case "fetch_plugin_market": {
           const url =
             "https://raw.githubusercontent.com/xai-org/plugin-marketplace/main/.grok-plugin/marketplace.json";
@@ -826,7 +835,12 @@ export function initScript(theme = "ops-dark") {
                 domains: ["sentry.io"],
               },
             ],
-            page: { ...fix.plugins, marketUrl: url, note: "2 entries. Nothing was installed." },
+            page: {
+              ...fix.plugins,
+              marketUrl: url,
+              note: "2 plugins listed. Nothing was installed.",
+              result: { ok: true, note: "2 plugins listed. Nothing was installed." },
+            },
             read: true,
           };
         }
@@ -854,8 +868,142 @@ export function initScript(theme = "ops-dark") {
         case "set_local_dynamic":
         case "set_local_use":
         case "set_prompt_tidy":
-        case "unload_local_model":
+        case "unload_local_model": {
+          let shot = null;
+          try { shot = localStorage.getItem("grokhub-host-gpu-shot"); } catch {}
+          if (shot === "active") {
+            return {
+              ...fix.localAi,
+              status: {
+                tier: "T0",
+                model: "Gemma 4 E2B",
+                state: "Normal",
+                reason: "Low-end CPU fallback · Using Desk GPU over Fleet",
+                tokS: "about 4 tok/s on CPU",
+                memory: "4 GB of system RAM",
+              },
+              hostGpu: {
+                hubId: "hub-desk",
+                hubName: "Desk GPU",
+                tier: "T3",
+                model: "gemma-4-26b",
+              },
+            };
+          }
           return fix.localAi;
+        }
+        case "get_devices":
+          return { computer: "WeakBook (T0)", on: false, lan: "", browsers: [], remembered: [] };
+        case "get_share":
+          return { on: false, port: 18766, code: "", address: "", otherNetworks: [], pairedSinceCode: false, peers: [] };
+        case "get_companions":
+          return { on: false, address: "", code: "", companions: [] };
+        case "get_hub_join": {
+          let shot = null;
+          try { shot = localStorage.getItem("grokhub-host-gpu-shot"); } catch {}
+          if (shot === "active") {
+            const now = Date.now();
+            return {
+              joined: {
+                address: "https://192.168.1.40:18766",
+                hubId: "hub-desk",
+                hubName: "Desk GPU",
+                joinedAt: now - 3_600_000,
+              },
+              lastSentAt: now - 35_000,
+              lastError: null,
+              hostGpu: {
+                hubId: "hub-desk",
+                hubName: "Desk GPU",
+                tier: "T3",
+                model: "gemma-4-26b",
+              },
+            };
+          }
+          return { joined: null, lastSentAt: null, lastError: null };
+        }
+        case "get_fleet_links": {
+          let shot = null;
+          try { shot = localStorage.getItem("grokhub-host-gpu-shot"); } catch {}
+          if (shot === "active") {
+            return [
+              {
+                hubId: "hub-desk",
+                hubName: "Desk GPU",
+                address: "https://192.168.1.40:18766",
+                transport: "LAN",
+                status: "connected",
+                lastSeenAt: Date.now() - 35_000,
+                lastError: null,
+                usingHostGpu: true,
+              },
+            ];
+          }
+          return emptyList;
+        }
+        case "get_fleet_service":
+          return { serviceInstalled: false, closeToTray: false };
+        case "get_remote_fleet_status":
+          return null;
+        case "get_wake_word":
+        case "wake_word_act": {
+          const storageKey = "grokhub-mock-wake-word";
+          const defaults = {
+            micConsent: false,
+            enabled: false,
+            phrases: [],
+            stopPhrases: [],
+            routes: [],
+            defaultProfile: "",
+            phase: "off",
+            voiceBusy: false,
+            allowInGames: false,
+            gameMuted: false,
+            listeningActive: false,
+            defaultPhrases: ["hey loadout", "hey grok"],
+            defaultStop: ["stop listening", "that's enough", "cancel"],
+            privacy:
+              "Wake listening stays on this computer. Mic access is opt-in; audio for wake matching is never sent to the cloud.",
+          };
+          let state = defaults;
+          try {
+            const raw = localStorage.getItem(storageKey);
+            if (raw) state = { ...defaults, ...JSON.parse(raw) };
+          } catch {}
+          if (cmd === "wake_word_act" && args?.act) {
+            const a = args.act;
+            if (a.kind === "setMicConsent") {
+              state.micConsent = Boolean(a.on);
+              if (!state.micConsent) {
+                state.enabled = false;
+                state.phase = "off";
+              }
+            } else if (a.kind === "setEnabled") {
+              state.enabled = Boolean(a.on) && state.micConsent;
+              if (!state.enabled) state.phase = "off";
+            } else if (a.kind === "setAllowInGames") {
+              state.allowInGames = Boolean(a.on);
+            } else if (a.kind === "setPhrases" && Array.isArray(a.phrases)) {
+              state.phrases = a.phrases;
+            } else if (a.kind === "setStopPhrases" && Array.isArray(a.phrases)) {
+              state.stopPhrases = a.phrases;
+            } else if (a.kind === "setRoutes" && Array.isArray(a.routes)) {
+              state.routes = a.routes;
+            } else if (a.kind === "setDefaultProfile") {
+              state.defaultProfile = String(a.profileId || "");
+            } else if (a.kind === "arm" && state.micConsent && state.enabled) {
+              state.phase = "armed";
+            } else if (a.kind === "disarm" || a.kind === "endTurn") {
+              state.phase = a.kind === "endTurn" && state.micConsent && state.enabled ? "armed" : "off";
+            }
+            state.listeningActive =
+              state.micConsent && state.enabled && state.phase !== "off" && !state.voiceBusy && !state.gameMuted;
+            try {
+              localStorage.setItem(storageKey, JSON.stringify(state));
+            } catch {}
+          }
+          return state;
+        }
         case "get_pulse_auto":
         case "set_pulse_auto_fix":
         case "set_proactive_reminders":
@@ -929,10 +1077,6 @@ export function initScript(theme = "ops-dark") {
         case "episode_halt":
         case "episode_dismiss":
           return null;
-        case "get_hangout_mode":
-          return "type";
-        case "set_hangout_mode":
-          return (args && args.mode) || "type";
         case "composer_ghost_suggest":
           return "";
         case "auto_setup":
@@ -975,6 +1119,8 @@ export function initScript(theme = "ops-dark") {
         case "get_meetings":
           return { consent: { join: false, record: false }, live: null, past: [], hits: [], query: "" };
         case "list_automations":
+        case "list_automation_blueprints":
+        case "list_suggested_automations":
         case "list_connectors":
         case "list_skills":
         case "list_agents":
@@ -1091,12 +1237,42 @@ export function initScript(theme = "ops-dark") {
         case "code_secret_set":
         case "code_secret_delete":
           return fix.codeSecrets;
+        case "code_files_list": {
+          const at = String((args && args.path) || "");
+          if (at === "src") {
+            return {
+              path: "src",
+              entries: [{ name: "main.rs", path: "src/main.rs", dir: false }],
+              more: false,
+            };
+          }
+          return {
+            path: "",
+            entries: [
+              { name: "src", path: "src", dir: true },
+              { name: "README.md", path: "README.md", dir: false },
+            ],
+            more: false,
+          };
+        }
+        case "code_file_read": {
+          const file = String((args && args.path) || "");
+          const text = file === "README.md" ? "# Demo\\n" : file.endsWith(".rs") ? "fn main() {}\\n" : "";
+          return { path: file, text, root: "/home/user/GrokHub" };
+        }
+        case "code_file_write":
+          return {
+            path: String((args && args.path) || ""),
+            text: String((args && args.text) || ""),
+            root: String((args && args.root) || "/home/user/GrokHub"),
+          };
         case "get_model_library":
         case "download_models":
         case "remove_library_model":
         case "remove_retired_model":
           return fix.modelLibrary;
         case "pause_model_downloads":
+        case "cancel_model_downloads":
           return null;
         case "get_personality":
           return { id: "default", name: "Default", note: "" };
@@ -1154,6 +1330,37 @@ export function initScript(theme = "ops-dark") {
             library: { packs: [], categories: [], items: [] },
             note: "Installed from Skills Library. Chat can use it.",
           };
+        case "get_store_catalog":
+          return {
+            catalogVersion: 1,
+            freeDiskMb: 24576,
+            categories: ["Everyday Life"],
+            tiers: ["T0"],
+            items: [
+              {
+                id: "everyday-life",
+                kind: "skill_pack",
+                name: "Everyday Life Pack",
+                description:
+                  "Twelve practical workflows for meals, home upkeep, budgets, trips, tough messages, habits, and PC tidying.",
+                version: "1.0.0",
+                license: "MIT",
+                sizeBytes: 18432,
+                sizeLabel: "18 KB",
+                minTier: "T0",
+                category: "Everyday Life",
+                tags: ["bundled"],
+                author: "Nyx Agent",
+                skills: ["weekly-meal-plan", "monthly-budget-check"],
+                safetyStatus: "verified",
+                safetyNote: "Verified safe",
+                installed: false,
+                updateAvailable: false,
+                canRollback: false,
+                diskBlocked: false,
+              },
+            ],
+          };
         case "get_memory_files":
           return fix.memoryFiles;
         case "get_library":
@@ -1188,7 +1395,9 @@ export function initScript(theme = "ops-dark") {
         case "imagine_cancel":
           return true;
         case "imagine_image":
+        case "imagine_thumb":
         case "chat_picture":
+        case "chat_picture_thumb":
         case "chat_media":
           return "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
         case "mods_icon":
@@ -1213,6 +1422,11 @@ export function initScript(theme = "ops-dark") {
           return { mission: fix.home.slots.find((s) => s.tile.kind === "objectives")?.tile.mission ?? null, xp: fix.xp };
         case "get_about":
           return { version: fix.settings.version, channel: "beta" };
+        case "get_shell_update_phase":
+          return { kind: "idle" };
+        case "install_shell_update":
+        case "restart_shell_update":
+          return null;
         default:
           // Prefer empty list for list_* / *_list; null otherwise so optional
           // panels (episode, offers) stay hidden instead of half-shaped.

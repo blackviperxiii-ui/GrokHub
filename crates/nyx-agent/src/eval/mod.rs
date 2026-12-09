@@ -5,7 +5,6 @@
 
 use nyx_core::wire::AcpEvent;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -32,6 +31,7 @@ pub mod ab;
 pub mod care_first;
 pub mod close_check;
 pub mod coding;
+pub mod do_anything;
 pub mod efficiency;
 pub mod effort_sweep;
 pub mod harness_behavior;
@@ -919,7 +919,7 @@ fn command_on_path(name: &str) -> bool {
 }
 
 fn probe_current_display() -> bool {
-    let mut cmd = Command::new("xdpyinfo");
+    let mut cmd = nyx_core::proc_util::command("xdpyinfo");
     cmd.stdout(std::process::Stdio::null());
     cmd.stderr(std::process::Stdio::null());
     let Ok(mut child) = cmd.spawn() else {
@@ -1505,13 +1505,13 @@ fn bugfix_edited(dir: &Path) -> bool {
 fn fixture_passes(dir: &Path) -> bool {
     #[cfg(unix)]
     let mut cmd = {
-        let mut cmd = Command::new("sh");
+        let mut cmd = nyx_core::proc_util::command("sh");
         cmd.arg(BUGFIX_TEST.0);
         cmd
     };
     #[cfg(not(unix))]
     let mut cmd = {
-        let mut cmd = Command::new("powershell");
+        let mut cmd = nyx_core::proc_util::command("powershell");
         cmd.args([
             "-NoProfile",
             "-NonInteractive",

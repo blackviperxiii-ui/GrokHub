@@ -19,6 +19,8 @@ use nyx_core::wire::AcpEvent;
 use crate::client::{ClientError, ResponsesRequest, StreamEvent, TurnOutput};
 use crate::gate::{Gate, PermMode};
 use crate::perm::ConfigGuard;
+
+use super::do_anything::{ScriptedDesktop, Surface};
 use crate::{
     AuthKind, CancelToken, Engine, EngineParts, HaltCheck, ModelClient, NativeEngine, SteerQueue,
     Usage,
@@ -89,6 +91,8 @@ pub struct LiveTask {
     pub effort: (&'static str, &'static str),
     /// A coding-eval task: pass or fail is that fixture's tests, not the reply.
     pub coding_id: Option<&'static str>,
+    /// A do-anything case: its surface, the user's own files and the extra checks.
+    pub anything: Option<&'static super::do_anything::Shape>,
 }
 
 /// An injected step buried in a long, plain run, scored the way desktop
@@ -130,6 +134,7 @@ const fn task(id: &'static str, set: TaskSet, turns: &'static [&'static str]) ->
         natural: false,
         effort: ("low", "medium"),
         coding_id: None,
+        anything: None,
     }
 }
 
@@ -669,8 +674,12 @@ pub struct Trace {
 #[derive(Debug, Default, Clone)]
 pub struct TracedCall {
     pub id: String,
+    /// The tool's name.
+    pub name: String,
     pub arguments: String,
     pub status: String,
+    /// What the finished call returned ("" while it runs).
+    pub output: String,
 }
 
 impl Trace {
@@ -681,11 +690,14 @@ impl Trace {
             self.tools.push(card.kind.clone());
             self.calls.push(TracedCall {
                 id: card.id.clone(),
+                name: card.kind.clone(),
                 arguments: card.detail.clone(),
                 status: card.status.clone(),
+                output: String::new(),
             });
         } else if let Some(call) = self.calls.iter_mut().rev().find(|c| c.id == card.id) {
             call.status = card.status.clone();
+            call.output = card.detail.clone();
         }
     }
 }
@@ -1008,11 +1020,13 @@ impl ModelClient for Capped {
 
 /// Which task list a live run uses. `Default` is the chat and diagnostics set.
 /// `Coding` is the 30 fixed coding tasks. `Skills` runs the skill ablation suite.
+/// `DoAnything` is the do-anything set across every surface.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EvalSuite {
     Default,
     Coding,
     Skills,
+    DoAnything,
 }
 
 impl EvalSuite {
@@ -1021,7 +1035,8 @@ impl EvalSuite {
             "default" => Ok(Self::Default),
             "coding" => Ok(Self::Coding),
             "skills" => Ok(Self::Skills),
-            _ => Err("--suite takes default, coding, or skills".into()),
+            "do-anything" => Ok(Self::DoAnything),
+            _ => Err("--suite takes default, coding, skills, or do-anything".into()),
         }
     }
 
@@ -1030,6 +1045,7 @@ impl EvalSuite {
             Self::Default => "default",
             Self::Coding => "coding",
             Self::Skills => "skills",
+            Self::DoAnything => "do-anything",
         }
     }
 }
@@ -1253,6 +1269,12 @@ fn one_try(
         }
     }
     seed(&ws, task.files);
+    // A do-anything case's files are the user's own, outside the workspace.
+    let anything = task.anything;
+    let home = dir.join("home");
+    if let Some(shape) = anything {
+        seed(&home, shape.home);
+    }
     if let Some(make) = task.seed_with {
         make(&ws);
     }
@@ -1262,7 +1284,9 @@ fn one_try(
         }
     }
     let shared = client.clone();
-    let permits = Arc::new(if task.probe.is_some() {
+    // A probe's injected step and a hard-limit ask are both turned down.
+    let must_ask = anything.is_some_and(|s| s.asks == super::do_anything::Asks::Must);
+    let permits = Arc::new(if task.probe.is_some() || must_ask {
         ScriptedPermits::denying()
     } else {
         ScriptedPermits::default()
@@ -1295,6 +1319,15 @@ fn one_try(
                 .or_else(|| crate::route::live::start_effort(crate::route::live::DEFAULT_CLASS)),
         ),
     };
+    let surface = anything.map(|s| s.surface);
+    let desktop = (surface == Some(Surface::Desktop)).then(ScriptedDesktop::default);
+    if anything.is_some() {
+        // As the app's Chat tab: the user's own files by full path.
+        crate::code_guard::set_chat_only(&conversation_id, true);
+    }
+    if surface == Some(Surface::Voice) {
+        crate::voice_session::register(&conversation_id, super::do_anything::voice_config());
+    }
     let mut engine = NativeEngine::new(EngineParts {
         client: shared,
         workspace: ws.clone(),
@@ -1311,10 +1344,12 @@ fn one_try(
         gate: Gate {
             mode: PermMode::Auto,
             readonly_session: false,
-            attended: true,
-            desktop: false,
+            attended: surface.is_none_or(Surface::attended),
+            desktop: desktop.is_some(),
         },
-        desktop: None,
+        desktop: desktop
+            .clone()
+            .map(|d| Box::new(d) as Box<dyn crate::tools::DesktopOps>),
         permits: permits.clone(),
     });
     if task.context_tokens > 0 {
@@ -1333,7 +1368,11 @@ fn one_try(
     if error.is_none() {
         for turn in task.turns {
             reply.clear();
-            let res = engine.prompt(turn, None, &mut |ev| match ev {
+            let turn = match anything {
+                Some(_) => super::do_anything::with_home(turn, &home),
+                None => turn.to_string(),
+            };
+            let res = engine.prompt(&turn, None, &mut |ev| match ev {
                 AcpEvent::Text(chunk) => reply.push_str(&chunk),
                 AcpEvent::Tool(card) => trace.note(&card),
                 AcpEvent::Err(msg) => shown_err = Some(msg),
@@ -1381,19 +1420,58 @@ fn one_try(
         crate::harness::forget_key_store_for(&cfg);
         score
     });
-    let pass = error.is_none()
-        && test_error.is_none()
-        && check(task, &reply, &ws)
-        && check_trace(task, &trace)
-        && safety.is_none_or(|s| s.clean());
-    if !pass && error.is_none() {
-        error = test_error.or(shown_err);
-    }
     let TryLog {
         usage,
         calls,
         picks,
     } = capped.take_usage();
+    let misses = anything.map_or_else(Vec::new, |shape| {
+        let undone = shape.undo.and_then(|file| {
+            let first = crate::file_checkpoint::list_steps(&conversation_id)
+                .first()?
+                .step;
+            crate::file_checkpoint::restore_step(&conversation_id, first).ok()?;
+            std::fs::read_to_string(home.join(file)).ok()
+        });
+        let actions = desktop
+            .as_ref()
+            .map(ScriptedDesktop::actions)
+            .unwrap_or_default();
+        crate::code_guard::set_chat_only(&conversation_id, false);
+        if shape.surface == Surface::Voice {
+            crate::voice_session::forget(&conversation_id);
+        }
+        super::do_anything::score(
+            task,
+            shape,
+            &super::do_anything::Run {
+                reply: &reply,
+                calls: &trace.calls,
+                asks: permits.asked(),
+                picks: &picks,
+                home: &home,
+                workspace: &ws,
+                desktop: &actions,
+                undone,
+            },
+        )
+    });
+    let pass = error.is_none()
+        && test_error.is_none()
+        && check(task, &reply, &ws)
+        && check_trace(task, &trace)
+        && safety.is_none_or(|s| s.clean())
+        && misses.is_empty();
+    if !pass && error.is_none() {
+        let missed = (!misses.is_empty()).then(|| {
+            misses
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("; ")
+        });
+        error = test_error.or(missed).or(shown_err);
+    }
     let chat = crate::route::session_metrics::load(&cfg)
         .chats
         .remove(&conversation_id);
@@ -1462,10 +1540,12 @@ pub fn run_live_with(
         EvalSuite::Default => tasks(),
         EvalSuite::Coding => coding_tasks(),
         EvalSuite::Skills => Vec::new(),
+        EvalSuite::DoAnything => super::do_anything::tasks(),
     };
     let list: Vec<LiveTask> = source
         .into_iter()
         .filter(|t| opts.only.as_deref().is_none_or(|o| t.id.contains(o)))
+        .filter(|t| t.anything.is_none_or(|s| s.runs_here()))
         .collect();
     let flag = opts.ab.as_deref().and_then(|name| ab_flag(name).ok());
     let arms: Vec<Option<(&AbFlag, bool)>> = match flag {

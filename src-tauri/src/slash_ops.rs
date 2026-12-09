@@ -588,6 +588,7 @@ fn health_text(config_dir: &Path) -> String {
 mod tests {
     use super::*;
     use crate::slash::{self, Action};
+    use nyx_agent::harness as hx;
 
     struct Home {
         config: std::path::PathBuf,
@@ -1260,8 +1261,17 @@ mod tests {
     }
 
     #[test]
-    fn diagnose_asks_first_when_system_state_is_off_and_runs_nothing() {
+    fn diagnose_asks_first_when_system_state_is_turned_off_and_runs_nothing() {
         let h = home("diag");
+        hx::use_key_store_for(&h.config, std::sync::Arc::new(hx::MemoryKeyStore::new()));
+        let grant = hx::grant_scope(
+            &h.config,
+            &hx::Scope::SystemState,
+            None,
+            hx::UserClick::from_click(),
+        )
+        .unwrap();
+        assert_eq!(hx::revoke_grant(&h.config, &grant.id), Ok(true));
         assert_eq!(text(go(&h, "/diagnose")), nyx_agent::repair::SCOPE_ASK);
     }
 

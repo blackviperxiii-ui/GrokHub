@@ -1,0 +1,25 @@
+{
+  "server": {
+    "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+    "name": "com.example/notes-http",
+    "description": "Notes over HTTPS with no token.",
+    "title": "Notes HTTP",
+    "repository": {
+      "url": "https://github.com/example/notes-http",
+      "source": "github"
+    },
+    "version": "3.0.0",
+    "remotes": [
+      {
+        "type": "streamable-http",
+        "url": "https://mcp.notes.example.com/mcp"
+      }
+    ]
+  },
+  "_meta": {
+    "io.modelcontextprotocol.registry/official": {
+      "status": "active",
+      "isLatest": true
+    }
+  }
+}

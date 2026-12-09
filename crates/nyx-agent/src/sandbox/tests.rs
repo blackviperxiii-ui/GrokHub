@@ -353,6 +353,63 @@ fn only_privileges_or_a_hard_card_run_on_the_whole_machine() {
 }
 
 #[test]
+fn package_manager_reads_run_on_the_host_on_the_first_try() {
+    let call = |cmd: &str| {
+        runs_outside(
+            "run_terminal_command",
+            &json!({"command": cmd}),
+        )
+    };
+    for cmd in [
+        "winget list raycast",
+        "winget show --id Git.Git",
+        "winget search firefox",
+        "powershell -NoProfile -Command \"winget list\"",
+        "brew list --cask",
+        "brew info git",
+        "brew search ripgrep",
+        "apt list --installed",
+        "apt-get search nginx",
+        "apt show curl",
+        "dnf list installed",
+        "yum search git",
+        "pacman -Ss firefox",
+        "pacman -Qi bash",
+        "snap list",
+        "snap find code",
+        "snap info firefox",
+        "flatpak list",
+        "flatpak search gimp",
+        "flatpak info org.gimp.GIMP",
+        "scoop list",
+        "scoop search git",
+        "choco list --local-only",
+        "choco search notepad",
+    ] {
+        assert!(call(cmd), "read should run outside: {cmd}");
+    }
+    // Writes stay sandboxed unless the model (or a hard card) says otherwise.
+    // Avoid package names that trip the ship rail (`… git`).
+    for cmd in [
+        "winget install --id Mozilla.Firefox",
+        "winget uninstall Raycast.Raycast",
+        "brew install wget",
+        "apt install curl",
+        "cargo test",
+    ] {
+        assert!(!call(cmd), "write/other stays sandboxed: {cmd}");
+    }
+    assert!(
+        package_manager_read("winget list"),
+        "detector sees a plain winget list"
+    );
+    assert!(
+        !package_manager_read("winget install --id Mozilla.Firefox"),
+        "detector leaves installs alone"
+    );
+}
+
+#[test]
 fn the_flag_is_classed_hard_so_the_gate_always_asks() {
     let hit = crate::harness::classify(
         "run_terminal_command",
@@ -361,6 +418,92 @@ fn the_flag_is_classed_hard_so_the_gate_always_asks() {
     assert_eq!(
         hit,
         crate::harness::HardHit::Class(crate::harness::HardClass::IrreversibleOs)
+    );
+}
+
+#[test]
+fn winget_list_with_outside_sandbox_is_read_only_never_autobackup_or_restore() {
+    // Literal from the Windows uninstall-raycast bug: list was classed
+    // Irreversible OS and Auto-restored a backup after a failed read.
+    let list = json!({
+        "command": "winget list --id 9PFXXSHC64H3",
+        "outside_sandbox": true
+    })
+    .to_string();
+    assert_eq!(
+        crate::harness::hard_class("run_terminal_command", &list),
+        None,
+        "list must never be irreversible"
+    );
+    assert!(
+        matches!(
+            crate::harness::decide(crate::harness::Step::Tool {
+                name: "run_terminal_command",
+                arguments: &list,
+            }),
+            crate::harness::GateOutcome::Allow
+        ),
+        "list must not AutoBackup or restore"
+    );
+    for read in [
+        "winget show --id Git.Git",
+        "winget search firefox",
+        "ls",
+        "dir",
+        "Get-Process",
+        "Get-ChildItem",
+        "query user",
+    ] {
+        let args = json!({"command": read, "outside_sandbox": true}).to_string();
+        assert_eq!(
+            crate::harness::hard_class("run_terminal_command", &args),
+            None,
+            "read stays soft: {read}"
+        );
+        assert!(
+            matches!(
+                crate::harness::decide(crate::harness::Step::Tool {
+                    name: "run_terminal_command",
+                    arguments: &args,
+                }),
+                crate::harness::GateOutcome::Allow
+            ),
+            "read never AutoBackup: {read}"
+        );
+    }
+    // A real uninstall with outside_sandbox stays risky AutoBackup.
+    let uninstall = json!({
+        "command": "winget uninstall --id Raycast.Raycast --silent",
+        "outside_sandbox": true
+    })
+    .to_string();
+    assert_eq!(
+        crate::harness::hard_class("run_terminal_command", &uninstall),
+        Some(crate::harness::HardClass::IrreversibleOs)
+    );
+    assert!(
+        matches!(
+            crate::harness::decide(crate::harness::Step::Tool {
+                name: "run_terminal_command",
+                arguments: &uninstall,
+            }),
+            crate::harness::GateOutcome::AutoBackup {
+                class: crate::harness::HardClass::IrreversibleOs,
+                ..
+            }
+        ),
+        "uninstall stays AutoBackup"
+    );
+    // A list chained with an uninstall must not hide the write.
+    let mixed = json!({
+        "command": "winget list; winget uninstall --id Raycast.Raycast",
+        "outside_sandbox": true
+    })
+    .to_string();
+    assert_eq!(
+        crate::harness::hard_class("run_terminal_command", &mixed),
+        Some(crate::harness::HardClass::IrreversibleOs),
+        "mixed list+uninstall stays hard"
     );
 }
 

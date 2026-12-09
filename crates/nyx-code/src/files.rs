@@ -15,6 +15,8 @@ use std::path::{Component, Path, PathBuf};
 
 /// The largest file the editor opens or saves.
 pub const MAX_BYTES: usize = 512 * 1024;
+/// Default page size returned by paged folder listing.
+pub const PAGE_DEFAULT: usize = 200;
 /// The most entries one folder listing returns.
 pub const LIST_MAX: usize = 1000;
 /// The most names one listing reads from a folder before it sorts them.
@@ -56,8 +58,11 @@ pub struct Listing {
     /// The folder, from the workspace root (`""` for the root itself).
     pub path: String,
     pub entries: Vec<Entry>,
-    /// True when the folder has more than [`LIST_MAX`] entries.
+    /// True when more entries remain past this page (or past [`LIST_READ_MAX`]).
     pub more: bool,
+    /// Total sorted entries discovered in this folder (up to [`LIST_READ_MAX`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total: Option<usize>,
 }
 
 /// The project folder with links resolved.
@@ -189,6 +194,12 @@ pub fn write(
 /// The names are sorted before the list is cut at [`LIST_MAX`], so a long
 /// folder shows its first names, not whichever the file system gave first.
 pub fn list(workspace: &Path, rel: &str) -> Result<Listing, String> {
+    list_page(workspace, rel, 0, LIST_MAX)
+}
+
+/// List one page (`offset..offset+limit`) of a workspace folder, folders first,
+/// then files, each sorted by name.
+pub fn list_page(workspace: &Path, rel: &str, offset: usize, limit: usize) -> Result<Listing, String> {
     let rel = rel.trim().trim_matches('/');
     let root = real_root(workspace)?;
     let (dir, shown) = if rel.is_empty() || rel == "." {
@@ -200,11 +211,11 @@ pub fn list(workspace: &Path, rel: &str) -> Result<Listing, String> {
         return Err("That path isn't a folder.".into());
     }
     let mut entries = Vec::new();
-    let mut more = false;
+    let mut truncated_read = false;
     let read = std::fs::read_dir(&dir).map_err(|e| format!("couldn't list the folder: {e}"))?;
     for (seen, item) in read.flatten().enumerate() {
         if seen == LIST_READ_MAX {
-            more = true;
+            truncated_read = true;
             break;
         }
         let name = item.file_name().to_string_lossy().into_owned();
@@ -238,12 +249,17 @@ pub fn list(workspace: &Path, rel: &str) -> Result<Listing, String> {
         });
     }
     entries.sort_by(|a, b| b.dir.cmp(&a.dir).then_with(|| a.name.cmp(&b.name)));
-    more = more || entries.len() > LIST_MAX;
-    entries.truncate(LIST_MAX);
+    let total = entries.len();
+    let start = offset.min(total);
+    let page_len = limit.max(1);
+    let end = start.saturating_add(page_len).min(total);
+    let more = truncated_read || end < total;
+    let page: Vec<Entry> = entries.drain(start..end).collect();
     Ok(Listing {
         path: shown,
-        entries,
+        entries: page,
         more,
+        total: Some(total),
     })
 }
 

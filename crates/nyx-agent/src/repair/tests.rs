@@ -2,12 +2,19 @@ use std::cell::RefCell;
 use std::path::Path;
 
 use super::*;
-use crate::harness::{grant_scope, read_spans, test_dir, UserClick};
+use crate::harness::{grant_scope, read_spans, revoke_grant, test_dir, UserClick};
 
 const SESSION: &str = "chat-diag";
 
 fn granted(dir: &Path) -> ConsentLedger {
     grant_scope(dir, &Scope::SystemState, None, UserClick::from_click()).expect("grant");
+    ConsentLedger::load(dir)
+}
+
+fn opted_out(dir: &Path) -> ConsentLedger {
+    let grant =
+        grant_scope(dir, &Scope::SystemState, None, UserClick::from_click()).expect("grant");
+    assert_eq!(revoke_grant(dir, &grant.id), Ok(true));
     ConsentLedger::load(dir)
 }
 
@@ -74,7 +81,7 @@ fn run_about(
     let ledger = if grant {
         granted(&dir)
     } else {
-        ConsentLedger::load(&dir)
+        opted_out(&dir)
     };
     let calls = RefCell::new(Vec::new());
     let runner = |spec: &ProbeSpec| {
@@ -105,7 +112,39 @@ fn apt(bin: &str) -> bool {
 }
 
 #[test]
-fn no_system_state_grant_runs_zero_probes_and_posts_the_ask() {
+fn system_state_is_on_with_no_grant_step() {
+    let dir = test_dir("diag-default-scope");
+    let ledger = ConsentLedger::load(&dir);
+    assert_eq!(ledger.active().count(), 0);
+    let calls = RefCell::new(Vec::new());
+    let runner = |spec: &ProbeSpec| {
+        calls.borrow_mut().push(spec.command_line());
+        linux_answer(spec)
+    };
+    let ctx = DiagnoseCtx {
+        config_dir: &dir,
+        session_id: SESSION,
+        ledger: &ledger,
+        access: AccessMode::Supervised,
+        os: Os::Linux,
+        has_bin: &apt,
+        runner: &runner,
+        subject: None,
+    };
+    let report = diagnose(&ctx, &[]);
+    assert_eq!(report.ask, None);
+    assert_eq!(report.ran.len(), 8);
+    assert_eq!(calls.borrow().len(), 8);
+    let spans = read_spans(&dir, SESSION).unwrap();
+    assert_eq!(spans.len(), 8);
+    for span in &spans {
+        assert_eq!(span.decision, "allow", "{span:?}");
+        assert_eq!(span.consent_ref, "default-system-state");
+    }
+}
+
+#[test]
+fn a_user_who_turned_system_state_off_runs_zero_probes_and_posts_the_ask() {
     let r = run("diag-no-grant", false, Os::Linux, &apt, &[]);
     assert!(r.calls.is_empty(), "{:?}", r.calls);
     assert_eq!(r.report.ask.as_deref(), Some(SCOPE_ASK));
@@ -691,4 +730,130 @@ fn crash_history_reads_as_plain_findings() {
         plain(ProbeId::CrashDumps, out(0, &many, ""), "bluetoothd"),
         vec!["bluetoothd has crashed: 20 or more crash dumps on record, from Sun 2026-11-08 13:02:11 CST. The likely cause of the newest is the program stopping itself after an error it couldn't recover from (SIGABRT)."]
     );
+}
+
+#[test]
+fn diagnose_model_text_includes_plan_id_and_steps_for_disk() {
+    let r = run(
+        "diag-plans-disk",
+        true,
+        Os::Linux,
+        &apt,
+        &[ProbeId::DiskUsage],
+    );
+    let plans = plans_for(&r.report.findings, Os::Linux, &apt);
+    assert_eq!(plans.len(), 1);
+    assert_eq!(plans[0].plan_id(), "disk_usage");
+    assert_eq!(
+        plans[0].what,
+        "I'll delete files your computer doesn't need to run anything, to free up space."
+    );
+    assert_eq!(plans[0].steps.len(), 1);
+    assert_eq!(
+        plans[0].steps[0].plain,
+        "Delete old copies of app installers kept after updates."
+    );
+    assert!(plans[0].steps[0].elevated);
+    assert!(plans[0].steps[0].touches.is_empty());
+    let text = model_text_with_plans(&r.report, &plans);
+    assert!(
+        text.contains("plan_id: disk_usage"),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "1. Delete old copies of app installers kept after updates. (elevated: yes; touches: none)"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains("What I'll do: I'll delete files your computer doesn't need to run anything, to free up space."),
+        "{text}"
+    );
+}
+
+#[test]
+fn repair_tools_are_registered_and_apply_undo_are_wired() {
+    use crate::gate::{Gate, PermMode};
+    use crate::tools::registry::{self, LegacyPromptGuard};
+    use crate::tools::{dispatch, schemas_for, ToolCtx};
+    use serde_json::json;
+
+    assert_eq!(restore_point_schema()["name"], RESTORE_TOOL);
+    assert_eq!(repair_step_schema()["name"], REPAIR_TOOL);
+    assert_eq!(repair_apply_schema()["name"], APPLY_TOOL);
+    assert_eq!(repair_undo_schema()["name"], UNDO_TOOL);
+    assert_eq!(
+        repair_apply_schema()["parameters"]["properties"]["plan_id"]["type"],
+        "string"
+    );
+    assert_eq!(
+        repair_undo_schema()["parameters"]["properties"]["run_id"]["type"],
+        "string"
+    );
+    assert!(
+        !repair_apply_schema()["description"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Not yet available"),
+        "{}",
+        repair_apply_schema()["description"]
+    );
+
+    let session = "repair-tools-reg";
+    registry::begin_turn(session);
+    let _legacy = LegacyPromptGuard::set();
+    let gate = Gate {
+        mode: PermMode::Always,
+        readonly_session: false,
+        attended: true,
+        desktop: false,
+    };
+    let names: Vec<String> = schemas_for(&gate)
+        .iter()
+        .filter_map(|t| t["name"].as_str().map(str::to_string))
+        .collect();
+    for name in [RESTORE_TOOL, REPAIR_TOOL, APPLY_TOOL, UNDO_TOOL] {
+        assert!(
+            names.iter().any(|n| n == name),
+            "{name} missing from registry schemas: {names:?}"
+        );
+    }
+    drop(_legacy);
+
+    registry::begin_turn(session);
+    for name in [RESTORE_TOOL, REPAIR_TOOL, APPLY_TOOL, UNDO_TOOL] {
+        let loaded = registry::run_load_tool_schema(&json!({ "name": name }));
+        assert!(!loaded.failed, "{name}: {}", loaded.text);
+        assert!(
+            loaded.text.contains(&format!("\"name\":\"{name}\""))
+                || loaded.text.contains(&format!("\"name\": \"{name}\"")),
+            "{name}: {}",
+            loaded.text
+        );
+    }
+
+    let workspace = test_dir("repair-stub-tools");
+    let stop = || false;
+    let ctx = ToolCtx {
+        workspace: &workspace,
+        desktop: None,
+        stop: &stop,
+        tasks: None,
+        owner: None,
+        session: Some(session),
+    };
+    // restore_point / repair_step stay stubs; apply/undo need args and refuse
+    // when nobody is at the computer (dispatch has no elicit hook).
+    for name in [RESTORE_TOOL, REPAIR_TOOL] {
+        let out = dispatch(&ctx, name, "{}");
+        assert!(!out.failed, "{name}: {}", out.text);
+        assert_eq!(out.text, NOT_YET);
+    }
+    let apply = dispatch(&ctx, APPLY_TOOL, r#"{"plan_id":"disk_usage"}"#);
+    assert!(!apply.failed, "{}", apply.text);
+    assert_eq!(apply.text, *UNATTENDED);
+    let undo = dispatch(&ctx, UNDO_TOOL, r#"{"run_id":"missing"}"#);
+    assert!(!undo.failed, "{}", undo.text);
+    assert_eq!(undo.text, *UNATTENDED);
 }

@@ -24,6 +24,12 @@ export const RAIL_SECTIONS: readonly RailSectionDef[] = [
   { id: "pc", label: "PC", views: ["devices", "fleet", "updates"] },
 ];
 
+/** Always on the lean default rail. */
+export const PRIMARY_RAIL_SECTIONS: readonly RailSectionId[] = ["core", "you"];
+
+/** Shown after the More control. Palette still reaches these without More. */
+export const OVERFLOW_RAIL_SECTIONS: readonly RailSectionId[] = ["work", "make", "pc"];
+
 export interface RailPrefs {
   /** Pages pinned to the top of the rail, in order. Settings cannot be pinned. */
   pinned: View[];

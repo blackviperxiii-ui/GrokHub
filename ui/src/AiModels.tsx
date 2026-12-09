@@ -16,6 +16,7 @@ import {
   type OpenRouterSignIn,
   type OpenRouterSignInStatus,
 } from "./api";
+import { copyText } from "./features/clipboard/copyText";
 import { ConfirmRow, StatusLine, useNote } from "./ui";
 import { ClaudePlanCard } from "./ClaudePlan";
 
@@ -25,8 +26,11 @@ export const ALLOW_NOTE =
 export const LOCAL_NOTE = "Models that run on this PC, and whether each task gets its own model, are set in Local AI.";
 export const BENCHED_NONE = "None. You can tell chat to stop using a model or provider at any time.";
 export const WEB_SEARCH_NOTE =
-  "For OpenRouter and the local model. Free DuckDuckGo Lite by default, no account. Grok still uses xAI's own search.";
-export const BACKEND_HINT = "Default stays free. SearXNG needs your instance URL. Brave needs a key in your keyring.";
+  "Direct providers use their own built-in web search first (xAI Grok web/X search, Claude web search, OpenAI Responses search, and Gemini Google Search). OpenRouter and local models use this free keyless chain by default (DuckDuckGo, then Brave, Startpage, Mojeek, Bing, public SearXNG).";
+export const OPENROUTER_WEB_OPT_IN_NOTE =
+  "Optional OpenRouter native web plugin (bills your OpenRouter key: $0.005 per search + $0.0125 per result, about $0.0675 per 5-result request). Leave off to use the free local search chain.";
+export const BACKEND_HINT =
+  "Default stays free with several keyless fallbacks. SearXNG needs your instance URL. A Brave API key in your keyring is used when present.";
 export const SEARXNG_NOTE =
   "Your SearXNG server can be on the internet, this computer (http://localhost:8888) or your own network (http://192.168.1.5:8888). It must allow JSON results (?format=json).";
 export const BRAVE_SET = "A Brave Search key is in your keyring. Paste a new one to replace it, or remove it.";
@@ -91,6 +95,21 @@ function WebSearch({
         </label>
       </div>
       <p className="note">{BACKEND_HINT}</p>
+      <div className="card-buttons">
+        <label>
+          <input
+            type="checkbox"
+            aria-label="OpenRouter native web search"
+            checked={Boolean(search.openrouterWebSearch)}
+            disabled={busy}
+            onChange={(e) => {
+              void run(() => saveWebSearch(search.backend, search.searxngUrl, e.target.checked));
+            }}
+          />
+          Use OpenRouter native web search plugin
+        </label>
+      </div>
+      <p className="note">{OPENROUTER_WEB_OPT_IN_NOTE}</p>
       {search.backend === "searxng" && (
         <>
           <form
@@ -306,10 +325,9 @@ export function AiModels() {
   }, []);
 
   async function copyLink(url: string) {
-    try {
-      await navigator.clipboard.writeText(url);
+    if (await copyText(url)) {
       ok("Link copied.");
-    } catch {
+    } else {
       fail("Couldn't copy. Select the link and copy it.");
     }
   }
@@ -341,7 +359,6 @@ export function AiModels() {
       <StatusLine note={note} />
       {view.locked && <p className="status status--error">{view.locked}</p>}
 
-      <h3>Claude (your plan)</h3>
       <ClaudePlanCard />
 
       <h3>Other AI providers</h3>

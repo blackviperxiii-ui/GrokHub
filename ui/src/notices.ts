@@ -15,7 +15,9 @@ export type NoticeAction =
   | { kind: "automations"; label: string }
   | { kind: "settings"; label: string; section: "about" | "localAi" }
   /** Puts the cards the Workboard tidy archived back in Todo. */
-  | { kind: "undoSweep"; label: string };
+  | { kind: "undoSweep"; label: string }
+  /** Undoes a soft-deleted Personal memory card within the Undo toast window. */
+  | { kind: "undoForget"; label: string; id: string };
 
 export interface Notice {
   id: number;
@@ -81,7 +83,8 @@ export function clearNotices(notices: Notices): Notices {
 /** A pressed one-time button (Undo) is spent: the entry stays as the record,
  * without it. Buttons that open something stay, since opening twice is fine. */
 export function spendAction(notices: Notices, id: number): Notices {
-  if (notices.items.find((n) => n.id === id)?.action?.kind !== "undoSweep") return notices;
+  const kind = notices.items.find((n) => n.id === id)?.action?.kind;
+  if (kind !== "undoSweep" && kind !== "undoForget") return notices;
   return {
     ...notices,
     items: notices.items.map((n) => (n.id === id ? { ...n, action: undefined } : n)),

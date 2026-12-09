@@ -2,6 +2,7 @@
 // file on the desktop (src-tauri/src/attach.rs); chips above the composer show
 // what goes with the next message. Nothing is sent until the person sends.
 import { useEffect, useEffectEvent, useState, type ClipboardEvent, type DragEvent } from "react";
+import { Plus, X } from "lucide-react";
 import {
   onFileDrop,
   pickAttachments,
@@ -12,6 +13,7 @@ import {
   type Staged,
 } from "./api";
 import { PRODUCT_NAME } from "./brand";
+import { Tooltip } from "./features/floating/Tooltip";
 import { inShell } from "./transport";
 
 /** The cabin's limit (`nyx_core::attach::PENDING_ATTACH_MAX`). */
@@ -231,7 +233,7 @@ export function AttachChips({
             disabled={busy}
             onClick={() => onRemove(f.path)}
           >
-            ×
+            <X size={14} strokeWidth={1.8} aria-hidden />
           </button>
         </span>
       ))}
@@ -246,16 +248,18 @@ export function AttachChips({
 
 /** The composer's +. The web app takes pastes and drops only. */
 export function AttachButton({ onPick, busy, full }: { onPick: () => void; busy: boolean; full: boolean }) {
+  const label = full ? TOO_MANY : "Attach files";
   return (
-    <button
-      type="button"
-      className="quiet attach-plus"
-      aria-label="Attach files"
-      title={full ? TOO_MANY : "Attach files"}
-      disabled={busy || full}
-      onClick={onPick}
-    >
-      +
-    </button>
+    <Tooltip label={label}>
+      <button
+        type="button"
+        className="quiet attach-plus"
+        aria-label={label}
+        disabled={busy || full}
+        onClick={onPick}
+      >
+        <Plus size={18} strokeWidth={1.8} aria-hidden />
+      </button>
+    </Tooltip>
   );
 }

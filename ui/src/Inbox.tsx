@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { answerInbox, decisionInbox, listChats, type Decision } from "./api";
+import { startPoll } from "./features/poll/startPoll";
 
 /** The cabin's needs-attention words (`motion::needs_attention_summary`). */
 export function needsLine(count: number): string {
@@ -31,8 +32,7 @@ export function Inbox({ onOpenChat }: { onOpenChat: (chatId: string) => void }) 
 
   useEffect(() => {
     refresh();
-    const timer = setInterval(refresh, 5000);
-    return () => clearInterval(timer);
+    return startPoll(refresh, { intervalMs: 5000 });
   }, [refresh]);
 
   useEffect(() => {

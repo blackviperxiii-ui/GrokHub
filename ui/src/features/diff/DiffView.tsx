@@ -92,6 +92,54 @@ export function DiffView({ diff, layout }: { diff: CodeDiff; layout: DiffLayout 
       {!diff.text && <p className="diff-note">{NO_TEXT_CHANGES}</p>}
       {parsed.hunks.length > 0 && (
         <table className="diff-table">
+          <colgroup>
+            {layout === "split" ? (
+              <>
+                <col className="diff-col-num" />
+                <col className="diff-col-text" />
+                <col className="diff-col-num" />
+                <col className="diff-col-text" />
+              </>
+            ) : (
+              <>
+                <col className="diff-col-num" />
+                <col className="diff-col-num" />
+                <col className="diff-col-text" />
+              </>
+            )}
+          </colgroup>
+          <thead>
+            <tr className="diff-col-head">
+              {layout === "split" ? (
+                <>
+                  <th scope="col">
+                    <span className="sr-only">Old line</span>
+                  </th>
+                  <th scope="col">
+                    <span className="sr-only">Old</span>
+                  </th>
+                  <th scope="col">
+                    <span className="sr-only">New line</span>
+                  </th>
+                  <th scope="col">
+                    <span className="sr-only">New</span>
+                  </th>
+                </>
+              ) : (
+                <>
+                  <th scope="col">
+                    <span className="sr-only">Old</span>
+                  </th>
+                  <th scope="col">
+                    <span className="sr-only">New</span>
+                  </th>
+                  <th scope="col">
+                    <span className="sr-only">Line</span>
+                  </th>
+                </>
+              )}
+            </tr>
+          </thead>
           {parsed.hunks.map((hunk, i) => (
             <Body key={i} hunk={hunk} />
           ))}

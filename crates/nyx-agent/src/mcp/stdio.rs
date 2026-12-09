@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -409,7 +409,7 @@ fn spawn(
         return Err(format!("MCP server `{server}` has no command"));
     }
     let args = super::browser::launch_args(server, command, args, env, cwd)?;
-    let mut cmd = Command::new(command);
+    let mut cmd = nyx_core::proc_util::command(command);
     cmd.args(&args)
         .current_dir(cwd)
         .stdin(Stdio::piped())

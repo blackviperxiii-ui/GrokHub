@@ -272,7 +272,25 @@ describe("Phone and chat apps", () => {
     expect(screen.queryByRole("button", { name: "Unpair 777 on Telegram" })).toBeNull();
   });
 
-  it("shows a new webhook's secret once and removes a webhook", async () => {
+  it("leads with a guided Easiest: Telegram path before other chat apps and jumps on focusTrigger", async () => {
+    api.getChannels.mockResolvedValue(none);
+    const scrollIntoView = vi.fn();
+    Element.prototype.scrollIntoView = scrollIntoView;
+    const { rerender } = render(<Channels focusTrigger={0} />);
+    const easiestList = await screen.findByRole("list", { name: "Easiest: Telegram" });
+    const otherList = screen.getByRole("list", { name: "Other chat apps" });
+    expect(easiestList.compareDocumentPosition(otherList) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(easiestList).toHaveTextContent("Easiest: Telegram");
+    expect(easiestList).toHaveTextContent("@BotFather");
+    expect(easiestList).toHaveTextContent("/newbot");
+    expect(otherList).toHaveTextContent("Discord");
+
+    rerender(<Channels focusTrigger={1} />);
+    await waitFor(() => expect(scrollIntoView).toHaveBeenCalledTimes(1));
+    expect(document.getElementById("channels")).toHaveFocus();
+  });
+
+  it("folds Webhooks and HMAC details under a collapsed Developer disclosure, shows a new webhook's secret once, and removes it", async () => {
     const secret = "ab".repeat(32);
     const deploys = { name: "deploys", enabled: true, filters: 0, path: "/v1/hook/deploys" };
     api.getChannels.mockResolvedValue(none);
@@ -284,7 +302,15 @@ describe("Phone and chat apps", () => {
     });
     api.removeChannelWebhook.mockResolvedValue({ ...none, status: "Removed deploys. Its secret no longer works." });
     render(<Channels />);
-    await userEvent.type(await screen.findByLabelText("Webhook name"), "deploys");
+    const developer = await screen.findByText("Developer");
+    expect(developer.closest("details")).not.toHaveAttribute("open");
+    expect(screen.queryByLabelText("Webhook name")).toBeNull();
+    expect(screen.queryByText(/HMAC-SHA256/)).toBeNull();
+
+    await userEvent.click(developer);
+    expect(developer.closest("details")).toHaveAttribute("open");
+    expect(screen.getByText(/HMAC-SHA256/)).toBeInTheDocument();
+    await userEvent.type(screen.getByLabelText("Webhook name"), "deploys");
     await userEvent.click(screen.getByRole("button", { name: "Add webhook" }));
     expect(api.addChannelWebhook).toHaveBeenCalledWith("deploys");
     expect(await screen.findByText(secret)).toBeTruthy();

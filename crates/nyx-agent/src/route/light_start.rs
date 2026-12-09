@@ -645,9 +645,47 @@ pub fn weak_answer(user_text: &str, r: &Reply<'_>) -> bool {
     sentences.len() >= 4 && unique.len() * 4 <= sentences.len()
 }
 
-/// Remember how the answer to the turn in progress went, for the next turn.
-pub fn note_reply(now_ms: u64, weak: bool) {
-    TURNS.lock().unwrap_or_else(|e| e.into_inner()).weak_at = weak.then_some(now_ms);
+/// Task classes that need a capable model (and usually tools): a light start
+/// that refuses or calls no tool steps up at once instead of waiting for
+/// stall recovery.
+pub fn is_task_class(class: TaskClass) -> bool {
+    matches!(
+        class,
+        TaskClass::Coding | TaskClass::Agentic | TaskClass::HardReasoning
+    )
+}
+
+/// When a Light-tier task-class turn's reply refuses or makes no tool call,
+/// the stronger tier for the rest of this turn. `None` when the start stays.
+pub fn early_step_up(start: Start, r: &Reply<'_>) -> Option<Start> {
+    if start.tier != Tier::Light || !is_task_class(start.class) {
+        return None;
+    }
+    let refused = nyx_core::local_refusal::is_refusal(r.text.trim());
+    if r.has_calls && !refused {
+        return None;
+    }
+    let tier = start.tier.step_up(start.pressure);
+    (tier != start.tier).then_some(Start {
+        tier,
+        escalated: true,
+        weak: true,
+        ..start
+    })
+}
+
+/// Remember how the answer to the turn in progress went: a weak final answer
+/// lifts the next turn, and a Light-tier task-class miss (refusal or no tool
+/// call) steps the rest of this turn up at once.
+pub fn note_reply(now_ms: u64, user_text: &str, r: &Reply<'_>) {
+    let weak = weak_answer(user_text, r);
+    let mut log = TURNS.lock().unwrap_or_else(|e| e.into_inner());
+    log.weak_at = weak.then_some(now_ms);
+    if let Some(start) = log.last_start {
+        if let Some(up) = early_step_up(start, r) {
+            log.last_start = Some(up);
+        }
+    }
 }
 
 const RETRY_CUES: &[&str] = &[

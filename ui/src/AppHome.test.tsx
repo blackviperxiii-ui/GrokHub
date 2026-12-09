@@ -28,6 +28,7 @@ const api = vi.hoisted(() => {
     onAutomationRan: vi.fn(() => Promise.resolve(() => {})),
     onUpdateAvailable: vi.fn(() => Promise.resolve(() => {})),
     onLocalEngineEvent: vi.fn(() => Promise.resolve(() => {})),
+    onRemoteAlert: vi.fn(() => Promise.resolve(() => {})),
     onCompanionEvent: vi.fn(() => Promise.resolve(() => {})),
     takeSkillInstallOffer: vi.fn(() => Promise.resolve(null)),
     onSkillInstallOffer: vi.fn(() => Promise.resolve(() => {})),
@@ -54,6 +55,8 @@ const api = vi.hoisted(() => {
     openUrl: vi.fn(),
     recordStatus: vi.fn(() => Promise.resolve({ recording: null, listening: null, diagnosing: null, events: [] })),
     recordStop: vi.fn(() => Promise.resolve(false)),
+    getWakeWord: vi.fn(() => Promise.resolve({ phase: "off", listeningActive: false, voiceBusy: false, gameMuted: false })),
+    wakeWordAct: vi.fn(() => Promise.resolve({ phase: "off", listeningActive: false, voiceBusy: false, gameMuted: false })),
   };
 });
 

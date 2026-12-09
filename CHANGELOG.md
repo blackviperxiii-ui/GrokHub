@@ -2,6 +2,114 @@
 
 ## Unreleased
 
+## 3.12.0 — YYYY-MM-DD
+
+- Local AI: Download lineup shows Cancel with live progress in place, corrected AMD/Windows VRAM so Performance and Video picks fit the card, and the next download action stays in the lineup card with free disk space.
+- Local AI Download models: move Best lineup for this PC to the top with one role per line, fix the stray double period, and show Lineup up to date when everything is already downloaded.
+- Smart home: PhysicalAccess hard class asks before unlock, garage/gate open, or disarm, even under Always Allow; refused when nobody is at the app.
+- Chat streaming: skip repeat-collapse unless the text ends in `.` `!` or `?`, batch text chunks per animation frame, memo unchanged Markdown blocks, and defer the streaming bubble so per-chunk cost stays flat as replies grow.
+- Chat code blocks: highlight with Shiki (JS regex engine, worker, lazy languages) and keep the sync highlighter as a silent fallback.
+- Matter backend for named home tools, Add a device / multi-admin join in PC helpers, and fabric-slots-full messaging.
+- UI: lucide-react named icons for Settings back, chat actions, and Library empty states (rail TabIcon unchanged; stroke 1.8).
+- Code editor: lazy-load CodeMirror packs for python, go, html, css, yaml, toml, sql, shell, c/cpp, java, and php.
+- UI: apply content-visibility:auto with contain-intrinsic-size on Memory, Library, Marketplace, Skills, Learned, and Workboard list rows (drag opt-out on Workboard).
+- UI: compile chat UserBubble and AssistantBubble with the React Compiler so a prior reply's Markdown does not redraw when the next turn goes busy.
+- UI: compile the Code tab with the React Compiler so Ship stays put while the agent window flips busy, after rewriting `finally` bailouts that blocked the compiler.
+- Command palette: fuzzy fallback via match-sorter, with exact and synonym hits ranked first.
+- UI: first-run stays one welcome with an auto-picked local helper; the left rail defaults to Core and You, with More for Work, Make and PC (palette still reaches every page).
+- UI errors: added an `errorText(err)` helper that extracts plain sentences from `Error` objects, Tauri invoke errors, plain strings, and unknown values without `[object Object]` or stack traces, and replaced raw `String(err)` across toasts, error cards, settings screens, and model screens.
+- Code file browser: filter box, breadcrumb, Ctrl+P quick-open (match-sorter), and vertical arrow-key roving.
+- Home: extracted `HomeSkeleton` with parameterized tile shapes during the first layout read and fixed `.home-tile.skeleton .skeleton-line.wide` so title skeleton bars stay fixed-height instead of stretching vertically in column-flex tiles while honoring reduced motion.
+- Added `Browse` folder picker buttons and inline path validation before saving in Settings (`Defaults` and `Your PC` folders).
+- Chat: one shared QuickChips strip under the header (centered, no composer shift); Activity log density moved to Settings → Behavior.
+- Chat stays pinned to the latest output during a run; scrolling up shows Jump to latest.
+- Chat: quick chips sit snug under the Hangout divider on the 8px gap, freeing chat space.
+- Chat announces question and Needs-you cards in a polite live region for screen readers.
+- Catch a final reply that says it can't / has no access when a tool or route existed, and re-prompt once with the tool index (hard-limit refusals stay).
+- Chat, voice, the desktop companion, remote sessions and routines can read, search and edit the user's files (read_file, list_dir, grep, glob, write, search_replace) by full path, with the same gate, backups and Undo as a Code session. Repo tools stay in Code sessions, and their refusal now says what Chat can do instead of pointing at the Code tab.
+- Chat's shell no longer refuses `git branch -a`, `git branch --list <pattern>` or a git read in parentheses such as `(git status)`, and it now refuses a plain `git stash`, which saves work away.
+- Chat's shell now runs python, node, npx, uvx, pip, docker and editors, and can read inside repositories; it refuses only commands that would change a git repository (commit, push, reset and other git or gh writes).
+- Chat's instructions now say runtimes and repository reads are fine and only git writes and code editing belong in a Code session.
+- Added a design note for Chat file tools on every surface and agent repair tools (docs/design/chat-tool-scope).
+- Tests: lock Chat file-tool surface parity — every Chat surface offers `read_file`, `list_dir`, `grep`, `glob`, `write` and `search_replace`, and keeps `merge_work`, `merge_subagent_work`, `board_cards`, `repo_map`, `lsp`, `ptc` and `run_tool_script` Code-only.
+- UI: glow breath uses opacity on pseudo-elements instead of infinite box-shadow/filter keyframes; Linux and prefers-reduced-transparency drop backdrop blur for solid scrims.
+- Chat rules no longer say Chat is "for conversation"; they say Chat can read, search and edit files and run the do-anything tools under the same gate and Undo, with only Code-only tools staying in Code.
+- Code file browser: page large folders (`PAGE_DEFAULT = 200` on backend `list_page` and `FILE_PAGE_SIZE = 200` in `CodeEditor.tsx`) and load remaining pages on scroll or Load more instead of fetching/rendering all entries at once.
+- Code editor: ask Save / Discard / Cancel on window close when edits are unsaved, and restore a localStorage draft after restart.
+- Code editor: find/replace (Ctrl/Cmd+F) and auto-close brackets via CodeMirror search and closeBrackets.
+- Chat can search the MCP registry and draft a `connection_add` config with `connection_find` (no auto-credentials; Marketplace rows still ship as catalog PRs).
+- Diagnose returns fix plans with plan_id and steps; register repair_apply stubs as not yet available.
+- Live eval: `--suite do-anything` runs 28 do-anything asks across Chat, voice, desktop companion, remote and routines, failing on a capability refusal, a Code tab redirect, an early done, a hard limit that skips its ask, or the 12/4 Windows winget and ship-rail regressions.
+- Every local chat model now drafts with a compatible small model when the catalog has one: 23 of 31 are paired by tokenizer family (new Qwen3 0.6B and Qwen2.5 Coder 0.5B drafters, plus Qwen3.5 0.8B, Ministral 3 3B and the Qwen4/Qwen3.6 MTP heads for more models), and the other 8 name why they have none. Downloading a chat model brings its draft model with it, and on start the app fetches any missing draft model for installed chat models (not when offline). When the pair doesn't fit in memory the model now runs alone instead of a smaller model starting.
+- Docs match find-a-way Chat: drop "conversation only" and leftover Code-tab redirect wording from the reference, compass and chat-tool-scope note now that file tools and git-write-only shell scope ship.
+- Hid Coding plans cards (`Claude`, `Grok`, `Cursor`, `Antigravity`) on Fleet until the matching tool is detected (`ui/src/features/fleet/detectedTools.ts`).
+- Reordered Devices so Share and Join appear first, and tucked Companions and "Run a task on this PC" behind a collapsed `More` disclosure.
+- Fleet: persist paired peers with OS keychain identity keys and hashed tokens, auto-reconnect across restarts/wake/network changes with backoff+jitter, add fast heartbeat liveness and identity re-resolution over LAN mDNS/Tailscale/Cloudflare, and add quiet status dots, explicit unpair, and an optional background link service.
+- Fleet sharing shows the full LAN join address next to the code with one Copy for both, lists Tailscale under Other networks, finds nearby shares over mDNS, and names the tried address when a join fails (with a Public network privacy hint on Windows).
+- UI: Windows forced-colors keeps page-shell focus and toggle/switch/badge borders visible.
+- Hangout: when no tool fits an ask, find another way and keep going instead of saying "I can't do that here".
+- Chat: harness steering notes (`cabin-note`, redirects, capability tool dumps) and discarded-attempt stubs stay model-only — never rendered, History-listed, or exported; assistant prose names tools in plain words, and Notion create-attachment failures return one plain blocker instead of a retry spiral.
+- Smart-home device registry types and physical-access `exposes` table in shared core (no live HA change).
+- Hub mode: auto-detect join vs primary from the LAN scan, show the PC-on notice in Settings, and offer the existing login service for closed-app Matter control.
+- Fix: close the missing brace on set_hub_mode_service so the shell crate compiles again after hub mode landed.
+- Picture and voice models whose GGUF carries no `general.architecture` (such as Z-Image Turbo) now pass the download check instead of being blocked at verify; chat, draft and vision models keep the full check. The Local AI page no longer lists or quarantines a picture model's files.
+- UI: keyboard and touch tooltips on the rail and icon-only controls via `@floating-ui/react-dom`.
+- Read-only Matter/Thread LAN mDNS scan and Thread reachability doctor (suggest-only; no network changes).
+- Library: open Creations and Artifacts Lightbox immediately in a loading state, clear with a friendly dismissible error on failure, and retry on each click.
+- Library: gate Creations and Artifacts image loading with pagination (60 items + Show more), `IntersectionObserver`, cached ~256 px thumbnails, and a bounded artifact scan.
+- Local router: a light model that refuses or skips tools on a coding, agentic, or hard-reasoning turn steps up immediately instead of waiting for stall recovery; repair docs match hard-rail refuse (no park).
+- Lightbox: add zero-dependency zoom, pointer pan, keyboard controls, Reduce motion transition guard, and descriptive alt text; cap long tool output with Show more and pretty-printed JSON.
+- Settings → Local AI: pick an installed model to force-load and use everywhere instead of online (including routine/scheduled memory and dream upkeep); Auto keeps normal routing.
+- Fix shell Release build: collect GPU VRAM as `u64` values without a bogus `.copied()` in `local_ai`.
+- macOS repair: diagnose plans and repair_apply / repair_undo match Linux and Windows (ApplyRun, AutoBackup, Undo), with osascript elevation.
+- Matter controller sidecar (matter.js 0.18.x) over stdio JSON-RPC, with lazy sha256-sealed download and fabric credentials in the keychain / sealed files.
+- MCP connectors keep their live connected status when you leave the MCPs & Connectors page and across app restarts; the page only reads status and never closes clients on unmount.
+- Chat can launch MCP and user-tool runtimes (`npx` / `uvx` / `node` / `python`); a missing Node or uv install runs via winget, brew or apt under AutoBackup when a stdio connector is added.
+- Connectors the app adds for you now open your browser to sign in, allow the new host for your own ask (logged, with a block list for known-bad hosts), and check themselves after the add: reload, list tools, one read-only probe, and one repair before reporting.
+- Menu clamps and flips inside the viewport, with Home and End keys, so every shared menu stays on screen and keyboard-complete.
+- Modal focus: inert app chrome while a window is open, nested windows bury the ones under them, Tab reaches summary / audio / contenteditable, and Lightbox Escape goes through the shared modal path.
+- Model downloads show size before they start, a bytes-and-percent progress bar, and Cancel that stops the download and removes the partial file.
+- Fix ModelLibrary unused `DownloadProgress` import so shell `beforeBuildCommand` (`tsc --noEmit`) passes again.
+- Named smart-home tools (`home_list_devices`, set power/level/color/temperature, close cover, arm, run scene) with hard class from the tool name and device map, device undo via `ChangeKind::Device`, and lock/alarm PIN in the keychain.
+- A chat that misreads a PC or connector ask no longer ends in "I can't do that here": the first step keeps its tools unless the line is clear small talk, and a tool call on a chat-only step re-runs it with tools on.
+- A refusal that names another route (a tool not offered, a code-only tool in Chat, a command `pc_scope` turns back) no longer counts toward the stall stop, and the redirect note no longer tells the model to stop and ask.
+- Keep the nyx-agent lib suite green after macOS repair probes and the longer shell outside_sandbox schema text.
+- Give the nyx-desk companion its own small stylesheet, and lazy-load first-run, EmojiPicker, and VoiceMode behind a shared delayed Loading fallback.
+- Nyx Agent prompts: a blocked step now means find another tool, install what is missing or take another route and keep going, instead of explaining and stopping; an admin prompt is met by rerunning behind the automatic backup or as its own admin command. Money, sending, deleting and credential limits are unchanged.
+- Settings Add provider, SearXNG URL and Brave API key fields are normal single-line inputs again (no tall square boxes).
+- Fix Settings provider-form test so `npm --prefix ui run build` no longer hits TS2591 on `node:fs`.
+- Shell reads (`winget list`/`show`/`search`, `Get-*`, `dir`/`ls`, query) with `outside_sandbox` stay soft: never Irreversible OS, AutoBackup, or auto-restore; install/uninstall still AutoBackup.
+- When an online model refuses a task, the app re-runs it on your local model and keeps the rest of that task there, with a one-line note naming the model. With no local model installed, the chat offers one that fits this computer. Settings has "Retry refused tasks on my local model", on by default.
+- The uncensored Qwen4-35B-A3B (Q4_K_M) is in the model list as an optional download.
+- Chat: remend repairs half-streamed markdown in the live reply so `**`, `_`, links, and `` ` `` do not flash raw while tokens arrive.
+- Added optional "Connect away from home" discovery and linking over Tailscale (MagicDNS and `100.x` Nyx peer detection via `tailscale status --json`) and Cloudflare Zero Trust WARP / hub-only Cloudflare Tunnel with Cloudflare Access service tokens stored in the OS keychain.
+- Repair apply and undo: `repair_apply` drives ApplyRun (restore point, steps, re-check); elevated steps use pkexec/UAC; `repair_undo` restores the run.
+- Repair works out of the box: desktop control is on by default on computers that support it (an existing install moves to on once, and a later choice to turn it off stays), read-only system-state checks need no grant (Settings → Permissions shows it as on by default, and Revoke there turns it off for good until the user allows it again), and Chat now prefers the diagnose, desktop, terminal, connection and tool search tools when it has to pick a few.
+- Shared Arrow / Home / End roving for every shell tablist via `useRovingTabs`.
+- UI: shared `copyText()` with clipboard fallback for WebKit and Linux copy actions.
+- UI: shared page error card reports crashes locally and offers Reload; delayed Loading fallback avoids a flash.
+- Shared `usePoll` / `startPoll` pause UI data pollers while the window is hidden or in the tray.
+- App updates download in the background without blocking chat; Restart is a one-tap action when ready.
+- Ship rail: plain winget / PowerShell package filters (`*raycast*`) are no longer read as a git word; real git-through-program cases stay refused.
+- Pin Tauri beforeBuild/beforeDev cwd to `ui/` and ignore `sidecars/` so Release no longer resolves npm under `sidecars/ui`.
+- Theme contrast: light muted/steel dark enough for 4.5:1 on user and selected surfaces; Soft Charcoal field border bright enough for 3:1 non-text strokes.
+- Thread OTBR & optional Matter bridge: detect USB Thread RCPs (`10C4:EA60` ZBT-1/SkyConnect, ZBT-2, Nordic nRF52840) with Spinel probe, per-OS OTBR path (Linux systemd unit + `460800` defaults, macOS LaunchDaemon offer, Windows Google/Apple/WSL2/Raspberry Pi guidance), and an opt-in Matter bridge with QR pairing that forwards external writes without physical-security prompts.
+- Tests: keep the nyx-agent lib suite green after Chat file tools and connection_find — spare `web_fetch` and shrink remaining schemas on tiny local windows, and refresh tool-count / stall / history-fit expectations.
+- UI: every clickable control is at least 24px tall (toggles, Edit Home, card titles, checkboxes), and focus rings use one solid red outline across Workboard, Automations, Team and Fleet.
+- UI: phones get a bottom tab bar, Settings tabs wrap at 200% zoom so none hide off the edge, and single-section Settings pages use the full width.
+- UI: less repeated chrome. Home shows one XP bar, Workboard cards drop the duplicate progress ring, and secondary buttons are calmer so the primary action stands out.
+- UI: light theme active tabs and amber text meet contrast, hover styles only apply to real pointers, and skeleton motion respects reduced motion.
+- UI: keyboard fixes. Chat tabs, connector tabs and model kinds use arrow keys, IME composition no longer sends early, and Escape in Home edit or a skill edit form keeps focus where it belongs.
+- Fix Settings reportError mock and snap download-progress gap onto the spacing scale.
+- Web search: free fallbacks beyond DuckDuckGo (Brave, Startpage, Mojeek, Bing, public SearXNG), no identical dead retries, knowledge-labeled answers when search is down, and stall "Blocked after… Tell the user…" harness text never renders in chat.
+- UI: local WebKit smoke, axe checks on main screens, first-run/error-card screenshot baselines, and unit tests for ErrorBoundary, RailContext, and SendHoldBar. Toast list items keep listitem so axe passes.
+- Fix Windows shell compile: reborrow handover across sandbox→host FnMut fallback.
+- Shell: package-manager reads (winget list/show/search and peers) run on the host on the first try; a sandboxed App Installer `0x8A15xxxx` failure (exit `2316632065` / `2316632084`) falls back outside the sandbox immediately.
+- WoW addon 1.4.0: TOC covers live Retail 12.1.7 / xPTR 12.2.0 and Classic flavors; auto-installs into each detected install and asks for /reload.
+
+- Shell (Tauri): `nyx-agent-v3.12.0-linux-amd64.deb`, `nyx-agent-v3.12.0-linux-amd64.AppImage`, `Nyx-Agent-Setup-3.12.0.exe` and `nyx-agent-v3.12.0-macos-arm64.dmg`.
+- Arch: the AUR recipe at `pkgver=3.12.0`.
+
 ## 3.11.0 — 2026-12-04
 
 - Agents: every task has a Details button that opens its output, so a failed command's error is readable; the details window shows Loading and error states and refreshes while the task runs.

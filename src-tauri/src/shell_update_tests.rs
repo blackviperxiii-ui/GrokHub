@@ -258,3 +258,12 @@ fn a_minisign_signature_verifies_the_way_the_updater_reads_it() {
     tampered[0] ^= 1;
     assert!(pk.verify(&tampered, &sig, true).is_err());
 }
+
+#[test]
+fn download_pct_is_none_until_the_size_is_known() {
+    assert_eq!(download_pct(0, None), None);
+    assert_eq!(download_pct(50, Some(0)), None);
+    assert_eq!(download_pct(50, Some(200)), Some(25));
+    assert_eq!(download_pct(200, Some(200)), Some(100));
+    assert_eq!(download_pct(250, Some(200)), Some(100));
+}

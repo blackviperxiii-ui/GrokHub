@@ -35,6 +35,7 @@ import {
   type CodeOverriddenBy,
   type CodeRepo,
 } from "./api";
+import { useRovingTabs } from "./features/roving-tabs/useRovingTabs";
 import {
   CODE_REVIEW_JSON_SCHEMA,
   CODE_REVIEW_PROMPT,
@@ -100,10 +101,10 @@ export function writeSideTab(tab: CodeSideTab): void {
   }
 }
 
-/** Remembered agent column width (% of the Code tab). Default ~62%. */
+/** Remembered agent column width (% of the Code tab). Default 50%. */
 export const CODE_AGENT_WIDTH_KEY = "code.agentWidthPct";
-export const CODE_AGENT_WIDTH_DEFAULT = 62;
-export const CODE_AGENT_WIDTH_MIN = 48;
+export const CODE_AGENT_WIDTH_DEFAULT = 50;
+export const CODE_AGENT_WIDTH_MIN = 40;
 export const CODE_AGENT_WIDTH_MAX = 72;
 
 export function readAgentWidthPct(): number {
@@ -196,6 +197,7 @@ export function Code({
   deleted,
   open: openAsk,
 }: Props) {
+  "use memo";
   // Counts project switches: a new value starts the workspace below afresh in
   // the new folder, with nothing kept from the old one.
   const [switches, setSwitches] = useState(0);
@@ -241,6 +243,17 @@ export function Code({
     setSideTab(tab);
     writeSideTab(tab);
   }, []);
+  const { onKeyDown: onSideTabsKeyDown } = useRovingTabs({
+    onMove: (index) => {
+      const next = CODE_SIDE_TABS[index];
+      if (next) {
+        selectSideTab(next.id);
+        tabRef.current
+          ?.querySelector(`#code-side-tab-${next.id}`)
+          ?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+      }
+    },
+  });
 
   /** A new session, with `text` waiting in its box. It has its folder
    * before the agent window shows it. */
@@ -535,22 +548,7 @@ export function Code({
             className="code-side-tabs"
             role="tablist"
             aria-label="Code panels"
-            onKeyDown={(event) => {
-              const idx = CODE_SIDE_TABS.findIndex((t) => t.id === sideTab);
-              if (idx < 0) return;
-              let nextIdx = -1;
-              if (event.key === "ArrowRight") nextIdx = (idx + 1) % CODE_SIDE_TABS.length;
-              else if (event.key === "ArrowLeft") nextIdx = (idx - 1 + CODE_SIDE_TABS.length) % CODE_SIDE_TABS.length;
-              else if (event.key === "Home") nextIdx = 0;
-              else if (event.key === "End") nextIdx = CODE_SIDE_TABS.length - 1;
-              if (nextIdx < 0) return;
-              event.preventDefault();
-              const nextTab = CODE_SIDE_TABS[nextIdx];
-              selectSideTab(nextTab.id);
-              const target = document.getElementById(`code-side-tab-${nextTab.id}`);
-              target?.focus();
-              target?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
-            }}
+            onKeyDown={onSideTabsKeyDown}
           >
             {CODE_SIDE_TABS.map((tab) => (
               <button
@@ -607,6 +605,11 @@ export function Code({
                     n: (now?.n ?? 0) + 1,
                   }))
                 }
+                onSessionRestored={(id) =>
+                  setSessionGone((now) =>
+                    now ? { ...now, ids: now.ids.filter((item) => item !== id) } : now,
+                  )
+                }
                 refresh={ended}
               />
             </div>
@@ -646,6 +649,7 @@ export function Code({
                   setJump((now) => ({ path: file, line, n: (now?.n ?? 0) + 1 }));
                 }}
                 shipped={shipped}
+                shown={shown}
                 tab={sideTab}
               />
             )}
@@ -667,6 +671,7 @@ function CodeWorkspace({
   jump,
   onJump,
   shipped = 0,
+  shown = true,
   tab,
 }: {
   agentBusy: boolean;
@@ -677,8 +682,10 @@ function CodeWorkspace({
   jump: { path: string; line: number; n: number } | null;
   onJump: (file: string, line: number) => void;
   shipped?: number;
+  shown?: boolean;
   tab: CodeSideTab;
 }) {
+  "use memo";
   const [repo, setRepo] = useState<CodeRepo | null>(null);
   const [diff, setDiff] = useState<CodeDiff | null>(null);
   const [range, setRange] = useState<DiffRange>("uncommitted");
@@ -755,9 +762,8 @@ function CodeWorkspace({
       await showRepo(next);
     } catch (err) {
       failNote(err);
-    } finally {
-      setBusy(false);
     }
+    setBusy(false);
   }, [clearNote, failNote, showRepo]);
 
   // Runs each time the tab shows. A command typed over the planned one stays;
@@ -865,17 +871,19 @@ function CodeWorkspace({
     stopAsked.current = false;
     try {
       const result = await codeTestRun(cmd);
-      if (!result) throw new Error("No test result returned.");
-      setLog(
-        result.output + (result.cut ? "\n… cut here; the output is too long to show in full." : ""),
-      );
-      const stopped = stopAsked.current && result.exit !== 0;
-      setRunNote(result.exit === 0 ? "Tests passed." : stopped ? CODE_STOPPED : `Tests exited with ${result.exit}.`);
+      if (!result) {
+        setRunNote(stopAsked.current ? CODE_STOPPED : "No test result returned.");
+      } else {
+        setLog(
+          result.output + (result.cut ? "\n… cut here; the output is too long to show in full." : ""),
+        );
+        const stopped = stopAsked.current && result.exit !== 0;
+        setRunNote(result.exit === 0 ? "Tests passed." : stopped ? CODE_STOPPED : `Tests exited with ${result.exit}.`);
+      }
     } catch (err) {
       setRunNote(stopAsked.current ? CODE_STOPPED : String(err));
-    } finally {
-      setRunning(false);
     }
+    setRunning(false);
   }
 
   /** Stop the running tests and everything they started; the run then ends by itself. */
@@ -890,9 +898,8 @@ function CodeWorkspace({
     } catch (err) {
       stopAsked.current = before;
       setRunNote(String(err));
-    } finally {
-      setStopping(false);
     }
+    setStopping(false);
   }
 
   const sync = repo && (repo.ahead || repo.behind) ? ` · ${repo.ahead} ahead, ${repo.behind} behind` : "";
@@ -963,7 +970,7 @@ function CodeWorkspace({
         <StatusLine note={note} />
         {!builtins && note && (
           <div className="card-buttons">
-            <button type="button" onClick={() => void load()} disabled={busy}>
+            <button type="button" className="cta" onClick={() => void load()} disabled={busy}>
               {busy ? "Retrying…" : "Try again"}
             </button>
           </div>
@@ -1019,11 +1026,11 @@ function CodeWorkspace({
           )}
         </div>
         <div className="card-buttons">
-          <button type="button" onClick={() => void load()} disabled={busy}>
+          <button type="button" className="quiet" onClick={() => void load()} disabled={busy}>
             {busy ? "Refreshing…" : "Refresh"}
           </button>
           {repo?.isRepo && repo.files.length > 0 && (
-            <button type="button" disabled={agentBusy} onClick={onReview}>
+            <button type="button" className="quiet" disabled={agentBusy} onClick={onReview}>
               Ask the agent to review
             </button>
           )}
@@ -1032,7 +1039,7 @@ function CodeWorkspace({
       <StatusLine note={note} />
       {repo === null && note && (
         <div className="card-buttons">
-          <button type="button" onClick={() => void load()} disabled={busy}>
+          <button type="button" className="cta" onClick={() => void load()} disabled={busy}>
             {busy ? "Retrying…" : "Try again"}
           </button>
         </div>
@@ -1048,14 +1055,16 @@ function CodeWorkspace({
               </button>
             ))}
           </div>
-          <div className="code-seg" role="group" aria-label="Diff layout">
-            <button type="button" className="quiet" aria-pressed={layout === "unified"} onClick={() => pickLayout("unified")}>
-              Unified
-            </button>
-            <button type="button" className="quiet" aria-pressed={layout === "split"} onClick={() => pickLayout("split")}>
-              Split
-            </button>
-          </div>
+          {diff !== null && listed && listed.files.length > 0 && (
+            <div className="code-seg" role="group" aria-label="Diff layout">
+              <button type="button" className="quiet" aria-pressed={layout === "unified"} onClick={() => pickLayout("unified")}>
+                Unified
+              </button>
+              <button type="button" className="quiet" aria-pressed={layout === "split"} onClick={() => pickLayout("split")}>
+                Split
+              </button>
+            </div>
+          )}
           {range === "branch" && ranged && "base" in ranged && ranged.base && (
             <span className="note">Against {ranged.base}</span>
           )}
@@ -1067,7 +1076,7 @@ function CodeWorkspace({
       {repo?.isRepo && rangeError && <p className="empty">{rangeError}</p>}
       {repo?.isRepo && listed?.files.length === 0 && <p className="empty">{RANGE_EMPTY[range]}</p>}
       {repo?.isRepo && listed && listed.files.length > 0 && (
-        <div className="code-split">
+        <div className={diff ? "code-split" : "code-split code-split-single"}>
           <ul className="rows code-changed" aria-label="Changed files">
             {listed.files.map((f) => (
               <li key={f.path}>
@@ -1114,7 +1123,9 @@ function CodeWorkspace({
           }}
         />
       )}
-      {repo?.isRepo && <CodeDeploy onDeployed={() => setActivityKey((n) => n + 1)} />}
+      {repo?.isRepo && (
+        <CodeDeploy shown={shown} projectKey={repo.workspace} onDeployed={() => setActivityKey((n) => n + 1)} />
+      )}
     </>
   );
 }

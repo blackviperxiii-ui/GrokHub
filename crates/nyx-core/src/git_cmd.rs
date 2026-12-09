@@ -17,7 +17,7 @@ pub const SAFE_ARGS: [&str; 4] = ["-c", NO_HOOKS, "-c", "core.fsmonitor=false"];
 
 /// `git` with hooks and fsmonitor off. Add arguments as usual.
 pub fn git() -> Command {
-    let mut cmd = Command::new("git");
+    let mut cmd = crate::proc_util::command("git");
     cmd.args(SAFE_ARGS);
     cmd
 }

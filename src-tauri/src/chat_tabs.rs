@@ -22,7 +22,6 @@ pub const TRASH_RETAIN_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 
 const STORE_FILE: &str = "shell-chat-tabs.json";
 
-pub const BAD_MODE: &str = "Hangout mode is talk or type.";
 pub const NOT_ARCHIVED: &str = "That chat is not archived.";
 pub const NOT_DELETED: &str = "That chat is not in Recently deleted.";
 pub const ALREADY_ARCHIVED: &str = "That chat is already archived.";
@@ -33,31 +32,6 @@ pub const MAIN_TITLE: &str = "Main";
 pub const MAIN_FIXED: &str =
     "Main always stays: it can't be archived, deleted, renamed or unpinned. Clear empties it.";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "lowercase")]
-pub enum HangoutMode {
-    #[default]
-    Type,
-    Talk,
-}
-
-impl HangoutMode {
-    pub fn parse(raw: &str) -> Result<Self, String> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "type" => Ok(Self::Type),
-            "talk" => Ok(Self::Talk),
-            _ => Err(BAD_MODE.into()),
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Type => "type",
-            Self::Talk => "talk",
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct TabMeta {
@@ -67,26 +41,14 @@ struct TabMeta {
     deleted_at: Option<u64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct Store {
-    #[serde(default)]
-    hangout_mode: HangoutMode,
     #[serde(default)]
     tabs: HashMap<String, TabMeta>,
     /// The Main chat's session id; none until the first launch makes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     main_id: Option<String>,
-}
-
-impl Default for Store {
-    fn default() -> Self {
-        Self {
-            hangout_mode: HangoutMode::Type,
-            tabs: HashMap::new(),
-            main_id: None,
-        }
-    }
 }
 
 /// One row on the tab strip or a restore menu.
@@ -103,6 +65,8 @@ pub struct ChatTab {
     pub archived_at: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deleted_at: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
 }
 
 fn store_path(config_dir: &Path) -> PathBuf {
@@ -242,6 +206,7 @@ fn row_from(history: &history::ChatRow, store: &Store) -> ChatTab {
         main,
         archived_at: meta.and_then(|m| m.archived_at),
         deleted_at: meta.and_then(|m| m.deleted_at),
+        project: if main { None } else { history.project.clone() },
     }
 }
 
@@ -288,7 +253,7 @@ pub fn list_deleted(config_dir: &Path) -> Vec<ChatTab> {
     let store = purged_store(config_dir);
     history::list(config_dir)
         .into_iter()
-        .filter(|row| is_deleted(&store, &row.id) && hangout_row(row))
+        .filter(|row| is_deleted(&store, &row.id))
         .map(|row| row_from(&row, &store))
         .collect()
 }
@@ -329,6 +294,7 @@ pub fn list_archived_project_sessions(config_dir: &Path, project: &str) -> Vec<C
 }
 
 /// Refuses Main and a chat that is not bound to a Code project. Changes nothing.
+#[cfg(test)]
 pub fn require_project_session(config_dir: &Path, id: &str) -> Result<(), String> {
     project_row(config_dir, id).map(|_| ())
 }
@@ -365,18 +331,11 @@ pub fn restore_project_session(config_dir: &Path, id: &str) -> Result<ChatTab, S
     unarchive_tab(config_dir, id)
 }
 
-/// Remove a Code project session from the chat store and its session directory
-/// (workspace, checkpoint, plan). Main is refused. Call `end_chat` as well
-/// when a reply may still be running.
+/// Soft-delete a Code project session to Recently deleted for 30 days.
+/// Its session directory stays on disk until purge. Main is refused.
 pub fn delete_project_session(config_dir: &Path, id: &str) -> Result<(), String> {
     let row = project_row(config_dir, id)?;
-    history::delete(config_dir, &row.id)?;
-    crate::code_sessions::remove_session_dir(config_dir, &row.id);
-    let _lock = store_lock();
-    let mut store = load_store(config_dir);
-    if store.tabs.remove(&row.id).is_some() {
-        save_store(config_dir, &store)?;
-    }
+    soft_delete_tab(config_dir, &row.id, now_ms())?;
     Ok(())
 }
 
@@ -518,34 +477,15 @@ fn purge_expired(config_dir: &Path, store: &mut Store, now_ms: u64) -> Result<Ve
         })
         .collect();
     for id in stale {
-        match history::delete(config_dir, &id) {
-            Ok(()) => {
-                store.tabs.remove(&id);
-                purged.push(id);
-            }
-            Err(_) => {
-                // File already gone: still drop the flag.
-                store.tabs.remove(&id);
-                purged.push(id);
-            }
-        }
+        let _ = history::delete(config_dir, &id);
+        crate::code_sessions::remove_session_dir(config_dir, &id);
+        store.tabs.remove(&id);
+        purged.push(id);
     }
     if !purged.is_empty() {
         save_store(config_dir, store)?;
     }
     Ok(purged)
-}
-
-pub fn get_hangout_mode(config_dir: &Path) -> HangoutMode {
-    load_store(config_dir).hangout_mode
-}
-
-pub fn set_hangout_mode(config_dir: &Path, mode: HangoutMode) -> Result<HangoutMode, String> {
-    let _lock = store_lock();
-    let mut store = load_store(config_dir);
-    store.hangout_mode = mode;
-    save_store(config_dir, &store)?;
-    Ok(mode)
 }
 
 fn tidy_meta(store: &mut Store, id: &str) {
@@ -877,18 +817,6 @@ mod tests {
     }
 
     #[test]
-    fn hangout_mode_round_trips() {
-        let config = temp_dir("hangout");
-        assert_eq!(get_hangout_mode(&config), HangoutMode::Type);
-        assert_eq!(
-            set_hangout_mode(&config, HangoutMode::Talk).expect("set"),
-            HangoutMode::Talk
-        );
-        assert_eq!(get_hangout_mode(&config), HangoutMode::Talk);
-        assert!(HangoutMode::parse("nope").is_err());
-    }
-
-    #[test]
     fn hangout_tabs_omit_code_project_sessions() {
         let config = temp_dir("tabs-no-code");
         let main = ensure_main(&config, 0x80).expect("main");
@@ -1048,7 +976,7 @@ mod tests {
     }
 
     #[test]
-    fn delete_removes_the_session_dir_files_and_main_is_refused() {
+    fn delete_soft_deletes_until_purge_and_main_is_refused() {
         let config = temp_dir("code-delete");
         let pier = temp_dir("code-delete-pier");
         let main = ensure_main(&config, 0x90).expect("main");
@@ -1079,17 +1007,48 @@ mod tests {
             .is_file());
 
         archive_project_session(&config, "shell-code", 4_000).expect("archive first");
-        delete_project_session(&config, "shell-code").expect("delete");
+        delete_project_session(&config, "shell-code").expect("soft delete");
+        // Soft delete keeps session file and dir until 30-day purge.
+        assert!(config.join("sessions").join("shell-code.jsonl").is_file());
+        assert!(dir.join("workspace").exists());
+        assert!(dir.join("checkpoint.json").exists());
+        assert!(dir.join("plan.md").exists());
+        assert!(list_project_sessions(&config, "p1").is_empty());
+        assert!(list_archived_project_sessions(&config, "p1").is_empty());
+        let deleted_row = list_deleted(&config)
+            .into_iter()
+            .find(|tab| tab.id == "shell-code")
+            .expect("deleted project session listed");
+        assert_eq!(deleted_row.project.as_deref(), Some("p1"));
+
+        // Restore brings it back to live project sessions and clears trash.
+        let back = restore_deleted_tab(&config, "shell-code").expect("restore deleted");
+        assert!(back.deleted_at.is_none());
+        assert_eq!(
+            list_project_sessions(&config, "p1")
+                .into_iter()
+                .map(|tab| tab.id)
+                .collect::<Vec<_>>(),
+            ["shell-code"]
+        );
+        assert!(list_deleted(&config).iter().all(|tab| tab.id != "shell-code"));
+
+        // Re-delete and purge after 30 days removes file and session directory.
+        delete_project_session(&config, "shell-code").expect("re-delete");
+        let mut store = load_store(&config);
+        let deleted_at = 2_000u64;
+        store
+            .tabs
+            .get_mut("shell-code")
+            .expect("meta")
+            .deleted_at = Some(deleted_at);
+        let purged =
+            purge_expired(&config, &mut store, deleted_at + TRASH_RETAIN_MS).expect("purge");
+        assert_eq!(purged, vec!["shell-code".to_string()]);
         assert!(!config.join("sessions").join("shell-code.jsonl").is_file());
         assert!(!dir.join("workspace").exists());
         assert!(!dir.join("checkpoint.json").exists());
         assert!(!dir.join("plan.md").exists());
         assert!(!dir.exists());
-        assert!(list_project_sessions(&config, "p1").is_empty());
-        assert!(list_archived_project_sessions(&config, "p1").is_empty());
-        assert!(list_archived(&config).is_empty());
-        assert!(list_deleted(&config)
-            .iter()
-            .all(|tab| tab.id != "shell-code"));
     }
 }

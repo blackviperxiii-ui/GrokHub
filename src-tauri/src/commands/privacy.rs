@@ -39,9 +39,20 @@ pub(crate) fn save_defaults(
     always_collapse_thoughts: bool,
     show_thinking: bool,
 ) -> Result<SettingsView, String> {
+    let trimmed = workspace.trim();
+    let base = current(&state);
+    if !trimmed.is_empty() && trimmed != base.workspace {
+        let path = std::path::Path::new(trimmed);
+        if !path.is_absolute() {
+            return Err(format!("{trimmed} isn't a full folder path."));
+        }
+        if !path.is_dir() {
+            return Err(format!("{trimmed} isn't a folder on this PC."));
+        }
+    }
     let next = with_defaults(
-        current(&state),
-        &workspace,
+        base,
+        trimmed,
         approvals,
         always_collapse_thoughts,
         show_thinking,
@@ -49,6 +60,38 @@ pub(crate) fn save_defaults(
     settings::save(&state.config_dir, &next)?;
     *state.settings.lock().unwrap_or_else(|e| e.into_inner()) = next.clone();
     Ok(view(&next))
+}
+
+/// Generic folder picker for Settings inputs. Returns `None` when cancelled.
+#[tauri::command]
+pub(crate) async fn pick_folder(
+    app: AppHandle,
+    title: Option<String>,
+) -> Result<Option<String>, String> {
+    #[cfg(desktop)]
+    {
+        use tauri_plugin_dialog::DialogExt;
+        let heading = title
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .unwrap_or("Choose a folder")
+            .to_string();
+        off_main(move || {
+            app.dialog()
+                .file()
+                .set_title(heading)
+                .blocking_pick_folder()
+                .and_then(|p| p.into_path().ok())
+                .map(|p| p.display().to_string())
+        })
+        .await
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = (app, title);
+        Err("Choosing a folder works on your computer.".into())
+    }
 }
 
 /// The settings with the Defaults form's three answers in place.
@@ -135,7 +178,9 @@ pub(crate) async fn diagnostics_save(
 ) -> Result<diagnostics::Saved, String> {
     capabilities::needs(capabilities::current().plugins, "Diagnostics")?;
     let dir = state.config_dir.clone();
-    off_main(move || diagnostics::save(&dir)).await?
+    let mut saved = off_main(move || diagnostics::save(&dir)).await??;
+    saved.token = state.saves.keep(std::path::PathBuf::from(&saved.path));
+    Ok(saved)
 }
 
 /// Settings → Error reports: list grouped by fingerprint.

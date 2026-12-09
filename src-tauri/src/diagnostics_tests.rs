@@ -357,3 +357,22 @@ fn a_turn_names_the_model_its_chat_was_saved_with_and_no_provider() {
         ("grok-test", "")
     );
 }
+
+#[test]
+fn saved_bundle_path_can_be_registered_for_reveal_saved() {
+    let config = temp_dir("save-token");
+    let files = temp_dir("save-token-files");
+    std::fs::write(
+        config.join("folders.json"),
+        serde_json::to_string(&json!({ "files_root": files.to_string_lossy() })).unwrap(),
+    )
+    .unwrap();
+    seed_chat(&config, "shell-save-token");
+    set(&config, true, false).unwrap();
+    preview_for(&config, "1.0.0", true, Some("shell-save-token"), Some(HOME)).expect("preview");
+    let mut saved = save(&config).expect("save");
+    let saves = crate::export::Saves::default();
+    saved.token = saves.keep(PathBuf::from(&saved.path));
+    assert!(!saved.token.is_empty());
+    assert_eq!(saves.path(&saved.token).unwrap(), PathBuf::from(&saved.path));
+}
