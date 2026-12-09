@@ -150,8 +150,10 @@ fn sleep_backoff(attempt: u32) {
 }
 
 fn checksum_http_err(name: &str, repo: &str, code: u16) -> String {
+    // Keep the literal "status code N" so `download_file_unavailable` still
+    // classifies 401/403/404 as a missing file, not a resume hint.
     format!(
-        "Checksum read for {name} got HTTP {code} from {repo}. Retry later, or the file moved upstream."
+        "Checksum read for {name} got status code {code} from {repo}. The file may be private, gated, or moved upstream."
     )
 }
 
@@ -167,7 +169,7 @@ fn checksum_other(name: &str, why: &str) -> String {
 
 fn download_http_err(name: &str, repo: &str, code: u16) -> String {
     format!(
-        "Download of {name} got HTTP {code} from {repo}. Retry later, or the file moved upstream."
+        "Download of {name} got status code {code} from {repo}. The file may be private, gated, or moved upstream."
     )
 }
 
@@ -1140,6 +1142,8 @@ fn pull_bytes(
             };
         }
     };
+    // Drop a leftover `.reget` from a previous crash before this attempt.
+    let _ = fs::remove_file(reget_path(part));
     // Range honored → append. Range ignored with an existing `.part` → stage
     // into `.reget` so a failed restart cannot truncate saved bytes. Fresh
     // start (no `.part`) → create the `.part` as before.
@@ -2769,16 +2773,96 @@ mod tests {
             99,
         );
         let out = download(&dir, &model(), &srv, &Control::default(), &mut |_| {});
+        let why = checksum_http_err("Test Model", "acme/test-GGUF", 403);
         assert_eq!(
             out,
             Outcome::Failed {
                 step: Step::Checksum,
-                why: checksum_http_err("Test Model", "acme/test-GGUF", 403),
+                why: why.clone(),
             }
         );
+        assert_eq!(why, "Checksum read for Test Model got status code 403 from acme/test-GGUF. The file may be private, gated, or moved upstream.");
+        assert!(crate::model_library::download_file_unavailable(&why));
         assert_eq!(*srv.sha_calls.lock().unwrap(), 1);
         assert!(srv.opens.lock().unwrap().is_empty());
         assert!(partial_bytes(&dir, &model()).is_none());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn http_403_on_file_request_is_not_retried() {
+        let dir = tmp("download-403");
+        let srv = Flaky::new(
+            "https://huggingface.co/acme/test-GGUF/resolve/main/test.gguf: status code 403",
+            99,
+            0,
+        );
+        let out = download(&dir, &model(), &srv, &Control::default(), &mut |_| {});
+        let why = download_http_err("Test Model", "acme/test-GGUF", 403);
+        assert_eq!(
+            out,
+            Outcome::Failed {
+                step: Step::Download,
+                why: why.clone(),
+            }
+        );
+        assert_eq!(why, "Download of Test Model got status code 403 from acme/test-GGUF. The file may be private, gated, or moved upstream.");
+        assert!(crate::model_library::download_file_unavailable(&why));
+        assert_eq!(*srv.opens.lock().unwrap(), vec![0]);
+        assert_eq!(*srv.sha_calls.lock().unwrap(), 1);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn checksum_timeout_then_dns_then_success_takes_three_attempts() {
+        let dir = tmp("checksum-seq");
+        struct SeqSha {
+            body: Vec<u8>,
+            hash: String,
+            errs: Mutex<Vec<&'static str>>,
+            sha_calls: Mutex<u32>,
+            opens: Mutex<u32>,
+        }
+        impl Fetch for SeqSha {
+            fn open(&self, _: &str, offset: u64) -> Result<Opened, String> {
+                *self.opens.lock().unwrap() += 1;
+                Ok((
+                    Box::new(Cursor::new(self.body[offset as usize..].to_vec())),
+                    offset,
+                    Some(self.body.len() as u64),
+                ))
+            }
+            fn sha256(&self, _: &str, _: &str) -> Result<String, String> {
+                *self.sha_calls.lock().unwrap() += 1;
+                if let Some(e) = self.errs.lock().unwrap().pop() {
+                    return Err(e.into());
+                }
+                Ok(self.hash.clone())
+            }
+        }
+        let srv = SeqSha {
+            body: BODY.to_vec(),
+            hash: sha(BODY),
+            // pop() from the end: timeout first, DNS second, then ok.
+            errs: Mutex::new(vec![
+                "Dns Failed: timed out resolving",
+                "timed out reading response",
+            ]),
+            sha_calls: Mutex::new(0),
+            opens: Mutex::new(0),
+        };
+        let out = download(&dir, &model(), &srv, &Control::default(), &mut |_| {});
+        assert_eq!(
+            out,
+            Outcome::Done(Installed {
+                id: "test-model".into(),
+                file: "test.gguf".into(),
+                sha256: sha(BODY),
+                bytes: BODY.len() as u64,
+            })
+        );
+        assert_eq!(*srv.sha_calls.lock().unwrap(), DOWNLOAD_ATTEMPTS);
+        assert_eq!(*srv.opens.lock().unwrap(), 1);
         let _ = fs::remove_dir_all(dir);
     }
 
