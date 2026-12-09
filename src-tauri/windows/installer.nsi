@@ -1,8 +1,10 @@
 Unicode true
 ; UnicodeNSIS (UTF-8 with BOM)
-; Vendored from tauri-bundler 2.12.7 installer.nsi with two small /ifndef
-; patches so installer-hooks.nsh can replace the uninstall confirm-page
-; show/leave functions (optional models + projects wipe checkboxes).
+; Vendored from tauri-bundler 2.10.6 (shipped with tauri 2.12.7) installer.nsi
+; with two small /ifndef patches so installer-hooks.nsh can replace the
+; uninstall confirm-page show/leave functions (optional models + projects
+; wipe checkboxes), plus always passing /UPDATE on installer-driven
+; uninstall-before-reinstall so a manual upgrade never wipes data.
 ; Keep this file in sync when bumping the Tauri bundler major/minor.
 ManifestDPIAware true
 ; Add in `dpiAwareness` `PerMonitorV2` to manifest for Windows 10 1607+ (note this should not affect lower versions since they should be able to ignore this and pick up `dpiAware` `true` set by `ManifestDPIAware true`)
@@ -376,7 +378,10 @@ Function PageLeaveReinstall
     ${Else}
       ReadRegStr $4 SHCTX "${MANUPRODUCTKEY}" ""
       ReadRegStr $R1 SHCTX "${UNINSTKEY}" "UninstallString"
-      ${IfThen} $UpdateMode = 1 ${|} StrCpy $R1 "$R1 /UPDATE" ${|} ; append /UPDATE
+      ; Always pass /UPDATE: this uninstall is installer-driven (reinstall /
+      ; upgrade radio). A hand-run newer Setup.exe has $UpdateMode=0, but must
+      ; still keep conversations, settings, models and projects.
+      StrCpy $R1 "$R1 /UPDATE"
       ${IfThen} $PassiveMode = 1 ${|} StrCpy $R1 "$R1 /P" ${|} ; append /P
       StrCpy $R1 "$R1 _?=$4" ; append uninstall directory
       ExecWait '$R1' $0

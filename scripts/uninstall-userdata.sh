@@ -4,14 +4,14 @@
 #
 # Always removes the app's own config/runtime data. User-content folders are
 # optional (both on by default):
-#   --keep-models      keep ~/NyxAgent and ~/GrokHub (downloaded models)
-#   --keep-projects    keep *-Work folders and Documents/{Nyx Agent,Loadout,...}
-#   --delete-models    delete models trees (default)
-#   --delete-projects  delete projects/exports trees (default)
+#   --keep-models / NYX_KEEP_MODELS=1      keep ~/NyxAgent and ~/GrokHub
+#   --keep-projects / NYX_KEEP_PROJECTS=1  keep *-Work and Documents trees
+#   --delete-models / --delete-projects    force delete (default)
 #
 # Does not remove a custom files folder the user picked in Settings → Storage.
 # Safe to run when nothing is installed; missing paths are ignored.
-# Non-interactive package purge/remove follows the defaults (delete both).
+# Non-interactive package purge/remove follows the defaults (delete both)
+# unless NYX_KEEP_MODELS=1 / NYX_KEEP_PROJECTS=1 is set in the environment.
 set -euo pipefail
 
 HOME_DIR="${HOME:-/home/user}"
@@ -29,9 +29,12 @@ LEGACY_PRODUCTS=("Loadout" "GrokHub Shell" "GrokHub")
 
 DELETE_MODELS=1
 DELETE_PROJECTS=1
+# Env first (apt remove has no flags); CLI flags below can override.
+[[ "${NYX_KEEP_MODELS:-}" == "1" ]] && DELETE_MODELS=0
+[[ "${NYX_KEEP_PROJECTS:-}" == "1" ]] && DELETE_PROJECTS=0
 
 usage() {
-  sed -n '2,16p' "$0"
+  sed -n '2,18p' "$0"
 }
 
 for arg in "$@"; do
@@ -78,10 +81,26 @@ stop_macos_agents() {
 }
 
 kill_app_processes() {
-  # Best-effort: ignore failures when nothing is running.
-  if command -v pkill >/dev/null 2>&1; then
-    pkill -f '(^|/)(nyx-agent|nyx-hub|grokhub-shell|grokhub-hub|Loadout|grokhub)( |$)' 2>/dev/null || true
-  fi
+  # Best-effort: only exact install paths and exact process names — never a
+  # broad -f match that would kill an editor open on a grokhub path.
+  command -v pkill >/dev/null 2>&1 || return 0
+  local bin escaped name
+  for bin in \
+    "$HOME_DIR/.local/bin/nyx-agent" \
+    "$HOME_DIR/.local/bin/nyx-hub" \
+    "$HOME_DIR/.local/bin/grokhub" \
+    /usr/bin/nyx-agent \
+    /usr/bin/nyx-hub \
+    /usr/bin/grokhub \
+    /usr/lib/nyx-agent/nyx-agent \
+    /usr/lib/nyx-agent/nyx-hub
+  do
+    escaped=$(printf '%s' "$bin" | sed 's/[][(){}.^$|*+?\\]/\\&/g')
+    pkill -f "^${escaped}( |$)" 2>/dev/null || true
+  done
+  for name in nyx-agent nyx-hub grokhub-shell grokhub-hub Loadout grokhub; do
+    pkill -x "$name" 2>/dev/null || true
+  done
 }
 
 wipe_app_owned() {

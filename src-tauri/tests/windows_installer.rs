@@ -89,9 +89,17 @@ fn uninstall_hooks_wipe_app_data_only_when_not_updating() {
             && text.contains("Also delete projects and exports"),
         "confirm page must offer the two optional user-content checkboxes"
     );
+    // Silent keep flags must parse $CMDLINE via GetOptions (this template has
+    // no $InstallerArgs — using that name is dead code and always wipes).
     assert!(
-        text.contains("KEEPMODELS") && text.contains("KEEPPROJECTS"),
-        "silent uninstall must honor /KEEPMODELS and /KEEPPROJECTS"
+        text.contains(r#"${GetOptions} $CMDLINE "/KEEPMODELS""#)
+            && text.contains(r#"${GetOptions} $CMDLINE "/KEEPPROJECTS""#),
+        "KEEPMODELS/KEEPPROJECTS must be read from $CMDLINE with GetOptions"
+    );
+    assert!(
+        !text.contains(r#"${GetOptions} $InstallerArgs "/KEEPMODELS""#)
+            && !text.contains(r#"${GetOptions} $InstallerArgs "/KEEPPROJECTS""#),
+        "must not parse keep flags from undefined $InstallerArgs"
     );
     assert!(
         text.contains(r#"RMDir /r "$APPDATA\${NYX_INTERNAL_ID}""#)
@@ -350,32 +358,85 @@ fn uninstall_userdata_can_keep_only_models() {
 }
 
 #[test]
-fn package_upgrade_scripts_skip_userdata_wipe() {
-    // Simulate the update path: prerm must not wipe on `upgrade`, and the
-    // Windows hooks keep protocol keys + app data when UpdateMode = 1.
-    let prerm = Path::new(env!("CARGO_MANIFEST_DIR")).join("linux/prerm.sh");
-    let text = fs::read_to_string(&prerm).expect("prerm");
-    let remove_arm = text
-        .split("remove)")
+fn installer_driven_uninstall_always_passes_update_flag() {
+    // A hand-run newer Setup.exe has $UpdateMode=0. The reinstall page's
+    // uninstall-before-install must still pass /UPDATE so data survives.
+    let conf: serde_json::Value =
+        serde_json::from_str(include_str!("../tauri.windows.conf.json")).expect("windows config");
+    let template = conf["bundle"]["windows"]["nsis"]["template"]
+        .as_str()
+        .expect("template");
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(template);
+    let text = fs::read_to_string(&path).expect("installer.nsi");
+    let leave = text
+        .split("Function PageLeaveReinstall")
         .nth(1)
-        .and_then(|s| s.split("upgrade|").next())
-        .expect("remove arm");
+        .expect("PageLeaveReinstall")
+        .split("FunctionEnd")
+        .next()
+        .expect("body");
+    let uninstall = leave
+        .split("reinst_uninstall:")
+        .nth(1)
+        .expect("reinst_uninstall label");
     assert!(
-        remove_arm.contains("uninstall-userdata.sh"),
-        "remove must wipe"
+        uninstall.contains(r##"StrCpy $R1 "$R1 /UPDATE""##),
+        "installer-driven uninstall must append /UPDATE"
     );
     assert!(
-        text.contains("upgrade|deconfigure|failed-upgrade)")
-            || text.contains("upgrade|deconfigure|failed-upgrade"),
+        !uninstall.contains(
+            r##"${IfThen} $UpdateMode = 1 ${|} StrCpy $R1 "$R1 /UPDATE" ${|}"##
+        ),
+        "must not gate /UPDATE on $UpdateMode (manual upgrade has UpdateMode=0)"
+    );
+    // Every NSIS ExecWait of the app uninstaller in this function carries /UPDATE.
+    for line in uninstall.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("ExecWait") && trimmed.contains("$R1") && !trimmed.contains("Wix") {
+            assert!(
+                uninstall.contains(r##"StrCpy $R1 "$R1 /UPDATE""##),
+                "ExecWait of uninstaller must be after unconditional /UPDATE append: {trimmed}"
+            );
+        }
+    }
+}
+
+#[test]
+fn package_upgrade_scripts_skip_userdata_wipe() {
+    let prerm = Path::new(env!("CARGO_MANIFEST_DIR")).join("linux/prerm.sh");
+    let prerm_text = fs::read_to_string(&prerm).expect("prerm");
+    assert!(
+        prerm_text.contains("upgrade|deconfigure|failed-upgrade"),
         "prerm must list upgrade as a no-wipe case"
     );
 
     let home = FakeHome::new();
     home.seed();
-    // Not calling uninstall-userdata.sh is the upgrade path — everything stays.
-    assert!(home.exists(".config/NyxAgent/shell.json"));
-    assert!(home.exists("NyxAgent/models/gguf.bin"));
-    assert!(home.exists("NyxAgent-Work/project/readme.txt"));
+    let postrm = Path::new(env!("CARGO_MANIFEST_DIR")).join("linux/postrm.sh");
+    let status = Command::new("sh")
+        .arg(&postrm)
+        .arg("upgrade")
+        .env("HOME", &home.root)
+        .env("XDG_CONFIG_HOME", home.path(".config"))
+        .env("XDG_DATA_HOME", home.path(".local/share"))
+        .env("XDG_CACHE_HOME", home.path(".cache"))
+        .env("XDG_STATE_HOME", home.path(".local/state"))
+        .env("XDG_DOCUMENTS_DIR", home.path("Documents"))
+        .status()
+        .expect("run postrm upgrade");
+    assert!(status.success(), "postrm upgrade should exit 0");
+    assert!(
+        home.exists(".config/NyxAgent/shell.json"),
+        "postrm upgrade must not wipe app config"
+    );
+    assert!(
+        home.exists("NyxAgent/models/gguf.bin"),
+        "postrm upgrade must not wipe models"
+    );
+    assert!(
+        home.exists("NyxAgent-Work/project/readme.txt"),
+        "postrm upgrade must not wipe projects"
+    );
 
     let (_path, hooks) = hooks_text();
     let post = hooks
@@ -392,6 +453,42 @@ fn package_upgrade_scripts_skip_userdata_wipe() {
     assert!(
         !before_guard.contains(r#"DeleteRegKey HKCU "Software\Classes\nyx""#),
         "update path must not delete protocol keys before the UpdateMode guard"
+    );
+}
+
+#[test]
+fn uninstall_userdata_env_keep_flags_preserve_user_content() {
+    let home = FakeHome::new();
+    home.seed();
+    let script = userdata_script();
+    let status = Command::new("bash")
+        .arg(&script)
+        .env("HOME", &home.root)
+        .env("XDG_CONFIG_HOME", home.path(".config"))
+        .env("XDG_DATA_HOME", home.path(".local/share"))
+        .env("XDG_CACHE_HOME", home.path(".cache"))
+        .env("XDG_STATE_HOME", home.path(".local/state"))
+        .env("XDG_DOCUMENTS_DIR", home.path("Documents"))
+        .env("NYX_KEEP_MODELS", "1")
+        .env("NYX_KEEP_PROJECTS", "1")
+        .status()
+        .expect("run with keep env");
+    assert!(status.success());
+    assert!(!home.exists(".config/NyxAgent/shell.json"));
+    assert!(home.exists("NyxAgent/models/gguf.bin"));
+    assert!(home.exists("NyxAgent-Work/project/readme.txt"));
+}
+
+#[test]
+fn uninstall_userdata_pkill_avoids_broad_grokhub_path_match() {
+    let text = fs::read_to_string(userdata_script()).expect("userdata");
+    assert!(
+        !text.contains("pkill -f '(^|/)(nyx-agent|nyx-hub|grokhub-shell|grokhub-hub|Loadout|grokhub)"),
+        "must not use a broad -f pattern that matches paths containing grokhub"
+    ); // exact old pattern, including the opening single quote after -f
+    assert!(
+        text.contains("pkill -x") && text.contains("/usr/bin/nyx-agent"),
+        "must kill by exact process name and known install paths"
     );
 }
 

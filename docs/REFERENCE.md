@@ -242,10 +242,13 @@ WebView/window-state folders, login tasks/services, and OS keychain entries).
 Downloaded models (`~/NyxAgent`, `~/GrokHub`) and projects/exports
 (`~/NyxAgent-Work`, `~/GrokHub-Work`, Documents/`Nyx Agent` and legacy names)
 are optional and **deleted by default**; untick the uninstall checkboxes
-(Windows) or pass `--keep-models` / `--keep-projects` (scripts) to keep them.
+(Windows) or pass `--keep-models` / `--keep-projects` (scripts), or set
+`NYX_KEEP_MODELS=1` / `NYX_KEEP_PROJECTS=1` (package remove has no flags).
 A custom files folder from Settings → Storage is left alone. In-app updates
 (`/UPDATE` on Windows; Debian `upgrade`; Arch package upgrade) never delete
-data, and do not remove the `nyx://` / `loadout://` protocol keys.
+data, and do not remove the `nyx://` / `loadout://` protocol keys. A hand-run
+Windows Setup that uninstalls-before-reinstall also passes `/UPDATE` so a
+manual upgrade never wipes data.
 
 ```bash
 # One-shot for AppImage / ~/.local / macOS drag-to-Applications installs
@@ -262,7 +265,8 @@ rm -f ~/.local/bin/nyx-agent ~/.local/bin/nyx-hub ~/.local/bin/grokhub
 
 # Debian / Ubuntu: plain `apt remove` and `apt purge` both wipe user data
 # (prerm on remove; postrm safety-net on purge). Defaults delete models +
-# projects. Upgrades do not wipe.
+# projects. Keep them with env: NYX_KEEP_MODELS=1 NYX_KEEP_PROJECTS=1.
+# Upgrades do not wipe.
 sudo apt remove nyx-agent
 # Arch package (makepkg -si / AUR): pre_remove wipes user data
 sudo pacman -R grokhub
@@ -271,7 +275,7 @@ sudo pacman -R grokhub
 # App data always goes; models and projects/exports are checked by default.
 # Silent uninstall follows those defaults; pass /KEEPMODELS and/or
 # /KEEPPROJECTS to keep them. Do not pass /UPDATE unless you are the
-# in-app updater.
+# in-app updater (or a Setup-driven reinstall, which adds /UPDATE itself).
 ```
 
 ## Development

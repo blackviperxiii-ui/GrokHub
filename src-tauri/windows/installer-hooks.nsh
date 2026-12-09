@@ -281,11 +281,13 @@ FunctionEnd
 
 ; Resolve optional user-content wipe flags. Empty state (silent/passive page
 ; skipped) means wipe, unless /KEEPMODELS or /KEEPPROJECTS was passed.
+; Parse $CMDLINE (same as the template's un.onInit); $InstallerArgs is not
+; defined in this bundler template.
 !macro NYX_RESOLVE_USER_CONTENT_FLAGS
   ${If} $NyxDeleteModelsState == ""
     StrCpy $NyxDeleteModelsState 1
     ClearErrors
-    ${GetOptions} $InstallerArgs "/KEEPMODELS" $R9
+    ${GetOptions} $CMDLINE "/KEEPMODELS" $R9
     ${IfNot} ${Errors}
       StrCpy $NyxDeleteModelsState 0
     ${EndIf}
@@ -293,7 +295,7 @@ FunctionEnd
   ${If} $NyxDeleteProjectsState == ""
     StrCpy $NyxDeleteProjectsState 1
     ClearErrors
-    ${GetOptions} $InstallerArgs "/KEEPPROJECTS" $R9
+    ${GetOptions} $CMDLINE "/KEEPPROJECTS" $R9
     ${IfNot} ${Errors}
       StrCpy $NyxDeleteProjectsState 0
     ${EndIf}

@@ -17,10 +17,14 @@ case "$1" in
       if [ -z "$home" ] || [ ! -d "$home" ]; then
         return 0
       fi
+      # Forward keep env so apt remove can keep models/projects without flags.
       if command -v runuser >/dev/null 2>&1; then
-        runuser -u "$name" -- env HOME="$home" bash "$USERDATA" || true
+        runuser -u "$name" -- env HOME="$home" \
+          NYX_KEEP_MODELS="${NYX_KEEP_MODELS:-}" \
+          NYX_KEEP_PROJECTS="${NYX_KEEP_PROJECTS:-}" \
+          bash "$USERDATA" || true
       else
-        su -s /bin/bash "$name" -c "HOME='$home' bash '$USERDATA'" || true
+        su -s /bin/bash "$name" -c "HOME='$home' NYX_KEEP_MODELS='${NYX_KEEP_MODELS:-}' NYX_KEEP_PROJECTS='${NYX_KEEP_PROJECTS:-}' bash '$USERDATA'" || true
       fi
     }
 

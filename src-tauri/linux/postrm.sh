@@ -26,6 +26,8 @@ PRODUCT="Nyx Agent"
 LEGACY_PRODUCTS=("Loadout" "GrokHub Shell" "GrokHub")
 DELETE_MODELS=1
 DELETE_PROJECTS=1
+[[ "${NYX_KEEP_MODELS:-}" == "1" ]] && DELETE_MODELS=0
+[[ "${NYX_KEEP_PROJECTS:-}" == "1" ]] && DELETE_PROJECTS=0
 for arg in "$@"; do
   case "$arg" in
     --keep-models) DELETE_MODELS=0 ;;
@@ -45,9 +47,15 @@ stop_linux_units() {
   systemctl --user daemon-reload 2>/dev/null || true
 }
 kill_app_processes() {
-  if command -v pkill >/dev/null 2>&1; then
-    pkill -f '(^|/)(nyx-agent|nyx-hub|grokhub-shell|grokhub-hub|Loadout|grokhub)( |$)' 2>/dev/null || true
-  fi
+  command -v pkill >/dev/null 2>&1 || return 0
+  local bin escaped name
+  for bin in "$HOME_DIR/.local/bin/nyx-agent" "$HOME_DIR/.local/bin/nyx-hub" "$HOME_DIR/.local/bin/grokhub" /usr/bin/nyx-agent /usr/bin/nyx-hub /usr/bin/grokhub /usr/lib/nyx-agent/nyx-agent /usr/lib/nyx-agent/nyx-hub; do
+    escaped=$(printf '%s' "$bin" | sed 's/[][(){}.^$|*+?\\]/\\&/g')
+    pkill -f "^${escaped}( |$)" 2>/dev/null || true
+  done
+  for name in nyx-agent nyx-hub grokhub-shell grokhub-hub Loadout grokhub; do
+    pkill -x "$name" 2>/dev/null || true
+  done
 }
 wipe_app_owned() {
   rm_rf "$CONFIG_HOME/$INTERNAL_ID"
@@ -116,9 +124,12 @@ UNINSTALL_USERDATA_EOF
         return 0
       fi
       if command -v runuser >/dev/null 2>&1; then
-        runuser -u "$name" -- env HOME="$home" bash "$WIPE" || true
+        runuser -u "$name" -- env HOME="$home" \
+          NYX_KEEP_MODELS="${NYX_KEEP_MODELS:-}" \
+          NYX_KEEP_PROJECTS="${NYX_KEEP_PROJECTS:-}" \
+          bash "$WIPE" || true
       else
-        su -s /bin/bash "$name" -c "HOME='$home' bash '$WIPE'" || true
+        su -s /bin/bash "$name" -c "HOME='$home' NYX_KEEP_MODELS='${NYX_KEEP_MODELS:-}' NYX_KEEP_PROJECTS='${NYX_KEEP_PROJECTS:-}' bash '$WIPE'" || true
       fi
     }
 
