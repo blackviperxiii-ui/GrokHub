@@ -4,8 +4,7 @@
 
 use std::path::Path;
 
-#[test]
-fn the_windows_installer_hooks_file_is_where_the_config_points() {
+fn hooks_text() -> (std::path::PathBuf, String) {
     let conf: serde_json::Value =
         serde_json::from_str(include_str!("../tauri.windows.conf.json")).expect("windows config");
     let hooks = conf["bundle"]["windows"]["nsis"]["installerHooks"]
@@ -13,6 +12,12 @@ fn the_windows_installer_hooks_file_is_where_the_config_points() {
         .expect("bundle.windows.nsis.installerHooks");
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(hooks);
     let text = std::fs::read_to_string(&path).expect("installer hooks file");
+    (path, text)
+}
+
+#[test]
+fn the_windows_installer_hooks_file_is_where_the_config_points() {
+    let (path, text) = hooks_text();
     assert!(
         text.contains("!macro NSIS_HOOK_POSTINSTALL"),
         "{}",
@@ -44,5 +49,106 @@ fn the_windows_installer_hooks_file_is_where_the_config_points() {
     assert!(
         !text.contains(r#"${FileExists} "$R0\${MAINBINARYNAME}.exe""#),
         "postinstall must not check nyx-agent.exe when retiring GrokHub Shell installs"
+    );
+}
+
+#[test]
+fn uninstall_hooks_wipe_app_data_only_when_not_updating() {
+    let (_path, text) = hooks_text();
+    assert!(
+        text.contains("!macro NSIS_HOOK_PREUNINSTALL"),
+        "must define PREUNINSTALL to stop tasks and force a full wipe"
+    );
+    assert!(
+        text.contains("$UpdateMode <> 1"),
+        "every wipe path must stay off during /UPDATE"
+    );
+    assert!(
+        text.contains("StrCpy $DeleteAppDataCheckboxState 1"),
+        "uninstall must default to deleting app data (silent/passive included)"
+    );
+    assert!(
+        text.contains(r#"RMDir /r "$APPDATA\${NYX_INTERNAL_ID}""#)
+            || text.contains(r#"RMDir /r "$APPDATA\NyxAgent""#),
+        "postuninstall must remove %APPDATA%\\NyxAgent (conversations and settings)"
+    );
+    assert!(
+        text.contains("NyxAgent") && text.contains("GrokHub"),
+        "postuninstall must cover current and legacy internal ids"
+    );
+    assert!(
+        text.contains("dev.nyxagent.shell") && text.contains("dev.grokhub.shell"),
+        "postuninstall must remove WebView/window-state bundle folders"
+    );
+    assert!(
+        text.contains("Nyx Agent automations") && text.contains("Nyx Agent fleet"),
+        "preuninstall must stop and delete the automations and fleet tasks"
+    );
+    assert!(
+        text.contains("taskkill /F /IM nyx-agent.exe")
+            && text.contains("taskkill /F /IM nyx-hub.exe")
+            && text.contains("taskkill /F /IM grokhub-shell.exe"),
+        "preuninstall must kill current and legacy processes before file removal"
+    );
+    assert!(
+        text.contains("shell-console-key")
+            && text.contains("shell-xai-oauth")
+            && text.contains("NyxAgent provider keys"),
+        "postuninstall must clear OS keychain entries for the app services"
+    );
+    assert!(
+        text.contains(r#"DeleteRegValue HKCU "${LOADOUT_RUN_KEY}" "${LOADOUT_RUN_NAME}""#)
+            || text.contains(r#"DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Nyx Agent""#),
+        "postuninstall must clear the Start at login Run value"
+    );
+
+    // The /UPDATE guard must wrap the data wipe, not only protocol cleanup.
+    let post = text
+        .split("!macro NSIS_HOOK_POSTUNINSTALL")
+        .nth(1)
+        .expect("POSTUNINSTALL macro");
+    let post = post.split("!macroend").next().expect("POSTUNINSTALL body");
+    assert!(
+        post.contains("$UpdateMode <> 1"),
+        "POSTUNINSTALL data wipe must be gated on UpdateMode"
+    );
+    assert!(
+        post.contains("NyxAgent") || post.contains("NYX_INTERNAL_ID"),
+        "POSTUNINSTALL must remove NyxAgent app data inside the UpdateMode guard"
+    );
+    let pre = text
+        .split("!macro NSIS_HOOK_PREUNINSTALL")
+        .nth(1)
+        .expect("PREUNINSTALL macro");
+    let pre = pre.split("!macroend").next().expect("PREUNINSTALL body");
+    assert!(
+        pre.contains("$UpdateMode <> 1"),
+        "PREUNINSTALL cleanup must be gated on UpdateMode"
+    );
+}
+
+#[test]
+fn linux_deb_ships_a_purge_wipe_script() {
+    let conf: serde_json::Value =
+        serde_json::from_str(include_str!("../tauri.conf.json")).expect("tauri.conf");
+    let deb = &conf["bundle"]["linux"]["deb"];
+    let postrm = deb["postRemoveScript"]
+        .as_str()
+        .expect("bundle.linux.deb.postRemoveScript");
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(postrm);
+    let text = std::fs::read_to_string(&path).expect("postrm script");
+    assert!(
+        text.contains("purge"),
+        "postrm must only wipe on purge: {}",
+        path.display()
+    );
+    assert!(
+        text.contains("uninstall-userdata.sh"),
+        "postrm must call the shared userdata wipe script"
+    );
+    let files = deb["files"].as_object().expect("deb.files");
+    assert!(
+        files.contains_key("/usr/lib/nyx-agent/uninstall-userdata.sh"),
+        "deb must ship uninstall-userdata.sh for postrm"
     );
 }

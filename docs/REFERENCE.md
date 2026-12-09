@@ -237,19 +237,32 @@ Arch notes: [`packaging/README-ARCH.md`](../packaging/README-ARCH.md).
 
 ## Uninstall
 
+Uninstall removes the app **and** its data (conversations, settings, hub state,
+WebView/window-state folders, login tasks/services, and OS keychain entries).
+A custom files folder from Settings → Storage is left alone; only the default
+Documents/`Nyx Agent` tree and the home `NyxAgent` / `NyxAgent-Work` (and
+legacy GrokHub) trees are wiped. In-app updates (`/UPDATE` on Windows) never
+delete data.
+
 ```bash
-# From a clone (./scripts/install.sh --user)
-systemctl --user disable --now nyx-hub.service
-rm -f ~/.config/systemd/user/nyx-hub.service
+# One-shot for AppImage / ~/.local / macOS drag-to-Applications installs
+./scripts/uninstall.sh
+# data only (keep the binary / .app)
+./scripts/uninstall.sh --data
+
+# From a clone that used ./scripts/install.sh --user (same as uninstall.sh)
+systemctl --user disable --now nyx-hub.service nyx-automations.service nyx-fleet.service
+./scripts/uninstall-userdata.sh
 rm -f ~/.local/bin/nyx-agent ~/.local/bin/nyx-hub ~/.local/bin/grokhub
-rm -f ~/.local/share/applications/nyx-agent.desktop
-rm -f ~/.local/share/applications/nyx-agent-dev.desktop     # only if a build-folder KWin fix created it
-rm -f ~/.local/share/applications/nyx-hub.desktop           # only if a hub MCP KWin fix created it
-rm -f ~/.local/share/applications/grokhub.desktop             # leftover cabin menu entry, if any
-rm -f ~/.config/autostart/"Nyx Agent.desktop"                 # only if Start at login was on
-# Arch package (makepkg -si)
+
+# Debian / Ubuntu package (purge wipes user data; remove alone keeps it)
+sudo apt purge nyx-agent
+# Arch package (makepkg -si / AUR): post_remove wipes user data
 sudo pacman -R grokhub
-# optional: rm -rf ~/.config/NyxAgent
+
+# Windows: Apps & features → Nyx Agent → Uninstall (or uninstall.exe /S).
+# Full wipe is the default; silent uninstall also wipes. Do not pass /UPDATE
+# unless you are the in-app updater.
 ```
 
 ## Development

@@ -1,0 +1,1 @@
+- Uninstall leaves nothing behind: Windows NSIS hooks, Linux deb purge / Arch post_remove, and `scripts/uninstall.sh` wipe conversations, settings, services, and keychain entries (updates never delete data).
