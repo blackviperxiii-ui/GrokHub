@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { getWorkboardTidy, setWorkboardTidy, type BoardTidy } from "./api";
 import { StatusLine, useNote } from "./ui";
 import "./features/workboard/Workboard.css";
@@ -15,18 +15,41 @@ export const AUTO_DELETE_CHOICES = [
  * archived cards on their own is off unless you pick 30 or 90 days. */
 export function WorkboardTidy() {
   const [tidy, setTidy] = useState<BoardTidy | null>(null);
-  const { note, ok, fail } = useNote();
+  const { note, ok, fail, clear } = useNote();
+  const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
+
+  const load = useCallback(() => {
+    getWorkboardTidy().then(
+      (next) => {
+        clear();
+        setTidy(next);
+      },
+      fail,
+    );
+  }, [clear, fail]);
 
   useEffect(() => {
-    getWorkboardTidy().then(setTidy, fail);
-  }, [fail]);
+    load();
+  }, [load]);
+
+  function retry() {
+    clear();
+    load();
+  }
 
   async function choose(days: number) {
+    if (busyRef.current) return;
+    busyRef.current = true;
+    setBusy(true);
     try {
       setTidy(await setWorkboardTidy(days));
       ok("Saved.");
     } catch (err) {
       fail(err);
+    } finally {
+      busyRef.current = false;
+      setBusy(false);
     }
   }
 
@@ -41,11 +64,16 @@ export function WorkboardTidy() {
           <div className="wb-skel" />
         </div>
       )}
+      {tidy === null && note?.error && (
+        <button type="button" className="quiet" onClick={retry}>
+          Try again
+        </button>
+      )}
       {tidy && (
         <div className="pulse-auto-item">
           <label>
             Auto-delete archived
-            <select value={tidy.autoDeleteDays} onChange={(e) => void choose(Number(e.target.value))}>
+            <select disabled={busy} value={tidy.autoDeleteDays} onChange={(e) => void choose(Number(e.target.value))}>
               {AUTO_DELETE_CHOICES.map((c) => (
                 <option key={c.days} value={c.days}>
                   {c.label}

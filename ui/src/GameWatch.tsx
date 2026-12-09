@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { getGameWatch, setGameWatch } from "./api";
 import { PRODUCT_NAME } from "./brand";
 import { Toggle } from "./Toggle";
@@ -15,17 +15,32 @@ export const GAME_WATCH_HELP =
 export function GameWatch({ compact = false }: { compact?: boolean }) {
   const [on, setOn] = useState<boolean | null>(null);
   const [note, setNote] = useState<string | null>(null);
+  const [loadFailed, setLoadFailed] = useState(false);
   const [busy, setBusy] = useState(false);
 
-  useEffect(() => {
+  const load = useCallback(() => {
     getGameWatch().then(
       (view) => {
+        setLoadFailed(false);
         setOn(view.on);
         setNote(view.note || null);
       },
-      (err) => setNote(String(err)),
+      (err) => {
+        setLoadFailed(true);
+        setNote(String(err));
+      },
     );
   }, []);
+
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  function retry() {
+    setLoadFailed(false);
+    setNote(null);
+    load();
+  }
 
   async function change(next: boolean) {
     setBusy(true);
@@ -48,6 +63,11 @@ export function GameWatch({ compact = false }: { compact?: boolean }) {
             {GAME_WATCH_TITLE}
           </Toggle>
         )}
+        {on === null && loadFailed && (
+          <button type="button" className="quiet" onClick={retry}>
+            Try again
+          </button>
+        )}
         {note && (
           <p className="note" role="status">
             {note}
@@ -64,6 +84,11 @@ export function GameWatch({ compact = false }: { compact?: boolean }) {
         <Toggle checked={on} disabled={busy} onChange={(next) => void change(next)}>
           {GAME_WATCH_TITLE}
         </Toggle>
+      )}
+      {on === null && loadFailed && (
+        <button type="button" className="quiet" onClick={retry}>
+          Try again
+        </button>
       )}
       <p className="note">{GAME_WATCH_HELP}</p>
       {note && (
