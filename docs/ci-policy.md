@@ -74,7 +74,8 @@ Beta builds are on request only: a push to `beta` no longer starts release.yml. 
 | `nightly.yml` | Schedule (08:00 UTC) and manual. Dispatches the `ci.yml` and `release.yml` nightly on `beta`. Builds nothing. |
 | `auto-merge.yml` | PR events into `beta`. Opt-in: enables squash auto-merge only when the PR carries the `merge-ok` label and is not skipped (draft, `hold`, `visual`, `needs-windows-shots`, or changes requested). Without `merge-ok` it disables auto-merge and does not merge. A `merge-ok` PR that is already clean can still be squash-merged here. Job-level concurrency so a skipped bot review does not cancel a ready_for_review run. Builds nothing. Base `main` does not run this job. |
 | `retarget.yml` | PRs opened against `main`. Moves them to `beta`. Builds nothing. |
-| `cards-sync.yml`, `claude.yml` | Bot workflows: schedule, issue, review and manual triggers. They build nothing. |
+| `cards-sync.yml` | Bot workflow: schedule, issue and manual triggers. Builds nothing. |
+| `claude.yml` | Non-draft, same-repo PRs into `beta` opened by people, not bots. Review-only: the `claude-review` job comments on the diff using the job token (`contents: read`). It never pushes, approves, labels or merges. A newer push cancels the older run. Not a required check. Builds nothing. |
 
 ## Beta merge gate
 
