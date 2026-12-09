@@ -7,6 +7,7 @@ import {
   getLocalAi,
   onLocalDrafterEvent,
   onLocalEngineEvent,
+  onLocalModelLoad,
   rescanLocalAi,
   resetLocalAi,
   runLocalSpeedTest,
@@ -28,9 +29,10 @@ import {
   type LocalEngineInfo,
   type LocalFileRow,
   type LocalManual,
+  type LocalModelLoadEvent,
 } from "./api";
 import { ModelLibrary, type LibraryFocus } from "./ModelLibrary";
-import { DownloadProgress, pctOf } from "./Progress";
+import { DownloadProgress, GlowBar, pctOf } from "./Progress";
 import { Toggle } from "./Toggle";
 import { VoiceRouteSettings } from "./VoiceRouteSettings";
 import { WakeWordSettings } from "./WakeWordSettings";
@@ -158,6 +160,9 @@ export function LocalAi({
   const [note, setNote] = useState<Note | null>(null);
   const [testing, setTesting] = useState(false);
   const [rescanning, setRescanning] = useState(false);
+  const [switchingStep, setSwitchingStep] = useState<LocalModelLoadEvent | null>(null);
+  const [pendingPreferred, setPendingPreferred] = useState<string | null>(null);
+  const [liveLoadStep, setLiveLoadStep] = useState<LocalModelLoadEvent | null>(null);
   const [allow, setAllow] = useState(() => cachedLocalAiView?.config.manual.allowApps.join("\n") ?? "");
   const [deny, setDeny] = useState(() => cachedLocalAiView?.config.manual.denyApps.join("\n") ?? "");
   /** The Get or Resume label to show again once a download stops. */
@@ -236,6 +241,25 @@ export function LocalAi({
   useEffect(() => {
     let stop: (() => void) | undefined;
     let dropped = false;
+    void onLocalModelLoad?.((event) => {
+      if (event.phase === "idle") {
+        setLiveLoadStep(null);
+      } else {
+        setLiveLoadStep(event);
+      }
+    })?.then((unlisten) => {
+      if (dropped) unlisten();
+      else stop = unlisten;
+    });
+    return () => {
+      dropped = true;
+      stop?.();
+    };
+  }, []);
+
+  useEffect(() => {
+    let stop: (() => void) | undefined;
+    let dropped = false;
     void onLocalDrafterEvent((event) => {
       setDraftProgress(event.progress);
       if (event.progress) setDraftId(event.progress.id);
@@ -253,6 +277,25 @@ export function LocalAi({
       stop?.();
     };
   }, [show]);
+
+  useEffect(() => {
+    let stop: (() => void) | undefined;
+    let dropped = false;
+    void onLocalModelLoad?.((event) => {
+      if (event.phase === "idle") {
+        setLiveLoadStep(null);
+      } else {
+        setLiveLoadStep(event);
+      }
+    })?.then((unlisten) => {
+      if (dropped) unlisten();
+      else stop = unlisten;
+    });
+    return () => {
+      dropped = true;
+      stop?.();
+    };
+  }, []);
 
   const noteClass = `note local-note${note?.error ? " error" : ""}`;
 
@@ -373,6 +416,19 @@ export function LocalAi({
   }
 
   async function pickModel(preferred: string) {
+    if (preferred) {
+      const nextName =
+        view?.modelChoices.find((c) => c.id === preferred)?.name ||
+        preferred.split(/[/\\]/).pop() ||
+        preferred;
+      const loadedName = view?.running.loaded ? view.status.model : "";
+      setPendingPreferred(preferred);
+      setSwitchingStep(
+        loadedName && loadedName !== nextName
+          ? { phase: "unloading", model: loadedName, label: `Unloading ${loadedName}` }
+          : { phase: "loading", model: nextName, label: `Loading ${nextName}` },
+      );
+    }
     try {
       setNote(null);
       const next = await setLocalPreferred(preferred);
@@ -381,11 +437,16 @@ export function LocalAi({
         tell("Auto routing is back on.");
       } else if (next.loadError) {
         fail(next.loadError);
-      } else if (!next.loadingModel) {
+      } else if (!next.loadingModel && next.running.loaded) {
         tell(`Local: ${next.forcedLabel || preferred} is loaded and replaces online models.`);
+      } else if (!next.loadingModel && !next.running.loaded) {
+        fail(`Could not load ${next.forcedLabel || preferred}.`);
       }
     } catch (err) {
       fail(cleanBlockedText(err));
+    } finally {
+      setSwitchingStep(null);
+      setPendingPreferred(null);
     }
   }
 
@@ -587,8 +648,8 @@ export function LocalAi({
           Local model
           <select
             aria-label="Local model"
-            value={config.preferredModel || ""}
-            disabled={!view.localUse.on && !config.preferredModel}
+            value={pendingPreferred ?? (config.preferredModel || "")}
+            disabled={(!view.localUse.on && !config.preferredModel) || switchingStep !== null}
             onChange={(e) => void pickModel(e.target.value)}
           >
             <option value="">Auto</option>
@@ -609,11 +670,31 @@ export function LocalAi({
           Auto keeps normal routing. Picking a model force-loads it and uses it
           everywhere instead of online models.
         </p>
-        {view.loadingModel && (
-          <p className="note local-preferred-loading" role="status">
-            Loading the selected local model…
-          </p>
-        )}
+        {(() => {
+          const activeLoadStep = liveLoadStep ?? switchingStep ?? view.loadingStep ?? null;
+          const isLoadingModel =
+            view.loadingModel ||
+            switchingStep !== null ||
+            (liveLoadStep !== null && liveLoadStep.phase !== "idle");
+          if (!isLoadingModel) return null;
+          const loadStatusText = activeLoadStep?.label
+            ? activeLoadStep.label.endsWith("…")
+              ? activeLoadStep.label
+              : `${activeLoadStep.label}…`
+            : "Loading the selected local model…";
+          return (
+            <div className="local-preferred-progress">
+              <GlowBar
+                frac={activeLoadStep?.phase === "unloading" ? 0.25 : 0.65}
+                label={loadStatusText}
+                tone="progress"
+              />
+              <p className="note local-preferred-loading" role="status">
+                {loadStatusText}
+              </p>
+            </div>
+          );
+        })()}
         {view.loadError && (
           <div className="local-preferred-error" role="alert">
             <p className="note error">{view.loadError}</p>

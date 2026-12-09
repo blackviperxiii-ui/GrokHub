@@ -2676,3 +2676,126 @@ fn preferred_model_pins_home_and_resolves_a_path_on_disk() {
     assert!(!preferred_set(&dir));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn switching_preferred_model_retires_old_and_loads_new_single_sidecar() {
+    let _one = SLOT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    stop_global();
+    local_gov::reset_for_test();
+    super::super::local_scale::clear_room();
+
+    let dir = crate::harness::test_dir("preferred-switch-single");
+    std::fs::create_dir_all(dir.join("bin")).unwrap();
+    std::fs::create_dir_all(dir.join("models")).unwrap();
+    let bin = dir.join("bin").join(llama_server_name());
+    std::fs::write(&bin, b"stub").unwrap();
+    let gemma = dir.join("models").join("gemma-4-26b-a4b.gguf");
+    let flash_next = dir.join("models").join("qwen3.8-flash-next.gguf");
+    std::fs::write(&gemma, b"GGUF").unwrap();
+    std::fs::write(&flash_next, b"GGUF").unwrap();
+
+    let mut planted = idle_child_sidecar(600, unix_secs());
+    planted.model = gemma.clone();
+    planted.binary = bin.clone();
+    *global_slot().lock().unwrap() = Some(planted);
+    let old_pid = global_pid().expect("planted pid");
+
+    std::fs::write(
+        dir.join("local_ai.json"),
+        serde_json::json!({
+            "preferredModel": flash_next.to_string_lossy(),
+            "ownFiles": [gemma.to_string_lossy(), flash_next.to_string_lossy()],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    clear_paths_cache();
+    clear_refusals();
+
+    let seen_steps = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let seen_ref = Arc::clone(&seen_steps);
+    set_load_step_observer(Arc::new(move |step| {
+        seen_ref
+            .lock()
+            .unwrap()
+            .push((step.phase.clone(), step.label.clone()));
+    }));
+
+    let started_models = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
+    let started_ref = Arc::clone(&started_models);
+    let _hook = set_test_start_hook(Box::new(move |paths| {
+        started_ref.lock().unwrap().push(paths.model.clone());
+        let mut s = idle_child_sidecar(600, unix_secs());
+        s.binary = paths.binary.clone();
+        s.model = paths.model.clone();
+        Ok(s)
+    }));
+
+    let busy = acquire(&dir).expect("switch succeeds");
+    drop(busy);
+
+    let new_pid = global_pid().expect("new pid");
+    assert_ne!(new_pid, old_pid, "old sidecar retired and replaced");
+    let current = loaded().expect("new sidecar resident");
+    assert_eq!(current.model, flash_next);
+    assert_eq!(started_models.lock().unwrap().as_slice(), &[flash_next]);
+    assert!(loaded_matches_preferred(&dir));
+    assert_eq!(load_step(), None, "load step cleared once idle");
+
+    let steps = seen_steps.lock().unwrap().clone();
+    let phases: Vec<&str> = steps.iter().map(|(p, _)| p.as_str()).collect();
+    assert_eq!(phases, vec!["unloading", "loading", "idle"]);
+
+    stop_global();
+    clear_paths_cache();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn forced_preferred_pick_never_falls_back_to_smaller_stand_in() {
+    let _one = SLOT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    stop_global();
+    local_gov::reset_for_test();
+    super::super::local_scale::clear_room();
+
+    let dir = crate::harness::test_dir("forced-no-standin");
+    std::fs::create_dir_all(dir.join("bin")).unwrap();
+    std::fs::create_dir_all(dir.join("models")).unwrap();
+    let bin = dir.join("bin").join(llama_server_name());
+    std::fs::write(&bin, b"stub").unwrap();
+    let forced = dir.join("models").join("qwen3.8-flash-next.gguf");
+    std::fs::write(&forced, b"GGUF").unwrap();
+    let small_meta =
+        nyx_core::local_setup::model_by_id("gemma-4-e2b-it-abliterated-q4_k").expect("catalog");
+    let smaller = nyx_core::model_download::final_path(&dir.join("models"), small_meta);
+    std::fs::write(&smaller, b"GGUF").unwrap();
+
+    std::fs::write(
+        dir.join("local_ai.json"),
+        serde_json::json!({
+            "preferredModel": forced.to_string_lossy(),
+            "ownFiles": [forced.to_string_lossy()],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    clear_paths_cache();
+    clear_refusals();
+
+    let tried = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
+    let tried_ref = Arc::clone(&tried);
+    let _hook = set_test_start_hook(Box::new(move |paths| {
+        tried_ref.lock().unwrap().push(paths.model.clone());
+        Err("not enough memory for this model".into())
+    }));
+
+    let err = ensure_global(&dir).expect_err("forced load failure surfaces directly");
+    assert_eq!(err, "not enough memory for this model");
+    assert_eq!(tried.lock().unwrap().as_slice(), &[forced]);
+    assert!(loaded().is_none(), "no stand-in model loaded on failure");
+
+    stop_global();
+    clear_paths_cache();
+    local_gov::reset_for_test();
+    let _ = std::fs::remove_dir_all(&dir);
+}

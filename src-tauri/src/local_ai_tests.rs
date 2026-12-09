@@ -1109,3 +1109,53 @@ fn local_ai_view_reports_active_fleet_host_gpu_badge_when_eligible() {
     nyx_agent::route::local::set_device(nyx_agent::route::local::Device::default());
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn status_and_view_pin_loaded_or_forced_model_instead_of_picker_selected_when_dynamic() {
+    let m = machine(vec![gpu("RTX 4070", 12_282)], 32_768);
+    let p = m.profile();
+    let cfg = LocalAiConfig {
+        preferred_model: "qwen3.8-flash-next.gguf".into(),
+        ..LocalAiConfig::default()
+    };
+    let pick = picker(&p, &BenchCache::new(), &[], &cfg);
+    assert_ne!(pick.selected, "qwen3.8-flash-next.gguf");
+
+    let s = status_for(
+        &p,
+        &pick,
+        &BenchCache::new(),
+        true,
+        true,
+        Level::Normal,
+        "normal use",
+        Some(("Qwen3.8-Flash-Next", None)),
+    );
+    assert_eq!(s.model, "Qwen3.8-Flash-Next");
+
+    nyx_agent::route::local_sidecar::stop_global();
+    let dir = test_dir("consistent-header-forced-dynamic");
+    let custom = dir.join("models").join("qwen3.8-flash-next.gguf");
+    std::fs::create_dir_all(custom.parent().unwrap()).unwrap();
+    std::fs::write(&custom, b"GGUF").unwrap();
+    nyx_agent::route::local_task::set_dynamic(&dir, true).unwrap();
+    save(
+        &dir,
+        &LocalAiConfig {
+            preferred_model: custom.to_string_lossy().into_owned(),
+            own_files: vec![custom.to_string_lossy().into_owned()],
+            ..LocalAiConfig::default()
+        },
+    )
+    .unwrap();
+    nyx_agent::route::local_sidecar::clear_paths_cache();
+
+    let v = view_isolated(&dir);
+    assert!(v.running.dynamic);
+    assert_eq!(v.forced_label.as_deref(), Some("qwen3.8-flash-next.gguf"));
+    assert_eq!(v.status.model, "qwen3.8-flash-next.gguf");
+    assert_ne!(v.picker.selected, "qwen3.8-flash-next.gguf");
+
+    nyx_agent::route::local_sidecar::clear_paths_cache();
+    let _ = std::fs::remove_dir_all(dir);
+}

@@ -985,12 +985,44 @@ fn oom_error(prev: &LaunchArgs, smaller: &str) -> String {
     format!("{OUT_OF_MEMORY} {how}.{smaller}")
 }
 
+#[cfg(test)]
+type TestStartHook = Box<dyn FnMut(&SidecarPaths) -> Result<Sidecar, String> + Send>;
+#[cfg(test)]
+static TEST_START_HOOK: Mutex<Option<TestStartHook>> = Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) struct TestStartGuard;
+
+#[cfg(test)]
+impl Drop for TestStartGuard {
+    fn drop(&mut self) {
+        *TEST_START_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_start_hook(hook: TestStartHook) -> TestStartGuard {
+    *TEST_START_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = Some(hook);
+    TestStartGuard
+}
+
 /// [`start`] with the launch already planned (a warm relaunch plans it as a
 /// fresh start would, while the old server still holds its memory).
 fn start_planned(
     paths: &SidecarPaths,
     planned: Option<autoconfig::Planned>,
 ) -> Result<Sidecar, String> {
+    #[cfg(test)]
+    {
+        let res = TEST_START_HOOK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+            .map(|hook| hook(paths));
+        if let Some(res) = res {
+            return res;
+        }
+    }
     if !paths.binary.is_file() {
         return Err(format!(
             "local model binary missing: {}. In Settings, turn on Local AI or use Get engine to download it.",
@@ -1396,6 +1428,85 @@ pub fn runtime_label(r: &Runtime) -> String {
 
 static STARTING: AtomicBool = AtomicBool::new(false);
 static LAST_ERROR: Mutex<Option<String>> = Mutex::new(None);
+
+/// Progress step emitted while unloading/loading the local sidecar.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoadStep {
+    pub phase: String,
+    pub model: String,
+    pub label: String,
+}
+
+static LOAD_STEP: Mutex<Option<LoadStep>> = Mutex::new(None);
+type LoadStepObserver = Arc<dyn Fn(&LoadStep) + Send + Sync>;
+static LOAD_OBSERVER: Mutex<Option<LoadStepObserver>> = Mutex::new(None);
+
+/// Registers a listener invoked whenever the local sidecar enters/leaves unload/load.
+pub fn set_load_step_observer(cb: LoadStepObserver) {
+    *LOAD_OBSERVER.lock().unwrap_or_else(|e| e.into_inner()) = Some(cb);
+}
+
+/// Active unload/load step if a sidecar transition is currently in progress.
+pub fn load_step() -> Option<LoadStep> {
+    LOAD_STEP.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+fn display_model_name(path: &Path) -> String {
+    super::local_swap::catalog_for(path)
+        .map(|m| m.name.to_string())
+        .unwrap_or_else(|| {
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("local model")
+                .to_string()
+        })
+}
+
+fn emit_load_step(phase: &str, model: &str, label: String) {
+    let step = LoadStep {
+        phase: phase.to_string(),
+        model: model.to_string(),
+        label,
+    };
+    *LOAD_STEP.lock().unwrap_or_else(|e| e.into_inner()) = if phase == "idle" {
+        None
+    } else {
+        Some(step.clone())
+    };
+    let obs = LOAD_OBSERVER.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(cb) = obs {
+        cb(&step);
+    }
+}
+
+struct LoadStepGuard;
+
+impl Drop for LoadStepGuard {
+    fn drop(&mut self) {
+        if load_step().is_some() {
+            emit_load_step("idle", "", String::new());
+        }
+    }
+}
+
+/// Clears cached model refusals so an explicit preferred-model pick always attempts the load.
+pub fn clear_refusals() {
+    *PICK_REFUSED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    if let Ok(mut slot) = global_slot().lock()
+        && let Some(side) = slot.as_mut()
+    {
+        side.refused = Default::default();
+    }
+}
+
+/// Whether the currently resident sidecar matches the preferred model pick on disk.
+pub fn loaded_matches_preferred(config_dir: &Path) -> bool {
+    let Some(want) = resolve_preferred_file(config_dir) else {
+        return false;
+    };
+    loaded().is_some_and(|l| same_file(&l.model, &want))
+}
 
 fn set_last_error(e: Option<String>) {
     *LAST_ERROR.lock().expect("sidecar error") = e;
@@ -2084,6 +2195,7 @@ fn load_for(
                 }
             }
         }
+        let mut _step_guard: Option<LoadStepGuard> = None;
         let (model, stand_in) = match swap {
             Plan::Keep | Plan::Later { .. } => (resolved_home.clone(), None),
             Plan::Load { model, stand_in } => {
@@ -2122,6 +2234,9 @@ fn load_for(
                     }
                 }
                 if let Some(side) = slot.take() {
+                    _step_guard.get_or_insert_with(|| LoadStepGuard);
+                    let old_name = display_model_name(&side.model);
+                    emit_load_step("unloading", &old_name, format!("Unloading {old_name}"));
                     health::log_to(config_dir, "swap", Some(&swap_note(&model, stand_in)), None);
                     LAST_SWAP_SECS.store(unix_secs(), Ordering::SeqCst);
                     retire(side);
@@ -2155,6 +2270,9 @@ fn load_for(
         // The slot is free while the server loads: Settings, the governor
         // and a stop never wait for a cold start.
         drop(slot);
+        _step_guard.get_or_insert_with(|| LoadStepGuard);
+        let next_name = display_model_name(&model);
+        emit_load_step("loading", &next_name, format!("Loading {next_name}"));
         let began = Instant::now();
         let home = resolved_home;
         let paths = SidecarPaths {
@@ -2267,9 +2385,9 @@ fn start_or_stand_in(
     let mut refused = super::local_swap::Refusals::default();
     let mut started = start(&paths);
     while let Err(e) = &started {
-        // Heavy skills must not walk down to a weaker model after an OOM;
-        // the confirm card owns that choice.
-        if super::local_swap::heavy_no_downgrade() {
+        // Forced picks and heavy skills must never silently walk down to a
+        // weaker model after a start error; surface the failure directly.
+        if home_forced(config_dir) || super::local_swap::heavy_no_downgrade() {
             break;
         }
         let oom_before = walk == Some(StandIn::OutOfMemory);

@@ -6980,6 +6980,14 @@ pub fn run() {
                 chat_pick: Mutex::default(),
             });
             startup_timing::mark("state_managed");
+            {
+                let load_handle = app.handle().clone();
+                nyx_agent::route::local_sidecar::set_load_step_observer(std::sync::Arc::new(
+                    move |step| {
+                        let _ = load_handle.emit("local-model-load", step);
+                    },
+                ));
+            }
             #[cfg(desktop)]
             home_tiles::start_warmer(app.state::<ShellState>().config_dir.clone());
             #[cfg(desktop)]

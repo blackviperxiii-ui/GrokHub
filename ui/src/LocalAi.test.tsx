@@ -7,6 +7,7 @@ import type {
   LocalDrafterEvent,
   LocalEngineEvent,
   LocalFileRow,
+  LocalModelLoadEvent,
   LocalModelRow,
   LocalStatus,
 } from "./api";
@@ -36,11 +37,16 @@ const api = vi.hoisted(() => ({
     drafterEvents.push(cb);
     return () => undefined;
   }),
+  onLocalModelLoad: vi.fn(async (cb: (event: LocalModelLoadEvent) => void) => {
+    modelLoadEvents.push(cb);
+    return () => undefined;
+  }),
 }));
 
 /** The listeners the panel registered, so a test can play a backend event. */
 const engineEvents = vi.hoisted(() => [] as ((event: LocalEngineEvent) => void)[]);
 const drafterEvents = vi.hoisted(() => [] as ((event: LocalDrafterEvent) => void)[]);
+const modelLoadEvents = vi.hoisted(() => [] as ((event: LocalModelLoadEvent) => void)[]);
 
 function engineEvent(event: LocalEngineEvent) {
   act(() => {
@@ -51,6 +57,12 @@ function engineEvent(event: LocalEngineEvent) {
 function drafterEvent(event: LocalDrafterEvent) {
   act(() => {
     for (const cb of drafterEvents) cb(event);
+  });
+}
+
+function modelLoadEvent(event: LocalModelLoadEvent) {
+  act(() => {
+    for (const cb of modelLoadEvents) cb(event);
   });
 }
 
@@ -312,6 +324,11 @@ describe("LocalAi", () => {
     for (const fn of Object.values(api)) fn.mockReset();
     engineEvents.length = 0;
     drafterEvents.length = 0;
+    modelLoadEvents.length = 0;
+    api.onLocalModelLoad.mockImplementation(async (cb: (event: LocalModelLoadEvent) => void) => {
+      modelLoadEvents.push(cb);
+      return () => undefined;
+    });
   });
 
   // Auto is the default; the Local model selector lists installed choices.
@@ -1126,5 +1143,89 @@ describe("LocalAi", () => {
     render(<LocalAi />);
     await screen.findByRole("button", { name: "Rescan" });
     expect(screen.queryByText("Using Host GPU")).toBeNull();
+  });
+
+  it("shows immediate unload and load progress before setLocalPreferred resolves", async () => {
+    const base = PROFILES["16 GB GPU"];
+    const nextId = IDS["Gemma 4 12B"];
+    api.getLocalAi.mockResolvedValue({
+      ...base,
+      status: { ...base.status, model: "Gemma 4 26B-A4B" },
+      running: {
+        ...base.running,
+        loaded: true,
+        lines: ["Running now: Gemma 4 26B-A4B (Q4_K_M) on GPU"],
+      },
+    });
+    let resolveSwitch: (v: LocalAiView) => void = () => {};
+    api.setLocalPreferred.mockImplementationOnce(
+      () => new Promise<LocalAiView>((resolve) => (resolveSwitch = resolve)),
+    );
+
+    render(<LocalAi />);
+    const select = await screen.findByRole("combobox", { name: "Local model" });
+    await userEvent.selectOptions(select, nextId);
+
+    // Before the backend IPC returns, immediate unload progress appears and dropdown shows pick.
+    expect(
+      screen.getByText("Unloading Gemma 4 26B-A4B…", { selector: ".local-preferred-loading" }),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("progressbar", { name: "Unloading Gemma 4 26B-A4B…" })).toBeInTheDocument();
+    expect(select).toHaveValue(nextId);
+
+    // Streaming backend event advances step from unloading -> loading -> idle.
+    modelLoadEvent({
+      phase: "loading",
+      model: "Gemma 4 12B",
+      label: "Loading Gemma 4 12B",
+    });
+    expect(
+      screen.getByText("Loading Gemma 4 12B…", { selector: ".local-preferred-loading" }),
+    ).toBeInTheDocument();
+
+    modelLoadEvent({ phase: "idle", model: "", label: "" });
+    resolveSwitch({
+      ...base,
+      config: config({ preferredModel: nextId }),
+      status: { ...base.status, model: "Gemma 4 12B" },
+      forcedLabel: "Gemma 4 12B",
+      loadingModel: false,
+      running: {
+        ...base.running,
+        loaded: true,
+        keptLoaded: true,
+        lines: ["Running now: Gemma 4 12B (Q4_K_M) on GPU"],
+      },
+    });
+
+    await waitFor(() =>
+      expect(screen.queryByRole("progressbar")).toBeNull(),
+    );
+    expect(
+      screen.getByText("Local: Gemma 4 12B is loaded and replaces online models."),
+    ).toBeInTheDocument();
+  });
+
+  it("never claims a model is loaded when running.loaded is false", async () => {
+    const base = PROFILES["8 GB GPU"];
+    const nextId = IDS["Gemma 4 E4B"];
+    api.getLocalAi.mockResolvedValue(base);
+    api.setLocalPreferred.mockResolvedValue({
+      ...base,
+      config: config({ preferredModel: nextId }),
+      forcedLabel: "Gemma 4 E4B",
+      loadingModel: false,
+      loadError: null,
+      running: { ...base.running, loaded: false, lines: [] },
+    });
+
+    render(<LocalAi />);
+    const select = await screen.findByRole("combobox", { name: "Local model" });
+    await userEvent.selectOptions(select, nextId);
+
+    expect(
+      await screen.findByText("Could not load Gemma 4 E4B."),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/is loaded and replaces online models/)).toBeNull();
   });
 });
