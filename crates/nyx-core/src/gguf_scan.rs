@@ -4,7 +4,7 @@
 //! gadgets). Bad files are moved to `{models}/quarantine/` and never deleted.
 
 use std::fs::{self, File};
-use std::io::BufReader;
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use crate::gguf::{self, GgufExpect, HeaderScanInfo};
@@ -431,7 +431,8 @@ fn scan_file_structure(path: &Path, expect: GgufExpect) -> Result<gguf::GgufScan
         return Err("Blocked: GGUF file ends before the last tensor.".into());
     }
     // Writers pad to `general.alignment` (default 32) after the last tensor.
-    // Allow up to `alignment - 1` trailing bytes; anything past that is blocked.
+    // Allow up to `alignment - 1` trailing bytes when they are zero-filled;
+    // anything past that, or any non-zero padding, is blocked.
     let padding = info.data_end.next_multiple_of(info.alignment) - info.data_end;
     let trailing = file_len - info.data_end;
     if trailing > padding {
@@ -439,7 +440,32 @@ fn scan_file_structure(path: &Path, expect: GgufExpect) -> Result<gguf::GgufScan
             "Blocked: {trailing} bytes sit after the last tensor."
         ));
     }
+    if trailing > 0 {
+        verify_zero_padding(path, info.data_end, trailing)?;
+    }
     Ok(info)
+}
+
+/// Trailing alignment padding must be zeros so a large declared alignment
+/// cannot hide an arbitrary payload after the last tensor.
+fn verify_zero_padding(path: &Path, data_end: u64, trailing: u64) -> Result<(), String> {
+    let mut f = File::open(path).map_err(|e| format!("Blocked: {}: {e}", path.display()))?;
+    f.seek(SeekFrom::Start(data_end))
+        .map_err(|e| format!("Blocked: {}: {e}", path.display()))?;
+    let mut left = trailing;
+    let mut buf = [0u8; 4096];
+    while left > 0 {
+        let n = usize::try_from(left.min(buf.len() as u64)).unwrap_or(buf.len());
+        f.read_exact(&mut buf[..n])
+            .map_err(|e| format!("Blocked: {}: {e}", path.display()))?;
+        if buf[..n].iter().any(|&b| b != 0) {
+            return Err(format!(
+                "Blocked: {trailing} non-zero bytes sit after the last tensor."
+            ));
+        }
+        left -= n as u64;
+    }
+    Ok(())
 }
 
 /// [`scan_file`] for a file of the given kind. A weights file (image, voice)
@@ -670,6 +696,14 @@ mod tests {
         assert_eq!(
             scan_file(&over33),
             Err("Blocked: 33 bytes sit after the last tensor.".into())
+        );
+
+        // Within the 31-byte allowance, non-zero padding is still blocked.
+        let nonzero = dir.join("pad31-nonzero.gguf");
+        fs::write(&nonzero, build_llm_ending_mod1(None, &[0xAB; 31])).unwrap();
+        assert_eq!(
+            scan_file(&nonzero),
+            Err("Blocked: 31 non-zero bytes sit after the last tensor.".into())
         );
         let _ = fs::remove_dir_all(dir);
     }
