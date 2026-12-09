@@ -1,0 +1,1 @@
+- Uninstall wipes the app's own data (conversations, settings, services, keychain). Downloaded models and projects/exports are optional (both on by default; Windows checkboxes / `--keep-models` / `--keep-projects`). Updates never delete data.

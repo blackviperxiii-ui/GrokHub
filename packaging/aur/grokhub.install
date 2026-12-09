@@ -21,6 +21,16 @@ post_upgrade() {
   post_install
 }
 
+# Wipe while package files still exist (post_remove runs after they are gone).
+pre_remove() {
+  local wipe="/usr/lib/nyx-agent/uninstall-userdata.sh"
+  [[ -f "$wipe" ]] || return 0
+  if [[ -n "${SUDO_USER:-}" && "$SUDO_USER" != root ]]; then
+    runuser -u "$SUDO_USER" -- bash "$wipe" 2>/dev/null || \
+      su -s /bin/bash "$SUDO_USER" -c "bash '$wipe'" 2>/dev/null || true
+  fi
+}
+
 post_remove() {
   gtk-update-icon-cache -f -t /usr/share/icons/hicolor 2>/dev/null || true
   update-desktop-database /usr/share/applications 2>/dev/null || true
