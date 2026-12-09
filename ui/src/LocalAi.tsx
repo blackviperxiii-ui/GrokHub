@@ -278,25 +278,6 @@ export function LocalAi({
     };
   }, [show]);
 
-  useEffect(() => {
-    let stop: (() => void) | undefined;
-    let dropped = false;
-    void onLocalModelLoad?.((event) => {
-      if (event.phase === "idle") {
-        setLiveLoadStep(null);
-      } else {
-        setLiveLoadStep(event);
-      }
-    })?.then((unlisten) => {
-      if (dropped) unlisten();
-      else stop = unlisten;
-    });
-    return () => {
-      dropped = true;
-      stop?.();
-    };
-  }, []);
-
   const noteClass = `note local-note${note?.error ? " error" : ""}`;
 
   if (!view || !draft) {
