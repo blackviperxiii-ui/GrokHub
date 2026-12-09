@@ -661,6 +661,64 @@
   min-inline-size: 0;
 }
 
+.code-editor-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: var(--space-8);
+}
+
+.code-editor-head h3 {
+  margin: 0;
+}
+
+.code-editor-tabs {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: var(--space-4);
+  overflow-x: auto;
+  scrollbar-width: none;
+  padding-block-end: var(--space-4);
+  border-block-end: 1px solid var(--code-sep);
+}
+
+.code-editor-tabs::-webkit-scrollbar {
+  display: none;
+}
+
+.code-editor-tab {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: var(--code-subtle-bg);
+}
+
+.code-editor-tab.is-active {
+  border-color: var(--code-sep-strong);
+  background: var(--panel);
+}
+
+.code-tab.page-shell .code-editor-tab .code-editor-tab-btn,
+.code-tab.page-shell .code-editor-tab .code-editor-tab-close {
+  min-block-size: 26px;
+  padding: var(--space-2) var(--space-8);
+  font-size: var(--font-caption);
+  line-height: var(--lh-caption);
+}
+
+.code-tab.page-shell .code-editor-tab .code-editor-tab-close {
+  padding-inline: var(--space-4);
+  color: var(--muted);
+}
+
+.code-tab.page-shell .code-editor-tab .code-editor-tab-close:hover {
+  color: var(--text);
+}
+
 .code-editor-bar {
   display: flex;
   flex-wrap: wrap;

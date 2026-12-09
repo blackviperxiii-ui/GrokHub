@@ -877,4 +877,74 @@ describe("Code tab → Editor", () => {
     expect(within(tree).queryByRole("tab", { name: "late.rs" })).toBeNull();
     expect(within(tree).getByRole("tab", { name: "main.rs" })).toBeInTheDocument();
   });
+
+  it("offers a visible Quick open button and ignores Ctrl+P when inactive", async () => {
+    const { rerender } = render(<CodeEditor active={false} />);
+    await screen.findByRole("tab", { name: "README.md" });
+
+    await userEvent.keyboard("{Control>}p{/Control}");
+    expect(screen.queryByRole("dialog", { name: "Quick open" })).toBeNull();
+
+    rerender(<CodeEditor active />);
+    await userEvent.click(screen.getByRole("button", { name: "Quick open" }));
+    expect(screen.getByRole("dialog", { name: "Quick open" })).toBeVisible();
+    await userEvent.keyboard("{Escape}");
+    expect(screen.queryByRole("dialog", { name: "Quick open" })).toBeNull();
+  });
+
+  it("tracks open file tabs, supports Revert, and guards closing a dirty tab", async () => {
+    render(<CodeEditor />);
+    await userEvent.click(await screen.findByRole("tab", { name: "README.md" }));
+    await waitFor(() => expect(editorView().state.doc.toString()).toBe("# Demo\n"));
+
+    await userEvent.click(screen.getByRole("tab", { name: "src/" }));
+    await userEvent.click(await screen.findByRole("tab", { name: "main.rs" }));
+    await waitFor(() => expect(editorView().state.doc.toString()).toBe("fn main() {}\n"));
+
+    const openNav = screen.getByRole("navigation", { name: "Open files" });
+    expect(within(openNav).getByRole("button", { name: "README.md" })).toBeVisible();
+    expect(within(openNav).getByRole("button", { name: "main.rs" })).toHaveAttribute("aria-current", "true");
+
+    // Edit and revert back to saved disk content.
+    act(() => {
+      const v = editorView();
+      v.dispatch({ changes: { from: v.state.doc.length, insert: "// dirty edit" } });
+    });
+    expect(await screen.findByText("· unsaved")).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "Revert" }));
+    expect(editorView().state.doc.toString()).toBe("fn main() {}\n");
+    expect(screen.queryByText("· unsaved")).toBeNull();
+    expect(screen.getByRole("status")).toHaveTextContent("Reverted unsaved edits.");
+
+    // Closing a dirty active tab prompts before discarding.
+    act(() => {
+      const v = editorView();
+      v.dispatch({ changes: { from: v.state.doc.length, insert: "// close dirty" } });
+    });
+    await userEvent.click(within(openNav).getByRole("button", { name: "Close src/main.rs" }));
+    expect(screen.getByRole("group", { name: EDITOR_DISCARD })).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "Discard and close" }));
+    await waitFor(() => expect(editorView().state.doc.toString()).toBe("# Demo\n"));
+    expect(within(openNav).queryByRole("button", { name: "main.rs" })).toBeNull();
+  });
+
+  it("auto-reloads a clean open file on refresh without overwriting dirty edits", async () => {
+    const { rerender } = render(<CodeEditor refresh={0} />);
+    await userEvent.click(await screen.findByRole("tab", { name: "README.md" }));
+    await waitFor(() => expect(editorView().state.doc.toString()).toBe("# Demo\n"));
+
+    api.codeFileRead.mockResolvedValue({ path: "README.md", text: "# Updated by agent\n", root: DEMO });
+    rerender(<CodeEditor refresh={1} />);
+    await waitFor(() => expect(editorView().state.doc.toString()).toBe("# Updated by agent\n"));
+    expect(screen.getByRole("status")).toHaveTextContent("Reloaded README.md from disk.");
+
+    act(() => {
+      const v = editorView();
+      v.dispatch({ changes: { from: v.state.doc.length, insert: "// local work" } });
+    });
+    api.codeFileRead.mockResolvedValue({ path: "README.md", text: "# Disk change\n", root: DEMO });
+    rerender(<CodeEditor refresh={2} />);
+    await settle();
+    expect(editorView().state.doc.toString()).toBe("# Updated by agent\n// local work");
+  });
 });
