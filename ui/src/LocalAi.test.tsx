@@ -1261,8 +1261,11 @@ describe("LocalAi", () => {
     await userEvent.selectOptions(select, nextId);
 
     expect(
-      await screen.findByText("Saved Gemma 4 12B; it will load once the current reply finishes."),
+      await screen.findByText("Saved Gemma 4 12B; it will switch on your next local reply."),
     ).toBeInTheDocument();
+    expect(screen.getByLabelText("Local: Gemma 4 12B")).toHaveTextContent(
+      "Local: Gemma 4 12B (pending)",
+    );
     expect(screen.queryByText(/is loaded and replaces online models/)).toBeNull();
   });
 });

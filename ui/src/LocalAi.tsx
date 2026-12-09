@@ -442,7 +442,7 @@ export function LocalAi({
         if (!next.forcedLabel || next.status.model === next.forcedLabel) {
           tell(`Local: ${chosen} is loaded and replaces online models.`);
         } else {
-          tell(`Saved ${chosen}; it will load once the current reply finishes.`);
+          tell(`Saved ${chosen}; it will switch on your next local reply.`);
         }
       } else if (!next.loadingModel && !next.running.loaded) {
         fail(`Could not load ${next.forcedLabel || preferred}.`);
@@ -711,6 +711,7 @@ export function LocalAi({
         {view.forcedLabel && !view.loadError && (
           <p className="note local-forced-chip" aria-label={`Local: ${view.forcedLabel}`}>
             Local: {view.forcedLabel}
+            {view.running.loaded && view.status.model !== view.forcedLabel ? " (pending)" : ""}
           </p>
         )}
       </div>
