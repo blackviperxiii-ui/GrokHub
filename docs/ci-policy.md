@@ -74,6 +74,10 @@ The `changes` job looks up the cache key `ci-nightly-green-<beta sha>`. If the k
 | `retarget.yml` | PRs opened against `main`. Moves them to `beta`. Builds nothing. |
 | `cards-sync.yml`, `claude.yml` | Bot workflows: schedule, issue, review and manual triggers. They build nothing. |
 
+## Beta merge gate
+
+A repository ruleset on `beta` requires a pull request, one approving review (stale approvals are dismissed on push), and two checks from the Cursor app: `Cursor Bugbot` and `Cursor Approval Agent: Pull Request Router and Approver (3)`. The router's approval is the review that satisfies the rule. `Cursor Security Agent: Security Reviewer` runs when a PR opens, not on later pushes, so it is not a required check. `auto-merge.yml` skips a PR labelled `hold`, and an agent never merges its own PR. Renaming or replacing either required check needs the matching ruleset change.
+
 ## Live eval (offline by default)
 
 `cargo run -p nyx-agent --example eval -- --live` is opt-in. It needs
