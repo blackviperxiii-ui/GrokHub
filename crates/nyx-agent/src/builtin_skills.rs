@@ -5791,6 +5791,11 @@ pub const BUILTIN_SKILL_FILES: &[(&str, &str, &str)] = &[
     ),
     (
         "updater",
+        "scripts/test_updater.py",
+        include_str!("../assets/skills/updater/scripts/test_updater.py"),
+    ),
+    (
+        "updater",
         "scripts/updater.py",
         include_str!("../assets/skills/updater/scripts/updater.py"),
     ),
