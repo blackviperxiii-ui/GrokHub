@@ -103,10 +103,33 @@ fn classify_net(err: &str) -> NetClass {
         NetClass::Transient("DNS")
     } else if e.contains("timed out") || e.contains("timeout") {
         NetClass::Transient("timeout")
-    } else if e.contains("connection reset") {
+    } else if e.contains("connection reset")
+        || e.contains("connection aborted")
+        || e.contains("broken pipe")
+        || e.contains("forcibly closed")
+        || e.contains("unexpected eof")
+        || e.contains("unexpected end of file")
+        || e.contains("connection refused")
+    {
+        // Dropped bodies often show up as EOF / Windows "forcibly closed" /
+        // broken pipe rather than a literal "connection reset".
         NetClass::Transient("connection reset")
     } else {
         NetClass::Other
+    }
+}
+
+fn classify_io(err: &std::io::Error) -> NetClass {
+    use std::io::ErrorKind::{
+        BrokenPipe, ConnectionAborted, ConnectionRefused, ConnectionReset, Interrupted,
+        TimedOut, UnexpectedEof, WouldBlock,
+    };
+    match err.kind() {
+        TimedOut | Interrupted | WouldBlock => NetClass::Transient("timeout"),
+        ConnectionReset | ConnectionAborted | BrokenPipe | UnexpectedEof | ConnectionRefused => {
+            NetClass::Transient("connection reset")
+        }
+        _ => classify_net(&err.to_string()),
     }
 }
 
@@ -1076,7 +1099,18 @@ fn fetch_file(
     failed(download_gave_up(name, last_cause))
 }
 
+fn reget_path(part: &Path) -> PathBuf {
+    let mut s = part.as_os_str().to_owned();
+    s.push(".reget");
+    s.into()
+}
+
 /// Open from `have` and write until EOF or a stop. Does not verify.
+///
+/// When the server ignores Range (`start == 0`) but a `.part` already has
+/// bytes, the new body goes to a sibling `.reget` file first. The existing
+/// `.part` is only replaced once that body finishes (or outgrows it on
+/// pause), so a dropped restart cannot wipe earlier progress.
 fn pull_bytes(
     part: &Path,
     it: &Item,
@@ -1106,14 +1140,31 @@ fn pull_bytes(
             };
         }
     };
-    // The server ignored the range: start the file over.
+    // Range honored → append. Range ignored with an existing `.part` → stage
+    // into `.reget` so a failed restart cannot truncate saved bytes. Fresh
+    // start (no `.part`) → create the `.part` as before.
+    let staging = (start == 0 && have > 0).then(|| reget_path(part));
+    let write_path = staging.as_deref().unwrap_or(part);
     let mut out = match if start == 0 {
-        File::create(part)
+        File::create(write_path)
     } else {
         OpenOptions::new().append(true).open(part)
     } {
         Ok(f) => f,
-        Err(e) => return fatal(format!("Couldn't write {}: {e}", part.display())),
+        Err(e) => return fatal(format!("Couldn't write {}: {e}", write_path.display())),
+    };
+    // Keep the longer of the previous `.part` and a staging restart that
+    // already outgrew it; never leave a truncated `.part` after a drop.
+    let keep_best = |done: u64| -> u64 {
+        if let Some(tmp) = &staging {
+            if done > have {
+                let _ = fs::rename(tmp, part);
+                return done;
+            }
+            let _ = fs::remove_file(tmp);
+            return have;
+        }
+        done
     };
     let mut done = start;
     on(Progress::Bytes { done, total });
@@ -1121,10 +1172,15 @@ fn pull_bytes(
     loop {
         match ctl.state() {
             PAUSE => {
-                return Err(PullErr::Fatal(Outcome::Paused { done }));
+                drop(out);
+                let kept = keep_best(done);
+                return Err(PullErr::Fatal(Outcome::Paused { done: kept }));
             }
             CANCEL => {
                 drop(out);
+                if let Some(tmp) = &staging {
+                    let _ = fs::remove_file(tmp);
+                }
                 let _ = fs::remove_file(part);
                 return Err(PullErr::Fatal(Outcome::Cancelled));
             }
@@ -1135,27 +1191,49 @@ fn pull_bytes(
             Ok(n) => n,
             Err(e) => {
                 let why = e.to_string();
-                return match classify_net(&why) {
-                    NetClass::Transient(cause) => Err(PullErr::Transient { cause, done }),
-                    _ => fatal(format!("The download of {name} stopped: {why}")),
+                return match classify_io(&e) {
+                    NetClass::Transient(cause) => {
+                        drop(out);
+                        Err(PullErr::Transient {
+                            cause,
+                            done: keep_best(done),
+                        })
+                    }
+                    _ => {
+                        drop(out);
+                        let _ = keep_best(done);
+                        fatal(format!("The download of {name} stopped: {why}"))
+                    }
                 };
             }
         };
         if let Err(e) = out.write_all(&buf[..n]) {
-            return fatal(format!("Couldn't write {}: {e}", part.display()));
+            drop(out);
+            let _ = keep_best(done);
+            return fatal(format!("Couldn't write {}: {e}", write_path.display()));
         }
         done += n as u64;
         on(Progress::Bytes { done, total });
     }
     if let Err(e) = out.flush() {
-        return fatal(format!("Couldn't write {}: {e}", part.display()));
+        drop(out);
+        let _ = keep_best(done);
+        return fatal(format!("Couldn't write {}: {e}", write_path.display()));
     }
     drop(out);
     if total.is_some_and(|t| done < t) {
-        return fatal(format!(
-            "The download of {name} ended early ({done} of {} bytes).",
-            total.unwrap_or(0)
-        ));
+        // Short body: treat as a dropped connection so the next attempt can
+        // Range-resume from the bytes kept on disk.
+        return Err(PullErr::Transient {
+            cause: "connection reset",
+            done: keep_best(done),
+        });
+    }
+    if let Some(tmp) = &staging {
+        if let Err(e) = fs::rename(tmp, part) {
+            let _ = fs::remove_file(tmp);
+            return fatal(format!("Couldn't finish {}: {e}", part.display()));
+        }
     }
     Ok(done)
 }
@@ -2819,6 +2897,25 @@ mod tests {
             NetClass::Transient("connection reset")
         );
         assert_eq!(
+            classify_net("unexpected eof"),
+            NetClass::Transient("connection reset")
+        );
+        assert_eq!(
+            classify_net("An existing connection was forcibly closed by the remote host."),
+            NetClass::Transient("connection reset")
+        );
+        assert_eq!(
+            classify_net("broken pipe"),
+            NetClass::Transient("connection reset")
+        );
+        assert_eq!(
+            classify_io(&std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "reader closed"
+            )),
+            NetClass::Transient("connection reset")
+        );
+        assert_eq!(
             classify_net("https://huggingface.co/x: status code 429"),
             NetClass::Transient("HTTP 429")
         );
@@ -2838,5 +2935,64 @@ mod tests {
             classify_net("Hugging Face lists no checksum for f in r."),
             NetClass::Other
         );
+    }
+
+    #[test]
+    fn ignored_range_on_retry_keeps_the_part_when_the_restart_drops() {
+        // First attempt writes 40 bytes then resets. Retry ignores Range
+        // (start=0) and drops after 10 bytes — the 40-byte `.part` must stay.
+        let dir = tmp("reget-keep");
+        fs::create_dir_all(&dir).unwrap();
+        struct IgnoreRangeThenDrop {
+            opens: Mutex<u32>,
+            body: Vec<u8>,
+            hash: String,
+        }
+        impl Fetch for IgnoreRangeThenDrop {
+            fn open(&self, _url: &str, offset: u64) -> Result<Opened, String> {
+                let n = {
+                    let mut c = self.opens.lock().unwrap();
+                    *c += 1;
+                    *c
+                };
+                let total = Some(self.body.len() as u64);
+                if n == 1 {
+                    // Honor range; cut after 40 bytes with a reset.
+                    let start = offset as usize;
+                    return Ok((
+                        Box::new(Broken(Cursor::new(self.body[start..40].to_vec()))),
+                        offset,
+                        total,
+                    ));
+                }
+                // Ignore range: always start at 0, then reset after 10 bytes.
+                Ok((
+                    Box::new(Broken(Cursor::new(self.body[..10].to_vec()))),
+                    0,
+                    total,
+                ))
+            }
+            fn sha256(&self, _: &str, _: &str) -> Result<String, String> {
+                Ok(self.hash.clone())
+            }
+        }
+        let body = BODY.to_vec();
+        let srv = IgnoreRangeThenDrop {
+            opens: Mutex::new(0),
+            hash: sha(&body),
+            body,
+        };
+        let out = download(&dir, &model(), &srv, &Control::default(), &mut |_| {});
+        assert_eq!(
+            out,
+            Outcome::Failed {
+                step: Step::Download,
+                why: download_gave_up("Test Model", "connection reset"),
+            }
+        );
+        assert_eq!(partial_bytes(&dir, &model()), Some(40));
+        assert_eq!(*srv.opens.lock().unwrap(), DOWNLOAD_ATTEMPTS);
+        assert!(!dir.join("test.gguf.part.reget").exists());
+        let _ = fs::remove_dir_all(dir);
     }
 }
