@@ -1860,7 +1860,8 @@ mod tests {
     #[test]
     fn a_hostile_gguf_is_quarantined_and_never_installed() {
         let mut hostile = BODY.to_vec();
-        hostile.extend_from_slice(&[0xAA; 16]);
+        // BODY is 69 bytes (mod 32 = 5); alignment padding allows 27.
+        hostile.extend_from_slice(&[0xAA; 28]);
         let hostile: &'static [u8] = hostile.leak();
         let m = LocalModel {
             sha256: sha(hostile).leak(),
@@ -1892,7 +1893,7 @@ mod tests {
             out,
             Outcome::Failed {
                 step: Step::Verify,
-                why: "Blocked: 16 bytes sit after the last tensor.".into(),
+                why: "Blocked: 28 bytes sit after the last tensor.".into(),
             }
         );
         assert!(!dir.join("test.gguf").exists());

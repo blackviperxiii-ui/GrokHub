@@ -2318,12 +2318,13 @@ fn spawn_refuses_and_quarantines_hostile_non_catalog_gguf() {
     gguf.extend_from_slice(&8u32.to_le_bytes());
     gguf.extend_from_slice(&("llama".len() as u64).to_le_bytes());
     gguf.extend_from_slice(b"llama");
-    gguf.extend_from_slice(&[0xAB; 8]);
+    // Header ends at 69 bytes (mod 32 = 5); alignment padding allows 27.
+    gguf.extend_from_slice(&[0xAB; 28]);
     let model = dir.join("evil-non-catalog.gguf");
     std::fs::write(&model, &gguf).unwrap();
 
     let err = spawn_llama(&bin, &model, "127.0.0.1", 8080, "tok", None, false, false).unwrap_err();
-    assert_eq!(err, "Blocked: 8 bytes sit after the last tensor.");
+    assert_eq!(err, "Blocked: 28 bytes sit after the last tensor.");
     assert!(!model.exists());
     assert!(dir.join("quarantine/evil-non-catalog.gguf").exists());
     let _ = std::fs::remove_dir_all(&dir);
