@@ -4916,14 +4916,6 @@ span.chip.quiet {
 .quick-chips {
   --quick-chips-row: 36px;
   display: flex;
-  flex-wrap: nowrap;
-  gap: 8px;
-  overflow-x: auto;
-  position: relative;
-  scrollbar-width: none;
-  padding-inline-end: 24px;
-  mask-image: linear-gradient(to right, black calc(100% - 24px), transparent);
-
   justify-content: center;
   align-items: center;
   margin: 0;
@@ -4966,12 +4958,6 @@ span.chip.quiet {
   gap: 8px;
   position: relative;
   max-width: 100%;
-}
-
-.quick-chip-item {
-  display: inline-flex;
-  flex: none;
-  align-items: stretch;
 }
 
 .quick-chip-item {
@@ -11811,9 +11797,6 @@ fieldset.channel label {
 
   .settings-page.page-shell .settings-nav {
     flex-direction: row;
-    flex-wrap: nowrap;
-    overflow-x: auto;
-
     flex-wrap: wrap;
     overflow-x: hidden;
     padding-bottom: 4px;
@@ -12631,14 +12614,6 @@ fieldset.channel label {
   }
 }
 
-@media (hover: hover) and (pointer: fine) {
-  .pills button.pill:hover:not(:disabled) {
-    border-color: var(--red);
-    background: var(--hover);
-    box-shadow: var(--red-glow);
-  }
-}
-
 .pills button.pill:focus-visible {
   border-color: var(--red);
   background: var(--hover);
@@ -12674,21 +12649,6 @@ fieldset.channel label {
     border-color: var(--border);
     background: var(--panel);
   }
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .activity-toggle:hover:not(:disabled),
-  .notice-toggle:hover:not(:disabled),
-  .palette-open:hover:not(:disabled) {
-    border-color: var(--red);
-    background: var(--hover);
-    color: var(--text);
-  }
-}
-
-
-
-  background: color-mix(in srgb, var(--panel) 78%, transparent);
 }
 
 @media (hover: hover) and (pointer: fine) {
@@ -12816,13 +12776,6 @@ fieldset.channel label {
   outline-offset: 2px;
 }
 
-/* Chat Tabs & Hangout segmented control */
-.chat-tabs {
-  border-bottom-color: color-mix(in srgb, var(--border) 60%, transparent);
-
-  outline-offset: 2px;
-}
-
 /* Chat Tabs control */
 .chat-tab:not([aria-selected="true"]) {
   border-color: transparent;
@@ -12842,33 +12795,6 @@ fieldset.channel label {
   border-color: color-mix(in srgb, var(--red) 45%, transparent);
   font-weight: 600;
 }
-
-.hangout-modes {
-  display: inline-flex;
-  gap: 2px;
-  padding: 2px;
-  border-radius: var(--radius-sm);
-  background: var(--panel);
-  border: 1px solid color-mix(in srgb, var(--border) 80%, transparent);
-}
-
-.hangout-mode {
-  min-width: 60px;
-  min-height: 28px;
-  height: auto;
-  border-color: transparent;
-  border-radius: var(--radius-xs);
-  font-size: var(--font-caption);
-  font-weight: 600;
-  letter-spacing: 0.06em;
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .hangout-mode:not([aria-pressed="true"]):hover:not(:disabled) {
-    border-color: transparent;
-    background: var(--hover);
-    color: var(--text);
-  }
 
 :root[data-theme="light"] .chat-tab[aria-selected="true"] {
   background: color-mix(in srgb, var(--red) 10%, var(--panel));
@@ -13373,28 +13299,7 @@ fieldset.channel label {
   }
 }
 
-@media (forced-colors: active) {
-  :is(button, a[href], summary, input, textarea, select, [tabindex]):focus-visible {
-    outline: 2px solid Highlight;
-    outline-offset: 2px;
-  }
 
-  .rail button[aria-current="page"],
-  .settings-tabs button[aria-pressed="true"],
-  .settings-nav button[aria-pressed="true"],
-  .chat-tab[aria-selected="true"],
-  .pulse-head .switch button[aria-pressed="true"],
-  .switch button[aria-pressed="true"],
-  .dock-tab[data-active],
-  .palette li[aria-selected="true"],
-  .slash-row[aria-selected="true"],
-  .chip[aria-pressed="true"],
-  .code-file[aria-pressed="true"],
-  .code-skill[aria-pressed="true"] {
-    border-color: Highlight;
-    outline: 2px solid Highlight;
-    outline-offset: -2px;
-  }
 
 
 /* Phones, narrow panes, and 200%-zoomed desktop windows: the brand, spacer,
@@ -13483,12 +13388,6 @@ fieldset.channel label {
 
   .toggle-thumb,
   label.switch input[type="checkbox"][role="switch"]::after {
-
-  .toggle {
-    border: 2px solid ButtonText;
-  }
-
-  .toggle-thumb {
     background: ButtonText;
     border: 1px solid ButtonText;
   }
@@ -13519,16 +13418,6 @@ fieldset.channel label {
   .badge.rule-deny {
     border-color: ButtonText;
     color: ButtonText;
-  }
-
-
-  .toggle[aria-checked="true"] {
-    background: Highlight;
-    border-color: Highlight;
-  }
-
-  .toggle[aria-checked="true"] .toggle-thumb {
-    background: HighlightText;
   }
 
   .xp-track,
