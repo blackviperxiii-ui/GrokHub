@@ -5,7 +5,7 @@
 # exact form, so keep notes in `note`, not in comments.
 
 schema = 1
-updated = "2026-11-26"
+updated = "2026-12-08"
 
 [[model]]
 key = "grok-4.7"
@@ -354,11 +354,11 @@ tier = "paid"
 intelligence = 32
 roles = ["bulk", "cheap", "long_context"]
 caps = { chat = 75, code = 80, tools = 80, reasoning = 75, long_context = 100 }
-prompt = 1_500
-cached = 30
-completion = 6_000
+prompt = 200
+cached = 10
+completion = 2_000
 context = 1_048_576
-max_output = 393_216
+max_output = 384_000
 input = ["text", "image"]
 output = ["text"]
 tools = true
@@ -367,7 +367,7 @@ reasoning = true
 moderated = false
 hosts = 40
 source = "openrouter.ai/api/v1/models + Artificial Analysis Intelligence Index v5.0.1"
-verified = "2026-11-26"
+verified = "2026-12-08"
 estimate = ["caps", "hosts"]
 
 [[model]]
@@ -378,11 +378,11 @@ tier = "paid"
 intelligence = 27
 roles = ["cheap_code"]
 caps = { chat = 70, code = 80, tools = 75, reasoning = 70 }
-prompt = 1_500
+prompt = 399
 cached = 300
-completion = 5_000
+completion = 784
 context = 1_048_576
-max_output = 943_717
+max_output = 131_072
 input = ["text", "image", "video"]
 output = ["text"]
 tools = true
@@ -390,7 +390,7 @@ structured = true
 reasoning = true
 moderated = false
 source = "openrouter.ai/api/v1/models + Artificial Analysis Intelligence Index v5.0.1"
-verified = "2026-11-26"
+verified = "2026-12-08"
 estimate = ["caps"]
 
 [[model]]
@@ -400,7 +400,7 @@ provider = "openrouter"
 tier = "paid"
 intelligence = 31
 caps = { chat = 72, code = 78, tools = 75, reasoning = 72 }
-prompt = 699
+prompt = 697
 cached = 689
 completion = 14_000
 context = 1_048_576
@@ -412,7 +412,7 @@ structured = true
 reasoning = true
 moderated = false
 source = "openrouter.ai/api/v1/models + Artificial Analysis Intelligence Index v5.0.1"
-verified = "2026-11-26"
+verified = "2026-12-08"
 estimate = ["caps"]
 
 [[model]]
@@ -588,10 +588,10 @@ tier = "frontier"
 intelligence = 50
 roles = ["documents", "vision", "long_context"]
 caps = { chat = 90, code = 85, tools = 85, reasoning = 90, long_context = 100, vision = 97 }
-prompt = 20_000
-cached = 1_000
-cache_write = 1_875
-completion = 100_000
+prompt = 40_000
+cached = 2_000
+cache_write = 3_750
+completion = 200_000
 context = 1_048_576
 max_output = 943_718
 input = ["audio", "file", "image", "text", "video"]
@@ -601,7 +601,7 @@ structured = true
 reasoning = true
 moderated = false
 source = "openrouter.ai/api/v1/models + Artificial Analysis Intelligence Index v5.0.1"
-verified = "2026-11-26"
+verified = "2026-12-08"
 estimate = ["caps"]
 
 [[model]]
@@ -611,10 +611,10 @@ provider = "openrouter"
 tier = "frontier"
 intelligence = 60
 caps = { chat = 92, code = 90, tools = 88, reasoning = 93, long_context = 100, vision = 97 }
-prompt = 20_000
-cached = 1_000
-cache_write = 1_875
-completion = 100_000
+prompt = 40_000
+cached = 2_000
+cache_write = 3_750
+completion = 200_000
 context = 1_048_576
 max_output = 943_718
 input = ["audio", "file", "image", "text", "video"]
@@ -624,7 +624,7 @@ structured = true
 reasoning = true
 moderated = false
 source = "openrouter.ai/api/v1/models + Artificial Analysis Intelligence Index v5.0.1"
-verified = "2026-11-26"
+verified = "2026-12-08"
 estimate = ["caps"]
 
 [[model]]
@@ -635,9 +635,9 @@ tier = "paid"
 intelligence = 46
 roles = ["long_code"]
 caps = { chat = 85, code = 93, tools = 90, reasoning = 90, long_context = 95 }
-prompt = 2_403
-cached = 2_000
-completion = 84_023
+prompt = 2_530
+cached = 1_800
+completion = 81_000
 context = 1_048_576
 max_output = 943_718
 input = ["text", "image", "video"]
@@ -647,7 +647,7 @@ structured = true
 reasoning = true
 moderated = false
 source = "openrouter.ai/api/v1/models + Artificial Analysis Intelligence Index v5.0.1"
-verified = "2026-11-26"
+verified = "2026-12-08"
 estimate = ["caps"]
 
 [[model]]
@@ -848,6 +848,7 @@ hosts = 1
 probation = true
 source = "openrouter.ai/api/v1/models"
 verified = "2026-11-26"
+gone_since = "2026-12-08"
 note = "Reasoning can't be turned off."
 
 [[model]]
@@ -908,6 +909,7 @@ probation = true
 source = "openrouter.ai/api/v1/models"
 verified = "2026-11-26"
 estimate = ["caps"]
+gone_since = "2026-12-08"
 
 [[model]]
 key = "stealth/crouton-alpha:free"
@@ -1051,6 +1053,7 @@ hosts = 1
 probation = true
 source = "openrouter.ai/api/v1/models"
 verified = "2026-11-26"
+gone_since = "2026-12-08"
 note = "Added by the weekly updater; on a tryout until the router has measured it."
 
 [[model]]
@@ -1073,4 +1076,70 @@ hosts = 1
 probation = true
 source = "openrouter.ai/api/v1/models"
 verified = "2026-11-26"
+note = "Added by the weekly updater; on a tryout until the router has measured it."
+
+[[model]]
+key = "recursive/flint-v1.1:free"
+name = "Recursive: Flint 1.1 (free)"
+provider = "openrouter"
+tier = "free"
+roles = ["probation"]
+prompt = 0
+completion = 0
+context = 262_144
+max_output = 235_929
+input = ["text"]
+output = ["text"]
+tools = true
+structured = true
+reasoning = true
+moderated = false
+hosts = 1
+probation = true
+source = "openrouter.ai/api/v1/models"
+verified = "2026-12-08"
+note = "Added by the weekly updater; on a tryout until the router has measured it."
+
+[[model]]
+key = "scaledown/toolcall:free"
+name = "ScaleDown: Toolcall (free)"
+provider = "openrouter"
+tier = "free"
+roles = ["probation"]
+prompt = 0
+completion = 0
+context = 1_000_000
+max_output = 900_000
+input = ["text"]
+output = ["text"]
+tools = true
+structured = false
+reasoning = false
+moderated = false
+hosts = 1
+probation = true
+source = "openrouter.ai/api/v1/models"
+verified = "2026-12-08"
+note = "Added by the weekly updater; on a tryout until the router has measured it."
+
+[[model]]
+key = "~recursive/flint-latest:free"
+name = "Recursive: Flint Latest (free)"
+provider = "openrouter"
+tier = "free"
+roles = ["probation"]
+prompt = 0
+completion = 0
+context = 262_144
+max_output = 235_929
+input = ["text"]
+output = ["text"]
+tools = true
+structured = true
+reasoning = true
+moderated = false
+hosts = 1
+probation = true
+source = "openrouter.ai/api/v1/models"
+verified = "2026-12-08"
 note = "Added by the weekly updater; on a tryout until the router has measured it."
