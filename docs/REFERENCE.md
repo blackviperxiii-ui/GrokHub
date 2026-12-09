@@ -76,7 +76,7 @@ Config and memory: `~/.config/NyxAgent` (migrated from `~/.config/GrokHub`; `app
 
 ## Channels: stable and beta
 
-There are two channels. **Stable** is `main`, where releases are cut. **Beta** is the `beta` branch, where new features and fixes land first. Every merge into `beta` publishes a pre-release named `v<version>-beta.<N>` with the same Linux and Windows files and `SHA256SUMS` as a release, so the beta updater can take it right away; a nightly build (about 3 AM Central, skipped when nothing new landed) backs it up.
+There are two channels. **Stable** is `main`, where releases are cut. **Beta** is the `beta` branch, where new features and fixes land first. A beta pre-release named `v<version>-beta.<N>`, with the same Linux and Windows files and `SHA256SUMS` as a release, is published on request by running the Release workflow by hand on `beta`, or by the nightly build (about 3 AM Central, skipped when nothing new landed), so the beta updater can take it. Merges into `beta` don't publish one on their own.
 
 **In the app**, pick **Stable** or **Beta** in Settings → About → **Updates**. The choice is saved at once. **Check now** then finds that channel's newest build (Beta takes the newest pre-release by build time, Stable the latest release), and on a channel switch it offers that build even when its version is lower than the one running.
 
@@ -222,7 +222,7 @@ Pair code `ABC-234`. Devices paints a real LAN IPv4 (`http://192.168.x.x:18766`)
 | `~/.config/NyxAgent` | Linux user data (`app.json`, `projects.json`, `secrets.json`, memory) |
 | `%APPDATA%\NyxAgent` | Windows user data |
 
-Release builds come from `.github/workflows/release.yml`, which runs `tauri build` and names the bundles with `scripts/name-shell-bundles.sh`: the Linux AppImage and `.deb`, the Windows NSIS installer `Nyx-Agent-Setup-<version>.exe`, and, on tags and nightly builds, the macOS `.dmg`. A `vX.Y.Z` tag publishes them as a release; each push to `beta`, the nightly beta build and a `vX.Y.Z-beta.N` tag publish them as a pre-release named `v<version>-beta.<N>`, as described under the two channels above.
+Release builds come from `.github/workflows/release.yml`, which runs `tauri build` and names the bundles with `scripts/name-shell-bundles.sh`: the Linux AppImage and `.deb`, the Windows NSIS installer `Nyx-Agent-Setup-<version>.exe`, and, on tags and nightly builds, the macOS `.dmg`. A `vX.Y.Z` tag publishes them as a release; a manual Release run on `beta`, the nightly beta build and a `vX.Y.Z-beta.N` tag publish them as a pre-release named `v<version>-beta.<N>`, as described under the two channels above.
 
 Every release and pre-release also carries `SHA256SUMS` (the SHA-256 of each file) and `SHA256SUMS.minisig`, a [minisign](https://jedisct1.github.io/minisign/) signature of it. The public key is [`packaging/minisign.pub`](../packaging/minisign.pub); the private key exists only as the `MINISIGN_SECRET_KEY` Actions secret. To check a download by hand:
 

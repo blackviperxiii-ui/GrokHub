@@ -1,0 +1,1 @@
+- CI: merges into `beta` no longer start a Release run. Beta pre-releases (`vX.Y.Z-beta.N`) come from running Release by hand on `beta`, or from the nightly; `v*` tags still release as before.
