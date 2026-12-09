@@ -1,0 +1,1 @@
+- Local AI: register the model-load progress listener once, so each load event updates the progress step once.

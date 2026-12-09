@@ -37,16 +37,31 @@ const api = vi.hoisted(() => ({
     drafterEvents.push(cb);
     return () => undefined;
   }),
-  onLocalModelLoad: vi.fn(async (cb: (event: LocalModelLoadEvent) => void) => {
-    modelLoadEvents.push(cb);
-    return () => undefined;
-  }),
+  onLocalModelLoad: vi.fn<(cb: (event: LocalModelLoadEvent) => void) => Promise<() => void>>(),
 }));
 
 /** The listeners the panel registered, so a test can play a backend event. */
 const engineEvents = vi.hoisted(() => [] as ((event: LocalEngineEvent) => void)[]);
 const drafterEvents = vi.hoisted(() => [] as ((event: LocalDrafterEvent) => void)[]);
 const modelLoadEvents = vi.hoisted(() => [] as ((event: LocalModelLoadEvent) => void)[]);
+/** How many times a registered model-load listener received an event. */
+const modelLoadDeliveries = vi.hoisted(() => ({ count: 0 }));
+
+/**
+ * Stand-in for the Tauri event subscription: records the listener, counts each
+ * delivery to it, and drops it again when the returned unlisten runs.
+ */
+async function trackModelLoadListener(cb: (event: LocalModelLoadEvent) => void) {
+  const listener = (event: LocalModelLoadEvent) => {
+    modelLoadDeliveries.count += 1;
+    cb(event);
+  };
+  modelLoadEvents.push(listener);
+  return () => {
+    const at = modelLoadEvents.indexOf(listener);
+    if (at >= 0) modelLoadEvents.splice(at, 1);
+  };
+}
 
 function engineEvent(event: LocalEngineEvent) {
   act(() => {
@@ -325,10 +340,8 @@ describe("LocalAi", () => {
     engineEvents.length = 0;
     drafterEvents.length = 0;
     modelLoadEvents.length = 0;
-    api.onLocalModelLoad.mockImplementation(async (cb: (event: LocalModelLoadEvent) => void) => {
-      modelLoadEvents.push(cb);
-      return () => undefined;
-    });
+    modelLoadDeliveries.count = 0;
+    api.onLocalModelLoad.mockImplementation(trackModelLoadListener);
   });
 
   // Auto is the default; the Local model selector lists installed choices.
@@ -1267,5 +1280,26 @@ describe("LocalAi", () => {
       "Local: Gemma 4 12B (pending)",
     );
     expect(screen.queryByText(/is loaded and replaces online models/)).toBeNull();
+  });
+
+  it("registers the model-load listener once, so an event reaches it once, and removes it on unmount", async () => {
+    api.getLocalAi.mockResolvedValue(PROFILES["16 GB GPU"]);
+
+    const { unmount } = render(<LocalAi />);
+    await screen.findByRole("combobox", { name: "Local model" });
+    await waitFor(() => expect(api.onLocalModelLoad).toHaveBeenCalledTimes(1));
+    expect(modelLoadEvents).toHaveLength(1);
+
+    modelLoadEvent({ phase: "loading", model: "Gemma 4 12B", label: "Loading Gemma 4 12B" });
+    expect(modelLoadDeliveries.count).toBe(1);
+    expect(
+      screen.getByText("Loading Gemma 4 12B…", { selector: ".local-preferred-loading" }),
+    ).toBeInTheDocument();
+
+    unmount();
+    expect(modelLoadEvents).toHaveLength(0);
+
+    modelLoadEvent({ phase: "idle", model: "", label: "" });
+    expect(modelLoadDeliveries.count).toBe(1);
   });
 });
