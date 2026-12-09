@@ -1,1 +1,0 @@
-- UI: shared page error card reports crashes locally and offers Reload; delayed Loading fallback avoids a flash.

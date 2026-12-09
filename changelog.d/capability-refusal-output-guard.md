@@ -1,1 +1,0 @@
-- Catch a final reply that says it can't / has no access when a tool or route existed, and re-prompt once with the tool index (hard-limit refusals stay).

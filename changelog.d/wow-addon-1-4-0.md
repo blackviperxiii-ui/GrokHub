@@ -1,1 +1,0 @@
-- WoW addon 1.4.0: TOC covers live Retail 12.1.7 / xPTR 12.2.0 and Classic flavors; auto-installs into each detected install and asks for /reload.

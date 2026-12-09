@@ -1,1 +1,0 @@
-- Model downloads show size before they start, a bytes-and-percent progress bar, and Cancel that stops the download and removes the partial file.

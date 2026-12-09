@@ -1,1 +1,0 @@
-- Chat, voice, the desktop companion, remote sessions and routines can read, search and edit the user's files (read_file, list_dir, grep, glob, write, search_replace) by full path, with the same gate, backups and Undo as a Code session. Repo tools stay in Code sessions, and their refusal now says what Chat can do instead of pointing at the Code tab.

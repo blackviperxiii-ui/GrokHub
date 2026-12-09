@@ -1,1 +1,0 @@
-- macOS repair: diagnose plans and repair_apply / repair_undo match Linux and Windows (ApplyRun, AutoBackup, Undo), with osascript elevation.

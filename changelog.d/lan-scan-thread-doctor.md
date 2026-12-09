@@ -1,1 +1,0 @@
-- Read-only Matter/Thread LAN mDNS scan and Thread reachability doctor (suggest-only; no network changes).

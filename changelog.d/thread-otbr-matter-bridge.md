@@ -1,1 +1,0 @@
-- Thread OTBR & optional Matter bridge: detect USB Thread RCPs (`10C4:EA60` ZBT-1/SkyConnect, ZBT-2, Nordic nRF52840) with Spinel probe, per-OS OTBR path (Linux systemd unit + `460800` defaults, macOS LaunchDaemon offer, Windows Google/Apple/WSL2/Raspberry Pi guidance), and an opt-in Matter bridge with QR pairing that forwards external writes without physical-security prompts.

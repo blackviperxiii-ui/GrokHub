@@ -1,1 +1,0 @@
-- Library: gate Creations and Artifacts image loading with pagination (60 items + Show more), `IntersectionObserver`, cached ~256 px thumbnails, and a bounded artifact scan.

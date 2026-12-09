@@ -1,1 +1,0 @@
-- Command palette: fuzzy fallback via match-sorter, with exact and synonym hits ranked first.

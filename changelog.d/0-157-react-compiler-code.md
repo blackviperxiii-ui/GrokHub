@@ -1,1 +1,0 @@
-- UI: compile the Code tab with the React Compiler so Ship stays put while the agent window flips busy, after rewriting `finally` bailouts that blocked the compiler.

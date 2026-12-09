@@ -1,1 +1,0 @@
-- Chat announces question and Needs-you cards in a polite live region for screen readers.

@@ -1,1 +1,0 @@
-- Local AI Download models: move Best lineup for this PC to the top with one role per line, fix the stray double period, and show Lineup up to date when everything is already downloaded.

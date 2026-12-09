@@ -2,12 +2,12 @@
 
 Nyx Agent is built with Tauri (`nyx-agent`) and ships with its LAN hub (`nyx-hub`). No Electron. The cross-platform plan is in [`docs/cross-platform/README.md`](cross-platform/README.md). One repo, one `main`, one version.
 
-**v3.11.0** — The Nyx Agent look: one brand file names the app and its companion, Nyx becomes the default personality for new installs, Ops Dark, OLED Black and Soft Charcoal themes arrive, Nyx Agent's chat home gets a dock, Pulse reflows from side-by-side to one column and can follow your Steam library's game news, and the shell gets an Activity Dock for running chats, approvals and automation runs.
+**v3.12.0** — The Nyx Agent look: one brand file names the app and its companion, Nyx becomes the default personality for new installs, Ops Dark, OLED Black and Soft Charcoal themes arrive, Nyx Agent's chat home gets a dock, Pulse reflows from side-by-side to one column and can follow your Steam library's game news, and the shell gets an Activity Dock for running chats, approvals and automation runs.
 
 | Platform | Artifact | Latest |
 |----------|----------|--------|
-| **Linux** (x86_64) | `nyx-agent-v*-linux-amd64.AppImage`, `.deb`, Arch recipe in [`packaging/aur/`](../packaging/aur/) | **v3.11.0** |
-| **Windows** (x86_64) | `Nyx-Agent-Setup-*.exe` | **v3.11.0** |
+| **Linux** (x86_64) | `nyx-agent-v*-linux-amd64.AppImage`, `.deb`, Arch recipe in [`packaging/aur/`](../packaging/aur/) | **v3.12.0** |
+| **Windows** (x86_64) | `Nyx-Agent-Setup-*.exe` | **v3.12.0** |
 
 Windows vs Linux in Nyx Agent is `cfg(windows)` / `cfg(unix)`. The older [GrokHub-Windows](https://github.com/blackviperxiii-ui/GrokHub-Windows) fork is an archive source — new Nyx Agent work lands here.
 

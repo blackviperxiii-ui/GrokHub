@@ -1,1 +1,0 @@
-- UI: first-run stays one welcome with an auto-picked local helper; the left rail defaults to Core and You, with More for Work, Make and PC (palette still reaches every page).

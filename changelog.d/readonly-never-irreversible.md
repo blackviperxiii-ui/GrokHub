@@ -1,1 +1,0 @@
-- Shell reads (`winget list`/`show`/`search`, `Get-*`, `dir`/`ls`, query) with `outside_sandbox` stay soft: never Irreversible OS, AutoBackup, or auto-restore; install/uninstall still AutoBackup.

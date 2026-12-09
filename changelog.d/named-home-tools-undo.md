@@ -1,1 +1,0 @@
-- Named smart-home tools (`home_list_devices`, set power/level/color/temperature, close cover, arm, run scene) with hard class from the tool name and device map, device undo via `ChangeKind::Device`, and lock/alarm PIN in the keychain.

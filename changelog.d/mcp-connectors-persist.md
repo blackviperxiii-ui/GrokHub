@@ -1,1 +1,0 @@
-- MCP connectors keep their live connected status when you leave the MCPs & Connectors page and across app restarts; the page only reads status and never closes clients on unmount.

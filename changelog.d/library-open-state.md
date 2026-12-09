@@ -1,1 +1,0 @@
-- Library: open Creations and Artifacts Lightbox immediately in a loading state, clear with a friendly dismissible error on failure, and retry on each click.
