@@ -16,7 +16,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use nyx_core::release_verify::{
-    download_url_ok, parse_releases, pick_release, releases_api, Release, RELEASE_PUBKEY,
+    download_url_ok, find_release_from_apis, releases_apis, Release, RELEASE_PUBKEY,
 };
 use nyx_core::{Channel, CHANNEL_BETA_SINCE, CHANNEL_RECEIPT};
 use semver::Version;
@@ -239,39 +239,45 @@ pub fn updater_pubkey() -> Option<String> {
 }
 
 /// The newest release on `channel`, read from GitHub behind the egress guard.
+/// Tries GrokHub first, then Nyx-Agent, so updates survive the repo rename.
 pub fn find_release(config_dir: &Path, channel: Channel) -> Result<Release, String> {
-    let url = releases_api(channel);
-    nyx_agent::harness::guard_quiet(
-        config_dir,
-        &nyx_agent::harness::EgressReq::new(url, &[]),
-    )?;
-    let agent = nyx_core::http::agent(nyx_core::http::Opts {
-        connect: Duration::from_secs(20),
-        overall: Some(Duration::from_secs(60)),
-        public_only: true,
-        ..Default::default()
-    });
-    let resp = agent
-        .get(url)
-        .header("user-agent", nyx_agent::USER_AGENT)
-        .header("accept", "application/vnd.github+json")
-        .call()
-        .map_err(|e| match e.status() {
-            Some(code) => format!("GitHub answered HTTP {code}"),
-            None => "couldn't reach GitHub".to_string(),
-        })?;
-    let mut body = Vec::new();
-    resp.into_reader()
-        .take(LIST_CAP + 1)
-        .read_to_end(&mut body)
-        .map_err(|e| e.to_string())?;
-    if body.len() as u64 > LIST_CAP {
-        return Err("the release list is too large".into());
-    }
-    let releases = parse_releases(&String::from_utf8_lossy(&body));
-    pick_release(&releases, channel)
-        .cloned()
-        .ok_or_else(|| format!("no {} release yet", channel.as_str()))
+    let urls = releases_apis(channel);
+    find_release_from_apis(channel, &urls, |url| {
+        nyx_agent::harness::guard_quiet(
+            config_dir,
+            &nyx_agent::harness::EgressReq::new(url, &[]),
+        )?;
+        // Do not follow redirects: try the next repo name instead.
+        let agent = nyx_core::http::agent(nyx_core::http::Opts {
+            connect: Duration::from_secs(20),
+            overall: Some(Duration::from_secs(60)),
+            public_only: true,
+            redirects: 0,
+            ..Default::default()
+        });
+        let resp = agent
+            .get(url)
+            .header("user-agent", nyx_agent::USER_AGENT)
+            .header("accept", "application/vnd.github+json")
+            .call()
+            .map_err(|e| match e.status() {
+                Some(code) => format!("HTTP {code}"),
+                None => "couldn't reach GitHub".to_string(),
+            })?;
+        let status = resp.status();
+        if !(200..300).contains(&status) {
+            return Err(format!("HTTP {status}"));
+        }
+        let mut body = Vec::new();
+        resp.into_reader()
+            .take(LIST_CAP + 1)
+            .read_to_end(&mut body)
+            .map_err(|e| e.to_string())?;
+        if body.len() as u64 > LIST_CAP {
+            return Err("the release list is too large".into());
+        }
+        Ok(String::from_utf8_lossy(&body).into_owned())
+    })
 }
 
 /// What Settings → About → Updates shows.
