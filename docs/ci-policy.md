@@ -48,16 +48,18 @@ The `changes` job looks up the cache key `ci-nightly-green-<beta sha>`. If the k
 
 ## release.yml
 
-| Job | Beta | Tag | Nightly | Manual on `beta` |
-|---|---|---|---|---|
-| `plan` | yes | yes | yes | yes |
-| `shell bundles` | ubuntu, windows; cached | 3 OS | 3 OS ⁷ | 3 OS, cached |
-| `publish` | `vX.Y.Z-beta.N` pre-release | release (Latest only for `vX.Y.Z`) | pre-release ⁷ | pre-release |
+Beta builds are on request only: a push to `beta` no longer starts release.yml. Run it by hand on `beta` (Actions → Release → Run workflow), or let the nightly dispatch it, to publish a `vX.Y.Z-beta.N` pre-release. `v*` tags still release as before.
+
+| Job | Tag | Nightly | Manual on `beta` |
+|---|---|---|---|
+| `plan` | yes | yes | yes |
+| `shell bundles` | 3 OS | 3 OS ⁷ | 3 OS, cached |
+| `publish` | release (Latest only for `vX.Y.Z`) | pre-release ⁷ | pre-release |
 
 7. The nightly skips everything after `plan` when `vX.Y.Z-beta.N` already exists, which means nothing new landed on `beta`.
 
 - Rust caches (`shell-<os>`) are used only on the `beta` ref, the nightly included. Tags build cold.
-- A beta build that has started finishes and publishes; only the newest waiting push builds next. Tag runs never cancel.
+- A beta build that has started finishes and publishes; only the newest waiting run builds next. Tag runs never cancel.
 - A tag builds only when it is `v<VERSION>` or `v<VERSION>-beta.N` for the tagged commit. `plan` runs `scripts/release-tag-check.sh` before any build or signing, and the `guards` job fails when that call is missing or is not the first command for a tag (`scripts/ci-guards.sh`).
 - `publish` downloads only the `shell-*` artifacts.
 - Windows and macOS ignore letter case in file names, and Linux CI doesn't. The `guards` job fails when two tracked names in one folder (files, folders or links) or two JS/TS import names differ only by case, because a Windows checkout keeps only one of them and the Windows `ui` build would load the wrong file (`scripts/ci-guards.sh`). An import name counts `games/index.tsx` as `games` too.

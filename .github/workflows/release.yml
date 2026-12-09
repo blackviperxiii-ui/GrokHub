@@ -1,16 +1,14 @@
 name: Release
 
 # A stable `vX.Y.Z` tag publishes Latest. A `vX.Y.Z-beta.N` tag publishes a
-# GitHub pre-release (never Latest) with the same assets. Every push to
-# `beta` (each merge), a manual run on `beta` and the nightly (~3 AM
-# America/Chicago; nightly.yml dispatches this workflow on beta with
-# nightly=true) publish `vX.Y.Z-beta.N` from beta (N = commits since the
-# newest stable tag), so the beta updater sees each merge. A newer beta push
-# cancels a build still running; the nightly skips when that tag already
-# exists. Merges made with github.token start no push runs, so auto-merge needs
-# AUTO_MERGE_TOKEN (see auto-merge.yml) for its merges to publish.
+# GitHub pre-release (never Latest) with the same assets. Beta builds are on
+# request: a manual run on `beta` and the nightly (~3 AM America/Chicago;
+# nightly.yml dispatches this workflow on beta with nightly=true) publish
+# `vX.Y.Z-beta.N` from beta (N = commits since the newest stable tag). Merges
+# into `beta` no longer start a Release run. The nightly skips when that tag
+# already exists.
 # Each release carries the Tauri shell's bundles (Linux and Windows; macOS
-# on tags, the nightly and manual runs, not on beta pushes), `SHA256SUMS`, and
+# on tags, the nightly and manual runs), `SHA256SUMS`, and
 # `SHA256SUMS.minisig` (minisign via `MINISIGN_SECRET_KEY`). The public key is
 # `packaging/minisign.pub`; the updater refuses unverified assets.
 
@@ -18,9 +16,8 @@ on:
   push:
     tags:
       - "v*"
-    # Runs from beta's own copy of this file, so it works before main has it.
-    branches:
-      - beta
+  # Beta pre-releases: run this by hand on `beta` (or let nightly.yml dispatch
+  # it). Merges into `beta` no longer start a Release run.
   workflow_dispatch:
     inputs:
       nightly:
@@ -42,7 +39,7 @@ concurrency:
 jobs:
   # Decides whether to build. A tag builds only when it is v<VERSION> or
   # v<VERSION>-beta.N for the tagged commit. Beta pre-releases come from a
-  # push to beta, the nightly or a manual run on beta; the nightly skips when
+  # nightly or a manual run on beta; the nightly skips when
   # vX.Y.Z-beta.N already exists (no new beta commits since the last one).
   # Manual runs on other branches skip. Later jobs check out github.sha, the
   # commit that started the run, so a beta push mid-run can't change what ships.
