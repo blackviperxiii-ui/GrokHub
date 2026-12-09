@@ -1,1 +1,0 @@
-- Fleet: persist paired peers with OS keychain identity keys and hashed tokens, auto-reconnect across restarts/wake/network changes with backoff+jitter, add fast heartbeat liveness and identity re-resolution over LAN mDNS/Tailscale/Cloudflare, and add quiet status dots, explicit unpair, and an optional background link service.

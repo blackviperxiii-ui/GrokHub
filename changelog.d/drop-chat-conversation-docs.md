@@ -1,1 +1,0 @@
-- Docs match find-a-way Chat: drop "conversation only" and leftover Code-tab redirect wording from the reference, compass and chat-tool-scope note now that file tools and git-write-only shell scope ship.

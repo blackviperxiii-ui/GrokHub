@@ -1,1 +1,0 @@
-- UI: compile chat UserBubble and AssistantBubble with the React Compiler so a prior reply's Markdown does not redraw when the next turn goes busy.

@@ -1,1 +1,0 @@
-- Web search: free fallbacks beyond DuckDuckGo (Brave, Startpage, Mojeek, Bing, public SearXNG), no identical dead retries, knowledge-labeled answers when search is down, and stall "Blocked after… Tell the user…" harness text never renders in chat.

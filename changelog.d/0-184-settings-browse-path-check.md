@@ -1,1 +1,0 @@
-- Added `Browse` folder picker buttons and inline path validation before saving in Settings (`Defaults` and `Your PC` folders).

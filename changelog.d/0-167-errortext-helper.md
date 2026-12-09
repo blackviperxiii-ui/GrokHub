@@ -1,1 +1,0 @@
-- UI errors: added an `errorText(err)` helper that extracts plain sentences from `Error` objects, Tauri invoke errors, plain strings, and unknown values without `[object Object]` or stack traces, and replaced raw `String(err)` across toasts, error cards, settings screens, and model screens.

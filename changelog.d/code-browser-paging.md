@@ -1,1 +1,0 @@
-- Code file browser: page large folders (`PAGE_DEFAULT = 200` on backend `list_page` and `FILE_PAGE_SIZE = 200` in `CodeEditor.tsx`) and load remaining pages on scroll or Load more instead of fetching/rendering all entries at once.

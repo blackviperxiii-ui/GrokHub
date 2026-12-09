@@ -1,1 +1,0 @@
-- UI: glow breath uses opacity on pseudo-elements instead of infinite box-shadow/filter keyframes; Linux and prefers-reduced-transparency drop backdrop blur for solid scrims.

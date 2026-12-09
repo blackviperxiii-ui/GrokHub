@@ -1,1 +1,0 @@
-- Code editor: lazy-load CodeMirror packs for python, go, html, css, yaml, toml, sql, shell, c/cpp, java, and php.

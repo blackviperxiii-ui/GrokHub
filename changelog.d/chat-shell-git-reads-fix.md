@@ -1,1 +1,0 @@
-- Chat's shell no longer refuses `git branch -a`, `git branch --list <pattern>` or a git read in parentheses such as `(git status)`, and it now refuses a plain `git stash`, which saves work away.

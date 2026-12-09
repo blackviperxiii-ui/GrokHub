@@ -1,1 +1,0 @@
-- UI: shared `copyText()` with clipboard fallback for WebKit and Linux copy actions.

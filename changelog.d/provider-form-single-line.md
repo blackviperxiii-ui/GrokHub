@@ -1,1 +1,0 @@
-- Settings Add provider, SearXNG URL and Brave API key fields are normal single-line inputs again (no tall square boxes).

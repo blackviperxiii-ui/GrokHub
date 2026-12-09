@@ -1,1 +1,0 @@
-- Chat: quick chips sit snug under the Hangout divider on the 8px gap, freeing chat space.

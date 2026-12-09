@@ -1,1 +1,0 @@
-- Chat rules no longer say Chat is "for conversation"; they say Chat can read, search and edit files and run the do-anything tools under the same gate and Undo, with only Code-only tools staying in Code.

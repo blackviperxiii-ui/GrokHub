@@ -1,1 +1,0 @@
-- Shell: package-manager reads (winget list/show/search and peers) run on the host on the first try; a sandboxed App Installer `0x8A15xxxx` failure (exit `2316632065` / `2316632084`) falls back outside the sandbox immediately.

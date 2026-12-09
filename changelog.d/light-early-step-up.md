@@ -1,1 +1,0 @@
-- Local router: a light model that refuses or skips tools on a coding, agentic, or hard-reasoning turn steps up immediately instead of waiting for stall recovery; repair docs match hard-rail refuse (no park).

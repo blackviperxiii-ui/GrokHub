@@ -1,1 +1,0 @@
-- Chat code blocks: highlight with Shiki (JS regex engine, worker, lazy languages) and keep the sync highlighter as a silent fallback.

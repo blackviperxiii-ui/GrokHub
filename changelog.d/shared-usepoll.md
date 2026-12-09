@@ -1,1 +1,0 @@
-- Shared `usePoll` / `startPoll` pause UI data pollers while the window is hidden or in the tray.

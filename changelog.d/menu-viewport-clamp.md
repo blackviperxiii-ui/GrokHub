@@ -1,1 +1,0 @@
-- Menu clamps and flips inside the viewport, with Home and End keys, so every shared menu stays on screen and keyboard-complete.

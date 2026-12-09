@@ -1,1 +1,0 @@
-- Matter controller sidecar (matter.js 0.18.x) over stdio JSON-RPC, with lazy sha256-sealed download and fabric credentials in the keychain / sealed files.

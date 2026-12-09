@@ -1,1 +1,0 @@
-- Chat: harness steering notes (`cabin-note`, redirects, capability tool dumps) and discarded-attempt stubs stay model-only — never rendered, History-listed, or exported; assistant prose names tools in plain words, and Notion create-attachment failures return one plain blocker instead of a retry spiral.

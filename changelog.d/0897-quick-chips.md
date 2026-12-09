@@ -1,1 +1,0 @@
-- Chat: one shared QuickChips strip under the header (centered, no composer shift); Activity log density moved to Settings → Behavior.

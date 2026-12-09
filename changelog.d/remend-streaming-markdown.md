@@ -1,1 +1,0 @@
-- Chat: remend repairs half-streamed markdown in the live reply so `**`, `_`, links, and `` ` `` do not flash raw while tokens arrive.

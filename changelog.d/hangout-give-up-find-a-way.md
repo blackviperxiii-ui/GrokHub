@@ -1,1 +1,0 @@
-- Hangout: when no tool fits an ask, find another way and keep going instead of saying "I can't do that here".
