@@ -76,7 +76,7 @@ The `changes` job looks up the cache key `ci-nightly-green-<beta sha>`. If the k
 
 ## Beta merge gate
 
-A repository ruleset on `beta` requires a pull request, one approving review (stale approvals are dismissed on push), and two checks from the Cursor app: `Cursor Bugbot` and `Cursor Approval Agent: Pull Request Router and Approver (3)`. The router's approval is the review that satisfies the rule. `Cursor Security Agent: Security Reviewer` runs when a PR opens, not on later pushes, so it is not a required check. `auto-merge.yml` skips a PR labelled `hold`, and an agent never merges its own PR. Renaming or replacing either required check needs the matching ruleset change.
+A repository ruleset on `beta` requires a pull request, one approving review (stale approvals are dismissed on push), and the Cursor app's `Cursor Approval Agent: Pull Request Router and Approver (3)` check. The router's approval is the review that satisfies the rule; a PR labelled `hold` is not approved. `Cursor Bugbot` and `Cursor Security Agent: Security Reviewer` run when a PR opens, not on later pushes, so they are not required checks; a check that never reports on a new push would block the PR. `auto-merge.yml` skips a PR labelled `hold`, and an agent never merges its own PR. Renaming or replacing the required check needs the matching ruleset change.
 
 ## Live eval (offline by default)
 
