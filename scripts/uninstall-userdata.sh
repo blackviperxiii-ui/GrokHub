@@ -1,10 +1,17 @@
 #!/usr/bin/env bash
 # Wipe Nyx Agent user data (conversations, settings, caches, services, keychain).
-# Shared by the .deb postrm (purge), Arch post_remove, and scripts/uninstall.sh.
+# Shared by the .deb prerm/postrm (purge), Arch pre_remove, and scripts/uninstall.sh.
 #
-# Does not remove a custom files folder the user picked in Settings → Storage
-# (only the default Documents/"Nyx Agent" tree and the home work/models trees).
+# Always removes the app's own config/runtime data. User-content folders are
+# optional (both on by default):
+#   --keep-models      keep ~/NyxAgent and ~/GrokHub (downloaded models)
+#   --keep-projects    keep *-Work folders and Documents/{Nyx Agent,Loadout,...}
+#   --delete-models    delete models trees (default)
+#   --delete-projects  delete projects/exports trees (default)
+#
+# Does not remove a custom files folder the user picked in Settings → Storage.
 # Safe to run when nothing is installed; missing paths are ignored.
+# Non-interactive package purge/remove follows the defaults (delete both).
 set -euo pipefail
 
 HOME_DIR="${HOME:-/home/user}"
@@ -19,6 +26,30 @@ BUNDLE_ID="dev.nyxagent.shell"
 LEGACY_BUNDLE_ID="dev.grokhub.shell"
 PRODUCT="Nyx Agent"
 LEGACY_PRODUCTS=("Loadout" "GrokHub Shell" "GrokHub")
+
+DELETE_MODELS=1
+DELETE_PROJECTS=1
+
+usage() {
+  sed -n '2,16p' "$0"
+}
+
+for arg in "$@"; do
+  case "$arg" in
+    --keep-models) DELETE_MODELS=0 ;;
+    --keep-projects) DELETE_PROJECTS=0 ;;
+    --delete-models) DELETE_MODELS=1 ;;
+    --delete-projects) DELETE_PROJECTS=1 ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "usage: $0 [--keep-models] [--keep-projects] [--delete-models] [--delete-projects]" >&2
+      exit 2
+      ;;
+  esac
+done
 
 rm_rf() {
   local path="$1"
@@ -38,7 +69,7 @@ stop_linux_units() {
 }
 
 stop_macos_agents() {
-  local label plist
+  local label
   for label in "${BUNDLE_ID}.automations" "${BUNDLE_ID}.fleet"; do
     launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
     launchctl unload "$HOME_DIR/Library/LaunchAgents/${label}.plist" 2>/dev/null || true
@@ -53,7 +84,7 @@ kill_app_processes() {
   fi
 }
 
-wipe_config_and_runtime() {
+wipe_app_owned() {
   rm_rf "$CONFIG_HOME/$INTERNAL_ID"
   rm_rf "$CONFIG_HOME/$LEGACY_INTERNAL_ID"
   rm_rf "$CONFIG_HOME/${LEGACY_INTERNAL_ID}.pre-nyx-backup"
@@ -63,13 +94,18 @@ wipe_config_and_runtime() {
   rm_rf "$CACHE_HOME/$LEGACY_BUNDLE_ID"
   rm_rf "$STATE_HOME/$BUNDLE_ID"
   rm_rf "$STATE_HOME/$LEGACY_BUNDLE_ID"
+}
 
-  # Default user-content trees (not a custom files_root).
-  rm_rf "$HOME_DIR/${INTERNAL_ID}-Work"
-  rm_rf "$HOME_DIR/${LEGACY_INTERNAL_ID}-Work"
+wipe_models() {
+  [[ "$DELETE_MODELS" -eq 1 ]] || return 0
   rm_rf "$HOME_DIR/$INTERNAL_ID"
   rm_rf "$HOME_DIR/$LEGACY_INTERNAL_ID"
+}
 
+wipe_projects() {
+  [[ "$DELETE_PROJECTS" -eq 1 ]] || return 0
+  rm_rf "$HOME_DIR/${INTERNAL_ID}-Work"
+  rm_rf "$HOME_DIR/${LEGACY_INTERNAL_ID}-Work"
   local docs="${XDG_DOCUMENTS_DIR:-$HOME_DIR/Documents}"
   rm_rf "$docs/$PRODUCT"
   local name
@@ -157,18 +193,22 @@ main() {
     Darwin)
       stop_macos_agents
       kill_app_processes
-      wipe_config_and_runtime
+      wipe_app_owned
+      wipe_models
+      wipe_projects
       wipe_macos_support
       wipe_keychain_macos
       ;;
     *)
       stop_linux_units
       kill_app_processes
-      wipe_config_and_runtime
+      wipe_app_owned
+      wipe_models
+      wipe_projects
       wipe_linux_desktop_entries
       wipe_keychain_linux
       ;;
   esac
 }
 
-main "$@"
+main

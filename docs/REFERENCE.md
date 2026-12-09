@@ -237,32 +237,41 @@ Arch notes: [`packaging/README-ARCH.md`](../packaging/README-ARCH.md).
 
 ## Uninstall
 
-Uninstall removes the app **and** its data (conversations, settings, hub state,
+Uninstall always removes the app's own data (conversations, settings, hub state,
 WebView/window-state folders, login tasks/services, and OS keychain entries).
-A custom files folder from Settings → Storage is left alone; only the default
-Documents/`Nyx Agent` tree and the home `NyxAgent` / `NyxAgent-Work` (and
-legacy GrokHub) trees are wiped. In-app updates (`/UPDATE` on Windows) never
-delete data.
+Downloaded models (`~/NyxAgent`, `~/GrokHub`) and projects/exports
+(`~/NyxAgent-Work`, `~/GrokHub-Work`, Documents/`Nyx Agent` and legacy names)
+are optional and **deleted by default**; untick the uninstall checkboxes
+(Windows) or pass `--keep-models` / `--keep-projects` (scripts) to keep them.
+A custom files folder from Settings → Storage is left alone. In-app updates
+(`/UPDATE` on Windows; Debian `upgrade`; Arch package upgrade) never delete
+data, and do not remove the `nyx://` / `loadout://` protocol keys.
 
 ```bash
 # One-shot for AppImage / ~/.local / macOS drag-to-Applications installs
 ./scripts/uninstall.sh
 # data only (keep the binary / .app)
 ./scripts/uninstall.sh --data
+# keep models and/or projects/exports
+./scripts/uninstall.sh --keep-models --keep-projects
 
 # From a clone that used ./scripts/install.sh --user (same as uninstall.sh)
 systemctl --user disable --now nyx-hub.service nyx-automations.service nyx-fleet.service
 ./scripts/uninstall-userdata.sh
 rm -f ~/.local/bin/nyx-agent ~/.local/bin/nyx-hub ~/.local/bin/grokhub
 
-# Debian / Ubuntu package (purge wipes user data; remove alone keeps it)
-sudo apt purge nyx-agent
-# Arch package (makepkg -si / AUR): post_remove wipes user data
+# Debian / Ubuntu: plain `apt remove` and `apt purge` both wipe user data
+# (prerm on remove; postrm safety-net on purge). Defaults delete models +
+# projects. Upgrades do not wipe.
+sudo apt remove nyx-agent
+# Arch package (makepkg -si / AUR): pre_remove wipes user data
 sudo pacman -R grokhub
 
 # Windows: Apps & features → Nyx Agent → Uninstall (or uninstall.exe /S).
-# Full wipe is the default; silent uninstall also wipes. Do not pass /UPDATE
-# unless you are the in-app updater.
+# App data always goes; models and projects/exports are checked by default.
+# Silent uninstall follows those defaults; pass /KEEPMODELS and/or
+# /KEEPPROJECTS to keep them. Do not pass /UPDATE unless you are the
+# in-app updater.
 ```
 
 ## Development

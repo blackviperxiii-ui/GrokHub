@@ -2,6 +2,7 @@
 # Deb postrm: safety-net wipe on purge. The real wipe runs in prerm (remove)
 # while /usr/lib/nyx-agent/uninstall-userdata.sh is still on disk. By purge
 # time that file is gone, so this embeds a copy of the wipe script.
+# Non-interactive purge follows the defaults (delete models + projects).
 set -e
 
 case "$1" in
@@ -23,6 +24,16 @@ BUNDLE_ID="dev.nyxagent.shell"
 LEGACY_BUNDLE_ID="dev.grokhub.shell"
 PRODUCT="Nyx Agent"
 LEGACY_PRODUCTS=("Loadout" "GrokHub Shell" "GrokHub")
+DELETE_MODELS=1
+DELETE_PROJECTS=1
+for arg in "$@"; do
+  case "$arg" in
+    --keep-models) DELETE_MODELS=0 ;;
+    --keep-projects) DELETE_PROJECTS=0 ;;
+    --delete-models) DELETE_MODELS=1 ;;
+    --delete-projects) DELETE_PROJECTS=1 ;;
+  esac
+done
 rm_rf() { local path="$1"; if [[ -e "$path" || -L "$path" ]]; then rm -rf -- "$path"; fi; }
 stop_linux_units() {
   command -v systemctl >/dev/null 2>&1 || return 0
@@ -38,7 +49,7 @@ kill_app_processes() {
     pkill -f '(^|/)(nyx-agent|nyx-hub|grokhub-shell|grokhub-hub|Loadout|grokhub)( |$)' 2>/dev/null || true
   fi
 }
-wipe_config_and_runtime() {
+wipe_app_owned() {
   rm_rf "$CONFIG_HOME/$INTERNAL_ID"
   rm_rf "$CONFIG_HOME/$LEGACY_INTERNAL_ID"
   rm_rf "$CONFIG_HOME/${LEGACY_INTERNAL_ID}.pre-nyx-backup"
@@ -48,10 +59,16 @@ wipe_config_and_runtime() {
   rm_rf "$CACHE_HOME/$LEGACY_BUNDLE_ID"
   rm_rf "$STATE_HOME/$BUNDLE_ID"
   rm_rf "$STATE_HOME/$LEGACY_BUNDLE_ID"
-  rm_rf "$HOME_DIR/${INTERNAL_ID}-Work"
-  rm_rf "$HOME_DIR/${LEGACY_INTERNAL_ID}-Work"
+}
+wipe_models() {
+  [[ "$DELETE_MODELS" -eq 1 ]] || return 0
   rm_rf "$HOME_DIR/$INTERNAL_ID"
   rm_rf "$HOME_DIR/$LEGACY_INTERNAL_ID"
+}
+wipe_projects() {
+  [[ "$DELETE_PROJECTS" -eq 1 ]] || return 0
+  rm_rf "$HOME_DIR/${INTERNAL_ID}-Work"
+  rm_rf "$HOME_DIR/${LEGACY_INTERNAL_ID}-Work"
   local docs="${XDG_DOCUMENTS_DIR:-$HOME_DIR/Documents}"
   rm_rf "$docs/$PRODUCT"
   local name
@@ -85,7 +102,9 @@ wipe_keychain_linux() {
 }
 stop_linux_units
 kill_app_processes
-wipe_config_and_runtime
+wipe_app_owned
+wipe_models
+wipe_projects
 wipe_linux_desktop_entries
 wipe_keychain_linux
 UNINSTALL_USERDATA_EOF

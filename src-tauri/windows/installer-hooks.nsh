@@ -10,11 +10,14 @@
 ; Start menu and the login entry keep starting the old copy.
 ;
 ; Real uninstalls (not /UPDATE) wipe app data, registry leftovers, scheduled
-; tasks, pins and keychain entries. Stock Tauri only removes
-; %APPDATA%\%BUNDLEID% and %LOCALAPPDATA%\%BUNDLEID% when the "Delete the
-; application data" box is checked; conversations and settings live under
-; %APPDATA%\NyxAgent instead. Gate every wipe on $UpdateMode <> 1 so an
-; in-app update never deletes the user's data.
+; tasks, pins and keychain entries. Conversations and settings live under
+; %APPDATA%\NyxAgent (always removed on a real uninstall). User-content
+; folders (downloaded models; projects/exports) are optional checkboxes on
+; the confirm page, both ticked by default. Gate every wipe on
+; $UpdateMode <> 1 so an in-app update never deletes the user's data.
+;
+; Silent/passive uninstall skips the confirm page: models and projects
+; still wipe by default. Pass /KEEPMODELS and/or /KEEPPROJECTS to keep them.
 
 !define LOADOUT_OLD_NAME "GrokHub Shell"
 !define LOADOUT_RUN_KEY "Software\Microsoft\Windows\CurrentVersion\Run"
@@ -42,6 +45,18 @@
 !define NYX_STARTUP_APPROVED "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
 !define NYX_TASK_AUTOMATIONS "Nyx Agent automations"
 !define NYX_TASK_FLEET "Nyx Agent fleet"
+!define /ifndef WS_EX_LAYOUTRTL 0x00400000
+!define /ifndef BST_CHECKED 1
+
+; Optional user-content wipe controls (confirm page + silent defaults).
+Var NyxDeleteModelsCheckbox
+Var NyxDeleteModelsState
+Var NyxDeleteProjectsCheckbox
+Var NyxDeleteProjectsState
+
+; Take over the uninstall confirm page (template uses !define /ifndef for these).
+!define MUI_PAGE_CUSTOMFUNCTION_SHOW un.NyxConfirmShow
+!define MUI_PAGE_CUSTOMFUNCTION_LEAVE un.NyxConfirmLeave
 
 ; Delete known keyring accounts for one Windows Credential Manager service.
 ; Target names are "<account>.<service>" (windows-native-keyring-store default).
@@ -210,15 +225,86 @@
   ${EndIf}
 !macroend
 
-; Before files are removed: stop services/tasks, kill leftover processes, and
-; force a full data wipe (interactive checkbox pre-checked; silent/passive too).
-; Never runs the wipe path when the in-app updater passed /UPDATE.
+; Uninstall confirm page: stock "Delete the application data" plus two
+; optional user-content boxes (models; projects/exports), both checked.
+Function un.NyxConfirmShow
+  ; $1 inner dialog HWND
+  ; $2 window DPI
+  ; $3 style
+  ; $4 x
+  ; $5 y
+  ; $6 width
+  ; $7 height
+  FindWindow $1 "#32770" "" $HWNDPARENT
+  System::Call "user32::GetDpiForWindow(p r1) i .r2"
+  ${If} $(^RTL) = 1
+    StrCpy $3 "${__NSD_CheckBox_EXSTYLE} | ${WS_EX_LAYOUTRTL}"
+    IntOp $4 50 * $2
+  ${Else}
+    StrCpy $3 "${__NSD_CheckBox_EXSTYLE}"
+    IntOp $4 0 * $2
+  ${EndIf}
+  IntOp $6 400 * $2
+  IntOp $7 22 * $2
+  IntOp $4 $4 / 96
+  IntOp $6 $6 / 96
+  IntOp $7 $7 / 96
+
+  IntOp $5 90 * $2
+  IntOp $5 $5 / 96
+  System::Call 'user32::CreateWindowEx(i r3, w "${__NSD_CheckBox_CLASS}", w "$(deleteAppData)", i ${__NSD_CheckBox_STYLE}, i r4, i r5, i r6, i r7, p r1, i0, i0, i0) i .s'
+  Pop $DeleteAppDataCheckbox
+
+  IntOp $5 112 * $2
+  IntOp $5 $5 / 96
+  System::Call 'user32::CreateWindowEx(i r3, w "${__NSD_CheckBox_CLASS}", w "Also delete downloaded models", i ${__NSD_CheckBox_STYLE}, i r4, i r5, i r6, i r7, p r1, i0, i0, i0) i .s'
+  Pop $NyxDeleteModelsCheckbox
+  SendMessage $NyxDeleteModelsCheckbox ${BM_SETCHECK} ${BST_CHECKED} 0
+
+  IntOp $5 134 * $2
+  IntOp $5 $5 / 96
+  System::Call 'user32::CreateWindowEx(i r3, w "${__NSD_CheckBox_CLASS}", w "Also delete projects and exports", i ${__NSD_CheckBox_STYLE}, i r4, i r5, i r6, i r7, p r1, i0, i0, i0) i .s'
+  Pop $NyxDeleteProjectsCheckbox
+  SendMessage $NyxDeleteProjectsCheckbox ${BM_SETCHECK} ${BST_CHECKED} 0
+
+  SendMessage $HWNDPARENT ${WM_GETFONT} 0 0 $1
+  SendMessage $DeleteAppDataCheckbox ${WM_SETFONT} $1 1
+  SendMessage $NyxDeleteModelsCheckbox ${WM_SETFONT} $1 1
+  SendMessage $NyxDeleteProjectsCheckbox ${WM_SETFONT} $1 1
+FunctionEnd
+
+Function un.NyxConfirmLeave
+  SendMessage $DeleteAppDataCheckbox ${BM_GETCHECK} 0 0 $DeleteAppDataCheckboxState
+  SendMessage $NyxDeleteModelsCheckbox ${BM_GETCHECK} 0 0 $NyxDeleteModelsState
+  SendMessage $NyxDeleteProjectsCheckbox ${BM_GETCHECK} 0 0 $NyxDeleteProjectsState
+FunctionEnd
+
+; Resolve optional user-content wipe flags. Empty state (silent/passive page
+; skipped) means wipe, unless /KEEPMODELS or /KEEPPROJECTS was passed.
+!macro NYX_RESOLVE_USER_CONTENT_FLAGS
+  ${If} $NyxDeleteModelsState == ""
+    StrCpy $NyxDeleteModelsState 1
+    ClearErrors
+    ${GetOptions} $InstallerArgs "/KEEPMODELS" $R9
+    ${IfNot} ${Errors}
+      StrCpy $NyxDeleteModelsState 0
+    ${EndIf}
+  ${EndIf}
+  ${If} $NyxDeleteProjectsState == ""
+    StrCpy $NyxDeleteProjectsState 1
+    ClearErrors
+    ${GetOptions} $InstallerArgs "/KEEPPROJECTS" $R9
+    ${IfNot} ${Errors}
+      StrCpy $NyxDeleteProjectsState 0
+    ${EndIf}
+  ${EndIf}
+!macroend
+
+; Before files are removed: stop services/tasks and kill leftover processes.
+; Never runs when the in-app updater passed /UPDATE. Does not force the
+; stock "Delete the application data" checkbox — that box is respected.
 !macro NSIS_HOOK_PREUNINSTALL
   ${If} $UpdateMode <> 1
-    ; Prefer full wipe: stock Tauri only deletes BUNDLEID folders when this is 1,
-    ; and silent/passive uninstall never shows the checkbox.
-    StrCpy $DeleteAppDataCheckboxState 1
-
     nsExec::ExecToLog 'schtasks /End /TN "${NYX_TASK_AUTOMATIONS}"'
     Pop $R9
     nsExec::ExecToLog 'schtasks /Delete /TN "${NYX_TASK_AUTOMATIONS}" /F'
@@ -247,12 +333,13 @@
 !macroend
 
 !macro NSIS_HOOK_POSTUNINSTALL
-  ; URL protocols always go: an update re-registers them in POSTINSTALL.
-  DeleteRegKey HKCU "Software\Classes\nyx"
-  DeleteRegKey HKCU "Software\Classes\loadout"
-
   ${If} $UpdateMode <> 1
+    ; URL protocols only on a real uninstall (an update re-registers them).
+    DeleteRegKey HKCU "Software\Classes\nyx"
+    DeleteRegKey HKCU "Software\Classes\loadout"
+
     SetShellVarContext current
+    !insertmacro NYX_RESOLVE_USER_CONTENT_FLAGS
 
     ; Conversations, settings, hub state, logs (and the pre-rename folders).
     RMDir /r "$APPDATA\${NYX_INTERNAL_ID}"
@@ -267,15 +354,21 @@
     RMDir /r "$APPDATA\${NYX_BUNDLE_ID}"
     RMDir /r "$APPDATA\${NYX_LEGACY_BUNDLE_ID}"
 
-    ; Default user-content folders (custom files_root from folders.json is left).
-    RMDir /r "$PROFILE\${NYX_INTERNAL_ID}-Work"
-    RMDir /r "$PROFILE\${NYX_LEGACY_INTERNAL_ID}-Work"
-    RMDir /r "$PROFILE\${NYX_INTERNAL_ID}"
-    RMDir /r "$PROFILE\${NYX_LEGACY_INTERNAL_ID}"
-    RMDir /r "$DOCUMENTS\${PRODUCTNAME}"
-    RMDir /r "$DOCUMENTS\${LOADOUT_PREV_NAME}"
-    RMDir /r "$DOCUMENTS\${LOADOUT_OLD_NAME}"
-    RMDir /r "$DOCUMENTS\GrokHub"
+    ; Optional: downloaded models (~/NyxAgent, ~/GrokHub including models/).
+    ${If} $NyxDeleteModelsState = 1
+      RMDir /r "$PROFILE\${NYX_INTERNAL_ID}"
+      RMDir /r "$PROFILE\${NYX_LEGACY_INTERNAL_ID}"
+    ${EndIf}
+
+    ; Optional: projects and exports (work folders + Documents trees).
+    ${If} $NyxDeleteProjectsState = 1
+      RMDir /r "$PROFILE\${NYX_INTERNAL_ID}-Work"
+      RMDir /r "$PROFILE\${NYX_LEGACY_INTERNAL_ID}-Work"
+      RMDir /r "$DOCUMENTS\${PRODUCTNAME}"
+      RMDir /r "$DOCUMENTS\${LOADOUT_PREV_NAME}"
+      RMDir /r "$DOCUMENTS\${LOADOUT_OLD_NAME}"
+      RMDir /r "$DOCUMENTS\GrokHub"
+    ${EndIf}
 
     ; Start at login (current + legacy value names) and StartupApproved.
     DeleteRegValue HKCU "${LOADOUT_RUN_KEY}" "${LOADOUT_RUN_NAME}"

@@ -1,1 +1,1 @@
-- Uninstall leaves nothing behind: Windows NSIS hooks, Linux deb purge / Arch post_remove, and `scripts/uninstall.sh` wipe conversations, settings, services, and keychain entries (updates never delete data).
+- Uninstall wipes the app's own data (conversations, settings, services, keychain). Downloaded models and projects/exports are optional (both on by default; Windows checkboxes / `--keep-models` / `--keep-projects`). Updates never delete data.
