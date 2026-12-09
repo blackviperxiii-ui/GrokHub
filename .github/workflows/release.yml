@@ -103,6 +103,8 @@ jobs:
     timeout-minutes: 60
     permissions:
       contents: read
+      # Windows Authenticode via Azure Artifact Signing (OIDC; no client secret).
+      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         # Full history + tags: src-tauri/build.rs counts beta commits since
@@ -142,15 +144,72 @@ jobs:
         if: runner.os != 'Linux'
         run: node scripts/stage-hub-sidecar.mjs
       - run: npm ci --prefix ui
+      # Windows Authenticode: sign the app and hub binaries before NSIS/MSIX
+      # packaging, then sign the installer. Repo variables (not secrets):
+      # AZURE_CLIENT_ID, AZURE_TENANT_ID, AZURE_SUBSCRIPTION_ID. When any of
+      # those is unset, this run ships unsigned Windows binaries and the
+      # publish notes still say so for that release.
+      - name: Azure login for Windows Authenticode
+        if: runner.os == 'Windows' && vars.AZURE_CLIENT_ID != '' && vars.AZURE_TENANT_ID != '' && vars.AZURE_SUBSCRIPTION_ID != ''
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Build Windows shell binary
+        if: runner.os == 'Windows'
+        shell: bash
+        run: ui/node_modules/.bin/tauri build --no-bundle -- --locked
+      - name: Sign Windows app binaries
+        if: runner.os == 'Windows' && vars.AZURE_CLIENT_ID != '' && vars.AZURE_TENANT_ID != '' && vars.AZURE_SUBSCRIPTION_ID != ''
+        uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
+        with:
+          endpoint: https://eus.codesigning.azure.net/
+          signing-account-name: nyxagentsigning
+          certificate-profile-name: nyxagent-public
+          files: |
+            ${{ github.workspace }}\src-tauri\target\release\nyx-agent.exe
+            ${{ github.workspace }}\src-tauri\nyx-hub-x86_64-pc-windows-msvc.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+      - name: Bundle Windows installer
+        if: runner.os == 'Windows'
+        shell: bash
+        # --no-binary-patching keeps the Authenticode signature on the app
+        # binary (Windows ships one bundle type, so the patch is unused).
+        run: ui/node_modules/.bin/tauri bundle --no-binary-patching
       - name: Bundles
+        if: runner.os != 'Windows'
         shell: bash
         run: ui/node_modules/.bin/tauri build -- --locked
       - name: Release names
         shell: bash
         run: ./scripts/name-shell-bundles.sh "$RUNNER_OS"
+      - name: Windows release version
+        if: runner.os == 'Windows'
+        id: windows-ver
+        shell: bash
+        run: echo "ver=$(tr -d '[:space:]' < VERSION)" >> "$GITHUB_OUTPUT"
+      - name: Sign Windows installer
+        if: runner.os == 'Windows' && vars.AZURE_CLIENT_ID != '' && vars.AZURE_TENANT_ID != '' && vars.AZURE_SUBSCRIPTION_ID != ''
+        uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
+        with:
+          endpoint: https://eus.codesigning.azure.net/
+          signing-account-name: nyxagentsigning
+          certificate-profile-name: nyxagent-public
+          files: ${{ github.workspace }}\dist-release\Nyx-Agent-Setup-${{ steps.windows-ver.outputs.ver }}.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
       - name: Package unsigned Windows Store MSIX
         if: runner.os == 'Windows'
         run: node scripts/package-windows-msix.mjs
+      - name: Note skipped Windows Authenticode
+        if: runner.os == 'Windows' && (vars.AZURE_CLIENT_ID == '' || vars.AZURE_TENANT_ID == '' || vars.AZURE_SUBSCRIPTION_ID == '')
+        shell: bash
+        run: |
+          echo "::notice::AZURE_CLIENT_ID / AZURE_TENANT_ID / AZURE_SUBSCRIPTION_ID repo variables are not all set; this Windows run ships without Authenticode."
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: shell-${{ runner.os }}
@@ -297,8 +356,9 @@ jobs:
             from Microsoft Store (the Store signs `Nyx-Agent-*.msix` on ingestion so
             Windows 11 Smart App Control allows it without a paid certificate).
 
-            **Windows (direct download):** run `Nyx-Agent-Setup-*.exe` (not
-            Authenticode-signed; Windows SmartScreen or Smart App Control may block it).
+            **Windows (direct download):** run `Nyx-Agent-Setup-*.exe` (Authenticode-signed
+            with Azure Artifact Signing when the release workflow's Azure OIDC repo
+            variables are set; otherwise SmartScreen or Smart App Control may block it).
 
             **macOS (Apple silicon):** `nyx-agent-v*-macos-arm64.dmg` (tagged and
             nightly releases; per-merge beta builds skip it). The .dmg isn't
