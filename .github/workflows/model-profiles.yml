@@ -51,4 +51,9 @@ jobs:
             --title "Model profiles: weekly refresh $(date -u +%Y-%m-%d)" \
             --body-file drift.md
           # A PR opened with the workflow token starts no CI by itself.
-          gh workflow run ci.yml --ref "$branch"
+          ci_state=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml" --jq .state)
+          if [[ "$ci_state" == "active" ]]; then
+            gh workflow run ci.yml --ref "$branch"
+          else
+            echo "::warning::Skipping ci.yml dispatch (state: $ci_state)"
+          fi
