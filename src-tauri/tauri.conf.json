@@ -57,6 +57,7 @@
         "conflicts": ["loadout", "grokhub-shell"],
         "replaces": ["loadout", "grokhub-shell"],
         "provides": ["loadout"],
+        "preRemoveScript": "linux/prerm.sh",
         "postRemoveScript": "linux/postrm.sh",
         "files": {
           "/usr/lib/nyx-agent/fps-probe": "../target/fps-probe/release/nyx-agent-fps-probe",

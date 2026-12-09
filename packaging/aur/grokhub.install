@@ -21,24 +21,17 @@ post_upgrade() {
   post_install
 }
 
-post_remove() {
-  gtk-update-icon-cache -f -t /usr/share/icons/hicolor 2>/dev/null || true
-  update-desktop-database /usr/share/applications 2>/dev/null || true
-
-  # Full wipe for the user who ran pacman (and any home that still has data).
-  # Custom files folders from Settings → Storage are left alone.
-  local wipe=""
-  for candidate in \
-    /usr/lib/nyx-agent/uninstall-userdata.sh \
-    /usr/share/grokhub/uninstall-userdata.sh
-  do
-    [[ -f "$candidate" ]] && wipe="$candidate" && break
-  done
-  if [[ -z "$wipe" ]]; then
-    return 0
-  fi
+# Wipe while package files still exist (post_remove runs after they are gone).
+pre_remove() {
+  local wipe="/usr/lib/nyx-agent/uninstall-userdata.sh"
+  [[ -f "$wipe" ]] || return 0
   if [[ -n "${SUDO_USER:-}" && "$SUDO_USER" != root ]]; then
     runuser -u "$SUDO_USER" -- bash "$wipe" 2>/dev/null || \
       su -s /bin/bash "$SUDO_USER" -c "bash '$wipe'" 2>/dev/null || true
   fi
+}
+
+post_remove() {
+  gtk-update-icon-cache -f -t /usr/share/icons/hicolor 2>/dev/null || true
+  update-desktop-database /usr/share/applications 2>/dev/null || true
 }

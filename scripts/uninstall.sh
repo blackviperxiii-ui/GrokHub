@@ -33,15 +33,22 @@ for arg in "$@"; do
   esac
 done
 
-if [[ -n "$ROOT" && -f "$ROOT/scripts/uninstall-userdata.sh" ]]; then
-  # shellcheck source=/dev/null
-  bash "$ROOT/scripts/uninstall-userdata.sh"
-elif [[ -f "$(dirname "$0")/uninstall-userdata.sh" ]]; then
-  bash "$(dirname "$0")/uninstall-userdata.sh"
-else
-  echo "error: uninstall-userdata.sh not found next to uninstall.sh" >&2
+USERDATA=""
+for candidate in \
+  ${ROOT:+"$ROOT/scripts/uninstall-userdata.sh"} \
+  "$(dirname "$0")/uninstall-userdata.sh" \
+  /usr/lib/nyx-agent/uninstall-userdata.sh \
+  /usr/share/grokhub/uninstall-userdata.sh
+do
+  [[ -n "$candidate" && -f "$candidate" ]] || continue
+  USERDATA="$candidate"
+  break
+done
+if [[ -z "$USERDATA" ]]; then
+  echo "error: uninstall-userdata.sh not found (tried repo, /usr/lib/nyx-agent, beside this script)" >&2
   exit 1
 fi
+bash "$USERDATA"
 
 if [[ "$DATA_ONLY" -eq 1 ]]; then
   echo "Nyx Agent user data removed."
@@ -59,15 +66,18 @@ rm_rf() {
   [[ -e "$1" || -L "$1" ]] && rm -rf -- "$1" || true
 }
 
+# User installs put binaries in ~/.local/bin on Linux and macOS alike.
+rm_f "$PREFIX/bin/nyx-agent"
+rm_f "$PREFIX/bin/nyx-hub"
+rm_f "$PREFIX/bin/grokhub"
+rm_f "$PREFIX/bin/nyx-agent-uninstall"
+
 case "$(uname -s)" in
   Darwin)
     rm_rf "/Applications/Nyx Agent.app"
     rm_rf "$HOME_DIR/Applications/Nyx Agent.app"
     ;;
   *)
-    rm_f "$PREFIX/bin/nyx-agent"
-    rm_f "$PREFIX/bin/nyx-hub"
-    rm_f "$PREFIX/bin/grokhub"
     # User-installed AppImage copies (common names from releases / install.sh).
     shopt -s nullglob
     for appimage in \

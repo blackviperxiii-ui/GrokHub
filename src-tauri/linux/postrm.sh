@@ -1,38 +1,111 @@
 #!/bin/sh
-# Deb postrm: wipe user data only on purge (not on upgrade or plain remove).
-# Invoked as root by dpkg; wipe each logged-in user's home via getent.
+# Deb postrm: safety-net wipe on purge. The real wipe runs in prerm (remove)
+# while /usr/lib/nyx-agent/uninstall-userdata.sh is still on disk. By purge
+# time that file is gone, so this embeds a copy of the wipe script.
 set -e
 
 case "$1" in
   purge)
-    SCRIPT_DIR="$(CDPATH= cd -- "$(dirname "$0")" && pwd)"
-    # Bundled next to this script at build time when referenced from conf;
-    # fall back to the repo layout when developers run it by hand.
-    USERDATA=""
-    for candidate in \
-      "$SCRIPT_DIR/uninstall-userdata.sh" \
-      "$SCRIPT_DIR/../../scripts/uninstall-userdata.sh" \
-      "/usr/lib/nyx-agent/uninstall-userdata.sh"
-    do
-      if [ -f "$candidate" ]; then
-        USERDATA="$candidate"
-        break
-      fi
+    WIPE="$(mktemp)"
+    # shellcheck disable=SC2064
+    trap 'rm -f "$WIPE"' EXIT INT HUP TERM
+    cat >"$WIPE" <<'UNINSTALL_USERDATA_EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+HOME_DIR="${HOME:-/home/user}"
+CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME_DIR/.config}"
+DATA_HOME="${XDG_DATA_HOME:-$HOME_DIR/.local/share}"
+CACHE_HOME="${XDG_CACHE_HOME:-$HOME_DIR/.cache}"
+STATE_HOME="${XDG_STATE_HOME:-$HOME_DIR/.local/state}"
+INTERNAL_ID="NyxAgent"
+LEGACY_INTERNAL_ID="GrokHub"
+BUNDLE_ID="dev.nyxagent.shell"
+LEGACY_BUNDLE_ID="dev.grokhub.shell"
+PRODUCT="Nyx Agent"
+LEGACY_PRODUCTS=("Loadout" "GrokHub Shell" "GrokHub")
+rm_rf() { local path="$1"; if [[ -e "$path" || -L "$path" ]]; then rm -rf -- "$path"; fi; }
+stop_linux_units() {
+  command -v systemctl >/dev/null 2>&1 || return 0
+  local unit
+  for unit in nyx-hub.service nyx-automations.service nyx-fleet.service grokhub.service; do
+    systemctl --user disable --now "$unit" 2>/dev/null || true
+    rm_rf "$CONFIG_HOME/systemd/user/$unit"
+  done
+  systemctl --user daemon-reload 2>/dev/null || true
+}
+kill_app_processes() {
+  if command -v pkill >/dev/null 2>&1; then
+    pkill -f '(^|/)(nyx-agent|nyx-hub|grokhub-shell|grokhub-hub|Loadout|grokhub)( |$)' 2>/dev/null || true
+  fi
+}
+wipe_config_and_runtime() {
+  rm_rf "$CONFIG_HOME/$INTERNAL_ID"
+  rm_rf "$CONFIG_HOME/$LEGACY_INTERNAL_ID"
+  rm_rf "$CONFIG_HOME/${LEGACY_INTERNAL_ID}.pre-nyx-backup"
+  rm_rf "$DATA_HOME/$BUNDLE_ID"
+  rm_rf "$DATA_HOME/$LEGACY_BUNDLE_ID"
+  rm_rf "$CACHE_HOME/$BUNDLE_ID"
+  rm_rf "$CACHE_HOME/$LEGACY_BUNDLE_ID"
+  rm_rf "$STATE_HOME/$BUNDLE_ID"
+  rm_rf "$STATE_HOME/$LEGACY_BUNDLE_ID"
+  rm_rf "$HOME_DIR/${INTERNAL_ID}-Work"
+  rm_rf "$HOME_DIR/${LEGACY_INTERNAL_ID}-Work"
+  rm_rf "$HOME_DIR/$INTERNAL_ID"
+  rm_rf "$HOME_DIR/$LEGACY_INTERNAL_ID"
+  local docs="${XDG_DOCUMENTS_DIR:-$HOME_DIR/Documents}"
+  rm_rf "$docs/$PRODUCT"
+  local name
+  for name in "${LEGACY_PRODUCTS[@]}"; do rm_rf "$docs/$name"; done
+}
+wipe_linux_desktop_entries() {
+  rm_rf "$CONFIG_HOME/autostart/${PRODUCT}.desktop"
+  rm_rf "$CONFIG_HOME/autostart/Loadout.desktop"
+  rm_rf "$DATA_HOME/applications/nyx-agent.desktop"
+  rm_rf "$DATA_HOME/applications/nyx-agent-dev.desktop"
+  rm_rf "$DATA_HOME/applications/nyx-hub.desktop"
+  rm_rf "$DATA_HOME/applications/grokhub.desktop"
+  rm_rf "$DATA_HOME/applications/grokhub-shell.desktop"
+  command -v update-desktop-database >/dev/null 2>&1 && \
+    update-desktop-database "$DATA_HOME/applications" 2>/dev/null || true
+}
+wipe_keychain_linux() {
+  command -v secret-tool >/dev/null 2>&1 || return 0
+  local services=("NyxAgent" "GrokHub" "NyxAgent provider keys" "GrokHub provider keys")
+  local accounts=(shell-console-key shell-xai-oauth xai-oauth imagine-oauth hub-join-token hub-join-cert-fingerprint fleet-identity-key learned-tier-key home-assistant-token telephony-api-key telephony-webhook-secret desktop-portal-restore gw2-api-key destiny2-api-key provider-openrouter)
+  local service account i
+  for service in "${services[@]}"; do
+    for account in "${accounts[@]}"; do
+      secret-tool clear service "$service" username "$account" 2>/dev/null || true
+      secret-tool clear service "$service" username "${account}#n" 2>/dev/null || true
+      for i in $(seq 0 31); do
+        secret-tool clear service "$service" username "${account}.${i}" 2>/dev/null || true
+      done
     done
+  done
+}
+stop_linux_units
+kill_app_processes
+wipe_config_and_runtime
+wipe_linux_desktop_entries
+wipe_keychain_linux
+UNINSTALL_USERDATA_EOF
 
-    if [ -z "$USERDATA" ]; then
-      echo "nyx-agent postrm: uninstall-userdata.sh missing; skipping user wipe" >&2
-      exit 0
-    fi
+    run_wipe() {
+      name="$1"
+      home="$2"
+      if [ -z "$home" ] || [ ! -d "$home" ]; then
+        return 0
+      fi
+      if command -v runuser >/dev/null 2>&1; then
+        runuser -u "$name" -- env HOME="$home" bash "$WIPE" || true
+      else
+        su -s /bin/bash "$name" -c "HOME='$home' bash '$WIPE'" || true
+      fi
+    }
 
-    # Wipe the invoking user's data when SUDO_USER is set, else every login
-    # shell home that still has a NyxAgent or GrokHub config folder.
     if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
       home="$(getent passwd "$SUDO_USER" | cut -d: -f6 || true)"
-      if [ -n "$home" ] && [ -d "$home" ]; then
-        runuser -u "$SUDO_USER" -- env HOME="$home" bash "$USERDATA" || \
-          su -s /bin/bash "$SUDO_USER" -c "HOME='$home' bash '$USERDATA'" || true
-      fi
+      run_wipe "$SUDO_USER" "$home"
     else
       getent passwd | while IFS=: read -r name _ uid _ _ home _; do
         case "$uid" in
@@ -40,8 +113,7 @@ case "$1" in
         esac
         [ "$uid" -ge 1000 ] || continue
         [ -d "$home/.config/NyxAgent" ] || [ -d "$home/.config/GrokHub" ] || continue
-        runuser -u "$name" -- env HOME="$home" bash "$USERDATA" 2>/dev/null || \
-          su -s /bin/bash "$name" -c "HOME='$home' bash '$USERDATA'" 2>/dev/null || true
+        run_wipe "$name" "$home"
       done
     fi
     ;;

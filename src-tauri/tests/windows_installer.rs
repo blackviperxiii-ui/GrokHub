@@ -128,27 +128,35 @@ fn uninstall_hooks_wipe_app_data_only_when_not_updating() {
 }
 
 #[test]
-fn linux_deb_ships_a_purge_wipe_script() {
+fn linux_deb_ships_prerm_and_purge_wipe_scripts() {
     let conf: serde_json::Value =
         serde_json::from_str(include_str!("../tauri.conf.json")).expect("tauri.conf");
     let deb = &conf["bundle"]["linux"]["deb"];
+    let prerm = deb["preRemoveScript"]
+        .as_str()
+        .expect("bundle.linux.deb.preRemoveScript");
+    let prerm_path = Path::new(env!("CARGO_MANIFEST_DIR")).join(prerm);
+    let prerm_text = std::fs::read_to_string(&prerm_path).expect("prerm script");
+    assert!(
+        prerm_text.contains("remove")
+            && prerm_text.contains("/usr/lib/nyx-agent/uninstall-userdata.sh")
+            && prerm_text.contains("upgrade"),
+        "prerm must wipe on remove via packaged script and skip upgrade: {}",
+        prerm_path.display()
+    );
     let postrm = deb["postRemoveScript"]
         .as_str()
         .expect("bundle.linux.deb.postRemoveScript");
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(postrm);
     let text = std::fs::read_to_string(&path).expect("postrm script");
     assert!(
-        text.contains("purge"),
-        "postrm must only wipe on purge: {}",
+        text.contains("purge") && text.contains("UNINSTALL_USERDATA_EOF"),
+        "postrm purge must embed the wipe (package files are already gone): {}",
         path.display()
-    );
-    assert!(
-        text.contains("uninstall-userdata.sh"),
-        "postrm must call the shared userdata wipe script"
     );
     let files = deb["files"].as_object().expect("deb.files");
     assert!(
         files.contains_key("/usr/lib/nyx-agent/uninstall-userdata.sh"),
-        "deb must ship uninstall-userdata.sh for postrm"
+        "deb must ship uninstall-userdata.sh for prerm"
     );
 }
