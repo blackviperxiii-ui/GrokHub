@@ -1,0 +1,1 @@
+- CI: pin release `shell-bundles` to the `azure-signing` GitHub Environment so Azure Artifact Signing OIDC uses one exact subject.

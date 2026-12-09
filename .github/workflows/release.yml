@@ -100,6 +100,9 @@ jobs:
         os: ${{ fromJSON(needs.plan.outputs.shell_os) }}
     name: shell bundles (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    # Stable OIDC subject for Azure Artifact Signing federated credentials:
+    # repo:...:environment:azure-signing (no required reviewers / protection).
+    environment: azure-signing
     timeout-minutes: 60
     permissions:
       contents: read
