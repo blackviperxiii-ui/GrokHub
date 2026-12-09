@@ -24,6 +24,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           for workflow in ci.yml release.yml; do
+            state=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow" --jq .state)
+            if [[ "$state" != "active" ]]; then
+              echo "::warning::Skipping $workflow on beta (state: $state)"
+              continue
+            fi
             gh api -X POST "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow/dispatches" \
               -f ref=beta -f 'inputs[nightly]=true'
             echo "dispatched $workflow on beta"
