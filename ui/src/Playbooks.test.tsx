@@ -13,7 +13,7 @@ const api = vi.hoisted(() => ({
 
 vi.mock("./api", () => api);
 
-import { Playbooks, PLAYBOOKS_NOTE } from "./Playbooks";
+import { EDITOR_NOTE, Playbooks, PLAYBOOKS_NOTE } from "./Playbooks";
 
 const FILES: PlaybookRow = {
   id: "files",
@@ -106,6 +106,14 @@ describe("Playbooks", () => {
     expect(card("Tidy files").getByText("Yours")).toBeVisible();
 
     await userEvent.click(card("Tidy files").getByRole("button", { name: "Remove" }));
+    expect(api.resetPlaybook).not.toHaveBeenCalled();
+    const confirmRemove = within(screen.getByRole("group", { name: "Remove Tidy files?" }));
+    await userEvent.click(confirmRemove.getByRole("button", { name: "Keep" }));
+    expect(api.resetPlaybook).not.toHaveBeenCalled();
+    await userEvent.click(card("Tidy files").getByRole("button", { name: "Remove" }));
+    await userEvent.click(
+      within(screen.getByRole("group", { name: "Remove Tidy files?" })).getByRole("button", { name: "Remove" }),
+    );
     expect(api.resetPlaybook).toHaveBeenCalledWith("files-copy");
     expect(screen.getByRole("status")).toHaveTextContent("Removed Tidy files.");
   });
@@ -117,8 +125,37 @@ describe("Playbooks", () => {
     await screen.findByRole("list", { name: "All playbooks" });
     expect(card("My files").getByText("Edited")).toBeVisible();
     await userEvent.click(card("My files").getByRole("button", { name: "Reset" }));
+    expect(api.resetPlaybook).not.toHaveBeenCalled();
+    await userEvent.click(
+      within(screen.getByRole("group", { name: "Reset My files to built-in?" })).getByRole("button", { name: "Reset" }),
+    );
     expect(api.resetPlaybook).toHaveBeenCalledWith("files");
     expect(screen.getByRole("status")).toHaveTextContent("My files is back to the built-in one.");
     expect(card("Files").getByText("Built in")).toBeVisible();
+  });
+
+  it("focuses the editor on open and guards unsaved edits on switch, Cancel, and Escape", async () => {
+    expect(EDITOR_NOTE).not.toMatch(/playbooks\/<id>\.toml/i);
+    api.getPlaybooks.mockResolvedValue(page([FILES, COPY]));
+    render(<Playbooks />);
+    await screen.findByRole("list", { name: "All playbooks" });
+
+    await userEvent.click(card("Files").getByRole("button", { name: "View / Edit" }));
+    const box = screen.getByLabelText("Playbook TOML");
+    expect(box).toHaveFocus();
+
+    await userEvent.type(box, "# unsaved");
+    await userEvent.click(card("Files (copy)").getByRole("button", { name: "Edit" }));
+    const ask = screen.getByRole("group", { name: "Discard changes?" });
+    expect(box).toHaveValue(`${FILES.text}# unsaved`);
+
+    await userEvent.click(within(ask).getByRole("button", { name: "Keep" }));
+    expect(screen.queryByRole("group", { name: "Discard changes?" })).toBeNull();
+    expect(screen.getByLabelText("Playbook TOML")).toHaveValue(`${FILES.text}# unsaved`);
+
+    await userEvent.keyboard("{Escape}");
+    expect(screen.getByRole("group", { name: "Discard changes?" })).toBeVisible();
+    await userEvent.click(within(screen.getByRole("group", { name: "Discard changes?" })).getByRole("button", { name: "Discard" }));
+    expect(screen.queryByRole("form")).toBeNull();
   });
 });
