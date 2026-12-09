@@ -1,0 +1,1 @@
+- GGUF scan: allow LLM trailing alignment padding (same as weights); still block anything past it.

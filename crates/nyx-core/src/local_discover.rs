@@ -356,7 +356,8 @@ mod tests {
     fn hostile_gguf_is_marked_blocked_and_quarantine_dir_is_skipped() {
         let dir = tmp("blocked");
         let mut hostile = tiny_gguf("llama");
-        hostile.extend_from_slice(&[0xEF; 12]);
+        // Header ends at 69 bytes (mod 32 = 5); alignment padding allows 27.
+        hostile.extend_from_slice(&[0xEF; 28]);
         put(&dir.join("evil.gguf"), &hostile);
         put(
             &dir.join("quarantine/already-quarantined.gguf"),
@@ -367,7 +368,7 @@ mod tests {
         assert_eq!(found[0].name, "evil.gguf");
         assert_eq!(
             found[0].blocked.as_deref(),
-            Some("Blocked: 12 bytes sit after the last tensor.")
+            Some("Blocked: 28 bytes sit after the last tensor.")
         );
         let _ = fs::remove_dir_all(dir);
     }

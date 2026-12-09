@@ -1844,7 +1844,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let models = dir.join("models");
         let mut hostile = tiny_gguf("llama");
-        hostile.extend_from_slice(&[0xCC; 8]);
+        // Header ends at 69 bytes (mod 32 = 5); alignment padding allows 27.
+        hostile.extend_from_slice(&[0xCC; 28]);
         let repo = OneRepo {
             repo: "evil/Model-GGUF",
             body: hostile,
@@ -1852,7 +1853,7 @@ mod tests {
         };
         let err = download_hf_into(&dir, &models, "evil/Model-GGUF", "Evil-Q4_K_M.gguf", &repo)
             .unwrap_err();
-        assert_eq!(err, "Blocked: 8 bytes sit after the last tensor.");
+        assert_eq!(err, "Blocked: 28 bytes sit after the last tensor.");
         assert!(!models.join("Evil-Q4_K_M.gguf").exists());
         assert!(models.join("quarantine/Evil-Q4_K_M.gguf").exists());
         assert!(crate::local_ai::load(&dir).own_files.is_empty());

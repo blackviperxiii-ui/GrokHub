@@ -479,12 +479,13 @@ fn a_model_file_must_be_a_gguf_that_exists() {
         ("Model file", true, true, None)
     );
     let mut hostile = gguf;
-    hostile.extend_from_slice(&[0xCC; 8]);
+    // Header ends at 69 bytes (mod 32 = 5); alignment padding allows 27.
+    hostile.extend_from_slice(&[0xCC; 28]);
     let bad = dir.join("Hostile.gguf");
     std::fs::write(&bad, &hostile).unwrap();
     assert_eq!(
         model_file(&bad.display().to_string(), &[]),
-        Err("Blocked: 8 bytes sit after the last tensor.".into())
+        Err("Blocked: 28 bytes sit after the last tensor.".into())
     );
     let _ = std::fs::remove_dir_all(dir);
 }
