@@ -1228,4 +1228,41 @@ describe("LocalAi", () => {
     ).toBeInTheDocument();
     expect(screen.queryByText(/is loaded and replaces online models/)).toBeNull();
   });
+
+  it("shows deferred note instead of is loaded while another reply is still running", async () => {
+    const base = PROFILES["16 GB GPU"];
+    const nextId = IDS["Gemma 4 12B"];
+    api.getLocalAi.mockResolvedValue({
+      ...base,
+      status: { ...base.status, model: "Gemma 4 26B-A4B" },
+      running: {
+        ...base.running,
+        loaded: true,
+        lines: ["Running now: Gemma 4 26B-A4B (Q4_K_M) on GPU"],
+      },
+    });
+    api.setLocalPreferred.mockResolvedValue({
+      ...base,
+      config: config({ preferredModel: nextId }),
+      status: { ...base.status, model: "Gemma 4 26B-A4B" },
+      forcedLabel: "Gemma 4 12B",
+      loadingModel: false,
+      loadError: null,
+      running: {
+        ...base.running,
+        loaded: true,
+        keptLoaded: true,
+        lines: ["Running now: Gemma 4 26B-A4B (Q4_K_M) on GPU"],
+      },
+    });
+
+    render(<LocalAi />);
+    const select = await screen.findByRole("combobox", { name: "Local model" });
+    await userEvent.selectOptions(select, nextId);
+
+    expect(
+      await screen.findByText("Saved Gemma 4 12B; it will load once the current reply finishes."),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/is loaded and replaces online models/)).toBeNull();
+  });
 });

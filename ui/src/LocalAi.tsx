@@ -438,7 +438,12 @@ export function LocalAi({
       } else if (next.loadError) {
         fail(next.loadError);
       } else if (!next.loadingModel && next.running.loaded) {
-        tell(`Local: ${next.forcedLabel || preferred} is loaded and replaces online models.`);
+        const chosen = next.forcedLabel || preferred;
+        if (!next.forcedLabel || next.status.model === next.forcedLabel) {
+          tell(`Local: ${chosen} is loaded and replaces online models.`);
+        } else {
+          tell(`Saved ${chosen}; it will load once the current reply finishes.`);
+        }
       } else if (!next.loadingModel && !next.running.loaded) {
         fail(`Could not load ${next.forcedLabel || preferred}.`);
       }

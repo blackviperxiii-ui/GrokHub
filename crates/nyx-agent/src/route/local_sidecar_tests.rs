@@ -2799,3 +2799,120 @@ fn forced_preferred_pick_never_falls_back_to_smaller_stand_in() {
     local_gov::reset_for_test();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn ensure_preferred_drains_background_work_and_defers_cleanly_while_reply_runs() {
+    let _one = SLOT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    stop_global();
+    local_gov::reset_for_test();
+    super::super::local_scale::clear_room();
+    let _on = crate::route::local::ForceOn::with(None);
+
+    let dir = crate::harness::test_dir("preferred-busy-switch");
+    std::fs::create_dir_all(dir.join("bin")).unwrap();
+    std::fs::create_dir_all(dir.join("models")).unwrap();
+    let bin = dir.join("bin").join(llama_server_name());
+    std::fs::write(&bin, b"stub").unwrap();
+    let gemma = dir.join("models").join("gemma-4-26b-a4b.gguf");
+    let flash_next = dir.join("models").join("qwen3.8-flash-next.gguf");
+    std::fs::write(&gemma, b"GGUF").unwrap();
+    std::fs::write(&flash_next, b"GGUF").unwrap();
+
+    let mut planted = idle_child_sidecar(600, unix_secs());
+    planted.model = gemma.clone();
+    planted.binary = bin.clone();
+    *global_slot().lock().unwrap() = Some(planted);
+
+    let _hook = set_test_start_hook(Box::new(move |paths| {
+        let mut s = idle_child_sidecar(600, unix_secs());
+        s.binary = paths.binary.clone();
+        s.model = paths.model.clone();
+        Ok(s)
+    }));
+
+    // 1. Background request in flight: drains background work and loads preferred model.
+    std::fs::write(
+        dir.join("local_ai.json"),
+        serde_json::json!({
+            "preferredModel": flash_next.to_string_lossy(),
+            "ownFiles": [gemma.to_string_lossy(), flash_next.to_string_lossy()],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    clear_paths_cache();
+    clear_refusals();
+
+    let bg_guard = {
+        let _bg =
+            super::super::local_scale::NeedGuard::set(super::super::local_scale::Need::Background);
+        busy()
+    };
+    let release_bg = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(80));
+        drop(bg_guard);
+    });
+    assert_eq!(ensure_preferred(&dir), Ok(PreferredEnsure::Loaded));
+    release_bg.join().unwrap();
+    assert_eq!(loaded().expect("loaded").model, flash_next);
+
+    // 2. User reply in flight: keeps active reply running and reports DeferredBusy,
+    // then swaps to the preferred model once the reply finishes.
+    let reply_guard = {
+        let _fg =
+            super::super::local_scale::NeedGuard::set(super::super::local_scale::Need::Normal);
+        busy()
+    };
+    std::fs::write(
+        dir.join("local_ai.json"),
+        serde_json::json!({
+            "preferredModel": gemma.to_string_lossy(),
+            "ownFiles": [gemma.to_string_lossy(), flash_next.to_string_lossy()],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    clear_paths_cache();
+    clear_refusals();
+
+    assert_eq!(ensure_preferred(&dir), Ok(PreferredEnsure::DeferredBusy));
+    assert_eq!(
+        loaded().expect("active reply server kept").model,
+        flash_next
+    );
+
+    // 3. Unresolved preferred model while busy still reports Mismatch.
+    std::fs::write(
+        dir.join("local_ai.json"),
+        serde_json::json!({
+            "preferredModel": "missing-model-not-on-disk",
+            "ownFiles": [gemma.to_string_lossy(), flash_next.to_string_lossy()],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    clear_paths_cache();
+    assert_eq!(ensure_preferred(&dir), Ok(PreferredEnsure::Mismatch));
+
+    // Restore valid preferred model, finish the reply, and confirm the next acquire swaps.
+    std::fs::write(
+        dir.join("local_ai.json"),
+        serde_json::json!({
+            "preferredModel": gemma.to_string_lossy(),
+            "ownFiles": [gemma.to_string_lossy(), flash_next.to_string_lossy()],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    clear_paths_cache();
+    drop(reply_guard);
+
+    let next = acquire_for_request(&dir).expect("next turn swaps to preferred");
+    drop(next);
+    assert_eq!(loaded().expect("preferred loaded").model, gemma);
+
+    stop_global();
+    clear_paths_cache();
+    local_gov::reset_for_test();
+    let _ = std::fs::remove_dir_all(&dir);
+}

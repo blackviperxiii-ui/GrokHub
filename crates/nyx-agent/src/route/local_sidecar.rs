@@ -1993,6 +1993,48 @@ pub fn ensure_global(config_dir: &Path) -> Result<(), String> {
     acquire(config_dir).map(drop)
 }
 
+/// Outcome of ensuring the Settings preferred model on the global sidecar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreferredEnsure {
+    /// The preferred model is resident on the active sidecar.
+    Loaded,
+    /// A user reply is in flight on the active sidecar, so the switch waits
+    /// instead of cutting the reply mid-stream.
+    DeferredBusy,
+    /// The active sidecar is running a different model and was not waiting on
+    /// an in-flight reply (for example an env override or unresolved pick).
+    Mismatch,
+}
+
+/// Ensure the Settings preferred model is loaded (or deferred only while an
+/// active user reply finishes on the current sidecar).
+pub fn ensure_preferred(config_dir: &Path) -> Result<PreferredEnsure, String> {
+    let _need = super::local_scale::NeedGuard::set(super::local_scale::Need::Normal);
+    let mut last_deferred = false;
+    for _ in 0..2 {
+        let (busy, deferred_busy) = load_for(config_dir, Want::Any, None, false)?;
+        drop(busy);
+        if loaded_matches_preferred(config_dir) {
+            return Ok(PreferredEnsure::Loaded);
+        }
+        let matches_target = resolve_preferred_file(config_dir)
+            .zip(find_model(config_dir))
+            .is_some_and(|(want, found)| same_file(&want, &found));
+        if !(deferred_busy && matches_target) {
+            return Ok(PreferredEnsure::Mismatch);
+        }
+        last_deferred = true;
+        if in_flight().saturating_sub(background_in_flight()) > 0 {
+            break;
+        }
+    }
+    if last_deferred {
+        Ok(PreferredEnsure::DeferredBusy)
+    } else {
+        Ok(PreferredEnsure::Mismatch)
+    }
+}
+
 /// Who is asking [`load`] for the sidecar.
 #[derive(Clone, Copy)]
 enum Want {
@@ -2033,7 +2075,7 @@ pub fn acquire(config_dir: &Path) -> Result<Busy, String> {
 /// since the request checked the toggle (a request already holding its
 /// [`Busy`] still finishes).
 pub fn acquire_for_request(config_dir: &Path) -> Result<Busy, String> {
-    load_for(config_dir, Want::Request, None, false)
+    load_for(config_dir, Want::Request, None, false).map(|(b, _)| b)
 }
 
 /// [`acquire_for_request`] honoring an explicit routed model pick (such as a
@@ -2049,12 +2091,13 @@ pub fn acquire_for_request_model(
         requested_model,
         allow_loaded_reuse,
     )
+    .map(|(b, _)| b)
 }
 
 /// [`acquire`]; a keep-warm load passes the [`WARM_GEN`] it started under and
 /// gives up when Local AI was turned off or the sidecar stopped since.
 fn load(config_dir: &Path, want: Want) -> Result<Busy, String> {
-    load_for(config_dir, want, None, false)
+    load_for(config_dir, want, None, false).map(|(b, _)| b)
 }
 
 enum PromotedPlan {
@@ -2083,7 +2126,7 @@ fn load_for(
     want: Want,
     requested_model: Option<&str>,
     allow_loaded_reuse: bool,
-) -> Result<Busy, String> {
+) -> Result<(Busy, bool), String> {
     wait_for_speed_test(want);
     tick_idle_unload();
     *LAST_DIR.lock().unwrap_or_else(|e| e.into_inner()) = Some(config_dir.to_path_buf());
@@ -2120,7 +2163,7 @@ fn load_for(
             restart_locked(&mut slot, false);
         }
         // A dead sidecar starts again as it was (the crash breaker counts it).
-        let (swap, vision, resolved_home) = match slot.as_ref() {
+        let (swap, vision, resolved_home, deferred_busy) = match slot.as_ref() {
             Some(side) if !side.alive() => {
                 if let Err(e) = local_gov::may_start(unix_ms()) {
                     if let Some(dead) = slot.take() {
@@ -2136,15 +2179,23 @@ fn load_for(
                 };
                 let sees = dead.sees_pictures();
                 retire(dead);
-                (again, sees, paths.model.clone())
+                (again, sees, paths.model.clone(), false)
             }
-            running if matches!(want, Want::CoRun(_)) => {
-                (co_run_plan(running.is_some()), false, paths.model.clone())
-            }
+            running if matches!(want, Want::CoRun(_)) => (
+                co_run_plan(running.is_some()),
+                false,
+                paths.model.clone(),
+                false,
+            ),
             None if matches!(want, Want::Warm(_)) && swap_back_pick().is_some() => {
                 let model = swap_back_pick().expect("swap-back pick");
                 let stand_in = Some(super::local_swap::StandIn::StartLight);
-                (Plan::Load { model, stand_in }, false, paths.model.clone())
+                (
+                    Plan::Load { model, stand_in },
+                    false,
+                    paths.model.clone(),
+                    false,
+                )
             }
             running => swap_plan_for(config_dir, &paths.model, running, want, requested_model),
         };
@@ -2208,7 +2259,7 @@ fn load_for(
                     let side = slot.as_ref().expect("same model file");
                     side.last_used_secs.store(unix_secs(), Ordering::SeqCst);
                     note_chat_request(want);
-                    return Ok(side.busy());
+                    return Ok((side.busy(), false));
                 }
                 PENDING_STEP_UP.lock().expect("pending step up").take();
                 // Only a chat's ask swaps with requests in flight, and only
@@ -2247,14 +2298,14 @@ fn load_for(
         if let Some(side) = slot.as_ref() {
             side.last_used_secs.store(unix_secs(), Ordering::SeqCst);
             note_chat_request(want);
-            return Ok(side.busy());
+            return Ok((side.busy(), deferred_busy));
         }
         // Background work never wakes the model: with none loaded it gets
         // no server, and the caller answers without the device.
         if matches!(want, Want::Request) && want_need(want) == super::local_scale::Need::Background
         {
             drop(slot);
-            return Ok(busy());
+            return Ok((busy(), false));
         }
         if local_gov::paused() {
             drop(slot);
@@ -2328,7 +2379,7 @@ fn load_for(
                 note_chat_request(want);
                 let busy = side.busy();
                 *slot = Some(side);
-                return Ok(busy);
+                return Ok((busy, false));
             }
             Err(e) => {
                 local_gov::start_failed(unix_ms());
@@ -3077,7 +3128,7 @@ fn swap_plan(
     running: Option<&Sidecar>,
     want: Want,
 ) -> (Plan, bool) {
-    let (plan, vision, _) = swap_plan_for(config_dir, home, running, want, None);
+    let (plan, vision, _, _) = swap_plan_for(config_dir, home, running, want, None);
     (plan, vision)
 }
 
@@ -3093,7 +3144,7 @@ fn swap_plan_for(
     running: Option<&Sidecar>,
     want: Want,
     requested_model: Option<&str>,
-) -> (Plan, bool, PathBuf) {
+) -> (Plan, bool, PathBuf, bool) {
     let loaded = running.map(|s| (s.model.as_path(), s.stand_in));
     let on_disk = on_disk(config_dir);
     let (home, explicit_pick) =
@@ -3150,7 +3201,7 @@ fn swap_plan_for(
         && super::local_vision::wants_picture();
     if picture {
         if running.is_some_and(Sidecar::sees_pictures) {
-            return (Plan::Keep, false, home);
+            return (Plan::Keep, false, home, false);
         }
         let all_seeing = binary
             .as_deref()
@@ -3187,10 +3238,10 @@ fn swap_plan_for(
             // With nothing running, the start walks down by itself.
             let (Some(s), Some(b), Plan::Load { model, .. }) = (running, binary.as_deref(), &p)
             else {
-                return (p, true, home);
+                return (p, true, home, false);
             };
             match autoconfig::vision_fit(b, model, Some(autoconfig::replan_free())) {
-                Ok(()) => return (p, true, home),
+                Ok(()) => return (p, true, home, false),
                 Err(r) => {
                     let hold = r.map_or(
                         super::local_swap::Hold::UntilUnload,
@@ -3212,7 +3263,12 @@ fn swap_plan_for(
     if let Some(start) = start {
         log_start(config_dir, start, &plan, loaded, &home, &now, now_ms);
     }
-    (plan, false, home)
+    let deferred_busy = matches!(plan, Plan::Keep)
+        && now.forced
+        && !now.refused.contains(&home)
+        && now.loaded.is_some_and(|(r, _)| !same_file(r, &home))
+        && now.in_flight.saturating_sub(now.background_in_flight) > 0;
+    (plan, false, home, deferred_busy)
 }
 
 /// One line in the local routing log for this turn: the class, what was
@@ -3806,7 +3862,7 @@ pub(crate) fn will_start_or_switch_for(config_dir: &Path, requested_model: Optio
     let Ok(paths) = runtime_paths(config_dir) else {
         return false;
     };
-    let (swap, vision, _) = swap_plan_for(
+    let (swap, vision, _, _) = swap_plan_for(
         config_dir,
         &paths.model,
         Some(side),

@@ -1030,6 +1030,20 @@ pub fn unload_now(config_dir: &Path) -> LocalAiView {
 /// keeps the choice and surfaces [`LocalAiView::load_error`] with no online
 /// fallback.
 pub fn set_preferred(config_dir: &Path, preferred: &str) -> Result<LocalAiView, String> {
+    set_preferred_with(
+        config_dir,
+        preferred,
+        local_sidecar::ensure_preferred,
+        refreshed,
+    )
+}
+
+fn set_preferred_with(
+    config_dir: &Path,
+    preferred: &str,
+    ensure: impl FnOnce(&Path) -> Result<local_sidecar::PreferredEnsure, String>,
+    refresh: impl FnOnce(&Path) -> LocalAiView,
+) -> Result<LocalAiView, String> {
     let preferred = preferred.trim().to_string();
     let mut config = load(config_dir).clamped(max_threads());
     config.preferred_model = preferred.clone();
@@ -1037,31 +1051,32 @@ pub fn set_preferred(config_dir: &Path, preferred: &str) -> Result<LocalAiView, 
     local_sidecar::clear_paths_cache();
     if preferred.is_empty() {
         set_manual_load_error(None);
-        return Ok(refreshed(config_dir));
+        return Ok(refresh(config_dir));
     }
     if !crate::local_use::is_on(config_dir) {
         crate::local_use::set(config_dir, true)?;
     }
     local_sidecar::set_keep_loaded(true);
     local_sidecar::clear_refusals();
-    match local_sidecar::ensure_global(config_dir) {
-        Ok(()) => {
-            if local_sidecar::loaded_matches_preferred(config_dir) {
-                set_manual_load_error(None);
-            } else {
-                let wanted = local_sidecar::preferred_label(config_dir)
-                    .unwrap_or_else(|| preferred.clone());
-                set_manual_load_error(Some(format!(
-                    "Could not load {wanted}; the active server is not running that model."
-                )));
-            }
+    match ensure(config_dir) {
+        Ok(
+            local_sidecar::PreferredEnsure::Loaded | local_sidecar::PreferredEnsure::DeferredBusy,
+        ) => {
+            set_manual_load_error(None);
+        }
+        Ok(local_sidecar::PreferredEnsure::Mismatch) => {
+            let wanted =
+                local_sidecar::preferred_label(config_dir).unwrap_or_else(|| preferred.clone());
+            set_manual_load_error(Some(format!(
+                "Could not load {wanted}; the active server is not running that model."
+            )));
         }
         Err(err) => {
             maybe_invalidate_on_load_error(config_dir, &err);
             set_manual_load_error(Some(err));
         }
     }
-    Ok(refreshed(config_dir))
+    Ok(refresh(config_dir))
 }
 
 #[cfg(unix)]

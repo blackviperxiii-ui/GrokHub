@@ -1159,3 +1159,49 @@ fn status_and_view_pin_loaded_or_forced_model_instead_of_picker_selected_when_dy
     nyx_agent::route::local_sidecar::clear_paths_cache();
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn set_preferred_clears_error_when_deferred_on_busy_reply_and_surfaces_mismatch() {
+    let dir = test_dir("preferred-deferred-busy");
+    let custom = dir.join("models").join("qwen3.8-flash-next.gguf");
+    std::fs::create_dir_all(custom.parent().unwrap()).unwrap();
+    std::fs::write(&custom, b"GGUF").unwrap();
+    let pick = custom.to_string_lossy().into_owned();
+    save(
+        &dir,
+        &LocalAiConfig {
+            own_files: vec![pick.clone()],
+            ..LocalAiConfig::default()
+        },
+    )
+    .unwrap();
+
+    set_manual_load_error(Some("stale load failure".into()));
+    let deferred = set_preferred_with(
+        &dir,
+        &pick,
+        |_| Ok(local_sidecar::PreferredEnsure::DeferredBusy),
+        view_isolated,
+    )
+    .expect("deferred preferred switch succeeds");
+    assert_eq!(deferred.config.preferred_model, pick);
+    assert_eq!(deferred.load_error, None);
+
+    let mismatch = set_preferred_with(
+        &dir,
+        &pick,
+        |_| Ok(local_sidecar::PreferredEnsure::Mismatch),
+        view_isolated,
+    )
+    .expect("mismatch still returns view with error");
+    assert_eq!(
+        mismatch.load_error.as_deref(),
+        Some(
+            "Could not load qwen3.8-flash-next.gguf; the active server is not running that model."
+        )
+    );
+
+    set_manual_load_error(None);
+    local_sidecar::clear_paths_cache();
+    let _ = std::fs::remove_dir_all(dir);
+}

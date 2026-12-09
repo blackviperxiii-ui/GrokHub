@@ -573,7 +573,7 @@ pub fn plan(n: Now<'_>) -> Plan {
         || running_forbidden
         || leaving_light
         || forced_mismatch;
-    let busy = if asked || n.explicit_pick || running_forbidden {
+    let busy = if asked || n.explicit_pick || running_forbidden || forced_mismatch {
         replies_in_flight(&n)
     } else {
         n.in_flight
