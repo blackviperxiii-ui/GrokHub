@@ -1,0 +1,1 @@
+- CI: a review-only Claude Code reviewer comments on pull requests into beta. Its review is input only, not a merge gate, and auto-merge ignores it.

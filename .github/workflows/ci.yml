@@ -313,6 +313,8 @@ jobs:
         run: bash scripts/test-release-tag-check.sh
       - name: Windows Store MSIX packaging test
         run: node --test scripts/test-windows-msix.mjs
+      - name: Auto-merge decision test
+        run: node --test .github/scripts/test_auto_merge_decision.js
       - name: Cards sync test
         run: python3 .github/scripts/test_cards_sync.py
       - name: Model profiles updater test

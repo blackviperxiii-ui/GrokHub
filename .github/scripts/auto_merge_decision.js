@@ -6,6 +6,10 @@
 
 const HOLD = ['needs-windows-shots', 'visual', 'hold'];
 const MERGE_OK = 'merge-ok';
+// Review-only checks (claude.yml's job): their comments are input for the
+// reviewer, not a gate, so the fallback merge neither waits on them nor
+// treats them as red.
+const REVIEW_ONLY = ['claude-review'];
 
 const TRAILER = /^\s*(co-authored-by|signed-off-by|reviewed-by|acked-by|tested-by|helped-by|suggested-by|reported-by)\s*:/i;
 
@@ -67,10 +71,11 @@ function decideAutoMerge(pr) {
 
 // Fallback pulls.merge gate. Same conclusions as the previous inline loop:
 // success, skipped, and neutral are clear; anything else completed is red.
-// A check whose name matches /auto-merge/ is this job and is ignored.
+// A check whose name matches /auto-merge/ is this job and is ignored, and so
+// is a REVIEW_ONLY check, running or finished red.
 function assessChecks(input) {
   const runs = (input && input.runs) || [];
-  const others = runs.filter(run => !/auto-merge/i.test(run.name));
+  const others = runs.filter(run => !/auto-merge/i.test(run.name) && !REVIEW_ONLY.includes(run.name));
   const waiting = others.filter(run => run.status !== 'completed').map(run => run.name);
   const red = others
     .filter(run => run.status === 'completed' && !['success', 'skipped', 'neutral'].includes(run.conclusion))
@@ -126,6 +131,7 @@ function planAutoMerge(pr, checks) {
 module.exports = {
   HOLD,
   MERGE_OK,
+  REVIEW_ONLY,
   commitBody,
   commitHeadline,
   changesRequestedByOwner,
