@@ -25,7 +25,8 @@ MAX_JOB_LOGS = 4
 LINE_CAP = 300
 
 _STAMP = re.compile(r"^\ufeff?\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z ?")
-_ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+# CSI and OSC sequences, any other escape, and stray control bytes but tab.
+_ANSI = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[ -/]*[0-~])|[\x00-\x08\x0b-\x1f\x7f]")
 _END = "##[error]Process completed with exit code"
 
 
@@ -86,6 +87,9 @@ class Gh:
 
     def api(self, path, method="GET", fields=None, raw=False):
         cmd = ["gh", "api", "-X", method, path.replace("{repo}", self.repo)]
+        if raw:
+            # Job logs carry color codes; gh refuses to print them without this.
+            cmd.append("--allow-escape-sequences")
         for key, value in (fields or {}).items():
             cmd += ["-f", f"{key}={value}"]
         out = subprocess.run(cmd, capture_output=True, text=True)
