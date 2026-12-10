@@ -208,6 +208,10 @@ pub struct Page {
     /// Why the next queued card waits, while the cabin is closed (it starts
     /// them itself while open).
     pub queue_note: Option<String>,
+    /// The id of the card this call added: set only by [`add_by`], so the
+    /// caller names its own card, not whichever card is new since it looked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub added: Option<String>,
 }
 
 /// One sweep's notice: "Archived 2 finished cards", with Undo.
@@ -635,6 +639,7 @@ fn page(config_dir: &Path, cards: &[BoardCard], stamp: u64) -> Page {
             && !cabin_open(config_dir, nyx_core::now_ms()))
         .then(crate::card_chat::queue_wait)
         .flatten(),
+        added: None,
     }
 }
 
@@ -694,17 +699,21 @@ pub fn add_by(config_dir: &Path, title: &str, detail: &str, by: RunOrigin) -> Re
     if title.trim().is_empty() {
         return Err("Type a title first.".into());
     }
-    let ((), page) = change(config_dir, |cards| {
+    let (id, page) = change(config_dir, |cards| {
         let mut new = BoardCard::new(&clip(title, TITLE_MAX), &clip(detail, DETAIL_MAX), "");
         new.status = BoardStatus::Todo;
         new.rank = end_rank(cards, KanbanColumn::Todo);
         if by == RunOrigin::Browser {
             web_origin::mark_card(config_dir, &new.id, &[CardPart::Words])?;
         }
+        let id = new.id.clone();
         cards.push(new);
-        Ok(())
+        Ok(id)
     })?;
-    Ok(page)
+    Ok(Page {
+        added: Some(id),
+        ..page
+    })
 }
 
 /// A run in `chat` that goes on card `id`'s words, and on those of every card
@@ -1519,6 +1528,32 @@ mod tests {
             vec!["Ship the board", "Second"],
             "a new card goes to the end of Todo"
         );
+        assert_eq!(
+            load(&dir).expect("load").added,
+            None,
+            "only an add names a card"
+        );
+    }
+
+    #[test]
+    fn an_add_names_its_own_card_when_another_lands_first() {
+        let dir = temp_dir("add-names-its-card");
+        let first = add(&dir, "Mine", "").expect("add");
+        let mine = raw(&dir)[0].id.clone();
+        assert_eq!(first.added.as_deref(), Some(mine.as_str()));
+        // Another writer's card lands; this add still names only its own.
+        add_by(&dir, "From the browser", "", RunOrigin::Browser).expect("other");
+        let second = add(&dir, "Mine too", "").expect("add");
+        let saved = raw(&dir);
+        let mine_too = saved.iter().find(|c| c.title == "Mine too").expect("saved");
+        assert_eq!(second.added.as_deref(), Some(mine_too.id.as_str()));
+        assert_ne!(second.added.as_deref(), Some(saved[1].id.as_str()));
+        let wire = serde_json::to_value(&second).expect("json");
+        assert_eq!(wire["added"], serde_json::json!(mine_too.id));
+        assert!(serde_json::to_value(load(&dir).unwrap())
+            .unwrap()
+            .get("added")
+            .is_none());
     }
 
     #[test]
