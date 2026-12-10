@@ -1599,4 +1599,50 @@ describe("LocalAi", () => {
       }),
     );
   });
+
+  it("moves focus to I understand on open, closes on Escape, and returns focus to Add", async () => {
+    const base = PROFILES["8 GB GPU"];
+    const path = "/models/third-party-chat.gguf";
+    const file: LocalFileRow = {
+      path,
+      name: "third-party-chat.gguf",
+      size: "4.6 GB",
+      source: "On this PC",
+      thirdParty: true,
+      abliterated: false,
+      needsNotice: true,
+    };
+    api.getLocalAi.mockResolvedValue({
+      ...base,
+      picker: { ...base.picker, onThisPc: [file] },
+    });
+
+    render(<LocalAi />);
+    await openAdvanced();
+
+    const row = within(screen.getByRole("list", { name: "On this PC" })).getByRole("listitem", {
+      name: file.name,
+    });
+    const addBtn = within(row).getByRole("button", { name: "Add" });
+    await userEvent.click(addBtn);
+
+    const notice = await screen.findByRole("alertdialog", { name: "About this model" });
+    const acceptBtn = within(notice).getByRole("button", { name: "I understand" });
+    expect(document.activeElement).toBe(acceptBtn);
+
+    // Escape closes/cancels the notice without adding the file and restores focus to Add.
+    await userEvent.keyboard("{Escape}");
+    expect(screen.queryByRole("alertdialog", { name: "About this model" })).toBeNull();
+    expect(added()).toEqual([]);
+    expect(document.activeElement).toBe(addBtn);
+
+    // Re-opening and clicking Cancel also closes and returns focus to Add.
+    await userEvent.click(addBtn);
+    const reopened = await screen.findByRole("alertdialog", { name: "About this model" });
+    expect(document.activeElement).toBe(within(reopened).getByRole("button", { name: "I understand" }));
+    await userEvent.click(within(reopened).getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("alertdialog", { name: "About this model" })).toBeNull();
+    expect(added()).toEqual([]);
+    expect(document.activeElement).toBe(addBtn);
+  });
 });

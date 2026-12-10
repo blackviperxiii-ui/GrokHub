@@ -1,0 +1,1 @@
+- UI: trap focus inside the third-party model notice dialog, support Escape to cancel, and restore focus to the Add button on close.

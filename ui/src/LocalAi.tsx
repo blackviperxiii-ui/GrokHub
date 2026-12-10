@@ -34,6 +34,7 @@ import {
 import { ModelLibrary, type LibraryFocus } from "./ModelLibrary";
 import { DownloadProgress, GlowBar, pctOf } from "./Progress";
 import { Toggle } from "./Toggle";
+import { useCardFocus, useModalFocus } from "./ui";
 import { VoiceRouteSettings } from "./VoiceRouteSettings";
 import { WakeWordSettings } from "./WakeWordSettings";
 import { PRODUCT_NAME } from "./brand";
@@ -171,6 +172,9 @@ export function LocalAi({
   const [filePath, setFilePath] = useState("");
   const [extraFiles, setExtraFiles] = useState<LocalFileRow[]>([]);
   const [notice, setNotice] = useState<LocalFileRow | null>(null);
+  const noticeBoxRef = useRef<HTMLDivElement>(null);
+  const noticeAcceptRef = useCardFocus<HTMLButtonElement>(notice);
+  useModalFocus(noticeBoxRef, Boolean(notice), undefined, () => setNotice(null));
   const [note, setNote] = useState<Note | null>(null);
   const [testing, setTesting] = useState(false);
   /** Reset Advanced asks first, since it drops saved and unsaved Advanced values. */
@@ -959,13 +963,13 @@ export function LocalAi({
             </button>
           </div>
           {notice && (
-            <div className="notice" role="alertdialog" aria-label="About this model">
+            <div ref={noticeBoxRef} className="notice" role="alertdialog" aria-label="About this model">
               <p>
                 <strong>{notice.name}</strong>
               </p>
               <p>{notice.thirdParty ? MODEL_NOTICE : ABLITERATED_NOTICE}</p>
               <div className="card-buttons">
-                <button type="button" className="accept" onClick={acceptNotice}>
+                <button ref={noticeAcceptRef} type="button" className="accept" onClick={acceptNotice}>
                   I understand
                 </button>
                 <button type="button" className="quiet" onClick={() => setNotice(null)}>
