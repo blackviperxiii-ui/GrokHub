@@ -73,6 +73,10 @@ class Tail(unittest.TestCase):
         self.assertEqual(out[0], "a")
         self.assertEqual(out[1], "b" * 300 + " …")
 
+    def test_other_escape_codes_and_control_bytes_are_dropped(self):
+        log = "\x1b]8;;https://x\x07link\x1b]8;;\x07 \x1b[?25lok\x1b(B\tend\x00"
+        self.assertEqual(cr.tail(log), "link ok\tend")
+
     def test_code_fences_in_the_log_cannot_close_the_block(self):
         self.assertEqual(cr.tail("```\nx"), "'''\nx")
 
