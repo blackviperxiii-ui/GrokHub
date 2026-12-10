@@ -1,0 +1,1 @@
+- UI: allow `0` GPU layers (CPU-only) and preserve raw input text while editing Local AI Advanced numeric fields.
