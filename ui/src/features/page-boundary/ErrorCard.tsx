@@ -12,16 +12,17 @@ type Props = {
   label?: string;
   className?: string;
   onRetry?: () => void;
+  retryLabel?: string;
 };
 
 /** Shared recovery card: local report already happened; Reload remounts the UI,
  * or onRetry retries the failed section load in place. */
-export function ErrorCard({ message, label, className, onRetry }: Props) {
+export function ErrorCard({ message, label, className, onRetry, retryLabel }: Props) {
   return (
     <div role="alert" className={className ?? "card"} aria-label={label}>
       <p>{message}</p>
       <button type="button" className="quiet" onClick={() => (onRetry ? onRetry() : reloadUi())}>
-        {onRetry ? "Retry" : "Reload"}
+        {retryLabel ?? (onRetry ? "Retry" : "Reload")}
       </button>
     </div>
   );
