@@ -195,4 +195,33 @@ describe("SessionsBoard", () => {
     await userEvent.selectOptions(select, "done");
     expect(await screen.findByText("Pinned to Done.")).toBeInTheDocument();
   });
+
+  it("ignores duplicate query submits while busy and preserves new agent text typed in flight", async () => {
+    render(<SessionsBoard onOpenChat={() => {}} />);
+    await screen.findByText("Ship Sessions board");
+    api.getSessionsBoard.mockClear();
+
+    let resolveQuery: (v: SessionsBoardPage) => void = () => {};
+    api.getSessionsBoard.mockImplementationOnce(
+      () => new Promise<SessionsBoardPage>((resolve) => (resolveQuery = resolve)),
+    );
+    const filterInput = screen.getByLabelText("Filter by title");
+    await userEvent.type(filterInput, "Sessions{enter}{enter}");
+    expect(api.getSessionsBoard).toHaveBeenCalledTimes(1);
+    expect(filterInput).toHaveAttribute("aria-busy", "true");
+    resolveQuery(page({ query: "Sessions" }));
+    await waitFor(() => expect(filterInput).toHaveAttribute("aria-busy", "false"));
+
+    let resolveReshape: (v: { note: string; page: SessionsBoardPage }) => void = () => {};
+    api.sessionsBoardReshape.mockImplementationOnce(
+      () => new Promise((resolve) => (resolveReshape = resolve)),
+    );
+    const agentInput = screen.getByLabelText("Organize columns") as HTMLInputElement;
+    await userEvent.type(agentInput, "first instruction{enter}");
+    await userEvent.clear(agentInput);
+    await userEvent.type(agentInput, "follow-up draft");
+    resolveReshape({ note: "Done.", page: page() });
+    expect(await screen.findByText("Done.")).toBeInTheDocument();
+    expect(agentInput.value).toBe("follow-up draft");
+  });
 });

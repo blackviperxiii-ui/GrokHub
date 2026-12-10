@@ -49,6 +49,8 @@ export function SessionsBoard({ onOpenChat }: { onOpenChat: (id: string) => void
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
+  const reqIdRef = useRef(0);
 
   function applyPage(next: SessionsBoardPage) {
     pageRef.current = next;
@@ -56,13 +58,16 @@ export function SessionsBoard({ onOpenChat }: { onOpenChat: (id: string) => void
   }
 
   function refresh(nextFilter = filter, nextQuery = applied) {
+    const id = ++reqIdRef.current;
     return getSessionsBoard(nextFilter, nextQuery).then(
       (next) => {
+        if (id !== reqIdRef.current) return;
         applyPage(next);
         setLoadError(null);
         setNote(null);
       },
       (err) => {
+        if (id !== reqIdRef.current) return;
         const msg = errorText(err);
         if (!pageRef.current) setLoadError(msg);
         else setNote(msg);
@@ -71,13 +76,16 @@ export function SessionsBoard({ onOpenChat }: { onOpenChat: (id: string) => void
   }
 
   useEffect(() => {
+    const id = ++reqIdRef.current;
     getSessionsBoard(filter, applied).then(
       (next) => {
+        if (id !== reqIdRef.current) return;
         applyPage(next);
         setLoadError(null);
         setLoading(false);
       },
       (err) => {
+        if (id !== reqIdRef.current) return;
         setLoadError(errorText(err));
         setLoading(false);
       },
@@ -99,7 +107,13 @@ export function SessionsBoard({ onOpenChat }: { onOpenChat: (id: string) => void
       sessionsBoardStamp().then(
         (current) => {
           if (current !== stamp) {
-            getSessionsBoard(filter, applied).then(applyPage, () => {});
+            const id = ++reqIdRef.current;
+            getSessionsBoard(filter, applied).then(
+              (next) => {
+                if (id === reqIdRef.current) applyPage(next);
+              },
+              () => {},
+            );
           }
         },
         () => {},
@@ -108,52 +122,66 @@ export function SessionsBoard({ onOpenChat }: { onOpenChat: (id: string) => void
   }, [stamp, filter, applied]);
 
   async function applyFilter(next: SessionsFilter) {
+    if (busyRef.current) return;
+    busyRef.current = true;
     setFilter(next);
     setBusy(true);
     try {
       await refresh(next, applied);
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   }
 
   async function applyQuery(event: FormEvent) {
     event.preventDefault();
+    if (busyRef.current) return;
+    busyRef.current = true;
     setApplied(query);
     setBusy(true);
     try {
       await refresh(filter, query);
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   }
 
   async function pin(tile: SessionsTile, columnId: string) {
+    if (busyRef.current) return;
+    busyRef.current = true;
     setBusy(true);
     try {
+      const id = ++reqIdRef.current;
       const next = await sessionsBoardPin(tile.id, columnId, filter, applied);
-      applyPage(next);
+      if (id === reqIdRef.current) applyPage(next);
       const label = next.columns.find((c) => c.id === columnId)?.label ?? columnId;
       setNote(columnId ? `Pinned to ${label}.` : "Pin cleared.");
     } catch (err) {
       setNote(errorText(err));
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   }
 
   async function askAgent(event: FormEvent) {
     event.preventDefault();
-    if (!agent.trim() || busy) return;
+    if (!agent.trim() || busyRef.current) return;
+    const sent = agent;
+    busyRef.current = true;
     setBusy(true);
     try {
-      const result = await sessionsBoardReshape(agent, filter, applied);
-      applyPage(result.page);
+      const id = ++reqIdRef.current;
+      const result = await sessionsBoardReshape(sent, filter, applied);
+      if (id === reqIdRef.current) applyPage(result.page);
       setNote(result.note);
-      setAgent("");
+      setAgent((cur) => (cur === sent ? "" : cur));
     } catch (err) {
       setNote(errorText(err));
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   }
