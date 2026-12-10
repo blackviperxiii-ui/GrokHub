@@ -71,10 +71,15 @@ function engineButton(state: LocalEngineEventState, idle: string): string {
   return idle;
 }
 
-/** Blank is Auto. */
-function numberOrNull(text: string): number | null {
+/** Blank is Auto. `allowZero` lets GPU layers hold `0` (CPU-only). */
+function numberOrNull(text: string, allowZero = false): number | null {
   const n = Number.parseInt(text, 10);
-  return Number.isFinite(n) && n > 0 ? n : null;
+  if (!Number.isFinite(n)) return null;
+  return allowZero ? (n >= 0 ? n : null) : n > 0 ? n : null;
+}
+
+function numText(n: number | null | undefined): string {
+  return n === null || n === undefined ? "" : String(n);
 }
 
 function lines(text: string): string[] {
@@ -178,6 +183,12 @@ export function LocalAi({
   const [liveLoadStep, setLiveLoadStep] = useState<LocalModelLoadEvent | null>(null);
   const [allow, setAllow] = useState(() => cachedLocalAiView?.config.manual.allowApps.join("\n") ?? "");
   const [deny, setDeny] = useState(() => cachedLocalAiView?.config.manual.denyApps.join("\n") ?? "");
+  const [nglText, setNglText] = useState(() => numText(cachedLocalAiView?.config.manual.ngl));
+  const [ctxText, setCtxText] = useState(() => numText(cachedLocalAiView?.config.manual.ctx));
+  const [threadsText, setThreadsText] = useState(() => numText(cachedLocalAiView?.config.manual.threads));
+  const [idleText, setIdleText] = useState(() =>
+    cachedLocalAiView ? String(cachedLocalAiView.config.manual.idleMinutes) : "10",
+  );
   /** The Get or Resume label to show again once a download stops. */
   const idleButton = useRef("");
 
@@ -193,6 +204,10 @@ export function LocalAi({
     setDraftState(null);
     setAllow(next.config.manual.allowApps.join("\n"));
     setDeny(next.config.manual.denyApps.join("\n"));
+    setNglText(numText(next.config.manual.ngl));
+    setCtxText(numText(next.config.manual.ctx));
+    setThreadsText(numText(next.config.manual.threads));
+    setIdleText(String(next.config.manual.idleMinutes));
   }, []);
 
   /** Takes a fresh view but leaves the form, and its unsaved edits, as it is. */
@@ -226,15 +241,20 @@ export function LocalAi({
     }
   }
 
+  const isFormEdited = (base: LocalAiConfig) =>
+    draft !== base ||
+    allow !== base.manual.allowApps.join("\n") ||
+    deny !== base.manual.denyApps.join("\n") ||
+    nglText !== numText(base.manual.ngl) ||
+    ctxText !== numText(base.manual.ctx) ||
+    threadsText !== numText(base.manual.threads) ||
+    idleText !== String(base.manual.idleMinutes);
+
   // Runs each time this section shows. With unsaved edits the form stays as it
   // is and only the status refreshes.
   const refresh = useEffectEvent((next: LocalAiView) => {
     const base = view?.config;
-    const edited =
-      base !== undefined &&
-      (draft !== base ||
-        allow !== base.manual.allowApps.join("\n") ||
-        deny !== base.manual.denyApps.join("\n"));
+    const edited = base !== undefined && isFormEdited(base);
     if (!edited) return show(next);
     keepForm(next);
   });
@@ -384,7 +404,15 @@ export function LocalAi({
       show(
         await saveLocalAi({
           ...config,
-          manual: { ...manual, allowApps: lines(allow), denyApps: lines(deny) },
+          manual: {
+            ...manual,
+            ngl: numberOrNull(nglText, true),
+            ctx: numberOrNull(ctxText),
+            threads: numberOrNull(threadsText),
+            idleMinutes: numberOrNull(idleText) ?? 1,
+            allowApps: lines(allow),
+            denyApps: lines(deny),
+          },
         }),
       );
       tell("Local AI saved.");
@@ -614,10 +642,7 @@ export function LocalAi({
   async function saveToggle(over: ToggleField, undo: ToggleField, message: string) {
     if (!view) return;
     const saved = view.config;
-    const edited =
-      config !== saved ||
-      allow !== saved.manual.allowApps.join("\n") ||
-      deny !== saved.manual.denyApps.join("\n");
+    const edited = isFormEdited(saved);
     setDraft((now) => now && { ...now, ...over });
     try {
       const next = await saveLocalAi({ ...saved, ...over });
@@ -956,8 +981,8 @@ export function LocalAi({
               <input
                 inputMode="numeric"
                 placeholder="Auto"
-                value={manual.ngl ?? ""}
-                onChange={(e) => setManual({ ngl: numberOrNull(e.target.value) })}
+                value={nglText}
+                onChange={(e) => setNglText(e.target.value)}
               />
             </label>
             <label>
@@ -965,8 +990,8 @@ export function LocalAi({
               <input
                 inputMode="numeric"
                 placeholder="Auto"
-                value={manual.ctx ?? ""}
-                onChange={(e) => setManual({ ctx: numberOrNull(e.target.value) })}
+                value={ctxText}
+                onChange={(e) => setCtxText(e.target.value)}
               />
             </label>
             <label>
@@ -974,8 +999,8 @@ export function LocalAi({
               <input
                 inputMode="numeric"
                 placeholder={`Auto (up to ${view.maxThreads})`}
-                value={manual.threads ?? ""}
-                onChange={(e) => setManual({ threads: numberOrNull(e.target.value) })}
+                value={threadsText}
+                onChange={(e) => setThreadsText(e.target.value)}
               />
             </label>
             <label>
@@ -990,9 +1015,9 @@ export function LocalAi({
               Unload after idle (minutes)
               <input
                 inputMode="numeric"
-                value={manual.idleMinutes}
+                value={idleText}
                 disabled={view.running.keptLoaded || manual.neverUnload}
-                onChange={(e) => setManual({ idleMinutes: numberOrNull(e.target.value) ?? 1 })}
+                onChange={(e) => setIdleText(e.target.value)}
               />
             </label>
           </div>

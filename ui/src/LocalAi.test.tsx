@@ -1547,4 +1547,56 @@ describe("LocalAi", () => {
     const fallbackErr = await screen.findByText("draft offer expired");
     expect(fallbackErr).toHaveClass("note", "local-note", "error");
   });
+
+  it("allows GPU layers to hold 0 and lets Unload after idle be cleared without snapping to 1", async () => {
+    const base = PROFILES["16 GB GPU"];
+    api.getLocalAi.mockResolvedValue(base);
+    api.saveLocalAi.mockImplementation(async (sent) => ({ ...base, config: sent }));
+    render(<LocalAi />);
+    await openAdvanced();
+
+    const nglInput = screen.getByLabelText("GPU layers");
+    await userEvent.type(nglInput, "0");
+    expect(nglInput).toHaveValue("0");
+
+    // Flipping a top-level toggle must keep unsaved "0" in GPU layers.
+    await userEvent.click(screen.getByLabelText(/Pause while gaming/));
+    expect(api.saveLocalAi).toHaveBeenCalledTimes(1);
+    expect(api.saveLocalAi.mock.calls[0][0].manual.ngl).toBeNull();
+    expect(nglInput).toHaveValue("0");
+
+    // Clearing Unload after idle keeps it empty mid-edit so typing "25" produces "25", not "125".
+    const idleInput = screen.getByLabelText("Unload after idle (minutes)");
+    await userEvent.clear(idleInput);
+    expect(idleInput).toHaveValue("");
+    await userEvent.type(idleInput, "25");
+    expect(idleInput).toHaveValue("25");
+
+    await userEvent.click(screen.getByRole("button", { name: "Save local AI" }));
+    expect(api.saveLocalAi).toHaveBeenLastCalledWith(
+      config({
+        pauseForGames: false,
+        manual: {
+          ...config().manual,
+          ngl: 0,
+          idleMinutes: 25,
+        },
+      }),
+    );
+    expect(nglInput).toHaveValue("0");
+
+    // Clearing GPU layers back to blank saves null (Auto).
+    await userEvent.clear(nglInput);
+    await userEvent.click(screen.getByRole("button", { name: "Save local AI" }));
+    expect(api.saveLocalAi).toHaveBeenLastCalledWith(
+      config({
+        pauseForGames: false,
+        manual: {
+          ...config().manual,
+          ngl: null,
+          idleMinutes: 25,
+        },
+      }),
+    );
+  });
 });
