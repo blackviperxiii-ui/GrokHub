@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent, type KeyboardEvent, type MouseEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent, type MouseEvent } from "react";
 import {
   getSessionsBoard,
   sessionsBoardPin,
@@ -39,6 +39,7 @@ const RUN_LABEL: Record<string, string> = {
 
 export function SessionsBoard({ onOpenChat }: { onOpenChat: (id: string) => void }) {
   const [page, setPage] = useState<SessionsBoardPage | null>(null);
+  const pageRef = useRef<SessionsBoardPage | null>(null);
   const [filter, setFilter] = useState<SessionsFilter>("everyone");
   const [query, setQuery] = useState("");
   // The query the board shows; typed text counts only once applied.
@@ -49,20 +50,22 @@ export function SessionsBoard({ onOpenChat }: { onOpenChat: (id: string) => void
   const [loadError, setLoadError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
+  function applyPage(next: SessionsBoardPage) {
+    pageRef.current = next;
+    setPage(next);
+  }
+
   function refresh(nextFilter = filter, nextQuery = applied) {
     return getSessionsBoard(nextFilter, nextQuery).then(
       (next) => {
-        setPage(next);
+        applyPage(next);
         setLoadError(null);
         setNote(null);
       },
       (err) => {
         const msg = errorText(err);
-        setPage((cur) => {
-          if (!cur) setLoadError(msg);
-          else setNote(msg);
-          return cur;
-        });
+        if (!pageRef.current) setLoadError(msg);
+        else setNote(msg);
       },
     );
   }
@@ -70,7 +73,7 @@ export function SessionsBoard({ onOpenChat }: { onOpenChat: (id: string) => void
   useEffect(() => {
     getSessionsBoard(filter, applied).then(
       (next) => {
-        setPage(next);
+        applyPage(next);
         setLoadError(null);
         setLoading(false);
       },
@@ -96,7 +99,7 @@ export function SessionsBoard({ onOpenChat }: { onOpenChat: (id: string) => void
       sessionsBoardStamp().then(
         (current) => {
           if (current !== stamp) {
-            getSessionsBoard(filter, applied).then(setPage, () => {});
+            getSessionsBoard(filter, applied).then(applyPage, () => {});
           }
         },
         () => {},
@@ -129,7 +132,7 @@ export function SessionsBoard({ onOpenChat }: { onOpenChat: (id: string) => void
     setBusy(true);
     try {
       const next = await sessionsBoardPin(tile.id, columnId, filter, applied);
-      setPage(next);
+      applyPage(next);
       const label = next.columns.find((c) => c.id === columnId)?.label ?? columnId;
       setNote(columnId ? `Pinned to ${label}.` : "Pin cleared.");
     } catch (err) {
@@ -145,7 +148,7 @@ export function SessionsBoard({ onOpenChat }: { onOpenChat: (id: string) => void
     setBusy(true);
     try {
       const result = await sessionsBoardReshape(agent, filter, applied);
-      setPage(result.page);
+      applyPage(result.page);
       setNote(result.note);
       setAgent("");
     } catch (err) {

@@ -1,0 +1,1 @@
+- UI: add Sessions board loading skeleton, plain error recovery card, column label on pin, focus retention, and PR numbers.

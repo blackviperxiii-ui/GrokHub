@@ -161,6 +161,7 @@ describe("SessionsBoard", () => {
     unmount();
 
     api.getSessionsBoard.mockRejectedValueOnce(new Error("session store unavailable"));
+    api.getSessionsBoard.mockRejectedValueOnce(new Error("still unavailable"));
     api.getSessionsBoard.mockResolvedValueOnce(page());
     render(<SessionsBoard onOpenChat={() => {}} />);
     const alert = await screen.findByRole("alert", { name: "Sessions board error" });
@@ -168,7 +169,22 @@ describe("SessionsBoard", () => {
     expect(screen.queryByText(SESSIONS_EMPTY)).toBeNull();
 
     await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByRole("alert", { name: "Sessions board error" })).toHaveTextContent(
+      "still unavailable",
+    );
+    expect(screen.queryByText(SESSIONS_EMPTY)).toBeNull();
+
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
     expect(await screen.findByText("Ship Sessions board")).toBeInTheDocument();
+  });
+
+  it("keeps focus in the title filter input when submitting a query", async () => {
+    render(<SessionsBoard onOpenChat={() => {}} />);
+    await screen.findByText("Ship Sessions board");
+    const filterInput = screen.getByLabelText("Filter by title");
+    await userEvent.type(filterInput, "Sessions{enter}");
+    await waitFor(() => expect(api.getSessionsBoard).toHaveBeenCalledWith("everyone", "Sessions"));
+    expect(document.activeElement).toBe(filterInput);
   });
 
   it("uses the column label rather than raw id when pinning a tile", async () => {
