@@ -1037,11 +1037,14 @@ export function LocalAi({
           )}
         </div>
       </details>
-      {note && (!note.scope || note.scope === "general") && (
-        <p className={noteClass} role="status">
-          {note.text}
-        </p>
-      )}
+      {note &&
+        (!note.scope ||
+          note.scope === "general" ||
+          (note.scope === "draft" && !(draftProgress || paused || draftOffer))) && (
+          <p className={noteClass} role="status">
+            {note.text}
+          </p>
+        )}
       <VoiceRouteSettings />
       <WakeWordSettings />
       {onOpenStore && (

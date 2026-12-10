@@ -1397,9 +1397,13 @@ describe("LocalAi", () => {
     api.startLocalEngineDownload.mockImplementationOnce(
       () => new Promise<LocalAiView["engine"]>((resolve) => (resolveEngine = resolve)),
     );
-    let resolveDraft: () => void = () => {};
+    let rejectDraft: (e: Error) => void = () => {};
     api.startLocalDrafterDownload.mockImplementationOnce(
-      () => new Promise<void>((resolve) => (resolveDraft = resolve)),
+      () => new Promise<void>((_, reject) => (rejectDraft = reject)),
+    );
+    let resolveCancelEngine: () => void = () => {};
+    api.cancelLocalEngineDownload.mockImplementationOnce(
+      () => new Promise<void>((resolve) => (resolveCancelEngine = resolve)),
     );
 
     render(<LocalAi />);
@@ -1448,16 +1452,25 @@ describe("LocalAi", () => {
       await within(useGroup).findByText("Local AI is off: nothing runs on the on-device model."),
     ).toBeInTheDocument();
 
-    // Double-click Get engine & Install draft -> 1 call each.
+    // Double-click Get engine & Cancel -> 1 call each and inline feedback inside Local engine.
     await userEvent.dblClick(screen.getByRole("button", { name: "Get engine" }));
     expect(api.startLocalEngineDownload).toHaveBeenCalledTimes(1);
     resolveEngine({ ...base.engine, state: "downloading", button: "Cancel" });
-    await screen.findByRole("button", { name: "Cancel" });
+    const engineGroup = screen.getByLabelText("Local engine");
+    await userEvent.dblClick(await within(engineGroup).findByRole("button", { name: "Cancel" }));
+    expect(api.cancelLocalEngineDownload).toHaveBeenCalledTimes(1);
+    resolveCancelEngine();
+    expect(
+      await within(engineGroup).findByText("Cancelled the engine download."),
+    ).toBeInTheDocument();
 
-    await screen.findByText("Advanced");
+    // Double-click Install draft & assert failure feedback renders inline with .error class.
     await userEvent.click(screen.getByText("Advanced"));
-    await userEvent.dblClick(screen.getByRole("button", { name: GEMMA_OFFER.button }));
+    const draftGroup = screen.getByLabelText("Draft model offer");
+    await userEvent.dblClick(within(draftGroup).getByRole("button", { name: GEMMA_OFFER.button }));
     expect(api.startLocalDrafterDownload).toHaveBeenCalledTimes(1);
-    resolveDraft();
+    rejectDraft(new Error("draft server down"));
+    const draftErr = await within(draftGroup).findByText("draft server down");
+    expect(draftErr).toHaveClass("note", "local-note", "error");
   });
 });
