@@ -87,7 +87,13 @@ vi.mock("./ModelLibrary", () => ({ ModelLibrary: () => null }));
 vi.mock("./VoiceRouteSettings", () => ({ VoiceRouteSettings: () => null }));
 vi.mock("./WakeWordSettings", () => ({ WakeWordSettings: () => null }));
 
-import { ABLITERATED_NOTICE, LocalAi, MODEL_NOTICE, resetLocalAiViewCache } from "./LocalAi";
+import {
+  ABLITERATED_NOTICE,
+  LocalAi,
+  MODEL_NOTICE,
+  RESET_ADVANCED_QUESTION,
+  resetLocalAiViewCache,
+} from "./LocalAi";
 import { PRODUCT_NAME } from "./brand";
 
 // Catalog ids as `local_setup` names them (every build is abliterated); Muse
@@ -796,10 +802,65 @@ describe("LocalAi", () => {
     expect(failed).toHaveAttribute("role", "status");
     expect(failed).toHaveClass("note", "local-note", "error");
     await userEvent.click(screen.getByRole("button", { name: "Reset Advanced" }));
+    expect(api.resetLocalAi).not.toHaveBeenCalled();
+    await userEvent.click(screen.getByRole("button", { name: "Reset to defaults" }));
     expect(api.resetLocalAi).toHaveBeenCalledTimes(1);
     const back = await screen.findByText("Advanced settings are back to their defaults.");
     expect(back).toHaveAttribute("role", "status");
     expect(back).not.toHaveClass("error");
+    expect(screen.queryByRole("group", { name: RESET_ADVANCED_QUESTION })).toBeNull();
+  });
+
+  it("Reset Advanced asks first and Keep my values leaves saved and unsaved values as they were", async () => {
+    const v = PROFILES["8 GB GPU"];
+    api.getLocalAi.mockResolvedValue(v);
+    api.saveLocalAi.mockResolvedValue(v);
+    render(<LocalAi />);
+    await openAdvanced();
+    await userEvent.type(screen.getByLabelText("GPU layers"), "20");
+    await userEvent.click(screen.getByRole("button", { name: "Reset Advanced" }));
+    const ask = screen.getByRole("group", { name: RESET_ADVANCED_QUESTION });
+    expect(within(ask).getByRole("button", { name: "Keep my values" })).toHaveFocus();
+    await userEvent.click(within(ask).getByRole("button", { name: "Keep my values" }));
+    expect(api.resetLocalAi).not.toHaveBeenCalled();
+    expect(screen.queryByRole("group", { name: RESET_ADVANCED_QUESTION })).toBeNull();
+    expect(screen.getByLabelText("GPU layers")).toHaveValue("20");
+    await userEvent.click(screen.getByRole("button", { name: "Save local AI" }));
+    expect(api.saveLocalAi).toHaveBeenCalledWith(config({ manual: { ...config().manual, ngl: 20 } }));
+  });
+
+  it.each([
+    {
+      label: /Pause while gaming/,
+      saved: { pauseForGames: false },
+      line: "Local AI keeps running while gaming or a fullscreen app is in front.",
+    },
+    {
+      label: /Switch to a faster model when this one is too slow/,
+      saved: { autoSwitchTooSlow: true },
+      line: `${PRODUCT_NAME} switches to a faster model on disk when measured speed falls below 2 tok/s.`,
+    },
+  ])("flipping $label saves only that field and keeps unsaved GPU layers pending", async ({ label, saved, line }) => {
+    const v = PROFILES["16 GB GPU"];
+    api.getLocalAi.mockResolvedValue(v);
+    api.saveLocalAi.mockImplementation(async (sent) => ({ ...v, config: sent }));
+    render(<LocalAi />);
+    await openAdvanced();
+    await userEvent.type(screen.getByLabelText("GPU layers"), "20");
+    await userEvent.type(screen.getByLabelText(/Always pause for these apps/), "blender");
+    await userEvent.click(screen.getByLabelText(label));
+
+    expect(api.saveLocalAi).toHaveBeenCalledTimes(1);
+    expect(api.saveLocalAi).toHaveBeenLastCalledWith(config(saved));
+    expect(api.saveLocalAi.mock.calls[0][0].manual.ngl).toBeNull();
+    expect(await screen.findByText(line)).toBeInTheDocument();
+    expect(screen.getByLabelText("GPU layers")).toHaveValue("20");
+    expect(screen.getByLabelText(/Always pause for these apps/)).toHaveValue("blender");
+
+    await userEvent.click(screen.getByRole("button", { name: "Save local AI" }));
+    expect(api.saveLocalAi).toHaveBeenLastCalledWith(
+      config({ ...saved, manual: { ...config().manual, ngl: 20, denyApps: ["blender"] } }),
+    );
   });
 
   it("offers Get engine when the local engine is missing", async () => {
