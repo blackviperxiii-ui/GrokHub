@@ -35,7 +35,13 @@ import { Menu, MenuItem } from "./Menu";
 import { ConfirmRow, PageHead, StatusLine, useNote, type Note } from "./ui";
 import { WorkflowDetail } from "./ProofDrawer";
 import { WorkflowRail, hasWorkflow } from "./WorkflowRail";
-import { WorkflowPicker, addCard, attachPick, type WorkflowPick } from "./WorkflowPicker";
+import {
+  AttachFailed,
+  WorkflowPicker,
+  addCard,
+  attachPick,
+  type WorkflowPick,
+} from "./WorkflowPicker";
 import { ago } from "./ago";
 import { startPoll } from "./features/poll/startPoll";
 import { useRovingTabs } from "./features/roving-tabs/useRovingTabs";
@@ -144,6 +150,10 @@ export function Workboard({
   });
   const [page, setPage] = useState<BoardPage | null>(null);
   const [pick, setPick] = useState<WorkflowPick>(null);
+  /** A card that was added but whose workflow did not start: Attach again. */
+  const [reattach, setReattach] = useState<{ id: string; pick: NonNullable<WorkflowPick> } | null>(
+    null,
+  );
   const [title, setTitle] = useState("");
   const [detail, setDetail] = useState("");
   const { note, ok: noteOk, fail: noteFail, clear: noteClear } = useNote();
@@ -308,11 +318,32 @@ export function Workboard({
     event.preventDefault();
     if (!title.trim() || busy) return;
     const done = pick ? "Added to Todo with its workflow." : "Added to Todo.";
-    if (await run(() => addCard(page, title, detail, pick), done)) {
+    setReattach(null);
+    const added = () => {
       setTitle("");
       setDetail("");
       setPick(null);
-    }
+    };
+    const work = async () => {
+      try {
+        return await addCard(title, detail, pick);
+      } catch (err) {
+        // The card exists: clear the form so Add card can't make a second.
+        if (err instanceof AttachFailed && pick) {
+          setReattach({ id: err.id, pick });
+          added();
+        }
+        throw err;
+      }
+    };
+    if (await run(work, done)) added();
+  }
+
+  async function attachAgain() {
+    if (!reattach || busy) return;
+    const { id, pick: again } = reattach;
+    const attach = async () => (await attachPick(id, again)) ?? getWorkboard();
+    if (await run(attach, "Workflow attached.")) setReattach(null);
   }
 
   function act(card: BoardCard, what: BoardAct, done?: string) {
@@ -461,6 +492,11 @@ export function Workboard({
         </div>
       </div>
       <StatusLine note={note} />
+      {reattach && (
+        <button type="button" className="quiet" disabled={busy} onClick={() => void attachAgain()}>
+          Attach again
+        </button>
+      )}
       {page?.queueNote && <p className="wb-queue-note">{page.queueNote}</p>}
       {page === null && !note && (
         <div className="wb-skel-grid" aria-busy="true">

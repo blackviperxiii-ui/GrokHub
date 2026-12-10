@@ -2673,6 +2673,8 @@ export interface BoardPage {
   /** Why the next queued card waits ("Waits for the open chat to finish."),
    * while the app's queue starts them; null when nothing waits. */
   queueNote: string | null;
+  /** The id of the card this add made; only `workboardAdd` sets it. */
+  added?: string;
 }
 
 export interface BoardSwept {
