@@ -5,6 +5,8 @@ Unicode true
 ; uninstall confirm-page show/leave functions (optional models + projects
 ; wipe checkboxes), plus always passing /UPDATE on installer-driven
 ; uninstall-before-reinstall so a manual upgrade never wipes data.
+; Also compiles under tauri-bundler 2.11.0 (Tauri CLI 2.13): it declares and
+; sets the vars that the 2.11 language strings read.
 ; Keep this file in sync when bumping the Tauri bundler major/minor.
 ManifestDPIAware true
 ; Add in `dpiAwareness` `PerMonitorV2` to manifest for Windows 10 1607+ (note this should not affect lower versions since they should be able to ignore this and pick up `dpiAware` `true` set by `ManifestDPIAware true`)
@@ -38,6 +40,12 @@ ManifestDPIAwareness PerMonitorV2
 !include "StrFunc.nsh"
 ${StrCase}
 ${StrLoc}
+
+; Confirm-page checkbox vars. Declared before the hooks include, since the
+; hooks' un.NyxConfirmShow/un.NyxConfirmLeave read them and NSIS rejects a
+; variable used before its Var line ("Usage: Pop $(user_var: output)").
+Var DeleteAppDataCheckbox
+Var DeleteAppDataCheckboxState
 
 {{#if installer_hooks}}
 !include "{{installer_hooks}}"
@@ -83,6 +91,11 @@ Var UpdateMode
 Var NoShortcutMode
 Var WixMode
 Var OldMainBinaryName
+; Read by the tauri-bundler 2.11 (Tauri CLI 2.13) language strings
+; olderOrUnknownVersionInstalled, webview2DownloadError and webview2InstallError.
+Var ExistingVersionKind
+Var Webview2DownloadResult
+Var Webview2InstallExitCode
 
 Name "${PRODUCTNAME}"
 BrandingText "${COPYRIGHT}"
@@ -264,6 +277,7 @@ Function PageReinstall
     !insertmacro MUI_HEADER_TEXT "$(alreadyInstalled)" "$(chooseMaintenanceOption)"
   ; Upgrading
   ${ElseIf} $R0 = 1
+    StrCpy $ExistingVersionKind $R4
     StrCpy $R1 "$(olderOrUnknownVersionInstalled)"
     StrCpy $R2 "$(uninstallBeforeInstalling)"
     StrCpy $R3 "$(dontUninstall)"
@@ -458,11 +472,17 @@ FunctionEnd
 
 ; Uninstaller Pages
 ; 1. Confirm uninstall page
-Var DeleteAppDataCheckbox
-Var DeleteAppDataCheckboxState
+; (DeleteAppDataCheckbox and DeleteAppDataCheckboxState are declared above the
+; hooks include, because installer-hooks.nsh compiles un.NyxConfirmShow there.)
 !define /ifndef WS_EX_LAYOUTRTL         0x00400000
 ; Nyx Agent hooks may replace the confirm-page show/leave functions so the
 ; uninstall page can offer optional "models" and "projects" wipe checkboxes.
+; The hooks name them in NYX_CONFIRM_SHOW/LEAVE; they become the MUI page
+; callbacks only here, so no earlier page picks them up.
+!ifdef NYX_CONFIRM_SHOW
+  !define MUI_PAGE_CUSTOMFUNCTION_SHOW ${NYX_CONFIRM_SHOW}
+  !define MUI_PAGE_CUSTOMFUNCTION_LEAVE ${NYX_CONFIRM_LEAVE}
+!endif
 !define /ifndef MUI_PAGE_CUSTOMFUNCTION_SHOW un.ConfirmShow
 Function un.ConfirmShow ; Add add a `Delete app data` check box
   ; $1 inner dialog HWND
@@ -621,6 +641,7 @@ Section WebView2
         DetailPrint "$(webview2Downloading)"
         NSISdl::download "https://go.microsoft.com/fwlink/p/?LinkId=2124703" "$TEMP\MicrosoftEdgeWebview2Setup.exe"
         Pop $0
+        StrCpy $Webview2DownloadResult $0
         ${If} $0 == "success"
           DetailPrint "$(webview2DownloadSuccess)"
         ${Else}
@@ -653,6 +674,7 @@ Section WebView2
         DetailPrint "$(installingWebview2)"
         ; $6 holds the path to the webview2 installer
         ExecWait "$6 ${WEBVIEW2INSTALLERARGS} /install" $1
+        StrCpy $Webview2InstallExitCode $1
         ${If} $1 = 0
           DetailPrint "$(webview2InstallSuccess)"
         ${Else}
@@ -679,6 +701,7 @@ Section WebView2
             ; Chromium updater docs: https://source.chromium.org/chromium/chromium/src/+/main:docs/updater/user_manual.md
             ; Modified from "HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Microsoft EdgeWebView\ModifyPath"
             ExecWait `"$R1" /install appguid=${WEBVIEW2APPGUID}&needsadmin=true` $1
+            StrCpy $Webview2InstallExitCode $1
             ${If} $1 = 0
               DetailPrint "$(webview2InstallSuccess)"
             ${Else}

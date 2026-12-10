@@ -1,0 +1,1 @@
+- Windows: the NSIS installer builds again. The uninstall confirm page's checkbox vars are declared before the hooks include, the hooks' confirm-page callbacks now attach only to the uninstall confirm page, and the vendored template sets the vars the Tauri CLI 2.13 language strings read. The delete-app-data, models and projects checkboxes are unchanged.

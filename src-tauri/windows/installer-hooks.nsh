@@ -54,9 +54,12 @@ Var NyxDeleteModelsState
 Var NyxDeleteProjectsCheckbox
 Var NyxDeleteProjectsState
 
-; Take over the uninstall confirm page (template uses !define /ifndef for these).
-!define MUI_PAGE_CUSTOMFUNCTION_SHOW un.NyxConfirmShow
-!define MUI_PAGE_CUSTOMFUNCTION_LEAVE un.NyxConfirmLeave
+; Take over the uninstall confirm page. The vendored installer.nsi turns these
+; into MUI_PAGE_CUSTOMFUNCTION_SHOW/LEAVE right before MUI_UNPAGE_CONFIRM.
+; Defining the MUI_* names here instead would attach them to the first page
+; MUI inserts (the installer's welcome page), which can't call un. functions.
+!define NYX_CONFIRM_SHOW un.NyxConfirmShow
+!define NYX_CONFIRM_LEAVE un.NyxConfirmLeave
 
 ; Delete known keyring accounts for one Windows Credential Manager service.
 ; Target names are "<account>.<service>" (windows-native-keyring-store default).
