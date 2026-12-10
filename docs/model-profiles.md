@@ -76,3 +76,4 @@ python3 .github/scripts/local_profiles.py check   # what CI runs
 ```
 
 Raise the catalog's `version` with any change, so a newer signed catalog reaches older apps.
+
