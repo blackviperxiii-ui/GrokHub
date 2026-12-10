@@ -188,6 +188,35 @@ fn uninstall_hooks_wipe_app_data_only_when_not_updating() {
         "vendored template must allow hooks to replace the confirm-page show/leave: {}",
         template_path.display()
     );
+
+    // makensis compiles the hooks where the template includes them, so every
+    // var their functions read must be declared above that include.
+    let include_at = template_text
+        .find(r#"!include "{{installer_hooks}}""#)
+        .expect("template includes the hooks");
+    for var in ["DeleteAppDataCheckbox", "DeleteAppDataCheckboxState"] {
+        let declared_at = template_text
+            .find(&format!("Var {var}\n"))
+            .unwrap_or_else(|| panic!("template must declare {var}"));
+        assert!(
+            declared_at < include_at,
+            "Var {var} must come before the hooks include"
+        );
+    }
+    // MUI attaches MUI_PAGE_CUSTOMFUNCTION_* to the next page it inserts, which
+    // is the installer's welcome page when the hooks define them, and it can't
+    // call un. functions. The hooks name them; the template applies them.
+    assert!(
+        !text.contains("!define MUI_PAGE_CUSTOMFUNCTION_"),
+        "hooks must not define MUI_PAGE_CUSTOMFUNCTION_* directly"
+    );
+    assert!(
+        text.contains("!define NYX_CONFIRM_SHOW un.NyxConfirmShow")
+            && text.contains("!define NYX_CONFIRM_LEAVE un.NyxConfirmLeave")
+            && template_text.contains("!define MUI_PAGE_CUSTOMFUNCTION_SHOW ${NYX_CONFIRM_SHOW}")
+            && template_text.contains("!define MUI_PAGE_CUSTOMFUNCTION_LEAVE ${NYX_CONFIRM_LEAVE}"),
+        "confirm page must use the Nyx show/leave functions"
+    );
 }
 
 #[test]
