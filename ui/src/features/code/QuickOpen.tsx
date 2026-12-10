@@ -1,12 +1,16 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
-import { codeFilesList, type CodeFileEntry } from "../../api";
+import { codeFilesWalk, type CodeFileEntry } from "../../api";
 import { useModalFocus } from "../../ui";
-import { collectProjectFiles } from "./collectProjectFiles";
 import { rankQuickOpen } from "./rankQuickOpen";
 
 export const QUICK_OPEN_TITLE = "Quick open";
 export const QUICK_OPEN_LABEL = "Open a file by name";
 const SHOWN = 40;
+
+/** The note shown when the project has more files than quick open lists. */
+export function quickOpenCappedNote(count: number): string {
+  return `Showing the first ${count.toLocaleString("en-US")} files.`;
+}
 
 /** Split `file:line` into `{ query, line }` when `:line` is a positive integer after a non-empty query. */
 export function parseQuickOpenQuery(raw: string): { query: string; line?: number } {
@@ -17,7 +21,7 @@ export function parseQuickOpenQuery(raw: string): { query: string; line?: number
   return { query: match[1], line };
 }
 
-/** Ctrl+P file picker: match-sorter over a BFS walk of the project. */
+/** Ctrl+P file picker: match-sorter over the backend walk of the project. */
 export default function QuickOpen({
   onPick,
   onClose,
@@ -30,15 +34,17 @@ export default function QuickOpen({
   const [files, setFiles] = useState<CodeFileEntry[] | null>(null);
   const [at, setAt] = useState(0);
   const [loadNote, setLoadNote] = useState<string | null>(null);
+  const [capped, setCapped] = useState(false);
   useModalFocus(box, true, undefined, onClose);
 
   useEffect(() => {
     let alive = true;
-    void collectProjectFiles(codeFilesList).then(
+    void codeFilesWalk().then(
       (got) => {
         if (!alive) return;
-        setFiles(got);
-        if (got.length === 0) setLoadNote("No files found in this project.");
+        setFiles(got.files);
+        setCapped(got.truncated);
+        if (got.files.length === 0) setLoadNote("No files found in this project.");
       },
       (err) => {
         if (!alive) return;
@@ -139,6 +145,11 @@ export default function QuickOpen({
               <span>{row.path}</span>
             </li>
           ))}
+          {capped && files && files.length > 0 && (
+            <li className="note" role="presentation">
+              {quickOpenCappedNote(files.length)}
+            </li>
+          )}
         </ul>
         <button type="button" className="quiet" onClick={onClose}>
           Close

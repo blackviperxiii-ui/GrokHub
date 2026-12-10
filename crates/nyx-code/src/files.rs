@@ -263,6 +263,96 @@ pub fn list_page(workspace: &Path, rel: &str, offset: usize, limit: usize) -> Re
     })
 }
 
+/// The most files one [`walk`] returns.
+pub const WALK_MAX: usize = 5000;
+/// Folders [`walk`] never enters: installed packages and build output.
+pub const WALK_SKIP: &[&str] = &[
+    "node_modules",
+    "target",
+    "dist",
+    "build",
+    ".venv",
+    "__pycache__",
+    ".next",
+];
+/// The most names one [`walk`] reads before it stops, so a huge tree that
+/// isn't ignored still answers.
+const WALK_READ_MAX: usize = 200_000;
+
+/// The project's files for quick open, cut at the `max` given to [`walk`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileWalk {
+    pub files: Vec<Entry>,
+    /// True when the walk stopped before it saw every file.
+    pub truncated: bool,
+}
+
+/// Every file of the workspace, by path, for quick open. `.git`, the
+/// [`WALK_SKIP`] folders and paths the project's `.gitignore` files leave
+/// out are skipped, and a symlink is listed only when it is a file inside the
+/// workspace. Stops after `max` files.
+pub fn walk(workspace: &Path, max: usize) -> Result<FileWalk, String> {
+    let root = real_root(workspace)?;
+    let walker = ignore::WalkBuilder::new(&root)
+        .hidden(false)
+        .parents(false)
+        .git_global(false)
+        .require_git(false)
+        .follow_links(false)
+        .sort_by_file_name(|a, b| a.cmp(b))
+        .filter_entry(|e| {
+            let name = e.file_name().to_string_lossy();
+            let dir = e.file_type().is_some_and(|t| t.is_dir());
+            e.depth() == 0
+                || !(name.eq_ignore_ascii_case(".git")
+                    || (dir && WALK_SKIP.contains(&name.as_ref())))
+        })
+        .build();
+    let mut files = Vec::new();
+    let mut truncated = false;
+    for (seen, item) in walker.enumerate() {
+        if seen == WALK_READ_MAX {
+            truncated = true;
+            break;
+        }
+        let Ok(item) = item else {
+            continue;
+        };
+        let Some(kind) = item.file_type() else {
+            continue;
+        };
+        if kind.is_symlink() {
+            let Ok(real) = item.path().canonicalize() else {
+                continue;
+            };
+            if !real.starts_with(&root) || !real.is_file() {
+                continue;
+            }
+        } else if !kind.is_file() {
+            continue;
+        }
+        let Ok(rel) = item.path().strip_prefix(&root) else {
+            continue;
+        };
+        if files.len() == max {
+            truncated = true;
+            break;
+        }
+        let path = rel
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/");
+        files.push(Entry {
+            name: item.file_name().to_string_lossy().into_owned(),
+            path,
+            dir: false,
+        });
+    }
+    Ok(FileWalk { files, truncated })
+}
+
 /// [`write`], then put the save in the activity log: the path and size only.
 pub fn write_logged(
     config_dir: &Path,

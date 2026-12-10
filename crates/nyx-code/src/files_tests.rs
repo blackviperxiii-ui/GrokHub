@@ -360,3 +360,47 @@ fn lists_large_folder_in_pages() {
     assert!(past.entries.is_empty());
     assert!(!past.more);
 }
+
+#[test]
+fn walk_finds_deep_source_past_heavy_and_ignored_folders() {
+    let ws = temp("walk");
+    for n in 0..300 {
+        let pkg = ws.join(format!("node_modules/pkg{n:03}"));
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::write(pkg.join("index.js"), "").unwrap();
+    }
+    for skip in WALK_SKIP {
+        std::fs::create_dir_all(ws.join(skip)).unwrap();
+        std::fs::write(ws.join(skip).join("out.js"), "").unwrap();
+    }
+    std::fs::create_dir_all(ws.join("src/a/b")).unwrap();
+    std::fs::write(ws.join("src/a/b/c.ts"), "").unwrap();
+    std::fs::create_dir_all(ws.join(".git")).unwrap();
+    std::fs::write(ws.join(".git/HEAD"), "").unwrap();
+    std::fs::create_dir_all(ws.join("logs")).unwrap();
+    std::fs::write(ws.join("logs/run.log"), "").unwrap();
+    std::fs::write(ws.join(".gitignore"), "logs/\n").unwrap();
+
+    let got = walk(&ws, 50).unwrap();
+    let paths: Vec<&str> = got.files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(paths, [".gitignore", "src/a/b/c.ts"]);
+    assert_eq!(got.files[1].name, "c.ts");
+    assert!(!got.files[1].dir);
+    assert!(!got.truncated);
+}
+
+#[test]
+fn walk_stops_at_max_and_says_so() {
+    let ws = temp("walk-cap");
+    for name in ["a.rs", "b.rs", "c.rs"] {
+        std::fs::write(ws.join(name), "").unwrap();
+    }
+    let got = walk(&ws, 2).unwrap();
+    let paths: Vec<&str> = got.files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(paths, ["a.rs", "b.rs"]);
+    assert!(got.truncated);
+
+    let all = walk(&ws, 3).unwrap();
+    assert_eq!(all.files.len(), 3);
+    assert!(!all.truncated);
+}

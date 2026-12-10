@@ -3567,6 +3567,7 @@ dependencies = [
 name = "nyx-code"
 version = "3.12.0"
 dependencies = [
+ "ignore",
  "keyring",
  "nyx-agent",
  "nyx-core",

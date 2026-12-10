@@ -1855,6 +1855,7 @@ mod tests {
             "code_secret_set",
             "code_secret_delete",
             "code_files_list",
+            "code_files_walk",
             "code_file_read",
             "code_file_write",
             "code_term_open",
