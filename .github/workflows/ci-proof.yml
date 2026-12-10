@@ -1,0 +1,22 @@
+name: CI proof
+# Throwaway: proves the lean gate on a branch that never merges. Deleted after.
+on:
+  pull_request:
+    branches: [ci-proof-base]
+    types: [opened, synchronize, reopened, ready_for_review]
+  push:
+    branches: [ci-proof-base]
+permissions:
+  contents: read
+jobs:
+  ci:
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: read
+      issues: write
+    uses: ./.github/workflows/ci.yml
+    with:
+      issue_test: ${{ github.event_name == 'push' }}
+      force_fail: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[force-fail]') }}
+    secrets: inherit
