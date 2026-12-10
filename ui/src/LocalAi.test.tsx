@@ -1409,7 +1409,7 @@ describe("LocalAi", () => {
     render(<LocalAi />);
     await screen.findByRole("button", { name: "Keep loaded" });
 
-    // Double-click Keep loaded -> 1 call, confirmation rendered inside Running now.
+    // Double-click Keep loaded -> 1 call, disabled while pending, confirmation inside Running now.
     await userEvent.dblClick(screen.getByRole("button", { name: "Keep loaded" }));
     expect(api.setLocalKeepLoaded).toHaveBeenCalledTimes(1);
     expect(screen.getByRole("button", { name: "Keep loaded" })).toBeDisabled();
@@ -1419,9 +1419,20 @@ describe("LocalAi", () => {
       await within(runningGroup).findByText("Model will stay loaded."),
     ).toBeInTheDocument();
 
-    // Double-click Dynamic & Unload now -> 1 call each.
+    // Toggle back to Let it unload -> confirmation inside Running now.
+    api.setLocalKeepLoaded.mockResolvedValueOnce({
+      ...base,
+      running: { ...base.running, loaded: true, keptLoaded: false, dynamic: false },
+    });
+    await userEvent.click(screen.getByRole("button", { name: "Let it unload" }));
+    expect(
+      await within(runningGroup).findByText("Model can unload when idle."),
+    ).toBeInTheDocument();
+
+    // Double-click Dynamic & Unload now -> 1 call each, disabled while pending.
     await userEvent.dblClick(screen.getByRole("button", { name: "Turn on Dynamic" }));
     expect(api.setLocalDynamic).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("button", { name: "Turn on Dynamic" })).toBeDisabled();
     resolveDyn({ ...base, running: { ...base.running, loaded: true, dynamic: true } });
     expect(
       await within(runningGroup).findByText("Dynamic is on: each task gets the model best at it."),
@@ -1429,48 +1440,111 @@ describe("LocalAi", () => {
 
     await userEvent.dblClick(screen.getByRole("button", { name: "Unload now" }));
     expect(api.unloadLocalModel).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("button", { name: "Unload now" })).toBeDisabled();
     resolveUnload({ ...base, running: { ...base.running, loaded: false } });
     expect(
       await within(runningGroup).findByText("Unloaded the model. It loads again with the next reply."),
     ).toBeInTheDocument();
 
-    // Double-click Typo tidy -> 1 call, status inside Typo tidy group.
+    // Running error renders inline inside Running now with .error class.
+    api.setLocalDynamic.mockRejectedValueOnce(new Error("dynamic toggle failed"));
+    await userEvent.click(screen.getByRole("button", { name: "Turn off Dynamic" }));
+    expect(await within(runningGroup).findByText("dynamic toggle failed")).toHaveClass(
+      "note",
+      "local-note",
+      "error",
+    );
+
+    // Double-click Typo tidy -> 1 call, disabled while pending, status & error inside Typo tidy group.
     const tidyGroup = screen.getByRole("group", { name: "Typo tidy" });
     await userEvent.dblClick(within(tidyGroup).getByRole("switch"));
     expect(api.setPromptTidy).toHaveBeenCalledTimes(1);
+    expect(within(tidyGroup).getByRole("switch")).toBeDisabled();
     resolveTidy({ ...base, tidy: { ...base.tidy, on: true } });
     expect(
       await within(tidyGroup).findByText("Typo tidy is on: the on-device model fixes typos while it's loaded."),
     ).toBeInTheDocument();
+    api.setPromptTidy.mockRejectedValueOnce(new Error("tidy save failed"));
+    await userEvent.click(within(tidyGroup).getByRole("switch"));
+    expect(await within(tidyGroup).findByText("tidy save failed")).toHaveClass(
+      "note",
+      "local-note",
+      "error",
+    );
 
-    // Double-click Use Local AI -> 1 call, status inside Use Local AI group.
+    // Double-click Use Local AI -> 1 call, disabled while pending, status & error inside Use Local AI group.
     const useGroup = screen.getByRole("group", { name: "Use Local AI" });
     await userEvent.dblClick(within(useGroup).getByRole("switch"));
     expect(api.setLocalUse).toHaveBeenCalledTimes(1);
+    expect(within(useGroup).getByRole("switch")).toBeDisabled();
     resolveUse({ ...base, localUse: { ...base.localUse, on: false } });
     expect(
       await within(useGroup).findByText("Local AI is off: nothing runs on the on-device model."),
     ).toBeInTheDocument();
+    api.setLocalUse.mockRejectedValueOnce(new Error("use toggle failed"));
+    await userEvent.click(within(useGroup).getByRole("switch"));
+    expect(await within(useGroup).findByText("use toggle failed")).toHaveClass(
+      "note",
+      "local-note",
+      "error",
+    );
 
-    // Double-click Get engine & Cancel -> 1 call each and inline feedback inside Local engine.
+    // Double-click Get engine & Cancel -> 1 call each, disabled while pending, status & error inside Local engine.
     await userEvent.dblClick(screen.getByRole("button", { name: "Get engine" }));
     expect(api.startLocalEngineDownload).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("button", { name: "Get engine" })).toBeDisabled();
     resolveEngine({ ...base.engine, state: "downloading", button: "Cancel" });
     const engineGroup = screen.getByLabelText("Local engine");
     await userEvent.dblClick(await within(engineGroup).findByRole("button", { name: "Cancel" }));
     expect(api.cancelLocalEngineDownload).toHaveBeenCalledTimes(1);
+    expect(within(engineGroup).getByRole("button", { name: "Cancel" })).toBeDisabled();
     resolveCancelEngine();
     expect(
       await within(engineGroup).findByText("Cancelled the engine download."),
     ).toBeInTheDocument();
+    api.cancelLocalEngineDownload.mockRejectedValueOnce(new Error("engine cancel failed"));
+    await userEvent.click(within(engineGroup).getByRole("button", { name: "Cancel" }));
+    expect(await within(engineGroup).findByText("engine cancel failed")).toHaveClass(
+      "note",
+      "local-note",
+      "error",
+    );
 
-    // Double-click Install draft & assert failure feedback renders inline with .error class.
+    // Double-click Install draft -> disabled while pending, failure renders inline with .error class.
     await userEvent.click(screen.getByText("Advanced"));
     const draftGroup = screen.getByLabelText("Draft model offer");
-    await userEvent.dblClick(within(draftGroup).getByRole("button", { name: GEMMA_OFFER.button }));
+    const draftBtn = within(draftGroup).getByRole("button", { name: GEMMA_OFFER.button });
+    await userEvent.dblClick(draftBtn);
     expect(api.startLocalDrafterDownload).toHaveBeenCalledTimes(1);
+    expect(draftBtn).toBeDisabled();
     rejectDraft(new Error("draft server down"));
     const draftErr = await within(draftGroup).findByText("draft server down");
     expect(draftErr).toHaveClass("note", "local-note", "error");
+  });
+
+  it("falls back to the panel status slot for draft errors when the draft offer block is gone", async () => {
+    const base = PROFILES["16 GB GPU"];
+    api.getLocalAi.mockResolvedValue({
+      ...base,
+      draftOffer: GEMMA_OFFER,
+    });
+    let rejectDraft: (e: Error) => void = () => {};
+    api.startLocalDrafterDownload.mockImplementationOnce(
+      () => new Promise<void>((_, reject) => (rejectDraft = reject)),
+    );
+
+    render(<LocalAi />);
+    await userEvent.click(await screen.findByText("Advanced"));
+    const draftGroup = screen.getByLabelText("Draft model offer");
+    await userEvent.click(within(draftGroup).getByRole("button", { name: GEMMA_OFFER.button }));
+
+    // Rescan returns a view with no draft offer / progress / pause before the click rejects.
+    api.rescanLocalAi.mockResolvedValueOnce({ ...base, draftOffer: null });
+    await userEvent.click(screen.getByRole("button", { name: "Rescan" }));
+    await waitFor(() => expect(screen.queryByLabelText("Draft model offer")).toBeNull());
+
+    rejectDraft(new Error("draft offer expired"));
+    const fallbackErr = await screen.findByText("draft offer expired");
+    expect(fallbackErr).toHaveClass("note", "local-note", "error");
   });
 });
