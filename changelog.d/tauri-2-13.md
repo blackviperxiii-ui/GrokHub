@@ -1,0 +1,1 @@
+- Build: Rust `tauri` crate bumped to 2.13.0 (with `webkit2gtk` 3, which it now uses) so it matches `@tauri-apps/api` and `@tauri-apps/cli` 2.13.0 and beta release builds pass the Tauri version check again.
