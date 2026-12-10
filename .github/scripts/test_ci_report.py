@@ -80,6 +80,10 @@ class Tail(unittest.TestCase):
     def test_code_fences_in_the_log_cannot_close_the_block(self):
         self.assertEqual(cr.tail("```\nx"), "'''\nx")
 
+    def test_the_tail_starts_at_the_failing_step(self):
+        log = "\n".join(["##[group]Run actions/checkout", "cleanup", "##[endgroup]", "##[group]Run node check.mjs", "FAIL x", "##[error]Process completed with exit code 1.", "post step"])
+        self.assertEqual(cr.tail(log).splitlines(), ["##[group]Run node check.mjs", "FAIL x", "##[error]Process completed with exit code 1."])
+
 
 class Failures(unittest.TestCase):
     def test_names_each_failed_job_and_its_step(self):

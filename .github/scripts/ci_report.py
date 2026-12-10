@@ -28,14 +28,21 @@ _STAMP = re.compile(r"^\ufeff?\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z ?")
 # CSI and OSC sequences, any other escape, and stray control bytes but tab.
 _ANSI = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[ -/]*[0-~])|[\x00-\x08\x0b-\x1f\x7f]")
 _END = "##[error]Process completed with exit code"
+_STEP = "##[group]Run "
 
 
 def tail(log, n=TAIL_LINES):
-    """The last n lines up to the step's exit line, without timestamps or colors."""
+    """The last n lines of the failing step, without timestamps or colors.
+
+    The window ends at the step's exit line and starts no earlier than that
+    step's own header, so lines of earlier steps don't crowd it out.
+    """
     lines = [_ANSI.sub("", _STAMP.sub("", line)) for line in log.splitlines()]
     end = next((i for i, line in enumerate(lines) if line.startswith(_END)), None)
     if end is not None:
         lines = lines[: end + 1]
+        start = next((i for i in range(len(lines) - 1, -1, -1) if lines[i].startswith(_STEP)), 0)
+        lines = lines[start:]
     while lines and not lines[-1].strip():
         lines.pop()
     out = [line if len(line) <= LINE_CAP else line[:LINE_CAP] + " …" for line in lines[-n:]]
