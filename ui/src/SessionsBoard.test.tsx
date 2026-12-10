@@ -224,4 +224,77 @@ describe("SessionsBoard", () => {
     expect(await screen.findByText("Done.")).toBeInTheDocument();
     expect(agentInput.value).toBe("follow-up draft");
   });
+
+  it("ignores stale background poll responses and finishes loading if a filter supersedes initial load", async () => {
+    // 1. User switches filter while initial load is still pending, and the filter fails before initial load settles.
+    let rejectFilter: (e: Error) => void = () => {};
+    api.getSessionsBoard
+      .mockImplementationOnce(() => new Promise<SessionsBoardPage>(() => {}))
+      .mockImplementationOnce(
+        () => new Promise<SessionsBoardPage>((_, reject) => (rejectFilter = reject)),
+      );
+
+    const { unmount } = render(<SessionsBoard onOpenChat={() => {}} />);
+    await userEvent.click(screen.getByRole("button", { name: "Involving me" }));
+    rejectFilter(new Error("filter request failed"));
+    expect(
+      await screen.findByRole("alert", { name: "Sessions board error" }),
+    ).toHaveTextContent("filter request failed");
+    unmount();
+
+    // 2. An in-flight background poll response never overwrites a user filter request.
+    api.getSessionsBoard.mockClear();
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      api.getSessionsBoard.mockResolvedValueOnce(page({ stamp: 1 }));
+      render(<SessionsBoard onOpenChat={() => {}} />);
+      await screen.findByText("Ship Sessions board");
+
+      let resolvePollFetch: (v: SessionsBoardPage) => void = () => {};
+      api.sessionsBoardStamp.mockResolvedValue(2);
+      api.getSessionsBoard
+        .mockImplementationOnce(() => new Promise<SessionsBoardPage>((resolve) => (resolvePollFetch = resolve)))
+        .mockResolvedValueOnce(
+          page({
+            filter: "involvingMe",
+            columns: [
+              {
+                id: "working",
+                label: "Filtered Working",
+                rule: "running",
+                fallback: false,
+                tiles: [],
+              },
+            ],
+          }),
+        );
+
+      await vi.advanceTimersByTimeAsync(3100);
+      await waitFor(() => expect(api.getSessionsBoard).toHaveBeenCalledTimes(2));
+
+      const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+      await user.click(screen.getByRole("button", { name: "Involving me" }));
+      await screen.findByRole("region", { name: "Filtered Working" });
+
+      resolvePollFetch(
+        page({
+          filter: "everyone",
+          columns: [
+            {
+              id: "working",
+              label: "Stale Poll Working",
+              rule: "running",
+              fallback: false,
+              tiles: [],
+            },
+          ],
+        }),
+      );
+      await Promise.resolve();
+      expect(screen.queryByRole("region", { name: "Stale Poll Working" })).toBeNull();
+      expect(screen.getByRole("region", { name: "Filtered Working" })).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

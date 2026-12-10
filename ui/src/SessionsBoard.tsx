@@ -65,31 +65,39 @@ export function SessionsBoard({ onOpenChat }: { onOpenChat: (id: string) => void
         applyPage(next);
         setLoadError(null);
         setNote(null);
+        setLoading(false);
       },
       (err) => {
         if (id !== reqIdRef.current) return;
         const msg = errorText(err);
         if (!pageRef.current) setLoadError(msg);
         else setNote(msg);
+        setLoading(false);
       },
     );
   }
 
   useEffect(() => {
+    let cancelled = false;
     const id = ++reqIdRef.current;
-    getSessionsBoard(filter, applied).then(
-      (next) => {
-        if (id !== reqIdRef.current) return;
-        applyPage(next);
-        setLoadError(null);
-        setLoading(false);
-      },
-      (err) => {
-        if (id !== reqIdRef.current) return;
-        setLoadError(errorText(err));
-        setLoading(false);
-      },
-    );
+    getSessionsBoard(filter, applied)
+      .then(
+        (next) => {
+          if (cancelled || id !== reqIdRef.current) return;
+          applyPage(next);
+          setLoadError(null);
+        },
+        (err) => {
+          if (cancelled || id !== reqIdRef.current) return;
+          setLoadError(errorText(err));
+        },
+      )
+      .finally(() => {
+        if (!cancelled && id === reqIdRef.current) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
     // First open only — filter/query changes go through Apply / filter buttons.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -97,28 +105,33 @@ export function SessionsBoard({ onOpenChat }: { onOpenChat: (id: string) => void
   function retryLoad() {
     setLoading(true);
     setLoadError(null);
-    void refresh(filter, applied).finally(() => setLoading(false));
+    void refresh(filter, applied);
   }
 
   const stamp = page?.stamp;
   useEffect(() => {
     if (stamp === undefined) return;
-    return startPoll(() => {
+    let cancelled = false;
+    const stop = startPoll(() => {
+      if (busyRef.current) return;
+      const id = reqIdRef.current;
       sessionsBoardStamp().then(
         (current) => {
-          if (current !== stamp) {
-            const id = ++reqIdRef.current;
-            getSessionsBoard(filter, applied).then(
-              (next) => {
-                if (id === reqIdRef.current) applyPage(next);
-              },
-              () => {},
-            );
-          }
+          if (cancelled || busyRef.current || id !== reqIdRef.current || current === stamp) return;
+          getSessionsBoard(filter, applied).then(
+            (next) => {
+              if (!cancelled && !busyRef.current && id === reqIdRef.current) applyPage(next);
+            },
+            () => {},
+          );
         },
         () => {},
       );
     }, { intervalMs: STAMP_EVERY_MS });
+    return () => {
+      cancelled = true;
+      stop();
+    };
   }, [stamp, filter, applied]);
 
   async function applyFilter(next: SessionsFilter) {
