@@ -196,7 +196,8 @@ fn tls_stream(port: u16) -> rustls::StreamOwned<rustls::ClientConnection, TcpStr
     let name = rustls::pki_types::ServerName::try_from("127.0.0.1").unwrap();
     let conn = rustls::ClientConnection::new(cfg, name).unwrap();
     let sock = TcpStream::connect(("127.0.0.1", port)).unwrap();
-    sock.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    sock.set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
     rustls::StreamOwned::new(conn, sock)
 }
 

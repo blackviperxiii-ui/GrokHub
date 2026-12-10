@@ -24,8 +24,7 @@ pub struct Launch {
 impl Launch {
     /// Run the TypeScript sidecar under Node with a virtual OnOff device.
     pub fn virtual_node(repo_root: &Path) -> Self {
-        let main = repo_root
-            .join("sidecars/matter-controller/src/main.ts");
+        let main = repo_root.join("sidecars/matter-controller/src/main.ts");
         Self {
             program: PathBuf::from("node"),
             args: vec![
@@ -57,7 +56,11 @@ pub struct Client {
 }
 
 impl Client {
-    pub fn spawn(launch: &Launch, config_dir: &Path, backend: Box<dyn Backend + Send>) -> Result<Self, String> {
+    pub fn spawn(
+        launch: &Launch,
+        config_dir: &Path,
+        backend: Box<dyn Backend + Send>,
+    ) -> Result<Self, String> {
         let mut cmd = nyx_core::proc_util::command(&launch.program);
         cmd.args(&launch.args)
             .stdin(Stdio::piped())
@@ -69,7 +72,9 @@ impl Client {
         for (k, v) in &launch.env {
             cmd.env(k, v);
         }
-        let mut child = cmd.spawn().map_err(|e| format!("matter sidecar spawn: {e}"))?;
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("matter sidecar spawn: {e}"))?;
         let stdin = child.stdin.take().ok_or("matter sidecar stdin")?;
         let stdout = child.stdout.take().ok_or("matter sidecar stdout")?;
         let mut client = Self {
@@ -244,7 +249,11 @@ impl Client {
         let result = self.call("commission", json!({ "code": code }))?;
         result
             .get("nodeId")
-            .and_then(|n| n.as_str().map(|s| s.to_string()).or_else(|| n.as_u64().map(|u| u.to_string())))
+            .and_then(|n| {
+                n.as_str()
+                    .map(|s| s.to_string())
+                    .or_else(|| n.as_u64().map(|u| u.to_string()))
+            })
             .ok_or_else(|| MatterError {
                 code: "error".into(),
                 message: format!("commission missing nodeId: {result}"),
@@ -371,9 +380,9 @@ pub(crate) static VIRTUAL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(())
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::process::Command;
     use crate::harness::use_key_store_for;
     use crate::harness::MemoryKeyStore;
+    use std::process::Command;
     use std::sync::Arc;
 
     fn repo_root() -> PathBuf {
@@ -413,9 +422,7 @@ mod tests {
             .commission("34970112332")
             .expect("commission virtual device");
         assert!(!node.is_empty(), "node id");
-        let on_off = client
-            .read(&node, 1, "OnOff", "onOff")
-            .expect("read onOff");
+        let on_off = client.read(&node, 1, "OnOff", "onOff").expect("read onOff");
         assert_eq!(on_off, Value::Bool(false));
 
         let err = client

@@ -283,10 +283,7 @@ fn a_frame_carries_the_time_it_was_set_and_clearing_drops_both() {
     slot.set(Some("data:image/png;base64,AAAA".into()));
     let (frame, at) = slot.stamped().expect("a frame");
     assert_eq!(frame, "data:image/png;base64,AAAA");
-    assert!(
-        at >= before && at <= nyx_core::now_ms(),
-        "{at} vs {before}"
-    );
+    assert!(at >= before && at <= nyx_core::now_ms(), "{at} vs {before}");
     assert_eq!(slot.get().as_deref(), Some("data:image/png;base64,AAAA"));
     slot.set(None);
     assert_eq!(slot.stamped(), None);
@@ -625,7 +622,8 @@ fn the_tap_refuses_input_once_the_switch_is_off() {
         let out = desk.call(tool, &serde_json::json!({}));
         assert!(out.failed, "{tool}");
         assert_eq!(
-            out.text, "Desktop control is off. Turn on Settings → Let Nyx Agent control the desktop.",
+            out.text,
+            "Desktop control is off. Turn on Settings → Let Nyx Agent control the desktop.",
             "{tool}"
         );
     }
@@ -749,7 +747,8 @@ fn the_linux_bundles_list_nyx_hub_beside_the_fps_probe() {
             "{kind} bundle"
         );
         assert_eq!(
-            files["/usr/lib/nyx-agent/fps-probe"], "../target/fps-probe/release/nyx-agent-fps-probe",
+            files["/usr/lib/nyx-agent/fps-probe"],
+            "../target/fps-probe/release/nyx-agent-fps-probe",
             "{kind} bundle"
         );
     }

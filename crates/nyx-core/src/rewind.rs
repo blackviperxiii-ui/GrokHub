@@ -12,7 +12,11 @@ pub struct RewindRecord {
     pub method: String,
 }
 
-const SENSITIVE_HOME_LEAVES: &[&str] = &[".ssh", ".gnupg", ".aws", ".kube",
+const SENSITIVE_HOME_LEAVES: &[&str] = &[
+    ".ssh",
+    ".gnupg",
+    ".aws",
+    ".kube",
     ".config/GrokHub",
     ".config/NyxAgent",
 ];
@@ -196,8 +200,14 @@ mod tests {
         ));
         assert!(rewind_sensitive("/Users/v/.SSH", "/Users/v"));
         assert!(rewind_sensitive("/home/v/.ssh/id", "/home/v"));
-        assert!(rewind_sensitive("/home/v/.config/NyxAgent/secrets.json", "/home/v"));
-        assert!(!rewind_sensitive("/home/v/.config/NyxAgentNotes", "/home/v"));
+        assert!(rewind_sensitive(
+            "/home/v/.config/NyxAgent/secrets.json",
+            "/home/v"
+        ));
+        assert!(!rewind_sensitive(
+            "/home/v/.config/NyxAgentNotes",
+            "/home/v"
+        ));
     }
 
     #[test]

@@ -1460,10 +1460,7 @@ mod tests {
     fn chat_commands_read_the_same_as_the_cabin_reads_them() {
         use crate::projects::Op as P;
         // The cabin's own fixtures: each line parses to this `Slash` there.
-        assert_eq!(
-            nyx_core::parse_slash("/pin"),
-            Some(nyx_core::Slash::Pin)
-        );
+        assert_eq!(nyx_core::parse_slash("/pin"), Some(nyx_core::Slash::Pin));
         assert_eq!(
             nyx_core::parse_slash("/delete"),
             Some(nyx_core::Slash::Delete)
@@ -2143,8 +2140,7 @@ mod tests {
             parse("/plugins", true),
             Err("/plugins works on your computer.".into())
         );
-        let mid =
-            nyx_core::local_setup::model_by_id("gemma-4-12b-it-abliterated-q4_k").unwrap();
+        let mid = nyx_core::local_setup::model_by_id("gemma-4-12b-it-abliterated-q4_k").unwrap();
         let get = Ok(Action::Effect(Effect::DownloadModel {
             id: mid.id.into(),
             name: mid.name.into(),

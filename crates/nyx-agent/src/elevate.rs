@@ -4,7 +4,6 @@
 //! password or presses Yes in that prompt themselves; nothing here sees it.
 //! Saying no to the prompt is an answer, not an error.
 
-
 /// How an elevated run went.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Elevated {
@@ -86,7 +85,10 @@ pub fn osascript_outcome(code: Option<i32>, stderr: &str) -> Elevated {
         {
             Elevated::Dismissed
         }
-        _ if stderr.to_ascii_lowercase().contains("no user interaction allowed") => {
+        _ if stderr
+            .to_ascii_lowercase()
+            .contains("no user interaction allowed") =>
+        {
             Elevated::NoPrompt
         }
         _ => Elevated::Failed(last_line(stderr)),

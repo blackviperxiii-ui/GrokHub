@@ -1271,10 +1271,12 @@ mod tests {
             "qwen4-35b-a3b-q4_k_m",
             "qwen4-35b-a3b-mtp",
         ];
-        for m in all
-            .iter()
-            .filter(|m| matches!(m.kind, ModelKind::Chat | ModelKind::Big | ModelKind::Drafter))
-        {
+        for m in all.iter().filter(|m| {
+            matches!(
+                m.kind,
+                ModelKind::Chat | ModelKind::Big | ModelKind::Drafter
+            )
+        }) {
             // No row claims vision: a picture is read only once the
             // projector is on disk, and the router loads it then.
             assert!(!m.badges.contains(&"vision"), "{}", m.id);
@@ -1949,7 +1951,10 @@ place = "disk"
         // optional pool candidate that no lineup preselects.
         let q4u = model_by_id("qwen4-35b-a3b-uncensored-q4_k_m").expect("uncensored qwen4 row");
         assert_eq!(q4u.repo, "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF");
-        assert_eq!(q4u.revision, Some("cad1f6be6a0dfaf5fa1fbdd47b2f7a18dd547681"));
+        assert_eq!(
+            q4u.revision,
+            Some("cad1f6be6a0dfaf5fa1fbdd47b2f7a18dd547681")
+        );
         assert_eq!(
             q4u.sha256,
             "3081f7e216cc65e1d07073a7df90917a175cc1d36a00b6f2aac5676d2d3ec683"
@@ -1995,10 +2000,16 @@ place = "disk"
         assert_eq!(total_download_mb(q4), 31_374);
         assert_eq!(total_download_mb(q8), 46_734);
         assert_eq!(total_download_mb(un), 25_496);
-        assert!(model_by_id("qwen4-35b-a3b-q2_k").is_none(), "Q2_K is not acceptable");
+        assert!(
+            model_by_id("qwen4-35b-a3b-q2_k").is_none(),
+            "Q2_K is not acceptable"
+        );
         // Official builds are the publisher's own weights; the community
         // build says so and is the only uncensored one.
-        assert_eq!((q4.uploader, q8.uploader), (Some("ggml-org"), Some("ggml-org")));
+        assert_eq!(
+            (q4.uploader, q8.uploader),
+            (Some("ggml-org"), Some("ggml-org"))
+        );
         assert!(!q4.uncensored() && !q8.uncensored());
         assert!(!file_is_uncensored(q4.shards[0].file));
         assert_eq!(un.uploader, Some("IsValorum"));
@@ -2019,7 +2030,11 @@ place = "disk"
     #[test]
     fn qwen4_drafters_and_projectors_pair_one_to_one_with_distinct_local_files() {
         for (chat, mtp, mmproj) in [
-            ("qwen4-35b-a3b-q4_k_m", "qwen4-35b-a3b-mtp", "qwen4-35b-a3b-mmproj"),
+            (
+                "qwen4-35b-a3b-q4_k_m",
+                "qwen4-35b-a3b-mtp",
+                "qwen4-35b-a3b-mmproj",
+            ),
             (
                 "qwen4-35b-a3b-miniplus-abliterated",
                 "qwen4-35b-a3b-miniplus-mtp",
@@ -2031,7 +2046,10 @@ place = "disk"
             let d = model_by_id(mtp).unwrap();
             let v = model_by_id(mmproj).unwrap();
             assert_eq!((d.kind, d.pairs_with), (ModelKind::Drafter, Some(chat)));
-            assert_eq!((v.kind, v.pairs_with), (ModelKind::VisionProjector, Some(chat)));
+            assert_eq!(
+                (v.kind, v.pairs_with),
+                (ModelKind::VisionProjector, Some(chat))
+            );
             assert_eq!(d.remote_name(), "mtp-Qwen4-35B-A3B-Q4_0.gguf");
             assert_eq!(v.remote_name(), "mmproj-Qwen4-35B-A3B-Q8_0.gguf");
             assert_ne!(v.file, v.remote_name());
@@ -2054,7 +2072,10 @@ place = "disk"
         );
         // The Q8_0 step-up drafts with the official heads; no projector yet.
         let q8 = model_by_id("qwen4-35b-a3b-q8_0").unwrap();
-        assert_eq!((q8.drafter, q8.projector), (Some("qwen4-35b-a3b-mtp"), None));
+        assert_eq!(
+            (q8.drafter, q8.projector),
+            (Some("qwen4-35b-a3b-mtp"), None)
+        );
         assert_eq!(
             model_by_id("qwen4-35b-a3b-mmproj").unwrap().sha256,
             "a9a7a9f782a7865bf7df063814d0c7914d4c726979c397f9bcad7bd8a79cc491"

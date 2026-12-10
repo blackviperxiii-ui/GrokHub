@@ -1127,8 +1127,7 @@ pub fn hf_files(config_dir: &Path, repo: &str) -> Result<Vec<HfFileRow>, String>
     }
     let body = hf_get_json(&nyx_core::hf_gguf::tree_url(repo))?;
     let (vram, ram) = budget_mb(config_dir);
-    let groups =
-        nyx_core::hf_gguf::price_groups(&nyx_core::hf_gguf::parse_tree(&body), vram, ram);
+    let groups = nyx_core::hf_gguf::price_groups(&nyx_core::hf_gguf::parse_tree(&body), vram, ram);
     Ok(groups
         .into_iter()
         .map(|g| {

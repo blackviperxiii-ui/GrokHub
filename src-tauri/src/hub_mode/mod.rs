@@ -12,10 +12,10 @@ use nyx_core::home_lan::LanScan;
 use nyx_core::hub_mode::{self, HubModeSettings, HUB_NOTICE};
 use serde::Serialize;
 
-use crate::home_assistant;
-use crate::home_matter;
 #[cfg(desktop)]
 use crate::headless_service;
+use crate::home_assistant;
+use crate::home_matter;
 
 /// What Settings → PC helpers → Hub mode shows.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]

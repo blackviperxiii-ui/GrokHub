@@ -412,7 +412,11 @@ fn preferred_model_keeps_routine_and_scheduled_dispatch_local() {
     };
     assert!(gate.enabled);
 
-    for class in ["background:memory", "background:dream", "background:classify"] {
+    for class in [
+        "background:memory",
+        "background:dream",
+        "background:classify",
+    ] {
         let mut input = ask(class, gate.clone());
         // Automation / scheduled work never faces the user waiting.
         input.spend.background = true;
@@ -438,7 +442,9 @@ fn preferred_model_keeps_routine_and_scheduled_dispatch_local() {
             "{class} must not call online xAI"
         );
         assert!(
-            !r.rule_ids.iter().any(|id| id.contains("escalate") || id.contains("online")),
+            !r.rule_ids
+                .iter()
+                .any(|id| id.contains("escalate") || id.contains("online")),
             "{class} must not escalate online: {:?}",
             r.rule_ids
         );

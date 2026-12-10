@@ -1474,7 +1474,10 @@ fn emit_load_step(phase: &str, model: &str, label: String) {
     } else {
         Some(step.clone())
     };
-    let obs = LOAD_OBSERVER.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let obs = LOAD_OBSERVER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     if let Some(cb) = obs {
         cb(&step);
     }
@@ -1626,14 +1629,13 @@ pub fn own_model(config_dir: &Path) -> Option<PathBuf> {
 /// Settings → Local AI preferred model (catalog id or `.gguf` path). Empty /
 /// missing means Auto.
 pub fn preferred_model(config_dir: &Path) -> Option<String> {
-    local_ai_json(config_dir)
-        .and_then(|v| {
-            v.get("preferredModel")
-                .and_then(serde_json::Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-        })
+    local_ai_json(config_dir).and_then(|v| {
+        v.get("preferredModel")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    })
 }
 
 /// True when Settings pins a model (not Auto).
@@ -1674,9 +1676,9 @@ pub fn resolve_preferred_file(config_dir: &Path) -> Option<PathBuf> {
             return Some(file);
         }
     }
-    own_files(config_dir).into_iter().find(|p| {
-        *p == path || p.file_name().and_then(|n| n.to_str()) == Some(bare)
-    })
+    own_files(config_dir)
+        .into_iter()
+        .find(|p| *p == path || p.file_name().and_then(|n| n.to_str()) == Some(bare))
 }
 
 /// Installed chat models for the Settings selector: catalog id (or path) and
@@ -3556,7 +3558,10 @@ pub fn tick_scale(config_dir: &Path) {
 static SWAP_BACK_PICK: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 fn swap_back_pick() -> Option<PathBuf> {
-    SWAP_BACK_PICK.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    SWAP_BACK_PICK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 
 /// The cabin sampler's tick for stepping back down: a model above the
@@ -3632,9 +3637,17 @@ pub fn tick_swap_back(config_dir: &Path) {
     std::thread::spawn(move || {
         let _warming = warming;
         if load(&dir, Want::Warm(generation)).is_ok() {
-            health::log_to(&dir, "warm", Some("the light model, after the grace window"), None);
+            health::log_to(
+                &dir,
+                "warm",
+                Some("the light model, after the grace window"),
+                None,
+            );
         }
-        SWAP_BACK_PICK.lock().unwrap_or_else(|e| e.into_inner()).take();
+        SWAP_BACK_PICK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
     });
 }
 

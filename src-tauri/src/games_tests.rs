@@ -38,10 +38,9 @@ fn wow_view_lists_flavors_and_empty_saved() {
     assert!(view.caption.contains("Retail"));
     assert!(view.caption.contains("Battle.net"));
     assert_eq!(view.flavors.len(), 1);
-    assert!(view.flavors[0].addon_line.starts_with(&format!(
-        "{} addon ",
-        nyx_core::brand::product_name()
-    )));
+    assert!(view.flavors[0]
+        .addon_line
+        .starts_with(&format!("{} addon ", nyx_core::brand::product_name())));
     assert_eq!(view.flavors[0].action.as_deref(), Some("Remove addon"));
     assert_eq!(
         view.flavors[0].empty_saved.as_deref(),

@@ -212,9 +212,8 @@ pub fn store_cf_access_token(
     else {
         return keyring_blob::delete(backend, &account);
     };
-    let payload = Zeroizing::new(
-        serde_json::json!({ "clientId": id, "clientSecret": secret }).to_string(),
-    );
+    let payload =
+        Zeroizing::new(serde_json::json!({ "clientId": id, "clientSecret": secret }).to_string());
     keyring_blob::set(backend, &account, &payload)
 }
 
@@ -263,11 +262,13 @@ pub fn store_peer_cert_fingerprint(
         Some(fp) => {
             let normalized = nyx_core::http::normalize_cert_fingerprint(fp)
                 .ok_or_else(|| "Pinned TLS certificate fingerprint is invalid.".to_string())?;
-            keyring_blob::set(backend, &account, &normalized)
-                .map_err(|e| format!("Couldn't keep the certificate pin in the system keychain: {e}"))
+            keyring_blob::set(backend, &account, &normalized).map_err(|e| {
+                format!("Couldn't keep the certificate pin in the system keychain: {e}")
+            })
         }
-        None => keyring_blob::delete(backend, &account)
-            .map_err(|e| format!("Couldn't remove the certificate pin from the system keychain: {e}")),
+        None => keyring_blob::delete(backend, &account).map_err(|e| {
+            format!("Couldn't remove the certificate pin from the system keychain: {e}")
+        }),
     }
 }
 
@@ -383,22 +384,33 @@ mod tests {
         assert_eq!(first.fingerprint.len(), 16);
 
         let second = ensure_identity(&store).unwrap();
-        assert_eq!(first, second, "identity keypair must persist across restarts");
+        assert_eq!(
+            first, second,
+            "identity keypair must persist across restarts"
+        );
 
-        let stored = store.0.lock().unwrap().get(IDENTITY_ACCOUNT).cloned().unwrap();
+        let stored = store
+            .0
+            .lock()
+            .unwrap()
+            .get(IDENTITY_ACCOUNT)
+            .cloned()
+            .unwrap();
         assert_ne!(stored, first.public_key_hex);
 
         let sig = sign_challenge(&store, b"fleet-challenge-1").unwrap();
-        assert!(verify_signature(&first.public_key_hex, b"fleet-challenge-1", &sig));
+        assert!(verify_signature(
+            &first.public_key_hex,
+            b"fleet-challenge-1",
+            &sig
+        ));
         assert!(!verify_signature(&first.public_key_hex, b"tampered", &sig));
     }
 
     #[test]
     fn peer_token_roundtrips_and_migrates_legacy_slot() {
         let store = Mem::default();
-        store
-            .set(LEGACY_JOIN_ACCOUNT, "tok-legacy-secret")
-            .unwrap();
+        store.set(LEGACY_JOIN_ACCOUNT, "tok-legacy-secret").unwrap();
         let loaded = load_peer_token(&store, "d-desk").unwrap();
         assert_eq!(loaded.as_deref(), Some("tok-legacy-secret"));
         assert_eq!(
@@ -446,7 +458,9 @@ mod tests {
 
         store_peer_cert_fingerprint(&store, "d-desk", Some(&fp_b)).unwrap();
         assert_eq!(
-            load_peer_cert_fingerprint(&store, "d-desk").unwrap().as_deref(),
+            load_peer_cert_fingerprint(&store, "d-desk")
+                .unwrap()
+                .as_deref(),
             Some(fp_b_norm.as_str())
         );
         assert!(store_peer_cert_fingerprint(&store, "d-desk", Some("not-a-fp")).is_err());

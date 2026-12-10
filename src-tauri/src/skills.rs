@@ -1383,8 +1383,7 @@ pub(crate) fn store_install_or_update_with(
                         let _ = fs::remove_file(&self.0);
                     }
                 }
-                static DL_SEQ: std::sync::atomic::AtomicU64 =
-                    std::sync::atomic::AtomicU64::new(0);
+                static DL_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 let seq = DL_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let stage = StagingFile(
                     config_dir

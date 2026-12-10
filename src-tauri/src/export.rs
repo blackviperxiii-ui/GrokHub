@@ -76,12 +76,7 @@ pub fn reveal_label() -> &'static str {
 /// The chat's name stamped with the local day and time, as the cabin names
 /// its exports: `Trip plan?` at 14:15 on Nov 6 → `Trip plan-20261106-1415.md`.
 pub fn file_name(title: &str, now_ms: u64, offset_min: i32) -> String {
-    file_name_as(
-        title,
-        now_ms,
-        offset_min,
-        nyx_core::ChatExport::Markdown,
-    )
+    file_name_as(title, now_ms, offset_min, nyx_core::ChatExport::Markdown)
 }
 
 /// [`file_name`] with the extension of `format`.
@@ -148,9 +143,7 @@ pub fn render(t: &Transcript, format: nyx_core::ChatExport, now_ms: u64) -> Stri
             );
             nyx_core::chat_export_html(&t.title, pairs, &footer)
         }
-        nyx_core::ChatExport::Json => {
-            nyx_core::chat_export_json(&t.title, &t.id, pairs, now_ms)
-        }
+        nyx_core::ChatExport::Json => nyx_core::chat_export_json(&t.title, &t.id, pairs, now_ms),
     }
 }
 

@@ -4,8 +4,7 @@ use nyx_core::mods::allowlist::UNKNOWN_REASON;
 use nyx_core::mods::{Fetch, Keys, Reply, Request, SourceError};
 use nyx_core::steam::SteamGame;
 
-const SEARCH: &str =
-    include_str!("../../crates/nyx-core/tests/fixtures/mods/modrinth_search.json");
+const SEARCH: &str = include_str!("../../crates/nyx-core/tests/fixtures/mods/modrinth_search.json");
 const NOW: u64 = 1_800_000_000;
 
 /// Answers every Modrinth search with the fixture and counts what it was asked.

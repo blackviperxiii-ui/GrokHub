@@ -162,8 +162,7 @@ fn gather(
         }
         LearnSource::Path(raw) => {
             let confined = nyx_agent::confine_workspace(workspace, &raw.to_string_lossy())?;
-            let (title, body) =
-                nyx_core::gather_path_text(&confined).map_err(|e| e.to_string())?;
+            let (title, body) = nyx_core::gather_path_text(&confined).map_err(|e| e.to_string())?;
             Ok((title, body))
         }
         LearnSource::Reflect | LearnSource::Save(_) => Err(learn_skill_usage().into()),

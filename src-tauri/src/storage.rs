@@ -46,8 +46,7 @@ pub fn older_spots(home: Option<&Path>, previous: Option<&Path>) -> Vec<(PathBuf
             UserFolder::Recordings,
         ));
         spots.push((
-            home.join(nyx_core::brand::WORK_DIR_NAME)
-                .join("imagine"),
+            home.join(nyx_core::brand::WORK_DIR_NAME).join("imagine"),
             UserFolder::Images,
         ));
         spots.push((

@@ -2482,7 +2482,9 @@ mod tests {
                 restricted_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 if fb.is_none() {
                     host_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    Ok(super::ToolOutput::ok("exit 0\nName Id\nRaycast Raycast.Raycast"))
+                    Ok(super::ToolOutput::ok(
+                        "exit 0\nName Id\nRaycast Raycast.Raycast",
+                    ))
                 } else {
                     Ok(super::ToolOutput::err(format!(
                         "exit {code}\nsandbox still blocked"
@@ -2557,9 +2559,7 @@ mod tests {
                     host_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     Ok(super::ToolOutput::ok("exit 0\nFound Git.Git"))
                 } else {
-                    Ok(super::ToolOutput::err(
-                        "exit 2316632065\nsource failed",
-                    ))
+                    Ok(super::ToolOutput::err("exit 2316632065\nsource failed"))
                 }
             },
         )
@@ -2626,9 +2626,7 @@ mod tests {
                 } else {
                     // Sandboxed attempt fails without consuming handover.
                     assert!(handover.is_some());
-                    Ok(super::ToolOutput::err(
-                        "exit 2316632065\nsource failed",
-                    ))
+                    Ok(super::ToolOutput::err("exit 2316632065\nsource failed"))
                 }
             },
         )

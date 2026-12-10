@@ -413,8 +413,10 @@ fn memory_top(out: &ProbeOutput) -> Vec<Finding> {
     let Some(line) = out.stdout.lines().find(|l| l.contains("PhysMem:")) else {
         return Vec::new();
     };
-    let (Some(used), Some(unused)) = (mem_size_before(line, "used"), mem_size_before(line, "unused"))
-    else {
+    let (Some(used), Some(unused)) = (
+        mem_size_before(line, "used"),
+        mem_size_before(line, "unused"),
+    ) else {
         return Vec::new();
     };
     let total = used.saturating_add(unused);
@@ -448,7 +450,9 @@ fn mem_size_before(line: &str, marker: &str) -> Option<u64> {
     let lower = line.to_ascii_lowercase();
     let idx = lower.find(marker)?;
     let before = line[..idx].trim_end();
-    let token = before.split(|c: char| c.is_whitespace() || c == ',').next_back()?;
+    let token = before
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .next_back()?;
     let (num, unit) = token.split_at(token.len().saturating_sub(1));
     let n: u64 = num.parse().ok()?;
     let mult = match unit.to_ascii_lowercase().as_str() {
@@ -635,8 +639,11 @@ fn network_links_ifconfig(out: &ProbeOutput) -> Vec<Finding> {
                  with_addr: &mut Vec<String>,
                  no_addr: &mut Vec<String>| {
         if let Some((name, up, has_inet)) = slot.take() {
-            if name == "lo" || name.starts_with("lo") || name.starts_with("awdl")
-                || name.starts_with("llw") || name.starts_with("utun")
+            if name == "lo"
+                || name.starts_with("lo")
+                || name.starts_with("awdl")
+                || name.starts_with("llw")
+                || name.starts_with("utun")
                 || name.starts_with("bridge")
             {
                 return;
@@ -1174,7 +1181,11 @@ Swap:     2000000000  1900000000   100000000
         assert_eq!(
             plains(
                 ProbeId::Dns,
-                &out("dscacheutil", 0, "name: example.com\nip_address: 93.184.215.14\n")
+                &out(
+                    "dscacheutil",
+                    0,
+                    "name: example.com\nip_address: 93.184.215.14\n"
+                )
             ),
             vec![(Severity::Ok, "Looking up website names works.".into())]
         );

@@ -61,7 +61,12 @@ fn default_sync_epoch() -> u64 {
 impl Peer {
     /// Construct a peer storing only the SHA-256 digest of `token` for disk
     /// persistence while keeping `token` in memory for the pairing reply.
-    pub fn new(id: impl Into<String>, name: impl Into<String>, token: impl Into<String>, last_seen: u64) -> Self {
+    pub fn new(
+        id: impl Into<String>,
+        name: impl Into<String>,
+        token: impl Into<String>,
+        last_seen: u64,
+    ) -> Self {
         let token = token.into();
         let token_sha256 = if token.is_empty() {
             String::new()

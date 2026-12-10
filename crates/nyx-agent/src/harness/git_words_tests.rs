@@ -877,6 +877,3 @@ fn a_glob_is_git_only_when_it_can_match_a_git_name() {
         assert_eq!(read_shell_as(command, false).hidden, Some(why), "{command}");
     }
 }
-
-
-

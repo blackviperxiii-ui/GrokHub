@@ -595,8 +595,21 @@ pub fn package_manager_read(command: &str) -> bool {
 /// matches here so the outside-sandbox hard step stays on.
 const PACKAGE_MANAGER_WRITES: &[(&str, &[&str])] = &[
     ("winget", &["install", "uninstall", "upgrade", "remove"]),
-    ("brew", &["install", "uninstall", "reinstall", "upgrade", "remove"]),
-    ("apt", &["install", "remove", "purge", "upgrade", "dist-upgrade", "full-upgrade"]),
+    (
+        "brew",
+        &["install", "uninstall", "reinstall", "upgrade", "remove"],
+    ),
+    (
+        "apt",
+        &[
+            "install",
+            "remove",
+            "purge",
+            "upgrade",
+            "dist-upgrade",
+            "full-upgrade",
+        ],
+    ),
     (
         "apt-get",
         &["install", "remove", "purge", "upgrade", "dist-upgrade"],

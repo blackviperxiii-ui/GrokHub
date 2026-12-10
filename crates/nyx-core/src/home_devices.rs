@@ -70,9 +70,8 @@ impl DeviceId {
                 "device id needs a non-empty backend and id (got {raw:?})"
             ));
         }
-        let backend = Backend::parse(backend).ok_or_else(|| {
-            format!("unknown device backend {backend:?}; expected ha or matter")
-        })?;
+        let backend = Backend::parse(backend)
+            .ok_or_else(|| format!("unknown device backend {backend:?}; expected ha or matter"))?;
         Ok(Self {
             backend,
             id: id.to_string(),
@@ -250,9 +249,7 @@ impl MatterEndpoint {
         };
         let node_id = parts
             .pop()
-            .ok_or_else(|| {
-                format!("matter device id needs fabric:node:endpoint (got {raw:?})")
-            })?
+            .ok_or_else(|| format!("matter device id needs fabric:node:endpoint (got {raw:?})"))?
             .to_string();
         let fabric_id = parts.join(":");
         if fabric_id.is_empty() || node_id.is_empty() {
@@ -260,9 +257,9 @@ impl MatterEndpoint {
                 "matter device id needs non-empty fabric and node (got {raw:?})"
             ));
         }
-        let endpoint: u32 = endpoint_raw.parse().map_err(|_| {
-            format!("matter endpoint must be a number (got {endpoint_raw:?})")
-        })?;
+        let endpoint: u32 = endpoint_raw
+            .parse()
+            .map_err(|_| format!("matter endpoint must be a number (got {endpoint_raw:?})"))?;
         Ok(Self {
             fabric_id,
             node_id,
@@ -398,9 +395,7 @@ mod tests {
         assert_eq!(
             exposes(
                 DeviceKind::Cover(CoverKind::Blind),
-                Action::OpenCover {
-                    position: Some(50)
-                }
+                Action::OpenCover { position: Some(50) }
             ),
             false
         );
@@ -429,7 +424,12 @@ mod tests {
     #[allow(clippy::bool_assert_comparison)]
     fn acceptance_exposes_alarm_arm_and_disarm() {
         assert_eq!(
-            exposes(DeviceKind::Alarm, Action::Arm { mode: ArmMode::Away }),
+            exposes(
+                DeviceKind::Alarm,
+                Action::Arm {
+                    mode: ArmMode::Away
+                }
+            ),
             false
         );
         assert_eq!(exposes(DeviceKind::Alarm, Action::Disarm), true);
@@ -523,9 +523,24 @@ mod tests {
         // Free: locking, closing, arming, soft covers, other kinds.
         let free = [
             (DeviceKind::Lock, Action::Lock),
-            (DeviceKind::Alarm, Action::Arm { mode: ArmMode::Home }),
-            (DeviceKind::Alarm, Action::Arm { mode: ArmMode::Away }),
-            (DeviceKind::Alarm, Action::Arm { mode: ArmMode::Night }),
+            (
+                DeviceKind::Alarm,
+                Action::Arm {
+                    mode: ArmMode::Home,
+                },
+            ),
+            (
+                DeviceKind::Alarm,
+                Action::Arm {
+                    mode: ArmMode::Away,
+                },
+            ),
+            (
+                DeviceKind::Alarm,
+                Action::Arm {
+                    mode: ArmMode::Night,
+                },
+            ),
             (
                 DeviceKind::Alarm,
                 Action::Arm {
@@ -548,9 +563,7 @@ mod tests {
             ),
             (
                 DeviceKind::Cover(CoverKind::Blind),
-                Action::OpenCover {
-                    position: Some(50),
-                },
+                Action::OpenCover { position: Some(50) },
             ),
             (DeviceKind::Cover(CoverKind::Blind), Action::CloseCover),
             (

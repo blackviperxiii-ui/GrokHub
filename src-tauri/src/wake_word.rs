@@ -595,9 +595,7 @@ fn game_muted_now(config_dir: &Path) -> bool {
 /// `game_active && !allow_in_games`, or mic consent revocation occurs.
 #[cfg(not(test))]
 pub fn start_capture_loop(config_dir: PathBuf) {
-    let mut thread_slot = CAPTURE_THREAD
-        .lock()
-        .unwrap_or_else(|err| err.into_inner());
+    let mut thread_slot = CAPTURE_THREAD.lock().unwrap_or_else(|err| err.into_inner());
     if thread_slot.as_ref().is_some_and(|h| !h.is_finished()) {
         return;
     }
@@ -639,9 +637,7 @@ pub fn start_capture_loop(config_dir: PathBuf) {
                 continue;
             };
             let stdout = child.stdout.take();
-            *CAPTURE_CHILD
-                .lock()
-                .unwrap_or_else(|err| err.into_inner()) = Some(child);
+            *CAPTURE_CHILD.lock().unwrap_or_else(|err| err.into_inner()) = Some(child);
             let mut backoff_ms = 0u64;
             if let Some(mut stdout) = stdout {
                 let mut buf = vec![0u8; frame_bytes];
@@ -654,7 +650,11 @@ pub fn start_capture_loop(config_dir: PathBuf) {
                         Ok(()) => {
                             let samples = s16le(&buf);
                             match push_pcm_16k(&config_dir, &samples) {
-                                Ok(out) if matches!(out.paused_reason, Some(WakePauseReason::Cooldown)) => {}
+                                Ok(out)
+                                    if matches!(
+                                        out.paused_reason,
+                                        Some(WakePauseReason::Cooldown)
+                                    ) => {}
                                 Ok(out)
                                     if matches!(
                                         out.paused_reason,

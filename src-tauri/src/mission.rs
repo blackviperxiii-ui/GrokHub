@@ -304,11 +304,8 @@ mod tests {
         let mut waiting = running_card();
         waiting.id = "w1".into();
         waiting.status = BoardStatus::Todo;
-        nyx_core::work_file::write_board(
-            &crate::workboard::path(&dir),
-            &[running_card(), waiting],
-        )
-        .expect("write");
+        nyx_core::work_file::write_board(&crate::workboard::path(&dir), &[running_card(), waiting])
+            .expect("write");
         let page = serde_json::to_value(crate::workboard::load(&dir).expect("load")).expect("json");
         let cards: Vec<&serde_json::Value> = page["columns"]
             .as_array()

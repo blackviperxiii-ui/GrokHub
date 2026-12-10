@@ -12,10 +12,7 @@ use nyx_shell::episode::hub_candidates;
 fn the_windows_and_macos_sidecar_sits_where_the_hub_lookup_checks_first() {
     // NSIS installer: `<install dir>\nyx-hub.exe` beside the app.
     assert_eq!(
-        hub_candidates(
-            Path::new("C:/Program Files/Nyx Agent/nyx-agent.exe"),
-            true
-        )[0],
+        hub_candidates(Path::new("C:/Program Files/Nyx Agent/nyx-agent.exe"), true)[0],
         PathBuf::from("C:/Program Files/Nyx Agent/nyx-hub.exe")
     );
     // macOS app bundle: `Contents/MacOS/nyx-hub` beside the app binary.

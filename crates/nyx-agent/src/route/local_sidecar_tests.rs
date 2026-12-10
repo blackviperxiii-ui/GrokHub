@@ -2555,7 +2555,11 @@ fn the_idle_timer_steps_a_warm_big_model_back_to_the_light_one_after_its_grace_w
     LAST_REPLY_DONE_MS.store(unix_ms().saturating_sub(10_000), Ordering::SeqCst);
     tick_swap_back(&dir);
     assert_eq!(
-        global_slot().lock().unwrap().as_ref().map(|s| s.model.clone()),
+        global_slot()
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|s| s.model.clone()),
         Some(big_path.clone()),
         "ten seconds after the reply the big model stays"
     );
@@ -2564,7 +2568,11 @@ fn the_idle_timer_steps_a_warm_big_model_back_to_the_light_one_after_its_grace_w
     set_quiet_hours(true);
     tick_swap_back(&dir);
     assert_eq!(
-        global_slot().lock().unwrap().as_ref().map(|s| s.model.clone()),
+        global_slot()
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|s| s.model.clone()),
         Some(big_path.clone()),
         "inside quiet hours the swap-back never loads the light model"
     );
@@ -2622,8 +2630,14 @@ fn a_triage_asks_only_a_warm_idle_server_and_never_loads_one() {
     stop_global();
     let dir = crate::harness::test_dir("triage-endpoint");
     assert!(idle_endpoint().is_none(), "nothing is loaded");
-    assert_eq!(super::super::local_triage::triage(&dir, "a long message"), None);
-    assert!(global_slot().lock().unwrap().is_none(), "triage never loads a model");
+    assert_eq!(
+        super::super::local_triage::triage(&dir, "a long message"),
+        None
+    );
+    assert!(
+        global_slot().lock().unwrap().is_none(),
+        "triage never loads a model"
+    );
 
     let planted = idle_child_sidecar(600, unix_secs());
     let model = planted.model.clone();
@@ -2665,7 +2679,10 @@ fn preferred_model_pins_home_and_resolves_a_path_on_disk() {
     );
     assert!(preferred_set(&dir));
     assert!(home_forced(&dir));
-    assert_eq!(resolve_preferred_file(&dir).as_deref(), Some(model.as_path()));
+    assert_eq!(
+        resolve_preferred_file(&dir).as_deref(),
+        Some(model.as_path())
+    );
     assert_eq!(find_model(&dir).as_deref(), Some(model.as_path()));
 
     std::fs::write(

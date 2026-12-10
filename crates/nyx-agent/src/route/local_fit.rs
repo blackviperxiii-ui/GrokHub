@@ -268,12 +268,14 @@ fn fit_from(
     // tool already is. Leave `tool_search` / `load_tool_schema` / `web_search`
     // alone so deferred tools stay reachable and talk turns keep the lookup.
     if !fits(&out) {
-        const TRIM: &[&str] = &["read_file", "write", "search_replace", "run_terminal_command"];
+        const TRIM: &[&str] = &[
+            "read_file",
+            "write",
+            "search_replace",
+            "run_terminal_command",
+        ];
         for t in out.tools.iter_mut() {
-            if t["name"]
-                .as_str()
-                .is_some_and(|name| TRIM.contains(&name))
-            {
+            if t["name"].as_str().is_some_and(|name| TRIM.contains(&name)) {
                 required_only(t);
             }
         }

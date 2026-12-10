@@ -1329,8 +1329,7 @@ pub fn resume(
         "resume: new chat"
     };
     let log = |kind: &str, text: &str| {
-        let _ =
-            nyx_core::work_item::append_work_log(&work_dir(config_dir), id, now, kind, text);
+        let _ = nyx_core::work_item::append_work_log(&work_dir(config_dir), id, now, kind, text);
     };
     log(wr::LOG_NOTE, note);
     log(wr::LOG_START, &format!("attempt {attempt}"));
@@ -2787,7 +2786,12 @@ mod tests {
         let dir = temp_dir("card-pin-prompt");
         let _cfg = nyx_agent::perm::ConfigGuard::set(&dir);
         let conv = "chat-card-pin-1";
-        let page = add(&dir, "Ship Order 0.1197 Slice 2", "Keep the agent on the card").unwrap();
+        let page = add(
+            &dir,
+            "Ship Order 0.1197 Slice 2",
+            "Keep the agent on the card",
+        )
+        .unwrap();
         let card_id = lane(&page, Lane::Todo)[0].id.clone();
         change(&dir, |cards| {
             let i = find(cards, &card_id)?;

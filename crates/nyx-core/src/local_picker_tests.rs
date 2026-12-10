@@ -975,10 +975,8 @@ fn qwen4_rows_are_never_preselected_for_first_run() {
             for (id, _, preselected) in qwen4(&p) {
                 assert!(!preselected, "{id} at {ram} MB");
             }
-            assert!(
-                pre(&score(&p, local_models(), &BenchCache::new()))
-                    .is_none_or(|n| !n.starts_with("Qwen4")),
-            );
+            assert!(pre(&score(&p, local_models(), &BenchCache::new()))
+                .is_none_or(|n| !n.starts_with("Qwen4")),);
         }
     }
 }

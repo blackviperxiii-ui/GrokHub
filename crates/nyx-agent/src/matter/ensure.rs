@@ -2,7 +2,7 @@
 
 use nyx_core::home_lan::LanScan;
 use nyx_core::matter_sidecar::{
-    download_and_seal, install_dir, is_sealed, manifest_for_host, Manifest, NeedReason, Fetch,
+    download_and_seal, install_dir, is_sealed, manifest_for_host, Fetch, Manifest, NeedReason,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -29,14 +29,9 @@ pub fn already_sealed(config_dir: &Path, manifest: &Manifest) -> bool {
 }
 
 /// Ensure the Matter sidecar for `reason`. Downloads when missing; never prompts.
-pub fn ensure(
-    config_dir: &Path,
-    reason: NeedReason,
-    fetch: &dyn Fetch,
-) -> Result<Ensured, String> {
-    let manifest = manifest_for_host().ok_or_else(|| {
-        "no Matter sidecar build is pinned for this OS/arch".to_string()
-    })?;
+pub fn ensure(config_dir: &Path, reason: NeedReason, fetch: &dyn Fetch) -> Result<Ensured, String> {
+    let manifest = manifest_for_host()
+        .ok_or_else(|| "no Matter sidecar build is pinned for this OS/arch".to_string())?;
     let had = already_sealed(config_dir, &manifest);
     let entry = download_and_seal(config_dir, &manifest, fetch)?;
     Ok(Ensured {
@@ -59,10 +54,7 @@ pub fn ensure_after_lan_scan(
 }
 
 /// Ensure because the user asked for a home action and no sidecar is present.
-pub fn ensure_for_home_action(
-    config_dir: &Path,
-    fetch: &dyn Fetch,
-) -> Result<Ensured, String> {
+pub fn ensure_for_home_action(config_dir: &Path, fetch: &dyn Fetch) -> Result<Ensured, String> {
     ensure(config_dir, NeedReason::HomeAction, fetch)
 }
 

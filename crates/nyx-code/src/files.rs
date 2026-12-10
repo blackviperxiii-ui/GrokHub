@@ -199,7 +199,12 @@ pub fn list(workspace: &Path, rel: &str) -> Result<Listing, String> {
 
 /// List one page (`offset..offset+limit`) of a workspace folder, folders first,
 /// then files, each sorted by name.
-pub fn list_page(workspace: &Path, rel: &str, offset: usize, limit: usize) -> Result<Listing, String> {
+pub fn list_page(
+    workspace: &Path,
+    rel: &str,
+    offset: usize,
+    limit: usize,
+) -> Result<Listing, String> {
     let rel = rel.trim().trim_matches('/');
     let root = real_root(workspace)?;
     let (dir, shown) = if rel.is_empty() || rel == "." {
