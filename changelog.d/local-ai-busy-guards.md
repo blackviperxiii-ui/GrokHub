@@ -1,0 +1,1 @@
+- UI: guard Local AI action buttons against double clicks, place status feedback inline, and confirm Keep loaded.
