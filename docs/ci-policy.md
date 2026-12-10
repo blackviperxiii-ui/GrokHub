@@ -30,7 +30,7 @@ A UI-only PR skips the root Rust jobs, and a PR that touches only `crates/` skip
 
 Every gate is a job-level `if:`, never a workflow-level path filter, so every job reports. A skipped job counts as passed. `ci-gate` runs even when a job before it failed (`!cancelled()`), and its first step fails when `changes` itself failed, so a broken filter can never turn into a green skip. `scripts/ci-guards.d/50-changes-gate.sh` fails when a job is missing from `ci-gate`'s `needs` or when that first step is gone.
 
-A newer push to the same PR, or a newer push to `beta`, cancels the run it replaces. Caches are saved only from pushes to `beta` and from `ci-full.yml`, never from a PR.
+A newer push to the same PR cancels the run it replaces. A push to `beta` never cancels, so every merged commit gets a full result. Caches are saved only from pushes to `beta` and from `ci-full.yml`, never from a PR.
 
 ## ci-full.yml: the heavy half
 
