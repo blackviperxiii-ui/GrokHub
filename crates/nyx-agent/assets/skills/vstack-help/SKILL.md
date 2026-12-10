@@ -40,14 +40,16 @@ When setup hasn't run and it matters, ask whether the user wants to run it now. 
 1. Install for the host. Prefer a plugin or marketplace where the host has one. Never copy `skills/` by hand.
    - Cursor: install vstack as a plugin, then reload. The release installer does it with `curl -fsSL https://raw.githubusercontent.com/blackviperxiii-ui/vstack/main/install.sh | bash`. Cursor Projects and Cloud Agents need the team marketplace install instead.
    - Claude Code: `/plugin marketplace add blackviperxiii-ui/vstack`, then `/plugin install vstack@vstack`.
-   - Codex, Antigravity, Muse, Windsurf and OpenCode: from a vstack clone, `./scripts/install_for.sh --host <name> --project <path>`. It installs into `.agents/skills/`.
+   - Codex, Antigravity, Muse, Windsurf and OpenCode: from a vstack clone, `./scripts/install_for.sh --host <name> --project <path>`. It installs into `.agents/skills/`. With no clone, the release installer takes `--target agents` (`~/.agents/skills/`), `--target antigravity` (`~/.gemini/config/skills/`), or `--target dir --dir <path>/.agents/skills` for one project.
+   - Install the whole pack. `viper-mode` opens its sibling skills by relative path, so a single-skill install leaves it pointing at files that are not there.
    - Grok Build: `./scripts/install_for.sh --host grok --project <path>`. It installs into `.grok/skills/`.
 2. Run [`/setup-vstack`](../setup-vstack/SKILL.md). It detects the host, installs for that host only, and makes sure the project's `AGENTS.md` or `CLAUDE.md` carries the short vstack pointer. In Cursor only, it also writes the model rule `~/.cursor/rules/vstack-models.mdc`, which applies to new chats. Then it offers once each to generate a verification skill and a formal verification skill for the project, unless the project already has one.
-3. Start a real task with `/viper-mode`, a goal, and a check that can pass or fail.
+3. Check the install with `bash <setup-vstack folder>/scripts/check_install.sh --project <path>`. It changes nothing and names each thing that is missing.
+4. Start a real task with `/viper-mode`, a goal, and a check that can pass or fail.
 
 What loads on its own depends on the install. The Cursor plugin ships one always-applied rule, and a consumer `AGENTS.md` pointer does the same job on other hosts. Both tell the agent to load vstack, start with `viper-mode`, and Research, Plan, then Execute. A skill whose frontmatter has `disable-model-invocation: true` loads only when the user types it or when `/viper-mode` runs it. The other skills can also load when the user's words match their description. The [README](../../README.md), [`docs/USAGE.md`](../../docs/USAGE.md) and [`docs/CONSUMING.md`](../../docs/CONSUMING.md) have the details, and `docs/CONSUMING.md` holds the full host matrix. Offer to word their first prompt with them, per [`references/prompting.md`](references/prompting.md).
 
-If cost is the worry, say where the tokens go and how to spend fewer. vstack spends extra tokens on subagents and review panels, and it keeps both cheap by default. Subagents inherit the chat's model. The chat runs on Auto or Composer 2.5 Standard with Fast off. A review or design panel is several fresh subagents on that same model, and it uses different vendors' models only when the user asks for a high-stakes multi-model pass. The reasoning budget is medium or small. To spend less, keep the chat on Auto or a cheaper model, since every role follows it. Ask for a smaller panel, which runs fewer subagents. In Cursor, a line in the model rule overrides one role, and rerunning `/setup-vstack` rewrites the rule. Save `/viper-mode` for work that needs rigor.
+If cost is the worry, say where the tokens go and how to spend fewer. vstack spends extra tokens on subagents and review panels, and it keeps both cheap by default. Subagents inherit the chat's model. The chat runs on whatever model the user chose, and in Cursor that should be Auto or Composer 2.5 Standard with Fast off. A review or design panel is several fresh subagents on that same model, and it uses different vendors' models only when the user asks for a high-stakes multi-model pass. The reasoning budget is medium or small. To spend less, keep the chat on Auto or a cheaper model, since every role follows it. Ask for a smaller panel, which runs fewer subagents. In Cursor, a line in the model rule overrides one role, and rerunning `/setup-vstack` rewrites the rule. Save `/viper-mode` for work that needs rigor.
 
 Host differences worth saying:
 
@@ -55,7 +57,8 @@ Host differences worth saying:
 - In Cursor, pick `/viper-mode` from the `/` menu so the skill attaches. Plain typed text may not attach it.
 - Custom Modes, cloud agents, Automations and review bots (Bugbot and similar) are host features. On a host without one, a step that needs it is skipped with a one-line note.
 - Most workflow skills, including `/viper-mode`, `/how`, and `/teach`, spawn subagents. On a host with no subagent tool, the parent does that work itself.
-- Grok Bot, GrokHub, Aider and Continue get the `AGENTS.md` pointer only. `docs/CONSUMING.md` says what works there.
+- Aider, Continue and other agents with no skill loader get the `AGENTS.md` pointer only. `docs/CONSUMING.md` says what works there.
+- GitHub, pull requests, CI and a `beta` branch are defaults in the playbooks, never requirements. A project on another forge, with no CI, or with no task tracker uses its own tools, and `viper-mode` says how under "The project's own tools".
 
 ## Start a task with `/viper-mode`
 
@@ -93,6 +96,7 @@ The default answer is `/viper-mode`, which runs most of the others when its step
 | Run parallel checks over slices, or race workers, and get one report | [`/swarm`](../swarm/SKILL.md) |
 | Have several fresh reviewers go at a diff and try to break it, keeping only findings a run proves | [`/interrogate`](../interrogate/SKILL.md) |
 | Make slow or costly CI fast and cheap without weakening its required checks | [`/lean-ci`](../lean-ci/SKILL.md) |
+| Make a slow test suite faster without losing coverage | [`/lean-tests`](../lean-tests/SKILL.md) |
 | Fix a bug test-first when a cheap local test exists | [`/tdd`](../tdd/SKILL.md) |
 | Apply TypeScript rules to `.ts` or `.tsx` work | [`/typescript-best-practices`](../typescript-best-practices/SKILL.md) |
 | Follow Google Chrome's modern web platform guides while writing or changing web frontend code | [`/modern-web-guidance`](../modern-web-guidance/SKILL.md) |
@@ -105,7 +109,7 @@ The default answer is `/viper-mode`, which runs most of the others when its step
 | Bring a verification skill and its feature map back in line with the app | [`/maintain-verification-skill`](../maintain-verification-skill/SKILL.md) |
 | Formally verify a race, invariant, or other property that tests rarely reach | [`/create-formal-verification-skill`](../create-formal-verification-skill/SKILL.md) |
 | Bring a formal verification back in line after the code it covers changed, and learn whether a failure is drift or a bug | [`/maintain-formal-verification-skill`](../maintain-formal-verification-skill/SKILL.md) |
-| Show a PM or designer how a system moves between states as a Mermaid statechart, with each bug as a numbered path | [`/statechart`](../statechart/SKILL.md) |
+| Show a TLA+ model or a Lean 4 proof as Mermaid charts, with the shortest path to each rule break or unproven gap | [`/statechart`](../statechart/SKILL.md) |
 | Vet a performance number before reporting or acting on it | [`/benchmark-checklist`](../benchmark-checklist/SKILL.md) |
 | Make a slow or heavy app faster: measure the real artifact, fix the root cause, measure again | [`/optimize`](../optimize/SKILL.md) |
 | Find out why an app that works still doesn't feel right, across the whole app, with ranked low-effort fixes | [`/land-it`](../land-it/SKILL.md) |
@@ -113,16 +117,17 @@ The default answer is `/viper-mode`, which runs most of the others when its step
 | Build faux product UI for a marketing page, feature card, or docs hero, as a still or an animated cursor demo | [`/stageshow`](../stageshow/SKILL.md) |
 | Run the last check before shipping: walk the real app, review the code, hunt security holes, missing tests and slop, and get one ranked ship or no-ship report | [`/qa-walkthrough`](../qa-walkthrough/SKILL.md) |
 | Run that ship check for audio and video: playback, sync, codecs and devices, with `ffprobe` and `ffmpeg` evidence | [`/av-qa-walkthrough`](../av-qa-walkthrough/SKILL.md) |
-| Find everything in an app that needs updating, get the safe bumps as PRs and the rest as cards | [`/updater`](../updater/SKILL.md) |
-| Promote `beta` to `main`, bump the version, tag, publish release artifacts, and verify the install paths. It runs only on an explicit ask | [`/bag-and-tag`](../bag-and-tag/SKILL.md) |
+| Find everything in an app that needs updating, get the safe bumps as PRs and the rest as tickets | [`/updater`](../updater/SKILL.md) |
+| Promote the integration branch to the stable branch (`beta` to `main` in vstack), bump the version, tag, publish release artifacts, and verify the install paths. It runs only on an explicit ask | [`/bag-and-tag`](../bag-and-tag/SKILL.md) |
 | Run a large or cross-cutting change, or one to review after stepping away | [`/figure-it-out`](../figure-it-out/SKILL.md) |
 | Hold an agent to its assigned tasks: a ledger, check-ins, stall detection, and done only with evidence | [`/follow-through`](../follow-through/SKILL.md) |
 | Keep a decision log during a run, and review it afterward | [`/show-me-your-work`](../show-me-your-work/SKILL.md) |
+| Record a tool, script or skill that failed unexpectedly, once, then change approach | [`/log-papercut`](../log-papercut/SKILL.md) |
 | Install and configure vstack for the current coding agent | [`/setup-vstack`](../setup-vstack/SKILL.md) |
 | Turn their own working habits into a personal mode skill | [`/automate-me`](../automate-me/SKILL.md) |
 | Turn what a finished task taught into skill edits | [`/reflect`](../reflect/SKILL.md) |
 | Stop agents from repeating the same mistakes in this repo | [`/correct`](../correct/SKILL.md) |
-| Build a page whose buttons wake a Grok Bot over a webhook | [`/make-bot-ui`](../make-bot-ui/SKILL.md) |
+| Build a page whose buttons wake a bot over a webhook | [`/make-bot-ui`](../make-bot-ui/SKILL.md) |
 | Find their way around vstack | `/vstack-help` |
 
 If a skill directory next to this one is missing from the table, read its frontmatter and route by its description. The `principle-*` directories are covered under principles below.

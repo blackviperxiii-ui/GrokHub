@@ -5,7 +5,7 @@ description: Ultimate ship check. Walk the real app, review all code, hunt secur
 
 # QA Walkthrough
 
-The last gate before ship. Use it before promoting beta to main, after a big feature, or when the user asks for a QA walkthrough. It works in any repo. Audio or video output goes to **av-qa-walkthrough**. Cite **viper-mode**.
+The last gate before ship. Use it before promoting to the stable branch or cutting a release, after a big feature, or when the user asks for a QA walkthrough. It works in any repo. Audio or video output goes to **av-qa-walkthrough**. Cite **viper-mode**.
 
 The goal is a product that is tested, secure and clean, with evidence behind every claim. A finding without evidence is a guess, and a pass you did not run is not a pass. Say "not checked" and why for anything you skipped.
 
@@ -83,7 +83,7 @@ End with the verdict: **ship** or **no-ship**, plus the blockers. A verdict of s
 
 What to do with each finding:
 
-- A clear, safe fix goes in a small PR into **beta** with its test, squash-merged on green CI. Where the repo runs no CI, run its checks locally and say so.
+- A clear, safe fix goes in a small PR into the project's integration branch (its default branch when it names none) with its test, squash-merged on green CI. Where the repo runs no CI, run its checks locally and say so.
 - A finding that needs a human decision goes under **Needs decision** with the options and your recommendation. Never guess.
 - Redesigns and big suggestions go in the report only. Never apply them silently.
 
