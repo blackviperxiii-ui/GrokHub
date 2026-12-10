@@ -130,6 +130,12 @@ const READY_ENGINE: LocalEngineInfo = {
 
 let cachedLocalAiView: LocalAiView | null = null;
 
+/** A Local AI switch that saves the moment it flips, apart from the Advanced form. */
+type ToggleField = Pick<LocalAiConfig, "pauseForGames"> | Pick<LocalAiConfig, "autoSwitchTooSlow">;
+
+export const RESET_ADVANCED_QUESTION =
+  "Put every Advanced setting back to its default? Engine values and app lists reset, and unsaved edits here are dropped.";
+
 /** Clears the cached UI snapshot between test runs. */
 export function resetLocalAiViewCache() {
   cachedLocalAiView = null;
@@ -159,6 +165,8 @@ export function LocalAi({
   const [notice, setNotice] = useState<LocalFileRow | null>(null);
   const [note, setNote] = useState<Note | null>(null);
   const [testing, setTesting] = useState(false);
+  /** Reset Advanced asks first, since it drops saved and unsaved Advanced values. */
+  const [confirmReset, setConfirmReset] = useState(false);
   const [rescanning, setRescanning] = useState(false);
   const [switchingStep, setSwitchingStep] = useState<LocalModelLoadEvent | null>(null);
   const [pendingPreferred, setPendingPreferred] = useState<string | null>(null);
@@ -182,6 +190,15 @@ export function LocalAi({
     setDeny(next.config.manual.denyApps.join("\n"));
   }, []);
 
+  /** Takes a fresh view but leaves the form, and its unsaved edits, as it is. */
+  const keepForm = (next: LocalAiView) => {
+    cachedLocalAiView = next;
+    setView(next);
+    setEngine(next.engine);
+    setDraftOffer(next.draftOffer);
+    setDraftProgress(next.draftProgress);
+  };
+
   const tell = (text: string) => setNote({ text, error: false });
   const fail = (err: unknown) => setNote({ text: errorText(err), error: true });
 
@@ -195,11 +212,7 @@ export function LocalAi({
         allow !== base.manual.allowApps.join("\n") ||
         deny !== base.manual.denyApps.join("\n"));
     if (!edited) return show(next);
-    cachedLocalAiView = next;
-    setView(next);
-    setEngine(next.engine);
-    setDraftOffer(next.draftOffer);
-    setDraftProgress(next.draftProgress);
+    keepForm(next);
   });
   useEffect(() => {
     getLocalAi().then(
@@ -353,6 +366,7 @@ export function LocalAi({
   }
 
   async function reset() {
+    setConfirmReset(false);
     try {
       show(await resetLocalAi());
       tell("Advanced settings are back to their defaults.");
@@ -523,43 +537,46 @@ export function LocalAi({
     </div>
   );
 
-  async function togglePauseForGames(on: boolean) {
-    const nextConfig: LocalAiConfig = {
-      ...config,
-      pauseForGames: on,
-      manual: { ...manual, allowApps: lines(allow), denyApps: lines(deny) },
-    };
-    setDraft(nextConfig);
+  /**
+   * Saves one toggle on top of the saved config, so half-typed Advanced edits
+   * are not saved with it and stay pending in the form.
+   */
+  async function saveToggle(over: ToggleField, undo: ToggleField, message: string) {
+    if (!view) return;
+    const saved = view.config;
+    const edited =
+      config !== saved ||
+      allow !== saved.manual.allowApps.join("\n") ||
+      deny !== saved.manual.denyApps.join("\n");
+    setDraft((now) => now && { ...now, ...over });
     try {
-      show(await saveLocalAi(nextConfig));
-      tell(
-        on
-          ? "Local AI pauses while gaming or a fullscreen app is in front."
-          : "Local AI keeps running while gaming or a fullscreen app is in front.",
-      );
+      const next = await saveLocalAi({ ...saved, ...over });
+      if (edited) keepForm(next);
+      else show(next);
+      tell(message);
     } catch (err) {
+      setDraft((now) => now && { ...now, ...undo });
       fail(cleanBlockedText(err));
     }
   }
 
-  async function toggleAutoSwitchTooSlow(on: boolean) {
-    const nextConfig: LocalAiConfig = {
-      ...config,
-      autoSwitchTooSlow: on,
-      manual: { ...manual, allowApps: lines(allow), denyApps: lines(deny) },
-    };
-    setDraft(nextConfig);
-    try {
-      show(await saveLocalAi(nextConfig));
-      tell(
-        on
-          ? `${PRODUCT_NAME} switches to a faster model on disk when measured speed falls below 2 tok/s.`
-          : `${PRODUCT_NAME} keeps the current model even when measured speed is below 2 tok/s.`,
-      );
-    } catch (err) {
-      fail(cleanBlockedText(err));
-    }
-  }
+  const togglePauseForGames = (on: boolean) =>
+    saveToggle(
+      { pauseForGames: on },
+      { pauseForGames: !on },
+      on
+        ? "Local AI pauses while gaming or a fullscreen app is in front."
+        : "Local AI keeps running while gaming or a fullscreen app is in front.",
+    );
+
+  const toggleAutoSwitchTooSlow = (on: boolean) =>
+    saveToggle(
+      { autoSwitchTooSlow: on },
+      { autoSwitchTooSlow: !on },
+      on
+        ? `${PRODUCT_NAME} switches to a faster model on disk when measured speed falls below 2 tok/s.`
+        : `${PRODUCT_NAME} keeps the current model even when measured speed is below 2 tok/s.`,
+    );
 
   async function rescan() {
     setRescanning(true);
@@ -879,10 +896,28 @@ export function LocalAi({
             <button type="button" className="save-local" onClick={save}>
               Save local AI
             </button>
-            <button type="button" className="quiet reset-local" onClick={reset}>
+            <button type="button" className="quiet reset-local" onClick={() => setConfirmReset(true)}>
               Reset Advanced
             </button>
           </div>
+          {confirmReset && (
+            <div
+              className="card-buttons reset-local-confirm"
+              role="group"
+              aria-label={RESET_ADVANCED_QUESTION}
+              onKeyDown={(e) => {
+                if (e.key === "Escape") setConfirmReset(false);
+              }}
+            >
+              <p className="note">{RESET_ADVANCED_QUESTION}</p>
+              <button type="button" className="danger" onClick={() => void reset()}>
+                Reset to defaults
+              </button>
+              <button type="button" className="quiet" autoFocus onClick={() => setConfirmReset(false)}>
+                Keep my values
+              </button>
+            </div>
+          )}
         </div>
       </details>
       {note && (
