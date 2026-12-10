@@ -159,4 +159,26 @@ describe("WorkflowDetail", () => {
     expect(api.workflowRunGate).toHaveBeenCalledWith("w-1", undefined);
     expect(await screen.findByText("Test failed; trying again.")).toBeInTheDocument();
   });
+
+  it("reports a separate refresh error instead of failing the check when getWorkboard rejects", async () => {
+    const steps: WorkStepView[] = [
+      { text: "Test", status: "doing", check: { kind: "command", needsYou: false, attempts: 0, verdict: null } },
+    ];
+    api.workflowRunGate.mockResolvedValue({
+      end: "pass",
+      message: "Test passed.",
+      pipeline: PIPE,
+    });
+    api.getWorkboard.mockRejectedValueOnce(new Error("workboard offline"));
+    const onError = vi.fn();
+    render(detail({ card: { ...card(), steps }, onError }));
+
+    await userEvent.click(screen.getByRole("button", { name: "Check this step" }));
+    expect(await screen.findByText("Test passed.")).toBeInTheDocument();
+    const refreshAlert = await screen.findByRole("alert");
+    expect(refreshAlert).toHaveTextContent(
+      "Step checked, but the board couldn't refresh: workboard offline",
+    );
+    expect(onError).toHaveBeenCalledTimes(0);
+  });
 });

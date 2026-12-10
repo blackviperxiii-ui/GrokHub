@@ -153,4 +153,27 @@ describe("WorkflowRail", () => {
     );
     expect(screen.getByText("Needs you")).toBeInTheDocument();
   });
+
+  it("ignores double-click on Retry and shows Retrying while advance is pending", async () => {
+    let resolveAdvance: (v: Record<string, never>) => void = () => {};
+    api.workflowAdvance.mockImplementationOnce(
+      () => new Promise<Record<string, never>>((resolve) => (resolveAdvance = resolve)),
+    );
+    const onPage = vi.fn();
+    const blocked = card({
+      steps: [STEPS[0], { ...STEPS[1], status: "failed", check: { ...STEPS[1].check!, attempts: 3 } }],
+      checkpoint: { goal: "", next: "", blocker: "Tests failed", refs: [] },
+    });
+    render(<WorkflowRail card={blocked} blocked checking={null} busy={false} onPage={onPage} onError={vi.fn()} />);
+
+    const retryBtn = screen.getByRole("button", { name: "Retry" });
+    await userEvent.dblClick(retryBtn);
+    expect(api.workflowAdvance).toHaveBeenCalledTimes(1);
+    const busyBtn = screen.getByRole("button", { name: "Retrying…" });
+    expect(busyBtn).toBeDisabled();
+
+    resolveAdvance({});
+    await screen.findByRole("button", { name: "Retry" });
+    expect(onPage).toHaveBeenCalledWith(PAGE);
+  });
 });

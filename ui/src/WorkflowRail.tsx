@@ -1,3 +1,4 @@
+import { useRef, useState } from "react";
 import { getWorkboard, workflowAdvance, type BoardCard, type BoardPage, type WorkStepView } from "./api";
 
 /** What one step of a workflow looks like on the rail. */
@@ -81,6 +82,8 @@ export function WorkflowRail({
   onPage: (page: BoardPage) => void;
   onError: (err: unknown) => void;
 }) {
+  const [retrying, setRetrying] = useState(false);
+  const retryingRef = useRef(false);
   const at = currentStep(card.steps);
   const step = card.steps[at];
   const stepState = step ? railState(step, checking === at) : null;
@@ -88,11 +91,17 @@ export function WorkflowRail({
   const needsYou = pill === "needs you" || (blocked && Boolean(step?.check?.needsYou));
 
   async function retry() {
+    if (busy || retryingRef.current) return;
+    retryingRef.current = true;
+    setRetrying(true);
     try {
       await workflowAdvance(card.id);
       onPage(await getWorkboard());
     } catch (err) {
       onError(err);
+    } finally {
+      retryingRef.current = false;
+      setRetrying(false);
     }
   }
 
@@ -126,8 +135,14 @@ export function WorkflowRail({
       {blocked && (
         <div className="wf-blocked">
           <span>{blockedSentence(card)}</span>
-          <button type="button" className="wb-card-primary" disabled={busy} onClick={() => void retry()}>
-            Retry
+          <button
+            type="button"
+            className="wb-card-primary"
+            disabled={busy || retrying}
+            aria-busy={retrying}
+            onClick={() => void retry()}
+          >
+            {retrying ? "Retrying…" : "Retry"}
           </button>
         </div>
       )}

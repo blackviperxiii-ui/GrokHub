@@ -9,6 +9,7 @@ import {
   type WorkflowProof,
 } from "./api";
 import { CheckTimeline } from "./CheckTimeline";
+import { errorText } from "./errorText";
 import { ExternalLink } from "./ui";
 import { PILL_LABEL, gatePill, railState, triesLabel, type WorkflowCard } from "./WorkflowRail";
 import "./features/code/Code.css";
@@ -104,9 +105,13 @@ export function WorkflowDetail({
   );
   const [askingState, setAskingState] = useState<{ cardId: string; step: number } | null>(null);
   const [saidState, setSaidState] = useState<{ cardId: string; text: string } | null>(null);
+  const [refreshErrorState, setRefreshErrorState] = useState<{ cardId: string; text: string } | null>(
+    null,
+  );
   const pipe = pipeState?.cardId === card.id ? pipeState.pipe : null;
   const asking = askingState?.cardId === card.id ? askingState.step : null;
   const said = saidState?.cardId === card.id ? saidState.text : null;
+  const refreshError = refreshErrorState?.cardId === card.id ? refreshErrorState.text : null;
   const setAsking = (step: number | null) =>
     setAskingState(step === null ? null : { cardId: card.id, step });
 
@@ -125,12 +130,20 @@ export function WorkflowDetail({
 
   async function check(step: number, answer?: boolean) {
     onChecking(step);
+    setRefreshErrorState(null);
     try {
       const out = await workflowRunGate(card.id, answer);
       setPipeState({ cardId: card.id, pipe: out.pipeline });
       setSaidState(out.message ? { cardId: card.id, text: out.message } : null);
       setAsking(null);
-      onPage(await getWorkboard());
+      try {
+        onPage(await getWorkboard());
+      } catch (refreshErr) {
+        setRefreshErrorState({
+          cardId: card.id,
+          text: `Step checked, but the board couldn't refresh: ${errorText(refreshErr)}`,
+        });
+      }
     } catch (err) {
       onError(err);
     } finally {
@@ -231,6 +244,7 @@ export function WorkflowDetail({
         })}
       </ol>
       {said && <p className="card-status" role="status">{said}</p>}
+      {refreshError && <p className="card-status error" role="alert">{refreshError}</p>}
       {pipe && <CheckTimeline steps={pipe.steps} />}
     </section>
   );
