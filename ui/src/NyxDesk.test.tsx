@@ -216,7 +216,9 @@ describe("NyxDesk", () => {
     await screen.findByLabelText("Nyx");
     const stage = container.querySelector(".nyx-desk-stage");
     if (!stage) throw new Error("no stage");
-    await waitFor(() => expect(api.desktopNyxSetHit).toHaveBeenCalled());
+    // Her picture loads on its own: swap only once her figure is up and reported.
+    await waitFor(() => expect(stage.querySelector(".nyx-desk-figure")).not.toBeNull());
+    await waitFor(() => expect(api.desktopNyxSetHit.mock.lastCall?.[0]).toHaveLength(2));
     const before = api.desktopNyxSetHit.mock.calls.length;
     const swapped = document.createElement("img");
     swapped.className = "nyx-desk-figure";
