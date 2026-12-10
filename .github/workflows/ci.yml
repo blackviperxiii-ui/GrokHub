@@ -51,11 +51,12 @@ on:
 permissions:
   contents: read
 
-# A newer push to the same PR, or to beta, cancels the run it replaces. The
-# full run (from ci-full.yml) has a group of its own and never cancels.
+# A newer push to the same PR cancels the run it replaces. A push never
+# cancels, so every beta commit gets a full result (and the failure issue a
+# true verdict). The full run (from ci-full.yml) has a group of its own.
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.ref }}${{ inputs.full && '-full' || '' }}
-  cancel-in-progress: ${{ !inputs.full && (github.event_name == 'pull_request' || github.ref == 'refs/heads/beta') }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # CI profile: no incremental artifacts, line tables instead of full debug info.
 env:
@@ -168,6 +169,9 @@ jobs:
               - 'scripts/shell-fps-probe.mjs'
               - 'scripts/stage-hub-sidecar.mjs'
               - '.github/workflows/ci.yml'
+              # Read by src-tauri/tests/hub_sidecar.rs.
+              - '.github/workflows/ci-full.yml'
+              - '.github/workflows/release.yml'
       - name: No Electron leftover
         run: |
           test ! -f package.json
