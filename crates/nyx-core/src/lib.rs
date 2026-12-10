@@ -1048,3 +1048,8 @@ mod tests {
         assert!(!ct_eq_bytes(b"x", b""));
     }
 }
+
+/// CI proof only: an unneeded cast clippy rejects.
+pub fn ci_proof_lint() -> u64 {
+    1u64 as u64
+}
