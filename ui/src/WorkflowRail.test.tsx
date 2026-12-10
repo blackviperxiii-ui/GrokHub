@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { BoardCard, BoardPage, WorkStepView } from "./api";
@@ -167,7 +167,10 @@ describe("WorkflowRail", () => {
     render(<WorkflowRail card={blocked} blocked checking={null} busy={false} onPage={onPage} onError={vi.fn()} />);
 
     const retryBtn = screen.getByRole("button", { name: "Retry" });
-    await userEvent.dblClick(retryBtn);
+    act(() => {
+      fireEvent.click(retryBtn);
+      fireEvent.click(retryBtn);
+    });
     expect(api.workflowAdvance).toHaveBeenCalledTimes(1);
     const busyBtn = screen.getByRole("button", { name: "Retrying…" });
     expect(busyBtn).toBeDisabled();

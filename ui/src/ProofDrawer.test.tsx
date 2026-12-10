@@ -175,10 +175,10 @@ describe("WorkflowDetail", () => {
 
     await userEvent.click(screen.getByRole("button", { name: "Check this step" }));
     expect(await screen.findByText("Test passed.")).toBeInTheDocument();
-    const refreshAlert = await screen.findByRole("alert");
-    expect(refreshAlert).toHaveTextContent(
+    const refreshAlert = await screen.findByText(
       "Step checked, but the board couldn't refresh: workboard offline",
     );
+    expect(refreshAlert).toHaveAttribute("role", "alert");
     expect(onError).toHaveBeenCalledTimes(0);
   });
 });
