@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { BoardCard, BoardPage, WorkStepView } from "./api";
@@ -152,5 +152,31 @@ describe("WorkflowRail", () => {
       <WorkflowRail card={humanBlocked} blocked checking={null} busy={false} onPage={vi.fn()} onError={vi.fn()} />,
     );
     expect(screen.getByText("Needs you")).toBeInTheDocument();
+  });
+
+  it("ignores double-click on Retry and shows Retrying while advance is pending", async () => {
+    let resolveAdvance: (v: Record<string, never>) => void = () => {};
+    api.workflowAdvance.mockImplementationOnce(
+      () => new Promise<Record<string, never>>((resolve) => (resolveAdvance = resolve)),
+    );
+    const onPage = vi.fn();
+    const blocked = card({
+      steps: [STEPS[0], { ...STEPS[1], status: "failed", check: { ...STEPS[1].check!, attempts: 3 } }],
+      checkpoint: { goal: "", next: "", blocker: "Tests failed", refs: [] },
+    });
+    render(<WorkflowRail card={blocked} blocked checking={null} busy={false} onPage={onPage} onError={vi.fn()} />);
+
+    const retryBtn = screen.getByRole("button", { name: "Retry" });
+    act(() => {
+      fireEvent.click(retryBtn);
+      fireEvent.click(retryBtn);
+    });
+    expect(api.workflowAdvance).toHaveBeenCalledTimes(1);
+    const busyBtn = screen.getByRole("button", { name: "Retrying…" });
+    expect(busyBtn).toBeDisabled();
+
+    resolveAdvance({});
+    await screen.findByRole("button", { name: "Retry" });
+    expect(onPage).toHaveBeenCalledWith(PAGE);
   });
 });
