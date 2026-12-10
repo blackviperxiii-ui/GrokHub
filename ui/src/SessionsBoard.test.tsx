@@ -74,7 +74,7 @@ describe("SessionsBoard", () => {
 
   it("opens a PR link in the system browser", async () => {
     render(<SessionsBoard onOpenChat={() => {}} />);
-    await userEvent.click(await screen.findByRole("link", { name: /PR · open/i }));
+    await userEvent.click(await screen.findByRole("link", { name: /PR #1 · open/i }));
     expect(external.openExternal).toHaveBeenCalledTimes(1);
     expect(external.openExternal).toHaveBeenCalledWith("https://github.com/o/r/pull/1");
   });
@@ -101,7 +101,7 @@ describe("SessionsBoard", () => {
     render(<SessionsBoard onOpenChat={open} />);
     expect(await screen.findByText("Ship Sessions board")).toBeInTheDocument();
     expect(screen.getByRole("region", { name: "Working" })).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: /PR · open/i })).toHaveAttribute(
+    expect(screen.getByRole("link", { name: /PR #1 · open/i })).toHaveAttribute(
       "href",
       "https://github.com/o/r/pull/1",
     );
@@ -128,11 +128,9 @@ describe("SessionsBoard", () => {
     });
     render(<SessionsBoard onOpenChat={() => {}} />);
     await screen.findByText("Ship Sessions board");
-    await userEvent.type(
-      screen.getByLabelText("Board agent"),
-      "rename working to Active",
-    );
-    await userEvent.click(screen.getByRole("button", { name: "Reshape" }));
+    const input = screen.getByLabelText("Organize columns");
+    await userEvent.type(input, "rename working to Active");
+    await userEvent.click(screen.getByRole("button", { name: "Organize" }));
     await waitFor(() => expect(api.sessionsBoardReshape).toHaveBeenCalled());
     expect(api.sessionsBoardReshape).toHaveBeenCalledWith(
       "rename working to Active",
@@ -141,5 +139,44 @@ describe("SessionsBoard", () => {
     );
     expect(await screen.findByText("Renamed working to Active.")).toBeInTheDocument();
     expect(screen.getByText(SESSIONS_EMPTY)).toBeInTheDocument();
+
+    input.focus();
+    await userEvent.type(input, "reset columns{enter}");
+    await waitFor(() => expect(api.sessionsBoardReshape).toHaveBeenCalledTimes(2));
+    expect(document.activeElement).toBe(input);
+  });
+
+  it("shows a loading skeleton before first load and shared error card with Try again on failure", async () => {
+    let resolveFirst: (v: SessionsBoardPage) => void = () => {};
+    api.getSessionsBoard.mockImplementationOnce(
+      () => new Promise<SessionsBoardPage>((resolve) => (resolveFirst = resolve)),
+    );
+
+    const { unmount } = render(<SessionsBoard onOpenChat={() => {}} />);
+    const skeleton = screen.getByRole("status", { name: "Loading sessions board" });
+    expect(skeleton).toHaveAttribute("aria-busy", "true");
+    expect(screen.queryByText(SESSIONS_EMPTY)).toBeNull();
+    resolveFirst(page());
+    await screen.findByText("Ship Sessions board");
+    unmount();
+
+    api.getSessionsBoard.mockRejectedValueOnce(new Error("session store unavailable"));
+    api.getSessionsBoard.mockResolvedValueOnce(page());
+    render(<SessionsBoard onOpenChat={() => {}} />);
+    const alert = await screen.findByRole("alert", { name: "Sessions board error" });
+    expect(alert).toHaveTextContent("session store unavailable");
+    expect(screen.queryByText(SESSIONS_EMPTY)).toBeNull();
+
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByText("Ship Sessions board")).toBeInTheDocument();
+  });
+
+  it("uses the column label rather than raw id when pinning a tile", async () => {
+    api.sessionsBoardPin.mockResolvedValueOnce(page());
+    render(<SessionsBoard onOpenChat={() => {}} />);
+    await screen.findByText("Ship Sessions board");
+    const select = screen.getByLabelText("Pin Ship Sessions board to column");
+    await userEvent.selectOptions(select, "done");
+    expect(await screen.findByText("Pinned to Done.")).toBeInTheDocument();
   });
 });

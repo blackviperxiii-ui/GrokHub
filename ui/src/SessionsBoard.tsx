@@ -9,14 +9,21 @@ import {
   type SessionsTile,
 } from "./api";
 import { openExternal } from "./external";
+import { errorText } from "./errorText";
+import { ErrorCard } from "./features/page-boundary/ErrorCard";
 import { startPoll } from "./features/poll/startPoll";
 import "./features/code/Code.css";
 
 export const SESSIONS_EMPTY =
   "No conversations match this board yet. Chats from the last 72 hours land here by rules and pins.";
 export const SESSIONS_HELP =
-  "Tiles are conversations placed by rules and pins — not by model classification. Pin a tile to a column, filter personally, or ask the Board agent to reshape columns.";
+  "Chats from the last 72 hours are sorted here automatically. Pin a chat to a column, filter the list, or describe how you want columns organized.";
 export const STAMP_EVERY_MS = 3000;
+
+function formatPrLabel(url: string, state: string): string {
+  const num = url.match(/\/pull\/(\d+)/)?.[1];
+  return num ? `PR #${num} · ${state}` : `PR · ${state}`;
+}
 
 const FILTERS: { id: SessionsFilter; label: string }[] = [
   { id: "everyone", label: "Everyone" },
@@ -38,26 +45,49 @@ export function SessionsBoard({ onOpenChat }: { onOpenChat: (id: string) => void
   const [applied, setApplied] = useState("");
   const [agent, setAgent] = useState("");
   const [note, setNote] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
   function refresh(nextFilter = filter, nextQuery = applied) {
     return getSessionsBoard(nextFilter, nextQuery).then(
       (next) => {
         setPage(next);
+        setLoadError(null);
         setNote(null);
       },
-      (err) => setNote(String(err)),
+      (err) => {
+        const msg = errorText(err);
+        setPage((cur) => {
+          if (!cur) setLoadError(msg);
+          else setNote(msg);
+          return cur;
+        });
+      },
     );
   }
 
   useEffect(() => {
     getSessionsBoard(filter, applied).then(
-      (next) => setPage(next),
-      (err) => setNote(String(err)),
+      (next) => {
+        setPage(next);
+        setLoadError(null);
+        setLoading(false);
+      },
+      (err) => {
+        setLoadError(errorText(err));
+        setLoading(false);
+      },
     );
     // First open only — filter/query changes go through Apply / filter buttons.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  function retryLoad() {
+    setLoading(true);
+    setLoadError(null);
+    void refresh(filter, applied).finally(() => setLoading(false));
+  }
 
   const stamp = page?.stamp;
   useEffect(() => {
@@ -98,10 +128,12 @@ export function SessionsBoard({ onOpenChat }: { onOpenChat: (id: string) => void
   async function pin(tile: SessionsTile, columnId: string) {
     setBusy(true);
     try {
-      setPage(await sessionsBoardPin(tile.id, columnId, filter, applied));
-      setNote(columnId ? `Pinned to ${columnId}.` : "Pin cleared.");
+      const next = await sessionsBoardPin(tile.id, columnId, filter, applied);
+      setPage(next);
+      const label = next.columns.find((c) => c.id === columnId)?.label ?? columnId;
+      setNote(columnId ? `Pinned to ${label}.` : "Pin cleared.");
     } catch (err) {
-      setNote(String(err));
+      setNote(errorText(err));
     } finally {
       setBusy(false);
     }
@@ -117,7 +149,7 @@ export function SessionsBoard({ onOpenChat }: { onOpenChat: (id: string) => void
       setNote(result.note);
       setAgent("");
     } catch (err) {
-      setNote(String(err));
+      setNote(errorText(err));
     } finally {
       setBusy(false);
     }
@@ -126,7 +158,7 @@ export function SessionsBoard({ onOpenChat }: { onOpenChat: (id: string) => void
   // Tauri ignores target="_blank"; open the PR in the system browser.
   function openPr(event: MouseEvent<HTMLAnchorElement>, url: string) {
     event.preventDefault();
-    void openExternal(url).catch((err) => setNote(String(err)));
+    void openExternal(url).catch((err) => setNote(errorText(err)));
   }
 
   function onAgentKey(event: KeyboardEvent<HTMLInputElement>) {
@@ -163,7 +195,7 @@ export function SessionsBoard({ onOpenChat }: { onOpenChat: (id: string) => void
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder="Filter by title"
-            disabled={busy}
+            aria-busy={busy}
           />
           <button type="submit" disabled={busy}>
             Apply
@@ -171,18 +203,18 @@ export function SessionsBoard({ onOpenChat }: { onOpenChat: (id: string) => void
         </form>
       </div>
       <form className="sessions-agent" onSubmit={askAgent}>
-        <label htmlFor="sessions-agent">Board agent</label>
+        <label htmlFor="sessions-agent">Organize columns</label>
         <input
           id="sessions-agent"
           value={agent}
           onChange={(e) => setAgent(e.target.value)}
           onKeyDown={onAgentKey}
           placeholder="rename working to Active · move done before needs-input · reset columns"
-          disabled={busy}
+          aria-busy={busy}
           autoComplete="off"
         />
         <button type="submit" disabled={busy || !agent.trim()}>
-          Reshape
+          Organize
         </button>
       </form>
       {note ? (
@@ -229,7 +261,7 @@ export function SessionsBoard({ onOpenChat }: { onOpenChat: (id: string) => void
                                   rel="noreferrer"
                                   onClick={(e) => openPr(e, pr.url)}
                                 >
-                                  PR · {pr.state}
+                                  {formatPrLabel(pr.url, pr.state)}
                                 </a>
                               </li>
                             ))}
@@ -262,8 +294,24 @@ export function SessionsBoard({ onOpenChat }: { onOpenChat: (id: string) => void
           </div>
           {page.shown === 0 ? <p className="sessions-empty">{SESSIONS_EMPTY}</p> : null}
         </>
+      ) : loading ? (
+        <div
+          className="sessions-skeleton"
+          role="status"
+          aria-busy="true"
+          aria-label="Loading sessions board"
+        >
+          Loading sessions…
+        </div>
+      ) : loadError ? (
+        <ErrorCard
+          message={loadError}
+          label="Sessions board error"
+          retryLabel="Try again"
+          onRetry={retryLoad}
+        />
       ) : (
-        <p className="sessions-empty">{busy ? "Loading…" : SESSIONS_EMPTY}</p>
+        <p className="sessions-empty">{SESSIONS_EMPTY}</p>
       )}
     </div>
   );
