@@ -1,0 +1,1 @@
+- CI: back on, lean. Pull requests and beta pushes run one Linux gate (`ci-gate`) gated by what changed, with a Tauri version check, a sticky failure comment on red PRs, and one `ci-failure` issue per workflow on beta that closes itself on the next green run. Windows, macOS, phones, bundles and screenshots moved to `ci-full.yml`, which runs nightly, on tags and by hand.

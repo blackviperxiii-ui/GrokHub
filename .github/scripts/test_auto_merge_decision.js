@@ -264,7 +264,7 @@ test('AC-3 and AC-4 stay in the workflow and the policy doc', () => {
   assert.equal(caller.includes('merge-ok'), true);
   assert.equal(policy.includes('merge-ok'), true);
   assert.equal(
-    policy.includes('Required check names (`fmt`, `guards`, `linux`, `windows`, `pii-guard`)'),
+    policy.includes('Required check names (`ci-gate`, `pii-guard`)'),
     true,
   );
   assert.equal(policy.includes('Turns on squash auto-merge'), false);

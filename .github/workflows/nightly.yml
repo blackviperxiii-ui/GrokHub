@@ -3,8 +3,9 @@ name: Nightly
 # The nightly full CI run and beta pre-release (~3 AM America/Chicago).
 # Schedules fire from the default branch (main), in main's cache scope, which
 # every branch can read. Building beta there would let beta's code write those
-# caches, so this job checks out nothing: it dispatches ci.yml and release.yml
-# on beta with nightly=true, and they build in beta's own scope.
+# caches, so this job checks out nothing: it dispatches ci-full.yml and
+# release.yml on beta with nightly=true, and they build in beta's own scope.
+# ci-full.yml runs the heavy jobs pull requests never run.
 on:
   schedule:
     - cron: "0 8 * * *"
@@ -19,11 +20,11 @@ jobs:
     permissions:
       actions: write
     steps:
-      - name: Dispatch CI and Release on beta
+      - name: Dispatch CI (full) and Release on beta
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          for workflow in ci.yml release.yml; do
+          for workflow in ci-full.yml release.yml; do
             state=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow" --jq .state)
             if [[ "$state" != "active" ]]; then
               echo "::warning::Skipping $workflow on beta (state: $state)"

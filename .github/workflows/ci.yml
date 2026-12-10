@@ -1,143 +1,100 @@
 name: CI
 
+# The lean gate. Pull requests into beta and main, and every push to beta, run
+# the same Linux jobs, gated by what the change touches. `ci-gate` is the one
+# check a ruleset should require: it fails unless every job it waits on passed
+# or was skipped by its own path gate, and it runs and fails when `changes`
+# fails, so a broken filter can never turn into a green skip.
+#
+# Heavy work lives in ci-full.yml (nightly, manual, v* tags): Windows and
+# macOS, the shell bundles and desktop smoke, cross-checks, phone builds,
+# ui-shots, the full cargo deny and the vstack upstream check. ci-full.yml
+# calls this file with `full: true` so the nightly also runs every Linux job
+# on the whole workspace.
+#
+# When the gate goes red: `report-failure` keeps one sticky comment on a
+# same-repo PR (failing jobs, failing step, run link, last 30 log lines), and
+# `notify-failure` keeps one `ci-failure` issue per workflow open on beta until
+# the next green run closes it. Both use .github/scripts/ci_report.py; no AI,
+# no secrets.
+
 on:
-  # PRs into beta run the lean gate (changes, fmt, guards, linux; pii-guard
-  # lives in pii-guard.yml), with shell-lint and ui-shots only when the shell
-  # or the UI changes, and linux's clippy and tests only when something the
-  # Rust workspace builds or reads changes (not for ui/ or changelog.d/
-  # alone). Push to beta adds windows and, by paths, phone-android
-  # and shell (ubuntu + windows). PRs into main and push to main add windows,
-  # shell and deny as before; macOS jobs run on v* tags,
-  # the nightly (a dispatched run on beta) and manual runs;
-  # windows-release runs only on the nightly and manual runs
-  # (release.yml builds tags).
-  push:
-    branches: [main, beta]
-    tags: ["v*"]
   pull_request:
     branches: [main, beta]
-    # labeled/unlabeled so the Cargo.lock → dependencies escape hatch retriggers
-    # when the label is added (guards job reads live labels too). No
-    # ready_for_review: drafts already run the full gate, so leaving draft only
-    # asks auto-merge.yml to queue the PR (opt-in: needs merge-ok) for the run
-    # that is already green.
-    types: [opened, synchronize, reopened, labeled, unlabeled]
-  # Nightly full run on beta (~3 AM America/Chicago): nightly.yml dispatches
-  # this workflow on beta with nightly=true. It adds what beta pushes skip
-  # (cross-check, macOS shell, phone-ios, windows-release, deny). When
-  # beta's HEAD already had a green nightly, the build jobs skip (see
-  # `changes` and `nightly-green`).
+    types: [opened, synchronize, reopened, ready_for_review]
+  push:
+    branches: [beta]
   workflow_dispatch:
     inputs:
-      nightly:
-        description: Run as the nightly (skips the build when this SHA already had a green nightly)
+      force_fail:
+        description: Fail ci-gate on purpose (tests the failure issue)
         type: boolean
         default: false
-  merge_group:
+  workflow_call:
+    inputs:
+      full:
+        description: Run every job on the whole workspace and save caches (ci-full.yml)
+        type: boolean
+        default: false
+      force_fail:
+        type: boolean
+        default: false
+      issue_test:
+        description: Run notify-failure off beta too
+        type: boolean
+        default: false
+      no_notify:
+        description: Leave the failure issue to the caller
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
-# A newer push to the same PR cancels the run it replaces. Pushes never
-# cancel: beta pushes carry windows and shell, so a run that is building
-# finishes and every finished run is a real result for its commit. GitHub
-# keeps at most one pending run per group, so a burst of merges queues only
-# the newest one behind the running one.
+# A newer push to the same PR, or to beta, cancels the run it replaces. The
+# full run (from ci-full.yml) has a group of its own and never cancels.
 concurrency:
-  group: ci-${{ inputs.nightly && 'nightly-beta' || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ci-${{ github.event.pull_request.number || github.ref }}${{ inputs.full && '-full' || '' }}
+  cancel-in-progress: ${{ !inputs.full && (github.event_name == 'pull_request' || github.ref == 'refs/heads/beta') }}
 
-# CI profile: no incremental artifacts, line tables instead of full debug
-# info (less to link and write, most of all on Windows). The release build
-# keeps the real release profile.
+# CI profile: no incremental artifacts, line tables instead of full debug info.
 env:
   CARGO_INCREMENTAL: 0
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
   CARGO_TERM_COLOR: always
 
-# PRs into beta run the lean gate: fmt, guards, changes and linux (clippy
-# and tests in two parallel jobs, skipped when the PR touches only ui/,
-# changelog.d/ and docs; tests cover only the crates the PR can reach, see
-# .github/scripts/affected_crates.py), plus ui-shots (three parallel parts)
-# when ui/ or src-tauri/ changes and shell-lint when the shell or a crate it
-# builds changes (ui lint, tests and build, the web smoke, shell fmt and
-# clippy, and the shell's tests unless the PR is UI-only; no shell bundle or
-# desktop smoke).
-# Windows, phone-android and shell moved to push to beta (windows always,
-# the other two by paths), so they still run before a promotion. PRs into
-# main keep windows and path-filtered shell and phone-android. Push to main
-# adds windows, deny, shell on ubuntu + windows and path-filtered
-# phone-android. The macOS jobs (cross-check, macOS shell, phone-ios) run on v* tags, nightly
-# (on beta) and manual runs; windows-release only on nightly and manual.
-# Every gate is a job-level `if:`, never a workflow-level path filter, so a
-# skipped job still reports and required checks never hang. Each job
-# restores its own build cache; caches save from pushes (linux on beta,
-# full on main) and the nightly, so PRs start warm from their base branch.
+# Every gate is a job-level `if:` on an output of `changes`, never a
+# workflow-level path filter, so skipped jobs still report. Pull requests
+# filter by path; pushes, manual runs and full runs run every job. Caches are
+# saved by beta pushes and full runs; pull requests only restore them.
 jobs:
-  # Decides whether the build jobs run. A PR that only touches docs, Markdown,
-  # screenshots or research skips them; a skipped job counts as passed for
-  # required checks. Markdown compiled into the binaries counts as code (the
-  # `embedded` filter). Pushes to beta and main and manual runs always build.
-  # The Electron guard runs here so it covers every change, docs-only ones
-  # included.
   changes:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: read
       pull-requests: read
-    # pull_request and push use paths-filter. merge_group has no filter base,
-    # so it counts as code=true; workflow_dispatch runs everything.
     outputs:
-      # A nightly on a beta SHA that already had a green nightly builds nothing.
-      code: ${{ steps.dedup.outputs.cache-hit != 'true' && (github.event_name != 'pull_request' || steps.filter.outputs.code == 'true' || steps.paths.outputs.embedded == 'true') }}
-      # linux-clippy and linux-tests: off for PRs that touch only ui/,
-      # changelog.d/ and the paths `code` skips. No workspace crate compiles
-      # in or reads ui/ or changelog.d/ (ci-guards 90-embedded-markdown.sh);
-      # shell-lint and guards check those. The linux check passes their skip
-      # only when this says false.
-      rust: ${{ steps.dedup.outputs.cache-hit != 'true' && (github.event_name != 'pull_request' || steps.filter.outputs.rust == 'true' || steps.paths.outputs.embedded == 'true') }}
-      skip: ${{ steps.dedup.outputs.cache-hit == 'true' }}
-      sha: ${{ steps.sha.outputs.sha }}
-      # deny and the macOS jobs are off on push to beta; nightly covers them.
-      # merge_group always runs deny: queued PRs get the supply-chain check.
-      deny: ${{ (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')) || github.event_name == 'merge_group' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && steps.paths.outputs.deny == 'true') }}
-      # macOS (cross-check, phone-ios, macOS shell): nightly, manual and tags only.
-      cross: ${{ github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/') }}
-      phone_android: ${{ (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')) || github.event_name == 'merge_group' || (((github.event_name == 'pull_request' && github.base_ref == 'main') || (github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/beta'))) && steps.paths.outputs.phone == 'true') }}
-      phone_ios: ${{ github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/') }}
-      # windows-release: nightly and manual only. release.yml's shell-bundles
-      # builds the Windows installer for every tag and beta push.
-      release: ${{ github.event_name == 'workflow_dispatch' }}
-      # windows: off PRs into beta (a skipped job still reports, so the
-      # required check passes); runs on push to beta, so every beta commit
-      # is built on Windows before a promotion. On PRs into main, skipped
-      # when the PR only touches ui/, docs, or workflows other than this one.
-      windows: ${{ github.event_name != 'pull_request' || (github.base_ref == 'main' && (steps.filter.outputs.windows == 'true' || steps.paths.outputs.ci_workflow == 'true' || steps.paths.outputs.embedded == 'true')) }}
-      # ui-shots: on PRs only when the UI or the shell changes.
-      ui_shots: ${{ github.event_name != 'pull_request' || steps.paths.outputs.ui == 'true' }}
-      shell_os: ${{ steps.shell.outputs.os }}
-      # shell-lint: PRs into beta only, when the shell matrix runs nothing.
-      # It also runs the web smoke, and the shell's tests when `rust` is true.
-      # The `shell` filter lists the crates src-tauri builds, since a crate
-      # change can break the shell while the workspace clippy passes, and
-      # ci.yml, so a change to this file runs it.
-      shell_lint: ${{ github.event_name == 'pull_request' && github.base_ref == 'beta' && steps.paths.outputs.shell == 'true' }}
+      # Anything but docs, Markdown, screenshots/ and research/.
+      code: ${{ github.event_name != 'pull_request' || steps.filter.outputs.code == 'true' || steps.paths.outputs.embedded == 'true' }}
+      # The Rust workspace: off for ui/ and changelog.d/ as well.
+      rust: ${{ github.event_name != 'pull_request' || steps.filter.outputs.rust == 'true' || steps.paths.outputs.embedded == 'true' }}
+      # guards also runs for the docs its helper tests read.
+      guards: ${{ github.event_name != 'pull_request' || steps.filter.outputs.code == 'true' || steps.paths.outputs.embedded == 'true' || steps.paths.outputs.guarded == 'true' }}
+      ui: ${{ github.event_name != 'pull_request' || steps.paths.outputs.ui == 'true' }}
+      web_smoke: ${{ github.event_name != 'pull_request' || steps.paths.outputs.ui_src == 'true' }}
+      # src-tauri clippy needs a built ui/, so a UI change runs it too.
+      shell: ${{ github.event_name != 'pull_request' || steps.paths.outputs.shell == 'true' || steps.paths.outputs.shell_rust == 'true' }}
+      # The shell's tests only when src-tauri or a crate it builds changed.
+      shell_tests: ${{ github.event_name != 'pull_request' || steps.paths.outputs.shell_rust == 'true' }}
+      # Only when a lockfile or deny.toml changes; ci-full.yml runs it nightly.
+      deny: ${{ steps.paths.outputs.deny == 'true' }}
+      # Pull requests diff their merge commit's parents; other runs take every helper test.
+      helpers_all: ${{ github.event_name != 'pull_request' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Source SHA
-        id: sha
-        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-      # nightly-green saves this key after a green nightly; a hit means beta
-      # has not moved since, so the build jobs skip.
-      - name: Nightly already green on this SHA
-        id: dedup
-        if: inputs.nightly
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: .nightly-green
-          key: ci-nightly-green-${{ steps.sha.outputs.sha }}
-          lookup-only: true
+          persist-credentials: false
       - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         id: filter
         if: github.event_name == 'pull_request'
@@ -150,14 +107,6 @@ jobs:
               - '!**/*.md'
               - '!screenshots/**'
               - '!research/**'
-            windows:
-              - '**'
-              - '!docs/**'
-              - '!**/*.md'
-              - '!screenshots/**'
-              - '!research/**'
-              - '!ui/**'
-              - '!.github/**'
             rust:
               - '**'
               - '!docs/**'
@@ -170,43 +119,40 @@ jobs:
       # (the agent prompt and built-in skills, and PRIVACY.md in a test), plus
       # the docs that tests read from disk when they run: docs/compass/
       # (compass_paths.rs) and docs/eval/ (eval_r6.rs). The filter above drops
-      # every *.md and all of docs/ and can't take one back, so this one
-      # turns `code`, `rust` and `windows` on again.
-      # scripts/ci-guards.d/90-embedded-markdown.sh fails when a new embedded
-      # file falls outside it. It cannot see a file a test opens when it
-      # runs, so add that path here and in the guard by hand.
+      # every *.md and all of docs/ and can't take one back, so this one turns
+      # `code` and `rust` on again. scripts/ci-guards.d/90-embedded-markdown.sh
+      # fails when a new embedded file falls outside it; a file a test opens
+      # when it runs needs its path added here and in the guard by hand.
       - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         id: paths
-        if: github.event_name == 'pull_request' || (github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/beta'))
+        if: inputs.full != true && (github.event_name == 'pull_request' || github.event_name == 'push')
         with:
           filters: |
             deny:
               - 'Cargo.lock'
               - 'src-tauri/Cargo.lock'
               - 'deny.toml'
-            ci_workflow:
-              - '.github/workflows/ci.yml'
             embedded:
               - 'crates/**/*.md'
               - 'src-tauri/**/*.md'
               - 'PRIVACY.md'
               - 'docs/compass/**'
               - 'docs/eval/**'
-            phone:
-              - 'ui/**'
-              - 'src-tauri/**'
-              - '.github/workflows/ci.yml'
+            guarded:
+              - 'docs/ci-policy.md'
             ui:
               - 'ui/**'
-              - 'src-tauri/**'
               - 'brand/**'
               - '.github/workflows/ci.yml'
-            # brand/ art is imported by the UI; the root Rust config files
-            # also govern src-tauri, which has none of its own.
+            ui_src:
+              - 'ui/**'
+              - 'brand/**'
             shell:
               - 'ui/**'
-              - 'src-tauri/**'
               - 'brand/**'
+            # The crates src-tauri builds and the Rust config it shares.
+            shell_rust:
+              - 'src-tauri/**'
               - 'clippy.toml'
               - 'rustfmt.toml'
               - 'rust-toolchain.toml'
@@ -222,38 +168,11 @@ jobs:
               - 'scripts/shell-fps-probe.mjs'
               - 'scripts/stage-hub-sidecar.mjs'
               - '.github/workflows/ci.yml'
-              - '.github/workflows/release.yml'
-      # Shell matrix: PRs into beta run none (shell-lint covers lint,
-      # clippy, tests and the web smoke there); push to beta runs ubuntu +
-      # windows when shell/UI paths change; PRs into main run ubuntu when
-      # they change. merge_group and push to main run ubuntu + windows;
-      # tags, nightly and manual add macOS.
-      - name: Shell matrix
-        id: shell
-        env:
-          EVENT: ${{ github.event_name }}
-          REF: ${{ github.ref }}
-          BASE: ${{ github.base_ref }}
-          SHELL_PATHS: ${{ steps.paths.outputs.shell }}
-        run: |
-          if [ "$EVENT" = pull_request ]; then
-            if [ "$BASE" = main ] && [ "$SHELL_PATHS" = true ]; then os='["ubuntu-latest"]'; else os='[]'; fi
-          elif [ "$EVENT" = push ] && [ "$REF" = refs/heads/beta ]; then
-            if [ "$SHELL_PATHS" = true ]; then os='["ubuntu-latest","windows-latest"]'; else os='[]'; fi
-          elif [ "$EVENT" = merge_group ] || { [ "$EVENT" = push ] && [ "$REF" = refs/heads/main ]; }; then
-            os='["ubuntu-latest","windows-latest"]'
-          else
-            os='["ubuntu-latest","windows-latest","macos-latest"]'
-          fi
-          echo "os=$os" >> "$GITHUB_OUTPUT"
       - name: No Electron leftover
         run: |
           test ! -f package.json
           test ! -d src
           test ! -d desktop
-          test ! -f docs/superpowers/specs/2026-08-14-electron-cabin-bake-design.md
-          test ! -f docs/superpowers/specs/2026-08-14-electron-look-design.md
-          test ! -f docs/superpowers/plans/2026-08-14-grokhub-2.0-implementation.md
           if git ls-files | grep -E '^(src/|desktop/|package.json$)'; then
             echo "Electron app paths still tracked" >&2
             exit 1
@@ -264,26 +183,44 @@ jobs:
           fi
           echo "rust-only tree ok"
 
-  # Fast formatting gate. Runs on every event (no paths-filter skip) so drift
-  # cannot land even on docs-only PRs that later touch Rust. Starts with the
-  # other jobs; build jobs do not wait on it.
   fmt:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.shell == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           toolchain: stable
           components: rustfmt
       - run: cargo fmt --all -- --check
+        if: needs.changes.outputs.rust == 'true'
+      - run: cargo fmt --manifest-path src-tauri/Cargo.toml --check
+        if: needs.changes.outputs.shell == 'true'
 
-  # Rearch stages 1–2 friction guards: conflict markers, god-file line
-  # budgets, Cargo.lock label hatch, and `cargo xtask bump --check`. Runs on
-  # every event (docs-only included) so markers and VERSION drift cannot land.
-  # Needs a Rust toolchain because bump --check is an xtask binary; xtask has
-  # no crates.io deps so the compile stays small.
+  # The Tauri npm packages and crates must agree on major.minor, or
+  # `tauri build` fails at the end of a release.
+  versions:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: node scripts/check-tauri-versions.mjs
+
+  # Repo friction guards (conflict markers, line budgets, Cargo.lock label
+  # hatch, `cargo xtask bump --check`, workflow rules) on every code change.
+  # The helper self-tests run when their own files change
+  # (.github/scripts/helper_tests.py); pushes and full runs take all of them.
   guards:
+    needs: changes
+    if: needs.changes.outputs.guards == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -293,6 +230,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           toolchain: stable
@@ -300,51 +238,46 @@ jobs:
         with:
           shared-key: guards-xtask
           cache-on-failure: true
-          save-if: ${{ github.event_name == 'push' || inputs.nightly == true }}
-          workspaces: ". -> target"
-      - name: Guard fail-closed tests
-        run: bash scripts/test-ci-guards.sh
-      - name: Shell update manifest test
+          save-if: ${{ github.event_name == 'push' || inputs.full == true }}
+      - name: Helper self-tests
+        env:
+          ALL: ${{ needs.changes.outputs.helpers_all }}
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends minisign
-          bash scripts/test-shell-update-manifest.sh
-      - name: Release tag check test
-        run: bash scripts/test-release-tag-check.sh
-      - name: Windows Store MSIX packaging test
-        run: node --test scripts/test-windows-msix.mjs
-      - name: Auto-merge decision test
-        run: node --test .github/scripts/test_auto_merge_decision.js
-      - name: Cards sync test
-        run: python3 .github/scripts/test_cards_sync.py
-      - name: Model profiles updater test
-        run: python3 .github/scripts/test_model_profiles.py
-      - name: Built-in vstack skills match their manifest
-        run: python3 .github/scripts/test_vstack_sync.py
-      - name: Bundled vstack skills match the newest vstack tag
-        run: python3 .github/scripts/vstack_sync.py check-upstream
-      - name: Local model profiles are up to date
-        run: python3 .github/scripts/test_local_profiles.py
+          set -euo pipefail
+          if [ "$ALL" = true ]; then
+            python3 .github/scripts/helper_tests.py --all < /dev/null > "$RUNNER_TEMP/helpers.tsv"
+          else
+            git diff --name-only HEAD^1 HEAD | python3 .github/scripts/helper_tests.py > "$RUNNER_TEMP/helpers.tsv"
+          fi
+          if grep -q 'test-shell-update-manifest' "$RUNNER_TEMP/helpers.tsv"; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq --no-install-recommends minisign
+          fi
+          failed=0
+          while IFS=$'\t' read -r name command; do
+            echo "::group::$name"
+            bash -c "$command" || { failed=1; echo "::error::$name failed"; }
+            echo "::endgroup::"
+          done < "$RUNNER_TEMP/helpers.tsv"
+          [ -s "$RUNNER_TEMP/helpers.tsv" ] || echo "no helper changed"
+          exit "$failed"
       - name: Repo friction guards
         env:
-          # Live label fetch for the Cargo.lock escape hatch (gh / API).
+          # Live label fetch for the Cargo.lock escape hatch.
           GH_TOKEN: ${{ github.token }}
           GITHUB_TOKEN: ${{ github.token }}
         run: bash scripts/ci-guards.sh
 
-  # Clippy and tests run side by side in two jobs, each with its own cache,
-  # so the gate waits for the slower of the two instead of their sum.
-  # `linux` is the required check: it fails unless both passed, and unless
-  # shell-lint passed when `changes` asked for it. A required
-  # check that is skipped counts as passed, so when `changes` does not
-  # succeed it still runs and fails in its first step.
-  linux-clippy:
+  # Carcass: deny dead_code workspace-wide. Always the whole workspace.
+  rust-lint:
     needs: changes
-    if: needs.changes.result == 'success' && needs.changes.outputs.rust == 'true'
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           toolchain: stable
@@ -354,7 +287,7 @@ jobs:
         with:
           shared-key: linux-clippy
           cache-on-failure: true
-          save-if: ${{ github.event_name == 'push' || inputs.nightly == true }}
+          save-if: ${{ github.event_name == 'push' || inputs.full == true }}
       - name: Native GUI build deps
         run: |
           sudo apt-get update
@@ -362,13 +295,16 @@ jobs:
             pkg-config libgtk-3-dev libxkbcommon-dev libxkbcommon-x11-dev \
             libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
             libgl1-mesa-dev libwayland-dev libasound2-dev
-      # Carcass: deny dead_code workspace-wide. Retired direct-xAI helpers
-      # must be deleted, not allowed. Always the whole workspace.
-      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-  linux-tests:
+  # Pull requests test the crates they change plus every workspace crate that
+  # depends on them (.github/scripts/affected_crates.py); anything the picker
+  # can't place runs the whole workspace, and so do pushes and full runs. The
+  # ci nextest profile retries a failed test once and reports a pass on the
+  # retry as FLAKY.
+  rust-test:
     needs: changes
-    if: needs.changes.result == 'success' && needs.changes.outputs.rust == 'true'
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
@@ -377,6 +313,7 @@ jobs:
           # A PR checks out its merge commit; its first parent is the base
           # tip, so HEAD^1..HEAD is exactly what the PR changes.
           fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           toolchain: stable
@@ -385,7 +322,7 @@ jobs:
         with:
           shared-key: linux-test
           cache-on-failure: true
-          save-if: ${{ github.event_name == 'push' || inputs.nightly == true }}
+          save-if: ${{ github.event_name == 'push' || inputs.full == true }}
       - name: Native GUI build deps
         run: |
           sudo apt-get update
@@ -393,10 +330,8 @@ jobs:
             pkg-config libgtk-3-dev libxkbcommon-dev libxkbcommon-x11-dev \
             libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
             libgl1-mesa-dev libwayland-dev libasound2-dev
-      # PRs test the crates they change plus every workspace crate that
-      # depends on them; anything the script can't place (Cargo files, CI,
-      # assets, data, scripts, ui, src-tauri) runs the whole workspace.
-      # Pushes, nightly, manual runs and merge_group always run everything.
+      - name: Package picker tests
+        run: python3 .github/scripts/test_affected_crates.py
       - name: Pick test packages
         id: pick
         env:
@@ -411,58 +346,57 @@ jobs:
           fi
           echo "Testing: $pkgs"
           echo "pkgs=$pkgs" >> "$GITHUB_OUTPUT"
-      - name: Package picker tests
-        run: python3 .github/scripts/test_affected_crates.py
       - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
         with:
           tool: nextest
-      # Each test runs in its own process (see .config/nextest.toml), so they
-      # run in parallel. nextest skips doctests; `cargo test --doc` runs them.
       - run: cargo nextest run ${{ steps.pick.outputs.pkgs }} --locked --profile ci
       - run: cargo test --doc ${{ steps.pick.outputs.pkgs }} --locked
-      - run: cargo build -p nyx-hub
-      - name: Hub and shim binaries exist
-        run: test -x target/debug/nyx-hub && test -x target/debug/grokhub
+      - name: Hub and shim binaries build
+        if: inputs.full == true
+        run: cargo build -p nyx-hub --locked && test -x target/debug/nyx-hub && test -x target/debug/grokhub
 
-  linux:
-    needs: [changes, linux-clippy, linux-tests, shell-lint]
-    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.code == 'true') }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - name: changes job must succeed
-        if: needs.changes.result != 'success'
-        run: exit 1
-      # Skipped passes only when `changes` found no Rust to check.
-      - name: clippy and tests both passed or were not needed
-        env:
-          WANTED: ${{ needs.changes.outputs.rust }}
-          CLIPPY: ${{ needs.linux-clippy.result }}
-          TESTS: ${{ needs.linux-tests.result }}
-        run: |
-          echo "rust wanted=$WANTED linux-clippy=$CLIPPY linux-tests=$TESTS"
-          if [ "$WANTED" = true ]; then want=success; else want=skipped; fi
-          test "$CLIPPY" = "$want" && test "$TESTS" = "$want"
-      # GitHub auto-merge waits only on required checks, so shell-lint
-      # counts here. Skipped passes only when `changes` asked for none.
-      - name: shell-lint passed or was not needed
-        env:
-          WANTED: ${{ needs.changes.outputs.shell_lint }}
-          SHELL_LINT: ${{ needs.shell-lint.result }}
-        run: |
-          echo "shell-lint wanted=$WANTED result=$SHELL_LINT"
-          if [ "$WANTED" = true ]; then test "$SHELL_LINT" = success; else test "$SHELL_LINT" = skipped; fi
-  # The shell job's lint half for PRs into beta, which run no shell job:
-  # ui eslint, vitest (the CSS scale guards are tests) and the UI build,
-  # shell fmt and clippy. It restores the shell job's ubuntu cache (saved on push to
-  # beta) and never saves. The shell's tests, builds and smoke stay on push.
-  shell-lint:
+  # The UI: lint, types and tests, plus the web smoke (Chromium against a
+  # mocked desktop) when ui/ itself changed.
+  ui:
     needs: changes
-    if: needs.changes.result == 'success' && needs.changes.outputs.code == 'true' && needs.changes.outputs.shell_lint == 'true'
+    if: needs.changes.outputs.ui == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: ui
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - run: npm ci
+      - run: npm run lint
+      - run: npx tsc --noEmit
+      - run: npm test
+      - name: Web smoke test
+        if: needs.changes.outputs.web_smoke == 'true'
+        run: |
+          npx vite build
+          npx playwright install --with-deps chromium
+          node e2e/web.mjs
+
+  # The Tauri shell (its own Cargo workspace): clippy against a built ui/,
+  # and its tests when src-tauri or a crate it builds changed. No bundles and
+  # no desktop smoke here; ci-full.yml has them.
+  shell:
+    needs: changes
+    if: needs.changes.outputs.shell == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24
@@ -471,49 +405,43 @@ jobs:
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           toolchain: stable
-          components: clippy, rustfmt
+          components: clippy
+      - uses: rui314/setup-mold@339e96b4ff1f3bd865856ba4cbbe8818a7acb038 # v1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: src-tauri
-          shared-key: shell-ubuntu-latest
-          save-if: false
+          shared-key: shell-lean
+          cache-on-failure: true
+          save-if: ${{ github.event_name == 'push' || inputs.full == true }}
       - name: Linux webview libraries
         run: |
           sudo apt-get update
-          # Ubuntu 26.04 renamed the WebKit driver package; clippy needs
-          # only the dev libraries.
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev
-      - run: npm ci --prefix ui
-      - run: npm run lint --prefix ui
-      - run: npm test --prefix ui
-      - run: cargo fmt --manifest-path src-tauri/Cargo.toml --check
-      # clippy compiles against ui/dist, so build the UI first.
-      - run: npm run build --prefix ui
-      # The same web smoke the shell job runs on push to beta (about 20 s), so
-      # a UI change that breaks it fails here and not on beta.
-      - name: Web smoke test
-        run: |
-          ui/node_modules/.bin/playwright install --with-deps chromium
-          node ui/e2e/web.mjs
+          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev
+      # clippy compiles against ui/dist.
+      - name: Build the UI
+        working-directory: ui
+        run: npm ci && npx vite build
       - run: cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings
-      # The shell's own tests (about 2.5 min warm), when the PR changes
-      # something Rust builds; a UI-only PR (rust=false) skips them.
       - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
-        if: needs.changes.outputs.rust == 'true'
+        if: needs.changes.outputs.shell_tests == 'true'
         with:
           tool: nextest
       - run: cargo nextest run --manifest-path src-tauri/Cargo.toml --locked --config-file .config/nextest.toml --profile ci
-        if: needs.changes.outputs.rust == 'true'
+        if: needs.changes.outputs.shell_tests == 'true'
+      - run: cargo test --doc --manifest-path src-tauri/Cargo.toml --locked
+        if: needs.changes.outputs.shell_tests == 'true'
 
-  # Supply chain: known advisories (RustSec), licenses, wildcard deps and
-  # crate sources, per deny.toml.
+  # Supply chain (RustSec advisories, licenses, sources per deny.toml) when a
+  # lockfile or deny.toml changes. ci-full.yml runs it every night.
   deny:
     needs: changes
-    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.deny == 'true'
+    if: needs.changes.outputs.deny == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           toolchain: stable
@@ -521,553 +449,98 @@ jobs:
         with:
           tool: cargo-deny
       - run: cargo deny --locked check
-      # The desktop shell is its own workspace with its own lockfile.
       - run: cargo deny --manifest-path src-tauri/Cargo.toml --locked check
 
-  # Cross-platform recode, Phase 1 (docs/cross-platform/README.md): the
-  # non-UI crates must stay portable to the Tauri targets. Check-only (clippy,
-  # no tests, no bundles). macOS and iOS need Apple's toolchain, Android needs
-  # the runner's NDK for ring and bundled SQLite. nyx-proto is the wasm
-  # piece the web client will share.
-  cross-check:
-    needs: changes
-    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.cross == 'true'
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: aarch64-apple-darwin
-            os: macos-latest
-            crates: -p nyx-proto -p nyx-core -p nyx-hub -p nyx-agent -p nyx-code -p nyx-desktop
-          - target: x86_64-apple-darwin
-            os: macos-latest
-            crates: -p nyx-proto -p nyx-core -p nyx-hub -p nyx-agent -p nyx-code -p nyx-desktop
-          - target: aarch64-apple-ios
-            os: macos-latest
-            crates: -p nyx-proto -p nyx-core -p nyx-hub -p nyx-agent -p nyx-code -p nyx-desktop
-          - target: aarch64-linux-android
-            os: ubuntu-latest
-            crates: -p nyx-proto -p nyx-core -p nyx-hub -p nyx-agent -p nyx-code -p nyx-desktop
-          - target: wasm32-unknown-unknown
-            os: ubuntu-latest
-            crates: -p nyx-proto
-    name: cross-check (${{ matrix.target }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-        with:
-          toolchain: stable
-          components: clippy
-          targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          shared-key: cross-${{ matrix.target }}
-          cache-on-failure: true
-          save-if: ${{ github.event_name == 'push' || inputs.nightly == true }}
-      - name: Android NDK compiler
-        if: matrix.target == 'aarch64-linux-android'
-        shell: bash
-        run: |
-          bin="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          echo "CC_aarch64_linux_android=$bin/aarch64-linux-android24-clang" >> "$GITHUB_ENV"
-          echo "AR_aarch64_linux_android=$bin/llvm-ar" >> "$GITHUB_ENV"
-          echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$bin/aarch64-linux-android24-clang" >> "$GITHUB_ENV"
-      - run: cargo clippy --locked ${{ matrix.crates }} --target ${{ matrix.target }} -- -D warnings
-      # The agent's sandbox tests on the runner's own macOS (Apple silicon):
-      # the only place the Seatbelt profile runs for real. Off PRs, like the
-      # rest of this job.
-      - name: Sandbox tests (macOS)
-        if: matrix.target == 'aarch64-apple-darwin'
-        run: cargo test --locked -p nyx-agent --lib sandbox
-
-  # The Tauri desktop shell (src-tauri/ + ui/, cross-platform Phase 2). It is
-  # its own Cargo workspace, so only this job needs the webview libraries.
-  # PRs run lint/test, a debug smoke build and tauri-driver smoke (Linux /
-  # Windows). Release bundles (`tauri build`) run on merge_group, push to
-  # main, tags, nightly and manual — not on every PR revision (CI audit
-  # 916.7/900.73: bundles were ~15 min / ~62% of PR shell wall-clock).
-  # The web app smoke test (Phase 5) runs on Linux.
-  # Windows runs clippy in a row of its own (`shell clippy (windows-latest)`)
-  # beside the build, tests and smoke test, so clippy's ~100s leaves the
-  # Windows long pole. Linux and macOS keep clippy in their one row.
-  shell:
-    needs: changes
-    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.shell_os != '[]' && needs.changes.outputs.shell_os != ''
-    strategy:
-      fail-fast: false
-      matrix:
-        os: ${{ fromJSON(needs.changes.outputs.shell_os) }}
-        part: [build, clippy]
-        exclude:
-          - os: ubuntu-latest
-            part: clippy
-          - os: macos-latest
-            part: clippy
-    name: ${{ matrix.part == 'clippy' && format('shell clippy ({0})', matrix.os) || format('shell ({0})', matrix.os) }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: 24
-          cache: npm
-          cache-dependency-path: ui/package-lock.json
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-        with:
-          toolchain: stable
-          components: clippy, rustfmt
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          workspaces: src-tauri
-          # The clippy row keeps its own check artifacts, so neither row's
-          # save drops what the other one compiled.
-          shared-key: shell-${{ matrix.os }}${{ matrix.part == 'clippy' && '-clippy' || '' }}
-          cache-on-failure: true
-          save-if: ${{ github.event_name == 'push' || inputs.nightly == true }}
-      # Beta Windows builds the hub sidecar from the same dev artifacts the
-      # `windows-parts` job caches (shared-key windows-test). That cache also
-      # holds the workspace cargo home, so park the shell's cargo home first
-      # and put it back before src-tauri compiles. The rename takes rustup off
-      # PATH, so the parked bin goes back on PATH for the restore (`rustc -vV`)
-      # and the sidecar stage. save-if false: this job must not overwrite the
-      # workspace test cache with a hub-only target.
-      - name: Park the shell toolchain home
-        if: runner.os == 'Windows' && github.event_name == 'push' && github.ref == 'refs/heads/beta'
-        shell: pwsh
-        run: |
-          $cargo = Join-Path $env:USERPROFILE '.cargo'
-          $backup = Join-Path $env:USERPROFILE '.cargo-shell'
-          if (Test-Path $backup) { Remove-Item -Recurse -Force $backup }
-          Rename-Item $cargo $backup
-          Add-Content -Path $env:GITHUB_PATH -Value (Join-Path $backup 'bin')
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        if: runner.os == 'Windows' && github.event_name == 'push' && github.ref == 'refs/heads/beta'
-        with:
-          workspaces: .
-          shared-key: windows-test
-          cache-on-failure: true
-          save-if: false
-      - name: Linux webview libraries
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          # Ubuntu 26.04 renamed the WebKit driver package; take whichever exists.
-          driver=webkit2gtk-driver
-          apt-cache policy "$driver" | grep -q 'Candidate: [0-9]' || driver=webkitgtk-webdriver
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev "$driver" xvfb
-      # Windows and macOS bundle nyx-hub as a sidecar
-      # (src-tauri/tauri.{windows,macos}.conf.json). Tauri's build script
-      # checks the staged binary exists, so it goes in before any src-tauri
-      # cargo step. Linux ships it as a package file instead.
-      # On Windows the UI install, lint, test and build run beside the sidecar
-      # (they do not need it). Beta pushes pass --profile dev so the build
-      # reuses target/debug from the windows-test cache. Tags, nightly and
-      # manual runs keep the release profile because they still bundle.
-      - name: Stage the nyx-hub sidecar
-        if: runner.os != 'Linux'
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [ "$RUNNER_OS" = "Windows" ]; then
-            (
-              set -euo pipefail
-              npm ci --prefix ui
-              npm run lint --prefix ui
-              # These tests share the runner with the sidecar's cargo build,
-              # which ran one 0.3 s test past vitest's 5 s limit (beta
-              # ac588705), and a findBy past its 1 s wait (beta 8dcaebd8).
-              # Linux runs the same tests with the default limits.
-              UI_TEST_SLOW=1 npm test --prefix ui -- --testTimeout=30000
-              npm run build --prefix ui
-            ) > "$RUNNER_TEMP/ui-pre.log" 2>&1 &
-            ui_pid=$!
-          fi
-          extra=
-          if [ "$RUNNER_OS" = "Windows" ] && [ "${GITHUB_EVENT_NAME:-}" = "push" ] && [ "${GITHUB_REF:-}" = "refs/heads/beta" ]; then
-            extra="--profile dev"
-          fi
-          set +e
-          # Unquoted so an empty extra adds no argument (macOS bash 3.2).
-          node scripts/stage-hub-sidecar.mjs $extra
-          sidecar_status=$?
-          ui_status=0
-          if [ "$RUNNER_OS" = "Windows" ]; then
-            wait "$ui_pid"
-            ui_status=$?
-            cat "$RUNNER_TEMP/ui-pre.log"
-          fi
-          set -e
-          if [ "$sidecar_status" -ne 0 ] || [ "$ui_status" -ne 0 ]; then
-            exit 1
-          fi
-      - name: Restore the shell toolchain home
-        if: always() && runner.os == 'Windows' && github.event_name == 'push' && github.ref == 'refs/heads/beta'
-        shell: pwsh
-        run: |
-          $cargo = Join-Path $env:USERPROFILE '.cargo'
-          $backup = Join-Path $env:USERPROFILE '.cargo-shell'
-          if (-not (Test-Path $backup)) { exit 0 }
-          if (Test-Path $cargo) { Remove-Item -Recurse -Force $cargo }
-          Rename-Item $backup $cargo
-      - run: npm ci --prefix ui
-        if: runner.os != 'Windows'
-      - run: npm run lint --prefix ui
-        if: runner.os != 'Windows'
-      - run: npm test --prefix ui
-        if: runner.os != 'Windows'
-      - run: cargo fmt --manifest-path src-tauri/Cargo.toml --check
-      # clippy and tests compile against ui/dist, so build the UI first.
-      # Windows already built it beside the sidecar.
-      - run: npm run build --prefix ui
-        if: runner.os != 'Windows'
-      # The web app (Phase 5) in Chromium against a mocked desktop: pair,
-      # chat with one tool approval, and no pairing code in browser storage.
-      - name: Web smoke test
-        if: runner.os == 'Linux'
-        run: |
-          ui/node_modules/.bin/playwright install --with-deps chromium
-          node ui/e2e/web.mjs
-      - run: cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings
-        if: runner.os != 'Windows' || matrix.part == 'clippy'
-      # Everything below is the build row's: tests, bundles and the smoke test.
-      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
-        if: matrix.part == 'build'
-        with:
-          tool: nextest
-      # nextest runs each test in its own process, in parallel (same profile
-      # as linux-tests and windows-parts; src-tauri is its own workspace, so
-      # the config file is named). It skips doctests, so `cargo test --doc`
-      # keeps them.
-      - run: cargo nextest run --manifest-path src-tauri/Cargo.toml --locked --config-file .config/nextest.toml --profile ci
-        if: matrix.part == 'build'
-      - run: cargo test --doc --manifest-path src-tauri/Cargo.toml --locked
-        if: matrix.part == 'build'
-      # Release installer/AppImage/dmg. Skipped on pull_request and on push
-      # to beta: the debug smoke build below already compiles the shell the
-      # smoke test drives, and release.yml builds the beta channel bundles
-      # for every beta push, so building them here too only doubles the run.
-      - name: Bundles
-        if: matrix.part == 'build' && github.event_name != 'pull_request' && !(github.event_name == 'push' && github.ref == 'refs/heads/beta')
-        shell: bash
-        run: ui/node_modules/.bin/tauri build -- --locked
-      - name: Smoke-test build
-        if: matrix.part == 'build' && runner.os != 'macOS'
-        shell: bash
-        run: ui/node_modules/.bin/tauri build --debug --no-bundle -- --locked
-      - name: tauri-driver
-        if: matrix.part == 'build' && runner.os != 'macOS'
-        run: cargo install tauri-driver --locked
-      # SMOKE_WEB adds the web access step (Chromium from the web smoke test).
-      - name: Smoke test (Linux)
-        if: runner.os == 'Linux'
-        env:
-          SMOKE_WEB: "1"
-          SMOKE_SHOTS: smoke-shots
-        run: xvfb-run -a -s "-screen 0 1280x900x24" node ui/e2e/smoke.mjs src-tauri/target/debug/nyx-agent
-      # msedgedriver must match the WebView2 runtime the shell runs on, which
-      # can differ from the runner's Edge, so fetch the driver for that version.
-      - name: msedgedriver for WebView2
-        if: matrix.part == 'build' && runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $key = 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
-          $version = (Get-ItemProperty $key).pv
-          Write-Host "WebView2 runtime $version"
-          Invoke-WebRequest "https://msedgedriver.microsoft.com/$version/edgedriver_win64.zip" -OutFile edgedriver.zip
-          Expand-Archive edgedriver.zip -DestinationPath edgedriver
-          "SMOKE_NATIVE_DRIVER=$PWD\edgedriver\msedgedriver.exe" >> $env:GITHUB_ENV
-      - name: Smoke test (Windows)
-        if: matrix.part == 'build' && runner.os == 'Windows'
-        env:
-          SMOKE_SHOTS: smoke-shots
-        run: node ui/e2e/smoke.mjs src-tauri/target/debug/nyx-agent.exe
-      # One screenshot per walked screen, for the parity walk.
-      - name: Smoke screenshots
-        if: always() && matrix.part == 'build' && runner.os != 'macOS'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: smoke-shots-${{ runner.os }}
-          path: smoke-shots/
-          if-no-files-found: ignore
-          retention-days: 3
-
-  # LO-UI-1: Vite + stubbed Tauri screenshots and color-share. Non-required —
-  # today's amber-accent UI fails the share thresholds until LO-UI-2 lands.
-  ui-shots:
-    needs: changes
-    # Skip on push to beta: not a required check; nightly and PRs cover it.
-    # On PRs, only when ui/ or src-tauri/ changes.
-    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.ui_shots == 'true' && !(github.event_name == 'push' && github.ref == 'refs/heads/beta')
-    # Three parts on three runners: e2e/shots.mjs splits its screens by
-    # SHOTS_PART, every screen in exactly one part (a part that skips one of
-    # its own fails), so the job takes about a third of the time.
-    strategy:
-      fail-fast: false
-      matrix:
-        part: [1, 2, 3]
-    name: ui-shots (${{ matrix.part }}/3)
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    continue-on-error: true
-    env:
-      SHOTS_PART: ${{ matrix.part }}/3
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: 24
-          cache: npm
-          cache-dependency-path: ui/package-lock.json
-      - run: npm ci --prefix ui
-      - name: Install Chromium
-        run: ui/node_modules/.bin/playwright install --with-deps chromium
-      - name: Shots
-        run: npm run shots --prefix ui
-      # Amber-accent UI fails share until LO-UI-2; keep the table as an artifact.
-      # The part that runs only the layout sweep writes no PNGs.
-      - name: Color-share
-        if: hashFiles('ui/e2e/shots/*.png') != ''
-        continue-on-error: true
-        run: npm run colorshare --prefix ui
-      - name: Upload shots
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: ui-shots-${{ matrix.part }}
-          path: ui/e2e/shots/
-          if-no-files-found: ignore
-          retention-days: 3
-
-  # Phone builds of the shell (cross-platform Phase 4). A smoke build carries
-  # the mock model's loopback URL and drives one chat itself
-  # (ui/src/phoneSmoke.ts); ui/e2e/phone.mjs serves the mock, installs the app
-  # on an emulator or simulator and reads the app's report back.
-  phone-android:
-    needs: changes
-    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.phone_android == 'true'
-    name: phone (android)
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    env:
-      VITE_PHONE_SMOKE: "1"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: 24
-          cache: npm
-          cache-dependency-path: ui/package-lock.json
-      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
-        with:
-          distribution: temurin
-          java-version: 17
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-        with:
-          toolchain: stable
-          targets: x86_64-linux-android
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          workspaces: src-tauri
-          shared-key: phone-android
-          cache-on-failure: true
-          save-if: ${{ github.event_name == 'push' || inputs.nightly == true }}
-      - run: npm ci --prefix ui
-      # The Gradle and Xcode projects call the CLI back while they build. The
-      # npm CLI records a path relative to where it ran, which they can't
-      # find, so the phone jobs use cargo's.
-      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
-        with:
-          tool: tauri-cli@2.12.4
-      - name: Smoke build
-        shell: bash
-        run: |
-          export NDK_HOME="$ANDROID_NDK_LATEST_HOME"
-          cargo tauri android init --ci
-          cargo tauri android build --ci --debug --apk --target x86_64 --features phone-smoke
-          apk=$(find src-tauri/gen/android -name '*.apk' -path '*debug*' | head -1)
-          test -n "$apk"
-          echo "APK=$apk" >> "$GITHUB_ENV"
-      - name: KVM for the emulator
-        run: |
-          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
-          sudo udevadm control --reload-rules
-          sudo udevadm trigger --name-match=kvm
-      - name: Smoke test
-        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2
-        with:
-          api-level: 34
-          arch: x86_64
-          target: google_apis
-          script: node ui/e2e/phone.mjs android "$APK"
-
-  phone-ios:
-    needs: changes
-    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.phone_ios == 'true'
-    name: phone (ios)
-    runs-on: macos-latest
-    timeout-minutes: 60
-    env:
-      VITE_PHONE_SMOKE: "1"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: 24
-          cache: npm
-          cache-dependency-path: ui/package-lock.json
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-        with:
-          toolchain: stable
-          targets: aarch64-apple-ios-sim
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          workspaces: src-tauri
-          shared-key: phone-ios
-          cache-on-failure: true
-          save-if: ${{ github.event_name == 'push' || inputs.nightly == true }}
-      - run: npm ci --prefix ui
-      # Built here rather than fetched: the prebuilt macOS binary is x86_64,
-      # and under Rosetta it can't brew-install what `ios init` needs.
-      - name: cargo tauri
-        run: cargo install tauri-cli --version 2.12.4 --locked
-      - name: Smoke build
-        run: |
-          brew list xcodegen >/dev/null 2>&1 || brew install xcodegen
-          brew list libimobiledevice >/dev/null 2>&1 || brew install libimobiledevice
-          cargo tauri ios init --ci
-          cargo tauri ios build --ci --debug --target aarch64-sim --features phone-smoke
-          app=$(find src-tauri/gen/apple "$HOME/Library/Developer/Xcode/DerivedData" -name '*.app' -type d -path '*simulator*' 2>/dev/null | head -1)
-          test -n "$app"
-          echo "APP=$app" >> "$GITHUB_ENV"
-      - name: Boot a simulator
-        run: |
-          udid=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; d=json.load(sys.stdin)["devices"]; print(next(x["udid"] for r in sorted(d, reverse=True) if "iOS" in r for x in d[r] if x["name"].startswith("iPhone")))')
-          xcrun simctl boot "$udid"
-          xcrun simctl bootstatus "$udid" -b
-      - name: Smoke test
-        run: node ui/e2e/phone.mjs ios "$APP"
-
-  # Clippy once, tests in two parts so a beta push waits for the slower
-  # half instead of the whole nextest run. Both parts restore the same
-  # windows-test cache the shell job uses for the dev sidecar. Every test
-  # still runs: count partitions cover the suite. Part 1's nextest half runs
-  # about a minute longer, so clippy rides on part 2 (and part 2 saves the
-  # cache, so clippy's check output stays warm) and doctests on part 1
-  # (nextest does not run them).
-  # `windows` is the required check: it fails unless both parts passed.
-  windows-parts:
-    needs: changes
-    if: needs.changes.result == 'success' && needs.changes.outputs.code == 'true' && needs.changes.outputs.windows == 'true'
-    strategy:
-      fail-fast: false
-      matrix:
-        part: [1, 2]
-    name: windows (${{ matrix.part }}/2)
-    runs-on: windows-latest
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-        with:
-          toolchain: stable
-          components: clippy
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          shared-key: windows-test
-          cache-on-failure: true
-          save-if: ${{ matrix.part == 2 && (github.event_name == 'push' || inputs.nightly == true) }}
-      # Carcass: deny dead_code workspace-wide. Retired direct-xAI helpers
-      # must be deleted, not allowed. Once, on part 2.
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-        if: matrix.part == 2
-      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
-        with:
-          tool: nextest
-      - run: cargo nextest run --workspace --locked --profile ci --partition count:${{ matrix.part }}/2
-      - run: cargo test --doc --workspace --locked
-        if: matrix.part == 1
-
-  # Like linux, it runs and fails when `changes` did not succeed.
-  windows:
-    needs: [changes, windows-parts]
-    if: ${{ !cancelled() && (needs.changes.result != 'success' || (needs.changes.outputs.code == 'true' && needs.changes.outputs.windows == 'true')) }}
+  # The required check. A skipped required check counts as passed, so it runs
+  # whenever the run was not cancelled and fails in its first step when
+  # `changes` did not succeed.
+  ci-gate:
+    needs: [changes, fmt, versions, guards, rust-lint, rust-test, ui, shell, deny]
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: changes job must succeed
         if: needs.changes.result != 'success'
         run: exit 1
-      - name: both windows parts passed
+      - name: Every job passed or was skipped by its gate
         env:
-          PARTS: ${{ needs.windows-parts.result }}
+          NEEDS: ${{ toJSON(needs) }}
         run: |
-          echo "windows-parts=$PARTS"
-          test "$PARTS" = success
+          python3 - <<'PY'
+          import json, os, sys
+          bad = 0
+          for job, info in json.loads(os.environ["NEEDS"]).items():
+              result = info["result"]
+              print(f"{job:10} {result}")
+              if result not in ("success", "skipped"):
+                  bad = 1
+          sys.exit(bad)
+          PY
+      - name: Forced failure
+        if: inputs.force_fail == true
+        run: |
+          echo "force_fail was set: failing on purpose"
+          exit 1
 
-  windows-release:
-    needs: changes
-    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.release == 'true'
-    runs-on: windows-latest
-    timeout-minutes: 30
+  # Red PR: one sticky comment with what failed. A later green run rewrites
+  # that comment as fixed; a green run with no comment posts nothing.
+  report-failure:
+    needs: ci-gate
+    if: ${{ !cancelled() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
-          toolchain: stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          shared-key: windows-release
-          cache-on-failure: true
-          save-if: ${{ github.event_name == 'push' || inputs.nightly == true }}
-      - run: cargo build --release --locked -p nyx-hub
-      - name: Hub binary exists
-        shell: pwsh
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - name: Sticky PR comment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESULT: ${{ needs.ci-gate.result == 'success' && 'success' || 'failure' }}
+          PR: ${{ github.event.pull_request.number }}
+          SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          if (-not (Test-Path target/release/nyx-hub.exe)) { throw 'missing nyx-hub.exe' }
-      - name: No Electron leftover
-        shell: pwsh
-        run: |
-          if (Test-Path package.json) { throw 'electron leftover' }
-          if (Test-Path desktop) { throw 'electron leftover' }
+          python3 .github/scripts/ci_report.py pr-comment --result "$RESULT" --pr "$PR" \
+            --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" --sha "$SHA"
 
-  # Marks a green nightly so the next one skips the build jobs while beta's
-  # HEAD stays the same. Any failed or cancelled job leaves no mark.
-  # Last step for PRs into beta: once the gate finished green, ask auto-merge
-  # to queue the PR. Opt-in: auto-merge.yml enables squash auto-merge only
-  # with the merge-ok label, and still skips a draft, hold / visual /
-  # needs-windows-shots, or requested changes. Covers a merge-ok PR that
-  # left draft after CI was already green, where GitHub refuses to turn on
-  # auto-merge.
-  auto-merge:
-    needs: [changes, fmt, guards, linux, ui-shots]
+  # Red beta: one open `ci-failure` issue per workflow; the next green run
+  # closes it. ci-full.yml sets no_notify and files its own.
+  notify-failure:
+    needs: ci-gate
     if: >-
-      !cancelled() && github.event_name == 'pull_request' && github.base_ref == 'beta' &&
-      !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
+      !cancelled() && inputs.no_notify != true &&
+      ((github.event_name != 'pull_request' && github.ref == 'refs/heads/beta') || inputs.issue_test == true)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github
+      - uses: ./.github/actions/ci-failure-issue
+        with:
+          result: ${{ needs.ci-gate.result == 'success' && 'success' || 'failure' }}
+          token: ${{ github.token }}
+
+  # Once the gate is green on a PR into beta, ask auto-merge to queue it.
+  # Opt-in: auto-merge.yml enables squash auto-merge only with the merge-ok
+  # label, and still skips a draft, hold / visual / needs-windows-shots, or
+  # requested changes.
+  auto-merge:
+    needs: ci-gate
+    if: ${{ !cancelled() && github.event_name == 'pull_request' && github.base_ref == 'beta' && needs.ci-gate.result == 'success' }}
     permissions:
       contents: write
       pull-requests: write
     uses: ./.github/workflows/auto-merge.yml
     secrets: inherit
-
-  nightly-green:
-    needs: [changes, fmt, guards, linux, deny, cross-check, shell, phone-android, phone-ios, windows, windows-release]
-    if: >-
-      !cancelled() && inputs.nightly &&
-      needs.changes.outputs.skip != 'true' && needs.changes.outputs.sha != '' &&
-      !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - name: Mark
-        env:
-          SHA: ${{ needs.changes.outputs.sha }}
-        run: |
-          mkdir -p .nightly-green
-          echo "$SHA" > .nightly-green/sha
-      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: .nightly-green
-          key: ci-nightly-green-${{ needs.changes.outputs.sha }}

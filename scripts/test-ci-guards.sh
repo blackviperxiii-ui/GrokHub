@@ -59,7 +59,6 @@ jobs:
     outputs:
       code: \${{ github.event_name != 'pull_request' || steps.filter.outputs.code == 'true' || steps.paths.outputs.embedded == 'true' }}
       rust: \${{ github.event_name != 'pull_request' || steps.filter.outputs.rust == 'true' || steps.paths.outputs.embedded == 'true' }}
-      windows: \${{ github.event_name != 'pull_request' || steps.filter.outputs.windows == 'true' || steps.paths.outputs.embedded == 'true' }}
     steps:
       - id: paths
         with:
@@ -70,20 +69,21 @@ jobs:
               - 'PRIVACY.md'
               - 'docs/compass/**'
               - 'docs/eval/**'
-  linux:
+  rust-lint:
     needs: changes
-    if: \${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.code == 'true') }}
+    if: needs.changes.outputs.rust == 'true'
+  ui:
+    needs: changes
+    if: needs.changes.outputs.ui == 'true'
+  ci-gate:
+    needs: [changes, rust-lint, ui, a]
+    if: \${{ !cancelled() }}
     steps:
       - name: changes job must succeed
         if: needs.changes.result != 'success'
         run: exit 1
-  windows:
-    needs: changes
-    if: \${{ !cancelled() && (needs.changes.result != 'success' || (needs.changes.outputs.code == 'true' && needs.changes.outputs.windows == 'true')) }}
-    steps:
-      - name: changes job must succeed
-        if: needs.changes.result != 'success'
-        run: exit 1
+  auto-merge:
+    needs: ci-gate
   a:
     steps:
       - uses: actions/checkout@$SHA # v4
@@ -162,7 +162,7 @@ run_guard pass "quoted multi-word echo in a test file passes"
 # crates/nyx-agent/src/elevate.rs holds one baselined `.output();` hit.
 fresh_pr
 mkdir -p "$W/crates/nyx-agent/src"
-printf '// a\n// b\nfn one() {\n    let _ = Command::new("x")\n        .output();\n}\n' \
+printf '// a\n// b\nfn one() {\n    let _ = proc_util::command("x")\n        .output();\n}\n' \
   >"$W/crates/nyx-agent/src/elevate.rs"
 commit_pr
 run_guard pass "a baselined unbounded-command hit at a new line number passes"
@@ -505,29 +505,34 @@ run_guard pass "an allowed or commented anti-cheat API name passes"
 CI_YML="$W/.github/workflows/ci.yml"
 
 fresh_pr
-sed -i "/^  linux:/,/^  windows:/s/^    if: .*/    if: needs.changes.outputs.code == 'true'/" "$CI_YML"
+sed -i "/^  ci-gate:/,/^  auto-merge:/s/^    if: .*/    if: needs.changes.outputs.code == 'true'/" "$CI_YML"
 commit_pr
-run_guard fail "linux skipping when the changes job fails is rejected"
+run_guard fail "a ci-gate that skips on a changes output is rejected"
 
 fresh_pr
-sed -i "/^  windows:/,/^  a:/s/^    if: .*/    if: needs.changes.outputs.code == 'true' \&\& needs.changes.outputs.windows == 'true'/" "$CI_YML"
+sed -i '/^  ci-gate:/,/^  auto-merge:/s/^    if: .*/    if: success()/' "$CI_YML"
 commit_pr
-run_guard fail "windows skipping when the changes job fails is rejected"
+run_guard fail "a ci-gate without !cancelled() is rejected"
 
 fresh_pr
-sed -i '/^  windows:/,/^  a:/s/!cancelled() && //' "$CI_YML"
+sed -i '/^  ci-gate:/,/^  auto-merge:/{/run: exit 1/d}' "$CI_YML"
 commit_pr
-run_guard fail "windows without !cancelled() is rejected"
+run_guard fail "a ci-gate without the step that fails on a failed changes job is rejected"
 
 fresh_pr
-sed -i '/^  linux:/,/^  windows:/{/run: exit 1/d}' "$CI_YML"
+sed -i 's/^    needs: \[changes, rust-lint, ui, a\]/    needs: [changes, rust-lint, a]/' "$CI_YML"
 commit_pr
-run_guard fail "linux without the step that fails on a failed changes job is rejected"
+run_guard fail "a job missing from ci-gate's needs is rejected"
 
 fresh_pr
-sed -i 's/^  linux:/  linux-tests:/' "$CI_YML"
+sed -i 's/^    needs: \[changes, rust-lint, ui, a\]/    needs: [rust-lint, ui, a]/' "$CI_YML"
 commit_pr
-run_guard fail "a missing linux job is rejected"
+run_guard fail "a ci-gate that does not wait on changes is rejected"
+
+fresh_pr
+sed -i 's/^  ci-gate:/  gate:/' "$CI_YML"
+commit_pr
+run_guard fail "a missing ci-gate job is rejected"
 
 fresh_pr
 printf 'const A: &str = include_str!("../../../../README.md");\n' >>"$W/crates/nyx-core/src/slash/mod.rs"
@@ -580,11 +585,6 @@ fresh_pr
 sed -i "/^      code: /s/ || steps.paths.outputs.embedded == 'true'//" "$CI_YML"
 commit_pr
 run_guard fail "a code output that ignores the embedded filter is rejected"
-
-fresh_pr
-sed -i "/^      windows: /s/ || steps.paths.outputs.embedded == 'true'//" "$CI_YML"
-commit_pr
-run_guard fail "a windows output that ignores the embedded filter is rejected"
 
 fresh_pr
 sed -i "/^      rust: /s/ || steps.paths.outputs.embedded == 'true'//" "$CI_YML"
