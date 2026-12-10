@@ -881,10 +881,8 @@ fn destiny_store_key(key: Option<&str>) -> Result<(), String> {
         return Ok(());
     }
     match key {
-        Some(k) => {
-            nyx_agent::keyring_blob::set(&destiny_backend(), D2_KEYRING_ACCOUNT, k.trim())
-                .map_err(|e| format!("Couldn't save the Destiny 2 key: {e}"))
-        }
+        Some(k) => nyx_agent::keyring_blob::set(&destiny_backend(), D2_KEYRING_ACCOUNT, k.trim())
+            .map_err(|e| format!("Couldn't save the Destiny 2 key: {e}")),
         None => nyx_agent::keyring_blob::delete(&destiny_backend(), D2_KEYRING_ACCOUNT)
             .map_err(|e| format!("Couldn't remove the Destiny 2 key: {e}")),
     }

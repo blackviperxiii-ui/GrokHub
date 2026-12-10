@@ -121,8 +121,8 @@ fn classify_net(err: &str) -> NetClass {
 
 fn classify_io(err: &std::io::Error) -> NetClass {
     use std::io::ErrorKind::{
-        BrokenPipe, ConnectionAborted, ConnectionRefused, ConnectionReset, Interrupted,
-        TimedOut, UnexpectedEof, WouldBlock,
+        BrokenPipe, ConnectionAborted, ConnectionRefused, ConnectionReset, Interrupted, TimedOut,
+        UnexpectedEof, WouldBlock,
     };
     match err.kind() {
         TimedOut | Interrupted | WouldBlock => NetClass::Transient("timeout"),
@@ -174,9 +174,7 @@ fn download_http_err(name: &str, repo: &str, code: u16) -> String {
 }
 
 fn download_gave_up(name: &str, cause: &str) -> String {
-    format!(
-        "Download of {name} failed after {DOWNLOAD_ATTEMPTS} tries ({cause}). Try again later."
-    )
+    format!("Download of {name} failed after {DOWNLOAD_ATTEMPTS} tries ({cause}). Try again later.")
 }
 
 fn download_other(name: &str, why: &str) -> String {
@@ -1133,10 +1131,7 @@ fn pull_bytes(
         Ok(x) => x,
         Err(e) => {
             return match classify_net(&e) {
-                NetClass::Transient(cause) => Err(PullErr::Transient {
-                    cause,
-                    done: have,
-                }),
+                NetClass::Transient(cause) => Err(PullErr::Transient { cause, done: have }),
                 NetClass::Http(code) => fatal(download_http_err(name, it.repo, code)),
                 NetClass::Other => fatal(download_other(name, &e)),
             };
@@ -2231,7 +2226,13 @@ mod tests {
             ..model()
         };
         let dir = kind_dir(&models, ModelKind::Image);
-        let out = download(&dir, &image, &OneFile(body), &Control::default(), &mut |_| {});
+        let out = download(
+            &dir,
+            &image,
+            &OneFile(body),
+            &Control::default(),
+            &mut |_| {},
+        );
         assert!(
             matches!(out, Outcome::Done(ref r) if r.bytes == body.len() as u64),
             "{out:?}"
@@ -2244,7 +2245,13 @@ mod tests {
             ..model()
         };
         let chat_dir = tmp("weights-gguf-chat");
-        let out = download(&chat_dir, &chat, &OneFile(body), &Control::default(), &mut |_| {});
+        let out = download(
+            &chat_dir,
+            &chat,
+            &OneFile(body),
+            &Control::default(),
+            &mut |_| {},
+        );
         assert_eq!(
             out,
             Outcome::Failed {
@@ -2264,7 +2271,17 @@ mod tests {
         for kind in [Image, SpeechToText, TextToSpeech] {
             assert_eq!(gguf_expect(kind), GgufExpect::Weights, "{kind:?}");
         }
-        for kind in [Chat, Big, Drafter, VisionProjector, ImageGuard, Embed, Rerank, Ocr, Guard] {
+        for kind in [
+            Chat,
+            Big,
+            Drafter,
+            VisionProjector,
+            ImageGuard,
+            Embed,
+            Rerank,
+            Ocr,
+            Guard,
+        ] {
             assert_eq!(gguf_expect(kind), GgufExpect::Llm, "{kind:?}");
         }
     }
@@ -2678,7 +2695,7 @@ mod tests {
         );
         assert_eq!(ranges[0].0, "zw-00001-of-00002.gguf");
         assert!(
-            ranges[0].2 < (PREFLIGHT_CHUNKS[0] as u64) && (ranges[0].2 as usize) >= kv_end,
+            ranges[0].2 < PREFLIGHT_CHUNKS[0] && (ranges[0].2 as usize) >= kv_end,
             "fetched range {}..={} must stay within first header range",
             ranges[0].1,
             ranges[0].2
@@ -2891,7 +2908,7 @@ mod tests {
         srv.body = b"not the pinned bytes!!".to_vec();
         let out = download(&dir, &model(), &srv, &Control::default(), &mut |_| {});
         assert_eq!(out, Outcome::BadChecksum);
-        assert_eq!(dir.join("test.gguf").exists(), false);
+        assert!(!dir.join("test.gguf").exists());
         assert_eq!(partial_bytes(&dir, &model()), None);
         assert_eq!(installed(&dir), None);
         let _ = fs::remove_dir_all(dir);
@@ -2959,10 +2976,7 @@ mod tests {
             })
         );
         assert_eq!(*srv.opens.lock().unwrap(), vec![100]);
-        assert_eq!(
-            *srv.ranges.lock().unwrap(),
-            vec![Some("bytes=100-".into())]
-        );
+        assert_eq!(*srv.ranges.lock().unwrap(), vec![Some("bytes=100-".into())]);
         assert_eq!(fs::read(dir.join("weights.bin")).unwrap(), body);
         let _ = fs::remove_dir_all(dir);
     }

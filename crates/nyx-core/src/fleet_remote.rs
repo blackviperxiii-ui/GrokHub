@@ -181,7 +181,11 @@ pub fn parse_warp_status(raw: Option<&str>, ifaces: &[NetIface]) -> WarpClientSt
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_ascii_lowercase();
-        let connected = status == "connected" || val.get("connected").and_then(Value::as_bool).unwrap_or(false);
+        let connected = status == "connected"
+            || val
+                .get("connected")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
         let mode = val
             .get("mode")
             .and_then(Value::as_str)
@@ -228,7 +232,9 @@ pub fn parse_warp_status(raw: Option<&str>, ifaces: &[NetIface]) -> WarpClientSt
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
         })
-        .or_else(|| (organization.is_some() || !private_ips.is_empty()).then(|| "Zero Trust".into()));
+        .or_else(|| {
+            (organization.is_some() || !private_ips.is_empty()).then(|| "Zero Trust".into())
+        });
 
     WarpClientStatus {
         installed: true,
@@ -265,7 +271,9 @@ pub fn parse_cloudflared_version(raw: Option<&str>) -> CloudflaredStatus {
 pub fn normalize_tunnel_hostname(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim().trim_end_matches('/');
     if trimmed.is_empty() {
-        return Err("Enter your Cloudflare Tunnel hostname (for example hub.yourdomain.com).".into());
+        return Err(
+            "Enter your Cloudflare Tunnel hostname (for example hub.yourdomain.com).".into(),
+        );
     }
     if trimmed.contains(char::is_whitespace) {
         return Err("Tunnel hostname cannot contain spaces.".into());
@@ -278,7 +286,8 @@ pub fn normalize_tunnel_hostname(raw: &str) -> Result<String, String> {
     } else {
         format!("https://{trimmed}")
     };
-    let parsed = url::Url::parse(&with_scheme).map_err(|_| "Invalid tunnel hostname.".to_string())?;
+    let parsed =
+        url::Url::parse(&with_scheme).map_err(|_| "Invalid tunnel hostname.".to_string())?;
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err("Credentials in tunnel URL are not allowed.".into());
     }
@@ -329,17 +338,14 @@ pub fn cloudflared_hub_ingress_yaml(hostname: &str, hub_port: u16) -> Result<Str
 
 /// True when an HTTP response looks like a Cloudflare Access login gate rather
 /// than a hub JSON answer.
-pub fn is_cloudflare_access_challenge(
-    status: u16,
-    content_type: Option<&str>,
-    body: &str,
-) -> bool {
+pub fn is_cloudflare_access_challenge(status: u16, content_type: Option<&str>, body: &str) -> bool {
     let ct = content_type.unwrap_or("").to_ascii_lowercase();
     let lower = body.to_ascii_lowercase();
     matches!(status, 302 | 401 | 403)
         && (lower.contains("cloudflareaccess.com")
             || lower.contains("cloudflare access")
-            || (ct.contains("text/html") && (lower.contains("sign in") || lower.contains("cf-access"))))
+            || (ct.contains("text/html")
+                && (lower.contains("sign in") || lower.contains("cf-access"))))
 }
 
 /// Build optional Cloudflare Access service-token HTTP headers when both ID and
@@ -459,7 +465,10 @@ mod tests {
         let status = parse_tailscale_status(Some(json));
         assert!(status.installed);
         assert!(status.running);
-        assert_eq!(status.self_dns_name.as_deref(), Some("laptop.tailnet.ts.net"));
+        assert_eq!(
+            status.self_dns_name.as_deref(),
+            Some("laptop.tailnet.ts.net")
+        );
         assert_eq!(status.online_peers, 2);
 
         let targets = tailscale_probe_targets(&status.peers, 18766);

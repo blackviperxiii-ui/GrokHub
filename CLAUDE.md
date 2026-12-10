@@ -4,7 +4,7 @@ Rust crates (`crates/`) and the Tauri desktop app (`src-tauri/`, `ui/`). These r
 
 ## Branches, merges, releases
 - **Beta first.** Every new feature and fix PR from every bot (Cursor, Claude, GrokHub) branches off `beta` and targets `beta`. `beta` moves to `main` only with the maintainer's approval, as one squash-merged `beta` → `main` PR. Hotfixes go to `main` only with the maintainer's approval, and then `main` is merged back into `beta` (a merge commit, no force). Never push straight to `main` or `beta`, never force-push, never delete branches unless user asks.
-- **Open the PR, prove it, stop.** Every agent (Cursor, Claude, GrokHub, any bot) gets its PR into `beta` green (Linux and Windows CI passing) with the proof of work in the PR body, then stops. Open the PR into beta with the hold label and without `merge-ok`, put the proof in the PR body (what was run and seen, plus the base branch and its starting SHA), and stop. Do not merge it. The maintainer's integrator verifies the PR (Linux and Windows CI green), removes hold, applies `merge-ok` and squash-merges it. Only an explicit instruction in the task lets an agent merge its own PR. Stop and ask when CI can't go green or a product decision only the maintainer can make comes up. The steps that need the maintainer's approval are promoting `beta` to `main` and the tag/release that follows. Steps: `.cursor/rules/merge-prs.mdc`.
+- **Open the PR, prove it, stop.** Every agent (Cursor, Claude, GrokHub, any bot) gets its PR into `beta` green (`ci-gate` passing; Windows and macOS run nightly in `ci-full.yml`) with the proof of work in the PR body, then stops. Open the PR into beta with the hold label and without `merge-ok`, put the proof in the PR body (what was run and seen, plus the base branch and its starting SHA), and stop. Do not merge it. The maintainer's integrator verifies the PR (`ci-gate` green), removes hold, applies `merge-ok` and squash-merges it. Only an explicit instruction in the task lets an agent merge its own PR. Stop and ask when CI can't go green or a product decision only the maintainer can make comes up. The steps that need the maintainer's approval are promoting `beta` to `main` and the tag/release that follows. Steps: `.cursor/rules/merge-prs.mdc`.
 - `.github/`, `clippy.toml`, and release scripts (`scripts/name-shell-bundles.sh`, `scripts/shell-update-manifest.sh`, `packaging/aur/`) ship in PRs like any other change: CI green, then the maintainer's integrator merges it into `beta`. Version bumps still only belong on a `release`-labeled promotion or hotfix (`cargo xtask bump`).
 
 ## Secrets
@@ -13,7 +13,7 @@ Rust crates (`crates/`) and the Tauri desktop app (`src-tauri/`, `ui/`). These r
 - If you find a committed secret, don't rewrite history. Report the file, commit, type, and first 4 characters, never the value.
 
 ## Tests (CI is the gate)
-CI runs these on Linux and Windows with the toolchain from `rust-toolchain.toml` (stable):
+CI runs these on Linux for every PR, and on Windows and macOS in the nightly `ci-full.yml`, with the toolchain from `rust-toolchain.toml` (stable):
 
 ```sh
 cargo nextest run --workspace --locked --profile ci

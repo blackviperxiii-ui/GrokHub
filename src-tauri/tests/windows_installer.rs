@@ -384,9 +384,7 @@ fn installer_driven_uninstall_always_passes_update_flag() {
         "installer-driven uninstall must append /UPDATE"
     );
     assert!(
-        !uninstall.contains(
-            r##"${IfThen} $UpdateMode = 1 ${|} StrCpy $R1 "$R1 /UPDATE" ${|}"##
-        ),
+        !uninstall.contains(r##"${IfThen} $UpdateMode = 1 ${|} StrCpy $R1 "$R1 /UPDATE" ${|}"##),
         "must not gate /UPDATE on $UpdateMode (manual upgrade has UpdateMode=0)"
     );
     // Every NSIS ExecWait of the app uninstaller in this function carries /UPDATE.
@@ -483,7 +481,9 @@ fn uninstall_userdata_env_keep_flags_preserve_user_content() {
 fn uninstall_userdata_pkill_avoids_broad_grokhub_path_match() {
     let text = fs::read_to_string(userdata_script()).expect("userdata");
     assert!(
-        !text.contains("pkill -f '(^|/)(nyx-agent|nyx-hub|grokhub-shell|grokhub-hub|Loadout|grokhub)"),
+        !text.contains(
+            "pkill -f '(^|/)(nyx-agent|nyx-hub|grokhub-shell|grokhub-hub|Loadout|grokhub)"
+        ),
         "must not use a broad -f pattern that matches paths containing grokhub"
     ); // exact old pattern, including the opening single quote after -f
     assert!(

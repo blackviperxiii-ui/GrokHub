@@ -2542,11 +2542,8 @@ pub fn stream_routed(
                 )));
             }
             let mut fleet_streamed = false;
-            let step_out = super::local::serve_request_streaming(
-                class,
-                &sent,
-                cancel,
-                &mut |ev| match ev {
+            let step_out =
+                super::local::serve_request_streaming(class, &sent, cancel, &mut |ev| match ev {
                     None => {
                         if !class.trim().starts_with("background:") && !refusal_note_due {
                             sink(StreamEvent::ReasoningDelta(
@@ -2564,8 +2561,7 @@ pub fn stream_routed(
                             );
                         }
                     }
-                },
-            );
+                });
             let step_out = match (step_out, refused.take()) {
                 // The local model answered: the refusal's text leaves the chat.
                 (Ok(turn), Some(r)) => {
@@ -2626,35 +2622,46 @@ pub fn stream_routed(
                             cand_provider,
                             Some(next_dec),
                         ))
-                    } else if !offline_now
-                        && !must_stay
-                        && allow_cross_provider_failover
-                    {
+                    } else if !offline_now && !must_stay && allow_cross_provider_failover {
                         outage_stand_in(&dir, &call, retry_now)
                             .filter(|m| {
                                 !tried.contains(m)
                                     && !user_bench.matches_model(m)
-                                    && !super::adult::to_local(&sent.input, super::providers::dest(&dir, m))
+                                    && !super::adult::to_local(
+                                        &sent.input,
+                                        super::providers::dest(&dir, m),
+                                    )
                             })
                             .map(|stand_in| (stand_in, active_effort.clone(), false, true, None))
                     } else {
                         None
                     }
                     .or_else(|| {
-                        (!user_bench.blocks_local() && super::local::on_device_installed_ready()).then(|| {
-                            (
-                                super::local::live_tier().to_string(),
-                                sent.effort.clone(),
-                                true,
-                                false,
-                                None,
-                            )
-                        })
+                        (!user_bench.blocks_local() && super::local::on_device_installed_ready())
+                            .then(|| {
+                                (
+                                    super::local::live_tier().to_string(),
+                                    sent.effort.clone(),
+                                    true,
+                                    false,
+                                    None,
+                                )
+                            })
                     });
-                    if let Some((next_model, next_effort, next_on_device, next_on_provider, next_dec)) =
-                        next
+                    if let Some((
+                        next_model,
+                        next_effort,
+                        next_on_device,
+                        next_on_provider,
+                        next_dec,
+                    )) = next
                     {
-                        super::handoff::note_switch(&req.conversation_id, &active_model, &next_model, &err);
+                        super::handoff::note_switch(
+                            &req.conversation_id,
+                            &active_model,
+                            &next_model,
+                            &err,
+                        );
                         last_fail_rule = Some(super::handoff::stop_rule(&err));
                         switch_line(&mut *sink, &err);
                         failed_hops.push((active_model.clone(), err, started.elapsed()));

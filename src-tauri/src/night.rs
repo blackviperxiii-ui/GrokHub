@@ -22,9 +22,7 @@ use std::time::Duration;
 use nyx_agent::ModelClient;
 use nyx_core::amr::{dream_report_path, ModelDreamOpts, MODEL_DREAM_OUTPUT_TOKEN_CAP};
 use nyx_core::scheduler_lease::{read_lease, shell_may_fire};
-use nyx_core::{
-    ActOutcome, HeartbeatPace, HeartbeatThrottle, PaceGate, ProactiveAct, PACE_NORMAL,
-};
+use nyx_core::{ActOutcome, HeartbeatPace, HeartbeatThrottle, PaceGate, ProactiveAct, PACE_NORMAL};
 
 use crate::chat_review::Reviewed;
 

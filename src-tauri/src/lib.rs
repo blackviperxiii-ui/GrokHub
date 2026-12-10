@@ -144,9 +144,8 @@ mod focus_help;
 pub mod github;
 pub mod home_assistant;
 pub mod home_matter;
-pub mod hub_mode;
-pub mod thread_otbr;
 pub mod hook_command;
+pub mod hub_mode;
 pub mod learn_skill;
 pub mod onboard;
 pub mod opener;
@@ -211,6 +210,7 @@ mod stt_stream;
 pub mod suggested;
 mod task_feed;
 mod team;
+pub mod thread_otbr;
 mod turns;
 pub mod unattended;
 #[cfg(desktop)]
@@ -365,9 +365,7 @@ fn view(settings: &ShellSettings) -> SettingsView {
         dock_panels: settings.dock_panels,
         dock_layout: settings.dock_layout.clone(),
         grok_cli_proxy: settings.grok_cli_proxy,
-        grok_cli_proxy_paused: nyx_agent::providers::grok_cli_proxy::is_paused(
-            nyx_core::now_ms(),
-        ),
+        grok_cli_proxy_paused: nyx_agent::providers::grok_cli_proxy::is_paused(nyx_core::now_ms()),
         retry_refused_locally: settings.retry_refused_locally,
         billing_note,
     }
@@ -526,15 +524,8 @@ async fn connect_channel(
     token: String,
 ) -> Result<channels::ChannelsView, String> {
     let dir = state.config_dir.clone();
-    off_main(move || {
-        channels::connect(
-            &dir,
-            &nyx_agent::channels_net::os_keychain(),
-            kind,
-            &token,
-        )
-    })
-    .await?
+    off_main(move || channels::connect(&dir, &nyx_agent::channels_net::os_keychain(), kind, &token))
+        .await?
 }
 
 #[tauri::command]
@@ -552,8 +543,7 @@ async fn disconnect_channel(
 #[tauri::command]
 async fn telegram_qr(state: State<'_, ShellState>) -> Result<channels::StartQr, String> {
     let dir = state.config_dir.clone();
-    off_main(move || channels::telegram_qr(&dir, &nyx_agent::channels_net::os_keychain()))
-        .await?
+    off_main(move || channels::telegram_qr(&dir, &nyx_agent::channels_net::os_keychain())).await?
 }
 
 /// A QR the Signal app scans to link the local signal-cli daemon to
@@ -574,10 +564,8 @@ async fn signal_link_finish(
     state: State<'_, ShellState>,
 ) -> Result<channels::ChannelsView, String> {
     let dir = state.config_dir.clone();
-    off_main(move || {
-        channels::signal_link_finish(&dir, &nyx_agent::channels_net::os_keychain())
-    })
-    .await?
+    off_main(move || channels::signal_link_finish(&dir, &nyx_agent::channels_net::os_keychain()))
+        .await?
 }
 
 /// The code a stranger was sent: they count as paired from now on.
@@ -982,8 +970,7 @@ fn run_slash_line(
             text: slash::help_for(true),
         });
     }
-    if conversation_id.is_some_and(nyx_agent::scratch::is_scratch)
-        && slash::writes_memory(&action)
+    if conversation_id.is_some_and(nyx_agent::scratch::is_scratch) && slash::writes_memory(&action)
     {
         return Err(nyx_agent::scratch::NO_WRITES.into());
     }
@@ -1098,10 +1085,7 @@ fn engine_op(
                 route.client,
                 nyx_core::model_for_mode("fast"),
                 own_folder.unwrap_or(route.workspace),
-                nyx_agent::scratch::shell_id(
-                    scratch,
-                    &format!("consult-{}", nyx_core::now_ms()),
-                ),
+                nyx_agent::scratch::shell_id(scratch, &format!("consult-{}", nyx_core::now_ms())),
                 question.clone(),
                 nyx_agent::CancelToken::new(),
                 origin,
@@ -1171,7 +1155,9 @@ mod external_url_tests {
         assert!(!super::external_url_ok("https:///x"));
         assert!(!super::external_url_ok("https://?x=1"));
         assert!(!super::external_url_ok("https://u:p@evil.example/"));
-        assert!(!super::external_url_ok("https://bank.example@evil.example/"));
+        assert!(!super::external_url_ok(
+            "https://bank.example@evil.example/"
+        ));
         assert!(!super::external_url_ok("https://a.example/\nx"));
         assert!(!super::external_url_ok("https://a.example/ b"));
         assert!(!super::external_url_ok("https://a.example/\"x"));
@@ -1426,16 +1412,12 @@ fn maybe_handle_bench_turn_to_disk(
 ) -> Result<Option<String>, String> {
     let (reg, _) = nyx_agent::route::live::snapshot(config_dir);
     let known: Vec<&str> = reg.models.keys().map(String::as_str).collect();
-    let Some(action) =
-        nyx_agent::route::user_bench::parse_chat_command_with_known(text, &known)
+    let Some(action) = nyx_agent::route::user_bench::parse_chat_command_with_known(text, &known)
     else {
         return Ok(None);
     };
-    let outcome = nyx_agent::route::user_bench::apply_and_save(
-        config_dir,
-        action,
-        nyx_core::now_ms(),
-    )?;
+    let outcome =
+        nyx_agent::route::user_bench::apply_and_save(config_dir, action, nyx_core::now_ms())?;
     agent::save_bench_exchange(conversation_id, cwd, text, &outcome.message)?;
     Ok(Some(outcome.message))
 }
@@ -1507,10 +1489,7 @@ async fn send_chat(
     };
     let (mut text, typed) = turns::composed(&text, typed, carry.as_deref(), focus);
     if let Some(ref reply) = reply_to {
-        text = format!(
-            "{}{text}",
-            nyx_core::chat_meta::format_reply_context(reply)
-        );
+        text = format!("{}{text}", nyx_core::chat_meta::format_reply_context(reply));
     }
     let turn = Turn {
         text,
@@ -1662,11 +1641,7 @@ async fn chat_turn(
     // bundled skills always on.
     let coding = own_folder.is_some();
     code_agent::bind(&state.config_dir, &conversation_id, coding);
-    nyx_agent::code_panel::bind_session(
-        &conversation_id,
-        &state.config_dir,
-        own_folder.as_deref(),
-    );
+    nyx_agent::code_panel::bind_session(&conversation_id, &state.config_dir, own_folder.as_deref());
     if coding {
         let work = own_folder
             .clone()
@@ -2451,10 +2426,7 @@ fn drop_worker(state: &ShellState, conversation_id: &str) {
 
 /// The input kinds of the model a chat starts at, for the chips' notes.
 fn model_mods(state: &ShellState) -> Vec<String> {
-    attach::modalities(
-        &state.config_dir,
-        &nyx_agent::route::host::chat_start().0,
-    )
+    attach::modalities(&state.config_dir, &nyx_agent::route::host::chat_start().0)
 }
 
 /// A pasted or dropped file from the webview or the web app, as base64.
@@ -3566,8 +3538,7 @@ fn report_into_chat(
     let ask_cwd = cwd.clone();
     screen_record::Reporter {
         client: Box::new(|| {
-            model_client()
-                .map(|(client, _)| Box::new(client) as Box<dyn nyx_agent::ModelClient>)
+            model_client().map(|(client, _)| Box::new(client) as Box<dyn nyx_agent::ModelClient>)
         }),
         deliver: Box::new(move |chat, text| deliver_report(&app, &cwd, chat, text)),
         confirm: Box::new(move |chat, prompt, yes| {
@@ -3696,9 +3667,7 @@ async fn get_home(
 
 /// Chat's side column: the PC Rig tile, without reading the rest of Home.
 #[tauri::command]
-async fn get_pc_snapshot(
-    state: State<'_, ShellState>,
-) -> Result<nyx_core::home::TileView, String> {
+async fn get_pc_snapshot(state: State<'_, ShellState>) -> Result<nyx_core::home::TileView, String> {
     startup_timing::mark_first_invoke("get_pc_snapshot");
     let dir = state.config_dir.clone();
     off_main(move || home_tiles::pc_tile(&dir)).await
@@ -3940,15 +3909,17 @@ async fn wake_word_push_pcm(
         .decode(block.trim())
         .map_err(|_| voice_live::BAD_BLOCK.to_string())?;
     let dir = state.config_dir.clone();
-    off_main(move || match voice_live::push_to_wake_if_idle(&dir, &bytes)? {
-        Some(outcome) => Ok(outcome.feed),
-        None => Ok(wake_word::FeedResult {
-            kind: "none".into(),
-            phrase: None,
-            profile_id: None,
-            phase: "paused".into(),
-        }),
-    })
+    off_main(
+        move || match voice_live::push_to_wake_if_idle(&dir, &bytes)? {
+            Some(outcome) => Ok(outcome.feed),
+            None => Ok(wake_word::FeedResult {
+                kind: "none".into(),
+                phrase: None,
+                profile_id: None,
+                phase: "paused".into(),
+            }),
+        },
+    )
     .await?
 }
 
@@ -4020,11 +3991,10 @@ async fn workboard_resume(
         .map(|(id, _)| id.clone())
         .collect();
     let resumed = off_main(move || {
-        let card =
-            nyx_core::work_run::read_board_file(&nyx_core::work_run::board_path(&dir))?
-                .into_iter()
-                .find(|c| c.id == id)
-                .ok_or_else(|| workboard::GONE.to_string())?;
+        let card = nyx_core::work_run::read_board_file(&nyx_core::work_run::board_path(&dir))?
+            .into_iter()
+            .find(|c| c.id == id)
+            .ok_or_else(|| workboard::GONE.to_string())?;
         if nyx_core::work_resume::resume_touches_desktop(&card, settings.desktop_control) {
             if let Some(why) = unattended::game_hold() {
                 return Err(why);
@@ -4576,8 +4546,7 @@ async fn run_github(
 #[tauri::command]
 async fn get_hooks(state: State<'_, ShellState>) -> Result<project_hooks::Page, String> {
     let (dir, workspace) = (state.config_dir.clone(), workspace(&state));
-    off_main(move || project_hooks::load(&dir, &workspace, nyx_core::user_home().as_deref()))
-        .await
+    off_main(move || project_hooks::load(&dir, &workspace, nyx_core::user_home().as_deref())).await
 }
 
 #[tauri::command]
@@ -4587,12 +4556,7 @@ async fn set_hooks_trust(
 ) -> Result<project_hooks::Page, String> {
     let (dir, workspace) = (state.config_dir.clone(), workspace(&state));
     off_main(move || {
-        project_hooks::set_trust(
-            &dir,
-            &workspace,
-            nyx_core::user_home().as_deref(),
-            trusted,
-        )
+        project_hooks::set_trust(&dir, &workspace, nyx_core::user_home().as_deref(), trusted)
     })
     .await?
 }
@@ -4690,10 +4654,7 @@ fn confirm_adult(
     app: AppHandle,
     state: State<'_, ShellState>,
 ) -> Result<personality::Page, String> {
-    let page = save_shell(
-        &state,
-        current(&state).confirm_adult(nyx_core::now_ms()),
-    )?;
+    let page = save_shell(&state, current(&state).confirm_adult(nyx_core::now_ms()))?;
     adults_changed(&app, &state);
     Ok(page)
 }
@@ -5094,9 +5055,7 @@ async fn run_update_offer(
 fn home_setup_steps(module: String) -> Result<String, String> {
     match module.as_str() {
         #[cfg(desktop)]
-        "frame_rate" => Ok(nyx_agent::indexers::display_fps::setup::copy_text(
-            false,
-        )),
+        "frame_rate" => Ok(nyx_agent::indexers::display_fps::setup::copy_text(false)),
         _ => Err("That module has no setup here.".into()),
     }
 }
@@ -5116,10 +5075,7 @@ async fn home_pc_details() -> Result<Option<Vec<nyx_core::home::TileRow>>, Strin
 }
 
 #[tauri::command]
-fn get_web_access(
-    app: AppHandle,
-    web: State<'_, Arc<remote::WebAccess>>,
-) -> remote::WebAccessView {
+fn get_web_access(app: AppHandle, web: State<'_, Arc<remote::WebAccess>>) -> remote::WebAccessView {
     let mut view = web.view();
     let config_dir = app.state::<ShellState>().config_dir.clone();
     view.lan_allowed = nyx_core::fleet_lan::lan_bind_allowed(&config_dir);
@@ -5450,11 +5406,8 @@ pub(crate) fn ai_ready(dir: &Path) -> bool {
     credential::has_key()
         || oauth::signed_in(&oauth::Keychain).is_some()
         || nyx_agent::route::local::installed()
-        || !nyx_agent::route::providers::usable(
-            dir,
-            nyx_agent::route::providers::call_data(false),
-        )
-        .is_empty()
+        || !nyx_agent::route::providers::usable(dir, nyx_agent::route::providers::call_data(false))
+            .is_empty()
 }
 
 fn arg<T: DeserializeOwned>(args: &Value, name: &str) -> Result<T, String> {
@@ -5502,11 +5455,7 @@ fn web_take(web: &remote::WebAccess, config_dir: &Path, id: &str) -> Result<(), 
     if !web.adopt(id) {
         return Err(remote::NOT_YOURS.into());
     }
-    nyx_agent::web_origin::start_run(
-        config_dir,
-        id,
-        nyx_agent::web_origin::RunOrigin::Browser,
-    )?;
+    nyx_agent::web_origin::start_run(config_dir, id, nyx_agent::web_origin::RunOrigin::Browser)?;
     web_chats::note(config_dir, id)
 }
 
@@ -6917,9 +6866,7 @@ pub fn run() {
                 config_dir.clone(),
             );
             #[cfg(desktop)]
-            nyx_agent::route::gaming::register_probe(|| {
-                nyx_desktop::game_guard::peek().gaming
-            });
+            nyx_agent::route::gaming::register_probe(|| nyx_desktop::game_guard::peek().gaming);
             #[cfg(desktop)]
             local_governor::start(config_dir.clone());
             pulse_feed::start(config_dir.clone(), || {
@@ -7136,9 +7083,7 @@ pub fn run() {
                 indexers::start(
                     app.state::<ShellState>().config_dir.clone(),
                     // A fresh game reading: this thread can wait for it.
-                    move || {
-                        background_busy(&watched) || nyx_desktop::game_guard::current().gaming
-                    },
+                    move || background_busy(&watched) || nyx_desktop::game_guard::current().gaming,
                     move || {
                         let _ = told.emit(scopes::SCOPES_EVENT, ());
                     },
@@ -7168,9 +7113,7 @@ pub fn run() {
                 let told = app.handle().clone();
                 living_wall::start(
                     app.state::<ShellState>().config_dir.clone(),
-                    move || {
-                        background_busy(&watched) || nyx_desktop::game_guard::current().gaming
-                    },
+                    move || background_busy(&watched) || nyx_desktop::game_guard::current().gaming,
                     move |news| {
                         let _ = told.emit(living_wall::EVENT, news);
                     },
@@ -8042,10 +7985,7 @@ pub fn run() {
             let _ = app;
         }),
         Err(err) => {
-            eprintln!(
-                "{} failed to start: {err}",
-                nyx_core::brand::product_name()
-            );
+            eprintln!("{} failed to start: {err}", nyx_core::brand::product_name());
             std::process::exit(1);
         }
     }
@@ -8939,9 +8879,8 @@ mod web_command_tests {
             _cancel: &nyx_agent::CancelToken,
             sink: &mut dyn FnMut(nyx_agent::StreamEvent),
         ) -> Result<nyx_agent::TurnOutput, nyx_agent::ClientError> {
-            let main = |r: &nyx_agent::ResponsesRequest| {
-                r.tools.iter().any(|t| t["name"] == "read_file")
-            };
+            let main =
+                |r: &nyx_agent::ResponsesRequest| r.tools.iter().any(|t| t["name"] == "read_file");
             let mut asked = self.asked.lock().unwrap();
             let first = main(req) && !asked.iter().any(main);
             asked.push(req.clone());
@@ -9521,9 +9460,7 @@ mod web_command_tests {
             .iter()
             .flat_map(|r| r.input.iter())
             .find_map(|item| match item {
-                nyx_agent::InputItem::FunctionCallOutput { call_id, output }
-                    if call_id == "up" =>
-                {
+                nyx_agent::InputItem::FunctionCallOutput { call_id, output } if call_id == "up" => {
                     Some(output.clone())
                 }
                 _ => None,
@@ -10069,19 +10006,21 @@ mod lan_listeners_tests {
         assert!(on.on);
 
         let companions = super::companions::Companions::open(&dir);
-        assert_eq!(
-            companions.effective_bind(),
-            IpAddr::V4(Ipv4Addr::LOCALHOST)
-        );
+        assert_eq!(companions.effective_bind(), IpAddr::V4(Ipv4Addr::LOCALHOST));
 
-        assert!(set_lan_listeners_in(&dir, true, Some(&web), Some(&share), Some(&companions)).unwrap());
+        assert!(
+            set_lan_listeners_in(&dir, true, Some(&web), Some(&share), Some(&companions)).unwrap()
+        );
         assert!(nyx_core::fleet_lan::lan_bind_allowed(&dir));
         assert_eq!(
             companions.effective_bind(),
             IpAddr::V4(Ipv4Addr::UNSPECIFIED)
         );
 
-        assert!(!set_lan_listeners_in(&dir, false, Some(&web), Some(&share), Some(&companions)).unwrap());
+        assert!(
+            !set_lan_listeners_in(&dir, false, Some(&web), Some(&share), Some(&companions))
+                .unwrap()
+        );
         assert!(!nyx_core::fleet_lan::lan_bind_allowed(&dir));
         assert_eq!(web.bind_ip(), None);
         assert!(!web.view().on);

@@ -251,9 +251,7 @@ mod tests {
 
     #[test]
     fn the_launchd_agent_names_the_app_and_the_flag() {
-        let plist = launchd_plist(Path::new(
-            "/Applications/A&B.app/Contents/MacOS/nyx-agent",
-        ));
+        let plist = launchd_plist(Path::new("/Applications/A&B.app/Contents/MacOS/nyx-agent"));
         assert!(plist.contains("\t<string>dev.nyxagent.shell.automations</string>\n"));
         assert!(plist.contains(
             "\t\t<string>/Applications/A&amp;B.app/Contents/MacOS/nyx-agent</string>\n\t\t<string>--automations</string>\n"

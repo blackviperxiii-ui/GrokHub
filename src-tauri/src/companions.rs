@@ -306,9 +306,7 @@ impl Companions {
         let name = connection(id);
         mcp::install(&name, &json!({ "url": h.mcp_url(id) }))?;
         let key = h.local_key();
-        if nyx_agent::harness::open_connection_token(&self.config, &name).as_deref()
-            != Some(key)
-        {
+        if nyx_agent::harness::open_connection_token(&self.config, &name).as_deref() != Some(key) {
             mcp::save_key(&name, key)?;
         }
         let _ = mcp::restart(&name);
@@ -731,7 +729,10 @@ mod tests {
         let fresh = Companions::open(&d.config);
         assert_eq!(fresh.effective_bind(), IpAddr::V4(Ipv4Addr::LOCALHOST));
         fresh.resume();
-        assert!(!fresh.view().on, "fresh install opens no companion listener");
+        assert!(
+            !fresh.view().on,
+            "fresh install opens no companion listener"
+        );
         assert!(lock(&fresh.host).is_none());
 
         nyx_core::fleet_lan::set_lan_bind_allowed(&d.config, true).unwrap();

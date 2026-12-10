@@ -2131,7 +2131,13 @@ fn a_light_start_does_nothing_with_dynamic_off_or_a_chat_ladder_or_no_start() {
         want_big,
         "a forced model is not second-guessed"
     );
-    assert_eq!(plan(Now { start: None, ..now(&big, &disk) }), want_big);
+    assert_eq!(
+        plan(Now {
+            start: None,
+            ..now(&big, &disk)
+        }),
+        want_big
+    );
 }
 
 #[test]
@@ -2145,7 +2151,11 @@ fn a_warm_big_model_stays_through_the_grace_window_then_steps_down() {
         secs_since_use,
         ..now(&big, &disk)
     };
-    assert_eq!(plan(warm(59)), Plan::Keep, "inside the window: keep it warm");
+    assert_eq!(
+        plan(warm(59)),
+        Plan::Keep,
+        "inside the window: keep it warm"
+    );
     assert_eq!(
         plan(warm(60)),
         Plan::Load {
@@ -2196,7 +2206,11 @@ fn a_turn_that_needs_more_leaves_the_light_model_at_once() {
     };
     assert_eq!(
         plan(Now {
-            start: Some(start_at(TaskClass::Coding, Tier::Standard, Pressure::Normal)),
+            start: Some(start_at(
+                TaskClass::Coding,
+                Tier::Standard,
+                Pressure::Normal
+            )),
             ..on_light
         }),
         Plan::Load {
@@ -2251,7 +2265,10 @@ fn standard_and_heavy_tiers_change_nothing_from_before() {
     for tier in [Tier::Standard, Tier::Heavy] {
         let start = Some(start_at(TaskClass::Coding, tier, Pressure::Normal));
         assert_eq!(
-            plan(Now { start, ..now(&big, &disk) }),
+            plan(Now {
+                start,
+                ..now(&big, &disk)
+            }),
             plan(now(&big, &disk)),
             "{tier:?}: nothing loaded"
         );
@@ -2296,7 +2313,11 @@ fn back<'a>(
 fn the_idle_timer_steps_a_big_model_back_only_after_its_grace_window() {
     let disk = disk();
     let big = file(BIG);
-    assert_eq!(swap_back(&back(&big, &disk, 119, 120)), None, "inside the window");
+    assert_eq!(
+        swap_back(&back(&big, &disk, 119, 120)),
+        None,
+        "inside the window"
+    );
     assert_eq!(
         swap_back(&back(&big, &disk, 120, 120)),
         Some(file(SMALL)),
@@ -2307,7 +2328,11 @@ fn the_idle_timer_steps_a_big_model_back_only_after_its_grace_window() {
         Some(file(SMALL)),
         "a closing's short window"
     );
-    assert_eq!(swap_back(&back(&big, &disk, 20, 240)), None, "a question's long one");
+    assert_eq!(
+        swap_back(&back(&big, &disk, 20, 240)),
+        None,
+        "a question's long one"
+    );
     assert_eq!(
         swap_back(&back(&file(MID), &disk, 600, 120)),
         Some(file(SMALL)),
@@ -2320,14 +2345,54 @@ fn the_idle_timer_leaves_alone_what_is_already_light_or_fixed() {
     let disk = disk();
     let small = file(SMALL);
     let big = file(BIG);
-    assert_eq!(swap_back(&back(&small, &disk, 9_999, 0)), None, "already the lightest");
+    assert_eq!(
+        swap_back(&back(&small, &disk, 9_999, 0)),
+        None,
+        "already the lightest"
+    );
     for (what, s) in [
-        ("settings off", SwapBack { dynamic: false, ..back(&big, &disk, 999, 120) }),
-        ("forced", SwapBack { forced: true, ..back(&big, &disk, 999, 120) }),
-        ("kept loaded", SwapBack { kept_loaded: true, ..back(&big, &disk, 999, 120) }),
-        ("a reply runs", SwapBack { in_flight: 1, ..back(&big, &disk, 999, 120) }),
-        ("just swapped", SwapBack { secs_since_swap: 119, ..back(&big, &disk, 999, 120) }),
-        ("refused", SwapBack { refused: &[file(SMALL), file(MID)], ..back(&big, &disk, 999, 120) }),
+        (
+            "settings off",
+            SwapBack {
+                dynamic: false,
+                ..back(&big, &disk, 999, 120)
+            },
+        ),
+        (
+            "forced",
+            SwapBack {
+                forced: true,
+                ..back(&big, &disk, 999, 120)
+            },
+        ),
+        (
+            "kept loaded",
+            SwapBack {
+                kept_loaded: true,
+                ..back(&big, &disk, 999, 120)
+            },
+        ),
+        (
+            "a reply runs",
+            SwapBack {
+                in_flight: 1,
+                ..back(&big, &disk, 999, 120)
+            },
+        ),
+        (
+            "just swapped",
+            SwapBack {
+                secs_since_swap: 119,
+                ..back(&big, &disk, 999, 120)
+            },
+        ),
+        (
+            "refused",
+            SwapBack {
+                refused: &[file(SMALL), file(MID)],
+                ..back(&big, &disk, 999, 120)
+            },
+        ),
     ] {
         assert_eq!(swap_back(&s), None, "{what}");
     }

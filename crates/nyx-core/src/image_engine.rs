@@ -128,13 +128,8 @@ pub fn engine_failure(stderr: &str) -> Option<String> {
     fn error(l: &str) -> bool {
         l.to_ascii_lowercase().contains("error")
     }
-    let last = |test: fn(&str) -> bool| {
-        lines
-            .iter()
-            .rev()
-            .copied()
-            .find(|l| !generic(l) && test(l))
-    };
+    let last =
+        |test: fn(&str) -> bool| lines.iter().rev().copied().find(|l| !generic(l) && test(l));
     last(cause)
         .or_else(|| last(error))
         .or_else(|| lines.last().copied())

@@ -44,9 +44,7 @@ pub fn suggested(config_dir: &Path) -> Vec<SuggestedTile> {
 /// matters, so a file that can't be written only leaves a tile that hides
 /// anyway while its job runs.
 fn dismiss(config_dir: &Path, seed: &str) {
-    if let Err(e) = with_suggestions(config_dir, |s| {
-        nyx_core::dismiss_accepted_auto(s, seed, "")
-    }) {
+    if let Err(e) = with_suggestions(config_dir, |s| nyx_core::dismiss_accepted_auto(s, seed, "")) {
         eprintln!("suggested: {e}");
     }
 }
@@ -185,9 +183,7 @@ mod tests {
         // Adding a built-in tile writes no file when there was none.
         let fresh = dir("none");
         add_suggested(&fresh, "/loop 1d replay the last desktop task", clock()).unwrap();
-        assert!(!fresh
-            .join(nyx_core::review_pass::SUGGESTIONS_FILE)
-            .exists());
+        assert!(!fresh.join(nyx_core::review_pass::SUGGESTIONS_FILE).exists());
     }
 
     #[test]

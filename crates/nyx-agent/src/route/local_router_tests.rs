@@ -661,8 +661,8 @@ fn coding_first_tries_local_then_escalates_to_frontier_with_reason_and_usage_log
 
 #[test]
 fn a_grok_sign_in_without_a_plan_is_skipped_for_the_device_with_no_failed_call() {
-    use crate::client::ClientError;
     use super::{grok_skip, live};
+    use crate::client::ClientError;
 
     let dir = crate::harness::test_dir("grok-skip-route");
     grok_skip::forget_for_test(&dir);
@@ -674,7 +674,8 @@ fn a_grok_sign_in_without_a_plan_is_skipped_for_the_device_with_no_failed_call()
         gate
     };
     let reg = Arc::new(fleet());
-    let pick = |view: &Registry| Router::choose(&ask("chat:default", gate()), view, &profiles, &table, 10);
+    let pick =
+        |view: &Registry| Router::choose(&ask("chat:default", gate()), view, &profiles, &table, 10);
     let _on = ForceOn::with(Some(Arc::new(FakeRt)));
     local::note_local_verify_failed(false);
 
@@ -722,8 +723,8 @@ fn a_grok_sign_in_without_a_plan_is_skipped_for_the_device_with_no_failed_call()
 
 #[test]
 fn a_skipped_grok_account_with_no_other_route_is_still_tried() {
-    use crate::client::ClientError;
     use super::{grok_skip, live};
+    use crate::client::ClientError;
 
     let dir = crate::harness::test_dir("grok-skip-alone");
     grok_skip::forget_for_test(&dir);

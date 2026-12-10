@@ -154,7 +154,8 @@ pub struct PeerReconnectState {
 
 impl PeerReconnectState {
     pub fn new(record: &PeerIdentityRecord, now_ms: u64) -> Self {
-        let active_transport = classify_endpoint(&record.last_address).unwrap_or(TransportPath::LanDirect);
+        let active_transport =
+            classify_endpoint(&record.last_address).unwrap_or(TransportPath::LanDirect);
         Self {
             hub_id: record.hub_id.clone(),
             status: LinkStatus::Reconnecting,
@@ -358,7 +359,11 @@ pub fn validate_peer_endpoint(raw: &str) -> Result<(String, TransportPath), Stri
         if !parsed.username().is_empty() || parsed.password().is_some() {
             return Err("Credentials in URL are not allowed.".into());
         }
-        if let Ok(ip) = host.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>() {
+        if let Ok(ip) = host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<IpAddr>()
+        {
             if is_lan_or_loopback(&ip) {
                 let port = parsed.port().unwrap_or(DEFAULT_PORT);
                 return Ok((
@@ -377,12 +382,18 @@ pub fn validate_peer_endpoint(raw: &str) -> Result<(String, TransportPath), Stri
         }
         if is_tailscale_dns(host) {
             let port_part = parsed.port().map(|p| format!(":{p}")).unwrap_or_default();
-            return Ok((format!("https://{host}{port_part}"), TransportPath::Tailscale));
+            return Ok((
+                format!("https://{host}{port_part}"),
+                TransportPath::Tailscale,
+            ));
         }
         if is_https_tunnel_host(host) {
             let _ = rest;
             let port_part = parsed.port().map(|p| format!(":{p}")).unwrap_or_default();
-            return Ok((format!("https://{host}{port_part}"), TransportPath::Cloudflare));
+            return Ok((
+                format!("https://{host}{port_part}"),
+                TransportPath::Cloudflare,
+            ));
         }
         return Err("Invalid HTTPS tunnel host.".into());
     }
@@ -405,8 +416,7 @@ pub fn validate_peer_endpoint(raw: &str) -> Result<(String, TransportPath), Stri
         rest.split_once("]:")
             .ok_or_else(|| "Invalid IPv6 endpoint.".to_string())?
     } else {
-        text.rsplit_once(':')
-            .map_or((text, ""), |(h, p)| (h, p))
+        text.rsplit_once(':').map_or((text, ""), |(h, p)| (h, p))
     };
     let port = if port_str.is_empty() {
         DEFAULT_PORT
@@ -502,7 +512,11 @@ pub fn resolve_candidates(
             (None, _) => true,
         };
         if fp_ok {
-            push_unique(&strip_scheme(&hit.address), Some(TransportPath::LanMdns), true);
+            push_unique(
+                &strip_scheme(&hit.address),
+                Some(TransportPath::LanMdns),
+                true,
+            );
         }
     }
 
@@ -533,7 +547,8 @@ pub fn resolve_candidates(
                 .any(|saved| saved.starts_with(ip))
                 || peer.last_address.starts_with(ip)
         });
-        let name_match = !peer.hub_name.is_empty() && ts.host_name.eq_ignore_ascii_case(&peer.hub_name);
+        let name_match =
+            !peer.hub_name.is_empty() && ts.host_name.eq_ignore_ascii_case(&peer.hub_name);
         if dns_match || ip_match || name_match {
             for ip in &ts.ips {
                 if let Ok(IpAddr::V4(v4)) = ip.parse::<IpAddr>() {
@@ -557,7 +572,11 @@ pub fn resolve_candidates(
         push_unique(addr, Some(TransportPath::Tailscale), false);
     }
     if let Some(dns) = &peer.tailscale_dns_name {
-        push_unique(&format!("{dns}:{saved_port}"), Some(TransportPath::Tailscale), false);
+        push_unique(
+            &format!("{dns}:{saved_port}"),
+            Some(TransportPath::Tailscale),
+            false,
+        );
     }
 
     // 5. Cloudflare HTTPS tunnel URL.
@@ -569,7 +588,10 @@ pub fn resolve_candidates(
 }
 
 fn extract_port(raw: &str) -> Option<u16> {
-    let text = raw.trim().trim_start_matches("http://").trim_end_matches('/');
+    let text = raw
+        .trim()
+        .trim_start_matches("http://")
+        .trim_end_matches('/');
     if text.starts_with("https://") {
         return None;
     }
@@ -615,7 +637,10 @@ pub fn save_peers(config_dir: &Path, peers: &[PeerIdentityRecord]) -> Result<(),
 }
 
 /// Upsert a peer record by `hub_id`.
-pub fn upsert_peer(config_dir: &Path, record: PeerIdentityRecord) -> Result<Vec<PeerIdentityRecord>, String> {
+pub fn upsert_peer(
+    config_dir: &Path,
+    record: PeerIdentityRecord,
+) -> Result<Vec<PeerIdentityRecord>, String> {
     let mut peers = load_peers(config_dir);
     if let Some(existing) = peers.iter_mut().find(|p| p.hub_id == record.hub_id) {
         *existing = record;
@@ -786,7 +811,13 @@ mod tests {
         };
         let mdns_hits = [
             // Impostor with wrong fingerprint must be ignored!
-            nearby_with_identity("Desk", "192.168.1.99", 18766, Some("d-desk"), Some("wrongfp")),
+            nearby_with_identity(
+                "Desk",
+                "192.168.1.99",
+                18766,
+                Some("d-desk"),
+                Some("wrongfp"),
+            ),
             // Genuine desk moved to new LAN IP 192.168.1.77.
             nearby_with_identity("Desk", "192.168.1.77", 18766, Some("d-desk"), Some(&fp)),
         ];
@@ -848,7 +879,10 @@ mod tests {
         );
         assert_eq!(
             validate_peer_endpoint("https://fleet.example.com/"),
-            Ok(("https://fleet.example.com".into(), TransportPath::Cloudflare))
+            Ok((
+                "https://fleet.example.com".into(),
+                TransportPath::Cloudflare
+            ))
         );
         assert_eq!(
             validate_peer_endpoint("https://192.168.1.20:18766"),

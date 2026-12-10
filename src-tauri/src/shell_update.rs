@@ -243,10 +243,7 @@ pub fn updater_pubkey() -> Option<String> {
 pub fn find_release(config_dir: &Path, channel: Channel) -> Result<Release, String> {
     let urls = releases_apis(channel);
     find_release_from_apis(channel, &urls, |url| {
-        nyx_agent::harness::guard_quiet(
-            config_dir,
-            &nyx_agent::harness::EgressReq::new(url, &[]),
-        )?;
+        nyx_agent::harness::guard_quiet(config_dir, &nyx_agent::harness::EgressReq::new(url, &[]))?;
         // Do not follow redirects: try the next repo name instead.
         let agent = nyx_core::http::agent(nyx_core::http::Opts {
             connect: Duration::from_secs(20),

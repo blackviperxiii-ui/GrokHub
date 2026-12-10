@@ -811,7 +811,10 @@ fn preferred_model_persists_empty_is_auto_and_failed_load_keeps_the_choice() {
 
     // No engine/model on this temp dir: force-load fails, choice stays.
     let view = set_preferred(&dir, "gemma-4-e4b-it-abliterated-q4_k").expect("set");
-    assert_eq!(view.config.preferred_model, "gemma-4-e4b-it-abliterated-q4_k");
+    assert_eq!(
+        view.config.preferred_model,
+        "gemma-4-e4b-it-abliterated-q4_k"
+    );
     assert!(
         view.load_error.is_some(),
         "failed load must surface an error: {:?}",
@@ -972,7 +975,12 @@ fn fingerprint_change_triggers_rescan() {
     assert!(changed);
     assert_eq!(scans, 2);
     assert_eq!(
-        cached_machine_with(&dir, now + 15_000, || panic!("should use updated cache"), || {}),
+        cached_machine_with(
+            &dir,
+            now + 15_000,
+            || panic!("should use updated cache"),
+            || {}
+        ),
         m_new
     );
 
@@ -999,11 +1007,19 @@ fn weekly_ttl_returns_cached_immediately_and_schedules_background_rescan() {
         || bg += 1,
     );
     assert_eq!(out, m);
-    assert_eq!(fg_scans, 0, "stale weekly cache must return immediately without blocking");
+    assert_eq!(
+        fg_scans, 0,
+        "stale weekly cache must return immediately without blocking"
+    );
     assert_eq!(bg, 1, "background rescan should be scheduled once");
 
     // Second open while background rescan is in flight must not duplicate the background job.
-    cached_machine_with(&dir, now + HARDWARE_CACHE_TTL_MS + 2, || m.clone(), || bg += 1);
+    cached_machine_with(
+        &dir,
+        now + HARDWARE_CACHE_TTL_MS + 2,
+        || m.clone(),
+        || bg += 1,
+    );
     assert_eq!(bg, 1);
 
     bg_rescans().lock().unwrap().remove(&dir);

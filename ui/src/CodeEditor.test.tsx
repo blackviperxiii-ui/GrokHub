@@ -5,10 +5,11 @@ import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { Language, LanguageSupport } from "@codemirror/language";
 import { EditorView } from "@codemirror/view";
-import type { CodeFileListing, CodeFileText } from "./api";
+import type { CodeFileEntry, CodeFileListing, CodeFileText, CodeFileWalk } from "./api";
 
 const api = vi.hoisted(() => ({
   codeFilesList: vi.fn<(path: string, offset?: number) => Promise<CodeFileListing>>(),
+  codeFilesWalk: vi.fn<() => Promise<CodeFileWalk>>(),
   codeFileRead: vi.fn<(path: string) => Promise<CodeFileText>>(),
   codeFileWrite: vi.fn<(path: string, text: string, root: string) => Promise<CodeFileText>>(),
 }));
@@ -86,6 +87,18 @@ const WIDE: CodeFileListing = {
   more: false,
 };
 
+/** The backend's project walk, as the folder listings this test mocks would give it. */
+async function walkListings(dir = ""): Promise<CodeFileWalk> {
+  const list = api.codeFilesList.getMockImplementation();
+  const listing = list ? await list(dir) : { path: dir, entries: [], more: false };
+  const files: CodeFileEntry[] = [];
+  for (const entry of listing.entries) {
+    if (entry.dir) files.push(...(await walkListings(entry.path)).files);
+    else files.push(entry);
+  }
+  return { files, truncated: false };
+}
+
 /** An answer the test gives by hand, to land it late. */
 function deferred<T>() {
   let resolve: (value: T) => void = () => {};
@@ -125,6 +138,8 @@ describe("Code tab → Editor", () => {
     api.codeFilesList.mockReset();
     api.codeFileRead.mockReset();
     api.codeFileWrite.mockReset();
+    api.codeFilesWalk.mockReset();
+    api.codeFilesWalk.mockImplementation(() => walkListings());
     api.codeFilesList.mockImplementation((p) => Promise.resolve(p === "src" ? SRC : ROOT));
     api.codeFileRead.mockImplementation((p) =>
       Promise.resolve({ path: p, text: p === "README.md" ? "# Demo\n" : "fn main() {}\n", root: DEMO }),

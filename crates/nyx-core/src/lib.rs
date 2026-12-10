@@ -79,6 +79,9 @@ pub mod file_watch;
 pub mod findings;
 pub mod fix_plan;
 pub mod fleet;
+pub mod fleet_lan;
+pub mod fleet_reconnect;
+pub mod fleet_remote;
 pub mod fleet_sync_crypto;
 pub mod focus_app;
 pub mod frame;
@@ -115,17 +118,14 @@ pub mod home;
 pub mod home_assistant;
 pub mod home_devices;
 pub mod home_lan;
-pub mod hub_mode;
-pub mod matter_bridge;
-pub mod matter_sidecar;
-pub mod thread_otbr;
-pub mod fleet_lan;
-pub mod fleet_reconnect;
-pub mod fleet_remote;
 pub mod host_plan;
 pub mod host_safety;
 pub mod http;
+pub mod hub_mode;
+pub mod matter_bridge;
+pub mod matter_sidecar;
 pub mod recap;
+pub mod thread_otbr;
 pub use nyx_proto::hub_sync;
 pub mod hygiene;
 pub mod ideas;
@@ -474,6 +474,14 @@ pub use export::{
     chat_export_html, chat_export_json, chat_transcript_markdown, export_file_stem, html_escape,
     md_to_html, ChatExport, EXPORT_FORMATS_HINT,
 };
+pub use fleet_lan::{
+    advertise_share, advertise_share_with_identity, bind_ip_for, browse_nearby,
+    host_network_privacy, join_unreachable, lan_bind_allowed, live_ifaces, live_ifaces_passive,
+    live_primary_ip, nearby_from, nearby_with_identity, network_fingerprint, pick_share_addresses,
+    registration_count, set_lan_bind_allowed, share_addresses, share_copy_text, stop_advertise,
+    LanPick, NearbyShare, NetIface, NetworkPrivacy, OtherNetwork, LAN_ALLOW_KEY,
+    NETWORK_PRIVACY_HINT, SHARE_SERVICE,
+};
 pub use frame::{encode_b64, frame_bytes, jpeg_data_url, store_frame, PresenceFrame, FRAME_CAP};
 pub use goal::{
     apply_status_updates, blend_thread_goal, compact_keep_pin, compact_keep_start_from,
@@ -500,17 +508,17 @@ pub use hands::{
     hands_windshield_line, resolve_bin_in, ydotool_socket_path, HandsDown, HANDS_PACMAN,
     PYATSPI_MISSING,
 };
-pub use heartbeat::{
-    heartbeat_acts, heartbeat_due, next_heartbeat_wait_ms, HeartbeatAct, HEARTBEAT_MS,
-};
-pub use heartbeat_throttle::{
-    ActOutcome, HeartbeatPace, HeartbeatThrottle, PaceGate, PaceHold, ProactiveAct, PACE_NORMAL,
-};
 pub use harness_view::{
     hide_from_transcript, is_blocked_harness_instruction, is_discarded_attempt_text,
     is_harness_steering_text, plain_tool_words, scrub_assistant_tool_ids,
     scrub_blocked_harness_instruction, scrub_visible_assistant_text, strip_harness_steering,
     DISCARDED_ATTEMPT, FRIENDLY_BLOCKED,
+};
+pub use heartbeat::{
+    heartbeat_acts, heartbeat_due, next_heartbeat_wait_ms, HeartbeatAct, HEARTBEAT_MS,
+};
+pub use heartbeat_throttle::{
+    ActOutcome, HeartbeatPace, HeartbeatThrottle, PaceGate, PaceHold, ProactiveAct, PACE_NORMAL,
 };
 pub use history::{
     dedupe_hits, palette_file_shown, palette_forget_stale_walk, palette_row_action,
@@ -575,6 +583,13 @@ pub use journal::{
     JournalLeaning, JournalOption, JournalOutcome, JournalStatus, MissionStart,
 };
 pub use know_me::{load_tags, tag_topics, tags_mention, KnowMeTag};
+pub use knowledge_pack::{
+    install_knowledge_pack_bytes, install_knowledge_pack_from_file,
+    install_knowledge_pack_with_cap, knowledge_dir, knowledge_pack_dir, rollback_knowledge_pack,
+    validate_staged_knowledge_pack, KnowledgePackInstallOutcome, KnowledgePackManifest,
+    KnowledgePackValidation, KNOWLEDGE_DIR, KNOWLEDGE_PACK_MAX_BYTES, KNOWLEDGE_QUARANTINE_DIR,
+    KNOWLEDGE_SAMPLE_ROWS,
+};
 pub use learn_skill::{
     chat_body_from_pairs, draft_from_gathered, extract_pdf_text, gather_path_text, origin_for,
     parse_learn_rest, usage as learn_skill_usage, write_learned_skill, LearnDraft, LearnSource,
@@ -626,14 +641,6 @@ pub use organs::{
     quiet_hours_choice_label, quiet_hours_menu, quiet_until_chip, redirect_prompt,
     should_keep_frame, thread_host_receipts, thread_host_receipts_from, LocalClock,
     MidThoughtGreet, RoomPlan, WallClock, PRESENCE_RING_MS,
-};
-pub use fleet_lan::{
-    advertise_share, advertise_share_with_identity, bind_ip_for, browse_nearby,
-    host_network_privacy, join_unreachable, lan_bind_allowed, live_ifaces, live_ifaces_passive,
-    live_primary_ip, nearby_from, nearby_with_identity, network_fingerprint, pick_share_addresses,
-    registration_count, set_lan_bind_allowed, share_addresses, share_copy_text, stop_advertise,
-    LanPick, NearbyShare, NetIface, NetworkPrivacy, OtherNetwork, LAN_ALLOW_KEY,
-    NETWORK_PRIVACY_HINT, SHARE_SERVICE,
 };
 pub use pair::{
     devices_shows_pair_code, hub_pair_url, lan_bind_in_use, make_pair_code, normalize_code,
@@ -718,26 +725,18 @@ pub use shortcuts::{
     palette_shortcut, perm_key, shortcut_help, ComposerEnter, ComposerGo, PermKey, SHORTCUTS,
 };
 pub use situation::{echoes_source, learn_from_turns, LearnedMove, MoveKind};
-pub use knowledge_pack::{
-    install_knowledge_pack_bytes, install_knowledge_pack_from_file,
-    install_knowledge_pack_with_cap, knowledge_dir, knowledge_pack_dir, rollback_knowledge_pack,
-    validate_staged_knowledge_pack, KnowledgePackInstallOutcome, KnowledgePackManifest,
-    KnowledgePackValidation, KNOWLEDGE_DIR, KNOWLEDGE_PACK_MAX_BYTES, KNOWLEDGE_QUARANTINE_DIR,
-    KNOWLEDGE_SAMPLE_ROWS,
-};
 pub use skill::{
     apply_skill_follow, bump_skill_run, classify_prompt_injection_cpu, is_allowed_spdx_license,
     is_feedback_ask, is_hard_run, is_junk_skill, load_skill_lock, match_skill, parse_skill_md,
     parse_skill_meta, patch_skill, prefer_patch, propose_skill_from_turn,
     register_prompt_injection_classifier, render_skill_md, render_skill_md_with_meta,
     save_skill_lock, scan_skill_markdown_references, scan_skill_md, scan_staged_skill_dir,
-    sha256_hex_bytes, skill_dir_name, skill_follow_block, skill_lock_path,
-    skill_quarantine_reason, skill_safe, skill_use_in_chat_prompt, validate_skill_md_text,
-    validate_skill_rel_path, verify_and_record_skill, verify_sha256_hex,
-    InjectionClassifierVerdict, PromptInjectionClassifier, SkillBundleScan, SkillFileThreat,
-    SkillLockEntry, SkillLockfile, SkillMd, SkillMeta, SkillScan, SkillThreat,
-    ALLOWED_SPDX_LICENSES, AUTO_SKILL_PITFALL, SKILL_BUNDLE_MAX_BYTES, SKILL_BUNDLE_MAX_FILES,
-    SKILL_LOCK_FILE, SKILL_MD_MAX_BYTES,
+    sha256_hex_bytes, skill_dir_name, skill_follow_block, skill_lock_path, skill_quarantine_reason,
+    skill_safe, skill_use_in_chat_prompt, validate_skill_md_text, validate_skill_rel_path,
+    verify_and_record_skill, verify_sha256_hex, InjectionClassifierVerdict,
+    PromptInjectionClassifier, SkillBundleScan, SkillFileThreat, SkillLockEntry, SkillLockfile,
+    SkillMd, SkillMeta, SkillScan, SkillThreat, ALLOWED_SPDX_LICENSES, AUTO_SKILL_PITFALL,
+    SKILL_BUNDLE_MAX_BYTES, SKILL_BUNDLE_MAX_FILES, SKILL_LOCK_FILE, SKILL_MD_MAX_BYTES,
 };
 pub use skill_bundles::{
     builtin_bundles, bundle_by_slug, bundle_load_prompt, list_bundles, parse_bundle_yaml,
@@ -783,17 +782,17 @@ pub use state::{
 };
 pub use store_catalog::{
     adopt as adopt_store_catalog, assets as store_catalog_assets, bundled_store_catalog,
-    bundled_version as store_catalog_bundled_version, catalog_sha256_hex as store_catalog_sha256_hex,
-    check as check_store_catalog, current as current_store_catalog,
-    current_version as current_store_catalog_version, dir as store_catalog_dir,
-    due as store_catalog_due, forget as forget_store_catalog, parse_and_validate_store_catalog, refresh as refresh_store_catalog,
+    bundled_version as store_catalog_bundled_version,
+    catalog_sha256_hex as store_catalog_sha256_hex, check as check_store_catalog,
+    current as current_store_catalog, current_version as current_store_catalog_version,
+    dir as store_catalog_dir, due as store_catalog_due, forget as forget_store_catalog,
+    parse_and_validate_store_catalog, refresh as refresh_store_catalog,
     saved as saved_store_catalog, saved_channel as saved_store_catalog_channel,
     saved_with as saved_store_catalog_with, stamp as stamp_store_catalog,
     stream_reader_to_file as stream_store_reader_to_file, tidy as tidy_store_catalog,
     tidy_with as tidy_store_catalog_with, verify_entry_digest_and_size, verify_entry_payload,
-    StoreCatalog, StoreCatalogEntry,
-    StoreEntryKind, STORE_CATALOG_DIR, STORE_CATALOG_FILE, STORE_CATALOG_MAX_BYTES,
-    STORE_CHECK_EVERY_MS,
+    StoreCatalog, StoreCatalogEntry, StoreEntryKind, STORE_CATALOG_DIR, STORE_CATALOG_FILE,
+    STORE_CATALOG_MAX_BYTES, STORE_CHECK_EVERY_MS,
 };
 pub use stream::{
     chat_include_usage, chat_stream_flag, fold_sse_acc, fold_stream_fields, fold_stream_token,

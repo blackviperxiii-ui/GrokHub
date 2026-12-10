@@ -6,10 +6,10 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use nyx_agent::matter::{self, Client, Launch, MatterError};
 #[cfg(not(test))]
 use nyx_agent::matter::BridgeDeviceSpec;
 use nyx_agent::matter::BridgeStatus;
+use nyx_agent::matter::{self, Client, Launch, MatterError};
 use nyx_agent::{
     clear_home_matter_host, commission_pairing_code, known_home_assistant_devices,
     list_matter_devices, register_matter_device, set_home_matter_host, MatterCommissionError,
@@ -93,6 +93,8 @@ impl LiveMatter {
     }
 }
 
+const NOT_RUNNING: &str = "The Matter controller isn't running.";
+
 impl MatterOps for LiveMatter {
     fn invoke(
         &self,
@@ -103,22 +105,16 @@ impl MatterOps for LiveMatter {
         args: &Value,
     ) -> Result<String, String> {
         let mut guard = self.client_mut()?;
-        let client = guard.as_mut().expect("client just set");
+        let client = guard.as_mut().ok_or(NOT_RUNNING)?;
         client
             .invoke(node, endpoint, cluster, command, args.clone())
             .map(|v| v.to_string())
             .map_err(|e: MatterError| e.to_string())
     }
 
-    fn read(
-        &self,
-        node: &str,
-        endpoint: u32,
-        cluster: &str,
-        attr: &str,
-    ) -> Result<Value, String> {
+    fn read(&self, node: &str, endpoint: u32, cluster: &str, attr: &str) -> Result<Value, String> {
         let mut guard = self.client_mut()?;
-        let client = guard.as_mut().expect("client just set");
+        let client = guard.as_mut().ok_or(NOT_RUNNING)?;
         client
             .read(node, endpoint, cluster, attr)
             .map_err(|e: MatterError| e.to_string())
@@ -129,7 +125,10 @@ impl MatterOps for LiveMatter {
             code: "error".into(),
             message,
         })?;
-        let client = guard.as_mut().expect("client just set");
+        let client = guard.as_mut().ok_or_else(|| MatterCommissionError {
+            code: "error".into(),
+            message: NOT_RUNNING.into(),
+        })?;
         client.commission(code).map_err(|e| MatterCommissionError {
             code: e.code,
             message: e.message,
@@ -159,7 +158,9 @@ fn launch_for(config_dir: &Path) -> Result<Launch, String> {
     let main = repo.join("sidecars/matter-controller/src/main.ts");
     if main.is_file() {
         let mut launch = Launch::virtual_node(&repo);
-        launch.env.push(("MATTER_PARENT_STORAGE".into(), "1".into()));
+        launch
+            .env
+            .push(("MATTER_PARENT_STORAGE".into(), "1".into()));
         // Real commission uses the LAN, not the virtual OnOff.
         launch.env.retain(|(k, _)| k != "MATTER_VIRTUAL");
         Ok(launch)
@@ -300,10 +301,7 @@ pub fn load_bridge_settings(config_dir: &Path) -> MatterBridgeSettings {
         .unwrap_or_default()
 }
 
-fn save_bridge_settings(
-    config_dir: &Path,
-    settings: &MatterBridgeSettings,
-) -> Result<(), String> {
+fn save_bridge_settings(config_dir: &Path, settings: &MatterBridgeSettings) -> Result<(), String> {
     if settings.is_default() {
         nyx_core::app_json::edit(config_dir, |map| {
             map.remove(matter_bridge::SETTINGS_KEY);
@@ -527,10 +525,7 @@ mod tests {
 
     #[test]
     fn bridge_off_by_default_and_excludes_lock_garage_alarm() {
-        let dir = std::env::temp_dir().join(format!(
-            "grokhub-bridge-test-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("grokhub-bridge-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
@@ -539,8 +534,16 @@ mod tests {
         assert!(initial.certification_notice.contains("Uncertified"));
 
         let devs = vec![
-            ("ha:light.kitchen".into(), DeviceKind::Light, "Kitchen".into()),
-            ("ha:lock.front".into(), DeviceKind::Lock, "Front Lock".into()),
+            (
+                "ha:light.kitchen".into(),
+                DeviceKind::Light,
+                "Kitchen".into(),
+            ),
+            (
+                "ha:lock.front".into(),
+                DeviceKind::Lock,
+                "Front Lock".into(),
+            ),
             (
                 "ha:cover.garage".into(),
                 DeviceKind::Cover(CoverKind::Garage),

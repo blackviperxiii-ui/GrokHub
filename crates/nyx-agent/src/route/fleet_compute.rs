@@ -124,7 +124,11 @@ pub trait HostProvider: Send + Sync {
 pub trait ComputeDoor: Send + Sync {
     fn compute_status(&self, sharing_on: bool) -> Option<ComputeStatus>;
     fn list_models(&self, sharing_on: bool) -> Result<Value, ComputeRejection>;
-    fn proxy_chat(&self, sharing_on: bool, body: Value) -> Result<ProxyCompletion, ComputeRejection>;
+    fn proxy_chat(
+        &self,
+        sharing_on: bool,
+        body: Value,
+    ) -> Result<ProxyCompletion, ComputeRejection>;
 }
 
 /// Production [`HostProvider`] backed by `power`, `local_gov`, `local_sampler`, and `local_sidecar`.
@@ -230,8 +234,11 @@ impl HostProvider for OsHostProvider {
     }
 
     fn acquire_upstream(&self, requested_model: Option<&str>) -> Result<UpstreamServer, String> {
-        let busy =
-            super::local_sidecar::acquire_for_request_model(&self.config_dir, requested_model, true)?;
+        let busy = super::local_sidecar::acquire_for_request_model(
+            &self.config_dir,
+            requested_model,
+            true,
+        )?;
         let ep = busy
             .endpoint()
             .cloned()
@@ -890,7 +897,8 @@ mod tests {
             tx_req
                 .send(String::from_utf8_lossy(&req_bytes).to_string())
                 .unwrap();
-            let resp_body = r#"{"id":"c1","choices":[{"message":{"role":"assistant","content":"ok"}}]}"#;
+            let resp_body =
+                r#"{"id":"c1","choices":[{"message":{"role":"assistant","content":"ok"}}]}"#;
             let _ = write!(
                 sock,
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",

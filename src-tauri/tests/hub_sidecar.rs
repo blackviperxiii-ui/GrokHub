@@ -12,10 +12,7 @@ use nyx_shell::episode::hub_candidates;
 fn the_windows_and_macos_sidecar_sits_where_the_hub_lookup_checks_first() {
     // NSIS installer: `<install dir>\nyx-hub.exe` beside the app.
     assert_eq!(
-        hub_candidates(
-            Path::new("C:/Program Files/Nyx Agent/nyx-agent.exe"),
-            true
-        )[0],
+        hub_candidates(Path::new("C:/Program Files/Nyx Agent/nyx-agent.exe"), true)[0],
         PathBuf::from("C:/Program Files/Nyx Agent/nyx-hub.exe")
     );
     // macOS app bundle: `Contents/MacOS/nyx-hub` beside the app binary.
@@ -96,8 +93,8 @@ fn the_stage_script_writes_the_path_tauri_checks_and_ci_runs_it_before_cargo() {
     assert!(script.contains(r#"path.join(targetDir, "debug", `nyx-hub${exe}`)"#));
     for (name, workflow, job, first_cargo) in [
         (
-            "ci.yml",
-            include_str!("../../.github/workflows/ci.yml"),
+            "ci-full.yml",
+            include_str!("../../.github/workflows/ci-full.yml"),
             "shell",
             "      - run: cargo fmt --manifest-path src-tauri/Cargo.toml --check",
         ),
@@ -105,7 +102,7 @@ fn the_stage_script_writes_the_path_tauri_checks_and_ci_runs_it_before_cargo() {
             "release.yml",
             include_str!("../../.github/workflows/release.yml"),
             "shell-bundles",
-            "        run: ui/node_modules/.bin/tauri build -- --locked",
+            "        run: ui/node_modules/.bin/tauri build --no-bundle -- --locked",
         ),
     ] {
         let lines = job_lines(workflow, job);
@@ -150,12 +147,6 @@ fn the_stage_script_writes_the_path_tauri_checks_and_ci_runs_it_before_cargo() {
                 "release builds keep the optimized sidecar"
             );
         }
-        if name == "ci.yml" {
-            assert!(
-                body.iter().any(|line| line.contains("--profile dev")),
-                "beta Windows CI builds the dev sidecar that shares the workspace cache"
-            );
-        }
         let cargo = lines
             .iter()
             .position(|line| runs_cargo_or_tauri(line))
@@ -171,47 +162,38 @@ fn the_stage_script_writes_the_path_tauri_checks_and_ci_runs_it_before_cargo() {
     }
 }
 
-/// Beta still runs every workspace test. The Windows job is split so the
-/// two halves overlap; the `windows` job stays the required check.
+/// The full run still runs every workspace test on Windows, split in two so
+/// the halves overlap, and the nightly only marks a SHA green after both.
 #[test]
-fn windows_nextest_on_beta_is_split_in_two_and_the_check_name_stays() {
-    let ci = include_str!("../../.github/workflows/ci.yml");
-    // A Windows checkout rewrites LF as CRLF. lines() drops either ending, so
-    // the job key is compared as text. A raw "\n  windows:\n" misses on CRLF.
-    let lines: Vec<&str> = ci.lines().collect();
-    assert!(ci.contains("part: [1, 2]"));
-    assert!(ci.contains(
-        "cargo nextest run --workspace --locked --profile ci --partition count:${{ matrix.part }}/2"
-    ));
-    let job = lines
-        .iter()
-        .position(|line| *line == "  windows:")
-        .expect("the required check is the windows job");
-    assert_eq!(
-        lines.get(job + 1).copied(),
-        Some("    needs: [changes, windows-parts]"),
-        "the windows job gates both parts"
-    );
-    assert!(ci.contains("PARTS: ${{ needs.windows-parts.result }}"));
-    assert!(ci.contains(r#"test "$PARTS" = success"#));
+fn windows_nextest_in_the_full_run_is_split_in_two() {
+    let full = include_str!("../../.github/workflows/ci-full.yml");
+    let lines = job_lines(full, "windows");
+    assert!(lines.contains(&"        part: [1, 2]"));
+    assert!(lines.contains(&"    name: windows (${{ matrix.part }}/2)"));
     assert!(lines.contains(
-        &"    needs: [changes, fmt, guards, linux, deny, cross-check, shell, phone-android, phone-ios, windows, windows-release]"
+        &"      - run: cargo nextest run --workspace --locked --profile ci --partition count:${{ matrix.part }}/2"
     ));
-    assert!(ci.contains("shared-key: windows-test"));
+    assert!(lines.contains(&"          shared-key: windows-test"));
+    let green = job_lines(full, "nightly-green");
     assert!(
-        ci.contains("Add-Content -Path $env:GITHUB_PATH -Value (Join-Path $backup 'bin')"),
-        "parked rustup shims stay on PATH for the windows-test restore and the sidecar stage"
+        green[1].starts_with("    needs: [") && green[1].contains(" windows,"),
+        "nightly-green waits on the windows job"
     );
 }
 
 /// Pull requests cancel their own older run. A push never cancels the run
-/// before it, so every finished beta run is a real result for its commit.
+/// before it, so every finished beta run is a real result for its commit,
+/// and a full run never cancels another.
 #[test]
 fn only_a_pull_request_cancels_its_older_ci_run() {
     let ci = include_str!("../../.github/workflows/ci.yml");
     assert!(ci
         .lines()
         .any(|line| line == "  cancel-in-progress: ${{ github.event_name == 'pull_request' }}"));
+    let full = include_str!("../../.github/workflows/ci-full.yml");
+    assert!(full
+        .lines()
+        .any(|line| line == "  cancel-in-progress: false"));
 }
 
 /// The shell's tests run on nextest, and its doctests still run.
@@ -230,7 +212,7 @@ fn shell_tests_run_on_nextest_and_keep_doctests() {
 /// that still runs clippy, and every row that runs tests still runs them.
 #[test]
 fn windows_shell_clippy_runs_in_its_own_row_and_nothing_is_dropped() {
-    let lines = job_lines(include_str!("../../.github/workflows/ci.yml"), "shell");
+    let lines = job_lines(include_str!("../../.github/workflows/ci-full.yml"), "shell");
     let condition = |step: &str| {
         let at = lines
             .iter()
@@ -324,12 +306,18 @@ fn path_dependencies(manifest: &Path, prefix: &str) -> Vec<String> {
         .collect()
 }
 
-/// The entries of the `shell` paths filter in ci.yml.
+/// The paths that turn on ci.yml's `shell` job: its `shell` and `shell_rust`
+/// filters. A comment line inside a list is skipped.
 fn shell_filter(ci: &str) -> Vec<&str> {
-    ci.lines()
-        .skip_while(|line| *line != "            shell:")
-        .skip(1)
-        .map_while(|line| line.strip_prefix("              - '")?.strip_suffix('\''))
+    ["            shell:", "            shell_rust:"]
+        .into_iter()
+        .flat_map(|head| {
+            ci.lines()
+                .skip_while(move |line| *line != head)
+                .skip(1)
+                .filter(|line| !line.trim_start().starts_with('#'))
+                .map_while(|line| line.strip_prefix("              - '")?.strip_suffix('\''))
+        })
         .collect()
 }
 
@@ -382,6 +370,7 @@ fn the_shell_filter_names_every_crate_the_shell_builds_and_every_file_these_test
         // The files this test file reads from outside src-tauri.
         "Cargo.toml",
         ".github/workflows/ci.yml",
+        ".github/workflows/ci-full.yml",
         ".github/workflows/release.yml",
         "scripts/stage-hub-sidecar.mjs",
     ] {

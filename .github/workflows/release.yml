@@ -60,6 +60,10 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      # The npm @tauri-apps packages and the tauri crates must agree on
+      # major.minor, or the shell build fails late (beta 2026-12-09).
+      - name: Tauri versions agree
+        run: node scripts/check-tauri-versions.mjs
       - name: Plan
         id: plan
         shell: bash
@@ -378,3 +382,25 @@ jobs:
             `Nyx-Agent-*.msix`, Linux, and macOS bundles) and `SHA256SUMS.minisig` signs it.
             `minisign -V -p minisign.pub -m SHA256SUMS`, then `sha256sum -c SHA256SUMS --ignore-missing`.
             The public key is `packaging/minisign.pub` in the repo. Nyx Agent's updater checks both before it installs.
+
+  # One open issue per workflow on beta while it is red ("CI failure on beta:
+  # Release"); the next green run comments and closes it. Tags report here
+  # in the run only.
+  notify-failure:
+    needs: [plan, shell-bundles, publish]
+    if: ${{ !cancelled() && github.ref == 'refs/heads/beta' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github
+      - uses: ./.github/actions/ci-failure-issue
+        with:
+          result: ${{ (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) && 'failure' || 'success' }}
+          token: ${{ github.token }}

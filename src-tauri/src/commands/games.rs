@@ -216,8 +216,7 @@ pub(crate) async fn set_game_watch(
     on: bool,
 ) -> Result<game_watch::GameWatch, String> {
     let dir = state.config_dir.clone();
-    off_main(move || game_watch::set(&dir, on, None, nyx_core::game_watch_gsi::GSI_PORT))
-        .await?
+    off_main(move || game_watch::set(&dir, on, None, nyx_core::game_watch_gsi::GSI_PORT)).await?
 }
 
 /// Settings → Account → Priority service tier: off until switched on.

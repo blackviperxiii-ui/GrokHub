@@ -210,9 +210,7 @@ pub fn act(config_dir: &Path, id: &str, act: Act) -> Result<Page, String> {
         }
         Act::Defer if active => nyx_core::defer_entry(&mut entries, id),
         Act::Abandon if active => nyx_core::abandon_entry(&mut entries, id),
-        Act::Reopen if reopenable => {
-            nyx_core::set_status(&mut entries, id, JournalStatus::Open)
-        }
+        Act::Reopen if reopenable => nyx_core::set_status(&mut entries, id, JournalStatus::Open),
         Act::Decide { option_id } if active => {
             if option_id.as_deref().is_some_and(|o| !has_option(o)) {
                 return Err("That option is gone. The page now shows what is left.".into());
