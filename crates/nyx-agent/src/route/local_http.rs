@@ -646,8 +646,7 @@ impl LocalRuntime for HttpLocalRuntime {
                     return Err(err);
                 }
                 let mut retry_body = super::local_harmony::retry_body_for_parse_failure(&body);
-                let retried =
-                    self.send_and_read_tools(&mut retry_body, budget, &stop, cancel)?;
+                let retried = self.send_and_read_tools(&mut retry_body, budget, &stop, cancel)?;
                 retry_outcome(retried, &offered)
             }
         }
@@ -1251,8 +1250,7 @@ pub fn proxy_models(
     })
     .map_err(request_failed_http)?;
     let status = resp.status();
-    let text = nyx_core::http::with_stop(stop, || resp.into_string())
-        .map_err(request_failed_io)?;
+    let text = nyx_core::http::with_stop(stop, || resp.into_string()).map_err(request_failed_io)?;
     let body = serde_json::from_str::<Value>(&text)
         .unwrap_or_else(|_| json!({ "ok": status < 400, "error": status_message(status, &text) }));
     Ok((status, body))
@@ -1308,9 +1306,9 @@ pub fn proxy_chat_completions(
     match inner {
         Inner::Stream(status, reader) => Ok(ProxyCompletion::Stream { status, reader }),
         Inner::Json(status, text) => {
-            let body = serde_json::from_str::<Value>(&text).unwrap_or_else(|_| {
-                json!({ "ok": status < 400, "error": status_message(status, &text) })
-            });
+            let body = serde_json::from_str::<Value>(&text).unwrap_or_else(
+                |_| json!({ "ok": status < 400, "error": status_message(status, &text) }),
+            );
             Ok(ProxyCompletion::Json { status, body })
         }
     }
@@ -1462,7 +1460,12 @@ impl FleetGpuRuntime {
                 content: text.into(),
             },
         ];
-        let mut body = chat_body(&self.model, &messages, false, &super::local_effort::Sent::default());
+        let mut body = chat_body(
+            &self.model,
+            &messages,
+            false,
+            &super::local_effort::Sent::default(),
+        );
         lean.apply(&mut body);
         let resp = self.post_compute(&body, None)?;
         let v: Value = resp
@@ -2611,9 +2614,10 @@ mod tests {
 
     #[test]
     fn chat_tools_errors_when_the_retry_is_still_unreadable_tool_markup() {
-        let markup = "<|channel|>commentary to=functions.read_file <|constrain|>json<|message|>{\"path\":";
-        let reply = json!({"choices": [{"message": {"role": "assistant", "content": markup}}]})
-            .to_string();
+        let markup =
+            "<|channel|>commentary to=functions.read_file <|constrain|>json<|message|>{\"path\":";
+        let reply =
+            json!({"choices": [{"message": {"role": "assistant", "content": markup}}]}).to_string();
         let (base, server) = http_hits(2, move |_, _| (200, reply.clone()));
         let rt = HttpLocalRuntime::new(&base, "t");
         let req = tool_followup(Vec::new());

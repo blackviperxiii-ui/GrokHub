@@ -316,8 +316,19 @@ const GREETINGS: &[&str] = &[
     "what's up",
 ];
 const QUESTION_WORDS: &[&str] = &[
-    "what", "who", "when", "where", "which", "how many", "how much", "define", "is ", "are ",
-    "does ", "do ", "capital of",
+    "what",
+    "who",
+    "when",
+    "where",
+    "which",
+    "how many",
+    "how much",
+    "define",
+    "is ",
+    "are ",
+    "does ",
+    "do ",
+    "capital of",
 ];
 
 fn words(text: &str) -> usize {
@@ -375,15 +386,17 @@ pub fn classify(t: &Turn<'_>) -> Classified {
         return sure(TaskClass::Summarize);
     }
     let chars = t.text.trim().chars().count();
-    if class == "desktop:soft" || is_small_talk(&lower) || message_kind(t.text) == MessageKind::Closing
+    if class == "desktop:soft"
+        || is_small_talk(&lower)
+        || message_kind(t.text) == MessageKind::Closing
     {
         return sure(TaskClass::Casual);
     }
     if class == "chat:quick" {
         return sure(TaskClass::QuickQa);
     }
-    let asks = lower.trim_end().ends_with('?')
-        || QUESTION_WORDS.iter().any(|q| lower.starts_with(q));
+    let asks =
+        lower.trim_end().ends_with('?') || QUESTION_WORDS.iter().any(|q| lower.starts_with(q));
     if asks && chars <= QUICK_QA_MAX_CHARS {
         return sure(TaskClass::QuickQa);
     }
@@ -441,8 +454,8 @@ const RHETORICAL: &[&str] = &[
     "am i right",
 ];
 const ASK_STARTS: &[&str] = &[
-    "who", "what", "when", "where", "why", "how", "which", "can", "could", "would", "should",
-    "is", "are", "do", "does", "did", "will",
+    "who", "what", "when", "where", "why", "how", "which", "can", "could", "would", "should", "is",
+    "are", "do", "does", "did", "will",
 ];
 
 /// The kind of a user message, by its words alone.

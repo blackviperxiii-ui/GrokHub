@@ -81,7 +81,11 @@ fn no_app_side_budget_card_or_pause_ask_even_at_100_percent() {
 #[test]
 fn current_never_promotes_take_budget_ask() {
     let (_g, dir) = fresh("ask");
-    std::fs::write(dir.0.join("app.json"), r#"{"weeklySpendCapUsd":25,"pauseOverBudget":true}"#).unwrap();
+    std::fs::write(
+        dir.0.join("app.json"),
+        r#"{"weeklySpendCapUsd":25,"pauseOverBudget":true}"#,
+    )
+    .unwrap();
     tally(&dir.0, OPEN, NOW);
     assert!(!nyx_agent::route::live::take_budget_ask());
     assert_eq!(current(), None);

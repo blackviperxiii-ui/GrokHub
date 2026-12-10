@@ -768,7 +768,11 @@ pub fn draft_catalog_id(registry_id: &str) -> String {
         .trim_end_matches("-mcp")
         .trim_end_matches("-server")
         .trim_end_matches(".mcp");
-    let id = if trimmed.is_empty() { name.as_str() } else { trimmed };
+    let id = if trimmed.is_empty() {
+        name.as_str()
+    } else {
+        trimmed
+    };
     id.chars()
         .map(|c| if c == '_' || c == '.' { '-' } else { c })
         .filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '-')
@@ -1107,8 +1111,7 @@ mod tests {
             .unwrap()
             .iter()
             .find(|row| {
-                row["_meta"]["io.modelcontextprotocol.registry/official"]["isLatest"]
-                    .as_bool()
+                row["_meta"]["io.modelcontextprotocol.registry/official"]["isLatest"].as_bool()
                     == Some(true)
             })
             .unwrap();

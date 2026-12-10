@@ -265,9 +265,7 @@ fn connect(url: &str, bearer: &str, gate: &Gate) -> Result<Socket, String> {
         .and_then(|()| tcp.set_write_timeout(Some(CONNECT)))
         .map_err(|e| e.to_string())?;
     let connector = if tls {
-        Some(tungstenite::Connector::Rustls(
-            nyx_agent::ws_tls_config()?,
-        ))
+        Some(tungstenite::Connector::Rustls(nyx_agent::ws_tls_config()?))
     } else {
         None
     };

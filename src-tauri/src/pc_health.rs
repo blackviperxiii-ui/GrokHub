@@ -136,8 +136,7 @@ fn session_ended(
     }
     match serde_json::to_string_pretty(&ledger) {
         Ok(text) => {
-            if let Err(why) =
-                nyx_core::pulse_writer::write_atomic(&ledger_path(config_dir), &text)
+            if let Err(why) = nyx_core::pulse_writer::write_atomic(&ledger_path(config_dir), &text)
             {
                 eprintln!("pc health ledger: {why}");
             }

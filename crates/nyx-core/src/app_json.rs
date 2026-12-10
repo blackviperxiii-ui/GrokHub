@@ -312,8 +312,8 @@ pub fn merge_safe_app_prefs(
         for (k, v, _, _) in &to_apply {
             current.insert(k.clone(), v.clone());
         }
-        let text = serde_json::to_string_pretty(&Value::Object(current))
-            .map_err(|e| e.to_string())?;
+        let text =
+            serde_json::to_string_pretty(&Value::Object(current)).map_err(|e| e.to_string())?;
         crate::pulse_writer::write_atomic(&path(config_dir), &text)?;
         for (k, _, h, ts) in &to_apply {
             meta.keys.insert(
@@ -556,7 +556,11 @@ mod tests {
     #[test]
     fn concurrent_export_and_merge_safe_prefs_preserve_consistent_meta() {
         let d = dir("pref-conc");
-        patch(&d, &[("theme", json!("classic")), ("personality", json!("calm"))]).unwrap();
+        patch(
+            &d,
+            &[("theme", json!("classic")), ("personality", json!("calm"))],
+        )
+        .unwrap();
         let dir_a = d.clone();
         let dir_b = d.clone();
         let t1 = std::thread::spawn(move || export_safe_app_prefs(&dir_a, 1_791_600_000_000));

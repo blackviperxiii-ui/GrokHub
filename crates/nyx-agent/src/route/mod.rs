@@ -24,6 +24,7 @@ pub mod connectivity;
 pub mod difficulty;
 pub mod escalate;
 pub mod feedback;
+pub mod fleet_compute;
 pub mod frontier_usage;
 pub mod gaming;
 pub mod goal;
@@ -37,7 +38,6 @@ pub mod identity;
 pub mod intent;
 pub mod knn;
 pub mod ladder;
-pub mod fleet_compute;
 pub mod learn;
 pub mod light_start;
 pub mod live;
@@ -71,8 +71,8 @@ pub mod local_sidecar;
 pub mod local_spec;
 pub mod local_swap;
 pub mod local_task;
-pub mod local_triage;
 pub mod local_tie;
+pub mod local_triage;
 pub mod local_tune;
 pub mod local_vision;
 pub mod local_warm;
@@ -82,8 +82,8 @@ pub mod policy;
 pub mod providers;
 pub mod quota;
 pub mod reactions;
-pub mod refusal_retry;
 pub mod refresh;
+pub mod refusal_retry;
 pub mod score;
 pub mod session_metrics;
 pub mod signals;
@@ -4067,7 +4067,11 @@ mod tests {
         let d = Router::choose(&inp, &reg, &none, &no_table(), 10);
         assert_eq!(d.model, local::FLEET_GPU_ROUTE_ID);
         assert_eq!(d.provider, local::PROVIDER_LOCAL);
-        assert!(d.rule_ids.iter().any(|r| r == "local:fleet_gpu"), "{:?}", d.rule_ids);
+        assert!(
+            d.rule_ids.iter().any(|r| r == "local:fleet_gpu"),
+            "{:?}",
+            d.rule_ids
+        );
 
         // Failover retry clears fleet_gpu_available -> routes to cloud immediately.
         inp.fleet_gpu_available = false;
@@ -4087,7 +4091,11 @@ mod tests {
         };
         let a = Router::choose(&adult_inp, &reg_local, &none, &no_table(), 10);
         assert_ne!(a.model, local::FLEET_GPU_ROUTE_ID);
-        assert!(a.rule_ids.iter().any(|r| r == "adult:local_only"), "{:?}", a.rule_ids);
+        assert!(
+            a.rule_ids.iter().any(|r| r == "adult:local_only"),
+            "{:?}",
+            a.rule_ids
+        );
     }
 }
 

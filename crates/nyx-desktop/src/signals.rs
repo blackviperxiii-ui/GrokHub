@@ -311,7 +311,11 @@ pub fn sleep_pc() -> Result<(), String> {
 
 #[cfg(unix)]
 fn run_ok(cmd: &str, args: &[&str]) -> Result<(), String> {
-    match nyx_core::proc_util::command(cmd).args(args).stdin(Stdio::null()).status() {
+    match nyx_core::proc_util::command(cmd)
+        .args(args)
+        .stdin(Stdio::null())
+        .status()
+    {
         Ok(s) if s.success() => Ok(()),
         Ok(_) => Err(format!("{cmd} refused to sleep the PC.")),
         Err(e) => Err(format!("Couldn't run {cmd}: {e}")),

@@ -527,12 +527,7 @@ pub fn mojeek_html_url(query: &str) -> String {
 
 /// Parse Mojeek result titles (`a.title` / https links).
 pub fn parse_mojeek_html(body: &str, max: usize) -> Vec<WebHit> {
-    parse_marked_https_results(
-        body,
-        max,
-        &["mojeek.com", "www.mojeek.com"],
-        Some("s"),
-    )
+    parse_marked_https_results(body, max, &["mojeek.com", "www.mojeek.com"], Some("s"))
 }
 
 /// Bing HTML (keyless).
@@ -613,10 +608,7 @@ pub fn public_searxng_html_url(base: &str, query: &str) -> String {
 
 /// Public instances tried when the free chain needs another whole-web index.
 /// Flaky by nature; a block is remembered like any other source.
-pub const PUBLIC_SEARXNG_BASES: &[&str] = &[
-    "https://searx.be",
-    "https://search.ononoki.org",
-];
+pub const PUBLIC_SEARXNG_BASES: &[&str] = &["https://searx.be", "https://search.ononoki.org"];
 
 /// Parse SearXNG HTML result articles (`article` / `result` with an https title).
 pub fn parse_searxng_html(body: &str, max: usize) -> Vec<WebHit> {
@@ -676,7 +668,10 @@ fn parse_marked_https_results(
         let Some(host) = crate::pulse::source_host(&href) else {
             continue;
         };
-        if skip_hosts.iter().any(|s| host == *s || host.ends_with(&format!(".{s}"))) {
+        if skip_hosts
+            .iter()
+            .any(|s| host == *s || host.ends_with(&format!(".{s}")))
+        {
             continue;
         }
         let title = one_line(&decode_entities(&strip_tags(title_raw)), 200);
@@ -687,13 +682,13 @@ fn parse_marked_https_results(
         let window = &window[..window.find("<a").unwrap_or(window.len())];
         let snippet = snippet_mark
             .and_then(|mark| {
-                let at = window.to_ascii_lowercase().find(&mark.to_ascii_lowercase())?;
+                let at = window
+                    .to_ascii_lowercase()
+                    .find(&mark.to_ascii_lowercase())?;
                 let after = &window[at..];
                 let gt = after.find('>')?;
                 let text = &after[gt + 1..];
-                let end = text
-                    .find('<')
-                    .unwrap_or(text.len().min(400));
+                let end = text.find('<').unwrap_or(text.len().min(400));
                 Some(one_line(&decode_entities(&strip_tags(&text[..end])), 400))
             })
             .unwrap_or_default();
@@ -2990,14 +2985,8 @@ mod tests {
         );
         assert_eq!(bing.len(), 1, "{bing:?}");
         assert_eq!(bing[0].url, "https://learn.microsoft.com/sound");
-        assert_eq!(
-            brave_html_url("q"),
-            "https://search.brave.com/search?q=q"
-        );
-        assert_eq!(
-            bing_html_url("q"),
-            "https://www.bing.com/search?q=q"
-        );
+        assert_eq!(brave_html_url("q"), "https://search.brave.com/search?q=q");
+        assert_eq!(bing_html_url("q"), "https://www.bing.com/search?q=q");
         assert_eq!(
             startpage_html_url("q"),
             "https://www.startpage.com/sp/search?query=q"

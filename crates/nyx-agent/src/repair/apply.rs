@@ -437,9 +437,7 @@ impl ApplyRun {
         loop {
             match run.next_action() {
                 Action::Gb {
-                    command,
-                    elevated,
-                    ..
+                    command, elevated, ..
                 } => {
                     if elevated {
                         let outcome = elevate(ctx.os, &command);

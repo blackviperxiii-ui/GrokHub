@@ -1472,7 +1472,8 @@ fn start_for_turn(
         coding,
         picture,
     });
-    let own_cpu = super::local_sidecar::secs_since_reply(now_ms).saturating_mul(1_000) < ls::OWN_CPU_QUIET_MS;
+    let own_cpu =
+        super::local_sidecar::secs_since_reply(now_ms).saturating_mul(1_000) < ls::OWN_CPU_QUIET_MS;
     let load = ls::Load::from_scale(&super::local_scale::scale_now(now_ms), own_cpu);
     let pressure = ls::pressure(&load);
     let wants_triage = ls::triage_wanted(classified, pressure, own == Own::NewTurn, picture);
@@ -1523,8 +1524,7 @@ fn try_fleet_gpu_streaming(
     on_delta: &mut dyn FnMut(&str),
 ) -> Result<TurnOutput, ClientError> {
     let mut last_err = "no eligible paired Fleet GPU host".to_string();
-    while let Some(peer) =
-        super::fleet_compute::best_fleet_gpu_at(super::local_sidecar::unix_ms())
+    while let Some(peer) = super::fleet_compute::best_fleet_gpu_at(super::local_sidecar::unix_ms())
     {
         if cancel.is_cancelled() {
             return Err(ClientError::Cancelled);
@@ -1559,8 +1559,7 @@ fn try_fleet_gpu_within(
 ) -> Result<TurnOutput, ClientError> {
     let mut last_err = "no eligible paired Fleet GPU host".to_string();
     let class = class_row(class).map(|r| r.class).unwrap_or(class);
-    while let Some(peer) =
-        super::fleet_compute::best_fleet_gpu_at(super::local_sidecar::unix_ms())
+    while let Some(peer) = super::fleet_compute::best_fleet_gpu_at(super::local_sidecar::unix_ms())
     {
         if cancel.is_cancelled() {
             return Err(ClientError::Cancelled);

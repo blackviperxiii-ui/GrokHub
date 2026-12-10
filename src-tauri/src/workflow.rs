@@ -89,10 +89,7 @@ fn template(config_dir: &Path, id: &str) -> Result<Template, String> {
 fn voice(config_dir: &Path) -> nyx_core::personality::Personality {
     let settings = crate::settings::load(config_dir);
     nyx_core::personality::gated(
-        nyx_core::personality::lookup(
-            &crate::personality::dir(config_dir),
-            &settings.personality,
-        ),
+        nyx_core::personality::lookup(&crate::personality::dir(config_dir), &settings.personality),
         settings.explicit_personalities,
     )
 }
@@ -100,12 +97,8 @@ fn voice(config_dir: &Path) -> nyx_core::personality::Personality {
 /// A Blocked workflow goes to Pulse's needs-you list, through the feed every
 /// failed run already uses.
 fn post_blocked(config_dir: &Path, id: &str, title: &str, text: &str, now: u64) {
-    let mut card = nyx_core::update_feed::automation_failed_card(
-        &format!("workflow:{id}"),
-        title,
-        text,
-        now,
-    );
+    let mut card =
+        nyx_core::update_feed::automation_failed_card(&format!("workflow:{id}"), title, text, now);
     card.action = Some(nyx_core::update_feed::UpdateAction::OpenWorkboard);
     let _ = crate::pulse::edit_cards(config_dir, &mut |cards| {
         usize::from(nyx_core::post_update(cards, card.clone()))

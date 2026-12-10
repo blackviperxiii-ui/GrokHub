@@ -556,11 +556,7 @@ pub(crate) fn check_fingerprint_with(
 
 fn read_cheap_fingerprint() -> HardwareFingerprint {
     let unified = cfg!(all(target_os = "macos", target_arch = "aarch64"));
-    let gpus = if unified {
-        Vec::new()
-    } else {
-        read_gpus().0
-    };
+    let gpus = if unified { Vec::new() } else { read_gpus().0 };
     HardwareFingerprint::from_gpus_ram(&gpus, ram_mb())
 }
 
@@ -584,8 +580,7 @@ impl Machine {
             .filter(|g| g.discrete() && g.vram_mb > 0)
             .collect();
         let main = discrete.iter().copied().max_by_key(|g| g.vram_mb);
-        let amd_windows = cfg!(windows)
-            && main.is_some_and(|g| g.vendor == lp::GpuVendor::Amd);
+        let amd_windows = cfg!(windows) && main.is_some_and(|g| g.vendor == lp::GpuVendor::Amd);
         Profile {
             gpus_vram_mb: discrete.iter().map(|g| g.vram_mb).collect(),
             unified: self.unified,
@@ -1315,8 +1310,8 @@ fn view_with(
     let bench = BenchCache::load_for(config_dir, &bench_machine_key(machine));
     let picker = picker(&p, &bench, found, &config);
     let live = local_live::snapshot(config_dir);
-    let loaded_catalog = local_sidecar::loaded()
-        .and_then(|l| nyx_agent::route::local_swap::catalog_for(&l.model));
+    let loaded_catalog =
+        local_sidecar::loaded().and_then(|l| nyx_agent::route::local_swap::catalog_for(&l.model));
     let forced_label = local_sidecar::preferred_label(config_dir);
     let forced_catalog = (!config.preferred_model.trim().is_empty())
         .then(|| config.preferred_model.trim())

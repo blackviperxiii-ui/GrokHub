@@ -229,10 +229,7 @@ pub fn run(op: Op, cx: &Ctx) -> Result<Applied, String> {
         }
         Op::Learned(rest) => {
             let _config = ConfigGuard::set(cx.config_dir);
-            notice(nyx_core::learn::view::run(
-                &rest,
-                nyx_core::now_ms(),
-            ))
+            notice(nyx_core::learn::view::run(&rest, nyx_core::now_ms()))
         }
         Op::Learn => {
             let _config = ConfigGuard::set(cx.config_dir);
@@ -269,10 +266,9 @@ pub fn run(op: Op, cx: &Ctx) -> Result<Applied, String> {
                 Some(r) if cx.code_session && r.source == crate::skills::Source::Chat => {
                     Err(format!("/{} is only available in Chat.", r.name))
                 }
-                Some(r) if r.removed => Err(format!(
-                    "{} was removed. Restore it in Skills.",
-                    r.name
-                )),
+                Some(r) if r.removed => {
+                    Err(format!("{} was removed. Restore it in Skills.", r.name))
+                }
                 Some(r) if r.on => Ok(Applied {
                     effect: Effect::Mode {
                         mode: "chat",
@@ -334,10 +330,9 @@ pub fn run(op: Op, cx: &Ctx) -> Result<Applied, String> {
                 Some(r) if cx.code_session && r.source == crate::skills::Source::Chat => {
                     Err(format!("/{} is only available in Chat.", r.name))
                 }
-                Some(r) if r.removed => Err(format!(
-                    "{} was removed. Restore it in Skills.",
-                    r.name
-                )),
+                Some(r) if r.removed => {
+                    Err(format!("{} was removed. Restore it in Skills.", r.name))
+                }
                 Some(r) if r.on => {
                     let slash = if r.trigger.trim().starts_with('/') {
                         r.trigger.trim().to_string()
@@ -568,8 +563,7 @@ fn health_text(config_dir: &Path) -> String {
     let failed: Vec<String> = automations
         .iter()
         .filter_map(|a| {
-            nyx_core::automation_health_line(a)
-                .map(|line| format!("Automation {}: {line}", a.name))
+            nyx_core::automation_health_line(a).map(|line| format!("Automation {}: {line}", a.name))
         })
         .collect();
     let input = nyx_core::health::HealthInput {

@@ -37,10 +37,30 @@ fn rules_sort_turns_into_the_six_classes_without_a_model() {
     let cases: &[(&str, &str, TaskClass, bool)] = &[
         ("chat:default", "hey", TaskClass::Casual, false),
         ("chat:default", "Thanks!", TaskClass::Casual, false),
-        ("chat:default", "good morning, how are you", TaskClass::Casual, false),
-        ("chat:default", "my cat is sick today", TaskClass::Casual, false),
-        ("chat:default", "what is the capital of France?", TaskClass::QuickQa, false),
-        ("chat:quick", "convert 5 miles to km", TaskClass::QuickQa, false),
+        (
+            "chat:default",
+            "good morning, how are you",
+            TaskClass::Casual,
+            false,
+        ),
+        (
+            "chat:default",
+            "my cat is sick today",
+            TaskClass::Casual,
+            false,
+        ),
+        (
+            "chat:default",
+            "what is the capital of France?",
+            TaskClass::QuickQa,
+            false,
+        ),
+        (
+            "chat:quick",
+            "convert 5 miles to km",
+            TaskClass::QuickQa,
+            false,
+        ),
         (
             "chat:default",
             "Please summarize this article about the new tax rules for me",
@@ -53,14 +73,24 @@ fn rules_sort_turns_into_the_six_classes_without_a_model() {
             TaskClass::Summarize,
             false,
         ),
-        ("code:multi-file", "add a retry to the uploader", TaskClass::Coding, false),
+        (
+            "code:multi-file",
+            "add a retry to the uploader",
+            TaskClass::Coding,
+            false,
+        ),
         (
             "chat:default",
             "why is this failing?\n```rust\nfn main() { let x: i32 = \"a\"; }\n```",
             TaskClass::Coding,
             false,
         ),
-        ("desktop:click", "open the settings window", TaskClass::Agentic, false),
+        (
+            "desktop:click",
+            "open the settings window",
+            TaskClass::Agentic,
+            false,
+        ),
         ("plan", "plan the launch", TaskClass::HardReasoning, false),
         (
             "chat:default",
@@ -130,17 +160,61 @@ fn a_long_message_without_cues_is_general_and_ambiguous() {
 #[test]
 fn pressure_reads_cpu_memory_battery_and_the_governor() {
     let cases: &[(Load, Pressure, &str)] = &[
-        (load(room(Some(10), 16_000, false)), Pressure::Idle, "free and plugged in"),
-        (load(room(Some(35), 16_000, false)), Pressure::Idle, "35% is still free"),
-        (load(room(Some(36), 16_000, false)), Pressure::Normal, "just over free"),
-        (load(room(Some(59), 16_000, false)), Pressure::Normal, "just under busy"),
-        (load(room(Some(60), 16_000, false)), Pressure::Busy, "a build running"),
-        (load(room(Some(89), 16_000, false)), Pressure::Busy, "just under starved"),
-        (load(room(Some(90), 16_000, false)), Pressure::Starved, "pinned CPU"),
-        (load(room(Some(10), 16_000, true)), Pressure::Busy, "on battery"),
-        (load(room(Some(10), 7_000, false)), Pressure::Busy, "7000 MB free, 5600 usable"),
-        (load(room(Some(10), 3_500, false)), Pressure::Starved, "3500 MB free, 2800 usable"),
-        (load(room(None, 16_000, false)), Pressure::Normal, "no CPU reading"),
+        (
+            load(room(Some(10), 16_000, false)),
+            Pressure::Idle,
+            "free and plugged in",
+        ),
+        (
+            load(room(Some(35), 16_000, false)),
+            Pressure::Idle,
+            "35% is still free",
+        ),
+        (
+            load(room(Some(36), 16_000, false)),
+            Pressure::Normal,
+            "just over free",
+        ),
+        (
+            load(room(Some(59), 16_000, false)),
+            Pressure::Normal,
+            "just under busy",
+        ),
+        (
+            load(room(Some(60), 16_000, false)),
+            Pressure::Busy,
+            "a build running",
+        ),
+        (
+            load(room(Some(89), 16_000, false)),
+            Pressure::Busy,
+            "just under starved",
+        ),
+        (
+            load(room(Some(90), 16_000, false)),
+            Pressure::Starved,
+            "pinned CPU",
+        ),
+        (
+            load(room(Some(10), 16_000, true)),
+            Pressure::Busy,
+            "on battery",
+        ),
+        (
+            load(room(Some(10), 7_000, false)),
+            Pressure::Busy,
+            "7000 MB free, 5600 usable",
+        ),
+        (
+            load(room(Some(10), 3_500, false)),
+            Pressure::Starved,
+            "3500 MB free, 2800 usable",
+        ),
+        (
+            load(room(None, 16_000, false)),
+            Pressure::Normal,
+            "no CPU reading",
+        ),
         (
             Load {
                 room: Some(room(Some(10), 16_000, false)),
@@ -244,9 +318,15 @@ fn message_kinds_follow_the_words() {
         ("thanks!", MessageKind::Closing),
         ("ok thank you", MessageKind::Closing),
         ("that's all for today", MessageKind::Closing),
-        ("thanks, can you also fix the second one?", MessageKind::Question),
+        (
+            "thanks, can you also fix the second one?",
+            MessageKind::Question,
+        ),
         ("who cares", MessageKind::Rhetorical),
-        ("why not just use a spreadsheet, right?", MessageKind::Rhetorical),
+        (
+            "why not just use a spreadsheet, right?",
+            MessageKind::Rhetorical,
+        ),
         ("what is the capital of France", MessageKind::Question),
         ("does it run on Windows", MessageKind::Question),
         ("I moved to a new flat last week", MessageKind::Statement),
@@ -306,7 +386,10 @@ fn a_repeated_message_is_a_retry_and_activity_counts_recent_turns() {
         "the opener was a statement"
     );
     let later = begin_turn(t0 + ACTIVE_WINDOW_MS + 60_000, "what is a cat?");
-    assert_eq!(later.recent_turns, 0, "older turns no longer count as activity");
+    assert_eq!(
+        later.recent_turns, 0,
+        "older turns no longer count as activity"
+    );
     assert!(!later.retry);
     let next = begin_turn(t0 + ACTIVE_WINDOW_MS + 61_000, "and a dog?");
     assert_eq!(next.last_kind, MessageKind::Question);
@@ -410,16 +493,25 @@ fn a_weak_answer_is_empty_cut_off_refused_given_up_tiny_or_a_loop() {
         ("what is a cat?", "I don't know."),
         ("what is a cat?", "I'm not sure what you mean by that."),
         (LONG_ASK, "Yes."),
-        ("tell me a story", "Once upon. Once upon. Once upon. Once upon. Once upon."),
+        (
+            "tell me a story",
+            "Once upon. Once upon. Once upon. Once upon. Once upon.",
+        ),
     ];
     for (ask, text) in weak {
         assert!(weak_answer(ask, &reply(text)), "{text:?}");
     }
     let mut cut = reply("");
     cut.out_of_budget = true;
-    assert!(weak_answer("anything", &cut), "the budget ran out with no answer");
     assert!(
-        weak_answer("anything", &reply("I'm sorry, but I can't help with that request.")),
+        weak_answer("anything", &cut),
+        "the budget ran out with no answer"
+    );
+    assert!(
+        weak_answer(
+            "anything",
+            &reply("I'm sorry, but I can't help with that request.")
+        ),
         "a refusal"
     );
 }
@@ -444,7 +536,10 @@ fn a_good_short_or_tool_calling_reply_is_not_weak() {
         has_calls: true,
         out_of_budget: false,
     };
-    assert!(!weak_answer(LONG_ASK, &step), "a tool step is not an answer");
+    assert!(
+        !weak_answer(LONG_ASK, &step),
+        "a tool step is not an answer"
+    );
     let long_unsure = format!("I don't know {}", "x".repeat(200));
     assert!(
         !weak_answer("q", &reply(&long_unsure)),
@@ -590,9 +685,17 @@ fn a_weak_answer_steps_a_light_start_up_and_says_why() {
         ambiguous: false,
     };
     let s = start_for(heavy, Pressure::Idle, false, true, 120, 9);
-    assert_eq!((s.tier, s.escalated, s.weak), (Tier::Heavy, false, false), "already at the top");
+    assert_eq!(
+        (s.tier, s.escalated, s.weak),
+        (Tier::Heavy, false, false),
+        "already at the top"
+    );
     let starved = start_for(casual, Pressure::Starved, false, true, 0, 9);
-    assert_eq!(starved.tier, Tier::Standard, "a starved machine stops at standard");
+    assert_eq!(
+        starved.tier,
+        Tier::Standard,
+        "a starved machine stops at standard"
+    );
 }
 
 #[test]
@@ -601,7 +704,10 @@ fn the_swap_back_wait_is_the_grace_window_shortened_by_live_pressure() {
         pressure,
         grace_secs,
         ..start_for(
-            Classified { class: TaskClass::Coding, ambiguous: false },
+            Classified {
+                class: TaskClass::Coding,
+                ambiguous: false,
+            },
             pressure,
             false,
             false,
@@ -615,7 +721,11 @@ fn the_swap_back_wait_is_the_grace_window_shortened_by_live_pressure() {
     assert_eq!(swap_back_after(&calm, Pressure::Busy), 120);
     assert_eq!(swap_back_after(&calm, Pressure::Starved), 0);
     let busy = start(Pressure::Busy, 120);
-    assert_eq!(swap_back_after(&busy, Pressure::Busy), 120, "already halved at the start");
+    assert_eq!(
+        swap_back_after(&busy, Pressure::Busy),
+        120,
+        "already halved at the start"
+    );
     assert_eq!(swap_back_after(&busy, Pressure::Idle), 120);
 }
 
@@ -626,30 +736,65 @@ fn quiet_hours_unload_an_idle_model_of_any_size_after_the_base_grace_window() {
     assert!(!quiet_unload_due(true, false, 0, 119), "inside the window");
     assert!(!quiet_unload_due(false, false, 0, 3_600), "quiet hours off");
     assert!(!quiet_unload_due(true, true, 0, 3_600), "kept loaded");
-    assert!(!quiet_unload_due(true, false, 1, 3_600), "a request is running");
+    assert!(
+        !quiet_unload_due(true, false, 1, 3_600),
+        "a request is running"
+    );
 }
 
 #[test]
 fn only_an_ambiguous_text_turn_with_room_is_worth_a_triage() {
-    let ambiguous = Classified { class: TaskClass::General, ambiguous: true };
-    let sure = Classified { class: TaskClass::General, ambiguous: false };
+    let ambiguous = Classified {
+        class: TaskClass::General,
+        ambiguous: true,
+    };
+    let sure = Classified {
+        class: TaskClass::General,
+        ambiguous: false,
+    };
     assert!(triage_wanted(ambiguous, Pressure::Idle, true, false));
     assert!(triage_wanted(ambiguous, Pressure::Normal, true, false));
     assert!(!triage_wanted(ambiguous, Pressure::Busy, true, false));
     assert!(!triage_wanted(ambiguous, Pressure::Starved, true, false));
-    assert!(!triage_wanted(ambiguous, Pressure::Idle, false, false), "a tool step");
-    assert!(!triage_wanted(ambiguous, Pressure::Idle, true, true), "a picture");
-    assert!(!triage_wanted(sure, Pressure::Idle, true, false), "the rules were sure");
+    assert!(
+        !triage_wanted(ambiguous, Pressure::Idle, false, false),
+        "a tool step"
+    );
+    assert!(
+        !triage_wanted(ambiguous, Pressure::Idle, true, true),
+        "a picture"
+    );
+    assert!(
+        !triage_wanted(sure, Pressure::Idle, true, false),
+        "the rules were sure"
+    );
 }
 
 #[test]
 fn triage_changes_the_class_only_with_an_answer() {
-    let c = Classified { class: TaskClass::General, ambiguous: true };
-    assert_eq!(after_triage(c, None), c, "no answer is the classifier's result");
+    let c = Classified {
+        class: TaskClass::General,
+        ambiguous: true,
+    };
+    assert_eq!(
+        after_triage(c, None),
+        c,
+        "no answer is the classifier's result"
+    );
     assert_eq!(
         after_triage(c, Some(TaskClass::Coding)),
-        Classified { class: TaskClass::Coding, ambiguous: true }
+        Classified {
+            class: TaskClass::Coding,
+            ambiguous: true
+        }
     );
-    let sure = Classified { class: TaskClass::Casual, ambiguous: false };
-    assert_eq!(after_triage(sure, Some(TaskClass::Coding)), sure, "a sure turn is never re-placed");
+    let sure = Classified {
+        class: TaskClass::Casual,
+        ambiguous: false,
+    };
+    assert_eq!(
+        after_triage(sure, Some(TaskClass::Coding)),
+        sure,
+        "a sure turn is never re-placed"
+    );
 }

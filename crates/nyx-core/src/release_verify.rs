@@ -13,10 +13,8 @@ use crate::Channel;
 /// Ordered GitHub repo slugs for release lookup. GrokHub is canonical today
 /// (first request succeeds before the rename). Nyx-Agent is the planned name;
 /// tried when the first name fails so installed copies keep updating.
-pub const RELEASE_REPO_SLUGS: &[&str] = &[
-    "blackviperxiii-ui/GrokHub",
-    "blackviperxiii-ui/Nyx-Agent",
-];
+pub const RELEASE_REPO_SLUGS: &[&str] =
+    &["blackviperxiii-ui/GrokHub", "blackviperxiii-ui/Nyx-Agent"];
 
 /// The newest full release on the live name (never a pre-release).
 pub const GITHUB_LATEST_API: &str =
@@ -524,10 +522,7 @@ mod tests {
     fn stable_asks_for_the_latest_release() {
         assert_eq!(
             RELEASE_REPO_SLUGS,
-            &[
-                "blackviperxiii-ui/GrokHub",
-                "blackviperxiii-ui/Nyx-Agent"
-            ]
+            &["blackviperxiii-ui/GrokHub", "blackviperxiii-ui/Nyx-Agent"]
         );
         assert_eq!(
             releases_api(Channel::Stable),

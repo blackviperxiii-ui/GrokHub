@@ -501,7 +501,10 @@ mod tests {
                     while j < bytes.len() && bytes[j] == b'#' {
                         j += 1;
                     }
-                    if j < bytes.len() && bytes[j] == b'"' && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_') {
+                    if j < bytes.len()
+                        && bytes[j] == b'"'
+                        && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_')
+                    {
                         raw_hashes = Some(j - (i + 1));
                         code_has_tokens = true;
                         i = j + 1;
@@ -574,7 +577,6 @@ mod tests {
             return false;
         };
         pos == 0
-            || !line.as_bytes()[pos - 1].is_ascii_alphanumeric()
-                && line.as_bytes()[pos - 1] != b'_'
+            || !line.as_bytes()[pos - 1].is_ascii_alphanumeric() && line.as_bytes()[pos - 1] != b'_'
     }
 }

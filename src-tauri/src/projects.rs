@@ -187,8 +187,8 @@ pub fn run_in(
         }
         Op::Folder(name) => {
             let id = nyx_core::uid("fold");
-            let i = nyx_core::create_folder(&mut nodes, &id, &name, None)
-                .map_err(str::to_string)?;
+            let i =
+                nyx_core::create_folder(&mut nodes, &id, &name, None).map_err(str::to_string)?;
             let label = nodes[i].name.clone();
             save(config_dir, &nodes)?;
             Ok(said(format!("Folder {label}")))
@@ -483,8 +483,8 @@ fn create_in(config_dir: &Path, name: &str, work_root: &str) -> Result<String, S
     let _edit = edit_lock();
     let mut nodes = load(config_dir)?;
     let id = nyx_core::uid("proj");
-    let i = nyx_core::create_project(&mut nodes, &id, name, None, work_root)
-        .map_err(str::to_string)?;
+    let i =
+        nyx_core::create_project(&mut nodes, &id, name, None, work_root).map_err(str::to_string)?;
     let dir = nodes[i].path.clone();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     save(config_dir, &nodes)?;

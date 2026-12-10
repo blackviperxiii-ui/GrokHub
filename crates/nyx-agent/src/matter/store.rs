@@ -58,11 +58,7 @@ pub fn os_backend() -> keyring_blob::OsBackend {
 }
 
 /// Store one fabric's small key blob in the keychain. Overwrites.
-pub fn put_fabric_key(
-    backend: &dyn Backend,
-    fabric_id: &str,
-    bytes: &[u8],
-) -> Result<(), String> {
+pub fn put_fabric_key(backend: &dyn Backend, fabric_id: &str, bytes: &[u8]) -> Result<(), String> {
     let account = fabric_account(fabric_id);
     let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes);
     keyring_blob::set(backend, &account, &b64)
@@ -77,8 +73,9 @@ pub fn get_fabric_key(
     match keyring_blob::get(backend, &account)? {
         None => Ok(None),
         Some(b64) => {
-            let raw = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64.trim())
-                .map_err(|e| format!("Matter fabric key decode: {e}"))?;
+            let raw =
+                base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64.trim())
+                    .map_err(|e| format!("Matter fabric key decode: {e}"))?;
             Ok(Some(Zeroizing::new(raw)))
         }
     }
@@ -197,11 +194,7 @@ pub fn storage_get(
 }
 
 /// Apply a sidecar `storage.delete`.
-pub fn storage_delete(
-    config_dir: &Path,
-    backend: &dyn Backend,
-    key: &str,
-) -> Result<(), String> {
+pub fn storage_delete(config_dir: &Path, backend: &dyn Backend, key: &str) -> Result<(), String> {
     match classify_key(key) {
         StorageKey::FabricKey { fabric_id } => delete_fabric_key(backend, &fabric_id),
         StorageKey::State { name } => {

@@ -53,7 +53,9 @@ fn shell_strings_take_the_name_from_brand_json() {
             continue;
         }
         let src = std::fs::read_to_string(&path).expect("read");
-        let shipped = src.find("#[cfg(test)]").map_or(src.as_str(), |at| &src[..at]);
+        let shipped = src
+            .find("#[cfg(test)]")
+            .map_or(src.as_str(), |at| &src[..at]);
         for name in ["GrokHub", nyx_core::brand::product_name()] {
             for line in names_in_literals(shipped, name) {
                 hits.push(format!("{file}: {line}"));

@@ -193,12 +193,7 @@ pub fn game_source(rail: &Rail, game: &str, source: &str) -> Result<(ModGame, So
         .games
         .iter()
         .find(|g| g.entry.id == game)
-        .ok_or_else(|| {
-            format!(
-                "{} doesn't mod that game.",
-                nyx_core::brand::product_name()
-            )
-        })?;
+        .ok_or_else(|| format!("{} doesn't mod that game.", nyx_core::brand::product_name()))?;
     let s = Source::from_id(source)
         .filter(|s| g.entry.sources.contains(s))
         .ok_or_else(|| format!("{} isn't a source for {}.", source, g.entry.name))?;

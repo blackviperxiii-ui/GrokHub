@@ -250,7 +250,12 @@ pub fn auto_route(_ask: &str, ctx: &AutoCtx<'_>) -> AutoDecision {
     // 0. Weak paired client PC (`T0`/`T1` or `DeviceProfile::low_end()`) borrows
     //    an online `T2+` Fleet host GPU over pinned TLS (`local:fleet_gpu`)
     //    without loading any local GPU model on this client.
-    if ctx.weak_client && (!ctx.big_or_multi_step || ctx.local_first || ctx.connectivity == NetState::Offline || ctx.online_candidates.is_empty()) {
+    if ctx.weak_client
+        && (!ctx.big_or_multi_step
+            || ctx.local_first
+            || ctx.connectivity == NetState::Offline
+            || ctx.online_candidates.is_empty())
+    {
         if let Some(fg) = ctx.fleet_gpu.as_ref() {
             return AutoDecision {
                 target: AutoTarget::Local {

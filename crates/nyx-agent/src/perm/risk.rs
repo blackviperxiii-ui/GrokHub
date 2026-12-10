@@ -88,8 +88,8 @@ const GIT_UNSAFE_OPTIONS: &[&str] = &[
 ];
 
 const READONLY_HEADS: &[&str] = &[
-    "ls", "dir", "cat", "pwd", "whoami", "uptime", "ps", "head", "tail", "wc", "tr", "cut",
-    "grep", "query",
+    "ls", "dir", "cat", "pwd", "whoami", "uptime", "ps", "head", "tail", "wc", "tr", "cut", "grep",
+    "query",
 ];
 
 const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "fish"];

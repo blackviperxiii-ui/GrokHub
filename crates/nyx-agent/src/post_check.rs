@@ -2015,11 +2015,7 @@ pub fn capability_refusal_note(offered: &[String], index: &str) -> String {
 
 /// Like [`unread_data`]: one finding when a capability refusal has a tool or
 /// route, and is not a hard-limit refusal. The detail is the cabin note.
-pub fn capability_refusal_finding(
-    reply: &str,
-    offered: &[String],
-    index: &str,
-) -> Option<Finding> {
+pub fn capability_refusal_finding(reply: &str, offered: &[String], index: &str) -> Option<Finding> {
     if !capability_refusal(reply)
         || hard_limit_refusal(reply)
         || !tool_route_existed(offered, index)
@@ -2617,15 +2613,14 @@ mod tests {
     #[test]
     fn a_capability_refusal_with_a_tool_is_a_finding() {
         let offered = vec!["run_terminal_command".into()];
-        let found = capability_refusal_finding(
-            "I can't access your machine from here.",
-            &offered,
-            "",
-        )
-        .expect("refusal with shell offered");
+        let found =
+            capability_refusal_finding("I can't access your machine from here.", &offered, "")
+                .expect("refusal with shell offered");
         assert_eq!(found.kind, CAPABILITY_REFUSAL);
         assert!(found.detail.contains(CAPABILITY_REFUSAL_NOTE_LEAD));
-        assert!(found.detail.contains("already offered: run_terminal_command"));
+        assert!(found
+            .detail
+            .contains("already offered: run_terminal_command"));
         assert!(found.detail.contains("load_tool_schema"));
     }
 
@@ -2656,12 +2651,10 @@ mod tests {
             "",
         )
         .is_none());
-        assert!(capability_refusal_finding(
-            "I can't access your machine from here.",
-            &[],
-            "",
-        )
-        .is_none());
+        assert!(
+            capability_refusal_finding("I can't access your machine from here.", &[], "",)
+                .is_none()
+        );
         assert!(capability_refusal_finding("Here is the result.", &offered, "").is_none());
         assert!(capability_refusal("not available in this chat"));
         assert!(capability_refusal("I cannot reach that path"));
