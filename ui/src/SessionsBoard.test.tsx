@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { SessionsBoardPage } from "./api";
@@ -146,7 +146,7 @@ describe("SessionsBoard", () => {
     expect(document.activeElement).toBe(input);
   });
 
-  it("shows a loading skeleton before first load and shared error card with Try again on failure", async () => {
+  it("shows a loading status before first load and shared error card with Try again on failure", async () => {
     let resolveFirst: (v: SessionsBoardPage) => void = () => {};
     api.getSessionsBoard.mockImplementationOnce(
       () => new Promise<SessionsBoardPage>((resolve) => (resolveFirst = resolve)),
@@ -276,21 +276,23 @@ describe("SessionsBoard", () => {
       await user.click(screen.getByRole("button", { name: "Involving me" }));
       await screen.findByRole("region", { name: "Filtered Working" });
 
-      resolvePollFetch(
-        page({
-          filter: "everyone",
-          columns: [
-            {
-              id: "working",
-              label: "Stale Poll Working",
-              rule: "running",
-              fallback: false,
-              tiles: [],
-            },
-          ],
-        }),
-      );
-      await Promise.resolve();
+      await act(async () => {
+        resolvePollFetch(
+          page({
+            filter: "everyone",
+            columns: [
+              {
+                id: "working",
+                label: "Stale Poll Working",
+                rule: "running",
+                fallback: false,
+                tiles: [],
+              },
+            ],
+          }),
+        );
+        await vi.advanceTimersByTimeAsync(20);
+      });
       expect(screen.queryByRole("region", { name: "Stale Poll Working" })).toBeNull();
       expect(screen.getByRole("region", { name: "Filtered Working" })).toBeInTheDocument();
     } finally {
