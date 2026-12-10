@@ -13,7 +13,7 @@
 //! - macOS: `ioreg` idle time. Games, fullscreen and GPU aren't read.
 
 #[cfg(unix)]
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 /// Seconds since the last keyboard or mouse input.
 pub fn idle_secs() -> Option<u64> {

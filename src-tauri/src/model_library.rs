@@ -780,7 +780,7 @@ enum Halt {
     /// The user paused or cancelled it, so the queue stops.
     Stop(String),
     /// It failed: the reason goes on its row and the queue goes on.
-    Failed(RowError),
+    Failed(Box<RowError>),
 }
 
 /// Record how `m` ended. A failure stays on that model's row and the rest
@@ -803,7 +803,7 @@ fn settle(s: &mut State, m: &'static LocalModel, end: Result<String, Halt>) {
             } else {
                 s.message = Some(format!("{} didn't download. Its row says why.", m.name));
             }
-            s.errors.insert(m.id, e);
+            s.errors.insert(m.id, *e);
         }
     }
 }
@@ -877,7 +877,7 @@ fn fetch_one_inner(
     let need = md::space_needed_mb(&dir, m);
     if let Some(free) = crate::local_ai::free_disk_mb(&crate::local_ai::existing(&dir)) {
         if free < need {
-            return Err(Halt::Failed(lib::space_error(m, free, need)));
+            return Err(Halt::Failed(Box::new(lib::space_error(m, free, need))));
         }
     }
     let ctl = Arc::new(Control::default());
@@ -969,7 +969,7 @@ fn fetch_one_inner(
                             if alt_err.not_safe {
                                 s.unsafe_skipped.insert(verified.id);
                             }
-                            s.errors.insert(verified.id, alt_err);
+                            s.errors.insert(verified.id, *alt_err);
                         }
                     }
                 }
@@ -980,7 +980,7 @@ fn fetch_one_inner(
                 .unwrap_or_else(|_| vec![m.id]);
             e.alternative = suggested_alternative_for_pc(config_dir, m, &latest_skipped);
         }
-        return Err(Halt::Failed(e));
+        return Err(Halt::Failed(Box::new(e)));
     }
     match out {
         Outcome::Paused { done } => Err(Halt::Stop(format!(
@@ -1509,7 +1509,7 @@ mod tests {
         settle(
             &mut s,
             mid,
-            Err(Halt::Failed(lib::space_error(mid, 1_024, 9_000))),
+            Err(Halt::Failed(Box::new(lib::space_error(mid, 1_024, 9_000)))),
         );
         // The next model still downloads.
         assert_eq!(

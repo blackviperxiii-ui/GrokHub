@@ -940,7 +940,7 @@ fn bash(
     command: &str,
     plan: Option<&crate::sandbox::Plan>,
 ) -> Result<std::process::Command, String> {
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
 
     let argv = ["bash", "--noprofile", "--norc", "-c", command];
     let boxed = plan.and_then(|p| p.container.as_ref());
@@ -1604,7 +1604,7 @@ pub(crate) fn run_hook_command(
 ) -> Result<HookProc, String> {
     use std::io::Write;
     use std::os::unix::process::CommandExt;
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
 
     let (program, args) = hook_argv(command, source_dir);
     let mut cmd = nyx_core::proc_util::command(&program);
