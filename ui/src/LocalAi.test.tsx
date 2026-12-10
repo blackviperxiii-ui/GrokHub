@@ -1363,4 +1363,101 @@ describe("LocalAi", () => {
     modelLoadEvent({ phase: "idle", model: "", label: "" });
     expect(modelLoadDeliveries.count).toBe(1);
   });
+
+  it("guards Local AI action buttons against double-clicks and renders feedback beside each control", async () => {
+    const base = PROFILES["16 GB GPU"];
+    api.getLocalAi.mockResolvedValue({
+      ...base,
+      engine: { ...base.engine, state: "missing", button: "Get engine" },
+      draftOffer: GEMMA_OFFER,
+      running: { ...base.running, loaded: true, keptLoaded: false, dynamic: false },
+    });
+
+    let resolveKeep: (v: LocalAiView) => void = () => {};
+    api.setLocalKeepLoaded.mockImplementationOnce(
+      () => new Promise<LocalAiView>((resolve) => (resolveKeep = resolve)),
+    );
+    let resolveDyn: (v: LocalAiView) => void = () => {};
+    api.setLocalDynamic.mockImplementationOnce(
+      () => new Promise<LocalAiView>((resolve) => (resolveDyn = resolve)),
+    );
+    let resolveUnload: (v: LocalAiView) => void = () => {};
+    api.unloadLocalModel.mockImplementationOnce(
+      () => new Promise<LocalAiView>((resolve) => (resolveUnload = resolve)),
+    );
+    let resolveUse: (v: LocalAiView) => void = () => {};
+    api.setLocalUse.mockImplementationOnce(
+      () => new Promise<LocalAiView>((resolve) => (resolveUse = resolve)),
+    );
+    let resolveTidy: (v: LocalAiView) => void = () => {};
+    api.setPromptTidy.mockImplementationOnce(
+      () => new Promise<LocalAiView>((resolve) => (resolveTidy = resolve)),
+    );
+    let resolveEngine: (v: LocalAiView["engine"]) => void = () => {};
+    api.startLocalEngineDownload.mockImplementationOnce(
+      () => new Promise<LocalAiView["engine"]>((resolve) => (resolveEngine = resolve)),
+    );
+    let resolveDraft: () => void = () => {};
+    api.startLocalDrafterDownload.mockImplementationOnce(
+      () => new Promise<void>((resolve) => (resolveDraft = resolve)),
+    );
+
+    render(<LocalAi />);
+    await screen.findByRole("button", { name: "Keep loaded" });
+
+    // Double-click Keep loaded -> 1 call, confirmation rendered inside Running now.
+    await userEvent.dblClick(screen.getByRole("button", { name: "Keep loaded" }));
+    expect(api.setLocalKeepLoaded).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("button", { name: "Keep loaded" })).toBeDisabled();
+    resolveKeep({ ...base, running: { ...base.running, loaded: true, keptLoaded: true, dynamic: false } });
+    const runningGroup = screen.getByLabelText("Running now");
+    expect(
+      await within(runningGroup).findByText("Model will stay loaded."),
+    ).toBeInTheDocument();
+
+    // Double-click Dynamic & Unload now -> 1 call each.
+    await userEvent.dblClick(screen.getByRole("button", { name: "Turn on Dynamic" }));
+    expect(api.setLocalDynamic).toHaveBeenCalledTimes(1);
+    resolveDyn({ ...base, running: { ...base.running, loaded: true, dynamic: true } });
+    expect(
+      await within(runningGroup).findByText("Dynamic is on: each task gets the model best at it."),
+    ).toBeInTheDocument();
+
+    await userEvent.dblClick(screen.getByRole("button", { name: "Unload now" }));
+    expect(api.unloadLocalModel).toHaveBeenCalledTimes(1);
+    resolveUnload({ ...base, running: { ...base.running, loaded: false } });
+    expect(
+      await within(runningGroup).findByText("Unloaded the model. It loads again with the next reply."),
+    ).toBeInTheDocument();
+
+    // Double-click Typo tidy -> 1 call, status inside Typo tidy group.
+    const tidyGroup = screen.getByRole("group", { name: "Typo tidy" });
+    await userEvent.dblClick(within(tidyGroup).getByRole("switch"));
+    expect(api.setPromptTidy).toHaveBeenCalledTimes(1);
+    resolveTidy({ ...base, tidy: { ...base.tidy, on: true } });
+    expect(
+      await within(tidyGroup).findByText("Typo tidy is on: the on-device model fixes typos while it's loaded."),
+    ).toBeInTheDocument();
+
+    // Double-click Use Local AI -> 1 call, status inside Use Local AI group.
+    const useGroup = screen.getByRole("group", { name: "Use Local AI" });
+    await userEvent.dblClick(within(useGroup).getByRole("switch"));
+    expect(api.setLocalUse).toHaveBeenCalledTimes(1);
+    resolveUse({ ...base, localUse: { ...base.localUse, on: false } });
+    expect(
+      await within(useGroup).findByText("Local AI is off: nothing runs on the on-device model."),
+    ).toBeInTheDocument();
+
+    // Double-click Get engine & Install draft -> 1 call each.
+    await userEvent.dblClick(screen.getByRole("button", { name: "Get engine" }));
+    expect(api.startLocalEngineDownload).toHaveBeenCalledTimes(1);
+    resolveEngine({ ...base.engine, state: "downloading", button: "Cancel" });
+    await screen.findByRole("button", { name: "Cancel" });
+
+    await screen.findByText("Advanced");
+    await userEvent.click(screen.getByText("Advanced"));
+    await userEvent.dblClick(screen.getByRole("button", { name: GEMMA_OFFER.button }));
+    expect(api.startLocalDrafterDownload).toHaveBeenCalledTimes(1);
+    resolveDraft();
+  });
 });
