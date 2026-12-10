@@ -2695,7 +2695,7 @@ mod tests {
         );
         assert_eq!(ranges[0].0, "zw-00001-of-00002.gguf");
         assert!(
-            ranges[0].2 < (PREFLIGHT_CHUNKS[0] as u64) && (ranges[0].2 as usize) >= kv_end,
+            ranges[0].2 < PREFLIGHT_CHUNKS[0] && (ranges[0].2 as usize) >= kv_end,
             "fetched range {}..={} must stay within first header range",
             ranges[0].1,
             ranges[0].2
@@ -2908,7 +2908,7 @@ mod tests {
         srv.body = b"not the pinned bytes!!".to_vec();
         let out = download(&dir, &model(), &srv, &Control::default(), &mut |_| {});
         assert_eq!(out, Outcome::BadChecksum);
-        assert_eq!(dir.join("test.gguf").exists(), false);
+        assert!(!dir.join("test.gguf").exists());
         assert_eq!(partial_bytes(&dir, &model()), None);
         assert_eq!(installed(&dir), None);
         let _ = fs::remove_dir_all(dir);

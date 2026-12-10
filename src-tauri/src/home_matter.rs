@@ -93,6 +93,8 @@ impl LiveMatter {
     }
 }
 
+const NOT_RUNNING: &str = "The Matter controller isn't running.";
+
 impl MatterOps for LiveMatter {
     fn invoke(
         &self,
@@ -103,7 +105,7 @@ impl MatterOps for LiveMatter {
         args: &Value,
     ) -> Result<String, String> {
         let mut guard = self.client_mut()?;
-        let client = guard.as_mut().expect("client just set");
+        let client = guard.as_mut().ok_or(NOT_RUNNING)?;
         client
             .invoke(node, endpoint, cluster, command, args.clone())
             .map(|v| v.to_string())
@@ -112,7 +114,7 @@ impl MatterOps for LiveMatter {
 
     fn read(&self, node: &str, endpoint: u32, cluster: &str, attr: &str) -> Result<Value, String> {
         let mut guard = self.client_mut()?;
-        let client = guard.as_mut().expect("client just set");
+        let client = guard.as_mut().ok_or(NOT_RUNNING)?;
         client
             .read(node, endpoint, cluster, attr)
             .map_err(|e: MatterError| e.to_string())
@@ -123,7 +125,10 @@ impl MatterOps for LiveMatter {
             code: "error".into(),
             message,
         })?;
-        let client = guard.as_mut().expect("client just set");
+        let client = guard.as_mut().ok_or_else(|| MatterCommissionError {
+            code: "error".into(),
+            message: NOT_RUNNING.into(),
+        })?;
         client.commission(code).map_err(|e| MatterCommissionError {
             code: e.code,
             message: e.message,

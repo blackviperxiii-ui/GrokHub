@@ -122,13 +122,14 @@ fn view_from_parts(
     }
 }
 
+/// Unit tests stay hermetic: no live mDNS window.
+#[cfg(test)]
 fn browse_lan() -> (LanScan, String) {
-    // Unit tests stay hermetic: no live mDNS window.
-    #[cfg(test)]
-    {
-        return (LanScan::default(), String::new());
-    }
-    #[cfg(not(test))]
+    (LanScan::default(), String::new())
+}
+
+#[cfg(not(test))]
+fn browse_lan() -> (LanScan, String) {
     match home_lan::scan(home_lan::DEFAULT_SCAN_WINDOW) {
         Ok(scan) => (scan, String::new()),
         Err(e) => (LanScan::default(), format!("Couldn't browse the LAN: {e}")),

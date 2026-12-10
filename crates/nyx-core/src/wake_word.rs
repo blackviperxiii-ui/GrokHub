@@ -1191,19 +1191,16 @@ mod tests {
         let mut captured: Option<Vec<i16>> = None;
         let mut action = None;
         for block in speech.chunks(1600) {
-            match gate.push_16k_mono(&mut listen, block, |audio| {
+            if let WakeGateStep::Action {
+                action: a,
+                audio_len,
+            } = gate.push_16k_mono(&mut listen, block, |audio| {
                 captured = Some(audio.to_vec());
                 Some("hey loadout".to_string())
             }) {
-                WakeGateStep::Action {
-                    action: a,
-                    audio_len,
-                } => {
-                    assert!(audio_len >= PRE_ROLL_SAMPLES);
-                    action = Some(a);
-                    break;
-                }
-                _ => {}
+                assert!(audio_len >= PRE_ROLL_SAMPLES);
+                action = Some(a);
+                break;
             }
         }
         let captured = captured.expect("KWS ran on voiced onset");

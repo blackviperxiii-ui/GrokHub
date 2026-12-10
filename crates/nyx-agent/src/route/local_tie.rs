@@ -137,7 +137,7 @@ mod imp {
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
     use std::time::{Duration, Instant};
 
     const HELPER_ENV: &str = "GROKHUB_TIE_HELPER";

@@ -178,7 +178,7 @@ fn kwin_outcome(found: Option<bool>, title: &str) -> Result<(), String> {
 #[cfg(target_os = "linux")]
 mod linux {
     use std::path::{Path, PathBuf};
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
     use std::time::{Duration, Instant};
 
     use nyx_core::desktop_mcp::{DesktopWindows, WindowGeom, APPS_MSG, GEOMETRY_MSG, TRASH_MSG};
