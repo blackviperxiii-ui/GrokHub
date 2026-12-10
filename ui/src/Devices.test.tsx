@@ -1,4 +1,4 @@
-import { act, cleanup, render, screen, within } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Companions, Devices as Shape, FleetLink, FleetServiceView, HubJoin, Share } from "./api";
@@ -611,7 +611,8 @@ describe("Devices", () => {
     const execMock = vi.fn(() => true);
     Object.defineProperty(document, "execCommand", { value: execMock, configurable: true });
     await userEvent.click(within(shareCard).getByRole("button", { name: "Copy address" }));
-    expect(execMock).toHaveBeenCalledWith("copy");
+    // The fallback first tries the Tauri clipboard plugin, a dynamic import, so it lands a moment later.
+    await waitFor(() => expect(execMock).toHaveBeenCalledWith("copy"));
 
     // Failure: when both clipboard API and execCommand fail, shows Couldn't copy.
     execMock.mockReturnValue(false);
