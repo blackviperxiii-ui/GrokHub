@@ -36,6 +36,8 @@ const api = vi.hoisted(() => ({
     vi.fn<(id: string, playbook: string, name: string) => Promise<BoardWork>>(),
   workboardRecur: vi.fn<(id: string, choice: number) => Promise<BoardPage>>(),
   workboardSay: vi.fn(),
+  workflowAttach: vi.fn(),
+  workflowTemplates: vi.fn(),
   sendChat: vi.fn(),
   cancelChat: vi.fn(),
   loadChat: vi.fn(),
@@ -316,6 +318,42 @@ describe("Workboard", () => {
     ).toBeVisible();
     expect(screen.getByLabelText("Card title")).toHaveValue("");
     expect(statusNote()).toHaveTextContent("Added to Todo.");
+  });
+
+  it("offers Attach again when the workflow fails after the add, and never adds twice", async () => {
+    const mine = card({ id: "w-9", title: "Fix the build" });
+    const other = card({ id: "w-8", title: "From the browser" });
+    const added = { ...board({ todo: [other, mine] }), added: "w-9" };
+    api.getWorkboard.mockResolvedValue(board({ todo: [other, mine] }));
+    api.workboardAdd.mockResolvedValue(added);
+    api.workflowTemplates.mockResolvedValue([
+      { id: "code-change", name: "Code change", summary: "", vars: [], steps: [] },
+    ]);
+    api.workflowAttach.mockRejectedValueOnce("The workflow file is busy.");
+    api.workflowAttach.mockResolvedValueOnce({});
+    render(<Workboard onWork={() => {}} />);
+
+    await userEvent.type(screen.getByLabelText("Card title"), "Fix the build");
+    await userEvent.click(screen.getByRole("button", { name: "Add a workflow" }));
+    await userEvent.selectOptions(
+      await screen.findByRole("combobox", { name: "Workflow" }),
+      "code-change",
+    );
+    await userEvent.click(screen.getByRole("button", { name: "Add card" }));
+
+    expect(statusNote()).toHaveTextContent(
+      "Added the card, but its workflow didn't start: The workflow file is busy.",
+    );
+    expect(screen.getByLabelText("Card title")).toHaveValue("");
+    await userEvent.click(screen.getByRole("button", { name: "Attach again" }));
+
+    expect(api.workboardAdd).toHaveBeenCalledTimes(1);
+    expect(api.workflowAttach.mock.calls).toEqual([
+      ["w-9", "code-change", {}],
+      ["w-9", "code-change", {}],
+    ]);
+    expect(statusNote()).toHaveTextContent("Workflow attached.");
+    expect(screen.queryByRole("button", { name: "Attach again" })).toBeNull();
   });
 
   it("drags a card from Todo onto a Doing card by pointer and lands above it", async () => {
