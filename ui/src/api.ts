@@ -6595,6 +6595,17 @@ export function codeFilesList(path: string, offset?: number, limit?: number): Pr
   });
 }
 
+/** The project's files for quick open, cut short when `truncated` is true. */
+export interface CodeFileWalk {
+  files: CodeFileEntry[];
+  truncated: boolean;
+}
+
+/** Every file of the project, without installed packages, build output or gitignored paths (desktop app only). */
+export function codeFilesWalk(): Promise<CodeFileWalk> {
+  return invoke<CodeFileWalk>("code_files_walk");
+}
+
 /** A text file of the project, for the editor (desktop app only). */
 export function codeFileRead(path: string): Promise<CodeFileText> {
   return invoke<CodeFileText>("code_file_read", { path });

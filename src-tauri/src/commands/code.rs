@@ -705,6 +705,16 @@ pub(crate) async fn code_files_list(
     .await?
 }
 
+/// Code tab quick open: the project's files, without installed packages,
+/// build output or gitignored paths, cut at `code_files::WALK_MAX`.
+#[tauri::command]
+pub(crate) async fn code_files_walk(
+    state: State<'_, ShellState>,
+) -> Result<code_files::FileWalk, String> {
+    let dir = workspace(&state);
+    off_main(move || code_files::walk(&dir, code_files::WALK_MAX)).await?
+}
+
 /// Code tab editor: open a text file of the project.
 #[tauri::command]
 pub(crate) async fn code_file_read(

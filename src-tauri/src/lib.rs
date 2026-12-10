@@ -7470,6 +7470,7 @@ pub fn run() {
             commands::code::code_deploy_save,
             commands::code::code_deploy_run,
             commands::code::code_files_list,
+            commands::code::code_files_walk,
             commands::code::code_file_read,
             commands::code::code_file_write,
             commands::code::code_term_open,

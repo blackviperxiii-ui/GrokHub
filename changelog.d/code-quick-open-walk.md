@@ -1,0 +1,1 @@
+- Code tab: Quick open now finds deep project files such as `src/features/...` by walking the project once in the backend, skipping `node_modules`, `target`, `dist`, `build`, `.venv`, `__pycache__`, `.next` and gitignored paths, and says "Showing the first N files" when the list is cut short.
