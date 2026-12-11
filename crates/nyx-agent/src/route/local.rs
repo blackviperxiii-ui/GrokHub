@@ -502,7 +502,7 @@ pub fn no_runtime_msg() -> String {
     }
     if production_assets_present() {
         if !toggle_on() {
-            return "Use Local AI on this computer is turned off in Settings.".into();
+            return LOCAL_OFF_MSG.into();
         }
         if super::local_gov::paused() {
             return format!(
@@ -514,7 +514,7 @@ pub fn no_runtime_msg() -> String {
             return format!("{START_FAILED_HEAD}{}.", why.trim().trim_end_matches('.'));
         }
         if super::local_sidecar::stop_pending() {
-            return "The on-device model is unloading right now. Try again in a moment.".into();
+            return UNLOADING_MSG.into();
         }
         return format!(
             "{START_FAILED_HEAD}the local server isn't running yet. It tries again on your next message."
@@ -525,6 +525,18 @@ pub fn no_runtime_msg() -> String {
 
 /// How [`no_runtime_msg`] starts when the files are there but didn't start.
 pub const START_FAILED_HEAD: &str = "The model is on this computer, but it didn't start: ";
+const LOCAL_OFF_MSG: &str = "Use Local AI on this computer is turned off in Settings.";
+const UNLOADING_MSG: &str = "The on-device model is unloading right now. Try again in a moment.";
+
+/// `error` is a local turn's refusal before it reached the server
+/// ([`no_runtime_msg`] or a pause). The registry doesn't count it toward
+/// quarantine: a start that failed, even on memory, is the local start path's
+/// to retry and report, and the model never answered.
+pub fn never_reached_server(error: &str) -> bool {
+    error.starts_with(START_FAILED_HEAD)
+        || error.starts_with(LOCAL_PAUSED_MSG)
+        || [NO_RUNTIME_MSG, LOCAL_OFF_MSG, UNLOADING_MSG].contains(&error)
+}
 
 /// The files are on disk but the last start failed: why, for the chat.
 pub fn start_failure() -> Option<String> {

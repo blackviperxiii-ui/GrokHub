@@ -1223,6 +1223,37 @@ fn set_preferred_clears_error_when_deferred_on_busy_reply_and_surfaces_mismatch(
 }
 
 #[test]
+fn picking_a_model_turns_dynamic_off_and_auto_turns_it_on_across_a_relaunch() {
+    let dir = test_dir("preferred-sets-dynamic");
+    let other = test_dir("preferred-sets-dynamic-other");
+    let routing = |d: &Path| -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(d.join("local_routing.json")).unwrap())
+            .unwrap()
+    };
+    // Reading another folder drops the cached value, as a relaunch does.
+    let relaunched = |d: &Path| {
+        nyx_agent::route::local_task::dynamic(&other);
+        nyx_agent::route::local_task::dynamic(d)
+    };
+    let loaded = |_: &Path| Ok(local_sidecar::PreferredEnsure::Loaded);
+
+    let picked = set_preferred_with(&dir, "qwen3.8-flash-next", loaded, view_isolated)
+        .expect("pick by hand");
+    assert!(!picked.running.dynamic);
+    assert_eq!(routing(&dir), serde_json::json!({ "dynamic": false }));
+    assert!(!relaunched(&dir));
+
+    let auto = set_preferred_with(&dir, "", loaded, view_isolated).expect("auto");
+    assert!(auto.running.dynamic);
+    assert_eq!(routing(&dir), serde_json::json!({ "dynamic": true }));
+    assert!(relaunched(&dir));
+
+    local_sidecar::clear_paths_cache();
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(other);
+}
+
+#[test]
 fn a_measured_speed_shows_one_decimal() {
     let p = machine(vec![gpu("RTX 4090", 24_576)], 65_536).profile();
     let m = ls::local_models().iter().find(|m| m.is_chat()).unwrap();
