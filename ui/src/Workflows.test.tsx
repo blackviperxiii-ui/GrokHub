@@ -346,4 +346,90 @@ describe("Workflows", () => {
     expect(await box.findByText("Couldn't read that file. Try opening it again.")).toBeVisible();
     expect(api.previewWorkflowImport).not.toHaveBeenCalled();
   });
+
+  it("asks before removing a custom workflow, keeps it on Keep, and restores the exact template on Undo", async () => {
+    const custom: WorkflowDef = {
+      ...APP_UPDATE,
+      id: "custom-deploy",
+      name: "Custom deploy",
+    };
+    const withCustom: WorkflowLibrary = {
+      rows: [{ template: custom, source: "yours" }, ...LIBRARY.rows],
+      problems: [],
+    };
+    api.getWorkflowLibrary.mockResolvedValue(withCustom);
+    api.resetWorkflow.mockResolvedValue(LIBRARY);
+    api.saveWorkflow.mockResolvedValue(withCustom);
+
+    render(<Workflows />);
+    await screen.findByRole("list", { name: "All workflows" });
+
+    // First click opens confirmation naming the workflow without deleting anything.
+    await userEvent.click(card("Custom deploy").getByRole("button", { name: "Remove" }));
+    expect(api.resetWorkflow).toHaveBeenCalledTimes(0);
+    const confirmGroup = card("Custom deploy").getByRole("group", { name: "Remove Custom deploy?" });
+    expect(confirmGroup).toBeVisible();
+
+    // Clicking Keep leaves the workflow listed with the same steps and 0 reset calls.
+    await userEvent.click(within(confirmGroup).getByRole("button", { name: "Keep" }));
+    expect(api.resetWorkflow).toHaveBeenCalledTimes(0);
+    expect(card("Custom deploy").getByText("3 steps · Blocked after 2 failed checks")).toBeVisible();
+
+    // Confirming calls resetWorkflow once.
+    await userEvent.click(card("Custom deploy").getByRole("button", { name: "Remove" }));
+    const confirmAgain = card("Custom deploy").getByRole("group", { name: "Remove Custom deploy?" });
+    await userEvent.click(within(confirmAgain).getByRole("button", { name: "Remove" }));
+    expect(api.resetWorkflow).toHaveBeenCalledTimes(1);
+    expect(api.resetWorkflow).toHaveBeenCalledWith("custom-deploy");
+    expect(screen.queryByRole("listitem", { name: "Custom deploy" })).toBeNull();
+
+    // Clicking Undo restores the exact removed template via saveWorkflow.
+    const undoBtn = await screen.findByRole("button", { name: "Undo" });
+    await userEvent.click(undoBtn);
+    expect(api.saveWorkflow).toHaveBeenCalledTimes(1);
+    expect(api.saveWorkflow).toHaveBeenCalledWith(custom, true);
+    expect(await screen.findByRole("listitem", { name: "Custom deploy" })).toBeVisible();
+    expect(card("Custom deploy").getByText("3 steps · Blocked after 2 failed checks")).toBeVisible();
+
+    // Starting New workflow after a removal clears any pending Undo banner.
+    await userEvent.click(card("Custom deploy").getByRole("button", { name: "Remove" }));
+    await userEvent.click(
+      within(card("Custom deploy").getByRole("group", { name: "Remove Custom deploy?" })).getByRole("button", {
+        name: "Remove",
+      }),
+    );
+    expect(await screen.findByRole("button", { name: "Undo" })).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "New workflow" }));
+    expect(screen.queryByRole("button", { name: "Undo" })).toBeNull();
+  });
+
+  it("asks before resetting an edited built-in workflow, guards double-clicks, and Undo restores with isNew false", async () => {
+    const editedTemplate: WorkflowDef = { ...APP_UPDATE, summary: "Edited summary." };
+    const withEdited: WorkflowLibrary = {
+      rows: [{ template: editedTemplate, source: "edited" }],
+      problems: [],
+    };
+    api.getWorkflowLibrary.mockResolvedValue(withEdited);
+    let resolveReset!: (next: WorkflowLibrary) => void;
+    api.resetWorkflow.mockImplementationOnce(() => new Promise((r) => (resolveReset = r)));
+    api.saveWorkflow.mockResolvedValueOnce(withEdited);
+
+    render(<Workflows />);
+    await screen.findByRole("list", { name: "All workflows" });
+
+    await userEvent.click(card("App update").getByRole("button", { name: "Reset" }));
+    expect(api.resetWorkflow).toHaveBeenCalledTimes(0);
+    const confirmGroup = card("App update").getByRole("group", { name: "Reset App update to built-in?" });
+
+    const confirmBtn = within(confirmGroup).getByRole("button", { name: "Reset" });
+    await userEvent.dblClick(confirmBtn);
+    expect(api.resetWorkflow).toHaveBeenCalledTimes(1);
+    expect(confirmBtn).toBeDisabled();
+
+    resolveReset(LIBRARY);
+    expect(await screen.findByText("Reset App update.")).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "Undo" }));
+    expect(api.saveWorkflow).toHaveBeenCalledTimes(1);
+    expect(api.saveWorkflow).toHaveBeenCalledWith(editedTemplate, false);
+  });
 });
