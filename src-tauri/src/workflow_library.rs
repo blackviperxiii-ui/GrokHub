@@ -86,8 +86,15 @@ pub fn preview(text: &str) -> Result<ImportPreview, String> {
         .map_err(|e| format!("Can't import this file: {e}"))
 }
 
-pub fn import(config_dir: &Path, text: &str) -> Result<Page, String> {
-    store::import(config_dir, text).map_err(|e| format!("Not imported: {e}"))?;
+/// Saves a shared file as one of yours; `as_copy` saves it beside a
+/// workflow with the same id instead of refusing.
+pub fn import(config_dir: &Path, text: &str, as_copy: bool) -> Result<Page, String> {
+    let saved = if as_copy {
+        store::import_copy(config_dir, text)
+    } else {
+        store::import(config_dir, text)
+    };
+    saved.map_err(|e| format!("Not imported: {e}"))?;
     Ok(load(config_dir))
 }
 
@@ -142,9 +149,10 @@ pub(crate) async fn workflow_import_preview(text: String) -> Result<ImportPrevie
 pub(crate) async fn workflow_import(
     state: tauri::State<'_, crate::ShellState>,
     text: String,
+    as_copy: Option<bool>,
 ) -> Result<Page, String> {
     let dir = state.config_dir.clone();
-    crate::off_main(move || import(&dir, &text)).await?
+    crate::off_main(move || import(&dir, &text, as_copy.unwrap_or(false))).await?
 }
 
 #[cfg(test)]
@@ -187,11 +195,21 @@ mod tests {
                 risky: false
             }]
         );
-        let page = import(&there, &text).unwrap();
+        let page = import(&there, &text, false).unwrap();
         assert_eq!(
             row(&page, "skyrim-mod").template,
             row(&load(&here), "skyrim-mod").template
         );
+        assert_eq!(
+            import(&there, &text, false).unwrap_err(),
+            "Not imported: You already have a workflow called `skyrim-mod`. Import it as a copy, or reset yours first."
+        );
+        let page = import(&there, &text, true).unwrap();
+        assert_eq!(
+            row(&page, "skyrim-mod-copy").template.name,
+            "Skyrim mod (copy)"
+        );
+        assert_eq!(row(&page, "skyrim-mod").source, "yours");
     }
 
     #[test]

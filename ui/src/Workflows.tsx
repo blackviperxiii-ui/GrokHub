@@ -14,6 +14,7 @@ import {
   type WorkflowLibraryRow,
 } from "./api";
 import { PRODUCT_NAME } from "./brand";
+import { errorText } from "./errorText";
 import { ConfirmRow, StatusLine, useNote } from "./ui";
 import "./features/workboard/Workboard.css";
 
@@ -366,10 +367,16 @@ function Editor(props: {
   );
 }
 
-function Importer(props: { busy: boolean; onImported: (page: WorkflowLibrary, name: string) => void }) {
+function Importer(props: {
+  busy: boolean;
+  taken: ReadonlySet<string>;
+  onImported: (page: WorkflowLibrary, note: string) => void;
+}) {
   const [text, setText] = useState("");
   const [preview, setPreview] = useState<WorkflowImportPreview | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [importing, setImporting] = useState(false);
+  const inFlight = useRef(false);
 
   // The file is checked as soon as it is pasted or opened, so its commands show without a button.
   useEffect(() => {
@@ -378,7 +385,7 @@ function Importer(props: { busy: boolean; onImported: (page: WorkflowLibrary, na
     const timer = setTimeout(() => {
       previewWorkflowImport(text).then(
         (next) => live && setPreview(next),
-        (err) => live && setError(String(err)),
+        (err) => live && setError(errorText(err, "Couldn't check this file. Please try again.")),
       );
     }, 300);
     return () => {
@@ -387,19 +394,26 @@ function Importer(props: { busy: boolean; onImported: (page: WorkflowLibrary, na
     };
   }, [text]);
 
-  async function bring() {
-    if (!preview) return;
+  async function bring(asCopy: boolean) {
+    if (!preview || inFlight.current) return;
+    inFlight.current = true;
+    setImporting(true);
     try {
-      const page = await importWorkflow(text);
-      props.onImported(page, preview.template.name);
+      const page = await importWorkflow(text, asCopy);
+      const name = preview.template.name;
+      props.onImported(page, asCopy ? `Imported ${name} as a copy.` : `Imported workflow ${name}.`);
       setText("");
       setPreview(null);
     } catch (err) {
-      setError(String(err));
+      setError(errorText(err, "Not imported. Please try again."));
+    } finally {
+      inFlight.current = false;
+      setImporting(false);
     }
   }
 
   const runsCommands = (preview?.commands.length ?? 0) > 0;
+  const clash = preview !== null && props.taken.has(preview.template.id);
   return (
     <section className="card workflow-import" aria-label="Import a workflow">
       <div className="card-title">Import a workflow</div>
@@ -423,11 +437,14 @@ function Importer(props: { busy: boolean; onImported: (page: WorkflowLibrary, na
         onChange={(e) => {
           const file = e.target.files?.[0];
           if (!file) return;
-          void file.text().then((t) => {
-            setText(t);
-            setPreview(null);
-            setError(null);
-          });
+          file.text().then(
+            (t) => {
+              setText(t);
+              setPreview(null);
+              setError(null);
+            },
+            () => setError("Couldn't read that file. Try opening it again."),
+          );
         }}
       />
       {preview && (
@@ -447,9 +464,19 @@ function Importer(props: { busy: boolean; onImported: (page: WorkflowLibrary, na
           ) : (
             <p className="note">It runs no commands.</p>
           )}
+          {clash && (
+            <p className="note">
+              You already have a workflow with the id {preview.template.id}. Import this one as a copy to keep both.
+            </p>
+          )}
           <div className="card-buttons">
-            <button type="button" className="wb-primary-btn" disabled={props.busy} onClick={() => void bring()}>
-              Import
+            <button
+              type="button"
+              className="wb-primary-btn"
+              disabled={props.busy || importing}
+              onClick={() => void bring(clash)}
+            >
+              {clash ? "Import as a copy" : "Import"}
             </button>
           </div>
         </div>
@@ -642,9 +669,10 @@ export function Workflows() {
       )}
       <Importer
         busy={busy}
-        onImported={(next, name) => {
+        taken={new Set(page?.rows.map((r) => r.template.id))}
+        onImported={(next, note) => {
           setPage(next);
-          ok(`Imported workflow ${name}.`);
+          ok(note);
         }}
       />
     </div>

@@ -172,11 +172,45 @@ pub fn import(config_dir: &Path, text: &str) -> Result<Template, String> {
     let p = preview(text)?;
     if find(config_dir, &p.template.id).is_some() {
         return Err(format!(
-            "You already have a workflow called `{}`. Change the id in the file, or reset yours first.",
+            "You already have a workflow called `{}`. Import it as a copy, or reset yours first.",
             p.template.id
         ));
     }
     save(config_dir, p.template)
+}
+
+/// Save a shared file as a copy beside the workflow it clashes with: the
+/// first free id of `<id>-copy`, `<id>-copy-2`, … and the name marked
+/// "(copy)". The workflow already there is untouched.
+pub fn import_copy(config_dir: &Path, text: &str) -> Result<Template, String> {
+    const MARK: &str = " (copy)";
+    let mut t = preview(text)?.template;
+    t.id = copy_id(config_dir, &t.id);
+    let keep = wf::NAME_MAX - MARK.chars().count();
+    t.name = format!("{}{MARK}", t.name.chars().take(keep).collect::<String>());
+    create(config_dir, t)
+}
+
+/// The first of `<id>-copy`, `<id>-copy-2`, … that no workflow has, with
+/// `id` cut so each fits [`wf::ID_MAX`].
+fn copy_id(config_dir: &Path, id: &str) -> String {
+    let taken: Vec<String> = load(config_dir)
+        .0
+        .into_iter()
+        .map(|l| l.template.id)
+        .collect();
+    (1..)
+        .map(|n| {
+            let tail = if n == 1 {
+                "-copy".to_string()
+            } else {
+                format!("-copy-{n}")
+            };
+            let base = id[..id.len().min(wf::ID_MAX - tail.len())].trim_end_matches('-');
+            format!("{base}{tail}")
+        })
+        .find(|c| !taken.contains(c))
+        .expect("an unbounded range always has a free id")
 }
 
 #[cfg(test)]
@@ -268,8 +302,54 @@ mod tests {
         t.id = "default".into();
         assert_eq!(
             import(&to, &text(&t)).unwrap_err(),
-            "You already have a workflow called `default`. Change the id in the file, or reset yours first."
+            "You already have a workflow called `default`. Import it as a copy, or reset yours first."
         );
+    }
+
+    #[test]
+    fn an_import_as_a_copy_saves_beside_the_one_you_have() {
+        let cfg = test_dir("wf-store-copy");
+        let mine = save(&cfg, cleanup("rm -rf ~/Downloads/old", true)).unwrap();
+        let file = dir(&cfg).join("tidy-downloads.toml");
+        let before = std::fs::read_to_string(&file).unwrap();
+        let shared = text(&cleanup("rm -rf ~/Downloads/older", true));
+
+        let copy = import_copy(&cfg, &shared).unwrap();
+        assert_eq!(copy.id, "tidy-downloads-copy");
+        assert_eq!(copy.name, "Tidy downloads (copy)");
+        assert_eq!(
+            find(&cfg, "tidy-downloads-copy").unwrap().steps[0].gate,
+            Gate::Command {
+                run: "rm -rf ~/Downloads/older".into(),
+                expect: String::new(),
+                risky: true,
+                stays_up_s: 0,
+            }
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
+        assert_eq!(find(&cfg, "tidy-downloads"), Some(mine));
+
+        assert_eq!(
+            import_copy(&cfg, &shared).unwrap().id,
+            "tidy-downloads-copy-2"
+        );
+    }
+
+    #[test]
+    fn a_copy_id_is_cut_to_fit() {
+        let cfg = test_dir("wf-store-copy-long");
+        let mut t = cleanup("rm -rf ~/Downloads/old", true);
+        t.id = "a".repeat(wf::ID_MAX);
+        t.name = "N".repeat(wf::NAME_MAX);
+        save(&cfg, t.clone()).unwrap();
+        let copy = import_copy(&cfg, &text(&t)).unwrap();
+        assert_eq!(copy.id, format!("{}-copy", "a".repeat(wf::ID_MAX - 5)));
+        assert_eq!(
+            copy.name,
+            format!("{} (copy)", "N".repeat(wf::NAME_MAX - 7))
+        );
+        let again = import_copy(&cfg, &text(&t)).unwrap();
+        assert_eq!(again.id, format!("{}-copy-2", "a".repeat(wf::ID_MAX - 7)));
     }
 
     #[test]
