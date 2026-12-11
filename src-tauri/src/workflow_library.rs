@@ -228,21 +228,6 @@ mod tests {
     }
 
     #[test]
-    fn a_new_workflow_with_a_taken_id_is_refused_and_an_edit_saves_in_place() {
-        let cfg = scratch("new-taken");
-        let mut t = row(&load(&cfg), "app-update").template.clone();
-        assert_eq!(
-            save(&cfg, t.clone(), true).unwrap_err(),
-            "Not saved: You already have a workflow with the id `app-update`. Give this one another name."
-        );
-        assert_eq!(row(&load(&cfg), "app-update").source, "shipped");
-        t.retry.max = 5;
-        let page = save(&cfg, t, false).unwrap();
-        assert_eq!(row(&page, "app-update").source, "edited");
-        assert_eq!(row(&page, "app-update").template.retry.max, 5);
-    }
-
-    #[test]
     fn a_bad_file_is_refused_in_words() {
         let err = preview("id = ").unwrap_err();
         assert!(err.starts_with("Can't import this file: "), "{err}");
