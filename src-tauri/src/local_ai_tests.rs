@@ -1221,3 +1221,12 @@ fn set_preferred_clears_error_when_deferred_on_busy_reply_and_surfaces_mismatch(
     local_sidecar::clear_paths_cache();
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn a_measured_speed_shows_one_decimal() {
+    let p = machine(vec![gpu("RTX 4090", 24_576)], 65_536).profile();
+    let m = ls::local_models().iter().find(|m| m.is_chat()).unwrap();
+    let mut bench = BenchCache::new();
+    bench.insert(m.id.to_string(), 6.11616933660476);
+    assert_eq!(speed(&p, m, &bench), "6.1 tok/s measured");
+}

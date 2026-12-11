@@ -14,6 +14,10 @@ use std::time::{Duration, Instant};
 
 use rand_token::random_token;
 
+#[path = "local_sidecar_pin.rs"]
+mod pin;
+pub use pin::{pin_state, restore_quarantined, FileTrouble, PinState, Restored};
+
 use super::local_autoconfig::{self as autoconfig, LaunchArgs, Retry};
 use super::local_gov;
 use super::local_health as health;
@@ -1314,12 +1318,14 @@ pub fn health_ok(host: &str, port: u16, token: &str, timeout: Duration) -> bool 
 pub fn resolve_paths(config_dir: &Path) -> Option<SidecarPaths> {
     let stamp = paths_stamp(config_dir);
     let mut cache = PATHS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((dir, at, when, paths)) = cache.as_ref() {
-        // Nothing found looks again now and then: an engine put on `PATH`
-        // changes no time stamped here.
+    if let Some((dir, at, when, paths, pin_off)) = cache.as_ref() {
+        // Nothing found, or a pin that doesn't resolve, looks again now and
+        // then: an engine put on `PATH` or a shard put back in a folder of
+        // its own changes no time stamped here.
+        let fresh = when.elapsed() < MISSING_RECHECK;
         let still = match paths {
-            Some(p) => p.binary.is_file() && p.model.is_file(),
-            None => when.elapsed() < MISSING_RECHECK,
+            Some(p) => p.binary.is_file() && p.model.is_file() && (fresh || !pin_off),
+            None => fresh,
         };
         if dir == config_dir && *at == stamp && still {
             return paths.clone();
@@ -1328,11 +1334,13 @@ pub fn resolve_paths(config_dir: &Path) -> Option<SidecarPaths> {
     let paths = find_binary(config_dir)
         .zip(find_model(config_dir))
         .map(|(binary, model)| SidecarPaths { binary, model });
+    let pin_off = pin_state(config_dir).problem().is_some();
     *cache = Some((
         config_dir.to_path_buf(),
         stamp,
         Instant::now(),
         paths.clone(),
+        pin_off,
     ));
     paths
 }
@@ -1374,7 +1382,7 @@ fn paths_stamp(config_dir: &Path) -> PathsStamp {
     }
 }
 
-type PathsCache = Mutex<Option<(PathBuf, PathsStamp, Instant, Option<SidecarPaths>)>>;
+type PathsCache = Mutex<Option<(PathBuf, PathsStamp, Instant, Option<SidecarPaths>, bool)>>;
 static PATHS_CACHE: PathsCache = Mutex::new(None);
 
 /// Drop the cached binary/model paths so a newly downloaded GGUF is seen.
@@ -1601,24 +1609,41 @@ fn local_ai_json(config_dir: &Path) -> Option<serde_json::Value> {
 }
 
 /// Model files the user added in Settings → Local AI (`ownFiles` in
-/// `{config}/local_ai.json`) that are on disk and can be a chat model.
-pub fn own_files(config_dir: &Path) -> Vec<PathBuf> {
+/// `{config}/local_ai.json`), on disk or not.
+fn own_entries(config_dir: &Path) -> Vec<PathBuf> {
     local_ai_json(config_dir)
         .and_then(|v| {
             v.get("ownFiles").and_then(|x| x.as_array()).map(|arr| {
                 arr.iter()
                     .filter_map(serde_json::Value::as_str)
                     .map(|p| PathBuf::from(p.trim()))
-                    .filter(|p| {
-                        p.extension()
-                            .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
-                            && p.is_file()
-                            && !helper_gguf(p)
-                    })
                     .collect()
             })
         })
         .unwrap_or_default()
+}
+
+/// The added model files ([`own_entries`]) that are on disk, every shard
+/// included, and can be a chat model.
+pub fn own_files(config_dir: &Path) -> Vec<PathBuf> {
+    own_entries(config_dir)
+        .into_iter()
+        .filter(|p| {
+            p.extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+                && p.is_file()
+                && !helper_gguf(p)
+                && whole_split(p)
+        })
+        .collect()
+}
+
+/// `path` loads as a model on its own: a single file, or the first shard of
+/// a split model with every other shard beside it.
+fn whole_split(path: &Path) -> bool {
+    nyx_core::gguf::split_shard_paths(path).is_none_or(|all| {
+        all.first().is_some_and(|first| first == path) && all.iter().all(|s| s.is_file())
+    })
 }
 
 /// The first added model file on disk ([`own_files`]).
@@ -1653,32 +1678,18 @@ pub fn home_forced(config_dir: &Path) -> bool {
     env_model_forced() || preferred_set(config_dir)
 }
 
-/// Resolve a preferred catalog id or path to a GGUF on disk.
+/// The preferred catalog id or path as a GGUF on disk, only while every file
+/// of it is there ([`pin_state`]).
 pub fn resolve_preferred_file(config_dir: &Path) -> Option<PathBuf> {
-    let raw = preferred_model(config_dir)?;
-    let bare = raw
-        .strip_prefix(super::local::LOCAL_PREFIX)
-        .unwrap_or(raw.as_str());
-    let path = Path::new(bare);
-    if path.is_file()
-        && path
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
-        && !helper_gguf(path)
-    {
-        return Some(path.to_path_buf());
-    }
-    for (model, file) in on_disk(config_dir) {
-        if model.id == bare
-            || file == path
-            || file.file_name().and_then(|n| n.to_str()) == Some(bare)
-        {
-            return Some(file);
-        }
-    }
-    own_files(config_dir)
-        .into_iter()
-        .find(|p| *p == path || p.file_name().and_then(|n| n.to_str()) == Some(bare))
+    pin::ready_pin(config_dir)
+}
+
+/// Why no model can load: what is wrong with the pinned model, else none is
+/// downloaded.
+pub fn no_model_reason(config_dir: &Path) -> String {
+    pin_state(config_dir)
+        .problem()
+        .unwrap_or_else(|| "no model downloaded".into())
 }
 
 /// Installed chat models for the Settings selector: catalog id (or path) and
@@ -1718,6 +1729,9 @@ pub fn model_choices(config_dir: &Path) -> Vec<ModelChoice> {
 /// Short label for the forced-mode chip (`Local: <name>`), when preferred.
 pub fn preferred_label(config_dir: &Path) -> Option<String> {
     let id = preferred_model(config_dir)?;
+    if let Some(name) = pin_state(config_dir).broken_name() {
+        return Some(format!("Pinned model not fully on disk: {name}"));
+    }
     model_choices(config_dir)
         .into_iter()
         .find(|c| c.id == id || Path::new(&c.id) == Path::new(&id))
@@ -1822,7 +1836,12 @@ fn first_gguf(dir: &Path) -> Option<PathBuf> {
         .filter_map(|e| e.ok())
         .map(|e| e.path())
         .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("gguf"))
-        .filter(|p| p.is_file() && !helper_gguf(p))
+        .filter(|p| p.is_file() && !helper_gguf(p) && whole_split(p))
+        // A catalog download counts only once every file is checked.
+        .filter(|p| {
+            super::local_swap::catalog_for(p)
+                .is_none_or(|m| nyx_core::model_download::complete(dir, m))
+        })
         .collect();
     entries.sort();
     entries.into_iter().next()
@@ -2396,7 +2415,8 @@ fn load_for(
 /// Binary and model for a start, or why there are none.
 fn runtime_paths(config_dir: &Path) -> Result<SidecarPaths, String> {
     match runtime(config_dir) {
-        r @ (Runtime::Missing | Runtime::NoModel) => Err(runtime_label(&r)),
+        Runtime::NoModel => Err(no_model_reason(config_dir)),
+        r @ Runtime::Missing => Err(runtime_label(&r)),
         _ => resolve_paths(config_dir).ok_or_else(|| runtime_label(&Runtime::Missing)),
     }
 }
@@ -4530,3 +4550,7 @@ pub mod fake_server {
 #[cfg(test)]
 #[path = "local_sidecar_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "local_sidecar_pin_tests.rs"]
+mod pin_tests;
