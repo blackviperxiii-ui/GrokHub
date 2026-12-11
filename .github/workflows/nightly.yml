@@ -1,10 +1,12 @@
 name: Nightly
 
-# The nightly full CI run and beta pre-release (~3 AM America/Chicago).
+# The nightly beta pre-release and full CI run (~3 AM America/Chicago).
 # Schedules fire from the default branch (main), in main's cache scope, which
 # every branch can read. Building beta there would let beta's code write those
-# caches, so this job checks out nothing: it dispatches ci.yml and release.yml
-# on beta with nightly=true, and they build in beta's own scope.
+# caches, so this job checks out nothing: it dispatches release.yml and
+# ci-full.yml on beta with nightly=true, and they build in beta's own scope.
+# Release goes first and each dispatch stands alone, so a CI problem never
+# stops the beta installers and updater feed from being built.
 on:
   schedule:
     - cron: "0 8 * * *"
@@ -19,17 +21,43 @@ jobs:
     permissions:
       actions: write
     steps:
-      - name: Dispatch CI and Release on beta
+      - name: Dispatch Release and CI (full) on beta
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          for workflow in ci.yml release.yml; do
-            state=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow" --jq .state)
+          api="repos/$GITHUB_REPOSITORY/actions/workflows"
+          failed=()
+          for workflow in release.yml ci-full.yml; do
+            if ! state=$(gh api "$api/$workflow" --jq .state 2>&1); then
+              if [[ "$state" == *"HTTP 404"* ]]; then
+                echo "::warning::Skipping $workflow on beta (not on the default branch yet)"
+              else
+                echo "::error::Looking up $workflow failed: ${state//$'\n'/ }"
+                failed+=("$workflow")
+              fi
+              continue
+            fi
             if [[ "$state" != "active" ]]; then
               echo "::warning::Skipping $workflow on beta (state: $state)"
               continue
             fi
-            gh api -X POST "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow/dispatches" \
-              -f ref=beta -f 'inputs[nightly]=true'
+            if ! out=$(gh api -X POST "$api/$workflow/dispatches" -f ref=beta -f 'inputs[nightly]=true' 2>&1); then
+              if [[ "$out" == *"Unexpected inputs"* ]]; then
+                echo "::warning::$workflow on beta takes no nightly input; dispatching it without one"
+                out=$(gh api -X POST "$api/$workflow/dispatches" -f ref=beta 2>&1) || {
+                  echo "::error::Dispatching $workflow on beta failed: ${out//$'\n'/ }"
+                  failed+=("$workflow")
+                  continue
+                }
+              else
+                echo "::error::Dispatching $workflow on beta failed: ${out//$'\n'/ }"
+                failed+=("$workflow")
+                continue
+              fi
+            fi
             echo "dispatched $workflow on beta"
           done
+          if (( ${#failed[@]} )); then
+            echo "::error::Not dispatched: ${failed[*]}"
+            exit 1
+          fi
