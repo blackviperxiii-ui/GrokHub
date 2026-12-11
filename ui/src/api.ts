@@ -4831,9 +4831,11 @@ export interface UpdateView {
   available: string | null;
   /** Set when the last update was rolled back because it didn't stay up. */
   rolledBack: string | null;
+  /** Why the newest update check failed, until one works. */
+  checkFailed: string | null;
 }
 
-/** Emitted when the background check (every 2 hours) finds an update. */
+/** Emitted when the background check (every 2 hours) finds an update or fails. */
 export const UPDATE_EVENT = "update://available";
 /** Emitted as a shell update downloads, finishes, or fails. */
 export const UPDATE_PROGRESS_EVENT = "update://progress";

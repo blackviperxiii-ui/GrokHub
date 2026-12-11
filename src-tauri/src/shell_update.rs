@@ -1,6 +1,7 @@
 //! The shell updates itself (LU-06). Each release carries a `latest.json`
 //! that points at the Linux AppImage (and a plain `linux-x86_64` alias), the
-//! `.deb`, and the Windows NSIS installer, each minisign-signed with the
+//! `.deb`, and the Windows NSIS installer (and a plain `windows-x86_64`
+//! alias), each minisign-signed with the
 //! release key in `packaging/minisign.pub`. This finds the channel's newest
 //! release on GitHub, hands its `latest.json` to `tauri-plugin-updater`, and
 //! installs only when the user clicks. AppImage installs, prebuilt user
@@ -32,6 +33,9 @@ pub const UPDATE_EVENT: &str = "update://available";
 pub const PROGRESS_EVENT: &str = "update://progress";
 /// The release list is a few hundred KB at most.
 const LIST_CAP: u64 = 4 * 1024 * 1024;
+/// Why the newest update check failed, for the Updates page. A check that
+/// works clears it.
+static LAST_CHECK_FAILED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 /// Where a background shell update stands. Never tied to chat reply busy.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -167,18 +171,32 @@ fn clone_source(config_dir: &Path) -> Option<String> {
         .filter(|t| !t.is_empty() && Path::new(t).is_dir())
 }
 
-/// Manifest platform key for Linux when we must pick the AppImage entry
-/// (running AppImage or a prebuilt user install). `None` leaves the plugin to
-/// use the stamped bundle type (`.deb` under `/usr`).
-pub fn linux_manifest_target(
+/// The `latest.json` platform key this install must take, when the stamped
+/// bundle type can't be trusted to pick it. `None` leaves the plugin to use
+/// the stamped bundle type (`.deb` under `/usr`, macOS `.app`).
+///
+/// - Windows: always the NSIS installer. release.yml bundles with
+///   `--no-binary-patching` to keep the Authenticode signature, so the exe
+///   carries no bundle type and the plugin would look up only
+///   `windows-x86_64`. The plugin installs by the downloaded file's bytes, not
+///   by the key, so forcing the key is safe for stamped builds too.
+/// - Linux: the AppImage entry for a running AppImage or a prebuilt user
+///   install, never `linux-x86_64-deb`.
+pub fn manifest_target(
+    os: &str,
     appimage: Option<&str>,
     exe: &Path,
     config_dir: &Path,
 ) -> Option<&'static str> {
-    if appimage.is_some_and(|p| !p.trim().is_empty()) || user_prebuilt_linux(exe, config_dir) {
-        Some("linux-x86_64-appimage")
-    } else {
-        None
+    match os {
+        "windows" => Some("windows-x86_64-nsis"),
+        "linux"
+            if appimage.is_some_and(|p| !p.trim().is_empty())
+                || user_prebuilt_linux(exe, config_dir) =>
+        {
+            Some("linux-x86_64-appimage")
+        }
+        _ => None,
     }
 }
 
@@ -290,6 +308,8 @@ pub struct UpdateView {
     pub available: Option<String>,
     /// Set when the last update was rolled back because it didn't stay up.
     pub rolled_back: Option<String>,
+    /// Why the newest update check failed, until one works.
+    pub check_failed: Option<String>,
 }
 
 impl UpdateView {
@@ -309,6 +329,10 @@ impl UpdateView {
             rolled_back: crate::update_rollback::rolled_back_note(config_dir),
             #[cfg(not(desktop))]
             rolled_back: None,
+            check_failed: LAST_CHECK_FAILED
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
         }
     }
 }
@@ -345,7 +369,16 @@ pub mod plugin {
     }
 
     /// The update the channel's newest release offers this build, if any.
+    /// Remembers a failure for [`UpdateView::check_failed`] and clears it on
+    /// success, so a background check that fails still shows somewhere.
     pub async fn check(app: &AppHandle, config_dir: &Path) -> Result<Option<Update>, String> {
+        let result = check_once(app, config_dir).await;
+        *LAST_CHECK_FAILED.lock().unwrap_or_else(|e| e.into_inner()) =
+            result.as_ref().err().cloned();
+        result
+    }
+
+    async fn check_once(app: &AppHandle, config_dir: &Path) -> Result<Option<Update>, String> {
         nyx_core::offline::refuse()?;
         let ch = channel(config_dir);
         let dir = config_dir.to_path_buf();
@@ -371,16 +404,18 @@ pub mod plugin {
             .pubkey(pubkey)
             .timeout(Duration::from_secs(300))
             .version_comparator(move |_bundle, remote| offer(&remote.version, &running, switching));
-        // AppImage and prebuilt user installs (Arch/CachyOS) must take the
-        // AppImage entry, not linux-x86_64-deb, even when the plugin has no
-        // stamped bundle type.
-        if let Some(target) = linux_manifest_target(appimage.as_deref(), &exe, config_dir) {
+        // Windows takes the NSIS entry even unstamped; AppImage and prebuilt
+        // user installs (Arch/CachyOS) take the AppImage entry, not
+        // linux-x86_64-deb.
+        let os = std::env::consts::OS;
+        if let Some(target) = manifest_target(os, appimage.as_deref(), &exe, config_dir) {
             builder = builder.target(target);
         }
         let updater = builder.build().map_err(|e| e.to_string())?;
         let update = updater.check().await.map_err(|e| match e {
             // A beta built per merge carries no macOS update, for one.
-            tauri_plugin_updater::Error::TargetsNotFound(_) => {
+            tauri_plugin_updater::Error::TargetsNotFound(_)
+            | tauri_plugin_updater::Error::TargetNotFound(_) => {
                 "that release has no update for this computer yet".to_string()
             }
             e => e.to_string(),

@@ -6367,6 +6367,7 @@ async fn check_shell_update(
             view.available = shell_update::plugin::check(&app, &dir)
                 .await?
                 .map(|u| u.version);
+            view.check_failed = None;
         }
         Ok(view)
     }
@@ -6433,8 +6434,12 @@ fn watch_for_updates(app: AppHandle, config_dir: PathBuf) {
         loop {
             let mut view = shell_update::UpdateView::now(&config_dir);
             if view.updatable {
-                if let Ok(Some(update)) = shell_update::plugin::check(&app, &config_dir).await {
-                    view.available = Some(update.version);
+                // A failure is no longer swallowed: check() keeps it for the
+                // Updates page, and an open page hears it now.
+                let found = shell_update::plugin::check(&app, &config_dir).await;
+                view.check_failed = found.as_ref().err().cloned();
+                view.available = found.ok().flatten().map(|u| u.version);
+                if view.available.is_some() || view.check_failed.is_some() {
                     startup_timing::emit_or_queue(&app, shell_update::UPDATE_EVENT, &view);
                 }
             }
