@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { render, screen } from "@testing-library/react";
+import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { WakeWordPage } from "./api";
@@ -79,8 +79,86 @@ describe("WakeWordSettings", () => {
     await userEvent.click(screen.getByRole("button", { name: "Allow mic for wake word" }));
     expect(api.wakeWordAct).toHaveBeenCalledWith({ kind: "setMicConsent", on: true });
     const gamesToggle = screen.getByRole("button", { name: "Allow in games" });
-    expect(gamesToggle).toBeEnabled();
+    await waitFor(() => expect(gamesToggle).toBeEnabled());
     await userEvent.click(gamesToggle);
     expect(api.wakeWordAct).toHaveBeenCalledWith({ kind: "setAllowInGames", on: true });
+  });
+
+  function deferred<T>() {
+    let resolve!: (value: T) => void;
+    const promise = new Promise<T>((r) => {
+      resolve = r;
+    });
+    return { promise, resolve };
+  }
+
+  it("keeps typing in Stop phrases while the Wake phrases save is pending", async () => {
+    const pending = deferred<WakeWordPage>();
+    api.wakeWordAct.mockImplementationOnce(() => pending.promise);
+    const user = userEvent.setup();
+    render(<WakeWordSettings />);
+    await user.click(await screen.findByLabelText("Wake phrases"));
+    await user.keyboard("hey nyx");
+    await user.tab();
+    expect(api.wakeWordAct).toHaveBeenCalledTimes(1);
+    expect(api.wakeWordAct).toHaveBeenCalledWith({ kind: "setPhrases", phrases: ["hey nyx"] });
+    await user.keyboard("halt now");
+    pending.resolve({ ...basePage(), phrases: ["hey nyx"] });
+    expect(await screen.findByText("Saved")).toBeInTheDocument();
+    expect(screen.getByLabelText("Stop phrases")).toHaveValue("halt now");
+    expect(screen.getByLabelText("Wake phrases")).toHaveValue("hey nyx");
+  });
+
+  it("sends nothing when a field is left unchanged", async () => {
+    api.getWakeWord.mockResolvedValue({
+      ...basePage(),
+      phrases: ["hey nyx"],
+      routes: [{ phrase: "hey cabin", profileId: "nyx" }],
+      defaultProfile: "neutral",
+    });
+    const user = userEvent.setup();
+    render(<WakeWordSettings />);
+    await user.click(await screen.findByLabelText("Wake phrases"));
+    await user.click(screen.getByLabelText("Stop phrases"));
+    await user.click(screen.getByLabelText("Wake profile routes"));
+    await user.click(screen.getByLabelText("Default wake profile"));
+    await user.click(screen.getByLabelText("Wake phrases"));
+    expect(api.wakeWordAct).toHaveBeenCalledTimes(0);
+  });
+
+  it("names route lines it skipped", async () => {
+    const user = userEvent.setup();
+    render(<WakeWordSettings />);
+    await user.click(await screen.findByLabelText("Wake profile routes"));
+    await user.keyboard("hey cabin=nyx{Enter}just words");
+    await user.tab();
+    expect(api.wakeWordAct).toHaveBeenCalledWith({
+      kind: "setRoutes",
+      routes: [{ phrase: "hey cabin", profileId: "nyx" }],
+    });
+    expect(screen.getByText("Skipped (use phrase=personality): just words")).toBeInTheDocument();
+  });
+
+  it("shows Try again when the first load fails and reloads on press", async () => {
+    api.getWakeWord.mockRejectedValueOnce(new Error("backend down"));
+    const user = userEvent.setup();
+    render(<WakeWordSettings />);
+    const retry = await screen.findByRole("button", { name: "Try again" });
+    expect(screen.getByRole("alert")).toHaveTextContent("Couldn't load wake word settings.");
+    await user.click(retry);
+    expect(api.getWakeWord).toHaveBeenCalledTimes(2);
+    expect(await screen.findByRole("button", { name: "Allow mic for wake word" })).toBeEnabled();
+  });
+
+  it("sends one request when a wake button is double-clicked", async () => {
+    const pending = deferred<WakeWordPage>();
+    api.wakeWordAct.mockImplementationOnce(() => pending.promise);
+    const user = userEvent.setup();
+    render(<WakeWordSettings />);
+    await user.dblClick(await screen.findByRole("button", { name: "Allow mic for wake word" }));
+    expect(api.wakeWordAct).toHaveBeenCalledTimes(1);
+    pending.resolve({ ...basePage(), micConsent: true });
+    expect(await screen.findByText("Saved")).toBeInTheDocument();
+    expect(api.wakeWordAct).toHaveBeenCalledTimes(1);
   });
 });
