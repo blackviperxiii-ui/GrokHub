@@ -1,0 +1,1 @@
+- Wake word settings: plain status words and privacy note, and personality pickers for the default and for each wake phrase.
