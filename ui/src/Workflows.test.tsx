@@ -6,7 +6,7 @@ import type { WorkflowDef, WorkflowImportPreview, WorkflowLibrary } from "./api"
 
 const api = vi.hoisted(() => ({
   getWorkflowLibrary: vi.fn<() => Promise<WorkflowLibrary>>(),
-  saveWorkflow: vi.fn<(t: WorkflowDef) => Promise<WorkflowLibrary>>(),
+  saveWorkflow: vi.fn<(t: WorkflowDef, isNew: boolean) => Promise<WorkflowLibrary>>(),
   resetWorkflow: vi.fn<(id: string) => Promise<WorkflowLibrary>>(),
   exportWorkflow: vi.fn<(id: string) => Promise<string>>(),
   previewWorkflowImport: vi.fn<(text: string) => Promise<WorkflowImportPreview>>(),
@@ -15,7 +15,7 @@ const api = vi.hoisted(() => ({
 
 vi.mock("./api", () => api);
 
-import { Workflows, WORKFLOWS_NOTE } from "./Workflows";
+import { newWorkflowId, Workflows, WORKFLOWS_NOTE } from "./Workflows";
 
 const APP_UPDATE: WorkflowDef = {
   id: "app-update",
@@ -69,8 +69,9 @@ describe("Workflows", () => {
     await screen.findByRole("list", { name: "All workflows" });
     await userEvent.click(screen.getByRole("button", { name: "New workflow" }));
     const form = within(screen.getByRole("form", { name: "New workflow" }));
-    await fill(form.getByLabelText("Id"), "shader-check");
     await fill(form.getByLabelText("Name"), "Shader check");
+    expect(form.getByLabelText("Id (from the name)")).toBeDisabled();
+    expect(form.getByLabelText("Id (from the name)")).toHaveValue("shader-check");
     await fill(form.getByLabelText("Summary"), "Clear the cache, then check the frame rate.");
 
     const first = within(form.getByRole("listitem", { name: "Step 1" }));
@@ -102,8 +103,41 @@ describe("Workflows", () => {
         },
         { name: "Looks right", done_when: "It plays smoothly.", gate: { kind: "human", ask: "Does it look right?" } },
       ],
-    });
+    }, true);
     expect(await screen.findByRole("status")).toHaveTextContent("Saved workflow Shader check.");
+  });
+
+  it("gives a new workflow an id from its name and bumps a taken one", async () => {
+    const tidy: WorkflowDef = { ...APP_UPDATE, id: "tidy-downloads", name: "Tidy downloads" };
+    api.getWorkflowLibrary.mockResolvedValue({
+      rows: [...LIBRARY.rows, { template: tidy, source: "yours" }],
+      problems: [],
+    });
+    api.saveWorkflow.mockResolvedValue(LIBRARY);
+    render(<Workflows />);
+    await screen.findByRole("list", { name: "All workflows" });
+    await userEvent.click(screen.getByRole("button", { name: "New workflow" }));
+    const form = within(screen.getByRole("form", { name: "New workflow" }));
+    await fill(form.getByLabelText("Name"), "Tidy downloads");
+    expect(form.getByLabelText("Id (from the name)")).toHaveValue("tidy-downloads-2");
+    await userEvent.click(form.getByRole("button", { name: "Save" }));
+    expect(api.saveWorkflow).toHaveBeenCalledTimes(1);
+    expect(api.saveWorkflow.mock.calls[0][0].id).toBe("tidy-downloads-2");
+    expect(api.saveWorkflow.mock.calls[0][1]).toBe(true);
+  });
+
+  it("makes ids from names", () => {
+    expect(newWorkflowId("Tidy downloads", new Set())).toBe("tidy-downloads");
+    expect(newWorkflowId("Tidy downloads", new Set(["tidy-downloads"]))).toBe("tidy-downloads-2");
+    expect(newWorkflowId("Tidy downloads", new Set(["tidy-downloads", "tidy-downloads-2"]))).toBe(
+      "tidy-downloads-3",
+    );
+    expect(newWorkflowId("  Café: check   it!  ", new Set())).toBe("cafe-check-it");
+    expect(newWorkflowId("!!!", new Set())).toBe("workflow");
+    expect(newWorkflowId("   ", new Set())).toBe("");
+    const long = "a".repeat(60);
+    expect(newWorkflowId(long, new Set())).toBe("a".repeat(48));
+    expect(newWorkflowId(long, new Set(["a".repeat(48)]))).toBe(`${"a".repeat(46)}-2`);
   });
 
   it("shows a refused save in the editor", async () => {
@@ -115,7 +149,10 @@ describe("Workflows", () => {
     await userEvent.click(card("App update").getByRole("button", { name: "View / Edit" }));
     const form = within(screen.getByRole("form", { name: "Edit App update" }));
     expect(form.getByLabelText("Id")).toBeDisabled();
+    expect(form.getByLabelText("Id")).toHaveValue("app-update");
     await userEvent.click(form.getByRole("button", { name: "Save" }));
+    expect(api.saveWorkflow).toHaveBeenCalledTimes(1);
+    expect(api.saveWorkflow).toHaveBeenCalledWith(APP_UPDATE, false);
     expect(
       await form.findByText(
         'Not saved: step "Clear" is a hard-class action (Delete) and must be marked risky; it still asks you first',

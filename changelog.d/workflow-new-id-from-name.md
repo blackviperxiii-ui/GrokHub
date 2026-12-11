@@ -1,0 +1,1 @@
+- Workflows: a new workflow takes its id from its name (with -2, -3 when taken), and saving one never replaces a workflow you already have.

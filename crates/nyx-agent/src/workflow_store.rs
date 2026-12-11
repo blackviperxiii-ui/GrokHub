@@ -127,6 +127,18 @@ pub fn save(config_dir: &Path, t: Template) -> Result<Template, String> {
     Ok(t)
 }
 
+/// Save a new workflow. Unlike [`save`], it never replaces one the user
+/// already has, shipped or their own.
+pub fn create(config_dir: &Path, t: Template) -> Result<Template, String> {
+    if find(config_dir, &t.id).is_some() {
+        return Err(format!(
+            "You already have a workflow with the id `{}`. Give this one another name.",
+            t.id
+        ));
+    }
+    save(config_dir, t)
+}
+
 /// Remove the user's file: an edited shipped workflow goes back to the
 /// shipped one, and one of the user's own is gone.
 pub fn reset(config_dir: &Path, id: &str) -> Result<(), String> {
@@ -276,6 +288,32 @@ mod tests {
         assert_eq!(edited.template.retry.max, 5);
         reset(&cfg, "app-update").unwrap();
         assert_eq!(find(&cfg, "app-update").unwrap().retry.max, 2);
+    }
+
+    #[test]
+    fn a_new_workflow_never_replaces_one_you_have() {
+        let cfg = test_dir("wf-store-create");
+        let mine = save(&cfg, cleanup("rm -rf ~/Downloads/old", true)).unwrap();
+        let file = dir(&cfg).join("tidy-downloads.toml");
+        let before = std::fs::read_to_string(&file).unwrap();
+
+        let mut other = cleanup("rm -rf ~/Downloads/older", true);
+        other.name = "Tidy downloads again".into();
+        assert_eq!(
+            create(&cfg, other).unwrap_err(),
+            "You already have a workflow with the id `tidy-downloads`. Give this one another name."
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
+        assert_eq!(find(&cfg, "tidy-downloads"), Some(mine));
+
+        let mut shipped = cleanup("rm -rf ~/Downloads/old", true);
+        shipped.id = "app-update".into();
+        assert!(create(&cfg, shipped).is_err());
+        assert!(!dir(&cfg).join("app-update.toml").exists());
+
+        let mut fresh = cleanup("rm -rf ~/Downloads/old", true);
+        fresh.id = "tidy-downloads-2".into();
+        assert_eq!(create(&cfg, fresh).unwrap().id, "tidy-downloads-2");
     }
 
     #[test]
