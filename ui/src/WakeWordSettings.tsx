@@ -182,7 +182,8 @@ export function WakeWordSettings() {
     });
     if (!next) return;
     setRows((now) => {
-      if (now !== sent) return now;
+      // Saved as sent (the usual case): keep the rows, keys, order and drafts.
+      if (now !== sent || sameRoutes(next.routes, routes)) return now;
       const drafts = sent.filter((r) => !r.phrase.trim());
       return [...rowsFrom(next.routes, sent), ...drafts];
     });

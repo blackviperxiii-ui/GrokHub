@@ -262,4 +262,31 @@ describe("WakeWordSettings", () => {
       }),
     );
   });
+
+  it("keeps a draft row in place when a saved row is changed", async () => {
+    const saved = [{ phrase: "hey cabin", profileId: "nyx" }];
+    api.getWakeWord.mockResolvedValue({ ...basePage(), routes: saved });
+    api.wakeWordAct.mockImplementation(async (act) => ({
+      ...basePage(),
+      routes: (act as { routes: typeof saved }).routes,
+    }));
+    const user = userEvent.setup();
+    render(<WakeWordSettings />);
+    await screen.findAllByRole("option", { name: "Pirate", hidden: true });
+    await user.click(screen.getByRole("button", { name: "Add route" }));
+    await user.type(screen.getByLabelText("Route 2 phrase"), "  ");
+    await user.selectOptions(screen.getByLabelText("Route 1 personality"), "pirate");
+    await waitFor(() =>
+      expect(api.wakeWordAct).toHaveBeenLastCalledWith({
+        kind: "setRoutes",
+        routes: [{ phrase: "hey cabin", profileId: "pirate" }],
+      }),
+    );
+    expect(screen.getByLabelText("Route 1 phrase")).toHaveValue("hey cabin");
+    expect(screen.getByLabelText("Route 1 personality")).toHaveValue("pirate");
+    expect(screen.getByLabelText("Route 2 phrase")).toHaveValue("  ");
+    await user.click(screen.getByLabelText("Route 2 phrase"));
+    await user.keyboard("hey storm");
+    expect(screen.getByLabelText("Route 2 phrase")).toHaveValue("  hey storm");
+  });
 });
