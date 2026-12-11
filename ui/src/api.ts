@@ -4515,8 +4515,9 @@ export function getWorkflowLibrary(): Promise<WorkflowLibrary> {
   return invoke<WorkflowLibrary>("workflow_library");
 }
 
-export function saveWorkflow(template: WorkflowDef): Promise<WorkflowLibrary> {
-  return invoke<WorkflowLibrary>("workflow_save", { template });
+/** A new one (`isNew`) is refused if its id is taken; an edit saves in place. */
+export function saveWorkflow(template: WorkflowDef, isNew: boolean): Promise<WorkflowLibrary> {
+  return invoke<WorkflowLibrary>("workflow_save", { template, isNew });
 }
 
 export function resetWorkflow(id: string): Promise<WorkflowLibrary> {

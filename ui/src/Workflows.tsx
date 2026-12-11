@@ -79,6 +79,29 @@ function blankWorkflow(): WorkflowDef {
   };
 }
 
+const ID_MAX = 48;
+
+/** A new workflow's id from its name: lowercase words joined by -, with -2,
+ * -3 added when the id is taken. */
+export function newWorkflowId(name: string, taken: ReadonlySet<string>): string {
+  if (!name.trim()) return "";
+  const slug = (text: string, max: number) =>
+    text
+      .normalize("NFKD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .slice(0, max)
+      .replace(/^-+|-+$/g, "") || "workflow";
+  const base = slug(name, ID_MAX);
+  if (!taken.has(base)) return base;
+  for (let n = 2; ; n++) {
+    const tail = `-${n}`;
+    const id = `${slug(base, ID_MAX - tail.length)}${tail}`;
+    if (!taken.has(id)) return id;
+  }
+}
+
 function move<T>(list: T[], from: number, to: number): T[] {
   const next = [...list];
   const [item] = next.splice(from, 1);
@@ -86,7 +109,7 @@ function move<T>(list: T[], from: number, to: number): T[] {
   return next;
 }
 
-function Field(props: { label: string; value: string; onChange: (v: string) => void; disabled?: boolean }) {
+function Field(props: { label: string; value: string; onChange?: (v: string) => void; disabled?: boolean }) {
   return (
     <label className="field">
       <span>{props.label}</span>
@@ -94,7 +117,7 @@ function Field(props: { label: string; value: string; onChange: (v: string) => v
         type="text"
         value={props.value}
         disabled={props.disabled}
-        onChange={(e) => props.onChange(e.target.value)}
+        onChange={(e) => props.onChange?.(e.target.value)}
       />
     </label>
   );
@@ -173,6 +196,8 @@ function GateFields({ gate, onChange }: { gate: WorkflowGate; onChange: (g: Work
 
 function Editor(props: {
   draft: WorkflowDef;
+  /** The id it saves under: a new one's comes from its name. */
+  id: string;
   isNew: boolean;
   busy: boolean;
   error: string | null;
@@ -195,8 +220,8 @@ function Editor(props: {
     >
       <div className="card-title">{title}</div>
       <p className="note">{WORKFLOW_EDITOR_NOTE}</p>
-      <Field label="Id" value={draft.id} disabled={!props.isNew} onChange={(id) => onChange({ ...draft, id })} />
       <Field label="Name" value={draft.name} onChange={(name) => onChange({ ...draft, name })} />
+      <Field label={props.isNew ? "Id (from the name)" : "Id"} value={props.id} disabled />
       <Field label="Summary" value={draft.summary} onChange={(summary) => onChange({ ...draft, summary })} />
       <label className="field">
         <span>Failed checks before the card is Blocked</span>
@@ -389,11 +414,17 @@ export function Workflows() {
     }
   }
 
+  const draftId = draft
+    ? draft.isNew
+      ? newWorkflowId(draft.def.name, new Set(page?.rows.map((r) => r.template.id)))
+      : draft.def.id
+    : "";
+
   async function save() {
     if (!draft || busy) return;
     setBusy(true);
     try {
-      setPage(await saveWorkflow(draft.def));
+      setPage(await saveWorkflow({ ...draft.def, id: draftId }, draft.isNew));
       ok(`Saved workflow ${draft.def.name}.`);
       setDraft(null);
     } catch (err) {
@@ -414,6 +445,7 @@ export function Workflows() {
       {draft ? (
         <Editor
           draft={draft.def}
+          id={draftId}
           isNew={draft.isNew}
           busy={busy}
           error={error}
