@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { render, screen } from "@testing-library/react";
+import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { PcHelperKey, PcHelpers as Shape } from "./api";
@@ -83,6 +83,9 @@ describe("PcHelpers", () => {
     await userEvent.click(screen.getByRole("switch", { name: "Count when I last played" }));
     expect(api.setPcHelper).toHaveBeenCalledWith("rhythmGames", true);
     await userEvent.click(await screen.findByRole("button", { name: "Forget my rhythm" }));
+    expect(api.forgetPcRhythm).toHaveBeenCalledTimes(0);
+    const confirmGroup = screen.getByRole("group", { name: "Forget your learned rhythm?" });
+    await userEvent.click(within(confirmGroup).getByRole("button", { name: "Forget" }));
     expect(api.forgetPcRhythm).toHaveBeenCalledTimes(1);
     expect(await screen.findByText("Still learning. A few days of use fills this in.")).toBeVisible();
     expect(screen.queryByRole("button", { name: "Forget my rhythm" })).toBeNull();
@@ -111,5 +114,53 @@ describe("PcHelpers", () => {
     await userEvent.click(screen.getByRole("button", { name: "Try again" }));
     expect(await screen.findByRole("switch", { name: "Help with the app I was just in" })).toBeVisible();
     expect(api.getPcHelpers).toHaveBeenCalledTimes(2);
+  });
+
+  it("guards switches and sleep chips against double-clicks and requires two steps for Forget my rhythm", async () => {
+    let resolveSwitch!: (cfg: Shape) => void;
+    api.setPcHelper.mockImplementationOnce(() => new Promise((r) => (resolveSwitch = r)));
+    let resolveSleep!: (cfg: Shape) => void;
+    api.setPcAutoSleep.mockImplementationOnce(() => new Promise((r) => (resolveSleep = r)));
+    api.getPcHelpers.mockResolvedValue({
+      ...FRESH,
+      windDown: true,
+      rhythmMinutes: 120,
+      rhythmSummary: "Usually on: 6 PM–10 PM.",
+    });
+    api.forgetPcRhythm.mockResolvedValue({ ...FRESH, windDown: true });
+
+    render(<PcHelpers />);
+    const focusSwitch = await screen.findByRole("switch", { name: "Help with the app I was just in" });
+    const chip30 = screen.getByRole("button", { name: "30 min" });
+
+    // Double-click a switch -> 1 call and controls stay disabled until resolved.
+    await userEvent.dblClick(focusSwitch);
+    expect(api.setPcHelper).toHaveBeenCalledTimes(1);
+    expect(focusSwitch).toBeDisabled();
+    expect(chip30).toBeDisabled();
+    resolveSwitch({ ...FRESH, focusHelp: true, windDown: true, rhythmMinutes: 120, rhythmSummary: "Usually on: 6 PM–10 PM." });
+    expect(await screen.findByText("Saved.")).toBeVisible();
+    expect(focusSwitch).toBeEnabled();
+
+    // Double-click a sleep chip -> 1 call.
+    await userEvent.dblClick(chip30);
+    expect(api.setPcAutoSleep).toHaveBeenCalledTimes(1);
+    expect(api.setPcAutoSleep).toHaveBeenCalledWith(30);
+    expect(chip30).toBeDisabled();
+    resolveSleep({ ...FRESH, focusHelp: true, windDown: true, autoSleepMin: 30, rhythmMinutes: 120, rhythmSummary: "Usually on: 6 PM–10 PM." });
+    expect(await screen.findByRole("button", { name: "30 min" })).toHaveAttribute("aria-pressed", "true");
+
+    // One click on Forget my rhythm -> 0 calls; Keep cancels; second click + Forget -> 1 call.
+    await userEvent.click(screen.getByRole("button", { name: "Forget my rhythm" }));
+    expect(api.forgetPcRhythm).toHaveBeenCalledTimes(0);
+    const confirm = screen.getByRole("group", { name: "Forget your learned rhythm?" });
+    await userEvent.click(within(confirm).getByRole("button", { name: "Keep" }));
+    expect(api.forgetPcRhythm).toHaveBeenCalledTimes(0);
+    expect(screen.queryByRole("group", { name: "Forget your learned rhythm?" })).toBeNull();
+
+    await userEvent.click(screen.getByRole("button", { name: "Forget my rhythm" }));
+    await userEvent.click(within(screen.getByRole("group", { name: "Forget your learned rhythm?" })).getByRole("button", { name: "Forget" }));
+    expect(api.forgetPcRhythm).toHaveBeenCalledTimes(1);
+    expect(await screen.findByText("Still learning. A few days of use fills this in.")).toBeVisible();
   });
 });

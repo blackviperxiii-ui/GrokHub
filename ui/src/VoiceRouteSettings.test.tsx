@@ -115,4 +115,17 @@ describe("VoiceRouteSettings", () => {
     const group = await screen.findByRole("group", { name: "Voice routing mode" });
     expect(within(group).getByRole("button", { name: "Local only" })).toHaveAttribute("aria-pressed", "true");
   });
+
+  it("shows a Loading placeholder while getVoiceRoute is pending", async () => {
+    let resolveLoad!: (cfg: VoiceRouteConfig) => void;
+    api.getVoiceRoute.mockImplementationOnce(
+      () => new Promise((resolve) => (resolveLoad = resolve)),
+    );
+    render(<VoiceRouteSettings />);
+    const status = screen.getByRole("status");
+    expect(status).toHaveTextContent("Loading voice routing…");
+    expect(status).toHaveAttribute("aria-busy", "true");
+    resolveLoad({ mode: "auto", redactPii: false });
+    expect(await screen.findByRole("group", { name: "Voice routing mode" })).toBeVisible();
+  });
 });
