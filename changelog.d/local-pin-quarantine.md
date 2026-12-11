@@ -1,0 +1,2 @@
+- Offline chat now says which file of the pinned local model is missing, the wrong size, or in quarantine, instead of "no model downloaded" while Settings still lists the model. Model files that an older safety check moved to quarantine come back on their own once they pass today's check.
+- Measured local model speeds now show one decimal, like "6.1 tok/s measured".

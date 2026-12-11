@@ -110,7 +110,7 @@ fn a_request_waits_for_the_speed_test_and_asks_it_to_stop() {
     assert!(!speed_test_wanted_back());
 }
 
-fn idle_child_sidecar(idle_unload_secs: u64, last_used_secs: u64) -> Sidecar {
+pub(super) fn idle_child_sidecar(idle_unload_secs: u64, last_used_secs: u64) -> Sidecar {
     #[cfg(windows)]
     let child = Command::new("ping")
         .args(["-n", "60", "127.0.0.1"])

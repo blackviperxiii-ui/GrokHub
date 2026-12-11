@@ -671,7 +671,7 @@ fn memory_words(mem: Memory) -> &'static str {
 /// The catalog speed estimate for `m` on `p`, or the speed test's number.
 fn speed(p: &Profile, m: &LocalModel, bench: &BenchCache) -> String {
     if let Some(t) = bench.get(m.id) {
-        return format!("{t} tok/s measured");
+        return format!("{t:.1} tok/s measured");
     }
     let est = match p.budget().0 {
         Memory::Gpu => m.tok_s.gpu,
@@ -1171,6 +1171,9 @@ fn found_models(config_dir: &Path) -> Vec<FoundModel> {
     let Some(home) = nyx_core::paths::user_home() else {
         return Vec::new();
     };
+    // Files an older scanner moved aside come back when today's scan passes;
+    // the rest stay in quarantine with today's reason.
+    let kept = local_sidecar::restore_quarantined(config_dir).kept;
     let ollama = std::env::var("OLLAMA_MODELS").ok();
     let dirs: Vec<PathBuf> = [models_dir(), Some(config_dir.join("models"))]
         .into_iter()
@@ -1183,10 +1186,11 @@ fn found_models(config_dir: &Path) -> Vec<FoundModel> {
         .filter(|f| !local_sidecar::helper_gguf(&f.path))
         .collect();
     for f in &mut out {
-        if f.blocked.is_some()
+        if let Some(why) = &f.blocked
             && let Some(root) = dirs.iter().find(|d| f.path.starts_with(d))
             && let Ok(q) = nyx_core::gguf_scan::quarantine(&f.path, root)
         {
+            f.blocked = Some(format!("{why} Moved to quarantine."));
             f.path = q;
         }
     }
@@ -1215,9 +1219,15 @@ fn found_models(config_dir: &Path) -> Vec<FoundModel> {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            let why = nyx_core::gguf_scan::scan_file(&p)
-                .err()
-                .map(|w| nyx_core::gguf_scan::friendly_scan_reason(&w))
+            let why = kept
+                .iter()
+                .find(|(k, _)| *k == p)
+                .map(|(_, why)| why.clone())
+                .or_else(|| {
+                    nyx_core::gguf_scan::scan_file(&p)
+                        .err()
+                        .map(|w| nyx_core::gguf_scan::friendly_scan_reason(&w))
+                })
                 .unwrap_or_else(|| "This quarantined model file failed the safety check.".into());
             out.push(FoundModel {
                 name,
@@ -1313,7 +1323,9 @@ fn view_with(
     let loaded_catalog =
         local_sidecar::loaded().and_then(|l| nyx_agent::route::local_swap::catalog_for(&l.model));
     let forced_label = local_sidecar::preferred_label(config_dir);
-    let forced_catalog = (!config.preferred_model.trim().is_empty())
+    // A pin whose files aren't all on disk claims no speed and says why.
+    let pin_problem = local_sidecar::pin_state(config_dir).problem();
+    let forced_catalog = (!config.preferred_model.trim().is_empty() && pin_problem.is_none())
         .then(|| config.preferred_model.trim())
         .and_then(|id| {
             ls::model_by_id(id).or_else(|| {
@@ -1338,6 +1350,17 @@ fn view_with(
             .as_ref()
             .map(|(name, cat)| (name.as_str(), *cat)),
     );
+    if let Some(problem) = pin_problem
+        .as_ref()
+        .filter(|_| !set_up && status.state != "Off")
+    {
+        let mut c = problem.chars();
+        let first: String = c
+            .next()
+            .map(|f| f.to_uppercase().collect())
+            .unwrap_or_default();
+        status.reason = format!("{first}{}.", c.as_str());
+    }
     if let Some(notice) = local_gov::notice().filter(|_| set_up && status.state != "Off") {
         status.reason = format!("{}. {notice}", status.reason);
     }
@@ -1358,9 +1381,11 @@ fn view_with(
     let load_error = if config.preferred_model.trim().is_empty() {
         None
     } else {
-        take_manual_load_error().or_else(|| match local_sidecar::runtime(config_dir) {
-            local_sidecar::Runtime::Error(why) => Some(why),
-            _ => None,
+        pin_problem.or_else(take_manual_load_error).or_else(|| {
+            match local_sidecar::runtime(config_dir) {
+                local_sidecar::Runtime::Error(why) => Some(why),
+                _ => None,
+            }
         })
     };
     LocalAiView {
@@ -1399,10 +1424,14 @@ pub fn model_file(path: &str, seen: &[String]) -> Result<FileRow, String> {
         return Err(format!("{} isn't a file.", path.display()));
     }
     if let Err(why) = nyx_core::gguf_scan::scan_file(&path) {
-        if let Some(root) = models_dir().filter(|d| path.starts_with(d)) {
-            let _ = nyx_core::gguf_scan::quarantine(&path, &root);
-        }
-        return Err(why);
+        let moved = models_dir()
+            .filter(|d| path.starts_with(d))
+            .is_some_and(|root| nyx_core::gguf_scan::quarantine(&path, &root).is_ok());
+        return Err(if moved {
+            format!("{why} Moved it to quarantine.")
+        } else {
+            why
+        });
     }
     Ok(file_row(&path, meta.len(), "Model file", seen))
 }

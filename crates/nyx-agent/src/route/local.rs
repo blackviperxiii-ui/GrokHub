@@ -381,12 +381,15 @@ pub fn unavailable_reason() -> String {
     if !switched_on() {
         return "Local AI is off in Settings".into();
     }
-    match config_dir().map(|d| super::local_sidecar::runtime(&d)) {
-        Some(Runtime::Missing) | None => "runtime missing".into(),
-        Some(Runtime::NoModel) => "no model downloaded".into(),
-        Some(Runtime::Error(e)) => e,
-        Some(Runtime::Loading) => "still loading".into(),
-        Some(Runtime::Ready | Runtime::Running) => {
+    let Some(dir) = config_dir() else {
+        return "runtime missing".into();
+    };
+    match super::local_sidecar::runtime(&dir) {
+        Runtime::Missing => "runtime missing".into(),
+        Runtime::NoModel => super::local_sidecar::no_model_reason(&dir),
+        Runtime::Error(e) => e,
+        Runtime::Loading => "still loading".into(),
+        Runtime::Ready | Runtime::Running => {
             bootstrap_error().unwrap_or_else(|| "it isn't running".into())
         }
     }
