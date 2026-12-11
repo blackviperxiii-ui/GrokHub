@@ -169,7 +169,10 @@ fn a_pinned_split_model_comes_back_from_quarantine_loads_and_answers() {
             &mut |d| deltas.push_str(d),
         )
         .expect("the model answers");
-    assert!(!reply.is_empty() || !deltas.is_empty());
+    assert_eq!(
+        (reply.as_str(), deltas.as_str()),
+        ("hello from local", "hello from local")
+    );
 
     assert_eq!(pin_state(&dir), PinState::Ready(shard1.clone()));
     assert_eq!(preferred_label(&dir).as_deref(), Some(m.name));
@@ -184,6 +187,7 @@ fn a_pinned_split_model_comes_back_from_quarantine_loads_and_answers() {
 
 #[test]
 fn a_rescan_puts_back_every_quarantined_file_that_passes() {
+    let _one = SLOT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
     let dir = crate::harness::test_dir("pin-rescan-restore");
     let models = dir.join("models");
     std::fs::create_dir_all(models.join("quarantine")).unwrap();
