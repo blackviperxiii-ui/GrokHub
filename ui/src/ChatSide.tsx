@@ -17,7 +17,7 @@ import {
   type PulsePage,
   type TileView,
 } from "./api";
-import { isCodeSession } from "./CodeProjects";
+import { isCodeSession } from "./codeSessionHelpers";
 import { NO_STEPS, XpBar } from "./xp";
 import { NyxDeskControls } from "./NyxDock";
 import { startPoll } from "./features/poll/startPoll";

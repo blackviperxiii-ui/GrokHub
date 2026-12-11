@@ -5,7 +5,8 @@
 import { useEffect, useState, type KeyboardEvent, type MouseEvent } from "react";
 import type { Capabilities, Profile } from "./api";
 import { Tooltip } from "./features/floating/Tooltip";
-import { railSections, railViews, VIEW_LABELS, type RailSectionId, type View } from "./Palette";
+import { railSections, railViews, type RailSectionId, type View } from "./paletteShell";
+import { preloadView, VIEW_LABELS } from "./features/views/viewRegistry";
 import { OVERFLOW_RAIL_SECTIONS, PRIMARY_RAIL_SECTIONS } from "./railPrefs";
 import { Avatar } from "./Profile";
 import { TabIcon } from "./TabIcon";
@@ -141,6 +142,8 @@ export function Rail({
           aria-description={pinHint}
           aria-current={view === name ? "page" : undefined}
           data-mobile-nav={name === "settings" || mobileViews.has(name) ? "true" : undefined}
+          onPointerEnter={() => preloadView(name)}
+          onFocus={() => preloadView(name)}
           onClick={() => {
             if (phoneRail) setMoreOpen(false);
             onOpen(name);
@@ -206,6 +209,8 @@ export function Rail({
                 type="button"
                 className="rail-avatar"
                 aria-label={`${profile.shownName}, Account settings`}
+                onPointerEnter={() => preloadView("settings")}
+                onFocus={() => preloadView("settings")}
                 onClick={onProfile}
               >
                 <Avatar profile={profile} className="rail-avatar-face" />

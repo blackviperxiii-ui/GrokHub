@@ -72,7 +72,7 @@ import {
 import { GameNote, useNoteStatus } from "./GameNote";
 import { engineStripChips, QuickChips, useChipRow, type StripChip } from "./Chips";
 import { ChatTabs } from "./ChatTabs";
-import { GoalAsk } from "./Goals";
+import { GoalAsk } from "./GoalAsk";
 import { ATTACH_MAX, AttachButton, AttachChips, useAttachments } from "./AttachChips";
 import {
   type Cut,
@@ -83,8 +83,8 @@ import {
   MessageMenu,
   withoutCut,
 } from "./DeleteMessage";
-import { Lightbox } from "./FeedCard";
-import type { View } from "./Palette";
+import { Lightbox } from "./Lightbox";
+import type { View } from "./features/views/viewRegistry";
 import { Markdown } from "./Markdown";
 import { displayText } from "./md";
 import { appendDraft, MAX_MS, Mic, REMOTE_MAX_MS } from "./Mic";
@@ -2638,7 +2638,7 @@ function ChatInner({
   // on, so rows that stream in, load above or go away don't move it; a new
   // query starts on the newest match, as the old app did. `seek` counts typed
   // queries and steps, the only things that move the view onto the match.
-  const hidden = hiddenRows(items, density);
+  const hidden = useMemo(() => hiddenRows(items, density), [items, density]);
   // Code's agent window (embedded) starts thoughts collapsed so a finished
   // run shows the Thought row, not thought text as a chat message.
   const thoughtsFolded = startsCollapsed(

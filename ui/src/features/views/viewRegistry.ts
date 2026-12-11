@@ -135,6 +135,19 @@ export const VIEW_LOADERS = {
   updates: () => import("../../UpdatesDrivers").then((m) => ({ default: m.UpdatesDrivers })),
 } as const;
 
+const preloaded = new Set<View>();
+
+/** Warm a lazy view chunk once on hover/focus intent so clicking feels instant. */
+export function preloadView(view: View): void {
+  if (preloaded.has(view)) return;
+  const load = (VIEW_LOADERS as Partial<Record<View, () => Promise<unknown>>>)[view];
+  if (!load) return;
+  preloaded.add(view);
+  void load().catch(() => {
+    preloaded.delete(view);
+  });
+}
+
 export function preloadViews(): void {
-  for (const load of Object.values(VIEW_LOADERS)) void load().catch(() => {});
+  preloadView("home");
 }

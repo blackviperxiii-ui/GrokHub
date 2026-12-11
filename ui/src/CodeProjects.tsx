@@ -19,6 +19,8 @@ import {
   type TodoWire,
 } from "./api";
 import { errorText } from "./errorText";
+import { folderName, isCodeSession } from "./codeSessionHelpers";
+export { folderName, isCodeSession };
 import { ErrorCard } from "./features/page-boundary/ErrorCard";
 import {
   archiveProjectSession,
@@ -64,17 +66,7 @@ export function claudeSessionPreview(row: ClaudeSessionRow, now: Date = new Date
   return `${turns} · ${whenLabel(row.updatedMs, now)}`;
 }
 
-/** The last part of a folder path, for a folder with no project row. */
-export function folderName(path: string): string {
-  const parts = path.split(/[\\/]/).filter(Boolean);
-  return parts[parts.length - 1] ?? path;
-}
 
-/** A chat bound to a Code project: its sessions and runners live in the
- * Editor (Projects / Helpers), not in Chat Hangout, History or Agents. */
-export function isCodeSession(row: { project?: string | null; main?: boolean }): boolean {
-  return !row.main && !!row.project;
-}
 
 /** The open project's saved chats, newest first. */
 export function projectSessions(chats: ChatRow[], project: string): ChatRow[] {

@@ -1,0 +1,1 @@
+- Performance: code-split non-startup views (`Palette`, `OnboardStage`, `FirstRun`, `CodeProjects`, `FeedCard`, `Goals`), memoize `hiddenRows` in Chat, and preload routes on hover/focus intent instead of eagerly fetching all 21 views on idle.

@@ -4,18 +4,22 @@ import {
   answersTo,
   chatRows,
   commandRows,
-  NO_CHATS,
-  NO_SLASH,
   rankPaletteRows,
   SETTINGS_KEYS,
   slashRows,
   type ChatHit,
-  type ChatSource,
-  type CommandId,
-  type CommandRunners,
+  type PaletteExtras,
   type SlashHit,
-  type SlashSource,
 } from "./paletteCommands";
+import {
+  NO_SOURCES,
+  railSections,
+  railViews,
+  type PaletteAction,
+  type PaletteRow,
+  type PaletteSources,
+  type RailNavOpts,
+} from "./paletteShell";
 import { paletteSettingsMatch } from "./features/settings/settingsSearchIndex";
 import { useDeveloperSettings } from "./features/fleet/useDeveloperSettings";
 import { revealItem, usePeek } from "./peek";
@@ -25,52 +29,18 @@ import { RAIL_SECTIONS, type RailPrefs, type RailSectionDef, type RailSectionId 
 import { useModalFocus } from "./ui";
 import { VIEW_LABELS, hasPage, pageViews, views, type View } from "./features/views/viewRegistry";
 
-export type { RailPrefs, RailSectionDef, RailSectionId, View };
-export { RAIL_SECTIONS, VIEW_LABELS, hasPage, pageViews, views };
-
-/** What a palette row does. */
-export type PaletteAction =
-  | { kind: "view"; view: View }
-  | { kind: "settings"; section: Section; targetText?: string }
-  | { kind: "ask"; text: string }
-  | { kind: "command"; id: CommandId }
-  | { kind: "chat"; id: string };
-
-export interface PaletteRow {
-  label: string;
-  action: PaletteAction;
-  /** The suggestion this row came from, taught on pick. */
-  chip?: QuickChip;
-  /** The key that does the same, shown at the row's right. */
-  keys?: string;
-}
-
-/** Where the rows beyond pages and Settings sections come from. */
-export interface PaletteSources {
-  runners: CommandRunners;
-  signedOut: boolean;
-  chats: ChatSource;
-  slash: SlashSource;
-  /** Suggested next steps, shown first while nothing is typed. */
-  chips?: readonly QuickChip[];
-  /** A suggestion was picked. */
-  onChip?: (chip: QuickChip) => void;
-  /** Whether developer-only Settings sections (Code) are unlocked. */
-  showDeveloper?: boolean;
-}
-
-/** Pages and Settings sections only. */
-export const NO_SOURCES: PaletteSources = { runners: {}, signedOut: false, chats: NO_CHATS, slash: NO_SLASH };
-
-/** The sources' rows for one query, already looked up. */
-export interface PaletteExtras {
-  runners: CommandRunners;
-  signedOut: boolean;
-  chats: readonly ChatHit[];
-  slash: readonly SlashHit[];
-  chips?: readonly QuickChip[];
-  showDeveloper?: boolean;
-}
+export type {
+  PaletteAction,
+  PaletteExtras,
+  PaletteRow,
+  PaletteSources,
+  RailNavOpts,
+  RailPrefs,
+  RailSectionDef,
+  RailSectionId,
+  View,
+};
+export { NO_SOURCES, RAIL_SECTIONS, VIEW_LABELS, hasPage, pageViews, railSections, railViews, views };
 
 const NO_EXTRAS: PaletteExtras = { runners: {}, signedOut: false, chats: [], slash: [] };
 
@@ -81,33 +51,6 @@ function chipRow(chip: QuickChip, views: readonly View[]): PaletteRow | null {
   if (chip.action === "ask") return { label, chip, action: { kind: "ask", text: chip.value } };
   const view = views.find((v) => v === chip.view);
   return view ? { label, chip, action: { kind: "view", view } } : null;
-}
-
-/** Pins for the rail. Omitted means nothing is pinned. */
-export type RailNavOpts = Pick<RailPrefs, "pinned">;
-
-/** Pages available on this platform, minus Settings (foot) and already listed. */
-function availablePages(caps: Capabilities, skip: ReadonlySet<string>): View[] {
-  return pageViews(caps).filter((view) => view !== "settings" && !skip.has(view));
-}
-
-/** The rail pages this platform has. Pins sit first. Settings stays at the foot. */
-export function railViews(caps: Capabilities, opts: RailNavOpts = { pinned: [] }): View[] {
-  const shown = new Set<string>(pageViews(caps));
-  const pinned: View[] = opts.pinned.filter((view) => shown.has(view) && view !== "settings");
-  const rest = availablePages(caps, new Set(pinned));
-  return shown.has("settings") ? [...pinned, ...rest, "settings"] : [...pinned, ...rest];
-}
-
-/** Groups with only the pages this platform has. Pins are omitted
- * (they sit above the groups). Empty groups are dropped. */
-export function railSections(caps: Capabilities, opts: RailNavOpts = { pinned: [] }): RailSectionDef[] {
-  const pinned = new Set<string>(opts.pinned);
-  const shown = new Set<string>(pageViews(caps));
-  return RAIL_SECTIONS.map((section) => ({
-    ...section,
-    views: section.views.filter((view) => shown.has(view) && !pinned.has(view)),
-  })).filter((section) => section.views.length > 0);
 }
 
 /** Older view words that still find the renamed views in the palette without
