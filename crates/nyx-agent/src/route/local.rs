@@ -529,8 +529,9 @@ const LOCAL_OFF_MSG: &str = "Use Local AI on this computer is turned off in Sett
 const UNLOADING_MSG: &str = "The on-device model is unloading right now. Try again in a moment.";
 
 /// `error` is a local turn's refusal before it reached the server
-/// ([`no_runtime_msg`] or a pause): it says nothing about the model's health,
-/// so the registry doesn't count it toward quarantine.
+/// ([`no_runtime_msg`] or a pause). The registry doesn't count it toward
+/// quarantine: a start that failed, even on memory, is the local start path's
+/// to retry and report, and the model never answered.
 pub fn never_reached_server(error: &str) -> bool {
     error.starts_with(START_FAILED_HEAD)
         || error.starts_with(LOCAL_PAUSED_MSG)
