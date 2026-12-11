@@ -496,7 +496,7 @@ export function Workflows() {
     template: WorkflowDef;
     source: "yours" | "edited";
   } | null>(null);
-  const [undoRemove, setUndoRemove] = useState<WorkflowDef | null>(null);
+  const [undoRemove, setUndoRemove] = useState<{ template: WorkflowDef; isNew: boolean } | null>(null);
   const seq = useRef(0);
   const [error, setError] = useState<string | null>(null);
   const { note, ok, fail } = useNote();
@@ -528,6 +528,7 @@ export function Workflows() {
     setError(null);
     setPending(null);
     setConfirmRemove(null);
+    setUndoRemove(null);
     setDraft({ def, isNew, saved: JSON.stringify(plain(def)), seq: seq.current });
   }
 
@@ -562,6 +563,7 @@ export function Workflows() {
     try {
       setPage(await saveWorkflow({ ...plain(draft.def), id: draftId }, draft.isNew));
       ok(`Saved workflow ${draft.def.name}.`);
+      setUndoRemove(null);
       setDraft(null);
     } catch (err) {
       setError(String(err));
@@ -581,15 +583,19 @@ export function Workflows() {
       <StatusLine note={note} />
       {undoRemove && (
         <div className="card-buttons" role="status">
-          <span>Removed {undoRemove.name}.</span>
+          <span>
+            {undoRemove.isNew
+              ? `Removed ${undoRemove.template.name}.`
+              : `Reset ${undoRemove.template.name}.`}
+          </span>
           <button
             type="button"
             className="quiet"
             disabled={busy}
             onClick={() =>
               void act(async () => {
-                const restore = undoRemove;
-                setPage(await saveWorkflow(restore, false));
+                const { template: restore, isNew } = undoRemove;
+                setPage(await saveWorkflow(restore, isNew));
                 setUndoRemove(null);
                 ok(`Restored ${restore.name}.`);
               })
@@ -704,7 +710,7 @@ export function Workflows() {
                       const snapshot = JSON.parse(JSON.stringify(t)) as WorkflowDef;
                       setPage(await resetWorkflow(t.id));
                       setConfirmRemove(null);
-                      setUndoRemove(snapshot);
+                      setUndoRemove({ template: snapshot, isNew: source === "yours" });
                       ok(
                         source === "yours"
                           ? `Removed ${t.name}.`
@@ -724,6 +730,8 @@ export function Workflows() {
         taken={new Set(page?.rows.map((r) => r.template.id))}
         onImported={(next, note) => {
           setPage(next);
+          setConfirmRemove(null);
+          setUndoRemove(null);
           ok(note);
         }}
       />

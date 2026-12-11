@@ -387,8 +387,19 @@ describe("Workflows", () => {
     const undoBtn = await screen.findByRole("button", { name: "Undo" });
     await userEvent.click(undoBtn);
     expect(api.saveWorkflow).toHaveBeenCalledTimes(1);
-    expect(api.saveWorkflow).toHaveBeenCalledWith(custom, false);
+    expect(api.saveWorkflow).toHaveBeenCalledWith(custom, true);
     expect(await screen.findByRole("listitem", { name: "Custom deploy" })).toBeVisible();
     expect(card("Custom deploy").getByText("3 steps · Blocked after 2 failed checks")).toBeVisible();
+
+    // Starting New workflow after a removal clears any pending Undo banner.
+    await userEvent.click(card("Custom deploy").getByRole("button", { name: "Remove" }));
+    await userEvent.click(
+      within(card("Custom deploy").getByRole("group", { name: "Remove Custom deploy?" })).getByRole("button", {
+        name: "Remove",
+      }),
+    );
+    expect(await screen.findByRole("button", { name: "Undo" })).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "New workflow" }));
+    expect(screen.queryByRole("button", { name: "Undo" })).toBeNull();
   });
 });
