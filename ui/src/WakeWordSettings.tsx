@@ -51,6 +51,8 @@ export function WakeWordSettings() {
   const [attempt, setAttempt] = useState(0);
   const [busy, setBusy] = useState(false);
   const acting = useRef(false);
+  const latest = useRef<WakeWordPage | null>(null);
+  const queue = useRef<Promise<unknown>>(Promise.resolve());
   const [saved, setSaved] = useState(false);
   const [skippedRoutes, setSkippedRoutes] = useState<string[]>([]);
   const [phrasesText, setPhrasesText] = useState("");
@@ -63,6 +65,7 @@ export function WakeWordSettings() {
     void getWakeWord()
       .then((next) => {
         if (cancelled) return;
+        latest.current = next;
         setPage(next);
         setError(null);
         setPhrasesText(next.phrases.join("\n"));
@@ -93,11 +96,19 @@ export function WakeWordSettings() {
   }
   const current = page;
 
+  // Saves run one at a time, so responses apply in the order they were sent.
+  function enqueue<T>(job: () => Promise<T>): Promise<T> {
+    const run = queue.current.then(job, job);
+    queue.current = run.catch(() => undefined);
+    return run;
+  }
+
   async function send(act: WakeWordAct): Promise<WakeWordPage | null> {
     setError(null);
     setSaved(false);
     try {
       const next = await wakeWordAct(act);
+      latest.current = next;
       setPage(next);
       setSaved(true);
       window.dispatchEvent(new CustomEvent<WakeWordPage>(WAKE_UPDATED_EVENT, { detail: next }));
@@ -113,7 +124,7 @@ export function WakeWordSettings() {
     acting.current = true;
     setBusy(true);
     try {
-      await send(act);
+      await enqueue(() => send(act));
     } finally {
       acting.current = false;
       setBusy(false);
@@ -124,8 +135,11 @@ export function WakeWordSettings() {
   // what was sent, so typing elsewhere (or more typing here) is never replaced.
   async function saveField(field: TextField) {
     const sent = field.draft;
-    if (field.normalize(sent) === field.fromPage(current)) return;
-    const next = await send(field.toAct(sent));
+    const next = await enqueue(async () => {
+      const before = latest.current ?? current;
+      if (field.normalize(sent) === field.fromPage(before)) return null;
+      return send(field.toAct(sent));
+    });
     if (next) field.setDraft((now) => (now === sent ? field.fromPage(next) : now));
   }
 
@@ -252,7 +266,10 @@ export function WakeWordSettings() {
           rows={2}
           value={routesText}
           placeholder={"hey cabin=nyx"}
-          onChange={(e) => edit(setRoutesText, e.target.value)}
+          onChange={(e) => {
+            setSkippedRoutes([]);
+            edit(setRoutesText, e.target.value);
+          }}
           onBlur={() => {
             setSkippedRoutes(parseRoutes(routesText).skipped);
             void saveField(routesField);

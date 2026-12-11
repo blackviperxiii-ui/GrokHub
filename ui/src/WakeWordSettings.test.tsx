@@ -161,4 +161,23 @@ describe("WakeWordSettings", () => {
     expect(await screen.findByText("Saved")).toBeInTheDocument();
     expect(api.wakeWordAct).toHaveBeenCalledTimes(1);
   });
+
+  it("sends a second field save only after the first one answers", async () => {
+    const pending = deferred<WakeWordPage>();
+    api.wakeWordAct.mockImplementationOnce(() => pending.promise);
+    const user = userEvent.setup();
+    render(<WakeWordSettings />);
+    await user.click(await screen.findByLabelText("Wake phrases"));
+    await user.keyboard("hey nyx");
+    await user.tab();
+    await user.keyboard("halt now");
+    await user.tab();
+    expect(api.wakeWordAct).toHaveBeenCalledTimes(1);
+    pending.resolve({ ...basePage(), phrases: ["hey nyx"] });
+    await waitFor(() => expect(api.wakeWordAct).toHaveBeenCalledTimes(2));
+    expect(api.wakeWordAct).toHaveBeenNthCalledWith(2, {
+      kind: "setStopPhrases",
+      phrases: ["halt now"],
+    });
+  });
 });
