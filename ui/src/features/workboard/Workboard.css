@@ -1540,6 +1540,11 @@
   box-shadow: var(--elev-2);
 }
 
+.workflows .workflow-editor-title {
+  margin: 0;
+  font-size: inherit;
+}
+
 .workflows .workflow-steps {
   list-style: none;
   margin: 0;
