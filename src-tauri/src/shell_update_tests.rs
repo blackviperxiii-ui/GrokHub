@@ -153,7 +153,12 @@ fn an_unstamped_windows_build_takes_the_nsis_entry() {
         Some("windows-x86_64-nsis")
     );
     assert_eq!(
-        manifest_target("windows", Some("/home/user/Apps/loadout.AppImage"), exe, &dir),
+        manifest_target(
+            "windows",
+            Some("/home/user/Apps/loadout.AppImage"),
+            exe,
+            &dir
+        ),
         Some("windows-x86_64-nsis")
     );
     std::fs::write(dir.join("source"), format!("{}\n", dir.display())).expect("receipt");
