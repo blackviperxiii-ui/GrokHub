@@ -8,6 +8,9 @@
 #   linux-x86_64-deb       nyx-agent-vX.Y.Z-linux-amd64.deb (installed
 #                          through pkexec dpkg -i)
 #   windows-x86_64-nsis    Nyx-Agent-Setup-X.Y.Z.exe
+#   windows-x86_64         same installer (alias for builds bundled with
+#                          --no-binary-patching, which carry no stamped
+#                          bundle type, and for older clients)
 #   darwin-aarch64-app     nyx-agent-vX.Y.Z-macos-arm64.app.tar.gz, only
 #                          when the release built macOS (a per-merge beta
 #                          doesn't)
@@ -57,6 +60,11 @@ one linux-x86_64-appimage "nyx-agent-v$ver-linux-amd64.AppImage"
 one linux-x86_64 "nyx-agent-v$ver-linux-amd64.AppImage"
 one linux-x86_64-deb "nyx-agent-v$ver-linux-amd64.deb"
 one windows-x86_64-nsis "Nyx-Agent-Setup-$ver.exe"
+# Same bytes and signature as -nsis: release.yml bundles Windows with
+# --no-binary-patching (to keep the Authenticode signature), so the exe has no
+# stamped bundle type and updaters from beta.1911 on look up only
+# windows-x86_64.
+one windows-x86_64 "Nyx-Agent-Setup-$ver.exe"
 mac="nyx-agent-v$ver-macos-arm64.app.tar.gz"
 if [ -e "$dir/$mac" ]; then
   one darwin-aarch64-app "$mac"

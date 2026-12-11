@@ -100,20 +100,20 @@ fn the_appimage_the_deb_the_mac_app_and_the_windows_installer_update_themselves(
         &dir
     ));
     assert_eq!(
-        linux_manifest_target(None, bin, &dir),
+        manifest_target("linux", None, bin, &dir),
         None,
         "clone install must not force the AppImage target"
     );
     let _ = std::fs::remove_file(dir.join("source"));
     assert_eq!(
-        linux_manifest_target(None, bin, &dir),
+        manifest_target("linux", None, bin, &dir),
         Some("linux-x86_64-appimage")
     );
     assert_eq!(
-        linux_manifest_target(Some("/home/user/Apps/loadout.AppImage"), bin, &dir),
+        manifest_target("linux", Some("/home/user/Apps/loadout.AppImage"), bin, &dir),
         Some("linux-x86_64-appimage")
     );
-    assert_eq!(linux_manifest_target(None, usr, &dir), None);
+    assert_eq!(manifest_target("linux", None, usr, &dir), None);
     assert!(updatable(
         "windows",
         None,
@@ -137,6 +137,79 @@ fn the_appimage_the_deb_the_mac_app_and_the_windows_installer_update_themselves(
     ));
     assert!(!updatable("android", None, false, bin, &dir));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_unstamped_windows_build_takes_the_nsis_entry() {
+    // release.yml bundles Windows with --no-binary-patching, so the exe has no
+    // bundle type; the key must not depend on one, or on $APPIMAGE or a
+    // clone receipt.
+    let dir = std::env::temp_dir().join(format!("shell-update-win-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("dir");
+    let exe = Path::new("C:/Users/user/AppData/Local/Nyx Agent/nyx-agent.exe");
+    assert_eq!(
+        manifest_target("windows", None, exe, &dir),
+        Some("windows-x86_64-nsis")
+    );
+    assert_eq!(
+        manifest_target(
+            "windows",
+            Some("/home/user/Apps/loadout.AppImage"),
+            exe,
+            &dir
+        ),
+        Some("windows-x86_64-nsis")
+    );
+    std::fs::write(dir.join("source"), format!("{}\n", dir.display())).expect("receipt");
+    assert_eq!(
+        manifest_target("windows", None, exe, &dir),
+        Some("windows-x86_64-nsis")
+    );
+    // macOS keeps the stamped bundle type.
+    assert_eq!(manifest_target("macos", None, exe, &dir), None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_failed_check_shows_on_the_updates_view_until_one_works() {
+    let dir = std::env::temp_dir().join(format!("shell-update-failed-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("dir");
+    record_check::<()>(&Err(
+        "that release has no update for this computer yet".into()
+    ));
+    assert_eq!(
+        UpdateView::now(&dir).check_failed.as_deref(),
+        Some("that release has no update for this computer yet")
+    );
+    record_check(&Ok(()));
+    assert_eq!(UpdateView::now(&dir).check_failed, None);
+    record_check::<()>(&Err("the server said 500".into()));
+    record_check::<()>(&Err(nyx_core::offline::OFFLINE_MSG.to_string()));
+    assert_eq!(
+        UpdateView::now(&dir).check_failed,
+        None,
+        "offline isn't a failed check"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(desktop)]
+#[test]
+fn a_release_with_no_entry_for_this_computer_reads_plainly() {
+    use tauri_plugin_updater::Error;
+    assert_eq!(
+        plugin::check_error_text(Error::TargetNotFound("windows-x86_64-nsis".into())),
+        "that release has no update for this computer yet"
+    );
+    assert_eq!(
+        plugin::check_error_text(Error::TargetsNotFound(vec![
+            "windows-x86_64-nsis".into(),
+            "windows-x86_64".into(),
+        ])),
+        "that release has no update for this computer yet"
+    );
 }
 
 #[test]

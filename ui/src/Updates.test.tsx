@@ -28,6 +28,7 @@ const STABLE: UpdateView = {
   note: null,
   available: null,
   rolledBack: null,
+  checkFailed: null,
 };
 const BETA: UpdateView = { ...STABLE, version: "3.5.0-beta.47", channel: "beta" };
 
@@ -109,6 +110,22 @@ describe("Updates", () => {
     act(() => api.handler?.({ ...BETA, available: "3.5.0-beta.49" }));
     expect(screen.getByRole("button", { name: "Download 3.5.0-beta.49" })).toBeInTheDocument();
     expect(api.installShellUpdate).not.toHaveBeenCalled();
+  });
+
+  it("says when the background check failed, and drops it once one works", async () => {
+    api.getUpdateStatus.mockResolvedValue({
+      ...BETA,
+      checkFailed: "that release has no update for this computer yet",
+    });
+    render(<Updates />);
+    expect(
+      await screen.findByText(
+        "The last update check didn't work: that release has no update for this computer yet.",
+      ),
+    ).toBeInTheDocument();
+    act(() => api.handler?.({ ...BETA, checkFailed: null }));
+    expect(screen.queryByText(/The last update check didn't work/)).toBeNull();
+    expect(screen.getByRole("button", { name: "Check now" })).toBeInTheDocument();
   });
 
   it("says when the last update was rolled back", async () => {
