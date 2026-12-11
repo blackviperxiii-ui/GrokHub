@@ -346,4 +346,49 @@ describe("Workflows", () => {
     expect(await box.findByText("Couldn't read that file. Try opening it again.")).toBeVisible();
     expect(api.previewWorkflowImport).not.toHaveBeenCalled();
   });
+
+  it("asks before removing a custom workflow, keeps it on Keep, and restores the exact template on Undo", async () => {
+    const custom: WorkflowDef = {
+      ...APP_UPDATE,
+      id: "custom-deploy",
+      name: "Custom deploy",
+    };
+    const withCustom: WorkflowLibrary = {
+      rows: [{ template: custom, source: "yours" }, ...LIBRARY.rows],
+      problems: [],
+    };
+    api.getWorkflowLibrary.mockResolvedValue(withCustom);
+    api.resetWorkflow.mockResolvedValue(LIBRARY);
+    api.saveWorkflow.mockResolvedValue(withCustom);
+
+    render(<Workflows />);
+    await screen.findByRole("list", { name: "All workflows" });
+
+    // First click opens confirmation naming the workflow without deleting anything.
+    await userEvent.click(card("Custom deploy").getByRole("button", { name: "Remove" }));
+    expect(api.resetWorkflow).toHaveBeenCalledTimes(0);
+    const confirmGroup = card("Custom deploy").getByRole("group", { name: "Remove Custom deploy?" });
+    expect(confirmGroup).toBeVisible();
+
+    // Clicking Keep leaves the workflow listed with the same steps and 0 reset calls.
+    await userEvent.click(within(confirmGroup).getByRole("button", { name: "Keep" }));
+    expect(api.resetWorkflow).toHaveBeenCalledTimes(0);
+    expect(card("Custom deploy").getByText("3 steps · Blocked after 2 failed checks")).toBeVisible();
+
+    // Confirming calls resetWorkflow once.
+    await userEvent.click(card("Custom deploy").getByRole("button", { name: "Remove" }));
+    const confirmAgain = card("Custom deploy").getByRole("group", { name: "Remove Custom deploy?" });
+    await userEvent.click(within(confirmAgain).getByRole("button", { name: "Remove" }));
+    expect(api.resetWorkflow).toHaveBeenCalledTimes(1);
+    expect(api.resetWorkflow).toHaveBeenCalledWith("custom-deploy");
+    expect(screen.queryByRole("listitem", { name: "Custom deploy" })).toBeNull();
+
+    // Clicking Undo restores the exact removed template via saveWorkflow.
+    const undoBtn = await screen.findByRole("button", { name: "Undo" });
+    await userEvent.click(undoBtn);
+    expect(api.saveWorkflow).toHaveBeenCalledTimes(1);
+    expect(api.saveWorkflow).toHaveBeenCalledWith(custom, false);
+    expect(await screen.findByRole("listitem", { name: "Custom deploy" })).toBeVisible();
+    expect(card("Custom deploy").getByText("3 steps · Blocked after 2 failed checks")).toBeVisible();
+  });
 });
