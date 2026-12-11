@@ -1,0 +1,1 @@
+- UI: show an ErrorCard with Try again on Workflows load failure, replace regex/ref labels with plain wording, and clamp numeric fields while keeping the last valid value on blank input.

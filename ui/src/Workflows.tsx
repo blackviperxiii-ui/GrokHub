@@ -15,6 +15,7 @@ import {
 } from "./api";
 import { PRODUCT_NAME } from "./brand";
 import { errorText } from "./errorText";
+import { ErrorCard } from "./features/page-boundary/ErrorCard";
 import { ConfirmRow, StatusLine, useNote } from "./ui";
 import "./features/workboard/Workboard.css";
 
@@ -133,6 +134,40 @@ function Field(props: { label: string; value: string; onChange?: (v: string) => 
   );
 }
 
+function ClampedNumberInput({
+  value,
+  min,
+  max,
+  onChange,
+}: {
+  value: number;
+  min: number;
+  max: number;
+  onChange: (n: number) => void;
+}) {
+  const [raw, setRaw] = useState<string | null>(null);
+  return (
+    <input
+      type="number"
+      min={min}
+      max={max}
+      value={raw ?? String(value)}
+      onChange={(e) => {
+        const next = e.target.value;
+        if (next.trim() === "") {
+          setRaw("");
+          return;
+        }
+        const parsed = Number.parseInt(next, 10);
+        if (!Number.isFinite(parsed)) return;
+        setRaw(null);
+        onChange(Math.min(max, Math.max(min, parsed)));
+      }}
+      onBlur={() => setRaw(null)}
+    />
+  );
+}
+
 /** The fields one gate kind takes. */
 function GateFields({ gate, onChange }: { gate: WorkflowGate; onChange: (g: WorkflowGate) => void }) {
   switch (gate.kind) {
@@ -141,18 +176,17 @@ function GateFields({ gate, onChange }: { gate: WorkflowGate; onChange: (g: Work
         <>
           <Field label="Command" value={gate.run} onChange={(run) => onChange({ ...gate, run })} />
           <Field
-            label="Output must match (regex, optional)"
+            label="Output must match pattern (optional)"
             value={gate.expect ?? ""}
             onChange={(expect) => onChange({ ...gate, expect })}
           />
           <label className="field">
             <span>Still running after (seconds, 0 to wait for it to finish)</span>
-            <input
-              type="number"
+            <ClampedNumberInput
               min={0}
               max={600}
               value={gate.stays_up_s ?? 0}
-              onChange={(e) => onChange({ ...gate, stays_up_s: Number(e.target.value) })}
+              onChange={(stays_up_s) => onChange({ ...gate, stays_up_s })}
             />
           </label>
           <label className="check">
@@ -170,7 +204,7 @@ function GateFields({ gate, onChange }: { gate: WorkflowGate; onChange: (g: Work
     case "ci_green":
       return (
         <Field
-          label="Pull request or ref (owner/repo#123)"
+          label="Pull request link or owner/repo#123"
           value={gate.target}
           onChange={(target) => onChange({ ...gate, target })}
         />
@@ -182,12 +216,11 @@ function GateFields({ gate, onChange }: { gate: WorkflowGate; onChange: (g: Work
           <Field label="Reference" value={gate.reference} onChange={(reference) => onChange({ ...gate, reference })} />
           <label className="field">
             <span>Most pixels that may differ (%)</span>
-            <input
-              type="number"
+            <ClampedNumberInput
               min={0}
               max={100}
               value={gate.max_diff_pct}
-              onChange={(e) => onChange({ ...gate, max_diff_pct: Number(e.target.value) })}
+              onChange={(max_diff_pct) => onChange({ ...gate, max_diff_pct })}
             />
           </label>
         </>
@@ -258,12 +291,11 @@ function Editor(props: {
       <Field label="Summary" value={draft.summary} onChange={(summary) => onChange({ ...draft, summary })} />
       <label className="field">
         <span>Failed checks before the card is Blocked</span>
-        <input
-          type="number"
+        <ClampedNumberInput
           min={1}
           max={10}
           value={draft.retry.max}
-          onChange={(e) => onChange({ ...draft, retry: { ...draft.retry, max: Number(e.target.value) } })}
+          onChange={(max) => onChange({ ...draft, retry: { ...draft.retry, max } })}
         />
       </label>
       <ol className="workflow-steps" aria-label="Steps">
@@ -500,12 +532,54 @@ export function Workflows() {
   const seq = useRef(0);
   const [error, setError] = useState<string | null>(null);
   const { note, ok, fail } = useNote();
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const loadSeqRef = useRef(0);
   const [busy, setBusy] = useState(false);
   const busyRef = useRef(false);
 
+  const loadIntoState = (id: number) => {
+    void getWorkflowLibrary().then(
+      (next) => {
+        if (id !== loadSeqRef.current) return;
+        setPage(next);
+        setLoadError(null);
+        setLoading(false);
+      },
+      (err) => {
+        if (id !== loadSeqRef.current) return;
+        setLoadError(errorText(err));
+        setLoading(false);
+      },
+    );
+  };
+
   useEffect(() => {
-    getWorkflowLibrary().then(setPage, fail);
-  }, [fail]);
+    const id = ++loadSeqRef.current;
+    void getWorkflowLibrary().then(
+      (next) => {
+        if (id !== loadSeqRef.current) return;
+        setPage(next);
+        setLoadError(null);
+        setLoading(false);
+      },
+      (err) => {
+        if (id !== loadSeqRef.current) return;
+        setLoadError(errorText(err));
+        setLoading(false);
+      },
+    );
+    return () => {
+      loadSeqRef.current += 1;
+    };
+  }, []);
+
+  function retryLoad() {
+    const id = ++loadSeqRef.current;
+    setLoading(true);
+    setLoadError(null);
+    loadIntoState(id);
+  }
 
   async function act(run: () => Promise<void>) {
     if (busyRef.current) return;
@@ -639,7 +713,7 @@ export function Workflows() {
           Skipped {problem}
         </p>
       ))}
-      {page === null && !note && (
+      {page === null && loading && (
         <div className="wb-skel-grid" aria-busy="true">
           <span className="sr-only">Loading workflows…</span>
           {[0, 1].map((i) => (
@@ -650,6 +724,14 @@ export function Workflows() {
             </div>
           ))}
         </div>
+      )}
+      {page === null && !loading && loadError && (
+        <ErrorCard
+          message={loadError}
+          label="Workflows error"
+          retryLabel="Try again"
+          onRetry={retryLoad}
+        />
       )}
       {page && page.rows.length === 0 && (
         <div className="wb-empty-state">
