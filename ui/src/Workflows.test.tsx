@@ -432,4 +432,66 @@ describe("Workflows", () => {
     expect(api.saveWorkflow).toHaveBeenCalledTimes(1);
     expect(api.saveWorkflow).toHaveBeenCalledWith(editedTemplate, false);
   });
+
+  it("shows ErrorCard with Try again when initial load fails and recovers on Try again", async () => {
+    api.getWorkflowLibrary
+      .mockRejectedValueOnce(new Error("Workflow folder unreadable"))
+      .mockResolvedValueOnce(LIBRARY);
+
+    render(<Workflows />);
+    const alert = await screen.findByRole("alert", { name: "Workflows error" });
+    expect(alert).toHaveTextContent("Workflow folder unreadable");
+
+    await userEvent.click(within(alert).getByRole("button", { name: "Try again" }));
+    expect(api.getWorkflowLibrary).toHaveBeenCalledTimes(2);
+    expect(await screen.findByRole("list", { name: "All workflows" })).toBeVisible();
+    expect(card("App update").getByText("Built in")).toBeVisible();
+  });
+
+  it("uses plain labels without regex/ref jargon and preserves last valid value when number fields are cleared", async () => {
+    api.saveWorkflow.mockResolvedValue(LIBRARY);
+    render(<Workflows />);
+    await screen.findByRole("list", { name: "All workflows" });
+    await userEvent.click(card("App update").getByRole("button", { name: "View / Edit" }));
+
+    const form = within(screen.getByRole("form", { name: "Edit App update" }));
+    const step1 = within(form.getByRole("listitem", { name: "Step 1" }));
+    const step3 = within(form.getByRole("listitem", { name: "Step 3" }));
+
+    // Plain labels replace regex/ref jargon.
+    expect(step1.getByLabelText("Output must contain (optional)")).toBeVisible();
+    await userEvent.selectOptions(step3.getByLabelText("Check"), "ci_green");
+    expect(step3.getByLabelText("Pull request link")).toBeVisible();
+    expect(form.queryByText(/\bregex\b|\bref\b/i)).toBeNull();
+
+    // Clearing Failed checks never writes 0: saving sends the previous literal value (2).
+    const failedChecks = form.getByLabelText("Failed checks before the card is Blocked");
+    await userEvent.clear(failedChecks);
+    expect(failedChecks).toHaveValue(null);
+    await userEvent.click(form.getByRole("button", { name: "Save" }));
+    expect(api.saveWorkflow).toHaveBeenCalledTimes(1);
+    expect(api.saveWorkflow.mock.calls[0][0].retry.max).toBe(2);
+
+    // Out-of-range retry count clamps to max (10) and stays_up_s clears without saving 0 over a valid value.
+    await userEvent.click(card("App update").getByRole("button", { name: "View / Edit" }));
+    const reopened = within(screen.getByRole("form", { name: "Edit App update" }));
+    const retryAgain = reopened.getByLabelText("Failed checks before the card is Blocked");
+    await userEvent.clear(retryAgain);
+    await userEvent.type(retryAgain, "99");
+    expect(retryAgain).toHaveValue(10);
+
+    const step2Reopened = within(reopened.getByRole("listitem", { name: "Step 2" }));
+    const staysUp = step2Reopened.getByLabelText(
+      "Still running after (seconds, 0 to wait for it to finish)",
+    );
+    await userEvent.clear(staysUp);
+    expect(staysUp).toHaveValue(null);
+    await userEvent.click(reopened.getByRole("button", { name: "Save" }));
+    expect(api.saveWorkflow).toHaveBeenCalledTimes(2);
+    expect(api.saveWorkflow.mock.calls[1][0].retry.max).toBe(10);
+    expect(api.saveWorkflow.mock.calls[1][0].step[1].gate).toMatchObject({
+      kind: "command",
+      stays_up_s: 30,
+    });
+  });
 });
