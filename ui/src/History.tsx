@@ -29,7 +29,7 @@ import {
   type StepRow,
   type Transcript,
 } from "./api";
-import { isCodeSession } from "./CodeProjects";
+import { isCodeSession } from "./features/code/codeSessionHelpers";
 import { SavedCard } from "./SavedCard";
 import { Menu, MenuItem } from "./Menu";
 import { PageShell } from "./LayoutPrimitives";

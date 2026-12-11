@@ -67,8 +67,7 @@ import { useChipRow } from "./Chips";
 import { MicPrivacyIndicator } from "./MicPrivacyIndicator";
 import { RecordIndicator } from "./RecordIndicator";
 import { HALT_DONE, HALT_FAILED, HaltButton, HaltNote, haltShown, isHaltKey } from "./Halt";
-import { NO_SOURCES, Palette, type PaletteAction } from "./Palette";
-import { COMPOSER_SLASH, shellKeys, type CommandRunners } from "./paletteCommands";
+import { COMPOSER_SLASH, NO_SOURCES, shellKeys, type CommandRunners, type PaletteAction } from "./features/rail/paletteShell";
 import {
   loadRailPrefs,
   RAIL_PREFS_EVENT,
@@ -106,16 +105,18 @@ import {
   preloadViews,
   type View,
 } from "./features/views/viewRegistry";
-import { AutoNote, useAutoSetup } from "./AutoSetup";
-import { OnboardStage } from "./GetToKnowYou";
+import { AutoNote, useAutoSetup } from "./features/first-run/autoSetupNote";
 import { LocalSetupNote } from "./features/first-run/LocalSetupNote";
 import { useLocalSetup } from "./features/first-run/useLocalSetup";
 import { CloseDirtyPrompt } from "./features/code/CloseDirtyPrompt";
 import { WindowControls } from "./WindowControls";
 import { Loading } from "./features/loading/Loading";
 
-const FirstRun = lazy(() => import("./AutoSetup").then((m) => ({ default: m.FirstRun })));
+const FirstRun = lazy(() => import("./features/first-run/FirstRun").then((m) => ({ default: m.FirstRun })));
 const FirstRunV2 = lazy(() => import("./FirstRunV2").then((m) => ({ default: m.FirstRunV2 })));
+const OnboardStage = lazy(() => import("./GetToKnowYou").then((m) => ({ default: m.OnboardStage })));
+const loadPaletteModule = () => import("./Palette");
+const Palette = lazy(() => loadPaletteModule().then((m) => ({ default: m.Palette })));
 
 const Agents = lazy(VIEW_LOADERS.agents);
 const Connectors = lazy(VIEW_LOADERS.connectors);
@@ -1200,6 +1201,12 @@ export function App() {
             className="palette-open"
             aria-label="Command"
             title="Command palette (Ctrl+K)"
+            onPointerEnter={() => {
+              void loadPaletteModule();
+            }}
+            onFocus={() => {
+              void loadPaletteModule();
+            }}
             onClick={() => setPalette("all")}
           >
             <span>Command</span>
@@ -1260,7 +1267,9 @@ export function App() {
             </Suspense>
           )}
           {caps.autoSetup && (
-            <OnboardStage after={auto.reply !== null && !auto.reply.firstRun} auto={false} onSaved={readProfile} />
+            <Suspense fallback={null}>
+              <OnboardStage after={auto.reply !== null && !auto.reply.firstRun} auto={false} onSaved={readProfile} />
+            </Suspense>
           )}
           {caps.autoSetup && (
             <Suspense fallback={<Loading />}>
@@ -1268,20 +1277,22 @@ export function App() {
             </Suspense>
           )}
       {palette === "all" && (
-        <Palette
-          caps={caps}
-          sources={{
-            ...NO_SOURCES,
-            runners,
-            signedOut,
-            slash: COMPOSER_SLASH,
-            chips: paletteChips.chips,
-            onChip: paletteChips.picked,
-            showDeveloper: dev.visible,
-          }}
-          onPick={run}
-          onClose={() => setPalette(false)}
-        />
+        <Suspense fallback={null}>
+          <Palette
+            caps={caps}
+            sources={{
+              ...NO_SOURCES,
+              runners,
+              signedOut,
+              slash: COMPOSER_SLASH,
+              chips: paletteChips.chips,
+              onChip: paletteChips.picked,
+              showDeveloper: dev.visible,
+            }}
+            onPick={run}
+            onClose={() => setPalette(false)}
+          />
+        </Suspense>
       )}
       {sheet && (
         <Shortcuts

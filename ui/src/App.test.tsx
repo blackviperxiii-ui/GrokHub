@@ -794,7 +794,7 @@ describe("App", () => {
     render(<App />);
     await screen.findByRole("button", { name: "Pulse" });
     await userEvent.keyboard("{Control>}k{/Control}");
-    const dialog = screen.getByRole("dialog", { name: "Command palette" });
+    const dialog = await screen.findByRole("dialog", { name: "Command palette" });
     expect(within(dialog).getByLabelText("Search pages and commands")).toHaveFocus();
     await userEvent.keyboard("local{Enter}");
     expect(screen.queryByRole("dialog")).toBeNull();
@@ -854,6 +854,7 @@ describe("App", () => {
     render(<App />);
     await userEvent.click(await screen.findByRole("button", { name: "Pulse" }));
     await userEvent.click(screen.getByRole("button", { name: "Command" }));
+    await screen.findByRole("dialog", { name: "Command palette" });
     await userEvent.keyboard("tidy the board");
     await userEvent.click(screen.getByRole("option", { name: "Ask Nyx Agent: tidy the board" }));
     expect(screen.getByText("Chat page: tidy the board in this chat")).toBeVisible();
@@ -949,15 +950,17 @@ describe("App", () => {
     await screen.findByRole("button", { name: "Pulse" });
     await userEvent.click(screen.getByRole("button", { name: "Command" }));
     // Desktop control is in this shell, so the palette offers Halt.
-    expect(screen.getByRole("option", { name: "Halt" })).toBeInTheDocument();
+    expect(await screen.findByRole("option", { name: "Halt" })).toBeInTheDocument();
     await userEvent.keyboard("sign");
     await userEvent.click(await screen.findByRole("option", { name: "Sign in" }));
     expect(await screen.findByText("Settings for a desktop at account")).toBeVisible();
     await userEvent.keyboard("{Control>}k{/Control}");
+    await screen.findByRole("dialog", { name: "Command palette" });
     await userEvent.keyboard("keys{Enter}");
     expect(screen.getByRole("dialog", { name: "Keyboard shortcuts" })).toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "Close" }));
     await userEvent.keyboard("{Control>}k{/Control}");
+    await screen.findByRole("dialog", { name: "Command palette" });
     await userEvent.keyboard("new chat{Enter}");
     expect(screen.getByText("Chat page: in shell-new")).toBeVisible();
   });
@@ -967,6 +970,7 @@ describe("App", () => {
     render(<App />);
     await screen.findByRole("button", { name: "Pulse" });
     await userEvent.click(screen.getByRole("button", { name: "Command" }));
+    await screen.findByRole("dialog", { name: "Command palette" });
     await userEvent.keyboard("/pl");
     expect(await screen.findByRole("option", { name: "/plan" })).toBeInTheDocument();
     // A command that can't run in this shell has no row.
