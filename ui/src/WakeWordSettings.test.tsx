@@ -264,7 +264,10 @@ describe("WakeWordSettings", () => {
   });
 
   it("keeps a draft row in place when a saved row is changed", async () => {
-    const saved = [{ phrase: "hey cabin", profileId: "nyx" }];
+    const saved = [
+      { phrase: "hey cabin", profileId: "nyx" },
+      { phrase: "hey storm", profileId: "neutral" },
+    ];
     api.getWakeWord.mockResolvedValue({ ...basePage(), routes: saved });
     api.wakeWordAct.mockImplementation(async (act) => ({
       ...basePage(),
@@ -273,20 +276,17 @@ describe("WakeWordSettings", () => {
     const user = userEvent.setup();
     render(<WakeWordSettings />);
     await screen.findAllByRole("option", { name: "Pirate", hidden: true });
-    await user.click(screen.getByRole("button", { name: "Add route" }));
-    await user.type(screen.getByLabelText("Route 2 phrase"), "  ");
-    await user.selectOptions(screen.getByLabelText("Route 1 personality"), "pirate");
+    await user.clear(screen.getByLabelText("Route 1 phrase"));
+    await user.selectOptions(screen.getByLabelText("Route 2 personality"), "pirate");
     await waitFor(() =>
       expect(api.wakeWordAct).toHaveBeenLastCalledWith({
         kind: "setRoutes",
-        routes: [{ phrase: "hey cabin", profileId: "pirate" }],
+        routes: [{ phrase: "hey storm", profileId: "pirate" }],
       }),
     );
-    expect(screen.getByLabelText("Route 1 phrase")).toHaveValue("hey cabin");
-    expect(screen.getByLabelText("Route 1 personality")).toHaveValue("pirate");
-    expect(screen.getByLabelText("Route 2 phrase")).toHaveValue("  ");
-    await user.click(screen.getByLabelText("Route 2 phrase"));
-    await user.keyboard("hey storm");
-    expect(screen.getByLabelText("Route 2 phrase")).toHaveValue("  hey storm");
+    expect(screen.getByLabelText("Route 1 phrase")).toHaveValue("");
+    expect(screen.getByLabelText("Route 1 personality")).toHaveValue("nyx");
+    expect(screen.getByLabelText("Route 2 phrase")).toHaveValue("hey storm");
+    expect(screen.getByLabelText("Route 2 personality")).toHaveValue("pirate");
   });
 });
