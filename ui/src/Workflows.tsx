@@ -176,7 +176,7 @@ function GateFields({ gate, onChange }: { gate: WorkflowGate; onChange: (g: Work
         <>
           <Field label="Command" value={gate.run} onChange={(run) => onChange({ ...gate, run })} />
           <Field
-            label="Output must contain (optional)"
+            label="Output must match pattern (optional)"
             value={gate.expect ?? ""}
             onChange={(expect) => onChange({ ...gate, expect })}
           />
@@ -204,7 +204,7 @@ function GateFields({ gate, onChange }: { gate: WorkflowGate; onChange: (g: Work
     case "ci_green":
       return (
         <Field
-          label="Pull request link"
+          label="Pull request link or owner/repo#123"
           value={gate.target}
           onChange={(target) => onChange({ ...gate, target })}
         />
@@ -534,43 +534,51 @@ export function Workflows() {
   const { note, ok, fail } = useNote();
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const loadSeqRef = useRef(0);
   const [busy, setBusy] = useState(false);
   const busyRef = useRef(false);
 
-  useEffect(() => {
-    let cancelled = false;
-    getWorkflowLibrary().then(
+  const loadIntoState = (id: number) => {
+    void getWorkflowLibrary().then(
       (next) => {
-        if (cancelled) return;
+        if (id !== loadSeqRef.current) return;
         setPage(next);
         setLoadError(null);
         setLoading(false);
       },
       (err) => {
-        if (cancelled) return;
+        if (id !== loadSeqRef.current) return;
+        setLoadError(errorText(err));
+        setLoading(false);
+      },
+    );
+  };
+
+  useEffect(() => {
+    const id = ++loadSeqRef.current;
+    void getWorkflowLibrary().then(
+      (next) => {
+        if (id !== loadSeqRef.current) return;
+        setPage(next);
+        setLoadError(null);
+        setLoading(false);
+      },
+      (err) => {
+        if (id !== loadSeqRef.current) return;
         setLoadError(errorText(err));
         setLoading(false);
       },
     );
     return () => {
-      cancelled = true;
+      loadSeqRef.current += 1;
     };
   }, []);
 
   function retryLoad() {
+    const id = ++loadSeqRef.current;
     setLoading(true);
     setLoadError(null);
-    void getWorkflowLibrary().then(
-      (next) => {
-        setPage(next);
-        setLoadError(null);
-        setLoading(false);
-      },
-      (err) => {
-        setLoadError(errorText(err));
-        setLoading(false);
-      },
-    );
+    loadIntoState(id);
   }
 
   async function act(run: () => Promise<void>) {

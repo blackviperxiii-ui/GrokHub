@@ -459,9 +459,9 @@ describe("Workflows", () => {
     const step3 = within(form.getByRole("listitem", { name: "Step 3" }));
 
     // Plain labels replace regex/ref jargon.
-    expect(step1.getByLabelText("Output must contain (optional)")).toBeVisible();
+    expect(step1.getByLabelText("Output must match pattern (optional)")).toBeVisible();
     await userEvent.selectOptions(step3.getByLabelText("Check"), "ci_green");
-    expect(step3.getByLabelText("Pull request link")).toBeVisible();
+    expect(step3.getByLabelText("Pull request link or owner/repo#123")).toBeVisible();
     expect(form.queryByText(/\bregex\b|\bref\b/i)).toBeNull();
 
     // Clearing Failed checks never writes 0: saving sends the previous literal value (2).
@@ -472,10 +472,13 @@ describe("Workflows", () => {
     expect(api.saveWorkflow).toHaveBeenCalledTimes(1);
     expect(api.saveWorkflow.mock.calls[0][0].retry.max).toBe(2);
 
-    // Out-of-range retry count clamps to max (10) and stays_up_s clears without saving 0 over a valid value.
+    // Out-of-range retry counts clamp to [min=1, max=10], stays_up_s & max_diff_pct clamp/preserve values cleanly.
     await userEvent.click(card("App update").getByRole("button", { name: "View / Edit" }));
     const reopened = within(screen.getByRole("form", { name: "Edit App update" }));
     const retryAgain = reopened.getByLabelText("Failed checks before the card is Blocked");
+    await userEvent.clear(retryAgain);
+    await userEvent.type(retryAgain, "0");
+    expect(retryAgain).toHaveValue(1);
     await userEvent.clear(retryAgain);
     await userEvent.type(retryAgain, "99");
     expect(retryAgain).toHaveValue(10);
@@ -486,12 +489,24 @@ describe("Workflows", () => {
     );
     await userEvent.clear(staysUp);
     expect(staysUp).toHaveValue(null);
+
+    const step3Reopened = within(reopened.getByRole("listitem", { name: "Step 3" }));
+    await userEvent.selectOptions(step3Reopened.getByLabelText("Check"), "screenshot_diff");
+    const maxDiff = step3Reopened.getByLabelText("Most pixels that may differ (%)");
+    await userEvent.clear(maxDiff);
+    await userEvent.type(maxDiff, "150");
+    expect(maxDiff).toHaveValue(100);
+
     await userEvent.click(reopened.getByRole("button", { name: "Save" }));
     expect(api.saveWorkflow).toHaveBeenCalledTimes(2);
     expect(api.saveWorkflow.mock.calls[1][0].retry.max).toBe(10);
     expect(api.saveWorkflow.mock.calls[1][0].step[1].gate).toMatchObject({
       kind: "command",
       stays_up_s: 30,
+    });
+    expect(api.saveWorkflow.mock.calls[1][0].step[2].gate).toMatchObject({
+      kind: "screenshot_diff",
+      max_diff_pct: 100,
     });
   });
 });
