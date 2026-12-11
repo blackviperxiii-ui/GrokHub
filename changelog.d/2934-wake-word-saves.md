@@ -1,0 +1,1 @@
+- Wake word settings: saving one box no longer overwrites what you're typing in another, saves run in order, an unchanged box sends nothing, and a failed load shows Try again instead of hiding the section.
