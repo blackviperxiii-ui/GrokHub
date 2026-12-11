@@ -5,7 +5,7 @@
 #   2) No new #[tauri::command] definitions in src-tauri/src/lib.rs beyond
 #      LIB_RS_COMMANDS_MAX (put new backend modules in src-tauri/src/<name>/).
 UI_BASELINE="scripts/ci-guards.d/baselines/26-feature-folders-ui.txt"
-LIB_MAX="${LIB_RS_COMMANDS_MAX:-557}"
+LIB_MAX="${LIB_RS_COMMANDS_MAX:-129}"
 if python3 - "$UI_BASELINE" "$LIB_MAX" <<'PY'
 import pathlib
 import re

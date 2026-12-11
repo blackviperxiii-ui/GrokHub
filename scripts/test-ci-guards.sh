@@ -115,7 +115,7 @@ failed=0
 run_guard() {
   local expect="$1" name="$2" shim="${3:-}" rc=0
   PATH="$TMP/shim:$PATH" FAIL_GIT_SUBCMD="$shim" FAIL_GIT_ARGS="${FAIL_GIT_ARGS:-}" GITHUB_EVENT_NAME=pull_request \
-    GITHUB_BASE_REF=beta GITHUB_PR_LABELS="${LABELS:-none}" LIB_RS_COMMANDS_MAX="${LIB_RS_COMMANDS_MAX:-557}" \
+    GITHUB_BASE_REF=beta GITHUB_PR_LABELS="${LABELS:-none}" LIB_RS_COMMANDS_MAX="${LIB_RS_COMMANDS_MAX:-129}" \
     bash "$W/scripts/ci-guards.sh" >"$TMP/out.log" 2>&1 || rc=$?
   if { [[ "$expect" == pass && $rc -eq 0 ]] || [[ "$expect" == fail && $rc -ne 0 ]]; }; then
     echo "ok   $name"

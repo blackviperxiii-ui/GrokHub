@@ -42,11 +42,18 @@ mod code_rollback;
 mod code_sessions;
 mod commands;
 mod model_lifecycle;
+pub(crate) use commands::chat_history::stage_paths;
 #[cfg(test)]
 pub(crate) use commands::code::code_resume_noted;
+#[cfg(desktop)]
+use commands::desktop_nyx::{desktop_nyx_from_tray, desktop_nyx_watch};
+#[cfg(test)]
+pub(crate) use commands::fleet::set_lan_listeners_in;
+#[cfg(test)]
+pub(crate) use commands::workboard::{noted_resume, noted_say, sessions_board_facts};
 pub mod command_box;
 #[cfg(desktop)]
-mod companions;
+pub(crate) mod companions;
 // The Code tab's logic lives in nyx-code (shared with the cabin); the
 // old module names stay so the commands below and settings read the same.
 pub use nyx_code::activity as code_activity;
@@ -84,7 +91,7 @@ pub mod games;
 pub mod goals;
 #[cfg(desktop)]
 pub mod headless_service;
-mod helper_asks;
+pub(crate) mod helper_asks;
 #[cfg(desktop)]
 mod helper_loop;
 pub mod history;
@@ -151,7 +158,7 @@ pub mod onboard;
 pub mod opener;
 pub mod openrouter_sign_in;
 #[cfg(desktop)]
-mod os_extras;
+pub(crate) mod os_extras;
 pub mod pc_files;
 #[cfg(desktop)]
 pub mod pc_files_run;
@@ -211,7 +218,7 @@ pub mod suggested;
 mod task_feed;
 mod team;
 pub mod thread_otbr;
-mod turns;
+pub(crate) mod turns;
 pub mod unattended;
 #[cfg(desktop)]
 mod update_rollback;
@@ -371,7 +378,7 @@ fn view(settings: &ShellSettings) -> SettingsView {
     }
 }
 
-fn current(state: &ShellState) -> ShellSettings {
+pub(crate) fn current(state: &ShellState) -> ShellSettings {
     state
         .settings
         .lock()
@@ -503,173 +510,6 @@ async fn save_settings(
 #[tauri::command]
 fn get_bot_desktop(state: State<'_, ShellState>) -> bot_screen::BotDesktopView {
     bot_screen::view(current(&state).bot_desktop, None)
-}
-
-/// Connectors → Phone and chat apps.
-#[tauri::command]
-fn get_channels(state: State<'_, ShellState>) -> channels::ChannelsView {
-    channels::view(
-        &state.config_dir,
-        &nyx_agent::channels_net::os_keychain(),
-        None,
-    )
-}
-
-/// Checks a bot token with Telegram or Discord, saves it in the keychain and
-/// starts listening.
-#[tauri::command]
-async fn connect_channel(
-    state: State<'_, ShellState>,
-    kind: nyx_core::msg_channels::ChannelKind,
-    token: String,
-) -> Result<channels::ChannelsView, String> {
-    let dir = state.config_dir.clone();
-    off_main(move || channels::connect(&dir, &nyx_agent::channels_net::os_keychain(), kind, &token))
-        .await?
-}
-
-#[tauri::command]
-async fn disconnect_channel(
-    state: State<'_, ShellState>,
-    kind: nyx_core::msg_channels::ChannelKind,
-) -> Result<channels::ChannelsView, String> {
-    let dir = state.config_dir.clone();
-    off_main(move || channels::disconnect(&dir, &nyx_agent::channels_net::os_keychain(), kind))
-        .await?
-}
-
-/// A QR that pairs the phone which scans it with the Telegram bot. Desktop
-/// only: a browser on the hub never gets a link that pairs a stranger.
-#[tauri::command]
-async fn telegram_qr(state: State<'_, ShellState>) -> Result<channels::StartQr, String> {
-    let dir = state.config_dir.clone();
-    off_main(move || channels::telegram_qr(&dir, &nyx_agent::channels_net::os_keychain())).await?
-}
-
-/// A QR the Signal app scans to link the local signal-cli daemon to
-/// `number`'s account. Desktop only, like the Telegram QR.
-#[tauri::command]
-async fn signal_link_start(
-    state: State<'_, ShellState>,
-    number: String,
-) -> Result<channels::LinkQr, String> {
-    let dir = state.config_dir.clone();
-    off_main(move || channels::signal_link_start(&dir, &number)).await?
-}
-
-/// Waits (up to three minutes) for the phone to scan the Signal QR, then
-/// connects. Desktop only.
-#[tauri::command]
-async fn signal_link_finish(
-    state: State<'_, ShellState>,
-) -> Result<channels::ChannelsView, String> {
-    let dir = state.config_dir.clone();
-    off_main(move || channels::signal_link_finish(&dir, &nyx_agent::channels_net::os_keychain()))
-        .await?
-}
-
-/// The code a stranger was sent: they count as paired from now on.
-#[tauri::command]
-fn approve_channel_code(
-    state: State<'_, ShellState>,
-    code: String,
-) -> Result<channels::ChannelsView, String> {
-    channels::approve(
-        &state.config_dir,
-        &nyx_agent::channels_net::os_keychain(),
-        &code,
-    )
-}
-
-/// A signed webhook with a fresh secret, shown in this answer only.
-#[tauri::command]
-fn add_channel_webhook(
-    state: State<'_, ShellState>,
-    name: String,
-) -> Result<channels::ChannelsView, String> {
-    channels::add_webhook(
-        &state.config_dir,
-        &nyx_agent::channels_net::os_keychain(),
-        &name,
-    )
-}
-
-#[tauri::command]
-fn remove_channel_webhook(
-    state: State<'_, ShellState>,
-    name: String,
-) -> Result<channels::ChannelsView, String> {
-    channels::remove_webhook(
-        &state.config_dir,
-        &nyx_agent::channels_net::os_keychain(),
-        &name,
-    )
-}
-
-#[tauri::command]
-fn set_channel_asks(
-    state: State<'_, ShellState>,
-    kind: nyx_core::msg_channels::ChannelKind,
-    sender: String,
-    on: bool,
-) -> Result<channels::ChannelsView, String> {
-    channels::set_asks(
-        &state.config_dir,
-        &nyx_agent::channels_net::os_keychain(),
-        kind,
-        &sender,
-        on,
-    )
-}
-
-#[tauri::command]
-fn unpair_channel_sender(
-    state: State<'_, ShellState>,
-    kind: nyx_core::msg_channels::ChannelKind,
-    sender: String,
-) -> Result<channels::ChannelsView, String> {
-    channels::unpair(
-        &state.config_dir,
-        &nyx_agent::channels_net::os_keychain(),
-        kind,
-        &sender,
-    )
-}
-
-/// Let mail from one sender reach the assistant (the email channel).
-#[tauri::command]
-fn allow_email_sender(
-    state: State<'_, ShellState>,
-    sender: String,
-) -> Result<channels::ChannelsView, String> {
-    channels::allow_email_sender(
-        &state.config_dir,
-        &nyx_agent::channels_net::os_keychain(),
-        &sender,
-    )
-}
-
-/// Settings → General → Your browser.
-#[tauri::command]
-fn get_browser_attach(state: State<'_, ShellState>) -> browser_attach::AttachView {
-    browser_attach::load(&state.config_dir)
-}
-
-/// Saves the attached browser and its allowed sites, then restarts a running
-/// browser tool so its next step uses them.
-#[tauri::command]
-async fn save_browser_attach(
-    state: State<'_, ShellState>,
-    endpoint: String,
-    sites: Vec<String>,
-) -> Result<browser_attach::AttachView, String> {
-    let dir = state.config_dir.clone();
-    off_main(move || {
-        let saved = browser_attach::save(&dir, &endpoint, &sites)?;
-        nyx_agent::mcp::browser_attach_changed();
-        Ok(saved)
-    })
-    .await?
 }
 
 /// Settings → Bot Desktop's preview: the screen now, or nothing when it
@@ -1289,7 +1129,7 @@ fn with_service_tier(client: XaiClient, config_dir: &Path) -> XaiClient {
 /// [`model_client`] for a chat turn. With no usable sign-in or key and either
 /// Local AI or an added provider ready, the client has no xAI bearer and the
 /// router answers on that route instead.
-fn chat_client(config_dir: &Path) -> Result<(XaiClient, AuthKind), String> {
+pub(crate) fn chat_client(config_dir: &Path) -> Result<(XaiClient, AuthKind), String> {
     match model_client() {
         Ok((client, kind)) => Ok((with_service_tier(client, config_dir), kind)),
         Err(_)
@@ -1357,7 +1197,7 @@ fn signed_client(
 /// One turn's route. The router alone picks each step's provider (xAI, a
 /// provider you added, or Local AI), model and effort; this hands it the
 /// cabin's Local AI switch, OpenRouter policy and spend limits first.
-fn route(
+pub(crate) fn route(
     settings: &ShellSettings,
     session: agent::SessionMode,
     config_dir: &Path,
@@ -1397,7 +1237,7 @@ fn chat_route(
 
 /// An unattended run's gate from a turn's route: your Approvals, and the
 /// desktop while control is on and no game holds it.
-fn run_gate(route: &agent::Route) -> unattended::RunGate {
+pub(crate) fn run_gate(route: &agent::Route) -> unattended::RunGate {
     let game = route.desktop.then(unattended::game_hold).flatten();
     unattended::RunGate::scheduled(route.mode, route.desktop, game.as_deref())
 }
@@ -1513,21 +1353,21 @@ async fn toggle_message_reaction(
 
 /// One message from the composer: its text, how it runs and attached files
 /// (paths from `stage_attachment`).
-struct Turn {
-    text: String,
+pub(crate) struct Turn {
+    pub(crate) text: String,
     /// The words in `text` the person typed: only their `@` references expand.
-    typed: nyx_core::Typed,
+    pub(crate) typed: nyx_core::Typed,
     /// `/plan` or a follow-up chip names it; otherwise the app sends the
     /// message as a chat turn (`turns::pick_mode`).
-    mode: Option<agent::SessionMode>,
-    attachments: Vec<String>,
+    pub(crate) mode: Option<agent::SessionMode>,
+    pub(crate) attachments: Vec<String>,
     /// The page's local clock, for the day a finished step's XP lands on.
-    clock: Option<automations::Clock>,
+    pub(crate) clock: Option<automations::Clock>,
 }
 
 /// The chat the window has open, reopened at the next launch; empty for none.
 /// A failed write only loses that, so chat goes on.
-fn set_last_chat(state: &ShellState, conversation_id: &str) {
+pub(crate) fn set_last_chat(state: &ShellState, conversation_id: &str) {
     // The Chat tab's own: a session in the Code tab's agent window is not
     // what Chat reopens.
     if state.code_sessions.holds(conversation_id) {
@@ -1540,7 +1380,7 @@ fn set_last_chat(state: &ShellState, conversation_id: &str) {
 
 /// A chat load starting: it makes every load and pick before it stale. A Code
 /// tab session's load leaves the Chat tab's alone.
-fn begin_chat_load(state: &ShellState, conversation_id: &str) -> u64 {
+pub(crate) fn begin_chat_load(state: &ShellState, conversation_id: &str) -> u64 {
     let mut pick = state.chat_pick.lock().unwrap_or_else(|e| e.into_inner());
     if !state.code_sessions.holds(conversation_id) {
         *pick += 1;
@@ -1550,7 +1390,7 @@ fn begin_chat_load(state: &ShellState, conversation_id: &str) -> u64 {
 
 /// A chat load done: its chat is the one to reopen unless a newer load or
 /// pick started since.
-fn end_chat_load(state: &ShellState, ticket: u64, conversation_id: &str) {
+pub(crate) fn end_chat_load(state: &ShellState, ticket: u64, conversation_id: &str) {
     let pick = state.chat_pick.lock().unwrap_or_else(|e| e.into_inner());
     if *pick == ticket {
         save_last_chat(state, conversation_id);
@@ -1574,7 +1414,7 @@ fn save_last_chat(state: &ShellState, conversation_id: &str) {
     }
 }
 
-async fn chat_turn(
+pub(crate) async fn chat_turn(
     app: AppHandle,
     state: &ShellState,
     conversation_id: String,
@@ -2386,11 +2226,11 @@ fn close_chat(state: State<'_, ShellState>, conversation_id: String) {
     end_chat(&state, &conversation_id);
 }
 
-fn end_chat(state: &ShellState, conversation_id: &str) {
+pub(crate) fn end_chat(state: &ShellState, conversation_id: &str) {
     detach_chat(state, conversation_id, true);
 }
 
-fn detach_chat(state: &ShellState, conversation_id: &str, forget_code_session: bool) {
+pub(crate) fn detach_chat(state: &ShellState, conversation_id: &str, forget_code_session: bool) {
     drop_worker(state, conversation_id);
     // Drop the saved folder first, so a session with no turns can leave an
     // empty directory for `closed` to remove.
@@ -2411,7 +2251,7 @@ fn detach_chat(state: &ShellState, conversation_id: &str, forget_code_session: b
 
 /// Ends the chat's worker only: the chat stays open and keeps its tray, and
 /// its next message starts a worker that resumes from the saved file.
-fn drop_worker(state: &ShellState, conversation_id: &str) {
+pub(crate) fn drop_worker(state: &ShellState, conversation_id: &str) {
     let removed = state
         .chats
         .lock()
@@ -2425,452 +2265,8 @@ fn drop_worker(state: &ShellState, conversation_id: &str) {
 }
 
 /// The input kinds of the model a chat starts at, for the chips' notes.
-fn model_mods(state: &ShellState) -> Vec<String> {
+pub(crate) fn model_mods(state: &ShellState) -> Vec<String> {
     attach::modalities(&state.config_dir, &nyx_agent::route::host::chat_start().0)
-}
-
-/// A pasted or dropped file from the webview or the web app, as base64.
-#[tauri::command]
-async fn stage_attachment(
-    state: State<'_, ShellState>,
-    conversation_id: String,
-    name: String,
-    data: String,
-) -> Result<attach::Staged, String> {
-    let trays = state.trays.clone();
-    let config_dir = state.config_dir.clone();
-    let mods = model_mods(&state);
-    off_main(move || {
-        let mods: Vec<&str> = mods.iter().map(String::as_str).collect();
-        trays.stage_base64(&config_dir, &conversation_id, &name, &data, &mods)
-    })
-    .await?
-}
-
-/// Files dropped on the window, by path. The window only: the web app sends
-/// bytes.
-#[tauri::command]
-async fn stage_attachment_paths(
-    state: State<'_, ShellState>,
-    conversation_id: String,
-    paths: Vec<String>,
-) -> Result<Vec<attach::Outcome>, String> {
-    let trays = state.trays.clone();
-    let config_dir = state.config_dir.clone();
-    let mods = model_mods(&state);
-    let paths: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
-    off_main(move || {
-        stage_paths(
-            &trays,
-            &config_dir,
-            &mods,
-            &conversation_id,
-            paths.into_iter(),
-        )
-    })
-    .await
-}
-
-fn stage_paths(
-    trays: &attach::Trays,
-    config_dir: &Path,
-    mods: &[String],
-    conversation_id: &str,
-    paths: impl Iterator<Item = PathBuf>,
-) -> Vec<attach::Outcome> {
-    let mods: Vec<&str> = mods.iter().map(String::as_str).collect();
-    paths
-        .map(|path| {
-            trays
-                .stage_path(config_dir, conversation_id, &path, &mods)
-                .into()
-        })
-        .collect()
-}
-
-/// The composer's + button: the system picker, then each file is staged.
-#[tauri::command]
-async fn pick_attachments(
-    app: AppHandle,
-    conversation_id: String,
-) -> Result<Vec<attach::Outcome>, String> {
-    #[cfg(desktop)]
-    {
-        use tauri_plugin_dialog::DialogExt;
-        let (trays, config_dir, mods) = {
-            let state = app.state::<ShellState>();
-            (
-                state.trays.clone(),
-                state.config_dir.clone(),
-                model_mods(&state),
-            )
-        };
-        let picked = app
-            .dialog()
-            .file()
-            .set_title("Add to chat")
-            .blocking_pick_files()
-            .unwrap_or_default();
-        let paths: Vec<PathBuf> = picked
-            .into_iter()
-            .filter_map(|p| p.into_path().ok())
-            .collect();
-        off_main(move || {
-            stage_paths(
-                &trays,
-                &config_dir,
-                &mods,
-                &conversation_id,
-                paths.into_iter(),
-            )
-        })
-        .await
-    }
-    #[cfg(mobile)]
-    {
-        let _ = (app, conversation_id);
-        Err(attach::NO_PICKER.into())
-    }
-}
-
-/// The chip's ×.
-#[tauri::command]
-fn remove_attachment(state: State<'_, ShellState>, conversation_id: String, path: String) {
-    state.trays.remove(&conversation_id, &path);
-}
-
-/// History: the shell's saved chats, newest first.
-#[tauri::command]
-async fn list_chats(state: State<'_, ShellState>) -> Result<Vec<history::ChatRow>, String> {
-    let dir = state.config_dir.clone();
-    off_main(move || history::list(&dir)).await
-}
-
-#[tauri::command]
-async fn search_chats(
-    state: State<'_, ShellState>,
-    query: String,
-) -> Result<Vec<history::ChatRow>, String> {
-    let dir = state.config_dir.clone();
-    off_main(move || history::search(&dir, &query)).await
-}
-
-/// Opens a saved chat: its newest `limit` lines, and it becomes the chat the
-/// next launch reopens. The next message resumes it (`agent::serve`).
-#[tauri::command]
-async fn load_chat(
-    state: State<'_, ShellState>,
-    id: String,
-    limit: Option<usize>,
-) -> Result<history::Transcript, String> {
-    let dir = state.config_dir.clone();
-    let ticket = begin_chat_load(&state, &id);
-    let shown =
-        off_main(move || history::load(&dir, &id, limit.unwrap_or(history::LOAD_CAP))).await??;
-    end_chat_load(&state, ticket, &shown.id);
-    Ok(shown)
-}
-
-/// A saved chat folded into topic groups for the zoomed-out view.
-#[tauri::command]
-async fn chat_zoom(state: State<'_, ShellState>, id: String) -> Result<chat_zoom::Zoom, String> {
-    let dir = state.config_dir.clone();
-    off_main(move || chat_zoom::zoom(&dir, &id)).await?
-}
-
-/// The chat the Chat tab opens at launch: Main, made first if there is none.
-#[tauri::command]
-async fn get_start_chat(state: State<'_, ShellState>) -> Result<history::Transcript, String> {
-    let dir = state.config_dir.clone();
-    // Main is never a Code tab session.
-    let ticket = begin_chat_load(&state, "");
-    let shown = off_main(move || {
-        let id = chat_tabs::ensure_main(&dir, nyx_core::now_ms())?;
-        history::load(&dir, &id, history::LOAD_CAP)
-    })
-    .await??;
-    end_chat_load(&state, ticket, &shown.id);
-    Ok(shown)
-}
-
-/// Clear chat: a running reply stops and the chat's saved history goes.
-/// Main always stays, so clearing it swaps in an empty Main and returns it;
-/// any other chat returns nothing.
-#[tauri::command]
-async fn clear_chat(
-    state: State<'_, ShellState>,
-    id: String,
-) -> Result<Option<history::Transcript>, String> {
-    let dir = state.config_dir.clone();
-    let doomed = id.clone();
-    let fresh = off_main(move || {
-        if chat_tabs::main_id(&dir).as_deref() == Some(doomed.trim()) {
-            let main = chat_tabs::clear_main(&dir, nyx_core::now_ms())?;
-            history::load(&dir, &main, history::LOAD_CAP).map(Some)
-        } else {
-            history::delete(&dir, &doomed).map(|()| None)
-        }
-    })
-    .await??;
-    end_chat(&state, &id);
-    if let Some(shown) = &fresh {
-        set_last_chat(&state, &shown.id);
-    }
-    Ok(fresh)
-}
-
-#[tauri::command]
-async fn rename_chat(
-    state: State<'_, ShellState>,
-    id: String,
-    title: String,
-) -> Result<(), String> {
-    let dir = state.config_dir.clone();
-    off_main(move || history::rename(&dir, &id, &title)).await?
-}
-
-/// The page asks "Delete {title}?" first. A reply still running stops.
-#[tauri::command]
-async fn delete_chat(state: State<'_, ShellState>, id: String) -> Result<(), String> {
-    let dir = state.config_dir.clone();
-    let doomed = id.clone();
-    off_main(move || history::delete(&dir, &doomed)).await??;
-    end_chat(&state, &id);
-    Ok(())
-}
-
-/// Tab strip: live chats (not archived / not soft-deleted).
-#[tauri::command]
-async fn list_chat_tabs(state: State<'_, ShellState>) -> Result<Vec<chat_tabs::ChatTab>, String> {
-    let dir = state.config_dir.clone();
-    off_main(move || chat_tabs::list_tabs(&dir)).await
-}
-
-#[tauri::command]
-async fn list_archived_chats(
-    state: State<'_, ShellState>,
-) -> Result<Vec<chat_tabs::ChatTab>, String> {
-    let dir = state.config_dir.clone();
-    off_main(move || chat_tabs::list_archived(&dir)).await
-}
-
-#[tauri::command]
-async fn list_deleted_chats(
-    state: State<'_, ShellState>,
-) -> Result<Vec<chat_tabs::ChatTab>, String> {
-    let dir = state.config_dir.clone();
-    off_main(move || chat_tabs::list_deleted(&dir)).await
-}
-
-#[tauri::command]
-async fn chat_tab_switch(
-    state: State<'_, ShellState>,
-    id: String,
-) -> Result<chat_tabs::ChatTab, String> {
-    let dir = state.config_dir.clone();
-    off_main(move || chat_tabs::switch_tab(&dir, &id)).await?
-}
-
-#[tauri::command]
-async fn chat_tab_pin(state: State<'_, ShellState>, id: String) -> Result<bool, String> {
-    let dir = state.config_dir.clone();
-    off_main(move || chat_tabs::pin_tab(&dir, &id)).await?
-}
-
-#[tauri::command]
-async fn chat_tab_rename(
-    state: State<'_, ShellState>,
-    id: String,
-    title: String,
-) -> Result<(), String> {
-    let dir = state.config_dir.clone();
-    off_main(move || chat_tabs::rename_tab(&dir, &id, &title)).await?
-}
-
-#[tauri::command]
-async fn chat_tab_archive(
-    state: State<'_, ShellState>,
-    id: String,
-) -> Result<chat_tabs::ChatTab, String> {
-    let dir = state.config_dir.clone();
-    off_main(move || chat_tabs::archive_tab(&dir, &id, nyx_core::now_ms())).await?
-}
-
-#[tauri::command]
-async fn chat_tab_unarchive(
-    state: State<'_, ShellState>,
-    id: String,
-) -> Result<chat_tabs::ChatTab, String> {
-    let dir = state.config_dir.clone();
-    off_main(move || chat_tabs::unarchive_tab(&dir, &id)).await?
-}
-
-#[tauri::command]
-async fn chat_tab_soft_delete(
-    state: State<'_, ShellState>,
-    id: String,
-) -> Result<chat_tabs::ChatTab, String> {
-    let dir = state.config_dir.clone();
-    off_main(move || chat_tabs::soft_delete_tab(&dir, &id, nyx_core::now_ms())).await?
-}
-
-#[tauri::command]
-async fn chat_tab_restore_deleted(
-    state: State<'_, ShellState>,
-    id: String,
-) -> Result<chat_tabs::ChatTab, String> {
-    let dir = state.config_dir.clone();
-    off_main(move || chat_tabs::restore_deleted_tab(&dir, &id)).await?
-}
-
-/// Code tab: live sessions for one project (not archived, not deleted).
-#[tauri::command]
-async fn list_project_sessions(
-    state: State<'_, ShellState>,
-    project: String,
-) -> Result<Vec<chat_tabs::ChatTab>, String> {
-    let dir = state.config_dir.clone();
-    off_main(move || chat_tabs::list_project_sessions(&dir, &project)).await
-}
-
-/// Code tab: archived sessions for one project.
-#[tauri::command]
-async fn list_archived_project_sessions(
-    state: State<'_, ShellState>,
-    project: String,
-) -> Result<Vec<chat_tabs::ChatTab>, String> {
-    let dir = state.config_dir.clone();
-    off_main(move || chat_tabs::list_archived_project_sessions(&dir, &project)).await
-}
-
-/// Code tab: archive one project session in the chat-tab store. The file stays.
-#[tauri::command]
-async fn archive_project_session(
-    state: State<'_, ShellState>,
-    id: String,
-) -> Result<chat_tabs::ChatTab, String> {
-    let dir = state.config_dir.clone();
-    off_main(move || chat_tabs::archive_project_session(&dir, &id, nyx_core::now_ms())).await?
-}
-
-/// Code tab: put an archived project session back on the live list.
-#[tauri::command]
-async fn restore_project_session(
-    state: State<'_, ShellState>,
-    id: String,
-) -> Result<chat_tabs::ChatTab, String> {
-    let dir = state.config_dir.clone();
-    off_main(move || chat_tabs::restore_project_session(&dir, &id)).await?
-}
-
-/// Code tab: soft-delete the session in chat-tabs (keeping its session dir for Undo)
-/// and detach live runtime handles. Main is refused before anything stops.
-#[tauri::command]
-async fn delete_project_session(state: State<'_, ShellState>, id: String) -> Result<(), String> {
-    let dir = state.config_dir.clone();
-    let delete_id = id.clone();
-    off_main(move || chat_tabs::delete_project_session(&dir, &delete_id)).await??;
-    detach_chat(&state, &id, false);
-    Ok(())
-}
-
-/// Where History's Delete all is armed; the second click inside its window
-/// deletes (`history::delete_all`).
-static DELETE_ALL_ARM: Mutex<history::DeleteArm> = Mutex::new(history::DeleteArm::new());
-
-/// Delete all: the first click arms it, a second within 5 s (and not within
-/// half a second, a double-click's second half) deletes the chats of this
-/// app the first click counted, and answers with their ids. Replies still
-/// running stop. When a chat can't be deleted, the ones before it are gone
-/// and still named, with the reason in `error`, so their replies stop too.
-#[tauri::command]
-async fn delete_all_chats(state: State<'_, ShellState>) -> Result<history::DeleteAll, String> {
-    let dir = state.config_dir.clone();
-    let done =
-        off_main(move || history::delete_all(&dir, &DELETE_ALL_ARM, std::time::Instant::now()))
-            .await??;
-    for id in &done.ids {
-        end_chat(&state, id);
-    }
-    Ok(done)
-}
-
-/// Cancel on the armed Delete all, or its window lapsing on the page.
-#[tauri::command]
-fn cancel_delete_all() {
-    DELETE_ALL_ARM
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .cancel();
-}
-
-/// The sidebar's projects and folders, for History's Projects tree.
-#[tauri::command]
-async fn list_project_nodes(
-    state: State<'_, ShellState>,
-) -> Result<Vec<nyx_core::ProjectNode>, String> {
-    let dir = state.config_dir.clone();
-    off_main(move || history::project_nodes(&dir)).await?
-}
-
-/// Pins the chat, or unpins it when it is pinned; true when pinned now.
-#[tauri::command]
-async fn pin_chat(state: State<'_, ShellState>, id: String) -> Result<bool, String> {
-    let dir = state.config_dir.clone();
-    off_main(move || history::toggle_pin(&dir, &id)).await?
-}
-
-/// Grok CLI sessions and the cabin's chats, read only.
-#[tauri::command]
-async fn list_read_only_chats(
-    state: State<'_, ShellState>,
-    query: String,
-) -> Result<Vec<history::ReadOnlyRow>, String> {
-    let dir = state.config_dir.clone();
-    off_main(move || history::read_only(&dir, None, &query)).await
-}
-
-/// One of those chats' newest lines, shown in place; never resumed.
-#[tauri::command]
-async fn view_read_only_chat(
-    state: State<'_, ShellState>,
-    id: String,
-) -> Result<history::Transcript, String> {
-    let dir = state.config_dir.clone();
-    off_main(move || history::view_read_only(&dir, None, &id, history::LOAD_CAP)).await?
-}
-
-/// Tool steps a History search matched, over this app's chats.
-#[tauri::command]
-async fn search_steps(
-    state: State<'_, ShellState>,
-    query: String,
-) -> Result<Vec<history::StepRow>, String> {
-    let dir = state.config_dir.clone();
-    off_main(move || history::step_search(&dir, &query)).await
-}
-
-/// A bubble's Delete message…, after the page asked. The ask `text` goes
-/// alone; with `reply` its reply goes whole. A reply still running refuses.
-/// The idle worker ends, so the next message resumes from the trimmed file.
-#[tauri::command]
-async fn forget_message(
-    state: State<'_, ShellState>,
-    id: String,
-    reply: bool,
-    text: Option<String>,
-    later: usize,
-) -> Result<bool, String> {
-    let dir = state.config_dir.clone();
-    let key = id.clone();
-    let removed =
-        off_main(move || history::forget(&dir, &key, reply, text.as_deref(), later)).await??;
-    // A chat on the Claude plan: Claude Code's own session still has it.
-    if removed {
-        claude_chat::forget_session(&state.config_dir, &id)?;
-    }
-    drop_worker(&state, &id);
-    Ok(removed)
 }
 
 /// Agents: the open chat's to-dos and background tasks.
@@ -3049,7 +2445,7 @@ async fn get_task_detail(
     off_main(move || queue::detail(&conversation_id, &task_id)).await?
 }
 
-fn now_clock(clock: automations::Clock) -> nyx_core::LocalClock {
+pub(crate) fn now_clock(clock: automations::Clock) -> nyx_core::LocalClock {
     clock.at(nyx_core::now_ms())
 }
 
@@ -3952,570 +3348,6 @@ async fn journal_to_mission(
     off_main(move || journal::to_mission(&dir, &id, &conversation_id)).await?
 }
 
-/// The board file's mtime; the page reloads only when it changes.
-#[tauri::command]
-async fn workboard_stamp(state: State<'_, ShellState>) -> Result<u64, String> {
-    let dir = state.config_dir.clone();
-    off_main(move || workboard::stamp(&dir)).await
-}
-
-/// A card's progress log tail, read when its drawer opens.
-#[tauri::command]
-async fn workboard_log(
-    state: State<'_, ShellState>,
-    id: String,
-) -> Result<Vec<nyx_core::WorkLogEvent>, String> {
-    let dir = state.config_dir.clone();
-    off_main(move || workboard::log_tail(&dir, &id)).await
-}
-
-/// Resume a paused or interrupted run from its checkpoint (KB-03). An
-/// automation's or a background run's card resumes as an unattended run on
-/// that card; any other card sends its resume block once in its chat. A
-/// resumed step that may drive the desktop asks the game guard first.
-#[tauri::command]
-async fn workboard_resume(
-    state: State<'_, ShellState>,
-    id: String,
-    conversation_id: String,
-) -> Result<workboard::Resume, String> {
-    let settings = current(&state);
-    let dir = state.config_dir.clone();
-    // The chats the page sends into: the card's, and the open one.
-    let busy: std::collections::HashSet<String> = state
-        .chats
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .filter(|(_, s)| s.busy())
-        .map(|(id, _)| id.clone())
-        .collect();
-    let resumed = off_main(move || {
-        let card = nyx_core::work_run::read_board_file(&nyx_core::work_run::board_path(&dir))?
-            .into_iter()
-            .find(|c| c.id == id)
-            .ok_or_else(|| workboard::GONE.to_string())?;
-        if nyx_core::work_resume::resume_touches_desktop(&card, settings.desktop_control) {
-            if let Some(why) = unattended::game_hold() {
-                return Err(why);
-            }
-        }
-        if !run_resume::unattended_card(&card) {
-            // The page sends the block into the chat; a busy chat would drop it.
-            let into = [
-                card.thread_id.as_deref().unwrap_or_default(),
-                conversation_id.as_str(),
-                settings.last_chat.as_str(),
-            ];
-            if into.iter().any(|c| busy.contains(*c)) {
-                return Err("Wait for the chat to finish its answer first.".into());
-            }
-            let mode =
-                unattended::RunGate::scheduled(settings.approvals.mode(), false, None).wire();
-            return workboard::resume(&dir, &id, &conversation_id, mode);
-        }
-        resume_in_background(&dir, &settings, &id, false)?;
-        Ok(workboard::Resume {
-            conversation_id: String::new(),
-            prompt: String::new(),
-            background: true,
-            page: workboard::load(&dir)?,
-        })
-    })
-    .await??;
-    noted_resume(&state.config_dir, resumed)
-}
-
-/// A resume the page sends at once in its chat, noted with the chat as
-/// typed by no one: its block is the card's checkpoint and steps, which the
-/// model wrote.
-fn noted_resume(
-    config_dir: &Path,
-    resumed: workboard::Resume,
-) -> Result<workboard::Resume, String> {
-    if !resumed.background {
-        turns::note_sent(
-            config_dir,
-            &resumed.conversation_id,
-            &resumed.prompt,
-            &nyx_core::Typed::nothing(),
-        )?;
-    }
-    Ok(resumed)
-}
-
-/// Start an unattended resume of card `id`: the card goes to Doing now, and
-/// the run goes on its own thread.
-fn resume_in_background(
-    dir: &Path,
-    settings: &ShellSettings,
-    id: &str,
-    auto: bool,
-) -> Result<(), String> {
-    let route = route(settings, agent::SessionMode::Chat, dir)?;
-    let (model, _) = nyx_agent::route::host::chat_start();
-    let gate = run_gate(&route);
-    let job = run_resume::prepare(
-        dir,
-        id,
-        &model,
-        gate,
-        auto,
-        &nyx_agent::session_intact,
-        bg_runs::live_count(),
-        nyx_core::now_ms(),
-    )?;
-    let (dir, client, workspace) = (dir.to_path_buf(), route.client, route.workspace);
-    std::thread::spawn(move || {
-        run_resume::run(&dir, job, client, &model, workspace);
-    });
-    Ok(())
-}
-
-/// Every five seconds: the agent's own interrupted automation and background
-/// cards resume once per interruption, twice a day at most; past that they
-/// wait in Blocked and the bell says so. While runs are full, the agent is
-/// signed out or a game holds the desktop, a card waits, its try unspent.
-#[cfg(desktop)]
-fn start_auto_resume(app: AppHandle) {
-    use nyx_core::work_resume::AutoResume;
-    std::thread::spawn(move || loop {
-        std::thread::sleep(Duration::from_secs(5));
-        let state = app.state::<ShellState>();
-        let dir = state.config_dir.clone();
-        let now = nyx_core::now_ms();
-        for (card, decision) in run_resume::auto_picks(&dir, now) {
-            match decision {
-                AutoResume::GiveUp => {
-                    if let Some(stopped) = run_resume::give_up(&dir, &card.id, now) {
-                        os_extras::auto_resume_stopped(&app, &stopped.text);
-                        let _ = app.emit(run_resume::AUTO_RESUME_EVENT, &stopped);
-                    }
-                }
-                AutoResume::Go => {
-                    let settings = current(&state);
-                    let game = unattended::game_hold();
-                    let waits = run_resume::waits(
-                        &card,
-                        bg_runs::live_count(),
-                        settings.desktop_control,
-                        game.as_deref(),
-                    );
-                    if waits || chat_client(&dir).is_err() {
-                        continue;
-                    }
-                    if let Err(why) = resume_in_background(&dir, &settings, &card.id, true) {
-                        run_resume::auto_failed(&dir, &card.id, &why, now);
-                    }
-                }
-            }
-        }
-    });
-}
-
-/// Workboard → a card's own chat: Say gives the card its chat (the page's
-/// new id when it has none here) and the message, which the page then sends
-/// with `send_chat`, so it streams like any chat. Desktop only.
-#[tauri::command]
-async fn workboard_say(
-    state: State<'_, ShellState>,
-    id: String,
-    text: nyx_core::Typed,
-    conversation_id: String,
-) -> Result<card_chat::Say, String> {
-    let dir = state.config_dir.clone();
-    let typed = text.clone();
-    let said =
-        off_main(move || card_chat::say(&dir, &id, text.as_str(), &conversation_id)).await??;
-    noted_say(&state.config_dir, said, &typed)
-}
-
-/// A card chat's message, noted with its chat: it holds the card's work
-/// prompt and notes, and of it the person typed only `typed`.
-fn noted_say(
-    config_dir: &Path,
-    said: card_chat::Say,
-    typed: &nyx_core::Typed,
-) -> Result<card_chat::Say, String> {
-    turns::note_sent(config_dir, &said.conversation_id, &said.message, typed)?;
-    Ok(said)
-}
-
-/// The Workboard's queue, while the cabin is closed: once a second, the
-/// oldest queued card starts as a turn in its own chat when no chat of yours
-/// runs, no other queued card runs, there is room for background runs, no
-/// game holds it and the agent is ready.
-#[cfg(desktop)]
-fn start_card_queue(app: AppHandle) {
-    std::thread::spawn(move || {
-        let config_dir = app.state::<ShellState>().config_dir.clone();
-        card_chat::seed(&config_dir);
-        let mut queue = card_chat::Queue::default();
-        loop {
-            std::thread::sleep(Duration::from_secs(1));
-            let state = app.state::<ShellState>();
-            let foreground = state
-                .chats
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .values()
-                .any(|s| s.busy());
-            let gate = nyx_core::work_triage::QueueGate {
-                foreground,
-                bg_live: bg_runs::live_count() + run_resume::live_count(),
-                game: nyx_core::work_chat::queue_game_wait(&nyx_desktop::game_guard::peek()),
-                ..Default::default()
-            };
-            let now = nyx_core::now_ms();
-            let mode = match current(&state).approvals {
-                settings::Approvals::Auto => nyx_core::wire::PermissionMode::Auto,
-                settings::Approvals::Always => nyx_core::wire::PermissionMode::AlwaysApprove,
-            };
-            let ready = || chat_client(&config_dir).is_ok();
-            let new_chat = || card_chat::new_chat_id(now);
-            let look = card_chat::Look {
-                now,
-                gate,
-                ready: &ready,
-                new_chat: &new_chat,
-                mode,
-            };
-            let Some(start) = queue.tick(&config_dir, look) else {
-                continue;
-            };
-            let app = app.clone();
-            tauri::async_runtime::spawn(async move {
-                let state = app.state::<ShellState>();
-                // A queued card's work prompt: no one typed it.
-                let turn = Turn {
-                    text: start.message,
-                    typed: nyx_core::Typed::nothing(),
-                    mode: None,
-                    attachments: Vec::new(),
-                    clock: None,
-                };
-                let settings = current(&state);
-                let _ = chat_turn(app.clone(), &state, start.chat, turn, settings).await;
-            });
-        }
-    });
-}
-
-/// Sessions board facts from live chats, inbox waits, and transcript PR links.
-/// A tile shows its chat's title and last line, so a paired browser (`web`)
-/// gets only the chats a browser started, never the window's.
-fn sessions_board_facts(state: &ShellState, web: bool) -> Vec<sessions_board::SessionFact> {
-    use sessions_board::{RunStatus, SessionFact};
-    let dir = &state.config_dir;
-    let mut rows = history::list(dir);
-    if web {
-        let readable = web_chats::readable(dir);
-        rows.retain(|row| readable.sees(&row.id));
-    }
-    let waiting: std::collections::HashSet<String> = {
-        let mut set: std::collections::HashSet<String> = inbox::decisions(dir)
-            .into_iter()
-            .filter(|d| !d.chat_id.is_empty())
-            .map(|d| d.chat_id)
-            .collect();
-        for row in &rows {
-            if helper_asks::needs_you(&row.id) {
-                set.insert(row.id.clone());
-            }
-        }
-        set
-    };
-    let chats = state.chats.lock().unwrap_or_else(|e| e.into_inner());
-    let mut facts = Vec::with_capacity(rows.len());
-    for row in rows {
-        let busy = chats.get(&row.id).is_some_and(|s| s.busy()) || helper_asks::in_turn(&row.id);
-        let failed = session_recently_failed(dir, &row.id);
-        let run = if waiting.contains(&row.id) {
-            RunStatus::Waiting
-        } else if failed {
-            RunStatus::Failed
-        } else if busy {
-            RunStatus::Running
-        } else {
-            RunStatus::Idle
-        };
-        let (preview, prs, involving_me) = session_tile_bits(dir, &row.id);
-        facts.push(SessionFact {
-            id: row.id,
-            title: row.title,
-            updated_ms: row.updated,
-            preview,
-            run,
-            prs,
-            involving_me,
-        });
-    }
-    facts
-}
-
-fn session_recently_failed(config_dir: &Path, id: &str) -> bool {
-    let _config = nyx_agent::perm::ConfigGuard::set(config_dir);
-    match nyx_agent::work_for(id) {
-        Ok(works) => works.iter().any(|w| {
-            matches!(w.ended, Some(nyx_agent::Ended::Failed(_)))
-                && !matches!(
-                    w.state,
-                    nyx_agent::WorkState::Merged | nyx_agent::WorkState::Discarded
-                )
-        }),
-        Err(_) => false,
-    }
-}
-
-fn session_tile_bits(config_dir: &Path, id: &str) -> (String, Vec<sessions_board::PrLink>, bool) {
-    match history::load(config_dir, id, 40) {
-        Ok(t) => {
-            let mut involving_me = false;
-            let mut blob = String::new();
-            for line in &t.lines {
-                if matches!(line.role, history::Role::User) {
-                    involving_me = true;
-                }
-                if !blob.is_empty() {
-                    blob.push(' ');
-                }
-                blob.push_str(&line.text);
-            }
-            let preview = t
-                .lines
-                .iter()
-                .rev()
-                .find(|l| !l.text.trim().is_empty())
-                .map(|l| l.text.clone())
-                .unwrap_or_default();
-            (preview, sessions_board::extract_prs(&blob), involving_me)
-        }
-        Err(_) => (String::new(), Vec::new(), true),
-    }
-}
-
-/// Sessions board: conversations in columns by rules and pins.
-#[tauri::command]
-async fn get_sessions_board(
-    state: State<'_, ShellState>,
-    filter: Option<String>,
-    query: Option<String>,
-) -> Result<sessions_board::Page, String> {
-    sessions_board_get(&state, false, filter, query).await
-}
-
-/// [`get_sessions_board`], for a paired browser when `web`.
-async fn sessions_board_get(
-    state: &ShellState,
-    web: bool,
-    filter: Option<String>,
-    query: Option<String>,
-) -> Result<sessions_board::Page, String> {
-    let filter = sessions_board::PersonalFilter::parse(filter.as_deref().unwrap_or("everyone"));
-    let query = query.unwrap_or_default();
-    let dir = state.config_dir.clone();
-    let facts = sessions_board_facts(state, web);
-    off_main(move || Ok(sessions_board::page_from(&dir, facts, filter, &query))).await?
-}
-
-#[tauri::command]
-async fn sessions_board_stamp(state: State<'_, ShellState>) -> Result<u64, String> {
-    let dir = state.config_dir.clone();
-    off_main(move || Ok(sessions_board::stamp(&dir))).await?
-}
-
-#[tauri::command]
-async fn sessions_board_pin(
-    state: State<'_, ShellState>,
-    id: String,
-    column_id: String,
-    filter: Option<String>,
-    query: Option<String>,
-) -> Result<sessions_board::Page, String> {
-    sessions_board_pin_for(&state, false, id, column_id, filter, query).await
-}
-
-/// [`sessions_board_pin`], for a paired browser when `web`.
-async fn sessions_board_pin_for(
-    state: &ShellState,
-    web: bool,
-    id: String,
-    column_id: String,
-    filter: Option<String>,
-    query: Option<String>,
-) -> Result<sessions_board::Page, String> {
-    let filter = sessions_board::PersonalFilter::parse(filter.as_deref().unwrap_or("everyone"));
-    let query = query.unwrap_or_default();
-    let dir = state.config_dir.clone();
-    let facts = sessions_board_facts(state, web);
-    off_main(move || {
-        let mut spec = sessions_board::load(&dir);
-        sessions_board::set_pin(&mut spec, &id, &column_id)?;
-        sessions_board::save(&dir, &spec)?;
-        Ok(sessions_board::page_from(&dir, facts, filter, &query))
-    })
-    .await?
-}
-
-/// Board agent reshape: deterministic column edits (Auto only; no model picker).
-#[tauri::command]
-async fn sessions_board_reshape(
-    state: State<'_, ShellState>,
-    instruction: String,
-    filter: Option<String>,
-    query: Option<String>,
-) -> Result<sessions_board::ReshapeResult, String> {
-    sessions_board_reshape_for(&state, false, instruction, filter, query).await
-}
-
-/// [`sessions_board_reshape`], for a paired browser when `web`.
-async fn sessions_board_reshape_for(
-    state: &ShellState,
-    web: bool,
-    instruction: String,
-    filter: Option<String>,
-    query: Option<String>,
-) -> Result<sessions_board::ReshapeResult, String> {
-    let filter = sessions_board::PersonalFilter::parse(filter.as_deref().unwrap_or("everyone"));
-    let query = query.unwrap_or_default();
-    let dir = state.config_dir.clone();
-    let facts = sessions_board_facts(state, web);
-    off_main(move || {
-        let mut spec = sessions_board::load(&dir);
-        let note = sessions_board::reshape(&mut spec, &instruction)?;
-        sessions_board::save(&dir, &spec)?;
-        Ok(sessions_board::ReshapeResult {
-            note,
-            page: sessions_board::page_from(&dir, facts, filter, &query),
-        })
-    })
-    .await?
-}
-
-/// Workboard: the cabin's work cards from the same file, through the shared
-/// board lock and merge.
-#[tauri::command]
-async fn get_workboard(state: State<'_, ShellState>) -> Result<workboard::Page, String> {
-    let dir = state.config_dir.clone();
-    off_main(move || workboard::load(&dir)).await?
-}
-
-#[tauri::command]
-async fn workboard_add(
-    state: State<'_, ShellState>,
-    title: String,
-    detail: String,
-) -> Result<workboard::Page, String> {
-    let dir = state.config_dir.clone();
-    off_main(move || workboard::add(&dir, &title, &detail)).await?
-}
-
-#[tauri::command]
-async fn workboard_act(
-    state: State<'_, ShellState>,
-    id: String,
-    act: workboard::Act,
-) -> Result<workboard::Page, String> {
-    let dir = state.config_dir.clone();
-    off_main(move || workboard::act(&dir, &id, act)).await?
-}
-
-#[tauri::command]
-async fn workboard_work(
-    state: State<'_, ShellState>,
-    id: String,
-    conversation_id: Option<String>,
-) -> Result<workboard::Work, String> {
-    let dir = state.config_dir.clone();
-    off_main(move || workboard::work_in(&dir, &id, conversation_id.as_deref())).await?
-}
-
-/// Delete every archived card archived `days` ago or more (0: all of them),
-/// with their logs. The page asks first with the count.
-/// Start a playbook on a card: linked, then started as Work.
-#[tauri::command]
-async fn workboard_playbook(
-    state: State<'_, ShellState>,
-    id: String,
-    playbook: String,
-    name: String,
-) -> Result<workboard::Work, String> {
-    let dir = state.config_dir.clone();
-    off_main(move || workboard::start_playbook(&dir, &id, &playbook, &name)).await?
-}
-
-/// Home's Playbooks row: start that playbook on a new Workboard card.
-#[tauri::command]
-async fn home_run_playbook(
-    state: State<'_, ShellState>,
-    id: String,
-) -> Result<workboard::Work, String> {
-    let dir = state.config_dir.clone();
-    off_main(move || {
-        let page = playbooks::load(&dir);
-        let row = page
-            .rows
-            .iter()
-            .find(|r| r.id == id)
-            .ok_or("That playbook is gone. Open Playbooks to pick another.")?;
-        workboard::start_playbook_card(&dir, &row.id, &row.name, &row.summary)
-    })
-    .await?
-}
-
-/// Make it recurring: an automation from the card that then owns it.
-#[tauri::command]
-async fn workboard_recur(
-    state: State<'_, ShellState>,
-    id: String,
-    choice: usize,
-    clock: automations::Clock,
-) -> Result<workboard::Page, String> {
-    let dir = state.config_dir.clone();
-    let clock = now_clock(clock);
-    let by = automations::RunOrigin::Window;
-    off_main(move || workboard::make_recurring(&dir, &id, choice, clock, by)).await?
-}
-
-#[tauri::command]
-async fn workboard_delete_archived(
-    state: State<'_, ShellState>,
-    days: u32,
-) -> Result<workboard::Page, String> {
-    let dir = state.config_dir.clone();
-    off_main(move || workboard::delete_archived(&dir, days)).await?
-}
-
-/// Undo on the sweep notice: its cards go back to Todo.
-#[tauri::command]
-async fn workboard_sweep_undo(state: State<'_, ShellState>) -> Result<workboard::Page, String> {
-    let dir = state.config_dir.clone();
-    off_main(move || workboard::undo_sweep(&dir)).await?
-}
-
-/// Dismiss the sweep notice; the cards stay archived.
-#[tauri::command]
-async fn workboard_sweep_dismiss(state: State<'_, ShellState>) -> Result<workboard::Page, String> {
-    let dir = state.config_dir.clone();
-    off_main(move || workboard::dismiss_sweep(&dir)).await?
-}
-
-/// Settings → Workboard tidy: auto-archive age and the auto-delete choice.
-#[tauri::command]
-async fn get_workboard_tidy(state: State<'_, ShellState>) -> Result<workboard::Tidy, String> {
-    let dir = state.config_dir.clone();
-    off_main(move || workboard::tidy(&dir)).await
-}
-
-#[tauri::command]
-async fn set_workboard_tidy(
-    state: State<'_, ShellState>,
-    auto_delete_days: u32,
-) -> Result<workboard::Tidy, String> {
-    let dir = state.config_dir.clone();
-    off_main(move || workboard::set_auto_delete(&dir, auto_delete_days)).await?
-}
-
 /// Connectors → GitHub: whether a token is saved (never the token).
 #[tauri::command]
 async fn get_github(state: State<'_, ShellState>) -> Result<github::View, String> {
@@ -4603,361 +3435,6 @@ async fn forget_grant(
 ) -> Result<permissions::Page, String> {
     let (dir, workspace) = (state.config_dir.clone(), workspace(&state));
     off_main(move || permissions::forget(&dir, &workspace, &command)).await?
-}
-
-#[tauri::command]
-async fn get_personalities(state: State<'_, ShellState>) -> Result<personality::Page, String> {
-    let (dir, now) = (state.config_dir.clone(), current(&state));
-    off_main(move || personality::load(&dir, &now)).await
-}
-
-/// The default voice for every chat; applies to the next message.
-#[tauri::command]
-fn set_personality(state: State<'_, ShellState>, id: String) -> Result<personality::Page, String> {
-    let now = current(&state);
-    let picked = personality::allowed(personality::pick(&state.config_dir, &id)?, now.adults_on())?;
-    let next = ShellSettings {
-        personality: personality::stored_id(&picked.id),
-        ..now
-    };
-    settings::save(&state.config_dir, &next)?;
-    *state.settings.lock().unwrap_or_else(|e| e.into_inner()) = next.clone();
-    Ok(personalities(&state))
-}
-
-/// Settings → Personality → Adults-only personalities. The first time it
-/// turns on, nothing changes and the page comes back with `ageCheck`, so the
-/// one-time 18+ check comes first ([`confirm_adult`]).
-#[tauri::command]
-fn set_explicit_personalities(
-    app: AppHandle,
-    state: State<'_, ShellState>,
-    on: bool,
-) -> Result<personality::Page, String> {
-    match current(&state).adults_only(on) {
-        Some(next) => {
-            let page = save_shell(&state, next)?;
-            adults_changed(&app, &state);
-            Ok(page)
-        }
-        None => Ok(personality::Page {
-            age_check: true,
-            ..personalities(&state)
-        }),
-    }
-}
-
-/// The 18+ check's yes: remembered for good, with when it was given (never a
-/// birth date), and adults-only turns on.
-#[tauri::command]
-fn confirm_adult(
-    app: AppHandle,
-    state: State<'_, ShellState>,
-) -> Result<personality::Page, String> {
-    let page = save_shell(&state, current(&state).confirm_adult(nyx_core::now_ms()))?;
-    adults_changed(&app, &state);
-    Ok(page)
-}
-
-/// Adults-only decides which outfits the desktop companion may wear, so her
-/// window, the dock's wardrobe and Labs hear it.
-fn adults_changed(app: &AppHandle, state: &ShellState) {
-    #[cfg(desktop)]
-    desktop_nyx::publish(app, &current(state));
-    #[cfg(mobile)]
-    let _ = (app, state);
-}
-
-/// Settings → Personality → Heat. Clean is not a stop on the dial, so it reads
-/// as Cheeky. Applies to the next message.
-#[tauri::command]
-fn set_quip_heat(
-    state: State<'_, ShellState>,
-    heat: nyx_core::personality::Heat,
-) -> Result<personality::Page, String> {
-    save_shell(
-        &state,
-        ShellSettings {
-            quip_heat: settings::dial_heat(heat),
-            ..current(&state)
-        },
-    )
-}
-
-/// Settings → Personality → Dynamic chat. Applies to the next message.
-#[tauri::command]
-fn set_dynamic_chat(state: State<'_, ShellState>, on: bool) -> Result<personality::Page, String> {
-    save_shell(
-        &state,
-        ShellSettings {
-            dynamic_chat: on,
-            ..current(&state)
-        },
-    )
-}
-
-/// Saves the shell's settings and returns the Personality page they make.
-fn save_shell(state: &ShellState, next: ShellSettings) -> Result<personality::Page, String> {
-    settings::save(&state.config_dir, &next)?;
-    *state.settings.lock().unwrap_or_else(|e| e.into_inner()) = next;
-    Ok(personalities(state))
-}
-
-fn personalities(state: &ShellState) -> personality::Page {
-    personality::load(&state.config_dir, &current(state))
-}
-
-/// Returns the copy's id with the page, so the editor can open it.
-#[tauri::command]
-fn duplicate_personality(
-    state: State<'_, ShellState>,
-    id: String,
-) -> Result<(String, personality::Page), String> {
-    let copy = personality::duplicate(&state.config_dir, &id)?;
-    Ok((copy, personalities(&state)))
-}
-
-#[tauri::command]
-fn save_personality(
-    state: State<'_, ShellState>,
-    edit: personality::Edit,
-) -> Result<personality::Page, String> {
-    personality::save(&state.config_dir, edit)?;
-    Ok(personalities(&state))
-}
-
-/// Deleting the default voice's preset puts chats back on the default voice.
-#[tauri::command]
-fn delete_personality(
-    state: State<'_, ShellState>,
-    id: String,
-) -> Result<personality::Page, String> {
-    personality::delete(&state.config_dir, &id)?;
-    let mut now = current(&state);
-    if personality::shown_id(&now.personality) == id.trim() {
-        now.personality = String::new();
-        settings::save(&state.config_dir, &now)?;
-        *state.settings.lock().unwrap_or_else(|e| e.into_inner()) = now.clone();
-    }
-    Ok(personalities(&state))
-}
-
-/// The chat's Nyx for the voice in use (or `voice`) and what the chat is
-/// doing: a running tool's title, else `mood`. Explicit art only with
-/// Adults-only personalities on.
-#[tauri::command]
-fn nyx_look(
-    state: State<'_, ShellState>,
-    voice: Option<String>,
-    mood: Option<nyx_core::companion::Mood>,
-    tool: Option<String>,
-) -> Option<nyx::NyxLook> {
-    let now = current(&state);
-    nyx::look(
-        &state.config_dir,
-        voice.as_deref().unwrap_or(&now.personality),
-        now.adults_on(),
-        nyx::activity(mood, tool.as_deref()),
-    )
-}
-
-/// Settings → Personality's pictures, by preset id.
-#[tauri::command]
-fn nyx_tiles(state: State<'_, ShellState>, ids: Vec<String>) -> HashMap<String, String> {
-    nyx::tiles(&ids, current(&state).adults_on())
-}
-
-/// Labs / dock: desktop companion state (switch, undock, wardrobe, effects).
-#[cfg(desktop)]
-#[tauri::command]
-fn desktop_nyx_get(state: State<'_, ShellState>) -> desktop_nyx::State {
-    desktop_nyx::state_now(&current(&state))
-}
-
-/// What the chat on screen is doing: her voice look, and the activity (a
-/// running tool's title, else `mood`) whose outfit "Pick for me" wears.
-/// Every page and her desk hear it when it changed.
-#[cfg(desktop)]
-#[tauri::command]
-fn desktop_nyx_look(
-    app: AppHandle,
-    state: State<'_, ShellState>,
-    look: desktop_nyx::VoiceLook,
-    mood: Option<nyx_core::companion::Mood>,
-    tool: Option<String>,
-) {
-    let mood = Some(nyx::activity(mood, tool.as_deref()));
-    if desktop_nyx::set_life(desktop_nyx::Life { look, mood }) {
-        desktop_nyx::publish(&app, &current(&state));
-    }
-}
-
-/// The chat's spoken reply, for her talk hop: her desk alone hears it.
-#[cfg(desktop)]
-#[tauri::command]
-fn desktop_nyx_talk(app: AppHandle, talk: Option<desktop_nyx::Talk>) {
-    use tauri::Emitter;
-    let talk = talk.and_then(desktop_nyx::Talk::checked);
-    let _ = app.emit_to(desktop_nyx::LABEL, desktop_nyx::TALK_EVENT, talk);
-}
-
-/// Every desktop-companion write: save, store, apply the window when asked
-/// (`show_window` hides it while docked), then the tray and every page hear
-/// it, even when the window couldn't be applied.
-#[cfg(desktop)]
-fn desktop_nyx_commit(
-    app: &AppHandle,
-    state: &ShellState,
-    next: ShellSettings,
-    window: bool,
-) -> Result<desktop_nyx::State, String> {
-    settings::save(&state.config_dir, &next)?;
-    *state.settings.lock().unwrap_or_else(|e| e.into_inner()) = next.clone();
-    let shown = if window {
-        desktop_nyx::show_window(app, &next).map(|()| {
-            let _ = desktop_nyx::apply_behind(app, next.desktop_nyx_behind);
-        })
-    } else {
-        Ok(())
-    };
-    let told = desktop_nyx::publish(app, &next);
-    shown.map(|()| told)
-}
-
-/// One desktop-companion write at a time, from the read to the window: two
-/// pop-outs at once (a double click, or the tray during the dock's) would
-/// each build her window, and a read taken outside could undo a newer
-/// write. Only async callers take it; the main thread never waits on it,
-/// because building her window needs the main thread.
-#[cfg(desktop)]
-static DESKTOP_NYX_WRITES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-#[cfg(desktop)]
-async fn desktop_nyx_write(
-    app: &AppHandle,
-    state: &ShellState,
-    window: bool,
-    change: impl FnOnce(ShellSettings) -> Result<ShellSettings, String>,
-) -> Result<desktop_nyx::State, String> {
-    let _one = DESKTOP_NYX_WRITES.lock().await;
-    let next = change(current(state))?;
-    desktop_nyx_commit(app, state, next, window)
-}
-
-/// The desktop-companion writers are async: building her webview from a
-/// sync command (the main thread) can hang on Windows, and the write lock
-/// must never block the main thread.
-#[cfg(desktop)]
-#[tauri::command]
-async fn desktop_nyx_set(
-    app: AppHandle,
-    state: State<'_, ShellState>,
-    patch: desktop_nyx::Patch,
-) -> Result<desktop_nyx::State, String> {
-    desktop_nyx_write(&app, &state, true, |now| {
-        Ok(desktop_nyx::apply_patch(now, patch))
-    })
-    .await
-}
-
-#[cfg(desktop)]
-#[tauri::command]
-async fn desktop_nyx_undock(
-    app: AppHandle,
-    state: State<'_, ShellState>,
-) -> Result<desktop_nyx::State, String> {
-    desktop_nyx_write(&app, &state, true, |mut next| {
-        next.desktop_nyx = true;
-        next.desktop_nyx_undocked = true;
-        Ok(next)
-    })
-    .await
-}
-
-#[cfg(desktop)]
-#[tauri::command]
-async fn desktop_nyx_dock(
-    app: AppHandle,
-    state: State<'_, ShellState>,
-) -> Result<desktop_nyx::State, String> {
-    desktop_nyx_write(&app, &state, true, |now| {
-        Ok(desktop_nyx::apply_patch(
-            now,
-            desktop_nyx::Patch {
-                undocked: Some(false),
-                ..desktop_nyx::Patch::default()
-            },
-        ))
-    })
-    .await
-}
-
-#[cfg(desktop)]
-#[tauri::command]
-async fn desktop_nyx_set_outfit(
-    app: AppHandle,
-    state: State<'_, ShellState>,
-    id: Option<String>,
-) -> Result<desktop_nyx::State, String> {
-    desktop_nyx_write(&app, &state, false, |now| desktop_nyx::set_outfit(now, id)).await
-}
-
-/// The tray's "Nyx on desktop". The settings decide, never the item's own
-/// tick, and the window work runs off the menu callback.
-#[cfg(desktop)]
-fn desktop_nyx_from_tray(app: &AppHandle) {
-    let app = app.clone();
-    tauri::async_runtime::spawn(async move {
-        let state = app.state::<ShellState>();
-        let toggled = desktop_nyx_write(&app, &state, true, |now| {
-            desktop_nyx::tray_toggle(now).ok_or_else(|| "Labs is off".to_string())
-        })
-        .await;
-        // A click flips the tick itself: a click that changed nothing (Labs
-        // off, or the save failed) must put the settings' answer back.
-        if toggled.is_err() {
-            desktop_nyx::refresh_tray(&current(&state));
-        }
-    });
-}
-
-/// Her page's parts that take the mouse; the desk watch lets clicks
-/// through everywhere else.
-#[cfg(desktop)]
-#[tauri::command]
-fn desktop_nyx_set_hit(boxes: Vec<desktop_nyx::HitBox>) {
-    desktop_nyx::set_hit(boxes);
-}
-
-/// A press on her: the system drags her window, and the desk watch saves
-/// where she lands. Sync, so it runs on the main thread, as dragging needs.
-#[cfg(desktop)]
-#[tauri::command]
-fn desktop_nyx_drag(app: AppHandle) -> Result<(), String> {
-    desktop_nyx::start_drag(&app)
-}
-
-/// The desk watch: every frame, click-through follows the cursor, and a
-/// dropped window saves its spot through the one desktop-companion write.
-#[cfg(desktop)]
-fn desktop_nyx_watch(app: AppHandle) {
-    let _ = std::thread::Builder::new()
-        .name("desktop-nyx".into())
-        .spawn(move || loop {
-            std::thread::sleep(desktop_nyx::CURSOR_FRAME);
-            let frame = desktop_nyx::tick(&app);
-            let state = app.state::<ShellState>();
-            if let Some(drop) = frame.landing {
-                // The write publishes, and the state it sends carries the
-                // game hiding too.
-                let _ =
-                    tauri::async_runtime::block_on(desktop_nyx_write(&app, &state, false, |now| {
-                        Ok(desktop_nyx::save_pos(now, drop.pos, drop.origin, drop.size))
-                    }));
-            } else if frame.game_changed {
-                desktop_nyx::publish(&app, &current(&state));
-            }
-        });
 }
 
 /// A Home tile's Turn on, for a switch that needs nothing else. The rest
@@ -5072,331 +3549,6 @@ async fn home_open_clip(index: usize) -> Result<(), String> {
 #[tauri::command]
 async fn home_pc_details() -> Result<Option<Vec<nyx_core::home::TileRow>>, String> {
     off_main(home_tiles::pc_details).await
-}
-
-#[tauri::command]
-fn get_web_access(app: AppHandle, web: State<'_, Arc<remote::WebAccess>>) -> remote::WebAccessView {
-    let mut view = web.view();
-    let config_dir = app.state::<ShellState>().config_dir.clone();
-    view.lan_allowed = nyx_core::fleet_lan::lan_bind_allowed(&config_dir);
-    view
-}
-
-pub(crate) fn set_lan_listeners_in(
-    config_dir: &Path,
-    allow: bool,
-    web: Option<&remote::WebAccess>,
-    #[cfg(desktop)] share: Option<&hub_share::HubShare>,
-    #[cfg(desktop)] companions: Option<&companions::Companions>,
-) -> Result<bool, String> {
-    nyx_core::fleet_lan::set_lan_bind_allowed(config_dir, allow)?;
-    if !allow {
-        if let Some(web) = web {
-            web.stop();
-        }
-        #[cfg(desktop)]
-        if let Some(companions) = companions {
-            companions.set_web_origin(None);
-            let _ = companions.stop();
-        }
-        #[cfg(desktop)]
-        if let Some(share) = share {
-            let _ = share.stop_listener();
-        }
-    }
-    Ok(allow)
-}
-
-#[tauri::command]
-fn get_lan_listeners(app: AppHandle) -> bool {
-    let config_dir = &app.state::<ShellState>().config_dir;
-    nyx_core::fleet_lan::lan_bind_allowed(config_dir)
-}
-
-#[tauri::command]
-async fn set_lan_listeners(app: AppHandle, allow: bool) -> Result<bool, String> {
-    let config_dir = app.state::<ShellState>().config_dir.clone();
-    off_main(move || {
-        let web = app.try_state::<Arc<remote::WebAccess>>();
-        #[cfg(desktop)]
-        let share = app.try_state::<Arc<hub_share::HubShare>>();
-        #[cfg(desktop)]
-        let companions = app.try_state::<Arc<companions::Companions>>();
-        set_lan_listeners_in(
-            &config_dir,
-            allow,
-            web.as_deref().map(Arc::as_ref),
-            #[cfg(desktop)]
-            share.as_deref().map(Arc::as_ref),
-            #[cfg(desktop)]
-            companions.as_deref().map(Arc::as_ref),
-        )
-    })
-    .await?
-}
-
-/// Settings → Web access. On: serve the web app with a new pairing code
-/// (loopback `127.0.0.1` by default, or `0.0.0.0` when `allowLanListeners` is on).
-/// Off: every paired browser is dropped.
-#[tauri::command]
-fn set_web_access(
-    app: AppHandle,
-    web: State<'_, Arc<remote::WebAccess>>,
-    on: bool,
-) -> Result<remote::WebAccessView, String> {
-    capabilities::needs(capabilities::current().web_access, "Web access")?;
-    let config_dir = app.state::<ShellState>().config_dir.clone();
-    if !on {
-        web.stop();
-        #[cfg(desktop)]
-        if let Some(companions) = app.try_state::<Arc<companions::Companions>>() {
-            companions.set_web_origin(None);
-        }
-        let mut view = web.view();
-        view.lan_allowed = nyx_core::fleet_lan::lan_bind_allowed(&config_dir);
-        return Ok(view);
-    }
-    let dispatch_app = app.clone();
-    let dispatch: remote::Dispatch =
-        Arc::new(move |command, args| remote_call(&dispatch_app, command, &args));
-    let assets_app = app.clone();
-    let assets: remote::Assets = Arc::new(move |path| {
-        assets_app
-            .asset_resolver()
-            .get(path.to_string())
-            .map(|asset| (asset.bytes, asset.mime_type))
-    });
-    let bind = nyx_core::fleet_lan::bind_ip_for(&config_dir);
-    let mut view = web.start(bind, remote::PORT, Some(&config_dir), dispatch, assets)?;
-    view.lan_allowed = nyx_core::fleet_lan::lan_bind_allowed(&config_dir);
-    #[cfg(desktop)]
-    if let Some(companions) = app.try_state::<Arc<companions::Companions>>() {
-        companions.set_web_origin(web.primary_origin());
-        web.set_companion_port(companions.active_port());
-    }
-    Ok(view)
-}
-
-/// The Devices page (desktop only; not a web command): this computer, web
-/// access, and the browsers paired right now. Kept in memory only.
-#[tauri::command]
-fn get_devices(web: State<'_, Arc<remote::WebAccess>>) -> remote_devices::DevicesView {
-    web.devices()
-}
-
-/// Devices → Forget one remembered phone immediately. Desktop only.
-#[tauri::command]
-fn forget_device(
-    web: State<'_, Arc<remote::WebAccess>>,
-    id: String,
-) -> remote_devices::DevicesView {
-    web.forget_device(&id)
-}
-
-/// Devices → Sign out all browsers: a new pairing code ends every pairing.
-#[tauri::command]
-fn forget_all_devices(web: State<'_, Arc<remote::WebAccess>>) -> remote_devices::DevicesView {
-    web.forget_all()
-}
-
-/// Devices → Start share: whether this computer's LAN hub is on, its pairing
-/// code and the computers paired with it. Desktop only. Each of the four
-/// can write `hub-state.json`, so none runs on the main thread.
-#[cfg(desktop)]
-#[tauri::command]
-async fn get_share(
-    share: State<'_, Arc<hub_share::HubShare>>,
-) -> Result<hub_share::ShareView, String> {
-    let share = Arc::clone(&share);
-    off_main(move || share.view()).await
-}
-
-#[cfg(desktop)]
-#[tauri::command]
-async fn start_share(
-    share: State<'_, Arc<hub_share::HubShare>>,
-) -> Result<hub_share::ShareView, String> {
-    let share = Arc::clone(&share);
-    off_main(move || share.start()).await?
-}
-
-#[cfg(desktop)]
-#[tauri::command]
-async fn stop_share(
-    share: State<'_, Arc<hub_share::HubShare>>,
-) -> Result<hub_share::ShareView, String> {
-    let share = Arc::clone(&share);
-    off_main(move || share.stop()).await
-}
-
-/// The Fleet page's machines: this computer, read now, then the last card
-/// each paired computer sent to this computer's hub. Reads `/proc`, so off
-/// the main thread. Desktop only.
-#[cfg(desktop)]
-#[tauri::command]
-async fn fleet_machines(
-    share: State<'_, Arc<hub_share::HubShare>>,
-) -> Result<Vec<fleet::Machine>, String> {
-    let share = Arc::clone(&share);
-    off_main(move || {
-        let now = nyx_core::now_ms();
-        let (id, name, held, heartbeats) = share.fleet_with_liveness();
-        let local = fleet::local_card_with_compute(&id, &name, share.compute_status(), now);
-        fleet::machines_with_liveness(local, held, &heartbeats, now)
-    })
-    .await
-}
-
-/// The Fleet page's subscription rows this computer can read: Claude Code's
-/// local transcripts and the last Grok plan room. Reads files, so off the
-/// main thread. Desktop only.
-#[cfg(desktop)]
-#[tauri::command]
-async fn fleet_usage() -> Result<fleet::Usage, String> {
-    off_main(|| fleet::usage(fleet::claude_dir().as_deref(), nyx_core::now_ms())).await
-}
-
-/// The Fleet page's rows the user fills in (Cursor, Antigravity). Desktop only.
-#[cfg(desktop)]
-#[tauri::command]
-async fn get_fleet_rows(state: State<'_, ShellState>) -> Result<Vec<fleet::ManualRow>, String> {
-    let config_dir = state.config_dir.clone();
-    off_main(move || fleet::manual_rows(&config_dir)).await
-}
-
-#[cfg(desktop)]
-#[tauri::command]
-async fn set_fleet_row(
-    state: State<'_, ShellState>,
-    row: fleet::ManualRow,
-) -> Result<Vec<fleet::ManualRow>, String> {
-    let config_dir = state.config_dir.clone();
-    off_main(move || fleet::set_manual_row(&config_dir, row, nyx_core::now_ms())).await?
-}
-
-/// Devices → Join another computer: the hub this computer sends its machine
-/// card to, if any. Desktop only; the browser never reaches these.
-#[cfg(desktop)]
-#[tauri::command]
-async fn get_hub_join(state: State<'_, ShellState>) -> Result<hub_join::JoinView, String> {
-    let config_dir = state.config_dir.clone();
-    off_main(move || hub_join::view(&config_dir)).await
-}
-
-/// Pair with another computer's hub and send this computer's card right
-/// away. Dials the LAN, so off the main thread.
-#[cfg(desktop)]
-#[tauri::command]
-async fn join_hub(
-    state: State<'_, ShellState>,
-    share: State<'_, Arc<hub_share::HubShare>>,
-    address: String,
-    code: String,
-    cf_access_id: Option<String>,
-    cf_access_secret: Option<String>,
-) -> Result<hub_join::JoinView, String> {
-    let config_dir = state.config_dir.clone();
-    let share = Arc::clone(&share);
-    off_main(move || {
-        let (id, name, _) = share.fleet();
-        let cf = cf_access_id
-            .as_deref()
-            .zip(cf_access_secret.as_deref())
-            .filter(|(a, b)| !a.trim().is_empty() && !b.trim().is_empty());
-        hub_join::join_with_access(
-            &config_dir,
-            &address,
-            &code,
-            cf,
-            (&id, &name),
-            nyx_core::now_ms(),
-        )?;
-        hub_join::send_now(&config_dir, &share);
-        Ok(hub_join::view(&config_dir))
-    })
-    .await?
-}
-
-#[cfg(desktop)]
-#[tauri::command]
-async fn leave_hub(state: State<'_, ShellState>) -> Result<hub_join::JoinView, String> {
-    let config_dir = state.config_dir.clone();
-    off_main(move || hub_join::leave(&config_dir)).await?
-}
-
-/// Nearby Fleet shares found on the LAN (mDNS) and over Tailscale when
-/// "Connect away from home" is enabled. Desktop only.
-#[cfg(desktop)]
-#[tauri::command]
-async fn nearby_shares(state: State<'_, ShellState>) -> Result<Vec<nyx_core::NearbyShare>, String> {
-    let dir = state.config_dir.clone();
-    off_main(move || hub_join::discover_nearby_all(&dir)).await?
-}
-
-/// Settings → Permissions → Paired computers: standing hub send grant.
-#[cfg(desktop)]
-#[tauri::command]
-async fn get_hub_send_grant(state: State<'_, ShellState>) -> Result<hub_send::HubGrantRow, String> {
-    let dir = state.config_dir.clone();
-    off_main(move || hub_send::grant_row(&dir, "")).await
-}
-
-#[cfg(desktop)]
-#[tauri::command]
-async fn allow_hub_send_every_time(
-    state: State<'_, ShellState>,
-) -> Result<hub_send::HubGrantRow, String> {
-    let dir = state.config_dir.clone();
-    off_main(move || hub_send::allow_every_time(&dir)).await?
-}
-
-#[cfg(desktop)]
-#[tauri::command]
-async fn ask_hub_send_each_time(
-    state: State<'_, ShellState>,
-    share: State<'_, Arc<hub_share::HubShare>>,
-) -> Result<hub_send::HubGrantRow, String> {
-    let share = Arc::clone(&share);
-    let dir = state.config_dir.clone();
-    off_main(move || hub_send::ask_each_time(&dir, &share)).await?
-}
-
-#[cfg(desktop)]
-#[tauri::command]
-async fn new_share_code(
-    share: State<'_, Arc<hub_share::HubShare>>,
-) -> Result<hub_share::ShareView, String> {
-    let share = Arc::clone(&share);
-    off_main(move || share.new_code()).await
-}
-
-/// The chat's device glance: "Sharing" while this computer's hub is on, or
-/// the newest screenshot, from desktop control in any chat or from a paired
-/// computer. Memory only; `None` hides it. Desktop only. Copying and
-/// checking frames of up to 400 KB runs off the main thread.
-#[cfg(desktop)]
-#[tauri::command]
-async fn get_device_glance(
-    state: State<'_, ShellState>,
-    share: State<'_, Arc<hub_share::HubShare>>,
-) -> Result<Option<hub_share::DeviceGlance>, String> {
-    let chats: Vec<Arc<agent::Session>> = state
-        .chats
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .values()
-        .cloned()
-        .collect();
-    let share = Arc::clone(&share);
-    off_main(move || {
-        let (sharing, theirs) = share.glance();
-        let frames = chats
-            .iter()
-            .filter_map(|chat| chat.stamped_frame())
-            .chain(theirs);
-        hub_share::device_glance(sharing, frames)
-    })
-    .await
 }
 
 /// Some AI source can answer a chat: a Grok sign-in or key, a provider with
@@ -5534,7 +3686,7 @@ fn web_inbox_kind(kind: &str) -> Result<(), String> {
 
 /// One of `remote::WEB_COMMANDS` from a paired browser, run as the window
 /// would run it. A web chat never gets the desktop tools.
-fn remote_call(app: &AppHandle, command: &str, args: &Value) -> Result<Value, String> {
+pub(crate) fn remote_call(app: &AppHandle, command: &str, args: &Value) -> Result<Value, String> {
     use tauri::async_runtime::block_on;
     let state = app.state::<ShellState>();
     let web = app.state::<Arc<remote::WebAccess>>();
@@ -5582,7 +3734,7 @@ fn remote_call(app: &AppHandle, command: &str, args: &Value) -> Result<Value, St
             let conversation_id: String = arg(args, "conversationId")?;
             web_may_take(&web, &state.config_dir, open_here, &conversation_id)?;
             let config_dir = state.config_dir.clone();
-            let staged = block_on(stage_attachment(
+            let staged = block_on(commands::chat_history::stage_attachment(
                 state,
                 conversation_id.clone(),
                 arg(args, "name")?,
@@ -5592,7 +3744,7 @@ fn remote_call(app: &AppHandle, command: &str, args: &Value) -> Result<Value, St
             out(staged)
         }
         "remove_attachment" => {
-            remove_attachment(state, own(args)?, arg(args, "path")?);
+            commands::chat_history::remove_attachment(state, own(args)?, arg(args, "path")?);
             Ok(Value::Null)
         }
         "answer_elicit" => {
@@ -5883,7 +4035,7 @@ fn remote_call(app: &AppHandle, command: &str, args: &Value) -> Result<Value, St
         }
         "list_chat_artifacts" => out(artifacts::list_with(&state.config_dir, &|id| web.owns(id))),
         "get_skills" => out(block_on(commands::skills::get_skills(state))?),
-        "nyx_look" => out(nyx_look(
+        "nyx_look" => out(commands::personalities::nyx_look(
             state,
             arg(args, "voice")?,
             arg(args, "mood")?,
@@ -5924,14 +4076,14 @@ fn remote_call(app: &AppHandle, command: &str, args: &Value) -> Result<Value, St
         "home_catalog" => out(block_on(home_catalog(state))?),
         "set_home_layout" => out(block_on(set_home_layout(state, arg(args, "pick")?))?),
         // A browser's board shows only the chats a browser started.
-        "get_sessions_board" => out(block_on(sessions_board_get(
+        "get_sessions_board" => out(block_on(commands::workboard::sessions_board_get(
             &state,
             true,
             arg(args, "filter")?,
             arg(args, "query")?,
         ))?),
-        "sessions_board_stamp" => out(block_on(sessions_board_stamp(state))?),
-        "sessions_board_pin" => out(block_on(sessions_board_pin_for(
+        "sessions_board_stamp" => out(block_on(commands::workboard::sessions_board_stamp(state))?),
+        "sessions_board_pin" => out(block_on(commands::workboard::sessions_board_pin_for(
             &state,
             true,
             arg(args, "id")?,
@@ -5939,14 +4091,16 @@ fn remote_call(app: &AppHandle, command: &str, args: &Value) -> Result<Value, St
             arg(args, "filter")?,
             arg(args, "query")?,
         ))?),
-        "sessions_board_reshape" => out(block_on(sessions_board_reshape_for(
-            &state,
-            true,
-            arg(args, "instruction")?,
-            arg(args, "filter")?,
-            arg(args, "query")?,
-        ))?),
-        "get_workboard" => out(block_on(get_workboard(state))?),
+        "sessions_board_reshape" => {
+            out(block_on(commands::workboard::sessions_board_reshape_for(
+                &state,
+                true,
+                arg(args, "instruction")?,
+                arg(args, "filter")?,
+                arg(args, "query")?,
+            ))?)
+        }
+        "get_workboard" => out(block_on(commands::workboard::get_workboard(state))?),
         // A card's words a browser writes are the browser's: the card then
         // runs without the desktop until a person saves them here.
         "workboard_add" => {
@@ -5968,7 +4122,11 @@ fn remote_call(app: &AppHandle, command: &str, args: &Value) -> Result<Value, St
                 workboard::act_by(&dir, &id, act, by)
             }))??)
         }
-        "workboard_work" => out(block_on(workboard_work(state, arg(args, "id")?, None))?),
+        "workboard_work" => out(block_on(commands::workboard::workboard_work(
+            state,
+            arg(args, "id")?,
+            None,
+        ))?),
         "workboard_recur" => {
             let (dir, clock) = (state.config_dir.clone(), now_clock(arg(args, "clock")?));
             let (id, choice): (String, usize) = (arg(args, "id")?, arg(args, "choice")?);
@@ -5977,14 +4135,18 @@ fn remote_call(app: &AppHandle, command: &str, args: &Value) -> Result<Value, St
                 workboard::make_recurring(&dir, &id, choice, clock, by)
             }))??)
         }
-        "workboard_stamp" => out(block_on(workboard_stamp(state))?),
-        "workboard_log" => out(block_on(workboard_log(state, arg(args, "id")?))?),
-        "workboard_delete_archived" => out(block_on(workboard_delete_archived(
+        "workboard_stamp" => out(block_on(commands::workboard::workboard_stamp(state))?),
+        "workboard_log" => out(block_on(commands::workboard::workboard_log(
             state,
-            arg(args, "days")?,
+            arg(args, "id")?,
         ))?),
-        "workboard_sweep_undo" => out(block_on(workboard_sweep_undo(state))?),
-        "workboard_sweep_dismiss" => out(block_on(workboard_sweep_dismiss(state))?),
+        "workboard_delete_archived" => out(block_on(
+            commands::workboard::workboard_delete_archived(state, arg(args, "days")?),
+        )?),
+        "workboard_sweep_undo" => out(block_on(commands::workboard::workboard_sweep_undo(state))?),
+        "workboard_sweep_dismiss" => out(block_on(commands::workboard::workboard_sweep_dismiss(
+            state,
+        ))?),
         "quick_chips" => {
             // A browser sees chips only for the chats it started.
             let id: Option<String> = arg(args, "conversationId")?;
@@ -6337,119 +4499,6 @@ fn set_automations_service(on: bool) -> Result<bool, String> {
         headless_service::remove()?;
     }
     headless_service::installed()
-}
-
-#[tauri::command]
-fn get_update_status(state: State<'_, ShellState>) -> shell_update::UpdateView {
-    shell_update::UpdateView::now(&state.config_dir)
-}
-
-#[tauri::command]
-fn set_update_channel(
-    state: State<'_, ShellState>,
-    channel: String,
-) -> Result<shell_update::UpdateView, String> {
-    let channel = nyx_core::Channel::parse(&channel).ok_or("unknown channel")?;
-    shell_update::set_channel(&state.config_dir, channel)?;
-    Ok(shell_update::UpdateView::now(&state.config_dir))
-}
-
-#[tauri::command]
-async fn check_shell_update(
-    app: AppHandle,
-    state: State<'_, ShellState>,
-) -> Result<shell_update::UpdateView, String> {
-    let dir = state.config_dir.clone();
-    #[cfg(desktop)]
-    {
-        let mut view = shell_update::UpdateView::now(&dir);
-        if view.updatable {
-            view.available = shell_update::plugin::check(&app, &dir)
-                .await?
-                .map(|u| u.version);
-            // `now` read the record before this check cleared it.
-            view.check_failed = None;
-        }
-        Ok(view)
-    }
-    #[cfg(not(desktop))]
-    {
-        let _ = app;
-        Ok(shell_update::UpdateView::now(&dir))
-    }
-}
-
-#[tauri::command]
-async fn install_shell_update(app: AppHandle, state: State<'_, ShellState>) -> Result<(), String> {
-    let dir = state.config_dir.clone();
-    #[cfg(desktop)]
-    {
-        if !shell_update::UpdateView::now(&dir).updatable {
-            return Err("This install doesn't update itself.".into());
-        }
-        // Download only: restart is a separate tap so chat stays free.
-        shell_update::plugin::download(&app, &dir).await
-    }
-    #[cfg(not(desktop))]
-    {
-        let _ = (app, dir);
-        Err("Updates aren't available on this device.".into())
-    }
-}
-
-#[tauri::command]
-fn get_shell_update_phase() -> shell_update::UpdatePhase {
-    #[cfg(desktop)]
-    {
-        shell_update::plugin::phase()
-    }
-    #[cfg(not(desktop))]
-    {
-        shell_update::UpdatePhase::Idle
-    }
-}
-
-#[tauri::command]
-async fn restart_shell_update(app: AppHandle, state: State<'_, ShellState>) -> Result<(), String> {
-    let dir = state.config_dir.clone();
-    #[cfg(desktop)]
-    {
-        if !shell_update::UpdateView::now(&dir).updatable {
-            return Err("This install doesn't update itself.".into());
-        }
-        shell_update::plugin::apply(&app, &dir).await
-    }
-    #[cfg(not(desktop))]
-    {
-        let _ = (app, dir);
-        Err("Updates aren't available on this device.".into())
-    }
-}
-
-/// Look for an update now and then while the shell runs; tell the UI, never
-/// install without a click.
-#[cfg(desktop)]
-fn watch_for_updates(app: AppHandle, config_dir: PathBuf) {
-    tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(90)).await;
-        loop {
-            let mut view = shell_update::UpdateView::now(&config_dir);
-            if view.updatable {
-                // A failure is no longer swallowed: check() records it for
-                // the Updates page (offline mode records nothing), and an
-                // open page hears it now, and again when a later check
-                // clears it.
-                let had_failed = view.check_failed.is_some();
-                let found = shell_update::plugin::check(&app, &config_dir).await;
-                view.check_failed = shell_update::last_check_failed();
-                view.available = found.ok().flatten().map(|u| u.version);
-                if view.available.is_some() || view.check_failed.is_some() || had_failed {
-                    startup_timing::emit_or_queue(&app, shell_update::UPDATE_EVENT, &view);
-                }
-            }
-            tokio::time::sleep(shell_update::CHECK_EVERY).await;
-        }
-    });
 }
 
 #[cfg(desktop)]
@@ -7066,10 +5115,10 @@ pub fn run() {
             workboard::start_sweeper(app.state::<ShellState>().config_dir.clone());
             // Queued Workboard cards start on their own, while the cabin is closed.
             #[cfg(desktop)]
-            start_card_queue(app.handle().clone());
+            commands::workboard::start_card_queue(app.handle().clone());
             // The agent's own interrupted runs resume from their checkpoints.
             #[cfg(desktop)]
-            start_auto_resume(app.handle().clone());
+            commands::workboard::start_auto_resume(app.handle().clone());
             // The proactive engine and nudge watchers, while the cabin is closed.
             #[cfg(desktop)]
             {
@@ -7151,7 +5200,10 @@ pub fn run() {
             #[cfg(desktop)]
             desktop_nyx_watch(app.handle().clone());
             #[cfg(desktop)]
-            watch_for_updates(app.handle().clone(), nyx_agent::perm::config_dir());
+            commands::updates::watch_for_updates(
+                app.handle().clone(),
+                nyx_agent::perm::config_dir(),
+            );
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -7295,41 +5347,41 @@ pub fn run() {
             episode_stop,
             get_halt_keys,
             close_chat,
-            list_chats,
-            search_chats,
-            load_chat,
-            chat_zoom,
-            get_start_chat,
-            rename_chat,
-            delete_all_chats,
-            cancel_delete_all,
-            list_project_nodes,
-            pin_chat,
-            list_read_only_chats,
-            view_read_only_chat,
-            search_steps,
-            delete_chat,
-            list_chat_tabs,
-            list_archived_chats,
-            list_deleted_chats,
-            chat_tab_switch,
-            chat_tab_pin,
-            chat_tab_rename,
-            chat_tab_archive,
-            chat_tab_unarchive,
-            chat_tab_soft_delete,
-            chat_tab_restore_deleted,
-            list_project_sessions,
-            list_archived_project_sessions,
-            archive_project_session,
-            restore_project_session,
-            delete_project_session,
-            clear_chat,
-            forget_message,
-            stage_attachment,
-            stage_attachment_paths,
-            pick_attachments,
-            remove_attachment,
+            commands::chat_history::list_chats,
+            commands::chat_history::search_chats,
+            commands::chat_history::load_chat,
+            commands::chat_history::chat_zoom,
+            commands::chat_history::get_start_chat,
+            commands::chat_history::rename_chat,
+            commands::chat_history::delete_all_chats,
+            commands::chat_history::cancel_delete_all,
+            commands::chat_history::list_project_nodes,
+            commands::chat_history::pin_chat,
+            commands::chat_history::list_read_only_chats,
+            commands::chat_history::view_read_only_chat,
+            commands::chat_history::search_steps,
+            commands::chat_history::delete_chat,
+            commands::chat_history::list_chat_tabs,
+            commands::chat_history::list_archived_chats,
+            commands::chat_history::list_deleted_chats,
+            commands::chat_history::chat_tab_switch,
+            commands::chat_history::chat_tab_pin,
+            commands::chat_history::chat_tab_rename,
+            commands::chat_history::chat_tab_archive,
+            commands::chat_history::chat_tab_unarchive,
+            commands::chat_history::chat_tab_soft_delete,
+            commands::chat_history::chat_tab_restore_deleted,
+            commands::chat_history::list_project_sessions,
+            commands::chat_history::list_archived_project_sessions,
+            commands::chat_history::archive_project_session,
+            commands::chat_history::restore_project_session,
+            commands::chat_history::delete_project_session,
+            commands::chat_history::clear_chat,
+            commands::chat_history::forget_message,
+            commands::chat_history::stage_attachment,
+            commands::chat_history::stage_attachment_paths,
+            commands::chat_history::pick_attachments,
+            commands::chat_history::remove_attachment,
             list_automations,
             add_automation,
             list_suggested_automations,
@@ -7480,15 +5532,15 @@ pub fn run() {
             remove_permission_rule,
             remember_grant,
             forget_grant,
-            get_personalities,
-            set_personality,
-            set_explicit_personalities,
-            confirm_adult,
-            set_quip_heat,
-            set_dynamic_chat,
-            duplicate_personality,
-            save_personality,
-            delete_personality,
+            commands::personalities::get_personalities,
+            commands::personalities::set_personality,
+            commands::personalities::set_explicit_personalities,
+            commands::personalities::confirm_adult,
+            commands::personalities::set_quip_heat,
+            commands::personalities::set_dynamic_chat,
+            commands::personalities::duplicate_personality,
+            commands::personalities::save_personality,
+            commands::personalities::delete_personality,
             commands::skills::get_playbooks,
             commands::skills::save_playbook,
             commands::skills::duplicate_playbook,
@@ -7633,27 +5685,27 @@ pub fn run() {
             commands::models::search_hf_gguf,
             commands::models::list_hf_gguf_files,
             commands::models::download_hf_gguf,
-            get_web_access,
-            set_web_access,
-            get_lan_listeners,
-            set_lan_listeners,
-            get_devices,
-            forget_device,
-            forget_all_devices,
+            commands::fleet::get_web_access,
+            commands::fleet::set_web_access,
+            commands::fleet::get_lan_listeners,
+            commands::fleet::set_lan_listeners,
+            commands::fleet::get_devices,
+            commands::fleet::forget_device,
+            commands::fleet::forget_all_devices,
             #[cfg(desktop)]
-            get_share,
+            commands::fleet::get_share,
             #[cfg(desktop)]
-            get_device_glance,
+            commands::fleet::get_device_glance,
             #[cfg(desktop)]
-            start_share,
+            commands::fleet::start_share,
             #[cfg(desktop)]
-            stop_share,
+            commands::fleet::stop_share,
             #[cfg(desktop)]
-            new_share_code,
+            commands::fleet::new_share_code,
             #[cfg(desktop)]
             team_computers,
             #[cfg(desktop)]
-            fleet_machines,
+            commands::fleet::fleet_machines,
             #[cfg(desktop)]
             companions::get_companions,
             #[cfg(desktop)]
@@ -7669,15 +5721,15 @@ pub fn run() {
             #[cfg(desktop)]
             companions::remove_companion,
             #[cfg(desktop)]
-            get_hub_join,
+            commands::fleet::get_hub_join,
             #[cfg(desktop)]
-            join_hub,
+            commands::fleet::join_hub,
             #[cfg(desktop)]
-            leave_hub,
+            commands::fleet::leave_hub,
             #[cfg(desktop)]
-            nearby_shares,
+            commands::fleet::nearby_shares,
             #[cfg(desktop)]
-            fleet_usage,
+            commands::fleet::fleet_usage,
             #[cfg(desktop)]
             fleet_service::get_fleet_links,
             #[cfg(desktop)]
@@ -7697,22 +5749,21 @@ pub fn run() {
             #[cfg(desktop)]
             fleet_remote::set_cloudflare_tunnel,
             #[cfg(desktop)]
-            get_fleet_rows,
+            commands::fleet::get_fleet_rows,
             #[cfg(desktop)]
-            set_fleet_row,
+            commands::fleet::set_fleet_row,
             #[cfg(desktop)]
+            commands::fleet::get_hub_send_grant,
             #[cfg(desktop)]
-            get_hub_send_grant,
+            commands::fleet::allow_hub_send_every_time,
             #[cfg(desktop)]
-            allow_hub_send_every_time,
-            #[cfg(desktop)]
-            ask_hub_send_each_time,
-            get_update_status,
-            set_update_channel,
-            check_shell_update,
-            install_shell_update,
-            get_shell_update_phase,
-            restart_shell_update,
+            commands::fleet::ask_hub_send_each_time,
+            commands::updates::get_update_status,
+            commands::updates::set_update_channel,
+            commands::updates::check_shell_update,
+            commands::updates::install_shell_update,
+            commands::updates::get_shell_update_phase,
+            commands::updates::restart_shell_update,
             #[cfg(desktop)]
             os_extras::get_autostart,
             #[cfg(desktop)]
@@ -7720,44 +5771,44 @@ pub fn run() {
             get_bot_desktop,
             set_bot_desktop,
             bot_desktop_frame,
-            get_browser_attach,
-            get_channels,
-            connect_channel,
-            disconnect_channel,
-            telegram_qr,
-            signal_link_start,
-            signal_link_finish,
-            approve_channel_code,
-            unpair_channel_sender,
-            allow_email_sender,
-            set_channel_asks,
-            add_channel_webhook,
-            remove_channel_webhook,
-            save_browser_attach,
+            commands::channels::get_browser_attach,
+            commands::channels::get_channels,
+            commands::channels::connect_channel,
+            commands::channels::disconnect_channel,
+            commands::channels::telegram_qr,
+            commands::channels::signal_link_start,
+            commands::channels::signal_link_finish,
+            commands::channels::approve_channel_code,
+            commands::channels::unpair_channel_sender,
+            commands::channels::allow_email_sender,
+            commands::channels::set_channel_asks,
+            commands::channels::add_channel_webhook,
+            commands::channels::remove_channel_webhook,
+            commands::channels::save_browser_attach,
             #[cfg(desktop)]
             os_extras::set_summon_hotkey,
             #[cfg(desktop)]
             os_extras::set_notifications,
-            nyx_look,
-            nyx_tiles,
+            commands::personalities::nyx_look,
+            commands::personalities::nyx_tiles,
             #[cfg(desktop)]
-            desktop_nyx_get,
+            commands::desktop_nyx::desktop_nyx_get,
             #[cfg(desktop)]
-            desktop_nyx_set,
+            commands::desktop_nyx::desktop_nyx_set,
             #[cfg(desktop)]
-            desktop_nyx_undock,
+            commands::desktop_nyx::desktop_nyx_undock,
             #[cfg(desktop)]
-            desktop_nyx_dock,
+            commands::desktop_nyx::desktop_nyx_dock,
             #[cfg(desktop)]
-            desktop_nyx_set_outfit,
+            commands::desktop_nyx::desktop_nyx_set_outfit,
             #[cfg(desktop)]
-            desktop_nyx_set_hit,
+            commands::desktop_nyx::desktop_nyx_set_hit,
             #[cfg(desktop)]
-            desktop_nyx_drag,
+            commands::desktop_nyx::desktop_nyx_drag,
             #[cfg(desktop)]
-            desktop_nyx_look,
+            commands::desktop_nyx::desktop_nyx_look,
             #[cfg(desktop)]
-            desktop_nyx_talk,
+            commands::desktop_nyx::desktop_nyx_talk,
             get_queue,
             stop_task,
             steer_task,
@@ -7768,28 +5819,28 @@ pub fn run() {
             resume_task_work,
             discard_task_work,
             get_task_detail,
-            get_workboard,
-            workboard_add,
+            commands::workboard::get_workboard,
+            commands::workboard::workboard_add,
             workboard::workboard_add_from_session,
             workboard::session_toggle_todo,
-            workboard_act,
-            workboard_say,
-            workboard_work,
-            workboard_playbook,
-            home_run_playbook,
-            workboard_recur,
-            workboard_stamp,
-            workboard_log,
-            workboard_resume,
-            workboard_delete_archived,
-            workboard_sweep_undo,
-            workboard_sweep_dismiss,
-            get_workboard_tidy,
-            set_workboard_tidy,
-            get_sessions_board,
-            sessions_board_stamp,
-            sessions_board_pin,
-            sessions_board_reshape,
+            commands::workboard::workboard_act,
+            commands::workboard::workboard_say,
+            commands::workboard::workboard_work,
+            commands::workboard::workboard_playbook,
+            commands::workboard::home_run_playbook,
+            commands::workboard::workboard_recur,
+            commands::workboard::workboard_stamp,
+            commands::workboard::workboard_log,
+            commands::workboard::workboard_resume,
+            commands::workboard::workboard_delete_archived,
+            commands::workboard::workboard_sweep_undo,
+            commands::workboard::workboard_sweep_dismiss,
+            commands::workboard::get_workboard_tidy,
+            commands::workboard::set_workboard_tidy,
+            commands::workboard::get_sessions_board,
+            commands::workboard::sessions_board_stamp,
+            commands::workboard::sessions_board_pin,
+            commands::workboard::sessions_board_reshape,
             commands::privacy::get_behavior,
             commands::pc::get_pc_helpers,
             commands::pc::composer_ghost_suggest,
@@ -8030,18 +6081,25 @@ pub(crate) fn before_update_exit(app: &AppHandle) {
 #[cfg(test)]
 pub(crate) fn all_command_sources() -> String {
     [
-        include_str!("lib.rs"),
         include_str!("commands/mod.rs"),
+        include_str!("commands/channels.rs"),
+        include_str!("commands/chat_history.rs"),
         include_str!("commands/code.rs"),
         include_str!("commands/connectors.rs"),
+        include_str!("commands/desktop_nyx.rs"),
+        include_str!("commands/fleet.rs"),
         include_str!("commands/games.rs"),
         include_str!("commands/imagine.rs"),
         include_str!("commands/memory.rs"),
         include_str!("commands/models.rs"),
         include_str!("commands/pc.rs"),
+        include_str!("commands/personalities.rs"),
         include_str!("commands/privacy.rs"),
         include_str!("commands/pulse.rs"),
         include_str!("commands/skills.rs"),
+        include_str!("commands/updates.rs"),
+        include_str!("commands/workboard.rs"),
+        include_str!("lib.rs"),
     ]
     .join("\n")
     .replace("\r\n", "\n")
@@ -8072,7 +6130,7 @@ mod command_tests {
     #[test]
     fn every_turn_keeps_its_typed_mark_and_every_send_reads_it() {
         let src = super::all_command_sources();
-        let turn = item_after(&src, "async fn chat_turn(");
+        let turn = item_after(&src, "pub(crate) async fn chat_turn(");
         let noted = turn
             .find(&squeeze(
                 "turns::note_sent(&state.config_dir, &conversation_id, &text, &typed)?;",
@@ -8161,7 +6219,8 @@ mod command_tests {
         ] {
             assert!(tray.contains(&squeeze(want)), "build_tray: {want}");
         }
-        let click = item_after(&src, "fn desktop_nyx_from_tray(");
+        let all = super::all_command_sources();
+        let click = item_after(&all, "fn desktop_nyx_from_tray(");
         assert!(click.contains("tauri::async_runtime::spawn"));
         assert!(
             click.contains(&squeeze(
@@ -8868,10 +6927,8 @@ mod web_command_tests {
             "sessions_board_pin",
             "sessions_board_reshape",
         ] {
-            assert!(
-                arm(&body, name).contains("(\n            &state,\n            true,\n"),
-                "{name}"
-            );
+            let squeezed: String = arm(&body, name).split_whitespace().collect();
+            assert!(squeezed.contains("(&state,true,"), "{name}");
         }
     }
 
@@ -9071,7 +7128,9 @@ mod web_command_tests {
             [false, true]
         );
         let src = super::all_command_sources();
-        let start = src.find("async fn chat_turn(").expect("chat_turn");
+        let start = src
+            .find("pub(crate) async fn chat_turn(")
+            .expect("chat_turn");
         let turn = &src[start..start + src[start..].find("\n}\n").expect("end")];
         assert!(
             turn.contains("chat_route(&settings, mode, &config_dir, &conversation_id)?"),
