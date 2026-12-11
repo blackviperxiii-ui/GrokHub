@@ -16,7 +16,7 @@ import {
   type PaletteRow,
   type SlashHit,
   type SlashSource,
-} from "./paletteShell";
+} from "./features/rail/paletteShell";
 import SYNONYMS from "./paletteSynonyms.json";
 
 export type { ChatHit, ChatSource, CommandId, CommandRunners, CommandState, SlashHit, SlashSource };

@@ -152,11 +152,11 @@ vi.mock("./ChatSide", () => ({
   ChatSide: () => null,
   ChatSnapshot: () => null,
 }));
-vi.mock("./autoSetupNote", () => ({
+vi.mock("./features/first-run/autoSetupNote", () => ({
   AutoNote: () => null,
   useAutoSetup: () => ({ reply: null }),
 }));
-vi.mock("./FirstRun", () => ({ FirstRun: () => null }));
+vi.mock("./features/first-run/FirstRun", () => ({ FirstRun: () => null }));
 vi.mock("./AutoSetup", () => ({
   AutoNote: () => null,
   FirstRun: () => null,

@@ -151,3 +151,8 @@ export function preloadView(view: View): void {
 export function preloadViews(): void {
   preloadView("home");
 }
+
+/** Test-only reset for the module-level preloaded set. */
+export function resetPreloadedViewsForTest(): void {
+  preloaded.clear();
+}

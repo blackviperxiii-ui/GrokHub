@@ -6,8 +6,8 @@ import {
   type PointerEvent as ReactPointerEvent,
   type WheelEvent as ReactWheelEvent,
 } from "react";
-import { reducedMotion } from "./rubberBand";
-import { useModalFocus } from "./ui";
+import { reducedMotion } from "../../rubberBand";
+import { useModalFocus } from "../../ui";
 
 export const LIGHTBOX_MIN_SCALE = 1;
 export const LIGHTBOX_MAX_SCALE = 4;

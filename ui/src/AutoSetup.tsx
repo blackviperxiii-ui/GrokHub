@@ -1,8 +1,8 @@
 // Auto setup settings page and shared appearance rows.
 import { useEffect, useState } from "react";
 import { autoSetup, TEXT_STEPS, type Act, type AutoReply } from "./autoSetupApi";
-import { AutoNote, AWAY_MS, LOOK_MS, NOTE_MS, useAutoSetup } from "./autoSetupNote";
-import { CHECKING, FirstRun, helperLine, WELCOME } from "./FirstRun";
+import { AutoNote, AWAY_MS, LOOK_MS, NOTE_MS, useAutoSetup } from "./features/first-run/autoSetupNote";
+import { CHECKING, FirstRun, helperLine, WELCOME } from "./features/first-run/FirstRun";
 import { PRODUCT_NAME } from "./brand";
 import { errorText } from "./errorText";
 import { Toggle } from "./Toggle";

@@ -19,7 +19,7 @@ import {
   type TodoWire,
 } from "./api";
 import { errorText } from "./errorText";
-import { folderName, isCodeSession } from "./codeSessionHelpers";
+import { folderName, isCodeSession } from "./features/code/codeSessionHelpers";
 export { folderName, isCodeSession };
 import { ErrorCard } from "./features/page-boundary/ErrorCard";
 import {

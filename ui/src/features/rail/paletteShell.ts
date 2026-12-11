@@ -1,10 +1,10 @@
 // Shared palette/rail shell types, sources, shortcut list, and rail navigation
 // helpers, kept separate from match-sorter / settingsSearchIndex so the lazy
 // Palette chunk stays off the startup critical path.
-import { slashHits, type Capabilities, type QuickChip } from "./api";
-import { pageViews, type View } from "./features/views/viewRegistry";
-import { RAIL_SECTIONS, type RailPrefs, type RailSectionDef, type RailSectionId } from "./railPrefs";
-import type { Section } from "./sections";
+import { slashHits, type Capabilities, type QuickChip } from "../../api";
+import { pageViews, type View } from "../views/viewRegistry";
+import { RAIL_SECTIONS, type RailPrefs, type RailSectionDef, type RailSectionId } from "../../railPrefs";
+import type { Section } from "../../sections";
 
 export type { RailPrefs, RailSectionDef, RailSectionId, View };
 export { RAIL_SECTIONS };

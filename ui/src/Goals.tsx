@@ -39,7 +39,7 @@ function Summary({ goal }: { goal: GoalCard }) {
   );
 }
 
-import { ASK_TRACKED, GoalAsk } from "./GoalAsk";
+import { ASK_TRACKED, GoalAsk } from "./features/chat/GoalAsk";
 export { ASK_TRACKED, GoalAsk };
 
 /** "N goals done this season". */

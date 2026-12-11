@@ -1,7 +1,12 @@
-import { describe, expect, it, vi } from "vitest";
-import { preloadView, preloadViews, VIEW_LOADERS } from "./viewRegistry";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { preloadView, preloadViews, resetPreloadedViewsForTest, VIEW_LOADERS } from "./viewRegistry";
 
 describe("viewRegistry preloading", () => {
+  afterEach(() => {
+    resetPreloadedViewsForTest();
+    vi.restoreAllMocks();
+  });
+
   it("preloadViews only warms home and does not touch other heavy tabs", () => {
     const homeSpy = vi.spyOn(VIEW_LOADERS, "home").mockResolvedValue({ default: () => null } as never);
     const codeSpy = vi.spyOn(VIEW_LOADERS, "code").mockResolvedValue({ default: () => null } as never);
@@ -19,9 +24,20 @@ describe("viewRegistry preloading", () => {
     preloadView("code");
     expect(codeSpy).toHaveBeenCalledTimes(1);
     expect(settingsSpy).toHaveBeenCalledTimes(0);
+  });
 
-    homeSpy.mockRestore();
-    codeSpy.mockRestore();
-    settingsSpy.mockRestore();
+  it("clears preloaded cache entry when a chunk preload rejects so retry works", async () => {
+    const settingsSpy = vi
+      .spyOn(VIEW_LOADERS, "settings")
+      .mockRejectedValueOnce(new Error("network glitch"))
+      .mockResolvedValueOnce({ default: () => null } as never);
+
+    preloadView("settings");
+    expect(settingsSpy).toHaveBeenCalledTimes(1);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    preloadView("settings");
+    expect(settingsSpy).toHaveBeenCalledTimes(2);
   });
 });

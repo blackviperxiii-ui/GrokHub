@@ -27,7 +27,7 @@ import {
   type LibraryPage,
   type Mission,
 } from "./api";
-import { Lightbox } from "./Lightbox";
+import { Lightbox } from "./features/chat/Lightbox";
 import { copyText } from "./features/clipboard/copyText";
 import { FluidGrid, PageShell, SplitPane } from "./LayoutPrimitives";
 import { useModalFocus } from "./ui";

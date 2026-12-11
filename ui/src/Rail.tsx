@@ -5,7 +5,7 @@
 import { useEffect, useState, type KeyboardEvent, type MouseEvent } from "react";
 import type { Capabilities, Profile } from "./api";
 import { Tooltip } from "./features/floating/Tooltip";
-import { railSections, railViews, type RailSectionId, type View } from "./paletteShell";
+import { railSections, railViews, type RailSectionId, type View } from "./features/rail/paletteShell";
 import { preloadView, VIEW_LABELS } from "./features/views/viewRegistry";
 import { OVERFLOW_RAIL_SECTIONS, PRIMARY_RAIL_SECTIONS } from "./railPrefs";
 import { Avatar } from "./Profile";

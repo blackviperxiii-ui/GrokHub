@@ -17,7 +17,7 @@ import {
   LIGHTBOX_ZOOM_STEP,
   clampLightboxScale,
   lightboxAlt,
-} from "./Lightbox";
+} from "./features/chat/Lightbox";
 import { Markdown } from "./Markdown";
 import { VerdictLine } from "./PulseFix";
 import { reducedMotion } from "./rubberBand";

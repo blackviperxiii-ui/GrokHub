@@ -19,7 +19,7 @@ import {
   type PaletteRow,
   type PaletteSources,
   type RailNavOpts,
-} from "./paletteShell";
+} from "./features/rail/paletteShell";
 import { paletteSettingsMatch } from "./features/settings/settingsSearchIndex";
 import { useDeveloperSettings } from "./features/fleet/useDeveloperSettings";
 import { revealItem, usePeek } from "./peek";

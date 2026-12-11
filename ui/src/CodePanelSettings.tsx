@@ -9,7 +9,7 @@ import {
   type CodePanelSettings as CodePanelSettingsData,
   type CodePanelState,
 } from "./api";
-import { folderName } from "./codeSessionHelpers";
+import { folderName } from "./features/code/codeSessionHelpers";
 
 export const CODE_PANEL_SETTINGS_TITLE = "Project settings";
 export const LOCAL_NONSTOP_LABEL = "Code tab only: local models and nonstop coding";

@@ -72,7 +72,7 @@ import {
 import { GameNote, useNoteStatus } from "./GameNote";
 import { engineStripChips, QuickChips, useChipRow, type StripChip } from "./Chips";
 import { ChatTabs } from "./ChatTabs";
-import { GoalAsk } from "./GoalAsk";
+import { GoalAsk } from "./features/chat/GoalAsk";
 import { ATTACH_MAX, AttachButton, AttachChips, useAttachments } from "./AttachChips";
 import {
   type Cut,
@@ -83,7 +83,7 @@ import {
   MessageMenu,
   withoutCut,
 } from "./DeleteMessage";
-import { Lightbox } from "./Lightbox";
+import { Lightbox } from "./features/chat/Lightbox";
 import type { View } from "./features/views/viewRegistry";
 import { Markdown } from "./Markdown";
 import { displayText } from "./md";

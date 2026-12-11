@@ -67,7 +67,7 @@ import { useChipRow } from "./Chips";
 import { MicPrivacyIndicator } from "./MicPrivacyIndicator";
 import { RecordIndicator } from "./RecordIndicator";
 import { HALT_DONE, HALT_FAILED, HaltButton, HaltNote, haltShown, isHaltKey } from "./Halt";
-import { COMPOSER_SLASH, NO_SOURCES, shellKeys, type CommandRunners, type PaletteAction } from "./paletteShell";
+import { COMPOSER_SLASH, NO_SOURCES, shellKeys, type CommandRunners, type PaletteAction } from "./features/rail/paletteShell";
 import {
   loadRailPrefs,
   RAIL_PREFS_EVENT,
@@ -105,17 +105,18 @@ import {
   preloadViews,
   type View,
 } from "./features/views/viewRegistry";
-import { AutoNote, useAutoSetup } from "./autoSetupNote";
+import { AutoNote, useAutoSetup } from "./features/first-run/autoSetupNote";
 import { LocalSetupNote } from "./features/first-run/LocalSetupNote";
 import { useLocalSetup } from "./features/first-run/useLocalSetup";
 import { CloseDirtyPrompt } from "./features/code/CloseDirtyPrompt";
 import { WindowControls } from "./WindowControls";
 import { Loading } from "./features/loading/Loading";
 
-const FirstRun = lazy(() => import("./FirstRun").then((m) => ({ default: m.FirstRun })));
+const FirstRun = lazy(() => import("./features/first-run/FirstRun").then((m) => ({ default: m.FirstRun })));
 const FirstRunV2 = lazy(() => import("./FirstRunV2").then((m) => ({ default: m.FirstRunV2 })));
 const OnboardStage = lazy(() => import("./GetToKnowYou").then((m) => ({ default: m.OnboardStage })));
-const Palette = lazy(() => import("./Palette").then((m) => ({ default: m.Palette })));
+const loadPaletteModule = () => import("./Palette");
+const Palette = lazy(() => loadPaletteModule().then((m) => ({ default: m.Palette })));
 
 const Agents = lazy(VIEW_LOADERS.agents);
 const Connectors = lazy(VIEW_LOADERS.connectors);
@@ -1200,6 +1201,12 @@ export function App() {
             className="palette-open"
             aria-label="Command"
             title="Command palette (Ctrl+K)"
+            onPointerEnter={() => {
+              void loadPaletteModule();
+            }}
+            onFocus={() => {
+              void loadPaletteModule();
+            }}
             onClick={() => setPalette("all")}
           >
             <span>Command</span>

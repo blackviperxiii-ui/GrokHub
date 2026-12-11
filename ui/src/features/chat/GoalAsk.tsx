@@ -1,6 +1,6 @@
 import { useState } from "react";
-import { goalAct } from "./api";
-import { errorText } from "./errorText";
+import { goalAct } from "../../api";
+import { errorText } from "../../errorText";
 
 export const ASK_TRACKED = "Tracking it. It's on Objectives under My goals.";
 
