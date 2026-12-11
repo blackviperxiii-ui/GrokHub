@@ -140,6 +140,99 @@ describe("Workflows", () => {
     expect(newWorkflowId(long, new Set(["a".repeat(48)]))).toBe(`${"a".repeat(46)}-2`);
   });
 
+  it("keeps a step's typed check when its Check kind goes back", async () => {
+    api.saveWorkflow.mockResolvedValue(LIBRARY);
+    render(<Workflows />);
+    await screen.findByRole("list", { name: "All workflows" });
+    await userEvent.click(screen.getByRole("button", { name: "New workflow" }));
+    const form = within(screen.getByRole("form", { name: "New workflow" }));
+    await fill(form.getByLabelText("Name"), "Shader check");
+    const step = within(form.getByRole("listitem", { name: "Step 1" }));
+    await userEvent.selectOptions(step.getByLabelText("Check"), "command");
+    await fill(step.getByLabelText("Command"), "{clear}");
+    await userEvent.selectOptions(step.getByLabelText("Check"), "file_exists");
+    expect(step.getByLabelText("File path")).toHaveValue("");
+    await fill(step.getByLabelText("File path"), "/home/user/cache.bin");
+    await userEvent.selectOptions(step.getByLabelText("Check"), "command");
+    expect(step.getByLabelText("Command")).toHaveValue("{clear}");
+    await userEvent.selectOptions(step.getByLabelText("Check"), "file_exists");
+    expect(step.getByLabelText("File path")).toHaveValue("/home/user/cache.bin");
+    await userEvent.selectOptions(step.getByLabelText("Check"), "command");
+    await userEvent.click(form.getByRole("button", { name: "Save" }));
+    expect(api.saveWorkflow).toHaveBeenCalledTimes(1);
+    expect(api.saveWorkflow.mock.calls[0][0].step).toEqual([
+      { name: "", done_when: "", gate: { kind: "command", run: "{clear}", expect: "", risky: false, stays_up_s: 0 } },
+    ]);
+  });
+
+  it("asks before Cancel drops unsaved changes, and closes at once when nothing changed", async () => {
+    render(<Workflows />);
+    await screen.findByRole("list", { name: "All workflows" });
+    await userEvent.click(card("App update").getByRole("button", { name: "View / Edit" }));
+    await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("form")).toBeNull();
+    expect(screen.queryByRole("group", { name: "Discard changes?" })).toBeNull();
+
+    await userEvent.click(screen.getByRole("button", { name: "New workflow" }));
+    const form = within(screen.getByRole("form", { name: "New workflow" }));
+    await fill(form.getByLabelText("Name"), "Tidy downloads");
+    await userEvent.click(form.getByRole("button", { name: "Cancel" }));
+    const ask = within(form.getByRole("group", { name: "Discard changes?" }));
+    expect(document.activeElement).toBe(ask.getByRole("button", { name: "Keep" }));
+    await userEvent.click(ask.getByRole("button", { name: "Keep" }));
+    expect(form.getByLabelText("Name")).toHaveValue("Tidy downloads");
+    expect(form.queryByRole("group", { name: "Discard changes?" })).toBeNull();
+
+    await userEvent.click(form.getByRole("button", { name: "Cancel" }));
+    await userEvent.click(within(form.getByRole("group", { name: "Discard changes?" })).getByRole("button", { name: "Discard" }));
+    expect(screen.queryByRole("form")).toBeNull();
+    expect(api.saveWorkflow).not.toHaveBeenCalled();
+  });
+
+  it("asks before Edit on another row drops unsaved changes", async () => {
+    const tidy: WorkflowDef = { ...APP_UPDATE, id: "tidy-downloads", name: "Tidy downloads" };
+    api.getWorkflowLibrary.mockResolvedValue({
+      rows: [...LIBRARY.rows, { template: tidy, source: "yours" }],
+      problems: [],
+    });
+    render(<Workflows />);
+    await screen.findByRole("list", { name: "All workflows" });
+    await userEvent.click(card("App update").getByRole("button", { name: "View / Edit" }));
+    const form = within(screen.getByRole("form", { name: "Edit App update" }));
+    await fill(form.getByLabelText("Summary"), " Twice.");
+    await userEvent.click(card("Tidy downloads").getByRole("button", { name: "Edit" }));
+    expect(screen.getByRole("form", { name: "Edit App update" })).toBeVisible();
+    await userEvent.click(
+      within(screen.getByRole("group", { name: "Discard changes?" })).getByRole("button", { name: "Discard" }),
+    );
+    expect(screen.getByRole("form", { name: "Edit Tidy downloads" })).toBeVisible();
+    expect(screen.queryByRole("form", { name: "Edit App update" })).toBeNull();
+  });
+
+  it("puts a removed step back where it was with Undo", async () => {
+    api.saveWorkflow.mockResolvedValue(LIBRARY);
+    render(<Workflows />);
+    await screen.findByRole("list", { name: "All workflows" });
+    await userEvent.click(card("App update").getByRole("button", { name: "View / Edit" }));
+    const form = within(screen.getByRole("form", { name: "Edit App update" }));
+    const names = () => form.getAllByLabelText("Step name").map((el) => (el as HTMLInputElement).value);
+    await userEvent.click(within(form.getByRole("listitem", { name: "Step 2" })).getByRole("button", { name: "Remove step" }));
+    expect(names()).toEqual(["Update", "Done"]);
+    expect(form.getByText("Removed step 2, Launch check.")).toBeVisible();
+    await userEvent.click(form.getByRole("button", { name: "Undo" }));
+    expect(names()).toEqual(["Update", "Launch check", "Done"]);
+    expect(form.queryByRole("button", { name: "Undo" })).toBeNull();
+    await userEvent.click(form.getByRole("button", { name: "Save" }));
+    expect(api.saveWorkflow).toHaveBeenCalledWith(APP_UPDATE, false);
+  });
+
+  it("moves focus to the editor heading when it opens", async () => {
+    render(<Workflows />);
+    await screen.findByRole("list", { name: "All workflows" });
+    await userEvent.click(card("App update").getByRole("button", { name: "View / Edit" }));
+    expect(document.activeElement).toBe(screen.getByRole("heading", { name: "Edit App update" }));
+  });
+
   it("shows a refused save in the editor", async () => {
     api.saveWorkflow.mockRejectedValue(
       'Not saved: step "Clear" is a hard-class action (Delete) and must be marked risky; it still asks you first',

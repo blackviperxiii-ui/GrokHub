@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import {
   exportWorkflow,
   getWorkflowLibrary,
@@ -14,7 +14,7 @@ import {
   type WorkflowLibraryRow,
 } from "./api";
 import { PRODUCT_NAME } from "./brand";
-import { StatusLine, useNote } from "./ui";
+import { ConfirmRow, StatusLine, useNote } from "./ui";
 import "./features/workboard/Workboard.css";
 
 export const WORKFLOWS_NOTE =
@@ -64,11 +64,20 @@ function blankGate(kind: GateKind): WorkflowGate {
   }
 }
 
-function blankStep(): WorkflowDefStep {
+/** A step in the editor: `kept` holds what was typed under each other Check
+ * kind, so switching back brings it back. It never leaves the editor. */
+type DraftStep = WorkflowDefStep & { kept?: Partial<Record<GateKind, WorkflowGate>> };
+type DraftDef = Omit<WorkflowDef, "step"> & { step: DraftStep[] };
+
+function plain(def: DraftDef): WorkflowDef {
+  return { ...def, step: def.step.map(({ name, done_when, gate }) => ({ name, done_when, gate })) };
+}
+
+function blankStep(): DraftStep {
   return { name: "", done_when: "", gate: blankGate("human") };
 }
 
-function blankWorkflow(): WorkflowDef {
+function blankWorkflow(): DraftDef {
   return {
     id: "",
     name: "",
@@ -195,22 +204,43 @@ function GateFields({ gate, onChange }: { gate: WorkflowGate; onChange: (g: Work
 }
 
 function Editor(props: {
-  draft: WorkflowDef;
+  draft: DraftDef;
   /** The id it saves under: a new one's comes from its name. */
   id: string;
   isNew: boolean;
   busy: boolean;
   error: string | null;
-  onChange: (d: WorkflowDef) => void;
+  /** Unsaved changes would be lost: ask before dropping them. */
+  asking: boolean;
+  onChange: (d: DraftDef) => void;
   onSave: () => void;
   onCancel: () => void;
+  onDiscard: () => void;
+  onKeep: () => void;
 }) {
   const { draft, onChange } = props;
   const steps = draft.step;
-  const setStep = (i: number, s: WorkflowDefStep) => onChange({ ...draft, step: steps.map((x, j) => (j === i ? s : x)) });
+  const setStep = (i: number, s: DraftStep) => onChange({ ...draft, step: steps.map((x, j) => (j === i ? s : x)) });
   const title = props.isNew ? "New workflow" : `Edit ${draft.name}`;
+  const [removed, setRemoved] = useState<{ step: DraftStep; at: number } | null>(null);
+  const formRef = useRef<HTMLFormElement>(null);
+  const titleRef = useRef<HTMLHeadingElement>(null);
+  const askRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    formRef.current?.scrollIntoView?.({ block: "nearest" });
+    titleRef.current?.focus();
+  }, []);
+
+  useEffect(() => {
+    if (!props.asking) return;
+    askRef.current?.scrollIntoView?.({ block: "nearest" });
+    askRef.current?.querySelector<HTMLButtonElement>("button.quiet")?.focus();
+  }, [props.asking]);
+
   return (
     <form
+      ref={formRef}
       className="card workflow-editor"
       aria-label={title}
       onSubmit={(e: FormEvent) => {
@@ -218,7 +248,9 @@ function Editor(props: {
         props.onSave();
       }}
     >
-      <div className="card-title">{title}</div>
+      <h3 ref={titleRef} className="card-title workflow-editor-title" tabIndex={-1}>
+        {title}
+      </h3>
       <p className="note">{WORKFLOW_EDITOR_NOTE}</p>
       <Field label="Name" value={draft.name} onChange={(name) => onChange({ ...draft, name })} />
       <Field label={props.isNew ? "Id (from the name)" : "Id"} value={props.id} disabled />
@@ -242,7 +274,11 @@ function Editor(props: {
               <span>Check</span>
               <select
                 value={s.gate.kind}
-                onChange={(e) => setStep(i, { ...s, gate: blankGate(e.target.value as GateKind) })}
+                onChange={(e) => {
+                  const kind = e.target.value as GateKind;
+                  const kept = { ...s.kept, [s.gate.kind]: s.gate };
+                  setStep(i, { ...s, gate: kept[kind] ?? blankGate(kind), kept });
+                }}
               >
                 {KINDS.map((k) => (
                   <option key={k} value={k}>
@@ -273,7 +309,10 @@ function Editor(props: {
                 type="button"
                 className="quiet"
                 disabled={steps.length === 1}
-                onClick={() => onChange({ ...draft, step: steps.filter((_, j) => j !== i) })}
+                onClick={() => {
+                  setRemoved({ step: s, at: i });
+                  onChange({ ...draft, step: steps.filter((_, j) => j !== i) });
+                }}
               >
                 Remove step
               </button>
@@ -281,10 +320,40 @@ function Editor(props: {
           </li>
         ))}
       </ol>
+      {removed && (
+        <div className="card-buttons" aria-live="polite">
+          <span>Removed step {removed.at + 1}{removed.step.name ? `, ${removed.step.name}` : ""}.</span>
+          <button
+            type="button"
+            className="quiet"
+            onClick={() => {
+              const at = Math.min(removed.at, steps.length);
+              onChange({ ...draft, step: [...steps.slice(0, at), removed.step, ...steps.slice(at)] });
+              setRemoved(null);
+            }}
+          >
+            Undo
+          </button>
+        </div>
+      )}
       <button type="button" className="quiet" onClick={() => onChange({ ...draft, step: [...steps, blankStep()] })}>
         Add step
       </button>
       {props.error && <p className="note warn">{props.error}</p>}
+      {props.asking && (
+        <div ref={askRef}>
+          <ConfirmRow
+            question="Discard changes?"
+            detail="Your edits to this workflow haven't been saved."
+            action="Discard"
+            onConfirm={props.onDiscard}
+            onCancel={() => {
+              props.onKeep();
+              titleRef.current?.focus();
+            }}
+          />
+        </div>
+      )}
       <div className="card-buttons">
         <button type="submit" className="wb-primary-btn" disabled={props.busy}>
           Save
@@ -394,7 +463,9 @@ function Importer(props: { busy: boolean; onImported: (page: WorkflowLibrary, na
  * a step editor, and sharing as one file. */
 export function Workflows() {
   const [page, setPage] = useState<WorkflowLibrary | null>(null);
-  const [draft, setDraft] = useState<{ def: WorkflowDef; isNew: boolean } | null>(null);
+  const [draft, setDraft] = useState<{ def: DraftDef; isNew: boolean; saved: string; seq: number } | null>(null);
+  const [pending, setPending] = useState<{ kind: "close" } | { kind: "open"; def: WorkflowDef } | null>(null);
+  const seq = useRef(0);
   const [error, setError] = useState<string | null>(null);
   const { note, ok, fail } = useNote();
   const [busy, setBusy] = useState(false);
@@ -414,6 +485,33 @@ export function Workflows() {
     }
   }
 
+  const dirty = draft !== null && JSON.stringify(plain(draft.def)) !== draft.saved;
+
+  function openDraft(def: DraftDef, isNew: boolean) {
+    seq.current += 1;
+    setError(null);
+    setPending(null);
+    setDraft({ def, isNew, saved: JSON.stringify(plain(def)), seq: seq.current });
+  }
+
+  function edit(t: WorkflowDef) {
+    if (dirty) setPending({ kind: "open", def: t });
+    else openDraft(JSON.parse(JSON.stringify(t)) as WorkflowDef, false);
+  }
+
+  function close() {
+    if (dirty) setPending({ kind: "close" });
+    else discard();
+  }
+
+  function discard() {
+    const next = pending;
+    setPending(null);
+    setError(null);
+    if (next?.kind === "open") openDraft(JSON.parse(JSON.stringify(next.def)) as WorkflowDef, false);
+    else setDraft(null);
+  }
+
   const draftId = draft
     ? draft.isNew
       ? newWorkflowId(draft.def.name, new Set(page?.rows.map((r) => r.template.id)))
@@ -424,7 +522,7 @@ export function Workflows() {
     if (!draft || busy) return;
     setBusy(true);
     try {
-      setPage(await saveWorkflow({ ...draft.def, id: draftId }, draft.isNew));
+      setPage(await saveWorkflow({ ...plain(draft.def), id: draftId }, draft.isNew));
       ok(`Saved workflow ${draft.def.name}.`);
       setDraft(null);
     } catch (err) {
@@ -444,24 +542,28 @@ export function Workflows() {
       <StatusLine note={note} />
       {draft ? (
         <Editor
+          key={draft.seq}
           draft={draft.def}
           id={draftId}
           isNew={draft.isNew}
           busy={busy}
           error={error}
-          onChange={(def) => setDraft({ ...draft, def })}
+          asking={pending !== null}
+          onChange={(def) => {
+            setPending(null);
+            setDraft({ ...draft, def });
+          }}
           onSave={() => void save()}
-          onCancel={() => setDraft(null)}
+          onCancel={close}
+          onDiscard={discard}
+          onKeep={() => setPending(null)}
         />
       ) : (
         <div className="card-buttons">
           <button
             type="button"
             className="wb-primary-btn"
-            onClick={() => {
-              setError(null);
-              setDraft({ def: blankWorkflow(), isNew: true });
-            }}
+            onClick={() => openDraft(blankWorkflow(), true)}
           >
             New workflow
           </button>
@@ -506,10 +608,7 @@ export function Workflows() {
                   type="button"
                   className="quiet"
                   disabled={busy}
-                  onClick={() => {
-                    setError(null);
-                    setDraft({ def: JSON.parse(JSON.stringify(t)) as WorkflowDef, isNew: false });
-                  }}
+                  onClick={() => edit(t)}
                 >
                   {source === "shipped" ? "View / Edit" : "Edit"}
                 </button>

@@ -1,0 +1,1 @@
+- Workflows: the editor asks before Cancel or Edit on another workflow drops unsaved changes, keeps what you typed under each Check kind when you switch back, offers Undo after Remove step, and moves focus to the editor when it opens.
