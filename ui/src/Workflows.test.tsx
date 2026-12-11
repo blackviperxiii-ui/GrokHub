@@ -402,4 +402,34 @@ describe("Workflows", () => {
     await userEvent.click(screen.getByRole("button", { name: "New workflow" }));
     expect(screen.queryByRole("button", { name: "Undo" })).toBeNull();
   });
+
+  it("asks before resetting an edited built-in workflow, guards double-clicks, and Undo restores with isNew false", async () => {
+    const editedTemplate: WorkflowDef = { ...APP_UPDATE, summary: "Edited summary." };
+    const withEdited: WorkflowLibrary = {
+      rows: [{ template: editedTemplate, source: "edited" }],
+      problems: [],
+    };
+    api.getWorkflowLibrary.mockResolvedValue(withEdited);
+    let resolveReset!: (next: WorkflowLibrary) => void;
+    api.resetWorkflow.mockImplementationOnce(() => new Promise((r) => (resolveReset = r)));
+    api.saveWorkflow.mockResolvedValueOnce(withEdited);
+
+    render(<Workflows />);
+    await screen.findByRole("list", { name: "All workflows" });
+
+    await userEvent.click(card("App update").getByRole("button", { name: "Reset" }));
+    expect(api.resetWorkflow).toHaveBeenCalledTimes(0);
+    const confirmGroup = card("App update").getByRole("group", { name: "Reset App update to built-in?" });
+
+    const confirmBtn = within(confirmGroup).getByRole("button", { name: "Reset" });
+    await userEvent.dblClick(confirmBtn);
+    expect(api.resetWorkflow).toHaveBeenCalledTimes(1);
+    expect(confirmBtn).toBeDisabled();
+
+    resolveReset(LIBRARY);
+    expect(await screen.findByText("Reset App update.")).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "Undo" }));
+    expect(api.saveWorkflow).toHaveBeenCalledTimes(1);
+    expect(api.saveWorkflow).toHaveBeenCalledWith(editedTemplate, false);
+  });
 });
