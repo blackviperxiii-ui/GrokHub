@@ -123,8 +123,9 @@ describe("Updates", () => {
         "The last update check didn't work: that release has no update for this computer yet.",
       ),
     ).toBeInTheDocument();
-    act(() => api.handler?.({ ...BETA, available: "3.5.0-beta.49" }));
+    act(() => api.handler?.({ ...BETA, checkFailed: null }));
     expect(screen.queryByText(/The last update check didn't work/)).toBeNull();
+    expect(screen.getByRole("button", { name: "Check now" })).toBeInTheDocument();
   });
 
   it("says when the last update was rolled back", async () => {

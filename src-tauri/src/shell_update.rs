@@ -44,6 +44,14 @@ fn record_check<T>(result: &Result<T, String>) {
     *LAST_CHECK_FAILED.lock().unwrap_or_else(|e| e.into_inner()) = result.as_ref().err().cloned();
 }
 
+/// Why the newest recorded update check failed, if it did.
+pub fn last_check_failed() -> Option<String> {
+    LAST_CHECK_FAILED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
 /// Where a background shell update stands. Never tied to chat reply busy.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
@@ -336,10 +344,7 @@ impl UpdateView {
             rolled_back: crate::update_rollback::rolled_back_note(config_dir),
             #[cfg(not(desktop))]
             rolled_back: None,
-            check_failed: LAST_CHECK_FAILED
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone(),
+            check_failed: last_check_failed(),
         }
     }
 }
