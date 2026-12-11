@@ -2431,6 +2431,8 @@ fn user_models_dir_isolates_across_crate_boundaries_when_config_or_models_overri
         user_models_dir_with(false, false, Some(&custom_cfg), None, Some(&home)),
         None
     );
+    // Pinned to a test's own folder: isolated too. A turn pinned to the
+    // app's own folder is `pinned_elsewhere == false` and still finds it.
     assert_eq!(
         user_models_dir_with(false, true, None, None, Some(&home)),
         None

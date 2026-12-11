@@ -1706,6 +1706,12 @@ pub fn observation(call: &RouteCall<'_>, done: &RouteDone, now_ms: u64) -> Optio
     if done.cancelled || call.model.trim().is_empty() || call.provider == "grok_build" {
         return None;
     }
+    if !done.ok
+        && (call.provider == super::local::PROVIDER_LOCAL || super::local::is_local(call.model))
+        && super::local::never_reached_server(&done.error)
+    {
+        return None;
+    }
     let status = if done.ok {
         CallStatus::Ok
     } else if done.http == 0 {

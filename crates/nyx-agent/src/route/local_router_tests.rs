@@ -741,3 +741,45 @@ fn a_skipped_grok_account_with_no_other_route_is_still_tried() {
     );
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn a_local_turn_stopped_before_the_server_teaches_the_registry_nothing() {
+    use nyx_core::model_registry::CallStatus;
+    let call = super::live::RouteCall {
+        provider: local::PROVIDER_LOCAL,
+        class: "chat:default",
+        model: "local:qwen3.8-flash-next",
+        ..super::live::RouteCall::default()
+    };
+    let failed = |error: &str| super::live::RouteDone {
+        error: error.into(),
+        latency_ms: 2,
+        ..super::live::RouteDone::default()
+    };
+    for error in [
+        "The on-device model isn't installed.",
+        "The model is on this computer, but it didn't start: the pinned model Qwen3.8-Flash-Next isn't on disk. It tries again on your next message.",
+        "Use Local AI on this computer is turned off in Settings.",
+        "The on-device model is unloading right now. Try again in a moment.",
+        "Local paused: game or low power",
+    ] {
+        assert_eq!(super::live::observation(&call, &failed(error), 1_000), None, "{error}");
+    }
+    // The server answered with an error: that still counts.
+    let obs = super::live::observation(&call, &failed("model stopped responding"), 1_000)
+        .expect("a server failure is observed");
+    assert_eq!(obs.status, CallStatus::Error);
+    assert_eq!(obs.model, "local:qwen3.8-flash-next");
+    // The same text from a cloud model is still that model's failure.
+    let cloud = super::live::RouteCall {
+        provider: "xai",
+        model: "grok-4.7",
+        ..call
+    };
+    assert!(super::live::observation(
+        &cloud,
+        &failed("The on-device model isn't installed."),
+        1_000
+    )
+    .is_some());
+}

@@ -1,0 +1,1 @@
+- Local AI: a model pinned from the home models folder now answers chat turns instead of failing at once with "isn't on disk" or "isn't installed". A local turn that stops before reaching the server no longer counts toward the model's quarantine, and picking Auto turns Dynamic on while a hand pick turns it off.

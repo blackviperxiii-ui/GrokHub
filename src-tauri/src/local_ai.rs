@@ -1020,7 +1020,8 @@ pub fn unload_now(config_dir: &Path) -> LocalAiView {
     refreshed(config_dir)
 }
 
-/// Pin `preferred` (catalog id or path) or clear it for Auto. A pin force-loads
+/// Pin `preferred` (catalog id or path) or clear it for Auto. Auto turns
+/// Dynamic on and a pin turns it off. A pin force-loads
 /// immediately, keeps the model loaded, and turns Local AI on. A failed load
 /// keeps the choice and surfaces [`LocalAiView::load_error`] with no online
 /// fallback.
@@ -1043,6 +1044,8 @@ fn set_preferred_with(
     let mut config = load(config_dir).clamped(max_threads());
     config.preferred_model = preferred.clone();
     save(config_dir, &config)?;
+    // Auto lets Dynamic pick per task; a model picked by hand answers every task.
+    local_task::set_dynamic(config_dir, preferred.is_empty())?;
     local_sidecar::clear_paths_cache();
     if preferred.is_empty() {
         set_manual_load_error(None);

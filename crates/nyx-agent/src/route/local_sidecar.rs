@@ -1560,9 +1560,12 @@ fn user_models_dir_in(home: &Path) -> PathBuf {
     }
 }
 
+/// `pinned_elsewhere`: a [`crate::perm::ConfigGuard`] pinned this thread to a
+/// folder other than the app's own, as a test does. A chat or agent turn pins
+/// the app's own folder and still sees the home models folder.
 fn user_models_dir_with(
     is_test: bool,
-    config_pinned: bool,
+    pinned_elsewhere: bool,
     env_config: Option<&Path>,
     env_models: Option<&Path>,
     home: Option<&Path>,
@@ -1570,7 +1573,7 @@ fn user_models_dir_with(
     if let Some(dir) = env_models {
         return Some(dir.to_path_buf());
     }
-    if is_test || config_pinned || env_config.is_some() {
+    if is_test || pinned_elsewhere || env_config.is_some() {
         return None;
     }
     Some(user_models_dir_in(home?))
@@ -1583,7 +1586,8 @@ fn user_models_dir() -> Option<PathBuf> {
     let home = nyx_core::paths::user_home();
     user_models_dir_with(
         cfg!(test),
-        crate::perm::config_pinned(),
+        crate::perm::config_pinned()
+            && crate::perm::app_config_dir() != nyx_core::paths::config_dir(),
         env_config.as_deref(),
         env_models.as_deref(),
         home.as_deref(),
