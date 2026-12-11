@@ -176,15 +176,33 @@ fn a_failed_check_shows_on_the_updates_view_until_one_works() {
     let dir = std::env::temp_dir().join(format!("shell-update-failed-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("dir");
-    *LAST_CHECK_FAILED.lock().unwrap() =
-        Some("that release has no update for this computer yet".into());
+    record_check::<()>(&Err(
+        "that release has no update for this computer yet".into()
+    ));
     assert_eq!(
         UpdateView::now(&dir).check_failed.as_deref(),
         Some("that release has no update for this computer yet")
     );
-    *LAST_CHECK_FAILED.lock().unwrap() = None;
+    record_check(&Ok(()));
     assert_eq!(UpdateView::now(&dir).check_failed, None);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(desktop)]
+#[test]
+fn a_release_with_no_entry_for_this_computer_reads_plainly() {
+    use tauri_plugin_updater::Error;
+    assert_eq!(
+        plugin::check_error_text(Error::TargetNotFound("windows-x86_64-nsis".into())),
+        "that release has no update for this computer yet"
+    );
+    assert_eq!(
+        plugin::check_error_text(Error::TargetsNotFound(vec![
+            "windows-x86_64-nsis".into(),
+            "windows-x86_64".into(),
+        ])),
+        "that release has no update for this computer yet"
+    );
 }
 
 #[test]

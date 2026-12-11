@@ -6435,11 +6435,13 @@ fn watch_for_updates(app: AppHandle, config_dir: PathBuf) {
             let mut view = shell_update::UpdateView::now(&config_dir);
             if view.updatable {
                 // A failure is no longer swallowed: check() keeps it for the
-                // Updates page, and an open page hears it now.
+                // Updates page, and an open page hears it now, and hears
+                // again when a later check clears it.
+                let had_failed = view.check_failed.is_some();
                 let found = shell_update::plugin::check(&app, &config_dir).await;
                 view.check_failed = found.as_ref().err().cloned();
                 view.available = found.ok().flatten().map(|u| u.version);
-                if view.available.is_some() || view.check_failed.is_some() {
+                if view.available.is_some() || view.check_failed.is_some() || had_failed {
                     startup_timing::emit_or_queue(&app, shell_update::UPDATE_EVENT, &view);
                 }
             }

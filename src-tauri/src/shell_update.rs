@@ -37,6 +37,13 @@ const LIST_CAP: u64 = 4 * 1024 * 1024;
 /// works clears it.
 static LAST_CHECK_FAILED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
+/// Keep a check's outcome for [`UpdateView::check_failed`]: its error, or
+/// nothing once a check works.
+#[cfg(any(desktop, test))]
+fn record_check<T>(result: &Result<T, String>) {
+    *LAST_CHECK_FAILED.lock().unwrap_or_else(|e| e.into_inner()) = result.as_ref().err().cloned();
+}
+
 /// Where a background shell update stands. Never tied to chat reply busy.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
@@ -371,15 +378,28 @@ pub mod plugin {
     /// The update the channel's newest release offers this build, if any.
     /// Remembers a failure for [`UpdateView::check_failed`] and clears it on
     /// success, so a background check that fails still shows somewhere.
+    /// Offline on purpose isn't a failed check, so it records nothing.
     pub async fn check(app: &AppHandle, config_dir: &Path) -> Result<Option<Update>, String> {
+        nyx_core::offline::refuse()?;
         let result = check_once(app, config_dir).await;
-        *LAST_CHECK_FAILED.lock().unwrap_or_else(|e| e.into_inner()) =
-            result.as_ref().err().cloned();
+        record_check(&result);
         result
     }
 
+    /// What a failed plugin check tells the user. A release with no entry
+    /// for this computer (a per-merge beta has no macOS one) isn't an error
+    /// worth its plugin wording.
+    pub(crate) fn check_error_text(e: tauri_plugin_updater::Error) -> String {
+        match e {
+            tauri_plugin_updater::Error::TargetsNotFound(_)
+            | tauri_plugin_updater::Error::TargetNotFound(_) => {
+                "that release has no update for this computer yet".to_string()
+            }
+            e => e.to_string(),
+        }
+    }
+
     async fn check_once(app: &AppHandle, config_dir: &Path) -> Result<Option<Update>, String> {
-        nyx_core::offline::refuse()?;
         let ch = channel(config_dir);
         let dir = config_dir.to_path_buf();
         let release = tauri::async_runtime::spawn_blocking(move || find_release(&dir, ch))
@@ -412,14 +432,7 @@ pub mod plugin {
             builder = builder.target(target);
         }
         let updater = builder.build().map_err(|e| e.to_string())?;
-        let update = updater.check().await.map_err(|e| match e {
-            // A beta built per merge carries no macOS update, for one.
-            tauri_plugin_updater::Error::TargetsNotFound(_)
-            | tauri_plugin_updater::Error::TargetNotFound(_) => {
-                "that release has no update for this computer yet".to_string()
-            }
-            e => e.to_string(),
-        })?;
+        let update = updater.check().await.map_err(check_error_text)?;
         if let Some(u) = &update {
             let link = u.download_url.as_str();
             let name = link.rsplit('/').next().unwrap_or_default();
