@@ -1,0 +1,1 @@
+- Maintenance: extract seven domain command modules from `src-tauri/src/lib.rs` into `src-tauri/src/commands/` and tighten the CI command-count ratchet.
