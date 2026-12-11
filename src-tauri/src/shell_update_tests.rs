@@ -147,7 +147,7 @@ fn an_unstamped_windows_build_takes_the_nsis_entry() {
     let dir = std::env::temp_dir().join(format!("shell-update-win-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("dir");
-    let exe = Path::new("C:/Users/viper/AppData/Local/Nyx Agent/nyx-agent.exe");
+    let exe = Path::new("C:/Users/user/AppData/Local/Nyx Agent/nyx-agent.exe");
     assert_eq!(
         manifest_target("windows", None, exe, &dir),
         Some("windows-x86_64-nsis")
