@@ -185,6 +185,13 @@ fn a_failed_check_shows_on_the_updates_view_until_one_works() {
     );
     record_check(&Ok(()));
     assert_eq!(UpdateView::now(&dir).check_failed, None);
+    record_check::<()>(&Err("the server said 500".into()));
+    record_check::<()>(&Err(nyx_core::offline::OFFLINE_MSG.to_string()));
+    assert_eq!(
+        UpdateView::now(&dir).check_failed,
+        None,
+        "offline isn't a failed check"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

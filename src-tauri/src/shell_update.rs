@@ -41,7 +41,12 @@ static LAST_CHECK_FAILED: std::sync::Mutex<Option<String>> = std::sync::Mutex::n
 /// nothing once a check works.
 #[cfg(any(desktop, test))]
 fn record_check<T>(result: &Result<T, String>) {
-    *LAST_CHECK_FAILED.lock().unwrap_or_else(|e| e.into_inner()) = result.as_ref().err().cloned();
+    // Offline on purpose isn't a failed check, and clears an older one.
+    *LAST_CHECK_FAILED.lock().unwrap_or_else(|e| e.into_inner()) = result
+        .as_ref()
+        .err()
+        .filter(|e| !nyx_core::offline::is_refusal(e))
+        .cloned();
 }
 
 /// Why the newest recorded update check failed, if it did.
@@ -383,10 +388,12 @@ pub mod plugin {
     /// The update the channel's newest release offers this build, if any.
     /// Remembers a failure for [`UpdateView::check_failed`] and clears it on
     /// success, so a background check that fails still shows somewhere.
-    /// Offline on purpose isn't a failed check, so it records nothing.
+    /// Offline on purpose isn't a failed check, so it clears the record.
     pub async fn check(app: &AppHandle, config_dir: &Path) -> Result<Option<Update>, String> {
-        nyx_core::offline::refuse()?;
-        let result = check_once(app, config_dir).await;
+        let result = match nyx_core::offline::refuse() {
+            Ok(()) => check_once(app, config_dir).await,
+            Err(e) => Err(e),
+        };
         record_check(&result);
         result
     }
