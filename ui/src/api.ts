@@ -4533,8 +4533,9 @@ export function previewWorkflowImport(text: string): Promise<WorkflowImportPrevi
   return invoke<WorkflowImportPreview>("workflow_import_preview", { text });
 }
 
-export function importWorkflow(text: string): Promise<WorkflowLibrary> {
-  return invoke<WorkflowLibrary>("workflow_import", { text });
+/** `asCopy` saves it beside a workflow with the same id under a free one. */
+export function importWorkflow(text: string, asCopy: boolean): Promise<WorkflowLibrary> {
+  return invoke<WorkflowLibrary>("workflow_import", { text, asCopy });
 }
 
 /** Settings → Privacy & data → What the app learned (nyx_core::learn::view). */

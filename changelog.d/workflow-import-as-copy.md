@@ -1,0 +1,1 @@
+- Workflows: a shared file whose id you already have can be imported as a copy beside yours, Import sends one request even on a double-click, and import errors read as plain sentences.

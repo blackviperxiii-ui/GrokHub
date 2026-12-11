@@ -10,7 +10,7 @@ const api = vi.hoisted(() => ({
   resetWorkflow: vi.fn<(id: string) => Promise<WorkflowLibrary>>(),
   exportWorkflow: vi.fn<(id: string) => Promise<string>>(),
   previewWorkflowImport: vi.fn<(text: string) => Promise<WorkflowImportPreview>>(),
-  importWorkflow: vi.fn<(text: string) => Promise<WorkflowLibrary>>(),
+  importWorkflow: vi.fn<(text: string, asCopy: boolean) => Promise<WorkflowLibrary>>(),
 }));
 
 vi.mock("./api", () => api);
@@ -278,7 +278,72 @@ describe("Workflows", () => {
     const bring = box.getByRole("button", { name: "Import" });
     expect(bring).toBeEnabled();
     await userEvent.click(bring);
-    expect(api.importWorkflow).toHaveBeenCalledWith(text);
+    expect(api.importWorkflow).toHaveBeenCalledWith(text, false);
     expect(await screen.findByRole("status")).toHaveTextContent("Imported workflow App update 2.");
+  });
+
+  it("sends one import for a double-click", async () => {
+    const text = 'id = "app-update-2"\n';
+    api.previewWorkflowImport.mockResolvedValue({
+      template: { ...APP_UPDATE, id: "app-update-2", name: "App update 2" },
+      commands: [],
+    });
+    let finish: (page: WorkflowLibrary) => void = () => {};
+    api.importWorkflow.mockReturnValue(new Promise((done) => (finish = done)));
+    render(<Workflows />);
+    const box = within(screen.getByRole("region", { name: "Import a workflow" }));
+    await userEvent.click(box.getByLabelText("Shared workflow file"));
+    await userEvent.paste(text);
+    const bring = await box.findByRole("button", { name: "Import" });
+    await userEvent.dblClick(bring);
+    expect(api.importWorkflow).toHaveBeenCalledTimes(1);
+    expect(bring).toBeDisabled();
+    finish(LIBRARY);
+    expect(await screen.findByRole("status")).toHaveTextContent("Imported workflow App update 2.");
+    expect(api.importWorkflow).toHaveBeenCalledTimes(1);
+  });
+
+  it("imports a file whose id you already have as a copy", async () => {
+    const text = 'id = "app-update"\n';
+    api.previewWorkflowImport.mockResolvedValue({ template: APP_UPDATE, commands: [] });
+    const copy: WorkflowDef = { ...APP_UPDATE, id: "app-update-copy", name: "App update (copy)" };
+    api.importWorkflow.mockResolvedValue({
+      rows: [...LIBRARY.rows, { template: copy, source: "yours" }],
+      problems: [],
+    });
+    render(<Workflows />);
+    await screen.findByRole("list", { name: "All workflows" });
+    const box = within(screen.getByRole("region", { name: "Import a workflow" }));
+    await userEvent.click(box.getByLabelText("Shared workflow file"));
+    await userEvent.paste(text);
+    expect(
+      await box.findByText("You already have a workflow with the id app-update. Import this one as a copy to keep both."),
+    ).toBeVisible();
+    expect(box.queryByRole("button", { name: "Import" })).toBeNull();
+    await userEvent.click(box.getByRole("button", { name: "Import as a copy" }));
+    expect(api.importWorkflow).toHaveBeenCalledWith(text, true);
+    expect(await screen.findByRole("status")).toHaveTextContent("Imported App update as a copy.");
+    expect(card("App update (copy)").getByText("3 steps · Blocked after 2 failed checks")).toBeVisible();
+  });
+
+  it("shows a plain message when a file can't be checked or imported", async () => {
+    const text = 'id = "app-update-2"\n';
+    api.previewWorkflowImport.mockRejectedValueOnce(new Error("Can't import this file: missing field `name`"));
+    render(<Workflows />);
+    const box = within(screen.getByRole("region", { name: "Import a workflow" }));
+    await userEvent.click(box.getByLabelText("Shared workflow file"));
+    await userEvent.paste(text);
+    expect(await box.findByText("Can't import this file: missing field `name`")).toBeVisible();
+    expect(box.queryByText(/^Error:/)).toBeNull();
+  });
+
+  it("says so when an opened file can't be read", async () => {
+    render(<Workflows />);
+    const box = within(screen.getByRole("region", { name: "Import a workflow" }));
+    const file = new File(["x"], "broken.toml");
+    file.text = () => Promise.reject(new DOMException("The file could not be read.", "NotReadableError"));
+    await userEvent.upload(box.getByLabelText("Open a workflow file"), file);
+    expect(await box.findByText("Couldn't read that file. Try opening it again.")).toBeVisible();
+    expect(api.previewWorkflowImport).not.toHaveBeenCalled();
   });
 });
