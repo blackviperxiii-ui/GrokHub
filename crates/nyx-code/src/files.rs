@@ -221,6 +221,9 @@ pub fn write_over(
 /// file beside it, which then takes its name. A save cut short leaves the old
 /// file as it was. The file keeps its permissions.
 fn replace(real: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    // A file that takes no writes stays refused, though its folder would take
+    // a new file in its place.
+    drop(std::fs::OpenOptions::new().write(true).open(real)?);
     // A file with other names (hard links) keeps them only when written where it is.
     #[cfg(unix)]
     {
@@ -251,7 +254,13 @@ fn replace(real: &Path, bytes: &[u8]) -> std::io::Result<()> {
         file.sync_all()?;
         drop(file);
         std::fs::set_permissions(&tmp, std::fs::metadata(real)?.permissions())?;
-        std::fs::rename(&tmp, real)
+        std::fs::rename(&tmp, real)?;
+        // The rename itself is kept only once the folder is written out.
+        #[cfg(unix)]
+        if let Some(folder) = real.parent() {
+            std::fs::File::open(folder)?.sync_all()?;
+        }
+        Ok(())
     })();
     if put.is_err() {
         let _ = std::fs::remove_file(&tmp);

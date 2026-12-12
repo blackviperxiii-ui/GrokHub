@@ -492,3 +492,22 @@ fn a_save_over_a_file_too_big_to_read_says_so_and_leaves_it() {
     );
     assert_eq!(std::fs::read(ws.join("big.txt")).unwrap(), big);
 }
+
+#[cfg(unix)]
+#[test]
+fn a_save_over_a_read_only_file_is_refused_and_leaves_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let ws = temp("readonly");
+    std::fs::write(ws.join("ro.txt"), "keep\n").unwrap();
+    std::fs::set_permissions(ws.join("ro.txt"), std::fs::Permissions::from_mode(0o444)).unwrap();
+    // Root may write any file, so there is nothing to refuse.
+    if std::fs::OpenOptions::new()
+        .write(true)
+        .open(ws.join("ro.txt"))
+        .is_ok()
+    {
+        return;
+    }
+    assert!(write(&ws, "ro.txt", "changed\n", &root_of(&ws)).is_err());
+    assert_eq!(std::fs::read(ws.join("ro.txt")).unwrap(), b"keep\n");
+}
