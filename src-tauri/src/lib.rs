@@ -5527,6 +5527,7 @@ pub fn run() {
             scopes::allow_scope,
             scopes::revoke_scope,
             scopes::pick_scope_folder,
+            commands::media::save_media_as,
             scopes::forget_scope_facts,
             add_permission_rule,
             remove_permission_rule,
