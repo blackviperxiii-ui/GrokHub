@@ -310,4 +310,12 @@ describe("Settings pages", () => {
     expect(await screen.findByRole("button", { name: "115%" })).toHaveAttribute("aria-pressed", "true");
     expect(mock.autoSetup).toHaveBeenCalledTimes(2);
   });
+
+  it("renders nothing in LookRows when autoSetup resolves with null outside desktop", async () => {
+    mock.autoSetup.mockResolvedValueOnce(null);
+    const { container } = render(<LookRows />);
+    await waitFor(() => expect(mock.autoSetup).toHaveBeenCalledWith({ act: "view" }));
+    await waitFor(() => expect(container).toBeEmptyDOMElement());
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+  });
 });

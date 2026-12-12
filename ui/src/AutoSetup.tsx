@@ -100,13 +100,13 @@ export const CHAT_OBJECTIVES_NOTE =
  * chat. A pick here is the person's, so auto setup leaves it alone from then
  * on. */
 export function LookRows() {
-  const [reply, setReply] = useState<AutoReply | null>(null);
+  const [reply, setReply] = useState<AutoReply | null | undefined>(undefined);
   const [note, setNote] = useState<string | null>(null);
 
   function run(a: Act) {
     autoSetup(a).then(
       (next) => {
-        if (next) setReply(next);
+        setReply(next);
         setNote(null);
       },
       (err) => setNote(errorText(err)),
@@ -115,7 +115,7 @@ export function LookRows() {
 
   useEffect(() => run({ act: "view" }), []);
 
-  if (!reply) {
+  if (reply === undefined) {
     return note ? (
       <ErrorCard
         message={note}
@@ -131,6 +131,7 @@ export function LookRows() {
       </p>
     );
   }
+  if (reply === null) return null;
   return (
     <>
       <h2>Text size</h2>

@@ -22,7 +22,7 @@ export function BackupsPanel() {
       (list) => {
         if (!alive) return;
         setError(null);
-        setRows(list);
+        setRows(Array.isArray(list) ? list : []);
       },
       (err) => {
         if (alive) setError(errorText(err));
