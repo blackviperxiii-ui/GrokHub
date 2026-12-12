@@ -117,7 +117,16 @@ const WINDOWS: [string, (close: () => void) => ReactNode, string, string][] = [
   ["PC health options", (c) => <FixWindow id="gpu-hot" label="GPU ran hot" onAsk={() => {}} onClose={c} />, "Close", "Ask"],
   ["Command palette", (c) => <Palette caps={CAPS} onPick={() => {}} onClose={c} />, "Search pages and commands", "Close"],
   ["Keyboard shortcuts", (c) => <Shortcuts keys={[{ keys: "Ctrl+K", action: "Command palette" }]} onClose={c} />, "Close", "Close"],
-  ["First run", (c) => <FirstRun reply={WELCOME} act={(a) => a.act === "finish" && c()} />, "Make things bigger", "Get started"],
+  ["First run", (c) => (
+      <FirstRun
+        reply={WELCOME}
+        act={async (a) => {
+          if (a.act === "finish") c();
+          return true;
+        }}
+        onClose={c}
+      />
+    ), "Make things bigger", "Get started"],
   ["Get to know you", () => <OnboardStage after />, "Skip for now", "Start"],
 ];
 

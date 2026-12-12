@@ -1,6 +1,6 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { act as flush, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Act, AutoReply } from "./autoSetupApi";
 
 const mock = vi.hoisted(() => ({
@@ -8,7 +8,9 @@ const mock = vi.hoisted(() => ({
 }));
 vi.mock("./autoSetupApi", () => ({ autoSetup: mock.autoSetup, TEXT_STEPS: [100, 115, 130, 150] }));
 
-import { AutoNote, AutoSetupPage, CHAT_OBJECTIVES_NOTE, FirstRun, LookRows } from "./AutoSetup";
+import { AutoNote, AutoSetupPage, CHAT_OBJECTIVES_NOTE, FirstRun, LookRows, useAutoSetup } from "./AutoSetup";
+import { CLOSED_KEY } from "./features/first-run/autoSetupNote";
+import { LATER, SETUP_FAILED, SLOW_MS } from "./features/first-run/FirstRun";
 
 const BASE: AutoReply = {
   firstRun: true,
@@ -25,11 +27,24 @@ const BASE: AutoReply = {
   said: null,
 };
 
+/** An act that works, as the window gets it from useAutoSetup. */
+const working = () => vi.fn<(a: Act) => Promise<boolean>>().mockResolvedValue(true);
+
+/** The window as the app shows it: open while auto setup says first run. */
+function Shell() {
+  const auto = useAutoSetup();
+  return auto.reply?.firstRun ? <FirstRun reply={auto.reply} act={auto.act} onClose={auto.closeFirstRun} /> : null;
+}
+
 describe("FirstRun", () => {
+  afterEach(() => vi.useRealTimers());
+
   it("welcomes once, with Get started and Not now", async () => {
-    const act = vi.fn();
+    const act = working();
     const started = vi.fn();
-    render(<FirstRun reply={{ ...BASE, textSize: 115 }} act={act} helperSize="4.7 GB" onGetStarted={started} />);
+    render(
+      <FirstRun reply={{ ...BASE, textSize: 115 }} act={act} onClose={vi.fn()} helperSize="4.7 GB" onGetStarted={started} />,
+    );
     expect(screen.getByRole("dialog", { name: "Welcome to Nyx Agent" })).toBeInTheDocument();
     expect(screen.getByText("Text size: 115%")).toBeInTheDocument();
     expect(screen.getByText(/It also gets a helper for this PC \(about 4\.7 GB\)/)).toBeInTheDocument();
@@ -43,9 +58,9 @@ describe("FirstRun", () => {
   });
 
   it("Not now closes it and starts nothing", async () => {
-    const act = vi.fn();
+    const act = working();
     const started = vi.fn();
-    render(<FirstRun reply={BASE} act={act} helperSize="4.7 GB" onGetStarted={started} />);
+    render(<FirstRun reply={BASE} act={act} onClose={vi.fn()} helperSize="4.7 GB" onGetStarted={started} />);
     await userEvent.click(screen.getByRole("button", { name: "Not now" }));
     expect(act).toHaveBeenCalledTimes(1);
     expect(act).toHaveBeenLastCalledWith({ act: "finish" });
@@ -53,23 +68,23 @@ describe("FirstRun", () => {
   });
 
   it("says nothing about a helper when none would download", () => {
-    render(<FirstRun reply={BASE} act={vi.fn()} helperSize={null} />);
+    render(<FirstRun reply={BASE} act={working()} onClose={vi.fn()} helperSize={null} />);
     expect(screen.queryByText(/helper/)).toBeNull();
   });
 
   it("closes by itself once the PC is set up, with no summary to read", async () => {
-    const act = vi.fn();
-    const { rerender } = render(<FirstRun reply={BASE} act={act} />);
+    const act = working();
+    const { rerender } = render(<FirstRun reply={BASE} act={act} onClose={vi.fn()} />);
     await userEvent.click(screen.getByRole("button", { name: "Get started" }));
     act.mockClear();
-    rerender(<FirstRun reply={{ ...BASE, summary: true }} act={act} />);
+    rerender(<FirstRun reply={{ ...BASE, summary: true }} act={act} onClose={vi.fn()} />);
     expect(act).toHaveBeenCalledTimes(1);
     expect(act).toHaveBeenLastCalledWith({ act: "finish" });
     expect(screen.queryByRole("button", { name: "Done" })).toBeNull();
   });
 
   it("asks one question at a time, and Skip and Esc move on", async () => {
-    const act = vi.fn();
+    const act = working();
     const question = {
       id: "talk",
       prompt: "How should I talk to you?",
@@ -78,13 +93,118 @@ describe("FirstRun", () => {
         { label: "Straight to the point", value: "direct" },
       ],
     };
-    render(<FirstRun reply={{ ...BASE, question }} act={act} />);
+    render(<FirstRun reply={{ ...BASE, question }} act={act} onClose={vi.fn()} />);
     await userEvent.click(screen.getByRole("button", { name: "Straight to the point" }));
     expect(act).toHaveBeenLastCalledWith({ act: "answer", id: "talk", value: "direct" });
     await userEvent.click(screen.getByRole("button", { name: "Skip this one" }));
     expect(act).toHaveBeenLastCalledWith({ act: "answer", id: "talk" });
     await userEvent.keyboard("{Escape}");
     expect(act).toHaveBeenLastCalledWith({ act: "finish" });
+  });
+
+  it("text size steps down as well as up, and Bigger stops at 150%", async () => {
+    const act = working();
+    const { rerender } = render(<FirstRun reply={{ ...BASE, textSize: 150 }} act={act} onClose={vi.fn()} />);
+    expect(screen.getByRole("button", { name: "Make things bigger" })).toBeDisabled();
+    await userEvent.click(screen.getByRole("button", { name: "Make things smaller" }));
+    expect(act).toHaveBeenCalledTimes(1);
+    expect(act).toHaveBeenLastCalledWith({ act: "set", key: "textSize", value: { t: "pct", v: 130 } });
+    rerender(<FirstRun reply={{ ...BASE, textSize: 100 }} act={act} onClose={vi.fn()} />);
+    expect(screen.getByRole("button", { name: "Make things smaller" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Make things bigger" })).toBeEnabled();
+  });
+
+  it("a failed finish after setup says so, and Try again sends the finish again", async () => {
+    const act = vi.fn<(a: Act) => Promise<boolean>>().mockResolvedValue(true);
+    const close = vi.fn();
+    const { rerender } = render(<FirstRun reply={BASE} act={act} onClose={close} />);
+    await userEvent.click(screen.getByRole("button", { name: "Get started" }));
+    act.mockClear();
+    act.mockResolvedValueOnce(false);
+    rerender(<FirstRun reply={{ ...BASE, summary: true }} act={act} onClose={close} />);
+    expect(await screen.findByRole("dialog", { name: SETUP_FAILED })).toHaveTextContent(LATER);
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(act).toHaveBeenCalledTimes(2);
+    expect(act).toHaveBeenLastCalledWith({ act: "finish" });
+    expect(close).not.toHaveBeenCalled();
+  });
+
+  it("a check that takes 20 s offers Continue", () => {
+    vi.useFakeTimers();
+    const close = vi.fn();
+    const act = vi.fn<(a: Act) => Promise<boolean>>(() => new Promise<boolean>(() => {}));
+    render(<FirstRun reply={BASE} act={act} onClose={close} />);
+    fireEvent.click(screen.getByRole("button", { name: "Get started" }));
+    expect(act).toHaveBeenLastCalledWith({ act: "start", pace: "instant" });
+    flush(() => {
+      vi.advanceTimersByTime(SLOW_MS - 1);
+    });
+    expect(screen.queryByRole("button")).toBeNull();
+    flush(() => {
+      vi.advanceTimersByTime(1);
+    });
+    const go = screen.getByRole("button", { name: "Continue" });
+    expect(go).toHaveFocus();
+    fireEvent.click(go);
+    expect(close).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("FirstRun in the app", () => {
+  beforeEach(() => {
+    mock.autoSetup.mockReset();
+    localStorage.clear();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    localStorage.clear();
+  });
+
+  it("a failed start shows Try again and Continue, and Continue closes it even when the finish fails", async () => {
+    mock.autoSetup.mockImplementation(async (a) => {
+      if (a.act === "start" || a.act === "finish") throw new Error("could not save");
+      return BASE;
+    });
+    render(<Shell />);
+    await userEvent.click(await screen.findByRole("button", { name: "Get started" }));
+    expect(await screen.findByRole("dialog", { name: SETUP_FAILED })).toHaveTextContent(LATER);
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(mock.autoSetup.mock.calls.filter(([a]) => a.act === "start")).toHaveLength(2);
+    await userEvent.click(await screen.findByRole("button", { name: "Continue" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(mock.autoSetup).toHaveBeenLastCalledWith({ act: "finish" });
+    expect(localStorage.getItem(CLOSED_KEY)).toBe("1");
+  });
+
+  it("a failed Not now shows Continue rather than doing nothing", async () => {
+    mock.autoSetup.mockImplementation(async (a) => {
+      if (a.act === "finish") throw new Error("could not save");
+      return BASE;
+    });
+    render(<Shell />);
+    await userEvent.click(await screen.findByRole("button", { name: "Not now" }));
+    await userEvent.click(await screen.findByRole("button", { name: "Continue" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  });
+
+  it("after Continue, the next launch finishes quietly and keeps the window closed", async () => {
+    localStorage.setItem(CLOSED_KEY, "1");
+    mock.autoSetup.mockImplementation(async (a) => {
+      if (a.act === "finish") throw new Error("still could not save");
+      return BASE;
+    });
+    const { unmount } = render(<Shell />);
+    await waitFor(() => expect(mock.autoSetup).toHaveBeenCalledTimes(2));
+    expect(mock.autoSetup.mock.calls.map(([a]) => a.act)).toEqual(["finish", "pass"]);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(localStorage.getItem(CLOSED_KEY)).toBe("1");
+    unmount();
+
+    mock.autoSetup.mockReset();
+    mock.autoSetup.mockResolvedValue({ ...BASE, firstRun: false });
+    render(<Shell />);
+    await waitFor(() => expect(localStorage.getItem(CLOSED_KEY)).toBeNull());
+    expect(mock.autoSetup).toHaveBeenNthCalledWith(1, { act: "finish" });
   });
 });
 
