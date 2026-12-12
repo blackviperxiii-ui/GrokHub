@@ -556,9 +556,12 @@ export default function CodeEditor({
         // Unsaved edits stay as they are, and a change under them is told now,
         // not when Save is refused.
         if (docText() !== saved.current) {
-          if (got.text !== base.current) setConflict(current);
+          setConflict(got.text !== base.current ? current : null);
+          setCompare(null);
           return;
         }
+        setConflict(null);
+        setCompare(null);
         const nextDisk = EditorState.create({ doc: got.text }).doc.toString();
         // Line endings alone may have changed: the next save is made to them.
         root.current = got.root;
@@ -940,7 +943,7 @@ export default function CodeEditor({
               </div>
             </div>
           )}
-          {conflict !== null && conflict === path && (
+          {conflict !== null && conflict === path && dirty && (
             <div className="card confirm-window" role="group" aria-label={EDITOR_CHANGED}>
               <p>
                 {EDITOR_CHANGED} Saving now would replace those changes in {conflict}.

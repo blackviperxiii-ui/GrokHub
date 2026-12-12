@@ -221,17 +221,32 @@ pub fn write_over(
 /// file beside it, which then takes its name. A save cut short leaves the old
 /// file as it was. The file keeps its permissions.
 fn replace(real: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    // A file with other names (hard links) keeps them only when written where it is.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if std::fs::metadata(real)?.nlink() > 1 {
+            return write_in_place(real, bytes);
+        }
+    }
     let name = real.file_name().unwrap_or_default().to_string_lossy();
     let tmp = real.with_file_name(format!(
         ".{name}.nyx-save-{}-{}",
         std::process::id(),
         nyx_core::now_ms()
     ));
+    let created = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp);
+    let mut file = match created {
+        // A writable file in a folder that takes no new names.
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            return write_in_place(real, bytes);
+        }
+        other => other?,
+    };
     let put = (|| {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
@@ -242,6 +257,15 @@ fn replace(real: &Path, bytes: &[u8]) -> std::io::Result<()> {
         let _ = std::fs::remove_file(&tmp);
     }
     put
+}
+
+fn write_in_place(real: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(real)?;
+    file.write_all(bytes)?;
+    file.sync_all()
 }
 
 /// List one folder of the workspace. `""` or `"."` is the root. `.git` is

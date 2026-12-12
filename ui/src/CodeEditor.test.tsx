@@ -788,6 +788,23 @@ describe("Code tab → Editor", () => {
     expect(editorText()).toBe("x# Demo");
     expect(screen.getByText("· unsaved")).toBeInTheDocument();
     expect(api.codeFileWrite).not.toHaveBeenCalled();
+
+    // The other app puts the file back: nothing is left to warn about.
+    rerender(<CodeEditor refresh={2} />);
+    await waitFor(() => expect(screen.queryByRole("group", { name: EDITOR_CHANGED })).toBeNull());
+    expect(editorText()).toBe("x# Demo");
+  });
+
+  it("the changed-on-disk card goes away once the edits are undone", async () => {
+    const { rerender } = render(<CodeEditor refresh={0} />);
+    await userEvent.click(await screen.findByRole("tab", { name: "README.md" }));
+    await waitFor(() => expect(editorText()).toBe("# Demo"));
+    act(() => editorView().dispatch({ changes: { from: 0, insert: "x" } }));
+    api.codeFileRead.mockResolvedValueOnce({ path: "README.md", text: "# Agent\n", root: DEMO });
+    rerender(<CodeEditor refresh={1} />);
+    expect(await screen.findByRole("group", { name: EDITOR_CHANGED })).toBeInTheDocument();
+    act(() => editorView().dispatch({ changes: { from: 0, to: 1, insert: "" } }));
+    await waitFor(() => expect(screen.queryByRole("group", { name: EDITOR_CHANGED })).toBeNull());
   });
 
   it("a Refresh that finds only new line endings makes the next save to them", async () => {
@@ -829,7 +846,9 @@ describe("Code tab → Editor", () => {
 
     api.codeFileRead.mockResolvedValueOnce({ path: "README.md", text: "# Agent\n", root: DEMO });
     await userEvent.click(within(card).getByRole("button", { name: "Compare" }));
-    expect(await within(card).findByRole("region", { name: "Diff of README.md" })).toBeInTheDocument();
+    const diff = await within(card).findByRole("region", { name: "Diff of README.md" });
+    expect(diff).toHaveTextContent("# Agent");
+    expect(diff).toHaveTextContent("x# Demo");
 
     await userEvent.click(within(card).getByRole("button", { name: "Keep mine" }));
     await waitFor(() => expect(api.codeFileWrite).toHaveBeenLastCalledWith("README.md", "x# Demo\n", DEMO, null));

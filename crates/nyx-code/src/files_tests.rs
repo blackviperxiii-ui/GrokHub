@@ -468,3 +468,27 @@ fn a_save_keeps_the_file_permissions() {
         .mode();
     assert_eq!(mode & 0o777, 0o750);
 }
+
+#[cfg(unix)]
+#[test]
+fn a_save_keeps_the_file_s_other_hard_link_names() {
+    let ws = temp("hardlink");
+    let ws = ws.as_path();
+    std::fs::write(ws.join("a.txt"), "one\n").unwrap();
+    std::fs::hard_link(ws.join("a.txt"), ws.join("b.txt")).unwrap();
+    write(ws, "a.txt", "two\n", &root_of(ws)).unwrap();
+    assert_eq!(std::fs::read(ws.join("b.txt")).unwrap(), b"two\n");
+}
+
+#[test]
+fn a_save_over_a_file_too_big_to_read_says_so_and_leaves_it() {
+    let ws = temp("toobig");
+    let ws = ws.as_path();
+    let big = vec![b'a'; MAX_BYTES + 1];
+    std::fs::write(ws.join("big.txt"), &big).unwrap();
+    assert_eq!(
+        write_over(ws, "big.txt", "small\n", &root_of(ws), Some("small\n")).unwrap_err(),
+        TOO_BIG
+    );
+    assert_eq!(std::fs::read(ws.join("big.txt")).unwrap(), big);
+}
