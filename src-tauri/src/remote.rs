@@ -1901,6 +1901,8 @@ mod tests {
             "allow_scope",
             "revoke_scope",
             "pick_scope_folder",
+            // The Save dialog writes to this computer's disk.
+            "save_media_as",
             "forget_scope_facts",
             "add_permission_rule",
             "remove_permission_rule",

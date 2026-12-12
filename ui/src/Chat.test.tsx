@@ -1211,6 +1211,44 @@ describe("Chat", () => {
     rerender(<Chat onOpenSettings={() => {}} remote prefill={{ text: "", n: 2, conversationId: "shell-other" }} />);
     expect(box).toHaveValue("");
     expect(screen.queryByText("hi")).toBeNull();
+    expect(screen.getByText("Your typed message is kept in the previous chat")).toBeVisible();
+
+    // Back in the first chat, its half-written message is back in the box.
+    rerender(<Chat onOpenSettings={() => {}} remote prefill={{ text: "", n: 3, conversationId: id }} />);
+    expect(box).toHaveValue("my half-written next message");
+  });
+
+  it("a page's prompt goes under what the person typed, never over it", async () => {
+    const { rerender } = render(<Chat onOpenSettings={() => {}} />);
+    const box = screen.getByRole("textbox", { name: "Message" });
+    await userEvent.type(box, "half written");
+
+    rerender(<Chat onOpenSettings={() => {}} prefill={{ text: "Fix the failing tests", n: 1 }} />);
+    expect(box).toHaveValue("half written\n\nFix the failing tests");
+
+    // A second click on the same page button doesn't add the prompt twice.
+    rerender(<Chat onOpenSettings={() => {}} prefill={{ text: "Fix the failing tests", n: 2 }} />);
+    expect(box).toHaveValue("half written\n\nFix the failing tests");
+    expect(api.sendChat).not.toHaveBeenCalled();
+  });
+
+  it("a new session keeps the typed message with the session it was typed in", async () => {
+    const { rerender } = render(<Chat onOpenSettings={() => {}} embedded prefill={{ text: "", n: 1, conversationId: "shell-a" }} />);
+    const box = screen.getByRole("textbox", { name: "Message the agent" });
+    await userEvent.type(box, "half written");
+
+    rerender(
+      <Chat onOpenSettings={() => {}} embedded prefill={{ text: "Fix the failing tests", n: 2, conversationId: "shell-b" }} />,
+    );
+    expect(box).toHaveValue("Fix the failing tests");
+    expect(screen.getByText("Your typed message is kept in the previous session")).toBeVisible();
+
+    rerender(<Chat onOpenSettings={() => {}} embedded prefill={{ text: "", n: 3, conversationId: "shell-a" }} />);
+    expect(box).toHaveValue("half written");
+
+    // The fix prompt left unsent in the new session is still there on return.
+    rerender(<Chat onOpenSettings={() => {}} embedded prefill={{ text: "", n: 4, conversationId: "shell-b" }} />);
+    expect(box).toHaveValue("Fix the failing tests");
   });
 
   it("a mission prefill moves to its chat once, then stays there", async () => {

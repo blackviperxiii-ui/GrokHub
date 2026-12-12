@@ -1263,7 +1263,13 @@ export function App() {
       </div>
           {caps.autoSetup && auto.reply?.firstRun && (
             <Suspense fallback={<Loading />}>
-              <FirstRun reply={auto.reply} act={auto.act} helperSize={helper.size} onGetStarted={helper.begin} />
+              <FirstRun
+                reply={auto.reply}
+                act={auto.act}
+                onClose={auto.closeFirstRun}
+                helperSize={helper.size}
+                onGetStarted={helper.begin}
+              />
             </Suspense>
           )}
           {caps.autoSetup && (

@@ -1,0 +1,1 @@
+- First-run window: if setup can't start or save, it says so with Try again and Continue instead of hanging on "Checking this PC…"; a check that runs past 20 seconds offers Continue; Continue always closes the window and finishes setup quietly at the next launch. Text size can now step back down there, and Make things bigger stops at 150%.
