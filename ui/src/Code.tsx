@@ -38,12 +38,14 @@ import {
 import { useRovingTabs } from "./features/roving-tabs/useRovingTabs";
 import {
   CODE_REVIEW_JSON_SCHEMA,
-  CODE_REVIEW_PROMPT,
+  codeReviewPrompt,
+  codeReviewShown,
   parseCodeReview,
   type ReviewFinding,
   type ReviewOutput,
   type ReviewSeverity,
 } from "./codeReview";
+import { errorText } from "./errorText";
 import { CodeReviewPanel } from "./ReviewPanel";
 import { Agents } from "./Agents";
 import { Chat, newConversationId, type Prefill } from "./Chat";
@@ -214,6 +216,7 @@ export function Code({
   /** The session started here, so it has a lead: the Tasks panel follows it live. */
   const [lead, setLead] = useState(false);
   const [left, setLeft] = useState<CodeLeftOff | null>(null);
+  const [resumeError, setResumeError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   /** True when the active project has "Local models only and nonstop coding" on. */
   const [localOnlyRoute, setLocalOnlyRoute] = useState(false);
@@ -266,11 +269,18 @@ export function Code({
     },
   });
 
-  /** A new session, with `text` waiting in its box. It has its folder
-   * before the agent window shows it. */
-  const startSession = useCallback((text: string) => {
+  /** A new session, with `text` waiting in its box or sent when `opts.send` is set.
+   * It has its folder before the agent window shows it. */
+  const startSession = useCallback((text: string, opts?: { send?: boolean; shown?: string }) => {
     const id = newConversationId();
-    const show = () => setPrefill((now) => ({ text, n: (now?.n ?? 0) + 1, conversationId: id }));
+    const show = () =>
+      setPrefill((now) => ({
+        text,
+        n: (now?.n ?? 0) + 1,
+        conversationId: id,
+        ...(opts?.send ? { send: true } : {}),
+        ...(opts?.shown ? { shown: opts.shown } : {}),
+      }));
     codeSessionBind(id).then(show, show);
   }, []);
 
@@ -282,11 +292,14 @@ export function Code({
     setJump(null);
   }, []);
 
-  const startReview = useCallback(() => {
-    dropReview();
-    awaitingReview.current = true;
-    startSession(CODE_REVIEW_PROMPT);
-  }, [dropReview, startSession]);
+  const startReview = useCallback(
+    (range: DiffRange = "uncommitted") => {
+      dropReview();
+      awaitingReview.current = true;
+      startSession(codeReviewPrompt(range), { send: true, shown: codeReviewShown(range) });
+    },
+    [dropReview, startSession],
+  );
 
   /** A message to the lead, sent in the session the agent window shows. */
   const askLead = useCallback((text: string) => {
@@ -349,6 +362,7 @@ export function Code({
       setFolder("");
       setLead(false);
       setLeft(null);
+      setResumeError(null);
       codeSessionBind(id)
         .then((dir) => {
           if (sessionNow.current === id) setFolder(dir);
@@ -374,12 +388,16 @@ export function Code({
   const resume = useCallback(() => {
     const id = sessionNow.current;
     if (!id || busyNow.current) return;
+    setResumeError(null);
     codeSessionResume(id).then(
       (text) => {
         if (sessionNow.current !== id) return;
         setPrefill((now) => ({ text, n: (now?.n ?? 0) + 1, send: true, conversationId: id }));
       },
-      () => {},
+      (err) => {
+        if (sessionNow.current !== id) return;
+        setResumeError(errorText(err));
+      },
     );
   }, []);
 
@@ -540,6 +558,11 @@ export function Code({
                 {RESUME}
               </button>
             </div>
+          )}
+          {resumeError && (
+            <p className="note warn code-agent-resume-error" role="alert">
+              {resumeError}
+            </p>
           )}
         </header>
         <Chat
@@ -742,7 +765,7 @@ function CodeWorkspace({
   tab,
 }: {
   agentBusy: boolean;
-  onReview: () => void;
+  onReview: (range: DiffRange) => void;
   onAskFix: (cmd: string, output: string) => void;
   onDismissReview: () => void;
   onFixFinding: (item: ReviewFinding) => void;
@@ -1227,7 +1250,7 @@ function CodeEditorSection({
   refreshes: number;
   activityKey: number;
   onRefresh: () => void;
-  onReview: () => void;
+  onReview: (range: DiffRange) => void;
   onPickRange: (which: DiffRange) => void;
   onPickLayout: (next: DiffLayout) => void;
   onOpenDiff: (path: string) => void;
@@ -1254,8 +1277,8 @@ function CodeEditorSection({
           <button type="button" className="quiet" onClick={onRefresh} disabled={busy}>
             {busy ? "Refreshing…" : "Refresh"}
           </button>
-          {repo?.isRepo && repo.files.length > 0 && (
-            <button type="button" className="quiet" disabled={agentBusy} onClick={onReview}>
+          {repo?.isRepo && (listed?.files.length ?? 0) > 0 && (
+            <button type="button" className="quiet" disabled={agentBusy} onClick={() => onReview(range)}>
               Ask the agent to review
             </button>
           )}

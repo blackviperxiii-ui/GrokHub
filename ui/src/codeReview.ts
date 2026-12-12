@@ -1,11 +1,36 @@
 /** Structured Code tab review output. Mirrors crates/nyx-code/src/review.rs. */
 
+import type { DiffRange } from "./features/diff/diffModel";
+
 export const CODE_REVIEW_JSON_SCHEMA =
   '{"verdict":"approve"|"needs-attention","summary":string,"findings":[{"severity":"high"|"medium"|"low"|"info","title":string,"body":string,"file":string,"line_start":number,"line_end":number,"confidence":number,"recommendation":string,"next_steps":string[]}]}';
 
-export const CODE_REVIEW_PROMPT =
-  "Review the uncommitted changes in this workspace: what changed, anything risky, and what to test before committing. Reply with JSON only that matches this schema: " +
-  CODE_REVIEW_JSON_SCHEMA;
+const REVIEW_TARGET: Record<DiffRange, string> = {
+  uncommitted: "the uncommitted changes in this workspace",
+  turn: "the last turn's changes in this workspace",
+  branch: "this branch's changes against its base branch",
+};
+
+const REVIEW_SHOWN: Record<DiffRange, string> = {
+  uncommitted: "Review uncommitted changes",
+  turn: "Review last turn's changes",
+  branch: "Review branch changes against base",
+};
+
+/** Full review prompt with structured output schema for the selected diff range. */
+export function codeReviewPrompt(range: DiffRange = "uncommitted"): string {
+  return (
+    `Review ${REVIEW_TARGET[range]}: what changed, anything risky, and what to test before committing. Reply with JSON only that matches this schema: ` +
+    CODE_REVIEW_JSON_SCHEMA
+  );
+}
+
+/** Short label shown in chat when a review request is sent. */
+export function codeReviewShown(range: DiffRange = "uncommitted"): string {
+  return REVIEW_SHOWN[range];
+}
+
+export const CODE_REVIEW_PROMPT = codeReviewPrompt("uncommitted");
 
 export const CODE_REVIEW_FALLBACK =
   "The model did not return structured JSON. Showing the reply as markdown.";

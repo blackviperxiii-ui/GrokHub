@@ -65,6 +65,13 @@
   line-height: var(--lh-caption);
 }
 
+.code-agent-resume-error {
+  flex-basis: 100%;
+  margin: 0;
+  font-size: var(--font-caption);
+  line-height: var(--lh-caption);
+}
+
 .code-tab.page-shell > .code-side {
   padding-inline-start: var(--space-12);
   border-inline-start: none;

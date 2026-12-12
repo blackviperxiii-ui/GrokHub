@@ -310,6 +310,9 @@ export interface Prefill {
   /** Send it as a chat message instead of filling the box (the Command
    * line's run); a running reply takes it at its next step. */
   send?: boolean;
+  /** Shorter line shown in chat when `send` is true and `text` carries extra
+   * instructions for the model. */
+  shown?: string;
 }
 
 const PLACEHOLDER = `Message ${PRODUCT_NAME}`;
@@ -2510,7 +2513,7 @@ function ChatInner({
         void steerIn(next.text);
       } else {
         // The Command page's line shows as typed, as `/sh` does.
-        const shown = shownText(next.text);
+        const shown = next.shown ?? shownText(next.text);
         setNextUp((now) => ({
           text: next.text,
           n: (now?.n ?? 0) + 1,

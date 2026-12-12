@@ -69,7 +69,7 @@ vi.mock("./Chat", async () => {
   interface StubProps {
     embedded?: boolean;
     active?: boolean;
-    prefill?: { text: string; conversationId?: string; send?: boolean };
+    prefill?: { text: string; conversationId?: string; send?: boolean; shown?: string };
     open?: { id: string };
     onConversation?: (id: string) => void;
     onBusy?: (busy: boolean) => void;
@@ -85,6 +85,7 @@ vi.mock("./Chat", async () => {
       <div data-testid="agent-chat" data-embedded={String(embedded)} data-active={String(active)}>
         <span>session {id}</span>
         <span>{prefill?.send ? `sent [${prefill.text}]` : `box [${prefill?.text ?? ""}]`}</span>
+        {prefill?.shown && <span>shown [{prefill.shown}]</span>}
         <span>deleted {deleted?.n ?? 0}</span>
         <button type="button" onClick={onRan}>
           stub slash
@@ -174,7 +175,7 @@ import {
   readSideTab,
   RESUME,
 } from "./Code";
-import { CODE_REVIEW_FALLBACK, filterFindings, parseCodeReview } from "./codeReview";
+import { CODE_REVIEW_FALLBACK, codeReviewPrompt, codeReviewShown, filterFindings, parseCodeReview } from "./codeReview";
 
 function repo(over: Partial<CodeRepo> = {}): CodeRepo {
   return {
@@ -491,15 +492,33 @@ describe("Code tab", () => {
     expect(screen.queryByRole("button", { name: "Ask the agent to review" })).not.toBeInTheDocument();
   });
 
-  it("puts a review task in a new session of the agent window, on the same tab", async () => {
+  it("sends a review task in a new session of the agent window with a concise shown label", async () => {
     api.codeRepo.mockResolvedValue(repo());
     render(<Code shown onOpenSettings={() => {}} />);
     const chat = screen.getByTestId("agent-chat");
     expect(chat).toHaveTextContent("session shell-first");
     await userEvent.click(await screen.findByRole("button", { name: "Ask the agent to review" }));
-    await waitFor(() => expect(chat).toHaveTextContent(`box [${CODE_REVIEW_PROMPT}]`));
+    await waitFor(() => expect(chat).toHaveTextContent(`sent [${CODE_REVIEW_PROMPT}]`));
+    expect(chat).toHaveTextContent(`shown [${codeReviewShown("uncommitted")}]`);
+    expect(chat).not.toHaveTextContent("box [");
     expect(chat).not.toHaveTextContent("session shell-first");
     expect(chat).toHaveTextContent(/session shell-new-\d+/);
+  });
+
+  it("reviews the selected diff range when Last turn is chosen", async () => {
+    api.codeRepo.mockResolvedValue(repo());
+    api.codeRangeChanges.mockResolvedValue({
+      files: [{ path: "src/turn.rs", status: "modified", staged: false }],
+      more: false,
+      base: null,
+    });
+    render(<Code shown onOpenSettings={() => {}} />);
+    await userEvent.click(await screen.findByRole("button", { name: "Last turn" }));
+    expect(await screen.findByRole("button", { name: /src\/turn\.rs/ })).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Ask the agent to review" }));
+    const chat = screen.getByTestId("agent-chat");
+    await waitFor(() => expect(chat).toHaveTextContent(`sent [${codeReviewPrompt("turn")}]`));
+    expect(chat).toHaveTextContent(`shown [${codeReviewShown("turn")}]`);
   });
 
   it("shows a load error and a Try again button that recovers", async () => {
@@ -1158,6 +1177,22 @@ describe("Code tab", () => {
     });
   });
 
+  it("shows an error alert when Resume fails and clears it on retry", async () => {
+    api.codeRepo.mockResolvedValue(repo());
+    api.codeSessionLeft.mockResolvedValue({ goal: "Ship the note", next: "Write the note", blocker: "" });
+    api.codeSessionResume.mockRejectedValueOnce("checkpoint unreadable");
+    api.codeSessionResume.mockResolvedValueOnce("Continue this Code tab session where it left off.");
+    render(<Code shown onOpenSettings={() => {}} />);
+    const pane = screen.getByRole("complementary", { name: "Agent window" });
+    const resumeBtn = await within(pane).findByRole("button", { name: RESUME });
+    await userEvent.click(resumeBtn);
+    const alert = await within(pane).findByRole("alert");
+    expect(alert).toHaveTextContent("checkpoint unreadable");
+
+    await userEvent.click(resumeBtn);
+    await waitFor(() => expect(within(pane).queryByRole("alert")).not.toBeInTheDocument());
+  });
+
   it("holds the project and the sessions while the agent replies, then reads the sessions again", async () => {
     api.codeRepo.mockResolvedValue(repo());
     render(<Code shown onOpenSettings={() => {}} />);
@@ -1485,7 +1520,8 @@ describe("Code tab", () => {
     });
     render(<Code shown onOpenSettings={() => {}} />);
     await userEvent.click(await screen.findByRole("button", { name: "Ask the agent to review" }));
-    expect(screen.getByTestId("agent-chat")).toHaveTextContent(`box [${CODE_REVIEW_PROMPT}]`);
+    expect(screen.getByTestId("agent-chat")).toHaveTextContent(`sent [${CODE_REVIEW_PROMPT}]`);
+    expect(screen.getByTestId("agent-chat")).toHaveTextContent(`shown [${codeReviewShown("uncommitted")}]`);
     await userEvent.click(screen.getByRole("button", { name: "stub reply" }));
     await userEvent.click(screen.getByRole("button", { name: "stub reply" }));
     await waitFor(() => expect(api.loadChat).toHaveBeenCalledTimes(1));

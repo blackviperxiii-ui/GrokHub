@@ -484,6 +484,29 @@ describe("Chat", () => {
     expect(box).toHaveValue("half typed");
   });
 
+  it("a send prefill with shown displays the friendly label while sending the full prompt", async () => {
+    api.sendChat.mockResolvedValue("end_turn");
+    const { rerender } = render(<Chat onOpenSettings={() => {}} />);
+    rerender(
+      <Chat
+        onOpenSettings={() => {}}
+        prefill={{
+          text: 'Review the uncommitted changes. Reply with JSON: {"verdict":"approve"}',
+          shown: "Review uncommitted changes",
+          n: 1,
+          send: true,
+        }}
+      />,
+    );
+    await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(1));
+    expect(api.sendChat.mock.calls[0].slice(1)).toEqual([
+      'Review the uncommitted changes. Reply with JSON: {"verdict":"approve"}',
+      "chat",
+    ]);
+    expect(screen.getByText("Review uncommitted changes")).toBeInTheDocument();
+    expect(screen.queryByText(/Reply with JSON/)).not.toBeInTheDocument();
+  });
+
   it("a send prefill behind a running reply waits its turn", async () => {
     const finish = holdTurn();
     const { rerender } = render(<Chat onOpenSettings={() => {}} />);
