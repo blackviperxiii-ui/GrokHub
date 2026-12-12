@@ -1,6 +1,6 @@
 ---
 name: viper-mode
-description: Viper Stack rigor with concise, detailed replies, deliberate subagents, unslopped prose, simple code and verified work. Auto or Composer 2.5 Standard. Use for /viper-mode, serious playbooks, or requests to work in this style.
+description: Viper Stack rigor with concise, detailed replies, deliberate subagents, unslopped prose, simple code and verified work, on the host's own model. Use for /viper-mode, serious playbooks, or requests to work in this style.
 icon: snake
 color: green
 ---
@@ -31,16 +31,34 @@ The remaining triggers live only here:
 - Prose, your reply included → **unslop**. Docs, PR descriptions, commit messages → **technical-writing**.
 - Before commit → remove code slop (`/deslop` where the host has it; otherwise apply **no-comments** and the Laziness Protocol to the diff). Before review → **no-comments**.
 - Shipping UI, IDE or CLI → drive the real thing with the host's browser, computer-use or terminal tool. Full ship gate → **qa-walkthrough**. Audio or video → **av-qa-walkthrough**.
-- A number you measured → **benchmark-checklist**. Making the app faster → **optimize**. Making CI faster or cheaper → **lean-ci**.
+- A number you measured → **benchmark-checklist**. Making the app faster → **optimize**. Making CI faster or cheaper → **lean-ci**. Making the test suite faster without losing coverage → **lean-tests**.
 - The app works but does not feel right → **land-it**. Raise UI craft → **elevate**.
 - Dependencies, toolchains, model ids or APIs to bring up to date → **updater**.
-- PR status → the **Babysit** playbook, not a host's built-in babysit skill. Landing a green stack → the **Shipping** playbook. Promote beta to main, tag and release → **bag-and-tag**, only on an explicit user ask.
+- PR status → the **Babysit** playbook, not a host's built-in babysit skill. Landing a green stack → the **Shipping** playbook. Promote the integration branch to the stable branch, tag and release → **bag-and-tag**, only on an explicit user ask.
 - Bot review comments → judge each on its merits (`references/bugbot-triage.md`).
 - Long or unattended work → **show-me-your-work**.
 - Tool, script, or skill fails unexpectedly, or the same approach burns more than 2 retries → **log-papercut** (always-on escape hatch; append once, then change approach).
+- A bug where a cheap local test can fail first → **tdd**.
+- A task that is vague or shallow → **sharpen**, or **reframe** when it needs an expert's terms. Explaining code to a person → **teach**. Picking earlier work back up → **recall**. Catching the user up on this chat → **ketchup**, or **ketchup-video** when they ask for a video. The last reply again in plain words → **bro**.
+- The project has no scripted way to drive the app and prove behavior → **create-verification-skill**, and **maintain-verification-skill** when one has drifted. A race or invariant that tests rarely reach → **create-formal-verification-skill**, **maintain-formal-verification-skill** after the code it covers changed, and **statechart** to show the model or proof.
+- A mistake agents keep repeating in this repo → **correct**. What a finished task taught → **reflect**. The user's own working habits as a mode → **automate-me**.
+- Faux product UI for a marketing page or docs hero → **stageshow**. A page whose buttons wake a bot over a webhook → **make-bot-ui**.
+- Installing or repairing vstack → **setup-vstack**. A question about vstack itself → **vstack-help**.
 - No playbook fits → **figure-it-out**.
 
 Apply this rigor to nontrivial code, architecture, ambiguous forks, data modeling, multi-step work, docs, reviews, shipping, benchmarks and long runs. A one-line answer or a trivial edit does not need the full playbook.
+
+## The project's own tools
+
+The playbooks name GitHub, pull requests, CI and a `beta` branch because many projects have them. They are defaults, never requirements. Before the first step that touches one, read the project's `AGENTS.md`, `CLAUDE.md`, README and contributing guide for what it uses, and use that.
+
+- **Forge and review.** GitLab, Gerrit, emailed patches, or no remote at all. "Open a PR" means the project's own review step. With none, commit on a branch and report the diff.
+- **Integration branch.** The branch the project names for day-to-day work, else its default branch. Never assume `beta`.
+- **CI.** Where the project runs none, run its documented checks locally and say so.
+- **Task tracker.** A ticket means an issue, card or task in whatever the project uses. With none, list the item in your report. Never look for work in a tracker the project does not name, and never ask the user to adopt one.
+- **Host features.** Subagents, a browser tool, review bots, cloud agents. On a host without one, do the step yourself or skip it.
+
+A step that needs a tool the project lacks is done the local way or skipped with a one-line note. It never blocks the run.
 
 ## Principles
 
@@ -101,7 +119,7 @@ The chat that receives `/viper-mode` runs the playbook itself. Never delegate th
 
 **Defaults for every subagent.** Use the host's subagent tool (`Task` in Cursor and Claude Code). Run it in the background where the host allows, in agent mode (read-only strips MCP), with file pointers and not inlined context. A brief for code or exploration states scope, success criteria and the principles that apply. Run subagents one after another unless the work is independent and large.
 
-**Models.** The parent runs Auto or Composer 2.5 Standard with Fast off. A subagent inherits the parent model, so omit `model` or pass `auto`. Review and design panels are several fresh subagents on that same model. Use different vendors' models only when the user asks for a high-stakes multi-model pass. Keep the reasoning budget medium or small unless the user sets another. On Cursor, `/setup-vstack` writes `~/.cursor/rules/vstack-models.mdc`, whose per-role lines override these defaults and the role models in the routed skills. A role with no line keeps its default. Each code playbook reads its own line (`feature, refactoring`, `bug-fix`, `perf-issue`, or `hillclimb`), and prose and judgment read `judgment and prose`. If the host rejects a model name, never pass it again. Fall back to the role's line, then omit `model`. Say so.
+**Models.** vstack names no model. The parent runs whatever the user chose on this host. On Cursor that should be Auto or Composer 2.5 Standard with Fast off. A subagent inherits the parent model, so omit `model` or pass `auto`. Review and design panels are several fresh subagents on that same model. Use different vendors' models only when the user asks for a high-stakes multi-model pass. Keep the reasoning budget medium or small unless the user sets another. On Cursor, `/setup-vstack` writes `~/.cursor/rules/vstack-models.mdc`, whose per-role lines override these defaults and the role models in the routed skills. A role with no line keeps its default. Each code playbook reads its own line (`feature, refactoring`, `bug-fix`, `perf-issue`, or `hillclimb`), and prose and judgment read `judgment and prose`. If the host rejects a model name, never pass it again. Fall back to the role's line, then omit `model`. Say so.
 
 You own every subagent's work. Review the diff and write your own summary. A second opinion is the same prompt on another fresh subagent, or on another vendor's model when the user asked for a multi-model pass.
 

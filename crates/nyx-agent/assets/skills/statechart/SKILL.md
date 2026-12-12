@@ -1,11 +1,12 @@
 ---
 name: statechart
-description: "Check a TLA+ model of a system that moves between states, such as a product flow, a protocol, or a service, and draw it as a Mermaid statechart. The report gives the shortest path to each state that breaks a rule, as numbered steps. Use for /statechart, or to show a bug as a path through states."
+description: "Check a TLA+ model or a Lean 4 proof and draw it as Mermaid. For TLA+, TLC checks rules and shows shortest bug paths. For Lean 4, draw lemma dependencies and proof trees in plain English, flagging unproven gaps, failing steps, native code, and custom axioms. Use for /statechart."
+disable-model-invocation: true
 ---
 
 # Statechart
 
-The chart shows how a system moves between states, in the words of the person who reads it. That person, the reader, decides whether the behavior is right. The reader can be a product manager, an engineer, or a reviewer. State labels say what the reader observes, such as "Paying". Step labels say the event that moves the system, such as "tap Pay" or "lease expires". Code identifiers stay out of both.
+The chart shows how a TLA+ system moves between states or how a Lean 4 theorem is proved, in the words of the person who reads it. That person, the reader, decides whether the behavior or proof is right. The reader can be a product manager, an engineer, or a reviewer. State labels say what the reader observes, such as "Paying". Step labels say the event that moves the system, such as "tap Pay" or "lease expires". Code identifiers stay out of both.
 
 This skill reads a model and draws it. To build a lasting verify skill around a model, use `/create-formal-verification-skill`. To bring one back in line with the code, use `/maintain-formal-verification-skill`.
 
@@ -20,15 +21,29 @@ If the code already has a spec, copy it to the scratch folder and chart the copy
 
 ## Run
 
+`scripts/statechart.ts` is TypeScript. `scripts/statechart` is a POSIX shell script that picks Node 22.18 to 22.x, Node 23.6 or later, Bun 1.1.5 or later, or Deno 2.0 or later. On native Windows, run `node --disable-warning=ExperimentalWarning <skill dir>/scripts/statechart.ts` with Node 22.18 to 22.x, or Node 23.6 or later.
+
+The first positional argument picks TLA+ or Lean 4 mode. `--out DIR` must be new or empty in both modes. `--tactics` and `--config` apply only to their respective modes and exit 2 on the wrong input kind.
+
+### TLA+ models
+
 Work in a scratch folder outside the repo. Write a TLA+ spec and its config. Then run:
 
 ```sh
 <skill dir>/scripts/statechart SPEC.tla [--config FILE] [--view FILE] [--out DIR]
 ```
 
-`scripts/statechart.ts` is TypeScript, so run it with a runtime that can execute TypeScript. `scripts/statechart` is a POSIX shell script that picks one. It needs Node 22.18 to 22.x, Node 23.6 or later, Bun 1.1.5 or later, or Deno 2.0 or later. On native Windows, run `node --disable-warning=ExperimentalWarning <skill dir>/scripts/statechart.ts` with Node 22.18 to 22.x, or Node 23.6 or later.
+The first TLA+ run installs TLC and Java with mise and needs the network. Without mise, set `TLA2TOOLS` to the path of `tla2tools.jar`, and `JAVA` to a java binary (Java 11 or later).
 
-The first run installs TLC and Java with mise and needs the network. Without mise, set `TLA2TOOLS` to the path of `tla2tools.jar`, and `JAVA` to a java binary (Java 11 or later).
+### Lean 4 proofs
+
+Run against a `.lean` file pinned to Lean `v4.34.1`, or a standalone `.lean` file with no `lean-toolchain`:
+
+```sh
+<skill dir>/scripts/statechart FILE.lean THEOREM [--view FILE] [--tactics] [--out DIR]
+```
+
+`THEOREM` is a full declaration name or a unique dotted suffix in `FILE.lean`. Unsafe declarations and non-theorem definitions exit 2. Without `--out`, output goes to `<short-theorem>-proof` beside `FILE.lean`; prefer a scratch folder outside the repo. Toolchain lookup checks `LEAN_SYSROOT`, then `lean` and `lake` on `PATH` from the package root, then a pinned `mise` `http:lean` install for `v4.34.1`; any other pin or version exits 2. Lake packages: `lake setup-file` writes `.lake/` in place, so copy the package to a temp folder first. Outputs, view modules, soundness rules, and exit codes: follow `references/lean-workflow.md`.
 
 ## Write the spec
 
@@ -90,7 +105,7 @@ When you propose a fix, write it as a second model, run the command on it with a
 
 ## Show the chart
 
-Show `chart.mmd` to the user as a `mermaid` code block. The chart has a budget of 500 states, counted by TLC on the config as written. Above that, the chart draws only the paths to the rules that break, and when no rule breaks, the command writes no `chart.mmd`. It still checks each rule, and the report gives the state count and each bug path. To see the whole graph, make the model smaller.
+Show `chart.mmd` for TLA+, or `lemmas.mmd` first with optional `proof.mmd` for Lean 4, as `mermaid` code blocks. For TLA+, the chart has a budget of 500 states, counted by TLC on the config as written. Above that, the chart draws only the paths to the rules that break, and when no rule breaks, the command writes no `chart.mmd`. It still checks each rule, and the report gives the state count and each bug path. To see the whole graph, make the model smaller.
 
 Render charts with Pele. When the user asks for an image, or a chart is too large to read as text, follow `references/render.md`. Do not use a different renderer unless the user asks for it.
 
@@ -104,6 +119,6 @@ Use this direction when the owners must agree on the behavior before a model exi
 
 ## Hand off
 
-Give each chart and its Mermaid text to the person who must decide, with the rendered image when you made one. Add one line for each bug: the rule, the reader's sentence for that rule, and the path as the report numbers it. For each bug, also say whether you reproduced it against the real code, and whether the proposed fix holds in the second model. When the chart shows no path for a bug, give the counterexample from the `tlc-RULE.out` file. Quote the state count and the lists of rules from the report as it prints them. Say what the model leaves out. Give the command that makes the files again, with a new `--out` folder. Point the people who will maintain the model at `/create-formal-verification-skill` and `/maintain-formal-verification-skill`.
+Give each chart and its Mermaid text to the person who must decide, with the rendered image when you made one. For TLA+, add one line for each bug: the rule, the reader's sentence for that rule, and the path as the report numbers it. For each bug, also say whether you reproduced it against the real code, and whether the proposed fix holds in the second model. When the chart shows no path for a bug, give the counterexample from the `tlc-RULE.out` file. Quote the state count and the lists of rules from the report as it prints them. Say what the model leaves out. For Lean 4, lead with `lemmas.mmd`, include `proof.mmd` as optional drill-down, list each unproven path and the exit verdict from `report.md`, and note any supporting lemmas hidden by `--view`. Give the command that makes the files again, with a new `--out` folder. Point the people who will maintain the model at `/create-formal-verification-skill` and `/maintain-formal-verification-skill`.
 
 When the model describes code, replay each bug path against the real code, as a test or a live repro, one step for each action. Drive the code only through its real entry points, and judge it only by what a user or a caller can observe. If a bug does not occur, think that the model is wrong until you show that it is not. Then fix the model, not the rule. When the model describes a design that has no code yet, the checker's trace is the evidence. Say so.

@@ -133,7 +133,7 @@ if (!process.env.FILM_CHILD) {
   let last
   let reloaded = false
   for (let attempt = 1; attempt <= TRIES; attempt++) {
-    last = spawnSync(process.execPath, process.argv.slice(1), { env: { ...process.env, FILM_CHILD: '1' }, encoding: 'utf8', windowsHide: true })
+    last = spawnSync(process.execPath, process.argv.slice(1), { env: { ...process.env, FILM_CHILD: '1' }, encoding: 'utf8' })
     const output = `${last.stdout}${last.stderr}`
     reloaded = last.status !== 0 && (last.status === 3 || /FILM_RELOADED|Execution context was destroyed|Target page, context or browser has been closed|frame was detached/.test(output))
     if (!reloaded) break

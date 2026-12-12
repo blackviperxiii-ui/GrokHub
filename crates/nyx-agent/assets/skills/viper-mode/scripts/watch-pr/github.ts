@@ -33,7 +33,6 @@ function run(argv: readonly [string, ...string[]]): Promise<CommandResult> {
   return new Promise((resolve, reject) => {
     const child = spawn(argv[0], argv.slice(1), {
       stdio: ["ignore", "pipe", "pipe"],
-      windowsHide: true,
     });
     let stdout = "";
     let stderr = "";

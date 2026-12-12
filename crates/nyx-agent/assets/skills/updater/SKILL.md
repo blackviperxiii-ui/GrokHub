@@ -1,6 +1,6 @@
 ---
 name: updater
-description: Find everything in an app that needs updating (deps, advisories, toolchains, CI, game addons, mod sources, model ids, APIs); safe bumps as PRs, the rest as cards. /updater
+description: Find everything in an app that needs updating (deps, advisories, toolchains, CI, game addons, mod sources, model ids, APIs); safe bumps as PRs, the rest as tickets. /updater
 ---
 
 # Updater
@@ -17,12 +17,12 @@ It inventories surfaces from the repo itself (manifests, lockfiles, workflows, `
 
 ## 2. Act by `action`
 
-- **auto**: one branch and PR per area: `updater.py bump --area cargo|npm|pypi|wow`, run the repo's fast checks (build, lint, clippy, tests for changed crates or packages, with the runner the repo documents), open the PR into the integration branch (often `beta`) and let CI run the full suite. Review the new crates and duplicate majors `bump --area cargo` prints; hold the crate that pulls one in (`cargo update -p X --precise`) and card it. Leave draft with the last code push, not after green. Merge on green and watch until MERGED.
-- **card**: majors, unsound or unmaintained crates, fixes needing a major, toolchain and action majors. Try each major as its own small PR first when the repo's fast checks cover it; card only what fails them, needs a product decision, or is out of scope. One card or issue each, with current → latest and the note, on the repo's board or tracker. Skip deps used only by a surface being retired (open PRs, plans); list them under watch.
-- **manual**: verify (unlisted model ids, mod rules) before changing code; then card it.
+- **auto**: one branch and PR per area: `updater.py bump --area cargo|npm|pypi|wow`, run the repo's fast checks (build, lint, clippy, tests for changed crates or packages, with the runner the repo documents), open the PR into the project's integration branch (its default branch when it names none) and let CI run the full suite, or run it locally where the project has no CI. Review the new crates and duplicate majors `bump --area cargo` prints; hold the crate that pulls one in (`cargo update -p X --precise`) and ticket it. Leave draft with the last code push, not after green. Merge on green and watch until MERGED.
+- **ticket**: majors, unsound or unmaintained crates, fixes needing a major, toolchain and action majors. Try each major as its own small PR first when the repo's fast checks cover it; ticket only what fails them, needs a product decision, or is out of scope. One ticket each, with current → latest and the note, in whatever tracker the project uses (an issue, a card, a task). With no tracker, list each one under its own heading in the report. Skip deps used only by a surface being retired (open PRs, plans); list them under watch.
+- **manual**: verify (unlisted model ids, mod rules) before changing code; then ticket it.
 - **watch**: no action now.
 - **guarded**: anti-cheat and other safety lists. Never edit for an update; a change may only add protection.
 
 ## 3. Report
 
-Counts per severity; each medium-or-higher finding by name (surface, current → latest or advisory id, action), ignored advisories with their recorded reason; each PR as merged (commit) or pending (what blocks it), cards made, unchecked sources. Don't close the run while a PR it opened is open. Nothing changed without a check that ran.
+Counts per severity; each medium-or-higher finding by name (surface, current → latest or advisory id, action), ignored advisories with their recorded reason; each PR as merged (commit) or pending (what blocks it), tickets made, unchecked sources. Don't close the run while a PR it opened is open. Nothing changed without a check that ran.
