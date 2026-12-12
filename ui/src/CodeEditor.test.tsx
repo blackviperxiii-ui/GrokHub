@@ -30,6 +30,7 @@ import CodeEditor, {
 } from "./CodeEditor";
 import {
   clearEditorDraft,
+  editorCloseHandlers,
   isEditorDirty,
   resetEditorDirtyForTests,
   writeEditorDraft,
@@ -263,6 +264,53 @@ describe("Code tab → Editor", () => {
     expect(screen.getByText("· unsaved")).toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "Save" }));
     await waitFor(() => expect(api.codeFileWrite).toHaveBeenCalledWith("README.md", "Draft # Demo\n", DEMO));
+  });
+
+  it("the close prompt can still save or discard edits while the Code page is hidden", async () => {
+    function Page({ shown }: { shown: boolean }) {
+      return (
+        <Activity mode={shown ? "visible" : "hidden"}>
+          <CodeEditor />
+        </Activity>
+      );
+    }
+    const { rerender } = render(<Page shown />);
+    await userEvent.click(await screen.findByRole("tab", { name: "README.md" }));
+    await waitFor(() => expect(editorText()).toBe("# Demo"));
+    editorView().dispatch({ changes: { from: 0, insert: "Draft " } });
+    await waitFor(() => expect(isEditorDirty()).toBe(true));
+    rerender(<Page shown={false} />);
+    await settle();
+
+    await act(async () => {
+      await editorCloseHandlers()?.save();
+    });
+    expect(api.codeFileWrite).toHaveBeenCalledWith("README.md", "Draft # Demo\n", DEMO);
+    expect(isEditorDirty()).toBe(false);
+
+    rerender(<Page shown />);
+    await waitFor(() => expect(editorText()).toBe("Draft # Demo"));
+    editorView().dispatch({ changes: { from: 0, insert: "More " } });
+    await waitFor(() => expect(isEditorDirty()).toBe(true));
+    rerender(<Page shown={false} />);
+    await settle();
+    act(() => editorCloseHandlers()?.discard());
+    expect(isEditorDirty()).toBe(false);
+    rerender(<Page shown />);
+    await waitFor(() => expect(editorText()).toBe("Draft # Demo"));
+    expect(screen.queryByText("· unsaved")).not.toBeInTheDocument();
+  });
+
+  it("an editor that is gone for good leaves no unsaved mark behind", async () => {
+    const { unmount } = render(<CodeEditor />);
+    await userEvent.click(await screen.findByRole("tab", { name: "README.md" }));
+    await waitFor(() => expect(editorText()).toBe("# Demo"));
+    editorView().dispatch({ changes: { from: 0, insert: "x" } });
+    await waitFor(() => expect(isEditorDirty()).toBe(true));
+    unmount();
+    await settle();
+    expect(isEditorDirty()).toBe(false);
+    expect(editorCloseHandlers()).toBeNull();
   });
 
   it("shows the backend's refusal for a path outside the project", async () => {

@@ -96,6 +96,33 @@ export function registerEditorCloseHandlers(next: EditorCloseHandlers | null): v
   }
 }
 
+/** The Code editor's dirty entry, or null when the editor has no unsaved edits. */
+export function codeEditorDirty(): DirtySource | null {
+  return dirtySources().find((entry) => entry.id === CODE_DIRTY_SOURCE) ?? null;
+}
+
+/** True when every dirty source can save itself, so a Save button would work. */
+export function canSaveAllDirty(): boolean {
+  const dirty = dirtySources();
+  return dirty.length > 0 && dirty.every((entry) => entry.handlers !== null);
+}
+
+/** Drop every dirty source's edits, also those with no handlers left. */
+export function discardAllDirty(): void {
+  for (const entry of dirtySources()) {
+    entry.handlers?.discard();
+    setDirtySource(entry.id, null);
+  }
+}
+
+/** The editor that registered `handlers` is gone for good: its handlers and
+ * its unsaved mark go with it. A newer editor's registration is left alone. */
+export function releaseEditorSource(handlers: EditorCloseHandlers): void {
+  if (handlersById.get(CODE_DIRTY_SOURCE) !== handlers) return;
+  handlersById.delete(CODE_DIRTY_SOURCE);
+  setDirtySource(CODE_DIRTY_SOURCE, null);
+}
+
 export function editorCloseHandlers(): EditorCloseHandlers | null {
   const dirty = dirtySources();
   if (dirty.length === 0) return handlersById.get(CODE_DIRTY_SOURCE) ?? null;

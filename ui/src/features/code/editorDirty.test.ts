@@ -7,6 +7,8 @@ import {
   isEditorDirty,
   editorDirtyPath,
   readEditorDraft,
+  registerEditorCloseHandlers,
+  releaseEditorSource,
   resetEditorDirtyForTests,
   setDirtySource,
   setEditorDirty,
@@ -99,5 +101,21 @@ describe("editorDirty", () => {
     expect(codeDiscarded).toBe(0);
     expect(isEditorDirty()).toBe(false);
     expect(editorDirtyPath()).toBeNull();
+  });
+
+  it("releasing a gone editor leaves a newer editor's handlers and mark alone", () => {
+    const old = { save: async () => {}, discard: () => {} };
+    const fresh = { save: async () => {}, discard: () => {} };
+    registerEditorCloseHandlers(old);
+    registerEditorCloseHandlers(fresh);
+    setEditorDirty(true, "README.md");
+
+    releaseEditorSource(old);
+    expect(editorDirtyPath()).toBe("README.md");
+    expect(editorCloseHandlers()).not.toBeNull();
+
+    releaseEditorSource(fresh);
+    expect(isEditorDirty()).toBe(false);
+    expect(editorCloseHandlers()).toBeNull();
   });
 });

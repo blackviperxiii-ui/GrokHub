@@ -19,6 +19,7 @@ import {
   type TodoWire,
 } from "./api";
 import { errorText } from "./errorText";
+import { clearEditorDraft, codeEditorDirty, setEditorDirty } from "./features/code/editorDirty";
 import { folderName, isCodeSession } from "./features/code/codeSessionHelpers";
 export { folderName, isCodeSession };
 import { ErrorCard } from "./features/page-boundary/ErrorCard";
@@ -52,6 +53,8 @@ export const CANCEL_DELETE = "Cancel";
 /** Sessions shown before Show all. */
 export const SESSIONS_SHOWN = 6;
 export const PROJECTS_AGENT_BUSY = "The agent is still replying. Stop it or wait, then switch.";
+export const PROJECTS_UNSAVED_ASK = "Save unsaved edits before changing projects?";
+export const PROJECTS_UNSAVED_FAILED = "The edits weren't saved, so the project stayed open.";
 export const LINK_REPO = "Link repo…";
 export const RULES_NONE = "No rule files found";
 export const IMPORT_CLAUDE = "Import Claude session";
@@ -171,6 +174,8 @@ export function CodeProjects({
   const [sessionTodos, setSessionTodos] = useState<Record<string, TodoWire[]>>({});
   const [todoLoad, setTodoLoad] = useState<Record<string, { status: "loaded" | "error"; error?: string }>>({});
   const [expandedSession, setExpandedSession] = useState<string | null>(null);
+  // A project change waiting on what to do with the editor's unsaved edits.
+  const [unsaved, setUnsaved] = useState<{ file: string; savable: boolean; job: () => Promise<ProjectList | null> } | null>(null);
 
   // Runs each time the tab shows, so a project bound in chat and a session
   // started since are both here.
@@ -182,13 +187,60 @@ export function CodeProjects({
     if (bound !== undefined) onFolder?.(bound);
   }, [bound, onFolder]);
 
-  /** Run one change of project; `null` from it means nothing was picked. */
-  async function change(job: () => Promise<ProjectList | null>) {
+  /** Run one change of project; `null` from it means nothing was picked.
+   * `moves` is false for a change that keeps the same project open. */
+  async function change(job: () => Promise<ProjectList | null>, moves = true) {
     if (busy) return;
     if (agentBusy) {
       setNote(PROJECTS_AGENT_BUSY);
       return;
     }
+    // A new project remounts the editor: its unsaved edits are saved or
+    // dropped first, never lost on the way.
+    const edits = moves ? codeEditorDirty() : null;
+    if (edits) {
+      setUnsaved({ file: edits.label, savable: edits.handlers !== null, job });
+      return;
+    }
+    await run(job);
+  }
+
+  async function saveThenChange() {
+    const ask = unsaved;
+    if (!ask) return;
+    if (agentBusy) {
+      setNote(PROJECTS_AGENT_BUSY);
+      return;
+    }
+    setBusy(true);
+    try {
+      await codeEditorDirty()?.handlers?.save();
+    } finally {
+      setBusy(false);
+    }
+    if (codeEditorDirty()) {
+      setNote(PROJECTS_UNSAVED_FAILED);
+      return;
+    }
+    setUnsaved(null);
+    await run(ask.job);
+  }
+
+  async function discardThenChange() {
+    const ask = unsaved;
+    if (!ask) return;
+    if (agentBusy) {
+      setNote(PROJECTS_AGENT_BUSY);
+      return;
+    }
+    codeEditorDirty()?.handlers?.discard();
+    clearEditorDraft();
+    setEditorDirty(false, null);
+    setUnsaved(null);
+    await run(ask.job);
+  }
+
+  async function run(job: () => Promise<ProjectList | null>) {
     setBusy(true);
     setNote(null);
     try {
@@ -235,7 +287,7 @@ export function CodeProjects({
     const current = list?.projects.find((p) => p.current);
     if (!current) return;
     const branch = workBranch.trim() || null;
-    void change(() => codeProjectSetBranch(current.id, branch));
+    void change(() => codeProjectSetBranch(current.id, branch), false);
   }
 
   async function openClaudeImport() {
@@ -561,6 +613,29 @@ export function CodeProjects({
         <p className="note" role="status">
           {note}
         </p>
+      )}
+      {unsaved && (
+        <div className="card confirm-window" role="group" aria-label={PROJECTS_UNSAVED_ASK}>
+          <p>
+            {PROJECTS_UNSAVED_ASK}{" "}
+            {unsaved.savable
+              ? `${unsaved.file} has edits that aren't saved.`
+              : `${unsaved.file} has edits that can't be saved from here.`}
+          </p>
+          <div className="card-buttons">
+            {unsaved.savable && (
+              <button type="button" onClick={() => void saveThenChange()} disabled={busy}>
+                Save
+              </button>
+            )}
+            <button type="button" className="danger" onClick={() => void discardThenChange()} disabled={busy}>
+              Discard
+            </button>
+            <button type="button" className="quiet" onClick={() => setUnsaved(null)} disabled={busy}>
+              Cancel
+            </button>
+          </div>
+        </div>
       )}
       {naming && (
         <form className="code-test-row code-inline-form" onSubmit={create}>

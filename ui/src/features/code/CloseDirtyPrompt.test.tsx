@@ -21,6 +21,7 @@ import {
   EDITOR_CLOSE_CANCEL,
   EDITOR_CLOSE_DISCARD,
   EDITOR_CLOSE_SAVE,
+  isEditorDirty,
   registerEditorCloseHandlers,
   resetEditorDirtyForTests,
   setDirtySource,
@@ -180,6 +181,23 @@ describe("CloseDirtyPrompt", () => {
     await userEvent.click(screen.getByRole("button", { name: EDITOR_CLOSE_SAVE }));
     await waitFor(() => expect(memSave).toHaveBeenCalledTimes(1));
     expect(save).not.toHaveBeenCalled();
+    await waitFor(() => expect(win.close).toHaveBeenCalledTimes(1));
+  });
+
+  it("offers no Save when the edits' page is gone, and Discard still clears them and closes", async () => {
+    registerEditorCloseHandlers(null);
+    setEditorDirty(true, "README.md");
+    render(<CloseDirtyPrompt />);
+    await waitFor(() => expect(closeHandler).not.toBeNull());
+    await act(async () => {
+      await closeHandler?.({ preventDefault: vi.fn() });
+    });
+    expect(screen.getByRole("alertdialog", { name: EDITOR_CLOSE_ASK })).toHaveTextContent(
+      "README.md has edits that can't be saved from here.",
+    );
+    expect(screen.queryByRole("button", { name: EDITOR_CLOSE_SAVE })).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: EDITOR_CLOSE_DISCARD }));
+    expect(isEditorDirty()).toBe(false);
     await waitFor(() => expect(win.close).toHaveBeenCalledTimes(1));
   });
 });
