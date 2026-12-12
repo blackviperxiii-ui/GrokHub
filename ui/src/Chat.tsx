@@ -2294,7 +2294,8 @@ function ChatInner({
     if (waiting.length > 0) {
       afterReply.current = [];
       untypedBack(waiting);
-      setDraft((now) => withLines(now, waiting));
+      draftNow.current = withLines(draftNow.current, waiting);
+      setDraft(draftNow.current);
     }
   }
 
@@ -2370,8 +2371,8 @@ function ChatInner({
   /** Clear on Main hands back an empty Main: like a new chat, the old
    * chat's waiting messages go back in the box. */
   function showClearedMain(fresh: Transcript) {
-    heldBackToBox();
     show(fresh);
+    heldBackToBox();
   }
 
   // The saved chat shows only if nothing was typed or picked meanwhile.
