@@ -1,12 +1,13 @@
 import {
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
   type PointerEvent as ReactPointerEvent,
-  type WheelEvent as ReactWheelEvent,
 } from "react";
 import { reducedMotion } from "../../rubberBand";
+import { call, inShell } from "../../transport";
 import { useModalFocus } from "../../ui";
 
 export const LIGHTBOX_MIN_SCALE = 1;
@@ -17,6 +18,27 @@ export const LIGHTBOX_PAN_STEP = 40;
 export function clampLightboxScale(next: number): number {
   const clamped = Math.min(LIGHTBOX_MAX_SCALE, Math.max(LIGHTBOX_MIN_SCALE, next));
   return Math.round(clamped * 100) / 100;
+}
+
+/** Wheel zoom follows how far the wheel moved: a mouse notch (deltaY 100)
+ * zooms about 1.4x, a trackpad's many small events add up smoothly. Kept to
+ * 3 decimals so small steps still add up from 100%. */
+export function lightboxWheelScale(scale: number, deltaY: number): number {
+  const next = scale * Math.exp(-deltaY / 300);
+  const clamped = Math.min(LIGHTBOX_MAX_SCALE, Math.max(LIGHTBOX_MIN_SCALE, next));
+  return Math.round(clamped * 1000) / 1000;
+}
+
+/** `src` as a base64 `data:` URL, the form the desktop's save command takes. */
+async function asDataUrl(src: string): Promise<string> {
+  if (/^data:[^,]*;base64,/i.test(src)) return src;
+  const blob = await (await fetch(src)).blob();
+  return new Promise((done, fail) => {
+    const reader = new FileReader();
+    reader.onload = () => done(String(reader.result));
+    reader.onerror = () => fail(reader.error);
+    reader.readAsDataURL(blob);
+  });
 }
 
 export function lightboxAlt(alt?: string | null, name?: string | null): string {
@@ -58,11 +80,47 @@ export function Lightbox({
   const pinchStart = useRef<{ dist: number; scale: number } | null>(null);
   const canZoom = !video && Boolean(src);
   const noMotion = isReducedMotion();
+  const scaleNow = useRef(scale);
+  const [saveLine, setSaveLine] = useState<string | null>(null);
 
   useModalFocus(box, true, undefined, onClose);
   useEffect(() => {
     close.current?.focus();
   }, []);
+
+  useLayoutEffect(() => {
+    scaleNow.current = scale;
+  }, [scale]);
+
+  // React's onWheel is passive, so it can't stop the page scrolling under the
+  // picture: a native listener can.
+  useEffect(() => {
+    const el = box.current;
+    if (!el || !canZoom) return;
+    function onWheel(e: WheelEvent) {
+      if (e.deltaY === 0) return;
+      e.preventDefault();
+      const px = e.deltaMode === 1 ? e.deltaY * 16 : e.deltaMode === 2 ? e.deltaY * 400 : e.deltaY;
+      const next = lightboxWheelScale(scaleNow.current, px);
+      scaleNow.current = next;
+      setScale(next);
+      if (next <= LIGHTBOX_MIN_SCALE) setOffset({ x: 0, y: 0 });
+    }
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  }, [canZoom]);
+
+  /** WebKit webviews (macOS, Linux) ignore `<a download>` on a data: URL, so
+   * the desktop app asks where to save and writes the file itself. */
+  async function saveInShell(from: string) {
+    setSaveLine(null);
+    try {
+      const path = await call<string | null>("save_media_as", { name, dataUrl: await asDataUrl(from) });
+      if (path) setSaveLine(`Saved to ${path}`);
+    } catch (err) {
+      setSaveLine(`Couldn't save ${name}: ${String(err)}`);
+    }
+  }
 
   function zoomTo(next: number) {
     const clamped = clampLightboxScale(next);
@@ -75,12 +133,6 @@ export function Lightbox({
   function resetZoom() {
     setScale(LIGHTBOX_MIN_SCALE);
     setOffset({ x: 0, y: 0 });
-  }
-
-  function onWheel(e: ReactWheelEvent<HTMLDivElement>) {
-    if (!canZoom || e.deltaY === 0) return;
-    e.preventDefault();
-    zoomTo(scale + (e.deltaY < 0 ? LIGHTBOX_ZOOM_STEP : -LIGHTBOX_ZOOM_STEP));
   }
 
   function onKeyDown(e: ReactKeyboardEvent<HTMLDivElement>) {
@@ -161,9 +213,8 @@ export function Lightbox({
       className="lightbox"
       role="dialog"
       aria-modal="true"
-      aria-label="Image"
+      aria-label={video ? "Video" : "Image"}
       onClick={onClose}
-      onWheel={onWheel}
       onKeyDown={onKeyDown}
     >
       {src &&
@@ -197,7 +248,11 @@ export function Lightbox({
           </div>
         ))}
       <div className="lightbox-buttons" onClick={(e) => e.stopPropagation()}>
-        {src ? (
+        {src && inShell() ? (
+          <button type="button" className="quiet" onClick={() => void saveInShell(src)}>
+            Download
+          </button>
+        ) : src ? (
           <a className="button quiet" href={src} download={name}>
             Download
           </a>
@@ -243,6 +298,11 @@ export function Lightbox({
         <button ref={close} type="button" className="quiet" onClick={onClose}>
           Close
         </button>
+        {saveLine && (
+          <span className="lightbox-save" role="status">
+            {saveLine}
+          </span>
+        )}
       </div>
     </div>
   );

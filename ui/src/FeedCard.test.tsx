@@ -313,7 +313,7 @@ describe("Lightbox zoom, pan, keyboard, alt text, and Reduce motion", () => {
 
     // Wheel zoom in and out
     fireEvent.wheel(dialog, { deltaY: -120 });
-    expect(img).toHaveAttribute("data-scale", "2.5");
+    expect(img).toHaveAttribute("data-scale", "2.984");
     fireEvent.wheel(dialog, { deltaY: 120 });
     expect(img).toHaveAttribute("data-scale", "2");
 
