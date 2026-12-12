@@ -29,6 +29,9 @@ pub const NOT_TEXT: &str = "That file isn't UTF-8 text, so it can't be edited he
 pub const NOT_FILE: &str = "That path isn't a file.";
 pub const ROOT_CHANGED: &str =
     "The project folder changed since this file was opened. Nothing was saved.";
+/// The file on disk is no longer the text the editor's edits were made to.
+pub const CHANGED_ON_DISK: &str =
+    "This file was changed while you were editing (by the agent or another app). Nothing was saved.";
 
 /// A file as the editor shows it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -162,6 +165,19 @@ pub fn write(
     text: &str,
     opened_root: &str,
 ) -> Result<FileText, String> {
+    write_over(workspace, rel, text, opened_root, None)
+}
+
+/// [`write`], and when `base` is given, only while the file still holds
+/// exactly `base`: the text the edits were made to. Otherwise nothing is
+/// saved and the error is [`CHANGED_ON_DISK`].
+pub fn write_over(
+    workspace: &Path,
+    rel: &str,
+    text: &str,
+    opened_root: &str,
+    base: Option<&str>,
+) -> Result<FileText, String> {
     if text.len() > MAX_BYTES {
         return Err(TOO_BIG.into());
     }
@@ -171,22 +187,96 @@ pub fn write(
         return Err(ROOT_CHANGED.into());
     }
     let real = resolve(&root, rel, false)?;
-    let mut open = std::fs::OpenOptions::new();
-    match std::fs::symlink_metadata(&real) {
+    let saved = match std::fs::symlink_metadata(&real) {
         // A folder, a named pipe (opening one waits for a reader), a device.
         Ok(meta) if !meta.is_file() => return Err(NOT_FILE.into()),
-        Ok(_) => open.write(true).truncate(true),
+        Ok(_) => {
+            if let Some(base) = base {
+                let now = std::fs::File::open(&real)
+                    .map_err(|e| e.to_string())
+                    .and_then(read_capped)?;
+                if now != base.as_bytes() {
+                    return Err(CHANGED_ON_DISK.into());
+                }
+            }
+            replace(&real, text.as_bytes())
+        }
+        Err(_) if base.is_some() => return Err(CHANGED_ON_DISK.into()),
         // New: fails if any name, a link included, appears there first.
-        Err(_) => open.write(true).create_new(true),
+        Err(_) => std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&real)
+            .and_then(|mut file| file.write_all(text.as_bytes())),
     };
-    open.open(&real)
-        .and_then(|mut file| file.write_all(text.as_bytes()))
-        .map_err(|e| format!("couldn't save the file: {e}"))?;
+    saved.map_err(|e| format!("couldn't save the file: {e}"))?;
     Ok(FileText {
         path: rel.to_string(),
         text: text.to_string(),
         root: root_text,
     })
+}
+
+/// Put `bytes` in place of the file at `real` in one step: they go to a new
+/// file beside it, which then takes its name. A save cut short leaves the old
+/// file as it was. The file keeps its permissions.
+fn replace(real: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    // A file that takes no writes stays refused, though its folder would take
+    // a new file in its place.
+    drop(std::fs::OpenOptions::new().write(true).open(real)?);
+    // A file with other names (hard links) keeps them only when written where it is.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if std::fs::metadata(real)?.nlink() > 1 {
+            return write_in_place(real, bytes);
+        }
+    }
+    let name = real.file_name().unwrap_or_default().to_string_lossy();
+    let tmp = real.with_file_name(format!(
+        ".{name}.nyx-save-{}-{}",
+        std::process::id(),
+        nyx_core::now_ms()
+    ));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    // Only the owner can read the new text until the file's own mode is set.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let created = options.open(&tmp);
+    let mut file = match created {
+        // A writable file in a folder that takes no new names.
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            return write_in_place(real, bytes);
+        }
+        other => other?,
+    };
+    let put = (|| {
+        std::fs::set_permissions(&tmp, std::fs::metadata(real)?.permissions())?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, real)?;
+        // The rename itself is kept only once the folder is written out.
+        #[cfg(unix)]
+        if let Some(folder) = real.parent() {
+            std::fs::File::open(folder)?.sync_all()?;
+        }
+        Ok(())
+    })();
+    if put.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    put
+}
+
+fn write_in_place(real: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(real)?;
+    file.write_all(bytes)?;
+    file.sync_all()
 }
 
 /// List one folder of the workspace. `""` or `"."` is the root. `.git` is
@@ -365,9 +455,10 @@ pub fn write_logged(
     rel: &str,
     text: &str,
     opened_root: &str,
+    base: Option<&str>,
     keep: usize,
 ) -> Result<FileText, String> {
-    let saved = write(workspace, rel, text, opened_root)?;
+    let saved = write_over(workspace, rel, text, opened_root, base)?;
     let repo_key = crate::runs::repo_key(workspace, crate::repo::origin_url(workspace).as_deref());
     let _ = crate::activity::append(
         config_dir,

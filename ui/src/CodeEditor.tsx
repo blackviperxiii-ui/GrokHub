@@ -6,7 +6,14 @@ import { highlightSelectionMatches, search, searchKeymap } from "@codemirror/sea
 import { tags } from "@lezer/highlight";
 import { EditorState, type Extension } from "@codemirror/state";
 import { drawSelection, EditorView, highlightActiveLine, keymap, lineNumbers } from "@codemirror/view";
-import { codeFileRead, codeFilesList, codeFileWrite, type CodeFileListing, type CodeFileText } from "./api";
+import {
+  codeFileRead,
+  codeFilesList,
+  codeFileWrite,
+  type CodeDiff,
+  type CodeFileListing,
+  type CodeFileText,
+} from "./api";
 import { copyText } from "./features/clipboard/copyText";
 import {
   clearEditorDraft,
@@ -19,6 +26,8 @@ import {
 } from "./features/code/editorDirty";
 import { filterEntries } from "./features/code/filterEntries";
 import { folderCrumbs } from "./features/code/folderCrumbs";
+import { DiffView } from "./features/diff/DiffView";
+import { textDiff } from "./features/diff/textDiff";
 import QuickOpen from "./features/code/QuickOpen";
 import { useRovingTabs } from "./features/roving-tabs/useRovingTabs";
 import { useCardFocus } from "./ui";
@@ -28,6 +37,9 @@ export const EDITOR_EMPTY = "Pick a file on the left to open it.";
 export const EDITOR_DISCARD = "Discard unsaved changes?";
 export const EDITOR_DRAFT_RESTORED = "Restored unsaved edits from the last session.";
 export const EDITOR_DRAFT_STALE = "This file changed since your unsaved edits.";
+export const EDITOR_CHANGED = "This file was changed while you were editing (by the agent or another app).";
+/** The desktop's answer to a save over a file that changed on disk. */
+export const CHANGED_ON_DISK = `${EDITOR_CHANGED} Nothing was saved.`;
 /** How long typing pauses before the unsaved edits are kept for a restart. */
 export const DRAFT_DELAY_MS = 500;
 export const FILE_FILTER_LABEL = "Filter files in this folder";
@@ -144,6 +156,10 @@ export default function CodeEditor({
   const [note, setNote] = useState<string | null>(null);
   const [pending, setPending] = useState<PendingAction | null>(null);
   const [staleDraft, setStaleDraft] = useState<EditorDraft | null>(null);
+  // The open file changed on disk under unsaved edits: its path, and the
+  // difference when the person asked to compare.
+  const [conflict, setConflict] = useState<string | null>(null);
+  const [compare, setCompare] = useState<CodeDiff | null>(null);
   const [filter, setFilter] = useState("");
   const [focusTab, setFocusTab] = useState(0);
   const [visibleLimit, setVisibleLimit] = useState(FILE_PAGE_SIZE);
@@ -174,6 +190,9 @@ export default function CodeEditor({
   // The project folder the open file was read from. A save sends it back, and
   // the desktop refuses the save when the project folder has changed since.
   const root = useRef("");
+  // The file's text on disk, exactly as read or last saved: a save is refused
+  // when the file no longer holds it.
+  const base = useRef("");
   const saveRef = useRef<() => void>(() => {});
 
   const list = useCallback((next: CodeFileListing) => {
@@ -313,6 +332,9 @@ export default function CodeEditor({
     dropDraftTimer();
     opened.current += 1;
     root.current = got.root;
+    base.current = text;
+    setConflict(null);
+    setCompare(null);
     crlf.current = usesCrlf(text);
     // Disk text as the editor holds it (LF). A draft for this path from a prior
     // session comes back as the open text when it differs.
@@ -515,30 +537,37 @@ export default function CodeEditor({
     setNote("Reverted unsaved edits.");
   }
 
-  const dirtyRef = useRef(dirty);
   const savingRef = useRef(saving);
   const lastRefreshRef = useRef(refresh);
   useEffect(() => {
-    dirtyRef.current = dirty;
     savingRef.current = saving;
-  }, [dirty, saving]);
+  }, [saving]);
 
   // Reload the open clean file from disk when a Refresh or finished agent turn arrives.
   useEffect(() => {
     if (refresh === lastRefreshRef.current) return;
     lastRefreshRef.current = refresh;
     const current = pathRef.current;
-    if (!current || dirtyRef.current || savingRef.current) return;
+    if (!current || savingRef.current) return;
     const openGen = opened.current;
     void codeFileRead(current)
       .then((got) => {
         if (opened.current !== openGen || pathRef.current !== current) return;
-        const currentDoc = docText();
-        if (currentDoc !== saved.current) return;
+        // Unsaved edits stay as they are, and a change under them is told now,
+        // not when Save is refused.
+        if (docText() !== saved.current) {
+          setConflict(got.text !== base.current ? current : null);
+          setCompare(null);
+          return;
+        }
+        setConflict(null);
+        setCompare(null);
         const nextDisk = EditorState.create({ doc: got.text }).doc.toString();
-        if (nextDisk === saved.current) return;
+        // Line endings alone may have changed: the next save is made to them.
         root.current = got.root;
+        base.current = got.text;
         crlf.current = usesCrlf(got.text);
+        if (nextDisk === saved.current) return;
         saved.current = nextDisk;
         const cm = view.current;
         if (cm) {
@@ -558,7 +587,8 @@ export default function CodeEditor({
       .catch(() => {});
   }, [refresh, docText]);
 
-  async function save() {
+  /** `over` saves even when the file changed on disk since it was read. */
+  async function save(over = false) {
     const body = docText();
     if (body === null || path === null || saving) return;
     // Nothing changed: no write, so the file's time and the activity log stay as they are.
@@ -569,10 +599,13 @@ export default function CodeEditor({
     setSaving(true);
     setNote(null);
     try {
-      await codeFileWrite(file, text, root.current);
+      await codeFileWrite(file, text, root.current, over ? null : base.current);
       // Another file may have been opened since; its unsaved mark is its own.
       if (at === opened.current) {
         saved.current = body;
+        base.current = text;
+        setConflict(null);
+        setCompare(null);
         const still = docText() !== body;
         setDirty(still);
         clearEditorDraft();
@@ -582,11 +615,30 @@ export default function CodeEditor({
       }
       setNote(`Saved ${file}.`);
     } catch (err) {
-      setNote(String(err));
+      if (String(err) === CHANGED_ON_DISK && at === opened.current) setConflict(file);
+      else setNote(String(err));
     } finally {
       setSaving(false);
     }
   }
+
+  async function compareWithDisk() {
+    if (compare !== null) {
+      setCompare(null);
+      return;
+    }
+    const file = conflict;
+    const mine = docText();
+    if (file === null || mine === null) return;
+    try {
+      const got = await codeFileRead(file);
+      const theirs = EditorState.create({ doc: got.text }).doc.toString();
+      setCompare({ path: file, text: textDiff(theirs, mine), cut: false });
+    } catch (err) {
+      setNote(String(err));
+    }
+  }
+
   // The editor's Mod-s key reaches the newest save through this.
   useEffect(() => {
     saveRef.current = () => void save();
@@ -889,6 +941,25 @@ export default function CodeEditor({
                   Keep editing
                 </button>
               </div>
+            </div>
+          )}
+          {conflict !== null && conflict === path && dirty && (
+            <div className="card confirm-window" role="group" aria-label={EDITOR_CHANGED}>
+              <p>
+                {EDITOR_CHANGED} Saving now would replace those changes in {conflict}.
+              </p>
+              <div className="card-buttons">
+                <button type="button" className="quiet" onClick={() => void compareWithDisk()} aria-pressed={compare !== null}>
+                  Compare
+                </button>
+                <button type="button" onClick={() => void save(true)} disabled={saving}>
+                  Keep mine
+                </button>
+                <button type="button" className="quiet" onClick={() => void open(conflict, true)} disabled={saving}>
+                  Use theirs
+                </button>
+              </div>
+              {compare !== null && <DiffView diff={compare} layout="unified" />}
             </div>
           )}
           {staleDraft !== null && (
