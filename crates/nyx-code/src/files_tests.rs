@@ -511,3 +511,19 @@ fn a_save_over_a_read_only_file_is_refused_and_leaves_it() {
     assert!(write(&ws, "ro.txt", "changed\n", &root_of(&ws)).is_err());
     assert_eq!(std::fs::read(ws.join("ro.txt")).unwrap(), b"keep\n");
 }
+
+#[cfg(unix)]
+#[test]
+fn a_save_keeps_a_private_file_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let ws = temp("private");
+    std::fs::write(ws.join(".env"), "KEY=one\n").unwrap();
+    std::fs::set_permissions(ws.join(".env"), std::fs::Permissions::from_mode(0o600)).unwrap();
+    write(&ws, ".env", "KEY=two\n", &root_of(&ws)).unwrap();
+    let mode = std::fs::metadata(ws.join(".env"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
+    assert_eq!(std::fs::read(ws.join(".env")).unwrap(), b"KEY=two\n");
+}

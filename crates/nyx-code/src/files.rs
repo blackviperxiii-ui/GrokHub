@@ -238,10 +238,12 @@ fn replace(real: &Path, bytes: &[u8]) -> std::io::Result<()> {
         std::process::id(),
         nyx_core::now_ms()
     ));
-    let created = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    // Only the owner can read the new text until the file's own mode is set.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let created = options.open(&tmp);
     let mut file = match created {
         // A writable file in a folder that takes no new names.
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
@@ -250,10 +252,10 @@ fn replace(real: &Path, bytes: &[u8]) -> std::io::Result<()> {
         other => other?,
     };
     let put = (|| {
+        std::fs::set_permissions(&tmp, std::fs::metadata(real)?.permissions())?;
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
-        std::fs::set_permissions(&tmp, std::fs::metadata(real)?.permissions())?;
         std::fs::rename(&tmp, real)?;
         // The rename itself is kept only once the folder is written out.
         #[cfg(unix)]
