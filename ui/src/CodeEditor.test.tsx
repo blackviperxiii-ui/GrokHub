@@ -21,7 +21,9 @@ vi.mock("./features/clipboard/copyText", () => clipboard);
 
 import CodeEditor, {
   EDITOR_DISCARD,
+  CHANGED_ON_DISK,
   DRAFT_DELAY_MS,
+  EDITOR_CHANGED,
   EDITOR_DRAFT_RESTORED,
   EDITOR_DRAFT_STALE,
   EDITOR_EMPTY,
@@ -207,7 +209,7 @@ describe("Code tab → Editor", () => {
     expect(await screen.findByText("· unsaved")).toBeInTheDocument();
     await waitFor(() => expect(isEditorDirty()).toBe(true));
     await userEvent.click(screen.getByRole("button", { name: "Save" }));
-    await waitFor(() => expect(api.codeFileWrite).toHaveBeenCalledWith("README.md", "# Demo\nMore text.\n", DEMO));
+    await waitFor(() => expect(api.codeFileWrite).toHaveBeenCalledWith("README.md", "# Demo\nMore text.\n", DEMO, "# Demo\n"));
     expect(await screen.findByText("Saved README.md.")).toBeInTheDocument();
     expect(screen.queryByText("· unsaved")).not.toBeInTheDocument();
     await waitFor(() => expect(isEditorDirty()).toBe(false));
@@ -287,7 +289,7 @@ describe("Code tab → Editor", () => {
     expect(await screen.findByText("· unsaved")).toBeInTheDocument();
     expect(screen.queryByRole("group", { name: EDITOR_DRAFT_STALE })).toBeNull();
     await userEvent.click(screen.getByRole("button", { name: "Save" }));
-    await waitFor(() => expect(api.codeFileWrite).toHaveBeenCalledWith("README.md", "Old draft\n", DEMO));
+    await waitFor(() => expect(api.codeFileWrite).toHaveBeenCalledWith("README.md", "Old draft\n", DEMO, "# Demo\n"));
   });
 
   it("asks before throwing away unsaved edits when another file is picked", async () => {
@@ -328,7 +330,7 @@ describe("Code tab → Editor", () => {
     await waitFor(() => expect(editorText()).toBe("Draft # Demo"));
     expect(screen.getByText("· unsaved")).toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "Save" }));
-    await waitFor(() => expect(api.codeFileWrite).toHaveBeenCalledWith("README.md", "Draft # Demo\n", DEMO));
+    await waitFor(() => expect(api.codeFileWrite).toHaveBeenCalledWith("README.md", "Draft # Demo\n", DEMO, "# Demo\n"));
   });
 
   it("the close prompt can still save or discard edits while the Code page is hidden", async () => {
@@ -350,7 +352,7 @@ describe("Code tab → Editor", () => {
     await act(async () => {
       await editorCloseHandlers()?.save();
     });
-    expect(api.codeFileWrite).toHaveBeenCalledWith("README.md", "Draft # Demo\n", DEMO);
+    expect(api.codeFileWrite).toHaveBeenCalledWith("README.md", "Draft # Demo\n", DEMO, "# Demo\n");
     expect(isEditorDirty()).toBe(false);
 
     rerender(<Page shown />);
@@ -407,7 +409,7 @@ describe("Code tab → Editor", () => {
     await waitFor(() => expect(editorText()).toBe("DRAFT # Project A"));
     await userEvent.click(screen.getByRole("button", { name: "Save" }));
     await waitFor(() => expect(api.codeFileWrite).toHaveBeenCalledTimes(1));
-    expect(api.codeFileWrite).toHaveBeenCalledWith("README.md", "DRAFT # Project A\n", "/home/user/project-a");
+    expect(api.codeFileWrite).toHaveBeenCalledWith("README.md", "DRAFT # Project A\n", "/home/user/project-a", "# Project A\n");
     expect(await screen.findByRole("status")).toHaveTextContent(changed);
     expect(editorText()).toBe("DRAFT # Project A");
     expect(screen.getByText("· unsaved")).toBeInTheDocument();
@@ -478,7 +480,7 @@ describe("Code tab → Editor", () => {
     const slowSave = deferred<CodeFileText>();
     api.codeFileWrite.mockReturnValueOnce(slowSave.promise);
     await userEvent.click(screen.getByRole("button", { name: "Save" }));
-    expect(api.codeFileWrite).toHaveBeenCalledWith("README.md", "x# Demo\n", DEMO);
+    expect(api.codeFileWrite).toHaveBeenCalledWith("README.md", "x# Demo\n", DEMO, "# Demo\n");
     await userEvent.click(screen.getByRole("tab", { name: "b.rs" }));
     await userEvent.click(screen.getByRole("button", { name: "Discard and open b.rs" }));
     await waitFor(() => expect(editorText()).toBe("fn main() {}"));
@@ -575,7 +577,7 @@ describe("Code tab → Editor", () => {
     const slowSave = deferred<CodeFileText>();
     api.codeFileWrite.mockReturnValueOnce(slowSave.promise);
     await userEvent.click(screen.getByRole("button", { name: "Save" }));
-    expect(api.codeFileWrite).toHaveBeenCalledWith("README.md", "x# Demo\n", DEMO);
+    expect(api.codeFileWrite).toHaveBeenCalledWith("README.md", "x# Demo\n", DEMO, "# Demo\n");
 
     rerender(<Page shown={false} />);
     slowSave.resolve({ path: "README.md", text: "x# Demo\n", root: DEMO });
@@ -660,7 +662,7 @@ describe("Code tab → Editor", () => {
     pressSave();
     await settle();
     expect(api.codeFileWrite).toHaveBeenCalledTimes(1);
-    expect(api.codeFileWrite).toHaveBeenCalledWith("README.md", "x# Demo\n", DEMO);
+    expect(api.codeFileWrite).toHaveBeenCalledWith("README.md", "x# Demo\n", DEMO, "# Demo\n");
   });
 
   it("Ctrl+F opens the find/replace panel", async () => {
@@ -709,7 +711,7 @@ describe("Code tab → Editor", () => {
     view.dispatch({ changes: { from: view.state.doc.length, insert: "three\nX" } });
     await userEvent.click(await screen.findByRole("button", { name: "Save" }));
     await waitFor(() => expect(api.codeFileWrite).toHaveBeenCalledTimes(1));
-    expect(api.codeFileWrite).toHaveBeenCalledWith("README.md", "one\r\ntwo\r\nthree\r\nX", DEMO);
+    expect(api.codeFileWrite).toHaveBeenCalledWith("README.md", "one\r\ntwo\r\nthree\r\nX", DEMO, "one\r\ntwo\r\n");
     expect(await screen.findByText("Saved README.md.")).toBeInTheDocument();
     expect(screen.queryByText("· unsaved")).toBeNull();
   });
@@ -743,6 +745,71 @@ describe("Code tab → Editor", () => {
     rerender(<Page shown refresh={1} />);
     expect(await screen.findByRole("tab", { name: "new.rs" })).toBeInTheDocument();
     expect(api.codeFilesList.mock.calls).toEqual([[""], ["src"], ["src"], ["src"]]);
+  });
+
+  it("tells right away when a Refresh finds the file changed under unsaved edits, and keeps them", async () => {
+    const { rerender } = render(<CodeEditor refresh={0} />);
+    await userEvent.click(await screen.findByRole("tab", { name: "README.md" }));
+    await waitFor(() => expect(editorText()).toBe("# Demo"));
+    act(() => editorView().dispatch({ changes: { from: 0, insert: "x" } }));
+    api.codeFileRead.mockResolvedValueOnce({ path: "README.md", text: "# Agent\n", root: DEMO });
+    rerender(<CodeEditor refresh={1} />);
+    expect(await screen.findByRole("group", { name: EDITOR_CHANGED })).toBeInTheDocument();
+    expect(editorText()).toBe("x# Demo");
+    expect(screen.getByText("· unsaved")).toBeInTheDocument();
+    expect(api.codeFileWrite).not.toHaveBeenCalled();
+  });
+
+  it("a Refresh under unsaved edits of an unchanged file says nothing", async () => {
+    const { rerender } = render(<CodeEditor refresh={0} />);
+    await userEvent.click(await screen.findByRole("tab", { name: "README.md" }));
+    await waitFor(() => expect(editorText()).toBe("# Demo"));
+    act(() => editorView().dispatch({ changes: { from: 0, insert: "x" } }));
+    rerender(<CodeEditor refresh={1} />);
+    await waitFor(() => expect(api.codeFileRead).toHaveBeenCalledTimes(2));
+    await settle();
+    expect(screen.queryByRole("group", { name: EDITOR_CHANGED })).toBeNull();
+    expect(editorText()).toBe("x# Demo");
+  });
+
+  it("a save refused for a change on disk offers Compare, and Keep mine saves over it", async () => {
+    render(<CodeEditor />);
+    await userEvent.click(await screen.findByRole("tab", { name: "README.md" }));
+    await waitFor(() => expect(editorText()).toBe("# Demo"));
+    act(() => editorView().dispatch({ changes: { from: 0, insert: "x" } }));
+    api.codeFileWrite.mockRejectedValueOnce(CHANGED_ON_DISK);
+    pressSave();
+    const card = await screen.findByRole("group", { name: EDITOR_CHANGED });
+    expect(api.codeFileWrite).toHaveBeenLastCalledWith("README.md", "x# Demo\n", DEMO, "# Demo\n");
+    expect(screen.getByText("· unsaved")).toBeInTheDocument();
+    expect(screen.queryByText(CHANGED_ON_DISK)).toBeNull();
+
+    api.codeFileRead.mockResolvedValueOnce({ path: "README.md", text: "# Agent\n", root: DEMO });
+    await userEvent.click(within(card).getByRole("button", { name: "Compare" }));
+    expect(await within(card).findByRole("region", { name: "Diff of README.md" })).toBeInTheDocument();
+
+    await userEvent.click(within(card).getByRole("button", { name: "Keep mine" }));
+    await waitFor(() => expect(api.codeFileWrite).toHaveBeenLastCalledWith("README.md", "x# Demo\n", DEMO, null));
+    await waitFor(() => expect(screen.queryByRole("group", { name: EDITOR_CHANGED })).toBeNull());
+    expect(screen.queryByText("· unsaved")).toBeNull();
+  });
+
+  it("Use theirs drops the edits and opens the file as it is on disk, and the next save is made to it", async () => {
+    render(<CodeEditor />);
+    await userEvent.click(await screen.findByRole("tab", { name: "README.md" }));
+    await waitFor(() => expect(editorText()).toBe("# Demo"));
+    act(() => editorView().dispatch({ changes: { from: 0, insert: "x" } }));
+    api.codeFileWrite.mockRejectedValueOnce(CHANGED_ON_DISK);
+    pressSave();
+    const card = await screen.findByRole("group", { name: EDITOR_CHANGED });
+    api.codeFileRead.mockResolvedValue({ path: "README.md", text: "# Agent\n", root: DEMO });
+    await userEvent.click(within(card).getByRole("button", { name: "Use theirs" }));
+    await waitFor(() => expect(editorText()).toBe("# Agent"));
+    expect(screen.queryByRole("group", { name: EDITOR_CHANGED })).toBeNull();
+    expect(screen.queryByText("· unsaved")).toBeNull();
+    act(() => editorView().dispatch({ changes: { from: 0, insert: "y" } }));
+    pressSave();
+    await waitFor(() => expect(api.codeFileWrite).toHaveBeenLastCalledWith("README.md", "y# Agent\n", DEMO, "# Agent\n"));
   });
 
   it("a slow Refresh does not put back the folder the person has since left", async () => {

@@ -6617,9 +6617,11 @@ export function codeFileRead(path: string): Promise<CodeFileText> {
 
 /** Save a text file of the project; the save goes in the activity log.
  * `root` is the project folder the file was opened from: the desktop refuses
- * the save when that is no longer the project folder. */
-export function codeFileWrite(path: string, text: string, root: string): Promise<CodeFileText> {
-  return invoke<CodeFileText>("code_file_write", { path, text, root });
+ * the save when that is no longer the project folder. `base` is the file's
+ * text the edits were made to: the desktop refuses the save when the file no
+ * longer holds it. `null` saves over whatever is there. */
+export function codeFileWrite(path: string, text: string, root: string, base: string | null): Promise<CodeFileText> {
+  return invoke<CodeFileText>("code_file_write", { path, text, root, base });
 }
 
 /** Redacted terminal output, or the news that the shell ended. */

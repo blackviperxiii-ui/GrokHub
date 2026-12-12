@@ -1,0 +1,1 @@
+- Code editor: Save no longer overwrites a file that the agent or another app changed since you opened it. The editor says so, with Compare, Keep mine and Use theirs, and says it right away when a Refresh finds the file changed under unsaved edits. Saves now replace the file in one step, so a failed save never leaves it half written.

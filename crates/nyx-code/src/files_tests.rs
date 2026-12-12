@@ -146,7 +146,7 @@ fn a_save_is_refused_when_the_project_folder_changed() {
         ROOT_CHANGED
     );
     assert_eq!(
-        write_logged(&config, &b, "README.md", "A text", &got.root, 100).unwrap_err(),
+        write_logged(&config, &b, "README.md", "A text", &got.root, None, 100).unwrap_err(),
         ROOT_CHANGED
     );
     assert_eq!(
@@ -307,6 +307,7 @@ fn a_save_is_logged_with_its_path_and_size_but_not_its_text() {
         "notes.md",
         "hello world\n",
         &root_of(&ws),
+        None,
         100,
     )
     .unwrap();
@@ -324,7 +325,7 @@ fn a_save_is_logged_with_its_path_and_size_but_not_its_text() {
         "the file's text reached the log: {raw}"
     );
     assert_eq!(
-        write_logged(&config, &ws, "../x", "no", &root_of(&ws), 100).unwrap_err(),
+        write_logged(&config, &ws, "../x", "no", &root_of(&ws), None, 100).unwrap_err(),
         OUTSIDE
     );
     assert_eq!(crate::activity::list(&config, 10).len(), 1);
@@ -403,4 +404,67 @@ fn walk_stops_at_max_and_says_so() {
     let all = walk(&ws, 3).unwrap();
     assert_eq!(all.files.len(), 3);
     assert!(!all.truncated);
+}
+
+#[test]
+fn a_save_over_text_that_changed_on_disk_is_refused_and_leaves_the_file() {
+    let ws = temp("changed");
+    let config = temp("changed-config");
+    std::fs::write(ws.join("a.txt"), "one\n").unwrap();
+    let got = read(&ws, "a.txt").unwrap();
+    std::fs::write(ws.join("a.txt"), "agent\n").unwrap();
+    assert_eq!(
+        write_logged(
+            &config,
+            &ws,
+            "a.txt",
+            "mine\n",
+            &got.root,
+            Some(&got.text),
+            100
+        )
+        .unwrap_err(),
+        CHANGED_ON_DISK
+    );
+    assert_eq!(std::fs::read(ws.join("a.txt")).unwrap(), b"agent\n");
+    assert!(crate::activity::list(&config, 10).is_empty());
+    // A file removed since it was opened isn't made again either.
+    std::fs::remove_file(ws.join("a.txt")).unwrap();
+    assert_eq!(
+        write_over(&ws, "a.txt", "mine\n", &got.root, Some(&got.text)).unwrap_err(),
+        CHANGED_ON_DISK
+    );
+    assert!(!ws.join("a.txt").exists());
+}
+
+#[test]
+fn a_save_over_the_text_it_was_made_to_goes_through_and_leaves_no_temp_file() {
+    let ws = temp("based");
+    std::fs::write(ws.join("a.txt"), "one\r\n").unwrap();
+    let got = read(&ws, "a.txt").unwrap();
+    write_over(&ws, "a.txt", "two\r\n", &got.root, Some("one\r\n")).unwrap();
+    assert_eq!(std::fs::read(ws.join("a.txt")).unwrap(), b"two\r\n");
+    // Without a base the save goes over whatever is there.
+    write_over(&ws, "a.txt", "three\n", &got.root, None).unwrap();
+    assert_eq!(std::fs::read(ws.join("a.txt")).unwrap(), b"three\n");
+    let names: Vec<String> = std::fs::read_dir(&ws)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, vec!["a.txt".to_string()]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_save_keeps_the_file_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    let ws = temp("perms");
+    std::fs::write(ws.join("run.sh"), "echo one\n").unwrap();
+    std::fs::set_permissions(ws.join("run.sh"), std::fs::Permissions::from_mode(0o750)).unwrap();
+    write(&ws, "run.sh", "echo two\n", &root_of(&ws)).unwrap();
+    let mode = std::fs::metadata(ws.join("run.sh"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o750);
 }

@@ -727,18 +727,24 @@ pub(crate) async fn code_file_read(
 
 /// Code tab editor: save a text file of the project. The save is logged.
 /// `root` is the project folder `code_file_read` returned with the file; the
-/// save is refused when the project folder is a different one now.
+/// save is refused when the project folder is a different one now. `base`
+/// is the file's text the edits were made to; when given, the save is
+/// refused if the file no longer holds it.
 #[tauri::command]
 pub(crate) async fn code_file_write(
     state: State<'_, ShellState>,
     path: String,
     text: String,
     root: String,
+    base: Option<String>,
 ) -> Result<code_files::FileText, String> {
     let dir = workspace(&state);
     let config = state.config_dir.clone();
     let keep = current(&state).code_ship.activity_keep;
-    off_main(move || code_files::write_logged(&config, &dir, &path, &text, &root, keep)).await?
+    off_main(move || {
+        code_files::write_logged(&config, &dir, &path, &text, &root, base.as_deref(), keep)
+    })
+    .await?
 }
 
 /// Code tab terminal: open the user's shell in the project folder.
