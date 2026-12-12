@@ -147,7 +147,6 @@ export function leftOffLine(left: CodeLeftOff): string {
   return `Goal: ${left.goal}`;
 }
 export const CODE_DESKTOP_ONLY = "The editor and terminal are only in the desktop app.";
-export { CODE_REVIEW_PROMPT } from "./codeReview";
 export const CODE_BUILTINS = "Built-in skills";
 export const CODE_TESTS = "Tests";
 export const CODE_NO_COMMAND = "Type a test command to run.";

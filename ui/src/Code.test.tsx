@@ -166,7 +166,6 @@ import {
   CODE_BUILTINS,
   CODE_CLEAN,
   CODE_NOT_REPO,
-  CODE_REVIEW_PROMPT,
   CODE_SIDE_TAB_KEY,
   CODE_SIDE_TABS,
   CODE_TESTS,
@@ -175,7 +174,14 @@ import {
   readSideTab,
   RESUME,
 } from "./Code";
-import { CODE_REVIEW_FALLBACK, codeReviewPrompt, codeReviewShown, filterFindings, parseCodeReview } from "./codeReview";
+import { CODE_REVIEW_FALLBACK, CODE_REVIEW_JSON_SCHEMA, filterFindings, parseCodeReview } from "./codeReview";
+
+const CODE_REVIEW_PROMPT =
+  "Review the uncommitted changes in this workspace: what changed, anything risky, and what to test before committing. Reply with JSON only that matches this schema: " +
+  CODE_REVIEW_JSON_SCHEMA;
+const TURN_REVIEW_PROMPT =
+  "Review the last turn's changes in this workspace: what changed, anything risky, and what to test before committing. Reply with JSON only that matches this schema: " +
+  CODE_REVIEW_JSON_SCHEMA;
 
 function repo(over: Partial<CodeRepo> = {}): CodeRepo {
   return {
@@ -499,26 +505,34 @@ describe("Code tab", () => {
     expect(chat).toHaveTextContent("session shell-first");
     await userEvent.click(await screen.findByRole("button", { name: "Ask the agent to review" }));
     await waitFor(() => expect(chat).toHaveTextContent(`sent [${CODE_REVIEW_PROMPT}]`));
-    expect(chat).toHaveTextContent(`shown [${codeReviewShown("uncommitted")}]`);
+    expect(chat).toHaveTextContent("shown [Review uncommitted changes]");
     expect(chat).not.toHaveTextContent("box [");
     expect(chat).not.toHaveTextContent("session shell-first");
     expect(chat).toHaveTextContent(/session shell-new-\d+/);
   });
 
-  it("reviews the selected diff range when Last turn is chosen", async () => {
+  it("reviews the selected diff range when Last turn is chosen and hides Ask the agent to review while loading", async () => {
     api.codeRepo.mockResolvedValue(repo());
-    api.codeRangeChanges.mockResolvedValue({
+    let resolveTurn!: (value: CodeRangeChanges) => void;
+    api.codeRangeChanges.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveTurn = resolve;
+        }),
+    );
+    render(<Code shown onOpenSettings={() => {}} />);
+    await userEvent.click(await screen.findByRole("button", { name: "Last turn" }));
+    expect(screen.queryByRole("button", { name: "Ask the agent to review" })).not.toBeInTheDocument();
+    resolveTurn({
       files: [{ path: "src/turn.rs", status: "modified", staged: false }],
       more: false,
       base: null,
     });
-    render(<Code shown onOpenSettings={() => {}} />);
-    await userEvent.click(await screen.findByRole("button", { name: "Last turn" }));
     expect(await screen.findByRole("button", { name: /src\/turn\.rs/ })).toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "Ask the agent to review" }));
     const chat = screen.getByTestId("agent-chat");
-    await waitFor(() => expect(chat).toHaveTextContent(`sent [${codeReviewPrompt("turn")}]`));
-    expect(chat).toHaveTextContent(`shown [${codeReviewShown("turn")}]`);
+    await waitFor(() => expect(chat).toHaveTextContent(`sent [${TURN_REVIEW_PROMPT}]`));
+    expect(chat).toHaveTextContent("shown [Review last turn's changes]");
   });
 
   it("shows a load error and a Try again button that recovers", async () => {
@@ -1521,7 +1535,7 @@ describe("Code tab", () => {
     render(<Code shown onOpenSettings={() => {}} />);
     await userEvent.click(await screen.findByRole("button", { name: "Ask the agent to review" }));
     expect(screen.getByTestId("agent-chat")).toHaveTextContent(`sent [${CODE_REVIEW_PROMPT}]`);
-    expect(screen.getByTestId("agent-chat")).toHaveTextContent(`shown [${codeReviewShown("uncommitted")}]`);
+    expect(screen.getByTestId("agent-chat")).toHaveTextContent("shown [Review uncommitted changes]");
     await userEvent.click(screen.getByRole("button", { name: "stub reply" }));
     await userEvent.click(screen.getByRole("button", { name: "stub reply" }));
     await waitFor(() => expect(api.loadChat).toHaveBeenCalledTimes(1));

@@ -209,6 +209,7 @@ import {
 } from "./Chat";
 import { ASK_TRACKED } from "./Goals";
 import { PRODUCT_NAME } from "./brand";
+import { CODE_REVIEW_JSON_SCHEMA } from "./codeReview";
 import { NEEDS_YOU_ANNOUNCE_LABEL } from "./features/chat/NeedsYouLiveRegion";
 import { DISMISSED_KEY } from "./features/signed-out/SignedOutCard";
 
@@ -505,6 +506,42 @@ describe("Chat", () => {
     ]);
     expect(screen.getByText("Review uncommitted changes")).toBeInTheDocument();
     expect(screen.queryByText(/Reply with JSON/)).not.toBeInTheDocument();
+  });
+
+  it("a send prefill with shown uses the concise label when steering a running reply", async () => {
+    const finish = holdTurn();
+    api.steerChat.mockResolvedValueOnce(true);
+    const { rerender } = render(<Chat onOpenSettings={() => {}} />);
+    const id = await startTurn("hello");
+    rerender(
+      <Chat
+        onOpenSettings={() => {}}
+        prefill={{
+          text: `Review the uncommitted changes in this workspace: what changed, anything risky, and what to test before committing. Reply with JSON only that matches this schema: ${CODE_REVIEW_JSON_SCHEMA}`,
+          shown: "Review uncommitted changes",
+          n: 1,
+          send: true,
+        }}
+      />,
+    );
+    await waitFor(() => expect(api.steerChat).toHaveBeenCalledTimes(1));
+    expect(screen.getByText("Review uncommitted changes")).toBeInTheDocument();
+    expect(screen.queryByText(/Reply with JSON/)).not.toBeInTheDocument();
+    emit(id, { kind: "done", stop: "end_turn" });
+    finish();
+  });
+
+  it("itemsFrom maps saved code review prompts to concise display labels", () => {
+    const full =
+      "Review the uncommitted changes in this workspace: what changed, anything risky, and what to test before committing. Reply with JSON only that matches this schema: " +
+      CODE_REVIEW_JSON_SCHEMA;
+    const items = itemsFrom({
+      id: "rev-1",
+      title: "Review",
+      earlier: 0,
+      lines: [{ role: "user", text: full }],
+    });
+    expect(items).toEqual([{ kind: "user", text: "Review uncommitted changes", sent: full }]);
   });
 
   it("a send prefill behind a running reply waits its turn", async () => {

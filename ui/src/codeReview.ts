@@ -30,7 +30,13 @@ export function codeReviewShown(range: DiffRange = "uncommitted"): string {
   return REVIEW_SHOWN[range];
 }
 
-export const CODE_REVIEW_PROMPT = codeReviewPrompt("uncommitted");
+/** Match a stored/sent code review prompt back to its concise chat display label, or null. */
+export function codeReviewShownOf(text: string): string | null {
+  for (const range of Object.keys(REVIEW_TARGET) as DiffRange[]) {
+    if (text === codeReviewPrompt(range)) return REVIEW_SHOWN[range];
+  }
+  return null;
+}
 
 export const CODE_REVIEW_FALLBACK =
   "The model did not return structured JSON. Showing the reply as markdown.";
