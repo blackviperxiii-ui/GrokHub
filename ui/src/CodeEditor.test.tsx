@@ -790,6 +790,19 @@ describe("Code tab → Editor", () => {
     expect(api.codeFileWrite).not.toHaveBeenCalled();
   });
 
+  it("a Refresh that finds only new line endings makes the next save to them", async () => {
+    const { rerender } = render(<CodeEditor refresh={0} />);
+    await userEvent.click(await screen.findByRole("tab", { name: "README.md" }));
+    await waitFor(() => expect(editorText()).toBe("# Demo"));
+    api.codeFileRead.mockResolvedValueOnce({ path: "README.md", text: "# Demo\r\n", root: DEMO });
+    rerender(<CodeEditor refresh={1} />);
+    await waitFor(() => expect(api.codeFileRead).toHaveBeenCalledTimes(2));
+    await settle();
+    act(() => editorView().dispatch({ changes: { from: 0, insert: "x" } }));
+    pressSave();
+    await waitFor(() => expect(api.codeFileWrite).toHaveBeenCalledWith("README.md", "x# Demo\r\n", DEMO, "# Demo\r\n"));
+  });
+
   it("a Refresh under unsaved edits of an unchanged file says nothing", async () => {
     const { rerender } = render(<CodeEditor refresh={0} />);
     await userEvent.click(await screen.findByRole("tab", { name: "README.md" }));

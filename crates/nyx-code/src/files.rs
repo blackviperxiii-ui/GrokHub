@@ -194,8 +194,8 @@ pub fn write_over(
             if let Some(base) = base {
                 let now = std::fs::File::open(&real)
                     .map_err(|e| e.to_string())
-                    .and_then(read_capped);
-                if now.as_deref() != Ok(base.as_bytes()) {
+                    .and_then(read_capped)?;
+                if now != base.as_bytes() {
                     return Err(CHANGED_ON_DISK.into());
                 }
             }

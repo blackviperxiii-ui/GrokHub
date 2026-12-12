@@ -560,10 +560,11 @@ export default function CodeEditor({
           return;
         }
         const nextDisk = EditorState.create({ doc: got.text }).doc.toString();
-        if (nextDisk === saved.current) return;
+        // Line endings alone may have changed: the next save is made to them.
         root.current = got.root;
         base.current = got.text;
         crlf.current = usesCrlf(got.text);
+        if (nextDisk === saved.current) return;
         saved.current = nextDisk;
         const cm = view.current;
         if (cm) {
