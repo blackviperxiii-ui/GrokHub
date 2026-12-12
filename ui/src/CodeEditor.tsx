@@ -10,6 +10,7 @@ import { codeFileRead, codeFilesList, codeFileWrite, type CodeFileListing, type 
 import { copyText } from "./features/clipboard/copyText";
 import {
   clearEditorDraft,
+  type EditorDraft,
   readEditorDraft,
   registerEditorCloseHandlers,
   releaseEditorSource,
@@ -26,6 +27,9 @@ export const EDITOR_TITLE = "Editor";
 export const EDITOR_EMPTY = "Pick a file on the left to open it.";
 export const EDITOR_DISCARD = "Discard unsaved changes?";
 export const EDITOR_DRAFT_RESTORED = "Restored unsaved edits from the last session.";
+export const EDITOR_DRAFT_STALE = "This file changed since your unsaved edits.";
+/** How long typing pauses before the unsaved edits are kept for a restart. */
+export const DRAFT_DELAY_MS = 500;
 export const FILE_FILTER_LABEL = "Filter files in this folder";
 export const FILE_TREE_LABEL = "Project files";
 export const FILE_CRUMBS_LABEL = "Folder path";
@@ -139,6 +143,7 @@ export default function CodeEditor({
   const [saving, setSaving] = useState(false);
   const [note, setNote] = useState<string | null>(null);
   const [pending, setPending] = useState<PendingAction | null>(null);
+  const [staleDraft, setStaleDraft] = useState<EditorDraft | null>(null);
   const [filter, setFilter] = useState("");
   const [focusTab, setFocusTab] = useState(0);
   const [visibleLimit, setVisibleLimit] = useState(FILE_PAGE_SIZE);
@@ -256,19 +261,61 @@ export default function CodeEditor({
     return state ? state.doc.toString() : null;
   }, []);
 
+  // Unsaved edits are kept for a restart a moment after typing stops, so the
+  // draft always holds the newest text, not the first keystroke.
+  const draftTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const draftFile = useRef<string | null>(null);
+  const dropDraftTimer = useCallback(() => {
+    if (draftTimer.current !== null) clearTimeout(draftTimer.current);
+    draftTimer.current = null;
+    draftFile.current = null;
+  }, []);
+  const flushDraft = useCallback(() => {
+    const file = draftFile.current;
+    dropDraftTimer();
+    const text = docText();
+    if (file === null || text === null || text === saved.current) return;
+    writeEditorDraft({ path: file, text, saved: saved.current, root: root.current });
+  }, [docText, dropDraftTimer]);
+  const queueDraft = useCallback(
+    (file: string) => {
+      dropDraftTimer();
+      draftFile.current = file;
+      draftTimer.current = setTimeout(flushDraft, DRAFT_DELAY_MS);
+    },
+    [dropDraftTimer, flushDraft],
+  );
+  // Leaving the window, closing it or hiding the Code page keeps the edits now.
+  useEffect(() => {
+    const onHide = () => {
+      if (document.visibilityState === "hidden") flushDraft();
+    };
+    document.addEventListener("visibilitychange", onHide);
+    window.addEventListener("pagehide", flushDraft);
+    return () => {
+      document.removeEventListener("visibilitychange", onHide);
+      window.removeEventListener("pagehide", flushDraft);
+      flushDraft();
+    };
+  }, [flushDraft]);
+
   const show = useCallback((got: CodeFileText, language: Extension[]) => {
     const { path: file, text } = got;
     view.current?.destroy();
     view.current = null;
     stash.current = null;
+    dropDraftTimer();
     opened.current += 1;
     root.current = got.root;
     crlf.current = usesCrlf(text);
     // Disk text as the editor holds it (LF). A draft for this path from a prior
     // session comes back as the open text when it differs.
     const disk = EditorState.create({ doc: text }).doc.toString();
+    // A draft is only for this file in this project. One made before the file
+    // changed on disk waits for the person to choose.
     const draft = readEditorDraft();
-    const restore = draft && draft.path === file && draft.text !== disk ? draft.text : null;
+    const mine = draft && draft.path === file && draft.root === got.root && draft.text !== disk ? draft : null;
+    const restore = mine && mine.saved === disk ? mine.text : null;
     const state = EditorState.create({
       doc: restore ?? text,
       extensions: [
@@ -292,7 +339,10 @@ export default function CodeEditor({
         ]),
         EditorView.contentAttributes.of({ "aria-label": `Text of ${file}` }),
         EditorView.updateListener.of((u) => {
-          if (u.docChanged) setDirty(u.state.doc.toString() !== saved.current);
+          if (!u.docChanged) return;
+          setDirty(u.state.doc.toString() !== saved.current);
+          setStaleDraft(null);
+          queueDraft(file);
         }),
         ...language,
       ],
@@ -307,8 +357,21 @@ export default function CodeEditor({
       return next.length > MAX_OPEN_TABS ? next.slice(next.length - MAX_OPEN_TABS) : next;
     });
     setDirty(restore !== null);
+    setStaleDraft(mine !== null && restore === null ? mine : null);
     if (restore !== null) setNote(EDITOR_DRAFT_RESTORED);
-  }, []);
+  }, [dropDraftTimer, queueDraft]);
+
+  function keepDraft() {
+    const cm = view.current;
+    if (!cm || staleDraft === null) return;
+    cm.dispatch({ changes: { from: 0, to: cm.state.doc.length, insert: staleDraft.text } });
+    setNote(EDITOR_DRAFT_RESTORED);
+  }
+
+  function takeDiskFile() {
+    clearEditorDraft();
+    setStaleDraft(null);
+  }
 
   /** `discard` is true when the person chose to throw the open file's edits
    * away. True when the file is now on screen. */
@@ -523,14 +586,10 @@ export default function CodeEditor({
     saveRef.current = () => void save();
   });
 
-  // Shared dirty flag for the window-close prompt, and a localStorage draft for restart.
+  // Shared dirty flag for the window-close prompt.
   useEffect(() => {
     setEditorDirty(dirty, dirty ? path : null);
-    if (dirty && path) {
-      const text = docText();
-      if (text !== null) writeEditorDraft({ path, text, saved: saved.current, root: root.current });
-    }
-  }, [dirty, path, docText]);
+  }, [dirty, path]);
 
   /** Throw the open file's edits away: the text goes back to what is on disk. */
   function dropEdits() {
@@ -540,6 +599,7 @@ export default function CodeEditor({
     else if (stash.current) {
       stash.current = stash.current.update({ changes: { ...back, to: stash.current.doc.length } }).state;
     }
+    dropDraftTimer();
     setDirty(false);
     clearEditorDraft();
     setEditorDirty(false, null);
@@ -821,6 +881,22 @@ export default function CodeEditor({
                 )}
                 <button ref={keep} type="button" className="quiet" onClick={() => setPending(null)}>
                   Keep editing
+                </button>
+              </div>
+            </div>
+          )}
+          {staleDraft !== null && (
+            <div className="card confirm-window" role="group" aria-label={EDITOR_DRAFT_STALE}>
+              <p>
+                {EDITOR_DRAFT_STALE} The edits to {staleDraft.path} that weren't saved last time were made to an older
+                copy of it.
+              </p>
+              <div className="card-buttons">
+                <button type="button" onClick={keepDraft}>
+                  Keep my edits
+                </button>
+                <button type="button" className="quiet" onClick={takeDiskFile}>
+                  Use the file on disk
                 </button>
               </div>
             </div>

@@ -21,7 +21,9 @@ vi.mock("./features/clipboard/copyText", () => clipboard);
 
 import CodeEditor, {
   EDITOR_DISCARD,
+  DRAFT_DELAY_MS,
   EDITOR_DRAFT_RESTORED,
+  EDITOR_DRAFT_STALE,
   EDITOR_EMPTY,
   FILE_PAGE_SIZE,
   languageFor,
@@ -32,6 +34,7 @@ import {
   clearEditorDraft,
   editorCloseHandlers,
   isEditorDirty,
+  readEditorDraft,
   resetEditorDirtyForTests,
   writeEditorDraft,
 } from "./features/code/editorDirty";
@@ -223,6 +226,68 @@ describe("Code tab → Editor", () => {
     expect(screen.getByText("· unsaved")).toBeInTheDocument();
     expect(screen.getByRole("status")).toHaveTextContent(EDITOR_DRAFT_RESTORED);
     expect(isEditorDirty()).toBe(true);
+  });
+
+  it("keeps the newest text as the draft once typing pauses, not the first keystroke", async () => {
+    render(<CodeEditor />);
+    await userEvent.click(await screen.findByRole("tab", { name: "README.md" }));
+    await waitFor(() => expect(editorText()).toBe("# Demo"));
+    vi.useFakeTimers();
+    try {
+      const view = editorView();
+      act(() => view.dispatch({ changes: { from: 0, insert: "a" } }));
+      act(() => view.dispatch({ changes: { from: 1, insert: "b" } }));
+      act(() => view.dispatch({ changes: { from: 2, insert: "c" } }));
+      expect(readEditorDraft()).toBeNull();
+      act(() => vi.advanceTimersByTime(DRAFT_DELAY_MS + 100));
+      expect(readEditorDraft()).toEqual({ path: "README.md", text: "abc# Demo\n", saved: "# Demo\n", root: DEMO });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("never restores another project's draft into a file with the same path", async () => {
+    writeEditorDraft({ path: "README.md", text: "Other project\n", saved: "# Demo\n", root: "/home/user/other" });
+    render(<CodeEditor />);
+    await userEvent.click(await screen.findByRole("tab", { name: "README.md" }));
+    await waitFor(() => expect(editorText()).toBe("# Demo"));
+    expect(screen.queryByText("· unsaved")).not.toBeInTheDocument();
+    expect(screen.queryByText(EDITOR_DRAFT_RESTORED)).not.toBeInTheDocument();
+    expect(isEditorDirty()).toBe(false);
+    pressSave();
+    await settle();
+    expect(api.codeFileWrite).not.toHaveBeenCalled();
+    expect(readEditorDraft()?.root).toBe("/home/user/other");
+  });
+
+  it("asks before bringing back a draft made before the file changed on disk", async () => {
+    writeEditorDraft({ path: "README.md", text: "Old draft\n", saved: "# Old\n", root: DEMO });
+    render(<CodeEditor />);
+    await userEvent.click(await screen.findByRole("tab", { name: "README.md" }));
+    await waitFor(() => expect(editorText()).toBe("# Demo"));
+    const ask = screen.getByRole("group", { name: EDITOR_DRAFT_STALE });
+    expect(isEditorDirty()).toBe(false);
+    expect(readEditorDraft()?.text).toBe("Old draft\n");
+
+    await userEvent.click(within(ask).getByRole("button", { name: "Use the file on disk" }));
+    expect(readEditorDraft()).toBeNull();
+    expect(screen.queryByRole("group", { name: EDITOR_DRAFT_STALE })).toBeNull();
+    expect(editorText()).toBe("# Demo");
+  });
+
+  it("Keep my edits brings an older draft back as unsaved text over the newer file", async () => {
+    writeEditorDraft({ path: "README.md", text: "Old draft\n", saved: "# Old\n", root: DEMO });
+    render(<CodeEditor />);
+    await userEvent.click(await screen.findByRole("tab", { name: "README.md" }));
+    await waitFor(() => expect(editorText()).toBe("# Demo"));
+    await userEvent.click(
+      within(screen.getByRole("group", { name: EDITOR_DRAFT_STALE })).getByRole("button", { name: "Keep my edits" }),
+    );
+    expect(editorText()).toBe("Old draft");
+    expect(await screen.findByText("· unsaved")).toBeInTheDocument();
+    expect(screen.queryByRole("group", { name: EDITOR_DRAFT_STALE })).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(api.codeFileWrite).toHaveBeenCalledWith("README.md", "Old draft\n", DEMO));
   });
 
   it("asks before throwing away unsaved edits when another file is picked", async () => {
