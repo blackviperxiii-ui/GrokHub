@@ -1,0 +1,1 @@
+- Updated Code tab's "Ask the agent to review" action to immediately send the review prompt for the active diff range while displaying a concise label in chat instead of dumping the raw JSON schema into the composer, and surfaced Resume checkpoint errors in the Code agent header instead of failing silently.

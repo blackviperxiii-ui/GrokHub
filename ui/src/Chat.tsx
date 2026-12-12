@@ -107,7 +107,13 @@ import { Orb, orbFor, orbLabel } from "./Orb";
 import { activityOf, useNyx } from "./nyx";
 import { PRODUCT_NAME } from "./brand";
 import { isShellLine, isSlashCommand, SlashMenu, useSlashHits } from "./SlashMenu";
+import { codeReviewShownOf } from "./codeReview";
 import { shownText } from "./shellLine";
+
+/** What the chat displays in a user bubble: concise label for shell lines and code reviews. */
+function displayPromptText(text: string): string {
+  return codeReviewShownOf(text) ?? shownText(text);
+}
 import {
   acceptSuggestion,
   cursorAtEnd,
@@ -310,6 +316,9 @@ export interface Prefill {
   /** Send it as a chat message instead of filling the box (the Command
    * line's run); a running reply takes it at its next step. */
   send?: boolean;
+  /** Shorter line shown in chat when `send` is true and `text` carries extra
+   * instructions for the model. */
+  shown?: string;
 }
 
 const PLACEHOLDER = `Message ${PRODUCT_NAME}`;
@@ -380,10 +389,12 @@ export function itemsFrom(transcript: Transcript): Item[] {
   return transcript.lines.flatMap((line): Item[] => {
     if (hideHarnessLine(line.role, line.text)) return [];
     if (line.role === "user") {
+      const display = displayPromptText(line.text);
       return [
         {
           kind: "user",
-          text: line.text,
+          text: display,
+          ...(display !== line.text ? { sent: line.text } : {}),
           ...(line.id ? { msgId: line.id } : {}),
           ...(line.replyTo ? { replyTo: line.replyTo } : {}),
           ...(line.reactions?.length ? { reactions: line.reactions } : {}),
@@ -2303,15 +2314,22 @@ function ChatInner({
    * shows in the chat as sent; it never waits behind it. A reply that ended
    * before the words reached it, or one running in another chat, takes them
    * as the next message instead. */
-  async function steerIn(text: string) {
+  async function steerIn(text: string, shown?: string) {
+    const display = shown ?? displayPromptText(text);
+    const label = display !== text ? display : undefined;
     const here = conversationId;
     const took = busyHere ? await Promise.resolve(steerChat(here, text)).catch(() => false) : false;
     if (took) {
-      if (openNow.current === here) setItems((now) => [...now, { kind: "user", text, steered: true }]);
+      if (openNow.current === here) {
+        setItems((now) => [
+          ...now,
+          { kind: "user", text: label ?? text, ...(label ? { sent: text } : {}), steered: true },
+        ]);
+      }
       return;
     }
     if (busyRef.current) afterReply.current = [...afterReply.current, text];
-    else setNextUp((now) => ({ text, n: (now?.n ?? 0) + 1 }));
+    else setNextUp((now) => ({ text, n: (now?.n ?? 0) + 1, ...(label ? { shown: label } : {}) }));
   }
 
   /** Leaving the open chat for `to`: the box's words stay with the chat
@@ -2507,10 +2525,10 @@ function ChatInner({
       touched.current = true;
       if (busyRef.current) {
         backUntyped.current.set(next.text, [next.text]);
-        void steerIn(next.text);
+        void steerIn(next.text, next.shown);
       } else {
         // The Command page's line shows as typed, as `/sh` does.
-        const shown = shownText(next.text);
+        const shown = next.shown ?? displayPromptText(next.text);
         setNextUp((now) => ({
           text: next.text,
           n: (now?.n ?? 0) + 1,
@@ -3142,11 +3160,13 @@ function ChatInner({
       return;
     }
     const activeReply = quote ?? null;
-    const said = [shown ?? text, ...files.map((f) => f.label)].filter(Boolean).join("\n");
+    const display = shown ?? displayPromptText(text);
+    const label = display !== text ? display : undefined;
+    const said = [label ?? text, ...files.map((f) => f.label)].filter(Boolean).join("\n");
     if (!again) {
       setItems((now) => [
         ...now,
-        shown
+        label
           ? { kind: "user", text: said, sent: text, ...(activeReply ? { replyTo: activeReply } : {}) }
           : { kind: "user", text: said, ...(activeReply ? { replyTo: activeReply } : {}) },
       ]);
