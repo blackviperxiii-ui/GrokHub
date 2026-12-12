@@ -77,6 +77,7 @@ import { useDeveloperSettings } from "./features/fleet/useDeveloperSettings";
 import { PageShell } from "./LayoutPrimitives";
 import { StatusLine, useNote } from "./ui";
 import { PageBoundary } from "./features/page-boundary/PageBoundary";
+import { isMac, keyLabel } from "./features/rail/keyLabel";
 
 export const DESKTOP_NOTE =
   `${PRODUCT_NAME} can see your screen, click and type. A step it can't undo is refused; sending, paying and passwords stay on their rails. Nothing waits for your OK.`;
@@ -91,11 +92,25 @@ export const HALT_KEYS_NOTE =
   "Halt stops desktop control and every reply: the Halt button, Ctrl+Alt+H in this window, the tray's Halt, or Super+Shift+Esc from any app.";
 export const HALT_KEYS_LOCAL =
   "Super+Shift+Esc isn't available here (another app holds it, or this desktop has no system-wide keys). Ctrl+Alt+H, the button and the tray still halt.";
+
+/** Halt global-shortcut note using the current platform's Super/Cmd key name while keeping Control for Ctrl+Alt+H. */
+export function haltKeysNote(): string {
+  return `Halt stops desktop control and every reply: the Halt button, ${keyLabel("Ctrl+Alt+H", { literal: true })} in this window, the tray's Halt, or ${keyLabel("Super+Shift+Esc")} from any app.`;
+}
+
+export function haltKeysLocal(): string {
+  return `${keyLabel("Super+Shift+Esc")} isn't available here (another app holds it, or this desktop has no system-wide keys). ${keyLabel("Ctrl+Alt+H", { literal: true })}, the button and the tray still halt.`;
+}
+
 /** The summon hotkey (os_extras::SUMMON_HOTKEY), as this keyboard spells it. */
 export const SUMMON_KEYS =
   typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.userAgent)
     ? "⌘+Shift+Space"
     : "Ctrl+Shift+Space";
+
+export function summonKeys(): string {
+  return isMac() ? "⌘+Shift+Space" : "Ctrl+Shift+Space";
+}
 
 /** `goTo`: a section the command palette picked. A new `n` opens it. */
 export function Settings({
@@ -643,7 +658,7 @@ export function Settings({
           Let {PRODUCT_NAME} control the desktop
         </Toggle>
         {settings?.desktopControl && <p className="note warn">{DESKTOP_NOTE}</p>}
-        {globalHalt !== null && <p className="note">{globalHalt ? HALT_KEYS_NOTE : HALT_KEYS_LOCAL}</p>}
+        {globalHalt !== null && <p className="note">{globalHalt ? haltKeysNote() : haltKeysLocal()}</p>}
         {settings?.desktopControl && <BotDesktop />}
         <BrowserAttach />
         {onThisComputer}
@@ -696,7 +711,7 @@ export function Settings({
             checked={loaded.summonHotkey}
             onChange={(on) => void flip(() => setSummonHotkey(on), "Summon hotkey saved")}
           >
-            Bring up {PRODUCT_NAME} from anywhere with {SUMMON_KEYS}
+            Bring up {PRODUCT_NAME} from anywhere with {summonKeys()}
           </Toggle>
         )}
         {caps.notifications && (

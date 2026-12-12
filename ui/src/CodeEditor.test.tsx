@@ -1152,6 +1152,35 @@ describe("Code tab → Editor", () => {
     expect(screen.queryByRole("dialog", { name: "Quick open" })).toBeNull();
   });
 
+  it("labels Quick open with ⌘P on a Mac user agent and Ctrl+P on Windows", async () => {
+    const macSpy = vi.spyOn(navigator, "userAgent", "get").mockReturnValue(
+      "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)",
+    );
+    const { unmount } = render(<CodeEditor active />);
+    try {
+      expect(await screen.findByRole("button", { name: "Quick open" })).toHaveAttribute(
+        "title",
+        "Quick open (⌘P)",
+      );
+    } finally {
+      unmount();
+      macSpy.mockRestore();
+    }
+
+    const winSpy = vi.spyOn(navigator, "userAgent", "get").mockReturnValue(
+      "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+    );
+    try {
+      render(<CodeEditor active />);
+      expect(await screen.findByRole("button", { name: "Quick open" })).toHaveAttribute(
+        "title",
+        "Quick open (Ctrl+P)",
+      );
+    } finally {
+      winSpy.mockRestore();
+    }
+  });
+
   it("tracks open file tabs, supports Revert, and guards closing a dirty tab", async () => {
     render(<CodeEditor />);
     await userEvent.click(await screen.findByRole("tab", { name: "README.md" }));

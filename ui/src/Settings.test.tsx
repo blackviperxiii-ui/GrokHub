@@ -352,6 +352,22 @@ describe("Settings", () => {
     expect(screen.queryByText(HALT_KEYS_NOTE)).toBeNull();
   });
 
+  it("formats Halt's global hotkey as ⌘+Shift+Esc on a Mac while keeping Ctrl+Alt+H", async () => {
+    const spy = vi.spyOn(navigator, "userAgent", "get").mockReturnValue(
+      "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)",
+    );
+    try {
+      render(<Settings caps={DESKTOP} />);
+      expect(
+        await screen.findByText(
+          "Halt stops desktop control and every reply: the Halt button, Ctrl+Alt+H in this window, the tray's Halt, or ⌘+Shift+Esc from any app.",
+        ),
+      ).toBeInTheDocument();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it("a phone has no Halt keys note", async () => {
     api.getHaltKeys.mockClear();
     render(<Settings caps={PHONE} />);
