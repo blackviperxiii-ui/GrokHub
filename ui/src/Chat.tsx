@@ -296,6 +296,13 @@ function withLines(draft: string, texts: readonly string[]): string {
   return draft.trim() ? `${draft.trimEnd()}\n\n${back}` : back;
 }
 
+/** What of the box the person typed: `box` less what the window put in it. */
+function typedPart(box: string, untyped: readonly string[]): string {
+  let rest = box;
+  for (const text of untyped) rest = rest.replace(text, "");
+  return rest.trim();
+}
+
 export interface Prefill {
   text: string;
   n: number;
@@ -1782,8 +1789,8 @@ const MemoLogItemRow = memo(function MemoLogItemRow({
 });
 
 /** `prefill`: text another page put in the box (Pulse's Run, Journal's To
- * mission). A new `n` replaces the draft; nothing is sent until the person
- * sends it. With `conversationId` the chat moves to that conversation first,
+ * mission). A new `n` fills the box, under what the person typed; nothing
+ * is sent until the person sends it. With `conversationId` the chat moves to that conversation first,
  * like Start over, unless it is already there. `active`: the Chat tab is
  * showing, so the approvals chips read Settings again. `remote`: the web app,
  * where the approvals stay the computer's. Finished automation runs go to the
@@ -1918,6 +1925,15 @@ function ChatInner({
    * (`send_chat`'s `untyped`). A stale one only keeps a reference to the
    * same thing unread. */
   const boxUntyped = useRef<string[]>([]);
+  /** The box belongs to the chat it was typed in: what was in it when the
+   * person left a chat, by chat, back in the box when they return. */
+  const parked = useRef(new Map<string, { text: string; untyped: string[] }>());
+  const draftNow = useRef(draft);
+  const convNow = useRef(conversationId);
+  useLayoutEffect(() => {
+    draftNow.current = draft;
+    convNow.current = conversationId;
+  }, [draft, conversationId]);
   /** The same, by message, once a message leaves the box: to steer in, as
    * a side question, as a slash line's text. */
   const untypedOf = useRef(new Map<string, string[]>());
@@ -2278,7 +2294,8 @@ function ChatInner({
     if (waiting.length > 0) {
       afterReply.current = [];
       untypedBack(waiting);
-      setDraft((now) => withLines(now, waiting));
+      draftNow.current = withLines(draftNow.current, waiting);
+      setDraft(draftNow.current);
     }
   }
 
@@ -2297,13 +2314,36 @@ function ChatInner({
     else setNextUp((now) => ({ text, n: (now?.n ?? 0) + 1 }));
   }
 
+  /** Leaving the open chat for `to`: the box's words stay with the chat
+   * they were typed in, and `to`'s own come back. True when words the
+   * person typed were kept behind. */
+  function moveBox(to: string): boolean {
+    const from = convNow.current;
+    if (to === from) return false;
+    convNow.current = to;
+    const text = draftNow.current;
+    const untyped = boxUntyped.current;
+    if (text.trim()) parked.current.set(from, { text, untyped });
+    else parked.current.delete(from);
+    const back = parked.current.get(to);
+    parked.current.delete(to);
+    draftNow.current = back?.text ?? "";
+    boxUntyped.current = back ? [...back.untyped] : [];
+    setDraft(draftNow.current);
+    return typedPart(text, untyped) !== "";
+  }
+
+  const keptNote = `Your typed message is kept in the previous ${embedded ? "session" : "chat"}`;
+
   function startFresh(scratch = false) {
     const nextId = newConversationId(scratch);
     openAfter.current = null;
     opening.current += 1;
     openNow.current = nextId;
+    const kept = moveBox(nextId);
     heldBackToBox();
     leaveSides();
+    if (kept) setAck(keptNote);
     touched.current = true;
     setGoalAsk(null);
     setItems([]);
@@ -2312,10 +2352,15 @@ function ChatInner({
     setConversationId(nextId);
   }
 
-  function show(transcript: Transcript) {
+  /** `keepBox`: the chat open at the last close coming back on mount keeps
+   * whatever is already in the box. */
+  function show(transcript: Transcript, keepBox = false) {
     openAfter.current = null;
     openNow.current = transcript.id;
+    if (keepBox) convNow.current = transcript.id;
+    const kept = moveBox(transcript.id);
     leaveSides();
+    if (kept) setAck(keptNote);
     setGoalAsk(null);
     setConversationId(transcript.id);
     setItems(itemsFrom(transcript));
@@ -2326,13 +2371,13 @@ function ChatInner({
   /** Clear on Main hands back an empty Main: like a new chat, the old
    * chat's waiting messages go back in the box. */
   function showClearedMain(fresh: Transcript) {
-    heldBackToBox();
     show(fresh);
+    heldBackToBox();
   }
 
   // The saved chat shows only if nothing was typed or picked meanwhile.
   const restoreLast = useEffectEvent((last: Transcript | null) => {
-    if (last && !touched.current) show(last);
+    if (last && !touched.current) show(last, true);
   });
 
   useEffect(() => {
@@ -2448,7 +2493,9 @@ function ChatInner({
       }
       touched.current = true;
       closeChat(conversationId).catch(() => {});
+      const kept = moveBox(to);
       leaveSides();
+      if (kept) setAck(keptNote);
       setGoalAsk(null);
       setItems([]);
       setEarlier(0);
@@ -2473,11 +2520,16 @@ function ChatInner({
       }
       return;
     }
-    // Opening the chat that is already open brings no text: keep what is
-    // typed. Text a page puts in the box (a Pulse card's offer, a card's
-    // work prompt) isn't the person's.
-    if (switched || next.text) boxUntyped.current = next.text ? [next.text] : [];
-    setDraft((now) => (switched || next.text ? next.text : now));
+    // Text a page puts in the box (a Pulse card's offer, a card's work
+    // prompt) isn't the person's: it replaces another such text, but goes
+    // under what the person typed, never over it.
+    if (!next.text) return;
+    const typed = typedPart(draftNow.current, boxUntyped.current) !== "";
+    // The same prompt again (a second click) is already in the box.
+    if (typed && boxUntyped.current.includes(next.text) && draftNow.current.includes(next.text)) return;
+    boxUntyped.current = typed ? [...boxUntyped.current, next.text] : [next.text];
+    draftNow.current = typed ? withLines(draftNow.current, [next.text]) : next.text;
+    setDraft(draftNow.current);
   });
   useEffect(() => {
     if (prefill) applyPrefill(prefill);
