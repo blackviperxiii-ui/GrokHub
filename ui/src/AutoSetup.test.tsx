@@ -1,4 +1,4 @@
-import { act as flush, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act as flush, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Act, AutoReply } from "./autoSetupApi";
@@ -297,6 +297,17 @@ describe("Settings pages", () => {
     expect(await screen.findByText("settings unavailable")).toBeVisible();
     await userEvent.click(screen.getByRole("button", { name: "Try again" }));
     expect(await screen.findByText("Nothing set yet.")).toBeVisible();
+    expect(mock.autoSetup).toHaveBeenCalledTimes(2);
+  });
+
+  it("shows an error card and retries when Appearance options fail to load in LookRows", async () => {
+    mock.autoSetup.mockRejectedValueOnce("appearance unavailable");
+    mock.autoSetup.mockResolvedValueOnce({ ...BASE, firstRun: false, textSize: 115 });
+    render(<LookRows />);
+    const alert = await screen.findByRole("alert", { name: "Appearance options error" });
+    expect(alert).toHaveTextContent("appearance unavailable");
+    await userEvent.click(within(alert).getByRole("button", { name: "Retry" }));
+    expect(await screen.findByRole("button", { name: "115%" })).toHaveAttribute("aria-pressed", "true");
     expect(mock.autoSetup).toHaveBeenCalledTimes(2);
   });
 });

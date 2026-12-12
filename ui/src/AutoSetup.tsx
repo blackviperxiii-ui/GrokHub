@@ -5,6 +5,7 @@ import { AutoNote, AWAY_MS, LOOK_MS, NOTE_MS, useAutoSetup } from "./features/fi
 import { CHECKING, FirstRun, helperLine, WELCOME } from "./features/first-run/FirstRun";
 import { PRODUCT_NAME } from "./brand";
 import { errorText } from "./errorText";
+import { ErrorCard } from "./features/page-boundary/ErrorCard";
 import { Toggle } from "./Toggle";
 
 export { AutoNote, AWAY_MS, CHECKING, FirstRun, helperLine, LOOK_MS, NOTE_MS, useAutoSetup, WELCOME };
@@ -114,7 +115,22 @@ export function LookRows() {
 
   useEffect(() => run({ act: "view" }), []);
 
-  if (!reply) return null;
+  if (!reply) {
+    return note ? (
+      <ErrorCard
+        message={note}
+        label="Appearance options error"
+        onRetry={() => {
+          setNote(null);
+          run({ act: "view" });
+        }}
+      />
+    ) : (
+      <p className="note" role="status" aria-busy="true">
+        Loading…
+      </p>
+    );
+  }
   return (
     <>
       <h2>Text size</h2>

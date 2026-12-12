@@ -1,5 +1,6 @@
 import { useEffect, useState, type MouseEvent } from "react";
 import { errorText } from "../../errorText";
+import { ErrorCard } from "../page-boundary/ErrorCard";
 import { listActionBackups, undoActionBackup, type ActionBackupRow } from "./backupsApi";
 
 /** Only genuine pointer clicks trigger one-click Undo. */
@@ -10,6 +11,8 @@ function pointer(e: MouseEvent) {
 /** Settings -> Behavior panel showing recent automatic backups with one-click Undo. */
 export function BackupsPanel() {
   const [rows, setRows] = useState<ActionBackupRow[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [attempt, setAttempt] = useState(0);
   const [status, setStatus] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
 
@@ -17,16 +20,18 @@ export function BackupsPanel() {
     let alive = true;
     listActionBackups().then(
       (list) => {
-        if (alive) setRows(list);
+        if (!alive) return;
+        setError(null);
+        setRows(list);
       },
-      () => {
-        if (alive) setRows([]);
+      (err) => {
+        if (alive) setError(errorText(err));
       },
     );
     return () => {
       alive = false;
     };
-  }, []);
+  }, [attempt]);
 
   async function undo(e: MouseEvent, actionId: string) {
     if (!pointer(e) || busyId !== null) return;
@@ -42,12 +47,24 @@ export function BackupsPanel() {
     }
   }
 
-  if (!rows) return null;
-
   return (
     <section className="backups-section" aria-label="Action backups">
       <h2>Action backups</h2>
-      {rows.length === 0 ? (
+      {error ? (
+        <ErrorCard
+          message={error}
+          label="Action backups error"
+          onRetry={() => {
+            setError(null);
+            setRows(null);
+            setAttempt((n) => n + 1);
+          }}
+        />
+      ) : !rows ? (
+        <p className="note" role="status" aria-busy="true">
+          Loading…
+        </p>
+      ) : rows.length === 0 ? (
         <p className="note">
           No automatic action backups yet. Reversible destructive actions create a snapshot here for one-click Undo.
         </p>
