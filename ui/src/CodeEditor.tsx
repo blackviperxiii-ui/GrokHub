@@ -274,8 +274,14 @@ export default function CodeEditor({
     const file = draftFile.current;
     dropDraftTimer();
     const text = docText();
-    if (file === null || text === null || text === saved.current) return;
-    writeEditorDraft({ path: file, text, saved: saved.current, root: root.current });
+    if (file === null || text === null) return;
+    if (text !== saved.current) {
+      writeEditorDraft({ path: file, text, saved: saved.current, root: root.current });
+      return;
+    }
+    // Edits undone back to the file leave nothing to keep.
+    const kept = readEditorDraft();
+    if (kept?.path === file && kept.root === root.current) clearEditorDraft();
   }, [docText, dropDraftTimer]);
   const queueDraft = useCallback(
     (file: string) => {

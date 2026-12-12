@@ -246,6 +246,36 @@ describe("Code tab → Editor", () => {
     }
   });
 
+  it("drops the kept draft once the edits are undone back to the file", async () => {
+    render(<CodeEditor />);
+    await userEvent.click(await screen.findByRole("tab", { name: "README.md" }));
+    await waitFor(() => expect(editorText()).toBe("# Demo"));
+    vi.useFakeTimers();
+    try {
+      const view = editorView();
+      act(() => view.dispatch({ changes: { from: 0, insert: "x" } }));
+      act(() => vi.advanceTimersByTime(DRAFT_DELAY_MS + 100));
+      expect(readEditorDraft()).toEqual({ path: "README.md", text: "x# Demo\n", saved: "# Demo\n", root: DEMO });
+      act(() => view.dispatch({ changes: { from: 0, to: 1, insert: "" } }));
+      act(() => vi.advanceTimersByTime(DRAFT_DELAY_MS + 100));
+      expect(readEditorDraft()).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps the draft at once when the window is closed before typing pauses", async () => {
+    render(<CodeEditor />);
+    await userEvent.click(await screen.findByRole("tab", { name: "README.md" }));
+    await waitFor(() => expect(editorText()).toBe("# Demo"));
+    act(() => editorView().dispatch({ changes: { from: 0, insert: "y" } }));
+    expect(readEditorDraft()).toBeNull();
+    act(() => {
+      window.dispatchEvent(new Event("pagehide"));
+    });
+    expect(readEditorDraft()).toEqual({ path: "README.md", text: "y# Demo\n", saved: "# Demo\n", root: DEMO });
+  });
+
   it("never restores another project's draft into a file with the same path", async () => {
     writeEditorDraft({ path: "README.md", text: "Other project\n", saved: "# Demo\n", root: "/home/user/other" });
     render(<CodeEditor />);
