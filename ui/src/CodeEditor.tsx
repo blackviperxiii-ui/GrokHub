@@ -12,6 +12,7 @@ import {
   clearEditorDraft,
   readEditorDraft,
   registerEditorCloseHandlers,
+  releaseEditorSource,
   setEditorDirty,
   writeEditorDraft,
 } from "./features/code/editorDirty";
@@ -440,15 +441,8 @@ export default function CodeEditor({
   }, [pending]);
 
   function revert() {
-    const cm = view.current;
-    if (!cm || path === null || saving) return;
-    cm.dispatch({
-      changes: { from: 0, to: cm.state.doc.length, insert: saved.current },
-    });
-    setDirty(false);
-    clearEditorDraft();
-    setEditorDirty(false, null);
-    setPending(null);
+    if (!view.current || path === null || saving) return;
+    dropEdits();
     setNote("Reverted unsaved edits.");
   }
 
@@ -538,19 +532,42 @@ export default function CodeEditor({
     }
   }, [dirty, path, docText]);
 
+  /** Throw the open file's edits away: the text goes back to what is on disk. */
+  function dropEdits() {
+    const back = { from: 0, to: 0, insert: saved.current };
+    const cm = view.current;
+    if (cm) cm.dispatch({ changes: { ...back, to: cm.state.doc.length } });
+    else if (stash.current) {
+      stash.current = stash.current.update({ changes: { ...back, to: stash.current.doc.length } }).state;
+    }
+    setDirty(false);
+    clearEditorDraft();
+    setEditorDirty(false, null);
+    setPending(null);
+  }
+
+  // The close prompt and a project change save or drop the edits through
+  // these, also while the Code page is hidden.
+  const closeNow = useRef({ save, dropEdits });
   useEffect(() => {
-    registerEditorCloseHandlers({
-      save: () => save(),
-      // The window is closing: drop the draft and the dirty mark. No need to
-      // rewrite the editor buffer.
-      discard: () => {
-        setDirty(false);
-        clearEditorDraft();
-        setEditorDirty(false, null);
-      },
-    });
-    return () => registerEditorCloseHandlers(null);
+    closeNow.current = { save, dropEdits };
   });
+  useEffect(() => {
+    const el = host.current;
+    const handlers = {
+      save: () => closeNow.current.save(),
+      discard: () => closeNow.current.dropEdits(),
+    };
+    registerEditorCloseHandlers(handlers);
+    return () => {
+      // A hidden page runs this too but keeps its edits and its element.
+      // Once the element has left the page the editor is gone, and an unsaved
+      // mark left behind would ask to save edits nothing can save.
+      setTimeout(() => {
+        if (!el?.isConnected) releaseEditorSource(handlers);
+      }, 0);
+    };
+  }, []);
 
   const entries = Array.isArray(listing?.entries) ? listing.entries : [];
   const shown = filterEntries(entries, filter);
