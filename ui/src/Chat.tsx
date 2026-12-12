@@ -2525,6 +2525,8 @@ function ChatInner({
     // under what the person typed, never over it.
     if (!next.text) return;
     const typed = typedPart(draftNow.current, boxUntyped.current) !== "";
+    // The same prompt again (a second click) is already in the box.
+    if (typed && boxUntyped.current.includes(next.text) && draftNow.current.includes(next.text)) return;
     boxUntyped.current = typed ? [...boxUntyped.current, next.text] : [next.text];
     draftNow.current = typed ? withLines(draftNow.current, [next.text]) : next.text;
     setDraft(draftNow.current);

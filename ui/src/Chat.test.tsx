@@ -1225,6 +1225,10 @@ describe("Chat", () => {
 
     rerender(<Chat onOpenSettings={() => {}} prefill={{ text: "Fix the failing tests", n: 1 }} />);
     expect(box).toHaveValue("half written\n\nFix the failing tests");
+
+    // A second click on the same page button doesn't add the prompt twice.
+    rerender(<Chat onOpenSettings={() => {}} prefill={{ text: "Fix the failing tests", n: 2 }} />);
+    expect(box).toHaveValue("half written\n\nFix the failing tests");
     expect(api.sendChat).not.toHaveBeenCalled();
   });
 
