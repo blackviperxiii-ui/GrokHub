@@ -1,6 +1,7 @@
 import { Activity, lazy, Suspense, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { errorText } from "./errorText";
 import { PageBoundary } from "./features/page-boundary/PageBoundary";
+import { keyLabel } from "./features/rail/keyLabel";
 import { markCodeTabOpened } from "./features/fleet/detectedTools";
 import { useDeveloperSettings } from "./features/fleet/useDeveloperSettings";
 import { startPoll } from "./features/poll/startPoll";
@@ -1201,7 +1202,7 @@ export function App() {
             type="button"
             className="palette-open"
             aria-label="Command"
-            title="Command palette (Ctrl+K)"
+            title={`Command palette (${keyLabel("Ctrl+K")})`}
             onPointerEnter={() => {
               void loadPaletteModule();
             }}
@@ -1212,7 +1213,7 @@ export function App() {
           >
             <span>Command</span>
             <kbd className="palette-key-hint" aria-hidden="true">
-              Ctrl+K
+              {keyLabel("Ctrl+K")}
             </kbd>
           </button>
           {drags && <WindowControls />}

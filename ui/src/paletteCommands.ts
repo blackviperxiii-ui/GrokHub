@@ -1,6 +1,7 @@
 // Ranking, fuzzy matching, and synonym helpers for the lazy Command Palette.
 import { matchSorter } from "match-sorter";
 import { type Capabilities, type QuickChip } from "./api";
+import { keyLabel } from "./features/rail/keyLabel";
 import {
   COMMANDS,
   COMPOSER_SLASH,
@@ -35,7 +36,7 @@ export interface PaletteExtras {
 export function commandRows(caps: Capabilities, state: CommandState): PaletteRow[] {
   return COMMANDS.filter((c) => state.runners[c.id] && c.shows(caps, state)).map((c) => ({
     label: c.labelOn?.(caps) ?? c.label,
-    keys: c.keys,
+    keys: c.keys ? keyLabel(c.keys, { literal: c.literalKeys }) : undefined,
     action: { kind: "command", id: c.id },
   }));
 }

@@ -29,6 +29,7 @@ import { folderCrumbs } from "./features/code/folderCrumbs";
 import { DiffView } from "./features/diff/DiffView";
 import { textDiff } from "./features/diff/textDiff";
 import QuickOpen from "./features/code/QuickOpen";
+import { keyLabel } from "./features/rail/keyLabel";
 import { useRovingTabs } from "./features/roving-tabs/useRovingTabs";
 import { useCardFocus } from "./ui";
 
@@ -768,7 +769,7 @@ export default function CodeEditor({
         <button
           type="button"
           className="quiet"
-          title="Quick open (Ctrl+P)"
+          title={`Quick open (${keyLabel("Ctrl+P")})`}
           onClick={() => setQuickOpen(true)}
         >
           Quick open

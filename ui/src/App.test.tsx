@@ -944,6 +944,27 @@ describe("App", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 
+  it("shows Mac ⌘K on the Command button and ⌘ shortcuts in the sheet on a Mac user agent", async () => {
+    const spy = vi.spyOn(navigator, "userAgent", "get").mockReturnValue(
+      "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)",
+    );
+    try {
+      api.getCapabilities.mockResolvedValue(DESKTOP);
+      render(<App />);
+      await screen.findByRole("button", { name: "Pulse" });
+      const cmdBtn = screen.getByRole("button", { name: "Command" });
+      expect(cmdBtn).toHaveAttribute("title", "Command palette (⌘K)");
+      expect(cmdBtn).toHaveTextContent("⌘K");
+      await userEvent.keyboard("{Meta>}/{/Meta}");
+      const sheet = screen.getByRole("dialog", { name: "Keyboard shortcuts" });
+      expect(within(sheet).getByRole("row", { name: "⌘N New chat" })).toBeInTheDocument();
+      expect(within(sheet).getByRole("row", { name: "Ctrl+Alt+H Halt" })).toBeInTheDocument();
+      await userEvent.keyboard("{Escape}");
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it("the palette's commands start a chat, sign in and show the keys", async () => {
     api.getCapabilities.mockResolvedValue(DESKTOP);
     render(<App />);

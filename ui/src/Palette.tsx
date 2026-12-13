@@ -11,6 +11,7 @@ import {
   type PaletteExtras,
   type SlashHit,
 } from "./paletteCommands";
+import { ariaKeyShortcuts, keyLabel } from "./features/rail/keyLabel";
 import {
   NO_SOURCES,
   railSections,
@@ -69,7 +70,7 @@ export function paletteRows(caps: Capabilities, query: string, extras: PaletteEx
   const pages: PaletteRow[] = pageViews(caps).map((view) => ({
     label: VIEW_LABELS[view],
     action: { kind: "view", view },
-    ...(view === "settings" ? { keys: SETTINGS_KEYS } : {}),
+    ...(view === "settings" ? { keys: keyLabel(SETTINGS_KEYS) } : {}),
   }));
   // The web app's Settings is one page on the desktop's terms.
   const devOpts = { showDeveloper: extras.showDeveloper };
@@ -105,9 +106,9 @@ function rowKey(row: PaletteRow): string {
   return row.action.kind === "chat" ? `chat:${row.action.id}` : row.label;
 }
 
-/** `Ctrl+Alt+H` as aria-keyshortcuts spells it. */
+/** Displayed key label as aria-keyshortcuts spells it. */
 function ariaKeys(keys: string): string {
-  return keys.replace(/\bCtrl\b/g, "Control");
+  return ariaKeyShortcuts(keys);
 }
 
 /** The list may take half the window, as in the stylesheet. */

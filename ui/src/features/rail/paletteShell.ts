@@ -5,6 +5,7 @@ import { slashHits, type Capabilities, type QuickChip } from "../../api";
 import { pageViews, type View } from "../views/viewRegistry";
 import { RAIL_SECTIONS, type RailPrefs, type RailSectionDef, type RailSectionId } from "../../railPrefs";
 import type { Section } from "../../sections";
+import { keyLabel } from "./keyLabel";
 
 export type { RailPrefs, RailSectionDef, RailSectionId, View };
 export { RAIL_SECTIONS };
@@ -28,6 +29,8 @@ interface Command {
   /** A label that depends on the platform, in place of `label`. */
   labelOn?: (caps: Capabilities) => string;
   keys?: string;
+  /** True when the handler requires physical Ctrl/Alt rather than Cmd on macOS. */
+  literalKeys?: boolean;
   /** Whether the row shows on this platform, in this state. */
   shows: (caps: Capabilities, state: CommandState) => boolean;
 }
@@ -41,6 +44,7 @@ export const COMMANDS: readonly Command[] = [
     id: "halt",
     label: "Halt",
     keys: "Ctrl+Alt+H",
+    literalKeys: true,
     shows: (caps) => caps.desktopControl && !caps.remote,
   },
   // The web app signs in on the computer, so it has no Sign in row.
@@ -135,17 +139,17 @@ export function shellKeys(
 ): { keys: string; action: string }[] {
   const state = { runners, signedOut: false };
   return [
-    { keys: "Ctrl+K", action: "Command palette" },
+    { keys: keyLabel("Ctrl+K"), action: "Command palette" },
     ...COMMANDS.flatMap((c) =>
       c.keys && runners[c.id] && c.shows(caps, state)
-        ? [{ keys: c.keys, action: c.id === "shortcuts" ? "This sheet" : c.label }]
+        ? [{ keys: keyLabel(c.keys, { literal: c.literalKeys }), action: c.id === "shortcuts" ? "This sheet" : c.label }]
         : [],
     ),
-    { keys: SETTINGS_KEYS, action: "Settings" },
+    { keys: keyLabel(SETTINGS_KEYS), action: "Settings" },
     // The chat's own keys, worded as nyx_core::shortcuts words them. The
     // web app has no chat tabs to archive.
-    { keys: "Ctrl+F", action: "Find in this chat (Enter next, Shift+Enter previous, Esc close)" },
-    ...(caps.remote ? [] : [{ keys: "Ctrl+Shift+A", action: "Archive or unarchive this chat" }]),
+    { keys: keyLabel("Ctrl+F"), action: "Find in this chat (Enter next, Shift+Enter previous, Esc close)" },
+    ...(caps.remote ? [] : [{ keys: keyLabel("Ctrl+Shift+A"), action: "Archive or unarchive this chat" }]),
     { keys: "Enter", action: "Send message" },
     { keys: "Shift+Enter", action: "New line" },
     { keys: "Esc", action: "Close the palette or this sheet" },

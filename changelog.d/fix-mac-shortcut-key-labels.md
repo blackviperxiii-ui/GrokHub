@@ -1,0 +1,1 @@
+- Added a platform-aware `keyLabel` / `ariaKeyShortcuts` helper so macOS displays `⌘` shortcuts (while keeping `Ctrl+Alt+H` as literal Control for Halt) across the shortcut sheet, command palette rows and `aria-keyshortcuts` (`Meta+...`), Command button, Quick open button, and Settings Halt notes.

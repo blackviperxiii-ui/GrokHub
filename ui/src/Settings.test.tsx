@@ -145,10 +145,11 @@ import {
   ABOUT_STACK,
   DESKTOP_NOTE,
   GENERAL_EMPTY,
-  HALT_KEYS_LOCAL,
-  HALT_KEYS_NOTE,
+  haltKeysLocal,
+  haltKeysNote,
   REMOTE_NOTE,
   Settings,
+  summonKeys,
 } from "./Settings";
 import { CATEGORY_LABELS, SECTION_LABELS, categoryOf, type Section } from "./sections";
 
@@ -342,21 +343,51 @@ describe("Settings", () => {
 
   it("General names the Halt keys, and says when Super+Shift+Esc isn't system-wide", async () => {
     const { unmount } = render(<Settings caps={DESKTOP} />);
-    expect(await screen.findByText(HALT_KEYS_NOTE)).toBeInTheDocument();
-    expect(screen.queryByText(HALT_KEYS_LOCAL)).toBeNull();
+    expect(await screen.findByText(haltKeysNote())).toBeInTheDocument();
+    expect(screen.queryByText(haltKeysLocal())).toBeNull();
     unmount();
 
     api.getHaltKeys.mockResolvedValueOnce({ global: false });
     render(<Settings caps={DESKTOP} />);
-    expect(await screen.findByText(HALT_KEYS_LOCAL)).toBeInTheDocument();
-    expect(screen.queryByText(HALT_KEYS_NOTE)).toBeNull();
+    expect(await screen.findByText(haltKeysLocal())).toBeInTheDocument();
+    expect(screen.queryByText(haltKeysNote())).toBeNull();
+  });
+
+  it("formats Halt's global hotkey, local fallback, and summon hotkey for macOS while keeping Ctrl+Alt+H", async () => {
+    const spy = vi.spyOn(navigator, "userAgent", "get").mockReturnValue(
+      "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)",
+    );
+    try {
+      expect(summonKeys()).toBe("⌘+Shift+Space");
+      expect(haltKeysLocal()).toBe(
+        "⌘+Shift+Esc isn't available here (another app holds it, or this desktop has no system-wide keys). Ctrl+Alt+H, the button and the tray still halt.",
+      );
+      const { unmount } = render(<Settings caps={{ ...DESKTOP, summonHotkey: true }} />);
+      expect(
+        await screen.findByText(
+          "Halt stops desktop control and every reply: the Halt button, Ctrl+Alt+H in this window, the tray's Halt, or ⌘+Shift+Esc from any app.",
+        ),
+      ).toBeInTheDocument();
+      expect(screen.getByText("Bring up Nyx Agent from anywhere with ⌘+Shift+Space")).toBeInTheDocument();
+      unmount();
+
+      api.getHaltKeys.mockResolvedValueOnce({ global: false });
+      render(<Settings caps={DESKTOP} />);
+      expect(
+        await screen.findByText(
+          "⌘+Shift+Esc isn't available here (another app holds it, or this desktop has no system-wide keys). Ctrl+Alt+H, the button and the tray still halt.",
+        ),
+      ).toBeInTheDocument();
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it("a phone has no Halt keys note", async () => {
     api.getHaltKeys.mockClear();
     render(<Settings caps={PHONE} />);
     await screen.findByText(GENERAL_EMPTY);
-    expect(screen.queryByText(HALT_KEYS_NOTE)).toBeNull();
+    expect(screen.queryByText(haltKeysNote())).toBeNull();
     expect(api.getHaltKeys).not.toHaveBeenCalled();
   });
 
