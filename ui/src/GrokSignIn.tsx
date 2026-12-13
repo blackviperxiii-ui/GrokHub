@@ -201,7 +201,7 @@ export function GrokSignIn({
         () => {},
       );
     } catch (err) {
-      fail(errorText(err));
+      fail(err);
     } finally {
       setBusy(false);
     }
@@ -218,7 +218,7 @@ export function GrokSignIn({
       await f.signOut();
       ok(f.signedOut);
     } catch (err) {
-      fail(errorText(err));
+      fail(err);
     }
   }
 
@@ -272,7 +272,7 @@ export function GrokSignIn({
               onClick={() =>
                 void Promise.resolve(
                   openExternal(code.verificationUriComplete ?? code.verificationUri),
-                ).catch((err) => fail(errorText(err)))
+                ).catch((err) => fail(err))
               }
             >
               Open x.ai

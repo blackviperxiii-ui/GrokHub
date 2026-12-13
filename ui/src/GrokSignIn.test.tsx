@@ -91,8 +91,11 @@ describe("Sign in with Grok", () => {
     render(<GrokSignIn signedIn={null} onChange={onChange} />);
     await userEvent.click(screen.getByRole("button", { name: "Sign in with Grok" }));
     expect(await screen.findByLabelText("Sign-in code")).toHaveTextContent("ABCD-EFGH");
+    expect(api.openExternal).toHaveBeenCalledTimes(1);
+    expect(api.openExternal).toHaveBeenLastCalledWith("https://accounts.x.ai/device");
     await userEvent.click(screen.getByRole("button", { name: "Open x.ai" }));
-    expect(api.openExternal).toHaveBeenCalledWith("https://accounts.x.ai/device");
+    expect(api.openExternal).toHaveBeenCalledTimes(2);
+    expect(api.openExternal).toHaveBeenLastCalledWith("https://accounts.x.ai/device");
     await act(async () => {
       await vi.advanceTimersByTimeAsync(2500);
     });
@@ -571,6 +574,9 @@ describe("Sign in with Grok", () => {
 
     await userEvent.click(screen.getByRole("button", { name: "Sign in with Grok" }));
     expect(await screen.findByLabelText("Sign-in code")).toHaveTextContent("ABCD-EFGH");
+    await Promise.resolve();
+    expect(screen.queryByText(/No browser configured/i)).toBeNull();
+    expect(screen.getByRole("status")).toHaveTextContent("Waiting for you to approve it on x.ai…");
     expect(screen.getByRole("button", { name: "Open x.ai" })).toBeEnabled();
     await userEvent.click(screen.getByRole("button", { name: "Open x.ai" }));
     expect(api.openExternal).toHaveBeenCalledTimes(2);
