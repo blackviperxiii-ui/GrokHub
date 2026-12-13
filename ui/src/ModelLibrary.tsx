@@ -19,6 +19,10 @@ import {
 import { errorText } from "./errorText";
 import { useRovingTabs } from "./features/roving-tabs/useRovingTabs";
 import { DownloadCancelBar } from "./Progress";
+import { PRODUCT_NAME } from "./brand";
+
+export const HF_NOTE = `Find more models that run on this PC. Each one comes as quantized files (GGUF): smaller files use less memory and lose a little quality. ${PRODUCT_NAME} picks which model to use, so a download joins Auto.`;
+export const HF_NO_FILES = `No model files here that ${PRODUCT_NAME} can run.`;
 
 function bucketLabel(bucket: LocalBucket): string {
   switch (bucket) {
@@ -468,80 +472,6 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
           )}
         </section>
       )}
-      <div className="hf-browse" aria-label="Search Hugging Face GGUF">
-        <p className="note">
-          Search Hugging Face for GGUF quants. Downloads join Auto only — there is no model picker
-          in chat.
-        </p>
-        <div className="hf-browse-search">
-          <input
-            type="search"
-            aria-label="Search Hugging Face for GGUF models"
-            placeholder="Search GGUF models"
-            value={hfQuery}
-            onChange={(e) => setHfQuery(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter") void searchHf();
-            }}
-          />
-          <button type="button" className="quiet" disabled={hfBusy} onClick={() => void searchHf()}>
-            Search
-          </button>
-        </div>
-        {hfHits.length > 0 && (
-          <ul aria-label="Hugging Face GGUF results">
-            {hfHits.map((hit) => (
-              <li key={hit.repo} className="local-library-row">
-                <p>{hit.repo}</p>
-                <p className="note">
-                  {hit.downloads.toLocaleString()} downloads
-                  {hit.gated ? " · gated" : ""}
-                </p>
-                <button
-                  type="button"
-                  className="quiet"
-                  disabled={hfBusy}
-                  onClick={() => void openHfRepo(hit.repo)}
-                >
-                  Show quants
-                </button>
-              </li>
-            ))}
-          </ul>
-        )}
-        {hfRepo && (
-          <div className="hf-browse-files" aria-label={`Quants in ${hfRepo}`}>
-            <h4>{hfRepo}</h4>
-            {hfFiles.length === 0 ? (
-              <p className="note">{hfBusy ? "Reading quants…" : "No servable GGUF files in this repo."}</p>
-            ) : (
-              <ul>
-                {hfFiles.map((file) => (
-                  <li key={file.paths.join("|")} className="local-library-row">
-                    <p>
-                      {file.label} · {file.size}{" "}
-                      <span className={`badge hf-fit-${file.fitKind}`}>{file.fit}</span>
-                    </p>
-                    <button
-                      type="button"
-                      className="quiet"
-                      disabled={hfBusy || file.fitKind === "no"}
-                      onClick={() => void downloadHf(hfRepo, file.paths)}
-                    >
-                      Download into Auto
-                    </button>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </div>
-        )}
-        {hfNote && (
-          <p className="note" role="status">
-            {hfNote}
-          </p>
-        )}
-      </div>
       <div
         className="local-library-tabs"
         role="tablist"
@@ -672,6 +602,81 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
           </ul>
         </section>
       )}
+      <details className="settings-advanced">
+        <summary>Advanced: more models from Hugging Face</summary>
+        <div className="hf-browse" aria-label="Search Hugging Face">
+          <p className="note">{HF_NOTE}</p>
+          <div className="hf-browse-search">
+            <input
+              type="search"
+              aria-label="Search Hugging Face for models"
+              placeholder="Search models"
+              value={hfQuery}
+              onChange={(e) => setHfQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") void searchHf();
+              }}
+            />
+            <button type="button" className="quiet" disabled={hfBusy} onClick={() => void searchHf()}>
+              Search
+            </button>
+          </div>
+          {hfHits.length > 0 && (
+            <ul aria-label="Hugging Face results">
+              {hfHits.map((hit) => (
+                <li key={hit.repo} className="local-library-row">
+                  <p>{hit.repo}</p>
+                  <p className="note">
+                    {hit.downloads.toLocaleString()} downloads
+                    {hit.gated ? " · gated" : ""}
+                  </p>
+                  <button
+                    type="button"
+                    className="quiet"
+                    disabled={hfBusy}
+                    onClick={() => void openHfRepo(hit.repo)}
+                  >
+                    Show files
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+          {hfRepo && (
+            <div className="hf-browse-files" aria-label={`Files in ${hfRepo}`}>
+              <h4>{hfRepo}</h4>
+              {hfFiles.length === 0 ? (
+                <p className="note">{hfBusy ? "Reading files…" : HF_NO_FILES}</p>
+              ) : (
+                <ul>
+                  {hfFiles.map((file) => (
+                    <li key={file.paths.join("|")} className="local-library-row">
+                      <p>
+                        {file.label} · {file.size}{" "}
+                        <span className={`badge hf-fit-${file.fitKind}`}>{file.fit}</span>
+                      </p>
+                      <button
+                        type="button"
+                        className="quiet"
+                        aria-label={`Download ${file.label}`}
+                        disabled={hfBusy || file.fitKind === "no"}
+                        onClick={() => void downloadHf(hfRepo, file.paths)}
+                      >
+                        Download
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
+          {hfNote && (
+            <p className="note" role="status">
+              {hfNote}
+            </p>
+          )}
+        </div>
+      </details>
       {status.message && !(lineupDone && view.everything) && (
         <p className="note" role="status">
           {status.message}
