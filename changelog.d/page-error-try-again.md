@@ -1,1 +1,0 @@
-- A page that crashes or fails to load now offers Try again, which reloads just that page so typed text on other pages stays. Reload everything is still there, with a note that it drops unsaved text elsewhere.

@@ -1,2 +1,0 @@
-- CI: document the beta merge gate (required Cursor checks and one approving review).
-- CI: add the hold-guard check, which fails while a PR into beta carries the hold label and reruns when labels change.

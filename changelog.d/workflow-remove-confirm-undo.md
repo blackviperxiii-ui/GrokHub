@@ -1,1 +1,0 @@
-- UI: ask for confirmation before removing or resetting a workflow and offer an inline Undo button that restores the exact removed template.

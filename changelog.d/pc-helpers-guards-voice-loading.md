@@ -1,1 +1,0 @@
-- UI: guard PC helpers switches/chips while saving, confirm before Forget my rhythm, and show a loading status in Voice routing.

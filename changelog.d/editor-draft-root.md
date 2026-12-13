@@ -1,1 +1,0 @@
-- Code editor: the unsaved-edits draft kept for a restart now holds the newest text instead of the first keystroke, is never restored into another project's file with the same name, and asks before bringing back edits made to an older copy of a file.

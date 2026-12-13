@@ -1,1 +1,0 @@
-- Fixed Settings Appearance (`LookRows`) returning nothing instead of an error card with Retry when initial `autoSetup` loading fails, and fixed Settings Behavior (`BackupsPanel`) showing a false empty state instead of an error card with Retry when `listActionBackups` fails.

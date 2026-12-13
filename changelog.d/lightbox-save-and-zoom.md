@@ -1,1 +1,0 @@
-- Lightbox: Download opens a Save dialog in the desktop app (WebKit ignored the download link) and says where the file went; wheel and trackpad zoom follow how far you scroll instead of jumping 50% per event, the page underneath no longer scrolls, and a clip is announced as a video.
