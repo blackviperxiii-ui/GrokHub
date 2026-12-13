@@ -534,6 +534,13 @@ pub fn gw2_remove_key(config_dir: &Path, now_ms: u64) -> Result<Gw2View, String>
 
 // --- ESO -------------------------------------------------------------------
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum GameActionKind {
+    Install,
+    Remove,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EsoView {
@@ -550,6 +557,7 @@ pub struct EsoServerRow {
     pub label: String,
     pub status: String,
     pub action: Option<String>,
+    pub action_kind: Option<GameActionKind>,
 }
 
 fn eso_status(state: &EsoAddonState, label: &str) -> String {
@@ -569,12 +577,21 @@ fn eso_status(state: &EsoAddonState, label: &str) -> String {
     }
 }
 
-fn eso_action(state: &EsoAddonState, label: &str) -> Option<String> {
+fn eso_action(state: &EsoAddonState, label: &str) -> (Option<String>, Option<GameActionKind>) {
     match state {
-        EsoAddonState::NotInstalled => Some(format!("Install ESO addon{label}")),
-        EsoAddonState::Outdated { .. } => Some(format!("Update ESO addon{label}")),
-        EsoAddonState::Current { .. } => Some(format!("Remove ESO addon{label}")),
-        EsoAddonState::Foreign => None,
+        EsoAddonState::NotInstalled => (
+            Some(format!("Install ESO addon{label}")),
+            Some(GameActionKind::Install),
+        ),
+        EsoAddonState::Outdated { .. } => (
+            Some(format!("Update ESO addon{label}")),
+            Some(GameActionKind::Install),
+        ),
+        EsoAddonState::Current { .. } => (
+            Some(format!("Remove ESO addon{label}")),
+            Some(GameActionKind::Remove),
+        ),
+        EsoAddonState::Foreign => (None, None),
     }
 }
 
@@ -591,12 +608,14 @@ pub fn eso_view_from(dirs: &[PathBuf]) -> EsoView {
         } else {
             String::new()
         };
+        let (action, action_kind) = eso_action(&state, &label);
         characters.extend(eso::read_characters(dir));
         servers.push(EsoServerRow {
             dir: dir.to_string_lossy().into_owned(),
             label: label.clone(),
             status: eso_status(&state, &label),
-            action: eso_action(&state, &label),
+            action,
+            action_kind,
         });
     }
     characters.sort_by_key(|c| std::cmp::Reverse(c.seen));
@@ -1225,6 +1244,7 @@ pub struct FactorioView {
     pub status: String,
     pub warning: Option<String>,
     pub action: Option<String>,
+    pub action_kind: Option<GameActionKind>,
     pub note: String,
     pub empty: Option<String>,
     pub user_dir: Option<String>,
@@ -1251,12 +1271,18 @@ fn factorio_status(state: &FactorioModState, latest: Option<&FactorioState>) -> 
     line
 }
 
-fn factorio_action(state: &FactorioModState) -> Option<&'static str> {
+fn factorio_action(state: &FactorioModState) -> (Option<&'static str>, Option<GameActionKind>) {
     match state {
-        FactorioModState::NotInstalled => Some("Install Factorio mod"),
-        FactorioModState::Outdated { .. } => Some("Update Factorio mod"),
-        FactorioModState::Current { .. } => Some("Remove Factorio mod"),
-        FactorioModState::Foreign => None,
+        FactorioModState::NotInstalled => {
+            (Some("Install Factorio mod"), Some(GameActionKind::Install))
+        }
+        FactorioModState::Outdated { .. } => {
+            (Some("Update Factorio mod"), Some(GameActionKind::Install))
+        }
+        FactorioModState::Current { .. } => {
+            (Some("Remove Factorio mod"), Some(GameActionKind::Remove))
+        }
+        FactorioModState::Foreign => (None, None),
     }
 }
 
@@ -1266,6 +1292,7 @@ pub fn factorio_view_from(user_dir: Option<&Path>) -> FactorioView {
             status: String::new(),
             warning: None,
             action: None,
+            action_kind: None,
             note: String::new(),
             empty: Some(
                 "Factorio hasn't written its user folder yet. Launch the game once, then come back."
@@ -1278,10 +1305,12 @@ pub fn factorio_view_from(user_dir: Option<&Path>) -> FactorioView {
     let _ = fmod::sync(&mods);
     let state = fmod::state(&mods);
     let latest = fstate::read(dir);
+    let (action, action_kind) = factorio_action(&state);
     FactorioView {
         status: factorio_status(&state, latest.as_ref()),
         warning: (!state.installed()).then(|| FACTORIO_WARNING.to_string()),
-        action: factorio_action(&state).map(str::to_string),
+        action: action.map(str::to_string),
+        action_kind,
         note: String::new(),
         empty: None,
         user_dir: Some(dir.to_string_lossy().into_owned()),

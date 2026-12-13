@@ -180,6 +180,7 @@ fn eso_install_remove_and_status() {
         empty.servers[0].action.as_deref(),
         Some("Install ESO addon")
     );
+    assert_eq!(empty.servers[0].action_kind, Some(GameActionKind::Install));
 
     eso::install(&server_dir).expect("install");
     let installed = eso_view_from(std::slice::from_ref(&server_dir));
@@ -187,6 +188,10 @@ fn eso_install_remove_and_status() {
     assert_eq!(
         installed.servers[0].action.as_deref(),
         Some("Remove ESO addon")
+    );
+    assert_eq!(
+        installed.servers[0].action_kind,
+        Some(GameActionKind::Remove)
     );
 
     eso::remove(&server_dir).expect("remove");
@@ -347,12 +352,14 @@ fn factorio_mod_install_and_status() {
     let empty = factorio_view_from(Some(&dir));
     assert_eq!(empty.status, "Factorio mod: not installed.");
     assert_eq!(empty.action.as_deref(), Some("Install Factorio mod"));
+    assert_eq!(empty.action_kind, Some(GameActionKind::Install));
     assert!(empty.warning.is_some());
 
     let installed = factorio_mod_action(&dir, true).expect("install");
     assert!(installed.status.contains("installed"));
     assert!(installed.note.starts_with("Installed."));
     assert_eq!(installed.action.as_deref(), Some("Remove Factorio mod"));
+    assert_eq!(installed.action_kind, Some(GameActionKind::Remove));
 
     let removed = factorio_mod_action(&dir, false).expect("remove");
     assert_eq!(removed.status, "Factorio mod: not installed.");
