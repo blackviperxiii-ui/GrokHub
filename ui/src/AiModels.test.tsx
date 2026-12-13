@@ -158,14 +158,14 @@ describe("AiModels", () => {
     expect(await screen.findByText(AUTO_NOTE)).toBeVisible();
     expect(AUTO_NOTE).toBe("Nyx Agent picks the model for you. Add your own provider only if you want to.");
     expect(screen.getByRole("listitem", { name: "openrouter" })).toBeVisible();
-    expect(screen.getByRole("button", { name: "Sign in with OpenRouter" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Sign in to OpenRouter again" })).toBeVisible();
     expect(screen.getByLabelText("Provider address")).toBeVisible();
     const details = screen.getByText("Advanced").closest("details") as HTMLDetailsElement;
     expect(details.open).toBe(false);
-    expect(screen.queryByRole("heading", { name: "Routing table" })).toBeNull();
-    expect(screen.queryByRole("heading", { name: "Web search" })).toBeNull();
-    expect(screen.queryByRole("combobox", { name: "Search order" })).toBeNull();
-    expect(screen.queryByRole("listitem", { name: "Grok (xAI)" })).toBeNull();
+    expect(screen.getByRole("heading", { name: "Routing table", hidden: true })).not.toBeVisible();
+    expect(screen.getByRole("heading", { name: "Web search", hidden: true })).not.toBeVisible();
+    expect(screen.getByRole("combobox", { name: "Search order", hidden: true })).not.toBeVisible();
+    expect(screen.getByRole("listitem", { name: "Grok (xAI)", hidden: true })).not.toBeVisible();
     expect(screen.getByText("model-a (low) · quality 83% · fast")).not.toBeVisible();
     expect(screen.getByText(WEB_SEARCH_NOTE)).not.toBeVisible();
     await openAdvanced();
@@ -222,7 +222,7 @@ describe("AiModels", () => {
     expect(keyField).toHaveValue("");
     expect(await screen.findByText("openrouter added, still off. Allow it so Auto can use its models.")).toBeVisible();
     const row = screen.getByRole("listitem", { name: "openrouter" });
-    expect(within(row).getByText("Not allowed yet")).toBeVisible();
+    expect(within(row).getByText("Off until you allow it.")).toBeVisible();
     expect(screen.getByLabelText("Provider address")).toHaveValue("");
     // The page never shows the key.
     expect(document.body).not.toHaveTextContent("test-key-aaaaaaaa");

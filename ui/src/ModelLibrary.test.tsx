@@ -501,7 +501,7 @@ describe("ModelLibrary", () => {
     const details = summary.closest("details") as HTMLDetailsElement;
     expect(details.open).toBe(false);
     expect(screen.getByText(HF_NOTE)).not.toBeVisible();
-    expect(screen.queryByRole("searchbox", { name: "Search Hugging Face for models" })).toBeNull();
+    expect(screen.getByRole("searchbox", { name: "Search Hugging Face for models", hidden: true })).not.toBeVisible();
     expect(screen.queryByText(/GGUF quants|Download into Auto/)).toBeNull();
     await userEvent.click(summary);
     expect(details.open).toBe(true);
