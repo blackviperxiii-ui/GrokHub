@@ -1,0 +1,1 @@
+- UI: Settings → AI models opens with "Nyx Agent picks the model for you", names each provider by its host with a plain On/Off line, and moves Web search, Benched models and the Routing table under a closed Advanced section; Download models moves Hugging Face search under Advanced with plain wording. Settings search opens Advanced when it jumps to a row inside it.

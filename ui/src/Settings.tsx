@@ -232,6 +232,8 @@ export function Settings({
       const target = findSettingRow(container, jumpTarget.text);
       if (!target) return false;
       clearHighlights();
+      // A hit inside a closed Advanced disclosure opens it, so the row can show and take focus.
+      for (let d = target.highlight.closest("details"); d; d = d.parentElement?.closest("details") ?? null) d.open = true;
       target.highlight.classList.add("setting-search-hit");
       target.highlight.setAttribute("data-search-hit", "true");
       const reduced = typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;

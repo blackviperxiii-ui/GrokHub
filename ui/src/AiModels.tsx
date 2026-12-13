@@ -19,7 +19,12 @@ import {
 import { copyText } from "./features/clipboard/copyText";
 import { ConfirmRow, StatusLine, useNote } from "./ui";
 import { ClaudePlanCard } from "./ClaudePlan";
+import { PRODUCT_NAME } from "./brand";
 
+export const AUTO_NOTE = `${PRODUCT_NAME} picks the model for you. Add your own provider only if you want to.`;
+export const ADD_NOTE = "Have an API key from another AI service? Paste the address its docs give for the API, then the key.";
+export const SEARCH_JUST_WORKS = "Web search works with no setup. Change it only if you run your own search server or have a search key.";
+export const SEARXNG_HIDDEN = "Web search can't use your SearXNG server. Open Advanced to fix it.";
 export const KEY_NOTE = "Add provider saves the key to your keyring. It is never shown again.";
 export const ALLOW_NOTE =
   "Allow sends your chats and memory to that provider until you revoke it in Settings → Permissions.";
@@ -73,12 +78,13 @@ function WebSearch({
   return (
     <>
       <h3>Web search</h3>
+      <p className="note">{SEARCH_JUST_WORKS}</p>
       <p className="note">{WEB_SEARCH_NOTE}</p>
       <div className="card-buttons">
         <label>
-          Search backend
+          Search order
           <select
-            aria-label="Search backend"
+            aria-label="Search order"
             value={search.backend}
             disabled={busy}
             onChange={(e) => {
@@ -184,7 +190,14 @@ function quality(q: number | null): string {
   return q === null ? "unscored" : `${Math.round(q * 100)}%`;
 }
 
-/** Settings → AI models: other providers, the routing table, spend limits. */
+/** Provider rows say on or off in words; the host stays named because Allow sends chats there. */
+function providerLine(p: AiModelsView["providers"][number]): string {
+  if (p.ready) return `On. Chats can go to ${p.dest}.`;
+  if (p.hasKey) return "Off until you allow it.";
+  return "Off. Its key is missing.";
+}
+
+/** Settings → AI models: providers up front; web search, benched models and routing under Advanced. */
 export function AiModels() {
   const [view, setView] = useState<AiModelsView | null>(null);
   const [baseUrl, setBaseUrl] = useState("");
@@ -358,6 +371,11 @@ export function AiModels() {
     <section className="ai-models" aria-label="AI models">
       <StatusLine note={note} />
       {view.locked && <p className="status status--error">{view.locked}</p>}
+      <p className="note">{AUTO_NOTE}</p>
+      <p className="note">{LOCAL_NOTE}</p>
+      {view.webSearch.backend === "searxng" && view.webSearch.searxngProblem && (
+        <p className="note warn">{SEARXNG_HIDDEN}</p>
+      )}
 
       <ClaudePlanCard />
 
@@ -373,12 +391,10 @@ export function AiModels() {
         {view.providers.map((p) => (
           <li key={p.id} className="card" aria-label={p.id}>
             <div className="card-head">
-              <div className="card-title">{p.id}</div>
-              <span className="badge">{p.state}</span>
+              <div className="card-title">{p.dest}</div>
+              <span className="badge">{p.ready ? "On" : "Off"}</span>
             </div>
-            <div className="card-status">
-              {p.kind} · {p.dest}
-            </div>
+            <div className="card-status">{providerLine(p)}</div>
             <div className="card-buttons">
               {p.hasKey && !p.ready && (
                 <button type="button" disabled={busy || signIn !== null} onClick={() => void run(() => allowAiProvider(p.id))}>
@@ -436,6 +452,7 @@ export function AiModels() {
           </button>
         </div>
       )}
+      <p className="note">{ADD_NOTE}</p>
       <form
         className="card-buttons"
         onSubmit={(e) => {
@@ -463,43 +480,45 @@ export function AiModels() {
         </button>
       </form>
 
-      <WebSearch search={view.webSearch} busy={busy} run={run} />
+      <details className="settings-advanced">
+        <summary>Advanced</summary>
+        <WebSearch search={view.webSearch} busy={busy} run={run} />
 
-      <h3>Benched models</h3>
-      <ul className="rows" aria-label="Benched models">
-        {view.benched.length === 0 && <li className="empty">{BENCHED_NONE}</li>}
-        {view.benched.map((b) => (
-          <li key={b.id} className="card" aria-label={b.label}>
-            <div className="card-title">{b.label}</div>
-            <div className="card-buttons">
-              <button type="button" className="quiet" disabled={busy} onClick={() => void run(() => unbenchAiModel(b.id))}>
-                Unbench
-              </button>
+        <h3>Benched models</h3>
+        <ul className="rows" aria-label="Benched models">
+          {view.benched.length === 0 && <li className="empty">{BENCHED_NONE}</li>}
+          {view.benched.map((b) => (
+            <li key={b.id} className="card" aria-label={b.label}>
+              <div className="card-title">{b.label}</div>
+              <div className="card-buttons">
+                <button type="button" className="quiet" disabled={busy} onClick={() => void run(() => unbenchAiModel(b.id))}>
+                  Unbench
+                </button>
+              </div>
+            </li>
+          ))}
+        </ul>
+
+        <h3>Routing table</h3>
+        {view.table.length === 0 ? (
+          <p className="empty">No routing table yet. It builds after the first few chats.</p>
+        ) : (
+          view.table.map((c) => (
+            <div key={c.class} className="card" aria-label={`${c.class} routing`}>
+              <div className="card-title">{c.class}</div>
+              <ol className="routing-list">
+                {c.rows.map((r) => (
+                  <li key={r.model}>
+                    {r.model}
+                    {r.effort ? ` (${r.effort})` : ""} · quality {quality(r.quality)}
+                    {r.why ? ` · ${r.why}` : ""}
+                  </li>
+                ))}
+              </ol>
             </div>
-          </li>
-        ))}
-      </ul>
-
-      <h3>Routing table</h3>
-      <p className="note">{LOCAL_NOTE}</p>
-      {view.table.length === 0 ? (
-        <p className="empty">No routing table yet. It builds after the first few chats.</p>
-      ) : (
-        view.table.map((c) => (
-          <div key={c.class} className="card" aria-label={`${c.class} routing`}>
-            <div className="card-title">{c.class}</div>
-            <ol className="routing-list">
-              {c.rows.map((r) => (
-                <li key={r.model}>
-                  {r.model}
-                  {r.effort ? ` (${r.effort})` : ""} · quality {quality(r.quality)}
-                  {r.why ? ` · ${r.why}` : ""}
-                </li>
-              ))}
-            </ol>
-          </div>
-        ))
-      )}
+          ))
+        )}
+      </details>
     </section>
   );
 }

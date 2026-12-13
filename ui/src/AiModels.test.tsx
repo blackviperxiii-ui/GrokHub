@@ -27,6 +27,8 @@ vi.mock("./api", () => api);
 
 import {
   AiModels,
+  ALLOW_NOTE,
+  AUTO_NOTE,
   BRAVE_SET,
   BRAVE_UNSET,
   LOCAL_NOTE,
@@ -35,6 +37,7 @@ import {
   OPENROUTER_STOPPED,
   OPENROUTER_WAIT,
   OPENROUTER_WEB_OPT_IN_NOTE,
+  SEARXNG_HIDDEN,
   SEARXNG_NOTE,
   WEB_SEARCH_NOTE,
 } from "./AiModels";
@@ -98,6 +101,15 @@ const ADDED: AiModelsView = {
   status: "openrouter added, still off. Allow it so Auto can use its models.",
 };
 
+/** Opens the page's Advanced disclosure and returns it. */
+async function openAdvanced(): Promise<HTMLDetailsElement> {
+  const summary = await screen.findByText("Advanced");
+  const details = summary.closest("details") as HTMLDetailsElement;
+  await userEvent.click(summary);
+  expect(details.open).toBe(true);
+  return details;
+}
+
 beforeEach(() => {
   vi.resetAllMocks();
   api.getAiModels.mockResolvedValue(EMPTY);
@@ -121,12 +133,79 @@ describe("AiModels", () => {
     expect(screen.getByRole("heading", { name: "Other AI providers" })).toBeVisible();
     expect(screen.queryByRole("heading", { name: "Spend limits" })).toBeNull();
     expect(screen.queryByRole("heading", { name: "Paid upgrades" })).toBeNull();
-    expect(screen.getByText("No routing table yet. It builds after the first few chats.")).toBeVisible();
     expect(screen.queryByLabelText("Weekly spend cap")).toBeNull();
     expect(screen.queryByLabelText("Price limit")).toBeNull();
+    await openAdvanced();
+    expect(screen.getByText("No routing table yet. It builds after the first few chats.")).toBeVisible();
     expect(screen.getByRole("heading", { name: "Benched models" })).toBeVisible();
     expect(screen.queryByRole("heading", { name: "Claude (your plan)" })).toBeNull();
     expect(screen.getAllByText("Claude (your plan)")).toHaveLength(1);
+  });
+
+  it("leads with Auto and keeps web search, benched models and routing closed under Advanced", async () => {
+    api.getAiModels.mockResolvedValue({
+      ...WITH_PROVIDER,
+      benched: [{ id: "grok", label: "Grok (xAI)", benchedAtMs: 123 }],
+      tableBuiltAt: 1,
+      table: [
+        {
+          class: "chat",
+          rows: [{ model: "model-a", effort: "low", quality: 0.83, estCostUsd: null, p50LatencyMs: null, why: "fast" }],
+        },
+      ],
+    });
+    render(<AiModels />);
+    expect(await screen.findByText(AUTO_NOTE)).toBeVisible();
+    expect(AUTO_NOTE).toBe("Nyx Agent picks the model for you. Add your own provider only if you want to.");
+    expect(screen.getByRole("listitem", { name: "openrouter" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Sign in with OpenRouter" })).toBeVisible();
+    expect(screen.getByLabelText("Provider address")).toBeVisible();
+    const details = screen.getByText("Advanced").closest("details") as HTMLDetailsElement;
+    expect(details.open).toBe(false);
+    expect(screen.queryByRole("heading", { name: "Routing table" })).toBeNull();
+    expect(screen.queryByRole("heading", { name: "Web search" })).toBeNull();
+    expect(screen.queryByRole("combobox", { name: "Search order" })).toBeNull();
+    expect(screen.queryByRole("listitem", { name: "Grok (xAI)" })).toBeNull();
+    expect(screen.getByText("model-a (low) · quality 83% · fast")).not.toBeVisible();
+    expect(screen.getByText(WEB_SEARCH_NOTE)).not.toBeVisible();
+    await openAdvanced();
+    expect(screen.getByRole("heading", { name: "Routing table" })).toBeVisible();
+    expect(screen.getByRole("combobox", { name: "Search order" })).toHaveValue("duckduckgo");
+    expect(screen.getByText("model-a (low) · quality 83% · fast")).toBeVisible();
+    expect(screen.getByRole("listitem", { name: "Grok (xAI)" })).toBeVisible();
+    expect(api.saveWebSearch).toHaveBeenCalledTimes(0);
+  });
+
+  it("names a provider by its host with a plain on or off line, not its kind or id", async () => {
+    api.getAiModels.mockResolvedValue({
+      ...EMPTY,
+      providers: [
+        WITH_PROVIDER.providers[0],
+        { ...WITH_PROVIDER.providers[0], id: "anthropic", kind: "Anthropic", dest: "api.anthropic.com", state: "Allowed", ready: true },
+        { ...WITH_PROVIDER.providers[0], id: "requesty", dest: "router.requesty.ai", hasKey: false, state: "No key", ready: false },
+      ],
+    });
+    render(<AiModels />);
+    const off = await screen.findByRole("listitem", { name: "openrouter" });
+    expect(within(off).getByText("openrouter.ai")).toBeVisible();
+    expect(within(off).getByText("Off")).toBeVisible();
+    expect(within(off).getByText("Off until you allow it.")).toBeVisible();
+    expect(within(off).queryByText(/OpenAI-compatible/)).toBeNull();
+    const on = screen.getByRole("listitem", { name: "anthropic" });
+    expect(within(on).getByText("On")).toBeVisible();
+    expect(within(on).getByText("On. Chats can go to api.anthropic.com.")).toBeVisible();
+    expect(within(on).queryByRole("button", { name: /^Allow/ })).toBeNull();
+    const noKey = screen.getByRole("listitem", { name: "requesty" });
+    expect(within(noKey).getByText("Off. Its key is missing.")).toBeVisible();
+    expect(within(noKey).queryByRole("button", { name: /^Allow/ })).toBeNull();
+  });
+
+  it("points to Advanced when a picked SearXNG server can't be used", async () => {
+    api.getAiModels.mockResolvedValue(
+      searching({ backend: "searxng", searxngUrl: "http://169.254.169.254", searxngProblem: "That address can't be a SearXNG server." }),
+    );
+    render(<AiModels />);
+    expect(await screen.findByText(SEARXNG_HIDDEN)).toBeVisible();
   });
 
   it("keeps the key field write-only, empties it as the key leaves and saves the provider at once", async () => {
@@ -171,10 +250,13 @@ describe("AiModels", () => {
     });
     render(<AiModels />);
     const row = await screen.findByRole("listitem", { name: "openrouter" });
-    expect(within(row).getByText("Not allowed yet")).toBeVisible();
+    expect(within(row).getByText("Off until you allow it.")).toBeVisible();
+    expect(screen.getByText(ALLOW_NOTE, { exact: false })).toBeVisible();
+    expect(ALLOW_NOTE).toBe("Allow sends your chats and memory to that provider until you revoke it in Settings → Permissions.");
     await userEvent.click(within(row).getByRole("button", { name: "Allow openrouter.ai" }));
+    expect(api.allowAiProvider).toHaveBeenCalledTimes(1);
     expect(api.allowAiProvider).toHaveBeenCalledWith("openrouter");
-    expect(await screen.findByText("Allowed")).toBeVisible();
+    expect(await screen.findByText("On. Chats can go to openrouter.ai.")).toBeVisible();
     expect(screen.getByText("Allowed. Revoke it in Settings → Permissions any time.")).toBeVisible();
     expect(screen.queryByRole("button", { name: "Deny" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Allow openrouter.ai" })).toBeNull();
@@ -204,6 +286,7 @@ describe("AiModels", () => {
       status: "Unbenched Grok (xAI). It is available to routing again.",
     });
     render(<AiModels />);
+    await openAdvanced();
     const row = await screen.findByRole("listitem", { name: "Grok (xAI)" });
     await userEvent.click(within(row).getByRole("button", { name: "Unbench" }));
     expect(api.unbenchAiModel).toHaveBeenCalledWith("grok");
@@ -225,6 +308,7 @@ describe("AiModels", () => {
       ],
     });
     render(<AiModels />);
+    await openAdvanced();
     expect(await screen.findByText("model-a (low) · quality 80% · fast")).toBeVisible();
     expect(screen.getByText("model-b · quality unscored")).toBeVisible();
   });
@@ -493,11 +577,12 @@ describe("AiModels", () => {
   describe("web search", () => {
     it("picks free DuckDuckGo Lite by default and shows no URL or key field", async () => {
       render(<AiModels />);
+      await openAdvanced();
       expect(await screen.findByText(WEB_SEARCH_NOTE)).toBeVisible();
       expect(WEB_SEARCH_NOTE).toBe(
         "Direct providers use their own built-in web search first (xAI Grok web/X search, Claude web search, OpenAI Responses search, and Gemini Google Search). OpenRouter and local models use this free keyless chain by default (DuckDuckGo, then Brave, Startpage, Mojeek, Bing, public SearXNG).",
       );
-      expect(screen.getByLabelText("Search backend")).toHaveValue("duckduckgo");
+      expect(screen.getByLabelText("Search order")).toHaveValue("duckduckgo");
       expect(screen.getByRole("option", { name: "DuckDuckGo Lite (free, no key)" })).toBeInTheDocument();
       expect(screen.queryByLabelText("SearXNG URL")).toBeNull();
       expect(screen.queryByLabelText("Brave API key")).toBeNull();
@@ -506,7 +591,8 @@ describe("AiModels", () => {
     it("saves SearXNG when picked and then shows its URL field", async () => {
       api.saveWebSearch.mockResolvedValue({ ...searching({ backend: "searxng" }), status: "Saved." });
       render(<AiModels />);
-      await userEvent.selectOptions(await screen.findByLabelText("Search backend"), "searxng");
+      await openAdvanced();
+      await userEvent.selectOptions(await screen.findByLabelText("Search order"), "searxng");
       expect(api.saveWebSearch).toHaveBeenCalledWith("searxng", "");
       expect(await screen.findByLabelText("SearXNG URL")).toHaveValue("");
       expect(screen.getByText(SEARXNG_NOTE)).toBeVisible();
@@ -520,6 +606,7 @@ describe("AiModels", () => {
         status: "Saved.",
       });
       render(<AiModels />);
+      await openAdvanced();
       const field = await screen.findByLabelText("SearXNG URL");
       expect(screen.getByRole("button", { name: "Save URL" })).toBeDisabled();
       await userEvent.type(field, "  https://searx.example  {Enter}");
@@ -532,6 +619,7 @@ describe("AiModels", () => {
       api.getAiModels.mockResolvedValue(searching({ backend: "searxng" }));
       api.saveWebSearch.mockRejectedValue("SearXNG URL must start with http:// or https://.");
       render(<AiModels />);
+      await openAdvanced();
       await userEvent.type(await screen.findByLabelText("SearXNG URL"), "searx.example");
       await userEvent.click(screen.getByRole("button", { name: "Save URL" }));
       expect(await screen.findByText("SearXNG URL must start with http:// or https://.")).toHaveClass("status--error");
@@ -549,7 +637,8 @@ describe("AiModels", () => {
         status: "Saved.",
       });
       render(<AiModels />);
-      await userEvent.selectOptions(await screen.findByLabelText("Search backend"), "searxng");
+      await openAdvanced();
+      await userEvent.selectOptions(await screen.findByLabelText("Search order"), "searxng");
       expect(api.saveWebSearch).toHaveBeenCalledWith("searxng", "http://169.254.169.254");
       expect(await screen.findByText("That address can't be a SearXNG server. Use its name or a plain IP address, like http://192.168.1.5:8888.")).toHaveClass("warn");
       expect(screen.getByLabelText("SearXNG URL")).toHaveValue("http://169.254.169.254");
@@ -562,11 +651,12 @@ describe("AiModels", () => {
         .mockResolvedValueOnce({ ...searching({ backend: "duckduckgo", braveKeySet: true }), status: "Saved." })
         .mockResolvedValueOnce({ ...searching({ backend: "brave", braveKeySet: true }), status: "Saved." });
       render(<AiModels />);
+      await openAdvanced();
       await userEvent.click(await screen.findByRole("button", { name: "Remove key" }));
       expect(screen.getByRole("group", { name: "Remove the Brave Search key?" })).toBeVisible();
-      await userEvent.selectOptions(screen.getByLabelText("Search backend"), "duckduckgo");
+      await userEvent.selectOptions(screen.getByLabelText("Search order"), "duckduckgo");
       await waitFor(() => expect(screen.queryByLabelText("Brave API key")).toBeNull());
-      await userEvent.selectOptions(screen.getByLabelText("Search backend"), "brave");
+      await userEvent.selectOptions(screen.getByLabelText("Search order"), "brave");
       expect(await screen.findByLabelText("Brave API key")).toBeVisible();
       expect(screen.queryByRole("group", { name: "Remove the Brave Search key?" })).toBeNull();
       expect(api.saveBraveKey).not.toHaveBeenCalled();
@@ -576,6 +666,7 @@ describe("AiModels", () => {
       api.getAiModels.mockResolvedValue(searching({ backend: "brave" }));
       api.saveBraveKey.mockResolvedValue({ ...searching({ backend: "brave", braveKeySet: true }), status: "Brave search key saved." });
       render(<AiModels />);
+      await openAdvanced();
       const field = await screen.findByLabelText("Brave API key");
       expect(field).toHaveAttribute("type", "password");
       expect(screen.getByText(BRAVE_UNSET)).toBeVisible();
@@ -593,6 +684,7 @@ describe("AiModels", () => {
       api.getAiModels.mockResolvedValue(searching({ backend: "brave", braveKeySet: true }));
       api.saveBraveKey.mockResolvedValue({ ...searching({ backend: "brave" }), status: "Brave search key cleared." });
       render(<AiModels />);
+      await openAdvanced();
       await userEvent.type(await screen.findByLabelText("Brave API key"), "{Enter}");
       expect(api.saveBraveKey).not.toHaveBeenCalled();
       await userEvent.click(screen.getByRole("button", { name: "Remove key" }));
@@ -610,6 +702,7 @@ describe("AiModels", () => {
         status: "Saved.",
       });
       render(<AiModels />);
+      await openAdvanced();
       const box = await screen.findByLabelText("OpenRouter native web search");
       expect(box).not.toBeChecked();
       expect(screen.getByText(OPENROUTER_WEB_OPT_IN_NOTE)).toBeVisible();
