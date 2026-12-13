@@ -1,9 +1,8 @@
 import { Component, Suspense, type ErrorInfo, type ReactNode } from "react";
 import { reportError } from "../../api";
 import { DelayedLoading } from "./DelayedLoading";
-import { PAGE_ERROR_MESSAGE, PAGE_RELOAD_NOTE } from "./ErrorCard";
-import { reloadUi } from "./reloadUi";
-import { RetryAttempt } from "./retryableLazy";
+import { ErrorCard, PAGE_ERROR_MESSAGE } from "./ErrorCard";
+import { nextRetryGeneration, RetryAttempt } from "./retryableLazy";
 
 type Props = { shown?: boolean; children: ReactNode };
 type State = { error: Error | null; attempt: number };
@@ -25,25 +24,20 @@ export class PageBoundary extends Component<Props, State> {
   }
 
   private retry = () => {
-    this.setState((s) => ({ error: null, attempt: s.attempt + 1 }));
+    this.setState({ error: null, attempt: nextRetryGeneration() });
   };
 
   render() {
     if (this.state.error) {
       if (this.props.shown === false) return null;
       return (
-        <div role="alert" className="card page-error">
-          <p>{PAGE_ERROR_MESSAGE}</p>
-          <div className="page-error-actions">
-            <button type="button" onClick={this.retry}>
-              Try again
-            </button>
-            <button type="button" className="quiet" onClick={reloadUi}>
-              Reload everything
-            </button>
-          </div>
-          <p className="note">{PAGE_RELOAD_NOTE}</p>
-        </div>
+        <ErrorCard
+          message={PAGE_ERROR_MESSAGE}
+          className="card page-error"
+          onRetry={this.retry}
+          retryLabel="Try again"
+          reloadToo
+        />
       );
     }
     return (

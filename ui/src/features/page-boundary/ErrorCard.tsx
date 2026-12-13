@@ -16,11 +16,29 @@ type Props = {
   className?: string;
   onRetry?: () => void;
   retryLabel?: string;
+  /** With onRetry, also offer Reload everything and say what it costs. */
+  reloadToo?: boolean;
 };
 
 /** Shared recovery card: local report already happened; Reload remounts the UI,
  * or onRetry retries the failed section load in place. */
-export function ErrorCard({ message, label, className, onRetry, retryLabel }: Props) {
+export function ErrorCard({ message, label, className, onRetry, retryLabel, reloadToo }: Props) {
+  if (onRetry && reloadToo) {
+    return (
+      <div role="alert" className={className ?? "card"} aria-label={label}>
+        <p>{message}</p>
+        <div className="page-error-actions">
+          <button type="button" onClick={onRetry}>
+            {retryLabel ?? "Retry"}
+          </button>
+          <button type="button" className="quiet" onClick={reloadUi}>
+            Reload everything
+          </button>
+        </div>
+        <p className="note">{PAGE_RELOAD_NOTE}</p>
+      </div>
+    );
+  }
   return (
     <div role="alert" className={className ?? "card"} aria-label={label}>
       <p>{message}</p>

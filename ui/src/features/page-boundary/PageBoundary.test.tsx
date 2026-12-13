@@ -135,4 +135,35 @@ describe("PageBoundary", () => {
     expect(reload.reloadUi).not.toHaveBeenCalled();
     quiet.mockRestore();
   });
+
+  it("a view that failed under one retried page still loads when a fresh page retries", async () => {
+    const quiet = vi.spyOn(console, "error").mockImplementation(() => {});
+    const Loaded: ComponentType = () => <p>shared view</p>;
+    const load = vi
+      .fn<() => Promise<{ default: ComponentType }>>()
+      .mockRejectedValue(new Error("Failed to fetch dynamically imported module"));
+    const View = retryableLazy(load);
+    const first = render(
+      <PageBoundary>
+        <View />
+      </PageBoundary>,
+    );
+    await screen.findByRole("alert");
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    await userEvent.click(await screen.findByRole("button", { name: "Try again" }));
+    await screen.findByRole("alert");
+    expect(load).toHaveBeenCalledTimes(3);
+    first.unmount();
+
+    load.mockResolvedValue({ default: Loaded });
+    render(
+      <PageBoundary>
+        <View />
+      </PageBoundary>,
+    );
+    await userEvent.click(await screen.findByRole("button", { name: "Try again" }));
+    expect(await screen.findByText("shared view")).toBeInTheDocument();
+    expect(load).toHaveBeenCalledTimes(4);
+    quiet.mockRestore();
+  });
 });

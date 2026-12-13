@@ -7,12 +7,21 @@ import {
   type LazyExoticComponent,
 } from "react";
 
-/** How many times the nearest PageBoundary has been retried. */
+/** The retry generation of the nearest PageBoundary: 0 until it is retried. */
 export const RetryAttempt = createContext(0);
+
+let generation = 0;
+
+/** One app-wide count of Try again presses, so every boundary's attempt sits
+ * on the same scale as the failure it is compared against. */
+export function nextRetryGeneration(): number {
+  generation += 1;
+  return generation;
+}
 
 /** React.lazy keeps a rejected import for good, so a view whose chunk failed
  * once never loads again without a full reload. This loads afresh when the
- * enclosing PageBoundary is retried after a failure. */
+ * enclosing PageBoundary is retried after the failure. */
 export function retryableLazy<T extends ComponentType<any>>(
   load: () => Promise<{ default: T }>,
 ): ComponentType<ComponentProps<T>> {
