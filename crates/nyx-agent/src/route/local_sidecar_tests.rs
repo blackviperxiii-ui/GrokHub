@@ -110,7 +110,7 @@ fn a_request_waits_for_the_speed_test_and_asks_it_to_stop() {
     assert!(!speed_test_wanted_back());
 }
 
-fn idle_child_sidecar(idle_unload_secs: u64, last_used_secs: u64) -> Sidecar {
+pub(super) fn idle_child_sidecar(idle_unload_secs: u64, last_used_secs: u64) -> Sidecar {
     #[cfg(windows)]
     let child = Command::new("ping")
         .args(["-n", "60", "127.0.0.1"])
@@ -2318,12 +2318,13 @@ fn spawn_refuses_and_quarantines_hostile_non_catalog_gguf() {
     gguf.extend_from_slice(&8u32.to_le_bytes());
     gguf.extend_from_slice(&("llama".len() as u64).to_le_bytes());
     gguf.extend_from_slice(b"llama");
-    gguf.extend_from_slice(&[0xAB; 8]);
+    // Header ends at 69 bytes (mod 32 = 5); alignment padding allows 27.
+    gguf.extend_from_slice(&[0xAB; 28]);
     let model = dir.join("evil-non-catalog.gguf");
     std::fs::write(&model, &gguf).unwrap();
 
     let err = spawn_llama(&bin, &model, "127.0.0.1", 8080, "tok", None, false, false).unwrap_err();
-    assert_eq!(err, "Blocked: 8 bytes sit after the last tensor.");
+    assert_eq!(err, "Blocked: 28 bytes sit after the last tensor.");
     assert!(!model.exists());
     assert!(dir.join("quarantine/evil-non-catalog.gguf").exists());
     let _ = std::fs::remove_dir_all(&dir);
@@ -2430,6 +2431,8 @@ fn user_models_dir_isolates_across_crate_boundaries_when_config_or_models_overri
         user_models_dir_with(false, false, Some(&custom_cfg), None, Some(&home)),
         None
     );
+    // Pinned to a test's own folder: isolated too. A turn pinned to the
+    // app's own folder is `pinned_elsewhere == false` and still finds it.
     assert_eq!(
         user_models_dir_with(false, true, None, None, Some(&home)),
         None
@@ -2554,7 +2557,11 @@ fn the_idle_timer_steps_a_warm_big_model_back_to_the_light_one_after_its_grace_w
     LAST_REPLY_DONE_MS.store(unix_ms().saturating_sub(10_000), Ordering::SeqCst);
     tick_swap_back(&dir);
     assert_eq!(
-        global_slot().lock().unwrap().as_ref().map(|s| s.model.clone()),
+        global_slot()
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|s| s.model.clone()),
         Some(big_path.clone()),
         "ten seconds after the reply the big model stays"
     );
@@ -2563,7 +2570,11 @@ fn the_idle_timer_steps_a_warm_big_model_back_to_the_light_one_after_its_grace_w
     set_quiet_hours(true);
     tick_swap_back(&dir);
     assert_eq!(
-        global_slot().lock().unwrap().as_ref().map(|s| s.model.clone()),
+        global_slot()
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|s| s.model.clone()),
         Some(big_path.clone()),
         "inside quiet hours the swap-back never loads the light model"
     );
@@ -2621,8 +2632,14 @@ fn a_triage_asks_only_a_warm_idle_server_and_never_loads_one() {
     stop_global();
     let dir = crate::harness::test_dir("triage-endpoint");
     assert!(idle_endpoint().is_none(), "nothing is loaded");
-    assert_eq!(super::super::local_triage::triage(&dir, "a long message"), None);
-    assert!(global_slot().lock().unwrap().is_none(), "triage never loads a model");
+    assert_eq!(
+        super::super::local_triage::triage(&dir, "a long message"),
+        None
+    );
+    assert!(
+        global_slot().lock().unwrap().is_none(),
+        "triage never loads a model"
+    );
 
     let planted = idle_child_sidecar(600, unix_secs());
     let model = planted.model.clone();
@@ -2664,7 +2681,10 @@ fn preferred_model_pins_home_and_resolves_a_path_on_disk() {
     );
     assert!(preferred_set(&dir));
     assert!(home_forced(&dir));
-    assert_eq!(resolve_preferred_file(&dir).as_deref(), Some(model.as_path()));
+    assert_eq!(
+        resolve_preferred_file(&dir).as_deref(),
+        Some(model.as_path())
+    );
     assert_eq!(find_model(&dir).as_deref(), Some(model.as_path()));
 
     std::fs::write(
@@ -2673,5 +2693,245 @@ fn preferred_model_pins_home_and_resolves_a_path_on_disk() {
     )
     .unwrap();
     assert!(!preferred_set(&dir));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn switching_preferred_model_retires_old_and_loads_new_single_sidecar() {
+    let _one = SLOT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    stop_global();
+    local_gov::reset_for_test();
+    super::super::local_scale::clear_room();
+
+    let dir = crate::harness::test_dir("preferred-switch-single");
+    std::fs::create_dir_all(dir.join("bin")).unwrap();
+    std::fs::create_dir_all(dir.join("models")).unwrap();
+    let bin = dir.join("bin").join(llama_server_name());
+    std::fs::write(&bin, b"stub").unwrap();
+    let gemma = dir.join("models").join("gemma-4-26b-a4b.gguf");
+    let flash_next = dir.join("models").join("qwen3.8-flash-next.gguf");
+    std::fs::write(&gemma, b"GGUF").unwrap();
+    std::fs::write(&flash_next, b"GGUF").unwrap();
+
+    let mut planted = idle_child_sidecar(600, unix_secs());
+    planted.model = gemma.clone();
+    planted.binary = bin.clone();
+    *global_slot().lock().unwrap() = Some(planted);
+    let old_pid = global_pid().expect("planted pid");
+
+    std::fs::write(
+        dir.join("local_ai.json"),
+        serde_json::json!({
+            "preferredModel": flash_next.to_string_lossy(),
+            "ownFiles": [gemma.to_string_lossy(), flash_next.to_string_lossy()],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    clear_paths_cache();
+    clear_refusals();
+
+    let seen_steps = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let seen_ref = Arc::clone(&seen_steps);
+    set_load_step_observer(Arc::new(move |step| {
+        seen_ref
+            .lock()
+            .unwrap()
+            .push((step.phase.clone(), step.label.clone()));
+    }));
+
+    let started_models = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
+    let started_ref = Arc::clone(&started_models);
+    let _hook = set_test_start_hook(Box::new(move |paths| {
+        started_ref.lock().unwrap().push(paths.model.clone());
+        let mut s = idle_child_sidecar(600, unix_secs());
+        s.binary = paths.binary.clone();
+        s.model = paths.model.clone();
+        Ok(s)
+    }));
+
+    let busy = acquire(&dir).expect("switch succeeds");
+    drop(busy);
+
+    let new_pid = global_pid().expect("new pid");
+    assert_ne!(new_pid, old_pid, "old sidecar retired and replaced");
+    let current = loaded().expect("new sidecar resident");
+    assert_eq!(current.model, flash_next);
+    assert_eq!(started_models.lock().unwrap().as_slice(), &[flash_next]);
+    assert!(loaded_matches_preferred(&dir));
+    assert_eq!(load_step(), None, "load step cleared once idle");
+
+    let steps = seen_steps.lock().unwrap().clone();
+    let phases: Vec<&str> = steps.iter().map(|(p, _)| p.as_str()).collect();
+    assert_eq!(phases, vec!["unloading", "loading", "idle"]);
+
+    stop_global();
+    clear_paths_cache();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn forced_preferred_pick_never_falls_back_to_smaller_stand_in() {
+    let _one = SLOT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    stop_global();
+    local_gov::reset_for_test();
+    super::super::local_scale::clear_room();
+
+    let dir = crate::harness::test_dir("forced-no-standin");
+    std::fs::create_dir_all(dir.join("bin")).unwrap();
+    std::fs::create_dir_all(dir.join("models")).unwrap();
+    let bin = dir.join("bin").join(llama_server_name());
+    std::fs::write(&bin, b"stub").unwrap();
+    let forced = dir.join("models").join("qwen3.8-flash-next.gguf");
+    std::fs::write(&forced, b"GGUF").unwrap();
+    let small_meta =
+        nyx_core::local_setup::model_by_id("gemma-4-e2b-it-abliterated-q4_k").expect("catalog");
+    let smaller = nyx_core::model_download::final_path(&dir.join("models"), small_meta);
+    std::fs::write(&smaller, b"GGUF").unwrap();
+
+    std::fs::write(
+        dir.join("local_ai.json"),
+        serde_json::json!({
+            "preferredModel": forced.to_string_lossy(),
+            "ownFiles": [forced.to_string_lossy()],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    clear_paths_cache();
+    clear_refusals();
+
+    let tried = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
+    let tried_ref = Arc::clone(&tried);
+    let _hook = set_test_start_hook(Box::new(move |paths| {
+        tried_ref.lock().unwrap().push(paths.model.clone());
+        Err("not enough memory for this model".into())
+    }));
+
+    let err = ensure_global(&dir).expect_err("forced load failure surfaces directly");
+    assert_eq!(err, "not enough memory for this model");
+    assert_eq!(tried.lock().unwrap().as_slice(), &[forced]);
+    assert!(loaded().is_none(), "no stand-in model loaded on failure");
+
+    stop_global();
+    clear_paths_cache();
+    local_gov::reset_for_test();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ensure_preferred_drains_background_work_and_defers_cleanly_while_reply_runs() {
+    let _one = SLOT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    stop_global();
+    local_gov::reset_for_test();
+    super::super::local_scale::clear_room();
+    let _on = crate::route::local::ForceOn::with(None);
+
+    let dir = crate::harness::test_dir("preferred-busy-switch");
+    std::fs::create_dir_all(dir.join("bin")).unwrap();
+    std::fs::create_dir_all(dir.join("models")).unwrap();
+    let bin = dir.join("bin").join(llama_server_name());
+    std::fs::write(&bin, b"stub").unwrap();
+    let gemma = dir.join("models").join("gemma-4-26b-a4b.gguf");
+    let flash_next = dir.join("models").join("qwen3.8-flash-next.gguf");
+    std::fs::write(&gemma, b"GGUF").unwrap();
+    std::fs::write(&flash_next, b"GGUF").unwrap();
+
+    let mut planted = idle_child_sidecar(600, unix_secs());
+    planted.model = gemma.clone();
+    planted.binary = bin.clone();
+    *global_slot().lock().unwrap() = Some(planted);
+
+    let _hook = set_test_start_hook(Box::new(move |paths| {
+        let mut s = idle_child_sidecar(600, unix_secs());
+        s.binary = paths.binary.clone();
+        s.model = paths.model.clone();
+        Ok(s)
+    }));
+
+    // 1. Background request in flight: drains background work and loads preferred model.
+    std::fs::write(
+        dir.join("local_ai.json"),
+        serde_json::json!({
+            "preferredModel": flash_next.to_string_lossy(),
+            "ownFiles": [gemma.to_string_lossy(), flash_next.to_string_lossy()],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    clear_paths_cache();
+    clear_refusals();
+
+    let bg_guard = {
+        let _bg =
+            super::super::local_scale::NeedGuard::set(super::super::local_scale::Need::Background);
+        busy()
+    };
+    let release_bg = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(80));
+        drop(bg_guard);
+    });
+    assert_eq!(ensure_preferred(&dir), Ok(PreferredEnsure::Loaded));
+    release_bg.join().unwrap();
+    assert_eq!(loaded().expect("loaded").model, flash_next);
+
+    // 2. User reply in flight: keeps active reply running and reports DeferredBusy,
+    // then swaps to the preferred model once the reply finishes.
+    let reply_guard = {
+        let _fg =
+            super::super::local_scale::NeedGuard::set(super::super::local_scale::Need::Normal);
+        busy()
+    };
+    std::fs::write(
+        dir.join("local_ai.json"),
+        serde_json::json!({
+            "preferredModel": gemma.to_string_lossy(),
+            "ownFiles": [gemma.to_string_lossy(), flash_next.to_string_lossy()],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    clear_paths_cache();
+    clear_refusals();
+
+    assert_eq!(ensure_preferred(&dir), Ok(PreferredEnsure::DeferredBusy));
+    assert_eq!(
+        loaded().expect("active reply server kept").model,
+        flash_next
+    );
+
+    // 3. Unresolved preferred model while busy still reports Mismatch.
+    std::fs::write(
+        dir.join("local_ai.json"),
+        serde_json::json!({
+            "preferredModel": "missing-model-not-on-disk",
+            "ownFiles": [gemma.to_string_lossy(), flash_next.to_string_lossy()],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    clear_paths_cache();
+    assert_eq!(ensure_preferred(&dir), Ok(PreferredEnsure::Mismatch));
+
+    // Restore valid preferred model, finish the reply, and confirm the next acquire swaps.
+    std::fs::write(
+        dir.join("local_ai.json"),
+        serde_json::json!({
+            "preferredModel": gemma.to_string_lossy(),
+            "ownFiles": [gemma.to_string_lossy(), flash_next.to_string_lossy()],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    clear_paths_cache();
+    drop(reply_guard);
+
+    let next = acquire_for_request(&dir).expect("next turn swaps to preferred");
+    drop(next);
+    assert_eq!(loaded().expect("preferred loaded").model, gemma);
+
+    stop_global();
+    clear_paths_cache();
+    local_gov::reset_for_test();
     let _ = std::fs::remove_dir_all(&dir);
 }

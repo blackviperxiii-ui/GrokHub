@@ -274,11 +274,7 @@ pub(super) fn after_tool_batch(
             &mut state.step_model,
         ) {
             crate::stall::RecoveryStep::Blocked(_msg) => {
-                stop_with_note(
-                    history,
-                    on_event,
-                    nyx_core::FRIENDLY_BLOCKED.to_string(),
-                );
+                stop_with_note(history, on_event, nyx_core::FRIENDLY_BLOCKED.to_string());
                 return Some(StopReason::MaxTurns);
             }
             step => {

@@ -7,6 +7,8 @@ export type RovingTabsOptions = {
   onMove?: (index: number, tab: HTMLElement) => void;
   /** `horizontal` (default): Left/Right. `vertical`: Up/Down. Home/End always. */
   orientation?: RovingOrientation;
+  /** CSS selector for roving items inside the container. Defaults to enabled tabs. */
+  selector?: string;
 };
 
 const KEYS_H = new Set(["ArrowLeft", "ArrowRight", "Home", "End"]);
@@ -28,7 +30,7 @@ function nextIndex(
   return (current - 1 + length) % length;
 }
 
-/** Arrow / Home / End roving among `[role="tab"]` children of a tablist. */
+/** Arrow / Home / End roving among matching children of a tablist/listbox. */
 export function rovingTabsKeyDown(
   event: KeyboardEvent<HTMLElement>,
   options?: RovingTabsOptions,
@@ -36,9 +38,8 @@ export function rovingTabsKeyDown(
   const orientation = options?.orientation ?? "horizontal";
   const keys = orientation === "vertical" ? KEYS_V : KEYS_H;
   if (!keys.has(event.key)) return;
-  const list = Array.from(
-    event.currentTarget.querySelectorAll<HTMLElement>('[role="tab"]:not(:disabled)'),
-  );
+  const selector = options?.selector ?? '[role="tab"]:not(:disabled)';
+  const list = Array.from(event.currentTarget.querySelectorAll<HTMLElement>(selector));
   if (list.length === 0) return;
   const current = list.indexOf(document.activeElement as HTMLElement);
   if (current < 0) return;
@@ -56,14 +57,16 @@ export function useRovingTabs(options?: RovingTabsOptions): {
 } {
   const onMove = options?.onMove;
   const orientation = options?.orientation;
+  const selector = options?.selector;
   const onKeyDown = useCallback(
     (event: KeyboardEvent<HTMLElement>) => {
       rovingTabsKeyDown(event, {
         ...(onMove ? { onMove } : {}),
         ...(orientation ? { orientation } : {}),
+        ...(selector ? { selector } : {}),
       });
     },
-    [onMove, orientation],
+    [onMove, orientation, selector],
   );
   return { onKeyDown };
 }

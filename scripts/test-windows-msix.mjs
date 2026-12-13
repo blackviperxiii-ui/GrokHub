@@ -134,7 +134,7 @@ test("release.yml ships unsigned Store MSIX alongside NSIS, Linux, macOS, SHA256
   assert.ok(workflow.includes("sha256sum -- * | sort -k2 > SHA256SUMS"));
   assert.ok(workflow.includes("Smart App Control"));
   assert.ok(workflow.includes("Nyx-Agent-*.msix"));
-  assert.match(workflow, /not\s+Authenticode-signed/);
+  assert.match(workflow, /Authenticode-signed\s+with Azure Artifact Signing/);
 
   for (const forbidden of [/signpath/i, /trusted.?signing/i, /signtool/i]) {
     assert.doesNotMatch(workflow, forbidden);

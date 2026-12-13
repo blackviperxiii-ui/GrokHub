@@ -1109,10 +1109,7 @@ mod tests {
             tool_display_title("run_terminal_command"),
             "Run terminal command"
         );
-        assert_eq!(
-            tool_display_title("notion__notion-get-self"),
-            "Get self"
-        );
+        assert_eq!(tool_display_title("notion__notion-get-self"), "Get self");
         assert_eq!(tool_display_title("Read `src/main.rs`"), "Read src/main.rs");
         assert_eq!(
             tool_group_label([("click", "completed", "running")]),

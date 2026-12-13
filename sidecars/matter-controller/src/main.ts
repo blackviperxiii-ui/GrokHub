@@ -535,8 +535,10 @@ async function handleBridgeStart(params: Record<string, Json> | undefined) {
 
   const passcode =
     typeof params?.passcode === "number" ? params.passcode : 20202021;
+  // In virtual mode the controller's own test light already answers on 3840,
+  // so a bridge on 3840 would lose the commission to it.
   const discriminator =
-    typeof params?.discriminator === "number" ? params.discriminator : 3840;
+    typeof params?.discriminator === "number" ? params.discriminator : virtual ? 3841 : 3840;
 
   const node = await ServerNode.create({
     id: "nyx-matter-bridge",

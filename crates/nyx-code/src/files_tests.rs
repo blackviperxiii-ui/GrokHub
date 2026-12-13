@@ -146,7 +146,7 @@ fn a_save_is_refused_when_the_project_folder_changed() {
         ROOT_CHANGED
     );
     assert_eq!(
-        write_logged(&config, &b, "README.md", "A text", &got.root, 100).unwrap_err(),
+        write_logged(&config, &b, "README.md", "A text", &got.root, None, 100).unwrap_err(),
         ROOT_CHANGED
     );
     assert_eq!(
@@ -307,6 +307,7 @@ fn a_save_is_logged_with_its_path_and_size_but_not_its_text() {
         "notes.md",
         "hello world\n",
         &root_of(&ws),
+        None,
         100,
     )
     .unwrap();
@@ -324,7 +325,7 @@ fn a_save_is_logged_with_its_path_and_size_but_not_its_text() {
         "the file's text reached the log: {raw}"
     );
     assert_eq!(
-        write_logged(&config, &ws, "../x", "no", &root_of(&ws), 100).unwrap_err(),
+        write_logged(&config, &ws, "../x", "no", &root_of(&ws), None, 100).unwrap_err(),
         OUTSIDE
     );
     assert_eq!(crate::activity::list(&config, 10).len(), 1);
@@ -359,4 +360,170 @@ fn lists_large_folder_in_pages() {
     let past = list_page(&ws, "big", 20_000, PAGE_DEFAULT).unwrap();
     assert!(past.entries.is_empty());
     assert!(!past.more);
+}
+
+#[test]
+fn walk_finds_deep_source_past_heavy_and_ignored_folders() {
+    let ws = temp("walk");
+    for n in 0..300 {
+        let pkg = ws.join(format!("node_modules/pkg{n:03}"));
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::write(pkg.join("index.js"), "").unwrap();
+    }
+    for skip in WALK_SKIP {
+        std::fs::create_dir_all(ws.join(skip)).unwrap();
+        std::fs::write(ws.join(skip).join("out.js"), "").unwrap();
+    }
+    std::fs::create_dir_all(ws.join("src/a/b")).unwrap();
+    std::fs::write(ws.join("src/a/b/c.ts"), "").unwrap();
+    std::fs::create_dir_all(ws.join(".git")).unwrap();
+    std::fs::write(ws.join(".git/HEAD"), "").unwrap();
+    std::fs::create_dir_all(ws.join("logs")).unwrap();
+    std::fs::write(ws.join("logs/run.log"), "").unwrap();
+    std::fs::write(ws.join(".gitignore"), "logs/\n").unwrap();
+
+    let got = walk(&ws, 50).unwrap();
+    let paths: Vec<&str> = got.files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(paths, [".gitignore", "src/a/b/c.ts"]);
+    assert_eq!(got.files[1].name, "c.ts");
+    assert!(!got.files[1].dir);
+    assert!(!got.truncated);
+}
+
+#[test]
+fn walk_stops_at_max_and_says_so() {
+    let ws = temp("walk-cap");
+    for name in ["a.rs", "b.rs", "c.rs"] {
+        std::fs::write(ws.join(name), "").unwrap();
+    }
+    let got = walk(&ws, 2).unwrap();
+    let paths: Vec<&str> = got.files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(paths, ["a.rs", "b.rs"]);
+    assert!(got.truncated);
+
+    let all = walk(&ws, 3).unwrap();
+    assert_eq!(all.files.len(), 3);
+    assert!(!all.truncated);
+}
+
+#[test]
+fn a_save_over_text_that_changed_on_disk_is_refused_and_leaves_the_file() {
+    let ws = temp("changed");
+    let config = temp("changed-config");
+    std::fs::write(ws.join("a.txt"), "one\n").unwrap();
+    let got = read(&ws, "a.txt").unwrap();
+    std::fs::write(ws.join("a.txt"), "agent\n").unwrap();
+    assert_eq!(
+        write_logged(
+            &config,
+            &ws,
+            "a.txt",
+            "mine\n",
+            &got.root,
+            Some(&got.text),
+            100
+        )
+        .unwrap_err(),
+        CHANGED_ON_DISK
+    );
+    assert_eq!(std::fs::read(ws.join("a.txt")).unwrap(), b"agent\n");
+    assert!(crate::activity::list(&config, 10).is_empty());
+    // A file removed since it was opened isn't made again either.
+    std::fs::remove_file(ws.join("a.txt")).unwrap();
+    assert_eq!(
+        write_over(&ws, "a.txt", "mine\n", &got.root, Some(&got.text)).unwrap_err(),
+        CHANGED_ON_DISK
+    );
+    assert!(!ws.join("a.txt").exists());
+}
+
+#[test]
+fn a_save_over_the_text_it_was_made_to_goes_through_and_leaves_no_temp_file() {
+    let ws = temp("based");
+    std::fs::write(ws.join("a.txt"), "one\r\n").unwrap();
+    let got = read(&ws, "a.txt").unwrap();
+    write_over(&ws, "a.txt", "two\r\n", &got.root, Some("one\r\n")).unwrap();
+    assert_eq!(std::fs::read(ws.join("a.txt")).unwrap(), b"two\r\n");
+    // Without a base the save goes over whatever is there.
+    write_over(&ws, "a.txt", "three\n", &got.root, None).unwrap();
+    assert_eq!(std::fs::read(ws.join("a.txt")).unwrap(), b"three\n");
+    let names: Vec<String> = std::fs::read_dir(&ws)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, vec!["a.txt".to_string()]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_save_keeps_the_file_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    let ws = temp("perms");
+    std::fs::write(ws.join("run.sh"), "echo one\n").unwrap();
+    std::fs::set_permissions(ws.join("run.sh"), std::fs::Permissions::from_mode(0o750)).unwrap();
+    write(&ws, "run.sh", "echo two\n", &root_of(&ws)).unwrap();
+    let mode = std::fs::metadata(ws.join("run.sh"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o750);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_save_keeps_the_file_s_other_hard_link_names() {
+    let ws = temp("hardlink");
+    let ws = ws.as_path();
+    std::fs::write(ws.join("a.txt"), "one\n").unwrap();
+    std::fs::hard_link(ws.join("a.txt"), ws.join("b.txt")).unwrap();
+    write(ws, "a.txt", "two\n", &root_of(ws)).unwrap();
+    assert_eq!(std::fs::read(ws.join("b.txt")).unwrap(), b"two\n");
+}
+
+#[test]
+fn a_save_over_a_file_too_big_to_read_says_so_and_leaves_it() {
+    let ws = temp("toobig");
+    let ws = ws.as_path();
+    let big = vec![b'a'; MAX_BYTES + 1];
+    std::fs::write(ws.join("big.txt"), &big).unwrap();
+    assert_eq!(
+        write_over(ws, "big.txt", "small\n", &root_of(ws), Some("small\n")).unwrap_err(),
+        TOO_BIG
+    );
+    assert_eq!(std::fs::read(ws.join("big.txt")).unwrap(), big);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_save_over_a_read_only_file_is_refused_and_leaves_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let ws = temp("readonly");
+    std::fs::write(ws.join("ro.txt"), "keep\n").unwrap();
+    std::fs::set_permissions(ws.join("ro.txt"), std::fs::Permissions::from_mode(0o444)).unwrap();
+    // Root may write any file, so there is nothing to refuse.
+    if std::fs::OpenOptions::new()
+        .write(true)
+        .open(ws.join("ro.txt"))
+        .is_ok()
+    {
+        return;
+    }
+    assert!(write(&ws, "ro.txt", "changed\n", &root_of(&ws)).is_err());
+    assert_eq!(std::fs::read(ws.join("ro.txt")).unwrap(), b"keep\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_save_keeps_a_private_file_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let ws = temp("private");
+    std::fs::write(ws.join(".env"), "KEY=one\n").unwrap();
+    std::fs::set_permissions(ws.join(".env"), std::fs::Permissions::from_mode(0o600)).unwrap();
+    write(&ws, ".env", "KEY=two\n", &root_of(&ws)).unwrap();
+    let mode = std::fs::metadata(ws.join(".env"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
+    assert_eq!(std::fs::read(ws.join(".env")).unwrap(), b"KEY=two\n");
 }

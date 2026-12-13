@@ -479,12 +479,13 @@ fn a_model_file_must_be_a_gguf_that_exists() {
         ("Model file", true, true, None)
     );
     let mut hostile = gguf;
-    hostile.extend_from_slice(&[0xCC; 8]);
+    // Header ends at 69 bytes (mod 32 = 5); alignment padding allows 27.
+    hostile.extend_from_slice(&[0xCC; 28]);
     let bad = dir.join("Hostile.gguf");
     std::fs::write(&bad, &hostile).unwrap();
     assert_eq!(
         model_file(&bad.display().to_string(), &[]),
-        Err("Blocked: 8 bytes sit after the last tensor.".into())
+        Err("Blocked: 28 bytes sit after the last tensor.".into())
     );
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -810,7 +811,10 @@ fn preferred_model_persists_empty_is_auto_and_failed_load_keeps_the_choice() {
 
     // No engine/model on this temp dir: force-load fails, choice stays.
     let view = set_preferred(&dir, "gemma-4-e4b-it-abliterated-q4_k").expect("set");
-    assert_eq!(view.config.preferred_model, "gemma-4-e4b-it-abliterated-q4_k");
+    assert_eq!(
+        view.config.preferred_model,
+        "gemma-4-e4b-it-abliterated-q4_k"
+    );
     assert!(
         view.load_error.is_some(),
         "failed load must surface an error: {:?}",
@@ -971,7 +975,12 @@ fn fingerprint_change_triggers_rescan() {
     assert!(changed);
     assert_eq!(scans, 2);
     assert_eq!(
-        cached_machine_with(&dir, now + 15_000, || panic!("should use updated cache"), || {}),
+        cached_machine_with(
+            &dir,
+            now + 15_000,
+            || panic!("should use updated cache"),
+            || {}
+        ),
         m_new
     );
 
@@ -998,11 +1007,19 @@ fn weekly_ttl_returns_cached_immediately_and_schedules_background_rescan() {
         || bg += 1,
     );
     assert_eq!(out, m);
-    assert_eq!(fg_scans, 0, "stale weekly cache must return immediately without blocking");
+    assert_eq!(
+        fg_scans, 0,
+        "stale weekly cache must return immediately without blocking"
+    );
     assert_eq!(bg, 1, "background rescan should be scheduled once");
 
     // Second open while background rescan is in flight must not duplicate the background job.
-    cached_machine_with(&dir, now + HARDWARE_CACHE_TTL_MS + 2, || m.clone(), || bg += 1);
+    cached_machine_with(
+        &dir,
+        now + HARDWARE_CACHE_TTL_MS + 2,
+        || m.clone(),
+        || bg += 1,
+    );
     assert_eq!(bg, 1);
 
     bg_rescans().lock().unwrap().remove(&dir);
@@ -1107,4 +1124,140 @@ fn local_ai_view_reports_active_fleet_host_gpu_badge_when_eligible() {
     nyx_agent::route::fleet_compute::clear_fleet_gpu_peers();
     nyx_agent::route::local::set_device(nyx_agent::route::local::Device::default());
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn status_and_view_pin_loaded_or_forced_model_instead_of_picker_selected_when_dynamic() {
+    let m = machine(vec![gpu("RTX 4070", 12_282)], 32_768);
+    let p = m.profile();
+    let cfg = LocalAiConfig {
+        preferred_model: "qwen3.8-flash-next.gguf".into(),
+        ..LocalAiConfig::default()
+    };
+    let pick = picker(&p, &BenchCache::new(), &[], &cfg);
+    assert_ne!(pick.selected, "qwen3.8-flash-next.gguf");
+
+    let s = status_for(
+        &p,
+        &pick,
+        &BenchCache::new(),
+        true,
+        true,
+        Level::Normal,
+        "normal use",
+        Some(("Qwen3.8-Flash-Next", None)),
+    );
+    assert_eq!(s.model, "Qwen3.8-Flash-Next");
+
+    nyx_agent::route::local_sidecar::stop_global();
+    let dir = test_dir("consistent-header-forced-dynamic");
+    let custom = dir.join("models").join("qwen3.8-flash-next.gguf");
+    std::fs::create_dir_all(custom.parent().unwrap()).unwrap();
+    std::fs::write(&custom, b"GGUF").unwrap();
+    nyx_agent::route::local_task::set_dynamic(&dir, true).unwrap();
+    save(
+        &dir,
+        &LocalAiConfig {
+            preferred_model: custom.to_string_lossy().into_owned(),
+            own_files: vec![custom.to_string_lossy().into_owned()],
+            ..LocalAiConfig::default()
+        },
+    )
+    .unwrap();
+    nyx_agent::route::local_sidecar::clear_paths_cache();
+
+    let v = view_isolated(&dir);
+    assert!(v.running.dynamic);
+    assert_eq!(v.forced_label.as_deref(), Some("qwen3.8-flash-next.gguf"));
+    assert_eq!(v.status.model, "qwen3.8-flash-next.gguf");
+    assert_ne!(v.picker.selected, "qwen3.8-flash-next.gguf");
+
+    nyx_agent::route::local_sidecar::clear_paths_cache();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn set_preferred_clears_error_when_deferred_on_busy_reply_and_surfaces_mismatch() {
+    let dir = test_dir("preferred-deferred-busy");
+    let custom = dir.join("models").join("qwen3.8-flash-next.gguf");
+    std::fs::create_dir_all(custom.parent().unwrap()).unwrap();
+    std::fs::write(&custom, b"GGUF").unwrap();
+    let pick = custom.to_string_lossy().into_owned();
+    save(
+        &dir,
+        &LocalAiConfig {
+            own_files: vec![pick.clone()],
+            ..LocalAiConfig::default()
+        },
+    )
+    .unwrap();
+
+    set_manual_load_error(Some("stale load failure".into()));
+    let deferred = set_preferred_with(
+        &dir,
+        &pick,
+        |_| Ok(local_sidecar::PreferredEnsure::DeferredBusy),
+        view_isolated,
+    )
+    .expect("deferred preferred switch succeeds");
+    assert_eq!(deferred.config.preferred_model, pick);
+    assert_eq!(deferred.load_error, None);
+
+    let mismatch = set_preferred_with(
+        &dir,
+        &pick,
+        |_| Ok(local_sidecar::PreferredEnsure::Mismatch),
+        view_isolated,
+    )
+    .expect("mismatch still returns view with error");
+    assert_eq!(
+        mismatch.load_error.as_deref(),
+        Some(
+            "Could not load qwen3.8-flash-next.gguf; the active server is not running that model."
+        )
+    );
+
+    set_manual_load_error(None);
+    local_sidecar::clear_paths_cache();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn picking_a_model_turns_dynamic_off_and_auto_turns_it_on_across_a_relaunch() {
+    let dir = test_dir("preferred-sets-dynamic");
+    let other = test_dir("preferred-sets-dynamic-other");
+    let routing = |d: &Path| -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(d.join("local_routing.json")).unwrap())
+            .unwrap()
+    };
+    // Reading another folder drops the cached value, as a relaunch does.
+    let relaunched = |d: &Path| {
+        nyx_agent::route::local_task::dynamic(&other);
+        nyx_agent::route::local_task::dynamic(d)
+    };
+    let loaded = |_: &Path| Ok(local_sidecar::PreferredEnsure::Loaded);
+
+    let picked = set_preferred_with(&dir, "qwen3.8-flash-next", loaded, view_isolated)
+        .expect("pick by hand");
+    assert!(!picked.running.dynamic);
+    assert_eq!(routing(&dir), serde_json::json!({ "dynamic": false }));
+    assert!(!relaunched(&dir));
+
+    let auto = set_preferred_with(&dir, "", loaded, view_isolated).expect("auto");
+    assert!(auto.running.dynamic);
+    assert_eq!(routing(&dir), serde_json::json!({ "dynamic": true }));
+    assert!(relaunched(&dir));
+
+    local_sidecar::clear_paths_cache();
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(other);
+}
+
+#[test]
+fn a_measured_speed_shows_one_decimal() {
+    let p = machine(vec![gpu("RTX 4090", 24_576)], 65_536).profile();
+    let m = ls::local_models().iter().find(|m| m.is_chat()).unwrap();
+    let mut bench = BenchCache::new();
+    bench.insert(m.id.to_string(), 6.11616933660476);
+    assert_eq!(speed(&p, m, &bench), "6.1 tok/s measured");
 }

@@ -48,7 +48,7 @@ export function SideCards({
 }) {
   if (sides.length === 0) return null;
   return (
-    <div className="side-cards" role="region" aria-label={SIDE_LABEL}>
+    <div className="side-cards" role="region" aria-label={SIDE_LABEL} aria-live="polite">
       {sides.map((side) => {
         const empty = !side.answer.trim();
         return (

@@ -310,8 +310,7 @@ impl FrameSlot {
     }
 
     pub fn set(&self, frame: Option<String>) {
-        *self.0.lock().unwrap_or_else(|e| e.into_inner()) =
-            frame.map(|f| (f, nyx_core::now_ms()));
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = frame.map(|f| (f, nyx_core::now_ms()));
     }
 }
 

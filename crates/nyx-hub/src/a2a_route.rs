@@ -161,7 +161,10 @@ impl A2aDoor {
     fn admits(&self, state: &Mutex<HubState>, key: &PeerKey, agent: &str) -> bool {
         let (sharing, paired) = {
             let st = lock(state);
-            let paired = st.peers.iter().any(|p| p.id == key.0 && p.auth_key() == key.1);
+            let paired = st
+                .peers
+                .iter()
+                .any(|p| p.id == key.0 && p.auth_key() == key.1);
             (st.sharing, paired)
         };
         sharing

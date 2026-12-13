@@ -247,7 +247,9 @@ mod tests {
                 && (*CABIN_DESKTOP_RULES).contains("USER_FACT:")
                 && !(*CABIN_DESKTOP_RULES).contains("BACKGROUND_TASK")
                 && (*CABIN_DESKTOP_RULES).contains("or publishing")
-                && (*CABIN_DESKTOP_RULES).contains("find another way (another tool, source or route, or an install) and continue.")
+                && (*CABIN_DESKTOP_RULES).contains(
+                    "find another way (another tool, source or route, or an install) and continue."
+                )
                 && (*CABIN_DESKTOP_RULES).contains("Do not invent a source"),
             "desktop rules must stay a proactive assistant: {}",
             *CABIN_DESKTOP_RULES

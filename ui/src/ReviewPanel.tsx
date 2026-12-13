@@ -34,18 +34,31 @@ export function CodeReviewPanel({
   filter,
   onFilter,
   onJump,
+  onDismiss,
+  onFix,
+  agentBusy = false,
 }: {
   output: ReviewOutput;
   filter: ReviewSeverity | "all";
   onFilter: (next: ReviewSeverity | "all") => void;
   onJump: (file: string, line: number) => void;
+  onDismiss?: () => void;
+  onFix?: (item: ReviewFinding) => void;
+  agentBusy?: boolean;
 }) {
   if (output.kind === "markdown") {
     return (
       <section className="code-review" aria-label="Code review">
-        <p className="note" role="status">
-          {CODE_REVIEW_FALLBACK}
-        </p>
+        <header className="code-review-head">
+          <p className="note" role="status">
+            {CODE_REVIEW_FALLBACK}
+          </p>
+          {onDismiss && (
+            <button type="button" className="quiet" onClick={onDismiss}>
+              Dismiss
+            </button>
+          )}
+        </header>
         <pre className="code-diff" tabIndex={0} role="region" aria-label="Review as markdown">
           {output.text}
         </pre>
@@ -67,6 +80,11 @@ export function CodeReviewPanel({
           {verdictLabel(review.verdict)}
         </span>
         <p className="code-review-summary">{review.summary}</p>
+        {onDismiss && (
+          <button type="button" className="quiet" onClick={onDismiss}>
+            Dismiss
+          </button>
+        )}
       </header>
       <div className="code-review-filters" role="group" aria-label="Filter findings by severity">
         <FilterChip label="All" pressed={filter === "all"} onClick={() => onFilter("all")} />
@@ -84,7 +102,13 @@ export function CodeReviewPanel({
       ) : (
         <ul className="code-review-list">
           {shown.map((item, index) => (
-            <FindingCard key={`${item.file}:${item.lineStart ?? ""}:${index}`} item={item} onJump={onJump} />
+            <FindingCard
+              key={`${item.file}:${item.lineStart ?? ""}:${index}`}
+              item={item}
+              onJump={onJump}
+              onFix={onFix}
+              agentBusy={agentBusy}
+            />
           ))}
         </ul>
       )}
@@ -111,9 +135,13 @@ function FilterChip({
 function FindingCard({
   item,
   onJump,
+  onFix,
+  agentBusy = false,
 }: {
   item: ReviewFinding;
   onJump: (file: string, line: number) => void;
+  onFix?: (item: ReviewFinding) => void;
+  agentBusy?: boolean;
 }) {
   const place = item.lineStart === undefined ? item.file : `${item.file}:${item.lineStart}`;
   return (
@@ -142,6 +170,13 @@ function FindingCard({
           ))}
         </ul>
       ) : null}
+      {onFix && (
+        <div className="card-buttons code-review-finding-actions">
+          <button type="button" className="quiet" disabled={agentBusy} onClick={() => onFix(item)}>
+            Ask agent to fix
+          </button>
+        </div>
+      )}
     </li>
   );
 }

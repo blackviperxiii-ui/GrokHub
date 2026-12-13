@@ -1,9 +1,7 @@
 use super::*;
 use std::sync::Mutex;
 
-use nyx_agent::{
-    ClientError, FunctionCall, InputItem, ResponsesRequest, StreamEvent, TurnOutput,
-};
+use nyx_agent::{ClientError, FunctionCall, InputItem, ResponsesRequest, StreamEvent, TurnOutput};
 
 fn temp_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(

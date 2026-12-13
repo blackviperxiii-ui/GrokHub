@@ -34,7 +34,9 @@ const WORK_STEMS: &[&str] = &[
 ];
 
 /// Phrases that name the same kind of work.
-const WORK_PHRASES: &[&str] = &["clean up", "cleanup", "set up", "setup", "hook up", "hookup"];
+const WORK_PHRASES: &[&str] = &[
+    "clean up", "cleanup", "set up", "setup", "hook up", "hookup",
+];
 
 /// Verbs / phrases that ask for a web lookup.
 const SEARCH_ASK: &[&str] = &[
@@ -236,7 +238,10 @@ mod tests {
                     by: by.into(),
                     ..brief(Intent::Chat)
                 };
-                assert!(!chat_only(&chat, ask), "{ask} read by {by:?} lost its tools");
+                assert!(
+                    !chat_only(&chat, ask),
+                    "{ask} read by {by:?} lost its tools"
+                );
             }
         }
         assert!(!chat_only(&guessed(Intent::Chat), "my PC is acting weird"));
@@ -268,7 +273,10 @@ mod tests {
         let ruled = ruled_brief(Intent::Chat);
         assert!(chat_only(&ruled, "lol same"));
         assert!(chat_only(&ruled, "how do I flirt with someone"));
-        assert!(!chat_only(&guessed(Intent::Chat), "how do I flirt with someone"));
+        assert!(!chat_only(
+            &guessed(Intent::Chat),
+            "how do I flirt with someone"
+        ));
         assert!(!chat_only(
             &ruled,
             "so the other day my friend told me this whole long story about a trip they took \
@@ -299,7 +307,10 @@ mod tests {
     fn casual_chat_is_chat_only_and_a_search_ask_is_not() {
         assert!(chat_only(&brief(Intent::Chat), "hey how are you"));
         assert!(chat_only(&ruled_brief(Intent::Chat), "lol same"));
-        assert!(chat_only(&ruled_brief(Intent::Chat), "how do I flirt with someone"));
+        assert!(chat_only(
+            &ruled_brief(Intent::Chat),
+            "how do I flirt with someone"
+        ));
         assert!(!chat_only(
             &brief(Intent::Chat),
             "search the web for rust release notes"

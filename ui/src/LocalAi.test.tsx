@@ -7,6 +7,7 @@ import type {
   LocalDrafterEvent,
   LocalEngineEvent,
   LocalFileRow,
+  LocalModelLoadEvent,
   LocalModelRow,
   LocalStatus,
 } from "./api";
@@ -36,11 +37,31 @@ const api = vi.hoisted(() => ({
     drafterEvents.push(cb);
     return () => undefined;
   }),
+  onLocalModelLoad: vi.fn<(cb: (event: LocalModelLoadEvent) => void) => Promise<() => void>>(),
 }));
 
 /** The listeners the panel registered, so a test can play a backend event. */
 const engineEvents = vi.hoisted(() => [] as ((event: LocalEngineEvent) => void)[]);
 const drafterEvents = vi.hoisted(() => [] as ((event: LocalDrafterEvent) => void)[]);
+const modelLoadEvents = vi.hoisted(() => [] as ((event: LocalModelLoadEvent) => void)[]);
+/** How many times a registered model-load listener received an event. */
+const modelLoadDeliveries = vi.hoisted(() => ({ count: 0 }));
+
+/**
+ * Stand-in for the Tauri event subscription: records the listener, counts each
+ * delivery to it, and drops it again when the returned unlisten runs.
+ */
+async function trackModelLoadListener(cb: (event: LocalModelLoadEvent) => void) {
+  const listener = (event: LocalModelLoadEvent) => {
+    modelLoadDeliveries.count += 1;
+    cb(event);
+  };
+  modelLoadEvents.push(listener);
+  return () => {
+    const at = modelLoadEvents.indexOf(listener);
+    if (at >= 0) modelLoadEvents.splice(at, 1);
+  };
+}
 
 function engineEvent(event: LocalEngineEvent) {
   act(() => {
@@ -54,13 +75,25 @@ function drafterEvent(event: LocalDrafterEvent) {
   });
 }
 
+function modelLoadEvent(event: LocalModelLoadEvent) {
+  act(() => {
+    for (const cb of modelLoadEvents) cb(event);
+  });
+}
+
 vi.mock("./api", () => api);
 // Download models, voice routing and the wake word have their own tests.
 vi.mock("./ModelLibrary", () => ({ ModelLibrary: () => null }));
 vi.mock("./VoiceRouteSettings", () => ({ VoiceRouteSettings: () => null }));
 vi.mock("./WakeWordSettings", () => ({ WakeWordSettings: () => null }));
 
-import { ABLITERATED_NOTICE, LocalAi, MODEL_NOTICE, resetLocalAiViewCache } from "./LocalAi";
+import {
+  ABLITERATED_NOTICE,
+  LocalAi,
+  MODEL_NOTICE,
+  RESET_ADVANCED_QUESTION,
+  resetLocalAiViewCache,
+} from "./LocalAi";
 import { PRODUCT_NAME } from "./brand";
 
 // Catalog ids as `local_setup` names them (every build is abliterated); Muse
@@ -312,6 +345,9 @@ describe("LocalAi", () => {
     for (const fn of Object.values(api)) fn.mockReset();
     engineEvents.length = 0;
     drafterEvents.length = 0;
+    modelLoadEvents.length = 0;
+    modelLoadDeliveries.count = 0;
+    api.onLocalModelLoad.mockImplementation(trackModelLoadListener);
   });
 
   // Auto is the default; the Local model selector lists installed choices.
@@ -766,10 +802,65 @@ describe("LocalAi", () => {
     expect(failed).toHaveAttribute("role", "status");
     expect(failed).toHaveClass("note", "local-note", "error");
     await userEvent.click(screen.getByRole("button", { name: "Reset Advanced" }));
+    expect(api.resetLocalAi).not.toHaveBeenCalled();
+    await userEvent.click(screen.getByRole("button", { name: "Reset to defaults" }));
     expect(api.resetLocalAi).toHaveBeenCalledTimes(1);
     const back = await screen.findByText("Advanced settings are back to their defaults.");
     expect(back).toHaveAttribute("role", "status");
     expect(back).not.toHaveClass("error");
+    expect(screen.queryByRole("group", { name: RESET_ADVANCED_QUESTION })).toBeNull();
+  });
+
+  it("Reset Advanced asks first and Keep my values leaves saved and unsaved values as they were", async () => {
+    const v = PROFILES["8 GB GPU"];
+    api.getLocalAi.mockResolvedValue(v);
+    api.saveLocalAi.mockResolvedValue(v);
+    render(<LocalAi />);
+    await openAdvanced();
+    await userEvent.type(screen.getByLabelText("GPU layers"), "20");
+    await userEvent.click(screen.getByRole("button", { name: "Reset Advanced" }));
+    const ask = screen.getByRole("group", { name: RESET_ADVANCED_QUESTION });
+    expect(within(ask).getByRole("button", { name: "Keep my values" })).toHaveFocus();
+    await userEvent.click(within(ask).getByRole("button", { name: "Keep my values" }));
+    expect(api.resetLocalAi).not.toHaveBeenCalled();
+    expect(screen.queryByRole("group", { name: RESET_ADVANCED_QUESTION })).toBeNull();
+    expect(screen.getByLabelText("GPU layers")).toHaveValue("20");
+    await userEvent.click(screen.getByRole("button", { name: "Save local AI" }));
+    expect(api.saveLocalAi).toHaveBeenCalledWith(config({ manual: { ...config().manual, ngl: 20 } }));
+  });
+
+  it.each([
+    {
+      label: /Pause while gaming/,
+      saved: { pauseForGames: false },
+      line: "Local AI keeps running while gaming or a fullscreen app is in front.",
+    },
+    {
+      label: /Switch to a faster model when this one is too slow/,
+      saved: { autoSwitchTooSlow: true },
+      line: `${PRODUCT_NAME} switches to a faster model on disk when measured speed falls below 2 tok/s.`,
+    },
+  ])("flipping $label saves only that field and keeps unsaved GPU layers pending", async ({ label, saved, line }) => {
+    const v = PROFILES["16 GB GPU"];
+    api.getLocalAi.mockResolvedValue(v);
+    api.saveLocalAi.mockImplementation(async (sent) => ({ ...v, config: sent }));
+    render(<LocalAi />);
+    await openAdvanced();
+    await userEvent.type(screen.getByLabelText("GPU layers"), "20");
+    await userEvent.type(screen.getByLabelText(/Always pause for these apps/), "blender");
+    await userEvent.click(screen.getByLabelText(label));
+
+    expect(api.saveLocalAi).toHaveBeenCalledTimes(1);
+    expect(api.saveLocalAi).toHaveBeenLastCalledWith(config(saved));
+    expect(api.saveLocalAi.mock.calls[0][0].manual.ngl).toBeNull();
+    expect(await screen.findByText(line)).toBeInTheDocument();
+    expect(screen.getByLabelText("GPU layers")).toHaveValue("20");
+    expect(screen.getByLabelText(/Always pause for these apps/)).toHaveValue("blender");
+
+    await userEvent.click(screen.getByRole("button", { name: "Save local AI" }));
+    expect(api.saveLocalAi).toHaveBeenLastCalledWith(
+      config({ ...saved, manual: { ...config().manual, ngl: 20, denyApps: ["blender"] } }),
+    );
   });
 
   it("offers Get engine when the local engine is missing", async () => {
@@ -1126,5 +1217,432 @@ describe("LocalAi", () => {
     render(<LocalAi />);
     await screen.findByRole("button", { name: "Rescan" });
     expect(screen.queryByText("Using Host GPU")).toBeNull();
+  });
+
+  it("shows immediate unload and load progress before setLocalPreferred resolves", async () => {
+    const base = PROFILES["16 GB GPU"];
+    const nextId = IDS["Gemma 4 12B"];
+    api.getLocalAi.mockResolvedValue({
+      ...base,
+      status: { ...base.status, model: "Gemma 4 26B-A4B" },
+      running: {
+        ...base.running,
+        loaded: true,
+        lines: ["Running now: Gemma 4 26B-A4B (Q4_K_M) on GPU"],
+      },
+    });
+    let resolveSwitch: (v: LocalAiView) => void = () => {};
+    api.setLocalPreferred.mockImplementationOnce(
+      () => new Promise<LocalAiView>((resolve) => (resolveSwitch = resolve)),
+    );
+
+    render(<LocalAi />);
+    const select = await screen.findByRole("combobox", { name: "Local model" });
+    await userEvent.selectOptions(select, nextId);
+
+    // Before the backend IPC returns, immediate unload progress appears and dropdown shows pick.
+    expect(
+      screen.getByText("Unloading Gemma 4 26B-A4B…", { selector: ".local-preferred-loading" }),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("progressbar", { name: "Unloading Gemma 4 26B-A4B…" })).toBeInTheDocument();
+    expect(select).toHaveValue(nextId);
+
+    // Streaming backend event advances step from unloading -> loading -> idle.
+    modelLoadEvent({
+      phase: "loading",
+      model: "Gemma 4 12B",
+      label: "Loading Gemma 4 12B",
+    });
+    expect(
+      screen.getByText("Loading Gemma 4 12B…", { selector: ".local-preferred-loading" }),
+    ).toBeInTheDocument();
+
+    modelLoadEvent({ phase: "idle", model: "", label: "" });
+    resolveSwitch({
+      ...base,
+      config: config({ preferredModel: nextId }),
+      status: { ...base.status, model: "Gemma 4 12B" },
+      forcedLabel: "Gemma 4 12B",
+      loadingModel: false,
+      running: {
+        ...base.running,
+        loaded: true,
+        keptLoaded: true,
+        lines: ["Running now: Gemma 4 12B (Q4_K_M) on GPU"],
+      },
+    });
+
+    await waitFor(() =>
+      expect(screen.queryByRole("progressbar")).toBeNull(),
+    );
+    expect(
+      screen.getByText("Local: Gemma 4 12B is loaded and replaces online models."),
+    ).toBeInTheDocument();
+  });
+
+  it("never claims a model is loaded when running.loaded is false", async () => {
+    const base = PROFILES["8 GB GPU"];
+    const nextId = IDS["Gemma 4 E4B"];
+    api.getLocalAi.mockResolvedValue(base);
+    api.setLocalPreferred.mockResolvedValue({
+      ...base,
+      config: config({ preferredModel: nextId }),
+      forcedLabel: "Gemma 4 E4B",
+      loadingModel: false,
+      loadError: null,
+      running: { ...base.running, loaded: false, lines: [] },
+    });
+
+    render(<LocalAi />);
+    const select = await screen.findByRole("combobox", { name: "Local model" });
+    await userEvent.selectOptions(select, nextId);
+
+    expect(
+      await screen.findByText("Could not load Gemma 4 E4B."),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/is loaded and replaces online models/)).toBeNull();
+  });
+
+  it("shows deferred note instead of is loaded while another reply is still running", async () => {
+    const base = PROFILES["16 GB GPU"];
+    const nextId = IDS["Gemma 4 12B"];
+    api.getLocalAi.mockResolvedValue({
+      ...base,
+      status: { ...base.status, model: "Gemma 4 26B-A4B" },
+      running: {
+        ...base.running,
+        loaded: true,
+        lines: ["Running now: Gemma 4 26B-A4B (Q4_K_M) on GPU"],
+      },
+    });
+    api.setLocalPreferred.mockResolvedValue({
+      ...base,
+      config: config({ preferredModel: nextId }),
+      status: { ...base.status, model: "Gemma 4 26B-A4B" },
+      forcedLabel: "Gemma 4 12B",
+      loadingModel: false,
+      loadError: null,
+      running: {
+        ...base.running,
+        loaded: true,
+        keptLoaded: true,
+        lines: ["Running now: Gemma 4 26B-A4B (Q4_K_M) on GPU"],
+      },
+    });
+
+    render(<LocalAi />);
+    const select = await screen.findByRole("combobox", { name: "Local model" });
+    await userEvent.selectOptions(select, nextId);
+
+    expect(
+      await screen.findByText("Saved Gemma 4 12B; it will switch on your next local reply."),
+    ).toBeInTheDocument();
+    expect(screen.getByLabelText("Local: Gemma 4 12B")).toHaveTextContent(
+      "Local: Gemma 4 12B (pending)",
+    );
+    expect(screen.queryByText(/is loaded and replaces online models/)).toBeNull();
+  });
+
+  it("registers the model-load listener once, so an event reaches it once, and removes it on unmount", async () => {
+    api.getLocalAi.mockResolvedValue(PROFILES["16 GB GPU"]);
+
+    const { unmount } = render(<LocalAi />);
+    await screen.findByRole("combobox", { name: "Local model" });
+    await waitFor(() => expect(api.onLocalModelLoad).toHaveBeenCalledTimes(1));
+    expect(modelLoadEvents).toHaveLength(1);
+
+    modelLoadEvent({ phase: "loading", model: "Gemma 4 12B", label: "Loading Gemma 4 12B" });
+    expect(modelLoadDeliveries.count).toBe(1);
+    expect(
+      screen.getByText("Loading Gemma 4 12B…", { selector: ".local-preferred-loading" }),
+    ).toBeInTheDocument();
+
+    unmount();
+    expect(modelLoadEvents).toHaveLength(0);
+
+    modelLoadEvent({ phase: "idle", model: "", label: "" });
+    expect(modelLoadDeliveries.count).toBe(1);
+  });
+
+  it("guards Local AI action buttons against double-clicks and renders feedback beside each control", async () => {
+    const base = PROFILES["16 GB GPU"];
+    api.getLocalAi.mockResolvedValue({
+      ...base,
+      engine: { ...base.engine, state: "missing", button: "Get engine" },
+      draftOffer: GEMMA_OFFER,
+      running: { ...base.running, loaded: true, keptLoaded: false, dynamic: false },
+    });
+
+    let resolveKeep: (v: LocalAiView) => void = () => {};
+    api.setLocalKeepLoaded.mockImplementationOnce(
+      () => new Promise<LocalAiView>((resolve) => (resolveKeep = resolve)),
+    );
+    let resolveDyn: (v: LocalAiView) => void = () => {};
+    api.setLocalDynamic.mockImplementationOnce(
+      () => new Promise<LocalAiView>((resolve) => (resolveDyn = resolve)),
+    );
+    let resolveUnload: (v: LocalAiView) => void = () => {};
+    api.unloadLocalModel.mockImplementationOnce(
+      () => new Promise<LocalAiView>((resolve) => (resolveUnload = resolve)),
+    );
+    let resolveUse: (v: LocalAiView) => void = () => {};
+    api.setLocalUse.mockImplementationOnce(
+      () => new Promise<LocalAiView>((resolve) => (resolveUse = resolve)),
+    );
+    let resolveTidy: (v: LocalAiView) => void = () => {};
+    api.setPromptTidy.mockImplementationOnce(
+      () => new Promise<LocalAiView>((resolve) => (resolveTidy = resolve)),
+    );
+    let resolveEngine: (v: LocalAiView["engine"]) => void = () => {};
+    api.startLocalEngineDownload.mockImplementationOnce(
+      () => new Promise<LocalAiView["engine"]>((resolve) => (resolveEngine = resolve)),
+    );
+    let rejectDraft: (e: Error) => void = () => {};
+    api.startLocalDrafterDownload.mockImplementationOnce(
+      () => new Promise<void>((_, reject) => (rejectDraft = reject)),
+    );
+    let resolveCancelEngine: () => void = () => {};
+    api.cancelLocalEngineDownload.mockImplementationOnce(
+      () => new Promise<void>((resolve) => (resolveCancelEngine = resolve)),
+    );
+
+    render(<LocalAi />);
+    await screen.findByRole("button", { name: "Keep loaded" });
+
+    // Double-click Keep loaded -> 1 call, disabled while pending, confirmation inside Running now.
+    await userEvent.dblClick(screen.getByRole("button", { name: "Keep loaded" }));
+    expect(api.setLocalKeepLoaded).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("button", { name: "Keep loaded" })).toBeDisabled();
+    resolveKeep({ ...base, running: { ...base.running, loaded: true, keptLoaded: true, dynamic: false } });
+    const runningGroup = screen.getByLabelText("Running now");
+    expect(
+      await within(runningGroup).findByText("Model will stay loaded."),
+    ).toBeInTheDocument();
+
+    // Toggle back to Let it unload -> confirmation inside Running now.
+    api.setLocalKeepLoaded.mockResolvedValueOnce({
+      ...base,
+      running: { ...base.running, loaded: true, keptLoaded: false, dynamic: false },
+    });
+    await userEvent.click(screen.getByRole("button", { name: "Let it unload" }));
+    expect(
+      await within(runningGroup).findByText("Model can unload when idle."),
+    ).toBeInTheDocument();
+
+    // Double-click Dynamic & Unload now -> 1 call each, disabled while pending.
+    await userEvent.dblClick(screen.getByRole("button", { name: "Turn on Dynamic" }));
+    expect(api.setLocalDynamic).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("button", { name: "Turn on Dynamic" })).toBeDisabled();
+    resolveDyn({ ...base, running: { ...base.running, loaded: true, dynamic: true } });
+    expect(
+      await within(runningGroup).findByText("Dynamic is on: each task gets the model best at it."),
+    ).toBeInTheDocument();
+
+    await userEvent.dblClick(screen.getByRole("button", { name: "Unload now" }));
+    expect(api.unloadLocalModel).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("button", { name: "Unload now" })).toBeDisabled();
+    resolveUnload({ ...base, running: { ...base.running, loaded: false } });
+    expect(
+      await within(runningGroup).findByText("Unloaded the model. It loads again with the next reply."),
+    ).toBeInTheDocument();
+
+    // Running error renders inline inside Running now with .error class.
+    api.setLocalDynamic.mockRejectedValueOnce(new Error("dynamic toggle failed"));
+    await userEvent.click(screen.getByRole("button", { name: "Turn off Dynamic" }));
+    expect(await within(runningGroup).findByText("dynamic toggle failed")).toHaveClass(
+      "note",
+      "local-note",
+      "error",
+    );
+
+    // Double-click Typo tidy -> 1 call, disabled while pending, status & error inside Typo tidy group.
+    const tidyGroup = screen.getByRole("group", { name: "Typo tidy" });
+    await userEvent.dblClick(within(tidyGroup).getByRole("switch"));
+    expect(api.setPromptTidy).toHaveBeenCalledTimes(1);
+    expect(within(tidyGroup).getByRole("switch")).toBeDisabled();
+    resolveTidy({ ...base, tidy: { ...base.tidy, on: true } });
+    expect(
+      await within(tidyGroup).findByText("Typo tidy is on: the on-device model fixes typos while it's loaded."),
+    ).toBeInTheDocument();
+    api.setPromptTidy.mockRejectedValueOnce(new Error("tidy save failed"));
+    await userEvent.click(within(tidyGroup).getByRole("switch"));
+    expect(await within(tidyGroup).findByText("tidy save failed")).toHaveClass(
+      "note",
+      "local-note",
+      "error",
+    );
+
+    // Double-click Use Local AI -> 1 call, disabled while pending, status & error inside Use Local AI group.
+    const useGroup = screen.getByRole("group", { name: "Use Local AI" });
+    await userEvent.dblClick(within(useGroup).getByRole("switch"));
+    expect(api.setLocalUse).toHaveBeenCalledTimes(1);
+    expect(within(useGroup).getByRole("switch")).toBeDisabled();
+    resolveUse({ ...base, localUse: { ...base.localUse, on: false } });
+    expect(
+      await within(useGroup).findByText("Local AI is off: nothing runs on the on-device model."),
+    ).toBeInTheDocument();
+    api.setLocalUse.mockRejectedValueOnce(new Error("use toggle failed"));
+    await userEvent.click(within(useGroup).getByRole("switch"));
+    expect(await within(useGroup).findByText("use toggle failed")).toHaveClass(
+      "note",
+      "local-note",
+      "error",
+    );
+
+    // Double-click Get engine & Cancel -> 1 call each, disabled while pending, status & error inside Local engine.
+    await userEvent.dblClick(screen.getByRole("button", { name: "Get engine" }));
+    expect(api.startLocalEngineDownload).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("button", { name: "Get engine" })).toBeDisabled();
+    resolveEngine({ ...base.engine, state: "downloading", button: "Cancel" });
+    const engineGroup = screen.getByLabelText("Local engine");
+    await userEvent.dblClick(await within(engineGroup).findByRole("button", { name: "Cancel" }));
+    expect(api.cancelLocalEngineDownload).toHaveBeenCalledTimes(1);
+    expect(within(engineGroup).getByRole("button", { name: "Cancel" })).toBeDisabled();
+    resolveCancelEngine();
+    expect(
+      await within(engineGroup).findByText("Cancelled the engine download."),
+    ).toBeInTheDocument();
+    api.cancelLocalEngineDownload.mockRejectedValueOnce(new Error("engine cancel failed"));
+    await userEvent.click(within(engineGroup).getByRole("button", { name: "Cancel" }));
+    expect(await within(engineGroup).findByText("engine cancel failed")).toHaveClass(
+      "note",
+      "local-note",
+      "error",
+    );
+
+    // Double-click Install draft -> disabled while pending, failure renders inline with .error class.
+    await userEvent.click(screen.getByText("Advanced"));
+    const draftGroup = screen.getByLabelText("Draft model offer");
+    const draftBtn = within(draftGroup).getByRole("button", { name: GEMMA_OFFER.button });
+    await userEvent.dblClick(draftBtn);
+    expect(api.startLocalDrafterDownload).toHaveBeenCalledTimes(1);
+    expect(draftBtn).toBeDisabled();
+    rejectDraft(new Error("draft server down"));
+    const draftErr = await within(draftGroup).findByText("draft server down");
+    expect(draftErr).toHaveClass("note", "local-note", "error");
+  });
+
+  it("falls back to the panel status slot for draft errors when the draft offer block is gone", async () => {
+    const base = PROFILES["16 GB GPU"];
+    api.getLocalAi.mockResolvedValue({
+      ...base,
+      draftOffer: GEMMA_OFFER,
+    });
+    let rejectDraft: (e: Error) => void = () => {};
+    api.startLocalDrafterDownload.mockImplementationOnce(
+      () => new Promise<void>((_, reject) => (rejectDraft = reject)),
+    );
+
+    render(<LocalAi />);
+    await userEvent.click(await screen.findByText("Advanced"));
+    const draftGroup = screen.getByLabelText("Draft model offer");
+    await userEvent.click(within(draftGroup).getByRole("button", { name: GEMMA_OFFER.button }));
+
+    // Rescan returns a view with no draft offer / progress / pause before the click rejects.
+    api.rescanLocalAi.mockResolvedValueOnce({ ...base, draftOffer: null });
+    await userEvent.click(screen.getByRole("button", { name: "Rescan" }));
+    await waitFor(() => expect(screen.queryByLabelText("Draft model offer")).toBeNull());
+
+    rejectDraft(new Error("draft offer expired"));
+    const fallbackErr = await screen.findByText("draft offer expired");
+    expect(fallbackErr).toHaveClass("note", "local-note", "error");
+  });
+
+  it("allows GPU layers to hold 0 and lets Unload after idle be cleared without snapping to 1", async () => {
+    const base = PROFILES["16 GB GPU"];
+    api.getLocalAi.mockResolvedValue(base);
+    api.saveLocalAi.mockImplementation(async (sent) => ({ ...base, config: sent }));
+    render(<LocalAi />);
+    await openAdvanced();
+
+    const nglInput = screen.getByLabelText("GPU layers");
+    await userEvent.type(nglInput, "0");
+    expect(nglInput).toHaveValue("0");
+
+    // Flipping a top-level toggle must keep unsaved "0" in GPU layers.
+    await userEvent.click(screen.getByLabelText(/Pause while gaming/));
+    expect(api.saveLocalAi).toHaveBeenCalledTimes(1);
+    expect(api.saveLocalAi.mock.calls[0][0].manual.ngl).toBeNull();
+    expect(nglInput).toHaveValue("0");
+
+    // Clearing Unload after idle keeps it empty mid-edit so typing "25" produces "25", not "125".
+    const idleInput = screen.getByLabelText("Unload after idle (minutes)");
+    await userEvent.clear(idleInput);
+    expect(idleInput).toHaveValue("");
+    await userEvent.type(idleInput, "25");
+    expect(idleInput).toHaveValue("25");
+
+    await userEvent.click(screen.getByRole("button", { name: "Save local AI" }));
+    expect(api.saveLocalAi).toHaveBeenLastCalledWith(
+      config({
+        pauseForGames: false,
+        manual: {
+          ...config().manual,
+          ngl: 0,
+          idleMinutes: 25,
+        },
+      }),
+    );
+    expect(nglInput).toHaveValue("0");
+
+    // Clearing GPU layers back to blank saves null (Auto).
+    await userEvent.clear(nglInput);
+    await userEvent.click(screen.getByRole("button", { name: "Save local AI" }));
+    expect(api.saveLocalAi).toHaveBeenLastCalledWith(
+      config({
+        pauseForGames: false,
+        manual: {
+          ...config().manual,
+          ngl: null,
+          idleMinutes: 25,
+        },
+      }),
+    );
+  });
+
+  it("moves focus to I understand on open, closes on Escape, and returns focus to Add", async () => {
+    const base = PROFILES["8 GB GPU"];
+    const path = "/models/third-party-chat.gguf";
+    const file: LocalFileRow = {
+      path,
+      name: "third-party-chat.gguf",
+      size: "4.6 GB",
+      source: "On this PC",
+      thirdParty: true,
+      abliterated: false,
+      needsNotice: true,
+    };
+    api.getLocalAi.mockResolvedValue({
+      ...base,
+      picker: { ...base.picker, onThisPc: [file] },
+    });
+
+    render(<LocalAi />);
+    await openAdvanced();
+
+    const row = within(screen.getByRole("list", { name: "On this PC" })).getByRole("listitem", {
+      name: file.name,
+    });
+    const addBtn = within(row).getByRole("button", { name: "Add" });
+    await userEvent.click(addBtn);
+
+    const notice = await screen.findByRole("alertdialog", { name: "About this model" });
+    const acceptBtn = within(notice).getByRole("button", { name: "I understand" });
+    expect(document.activeElement).toBe(acceptBtn);
+
+    // Escape closes/cancels the notice without adding the file and restores focus to Add.
+    await userEvent.keyboard("{Escape}");
+    expect(screen.queryByRole("alertdialog", { name: "About this model" })).toBeNull();
+    expect(added()).toEqual([]);
+    expect(document.activeElement).toBe(addBtn);
+
+    // Re-opening and clicking Cancel also closes and returns focus to Add.
+    await userEvent.click(addBtn);
+    const reopened = await screen.findByRole("alertdialog", { name: "About this model" });
+    expect(document.activeElement).toBe(within(reopened).getByRole("button", { name: "I understand" }));
+    await userEvent.click(within(reopened).getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("alertdialog", { name: "About this model" })).toBeNull();
+    expect(added()).toEqual([]);
+    expect(document.activeElement).toBe(addBtn);
   });
 });

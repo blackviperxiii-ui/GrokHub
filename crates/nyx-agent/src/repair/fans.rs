@@ -488,10 +488,7 @@ mod tests {
         );
         let pwm = [PathBuf::from("/sys/class/hwmon/hwmon2/pwm1")];
         assert_eq!(
-            classify_step(
-                "sh -c 'echo 255 > /sys/class/hwmon/hwmon2/pwm1'",
-                &pwm
-            ),
+            classify_step("sh -c 'echo 255 > /sys/class/hwmon/hwmon2/pwm1'", &pwm),
             StepClass::Soft
         );
     }

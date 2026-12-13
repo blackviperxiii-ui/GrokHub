@@ -4,13 +4,11 @@
 //! under Always, and refuse when nobody is here.
 
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
 #[cfg(not(test))]
 use std::sync::LazyLock;
+use std::sync::{Arc, RwLock};
 
-use nyx_core::home_devices::{
-    exposes, kind_from_entity, Action, ArmMode, CoverKind, DeviceKind,
-};
+use nyx_core::home_devices::{exposes, kind_from_entity, Action, ArmMode, CoverKind, DeviceKind};
 use serde_json::{json, Map, Value};
 
 use super::{str_field, ToolOutput};
@@ -202,10 +200,9 @@ pub fn set_home_code(entity_id: &str, code: &str) {
             .unwrap_or_else(|e| e.into_inner())
             .insert(entity_id.to_string(), code.to_string());
         let account = format!("home-code-{entity_id}");
-        let backend = crate::keyring_blob::OsBackend::new(
-            nyx_core::brand::INTERNAL_ID,
-            |e| format!("keychain: {e}"),
-        );
+        let backend = crate::keyring_blob::OsBackend::new(nyx_core::brand::INTERNAL_ID, |e| {
+            format!("keychain: {e}")
+        });
         let _ = crate::keyring_blob::set(&backend, &account, code);
     }
 }
@@ -226,10 +223,9 @@ fn get_home_code(entity_id: &str) -> Option<String> {
             return Some(c);
         }
         let account = format!("home-code-{entity_id}");
-        let backend = crate::keyring_blob::OsBackend::new(
-            nyx_core::brand::INTERNAL_ID,
-            |e| format!("keychain: {e}"),
-        );
+        let backend = crate::keyring_blob::OsBackend::new(nyx_core::brand::INTERNAL_ID, |e| {
+            format!("keychain: {e}")
+        });
         match crate::keyring_blob::get(&backend, &account) {
             Ok(Some(c)) if !c.trim().is_empty() => {
                 CODE_MAP
@@ -329,8 +325,7 @@ fn set_pending_silence(entity_id: Option<&str>) {
     TEST_SILENCE.with(|s| *s.borrow_mut() = entity_id.map(str::to_string));
     #[cfg(not(test))]
     {
-        *PENDING_SILENCE.write().unwrap_or_else(|e| e.into_inner()) =
-            entity_id.map(str::to_string);
+        *PENDING_SILENCE.write().unwrap_or_else(|e| e.into_inner()) = entity_id.map(str::to_string);
     }
 }
 
@@ -439,8 +434,13 @@ pub(crate) fn exposure_class(name: &str, arguments: &str) -> Option<HardClass> {
             } else {
                 kind_of(&device).unwrap_or(DeviceKind::Cover(CoverKind::Unknown))
             };
-            exposes(kind, Action::OpenCover { position: cover_position(&args) })
-                .then_some(HardClass::PhysicalAccess)
+            exposes(
+                kind,
+                Action::OpenCover {
+                    position: cover_position(&args),
+                },
+            )
+            .then_some(HardClass::PhysicalAccess)
         }
         RUN_SCENE => scene_exposure(&args),
         CALL_SERVICE => call_service_exposure(&args),
@@ -460,8 +460,8 @@ fn scene_exposure(args: &Value) -> Option<HardClass> {
         Some(SceneBody::Members(members)) => {
             for m in &members {
                 let target = m.target_state.trim().to_ascii_lowercase();
-                let kind = kind_of(&m.entity_id)
-                    .unwrap_or_else(|| kind_from_entity(&m.entity_id, None));
+                let kind =
+                    kind_of(&m.entity_id).unwrap_or_else(|| kind_from_entity(&m.entity_id, None));
                 let hard = match kind {
                     DeviceKind::Lock => target == "unlocked",
                     DeviceKind::Alarm => target == "disarmed",
@@ -1088,7 +1088,11 @@ fn ok_or(result: Result<String, String>) -> ToolOutput {
     }
 }
 
-fn with_undo(entity: &str, reason: &str, apply: impl FnOnce() -> Result<String, String>) -> ToolOutput {
+fn with_undo(
+    entity: &str,
+    reason: &str,
+    apply: impl FnOnce() -> Result<String, String>,
+) -> ToolOutput {
     match super::home_device_change::record_free(entity, reason, apply) {
         Ok((text, _)) => ToolOutput::ok(text),
         Err(err) => ToolOutput::err(err),
@@ -1251,12 +1255,7 @@ pub fn run(name: &str, args: &Value) -> ToolOutput {
                 Ok(d) => d,
                 Err(e) => return e,
             };
-            ok_or(host.call_service(
-                "lock",
-                "unlock",
-                Some(entity.as_str()),
-                data.as_ref(),
-            ))
+            ok_or(host.call_service("lock", "unlock", Some(entity.as_str()), data.as_ref()))
         }
         LOCK => {
             let entity = match require_device(args) {
@@ -1793,8 +1792,8 @@ mod tests {
 
     #[test]
     fn set_level_undo_lock_no_line_and_put_refuses_unlock() {
-        use crate::harness::{undo_change, ChangeLedger, ChangeKind, ChangeTarget, UndoAsk};
         use super::super::home_device_change::{self, DeviceTarget};
+        use crate::harness::{undo_change, ChangeKind, ChangeLedger, ChangeTarget, UndoAsk};
 
         let dir = std::env::temp_dir().join(format!(
             "grokhub-home-undo-{}-{}",
@@ -1812,10 +1811,7 @@ mod tests {
         fake.set_brightness("light.kitchen", 80);
         let _g = TestHost::set(fake.clone());
 
-        let out = run(
-            SET_LEVEL,
-            &json!({"device":"ha:light.kitchen","level":20}),
-        );
+        let out = run(SET_LEVEL, &json!({"device":"ha:light.kitchen","level":20}));
         assert!(!out.failed, "{}", out.text);
         fake.calls.lock().unwrap().clear();
 
@@ -1865,10 +1861,7 @@ mod tests {
         let before = ChangeLedger::load_kind(&dir, ChangeKind::Device)
             .all()
             .len();
-        let out = run(
-            SET_LEVEL,
-            &json!({"device":"ha:light.kitchen","level":20}),
-        );
+        let out = run(SET_LEVEL, &json!({"device":"ha:light.kitchen","level":20}));
         assert!(!out.failed);
         let after = ChangeLedger::load_kind(&dir, ChangeKind::Device)
             .all()
@@ -1941,10 +1934,7 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        crate::harness::use_key_store_for(
-            &dir,
-            Arc::new(crate::harness::MemoryKeyStore::new()),
-        );
+        crate::harness::use_key_store_for(&dir, Arc::new(crate::harness::MemoryKeyStore::new()));
         let r = Routine::parse(
             r#"{"version":1,"name":"unlock","steps":[{"id":"u","tool":"home_unlock","args":{"device":"ha:lock.front"}}]}"#,
         )

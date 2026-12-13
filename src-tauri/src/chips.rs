@@ -10,9 +10,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Mutex;
 
-use nyx_core::{
-    ChipAction, ChipClient, ChipInput, ChipMemory, ChipSignals, QuickChip, RankCtx,
-};
+use nyx_core::{ChipAction, ChipClient, ChipInput, ChipMemory, ChipSignals, QuickChip, RankCtx};
 use serde::{Deserialize, Serialize};
 
 use crate::settings::Lane;
@@ -916,10 +914,7 @@ mod tests {
         );
         assert_eq!(wire(&chip("sh-1", "$ ls", ChipKind::Shell), "chat"), None);
         assert_eq!(
-            wire(
-                &chip(nyx_core::UNDO_CHIP_ID, "x", ChipKind::Chat),
-                "chat"
-            ),
+            wire(&chip(nyx_core::UNDO_CHIP_ID, "x", ChipKind::Chat), "chat"),
             None
         );
         assert_eq!(

@@ -317,7 +317,9 @@ mod tests {
         assert!(empty.contains("WORK_PIN"));
         assert!(empty.contains("this computer"));
         assert!(empty.contains("Resume it"));
-        assert!(empty.contains("find another way (another tool, source or route, or an install) and continue."));
+        assert!(empty.contains(
+            "find another way (another tool, source or route, or an install) and continue."
+        ));
         assert!(!empty.contains("try one other path"));
         assert!(empty.contains("or publishing"));
     }

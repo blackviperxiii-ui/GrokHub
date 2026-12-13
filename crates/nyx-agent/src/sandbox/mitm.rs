@@ -70,7 +70,10 @@ pub struct Mitm {
 }
 
 fn provider() -> Arc<rustls::crypto::CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    // Workspace policy uses ring rather than aws-lc-rs.
+    #[allow(deprecated)]
+    let provider = rustls::crypto::ring::default_provider();
+    Arc::new(provider)
 }
 
 /// This session's terminator, made on first use: `None` when no masked token

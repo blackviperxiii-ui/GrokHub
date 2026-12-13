@@ -19,6 +19,11 @@ import {
 import { errorText } from "./errorText";
 import { useRovingTabs } from "./features/roving-tabs/useRovingTabs";
 import { DownloadCancelBar } from "./Progress";
+import { PRODUCT_NAME } from "./brand";
+import { ConfirmRow } from "./ui";
+
+export const HF_NOTE = `Find more models that run on this PC. Each one comes as quantized files (GGUF): smaller files use less memory and lose a little quality. ${PRODUCT_NAME} picks which model to use, so a download joins Auto.`;
+export const HF_NO_FILES = `No model files here that ${PRODUCT_NAME} can run.`;
 
 function bucketLabel(bucket: LocalBucket): string {
   switch (bucket) {
@@ -37,6 +42,19 @@ function bucketLabel(bucket: LocalBucket): string {
       return _exhaustive;
     }
   }
+}
+
+/** Extract a human-readable size token (e.g. `"4.7 GB"`) from a catalog row summary line. */
+function rowSizeLabel(line: string): string | null {
+  const m = line.match(/\b(\d+(?:\.\d+)?\s*(?:GB|MB))\b/i);
+  return m?.[1] ?? null;
+}
+
+function removeRowQuestion(row: LibraryRow): string {
+  const size = rowSizeLabel(row.line);
+  return size
+    ? `Remove ${row.name}? ${size}. You can download it again.`
+    : `Remove ${row.name}? You can download it again.`;
 }
 
 /** Strip raw scanner `"Blocked:"` prefixes so users only see friendly copy. */
@@ -105,10 +123,20 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
   const [hfRepo, setHfRepo] = useState<string | null>(null);
   const [hfFiles, setHfFiles] = useState<HfGgufFile[]>([]);
   const [hfNote, setHfNote] = useState<string | null>(null);
+  const [hfError, setHfError] = useState<string | null>(null);
   const [hfBusy, setHfBusy] = useState(false);
   const [showAll, setShowAll] = useState(false);
   /** Optimistic: Download lineup clicked before the worker status arrives. */
   const [lineupBusy, setLineupBusy] = useState(false);
+  const [canceling, setCanceling] = useState(false);
+  const [cancelError, setCancelError] = useState<{ place: string; message: string } | null>(null);
+  const [confirmRemove, setConfirmRemove] = useState<{
+    kind: "row" | "retired";
+    id: string;
+    question: string;
+  } | null>(null);
+  const [busyIds, setBusyIds] = useState<string[]>([]);
+  const busyIdsRef = useRef(new Set<string>());
   const { onKeyDown: onTabListKeyDown } = useRovingTabs({
     onMove: (index) => {
       const label = view?.tabs[index]?.label;
@@ -147,26 +175,51 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
   const show = (next: LibraryView) => {
     setView(next);
     setStatus(next.status);
-    if (!next.status.running && !next.status.job) setLineupBusy(false);
+    if (!next.status.running && !next.status.job) {
+      setLineupBusy(false);
+      setCancelError(null);
+    }
   };
-  const run = async (act: () => Promise<LibraryView>) => {
+  const run = async (act: () => Promise<LibraryView>): Promise<boolean> => {
     setError(null);
     try {
       show(await act());
+      return true;
     } catch (err) {
       setError(errorText(err));
       setLineupBusy(false);
+      return false;
+    }
+  };
+  const runRow = async (id: string, act: () => Promise<LibraryView>): Promise<boolean> => {
+    if (busyIdsRef.current.has(id)) return false;
+    busyIdsRef.current.add(id);
+    setBusyIds((prev) => (prev.includes(id) ? prev : [...prev, id]));
+    try {
+      return await run(act);
+    } finally {
+      busyIdsRef.current.delete(id);
+      setBusyIds((prev) => prev.filter((item) => item !== id));
     }
   };
   const startLineup = () => {
-    if (!view?.lineup?.ids.length) return;
+    if (!view?.lineup?.ids.length || lineupBusy) return;
     setLineupBusy(true);
     setError(null);
+    setCancelError(null);
     void run(() => downloadModels(view.lineup!.ids));
   };
-  const cancelDownloads = () => {
-    setLineupBusy(false);
-    void cancelModelDownloads();
+  const cancelDownloads = (place: string) => {
+    if (canceling) return;
+    setCanceling(true);
+    setCancelError(null);
+    void Promise.resolve(cancelModelDownloads())
+      .catch((err: unknown) => {
+        setCancelError({ place, message: errorText(err) });
+      })
+      .finally(() => {
+        setCanceling(false);
+      });
   };
 
   const reload = () => {
@@ -187,7 +240,10 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
     );
     void onModelLibraryEvent((next) => {
       setStatus(next);
-      if (!next.running && !next.job) setLineupBusy(false);
+      if (!next.running && !next.job) {
+        setLineupBusy(false);
+        setCancelError(null);
+      }
       // The worker stopped: rows changed on disk, so read them again.
       if (!next.running) {
         getModelLibrary().then(
@@ -234,6 +290,7 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
 
   const action = (row: LibraryRow) => {
     const failed = status.errors[row.id];
+    const rowBusy = busyIds.includes(row.id);
     if (row.state === "notSafe" || failed?.notSafe) {
       if (failed?.alternative) {
         const alt = failed.alternative;
@@ -242,7 +299,8 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
             type="button"
             className="quiet"
             data-fetch
-            onClick={() => void run(() => downloadModels([alt.id]))}
+            disabled={rowBusy}
+            onClick={() => void runRow(row.id, () => downloadModels([alt.id]))}
           >
             Switch to {alt.name}
           </button>
@@ -258,28 +316,59 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
             type="button"
             className="quiet"
             data-fetch
-            onClick={() => void run(() => downloadModels([row.id]))}
+            disabled={rowBusy}
+            onClick={() => void runRow(row.id, () => downloadModels([row.id]))}
           >
             {row.state === "resume" ? `Resume ${row.name}` : `Download ${row.name}`}
           </button>
         );
       case "downloaded":
-        return (
-          <button type="button" className="quiet" onClick={() => void run(() => removeLibraryModel(row.id))}>
+        return confirmRemove?.kind === "row" && confirmRemove.id === row.id ? (
+          <ConfirmRow
+            question={confirmRemove.question}
+            action="Remove"
+            busy={rowBusy}
+            onConfirm={() => {
+              void runRow(row.id, () => removeLibraryModel(row.id)).then((ok) => {
+                if (ok) setConfirmRemove(null);
+              });
+            }}
+            onCancel={() => setConfirmRemove(null)}
+          />
+        ) : (
+          <button
+            type="button"
+            className="quiet"
+            disabled={rowBusy}
+            onClick={() =>
+              setConfirmRemove({
+                kind: "row",
+                id: row.id,
+                question: removeRowQuestion(row),
+              })
+            }
+          >
             Remove {row.name}
           </button>
         );
       case "downloading":
         return (
           status.job && (
-            <DownloadCancelBar
-              line={status.job.line}
-              pct={status.job.pct}
-              label={`${row.name} download progress`}
-              className="local-draft-progress"
-              onCancel={cancelDownloads}
-              cancelLabel="Cancel"
-            />
+            <>
+              <DownloadCancelBar
+                line={status.job.line}
+                pct={status.job.pct}
+                label={`${row.name} download progress`}
+                className="local-draft-progress"
+                onCancel={() => cancelDownloads(row.id)}
+                cancelLabel={canceling ? "Canceling…" : "Cancel"}
+              />
+              {cancelError?.place === row.id && (
+                <p className="note error" role="status">
+                  {cleanErrorText(cancelError.message)}
+                </p>
+              )}
+            </>
           )
         );
       case "queued":
@@ -293,6 +382,8 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
 
   const searchHf = async () => {
     setHfBusy(true);
+    setHfHits([]);
+    setHfError(null);
     setHfNote(null);
     setHfRepo(null);
     setHfFiles([]);
@@ -300,7 +391,7 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
       setHfHits(await searchHfGguf(hfQuery.trim()));
       if (!hfQuery.trim()) setHfNote(null);
     } catch (err) {
-      setError(errorText(err));
+      setHfError(errorText(err));
     } finally {
       setHfBusy(false);
     }
@@ -308,12 +399,13 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
 
   const openHfRepo = async (repo: string) => {
     setHfBusy(true);
+    setHfError(null);
     setHfNote(null);
     setHfRepo(repo);
     try {
       setHfFiles(await listHfGgufFiles(repo));
     } catch (err) {
-      setError(errorText(err));
+      setHfError(errorText(err));
       setHfFiles([]);
     } finally {
       setHfBusy(false);
@@ -324,6 +416,7 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
   // loads, goes last, so Auto never picks it before the rest are here.
   const downloadHf = async (repo: string, paths: string[]) => {
     setHfBusy(true);
+    setHfError(null);
     setHfNote(null);
     try {
       const [first, ...rest] = paths;
@@ -333,7 +426,7 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
       }
       setHfNote(said);
     } catch (err) {
-      setError(errorText(err));
+      setHfError(errorText(err));
     } finally {
       setHfBusy(false);
     }
@@ -421,13 +514,20 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
           )}
           <div className="local-library-lineup-actions">
             {lineupDownloading ? (
-              <DownloadCancelBar
-                line={cancelProgressLine}
-                pct={cancelPct}
-                label="Lineup download progress"
-                onCancel={cancelDownloads}
-                cancelLabel="Cancel"
-              />
+              <>
+                <DownloadCancelBar
+                  line={cancelProgressLine}
+                  pct={cancelPct}
+                  label="Lineup download progress"
+                  onCancel={() => cancelDownloads("lineup")}
+                  cancelLabel={canceling ? "Canceling…" : "Cancel"}
+                />
+                {cancelError?.place === "lineup" && (
+                  <p className="note error" role="status">
+                    {cleanErrorText(cancelError.message)}
+                  </p>
+                )}
+              </>
             ) : lineup.ids.length > 0 ? (
               <button type="button" onClick={startLineup}>
                 Download lineup
@@ -468,80 +568,6 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
           )}
         </section>
       )}
-      <div className="hf-browse" aria-label="Search Hugging Face GGUF">
-        <p className="note">
-          Search Hugging Face for GGUF quants. Downloads join Auto only — there is no model picker
-          in chat.
-        </p>
-        <div className="hf-browse-search">
-          <input
-            type="search"
-            aria-label="Search Hugging Face for GGUF models"
-            placeholder="Search GGUF models"
-            value={hfQuery}
-            onChange={(e) => setHfQuery(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter") void searchHf();
-            }}
-          />
-          <button type="button" className="quiet" disabled={hfBusy} onClick={() => void searchHf()}>
-            Search
-          </button>
-        </div>
-        {hfHits.length > 0 && (
-          <ul aria-label="Hugging Face GGUF results">
-            {hfHits.map((hit) => (
-              <li key={hit.repo} className="local-library-row">
-                <p>{hit.repo}</p>
-                <p className="note">
-                  {hit.downloads.toLocaleString()} downloads
-                  {hit.gated ? " · gated" : ""}
-                </p>
-                <button
-                  type="button"
-                  className="quiet"
-                  disabled={hfBusy}
-                  onClick={() => void openHfRepo(hit.repo)}
-                >
-                  Show quants
-                </button>
-              </li>
-            ))}
-          </ul>
-        )}
-        {hfRepo && (
-          <div className="hf-browse-files" aria-label={`Quants in ${hfRepo}`}>
-            <h4>{hfRepo}</h4>
-            {hfFiles.length === 0 ? (
-              <p className="note">{hfBusy ? "Reading quants…" : "No servable GGUF files in this repo."}</p>
-            ) : (
-              <ul>
-                {hfFiles.map((file) => (
-                  <li key={file.paths.join("|")} className="local-library-row">
-                    <p>
-                      {file.label} · {file.size}{" "}
-                      <span className={`badge hf-fit-${file.fitKind}`}>{file.fit}</span>
-                    </p>
-                    <button
-                      type="button"
-                      className="quiet"
-                      disabled={hfBusy || file.fitKind === "no"}
-                      onClick={() => void downloadHf(hfRepo, file.paths)}
-                    >
-                      Download into Auto
-                    </button>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </div>
-        )}
-        {hfNote && (
-          <p className="note" role="status">
-            {hfNote}
-          </p>
-        )}
-      </div>
       <div
         className="local-library-tabs"
         role="tablist"
@@ -630,9 +656,14 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
           <p className="note">
             {status.queued > 0 ? `${status.queued} more after this one.` : "Last one in the queue."}
           </p>
-          <button type="button" className="quiet" onClick={cancelDownloads}>
-            Cancel downloads
+          <button type="button" className="quiet" disabled={canceling} onClick={() => cancelDownloads("queue")}>
+            {canceling ? "Canceling…" : "Cancel downloads"}
           </button>
+          {cancelError?.place === "queue" && (
+            <p className="note error" role="status">
+              {cleanErrorText(cancelError.message)}
+            </p>
+          )}
         </div>
       )}
       {(view.notices?.length ?? 0) > 0 && (
@@ -659,19 +690,115 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
                 <span>
                   {old.file} ({sizeLabel(old.mb)}, was {old.replacedBy})
                 </span>
-                <button
-                  type="button"
-                  className="quiet"
-                  aria-label={`Remove ${old.file}`}
-                  onClick={() => void run(() => removeRetiredModel(old.file))}
-                >
-                  Remove
-                </button>
+                {confirmRemove?.kind === "retired" && confirmRemove.id === old.file ? (
+                  <ConfirmRow
+                    question={confirmRemove.question}
+                    action="Remove"
+                    busy={busyIds.includes(old.file)}
+                    onConfirm={() => {
+                      void runRow(old.file, () => removeRetiredModel(old.file)).then((ok) => {
+                        if (ok) setConfirmRemove(null);
+                      });
+                    }}
+                    onCancel={() => setConfirmRemove(null)}
+                  />
+                ) : (
+                  <button
+                    type="button"
+                    className="quiet"
+                    aria-label={`Remove ${old.file}`}
+                    disabled={busyIds.includes(old.file)}
+                    onClick={() =>
+                      setConfirmRemove({
+                        kind: "retired",
+                        id: old.file,
+                        question: `Remove ${old.file}? ${sizeLabel(old.mb)}.`,
+                      })
+                    }
+                  >
+                    Remove
+                  </button>
+                )}
               </li>
             ))}
           </ul>
         </section>
       )}
+      <details className="settings-advanced">
+        <summary>Advanced: more models from Hugging Face</summary>
+        <div className="hf-browse" aria-label="Search Hugging Face">
+          <p className="note">{HF_NOTE}</p>
+          <div className="hf-browse-search">
+            <input
+              type="search"
+              aria-label="Search Hugging Face for models"
+              placeholder="Search models"
+              value={hfQuery}
+              onChange={(e) => setHfQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") void searchHf();
+              }}
+            />
+            <button type="button" className="quiet" disabled={hfBusy} onClick={() => void searchHf()}>
+              Search
+            </button>
+          </div>
+          {hfHits.length > 0 && (
+            <ul aria-label="Hugging Face results">
+              {hfHits.map((hit) => (
+                <li key={hit.repo} className="local-library-row">
+                  <p>{hit.repo}</p>
+                  <p className="note">
+                    {hit.downloads.toLocaleString()} downloads
+                    {hit.gated ? " · gated" : ""}
+                  </p>
+                  <button
+                    type="button"
+                    className="quiet"
+                    disabled={hfBusy}
+                    onClick={() => void openHfRepo(hit.repo)}
+                  >
+                    Show files
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+          {hfRepo && (
+            <div className="hf-browse-files" aria-label={`Files in ${hfRepo}`}>
+              <h4>{hfRepo}</h4>
+              {hfFiles.length === 0 ? (
+                <p className="note">{hfBusy ? "Reading files…" : HF_NO_FILES}</p>
+              ) : (
+                <ul>
+                  {hfFiles.map((file) => (
+                    <li key={file.paths.join("|")} className="local-library-row">
+                      <p>
+                        {file.label} · {file.size}{" "}
+                        <span className={`badge hf-fit-${file.fitKind}`}>{file.fit}</span>
+                      </p>
+                      <button
+                        type="button"
+                        className="quiet"
+                        aria-label={`Download ${file.label}`}
+                        disabled={hfBusy || file.fitKind === "no"}
+                        onClick={() => void downloadHf(hfRepo, file.paths)}
+                      >
+                        Download
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
+          {(hfError || hfNote) && (
+            <p className={hfError ? "note error" : "note"} role="status">
+              {hfError ? cleanErrorText(hfError) : hfNote}
+            </p>
+          )}
+        </div>
+      </details>
       {status.message && !(lineupDone && view.everything) && (
         <p className="note" role="status">
           {status.message}

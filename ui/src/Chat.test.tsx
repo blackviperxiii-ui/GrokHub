@@ -209,6 +209,7 @@ import {
 } from "./Chat";
 import { ASK_TRACKED } from "./Goals";
 import { PRODUCT_NAME } from "./brand";
+import { CODE_REVIEW_JSON_SCHEMA } from "./codeReview";
 import { NEEDS_YOU_ANNOUNCE_LABEL } from "./features/chat/NeedsYouLiveRegion";
 import { DISMISSED_KEY } from "./features/signed-out/SignedOutCard";
 
@@ -482,6 +483,65 @@ describe("Chat", () => {
     await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(1));
     expect(api.sendChat.mock.calls[0].slice(1)).toEqual(["Run this: ls", "chat"]);
     expect(box).toHaveValue("half typed");
+  });
+
+  it("a send prefill with shown displays the friendly label while sending the full prompt", async () => {
+    api.sendChat.mockResolvedValue("end_turn");
+    const { rerender } = render(<Chat onOpenSettings={() => {}} />);
+    rerender(
+      <Chat
+        onOpenSettings={() => {}}
+        prefill={{
+          text: 'Review the uncommitted changes. Reply with JSON: {"verdict":"approve"}',
+          shown: "Review uncommitted changes",
+          n: 1,
+          send: true,
+        }}
+      />,
+    );
+    await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(1));
+    expect(api.sendChat.mock.calls[0].slice(1)).toEqual([
+      'Review the uncommitted changes. Reply with JSON: {"verdict":"approve"}',
+      "chat",
+    ]);
+    expect(screen.getByText("Review uncommitted changes")).toBeInTheDocument();
+    expect(screen.queryByText(/Reply with JSON/)).not.toBeInTheDocument();
+  });
+
+  it("a send prefill with shown uses the concise label when steering a running reply", async () => {
+    const finish = holdTurn();
+    api.steerChat.mockResolvedValueOnce(true);
+    const { rerender } = render(<Chat onOpenSettings={() => {}} />);
+    const id = await startTurn("hello");
+    rerender(
+      <Chat
+        onOpenSettings={() => {}}
+        prefill={{
+          text: `Review the uncommitted changes in this workspace: what changed, anything risky, and what to test before committing. Reply with JSON only that matches this schema: ${CODE_REVIEW_JSON_SCHEMA}`,
+          shown: "Review uncommitted changes",
+          n: 1,
+          send: true,
+        }}
+      />,
+    );
+    await waitFor(() => expect(api.steerChat).toHaveBeenCalledTimes(1));
+    expect(screen.getByText("Review uncommitted changes")).toBeInTheDocument();
+    expect(screen.queryByText(/Reply with JSON/)).not.toBeInTheDocument();
+    emit(id, { kind: "done", stop: "end_turn" });
+    finish();
+  });
+
+  it("itemsFrom maps saved code review prompts to concise display labels", () => {
+    const full =
+      "Review the uncommitted changes in this workspace: what changed, anything risky, and what to test before committing. Reply with JSON only that matches this schema: " +
+      CODE_REVIEW_JSON_SCHEMA;
+    const items = itemsFrom({
+      id: "rev-1",
+      title: "Review",
+      earlier: 0,
+      lines: [{ role: "user", text: full }],
+    });
+    expect(items).toEqual([{ kind: "user", text: "Review uncommitted changes", sent: full }]);
   });
 
   it("a send prefill behind a running reply waits its turn", async () => {
@@ -1211,6 +1271,44 @@ describe("Chat", () => {
     rerender(<Chat onOpenSettings={() => {}} remote prefill={{ text: "", n: 2, conversationId: "shell-other" }} />);
     expect(box).toHaveValue("");
     expect(screen.queryByText("hi")).toBeNull();
+    expect(screen.getByText("Your typed message is kept in the previous chat")).toBeVisible();
+
+    // Back in the first chat, its half-written message is back in the box.
+    rerender(<Chat onOpenSettings={() => {}} remote prefill={{ text: "", n: 3, conversationId: id }} />);
+    expect(box).toHaveValue("my half-written next message");
+  });
+
+  it("a page's prompt goes under what the person typed, never over it", async () => {
+    const { rerender } = render(<Chat onOpenSettings={() => {}} />);
+    const box = screen.getByRole("textbox", { name: "Message" });
+    await userEvent.type(box, "half written");
+
+    rerender(<Chat onOpenSettings={() => {}} prefill={{ text: "Fix the failing tests", n: 1 }} />);
+    expect(box).toHaveValue("half written\n\nFix the failing tests");
+
+    // A second click on the same page button doesn't add the prompt twice.
+    rerender(<Chat onOpenSettings={() => {}} prefill={{ text: "Fix the failing tests", n: 2 }} />);
+    expect(box).toHaveValue("half written\n\nFix the failing tests");
+    expect(api.sendChat).not.toHaveBeenCalled();
+  });
+
+  it("a new session keeps the typed message with the session it was typed in", async () => {
+    const { rerender } = render(<Chat onOpenSettings={() => {}} embedded prefill={{ text: "", n: 1, conversationId: "shell-a" }} />);
+    const box = screen.getByRole("textbox", { name: "Message the agent" });
+    await userEvent.type(box, "half written");
+
+    rerender(
+      <Chat onOpenSettings={() => {}} embedded prefill={{ text: "Fix the failing tests", n: 2, conversationId: "shell-b" }} />,
+    );
+    expect(box).toHaveValue("Fix the failing tests");
+    expect(screen.getByText("Your typed message is kept in the previous session")).toBeVisible();
+
+    rerender(<Chat onOpenSettings={() => {}} embedded prefill={{ text: "", n: 3, conversationId: "shell-a" }} />);
+    expect(box).toHaveValue("half written");
+
+    // The fix prompt left unsent in the new session is still there on return.
+    rerender(<Chat onOpenSettings={() => {}} embedded prefill={{ text: "", n: 4, conversationId: "shell-b" }} />);
+    expect(box).toHaveValue("Fix the failing tests");
   });
 
   it("a mission prefill moves to its chat once, then stays there", async () => {
@@ -3839,5 +3937,54 @@ describe("Chat activity density", () => {
     await userEvent.click(screen.getByRole("button", { name: "Show more" }));
     expect(pre2.textContent).toBe(prettyJson);
     expect(pre2.textContent).toContain('\n  "kappa": "ten"');
+  });
+
+  it("ignores Enter during IME composition in composer and find bar", async () => {
+    api.getStartChat.mockResolvedValue({
+      id: "shell-ime",
+      title: "ime",
+      lines: [
+        { role: "user", text: "match one" },
+        { role: "assistant", text: "match two" },
+      ],
+      earlier: 0,
+    });
+    render(<Chat onOpenSettings={() => {}} />);
+    await screen.findByText("match two");
+
+    const composer = screen.getByLabelText("Message");
+    await userEvent.type(composer, "nihongo");
+    fireEvent.keyDown(composer, { key: "Enter", isComposing: true });
+    fireEvent.keyDown(composer, { key: "Enter", keyCode: 229 });
+    expect(api.sendChat).not.toHaveBeenCalled();
+
+    await userEvent.keyboard("{Control>}f{/Control}");
+    const findInput = screen.getByRole("textbox", { name: "Find in this chat" });
+    await userEvent.type(findInput, "match");
+    const bar = screen.getByRole("search", { name: "Find in chat" });
+    expect(bar).toHaveTextContent("2 of 2");
+    fireEvent.keyDown(findInput, { key: "Enter", isComposing: true });
+    fireEvent.keyDown(findInput, { key: "Enter", keyCode: 229 });
+    expect(bar).toHaveTextContent("2 of 2");
+  });
+
+  it("shows Undoing… on SendHoldBar while Undo is pending", async () => {
+    const finish = holdTurn();
+    let resolveUndo: () => void = () => {};
+    api.undoSendHold.mockImplementationOnce(() => new Promise<void>((r) => (resolveUndo = r)));
+    render(<Chat onOpenSettings={() => {}} />);
+    const id = await startTurn("send email");
+    emit(id, { kind: "sendHold", id: "sh-1", label: "Mail to team", seconds: 5, state: "holding" });
+
+    const undo = await screen.findByRole("button", { name: "Undo" });
+    await userEvent.click(undo);
+    expect(api.undoSendHold).toHaveBeenCalledWith("sh-1");
+    expect(screen.getByRole("button", { name: "Undoing…" })).toBeDisabled();
+
+    emit(id, { kind: "sendHold", id: "sh-1", label: "Mail to team", seconds: 5, state: "undone" });
+    resolveUndo();
+    expect(await screen.findByText("Undone. Nothing was sent.")).toBeVisible();
+    emit(id, { kind: "done", stop: "end_turn" });
+    finish();
   });
 });

@@ -2374,4 +2374,3 @@ fn split_gguf_metadata_only_first_shard_sizes_total_bytes_and_disables_mlock() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
-

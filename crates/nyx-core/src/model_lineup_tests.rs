@@ -213,13 +213,7 @@ fn named_pc(
 #[test]
 fn tier_fixtures_pick_literal_performance_and_video() {
     // 16 GB AMD desktop: Everyday is the fast MoE; Performance steps up to 31B.
-    let amd = named_pc(
-        &[16_384],
-        65_536,
-        "AMD Radeon RX 9070 XT",
-        false,
-        false,
-    );
+    let amd = named_pc(&[16_384], 65_536, "AMD Radeon RX 9070 XT", false, false);
     let l = lineup_for(&amd, &[], None);
     assert_eq!(id(slot(&l, Goal::Everyday)), Some(G26));
     assert_eq!(id(slot(&l, Goal::Performance)), Some(G31));
@@ -253,13 +247,7 @@ fn tier_fixtures_pick_literal_performance_and_video() {
 
 #[test]
 fn amd_windows_video_fits_but_isnt_supported_yet() {
-    let amd = named_pc(
-        &[16_384],
-        65_536,
-        "AMD Radeon RX 9070 XT",
-        true,
-        false,
-    );
+    let amd = named_pc(&[16_384], 65_536, "AMD Radeon RX 9070 XT", true, false);
     let l = lineup_for(&amd, &[], None);
     assert_eq!(id(slot(&l, Goal::Performance)), Some(G31));
     assert!(slot(&l, Goal::Video).pick.is_none());

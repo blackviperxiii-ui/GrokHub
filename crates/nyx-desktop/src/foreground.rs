@@ -3,7 +3,7 @@
 //! Hyprland and Sway). Never a window title.
 
 #[cfg(target_os = "linux")]
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 /// The foreground app's process name. Opt-in callers (focus help) read this
 /// once after the shell loses focus; off never calls it.

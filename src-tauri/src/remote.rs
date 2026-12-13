@@ -1855,6 +1855,7 @@ mod tests {
             "code_secret_set",
             "code_secret_delete",
             "code_files_list",
+            "code_files_walk",
             "code_file_read",
             "code_file_write",
             "code_term_open",
@@ -1900,6 +1901,8 @@ mod tests {
             "allow_scope",
             "revoke_scope",
             "pick_scope_folder",
+            // The Save dialog writes to this computer's disk.
+            "save_media_as",
             "forget_scope_facts",
             "add_permission_rule",
             "remove_permission_rule",

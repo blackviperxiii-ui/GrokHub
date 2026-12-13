@@ -5,6 +5,10 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { RunResult } from "./api";
 import type { RoutineRow } from "./routinesApi";
 
+const shell = vi.hoisted(() => ({ desktop: true }));
+
+vi.mock("./transport", () => ({ inShell: () => shell.desktop }));
+
 const api = vi.hoisted(() => ({
   listRoutines: vi.fn<() => Promise<RoutineRow[]>>(),
   setRoutineOn: vi.fn<(name: string, on: boolean) => Promise<RoutineRow[]>>(),
@@ -43,6 +47,7 @@ function row(over: Partial<RoutineRow> = {}): RoutineRow {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  shell.desktop = true;
   api.listRoutines.mockResolvedValue([row()]);
 });
 
@@ -92,7 +97,9 @@ describe("Routines", () => {
     await user.click(
       within(card.getByRole("group", { name: "Allow greet to change things?" })).getByRole("button", { name: "Allow" }),
     );
-    expect(await screen.findByText("greet changed since its steps were shown. Look over them again, then allow it.")).toBeInTheDocument();
+    expect(
+      await card.findByText("greet changed since its steps were shown. Look over them again, then allow it."),
+    ).toBeInTheDocument();
     // The next Allow shows the new steps and sends the new hash.
     await user.click(card.getByRole("button", { name: "Allow changes…" }));
     expect(card.getByText('say: run_terminal_command {"command":"rm -r notes"}')).toBeInTheDocument();
@@ -156,11 +163,20 @@ describe("Routines", () => {
   });
 
   it("stays away when the list isn't served", async () => {
+    shell.desktop = false;
     api.listRoutines.mockRejectedValue(new Error("not served"));
     const { container } = render(<Routines />);
     await Promise.resolve();
     await Promise.resolve();
     expect(container).toBeEmptyDOMElement();
+  });
+
+  it("shows Try again when loading fails on desktop and recovers on retry", async () => {
+    api.listRoutines.mockRejectedValueOnce("routines folder unreadable").mockResolvedValueOnce([row()]);
+    render(<Routines />);
+    expect(await screen.findByRole("alert")).toHaveTextContent("routines folder unreadable");
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByRole("listitem", { name: "greet" })).toBeVisible();
   });
 });
 
@@ -187,17 +203,28 @@ describe("suggested fixes", () => {
       within(card.getByRole("group", { name: "Fix step read in greet?" })).getByRole("button", { name: "Fix" }),
     );
     expect(api.applyRoutineFix).toHaveBeenCalledWith("greet");
-    expect(await screen.findByText("Fixed step read in greet.")).toBeInTheDocument();
+    expect(await card.findByText("Fixed step read in greet.")).toBeInTheDocument();
     expect(screen.queryByRole("group", { name: "Suggested fix for greet" })).toBeNull();
   });
 
-  it("dismisses a fix", async () => {
+  it("dismisses a fix after confirmation", async () => {
     api.listRoutines.mockResolvedValue([row({ fix })]);
     api.dismissRoutineFix.mockResolvedValue([row()]);
     const user = userEvent.setup();
     render(<Routines />);
     const card = within(await screen.findByRole("listitem", { name: "greet" }));
     await user.click(card.getByRole("button", { name: "Dismiss fix" }));
+    expect(api.dismissRoutineFix).not.toHaveBeenCalled();
+    const ask = within(card.getByRole("group", { name: "Dismiss the suggested fix for greet?" }));
+    await user.click(ask.getByRole("button", { name: "Keep" }));
+    expect(api.dismissRoutineFix).not.toHaveBeenCalled();
+
+    await user.click(card.getByRole("button", { name: "Dismiss fix" }));
+    await user.click(
+      within(card.getByRole("group", { name: "Dismiss the suggested fix for greet?" })).getByRole("button", {
+        name: "Dismiss",
+      }),
+    );
     expect(api.dismissRoutineFix).toHaveBeenCalledWith("greet");
     expect(card.queryByRole("button", { name: "Apply fix…" })).toBeNull();
   });

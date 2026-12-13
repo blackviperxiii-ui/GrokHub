@@ -59,9 +59,19 @@ import {
   PROJECTS_MISSING,
   PROJECTS_NONE_OPEN,
   PROJECTS_NOT_LISTED,
+  PROJECTS_UNSAVED_ASK,
+  PROJECTS_UNSAVED_FAILED,
   RULES_NONE,
   SESSIONS_EMPTY,
 } from "./CodeProjects";
+import {
+  isEditorDirty,
+  readEditorDraft,
+  registerEditorCloseHandlers,
+  resetEditorDirtyForTests,
+  setEditorDirty,
+  writeEditorDraft,
+} from "./features/code/editorDirty";
 
 const harbor = {
   id: "p1",
@@ -118,6 +128,8 @@ function show() {
 
 describe("CodeProjects", () => {
   beforeEach(() => {
+    resetEditorDirtyForTests();
+    localStorage.clear();
     for (const fn of Object.values(api)) fn.mockReset();
     api.codeProjects.mockResolvedValue(onHarbor());
     api.listChats.mockResolvedValue(seeded);
@@ -215,6 +227,80 @@ describe("CodeProjects", () => {
     const rows = sessionButtons(screen.getByRole("list", { name: "Sessions" }));
     expect(rows.map((r) => r.textContent)).toEqual(["Chat bat 30"]);
     expect(screen.getByText("/work/dawn")).toBeInTheDocument();
+  });
+
+  it("asks before a project change throws away the editor's unsaved edits, and saves them first", async () => {
+    api.codeProjectOpen.mockResolvedValue(onDawn());
+    const save = vi.fn(async () => setEditorDirty(false, null));
+    registerEditorCloseHandlers({ save, discard: vi.fn() });
+    setEditorDirty(true, "README.md");
+    const calls = show();
+    await userEvent.click(await screen.findByRole("button", { name: "Switch project" }));
+    const list = screen.getByRole("list", { name: "Projects" });
+    await userEvent.click(within(list).getByRole("button", { name: /Dawn/ }));
+    const ask = screen.getByRole("group", { name: PROJECTS_UNSAVED_ASK });
+    expect(ask).toHaveTextContent("README.md has edits that aren't saved.");
+    expect(api.codeProjectOpen).not.toHaveBeenCalled();
+
+    await userEvent.click(within(ask).getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("group", { name: PROJECTS_UNSAVED_ASK })).toBeNull();
+    expect(api.codeProjectOpen).not.toHaveBeenCalled();
+    expect(isEditorDirty()).toBe(true);
+
+    await userEvent.click(within(list).getByRole("button", { name: /Dawn/ }));
+    await userEvent.click(
+      within(screen.getByRole("group", { name: PROJECTS_UNSAVED_ASK })).getByRole("button", { name: "Save" }),
+    );
+    expect(save).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(api.codeProjectOpen).toHaveBeenCalledWith("/work/dawn"));
+    await waitFor(() => expect(calls.onSwitched).toHaveBeenCalledTimes(1));
+    expect(screen.queryByRole("group", { name: PROJECTS_UNSAVED_ASK })).toBeNull();
+  });
+
+  it("keeps the project when the editor's save fails", async () => {
+    const save = vi.fn(async () => {});
+    registerEditorCloseHandlers({ save, discard: vi.fn() });
+    setEditorDirty(true, "README.md");
+    const calls = show();
+    await userEvent.click(await screen.findByRole("button", { name: "Switch project" }));
+    await userEvent.click(within(screen.getByRole("list", { name: "Projects" })).getByRole("button", { name: /Dawn/ }));
+    await userEvent.click(
+      within(screen.getByRole("group", { name: PROJECTS_UNSAVED_ASK })).getByRole("button", { name: "Save" }),
+    );
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(await screen.findByText(PROJECTS_UNSAVED_FAILED)).toBeInTheDocument();
+    expect(screen.getByRole("group", { name: PROJECTS_UNSAVED_ASK })).toBeInTheDocument();
+    expect(api.codeProjectOpen).not.toHaveBeenCalled();
+    expect(calls.onSwitched).not.toHaveBeenCalled();
+  });
+
+  it("Discard drops the edits and their draft, then changes project", async () => {
+    api.codeProjectOpen.mockResolvedValue(onDawn());
+    const discard = vi.fn();
+    registerEditorCloseHandlers({ save: vi.fn(async () => {}), discard });
+    setEditorDirty(true, "README.md");
+    writeEditorDraft({ path: "README.md", text: "x# Demo\n", saved: "# Demo\n", root: "/work/harbor" });
+    const calls = show();
+    await userEvent.click(await screen.findByRole("button", { name: "Switch project" }));
+    await userEvent.click(within(screen.getByRole("list", { name: "Projects" })).getByRole("button", { name: /Dawn/ }));
+    await userEvent.click(
+      within(screen.getByRole("group", { name: PROJECTS_UNSAVED_ASK })).getByRole("button", { name: "Discard" }),
+    );
+    expect(discard).toHaveBeenCalledTimes(1);
+    expect(isEditorDirty()).toBe(false);
+    expect(readEditorDraft()).toBeNull();
+    expect(api.codeProjectOpen).toHaveBeenCalledWith("/work/dawn");
+    await waitFor(() => expect(calls.onSwitched).toHaveBeenCalledTimes(1));
+  });
+
+  it("offers no Save for edits whose editor can't save them", async () => {
+    setEditorDirty(true, "README.md");
+    show();
+    await userEvent.click(await screen.findByRole("button", { name: "Open folder…" }));
+    const ask = screen.getByRole("group", { name: PROJECTS_UNSAVED_ASK });
+    expect(ask).toHaveTextContent("README.md has edits that can't be saved from here.");
+    expect(within(ask).queryByRole("button", { name: "Save" })).toBeNull();
+    expect(api.codeProjectPick).not.toHaveBeenCalled();
   });
 
   it("opens a picked folder, and a closed picker changes nothing", async () => {
@@ -558,6 +644,17 @@ describe("CodeProjects", () => {
     await userEvent.type(input, "release");
     await userEvent.click(screen.getByRole("button", { name: "Set branch" }));
     expect(api.codeProjectSetBranch).toHaveBeenCalledWith("p1", "release");
+  });
+
+  it("sets the branch without asking about unsaved edits, since the project stays open", async () => {
+    api.codeProjectSetBranch.mockResolvedValue(onHarbor());
+    setEditorDirty(true, "README.md");
+    show();
+    await userEvent.click(await screen.findByRole("button", { name: "Set branch…" }));
+    await userEvent.type(screen.getByLabelText("Working branch"), "release");
+    await userEvent.click(screen.getByRole("button", { name: "Set branch" }));
+    expect(api.codeProjectSetBranch).toHaveBeenCalledWith("p1", "release");
+    expect(screen.queryByRole("group", { name: PROJECTS_UNSAVED_ASK })).toBeNull();
   });
 });
 

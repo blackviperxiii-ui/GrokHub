@@ -62,9 +62,10 @@ impl ModelClient for Model {
         _sink: &mut dyn FnMut(StreamEvent),
     ) -> Result<TurnOutput, ClientError> {
         if first_text(req) == *JUDGE_SYSTEM {
-            JUDGED.lock().expect("judged").push(
-                serde_json::to_string(&nyx_agent::responses_body(req)).unwrap_or_default(),
-            );
+            JUDGED
+                .lock()
+                .expect("judged")
+                .push(serde_json::to_string(&nyx_agent::responses_body(req)).unwrap_or_default());
             return Ok(TurnOutput {
                 text: "VERIFY_OK".into(),
                 ..TurnOutput::default()
@@ -553,10 +554,7 @@ fn a_hard_step_is_refused_with_no_card_and_the_goal_is_kept() {
         .filter(|s| s.decision == "deny")
         .map(|s| s.result)
         .collect();
-    assert_eq!(
-        refused,
-        vec![nyx_agent::harness::BACKUP_RAIL.to_string()]
-    );
+    assert_eq!(refused, vec![nyx_agent::harness::BACKUP_RAIL.to_string()]);
     assert_eq!(
         markers(&cfg, &id),
         vec![

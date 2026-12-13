@@ -729,8 +729,7 @@ fn build(
     };
     let by_id = |id: &str| cards.iter().find(|c| c.id == id);
     let (today, older) = pc::feed_day(cards, &inputs);
-    let profile =
-        nyx_core::interests::load(&config_dir.join(nyx_core::interests::FILE_NAME));
+    let profile = nyx_core::interests::load(&config_dir.join(nyx_core::interests::FILE_NAME));
     let taste = card_taste::load(config_dir);
     let source_cache = ps::load_cache(&config_dir.join(ps::CACHE_FILE));
     let signals = card_taste::PulseSignals::from_stores(
@@ -1073,10 +1072,7 @@ pub fn act(config_dir: &Path, id: &str, act: Act, day: &Day, now_ms: u64) -> Res
 /// whether it still needs writing: `false` when that very skill is already
 /// saved (an earlier Add whose card stayed up). A different skill you
 /// already have by that name is left alone.
-fn skill_to_add(
-    config_dir: &Path,
-    card: &UpdateCard,
-) -> Result<(nyx_core::SkillMd, bool), String> {
+fn skill_to_add(config_dir: &Path, card: &UpdateCard) -> Result<(nyx_core::SkillMd, bool), String> {
     let mut skill = card
         .skill
         .clone()
@@ -2623,40 +2619,27 @@ mod tests {
 
         let d = dirs("writer-feedback", &cards);
         let mut profile = nyx_core::interests::InterestProfile::default();
-        profile.add(
-            "Rust",
-            nyx_core::interests::InterestSource::Explicit,
-            NOW,
-        );
-        profile.add(
-            "async",
-            nyx_core::interests::InterestSource::Memory,
-            NOW,
-        );
-        profile
-            .graph
-            .edges
-            .push(nyx_core::interests::InterestEdge {
-                from: "Rust".into(),
-                to: "async".into(),
-                kind: nyx_core::interests::EdgeKind::Related,
-                weight: nyx_core::interests::EDGE_WEIGHT_PROBE,
-                chat_ids: vec!["c1".into(), "c2".into()],
-                closed: false,
-                last_seen_ms: NOW,
-            });
+        profile.add("Rust", nyx_core::interests::InterestSource::Explicit, NOW);
+        profile.add("async", nyx_core::interests::InterestSource::Memory, NOW);
+        profile.graph.edges.push(nyx_core::interests::InterestEdge {
+            from: "Rust".into(),
+            to: "async".into(),
+            kind: nyx_core::interests::EdgeKind::Related,
+            weight: nyx_core::interests::EDGE_WEIGHT_PROBE,
+            chat_ids: vec!["c1".into(), "c2".into()],
+            closed: false,
+            last_seen_ms: NOW,
+        });
         nyx_core::interests::save(&d.config.join(nyx_core::interests::FILE_NAME), &profile)
             .expect("interests");
 
-        let before =
-            nyx_core::interests::load(&d.config.join(nyx_core::interests::FILE_NAME))
-                .find("Rust")
-                .unwrap()
-                .weight;
+        let before = nyx_core::interests::load(&d.config.join(nyx_core::interests::FILE_NAME))
+            .find("Rust")
+            .unwrap()
+            .weight;
 
         act(&d.config, "post-1", Act::Love, &day(), NOW).expect("love");
-        let after_love =
-            nyx_core::interests::load(&d.config.join(nyx_core::interests::FILE_NAME));
+        let after_love = nyx_core::interests::load(&d.config.join(nyx_core::interests::FILE_NAME));
         assert!(after_love.find("Rust").unwrap().weight > before);
         let cache = ps::load_cache(&d.config.join(ps::CACHE_FILE));
         assert_eq!(cache.source_bias.get("Rust Blog").copied(), Some(1));
@@ -2717,11 +2700,7 @@ mod tests {
             NOW,
         );
         profile.set_pinned("woodworking", true);
-        profile.add(
-            "crypto",
-            nyx_core::interests::InterestSource::Explicit,
-            NOW,
-        );
+        profile.add("crypto", nyx_core::interests::InterestSource::Explicit, NOW);
         profile.set_muted("crypto", true);
         nyx_core::interests::save(&d.config.join(nyx_core::interests::FILE_NAME), &profile)
             .expect("save profile");

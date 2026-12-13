@@ -22,8 +22,8 @@ use nyx_core::home_lan::LanScan;
 #[cfg(target_os = "linux")]
 use nyx_core::thread_otbr::OTBR_SYSTEMD_UNIT;
 use nyx_core::thread_otbr::{
-    self, DongleSuggestion, OtbrDecision, ProbeOutcome, RcpCandidate, TargetOs,
-    OTBR_DEFAULTS_PATH, OTBR_LAUNCHD_LABEL, OTBR_LAUNCHD_PLIST_PATH,
+    self, DongleSuggestion, OtbrDecision, ProbeOutcome, RcpCandidate, TargetOs, OTBR_DEFAULTS_PATH,
+    OTBR_LAUNCHD_LABEL, OTBR_LAUNCHD_PLIST_PATH,
 };
 use serde::Serialize;
 
@@ -235,8 +235,8 @@ pub fn view(_config_dir: &Path) -> OtbrView {
     } else {
         thread_otbr::scan_rcp_candidates()
     };
-    let has_thread_devices = !scan.commissionable.is_empty()
-        || !nyx_agent::list_matter_devices().is_empty();
+    let has_thread_devices =
+        !scan.commissionable.is_empty() || !nyx_agent::list_matter_devices().is_empty();
     let infra_if = default_infra_interface();
     view_from_parts(
         TargetOs::current(),
@@ -447,7 +447,9 @@ mod tests {
             "",
         );
         assert_eq!(v.action, "windows_unsupported");
-        assert!(v.message.starts_with("Use your existing Google or Apple border router"));
+        assert!(v
+            .message
+            .starts_with("Use your existing Google or Apple border router"));
         assert!(v.options.iter().any(|o| o.contains("WSL2")));
         assert!(v.options.iter().any(|o| o.contains("Raspberry Pi")));
     }

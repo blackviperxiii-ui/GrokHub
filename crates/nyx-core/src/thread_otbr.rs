@@ -167,11 +167,7 @@ pub enum OtbrDecision {
 /// is rejected.
 pub fn classify_usb_candidate(dev: &UsbSerialDevice) -> Option<RcpCandidate> {
     let prod_l = dev.product.to_ascii_lowercase();
-    let iface_l = dev
-        .interface
-        .as_deref()
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    let iface_l = dev.interface.as_deref().unwrap_or("").to_ascii_lowercase();
 
     let model = match (dev.vid, dev.pid) {
         (0x10C4, 0xEA60) => {
@@ -199,7 +195,9 @@ pub fn classify_usb_candidate(dev: &UsbSerialDevice) -> Option<RcpCandidate> {
         }
         _ => {
             if contains_rcp_marker(&iface_l)
-                && (prod_l.contains("openthread") || prod_l.contains("nrf52840") || prod_l.contains("thread"))
+                && (prod_l.contains("openthread")
+                    || prod_l.contains("nrf52840")
+                    || prod_l.contains("thread"))
             {
                 Some(RcpModel::NordicNrf52840)
             } else {
@@ -457,11 +455,14 @@ pub fn dongle_suggestions() -> Vec<DongleSuggestion> {
         },
         DongleSuggestion {
             name: "Home Assistant Connect ZBT-1 (SkyConnect)".into(),
-            note: "Second choice: Silicon Labs EFR32MG21 with official OpenThread RCP firmware.".into(),
+            note: "Second choice: Silicon Labs EFR32MG21 with official OpenThread RCP firmware."
+                .into(),
         },
         DongleSuggestion {
             name: "Nordic nRF52840 Dongle".into(),
-            note: "Developer option: requires USB_trans RCP firmware built with -DOT_BOOTLOADER=USB.".into(),
+            note:
+                "Developer option: requires USB_trans RCP firmware built with -DOT_BOOTLOADER=USB."
+                    .into(),
         },
     ]
 }
@@ -568,6 +569,12 @@ pub fn decide_otbr(
     OtbrDecision::NoAction
 }
 
+/// Encode macOS `IOSSIOSPEED` (`_IOW('T', 2, speed_t)`) so Darwin sets 460800 baud without a `B460800` termios constant.
+#[cfg(any(target_os = "macos", test))]
+fn macos_iossiospeed(speed_size: usize) -> u64 {
+    0x8000_0000 | (((speed_size as u64) & 0x1fff) << 16) | (u64::from(b'T') << 8) | 2
+}
+
 /// Probe a live serial port for OpenThread Spinel RCP support.
 #[cfg(unix)]
 pub fn probe_serial_port(port: &str, timeout: Duration) -> ProbeOutcome {
@@ -577,7 +584,12 @@ pub fn probe_serial_port(port: &str, timeout: Duration) -> ProbeOutcome {
     let Ok(c_path) = CString::new(port) else {
         return ProbeOutcome::NotThread;
     };
-    let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_RDWR | libc::O_NOCTTY | libc::O_NONBLOCK) };
+    let fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDWR | libc::O_NOCTTY | libc::O_NONBLOCK,
+        )
+    };
     if fd < 0 {
         return ProbeOutcome::NotThread;
     }
@@ -598,11 +610,30 @@ pub fn probe_serial_port(port: &str, timeout: Duration) -> ProbeOutcome {
     }
     unsafe {
         libc::cfmakeraw(&mut tty);
-        libc::cfsetispeed(&mut tty, libc::B460800);
-        libc::cfsetospeed(&mut tty, libc::B460800);
+        #[cfg(target_os = "linux")]
+        {
+            libc::cfsetispeed(&mut tty, libc::B460800);
+            libc::cfsetospeed(&mut tty, libc::B460800);
+        }
+        #[cfg(all(unix, not(target_os = "linux"), not(target_os = "macos")))]
+        {
+            let baud = libc::speed_t::from(OTBR_DEFAULT_BAUDRATE);
+            libc::cfsetispeed(&mut tty, baud);
+            libc::cfsetospeed(&mut tty, baud);
+        }
         tty.c_cflag |= libc::CLOCAL | libc::CREAD;
         if libc::tcsetattr(fd, libc::TCSANOW, &tty) != 0 {
             return ProbeOutcome::NotThread;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            // macOS <sys/termios.h> lacks B460800; IOSSIOSPEED sets arbitrary baud after tcsetattr.
+            let iossiospeed =
+                macos_iossiospeed(std::mem::size_of::<libc::speed_t>()) as libc::c_ulong;
+            let speed = libc::speed_t::from(OTBR_DEFAULT_BAUDRATE);
+            if libc::ioctl(fd, iossiospeed, &speed) != 0 {
+                return ProbeOutcome::NotThread;
+            }
         }
     }
 
@@ -672,7 +703,9 @@ pub fn parse_linux_usb_entries(
             vid,
             pid,
             product: product.trim().to_string(),
-            interface: iface.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+            interface: iface
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
             port,
         });
     }
@@ -1074,5 +1107,12 @@ Device Description:         CP2102 USB to UART Bridge Controller (COM6)
         let win_rcp = filter_rcp_candidates(&win_devs);
         assert_eq!(win_rcp.len(), 1);
         assert_eq!(win_rcp[0].port, "COM5");
+    }
+
+    #[test]
+    fn default_spinel_baudrate_and_macos_iossiospeed_match_460800() {
+        assert_eq!(OTBR_DEFAULT_BAUDRATE, 460_800);
+        assert!(generate_defaults_file("/dev/cu.usbmodem1", "en0").contains("uart-baudrate=460800"));
+        assert_eq!(macos_iossiospeed(8), 0x8008_5402);
     }
 }

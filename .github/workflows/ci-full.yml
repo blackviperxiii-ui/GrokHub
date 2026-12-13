@@ -1,0 +1,569 @@
+name: CI (full)
+
+# The heavy half of CI, off every pull request. Runs on the nightly
+# (nightly.yml dispatches it on beta with nightly=true), on v* tags and by
+# hand. It calls ci.yml with `full: true` (every Linux job, the whole
+# workspace, the Tauri version check) and adds what a pull request never runs:
+# Windows and macOS, the shell bundles and desktop smoke, cross-checks, phone
+# builds, ui-shots, the full cargo deny and the vstack upstream check.
+# A nightly on a beta SHA that already had a green nightly builds nothing.
+# A red run on beta opens or updates the "CI failure on beta: CI (full)"
+# issue; the next green run closes it.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      nightly:
+        description: Run as the nightly (skips the build when this SHA already had a green nightly)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# Full runs never cancel each other: every one is a real result for its commit.
+concurrency:
+  group: ci-full-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_TERM_COLOR: always
+
+jobs:
+  prep:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.sha.outputs.sha }}
+      skip: ${{ steps.dedup.outputs.cache-hit == 'true' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Source SHA
+        id: sha
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      # nightly-green saves this key after a green nightly; a hit means beta
+      # has not moved since, so every build job skips.
+      - name: Nightly already green on this SHA
+        id: dedup
+        if: inputs.nightly == true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .nightly-green
+          key: ci-nightly-green-${{ steps.sha.outputs.sha }}
+          lookup-only: true
+
+  # The lean gate, every job, the whole workspace. It saves the Linux caches
+  # PRs restore. Its failure issue is left to notify-failure below. The
+  # permissions cover the jobs inside it (auto-merge and report-failure only
+  # run on pull requests, so they skip here).
+  ci:
+    needs: prep
+    if: needs.prep.outputs.skip != 'true'
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: read
+      issues: write
+    uses: ./.github/workflows/ci.yml
+    with:
+      full: true
+      no_notify: true
+    secrets: inherit
+
+  vstack-upstream:
+    needs: prep
+    if: needs.prep.outputs.skip != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Bundled vstack skills match the newest vstack tag
+        run: python3 .github/scripts/vstack_sync.py check-upstream
+
+  deny:
+    needs: prep
+    if: needs.prep.outputs.skip != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
+        with:
+          tool: cargo-deny
+      - run: cargo deny --locked check
+      # The desktop shell is its own workspace with its own lockfile.
+      - run: cargo deny --manifest-path src-tauri/Cargo.toml --locked check
+
+  cross-check:
+    needs: prep
+    if: needs.prep.outputs.skip != 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            crates: -p nyx-proto -p nyx-core -p nyx-hub -p nyx-agent -p nyx-code -p nyx-desktop
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            crates: -p nyx-proto -p nyx-core -p nyx-hub -p nyx-agent -p nyx-code -p nyx-desktop
+          - target: aarch64-apple-ios
+            os: macos-latest
+            crates: -p nyx-proto -p nyx-core -p nyx-hub -p nyx-agent -p nyx-code -p nyx-desktop
+          - target: aarch64-linux-android
+            os: ubuntu-latest
+            crates: -p nyx-proto -p nyx-core -p nyx-hub -p nyx-agent -p nyx-code -p nyx-desktop
+          - target: wasm32-unknown-unknown
+            os: ubuntu-latest
+            crates: -p nyx-proto
+    name: cross-check (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+          components: clippy
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: cross-${{ matrix.target }}
+          cache-on-failure: true
+          save-if: true
+      - name: Android NDK compiler
+        if: matrix.target == 'aarch64-linux-android'
+        shell: bash
+        run: |
+          bin="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          echo "CC_aarch64_linux_android=$bin/aarch64-linux-android24-clang" >> "$GITHUB_ENV"
+          echo "AR_aarch64_linux_android=$bin/llvm-ar" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$bin/aarch64-linux-android24-clang" >> "$GITHUB_ENV"
+      - run: cargo clippy --locked ${{ matrix.crates }} --target ${{ matrix.target }} -- -D warnings
+      # The agent's sandbox tests on the runner's own macOS (Apple silicon):
+      # the only place the Seatbelt profile runs for real. Off PRs, like the
+      # rest of this job.
+      - name: Sandbox tests (macOS)
+        if: matrix.target == 'aarch64-apple-darwin'
+        run: cargo test --locked -p nyx-agent --lib sandbox
+
+  shell:
+    needs: prep
+    if: needs.prep.outputs.skip != 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        part: [build, clippy]
+        exclude:
+          - os: ubuntu-latest
+            part: clippy
+          - os: macos-latest
+            part: clippy
+    name: ${{ matrix.part == 'clippy' && format('shell clippy ({0})', matrix.os) || format('shell ({0})', matrix.os) }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: src-tauri
+          # The clippy row keeps its own check artifacts, so neither row's
+          # save drops what the other one compiled.
+          shared-key: shell-${{ matrix.os }}${{ matrix.part == 'clippy' && '-clippy' || '' }}
+          cache-on-failure: true
+          save-if: true
+      - name: Linux webview libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          # Ubuntu 26.04 renamed the WebKit driver package; take whichever exists.
+          driver=webkit2gtk-driver
+          apt-cache policy "$driver" | grep -q 'Candidate: [0-9]' || driver=webkitgtk-webdriver
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev "$driver" xvfb
+      # Windows and macOS bundle nyx-hub as a sidecar
+      # (src-tauri/tauri.{windows,macos}.conf.json). Tauri's build script
+      # checks the staged binary exists, so it goes in before any src-tauri
+      # cargo step. Linux ships it as a package file instead.
+      # On Windows the UI install, lint, test and build run beside the sidecar
+      # (they do not need it).
+      - name: Stage the nyx-hub sidecar
+        if: runner.os != 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            (
+              set -euo pipefail
+              npm ci --prefix ui
+              npm run lint --prefix ui
+              # These tests share the runner with the sidecar's cargo build,
+              # which ran one 0.3 s test past vitest's 5 s limit (beta
+              # ac588705), and a findBy past its 1 s wait (beta 8dcaebd8).
+              # Linux runs the same tests with the default limits.
+              UI_TEST_SLOW=1 npm test --prefix ui -- --testTimeout=30000
+              npm run build --prefix ui
+            ) > "$RUNNER_TEMP/ui-pre.log" 2>&1 &
+            ui_pid=$!
+          fi
+          set +e
+          node scripts/stage-hub-sidecar.mjs
+          sidecar_status=$?
+          ui_status=0
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            wait "$ui_pid"
+            ui_status=$?
+            cat "$RUNNER_TEMP/ui-pre.log"
+          fi
+          set -e
+          if [ "$sidecar_status" -ne 0 ] || [ "$ui_status" -ne 0 ]; then
+            exit 1
+          fi
+      - run: npm ci --prefix ui
+        if: runner.os != 'Windows'
+      - run: npm run lint --prefix ui
+        if: runner.os != 'Windows'
+      - run: npm test --prefix ui
+        if: runner.os != 'Windows'
+      - run: cargo fmt --manifest-path src-tauri/Cargo.toml --check
+      # clippy and tests compile against ui/dist, so build the UI first.
+      # Windows already built it beside the sidecar.
+      - run: npm run build --prefix ui
+        if: runner.os != 'Windows'
+      # The web app (Phase 5) in Chromium against a mocked desktop: pair,
+      # chat with one tool approval, and no pairing code in browser storage.
+      - name: Web smoke test
+        if: runner.os == 'Linux'
+        run: |
+          ui/node_modules/.bin/playwright install --with-deps chromium
+          node ui/e2e/web.mjs
+      - run: cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings
+        if: runner.os != 'Windows' || matrix.part == 'clippy'
+      # Everything below is the build row's: tests, bundles and the smoke test.
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
+        if: matrix.part == 'build'
+        with:
+          tool: nextest
+      # nextest runs each test in its own process, in parallel (same profile
+      # as linux-tests and windows-parts; src-tauri is its own workspace, so
+      # the config file is named). It skips doctests, so `cargo test --doc`
+      # keeps them.
+      - run: cargo nextest run --manifest-path src-tauri/Cargo.toml --locked --config-file .config/nextest.toml --profile ci
+        if: matrix.part == 'build'
+      - run: cargo test --doc --manifest-path src-tauri/Cargo.toml --locked
+        if: matrix.part == 'build'
+      # Release installer and dmg.
+      - name: Bundles
+        if: matrix.part == 'build'
+        shell: bash
+        run: ui/node_modules/.bin/tauri build -- --locked
+      - name: Smoke-test build
+        if: matrix.part == 'build' && runner.os != 'macOS'
+        shell: bash
+        run: ui/node_modules/.bin/tauri build --debug --no-bundle -- --locked
+      - name: tauri-driver
+        if: matrix.part == 'build' && runner.os != 'macOS'
+        run: cargo install tauri-driver --locked
+      # SMOKE_WEB adds the web access step (Chromium from the web smoke test).
+      - name: Smoke test (Linux)
+        if: runner.os == 'Linux'
+        env:
+          SMOKE_WEB: "1"
+          SMOKE_SHOTS: smoke-shots
+        run: xvfb-run -a -s "-screen 0 1280x900x24" node ui/e2e/smoke.mjs src-tauri/target/debug/nyx-agent
+      # msedgedriver must match the WebView2 runtime the shell runs on, which
+      # can differ from the runner's Edge, so fetch the driver for that version.
+      - name: msedgedriver for WebView2
+        if: matrix.part == 'build' && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $key = 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
+          $version = (Get-ItemProperty $key).pv
+          Write-Host "WebView2 runtime $version"
+          Invoke-WebRequest "https://msedgedriver.microsoft.com/$version/edgedriver_win64.zip" -OutFile edgedriver.zip
+          Expand-Archive edgedriver.zip -DestinationPath edgedriver
+          "SMOKE_NATIVE_DRIVER=$PWD\edgedriver\msedgedriver.exe" >> $env:GITHUB_ENV
+      - name: Smoke test (Windows)
+        if: matrix.part == 'build' && runner.os == 'Windows'
+        env:
+          SMOKE_SHOTS: smoke-shots
+        run: node ui/e2e/smoke.mjs src-tauri/target/debug/nyx-agent.exe
+      # One screenshot per walked screen, for the parity walk.
+      - name: Smoke screenshots
+        if: always() && matrix.part == 'build' && runner.os != 'macOS'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: smoke-shots-${{ runner.os }}
+          path: smoke-shots/
+          if-no-files-found: ignore
+          retention-days: 3
+
+  ui-shots:
+    needs: prep
+    if: needs.prep.outputs.skip != 'true'
+    # Three parts on three runners: e2e/shots.mjs splits its screens by
+    # SHOTS_PART, every screen in exactly one part (a part that skips one of
+    # its own fails), so the job takes about a third of the time.
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3]
+    name: ui-shots (${{ matrix.part }}/3)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    continue-on-error: true
+    env:
+      SHOTS_PART: ${{ matrix.part }}/3
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - run: npm ci --prefix ui
+      - name: Install Chromium
+        run: ui/node_modules/.bin/playwright install --with-deps chromium
+      - name: Shots
+        run: npm run shots --prefix ui
+      # Amber-accent UI fails share until LO-UI-2; keep the table as an artifact.
+      # The part that runs only the layout sweep writes no PNGs.
+      - name: Color-share
+        if: hashFiles('ui/e2e/shots/*.png') != ''
+        continue-on-error: true
+        run: npm run colorshare --prefix ui
+      - name: Upload shots
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ui-shots-${{ matrix.part }}
+          path: ui/e2e/shots/
+          if-no-files-found: ignore
+          retention-days: 3
+
+  phone-android:
+    needs: prep
+    if: needs.prep.outputs.skip != 'true'
+    name: phone (android)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      VITE_PHONE_SMOKE: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+          targets: x86_64-linux-android
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: src-tauri
+          shared-key: phone-android
+          cache-on-failure: true
+          save-if: true
+      - run: npm ci --prefix ui
+      # The Gradle and Xcode projects call the CLI back while they build. The
+      # npm CLI records a path relative to where it ran, which they can't
+      # find, so the phone jobs use cargo's.
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
+        with:
+          tool: tauri-cli@2.12.4
+      - name: Smoke build
+        shell: bash
+        run: |
+          export NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          cargo tauri android init --ci
+          cargo tauri android build --ci --debug --apk --target x86_64 --features phone-smoke
+          apk=$(find src-tauri/gen/android -name '*.apk' -path '*debug*' | head -1)
+          test -n "$apk"
+          echo "APK=$apk" >> "$GITHUB_ENV"
+      - name: KVM for the emulator
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Smoke test
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2
+        with:
+          api-level: 34
+          arch: x86_64
+          target: google_apis
+          script: node ui/e2e/phone.mjs android "$APK"
+
+  phone-ios:
+    needs: prep
+    if: needs.prep.outputs.skip != 'true'
+    name: phone (ios)
+    runs-on: macos-latest
+    timeout-minutes: 60
+    env:
+      VITE_PHONE_SMOKE: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+          targets: aarch64-apple-ios-sim
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: src-tauri
+          shared-key: phone-ios
+          cache-on-failure: true
+          save-if: true
+      - run: npm ci --prefix ui
+      # Built here rather than fetched: the prebuilt macOS binary is x86_64,
+      # and under Rosetta it can't brew-install what `ios init` needs.
+      - name: cargo tauri
+        run: cargo install tauri-cli --version 2.12.4 --locked
+      - name: Smoke build
+        run: |
+          brew list xcodegen >/dev/null 2>&1 || brew install xcodegen
+          brew list libimobiledevice >/dev/null 2>&1 || brew install libimobiledevice
+          cargo tauri ios init --ci
+          cargo tauri ios build --ci --debug --target aarch64-sim --features phone-smoke
+          app=$(find src-tauri/gen/apple "$HOME/Library/Developer/Xcode/DerivedData" -name '*.app' -type d -path '*simulator*' 2>/dev/null | head -1)
+          test -n "$app"
+          echo "APP=$app" >> "$GITHUB_ENV"
+      - name: Boot a simulator
+        run: |
+          udid=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; d=json.load(sys.stdin)["devices"]; print(next(x["udid"] for r in sorted(d, reverse=True) if "iOS" in r for x in d[r] if x["name"].startswith("iPhone")))')
+          xcrun simctl boot "$udid"
+          xcrun simctl bootstatus "$udid" -b
+      - name: Smoke test
+        run: node ui/e2e/phone.mjs ios "$APP"
+
+  windows:
+    needs: prep
+    if: needs.prep.outputs.skip != 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2]
+    name: windows (${{ matrix.part }}/2)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: windows-test
+          cache-on-failure: true
+          save-if: ${{ matrix.part == 2 }}
+      # Carcass: deny dead_code workspace-wide. Retired direct-xAI helpers
+      # must be deleted, not allowed. Once, on part 2.
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+        if: matrix.part == 2
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
+        with:
+          tool: nextest
+      - run: cargo nextest run --workspace --locked --profile ci --partition count:${{ matrix.part }}/2
+      - run: cargo test --doc --workspace --locked
+        if: matrix.part == 1
+
+  windows-release:
+    needs: prep
+    if: needs.prep.outputs.skip != 'true'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: windows-release
+          cache-on-failure: true
+          save-if: true
+      - run: cargo build --release --locked -p nyx-hub
+      - name: Hub binary exists
+        shell: pwsh
+        run: |
+          if (-not (Test-Path target/release/nyx-hub.exe)) { throw 'missing nyx-hub.exe' }
+      - name: No Electron leftover
+        shell: pwsh
+        run: |
+          if (Test-Path package.json) { throw 'electron leftover' }
+          if (Test-Path desktop) { throw 'electron leftover' }
+
+  # Marks a green nightly so the next one skips the build jobs while beta's
+  # HEAD stays the same. Any failed or cancelled job leaves no mark.
+  nightly-green:
+    needs: [prep, ci, vstack-upstream, deny, cross-check, shell, ui-shots, phone-android, phone-ios, windows, windows-release]
+    if: >-
+      !cancelled() && inputs.nightly == true &&
+      needs.prep.outputs.skip != 'true' && needs.prep.outputs.sha != '' &&
+      !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Mark
+        env:
+          SHA: ${{ needs.prep.outputs.sha }}
+        run: |
+          mkdir -p .nightly-green
+          echo "$SHA" > .nightly-green/sha
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .nightly-green
+          key: ci-nightly-green-${{ needs.prep.outputs.sha }}
+
+  # One open issue per workflow on beta while it is red; the next green run
+  # comments and closes it.
+  notify-failure:
+    needs: [prep, ci, vstack-upstream, deny, cross-check, shell, ui-shots, phone-android, phone-ios, windows, windows-release]
+    if: >-
+      !cancelled() && github.ref == 'refs/heads/beta' && needs.prep.outputs.skip != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github
+      - uses: ./.github/actions/ci-failure-issue
+        with:
+          result: ${{ (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) && 'failure' || 'success' }}
+          token: ${{ github.token }}

@@ -317,11 +317,7 @@ pub fn serve_lan_stoppable_with_dir(
         .to_ip()
         .ok_or_else(|| "missing loopback hub address".to_string())?;
     let bind_ip = nyx_core::fleet_lan::bind_ip_for(config_dir);
-    let front = tls::serve(
-        SocketAddr::new(bind_ip, port),
-        inner,
-        &cert,
-    )?;
+    let front = tls::serve(SocketAddr::new(bind_ip, port), inner, &cert)?;
     let bound = front.port;
     let fp = front.fingerprint.clone();
     let srv = Arc::clone(&server);
@@ -874,14 +870,9 @@ fn handle(
         if let Err(why) = attach_skills_and_prefs(&store, &mut delta, now_ms) {
             return send_json(req, 500, json!({ "ok": false, "error": why }));
         }
-        let envelope = match store.seal_delta(
-            &delta,
-            &root_key,
-            sync_epoch,
-            &hub_id,
-            &hub_id,
-            &peer.id,
-        ) {
+        let envelope = match store
+            .seal_delta(&delta, &root_key, sync_epoch, &hub_id, &hub_id, &peer.id)
+        {
             Ok(env) => env,
             Err(e) => return send_json(req, 500, json!({ "ok": false, "error": e.to_string() })),
         };
@@ -952,11 +943,13 @@ fn handle(
         };
         let store = store_lock.lock().unwrap_or_else(|e| e.into_inner());
         let now_ms = nyx_core::now_ms();
-        let incoming = match store.open_sealed_delta(&push.envelope, &root_key, sync_epoch, &expected_aad)
-        {
-            Ok(delta) => delta,
-            Err(e) => return send_json(req, 400, json!({ "ok": false, "error": e.to_string() })),
-        };
+        let incoming =
+            match store.open_sealed_delta(&push.envelope, &root_key, sync_epoch, &expected_aad) {
+                Ok(delta) => delta,
+                Err(e) => {
+                    return send_json(req, 400, json!({ "ok": false, "error": e.to_string() }))
+                }
+            };
         let mut merged = match store.merge_delta(&incoming, now_ms) {
             Ok(summary) => summary,
             Err(nyx_core::amr::AmrError::Paused(why)) => {
@@ -988,19 +981,13 @@ fn handle(
             if let Err(why) = attach_skills_and_prefs(&store, &mut delta, now_ms) {
                 return send_json(req, 500, json!({ "ok": false, "error": why }));
             }
-            let env = match store.seal_delta(
-                &delta,
-                &root_key,
-                sync_epoch,
-                &hub_id,
-                &hub_id,
-                &peer.id,
-            ) {
-                Ok(env) => env,
-                Err(e) => {
-                    return send_json(req, 500, json!({ "ok": false, "error": e.to_string() }));
-                }
-            };
+            let env =
+                match store.seal_delta(&delta, &root_key, sync_epoch, &hub_id, &hub_id, &peer.id) {
+                    Ok(env) => env,
+                    Err(e) => {
+                        return send_json(req, 500, json!({ "ok": false, "error": e.to_string() }));
+                    }
+                };
             resp["since"] = json!(since);
             resp["nextCursor"] = json!(delta.next_cursor);
             resp["envelope"] = json!(env);
@@ -1123,8 +1110,7 @@ fn merge_incoming_skills_and_prefs(
         summary.skills_quarantined = report.quarantined;
     }
     if !delta.prefs.is_empty() {
-        summary.prefs_synced =
-            nyx_core::app_json::merge_safe_app_prefs(cfg, &delta.prefs, now_ms)?;
+        summary.prefs_synced = nyx_core::app_json::merge_safe_app_prefs(cfg, &delta.prefs, now_ms)?;
     }
     Ok(())
 }
@@ -2339,13 +2325,8 @@ mod tests {
         assert_eq!(hb_body["hub"]["publicKey"], "pk-hub-123");
         assert!(state.lock().unwrap().peers[0].last_heartbeat_ms > 0);
 
-        let (un_status, un_body) = http_json(
-            port,
-            "POST",
-            "/v1/fleet/unpair",
-            Some(&token),
-            Some("{}"),
-        );
+        let (un_status, un_body) =
+            http_json(port, "POST", "/v1/fleet/unpair", Some(&token), Some("{}"));
         assert_eq!(un_status, 200, "{un_body}");
         assert_eq!(un_body["unpaired"], true);
         assert!(state.lock().unwrap().peers.is_empty());
@@ -2420,7 +2401,9 @@ mod tests {
 
     #[test]
     fn compute_routes_broadcast_proxy_and_fail_503_on_battery_or_unload() {
-        use nyx_agent::route::fleet_compute::{HostGate, HostProvider, HostSnapshot, UpstreamServer};
+        use nyx_agent::route::fleet_compute::{
+            HostGate, HostProvider, HostSnapshot, UpstreamServer,
+        };
         use nyx_core::local_governor::Level;
         use std::net::TcpListener;
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -2502,7 +2485,8 @@ mod tests {
             tx_slot
                 .send(String::from_utf8_lossy(&req_bytes).to_string())
                 .unwrap();
-            let ok_body = r#"{"id":"cmpl-1","choices":[{"message":{"role":"assistant","content":"hi"}}]}"#;
+            let ok_body =
+                r#"{"id":"cmpl-1","choices":[{"message":{"role":"assistant","content":"hi"}}]}"#;
             let _ = write!(
                 s2,
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
@@ -2546,7 +2530,8 @@ mod tests {
             .into_json()
             .unwrap();
         let token = pair_json["token"].as_str().unwrap().to_string();
-        let pinned = nyx_core::http::agent_pinned_tls(nyx_core::http::Opts::default(), &fp).unwrap();
+        let pinned =
+            nyx_core::http::agent_pinned_tls(nyx_core::http::Opts::default(), &fp).unwrap();
 
         // /v1/fleet advertises T3 compute status with slot 0 reserved (availableSlots = 1).
         let fleet_json: Value = pinned
@@ -2571,7 +2556,9 @@ mod tests {
         assert_eq!(models_resp["data"][0]["id"], "gemma-4-26b");
 
         let chat_resp: Value = pinned
-            .post(&format!("https://127.0.0.1:{port}/v1/compute/chat/completions"))
+            .post(&format!(
+                "https://127.0.0.1:{port}/v1/compute/chat/completions"
+            ))
             .header("Authorization", &format!("Bearer {token}"))
             .send_json(json!({ "messages": [{ "role": "user", "content": "hello" }] }))
             .unwrap()
@@ -2591,7 +2578,9 @@ mod tests {
             .unwrap();
         assert!(fleet_bat.get("compute").is_none());
         let bat_resp = pinned
-            .post(&format!("https://127.0.0.1:{port}/v1/compute/chat/completions"))
+            .post(&format!(
+                "https://127.0.0.1:{port}/v1/compute/chat/completions"
+            ))
             .header("Authorization", &format!("Bearer {token}"))
             .any_status()
             .send_json(json!({ "messages": [{ "role": "user", "content": "bat" }] }))
@@ -2604,7 +2593,9 @@ mod tests {
         let tok2 = token.clone();
         let req_thread = std::thread::spawn(move || {
             pinned2
-                .post(&format!("https://127.0.0.1:{port}/v1/compute/chat/completions"))
+                .post(&format!(
+                    "https://127.0.0.1:{port}/v1/compute/chat/completions"
+                ))
                 .header("Authorization", &format!("Bearer {tok2}"))
                 .any_status()
                 .send_json(json!({ "messages": [{ "role": "user", "content": "game" }] }))
@@ -2637,8 +2628,9 @@ mod tests {
             serve_background_tls_with_sync_keys(state.clone(), 0, None, cert, sync_keys.clone())
                 .expect("bind");
 
-        let client = nyx_core::http::agent_pinned_tls(nyx_core::http::Opts::default(), &expected_fp)
-            .unwrap();
+        let client =
+            nyx_core::http::agent_pinned_tls(nyx_core::http::Opts::default(), &expected_fp)
+                .unwrap();
 
         // Malformed syncPublicKey fails closed with 400 without burning the pairing code.
         let bad_resp = client
@@ -2690,9 +2682,11 @@ mod tests {
         assert_eq!(unpair_json["unpaired"], true);
         assert_eq!(unpair_json["syncEpoch"], 2);
         assert_eq!(state.lock().unwrap().sync_epoch, 2);
-        assert!(nyx_agent::fleet_keys::load_sync_root_key(&*sync_keys, "d-lap")
-            .unwrap()
-            .is_none());
+        assert!(
+            nyx_agent::fleet_keys::load_sync_root_key(&*sync_keys, "d-lap")
+                .unwrap()
+                .is_none()
+        );
     }
 
     struct HubTestSealer {
@@ -2736,10 +2730,10 @@ mod tests {
         ));
         let hub_amr_dir = base.join("hub-amr");
         let peer_amr_dir = base.join("peer-amr");
-        let hub_store = AmrStore::at(&hub_amr_dir)
-            .with_sealer(Arc::new(HubTestSealer { tag: "hub-key" }));
-        let peer_store = AmrStore::at(&peer_amr_dir)
-            .with_sealer(Arc::new(HubTestSealer { tag: "peer-key" }));
+        let hub_store =
+            AmrStore::at(&hub_amr_dir).with_sealer(Arc::new(HubTestSealer { tag: "hub-key" }));
+        let peer_store =
+            AmrStore::at(&peer_amr_dir).with_sealer(Arc::new(HubTestSealer { tag: "peer-key" }));
         hub_store.init().unwrap();
         peer_store.init().unwrap();
 
@@ -2789,8 +2783,9 @@ mod tests {
         )
         .expect("bind");
 
-        let client = nyx_core::http::agent_pinned_tls(nyx_core::http::Opts::default(), &expected_fp)
-            .unwrap();
+        let client =
+            nyx_core::http::agent_pinned_tls(nyx_core::http::Opts::default(), &expected_fp)
+                .unwrap();
 
         // Pair with X25519 key agreement.
         let eph = nyx_core::fleet_sync_crypto::EphemeralX25519::generate().unwrap();
@@ -2833,8 +2828,8 @@ mod tests {
             .merge_sealed_delta(&env1, &peer_root, 1, &aad1, 1_791_500_000_000)
             .unwrap();
         assert_eq!(merged1.added, 2);
-        let sealed_disk = std::fs::read_to_string(peer_amr_dir.join("nodes/hub-sealed.sealed"))
-            .unwrap();
+        let sealed_disk =
+            std::fs::read_to_string(peer_amr_dir.join("nodes/hub-sealed.sealed")).unwrap();
         assert!(sealed_disk.starts_with("peer-key:"), "{sealed_disk}");
 
         // Second incremental poll at since=cursor1 returns empty delta.
@@ -2924,7 +2919,6 @@ mod tests {
 
     #[test]
     fn t0_client_streams_sse_from_mock_tls_hub_and_fails_over_on_503_and_disconnect() {
-        use nyx_agent::{CancelToken, ContentPart, InputItem, ResponsesRequest};
         use nyx_agent::route::fleet_compute::{
             active_fleet_gpu_badge, clear_fleet_gpu_peers, client_registry_test_lock,
             client_should_use_fleet_gpu, set_fleet_gpu_peers, FleetGpuPeer, HostGate, HostProvider,
@@ -2932,6 +2926,7 @@ mod tests {
         };
         use nyx_agent::route::local::{self, Device};
         use nyx_agent::route::local_http::FleetGpuRuntime;
+        use nyx_agent::{CancelToken, ContentPart, InputItem, ResponsesRequest};
         use nyx_core::fleet::ComputeStatus;
         use nyx_core::local_governor::Level;
         use std::net::TcpListener;
@@ -3204,8 +3199,9 @@ mod tests {
         )
         .expect("bind");
 
-        let client = nyx_core::http::agent_pinned_tls(nyx_core::http::Opts::default(), &expected_fp)
-            .unwrap();
+        let client =
+            nyx_core::http::agent_pinned_tls(nyx_core::http::Opts::default(), &expected_fp)
+                .unwrap();
         let eph = nyx_core::fleet_sync_crypto::EphemeralX25519::generate().unwrap();
         let pair_resp = client
             .post(&format!("https://127.0.0.1:{port}/v1/pair"))
@@ -3244,8 +3240,7 @@ mod tests {
         let delta = peer_store
             .open_sealed_delta(&env, &peer_root, 1, &aad)
             .unwrap();
-        let skill_report =
-            nyx_core::skill::merge_sync_skills(&peer_skills, &delta.skills).unwrap();
+        let skill_report = nyx_core::skill::merge_sync_skills(&peer_skills, &delta.skills).unwrap();
         assert_eq!(skill_report.applied, 1);
         assert_eq!(skill_report.quarantined, 1);
         assert!(nyx_core::skill::is_skill_active(&peer_skills, "good-sync"));
@@ -3311,10 +3306,15 @@ mod tests {
         let state = Arc::new(Mutex::new(sharing()));
         assert_eq!(
             tls::default_hosts_for(&base),
-            vec!["localhost".to_string(), "127.0.0.1".to_string(), "::1".to_string()]
+            vec![
+                "localhost".to_string(),
+                "127.0.0.1".to_string(),
+                "::1".to_string()
+            ]
         );
 
-        let handle = serve_lan_stoppable_with_dir(state, 0, None, &base).expect("bind loopback hub");
+        let handle =
+            serve_lan_stoppable_with_dir(state, 0, None, &base).expect("bind loopback hub");
         assert_eq!(handle.bind_ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
         let port = handle.port();
         assert_ne!(port, 0);

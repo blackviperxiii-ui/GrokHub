@@ -305,9 +305,7 @@ pub fn lines(info: &SessionInfo) -> Vec<Line> {
                     continue;
                 }
                 let text = nyx_core::scrub_visible_assistant_text(
-                    &nyx_core::objectives::without_markers(
-                        &nyx_core::split_chip_trailer(&text).0,
-                    ),
+                    &nyx_core::objectives::without_markers(&nyx_core::split_chip_trailer(&text).0),
                 );
                 if text.trim().is_empty() {
                     continue;
@@ -405,8 +403,7 @@ pub fn toggle_reaction(
     let answer = answer_text(&info, message_id);
     let entry = signal_entry(&info, message_id, emoji, rating, answer.is_some());
     let tags = answer.as_deref().map(nyx_core::chat_meta::tone_features);
-    let tone =
-        nyx_agent::route::reactions::tone_signals(&info, &entry, already, tags.as_deref());
+    let tone = nyx_agent::route::reactions::tone_signals(&info, &entry, already, tags.as_deref());
     let updated = nyx_agent::route::reactions::record(config_dir, &info, entry, already)?;
     nyx_core::learn::hub::note_all(tone);
     let mut list = nyx_agent::active_reactions(&updated)
@@ -2348,13 +2345,11 @@ mod tests {
             nyx_agent::append_turn_route(id, "m-1", "grok-4.20", "xai/medium", None, None)
                 .expect("turn route");
         }
-        let quoted = nyx_core::chat_meta::format_reply_context(
-            &nyx_core::chat_meta::ReplyRef {
-                id: "m-1".into(),
-                role: "assistant".into(),
-                text: "First answer from agent.".into(),
-            },
-        );
+        let quoted = nyx_core::chat_meta::format_reply_context(&nyx_core::chat_meta::ReplyRef {
+            id: "m-1".into(),
+            role: "assistant".into(),
+            text: "First answer from agent.".into(),
+        });
         let follow_up_model = Model::new("Got the quote.", false);
         turn(
             id,
@@ -2374,8 +2369,7 @@ mod tests {
             "agent must receive quoted id and text: {sent:?}"
         );
 
-        let user_pills =
-            toggle_reaction(&config, id, "m-0", "🔥").expect("react to user message");
+        let user_pills = toggle_reaction(&config, id, "m-0", "🔥").expect("react to user message");
         assert_eq!(user_pills.len(), 1);
         assert_eq!(user_pills[0].message_id, "m-0");
         assert_eq!(user_pills[0].emoji, "🔥");
@@ -2405,8 +2399,14 @@ mod tests {
         assert_eq!(shown.lines[1].id.as_deref(), Some("m-1"));
         assert_eq!(shown.lines[1].reactions.len(), 1);
         assert_eq!(shown.lines[1].reactions[0].emoji, "❤️");
-        assert_eq!(shown.lines[1].reactions[0].model.as_deref(), Some("grok-4.20"));
-        assert_eq!(shown.lines[1].reactions[0].route.as_deref(), Some("xai/medium"));
+        assert_eq!(
+            shown.lines[1].reactions[0].model.as_deref(),
+            Some("grok-4.20")
+        );
+        assert_eq!(
+            shown.lines[1].reactions[0].route.as_deref(),
+            Some("xai/medium")
+        );
 
         assert_eq!(shown.lines[2].id.as_deref(), Some("m-2"));
         assert_eq!(shown.lines[2].text, "follow up question");
@@ -2424,11 +2424,24 @@ mod tests {
     fn reactions_remap_on_forget_clear_on_compaction_and_toggle_pin_is_concurrent_safe() {
         let (config, workspace) = (temp_dir("remap-pin-cfg"), temp_dir("remap-pin-ws"));
         let id = "shell-remap-drift";
-        turn(id, &config, &workspace, Model::new("first answer", false), "first ask");
-        turn(id, &config, &workspace, Model::new("second answer", false), "second ask");
+        turn(
+            id,
+            &config,
+            &workspace,
+            Model::new("first answer", false),
+            "first ask",
+        );
+        turn(
+            id,
+            &config,
+            &workspace,
+            Model::new("second answer", false),
+            "second ask",
+        );
         {
             let _guard = ConfigGuard::set(&config);
-            nyx_agent::append_turn_route(id, "m-1", "grok-4.20", "xai/medium", None, None).expect("route");
+            nyx_agent::append_turn_route(id, "m-1", "grok-4.20", "xai/medium", None, None)
+                .expect("route");
         }
         toggle_reaction(&config, id, "m-1", "👍").expect("react first answer");
         toggle_reaction(&config, id, "m-3", "❤️").expect("react second answer");

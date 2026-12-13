@@ -6,11 +6,11 @@
 # path filter in ci.yml turns the build jobs back on for it. This guard fails
 # when such a file sits where that filter does not reach, or when ci.yml and
 # the list below stop agreeing.
-# ci.yml also skips linux-clippy and linux-tests (the `rust` output) for a
-# pull request that only touches ui/ and changelog.d/, and the test picker
+# ci.yml also skips rust-lint and rust-test (the `rust` output) for a pull
+# request that only touches ui/ and changelog.d/, and the test picker
 # (.github/scripts/affected_crates.py) ignores both, so no file under
-# crates/ or xtask/ may embed a file from there. src-tauri/ may: shell-lint
-# runs for every ui/ change.
+# crates/ or xtask/ may embed a file from there. src-tauri/ may: the shell
+# job runs for every ui/ change.
 # The last two entries are docs that tests read from disk when they run:
 # crates/nyx-core/tests/compass_paths.rs reads docs/compass/ and
 # crates/nyx-agent/tests/eval_r6.rs reads docs/eval/. The scan below only
@@ -35,7 +35,7 @@ else
     fail=1
     embedded_bad=1
   fi
-  for embedded_output in code rust windows; do
+  for embedded_output in code rust; do
     if ! grep -qE "^ +$embedded_output: .*steps\.paths\.outputs\.embedded == 'true'" "$embedded_yml"; then
       echo "ci-guards: the $embedded_output output in $embedded_yml must include steps.paths.outputs.embedded == 'true'" >&2
       fail=1

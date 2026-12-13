@@ -364,7 +364,7 @@ describe("Chat media generation and Library Creations", () => {
 
     // Open saved video in Lightbox player.
     await userEvent.click(screen.getByRole("button", { name: "Open Ocean waves" }));
-    const box = await screen.findByRole("dialog", { name: "Image" });
+    const box = await screen.findByRole("dialog", { name: "Video" });
     expect(box.querySelector("video")).toHaveAttribute("src", "data:video/mp4;base64,AAAA");
     expect(within(box).getByRole("link", { name: "Download" })).toHaveAttribute("download", "vid-1_a.mp4");
     await userEvent.click(within(box).getByRole("button", { name: "Close" }));

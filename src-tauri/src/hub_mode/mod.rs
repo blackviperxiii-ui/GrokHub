@@ -12,10 +12,10 @@ use nyx_core::home_lan::LanScan;
 use nyx_core::hub_mode::{self, HubModeSettings, HUB_NOTICE};
 use serde::Serialize;
 
-use crate::home_assistant;
-use crate::home_matter;
 #[cfg(desktop)]
 use crate::headless_service;
+use crate::home_assistant;
+use crate::home_matter;
 
 /// What Settings → PC helpers → Hub mode shows.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -122,13 +122,14 @@ fn view_from_parts(
     }
 }
 
+/// Unit tests stay hermetic: no live mDNS window.
+#[cfg(test)]
 fn browse_lan() -> (LanScan, String) {
-    // Unit tests stay hermetic: no live mDNS window.
-    #[cfg(test)]
-    {
-        return (LanScan::default(), String::new());
-    }
-    #[cfg(not(test))]
+    (LanScan::default(), String::new())
+}
+
+#[cfg(not(test))]
+fn browse_lan() -> (LanScan, String) {
     match home_lan::scan(home_lan::DEFAULT_SCAN_WINDOW) {
         Ok(scan) => (scan, String::new()),
         Err(e) => (LanScan::default(), format!("Couldn't browse the LAN: {e}")),

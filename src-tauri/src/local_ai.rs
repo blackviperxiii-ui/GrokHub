@@ -556,11 +556,7 @@ pub(crate) fn check_fingerprint_with(
 
 fn read_cheap_fingerprint() -> HardwareFingerprint {
     let unified = cfg!(all(target_os = "macos", target_arch = "aarch64"));
-    let gpus = if unified {
-        Vec::new()
-    } else {
-        read_gpus().0
-    };
+    let gpus = if unified { Vec::new() } else { read_gpus().0 };
     HardwareFingerprint::from_gpus_ram(&gpus, ram_mb())
 }
 
@@ -584,8 +580,7 @@ impl Machine {
             .filter(|g| g.discrete() && g.vram_mb > 0)
             .collect();
         let main = discrete.iter().copied().max_by_key(|g| g.vram_mb);
-        let amd_windows = cfg!(windows)
-            && main.is_some_and(|g| g.vendor == lp::GpuVendor::Amd);
+        let amd_windows = cfg!(windows) && main.is_some_and(|g| g.vendor == lp::GpuVendor::Amd);
         Profile {
             gpus_vram_mb: discrete.iter().map(|g| g.vram_mb).collect(),
             unified: self.unified,
@@ -676,7 +671,7 @@ fn memory_words(mem: Memory) -> &'static str {
 /// The catalog speed estimate for `m` on `p`, or the speed test's number.
 fn speed(p: &Profile, m: &LocalModel, bench: &BenchCache) -> String {
     if let Some(t) = bench.get(m.id) {
-        return format!("{t} tok/s measured");
+        return format!("{t:.1} tok/s measured");
     }
     let est = match p.budget().0 {
         Memory::Gpu => m.tok_s.gpu,
@@ -871,14 +866,35 @@ pub fn status(
     level: Level,
     reason: &str,
 ) -> Status {
+    status_for(p, picker, bench, on, set_up, level, reason, None)
+}
+
+/// The Auto status line's parts, optionally pinned to the actually loaded or
+/// explicitly forced model (`active`) so header and Running now agree.
+pub fn status_for(
+    p: &Profile,
+    picker: &Picker,
+    bench: &BenchCache,
+    on: bool,
+    set_up: bool,
+    level: Level,
+    reason: &str,
+    active: Option<(&str, Option<&ls::LocalModel>)>,
+) -> Status {
     let (mem, budget) = p.budget();
-    let catalog = ls::model_by_id(&picker.selected);
-    let model = match catalog {
-        Some(m) => m.name.to_string(),
-        None => Path::new(&picker.selected)
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "None (cloud only)".into()),
+    let (model, catalog) = match active {
+        Some((name, cat)) => (name.to_string(), cat),
+        None => {
+            let catalog = ls::model_by_id(&picker.selected);
+            let model = match catalog {
+                Some(m) => m.name.to_string(),
+                None => Path::new(&picker.selected)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "None (cloud only)".into()),
+            };
+            (model, catalog)
+        }
     };
     let (state, reason) = if !on {
         (
@@ -941,6 +957,9 @@ pub struct LocalAiView {
     pub load_error: Option<String>,
     /// Preferred model is loading right now.
     pub loading_model: bool,
+    /// Active unload/load step when a model transition is in progress.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub loading_step: Option<local_sidecar::LoadStep>,
     /// Quiet badge when this weak client borrows a paired host's GPU.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host_gpu: Option<crate::hub_join::HostGpuBadge>,
@@ -1001,32 +1020,61 @@ pub fn unload_now(config_dir: &Path) -> LocalAiView {
     refreshed(config_dir)
 }
 
-/// Pin `preferred` (catalog id or path) or clear it for Auto. A pin force-loads
+/// Pin `preferred` (catalog id or path) or clear it for Auto. Auto turns
+/// Dynamic on and a pin turns it off. A pin force-loads
 /// immediately, keeps the model loaded, and turns Local AI on. A failed load
 /// keeps the choice and surfaces [`LocalAiView::load_error`] with no online
 /// fallback.
 pub fn set_preferred(config_dir: &Path, preferred: &str) -> Result<LocalAiView, String> {
+    set_preferred_with(
+        config_dir,
+        preferred,
+        local_sidecar::ensure_preferred,
+        refreshed,
+    )
+}
+
+fn set_preferred_with(
+    config_dir: &Path,
+    preferred: &str,
+    ensure: impl FnOnce(&Path) -> Result<local_sidecar::PreferredEnsure, String>,
+    refresh: impl FnOnce(&Path) -> LocalAiView,
+) -> Result<LocalAiView, String> {
     let preferred = preferred.trim().to_string();
     let mut config = load(config_dir).clamped(max_threads());
     config.preferred_model = preferred.clone();
     save(config_dir, &config)?;
+    // Auto lets Dynamic pick per task; a model picked by hand answers every task.
+    local_task::set_dynamic(config_dir, preferred.is_empty())?;
     local_sidecar::clear_paths_cache();
     if preferred.is_empty() {
         set_manual_load_error(None);
-        return Ok(refreshed(config_dir));
+        return Ok(refresh(config_dir));
     }
     if !crate::local_use::is_on(config_dir) {
         crate::local_use::set(config_dir, true)?;
     }
     local_sidecar::set_keep_loaded(true);
-    match local_sidecar::ensure_global(config_dir) {
-        Ok(()) => set_manual_load_error(None),
+    local_sidecar::clear_refusals();
+    match ensure(config_dir) {
+        Ok(
+            local_sidecar::PreferredEnsure::Loaded | local_sidecar::PreferredEnsure::DeferredBusy,
+        ) => {
+            set_manual_load_error(None);
+        }
+        Ok(local_sidecar::PreferredEnsure::Mismatch) => {
+            let wanted =
+                local_sidecar::preferred_label(config_dir).unwrap_or_else(|| preferred.clone());
+            set_manual_load_error(Some(format!(
+                "Could not load {wanted}; the active server is not running that model."
+            )));
+        }
         Err(err) => {
             maybe_invalidate_on_load_error(config_dir, &err);
             set_manual_load_error(Some(err));
         }
     }
-    Ok(refreshed(config_dir))
+    Ok(refresh(config_dir))
 }
 
 #[cfg(unix)]
@@ -1126,6 +1174,9 @@ fn found_models(config_dir: &Path) -> Vec<FoundModel> {
     let Some(home) = nyx_core::paths::user_home() else {
         return Vec::new();
     };
+    // Files an older scanner moved aside come back when today's scan passes;
+    // the rest stay in quarantine with today's reason.
+    let kept = local_sidecar::restore_quarantined(config_dir).kept;
     let ollama = std::env::var("OLLAMA_MODELS").ok();
     let dirs: Vec<PathBuf> = [models_dir(), Some(config_dir.join("models"))]
         .into_iter()
@@ -1138,10 +1189,11 @@ fn found_models(config_dir: &Path) -> Vec<FoundModel> {
         .filter(|f| !local_sidecar::helper_gguf(&f.path))
         .collect();
     for f in &mut out {
-        if f.blocked.is_some()
+        if let Some(why) = &f.blocked
             && let Some(root) = dirs.iter().find(|d| f.path.starts_with(d))
             && let Ok(q) = nyx_core::gguf_scan::quarantine(&f.path, root)
         {
+            f.blocked = Some(format!("{why} Moved to quarantine."));
             f.path = q;
         }
     }
@@ -1170,9 +1222,15 @@ fn found_models(config_dir: &Path) -> Vec<FoundModel> {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            let why = nyx_core::gguf_scan::scan_file(&p)
-                .err()
-                .map(|w| nyx_core::gguf_scan::friendly_scan_reason(&w))
+            let why = kept
+                .iter()
+                .find(|(k, _)| *k == p)
+                .map(|(_, why)| why.clone())
+                .or_else(|| {
+                    nyx_core::gguf_scan::scan_file(&p)
+                        .err()
+                        .map(|w| nyx_core::gguf_scan::friendly_scan_reason(&w))
+                })
                 .unwrap_or_else(|| "This quarantined model file failed the safety check.".into());
             out.push(FoundModel {
                 name,
@@ -1264,7 +1322,26 @@ fn view_with(
     let p = machine.profile();
     let bench = BenchCache::load_for(config_dir, &bench_machine_key(machine));
     let picker = picker(&p, &bench, found, &config);
-    let mut status = status(
+    let live = local_live::snapshot(config_dir);
+    let loaded_catalog =
+        local_sidecar::loaded().and_then(|l| nyx_agent::route::local_swap::catalog_for(&l.model));
+    let forced_label = local_sidecar::preferred_label(config_dir);
+    // A pin whose files aren't all on disk claims no speed and says why.
+    let pin_problem = local_sidecar::pin_state(config_dir).problem();
+    let forced_catalog = (!config.preferred_model.trim().is_empty() && pin_problem.is_none())
+        .then(|| config.preferred_model.trim())
+        .and_then(|id| {
+            ls::model_by_id(id).or_else(|| {
+                local_sidecar::resolve_preferred_file(config_dir)
+                    .and_then(|p| nyx_agent::route::local_swap::catalog_for(&p))
+            })
+        });
+    let active_display: Option<(String, Option<&ls::LocalModel>)> = live
+        .model
+        .clone()
+        .map(|name| (name, loaded_catalog))
+        .or_else(|| forced_label.clone().map(|name| (name, forced_catalog)));
+    let mut status = status_for(
         &p,
         &picker,
         &bench,
@@ -1272,7 +1349,21 @@ fn view_with(
         set_up,
         local_gov::level(),
         local_gov::reason(),
+        active_display
+            .as_ref()
+            .map(|(name, cat)| (name.as_str(), *cat)),
     );
+    if let Some(problem) = pin_problem
+        .as_ref()
+        .filter(|_| !set_up && status.state != "Off")
+    {
+        let mut c = problem.chars();
+        let first: String = c
+            .next()
+            .map(|f| f.to_uppercase().collect())
+            .unwrap_or_default();
+        status.reason = format!("{first}{}.", c.as_str());
+    }
     if let Some(notice) = local_gov::notice().filter(|_| set_up && status.state != "Off") {
         status.reason = format!("{}. {notice}", status.reason);
     }
@@ -1285,17 +1376,19 @@ fn view_with(
             name: c.name,
         })
         .collect();
-    let forced_label = local_sidecar::preferred_label(config_dir);
+    let loading_step = local_sidecar::load_step();
     let loading_model = matches!(
         local_sidecar::runtime(config_dir),
         local_sidecar::Runtime::Loading
-    );
+    ) || loading_step.is_some();
     let load_error = if config.preferred_model.trim().is_empty() {
         None
     } else {
-        take_manual_load_error().or_else(|| match local_sidecar::runtime(config_dir) {
-            local_sidecar::Runtime::Error(why) => Some(why),
-            _ => None,
+        pin_problem.or_else(take_manual_load_error).or_else(|| {
+            match local_sidecar::runtime(config_dir) {
+                local_sidecar::Runtime::Error(why) => Some(why),
+                _ => None,
+            }
         })
     };
     LocalAiView {
@@ -1315,6 +1408,7 @@ fn view_with(
         forced_label,
         load_error,
         loading_model,
+        loading_step,
         host_gpu: crate::hub_join::current_host_gpu_badge(),
     }
 }
@@ -1333,10 +1427,14 @@ pub fn model_file(path: &str, seen: &[String]) -> Result<FileRow, String> {
         return Err(format!("{} isn't a file.", path.display()));
     }
     if let Err(why) = nyx_core::gguf_scan::scan_file(&path) {
-        if let Some(root) = models_dir().filter(|d| path.starts_with(d)) {
-            let _ = nyx_core::gguf_scan::quarantine(&path, &root);
-        }
-        return Err(why);
+        let moved = models_dir()
+            .filter(|d| path.starts_with(d))
+            .is_some_and(|root| nyx_core::gguf_scan::quarantine(&path, &root).is_ok());
+        return Err(if moved {
+            format!("{why} Moved it to quarantine.")
+        } else {
+            why
+        });
     }
     Ok(file_row(&path, meta.len(), "Model file", seen))
 }

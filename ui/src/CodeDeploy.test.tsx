@@ -320,6 +320,9 @@ describe("Code tab → Deploy", () => {
       await act(async () => finish({ command: "npm run deploy -- --env staging", exit: 0, output: fullOutput, cut: false }));
       expect(await screen.findByText("Deploy finished.")).toBeInTheDocument();
       expect(screen.getByRole("region", { name: "Deploy output" }).textContent).toBe(fullOutput);
+
+      await userEvent.click(screen.getByRole("button", { name: "Clear" }));
+      expect(screen.queryByRole("region", { name: "Deploy output" })).toBeNull();
     } finally {
       rafSpy.mockRestore();
       cancelSpy.mockRestore();

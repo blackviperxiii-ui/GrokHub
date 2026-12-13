@@ -405,4 +405,58 @@ describe("Objectives beside chat", () => {
     await screen.findByRole("complementary", { name: "Snapshot" });
     expect(api.getPcSnapshot).toHaveBeenCalledTimes(1);
   });
+
+  it("mounts ChatLeft and ChatSide together with 1 getMission call, not 2", async () => {
+    render(
+      <>
+        <ChatLeft active conversationId="c1" onOpen={() => {}} onOpenChat={() => {}} />
+        <ChatSide active conversationId="c1" pulse={false} onOpen={() => {}} />
+      </>,
+    );
+    expect(await screen.findAllByText("Diamond by Sunday")).toHaveLength(2);
+    expect(api.getMission).toHaveBeenCalledTimes(1);
+  });
+
+  it("clears the previous chat's objectives immediately when conversationId changes", async () => {
+    let resolveNext!: (page: MissionPage) => void;
+    const { rerender } = render(<ChatSide active conversationId="c1" pulse={false} onOpen={() => {}} />);
+    expect(await screen.findByText("Diamond by Sunday")).toBeVisible();
+
+    api.getMission.mockImplementation(
+      () =>
+        new Promise<MissionPage>((resolve) => {
+          resolveNext = resolve;
+        }),
+    );
+    rerender(<ChatSide active conversationId="c2" pulse={false} onOpen={() => {}} />);
+    expect(screen.queryByText("Diamond by Sunday")).toBeNull();
+    expect(screen.queryByRole("region", { name: "Objectives" })).toBeNull();
+
+    await act(async () => {
+      resolveNext({
+        xp: XP,
+        mission: { ...MISSION.mission!, conversationId: "c2", title: "Finish raid", steps: [{ id: "1", text: "Clear wing", status: "pending" }] },
+      } as unknown as MissionPage);
+    });
+    expect(await screen.findByText("Finish raid")).toBeVisible();
+  });
+
+  it("keeps showing loaded cards when a periodic poll fails transiently", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      render(<ChatSide active conversationId="c1" pulse onOpen={() => {}} />);
+      expect(await screen.findByRole("region", { name: "Objectives" })).toBeVisible();
+      expect(await screen.findByRole("region", { name: "From Pulse" })).toBeVisible();
+
+      api.getMission.mockRejectedValue(new Error("temporary blip"));
+      api.getPulse.mockRejectedValue(new Error("temporary blip"));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(30_000);
+      });
+      expect(screen.getByRole("region", { name: "Objectives" })).toBeVisible();
+      expect(screen.getByRole("region", { name: "From Pulse" })).toBeVisible();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

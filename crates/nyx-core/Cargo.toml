@@ -52,7 +52,7 @@ qrcode = { version = "0.15", default-features = false, features = ["std", "svg"]
 # Fleet share advertise/discover also uses it (Order 0.0896).
 mdns-sd = "0.22.1"
 # Local adapter names and IPs for Fleet share address pick.
-if-addrs = "0.15"
+if-addrs = "0.16"
 
 # `@file:` opens without waiting on a FIFO (`O_NONBLOCK`). Already in the tree.
 [target.'cfg(unix)'.dependencies]

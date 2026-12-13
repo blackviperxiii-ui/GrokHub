@@ -2673,6 +2673,8 @@ export interface BoardPage {
   /** Why the next queued card waits ("Waits for the open chat to finish."),
    * while the app's queue starts them; null when nothing waits. */
   queueNote: string | null;
+  /** The id of the card this add made; only `workboardAdd` sets it. */
+  added?: string;
 }
 
 export interface BoardSwept {
@@ -3378,6 +3380,8 @@ export interface LocalAiView {
   loadError: string | null;
   /** Preferred model is loading right now. */
   loadingModel: boolean;
+  /** Active unload/load step when a model transition is in progress. */
+  loadingStep?: LocalModelLoadEvent | null;
   /** Quiet badge when this weak client borrows a paired host's GPU. */
   hostGpu?: HostGpuBadge | null;
 }
@@ -3425,6 +3429,12 @@ export type LocalDrafterEvent = {
   progress: LocalDraftProgress | null;
   error: string | null;
   message: string | null;
+};
+
+export type LocalModelLoadEvent = {
+  phase: "unloading" | "loading" | "idle";
+  model: string;
+  label: string;
 };
 
 /** Reads the hardware profile (uses disk cache when fresh). */
@@ -3663,6 +3673,12 @@ export function onLocalDrafterEvent(
   handler: (event: LocalDrafterEvent) => void,
 ): Promise<UnlistenFn> {
   return subscribe<LocalDrafterEvent>("local-ai-drafter", handler);
+}
+
+export function onLocalModelLoad(
+  handler: (event: LocalModelLoadEvent) => void,
+): Promise<UnlistenFn> {
+  return subscribe<LocalModelLoadEvent>("local-model-load", handler);
 }
 
 /** One reachable network address and its QR code (src-tauri/src/remote.rs). */
@@ -4499,8 +4515,9 @@ export function getWorkflowLibrary(): Promise<WorkflowLibrary> {
   return invoke<WorkflowLibrary>("workflow_library");
 }
 
-export function saveWorkflow(template: WorkflowDef): Promise<WorkflowLibrary> {
-  return invoke<WorkflowLibrary>("workflow_save", { template });
+/** A new one (`isNew`) is refused if its id is taken; an edit saves in place. */
+export function saveWorkflow(template: WorkflowDef, isNew: boolean): Promise<WorkflowLibrary> {
+  return invoke<WorkflowLibrary>("workflow_save", { template, isNew });
 }
 
 export function resetWorkflow(id: string): Promise<WorkflowLibrary> {
@@ -4516,8 +4533,9 @@ export function previewWorkflowImport(text: string): Promise<WorkflowImportPrevi
   return invoke<WorkflowImportPreview>("workflow_import_preview", { text });
 }
 
-export function importWorkflow(text: string): Promise<WorkflowLibrary> {
-  return invoke<WorkflowLibrary>("workflow_import", { text });
+/** `asCopy` saves it beside a workflow with the same id under a free one. */
+export function importWorkflow(text: string, asCopy: boolean): Promise<WorkflowLibrary> {
+  return invoke<WorkflowLibrary>("workflow_import", { text, asCopy });
 }
 
 /** Settings → Privacy & data → What the app learned (nyx_core::learn::view). */
@@ -4813,9 +4831,11 @@ export interface UpdateView {
   available: string | null;
   /** Set when the last update was rolled back because it didn't stay up. */
   rolledBack: string | null;
+  /** Why the newest update check failed, until one works. */
+  checkFailed: string | null;
 }
 
-/** Emitted when the background check (every 2 hours) finds an update. */
+/** Emitted when the background check (every 2 hours) finds an update or fails. */
 export const UPDATE_EVENT = "update://available";
 /** Emitted as a shell update downloads, finishes, or fails. */
 export const UPDATE_PROGRESS_EVENT = "update://progress";
@@ -5781,11 +5801,14 @@ export interface Gw2View {
   keyHint: string;
 }
 
+export type GameActionKind = "install" | "remove";
+
 export interface EsoServerRow {
   dir: string;
   label: string;
   status: string;
   action: string | null;
+  actionKind?: GameActionKind | null;
 }
 
 export interface EsoView {
@@ -5890,6 +5913,7 @@ export interface FactorioView {
   status: string;
   warning: string | null;
   action: string | null;
+  actionKind?: GameActionKind | null;
   note: string;
   empty: string | null;
   userDir: string | null;
@@ -6579,6 +6603,17 @@ export function codeFilesList(path: string, offset?: number, limit?: number): Pr
   });
 }
 
+/** The project's files for quick open, cut short when `truncated` is true. */
+export interface CodeFileWalk {
+  files: CodeFileEntry[];
+  truncated: boolean;
+}
+
+/** Every file of the project, without installed packages, build output or gitignored paths (desktop app only). */
+export function codeFilesWalk(): Promise<CodeFileWalk> {
+  return invoke<CodeFileWalk>("code_files_walk");
+}
+
 /** A text file of the project, for the editor (desktop app only). */
 export function codeFileRead(path: string): Promise<CodeFileText> {
   return invoke<CodeFileText>("code_file_read", { path });
@@ -6586,9 +6621,11 @@ export function codeFileRead(path: string): Promise<CodeFileText> {
 
 /** Save a text file of the project; the save goes in the activity log.
  * `root` is the project folder the file was opened from: the desktop refuses
- * the save when that is no longer the project folder. */
-export function codeFileWrite(path: string, text: string, root: string): Promise<CodeFileText> {
-  return invoke<CodeFileText>("code_file_write", { path, text, root });
+ * the save when that is no longer the project folder. `base` is the file's
+ * text the edits were made to: the desktop refuses the save when the file no
+ * longer holds it. `null` saves over whatever is there. */
+export function codeFileWrite(path: string, text: string, root: string, base: string | null): Promise<CodeFileText> {
+  return invoke<CodeFileText>("code_file_write", { path, text, root, base });
 }
 
 /** Redacted terminal output, or the news that the shell ended. */

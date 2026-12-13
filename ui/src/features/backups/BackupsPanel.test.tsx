@@ -40,6 +40,19 @@ describe("BackupsPanel", () => {
     expect(await screen.findByText(/No automatic action backups yet/i)).toBeInTheDocument();
   });
 
+  it("shows an error card instead of a false empty state when backups fail to load", async () => {
+    api.listActionBackups.mockRejectedValueOnce("backups unavailable");
+    api.listActionBackups.mockResolvedValueOnce([]);
+    render(<BackupsPanel />);
+    const alert = await screen.findByRole("alert", { name: "Action backups error" });
+    expect(alert).toHaveTextContent("backups unavailable");
+    expect(screen.queryByText(/No automatic action backups yet/i)).not.toBeInTheDocument();
+
+    fireEvent.click(alert.querySelector("button")!);
+    expect(await screen.findByText(/No automatic action backups yet/i)).toBeInTheDocument();
+    expect(api.listActionBackups).toHaveBeenCalledTimes(2);
+  });
+
   it("requires a pointer click to run one-click Undo and updates row to Restored", async () => {
     const initial = sampleRow();
     const restored = sampleRow({ restoredMs: 1700000001000 });

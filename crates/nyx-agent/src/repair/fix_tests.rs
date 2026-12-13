@@ -297,10 +297,7 @@ fn every_fix_card_has_what_why_undo_and_risk() {
         .find(|p| p.what.contains("Spooler"))
         .expect("windows service plan");
     assert!(spooler.steps[0].elevated);
-    assert_eq!(
-        spooler.steps[0].command,
-        "Start-Service -Name Spooler"
-    );
+    assert_eq!(spooler.steps[0].command, "Start-Service -Name Spooler");
 }
 
 #[test]
@@ -363,7 +360,10 @@ fn apply_writes_the_restore_point_span_before_the_first_mutating_span() {
         ),
     ]);
     let mut run = ApplyRun::begin(&ctx(&dir, true, AccessMode::Supervised, &none), p).unwrap();
-    let Action::Gb { prompt, command, .. } = run.next_action() else {
+    let Action::Gb {
+        prompt, command, ..
+    } = run.next_action()
+    else {
         panic!("first step goes to Grok Build")
     };
     assert_eq!(command, "resolvectl flush-caches");
@@ -651,10 +651,7 @@ fn a_snapshot_is_the_first_step_and_its_guidance_names_it() {
     else {
         panic!("snapshot first")
     };
-    assert_eq!(
-        command,
-        format!("snapper create --description {label}")
-    );
+    assert_eq!(command, format!("snapper create --description {label}"));
     assert!(
         prompt.contains("Never type into it; the user types the password."),
         "{prompt}"
@@ -939,8 +936,11 @@ fn drive_applies_a_fixture_plan_and_undo_restores_it() {
     std::fs::write(&conf, before).unwrap();
     let p = plan(vec![
         DraftStep::new("true", "Clear the list.").touching(&[&conf]),
-        DraftStep::new("apt-get clean", "Delete old copies of app installers kept after updates.")
-            .elevated(),
+        DraftStep::new(
+            "apt-get clean",
+            "Delete old copies of app installers kept after updates.",
+        )
+        .elevated(),
     ]);
     let elevate = |_os: Os, cmd: &str| {
         assert_eq!(cmd, "apt-get clean");
@@ -972,9 +972,7 @@ fn drive_applies_a_fixture_plan_and_undo_restores_it() {
     .unwrap();
     assert!(text.contains("1. Clear the list. [done]"), "{text}");
     assert!(
-        text.contains(
-            "2. Delete old copies of app installers kept after updates. [done]"
-        ),
+        text.contains("2. Delete old copies of app installers kept after updates. [done]"),
         "{text}"
     );
     assert!(text.contains("3. Check it worked. [done]"), "{text}");
@@ -1008,9 +1006,7 @@ fn elevated_dismissed_maps_to_skipped_and_stops() {
     .elevated()]);
     let mut run = ApplyRun::begin(&ctx(&dir, true, AccessMode::Supervised, &none), p).unwrap();
     let Action::Gb {
-        command,
-        elevated,
-        ..
+        command, elevated, ..
     } = run.next_action()
     else {
         panic!("elevated step")

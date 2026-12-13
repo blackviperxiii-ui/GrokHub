@@ -107,10 +107,8 @@ pub fn start(
     let prompt = bg_task_prompt(task);
     std::thread::spawn(move || {
         let _config = nyx_agent::perm::ConfigGuard::set(&config_dir);
-        let session = nyx_agent::scratch::shell_id(
-            scratch,
-            &format!("bg-{id}-{}", nyx_core::now_ms()),
-        );
+        let session =
+            nyx_agent::scratch::shell_id(scratch, &format!("bg-{id}-{}", nyx_core::now_ms()));
         let done = ask_once(client, &model, workspace, session, prompt, cancel, origin);
         let end = if done.stop_reason == "halted" {
             BgEnd::Stopped

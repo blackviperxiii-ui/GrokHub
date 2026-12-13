@@ -1,6 +1,7 @@
 import { Activity, lazy, Suspense, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { errorText } from "./errorText";
 import { PageBoundary } from "./features/page-boundary/PageBoundary";
+import { keyLabel } from "./features/rail/keyLabel";
 import { markCodeTabOpened } from "./features/fleet/detectedTools";
 import { useDeveloperSettings } from "./features/fleet/useDeveloperSettings";
 import { startPoll } from "./features/poll/startPoll";
@@ -67,8 +68,7 @@ import { useChipRow } from "./Chips";
 import { MicPrivacyIndicator } from "./MicPrivacyIndicator";
 import { RecordIndicator } from "./RecordIndicator";
 import { HALT_DONE, HALT_FAILED, HaltButton, HaltNote, haltShown, isHaltKey } from "./Halt";
-import { NO_SOURCES, Palette, type PaletteAction } from "./Palette";
-import { COMPOSER_SLASH, shellKeys, type CommandRunners } from "./paletteCommands";
+import { COMPOSER_SLASH, NO_SOURCES, shellKeys, type CommandRunners, type PaletteAction } from "./features/rail/paletteShell";
 import {
   loadRailPrefs,
   RAIL_PREFS_EVENT,
@@ -106,38 +106,41 @@ import {
   preloadViews,
   type View,
 } from "./features/views/viewRegistry";
-import { AutoNote, useAutoSetup } from "./AutoSetup";
-import { OnboardStage } from "./GetToKnowYou";
+import { AutoNote, useAutoSetup } from "./features/first-run/autoSetupNote";
 import { LocalSetupNote } from "./features/first-run/LocalSetupNote";
 import { useLocalSetup } from "./features/first-run/useLocalSetup";
 import { CloseDirtyPrompt } from "./features/code/CloseDirtyPrompt";
 import { WindowControls } from "./WindowControls";
 import { Loading } from "./features/loading/Loading";
+import { retryableLazy } from "./features/page-boundary/retryableLazy";
 
-const FirstRun = lazy(() => import("./AutoSetup").then((m) => ({ default: m.FirstRun })));
+const FirstRun = lazy(() => import("./features/first-run/FirstRun").then((m) => ({ default: m.FirstRun })));
 const FirstRunV2 = lazy(() => import("./FirstRunV2").then((m) => ({ default: m.FirstRunV2 })));
+const OnboardStage = lazy(() => import("./GetToKnowYou").then((m) => ({ default: m.OnboardStage })));
+const loadPaletteModule = () => import("./Palette");
+const Palette = lazy(() => loadPaletteModule().then((m) => ({ default: m.Palette })));
 
-const Agents = lazy(VIEW_LOADERS.agents);
-const Connectors = lazy(VIEW_LOADERS.connectors);
-const Marketplace = lazy(VIEW_LOADERS.marketplace);
-const Devices = lazy(VIEW_LOADERS.devices);
-const Fleet = lazy(VIEW_LOADERS.fleet);
-const History = lazy(VIEW_LOADERS.history);
-const Home = lazy(VIEW_LOADERS.home);
-const Journal = lazy(VIEW_LOADERS.journal);
-const Meetings = lazy(VIEW_LOADERS.meetings);
-const Code = lazy(VIEW_LOADERS.code);
-const CommandBox = lazy(VIEW_LOADERS.command);
-const Library = lazy(VIEW_LOADERS.library);
-const Memory = lazy(VIEW_LOADERS.memory);
-const Mods = lazy(VIEW_LOADERS.mods);
-const Objectives = lazy(VIEW_LOADERS.objectives);
-const Pulse = lazy(VIEW_LOADERS.pulse);
-const Skills = lazy(VIEW_LOADERS.skills);
-const Team = lazy(VIEW_LOADERS.team);
-const Settings = lazy(VIEW_LOADERS.settings);
-const Workboard = lazy(VIEW_LOADERS.workboard);
-const UpdatesDrivers = lazy(VIEW_LOADERS.updates);
+const Agents = retryableLazy(VIEW_LOADERS.agents);
+const Connectors = retryableLazy(VIEW_LOADERS.connectors);
+const Marketplace = retryableLazy(VIEW_LOADERS.marketplace);
+const Devices = retryableLazy(VIEW_LOADERS.devices);
+const Fleet = retryableLazy(VIEW_LOADERS.fleet);
+const History = retryableLazy(VIEW_LOADERS.history);
+const Home = retryableLazy(VIEW_LOADERS.home);
+const Journal = retryableLazy(VIEW_LOADERS.journal);
+const Meetings = retryableLazy(VIEW_LOADERS.meetings);
+const Code = retryableLazy(VIEW_LOADERS.code);
+const CommandBox = retryableLazy(VIEW_LOADERS.command);
+const Library = retryableLazy(VIEW_LOADERS.library);
+const Memory = retryableLazy(VIEW_LOADERS.memory);
+const Mods = retryableLazy(VIEW_LOADERS.mods);
+const Objectives = retryableLazy(VIEW_LOADERS.objectives);
+const Pulse = retryableLazy(VIEW_LOADERS.pulse);
+const Skills = retryableLazy(VIEW_LOADERS.skills);
+const Team = retryableLazy(VIEW_LOADERS.team);
+const Settings = retryableLazy(VIEW_LOADERS.settings);
+const Workboard = retryableLazy(VIEW_LOADERS.workboard);
+const UpdatesDrivers = retryableLazy(VIEW_LOADERS.updates);
 
 /** How often the window tells the scheduler its clock. */
 const CLOCK_SHARE_MS = 5 * 60 * 1000;
@@ -1199,12 +1202,18 @@ export function App() {
             type="button"
             className="palette-open"
             aria-label="Command"
-            title="Command palette (Ctrl+K)"
+            title={`Command palette (${keyLabel("Ctrl+K")})`}
+            onPointerEnter={() => {
+              void loadPaletteModule();
+            }}
+            onFocus={() => {
+              void loadPaletteModule();
+            }}
             onClick={() => setPalette("all")}
           >
             <span>Command</span>
             <kbd className="palette-key-hint" aria-hidden="true">
-              Ctrl+K
+              {keyLabel("Ctrl+K")}
             </kbd>
           </button>
           {drags && <WindowControls />}
@@ -1256,11 +1265,19 @@ export function App() {
       </div>
           {caps.autoSetup && auto.reply?.firstRun && (
             <Suspense fallback={<Loading />}>
-              <FirstRun reply={auto.reply} act={auto.act} helperSize={helper.size} onGetStarted={helper.begin} />
+              <FirstRun
+                reply={auto.reply}
+                act={auto.act}
+                onClose={auto.closeFirstRun}
+                helperSize={helper.size}
+                onGetStarted={helper.begin}
+              />
             </Suspense>
           )}
           {caps.autoSetup && (
-            <OnboardStage after={auto.reply !== null && !auto.reply.firstRun} auto={false} onSaved={readProfile} />
+            <Suspense fallback={null}>
+              <OnboardStage after={auto.reply !== null && !auto.reply.firstRun} auto={false} onSaved={readProfile} />
+            </Suspense>
           )}
           {caps.autoSetup && (
             <Suspense fallback={<Loading />}>
@@ -1268,20 +1285,22 @@ export function App() {
             </Suspense>
           )}
       {palette === "all" && (
-        <Palette
-          caps={caps}
-          sources={{
-            ...NO_SOURCES,
-            runners,
-            signedOut,
-            slash: COMPOSER_SLASH,
-            chips: paletteChips.chips,
-            onChip: paletteChips.picked,
-            showDeveloper: dev.visible,
-          }}
-          onPick={run}
-          onClose={() => setPalette(false)}
-        />
+        <Suspense fallback={null}>
+          <Palette
+            caps={caps}
+            sources={{
+              ...NO_SOURCES,
+              runners,
+              signedOut,
+              slash: COMPOSER_SLASH,
+              chips: paletteChips.chips,
+              onChip: paletteChips.picked,
+              showDeveloper: dev.visible,
+            }}
+            onPick={run}
+            onClose={() => setPalette(false)}
+          />
+        </Suspense>
       )}
       {sheet && (
         <Shortcuts

@@ -20,6 +20,8 @@ export const CHANNEL_NOTE =
 export const VERIFY_NOTE =
   "Updates come from GitHub and install only after their signature checks out.";
 export const UP_TO_DATE = "You're up to date.";
+export const checkFailedNote = (why: string) =>
+  `The last update check didn't work: ${why.replace(/\.$/, "")}.`;
 
 /** Settings → About → Updates: the channel, Check now, Download, Restart. */
 export function Updates() {
@@ -117,6 +119,11 @@ export function Updates() {
       {view.updatable ? (
         <>
           <p className="note">{VERIFY_NOTE}</p>
+          {view.checkFailed && !view.available && (
+            <p className="note" role="status">
+              {checkFailedNote(view.checkFailed)}
+            </p>
+          )}
           {ready ? (
             <button type="button" onClick={() => void restart()} disabled={busy !== null}>
               {busy === "restart" ? "Restarting…" : RESTART}

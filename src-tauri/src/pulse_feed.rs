@@ -511,8 +511,7 @@ pub(crate) fn run_ideas_with_steam(
         .map(|page| page.active.into_iter().map(|q| q.question).collect())
         .unwrap_or_default();
     let memory = sync_memory_interests(config_dir, now_ms);
-    let profile =
-        nyx_core::interests::load(&config_dir.join(nyx_core::interests::FILE_NAME));
+    let profile = nyx_core::interests::load(&config_dir.join(nyx_core::interests::FILE_NAME));
     let chats: Vec<String> = state(config_dir)
         .taste_events
         .into_iter()
@@ -615,8 +614,7 @@ fn write_post(
 ) -> Result<Outcome, String> {
     crate::interests::sync_periodic(config_dir, games, now_ms)?;
     let memory = sync_memory_interests(config_dir, now_ms);
-    let profile =
-        nyx_core::interests::load(&config_dir.join(nyx_core::interests::FILE_NAME));
+    let profile = nyx_core::interests::load(&config_dir.join(nyx_core::interests::FILE_NAME));
     let cache_path = config_dir.join(ps::CACHE_FILE);
     let mut cache = ps::load_cache(&cache_path);
     // The post still goes out on the lists as they are.
@@ -687,9 +685,7 @@ fn write_post(
     let picks = ps::pick_new(&ranked, &cache, &posted_urls, &posted_titles);
     if picks.is_empty() {
         ps::save_cache(&cache_path, &cache)?;
-        return Ok(Outcome::Nothing(
-            nyx_core::update_feed::HONEST_EMPTY.into(),
-        ));
+        return Ok(Outcome::Nothing(nyx_core::update_feed::HONEST_EMPTY.into()));
     }
     let mut taste = taste_summary(config_dir, model, client, state, &mut cache, day, now_ms);
     let liked = signals.writer_line();
@@ -1400,11 +1396,7 @@ mod tests {
         std::fs::create_dir_all(&config).expect("cfg");
         let guard = nyx_agent::perm::ConfigGuard::set(&config);
         let mut profile = nyx_core::interests::InterestProfile::default();
-        profile.add(
-            "rust",
-            nyx_core::interests::InterestSource::Explicit,
-            NOW,
-        );
+        profile.add("rust", nyx_core::interests::InterestSource::Explicit, NOW);
         std::fs::write(
             config.join(nyx_core::interests::FILE_NAME),
             serde_json::to_string(&profile).expect("json"),
@@ -1490,9 +1482,7 @@ mod tests {
         let again = Script::new(&[]);
         assert_eq!(
             run_once(&d.config, "grok-test", &again, &FakeNet, NOW + 3_600_000),
-            Ok(Outcome::Nothing(
-                nyx_core::update_feed::HONEST_EMPTY.into()
-            ))
+            Ok(Outcome::Nothing(nyx_core::update_feed::HONEST_EMPTY.into()))
         );
         assert!(again.seen.lock().unwrap().is_empty(), "no model call");
         let cache = ps::load_cache(&d.config.join(ps::CACHE_FILE));
@@ -1519,9 +1509,7 @@ mod tests {
         let again = Script::new(&[]);
         assert_eq!(
             run_once(&d.config, "grok-test", &again, &FakeNet, NOW + 3_600_000),
-            Ok(Outcome::Nothing(
-                nyx_core::update_feed::HONEST_EMPTY.into()
-            ))
+            Ok(Outcome::Nothing(nyx_core::update_feed::HONEST_EMPTY.into()))
         );
         assert!(again.seen.lock().unwrap().is_empty(), "no model call");
         assert!(
@@ -1588,8 +1576,7 @@ mod tests {
             run_once(&d.config, "grok-test", &client, &FakeNet, NOW),
             Ok(Outcome::Posted(_))
         ));
-        let profile =
-            nyx_core::interests::load(&d.config.join(nyx_core::interests::FILE_NAME));
+        let profile = nyx_core::interests::load(&d.config.join(nyx_core::interests::FILE_NAME));
         assert!(profile.seeded);
         assert_eq!(profile.search_topics(), vec!["Rust".to_string()]);
         // Removed topics never come back: the seed runs once.
@@ -1884,9 +1871,7 @@ mod tests {
         let net = CountNet(Default::default());
         assert_eq!(
             run_once(&d.config, "grok-test", &client, &net, NOW),
-            Ok(Outcome::Nothing(
-                nyx_core::update_feed::HONEST_EMPTY.into()
-            ))
+            Ok(Outcome::Nothing(nyx_core::update_feed::HONEST_EMPTY.into()))
         );
         let urls = net.0.lock().unwrap().clone();
         assert!(
@@ -2560,30 +2545,22 @@ mod tests {
             last_sync_ms: NOW,
             ..Default::default()
         };
-        profile.add(
-            "Rust",
-            nyx_core::interests::InterestSource::Explicit,
-            NOW,
-        );
-        profile
-            .graph
-            .edges
-            .push(nyx_core::interests::InterestEdge {
-                from: "Rust".into(),
-                to: "async closures".into(),
-                kind: nyx_core::interests::EdgeKind::Related,
-                weight: nyx_core::interests::EDGE_WEIGHT_PROBE,
-                chat_ids: vec!["seed-1".into(), "seed-2".into()],
-                closed: false,
-                last_seen_ms: NOW,
-            });
+        profile.add("Rust", nyx_core::interests::InterestSource::Explicit, NOW);
+        profile.graph.edges.push(nyx_core::interests::InterestEdge {
+            from: "Rust".into(),
+            to: "async closures".into(),
+            kind: nyx_core::interests::EdgeKind::Related,
+            weight: nyx_core::interests::EDGE_WEIGHT_PROBE,
+            chat_ids: vec!["seed-1".into(), "seed-2".into()],
+            closed: false,
+            last_seen_ms: NOW,
+        });
         nyx_core::interests::save(&d.config.join(nyx_core::interests::FILE_NAME), &profile)
             .expect("interests");
 
         note_chat_in(&d.config, "chat-1", "Home espresso", NOW);
         note_chat_in(&d.config, "chat-2", "Home espresso", NOW + 1);
-        let promoted =
-            nyx_core::interests::load(&d.config.join(nyx_core::interests::FILE_NAME));
+        let promoted = nyx_core::interests::load(&d.config.join(nyx_core::interests::FILE_NAME));
         assert!(
             promoted.find("Home espresso").is_some(),
             "repeated chats promote into interests.json"

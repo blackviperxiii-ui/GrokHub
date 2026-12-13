@@ -3,8 +3,8 @@
 use tauri::State;
 
 use crate::{
-    capabilities, done_for_you, interests, model_wait, off_main, pulse, pulse_live,
-    review_cards, self_improve, ShellState,
+    capabilities, done_for_you, interests, model_wait, off_main, pulse, pulse_live, review_cards,
+    self_improve, ShellState,
 };
 
 /// Settings → Privacy & data → What the app learned: the learning engine's

@@ -130,17 +130,13 @@ fn build_ctx(config_dir: &Path, now: u64) -> Ctx {
 fn tone(config_dir: &Path) -> nyx_core::personality::Personality {
     let settings = crate::settings::load(config_dir);
     nyx_core::personality::gated(
-        nyx_core::personality::lookup(
-            &crate::personality::dir(config_dir),
-            &settings.personality,
-        ),
+        nyx_core::personality::lookup(&crate::personality::dir(config_dir), &settings.personality),
         settings.explicit_personalities,
     )
 }
 
 fn category_scores(config_dir: &Path) -> Vec<(String, i32, bool)> {
-    let reactions =
-        nyx_core::reactions::load(&config_dir.join(nyx_core::reactions::FILE_NAME));
+    let reactions = nyx_core::reactions::load(&config_dir.join(nyx_core::reactions::FILE_NAME));
     reactions
         .categories
         .iter()
@@ -452,8 +448,7 @@ fn skill_curator_weekly(ctx: &Ctx, sw: &Switches) -> usize {
     ) {
         return 0;
     }
-    let Some(report) =
-        nyx_agent::skill_curator::weekly_pass(&ctx.config_dir, &ctx.day, ctx.now)
+    let Some(report) = nyx_agent::skill_curator::weekly_pass(&ctx.config_dir, &ctx.day, ctx.now)
     else {
         return 0;
     };
@@ -467,12 +462,7 @@ fn skill_curator_weekly(ctx: &Ctx, sw: &Switches) -> usize {
     card.details = Some(md);
     card.body = Some(report.card_body());
     nyx_core::hold_if_quiet(&mut card, ctx.quiet);
-    post_digest(
-        ctx,
-        card,
-        Some(nyx_core::SKILL_CURATOR_CARD_PREFIX),
-        None,
-    ) as usize
+    post_digest(ctx, card, Some(nyx_core::SKILL_CURATOR_CARD_PREFIX), None) as usize
 }
 
 // ---------------------------------------------------------------------------
@@ -579,8 +569,7 @@ fn daily_drop(ctx: &Ctx, sw: &Switches) -> usize {
         .flat_map(|e| e.items.iter().cloned())
         .collect();
     let _ = crate::pulse_feed::sync_memory_interests(&ctx.config_dir, ctx.now);
-    let profile =
-        nyx_core::interests::load(&ctx.config_dir.join(nyx_core::interests::FILE_NAME));
+    let profile = nyx_core::interests::load(&ctx.config_dir.join(nyx_core::interests::FILE_NAME));
     let ranked = ps::rank_with(
         &items,
         &profile,

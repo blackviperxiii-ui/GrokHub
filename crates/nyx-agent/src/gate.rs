@@ -533,7 +533,8 @@ pub fn class_of(
 ) -> Class {
     // Physical access asks inside the tool; routines and auto-review never
     // pre-consent to it.
-    if crate::harness::hard_class(name, arguments) == Some(crate::harness::HardClass::PhysicalAccess)
+    if crate::harness::hard_class(name, arguments)
+        == Some(crate::harness::HardClass::PhysicalAccess)
     {
         return Class::Refused(format!(
             "hard-class {}: {} — asks the person in the tool; routines cannot pre-consent",

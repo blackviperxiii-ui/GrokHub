@@ -38,11 +38,14 @@ import {
 import { useRovingTabs } from "./features/roving-tabs/useRovingTabs";
 import {
   CODE_REVIEW_JSON_SCHEMA,
-  CODE_REVIEW_PROMPT,
+  codeReviewPrompt,
+  codeReviewShown,
   parseCodeReview,
+  type ReviewFinding,
   type ReviewOutput,
   type ReviewSeverity,
 } from "./codeReview";
+import { errorText } from "./errorText";
 import { CodeReviewPanel } from "./ReviewPanel";
 import { Agents } from "./Agents";
 import { Chat, newConversationId, type Prefill } from "./Chat";
@@ -144,7 +147,6 @@ export function leftOffLine(left: CodeLeftOff): string {
   return `Goal: ${left.goal}`;
 }
 export const CODE_DESKTOP_ONLY = "The editor and terminal are only in the desktop app.";
-export { CODE_REVIEW_PROMPT } from "./codeReview";
 export const CODE_BUILTINS = "Built-in skills";
 export const CODE_TESTS = "Tests";
 export const CODE_NO_COMMAND = "Type a test command to run.";
@@ -213,6 +215,7 @@ export function Code({
   /** The session started here, so it has a lead: the Tasks panel follows it live. */
   const [lead, setLead] = useState(false);
   const [left, setLeft] = useState<CodeLeftOff | null>(null);
+  const [resumeError, setResumeError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   /** True when the active project has "Local models only and nonstop coding" on. */
   const [localOnlyRoute, setLocalOnlyRoute] = useState(false);
@@ -231,6 +234,10 @@ export function Code({
   const busyNow = useRef(false);
   const appFolder = useRef<string>(undefined);
   const [sideTab, setSideTab] = useState<CodeSideTab>(readSideTab);
+  const [workspaceVisited, setWorkspaceVisited] = useState(
+    () => sideTab === "editor" || sideTab === "tests" || sideTab === "skills",
+  );
+  const [editorVisited, setEditorVisited] = useState(() => sideTab === "editor");
   const [agentPct, setAgentPct] = useState(readAgentWidthPct);
   const tabRef = useRef<HTMLDivElement>(null);
   const drag = useRef<{ startX: number; startPct: number } | null>(null);
@@ -242,6 +249,12 @@ export function Code({
   const selectSideTab = useCallback((tab: CodeSideTab) => {
     setSideTab(tab);
     writeSideTab(tab);
+    if (tab === "editor" || tab === "tests" || tab === "skills") {
+      setWorkspaceVisited(true);
+    }
+    if (tab === "editor") {
+      setEditorVisited(true);
+    }
   }, []);
   const { onKeyDown: onSideTabsKeyDown } = useRovingTabs({
     onMove: (index) => {
@@ -255,11 +268,18 @@ export function Code({
     },
   });
 
-  /** A new session, with `text` waiting in its box. It has its folder
-   * before the agent window shows it. */
-  const startSession = useCallback((text: string) => {
+  /** A new session, with `text` waiting in its box or sent when `opts.send` is set.
+   * It has its folder before the agent window shows it. */
+  const startSession = useCallback((text: string, opts?: { send?: boolean; shown?: string }) => {
     const id = newConversationId();
-    const show = () => setPrefill((now) => ({ text, n: (now?.n ?? 0) + 1, conversationId: id }));
+    const show = () =>
+      setPrefill((now) => ({
+        text,
+        n: (now?.n ?? 0) + 1,
+        conversationId: id,
+        ...(opts?.send ? { send: true } : {}),
+        ...(opts?.shown ? { shown: opts.shown } : {}),
+      }));
     codeSessionBind(id).then(show, show);
   }, []);
 
@@ -271,17 +291,53 @@ export function Code({
     setJump(null);
   }, []);
 
-  const startReview = useCallback(() => {
-    dropReview();
-    awaitingReview.current = true;
-    startSession(CODE_REVIEW_PROMPT);
-  }, [dropReview, startSession]);
+  const startReview = useCallback(
+    (range: DiffRange = "uncommitted") => {
+      dropReview();
+      awaitingReview.current = true;
+      startSession(codeReviewPrompt(range), { send: true, shown: codeReviewShown(range) });
+    },
+    [dropReview, startSession],
+  );
 
   /** A message to the lead, sent in the session the agent window shows. */
   const askLead = useCallback((text: string) => {
     const id = sessionNow.current;
     if (id) setPrefill((now) => ({ text, n: (now?.n ?? 0) + 1, send: true, conversationId: id }));
   }, []);
+
+  /** Prefill the agent chat box with failing test output so the user can review and send. */
+  const askFix = useCallback(
+    (cmd: string, output: string) => {
+      const tail = output.length > 4000 ? output.slice(-4000) : output;
+      const text = `The test command \`${cmd}\` failed. Help me fix the failing tests based on this output:\n\n\`\`\`\n${tail.trim()}\n\`\`\``;
+      if (sessionNow.current && !busyNow.current) {
+        setPrefill((now) => ({ text, n: (now?.n ?? 0) + 1, conversationId: sessionNow.current }));
+      } else {
+        startSession(text);
+      }
+    },
+    [startSession],
+  );
+
+  /** Prefill the agent chat box with one review finding so the user can review and send. */
+  const askFixFinding = useCallback(
+    (item: ReviewFinding) => {
+      const place = item.file ? (item.lineStart === undefined ? item.file : `${item.file}:${item.lineStart}`) : "";
+      const parts = [
+        `Fix this code review finding (${item.severity})${place ? ` at \`${place}\`` : ""}: **${item.title}**`,
+        item.body,
+        item.recommendation ? `Recommendation: ${item.recommendation}` : "",
+      ].filter(Boolean);
+      const text = parts.join("\n\n");
+      if (sessionNow.current && !busyNow.current) {
+        setPrefill((now) => ({ text, n: (now?.n ?? 0) + 1, conversationId: sessionNow.current }));
+      } else {
+        startSession(text);
+      }
+    },
+    [startSession],
+  );
 
   /** A saved project session: always opens in the agent window. Hangout Chat
    * no longer lists these; Chat and Code keep independent session ids. */
@@ -305,6 +361,7 @@ export function Code({
       setFolder("");
       setLead(false);
       setLeft(null);
+      setResumeError(null);
       codeSessionBind(id)
         .then((dir) => {
           if (sessionNow.current === id) setFolder(dir);
@@ -330,12 +387,16 @@ export function Code({
   const resume = useCallback(() => {
     const id = sessionNow.current;
     if (!id || busyNow.current) return;
+    setResumeError(null);
     codeSessionResume(id).then(
       (text) => {
         if (sessionNow.current !== id) return;
         setPrefill((now) => ({ text, n: (now?.n ?? 0) + 1, send: true, conversationId: id }));
       },
-      () => {},
+      (err) => {
+        if (sessionNow.current !== id) return;
+        setResumeError(errorText(err));
+      },
     );
   }, []);
 
@@ -497,6 +558,11 @@ export function Code({
               </button>
             </div>
           )}
+          {resumeError && (
+            <p className="note warn code-agent-resume-error" role="alert">
+              {resumeError}
+            </p>
+          )}
         </header>
         <Chat
           embedded
@@ -527,6 +593,14 @@ export function Code({
         onPointerMove={onSplitMove}
         onPointerUp={onSplitUp}
         onPointerCancel={onSplitUp}
+        onDoubleClick={() => {
+          setAgentPct(CODE_AGENT_WIDTH_DEFAULT);
+          try {
+            localStorage.setItem(CODE_AGENT_WIDTH_KEY, String(CODE_AGENT_WIDTH_DEFAULT));
+          } catch {
+            /* private mode */
+          }
+        }}
         onKeyDown={(e) => {
           if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
           e.preventDefault();
@@ -580,6 +654,8 @@ export function Code({
               <CodeProjects
                 onSwitched={() => {
                   dropReview();
+                  setWorkspaceVisited(sideTab === "editor" || sideTab === "tests" || sideTab === "skills");
+                  setEditorVisited(sideTab === "editor");
                   setSwitches((n) => n + 1);
                 }}
                 onNewSession={() => startSession("")}
@@ -635,23 +711,32 @@ export function Code({
                 />
               </>
             )}
-            {sideTab !== "helpers" && sideTab !== "projects" && sideTab !== "settings" && (
-              <CodeWorkspace
-                key={switches}
-                agentBusy={busy}
-                onReview={startReview}
-                review={review}
-                reviewFilter={reviewFilter}
-                onReviewFilter={setReviewFilter}
-                jump={jump}
-                onJump={(file, line) => {
-                  selectSideTab("editor");
-                  setJump((now) => ({ path: file, line, n: (now?.n ?? 0) + 1 }));
-                }}
-                shipped={shipped}
-                shown={shown}
-                tab={sideTab}
-              />
+            {workspaceVisited && (
+              <div
+                className="code-workspace-host"
+                hidden={sideTab !== "editor" && sideTab !== "tests" && sideTab !== "skills"}
+              >
+                <CodeWorkspace
+                  key={switches}
+                  agentBusy={busy}
+                  onReview={startReview}
+                  onAskFix={askFix}
+                  onDismissReview={dropReview}
+                  onFixFinding={askFixFinding}
+                  review={review}
+                  reviewFilter={reviewFilter}
+                  onReviewFilter={setReviewFilter}
+                  jump={jump}
+                  onJump={(file, line) => {
+                    selectSideTab("editor");
+                    setJump((now) => ({ path: file, line, n: (now?.n ?? 0) + 1 }));
+                  }}
+                  shipped={shipped}
+                  shown={shown}
+                  editorVisited={editorVisited}
+                  tab={sideTab === "tests" || sideTab === "skills" ? sideTab : "editor"}
+                />
+              </div>
             )}
           </div>
         </section>
@@ -665,6 +750,9 @@ export function Code({
 function CodeWorkspace({
   agentBusy,
   onReview,
+  onAskFix,
+  onDismissReview,
+  onFixFinding,
   review,
   reviewFilter,
   onReviewFilter,
@@ -672,10 +760,14 @@ function CodeWorkspace({
   onJump,
   shipped = 0,
   shown = true,
+  editorVisited,
   tab,
 }: {
   agentBusy: boolean;
-  onReview: () => void;
+  onReview: (range: DiffRange) => void;
+  onAskFix: (cmd: string, output: string) => void;
+  onDismissReview: () => void;
+  onFixFinding: (item: ReviewFinding) => void;
   review: ReviewOutput | null;
   reviewFilter: ReviewSeverity | "all";
   onReviewFilter: (next: ReviewSeverity | "all") => void;
@@ -683,7 +775,8 @@ function CodeWorkspace({
   onJump: (file: string, line: number) => void;
   shipped?: number;
   shown?: boolean;
-  tab: CodeSideTab;
+  editorVisited: boolean;
+  tab: "editor" | "tests" | "skills";
 }) {
   "use memo";
   const [repo, setRepo] = useState<CodeRepo | null>(null);
@@ -701,12 +794,14 @@ function CodeWorkspace({
   const [running, setRunning] = useState(false);
   const [log, setLog] = useState("");
   const [runNote, setRunNote] = useState<string | null>(null);
+  const [lastTestFailed, setLastTestFailed] = useState(false);
   const [activityKey, setActivityKey] = useState(0);
   const [stopping, setStopping] = useState(false);
   // Counts Refresh presses, for the editor's file list.
   const [refreshes, setRefreshes] = useState(0);
   // True from a press on Stop until the next run starts.
   const stopAsked = useRef(false);
+  const wasAgentBusy = useRef(agentBusy);
 
   // The file whose diff is on screen, the newest change to that pane, and the
   // newest file picked: an answer to an older one is dropped.
@@ -766,6 +861,26 @@ function CodeWorkspace({
     setBusy(false);
   }, [clearNote, failNote, showRepo]);
 
+  const onShipped = useCallback(() => {
+    void load();
+  }, [load]);
+
+  const onReverted = useCallback(() => {
+    setActivityKey((n) => n + 1);
+    void load();
+  }, [load]);
+
+  const onDeployed = useCallback(() => {
+    setActivityKey((n) => n + 1);
+  }, []);
+
+  const closeDiff = useCallback(() => {
+    openPath.current = null;
+    diffAsk.current += 1;
+    picked.current += 1;
+    setDiff(null);
+  }, []);
+
   // Runs each time the tab shows. A command typed over the planned one stays;
   // untouched, the box takes the fresh plan.
   const planned = useRef("");
@@ -783,13 +898,17 @@ function CodeWorkspace({
     );
   }, [shipped, showRepo, failNote]);
 
-  // A finished agent turn changed what the turn and branch ranges list.
+  // A finished agent turn updates changed files across all ranges and refreshes the editor.
   useEffect(() => {
-    if (agentBusy || rangeNow.current === "uncommitted") return;
+    const finished = wasAgentBusy.current && !agentBusy;
+    wasAgentBusy.current = agentBusy;
+    if (!finished) return;
+    const timer = window.setTimeout(() => setRefreshes((n) => n + 1), 0);
     codeRepo().then(
       (next) => void showRepo(next),
       failNote,
     );
+    return () => window.clearTimeout(timer);
   }, [agentBusy, showRepo, failNote]);
 
   useEffect(() => {
@@ -868,6 +987,7 @@ function CodeWorkspace({
     setRunning(true);
     setLog("");
     setRunNote(null);
+    setLastTestFailed(false);
     stopAsked.current = false;
     try {
       const result = await codeTestRun(cmd);
@@ -878,12 +998,20 @@ function CodeWorkspace({
           result.output + (result.cut ? "\n… cut here; the output is too long to show in full." : ""),
         );
         const stopped = stopAsked.current && result.exit !== 0;
+        setLastTestFailed(result.exit !== 0 && !stopped);
         setRunNote(result.exit === 0 ? "Tests passed." : stopped ? CODE_STOPPED : `Tests exited with ${result.exit}.`);
       }
     } catch (err) {
+      setLastTestFailed(!stopAsked.current);
       setRunNote(stopAsked.current ? CODE_STOPPED : String(err));
     }
     setRunning(false);
+  }
+
+  function clearTests() {
+    setLog("");
+    setRunNote(null);
+    setLastTestFailed(false);
   }
 
   /** Stop the running tests and everything they started; the run then ends by itself. */
@@ -903,11 +1031,22 @@ function CodeWorkspace({
   }
 
   const sync = repo && (repo.ahead || repo.behind) ? ` · ${repo.ahead} ahead, ${repo.behind} behind` : "";
-  if (tab === "tests") {
-    return (
-      <div className="code-tests">
+  const skillShown = builtins ? filterBuiltins(builtins, skillQuery) : [];
+  const listed: { files: CodeChanged[]; more: boolean } | null =
+    range === "uncommitted" ? repo : ranged && "files" in ranged ? ranged : null;
+  const rangeError = range !== "uncommitted" && ranged && "error" in ranged ? ranged.error : null;
+
+  return (
+    <>
+      <div className="code-tests" hidden={tab !== "tests"}>
         <h3>{CODE_TESTS}</h3>
-        <div className="code-test-row">
+        <form
+          className="code-test-row"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void requestRun();
+          }}
+        >
           <label>
             Test command
             <input
@@ -920,9 +1059,8 @@ function CodeWorkspace({
             />
           </label>
           <button
-            type="button"
+            type="submit"
             className={command.trim() ? "code-run cta" : "code-run"}
-            onClick={() => void requestRun()}
             disabled={running || !command.trim()}
           >
             {running ? "Running…" : "Run tests"}
@@ -932,8 +1070,24 @@ function CodeWorkspace({
               {stopping ? "Stopping…" : "Stop"}
             </button>
           )}
-        </div>
+          {!running && (log || runNote) && (
+            <button type="button" className="quiet" onClick={clearTests}>
+              Clear
+            </button>
+          )}
+          {!running && lastTestFailed && log && (
+            <button
+              type="button"
+              className="quiet"
+              disabled={agentBusy}
+              onClick={() => onAskFix(command.trim() || "tests", log)}
+            >
+              Ask agent to fix
+            </button>
+          )}
+        </form>
         {!command.trim() && <p className="note">{CODE_NO_COMMAND}</p>}
+        <StatusLine note={tab === "tests" ? note : null} />
         {runNote && (
           <p className="note" role="status">
             {runNote}
@@ -945,13 +1099,8 @@ function CodeWorkspace({
           </pre>
         )}
       </div>
-    );
-  }
 
-  if (tab === "skills") {
-    const shown = builtins ? filterBuiltins(builtins, skillQuery) : [];
-    return (
-      <div className="code-skills">
+      <div className="code-skills" hidden={tab !== "skills"}>
         <h3>{CODE_BUILTINS}</h3>
         <VstackSyncBar
           onSynced={() => {
@@ -967,7 +1116,7 @@ function CodeWorkspace({
             onChange={(event) => setSkillQuery(event.target.value)}
           />
         </div>
-        <StatusLine note={note} />
+        <StatusLine note={tab === "skills" ? note : null} />
         {!builtins && note && (
           <div className="card-buttons">
             <button type="button" className="cta" onClick={() => void load()} disabled={busy}>
@@ -977,13 +1126,13 @@ function CodeWorkspace({
         )}
         {!builtins && !note && <p className="empty">Loading skills…</p>}
         {builtins && builtins.length === 0 && <p className="empty">No built-in skills in this project.</p>}
-        {builtins && builtins.length > 0 && shown.length === 0 && (
+        {builtins && builtins.length > 0 && skillShown.length === 0 && (
           <p className="empty">{CODE_SKILLS_NONE}</p>
         )}
-        {shown.length > 0 && (
+        {skillShown.length > 0 && (
           <div className={openSkill ? "code-split" : undefined}>
             <ul className="rows" aria-label={CODE_BUILTINS}>
-              {shown.map((skill) => (
+              {skillShown.map((skill) => (
                 <li key={skill.name}>
                   <button
                     type="button"
@@ -998,7 +1147,7 @@ function CodeWorkspace({
                 </li>
               ))}
             </ul>
-            {openSkill && shown.some((skill) => skill.name === openSkill.name) && (
+            {openSkill && skillShown.some((skill) => skill.name === openSkill.name) && (
               <pre className="code-diff" tabIndex={0} role="region" aria-label={`Built-in skill ${openSkill.name}`}>
                 {openSkill.body}
               </pre>
@@ -1006,15 +1155,114 @@ function CodeWorkspace({
           </div>
         )}
       </div>
-    );
-  }
 
-  const listed: { files: CodeChanged[]; more: boolean } | null =
-    range === "uncommitted" ? repo : ranged && "files" in ranged ? ranged : null;
-  const rangeError = range !== "uncommitted" && ranged && "error" in ranged ? ranged.error : null;
+      {editorVisited && (
+        <CodeEditorSection
+          hidden={tab !== "editor"}
+          shown={shown && tab === "editor"}
+          repo={repo}
+          sync={sync}
+          busy={busy}
+          agentBusy={agentBusy}
+          note={tab === "editor" ? note : null}
+          range={range}
+          ranged={ranged}
+          rangeError={rangeError}
+          listed={listed}
+          diff={diff}
+          layout={layout}
+          review={review}
+          reviewFilter={reviewFilter}
+          onReviewFilter={onReviewFilter}
+          jump={jump}
+          onJump={onJump}
+          refreshes={refreshes}
+          activityKey={activityKey}
+          onRefresh={onShipped}
+          onReview={onReview}
+          onPickRange={pickRange}
+          onPickLayout={pickLayout}
+          onOpenDiff={open}
+          onCloseDiff={closeDiff}
+          onDismissReview={onDismissReview}
+          onFixFinding={onFixFinding}
+          onReverted={onReverted}
+          onDeployed={onDeployed}
+        />
+      )}
+    </>
+  );
+}
 
+/** The Editor side panel: branch header, diffs, review panel, file editor, terminal, and git actions.
+ * Kept as a dedicated memoized component with direct JSX children so React Compiler isolates
+ * independent slots (like CodeShip) from unrelated busy-state flips. */
+function CodeEditorSection({
+  hidden,
+  shown,
+  repo,
+  sync,
+  busy,
+  agentBusy,
+  note,
+  range,
+  ranged,
+  rangeError,
+  listed,
+  diff,
+  layout,
+  review,
+  reviewFilter,
+  onReviewFilter,
+  jump,
+  onJump,
+  refreshes,
+  activityKey,
+  onRefresh,
+  onReview,
+  onPickRange,
+  onPickLayout,
+  onOpenDiff,
+  onCloseDiff,
+  onDismissReview,
+  onFixFinding,
+  onReverted,
+  onDeployed,
+}: {
+  hidden: boolean;
+  shown: boolean;
+  repo: CodeRepo | null;
+  sync: string;
+  busy: boolean;
+  agentBusy: boolean;
+  note: ReturnType<typeof useNote>["note"];
+  range: DiffRange;
+  ranged: CodeRangeChanges | { error: string } | null;
+  rangeError: string | null;
+  listed: { files: CodeChanged[]; more: boolean } | null;
+  diff: CodeDiff | null;
+  layout: DiffLayout;
+  review: ReviewOutput | null;
+  reviewFilter: ReviewSeverity | "all";
+  onReviewFilter: (next: ReviewSeverity | "all") => void;
+  jump: { path: string; line: number; n: number } | null;
+  onJump: (file: string, line: number) => void;
+  refreshes: number;
+  activityKey: number;
+  onRefresh: () => void;
+  onReview: (range: DiffRange) => void;
+  onPickRange: (which: DiffRange) => void;
+  onPickLayout: (next: DiffLayout) => void;
+  onOpenDiff: (path: string) => void;
+  onCloseDiff: () => void;
+  onDismissReview: () => void;
+  onFixFinding: (item: ReviewFinding) => void;
+  onReverted: () => void;
+  onDeployed: () => void;
+}) {
+  "use memo";
   return (
-    <>
+    <div className="code-editor-section" hidden={hidden}>
       <header className="code-head">
         <div>
           {repo?.isRepo && (
@@ -1026,11 +1274,11 @@ function CodeWorkspace({
           )}
         </div>
         <div className="card-buttons">
-          <button type="button" className="quiet" onClick={() => void load()} disabled={busy}>
+          <button type="button" className="quiet" onClick={onRefresh} disabled={busy}>
             {busy ? "Refreshing…" : "Refresh"}
           </button>
-          {repo?.isRepo && repo.files.length > 0 && (
-            <button type="button" className="quiet" disabled={agentBusy} onClick={onReview}>
+          {repo?.isRepo && (listed?.files.length ?? 0) > 0 && (
+            <button type="button" className="quiet" disabled={agentBusy} onClick={() => onReview(range)}>
               Ask the agent to review
             </button>
           )}
@@ -1039,7 +1287,7 @@ function CodeWorkspace({
       <StatusLine note={note} />
       {repo === null && note && (
         <div className="card-buttons">
-          <button type="button" className="cta" onClick={() => void load()} disabled={busy}>
+          <button type="button" className="cta" onClick={onRefresh} disabled={busy}>
             {busy ? "Retrying…" : "Try again"}
           </button>
         </div>
@@ -1050,20 +1298,28 @@ function CodeWorkspace({
         <div className="card-buttons code-diff-bar">
           <div className="code-seg" role="group" aria-label="Changes to show">
             {DIFF_RANGES.map((r) => (
-              <button key={r.id} type="button" className="quiet" aria-pressed={range === r.id} onClick={() => pickRange(r.id)}>
+              <button key={r.id} type="button" className="quiet" aria-pressed={range === r.id} onClick={() => onPickRange(r.id)}>
                 {r.label}
               </button>
             ))}
           </div>
           {diff !== null && listed && listed.files.length > 0 && (
-            <div className="code-seg" role="group" aria-label="Diff layout">
-              <button type="button" className="quiet" aria-pressed={layout === "unified"} onClick={() => pickLayout("unified")}>
-                Unified
+            <>
+              <div className="code-seg" role="group" aria-label="Diff layout">
+                <button type="button" className="quiet" aria-pressed={layout === "unified"} onClick={() => onPickLayout("unified")}>
+                  Unified
+                </button>
+                <button type="button" className="quiet" aria-pressed={layout === "split"} onClick={() => onPickLayout("split")}>
+                  Split
+                </button>
+              </div>
+              <button type="button" className="quiet" onClick={() => onJump(diff.path, 1)}>
+                Open in Editor
               </button>
-              <button type="button" className="quiet" aria-pressed={layout === "split"} onClick={() => pickLayout("split")}>
-                Split
+              <button type="button" className="quiet" onClick={onCloseDiff}>
+                Close diff
               </button>
-            </div>
+            </>
           )}
           {range === "branch" && ranged && "base" in ranged && ranged.base && (
             <span className="note">Against {ranged.base}</span>
@@ -1084,7 +1340,7 @@ function CodeWorkspace({
                   type="button"
                   className={`code-file quiet ${f.status}`}
                   aria-pressed={diff?.path === f.path}
-                  onClick={() => void open(f.path)}
+                  onClick={() => void onOpenDiff(f.path)}
                 >
                   <span className="code-status">{f.status}</span> {f.path}
                   {f.staged && <span className="note"> (staged)</span>}
@@ -1102,30 +1358,23 @@ function CodeWorkspace({
           filter={reviewFilter}
           onFilter={onReviewFilter}
           onJump={onJump}
+          onDismiss={onDismissReview}
+          onFix={onFixFinding}
+          agentBusy={agentBusy}
         />
       )}
       {repo !== null &&
         (inShell() ? (
           <Suspense fallback={<p className="note">Loading the editor and terminal…</p>}>
-            <CodeEditor refresh={refreshes} jump={jump} />
-            <CodeTerminal />
+            <CodeEditor refresh={refreshes} jump={jump} active={shown} />
+            <CodeTerminal visible={shown} />
           </Suspense>
         ) : (
           <p className="note">{CODE_DESKTOP_ONLY}</p>
         ))}
-      {repo?.isRepo && <CodeShip refreshKey={activityKey} onShipped={() => void load()} />}
-      {repo?.isRepo && (
-        <CodeRevert
-          refreshKey={activityKey}
-          onReverted={() => {
-            setActivityKey((n) => n + 1);
-            void load();
-          }}
-        />
-      )}
-      {repo?.isRepo && (
-        <CodeDeploy shown={shown} projectKey={repo.workspace} onDeployed={() => setActivityKey((n) => n + 1)} />
-      )}
-    </>
+      {repo?.isRepo && <CodeShip refreshKey={activityKey} onShipped={onRefresh} />}
+      {repo?.isRepo && <CodeRevert refreshKey={activityKey} onReverted={onReverted} />}
+      {repo?.isRepo && <CodeDeploy shown={shown} projectKey={repo.workspace} onDeployed={onDeployed} />}
+    </div>
   );
 }

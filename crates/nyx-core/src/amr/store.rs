@@ -121,10 +121,7 @@ fn normalize_root_key(path: &Path) -> PathBuf {
 fn root_mutex(root: &Path) -> Arc<Mutex<()>> {
     let key = normalize_root_key(root);
     let mut map = ROOT_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
-    Arc::clone(
-        map.entry(key)
-            .or_insert_with(|| Arc::new(Mutex::new(()))),
-    )
+    Arc::clone(map.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))))
 }
 
 impl AmrStore {
@@ -1495,11 +1492,8 @@ impl AmrStore {
                 .as_ref()
                 .map(|n| redact_node(n.clone()).to_markdown())
                 .unwrap_or_default();
-            let sealed = local.has_sealed
-                || local
-                    .node
-                    .as_ref()
-                    .is_some_and(|n| n.sensitivity.sealed());
+            let sealed =
+                local.has_sealed || local.node.as_ref().is_some_and(|n| n.sensitivity.sealed());
             nodes.push(AmrSyncNode {
                 id: id_str.clone(),
                 markdown,
@@ -1559,9 +1553,8 @@ impl AmrStore {
         let epoch_key = root_key
             .derive_epoch_key(epoch, hub_id, peer_id)
             .map_err(|e| AmrError::Paused(e.to_string()))?;
-        let bytes = Zeroizing::new(
-            serde_json::to_vec(delta).map_err(|e| AmrError::Io(e.to_string()))?,
-        );
+        let bytes =
+            Zeroizing::new(serde_json::to_vec(delta).map_err(|e| AmrError::Io(e.to_string()))?);
         let aad = SyncChunkAad {
             hub_id: hub_id.to_string(),
             sender_id: sender_id.to_string(),
@@ -1623,7 +1616,11 @@ impl AmrStore {
         self.with_root_lock(|| self.merge_delta_locked(delta, now_ms))
     }
 
-    fn merge_delta_locked(&self, delta: &AmrDelta, now_ms: u64) -> Result<AmrMergeSummary, AmrError> {
+    fn merge_delta_locked(
+        &self,
+        delta: &AmrDelta,
+        now_ms: u64,
+    ) -> Result<AmrMergeSummary, AmrError> {
         if self.scratch {
             return Err(AmrError::Scratch);
         }
@@ -1658,10 +1655,7 @@ impl AmrStore {
         for (id_str, remote) in &seen_node_ids {
             let id = NodeId::parse(id_str)?;
             let local = self.read_local_sync_state(&id);
-            let local_paused_at = current_meta
-                .nodes
-                .get(id_str)
-                .map_or(0, |m| m.paused_at_ms);
+            let local_paused_at = current_meta.nodes.get(id_str).map_or(0, |m| m.paused_at_ms);
 
             let remote_node = if remote.markdown.trim().is_empty() {
                 None
@@ -1795,11 +1789,8 @@ impl AmrStore {
         let mut summary = AmrMergeSummary::default();
         if plan.is_empty() && new_edges.is_empty() {
             if !bump_tombstone_revs.is_empty() || !paused_overrides.is_empty() {
-                let _ = self.refresh_sync_meta_locked(
-                    now_ms,
-                    &paused_overrides,
-                    &bump_tombstone_revs,
-                )?;
+                let _ =
+                    self.refresh_sync_meta_locked(now_ms, &paused_overrides, &bump_tombstone_revs)?;
             }
             return Ok(summary);
         }
@@ -2015,17 +2006,9 @@ impl AmrStore {
                 .node
                 .as_ref()
                 .and_then(parse_node_updated_ms)
-                .unwrap_or_else(|| {
-                    local
-                        .tombstone
-                        .as_ref()
-                        .map_or(0, |t| t.forgotten_at_ms)
-                });
-            let sealed = local.has_sealed
-                || local
-                    .node
-                    .as_ref()
-                    .is_some_and(|n| n.sensitivity.sealed());
+                .unwrap_or_else(|| local.tombstone.as_ref().map_or(0, |t| t.forgotten_at_ms));
+            let sealed =
+                local.has_sealed || local.node.as_ref().is_some_and(|n| n.sensitivity.sealed());
             let fingerprint = sync_node_fingerprint(
                 sealed,
                 local.paused,
@@ -2179,7 +2162,8 @@ fn read_sync_meta(root: &Path) -> Result<SyncMeta, AmrError> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(SyncMeta::default()),
         Err(err) => return Err(io_err(err)),
     };
-    serde_json::from_str(&raw).map_err(|err| AmrError::Io(format!("corrupt {SYNC_META_FILE}: {err}")))
+    serde_json::from_str(&raw)
+        .map_err(|err| AmrError::Io(format!("corrupt {SYNC_META_FILE}: {err}")))
 }
 
 fn write_sync_meta(root: &Path, meta: &SyncMeta) -> Result<(), AmrError> {
@@ -2196,9 +2180,7 @@ fn write_unique_temp(path: &Path, bytes: &[u8], private_mode: bool) -> Result<Pa
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_file_name(format!(
         ".{}.{}.{}.tmp",
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("amr"),
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("amr"),
         std::process::id(),
         seq,
     ));
@@ -2319,7 +2301,11 @@ fn sync_node_fingerprint(
     canonical_md: &str,
 ) -> String {
     let mut hasher = Sha256::new();
-    hasher.update([u8::from(sealed), u8::from(paused), u8::from(tombstone.is_some())]);
+    hasher.update([
+        u8::from(sealed),
+        u8::from(paused),
+        u8::from(tombstone.is_some()),
+    ]);
     if let Some(ts) = tombstone {
         hasher.update(ts.raw.as_bytes());
     }

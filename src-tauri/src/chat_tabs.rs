@@ -1031,17 +1031,15 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["shell-code"]
         );
-        assert!(list_deleted(&config).iter().all(|tab| tab.id != "shell-code"));
+        assert!(list_deleted(&config)
+            .iter()
+            .all(|tab| tab.id != "shell-code"));
 
         // Re-delete and purge after 30 days removes file and session directory.
         delete_project_session(&config, "shell-code").expect("re-delete");
         let mut store = load_store(&config);
         let deleted_at = 2_000u64;
-        store
-            .tabs
-            .get_mut("shell-code")
-            .expect("meta")
-            .deleted_at = Some(deleted_at);
+        store.tabs.get_mut("shell-code").expect("meta").deleted_at = Some(deleted_at);
         let purged =
             purge_expired(&config, &mut store, deleted_at + TRASH_RETAIN_MS).expect("purge");
         assert_eq!(purged, vec!["shell-code".to_string()]);

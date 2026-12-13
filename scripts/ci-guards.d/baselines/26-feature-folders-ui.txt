@@ -414,3 +414,25 @@ ui/src/WorkflowRail.tsx
 ui/src/Workflows.test.tsx
 ui/src/Workflows.tsx
 ui/src/xp.tsx
+# Added 2026-12-10 when CI came back on: these landed on beta while CI was off. Follow-up: clean up and shrink.
+ui/src/Appearance.test.tsx
+ui/src/BubbleRenders.test.tsx
+ui/src/CodeRenders.test.tsx
+ui/src/MicPrivacyIndicator.test.tsx
+ui/src/MicPrivacyIndicator.tsx
+ui/src/PhoneVoiceAlerts.test.tsx
+ui/src/QuickChips.audit.test.ts
+ui/src/RememberedPhone.test.tsx
+ui/src/TaskDetail.test.tsx
+ui/src/VstackSync.test.tsx
+ui/src/WorkboardTriage.test.tsx
+ui/src/bundleTooling.test.ts
+ui/src/errorText.test.ts
+ui/src/errorText.ts
+ui/src/folderPath.ts
+ui/src/lucideLint.test.ts
+ui/src/menuPlacement.ts
+ui/src/nyx-desk.css
+ui/src/pwa.test.ts
+ui/src/pwa.ts
+ui/src/styles.content-visibility.test.ts

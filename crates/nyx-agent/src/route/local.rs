@@ -381,12 +381,15 @@ pub fn unavailable_reason() -> String {
     if !switched_on() {
         return "Local AI is off in Settings".into();
     }
-    match config_dir().map(|d| super::local_sidecar::runtime(&d)) {
-        Some(Runtime::Missing) | None => "runtime missing".into(),
-        Some(Runtime::NoModel) => "no model downloaded".into(),
-        Some(Runtime::Error(e)) => e,
-        Some(Runtime::Loading) => "still loading".into(),
-        Some(Runtime::Ready | Runtime::Running) => {
+    let Some(dir) = config_dir() else {
+        return "runtime missing".into();
+    };
+    match super::local_sidecar::runtime(&dir) {
+        Runtime::Missing => "runtime missing".into(),
+        Runtime::NoModel => super::local_sidecar::no_model_reason(&dir),
+        Runtime::Error(e) => e,
+        Runtime::Loading => "still loading".into(),
+        Runtime::Ready | Runtime::Running => {
             bootstrap_error().unwrap_or_else(|| "it isn't running".into())
         }
     }
@@ -488,20 +491,52 @@ pub fn retry_for_turn(class: &str) {
     }
 }
 
-/// Why a local call found no runtime: the start failure when the files are on
-/// disk, else [`NO_RUNTIME_MSG`].
+/// Why a local call found no runtime: the start failure, pause, or toggle
+/// state when the files are on disk, else [`NO_RUNTIME_MSG`].
 pub fn no_runtime_msg() -> String {
-    match start_failure() {
-        Some(why) => format!(
+    if let Some(why) = start_failure() {
+        return format!(
             "{START_FAILED_HEAD}{}. It tries again on your next message.",
             why.trim().trim_end_matches('.')
-        ),
-        None => NO_RUNTIME_MSG.into(),
+        );
     }
+    if production_assets_present() {
+        if !toggle_on() {
+            return LOCAL_OFF_MSG.into();
+        }
+        if super::local_gov::paused() {
+            return format!(
+                "{START_FAILED_HEAD}it is paused because {}.",
+                super::local_gov::reason().trim().trim_end_matches('.')
+            );
+        }
+        if let Err(why) = super::local_gov::may_start(super::local_sidecar::unix_ms()) {
+            return format!("{START_FAILED_HEAD}{}.", why.trim().trim_end_matches('.'));
+        }
+        if super::local_sidecar::stop_pending() {
+            return UNLOADING_MSG.into();
+        }
+        return format!(
+            "{START_FAILED_HEAD}the local server isn't running yet. It tries again on your next message."
+        );
+    }
+    NO_RUNTIME_MSG.into()
 }
 
 /// How [`no_runtime_msg`] starts when the files are there but didn't start.
 pub const START_FAILED_HEAD: &str = "The model is on this computer, but it didn't start: ";
+const LOCAL_OFF_MSG: &str = "Use Local AI on this computer is turned off in Settings.";
+const UNLOADING_MSG: &str = "The on-device model is unloading right now. Try again in a moment.";
+
+/// `error` is a local turn's refusal before it reached the server
+/// ([`no_runtime_msg`] or a pause). The registry doesn't count it toward
+/// quarantine: a start that failed, even on memory, is the local start path's
+/// to retry and report, and the model never answered.
+pub fn never_reached_server(error: &str) -> bool {
+    error.starts_with(START_FAILED_HEAD)
+        || error.starts_with(LOCAL_PAUSED_MSG)
+        || [NO_RUNTIME_MSG, LOCAL_OFF_MSG, UNLOADING_MSG].contains(&error)
+}
 
 /// The files are on disk but the last start failed: why, for the chat.
 pub fn start_failure() -> Option<String> {
@@ -1452,7 +1487,8 @@ fn start_for_turn(
         coding,
         picture,
     });
-    let own_cpu = super::local_sidecar::secs_since_reply(now_ms).saturating_mul(1_000) < ls::OWN_CPU_QUIET_MS;
+    let own_cpu =
+        super::local_sidecar::secs_since_reply(now_ms).saturating_mul(1_000) < ls::OWN_CPU_QUIET_MS;
     let load = ls::Load::from_scale(&super::local_scale::scale_now(now_ms), own_cpu);
     let pressure = ls::pressure(&load);
     let wants_triage = ls::triage_wanted(classified, pressure, own == Own::NewTurn, picture);
@@ -1503,8 +1539,7 @@ fn try_fleet_gpu_streaming(
     on_delta: &mut dyn FnMut(&str),
 ) -> Result<TurnOutput, ClientError> {
     let mut last_err = "no eligible paired Fleet GPU host".to_string();
-    while let Some(peer) =
-        super::fleet_compute::best_fleet_gpu_at(super::local_sidecar::unix_ms())
+    while let Some(peer) = super::fleet_compute::best_fleet_gpu_at(super::local_sidecar::unix_ms())
     {
         if cancel.is_cancelled() {
             return Err(ClientError::Cancelled);
@@ -1539,8 +1574,7 @@ fn try_fleet_gpu_within(
 ) -> Result<TurnOutput, ClientError> {
     let mut last_err = "no eligible paired Fleet GPU host".to_string();
     let class = class_row(class).map(|r| r.class).unwrap_or(class);
-    while let Some(peer) =
-        super::fleet_compute::best_fleet_gpu_at(super::local_sidecar::unix_ms())
+    while let Some(peer) = super::fleet_compute::best_fleet_gpu_at(super::local_sidecar::unix_ms())
     {
         if cancel.is_cancelled() {
             return Err(ClientError::Cancelled);
@@ -2137,5 +2171,47 @@ mod w3_tests {
         let _warm = ForceOn::with(Some(Arc::new(WarmRt(true))));
         assert!(!needs_loading_note());
         assert!(!needs_loading_note_for(Some("local:small")));
+    }
+
+    #[test]
+    fn no_runtime_msg_names_real_cause_when_files_are_on_disk() {
+        let dir = crate::harness::test_dir("no-runtime-banner-on-disk");
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        std::fs::create_dir_all(dir.join("models")).unwrap();
+        std::fs::write(
+            dir.join("bin").join(if cfg!(windows) {
+                "llama-server.exe"
+            } else {
+                "llama-server"
+            }),
+            b"stub",
+        )
+        .unwrap();
+        std::fs::write(dir.join("models").join("flash-next.gguf"), b"GGUF").unwrap();
+        super::super::local_sidecar::clear_paths_cache();
+
+        let _pin = crate::perm::ConfigGuard::set(&dir);
+        let _on = ForceOn::with(None);
+        super::super::local_gov::reset_for_test();
+
+        set_bootstrap_error(Some("CUDA out of memory".into()));
+        let msg = no_runtime_msg();
+        assert!(msg.starts_with(START_FAILED_HEAD), "{msg}");
+        assert_ne!(msg, NO_RUNTIME_MSG);
+        assert!(msg.contains("CUDA out of memory"), "{msg}");
+        clear_start_error();
+
+        super::super::local_gov::apply(
+            nyx_core::local_governor::Level::Unload,
+            "a game is in front",
+        );
+        let paused = no_runtime_msg();
+        assert!(paused.starts_with(START_FAILED_HEAD), "{paused}");
+        assert_ne!(paused, NO_RUNTIME_MSG);
+        assert!(paused.contains("a game is in front"), "{paused}");
+        super::super::local_gov::reset_for_test();
+
+        super::super::local_sidecar::clear_paths_cache();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

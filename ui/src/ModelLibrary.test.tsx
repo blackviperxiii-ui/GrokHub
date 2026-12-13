@@ -2,7 +2,7 @@ import { Activity } from "react";
 import { act, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { ModelLibrary } from "./ModelLibrary";
+import { HF_NOTE, ModelLibrary } from "./ModelLibrary";
 import type { LibraryStatus, LibraryView } from "./api";
 
 const api = vi.hoisted(() => ({
@@ -158,7 +158,7 @@ describe("ModelLibrary", () => {
     expect(within(next).getByText("1.0 GB free on the install drive")).toBeInTheDocument();
   });
 
-  it("lists a download from an older catalog and removes it in one press", async () => {
+  it("lists a download from an older catalog and confirms before removing it", async () => {
     const old = { file: "granite-4.2-8b-heretic-Q4_K_M.gguf", replacedBy: "IBM Granite 4.2 8B", mb: 4870 };
     api.getModelLibrary.mockResolvedValue(library({ retired: [old] }));
     api.removeRetiredModel.mockResolvedValue(library());
@@ -166,6 +166,10 @@ describe("ModelLibrary", () => {
     const section = await screen.findByRole("region", { name: "Older downloads" });
     expect(section).toHaveTextContent("granite-4.2-8b-heretic-Q4_K_M.gguf (4.8 GB, was IBM Granite 4.2 8B)");
     await userEvent.click(within(section).getByRole("button", { name: `Remove ${old.file}` }));
+    expect(api.removeRetiredModel).not.toHaveBeenCalled();
+    const confirm = within(section).getByRole("group", { name: `Remove ${old.file}? 4.8 GB.` });
+    await userEvent.click(within(confirm).getByRole("button", { name: "Remove" }));
+    expect(api.removeRetiredModel).toHaveBeenCalledTimes(1);
     expect(api.removeRetiredModel).toHaveBeenCalledWith(old.file);
     expect(screen.queryByRole("region", { name: "Older downloads" })).toBeNull();
   });
@@ -222,6 +226,21 @@ describe("ModelLibrary", () => {
     await userEvent.click(screen.getByRole("tab", { name: "Drafts (1)" }));
     api.removeLibraryModel.mockResolvedValue(library());
     await userEvent.click(screen.getByRole("button", { name: "Remove Gemma 4 E2B draft model" }));
+    expect(api.removeLibraryModel).not.toHaveBeenCalled();
+    const confirm = screen.getByRole("group", {
+      name: "Remove Gemma 4 E2B draft model? 0.4 GB. You can download it again.",
+    });
+    await userEvent.click(within(confirm).getByRole("button", { name: "Keep" }));
+    expect(api.removeLibraryModel).not.toHaveBeenCalled();
+    await userEvent.click(screen.getByRole("button", { name: "Remove Gemma 4 E2B draft model" }));
+    await userEvent.click(
+      within(
+        screen.getByRole("group", {
+          name: "Remove Gemma 4 E2B draft model? 0.4 GB. You can download it again.",
+        }),
+      ).getByRole("button", { name: "Remove" }),
+    );
+    expect(api.removeLibraryModel).toHaveBeenCalledTimes(1);
     expect(api.removeLibraryModel).toHaveBeenCalledWith("e2b-mtp");
   });
 
@@ -494,6 +513,22 @@ describe("ModelLibrary", () => {
     expect(api.downloadModels).toHaveBeenCalledTimes(0);
   });
 
+  it("keeps Hugging Face search closed under Advanced until opened", async () => {
+    api.getModelLibrary.mockResolvedValue(library());
+    render(<ModelLibrary />);
+    const summary = await screen.findByText("Advanced: more models from Hugging Face");
+    const details = summary.closest("details") as HTMLDetailsElement;
+    expect(details.open).toBe(false);
+    expect(screen.getByText(HF_NOTE)).not.toBeVisible();
+    expect(screen.getByRole("searchbox", { name: "Search Hugging Face for models", hidden: true })).not.toBeVisible();
+    expect(screen.queryByText(/GGUF quants|Download into Auto/)).toBeNull();
+    await userEvent.click(summary);
+    expect(details.open).toBe(true);
+    expect(screen.getByRole("searchbox", { name: "Search Hugging Face for models" })).toBeVisible();
+    expect(screen.getByText(HF_NOTE)).toBeVisible();
+    expect(api.searchHfGguf).toHaveBeenCalledTimes(0);
+  });
+
   it("searches Hugging Face GGUF repos and downloads a quant into Auto", async () => {
     api.getModelLibrary.mockResolvedValue(library());
     api.searchHfGguf.mockResolvedValue([
@@ -516,16 +551,17 @@ describe("ModelLibrary", () => {
     ]);
     api.downloadHfGguf.mockResolvedValue("Downloaded Qwen3-8B-Q4_K_M.gguf into Auto.");
     render(<ModelLibrary />);
-    expect(await screen.findByLabelText("Search Hugging Face GGUF")).toBeInTheDocument();
-    await userEvent.type(screen.getByLabelText("Search Hugging Face for GGUF models"), "qwen3");
+    await userEvent.click(await screen.findByText("Advanced: more models from Hugging Face"));
+    expect(screen.getByLabelText("Search Hugging Face")).toBeVisible();
+    await userEvent.type(screen.getByLabelText("Search Hugging Face for models"), "qwen3");
     await userEvent.click(screen.getByRole("button", { name: "Search" }));
     expect(api.searchHfGguf).toHaveBeenCalledWith("qwen3");
     expect(await screen.findByText("unsloth/Qwen3-8B-GGUF")).toBeInTheDocument();
-    await userEvent.click(screen.getByRole("button", { name: "Show quants" }));
+    await userEvent.click(screen.getByRole("button", { name: "Show files" }));
     expect(api.listHfGgufFiles).toHaveBeenCalledWith("unsloth/Qwen3-8B-GGUF");
     expect(await screen.findByText(/Q4_K_M · 4.7 GB/)).toBeInTheDocument();
     expect(screen.getByText("Fits this PC")).toBeInTheDocument();
-    await userEvent.click(screen.getByRole("button", { name: "Download into Auto" }));
+    await userEvent.click(screen.getByRole("button", { name: "Download Q4_K_M" }));
     expect(api.downloadHfGguf).toHaveBeenCalledWith("unsloth/Qwen3-8B-GGUF", "Qwen3-8B-Q4_K_M.gguf");
     expect(await screen.findByText("Downloaded Qwen3-8B-Q4_K_M.gguf into Auto.")).toBeInTheDocument();
     // No runtime / chat model picker.
@@ -548,10 +584,11 @@ describe("ModelLibrary", () => {
     ]);
     api.downloadHfGguf.mockImplementation(async (_repo: string, path: string) => `Downloaded ${path.split("/").pop()} into Auto.`);
     render(<ModelLibrary />);
-    await userEvent.type(await screen.findByLabelText("Search Hugging Face for GGUF models"), "big");
+    await userEvent.click(await screen.findByText("Advanced: more models from Hugging Face"));
+    await userEvent.type(screen.getByLabelText("Search Hugging Face for models"), "big");
     await userEvent.click(screen.getByRole("button", { name: "Search" }));
-    await userEvent.click(await screen.findByRole("button", { name: "Show quants" }));
-    await userEvent.click(await screen.findByRole("button", { name: "Download into Auto" }));
+    await userEvent.click(await screen.findByRole("button", { name: "Show files" }));
+    await userEvent.click(await screen.findByRole("button", { name: "Download Q4_K_M" }));
     expect(await screen.findByText("Downloaded Big-Q4_K_M-00001-of-00003.gguf into Auto.")).toBeInTheDocument();
     expect(api.downloadHfGguf.mock.calls).toEqual([
       ["unsloth/Big-GGUF", "Q4_K_M/Big-Q4_K_M-00002-of-00003.gguf"],
@@ -723,5 +760,61 @@ describe("ModelLibrary", () => {
     const switchBtn = within(row).getByRole("button", { name: "Switch to Qwen4-35B-A3B" });
     await userEvent.click(switchBtn);
     expect(api.downloadModels).toHaveBeenCalledWith(["qwen4-35b-a3b-q4_k_m"]);
+  });
+
+  it("shows cancel error next to the progress bar and keeps lineup busy when cancelModelDownloads rejects", async () => {
+    api.getModelLibrary.mockResolvedValue(library());
+    api.downloadModels.mockImplementation(() => new Promise<LibraryView>(() => {}));
+    api.cancelModelDownloads.mockRejectedValueOnce("Cancel refused");
+    render(<ModelLibrary />);
+
+    const panel = await screen.findByRole("region", { name: "Best lineup for this PC" });
+    await userEvent.click(within(panel).getByRole("button", { name: "Download lineup" }));
+    expect(within(panel).getByRole("progressbar", { name: "Lineup download progress" })).toBeInTheDocument();
+
+    await userEvent.click(within(panel).getByRole("button", { name: "Cancel" }));
+    expect(await within(panel).findByText("Cancel refused")).toBeInTheDocument();
+    expect(within(panel).getByRole("progressbar", { name: "Lineup download progress" })).toBeInTheDocument();
+  });
+
+  it("clears stale Hugging Face hits and renders search errors inside the Hugging Face block", async () => {
+    api.getModelLibrary.mockResolvedValue(library());
+    api.searchHfGguf.mockResolvedValueOnce([
+      { repo: "unsloth/Qwen3-8B-GGUF", downloads: 12, likes: 1, updated: "2026-01-01", gated: false },
+    ]);
+    api.searchHfGguf.mockRejectedValueOnce("Rate limit reached");
+    render(<ModelLibrary />);
+
+    await userEvent.click(await screen.findByText("Advanced: more models from Hugging Face"));
+    const hfBlock = screen.getByLabelText("Search Hugging Face");
+    const input = within(hfBlock).getByRole("searchbox", { name: "Search Hugging Face for models" });
+    await userEvent.type(input, "qwen3");
+    await userEvent.click(within(hfBlock).getByRole("button", { name: "Search" }));
+    expect(await within(hfBlock).findByText("unsloth/Qwen3-8B-GGUF")).toBeInTheDocument();
+
+    await userEvent.clear(input);
+    await userEvent.type(input, "broken");
+    await userEvent.click(within(hfBlock).getByRole("button", { name: "Search" }));
+    expect(await within(hfBlock).findByText("Rate limit reached")).toBeInTheDocument();
+    expect(within(hfBlock).queryByText("unsloth/Qwen3-8B-GGUF")).toBeNull();
+  });
+
+  it("guards a row Download button against double-clicks until the call resolves", async () => {
+    api.getModelLibrary.mockResolvedValue(library());
+    let resolveDownload!: (v: LibraryView) => void;
+    api.downloadModels.mockImplementation(
+      () =>
+        new Promise<LibraryView>((resolve) => {
+          resolveDownload = resolve;
+        }),
+    );
+    render(<ModelLibrary />);
+    const btn = await screen.findByRole("button", { name: "Download Gemma 4 12B" });
+    await userEvent.dblClick(btn);
+    expect(api.downloadModels).toHaveBeenCalledTimes(1);
+    expect(api.downloadModels).toHaveBeenCalledWith(["g12"]);
+    expect(btn).toBeDisabled();
+    resolveDownload(library());
+    await screen.findByRole("button", { name: "Download Gemma 4 12B" });
   });
 });

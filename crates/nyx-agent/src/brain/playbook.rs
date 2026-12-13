@@ -892,11 +892,8 @@ mod tests {
                 _ => (|b: &str| b == "pacman") as fn(&str) -> bool,
             };
             for key in probes {
-                let spec = crate::repair::probe_spec_with(
-                    ProbeId::parse(key, os).unwrap(),
-                    os,
-                    &has,
-                );
+                let spec =
+                    crate::repair::probe_spec_with(ProbeId::parse(key, os).unwrap(), os, &has);
                 assert_eq!(
                     spec.as_ref().and_then(crate::repair::read_only_violation),
                     None,
@@ -953,7 +950,10 @@ mod tests {
         assert_eq!(
             risky("macos"),
             pairs(&[
-                ("Delete old Homebrew installer copies to free space", "Delete"),
+                (
+                    "Delete old Homebrew installer copies to free space",
+                    "Delete"
+                ),
                 ("Delete temporary files to free space", "Delete"),
                 ("Install macOS updates", "none"),
                 ("Run First Aid on the startup disk", "none"),

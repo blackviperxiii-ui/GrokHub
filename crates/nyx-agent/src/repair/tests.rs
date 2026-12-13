@@ -756,10 +756,7 @@ fn diagnose_model_text_includes_plan_id_and_steps_for_disk() {
     assert!(plans[0].steps[0].elevated);
     assert!(plans[0].steps[0].touches.is_empty());
     let text = model_text_with_plans(&r.report, &plans);
-    assert!(
-        text.contains("plan_id: disk_usage"),
-        "{text}"
-    );
+    assert!(text.contains("plan_id: disk_usage"), "{text}");
     assert!(
         text.contains(
             "1. Delete old copies of app installers kept after updates. (elevated: yes; touches: none)"

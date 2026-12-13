@@ -2,9 +2,11 @@
 
 Nyx Agent ships an unsigned Microsoft Store package (`Nyx-Agent-<ver>-x64.msix`)
 alongside the direct NSIS installer (`Nyx-Agent-Setup-<ver>.exe`).
-Microsoft Store signs the `.msix` package during Store ingestion, allowing
-Windows 11 users with **Smart App Control** enabled to install and run Nyx Agent
-without purchasing a code-signing certificate or using an external signing service.
+The NSIS installer and the app/hub binaries inside it are Authenticode-signed in
+CI with Azure Artifact Signing when the release workflow's Azure OIDC repo
+variables are set. The `.msix` itself stays unsigned here: Microsoft Store signs
+the package during Store ingestion, which is the Smart App Control path for
+Store installs.
 
 ## User does once (Partner Center setup)
 

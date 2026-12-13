@@ -13,10 +13,12 @@ const api = vi.hoisted(() => ({
 }));
 vi.mock("./api", () => api);
 
-import { WorkflowPicker, addCard, type WorkflowPick } from "./WorkflowPicker";
+import { AttachFailed, WorkflowPicker, addCard, type WorkflowPick } from "./WorkflowPicker";
 
-function page(...ids: string[]): BoardPage {
+/** A board with `ids` in Todo; `added` is the card the add names. */
+function page(added: string | null, ...ids: string[]): BoardPage {
   return {
+    ...(added ? { added } : {}),
     columns: [{ lane: "todo", label: "Todo", cards: ids.map((id) => ({ id })) }],
     archived: [],
     stamp: ids.length,
@@ -31,18 +33,36 @@ beforeEach(() => {
 });
 
 describe("addCard", () => {
+  const pick = { template: "default", vars: { test_command: "cargo test" } };
+
   it("adds a plain card when no workflow is picked", async () => {
-    api.workboardAdd.mockResolvedValue(page("a", "b"));
-    expect(await addCard(page("a"), "Fix it", "", null)).toEqual(page("a", "b"));
+    api.workboardAdd.mockResolvedValue(page("b", "a"));
+    expect(await addCard("Fix it", "", null)).toEqual(page("b", "a"));
     expect(api.workflowAttach).not.toHaveBeenCalled();
   });
 
-  it("attaches the picked workflow to the card it just added", async () => {
-    api.workboardAdd.mockResolvedValue(page("a", "b"));
-    api.getWorkboard.mockResolvedValue(page("a", "b"));
-    const pick = { template: "default", vars: { test_command: "cargo test" } };
-    await addCard(page("a"), "Fix it", "", pick);
-    expect(api.workflowAttach).toHaveBeenCalledWith("b", "default", { test_command: "cargo test" });
+  it("attaches the workflow to the card the add names, not another new one", async () => {
+    // "x" landed from another writer at the same moment; the add names "b".
+    api.workboardAdd.mockResolvedValue(page("b", "a", "x", "b"));
+    api.getWorkboard.mockResolvedValue(page(null, "a", "x", "b"));
+    await addCard("Fix it", "", pick);
+    expect(api.workboardAdd).toHaveBeenCalledTimes(1);
+    expect(api.workflowAttach.mock.calls).toEqual([
+      ["b", "default", { test_command: "cargo test" }],
+    ]);
+  });
+
+  it("says the card was added when the attach fails, with its id to attach again", async () => {
+    api.workboardAdd.mockResolvedValue(page("b", "a", "b"));
+    api.workflowAttach.mockRejectedValue("The workflow file is busy.");
+    const err = await addCard("Fix it", "", pick).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(AttachFailed);
+    expect((err as AttachFailed).id).toBe("b");
+    expect((err as AttachFailed).message).toBe(
+      "Added the card, but its workflow didn't start: The workflow file is busy.",
+    );
+    expect(api.workboardAdd).toHaveBeenCalledTimes(1);
+    expect(api.getWorkboard).not.toHaveBeenCalled();
   });
 });
 

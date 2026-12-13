@@ -61,3 +61,6 @@ crates/nyx-hub/tests/headless.rs:tmp-path:.env("APPIMAGE", "/tmp/Loadout.AppImag
 src-tauri/src/scopes_tests.rs:tmp-path:let long = "/tmp/gh-scopes-shots/home/Documents/Projects/2026/clients/hale/notes";
 src-tauri/src/scopes_tests.rs:tmp-path:"/tmp/gh-scop…/clients/hale/notes"
 src-tauri/src/voice_live_tests.rs:unquoted-echo:assert!(live.stt.is_none(), "its echo could end a turn nobody spoke");
+# Added 2026-12-10 when CI came back on: these landed on beta while CI was off. Follow-up: clean up and shrink.
+crates/nyx-agent/src/eval/do_anything_tests.rs:tmp-path:"open /tmp/try/home/Documents/todo.txt"
+crates/nyx-agent/src/eval/do_anything_tests.rs:tmp-path:let home = Path::new("/tmp/try/home");

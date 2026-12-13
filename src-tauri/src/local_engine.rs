@@ -436,6 +436,12 @@ fn model_download_url_ok(url: &str) -> Result<(), String> {
 /// Like [`runtime_agent`]: no automatic redirects, public addresses only.
 /// A public-only agent never dials an env proxy (the proxy, not the Hub,
 /// would reach the public-only resolver).
+///
+/// Read stays at 60s on purpose: AC-1 covers idle/read timeouts via up to
+/// three attempts with backoff and `Range` resume from `.part`, not a longer
+/// per-request idle. Stretching this (e.g. to the engine's 120s) would keep a
+/// hung Hub hop open longer without fixing DNS/reset flakiness, and the card
+/// did not ask to raise it.
 fn hf_agent() -> nyx_core::http::Agent {
     nyx_core::http::agent(nyx_core::http::Opts {
         connect: Duration::from_secs(15),
@@ -465,7 +471,7 @@ fn hf_get(url: &str, range: Option<&str>) -> Result<nyx_core::http::Response, St
 
 impl md::Fetch for HfFetch {
     fn open(&self, url: &str, offset: u64) -> Result<md::Opened, String> {
-        let range = (offset > 0).then(|| format!("bytes={offset}-"));
+        let range = md::range_from(offset);
         let resp = hf_get(url, range.as_deref())?;
         let (start, total) = if resp.status() == 206 {
             (

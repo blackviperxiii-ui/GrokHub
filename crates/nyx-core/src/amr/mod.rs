@@ -1692,8 +1692,18 @@ Glow stays white.
         );
 
         // Equal-timestamp conflict tie broken deterministically by content digest.
-        seed_concurrent_node(&store_a, "n-tie", "2026-10-07T00:03:00Z", "Tie version alpha");
-        seed_concurrent_node(&store_b, "n-tie", "2026-10-07T00:03:00Z", "Tie version omega");
+        seed_concurrent_node(
+            &store_a,
+            "n-tie",
+            "2026-10-07T00:03:00Z",
+            "Tie version alpha",
+        );
+        seed_concurrent_node(
+            &store_b,
+            "n-tie",
+            "2026-10-07T00:03:00Z",
+            "Tie version omega",
+        );
 
         store_a
             .remember(&sync_draft(
@@ -1837,13 +1847,11 @@ Glow stays white.
         assert_eq!(pull_on_a.tombstoned, 1);
         assert!(store_a.is_forgotten("n-laptop"));
         assert!(store_a.recall("workstation").is_empty());
-        assert!(
-            AmrIndex::open(&store_a.index_path())
-                .unwrap()
-                .search("workstation")
-                .unwrap()
-                .is_empty()
-        );
+        assert!(AmrIndex::open(&store_a.index_path())
+            .unwrap()
+            .search("workstation")
+            .unwrap()
+            .is_empty());
         let backed = std::fs::read_to_string(
             store_a
                 .sync_backups_dir()
@@ -1857,7 +1865,9 @@ Glow stays white.
         let post_delta_a = store_a
             .export_delta_since_at(base_cursor_a, "peer-a", 1_791_500_010_000)
             .unwrap();
-        store_b.merge_delta(&post_delta_a, 1_791_500_011_000).unwrap();
+        store_b
+            .merge_delta(&post_delta_a, 1_791_500_011_000)
+            .unwrap();
         assert!(store_a.is_forgotten("n-laptop"));
         assert!(store_b.is_forgotten("n-laptop"));
     }
@@ -1916,8 +1926,13 @@ Glow stays white.
         assert!(!dir_b.path.join("nodes/p-private.md").exists());
         let raw_b = std::fs::read_to_string(dir_b.path.join("nodes/p-private.sealed")).unwrap();
         assert!(raw_b.starts_with("peerB:"), "{raw_b}");
-        assert!(sealer_a.open("grokhub:amr-node:v1:p-private", raw_b.trim()).is_err());
-        assert!(store_b.recall("dentist").iter().any(|h| h.id == "p-private"));
+        assert!(sealer_a
+            .open("grokhub:amr-node:v1:p-private", raw_b.trim())
+            .is_err());
+        assert!(store_b
+            .recall("dentist")
+            .iter()
+            .any(|h| h.id == "p-private"));
         assert!(
             AmrIndex::open(&store_b.index_path())
                 .unwrap()
@@ -1965,7 +1980,9 @@ Glow stays white.
                         Sensitivity::Plain,
                     );
                     a.remember(&d).unwrap();
-                    let _ = a.export_delta_since_at(0, "dev-a", 1_791_500_000_000).unwrap();
+                    let _ = a
+                        .export_delta_since_at(0, "dev-a", 1_791_500_000_000)
+                        .unwrap();
                 }
             }
         });
@@ -1980,7 +1997,9 @@ Glow stays white.
                         Sensitivity::Plain,
                     );
                     b.remember(&d).unwrap();
-                    let _ = b.export_delta_since_at(0, "dev-b", 1_791_500_000_000).unwrap();
+                    let _ = b
+                        .export_delta_since_at(0, "dev-b", 1_791_500_000_000)
+                        .unwrap();
                 }
             }
         });

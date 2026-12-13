@@ -84,7 +84,6 @@ export function QuickChips({
   }, [keys, busy, chips, onTap]);
 
   if (!open && !reserve) return null;
-
   function onKeyDown(event: KeyboardEvent<HTMLDivElement>) {
     if (
       event.key !== "ArrowLeft" &&

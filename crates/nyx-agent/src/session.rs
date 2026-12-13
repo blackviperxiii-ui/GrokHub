@@ -4260,10 +4260,7 @@ mod tests {
             !joined.contains("Redirect: the last several steps"),
             "{joined}"
         );
-        assert!(
-            !joined.contains("You refused this ask"),
-            "{joined}"
-        );
+        assert!(!joined.contains("You refused this ask"), "{joined}");
         assert!(
             !joined.contains("notion__notion-get-self"),
             "raw tool id in transcript: {joined}"

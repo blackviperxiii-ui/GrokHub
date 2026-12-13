@@ -720,12 +720,8 @@ pub fn settle_preflight(
     clock: LocalClock,
 ) -> Result<(), String> {
     change(config_dir, id, |list, at| {
-        list[at] = nyx_core::mark_automation_preflight_failed(
-            list[at].clone(),
-            why,
-            clock.now_ms,
-            clock,
-        );
+        list[at] =
+            nyx_core::mark_automation_preflight_failed(list[at].clone(), why, clock.now_ms, clock);
     })
     .map(drop)
 }
@@ -1387,11 +1383,10 @@ mod tests {
         );
         let cut = card.run_state.interrupted.as_ref().expect("interrupted");
         assert_eq!(cut.cause, InterruptCause::from_failure(&result.error));
-        let log: Vec<String> =
-            nyx_core::work_item::read_work_log(&wr::work_dir(&dir), &card.id)
-                .into_iter()
-                .map(|e| e.text)
-                .collect();
+        let log: Vec<String> = nyx_core::work_item::read_work_log(&wr::work_dir(&dir), &card.id)
+            .into_iter()
+            .map(|e| e.text)
+            .collect();
         assert_eq!(log[0], "run now");
         assert!(log[1].starts_with("interrupted: "), "{log:?}");
 
@@ -1400,13 +1395,7 @@ mod tests {
         for (host, title) in [(HOST_SHELL, "shell run"), (HOST_CABIN, "cabin run")] {
             let mut c = nyx_core::BoardCard::new(title, "", "");
             c.status = BoardStatus::InProgress;
-            wr::begin_run(
-                &mut c,
-                nyx_core::WorkKind::Automation,
-                "s",
-                "grok-4.7",
-                1,
-            );
+            wr::begin_run(&mut c, nyx_core::WorkKind::Automation, "s", "grok-4.7", 1);
             c.run_state.host = host.to_string();
             board.push(c);
         }
@@ -1531,8 +1520,7 @@ mod tests {
         // them as the browser's.
         assert_eq!(gate_for(&dir, &web_words, on), browser);
         let marks: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(dir.join(nyx_agent::web_origin::JOBS_FILE))
-                .expect("web file"),
+            &std::fs::read_to_string(dir.join(nyx_agent::web_origin::JOBS_FILE)).expect("web file"),
         )
         .expect("marks");
         assert_eq!(
@@ -1544,8 +1532,7 @@ mod tests {
             })
         );
         // A file that can't be read leaves every job without the desktop.
-        std::fs::write(dir.join(nyx_agent::web_origin::JOBS_FILE), "[not json")
-            .expect("broken");
+        std::fs::write(dir.join(nyx_agent::web_origin::JOBS_FILE), "[not json").expect("broken");
         assert_eq!(gate_for(&dir, &job_of(&here), on), browser);
     }
 

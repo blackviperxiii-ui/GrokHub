@@ -374,5 +374,8 @@ fn saved_bundle_path_can_be_registered_for_reveal_saved() {
     let saves = crate::export::Saves::default();
     saved.token = saves.keep(PathBuf::from(&saved.path));
     assert!(!saved.token.is_empty());
-    assert_eq!(saves.path(&saved.token).unwrap(), PathBuf::from(&saved.path));
+    assert_eq!(
+        saves.path(&saved.token).unwrap(),
+        PathBuf::from(&saved.path)
+    );
 }

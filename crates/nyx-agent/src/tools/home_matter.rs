@@ -3,13 +3,13 @@
 //! the shared home ask card; unattended runs are refused.
 
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
 #[cfg(not(test))]
 use std::sync::LazyLock;
+use std::sync::{Arc, RwLock};
 
 use nyx_core::home_devices::{
     commission_error_key, exposes, matter_invoke, normalize_pairing_code, Action, ArmMode,
-    CoverKind, DeviceKind, FABRIC_SLOTS_FULL, FABRIC_SLOTS_FULL_MESSAGE, MatterEndpoint,
+    CoverKind, DeviceKind, MatterEndpoint, FABRIC_SLOTS_FULL, FABRIC_SLOTS_FULL_MESSAGE,
 };
 use serde_json::{json, Map, Value};
 
@@ -27,13 +27,7 @@ pub trait MatterOps: Send + Sync {
         args: &Value,
     ) -> Result<String, String>;
 
-    fn read(
-        &self,
-        node: &str,
-        endpoint: u32,
-        cluster: &str,
-        attr: &str,
-    ) -> Result<Value, String>;
+    fn read(&self, node: &str, endpoint: u32, cluster: &str, attr: &str) -> Result<Value, String>;
 
     fn commission(&self, code: &str) -> Result<String, MatterCommissionError>;
 }
@@ -260,17 +254,15 @@ pub fn run(name: &str, args: &Value, device_raw: &str) -> ToolOutput {
         home_assistant::ARM => arm(&host, &ep, args),
         home_assistant::DISARM => disarm(&host, device_id, &ep),
         home_assistant::RUN_SCENE => ToolOutput::err("Matter scenes are not wired yet."),
-        home_assistant::CALL_SERVICE => {
-            ToolOutput::err("home_call_service is Home Assistant only; use a named home tool for Matter devices.")
-        }
+        home_assistant::CALL_SERVICE => ToolOutput::err(
+            "home_call_service is Home Assistant only; use a named home tool for Matter devices.",
+        ),
         other => ToolOutput::err(format!("unknown home tool `{other}` for Matter.")),
     }
 }
 
 fn parse_endpoint(device_id: &str) -> Result<MatterEndpoint, String> {
-    let id = device_id
-        .strip_prefix("matter:")
-        .unwrap_or(device_id);
+    let id = device_id.strip_prefix("matter:").unwrap_or(device_id);
     MatterEndpoint::parse(id)
 }
 
@@ -335,13 +327,7 @@ fn invoke(
     args: Value,
 ) -> Result<String, String> {
     let inv = matter_invoke(action)?;
-    host.invoke(
-        &ep.node_id,
-        ep.endpoint,
-        inv.cluster,
-        inv.command,
-        &args,
-    )
+    host.invoke(&ep.node_id, ep.endpoint, inv.cluster, inv.command, &args)
 }
 
 fn set_power(
@@ -449,18 +435,20 @@ fn open_cover(
         None => json!({}),
     };
     let apply = || invoke(host, ep, action, args_v.clone());
-    if !hard && matches!(
-        kind,
-        DeviceKind::Cover(
-            CoverKind::Blind
-                | CoverKind::Shade
-                | CoverKind::Curtain
-                | CoverKind::Awning
-                | CoverKind::Shutter
-                | CoverKind::Window
-                | CoverKind::Damper
+    if !hard
+        && matches!(
+            kind,
+            DeviceKind::Cover(
+                CoverKind::Blind
+                    | CoverKind::Shade
+                    | CoverKind::Curtain
+                    | CoverKind::Awning
+                    | CoverKind::Shutter
+                    | CoverKind::Window
+                    | CoverKind::Damper
+            )
         )
-    ) {
+    {
         with_undo(device_id, "home_open_cover", apply)
     } else {
         ok_or(apply())
@@ -578,9 +566,10 @@ mod tests {
             command: &str,
             _args: &Value,
         ) -> Result<String, String> {
-            self.invokes.lock().unwrap().push(format_invoke(
-                node, endpoint, cluster, command,
-            ));
+            self.invokes
+                .lock()
+                .unwrap()
+                .push(format_invoke(node, endpoint, cluster, command));
             if cluster == "OnOff" {
                 let mut on = self.on_off.lock().unwrap();
                 *on = command.eq_ignore_ascii_case("On");
@@ -623,10 +612,7 @@ mod tests {
         });
         assert!(!out.failed, "{}", out.text);
         let calls = fake.invokes.lock().unwrap().clone();
-        assert_eq!(
-            calls,
-            vec![format_invoke("1", 1, "DoorLock", "UnlockDoor")]
-        );
+        assert_eq!(calls, vec![format_invoke("1", 1, "DoorLock", "UnlockDoor")]);
     }
 
     #[test]
@@ -665,13 +651,14 @@ mod tests {
         let device = "matter:fab:2:1";
         set_kind(device, DeviceKind::Plug);
 
-        let before = ChangeLedger::load_kind(&dir, ChangeKind::Device).all().len();
-        let out = home_assistant::run(
-            SET_POWER,
-            &json!({ "device": device, "on": true }),
-        );
+        let before = ChangeLedger::load_kind(&dir, ChangeKind::Device)
+            .all()
+            .len();
+        let out = home_assistant::run(SET_POWER, &json!({ "device": device, "on": true }));
         assert!(!out.failed, "{}", out.text);
-        let after = ChangeLedger::load_kind(&dir, ChangeKind::Device).all().len();
+        let after = ChangeLedger::load_kind(&dir, ChangeKind::Device)
+            .all()
+            .len();
         assert_eq!(after, before + 1, "expected one undo line");
         let calls = fake.invokes.lock().unwrap().clone();
         assert_eq!(calls, vec![format_invoke("2", 1, "OnOff", "On")]);

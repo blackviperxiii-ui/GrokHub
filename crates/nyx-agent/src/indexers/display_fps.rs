@@ -335,7 +335,7 @@ impl FlipCounter {
 #[cfg(target_os = "linux")]
 mod probe {
     use std::io::{BufRead, BufReader, Write};
-    use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+    use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 
     use super::{parse_counts, FpsBlock, PROBE_ARG, PROBE_PATH};
 

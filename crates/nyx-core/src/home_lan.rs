@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use mdns_sd::{ServiceDaemon, ServiceEvent, instance_name_unescaped};
+use mdns_sd::{instance_name_unescaped, ServiceDaemon, ServiceEvent};
 
 /// Default browse window for a live LAN scan.
 pub const DEFAULT_SCAN_WINDOW: Duration = Duration::from_secs(3);
@@ -117,9 +117,9 @@ pub struct DoctorReport {
 /// (`…._matter._tcp.local.`).
 pub fn parse_matter_instance(raw: &str) -> Result<MatterNode, String> {
     let instance = matter_instance_label(raw);
-    let (fabric_hex, node_hex) = instance.split_once('-').ok_or_else(|| {
-        format!("matter instance needs FabricId-NodeId (got {raw:?})")
-    })?;
+    let (fabric_hex, node_hex) = instance
+        .split_once('-')
+        .ok_or_else(|| format!("matter instance needs FabricId-NodeId (got {raw:?})"))?;
     if fabric_hex.is_empty() || node_hex.is_empty() {
         return Err(format!(
             "matter instance needs non-empty FabricId and NodeId (got {raw:?})"
@@ -299,10 +299,7 @@ pub fn scan(window: Duration) -> Result<LanScan, String> {
     })
 }
 
-fn drain_matter(
-    rx: &mdns_sd::Receiver<ServiceEvent>,
-    out: &mut Vec<MatterNode>,
-) -> bool {
+fn drain_matter(rx: &mdns_sd::Receiver<ServiceEvent>, out: &mut Vec<MatterNode>) -> bool {
     let mut any = false;
     while let Ok(event) = rx.try_recv() {
         any = true;
@@ -335,10 +332,7 @@ fn drain_matterc(
     any
 }
 
-fn drain_meshcop(
-    rx: &mdns_sd::Receiver<ServiceEvent>,
-    out: &mut Vec<BorderRouter>,
-) -> bool {
+fn drain_meshcop(rx: &mdns_sd::Receiver<ServiceEvent>, out: &mut Vec<BorderRouter>) -> bool {
     let mut any = false;
     while let Ok(event) = rx.try_recv() {
         any = true;
@@ -456,8 +450,7 @@ Active Routes:
     #[test]
     fn matter_fullname_suffix_still_parses() {
         let node =
-            parse_matter_instance("2906C908D115D362-8FC7772401CD0696._matter._tcp.local.")
-                .unwrap();
+            parse_matter_instance("2906C908D115D362-8FC7772401CD0696._matter._tcp.local.").unwrap();
         assert_eq!(node.fabric_id, "2906C908D115D362");
         assert_eq!(node.node_id, 0x8FC7772401CD0696);
     }
@@ -484,18 +477,14 @@ Active Routes:
         );
         assert_eq!(report.border_routers.len(), 1);
         assert_eq!(report.border_routers[0].routed, true);
-        assert!(
-            report
-                .findings
-                .iter()
-                .any(|f| f.code == FINDING_RIO_PLEN_TOO_SMALL)
-        );
-        assert!(
-            report
-                .findings
-                .iter()
-                .any(|f| f.code == FINDING_ACCEPT_RA_NEEDS_2)
-        );
+        assert!(report
+            .findings
+            .iter()
+            .any(|f| f.code == FINDING_RIO_PLEN_TOO_SMALL));
+        assert!(report
+            .findings
+            .iter()
+            .any(|f| f.code == FINDING_ACCEPT_RA_NEEDS_2));
     }
 
     #[test]

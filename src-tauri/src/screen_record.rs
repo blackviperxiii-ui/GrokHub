@@ -332,8 +332,7 @@ fn grabber() -> impl FnMut() -> Result<Still, String> {
 /// The game guard's reason, when an anti-cheat holds screen recording.
 #[cfg(desktop)]
 fn held_reason() -> Option<String> {
-    nyx_desktop::game_guard::current()
-        .blocks(nyx_desktop::game_guard::Guarded::ScreenRecording)
+    nyx_desktop::game_guard::current().blocks(nyx_desktop::game_guard::Guarded::ScreenRecording)
 }
 
 #[cfg(not(desktop))]
@@ -500,11 +499,9 @@ fn start<G: FnMut() -> Result<Still, String>>(
     if let Some(why) = guard() {
         return Err(why);
     }
-    let recordings = nyx_core::user_files::folder(
-        config_dir,
-        nyx_core::user_files::UserFolder::Recordings,
-    )
-    .map_err(|e| nyx_core::user_files::plain_io_error(&e))?;
+    let recordings =
+        nyx_core::user_files::folder(config_dir, nyx_core::user_files::UserFolder::Recordings)
+            .map_err(|e| nyx_core::user_files::plain_io_error(&e))?;
     // Two recordings in the same second get their own folders.
     let at = stamp(now_ms());
     let mut dir = sr::recording_dir(&recordings, &at);
@@ -877,9 +874,7 @@ mod tests {
                     });
                 }
             }
-            Err(nyx_agent::ClientError::Protocol(
-                "test timed out".into(),
-            ))
+            Err(nyx_agent::ClientError::Protocol("test timed out".into()))
         }
     }
 

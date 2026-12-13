@@ -138,8 +138,7 @@ pub fn load(workspace: &Path) -> Result<Notes, String> {
 }
 
 fn cleanup_notice() -> Option<Cleanup> {
-    let notice =
-        nyx_core::amr::migration_notice(&nyx_agent::amr_store(), nyx_core::now_ms())?;
+    let notice = nyx_core::amr::migration_notice(&nyx_agent::amr_store(), nyx_core::now_ms())?;
     Some(Cleanup {
         cleaned: notice.cleaned,
         undo_until: nyx_core::oauth::unix_ms_to_rfc3339(notice.undo_until_ms)
@@ -339,8 +338,7 @@ pub fn undo_forget_row(workspace: &Path, id: &str) -> Result<Notes, String> {
 /// Activate a proposed line.
 pub fn approve_row(workspace: &Path, id: &str) -> Result<Notes, String> {
     let store = open_store()?;
-    nyx_core::amr::approve_node(&store, id, nyx_core::now_ms())
-        .map_err(|err| err.to_string())?;
+    nyx_core::amr::approve_node(&store, id, nyx_core::now_ms()).map_err(|err| err.to_string())?;
     load(workspace)
 }
 
@@ -495,9 +493,8 @@ pub fn wipe(workspace: &Path) -> Result<Wiped, String> {
     // Held through emptying the notes and deleting their copies.
     let held = nyx_agent::lock_notes()?;
     let store = open_store()?;
-    let report =
-        nyx_core::amr::wipe_user_model(&store, nyx_core::amr::UserForget::from_click())
-            .map_err(|err| err.to_string())?;
+    let report = nyx_core::amr::wipe_user_model(&store, nyx_core::amr::UserForget::from_click())
+        .map_err(|err| err.to_string())?;
     let dir = nyx_agent::global_memory_path()
         .parent()
         .map(Path::to_path_buf)
@@ -1367,8 +1364,7 @@ fn reflect_client(config_dir: &Path) -> Option<(nyx_agent::XaiClient, &'static s
     nyx_agent::route::local::available().then(|| {
         // No xAI bearer, so the router answers on the local route.
         let idle = std::time::Duration::from_secs(120);
-        let client =
-            nyx_agent::XaiClient::new(String::new(), nyx_agent::AuthKind::ApiKey, idle);
+        let client = nyx_agent::XaiClient::new(String::new(), nyx_agent::AuthKind::ApiKey, idle);
         (client, "Local AI")
     })
 }
@@ -2741,8 +2737,7 @@ mod tests {
         assert_eq!(archive_setting().days, 14);
         assert_eq!(set_retention(180).unwrap().days, 180);
         assert_eq!(set_archive(30).unwrap().days, 30);
-        let text =
-            std::fs::read_to_string(nyx_agent::perm::config_dir().join("app.json")).unwrap();
+        let text = std::fs::read_to_string(nyx_agent::perm::config_dir().join("app.json")).unwrap();
         assert!(text.contains("\"amrRetentionDays\": 180"), "{text}");
         assert!(text.contains("\"chatArchiveDays\": 30"), "{text}");
         assert_eq!(retention_days(), 180);

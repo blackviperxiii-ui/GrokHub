@@ -316,4 +316,21 @@ describe("Code tab → Push and PR", () => {
     await userEvent.click(await screen.findByRole("link", { name: `PR open: ${prUrl}` }));
     expect(await screen.findByRole("status")).toHaveTextContent("No browser configured");
   });
+
+  it("retries failed initial load and lets Clear dismiss push output", async () => {
+    api.codeShipPlan.mockRejectedValueOnce(new Error("git busy"));
+    render(<CodeShip />);
+    expect(await screen.findByRole("status")).toHaveTextContent("git busy");
+
+    api.codeShipPlan.mockImplementation((action) => Promise.resolve(plan(action)));
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByRole("button", { name: "Push code/fix" })).toBeEnabled();
+
+    api.codeShipRun.mockResolvedValueOnce({ command: "git push", exit: 0, output: "pushed ok\n", summary: "Pushed." });
+    await userEvent.click(screen.getByRole("button", { name: "Push code/fix" }));
+    expect(await screen.findByRole("log", { name: "Push output" })).toHaveTextContent("pushed ok");
+
+    await userEvent.click(screen.getByRole("button", { name: "Clear" }));
+    expect(screen.queryByRole("log", { name: "Push output" })).toBeNull();
+  });
 });

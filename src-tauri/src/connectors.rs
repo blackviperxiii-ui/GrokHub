@@ -743,8 +743,12 @@ mod tests {
             "Paste a GitHub token first."
         );
         assert_eq!(
-            connect_github(&d.workspace, "other", "ghp_FAKE0000000000000000000000000000")
-                .unwrap_err(),
+            connect_github(
+                &d.workspace,
+                "other",
+                "ghp_FAKE0000000000000000000000000000"
+            )
+            .unwrap_err(),
             "other isn't the GitHub connector."
         );
     }
@@ -816,9 +820,7 @@ mod tests {
 
     #[test]
     fn a_saved_connectors_token_finishes_the_github_row() {
-        use nyx_agent::route::providers::{
-            set_named_key, use_vault_for, MemoryVault, NamedKey,
-        };
+        use nyx_agent::route::providers::{set_named_key, use_vault_for, MemoryVault, NamedKey};
         let github = current_catalog()
             .get("github")
             .cloned()

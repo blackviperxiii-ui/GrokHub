@@ -2,12 +2,12 @@
 
 Nyx Agent is built with Tauri (`nyx-agent`) and ships with its LAN hub (`nyx-hub`). No Electron. The cross-platform plan is in [`docs/cross-platform/README.md`](cross-platform/README.md). One repo, one `main`, one version.
 
-**v3.12.0** — The Nyx Agent look: one brand file names the app and its companion, Nyx becomes the default personality for new installs, Ops Dark, OLED Black and Soft Charcoal themes arrive, Nyx Agent's chat home gets a dock, Pulse reflows from side-by-side to one column and can follow your Steam library's game news, and the shell gets an Activity Dock for running chats, approvals and automation runs.
+**v3.13.0** — The Nyx Agent look: one brand file names the app and its companion, Nyx becomes the default personality for new installs, Ops Dark, OLED Black and Soft Charcoal themes arrive, Nyx Agent's chat home gets a dock, Pulse reflows from side-by-side to one column and can follow your Steam library's game news, and the shell gets an Activity Dock for running chats, approvals and automation runs.
 
 | Platform | Artifact | Latest |
 |----------|----------|--------|
-| **Linux** (x86_64) | `nyx-agent-v*-linux-amd64.AppImage`, `.deb`, Arch recipe in [`packaging/aur/`](../packaging/aur/) | **v3.12.0** |
-| **Windows** (x86_64) | `Nyx-Agent-Setup-*.exe` | **v3.12.0** |
+| **Linux** (x86_64) | `nyx-agent-v*-linux-amd64.AppImage`, `.deb`, Arch recipe in [`packaging/aur/`](../packaging/aur/) | **v3.13.0** |
+| **Windows** (x86_64) | `Nyx-Agent-Setup-*.exe` | **v3.13.0** |
 
 Windows vs Linux in Nyx Agent is `cfg(windows)` / `cfg(unix)`. The older [GrokHub-Windows](https://github.com/blackviperxiii-ui/GrokHub-Windows) fork is an archive source — new Nyx Agent work lands here.
 
@@ -76,7 +76,7 @@ Config and memory: `~/.config/NyxAgent` (migrated from `~/.config/GrokHub`; `app
 
 ## Channels: stable and beta
 
-There are two channels. **Stable** is `main`, where releases are cut. **Beta** is the `beta` branch, where new features and fixes land first. Every merge into `beta` publishes a pre-release named `v<version>-beta.<N>` with the same Linux and Windows files and `SHA256SUMS` as a release, so the beta updater can take it right away; a nightly build (about 3 AM Central, skipped when nothing new landed) backs it up.
+There are two channels. **Stable** is `main`, where releases are cut. **Beta** is the `beta` branch, where new features and fixes land first. A beta pre-release named `v<version>-beta.<N>`, with the same Linux and Windows files and `SHA256SUMS` as a release, is published on request by running the Release workflow by hand on `beta`, or by the nightly build (about 3 AM Central, skipped when nothing new landed), so the beta updater can take it. Merges into `beta` don't publish one on their own.
 
 **In the app**, pick **Stable** or **Beta** in Settings → About → **Updates**. The choice is saved at once. **Check now** then finds that channel's newest build (Beta takes the newest pre-release by build time, Stable the latest release), and on a channel switch it offers that build even when its version is lower than the one running.
 
@@ -222,7 +222,7 @@ Pair code `ABC-234`. Devices paints a real LAN IPv4 (`http://192.168.x.x:18766`)
 | `~/.config/NyxAgent` | Linux user data (`app.json`, `projects.json`, `secrets.json`, memory) |
 | `%APPDATA%\NyxAgent` | Windows user data |
 
-Release builds come from `.github/workflows/release.yml`, which runs `tauri build` and names the bundles with `scripts/name-shell-bundles.sh`: the Linux AppImage and `.deb`, the Windows NSIS installer `Nyx-Agent-Setup-<version>.exe`, and, on tags and nightly builds, the macOS `.dmg`. A `vX.Y.Z` tag publishes them as a release; each push to `beta`, the nightly beta build and a `vX.Y.Z-beta.N` tag publish them as a pre-release named `v<version>-beta.<N>`, as described under the two channels above.
+Release builds come from `.github/workflows/release.yml`, which runs `tauri build` and names the bundles with `scripts/name-shell-bundles.sh`: the Linux AppImage and `.deb`, the Windows NSIS installer `Nyx-Agent-Setup-<version>.exe`, and, on tags and nightly builds, the macOS `.dmg`. A `vX.Y.Z` tag publishes them as a release; a manual Release run on `beta`, the nightly beta build and a `vX.Y.Z-beta.N` tag publish them as a pre-release named `v<version>-beta.<N>`, as described under the two channels above.
 
 Every release and pre-release also carries `SHA256SUMS` (the SHA-256 of each file) and `SHA256SUMS.minisig`, a [minisign](https://jedisct1.github.io/minisign/) signature of it. The public key is [`packaging/minisign.pub`](../packaging/minisign.pub); the private key exists only as the `MINISIGN_SECRET_KEY` Actions secret. To check a download by hand:
 
@@ -237,19 +237,45 @@ Arch notes: [`packaging/README-ARCH.md`](../packaging/README-ARCH.md).
 
 ## Uninstall
 
+Uninstall always removes the app's own data (conversations, settings, hub state,
+WebView/window-state folders, login tasks/services, and OS keychain entries).
+Downloaded models (`~/NyxAgent`, `~/GrokHub`) and projects/exports
+(`~/NyxAgent-Work`, `~/GrokHub-Work`, Documents/`Nyx Agent` and legacy names)
+are optional and **deleted by default**; untick the uninstall checkboxes
+(Windows) or pass `--keep-models` / `--keep-projects` (scripts), or set
+`NYX_KEEP_MODELS=1` / `NYX_KEEP_PROJECTS=1` (package remove has no flags).
+A custom files folder from Settings → Storage is left alone. In-app updates
+(`/UPDATE` on Windows; Debian `upgrade`; Arch package upgrade) never delete
+data, and do not remove the `nyx://` / `loadout://` protocol keys. A hand-run
+Windows Setup that uninstalls-before-reinstall also passes `/UPDATE` so a
+manual upgrade never wipes data.
+
 ```bash
-# From a clone (./scripts/install.sh --user)
-systemctl --user disable --now nyx-hub.service
-rm -f ~/.config/systemd/user/nyx-hub.service
+# One-shot for AppImage / ~/.local / macOS drag-to-Applications installs
+./scripts/uninstall.sh
+# data only (keep the binary / .app)
+./scripts/uninstall.sh --data
+# keep models and/or projects/exports
+./scripts/uninstall.sh --keep-models --keep-projects
+
+# From a clone that used ./scripts/install.sh --user (same as uninstall.sh)
+systemctl --user disable --now nyx-hub.service nyx-automations.service nyx-fleet.service
+./scripts/uninstall-userdata.sh
 rm -f ~/.local/bin/nyx-agent ~/.local/bin/nyx-hub ~/.local/bin/grokhub
-rm -f ~/.local/share/applications/nyx-agent.desktop
-rm -f ~/.local/share/applications/nyx-agent-dev.desktop     # only if a build-folder KWin fix created it
-rm -f ~/.local/share/applications/nyx-hub.desktop           # only if a hub MCP KWin fix created it
-rm -f ~/.local/share/applications/grokhub.desktop             # leftover cabin menu entry, if any
-rm -f ~/.config/autostart/"Nyx Agent.desktop"                 # only if Start at login was on
-# Arch package (makepkg -si)
+
+# Debian / Ubuntu: plain `apt remove` and `apt purge` both wipe user data
+# (prerm on remove; postrm safety-net on purge). Defaults delete models +
+# projects. Keep them with env: NYX_KEEP_MODELS=1 NYX_KEEP_PROJECTS=1.
+# Upgrades do not wipe.
+sudo apt remove nyx-agent
+# Arch package (makepkg -si / AUR): pre_remove wipes user data
 sudo pacman -R grokhub
-# optional: rm -rf ~/.config/NyxAgent
+
+# Windows: Apps & features → Nyx Agent → Uninstall (or uninstall.exe /S).
+# App data always goes; models and projects/exports are checked by default.
+# Silent uninstall follows those defaults; pass /KEEPMODELS and/or
+# /KEEPPROJECTS to keep them. Do not pass /UPDATE unless you are the
+# in-app updater (or a Setup-driven reinstall, which adds /UPDATE itself).
 ```
 
 ## Development

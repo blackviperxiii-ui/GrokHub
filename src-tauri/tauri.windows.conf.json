@@ -5,6 +5,7 @@
     "externalBin": ["nyx-hub"],
     "windows": {
       "nsis": {
+        "template": "windows/installer.nsi",
         "installerHooks": "windows/installer-hooks.nsh"
       }
     }
