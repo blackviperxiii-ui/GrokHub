@@ -1,1 +1,0 @@
-- Local model downloads retry transient failures (timeout, DNS, reset, 5xx, 429) with backoff and resume from `.part` via Range; 403/404 fail once with plain status and repo text.

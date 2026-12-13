@@ -1,1 +1,0 @@
-Extract shared GameScreen helper with role="status" loading, errorText formatting, and Try again retry across all game companion screens, guard destructive removes with ConfirmRow, and replace string-prefix action detection with structured actionKind from Rust.

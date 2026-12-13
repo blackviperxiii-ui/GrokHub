@@ -1,1 +1,0 @@
-- Docs: add the PR quality gate (2026-12-09) section to the agent rules files.

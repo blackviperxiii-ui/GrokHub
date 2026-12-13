@@ -1,1 +1,0 @@
-- Windows: release builds Authenticode-sign the app, hub sidecar, and `Nyx-Agent-Setup-*.exe` with Azure Artifact Signing over GitHub Actions OIDC (Store `.msix` stays unsigned for Partner Center ingestion).

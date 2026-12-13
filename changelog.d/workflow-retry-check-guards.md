@@ -1,1 +1,0 @@
-- UI: guard Workflow Retry against duplicate clicks and separate workboard refresh errors from failed checks.

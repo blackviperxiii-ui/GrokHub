@@ -1,1 +1,0 @@
-- UI: Code tab buttons (Ask agent to fix, Fix, Import from Claude) add their prompt under what the user typed in the agent box instead of replacing it, and each chat or session keeps its own half-written message when the user switches away and back.

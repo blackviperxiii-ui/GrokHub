@@ -1,1 +1,0 @@
-- Changed the Code editor file browser from `tablist`/`tab` ARIA roles to `listbox`/`option` while keeping vertical roving arrow navigation, added `Save and open` / `Save and close` actions to the unsaved-changes confirmation card, and rendered `StatusLine` errors on the Code Tests tab.

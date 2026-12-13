@@ -1,1 +1,0 @@
-- Code editor: changing project now asks to save or discard unsaved edits first instead of throwing them away, and the close prompt's Save works again while the Code page is hidden. A prompt for edits that can no longer be saved offers only Discard or Cancel.

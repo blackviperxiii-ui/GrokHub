@@ -1,1 +1,0 @@
-- Promoted the local Steam account button above collapsed manual entry when `canUseLocal` is true, added a Show/Hide toggle and plain hint for manual entry, surfaced `"Add your Steam account to start."` when a source is enabled without an account, showed a `"Checked just now."` status and busy label for Check now, and guarded Forget behind `ConfirmRow`.

@@ -1,5 +1,0 @@
-- UI: every clickable control is at least 24px tall (toggles, Edit Home, card titles, checkboxes), and focus rings use one solid red outline across Workboard, Automations, Team and Fleet.
-- UI: phones get a bottom tab bar, Settings tabs wrap at 200% zoom so none hide off the edge, and single-section Settings pages use the full width.
-- UI: less repeated chrome. Home shows one XP bar, Workboard cards drop the duplicate progress ring, and secondary buttons are calmer so the primary action stands out.
-- UI: light theme active tabs and amber text meet contrast, hover styles only apply to real pointers, and skeleton motion respects reduced motion.
-- UI: keyboard fixes. Chat tabs, connector tabs and model kinds use arrow keys, IME composition no longer sends early, and Escape in Home edit or a skill edit form keeps focus where it belongs.
