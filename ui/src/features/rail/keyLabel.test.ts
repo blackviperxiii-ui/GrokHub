@@ -32,12 +32,14 @@ describe("keyLabel platform formatting", () => {
     expect(keyLabel("Ctrl+F")).toBe("⌘F");
     expect(keyLabel("Ctrl+P")).toBe("⌘P");
     expect(keyLabel("Ctrl+Shift+A")).toBe("⌘Shift+A");
+    expect(keyLabel("Ctrl+Alt+S")).toBe("⌘⌥S");
     expect(keyLabel("Ctrl+Alt+H", { literal: true })).toBe("Ctrl+Alt+H");
     expect(keyLabel("Super+Shift+Esc")).toBe("⌘+Shift+Esc");
 
     expect(ariaKeyShortcuts("⌘K")).toBe("Meta+K");
     expect(ariaKeyShortcuts("⌘,")).toBe("Meta+,");
     expect(ariaKeyShortcuts("⌘Shift+A")).toBe("Meta+Shift+A");
+    expect(ariaKeyShortcuts(keyLabel("Ctrl+Alt+S"))).toBe("Meta+Alt+S");
     expect(ariaKeyShortcuts("Ctrl+Alt+H")).toBe("Control+Alt+H");
   });
 

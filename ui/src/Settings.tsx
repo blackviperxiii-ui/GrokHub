@@ -88,11 +88,6 @@ export const GENERAL_EMPTY =
 export const DEVELOPER_SETTINGS_NOTE =
   "Show Code settings and Workflows before you open a Code project.";
 
-export const HALT_KEYS_NOTE =
-  "Halt stops desktop control and every reply: the Halt button, Ctrl+Alt+H in this window, the tray's Halt, or Super+Shift+Esc from any app.";
-export const HALT_KEYS_LOCAL =
-  "Super+Shift+Esc isn't available here (another app holds it, or this desktop has no system-wide keys). Ctrl+Alt+H, the button and the tray still halt.";
-
 /** Halt global-shortcut note using the current platform's Super/Cmd key name while keeping Control for Ctrl+Alt+H. */
 export function haltKeysNote(): string {
   return `Halt stops desktop control and every reply: the Halt button, ${keyLabel("Ctrl+Alt+H", { literal: true })} in this window, the tray's Halt, or ${keyLabel("Super+Shift+Esc")} from any app.`;
@@ -103,11 +98,6 @@ export function haltKeysLocal(): string {
 }
 
 /** The summon hotkey (os_extras::SUMMON_HOTKEY), as this keyboard spells it. */
-export const SUMMON_KEYS =
-  typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.userAgent)
-    ? "⌘+Shift+Space"
-    : "Ctrl+Shift+Space";
-
 export function summonKeys(): string {
   return isMac() ? "⌘+Shift+Space" : "Ctrl+Shift+Space";
 }
