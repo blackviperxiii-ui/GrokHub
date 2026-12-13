@@ -5,7 +5,7 @@
 // so or stays out. The PC card reads this PC's tile on its own, whether or not
 // Home shows it; a paired browser reads it from the host's Home instead.
 // Amber stays on the chat's own Send.
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 import {
   getHome,
   getMission,
@@ -27,21 +27,29 @@ import type { View } from "./Palette";
 /** How often the cards read again while Chat shows, in ms. */
 const POLL_MS = 30_000;
 
-/** Reads `load` while `active`, then every POLL_MS; an error leaves null. */
+function startAsync<T>(fn: () => Promise<T>): Promise<T> {
+  try {
+    return Promise.resolve(fn());
+  } catch (e) {
+    return Promise.reject(e);
+  }
+}
+
+/** Reads `load` while `active`, then every POLL_MS. Switching `key` hides
+ * stale data at once; a poll error keeps the last good value for that key. */
 function usePolled<T>(active: boolean, load: () => Promise<T>, key: string): T | null {
-  const [value, setValue] = useState<T | null>(null);
+  const [state, setState] = useState<{ key: string; value: T } | null>(null);
   useEffect(() => {
     if (!active) return;
     let live = true;
     const read = () =>
-      Promise.resolve()
-        .then(load)
+      startAsync(load)
         .then(
           (next) => {
-            if (live) setValue(next);
+            if (live) setState({ key, value: next });
           },
           () => {
-            if (live) setValue(null);
+            if (live) setState((prev) => (prev?.key === key ? prev : null));
           },
         );
     void read();
@@ -53,7 +61,83 @@ function usePolled<T>(active: boolean, load: () => Promise<T>, key: string): T |
     // `load` is rebuilt every render; `key` says when what it reads changed.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [active, key]);
-  return value;
+  return state?.key === key ? state.value : null;
+}
+
+type MissionEntry = {
+  listeners: Set<() => void>;
+  value: MissionPage | null;
+  inFlight: Promise<void> | null;
+  timer?: () => void;
+};
+
+const missionEntries = new Map<string, MissionEntry>();
+
+function readSharedMission(key: string, conversationId: string | undefined): Promise<void> {
+  const entry = missionEntries.get(key);
+  if (!entry) return Promise.resolve();
+  if (entry.inFlight) return entry.inFlight;
+  const run = startAsync(() => getMission(conversationId))
+    .then(
+      (next) => {
+        if (missionEntries.get(key) !== entry) return;
+        entry.value = next;
+        for (const fn of entry.listeners) fn();
+      },
+      () => {
+        // Keep the last good mission on a transient poll error.
+      },
+    )
+    .finally(() => {
+      if (missionEntries.get(key) === entry) entry.inFlight = null;
+    });
+  entry.inFlight = run;
+  return run;
+}
+
+function subscribeMission(conversationId: string | undefined, onStoreChange: () => void): () => void {
+  const key = conversationId ?? "";
+  let entry = missionEntries.get(key);
+  if (!entry) {
+    entry = { listeners: new Set(), value: null, inFlight: null };
+    missionEntries.set(key, entry);
+  }
+  entry.listeners.add(onStoreChange);
+  if (entry.listeners.size === 1) {
+    void readSharedMission(key, conversationId);
+    entry.timer = startPoll(() => void readSharedMission(key, conversationId), { intervalMs: POLL_MS });
+  } else if (!entry.inFlight && entry.value === null) {
+    void readSharedMission(key, conversationId);
+  }
+  return () => {
+    const current = missionEntries.get(key);
+    if (!current) return;
+    current.listeners.delete(onStoreChange);
+    if (current.listeners.size === 0) {
+      if (current.timer !== undefined) {
+        current.timer();
+        current.timer = undefined;
+      }
+      current.value = null;
+      current.inFlight = null;
+      missionEntries.delete(key);
+    }
+  };
+}
+
+/** Single shared mission poll shared across ChatLeft and ChatSide. */
+function useSharedMission(active: boolean, conversationId: string | undefined): MissionPage | null {
+  const key = conversationId ?? "";
+  const subscribe = useCallback(
+    (onStoreChange: () => void) =>
+      active ? subscribeMission(conversationId, onStoreChange) : () => {},
+    [active, conversationId],
+  );
+  return useSyncExternalStore(
+    subscribe,
+    () => (active ? (missionEntries.get(key)?.value ?? null) : null),
+    () => null,
+  );
 }
 
 const pcListeners = new Set<() => void>();
@@ -279,7 +363,7 @@ export function ChatSide({
 }) {
   const rail = useMaybeRail();
   const id = conversationId ?? "";
-  const mission = usePolled(active, () => getMission(conversationId), `mission:${id}`);
+  const mission = useSharedMission(active, conversationId);
   const snapshot = useSharedPcSnapshot(active && !remote);
   const home = usePolled(active && remote, () => getHome(conversationId), `home:${id}`);
   const feed = usePolled(active && pulse, () => getPulse(), "pulse");
@@ -324,7 +408,7 @@ export function ChatLeft({
   onOpenChat: (id: string) => void;
 }) {
   const id = conversationId ?? "";
-  const page = usePolled(active, () => getMission(conversationId), `mission:${id}`);
+  const page = useSharedMission(active, conversationId);
   const chats = usePolled(active, () => listChats(), `chats:${id}`);
   const mission = page?.mission ?? null;
   const steps = mission?.steps.filter((step) => step.status !== "cancelled") ?? [];
