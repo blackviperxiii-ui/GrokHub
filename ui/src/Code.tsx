@@ -1087,6 +1087,7 @@ function CodeWorkspace({
           )}
         </form>
         {!command.trim() && <p className="note">{CODE_NO_COMMAND}</p>}
+        <StatusLine note={tab === "tests" ? note : null} />
         {runNote && (
           <p className="note" role="status">
             {runNote}

@@ -208,6 +208,7 @@ export default function CodeEditor({
 
   const { onKeyDown: onTreeKeyDown } = useRovingTabs({
     orientation: "vertical",
+    selector: '[role="option"]:not(:disabled)',
     onMove: (index) => setFocusTab(index),
   });
 
@@ -589,11 +590,11 @@ export default function CodeEditor({
   }, [refresh, docText]);
 
   /** `over` saves even when the file changed on disk since it was read. */
-  async function save(over = false) {
+  async function save(over = false): Promise<boolean> {
     const body = docText();
-    if (body === null || path === null || saving) return;
+    if (body === null || path === null || saving) return false;
     // Nothing changed: no write, so the file's time and the activity log stay as they are.
-    if (body === saved.current) return;
+    if (body === saved.current) return true;
     const file = path;
     const at = opened.current;
     const text = crlf.current ? body.replace(/\n/g, "\r\n") : body;
@@ -615,9 +616,11 @@ export default function CodeEditor({
         setEditorDirty(still, still ? file : null);
       }
       setNote(`Saved ${file}.`);
+      return true;
     } catch (err) {
       if (String(err) === CHANGED_ON_DISK && at === opened.current) setConflict(file);
       else setNote(String(err));
+      return false;
     } finally {
       setSaving(false);
     }
@@ -674,7 +677,9 @@ export default function CodeEditor({
   useEffect(() => {
     const el = host.current;
     const handlers = {
-      save: () => closeNow.current.save(),
+      save: async () => {
+        await closeNow.current.save();
+      },
       discard: () => closeNow.current.dropEdits(),
     };
     registerEditorCloseHandlers(handlers);
@@ -808,7 +813,7 @@ export default function CodeEditor({
           <ul
             ref={treeRef}
             className="rows code-tree"
-            role="tablist"
+            role="listbox"
             aria-orientation="vertical"
             aria-label={FILE_TREE_LABEL}
             onKeyDown={onTreeKeyDown}
@@ -818,7 +823,7 @@ export default function CodeEditor({
               <li key={e.path} role="presentation">
                 <button
                   type="button"
-                  role="tab"
+                  role="option"
                   tabIndex={i === focusAt ? 0 : -1}
                   className={`code-file quiet${e.dir ? " is-dir" : ""}`}
                   aria-selected={!e.dir && e.path === path}
@@ -930,13 +935,49 @@ export default function CodeEditor({
               </p>
               <div className="card-buttons">
                 {pending.kind === "open" ? (
-                  <button type="button" onClick={() => void open(pending.file, true, pending.line)}>
-                    Discard and open {pending.file}
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      disabled={saving}
+                      onClick={() => {
+                        const next = pending;
+                        void save().then((ok) => {
+                          if (ok) void open(next.file, true, next.line);
+                        });
+                      }}
+                    >
+                      {saving ? "Saving…" : `Save and open ${pending.file}`}
+                    </button>
+                    <button
+                      type="button"
+                      className="quiet"
+                      onClick={() => void open(pending.file, true, pending.line)}
+                    >
+                      Discard and open {pending.file}
+                    </button>
+                  </>
                 ) : (
-                  <button type="button" onClick={() => closeTab(pending.file, true)}>
-                    Discard and close
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      disabled={saving}
+                      onClick={() => {
+                        const next = pending;
+                        void save().then((ok) => {
+                          if (ok) closeTab(next.file, true);
+                        });
+                      }}
+                    >
+                      {saving ? "Saving…" : "Save and close"}
+                    </button>
+                    <button
+                      type="button"
+                      className="quiet"
+                      onClick={() => closeTab(pending.file, true)}
+                    >
+                      Discard and close
+                    </button>
+                  </>
                 )}
                 <button ref={keep} type="button" className="quiet" onClick={() => setPending(null)}>
                   Keep editing
