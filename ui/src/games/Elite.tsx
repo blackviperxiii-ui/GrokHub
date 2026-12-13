@@ -1,47 +1,25 @@
-import { useEffect, useState } from "react";
-import { gameElite, type EliteView } from "../api";
+import { gameElite } from "../api";
+import { GameScreen, useGameView } from "./GameScreen";
 
 export function Elite() {
-  const [view, setView] = useState<EliteView | null>(null);
-  const [err, setErr] = useState<string | null>(null);
-
-  useEffect(() => {
-    let live = true;
-    gameElite().then(
-      (v) => {
-        if (live) setView(v);
-      },
-      (e) => {
-        if (live) setErr(String(e));
-      },
-    );
-    return () => {
-      live = false;
-    };
-  }, []);
-
-  if (err && !view) {
-    return <p className="card-status">{err}</p>;
-  }
-  if (!view) {
-    return <p className="card-status">Loading…</p>;
-  }
+  const { view, err, retry } = useGameView(gameElite);
 
   return (
-    <div className="game-screen elite-screen" role="region" aria-label="Elite Dangerous">
-      <p className="game-screen-title">{view.title}</p>
-      {view.status && <p className="card-status">{view.status}</p>}
-      {view.empty && <p className="card-status">{view.empty}</p>}
-      {view.note && (
-        <p className="note" role="status">
-          {view.note}
-        </p>
+    <GameScreen
+      className="elite-screen"
+      label="Elite Dangerous"
+      view={view}
+      err={err}
+      note={view?.note}
+      onRetry={retry}
+    >
+      {view && (
+        <>
+          <p className="game-screen-title">{view.title}</p>
+          {view.status && <p className="card-status">{view.status}</p>}
+          {view.empty && <p className="card-status">{view.empty}</p>}
+        </>
       )}
-      {err && (
-        <p className="note" role="status">
-          {err}
-        </p>
-      )}
-    </div>
+    </GameScreen>
   );
 }

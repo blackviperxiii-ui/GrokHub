@@ -5801,11 +5801,14 @@ export interface Gw2View {
   keyHint: string;
 }
 
+export type GameActionKind = "install" | "remove";
+
 export interface EsoServerRow {
   dir: string;
   label: string;
   status: string;
   action: string | null;
+  actionKind?: GameActionKind | null;
 }
 
 export interface EsoView {
@@ -5910,6 +5913,7 @@ export interface FactorioView {
   status: string;
   warning: string | null;
   action: string | null;
+  actionKind?: GameActionKind | null;
   note: string;
   empty: string | null;
   userDir: string | null;

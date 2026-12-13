@@ -1,47 +1,25 @@
-import { useEffect, useState } from "react";
-import { gameStardew, type StardewView } from "../api";
+import { gameStardew } from "../api";
+import { GameScreen, useGameView } from "./GameScreen";
 
 export function Stardew() {
-  const [view, setView] = useState<StardewView | null>(null);
-  const [err, setErr] = useState<string | null>(null);
-
-  useEffect(() => {
-    let live = true;
-    gameStardew().then(
-      (v) => {
-        if (live) setView(v);
-      },
-      (e) => {
-        if (live) setErr(String(e));
-      },
-    );
-    return () => {
-      live = false;
-    };
-  }, []);
-
-  if (err && !view) {
-    return <p className="card-status">{err}</p>;
-  }
-  if (!view) {
-    return <p className="card-status">Loading…</p>;
-  }
+  const { view, err, retry } = useGameView(gameStardew);
 
   return (
-    <div className="game-screen stardew-screen" role="region" aria-label="Stardew Valley">
-      <p className="game-screen-title">{view.title}</p>
-      {view.status && <p className="card-status">{view.status}</p>}
-      {view.empty && <p className="card-status">{view.empty}</p>}
-      {view.note && (
-        <p className="note" role="status">
-          {view.note}
-        </p>
+    <GameScreen
+      className="stardew-screen"
+      label="Stardew Valley"
+      view={view}
+      err={err}
+      note={view?.note}
+      onRetry={retry}
+    >
+      {view && (
+        <>
+          <p className="game-screen-title">{view.title}</p>
+          {view.status && <p className="card-status">{view.status}</p>}
+          {view.empty && <p className="card-status">{view.empty}</p>}
+        </>
       )}
-      {err && (
-        <p className="note" role="status">
-          {err}
-        </p>
-      )}
-    </div>
+    </GameScreen>
   );
 }
