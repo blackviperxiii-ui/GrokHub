@@ -872,6 +872,16 @@ describe("Code tab", () => {
     expect(screen.getByRole("log", { name: "Test output" })).toHaveTextContent("running 12 tests");
   });
 
+  it("shows load errors such as rejected codeTestPlan on the Tests tab", async () => {
+    api.codeRepo.mockResolvedValue(repo({ files: [] }));
+    api.codeTestPlan.mockRejectedValueOnce("test plan unavailable");
+    render(<Code shown onOpenSettings={() => {}} />);
+    await openSideTab("Tests");
+    const status = await screen.findByRole("status");
+    expect(status).toHaveTextContent("test plan unavailable");
+    expect(status).toHaveClass("status--error");
+  });
+
   it("makes Run tests the call to action only once a command is set", async () => {
     api.codeRepo.mockResolvedValue(repo({ files: [] }));
     api.codeTestPlan.mockResolvedValue({ command: "", remembered: "" });
@@ -1000,7 +1010,7 @@ describe("Code tab", () => {
     Object.assign(window, { __TAURI_INTERNALS__: {} });
     api.codeRepo.mockResolvedValue(repo({ files: [] }));
     render(<Code shown onOpenSettings={() => {}} />);
-    expect(await screen.findByRole("tab", { name: "README.md" })).toBeInTheDocument();
+    expect(await screen.findByRole("option", { name: "README.md" })).toBeInTheDocument();
     expect(api.codeFilesList.mock.calls).toEqual([[""]]);
     // A file made outside the app.
     api.codeFilesList.mockResolvedValue({
@@ -1009,7 +1019,7 @@ describe("Code tab", () => {
       more: false,
     });
     await userEvent.click(screen.getByRole("button", { name: "Refresh" }));
-    expect(await screen.findByRole("tab", { name: "made-outside.txt" })).toBeInTheDocument();
+    expect(await screen.findByRole("option", { name: "made-outside.txt" })).toBeInTheDocument();
     expect(api.codeFilesList.mock.calls).toEqual([[""], [""]]);
   });
 
