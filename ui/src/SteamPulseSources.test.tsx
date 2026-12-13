@@ -134,4 +134,61 @@ describe("SteamPulseSources", () => {
     expect(screen.getByRole("button", { name: "Check now" })).toHaveClass("quiet");
     expect(screen.getByRole("button", { name: "Forget" })).toHaveClass("quiet");
   });
+
+  it("shows primary Use the account on this PC button when canUseLocal is true and saves with one click", async () => {
+    api.getSteamPulse.mockResolvedValue(base({ wishlistOn: true, canUseLocal: true }));
+    api.saveSteamId.mockResolvedValue(base({ wishlistOn: true, hasId: true, canUseLocal: true }));
+    render(<SteamPulseSources />);
+
+    const account = await screen.findByRole("group", { name: "Steam account" });
+    const useLocal = within(account).getByRole("button", { name: "Use the account on this PC" });
+    expect(useLocal).not.toHaveClass("quiet");
+    expect(screen.getByText("Add your Steam account to start.")).toBeVisible();
+    expect(within(account).queryByLabelText("SteamID64 or profiles link")).toBeNull();
+
+    await userEvent.click(within(account).getByRole("button", { name: "Use a different account" }));
+    expect(within(account).getByLabelText("SteamID64 or profiles link")).toHaveAttribute(
+      "placeholder",
+      "Your Steam number or profile link",
+    );
+
+    await userEvent.click(useLocal);
+    expect(api.saveSteamId).toHaveBeenCalledTimes(1);
+    expect(api.saveSteamId).toHaveBeenCalledWith("", true);
+    expect(await screen.findByText(STEAM_ID_SAVED)).toBeVisible();
+  });
+
+  it("toggles Show/Hide while typing, shows Check now status, and confirms Forget", async () => {
+    api.getSteamPulse.mockResolvedValue(base({ wishlistOn: true }));
+    api.saveSteamId.mockResolvedValue(base({ wishlistOn: true, hasId: true }));
+    api.steamCheckNow.mockResolvedValue(base({ wishlistOn: true, hasId: true }));
+    api.forgetSteamId.mockResolvedValue(base({ wishlistOn: true, hasId: false }));
+    render(<SteamPulseSources />);
+
+    const input = await screen.findByLabelText("SteamID64 or profiles link");
+    expect(input).toHaveAttribute("type", "password");
+    await userEvent.click(screen.getByRole("button", { name: "Show" }));
+    expect(input).toHaveAttribute("type", "text");
+    await userEvent.type(input, "76561197960278073");
+    await userEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(await screen.findByText(STEAM_ID_SAVED)).toBeVisible();
+
+    await userEvent.click(screen.getByRole("button", { name: "Check now" }));
+    expect(await screen.findByRole("status")).toHaveTextContent("Checked just now.");
+
+    await userEvent.click(screen.getByRole("button", { name: "Forget" }));
+    expect(api.forgetSteamId).not.toHaveBeenCalled();
+    const confirm = screen.getByRole("group", { name: "Forget your saved Steam account?" });
+    await userEvent.click(within(confirm).getByRole("button", { name: "Keep" }));
+    expect(api.forgetSteamId).not.toHaveBeenCalled();
+
+    await userEvent.click(screen.getByRole("button", { name: "Forget" }));
+    await userEvent.click(
+      within(screen.getByRole("group", { name: "Forget your saved Steam account?" })).getByRole("button", {
+        name: "Forget",
+      }),
+    );
+    expect(api.forgetSteamId).toHaveBeenCalledTimes(1);
+    expect(await screen.findByText("Add your Steam account to start.")).toBeVisible();
+  });
 });

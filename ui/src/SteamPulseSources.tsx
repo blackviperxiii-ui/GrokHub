@@ -11,6 +11,7 @@ import {
   type SteamPulse,
 } from "./api";
 import { Toggle } from "./Toggle";
+import { ConfirmRow } from "./ui";
 
 export const WISHLIST_LABEL = "Alert me when wishlisted games go on sale";
 export const WISHLIST_HELP =
@@ -31,6 +32,11 @@ export const ACH_PRIVATE =
 export function SteamPulseSources() {
   const [page, setPage] = useState<SteamPulse | null>(null);
   const [draft, setDraft] = useState("");
+  const [showDraft, setShowDraft] = useState(false);
+  const [showManual, setShowManual] = useState(false);
+  const [checking, setChecking] = useState(false);
+  const [checkStatus, setCheckStatus] = useState<string | null>(null);
+  const [confirmForget, setConfirmForget] = useState(false);
   const [note, setNote] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -81,38 +87,69 @@ export function SteamPulseSources() {
   async function saveId(event: FormEvent) {
     event.preventDefault();
     if (busy || !draft.trim()) return;
-    if (await run(() => saveSteamId(draft, false))) setDraft("");
+    if (await run(() => saveSteamId(draft, false))) {
+      setDraft("");
+      setShowDraft(false);
+      setShowManual(false);
+    }
+  }
+
+  function manualForm() {
+    return (
+      <form className="labs-row" onSubmit={(e) => void saveId(e)}>
+        <label>
+          SteamID64
+          <input
+            type={showDraft ? "text" : "password"}
+            autoComplete="off"
+            value={draft}
+            maxLength={80}
+            placeholder="Your Steam number or profile link"
+            onChange={(e) => setDraft(e.target.value)}
+            aria-label="SteamID64 or profiles link"
+          />
+        </label>
+        <button
+          type="button"
+          className="quiet"
+          aria-pressed={showDraft}
+          onClick={() => setShowDraft((v) => !v)}
+        >
+          {showDraft ? "Hide" : "Show"}
+        </button>
+        <button type="submit" disabled={busy || !draft.trim()}>
+          Save
+        </button>
+      </form>
+    );
   }
 
   function idEntry() {
     return (
       <div className="steam-id-entry">
-        <form className="labs-row" onSubmit={(e) => void saveId(e)}>
-          <label>
-            SteamID64
-            <input
-              type="password"
-              autoComplete="off"
-              value={draft}
-              maxLength={80}
-              placeholder="SteamID64 or /profiles/ link"
-              onChange={(e) => setDraft(e.target.value)}
-              aria-label="SteamID64 or profiles link"
-            />
-          </label>
-          <button type="submit" disabled={busy || !draft.trim()}>
-            Save
-          </button>
-        </form>
-        {page?.canUseLocal && (
-          <button
-            type="button"
-            className="quiet"
-            disabled={busy}
-            onClick={() => void run(() => saveSteamId("", true))}
-          >
-            Use the account on this PC
-          </button>
+        {page?.canUseLocal ? (
+          <>
+            <div className="card-buttons">
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void run(() => saveSteamId("", true))}
+              >
+                Use the account on this PC
+              </button>
+              <button
+                type="button"
+                className="quiet"
+                aria-expanded={showManual}
+                onClick={() => setShowManual((v) => !v)}
+              >
+                Use a different account
+              </button>
+            </div>
+            {showManual && manualForm()}
+          </>
+        ) : (
+          manualForm()
         )}
       </div>
     );
@@ -125,17 +162,63 @@ export function SteamPulseSources() {
     return next;
   }
 
+  async function runCheck(current: SteamPulse) {
+    setChecking(true);
+    setCheckStatus(null);
+    try {
+      const next = await run(() => checkOn(current));
+      if (next) setCheckStatus("Checked just now.");
+    } finally {
+      setChecking(false);
+    }
+  }
+
   function idSaved(current: SteamPulse) {
+    if (confirmForget) {
+      return (
+        <ConfirmRow
+          question="Forget your saved Steam account?"
+          action="Forget"
+          busy={busy}
+          onConfirm={() => {
+            void run(() => forgetSteamId()).then((next) => {
+              if (next) {
+                setConfirmForget(false);
+                setCheckStatus(null);
+              }
+            });
+          }}
+          onCancel={() => setConfirmForget(false)}
+        />
+      );
+    }
     return (
-      <div className="labs-row">
-        <span className="note">{STEAM_ID_SAVED}</span>
-        <button type="button" className="quiet" disabled={busy} onClick={() => void run(() => checkOn(current))}>
-          Check now
-        </button>
-        <button type="button" className="quiet" disabled={busy} onClick={() => void run(() => forgetSteamId())}>
-          Forget
-        </button>
-      </div>
+      <>
+        <div className="labs-row">
+          <span className="note">{STEAM_ID_SAVED}</span>
+          <button
+            type="button"
+            className="quiet"
+            disabled={busy}
+            onClick={() => void runCheck(current)}
+          >
+            {checking ? "Checking…" : "Check now"}
+          </button>
+          <button
+            type="button"
+            className="quiet"
+            disabled={busy}
+            onClick={() => setConfirmForget(true)}
+          >
+            Forget
+          </button>
+        </div>
+        {checkStatus && (
+          <p className="note" role="status">
+            {checkStatus}
+          </p>
+        )}
+      </>
     );
   }
 
@@ -169,6 +252,7 @@ export function SteamPulseSources() {
             {page.wishlistOn && (
               <div className="steam-source-detail">
                 <p className="note">{WISHLIST_HELP}</p>
+                {!page.hasId && <p className="note">Add your Steam account to start.</p>}
                 <label>
                   Alert on
                   <select
@@ -200,6 +284,7 @@ export function SteamPulseSources() {
             {page.achievementsOn && (
               <div className="steam-source-detail">
                 <p className="note">{ACHIEVEMENTS_HELP}</p>
+                {!page.hasId && <p className="note">Add your Steam account to start.</p>}
                 {page.achPrivate && <p className="note">{ACH_PRIVATE}</p>}
                 {page.achNote && <p className="note">{page.achNote}</p>}
               </div>
