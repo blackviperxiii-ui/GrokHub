@@ -91,8 +91,11 @@ describe("Sign in with Grok", () => {
     render(<GrokSignIn signedIn={null} onChange={onChange} />);
     await userEvent.click(screen.getByRole("button", { name: "Sign in with Grok" }));
     expect(await screen.findByLabelText("Sign-in code")).toHaveTextContent("ABCD-EFGH");
+    expect(api.openExternal).toHaveBeenCalledTimes(1);
+    expect(api.openExternal).toHaveBeenLastCalledWith("https://accounts.x.ai/device");
     await userEvent.click(screen.getByRole("button", { name: "Open x.ai" }));
-    expect(api.openExternal).toHaveBeenCalledWith("https://accounts.x.ai/device");
+    expect(api.openExternal).toHaveBeenCalledTimes(2);
+    expect(api.openExternal).toHaveBeenLastCalledWith("https://accounts.x.ai/device");
     await act(async () => {
       await vi.advanceTimersByTimeAsync(2500);
     });
@@ -184,8 +187,9 @@ describe("Sign in with Grok", () => {
     expect(api.pollGrokSignIn).toHaveBeenCalledTimes(1);
     expect(screen.getByLabelText("Sign-in code")).toHaveTextContent("ABCD-EFGH");
     expect(screen.getByRole("status")).toHaveTextContent(
-      "Still waiting for you to approve it on x.ai. The last check failed: xAI didn't answer.",
+      "Still waiting. Couldn't reach x.ai just now, trying again.",
     );
+    expect(screen.getByRole("status")).not.toHaveTextContent("xAI didn't answer.");
     expect(screen.queryByRole("button", { name: "Sign in with Grok" })).not.toBeInTheDocument();
     await act(async () => {
       await vi.advanceTimersByTimeAsync(1100);
@@ -209,7 +213,7 @@ describe("Sign in with Grok", () => {
     expect(api.pollGrokSignIn).toHaveBeenCalledTimes(2);
     expect(screen.getAllByRole("status")).toHaveLength(1);
     expect(screen.getByRole("status")).toHaveTextContent(
-      "Still waiting for you to approve it on x.ai. The last check failed: xAI didn't answer.",
+      "Still waiting. Couldn't reach x.ai just now, trying again.",
     );
     await act(async () => {
       await vi.advanceTimersByTimeAsync(1100);
@@ -349,7 +353,7 @@ describe("Sign in with Grok", () => {
       await vi.advanceTimersByTimeAsync(1100);
     });
     expect(screen.getByRole("status")).toHaveTextContent(
-      "Still waiting for you to approve it on x.ai. The last check failed: xAI didn't answer.",
+      "Still waiting. Couldn't reach x.ai just now, trying again.",
     );
     await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
     await userEvent.click(screen.getByRole("button", { name: "Sign in with Grok" }));
@@ -418,7 +422,7 @@ describe("Sign in with Grok", () => {
     rerender(page("hidden"));
     rerender(page("visible"));
     expect(screen.getByRole("status")).toHaveTextContent(
-      "Still waiting for you to approve it on x.ai. The last check failed: xAI didn't answer.",
+      "Still waiting. Couldn't reach x.ai just now, trying again.",
     );
     await act(async () => {
       await vi.advanceTimersByTimeAsync(1500);
@@ -471,8 +475,9 @@ describe("Sign in with Grok", () => {
     expect(api.pollGrokSignIn).toHaveBeenCalledTimes(2);
     expect(screen.getByLabelText("Sign-in code")).toHaveTextContent("WXYZ-1234");
     expect(screen.getByRole("status")).toHaveTextContent(
-      "Still waiting for you to approve it on x.ai. The last check failed: xAI is busy.",
+      "Still waiting. Couldn't reach x.ai just now, trying again.",
     );
+    expect(screen.getByRole("status")).not.toHaveTextContent("xAI is busy.");
     await act(async () => {
       await vi.advanceTimersByTimeAsync(5000);
     });
@@ -531,7 +536,7 @@ describe("Sign in with Grok", () => {
       />,
     );
     const toggle = screen.getByRole("checkbox", {
-      name: "Grok subscription (CLI proxy, unofficial)",
+      name: "Use my Grok subscription (unofficial)",
     }) as HTMLInputElement;
     expect(toggle.checked).toBe(true);
     expect(screen.getByText(/Unofficial: uses the Grok CLI's endpoint/)).toBeInTheDocument();
@@ -541,5 +546,39 @@ describe("Sign in with Grok", () => {
     expect(screen.getByText("Grok CLI route paused: xAI changed something")).toBeInTheDocument();
     await userEvent.click(toggle);
     expect(onToggle).toHaveBeenCalledWith(false);
+  });
+
+  it("opens verificationUriComplete automatically on start while keeping the code and Open x.ai fallback", async () => {
+    api.startGrokSignIn.mockResolvedValue({
+      ...CODE,
+      verificationUriComplete: "https://accounts.x.ai/device?user_code=ABCD-EFGH",
+    });
+    api.pollGrokSignIn.mockResolvedValue({ status: "pending", interval: 5 });
+    render(<GrokSignIn signedIn={null} onChange={() => {}} />);
+
+    await userEvent.click(screen.getByRole("button", { name: "Sign in with Grok" }));
+    expect(await screen.findByLabelText("Sign-in code")).toHaveTextContent("ABCD-EFGH");
+    expect(api.openExternal).toHaveBeenCalledTimes(1);
+    expect(api.openExternal).toHaveBeenCalledWith("https://accounts.x.ai/device?user_code=ABCD-EFGH");
+    expect(screen.getByText("Approve it on x.ai. If asked, the code is:")).toBeInTheDocument();
+  });
+
+  it("keeps the Open x.ai fallback button usable if automatic openExternal fails", async () => {
+    api.startGrokSignIn.mockResolvedValue({
+      ...CODE,
+      verificationUriComplete: "https://accounts.x.ai/device?user_code=ABCD-EFGH",
+    });
+    api.openExternal.mockRejectedValueOnce("No browser configured");
+    api.pollGrokSignIn.mockResolvedValue({ status: "pending", interval: 5 });
+    render(<GrokSignIn signedIn={null} onChange={() => {}} />);
+
+    await userEvent.click(screen.getByRole("button", { name: "Sign in with Grok" }));
+    expect(await screen.findByLabelText("Sign-in code")).toHaveTextContent("ABCD-EFGH");
+    await Promise.resolve();
+    expect(screen.queryByText(/No browser configured/i)).toBeNull();
+    expect(screen.getByRole("status")).toHaveTextContent("Waiting for you to approve it on x.ai…");
+    expect(screen.getByRole("button", { name: "Open x.ai" })).toBeEnabled();
+    await userEvent.click(screen.getByRole("button", { name: "Open x.ai" }));
+    expect(api.openExternal).toHaveBeenCalledTimes(2);
   });
 });
