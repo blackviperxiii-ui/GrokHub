@@ -847,7 +847,7 @@ describe("Settings", () => {
     render(<Settings caps={{ ...DESKTOP, grokSignIn: true }} />);
     await openSection("Account");
 
-    const proxyCheckbox = await screen.findByRole("checkbox", { name: /CLI proxy/i });
+    const proxyCheckbox = await screen.findByRole("checkbox", { name: /Use my Grok subscription/i });
     await userEvent.click(proxyCheckbox);
     expect(api.setGrokCliProxy).toHaveBeenCalledWith(false);
     expect(await screen.findByText("proxy toggle failed")).toBeVisible();

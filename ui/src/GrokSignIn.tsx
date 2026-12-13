@@ -9,6 +9,7 @@ import {
   type Settings,
   type SignedIn,
 } from "./api";
+import { errorText } from "./errorText";
 import { openExternal } from "./external";
 import { copyText } from "./features/clipboard/copyText";
 import { StatusLine, useNote } from "./ui";
@@ -90,8 +91,8 @@ export function GrokSignIn({
   const f = flow ?? settingsFlow(onChange ?? (() => {}));
   const [code, setCode] = useState<GrokSignInStart | null>(null);
   const [busy, setBusy] = useState(false);
-  // Why the last poll failed, while the page is still asking.
-  const [trouble, setTrouble] = useState<string | null>(null);
+  // Whether the last poll failed while the page is still asking.
+  const [trouble, setTrouble] = useState(false);
   const { note, ok, fail, clear } = useNote();
   const timer = useRef<number | null>(null);
   // The last interval xAI asked for (slow_down raises it), whether a poll is
@@ -140,7 +141,7 @@ export function GrokSignIn({
         wait(interval.current);
       } else {
         setCode(null);
-        fail(err);
+        fail(errorText(err));
       }
       return;
     } finally {
@@ -149,10 +150,10 @@ export function GrokSignIn({
     if (got.status === "noAnswer") {
       // xAI gave no answer this time and the shell still holds the code, so
       // ask again. A late one for an earlier code says nothing about this one.
-      if (asked === round.current) setTrouble(got.error);
+      if (asked === round.current) setTrouble(true);
       wait(interval.current);
     } else if (got.status === "pending") {
-      setTrouble(null);
+      setTrouble(false);
       wait(got.interval);
     } else if (got.status === "failed") {
       setCode(null);
@@ -163,7 +164,7 @@ export function GrokSignIn({
         await f.done();
         ok(`Signed in as ${signedInAs(got.signedIn)}.`);
       } catch (err) {
-        fail(err);
+        fail(errorText(err));
       }
     }
   }
@@ -194,10 +195,13 @@ export function GrokSignIn({
       interval.current = got.interval;
       deadline.current = Date.now() + got.expiresIn * 1000;
       round.current += 1;
-      setTrouble(null);
+      setTrouble(false);
       setCode(got);
+      void Promise.resolve(openExternal(got.verificationUriComplete ?? got.verificationUri)).catch(
+        () => {},
+      );
     } catch (err) {
-      fail(err);
+      fail(errorText(err));
     } finally {
       setBusy(false);
     }
@@ -214,7 +218,7 @@ export function GrokSignIn({
       await f.signOut();
       ok(f.signedOut);
     } catch (err) {
-      fail(err);
+      fail(errorText(err));
     }
   }
 
@@ -242,7 +246,7 @@ export function GrokSignIn({
                   checked={grokCliProxy ?? true}
                   onChange={(e) => onToggleCliProxy?.(e.target.checked)}
                 />
-                Grok subscription (CLI proxy, unofficial)
+                Use my Grok subscription (unofficial)
               </label>
               <p className="note">{CLI_PROXY_NOTE}</p>
               {grokCliProxyPaused ? <p className="home-muted">{CLI_PROXY_PAUSED_NOTE}</p> : null}
@@ -254,7 +258,11 @@ export function GrokSignIn({
         </>
       ) : code ? (
         <>
-          <p>Open x.ai, sign in and type this code:</p>
+          <p>
+            {code.verificationUriComplete
+              ? "Approve it on x.ai. If asked, the code is:"
+              : "Open x.ai, sign in and type this code:"}
+          </p>
           <p className="device-code" aria-label="Sign-in code">
             {code.userCode}
           </p>
@@ -262,7 +270,9 @@ export function GrokSignIn({
             <button
               type="button"
               onClick={() =>
-                void openExternal(code.verificationUriComplete ?? code.verificationUri).catch(fail)
+                void Promise.resolve(
+                  openExternal(code.verificationUriComplete ?? code.verificationUri),
+                ).catch((err) => fail(errorText(err)))
               }
             >
               Open x.ai
@@ -276,7 +286,7 @@ export function GrokSignIn({
           </div>
           <p className="note" role="status">
             {trouble
-              ? `Still waiting for you to approve it on x.ai. The last check failed: ${trouble}`
+              ? "Still waiting. Couldn't reach x.ai just now, trying again."
               : "Waiting for you to approve it on x.ai…"}
           </p>
         </>

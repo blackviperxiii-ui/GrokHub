@@ -1,0 +1,1 @@
+- Automatically opened the approval URL when starting Grok sign-in (keeping **Open x.ai** as a fallback if launching fails), adjusted instructions when `verificationUriComplete` is present, shortened temporary poll failure status copy without exposing raw shell errors, and simplified the CLI proxy checkbox label.
