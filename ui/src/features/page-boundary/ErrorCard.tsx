@@ -1,7 +1,10 @@
 import { reloadUi } from "./reloadUi";
 
 /** Plain-language copy shown when a pane's render throws. */
-export const PAGE_ERROR_MESSAGE = "This page hit a snag. Reload to keep going.";
+export const PAGE_ERROR_MESSAGE = "This page hit a snag. Try again to reload just this page.";
+
+/** Why Reload everything is the second choice on a page error. */
+export const PAGE_RELOAD_NOTE = "Reload everything restarts the whole app and drops unsaved text on other pages.";
 
 /** Root-shell copy when the outer boundary catches a throw. */
 export const APP_ERROR_MESSAGE =

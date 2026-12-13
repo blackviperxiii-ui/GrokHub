@@ -1,16 +1,19 @@
 import { Component, Suspense, type ErrorInfo, type ReactNode } from "react";
 import { reportError } from "../../api";
 import { DelayedLoading } from "./DelayedLoading";
-import { ErrorCard, PAGE_ERROR_MESSAGE } from "./ErrorCard";
+import { PAGE_ERROR_MESSAGE, PAGE_RELOAD_NOTE } from "./ErrorCard";
+import { reloadUi } from "./reloadUi";
+import { RetryAttempt } from "./retryableLazy";
 
 type Props = { shown?: boolean; children: ReactNode };
-type State = { error: Error | null };
+type State = { error: Error | null; attempt: number };
 
-/** Keeps one pane's render error from taking the whole shell down. */
+/** Keeps one pane's render error from taking the whole shell down. Try again
+ * re-renders only this pane, so other pages keep their typed text. */
 export class PageBoundary extends Component<Props, State> {
-  state: State = { error: null };
+  state: State = { error: null, attempt: 0 };
 
-  static getDerivedStateFromError(error: Error): State {
+  static getDerivedStateFromError(error: Error): Partial<State> {
     return { error };
   }
 
@@ -21,11 +24,32 @@ export class PageBoundary extends Component<Props, State> {
     });
   }
 
+  private retry = () => {
+    this.setState((s) => ({ error: null, attempt: s.attempt + 1 }));
+  };
+
   render() {
     if (this.state.error) {
       if (this.props.shown === false) return null;
-      return <ErrorCard message={PAGE_ERROR_MESSAGE} />;
+      return (
+        <div role="alert" className="card page-error">
+          <p>{PAGE_ERROR_MESSAGE}</p>
+          <div className="page-error-actions">
+            <button type="button" onClick={this.retry}>
+              Try again
+            </button>
+            <button type="button" className="quiet" onClick={reloadUi}>
+              Reload everything
+            </button>
+          </div>
+          <p className="note">{PAGE_RELOAD_NOTE}</p>
+        </div>
+      );
     }
-    return <Suspense fallback={<DelayedLoading />}>{this.props.children}</Suspense>;
+    return (
+      <RetryAttempt.Provider value={this.state.attempt}>
+        <Suspense fallback={<DelayedLoading />}>{this.props.children}</Suspense>
+      </RetryAttempt.Provider>
+    );
   }
 }

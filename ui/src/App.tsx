@@ -111,6 +111,7 @@ import { useLocalSetup } from "./features/first-run/useLocalSetup";
 import { CloseDirtyPrompt } from "./features/code/CloseDirtyPrompt";
 import { WindowControls } from "./WindowControls";
 import { Loading } from "./features/loading/Loading";
+import { retryableLazy } from "./features/page-boundary/retryableLazy";
 
 const FirstRun = lazy(() => import("./features/first-run/FirstRun").then((m) => ({ default: m.FirstRun })));
 const FirstRunV2 = lazy(() => import("./FirstRunV2").then((m) => ({ default: m.FirstRunV2 })));
@@ -118,27 +119,27 @@ const OnboardStage = lazy(() => import("./GetToKnowYou").then((m) => ({ default:
 const loadPaletteModule = () => import("./Palette");
 const Palette = lazy(() => loadPaletteModule().then((m) => ({ default: m.Palette })));
 
-const Agents = lazy(VIEW_LOADERS.agents);
-const Connectors = lazy(VIEW_LOADERS.connectors);
-const Marketplace = lazy(VIEW_LOADERS.marketplace);
-const Devices = lazy(VIEW_LOADERS.devices);
-const Fleet = lazy(VIEW_LOADERS.fleet);
-const History = lazy(VIEW_LOADERS.history);
-const Home = lazy(VIEW_LOADERS.home);
-const Journal = lazy(VIEW_LOADERS.journal);
-const Meetings = lazy(VIEW_LOADERS.meetings);
-const Code = lazy(VIEW_LOADERS.code);
-const CommandBox = lazy(VIEW_LOADERS.command);
-const Library = lazy(VIEW_LOADERS.library);
-const Memory = lazy(VIEW_LOADERS.memory);
-const Mods = lazy(VIEW_LOADERS.mods);
-const Objectives = lazy(VIEW_LOADERS.objectives);
-const Pulse = lazy(VIEW_LOADERS.pulse);
-const Skills = lazy(VIEW_LOADERS.skills);
-const Team = lazy(VIEW_LOADERS.team);
-const Settings = lazy(VIEW_LOADERS.settings);
-const Workboard = lazy(VIEW_LOADERS.workboard);
-const UpdatesDrivers = lazy(VIEW_LOADERS.updates);
+const Agents = retryableLazy(VIEW_LOADERS.agents);
+const Connectors = retryableLazy(VIEW_LOADERS.connectors);
+const Marketplace = retryableLazy(VIEW_LOADERS.marketplace);
+const Devices = retryableLazy(VIEW_LOADERS.devices);
+const Fleet = retryableLazy(VIEW_LOADERS.fleet);
+const History = retryableLazy(VIEW_LOADERS.history);
+const Home = retryableLazy(VIEW_LOADERS.home);
+const Journal = retryableLazy(VIEW_LOADERS.journal);
+const Meetings = retryableLazy(VIEW_LOADERS.meetings);
+const Code = retryableLazy(VIEW_LOADERS.code);
+const CommandBox = retryableLazy(VIEW_LOADERS.command);
+const Library = retryableLazy(VIEW_LOADERS.library);
+const Memory = retryableLazy(VIEW_LOADERS.memory);
+const Mods = retryableLazy(VIEW_LOADERS.mods);
+const Objectives = retryableLazy(VIEW_LOADERS.objectives);
+const Pulse = retryableLazy(VIEW_LOADERS.pulse);
+const Skills = retryableLazy(VIEW_LOADERS.skills);
+const Team = retryableLazy(VIEW_LOADERS.team);
+const Settings = retryableLazy(VIEW_LOADERS.settings);
+const Workboard = retryableLazy(VIEW_LOADERS.workboard);
+const UpdatesDrivers = retryableLazy(VIEW_LOADERS.updates);
 
 /** How often the window tells the scheduler its clock. */
 const CLOCK_SHARE_MS = 5 * 60 * 1000;

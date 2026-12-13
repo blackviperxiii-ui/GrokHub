@@ -1,9 +1,11 @@
 import "@testing-library/jest-dom/vitest";
 import { render, screen } from "@testing-library/react";
+import type { ComponentType } from "react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { PAGE_ERROR_MESSAGE } from "./ErrorCard";
 import { PageBoundary } from "./PageBoundary";
+import { retryableLazy } from "./retryableLazy";
 
 const api = vi.hoisted(() => ({
   reportError: vi.fn().mockResolvedValue({ id: "er-1" }),
@@ -48,13 +50,14 @@ describe("PageBoundary", () => {
     const quiet = vi.spyOn(console, "error").mockImplementation(() => {});
     render(<Shell />);
     expect(screen.getByRole("alert")).toHaveTextContent(PAGE_ERROR_MESSAGE);
-    expect(screen.getByRole("button", { name: "Reload" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Try again" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Reload everything" })).toBeInTheDocument();
     expect(screen.getByRole("navigation", { name: "Views" })).toBeInTheDocument();
     expect(screen.getByText("automations pane")).toBeInTheDocument();
     quiet.mockRestore();
   });
 
-  it("reports the crash locally and Reload remounts the page", async () => {
+  it("reports the crash locally and Reload everything remounts the UI", async () => {
     const quiet = vi.spyOn(console, "error").mockImplementation(() => {});
     render(<Shell />);
     expect(api.reportError).toHaveBeenCalledWith(
@@ -62,7 +65,7 @@ describe("PageBoundary", () => {
       "chat blew up",
       expect.stringContaining("chat blew up"),
     );
-    await userEvent.click(screen.getByRole("button", { name: "Reload" }));
+    await userEvent.click(screen.getByRole("button", { name: "Reload everything" }));
     expect(reload.reloadUi).toHaveBeenCalledTimes(1);
     quiet.mockRestore();
   });
@@ -72,6 +75,64 @@ describe("PageBoundary", () => {
     render(<Shell shown={false} />);
     expect(screen.queryByRole("alert")).toBeNull();
     expect(screen.getByText("automations pane")).toBeInTheDocument();
+    quiet.mockRestore();
+  });
+
+  it("Try again re-renders only the broken page and keeps typed text on another page", async () => {
+    const quiet = vi.spyOn(console, "error").mockImplementation(() => {});
+    render(
+      <div>
+        <PageBoundary>
+          <Widget name="chat" />
+        </PageBoundary>
+        <PageBoundary>
+          <input aria-label="Message" />
+        </PageBoundary>
+      </div>,
+    );
+    await userEvent.type(screen.getByRole("textbox", { name: "Message" }), "half a thought");
+    broken = false;
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(screen.getByText("chat pane")).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByRole("textbox", { name: "Message" })).toHaveValue("half a thought");
+    expect(reload.reloadUi).not.toHaveBeenCalled();
+    expect(api.reportError).toHaveBeenCalledTimes(1);
+    quiet.mockRestore();
+  });
+
+  it("Try again shows the error again when the page still throws", async () => {
+    const quiet = vi.spyOn(console, "error").mockImplementation(() => {});
+    render(
+      <PageBoundary>
+        <Widget name="chat" />
+      </PageBoundary>,
+    );
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(screen.getByRole("alert")).toHaveTextContent(PAGE_ERROR_MESSAGE);
+    expect(api.reportError).toHaveBeenCalledTimes(2);
+    quiet.mockRestore();
+  });
+
+  it("loads a view whose chunk failed once when Try again is pressed", async () => {
+    const quiet = vi.spyOn(console, "error").mockImplementation(() => {});
+    const Loaded: ComponentType<{ name: string }> = ({ name }) => <p>{name} view</p>;
+    const load = vi
+      .fn<() => Promise<{ default: ComponentType<{ name: string }> }>>()
+      .mockRejectedValueOnce(new Error("Failed to fetch dynamically imported module"))
+      .mockResolvedValue({ default: Loaded });
+    const View = retryableLazy(load);
+    render(
+      <PageBoundary>
+        <View name="memory" />
+      </PageBoundary>,
+    );
+    expect(await screen.findByRole("alert")).toHaveTextContent(PAGE_ERROR_MESSAGE);
+    expect(load).toHaveBeenCalledTimes(1);
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByText("memory view")).toBeInTheDocument();
+    expect(load).toHaveBeenCalledTimes(2);
+    expect(reload.reloadUi).not.toHaveBeenCalled();
     quiet.mockRestore();
   });
 });

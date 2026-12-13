@@ -426,7 +426,7 @@ describe("App", () => {
     try {
       render(<App />);
       await screen.findByRole("button", { name: "Pulse" });
-      expect(await screen.findByRole("alert")).toHaveTextContent("This page hit a snag. Reload to keep going.");
+      expect(await screen.findByRole("alert")).toHaveTextContent("This page hit a snag. Try again to reload just this page.");
       expect(screen.getByRole("navigation", { name: "Views" })).toBeInTheDocument();
       expect(screen.getByRole("banner")).toBeInTheDocument();
       await userEvent.click(screen.getByRole("button", { name: "Home" }));
@@ -1361,9 +1361,9 @@ describe("App", () => {
       render(<App />);
       await openPage("Personal");
       const alert = await screen.findByRole("alert");
-      expect(alert).toHaveTextContent("This page hit a snag. Reload to keep going.");
+      expect(alert).toHaveTextContent("This page hit a snag. Try again to reload just this page.");
       expect(screen.getByRole("navigation", { name: "Views" })).toBeVisible();
-      await userEvent.click(within(alert).getByRole("button", { name: "Reload" }));
+      await userEvent.click(within(alert).getByRole("button", { name: "Reload everything" }));
       expect(reloadUiMock.reloadUi).toHaveBeenCalledTimes(1);
     } finally {
       memoryThrows.current = false;
