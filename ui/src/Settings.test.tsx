@@ -229,7 +229,7 @@ describe("Settings", () => {
       await screen.findByLabelText("Let Nyx Agent control the desktop");
       await openSection("Personality");
       expect(await screen.findByRole("alert")).toHaveTextContent(PAGE_ERROR_MESSAGE);
-      expect(screen.getByRole("button", { name: "Reload" })).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Try again" })).toBeInTheDocument();
       expect(api.reportError).toHaveBeenCalledWith(
         "ui",
         "personality blew up",
